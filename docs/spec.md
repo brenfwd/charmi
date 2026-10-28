@@ -869,8 +869,8 @@ Phases run in order; each ends with its tests green. Phase 9 is the "could write
 - [x] `defer` (free-only, `L010`).
 - [x] Multiple files and `import`; `pub` visibility; `L007` across modules; `pub destructure`.
 - [x] Closures with explicit captures, linear closures, `L009` (3.3).
-- [ ] Full borrow checker with liveness (4.4), view types, `B003`, `B004`.
-- [ ] DWARF debug info; `-O2`.
+- [x] Full borrow checker with liveness (4.4), view types, `B003`, `B004`.
+- [x] DWARF debug info; `-O2`.
 
 ### Phase 2.1: Java-style packages and imports
 
