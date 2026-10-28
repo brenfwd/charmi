@@ -4,6 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 uv run python tests/run_tests.py --unit "$@"
+uv run python examples/check.py
 
 # Tooling (docs/lsp.md): the language server tests, then the VS Code extension
 # tests (grammar scope assertions and snapshots, grammar/lexer cross-check,

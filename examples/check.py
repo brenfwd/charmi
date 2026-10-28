@@ -1,0 +1,85 @@
+"""Build and run every example; check outputs and expected rejections.
+
+Usage (from the repo root):  uv run python examples/check.py
+
+* examples/*.charmi must compile and print exactly the `// expect-output:`
+  block at the end of the file.
+* examples/rejected/*.charmi must fail to compile with exactly the
+  `// expect-error: CODE at line N` errors listed in their header.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+COMPILER = [sys.executable, "-m", "charmi0"]
+
+
+def expected_output(text):
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == "// expect-output:":
+            out = []
+            for rest in lines[i + 1:]:
+                if not rest.startswith("//"):
+                    break
+                out.append(rest[3:] if rest.startswith("// ") else rest[2:])
+            return "\n".join(out) + "\n"
+    return None
+
+
+def expected_errors(text):
+    return {(m.group(1), int(m.group(2)))
+            for m in re.finditer(r"// expect-error: (\w+) at line (\d+)", text)}
+
+
+def check_run(path):
+    want = expected_output(open(path).read())
+    proc = subprocess.run(COMPILER + ["run", path], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        return f"exit status {proc.returncode}\n{proc.stderr}"
+    if want is not None and proc.stdout != want:
+        return f"output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
+    return None
+
+
+def check_rejected(path):
+    want = expected_errors(open(path).read())
+    proc = subprocess.run(COMPILER + ["check", path, "--error-format=short"], cwd=ROOT,
+                          capture_output=True, text=True, timeout=300)
+    got = {(m.group(2), int(m.group(1)))
+           for m in re.finditer(r":(\d+):\d+: error\[(\w+)\]", proc.stderr)}
+    if proc.returncode == 0:
+        return "compiled, but it should have been rejected"
+    if got != want:
+        return f"expected errors {sorted(want)}, got {sorted(got)}\n{proc.stderr}"
+    return None
+
+
+def main():
+    jobs = []
+    for name in sorted(os.listdir(HERE)):
+        if name.endswith(".charmi"):
+            jobs.append((os.path.join(HERE, name), check_run))
+    rej = os.path.join(HERE, "rejected")
+    for name in sorted(os.listdir(rej)):
+        if name.endswith(".charmi"):
+            jobs.append((os.path.join(rej, name), check_rejected))
+    failed = 0
+    for path, fn in jobs:
+        err = fn(path)
+        rel = os.path.relpath(path, ROOT)
+        if err is None:
+            print(f"PASS  {rel}")
+        else:
+            failed += 1
+            print(f"FAIL  {rel}\n{err}")
+    print(f"\n{len(jobs) - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
