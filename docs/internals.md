@@ -30,11 +30,15 @@ keeps going where it can (parser recovers at item/statement boundaries, sema
 continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
 two CIR checkers (linearity, borrow) always both run once lowering succeeded.
-Lowering only runs if sema reported no errors.
+Lowering only runs if sema reported no errors other than the checkpoint-1
+no-panic obligations P001-P004 (decisions D-044); no code is generated for a
+program with errors.
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
 Internal failures (Python exceptions inside a stage) are reported as `I001`
-with the traceback in a note, never as a crash.
+with the traceback in a note, never as a crash. Nesting deeper than the driver's
+recursion budget (a `RecursionError`) is `D003`, an implementation limit
+(decisions D-045).
 
 ## Error codes and where they are reported
 
@@ -56,11 +60,12 @@ emitted. The **line** of the primary span is part of the test contract
 | L006 | linearity | the expression statement / the `_` pattern |
 | L008 | borrow | the consuming use |
 | B001, B002 | borrow | the conflicting use / move / assignment / borrow |
-| B003 | borrow | the `StorageDead` of the borrowed local |
+| B003 | borrow | the `StorageDead` of the borrowed local; for a temporary, the `return` (or closing `}`) its reference leaves through (decisions D-047) |
 
 Each linearity error names the value (``linear value `t` ...``) and carries a
-secondary label at the local's declaration (``created here``). Report each
-(code, local, span) at most once.
+secondary label at the local's declaration (``created here``); L002 and L003
+also label a use that consumed it (``consumed here``, decisions D-053).
+Report each (code, local, span) at most once.
 
 ## Lexer
 
@@ -69,8 +74,13 @@ secondary label at the local's declaration (``created here``). Report each
   `"punct"`, `"builtin"` (`@name`), `"eof"`; later `"group"` (raw brace group).
 * `nl_before`: True if at least one newline separates this token from the
   previous one. The parser uses it for the newline rules below.
-* `value`: decoded int / float / bytes / code point.
+* `value`: decoded int / float / bytes / code point; for `builtin` the name
+  without `@`.
 * Doc comments (`///`) are attached to the next token as `doc`.
+* Extra fields: `suffix` (`"u8"`, `"f32"` on int/float literals, else None),
+  `is_byte` (`b'a'`), `is_raw` (`\\` raw string), `escaped` (`\{` / `\}`
+  punctuation; its `text` is the two source characters). `text` is always
+  the exact source slice. Lexer details: decisions D-037.
 
 ## Parser
 
@@ -91,6 +101,14 @@ function's return-type position unless parenthesized.
 
 The last expression statement of a block (if not followed by `}`-less
 statements) becomes the block's `tail`.
+
+Refinements (decisions D-038..D-042): the newline rules apply only outside
+`(...)`/`[...]`; `return`/`break` operands must start on the same line;
+struct-literal vs block and array-literal vs array-type disambiguation;
+`comptime expr` is a comptime `Block`; attributes with no following item go
+to `Module.attrs`; S005 points at the innermost unclosed delimiter. The AST
+never contains error nodes: a failed construct is dropped at the recovery
+point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
 
 ## Sema (resolve + sema)
 
@@ -117,9 +135,11 @@ statements) becomes the block's `tail`.
 * `&mut T` used as a call argument where the parameter is `&mut T`, and the
   argument is a place holding a `&mut`: lowered as a reborrow
   `tmp = Ref(place.deref(), mut=True)` and `Move(tmp)` (decisions D-006).
-* Method-call receivers: sema gives `HAddrOf(receiver)`. Lowering evaluates
-  the other arguments first and creates the receiver borrow last, immediately
-  before the call (decisions D-007, two-phase borrow approximation).
+* Method-call receivers: sema gives `HAddrOf(receiver)` (or the `&mut`
+  place itself, reborrowed per D-006). Lowering evaluates and borrows the
+  receiver first, left to right, as a two-phase `Ref` (`two_phase=True`
+  when mutable) that the borrow checker activates at the call (decisions
+  D-007, D-048).
 * `if`/`match`/`and`/`or` join blocks get `merge_span`; loop headers get
   `loop_span`; the exit block of a `loop` with breaks gets `merge_span = loop
   keyword`.
@@ -134,6 +154,11 @@ statements) becomes the block's `tail`.
 * `HExprStmt(e)`: lower `e`; if it produced a value operand, `Discard(op)`.
 * Unreachable code after a diverging expression is lowered into a fresh block
   with no predecessors (dropped from `reachable_blocks`).
+* Evaluation order, temporaries and the remaining details (receiver
+  detection, scoped holders for pending linear temporaries, `and`/`or`
+  merge span from `HBinary.op_span`): decisions D-043.
+  `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
+  protocol that every lowered function is run through.
 
 ## CIR checkers
 
@@ -163,6 +188,14 @@ overlapping places of the same base local:
 * StorageDead of a local with a live loan: B003
 Accesses *through* a reference (places with `ProjDeref` based on the
 reference local) are not accesses of the borrowed local.
+References that may leave the function (decisions D-047): reference
+parameters hold a pseudo-loan EXTERNAL; storing through a reference that
+holds it puts the stored loans into always-live outside memory; a call
+may store argument loans through `&mut U` arguments whose `U` holds
+references; a loan on a temporary still held by the returned value or the
+outside memory at a `Return` is B003 there.  A two-phase receiver loan
+(decisions D-048) conflicts only with moves until the call that consumes its
+temporary, where it is checked like a fresh `&mut`.
 The instruction that creates a loan and the instruction that last uses it do
 not conflict with themselves.
 
@@ -177,7 +210,7 @@ not conflict with themselves.
   `unreachable`.
 * References and raw pointers: opaque `ptr`. String literals: private
   constant NUL-terminated arrays, operand value is a pointer to the first byte.
-* Structs: LLVM identified struct types named `struct.<Name>.<uid>`, fields
+* Structs: LLVM identified struct types named `struct.<Name>.<N>` (`N`: position in `Program.structs`, so the IR does not depend on what else the process compiled), fields
   reordered by descending alignment (stable) unless `repr_c` (decisions D-010);
   `ProjField(i)` maps through the reordering.
 * Symbols: `main` and `is_export` functions have external linkage; all other
@@ -186,16 +219,20 @@ not conflict with themselves.
 * Variadic extern calls: integer arguments narrower than 32 bits are
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
-  (default host), `emit_llvm_path`.
+  (default host; only targets with 64-bit pointers, else D002, decisions
+  D-052), `emit_llvm_path`.
 
 ## Driver and CLI
 
 ```
-python -m charmi0 build FILE [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short]
-python -m charmi0 run FILE [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
-python -m charmi0 check FILE [--dump-cir] [--error-format=...]  # front end + CIR checks, no codegen
+python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short]
+python -m charmi0 run FILE... [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
+python -m charmi0 check FILE... [--dump-cir] [--error-format=...]  # front end + CIR checks, no codegen
 python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
 ```
+
+Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
+another, each under a `==> FILE <==` line on stdout (decisions D-046).
 
 Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage /
 internal errors. Linking: `cc` (clang preferred: use `$CC`, else `clang` if on
@@ -213,7 +250,8 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   // expect-exit: 0        (optional, default 0)
   ```
   The expected stdout is the `//` lines following `// expect-output:` up to
-  the first line that is not a `//` comment, each with the leading `// `
+  the first line that is not a `//` comment or is another directive (such as
+  the `// expect-exit:` above; decisions D-032), each with the leading `// `
   (or `//` for empty lines) removed, joined with `\n`, plus a final newline.
   A file with no `expect-output` block expects empty stdout.
 * `tests/reject/**/*.charmi` -- must fail to compile with exactly the listed

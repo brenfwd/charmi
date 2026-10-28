@@ -29,6 +29,7 @@ Line and column numbers are 1-based; columns count Unicode code points.
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass, field
 
 
@@ -196,6 +197,7 @@ ERROR_CODES: dict[str, str] = {
     # Driver
     "D001": "cannot read input file",
     "D002": "linker or LLVM failure",
+    "D003": "program exceeds a compiler implementation limit (nesting too deep)",
     "I001": "internal compiler error",
 }
 
@@ -273,16 +275,50 @@ def render_short(d: Diagnostic) -> str:
     return f"{d.span.file.path}:{d.span.line}:{d.span.col}: {d.severity}[{d.code}]: {d.message}\n"
 
 
+TAB_WIDTH = 4
+
+
+def char_width(ch: str) -> int:
+    """Terminal columns of one code point in an excerpt: tabs are expanded to
+    ``TAB_WIDTH`` spaces, wide (East Asian wide/fullwidth, e.g. emoji) code
+    points take 2 columns, combining marks 0."""
+    if ch == "\t":
+        return TAB_WIDTH
+    if unicodedata.combining(ch) != 0:
+        return 0
+    eaw = unicodedata.east_asian_width(ch)
+    if eaw == "W" or eaw == "F":
+        return 2
+    return 1
+
+
+def display_width(s: str) -> int:
+    w = 0
+    for ch in s:
+        w += char_width(ch)
+    return w
+
+
+def expand_tabs(s: str) -> str:
+    return s.replace("\t", " " * TAB_WIDTH)
+
+
 def _excerpt(span: Span, label: str, mark: str, gutter: int) -> list[str]:
+    # The `-->` line counts columns in code points; the excerpt is laid out in
+    # display columns so the carets line up under tabs and wide characters.
     line, col = span.file.line_col(span.start)
     end_line, end_col = span.file.line_col(max(span.start, span.end - 1))
     text = span.file.line_text(line)
-    width = (end_col - col + 1) if end_line == line else max(1, len(text) - col + 1)
+    before = display_width(text[: col - 1])
+    if end_line == line:
+        width = display_width(text[col - 1:end_col])
+    else:
+        width = display_width(text[col - 1:])
     pad = " " * gutter
     lines = [
         f"{pad} |\n",
-        f"{str(line).rjust(gutter)} | {text}\n",
-        f"{pad} | {' ' * (col - 1)}{mark * max(1, width)}{(' ' + label) if label else ''}\n",
+        f"{str(line).rjust(gutter)} | {expand_tabs(text)}\n",
+        f"{pad} | {' ' * before}{mark * max(1, width)}{(' ' + label) if label else ''}\n",
     ]
     return lines
 

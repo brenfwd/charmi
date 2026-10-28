@@ -30,7 +30,13 @@ Scope/linearity protocol (what lowering guarantees, what checkers rely on):
   still (partly) Live at its StorageDead.  The borrow checker reports B003 if a
   loan on it is live there.
 * Temporaries never get StorageLive/StorageDead.  Lowering guarantees every
-  temporary of linear or affine type is moved exactly once on each path.
+  temporary of linear type is consumed (moved, discarded or destructured)
+  exactly once on each path, and every temporary of affine type is moved at
+  most once (a ``&mut`` temporary used only through ``*t`` is never moved).
+  A linear temporary that must stay pending while a sibling expression may
+  ``return``/``break``/``continue`` is held in an unnamed ``kind="user"``
+  local (``name=None``) with StorageLive/StorageDead instead, so the early
+  exit's StorageDead reports it (decisions D-043).
 * ``Discard(operand, span)`` is emitted for expression-statement results and
   ``_`` patterns; L006 if the operand's type is linear.
 * ``Destructure(place, span)`` marks that every *remaining* part of a struct
@@ -143,10 +149,19 @@ class Use:
 
 @dataclass(frozen=True)
 class Ref:
-    """``&place`` / ``&mut place``: creates a loan on ``place``."""
+    """``&place`` / ``&mut place``: creates a loan on ``place``.
+
+    ``two_phase`` (decisions D-048): a method-call receiver borrow, assigned
+    to a temporary that is used only as that call's receiver argument.  The
+    place is evaluated (and the pointer taken) here, in left-to-right order,
+    but the borrow checker treats a mutable two-phase loan as *reserved*
+    until the call: before it, the place may still be read, borrowed and
+    assigned (not moved); at the call the loan is activated and checked like
+    a fresh ``&mut``.  Codegen and linearity treat it like any ``Ref``."""
 
     place: Place
     mut: bool
+    two_phase: bool = False
 
 
 @dataclass(frozen=True)
@@ -442,7 +457,8 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
     if isinstance(rv, Use):
         return fmt_operand(fn, rv.operand)
     if isinstance(rv, Ref):
-        return f"borrow{'_mut' if rv.mut else ''} {fmt_place(fn, rv.place)}"
+        two = " (two-phase)" if rv.two_phase else ""
+        return f"borrow{'_mut' if rv.mut else ''} {fmt_place(fn, rv.place)}{two}"
     if isinstance(rv, BinOp):
         return f"{rv.op} {fmt_operand(fn, rv.lhs)}, {fmt_operand(fn, rv.rhs)}"
     if isinstance(rv, UnOp):

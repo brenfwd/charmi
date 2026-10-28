@@ -1,0 +1,2149 @@
+"""Parser: tokens to the untyped AST (spec 2; docs/internals.md "Parser").
+
+Recursive descent for items, statements and patterns; Pratt (binding-power)
+parsing for binary operators.  The parser covers the whole surface grammar of
+the spec, including syntax whose semantics land in later phases.
+
+Precedence, loosest first (spec 2 table, decisions D-021):
+
+    ..                                   non-associative
+    or
+    and
+    == != < <= > >=                      non-associative (chaining is S007)
+    |
+    ^
+    &
+    << >>
+    + - +% -%
+    * / % *% **
+    as                                   `x as T`, left-associative
+    prefix - not ~ & &mut * try          (and type prefixes ? ! *mut [N] [])
+    postfix call .f [i] ? ; then `E!T`
+
+Newline rules: decisions D-002 and D-038.  Struct-literal rules: D-039.
+
+Error handling: a syntax error is reported to ``diags`` and then
+``ParseError`` is raised; it is caught at the nearest recovery point (module
+item, block statement, struct/enum member, match arm, extern fn), which skips
+tokens to a plausible restart point (``recover``).  ``TooManyErrors`` from
+``diags`` is never caught here; the driver handles it.  Expressions that fail
+never produce a node, so no error nodes reach later stages.
+
+Debugging entry point::
+
+    uv run python -m charmi0.parser FILE [--spans] [--tokens]
+
+prints the AST as an S-expression (``dump``); ``sexp(node)`` is the
+single-line form the unit tests compare against.
+"""
+
+from __future__ import annotations
+
+import sys
+
+from . import ast
+from .diagnostics import Diagnostics, Label, SourceFile, Span, TooManyErrors
+from .lexer import Token, format_token, lex
+
+
+class ParseError(Exception):
+    """Raised after a syntax error was reported; caught at recovery points."""
+
+
+# Binary operators and their binding power (higher binds tighter).
+BINARY_BP: dict[str, int] = {
+    "..": 1,
+    "or": 2,
+    "and": 3,
+    "==": 4,
+    "!=": 4,
+    "<": 4,
+    "<=": 4,
+    ">": 4,
+    ">=": 4,
+    "|": 5,
+    "^": 6,
+    "&": 7,
+    "<<": 8,
+    ">>": 8,
+    "+": 9,
+    "-": 9,
+    "+%": 9,
+    "-%": 9,
+    "*": 10,
+    "/": 10,
+    "%": 10,
+    "*%": 10,
+    "**": 10,
+}
+RANGE_BP = 1
+COMPARE_BP = 4
+CAST_BP = 11
+
+ASSIGN_OPS: list[str] = ["=", "+=", "-=", "*=", "&=", "|=", "^="]
+
+# Operators that, at the start of a line, begin a new statement instead of
+# continuing a binary expression (D-002).
+NEWLINE_BREAKING_OPS: list[str] = ["-", "*", "**", "&"]
+
+ITEM_KEYWORDS: list[str] = ["fn", "pub", "const", "import", "extern", "unsafe", "comptime"]
+
+STATEMENT_KEYWORDS: list[str] = [
+    "let", "var", "defer", "return", "break", "continue", "if", "while",
+    "for", "loop", "match",
+]
+
+
+def tok_is(tok: Token, text: str) -> bool:
+    """True if ``tok`` is the punctuation or keyword ``text``."""
+    return (tok.kind == "punct" or tok.kind == "kw") and tok.text == text
+
+
+def describe(tok: Token) -> str:
+    if tok.kind == "eof":
+        return "end of file"
+    if tok.kind == "ident":
+        return f"identifier `{tok.text}`"
+    if tok.kind == "kw":
+        return f"keyword `{tok.text}`"
+    if tok.kind == "int" or tok.kind == "float":
+        return f"number `{tok.text}`"
+    if tok.kind == "str":
+        return "string literal"
+    if tok.kind == "char":
+        return "character literal"
+    return f"`{tok.text}`"
+
+
+def can_start_expr(tok: Token) -> bool:
+    k = tok.kind
+    if k == "int" or k == "float" or k == "str" or k == "char" or k == "ident" or k == "builtin":
+        return True
+    if k == "kw":
+        return tok.text in (
+            "true", "false", "null", "not", "try", "if", "match", "while", "for",
+            "loop", "break", "continue", "return", "comptime", "unsafe", "fn",
+            "struct", "enum", "union", "linear", "quote", "type", "extern",
+        )
+    if k == "punct":
+        return tok.text in ("-", "*", "**", "&", "~", "?", "!", "(", "[", "{", ".")
+    return False
+
+
+def starts_type(tok: Token) -> bool:
+    """Tokens that can begin the element type in ``[N]T`` / ``[]T``."""
+    k = tok.kind
+    if k == "ident" or k == "builtin":
+        return True
+    if k == "kw":
+        return tok.text in ("fn", "struct", "enum", "union", "linear", "type", "extern")
+    if k == "punct":
+        # `**` is deliberately absent: `[0] ** 4096` is array repetition.
+        return tok.text in ("*", "&", "?", "[", "(")
+    return False
+
+
+def is_type_decl_start(tok: Token) -> bool:
+    return tok_is(tok, "struct") or tok_is(tok, "enum") or tok_is(tok, "union") or tok_is(tok, "linear")
+
+
+def is_struct_lit_type(e: ast.Expr) -> bool:
+    """Expressions that may be followed by ``{ ... }`` as a struct literal (D-039)."""
+    if isinstance(e, ast.Name):
+        return True
+    if isinstance(e, ast.Field):
+        return True
+    if isinstance(e, ast.Call):
+        return True
+    if isinstance(e, ast.BuiltinCall):
+        return True
+    return False
+
+
+def is_block_like(e: ast.Expr) -> bool:
+    """Expressions ending in a `}`: a match arm with such a body needs no comma."""
+    if isinstance(e, ast.Block):
+        return True
+    if isinstance(e, ast.If):
+        return True
+    if isinstance(e, ast.Match):
+        return True
+    if isinstance(e, ast.While):
+        return True
+    if isinstance(e, ast.For):
+        return True
+    if isinstance(e, ast.Loop):
+        return True
+    return False
+
+
+def all_digits(s: str) -> bool:
+    if s == "":
+        return False
+    for c in s:
+        if c < "0" or c > "9":
+            return False
+    return True
+
+
+def closer_of(opener: str) -> str:
+    if opener == "(":
+        return ")"
+    if opener == "[":
+        return "]"
+    return "}"
+
+
+def opener_of(closer: str) -> str:
+    if closer == ")":
+        return "("
+    if closer == "]":
+        return "["
+    return "{"
+
+
+class Parser:
+    def __init__(self, src: SourceFile, tokens: list[Token], diags: Diagnostics):
+        self.src = src
+        self.tokens = tokens
+        self.pos = 0
+        self.diags = diags
+        self.prev_end = 0
+        # Opening delimiters consumed and not yet closed (innermost last);
+        # used to point S005 at the unclosed delimiter.
+        self.open_stack: list[Token] = []
+        self.eof_reported = False
+        # D-002 newline rules apply only outside `(...)` / `[...]` (D-038).
+        self.nl_sensitive = True
+        # Attributes not followed by any item (e.g. a trailing `@link("z")`).
+        self.module_attrs: list[ast.Attribute] = []
+        # Name of the construct whose head is being parsed (`if`, `while`,
+        # `match`, `for`), for the struct-literal-in-head hint; "" elsewhere.
+        self.head_kw = ""
+
+    # ------------------------------------------------------------------
+    # Token helpers
+
+    def cur(self) -> Token:
+        return self.tokens[self.pos]
+
+    def peek(self, k: int) -> Token:
+        j = self.pos + k
+        if j >= len(self.tokens):
+            j = len(self.tokens) - 1
+        return self.tokens[j]
+
+    def at(self, text: str) -> bool:
+        return tok_is(self.tokens[self.pos], text)
+
+    def at_eof(self) -> bool:
+        return self.tokens[self.pos].kind == "eof"
+
+    def at_newline(self) -> bool:
+        """True if the current token starts a line and newlines are significant here."""
+        return self.nl_sensitive and self.tokens[self.pos].nl_before
+
+    def advance(self) -> Token:
+        t = self.tokens[self.pos]
+        if t.kind != "eof":
+            self.pos += 1
+            self.prev_end = t.span.end
+        if t.kind == "punct":
+            if t.text == "(" or t.text == "[" or t.text == "{":
+                self.open_stack.append(t)
+            elif t.text == ")" or t.text == "]" or t.text == "}":
+                want = opener_of(t.text)
+                k = len(self.open_stack) - 1
+                while k >= 0 and self.open_stack[k].text != want:
+                    k -= 1
+                if k >= 0:
+                    del self.open_stack[k:]
+        return t
+
+    def accept(self, text: str) -> Token | None:
+        if self.at(text):
+            return self.advance()
+        return None
+
+    def span_from(self, start: int) -> Span:
+        end = self.prev_end
+        if end < start:
+            end = start
+        return Span(self.src, start, end)
+
+    def start_offset(self) -> int:
+        return self.tokens[self.pos].span.start
+
+    # ------------------------------------------------------------------
+    # Errors
+
+    def report(self, code: str, message: str, span: Span, label: str = "") -> None:
+        """Report without aborting the current construct."""
+        self.diags.error(code, message, span, label=label)
+
+    def fail(self, message: str, code: str = "S001", span: Span | None = None, label: str = "") -> None:
+        """Report a syntax error at the current token (or ``span``) and raise ParseError."""
+        if span is None:
+            t = self.cur()
+            if t.kind == "eof":
+                self.fail_eof(message)
+            span = t.span
+        self.diags.error(code, message, span, label=label)
+        raise ParseError()
+
+    def fail_expected(self, what: str) -> None:
+        self.fail(f"expected {what}, found {describe(self.cur())}")
+
+    def fail_eof(self, context: str) -> None:
+        """Unexpected end of file: S005 at the innermost unclosed delimiter (D-042)."""
+        if not self.eof_reported:
+            self.eof_reported = True
+            eof = self.cur()
+            notes = []
+            if context != "":
+                notes.append(context)
+            if self.open_stack:
+                o = self.open_stack[len(self.open_stack) - 1]
+                self.diags.error(
+                    "S005",
+                    f"unclosed delimiter `{o.text}`",
+                    o.span,
+                    label="this delimiter is never closed",
+                    secondary=[Label(eof.span, "end of file reached here")],
+                    notes=notes,
+                )
+            else:
+                self.diags.error("S005", "unexpected end of file", eof.span, notes=notes)
+        raise ParseError()
+
+    def expect(self, text: str) -> Token:
+        if self.at(text):
+            return self.advance()
+        self.fail_expected(f"`{text}`")
+        raise ParseError()  # not reached
+
+    def expect_close(self, text: str, what: str = "") -> Token:
+        if self.at(text):
+            return self.advance()
+        if what == "":
+            what = f"`{text}`"
+        self.fail_expected(what)
+        raise ParseError()  # not reached
+
+    def expect_ident(self, what: str = "identifier") -> Token:
+        t = self.cur()
+        if t.kind == "ident":
+            return self.advance()
+        self.fail_expected(what)
+        raise ParseError()  # not reached
+
+    def at_item_start(self) -> bool:
+        t = self.cur()
+        if t.kind == "builtin":
+            return True
+        if t.kind == "kw" and t.text in ITEM_KEYWORDS:
+            return True
+        if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
+            return True
+        return False
+
+    def recover(self, start_pos: int, mark: int, mode: str) -> None:
+        """Skip tokens after a ParseError.
+
+        ``mode``: ``"item"`` (stop before the next item keyword at a line
+        start), ``"stmt"`` (stop at a line start or before the enclosing
+        ``}``), ``"member"`` / ``"arm"`` (as stmt, and also after a ``,``).
+        Delimiters opened by the failed construct (``open_stack[mark:]``) are
+        skipped as balanced groups.
+        """
+        self.nl_sensitive = True
+        local: list[str] = []
+        k = mark
+        while k < len(self.open_stack):
+            local.append(self.open_stack[k].text)
+            k += 1
+        while True:
+            t = self.cur()
+            if t.kind == "eof":
+                break
+            progressed = self.pos > start_pos
+            if not local and progressed and t.nl_before:
+                if mode != "item" or self.at_item_start():
+                    break
+            if mode == "item" and progressed and t.nl_before and t.span.col == 1 and self.at_item_start():
+                # An item keyword in column 1 ends recovery even if the failed
+                # item left a delimiter open (`fn b( {}`).
+                break
+            is_punct = t.kind == "punct"
+            if is_punct and (t.text == "(" or t.text == "[" or t.text == "{"):
+                local.append(t.text)
+            elif is_punct and (t.text == ")" or t.text == "]" or t.text == "}"):
+                want = opener_of(t.text)
+                j = len(local) - 1
+                while j >= 0 and local[j] != want:
+                    j -= 1
+                if j >= 0:
+                    del local[j:]
+                elif t.text == "}" and mode != "item":
+                    # Closes the enclosing block / body: stop before it.
+                    break
+            self.advance()
+            if (mode == "arm" or mode == "member") and is_punct and t.text == "," and not local:
+                break
+        del self.open_stack[mark:]
+
+    # ------------------------------------------------------------------
+    # Module and items
+
+    def parse_module(self) -> ast.Module:
+        items: list[ast.Item] = []
+        while not self.at_eof():
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                item = self.parse_item()
+                if item is not None:
+                    items.append(item)
+            except ParseError:
+                self.recover(start_pos, mark, "item")
+        return ast.Module(
+            span=Span(self.src, 0, len(self.src.text)),
+            path=self.src.path,
+            items=items,
+            attrs=self.module_attrs,
+        )
+
+    def parse_attributes(self) -> list[ast.Attribute]:
+        attrs: list[ast.Attribute] = []
+        while self.cur().kind == "builtin":
+            attrs.append(self.parse_attribute())
+        return attrs
+
+    def parse_attribute(self) -> ast.Attribute:
+        t = self.advance()
+        args: list[ast.Expr] = []
+        kwargs: list[tuple[str, ast.Expr]] = []
+        if self.at("("):
+            self.parse_builtin_args(args, kwargs)
+        return ast.Attribute(span=self.span_from(t.span.start), name=str(t.value), args=args, kwargs=kwargs)
+
+    def parse_builtin_args(self, args: list[ast.Expr], kwargs: list[tuple[str, ast.Expr]]) -> None:
+        """``( [arg {, arg} [,]] )`` where ``arg`` is ``expr`` or ``name = expr``."""
+        self.expect("(")
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        while not self.at(")"):
+            t = self.cur()
+            if t.kind == "ident" and tok_is(self.peek(1), "="):
+                self.advance()
+                self.advance()
+                kwargs.append((t.text, self.parse_expr(0, False)))
+            else:
+                if kwargs:
+                    self.fail("positional argument after keyword argument")
+                args.append(self.parse_expr(0, False))
+            if not self.accept(","):
+                break
+        self.expect_close(")", "`,` or `)`")
+        self.nl_sensitive = saved
+
+    def parse_item(self) -> ast.Item | None:
+        first = self.cur()
+        start = first.span.start
+        doc = first.doc
+        attrs = self.parse_attributes()
+        if self.at_eof():
+            if attrs:
+                # Module-level directives with no item after them (D-041).
+                for a in attrs:
+                    self.module_attrs.append(a)
+                return None
+            return None
+        is_pub = False
+        if self.accept("pub"):
+            is_pub = True
+        t = self.cur()
+        if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
+            return self.parse_fn_decl(start, is_pub, attrs, doc, False, None)
+        if self.at("const"):
+            return self.parse_const_decl(start, is_pub, attrs, doc)
+        if self.at("import"):
+            return self.parse_import(start, is_pub, attrs, doc)
+        if self.at("extern"):
+            return self.parse_extern_block(start, is_pub, attrs, doc)
+        if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
+            self.advance()
+            name_tok = self.advance()
+            body = self.parse_block()
+            return ast.TestDecl(
+                span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc,
+                name=bytes_to_str(name_tok.value), body=body,
+            )
+        if self.at("comptime") and tok_is(self.peek(1), "{"):
+            self.advance()
+            body = self.parse_block(False, True, -1)
+            return ast.ComptimeItem(span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc, body=body)
+        if t.kind == "ident":
+            expr = self.parse_expr(0, False)
+            if not isinstance(expr, ast.Call):
+                self.fail(
+                    "expected an item; only macro calls may appear as expressions at module level",
+                    "S008",
+                    expr.span,
+                )
+            return ast.MacroItem(span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc, expr=expr)
+        if t.kind == "kw" and t.text in STATEMENT_KEYWORDS:
+            self.fail(f"`{t.text}` is not allowed at module level; expected an item", "S008")
+        self.fail_expected("an item (`fn`, `const`, `import`, `extern`, `test`, `comptime`)")
+        return None  # not reached
+
+    def parse_fn_decl(
+        self,
+        start: int,
+        is_pub: bool,
+        attrs: list[ast.Attribute],
+        doc: str | None,
+        in_extern: bool,
+        abi: str | None,
+    ) -> ast.FnDecl:
+        is_unsafe = False
+        if self.accept("unsafe"):
+            is_unsafe = True
+        self.expect("fn")
+        name_tok = self.expect_ident("function name")
+        params, variadic = self.parse_params(in_extern)
+        ret: ast.Expr | None = None
+        body: ast.Block | None = None
+        if in_extern:
+            if self.extern_ret_follows():
+                ret = self.parse_type()
+        else:
+            if not self.at("{"):
+                ret = self.parse_type()
+            body = self.parse_block()
+        return ast.FnDecl(
+            span=self.span_from(start),
+            is_pub=is_pub,
+            attrs=attrs,
+            doc=doc,
+            name=name_tok.text,
+            name_span=name_tok.span,
+            params=params,
+            ret=ret,
+            body=body,
+            is_unsafe=is_unsafe,
+            is_extern=in_extern,
+            is_variadic=variadic,
+            abi=abi,
+        )
+
+    def extern_ret_follows(self) -> bool:
+        """An extern fn has a return type iff a type starts on the same line."""
+        t = self.cur()
+        if not can_start_expr(t):
+            return False
+        if t.nl_before:
+            return False
+        if tok_is(t, "fn") and self.peek(1).kind == "ident":
+            return False
+        return True
+
+    def parse_params(self, allow_variadic: bool) -> tuple[list[ast.Param], bool]:
+        self.expect("(")
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        params: list[ast.Param] = []
+        variadic = False
+        while not self.at(")"):
+            if self.at("..."):
+                t = self.advance()
+                if not allow_variadic:
+                    self.report("S001", "variadic `...` parameters are only allowed in extern functions", t.span)
+                variadic = True
+                self.accept(",")
+                if not self.at(")"):
+                    self.fail_expected("`)` after `...`")
+                break
+            params.append(self.parse_param())
+            if not self.accept(","):
+                break
+        self.expect_close(")", "`,` or `)`")
+        self.nl_sensitive = saved
+        return params, variadic
+
+    def parse_param(self) -> ast.Param:
+        start = self.start_offset()
+        is_comptime = False
+        if self.accept("comptime"):
+            is_comptime = True
+        name_tok = self.expect_ident("parameter name")
+        self.expect(":")
+        ty = self.parse_type()
+        return ast.Param(
+            span=self.span_from(start),
+            name=name_tok.text,
+            name_span=name_tok.span,
+            ty=ty,
+            is_comptime=is_comptime,
+        )
+
+    def parse_type(self) -> ast.Expr:
+        """A type expression: any expression, without struct literals."""
+        return self.parse_expr(0, True)
+
+    def parse_const_decl(self, start: int, is_pub: bool, attrs: list[ast.Attribute], doc: str | None) -> ast.ConstDecl:
+        self.expect("const")
+        name_tok = self.expect_ident("constant name")
+        ty: ast.Expr | None = None
+        if self.accept(":"):
+            ty = self.parse_type()
+        self.expect("=")
+        value = self.parse_expr(0, False)
+        return ast.ConstDecl(
+            span=self.span_from(start),
+            is_pub=is_pub,
+            attrs=attrs,
+            doc=doc,
+            name=name_tok.text,
+            name_span=name_tok.span,
+            ty=ty,
+            value=value,
+        )
+
+    def parse_import(self, start: int, is_pub: bool, attrs: list[ast.Attribute], doc: str | None) -> ast.ImportDecl:
+        self.expect("import")
+        path: list[str] = []
+        relative = False
+        if self.at(".") and tok_is(self.peek(1), "/"):
+            self.advance()
+            self.advance()
+            relative = True
+        elif self.at("..") and tok_is(self.peek(1), "/"):
+            relative = True
+        if relative:
+            while self.at("..") and tok_is(self.peek(1), "/"):
+                self.advance()
+                self.advance()
+                path.append("..")
+            path.append(self.expect_ident("module name").text)
+            while self.accept("/"):
+                path.append(self.expect_ident("module name").text)
+        else:
+            path.append(self.expect_ident("module path").text)
+            while self.accept("."):
+                path.append(self.expect_ident("module name").text)
+        alias: str | None = None
+        if self.accept("as"):
+            alias = self.expect_ident("import alias").text
+        return ast.ImportDecl(
+            span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc,
+            path=path, relative=relative, alias=alias,
+        )
+
+    def parse_extern_block(
+        self, start: int, is_pub: bool, attrs: list[ast.Attribute], doc: str | None
+    ) -> ast.ExternBlock:
+        self.expect("extern")
+        abi_tok = self.cur()
+        if abi_tok.kind != "str":
+            self.fail_expected('an ABI string such as `"c"`')
+        self.advance()
+        abi = bytes_to_str(abi_tok.value)
+        self.expect("{")
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        fns: list[ast.FnDecl] = []
+        while not self.at("}") and not self.at_eof():
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                first = self.cur()
+                fstart = first.span.start
+                fdoc = first.doc
+                fattrs = self.parse_attributes()
+                fpub = False
+                if self.accept("pub"):
+                    fpub = True
+                if not self.at("fn"):
+                    self.fail_expected("`fn` declaration in extern block")
+                fns.append(self.parse_fn_decl(fstart, fpub, fattrs, fdoc, True, abi))
+            except ParseError:
+                self.recover(start_pos, mark, "stmt")
+        self.expect_close("}")
+        self.nl_sensitive = saved
+        return ast.ExternBlock(span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc, abi=abi, fns=fns)
+
+    # ------------------------------------------------------------------
+    # Blocks and statements
+
+    def parse_block(self, is_unsafe: bool = False, is_comptime: bool = False, start: int = -1) -> ast.Block:
+        open_tok = self.expect("{")
+        if start < 0:
+            start = open_tok.span.start
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        saved_head = self.head_kw
+        self.head_kw = ""
+        stmts: list[ast.Stmt] = []
+        while not self.at("}") and not self.at_eof():
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                stmt = self.parse_stmt()
+                if stmt is not None:
+                    stmts.append(stmt)
+            except ParseError:
+                self.recover(start_pos, mark, "stmt")
+        close = self.expect_close("}")
+        self.nl_sensitive = saved
+        self.head_kw = saved_head
+        tail: ast.Expr | None = None
+        if stmts:
+            last = stmts[len(stmts) - 1]
+            if isinstance(last, ast.ExprStmt):
+                stmts.pop()
+                tail = last.expr
+        return ast.Block(
+            span=self.span_from(start),
+            stmts=stmts,
+            tail=tail,
+            end_span=close.span,
+            is_unsafe=is_unsafe,
+            is_comptime=is_comptime,
+        )
+
+    def parse_stmt(self) -> ast.Stmt | None:
+        t = self.cur()
+        start = t.span.start
+        if self.at(";"):
+            self.advance()
+            self.report("S001", "unexpected `;` (Charmi does not use semicolons)", t.span)
+            return None
+        if self.at("let"):
+            return self.parse_let()
+        if self.at("var"):
+            return self.parse_var()
+        if self.at("const"):
+            decl = self.parse_const_decl(start, False, [], t.doc)
+            return ast.ConstStmt(span=decl.span, decl=decl)
+        if self.at("defer"):
+            self.advance()
+            if not self.at("{"):
+                self.fail_expected("`{` after `defer`")
+            body = self.parse_block()
+            return ast.Defer(span=self.span_from(start), body=body)
+        if self.at("pub") or self.at("import") or self.at("extern"):
+            self.fail(f"`{t.text}` is only allowed at module level", "S008")
+        if self.at("fn") and self.peek(1).kind == "ident":
+            self.fail("nested function declarations are not supported; use a closure or a module-level fn", "S008")
+        if self.at("unsafe") and tok_is(self.peek(1), "fn"):
+            self.fail("nested function declarations are not supported", "S008")
+        if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
+            self.fail("`test` blocks are only allowed at module level", "S008")
+        expr = self.parse_expr(0, False)
+        op = self.cur()
+        if op.kind == "punct" and op.text in ASSIGN_OPS:
+            self.advance()
+            value = self.parse_expr(0, False)
+            return ast.Assign(span=self.span_from(start), target=expr, op=op.text, value=value,
+                              op_span=op.span)
+        return ast.ExprStmt(span=expr.span, expr=expr)
+
+    def parse_let(self) -> ast.Let:
+        start = self.advance().span.start
+        pattern = self.parse_pattern()
+        ty: ast.Expr | None = None
+        if self.accept(":"):
+            ty = self.parse_type()
+        self.expect("=")
+        value = self.parse_expr(0, False)
+        return ast.Let(span=self.span_from(start), pattern=pattern, ty=ty, value=value)
+
+    def parse_var(self) -> ast.Var:
+        start = self.advance().span.start
+        name_tok = self.expect_ident("variable name")
+        ty: ast.Expr | None = None
+        if self.accept(":"):
+            ty = self.parse_type()
+        self.expect("=")
+        value = self.parse_expr(0, False)
+        return ast.Var(span=self.span_from(start), name=name_tok.text, name_span=name_tok.span, ty=ty, value=value)
+
+    # ------------------------------------------------------------------
+    # Expressions
+
+    def parse_expr(self, min_bp: int, no_struct: bool) -> ast.Expr:
+        """Pratt loop.  ``no_struct`` forbids ``T { ... }`` struct literals
+        outside parentheses (if/while/match/for heads, return types)."""
+        lhs = self.parse_unary(no_struct)
+        nonassoc_level = -1
+        # One error per chain: `a < b < c < d` is one mistake (D-042).
+        chain_reported = False
+        while True:
+            t = self.cur()
+            if tok_is(t, "as"):
+                if CAST_BP < min_bp:
+                    break
+                self.advance()
+                ty = self.parse_unary(no_struct)
+                lhs = ast.Cast(span=self.span_from(lhs.span.start), expr=lhs, ty=ty)
+                nonassoc_level = -1
+                continue
+            op = ""
+            if t.kind == "punct" and t.text in BINARY_BP:
+                op = t.text
+            elif t.kind == "kw" and (t.text == "and" or t.text == "or"):
+                op = t.text
+            if op == "":
+                break
+            if t.nl_before and self.nl_sensitive and op in NEWLINE_BREAKING_OPS:
+                break
+            # C-style `&&` / `||` (two adjacent tokens, D-037): report once
+            # and continue as `and` / `or` so the rest parses normally.
+            c_style = ""
+            if op == "&" or op == "|":
+                n = self.peek(1)
+                if tok_is(n, op) and n.span.start == t.span.end:
+                    c_style = op + op
+                    if op == "&":
+                        op = "and"
+                    else:
+                        op = "or"
+            bp = BINARY_BP[op]
+            if bp < min_bp:
+                break
+            self.advance()
+            if c_style != "":
+                second = self.advance()
+                self.report("S001", f"`{c_style}` is not a Charmi operator; use `{op}`",
+                            Span(t.span.file, t.span.start, second.span.end), label=f"write `{op}`")
+            if bp == nonassoc_level and not chain_reported:
+                chain_reported = True
+                if bp == COMPARE_BP:
+                    self.report(
+                        "S007",
+                        "comparison operators cannot be chained",
+                        t.span,
+                        label="second comparison here",
+                    )
+                else:
+                    self.report("S001", "range operator `..` cannot be chained", t.span)
+            rhs = self.parse_expr(bp + 1, no_struct)
+            lhs = ast.Binary(span=self.span_from(lhs.span.start), op=op, lhs=lhs, rhs=rhs, op_span=t.span)
+            if bp == COMPARE_BP or bp == RANGE_BP:
+                nonassoc_level = bp
+            else:
+                nonassoc_level = -1
+                chain_reported = False
+        return lhs
+
+    def parse_unary(self, no_struct: bool) -> ast.Expr:
+        t = self.cur()
+        start = t.span.start
+        if tok_is(t, "-") or tok_is(t, "~") or tok_is(t, "not") or tok_is(t, "try"):
+            self.advance()
+            operand = self.parse_unary(no_struct)
+            return ast.Unary(span=self.span_from(start), op=t.text, operand=operand)
+        if tok_is(t, "&"):
+            self.advance()
+            op = "&"
+            if self.accept("mut"):
+                op = "&mut"
+            operand = self.parse_unary(no_struct)
+            return ast.Unary(span=self.span_from(start), op=op, operand=operand)
+        if tok_is(t, "*"):
+            self.advance()
+            if self.accept("mut"):
+                pointee = self.parse_unary(no_struct)
+                return ast.PtrType(span=self.span_from(start), pointee=pointee, mut=True)
+            operand = self.parse_unary(no_struct)
+            return ast.Unary(span=self.span_from(start), op="*", operand=operand)
+        if tok_is(t, "**"):
+            # `**p` / `**T` / `**mut T`: two pointer prefixes lexed as one token.
+            self.advance()
+            inner: ast.Expr
+            if self.accept("mut"):
+                pointee = self.parse_unary(no_struct)
+                inner = ast.PtrType(span=self.span_from(start + 1), pointee=pointee, mut=True)
+            else:
+                operand = self.parse_unary(no_struct)
+                inner = ast.Unary(span=self.span_from(start + 1), op="*", operand=operand)
+            return ast.Unary(span=self.span_from(start), op="*", operand=inner)
+        if tok_is(t, "?"):
+            self.advance()
+            inner_ty = self.parse_unary(no_struct)
+            return ast.OptionalType(span=self.span_from(start), inner=inner_ty)
+        if tok_is(t, "!"):
+            self.advance()
+            ok = self.parse_unary(no_struct)
+            return ast.ErrorUnionType(span=self.span_from(start), error=None, ok=ok)
+        e: ast.Expr
+        if tok_is(t, "["):
+            node = self.parse_bracket_prefix(no_struct)
+            if not isinstance(node, ast.ArrayLit):
+                return node
+            e = self.parse_postfix(node, no_struct)
+        else:
+            e = self.parse_postfix(self.parse_primary(no_struct), no_struct)
+        if self.at("!"):
+            self.advance()
+            ok_ty = self.parse_unary(no_struct)
+            e = ast.ErrorUnionType(span=self.span_from(e.span.start), error=e, ok=ok_ty)
+        return e
+
+    def parse_bracket_prefix(self, no_struct: bool) -> ast.Expr:
+        """``[N]T``, ``[]T``, ``[]mut T`` (types) or ``[a, b]`` (array literal)."""
+        open_tok = self.advance()
+        start = open_tok.span.start
+        if self.at("]"):
+            self.advance()
+            nxt = self.cur()
+            same_line = not (nxt.nl_before and self.nl_sensitive)
+            if tok_is(nxt, "mut") and same_line:
+                self.advance()
+                elem = self.parse_unary(no_struct)
+                return ast.SliceType(span=self.span_from(start), elem=elem, mut=True)
+            if starts_type(nxt) and same_line:
+                elem = self.parse_unary(no_struct)
+                return ast.SliceType(span=self.span_from(start), elem=elem, mut=False)
+            return ast.ArrayLit(span=self.span_from(start), elems=[])
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        elems: list[ast.Expr] = [self.parse_expr(0, False)]
+        trailing_comma = False
+        while self.accept(","):
+            if self.at("]"):
+                trailing_comma = True
+                break
+            elems.append(self.parse_expr(0, False))
+        self.expect_close("]", "`,` or `]`")
+        self.nl_sensitive = saved
+        if len(elems) == 1 and not trailing_comma:
+            nxt = self.cur()
+            if starts_type(nxt) and not (nxt.nl_before and self.nl_sensitive):
+                elem = self.parse_unary(no_struct)
+                return ast.ArrayType(span=self.span_from(start), length=elems[0], elem=elem)
+        return ast.ArrayLit(span=self.span_from(start), elems=elems)
+
+    def parse_postfix(self, e: ast.Expr, no_struct: bool) -> ast.Expr:
+        while True:
+            t = self.cur()
+            line_start = t.nl_before and self.nl_sensitive
+            if tok_is(t, "(") and not line_start:
+                args = self.parse_call_args()
+                e = ast.Call(span=self.span_from(e.span.start), callee=e, args=args)
+            elif tok_is(t, "[") and not line_start:
+                e = self.parse_index(e)
+            elif tok_is(t, "."):
+                n = self.peek(1)
+                if n.kind == "ident" or n.kind == "kw":
+                    self.advance()
+                    self.advance()
+                    e = ast.Field(span=self.span_from(e.span.start), base=e, name=n.text, name_span=n.span)
+                elif n.kind == "int":
+                    self.advance()
+                    self.advance()
+                    if not all_digits(n.text):
+                        self.report("S001", "tuple field index must be a plain decimal number", n.span)
+                    e = ast.Field(span=self.span_from(e.span.start), base=e, name=n.text, name_span=n.span)
+                elif tok_is(n, "{"):
+                    break
+                else:
+                    self.advance()
+                    self.fail_expected("field name after `.`")
+            elif tok_is(t, "?"):
+                self.advance()
+                e = ast.Try(span=self.span_from(e.span.start), operand=e)
+            elif (
+                tok_is(t, "{")
+                and not no_struct
+                and not line_start
+                and is_struct_lit_type(e)
+                and self.struct_lit_ahead()
+            ):
+                e = self.parse_struct_lit(e)
+            elif (
+                tok_is(t, "{")
+                and no_struct
+                and self.head_kw != ""
+                and not line_start
+                and is_struct_lit_type(e)
+                and self.struct_lit_in_head_ahead()
+            ):
+                # `if p == P { x: 1 } {`: a block cannot start with `x:` or
+                # `x,`, so this is a struct literal the head rule forbids.
+                # Report it with the fix, then parse it as if parenthesized.
+                text = self.src.text[e.span.start:e.span.end]
+                self.diags.error(
+                    "S001",
+                    f"struct literals are not allowed in `{self.head_kw}` heads unless parenthesized",
+                    Span(self.src, e.span.start, t.span.end),
+                    label="struct literal",
+                    help=f"wrap it in parentheses: `({text} {{ ... }})` (spec 2; decisions D-039)",
+                )
+                e = self.parse_struct_lit(e)
+            else:
+                break
+        return e
+
+    def struct_lit_in_head_ahead(self) -> bool:
+        """At ``{`` in a head: ``a:`` or ``a,`` follows, which cannot start a block."""
+        a = self.peek(1)
+        if a.kind != "ident":
+            return False
+        b = self.peek(2)
+        return tok_is(b, ":") or tok_is(b, ",")
+
+    def struct_lit_ahead(self) -> bool:
+        """At ``{``: does a struct-literal body follow (``}``, ``a:``, ``a,``, ``a}``)?"""
+        a = self.peek(1)
+        if tok_is(a, "}"):
+            return True
+        if a.kind == "ident":
+            b = self.peek(2)
+            return tok_is(b, ":") or tok_is(b, ",") or tok_is(b, "}")
+        return False
+
+    def parse_call_args(self) -> list[ast.Expr]:
+        self.expect("(")
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        args: list[ast.Expr] = []
+        while not self.at(")"):
+            args.append(self.parse_expr(0, False))
+            if not self.accept(","):
+                break
+        self.expect_close(")", "`,` or `)`")
+        self.nl_sensitive = saved
+        return args
+
+    def parse_index(self, base: ast.Expr) -> ast.Expr:
+        self.advance()  # [
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        result: ast.Expr
+        if self.at(".."):
+            self.advance()
+            hi: ast.Expr | None = None
+            if not self.at("]"):
+                hi = self.parse_expr(RANGE_BP + 1, False)
+            self.expect_close("]")
+            result = ast.SliceExpr(span=self.span_from(base.span.start), base=base, lo=None, hi=hi)
+        else:
+            lo = self.parse_expr(RANGE_BP + 1, False)
+            if self.accept(".."):
+                hi2: ast.Expr | None = None
+                if not self.at("]"):
+                    hi2 = self.parse_expr(RANGE_BP + 1, False)
+                self.expect_close("]")
+                result = ast.SliceExpr(span=self.span_from(base.span.start), base=base, lo=lo, hi=hi2)
+            else:
+                self.expect_close("]")
+                result = ast.Index(span=self.span_from(base.span.start), base=base, index=lo)
+        self.nl_sensitive = saved
+        return result
+
+    def parse_struct_lit(self, ty: ast.Expr) -> ast.StructLit:
+        self.expect("{")
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        fields: list[ast.FieldInit] = []
+        while not self.at("}"):
+            name_tok = self.expect_ident("field name")
+            value: ast.Expr
+            if self.accept(":"):
+                value = self.parse_expr(0, False)
+            else:
+                value = ast.Name(span=name_tok.span, ident=name_tok.text)
+            fields.append(
+                ast.FieldInit(
+                    span=self.span_from(name_tok.span.start),
+                    name=name_tok.text,
+                    name_span=name_tok.span,
+                    value=value,
+                )
+            )
+            if not self.accept(","):
+                break
+        self.expect_close("}", "`,` or `}`")
+        self.nl_sensitive = saved
+        return ast.StructLit(span=self.span_from(ty.span.start), ty=ty, fields=fields)
+
+    def parse_value_opt(self, no_struct: bool) -> ast.Expr | None:
+        """Operand of `return`/`break`: only if it starts on the same line (D-038)."""
+        t = self.cur()
+        if not can_start_expr(t):
+            return None
+        if t.nl_before and self.nl_sensitive:
+            return None
+        return self.parse_expr(0, no_struct)
+
+    def parse_primary(self, no_struct: bool) -> ast.Expr:
+        t = self.cur()
+        start = t.span.start
+        k = t.kind
+        if k == "int":
+            self.advance()
+            return ast.IntLit(span=t.span, value=int_value(t.value), suffix=t.suffix)
+        if k == "float":
+            self.advance()
+            return ast.FloatLit(span=t.span, value=float_value(t.value), suffix=t.suffix)
+        if k == "str":
+            self.advance()
+            return ast.StrLit(span=t.span, value=bytes_value(t.value), is_raw=t.is_raw)
+        if k == "char":
+            self.advance()
+            return ast.CharLit(span=t.span, value=int_value(t.value), is_byte=t.is_byte)
+        if k == "ident":
+            if t.text == "inline" and tok_is(self.peek(1), "for"):
+                self.advance()
+                return self.parse_for(start, True)
+            self.advance()
+            return ast.Name(span=t.span, ident=t.text)
+        if k == "builtin":
+            return self.parse_builtin_expr()
+        if k == "kw":
+            w = t.text
+            if w == "true" or w == "false":
+                self.advance()
+                return ast.BoolLit(span=t.span, value=(w == "true"))
+            if w == "null":
+                self.advance()
+                return ast.NullLit(span=t.span)
+            if w == "type":
+                self.advance()
+                return ast.Name(span=t.span, ident="type")
+            if w == "if":
+                return self.parse_if(start, False)
+            if w == "match":
+                return self.parse_match()
+            if w == "while":
+                self.advance()
+                cond = self.parse_head("while")
+                body = self.parse_block()
+                return ast.While(span=self.span_from(start), cond=cond, body=body)
+            if w == "for":
+                return self.parse_for(start, False)
+            if w == "loop":
+                self.advance()
+                body = self.parse_block()
+                return ast.Loop(span=self.span_from(start), body=body)
+            if w == "break":
+                self.advance()
+                value = self.parse_value_opt(no_struct)
+                return ast.Break(span=self.span_from(start), value=value)
+            if w == "continue":
+                self.advance()
+                return ast.Continue(span=t.span)
+            if w == "return":
+                self.advance()
+                nxt = self.cur()
+                rvalue = self.parse_value_opt(no_struct)
+                ret = ast.Return(span=self.span_from(start), value=rvalue)
+                if rvalue is None and can_start_expr(nxt) and nxt.nl_before and not tok_is(nxt, "}"):
+                    ret.value_on_next_line = True
+                return ret
+            if w == "comptime":
+                return self.parse_comptime(no_struct)
+            if w == "unsafe":
+                self.advance()
+                if not self.at("{"):
+                    self.fail_expected("`{` after `unsafe`")
+                return self.parse_block(True, False, start)
+            if w == "fn":
+                n = self.peek(1)
+                if tok_is(n, "|"):
+                    return self.parse_closure()
+                if tok_is(n, "("):
+                    return self.parse_fn_type(start, False)
+                self.advance()
+                self.fail_expected("`(` (function type) or `|` (closure) after `fn`")
+            if w == "struct" or w == "enum" or w == "union" or w == "linear":
+                return self.parse_type_decl_expr(start, [])
+            if w == "quote":
+                return self.parse_quote()
+            if w == "extern":
+                self.advance()
+                abi_tok = self.cur()
+                if abi_tok.kind != "str":
+                    self.fail_expected('an ABI string such as `"c"`')
+                self.advance()
+                if bytes_to_str(abi_tok.value) != "c":
+                    self.report("S001", 'only the `"c"` ABI is supported for function types', abi_tok.span)
+                if not self.at("fn"):
+                    self.fail_expected("`fn` after `extern \"c\"`")
+                return self.parse_fn_type(start, True)
+        if k == "punct":
+            if t.text == "(":
+                return self.parse_paren()
+            if t.text == "{":
+                return self.parse_block()
+            if t.text == ".":
+                return self.parse_dot_name()
+        self.fail_expected("expression")
+        raise ParseError()  # not reached
+
+    def parse_paren(self) -> ast.Expr:
+        open_tok = self.advance()
+        start = open_tok.span.start
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        if self.at(")"):
+            self.fail("`()` is not a value; write `{}` for the void value")
+        first = self.parse_expr(0, False)
+        if self.at(","):
+            elems: list[ast.Expr] = [first]
+            while self.accept(","):
+                if self.at(")"):
+                    break
+                elems.append(self.parse_expr(0, False))
+            self.expect_close(")", "`,` or `)`")
+            self.nl_sensitive = saved
+            return ast.Tuple(span=self.span_from(start), elems=elems)
+        self.expect_close(")")
+        self.nl_sensitive = saved
+        return ast.Paren(span=self.span_from(start), inner=first)
+
+    def parse_dot_name(self) -> ast.Expr:
+        dot = self.advance()
+        start = dot.span.start
+        if self.at("{"):
+            self.advance()
+            saved = self.nl_sensitive
+            self.nl_sensitive = False
+            elems: list[ast.Expr] = []
+            while not self.at("}"):
+                elems.append(self.parse_expr(0, False))
+                if not self.accept(","):
+                    break
+            self.expect_close("}", "`,` or `}`")
+            self.nl_sensitive = saved
+            return ast.DotName(span=self.span_from(start), ident=None, elems=elems)
+        n = self.cur()
+        if n.kind == "ident" or n.kind == "kw":
+            self.advance()
+            return ast.DotName(span=self.span_from(start), ident=n.text)
+        self.fail_expected("a name or `{` after `.`")
+        raise ParseError()  # not reached
+
+    def attrs_before_type_ahead(self) -> bool:
+        """At a builtin token: is this a run of attributes before ``struct``/``enum``/``union``?"""
+        j = self.pos
+        while self.tokens[j].kind == "builtin":
+            j += 1
+            if tok_is(self.tokens[j], "("):
+                depth = 0
+                while True:
+                    tj = self.tokens[j]
+                    if tj.kind == "eof":
+                        return False
+                    if tok_is(tj, "(") or tok_is(tj, "[") or tok_is(tj, "{"):
+                        depth += 1
+                    elif tok_is(tj, ")") or tok_is(tj, "]") or tok_is(tj, "}"):
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+        return is_type_decl_start(self.tokens[j])
+
+    def parse_builtin_expr(self) -> ast.Expr:
+        start = self.start_offset()
+        if self.attrs_before_type_ahead():
+            attrs = self.parse_attributes()
+            return self.parse_type_decl_expr(start, attrs)
+        t = self.advance()
+        if not self.at("(") or self.at_newline():
+            self.fail(f"expected `(` after builtin `{t.text}`", "S001", t.span)
+        args: list[ast.Expr] = []
+        kwargs: list[tuple[str, ast.Expr]] = []
+        self.parse_builtin_args(args, kwargs)
+        return ast.BuiltinCall(span=self.span_from(start), name=str(t.value), args=args, kwargs=kwargs)
+
+    def parse_head(self, kw: str) -> ast.Expr:
+        """The head of ``if``/``while``/``match``/``for``: no struct literals
+        unless parenthesized (spec 2, D-039)."""
+        saved = self.head_kw
+        self.head_kw = kw
+        try:
+            e = self.parse_expr(0, True)
+        finally:
+            self.head_kw = saved
+        return e
+
+    def parse_if(self, start: int, is_comptime: bool) -> ast.If:
+        self.expect("if")
+        cond = self.parse_head("if")
+        then = self.parse_block()
+        else_: ast.Block | ast.If | None = None
+        if self.accept("else"):
+            if self.at("if"):
+                else_ = self.parse_if(self.start_offset(), is_comptime)
+            elif self.at("comptime") and tok_is(self.peek(1), "if"):
+                s = self.advance().span.start
+                else_ = self.parse_if(s, True)
+            else:
+                if not self.at("{"):
+                    self.fail_expected("`{` or `if` after `else`")
+                else_ = self.parse_block()
+        return ast.If(span=self.span_from(start), cond=cond, then=then, else_=else_, is_comptime=is_comptime)
+
+    def parse_match(self) -> ast.Match:
+        start = self.advance().span.start  # match
+        scrutinee = self.parse_head("match")
+        self.expect("{")
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        arms: list[ast.MatchArm] = []
+        while not self.at("}") and not self.at_eof():
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                arm_start = self.start_offset()
+                pattern = self.parse_pattern()
+                self.expect("=>")
+                body = self.parse_expr(0, False)
+                arms.append(ast.MatchArm(span=self.span_from(arm_start), pattern=pattern, body=body))
+                if self.accept(","):
+                    continue
+                if self.at("}"):
+                    continue
+                if is_block_like(body):
+                    continue
+                self.fail_expected("`,` or `}` after match arm")
+            except ParseError:
+                self.recover(start_pos, mark, "arm")
+        self.expect_close("}")
+        self.nl_sensitive = saved
+        return ast.Match(span=self.span_from(start), scrutinee=scrutinee, arms=arms)
+
+    def parse_for(self, start: int, is_comptime: bool) -> ast.For:
+        self.expect("for")
+        pattern = self.parse_pattern()
+        self.expect("in")
+        it = self.parse_head("for")
+        body = self.parse_block()
+        return ast.For(span=self.span_from(start), pattern=pattern, iter=it, body=body, is_comptime=is_comptime)
+
+    def parse_comptime(self, no_struct: bool) -> ast.Expr:
+        t = self.advance()  # comptime
+        start = t.span.start
+        if self.at("{"):
+            return self.parse_block(False, True, start)
+        if self.at("if"):
+            return self.parse_if(start, True)
+        if self.at("for"):
+            return self.parse_for(start, True)
+        # `comptime expr` is `comptime { expr }` (D-040).
+        e = self.parse_expr(0, no_struct)
+        end = Span(self.src, e.span.end, e.span.end)
+        return ast.Block(span=self.span_from(start), stmts=[], tail=e, end_span=end, is_comptime=True)
+
+    def parse_closure(self) -> ast.Closure:
+        start = self.advance().span.start  # fn
+        self.expect("|")
+        captures: list[ast.Capture] = []
+        while not self.at("|"):
+            cstart = self.start_offset()
+            mode = "move"
+            if self.accept("&"):
+                mode = "ref"
+                if self.accept("mut"):
+                    mode = "mut"
+            name_tok = self.expect_ident("capture name")
+            captures.append(ast.Capture(span=self.span_from(cstart), name=name_tok.text, mode=mode))
+            if not self.accept(","):
+                break
+        self.expect_close("|", "`,` or `|`")
+        params, _variadic = self.parse_params(False)
+        ret: ast.Expr | None = None
+        if not self.at("{"):
+            ret = self.parse_type()
+        body = self.parse_block()
+        return ast.Closure(span=self.span_from(start), captures=captures, params=params, ret=ret, body=body)
+
+    def parse_fn_type(self, start: int, is_extern_c: bool) -> ast.FnTypeExpr:
+        self.expect("fn")
+        self.expect("(")
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        params: list[ast.Expr] = []
+        variadic = False
+        while not self.at(")"):
+            if self.at("..."):
+                self.advance()
+                variadic = True
+                self.accept(",")
+                break
+            params.append(self.parse_expr(0, True))
+            if not self.accept(","):
+                break
+        self.expect_close(")", "`,` or `)`")
+        self.nl_sensitive = saved
+        ret: ast.Expr | None = None
+        t = self.cur()
+        if (starts_type(t) or tok_is(t, "!")) and not (t.nl_before and self.nl_sensitive):
+            ret = self.parse_unary(True)
+        return ast.FnTypeExpr(
+            span=self.span_from(start), params=params, ret=ret, is_extern_c=is_extern_c, variadic=variadic
+        )
+
+    def parse_quote(self) -> ast.Quote:
+        start = self.advance().span.start  # quote
+        self.expect("{")
+        depth = 1
+        toks: list = []
+        while True:
+            c = self.cur()
+            if c.kind == "eof":
+                self.fail_eof("in `quote { ... }`")
+            if tok_is(c, "{"):
+                depth += 1
+            elif tok_is(c, "}"):
+                depth -= 1
+                if depth == 0:
+                    self.advance()
+                    break
+            toks.append(c)
+            self.advance()
+        return ast.Quote(span=self.span_from(start), tokens=toks)
+
+    # ------------------------------------------------------------------
+    # Type declarations: struct / enum / union
+
+    def parse_type_decl_expr(self, start: int, attrs: list[ast.Attribute]) -> ast.Expr:
+        is_linear = False
+        if self.accept("linear"):
+            is_linear = True
+        if self.accept("struct"):
+            fields: list[ast.FieldDecl] = []
+            variants: list[ast.VariantDecl] = []
+            decls: list[ast.Item] = []
+            self.parse_members("struct", fields, variants, decls)
+            return ast.StructType(
+                span=self.span_from(start), fields=fields, decls=decls, is_linear=is_linear, attrs=attrs
+            )
+        if self.accept("enum"):
+            tag_ty: ast.Expr | None = None
+            if self.at("("):
+                self.advance()
+                saved = self.nl_sensitive
+                self.nl_sensitive = False
+                tag_ty = self.parse_type()
+                self.expect_close(")")
+                self.nl_sensitive = saved
+            fields2: list[ast.FieldDecl] = []
+            variants2: list[ast.VariantDecl] = []
+            decls2: list[ast.Item] = []
+            self.parse_members("enum", fields2, variants2, decls2)
+            return ast.EnumType(
+                span=self.span_from(start), tag_ty=tag_ty, variants=variants2, decls=decls2,
+                is_linear=is_linear, attrs=attrs,
+            )
+        if self.at("union"):
+            if is_linear:
+                self.fail("a union cannot be `linear`: union fields must be free")
+            self.advance()
+            fields3: list[ast.FieldDecl] = []
+            variants3: list[ast.VariantDecl] = []
+            decls3: list[ast.Item] = []
+            self.parse_members("union", fields3, variants3, decls3)
+            return ast.UnionType(span=self.span_from(start), fields=fields3, decls=decls3, attrs=attrs)
+        self.fail_expected("`struct` or `enum` after `linear`")
+        raise ParseError()  # not reached
+
+    def parse_members(
+        self,
+        kind: str,
+        fields: list[ast.FieldDecl],
+        variants: list[ast.VariantDecl],
+        decls: list[ast.Item],
+    ) -> None:
+        """Body of a struct/union (fields + decls) or enum (variants + decls)."""
+        self.expect("{")
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        while not self.at("}") and not self.at_eof():
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                first = self.cur()
+                mstart = first.span.start
+                doc = first.doc
+                attrs = self.parse_attributes()
+                is_pub = False
+                if self.accept("pub"):
+                    is_pub = True
+                t = self.cur()
+                if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
+                    decls.append(self.parse_fn_decl(mstart, is_pub, attrs, doc, False, None))
+                elif self.at("const"):
+                    decls.append(self.parse_const_decl(mstart, is_pub, attrs, doc))
+                elif kind != "enum" and t.kind == "ident" and tok_is(self.peek(1), ":"):
+                    if attrs:
+                        self.report("S001", "attributes are not allowed on fields", attrs[0].span)
+                    self.advance()
+                    self.advance()
+                    ty = self.parse_type()
+                    fields.append(
+                        ast.FieldDecl(span=self.span_from(mstart), name=t.text, name_span=t.span, ty=ty, is_pub=is_pub)
+                    )
+                    self.member_separator("field")
+                elif kind == "enum" and t.kind == "ident":
+                    if attrs:
+                        self.report("S001", "attributes are not allowed on enum variants", attrs[0].span)
+                    if is_pub:
+                        self.report("S001", "enum variants cannot be `pub`", first.span)
+                    self.advance()
+                    payload: ast.Expr | None = None
+                    if self.at("("):
+                        payload = self.parse_variant_payload()
+                    variants.append(
+                        ast.VariantDecl(span=self.span_from(t.span.start), name=t.text, name_span=t.span, payload=payload)
+                    )
+                    self.member_separator("variant")
+                elif kind == "enum":
+                    self.fail_expected("an enum variant or declaration")
+                else:
+                    self.fail_expected("a field `name: Type` or a declaration")
+            except ParseError:
+                self.recover(start_pos, mark, "member")
+        self.expect_close("}")
+        self.nl_sensitive = saved
+
+    def parse_variant_payload(self) -> ast.Expr:
+        """``(T)``; ``(A, B)`` is shorthand for ``((A, B))`` (D-040)."""
+        self.advance()  # (
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        estart = self.start_offset()
+        first = self.parse_type()
+        payload = first
+        if self.at(","):
+            elems: list[ast.Expr] = [first]
+            while self.accept(","):
+                if self.at(")"):
+                    break
+                elems.append(self.parse_type())
+            payload = ast.Tuple(span=self.span_from(estart), elems=elems)
+        self.expect_close(")", "`,` or `)`")
+        self.nl_sensitive = saved
+        return payload
+
+    def member_separator(self, what: str) -> None:
+        if self.accept(","):
+            return
+        if self.at("}"):
+            return
+        self.fail_expected(f"`,` or `}}` after {what}")
+
+    # ------------------------------------------------------------------
+    # Patterns
+
+    def parse_pattern(self) -> ast.Pattern:
+        start = self.start_offset()
+        first = self.parse_pattern_single()
+        if not self.at("|"):
+            return first
+        alts: list[ast.Pattern] = [first]
+        while self.accept("|"):
+            alts.append(self.parse_pattern_single())
+        return ast.OrPat(span=self.span_from(start), alts=alts)
+
+    def parse_pattern_single(self) -> ast.Pattern:
+        t = self.cur()
+        start = t.span.start
+        if t.kind == "ident":
+            self.advance()
+            if t.text == "_":
+                return ast.WildPat(span=t.span)
+            path: ast.Expr = ast.Name(span=t.span, ident=t.text)
+            is_path = False
+            while self.at(".") and (self.peek(1).kind == "ident" or self.peek(1).kind == "kw"):
+                self.advance()
+                n = self.advance()
+                path = ast.Field(span=self.span_from(start), base=path, name=n.text, name_span=n.span)
+                is_path = True
+            return self.parse_pattern_after_path(start, path, is_path, t.text)
+        if tok_is(t, "."):
+            n = self.peek(1)
+            if n.kind == "ident" or n.kind == "kw":
+                self.advance()
+                self.advance()
+                dpath = ast.DotName(span=self.span_from(start), ident=n.text)
+                return self.parse_pattern_after_path(start, dpath, True, "")
+            self.advance()
+            self.fail_expected("a variant name after `.`")
+        if t.kind == "int" or t.kind == "float" or t.kind == "str" or t.kind == "char":
+            lit = self.parse_primary(False)
+            return ast.LitPat(span=lit.span, value=lit)
+        if tok_is(t, "true") or tok_is(t, "false") or tok_is(t, "null"):
+            lit2 = self.parse_primary(False)
+            return ast.LitPat(span=lit2.span, value=lit2)
+        if tok_is(t, "-"):
+            n2 = self.peek(1)
+            if n2.kind == "int":
+                self.advance()
+                self.advance()
+                sp = self.span_from(start)
+                return ast.LitPat(span=sp, value=ast.IntLit(span=sp, value=-int_value(n2.value), suffix=n2.suffix))
+            if n2.kind == "float":
+                self.advance()
+                self.advance()
+                sp2 = self.span_from(start)
+                return ast.LitPat(
+                    span=sp2, value=ast.FloatLit(span=sp2, value=-float_value(n2.value), suffix=n2.suffix)
+                )
+            self.advance()
+            self.fail_expected("a number after `-` in a pattern")
+        if tok_is(t, "("):
+            self.advance()
+            saved = self.nl_sensitive
+            self.nl_sensitive = False
+            if self.at(")"):
+                self.fail("empty tuple pattern `()` is not allowed")
+            first = self.parse_pattern()
+            if self.at(","):
+                elems: list[ast.Pattern] = [first]
+                while self.accept(","):
+                    if self.at(")"):
+                        break
+                    elems.append(self.parse_pattern())
+                self.expect_close(")", "`,` or `)`")
+                self.nl_sensitive = saved
+                return ast.TuplePat(span=self.span_from(start), elems=elems)
+            self.expect_close(")")
+            self.nl_sensitive = saved
+            return first
+        self.fail_expected("pattern")
+        raise ParseError()  # not reached
+
+    def parse_pattern_after_path(self, start: int, path: ast.Expr, is_path: bool, ident: str) -> ast.Pattern:
+        if self.at("("):
+            self.advance()
+            saved = self.nl_sensitive
+            self.nl_sensitive = False
+            if self.at(")"):
+                self.fail("empty payload pattern `()`; omit the parentheses")
+            sstart = self.start_offset()
+            sub = self.parse_pattern()
+            if self.at(","):
+                elems: list[ast.Pattern] = [sub]
+                while self.accept(","):
+                    if self.at(")"):
+                        break
+                    elems.append(self.parse_pattern())
+                sub = ast.TuplePat(span=self.span_from(sstart), elems=elems)
+            self.expect_close(")", "`,` or `)`")
+            self.nl_sensitive = saved
+            return ast.EnumPat(span=self.span_from(start), path=path, sub=sub)
+        if self.at("{") and not self.at_newline():
+            return self.parse_struct_pat(start, path)
+        if is_path:
+            return ast.EnumPat(span=self.span_from(start), path=path, sub=None)
+        return ast.BindPat(span=path.span, name=ident)
+
+    def parse_struct_pat(self, start: int, path: ast.Expr) -> ast.StructPat:
+        self.advance()  # {
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        fields: list[ast.FieldPat] = []
+        has_rest = False
+        while not self.at("}"):
+            if self.accept(".."):
+                has_rest = True
+                break
+            name_tok = self.expect_ident("field name")
+            pat: ast.Pattern
+            if self.accept(":"):
+                pat = self.parse_pattern()
+            else:
+                pat = ast.BindPat(span=name_tok.span, name=name_tok.text)
+            fields.append(
+                ast.FieldPat(
+                    span=self.span_from(name_tok.span.start),
+                    name=name_tok.text,
+                    name_span=name_tok.span,
+                    pattern=pat,
+                )
+            )
+            if not self.accept(","):
+                break
+        self.expect_close("}", "`,` or `}`")
+        self.nl_sensitive = saved
+        return ast.StructPat(span=self.span_from(start), path=path, fields=fields, has_rest=has_rest)
+
+
+# ---------------------------------------------------------------------------
+# Token value helpers (token values are typed `object`)
+
+
+def int_value(v: object) -> int:
+    if isinstance(v, int):
+        return v
+    return 0
+
+
+def float_value(v: object) -> float:
+    if isinstance(v, float):
+        return v
+    if isinstance(v, int):
+        return float(v)
+    return 0.0
+
+
+def bytes_value(v: object) -> bytes:
+    if isinstance(v, bytes):
+        return v
+    return b""
+
+
+def bytes_to_str(v: object) -> str:
+    return bytes_value(v).decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+
+
+def parse(src: SourceFile, diags: Diagnostics) -> ast.Module:
+    """Lex and parse ``src`` into an ``ast.Module`` (errors go to ``diags``)."""
+    tokens = lex(src, diags)
+    p = Parser(src, tokens, diags)
+    return p.parse_module()
+
+
+# ---------------------------------------------------------------------------
+# S-expression dump (debugging and unit tests)
+#
+# ``to_tree`` turns a node into nested lists of strings; ``sexp`` prints it on
+# one line, ``dump`` breaks long lists over several indented lines.
+
+
+def sexp(node: object, spans: bool = False) -> str:
+    return format_flat(to_tree(node, spans))
+
+
+def dump(node: object, spans: bool = False, width: int = 100) -> str:
+    return format_pretty(to_tree(node, spans), 0, width)
+
+
+def format_flat(t: object) -> str:
+    if isinstance(t, str):
+        return t
+    parts: list[str] = []
+    if isinstance(t, list):
+        for c in t:
+            parts.append(format_flat(c))
+    return "(" + " ".join(parts) + ")"
+
+
+def format_pretty(t: object, indent: int, width: int) -> str:
+    flat = format_flat(t)
+    if isinstance(t, str) or indent + len(flat) <= width:
+        return flat
+    out = "("
+    first = True
+    if isinstance(t, list):
+        for c in t:
+            if first:
+                out += format_pretty(c, indent + 1, width)
+                first = False
+            else:
+                out += "\n" + " " * (indent + 2) + format_pretty(c, indent + 2, width)
+    return out + ")"
+
+
+def head(name: str, node: ast.Node, spans: bool) -> str:
+    if spans:
+        return f"{name}@{node.span.line}:{node.span.col}"
+    return name
+
+
+def opt_tree(node: object, spans: bool) -> object:
+    if node is None:
+        return "_"
+    return to_tree(node, spans)
+
+
+def attrs_tree(attrs: list[ast.Attribute], spans: bool) -> list:
+    out: list = []
+    for a in attrs:
+        out.append(to_tree(a, spans))
+    return out
+
+
+def item_flags(item: ast.Item) -> list:
+    out: list = []
+    if item.is_pub:
+        out.append("pub")
+    return out
+
+
+def to_tree(node: object, spans: bool) -> object:
+    # -- items --
+    if isinstance(node, ast.Module):
+        t: list = [head("module", node, spans)]
+        for a in node.attrs:
+            t.append(to_tree(a, spans))
+        for it in node.items:
+            t.append(to_tree(it, spans))
+        return t
+    if isinstance(node, ast.Attribute):
+        t = [head("@" + node.name, node, spans)]
+        for e in node.args:
+            t.append(to_tree(e, spans))
+        for kw in node.kwargs:
+            t.append(["=", kw[0], to_tree(kw[1], spans)])
+        return t
+    if isinstance(node, ast.FnDecl):
+        t = [head("fn", node, spans), node.name]
+        t.extend(item_flags(node))
+        if node.is_unsafe:
+            t.append("unsafe")
+        if node.is_extern:
+            t.append("extern")
+        t.extend(attrs_tree(node.attrs, spans))
+        ps: list = ["params"]
+        for p in node.params:
+            ps.append(to_tree(p, spans))
+        if node.is_variadic:
+            ps.append("...")
+        t.append(ps)
+        t.append(opt_tree(node.ret, spans))
+        if node.body is not None:
+            t.append(to_tree(node.body, spans))
+        return t
+    if isinstance(node, ast.Param):
+        if node.is_comptime:
+            return [head("comptime", node, spans), node.name, to_tree(node.ty, spans)]
+        return [head(node.name, node, spans), to_tree(node.ty, spans)]
+    if isinstance(node, ast.ConstDecl):
+        t = [head("const", node, spans), node.name]
+        t.extend(item_flags(node))
+        t.extend(attrs_tree(node.attrs, spans))
+        t.append(opt_tree(node.ty, spans))
+        t.append(to_tree(node.value, spans))
+        return t
+    if isinstance(node, ast.ImportDecl):
+        if node.relative:
+            p = "./" + "/".join(node.path)
+        else:
+            p = ".".join(node.path)
+        t = [head("import", node, spans), p]
+        t.extend(item_flags(node))
+        if node.alias is not None:
+            t.append("as")
+            t.append(node.alias)
+        return t
+    if isinstance(node, ast.ExternBlock):
+        t = [head("extern", node, spans), '"' + node.abi + '"']
+        t.extend(item_flags(node))
+        t.extend(attrs_tree(node.attrs, spans))
+        for f in node.fns:
+            t.append(to_tree(f, spans))
+        return t
+    if isinstance(node, ast.TestDecl):
+        return [head("test", node, spans), '"' + node.name + '"', to_tree(node.body, spans)]
+    if isinstance(node, ast.ComptimeItem):
+        return [head("comptime-item", node, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.MacroItem):
+        return [head("macro", node, spans), to_tree(node.expr, spans)]
+    # -- statements --
+    if isinstance(node, ast.Let):
+        return [head("let", node, spans), to_tree(node.pattern, spans), opt_tree(node.ty, spans), to_tree(node.value, spans)]
+    if isinstance(node, ast.Var):
+        return [head("var", node, spans), node.name, opt_tree(node.ty, spans), to_tree(node.value, spans)]
+    if isinstance(node, ast.Assign):
+        return [head(node.op, node, spans), to_tree(node.target, spans), to_tree(node.value, spans)]
+    if isinstance(node, ast.ExprStmt):
+        return to_tree(node.expr, spans)
+    if isinstance(node, ast.Defer):
+        return [head("defer", node, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.ConstStmt):
+        return to_tree(node.decl, spans)
+    # -- patterns --
+    if isinstance(node, ast.WildPat):
+        return head("_", node, spans)
+    if isinstance(node, ast.BindPat):
+        return head(node.name, node, spans)
+    if isinstance(node, ast.LitPat):
+        return to_tree(node.value, spans)
+    if isinstance(node, ast.EnumPat):
+        t = [head("enumpat", node, spans), to_tree(node.path, spans)]
+        if node.sub is not None:
+            t.append(to_tree(node.sub, spans))
+        return t
+    if isinstance(node, ast.StructPat):
+        t = [head("structpat", node, spans), to_tree(node.path, spans)]
+        for fp in node.fields:
+            t.append([fp.name, to_tree(fp.pattern, spans)])
+        if node.has_rest:
+            t.append("..")
+        return t
+    if isinstance(node, ast.TuplePat):
+        t = [head("tuplepat", node, spans)]
+        for e in node.elems:
+            t.append(to_tree(e, spans))
+        return t
+    if isinstance(node, ast.OrPat):
+        t = [head("|", node, spans)]
+        for e in node.alts:
+            t.append(to_tree(e, spans))
+        return t
+    # -- expressions --
+    if isinstance(node, ast.IntLit):
+        s = str(node.value)
+        if node.suffix is not None:
+            s += node.suffix
+        return head(s, node, spans)
+    if isinstance(node, ast.FloatLit):
+        s = repr(node.value)
+        if node.suffix is not None:
+            s += node.suffix
+        return head(s, node, spans)
+    if isinstance(node, ast.StrLit):
+        if node.is_raw:
+            return [head("raw", node, spans), repr(node.value)]
+        return head(repr(node.value), node, spans)
+    if isinstance(node, ast.CharLit):
+        if node.is_byte:
+            return [head("byte", node, spans), str(node.value)]
+        return [head("char", node, spans), str(node.value)]
+    if isinstance(node, ast.BoolLit):
+        if node.value:
+            return head("true", node, spans)
+        return head("false", node, spans)
+    if isinstance(node, ast.NullLit):
+        return head("null", node, spans)
+    if isinstance(node, ast.Name):
+        return head(node.ident, node, spans)
+    if isinstance(node, ast.DotName):
+        if node.elems is None:
+            return head("." + str(node.ident), node, spans)
+        t = [head(".{}", node, spans)]
+        for e in node.elems:
+            t.append(to_tree(e, spans))
+        return t
+    if isinstance(node, ast.Field):
+        return [head(".", node, spans), to_tree(node.base, spans), node.name]
+    if isinstance(node, ast.Index):
+        return [head("index", node, spans), to_tree(node.base, spans), to_tree(node.index, spans)]
+    if isinstance(node, ast.SliceExpr):
+        return [head("slice", node, spans), to_tree(node.base, spans), opt_tree(node.lo, spans), opt_tree(node.hi, spans)]
+    if isinstance(node, ast.RawGroup):
+        return [head("rawgroup", node, spans), str(len(node.tokens))]
+    if isinstance(node, ast.Call):
+        t = [head("call", node, spans), to_tree(node.callee, spans)]
+        for e in node.args:
+            t.append(to_tree(e, spans))
+        return t
+    if isinstance(node, ast.BuiltinCall):
+        t = [head("@" + node.name, node, spans)]
+        for e in node.args:
+            t.append(to_tree(e, spans))
+        for kw in node.kwargs:
+            t.append(["=", kw[0], to_tree(kw[1], spans)])
+        return t
+    if isinstance(node, ast.Unary):
+        return [head(node.op, node, spans), to_tree(node.operand, spans)]
+    if isinstance(node, ast.Try):
+        return [head("?", node, spans), to_tree(node.operand, spans)]
+    if isinstance(node, ast.Binary):
+        return [head(node.op, node, spans), to_tree(node.lhs, spans), to_tree(node.rhs, spans)]
+    if isinstance(node, ast.Cast):
+        return [head("as", node, spans), to_tree(node.expr, spans), to_tree(node.ty, spans)]
+    if isinstance(node, ast.StructLit):
+        t = [head("structlit", node, spans), to_tree(node.ty, spans)]
+        for fi in node.fields:
+            t.append([fi.name, to_tree(fi.value, spans)])
+        return t
+    if isinstance(node, ast.ArrayLit):
+        t = [head("array", node, spans)]
+        for e in node.elems:
+            t.append(to_tree(e, spans))
+        return t
+    if isinstance(node, ast.Tuple):
+        t = [head("tuple", node, spans)]
+        for e in node.elems:
+            t.append(to_tree(e, spans))
+        return t
+    if isinstance(node, ast.Paren):
+        return [head("paren", node, spans), to_tree(node.inner, spans)]
+    if isinstance(node, ast.Block):
+        name = "block"
+        if node.is_unsafe:
+            name = "unsafe-block"
+        if node.is_comptime:
+            name = "comptime-block"
+        t = [head(name, node, spans)]
+        for st in node.stmts:
+            t.append(to_tree(st, spans))
+        if node.tail is not None:
+            t.append(["tail", to_tree(node.tail, spans)])
+        return t
+    if isinstance(node, ast.If):
+        name = "if"
+        if node.is_comptime:
+            name = "comptime-if"
+        t = [head(name, node, spans), to_tree(node.cond, spans), to_tree(node.then, spans)]
+        if node.else_ is not None:
+            t.append(to_tree(node.else_, spans))
+        return t
+    if isinstance(node, ast.Match):
+        t = [head("match", node, spans), to_tree(node.scrutinee, spans)]
+        for arm in node.arms:
+            t.append([head("arm", arm, spans), to_tree(arm.pattern, spans), to_tree(arm.body, spans)])
+        return t
+    if isinstance(node, ast.While):
+        return [head("while", node, spans), to_tree(node.cond, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.For):
+        name = "for"
+        if node.is_comptime:
+            name = "comptime-for"
+        return [head(name, node, spans), to_tree(node.pattern, spans), to_tree(node.iter, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.Loop):
+        return [head("loop", node, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.Break):
+        if node.value is None:
+            return [head("break", node, spans)]
+        return [head("break", node, spans), to_tree(node.value, spans)]
+    if isinstance(node, ast.Continue):
+        return [head("continue", node, spans)]
+    if isinstance(node, ast.Return):
+        if node.value is None:
+            return [head("return", node, spans)]
+        return [head("return", node, spans), to_tree(node.value, spans)]
+    if isinstance(node, ast.Closure):
+        caps: list = ["captures"]
+        for c in node.captures:
+            if c.mode == "ref":
+                caps.append("&" + c.name)
+            elif c.mode == "mut":
+                caps.append("&mut " + c.name)
+            else:
+                caps.append(c.name)
+        ps2: list = ["params"]
+        for p in node.params:
+            ps2.append(to_tree(p, spans))
+        return [head("closure", node, spans), caps, ps2, opt_tree(node.ret, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.Quote):
+        t = [head("quote", node, spans)]
+        for tok in node.tokens:
+            if isinstance(tok, Token):
+                t.append(tok.text)
+        return t
+    # -- type expressions --
+    if isinstance(node, ast.StructType):
+        name = "struct"
+        if node.is_linear:
+            name = "linear-struct"
+        t = [head(name, node, spans)]
+        t.extend(attrs_tree(node.attrs, spans))
+        for fd in node.fields:
+            t.append(to_tree(fd, spans))
+        for d in node.decls:
+            t.append(to_tree(d, spans))
+        return t
+    if isinstance(node, ast.FieldDecl):
+        t = [head("field", node, spans), node.name]
+        if node.is_pub:
+            t.append("pub")
+        t.append(to_tree(node.ty, spans))
+        return t
+    if isinstance(node, ast.EnumType):
+        name = "enum"
+        if node.is_linear:
+            name = "linear-enum"
+        t = [head(name, node, spans)]
+        t.extend(attrs_tree(node.attrs, spans))
+        if node.tag_ty is not None:
+            t.append(["tag", to_tree(node.tag_ty, spans)])
+        for v in node.variants:
+            t.append(to_tree(v, spans))
+        for d in node.decls:
+            t.append(to_tree(d, spans))
+        return t
+    if isinstance(node, ast.VariantDecl):
+        if node.payload is None:
+            return [head("variant", node, spans), node.name]
+        return [head("variant", node, spans), node.name, to_tree(node.payload, spans)]
+    if isinstance(node, ast.UnionType):
+        t = [head("union", node, spans)]
+        t.extend(attrs_tree(node.attrs, spans))
+        for fd in node.fields:
+            t.append(to_tree(fd, spans))
+        for d in node.decls:
+            t.append(to_tree(d, spans))
+        return t
+    if isinstance(node, ast.PtrType):
+        if node.mut:
+            return [head("*mut", node, spans), to_tree(node.pointee, spans)]
+        return [head("*", node, spans), to_tree(node.pointee, spans)]
+    if isinstance(node, ast.ArrayType):
+        return [head("arraytype", node, spans), to_tree(node.length, spans), to_tree(node.elem, spans)]
+    if isinstance(node, ast.SliceType):
+        if node.mut:
+            return [head("slicetype", node, spans), "mut", to_tree(node.elem, spans)]
+        return [head("slicetype", node, spans), to_tree(node.elem, spans)]
+    if isinstance(node, ast.OptionalType):
+        return [head("optional", node, spans), to_tree(node.inner, spans)]
+    if isinstance(node, ast.ErrorUnionType):
+        return [head("errunion", node, spans), opt_tree(node.error, spans), to_tree(node.ok, spans)]
+    if isinstance(node, ast.FnTypeExpr):
+        t = [head("fntype", node, spans)]
+        if node.is_extern_c:
+            t.append("extern-c")
+        ps3: list = ["params"]
+        for e in node.params:
+            ps3.append(to_tree(e, spans))
+        if node.variadic:
+            ps3.append("...")
+        t.append(ps3)
+        t.append(opt_tree(node.ret, spans))
+        return t
+    return "<?unknown-node>"
+
+
+def main(argv: list[str]) -> int:
+    spans = False
+    show_tokens = False
+    path: str | None = None
+    for a in argv:
+        if a == "--spans":
+            spans = True
+        elif a == "--tokens":
+            show_tokens = True
+        elif a.startswith("-") or path is not None:
+            sys.stderr.write("usage: python -m charmi0.parser FILE [--spans] [--tokens]\n")
+            return 2
+        else:
+            path = a
+    if path is None:
+        sys.stderr.write("usage: python -m charmi0.parser FILE [--spans] [--tokens]\n")
+        return 2
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write(f"error: cannot read `{path}`: {exc}\n")
+        return 2
+    src = SourceFile(path, text)
+    diags = Diagnostics()
+    try:
+        if show_tokens:
+            for tok in lex(src, diags):
+                print(format_token(tok))
+        else:
+            module = parse(src, diags)
+            print(dump(module, spans))
+    except TooManyErrors:
+        pass
+    if diags.items:
+        sys.stderr.write(diags.render("human"))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,891 @@
+"""Linearity checker on CIR (spec 4.1-4.3; docs/internals.md "CIR checkers").
+
+API: ``check_program(prog, diags)``.  Errors: L001-L006 (plus a defensive
+L011 for moves out through a reference, which sema normally reports first).
+Rules beyond the spec: decisions D-006, D-018, D-033, D-034, D-035.
+
+Model
+-----
+
+A local is *tracked* if its type is linear or affine (``&mut T`` or an
+aggregate holding one, decisions D-006).  Every tracked local is expanded
+into the **nodes** of its type tree: the local itself (path ``()``), each
+struct/tuple field (``(0,)``), fields of fields (``(0, 1)``), and so on down
+to non-aggregate leaves.  Each node has a status:
+
+* ``UNINIT`` -- no value (before the initializing assignment, after
+  ``StorageDead``);
+* ``LIVE``   -- holds a value;
+* ``MOVED``  -- the value was consumed (moved out, destructured, discarded).
+
+So "Partial(field paths)" of spec 4.3 is a struct node that is ``LIVE`` while
+some descendant nodes are ``MOVED``.  A node is an **obligation** if it must
+be consumed by itself: a ``declared_linear`` struct (it must be destructured
+or moved as a whole, even when its linear fields were moved out), or a linear
+leaf.  A non-declared struct or tuple carries no obligation of its own; its
+linear fields do.  Affine locals have no obligation nodes at all, which is
+exactly "L002 on use-after-move but no L001/L003/L004/L005" (D-006).
+
+Besides the per-node statuses each tracked local has a ``conflict`` flag: set
+after a join disagreement was reported (L003/L004); it suppresses every
+follow-up error for that local until the local is reset (``StorageLive``,
+``StorageDead``, or an assignment of the whole local).
+
+Transfer rules (operands are processed left to right, then the destination):
+
+* ``Move(p)`` of a non-copyable place: every node overlapping ``p`` must be
+  ``LIVE`` (else L002), then the subtree of ``p`` becomes ``MOVED``.
+* ``Copy(p)`` and ``Ref(p)``: every node overlapping ``p`` must be ``LIVE``
+  (else L002); no state change.
+* Places through ``ProjDeref`` access the *reference* stored at the prefix
+  before the deref: that prefix must be ``LIVE``; moving a non-copyable value
+  out through a reference is L011.
+* Assignment to ``p``: every strict ancestor of ``p`` must be ``LIVE`` (else
+  L002: assignment into a consumed value); a ``LIVE`` obligation in the
+  subtree of ``p`` is L005; then the subtree becomes ``LIVE``.  Assigning a
+  linear value through a reference always overwrites a live value: L005.
+* ``Discard(op)``: a use of ``op``; L006 if the value is linear.
+* ``Destructure(p)``: ``p`` itself must be ``LIVE`` (else L002); a ``LIVE``
+  obligation strictly inside ``p`` is L006 (a linear field bound to ``_``);
+  then the subtree becomes ``MOVED``.
+* ``StorageDead(l)``: a ``LIVE`` obligation is L001 (span = the StorageDead
+  span); the local becomes ``UNINIT``.
+* ``Return``: after the returned operand was consumed, any tracked local with
+  a ``LIVE`` obligation is L001 at the return (normally only possible for a
+  temporary, since lowering emits StorageDead for user locals and params).
+* ``Unreachable`` (after a call to a never-returning function): no checks,
+  the path never continues (decisions D-034).
+
+Joins: for each obligation node, if one incoming edge has it ``LIVE`` and
+another does not, that is L004 at a loop header (``loop_span``), L003
+otherwise (``merge_span``); the local becomes ``conflict``.  Otherwise nodes
+that differ join to ``MOVED`` (``Moved`` + ``Uninit``, D-018, and maybe-moved
+affine/free parts, which then may not be used).  Only reachable predecessors
+take part (``Function.predecessors`` ignores unreachable blocks).
+
+The dataflow runs to a fixpoint (round-robin in reverse postorder).  Join
+disagreements are reported as soon as they are seen during the iteration:
+the transfer functions are monotone, so a disagreement never disappears in
+later rounds except by being masked by a ``conflict`` -- possibly its own,
+fed back around a loop, which is why it cannot wait for the final pass.
+Instruction-level errors are reported in a final pass over the fixpoint
+states.  Each (code, local, span) is reported at most once.
+"""
+
+from __future__ import annotations
+
+from . import cir
+from . import types as T
+from .diagnostics import Diagnostics, Label, Span
+
+UNINIT = 0
+LIVE = 1
+MOVED = 2
+
+# Struct nesting deeper than this is treated as an opaque leaf (sema rejects
+# infinitely sized types, so this only guards against malformed input).
+MAX_NODE_DEPTH = 64
+
+# Safety net for the fixpoint iteration; the lattice has finite height, so
+# this is never reached on well-formed input.
+MAX_ROUNDS = 10000
+
+
+# ---------------------------------------------------------------------------
+# CFG helpers (shared with borrow.py)
+
+
+def reverse_postorder(fn: cir.Function) -> list[cir.BasicBlock]:
+    """Reachable blocks of ``fn`` in reverse postorder (iterative DFS)."""
+    visited: set[int] = set()
+    postorder: list[cir.BasicBlock] = []
+    # Stack entries: (block, index of the next successor to visit).
+    stack: list[tuple[cir.BasicBlock, int]] = [(fn.entry, 0)]
+    visited.add(fn.entry.id)
+    while stack:
+        block, i = stack[-1]
+        succs = block.successors
+        if i < len(succs):
+            stack[-1] = (block, i + 1)
+            s = succs[i]
+            if s.id not in visited:
+                visited.add(s.id)
+                stack.append((s, 0))
+        else:
+            stack.pop()
+            postorder.append(block)
+    order: list[cir.BasicBlock] = []
+    i = len(postorder) - 1
+    while i >= 0:
+        order.append(postorder[i])
+        i -= 1
+    return order
+
+
+def check_terminators(fn: cir.Function, order: list[cir.BasicBlock]) -> None:
+    """Reachable blocks must be terminated, and ``Unreachable`` may only follow
+    a call to a never-returning function (cir.py).  The checkers rely on this:
+    a path ending in ``Unreachable`` has no consumption obligations, so a
+    misplaced ``Unreachable`` could hide a dropped linear value."""
+    for b in order:
+        if b.term is None:
+            raise ValueError(f"CIR contract violation: reachable block bb{b.id} of {fn.name} has no terminator")
+        if isinstance(b.term, cir.Unreachable):
+            ok = False
+            if len(b.insts) > 0:
+                last = b.insts[len(b.insts) - 1]
+                if isinstance(last, cir.Call) and isinstance(last.func.ret, T.NeverType):
+                    ok = True
+            if not ok:
+                raise ValueError(f"CIR contract violation: bb{b.id} of {fn.name} ends in `unreachable` "
+                                 "without a preceding call to a never-returning function")
+
+
+def place_path(place: cir.Place) -> tuple[tuple[int, ...], bool]:
+    """Field-index path of ``place`` up to its first deref, and whether it derefs."""
+    path: list[int] = []
+    for p in place.proj:
+        if isinstance(p, cir.ProjDeref):
+            return tuple(path), True
+        path.append(p.index)
+    return tuple(path), False
+
+
+def place_name(fn: cir.Function, place: cir.Place) -> str:
+    """Source-like rendering of a place: ``t``, ``s.a``, ``*r``, ``(*r).f``."""
+    loc = fn.locals[place.local]
+    if loc.kind != "temp" and loc.name is not None:
+        s = loc.name
+    else:
+        s = "temporary"
+    simple = True  # s is a plain name or a field path (no leading `*`)
+    for p in place.proj:
+        if isinstance(p, cir.ProjDeref):
+            s = "*" + s
+            simple = False
+        else:
+            if not simple:
+                s = "(" + s + ")"
+                simple = True
+            if p.name:
+                s = s + "." + p.name
+            else:
+                s = s + "." + str(p.index)
+    return s
+
+
+def is_prefix(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
+    """True if path ``a`` is a prefix of (or equal to) path ``b``."""
+    if len(a) > len(b):
+        return False
+    i = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+
+def fallback_span(fn: cir.Function, block: cir.BasicBlock | None) -> Span | None:
+    if block is not None:
+        for inst in block.insts:
+            if inst.span is not None:
+                return inst.span
+        if block.term is not None and block.term.span is not None:
+            return block.term.span
+    if fn.end_span is not None:
+        return fn.end_span
+    return fn.span
+
+
+# ---------------------------------------------------------------------------
+# Tracked locals and their type trees
+
+
+class Node:
+    """One node of a tracked local's type tree."""
+
+    def __init__(self, path: tuple[int, ...], ty: T.Type, obligation: bool, display: str):
+        self.path = path
+        self.ty = ty
+        self.obligation = obligation
+        self.display = display  # source-like name: "t", "t.stream", "p.0"
+
+
+class Tracked:
+    """A local of linear or affine type, with its node tree (preorder; root first)."""
+
+    def __init__(self, index: int, local: cir.Local, linear: bool):
+        self.index = index
+        self.local = local
+        self.linear = linear
+        self.named = local.kind != "temp" and local.name is not None
+        root = local.name if self.named else "_"
+        self.nodes: list[Node] = []
+        build_nodes(local.ty, (), root, self.nodes, 0)
+
+    def node_at(self, path: tuple[int, ...]) -> int:
+        for k, n in enumerate(self.nodes):
+            if n.path == path:
+                return k
+        return -1
+
+    def effective_path(self, path: tuple[int, ...]) -> tuple[int, ...]:
+        """Longest prefix of ``path`` that is a node (projections past a leaf
+        act on the leaf)."""
+        p = path
+        while len(p) > 0 and self.node_at(p) < 0:
+            p = p[: len(p) - 1]
+        return p
+
+    def subtree(self, path: tuple[int, ...]) -> list[int]:
+        out: list[int] = []
+        for k, n in enumerate(self.nodes):
+            if is_prefix(path, n.path):
+                out.append(k)
+        return out
+
+    def strict_ancestors(self, path: tuple[int, ...]) -> list[int]:
+        out: list[int] = []
+        for k, n in enumerate(self.nodes):
+            if len(n.path) < len(path) and is_prefix(n.path, path):
+                out.append(k)
+        return out
+
+    def overlapping(self, path: tuple[int, ...]) -> list[int]:
+        out: list[int] = []
+        for k, n in enumerate(self.nodes):
+            if is_prefix(path, n.path) or is_prefix(n.path, path):
+                out.append(k)
+        return out
+
+
+def build_nodes(ty: T.Type, path: tuple[int, ...], display: str, out: list[Node], depth: int) -> None:
+    if isinstance(ty, T.StructType) and depth < MAX_NODE_DEPTH:
+        out.append(Node(path, ty, ty.declared_linear, display))
+        i = 0
+        for f in ty.fields:
+            build_nodes(f.ty, path + (i,), display + "." + f.name, out, depth + 1)
+            i += 1
+        return
+    if isinstance(ty, T.TupleType) and depth < MAX_NODE_DEPTH:
+        out.append(Node(path, ty, False, display))
+        i = 0
+        for e in ty.elems:
+            build_nodes(e, path + (i,), display + "." + str(i), out, depth + 1)
+            i += 1
+        return
+    out.append(Node(path, ty, T.is_linear(ty), display))
+
+
+# ---------------------------------------------------------------------------
+# Dataflow state
+
+
+class FnState:
+    """Per tracked local: node statuses and the conflict flag.
+
+    ``moved_at`` parallels ``status``: for a ``MOVED`` node, the span of a
+    use that consumed it on some path reaching this point (for the "consumed
+    here" labels of L002/L003, spec 8.5), else None.  It only labels
+    diagnostics: it is not part of the lattice (``equals`` ignores it), so it
+    cannot affect the fixpoint."""
+
+    def __init__(self, status: list[list[int]], conflict: list[bool],
+                 moved_at: list[list[Span | None]]):
+        self.status = status
+        self.conflict = conflict
+        self.moved_at = moved_at
+
+    def copy(self) -> "FnState":
+        status: list[list[int]] = []
+        for s in self.status:
+            status.append(list(s))
+        moved_at: list[list[Span | None]] = []
+        for m in self.moved_at:
+            moved_at.append(list(m))
+        return FnState(status, list(self.conflict), moved_at)
+
+    def equals(self, other: "FnState") -> bool:
+        return self.status == other.status and self.conflict == other.conflict
+
+
+# ---------------------------------------------------------------------------
+# The checker
+
+
+class _FnChecker:
+    def __init__(self, fn: cir.Function, diags: Diagnostics):
+        self.fn = fn
+        self.diags = diags
+        self.report = False
+        self.reported: set[tuple[str, int, Span | None]] = set()
+        self.tracked: list[Tracked] = []
+        self.index_of: dict[int, int] = {}
+        for loc in fn.locals:
+            linear = T.is_linear(loc.ty)
+            if linear or T.is_affine(loc.ty):
+                tr = Tracked(len(self.tracked), loc, linear)
+                self.index_of[loc.id] = tr.index
+                self.tracked.append(tr)
+
+    # -- state construction -------------------------------------------------
+
+    def initial_state(self) -> FnState:
+        status: list[list[int]] = []
+        conflict: list[bool] = []
+        moved_at: list[list[Span | None]] = []
+        for tr in self.tracked:
+            v = LIVE if tr.local.kind == "param" else UNINIT
+            row: list[int] = []
+            mrow: list[Span | None] = []
+            for _n in tr.nodes:
+                row.append(v)
+                mrow.append(None)
+            status.append(row)
+            moved_at.append(mrow)
+            conflict.append(False)
+        return FnState(status, conflict, moved_at)
+
+    def set_conflict(self, st: FnState, ti: int) -> None:
+        st.conflict[ti] = True
+        row = st.status[ti]
+        k = 0
+        while k < len(row):
+            row[k] = MOVED  # normalized; ignored while in conflict
+            k += 1
+
+    def reset(self, st: FnState, ti: int, value: int) -> None:
+        st.conflict[ti] = False
+        row = st.status[ti]
+        mrow = st.moved_at[ti]
+        k = 0
+        while k < len(row):
+            row[k] = value
+            mrow[k] = None
+            k += 1
+
+    def set_nodes(self, st: FnState, ti: int, nodes: list[int], value: int) -> None:
+        row = st.status[ti]
+        mrow = st.moved_at[ti]
+        for k in nodes:
+            row[k] = value
+            mrow[k] = None
+
+    def mark_moved(self, st: FnState, ti: int, nodes: list[int], span: Span | None) -> None:
+        """``nodes`` were consumed by the use at ``span``."""
+        row = st.status[ti]
+        mrow = st.moved_at[ti]
+        for k in nodes:
+            row[k] = MOVED
+            mrow[k] = span
+
+    def consumed_label(self, tr: Tracked, st: FnState, k: int) -> Label | None:
+        """"consumed here" label at the use that consumed node ``k``."""
+        span = st.moved_at[tr.index][k]
+        if span is None:
+            return None
+        if tr.named:
+            return Label(span, "`" + tr.nodes[k].display + "` consumed here")
+        return Label(span, "consumed here")
+
+    def live_obligations(self, st: FnState, ti: int, nodes: list[int]) -> list[int]:
+        """Shallowest LIVE obligation nodes among ``nodes`` (preorder indices)."""
+        tr = self.tracked[ti]
+        row = st.status[ti]
+        out: list[int] = []
+        for k in nodes:
+            n = tr.nodes[k]
+            if not n.obligation or row[k] != LIVE:
+                continue
+            covered = False
+            for j in out:
+                if is_prefix(tr.nodes[j].path, n.path):
+                    covered = True
+            if not covered:
+                out.append(k)
+        return out
+
+    # -- reporting ------------------------------------------------------------
+
+    def describe(self, tr: Tracked, k: int) -> str:
+        """``linear value `t.a``` / ``value `r``` / ``linear temporary of type `T```."""
+        n = tr.nodes[k]
+        linear = T.is_linear(n.ty)
+        if tr.named:
+            return ("linear value" if linear else "value") + " `" + n.display + "`"
+        return ("linear temporary" if linear else "temporary") + " of type `" + str(n.ty) + "`"
+
+    def name_of(self, tr: Tracked, k: int) -> str:
+        if tr.named:
+            return "`" + tr.nodes[k].display + "`"
+        return "the temporary"
+
+    def error(self, code: str, tr: Tracked | None, span: Span | None, message: str,
+              label: str = "", help: str | None = None, notes: list[str] | None = None,
+              always: bool = False, extra: Label | None = None) -> None:
+        """Report unless this is a non-reporting fixpoint round.  Join errors
+        pass ``always=True`` (see ``run``)."""
+        if not self.report and not always:
+            return
+        if span is None:
+            span = fallback_span(self.fn, None)
+        local_id = -1
+        if tr is not None:
+            local_id = tr.local.id
+        key = (code, local_id, span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        secondary: list[Label] = []
+        if tr is not None and tr.local.span is not None:
+            if tr.named:
+                secondary.append(Label(tr.local.span, "`" + str(tr.local.name) + "` created here"))
+            else:
+                secondary.append(Label(tr.local.span, "temporary created here"))
+        if extra is not None:
+            secondary.append(extra)
+        self.diags.error(code, message, span, label=label, secondary=secondary, notes=notes, help=help)
+
+    # -- operand / place uses -------------------------------------------------
+
+    def check_available(self, st: FnState, ti: int, path: tuple[int, ...], span: Span | None,
+                        verb: str) -> bool:
+        """Every node overlapping ``path`` must be LIVE; else L002.  Returns
+        True if the place is usable (or the local is in conflict)."""
+        if st.conflict[ti]:
+            return True
+        tr = self.tracked[ti]
+        eff = tr.effective_path(path)
+        row = st.status[ti]
+        bad = -1
+        for k in tr.overlapping(eff):
+            if row[k] != LIVE:
+                bad = k
+                break
+        if bad < 0:
+            return True
+        k_eff = tr.node_at(eff)
+        bad_node = tr.nodes[bad]
+        if row[bad] == UNINIT:
+            msg = self.describe(tr, k_eff) + " is " + verb + " before it is initialized"
+            label = "used here before initialization"
+        elif len(bad_node.path) > len(eff):
+            msg = self.describe(tr, k_eff) + " is " + verb + " after being partly consumed"
+            label = "`" + bad_node.display + "` was consumed earlier" if tr.named else "part of it was consumed earlier"
+        else:
+            if tr.linear or T.is_linear(tr.nodes[k_eff].ty):
+                msg = self.describe(tr, k_eff) + " is " + verb + " after being consumed"
+            else:
+                msg = self.describe(tr, k_eff) + " is " + verb + " after being moved"
+            label = "used here after the move"
+        extra = None
+        if row[bad] == MOVED:
+            extra = self.consumed_label(tr, st, bad)
+        self.error("L002", tr, span, msg, label=label, extra=extra)
+        return False
+
+    def use_operand(self, st: FnState, op: cir.Operand, span: Span | None) -> bool:
+        """Process a by-value use.  Returns True if a tracked, available value
+        was used directly (not through a reference)."""
+        if isinstance(op, cir.Const):
+            return False
+        place = op.place
+        ty = self.fn.place_type(place)
+        copyable = T.is_copyable(ty)
+        if isinstance(op, cir.Copy) and not copyable:
+            raise ValueError(f"CIR contract violation in {self.fn.name}: copy of non-copyable place "
+                             f"{cir.fmt_place(self.fn, place)}: {ty}")
+        path, through_deref = place_path(place)
+        ti = self.index_of.get(place.local, -1)
+        if through_deref:
+            if ti >= 0:
+                self.check_available(st, ti, path, span, "used")
+            if isinstance(op, cir.Move) and not copyable:
+                self.error("L011", None, span,
+                           "cannot move `" + place_name(self.fn, place) + "` out from behind a reference",
+                           label="value is behind a reference",
+                           help="only whole locals and temporaries can be moved; borrow the value instead")
+            return False
+        if ti < 0:
+            return False
+        ok = self.check_available(st, ti, path, span, "used")
+        if isinstance(op, cir.Move) and not copyable and not st.conflict[ti]:
+            tr = self.tracked[ti]
+            self.mark_moved(st, ti, tr.subtree(tr.effective_path(path)), span)
+        return ok and not st.conflict[ti]
+
+    def use_borrow(self, st: FnState, place: cir.Place, span: Span | None) -> None:
+        path, _through_deref = place_path(place)
+        ti = self.index_of.get(place.local, -1)
+        if ti >= 0:
+            self.check_available(st, ti, path, span, "borrowed")
+
+    def use_rvalue(self, st: FnState, rv: cir.Rvalue, span: Span | None) -> None:
+        if isinstance(rv, cir.Use):
+            self.use_operand(st, rv.operand, span)
+        elif isinstance(rv, cir.Ref):
+            self.use_borrow(st, rv.place, span)
+        elif isinstance(rv, cir.BinOp):
+            self.use_operand(st, rv.lhs, span)
+            self.use_operand(st, rv.rhs, span)
+        elif isinstance(rv, cir.UnOp):
+            self.use_operand(st, rv.operand, span)
+        elif isinstance(rv, cir.Cast):
+            self.use_operand(st, rv.operand, span)
+        elif isinstance(rv, cir.MakeStruct):
+            for f in rv.fields:
+                self.use_operand(st, f, span)
+        else:
+            raise TypeError(f"unknown rvalue {rv!r}")
+
+    def assign_place(self, st: FnState, dest: cir.Place, span: Span | None) -> None:
+        path, through_deref = place_path(dest)
+        ti = self.index_of.get(dest.local, -1)
+        if through_deref:
+            if ti >= 0:
+                self.check_available(st, ti, path, span, "used")
+            ty = self.fn.place_type(dest)
+            if T.is_linear(ty):
+                self.error("L005", None, span,
+                           "assignment through a reference overwrites an unconsumed linear value of type `"
+                           + str(ty) + "`",
+                           label="the old value would be dropped here",
+                           help="use a function that swaps or returns the old value instead")
+            return
+        if ti < 0:
+            return
+        tr = self.tracked[ti]
+        if len(path) == 0 and st.conflict[ti]:
+            self.reset(st, ti, LIVE)
+            return
+        if st.conflict[ti]:
+            return
+        eff = tr.effective_path(path)
+        row = st.status[ti]
+        for k in tr.strict_ancestors(eff):
+            if row[k] != LIVE:
+                anc = tr.nodes[k]
+                if row[k] == UNINIT:
+                    msg = "assignment to a part of " + self.describe(tr, k) + " before it is initialized"
+                else:
+                    msg = "assignment to a part of " + self.describe(tr, k) + " after it was consumed"
+                self.error("L002", tr, span, msg, label="`" + anc.display + "` holds no value here"
+                           if tr.named else "the value holds nothing here")
+                break
+        sub = tr.subtree(eff)
+        live = self.live_obligations(st, ti, sub)
+        if len(live) > 0:
+            k = live[0]
+            self.error("L005", tr, span,
+                       "assignment overwrites " + self.describe(tr, k) + ", which has not been consumed",
+                       label="old value would be dropped here",
+                       help="consume " + self.name_of(tr, k) + " before assigning a new value")
+        self.set_nodes(st, ti, sub, LIVE)
+
+    # -- instructions -----------------------------------------------------------
+
+    def transfer_inst(self, st: FnState, inst: cir.Inst) -> None:
+        span = inst.span
+        if isinstance(inst, cir.Assign):
+            self.use_rvalue(st, inst.value, span)
+            self.assign_place(st, inst.dest, span)
+        elif isinstance(inst, cir.Call):
+            for a in inst.args:
+                self.use_operand(st, a, span)
+            if inst.dest is not None:
+                self.assign_place(st, inst.dest, span)
+        elif isinstance(inst, cir.StorageLive):
+            ti = self.index_of.get(inst.local, -1)
+            if ti >= 0:
+                tr = self.tracked[ti]
+                if not st.conflict[ti]:
+                    live = self.live_obligations(st, ti, tr.subtree(()))
+                    if len(live) > 0:
+                        k = live[0]
+                        self.error("L001", tr, span,
+                                   self.describe(tr, k) + " is not consumed before its storage is reused",
+                                   label="storage reused here")
+                self.reset(st, ti, UNINIT)
+        elif isinstance(inst, cir.StorageDead):
+            ti = self.index_of.get(inst.local, -1)
+            if ti >= 0:
+                tr = self.tracked[ti]
+                if not st.conflict[ti]:
+                    live = self.live_obligations(st, ti, tr.subtree(()))
+                    if len(live) > 0:
+                        self.report_unconsumed(tr, live, span, "goes out of scope here")
+                self.reset(st, ti, UNINIT)
+        elif isinstance(inst, cir.Discard):
+            op = inst.operand
+            if isinstance(op, cir.Const):
+                return
+            ty = self.fn.place_type(op.place)
+            path, through_deref = place_path(op.place)
+            ti = self.index_of.get(op.place.local, -1)
+            usable = self.use_operand(st, op, span)
+            if usable and T.is_linear(ty) and not through_deref:
+                tr = self.tracked[ti]
+                k = tr.node_at(tr.effective_path(path))
+                self.error("L006", tr, span, self.describe(tr, k) + " is discarded",
+                           label="value discarded here",
+                           help="linear values must be consumed: pass, return, or destructure "
+                                + self.name_of(tr, k))
+        elif isinstance(inst, cir.Destructure):
+            self.destructure(st, inst.place, span)
+        else:
+            raise TypeError(f"unknown instruction {inst!r}")
+
+    def destructure(self, st: FnState, place: cir.Place, span: Span | None) -> None:
+        path, through_deref = place_path(place)
+        ti = self.index_of.get(place.local, -1)
+        ty = self.fn.place_type(place)
+        if through_deref:
+            if ti >= 0:
+                self.check_available(st, ti, path, span, "used")
+            if not T.is_copyable(ty):
+                self.error("L011", None, span,
+                           "cannot destructure `" + place_name(self.fn, place) + "` behind a reference",
+                           label="value is behind a reference")
+            return
+        if ti < 0 or st.conflict[ti]:
+            return
+        tr = self.tracked[ti]
+        eff = tr.effective_path(path)
+        row = st.status[ti]
+        k_eff = tr.node_at(eff)
+        ok = True
+        for k in tr.strict_ancestors(eff):
+            if row[k] != LIVE:
+                ok = False
+        if row[k_eff] != LIVE:
+            ok = False
+        if not ok:
+            # The struct (or an enclosing one) was already consumed: L002.
+            self.check_available(st, ti, eff, span, "destructured")
+        else:
+            sub = tr.subtree(eff)
+            inner: list[int] = []
+            for k in sub:
+                if k != k_eff:
+                    inner.append(k)
+            live = self.live_obligations(st, ti, inner)
+            if len(live) > 0:
+                names: list[str] = []
+                for k in live:
+                    names.append("`" + tr.nodes[k].display + "`" if tr.named else "`" + str(tr.nodes[k].ty) + "`")
+                plural = "s" if len(live) > 1 else ""
+                self.error("L006", tr, span,
+                           "linear field" + plural + " " + ", ".join(names) + " discarded by `_` in a destructuring pattern",
+                           label="discarded here",
+                           help="bind the linear field" + plural + " to a name and consume "
+                                + ("them" if len(live) > 1 else "it"))
+        self.mark_moved(st, ti, tr.subtree(eff), span)
+
+    def report_unconsumed(self, tr: Tracked, live: list[int], span: Span | None, where: str) -> None:
+        notes: list[str] = []
+        root_live = len(live) == 1 and live[0] == 0
+        if root_live:
+            msg = self.describe(tr, 0) + " is not consumed on this path"
+        else:
+            msg = self.describe(tr, 0) + " is not fully consumed on this path"
+            names: list[str] = []
+            for k in live:
+                names.append("`" + tr.nodes[k].display + "`")
+            notes.append("still holding: " + ", ".join(names))
+        label = self.name_of(tr, 0) + " " + where
+        self.error("L001", tr, span, msg, label=label, notes=notes,
+                   help="consume " + self.name_of(tr, 0)
+                        + " (pass it by value, return it, or destructure it) before this point")
+
+    # -- terminators ------------------------------------------------------------
+
+    def transfer_term(self, st: FnState, block: cir.BasicBlock) -> None:
+        t = block.term
+        if isinstance(t, cir.Goto):
+            return
+        if isinstance(t, cir.Branch):
+            self.use_operand(st, t.cond, t.span)
+            return
+        if isinstance(t, cir.Return):
+            span = t.span
+            if span is None:
+                span = fallback_span(self.fn, block)
+            if t.value is not None:
+                self.use_operand(st, t.value, span)
+            for tr in self.tracked:
+                ti = tr.index
+                if st.conflict[ti]:
+                    continue
+                live = self.live_obligations(st, ti, tr.subtree(()))
+                if len(live) > 0:
+                    self.report_unconsumed(tr, live, span, "is still live when the function returns")
+            return
+        if isinstance(t, cir.Unreachable):
+            return
+        raise TypeError(f"unknown terminator {t!r}")
+
+    def transfer_block(self, block: cir.BasicBlock, st_in: FnState) -> FnState:
+        st = st_in.copy()
+        for inst in block.insts:
+            self.transfer_inst(st, inst)
+        self.transfer_term(st, block)
+        return st
+
+    # -- joins --------------------------------------------------------------------
+
+    def join(self, block: cir.BasicBlock, incoming: list[FnState], back: list[bool]) -> FnState:
+        """Join the states on the incoming edges of ``block``.  ``back[i]`` is
+        True if edge i is a loop back edge (for the L004 message)."""
+        if len(incoming) == 1:
+            return incoming[0].copy()
+        out = incoming[0].copy()
+        for tr in self.tracked:
+            ti = tr.index
+            any_conflict = False
+            for s in incoming:
+                if s.conflict[ti]:
+                    any_conflict = True
+            if any_conflict:
+                self.set_conflict(out, ti)
+                continue
+            disagree = -1
+            merged: list[int] = []
+            merged_at: list[Span | None] = []
+            k = 0
+            while k < len(tr.nodes):
+                first = incoming[0].status[ti][k]
+                same = True
+                any_live = False
+                any_dead = False
+                moved_at: Span | None = None
+                for s in incoming:
+                    v = s.status[ti][k]
+                    if v != first:
+                        same = False
+                    if v == LIVE:
+                        any_live = True
+                    else:
+                        any_dead = True
+                        if moved_at is None:
+                            moved_at = s.moved_at[ti][k]
+                if same:
+                    merged.append(first)
+                else:
+                    if tr.nodes[k].obligation and any_live and any_dead and disagree < 0:
+                        disagree = k
+                    merged.append(MOVED)
+                if merged[k] == MOVED:
+                    merged_at.append(moved_at)
+                else:
+                    merged_at.append(None)
+                k += 1
+            if disagree >= 0:
+                self.report_join(block, tr, disagree, incoming, back)
+                self.set_conflict(out, ti)
+            else:
+                out.status[ti] = merged
+                out.moved_at[ti] = merged_at
+                out.conflict[ti] = False
+        return out
+
+    def report_join(self, block: cir.BasicBlock, tr: Tracked, k: int,
+                    incoming: list[FnState], back: list[bool]) -> None:
+        desc = self.describe(tr, k)
+        name = self.name_of(tr, k)
+        if block.loop_span is not None:
+            entry_live = False
+            back_dead = False
+            i = 0
+            while i < len(incoming):
+                v = incoming[i].status[tr.index][k]
+                if back[i] and v != LIVE:
+                    back_dead = True
+                if not back[i] and v == LIVE:
+                    entry_live = True
+                i += 1
+            if entry_live and back_dead:
+                msg = ("loop consumes " + desc + ", which is defined outside the loop, "
+                       "without re-initializing it before the next iteration")
+            else:
+                msg = desc + " is not in the same state at the start of every loop iteration"
+            self.error("L004", tr, block.loop_span, msg,
+                       label="next iteration starts here",
+                       help="re-initialize " + name + " before the loop repeats, or consume it after the loop",
+                       always=True)
+            return
+        span = block.merge_span
+        if span is None:
+            span = fallback_span(self.fn, block)
+        extra = None
+        for st in incoming:
+            if st.status[tr.index][k] != LIVE and extra is None:
+                extra = self.consumed_label(tr, st, k)
+        self.error("L003", tr, span, desc + " is consumed on some paths but not on others",
+                   label="paths join here",
+                   help="consume " + name + " on every path, or on none of them",
+                   always=True, extra=extra)
+
+    # -- driver ---------------------------------------------------------------------
+
+    def run(self) -> None:
+        fn = self.fn
+        order = reverse_postorder(fn)
+        check_terminators(fn, order)
+        rpo_index: dict[int, int] = {}
+        i = 0
+        for b in order:
+            rpo_index[b.id] = i
+            i += 1
+        preds = fn.predecessors()
+        init = self.initial_state()
+        outs: dict[int, FnState] = {}
+
+        self.report = False
+        rounds = 0
+        changed = True
+        while changed:
+            changed = False
+            rounds += 1
+            if rounds > MAX_ROUNDS:
+                raise RuntimeError(f"linearity dataflow did not converge for {fn.name}")
+            for b in order:
+                st_in = self.block_in(b, init, preds, outs, rpo_index)
+                st_out = self.transfer_block(b, st_in)
+                old = outs.get(b.id)
+                if old is None or not old.equals(st_out):
+                    outs[b.id] = st_out
+                    changed = True
+
+        self.report = True
+        for b in order:
+            st_in = self.block_in(b, init, preds, outs, rpo_index)
+            self.transfer_block(b, st_in)
+
+    def block_in(self, b: cir.BasicBlock, init: FnState, preds: dict[int, list[cir.BasicBlock]],
+                 outs: dict[int, FnState], rpo_index: dict[int, int]) -> FnState:
+        incoming: list[FnState] = []
+        back: list[bool] = []
+        if b.id == self.fn.entry.id:
+            incoming.append(init)
+            back.append(False)
+        for p in preds[b.id]:
+            st = outs.get(p.id)
+            if st is None:
+                continue
+            incoming.append(st)
+            back.append(rpo_index[p.id] >= rpo_index[b.id])
+        if len(incoming) == 0:
+            # Only possible transiently (a block whose predecessors were not
+            # visited yet cannot occur in RPO order, but be defensive).
+            return init.copy()
+        return self.join(b, incoming, back)
+
+
+def check_function(fn: cir.Function, diags: Diagnostics) -> None:
+    _FnChecker(fn, diags).run()
+
+
+def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+    for fn in prog.functions:
+        check_function(fn, diags)

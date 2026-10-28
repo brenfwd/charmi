@@ -43,7 +43,8 @@ class Node:
 class Attribute(Node):
     """``@name`` or ``@name(args)`` before an item, e.g. ``@link("z")``, ``@repr(c)``,
     ``@recursive(max_depth = 64)``, ``@export("sym")``, ``@not_send``.
-    Keyword arguments (``max_depth = 64``) are stored in ``kwargs``."""
+    Keyword arguments (``max_depth = 64``) are stored in ``kwargs``.
+    ``name`` is stored without the ``@`` (``"link"``); same for ``BuiltinCall``."""
 
     name: str
     args: list["Expr"] = field(default_factory=list)
@@ -128,6 +129,10 @@ class MacroItem(Item):
 class Module(Node):
     path: str
     items: list[Item]
+    # Attributes not followed by any item (module-level directives such as a
+    # trailing ``@link("z")``, decisions D-041).  Collect ``@link`` from here
+    # *and* from every item's ``attrs``.
+    attrs: list[Attribute] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +374,9 @@ class Continue(Expr):
 @dataclass(eq=False)
 class Return(Expr):
     value: Expr | None
+    # True if `value` is None only because the next token, which could start
+    # an expression, is on the next line (D-038); sema mentions the rule.
+    value_on_next_line: bool = False
 
 
 @dataclass(eq=False)
@@ -428,12 +436,14 @@ class EnumType(Expr):
     variants: list[VariantDecl]
     decls: list[Item]
     is_linear: bool = False
+    attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) enum(u8) {...}`
 
 
 @dataclass(eq=False)
 class UnionType(Expr):
     fields: list[FieldDecl]
     decls: list[Item]
+    attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) union {...}`
 
 
 @dataclass(eq=False)
@@ -508,6 +518,7 @@ class Assign(Stmt):
     target: Expr
     op: str
     value: Expr
+    op_span: Span | None = None  # the operator token (P001 on `+=` points here)
 
 
 @dataclass(eq=False)

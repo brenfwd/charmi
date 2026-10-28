@@ -184,6 +184,10 @@ class HBinary(HExpr):
     op: str
     lhs: HExpr
     rhs: HExpr
+    # The operator token (``ast.Binary.op_span``).  Lowering uses it as the
+    # ``merge_span`` of the join block of ``land``/``lor`` (L003 is reported at
+    # the `and`/`or` operator); None falls back to ``span``.
+    op_span: Span | None = None
 
 
 @dataclass(eq=False)
@@ -288,10 +292,18 @@ class HLet(HStmt):
 @dataclass(eq=False)
 class HAssign(HStmt):
     """``place = value``.  Compound assignments are desugared by sema into
-    ``place = place <op> value`` with the op checked like a binary op."""
+    ``place = place <op> value`` with the op checked like a binary op.
+
+    ``compound`` is True for such a desugared ``place op= v``: ``value`` is
+    then an ``HBinary`` whose ``lhs`` reads ``place`` (a simple place, no
+    calls).  Lowering evaluates ``v`` (the ``rhs``) first and then reads and
+    writes ``place`` with nothing in between, so the read and the write name
+    the same place even if ``v`` re-points a reference the place goes through
+    (decisions D-050)."""
 
     place: HExpr
     value: HExpr
+    compound: bool = False
 
 
 @dataclass(eq=False)

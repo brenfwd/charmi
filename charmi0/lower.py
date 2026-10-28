@@ -1,0 +1,986 @@
+"""Lowering: typed HIR -> CIR (spec 8.1 step 5; docs/internals.md "Lowering").
+
+API: ``lower_program(hprog, diags) -> cir.Program``.
+
+Lowering runs only after sema reported no errors, so it does not report
+user errors itself: every safety rule is left to the CIR checkers, and this
+module's job is to make the CFG say exactly what the program does.  HIR that
+lowering cannot handle (a construct of a later phase that sema should have
+rejected) raises ``LowerError``; the driver turns it into ``I001``.
+
+Protocol (``cir.py`` module docstring, which the checkers rely on):
+
+* Params are the first locals (``kind="param"``) and start live; user
+  bindings are ``kind="user"`` and get ``StorageLive`` right before their
+  initializing ``Assign`` (after the initializer was evaluated, so an early
+  exit inside the initializer does not see the binding); temporaries are
+  ``kind="temp"`` and never get StorageLive/StorageDead.
+* Every scope exit emits ``StorageDead`` for the scope's locals, innermost
+  scope first and, within a scope, in reverse declaration order: at a
+  block's normal end with the block's ``end_span``; at ``return`` /
+  ``break`` / ``continue`` with that expression's span, for every scope the
+  jump leaves, *after* the return/break value was moved into a temporary
+  (or the loop's result temporary).  At the end of the function body the
+  params get StorageDead at the body's ``end_span``.
+* A block's tail value is moved/copied into a temporary before the block's
+  StorageDeads, so a tail naming a local of the block does not read a dead
+  local (and a linear tail is consumed by the block's consumer).
+* ``HExprStmt`` -> ``Discard`` of the value (unless void/never); ``let _``
+  -> ``Discard`` at the pattern span; struct patterns move/copy each bound
+  field into its binding, then ``Destructure`` the (sub)place.
+* Join blocks: ``if`` -> ``merge_span = if_span``; ``and``/``or`` ->
+  ``merge_span`` = the operator; loop exits -> ``merge_span`` = the loop
+  keyword; loop headers -> ``loop_span`` = the loop keyword.
+* After a diverging expression (``return``/``break``/``continue``, a call
+  returning ``never``) lowering continues in a fresh block without
+  predecessors, which ``Function.reachable_blocks`` drops.
+
+Evaluation order is left to right (decisions D-043): call arguments and
+struct-literal fields that are places are copied/moved into temporaries in
+order, each with its own span; the receiver borrow of a method call is
+created first, as a two-phase ``Ref`` the call activates (D-007, D-048); a
+``&mut`` place passed as an argument is reborrowed (D-006).  A linear value
+that must stay pending while a later sibling may ``return``/``break``/
+``continue`` is held in a scoped local (unnamed for a temporary, named after
+a user local that is moved there, D-049) so that the early exit's
+StorageDead reports it (L001) at the exit.  ``place op= v`` evaluates ``v``
+first (D-050); reading a ``never`` place jumps to an empty infinite loop
+(D-051).
+"""
+
+from __future__ import annotations
+
+from . import cir
+from . import hir
+from . import types as T
+from .diagnostics import Diagnostics, Span
+
+
+class LowerError(Exception):
+    """HIR that lowering does not support (sema should have rejected it)."""
+
+
+# ---------------------------------------------------------------------------
+# Program
+
+
+class ProgramContext:
+    """Maps HIR functions/externs to the CIR objects calls refer to."""
+
+    def __init__(self) -> None:
+        self.functions: dict[hir.HFunction, cir.Function] = {}
+        self.externs: dict[hir.HExtern, cir.ExternFn] = {}
+        self.extern_list: list[cir.ExternFn] = []
+
+    def add_extern(self, he: hir.HExtern) -> cir.ExternFn:
+        ce = cir.ExternFn(name=he.name, params=list(he.params), ret=he.ret,
+                          variadic=he.variadic, abi=he.abi)
+        self.externs[he] = ce
+        self.extern_list.append(ce)
+        return ce
+
+
+def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
+    ctx = ProgramContext()
+    for he in hprog.externs:
+        if he not in ctx.externs:
+            ctx.add_extern(he)
+    builders: list[cir.FunctionBuilder] = []
+    for hf in hprog.functions:
+        b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
+        b.fn.is_unsafe = hf.is_unsafe
+        b.fn.is_export = hf.is_export
+        if hf.body is not None:
+            b.fn.end_span = hf.body.end_span
+        ctx.functions[hf] = b.fn
+        builders.append(b)
+    functions: list[cir.Function] = []
+    i = 0
+    while i < len(hprog.functions):
+        lowerer = FunctionLowerer(ctx, hprog.functions[i], builders[i])
+        lowerer.lower()
+        functions.append(builders[i].fn)
+        i += 1
+    return cir.Program(functions=functions, externs=ctx.extern_list,
+                       structs=list(hprog.structs), link_libs=list(hprog.link_libs))
+
+
+# ---------------------------------------------------------------------------
+# Helpers on HIR
+
+
+def _no_value(ty: T.Type) -> bool:
+    """void and never produce no runtime value (no call destination, no Discard)."""
+    return isinstance(ty, T.VoidType) or isinstance(ty, T.NeverType)
+
+
+def _is_pure(e: hir.HExpr) -> bool:
+    """True if evaluating ``e`` cannot change any place's value (no calls,
+    blocks, control flow, borrows).  Used to decide whether an earlier
+    operand that reads a place must be copied into a temporary first."""
+    if isinstance(e, hir.HIntLit) or isinstance(e, hir.HBoolLit):
+        return True
+    if isinstance(e, hir.HStrLit) or isinstance(e, hir.HVoidLit):
+        return True
+    if isinstance(e, hir.HLocalRef):
+        return True
+    if isinstance(e, hir.HField):
+        return _is_pure(e.base)
+    if isinstance(e, hir.HDeref):
+        return _is_pure(e.base)
+    if isinstance(e, hir.HUnary):
+        return _is_pure(e.operand)
+    if isinstance(e, hir.HCast):
+        return _is_pure(e.expr)
+    if isinstance(e, hir.HCoerce):
+        return e.kind != "never" and _is_pure(e.expr)
+    if isinstance(e, hir.HBinary):
+        return _is_pure(e.lhs) and _is_pure(e.rhs)
+    if isinstance(e, hir.HStructLit):
+        for f in e.fields:
+            if not _is_pure(f):
+                return False
+        return True
+    return False
+
+
+def _all_pure(exprs: list[hir.HExpr]) -> bool:
+    for e in exprs:
+        if not _is_pure(e):
+            return False
+    return True
+
+
+def _stmt_children(s: hir.HStmt) -> list[hir.HExpr]:
+    if isinstance(s, hir.HLet):
+        return [s.init]
+    if isinstance(s, hir.HAssign):
+        return [s.place, s.value]
+    if isinstance(s, hir.HExprStmt):
+        return [s.expr]
+    raise LowerError(f"unknown HIR statement {s!r}")
+
+
+def _expr_children(e: hir.HExpr) -> list[hir.HExpr]:
+    if isinstance(e, hir.HField) or isinstance(e, hir.HDeref):
+        return [e.base]
+    if isinstance(e, hir.HAddrOf):
+        return [e.place]
+    if isinstance(e, hir.HCall):
+        return list(e.args)
+    if isinstance(e, hir.HBinary):
+        return [e.lhs, e.rhs]
+    if isinstance(e, hir.HUnary):
+        return [e.operand]
+    if isinstance(e, hir.HCast) or isinstance(e, hir.HCoerce):
+        return [e.expr]
+    if isinstance(e, hir.HStructLit):
+        return list(e.fields)
+    if isinstance(e, hir.HBlock):
+        out: list[hir.HExpr] = []
+        for s in e.stmts:
+            for c in _stmt_children(s):
+                out.append(c)
+        if e.tail is not None:
+            out.append(e.tail)
+        return out
+    if isinstance(e, hir.HIf):
+        out2: list[hir.HExpr] = [e.cond, e.then]
+        if e.else_ is not None:
+            out2.append(e.else_)
+        return out2
+    if isinstance(e, hir.HLoop):
+        return [e.body]
+    if isinstance(e, hir.HWhile):
+        return [e.cond, e.body]
+    if isinstance(e, hir.HBreak) or isinstance(e, hir.HReturn):
+        if e.value is not None:
+            return [e.value]
+        return []
+    return []
+
+
+def _may_exit(e: hir.HExpr) -> bool:
+    """True if ``e`` contains a ``return``/``break``/``continue`` (conservative:
+    a break out of a loop nested inside ``e`` counts too)."""
+    if isinstance(e, hir.HReturn) or isinstance(e, hir.HBreak) or isinstance(e, hir.HContinue):
+        return True
+    for c in _expr_children(e):
+        if _may_exit(c):
+            return True
+    return False
+
+
+def _any_may_exit(exprs: list[hir.HExpr]) -> bool:
+    for e in exprs:
+        if _may_exit(e):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Function lowering
+
+
+class LoopContext:
+    def __init__(self, target: hir.HExpr, header: cir.BasicBlock, exit_block: cir.BasicBlock,
+                 result: int | None, depth: int):
+        self.target = target  # the HLoop / HWhile
+        self.header = header  # `continue` target
+        self.exit_block = exit_block  # `break` target
+        self.result = result  # local id of the break-value temporary, or None
+        self.depth = depth  # len(scopes) outside the loop: break/continue leave scopes[depth:]
+
+
+class Pending:
+    """Work that must follow the instruction consuming a list of operands:
+    StorageDead of scoped holders of linear temporaries, and Discards of
+    linear temporaries that were only borrowed."""
+
+    def __init__(self) -> None:
+        self.hidden: list[int] = []
+        self.discards: list[tuple[int, Span]] = []
+
+
+class FunctionLowerer:
+    def __init__(self, ctx: ProgramContext, hf: hir.HFunction, builder: cir.FunctionBuilder):
+        self.ctx = ctx
+        self.hf = hf
+        self.b = builder
+        self.fn = builder.fn
+        self.local_map: dict[hir.HLocal, int] = {}
+        self.scopes: list[list[int]] = []
+        self.loops: list[LoopContext] = []
+
+    # -- entry point -----------------------------------------------------------
+
+    def lower(self) -> None:
+        hf = self.hf
+        body = hf.body
+        if body is None:
+            raise LowerError(f"function {hf.name} has no body")
+        params: list[int] = []
+        for p in hf.params:
+            loc = self.b.new_local(p.ty, "param", name=p.name, span=p.span, mutable=p.mutable)
+            self.local_map[p] = loc.id
+            params.append(loc.id)
+        self.scopes = [params]
+        value = self.lower_block(body)
+        end = body.end_span
+        self.exit_scopes(0, end)
+        self.scopes = []
+        if isinstance(hf.ret, T.NeverType):
+            # Only reachable if the body falls through, which sema rejects.
+            self.b.terminate(cir.Unreachable(end))
+        elif isinstance(hf.ret, T.VoidType):
+            self.discard_if_value(value, end)
+            self.b.terminate(cir.Return(None, end))
+        else:
+            if isinstance(self.fn.operand_type(value), T.NeverType):
+                value = self.dead_operand(hf.ret)
+            self.b.terminate(cir.Return(value, end))
+
+    # -- small builders ----------------------------------------------------------
+
+    def emit(self, inst: cir.Inst) -> None:
+        self.b.emit(inst)
+
+    def new_temp(self, ty: T.Type, span: Span | None) -> int:
+        return self.b.new_local(ty, "temp", span=span).id
+
+    def use_place(self, p: cir.Place) -> cir.Operand:
+        """By-value use of a place: Copy iff its type is copyable."""
+        if T.is_copyable(self.fn.place_type(p)):
+            return cir.Copy(p)
+        return cir.Move(p)
+
+    def goto(self, target: cir.BasicBlock, span: Span | None) -> None:
+        self.b.terminate(cir.Goto(target, span))
+
+    def start_dead_block(self) -> None:
+        """Continue lowering after a diverging expression in a block that has
+        no predecessors (dropped from ``reachable_blocks``)."""
+        self.b.switch_to(self.b.new_block())
+
+    def dead_operand(self, ty: T.Type) -> cir.Operand:
+        """A placeholder value of type ``ty`` for code after a diverging
+        expression; it only ever appears in unreachable blocks."""
+        if _no_value(ty):
+            return cir.Const(None, ty)
+        if isinstance(ty, T.IntType) or isinstance(ty, T.BoolType):
+            return cir.Const(0, ty)
+        return self.use_place(cir.Place(self.new_temp(ty, None)))
+
+    def rvalue_to_temp(self, rv: cir.Rvalue, ty: T.Type, span: Span | None) -> cir.Operand:
+        t = self.new_temp(ty, span)
+        self.emit(cir.Assign(cir.Place(t), rv, span))
+        return self.use_place(cir.Place(t))
+
+    def to_temp(self, op: cir.Operand, span: Span | None) -> cir.Operand:
+        return self.rvalue_to_temp(cir.Use(op), self.fn.operand_type(op), span)
+
+    def is_stable(self, p: cir.Place) -> bool:
+        """A place no later evaluation can change: a temporary (or a field of
+        one) not reached through a reference."""
+        if self.fn.locals[p.local].kind != "temp":
+            return False
+        return not p.has_deref
+
+    def stabilize(self, op: cir.Operand, span: Span | None) -> cir.Operand:
+        if isinstance(op, cir.Const):
+            return op
+        if self.is_stable(op.place):
+            return op
+        return self.to_temp(op, span)
+
+    def operand_to_temp_local(self, op: cir.Operand, span: Span | None) -> int:
+        """A temporary local holding ``op`` (reused if ``op`` already names a
+        whole temporary)."""
+        if not isinstance(op, cir.Const):
+            if len(op.place.proj) == 0 and self.fn.locals[op.place.local].kind == "temp":
+                return op.place.local
+        t = self.new_temp(self.fn.operand_type(op), span)
+        self.emit(cir.Assign(cir.Place(t), cir.Use(op), span))
+        return t
+
+    def ref_into_temp(self, p: cir.Place, mut: bool, ty: T.Type | None, span: Span | None,
+                      two_phase: bool = False) -> cir.Operand:
+        if ty is None or not isinstance(ty, T.RefType):
+            ty = T.RefType(self.fn.place_type(p), mut)
+        return self.rvalue_to_temp(cir.Ref(p, mut, two_phase and mut), ty, span)
+
+    def discard_if_value(self, op: cir.Operand, span: Span | None) -> None:
+        if _no_value(self.fn.operand_type(op)):
+            return
+        self.emit(cir.Discard(op, span))
+
+    def finish_pending(self, pending: Pending, span: Span | None) -> None:
+        for d in pending.discards:
+            self.emit(cir.Discard(cir.Move(cir.Place(d[0])), d[1]))
+        i = len(pending.hidden) - 1
+        while i >= 0:
+            h = pending.hidden[i]
+            self.emit(cir.StorageDead(h, span))
+            self.forget_scoped(h)
+            i -= 1
+        pending.discards = []
+        pending.hidden = []
+
+    def hold_in_scope(self, op: cir.Operand, span: Span | None, pending: Pending,
+                      name: str | None = None, decl_span: Span | None = None) -> cir.Operand:
+        """Move a pending linear value into a scoped local, so an early exit
+        before its consumer reports it via StorageDead.  Temporaries get an
+        unnamed holder; a user local (or a field of one) moved here keeps its
+        name and declaration span for the L001 message (D-049)."""
+        ty = self.fn.operand_type(op)
+        if decl_span is None:
+            decl_span = span
+        h = self.b.new_local(ty, "user", name=name, span=decl_span).id
+        self.emit(cir.StorageLive(h, span))
+        self.emit(cir.Assign(cir.Place(h), cir.Use(op), span))
+        self.scopes[-1].append(h)
+        pending.hidden.append(h)
+        return cir.Move(cir.Place(h))
+
+    def place_display(self, p: cir.Place) -> str | None:
+        """Source-like name of a place (``t``, ``s.a``), None if it is a
+        temporary or goes through a dereference."""
+        loc = self.fn.locals[p.local]
+        if loc.kind == "temp" or loc.name is None:
+            return None
+        text = loc.name
+        for pr in p.proj:
+            if isinstance(pr, cir.ProjDeref):
+                return None
+            if pr.name:
+                text = text + "." + pr.name
+            else:
+                text = text + "." + str(pr.index)
+        return text
+
+    def forget_scoped(self, lid: int) -> None:
+        i = len(self.scopes) - 1
+        while i >= 0:
+            scope = self.scopes[i]
+            j = len(scope) - 1
+            while j >= 0:
+                if scope[j] == lid:
+                    del scope[j]
+                    return
+                j -= 1
+            i -= 1
+
+    # -- scopes ------------------------------------------------------------------
+
+    def declare_local(self, hl: hir.HLocal) -> int:
+        loc = self.b.new_local(hl.ty, "user", name=hl.name, span=hl.span, mutable=hl.mutable)
+        self.local_map[hl] = loc.id
+        return loc.id
+
+    def bind_local(self, hl: hir.HLocal, rv: cir.Rvalue, span: Span | None, live_span: Span | None) -> None:
+        lid = self.declare_local(hl)
+        self.emit(cir.StorageLive(lid, live_span))
+        self.emit(cir.Assign(cir.Place(lid), rv, span))
+        self.scopes[-1].append(lid)
+
+    def local_id(self, hl: hir.HLocal) -> int:
+        if hl not in self.local_map:
+            raise LowerError(f"local {hl.name} used before its declaration in {self.hf.name}")
+        return self.local_map[hl]
+
+    def exit_scopes(self, depth: int, span: Span | None) -> None:
+        """StorageDead for every local of scopes[depth:], innermost first."""
+        i = len(self.scopes) - 1
+        while i >= depth:
+            scope = self.scopes[i]
+            j = len(scope) - 1
+            while j >= 0:
+                self.emit(cir.StorageDead(scope[j], span))
+                j -= 1
+            i -= 1
+
+    def find_loop(self, target: hir.HExpr) -> LoopContext:
+        i = len(self.loops) - 1
+        while i >= 0:
+            if self.loops[i].target is target:
+                return self.loops[i]
+            i -= 1
+        raise LowerError("break/continue target is not an enclosing loop")
+
+    # -- places --------------------------------------------------------------------
+
+    def lower_place(self, e: hir.HExpr) -> cir.Place:
+        """Lower a place expression (``hir.is_place``)."""
+        if isinstance(e, hir.HLocalRef):
+            return cir.Place(self.local_id(e.local))
+        if isinstance(e, hir.HField):
+            if not hir.is_place(e.base):
+                raise LowerError("field of a non-place used as a place")
+            return self.lower_place(e.base).field(e.index, e.name)
+        if isinstance(e, hir.HDeref):
+            if hir.is_place(e.base):
+                return self.lower_place(e.base).deref()
+            op = self.lower_operand(e.base)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                # Dead code after a diverging base: a placeholder reference.
+                return cir.Place(self.new_temp(T.RefType(e.ty, False), None)).deref()
+            t = self.operand_to_temp_local(op, e.base.span)
+            return cir.Place(t).deref()
+        raise LowerError(f"not a place expression: {type(e).__name__}")
+
+    def lower_borrow_target(self, e: hir.HExpr, later: list[hir.HExpr], pending: Pending) -> cir.Place:
+        """The place a borrow of ``e`` refers to; a non-place value is
+        materialized into a temporary first.  A linear temporary that is only
+        borrowed can never be consumed: it is discarded after the consuming
+        instruction (L006; sema normally reports this first, decisions D-026)."""
+        if hir.is_place(e):
+            return self.lower_place(e)
+        op = self.lower_operand(e)
+        t = self.operand_to_temp_local(op, e.span)
+        if not T.is_linear(self.fn.locals[t].ty):
+            return cir.Place(t)
+        if _any_may_exit(later):
+            held = self.hold_in_scope(cir.Move(cir.Place(t)), e.span, pending)
+            t = held.place.local
+        pending.discards.append((t, e.span))
+        return cir.Place(t)
+
+    # -- operands ------------------------------------------------------------------
+
+    def lower_operand(self, e: hir.HExpr) -> cir.Operand:
+        """Evaluate ``e`` for its value."""
+        if isinstance(e, hir.HIntLit):
+            return cir.Const(e.value, e.ty)
+        if isinstance(e, hir.HBoolLit):
+            return cir.Const(1 if e.value else 0, e.ty)
+        if isinstance(e, hir.HStrLit):
+            return cir.Const(e.value, e.ty)
+        if isinstance(e, hir.HVoidLit):
+            return cir.Const(None, T.VOID)
+        if isinstance(e, hir.HLocalRef) or isinstance(e, hir.HDeref):
+            return self.read_place(self.lower_place(e))
+        if isinstance(e, hir.HField):
+            if hir.is_place(e.base):
+                return self.read_place(self.lower_place(e))
+            return self.lower_field_of_value(e)
+        if isinstance(e, hir.HAddrOf):
+            return self.lower_addr_of(e, [], None)
+        if isinstance(e, hir.HBinary):
+            if e.op == "land" or e.op == "lor":
+                return self.lower_short_circuit(e)
+            return self.lower_rvalue_expr(e)
+        if isinstance(e, hir.HUnary) or isinstance(e, hir.HCast) or isinstance(e, hir.HStructLit):
+            return self.lower_rvalue_expr(e)
+        if isinstance(e, hir.HCoerce):
+            return self.lower_coerce(e)
+        if isinstance(e, hir.HCall):
+            return self.lower_call(e)
+        if isinstance(e, hir.HBlock):
+            return self.lower_block(e)
+        if isinstance(e, hir.HIf):
+            return self.lower_if(e)
+        if isinstance(e, hir.HLoop):
+            return self.lower_loop(e)
+        if isinstance(e, hir.HWhile):
+            return self.lower_while(e)
+        if isinstance(e, hir.HBreak):
+            return self.lower_break(e)
+        if isinstance(e, hir.HContinue):
+            return self.lower_continue(e)
+        if isinstance(e, hir.HReturn):
+            return self.lower_return(e)
+        if isinstance(e, hir.HFnRef):
+            raise LowerError("function values are not supported in checkpoint 1")
+        raise LowerError(f"unknown HIR expression {type(e).__name__}")
+
+    def read_place(self, p: cir.Place) -> cir.Operand:
+        """By-value read of a place.  No value of type `never` exists, so
+        reading a `never` place (a `never` parameter, `*r` with `r: &never`)
+        is unreachable: lowered as a jump to an empty infinite loop, which
+        keeps the CFG within the `Unreachable` contract (D-029, D-034) and
+        is well defined even if unsafe code fabricated such a value (D-051)."""
+        if isinstance(self.fn.place_type(p), T.NeverType):
+            spin = self.b.new_block()
+            self.goto(spin, None)
+            self.b.switch_to(spin)
+            self.goto(spin, None)
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
+        return self.use_place(p)
+
+    def lower_rvalue_expr(self, e: hir.HExpr) -> cir.Operand:
+        pending = Pending()
+        rv = self.lower_rvalue(e, pending)
+        op = self.rvalue_to_temp(rv, e.ty, e.span)
+        self.finish_pending(pending, e.span)
+        return op
+
+    def lower_rvalue(self, e: hir.HExpr, pending: Pending) -> cir.Rvalue:
+        """Evaluate the operands of ``e`` and return the rvalue computing it;
+        the caller emits the consuming Assign, then ``finish_pending``."""
+        if isinstance(e, hir.HBinary) and e.op != "land" and e.op != "lor":
+            ops = self.lower_args([e.lhs, e.rhs], None, [], False, pending)
+            return cir.BinOp(e.op, ops[0], ops[1], e.lhs.ty)
+        if isinstance(e, hir.HUnary):
+            return cir.UnOp(e.op, self.lower_operand(e.operand), e.operand.ty)
+        if isinstance(e, hir.HCast):
+            return cir.Cast(self.lower_operand(e.expr), e.expr.ty, e.ty)
+        if isinstance(e, hir.HStructLit):
+            ops = self.lower_args(e.fields, None, [], True, pending)
+            return cir.MakeStruct(e.struct, tuple(ops))
+        if isinstance(e, hir.HAddrOf) and hir.is_place(e.place):
+            return cir.Ref(self.lower_place(e.place), e.mut)
+        return cir.Use(self.lower_operand(e))
+
+    def is_reborrow_arg(self, e: hir.HExpr, param_ty: T.Type | None) -> bool:
+        """D-006: a place holding ``&mut T`` passed for a ``&mut T`` parameter
+        (or a variadic slot) is reborrowed instead of moved."""
+        if not hir.is_place(e):
+            return False
+        if not isinstance(e.ty, T.RefType) or not e.ty.mut:
+            return False
+        if param_ty is None:
+            return True
+        return isinstance(param_ty, T.RefType) and param_ty.mut
+
+    def lower_args(self, exprs: list[hir.HExpr], param_tys: list[T.Type] | None,
+                   after: list[hir.HExpr], uniform: bool, pending: Pending,
+                   receiver: bool = False) -> list[cir.Operand]:
+        """Evaluate ``exprs`` left to right into operands that stay valid until
+        the consuming instruction.  ``param_tys`` is given for call arguments
+        (enables D-006 reborrows); ``after`` are expressions evaluated after
+        these but before the consumer.  With ``uniform`` every place operand
+        is moved/copied into its own temporary (call arguments, struct fields:
+        exact spans per operand); otherwise only when a later sibling could
+        change the place.  With ``receiver`` the first expression is a
+        method receiver borrow: its ``Ref`` is two-phase (D-048)."""
+        ops: list[cir.Operand] = []
+        n = len(exprs)
+        i = 0
+        while i < n:
+            e = exprs[i]
+            later: list[hir.HExpr] = []
+            j = i + 1
+            while j < n:
+                later.append(exprs[j])
+                j += 1
+            for x in after:
+                later.append(x)
+            if param_tys is not None:
+                pty: T.Type | None = None
+                if i < len(param_tys):
+                    pty = param_tys[i]
+                if self.is_reborrow_arg(e, pty):
+                    p = self.lower_place(e)
+                    ops.append(self.ref_into_temp(p.deref(), True, e.ty, e.span, receiver and i == 0))
+                    i += 1
+                    continue
+            if isinstance(e, hir.HAddrOf):
+                op = self.lower_addr_of(e, later, pending, receiver and i == 0)
+            else:
+                op = self.lower_operand(e)
+            ops.append(self.pend_operand(op, e, later, uniform, pending))
+            i += 1
+        return ops
+
+    def pend_operand(self, op: cir.Operand, e: hir.HExpr, later: list[hir.HExpr],
+                     uniform: bool, pending: Pending) -> cir.Operand:
+        if isinstance(op, cir.Const):
+            return op
+        place = op.place
+        ty = self.fn.place_type(place)
+        if T.is_linear(ty) and _any_may_exit(later):
+            if self.is_stable(place):
+                # A linear temporary: hold it in a scoped local so an early
+                # exit in a later sibling reports it (L001 at the exit).
+                return self.hold_in_scope(op, e.span, pending)
+            # A linear user local / param (or a field of one) is moved now,
+            # left to right (D-043), into a holder named after it: a later
+            # sibling that uses it again is L002, and an early exit in a later
+            # sibling reports the pending argument via the holder (D-049).
+            loc = self.fn.locals[place.local]
+            return self.hold_in_scope(op, e.span, pending, self.place_display(place), loc.span)
+        if self.is_stable(place):
+            return op
+        if uniform or not _all_pure(later):
+            return self.to_temp(op, e.span)
+        return op
+
+    def lower_addr_of(self, e: hir.HAddrOf, later: list[hir.HExpr], pending: Pending | None,
+                      two_phase: bool = False) -> cir.Operand:
+        own = pending
+        if own is None:
+            own = Pending()
+        p = self.lower_borrow_target(e.place, later, own)
+        op = self.ref_into_temp(p, e.mut, e.ty, e.span, two_phase)
+        if pending is None:
+            self.finish_pending(own, e.span)
+        return op
+
+    def lower_field_of_value(self, e: hir.HField) -> cir.Operand:
+        """``value.field`` where ``value`` is not a place: materialize the
+        value into a temporary and project.  If the value is linear, the rest
+        of the temporary is consumed right away: ``Destructure`` after moving
+        a field out, ``Discard`` (L006) after copying one."""
+        base_op = self.lower_operand(e.base)
+        if isinstance(self.fn.operand_type(base_op), T.NeverType):
+            return self.dead_operand(e.ty)
+        t = self.operand_to_temp_local(base_op, e.base.span)
+        fop = self.use_place(cir.Place(t).field(e.index, e.name))
+        if not T.is_linear(self.fn.locals[t].ty):
+            return fop
+        result = self.to_temp(fop, e.span)
+        if isinstance(fop, cir.Move):
+            self.emit(cir.Destructure(cir.Place(t), e.span))
+        else:
+            self.emit(cir.Discard(cir.Move(cir.Place(t)), e.base.span))
+        return result
+
+    def lower_coerce(self, e: hir.HCoerce) -> cir.Operand:
+        if e.kind == "never":
+            self.lower_operand(e.expr)
+            return self.dead_operand(e.ty)
+        if e.kind == "mut_to_shared":
+            # A shared reborrow `&*r`, so a `&mut` place stays usable.
+            if hir.is_place(e.expr):
+                p = self.lower_place(e.expr)
+            else:
+                op = self.lower_operand(e.expr)
+                if isinstance(self.fn.operand_type(op), T.NeverType):
+                    return self.dead_operand(e.ty)
+                p = cir.Place(self.operand_to_temp_local(op, e.expr.span))
+            return self.ref_into_temp(p.deref(), False, e.ty, e.span)
+        raise LowerError(f"coercion {e.kind!r} is not supported in checkpoint 1")
+
+    # -- calls ------------------------------------------------------------------------
+
+    def callee(self, func: hir.HFunction | hir.HExtern) -> cir.Function | cir.ExternFn:
+        if isinstance(func, hir.HFunction):
+            if func not in self.ctx.functions:
+                raise LowerError(f"call to function {func.name} that is not in the program")
+            return self.ctx.functions[func]
+        if func not in self.ctx.externs:
+            return self.ctx.add_extern(func)
+        return self.ctx.externs[func]
+
+    def is_receiver_borrow(self, func: hir.HFunction | hir.HExtern, args: list[hir.HExpr]) -> bool:
+        """D-007/D-048: a call to a method (first parameter named `self`)
+        whose receiver argument is a borrow: an auto-borrow / explicit `&x`
+        (``HAddrOf``) or a `&mut` place that is reborrowed (D-006), as in
+        `self.add(self.get())` inside a `&mut self` method."""
+        if not isinstance(func, hir.HFunction):
+            return False
+        if len(func.params) == 0 or len(args) == 0:
+            return False
+        if func.params[0].name != "self":
+            return False
+        if isinstance(args[0], hir.HAddrOf):
+            return True
+        return self.is_reborrow_arg(args[0], func.params[0].ty)
+
+    def lower_call(self, e: hir.HCall) -> cir.Operand:
+        func = e.func
+        callee = self.callee(func)
+        param_tys: list[T.Type] = []
+        if isinstance(func, hir.HFunction):
+            for p in func.params:
+                param_tys.append(p.ty)
+        else:
+            for t in func.params:
+                param_tys.append(t)
+        pending = Pending()
+        # Left to right (D-043); a receiver borrow is created first, as a
+        # two-phase borrow that the call activates (D-048).
+        receiver = self.is_receiver_borrow(func, e.args)
+        ops = self.lower_args(e.args, param_tys, [], True, pending, receiver)
+        ret = func.ret
+        dest: cir.Place | None = None
+        if not _no_value(ret):
+            dest = cir.Place(self.new_temp(ret, e.span))
+        self.emit(cir.Call(dest, callee, ops, e.span))
+        self.finish_pending(pending, e.span)
+        if isinstance(ret, T.NeverType):
+            self.b.terminate(cir.Unreachable(e.span))
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
+        if dest is None:
+            return cir.Const(None, T.VOID)
+        return self.use_place(dest)
+
+    # -- blocks and statements ----------------------------------------------------------
+
+    def lower_block(self, blk: hir.HBlock) -> cir.Operand:
+        self.scopes.append([])
+        for s in blk.stmts:
+            self.lower_stmt(s)
+        if blk.tail is not None:
+            value = self.stabilize(self.lower_operand(blk.tail), blk.tail.span)
+        elif isinstance(blk.ty, T.VoidType):
+            value = cir.Const(None, T.VOID)
+        else:
+            # No tail and not void: the block diverges (its type is never).
+            value = self.dead_operand(blk.ty)
+        self.exit_scopes(len(self.scopes) - 1, blk.end_span)
+        self.scopes.pop()
+        return value
+
+    def lower_stmt(self, s: hir.HStmt) -> None:
+        if isinstance(s, hir.HLet):
+            self.lower_let(s)
+        elif isinstance(s, hir.HAssign):
+            self.lower_assign(s)
+        elif isinstance(s, hir.HExprStmt):
+            op = self.lower_operand(s.expr)
+            self.discard_if_value(op, s.span)
+        else:
+            raise LowerError(f"unknown HIR statement {type(s).__name__}")
+
+    def lower_let(self, s: hir.HLet) -> None:
+        pat = s.pattern
+        if isinstance(pat, hir.HPatBind):
+            pending = Pending()
+            rv = self.lower_rvalue(s.init, pending)
+            self.bind_local(pat.local, rv, s.init.span, pat.span)
+            self.finish_pending(pending, s.init.span)
+            return
+        if isinstance(pat, hir.HPatWild):
+            op = self.lower_operand(s.init)
+            self.discard_if_value(op, pat.span)
+            return
+        if isinstance(pat, hir.HPatStruct):
+            if hir.is_place(s.init):
+                p = self.lower_place(s.init)
+            else:
+                op = self.lower_operand(s.init)
+                if isinstance(self.fn.operand_type(op), T.NeverType):
+                    # Dead code: still declare the bindings, from a placeholder.
+                    p = cir.Place(self.new_temp(pat.struct, None))
+                else:
+                    p = cir.Place(self.operand_to_temp_local(op, s.init.span))
+            self.lower_struct_pattern(pat, p)
+            return
+        raise LowerError(f"pattern {type(pat).__name__} is not supported in checkpoint 1")
+
+    def lower_struct_pattern(self, pat: hir.HPatStruct, p: cir.Place) -> None:
+        i = 0
+        while i < len(pat.fields):
+            fp = pat.fields[i]
+            name = ""
+            if i < len(pat.struct.fields):
+                name = pat.struct.fields[i].name
+            fplace = p.field(i, name)
+            if isinstance(fp, hir.HPatBind):
+                self.bind_local(fp.local, cir.Use(self.use_place(fplace)), fp.span, fp.span)
+            elif isinstance(fp, hir.HPatStruct):
+                self.lower_struct_pattern(fp, fplace)
+            elif isinstance(fp, hir.HPatWild):
+                pass  # left live: Destructure reports a linear field bound to `_` (L006)
+            else:
+                raise LowerError(f"pattern {type(fp).__name__} is not supported in checkpoint 1")
+            i += 1
+        self.emit(cir.Destructure(p, pat.span))
+
+    def lower_assign(self, s: hir.HAssign) -> None:
+        # The value is evaluated before the place (left-hand side last).
+        value = s.value
+        if s.compound and isinstance(value, hir.HBinary) and value.op != "land" and value.op != "lor":
+            # `place op= v` (D-050): evaluate `v` first, then read the place,
+            # combine and write it back with nothing in between, so the read
+            # and the write name the same place even if `v` re-points a
+            # reference the place goes through.
+            cpending = Pending()
+            rhs = self.lower_args([value.rhs], None, [], False, cpending)[0]
+            lhs = self.lower_operand(value.lhs)
+            p = self.lower_place(s.place)
+            self.emit(cir.Assign(p, cir.BinOp(value.op, lhs, rhs, value.lhs.ty), s.span))
+            self.finish_pending(cpending, s.span)
+            return
+        pending = Pending()
+        if _is_pure(s.place):
+            rv = self.lower_rvalue(s.value, pending)
+        else:
+            ops = self.lower_args([s.value], None, [s.place], False, pending)
+            rv = cir.Use(ops[0])
+        p = self.lower_place(s.place)
+        self.emit(cir.Assign(p, rv, s.span))
+        self.finish_pending(pending, s.span)
+
+    # -- control flow ------------------------------------------------------------------------
+
+    def branch_result(self, value: cir.Operand, result: int | None, span: Span | None) -> None:
+        """Store a branch's value into the construct's result temporary."""
+        if isinstance(self.fn.operand_type(value), T.NeverType):
+            return  # the branch diverged; we are in dead code
+        if result is not None:
+            self.emit(cir.Assign(cir.Place(result), cir.Use(value), span))
+        else:
+            self.discard_if_value(value, span)
+
+    def result_operand(self, ty: T.Type, result: int | None) -> cir.Operand:
+        if result is not None:
+            return self.use_place(cir.Place(result))
+        if isinstance(ty, T.NeverType):
+            return cir.Const(None, T.NEVER)
+        return cir.Const(None, T.VOID)
+
+    def lower_if(self, e: hir.HIf) -> cir.Operand:
+        cond = self.lower_operand(e.cond)
+        result: int | None = None
+        if not _no_value(e.ty):
+            result = self.new_temp(e.ty, e.span)
+        then_bb = self.b.new_block()
+        else_bb: cir.BasicBlock | None = None
+        if e.else_ is not None:
+            else_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = e.if_span
+        self.b.terminate(cir.Branch(cond, then_bb, else_bb if else_bb is not None else join, e.if_span))
+        self.b.switch_to(then_bb)
+        v = self.lower_block(e.then)
+        self.branch_result(v, result, e.then.span)
+        self.goto(join, e.then.end_span)
+        if e.else_ is not None and else_bb is not None:
+            self.b.switch_to(else_bb)
+            v2 = self.lower_operand(e.else_)
+            self.branch_result(v2, result, e.else_.span)
+            self.goto(join, e.else_.span)
+        self.b.switch_to(join)
+        return self.result_operand(e.ty, result)
+
+    def lower_short_circuit(self, e: hir.HBinary) -> cir.Operand:
+        op_span = e.op_span if e.op_span is not None else e.span
+        lhs = self.lower_operand(e.lhs)
+        result = self.new_temp(T.BOOL, e.span)
+        rhs_bb = self.b.new_block()
+        short_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = op_span
+        if e.op == "land":
+            self.b.terminate(cir.Branch(lhs, rhs_bb, short_bb, op_span))
+        else:
+            self.b.terminate(cir.Branch(lhs, short_bb, rhs_bb, op_span))
+        self.b.switch_to(rhs_bb)
+        rhs = self.lower_operand(e.rhs)
+        self.branch_result(rhs, result, e.rhs.span)
+        self.goto(join, op_span)
+        self.b.switch_to(short_bb)
+        short_value = 0
+        if e.op == "lor":
+            short_value = 1
+        self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Const(short_value, T.BOOL)), op_span))
+        self.goto(join, op_span)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
+
+    def lower_loop(self, e: hir.HLoop) -> cir.Operand:
+        result: int | None = None
+        if not _no_value(e.ty):
+            result = self.new_temp(e.ty, e.span)
+        header = self.b.new_block()
+        header.loop_span = e.kw_span
+        exit_block = self.b.new_block()
+        exit_block.merge_span = e.kw_span
+        self.goto(header, e.kw_span)
+        self.b.switch_to(header)
+        self.loops.append(LoopContext(e, header, exit_block, result, len(self.scopes)))
+        v = self.lower_block(e.body)
+        self.discard_if_value(v, e.body.end_span)
+        self.goto(header, e.body.end_span)
+        self.loops.pop()
+        self.b.switch_to(exit_block)
+        return self.result_operand(e.ty, result)
+
+    def lower_while(self, e: hir.HWhile) -> cir.Operand:
+        header = self.b.new_block()
+        header.loop_span = e.kw_span
+        self.goto(header, e.kw_span)
+        self.b.switch_to(header)
+        cond = self.lower_operand(e.cond)
+        body_bb = self.b.new_block()
+        exit_block = self.b.new_block()
+        exit_block.merge_span = e.kw_span
+        self.b.terminate(cir.Branch(cond, body_bb, exit_block, e.kw_span))
+        self.b.switch_to(body_bb)
+        self.loops.append(LoopContext(e, header, exit_block, None, len(self.scopes)))
+        v = self.lower_block(e.body)
+        self.discard_if_value(v, e.body.end_span)
+        self.goto(header, e.body.end_span)
+        self.loops.pop()
+        self.b.switch_to(exit_block)
+        return cir.Const(None, T.VOID)
+
+    def lower_break(self, e: hir.HBreak) -> cir.Operand:
+        ctx = self.find_loop(e.target)
+        if e.value is not None:
+            v = self.lower_operand(e.value)
+            if ctx.result is not None:
+                self.branch_result(v, ctx.result, e.value.span)
+            else:
+                self.discard_if_value(v, e.value.span)
+        self.exit_scopes(ctx.depth, e.span)
+        self.goto(ctx.exit_block, e.span)
+        self.start_dead_block()
+        return cir.Const(None, T.NEVER)
+
+    def lower_continue(self, e: hir.HContinue) -> cir.Operand:
+        ctx = self.find_loop(e.target)
+        self.exit_scopes(ctx.depth, e.span)
+        self.goto(ctx.header, e.span)
+        self.start_dead_block()
+        return cir.Const(None, T.NEVER)
+
+    def lower_return(self, e: hir.HReturn) -> cir.Operand:
+        value: cir.Operand | None = None
+        if e.value is not None:
+            v = self.lower_operand(e.value)
+            vty = self.fn.operand_type(v)
+            if isinstance(vty, T.NeverType):
+                value = None  # the value diverged: dead code
+            elif isinstance(self.fn.ret, T.VoidType):
+                self.discard_if_value(v, e.value.span)
+            else:
+                value = self.stabilize(v, e.value.span)
+        self.exit_scopes(0, e.span)
+        self.b.terminate(cir.Return(value, e.span))
+        self.start_dead_block()
+        return cir.Const(None, T.NEVER)

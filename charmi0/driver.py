@@ -1,0 +1,345 @@
+"""Driver: runs the compiler pipeline on one file (docs/internals.md "Driver and CLI").
+
+Stages, in order (each reports through the shared ``Diagnostics`` sink)::
+
+    parse -> resolve -> sema -> lower -> linearity + borrow -> codegen -> link
+
+Stop rules (docs/internals.md "Pipeline and module APIs"):
+
+* the driver stops after any stage that reported errors, except that the two
+  CIR checkers (linearity, borrow) always both run once lowering succeeded;
+* lowering only runs if sema reported no errors other than the checkpoint-1
+  no-panic obligations P001-P004 (decisions D-044): those belong to the CIR
+  checks of spec 8.1 step 6, so linearity and borrow errors are still
+  reported next to them; no code is generated for such a program;
+* ``TooManyErrors`` (50 errors) aborts the compile;
+* a Python exception inside a stage is a compiler bug: it is reported as
+  ``I001`` with the traceback in a note, never as a crash;
+* ``codegen.CodegenError`` (LLVM rejected the module, unknown target, ...)
+  and linker failures are ``D002``; an unreadable input file is ``D001``.
+* the stages are recursive over the program's nesting; the driver raises
+  Python's recursion limit while compiling, and nesting deeper than even
+  that (a ``RecursionError``) is ``D003``, an implementation limit, not an
+  internal error (decisions D-045).
+
+The front-end and middle-end modules are imported lazily inside the stage
+that needs them, so ``codegen``/``link`` can be used (and tested) without them.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+
+from . import cir
+from . import codegen
+from .diagnostics import CompileError, Diagnostics, SourceFile, TooManyErrors
+
+
+class Options:
+    """``check_only``: stop after the CIR checkers (``charmi0 check``).
+    ``output``: executable path to link (None: stop after the object file).
+    ``opt_level`` / ``target_triple`` / ``emit_llvm_path``: see ``codegen.Options``."""
+
+    def __init__(self, opt_level: object = 0, target_triple: str | None = None,
+                 emit_llvm_path: str | None = None, output: str | None = None,
+                 check_only: bool = False):
+        self.opt_level = opt_level
+        self.target_triple = target_triple
+        self.emit_llvm_path = emit_llvm_path
+        self.output = output
+        self.check_only = check_only
+
+    def codegen_options(self) -> codegen.Options:
+        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path)
+
+
+class Result:
+    """What a compile produced.  ``ok`` is True iff no errors were reported and
+    every requested step finished.  ``program`` (CIR) is set once lowering
+    succeeded, even if the CIR checkers then reported errors (for --dump-cir)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.ok = False
+        self.aborted = False  # TooManyErrors
+        self.source: SourceFile | None = None
+        self.module: object = None  # ast.Module
+        self.scope: object = None  # resolve.ModuleScope
+        self.hprog: object = None  # hir.HProgram
+        self.program: cir.Program | None = None
+        self.ir_text: str | None = None
+        self.object_code: bytes | None = None
+        self.exe_path: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Stage execution
+
+
+def report_internal_error(diags: Diagnostics, stage: str, path: str, exc: BaseException,
+                          tb: str) -> None:
+    try:
+        diags.error(
+            "I001",
+            f"internal compiler error in stage `{stage}` while compiling `{path}`: "
+            f"{type(exc).__name__}: {exc}",
+            None,
+            notes=["traceback:\n" + tb.rstrip()],
+            help="this is a bug in charmi0; please report it with the input file",
+        )
+    except TooManyErrors:
+        pass
+
+
+def report_driver_error(diags: Diagnostics, code: str, message: str,
+                        notes: list[str] | None = None) -> bool:
+    """Report D001/D002.  Returns False if the error limit was reached."""
+    try:
+        diags.error(code, message, None, notes=notes)
+    except TooManyErrors:
+        return False
+    return True
+
+
+def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> bool:
+    """Run one stage; True iff it finished without reporting errors."""
+    before = diags.error_count()
+    try:
+        do_stage(stage, res, opts, diags)
+    except TooManyErrors:
+        res.aborted = True
+        return False
+    except CompileError:
+        if diags.error_count() == before:
+            report_internal_error(diags, stage, res.path, RuntimeError("CompileError without a diagnostic"),
+                                  traceback.format_exc())
+        return False
+    except codegen.CodegenError as exc:
+        if not report_driver_error(diags, "D002", f"LLVM failure: {exc}"):
+            res.aborted = True
+        return False
+    except RecursionError:
+        # Nesting deeper than RECURSION_LIMIT allows (D-045).  Only the
+        # innermost frames are kept: the full traceback has ~limit entries.
+        tail = traceback.format_exc(limit=-RECURSION_TRACE_FRAMES)
+        if not report_driver_error(
+                diags, "D003",
+                f"the program nests too deeply for charmi0 (stage `{stage}`)",
+                notes=["charmi0 handles several thousand levels of nested expressions, blocks "
+                       "and operator chains; if this program is not that deeply nested, this "
+                       "is a bug in charmi0 (innermost frames):\n" + tail.rstrip()]):
+            res.aborted = True
+        return False
+    except Exception as exc:  # a compiler bug: report, never crash
+        report_internal_error(diags, stage, res.path, exc, traceback.format_exc())
+        if diags.error_count() >= 50:
+            res.aborted = True
+        return False
+    return diags.error_count() == before
+
+
+def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None:
+    if stage == "parse":
+        from . import parser
+        res.module = parser.parse(res.source, diags)
+    elif stage == "resolve":
+        from . import resolve
+        res.scope = resolve.resolve(res.module, diags)
+    elif stage == "sema":
+        from . import sema
+        res.hprog = sema.check(res.module, res.scope, diags)
+    elif stage == "lower":
+        from . import lower
+        res.program = lower.lower_program(res.hprog, diags)
+    elif stage == "linearity":
+        from . import linearity
+        linearity.check_program(res.program, diags)
+    elif stage == "borrow":
+        from . import borrow
+        borrow.check_program(res.program, diags)
+    elif stage == "codegen":
+        cg = opts.codegen_options()
+        res.ir_text = codegen.generate(res.program, cg)
+        res.object_code = codegen.emit_object(res.ir_text, cg)
+    elif stage == "link":
+        if link(res.object_code, opts.output, res.program.link_libs, opts.target_triple, diags):
+            res.exe_path = opts.output
+    else:
+        raise ValueError(f"unknown stage {stage!r}")
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+
+
+def read_source(path: str, diags: Diagnostics) -> SourceFile | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        report_driver_error(diags, "D001", f"cannot read input file `{path}`: {exc}")
+        return None
+    return SourceFile(path, text)
+
+
+# The stages recurse over the program's nesting (a few Python frames per
+# level), so the default limit of 1000 would turn ~160 nested `if`s or a
+# ~250-term operator chain into an error.  Python 3.12 keeps Python-to-Python
+# calls off the C stack, so a high limit is safe; past it is D003 (D-045).
+RECURSION_LIMIT = 100000
+RECURSION_TRACE_FRAMES = 25
+
+
+def compile_file(path: str, opts: Options, diags: Diagnostics) -> Result:
+    """Compile ``path``: front end, CIR checks, and (unless ``check_only``)
+    codegen to an object file and, if ``opts.output`` is set, linking."""
+    old_limit = sys.getrecursionlimit()
+    if old_limit < RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
+    try:
+        return compile_file_stages(path, opts, diags)
+    finally:
+        sys.setrecursionlimit(old_limit)
+
+
+def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
+    res = Result(path)
+    res.source = read_source(path, diags)
+    if res.source is None:
+        return res
+    for stage in ("parse", "resolve"):
+        if not run_stage(stage, res, opts, diags):
+            return res
+    first_sema_item = len(diags.items)
+    sema_ok = run_stage("sema", res, opts, diags)
+    if not sema_ok:
+        if res.aborted or not only_obligation_errors(diags, first_sema_item):
+            return res
+    if not run_stage("lower", res, opts, diags):
+        return res
+    return check_and_finish(res, opts, diags, sema_ok)
+
+
+# No-panic obligation codes that sema reports in checkpoint 1 (decisions
+# D-004).  They do not stop lowering and the CIR checkers (decisions D-044).
+OBLIGATION_CODES = ("P001", "P002", "P003", "P004")
+
+
+def only_obligation_errors(diags: Diagnostics, first: int) -> bool:
+    """True iff every error reported since ``diags.items[first]`` is one of
+    ``OBLIGATION_CODES`` (so sema's HIR is complete and well typed)."""
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.severity == "error" and d.code not in OBLIGATION_CODES:
+            return False
+        i += 1
+    return True
+
+
+def compile_program(prog: cir.Program, opts: Options, diags: Diagnostics,
+                    path: str = "<cir>") -> Result:
+    """Compile a ready CIR program (built by hand in unit tests): the CIR
+    checkers, then (unless ``check_only``) codegen and, if ``opts.output``
+    is set, linking."""
+    res = Result(path)
+    res.program = prog
+    old_limit = sys.getrecursionlimit()
+    if old_limit < RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
+    try:
+        return check_and_finish(res, opts, diags)
+    finally:
+        sys.setrecursionlimit(old_limit)
+
+
+def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
+                     front_ok: bool = True) -> Result:
+    """Run both CIR checkers, then (if everything passed and not
+    ``check_only``) the back end.  ``front_ok`` is False when sema reported
+    obligation errors (D-044): the checkers still run, nothing is generated."""
+    # Both CIR checkers always run once lowering succeeded; no code is
+    # generated for a program either of them rejected.
+    lin_ok = run_stage("linearity", res, opts, diags)
+    if res.aborted:
+        return res
+    borrow_ok = run_stage("borrow", res, opts, diags)
+    if not (front_ok and lin_ok and borrow_ok):
+        return res
+    if opts.check_only:
+        res.ok = True
+        return res
+    return finish_backend(res, opts, diags)
+
+
+def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
+    if not run_stage("codegen", res, opts, diags):
+        return res
+    if opts.output is not None:
+        if not run_stage("link", res, opts, diags):
+            return res
+    res.ok = True
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Linking
+
+
+def linker_command() -> list[str]:
+    """``$CC`` if set, else ``clang`` if on PATH, else ``cc``."""
+    cc = os.environ.get("CC", "").strip()
+    if cc:
+        return shlex.split(cc)
+    if shutil.which("clang") is not None:
+        return ["clang"]
+    return ["cc"]
+
+
+def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
+         diags: Diagnostics) -> bool:
+    """Link one object file into the executable ``output``.  D002 on failure,
+    with the linker's output in a note (``TooManyErrors`` propagates)."""
+    tmpdir = tempfile.mkdtemp(prefix="charmi0-")
+    try:
+        obj_path = os.path.join(tmpdir, "main.o")
+        with open(obj_path, "wb") as f:
+            f.write(object_code)
+        cmd = linker_command()
+        if triple and "clang" in os.path.basename(cmd[0]):
+            cmd.append("--target=" + triple)
+        cmd.append(obj_path)
+        cmd.append("-o")
+        cmd.append(output)
+        for lib in libs:
+            cmd.append("-l" + lib)
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except OSError as exc:
+            diags.error("D002", f"cannot run linker `{cmd[0]}`: {exc}", None,
+                        notes=["command: " + shlex.join(cmd)])
+            return False
+        if proc.returncode != 0:
+            notes = ["command: " + shlex.join(cmd)]
+            if proc.stdout.strip():
+                notes.append("linker output:\n" + proc.stdout.rstrip())
+            diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes)
+            return False
+        return True
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_executable(exe: str, args: list[str]) -> int:
+    """Run ``exe`` with inherited stdin/stdout/stderr; return its exit status
+    (128 + N if it was killed by signal N, like a shell)."""
+    proc = subprocess.run([exe] + args)
+    if proc.returncode < 0:
+        return 128 - proc.returncode
+    return proc.returncode

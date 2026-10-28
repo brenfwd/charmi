@@ -1,0 +1,192 @@
+"""Diagnostic wording, labels and rendering (the reject corpus only checks
+codes and lines).  Each test compiles a small program through the driver
+(``check`` mode) and inspects the reported diagnostics."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import unittest
+
+from charmi0 import driver
+from charmi0.diagnostics import Diagnostic, Diagnostics, SourceFile, Span, render_human
+
+TICKET = """
+const Ticket = linear struct {
+    id: u32,
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+fn sink(t: Ticket) u32 { t.redeem() }
+"""
+
+
+class MessageTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="charmi0-msg-")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def check(self, src: str) -> list[Diagnostic]:
+        path = os.path.join(self.tmp, "t.charmi")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src)
+        diags = Diagnostics()
+        driver.compile_file(path, driver.Options(check_only=True), diags)
+        return diags.sorted()
+
+    def only(self, src: str, code: str) -> Diagnostic:
+        ds = self.check(src)
+        self.assertEqual([d.code for d in ds], [code], [d.message for d in ds])
+        return ds[0]
+
+
+class RendererTests(unittest.TestCase):
+    def render(self, text: str, needle: str) -> list[str]:
+        src = SourceFile("x.charmi", text)
+        start = text.index(needle)
+        d = Diagnostic("N001", "msg", Span(src, start, start + len(needle)), label="here")
+        return render_human(d).split("\n")
+
+    def caret_column(self, lines: list[str]) -> tuple[int, int, str]:
+        # error[...], -->, empty gutter line, `N | <text>`, `  | ^^^ label`
+        source = lines[3]
+        carets = lines[4]
+        bar = source.index("| ") + 2
+        first = carets.index("^")
+        return first - bar, carets.count("^"), source[bar:]
+
+    def test_tabs_are_expanded_in_source_and_caret_lines(self):
+        lines = self.render("fn f() {\n\t\tlet a = undefined_name\n}\n", "undefined_name")
+        col, width, shown = self.caret_column(lines)
+        self.assertNotIn("\t", shown)
+        self.assertEqual(shown[col:col + width], "undefined_name")
+
+    def test_wide_characters_take_two_columns(self):
+        lines = self.render('let s = "é\U0001F600" let x = nope\n', "nope")
+        col, width, shown = self.caret_column(lines)
+        # The emoji is two columns wide, so the caret sits one column further
+        # right than the code-point count.
+        self.assertEqual(col, shown.index("nope") + 1)
+        self.assertEqual(width, 4)
+
+
+class SemaMessageTests(MessageTestCase):
+    def test_t005_parameter_help_does_not_suggest_var_on_the_parameter(self):
+        d = self.only("fn f(a: u32) void {\n    a = 5\n}\n", "T005")
+        self.assertIn("parameter", d.label)
+        self.assertIn("parameters cannot be `var`", d.help)
+        self.assertIn("&mut u32", d.help)
+
+    def test_t005_place_behind_shared_reference(self):
+        d = self.only("const P = struct { x: u32 }\nfn f(p: &P) void {\n    p.x = 3\n}\n", "T005")
+        self.assertEqual(d.message, "cannot assign to `p.x`")
+        self.assertIn("`&P`", d.help)
+        self.assertIn("`&mut P`", d.help)
+        self.assertNotIn("declare", d.help)
+
+    def test_t006_let_binding_help(self):
+        d = self.only("pub fn main() i32 {\n    let x: u32 = 1\n    let r = &mut x\n    0\n}\n", "T006")
+        self.assertIn("declare `x` with `var`", d.help)
+
+    def test_p001_compound_assignment(self):
+        d = self.only("fn f(a: u32) u32 {\n    var v: u32 = 0\n    v += a\n    v\n}\n", "P001")
+        self.assertIn("`+=`", d.message)
+        self.assertEqual((d.span.line, d.span.col), (3, 7))
+        self.assertIn("`v = v +% a`", d.help)
+        self.assertNotIn("+%=", d.help)
+
+    def test_t017_explains_the_self_parameter(self):
+        src = ("const P = struct {\n    x: u32,\n    fn wrong(self: u32) u32 { self }\n"
+               "    fn second(a: u32, self: Self) u32 { a }\n}\n"
+               "pub fn main() i32 {\n    let p = P { x: 1 }\n    let a = p.wrong()\n    let b = p.second(1)\n    0\n}\n")
+        ds = self.check(src)
+        self.assertEqual([d.code for d in ds], ["T017", "T017"])
+        self.assertIn("has type `u32`", ds[0].message)
+        self.assertIn("not the first parameter", ds[1].message)
+
+    def test_t018_once_per_cycle(self):
+        ds = self.check("const X = Y\nconst Y = X\npub fn main() i32 { 0 }\n")
+        self.assertEqual([(d.code, d.span.line) for d in ds], [("T018", 2)])
+
+    def test_return_value_on_next_line_help(self):
+        d = self.only("fn f() u32 {\n    return\n        5\n}\n", "T001")
+        self.assertIn("same line", d.help)
+        self.assertIn("D-038", d.help)
+
+    def test_bang_is_not_negation(self):
+        d = self.only("fn f(a: bool) bool { !a }\n", "N006")
+        self.assertIn("`not a`", d.help)
+
+    def test_underscore_compound_assignment_is_t005(self):
+        d = self.only("pub fn main() i32 {\n    _ += 1\n    0\n}\n", "T005")
+        self.assertIn("`_`", d.message)
+
+    def test_p_error_in_const_has_no_t015_cascade(self):
+        ds = self.check("const MIN8: i8 = -128\nconst R = MIN8 / -1\npub fn main() i32 { 0 }\n")
+        self.assertEqual([d.code for d in ds], ["P003"])
+
+
+class SyntaxMessageTests(MessageTestCase):
+    def test_struct_literal_in_if_head(self):
+        src = ("const P = struct { x: u32 }\npub fn main() i32 {\n"
+               "    if 1 == P { x: 1 }.x { return 1 }\n    0\n}\n")
+        d = self.only(src, "S001")
+        self.assertIn("not allowed in `if` heads", d.message)
+        self.assertIn("(P { ... })", d.help)
+
+    def test_c_style_operators(self):
+        ds = self.check("fn f(a: bool, b: bool) bool { a && b }\nfn g(a: bool, b: bool) bool { a || b }\n")
+        self.assertEqual([d.code for d in ds], ["S001", "S001"])
+        self.assertIn("use `and`", ds[0].message)
+        self.assertEqual(ds[0].span.end - ds[0].span.start, 2)
+        self.assertIn("use `or`", ds[1].message)
+
+    def test_one_s007_per_chain(self):
+        ds = self.check("fn f(a: i32) bool {\n    a < a < a < a\n}\n")
+        self.assertEqual([(d.code, d.span.col) for d in ds], [("S007", 11)])
+
+    def test_invalid_leading_digit(self):
+        ds = self.check("pub fn main() i32 {\n    let a: u32 = 0o8\n    0\n}\n")
+        self.assertEqual([d.code for d in ds], ["S004"])
+        self.assertEqual(ds[0].message, "invalid digit `8` in octal literal")
+
+
+class CheckerMessageTests(MessageTestCase):
+    def test_l002_shows_where_the_value_was_consumed(self):
+        src = TICKET + ("fn f() u32 {\n    let t = Ticket.new(1)\n    let a = sink(t)\n"
+                        "    a +% t.redeem()\n}\n")
+        d = self.only(src, "L002")
+        labels = [(lab.span.line, lab.message) for lab in d.secondary]
+        base = TICKET.count("\n")
+        self.assertIn((base + 2, "`t` created here"), labels)
+        self.assertIn((base + 3, "`t` consumed here"), labels)
+
+    def test_l003_shows_the_consuming_branch(self):
+        src = TICKET + ("fn f(c: bool) u32 {\n    let t = Ticket.new(1)\n    if c {\n"
+                        "        let _ = sink(t)\n    }\n    0\n}\n")
+        ds = self.check(src)
+        codes = [d.code for d in ds]
+        self.assertIn("L003", codes)
+        d = ds[codes.index("L003")]
+        base = TICKET.count("\n")
+        self.assertIn((base + 4, "`t` consumed here"), [(lab.span.line, lab.message) for lab in d.secondary])
+
+    def test_b003_escape_through_parameter_note(self):
+        d = self.only("fn f(out: &mut &i32) void {\n    let x: i32 = 5\n    *out = &x\n}\n", "B003")
+        self.assertIn("outlives this function", d.notes[0])
+
+    def test_b003_reference_to_temporary(self):
+        d = self.only("fn five() i32 { 5 }\nfn f() &i32 {\n    &five()\n}\n", "B003")
+        self.assertIn("temporary", d.message)
+        self.assertEqual(d.span.line, 4)
+        self.assertEqual(d.secondary[0].span.line, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
