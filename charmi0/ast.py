@@ -1,0 +1,584 @@
+"""Untyped AST produced by the parser (spec 2) and consumed by resolve/sema.
+
+The parser covers the *whole* surface grammar of the spec, including syntax
+whose semantics arrive in later phases (enums, match, closures, for, defer,
+comptime, macros).  Sema reports ``T015`` for constructs not supported yet.
+
+Conventions:
+
+* Every node has ``span`` (the whole construct).  Nodes with a name also have
+  ``name_span``.  ``Block.end_span`` is the span of the closing ``}`` -- the
+  linearity checker reports end-of-scope errors (L001) there.
+* Types are expressions (spec 6): ``&T`` parses as ``Unary("&", T)``,
+  ``*T`` as ``Unary("*", T)``, ``*mut T`` as ``PtrType``, ``[N]T`` as
+  ``ArrayType``, ``[]T`` as ``SliceType``, ``?T`` as ``OptionalType``,
+  ``E!T``/``!T`` as ``ErrorUnionType``, ``fn(A) R`` as ``FnTypeExpr``,
+  ``(A, B)`` as ``Tuple``.  Sema decides from context whether an expression
+  denotes a type or a value.
+* ``while``/``for``/``loop``/``break``/``continue``/``return``/``if``/``match``
+  and blocks are expressions (they may appear in expression position, e.g.
+  ``Err(e) => return Err((e, x))``).
+* Plain classes (not dataclasses with defaults order issues) are avoided:
+  every node is a ``@dataclass(eq=False)`` so nodes hash by identity and may be
+  used as dict keys by later stages.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .diagnostics import Span
+
+
+@dataclass(eq=False)
+class Node:
+    span: Span
+
+
+# ---------------------------------------------------------------------------
+# Attributes and items
+
+
+@dataclass(eq=False)
+class Attribute(Node):
+    """``@name`` or ``@name(args)`` before an item, e.g. ``@link("z")``, ``@repr(c)``,
+    ``@recursive(max_depth = 64)``, ``@export("sym")``, ``@not_send``.
+    Keyword arguments (``max_depth = 64``) are stored in ``kwargs``."""
+
+    name: str
+    args: list["Expr"] = field(default_factory=list)
+    kwargs: list[tuple[str, "Expr"]] = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class Item(Node):
+    is_pub: bool
+    attrs: list[Attribute]
+    doc: str | None  # concatenated `///` comment text, or None
+
+
+@dataclass(eq=False)
+class Param(Node):
+    name: str
+    name_span: Span
+    ty: "Expr"
+    is_comptime: bool = False
+
+
+@dataclass(eq=False)
+class FnDecl(Item):
+    name: str
+    name_span: Span
+    params: list[Param]
+    ret: "Expr | None"  # None means void
+    body: "Block | None"  # None for extern fns
+    is_unsafe: bool = False
+    is_extern: bool = False
+    is_variadic: bool = False  # trailing `...` in params (extern only)
+    abi: str | None = None  # "c" for extern fns
+
+
+@dataclass(eq=False)
+class ConstDecl(Item):
+    name: str
+    name_span: Span
+    ty: "Expr | None"
+    value: "Expr"
+
+
+@dataclass(eq=False)
+class ImportDecl(Item):
+    """``import std.net`` -> path=["std","net"], relative=False;
+    ``import ./util`` -> path=["util"], relative=True (``../`` segments kept as "..")."""
+
+    path: list[str]
+    relative: bool
+    alias: str | None
+
+
+@dataclass(eq=False)
+class ExternBlock(Item):
+    abi: str
+    fns: list[FnDecl]
+
+
+@dataclass(eq=False)
+class TestDecl(Item):
+    """``test "name" { ... }`` (phase 5)."""
+
+    name: str
+    body: "Block"
+
+
+@dataclass(eq=False)
+class ComptimeItem(Item):
+    """Module-level ``comptime { ... }`` block."""
+
+    body: "Block"
+
+
+@dataclass(eq=False)
+class MacroItem(Item):
+    """A module-level macro invocation (phase 4): an ``Expr`` in item position."""
+
+    expr: "Expr"
+
+
+@dataclass(eq=False)
+class Module(Node):
+    path: str
+    items: list[Item]
+
+
+# ---------------------------------------------------------------------------
+# Expressions
+
+
+@dataclass(eq=False)
+class Expr(Node):
+    pass
+
+
+@dataclass(eq=False)
+class IntLit(Expr):
+    value: int
+    suffix: str | None = None  # "u8", "i32", "usize", ...
+
+
+@dataclass(eq=False)
+class FloatLit(Expr):
+    value: float
+    suffix: str | None = None
+
+
+@dataclass(eq=False)
+class StrLit(Expr):
+    value: bytes  # decoded UTF-8 bytes, escapes processed, no NUL terminator
+    is_raw: bool = False  # multiline `\\` raw string
+
+
+@dataclass(eq=False)
+class CharLit(Expr):
+    value: int  # Unicode scalar for 'a', byte value for b'a'
+    is_byte: bool = False
+
+
+@dataclass(eq=False)
+class BoolLit(Expr):
+    value: bool
+
+
+@dataclass(eq=False)
+class NullLit(Expr):
+    pass
+
+
+@dataclass(eq=False)
+class Name(Expr):
+    ident: str
+    # Hygiene context for macro-generated identifiers (phase 4); 0 = user code.
+    hygiene: int = 0
+
+
+@dataclass(eq=False)
+class DotName(Expr):
+    """Leading-dot enum literal / anonymous tuple: ``.Expr`` in ``Ast(.Expr)``,
+    or ``.{a, b}`` (``elems`` set) in ``fmt("{}", .{a, b})``."""
+
+    ident: str | None
+    elems: list["Expr"] | None = None
+
+
+@dataclass(eq=False)
+class Field(Expr):
+    """``base.name``; tuple fields use the digit string (``t.0`` -> name "0")."""
+
+    base: Expr
+    name: str
+    name_span: Span
+
+
+@dataclass(eq=False)
+class Index(Expr):
+    base: Expr
+    index: Expr
+
+
+@dataclass(eq=False)
+class SliceExpr(Expr):
+    """``base[lo..hi]`` (either bound may be None)."""
+
+    base: Expr
+    lo: Expr | None
+    hi: Expr | None
+
+
+@dataclass(eq=False)
+class RawGroup(Expr):
+    """A raw ``{ ... }`` token tree in call-argument position (phase 4).
+    ``tokens`` is the list of lexer tokens between the braces."""
+
+    tokens: list
+
+
+@dataclass(eq=False)
+class Call(Expr):
+    callee: Expr
+    args: list[Expr]
+    # True if the last argument was written as a trailing brace group
+    # after the closing paren: `html() { ... }`.
+    trailing_group: bool = False
+
+
+@dataclass(eq=False)
+class BuiltinCall(Expr):
+    """``@This()``, ``@compile_error(msg)``, ``@bit_cast(x)``, ``@set_eval_quota(n)``..."""
+
+    name: str
+    args: list[Expr]
+    kwargs: list[tuple[str, Expr]] = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class Unary(Expr):
+    """op in {"-", "not", "~", "&", "&mut", "*", "try"}."""
+
+    op: str
+    operand: Expr
+
+
+@dataclass(eq=False)
+class Try(Expr):
+    """Postfix ``expr?``."""
+
+    operand: Expr
+
+
+@dataclass(eq=False)
+class Binary(Expr):
+    """op in {"*","/","%","*%","+","-","+%","-%","<<",">>","&","^","|",
+    "==","!=","<","<=",">",">=","and","or","..","**"}.
+    (``**`` is array repetition: ``[0] ** 4096``.)"""
+
+    op: str
+    lhs: Expr
+    rhs: Expr
+    op_span: Span | None = None
+
+
+@dataclass(eq=False)
+class Cast(Expr):
+    """``expr as Type``.  Binds tighter than ``*``/``/``, looser than prefix ops."""
+
+    expr: Expr
+    ty: Expr
+
+
+@dataclass(eq=False)
+class StructLit(Expr):
+    """``Type { a: x, b }``.  Shorthand ``b`` stores ``Name("b")`` as the value."""
+
+    ty: Expr
+    fields: list["FieldInit"]
+
+
+@dataclass(eq=False)
+class FieldInit(Node):
+    name: str
+    name_span: Span
+    value: Expr
+
+
+@dataclass(eq=False)
+class ArrayLit(Expr):
+    elems: list[Expr]
+
+
+@dataclass(eq=False)
+class Tuple(Expr):
+    """``(a, b)`` or ``(a,)``; ``()`` is not valid (use ``{}`` for void)."""
+
+    elems: list[Expr]
+
+
+@dataclass(eq=False)
+class Paren(Expr):
+    """``(expr)``; kept so struct-literal-in-head rules and spans are exact."""
+
+    inner: Expr
+
+
+@dataclass(eq=False)
+class Block(Expr):
+    stmts: list["Stmt"]
+    tail: Expr | None
+    end_span: Span  # the closing `}`
+    is_unsafe: bool = False
+    is_comptime: bool = False
+
+
+@dataclass(eq=False)
+class If(Expr):
+    cond: Expr
+    then: Block
+    else_: "Block | If | None"
+    is_comptime: bool = False
+
+
+@dataclass(eq=False)
+class MatchArm(Node):
+    pattern: "Pattern"
+    body: Expr
+
+
+@dataclass(eq=False)
+class Match(Expr):
+    scrutinee: Expr
+    arms: list[MatchArm]
+
+
+@dataclass(eq=False)
+class While(Expr):
+    cond: Expr
+    body: Block
+
+
+@dataclass(eq=False)
+class For(Expr):
+    pattern: "Pattern"
+    iter: Expr
+    body: Block
+    is_comptime: bool = False  # `comptime for` / `inline for`
+
+
+@dataclass(eq=False)
+class Loop(Expr):
+    body: Block
+
+
+@dataclass(eq=False)
+class Break(Expr):
+    value: Expr | None
+
+
+@dataclass(eq=False)
+class Continue(Expr):
+    pass
+
+
+@dataclass(eq=False)
+class Return(Expr):
+    value: Expr | None
+
+
+@dataclass(eq=False)
+class Capture(Node):
+    """A closure capture: mode in {"move", "ref", "mut"} for ``x``, ``&x``, ``&mut x``."""
+
+    name: str
+    mode: str
+
+
+@dataclass(eq=False)
+class Closure(Expr):
+    """``fn |captures| (params) Ret { body }``."""
+
+    captures: list[Capture]
+    params: list[Param]
+    ret: Expr | None
+    body: Block
+
+
+@dataclass(eq=False)
+class Quote(Expr):
+    """``quote { ... }`` (phase 4): raw tokens between the braces."""
+
+    tokens: list
+
+
+# Type expressions -----------------------------------------------------------
+
+
+@dataclass(eq=False)
+class FieldDecl(Node):
+    name: str
+    name_span: Span
+    ty: Expr
+    is_pub: bool = False
+
+
+@dataclass(eq=False)
+class StructType(Expr):
+    fields: list[FieldDecl]
+    decls: list[Item]  # FnDecl / ConstDecl inside the body
+    is_linear: bool = False
+    attrs: list[Attribute] = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class VariantDecl(Node):
+    name: str
+    name_span: Span
+    payload: Expr | None
+
+
+@dataclass(eq=False)
+class EnumType(Expr):
+    tag_ty: Expr | None
+    variants: list[VariantDecl]
+    decls: list[Item]
+    is_linear: bool = False
+
+
+@dataclass(eq=False)
+class UnionType(Expr):
+    fields: list[FieldDecl]
+    decls: list[Item]
+
+
+@dataclass(eq=False)
+class PtrType(Expr):
+    """``*mut T`` (``*T`` parses as ``Unary("*", T)``)."""
+
+    pointee: Expr
+    mut: bool
+
+
+@dataclass(eq=False)
+class ArrayType(Expr):
+    length: Expr
+    elem: Expr
+
+
+@dataclass(eq=False)
+class SliceType(Expr):
+    elem: Expr
+    mut: bool = False
+
+
+@dataclass(eq=False)
+class OptionalType(Expr):
+    inner: Expr
+
+
+@dataclass(eq=False)
+class ErrorUnionType(Expr):
+    """``E!T`` (error=E) or ``!T`` (error=None, inferred set)."""
+
+    error: Expr | None
+    ok: Expr
+
+
+@dataclass(eq=False)
+class FnTypeExpr(Expr):
+    params: list[Expr]
+    ret: Expr | None
+    is_extern_c: bool = False
+    variadic: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Statements
+
+
+@dataclass(eq=False)
+class Stmt(Node):
+    pass
+
+
+@dataclass(eq=False)
+class Let(Stmt):
+    pattern: "Pattern"
+    ty: Expr | None
+    value: Expr
+
+
+@dataclass(eq=False)
+class Var(Stmt):
+    name: str
+    name_span: Span
+    ty: Expr | None
+    value: Expr
+
+
+@dataclass(eq=False)
+class Assign(Stmt):
+    """op in {"=", "+=", "-=", "*=", "&=", "|=", "^="}."""
+
+    target: Expr
+    op: str
+    value: Expr
+
+
+@dataclass(eq=False)
+class ExprStmt(Stmt):
+    expr: Expr
+
+
+@dataclass(eq=False)
+class Defer(Stmt):
+    body: Block
+
+
+@dataclass(eq=False)
+class ConstStmt(Stmt):
+    """A ``const`` declaration inside a block (allowed for convenience)."""
+
+    decl: ConstDecl
+
+
+# ---------------------------------------------------------------------------
+# Patterns
+
+
+@dataclass(eq=False)
+class Pattern(Node):
+    pass
+
+
+@dataclass(eq=False)
+class WildPat(Pattern):
+    pass
+
+
+@dataclass(eq=False)
+class BindPat(Pattern):
+    name: str
+    hygiene: int = 0
+
+
+@dataclass(eq=False)
+class LitPat(Pattern):
+    value: Expr  # IntLit / CharLit / BoolLit / StrLit / negative IntLit
+
+
+@dataclass(eq=False)
+class EnumPat(Pattern):
+    """``Some(x)``, ``Ok(0)``, ``Color.Red`` (sub=None).  ``path`` is a Name/Field chain."""
+
+    path: Expr
+    sub: Pattern | None
+
+
+@dataclass(eq=False)
+class FieldPat(Node):
+    name: str
+    name_span: Span
+    pattern: Pattern  # shorthand `{ id }` stores BindPat("id")
+
+
+@dataclass(eq=False)
+class StructPat(Pattern):
+    path: Expr
+    fields: list[FieldPat]
+    has_rest: bool = False  # trailing `..`
+
+
+@dataclass(eq=False)
+class TuplePat(Pattern):
+    elems: list[Pattern]
+
+
+@dataclass(eq=False)
+class OrPat(Pattern):
+    alts: list[Pattern]

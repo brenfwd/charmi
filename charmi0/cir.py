@@ -1,0 +1,519 @@
+"""CIR: Charmi IR, a CFG of basic blocks per function (spec 8.2).
+
+Produced by ``lower.py`` from HIR; consumed by ``linearity.py``,
+``borrow.py`` (and later ``ranges.py``, ``callgraph.py``) and ``codegen.py``.
+
+Model (MIR-like):
+
+* A function has numbered **locals** (slots).  Parameters are the first
+  ``len(params)`` locals.  User bindings and compiler temporaries are locals
+  too (``Local.kind``).
+* A **place** is a local plus projections (``ProjField(index)``,
+  ``ProjDeref()``): ``%s.1``, ``(*%r).0``.
+* An **operand** is ``Copy(place)``, ``Move(place)`` or ``Const(value, ty)``.
+  Every use of a local's value is explicitly tagged; lowering chooses ``Copy``
+  iff ``types.is_copyable(place_ty)``.
+* **Rvalues** compute a value: ``Use``, ``Ref`` (borrow), ``BinOp``, ``UnOp``,
+  ``Cast``, ``MakeStruct``.  Calls are ``Call`` instructions.
+* **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
+  ``Discard``, ``Destructure``.
+* **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
+
+Scope/linearity protocol (what lowering guarantees, what checkers rely on):
+
+* ``StorageLive(l)`` before a user local's initializing ``Assign``; the
+  local's state becomes Uninit.  (Params start Live; no StorageLive.)
+* ``StorageDead(l, span)`` for every in-scope user local and param on every
+  scope exit: normal block end (span = the block's closing ``}``) and early
+  exits ``return``/``break``/``continue`` (span = that expression), emitted
+  innermost-first.  The linearity checker reports L001 when a linear local is
+  still (partly) Live at its StorageDead.  The borrow checker reports B003 if a
+  loan on it is live there.
+* Temporaries never get StorageLive/StorageDead.  Lowering guarantees every
+  temporary of linear or affine type is moved exactly once on each path.
+* ``Discard(operand, span)`` is emitted for expression-statement results and
+  ``_`` patterns; L006 if the operand's type is linear.
+* ``Destructure(place, span)`` marks that every *remaining* part of a struct
+  place is consumed by a destructuring pattern (after the bound fields were
+  moved out by preceding Assigns).  L006 if any linear part is still Live
+  (a linear field bound to ``_``).
+* Blocks carry ``merge_span`` when they are join points of a branching
+  construct (``if``/``match``/``and``/``or``/loop exit): the linearity checker
+  reports L003 there.  Loop header blocks have ``loop_span`` (the loop
+  keyword): disagreement between the entry edge and a back edge is L004.
+
+Unreachable code is not lowered (lowering starts a fresh unreachable block
+after ``return``/``break``/``continue`` and drops it if it has no
+predecessors; ``Function.reachable_blocks`` is the authoritative list).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .diagnostics import Span
+from .types import StructType, Type
+from . import types as T
+
+
+# ---------------------------------------------------------------------------
+# Locals and places
+
+
+@dataclass(eq=False)
+class Local:
+    id: int
+    ty: Type
+    kind: str  # "param" | "user" | "temp"
+    name: str | None = None  # source name for params/user locals
+    span: Span | None = None  # declaration (for "created here" labels)
+    mutable: bool = False
+
+    def display(self) -> str:
+        if self.name and self.kind != "temp":
+            return f"%{self.name}.{self.id}"
+        return f"%_{self.id}"
+
+
+@dataclass(frozen=True)
+class ProjField:
+    index: int
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class ProjDeref:
+    pass
+
+
+Projection = ProjField | ProjDeref
+
+
+@dataclass(frozen=True)
+class Place:
+    local: int  # Local.id
+    proj: tuple[Projection, ...] = ()
+
+    def field(self, index: int, name: str = "") -> "Place":
+        return Place(self.local, self.proj + (ProjField(index, name),))
+
+    def deref(self) -> "Place":
+        return Place(self.local, self.proj + (ProjDeref(),))
+
+    @property
+    def has_deref(self) -> bool:
+        return any(isinstance(p, ProjDeref) for p in self.proj)
+
+    def is_prefix_of(self, other: "Place") -> bool:
+        return self.local == other.local and other.proj[: len(self.proj)] == self.proj
+
+    def overlaps(self, other: "Place") -> bool:
+        return self.is_prefix_of(other) or other.is_prefix_of(self)
+
+
+# ---------------------------------------------------------------------------
+# Operands and rvalues
+
+
+@dataclass(frozen=True)
+class Copy:
+    place: Place
+
+
+@dataclass(frozen=True)
+class Move:
+    place: Place
+
+
+@dataclass(frozen=True)
+class Const:
+    """value: int (integers, bool as 0/1), bytes (string literal -> *u8), None (void)."""
+
+    value: object
+    ty: Type
+
+
+Operand = Copy | Move | Const
+
+
+@dataclass(frozen=True)
+class Use:
+    operand: Operand
+
+
+@dataclass(frozen=True)
+class Ref:
+    """``&place`` / ``&mut place``: creates a loan on ``place``."""
+
+    place: Place
+    mut: bool
+
+
+@dataclass(frozen=True)
+class BinOp:
+    """op: see ``hir.BINOPS`` minus "land"/"lor" (lowered to control flow).
+    ``ty`` is the operand type (comparisons produce bool)."""
+
+    op: str
+    lhs: Operand
+    rhs: Operand
+    ty: Type
+
+
+@dataclass(frozen=True)
+class UnOp:
+    """op in {"not", "bitnot", "neg"}."""
+
+    op: str
+    operand: Operand
+    ty: Type
+
+
+@dataclass(frozen=True)
+class Cast:
+    operand: Operand
+    from_ty: Type
+    to_ty: Type
+
+
+@dataclass(frozen=True)
+class MakeStruct:
+    struct: StructType
+    fields: tuple[Operand, ...]  # declaration order
+
+
+Rvalue = Use | Ref | BinOp | UnOp | Cast | MakeStruct
+
+
+# ---------------------------------------------------------------------------
+# Instructions and terminators
+
+
+@dataclass(eq=False)
+class Assign:
+    dest: Place
+    value: Rvalue
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class Call:
+    """Call a Charmi function (``Function``) or an extern (``ExternFn``).
+    ``dest`` is None for void/never results.  If the callee returns never,
+    the block's terminator is ``Unreachable``."""
+
+    dest: Place | None
+    func: "Function | ExternFn"
+    args: list[Operand]
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class StorageLive:
+    local: int
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class StorageDead:
+    local: int
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class Discard:
+    operand: Operand
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class Destructure:
+    place: Place
+    span: Span | None = None
+
+
+Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure
+
+
+@dataclass(eq=False)
+class Goto:
+    target: "BasicBlock"
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class Branch:
+    cond: Operand
+    then: "BasicBlock"
+    else_: "BasicBlock"
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class Return:
+    value: Operand | None  # None for void functions
+    span: Span | None = None
+
+
+@dataclass(eq=False)
+class Unreachable:
+    """Only after a call to a never-returning function."""
+
+    span: Span | None = None
+
+
+Terminator = Goto | Branch | Return | Unreachable
+
+
+@dataclass(eq=False)
+class BasicBlock:
+    id: int
+    insts: list[Inst] = field(default_factory=list)
+    term: Terminator | None = None
+    merge_span: Span | None = None  # join point of a branching construct (L003)
+    loop_span: Span | None = None  # loop header (L004)
+
+    @property
+    def successors(self) -> list["BasicBlock"]:
+        t = self.term
+        if isinstance(t, Goto):
+            return [t.target]
+        if isinstance(t, Branch):
+            return [t.then, t.else_]
+        return []
+
+    def __repr__(self) -> str:
+        return f"<bb{self.id}>"
+
+
+# ---------------------------------------------------------------------------
+# Functions and program
+
+
+@dataclass(eq=False)
+class ExternFn:
+    name: str
+    params: list[Type]
+    ret: Type
+    variadic: bool = False
+    abi: str = "c"
+
+
+@dataclass(eq=False)
+class Function:
+    name: str  # display name
+    symbol: str  # link name
+    params: list[int]  # local ids of parameters, in order
+    ret: Type
+    locals: list[Local] = field(default_factory=list)
+    blocks: list[BasicBlock] = field(default_factory=list)  # blocks[0] is entry
+    span: Span | None = None
+    end_span: Span | None = None  # closing `}` of the body
+    is_unsafe: bool = False
+    is_export: bool = False  # external linkage (main, @export)
+
+    @property
+    def entry(self) -> BasicBlock:
+        return self.blocks[0]
+
+    def local(self, place_or_id: "Place | int") -> Local:
+        i = place_or_id.local if isinstance(place_or_id, Place) else place_or_id
+        return self.locals[i]
+
+    def place_type(self, place: Place) -> Type:
+        """Type of a place, following projections."""
+        ty = self.locals[place.local].ty
+        for p in place.proj:
+            if isinstance(p, ProjDeref):
+                if isinstance(ty, (T.RefType, T.RawPtrType)):
+                    ty = ty.pointee
+                else:
+                    raise TypeError(f"deref of non-pointer type {ty}")
+            else:
+                if isinstance(ty, StructType):
+                    ty = ty.fields[p.index].ty
+                elif isinstance(ty, T.TupleType):
+                    ty = ty.elems[p.index]
+                else:
+                    raise TypeError(f"field projection on {ty}")
+        return ty
+
+    def operand_type(self, op: Operand) -> Type:
+        if isinstance(op, Const):
+            return op.ty
+        return self.place_type(op.place)
+
+    @property
+    def reachable_blocks(self) -> list[BasicBlock]:
+        seen: set[int] = set()
+        order: list[BasicBlock] = []
+        stack = [self.entry]
+        while stack:
+            b = stack.pop()
+            if b.id in seen:
+                continue
+            seen.add(b.id)
+            order.append(b)
+            stack.extend(reversed(b.successors))
+        return order
+
+    def predecessors(self) -> dict[int, list[BasicBlock]]:
+        preds: dict[int, list[BasicBlock]] = {b.id: [] for b in self.blocks}
+        for b in self.reachable_blocks:
+            for s in b.successors:
+                preds[s.id].append(b)
+        return preds
+
+
+@dataclass
+class Program:
+    functions: list[Function]
+    externs: list[ExternFn]
+    structs: list[StructType]
+    link_libs: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Builder helper used by lowering and by hand-written unit tests
+
+
+class FunctionBuilder:
+    def __init__(self, name: str, symbol: str, ret: Type, span: Span | None = None):
+        self.fn = Function(name=name, symbol=symbol, params=[], ret=ret, span=span)
+        self.current = self.new_block()
+
+    def new_local(self, ty: Type, kind: str, name: str | None = None,
+                  span: Span | None = None, mutable: bool = False) -> Local:
+        loc = Local(id=len(self.fn.locals), ty=ty, kind=kind, name=name, span=span, mutable=mutable)
+        self.fn.locals.append(loc)
+        if kind == "param":
+            self.fn.params.append(loc.id)
+        return loc
+
+    def new_block(self) -> BasicBlock:
+        b = BasicBlock(id=len(self.fn.blocks))
+        self.fn.blocks.append(b)
+        return b
+
+    def switch_to(self, b: BasicBlock) -> None:
+        self.current = b
+
+    def emit(self, inst: Inst) -> None:
+        assert self.current.term is None, "emitting into a terminated block"
+        self.current.insts.append(inst)
+
+    def terminate(self, term: Terminator) -> None:
+        assert self.current.term is None, "block already terminated"
+        self.current.term = term
+
+    @property
+    def terminated(self) -> bool:
+        return self.current.term is not None
+
+
+# ---------------------------------------------------------------------------
+# Printer (``charmi0 check --dump-cir``)
+
+
+def fmt_place(fn: Function, p: Place) -> str:
+    s = fn.locals[p.local].display()
+    for pr in p.proj:
+        if isinstance(pr, ProjDeref):
+            s = f"(*{s})"
+        else:
+            s = f"{s}.{pr.name or pr.index}"
+    return s
+
+
+def fmt_operand(fn: Function, op: Operand) -> str:
+    if isinstance(op, Copy):
+        return f"copy {fmt_place(fn, op.place)}"
+    if isinstance(op, Move):
+        return f"move {fmt_place(fn, op.place)}"
+    v = op.value
+    if isinstance(v, bytes):
+        return f"const {v!r}: {op.ty}"
+    if v is None:
+        return "const {}"
+    return f"const {v}: {op.ty}"
+
+
+def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
+    if isinstance(rv, Use):
+        return fmt_operand(fn, rv.operand)
+    if isinstance(rv, Ref):
+        return f"borrow{'_mut' if rv.mut else ''} {fmt_place(fn, rv.place)}"
+    if isinstance(rv, BinOp):
+        return f"{rv.op} {fmt_operand(fn, rv.lhs)}, {fmt_operand(fn, rv.rhs)}"
+    if isinstance(rv, UnOp):
+        return f"{rv.op} {fmt_operand(fn, rv.operand)}"
+    if isinstance(rv, Cast):
+        return f"cast {fmt_operand(fn, rv.operand)} : {rv.from_ty} -> {rv.to_ty}"
+    if isinstance(rv, MakeStruct):
+        return f"make_struct {rv.struct.name} (" + ", ".join(fmt_operand(fn, o) for o in rv.fields) + ")"
+    raise TypeError(rv)
+
+
+def fmt_inst(fn: Function, inst: Inst) -> str:
+    if isinstance(inst, Assign):
+        ty = fn.place_type(inst.dest)
+        return f"{fmt_place(fn, inst.dest)} = {fmt_rvalue(fn, inst.value)}    : {ty}"
+    if isinstance(inst, Call):
+        callee = inst.func.symbol if isinstance(inst.func, Function) else inst.func.name
+        args = ", ".join(fmt_operand(fn, a) for a in inst.args)
+        lhs = f"{fmt_place(fn, inst.dest)} = " if inst.dest is not None else ""
+        return f"{lhs}call @{callee}({args})"
+    if isinstance(inst, StorageLive):
+        return f"storage_live {fn.locals[inst.local].display()}"
+    if isinstance(inst, StorageDead):
+        return f"storage_dead {fn.locals[inst.local].display()}"
+    if isinstance(inst, Discard):
+        return f"discard {fmt_operand(fn, inst.operand)}"
+    if isinstance(inst, Destructure):
+        return f"destructure {fmt_place(fn, inst.place)}"
+    raise TypeError(inst)
+
+
+def fmt_term(fn: Function, t: Terminator | None) -> str:
+    if t is None:
+        return "<no terminator>"
+    if isinstance(t, Goto):
+        return f"goto bb{t.target.id}"
+    if isinstance(t, Branch):
+        return f"br {fmt_operand(fn, t.cond)}, bb{t.then.id}, bb{t.else_.id}"
+    if isinstance(t, Return):
+        return "return" if t.value is None else f"return {fmt_operand(fn, t.value)}"
+    return "unreachable"
+
+
+def format_function(fn: Function) -> str:
+    params = ", ".join(f"{fn.locals[i].display()}: {fn.locals[i].ty}" for i in fn.params)
+    lines = [f"fn @{fn.symbol}({params}) -> {fn.ret} {{"]
+    for loc in fn.locals:
+        if loc.kind != "param":
+            mut = "mut " if loc.mutable else ""
+            lines.append(f"    local {mut}{loc.display()}: {loc.ty}    // {loc.kind}")
+    for b in fn.reachable_blocks:
+        tags = []
+        if b.loop_span is not None:
+            tags.append("loop_header")
+        if b.merge_span is not None:
+            tags.append("merge")
+        lines.append(f"bb{b.id}:" + (f"    // {' '.join(tags)}" if tags else ""))
+        for inst in b.insts:
+            lines.append("    " + fmt_inst(fn, inst))
+        lines.append("    " + fmt_term(fn, b.term))
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def format_program(prog: Program) -> str:
+    parts = []
+    for e in prog.externs:
+        ps = ", ".join(str(p) for p in e.params)
+        if e.variadic:
+            ps = ps + ", ..." if ps else "..."
+        parts.append(f"extern \"{e.abi}\" fn @{e.name}({ps}) -> {e.ret}")
+    for f in prog.functions:
+        parts.append(format_function(f))
+    return "\n\n".join(parts) + "\n"

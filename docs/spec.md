@@ -1,0 +1,840 @@
+# Charmi Language Specification
+
+Oct 27, 2026 · @Brenden Forward
+
+## 1. Overview
+
+Charmi is a compiled systems language with **linear types**, **types as comptime values**, and **no panics in safe code**, compiled through LLVM. The first compiler (`charmi0`) is written in Python; the end goal is a self-hosted compiler (`charmc`) written in Charmi that links LLVM through FFI.
+
+### Goals
+
+- **Linearity:** a linear value must be explicitly consumed exactly once. The compiler never inserts implicit destruction.
+- **Comptime generics:** types are values of type `type`. Generic code is ordinary functions with `comptime` parameters, evaluated and monomorphized at compile time.
+- **No panics in safe code:** every runtime failure is a value (`Result`, `Option`) or is statically ruled out. There is no unwinding, ever.
+- **Native performance:** LLVM backend, no garbage collector, no runtime beyond a thin libc layer.
+- **Real-world capability:** sockets, threads, files, compression, and C interop sufficient to write, for example, a Minecraft server.
+
+### Non-goals (v1)
+
+- Garbage collection, exceptions, inheritance, implicit conversions, operator overloading beyond a fixed trait-free set, macros beyond comptime.
+- Full theorem proving. Safety proofs use range types and simple flow facts, not an SMT solver.
+
+### Instructions for the implementing agent
+
+1. Implement in the order given by the **Checkpoint 1** and **Roadmap** checklists. Do not start a phase until the previous phase's tests pass.
+2. Every language feature lands with tests: at least one program that must compile and run with expected output, and at least one program that must be **rejected** with a specific error code.
+3. Keep `charmi0` simple and boring: plain Python 3.12, standard library plus `llvmlite`. No parser generators. Clarity over speed.
+4. When this spec is ambiguous, choose the simplest rule that preserves the three core guarantees (linearity, no implicit drops, no panics), write it down in `docs/decisions.md`, and continue.
+5. Never weaken a safety guarantee to make a test pass. If something cannot be expressed safely, it goes behind `unsafe`.
+6. Write `charmi0` so its structure can be ported line by line to Charmi later: avoid Python-only tricks (heavy metaprogramming, dynamic attribute access, `eval`).
+
+## 2. Lexical structure and grammar
+
+Source files are UTF-8 with extension `.charmi`. One file is one module. The grammar uses braces and is newline-insensitive; there are no semicolons.
+
+### Tokens
+
+- **Comments:** `//` to end of line; `///` doc comments attach to the next item. No block comments.
+- **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. Types and enum variants are `PascalCase` by convention only.
+- **Integer literals:** `123`, `0x7f`, `0b1010`, `0o17`, `1_000_000`, optional suffix `u8 i32 usize` etc. Unsuffixed literals have type `comptime_int` until coerced.
+- **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`.
+- **String literals:** `"..."` with escapes `\n \t \\ \" \0 \x7f \u{1F600}`; type `&[u8]` (static, UTF-8). Multiline raw: lines prefixed by `\\`.
+- **Char literals:** `'a'`, type `u32` (Unicode scalar). Byte: `b'a'`, type `u8`.
+- **Keywords:** `fn struct enum union type const let var mut if else while for in loop break continue return match comptime pub import extern unsafe linear and or not true false null defer try as`.
+
+### Grammar (EBNF, abridged)
+
+```
+module      = { item } ;
+item        = [ "pub" ] ( fn_decl | const_decl | import_decl | extern_block ) ;
+import_decl = "import" path [ "as" IDENT ] ;
+const_decl  = "const" IDENT [ ":" expr ] "=" expr ;
+fn_decl     = [ "unsafe" ] "fn" IDENT "(" [ params ] ")" [ expr ] block ;
+params      = param { "," param } [ "," ] ;
+param       = [ "comptime" ] IDENT ":" expr ;
+extern_block= "extern" STRING "{" { extern_fn } "}" ;
+extern_fn   = "fn" IDENT "(" [ params ] ")" [ expr ] ;
+
+block       = "{" { stmt } [ expr ] "}" ;
+stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt
+            | while_stmt | for_stmt | loop_stmt | "break" [ expr ] | "continue"
+            | "return" [ expr ] ;
+let_stmt    = "let" pattern [ ":" expr ] "=" expr ;
+var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
+assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" ) expr ;
+defer_stmt  = "defer" block ;            (* free values only; see 4.6 *)
+
+expr        = if_expr | match_expr | block | binary ;
+if_expr     = "if" expr block [ "else" ( if_expr | block ) ] ;
+match_expr  = "match" expr "{" { pattern "=>" expr "," } "}" ;
+binary      = unary { BINOP unary } ;     (* precedence table below *)
+unary       = ( "-" | "not" | "~" | "&" | "&mut" | "*" | "try" ) unary | postfix ;
+postfix     = primary { call | "." IDENT | "[" expr "]" | "?" } ;
+primary     = literal | IDENT | "(" expr ")" | struct_lit | type_expr | "comptime" block ;
+struct_lit  = expr "{" [ IDENT ":" expr { "," IDENT ":" expr } ] "}" ;
+type_expr   = struct_type | enum_type | union_type | fn_type | ptr_type | slice_type | array_type ;
+struct_type = [ "linear" ] "struct" "{" { IDENT ":" expr "," } { fn_decl } "}" ;
+enum_type   = [ "linear" ] "enum" [ "(" expr ")" ] "{" { IDENT [ "(" expr ")" ] "," } { fn_decl } "}" ;
+pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats "}" | "(" pattern { "," pattern } ")" ;
+```
+
+### Operator precedence (high to low)
+
+| Level | Operators | Associativity |
+| --- | --- | --- |
+| 1 | postfix: call, `.field`, `[i]`, `?` | left |
+| 2 | prefix: `-` `not` `~` `&` `&mut` `*` `try` | right |
+| 3 | `*` `/` `%` | left |
+| 4 | `+` `-` `+%` `-%` (wrapping) | left |
+| 5 | `<<` `>>` | left |
+| 6 | `&` | left |
+| 7 | `^` | left |
+| 8 | `\|` | left |
+| 9 | `==` `!=` `<` `<=` `>` `>=` | none (no chaining) |
+| 10 | `and` | left |
+| 11 | `or` | left |
+
+The struct-literal ambiguity (`if x { ... }`) is resolved like Rust: struct literals are not allowed directly in `if`/`while`/`match`/`for` heads unless parenthesized.
+
+## 3. Type system
+
+Every type has a **kind**: `free` (may be copied and discarded implicitly) or `linear` (must be consumed exactly once). Kind is computed, never guessed: a type is linear if it is declared `linear` or contains any linear component.
+
+### Primitive types (all free)
+
+| Type | Notes |
+| --- | --- |
+| `bool` | `true`, `false` |
+| `i8 i16 i32 i64 i128`, `u8 ... u128` | two's complement |
+| `isize`, `usize` | pointer width |
+| `f32`, `f64` | IEEE 754 |
+| `void` | zero-sized unit, value `{}` |
+| `never` | type of `return`, `break`, `abort()`; coerces to anything |
+| `type` | comptime-only; values are types |
+| `comptime_int`, `comptime_float` | arbitrary precision, comptime-only |
+| `Range(T, lo, hi)` | integer `T` statically known to lie in `[lo, hi)`; see section 5 |
+
+### Compound types
+
+- **Structs:** `struct { x: i32, y: i32 }`. Nominal: each `struct` expression creates a distinct type. Named by binding: `const Point = struct { ... }`.
+- **Linear structs:** `linear struct { fd: i32 }`. Also linear: any struct with a linear field.
+- **Enums (tagged unions):** `enum { Ok(T), Err(E) }`, `enum(u8) { Red, Green }` for explicit tag type. Linear if declared `linear` or any payload is linear.
+- **Untagged unions:** `union { a: u32, b: f32 }`. Reading a field is `unsafe`. Fields must be free.
+- **Arrays:** `[N]T`, length a comptime `usize`. Kind follows `T`.
+- **Slices:** `[]T` is a fat pointer (ptr, len) to borrowed data; always free (it is a borrow).
+- **References:** `&T` (shared, free, copyable) and `&mut T` (exclusive, free but not copyable: moved like an affine value, released at end of its scope). See section 4.
+- **Owning pointer:** `Box(T)` from std, linear (it owns memory). Freed by `box.free(alloc)` or consumed by `box.unbox(alloc)`.
+- **Raw pointers:** `*T`, `*mut T`, `?*T` (nullable). Free. Dereference only in `unsafe`.
+- **Optionals:** `?T` is sugar for std `Option(T)` = `enum { Some(T), None }`.
+- **Results:** `E!T` is sugar for `Result(T, E)` = `enum { Ok(T), Err(E) }`. `!T` infers the error set (section 5.1).
+- **Function types:** `fn(i32, i32) i32`. Function values are free. Closures: see 3.3.
+- **Tuples:** `(A, B, C)` anonymous structs with fields `.0 .1 .2`.
+
+### 3.1 Methods
+
+Functions declared inside a struct/enum body are associated functions. If the first parameter is named `self` with type `Self`, `&Self` or `&mut Self`, it is callable with method syntax `x.f()`. Method-call auto-borrows: `x.len()` where `len(self: &Self)` takes `&x` automatically. It never auto-moves a linear value; consuming calls must name the value (`tx.commit()` where `commit(self: Self)` is allowed because the receiver expression is a whole local and the move is visible).
+
+### 3.2 Type reflection (comptime only)
+
+For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u8`, `T.kind_of: TypeKind` (enum: Int, Float, Struct, Enum, ...), `T.fields: []Field` for structs, `T.variants: []Variant` for enums, `T.decls` for associated functions and constants, `T.has(name): bool`.
+
+### 3.3 Closures
+
+`fn |captures| (params) Ret { body }`. Captures are listed explicitly: `x` (move), `&x` (borrow), `&mut x`. A closure's type is an anonymous struct type with a call method. A closure is linear if it captures any linear value by move; a linear closure may be called once (its call takes `self`). Closures that capture borrows cannot outlive those borrows. Non-capturing closures coerce to `fn` types.
+
+### 3.4 Type equality and coercion
+
+Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`; `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges. All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
+
+## 4. Linearity and borrowing
+
+The compiler never inserts destruction. A linear value must, on every control-flow path, be **consumed** exactly once. Free values behave like Rust `Copy` types.
+
+### 4.1 What counts as consuming a linear value
+
+1. Passing it by value to a function or method parameter.
+2. Returning it, or yielding it as a block's or `break`'s value.
+3. Moving it into a struct, enum, array, tuple, or closure capture (the containing value then carries the obligation).
+4. Destructuring it with a `let` or `match` pattern that binds or consumes every linear field. Destructuring a linear type is only allowed **inside the module that defines it** (or where it is `pub destructure`). This is how destructors are written.
+5. Assigning it to a `var` place whose previous value has been consumed (moved-out).
+
+### 4.2 Errors
+
+| Code | Rule |
+| --- | --- |
+| `L001` | Linear value not consumed on some path (report the path: the line where it goes out of scope). |
+| `L002` | Linear value used after being consumed. |
+| `L003` | Branches disagree: consumed in one arm of `if`/`match`, not in another. |
+| `L004` | Loop consumes a value defined outside the loop without re-initializing it before the next iteration. |
+| `L005` | Assignment would overwrite an unconsumed linear value. |
+| `L006` | Linear value discarded with `_` or as an expression statement result. |
+| `L007` | Destructuring a linear type outside its defining module. |
+| `L008` | Consumed while borrowed. |
+| `L009` | Linear value captured by a non-linear closure, or a linear closure called twice. |
+| `L010` | `defer` block mentions a linear value. |
+
+### 4.3 Checking algorithm
+
+Run on the mid-level IR (section 8), after monomorphization. For each function, each linear local has an abstract state per program point: `Live`, `Moved`, `PartiallyMoved(fields)`, or `Uninit`. Forward dataflow over the CFG; join of differing states at a merge point is an error (`L003`) unless one side is `never` (unreachable). At every `return` and at function end, all linear locals must be `Moved`/`Uninit` except the returned one. Fields: moving out of `s.f` leaves `s` `PartiallyMoved`; a partially moved struct may only be destructured or have the field re-assigned.
+
+### 4.4 Borrows
+
+- `&x` creates a shared borrow; `&mut x` an exclusive borrow. Borrowing never consumes.
+- Lexical-plus-liveness rule (simplified NLL): a borrow is live from creation until its last use. While a shared borrow is live, `x` cannot be moved or mutably borrowed. While a mutable borrow is live, `x` cannot be used at all.
+- References cannot be stored in structs that outlive the function, **except** through explicit lifetime parameters, which v1 does not have. Instead, v1 allows references inside structs only as comptime-marked view types: `struct` with a `&T` field is a **view type** that cannot be returned from a function unless every reference field was derived from a parameter (checked conservatively: returning a view requires that all of its borrows originate from the same single reference parameter). This covers iterators and slices-of-buffers.
+- Error codes `B001` (use while mutably borrowed), `B002` (move while borrowed), `B003` (borrow outlives value), `B004` (returned reference not derived from parameter).
+
+### 4.5 Free type rules
+
+Free values may be copied, ignored, and overwritten. Copying is bitwise. A struct with only free fields is free unless declared `linear`, which lets library authors force handling of plain-data tokens (for example `linear struct { id: u32 }` for an unanswered request ID).
+
+### 4.6 defer
+
+`defer { ... }` runs its block at scope exit on every path, including `return`, `break`, and `?`. It may only mention free values. This keeps defer out of linearity checking while still covering things like unlocking via raw handles or logging.
+
+### 4.7 Linearity and errors
+
+A function that returns early with an error while holding linear values must consume them first or return them inside the error type. The `?` operator is checked like a `return`. Idiom:
+
+```
+fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
+    match sock.write(data) {
+        Ok(s) => Ok(s),
+        Err((e, s)) => Err((e, s)),   // hand the socket back to the caller
+    }
+}
+```
+
+### 4.8 Leaks
+
+Leaking is permitted only through `unsafe { std.mem.leak(x) }`. There is no `Rc` in std v1; shared ownership uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. Process abort (section 5.6) is the only exception.
+
+## 5. No panics in safe code
+
+Safe code cannot panic, trap, or invoke undefined behavior. Every operation that could fail at runtime either returns a value describing the failure or requires a static proof. There is no unwinding; there is no `unwrap`, `assert`, or `panic` callable from safe code.
+
+### 5.1 Errors
+
+- Error types are ordinary enums. `E!T` is `Result(T, E)`.
+- `!T` in a return type asks the compiler to infer `E` as the union of all error enums the body can propagate (Zig-style error sets). Inferred error sets are flattened tagged enums generated by the compiler, named `fnname.Error`.
+- `expr?` propagates `Err` to the caller, converting via an inferred-set widening. `try expr` is an alias.
+- Errors are values, so they may carry linear payloads (section 4.7).
+
+### 5.2 Integer arithmetic
+
+| Operation | Rule |
+| --- | --- |
+| `a + b`, `a - b`, `a * b` | Allowed only when the range analysis proves no overflow. Otherwise compile error `P001` suggesting `checked_*`, `wrapping` (`+%`), or `saturating_*`. |
+| `a +% b`, `-%`, `*%` | Wrapping; always allowed. |
+| `a.checked_add(b)` | Returns `?T`. |
+| `a / b`, `a % b` | `b` must have a range excluding 0 (`P002`); for signed `a`, additionally `a` excludes `MIN` or `b` excludes `-1` (`P003`). `checked_div` returns `?T`. |
+| `a << b`, `a >> b` | `b` must be in `Range(u32, 0, bits)` (`P004`); or use `a.shl_wrapping(b)` which masks. |
+| `x as U` | Only lossless widening. Narrowing uses `U.try_from(x)` (`?U`) or `x.truncate(U)` (explicit wrap). |
+
+**Range analysis** (simple, intraprocedural): each integer value has an interval. Sources: literals, `Range` types, comparisons in `if`/`while` conditions (narrowing in the taken branch), `len()` of arrays (comptime) and slices (`[0, isize.MAX]`), loop counters from `for i in 0..n`, and results of `min`, `max`, `clamp`, `%` by a positive constant, `&` with a mask. Intervals widen to the type bounds at loop heads after 2 iterations (standard widening). Function parameters and returns use their declared types; `Range` types let users carry facts across calls.
+
+### 5.3 Indexing
+
+- `xs[i]` requires `i` proven in `[0, xs.len)` (`P005`). Proof sources: range analysis, or `i` having type `xs.Index`. `xs.get(i)` returns `?&T` and is always allowed.
+- `for x in xs`, `for (i, x) in xs.enumerate()`: `i` is in range by construction.
+- `xs[a..b]` slicing requires `a <= b <= xs.len`; `xs.slice(a, b)` returns `?[]T`.
+
+### 5.4 Allocation
+
+All allocation goes through an explicit `Allocator` value (a free struct of function pointers plus a context pointer). Every allocating function returns `AllocError!T`. There is no global allocator; `std.heap.page`, `std.heap.Arena`, `std.heap.Gpa` (general purpose) are provided.
+
+### 5.5 Stack depth
+
+- Safe code may not be recursive. The compiler builds the call graph after monomorphization and rejects cycles that do not pass through an `unsafe` function or an explicitly annotated `@recursive(max_depth = N)` function (`P006`). `@recursive` functions are compiled with a stack-check prologue that returns `error.StackExhausted` instead of overflowing, so they must return `!T`.
+- Calls through function pointers are treated as calling every function whose address is taken with that signature.
+- After LLVM codegen, the compiler reads each function's frame size (LLVM's stack-size section) and computes the max stack depth of each thread entry point. Thread spawn takes a stack size; if the computed bound exceeds it, compile error `P007`. Main thread default: 8 MiB.
+- External (C) functions are assumed to use at most a declared `stack_hint` (default 64 KiB).
+
+### 5.6 Unrecoverable conditions
+
+In safe code the only process-ending operation is `std.process.exit(code)` (returns `never`). Inside `unsafe`, `std.process.abort()` exists. Hardware faults, OOM-kill, and signals are outside the language's guarantees.
+
+### 5.7 Other UB sources ruled out
+
+- Null dereference: references are never null; nullable raw pointers are `unsafe`.
+- Uninitialized memory: every `let`/`var` must be initialized; `std.mem.uninit(T)` is `unsafe`.
+- Data races: only `Send`-kinded values may cross threads (section 7.4); shared mutable state requires `Mutex(T)`/atomics.
+- Infinite loops are well-defined (LLVM `mustprogress` is never emitted).
+
+## 6. Comptime
+
+Types are values of type `type`, and generics are functions with `comptime` parameters. The compiler contains an interpreter that evaluates comptime code over the typed IR before codegen.
+
+### 6.1 Rules
+
+- A `comptime` parameter must be known at compile time at every call site. Each distinct tuple of comptime arguments produces one monomorphized instance (memoized by value equality; types compare by identity).
+- `comptime { ... }` blocks and `const` initializers at module level are evaluated at compile time.
+- Any expression whose operands are all comptime-known **may** be folded; an expression in a position requiring a type or array length **must** be comptime.
+- `comptime if`, `comptime for` (`inline for` over a comptime slice, e.g. `T.fields`) unroll at compile time; only the taken branch is type-checked.
+- Functions that return `type` are type constructors. Calling `List(u8)` twice yields the same type (memoization).
+- Comptime code may not perform I/O, call `extern` functions, or create linear values (`C001`). It may allocate using a comptime-only allocator; memory is discarded after compilation.
+- Comptime evaluation has a branch quota (default 1,000,000 backward branches per top-level evaluation) to guarantee termination; exceeding it is `C002`, raisable with `@set_eval_quota(n)`.
+- `@compile_error(msg)` fails compilation when evaluated.
+
+### 6.2 Generic checking model
+
+Generic function bodies are fully checked **after instantiation**, on concrete types. For `pub` generic functions, the compiler additionally performs a **linear pre-check**: the body is checked once with each `comptime T: type` parameter treated as an opaque linear type, unless the function begins with `comptime assert_free(T)`. Failure produces `C003` at the definition, so library authors find linearity bugs before users do.
+
+During the pre-check, a `comptime if T.linear { @compile_error(...) }` branch is not an error: it marks that function as unavailable for linear `T`, and the pre-check skips the rest of its body for the linear case.
+
+### 6.3 Example
+
+```
+pub fn List(comptime T: type) type {
+    return linear struct {          // owns heap memory, so always linear
+        items: *mut T,
+        len: usize,
+        cap: usize,
+
+        const Self = @This()
+
+        pub fn init() Self { Self { items: null_ptr(T), len: 0, cap: 0 } }
+
+        pub fn push(self: &mut Self, alloc: Allocator, x: T) (AllocError, T)!void {
+            if self.len == self.cap {
+                match self.grow(alloc) {
+                    Ok(_) => {},
+                    Err(e) => return Err((e, x)),   // give x back: it may be linear
+                }
+            }
+            unsafe { self.items.add(self.len).write(x) }
+            self.len += 1                         // proven: len < cap <= isize.MAX
+            Ok({})
+        }
+
+        pub fn clear(self: &mut Self) void {
+            comptime if T.linear {
+                @compile_error("clear() would discard linear elements; use drain()")
+            }
+            self.len = 0
+        }
+
+        pub fn deinit(self: Self, alloc: Allocator) void {
+            comptime if T.linear {
+                @compile_error("deinit() requires an empty list for linear T; use drain() then free_empty()")
+            }
+            let Self { items, len: _, cap } = self
+            alloc.free(items, cap)
+        }
+    }
+}
+```
+
+### 6.4 Macros: tokens and AST as comptime values
+
+Comptime functions can take and return code. There is no separate macro language: a macro is a comptime function whose parameters or return type are `Tokens` or `Ast(K)`.
+
+**Types (comptime-only, free):**
+
+- `Tokens`: a token tree. Each element is a `Token` (kind, text, span, hygiene context) or a `Group` (delimiter `{}`/`()`/`[]` + nested `Tokens`). Methods: `len`, iteration, `get(i)`, `slice`, `concat`, `push`, `parse(K) !Ast(K)`, `span`.
+- `Ast(K)` where `K` is one of the comptime enum `AstKind { Expr, Stmt, Block, Item, Type, Pattern }`. Read via `node.kind_of`, `node.children`, typed accessors (`node.as_call() ?CallNode`, etc.). Build with constructors in `std.meta.ast` or by `quote`. `node.to_tokens() Tokens`.
+- `quote { ... }`: a comptime expression producing `Tokens` from literal source. Inside, `$x` splices a comptime value (a `Tokens`, an `Ast`, an identifier, or a literal converted with `std.meta.lit`), and `$( ... )*` repeats over a comptime slice. `$$` is a literal `$`.
+
+**Passing code in: brace arguments.** At a call site, an argument written as a bare `{ ... }` group is lexed as a **raw token tree**, not parsed. During semantic analysis the parameter type decides what it becomes:
+
+| Parameter type | The `{ ... }` argument becomes |
+| --- | --- |
+| `comptime Tokens` | the token tree between the braces, unparsed |
+| `comptime Ast(K)` | the tokens parsed as `K` (parse error reported at the argument's span, code `M001`) |
+| anything else | the tokens parsed as an ordinary block expression, exactly as if no macro feature existed |
+
+So `f({ a + b })` with a normal parameter is still an ordinary block argument; only comptime `Tokens`/`Ast` parameters capture it raw. A trailing brace argument may also follow the closing paren: `html() { <div>...</div> }` is sugar for `html({ <div>...</div> })`.
+
+**Brace matching and escaping (lexer rules):**
+
+1. The lexer tracks a depth counter starting at 1 after the opening `{`. Each unescaped `{` increments, each unescaped `}` decrements; the group ends when depth returns to 0. Nested balanced pairs `{ { } }` therefore need no escaping.
+2. Braces inside string literals, char literals, and comments are not counted, because the lexer tokenizes them normally first (a raw group is still a sequence of real tokens; it is just not parsed).
+3. An unbalanced literal brace is written `\{` or `\}`. These lex as ordinary `{`/`}` punctuation tokens marked `escaped: true`, and do not change the depth. The macro sees them as plain brace tokens (it can check `tok.escaped`).
+4. `\\` inside a raw group is a literal backslash token. A backslash before anything else is an ordinary token.
+5. Unterminated group: error `M002` pointing at the opening brace, with a note at end of file.
+6. Tokens that are not valid Charmi tokens (e.g. `<div>` is fine, but a stray `@#` is not) are lexed as `Token.Punct` single characters so DSLs can use them. Only unterminated strings/chars are lexer errors inside raw groups.
+
+**Getting code out: splicing.** A call to a comptime function returning `Tokens` or `Ast(K)` in a position that expects code is expanded in place:
+
+- In expression position, the result is parsed as `Expr`; in statement position as `Stmt`(s); at module level as `Item`(s); in type position as `Type`.
+- Expanded code is then name-resolved, type-checked, linearity-checked, and no-panic-checked like handwritten code. Macros cannot bypass any safety rule; `unsafe` in expanded code is attributed to the macro definition for audit (`charmi audit` lists it).
+- Expansion is recursive with a depth limit of 128 (`M003`) and shares the comptime eval quota.
+
+**Hygiene:** identifiers created by `quote` carry the macro definition's hygiene context, so they cannot capture or be captured by caller variables. Identifiers that came in through the argument keep the caller's context. `std.meta.ident("name")` creates an unhygienic identifier when capture is intended; `std.meta.gensym("tmp")` makes a fresh one.
+
+**Errors from macros:** `@compile_error_at(span, msg)` reports at a token's or node's span so users see errors in their own code.
+
+```
+import std.meta
+
+// Tokens in, tokens out: a tiny assertion-free check that returns an error
+pub fn ensure(comptime cond: Ast(.Expr), comptime err: Ast(.Expr)) Tokens {
+    return quote { if not ($cond) { return Err($err) } }
+}
+
+// Usage (statement position, inside a fn returning !T):
+ensure({ len <= 4096 }, { error.TooLong })
+
+// Raw tokens for a DSL; nested braces and an escaped brace
+pub fn packet(comptime body: Tokens) Tokens {
+    var fields = std.meta.parse_fields(body)    // comptime helper written in Charmi
+    return quote {
+        struct {
+            $( $fields.name : $fields.ty, )*
+            pub fn label() []u8 { "$$\{packet\}" }
+        }
+    }
+}
+
+const Handshake = packet {
+    protocol: VarInt,
+    address: String { max: 255 },     // nested pair: no escaping needed
+    port: u16,
+    note: Doc { \} is a lone brace },   // escaped, does not end the group
+}
+```
+
+**Implementation notes for `charmi0`:** the lexer emits `Group` tokens only for brace groups in argument position (after `(` or `,` in a call, or directly after a call's `)`); everywhere else braces are parsed normally. The parser stores such arguments as `RawGroup(tokens, span)`; the checker converts them per the table above once the callee's signature is known. The comptime interpreter needs `Tokens`, `Ast`, and `quote` as built-in value kinds. Macros are Roadmap phase 4.
+
+## 7. Unsafe, FFI, modules, standard library
+
+### 7.1 unsafe
+
+`unsafe { ... }` blocks and `unsafe fn` permit: raw pointer dereference and arithmetic, calling `extern` and `unsafe` functions, reading untagged unions, `std.mem.leak`, `std.mem.uninit`, `std.process.abort`, `@bit_cast`, unchecked arithmetic/indexing (`a.add_unchecked(b)`, `xs.get_unchecked(i)`), and recursion without `@recursive`. Linearity and borrow rules still apply inside `unsafe`; only the listed operations are unlocked. A safe function containing `unsafe` blocks is responsible for upholding the no-panic and no-UB guarantees; std code doing so carries a `// SAFETY:` comment explaining why.
+
+### 7.2 FFI and linking
+
+```
+extern "c" {
+    fn write(fd: i32, buf: *u8, n: usize) isize
+    fn malloc(n: usize) ?*mut u8
+}
+
+@link("z")            // pass -lz to the linker
+@link("LLVM-18")
+```
+
+- Calling convention is C. Charmi structs are passed to C only if marked `@repr(c)` (C layout; otherwise layout is unspecified and may be reordered).
+- `extern` functions may return/accept only FFI-safe types: integers, floats, `bool`, raw pointers, `@repr(c)` structs/unions of those, function pointers marked `extern "c" fn(...)`.
+- Charmi functions may be exported: `@export("charmi_entry") pub fn f(...)` with `extern "c"` signature.
+- Variadic C functions: `fn printf(fmt: *u8, ...) i32` callable only in `unsafe`.
+- The linker is invoked by the driver: system `cc` (clang preferred) with collected `@link` libraries and `--link-arg` flags.
+- A `charmi bindgen header.h` tool (Roadmap phase 6) generates `extern` blocks from C headers via libclang.
+
+### 7.3 Modules and packages
+
+- One file = one module. `import std.net` resolves to `<stdlib>/net.charmi` or `<stdlib>/net/mod.charmi`. `import ./util` resolves relative to the current file.
+- Only `pub` items are visible outside a module. A linear type's fields are private by default; `pub` fields can be read by borrow from outside, but destructuring still requires the defining module (or `pub destructure` on the type).
+- A package is a directory with `charmi.toml` (name, version, dependencies by path or git URL+hash). Package manager is Roadmap phase 7.
+- `main` is `pub fn main(env: Env) !void` where `Env` is a **linear** capability bundle (allocator, stdin/stdout/stderr handles, args, environment, clock, filesystem root, network). Programs get I/O authority only by threading pieces of `Env`; `env.finish()` consumes it. This makes resource handling explicit and testable.
+
+### 7.4 Concurrency
+
+- A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type).
+- `std.thread.spawn(alloc, stack_size, f: linear closure) !JoinHandle(R)`: `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
+- `std.thread.scope(fn |&mut s| ...)`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed.
+- `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
+- No async/await in v1. Servers use an event loop or thread-per-connection.
+
+### 7.5 Standard library (v1 scope)
+
+| Module | Contents |
+| --- | --- |
+| `std.mem` | `Allocator`, `copy`, `set`, `eql`, `Box(T)`, `leak` (unsafe), `swap`, `replace` (returns old value) |
+| `std.heap` | page allocator, `Arena`, `Gpa`, `FixedBuffer` |
+| `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs) |
+| `std.str` | UTF-8 `String` (linear, owns buffer), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T` |
+| `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
+| `std.fs` | `File` (linear; `close(self) !void`), directories, paths |
+| `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
+| `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
+| `std.thread`, `std.sync` | as in 7.4 |
+| `std.time` | monotonic and wall clock, sleep |
+| `std.math` | checked/wrapping/saturating ops, `min`/`max`/`clamp` with range-preserving signatures, floats |
+| `std.hash` | SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5 |
+| `std.crypto` | AES-128-CFB8, RSA-1024 decrypt (via FFI to OpenSSL acceptable in v1), secure random |
+| `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
+| `std.json` | parse/serialize via comptime reflection |
+| `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
+| `std.testing` | `test "name" { ... }` blocks (top-level item), `expect_eq` returning errors (tests are `!void`) |
+| `std.llvm` | (Roadmap phase 8) bindings to the LLVM-C API for the self-hosted compiler |
+
+## 8. Compiler architecture and LLVM lowering
+
+The bootstrap compiler `charmi0` (Python 3.12 + `llvmlite`) and the self-hosted compiler `charmc` (Charmi, LLVM-C via FFI) share one architecture, so porting is mechanical.
+
+### 8.1 Pipeline
+
+1. **Lex** (`lexer`): source to tokens with spans; raw brace groups in argument position (6.4).
+2. **Parse** (`parser`): recursive descent + Pratt parsing for expressions, to an untyped AST. Error recovery at item and statement boundaries; report up to 50 errors.
+3. **Resolve** (`resolve`): build module graph from imports, scopes, name binding, hygiene contexts.
+4. **Sema + comptime** (`sema`, `comptime`): type-check lazily starting from `main` and `pub` exports, evaluating comptime code with the interpreter, expanding macros, and creating monomorphized instances. Output: typed HIR per instance.
+5. **Lower to CIR** (`cir`): Charmi IR, a control-flow graph of basic blocks per function. Locals are explicit slots; every move, borrow, copy, and field projection is an explicit instruction; `defer` and `?` are desugared into explicit edges.
+6. **Check on CIR:** linearity (4.3), borrows (4.4), range analysis and no-panic obligations (5.2–5.3), recursion/call graph (5.5).
+7. **Lower to LLVM IR** (`codegen`).
+8. **LLVM optimize + emit object**, then **stack-bound check** (5.5) from the stack-size section.
+9. **Link** via system `cc`.
+
+### 8.2 CIR sketch
+
+```
+fn @push(%self: &mut List_u8, %alloc: Allocator, %x: u8) -> Result_void_tuple {
+bb0:
+    %1 = load_field %self.len         : usize [0, isize.MAX]
+    %2 = load_field %self.cap         : usize
+    %3 = cmp eq %1, %2
+    br %3, bb1, bb3
+bb1:
+    %4 = call @grow(%self, %alloc)
+    switch_tag %4 { Ok => bb3, Err(%e) => bb2 }
+bb2:
+    %5 = make_tuple (move %e, move %x)
+    %6 = make_enum Result.Err(move %5)
+    return move %6
+bb3:
+    ...
+}
+```
+
+Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity checking a plain dataflow over slots. Range facts are attached to integer values.
+
+### 8.3 LLVM lowering rules
+
+- All functions `nounwind`; never emit `mustprogress`, landing pads, or personality functions.
+- Linear and free types lower identically; linearity is erased. No drop flags exist.
+- Structs: LLVM named struct types (reordered by alignment unless `@repr(c)`). Enums: `{ tag, [payload bytes] }` with niche optimization for `?&T` and `?*T` (null = None).
+- Slices: `{ ptr, i64 }`. References: plain pointers.
+- Emit `add nsw/nuw` only when range analysis proved it; otherwise plain `add`. Same for `inbounds` GEPs and `exact` divisions. Attach `!range` metadata to loads of `Range` types and `llvm.assume` for proven facts.
+- Signed division/remainder emitted only after the `MIN / -1` obligation is discharged (5.2).
+- Shifts emitted with the amount masked unless proven in range.
+- `@recursive` functions get a prologue comparing the stack pointer to a thread-local limit, returning `error.StackExhausted`.
+- Debug info (DWARF) from checkpoint 2 onward: `DICompileUnit`, line tables, local variables.
+- Target triple from host by default; `--target` flag. Optimization levels `-O0` (default during development), `-O2`, `-Os`.
+
+### 8.4 charmi0 repository layout
+
+```
+charmi/
+  charmi0/            # Python bootstrap compiler
+    __main__.py       # CLI: charmi0 build|run|test|check file.charmi
+    lexer.py  parser.py  ast.py  resolve.py
+    sema.py  types.py  comptime.py  macros.py
+    cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
+    codegen.py  driver.py  diagnostics.py
+  std/                # standard library in Charmi
+  rt/                 # tiny C shim only if needed (entry point, syscalls), later replaced
+  tests/
+    run/              # *.charmi with // expect-output: blocks
+    reject/           # *.charmi with // expect-error: L001 at line N
+    run_tests.py
+  charmc/             # self-hosted compiler (from phase 8)
+  docs/decisions.md
+```
+
+### 8.5 Diagnostics
+
+Errors have a code, a primary span, optional secondary spans with labels, and a help line. Format like `rustc`: file:line:col, source excerpt with carets. Linearity errors name the value, where it was created, and the path on which it escapes. The test harness matches on error code and line.
+
+### 8.6 Bootstrapping plan
+
+1. `charmi0` compiles the full language and std.
+2. Port the compiler to Charmi as `charmc`, using `std.llvm` (LLVM-C bindings via `extern`).
+3. **Stage 1:** `charmi0` builds `charmc` → `charmc1`.
+4. **Stage 2:** `charmc1` builds `charmc` → `charmc2`.
+5. **Stage 3:** `charmc2` builds `charmc` → `charmc3`. Require `charmc2` and `charmc3` to be bit-identical (deterministic output: sorted symbol emission, no timestamps, stable hashing).
+6. Once stable, `charmi0` is frozen; new language features land in `charmc` only, and `charmi0` is kept able to build the latest release of `charmc` used as a bootstrap seed (or a checked-in older `charmc` LLVM IR / C-free bootstrap tarball replaces it).
+
+## 9. Example programs
+
+These are normative: each must compile (or be rejected, where marked) once its features exist, and belongs in `tests/`.
+
+### 9.1 Hello world
+
+```
+import std.io
+
+pub fn main(env: Env) !void {
+    let out = env.stdout()            // &mut Writer borrowed from env
+    out.print("Hello, Charmi!\n")?
+    env.finish()                      // consumes the linear Env
+}
+```
+
+Checkpoint 1 uses a reduced form with no std: `extern "c" { fn puts(s: *u8) i32 }` and `pub fn main() i32`.
+
+### 9.2 Linearity: accepted and rejected
+
+```
+const Ticket = linear struct {
+    id: u32,
+
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self       // destructure: allowed in defining module
+        id
+    }
+}
+
+fn ok() u32 {
+    let t = Ticket.new(7)
+    t.redeem()
+}
+
+fn leaks(flag: bool) u32 {
+    let t = Ticket.new(7)
+    if flag { return 0 }               // error L001: `t` not consumed on this path
+    t.redeem()
+}
+
+fn twice() u32 {
+    let t = Ticket.new(7)
+    let a = t.redeem()
+    a + t.redeem()                     // error L002: `t` used after move
+}
+```
+
+### 9.3 No-panic arithmetic and indexing
+
+```
+fn average(xs: []u32) ?u32 {
+    if xs.len == 0 { return None }
+    var sum: u64 = 0
+    for x in xs {
+        sum = sum.checked_add(x as u64)?       // ? on Option returns None
+    }
+    let n = xs.len as u64                       // range [1, isize.MAX] from the check above
+    Some(u32.try_from(sum / n)?)               // division proven nonzero
+}
+
+fn third(xs: []u8) ?u8 {
+    if xs.len > 2 { Some(xs[2]) } else { None }   // index proven in range
+}
+
+fn bad(xs: []u8, i: usize) u8 {
+    xs[i]                               // error P005: index not proven in range
+}
+```
+
+### 9.4 Comptime generics
+
+```
+fn max(comptime T: type, a: T, b: T) T {
+    comptime if not T.kind_of.is_numeric() { @compile_error("max needs a number") }
+    if a > b { a } else { b }
+}
+
+fn Pair(comptime A: type, comptime B: type) type {
+    return struct { first: A, second: B }    // linear iff A or B is linear
+}
+
+const P = Pair(i32, Ticket)
+comptime { std.meta.assert(P.linear) }
+```
+
+### 9.5 TCP echo server (threads)
+
+```
+import std.net
+import std.thread
+
+pub fn main(env: Env) !void {
+    let alloc = env.allocator()
+    var listener = net.TcpListener.bind(env.net(), "0.0.0.0:7777")?
+    var handles = List(thread.JoinHandle(void)).init()
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let h = thread.spawn(alloc, 256 * 1024, fn |stream| () void {
+                    echo(stream)
+                })?
+                handles.push(alloc, h).map_err(fn |e, h| ...)?   // see 4.7
+            },
+            Err(e) => break,
+        }
+    }
+    for h in handles.drain() { h.join() }
+    handles.free_empty(alloc)
+    listener.close()
+    env.finish()
+}
+
+fn echo(stream: net.TcpStream) void {
+    var buf: [4096]u8 = [0] ** 4096
+    var s = stream
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {                         // n: Range(usize, 1, 4097)
+                if s.write_all(buf[0..n]).is_err() { break }
+            },
+        }
+    }
+    s.close()                                  // TcpStream is linear: must close
+}
+```
+
+### 9.6 Minecraft protocol fragment (target for Roadmap phase 9)
+
+```
+// VarInt decoding without panics: bounded loop, checked shifts
+pub fn read_varint(r: &mut Reader) ProtoError!i32 {
+    var value: u32 = 0
+    for i in 0..5 {                            // i: Range(u32, 0, 5)
+        let byte = r.read_u8()?
+        value |= ((byte & 0x7f) as u32) << (i * 7)   // shift amount proven < 32
+        if byte & 0x80 == 0 { return Ok(value.bit_cast(i32)) }
+    }
+    Err(ProtoError.VarIntTooLong)
+}
+
+const Connection = linear struct {
+    stream: net.TcpStream,
+    state: enum { Handshake, Status, Login, Play },
+    cipher: ?crypto.Aes128Cfb8,
+    compression: ?u32,
+
+    pub fn disconnect(self: Connection, reason: []u8) void {
+        let Connection { stream, state: _, cipher: _, compression: _ } = self
+        var s = stream
+        _ = send_disconnect(&mut s, reason)     // Result is free; ignoring it is allowed
+        s.close()
+    }
+}
+```
+
+## 10. Checkpoint 1: a linear-checked native binary
+
+Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program to a native executable through LLVM with correct output, and every program in `tests/reject/` fails with its expected error code. No comptime, no std, no generics yet.
+
+**Scope:** integers (`i32 i64 u8 u32 u64 usize bool`), `void`, structs (free and `linear`), functions, `let`/`var`, `if`/`else` as expressions, `while`, `loop`/`break`, `return`, arithmetic with **wrapping ops only** plus comparisons, `extern "c"` functions, string literals as `*u8`, and the linearity checker.
+
+### Setup
+
+- [ ] Create the repository layout from 8.4; `pyproject.toml` with `llvmlite` pinned; `charmi0` runnable as `python -m charmi0`.
+- [ ] `tests/run_tests.py`: discovers `run/` and `reject/` tests, parses `// expect-output:` and `// expect-error: CODE at line N` comments, reports pass/fail.
+- [ ] `docs/decisions.md` created.
+
+### Front end
+
+- [ ] Lexer: all tokens in section 2 needed for scope, spans (file, line, col), comments, integer literals in all bases.
+- [ ] Parser: items (`fn`, `const` with struct types, `extern` blocks), statements, Pratt expression parser with the precedence table, struct literals with the `if`-head restriction.
+- [ ] Diagnostics module: coded errors, rustc-style rendering with source excerpt.
+- [ ] Name resolution within a single file.
+- [ ] Type checker for the scope: no implicit conversions except `comptime_int` literal to integer types; struct field access; method calls with `self: Self` / `&Self` / `&mut Self`; `&` and `&mut` creation and auto-borrow.
+
+### CIR and checks
+
+- [ ] Lower typed AST to CIR (8.2) with explicit `move`/`copy`/`borrow` operands.
+- [ ] CIR printer (`charmi0 check --dump-cir`) for debugging and tests.
+- [ ] Kind computation: struct is linear if declared or has a linear field.
+- [ ] Linearity checker (4.3) emitting `L001`–`L008` (closures and `defer` come later).
+- [ ] Minimal borrow checker: `B001`, `B002` for locals within one function.
+- [ ] Destructuring restriction `L007` (single-file: only within the struct's own methods).
+
+### Back end
+
+- [ ] Codegen from CIR to LLVM IR via `llvmlite`: functions, locals as `alloca` + `mem2reg`, structs, branches, loops, calls, extern calls.
+- [ ] All functions `nounwind`; no `mustprogress`; plain (non-`nsw`) arithmetic.
+- [ ] Object emission and link with system `cc` into an executable; `charmi0 run` builds and executes.
+- [ ] `--emit-llvm` flag writing the `.ll` file.
+
+### Tests (minimum)
+
+- [ ] `run/hello.charmi` (via `puts`), `run/fib_iter.charmi`, `run/structs.charmi`, `run/methods.charmi`, `run/linear_ok.charmi` (9.2 accepted part), `run/wrapping.charmi`.
+- [ ] `reject/` cases for each of `L001` (early return, missing else branch, end of scope), `L002`, `L003`, `L004`, `L005`, `L006`, `L007`, `L008`, `B001`, `B002`, plus parse errors and type mismatches.
+- [ ] CI script runs the full suite; all green.
+
+## 11. Roadmap after Checkpoint 1
+
+Phases run in order; each ends with its tests green. Phase 9 is the "could write a Minecraft server" bar; phase 8 is self-hosting.
+
+### Phase 2: Full core language
+
+- [ ] All integer widths, `f32`/`f64`, `bool` ops, `char`/byte literals, `never` type.
+- [ ] Enums with payloads, `match` with exhaustiveness checking, nested patterns, `let` destructuring of tuples/structs/enums.
+- [ ] Tuples, fixed arrays `[N]T`, slices `[]T`, raw pointers and `unsafe` blocks/functions (7.1).
+- [ ] `?T` and `E!T` sugar over built-in `Option`/`Result`; `?` operator; explicit error enums (inferred sets come in phase 3).
+- [ ] `for x in` over arrays, slices, and integer ranges `a..b`.
+- [ ] `defer` (free-only, `L010`).
+- [ ] Multiple files and `import`; `pub` visibility; `L007` across modules; `pub destructure`.
+- [ ] Closures with explicit captures, linear closures, `L009` (3.3).
+- [ ] Full borrow checker with liveness (4.4), view types, `B003`, `B004`.
+- [ ] DWARF debug info; `-O2`.
+
+### Phase 3: No-panic guarantees
+
+- [ ] Range analysis on CIR (5.2): intervals, branch narrowing, loop widening, `Range(T, lo, hi)` types.
+- [ ] Overflow obligations `P001`; wrapping/checked/saturating ops; `nsw`/`nuw` emission when proven.
+- [ ] Division `P002`/`P003`, shifts `P004`, indexing `P005`, slicing rules (5.3).
+- [ ] `as` restricted to lossless; `try_from`, `truncate`.
+- [ ] Call graph, recursion rejection `P006`, `@recursive(max_depth)` with stack-limit prologue.
+- [ ] Stack-size section parsing and per-entry stack bounds `P007`.
+- [ ] Inferred error sets `!T`.
+- [ ] Remove any remaining runtime traps from codegen; add a test that greps emitted IR for `llvm.trap`/`unreachable` reachable from safe code.
+
+### Phase 4: Comptime and macros
+
+- [ ] Comptime interpreter over typed IR: integers, structs, slices, control flow, comptime allocator, eval quota `C002`.
+- [ ] `type` as a value; type constructors; memoized monomorphization.
+- [ ] Reflection (3.2), `comptime if`, `comptime for`, `@compile_error`, `@This`.
+- [ ] Generic linear pre-check `C003` (6.2).
+- [ ] `Tokens`, `Ast(K)`, `quote` with `$` splices and repetition (6.4).
+- [ ] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.
+- [ ] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
+- [ ] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
+
+### Phase 5: Standard library, part 1
+
+- [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`.
+- [ ] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values).
+- [ ] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
+- [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
+- [ ] `std.testing` with `test` blocks and `charmi0 test`.
+- [ ] `std.math`, `std.hash` (SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5).
+
+### Phase 6: Systems capability
+
+- [ ] `@repr(c)`, `@export`, variadic externs, function pointers, `@link` (7.2).
+- [ ] `charmi bindgen` via libclang (can be written in Python first).
+- [ ] `std.net`: TCP/UDP, DNS, non-blocking sockets.
+- [ ] `std.event`: epoll (Linux) and kqueue (macOS).
+- [ ] `std.thread` (spawn with stack size, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
+- [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, RSA via OpenSSL FFI, secure random), `std.json`.
+- [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
+
+### Phase 7: Tooling
+
+- [ ] `charmi.toml` packages, path and git dependencies with lockfile.
+- [ ] Formatter (`charmi fmt`) with one canonical style.
+- [ ] `charmi audit`: lists every `unsafe` block and macro-generated `unsafe`.
+- [ ] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.
+- [ ] Incremental compilation cache keyed on module hashes.
+
+### Phase 8: Self-hosting
+
+- [ ] `std.llvm`: bindings to the LLVM-C API (`LLVMModuleCreateWithName`, builder, target machine, object emission), generated by bindgen then hand-wrapped in linear types (`Module`, `Builder`, `Context` must be disposed).
+- [ ] Port each `charmi0` module to Charmi in pipeline order, keeping the same CIR and error codes; run the shared test suite against both compilers.
+- [ ] Recursive-descent parser and checkers use `@recursive(max_depth = ...)` or explicit work stacks.
+- [ ] Deterministic output (sorted emission, stable hashing).
+- [ ] Stage 1/2/3 bootstrap; `charmc2` and `charmc3` bit-identical (8.6).
+- [ ] Freeze `charmi0`; document the bootstrap path in `docs/bootstrap.md`.
+
+### Phase 9: Minecraft server benchmark
+
+A vanilla-compatible server for one protocol version (pick the latest stable Java Edition release at the time and pin it), written in Charmi with only std plus FFI to OpenSSL/zlib if those were not written natively.
+
+- [ ] Protocol layer: VarInt/VarLong, strings, positions, NBT encode/decode, packet framing, compression threshold, AES-CFB8 encryption.
+- [ ] Handshake, status (server list ping with MOTD and player count), and login (offline mode first, then online-mode auth over HTTPS to the session server).
+- [ ] Configuration and play states: registry data, join game, chunk data for a flat or generated world, keep-alive, player position, chat.
+- [ ] Multiple concurrent players, block break/place broadcast, entity tracking for players.
+- [ ] World persistence (Anvil region format) using `std.fs` and `std.compress`.
+- [ ] Tick loop at 20 TPS on its own thread; network I/O via `std.event` or thread-per-connection.
+- [ ] 50 simulated bots connected for one hour with no crashes, no leaks (allocator reports zero live allocations at shutdown), and every `Connection` disconnected explicitly.
+- [ ] Write-up of where linearity and no-panic rules helped or hurt, fed back into `docs/decisions.md`.
+
+### Phase 10: Polish (ongoing)
+
+- [ ] Better range analysis (interprocedural summaries for small functions).
+- [ ] Async/await designed around linear futures, if event loops prove too painful.
+- [ ] Windows target, WebAssembly target.
+- [ ] Language reference and tutorial.
