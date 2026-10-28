@@ -15,8 +15,10 @@ attribute tricks: the structure must port line by line to Charmi later.
 source text
   lexer.lex(src: SourceFile, diags) -> list[Token]
   parser.parse(src: SourceFile, diags) -> ast.Module          # calls lex()
-  resolve.resolve(module: ast.Module, diags) -> resolve.ModuleScope
-  sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # uses patterns.py
+  resolve.resolve(module: ast.Module, diags, stdlib=None) -> resolve.ModuleScope
+      # the entry module's scope; loads (reads + parses) every imported module,
+      # scope.graph.modules lists them all, entry first (phase 2d)
+  sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # every module of scope.graph; uses patterns.py
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
@@ -24,6 +26,11 @@ source text
   codegen.emit_object(ir_text: str, opts) -> bytes
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
 ```
+
+A *program* is the entry file plus every module its imports reach (spec
+7.3, decisions D-084/D-085); from sema on it is one unit (one `HProgram`,
+one `cir.Program`, one object file).  Every `Span` points into the
+`SourceFile` of its own module, so diagnostics carry the right file path.
 
 Each stage reports errors through the shared `diagnostics.Diagnostics` sink and
 keeps going where it can (parser recovers at item/statement boundaries, sema
@@ -50,6 +57,11 @@ emitted. The **line** of the primary span is part of the test contract
 | Code | Emitted by | Primary span |
 | --- | --- | --- |
 | S0xx | lexer/parser | the offending token (an open range `a.. { ... }` in a head: the `..`, D-083) |
+| N009, D001 (imports), S0xx and N002 of imported files | resolve | the `import` item (a syntax error in an imported file: its token, in that file) (D-084) |
+| N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
+| N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
+| T026, N002 (externs) | sema | the later extern's name, with a label at the first declaration of that C name (T026) or at the program's `main` (N002) (`Checker.check_extern_names`, D-089) |
+| N010 | sema | the module name used as a value or type (D-085) |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
 | T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
@@ -126,9 +138,48 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
 
 ## Sema (resolve + sema)
 
-* `resolve` builds the module scope: every top-level `const`/`fn`/`extern`
-  name, duplicate detection (N002). Local scopes are handled in sema while
-  walking bodies (shadowing allowed for `let`).
+* `resolve` builds the module graph and one scope per module (phase 2d,
+  D-084/D-085): every top-level `const`/`fn`/`extern`/`import` name,
+  duplicate detection (N002); each `import` is resolved (`find_import`:
+  `./a/b`, `../x/y` relative to the importing file, `std.a.b` in the
+  `stdlib` directory; `<path>.charmi` or `<path>/mod.charmi`, N009
+  otherwise), its file read and parsed once per real path, and the
+  `ImportSymbol.target` set to that module's `ModuleScope` (None if it
+  failed).  `ModuleScope` carries `path`, `real_path`, `display_name` (""
+  for the entry module, else e.g. `util`: the prefix of its qualified names
+  and type names; `module_display_name` falls back to the path relative to
+  the entry module's directory, `sub/util` / `./util`, when the stem is
+  taken by another module or an entry-module `const`, D-089),
+  `link_prefix` (`util:`; link names are `charmi.` +
+  link prefix + qualified name, `resolve.link_name`), `imports` and
+  `graph`.  Every `Symbol` has `module` (its `ModuleScope`) and `is_pub`.
+  Local scopes are handled in sema while walking bodies (shadowing allowed
+  for `let`).
+* Phase-2d sema (D-085..D-087): one `Checker` checks every module of the
+  graph in phases (all constants, then T019/T021, then all signatures, then
+  all bodies).  `Checker.scope` is the *current module*; `eval_const`,
+  `declare_fn`, `declare_extern` and `check_fn_body` switch to the symbol's
+  module (`enter`/`leave`).  `import_of(e)` recognizes a module path
+  (`util`, `m.sub` through a `pub import`), `module_member` looks an item
+  up in it (N001, N007), and every name position handles `util.x`: values
+  and calls (`symbol_value`, `check_module_call`), types (`type_path`,
+  `eval_type`, `symbol_type`; a module as a type or value is N010),
+  constant patterns (`check_module_const_pat`).  Visibility (D-086):
+  `visible(sym)`, `check_assoc_visible` (associated items, methods),
+  `field_visible` (N008 for field reads, patterns, struct literals with
+  a private field, or a literal of a field-less struct of another
+  module); fields of a linear struct of another module are read-only
+  (`BodyChecker.place_mutability`: T005/T006; a binding inside its struct
+  pattern matched through `&mut` is T006, `BodyChecker.pat_readonly`).  A
+  struct or enum is `exported` (`types.StructType/EnumType.exported`, set
+  by `create_struct` / `create_enum` / `mark_exported`) when a `pub` const
+  of its module names it; a `.Variant` shorthand of a non-exported enum
+  of another module is N007 (`check_variant_visible`).  Externs of
+  different modules naming one C function must have identical signatures
+  (`check_extern_names`: T026; an extern `main` is N002; D-089).  L007 (D-087):
+  `BodyChecker.owns(t)` is "the current module defines `t`, or `t` is
+  `pub destructure`" (`types.StructType/EnumType.module` is the defining
+  `ModuleScope`).  Only the entry module's `main` is checked as `main`.
 * Type expressions are evaluated by a small type evaluator (checkpoint 1: no
   comptime interpreter): primitive names (all integer widths, `f32`/`f64`),
   `const X = struct {...}` bindings, `Self`, `&T`, `&mut T`, `*T`,
@@ -192,7 +243,8 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   restrictions (P001–P004, decisions D-004), constant-index proofs (P005,
   D-057), L007 and L011.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
-  checkpoint 1 simply check every function in the file.
+  checkpoint 1 simply check every function in the file (phase 2d: in every
+  module of the program).
 
 ## Lowering (HIR -> CIR)
 
@@ -413,7 +465,11 @@ Places are named by `linearity.place_name`; `*tmp` of a temporary with a
   query for the same reason.
 * Symbols: `main` and `is_export` functions have external linkage; all other
   Charmi functions are `internal` with the `symbol` given by lowering
-  (`charmi.<qualified name>`). Externs are declared with their C name.
+  (`charmi.<qualified name>` in the entry module, `charmi.<module>:<module>.<qualified
+  name>` in another one, e.g. `@"charmi.util:util.Point.new"`, D-085).
+  Externs are declared with their C name, once per name across modules
+  (sema guarantees identical signatures, T026; a mismatch here is a
+  `CodegenInternalError`, D-030/D-089).
 * Variadic extern calls: integer arguments narrower than 32 bits are
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
@@ -423,11 +479,17 @@ Places are named by `linearity.place_name`; `*tmp` of a temporary with a
 ## Driver and CLI
 
 ```
-python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short]
+python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
 python -m charmi0 run FILE... [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
-python -m charmi0 check FILE... [--dump-cir] [--error-format=...]  # front end + CIR checks, no codegen
+python -m charmi0 check FILE... [--dump-cir] [--error-format=...] [--stdlib DIR]  # front end + CIR checks, no codegen
 python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
 ```
+
+FILE is the entry module of a program; the modules it imports are found
+from it (D-084).  `--stdlib DIR` (`driver.Options.stdlib`) is where `import
+std.name` looks (default `<repo>/std`, `resolve.default_stdlib`).  The
+`parse` stage parses the entry file; the `resolve` stage reads and parses
+the imported ones, so their syntax errors stop the pipeline after resolve.
 
 Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
 another, each under a `==> FILE <==` line on stdout (decisions D-046).
@@ -453,13 +515,32 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   (or `//` for empty lines) removed, joined with `\n`, plus a final newline.
   A file with no `expect-output` block expects empty stdout.
 * `tests/reject/**/*.charmi` -- must fail to compile with exactly the listed
-  errors (set equality on (code, line)):
+  errors (set equality on (file, code, line); the file is the test itself
+  unless `in FILE` is given, see multi-file tests below):
   ```
   // expect-error: L001 at line 12
   ```
   Offending lines should also carry a trailing marker comment `// <- L001` so
   humans can see them; the harness cross-checks that every marker line is in
   the expected set (and vice versa) and flags mismatches as test bugs.
+* Multi-file tests (decisions D-088): a directory below `tests/run` or
+  `tests/reject` containing `main.charmi` is one test whose entry module is
+  `main.charmi`; every other `.charmi` file in that directory tree is one
+  of its modules, never a test of its own (only files directly in a
+  directory without `main.charmi` are single-file tests, and only if they
+  have an `// expect-*` directive: a file without one is a helper module
+  that tests import, e.g. `tests/run/shared/answer.charmi`, unless it
+  declares `pub fn main(`, which is a TEST BUG; D-089).  Directives go in
+  `main.charmi`; an error in another file of the test is expected with
+  ```
+  // expect-error: L007 at line 5 in util.charmi
+  ```
+  (`FILE` relative to the test directory), and the offending line in that
+  file carries the `// <- L007` marker.  Matching is on (file, code, line)
+  with the diagnostic's file taken relative to the test directory.  A
+  `std` subdirectory of the test directory is passed as `--stdlib`.
+  Example: `tests/run/modules_basic/` (main.charmi, util.charmi,
+  geo/mod.charmi, lib/shapes.charmi, clib.charmi).
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
 
 `run_tests.py` uses `python -m charmi0 check --error-format=short` for reject

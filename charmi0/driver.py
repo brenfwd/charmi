@@ -1,8 +1,13 @@
-"""Driver: runs the compiler pipeline on one file (docs/internals.md "Driver and CLI").
+"""Driver: runs the compiler pipeline on one program (docs/internals.md "Driver and CLI").
 
 Stages, in order (each reports through the shared ``Diagnostics`` sink)::
 
     parse -> resolve -> sema -> lower -> linearity + borrow -> codegen -> link
+
+``parse`` reads the entry file; ``resolve`` loads (reads and parses) every
+module the entry file imports, transitively (decisions D-084, D-085), so a
+syntax error in an imported file is reported by the resolve stage, with that
+file's path.  From sema on the whole program is one unit.
 
 Stop rules (docs/internals.md "Pipeline and module APIs"):
 
@@ -44,16 +49,19 @@ from .diagnostics import CompileError, Diagnostics, SourceFile, TooManyErrors
 class Options:
     """``check_only``: stop after the CIR checkers (``charmi0 check``).
     ``output``: executable path to link (None: stop after the object file).
-    ``opt_level`` / ``target_triple`` / ``emit_llvm_path``: see ``codegen.Options``."""
+    ``opt_level`` / ``target_triple`` / ``emit_llvm_path``: see ``codegen.Options``.
+    ``stdlib``: the directory ``import std.*`` resolves in (None: ``<repo>/std``,
+    ``resolve.default_stdlib``; decisions D-084)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, output: str | None = None,
-                 check_only: bool = False):
+                 check_only: bool = False, stdlib: str | None = None):
         self.opt_level = opt_level
         self.target_triple = target_triple
         self.emit_llvm_path = emit_llvm_path
         self.output = output
         self.check_only = check_only
+        self.stdlib = stdlib
 
     def codegen_options(self) -> codegen.Options:
         return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path)
@@ -69,8 +77,8 @@ class Result:
         self.ok = False
         self.aborted = False  # TooManyErrors
         self.source: SourceFile | None = None
-        self.module: object = None  # ast.Module
-        self.scope: object = None  # resolve.ModuleScope
+        self.module: object = None  # ast.Module of the entry file
+        self.scope: object = None  # resolve.ModuleScope of the entry file (.graph: every module)
         self.hprog: object = None  # hir.HProgram
         self.program: cir.Program | None = None
         self.ir_text: str | None = None
@@ -150,7 +158,7 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         res.module = parser.parse(res.source, diags)
     elif stage == "resolve":
         from . import resolve
-        res.scope = resolve.resolve(res.module, diags)
+        res.scope = resolve.resolve(res.module, diags, opts.stdlib)
     elif stage == "sema":
         from . import sema
         res.hprog = sema.check(res.module, res.scope, diags)

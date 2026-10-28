@@ -226,24 +226,42 @@ class DiagnosticParsingTests(unittest.TestCase):
         self.assertEqual(parsed[0].col, 5)
 
     def test_compare_reject(self):
-        exp = {("L001", 3)}
-        self.assertEqual(rt.compare_reject(exp, {("L001", 3)}, 1, ""), [])
-        msgs = rt.compare_reject(exp, {("L001", 3), ("L003", 2)}, 1, "")
+        exp = {("a.charmi", "L001", 3)}
+        self.assertEqual(rt.compare_reject(exp, {("a.charmi", "L001", 3)}, 1, "", "a.charmi"), [])
+        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3), ("a.charmi", "L003", 2)}, 1, "", "a.charmi")
         self.assertTrue(any(m.startswith("unexpected:") for m in msgs))
-        msgs = rt.compare_reject(exp, set(), 1, "")
+        msgs = rt.compare_reject(exp, set(), 1, "", "a.charmi")
         self.assertTrue(any(m.startswith("missing:") for m in msgs))
-        msgs = rt.compare_reject(exp, {("L001", 3)}, 0, "")
+        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3)}, 0, "", "a.charmi")
         self.assertEqual(len(msgs), 1)
         self.assertIn("accepted", msgs[0])
-        msgs = rt.compare_reject(exp, {("L001", 3)}, 1, "Traceback (most recent call last):\n")
+        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3)}, 1, "Traceback (most recent call last):\n",
+                                 "a.charmi")
         self.assertEqual(len(msgs), 1)
         self.assertIn("crashed", msgs[0])
         # An I001 diagnostic carries its traceback in a note: not a crash, but
         # the unexpected I001 itself fails the test.
         i001 = "x:1:1: error[I001]: boom\nTraceback (most recent call last):\n"
         self.assertFalse(rt.looks_like_crash(i001))
-        msgs = rt.compare_reject(exp, {("L001", 3), ("I001", 1)}, 2, i001)
+        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3), ("a.charmi", "I001", 1)}, 2, i001, "a.charmi")
         self.assertTrue(any(m.startswith("unexpected: I001") for m in msgs))
+        # The same code and line in another file is a different error.
+        msgs = rt.compare_reject(exp, {("util.charmi", "L001", 3)}, 1, "", "a.charmi")
+        self.assertIn("missing:    L001 at line 3", msgs)
+        self.assertIn("unexpected: L001 at line 3 in util.charmi", msgs)
+
+    def test_error_triples_relative_to_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text = (
+                os.path.join(tmp, "main.charmi") + ":3:1: error[L001]: a\n"
+                + os.path.join(tmp, "lib", "util.charmi") + ":5:2: error[N007]: b\n"
+                + "<unknown>:0:0: error[I001]: c\n"
+            )
+            got = rt.error_triples(rt.parse_short_diagnostics(text), tmp)
+            self.assertEqual(got, {("main.charmi", "L001", 3), ("lib/util.charmi", "N007", 5),
+                                   ("<unknown>", "I001", 0)})
+            self.assertEqual(rt.format_errors(got, "main.charmi"),
+                             "L001 at line 3, I001 at line 0 in <unknown>, N007 at line 5 in lib/util.charmi")
 
     def test_output_diff(self):
         d = rt.output_diff("a\nb\n", "a\nc\n")
@@ -260,11 +278,11 @@ class DiagnosticParsingTests(unittest.TestCase):
 class DiscoveryTests(unittest.TestCase):
     def test_discover_recursive_and_select(self):
         with tempfile.TemporaryDirectory() as tmp:
-            write(os.path.join(tmp, "run", "b.charmi"), "")
-            write(os.path.join(tmp, "run", "sub", "a.charmi"), "")
+            write(os.path.join(tmp, "run", "b.charmi"), "// expect-exit: 0\n")
+            write(os.path.join(tmp, "run", "sub", "a.charmi"), "// expect-output:\n// hi\n")
             write(os.path.join(tmp, "run", "notes.txt"), "")
-            write(os.path.join(tmp, "reject", "deep", "er", "c.charmi"), "")
-            write(os.path.join(tmp, "unit", "x.charmi"), "")
+            write(os.path.join(tmp, "reject", "deep", "er", "c.charmi"), "// expect-error: T001 at line 2\n")
+            write(os.path.join(tmp, "unit", "x.charmi"), "// expect-exit: 0\n")
             cases = rt.discover(tmp)
             names = [c.name for c in cases]
             self.assertEqual(
@@ -274,6 +292,44 @@ class DiscoveryTests(unittest.TestCase):
             picked = rt.select(cases, ["sub/", "er/c"])
             self.assertEqual([c.name for c in picked], ["run/sub/a.charmi", "reject/deep/er/c.charmi"])
             self.assertEqual(len(rt.select(cases, [])), 3)
+
+    def test_discover_helper_modules(self):
+        # Outside multi-file tests only files with a directive (or a `pub fn
+        # main`, a TEST BUG without one) are tests; the rest are helpers.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(os.path.join(tmp, "run", "uses.charmi"),
+                  "// expect-exit: 3\nimport ./shared/helper\npub fn main() i32 { helper.three() }\n")
+            write(os.path.join(tmp, "run", "shared", "helper.charmi"), "pub fn three() i32 { 3 }\n")
+            write(os.path.join(tmp, "run", "top_helper.charmi"), "pub fn f() i32 { 1 }\n")
+            write(os.path.join(tmp, "run", "shared", "forgot.charmi"), "pub fn main() i32 { 0 }\n")
+            cases = rt.discover(tmp)
+            self.assertEqual([c.name for c in cases], ["run/shared/forgot.charmi", "run/uses.charmi"])
+            bug = rt.load_case(cases[0])
+            self.assertEqual(len(bug.problems), 1, bug.problems)
+            self.assertIn("needs an `// expect-*` directive", bug.problems[0])
+            self.assertEqual(rt.load_case(cases[1]).problems, [])
+
+    def test_discover_multi_file_tests(self):
+        # A directory with main.charmi is one test; nothing below it is a test.
+        with tempfile.TemporaryDirectory() as tmp:
+            write(os.path.join(tmp, "run", "a.charmi"), "// expect-exit: 0\n")
+            write(os.path.join(tmp, "run", "mods", "main.charmi"), "")
+            write(os.path.join(tmp, "run", "mods", "util.charmi"), "// expect-exit: 0\n")
+            write(os.path.join(tmp, "run", "mods", "lib", "x.charmi"), "")
+            write(os.path.join(tmp, "run", "mods", "lib", "main.charmi"), "")
+            write(os.path.join(tmp, "run", "mods", "std", "fmt.charmi"), "")
+            # directly in run/: a single-file test
+            write(os.path.join(tmp, "run", "main.charmi"), "pub fn main() i32 { 0 }\n")
+            cases = rt.discover(tmp)
+            self.assertEqual([c.name for c in cases], ["run/a.charmi", "run/main.charmi", "run/mods/main.charmi"])
+            multi = cases[2]
+            self.assertTrue(multi.multi)
+            self.assertFalse(cases[1].multi)
+            self.assertEqual(multi.entry, "main.charmi")
+            self.assertEqual(multi.files, ["main.charmi", "lib/main.charmi", "lib/x.charmi", "std/fmt.charmi",
+                                           "util.charmi"])
+            self.assertEqual(multi.compiler_flags(), ["--stdlib", os.path.join(tmp, "run", "mods", "std")])
+            self.assertEqual(cases[0].compiler_flags(), [])
 
 
 FAKE_COMPILER = '''\
@@ -320,7 +376,10 @@ if cmd == "check":
     for line in lines:
         if line.startswith("// fake-diag: "):
             parts = line[len("// fake-diag: "):].split()
-            sys.stderr.write(path + ":" + parts[0] + ":5: error[" + parts[1] + "]: fake\\n")
+            where = path
+            if len(parts) > 2:  # `// fake-diag: LINE CODE FILE`: in another file
+                where = os.path.join(os.path.dirname(path), parts[2])
+            sys.stderr.write(where + ":" + parts[0] + ":5: error[" + parts[1] + "]: fake\\n")
             n += 1
     sys.exit(1 if n > 0 else 0)
 sys.exit(2)
@@ -366,13 +425,13 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertIn("+goodbye", r.detail)
 
     def test_run_exit_mismatch(self):
-        c = self.case("run", "exit.charmi", "// fake-exit: 7\n")
+        c = self.case("run", "exit.charmi", "// expect-exit: 0\n// fake-exit: 7\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
         self.assertIn("expected exit status 0, got exit status 7", r.detail)
 
     def test_run_compile_error(self):
-        c = self.case("run", "ce.charmi", "// fake-compile-error\n")
+        c = self.case("run", "ce.charmi", "// expect-exit: 0\n// fake-compile-error\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
         self.assertIn("compile failed", r.detail)
@@ -418,6 +477,68 @@ class FakeCompilerTests(unittest.TestCase):
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.TEST_BUG)
 
+    def multi_case(self, kind: str, name: str, files: dict[str, str]) -> rt.TestCase:
+        root = os.path.join(self.dir, kind, name)
+        for rel, text in files.items():
+            write(os.path.join(root, rel), text)
+        return rt.TestCase(kind, os.path.join(root, "main.charmi"), self.dir, root)
+
+    def test_multi_file_reject_pass(self):
+        c = self.multi_case("reject", "mods", {
+            "main.charmi": "// expect-error: L001 at line 4\n// expect-error: N007 at line 2 in lib/u.charmi\n"
+                           "// fake-diag: 4 L001\nx // <- L001\n// fake-diag: 2 N007 lib/u.charmi\n",
+            "lib/u.charmi": "fn f() {}\ny // <- N007\n",
+        })
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+
+    def test_multi_file_reject_wrong_file(self):
+        c = self.multi_case("reject", "wrong", {
+            "main.charmi": "// expect-error: N007 at line 2 in u.charmi\n// fake-diag: 2 N007\n",
+            "u.charmi": "fn f() {}\ny // <- N007\n",
+        })
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.FAIL)
+        self.assertIn("missing:    N007 at line 2 in u.charmi", r.detail)
+        self.assertIn("unexpected: N007 at line 2\n", r.detail + "\n")
+
+    def test_multi_file_lint(self):
+        # Markers in modules must match `in FILE` expectations; directives
+        # belong in main.charmi; `in FILE` must name a file of the test.
+        bad = [
+            {"main.charmi": "// expect-error: N007 at line 2 in u.charmi\n", "u.charmi": "a\nb\n"},
+            {"main.charmi": "// expect-error: N007 at line 1\nx // <- N007\n", "u.charmi": "a // <- N007\n"},
+            {"main.charmi": "// expect-error: N007 at line 2\nx // <- N007\n",
+             "u.charmi": "// expect-error: N007 at line 1\n"},
+            {"main.charmi": "// expect-error: N007 at line 2 in v.charmi\nx\n", "u.charmi": ""},
+            {"main.charmi": "// expect-error: N007 at line 9 in u.charmi\n", "u.charmi": "// <- N007\n"},
+        ]
+        i = 0
+        for files in bad:
+            c = self.multi_case("reject", "bad" + str(i), files)
+            spec = rt.load_case(c)
+            self.assertNotEqual(spec.problems, [], files)
+            i += 1
+        ok = self.multi_case("reject", "ok", {
+            "main.charmi": "// expect-error: N007 at line 2 in u.charmi\n", "u.charmi": "a\nb // <- N007\n"})
+        spec = rt.load_case(ok)
+        self.assertEqual(spec.problems, [])
+        self.assertEqual(spec.expected, {("u.charmi", "N007", 2)})
+        run = self.multi_case("run", "r", {"main.charmi": "// expect-output:\n", "u.charmi": "a // <- L001\n"})
+        self.assertNotEqual(rt.load_case(run).problems, [])
+
+    def test_single_file_in_file_is_a_test_bug(self):
+        c = self.case("reject", "single.charmi", "// expect-error: L001 at line 2 in x.charmi\n")
+        self.assertEqual(rt.run_case(c, self.opts).status, rt.TEST_BUG)
+
+    def test_multi_file_run_pass(self):
+        c = self.multi_case("run", "mods", {
+            "main.charmi": "// expect-output:\n// hi\n\n// fake-stdout: hi\n",
+            "u.charmi": "// a module: no directives\n",
+        })
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+
     def test_lint_only_skips_compiler(self):
         self.opts.compiler = ["/nonexistent/compiler"]
         self.opts.lint_only = True
@@ -431,13 +552,15 @@ class CorpusLintTests(unittest.TestCase):
     def test_corpus_headers(self):
         cases = rt.discover(rt.TESTS_DIR)
         self.assertGreater(len(cases), 0)
+        multi = 0
         for c in cases:
-            text = rt.read_source(c.path)
-            exp = rt.parse_expectations(text)
-            problems = rt.lint_expectations(c.kind, exp, len(text.split("\n")))
-            self.assertEqual(problems, [], c.name)
+            spec = rt.load_case(c)
+            self.assertEqual(spec.problems, [], c.name)
             if c.kind == "run":
-                self.assertIsNotNone(exp.output, c.name + ": run tests need expect-output")
+                self.assertIsNotNone(spec.exp.output, c.name + ": run tests need expect-output")
+            if c.multi:
+                multi += 1
+        self.assertGreater(multi, 0, "the corpus has multi-file tests (decisions D-088)")
 
     def test_main_lint_mode(self):
         buf = io.StringIO()

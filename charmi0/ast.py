@@ -424,10 +424,15 @@ class FieldDecl(Node):
 
 @dataclass(eq=False)
 class StructType(Expr):
+    """``[pub destructure] [linear] struct { ... }``.  ``pub_destructure``:
+    code outside the defining module may destructure the type and move its
+    linear fields out (spec 4.1 rule 4, 7.3; decisions D-087)."""
+
     fields: list[FieldDecl]
     decls: list[Item]  # FnDecl / ConstDecl inside the body
     is_linear: bool = False
     attrs: list[Attribute] = field(default_factory=list)
+    pub_destructure: bool = False
 
 
 @dataclass(eq=False)
@@ -439,11 +444,15 @@ class VariantDecl(Node):
 
 @dataclass(eq=False)
 class EnumType(Expr):
+    """``[pub destructure] [linear] enum [(Tag)] { ... }`` (``pub_destructure``:
+    see ``StructType``)."""
+
     tag_ty: Expr | None
     variants: list[VariantDecl]
     decls: list[Item]
     is_linear: bool = False
     attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) enum(u8) {...}`
+    pub_destructure: bool = False
 
 
 @dataclass(eq=False)

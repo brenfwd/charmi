@@ -2,10 +2,14 @@
 
 ::
 
-    python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short]
+    python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
     python -m charmi0 run FILE... [build flags] [-- program args]
-    python -m charmi0 check FILE... [--dump-cir] [--error-format=human|short]
+    python -m charmi0 check FILE... [--dump-cir] [--error-format=human|short] [--stdlib DIR]
     python -m charmi0 test ...
+
+FILE is the entry module of a program; the modules it imports are found
+from it (``import ./util`` next to FILE, ``import std.net`` in the
+``--stdlib`` directory, default ``<repo>/std``; decisions D-084).
 
 Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage or
 internal errors (``I001``).  ``run`` exits with the program's exit status.
@@ -33,12 +37,16 @@ usage: python -m charmi0 <command> FILE [options]
 
 commands:
   build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE]
-             [--error-format=human|short] [--dump-cir]
-      compile FILE to a native executable (default: ./<stem>)
+             [--error-format=human|short] [--dump-cir] [--stdlib DIR]
+      compile FILE (and the modules it imports) to a native executable
+      (default: ./<stem>)
   run FILE... [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
-  check FILE... [--dump-cir] [--error-format=human|short]
+  check FILE... [--dump-cir] [--error-format=human|short] [--stdlib DIR]
       front end and CIR checks only (no code generation)
+
+  --stdlib DIR: where `import std.name` looks for name.charmi or
+  name/mod.charmi (default: the std directory of this repository)
 
   several FILEs are processed in order (each under a `==> FILE <==` header);
   -o and --emit-llvm=PATH need a single FILE
@@ -67,6 +75,7 @@ class CliArgs:
         self.target: str | None = None
         self.error_format = "human"
         self.dump_cir = False
+        self.stdlib: str | None = None  # --stdlib DIR (None: resolve.default_stdlib)
         self.program_args: list[str] = []
         self.help = False
         self.rest: list[str] = []  # arguments of `test`
@@ -137,6 +146,11 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.error_format = a[len("--error-format="):]
         elif a == "--dump-cir":
             args.dump_cir = True
+        elif a == "--stdlib":
+            args.stdlib = take_value(argv, i, a)
+            i += 1
+        elif a.startswith("--stdlib="):
+            args.stdlib = a[len("--stdlib="):]
         elif a.startswith("-") and a != "-":
             raise UsageError(f"unknown option `{a}`")
         else:
@@ -148,6 +162,8 @@ def parse_args(argv: list[str]) -> CliArgs:
         raise UsageError(f"invalid --error-format `{args.error_format}` (expected human or short)")
     if args.target is not None and not args.target:
         raise UsageError("`--target` needs a triple")
+    if args.stdlib is not None and not args.stdlib:
+        raise UsageError("`--stdlib` needs a directory")
     if len(args.files) == 0:
         raise UsageError(f"`{args.command}` needs a FILE")
     if len(args.files) > 1:
@@ -201,6 +217,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         emit_llvm_path=emit_llvm_path,
         output=output,
         check_only=check_only,
+        stdlib=args.stdlib,
     )
     diags = Diagnostics()
     res = driver.compile_file(args.file, opts, diags)

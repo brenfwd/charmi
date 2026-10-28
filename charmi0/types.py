@@ -262,7 +262,11 @@ class StructType(Type):
     ``fields`` is filled in after creation so that methods and fields can
     refer to the type itself.  ``assoc`` maps associated-item names (methods,
     associated functions, constants) to sema symbols (see sema.py).
-    ``module`` identifies the defining module (for L007 across modules).
+    ``module`` is the defining module's ``resolve.ModuleScope`` (field
+    visibility, L007 across modules; decisions D-086, D-087);
+    ``pub_destructure``: code in other modules may destructure it too;
+    ``exported``: other modules can name it (it is bound by a ``pub`` const
+    of its module whose enclosing types are exported too; D-089).
     """
 
     name: str
@@ -273,6 +277,7 @@ class StructType(Type):
     module: object = None
     repr_c: bool = False
     pub_destructure: bool = False
+    exported: bool = False
     uid: int = field(default_factory=_next_uid)
     # Cached by ``struct_layout_info`` once the fields are complete.
     layout_info: "StructLayoutInfo | None" = None
@@ -325,7 +330,10 @@ class EnumType(Type):
     tag_type: IntType | None = None
     assoc: dict[str, object] = field(default_factory=dict)
     span: "Span | None" = None
-    module: object = None
+    module: object = None  # the defining resolve.ModuleScope (None: built-in)
+    pub_destructure: bool = False  # matchable by value outside its module (D-087)
+    # Other modules can name it, and so use its variants (as for StructType; D-089).
+    exported: bool = False
     builtin: str = ""
     args: tuple = ()
     niche: bool = False

@@ -17,7 +17,12 @@ the linearity rules of patterns that sema owns (L007, L011; D-070), the
 ``slice``, ``try_from``, ``truncate``, ``checked_*`` (D-072).  Phase 2c
 adds ``for`` over integer ranges (D-079), arrays, slices and
 ``xs.enumerate()`` (D-080), and ``defer`` with its L010 / T024 rules
-(D-081) and T025 (D-082).
+(D-081) and T025 (D-082).  Phase 2d checks every module of the program
+(``scope.graph``) as one unit with a current module (D-085): qualified
+access ``util.x`` in every name position, ``pub`` visibility of items and
+fields (N007, N008, read-only fields of foreign linear structs, D-086),
+modules are no values or types (N010), and L007 across modules with ``pub
+destructure`` (D-087).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -725,6 +730,37 @@ TYPE_EXPR_NODES = (
 )
 
 
+def extern_signature_error(ext: hir.HExtern) -> bool:
+    """True if a type of the extern's signature failed to check."""
+    for p in ext.params:
+        if is_err(p):
+            return True
+    return is_err(ext.ret)
+
+
+def same_extern_signature(a: hir.HExtern, b: hir.HExtern) -> bool:
+    """Identical parameter types, result type and variadic-ness (decisions
+    D-089): then the C ABI attributes codegen gives them agree too."""
+    if len(a.params) != len(b.params) or a.variadic != b.variadic or a.ret != b.ret:
+        return False
+    i = 0
+    while i < len(a.params):
+        if a.params[i] != b.params[i]:
+            return False
+        i += 1
+    return True
+
+
+def extern_signature_text(ext: hir.HExtern) -> str:
+    """``fn(i32, *u8, ...) i32``"""
+    parts: list[str] = []
+    for p in ext.params:
+        parts.append(str(p))
+    if ext.variadic:
+        parts.append("...")
+    return "fn(" + ", ".join(parts) + ") " + str(ext.ret)
+
+
 def unsupported_reason(e: ast.Node) -> str | None:
     for cls, why in UNSUPPORTED_EXPRS:
         if isinstance(e, cls):
@@ -737,10 +773,30 @@ def unsupported_reason(e: ast.Node) -> str | None:
 
 
 class Checker:
+    """Checks a whole program: the entry module ``scope`` and every module
+    in ``scope.graph`` (phase 2d, decisions D-085).
+
+    ``scope`` / ``module`` are the *current* module: the one whose code is
+    being checked, in which names are looked up and against which
+    visibility (D-086) and the defining-module rule of L007 (D-087) are
+    decided.  ``eval_const`` / ``declare_fn`` / ``declare_extern`` /
+    ``check_fn_body`` switch to the symbol's module (``enter`` / ``leave``)
+    and back, so evaluating a constant of another module on demand looks
+    its names up where it was written."""
+
     def __init__(self, module: ast.Module, scope: R.ModuleScope, diags: Diagnostics):
         self.module = module
         self.scope = scope
+        self.entry = scope
+        graph = scope.graph
+        if graph is None:
+            graph = R.ModuleGraph(R.default_stdlib())
+            graph.add(scope)
+        self.graph = graph
         self.diags = diags
+        # (code, file, start, end) of errors that lookups repeated on the
+        # same expression (type_path is asked more than once) report once.
+        self.reported_once: set[tuple[str, str, int, int]] = set()
         self.structs: list[T.StructType] = []
         # User enums and the built-in Option/Result instances (D-067), in
         # creation order; ``nominals`` lists user structs and enums in
@@ -750,8 +806,6 @@ class Checker:
         # Option(T) / Result(T, E) instances by argument (identity equality).
         self.option_memo: dict[T.Type, T.EnumType] = {}
         self.result_memo: dict[tuple[T.Type, T.Type], T.EnumType] = {}
-        # struct/enum uid -> enclosing struct/enum (for nested `const Inner = struct {...}`)
-        self.struct_parent: dict[int, T.Type | None] = {}
         # struct/enum uid -> associated symbols in declaration order
         self.struct_assoc_order: dict[int, list[R.Symbol]] = {}
         self.fn_order: list[R.FnSymbol] = []
@@ -775,19 +829,47 @@ class Checker:
         self.diags.error(code, message, span, label=label, secondary=secondary,
                          notes=notes, help=help)
 
+    def report_once(self, code: str, message: str, span: Span, label: str = "",
+                    help: str | None = None, secondary: list[Label] | None = None) -> None:
+        key = (code, span.file.path, span.start, span.end)
+        if key in self.reported_once:
+            return
+        self.reported_once.add(key)
+        self.error(code, message, span, label=label, help=help, secondary=secondary)
+
+    # -- the current module (decisions D-085) --------------------------------
+
+    def enter(self, ms: R.ModuleScope | None) -> R.ModuleScope:
+        """Make ``ms`` the current module; returns the previous one for
+        ``leave``.  ``None`` keeps the current module."""
+        prev = self.scope
+        if ms is not None:
+            self.scope = ms
+            self.module = ms.module
+        return prev
+
+    def leave(self, prev: R.ModuleScope) -> None:
+        self.scope = prev
+        self.module = prev.module
+
     # -- driver ------------------------------------------------------------
 
     def run(self) -> hir.HProgram:
+        modules = self.graph.modules
         # 1. items that are not supported yet, attributes
-        self.check_attrs(self.module.attrs)  # trailing module-level `@link(...)`
-        for item in self.module.items:
-            self.top_items.add(item)
-            self.check_item_kind(item)
-            self.check_attrs(item.attrs)
+        for ms in modules:
+            prev = self.enter(ms)
+            self.check_attrs(ms.module.attrs)  # trailing module-level `@link(...)`
+            for item in ms.module.items:
+                self.top_items.add(item)
+                self.check_item_kind(item)
+                self.check_attrs(item.attrs)
+            self.leave(prev)
         # 2. constants: creates struct types, folds integer constants
-        for sym in self.scope.order:
-            if isinstance(sym, R.ConstSymbol):
-                self.eval_const(sym, sym.name_span)
+        for ms in modules:
+            for sym in ms.order:
+                if isinstance(sym, R.ConstSymbol):
+                    self.eval_const(sym, sym.name_span)
         i = 0
         while i < len(self.nominals):
             nt = self.nominals[i]
@@ -798,32 +880,19 @@ class Checker:
             i += 1
         self.check_recursive_structs()
         self.check_struct_sizes()
-        # 3. signatures, in source order (associated fns after their struct)
-        for item in self.module.items:
-            if isinstance(item, ast.FnDecl):
-                sym = self.scope.lookup(item.name)
-                if isinstance(sym, R.FnSymbol) and sym.decl is item:
-                    self.collect_fn(sym)
-                elif isinstance(sym, R.ExternFnSymbol) and sym.decl is item:
-                    self.collect_extern(sym)
-            elif isinstance(item, ast.ConstDecl):
-                sym = self.scope.lookup(item.name)
-                if isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.struct is not None:
-                    self.collect_struct_fns(sym.struct)
-                elif isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.enum is not None:
-                    self.collect_struct_fns(sym.enum)
-            elif isinstance(item, ast.ExternBlock):
-                for fn in item.fns:
-                    sym = self.scope.lookup(fn.name)
-                    if isinstance(sym, R.ExternFnSymbol) and sym.decl is fn:
-                        self.collect_extern(sym)
+        # 3. signatures, module by module in source order (associated fns
+        # after their struct)
+        for ms in modules:
+            self.collect_module_fns(ms)
         for fsym in self.fn_order:
             self.declare_fn(fsym)
         for esym in self.extern_order:
             self.declare_extern(esym)
-        main_sym = self.scope.lookup("main")
+        # Only the entry module's `main` is the program's entry point.
+        main_sym = self.entry.lookup("main")
         if main_sym is not None:
             self.check_main(main_sym)
+        self.check_extern_names()
         # 4. bodies
         for fsym in self.fn_order:
             self.check_fn_body(fsym)
@@ -837,6 +906,27 @@ class Checker:
                 externs.append(esym.hext)
         return hir.HProgram(functions=functions, externs=externs, structs=list(self.structs),
                             main=self.main, link_libs=list(self.link_libs), enums=list(self.enums))
+
+    def collect_module_fns(self, ms: R.ModuleScope) -> None:
+        """The fns and externs of module ``ms``, in source order."""
+        for item in ms.module.items:
+            if isinstance(item, ast.FnDecl):
+                sym = ms.lookup(item.name)
+                if isinstance(sym, R.FnSymbol) and sym.decl is item:
+                    self.collect_fn(sym)
+                elif isinstance(sym, R.ExternFnSymbol) and sym.decl is item:
+                    self.collect_extern(sym)
+            elif isinstance(item, ast.ConstDecl):
+                sym = ms.lookup(item.name)
+                if isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.struct is not None:
+                    self.collect_struct_fns(sym.struct)
+                elif isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.enum is not None:
+                    self.collect_struct_fns(sym.enum)
+            elif isinstance(item, ast.ExternBlock):
+                for fn in item.fns:
+                    sym = ms.lookup(fn.name)
+                    if isinstance(sym, R.ExternFnSymbol) and sym.decl is fn:
+                        self.collect_extern(sym)
 
     def collect_fn(self, sym: R.FnSymbol) -> None:
         self.fn_order.append(sym)
@@ -886,8 +976,7 @@ class Checker:
 
     def check_item_kind(self, item: ast.Item) -> None:
         if isinstance(item, ast.ImportDecl):
-            self.error("T015", "`import` is not supported yet (modules arrive in phase 2)",
-                       item.span, label="imports arrive in phase 2")
+            pass  # resolved by `resolve` (decisions D-084)
         elif isinstance(item, ast.TestDecl):
             self.error("T015", "`test` blocks are not supported yet (phase 5)", item.span)
         elif isinstance(item, ast.ComptimeItem):
@@ -934,7 +1023,9 @@ class Checker:
                            label="cyclic reference", secondary=[Label(sym.name_span, "defined here")])
             return R.ConstValue("error", ERR)
         sym.state = R.CONST_EVALUATING
+        prev = self.enter(sym.module)  # its names are looked up where it was written
         v = self.compute_const(sym)
+        self.leave(prev)
         sym.value = v
         sym.state = R.CONST_DONE
         return v
@@ -962,18 +1053,43 @@ class Checker:
             t = self.eval_type(init, owner, None)
             if is_err(t):
                 return R.ConstValue("error", ERR)
+            if self.exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope:
+                self.mark_exported(t)  # `pub const Alias = Hidden` names it for other modules
             return R.ConstValue("type", T.TYPE, type_value=t)
         bc = BodyChecker(self, None, None, owner, True)
         return bc.const_value(decl)
 
+    def exports(self, sym: R.ConstSymbol) -> bool:
+        """True if other modules can name the const ``sym``: it is ``pub``,
+        and so is every type whose body encloses it (D-089)."""
+        if not sym.is_pub:
+            return False
+        owner = sym.owner
+        if isinstance(owner, (T.StructType, T.EnumType)):
+            return owner.exported
+        return True
+
+    def mark_exported(self, t: T.Type) -> None:
+        """``t`` can be named outside its module, and so can the types
+        its ``pub`` associated consts name (D-089)."""
+        if not isinstance(t, (T.StructType, T.EnumType)) or t.exported:
+            return
+        t.exported = True
+        for asym in self.struct_assoc_order.get(t.uid, []):
+            if isinstance(asym, R.ConstSymbol) and asym.is_pub and asym.value is not None:
+                inner = asym.value.type_value
+                if asym.value.kind == "type" and isinstance(inner, (T.StructType, T.EnumType)):
+                    if inner.module is t.module:
+                        self.mark_exported(inner)
+
     def create_struct(self, node: ast.StructType, sym: R.ConstSymbol) -> T.StructType:
         st = T.StructType(name=sym.qual_name, declared_linear=node.is_linear,
-                          span=sym.name_span, module=self.module)
+                          span=sym.name_span, module=self.scope, pub_destructure=node.pub_destructure,
+                          exported=self.exports(sym))
         sym.struct = st
         sym.value = R.ConstValue("type", T.TYPE, type_value=st)
         self.structs.append(st)
         self.nominals.append(st)
-        self.struct_parent[st.uid] = sym.owner
         self.struct_assoc_order[st.uid] = []
         self.check_attrs(node.attrs)
         # Associated items first, so field types may name `Self.Inner`.
@@ -1025,6 +1141,7 @@ class Checker:
                 R.report_duplicate(name, name_span, first_span[name], self.diags)
                 continue
             first_span[name] = name_span
+            asym.module = self.scope  # the owner's module (visibility, D-086)
             assoc[name] = asym
             self.struct_assoc_order[owner.uid].append(asym)
 
@@ -1033,12 +1150,11 @@ class Checker:
         decisions D-067).  Variant names and associated item names share one
         namespace (N002)."""
         et = T.EnumType(name=sym.qual_name, declared_linear=node.is_linear, span=sym.name_span,
-                        module=self.module)
+                        module=self.scope, pub_destructure=node.pub_destructure, exported=self.exports(sym))
         sym.enum = et
         sym.value = R.ConstValue("type", T.TYPE, type_value=et)
         self.enums.append(et)
         self.nominals.append(et)
-        self.struct_parent[et.uid] = sym.owner
         self.struct_assoc_order[et.uid] = []
         self.check_attrs(node.attrs)
         first_span: dict[str, Span] = {}
@@ -1168,6 +1284,144 @@ class Checker:
                 path.pop()
         return False
 
+    # -- modules and visibility (decisions D-085, D-086) ---------------------
+
+    def visible(self, sym: R.Symbol) -> bool:
+        """A ``pub`` symbol is visible everywhere, any other one only in its
+        own module (the current module, D-086)."""
+        return sym.is_pub or sym.module is None or sym.module is self.scope
+
+    def import_of(self, e: ast.Expr, scope: R.LocalScope | None) -> R.ImportSymbol | None:
+        """The import a module path names, or None if ``e`` is not one: a
+        name bound by an ``import`` of the current module (and not shadowed
+        by a local), or ``m.sub`` for a ``pub import`` of module ``m``.  A
+        path through an import that could not be resolved yields that import
+        (its ``target`` is None): everything under it is silently ``ERR``."""
+        e = unparen(e)
+        if isinstance(e, ast.Name):
+            if scope is not None and scope.lookup(e.ident) is not None:
+                return None
+            sym = self.scope.lookup(e.ident)
+            if isinstance(sym, R.ImportSymbol):
+                return sym
+            return None
+        if isinstance(e, ast.Field):
+            base = self.import_of(e.base, scope)
+            if base is None:
+                return None
+            if base.target is None:
+                return base
+            sym = base.target.lookup(e.name)
+            if isinstance(sym, R.ImportSymbol):
+                self.check_visible(sym, base, e.name_span)
+                return sym
+        return None
+
+    def module_member(self, isym: R.ImportSymbol, name: str, name_span: Span) -> R.Symbol | None:
+        """The item ``name`` of the module ``isym`` names: N001 if it has
+        none, N007 if it is private (each reported once per span; the private
+        item is still returned, so nothing cascades).  None after N001 or for
+        an import that could not be resolved."""
+        target = isym.target
+        if target is None:
+            return None
+        sym = target.lookup(name)
+        if sym is None:
+            decl = isym.decl
+            assert isinstance(decl, ast.ImportDecl)
+            self.report_once("N001", f"cannot find `{name}` in module `{R.import_text(decl)}`", name_span,
+                             label="not found in this module")
+            return None
+        self.check_visible(sym, isym, name_span)
+        return sym
+
+    def check_visible(self, sym: R.Symbol, isym: R.ImportSymbol, span: Span) -> None:
+        """N007 for a private item of another module (D-086)."""
+        if self.visible(sym):
+            return
+        decl = isym.decl
+        assert isinstance(decl, ast.ImportDecl)
+        path = "its module"
+        if sym.module is not None:
+            path = f"`{sym.module.path}`"
+        self.report_once("N007", f"`{sym.name}` is private to module `{R.import_text(decl)}`", span,
+                         label="private item",
+                         help=f"declare it `pub` in {path} to use it from other modules (decisions D-086)",
+                         secondary=[Label(sym.name_span, f"`{sym.name}` defined here")])
+
+    def check_assoc_visible(self, owner: T.Type, asym: R.Symbol, span: Span) -> None:
+        """N007 for a private associated fn or const of a type defined in
+        another module (D-086)."""
+        if self.visible(asym):
+            return
+        path = "its module"
+        if asym.module is not None:
+            path = f"`{asym.module.path}`"
+        self.report_once("N007", f"`{owner}.{asym.name}` is private to the module that defines `{owner}`", span,
+                         label="private item",
+                         help=f"declare it `pub` in {path} to use it from other modules (decisions D-086)",
+                         secondary=[Label(asym.name_span, f"`{asym.name}` defined here")])
+
+    def check_variant_visible(self, et: T.Type, name: str, span: Span) -> None:
+        """N007 for a ``.Variant`` shorthand of an enum that the current
+        module cannot name (a private enum of another module): its variants
+        are visible only where the enum is (D-086, D-089)."""
+        if not isinstance(et, T.EnumType) or et.builtin != "" or et.exported or not self.foreign(et):
+            return
+        path = "its module"
+        if isinstance(et.module, R.ModuleScope):
+            path = f"`{et.module.path}`"
+        secondary: list[Label] = []
+        if et.span is not None:
+            secondary.append(Label(et.span, f"`{et}` defined here"))
+        self.report_once("N007", f"variant `.{name}` of `{et}` cannot be used here: the enum is private to its "
+                         "module", span, label="variant of a private enum",
+                         help=f"declare `{et}` `pub` in {path} to use its variants from other modules "
+                              "(decisions D-089)",
+                         secondary=secondary)
+
+    def foreign(self, t: T.Type) -> bool:
+        """True if the struct or enum ``t`` is defined in another module than
+        the current one (built-in enums belong to every module)."""
+        if isinstance(t, (T.StructType, T.EnumType)):
+            return t.module is not None and t.module is not self.scope
+        return False
+
+    def field_visible(self, st: T.StructType, idx: int) -> bool:
+        """Struct fields are private to the defining module unless `pub` (D-086)."""
+        return st.fields[idx].is_pub or not self.foreign(st)
+
+    def report_private_field(self, st: T.StructType, idx: int, span: Span) -> None:
+        f = st.fields[idx]
+        path = "its module"
+        if isinstance(st.module, R.ModuleScope):
+            path = f"`{st.module.path}`"
+        secondary = []
+        if f.span is not None:
+            secondary.append(Label(f.span, f"`{f.name}` declared here"))
+        self.error("N008", f"field `{f.name}` of `{st}` is private", span, label="private field",
+                   help=f"only code in {path} can use it; declare it `pub {f.name}: ...` there to read it from "
+                        "other modules (decisions D-086)",
+                   secondary=secondary)
+
+    def symbol_type(self, sym: R.Symbol, span: Span, text: str) -> T.Type:
+        """The type a module-level symbol names (``util.Point``), or ERR
+        after N005 / N010."""
+        if isinstance(sym, R.ConstSymbol):
+            v = self.eval_const(sym, span)
+            if v.kind == "type" and v.type_value is not None:
+                return v.type_value
+            if v.kind == "error":
+                return ERR
+            self.error("N005", f"expected a type, found constant `{text}`", span, label="not a type")
+            return ERR
+        if isinstance(sym, R.ImportSymbol):
+            self.error("N010", f"expected a type, found module `{text}`", span, label="a module",
+                       help=f"name an item of the module: `{text}.Name` (decisions D-086)")
+            return ERR
+        self.error("N005", f"expected a type, found function `{text}`", span, label="not a type")
+        return ERR
+
     # -- type evaluator ----------------------------------------------------
 
     def type_path(self, e: ast.Expr, owner: T.Type | None,
@@ -1197,14 +1451,24 @@ class Checker:
                 if v.kind == "error":
                     return ERR
                 return None
-            if isinstance(sym, R.ImportSymbol):
-                return ERR  # T015 reported at the import
             if sym is not None:
-                return None
+                return None  # also an import: a module is not a type
             if name in T.PRIMITIVES:
                 return T.PRIMITIVES[name]
             return None
         if isinstance(e, ast.Field):
+            isym = self.import_of(e.base, scope)
+            if isym is not None:
+                msym = self.module_member(isym, e.name, e.name_span)
+                if msym is None:
+                    return ERR
+                if isinstance(msym, R.ConstSymbol):
+                    v = self.eval_const(msym, e.name_span)
+                    if v.kind == "type":
+                        return v.type_value
+                    if v.kind == "error":
+                        return ERR
+                return None
             base = self.type_path(e.base, owner, scope)
             if base is None:
                 return None
@@ -1216,6 +1480,7 @@ class Checker:
                 if isinstance(asym, R.ConstSymbol):
                     v = self.eval_const(asym, e.name_span)
                     if v.kind == "type":
+                        self.check_assoc_visible(base, asym, e.name_span)
                         return v.type_value
                     if v.kind == "error":
                         return ERR
@@ -1256,6 +1521,12 @@ class Checker:
         if isinstance(e, ast.Name):
             return self.lookup_type_name(e.ident, e.span, owner, scope)
         if isinstance(e, ast.Field):
+            isym = self.import_of(e.base, scope)
+            if isym is not None:
+                msym = self.module_member(isym, e.name, e.name_span)
+                if msym is None:
+                    return ERR
+                return self.symbol_type(msym, e.span, source_text(e.span))
             base = self.type_path(e.base, owner, scope)
             if base is None:
                 root = unparen(e.base)
@@ -1285,6 +1556,7 @@ class Checker:
             if isinstance(asym, R.ConstSymbol):
                 v = self.eval_const(asym, e.name_span)
                 if v.kind == "type" and v.type_value is not None:
+                    self.check_assoc_visible(base, asym, e.name_span)
                     return v.type_value
                 if v.kind == "error":
                     return ERR
@@ -1433,7 +1705,7 @@ class Checker:
             self.error("N005", f"expected a type, found function `{name}`", span, label="not a type")
             return ERR
         if isinstance(sym, R.ImportSymbol):
-            return ERR
+            return self.symbol_type(sym, span, name)
         if name in T.PRIMITIVES:
             t = T.PRIMITIVES[name]
             if t.is_comptime_only():
@@ -1451,12 +1723,17 @@ class Checker:
     # -- signatures --------------------------------------------------------
 
     def declare_fn(self, sym: R.FnSymbol) -> None:
+        prev = self.enter(sym.module)
+        self.declare_fn_in_module(sym)
+        self.leave(prev)
+
+    def declare_fn_in_module(self, sym: R.FnSymbol) -> None:
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         owner = sym.owner
         if owner is not None:
             self.check_attrs(d.attrs)
-        symbol = "charmi." + sym.qual_name  # `main` is renamed by check_main
+        symbol = R.link_name(sym)  # `main` is renamed by check_main
         hfn = hir.HFunction(name=sym.qual_name, symbol=symbol, params=[], ret=T.VOID, body=None,
                             span=d.span, is_unsafe=d.is_unsafe, is_pub=d.is_pub, is_export=False,
                             owner=owner)
@@ -1516,6 +1793,11 @@ class Checker:
                        notes=problems, help="use `pub fn main() i32` or `pub fn main() void` (decisions D-016)")
 
     def declare_extern(self, sym: R.ExternFnSymbol) -> None:
+        prev = self.enter(sym.module)
+        self.declare_extern_in_module(sym)
+        self.leave(prev)
+
+    def declare_extern_in_module(self, sym: R.ExternFnSymbol) -> None:
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         if d not in self.top_items:
@@ -1533,6 +1815,50 @@ class Checker:
             self.check_ffi_type(ret, d.ret.span, True)
         sym.hext = hir.HExtern(name=d.name, params=params, ret=ret, variadic=d.is_variadic,
                                span=d.span, abi="c")
+
+    def check_extern_names(self) -> None:
+        """The C names of the program's externs (decisions D-089): externs
+        of different modules naming the same C function must declare the
+        same signature (T026; codegen declares it once), and none may be
+        `main` while the program defines its entry point `main` (N002, as
+        within one module).  Two externs of one module with the same name
+        are N002 in resolve."""
+        first: dict[str, R.ExternFnSymbol] = {}
+        for esym in self.extern_order:
+            ext = esym.hext
+            if ext is None:
+                continue
+            if esym.name == "main" and self.main is not None:
+                main_label: list[Label] = []
+                entry_main = self.entry.lookup("main")
+                if entry_main is not None:
+                    main_label.append(Label(entry_main.name_span, "the program's `main` is defined here"))
+                self.error("N002", "`main` is defined more than once: this extern fn names the C symbol `main`, "
+                           "which is the program's entry point", esym.name_span,
+                           label="declares the C function `main`", secondary=main_label,
+                           help="an extern cannot name the program's own `main`; call a Charmi function "
+                                "instead (decisions D-089)")
+                continue
+            prev = first.get(esym.name)
+            if prev is None:
+                first[esym.name] = esym
+                continue
+            pext = prev.hext
+            assert pext is not None
+            if extern_signature_error(pext) or extern_signature_error(ext):
+                continue
+            if same_extern_signature(pext, ext):
+                continue
+            where = "another module"
+            if prev.module is not None:
+                where = f"`{prev.module.path}`"
+            self.error("T026", f"conflicting declarations of extern fn `{esym.name}`: "
+                       f"`{extern_signature_text(ext)}` here, `{extern_signature_text(pext)}` in {where}",
+                       esym.name_span, label="declared differently here",
+                       secondary=[Label(prev.name_span, f"`{esym.name}` first declared here")],
+                       help="the program links one C function per name, so every declaration of it must "
+                            "have the same parameter and result types; declare it once in a `pub extern "
+                            "\"c\" { ... }` block and import that module (decisions D-089)")
 
     def check_ffi_type(self, ty: T.Type, span: Span, is_ret: bool) -> None:
         if is_err(ty) or is_int(ty) or isinstance(ty, (T.BoolType, T.RawPtrType, T.FloatType)):
@@ -1555,8 +1881,10 @@ class Checker:
         hfn = sym.hfn
         if hfn is None or d.body is None:
             return
+        prev = self.enter(sym.module)
         bc = BodyChecker(self, sym, hfn, sym.owner, False)
         hfn.body = bc.check_fn_body(d.body)
+        self.leave(prev)
 
 
 # ---------------------------------------------------------------------------
@@ -1606,6 +1934,11 @@ class BodyChecker:
         # Bindings of the pattern being checked (decisions D-068).
         self.pat_reuse: dict[str, hir.HLocal] | None = None
         self.pat_bound: dict[str, hir.HLocal] = {}
+        # In a `&mut` binding mode (D-069): the innermost linear struct of
+        # another module whose fields the pattern is inside, if any.  Its
+        # fields are read-only here (D-086), so a binding below it, which
+        # would be a `&mut` borrow of (part of) such a field, is T006 (D-089).
+        self.pat_readonly: T.Type | None = None
         self.next_id = 0
         if hfn is not None:
             self.next_id = len(hfn.locals)
@@ -1637,16 +1970,21 @@ class BodyChecker:
         return self.c.type_path(e, self.owner, self.scope)
 
     def owns(self, st: T.Type) -> bool:
-        """True if the current fn is an associated fn of ``st`` (a struct or
-        enum, or a type nested in its body): the "defining module" of D-011 /
-        D-026 / D-070."""
-        o = self.owner
-        while o is not None:
-            if o is st:
-                return True
-            assert isinstance(o, (T.StructType, T.EnumType))
-            o = self.c.struct_parent.get(o.uid)
-        return False
+        """True if code here may take the linear struct or enum ``st`` apart
+        (destructure it, move a linear field out, match it by value): the
+        current module defines it, or it is ``pub destructure`` (spec 4.1
+        rule 4, 7.3; decisions D-087, superseding D-011)."""
+        if isinstance(st, (T.StructType, T.EnumType)) and st.pub_destructure:
+            return True
+        return not self.c.foreign(st)
+
+    def defining_module_help(self, st: T.Type, what: str) -> str:
+        """``what``: the operation, e.g. "destructure `Ticket`"."""
+        path = "its defining module"
+        if isinstance(st, (T.StructType, T.EnumType)) and isinstance(st.module, R.ModuleScope):
+            path = f"`{st.module.path}`"
+        return (f"only code in {path} may {what}; call one of its consuming methods, or declare the type "
+                "`pub destructure` there to allow it in every module (decisions D-087)")
 
     # -- entry points --------------------------------------------------------
 
@@ -1884,8 +2222,8 @@ class BodyChecker:
             if (isinstance(cur, hir.HField) and isinstance(base_ty, T.StructType) and T.is_linear(base_ty)
                     and not self.owns(base_ty)):
                 self.error("L007", f"cannot move field `{cur.name}` out of linear type `{base_ty}` outside "
-                           f"its associated functions", h.span, label="field moved out here",
-                           help=f"only `{base_ty}`'s own associated fns may take it apart (decisions D-011)")
+                           f"its defining module", h.span, label="field moved out here",
+                           help=self.defining_module_help(base_ty, f"move fields out of `{base_ty}`"))
                 return False
             if (isinstance(cur, hir.HIndex) and isinstance(base_ty, T.ArrayType)
                     and base_ty.length > T.MAX_TRACKED_ARRAY_LEN):
@@ -2077,20 +2415,28 @@ class BodyChecker:
             self.error("N006", "expected a value, found type `Self`", e.span, label="this is a type")
             return self.err_expr(e.span)
         sym = self.c.scope.lookup(name)
-        if isinstance(sym, R.ConstSymbol):
-            v = self.c.eval_const(sym, e.span)
-            return self.const_to_expr(v, e.span, name)
-        if isinstance(sym, R.FnSymbol) or isinstance(sym, R.ExternFnSymbol):
-            self.error("T015", f"function `{name}` cannot be used as a value yet", e.span,
-                       label="function pointers arrive in phase 2", help=f"call it: `{name}(...)`")
-            return self.err_expr(e.span)
-        if isinstance(sym, R.ImportSymbol):
-            return self.err_expr(e.span)
+        if sym is not None:
+            return self.symbol_value(sym, e.span, name)
         if name in T.PRIMITIVES:
             self.error("N006", f"expected a value, found type `{name}`", e.span, label="this is a type")
             return self.err_expr(e.span)
         self.error("N001", f"cannot find value `{name}` in this scope", e.span, label="not found")
         return self.err_expr(e.span)
+
+    def symbol_value(self, sym: R.Symbol, span: Span, text: str) -> hir.HExpr:
+        """A module-level symbol used as a value (``MAX``, ``util.MAX``)."""
+        if isinstance(sym, R.ConstSymbol):
+            v = self.c.eval_const(sym, span)
+            return self.const_to_expr(v, span, text)
+        if isinstance(sym, R.FnSymbol) or isinstance(sym, R.ExternFnSymbol):
+            self.error("T015", f"function `{text}` cannot be used as a value yet", span,
+                       label="function pointers arrive in phase 2", help=f"call it: `{text}(...)`")
+            return self.err_expr(span)
+        if isinstance(sym, R.ImportSymbol):
+            self.error("N010", f"expected a value, found module `{text}`", span, label="a module",
+                       help=f"name an item of the module: `{text}.name` (decisions D-086)")
+            return self.err_expr(span)
+        return self.err_expr(span)
 
     def auto_deref(self, h: hir.HExpr) -> hir.HExpr:
         while isinstance(h.ty, T.RefType):
@@ -2101,6 +2447,12 @@ class BodyChecker:
         tp = self.type_path(e.base)
         if tp is not None:
             return self.check_assoc_value(tp, e)
+        isym = self.c.import_of(e.base, self.scope)
+        if isym is not None:
+            msym = self.c.module_member(isym, e.name, e.name_span)
+            if msym is None:
+                return self.err_expr(e.span)
+            return self.symbol_value(msym, e.span, source_text(e.span))
         base = self.check_expr(e.base, None)
         if is_err(base.ty):
             return self.err_expr(e.span)
@@ -2121,6 +2473,9 @@ class BodyChecker:
                     hint = f"`{e.name}` is an associated function; call it with `(...)`"
                 self.error("N003", f"no field `{e.name}` on type `{st}`", e.name_span,
                            label="unknown field", help=line_start_help(e, hint))
+                return self.err_expr(e.span)
+            if not self.c.field_visible(st, idx):
+                self.c.report_private_field(st, idx, e.name_span)
                 return self.err_expr(e.span)
             fty = st.fields[idx].ty
             return hir.HField(fty, e.span, cur, idx, e.name)
@@ -2205,6 +2560,7 @@ class BodyChecker:
             self.error("N004", f"no associated item named `{e.name}` in `{tp}`", e.name_span,
                        label="not found")
             return self.err_expr(e.span)
+        self.c.check_assoc_visible(tp, asym, e.name_span)
         if isinstance(asym, R.ConstSymbol):
             v = self.c.eval_const(asym, e.name_span)
             return self.const_to_expr(v, e.span, tp.name + "." + e.name)
@@ -2233,8 +2589,24 @@ class BodyChecker:
             tp = self.type_path(callee.base)
             if tp is not None:
                 return self.check_assoc_call(e, callee, tp)
+            isym = self.c.import_of(callee.base, self.scope)
+            if isym is not None:
+                return self.check_module_call(e, callee, isym)
             return self.check_method_call(e, callee)
         h = self.check_expr(callee, None)
+        return self.not_callable(e, h)
+
+    def check_module_call(self, e: ast.Call, callee: ast.Field, isym: R.ImportSymbol) -> hir.HExpr:
+        """``util.f(...)``: a function of another module (decisions D-086)."""
+        msym = self.c.module_member(isym, callee.name, callee.name_span)
+        if msym is None:
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if isinstance(msym, R.FnSymbol):
+            return self.finish_fn_call(e, msym, [])
+        if isinstance(msym, R.ExternFnSymbol):
+            return self.finish_extern_call(e, msym)
+        h = self.symbol_value(msym, callee.span, source_text(callee.span))
         return self.not_callable(e, h)
 
     def not_callable(self, e: ast.Call, h: hir.HExpr) -> hir.HExpr:
@@ -2334,6 +2706,7 @@ class BodyChecker:
                        callee.name_span, label="not found")
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        self.c.check_assoc_visible(tp, asym, callee.name_span)
         if not isinstance(asym, R.FnSymbol):
             self.error("T003", f"`{tp}.{callee.name}` is a constant, not a function", callee.span,
                        label="not a function")
@@ -2397,6 +2770,7 @@ class BodyChecker:
                            label="method not found", help=help)
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        self.c.check_assoc_visible(st, asym, callee.name_span)
         if asym.self_kind is None:
             self.error("T017", self.not_a_method_message(asym), callee.name_span, label="not a method",
                        help=f"call it as `{st}.{callee.name}(...)`; methods take `self: Self`, "
@@ -2520,6 +2894,8 @@ class BodyChecker:
             return f"`{h.local.name}` is not declared with `var`"
         if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
             return f"`{path_str(h)}` is part of a slice, whose fields are read-only"
+        if isinstance(h, hir.HField) and self.foreign_linear_struct(h.base.ty):
+            return f"`{path_str(h)}` is a field of the linear type `{h.base.ty}`, read-only outside its module"
         if isinstance(h, hir.HField) or isinstance(h, hir.HIndex):
             if hir.is_place(h.base):
                 return self.place_mutability(h.base)
@@ -2540,6 +2916,11 @@ class BodyChecker:
                 return f"`{path_str(h)}` is behind a `*` (const) pointer"
             return None
         return None
+
+    def foreign_linear_struct(self, t: T.Type) -> bool:
+        """A linear struct of another module: its (`pub`) fields can be read
+        and borrowed there, never assigned or mutably borrowed (D-086)."""
+        return isinstance(t, T.StructType) and T.is_linear(t) and self.c.foreign(t)
 
     def shared_deref_of(self, h: hir.HExpr) -> hir.HDeref | None:
         """The dereference of a `&T` or `*T` that the place ``h`` is reached
@@ -2595,6 +2976,9 @@ class BodyChecker:
             return f"declare `{name}` with `var` (decisions D-014)"
         if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
             return "a slice's `ptr` and `len` cannot be changed; make a new slice instead (decisions D-058)"
+        if isinstance(h, hir.HField) and self.foreign_linear_struct(h.base.ty):
+            return (f"only the module that defines `{h.base.ty}` can change its fields; call one of its "
+                    "`&mut self` methods instead (decisions D-086)")
         if isinstance(h, hir.HField) or isinstance(h, hir.HIndex):
             if hir.is_place(h.base):
                 return self.mutability_help(h.base)
@@ -2797,6 +3181,7 @@ class BodyChecker:
             return self.err_expr(span)
         k = T.variant_index_of(target, name)
         assert k is not None
+        self.c.check_variant_visible(target, name, name_span)
         return self.make_variant(target, k, args, span, name_span)
 
     def check_try_from(self, e: ast.Call, tp: T.IntType) -> hir.HExpr:
@@ -4025,6 +4410,32 @@ class BodyChecker:
             for fi in e.fields:
                 self.expr_infer(fi.value)
             return self.err_expr(e.span)
+        private: list[str] = []
+        for i in range(len(st.fields)):
+            if not self.c.field_visible(st, i):
+                private.append("`" + st.fields[i].name + "`")
+        if len(st.fields) == 0 and self.c.foreign(st):
+            # A struct without fields counts as having a private one, so a
+            # capability token `linear struct {}` cannot be minted by other
+            # modules (D-089).
+            self.error("N008", f"cannot construct `{st}` outside its module: it has no fields, so only its own "
+                       "module can build it", e.ty.span, label="has no pub fields",
+                       help=f"call a constructor function of `{st}` (decisions D-089)")
+            for fi in e.fields:
+                self.expr_infer(fi.value)
+            return self.err_expr(e.span)
+        if len(private) > 0:
+            # Construction needs every field (D-086): a struct with private
+            # fields is built by its own module's functions only.
+            plural = "s" if len(private) > 1 else ""
+            verb = "are" if len(private) > 1 else "is"
+            self.error("N008", f"cannot construct `{st}` outside its module: field{plural} "
+                       f"{', '.join(private)} {verb} private", e.ty.span, label="has private fields",
+                       help=f"call a constructor function of `{st}`, or declare every field `pub` "
+                            "(decisions D-086)")
+            for fi in e.fields:
+                self.expr_infer(fi.value)
+            return self.err_expr(e.span)
         n = len(st.fields)
         values: list[hir.HExpr | None] = []
         for _ in range(n):
@@ -4928,6 +5339,14 @@ class BodyChecker:
             # follow from it (its catch-all would make later arms T023).
             local = self.pattern_local(name, ERR, p.span)
             return hir.HPatBind(p.span, ERR, local)
+        if mode == "mut" and self.pat_readonly is not None:
+            owner = self.pat_readonly
+            self.error("T006", f"cannot bind `{name}` as `&mut`: it is part of a field of the linear type "
+                       f"`{owner}`, read-only outside its module", p.span,
+                       label="would borrow the field mutably",
+                       help=f"match through a shared reference (`match &x`) to read it; only the module that "
+                            f"defines `{owner}` can change its fields, so call one of its `&mut self` methods "
+                            "instead (decisions D-086)")
         local = self.pattern_local(name, self.binding_type(ty, mode), p.span)
         return hir.HPatBind(p.span, ty, local)
 
@@ -5024,6 +5443,10 @@ class BodyChecker:
             return hir.HPatWild(p.span, ERR)
         if isinstance(path, ast.Field):
             et = self.type_path(path.base)
+            if et is None:
+                isym = self.c.import_of(path.base, self.scope)
+                if isym is not None:
+                    return self.check_module_const_pat(p, path, isym, ty)
             if et is None or is_err(et):
                 if et is None:
                     self.eval_type(path.base)  # reports N001 / N005
@@ -5037,6 +5460,24 @@ class BodyChecker:
         self.error("T016", "expected an enum variant", p.path.span, label="not a variant")
         self.bind_error_names(p)
         return hir.HPatWild(p.span, ERR)
+
+    def check_module_const_pat(self, p: ast.EnumPat, path: ast.Field, isym: R.ImportSymbol,
+                               ty: T.Type) -> hir.HPattern:
+        """``util.MAX`` as a pattern: a constant of another module, like a
+        bare constant name (D-040, D-068)."""
+        msym = self.c.module_member(isym, path.name, path.name_span)
+        text = source_text(path.span)
+        if msym is None:
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
+        if not isinstance(msym, R.ConstSymbol) or p.sub is not None:
+            self.error("T016", f"`{text}` is not an enum variant or a constant", path.span, label="not a pattern",
+                       help="write `Type.Variant(...)`, `.Variant(...)` or an integer / bool constant "
+                            "(decisions D-068)")
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
+        v = self.c.eval_const(msym, path.name_span)
+        return self.const_pattern(v, text, p.span, ty)
 
     def check_variant_pat(self, span: Span, et: T.EnumType | None, how: str, name: str,
                           sub: ast.Pattern | None, ty: T.Type, mode: str, name_span: Span) -> hir.HPattern:
@@ -5068,6 +5509,8 @@ class BodyChecker:
                     self.bind_error_names(sub)
                 return hir.HPatWild(span, ERR)
             k = T.variant_index_of(ty, name)
+            if k is not None:
+                self.c.check_variant_visible(ty, name, name_span)
         else:
             assert et is not None
             if et != ty:
@@ -5091,10 +5534,10 @@ class BodyChecker:
             return hir.HPatWild(span, ERR)
         if (mode == "value" and isinstance(ty, T.EnumType) and ty.builtin == "" and T.is_linear(ty)
                 and not self.owns(ty)):
-            self.error("L007", f"cannot destructure linear enum `{ty}` outside its associated functions", span,
+            self.error("L007", f"cannot destructure linear enum `{ty}` outside its defining module", span,
                        label="destructured here",
-                       help=f"only `{ty}`'s own associated fns may match it by value; match on a reference "
-                            "(`match &x`) to inspect it (decisions D-070)")
+                       help=self.defining_module_help(ty, f"match `{ty}` by value")
+                       + "; match on a reference (`match &x`) to inspect it (D-070)")
         sub_h: hir.HPattern | None = None
         if payload is not None:
             if sub is None:
@@ -5144,25 +5587,31 @@ class BodyChecker:
             self.bind_error_names(p)
             return hir.HPatWild(p.span, ERR)
         if mode == "value" and T.is_linear(st) and not self.owns(st):
-            self.error("L007", f"cannot destructure linear type `{st}` outside its associated functions",
+            self.error("L007", f"cannot destructure linear type `{st}` outside its defining module",
                        p.span, label="destructured here",
-                       help=f"only `{st}`'s own associated fns may destructure it (decisions D-011)")
+                       help=self.defining_module_help(st, f"destructure `{st}`"))
         n = len(st.fields)
         fields: list[hir.HPattern | None] = []
         for _ in range(n):
             fields.append(None)
+        saved_readonly = self.pat_readonly
+        if mode == "mut" and self.foreign_linear_struct(st):
+            self.pat_readonly = st  # its fields are read-only here (D-086)
         for fp in p.fields:
             idx = st.field_index(fp.name)
             if idx is None:
                 self.error("N003", f"no field `{fp.name}` on type `{st}`", fp.name_span, label="unknown field")
                 self.bind_error_names(fp.pattern)
                 continue
+            if not self.c.field_visible(st, idx):
+                self.c.report_private_field(st, idx, fp.name_span)
             if fields[idx] is not None:
                 self.error("T016", f"field `{fp.name}` appears more than once in the pattern", fp.name_span,
                            label="duplicate field")
                 self.bind_error_names(fp.pattern)
                 continue
             fields[idx] = self.check_pat(fp.pattern, st.fields[idx].ty, mode)
+        self.pat_readonly = saved_readonly
         out: list[hir.HPattern] = []
         for i in range(n):
             fpat = fields[i]
@@ -5518,5 +5967,8 @@ class BodyChecker:
 
 
 def check(module: ast.Module, scope: R.ModuleScope, diags: Diagnostics) -> hir.HProgram:
+    """Check the program whose entry module is ``module`` (``scope`` from
+    ``resolve.resolve``): every module of ``scope.graph``, or ``module``
+    alone if the scope has no graph."""
     c = Checker(module, scope, diags)
     return c.run()

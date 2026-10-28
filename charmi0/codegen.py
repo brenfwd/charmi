@@ -67,6 +67,18 @@ class CodegenInternalError(Exception):
     """The CIR handed to codegen breaks a codegen precondition (a compiler bug)."""
 
 
+def same_extern_signature(a: cir.ExternFn, b: cir.ExternFn) -> bool:
+    """Identical parameter types, result type and variadic-ness."""
+    if len(a.params) != len(b.params) or a.variadic != b.variadic or a.ret != b.ret:
+        return False
+    i = 0
+    while i < len(a.params):
+        if a.params[i] != b.params[i]:
+            return False
+        i += 1
+    return True
+
+
 class Options:
     """``opt_level``: 0, 2 or "s" (1 and 3 are accepted too).
     ``target_triple``: None for the host.  ``emit_llvm_path``: where
@@ -265,6 +277,8 @@ class ModuleGen:
         self.functions: dict[cir.Function, ir.Function] = {}
         self.externs: dict[cir.ExternFn, ir.Function] = {}
         self.externs_by_name: dict[str, ir.Function] = {}
+        # C name -> the first declaration with that name (D-030, D-089).
+        self.extern_decls_by_name: dict[str, cir.ExternFn] = {}
         self.strings: dict[bytes, ir.GlobalVariable] = {}
         self.ptr_type = ir.PointerType()
         # A typed pointer to a pointer slot (see FunctionGen.typed_ptr).
@@ -398,8 +412,12 @@ class ModuleGen:
         fnty = ir.FunctionType(self.ret_type(ext.ret, False), params, var_arg=ext.variadic)
         same = self.externs_by_name.get(ext.name)
         if same is not None:
-            if same.function_type != fnty:
-                raise CodegenError(f"conflicting declarations of extern function `{ext.name}`")
+            # Sema accepts several declarations of one C function only with
+            # identical signatures (T026, D-089), so they share one LLVM
+            # declaration, ABI attributes included.
+            first = self.extern_decls_by_name[ext.name]
+            if not same_extern_signature(first, ext):
+                raise CodegenInternalError(f"conflicting declarations of extern function `{ext.name}`")
             self.externs[ext] = same
             return same
         llfn = ir.Function(self.module, fnty, name=ext.name)
@@ -409,6 +427,7 @@ class ModuleGen:
         self.add_c_abi_attrs(llfn, ext.params, ext.ret)
         self.externs[ext] = llfn
         self.externs_by_name[ext.name] = llfn
+        self.extern_decls_by_name[ext.name] = ext
         return llfn
 
     def add_c_abi_attrs(self, llfn: ir.Function, params: list[T.Type], ret: T.Type) -> None:

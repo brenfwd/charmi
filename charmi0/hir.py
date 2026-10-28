@@ -84,8 +84,8 @@ class HExtern:
 class HFunction:
     """A monomorphized function instance with a typed body."""
 
-    name: str  # display name, e.g. "Ticket.redeem"
-    symbol: str  # link name, e.g. "main" or "charmi.Ticket.redeem"
+    name: str  # display name, e.g. "Ticket.redeem", "util.Point.new" (another module, D-085)
+    symbol: str  # link name, e.g. "main", "charmi.Ticket.redeem", "charmi.util:util.Point.new"
     params: list[HLocal]
     ret: Type
     body: "HBlock | None"  # filled in after signatures are known
@@ -102,6 +102,9 @@ class HFunction:
 
 @dataclass
 class HProgram:
+    """One program: the functions, externs and types of every module
+    (phase 2d, decisions D-085); ``main`` is the entry module's."""
+
     functions: list[HFunction]
     externs: list[HExtern]
     structs: list[StructType]

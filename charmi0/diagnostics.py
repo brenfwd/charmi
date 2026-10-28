@@ -139,6 +139,10 @@ ERROR_CODES: dict[str, str] = {
     "N004": "unknown method or associated item",
     "N005": "expected a type",
     "N006": "expected a value, found a type",
+    "N007": "item is private to its module",
+    "N008": "field is private to its module",
+    "N009": "cannot find module",
+    "N010": "a module is not a value or a type",
     # Types
     "T001": "type mismatch",
     "T002": "wrong number of arguments",
@@ -165,6 +169,7 @@ ERROR_CODES: dict[str, str] = {
     "T023": "unreachable `match` arm",
     "T024": "control flow cannot leave a `defer` block",
     "T025": "a jump inside a `defer` block cannot run a nested `defer`",
+    "T026": "conflicting declarations of an extern function",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

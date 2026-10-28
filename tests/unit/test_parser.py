@@ -144,6 +144,34 @@ class Items(unittest.TestCase):
         self.assertEqual((i.path, i.alias, i.is_pub), (["std", "meta"], "m", True))
         self.assertEqual(i.span.end, len("pub import std.meta as m"))
 
+    def test_pub_destructure(self):
+        # Decisions D-087: a prefix of struct / enum type expressions, after
+        # any attributes and before `linear`; `destructure` is contextual.
+        def ty(text: str) -> ast.Expr:
+            it = parse_ok(self, text).items[0]
+            assert isinstance(it, ast.ConstDecl)
+            return it.value
+
+        t = ty("const P = pub destructure linear struct { pub a: u32 }")
+        assert isinstance(t, ast.StructType)
+        self.assertEqual((t.pub_destructure, t.is_linear, t.fields[0].is_pub), (True, True, True))
+        t = ty("const P = @repr(c) pub destructure struct { a: u32 }")
+        assert isinstance(t, ast.StructType)
+        self.assertEqual((t.pub_destructure, t.is_linear, [a.name for a in t.attrs]), (True, False, ["repr"]))
+        t = ty("const E = pub destructure linear enum(u8) { A(u32), B }")
+        assert isinstance(t, ast.EnumType)
+        self.assertEqual((t.pub_destructure, t.is_linear), (True, True))
+        t = ty("const P = linear struct { a: u32 }")
+        assert isinstance(t, ast.StructType)
+        self.assertFalse(t.pub_destructure)
+        self.assertEqual(item(self, "const D = pub destructure struct { x: i32 }"),
+                         "(const D _ (struct pub-destructure (field x i32)))")
+        self.assertEqual(item(self, "const destructure = 5"), "(const destructure _ 5)")
+        for bad in ("const U = pub destructure union { a: u32 }\n", "const N = pub destructure 5\n",
+                    "const L = linear pub destructure struct { a: u32 }\n"):
+            _, diags = parse_text(bad)
+            self.assertEqual(codes(diags), [("S001", 1)], bad)
+
     def test_extern_block(self):
         mod = parse_ok(
             self,

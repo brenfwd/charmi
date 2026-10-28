@@ -147,6 +147,12 @@ def is_type_decl_start(tok: Token) -> bool:
     return tok_is(tok, "struct") or tok_is(tok, "enum") or tok_is(tok, "union") or tok_is(tok, "linear")
 
 
+def is_pub_destructure(tok: Token, nxt: Token) -> bool:
+    """``pub destructure`` before a type expression (decisions D-087);
+    ``destructure`` is a contextual keyword, an identifier elsewhere."""
+    return tok_is(tok, "pub") and nxt.kind == "ident" and nxt.text == "destructure"
+
+
 def is_struct_lit_type(e: ast.Expr) -> bool:
     """Expressions that may be followed by ``{ ... }`` as a struct literal (D-039)."""
     if isinstance(e, ast.Name):
@@ -1160,6 +1166,8 @@ class Parser:
                 self.fail_expected("`(` (function type) or `|` (closure) after `fn`")
             if w == "struct" or w == "enum" or w == "union" or w == "linear":
                 return self.parse_type_decl_expr(start, [])
+            if is_pub_destructure(t, self.peek(1)):
+                return self.parse_type_decl_expr(start, [])
             if w == "quote":
                 return self.parse_quote()
             if w == "extern":
@@ -1245,6 +1253,8 @@ class Parser:
                             j += 1
                             break
                     j += 1
+        if j + 1 < len(self.tokens) and is_pub_destructure(self.tokens[j], self.tokens[j + 1]):
+            return True
         return is_type_decl_start(self.tokens[j])
 
     def parse_builtin_expr(self) -> ast.Expr:
@@ -1427,6 +1437,14 @@ class Parser:
     # Type declarations: struct / enum / union
 
     def parse_type_decl_expr(self, start: int, attrs: list[ast.Attribute]) -> ast.Expr:
+        """``[attrs] [pub destructure] [linear] struct|enum|union { ... }``."""
+        pub_destructure = False
+        if is_pub_destructure(self.cur(), self.peek(1)):
+            self.advance()
+            self.advance()
+            pub_destructure = True
+            if not (self.at("linear") or self.at("struct") or self.at("enum")):
+                self.fail_expected("`struct` or `enum` after `pub destructure`")
         is_linear = False
         if self.accept("linear"):
             is_linear = True
@@ -1436,7 +1454,8 @@ class Parser:
             decls: list[ast.Item] = []
             self.parse_members("struct", fields, variants, decls)
             return ast.StructType(
-                span=self.span_from(start), fields=fields, decls=decls, is_linear=is_linear, attrs=attrs
+                span=self.span_from(start), fields=fields, decls=decls, is_linear=is_linear, attrs=attrs,
+                pub_destructure=pub_destructure,
             )
         if self.accept("enum"):
             tag_ty: ast.Expr | None = None
@@ -1453,7 +1472,7 @@ class Parser:
             self.parse_members("enum", fields2, variants2, decls2)
             return ast.EnumType(
                 span=self.span_from(start), tag_ty=tag_ty, variants=variants2, decls=decls2,
-                is_linear=is_linear, attrs=attrs,
+                is_linear=is_linear, attrs=attrs, pub_destructure=pub_destructure,
             )
         if self.at("union"):
             if is_linear:
@@ -1851,7 +1870,9 @@ def to_tree(node: object, spans: bool) -> object:
         t.append(to_tree(node.value, spans))
         return t
     if isinstance(node, ast.ImportDecl):
-        if node.relative:
+        if node.relative and len(node.path) > 0 and node.path[0] == "..":
+            p = "/".join(node.path)
+        elif node.relative:
             p = "./" + "/".join(node.path)
         else:
             p = ".".join(node.path)
@@ -2064,6 +2085,8 @@ def to_tree(node: object, spans: bool) -> object:
         if node.is_linear:
             name = "linear-struct"
         t = [head(name, node, spans)]
+        if node.pub_destructure:
+            t.append("pub-destructure")
         t.extend(attrs_tree(node.attrs, spans))
         for fd in node.fields:
             t.append(to_tree(fd, spans))
@@ -2081,6 +2104,8 @@ def to_tree(node: object, spans: bool) -> object:
         if node.is_linear:
             name = "linear-enum"
         t = [head(name, node, spans)]
+        if node.pub_destructure:
+            t.append("pub-destructure")
         t.extend(attrs_tree(node.attrs, spans))
         if node.tag_ty is not None:
             t.append(["tag", to_tree(node.tag_ty, spans)])

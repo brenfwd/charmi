@@ -1629,8 +1629,11 @@ class CastTests(SemaTestCase):
 
 
 class LinearPlaceTests(SemaTestCase):
-    def test_l007(self):
-        self.expect(PRELUDE + """
+    def test_l007_whole_module_is_the_defining_module(self):
+        # Decisions D-087 (superseding D-011): any fn of the defining module
+        # may take its linear types apart, not only their associated fns.
+        # L007 across modules: tests/unit/test_modules.py.
+        self.ok(PRELUDE + """
             const Pair = linear struct {
                 t: Ticket,
                 n: u32,
@@ -1641,9 +1644,9 @@ class LinearPlaceTests(SemaTestCase):
                 fn first(self: Self) Ticket { self.t }
             }
             fn outside(t: Ticket, p: Pair) u32 {
-                let Ticket { id } = t              // <- L007
+                let Ticket { id } = t
                 let n = p.n
-                let t2 = p.t                       // <- L007
+                let t2 = p.t
                 id +% n
             }
             """)
@@ -1687,7 +1690,7 @@ class LinearPlaceTests(SemaTestCase):
 class UnsupportedTests(SemaTestCase):
     def test_later_phase_constructs_t015(self):
         self.expect("""
-            import std.io                                // <- T015
+            import std.io                                // <- N009
             const E = enum { A, B }
             fn f(x: i32) void {
                 let a = match x { _ => 1 }

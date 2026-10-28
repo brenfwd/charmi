@@ -8,10 +8,24 @@ Test kinds:
   ``// expect-exit: N`` (default 0).
 * ``tests/reject/**/*.charmi``: must fail to compile with exactly the listed
   errors, ``// expect-error: CODE at line N`` (one line per error).  The set of
-  distinct (code, line) pairs reported by ``charmi0 check --error-format=short``
-  must equal the expected set (decisions D-022).  Offending lines carry a
-  trailing ``// <- CODE`` marker; markers and ``expect-error`` lines must agree
-  or the test is reported as a TEST BUG (decisions D-032).
+  distinct (file, code, line) triples reported by ``charmi0 check
+  --error-format=short`` must equal the expected set (decisions D-022).
+  Offending lines carry a trailing ``// <- CODE`` marker; markers and
+  ``expect-error`` lines must agree or the test is reported as a TEST BUG
+  (decisions D-032).
+* Multi-file tests (decisions D-088): a directory below ``tests/run`` or
+  ``tests/reject`` that contains ``main.charmi`` is *one* test whose entry
+  module is ``main.charmi``; every other ``.charmi`` file in that directory
+  tree is a module of it, never a test of its own.  The ``expect-*``
+  directives go in ``main.charmi``; ``// expect-error: CODE at line N in
+  FILE`` expects an error in another file of the test (``FILE`` relative to
+  the test directory), whose offending line carries the ``// <- CODE``
+  marker.  If the directory has a ``std`` subdirectory the compiler gets
+  ``--stdlib <dir>/std``.
+* Outside multi-file tests, a ``.charmi`` file is a test only if it has an
+  ``// expect-*`` directive (or declares ``pub fn main(``, which without a
+  directive is a TEST BUG); other files are helper modules that tests
+  import (``tests/run/shared/helper.charmi``), never tests of their own.
 * ``tests/unit/test_*.py``: unittest modules, run with ``--unit``.
 
 Usage::
@@ -53,12 +67,16 @@ TEST_BUG = "TEST BUG"
 
 # A directive is a whole-line comment `// expect-<name>: <rest>`.
 DIRECTIVE_RE = re.compile(r"^\s*//\s*expect-([a-z]+)\s*:(.*)$")
-EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)\s*$")
+EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
 KNOWN_DIRECTIVES = ("output", "exit", "error")
+
+# Multi-file tests (decisions D-088).
+ENTRY_NAME = "main.charmi"
+STDLIB_NAME = "std"
 
 
 class Expectations:
@@ -69,7 +87,10 @@ class Expectations:
         self.output_line = 0  # line of the `// expect-output:` directive
         self.exit_code = 0
         self.has_exit = False
-        self.errors: list[tuple[str, int]] = []  # expect-error (code, line)
+        self.errors: list[tuple[str, int]] = []  # expect-error (code, line) in this file
+        # expect-error ... in FILE: (file, code, line) in another file of a
+        # multi-file test (FILE relative to the test directory).
+        self.other_errors: list[tuple[str, str, int]] = []
         self.markers: list[tuple[str, int]] = []  # `// <- CODE` (code, line)
         self.problems: list[str] = []  # malformed headers (test bugs)
 
@@ -148,6 +169,14 @@ def parse_expectations(text: str) -> Expectations:
                 exp.problems.append(
                     f"line {lineno}: malformed `// expect-error: CODE at line N`"
                 )
+            elif rm.group(3) is not None:
+                triple = (rm.group(3), rm.group(1), int(rm.group(2)))
+                if triple in exp.other_errors:
+                    exp.problems.append(
+                        f"line {lineno}: duplicate expectation {triple[1]} at line {triple[2]} in {triple[0]}"
+                    )
+                else:
+                    exp.other_errors.append(triple)
             else:
                 pair = (rm.group(1), int(rm.group(2)))
                 if pair in exp.errors:
@@ -180,12 +209,30 @@ def find_markers(line: str, lineno: int, exp: Expectations) -> None:
 
 
 def lint_expectations(kind: str, exp: Expectations, num_lines: int) -> list[str]:
-    """Header problems that make the test itself wrong (reported as TEST BUG)."""
+    """Header problems of a single-file test that make the test itself wrong
+    (reported as TEST BUG)."""
     problems = list(exp.problems)
+    if len(exp.other_errors) > 0:
+        problems.append(f"`expect-error: ... in FILE` needs a multi-file test (a directory with {ENTRY_NAME})")
+    expected: set[tuple[str, str, int]] = set()
+    for code, line in exp.errors:
+        expected.add(("", code, line))
+    marked: set[tuple[str, str, int]] = set()
+    for code, line in exp.markers:
+        marked.add(("", code, line))
+    return problems + lint_errors(kind, exp, expected, marked, {"": num_lines}, "")
+
+
+def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]],
+                marked: set[tuple[str, str, int]], line_counts: dict[str, int], entry: str) -> list[str]:
+    """The directive/marker problems of a test.  ``exp``: the entry file's
+    directives; ``expected`` / ``marked``: (file, code, line) of every
+    expect-error / marker; ``line_counts``: lines per file of the test."""
+    problems: list[str] = []
     if kind == "run":
-        if len(exp.errors) > 0:
+        if len(expected) > 0:
             problems.append("run test has `// expect-error:` lines")
-        if len(exp.markers) > 0:
+        if len(marked) > 0:
             problems.append("run test has `// <-` error markers")
         return problems
     # reject
@@ -193,22 +240,39 @@ def lint_expectations(kind: str, exp: Expectations, num_lines: int) -> list[str]
         problems.append("reject test has an `// expect-output:` block")
     if exp.has_exit:
         problems.append("reject test has `// expect-exit:`")
-    if len(exp.errors) == 0:
+    if len(expected) == 0:
         problems.append("reject test has no `// expect-error: CODE at line N` line")
-    for code, line in exp.errors:
-        if line < 1 or line > num_lines:
-            problems.append(f"expect-error {code} at line {line}: line out of range")
-    expected = set(exp.errors)
-    marked = set(exp.markers)
-    for code, line in sorted(expected - marked, key=pair_key):
-        problems.append(f"expect-error {code} at line {line} has no `// <- {code}` marker on line {line}")
-    for code, line in sorted(marked - expected, key=pair_key):
-        problems.append(f"marker `// <- {code}` on line {line} has no `// expect-error: {code} at line {line}`")
+    for f, code, line in sorted(expected, key=triple_key):
+        if f not in line_counts:
+            problems.append(f"expect-error {describe_error(f, code, line, entry)}: no such file in this test")
+        elif line < 1 or line > line_counts[f]:
+            problems.append(f"expect-error {describe_error(f, code, line, entry)}: line out of range")
+    for f, code, line in sorted(expected - marked, key=triple_key):
+        problems.append(f"expect-error {describe_error(f, code, line, entry)} has no `// <- {code}` marker "
+                        f"on line {line}{in_file(f, entry)}")
+    for f, code, line in sorted(marked - expected, key=triple_key):
+        problems.append(f"marker `// <- {code}` on line {line}{in_file(f, entry)} has no "
+                        f"`// expect-error: {describe_error(f, code, line, entry)}`")
     return problems
+
+
+def in_file(f: str, entry: str) -> str:
+    if f == entry:
+        return ""
+    return " in " + f
+
+
+def describe_error(f: str, code: str, line: int, entry: str) -> str:
+    """``L001 at line 3`` (in the entry file) or ``L007 at line 5 in util.charmi``."""
+    return f"{code} at line {line}{in_file(f, entry)}"
 
 
 def pair_key(pair: tuple[str, int]) -> tuple[int, str]:
     return (pair[1], pair[0])
+
+
+def triple_key(t: tuple[str, str, int]) -> tuple[str, int, str]:
+    return (t[0], t[2], t[1])
 
 
 # ---------------------------------------------------------------------------
@@ -259,11 +323,46 @@ def error_pairs(diags: list[ShortDiag]) -> set[tuple[str, int]]:
     return pairs
 
 
+def rel_file(path: str, root: str) -> str:
+    """A diagnostic's file relative to a test's directory (``/`` separated).
+    Relative paths are relative to the compiler's working directory, ROOT."""
+    if path == "<unknown>":
+        return path
+    p = path
+    if not os.path.isabs(p):
+        p = os.path.join(ROOT, p)
+    return os.path.relpath(os.path.normpath(p), root).replace(os.sep, "/")
+
+
+def error_triples(diags: list[ShortDiag], root: str) -> set[tuple[str, str, int]]:
+    """Distinct (file, code, line) of the *errors*; ``file`` relative to ``root``."""
+    out: set[tuple[str, str, int]] = set()
+    for d in diags:
+        if d.severity == "error":
+            out.add((rel_file(d.path, root), d.code, d.line))
+    return out
+
+
 def format_pairs(pairs: set[tuple[str, int]] | list[tuple[str, int]]) -> str:
     items = sorted(set(pairs), key=pair_key)
     if len(items) == 0:
         return "(none)"
     return ", ".join(f"{code} at line {line}" for code, line in items)
+
+
+def format_errors(errors: set[tuple[str, str, int]], entry: str) -> str:
+    """``L001 at line 3, L007 at line 5 in util.charmi`` (entry file first)."""
+    first: list[tuple[str, str, int]] = []
+    rest: list[tuple[str, str, int]] = []
+    for t in errors:
+        if t[0] == entry:
+            first.append(t)
+        else:
+            rest.append(t)
+    items = sorted(first, key=triple_key) + sorted(rest, key=triple_key)
+    if len(items) == 0:
+        return "(none)"
+    return ", ".join(describe_error(f, code, line, entry) for f, code, line in items)
 
 
 def output_diff(expected: str, actual: str) -> str:
@@ -306,26 +405,98 @@ def is_internal_error(stderr: str) -> bool:
 
 
 class TestCase:
-    def __init__(self, kind: str, path: str, tests_dir: str):
+    """One test: a single ``.charmi`` file, or a multi-file test directory
+    (``root`` given) whose entry module is its ``main.charmi`` (D-088)."""
+
+    def __init__(self, kind: str, path: str, tests_dir: str, root: str | None = None):
         self.kind = kind  # "run" | "reject"
-        self.path = path  # absolute
-        # Display name and -k filter target, e.g. "reject/l001_early_return.charmi".
+        self.path = path  # the entry file, absolute
+        self.multi = root is not None
+        # Expected and reported files are named relative to `root`.
+        self.root = root if root is not None else os.path.dirname(path)
+        self.entry = os.path.relpath(path, self.root).replace(os.sep, "/")
+        # Every source file of the test, relative to `root`, entry first.
+        self.files: list[str] = [self.entry]
+        if root is not None:
+            self.files = [self.entry] + module_files(root, self.entry)
+        # Display name and -k filter target, e.g. "reject/l001_early_return.charmi"
+        # or "run/modules/main.charmi".
         self.name = os.path.relpath(path, tests_dir).replace(os.sep, "/")
+
+    def compiler_flags(self) -> list[str]:
+        """``--stdlib <dir>/std`` for a multi-file test with a ``std`` directory."""
+        stdlib = os.path.join(self.root, STDLIB_NAME)
+        if self.multi and os.path.isdir(stdlib):
+            return ["--stdlib", stdlib]
+        return []
+
+
+def module_files(root: str, entry: str) -> list[str]:
+    """The ``.charmi`` files under ``root`` except ``entry``, sorted."""
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for fn in filenames:
+            if fn.endswith(".charmi"):
+                rel = os.path.relpath(os.path.join(dirpath, fn), root).replace(os.sep, "/")
+                if rel != entry:
+                    out.append(rel)
+    out.sort()
+    return out
+
+
+def case_name(c: TestCase) -> str:
+    return c.name
+
+
+# A line declaring a program entry point (a test file missing its directives).
+MAIN_RE = re.compile(r"^\s*pub\s+fn\s+main\s*\(")
+
+
+def is_test_file(path: str) -> bool:
+    """True if the ``.charmi`` file ``path`` (not inside a multi-file test)
+    is a single-file test: it has an ``// expect-*`` directive, or it
+    declares ``pub fn main(`` (then the missing directives are a TEST BUG).
+    Any other file is a helper module that tests import (decisions D-088).
+    An unreadable file counts as a test, so the failure is reported."""
+    try:
+        text = read_source(path)
+    except OSError:
+        return True
+    for line in text.split("\n"):
+        if DIRECTIVE_RE.match(line) is not None or MAIN_RE.match(line) is not None:
+            return True
+    return False
+
+
+def has_directives(exp: Expectations) -> bool:
+    return (exp.output is not None or exp.has_exit or len(exp.errors) > 0 or len(exp.other_errors) > 0
+            or len(exp.problems) > 0)
 
 
 def discover(tests_dir: str = TESTS_DIR) -> list[TestCase]:
+    """Every test below ``tests_dir/run`` and ``tests_dir/reject``: a
+    directory with ``main.charmi`` is one multi-file test (nothing below
+    it is a test of its own); any other ``.charmi`` file is a single-file
+    test if ``is_test_file`` says so (decisions D-088)."""
     cases: list[TestCase] = []
     for kind in ("run", "reject"):
         base = os.path.join(tests_dir, kind)
-        found: list[str] = []
+        found: list[TestCase] = []
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames.sort()
+            if dirpath != base and ENTRY_NAME in filenames:
+                # A multi-file test: nothing below it is a test of its own.
+                found.append(TestCase(kind, os.path.join(dirpath, ENTRY_NAME), tests_dir, dirpath))
+                dirnames[:] = []
+                continue
             for fn in filenames:
-                if fn.endswith(".charmi"):
-                    found.append(os.path.join(dirpath, fn))
-        found.sort()
-        for p in found:
-            cases.append(TestCase(kind, p, tests_dir))
+                path = os.path.join(dirpath, fn)
+                if fn.endswith(".charmi") and is_test_file(path):
+                    found.append(TestCase(kind, path, tests_dir))
+        found.sort(key=case_name)
+        for c in found:
+            cases.append(c)
     return cases
 
 
@@ -415,27 +586,72 @@ def command_line(argv: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in argv)
 
 
+class CaseSpec:
+    """What a test's files say: ``exp`` (the entry file's directives),
+    ``expected`` errors as (file, code, line) with ``file`` relative to the
+    test's root, and the header ``problems`` (TEST BUG if any)."""
+
+    def __init__(self, exp: Expectations) -> None:
+        self.exp = exp
+        self.expected: set[tuple[str, str, int]] = set()
+        self.problems: list[str] = []
+
+
+def load_case(case: TestCase) -> CaseSpec:
+    """Read and lint a test's files (OSError if one cannot be read)."""
+    text = read_source(case.path)
+    exp = parse_expectations(text)
+    spec = CaseSpec(exp)
+    for code, line in exp.errors:
+        spec.expected.add((case.entry, code, line))
+    if not case.multi:
+        spec.problems = lint_expectations(case.kind, exp, len(text.split("\n")))
+        if not has_directives(exp):
+            spec.problems.append("a test needs an `// expect-*` directive (`// expect-exit: 0` for a run test "
+                                 "with no output); a file without one and without `pub fn main` is a helper "
+                                 "module, not a test (decisions D-088)")
+        return spec
+    spec.problems = list(exp.problems)
+    for f, code, line in exp.other_errors:
+        spec.expected.add((f, code, line))
+    marked: set[tuple[str, str, int]] = set()
+    for code, line in exp.markers:
+        marked.add((case.entry, code, line))
+    line_counts: dict[str, int] = {case.entry: len(text.split("\n"))}
+    for rel in case.files[1:]:
+        mtext = read_source(os.path.join(case.root, rel))
+        mexp = parse_expectations(mtext)
+        line_counts[rel] = len(mtext.split("\n"))
+        for p in mexp.problems:
+            spec.problems.append(f"{rel}: {p}")
+        if (mexp.output is not None or mexp.has_exit or len(mexp.errors) > 0
+                or len(mexp.other_errors) > 0):
+            spec.problems.append(f"{rel}: `// expect-*` directives belong in {ENTRY_NAME}")
+        for code, line in mexp.markers:
+            marked.add((rel, code, line))
+    spec.problems += lint_errors(case.kind, exp, spec.expected, marked, line_counts, case.entry)
+    return spec
+
+
 def run_case(case: TestCase, opts: Options) -> Result:
     try:
-        text = read_source(case.path)
+        spec = load_case(case)
     except OSError as e:
         return Result(case, TEST_BUG, f"cannot read test file: {e}")
-    exp = parse_expectations(text)
-    problems = lint_expectations(case.kind, exp, len(text.split("\n")))
-    if len(problems) > 0:
-        return Result(case, TEST_BUG, "\n".join(problems))
+    if len(spec.problems) > 0:
+        return Result(case, TEST_BUG, "\n".join(spec.problems))
     if opts.lint_only:
         return Result(case, PASS, "headers ok")
     if case.kind == "run":
-        return run_run_test(case, exp, opts)
-    return run_reject_test(case, exp, opts)
+        return run_run_test(case, spec.exp, opts)
+    return run_reject_test(case, spec, opts)
 
 
 def run_run_test(case: TestCase, exp: Expectations, opts: Options) -> Result:
     expected_out = exp.output if exp.output is not None else ""
     with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
         exe = os.path.join(tmp, "a.out")
-        argv = opts.compiler + ["build", case.path, "-o", exe]
+        argv = opts.compiler + ["build", case.path, "-o", exe] + case.compiler_flags()
         cmd = command_line(argv)
         comp = run_process(argv, opts.compile_timeout, ROOT)
         if comp.timed_out:
@@ -476,43 +692,45 @@ def run_run_test(case: TestCase, exp: Expectations, opts: Options) -> Result:
         return Result(case, PASS, detail)
 
 
-def run_reject_test(case: TestCase, exp: Expectations, opts: Options) -> Result:
-    argv = opts.compiler + ["check", case.path, "--error-format=short"]
+def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
+    argv = opts.compiler + ["check", case.path, "--error-format=short"] + case.compiler_flags()
     cmd = command_line(argv)
     comp = run_process(argv, opts.compile_timeout, ROOT)
     if comp.timed_out:
         return Result(case, FAIL, f"compiler timed out after {opts.compile_timeout:g}s\n$ {cmd}")
     if comp.start_error != "":
         return Result(case, FAIL, comp.start_error)
-    expected = set(exp.errors)
-    actual = error_pairs(parse_short_diagnostics(comp.stderr))
-    msgs = compare_reject(expected, actual, comp.returncode, comp.stderr)
+    actual = error_triples(parse_short_diagnostics(comp.stderr), case.root)
+    msgs = compare_reject(spec.expected, actual, comp.returncode, comp.stderr, case.entry)
     if len(msgs) > 0:
         msgs.append(f"$ {cmd}  ({comp.describe()})")
         if (comp.stderr + comp.stdout).strip() != "":
             msgs.append(clip(comp.stderr + comp.stdout))
         return Result(case, FAIL, "\n".join(msgs))
-    return Result(case, PASS, f"$ {cmd}\nreported: {format_pairs(actual)}")
+    return Result(case, PASS, f"$ {cmd}\nreported: {format_errors(actual, case.entry)}")
 
 
 def compare_reject(
-    expected: set[tuple[str, int]], actual: set[tuple[str, int]], returncode: int, stderr: str
+    expected: set[tuple[str, str, int]], actual: set[tuple[str, str, int]], returncode: int, stderr: str,
+    entry: str,
 ) -> list[str]:
-    """Reasons a reject test failed; empty if it passed (decisions D-022)."""
+    """Reasons a reject test failed; empty if it passed (decisions D-022).
+    Errors are (file, code, line); ``entry`` is the file named without
+    ``in FILE`` in the messages."""
     msgs: list[str] = []
     if looks_like_crash(stderr):
         msgs.append("compiler crashed (Python traceback on stderr)")
     if returncode == 0:
         msgs.append("compiler accepted the program (exit status 0); expected a compile error")
     if actual != expected:
-        msgs.append("expected:   " + format_pairs(expected))
-        msgs.append("reported:   " + format_pairs(actual))
+        msgs.append("expected:   " + format_errors(expected, entry))
+        msgs.append("reported:   " + format_errors(actual, entry))
         missing = expected - actual
         extra = actual - expected
         if len(missing) > 0:
-            msgs.append("missing:    " + format_pairs(missing))
+            msgs.append("missing:    " + format_errors(missing, entry))
         if len(extra) > 0:
-            msgs.append("unexpected: " + format_pairs(extra))
+            msgs.append("unexpected: " + format_errors(extra, entry))
     return msgs
 
 
