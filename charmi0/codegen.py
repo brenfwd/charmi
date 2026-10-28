@@ -19,7 +19,19 @@ Lowering rules (checkpoint 1):
   memory and have no value in signatures, references and raw pointers are
   opaque ``ptr``, structs are identified types ``struct.<Name>.<N>``;
 * arithmetic is plain (no ``nsw``/``nuw``/``exact``); shift amounts are
-  masked to the bit width (decisions D-029);
+  masked to the bit width (decisions D-029); float arithmetic is plain IEEE
+  (no fast-math flags, D-056); pointer arithmetic is a GEP without
+  ``inbounds`` (D-060);
+* tuples are literal structs in declaration order, arrays ``[N x T]``,
+  slices ``{ptr, i64}``; ``ProjIndex`` is a GEP ``[0, i]`` (constant);
+  ``RepeatArray`` is a store loop (no code for a zero-sized element),
+  ``BitCast`` a store of the source value into the destination's memory at
+  the destination's alignment (D-061);
+* aggregates larger than ``INDIRECT_BYTES`` never exist as first-class LLVM
+  values (D-065): copies are ``llvm.memmove``, literals are stored field by
+  field, Charmi functions take them as a pointer to the caller's operand
+  (the callee copies it into its own slot) and return them through a
+  leading ``sret`` pointer argument;
 * all functions are ``nounwind``; never-returning ones are ``noreturn``;
   ``mustprogress`` is never emitted;
 * only ``Function.reachable_blocks`` are emitted.
@@ -151,6 +163,20 @@ def is_novalue(ty: T.Type) -> bool:
     return isinstance(ty, (T.VoidType, T.NeverType))
 
 
+# Aggregates larger than this many bytes are handled in memory only (D-065):
+# SelectionDAG expands first-class aggregate loads, stores, arguments and
+# returns element by element, so their compile time grows super-linearly
+# and LLVM aborts for a few KiB.
+INDIRECT_BYTES = 64
+
+
+def is_indirect(ty: T.Type) -> bool:
+    """True for an array, struct or tuple larger than ``INDIRECT_BYTES``."""
+    if not isinstance(ty, (T.ArrayType, T.StructType, T.TupleType)):
+        return False
+    return T.size_of(ty) > INDIRECT_BYTES
+
+
 def int_bits(ty: T.Type) -> int:
     if isinstance(ty, T.IntType):
         return ty.bits
@@ -164,66 +190,20 @@ def is_signed(ty: T.Type) -> bool:
 
 
 def type_align(ty: T.Type) -> int:
-    """ABI alignment in bytes on the 64-bit targets charmi0 supports."""
-    if isinstance(ty, T.IntType):
-        if ty.bits <= 8:
-            return 1
-        if ty.bits <= 16:
-            return 2
-        if ty.bits <= 32:
-            return 4
-        if ty.bits <= 64:
-            return 8
-        return 16
-    if isinstance(ty, T.BoolType):
-        return 1
-    if isinstance(ty, T.FloatType):
-        return ty.bits // 8
-    if isinstance(ty, (T.RefType, T.RawPtrType, T.SliceType, T.FnType)):
-        return T.POINTER_BITS // 8
-    if isinstance(ty, (T.VoidType, T.NeverType)):
-        return 1
-    if isinstance(ty, T.StructType):
-        best = 1
-        for f in ty.fields:
-            a = type_align(f.ty)
-            if a > best:
-                best = a
-        return best
-    if isinstance(ty, T.TupleType):
-        best = 1
-        for e in ty.elems:
-            a = type_align(e)
-            if a > best:
-                best = a
-        return best
-    if isinstance(ty, T.ArrayType):
-        return type_align(ty.elem)
-    raise CodegenInternalError(f"type has no runtime layout: {ty}")
+    """ABI alignment in bytes on the 64-bit targets charmi0 supports
+    (``types.align_of``, shared with sema)."""
+    a = T.align_of(ty)
+    if a < 0:
+        raise CodegenInternalError(f"type has no runtime layout: {ty}")
+    return a
 
 
 def field_order(st: T.StructType) -> list[int]:
     """Declaration indices in memory order: descending alignment, stable for
     equal alignment; declaration order for ``repr_c`` structs (D-010)."""
-    n = len(st.fields)
-    order: list[int] = []
-    if st.repr_c:
-        for i in range(n):
-            order.append(i)
-        return order
-    aligns: list[int] = []
     for f in st.fields:
-        aligns.append(type_align(f.ty))
-    distinct: list[int] = []
-    for a in aligns:
-        if a not in distinct:
-            distinct.append(a)
-    distinct.sort(reverse=True)
-    for a in distinct:
-        for i in range(n):
-            if aligns[i] == a:
-                order.append(i)
-    return order
+        type_align(f.ty)  # reports types without a layout
+    return T.struct_field_order(st)
 
 
 class StructLayout:
@@ -279,6 +259,8 @@ class ModuleGen:
         self.strings: dict[bytes, ir.GlobalVariable] = {}
         self.ptr_type = ir.PointerType()
         self.empty_type = ir.LiteralStructType([])
+        self.memcpy_fn: ir.Function | None = None
+        self.memmove_fn: ir.Function | None = None
 
     # --- types ------------------------------------------------------------
 
@@ -337,9 +319,23 @@ class ModuleGen:
     def field_index(self, ty: T.Type, index: int) -> int:
         if isinstance(ty, T.StructType):
             return self.struct_layout(ty).llvm_index[index]
-        if isinstance(ty, T.TupleType):
+        if isinstance(ty, T.TupleType) or isinstance(ty, T.SliceType):
             return index
         raise CodegenInternalError(f"field projection on {ty}")
+
+    def mem_intrinsic(self, name: str) -> ir.Function:
+        """``llvm.memcpy`` / ``llvm.memmove`` on opaque pointers, i64 size."""
+        if name == "memcpy" and self.memcpy_fn is not None:
+            return self.memcpy_fn
+        if name == "memmove" and self.memmove_fn is not None:
+            return self.memmove_fn
+        fnty = ir.FunctionType(ir.VoidType(), [self.ptr_type, self.ptr_type, ir.IntType(64), ir.IntType(1)])
+        llfn = ir.Function(self.module, fnty, name="llvm." + name + ".p0.p0.i64")
+        if name == "memcpy":
+            self.memcpy_fn = llfn
+        else:
+            self.memmove_fn = llfn
+        return llfn
 
     def ret_type(self, ret: T.Type, is_main: bool) -> ir.Type:
         if is_novalue(ret):
@@ -393,12 +389,20 @@ class ModuleGen:
         is_main = fn.symbol == "main"
         params: list[ir.Type] = []
         param_types: list[T.Type] = []
+        sret = is_indirect(fn.ret)
+        if sret:
+            params.append(self.ptr_type)  # where the result goes (D-065)
         for lid in fn.params:
             ty = fn.locals[lid].ty
             param_types.append(ty)
-            if not is_novalue(ty):
+            if is_indirect(ty):
+                params.append(self.ptr_type)
+            elif not is_novalue(ty):
                 params.append(self.mem_type(ty))
-        fnty = ir.FunctionType(self.ret_type(fn.ret, is_main), params)
+        ret_llty = self.ret_type(fn.ret, is_main)
+        if sret:
+            ret_llty = ir.VoidType()
+        fnty = ir.FunctionType(ret_llty, params)
         llfn = ir.Function(self.module, fnty, name=fn.symbol)
         if not (is_main or fn.is_export):
             llfn.linkage = "internal"
@@ -410,6 +414,9 @@ class ModuleGen:
         if is_size_opt(self.opts.opt_level):
             llfn.attributes.add("optsize")
         k = 0
+        if sret:
+            llfn.args[0].name = "sret"
+            k = 1
         for lid in fn.params:
             loc = fn.locals[lid]
             if is_novalue(loc.ty):
@@ -489,10 +496,13 @@ class FunctionGen:
         self.allocas: list[ir.Value] = []
         self.blocks: dict[int, ir.Block] = {}
         self.builder = ir.IRBuilder()
+        self.sret = is_indirect(fn.ret)
+        self.entry: ir.Block | None = None
 
     def run(self) -> None:
         fn = self.fn
         entry = self.llfn.append_basic_block("entry")
+        self.entry = entry
         reachable = fn.reachable_blocks
         for b in reachable:
             self.blocks[b.id] = self.llfn.append_basic_block(f"bb{b.id}")
@@ -501,11 +511,17 @@ class FunctionGen:
         for loc in fn.locals:
             self.allocas.append(builder.alloca(self.m.mem_type(loc.ty), name=local_name(loc)))
         k = 0
+        if self.sret:
+            k = 1
         for lid in fn.params:
             loc = fn.locals[lid]
             if is_novalue(loc.ty):
                 continue
-            builder.store(self.llfn.args[k], self.allocas[lid])
+            if is_indirect(loc.ty):
+                # The caller passed a pointer to its operand: copy it (D-065).
+                self.copy_memory(self.allocas[lid], self.llfn.args[k], loc.ty, False)
+            else:
+                builder.store(self.llfn.args[k], self.allocas[lid])
             k += 1
         builder.branch(self.blocks[fn.entry.id])
         for b in reachable:
@@ -530,27 +546,45 @@ class FunctionGen:
                 llty = self.m.mem_type(ty)
                 idx = self.m.field_index(ty, p.index)
                 indices = [ir.Constant(I32, 0), ir.Constant(I32, idx)]
-                # llvmlite types allocas as typed pointers (printed `T*`, which
-                # LLVM reads as `ptr`) and derives a GEP's result type from
-                # them; pointers loaded through ProjDeref are opaque and need
-                # the explicit element type.
-                if ptr.type.is_opaque:
-                    ptr = self.builder.gep(ptr, indices, inbounds=False, source_etype=llty)
-                else:
-                    ptr = self.builder.gep(ptr, indices, inbounds=False)
-                if isinstance(ty, T.StructType):
-                    ty = ty.fields[p.index].ty
-                else:
-                    ty = ty.elems[p.index]
+                ptr = self.elem_gep(ptr, llty, indices)
+                ty = cir.projected_type(ty, p)
+            elif isinstance(p, cir.ProjIndex):
+                if not isinstance(ty, T.ArrayType):
+                    raise CodegenInternalError(f"index projection on {ty}")
+                llty = self.m.mem_type(ty)
+                indices = [ir.Constant(ir.IntType(64), 0), ir.Constant(ir.IntType(64), p.index)]
+                ptr = self.elem_gep(ptr, llty, indices)
+                ty = ty.elem
             else:
                 raise CodegenInternalError(f"unknown projection {p!r}")
         return ptr
+
+    def typed_ptr(self, ptr: ir.Value, llty: ir.Type) -> ir.Value:
+        """``ptr`` usable as a pointer to ``llty``.  llvmlite types allocas and
+        globals as typed pointers (printed `T*`, which LLVM reads as `ptr`)
+        and checks loads/stores/GEPs against the pointee; pointers loaded
+        from memory are opaque and need no cast."""
+        if ptr.type.is_opaque:
+            return ptr
+        if ptr.type.pointee == llty:
+            return ptr
+        return self.builder.bitcast(ptr, ir.PointerType(llty))
+
+    def elem_gep(self, ptr: ir.Value, llty: ir.Type, indices: list) -> ir.Value:
+        """``getelementptr llty, ptr, indices`` (never ``inbounds``: spec 8.3
+        allows flags only for proven facts)."""
+        if ptr.type.is_opaque:
+            return self.builder.gep(ptr, indices, inbounds=False, source_etype=llty)
+        return self.builder.gep(self.typed_ptr(ptr, llty), indices, inbounds=False)
 
     def load_place(self, place: cir.Place) -> ir.Value:
         ty = self.fn.place_type(place)
         return self.builder.load(self.place_address(place), typ=self.m.mem_type(ty))
 
     def operand(self, op: cir.Operand) -> ir.Value:
+        if not isinstance(op, cir.Const) and is_indirect(self.fn.place_type(op.place)):
+            raise CodegenInternalError(f"first-class value of the large aggregate type "
+                                       f"{self.fn.place_type(op.place)} (D-065)")
         if isinstance(op, cir.Copy):
             return self.load_place(op.place)
         if isinstance(op, cir.Move):
@@ -558,6 +592,75 @@ class FunctionGen:
         if isinstance(op, cir.Const):
             return self.const(op)
         raise CodegenInternalError(f"unknown operand {op!r}")
+
+    def opaque(self, ptr: ir.Value) -> ir.Value:
+        if ptr.type.is_opaque:
+            return ptr
+        return self.builder.bitcast(ptr, self.m.ptr_type)
+
+    def copy_memory(self, dest: ir.Value, src: ir.Value, ty: T.Type, may_overlap: bool) -> None:
+        """Copy a value of ``ty`` from ``src`` to ``dest`` (D-065): memmove
+        when the two may be the same memory (``x = x``), else memcpy."""
+        size = T.size_of(ty)
+        if size <= 0:
+            return
+        fn = self.m.mem_intrinsic("memmove" if may_overlap else "memcpy")
+        self.builder.call(fn, [self.opaque(dest), self.opaque(src), ir.Constant(ir.IntType(64), size),
+                               ir.Constant(ir.IntType(1), 0)])
+
+    def operand_address(self, op: cir.Operand) -> ir.Value:
+        """Address of a place operand of a large aggregate type (D-065)."""
+        if isinstance(op, cir.Const):
+            raise CodegenInternalError(f"constant of the large aggregate type {op.ty}")
+        return self.place_address(op.place)
+
+    def store_operand(self, addr: ir.Value, op: cir.Operand) -> None:
+        """Store the value of ``op`` at ``addr``."""
+        ty = self.fn.operand_type(op)
+        if is_indirect(ty):
+            self.copy_memory(addr, self.operand_address(op), ty, True)
+            return
+        self.builder.store(self.operand(op), self.typed_ptr(addr, self.m.mem_type(ty)))
+
+    def entry_alloca(self, ty: T.Type, name: str) -> ir.Value:
+        """A scratch slot in the entry block."""
+        if self.entry is None:
+            raise CodegenInternalError("no entry block")
+        eb = ir.IRBuilder(self.entry)
+        eb.position_at_start(self.entry)
+        return eb.alloca(self.m.mem_type(ty), name=name)
+
+    def aggregate_in_place(self, dest: cir.Place, rv: "cir.MakeAggregate | cir.MakeStruct", ty: T.Type) -> None:
+        """A large tuple, array or struct literal stored element by element
+        (D-065).  Built in a scratch slot first when an element could read
+        the destination's memory (lowering never does that: elements are
+        temporaries)."""
+        direct = True
+        for p in dest.proj:
+            if isinstance(p, cir.ProjDeref):
+                direct = False
+        for f in rv.fields:
+            if not isinstance(f, cir.Const):
+                if f.place.local == dest.local:
+                    direct = False
+                for p in f.place.proj:
+                    if isinstance(p, cir.ProjDeref):
+                        direct = False
+        if direct:
+            base = self.place_address(dest)
+        else:
+            base = self.entry_alloca(ty, "agg")
+        llty = self.m.mem_type(ty)
+        i = 0
+        while i < len(rv.fields):
+            if isinstance(ty, T.ArrayType):
+                idx = [ir.Constant(ir.IntType(64), 0), ir.Constant(ir.IntType(64), i)]
+            else:
+                idx = [ir.Constant(I32, 0), ir.Constant(I32, self.m.field_index(ty, i))]
+            self.store_operand(self.elem_gep(base, llty, idx), rv.fields[i])
+            i += 1
+        if not direct:
+            self.copy_memory(self.place_address(dest), base, ty, False)
 
     def const(self, c: cir.Const) -> ir.Value:
         ty = c.ty
@@ -572,6 +675,10 @@ class FunctionGen:
             if not isinstance(v, int):
                 raise CodegenInternalError(f"integer constant with value {v!r}")
             return ir.Constant(ir.IntType(ty.bits), normalize_int(v, ty.bits))
+        if isinstance(ty, T.FloatType):
+            if not isinstance(v, (int, float)) or isinstance(v, bool):
+                raise CodegenInternalError(f"float constant with value {v!r}")
+            return ir.Constant(self.m.mem_type(ty), float(v))
         if isinstance(ty, (T.VoidType, T.NeverType)):
             return ir.Constant(self.m.empty_type, None)
         if isinstance(ty, T.RawPtrType) and (v is None or v == 0):
@@ -593,7 +700,97 @@ class FunctionGen:
             return self.cast(rv)
         if isinstance(rv, cir.MakeStruct):
             return self.make_struct(rv)
+        if isinstance(rv, cir.MakeAggregate):
+            return self.make_aggregate(rv)
+        if isinstance(rv, cir.MakeSlice):
+            return self.make_slice(rv)
+        if isinstance(rv, cir.RawAddr):
+            return self.place_address(rv.place)
         raise CodegenInternalError(f"unknown rvalue {rv!r}")
+
+    def make_aggregate(self, rv: cir.MakeAggregate) -> ir.Value:
+        llty = self.m.mem_type(rv.ty)
+        n = 0
+        if isinstance(rv.ty, T.TupleType):
+            n = len(rv.ty.elems)
+        elif isinstance(rv.ty, T.ArrayType):
+            n = rv.ty.length
+        if len(rv.fields) != n:
+            raise CodegenInternalError(f"make_aggregate {rv.ty}: wrong element count")
+        value: ir.Value = ir.Constant(llty, None)
+        for i in range(n):
+            value = self.builder.insert_value(value, self.operand(rv.fields[i]), i)
+        return value
+
+    def make_slice(self, rv: cir.MakeSlice) -> ir.Value:
+        if not isinstance(rv.ty, T.SliceType):
+            raise CodegenInternalError(f"make_slice of type {rv.ty}")
+        ptr = self.operand(rv.ptr)
+        start = rv.start
+        if not (isinstance(start, cir.Const) and start.value == 0):
+            ptr = self.elem_gep(ptr, self.m.mem_type(rv.ty.elem), [self.operand(start)])
+        value: ir.Value = ir.Constant(self.m.mem_type(rv.ty), None)
+        value = self.builder.insert_value(value, ptr, 0)
+        return self.builder.insert_value(value, self.operand(rv.len), 1)
+
+    def bit_cast(self, rv: cir.BitCast, dest: ir.Value) -> None:
+        """Store the bits of the operand into ``dest`` (memory of the target
+        type; same size, plain data: decisions D-061).  A pointer value is
+        stored as is into pointer memory, else as its address (``ptrtoint``),
+        since llvmlite cannot spell a typed pointer to ``ptr``."""
+        src_ty = self.fn.operand_type(rv.operand)
+        if not isinstance(rv.operand, cir.Const) and isinstance(src_ty, T.ArrayType):
+            # Same size, plain data: a byte copy (D-065).
+            self.copy_memory(dest, self.place_address(rv.operand.place), src_ty, True)
+            return
+        value = self.operand(rv.operand)
+        if isinstance(value.type, ir.PointerType):
+            if isinstance(rv.to_ty, T.RawPtrType):
+                self.builder.store(value, dest)
+                return
+            value = self.builder.ptrtoint(value, ir.IntType(T.POINTER_BITS))
+        # The destination's memory is only as aligned as its own type: an
+        # `i128` stored into a `[2]u64` slot gets `align 8`, not 16.
+        self.builder.store(value, self.typed_ptr(dest, value.type), align=type_align(rv.to_ty))
+
+    def repeat_array(self, rv: cir.RepeatArray, dest: ir.Value) -> None:
+        """Store ``count`` copies of the ``[M]T`` operand into ``dest`` (an
+        ``[M * count]T`` place) with a loop (one store for count <= 1)."""
+        if not isinstance(rv.ty, T.ArrayType):
+            raise CodegenInternalError(f"repeat_array of type {rv.ty}")
+        chunk_ty = self.fn.operand_type(rv.operand)
+        if rv.count == 0 or T.size_of(chunk_ty) == 0:
+            return  # nothing to store (also for a zero-sized element)
+        big = is_indirect(chunk_ty)
+        chunk: ir.Value
+        if big:
+            chunk = self.operand_address(rv.operand)
+        else:
+            chunk = self.operand(rv.operand)
+        chunk_llty = self.m.mem_type(chunk_ty)
+        i64 = ir.IntType(64)
+        if rv.count == 1:
+            if big:
+                self.copy_memory(dest, chunk, chunk_ty, True)
+            else:
+                self.builder.store(chunk, self.typed_ptr(dest, chunk_llty))
+            return
+        b = self.builder
+        pre = b.block
+        loop = self.llfn.append_basic_block(f"repeat.{len(self.llfn.blocks)}")
+        done = self.llfn.append_basic_block(f"repeat.end.{len(self.llfn.blocks)}")
+        b.branch(loop)
+        b.position_at_end(loop)
+        i = b.phi(i64)
+        i.add_incoming(ir.Constant(i64, 0), pre)
+        if big:
+            self.copy_memory(self.elem_gep(dest, chunk_llty, [i]), chunk, chunk_ty, False)
+        else:
+            b.store(chunk, self.elem_gep(dest, chunk_llty, [i]))
+        nxt = b.add(i, ir.Constant(i64, 1))
+        i.add_incoming(nxt, loop)
+        b.cbranch(b.icmp_unsigned("<", nxt, ir.Constant(i64, rv.count)), loop, done)
+        b.position_at_end(done)
 
     def binop(self, rv: cir.BinOp) -> ir.Value:
         b = self.builder
@@ -601,6 +798,15 @@ class FunctionGen:
         rhs = self.operand(rv.rhs)
         op = rv.op
         ty = rv.ty
+        if isinstance(ty, T.FloatType):
+            return self.float_binop(op, lhs, rhs)
+        if op == "ptr_add" or op == "ptr_sub":
+            if not isinstance(ty, T.RawPtrType):
+                raise CodegenInternalError(f"`{op}` on {ty}")
+            count = rhs
+            if op == "ptr_sub":
+                count = b.sub(ir.Constant(rhs.type, 0), rhs)
+            return self.elem_gep(lhs, self.m.mem_type(ty.pointee), [count])
         if op == "add" or op == "add_wrap":
             return b.add(lhs, rhs)
         if op == "sub" or op == "sub_wrap":
@@ -646,9 +852,37 @@ class FunctionGen:
             return b.icmp_unsigned(pred, lhs, rhs)
         raise CodegenInternalError(f"unknown binary operator `{op}`")
 
+    def float_binop(self, op: str, lhs: ir.Value, rhs: ir.Value) -> ir.Value:
+        """IEEE arithmetic and ordered comparisons (`!=` is unordered: NaN !=
+        NaN), no fast-math flags (decisions D-056)."""
+        b = self.builder
+        if op == "fadd":
+            return b.fadd(lhs, rhs)
+        if op == "fsub":
+            return b.fsub(lhs, rhs)
+        if op == "fmul":
+            return b.fmul(lhs, rhs)
+        if op == "fdiv":
+            return b.fdiv(lhs, rhs)
+        if op == "eq":
+            return b.fcmp_ordered("==", lhs, rhs)
+        if op == "ne":
+            return b.fcmp_unordered("!=", lhs, rhs)
+        if op == "lt":
+            return b.fcmp_ordered("<", lhs, rhs)
+        if op == "le":
+            return b.fcmp_ordered("<=", lhs, rhs)
+        if op == "gt":
+            return b.fcmp_ordered(">", lhs, rhs)
+        if op == "ge":
+            return b.fcmp_ordered(">=", lhs, rhs)
+        raise CodegenInternalError(f"unknown float operator `{op}`")
+
     def unop(self, rv: cir.UnOp) -> ir.Value:
         b = self.builder
         v = self.operand(rv.operand)
+        if rv.op == "fneg":
+            return b.fneg(v)
         if rv.op == "not":
             return b.xor(v, ir.Constant(v.type, 1))
         if rv.op == "bitnot":
@@ -708,7 +942,24 @@ class FunctionGen:
 
     def inst(self, inst: cir.Inst) -> None:
         if isinstance(inst, cir.Assign):
-            value = self.rvalue(inst.value)
+            rv = inst.value
+            if isinstance(rv, cir.RepeatArray):
+                self.repeat_array(rv, self.place_address(inst.dest))
+                return
+            if isinstance(rv, cir.BitCast):
+                self.bit_cast(rv, self.place_address(inst.dest))
+                return
+            dest_ty = self.fn.place_type(inst.dest)
+            if is_indirect(dest_ty):
+                if isinstance(rv, cir.Use):
+                    src = self.operand_address(rv.operand)
+                    self.copy_memory(self.place_address(inst.dest), src, dest_ty, True)
+                    return
+                if isinstance(rv, cir.MakeAggregate) or isinstance(rv, cir.MakeStruct):
+                    self.aggregate_in_place(inst.dest, rv, dest_ty)
+                    return
+                raise CodegenInternalError(f"rvalue {rv!r} of the large aggregate type {dest_ty}")
+            value = self.rvalue(rv)
             self.builder.store(value, self.place_address(inst.dest))
             return
         if isinstance(inst, cir.Call):
@@ -735,15 +986,39 @@ class FunctionGen:
         if len(inst.args) < len(param_types) or (len(inst.args) > len(param_types) and not variadic):
             raise CodegenInternalError(f"call to `{llfn.name}` with {len(inst.args)} arguments")
         args: list[ir.Value] = []
+        sret = isinstance(func, cir.Function) and is_indirect(ret)
+        sret_slot: ir.Value | None = None
+        sret_direct = False
+        if sret:
+            # The callee writes the result here when it returns (D-065).  A
+            # destination behind a reference is resolved after the call, as
+            # for a plain store, so the result goes to a scratch slot first.
+            if inst.dest is not None:
+                sret_direct = True
+                for p in inst.dest.proj:
+                    if isinstance(p, cir.ProjDeref):
+                        sret_direct = False
+            if sret_direct and inst.dest is not None:
+                sret_slot = self.place_address(inst.dest)
+            else:
+                sret_slot = self.entry_alloca(ret, "ret")
+            args.append(self.opaque(sret_slot))
         for i in range(len(inst.args)):
             op = inst.args[i]
             if i < len(param_types):
                 if is_novalue(param_types[i]):
                     continue
+                if isinstance(func, cir.Function) and is_indirect(param_types[i]):
+                    args.append(self.opaque(self.operand_address(op)))
+                    continue
                 args.append(self.operand(op))
             else:
                 args.append(self.variadic_arg(op))
         result = self.builder.call(llfn, args)
+        if sret:
+            if inst.dest is not None and not sret_direct and sret_slot is not None:
+                self.copy_memory(self.place_address(inst.dest), sret_slot, ret, False)
+            return
         if inst.dest is not None and not is_novalue(ret):
             self.builder.store(result, self.place_address(inst.dest))
 
@@ -804,6 +1079,10 @@ class FunctionGen:
             return
         if t.value is None:
             raise CodegenInternalError(f"`return` without a value in `{self.fn.name}`")
+        if self.sret:
+            self.copy_memory(self.llfn.args[0], self.operand_address(t.value), ret, True)
+            b.ret_void()
+            return
         b.ret(self.operand(t.value))
 
 

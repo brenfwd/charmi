@@ -1130,8 +1130,8 @@ class SmokeTests(CodegenTestCase):
             "}\n\n"
             "pub fn main() i32 {\n"
             "    unsafe {\n"
-            '        let _ = write(1, "out\\n", 4)\n'
-            '        let _ = write(2, "err\\n", 4)\n'
+            '        let _ = write(1, "out\\n".ptr, 4)\n'
+            '        let _ = write(2, "err\\n".ptr, 4)\n'
             "    }\n"
             "    3\n"
             "}\n"

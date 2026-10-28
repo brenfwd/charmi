@@ -1087,7 +1087,7 @@ class Parser:
             return ast.IntLit(span=t.span, value=int_value(t.value), suffix=t.suffix)
         if k == "float":
             self.advance()
-            return ast.FloatLit(span=t.span, value=float_value(t.value), suffix=t.suffix)
+            return ast.FloatLit(span=t.span, value=float_value(t.value), suffix=t.suffix, text=float_text(t))
         if k == "str":
             self.advance()
             return ast.StrLit(span=t.span, value=bytes_value(t.value), is_raw=t.is_raw)
@@ -1592,7 +1592,8 @@ class Parser:
                 self.advance()
                 sp2 = self.span_from(start)
                 return ast.LitPat(
-                    span=sp2, value=ast.FloatLit(span=sp2, value=-float_value(n2.value), suffix=n2.suffix)
+                    span=sp2, value=ast.FloatLit(span=sp2, value=-float_value(n2.value), suffix=n2.suffix,
+                                                 text="-" + float_text(n2))
                 )
             self.advance()
             self.fail_expected("a number after `-` in a pattern")
@@ -1682,6 +1683,15 @@ def int_value(v: object) -> int:
     if isinstance(v, int):
         return v
     return 0
+
+
+def float_text(t: Token) -> str:
+    """The digits of a float literal token: its text without the suffix and
+    without `_` separators."""
+    text = t.text
+    if t.suffix is not None and text.endswith(t.suffix):
+        text = text[: len(text) - len(t.suffix)]
+    return text.replace("_", "")
 
 
 def float_value(v: object) -> float:

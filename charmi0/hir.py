@@ -6,6 +6,10 @@ explicit; lowering never has to consult the AST or re-derive types:
 * every expression has ``ty`` (a ``types.Type``, never comptime-only except in
   comptime contexts that lowering does not see) and ``span``;
 * names are resolved to ``HLocal`` objects or function symbols;
+* tuple fields are ``HField`` with the element index (``name`` "0", "1",
+  ...); slice halves are ``HField`` index 0 (``ptr``, ``*T``) and 1 (``len``,
+  ``usize``) of a slice value; array elements are ``HIndex`` (constant index
+  in phase 2a, decisions D-057);
 * method calls are plain ``HCall`` with the receiver adjustment explicit
   (``HAddrOf`` for auto-borrow, ``HDeref`` for auto-deref, the bare place
   for by-value ``self``);
@@ -15,8 +19,8 @@ explicit; lowering never has to consult the AST or re-derive types:
 * implicit coercions are explicit ``HCoerce`` nodes;
 * arithmetic ops carry their checked/wrapping flavour in ``op``.
 
-Value categories: ``HLocalRef``, ``HField`` (of a place), ``HDeref`` are
-*places*; everything else is a value.  Lowering decides copy vs move from the
+Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
+``HDeref`` are *places*; everything else is a value.  Lowering decides copy vs move from the
 type: ``types.is_copyable(ty)`` -> copy, else move.
 
 ``HExprStmt`` marks a value that is discarded (lowering emits ``Discard`` so
@@ -104,6 +108,24 @@ class HExpr:
 @dataclass(eq=False)
 class HIntLit(HExpr):
     value: int  # already range-checked against ty
+    # Written as a char/byte literal ('a' : u32, b'a' : u8).  It has no
+    # implicit conversion (spec 3.4), but `as` converts it to any integer
+    # type containing its value (decisions D-062); sema only.
+    is_char: bool = False
+
+
+@dataclass(eq=False)
+class HFloatLit(HExpr):
+    """A float constant (``ty`` f32/f64; an f32 value is already rounded to
+    f32 precision).  ``comptime_float`` only inside sema (decisions D-056)."""
+
+    value: float
+
+
+@dataclass(eq=False)
+class HNullLit(HExpr):
+    """``null``: the null value of a nullable raw pointer type ``?*T``
+    (decisions D-060)."""
 
 
 @dataclass(eq=False)
@@ -113,7 +135,9 @@ class HBoolLit(HExpr):
 
 @dataclass(eq=False)
 class HStrLit(HExpr):
-    """Checkpoint 1: type ``*u8``; value is NUL-terminated by codegen."""
+    """Type ``&[N]u8`` with ``N = len(value)`` (spec 2, decisions D-055): a
+    shared reference to static bytes.  Codegen stores them NUL-terminated
+    (the NUL is not part of ``N``), so ``s.ptr`` can be passed to C."""
 
     value: bytes
 
@@ -143,6 +167,17 @@ class HField(HExpr):
 
 
 @dataclass(eq=False)
+class HIndex(HExpr):
+    """``base[index]``: element of an array place or value (``base.ty`` is an
+    ``ArrayType``).  Phase 2a: ``index`` is always an ``HIntLit`` of type
+    usize proven ``< base.ty.length`` (decisions D-057); a non-constant index
+    is P005, which stops the pipeline, so lowering never sees one."""
+
+    base: HExpr
+    index: HExpr
+
+
+@dataclass(eq=False)
 class HDeref(HExpr):
     """``*r`` for references (safe) or raw pointers (unsafe only)."""
 
@@ -159,6 +194,59 @@ class HAddrOf(HExpr):
 
 
 @dataclass(eq=False)
+class HRawAddr(HExpr):
+    """``place.ptr`` for an array place: the address of its first element as
+    a raw pointer (``ty`` is ``*T`` or ``*mut T``).  Creates no loan (raw
+    pointers are not tracked by the borrow checker; using one is unsafe)."""
+
+    place: HExpr
+
+
+@dataclass(eq=False)
+class HMakeSlice(HExpr):
+    """A slice ``[]T`` of ``length`` elements starting at element ``start`` of
+    the array that ``ptr`` (a ``&[N]T`` value) points to.  Both the coercion
+    ``&[N]T -> []T`` (``start`` 0, ``length`` N) and ``xs[a..b]`` with
+    constant bounds (``ptr`` = ``HAddrOf(xs)``) produce it (decisions D-058)."""
+
+    ptr: HExpr
+    start: int
+    length: int
+
+
+@dataclass(eq=False)
+class HTupleLit(HExpr):
+    """``(a, b, ...)``: ``ty`` is a ``TupleType``; ``elems[i]`` has type
+    ``ty.elems[i]`` (or ``never``)."""
+
+    elems: list[HExpr]
+
+
+@dataclass(eq=False)
+class HArrayLit(HExpr):
+    """``[a, b, ...]``: ``ty`` is an ``ArrayType`` of ``len(elems)``."""
+
+    elems: list[HExpr]
+
+
+@dataclass(eq=False)
+class HArrayRepeat(HExpr):
+    """``base ** count``: ``base`` is an array ``[M]T`` of a copyable ``T``;
+    ``ty`` is ``[M * count]T`` (spec 9.5 ``[0] ** 4096``)."""
+
+    base: HExpr
+    count: int
+
+
+@dataclass(eq=False)
+class HBitCast(HExpr):
+    """``@bit_cast(T, x)`` (unsafe only): reinterpret the bits of ``expr`` as
+    ``ty``.  Both types are plain data of equal size (decisions D-061)."""
+
+    expr: HExpr
+
+
+@dataclass(eq=False)
 class HCall(HExpr):
     func: "HFunction | HExtern"
     args: list[HExpr]  # receiver first for desugared method calls
@@ -172,10 +260,15 @@ class HCall(HExpr):
 #   "and" "or" "xor"             -- bitwise
 #   "eq" "ne" "lt" "le" "gt" "ge" -- comparisons (signedness from operand type)
 #   "land" "lor"                 -- short-circuit `and`/`or` on bool
+#   "fadd" "fsub" "fmul" "fdiv"  -- IEEE float arithmetic (never traps, D-056)
+#   "ptr_add" "ptr_sub"          -- `p.add(n)` / `p.sub(n)` on a raw pointer
+#                                   (unsafe): lhs ``*T``, rhs usize, result ``*T``
+# "and" "or" "xor" also apply to bool (non-short-circuit, D-062); "eq"/"ne"
+# also to raw pointers and tuples (elementwise, D-059); comparisons to floats.
 BINOPS = {
     "add", "sub", "mul", "add_wrap", "sub_wrap", "mul_wrap", "div", "rem",
     "shl", "shr", "and", "or", "xor", "eq", "ne", "lt", "le", "gt", "ge",
-    "land", "lor",
+    "land", "lor", "fadd", "fsub", "fmul", "fdiv", "ptr_add", "ptr_sub",
 }
 
 
@@ -192,7 +285,7 @@ class HBinary(HExpr):
 
 @dataclass(eq=False)
 class HUnary(HExpr):
-    """op in {"not" (bool), "bitnot" (~), "neg" (proven safe)}."""
+    """op in {"not" (bool), "bitnot" (~), "neg" (proven safe), "fneg" (float)}."""
 
     op: str
     operand: HExpr
@@ -200,7 +293,9 @@ class HUnary(HExpr):
 
 @dataclass(eq=False)
 class HCast(HExpr):
-    """Numeric conversion via ``as`` (lossless widening only)."""
+    """Conversion via ``as`` (lossless only, decisions D-025/D-056/D-060):
+    integer widening, ``bool`` -> integer, integer -> float when exact,
+    ``f32 -> f64``, ``&T`` -> ``*T`` and raw pointer weakening."""
 
     expr: HExpr
 
@@ -209,7 +304,9 @@ class HCast(HExpr):
 class HCoerce(HExpr):
     """Implicit coercion of ``expr`` to ``ty``.  kind in
     {"never" (never -> any), "mut_to_shared" (&mut T -> &T),
-     "array_to_slice", "to_optional", "range_to_int"}."""
+     "ptr" (raw pointer weakening: ``*mut T -> *T``, ``*T -> ?*T``, D-060),
+     "to_optional", "range_to_int" (later phases)}.
+    ``&[N]T -> []T`` is an ``HMakeSlice``, not an HCoerce."""
 
     expr: HExpr
     kind: str
@@ -332,6 +429,14 @@ class HPatWild(HPattern):
 
 
 @dataclass(eq=False)
+class HPatTuple(HPattern):
+    """Destructures a tuple: ``elems[i]`` is the pattern for element i (same
+    arity as ``ty``).  Consumes the value (decisions D-059)."""
+
+    elems: list[HPattern]
+
+
+@dataclass(eq=False)
 class HPatStruct(HPattern):
     """Destructures every field: ``fields[i]`` is the pattern for field i
     (omitted fields in the source become HPatWild).  Consumes the value."""
@@ -345,6 +450,6 @@ def is_place(e: HExpr) -> bool:
         return True
     if isinstance(e, HDeref):
         return True
-    if isinstance(e, HField):
+    if isinstance(e, HField) or isinstance(e, HIndex):
         return is_place(e.base)
     return False

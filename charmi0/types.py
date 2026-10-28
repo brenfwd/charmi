@@ -162,13 +162,22 @@ class RefType(Type):
 
 @dataclass(frozen=True, eq=True)
 class RawPtrType(Type):
-    """``*T`` / ``*mut T``.  Free.  Dereference only in unsafe.  ``nullable`` is ``?*T``."""
+    """``*T`` / ``*mut T``.  Free.  Dereference and arithmetic only in unsafe.
+
+    ``nullable`` is ``?*T`` / ``?*mut T`` (decisions D-060): same
+    representation (null = None, spec 8.3 niche), but a ``*T`` is never null
+    (unsafe code upholds that), so a ``?*T`` must be compared with ``null``
+    and converted before it can be dereferenced or offset."""
 
     pointee: Type
     mut: bool
+    nullable: bool = False
 
     def __str__(self) -> str:
-        return f"*mut {self.pointee}" if self.mut else f"*{self.pointee}"
+        base = f"*mut {self.pointee}" if self.mut else f"*{self.pointee}"
+        if self.nullable:
+            return "?" + base
+        return base
 
 
 @dataclass(frozen=True, eq=True)
@@ -176,6 +185,8 @@ class TupleType(Type):
     elems: tuple[Type, ...]
 
     def __str__(self) -> str:
+        if len(self.elems) == 1:
+            return "(" + str(self.elems[0]) + ",)"  # `(T)` would be a parenthesized `T` (D-059)
         return "(" + ", ".join(str(e) for e in self.elems) + ")"
 
 
@@ -190,7 +201,12 @@ class ArrayType(Type):
 
 @dataclass(frozen=True, eq=True)
 class SliceType(Type):
-    """``[]T``: fat pointer (ptr, len) to borrowed data; always free."""
+    """``[]T``: fat pointer (ptr, len) to borrowed data; always free.
+
+    In memory ``{ ptr, i64 }`` (spec 8.3); CIR addresses the two halves as
+    ``ProjField(0)`` (``.ptr``, type ``*T``) and ``ProjField(1)`` (``.len``,
+    ``usize``).  ``[]mut T`` (``mut=True``) is not accepted by sema yet
+    (phase 2f, decisions D-058)."""
 
     elem: Type
     mut: bool = False
@@ -415,6 +431,21 @@ def _contains_ref(t: Type, visiting: set[int]) -> bool:
     return False
 
 
+def is_float(t: Type) -> bool:
+    return isinstance(t, FloatType)
+
+
+# Arrays with linear (or affine) elements longer than this are tracked by the
+# linearity checker as one opaque node instead of one node per element; sema
+# rejects moving single elements out of them (decisions D-057).
+MAX_TRACKED_ARRAY_LEN = 256
+
+# No value may be larger than `isize.MAX` bytes (like Rust and C's PTRDIFF_MAX):
+# offsets inside it must fit in a signed pointer-sized integer, and LLVM's
+# allocas and GEPs need that.  Sema rejects bigger types with T021 (D-066).
+MAX_OBJECT_SIZE = (1 << 63) - 1
+
+
 def is_zero_sized(t: Type) -> bool:
     if isinstance(t, (VoidType, NeverType)):
         return True
@@ -424,4 +455,133 @@ def is_zero_sized(t: Type) -> bool:
         return all(is_zero_sized(e) for e in t.elems)
     if isinstance(t, ArrayType):
         return t.length == 0 or is_zero_sized(t.elem)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Layout (decisions D-010; 64-bit targets only)
+
+
+def align_of(t: Type) -> int:
+    """ABI alignment in bytes, or -1 if ``t`` has no runtime layout yet."""
+    if isinstance(t, IntType):
+        if t.bits <= 8:
+            return 1
+        if t.bits <= 16:
+            return 2
+        if t.bits <= 32:
+            return 4
+        if t.bits <= 64:
+            return 8
+        return 16
+    if isinstance(t, BoolType):
+        return 1
+    if isinstance(t, FloatType):
+        return t.bits // 8
+    if isinstance(t, (RefType, RawPtrType, SliceType, FnType)):
+        return POINTER_BITS // 8
+    if isinstance(t, (VoidType, NeverType)):
+        return 1
+    if isinstance(t, StructType):
+        best = 1
+        for f in t.fields:
+            a = align_of(f.ty)
+            if a < 0:
+                return -1
+            if a > best:
+                best = a
+        return best
+    if isinstance(t, TupleType):
+        best = 1
+        for e in t.elems:
+            a = align_of(e)
+            if a < 0:
+                return -1
+            if a > best:
+                best = a
+        return best
+    if isinstance(t, ArrayType):
+        return align_of(t.elem)
+    return -1
+
+
+def struct_field_order(st: StructType) -> list[int]:
+    """Declaration indices in memory order: descending alignment, stable for
+    equal alignment; declaration order for ``repr_c`` structs (D-010)."""
+    n = len(st.fields)
+    order: list[int] = []
+    if st.repr_c:
+        for i in range(n):
+            order.append(i)
+        return order
+    aligns: list[int] = []
+    for f in st.fields:
+        aligns.append(align_of(f.ty))
+    distinct: list[int] = []
+    for a in aligns:
+        if a not in distinct:
+            distinct.append(a)
+    distinct.sort(reverse=True)
+    for a in distinct:
+        for i in range(n):
+            if aligns[i] == a:
+                order.append(i)
+    return order
+
+
+def _round_up(n: int, align: int) -> int:
+    if align <= 1:
+        return n
+    return (n + align - 1) // align * align
+
+
+def size_of(t: Type) -> int:
+    """Size in bytes (a multiple of the alignment), or -1 if ``t`` has no
+    runtime layout yet.  Matches the LLVM layout codegen emits: structs in
+    ``struct_field_order``, tuples in declaration order, each field at its
+    alignment."""
+    if isinstance(t, IntType):
+        return _round_up((t.bits + 7) // 8, align_of(t))
+    if isinstance(t, BoolType):
+        return 1
+    if isinstance(t, FloatType):
+        return t.bits // 8
+    if isinstance(t, (RefType, RawPtrType, FnType)):
+        return POINTER_BITS // 8
+    if isinstance(t, SliceType):
+        return 2 * (POINTER_BITS // 8)
+    if isinstance(t, (VoidType, NeverType)):
+        return 0
+    if isinstance(t, (StructType, TupleType)):
+        elems: list[Type] = []
+        if isinstance(t, StructType):
+            for i in struct_field_order(t):
+                elems.append(t.fields[i].ty)
+        else:
+            for e in t.elems:
+                elems.append(e)
+        offset = 0
+        for e in elems:
+            a = align_of(e)
+            sz = size_of(e)
+            if a < 0 or sz < 0:
+                return -1
+            offset = _round_up(offset, a) + sz
+        return _round_up(offset, align_of(t))
+    if isinstance(t, ArrayType):
+        sz = size_of(t.elem)
+        if sz < 0:
+            return -1
+        return t.length * sz
+    return -1
+
+
+def is_plain_data(t: Type) -> bool:
+    """Types ``@bit_cast`` accepts (decisions D-061): integers, floats, raw
+    pointers, and arrays of them -- every bit pattern of the right size is
+    meaningful and there is no padding."""
+    if isinstance(t, (IntType, FloatType, RawPtrType)):
+        return True
+    if isinstance(t, ArrayType):
+        return is_plain_data(t.elem)
     return False

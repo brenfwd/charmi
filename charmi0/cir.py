@@ -8,13 +8,18 @@ Model (MIR-like):
 * A function has numbered **locals** (slots).  Parameters are the first
   ``len(params)`` locals.  User bindings and compiler temporaries are locals
   too (``Local.kind``).
-* A **place** is a local plus projections (``ProjField(index)``,
-  ``ProjDeref()``): ``%s.1``, ``(*%r).0``.
+* A **place** is a local plus projections (``ProjField(index)`` of a
+  struct, tuple or slice, ``ProjIndex(index)`` -- a constant array element,
+  ``ProjDeref()``): ``%s.1``, ``(*%r).0``, ``%xs[2]``.  The two halves of a
+  slice ``{ptr, len}`` are ``ProjField(0)`` (``*T``) and ``ProjField(1)``
+  (``usize``).
 * An **operand** is ``Copy(place)``, ``Move(place)`` or ``Const(value, ty)``.
   Every use of a local's value is explicitly tagged; lowering chooses ``Copy``
   iff ``types.is_copyable(place_ty)``.
-* **Rvalues** compute a value: ``Use``, ``Ref`` (borrow), ``BinOp``, ``UnOp``,
-  ``Cast``, ``MakeStruct``.  Calls are ``Call`` instructions.
+* **Rvalues** compute a value: ``Use``, ``Ref`` (borrow), ``RawAddr`` (raw
+  address, no loan), ``BinOp``, ``UnOp``, ``Cast``, ``BitCast``,
+  ``MakeStruct``, ``MakeAggregate`` (tuples, arrays), ``RepeatArray``,
+  ``MakeSlice``.  Calls are ``Call`` instructions.
 * **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
   ``Discard``, ``Destructure``.
 * **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
@@ -88,11 +93,19 @@ class ProjField:
 
 
 @dataclass(frozen=True)
+class ProjIndex:
+    """Element ``index`` (a constant) of an array (decisions D-057).  For the
+    checkers it is a path element exactly like ``ProjField``."""
+
+    index: int
+
+
+@dataclass(frozen=True)
 class ProjDeref:
     pass
 
 
-Projection = ProjField | ProjDeref
+Projection = ProjField | ProjIndex | ProjDeref
 
 
 @dataclass(frozen=True)
@@ -105,6 +118,9 @@ class Place:
 
     def deref(self) -> "Place":
         return Place(self.local, self.proj + (ProjDeref(),))
+
+    def index(self, index: int) -> "Place":
+        return Place(self.local, self.proj + (ProjIndex(index),))
 
     @property
     def has_deref(self) -> bool:
@@ -133,7 +149,9 @@ class Move:
 
 @dataclass(frozen=True)
 class Const:
-    """value: int (integers, bool as 0/1), bytes (string literal -> *u8), None (void)."""
+    """value: int (integers, bool as 0/1), float (f32/f64; an f32 value is
+    already rounded), bytes (string literal of type ``&[N]u8``: a pointer to
+    static NUL-terminated bytes), None (void, never, ``null`` of a ``?*T``)."""
 
     value: object
     ty: Type
@@ -165,9 +183,21 @@ class Ref:
 
 
 @dataclass(frozen=True)
+class RawAddr:
+    """The address of ``place`` as a raw pointer of type ``ty`` (``.ptr`` of
+    an array: the address of its first element).  Unlike ``Ref`` it creates
+    no loan; the borrow checker treats it as a read of ``place``."""
+
+    place: Place
+    ty: Type
+
+
+@dataclass(frozen=True)
 class BinOp:
     """op: see ``hir.BINOPS`` minus "land"/"lor" (lowered to control flow).
-    ``ty`` is the operand type (comparisons produce bool)."""
+    ``ty`` is the type of ``lhs`` (comparisons produce bool; "ptr_add" /
+    "ptr_sub" produce ``ty`` and take a usize ``rhs``).  "eq"/"ne" never
+    see tuples: lowering expands tuple equality elementwise."""
 
     op: str
     lhs: Operand
@@ -192,12 +222,54 @@ class Cast:
 
 
 @dataclass(frozen=True)
+class BitCast:
+    """``@bit_cast``: the bits of ``operand`` (type ``from_ty``) read as
+    ``to_ty``; both plain data of equal size (decisions D-061)."""
+
+    operand: Operand
+    from_ty: Type
+    to_ty: Type
+
+
+@dataclass(frozen=True)
 class MakeStruct:
     struct: StructType
     fields: tuple[Operand, ...]  # declaration order
 
 
-Rvalue = Use | Ref | BinOp | UnOp | Cast | MakeStruct
+@dataclass(frozen=True)
+class MakeAggregate:
+    """A tuple (``ty`` a ``TupleType``) or array (``ArrayType``) value from
+    its elements, in order."""
+
+    ty: Type
+    fields: tuple[Operand, ...]
+
+
+@dataclass(frozen=True)
+class RepeatArray:
+    """``[M * count]T`` made of ``count`` copies of ``operand`` (an ``[M]T``
+    of a copyable ``T``)."""
+
+    ty: Type
+    operand: Operand
+    count: int
+
+
+@dataclass(frozen=True)
+class MakeSlice:
+    """A slice ``ty`` (``[]T``) of ``len`` elements starting ``start``
+    elements after the address ``ptr`` holds (a ``&[N]T``, ``&T`` or raw
+    pointer).  Its loans are those of ``ptr``."""
+
+    ty: Type
+    ptr: Operand
+    start: Operand
+    len: Operand
+
+
+Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
+          | RepeatArray | MakeSlice)
 
 
 # ---------------------------------------------------------------------------
@@ -339,18 +411,7 @@ class Function:
         """Type of a place, following projections."""
         ty = self.locals[place.local].ty
         for p in place.proj:
-            if isinstance(p, ProjDeref):
-                if isinstance(ty, (T.RefType, T.RawPtrType)):
-                    ty = ty.pointee
-                else:
-                    raise TypeError(f"deref of non-pointer type {ty}")
-            else:
-                if isinstance(ty, StructType):
-                    ty = ty.fields[p.index].ty
-                elif isinstance(ty, T.TupleType):
-                    ty = ty.elems[p.index]
-                else:
-                    raise TypeError(f"field projection on {ty}")
+            ty = projected_type(ty, p)
         return ty
 
     def operand_type(self, op: Operand) -> Type:
@@ -378,6 +439,27 @@ class Function:
             for s in b.successors:
                 preds[s.id].append(b)
         return preds
+
+
+def projected_type(ty: Type, p: Projection) -> Type:
+    """The type of projection ``p`` applied to a place of type ``ty``."""
+    if isinstance(p, ProjDeref):
+        if isinstance(ty, (T.RefType, T.RawPtrType)):
+            return ty.pointee
+        raise TypeError(f"deref of non-pointer type {ty}")
+    if isinstance(p, ProjIndex):
+        if isinstance(ty, T.ArrayType):
+            return ty.elem
+        raise TypeError(f"index projection on {ty}")
+    if isinstance(ty, StructType):
+        return ty.fields[p.index].ty
+    if isinstance(ty, T.TupleType):
+        return ty.elems[p.index]
+    if isinstance(ty, T.SliceType):
+        if p.index == 0:
+            return T.RawPtrType(ty.elem, ty.mut)
+        return T.USIZE
+    raise TypeError(f"field projection on {ty}")
 
 
 @dataclass
@@ -435,6 +517,8 @@ def fmt_place(fn: Function, p: Place) -> str:
     for pr in p.proj:
         if isinstance(pr, ProjDeref):
             s = f"(*{s})"
+        elif isinstance(pr, ProjIndex):
+            s = f"{s}[{pr.index}]"
         else:
             s = f"{s}.{pr.name or pr.index}"
     return s
@@ -449,6 +533,8 @@ def fmt_operand(fn: Function, op: Operand) -> str:
     if isinstance(v, bytes):
         return f"const {v!r}: {op.ty}"
     if v is None:
+        if isinstance(op.ty, T.RawPtrType):
+            return f"const null: {op.ty}"
         return "const {}"
     return f"const {v}: {op.ty}"
 
@@ -467,6 +553,18 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         return f"cast {fmt_operand(fn, rv.operand)} : {rv.from_ty} -> {rv.to_ty}"
     if isinstance(rv, MakeStruct):
         return f"make_struct {rv.struct.name} (" + ", ".join(fmt_operand(fn, o) for o in rv.fields) + ")"
+    if isinstance(rv, RawAddr):
+        return f"raw_addr {fmt_place(fn, rv.place)} : {rv.ty}"
+    if isinstance(rv, BitCast):
+        return f"bit_cast {fmt_operand(fn, rv.operand)} : {rv.from_ty} -> {rv.to_ty}"
+    if isinstance(rv, MakeAggregate):
+        kind = "make_tuple" if isinstance(rv.ty, T.TupleType) else "make_array"
+        return f"{kind} {rv.ty} (" + ", ".join(fmt_operand(fn, o) for o in rv.fields) + ")"
+    if isinstance(rv, RepeatArray):
+        return f"repeat_array {fmt_operand(fn, rv.operand)} ** {rv.count} : {rv.ty}"
+    if isinstance(rv, MakeSlice):
+        return (f"make_slice {fmt_operand(fn, rv.ptr)} + {fmt_operand(fn, rv.start)}, "
+                f"len {fmt_operand(fn, rv.len)} : {rv.ty}")
     raise TypeError(rv)
 
 

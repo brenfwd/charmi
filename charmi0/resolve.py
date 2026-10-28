@@ -67,23 +67,28 @@ CONST_DONE = 2
 
 
 class ConstValue:
-    """The value of a ``const`` item: an integer, a bool, or a type.
+    """The value of a ``const`` item: an integer, a float, a bool, or a type.
 
-    kind in {"int", "bool", "type", "error"}.  For "int", ``ty`` is the
-    constant's type (``comptime_int`` if unannotated, decisions D-003).
+    kind in {"int", "float", "bool", "type", "error"}.  For "int" and
+    "float", ``ty`` is the constant's type (``comptime_int`` /
+    ``comptime_float`` if unannotated, decisions D-003, D-056).
     """
 
     def __init__(self, kind: str, ty: T.Type | None, int_value: int = 0,
-                 bool_value: bool = False, type_value: T.Type | None = None):
+                 bool_value: bool = False, type_value: T.Type | None = None,
+                 float_value: float = 0.0):
         self.kind = kind
         self.ty = ty
         self.int_value = int_value
         self.bool_value = bool_value
         self.type_value = type_value
+        self.float_value = float_value
 
     def __repr__(self) -> str:
         if self.kind == "int":
             return f"<const int {self.int_value}: {self.ty}>"
+        if self.kind == "float":
+            return f"<const float {self.float_value}: {self.ty}>"
         if self.kind == "bool":
             return f"<const bool {self.bool_value}>"
         if self.kind == "type":

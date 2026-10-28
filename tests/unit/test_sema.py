@@ -107,15 +107,84 @@ class HirValidator:
         if isinstance(h, hir.HIntLit):
             if isinstance(h.ty, T.IntType) and not h.ty.contains(h.value):
                 self.bad(f"literal {h.value} out of range for {h.ty}")
+            elif not isinstance(h.ty, T.IntType):
+                self.bad(f"HIntLit of type {h.ty}")
+        elif isinstance(h, hir.HFloatLit):
+            if not isinstance(h.ty, T.FloatType):
+                self.bad(f"HFloatLit of type {h.ty}")
+        elif isinstance(h, hir.HNullLit):
+            if not isinstance(h.ty, T.RawPtrType) or not h.ty.nullable:
+                self.bad(f"null of type {h.ty}")
+        elif isinstance(h, hir.HStrLit):
+            want = T.RefType(T.ArrayType(T.U8, len(h.value)), False)
+            if h.ty != want:
+                self.bad(f"string literal of type {h.ty}")
         elif isinstance(h, hir.HLocalRef):
             self.local(h.local)
         elif isinstance(h, hir.HField):
             self.expr(h.base)
             st = h.base.ty
-            if not isinstance(st, T.StructType):
-                self.bad(f"HField base is not a struct: {st}")
-            elif st.fields[h.index].ty != h.ty or st.fields[h.index].name != h.name:
-                self.bad("HField index/type mismatch")
+            if isinstance(st, T.StructType):
+                if st.fields[h.index].ty != h.ty or st.fields[h.index].name != h.name:
+                    self.bad("HField index/type mismatch")
+            elif isinstance(st, T.TupleType):
+                if st.elems[h.index] != h.ty or h.name != str(h.index):
+                    self.bad("HField tuple index/type mismatch")
+            elif isinstance(st, T.SliceType):
+                want = T.RawPtrType(st.elem, False) if h.index == 0 else T.USIZE
+                if h.ty != want or h.name != ("ptr" if h.index == 0 else "len"):
+                    self.bad("HField slice half mismatch")
+            else:
+                self.bad(f"HField base is not a struct, tuple or slice: {st}")
+        elif isinstance(h, hir.HIndex):
+            self.expr(h.base)
+            self.expr(h.index)
+            if not isinstance(h.base.ty, T.ArrayType) or h.base.ty.elem != h.ty:
+                self.bad(f"HIndex of {h.base.ty} typed {h.ty}")
+            elif not isinstance(h.index, hir.HIntLit) or not (0 <= h.index.value < h.base.ty.length):
+                self.bad("HIndex index is not a constant in range")
+        elif isinstance(h, hir.HTupleLit):
+            for el in h.elems:
+                self.expr(el)
+            if not isinstance(h.ty, T.TupleType) or len(h.ty.elems) != len(h.elems):
+                self.bad(f"tuple literal of type {h.ty}")
+            else:
+                for i, el in enumerate(h.elems):
+                    if el.ty != h.ty.elems[i] and not isinstance(el.ty, T.NeverType):
+                        self.bad(f"tuple element {i} type {el.ty} vs {h.ty.elems[i]}")
+        elif isinstance(h, hir.HArrayLit):
+            for el in h.elems:
+                self.expr(el)
+            if not isinstance(h.ty, T.ArrayType) or h.ty.length != len(h.elems):
+                self.bad(f"array literal of type {h.ty}")
+            else:
+                for el in h.elems:
+                    if el.ty != h.ty.elem and not isinstance(el.ty, T.NeverType):
+                        self.bad(f"array element type {el.ty} vs {h.ty.elem}")
+        elif isinstance(h, hir.HArrayRepeat):
+            self.expr(h.base)
+            bt = h.base.ty
+            if (not isinstance(bt, T.ArrayType) or not isinstance(h.ty, T.ArrayType)
+                    or h.ty.length != bt.length * h.count or h.ty.elem != bt.elem
+                    or not T.is_copyable(bt.elem)):
+                self.bad(f"array repetition {bt} ** {h.count} typed {h.ty}")
+        elif isinstance(h, hir.HMakeSlice):
+            self.expr(h.ptr)
+            pt = h.ptr.ty
+            if (not isinstance(h.ty, T.SliceType) or not isinstance(pt, T.RefType)
+                    or not isinstance(pt.pointee, T.ArrayType) or pt.pointee.elem != h.ty.elem
+                    or h.start < 0 or h.length < 0 or h.start + h.length > pt.pointee.length):
+                self.bad(f"slice {h.ty} of {pt} [{h.start}, +{h.length})")
+        elif isinstance(h, hir.HRawAddr):
+            self.expr(h.place)
+            if (not hir.is_place(h.place) or not isinstance(h.place.ty, T.ArrayType)
+                    or not isinstance(h.ty, T.RawPtrType) or h.ty.pointee != h.place.ty.elem):
+                self.bad(f"raw address {h.ty} of {h.place.ty}")
+        elif isinstance(h, hir.HBitCast):
+            self.expr(h.expr)
+            if (not T.is_plain_data(h.ty) or not T.is_plain_data(h.expr.ty)
+                    or T.size_of(h.ty) != T.size_of(h.expr.ty)):
+                self.bad(f"bit cast {h.expr.ty} -> {h.ty}")
         elif isinstance(h, hir.HDeref):
             self.expr(h.base)
             if not isinstance(h.base.ty, (T.RefType, T.RawPtrType)):
@@ -137,7 +206,10 @@ class HirValidator:
                 self.bad(f"unknown binop {h.op}")
             self.expr(h.lhs)
             self.expr(h.rhs)
-            if h.lhs.ty != h.rhs.ty:
+            if h.op == "ptr_add" or h.op == "ptr_sub":
+                if not isinstance(h.lhs.ty, T.RawPtrType) or h.rhs.ty != T.USIZE or h.ty != h.lhs.ty:
+                    self.bad(f"pointer arithmetic on {h.lhs.ty} by {h.rhs.ty}")
+            elif h.lhs.ty != h.rhs.ty:
                 self.bad(f"binop operand types differ: {h.lhs.ty} vs {h.rhs.ty}")
         elif isinstance(h, hir.HUnary):
             self.expr(h.operand)
@@ -145,7 +217,7 @@ class HirValidator:
             self.expr(h.expr)
         elif isinstance(h, hir.HCoerce):
             self.expr(h.expr)
-            if h.kind not in ("never", "mut_to_shared", "array_to_slice", "to_optional", "range_to_int"):
+            if h.kind not in ("never", "mut_to_shared", "ptr", "to_optional", "range_to_int"):
                 self.bad(f"unknown coercion {h.kind}")
         elif isinstance(h, hir.HStructLit):
             if len(h.fields) != len(h.struct.fields):
@@ -203,6 +275,11 @@ class HirValidator:
         elif isinstance(p, hir.HPatStruct):
             for sub in p.fields:
                 self.pattern(sub)
+        elif isinstance(p, hir.HPatTuple):
+            if not isinstance(p.ty, T.TupleType) or len(p.ty.elems) != len(p.elems):
+                self.bad(f"tuple pattern of type {p.ty}")
+            for sub in p.elems:
+                self.pattern(sub)
 
 
 def iter_exprs(h):
@@ -250,6 +327,18 @@ def iter_exprs(h):
             stack.append(x.place)
         elif isinstance(x, hir.HStructLit):
             stack.extend(x.fields)
+        elif isinstance(x, (hir.HTupleLit, hir.HArrayLit)):
+            stack.extend(x.elems)
+        elif isinstance(x, hir.HIndex):
+            stack.extend([x.base, x.index])
+        elif isinstance(x, hir.HArrayRepeat):
+            stack.append(x.base)
+        elif isinstance(x, hir.HMakeSlice):
+            stack.append(x.ptr)
+        elif isinstance(x, hir.HRawAddr):
+            stack.append(x.place)
+        elif isinstance(x, hir.HBitCast):
+            stack.append(x.expr)
     return out
 
 
@@ -459,11 +548,9 @@ class TypeEvalTests(SemaTestCase):
 
     def test_unsupported_types_t015(self):
         self.expect("""
-            fn a(x: f64) void {}             // <- T015
-            fn b(x: []u8) void {}            // <- T015
-            fn c(x: [4]u8) void {}           // <- T015
+            fn a(x: f64, y: []u8, z: [4]u8, w: (i32, i32), v: ?*u8) void {}
+            fn b(x: []mut u8) void {}        // <- T015
             fn d(x: ?i32) void {}            // <- T015
-            fn e(x: (i32, i32)) void {}      // <- T015
             fn g(x: fn(i32) i32) void {}     // <- T015
             fn h(x: struct { a: i32 }) void {}   // <- T015
             """)
@@ -724,7 +811,7 @@ class LiteralTests(SemaTestCase):
         self.assertEqual(self.let_init(f, "c").ty, T.BOOL)
         d = self.let_init(f, "d")
         self.assertIsInstance(d, hir.HStrLit)
-        self.assertEqual(d.ty, T.RawPtrType(T.U8, False))
+        self.assertEqual(d.ty, T.RefType(T.ArrayType(T.U8, 2), False))
         self.assertEqual(d.value, b"hi")
         e = self.let_init(f, "e")
         self.assertIsInstance(e, hir.HVoidLit)
@@ -948,12 +1035,12 @@ class BlockUnsafeTests(SemaTestCase):
             extern "c" { fn puts(s: *u8) i32 }
             unsafe fn raw(p: *u8) u8 { *p }
             fn f(p: *u8) u8 {
-                let a = unsafe { puts("x") }
+                let a = unsafe { puts("x".ptr) }
                 let b = { let t = 1
                           t +% 1 }
                 unsafe { raw(p) }
             }
-            unsafe fn g() void { puts("y") }
+            unsafe fn g() void { puts("y".ptr) }
             """)
         f = self.fn(prog, "f")
         a = self.let_init(f, "a")
@@ -967,8 +1054,9 @@ class BlockUnsafeTests(SemaTestCase):
             extern "c" { fn puts(s: *u8) i32 }
             unsafe fn raw() void {}
             fn f(p: *u8) u8 {
-                puts("x")                  // <- U001
+                puts(p)                    // <- U001
                 raw()                      // <- U001
+                let n = "x".ptr            // safe: making a pointer (D-060)
                 *p                         // <- U001
             }
             """)
@@ -980,7 +1068,7 @@ class CallTests(SemaTestCase):
             extern "c" { fn printf(fmt: *u8, ...) i32 }
             fn add(a: u64, b: u64) u64 { a +% b }
             fn f() u64 {
-                unsafe { printf("%d %d %s\\n", 1, 2u8, "s") }
+                unsafe { printf("%d %d %s %f\\n".ptr, 1, 2u8, "s".ptr, 1.5) }
                 add(1, 2)
             }
             """)
@@ -988,7 +1076,7 @@ class CallTests(SemaTestCase):
         calls = self.find(f, hir.HCall)
         pf = [c for c in calls if isinstance(c.func, hir.HExtern)][0]
         self.assertEqual([a.ty for a in pf.args],
-                         [T.RawPtrType(T.U8, False), T.I32, T.U8, T.RawPtrType(T.U8, False)])
+                         [T.RawPtrType(T.U8, False), T.I32, T.U8, T.RawPtrType(T.U8, False), T.F64])
         ad = [c for c in calls if isinstance(c.func, hir.HFunction)][0]
         self.assertEqual([a.ty for a in ad.args], [T.U64, T.U64])
         self.assertIs(ad.func, self.fn(prog, "add"))
@@ -1003,8 +1091,9 @@ class CallTests(SemaTestCase):
                 add(1, 2, 3)                   // <- T002
                 add(x, 1)                      // <- T001
                 unsafe { printf() }            // <- T002
-                unsafe { printf("%d", p) }     // <- T001
-                unsafe { printf("%d", true) }  // <- T001
+                unsafe { printf("%d".ptr, p) }     // <- T001
+                unsafe { printf("%d".ptr, true) }  // <- T001
+                unsafe { printf("%d") }        // <- T001
                 x(1)                           // <- T003
                 nothere(1)                     // <- N001
                 add                            // <- T015
@@ -1277,7 +1366,8 @@ class OperatorTests(SemaTestCase):
                 let y = a == b               // <- T007
                 let z = c +% c               // <- T007
                 let w = c < c                // <- T007
-                let v = c & c                // <- T007
+                let v = c & c
+                let v2 = c ^ 1               // <- T007
                 let u = a << b               // <- T007
                 let t = -c                   // <- T007
                 let s = ~c                   // <- T007
@@ -1391,7 +1481,9 @@ class CastTests(SemaTestCase):
                 let w = a as u8              // <- T012
                 let x = a as u32             // <- T012
                 let y = b as i32             // <- T012
-                let z = c as i32             // <- T012
+                let z = c as i32
+                let z2 = 1.5 as i32          // <- T012
+                let z3 = a as f32            // <- T012
                 let v = p as i32             // <- T012
                 let u = 300 as u8            // <- T004
                 let t = 1 as bool            // <- T012
@@ -1466,18 +1558,12 @@ class UnsupportedTests(SemaTestCase):
                 let c = fn || () void { }                // <- T015
                 defer { }                                // <- T015
                 let d = comptime { 1 }                   // <- T015
-                let e = [1, 2]                           // <- T015
-                let g = (1, 2)                           // <- T015
-                let h = 1.5                              // <- T015
                 let k = @This()                          // <- T015
-                let (m, n) = (1, 2)                      // <- T015 T015
-                let o = m +% n
                 let p = E.A
-                let q = null                             // <- T015
+                let q: ?i32 = null                       // <- T015
                 let r = x?                               // <- T015
-                let s = x[0]                             // <- T015
-                let t = x[0..1]                          // <- T015
                 let u = try x                            // <- T015
+                let v = 0..3                             // <- T015
             }
             """)
 
@@ -1585,8 +1671,8 @@ class InvariantTests(SemaTestCase):
                     c.bump()
                 }
                 unsafe {
-                    puts("Hello, Charmi!")
-                    printf("%llu %u\\n", fib(10), pick(true))
+                    puts("Hello, Charmi!".ptr)
+                    printf("%llu %u\\n".ptr, fib(10), pick(true))
                 }
                 if v == 6 { 0 } else { 1 }
             }

@@ -10,8 +10,10 @@ Model
 A local is *tracked* if its type is linear or affine (``&mut T`` or an
 aggregate holding one, decisions D-006).  Every tracked local is expanded
 into the **nodes** of its type tree: the local itself (path ``()``), each
-struct/tuple field (``(0,)``), fields of fields (``(0, 1)``), and so on down
-to non-aggregate leaves.  Each node has a status:
+struct/tuple field (``(0,)``) and array element (``ProjIndex``, also a path
+element; arrays of at most ``types.MAX_TRACKED_ARRAY_LEN`` elements,
+decisions D-057), fields of fields (``(0, 1)``), and so on down to
+non-aggregate leaves.  Each node has a status:
 
 * ``UNINIT`` -- no value (before the initializing assignment, after
   ``StorageDead``);
@@ -44,6 +46,12 @@ Transfer rules (operands are processed left to right, then the destination):
   L002: assignment into a consumed value); a ``LIVE`` obligation in the
   subtree of ``p`` is L005; then the subtree becomes ``LIVE``.  Assigning a
   linear value through a reference always overwrites a live value: L005.
+* Opaque nodes (arrays of more than ``types.MAX_TRACKED_ARRAY_LEN``
+  non-copyable elements, nesting deeper than ``MAX_NODE_DEPTH``) have no
+  child nodes.  Assigning a strict part of one changes no status: the node
+  and its ancestors must be ``LIVE`` (L002), and a linear part is L005.
+  Moving or destructuring a strict part of one that holds linear values is
+  D003, an implementation limit (decisions D-064).
 * ``Discard(op)``: a use of ``op``; L006 if the value is linear.
 * ``Destructure(p)``: ``p`` itself must be ``LIVE`` (else L002); a ``LIVE``
   obligation strictly inside ``p`` is L006 (a linear field bound to ``_``);
@@ -82,8 +90,10 @@ UNINIT = 0
 LIVE = 1
 MOVED = 2
 
-# Struct nesting deeper than this is treated as an opaque leaf (sema rejects
-# infinitely sized types, so this only guards against malformed input).
+# Aggregates nested deeper than this are one opaque node, like arrays of more
+# than ``types.MAX_TRACKED_ARRAY_LEN`` non-copyable elements: parts of an
+# opaque node can be read and assigned, but not moved out (D003; decisions
+# D-064).
 MAX_NODE_DEPTH = 64
 
 # Safety net for the fixpoint iteration; the lattice has finite height, so
@@ -142,7 +152,9 @@ def check_terminators(fn: cir.Function, order: list[cir.BasicBlock]) -> None:
 
 
 def place_path(place: cir.Place) -> tuple[tuple[int, ...], bool]:
-    """Field-index path of ``place`` up to its first deref, and whether it derefs."""
+    """Field/element-index path of ``place`` up to its first deref, and
+    whether it derefs (``ProjField`` and ``ProjIndex`` are path elements
+    alike: a type is either a struct/tuple or an array)."""
     path: list[int] = []
     for p in place.proj:
         if isinstance(p, cir.ProjDeref):
@@ -167,7 +179,9 @@ def place_name(fn: cir.Function, place: cir.Place) -> str:
             if not simple:
                 s = "(" + s + ")"
                 simple = True
-            if p.name:
+            if isinstance(p, cir.ProjIndex):
+                s = s + "[" + str(p.index) + "]"
+            elif p.name:
                 s = s + "." + p.name
             else:
                 s = s + "." + str(p.index)
@@ -273,6 +287,16 @@ def build_nodes(ty: T.Type, path: tuple[int, ...], display: str, out: list[Node]
         i = 0
         for e in ty.elems:
             build_nodes(e, path + (i,), display + "." + str(i), out, depth + 1)
+            i += 1
+        return
+    if (isinstance(ty, T.ArrayType) and depth < MAX_NODE_DEPTH and ty.length <= T.MAX_TRACKED_ARRAY_LEN
+            and not T.is_copyable(ty.elem)):
+        # One node per element (decisions D-057); like a tuple, the array
+        # itself is no obligation, its linear elements are.
+        out.append(Node(path, ty, False, display))
+        i = 0
+        while i < ty.length:
+            build_nodes(ty.elem, path + (i,), display + "[" + str(i) + "]", out, depth + 1)
             i += 1
         return
     out.append(Node(path, ty, T.is_linear(ty), display))
@@ -512,8 +536,31 @@ class _FnChecker:
         ok = self.check_available(st, ti, path, span, "used")
         if isinstance(op, cir.Move) and not copyable and not st.conflict[ti]:
             tr = self.tracked[ti]
-            self.mark_moved(st, ti, tr.subtree(tr.effective_path(path)), span)
+            eff = tr.effective_path(path)
+            if eff != path:
+                self.check_untracked_move(tr, eff, place, span, "moved")
+            self.mark_moved(st, ti, tr.subtree(eff), span)
         return ok and not st.conflict[ti]
+
+    def check_untracked_move(self, tr: Tracked, eff: tuple[int, ...], place: cir.Place,
+                             span: Span | None, verb: str) -> None:
+        """``place`` is a strict part of the opaque node at ``eff`` (an array
+        of more than ``types.MAX_TRACKED_ARRAY_LEN`` non-copyable elements, or
+        nesting deeper than ``MAX_NODE_DEPTH``; decisions D-057, D-064).
+        Moving it out cannot be tracked: the rest of the node would silently
+        count as consumed, so a node holding linear values is D003 (sema
+        reports T015 first for array elements)."""
+        k = tr.node_at(eff)
+        if not T.is_linear(tr.nodes[k].ty):
+            return  # affine only: treating the whole node as moved is conservative
+        self.error("D003", tr, span,
+                   "`" + place_name(self.fn, place) + "` cannot be " + verb + " on its own: the linearity checker "
+                   "tracks " + self.name_of(tr, k) + " only as a whole",
+                   label="part moved out here",
+                   help="the parts of arrays of more than " + str(T.MAX_TRACKED_ARRAY_LEN)
+                        + " non-copyable elements and of values nested more than " + str(MAX_NODE_DEPTH)
+                        + " levels deep are not tracked one by one (decisions D-057, D-064); move the "
+                        "whole value instead")
 
     def use_borrow(self, st: FnState, place: cir.Place, span: Span | None) -> None:
         path, _through_deref = place_path(place)
@@ -533,9 +580,19 @@ class _FnChecker:
             self.use_operand(st, rv.operand, span)
         elif isinstance(rv, cir.Cast):
             self.use_operand(st, rv.operand, span)
-        elif isinstance(rv, cir.MakeStruct):
+        elif isinstance(rv, cir.MakeStruct) or isinstance(rv, cir.MakeAggregate):
             for f in rv.fields:
                 self.use_operand(st, f, span)
+        elif isinstance(rv, cir.RepeatArray):
+            self.use_operand(st, rv.operand, span)
+        elif isinstance(rv, cir.MakeSlice):
+            self.use_operand(st, rv.ptr, span)
+            self.use_operand(st, rv.start, span)
+            self.use_operand(st, rv.len, span)
+        elif isinstance(rv, cir.RawAddr):
+            self.use_borrow(st, rv.place, span)
+        elif isinstance(rv, cir.BitCast):
+            self.use_operand(st, rv.operand, span)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -563,6 +620,9 @@ class _FnChecker:
             return
         eff = tr.effective_path(path)
         row = st.status[ti]
+        if eff != path:
+            self.assign_untracked_part(st, tr, eff, dest, span)
+            return
         for k in tr.strict_ancestors(eff):
             if row[k] != LIVE:
                 anc = tr.nodes[k]
@@ -582,6 +642,39 @@ class _FnChecker:
                        label="old value would be dropped here",
                        help="consume " + self.name_of(tr, k) + " before assigning a new value")
         self.set_nodes(st, ti, sub, LIVE)
+
+    def assign_untracked_part(self, st: FnState, tr: Tracked, eff: tuple[int, ...], dest: cir.Place,
+                              span: Span | None) -> None:
+        """Assignment to a strict part of the opaque node at ``eff`` (see
+        ``check_untracked_move``).  The node is one status for all its parts,
+        so the assignment changes no status: the node and its ancestors must
+        hold a value (L002 otherwise: re-initializing one part of a consumed
+        value must not revive the rest), and the assigned part, which then
+        holds a value, is overwritten (L005 if it is linear; decisions D-064)."""
+        row = st.status[tr.index]
+        k_eff = tr.node_at(eff)
+        chain = tr.strict_ancestors(eff)
+        chain.append(k_eff)
+        for k in chain:
+            if row[k] != LIVE:
+                anc = tr.nodes[k]
+                if row[k] == UNINIT:
+                    msg = "assignment to a part of " + self.describe(tr, k) + " before it is initialized"
+                else:
+                    msg = "assignment to a part of " + self.describe(tr, k) + " after it was consumed"
+                extra = None
+                if row[k] == MOVED:
+                    extra = self.consumed_label(tr, st, k)
+                self.error("L002", tr, span, msg, label="`" + anc.display + "` holds no value here"
+                           if tr.named else "the value holds nothing here", extra=extra)
+                return
+        ty = self.fn.place_type(dest)
+        if T.is_linear(ty):
+            self.error("L005", tr, span,
+                       "assignment overwrites `" + place_name(self.fn, dest) + "`, a linear part of "
+                       + self.describe(tr, k_eff) + " that has not been consumed",
+                       label="old value would be dropped here",
+                       help="consume `" + place_name(self.fn, dest) + "` before assigning a new value")
 
     # -- instructions -----------------------------------------------------------
 
@@ -663,6 +756,8 @@ class _FnChecker:
         if not ok:
             # The struct (or an enclosing one) was already consumed: L002.
             self.check_available(st, ti, eff, span, "destructured")
+        elif eff != path:
+            self.check_untracked_move(tr, eff, place, span, "destructured")
         else:
             sub = tr.subtree(eff)
             inner: list[int] = []

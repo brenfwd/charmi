@@ -160,6 +160,7 @@ ERROR_CODES: dict[str, str] = {
     "T018": "type cannot be inferred",
     "T019": "recursive struct type has infinite size",
     "T020": "invalid struct field type",
+    "T021": "type is too large: its size exceeds `isize.MAX` bytes",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations
@@ -197,7 +198,7 @@ ERROR_CODES: dict[str, str] = {
     # Driver
     "D001": "cannot read input file",
     "D002": "linker or LLVM failure",
-    "D003": "program exceeds a compiler implementation limit (nesting too deep)",
+    "D003": "program exceeds a compiler implementation limit (nesting too deep, value too large to track)",
     "I001": "internal compiler error",
 }
 

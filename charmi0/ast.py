@@ -154,6 +154,9 @@ class IntLit(Expr):
 class FloatLit(Expr):
     value: float
     suffix: str | None = None
+    # The literal as written, without `_` and suffix (`"1.5e10"`), so sema
+    # can round it exactly to `f32` (decisions D-056); "" if unknown.
+    text: str = ""
 
 
 @dataclass(eq=False)

@@ -51,6 +51,8 @@ base ``r``, so it never conflicts with the loan ``r`` holds on its referent):
   replaces the pointer, not the memory the reborrow points to)
 * move of a linear place while any loan is live: L008; of an affine place
   (``&mut``): B002
+* ``RawAddr(p)`` (``.ptr`` of an array) creates no loan: raw pointers are
+  not tracked (using one is unsafe); it is checked as a read of ``p``
 * ``StorageDead(l)`` while a loan on ``l``'s own storage is live: B003
 * ``Return`` while the returned value or SINK holds a loan on a temporary's
   own storage (temporaries have no StorageDead): B003 at the return
@@ -282,15 +284,27 @@ class _FnChecker:
             if T.contains_ref(rv.to_ty):
                 return self.operand_loans(h, rv.operand)
             return set()
-        if isinstance(rv, cir.MakeStruct):
+        if isinstance(rv, cir.MakeStruct) or isinstance(rv, cir.MakeAggregate):
             out = set()
             for f in rv.fields:
                 for l in self.operand_loans(h, f):
                     out.add(l)
             return out
-        if isinstance(rv, (cir.BinOp, cir.UnOp)):
+        if isinstance(rv, cir.RepeatArray):
+            return self.operand_loans(h, rv.operand)
+        if isinstance(rv, cir.MakeSlice):
+            # The slice points where `ptr` points (decisions D-058).
+            return self.ptr_loans(h, rv.ptr)
+        if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast)):
             return set()
         raise TypeError(f"unknown rvalue {rv!r}")
+
+    def ptr_loans(self, h: dict[int, set[int]], op: cir.Operand) -> set[int]:
+        """Loans of the pointer operand of a ``MakeSlice`` (any reference or
+        slice; a raw pointer or a constant string holds none)."""
+        if isinstance(op, cir.Const):
+            return set()
+        return self.held(h, op.place.local)
 
     def write_holds(self, h: dict[int, set[int]], dest: cir.Place, new: set[int]) -> None:
         if dest.has_deref:
@@ -412,9 +426,19 @@ class _FnChecker:
             self.operand_use(rv.operand, uses)
         elif isinstance(rv, cir.Cast):
             self.operand_use(rv.operand, uses)
-        elif isinstance(rv, cir.MakeStruct):
+        elif isinstance(rv, cir.MakeStruct) or isinstance(rv, cir.MakeAggregate):
             for f in rv.fields:
                 self.operand_use(f, uses)
+        elif isinstance(rv, cir.RepeatArray):
+            self.operand_use(rv.operand, uses)
+        elif isinstance(rv, cir.MakeSlice):
+            self.operand_use(rv.ptr, uses)
+            self.operand_use(rv.start, uses)
+            self.operand_use(rv.len, uses)
+        elif isinstance(rv, cir.RawAddr):
+            uses.append(rv.place.local)
+        elif isinstance(rv, cir.BitCast):
+            self.operand_use(rv.operand, uses)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -647,9 +671,19 @@ class _FnChecker:
             self.check_operand(rv.operand, live_loans, span, reserved)
         elif isinstance(rv, cir.Cast):
             self.check_operand(rv.operand, live_loans, span, reserved)
-        elif isinstance(rv, cir.MakeStruct):
+        elif isinstance(rv, cir.MakeStruct) or isinstance(rv, cir.MakeAggregate):
             for f in rv.fields:
                 self.check_operand(f, live_loans, span, reserved)
+        elif isinstance(rv, cir.RepeatArray):
+            self.check_operand(rv.operand, live_loans, span, reserved)
+        elif isinstance(rv, cir.MakeSlice):
+            self.check_operand(rv.ptr, live_loans, span, reserved)
+            self.check_operand(rv.start, live_loans, span, reserved)
+            self.check_operand(rv.len, live_loans, span, reserved)
+        elif isinstance(rv, cir.RawAddr):
+            self.check_access(rv.place, READ, live_loans, span, reserved)
+        elif isinstance(rv, cir.BitCast):
+            self.check_operand(rv.operand, live_loans, span, reserved)
 
     def check_activation(self, h: dict[int, set[int]], inst: cir.Call, before: set[int]) -> None:
         """A call consuming the temporary of a reserved receiver borrow

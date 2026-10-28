@@ -46,6 +46,12 @@ a user local that is moved there, D-049) so that the early exit's
 StorageDead reports it (L001) at the exit.  ``place op= v`` evaluates ``v``
 first (D-050); reading a ``never`` place jumps to an empty infinite loop
 (D-051).
+
+Phase 2a: tuple and array literals become ``MakeAggregate``, ``[x] ** N``
+``RepeatArray``, constant array indices ``ProjIndex`` (D-057), slices
+``MakeSlice`` over a borrow of the array (D-058), ``.ptr`` of an array
+``RawAddr``, ``@bit_cast`` ``BitCast`` (D-061); tuple patterns destructure
+like struct patterns and tuple ``==``/``!=`` is expanded elementwise (D-059).
 """
 
 from __future__ import annotations
@@ -122,10 +128,23 @@ def _is_pure(e: hir.HExpr) -> bool:
         return True
     if isinstance(e, hir.HStrLit) or isinstance(e, hir.HVoidLit):
         return True
+    if isinstance(e, hir.HFloatLit) or isinstance(e, hir.HNullLit):
+        return True
     if isinstance(e, hir.HLocalRef):
         return True
     if isinstance(e, hir.HField):
         return _is_pure(e.base)
+    if isinstance(e, hir.HIndex):
+        return _is_pure(e.base) and _is_pure(e.index)
+    if isinstance(e, hir.HBitCast):
+        return _is_pure(e.expr)
+    if isinstance(e, hir.HArrayRepeat):
+        return _is_pure(e.base)
+    if isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit):
+        for el in e.elems:
+            if not _is_pure(el):
+                return False
+        return True
     if isinstance(e, hir.HDeref):
         return _is_pure(e.base)
     if isinstance(e, hir.HUnary):
@@ -164,8 +183,20 @@ def _stmt_children(s: hir.HStmt) -> list[hir.HExpr]:
 def _expr_children(e: hir.HExpr) -> list[hir.HExpr]:
     if isinstance(e, hir.HField) or isinstance(e, hir.HDeref):
         return [e.base]
+    if isinstance(e, hir.HIndex):
+        return [e.base, e.index]
     if isinstance(e, hir.HAddrOf):
         return [e.place]
+    if isinstance(e, hir.HRawAddr):
+        return [e.place]
+    if isinstance(e, hir.HMakeSlice):
+        return [e.ptr]
+    if isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit):
+        return list(e.elems)
+    if isinstance(e, hir.HArrayRepeat):
+        return [e.base]
+    if isinstance(e, hir.HBitCast):
+        return [e.expr]
     if isinstance(e, hir.HCall):
         return list(e.args)
     if isinstance(e, hir.HBinary):
@@ -309,6 +340,8 @@ class FunctionLowerer:
             return cir.Const(None, ty)
         if isinstance(ty, T.IntType) or isinstance(ty, T.BoolType):
             return cir.Const(0, ty)
+        if isinstance(ty, T.FloatType):
+            return cir.Const(0.0, ty)
         return self.use_place(cir.Place(self.new_temp(ty, None)))
 
     def rvalue_to_temp(self, rv: cir.Rvalue, ty: T.Type, span: Span | None) -> cir.Operand:
@@ -457,6 +490,10 @@ class FunctionLowerer:
             if not hir.is_place(e.base):
                 raise LowerError("field of a non-place used as a place")
             return self.lower_place(e.base).field(e.index, e.name)
+        if isinstance(e, hir.HIndex):
+            if not hir.is_place(e.base):
+                raise LowerError("element of a non-place used as a place")
+            return self.lower_place(e.base).index(self.const_index(e))
         if isinstance(e, hir.HDeref):
             if hir.is_place(e.base):
                 return self.lower_place(e.base).deref()
@@ -467,6 +504,13 @@ class FunctionLowerer:
             t = self.operand_to_temp_local(op, e.base.span)
             return cir.Place(t).deref()
         raise LowerError(f"not a place expression: {type(e).__name__}")
+
+    def const_index(self, e: hir.HIndex) -> int:
+        """The constant index of ``e`` (sema rejects every other index with
+        P005, which stops the pipeline; decisions D-057)."""
+        if not isinstance(e.index, hir.HIntLit):
+            raise LowerError("array index is not a constant")
+        return e.index.value
 
     def lower_borrow_target(self, e: hir.HExpr, later: list[hir.HExpr], pending: Pending) -> cir.Place:
         """The place a borrow of ``e`` refers to; a non-place value is
@@ -497,12 +541,19 @@ class FunctionLowerer:
             return cir.Const(e.value, e.ty)
         if isinstance(e, hir.HVoidLit):
             return cir.Const(None, T.VOID)
+        if isinstance(e, hir.HFloatLit):
+            return cir.Const(e.value, e.ty)
+        if isinstance(e, hir.HNullLit):
+            return cir.Const(None, e.ty)
         if isinstance(e, hir.HLocalRef) or isinstance(e, hir.HDeref):
             return self.read_place(self.lower_place(e))
-        if isinstance(e, hir.HField):
+        if isinstance(e, hir.HField) or isinstance(e, hir.HIndex):
             if hir.is_place(e.base):
                 return self.read_place(self.lower_place(e))
             return self.lower_field_of_value(e)
+        if (isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit) or isinstance(e, hir.HArrayRepeat)
+                or isinstance(e, hir.HMakeSlice) or isinstance(e, hir.HRawAddr) or isinstance(e, hir.HBitCast)):
+            return self.lower_rvalue_expr(e)
         if isinstance(e, hir.HAddrOf):
             return self.lower_addr_of(e, [], None)
         if isinstance(e, hir.HBinary):
@@ -560,6 +611,8 @@ class FunctionLowerer:
         the caller emits the consuming Assign, then ``finish_pending``."""
         if isinstance(e, hir.HBinary) and e.op != "land" and e.op != "lor":
             ops = self.lower_args([e.lhs, e.rhs], None, [], False, pending)
+            if isinstance(e.lhs.ty, T.TupleType):
+                return self.tuple_compare(e.op, ops[0], ops[1], e.lhs.ty, e.span)
             return cir.BinOp(e.op, ops[0], ops[1], e.lhs.ty)
         if isinstance(e, hir.HUnary):
             return cir.UnOp(e.op, self.lower_operand(e.operand), e.operand.ty)
@@ -568,9 +621,51 @@ class FunctionLowerer:
         if isinstance(e, hir.HStructLit):
             ops = self.lower_args(e.fields, None, [], True, pending)
             return cir.MakeStruct(e.struct, tuple(ops))
+        if isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit):
+            ops = self.lower_args(e.elems, None, [], True, pending)
+            return cir.MakeAggregate(e.ty, tuple(ops))
+        if isinstance(e, hir.HArrayRepeat):
+            return cir.RepeatArray(e.ty, self.lower_operand(e.base), e.count)
+        if isinstance(e, hir.HMakeSlice):
+            ptr = self.lower_operand(e.ptr)
+            return cir.MakeSlice(e.ty, ptr, cir.Const(e.start, T.USIZE), cir.Const(e.length, T.USIZE))
+        if isinstance(e, hir.HRawAddr):
+            return cir.RawAddr(self.lower_place(e.place), e.ty)
+        if isinstance(e, hir.HBitCast):
+            return cir.BitCast(self.lower_operand(e.expr), e.expr.ty, e.ty)
         if isinstance(e, hir.HAddrOf) and hir.is_place(e.place):
             return cir.Ref(self.lower_place(e.place), e.mut)
         return cir.Use(self.lower_operand(e))
+
+    def tuple_compare(self, op: str, lhs: cir.Operand, rhs: cir.Operand, ty: T.TupleType,
+                      span: Span | None) -> cir.Rvalue:
+        """``==`` / ``!=`` on tuples: elementwise, combined with `and` (`==`)
+        or `or` (`!=`) without short-circuiting (decisions D-059)."""
+        if isinstance(lhs, cir.Const) or isinstance(rhs, cir.Const):
+            raise LowerError("tuple comparison of a constant")
+        combine = "and"
+        if op == "ne":
+            combine = "or"
+        parts: list[cir.Operand] = []
+        i = 0
+        while i < len(ty.elems):
+            et = ty.elems[i]
+            a = cir.Copy(lhs.place.field(i, str(i)))
+            b = cir.Copy(rhs.place.field(i, str(i)))
+            if isinstance(et, T.TupleType):
+                rv = self.tuple_compare(op, a, b, et, span)
+            else:
+                rv = cir.BinOp(op, a, b, et)
+            if len(ty.elems) == 1:
+                return rv
+            parts.append(self.rvalue_to_temp(rv, T.BOOL, span))
+            i += 1
+        acc = parts[0]
+        j = 1
+        while j < len(parts) - 1:
+            acc = self.rvalue_to_temp(cir.BinOp(combine, acc, parts[j], T.BOOL), T.BOOL, span)
+            j += 1
+        return cir.BinOp(combine, acc, parts[len(parts) - 1], T.BOOL)
 
     def is_reborrow_arg(self, e: hir.HExpr, param_ty: T.Type | None) -> bool:
         """D-006: a place holding ``&mut T`` passed for a ``&mut T`` parameter
@@ -657,16 +752,23 @@ class FunctionLowerer:
             self.finish_pending(own, e.span)
         return op
 
-    def lower_field_of_value(self, e: hir.HField) -> cir.Operand:
-        """``value.field`` where ``value`` is not a place: materialize the
-        value into a temporary and project.  If the value is linear, the rest
-        of the temporary is consumed right away: ``Destructure`` after moving
-        a field out, ``Discard`` (L006) after copying one."""
+    def lower_field_of_value(self, e: hir.HExpr) -> cir.Operand:
+        """``value.field`` / ``value[i]`` where ``value`` is not a place:
+        materialize the value into a temporary and project.  If the value is
+        linear, the rest of the temporary is consumed right away:
+        ``Destructure`` after moving a field out, ``Discard`` (L006) after
+        copying one."""
+        if not isinstance(e, hir.HField) and not isinstance(e, hir.HIndex):
+            raise LowerError("not a field or element expression")
         base_op = self.lower_operand(e.base)
         if isinstance(self.fn.operand_type(base_op), T.NeverType):
             return self.dead_operand(e.ty)
         t = self.operand_to_temp_local(base_op, e.base.span)
-        fop = self.use_place(cir.Place(t).field(e.index, e.name))
+        if isinstance(e, hir.HField):
+            fplace = cir.Place(t).field(e.index, e.name)
+        else:
+            fplace = cir.Place(t).index(self.const_index(e))
+        fop = self.use_place(fplace)
         if not T.is_linear(self.fn.locals[t].ty):
             return fop
         result = self.to_temp(fop, e.span)
@@ -690,7 +792,13 @@ class FunctionLowerer:
                     return self.dead_operand(e.ty)
                 p = cir.Place(self.operand_to_temp_local(op, e.expr.span))
             return self.ref_into_temp(p.deref(), False, e.ty, e.span)
-        raise LowerError(f"coercion {e.kind!r} is not supported in checkpoint 1")
+        if e.kind == "ptr":
+            # Raw pointer weakening (`*mut T -> *T`, `*T -> ?*T`): no code.
+            op = self.lower_operand(e.expr)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty), e.ty, e.span)
+        raise LowerError(f"coercion {e.kind!r} is not supported yet")
 
     # -- calls ------------------------------------------------------------------------
 
@@ -787,36 +895,55 @@ class FunctionLowerer:
             op = self.lower_operand(s.init)
             self.discard_if_value(op, pat.span)
             return
-        if isinstance(pat, hir.HPatStruct):
+        if isinstance(pat, hir.HPatStruct) or isinstance(pat, hir.HPatTuple):
             if hir.is_place(s.init):
                 p = self.lower_place(s.init)
             else:
                 op = self.lower_operand(s.init)
                 if isinstance(self.fn.operand_type(op), T.NeverType):
                     # Dead code: still declare the bindings, from a placeholder.
-                    p = cir.Place(self.new_temp(pat.struct, None))
+                    p = cir.Place(self.new_temp(pat.ty, None))
                 else:
                     p = cir.Place(self.operand_to_temp_local(op, s.init.span))
-            self.lower_struct_pattern(pat, p)
+            self.lower_destructure(pat, p)
             return
-        raise LowerError(f"pattern {type(pat).__name__} is not supported in checkpoint 1")
+        raise LowerError(f"pattern {type(pat).__name__} is not supported yet")
 
-    def lower_struct_pattern(self, pat: hir.HPatStruct, p: cir.Place) -> None:
+    def lower_destructure(self, pat: hir.HPattern, p: cir.Place) -> None:
+        """A struct or tuple pattern: move/copy each bound part into its
+        binding (left to right), recurse into nested patterns, then
+        ``Destructure`` the place (L006 for a linear part bound to `_`)."""
+        subs: list[hir.HPattern] = []
+        names: list[str] = []
+        if isinstance(pat, hir.HPatStruct):
+            i = 0
+            while i < len(pat.fields):
+                subs.append(pat.fields[i])
+                name = ""
+                if i < len(pat.struct.fields):
+                    name = pat.struct.fields[i].name
+                names.append(name)
+                i += 1
+        elif isinstance(pat, hir.HPatTuple):
+            i = 0
+            while i < len(pat.elems):
+                subs.append(pat.elems[i])
+                names.append(str(i))
+                i += 1
+        else:
+            raise LowerError(f"pattern {type(pat).__name__} is not a destructuring pattern")
         i = 0
-        while i < len(pat.fields):
-            fp = pat.fields[i]
-            name = ""
-            if i < len(pat.struct.fields):
-                name = pat.struct.fields[i].name
-            fplace = p.field(i, name)
+        while i < len(subs):
+            fp = subs[i]
+            fplace = p.field(i, names[i])
             if isinstance(fp, hir.HPatBind):
                 self.bind_local(fp.local, cir.Use(self.use_place(fplace)), fp.span, fp.span)
-            elif isinstance(fp, hir.HPatStruct):
-                self.lower_struct_pattern(fp, fplace)
+            elif isinstance(fp, hir.HPatStruct) or isinstance(fp, hir.HPatTuple):
+                self.lower_destructure(fp, fplace)
             elif isinstance(fp, hir.HPatWild):
                 pass  # left live: Destructure reports a linear field bound to `_` (L006)
             else:
-                raise LowerError(f"pattern {type(fp).__name__} is not supported in checkpoint 1")
+                raise LowerError(f"pattern {type(fp).__name__} is not supported yet")
             i += 1
         self.emit(cir.Destructure(p, pat.span))
 

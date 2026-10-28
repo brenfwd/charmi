@@ -31,8 +31,9 @@ continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
 two CIR checkers (linearity, borrow) always both run once lowering succeeded.
 Lowering only runs if sema reported no errors other than the checkpoint-1
-no-panic obligations P001-P004 (decisions D-044); no code is generated for a
-program with errors.
+no-panic obligations P001-P004 (decisions D-044); P005 (indexing, D-057)
+stops the pipeline like a type error until phase 3. No code is generated
+for a program with errors.
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
 Internal failures (Python exceptions inside a stage) are reported as `I001`
@@ -49,8 +50,9 @@ emitted. The **line** of the primary span is part of the test contract
 | Code | Emitted by | Primary span |
 | --- | --- | --- |
 | S0xx | lexer/parser | the offending token |
-| N0xx, T0xx, U001 | sema | the offending expression/name |
+| N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
 | P001–P004 (ckpt 1) | sema | the operator token (binary) / the expression |
+| P005 (phase 2a) | sema | the index expression; for slicing the out-of-range bound, or the whole `xs[a..b]` |
 | L007, L011 | sema | the pattern / the moving expression |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early |
 | L002 | linearity | the use after the move |
@@ -59,6 +61,7 @@ emitted. The **line** of the primary span is part of the test contract
 | L005 | linearity | the assignment statement |
 | L006 | linearity | the expression statement / the `_` pattern |
 | L008 | borrow | the consuming use |
+| D003 | linearity | moving a part out of a value tracked only as a whole (D-064): the moving use |
 | B001, B002 | borrow | the conflicting use / move / assignment / borrow |
 | B003 | borrow | the `StorageDead` of the borrowed local; for a temporary, the `return` (or closing `}`) its reference leaves through (decisions D-047) |
 
@@ -116,13 +119,30 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   name, duplicate detection (N002). Local scopes are handled in sema while
   walking bodies (shadowing allowed for `let`).
 * Type expressions are evaluated by a small type evaluator (checkpoint 1: no
-  comptime interpreter): primitive names, `const X = struct {...}` bindings,
-  `Self`, `&T`, `&mut T`, `*T`, `*mut T`; later phases add the rest.
+  comptime interpreter): primitive names (all integer widths, `f32`/`f64`),
+  `const X = struct {...}` bindings, `Self`, `&T`, `&mut T`, `*T`,
+  `*mut T`, `?*T` / `?*mut T` (D-060), `[N]T` with a constant `usize` `N`
+  (folded by a const-mode `BodyChecker`, D-057), `[]T` (D-058), tuples
+  `(A, B)` (D-059); later phases add the rest.
+* Phase-2a HIR (see `hir.py`): `HFloatLit`, `HNullLit`, `HTupleLit`,
+  `HArrayLit`, `HArrayRepeat`, `HIndex` (constant index only), `HMakeSlice`
+  (`&[N]T -> []T` and `xs[a..b]`), `HRawAddr` (`.ptr` of an array),
+  `HBitCast`, `HPatTuple`, `HCoerce(kind="ptr")` for raw-pointer weakening,
+  binops `fadd fsub fmul fdiv ptr_add ptr_sub`, unop `fneg`. String
+  literals are `&[N]u8` (D-055). Tuple fields and slice halves are
+  `HField`. `HIntLit.is_char` marks char/byte literals: typed `u32`/`u8`
+  constants with no implicit conversion, which `as` converts when the value
+  fits (D-062). `.ptr` is safe (D-060); a `never` base, index, bound or
+  operand makes its expression `never` (D-063), possibly as an `HBlock`
+  that first evaluates the operands before it. `ast.FloatLit.text` keeps a
+  float literal's digits so `f32` literals round once (D-056).
 * Output is `hir.HProgram` (see `hir.py`, which documents the invariants).
   Sema is responsible for: types of every expression, literal ranges (T004),
-  mutability (T005/T006), method resolution and receiver adjustment, auto-deref
+  type sizes (T021, D-066), mutability (T005/T006, including `&mut`s held
+  behind a `&`, D-014), method resolution and receiver adjustment, auto-deref
   for field access, unsafe checking (U001), checkpoint-1 arithmetic
-  restrictions (P001–P004, decisions D-004), L007 and L011.
+  restrictions (P001–P004, decisions D-004), constant-index proofs (P005,
+  D-057), L007 and L011.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file.
 
@@ -152,6 +172,15 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   nested struct pattern -> recurse; `HPatWild` -> nothing; then
   `Destructure(place)`.
 * `HExprStmt(e)`: lower `e`; if it produced a value operand, `Discard(op)`.
+* `HLet(HPatTuple)` lowers like a struct pattern (`lower_destructure`:
+  bind/recurse per element, then `Destructure`).
+* Phase 2a: `HTupleLit`/`HArrayLit` -> `MakeAggregate` (operands evaluated
+  like struct-literal fields), `HArrayRepeat` -> `RepeatArray`, `HIndex`
+  -> a `ProjIndex(i)` place (or a temporary + projection for a value
+  base), `HMakeSlice` -> `MakeSlice(ptr, start, len)` over the reference
+  operand, `HRawAddr` -> `RawAddr(place)`, `HBitCast` -> `BitCast`,
+  `HCoerce("ptr")` -> `Cast`. Tuple `==`/`!=` is expanded into per-element
+  `BinOp`s joined by `and`/`or` (D-059); CIR `BinOp` never sees a tuple.
 * Unreachable code after a diverging expression is lowered into a fresh block
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
@@ -164,7 +193,15 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
 
 **linearity.py** (spec 4.3): forward dataflow per function over reachable
 blocks. State per *tracked* local (linear or affine type) and, for struct
-locals, per field path: `Uninit`, `Live`, `Moved`, `Partial(moved paths)`.
+and tuple locals, per field path, and for arrays of non-copyable values
+(up to `types.MAX_TRACKED_ARRAY_LEN` elements) per element (`ProjIndex` is a
+path element like `ProjField`, D-057): `Uninit`, `Live`, `Moved`,
+`Partial(moved paths)`.
+Opaque nodes (arrays of more than `MAX_TRACKED_ARRAY_LEN` non-copyable
+elements, nesting deeper than `linearity.MAX_NODE_DEPTH`) have no child
+nodes: assigning a strict part needs the node `Live` (L002) and changes no
+status (L005 for a linear part); moving a strict part of one holding
+linear values is D003 (D-064).
 Join of differing states: L004 at loop headers (back edge disagrees with
 entry), L003 elsewhere (at `merge_span`); after reporting, the joined state is
 an error-suppressing `Conflict`. `Moved` and `Uninit` join silently. A Move of
@@ -188,6 +225,9 @@ overlapping places of the same base local:
 * StorageDead of a local with a live loan: B003
 Accesses *through* a reference (places with `ProjDeref` based on the
 reference local) are not accesses of the borrowed local.
+`MakeSlice` holds the loans of its pointer operand (a slice borrows like
+the reference it was made from, D-058); `RawAddr` (`.ptr` of an array) and
+casts to raw pointers create or keep no loan and are checked as reads.
 References that may leave the function (decisions D-047): reference
 parameters hold a pseudo-loan EXTERNAL; storing through a reference that
 holds it puts the stored loans into always-live outside memory; a call
@@ -205,11 +245,26 @@ not conflict with themselves.
   pass manager) at all levels; `-O2` runs the full O2 pipeline.
 * All functions `nounwind`; never `mustprogress`; no landing pads.
 * Plain `add`/`sub`/`mul` (no `nsw`/`nuw`) in checkpoint 1.
-* Integers: `iN`; `bool`: `i1`; `void`: `{}` in memory, no value in
-  signatures (void functions return `void`); `never` returns are followed by
-  `unreachable`.
-* References and raw pointers: opaque `ptr`. String literals: private
-  constant NUL-terminated arrays, operand value is a pointer to the first byte.
+* Integers: `iN`; `bool`: `i1`; `f32`/`f64`: `float`/`double` (plain IEEE
+  ops, ordered compares except `!=` = `une`, no fast-math flags, D-056);
+  `void`: `{}` in memory, no value in signatures (void functions return
+  `void`); `never` returns are followed by `unreachable`.
+* References and raw pointers (also `?*T`, null = `ptr null`): opaque `ptr`.
+  String literals (`&[N]u8`, D-055): private constant arrays of N bytes plus
+  a NUL; the operand value is a pointer to the first byte.
+* Tuples: literal structs in declaration order; arrays: `[N x T]`;
+  `ProjIndex(i)` is a GEP `[0, i]`; slices: `{ptr, i64}` (`ProjField` 0/1).
+  `MakeAggregate` is an `insertvalue` chain; `RepeatArray` a store loop into
+  the destination (no code for a zero-sized element); `MakeSlice` a GEP by
+  `start` elements plus two `insertvalue`s; `BitCast` stores the source
+  bits into the destination's memory at the destination's alignment
+  (D-061); `ptr_add`/`ptr_sub` are GEPs by elements. No GEP is
+  `inbounds` (spec 8.3: flags only for proven facts). Layout
+  (`types.align_of` / `size_of` / `struct_field_order`) is shared with sema.
+* Aggregates larger than `codegen.INDIRECT_BYTES` (64) are never
+  first-class values (D-065): copies are `llvm.memmove`, literals are
+  stored per element, parameters are passed as a `ptr` the callee copies
+  from on entry, results go through a leading `sret` pointer argument.
 * Structs: LLVM identified struct types named `struct.<Name>.<N>` (`N`: position in `Program.structs`, so the IR does not depend on what else the process compiled), fields
   reordered by descending alignment (stable) unless `repr_c` (decisions D-010);
   `ProjField(i)` maps through the reordering.

@@ -4,7 +4,11 @@ Checkpoint-1 scope (spec 10): integers, bool, void, never, structs (free and
 linear) with associated fns and methods, ``let``/``var``, ``if``/``else``
 expressions, ``while``, ``loop``/``break``, ``return``, wrapping arithmetic,
 comparisons and bitwise ops, ``extern "c"`` functions (variadic too),
-``unsafe`` blocks/fns, string literals as ``*u8``, integer ``const`` items.
+``unsafe`` blocks/fns, integer ``const`` items.  Phase 2a adds every integer
+width, ``f32``/``f64`` (D-056), typed char/byte literals (D-062), tuples
+(D-059), fixed arrays with constant indexing (D-057), slices ``[]T`` (D-058),
+string literals as ``&[N]u8`` (D-055), raw pointers ``*T``/``*mut T``/``?*T``
+with ``null`` and ``p.add(n)`` (D-060), and ``@bit_cast`` (D-061).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -25,6 +29,10 @@ D-009, D-011, D-013..D-016, D-019, D-020, D-023..D-028).
 """
 
 from __future__ import annotations
+
+import math
+import struct
+from fractions import Fraction
 
 from . import ast
 from . import hir
@@ -49,7 +57,24 @@ class ErrorType(T.Type):
 
 ERR = ErrorType()
 
-STR_TYPE = T.RawPtrType(T.U8, False)  # decisions D-005
+
+class NullType(T.Type):
+    """Type of ``null`` until it is coerced to a nullable raw pointer type
+    (decisions D-060).  Never leaves sema."""
+
+    def __str__(self) -> str:
+        return "null"
+
+    def __repr__(self) -> str:
+        return "<type null>"
+
+
+NULL_T = NullType()
+
+
+def str_lit_type(n: int) -> T.Type:
+    """``&[N]u8``: the type of a string literal of ``n`` bytes (D-055)."""
+    return T.RefType(T.ArrayType(T.U8, n), False)
 
 
 def is_err(t: T.Type | None) -> bool:
@@ -70,6 +95,22 @@ def is_comptime_int(t: T.Type | None) -> bool:
 
 def is_int(t: T.Type | None) -> bool:
     return isinstance(t, T.IntType)
+
+
+def is_comptime_float(t: T.Type | None) -> bool:
+    return isinstance(t, T.ComptimeFloatType)
+
+
+def is_float(t: T.Type | None) -> bool:
+    return isinstance(t, T.FloatType)
+
+
+def is_null(t: T.Type | None) -> bool:
+    return isinstance(t, NullType)
+
+
+def is_raw_ptr(t: T.Type | None) -> bool:
+    return isinstance(t, T.RawPtrType)
 
 
 def unparen(e: ast.Expr) -> ast.Expr:
@@ -114,6 +155,156 @@ def range_text(ty: T.IntType) -> str:
     return f"{ty.min}..={ty.max}"
 
 
+# ---------------------------------------------------------------------------
+# Float folding helpers (decisions D-056: comptime floats are f64 in charmi0)
+
+
+def round_f32(v: float) -> float:
+    """``v`` rounded to the nearest f32 (round to nearest even); +-inf when it
+    is too large for f32, like the IEEE conversion."""
+    if math.isnan(v) or math.isinf(v):
+        return v
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    except OverflowError:
+        return math.copysign(math.inf, v)
+
+
+F32_MAX_BITS = 0x7F7FFFFF
+# Values at or above this magnitude round to infinity in f32: the midpoint
+# between the largest f32 and 2**128 (ties go to the even infinity).
+F32_OVERFLOW = (1 << 128) - (1 << 103)
+
+
+def f32_from_bits(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def f32_bits(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+def decimal_to_f32(text: str) -> float:
+    """The decimal literal ``text`` rounded once, exactly, to the nearest
+    f32 (ties to even); +-inf beyond the f32 range.  Rounding through f64
+    first (``round_f32(float(text))``) can be off by one ulp when the f64
+    value lands on an f32 midpoint (decisions D-056)."""
+    q = Fraction(text)
+    neg = q < 0
+    if neg:
+        q = -q
+    if q >= F32_OVERFLOW:
+        r = math.inf
+    else:
+        a = round_f32(float(q))  # within one f32 ulp of the answer
+        if math.isinf(a):
+            a = f32_from_bits(F32_MAX_BITS)
+        best = f32_bits(a)
+        best_d = abs(Fraction(a) - q)
+        for nb in (best - 1, best + 1):
+            if nb < 0 or nb > F32_MAX_BITS:
+                continue
+            d = abs(Fraction(f32_from_bits(nb)) - q)
+            if d < best_d or (d == best_d and nb % 2 == 0):
+                best = nb
+                best_d = d
+        r = f32_from_bits(best)
+    if neg:
+        return -r
+    return r
+
+
+def round_float(v: float, ty: T.Type) -> float:
+    if isinstance(ty, T.FloatType) and ty.bits == 32:
+        return round_f32(v)
+    return v
+
+
+def fold_float(op: str, a: float, b: float) -> float:
+    """IEEE arithmetic in f64 (Python raises on division by zero, IEEE
+    gives an infinity or NaN)."""
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if b == 0.0:
+        if a == 0.0 or math.isnan(a):
+            return math.nan
+        neg = (math.copysign(1.0, a) < 0) != (math.copysign(1.0, b) < 0)
+        if neg:
+            return -math.inf
+        return math.inf
+    return a / b
+
+
+def float_text(v: float) -> str:
+    return repr(v)
+
+
+def int_exact_in_float(v: int, ty: T.FloatType) -> bool:
+    """True if the integer ``v`` is exactly representable in ``ty``."""
+    try:
+        f = float(v)
+    except OverflowError:
+        return False
+    if math.isinf(f) or f != v:
+        return False
+    if ty.bits == 32:
+        return round_f32(f) == v
+    return True
+
+
+def int_to_float_lossless(src: T.IntType, dst: T.FloatType) -> bool:
+    """Every value of ``src`` is exactly representable in ``dst`` (24-bit
+    f32 / 53-bit f64 significand; decisions D-056)."""
+    mant = 53
+    if dst.bits == 32:
+        mant = 24
+    magnitude = src.bits
+    if src.signed:
+        magnitude = src.bits - 1
+    return magnitude <= mant
+
+
+def char_text(v: int) -> str:
+    if 0x20 <= v < 0x7F:
+        return f"'{chr(v)}'"
+    return f"U+{v:04X}"
+
+
+def char_lit_help(h: hir.HIntLit, target: T.Type) -> str:
+    """Help for a char/byte literal used at another integer type: they are
+    typed constants with no implicit conversion (spec 2, 3.4; D-062)."""
+    if h.ty == T.U8:
+        return f"byte literals are `u8` (spec 2): convert it with `as {target}` (decisions D-062)"
+    if target == T.U8 and 0x20 <= h.value < 0x7F:
+        return (f"char literals are `u32` (spec 2): write the byte literal `b{char_text(h.value)}`, "
+                f"or convert with `as u8` (decisions D-062)")
+    return f"char literals are `u32` (spec 2): convert it with `as {target}` (decisions D-062)"
+
+
+def eq_comparable(t: T.Type) -> bool:
+    """Types `==`/`!=` accept: integers, floats, bool, raw pointers, and
+    tuples of those (decisions D-025, D-056, D-059, D-060)."""
+    if isinstance(t, (T.IntType, T.FloatType, T.BoolType, T.RawPtrType)):
+        return True
+    if isinstance(t, T.TupleType):
+        for e in t.elems:
+            if not eq_comparable(e):
+                return False
+        return True
+    return False
+
+
+def unsigned_of_size(size: int) -> T.Type | None:
+    for t in (T.U8, T.U16, T.U32, T.U64, T.U128):
+        if T.size_of(t) == size:
+            return t
+    return None
+
+
 def lossless_widening(src: T.IntType, dst: T.IntType) -> bool:
     """decisions D-025: lossless integer conversions only."""
     if src.signed == dst.signed:
@@ -124,7 +315,8 @@ def lossless_widening(src: T.IntType, dst: T.IntType) -> bool:
 
 
 def is_literal(h: hir.HExpr) -> bool:
-    return isinstance(h, (hir.HIntLit, hir.HBoolLit, hir.HStrLit, hir.HVoidLit))
+    return isinstance(h, (hir.HIntLit, hir.HBoolLit, hir.HStrLit, hir.HVoidLit, hir.HFloatLit,
+                          hir.HNullLit))
 
 
 def diverges(h: hir.HExpr) -> bool:
@@ -132,6 +324,61 @@ def diverges(h: hir.HExpr) -> bool:
         return True
     if isinstance(h, hir.HCoerce) and h.kind == "never":
         return True
+    return False
+
+
+def always_diverges(h: hir.HExpr) -> bool:
+    """True if evaluating ``h`` never completes: it has type `never`, or an
+    operand that is always evaluated diverges (``f(return 1)``,
+    ``(1, break)``, ``x +% return``; decisions D-063).  Short-circuit
+    right operands and `if` branches are not always evaluated."""
+    if diverges(h):
+        return True
+    subs: list[hir.HExpr] = []
+    if isinstance(h, hir.HCall):
+        subs = h.args
+    elif isinstance(h, hir.HTupleLit) or isinstance(h, hir.HArrayLit):
+        subs = h.elems
+    elif isinstance(h, hir.HStructLit):
+        subs = h.fields
+    elif isinstance(h, hir.HBinary):
+        if h.op == "land" or h.op == "lor":
+            subs = [h.lhs]
+        else:
+            subs = [h.lhs, h.rhs]
+    elif isinstance(h, hir.HUnary):
+        subs = [h.operand]
+    elif isinstance(h, (hir.HCast, hir.HCoerce, hir.HBitCast)):
+        subs = [h.expr]
+    elif isinstance(h, hir.HIndex):
+        subs = [h.base, h.index]
+    elif isinstance(h, (hir.HField, hir.HDeref, hir.HArrayRepeat)):
+        subs = [h.base]
+    elif isinstance(h, (hir.HAddrOf, hir.HRawAddr)):
+        subs = [h.place]
+    elif isinstance(h, hir.HMakeSlice):
+        subs = [h.ptr]
+    elif isinstance(h, hir.HIf) or isinstance(h, hir.HWhile):
+        subs = [h.cond]
+    elif isinstance(h, hir.HBlock):
+        for s in h.stmts:
+            if stmt_always_diverges(s):
+                return True
+        if h.tail is not None:
+            subs = [h.tail]
+    for s in subs:
+        if always_diverges(s):
+            return True
+    return False
+
+
+def stmt_always_diverges(s: hir.HStmt) -> bool:
+    if isinstance(s, hir.HExprStmt):
+        return always_diverges(s.expr)
+    if isinstance(s, hir.HLet):
+        return always_diverges(s.init)
+    if isinstance(s, hir.HAssign):
+        return always_diverges(s.value) or always_diverges(s.place)
     return False
 
 
@@ -150,6 +397,22 @@ def by_value_structs(ty: T.Type) -> list[T.StructType]:
     return []
 
 
+def place_root_value(h: hir.HExpr) -> hir.HExpr | None:
+    """The innermost non-place value a place expression is built on (a call
+    result behind a deref, ...), or None if the place is rooted at a local.
+    Evaluating it is the only side effect of evaluating the place."""
+    cur = h
+    while True:
+        if isinstance(cur, hir.HLocalRef):
+            return None
+        if isinstance(cur, (hir.HField, hir.HIndex, hir.HDeref)):
+            if not hir.is_place(cur.base):
+                return cur.base
+            cur = cur.base
+            continue
+        return cur
+
+
 def path_str(h: hir.HExpr) -> str:
     """Source-like text of a place, for messages.  A field reached through a
     reference prints as written with auto-deref (``p.x``); through a raw
@@ -163,6 +426,16 @@ def path_str(h: hir.HExpr) -> str:
         if isinstance(base, hir.HDeref):
             return "(" + path_str(base) + ")." + h.name
         return path_str(base) + "." + h.name
+    if isinstance(h, hir.HIndex):
+        base = h.base
+        while isinstance(base, hir.HDeref) and isinstance(base.base.ty, T.RefType):
+            base = base.base  # auto-deref, as written
+        idx = "_"
+        if isinstance(h.index, hir.HIntLit):
+            idx = str(h.index.value)
+        if isinstance(base, hir.HDeref):
+            return "(" + path_str(base) + ")[" + idx + "]"
+        return path_str(base) + "[" + idx + "]"
     if isinstance(h, hir.HDeref):
         return "*" + path_str(h.base)
     return "<value>"
@@ -192,7 +465,7 @@ def place_through_deref(h: hir.HExpr) -> bool:
     while True:
         if isinstance(cur, hir.HDeref):
             return True
-        if isinstance(cur, hir.HField):
+        if isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
             cur = cur.base
             continue
         return False
@@ -204,6 +477,8 @@ def simple_place(h: hir.HExpr) -> bool:
         return True
     if isinstance(h, hir.HField):
         return simple_place(h.base)
+    if isinstance(h, hir.HIndex):
+        return isinstance(h.index, hir.HIntLit) and simple_place(h.base)
     if isinstance(h, hir.HDeref):
         return simple_place(h.base)
     return False
@@ -214,6 +489,11 @@ def clone_place(h: hir.HExpr) -> hir.HExpr:
         return hir.HLocalRef(h.ty, h.span, h.local)
     if isinstance(h, hir.HField):
         return hir.HField(h.ty, h.span, clone_place(h.base), h.index, h.name)
+    if isinstance(h, hir.HIndex):
+        idx = h.index
+        if isinstance(idx, hir.HIntLit):
+            idx = hir.HIntLit(idx.ty, idx.span, idx.value)
+        return hir.HIndex(h.ty, h.span, clone_place(h.base), idx)
     if isinstance(h, hir.HDeref):
         return hir.HDeref(h.ty, h.span, clone_place(h.base))
     raise ValueError("clone_place on a non-place")
@@ -229,16 +509,10 @@ SHIFT_OPS = {"<<": "shl", ">>": "shr"}
 COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "&=": "&", "|=": "|", "^=": "^"}
 
 UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
-    (ast.FloatLit, "floating-point literals arrive in phase 2"),
-    (ast.NullLit, "`null` arrives in phase 2"),
     (ast.DotName, "enum literals and anonymous tuples arrive in phase 2"),
-    (ast.Index, "indexing arrives in phase 2"),
-    (ast.SliceExpr, "slicing arrives in phase 2"),
     (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
-    (ast.BuiltinCall, "builtin functions (`@name(...)`) arrive in phase 4"),
+    (ast.BuiltinCall, "builtin functions (`@name(...)`) other than `@bit_cast` arrive in phase 4"),
     (ast.Try, "the `?` operator arrives in phase 2"),
-    (ast.ArrayLit, "array literals arrive in phase 2"),
-    (ast.Tuple, "tuples arrive in phase 2"),
     (ast.Match, "`match` arrives in phase 2"),
     (ast.For, "`for` loops arrive in phase 2"),
     (ast.Closure, "closures arrive in phase 2"),
@@ -278,6 +552,11 @@ class Checker:
         self.main: hir.HFunction | None = None
         # Top-level items (their attributes are checked once, in run()).
         self.top_items: set[ast.Item] = set()
+        # Type sizes are known once every struct is complete and none is
+        # recursive (T019); T021 is reported once per type (D-066).
+        self.layout_ready = False
+        self.has_recursive_struct = False
+        self.too_large_reported: set[str] = set()
         # Consts whose cycle was reported (T018): one error per cycle, even
         # though the type evaluator may look at the cyclic name twice.
         self.cycle_reported: set[str] = set()
@@ -309,6 +588,7 @@ class Checker:
                     self.eval_const(asym, asym.name_span)
             i += 1
         self.check_recursive_structs()
+        self.check_struct_sizes()
         # 3. signatures, in source order (associated fns after their struct)
         for item in self.module.items:
             if isinstance(item, ast.FnDecl):
@@ -479,9 +759,9 @@ class Checker:
                 R.report_duplicate(f.name, f.name_span, field_spans[f.name], self.diags)
                 continue
             field_spans[f.name] = f.name_span
-            if isinstance(fty, (T.RefType, T.SliceType)):
-                self.error("T020", f"field `{f.name}` has reference type `{fty}`; struct fields "
-                           "cannot hold references yet", f.ty.span,
+            if not is_err(fty) and T.contains_ref(fty):
+                self.error("T020", f"field `{f.name}` has type `{fty}`, which holds a reference; struct "
+                           "fields cannot hold references yet", f.ty.span,
                            label="reference-typed field",
                            help="view types arrive with the full borrow checker in phase 2 (decisions D-019); "
                                 "use a raw pointer inside `unsafe` code instead")
@@ -506,10 +786,39 @@ class Checker:
                 notes.append(f"`{owner.name}.{f.name}` stores `{f.ty}` by value")
                 reported.add(owner.uid)
             first_owner, first_field = path[0]
+            self.has_recursive_struct = True
             self.error("T019", f"recursive struct `{st.name}` has infinite size",
                        first_field.span if first_field.span is not None else st.span,
                        label="recursive without indirection", notes=notes,
                        help="store the recursive part behind a raw pointer (`*T`)")
+
+    def check_struct_sizes(self) -> None:
+        """T021 for a struct larger than ``types.MAX_OBJECT_SIZE`` (D-066).
+        Layouts exist only once no struct is recursive (T019)."""
+        self.layout_ready = not self.has_recursive_struct
+        if not self.layout_ready:
+            return
+        for st in self.structs:
+            self.check_type_size(st, st.span)
+
+    def check_type_size(self, ty: T.Type, span: Span | None) -> bool:
+        """False (after T021) if a value of ``ty`` would be larger than
+        ``types.MAX_OBJECT_SIZE`` bytes (D-066).  Reported once per type."""
+        if not self.layout_ready or is_err(ty):
+            return True
+        if not isinstance(ty, (T.ArrayType, T.TupleType, T.StructType)):
+            return True
+        size = T.size_of(ty)
+        if size <= T.MAX_OBJECT_SIZE:
+            return True
+        key = str(ty)
+        if key in self.too_large_reported:
+            return False
+        self.too_large_reported.add(key)
+        self.error("T021", f"type `{ty}` is too large: {size} bytes", span,
+                   label=f"larger than `isize.MAX` ({T.MAX_OBJECT_SIZE}) bytes",
+                   help="no value may be larger than `isize.MAX` bytes (decisions D-066)")
+        return False
 
     def find_cycle(self, cur: T.StructType, target: T.StructType, visited: set[int],
                    path: list[tuple[T.StructType, T.StructField]]) -> bool:
@@ -594,6 +903,13 @@ class Checker:
             return self.type_path(e, owner, scope) is not None
         if isinstance(e, ast.Unary) and (e.op == "&" or e.op == "&mut" or e.op == "*"):
             return self.is_type_like(e.operand, owner, scope)
+        if isinstance(e, ast.Tuple):
+            if len(e.elems) == 0:
+                return False
+            for el in e.elems:
+                if not self.is_type_like(el, owner, scope):
+                    return False
+            return True
         if isinstance(e, TYPE_EXPR_NODES):
             return True
         return False
@@ -660,13 +976,32 @@ class Checker:
             self.error("T015", "union types arrive in phase 2", e.span)
             return ERR
         if isinstance(e, ast.ArrayType):
-            self.error("T015", "array types arrive in phase 2", e.span)
-            return ERR
+            n = self.eval_array_length(e.length, owner, scope)
+            elem = self.eval_type(e.elem, owner, scope)
+            if n < 0 or is_err(elem):
+                return ERR
+            return T.ArrayType(elem, n)
         if isinstance(e, ast.SliceType):
-            self.error("T015", "slice types arrive in phase 2", e.span)
-            return ERR
+            elem = self.eval_type(e.elem, owner, scope)
+            if is_err(elem):
+                return ERR
+            if e.mut:
+                self.error("T015", "mutable slices `[]mut T` are not supported yet", e.span,
+                           label="not supported yet",
+                           help="`[]mut T` arrives with the full borrow checker in phase 2f (decisions D-058); "
+                                "pass `&mut [N]T` instead")
+                return ERR
+            return T.SliceType(elem, False)
         if isinstance(e, ast.OptionalType):
-            self.error("T015", "optional types `?T` arrive in phase 2", e.span)
+            inner = self.eval_type(e.inner, owner, scope)
+            if is_err(inner):
+                return ERR
+            if isinstance(inner, T.RawPtrType) and not inner.nullable:
+                return T.RawPtrType(inner.pointee, inner.mut, True)
+            self.error("T015", f"optional type `?{inner}` is not supported yet", e.span,
+                       label="not supported yet",
+                       help="`?T` arrives with enums in phase 2b; only nullable raw pointers `?*T` "
+                            "exist so far (decisions D-060)")
             return ERR
         if isinstance(e, ast.ErrorUnionType):
             self.error("T015", "error union types `E!T` arrive in phase 2", e.span)
@@ -675,8 +1010,16 @@ class Checker:
             self.error("T015", "function types arrive in phase 2", e.span)
             return ERR
         if isinstance(e, ast.Tuple):
-            self.error("T015", "tuple types arrive in phase 2", e.span)
-            return ERR
+            elems: list[T.Type] = []
+            bad = False
+            for el in e.elems:
+                et = self.eval_type(el, owner, scope)
+                if is_err(et):
+                    bad = True
+                elems.append(et)
+            if bad:
+                return ERR
+            return T.TupleType(tuple(elems))
         if isinstance(e, ast.BuiltinCall):
             self.error("T015", f"`@{e.name}` is not supported yet (phase 4)", e.span)
             return ERR
@@ -685,6 +1028,29 @@ class Checker:
             return ERR
         self.error("N005", "expected a type, found an expression", e.span, label="not a type")
         return ERR
+
+    def eval_array_length(self, e: ast.Expr, owner: T.StructType | None,
+                          scope: R.LocalScope | None) -> int:
+        """The length of ``[e]T``: a compile-time ``usize`` constant (spec 3).
+        Returns -1 after reporting an error."""
+        bc = BodyChecker(self, None, None, owner, True)
+        if scope is not None:
+            bc.scope = R.LocalScope(scope)
+        h = bc.operand_value(e, T.USIZE)
+        if is_err(h.ty):
+            return -1
+        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or h.ty == T.USIZE):
+            if not T.USIZE.contains(h.value):
+                self.error("T004", f"array length {h.value} does not fit in `usize`", e.span,
+                           label=f"out of range for `usize` ({range_text(T.USIZE)})")
+                return -1
+            return h.value
+        found = f"`{h.ty}`"
+        if h.ty == T.USIZE:
+            found = "a runtime `usize` value"
+        self.error("T001", f"array length must be a compile-time `usize` constant, found {found}",
+                   e.span, label="expected a `usize` constant")
+        return -1
 
     def lookup_type_name(self, name: str, span: Span, owner: T.StructType | None,
                          scope: R.LocalScope | None) -> T.Type:
@@ -720,9 +1086,6 @@ class Checker:
             return ERR
         if name in T.PRIMITIVES:
             t = T.PRIMITIVES[name]
-            if isinstance(t, T.FloatType):
-                self.error("T015", "floating-point types arrive in phase 2", span)
-                return ERR
             if t.is_comptime_only():
                 self.error("T015", f"comptime-only type `{name}` is not supported in this position yet",
                            span)
@@ -757,6 +1120,7 @@ class Checker:
             else:
                 R.check_definable_name(p.name, p.name_span, self.diags)
                 seen[p.name] = p.name_span
+            self.check_type_size(ty, p.ty.span)
             local = hir.HLocal(name=p.name, ty=ty, mutable=False, span=p.name_span, is_param=True,
                                id=len(hfn.params))
             hfn.params.append(local)
@@ -765,6 +1129,7 @@ class Checker:
             self.error("T015", "variadic parameters are only supported on extern fns", d.span)
         if d.ret is not None:
             hfn.ret = self.eval_type(d.ret, owner, None)
+            self.check_type_size(hfn.ret, d.ret.span)
         if owner is not None and len(d.params) > 0 and d.params[0].name == "self":
             t0 = hfn.params[0].ty
             if t0 == owner:
@@ -820,15 +1185,17 @@ class Checker:
                                span=d.span, abi="c")
 
     def check_ffi_type(self, ty: T.Type, span: Span, is_ret: bool) -> None:
-        if is_err(ty) or is_int(ty) or isinstance(ty, (T.BoolType, T.RawPtrType)):
+        if is_err(ty) or is_int(ty) or isinstance(ty, (T.BoolType, T.RawPtrType, T.FloatType)):
             return
         if is_ret and (is_void(ty) or is_never(ty)):
             return
         if isinstance(ty, T.StructType):
             self.error("T015", f"struct `{ty}` cannot cross the C ABI yet (needs `@repr(c)`, phase 6)", span)
             return
-        self.error("T001", f"type `{ty}` is not FFI-safe", span, label="not FFI-safe",
-                   help="extern signatures may use integers, `bool` and raw pointers (decisions D-028)")
+        help = "extern signatures may use integers, floats, `bool` and raw pointers (decisions D-028)"
+        if isinstance(ty, T.SliceType) or (isinstance(ty, T.RefType) and isinstance(ty.pointee, T.ArrayType)):
+            help = "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)"
+        self.error("T001", f"type `{ty}` is not FFI-safe", span, label="not FFI-safe", help=help)
 
     # -- bodies --------------------------------------------------------------
 
@@ -887,6 +1254,7 @@ class BodyChecker:
         return hir.HVoidLit(ERR, span)
 
     def new_local(self, name: str, ty: T.Type, mutable: bool, span: Span) -> hir.HLocal:
+        self.c.check_type_size(ty, span)
         local = hir.HLocal(name=name, ty=ty, mutable=mutable, span=span, is_param=False,
                            id=self.next_id)
         self.next_id += 1
@@ -936,6 +1304,8 @@ class BodyChecker:
             return R.ConstValue("error", ERR)
         if isinstance(h, hir.HIntLit):
             return R.ConstValue("int", h.ty, int_value=h.value)
+        if isinstance(h, hir.HFloatLit):
+            return R.ConstValue("float", h.ty, float_value=h.value)
         if isinstance(h, hir.HBoolLit):
             return R.ConstValue("bool", T.BOOL, bool_value=h.value)
         if isinstance(h.ty, T.IntType) and self.only_obligations_since(first_diag):
@@ -943,9 +1313,9 @@ class BodyChecker:
             # (`MIN8 / -1`): that error is the whole story.  The const gets
             # the placeholder value 0 so its uses stay well typed (D-044).
             return R.ConstValue("int", h.ty, int_value=0)
-        self.error("T015", "const initializer is not a compile-time integer or bool constant",
+        self.error("T015", "const initializer is not a compile-time integer, float or bool constant",
                    decl.value.span, label="not a constant",
-                   help="checkpoint 1 has no comptime interpreter; constants may be integers, bools or types")
+                   help="there is no comptime interpreter yet; constants may be integers, floats, bools or types")
         return R.ConstValue("error", ERR)
 
     def only_obligations_since(self, first: int) -> bool:
@@ -979,8 +1349,27 @@ class BodyChecker:
                     self.error("T004", f"integer {h.value} does not fit in `{target}`", h.span,
                                label=f"out of range for `{target}` ({range_text(target)})")
                 return hir.HIntLit(target, h.span, h.value)
+            help = None
+            if isinstance(target, T.FloatType) and isinstance(h, hir.HIntLit):
+                help = f"write a float literal: `{h.value}.0` (decisions D-056)"
             self.error("T001", f"mismatched types: expected `{target}`, found integer constant", h.span,
+                       label=f"expected `{target}`", help=help)
+            return h
+        if is_comptime_float(src):
+            if isinstance(target, T.FloatType) and isinstance(h, hir.HFloatLit):
+                return self.float_lit_to(h, target, h.span)
+            self.error("T001", f"mismatched types: expected `{target}`, found float constant", h.span,
                        label=f"expected `{target}`")
+            return h
+        if is_null(src):
+            if isinstance(target, T.RawPtrType) and target.nullable:
+                return hir.HNullLit(target, h.span)
+            help = "`null` is the value of nullable raw pointer types `?*T` (decisions D-060)"
+            if isinstance(target, T.RawPtrType):
+                help = (f"`{target}` is never null; use `?{target}` for a pointer that may be null "
+                        "(decisions D-060)")
+            self.error("T001", f"mismatched types: expected `{target}`, found `null`", h.span,
+                       label=f"expected `{target}`", help=help)
             return h
         if (isinstance(src, T.RefType) and isinstance(target, T.RefType) and src.mut
                 and not target.mut and src.pointee == target.pointee):
@@ -988,9 +1377,55 @@ class BodyChecker:
                 # Shared reborrow keeps the `&mut` usable (decisions D-027).
                 return hir.HAddrOf(target, h.span, hir.HDeref(src.pointee, h.span, h), False)
             return hir.HCoerce(target, h.span, h, "mut_to_shared")
+        if (isinstance(target, T.SliceType) and isinstance(src, T.RefType)
+                and isinstance(src.pointee, T.ArrayType) and src.pointee.elem == target.elem
+                and not target.mut):
+            # `&[N]T -> []T` (spec 3.4, decisions D-058); a `&mut [N]T` place
+            # is reborrowed shared so it stays usable (like D-027).
+            arr = src.pointee
+            ref = h
+            if src.mut:
+                shared = T.RefType(arr, False)
+                if hir.is_place(h):
+                    ref = hir.HAddrOf(shared, h.span, hir.HDeref(arr, h.span, h), False)
+                else:
+                    ref = hir.HCoerce(shared, h.span, h, "mut_to_shared")
+            return hir.HMakeSlice(target, h.span, ref, 0, arr.length)
+        if isinstance(src, T.RawPtrType) and isinstance(target, T.RawPtrType) and self.ptr_weakens(src, target):
+            return hir.HCoerce(target, h.span, h, "ptr")
+        help = None
+        if isinstance(h, hir.HIntLit) and h.is_char and isinstance(target, T.IntType):
+            help = char_lit_help(h, target)
+        elif isinstance(target, T.RawPtrType) and isinstance(src, T.RefType) and isinstance(src.pointee, T.ArrayType):
+            if src.pointee.elem == target.pointee:
+                help = "a string or array reference is not a raw pointer: pass `s.ptr` (decisions D-055)"
+        elif isinstance(target, T.RawPtrType) and isinstance(src, T.RawPtrType) and src.nullable:
+            help = ("a `?*T` may be null: compare it with `null`, then convert it with `@bit_cast` inside "
+                    "`unsafe` (decisions D-060)")
+        elif isinstance(target, T.RawPtrType) and isinstance(src, T.RefType):
+            help = f"convert explicitly: `x as {target}` (decisions D-060)"
         self.error("T001", f"mismatched types: expected `{target}`, found `{src}`", h.span,
-                   label=f"expected `{target}`")
+                   label=f"expected `{target}`", help=help)
         return h
+
+    def ptr_weakens(self, src: T.RawPtrType, target: T.RawPtrType) -> bool:
+        """``*mut T -> *T``, ``*T -> ?*T`` and combinations (decisions D-060)."""
+        if src.pointee != target.pointee:
+            return False
+        if target.mut and not src.mut:
+            return False
+        if src.nullable and not target.nullable:
+            return False
+        return True
+
+    def float_lit_to(self, h: hir.HFloatLit, target: T.FloatType, span: Span) -> hir.HExpr:
+        """A float constant converted to ``target`` (rounded to f32 precision;
+        T004 if it is finite but too large for ``target``)."""
+        v = round_float(h.value, target)
+        if math.isinf(v) and not math.isinf(h.value):
+            self.error("T004", f"float constant {float_text(h.value)} is out of range for `{target}`", span,
+                       label=f"too large for `{target}`")
+        return hir.HFloatLit(target, span, v)
 
     def materialize(self, h: hir.HExpr, expected: T.Type | None) -> hir.HExpr:
         """Give a ``comptime_int`` constant a runtime type: ``expected`` if it is
@@ -999,6 +1434,16 @@ class BodyChecker:
             if isinstance(expected, T.IntType):
                 return self.coerce(h, expected)
             return self.coerce(h, T.I32)
+        if is_comptime_float(h.ty):
+            if isinstance(expected, T.FloatType):
+                return self.coerce(h, expected)
+            return self.coerce(h, T.F64)
+        if is_null(h.ty):
+            if isinstance(expected, T.RawPtrType) and expected.nullable:
+                return self.coerce(h, expected)
+            self.error("T018", "cannot infer the type of `null`", h.span, label="type unknown",
+                       help="give it a nullable pointer type: `let p: ?*u8 = null` (decisions D-060)")
+            return self.err_expr(h.span)
         return h
 
     def use_value(self, h: hir.HExpr) -> hir.HExpr:
@@ -1013,7 +1458,7 @@ class BodyChecker:
         linear struct along the field path must belong to the current fn
         (L007, D-011 / D-026)."""
         cur = h
-        while isinstance(cur, hir.HField):
+        while isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
             cur = cur.base
         if isinstance(cur, hir.HDeref):
             what = "linear value" if T.is_linear(h.ty) else "`&mut` reference"
@@ -1025,12 +1470,20 @@ class BodyChecker:
                        help="a linear value can only be moved out of a local it owns (decisions D-013)")
             return False
         cur = h
-        while isinstance(cur, hir.HField):
+        while isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
             base_ty = cur.base.ty
-            if isinstance(base_ty, T.StructType) and T.is_linear(base_ty) and not self.owns(base_ty):
+            if (isinstance(cur, hir.HField) and isinstance(base_ty, T.StructType) and T.is_linear(base_ty)
+                    and not self.owns(base_ty)):
                 self.error("L007", f"cannot move field `{cur.name}` out of linear type `{base_ty}` outside "
                            f"its associated functions", h.span, label="field moved out here",
                            help=f"only `{base_ty}`'s own associated fns may take it apart (decisions D-011)")
+                return False
+            if (isinstance(cur, hir.HIndex) and isinstance(base_ty, T.ArrayType)
+                    and base_ty.length > T.MAX_TRACKED_ARRAY_LEN):
+                self.error("T015", f"moving one element out of `{base_ty}` is not supported", h.span,
+                           label="element moved out here",
+                           help=f"the linearity checker tracks the elements of arrays of up to "
+                                f"{T.MAX_TRACKED_ARRAY_LEN} non-copyable values one by one (decisions D-057)")
                 return False
             cur = cur.base
         return True
@@ -1057,19 +1510,33 @@ class BodyChecker:
     def check_expr(self, e: ast.Expr, expected: T.Type | None) -> hir.HExpr:
         if self.const_mode and not isinstance(e, (ast.IntLit, ast.BoolLit, ast.CharLit, ast.Name,
                                                    ast.Paren, ast.Field, ast.Unary, ast.Binary,
-                                                   ast.Cast)):
+                                                   ast.Cast, ast.FloatLit)):
             self.error("T015", "this expression is not a compile-time constant", e.span,
                        label="not a constant",
                        help="checkpoint 1 folds only integer and bool expressions (no comptime interpreter yet)")
             return self.err_expr(e.span)
         if isinstance(e, ast.IntLit):
             return self.check_int_lit(e, False)
+        if isinstance(e, ast.FloatLit):
+            return self.check_float_lit(e, False)
         if isinstance(e, ast.BoolLit):
             return hir.HBoolLit(T.BOOL, e.span, e.value)
         if isinstance(e, ast.StrLit):
-            return hir.HStrLit(STR_TYPE, e.span, e.value)
+            return hir.HStrLit(str_lit_type(len(e.value)), e.span, e.value)
         if isinstance(e, ast.CharLit):
-            return hir.HIntLit(T.U8 if e.is_byte else T.U32, e.span, e.value)
+            return hir.HIntLit(T.U8 if e.is_byte else T.U32, e.span, e.value, True)
+        if isinstance(e, ast.NullLit):
+            return hir.HNullLit(NULL_T, e.span)
+        if isinstance(e, ast.Tuple):
+            return self.check_tuple(e, expected)
+        if isinstance(e, ast.ArrayLit):
+            return self.check_array_lit(e, expected)
+        if isinstance(e, ast.Index):
+            return self.check_index(e)
+        if isinstance(e, ast.SliceExpr):
+            return self.check_slice(e)
+        if isinstance(e, ast.BuiltinCall) and e.name == "bit_cast":
+            return self.check_bit_cast(e)
         if isinstance(e, ast.Name):
             return self.check_name(e)
         if isinstance(e, ast.Paren):
@@ -1135,14 +1602,40 @@ class BodyChecker:
                            label=f"out of range for `{ty}` ({range_text(ty)})")
             return hir.HIntLit(ty, e.span, value)
         if e.suffix == "f32" or e.suffix == "f64":
-            self.error("T015", "floating-point literals arrive in phase 2", e.span)
-            return self.err_expr(e.span)
+            fty = T.F32 if e.suffix == "f32" else T.F64
+            return self.float_lit_to(hir.HFloatLit(T.COMPTIME_FLOAT, e.span, float(value)), fty, e.span)
         self.error("T001", f"unknown integer literal suffix `{e.suffix}`", e.span)
         return self.err_expr(e.span)
+
+    def check_float_lit(self, e: ast.FloatLit, negate: bool) -> hir.HExpr:
+        value = e.value
+        if negate:
+            value = -value
+        if math.isinf(value) or math.isnan(value):
+            self.error("T004", "float literal is out of range for `f64`", e.span,
+                       label="too large for `f64`")
+            return self.err_expr(e.span)
+        lit = hir.HFloatLit(T.COMPTIME_FLOAT, e.span, value)
+        if e.suffix == "f32":
+            if e.text != "":
+                # Rounded once from the decimal text (decisions D-056).
+                v32 = decimal_to_f32(e.text)
+                if negate:
+                    v32 = -v32
+                if math.isinf(v32):
+                    self.error("T004", f"float constant {float_text(value)} is out of range for `f32`", e.span,
+                               label="too large for `f32`")
+                return hir.HFloatLit(T.F32, e.span, v32)
+            return self.float_lit_to(lit, T.F32, e.span)
+        if e.suffix == "f64":
+            return hir.HFloatLit(T.F64, e.span, value)
+        return lit
 
     def const_to_expr(self, v: R.ConstValue, span: Span, name: str) -> hir.HExpr:
         if v.kind == "int" and v.ty is not None:
             return hir.HIntLit(v.ty, span, v.int_value)
+        if v.kind == "float" and v.ty is not None:
+            return hir.HFloatLit(v.ty, span, v.float_value)
         if v.kind == "bool":
             return hir.HBoolLit(T.BOOL, span, v.bool_value)
         if v.kind == "type":
@@ -1191,6 +1684,8 @@ class BodyChecker:
         base = self.check_expr(e.base, None)
         if is_err(base.ty):
             return self.err_expr(e.span)
+        if is_never(base.ty):
+            return base  # `(return 1).0` diverges at its base (spec 3, D-063)
         if not hir.is_place(base) and T.is_linear(base.ty):
             self.error("L006", f"linear temporary of type `{base.ty}` is discarded after reading `{e.name}`",
                        base.span, label="this value is never consumed",
@@ -1209,6 +1704,12 @@ class BodyChecker:
                 return self.err_expr(e.span)
             fty = st.fields[idx].ty
             return hir.HField(fty, e.span, cur, idx, e.name)
+        if isinstance(st, T.TupleType):
+            return self.tuple_field(cur, st, e)
+        if isinstance(st, T.ArrayType):
+            return self.array_field(cur, st, e)
+        if isinstance(st, T.SliceType):
+            return self.slice_field(cur, st, e)
         if is_err(st):
             return self.err_expr(e.span)
         hint = None
@@ -1216,6 +1717,51 @@ class BodyChecker:
             hint = "dereference the raw pointer explicitly inside `unsafe`: `(*p).field`"
         self.error("T014", f"type `{base.ty}` has no fields", e.span, label=f"no field `{e.name}`",
                    help=hint)
+        return self.err_expr(e.span)
+
+    def tuple_field(self, cur: hir.HExpr, tt: T.TupleType, e: ast.Field) -> hir.HExpr:
+        """``t.0``, ``t.1``, ... (decisions D-059)."""
+        idx = -1
+        if len(e.name) > 0 and e.name.isdigit() and (len(e.name) == 1 or e.name[0] != "0"):
+            idx = int(e.name)
+        if idx < 0 or idx >= len(tt.elems):
+            last = len(tt.elems) - 1
+            self.error("N003", f"no field `{e.name}` on tuple type `{tt}`", e.name_span, label="unknown field",
+                       help=f"the fields of a {len(tt.elems)}-tuple are `.0` to `.{last}`")
+            return self.err_expr(e.span)
+        return hir.HField(tt.elems[idx], e.span, cur, idx, e.name)
+
+    def array_field(self, cur: hir.HExpr, at: T.ArrayType, e: ast.Field) -> hir.HExpr:
+        """``xs.len`` (a compile-time constant) and ``xs.ptr`` (a raw pointer;
+        making it is safe, using it is unsafe; decisions D-057, D-060)."""
+        if e.name == "len":
+            lit = hir.HIntLit(T.USIZE, e.span, at.length)
+            root: hir.HExpr | None = cur
+            if hir.is_place(cur):
+                root = place_root_value(cur)
+            if root is None or is_literal(root):
+                return lit
+            # Keep the side effects of the array expression (`f().len`).
+            return hir.HBlock(T.USIZE, e.span, [hir.HExprStmt(root.span, root)], lit, e.span, False)
+        if e.name == "ptr":
+            if not hir.is_place(cur):
+                self.error("T007", "`.ptr` needs an array stored in a variable", e.span,
+                           label="this array is a temporary", help="bind it with `let` first")
+                return self.err_expr(e.span)
+            mut = self.place_mutability(cur) is None
+            return hir.HRawAddr(T.RawPtrType(at.elem, mut), e.span, cur)
+        self.error("N003", f"no field `{e.name}` on array type `{at}`", e.name_span, label="unknown field",
+                   help="arrays have `.len` and `.ptr`; index elements with `xs[i]`")
+        return self.err_expr(e.span)
+
+    def slice_field(self, cur: hir.HExpr, st: T.SliceType, e: ast.Field) -> hir.HExpr:
+        """``s.len`` and ``s.ptr`` (a raw pointer, safe to make) of a slice (decisions D-058)."""
+        if e.name == "len":
+            return hir.HField(T.USIZE, e.span, cur, 1, "len")
+        if e.name == "ptr":
+            return hir.HField(T.RawPtrType(st.elem, False), e.span, cur, 0, "ptr")
+        self.error("N003", f"no field `{e.name}` on slice type `{st}`", e.name_span, label="unknown field",
+                   help="slices have `.len` and `.ptr`")
         return self.err_expr(e.span)
 
     def check_assoc_value(self, tp: T.Type, e: ast.Field) -> hir.HExpr:
@@ -1293,11 +1839,15 @@ class BodyChecker:
 
     def check_variadic_arg(self, h: hir.HExpr) -> None:
         t = h.ty
-        if is_err(t) or is_int(t) or isinstance(t, T.RawPtrType):
+        if is_err(t) or is_int(t) or isinstance(t, (T.RawPtrType, T.FloatType)):
             return
+        help = "variadic arguments may be integers, floats or raw pointers (decisions D-028)"
+        if isinstance(t, T.RefType) and isinstance(t.pointee, T.ArrayType):
+            help = "pass a C string as `s.ptr` (decisions D-055)"
+        elif isinstance(t, T.BoolType):
+            help = "convert it: `b as i32` (decisions D-028, D-062)"
         self.error("T001", f"type `{t}` cannot be passed as a variadic argument", h.span,
-                   label="not allowed in `...`",
-                   help="variadic arguments may be integers or raw pointers (decisions D-028)")
+                   label="not allowed in `...`", help=help)
 
     def require_unsafe(self, what: str, span: Span) -> None:
         if self.unsafe_depth == 0:
@@ -1360,15 +1910,26 @@ class BodyChecker:
             for a in e.args:
                 self.expr_infer(a)
             return self.err_expr(e.span)
+        if is_never(recv.ty):
+            for a in e.args:
+                self.expr_infer(a)  # checked, but never evaluated
+            return recv  # the receiver diverges (D-063)
         cur = self.auto_deref(recv)
         st = cur.ty
+        if isinstance(st, T.RawPtrType):
+            return self.check_ptr_method(e, callee, cur, st)
         if not isinstance(st, T.StructType):
-            if is_int(st) or is_comptime_int(st) or isinstance(st, T.BoolType):
+            if (is_int(st) or is_comptime_int(st) or isinstance(st, T.BoolType) or is_float(st)
+                    or is_comptime_float(st)):
                 self.error("T015", f"methods on primitive type `{recv.ty}` are not supported yet",
                            callee.name_span, label="not supported yet")
             else:
+                help = None
+                if (callee.name == "len" and isinstance(st, (T.ArrayType, T.SliceType))
+                        and len(e.args) == 0):
+                    help = "`len` is a field: write `.len` without parentheses"
                 self.error("N004", f"no method named `{callee.name}` on type `{recv.ty}`",
-                           callee.name_span, label="method not found")
+                           callee.name_span, label="method not found", help=help)
             for a in e.args:
                 self.expr_infer(a)
             return self.err_expr(e.span)
@@ -1395,6 +1956,42 @@ class BodyChecker:
             return self.err_expr(e.span)
         receiver = self.adjust_receiver(recv, cur, st, asym.self_kind, callee)
         return self.finish_fn_call(e, asym, [receiver])
+
+    def check_ptr_method(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr,
+                         pt: T.RawPtrType) -> hir.HExpr:
+        """``p.add(n)`` / ``p.sub(n)``: pointer arithmetic by ``n`` elements,
+        unsafe only (spec 7.1, decisions D-060)."""
+        name = callee.name
+        if name != "add" and name != "sub":
+            self.error("N004", f"no method named `{name}` on raw pointer type `{pt}`", callee.name_span,
+                       label="method not found",
+                       help="raw pointers have `add(n)` and `sub(n)` (inside `unsafe`); read or write the "
+                            "pointee with `*p`")
+            for a in e.args:
+                self.expr_infer(a)
+            return self.err_expr(e.span)
+        self.require_unsafe(f"pointer arithmetic `{name}`", e.span)
+        if pt.nullable:
+            self.error("T007", f"cannot offset a value of the nullable pointer type `{pt}`", callee.name_span,
+                       label="may be null",
+                       help="compare it with `null`, then convert it to a non-null pointer with `@bit_cast` "
+                            "inside `unsafe` (decisions D-060)")
+            for a in e.args:
+                self.expr_infer(a)
+            return self.err_expr(e.span)
+        if len(e.args) != 1:
+            self.error("T002", f"`{name}` takes 1 argument but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected 1 argument")
+            for a in e.args:
+                self.expr_infer(a)
+            return self.err_expr(e.span)
+        n = self.expr_to(e.args[0], T.USIZE)
+        if is_err(n.ty):
+            return self.err_expr(e.span)
+        op = "ptr_add"
+        if name == "sub":
+            op = "ptr_sub"
+        return hir.HBinary(pt, e.span, op, recv, n, callee.name_span)
 
     def not_a_method_message(self, asym: R.FnSymbol) -> str:
         """T017 headline: why ``asym`` cannot be called with method syntax
@@ -1430,6 +2027,12 @@ class BodyChecker:
         if kind == "mut":
             rt = recv.ty
             if isinstance(rt, T.RefType) and rt.mut and rt.pointee == st:
+                if hir.is_place(recv):
+                    reason = self.unique_reason(recv)
+                    if reason is not None:
+                        self.error("T006", f"cannot borrow `{path_str(cur)}` as mutable for method "
+                                   f"`{callee.name}`", span, label=reason,
+                                   help=self.mutability_help(cur))
                 return recv  # lowering reborrows `&mut` places (decisions D-006)
             if hir.is_place(cur):
                 reason = self.place_mutability(cur)
@@ -1442,10 +2045,13 @@ class BodyChecker:
             return hir.HAddrOf(T.RefType(st, True), span, cur, True)
         # by value: `self: Self`
         if hir.is_place(cur) and not T.is_copyable(st):
-            if isinstance(cur, hir.HField):
-                self.error("L011", f"consuming method `{callee.name}` cannot be called on field "
-                           f"`{path_str(cur)}`", span, label="receiver is a field",
-                           help="move the field into a local first, or call "
+            if isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
+                what = "field"
+                if isinstance(cur, hir.HIndex):
+                    what = "element"
+                self.error("L011", f"consuming method `{callee.name}` cannot be called on {what} "
+                           f"`{path_str(cur)}`", span, label=f"receiver is {'an' if what == 'element' else 'a'} {what}",
+                           help=f"move the {what} into a local first, or call "
                                 f"`{st}.{callee.name}(...)` explicitly (decisions D-013)")
                 return cur
             return self.use_value(cur)
@@ -1464,7 +2070,9 @@ class BodyChecker:
             if h.local.is_param:
                 return f"`{h.local.name}` is a parameter (parameters are immutable)"
             return f"`{h.local.name}` is not declared with `var`"
-        if isinstance(h, hir.HField):
+        if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
+            return f"`{path_str(h)}` is part of a slice, whose fields are read-only"
+        if isinstance(h, hir.HField) or isinstance(h, hir.HIndex):
             if hir.is_place(h.base):
                 return self.place_mutability(h.base)
             return None
@@ -1472,6 +2080,10 @@ class BodyChecker:
             bt = h.base.ty
             if isinstance(bt, T.RefType):
                 if bt.mut:
+                    # Writing through a `&mut` needs unique access to the
+                    # place holding it: not reached through a `&` (D-014).
+                    if hir.is_place(h.base):
+                        return self.unique_reason(h.base)
                     return None
                 return f"`{path_str(h)}` is behind a `&` reference"
             if isinstance(bt, T.RawPtrType):
@@ -1481,9 +2093,51 @@ class BodyChecker:
             return None
         return None
 
+    def shared_deref_of(self, h: hir.HExpr) -> hir.HDeref | None:
+        """The dereference of a `&T` or `*T` that the place ``h`` is reached
+        through, if any (a `&mut` or `*mut` dereference passes the question on
+        to the place holding the reference only for `&mut`: a `*mut` is a
+        copyable value, a `&mut` grants unique access only while its holder
+        is not shared; decisions D-014)."""
+        cur = h
+        while True:
+            if isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
+                if not hir.is_place(cur.base):
+                    return None
+                cur = cur.base
+            elif isinstance(cur, hir.HDeref):
+                bt = cur.base.ty
+                if isinstance(bt, T.RefType) and bt.mut:
+                    if not hir.is_place(cur.base):
+                        return None
+                    cur = cur.base
+                elif isinstance(bt, T.RefType) or (isinstance(bt, T.RawPtrType) and not bt.mut):
+                    return cur
+                else:
+                    return None
+            else:
+                return None
+
+    def unique_reason(self, h: hir.HExpr) -> str | None:
+        """None if the place ``h`` (which holds a `&mut`) is not reached
+        through a shared reference or a const pointer, so the `&mut` in it
+        may be written through or reborrowed mutably; else the reason."""
+        d = self.shared_deref_of(h)
+        if d is None:
+            return None
+        if isinstance(d.base.ty, T.RawPtrType):
+            return f"`{path_str(h)}` is a `&mut` behind a `*` (const) pointer"
+        return f"`{path_str(h)}` is a `&mut` behind a `&` reference"
+
     def mutability_help(self, h: hir.HExpr) -> str:
         """The fix for a place ``place_mutability`` rejected (T005/T006),
         matching the reason it gave."""
+        if isinstance(h, hir.HDeref) and isinstance(h.base.ty, T.RefType) and h.base.ty.mut:
+            d = self.shared_deref_of(h.base)
+            if d is not None:
+                return (f"`{path_str(h.base)}` can only be read through `{path_str(d.base)}`: writing "
+                        f"through a `&mut` stored behind a shared reference would alias it; pass "
+                        "`&mut` access instead (decisions D-014)")
         if isinstance(h, hir.HLocalRef):
             name = h.local.name
             if h.local.is_param:
@@ -1491,7 +2145,9 @@ class BodyChecker:
                         f"or take the parameter as `&mut {h.local.ty}` to change the caller's value "
                         "(decisions D-014)")
             return f"declare `{name}` with `var` (decisions D-014)"
-        if isinstance(h, hir.HField):
+        if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
+            return "a slice's `ptr` and `len` cannot be changed; make a new slice instead (decisions D-058)"
+        if isinstance(h, hir.HField) or isinstance(h, hir.HIndex):
             if hir.is_place(h.base):
                 return self.mutability_help(h.base)
         if isinstance(h, hir.HDeref):
@@ -1517,10 +2173,24 @@ class BodyChecker:
                 lit = self.check_int_lit(inner, True)
                 if isinstance(lit, hir.HIntLit):
                     return hir.HIntLit(lit.ty, e.span, lit.value)
+                if isinstance(lit, hir.HFloatLit):
+                    return hir.HFloatLit(lit.ty, e.span, lit.value)
                 return lit
+            if isinstance(inner, ast.FloatLit):
+                flit = self.check_float_lit(inner, True)
+                if isinstance(flit, hir.HFloatLit):
+                    return hir.HFloatLit(flit.ty, e.span, flit.value)
+                return flit
             h = self.operand_value(e.operand, expected)
             if is_err(h.ty):
                 return self.err_expr(e.span)
+            if is_never(h.ty):
+                return h  # the operand diverges, so does `-x` (spec 3, D-063)
+            if is_float(h.ty) or is_comptime_float(h.ty):
+                # IEEE negation never traps (decisions D-056).
+                if isinstance(h, hir.HFloatLit):
+                    return hir.HFloatLit(h.ty, e.span, -h.value)
+                return hir.HUnary(h.ty, e.span, "fneg", h)
             if not (is_int(h.ty) or is_comptime_int(h.ty)):
                 self.error("T007", f"cannot negate a value of type `{h.ty}`", e.span, label="not an integer")
                 return self.err_expr(e.span)
@@ -1530,6 +2200,7 @@ class BodyChecker:
                 if isinstance(ty, T.IntType) and not ty.contains(v):
                     self.error("T004", f"constant expression overflows `{ty}`: {v}", e.span,
                                label=f"out of range for `{ty}` ({range_text(ty)})")
+                    return self.err_expr(e.span)  # no cascading T001
                 return hir.HIntLit(h.ty, e.span, v)
             self.error("P001", "negation is not proven free of overflow", e.span,
                        label="may overflow", help="write `0 -% x` (range analysis arrives in phase 3; decisions D-004)")
@@ -1545,6 +2216,8 @@ class BodyChecker:
             h = self.operand_value(e.operand, expected)
             if is_err(h.ty):
                 return self.err_expr(e.span)
+            if is_never(h.ty):
+                return h  # the operand diverges (spec 3, D-063)
             h = self.materialize(h, expected)
             ty = h.ty
             if not isinstance(ty, T.IntType):
@@ -1595,10 +2268,18 @@ class BodyChecker:
         t = h.ty
         if is_err(t):
             return self.err_expr(e.span)
+        if isinstance(t, (T.RefType, T.RawPtrType)) and not self.c.check_type_size(t.pointee, e.span):
+            return self.err_expr(e.span)  # no such value can exist (D-066)
         if isinstance(t, T.RefType):
             return hir.HDeref(t.pointee, e.span, h)
         if isinstance(t, T.RawPtrType):
             self.require_unsafe("dereference of a raw pointer", e.span)
+            if t.nullable:
+                self.error("T007", f"cannot dereference a value of the nullable pointer type `{t}`", e.span,
+                           label="may be null",
+                           help="compare it with `null`, then convert it to a non-null pointer with `@bit_cast` "
+                                "inside `unsafe` (decisions D-060)")
+                return self.err_expr(e.span)
             return hir.HDeref(t.pointee, e.span, h)
         self.error("T007", f"type `{t}` cannot be dereferenced", e.span, label="not a reference or pointer")
         return self.err_expr(e.span)
@@ -1616,14 +2297,14 @@ class BodyChecker:
                     return hir.HBoolLit(T.BOOL, e.span, lhs.value and rhs.value)
                 return hir.HBoolLit(T.BOOL, e.span, lhs.value or rhs.value)
             return hir.HBinary(T.BOOL, e.span, "land" if op == "and" else "lor", lhs, rhs, op_span)
-        if op == ".." or op == "**":
-            what = "ranges `a..b`" if op == ".." else "array repetition `**`"
-            self.error("T015", f"feature not supported yet: {what} arrive in phase 2", op_span)
+        if op == "..":
+            self.error("T015", "feature not supported yet: ranges `a..b` arrive with `for` loops in phase 2c",
+                       op_span)
             return self.err_expr(e.span)
+        if op == "**":
+            return self.check_repeat(e, expected)
         if op in CMP_OPS:
-            lhs = self.operand_value(e.lhs, None)
-            rhint = lhs.ty if is_int(lhs.ty) else None
-            rhs = self.operand_value(e.rhs, rhint)
+            lhs, rhs = self.cmp_operands(e.lhs, e.rhs, op, op_span)
             return self.binary_op(op, lhs, rhs, e.span, op_span, None)
         if op in SHIFT_OPS:
             lhs = self.operand_value(e.lhs, expected)
@@ -1631,11 +2312,64 @@ class BodyChecker:
             return self.binary_op(op, lhs, rhs, e.span, op_span, expected)
         if op in ARITH_OPS or op in WRAP_OPS or op in BIT_OPS or op in DIV_OPS:
             lhs = self.operand_value(e.lhs, expected)
-            rhint = lhs.ty if is_int(lhs.ty) else expected
+            rhint = lhs.ty if (is_int(lhs.ty) or is_float(lhs.ty)) else expected
             rhs = self.operand_value(e.rhs, rhint)
             return self.binary_op(op, lhs, rhs, e.span, op_span, expected)
         self.error("T015", f"binary operator `{op}` is not supported", op_span)
         return self.err_expr(e.span)
+
+    def cmp_operands(self, le: ast.Expr, re: ast.Expr, op: str, op_span: Span) -> tuple[hir.HExpr, hir.HExpr]:
+        """The operands of a comparison, typed against each other.  Like
+        ``1 == x`` for scalars, a tuple literal takes its element types from
+        the other side, elementwise when both sides are tuple literals
+        (``(1, 2) == t``, ``(1, 3) != (0u8, 3i64)``; decisions D-059).
+        Evaluation order stays left to right; only the checking order
+        differs."""
+        lu = unparen(le)
+        ru = unparen(re)
+        if (isinstance(lu, ast.Tuple) and isinstance(ru, ast.Tuple) and len(lu.elems) == len(ru.elems)
+                and len(lu.elems) > 0):
+            ls: list[hir.HExpr] = []
+            rs: list[hir.HExpr] = []
+            bad = False
+            i = 0
+            while i < len(lu.elems):
+                l, r = self.cmp_operands(lu.elems[i], ru.elems[i], op, op_span)
+                if is_err(l.ty) or is_err(r.ty):
+                    bad = True
+                else:
+                    l, r, ty = self.unify_operands(op, l, r, op_span, None)
+                    if is_err(ty):
+                        bad = True
+                    else:
+                        l = self.materialize(l, None)
+                        r = self.materialize(r, None)
+                ls.append(l)
+                rs.append(r)
+                i += 1
+            if bad:
+                return self.err_expr(lu.span), self.err_expr(ru.span)
+            lts: list[T.Type] = []
+            rts: list[T.Type] = []
+            for h in ls:
+                lts.append(h.ty)
+            for h in rs:
+                rts.append(h.ty)
+            return (hir.HTupleLit(T.TupleType(tuple(lts)), lu.span, ls),
+                    hir.HTupleLit(T.TupleType(tuple(rts)), ru.span, rs))
+        if isinstance(lu, ast.Tuple) and not isinstance(ru, ast.Tuple):
+            rhs = self.operand_value(re, None)
+            lhint: T.Type | None = None
+            if isinstance(rhs.ty, T.TupleType):
+                lhint = rhs.ty  # `(1, 2) == t` checks the literal against `t`'s type
+            lhs = self.operand_value(le, lhint)
+            return lhs, rhs
+        lhs = self.operand_value(le, None)
+        rhint: T.Type | None = None
+        if is_int(lhs.ty) or is_float(lhs.ty) or isinstance(lhs.ty, T.TupleType):
+            rhint = lhs.ty  # `t == (1, 2)` checks the literal against `t`'s type
+        rhs = self.operand_value(re, rhint)
+        return lhs, rhs
 
     def unify_operands(self, op: str, l: hir.HExpr, r: hir.HExpr, op_span: Span,
                        expected: T.Type | None) -> tuple[hir.HExpr, hir.HExpr, T.Type]:
@@ -1653,26 +2387,100 @@ class BodyChecker:
             return l, hir.HCoerce(l.ty, r.span, r, "never"), l.ty
         if is_comptime_int(lt) and is_comptime_int(rt):
             return l, r, T.COMPTIME_INT
+        if is_comptime_float(lt) and is_comptime_float(rt):
+            return l, r, T.COMPTIME_FLOAT
         if is_comptime_int(lt):
             if is_int(rt):
                 return self.coerce(l, rt), r, rt
             self.error("T007", f"invalid operand types for `{op}`: integer constant and `{rt}`", op_span,
-                       label="operand types differ")
+                       label="operand types differ", help=self.int_const_help(l, rt))
             return l, r, ERR
         if is_comptime_int(rt):
             if is_int(lt):
                 return l, self.coerce(r, lt), lt
             self.error("T007", f"invalid operand types for `{op}`: `{lt}` and integer constant", op_span,
+                       label="operand types differ", help=self.int_const_help(r, lt))
+            return l, r, ERR
+        if is_comptime_float(lt):
+            if is_float(rt):
+                return self.coerce(l, rt), r, rt
+            self.error("T007", f"invalid operand types for `{op}`: float constant and `{rt}`", op_span,
                        label="operand types differ")
             return l, r, ERR
+        if is_comptime_float(rt):
+            if is_float(lt):
+                return l, self.coerce(r, lt), lt
+            self.error("T007", f"invalid operand types for `{op}`: `{lt}` and float constant", op_span,
+                       label="operand types differ")
+            return l, r, ERR
+        if is_null(lt) or is_null(rt):
+            return self.unify_null(op, l, r, op_span)
+        if isinstance(lt, T.RawPtrType) and isinstance(rt, T.RawPtrType) and lt != rt and lt.pointee == rt.pointee:
+            # Compare `*mut T` with `*T` / `?*T` at the weaker type (D-060).
+            common = T.RawPtrType(lt.pointee, lt.mut and rt.mut, lt.nullable or rt.nullable)
+            return self.coerce(l, common), self.coerce(r, common), common
         if lt == rt:
             return l, r, lt
         help = None
-        if is_int(lt) and is_int(rt):
+        if isinstance(l, hir.HIntLit) and l.is_char and is_int(rt):
+            help = char_lit_help(l, rt)
+        elif isinstance(r, hir.HIntLit) and r.is_char and is_int(lt):
+            help = char_lit_help(r, lt)
+        elif is_int(lt) and is_int(rt):
             help = "there are no implicit integer conversions; widen with `as` (decisions D-020)"
         self.error("T007", f"mismatched operand types for `{op}`: `{lt}` and `{rt}`", op_span,
                    label="operand types differ", help=help)
         return l, r, ERR
+
+    def int_const_help(self, lit: hir.HExpr, other: T.Type) -> str | None:
+        if is_float(other) and isinstance(lit, hir.HIntLit):
+            return f"write a float literal: `{lit.value}.0` (decisions D-056)"
+        return None
+
+    def unify_null(self, op: str, l: hir.HExpr, r: hir.HExpr,
+                   op_span: Span) -> tuple[hir.HExpr, hir.HExpr, T.Type]:
+        """`p == null` / `null == p` with ``p: ?*T`` (decisions D-060)."""
+        other = r.ty
+        if is_null(r.ty):
+            other = l.ty
+        if is_null(other):
+            self.error("T018", "cannot infer the type of `null`", op_span, label="type unknown",
+                       help="compare `null` with a value of a nullable pointer type `?*T` (decisions D-060)")
+            return l, r, ERR
+        if not isinstance(other, T.RawPtrType):
+            self.error("T007", f"invalid operand types for `{op}`: `null` and `{other}`", op_span,
+                       label="operand types differ",
+                       help="`null` is the value of nullable raw pointer types `?*T` (decisions D-060)")
+            return l, r, ERR
+        if not other.nullable:
+            self.error("T007", f"invalid operand types for `{op}`: `{other}` is never null", op_span,
+                       label="cannot be null",
+                       help=f"a pointer that may be null has type `?{other}` (decisions D-060)")
+            return l, r, ERR
+        return self.coerce(l, other), self.coerce(r, other), other
+
+    def float_op(self, op: str, l: hir.HExpr, r: hir.HExpr, ty: T.Type, span: Span,
+                 op_span: Span) -> hir.HExpr:
+        """``+ - * /`` on floats: IEEE 754, never a trap, always allowed
+        (decisions D-056)."""
+        name = ""
+        if op == "+":
+            name = "fadd"
+        elif op == "-":
+            name = "fsub"
+        elif op == "*":
+            name = "fmul"
+        elif op == "/":
+            name = "fdiv"
+        if name == "":
+            self.error("T007", f"operator `{op}` cannot be applied to `{ty}`", op_span,
+                       label="not a float operator",
+                       help="floats support `+ - * /` and comparisons (IEEE 754, decisions D-056)")
+            return self.err_expr(span)
+        if isinstance(l, hir.HFloatLit) and isinstance(r, hir.HFloatLit):
+            v = round_float(fold_float(op, l.value, r.value), ty)
+            return hir.HFloatLit(ty, span, v)
+        return hir.HBinary(ty, span, name, l, r, op_span)
 
     def binary_op(self, op: str, l: hir.HExpr, r: hir.HExpr, span: Span, op_span: Span,
                   expected: T.Type | None, compound: ast.Assign | None = None) -> hir.HExpr:
@@ -1689,10 +2497,25 @@ class BodyChecker:
         l, r, ty = self.unify_operands(op, l, r, op_span, expected)
         if is_err(ty):
             return self.err_expr(span)
+        if is_never(ty):
+            # Both operands diverge (the left one first): any operand type
+            # will do (spec 3, D-063).
+            ty = T.I32 if not isinstance(expected, T.IntType) else expected
+            if op in CMP_OPS:
+                ty = T.I32
         if op in CMP_OPS:
             return self.compare_op(op, l, r, ty, span, op_span)
-        if is_never(ty):
-            ty = T.I32 if not isinstance(expected, T.IntType) else expected
+        if is_float(ty) or is_comptime_float(ty):
+            return self.float_op(op, l, r, ty, span, op_span)
+        if isinstance(ty, T.BoolType) and op in BIT_OPS:
+            # `& | ^` on bool: non-short-circuit logic (decisions D-062).
+            if isinstance(l, hir.HBoolLit) and isinstance(r, hir.HBoolLit):
+                if op == "&":
+                    return hir.HBoolLit(T.BOOL, span, l.value and r.value)
+                if op == "|":
+                    return hir.HBoolLit(T.BOOL, span, l.value or r.value)
+                return hir.HBoolLit(T.BOOL, span, l.value != r.value)
+            return hir.HBinary(T.BOOL, span, BIT_OPS[op], l, r, op_span)
         if not (is_int(ty) or is_comptime_int(ty)):
             self.error("T007", f"operator `{op}` cannot be applied to `{ty}`", op_span,
                        label="expected integer operands")
@@ -1750,20 +2573,29 @@ class BodyChecker:
         if isinstance(ty, T.IntType) and not ty.contains(v):
             self.error("T004", f"constant expression overflows `{ty}`: {v}", span,
                        label=f"out of range for `{ty}` ({range_text(ty)})")
+            return self.err_expr(span)  # no cascading T001
         return hir.HIntLit(ty, span, v)
 
     def compare_op(self, op: str, l: hir.HExpr, r: hir.HExpr, ty: T.Type, span: Span,
                    op_span: Span) -> hir.HExpr:
         name = CMP_OPS[op]
-        ok = is_int(ty) or is_comptime_int(ty)
-        if isinstance(ty, T.BoolType) and (op == "==" or op == "!="):
-            ok = True
+        ok = is_int(ty) or is_comptime_int(ty) or is_float(ty) or is_comptime_float(ty)
+        if op == "==" or op == "!=":
+            if isinstance(ty, (T.BoolType, T.RawPtrType)):
+                ok = True
+            if isinstance(ty, T.TupleType) and eq_comparable(ty):
+                ok = True
         if not ok:
             self.error("T007", f"operator `{op}` cannot be applied to `{ty}`", op_span,
                        label="not comparable",
-                       help="integers support all comparisons, `bool` supports `==` and `!=` (decisions D-025)")
+                       help="integers and floats support all comparisons; `bool`, raw pointers and tuples of "
+                            "comparable types support `==` and `!=` (decisions D-025, D-059)")
             return self.err_expr(span)
-        if isinstance(l, hir.HIntLit) and isinstance(r, hir.HIntLit):
+        both_num = isinstance(l, hir.HIntLit) and isinstance(r, hir.HIntLit)
+        if isinstance(l, hir.HFloatLit) and isinstance(r, hir.HFloatLit):
+            both_num = True
+        if both_num:
+            assert isinstance(l, (hir.HIntLit, hir.HFloatLit)) and isinstance(r, (hir.HIntLit, hir.HFloatLit))
             a = l.value
             b = r.value
             if op == "==":
@@ -1880,14 +2712,43 @@ class BodyChecker:
         if is_err(target) or is_err(h.ty):
             return self.err_expr(e.span)
         src = h.ty
-        if is_comptime_int(src):
+        if is_never(src):
+            return hir.HCoerce(target, h.span, h, "never")
+        if is_comptime_int(src) or (isinstance(h, hir.HIntLit) and h.is_char):
             if isinstance(target, T.IntType) and isinstance(h, hir.HIntLit):
                 if not target.contains(h.value):
-                    self.error("T004", f"integer {h.value} does not fit in `{target}`", e.span,
+                    what = f"integer {h.value}"
+                    if h.is_char:
+                        kind = "byte" if src == T.U8 else "character"
+                        what = f"{kind} literal {char_text(h.value)} ({h.value})"
+                    self.error("T004", f"{what} does not fit in `{target}`", e.span,
                                label=f"out of range for `{target}` ({range_text(target)})")
                 return hir.HIntLit(target, e.span, h.value)
-            self.error("T012", f"cannot cast an integer constant to `{target}`", e.span, label="invalid cast")
+            if isinstance(target, T.FloatType) and isinstance(h, hir.HIntLit):
+                if not int_exact_in_float(h.value, target):
+                    self.error("T004", f"integer {h.value} cannot be represented exactly in `{target}`", e.span,
+                               label=f"not exact in `{target}`")
+                return hir.HFloatLit(target, e.span, round_float(float(h.value), target))
+            if is_comptime_int(src):
+                self.error("T012", f"cannot cast an integer constant to `{target}`", e.span, label="invalid cast")
+                return self.err_expr(e.span)
+        if is_comptime_float(src):
+            if isinstance(target, T.FloatType) and isinstance(h, hir.HFloatLit):
+                return self.float_lit_to(h, target, e.span)
+            self.error("T012", f"cannot cast a float constant to `{target}`", e.span, label="invalid cast",
+                       help="float-to-integer conversions arrive as checked functions in phase 3 (decisions D-056)")
             return self.err_expr(e.span)
+        if is_null(src):
+            h = self.materialize(h, target)
+            if is_err(h.ty):
+                return h
+            return self.check_cast_value(h, target, e)
+        return self.check_cast_value(h, target, e)
+
+    def check_cast_value(self, h: hir.HExpr, target: T.Type, e: ast.Cast) -> hir.HExpr:
+        """``h as target`` for a typed ``h``: lossless conversions only
+        (spec 5.2; decisions D-025, D-056, D-060, D-062)."""
+        src = h.ty
         if isinstance(src, T.IntType) and isinstance(target, T.IntType):
             if not lossless_widening(src, target):
                 self.error("T012", f"`{src} as {target}` may lose information", e.span,
@@ -1897,9 +2758,404 @@ class BodyChecker:
             if isinstance(h, hir.HIntLit):
                 return hir.HIntLit(target, e.span, h.value)
             return hir.HCast(target, e.span, h)
+        if isinstance(src, T.BoolType) and isinstance(target, T.IntType):
+            if isinstance(h, hir.HBoolLit):
+                return hir.HIntLit(target, e.span, 1 if h.value else 0)
+            return hir.HCast(target, e.span, h)
+        if isinstance(src, T.IntType) and isinstance(target, T.FloatType):
+            if not int_to_float_lossless(src, target):
+                self.error("T012", f"`{src} as {target}` may lose information", e.span,
+                           label="not exact for every value",
+                           help=f"`{target}` represents every integer of up to "
+                                f"{24 if target.bits == 32 else 53} bits exactly (decisions D-056)")
+                return self.err_expr(e.span)
+            if isinstance(h, hir.HIntLit):
+                return hir.HFloatLit(target, e.span, float(h.value))
+            return hir.HCast(target, e.span, h)
+        if isinstance(src, T.FloatType) and isinstance(target, T.FloatType):
+            if target.bits < src.bits:
+                self.error("T012", f"`{src} as {target}` may lose precision", e.span,
+                           label="not a lossless widening",
+                           help="only `f32 as f64` widens (decisions D-056)")
+                return self.err_expr(e.span)
+            if isinstance(h, hir.HFloatLit):
+                return hir.HFloatLit(target, e.span, h.value)
+            return hir.HCast(target, e.span, h)
+        if isinstance(src, T.FloatType) and isinstance(target, T.IntType):
+            self.error("T012", f"`{src} as {target}` may lose information", e.span, label="invalid cast",
+                       help="float-to-integer conversions arrive as checked functions in phase 3 (decisions D-056)")
+            return self.err_expr(e.span)
+        if isinstance(src, T.RefType) and isinstance(target, T.RawPtrType):
+            if src.pointee == target.pointee and (src.mut or not target.mut):
+                return hir.HCast(target, e.span, h)
+            self.error("T012", f"cannot cast `{src}` to `{target}`", e.span, label="invalid cast",
+                       help="a reference converts to a raw pointer to the same type: `&T as *T`, "
+                            "`&mut T as *mut T` (decisions D-060)")
+            return self.err_expr(e.span)
+        if isinstance(src, T.RawPtrType) and isinstance(target, T.RawPtrType):
+            if self.ptr_weakens(src, target):
+                return hir.HCast(target, e.span, h)
+            help = "reinterpret pointers with `@bit_cast` inside `unsafe` (decisions D-060, D-061)"
+            self.error("T012", f"cannot cast `{src}` to `{target}`", e.span, label="invalid cast", help=help)
+            return self.err_expr(e.span)
         self.error("T012", f"cannot cast `{src}` to `{target}`", e.span, label="invalid cast",
-                   help="`as` converts between integer types only (decisions D-025)")
+                   help="`as` performs lossless numeric conversions and reference-to-pointer casts only "
+                        "(decisions D-025, D-056, D-060)")
         return self.err_expr(e.span)
+
+    # -- tuples, arrays, slices, bit casts (phase 2a) -------------------------
+
+    def check_tuple(self, e: ast.Tuple, expected: T.Type | None) -> hir.HExpr:
+        """``(a, b, ...)`` (decisions D-059).  With an expected tuple type of
+        the same arity each element is checked against its element type (so
+        literals and coercions apply per element)."""
+        exp: T.TupleType | None = None
+        if isinstance(expected, T.TupleType) and len(expected.elems) == len(e.elems):
+            exp = expected
+        elems: list[hir.HExpr] = []
+        bad = False
+        i = 0
+        for el in e.elems:
+            if exp is not None:
+                h = self.expr_to(el, exp.elems[i])
+            else:
+                h = self.expr_infer(el)
+            if is_err(h.ty):
+                bad = True
+            elems.append(h)
+            i += 1
+        if bad:
+            return self.err_expr(e.span)
+        tys: list[T.Type] = []
+        for h in elems:
+            tys.append(h.ty)
+        if exp is not None:
+            return hir.HTupleLit(exp, e.span, elems)
+        tt = T.TupleType(tuple(tys))
+        if not self.c.check_type_size(tt, e.span):
+            return self.err_expr(e.span)
+        return hir.HTupleLit(tt, e.span, elems)
+
+    def check_array_lit(self, e: ast.ArrayLit, expected: T.Type | None) -> hir.HExpr:
+        """``[a, b, ...]`` (decisions D-057): the element type comes from the
+        expected type, else from the first element with a concrete type."""
+        n = len(e.elems)
+        if isinstance(expected, T.ArrayType):
+            elems: list[hir.HExpr] = []
+            bad = False
+            for el in e.elems:
+                h = self.expr_to(el, expected.elem)
+                if is_err(h.ty):
+                    bad = True
+                elems.append(h)
+            if bad:
+                return self.err_expr(e.span)
+            if expected.length != n:
+                self.error("T001", f"mismatched types: expected `{expected}`, found an array literal with "
+                           f"{n} element{'' if n == 1 else 's'}", e.span, label=f"expected `{expected}`")
+                return self.err_expr(e.span)
+            return hir.HArrayLit(expected, e.span, elems)
+        if n == 0:
+            self.error("T018", "cannot infer the element type of the empty array `[]`", e.span,
+                       label="type unknown", help="annotate it: `let xs: [0]i32 = []`")
+            return self.err_expr(e.span)
+        raw: list[hir.HExpr] = []
+        bad = False
+        for el in e.elems:
+            h = self.operand_value(el, None)
+            if is_err(h.ty):
+                bad = True
+            raw.append(h)
+        if bad:
+            return self.err_expr(e.span)
+        elem_ty: T.Type | None = None
+        for h in raw:
+            constant = is_comptime_int(h.ty) or is_comptime_float(h.ty) or is_null(h.ty)
+            if elem_ty is None and not is_never(h.ty) and not constant:
+                elem_ty = h.ty
+        if elem_ty is None:
+            for h in raw:
+                if elem_ty is None and not is_never(h.ty):
+                    m = self.materialize(h, None)
+                    if is_err(m.ty):
+                        return self.err_expr(e.span)
+                    elem_ty = m.ty
+        if elem_ty is None:
+            elem_ty = T.NEVER
+        out: list[hir.HExpr] = []
+        for h in raw:
+            c = self.coerce(h, elem_ty)
+            if is_err(c.ty) or (c.ty != elem_ty and not is_never(c.ty)):
+                bad = True
+            out.append(c)
+        if bad:
+            return self.err_expr(e.span)
+        return hir.HArrayLit(T.ArrayType(elem_ty, n), e.span, out)
+
+    def const_usize(self, e: ast.Expr, what: str) -> int:
+        """A compile-time ``usize`` operand (array repetition count); -1 after
+        an error."""
+        h = self.operand_value(e, T.USIZE)
+        if is_err(h.ty):
+            return -1
+        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or h.ty == T.USIZE):
+            if not T.USIZE.contains(h.value):
+                self.error("T004", f"{what} {h.value} does not fit in `usize`", e.span,
+                           label=f"out of range for `usize` ({range_text(T.USIZE)})")
+                return -1
+            return h.value
+        found = f"`{h.ty}`"
+        if h.ty == T.USIZE:
+            found = "a runtime `usize` value"
+        self.error("T001", f"{what} must be a compile-time `usize` constant, found {found}", e.span,
+                   label="expected a `usize` constant")
+        return -1
+
+    def check_repeat(self, e: ast.Binary, expected: T.Type | None) -> hir.HExpr:
+        """``[x] ** N`` (spec 9.5): ``N`` copies of an array of copyable
+        elements (decisions D-057)."""
+        op_span = e.op_span if e.op_span is not None else e.span
+        lhs = unparen(e.lhs)
+        if isinstance(lhs, ast.ArrayLit) and isinstance(expected, T.ArrayType):
+            base = self.check_array_lit(lhs, T.ArrayType(expected.elem, len(lhs.elems)))
+        else:
+            base = self.expr_infer(e.lhs)
+        count = self.const_usize(e.rhs, "array repetition count")
+        if is_err(base.ty) or count < 0:
+            return self.err_expr(e.span)
+        bt = base.ty
+        if not isinstance(bt, T.ArrayType):
+            self.error("T007", f"`**` repeats an array, found `{bt}`", op_span, label="not an array",
+                       help="write `[x] ** N` (decisions D-057)")
+            return self.err_expr(e.span)
+        if not T.is_copyable(bt.elem):
+            self.error("T001", f"array repetition copies its element, but `{bt.elem}` cannot be copied",
+                       op_span, label="element is not copyable",
+                       help="repeat only free, copyable values; write each linear element out (decisions D-057)")
+            return self.err_expr(e.span)
+        total = bt.length * count
+        if not T.USIZE.contains(total):
+            self.error("T004", f"array length {total} does not fit in `usize`", e.span,
+                       label="array too long")
+            return self.err_expr(e.span)
+        rt = T.ArrayType(bt.elem, total)
+        if not self.c.check_type_size(rt, e.span):
+            return self.err_expr(e.span)
+        return hir.HArrayRepeat(rt, e.span, base, count)
+
+    def index_operand(self, e: ast.Expr) -> hir.HExpr:
+        """An index or slice bound: a ``usize`` (a constant stays an
+        ``HIntLit``)."""
+        h = self.operand_value(e, T.USIZE)
+        if is_err(h.ty):
+            return h
+        if is_comptime_int(h.ty):
+            return self.coerce(h, T.USIZE)
+        if is_never(h.ty):
+            return hir.HCoerce(T.USIZE, h.span, h, "never")
+        if h.ty != T.USIZE:
+            self.error("T001", f"mismatched types: an index must be `usize`, found `{h.ty}`", h.span,
+                       label="expected `usize`", help="convert it with `as usize` (decisions D-020)")
+            return self.err_expr(h.span)
+        return h
+
+    def check_index(self, e: ast.Index) -> hir.HExpr:
+        """``xs[i]`` on an array with a constant ``i < N`` (decisions D-057);
+        anything else is P005 until range analysis (phase 3)."""
+        base = self.check_expr(e.base, None)
+        if is_err(base.ty):
+            self.expr_infer(e.index)
+            return self.err_expr(e.span)
+        if is_never(base.ty):
+            self.expr_infer(e.index)  # checked, but never evaluated
+            return base  # diverges at its base (D-063)
+        cur = self.auto_deref(base)
+        bt = cur.ty
+        if isinstance(bt, T.ArrayType) or isinstance(bt, T.SliceType):
+            if not (isinstance(bt, T.ArrayType) and not hir.is_place(cur) and T.is_linear(bt)):
+                idx0 = self.index_operand(e.index)
+                if is_err(idx0.ty):
+                    return self.err_expr(e.span)
+                if always_diverges(idx0):
+                    return self.diverging_after([cur], idx0, e.span)
+                return self.finish_index(e, base, cur, bt, idx0)
+        return self.finish_index(e, base, cur, bt, None)
+
+    def diverging_after(self, before: list[hir.HExpr], last: hir.HExpr, span: Span) -> hir.HExpr:
+        """An expression that evaluates the operands ``before`` (only their
+        side effects: a place rooted at a local has none) and then ``last``,
+        which always diverges: ``xs[return 1]``, ``f()[1..(return 2)]``
+        (spec 3, decisions D-063).  Its type is `never`."""
+        stmts: list[hir.HStmt] = []
+        for h in before:
+            root: hir.HExpr | None = h
+            if hir.is_place(h):
+                root = place_root_value(h)
+            if root is not None and not is_literal(root):
+                stmts.append(hir.HExprStmt(root.span, root))
+        if len(stmts) == 0:
+            return last
+        return hir.HBlock(T.NEVER, span, stmts, last, span, False)
+
+    def finish_index(self, e: ast.Index, base: hir.HExpr, cur: hir.HExpr, bt: T.Type,
+                     idx0: hir.HExpr | None) -> hir.HExpr:
+        """``check_index`` for ``base`` (auto-dereferenced: ``cur``, of type
+        ``bt``); ``idx0`` is the index operand if it was checked already."""
+        if isinstance(bt, T.ArrayType):
+            if not hir.is_place(cur) and T.is_linear(bt):
+                self.error("L006", f"linear temporary of type `{bt}` is discarded after reading one element",
+                           cur.span, label="this value is never consumed",
+                           help="bind it with `let` first (decisions D-026)")
+                self.expr_infer(e.index)
+                return self.err_expr(e.span)
+            idx = idx0 if idx0 is not None else self.index_operand(e.index)
+            if is_err(idx.ty):
+                return self.err_expr(e.span)
+            if isinstance(idx, hir.HIntLit):
+                if idx.value >= bt.length:
+                    self.error("P005", f"index {idx.value} is out of bounds for `{bt}`", idx.span,
+                               label=f"the array has {bt.length} element{'' if bt.length == 1 else 's'}")
+                return hir.HIndex(bt.elem, e.span, cur, idx)
+            self.error("P005", f"index into `{bt}` is not proven in range", idx.span,
+                       label="may be out of bounds",
+                       help="index arrays with a constant for now (range analysis arrives in phase 3; "
+                            "`xs.get(i)` returning `?&T` arrives with Option in phase 2b; decisions D-057)")
+            return hir.HIndex(bt.elem, e.span, cur, idx)
+        if isinstance(bt, T.SliceType):
+            idx = idx0 if idx0 is not None else self.index_operand(e.index)
+            if is_err(idx.ty):
+                return self.err_expr(e.span)
+            self.error("P005", f"index into the slice `{bt}` is not proven in range", idx.span,
+                       label="the slice length is only known at run time",
+                       help="range analysis arrives in phase 3 and `xs.get(i)` in phase 2b; inside `unsafe`, "
+                            "`*xs.ptr.add(i)` reads an element (decisions D-058)")
+            return self.err_expr(e.span)
+        self.expr_infer(e.index)
+        help = None
+        if isinstance(bt, T.RawPtrType):
+            help = "raw pointers cannot be indexed: use `*p.add(i)` inside `unsafe` (decisions D-060)"
+        self.error("T007", f"type `{base.ty}` cannot be indexed", e.span, label="not an array or slice",
+                   help=help)
+        return self.err_expr(e.span)
+
+    def check_slice(self, e: ast.SliceExpr) -> hir.HExpr:
+        """``xs[a..b]`` on an array with constant ``a <= b <= N`` gives a
+        ``[]T`` borrowing ``xs`` (decisions D-058); anything else is P005."""
+        base = self.check_expr(e.base, None)
+        lo: hir.HExpr | None = None
+        hi: hir.HExpr | None = None
+        if e.lo is not None:
+            lo = self.index_operand(e.lo)
+        if e.hi is not None:
+            hi = self.index_operand(e.hi)
+        if is_err(base.ty) or (lo is not None and is_err(lo.ty)) or (hi is not None and is_err(hi.ty)):
+            return self.err_expr(e.span)
+        if is_never(base.ty):
+            return base  # diverges at its base (D-063)
+        cur = self.auto_deref(base)
+        bt = cur.ty
+        if isinstance(bt, T.ArrayType) or isinstance(bt, T.SliceType):
+            # A diverging bound: evaluate what comes before it, then diverge.
+            if lo is not None and always_diverges(lo):
+                return self.diverging_after([cur], lo, e.span)
+            if hi is not None and always_diverges(hi):
+                before = [cur]
+                if lo is not None:
+                    before.append(lo)
+                return self.diverging_after(before, hi, e.span)
+        if isinstance(bt, T.SliceType):
+            whole = (lo is None or (isinstance(lo, hir.HIntLit) and lo.value == 0)) and hi is None
+            if whole:
+                return cur  # `s[..]` / `s[0..]` is `s`
+            self.error("P005", f"slice bounds for `{bt}` are not proven in range", e.span,
+                       label="the slice length is only known at run time",
+                       help="range analysis arrives in phase 3 and `s.slice(a, b)` in phase 2b "
+                            "(decisions D-058)")
+            return self.err_expr(e.span)
+        if not isinstance(bt, T.ArrayType):
+            self.error("T007", f"type `{base.ty}` cannot be sliced", e.span, label="not an array or slice")
+            return self.err_expr(e.span)
+        a = 0
+        b = bt.length
+        if lo is not None:
+            if not isinstance(lo, hir.HIntLit):
+                self.error("P005", f"slice start for `{bt}` is not proven in range", lo.span,
+                           label="may be out of bounds",
+                           help="use constant bounds for now (range analysis arrives in phase 3; decisions D-058)")
+                return self.err_expr(e.span)
+            a = lo.value
+        if hi is not None:
+            if not isinstance(hi, hir.HIntLit):
+                self.error("P005", f"slice end for `{bt}` is not proven in range", hi.span,
+                           label="may be out of bounds",
+                           help="use constant bounds for now (range analysis arrives in phase 3; decisions D-058)")
+                return self.err_expr(e.span)
+            b = hi.value
+        if a > b or b > bt.length:
+            self.error("P005", f"slice bounds {a}..{b} are out of range for `{bt}`", e.span,
+                       label=f"needs {a} <= {b} <= {bt.length}")
+            return self.err_expr(e.span)
+        if not hir.is_place(cur) and T.is_linear(bt):
+            self.report_linear_temp_borrow(cur)
+            return self.err_expr(e.span)
+        ref = hir.HAddrOf(T.RefType(bt, False), e.span, cur, False)
+        return hir.HMakeSlice(T.SliceType(bt.elem, False), e.span, ref, a, b - a)
+
+    def check_bit_cast(self, e: ast.BuiltinCall) -> hir.HExpr:
+        """``@bit_cast(T, x)``: unsafe reinterpretation of plain data of the
+        same size (spec 7.1, decisions D-061)."""
+        if len(e.args) != 2 or len(e.kwargs) != 0:
+            self.error("T002", "`@bit_cast` takes a type and a value: `@bit_cast(u32, x)`", e.span,
+                       label="expected 2 arguments")
+            for a in e.args:
+                if not self.c.is_type_like(a, self.owner, self.scope):
+                    self.expr_infer(a)
+            return self.err_expr(e.span)
+        self.require_unsafe("`@bit_cast`", e.span)
+        target = self.eval_type(e.args[0])
+        h = self.operand_value(e.args[1], None)
+        if is_err(target) or is_err(h.ty):
+            return self.err_expr(e.span)
+        if is_never(h.ty):
+            return hir.HCoerce(target, e.span, h, "never")
+        if is_comptime_int(h.ty) or is_comptime_float(h.ty):
+            size = T.size_of(target)
+            ct: T.Type | None = None
+            if is_comptime_int(h.ty):
+                ct = unsigned_of_size(size)
+            elif size == 4:
+                ct = T.F32
+            elif size == 8:
+                ct = T.F64
+            if ct is None:
+                self.error("T018", f"cannot infer the type of the constant cast to `{target}`", h.span,
+                           label="type unknown", help="give the constant a suffix, e.g. `0x3f800000u32`")
+                return self.err_expr(e.span)
+            h = self.coerce(h, ct)
+            if is_err(h.ty):
+                return self.err_expr(e.span)
+        h = self.materialize(h, None)
+        if is_err(h.ty):
+            return self.err_expr(e.span)
+        src = h.ty
+        if not T.is_plain_data(src) or not T.is_plain_data(target):
+            bad = src
+            if T.is_plain_data(src):
+                bad = target
+            self.error("T012", f"`@bit_cast` cannot convert `{src}` to `{target}`", e.span,
+                       label=f"`{bad}` is not plain data",
+                       help="`@bit_cast` works on integers, floats, raw pointers and arrays of them "
+                            "(decisions D-061)")
+            return self.err_expr(e.span)
+        a = T.size_of(src)
+        b = T.size_of(target)
+        if a != b:
+            self.error("T012", f"`@bit_cast` from `{src}` ({a} bytes) to `{target}` ({b} bytes): the sizes differ",
+                       e.span, label="sizes differ")
+            return self.err_expr(e.span)
+        if src == target:
+            return h
+        return hir.HBitCast(target, e.span, h)
 
     # -- struct literals -----------------------------------------------------
 
@@ -2034,13 +3290,7 @@ class BodyChecker:
         return hir.HBlock(ty, b.span, stmts, tail, b.end_span, b.is_unsafe)
 
     def stmt_diverges(self, s: hir.HStmt) -> bool:
-        if isinstance(s, hir.HExprStmt):
-            return diverges(s.expr)
-        if isinstance(s, hir.HLet):
-            return diverges(s.init)
-        if isinstance(s, hir.HAssign):
-            return diverges(s.value)
-        return False
+        return stmt_always_diverges(s)
 
     def check_if(self, e: ast.If, expected: T.Type | None) -> hir.HExpr:
         if e.is_comptime:
@@ -2156,7 +3406,9 @@ class BodyChecker:
             elif not is_void(target) and not is_err(target):
                 self.error("T001", f"`break` without a value in a `loop` of type `{target}`", e.span,
                            label=f"expected a value of type `{target}`")
-        ctx.has_break = True
+        if value is None or not always_diverges(value):
+            # `break return 1` never reaches the loop's exit (D-063).
+            ctx.has_break = True
         return hir.HBreak(T.NEVER, e.span, value, ctx.node)  # type: ignore[arg-type]
 
     def check_continue(self, e: ast.Continue) -> hir.HExpr:
@@ -2254,12 +3506,38 @@ class BodyChecker:
                 init = self.expr_infer(s.value)
                 self.bind_error_names(s.pattern)
                 return hir.HLet(s.span, hir.HPatWild(s.pattern.span, ERR), init)
-        init = self.let_init(s.value, ann, hint)
+        if ann is None and hint is None and isinstance(s.pattern, ast.TuplePat):
+            init = self.check_expr(s.value, None)
+            init = self.use_value(init)
+            if is_never(init.ty):
+                # `let (a, b) = return 1`: `never` coerces to a tuple of the
+                # pattern's shape whose bindings are `never` (spec 3, D-063).
+                pty = self.never_pattern_type(s.pattern)
+                pat = self.check_pattern(s.pattern, pty)
+                return hir.HLet(s.span, pat, hir.HCoerce(pty, init.span, init, "never"))
+            init = self.materialize(init, None)
+        else:
+            init = self.let_init(s.value, ann, hint)
         ty = init.ty
         if ann is not None:
             ty = ann
         pat = self.check_pattern(s.pattern, ty)
         return hir.HLet(s.span, pat, init)
+
+    def never_pattern_type(self, p: ast.Pattern) -> T.Type:
+        """The type a diverging initializer takes for the pattern ``p``: a
+        tuple of the pattern's shape, a struct pattern's struct, else `never`."""
+        if isinstance(p, ast.TuplePat):
+            elems: list[T.Type] = []
+            for sub in p.elems:
+                elems.append(self.never_pattern_type(sub))
+            return T.TupleType(tuple(elems))
+        if isinstance(p, ast.StructPat):
+            st = self.type_path(p.path)  # reports nothing; check_pattern does
+            if isinstance(st, T.StructType):
+                return st
+            return ERR
+        return T.NEVER
 
     def check_var(self, s: ast.Var) -> hir.HStmt:
         ann: T.Type | None = None
@@ -2284,20 +3562,44 @@ class BodyChecker:
             return hir.HPatWild(p.span, ty)
         if isinstance(p, ast.StructPat):
             return self.check_struct_pattern(p, ty)
+        if isinstance(p, ast.TuplePat):
+            return self.check_tuple_pattern(p, ty)
         if isinstance(p, ast.LitPat):
             self.error("T016", "refutable literal pattern in `let`", p.span,
                        label="`let` patterns must always match")
             return hir.HPatWild(p.span, ERR)
         what = "this pattern"
-        if isinstance(p, ast.TuplePat):
-            what = "tuple patterns"
-        elif isinstance(p, ast.EnumPat):
+        if isinstance(p, ast.EnumPat):
             what = "enum patterns"
         elif isinstance(p, ast.OrPat):
             what = "`|` patterns"
         self.error("T015", f"feature not supported yet: {what} arrive in phase 2", p.span)
         self.bind_error_names(p)
         return hir.HPatWild(p.span, ERR)
+
+    def check_tuple_pattern(self, p: ast.TuplePat, ty: T.Type) -> hir.HPattern:
+        """``let (a, b) = t`` (decisions D-059): the arity must match (T016)."""
+        if is_err(ty):
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
+        if not isinstance(ty, T.TupleType):
+            self.error("T001", f"mismatched types: expected `{ty}`, found a tuple pattern", p.span,
+                       label=f"expected `{ty}`")
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
+        n = len(p.elems)
+        m = len(ty.elems)
+        if n != m:
+            self.error("T016", f"tuple pattern has {n} element{'' if n == 1 else 's'}, but the value of type "
+                       f"`{ty}` has {m}", p.span, label=f"expected {m} element{'' if m == 1 else 's'}")
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
+        subs: list[hir.HPattern] = []
+        i = 0
+        for sp in p.elems:
+            subs.append(self.check_pattern(sp, ty.elems[i]))
+            i += 1
+        return hir.HPatTuple(p.span, ty, subs)
 
     def check_struct_pattern(self, p: ast.StructPat, ty: T.Type) -> hir.HPattern:
         st = self.eval_type(p.path)
@@ -2404,7 +3706,7 @@ class BodyChecker:
             self.expr_infer(s.value)
             return []
         lhs = self.use_value(clone_place(target))
-        hint = target.ty if is_int(target.ty) else None
+        hint = target.ty if (is_int(target.ty) or is_float(target.ty)) else None
         rhs = self.operand_value(s.value, hint)
         op_span = s.op_span if s.op_span is not None else s.span
         value = self.binary_op(op, lhs, rhs, s.span, op_span, target.ty, s)

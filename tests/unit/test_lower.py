@@ -255,9 +255,15 @@ def _operands_of_rvalue(rv) -> list:
         return [rv.operand]
     if isinstance(rv, cir.Cast):
         return [rv.operand]
-    if isinstance(rv, cir.MakeStruct):
+    if isinstance(rv, cir.MakeStruct) or isinstance(rv, cir.MakeAggregate):
         return list(rv.fields)
-    return []
+    if isinstance(rv, cir.RepeatArray) or isinstance(rv, cir.BitCast):
+        return [rv.operand]
+    if isinstance(rv, cir.MakeSlice):
+        return [rv.ptr, rv.start, rv.len]
+    if isinstance(rv, (cir.Ref, cir.RawAddr)):
+        return []
+    raise AssertionError(f"Verifier: unknown rvalue {rv!r}")
 
 
 class _State:
@@ -321,7 +327,7 @@ class Verifier:
     def transfer(self, st: _State, inst) -> None:
         if isinstance(inst, cir.Assign):
             rv = inst.value
-            if isinstance(rv, cir.Ref):
+            if isinstance(rv, cir.Ref) or isinstance(rv, cir.RawAddr):
                 self.check_base(st, rv.place, "borrow")
             for op in _operands_of_rvalue(rv):
                 self.use_operand(st, op)
@@ -1612,7 +1618,7 @@ fn pick(c: bool) i32 {
 }
 
 pub fn main() i32 {
-    unsafe { printf("%d\\n", pick(true)) }
+    unsafe { printf("%d\\n".ptr, pick(true)) }
     0
 }
 """
