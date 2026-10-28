@@ -273,6 +273,7 @@ Types are values of type `type`, and generics are functions with `comptime` para
 - `comptime if`, `comptime for` (`inline for` over a comptime slice, e.g. `T.fields`) unroll at compile time; only the taken branch is type-checked.
 - Functions that return `type` are type constructors. Calling `List(u8)` twice yields the same type (memoization).
 - Comptime code may not perform I/O, call `extern` functions, or create linear values (`C001`). It may allocate using a comptime-only allocator; memory is discarded after compilation.
+- `@embed_file("path")` is the only way to bring file contents into a build. The compiler, not comptime code, reads the file, so C001 still holds; the call is a comptime-known constant of type `&[N]u8` (N = file size, raw bytes, no NUL) usable at runtime and in comptime code, e.g. to parse a data table. The path must be a string literal, resolved relative to the calling file's directory and confined to its package (7.6); a missing, unreadable or escaping path is `C004`. Embedded files are build inputs: the compiler records them for dependency tracking and the incremental cache (Phase 7), and only their bytes affect the output, so builds stay deterministic (8.6).
 - Comptime evaluation has a branch quota (default 1,000,000 backward branches per top-level evaluation) to guarantee termination; exceeding it is `C002`, raisable with `@set_eval_quota(n)`.
 - `@compile_error(msg)` fails compilation when evaluated.
 
@@ -458,6 +459,45 @@ extern "c" {
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
 | `std.testing` | `test "name" { ... }` blocks (top-level item), `expect_eq` returning errors (tests are `!void`) |
 | `std.llvm` | (Roadmap phase 8) bindings to the LLVM-C API for the self-hosted compiler |
+
+### 7.6 Packages, directories and imports
+
+Module paths mirror the directory tree under a source root, and every import is absolute, as in Java. One file is still one module. This section supersedes the import rules of 7.3 (relative `./` imports and `mod.charmi` are removed).
+
+**Source roots.** A package is a directory with `charmi.toml`; its source root is `src/` (configurable with `[source] roots = ["src"]`). Without a `charmi.toml` above the input file, the input file's directory is the source root. The standard library is the source root of package `std`; dependencies (Phase 7) add their roots under their package name.
+
+**Module paths.** A module's path is its file path under the source root with `/` replaced by `.` and `.charmi` dropped: `src/net/http/client.charmi` is module `net.http.client`, in package `net.http`. A directory is a package, never a module. A file may begin with `package net.http`; if present it must name the file's directory (error `N010`). Files directly under the root have no package line.
+
+```
+hello/
+  charmi.toml
+  src/
+    main.charmi          // module main: pub fn main
+    net/
+      http/
+        client.charmi    // package net.http  ->  module net.http.client
+        server.charmi
+  tests/
+    http_test.charmi
+```
+
+**Imports.** Every path is resolved against the source roots in order: this package, its dependencies, then `std`.
+
+| Form | Brings into scope |
+| --- | --- |
+| `import net.http.client` | the module, as `client` |
+| `import net.http.client as hc` | the module, as `hc` |
+| `import net.http.client.Request` | the single `pub` item `Request` |
+| `import net.http.client.*` | every `pub` item of the module (on demand) |
+| `import net.http.*` | every module of package `net.http`, by its short name (on demand) |
+
+**Conflicts (Java rules).** Two single-item imports of the same name are an error (`N011`), as is an import that clashes with a declaration in the same module. A single-item import shadows a name from an on-demand (`*`) import. A name supplied by two on-demand imports is an error only where it is used (`N012`, listing both sources).
+
+**Visibility.** Items are private to their module by default; `pub(package)` makes an item visible to every module in the same package directory (Java's default access); `pub` makes it visible everywhere. Destructuring a linear type (4.1) is allowed in its defining module, across its package with `pub(package) destructure`, and everywhere with `pub destructure`.
+
+**Cycles.** Import cycles between modules are allowed: names resolve lazily. Only cycles in constant evaluation are errors (`T018`).
+
+**Entry point.** `charmi0 build` inside a package builds module `main` (`src/main.charmi`) unless `charmi.toml` sets `main = "app.cli"`. `charmi0 build FILE` still works and uses the source roots of the package enclosing `FILE`.
 
 ## 8. Compiler architecture and LLVM lowering
 
@@ -761,6 +801,21 @@ Phases run in order; each ends with its tests green. Phase 9 is the "could write
 - [ ] Full borrow checker with liveness (4.4), view types, `B003`, `B004`.
 - [ ] DWARF debug info; `-O2`.
 
+### Phase 2.1: Java-style packages and imports
+
+Runs after Phase 2 and replaces its file-relative imports with the package system of 7.6.
+
+- [ ] Source roots: find `charmi.toml` by walking up from the input file, honor `[source] roots`, fall back to the input file's directory; `std.*` resolves in the stdlib root.
+- [ ] Module paths from directories; optional `package a.b` line checked against the directory (`N010`); `package` becomes a keyword.
+- [ ] Absolute imports: module, `as` alias, single item, `.*` on a module, `.*` on a package; relative `./`/`../` imports and `mod.charmi` removed, with an error that suggests the absolute path.
+- [ ] Java conflict rules: duplicate single-item imports and import-vs-declaration clashes (`N011`), single-item imports shadow on-demand ones, ambiguous on-demand names reported where used (`N012`).
+- [ ] `pub(package)` visibility and `pub(package) destructure` (L007 across the package).
+- [ ] Import cycles accepted; constant-evaluation cycles still `T018`.
+- [ ] `charmi0 build|run|check` with no file builds the package's `main` module; `main = "..."` override in `charmi.toml`.
+- [ ] Multi-module test packages under `tests/run/` and `tests/reject/` for every import form and error; Phase 2 relative-import tests migrated.
+- [ ] Language server: definition, hover and references across modules; completion of module paths after `import`.
+- [ ] VS Code grammar: `package` keyword, import paths, `.*`.
+
 ### Phase 3: No-panic guarantees
 
 - [ ] Range analysis on CIR (5.2): intervals, branch narrowing, loop widening, `Range(T, lo, hi)` types.
@@ -781,6 +836,7 @@ Phases run in order; each ends with its tests green. Phase 9 is the "could write
 - [ ] `Tokens`, `Ast(K)`, `quote` with `$` splices and repetition (6.4).
 - [ ] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.
 - [ ] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
+- [ ] `@embed_file("path")` (6.1): compiler-side read into a `&[N]u8` constant usable in comptime code; string-literal path relative to the calling file and confined to the package; `C004` for missing, unreadable or escaping paths; embedded files recorded as build inputs (`charmi0 build --emit-deps PATH`); tests include a comptime parser over an embedded table.
 - [ ] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
 
 ### Phase 5: Standard library, part 1
