@@ -41,6 +41,10 @@ Lowering rules (checkpoint 1):
   ``OverflowOp`` the ``llvm.*.with.overflow`` intrinsics; ``TakeElem`` (a
   by-value ``for`` loop) loads or copies the element at a GEP by the
   runtime index, and ``IterEnd`` emits nothing (decisions D-080);
+* function values (decisions D-090) are opaque pointers: a constant is
+  ``ptr @f``, an indirect call loads the callee as a typed function pointer
+  of ``ModuleGen.charmi_fn_type`` (the same LLVM type as the function's
+  declaration, so arguments pass exactly like a direct call);
 * all functions are ``nounwind``; never-returning ones are ``noreturn``;
   ``mustprogress`` is never emitted;
 * only ``Function.reachable_blocks`` are emitted.
@@ -445,24 +449,32 @@ class ModuleGen:
         if attr:
             llfn.return_value.add_attribute(attr)
 
-    def declare_function(self, fn: cir.Function) -> ir.Function:
-        is_main = fn.symbol == "main"
+    def charmi_fn_type(self, param_types: list[T.Type], ret: T.Type, is_main: bool) -> ir.FunctionType:
+        """The LLVM type of a Charmi function with these parameter and
+        result types (D-065: a leading `sret` pointer for a large result,
+        large parameters by pointer; void/never parameters dropped).  An
+        indirect call through a `fn` value uses the same type (D-090)."""
         params: list[ir.Type] = []
-        param_types: list[T.Type] = []
-        sret = is_indirect(fn.ret)
+        sret = is_indirect(ret)
         if sret:
             params.append(self.ptr_type)  # where the result goes (D-065)
-        for lid in fn.params:
-            ty = fn.locals[lid].ty
-            param_types.append(ty)
+        for ty in param_types:
             if is_indirect(ty):
                 params.append(self.ptr_type)
             elif not is_novalue(ty):
                 params.append(self.mem_type(ty))
-        ret_llty = self.ret_type(fn.ret, is_main)
+        ret_llty = self.ret_type(ret, is_main)
         if sret:
             ret_llty = ir.VoidType()
-        fnty = ir.FunctionType(ret_llty, params)
+        return ir.FunctionType(ret_llty, params)
+
+    def declare_function(self, fn: cir.Function) -> ir.Function:
+        is_main = fn.symbol == "main"
+        param_types: list[T.Type] = []
+        sret = is_indirect(fn.ret)
+        for lid in fn.params:
+            param_types.append(fn.locals[lid].ty)
+        fnty = self.charmi_fn_type(param_types, fn.ret, is_main)
         llfn = ir.Function(self.module, fnty, name=fn.symbol)
         if not (is_main or fn.is_export):
             llfn.linkage = "internal"
@@ -859,6 +871,13 @@ class FunctionGen:
             return ir.Constant(self.m.empty_type, None)
         if isinstance(ty, T.RawPtrType) and (v is None or v == 0):
             return ir.Constant(self.m.ptr_type, None)
+        if isinstance(ty, T.FnType) and isinstance(v, cir.Function):
+            # A function's address (D-090), as an opaque `ptr` constant: a
+            # function value is stored like any pointer (into a payload
+            # slot addressed as `i8**`, a struct field, ...), and llvmlite
+            # types the function itself as a typed function pointer.
+            llfn = self.m.callee(v)
+            return ir.values.FormattedConstant(self.m.ptr_type, llfn.get_reference())
         raise CodegenInternalError(f"unsupported constant {v!r}: {ty}")
 
     # --- rvalues ----------------------------------------------------------
@@ -1158,14 +1177,42 @@ class FunctionGen:
             return
         raise CodegenInternalError(f"unknown instruction {inst!r}")
 
+    def indirect_callee(self, op: cir.Operand, ft: T.FnType) -> ir.Value:
+        """The function a `fn` value names, typed for the call (D-090).  A
+        constant is the function itself (a direct call); a value loaded
+        from memory is loaded as a typed function pointer, which llvmlite
+        needs to form the call (LLVM reads it as `ptr`)."""
+        if isinstance(op, cir.Const):
+            if not isinstance(op.value, cir.Function):
+                raise CodegenInternalError(f"indirect call through the constant {op.value!r}")
+            return self.m.callee(op.value)
+        params: list[T.Type] = []
+        for p in ft.params:
+            params.append(p)
+        fnty = self.m.charmi_fn_type(params, ft.ret, False)
+        return self.builder.load(self.place_address(op.place), typ=ir.PointerType(fnty))
+
     def call(self, inst: cir.Call) -> None:
         func = inst.func
-        llfn = self.m.callee(func)
-        if isinstance(func, cir.ExternFn):
+        charmi = True
+        if func is None:
+            if inst.callee is None:
+                raise CodegenInternalError("call without a callee")
+            ft = self.fn.operand_type(inst.callee)
+            if not isinstance(ft, T.FnType):
+                raise CodegenInternalError(f"indirect call through a value of type {ft}")
+            llfn = self.indirect_callee(inst.callee, ft)
+            param_types = list(ft.params)
+            variadic = False
+            ret = ft.ret
+        elif isinstance(func, cir.ExternFn):
+            llfn = self.m.callee(func)
             param_types = func.params
             variadic = func.variadic
             ret = func.ret
+            charmi = False
         else:
+            llfn = self.m.callee(func)
             param_types = []
             for lid in func.params:
                 param_types.append(func.locals[lid].ty)
@@ -1174,7 +1221,7 @@ class FunctionGen:
         if len(inst.args) < len(param_types) or (len(inst.args) > len(param_types) and not variadic):
             raise CodegenInternalError(f"call to `{llfn.name}` with {len(inst.args)} arguments")
         args: list[ir.Value] = []
-        sret = isinstance(func, cir.Function) and is_indirect(ret)
+        sret = charmi and is_indirect(ret)
         sret_slot: ir.Value | None = None
         sret_direct = False
         if sret:
@@ -1196,7 +1243,7 @@ class FunctionGen:
             if i < len(param_types):
                 if is_novalue(param_types[i]):
                     continue
-                if isinstance(func, cir.Function) and is_indirect(param_types[i]):
+                if charmi and is_indirect(param_types[i]):
                     args.append(self.opaque(self.operand_address(op)))
                     continue
                 args.append(self.operand(op))
@@ -1244,7 +1291,7 @@ class FunctionGen:
             # `unreachable` is undefined behaviour if executed, so it is only
             # emitted where the CIR contract guarantees it: after a call to a
             # never-returning function in the same block.
-            if not block_calls_never(block):
+            if not block_calls_never(self.fn, block):
                 raise CodegenInternalError(
                     f"bb{block.id} of `{self.fn.name}` ends in `unreachable` without a never-returning call"
                 )
@@ -1274,9 +1321,9 @@ class FunctionGen:
         b.ret(self.operand(t.value))
 
 
-def block_calls_never(block: cir.BasicBlock) -> bool:
+def block_calls_never(fn: cir.Function, block: cir.BasicBlock) -> bool:
     for inst in block.insts:
-        if isinstance(inst, cir.Call) and isinstance(inst.func.ret, T.NeverType):
+        if isinstance(inst, cir.Call) and isinstance(cir.call_ret(fn, inst), T.NeverType):
             return True
     return False
 

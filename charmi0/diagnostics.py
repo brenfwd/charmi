@@ -170,6 +170,7 @@ ERROR_CODES: dict[str, str] = {
     "T024": "control flow cannot leave a `defer` block",
     "T025": "a jump inside a `defer` block cannot run a nested `defer`",
     "T026": "conflicting declarations of an extern function",
+    "T027": "invalid closure capture",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

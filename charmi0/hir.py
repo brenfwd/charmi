@@ -31,7 +31,22 @@ explicit; lowering never has to consult the AST or re-derive types:
 * phase 2c (decisions D-079..D-081): ``for`` loops are ``HFor`` (integer
   ranges, arrays by value, slices / ``&[N]T`` / ``&mut [N]T`` through the
   reference, ``xs.enumerate()``); ``defer { ... }`` is the statement
-  ``HDefer``, whose body lowering runs at every exit of the enclosing block.
+  ``HDefer``, whose body lowering runs at every exit of the enclosing block;
+* phase 2e (decisions D-090..D-095): a function used as a value is an
+  ``HFnRef``, a call through a ``fn`` value ``HCallIndirect``.  A closure
+  literal is closure-converted by sema: its value is an ``HStructLit`` of
+  its anonymous struct type (``types.StructType.closure``) whose fields are
+  the captures (moved / copied values, ``HAddrOf`` borrows), and its body
+  is a separate ``HFunction`` (``closure_of`` set; listed in
+  ``HProgram.functions``) taking the closure as its receiver; inside it a
+  capture ``x`` is the place ``(*self).x`` / ``*(*self).x``, or, for a
+  linear closure (``self: Self``), a local bound by destructuring ``self``
+  first.  Calling a closure is an ``HCall`` of that function (a closure
+  without captures passes nothing, so its expression, unless it is the
+  literal itself, is evaluated by an ``HExprStmt`` before the call or the
+  ``HFnRef`` of a ``fn`` coercion, D-096); ``map`` / ``map_err`` on ``?T``
+  / ``E!T`` are desugared into an ``HMatch``.  Locals sema makes for such
+  desugarings have names starting with ``$`` (``is_internal_local``).
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*; everything else is a value.  Lowering decides copy vs move from the
@@ -68,6 +83,13 @@ class HLocal:
         return f"<local {self.name}#{self.id}: {self.ty}>"
 
 
+def is_internal_local(local: HLocal) -> bool:
+    """A local sema made for a desugaring (``$map_value``, ``$ok``, ...):
+    its name starts with ``$``, which no source name can.  Lowering gives it
+    no source name, so diagnostics call it a temporary."""
+    return local.name.startswith("$")
+
+
 @dataclass(eq=False)
 class HExtern:
     """An ``extern "c"`` function declaration."""
@@ -95,6 +117,11 @@ class HFunction:
     is_export: bool = False  # @export / main: external linkage
     owner: Type | None = None  # struct or enum whose body declares this fn
     locals: list[HLocal] = field(default_factory=list)  # every local incl. params
+    # For the call function of a closure literal (phase 2e, decisions
+    # D-091): the closure's struct type (``types.StructType`` whose
+    # ``closure`` describes the call; ``params[0]`` is the receiver unless
+    # its ``self_kind`` is "none").  None for every other function.
+    closure_of: Type | None = None
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"
@@ -173,9 +200,14 @@ class HLocalRef(HExpr):
 
 @dataclass(eq=False)
 class HFnRef(HExpr):
-    """A function used as a value (phase 2: function pointers)."""
+    """A Charmi function used as a value (phase 2e, decisions D-090): ``ty``
+    is its ``FnType``.  Made from a free or associated function named
+    without a call (``add``, ``Point.new``, ``util.f``) and from a closure
+    without captures coerced to a ``fn`` type (``func`` is then the
+    closure's call function, which has no receiver; D-091).  Externs,
+    ``unsafe fn``s and ``main`` are never values (sema rejects them)."""
 
-    func: "HFunction | HExtern"
+    func: "HFunction"
 
 
 @dataclass(eq=False)
@@ -354,8 +386,23 @@ class HCheckedArith(HExpr):
 
 @dataclass(eq=False)
 class HCall(HExpr):
+    """A direct call.  Method calls (and calls of closures and other values
+    with a ``call`` method, ``c(x)``; decisions D-091) are desugared into
+    this with the receiver first, adjusted as for any method."""
+
     func: "HFunction | HExtern"
     args: list[HExpr]  # receiver first for desugared method calls
+
+
+@dataclass(eq=False)
+class HCallIndirect(HExpr):
+    """A call through a function value (phase 2e, decisions D-090):
+    ``callee`` has a ``FnType`` whose ``params`` the ``args`` match and
+    whose ``ret`` is ``ty``.  ``callee`` is evaluated first, then the
+    arguments left to right."""
+
+    callee: HExpr
+    args: list[HExpr]
 
 
 # Binary op names.  Arithmetic ops are split by how they were justified:
@@ -679,6 +726,11 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return [e.expr]
     if isinstance(e, HCall):
         return list(e.args)
+    if isinstance(e, HCallIndirect):
+        out5: list[HExpr] = [e.callee]
+        for a in e.args:
+            out5.append(a)
+        return out5
     if isinstance(e, HBinary):
         return [e.lhs, e.rhs]
     if isinstance(e, HUnary):

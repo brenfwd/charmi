@@ -347,6 +347,14 @@ class Verifier:
         elif isinstance(inst, cir.Call):
             for op in inst.args:
                 self.use_operand(st, op)
+            if inst.func is None:
+                # An indirect call (D-090) through a `fn` value.
+                if inst.callee is None or not isinstance(self.fn.operand_type(inst.callee), T.FnType):
+                    self.fail("indirect call without a `fn`-typed callee")
+                else:
+                    self.use_operand(st, inst.callee)
+            elif inst.callee is not None:
+                self.fail("direct call with a callee operand")
             if inst.dest is not None:
                 self.assign_dest(st, inst.dest)
         elif isinstance(inst, cir.StorageLive):

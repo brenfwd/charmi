@@ -22,7 +22,11 @@ adds ``for`` over integer ranges (D-079), arrays, slices and
 access ``util.x`` in every name position, ``pub`` visibility of items and
 fields (N007, N008, read-only fields of foreign linear structs, D-086),
 modules are no values or types (N010), and L007 across modules with ``pub
-destructure`` (D-087).
+destructure`` (D-087).  Phase 2e adds ``fn`` types and function values with
+indirect calls (D-090), closures with explicit captures, closure-converted
+into a struct value plus a call function (D-091), linear closures and L009
+(D-092), borrow captures (D-093), calls of values with a ``call`` method
+(D-094) and the ``map`` / ``map_err`` helpers (D-095).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -352,6 +356,10 @@ def always_diverges(h: hir.HExpr) -> bool:
     subs: list[hir.HExpr] = []
     if isinstance(h, hir.HCall):
         subs = h.args
+    elif isinstance(h, hir.HCallIndirect):
+        subs = [h.callee]
+        for a in h.args:
+            subs.append(a)
     elif isinstance(h, hir.HTupleLit) or isinstance(h, hir.HArrayLit):
         subs = h.elems
     elif isinstance(h, hir.HStructLit):
@@ -455,6 +463,67 @@ def nominal_members(t: T.Type) -> list[Member]:
 
 def is_nominal(t: T.Type | None) -> bool:
     return isinstance(t, T.StructType) or isinstance(t, T.EnumType)
+
+
+class CaptureEntry:
+    """A closure capture as the closure body sees it (decisions D-091): the
+    name denotes the captured variable itself.  ``mode`` is the capture
+    mode ("move", "ref", "mut"); ``index`` the closure struct's field.  In
+    a closure whose call takes ``&self`` / ``&mut self``, ``self_local`` is
+    that receiver and ``x`` is ``(*self).x`` (move) or ``*(*self).x``
+    (borrow); in a linear closure (``self: Self``) ``local`` is the local
+    the body's prologue destructures the capture into, and ``x`` is
+    ``local`` or ``*local``."""
+
+    def __init__(self, name: str, mode: str, index: int, ty: T.Type,
+                 self_local: hir.HLocal | None, local: hir.HLocal | None):
+        self.name = name
+        self.mode = mode
+        self.index = index
+        self.ty = ty  # the field type: the value's type, or `&T` / `&mut T`
+        self.self_local = self_local
+        self.local = local
+        self.decl_span: Span | None = None  # the capture's name in the capture list
+
+
+class Uncaptured:
+    """A local variable of an enclosing function (or closure) that a closure
+    body names without capturing it: T027 at each use (decisions D-091)."""
+
+    def __init__(self, name: str, decl_span: Span | None):
+        self.name = name
+        self.decl_span = decl_span
+
+
+def is_value_entry(entry: object) -> bool:
+    """A local-scope entry that is a runtime value: a local binding, a
+    closure capture, or an enclosing local a closure did not capture."""
+    return isinstance(entry, (hir.HLocal, CaptureEntry, Uncaptured))
+
+
+def closure_type_name(span: Span) -> str:
+    """``{closure@main.charmi:12:13}``: closure types are anonymous (spec
+    3.3); the name only appears in messages and in LLVM type names."""
+    path = span.file.path
+    k = len(path) - 1
+    while k >= 0 and path[k] != "/" and path[k] != "\\":
+        k -= 1
+    base = path[k + 1:]
+    return "{closure@" + base + ":" + str(span.line) + ":" + str(span.col) + "}"
+
+
+def capture_field_name(h: hir.HExpr) -> str | None:
+    """The capture name if ``h`` is a closure capture's field ``(*self).x``
+    (the place a move capture denotes, or that holds a borrow capture)."""
+    if isinstance(h, hir.HField):
+        bt = h.base.ty
+        if isinstance(h.base, hir.HDeref):
+            bt = h.base.base.ty
+            if isinstance(bt, T.RefType):
+                bt = bt.pointee
+        if T.closure_info(bt) is not None:
+            return h.name
+    return None
 
 
 # Built-in variant names (the prelude of Option and Result, decisions D-067):
@@ -624,9 +693,15 @@ def through_reference(h: hir.HExpr) -> bool:
 def path_str(h: hir.HExpr) -> str:
     """Source-like text of a place, for messages.  A field reached through a
     reference prints as written with auto-deref (``p.x``); through a raw
-    pointer as ``(*p).x`` (``*p.x`` would mean ``*(p.x)``, spec 2)."""
+    pointer as ``(*p).x`` (``*p.x`` would mean ``*(p.x)``, spec 2).  A
+    closure capture prints as its name (D-091)."""
     if isinstance(h, hir.HLocalRef):
         return h.local.name
+    cap = capture_field_name(h)
+    if cap is not None:
+        return cap
+    if isinstance(h, hir.HDeref) and capture_field_name(h.base) is not None:
+        return path_str(h.base)  # a borrow capture `x` is `*(*self).x`
     if isinstance(h, hir.HField):
         base = h.base
         while isinstance(base, hir.HDeref) and isinstance(base.base.ty, T.RefType):
@@ -720,7 +795,6 @@ UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
     (ast.DotName, "anonymous tuples `.{a, b}` arrive in phase 4"),
     (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
     (ast.BuiltinCall, "builtin functions (`@name(...)`) other than `@bit_cast` arrive in phase 4"),
-    (ast.Closure, "closures arrive in phase 2"),
     (ast.Quote, "`quote` arrives in phase 4"),
 ]
 
@@ -822,6 +896,10 @@ class Checker:
         # Consts whose cycle was reported (T018): one error per cycle, even
         # though the type evaluator may look at the cyclic name twice.
         self.cycle_reported: set[str] = set()
+        # The call functions of closure literals (decisions D-091), in the
+        # order their bodies were checked; numbered for their link names.
+        self.closure_fns: list[hir.HFunction] = []
+        self.closure_count = 0
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -900,6 +978,8 @@ class Checker:
         for fsym in self.fn_order:
             if fsym.hfn is not None:
                 functions.append(fsym.hfn)
+        for cfn in self.closure_fns:
+            functions.append(cfn)
         externs = []
         for esym in self.extern_order:
             if esym.hext is not None:
@@ -1433,7 +1513,7 @@ class Checker:
             name = e.ident
             if scope is not None:
                 entry = scope.lookup(name)
-                if isinstance(entry, hir.HLocal):
+                if is_value_entry(entry):
                     return None
                 if isinstance(entry, R.ConstValue):
                     if entry.kind == "type":
@@ -1629,8 +1709,7 @@ class Checker:
                 return ERR
             return self.result_of(ok, err)
         if isinstance(e, ast.FnTypeExpr):
-            self.error("T015", "function types arrive in phase 2", e.span)
-            return ERR
+            return self.eval_fn_type(e, owner, scope)
         if isinstance(e, ast.Tuple):
             elems: list[T.Type] = []
             bad = False
@@ -1650,6 +1729,35 @@ class Checker:
             return ERR
         self.error("N005", "expected a type, found an expression", e.span, label="not a type")
         return ERR
+
+    def eval_fn_type(self, e: ast.FnTypeExpr, owner: T.Type | None,
+                     scope: R.LocalScope | None) -> T.Type:
+        """``fn(A, B) R`` (spec 3, decisions D-090); ``R`` defaults to void.
+        ``extern "c" fn`` (spec 7.2) and variadic fn types are phase 6."""
+        params: list[T.Type] = []
+        bad = False
+        for p in e.params:
+            pt = self.eval_type(p, owner, scope)
+            if is_err(pt):
+                bad = True
+            params.append(pt)
+        ret: T.Type = T.VOID
+        if e.ret is not None:
+            ret = self.eval_type(e.ret, owner, scope)
+            if is_err(ret):
+                bad = True
+        if bad:
+            return ERR
+        if e.is_extern_c:
+            self.error("T015", "`extern \"c\" fn` types arrive with C function pointers in phase 6", e.span,
+                       label="not supported yet",
+                       help="a Charmi `fn(...)` type holds a Charmi function (decisions D-090)")
+            return ERR
+        if e.variadic:
+            self.error("T015", "variadic function types are not supported", e.span,
+                       label="not supported", help="only `extern \"c\"` declarations may be variadic (decisions D-028)")
+            return ERR
+        return T.FnType(tuple(params), ret, False)
 
     def eval_array_length(self, e: ast.Expr, owner: T.Type | None,
                           scope: R.LocalScope | None) -> int:
@@ -1678,7 +1786,7 @@ class Checker:
                          scope: R.LocalScope | None) -> T.Type:
         if scope is not None:
             entry = scope.lookup(name)
-            if isinstance(entry, hir.HLocal):
+            if is_value_entry(entry):
                 self.error("N005", f"expected a type, found local variable `{name}`", span,
                            label="not a type")
                 return ERR
@@ -1869,7 +1977,9 @@ class Checker:
             self.error("T015", f"struct `{ty}` cannot cross the C ABI yet (needs `@repr(c)`, phase 6)", span)
             return
         help = "extern signatures may use integers, floats, `bool` and raw pointers (decisions D-028)"
-        if isinstance(ty, T.SliceType) or (isinstance(ty, T.RefType) and isinstance(ty.pointee, T.ArrayType)):
+        if isinstance(ty, T.FnType):
+            help = "a Charmi `fn` value cannot be passed to C; `extern \"c\" fn` types arrive in phase 6 (decisions D-090)"
+        elif isinstance(ty, T.SliceType) or (isinstance(ty, T.RefType) and isinstance(ty.pointee, T.ArrayType)):
             help = "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)"
         self.error("T001", f"type `{ty}` is not FFI-safe", span, label="not FFI-safe", help=help)
 
@@ -1939,6 +2049,11 @@ class BodyChecker:
         # fields are read-only here (D-086), so a binding below it, which
         # would be a `&mut` borrow of (part of) such a field, is T006 (D-089).
         self.pat_readonly: T.Type | None = None
+        # Checking a closure body (decisions D-091): the closure's struct
+        # type, and the locals a linear closure's prologue binds its
+        # captures to (read-only like every capture).
+        self.closure_struct: T.StructType | None = None
+        self.capture_locals: set[hir.HLocal] = set()
         self.next_id = 0
         if hfn is not None:
             self.next_id = len(hfn.locals)
@@ -2106,6 +2221,8 @@ class BodyChecker:
             return hir.HMakeSlice(target, h.span, ref, 0, arr.length)
         if isinstance(src, T.RawPtrType) and isinstance(target, T.RawPtrType) and self.ptr_weakens(src, target):
             return hir.HCoerce(target, h.span, h, "ptr")
+        if isinstance(target, T.FnType) and isinstance(src, T.StructType) and src.closure is not None:
+            return self.closure_to_fn(h, src, src.closure, target)
         help = None
         if isinstance(h, hir.HIntLit) and h.is_char and isinstance(target, T.IntType):
             help = char_lit_help(h, target)
@@ -2147,7 +2264,58 @@ class BodyChecker:
             return True
         if isinstance(src, T.RawPtrType) and isinstance(target, T.RawPtrType):
             return self.ptr_weakens(src, target)
+        if isinstance(target, T.FnType) and isinstance(src, T.StructType) and src.closure is not None:
+            info = src.closure
+            if info.has_error:
+                return True  # no cascading mismatch (reported where it failed)
+            return info.self_kind == "none" and T.FnType(info.params, info.ret, False) == target
         return False
+
+    def closure_to_fn(self, h: hir.HExpr, st: T.StructType, info: T.ClosureInfo,
+                      target: T.FnType) -> hir.HExpr:
+        """Spec 3.3: a closure without captures coerces to a `fn` type with
+        its signature: the value is its call function (decisions D-091).
+        A capturing closure does not (its captures would have nowhere to
+        live); one capturing a linear value by move is linear, and a `fn`
+        value is free (callable any number of times, or never): L009, a
+        linear value captured by a closure used as a non-linear one (D-092)."""
+        if info.has_error:
+            return h  # its failed capture or signature type was reported
+        sig = T.FnType(info.params, info.ret, False)
+        if info.self_kind == "none":
+            if sig != target:
+                self.error("T001", f"mismatched types: expected `{target}`, found closure `{st}` of type `{sig}`",
+                           h.span, label=f"expected `{target}`")
+                return h
+            assert isinstance(info.call, hir.HFunction)
+            ref = hir.HFnRef(target, h.span, info.call)
+            if isinstance(h, hir.HStructLit) and len(h.fields) == 0:
+                return ref
+            # The closure expression is still evaluated (a place is read,
+            # `*{ f() r }` computes its base), then the value is the call
+            # function (D-091, D-096).
+            return hir.HBlock(target, h.span, [hir.HExprStmt(h.span, h)], ref, h.span, False)
+        i = 0
+        while i < len(st.fields):
+            f = st.fields[i]
+            if i < len(info.modes) and info.modes[i] == "move" and T.is_linear(f.ty):
+                sec: list[Label] = []
+                if f.span is not None:
+                    sec.append(Label(f.span, f"captures the linear value `{f.name}` by move"))
+                self.error("L009", f"linear value `{f.name}` captured by a closure that is used as a "
+                           f"non-linear `{target}` value", h.span,
+                           label="a linear closure cannot become a `fn` value", secondary=sec,
+                           help="a `fn` value may be called any number of times (or never), but the linear "
+                                f"capture must be consumed exactly once; call the closure directly instead "
+                                "(decisions D-092)")
+                return h
+            i += 1
+        self.error("T001", f"mismatched types: expected `{target}`, found closure `{st}` with captures", h.span,
+                   label=f"expected `{target}`",
+                   help="only closures without captures coerce to `fn` types (spec 3.3); a capturing closure "
+                        "can only be called where its (anonymous) type is known until generics arrive in "
+                        "phase 4 (decisions D-094)")
+        return h
 
     def ptr_weakens(self, src: T.RawPtrType, target: T.RawPtrType) -> bool:
         """``*mut T -> *T``, ``*T -> ?*T`` and combinations (decisions D-060)."""
@@ -2210,6 +2378,14 @@ class BodyChecker:
             if isinstance(cur.base.ty, T.RawPtrType):
                 behind = "a raw pointer"
             help = "a linear value can only be moved out of a local it owns (decisions D-013)"
+            part = h
+            while isinstance(part, hir.HField) or isinstance(part, hir.HIndex):
+                if capture_field_name(part) is not None:
+                    help = (f"the closure's call borrows the closure, so it keeps `{part.name}` for its next "
+                            "call; pass a reborrow (`&mut *x`) or a copy instead, or capture a linear value "
+                            "so that the closure is linear and called once (decisions D-091, D-092)")
+                    break
+                part = part.base
             if matched:
                 help = ("matching by value moves the parts out; match on the reference instead "
                         "(`match r` / `match &x`) to bind references to them (decisions D-069)")
@@ -2244,8 +2420,43 @@ class BodyChecker:
 
     def expr_to(self, e: ast.Expr, ty: T.Type) -> hir.HExpr:
         h = self.check_expr(e, ty)
-        h = self.use_value(h)
+        if not self.shared_reborrow(h, ty):
+            h = self.use_value(h)
         return self.coerce(h, ty)
+
+    def arg_to(self, e: ast.Expr, ty: T.Type) -> hir.HExpr:
+        """A call argument for a parameter of type ``ty``: like ``expr_to``,
+        except that a place holding a `&mut T` passed for a `&mut T`
+        parameter is reborrowed (``&mut *r``, decisions D-006; lowering
+        makes the reborrow), not moved, so it stays usable -- also ``*pp``,
+        ``t.0`` or a closure's move capture.  The reborrow writes through
+        the `&mut`, so the place must be reached uniquely (T006 through a
+        shared reference, D-014)."""
+        h = self.check_expr(e, ty)
+        src = h.ty
+        if (hir.is_place(h) and isinstance(src, T.RefType) and src.mut and isinstance(ty, T.RefType)
+                and ty.mut):
+            reason = self.unique_reason(h)
+            if reason is not None:
+                self.error("T006", f"cannot reborrow `{path_str(h)}` for this `&mut` argument", h.span,
+                           label=reason, help=self.mutability_help(hir.HDeref(src.pointee, h.span, h)))
+            return self.coerce(h, ty)
+        if not self.shared_reborrow(h, ty):
+            h = self.use_value(h)
+        return self.coerce(h, ty)
+
+    def shared_reborrow(self, h: hir.HExpr, ty: T.Type) -> bool:
+        """True if ``coerce(h, ty)`` makes a shared reborrow of the `&mut`
+        place ``h`` (`&mut T` to `&T`, `&mut [N]T` to `[]T`; decisions D-027,
+        D-058): the `&mut` is not moved, so it stays usable."""
+        src = h.ty
+        if not hir.is_place(h) or not isinstance(src, T.RefType) or not src.mut:
+            return False
+        if isinstance(ty, T.RefType):
+            return not ty.mut and src.pointee == ty.pointee
+        if isinstance(ty, T.SliceType) and isinstance(src.pointee, T.ArrayType):
+            return not ty.mut and src.pointee.elem == ty.elem
+        return False
 
     def expr_infer(self, e: ast.Expr) -> hir.HExpr:
         h = self.check_expr(e, None)
@@ -2327,6 +2538,8 @@ class BodyChecker:
             return self.check_continue(e)
         if isinstance(e, ast.Return):
             return self.check_return(e)
+        if isinstance(e, ast.Closure):
+            return self.check_closure(e)
         if isinstance(e, ast.ErrorUnionType) and e.error is None:
             # C-style `!x`: `!T` parses as an error-union type (spec 3).
             inner = source_text(e.ok.span)
@@ -2409,6 +2622,11 @@ class BodyChecker:
                            label="not a constant")
                 return self.err_expr(e.span)
             return hir.HLocalRef(entry.ty, e.span, entry)
+        if isinstance(entry, CaptureEntry):
+            return self.capture_expr(entry, e.span)
+        if isinstance(entry, Uncaptured):
+            self.report_uncaptured(entry, e.span)
+            return self.err_expr(e.span)
         if isinstance(entry, R.ConstValue):
             return self.const_to_expr(entry, e.span, name)
         if name == "Self" and self.owner is not None:
@@ -2428,9 +2646,13 @@ class BodyChecker:
         if isinstance(sym, R.ConstSymbol):
             v = self.c.eval_const(sym, span)
             return self.const_to_expr(v, span, text)
-        if isinstance(sym, R.FnSymbol) or isinstance(sym, R.ExternFnSymbol):
-            self.error("T015", f"function `{text}` cannot be used as a value yet", span,
-                       label="function pointers arrive in phase 2", help=f"call it: `{text}(...)`")
+        if isinstance(sym, R.FnSymbol):
+            return self.fn_value(sym, span, text)
+        if isinstance(sym, R.ExternFnSymbol):
+            self.error("T015", f"extern function `{text}` cannot be used as a value", span,
+                       label="not a Charmi function",
+                       help=f"call it inside `unsafe`, or wrap it in a Charmi function; C function pointers "
+                            "(`extern \"c\" fn` types) arrive in phase 6 (decisions D-090)")
             return self.err_expr(span)
         if isinstance(sym, R.ImportSymbol):
             self.error("N010", f"expected a value, found module `{text}`", span, label="a module",
@@ -2443,7 +2665,9 @@ class BodyChecker:
             h = hir.HDeref(h.ty.pointee, h.span, h)
         return h
 
-    def check_field(self, e: ast.Field) -> hir.HExpr:
+    def check_field(self, e: ast.Field, paren_callee: bool = False) -> hir.HExpr:
+        """``base.name`` as a value.  ``paren_callee``: it is the callee
+        ``(s.f)(x)``, which reads the field (only the hint differs)."""
         tp = self.type_path(e.base)
         if tp is not None:
             return self.check_assoc_value(tp, e)
@@ -2465,12 +2689,23 @@ class BodyChecker:
             return self.err_expr(e.span)
         cur = self.auto_deref(base)
         st = cur.ty
+        if T.closure_info(st) is not None:
+            self.error("N003", f"no field `{e.name}` on closure type `{st}`", e.name_span,
+                       label="unknown field",
+                       help="a closure's captures are private to its body; call it with `c(...)` (decisions D-091)")
+            return self.err_expr(e.span)
         if isinstance(st, T.StructType):
             idx = st.field_index(e.name)
             if idx is None:
                 hint = None
                 if e.name in st.assoc:
                     hint = f"`{e.name}` is an associated function; call it with `(...)`"
+                    if paren_callee:
+                        base_text = source_text(e.base.span)
+                        if "\n" in base_text or len(base_text) > 30:
+                            base_text = "x"
+                        hint = (f"`{e.name}` is a method, not a field: call it as `{base_text}.{e.name}(...)`, "
+                                f"without parentheses around `{base_text}.{e.name}` (decisions D-096)")
                 self.error("N003", f"no field `{e.name}` on type `{st}`", e.name_span,
                            label="unknown field", help=line_start_help(e, hint))
                 return self.err_expr(e.span)
@@ -2564,8 +2799,9 @@ class BodyChecker:
         if isinstance(asym, R.ConstSymbol):
             v = self.c.eval_const(asym, e.name_span)
             return self.const_to_expr(v, e.span, tp.name + "." + e.name)
-        self.error("T015", f"function `{tp}.{e.name}` cannot be used as a value yet", e.span,
-                   label="function pointers arrive in phase 2", help=f"call it: `{tp}.{e.name}(...)`")
+        if isinstance(asym, R.FnSymbol):
+            return self.fn_value(asym, e.span, tp.name + "." + e.name)
+        self.error("T015", f"`{tp}.{e.name}` cannot be used as a value", e.span, label="not a value")
         return self.err_expr(e.span)
 
     # -- calls ---------------------------------------------------------------
@@ -2584,7 +2820,7 @@ class BodyChecker:
             if entry is None and isinstance(sym, R.ExternFnSymbol):
                 return self.finish_extern_call(e, sym)
             h = self.check_name(callee)
-            return self.not_callable(e, h)
+            return self.call_value(e, h)
         if isinstance(callee, ast.Field):
             tp = self.type_path(callee.base)
             if tp is not None:
@@ -2592,9 +2828,14 @@ class BodyChecker:
             isym = self.c.import_of(callee.base, self.scope)
             if isym is not None:
                 return self.check_module_call(e, callee, isym)
+            if isinstance(e.callee, ast.Paren):
+                # `(s.f)(x)`: the parentheses make `s.f` a field read, so a
+                # `fn`-typed field is called even where `S` has a method `f`
+                # (decisions D-090).
+                return self.call_value(e, self.check_field(callee, True))
             return self.check_method_call(e, callee)
         h = self.check_expr(callee, None)
-        return self.not_callable(e, h)
+        return self.call_value(e, h)
 
     def check_module_call(self, e: ast.Call, callee: ast.Field, isym: R.ImportSymbol) -> hir.HExpr:
         """``util.f(...)``: a function of another module (decisions D-086)."""
@@ -2616,6 +2857,564 @@ class BodyChecker:
         self.infer_unused_args(e.args)
         return self.err_expr(e.span)
 
+    # -- function values and closures (phase 2e, decisions D-090..D-095) --
+
+    def fn_value(self, sym: R.FnSymbol, span: Span, text: str) -> hir.HExpr:
+        """A Charmi function named without a call is a `fn` value
+        (decisions D-090).  `unsafe fn`s (a `fn` type is safe to call) and
+        the entry point `main` are not."""
+        if self.const_mode:
+            self.error("T015", f"function `{text}` is not a compile-time constant", span, label="not a constant")
+            return self.err_expr(span)
+        hfn = sym.hfn
+        if hfn is None:
+            return self.err_expr(span)
+        d = sym.decl
+        if isinstance(d, ast.FnDecl) and d.is_unsafe:
+            self.error("T015", f"the `unsafe fn` `{text}` cannot be used as a function value", span,
+                       label="an `unsafe fn`",
+                       help="calling a `fn` value is safe, so it cannot hold an `unsafe fn` (there are no "
+                            "`unsafe fn` types yet); pass a safe function that calls it inside `unsafe` "
+                            "(decisions D-090)")
+            return self.err_expr(span)
+        if hfn is self.c.main:
+            self.error("T015", "the entry point `main` cannot be used as a function value", span,
+                       label="the program's entry point",
+                       help="move the code into a function that `main` calls, and pass that one (decisions D-090)")
+            return self.err_expr(span)
+        params: list[T.Type] = []
+        for p in hfn.params:
+            if is_err(p.ty):
+                return self.err_expr(span)
+            params.append(p.ty)
+        if is_err(hfn.ret):
+            return self.err_expr(span)
+        return hir.HFnRef(T.FnType(tuple(params), hfn.ret, False), span, hfn)
+
+    def call_method_of(self, t: T.Type) -> R.FnSymbol | None:
+        """The `call` method (with a `self` parameter) of a struct or enum
+        that is not a closure: such a value can be called like a function
+        (``s(x)`` is ``s.call(x)``, decisions D-094)."""
+        if not is_nominal(t) or T.closure_info(t) is not None:
+            return None
+        assert isinstance(t, (T.StructType, T.EnumType))
+        asym = t.assoc.get("call")
+        if isinstance(asym, R.FnSymbol) and asym.self_kind is not None and asym.hfn is not None:
+            return asym
+        return None
+
+    def is_callable_type(self, t: T.Type) -> bool:
+        while isinstance(t, T.RefType):
+            t = t.pointee
+        if isinstance(t, T.FnType) or T.closure_info(t) is not None:
+            return True
+        return self.call_method_of(t) is not None
+
+    def callee_name(self, e: ast.Call) -> str:
+        text = source_text(e.callee.span)
+        if "\n" in text or len(text) > 40:
+            return "this function"
+        return text
+
+    def call_value(self, e: ast.Call, h: hir.HExpr) -> hir.HExpr:
+        """``f(args)`` where ``f`` is a value: a `fn` value (an indirect
+        call, D-090), a closure (D-091), or a value with a `call` method
+        (D-094); anything else is T003."""
+        if is_err(h.ty):
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if is_never(h.ty):
+            self.infer_unused_args(e.args)  # checked, but never evaluated (D-063)
+            return h
+        cur = self.auto_deref(h)
+        st = cur.ty
+        if isinstance(st, T.FnType):
+            # Also through references: `r(x)` with `r: &fn(A) R` reads `*r`.
+            args = self.check_args(e, self.callee_name(e), list(st.params), False, [])
+            return hir.HCallIndirect(st.ret, e.span, cur, args)
+        if isinstance(st, T.StructType) and st.closure is not None:
+            return self.call_closure(e, h, cur, st, e.callee.span)
+        asym = self.call_method_of(st)
+        if asym is not None:
+            self.c.check_assoc_visible(st, asym, e.callee.span)
+            assert asym.self_kind is not None
+            receiver = self.adjust_receiver(h, cur, st, asym.self_kind, e.callee.span, "call")
+            return self.finish_fn_call(e, asym, [receiver])
+        return self.not_callable(e, h)
+
+    def call_closure(self, e: ast.Call, recv: hir.HExpr, cur: hir.HExpr, st: T.StructType,
+                     recv_span: Span) -> hir.HExpr:
+        """``c(args)`` / ``c.call(args)`` on a closure: a call of its call
+        function with the closure as the receiver, borrowed or moved as the
+        call's ``self_kind`` says (decisions D-091, D-092)."""
+        info = st.closure
+        assert info is not None
+        hfn = info.call
+        assert isinstance(hfn, hir.HFunction)
+        if info.self_kind == "none":
+            args = self.check_args(e, self.callee_name(e), list(info.params), False, [])
+            call = hir.HCall(info.ret, e.span, hfn, args)
+            if isinstance(cur, hir.HStructLit) and len(cur.fields) == 0:
+                return call  # `(fn || () i32 { 7 })()`: nothing to evaluate
+            # A closure without captures has nothing to pass, but its
+            # expression is still evaluated first (D-091), as a `fn` value
+            # callee is: a place is read (its base may compute, `*{ f() r }`,
+            # and the read is checked like any use of the place; D-096).
+            return hir.HBlock(call.ty, e.span, [hir.HExprStmt(cur.span, cur)], call, e.span, False)
+        params: list[T.Type] = [hfn.params[0].ty]
+        for p in info.params:
+            params.append(p)
+        receiver = self.adjust_receiver(recv, cur, st, info.self_kind, recv_span, "call")
+        args = self.check_args(e, self.callee_name(e), params, False, [receiver])
+        return hir.HCall(info.ret, e.span, hfn, args)
+
+    def capture_expr(self, entry: CaptureEntry, span: Span) -> hir.HExpr:
+        """The place a capture name denotes in a closure body (D-091)."""
+        if entry.local is not None:
+            base: hir.HExpr = hir.HLocalRef(entry.local.ty, span, entry.local)
+        else:
+            sl = entry.self_local
+            assert sl is not None and isinstance(sl.ty, T.RefType)
+            recv = hir.HDeref(sl.ty.pointee, span, hir.HLocalRef(sl.ty, span, sl))
+            base = hir.HField(entry.ty, span, recv, entry.index, entry.name)
+        if entry.mode == "move":
+            return base
+        rt = entry.ty
+        assert isinstance(rt, T.RefType)
+        return hir.HDeref(rt.pointee, span, base)
+
+    def report_uncaptured(self, entry: Uncaptured, span: Span) -> None:
+        sec: list[Label] = []
+        if entry.decl_span is not None:
+            sec.append(Label(entry.decl_span, f"`{entry.name}` declared here, outside the closure"))
+        name = entry.name
+        self.error("T027", f"`{name}` is not captured by this closure", span, label="not captured",
+                   secondary=sec,
+                   help=f"list it in the captures: `fn |{name}|` (moved or copied), `fn |&{name}|` or "
+                        f"`fn |&mut {name}|` (borrowed); a closure body sees only its captures, its "
+                        "parameters, local constants and module items (decisions D-091)")
+
+    def closure_scope(self) -> R.LocalScope:
+        """The root scope of a closure body (D-091): the enclosing
+        function's local constants and type aliases, and every enclosing
+        local as ``Uncaptured`` (so a use without a capture is T027)."""
+        chain: list[R.LocalScope] = []
+        sc: R.LocalScope | None = self.scope
+        while sc is not None:
+            chain.append(sc)
+            sc = sc.parent
+        root = R.LocalScope(None)
+        i = len(chain) - 1
+        while i >= 0:
+            names = chain[i].names
+            for name in names:
+                entry = names[name]
+                if isinstance(entry, R.ConstValue) or isinstance(entry, Uncaptured):
+                    root.define(name, entry)
+                elif isinstance(entry, hir.HLocal):
+                    root.define(name, Uncaptured(name, entry.span))
+                elif isinstance(entry, CaptureEntry):
+                    root.define(name, Uncaptured(name, entry.decl_span))
+            i -= 1
+        return root
+
+    def check_capture(self, cap: ast.Capture, name_span: Span) -> hir.HExpr:
+        """The value a capture stores in the closure: the variable itself
+        (moved or copied), ``&x`` or ``&mut x`` (spec 3.3), checked like
+        those expressions where the closure is written."""
+        entry = self.scope.lookup(cap.name)
+        if not is_value_entry(entry):
+            if entry is None and self.c.scope.lookup(cap.name) is None:
+                self.error("N001", f"cannot find value `{cap.name}` in this scope", name_span, label="not found")
+            else:
+                self.error("T027", f"`{cap.name}` is not a local variable, so it cannot be captured", name_span,
+                           label="not a local variable",
+                           help="a closure body can use constants, functions and other items directly; only "
+                                "local variables are captured (decisions D-091)")
+            return self.err_expr(cap.span)
+        name_e = ast.Name(span=name_span, ident=cap.name)
+        if cap.mode == "move":
+            h = self.check_name(name_e)
+            if is_err(h.ty):
+                return h
+            if is_never(h.ty):
+                self.error("T027", f"`{cap.name}` has type `never` and cannot be captured", name_span,
+                           label="no value of type `never` exists")
+                return self.err_expr(cap.span)
+            return self.use_value(h)
+        mut = cap.mode == "mut"
+        op = "&"
+        if mut:
+            op = "&mut"
+        return self.check_borrow(ast.Unary(span=cap.span, op=op, operand=name_e), mut, None)
+
+    def check_closure(self, e: ast.Closure) -> hir.HExpr:
+        """``fn |captures| (params) Ret { body }`` (spec 3.3; decisions
+        D-091..D-093): the value is a struct of the captures, the body
+        becomes the struct's call function, checked here with a scope that
+        holds only the captures, the parameters and the enclosing local
+        constants.  The call takes ``self: Self`` if the closure is linear
+        (callable once), ``&mut Self`` if a capture holds a ``&mut``, else
+        ``&Self``; a closure without captures has no receiver at all."""
+        if self.const_mode or self.hfn is None:
+            self.error("T015", "a closure is not a compile-time constant", e.span, label="not a constant")
+            return self.err_expr(e.span)
+        names: dict[str, Span] = {}
+        fields: list[T.StructField] = []
+        values: list[hir.HExpr] = []
+        modes: list[str] = []
+        failed: list[str] = []
+        for cap in e.captures:
+            name_span = Span(cap.span.file, cap.span.end - len(cap.name), cap.span.end)
+            if cap.name in names:
+                R.report_duplicate(cap.name, name_span, names[cap.name], self.diags)
+                continue
+            names[cap.name] = name_span
+            h = self.check_capture(cap, name_span)
+            if is_err(h.ty):
+                failed.append(cap.name)
+                continue
+            fields.append(T.StructField(cap.name, h.ty, name_span, False))
+            values.append(h)
+            modes.append(cap.mode)
+        ptypes: list[T.Type] = []
+        pnames: dict[str, Span] = {}
+        for p in e.params:
+            if p.is_comptime:
+                self.error("T015", "`comptime` parameters arrive in phase 4", p.span)
+            pt = self.eval_type(p.ty)
+            self.c.check_type_size(pt, p.ty.span)
+            first = pnames.get(p.name)
+            if first is None:
+                first = names.get(p.name)
+            if first is not None:
+                R.report_duplicate(p.name, p.name_span, first, self.diags)
+            else:
+                R.check_definable_name(p.name, p.name_span, self.diags)
+                pnames[p.name] = p.name_span
+            ptypes.append(pt)
+        ret: T.Type = T.VOID
+        if e.ret is not None:
+            ret = self.eval_type(e.ret)
+            self.c.check_type_size(ret, e.ret.span)
+        st = T.StructType(name=closure_type_name(e.span), fields=fields, span=e.span, module=self.c.scope)
+        if not self.c.check_type_size(st, e.span):
+            return self.err_expr(e.span)
+        kind = "ref"
+        if len(fields) == 0 and len(failed) == 0:
+            kind = "none"
+        elif T.is_linear(st):
+            kind = "value"
+        elif T.contains_mut_ref(st):
+            kind = "mut"
+        self.c.closure_count += 1
+        base_sym = self.hfn.symbol
+        if base_sym == "main":
+            base_sym = "charmi.main"
+        symbol = base_sym + ".{closure#" + str(self.c.closure_count) + "}"
+        cfn = hir.HFunction(name=st.name, symbol=symbol, params=[], ret=ret, body=None, span=e.span,
+                            closure_of=st)
+        self_local: hir.HLocal | None = None
+        if kind != "none":
+            sty: T.Type = st
+            if kind != "value":
+                sty = T.RefType(st, kind == "mut")
+            self_local = hir.HLocal(name="self", ty=sty, mutable=False, span=e.span, is_param=True, id=0)
+            cfn.params.append(self_local)
+            cfn.locals.append(self_local)
+        plocals: list[hir.HLocal] = []
+        i = 0
+        while i < len(e.params):
+            p = e.params[i]
+            pl = hir.HLocal(name=p.name, ty=ptypes[i], mutable=False, span=p.name_span, is_param=True,
+                            id=len(cfn.params))
+            cfn.params.append(pl)
+            cfn.locals.append(pl)
+            plocals.append(pl)
+            i += 1
+        st.closure = T.ClosureInfo(params=tuple(ptypes), ret=ret, self_kind=kind, modes=modes, call=cfn)
+        if len(failed) > 0 or is_err(ret):
+            st.closure.has_error = True
+        for pt in ptypes:
+            if is_err(pt):
+                st.closure.has_error = True
+        self.c.structs.append(st)
+        self.c.closure_fns.append(cfn)
+        # The body, in a checker of its own: no enclosing loops, defers or
+        # locals; `unsafe` context is lexical.
+        bc = BodyChecker(self.c, None, cfn, self.owner, False)
+        if self.unsafe_depth > 0:
+            bc.unsafe_depth = 1
+        bc.closure_struct = st
+        root = self.closure_scope()
+        bc.scope = root
+        binds: list[hir.HPattern] = []
+        k = 0
+        while k < len(fields):
+            f = fields[k]
+            local: hir.HLocal | None = None
+            via_self: hir.HLocal | None = self_local
+            if kind == "value":
+                assert f.span is not None
+                local = bc.new_local(f.name, f.ty, False, f.span)
+                bc.capture_locals.add(local)
+                binds.append(hir.HPatBind(f.span, f.ty, local))
+                via_self = None
+            ce = CaptureEntry(f.name, modes[k], k, f.ty, via_self, local)
+            ce.decl_span = f.span
+            root.define(f.name, ce)
+            k += 1
+        for name in failed:
+            root.define(name, R.ConstValue("error", ERR))
+        for pl in plocals:
+            root.define(pl.name, pl)
+        body = bc.check_block(e.body, ret)
+        if kind == "value" and self_local is not None:
+            # A linear closure owns its captures: the call first takes the
+            # closure apart into one local per capture, so each linear
+            # capture must be consumed by the body like a parameter (L001
+            # at the closing `}` otherwise).
+            pat = hir.HPatStruct(e.span, st, st, binds)
+            prologue = hir.HLet(e.span, pat, hir.HLocalRef(st, e.span, self_local))
+            body = hir.HBlock(body.ty, e.body.span, [prologue], body, e.body.end_span, False)
+        cfn.body = body
+        return hir.HStructLit(st, e.span, st, values)
+
+    # -- `map` / `map_err` (decisions D-095) --------------------------------
+
+    def callable_sig(self, h: hir.HExpr) -> tuple[list[T.Type], T.Type] | None:
+        """Parameter and result types of a callable value: a `fn` value, a
+        closure, or a value with a `call` method; None for anything else."""
+        t = h.ty
+        while isinstance(t, T.RefType):
+            t = t.pointee
+        if isinstance(t, T.FnType):
+            out: list[T.Type] = []
+            for p in t.params:
+                out.append(p)
+            return out, t.ret
+        info = T.closure_info(t)
+        if info is not None:
+            out2: list[T.Type] = []
+            for p in info.params:
+                out2.append(p)
+            return out2, info.ret
+        asym = self.call_method_of(t)
+        if asym is not None:
+            hfn = asym.hfn
+            assert isinstance(hfn, hir.HFunction)
+            out3: list[T.Type] = []
+            i = 1
+            while i < len(hfn.params):
+                out3.append(hfn.params[i].ty)
+                i += 1
+            return out3, hfn.ret
+        return None
+
+    def call_hir(self, f: hir.HExpr, args: list[hir.HExpr], span: Span, fspan: Span) -> hir.HExpr:
+        """A call of the callable value ``f`` (``callable_sig`` is not None)
+        with already checked arguments, which coerce to its parameters."""
+        if isinstance(f, hir.HFnRef):
+            ft = f.ty
+            assert isinstance(ft, T.FnType)
+            return hir.HCall(ft.ret, span, f.func, self.coerce_args(args, list(ft.params)))
+        cur = self.auto_deref(f)
+        st = cur.ty
+        if isinstance(st, T.FnType):
+            return hir.HCallIndirect(st.ret, span, cur, self.coerce_args(args, list(st.params)))
+        info = T.closure_info(st)
+        if info is not None:
+            cfn = info.call
+            assert isinstance(cfn, hir.HFunction)
+            plain = self.coerce_args(args, list(info.params))
+            if info.self_kind == "none":
+                return hir.HCall(info.ret, span, cfn, plain)
+            receiver = self.adjust_receiver(f, cur, st, info.self_kind, fspan, "call")
+            return hir.HCall(info.ret, span, cfn, [receiver] + plain)
+        asym = self.call_method_of(st)
+        assert asym is not None and asym.self_kind is not None and isinstance(asym.hfn, hir.HFunction)
+        self.c.check_assoc_visible(st, asym, fspan)
+        hfn = asym.hfn
+        ptys: list[T.Type] = []
+        i = 1
+        while i < len(hfn.params):
+            ptys.append(hfn.params[i].ty)
+            i += 1
+        receiver = self.adjust_receiver(f, cur, st, asym.self_kind, fspan, "call")
+        return hir.HCall(hfn.ret, span, hfn, [receiver] + self.coerce_args(args, ptys))
+
+    def coerce_args(self, args: list[hir.HExpr], params: list[T.Type]) -> list[hir.HExpr]:
+        out: list[hir.HExpr] = []
+        i = 0
+        while i < len(args):
+            out.append(self.coerce(args[i], params[i]))
+            i += 1
+        return out
+
+    def check_map(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr, cur: hir.HExpr,
+                  st: T.EnumType) -> hir.HExpr:
+        """``o.map(f)`` on `?T` (`?U`), ``r.map(f)`` (`E!U`) and
+        ``r.map_err(f)`` (`F!T`) on `E!T`, for any callable ``f`` taking the
+        payload (decisions D-095).  No generics are needed: sema knows every
+        type, so the call is desugared into
+        ``{ let $r = r; let $f = f; match $r { Ok(v) => Ok($f(v)), Err(x) => Err(x) } }``.
+        ``f`` runs at most once and maybe never, so it must not be linear (L009)."""
+        name = callee.name
+        if len(e.args) != 1:
+            self.error("T002", f"`{name}` takes 1 argument but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected 1 argument")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        v = cur
+        if hir.is_place(v) and not T.is_copyable(st):
+            if not self.check_move_out(v, True):
+                self.infer_unused_args(e.args)
+                return self.err_expr(e.span)
+        elif not hir.is_place(v):
+            v = self.use_value(v)
+        fh = self.check_expr(e.args[0], None)
+        if is_err(fh.ty):
+            return self.err_expr(e.span)
+        if is_never(fh.ty):
+            # The receiver is evaluated first (D-095), then `f` diverges: a
+            # place rooted at a local is left alone (still owned there); a
+            # computed receiver is held in a temporary that the exit leaves
+            # unconsumed if it is linear (L001, as for a call argument).
+            if hir.is_place(v):
+                return self.diverging_after([v], fh, e.span)
+            held = self.new_local("$map_value", st, False, cur.span)
+            return hir.HBlock(T.NEVER, e.span, [hir.HLet(cur.span, hir.HPatBind(cur.span, st, held), v)],
+                              fh, e.span, False)
+        fh = self.materialize(fh, None)
+        sig = self.callable_sig(fh)
+        if sig is None:
+            self.error("T001", f"`{name}` needs a function or closure, found `{fh.ty}`", fh.span,
+                       label="not callable")
+            return self.err_expr(e.span)
+        ptys = sig[0]
+        out_t = sig[1]
+        for pt in ptys:
+            if is_err(pt):
+                return self.err_expr(e.span)  # reported where the callable was written
+        if is_err(out_t):
+            return self.err_expr(e.span)
+        if self.map_receiver_error(fh, name):
+            return self.err_expr(e.span)
+        hit_k = T.SOME_VARIANT
+        if T.is_result(st):
+            hit_k = T.OK_VARIANT
+            if name == "map_err":
+                hit_k = T.ERR_VARIANT
+        in_t = T.variant_payload(st, hit_k)
+        assert in_t is not None
+        if len(ptys) != 1:
+            self.error("T002", f"the function passed to `{name}` must take 1 argument, but it takes {len(ptys)}",
+                       fh.span, label=f"called with the `{T.variant_name(st, hit_k)}` payload")
+            return self.err_expr(e.span)
+        probe = hir.HLocalRef(in_t, fh.span, hir.HLocal("$probe", in_t, False, fh.span))
+        if not self.coerces_to(probe, ptys[0]):
+            self.error("T001", f"the function passed to `{name}` takes `{ptys[0]}`, but the "
+                       f"`{T.variant_name(st, hit_k)}` payload of `{st}` is `{in_t}`", fh.span,
+                       label=f"expected a function taking `{in_t}`")
+            return self.err_expr(e.span)
+        if T.is_linear(fh.ty):
+            when = "if the value is `" + T.variant_name(st, hit_k) + "`"
+            self.error("L009", f"linear closure passed to `{name}`, which calls it only {when}", fh.span,
+                       label="a linear closure must be called exactly once",
+                       help=f"`{name}` may not call it (no implicit drops), so it needs a non-linear closure "
+                            "or `fn`; `match` on the value and call the closure in every arm instead "
+                            "(decisions D-092, D-095)")
+            return self.err_expr(e.span)
+        if is_never(out_t):
+            self.error("T015", f"the function passed to `{name}` returns `never`", fh.span,
+                       label="returns `never`", help="`match` on the value instead")
+            return self.err_expr(e.span)
+        if T.is_option(st):
+            new_ty = self.c.option_of(out_t)
+        elif name == "map":
+            new_ty = self.c.result_of(out_t, st.args[1])
+        else:
+            new_ty = self.c.result_of(st.args[0], out_t)
+        span = e.span
+        stmts: list[hir.HStmt] = []
+        recv_local = self.new_local("$map_value", st, False, cur.span)
+        stmts.append(hir.HLet(cur.span, hir.HPatBind(cur.span, st, recv_local), v))
+        target = fh
+        if not isinstance(fh, hir.HFnRef):
+            # `var`: a closure whose call takes `&mut self` is borrowed mutably.
+            f_local = self.new_local("$map_fn", fh.ty, True, fh.span)
+            stmts.append(hir.HLet(fh.span, hir.HPatBind(fh.span, fh.ty, f_local), self.use_value(fh)))
+            target = hir.HLocalRef(fh.ty, fh.span, f_local)
+        hit_local = self.new_local("$map_in", in_t, False, span)
+        called = self.call_hir(target, [hir.HLocalRef(in_t, span, hit_local)], span, fh.span)
+        arms: list[hir.HMatchArm] = []
+        hit_pat = hir.HPatVariant(span, st, hit_k, hir.HPatBind(span, in_t, hit_local))
+        arms.append(hir.HMatchArm([hit_pat], self.variant_value(new_ty, hit_k, called, span), span))
+        other_k = 1 - hit_k
+        other_t = T.variant_payload(st, other_k)
+        if other_t is not None:
+            other_local = self.new_local("$map_other", other_t, False, span)
+            other_pat = hir.HPatVariant(span, st, other_k, hir.HPatBind(span, other_t, other_local))
+            other_val = self.variant_value(new_ty, other_k, hir.HLocalRef(other_t, span, other_local), span)
+        else:
+            other_pat = hir.HPatVariant(span, st, other_k, None)
+            other_val = self.variant_value(new_ty, other_k, None, span)
+        arms.append(hir.HMatchArm([other_pat], other_val, span))
+        m = hir.HMatch(new_ty, span, hir.HLocalRef(st, span, recv_local), arms, callee.name_span, "")
+        return hir.HBlock(new_ty, span, stmts, m, span, False)
+
+    def map_receiver_error(self, fh: hir.HExpr, name: str) -> bool:
+        """The receiver adjustment the desugared call of ``fh`` needs
+        (``call_hir``), checked up front so a failure is reported in terms
+        of what was written (the desugaring's locals are internal): through
+        a reference, a call taking ``self`` by value cannot move a
+        non-copyable callable out (L011), and one taking ``&mut self`` needs
+        no shared reference on the way (T006).  True if reported."""
+        t = fh.ty
+        depth = 0
+        shared = False
+        while isinstance(t, T.RefType):
+            if not t.mut:
+                shared = True
+            t = t.pointee
+            depth += 1
+        if depth == 0:
+            return False  # by value: `$map_fn` owns it and is a `var`
+        kind: str | None = None
+        info = T.closure_info(t)
+        if info is not None:
+            kind = info.self_kind
+        else:
+            asym = self.call_method_of(t)
+            if asym is not None:
+                kind = asym.self_kind
+        text = source_text(fh.span)
+        if "\n" in text or len(text) > 40:
+            text = "this reference"
+        else:
+            text = f"`{text}`"
+        what = "closure"
+        if info is None:
+            what = "value"
+        if kind == "value" and not T.is_copyable(t):
+            linear = "linear " if T.is_linear(t) else ""
+            help = (f"a {linear}{what} whose call takes it by value can only be called through a value it "
+                    "owns (decisions D-013)")
+            if T.is_linear(t):
+                help = (f"a linear {what} is consumed by its call, so `{name}` would need it by value, which "
+                        f"is L009 (it may not call it); `match` on the value and call it in every arm "
+                        "instead (decisions D-092, D-095)")
+            self.error("L011", f"`{name}` cannot call the {linear}{what} behind {text}: its call takes "
+                       f"`{t}` by value, which cannot be moved out from behind a reference", fh.span,
+                       label="a reference to a callable that is consumed by its call", help=help)
+            return True
+        if kind == "mut" and shared:
+            self.error("T006", f"`{name}` cannot call the {what} behind {text}: its call takes `&mut self`, "
+                       f"but {text} only gives shared access", fh.span, label="behind a `&` reference",
+                       help=f"pass a `&mut` reference to it, or the {what} itself (decisions D-014, D-095)")
+            return True
+        return False
+
     def check_args(self, e: ast.Call, name: str, params: list[T.Type], variadic: bool,
                    pre: list[hir.HExpr]) -> list[hir.HExpr]:
         n_fixed = len(params)
@@ -2633,7 +3432,7 @@ class BodyChecker:
         i = len(pre)
         for a in e.args:
             if i < n_fixed:
-                h = self.expr_to(a, params[i])
+                h = self.arg_to(a, params[i])
             else:
                 h = self.expr_infer(a)
                 if variadic:
@@ -2731,9 +3530,21 @@ class BodyChecker:
         if (isinstance(st, T.EnumType) and st.builtin != ""
                 and callee.name in ("is_some", "is_none", "is_ok", "is_err")):
             return self.check_variant_query(e, callee, cur, st)
+        if isinstance(st, T.EnumType) and st.builtin != "" and (
+                callee.name == "map" or (callee.name == "map_err" and st.builtin == "Result")):
+            return self.check_map(e, callee, recv, cur, st)
+        info = T.closure_info(st)
+        if info is not None and callee.name == "call":
+            return self.call_closure(e, recv, cur, st, callee.base.span)
         if (isinstance(st, T.ArrayType) or isinstance(st, T.SliceType)) and (callee.name == "get"
                                                                            or callee.name == "slice"):
             return self.check_get(e, recv, cur, st, callee.name)
+        if isinstance(st, T.TupleType) and callee.name.isdigit():
+            k = int(callee.name)
+            if (0 <= k < len(st.elems) and (len(callee.name) == 1 or callee.name[0] != "0")
+                    and self.is_callable_type(st.elems[k])):
+                # `t.0(x)`: a tuple element holding a function (D-090).
+                return self.call_value(e, hir.HField(st.elems[k], callee.span, cur, k, callee.name))
         if not is_nominal(st):
             if (is_int(st) or is_comptime_int(st) or isinstance(st, T.BoolType) or is_float(st)
                     or is_comptime_float(st)):
@@ -2754,7 +3565,25 @@ class BodyChecker:
         assert isinstance(st, (T.StructType, T.EnumType))
         asym = st.assoc.get(callee.name)
         if not isinstance(asym, R.FnSymbol):
-            if isinstance(st, T.StructType) and st.field_index(callee.name) is not None:
+            fidx = None
+            if isinstance(st, T.StructType) and info is None:
+                fidx = st.field_index(callee.name)
+            if (fidx is not None and isinstance(st, T.StructType)
+                    and self.is_callable_type(st.fields[fidx].ty)):
+                # `s.f(x)` with a field `f: fn(A) R` (or a callable value):
+                # no method of that name, so the field is called (D-090).
+                if not self.c.field_visible(st, fidx):
+                    self.c.report_private_field(st, fidx, callee.name_span)
+                    self.infer_unused_args(e.args)
+                    return self.err_expr(e.span)
+                fh = hir.HField(st.fields[fidx].ty, callee.span, cur, fidx, callee.name)
+                return self.call_value(e, fh)
+            if info is not None:
+                self.error("N004", f"no method named `{callee.name}` on closure type `{st}`", callee.name_span,
+                           label="method not found",
+                           help="a closure has one method, `call`; call it as `c(...)` or `c.call(...)` "
+                                "(decisions D-091)")
+            elif isinstance(st, T.StructType) and st.field_index(callee.name) is not None:
                 self.error("T003", f"field `{callee.name}` of `{st}` is not callable", callee.name_span,
                            label="not a method")
             elif asym is not None:
@@ -2763,9 +3592,11 @@ class BodyChecker:
             else:
                 help = None
                 if T.is_option(st):
-                    help = "`?T` values have `is_some()` and `is_none()`; use `match` or `?` to get the value"
+                    help = ("`?T` values have `is_some()`, `is_none()` and `map(f)`; use `match` or `?` to get "
+                            "the value")
                 elif T.is_result(st):
-                    help = "`E!T` values have `is_ok()` and `is_err()`; use `match` or `?` to get the value"
+                    help = ("`E!T` values have `is_ok()`, `is_err()`, `map(f)` and `map_err(f)`; use `match` or "
+                            "`?` to get the value")
                 self.error("N004", f"no method named `{callee.name}` on type `{st}`", callee.name_span,
                            label="method not found", help=help)
             self.infer_unused_args(e.args)
@@ -2777,7 +3608,7 @@ class BodyChecker:
                             "`self: &Self` or `self: &mut Self` first")
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
-        receiver = self.adjust_receiver(recv, cur, st, asym.self_kind, callee)
+        receiver = self.adjust_receiver(recv, cur, st, asym.self_kind, callee.base.span, callee.name)
         return self.finish_fn_call(e, asym, [receiver])
 
     def check_ptr_method(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr,
@@ -2836,9 +3667,9 @@ class BodyChecker:
         return f"`{name}` has no `self` parameter and cannot be called with method syntax"
 
     def adjust_receiver(self, recv: hir.HExpr, cur: hir.HExpr, st: T.Type, kind: str,
-                        callee: ast.Field) -> hir.HExpr:
-        """Receiver adjustment for ``recv.method(...)`` (spec 3.1, hir docstring)."""
-        span = callee.base.span
+                        span: Span, method: str) -> hir.HExpr:
+        """Receiver adjustment for ``recv.method(...)`` (spec 3.1, hir
+        docstring); ``span`` is the receiver expression."""
         if kind == "ref":
             rt = recv.ty
             if isinstance(rt, T.RefType) and not rt.mut and rt.pointee == st:
@@ -2853,14 +3684,14 @@ class BodyChecker:
                     reason = self.unique_reason(recv)
                     if reason is not None:
                         self.error("T006", f"cannot borrow `{path_str(cur)}` as mutable for method "
-                                   f"`{callee.name}`", span, label=reason,
+                                   f"`{method}`", span, label=reason,
                                    help=self.mutability_help(cur))
                 return recv  # lowering reborrows `&mut` places (decisions D-006)
             if hir.is_place(cur):
                 reason = self.place_mutability(cur)
                 if reason is not None:
                     self.error("T006", f"cannot borrow `{path_str(cur)}` as mutable for method "
-                               f"`{callee.name}`", span, label=reason,
+                               f"`{method}`", span, label=reason,
                                help=self.mutability_help(cur))
             elif T.is_linear(st):
                 self.report_linear_temp_borrow(cur)
@@ -2871,10 +3702,15 @@ class BodyChecker:
                 what = "field"
                 if isinstance(cur, hir.HIndex):
                     what = "element"
-                self.error("L011", f"consuming method `{callee.name}` cannot be called on {what} "
+                help = (f"move the {what} into a local first, or call `{st}.{method}(...)` explicitly "
+                        "(decisions D-013)")
+                if T.closure_info(st) is not None:
+                    # A closure type has no name to spell the call with (D-094).
+                    help = (f"move the {what} into a local first (`let c = {path_str(cur)}`), then call the "
+                            "local (decisions D-013, D-092)")
+                self.error("L011", f"consuming method `{method}` cannot be called on {what} "
                            f"`{path_str(cur)}`", span, label=f"receiver is {'an' if what == 'element' else 'a'} {what}",
-                           help=f"move the {what} into a local first, or call "
-                                f"`{st}.{callee.name}(...)` explicitly (decisions D-013)")
+                           help=help)
                 return cur
             return self.use_value(cur)
         return cur
@@ -2887,11 +3723,16 @@ class BodyChecker:
     def place_mutability(self, h: hir.HExpr) -> str | None:
         """None if the place may be assigned / mutably borrowed, else the reason."""
         if isinstance(h, hir.HLocalRef):
+            if h.local in self.capture_locals:
+                return f"`{h.local.name}` is captured by value, and captures are read-only"
             if h.local.mutable:
                 return None
             if h.local.is_param:
                 return f"`{h.local.name}` is a parameter (parameters are immutable)"
             return f"`{h.local.name}` is not declared with `var`"
+        cap = capture_field_name(h)
+        if cap is not None:
+            return f"`{cap}` is captured by value, and captures are read-only"
         if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
             return f"`{path_str(h)}` is part of a slice, whose fields are read-only"
         if isinstance(h, hir.HField) and self.foreign_linear_struct(h.base.ty):
@@ -2967,6 +3808,12 @@ class BodyChecker:
                 return (f"`{path_str(h.base)}` can only be read through `{path_str(d.base)}`: writing "
                         f"through a `&mut` stored behind a shared reference would alias it; pass "
                         "`&mut` access instead (decisions D-014)")
+        cap_name = capture_field_name(h)
+        if isinstance(h, hir.HLocalRef) and h.local in self.capture_locals:
+            cap_name = h.local.name
+        if cap_name is not None:
+            return (f"a closure cannot change a value it captured by move; capture the variable by mutable "
+                    f"borrow (`fn |&mut {cap_name}| ...`) to change it (decisions D-091)")
         if isinstance(h, hir.HLocalRef):
             name = h.local.name
             if h.local.is_param:

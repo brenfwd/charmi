@@ -61,6 +61,10 @@ emitted. The **line** of the primary span is part of the test contract
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
 | N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
 | T026, N002 (externs) | sema | the later extern's name, with a label at the first declaration of that C name (T026) or at the program's `main` (N002) (`Checker.check_extern_names`, D-089) |
+| T027 | sema | the capture's name in the capture list (not a local variable), or the use of an enclosing local the closure did not capture, with a label at its declaration (D-091) |
+| L009 (non-linear use) | sema | the closure value coerced to a `fn` type (also an argument for a `fn` parameter) or passed to `map` / `map_err`, with a label at the linear capture (D-092) |
+| L011 / T006 (`map` through a reference) | sema | the argument of `map` / `map_err` (`&c`, `&cn`) whose call cannot be made through that reference (D-095) |
+| T006 (reborrowed argument) | sema | a `&mut` place passed for a `&mut` parameter but reached through a shared reference (`bump(*pp)`, D-096) |
 | N010 | sema | the module name used as a value or type (D-085) |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
 | T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
@@ -74,6 +78,7 @@ emitted. The **line** of the primary span is part of the test contract
 | T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm |
 | L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
+| L009 (called twice) | linearity | the call of a linear closure that was already consumed (`Function.callable_once`), with a label at the consuming use (D-092) |
 | L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or` operator, or the loop keyword for disagreeing `break`s |
 | L004 | linearity | the `loop_span` of the loop header = the `while`/`loop`/`for` keyword |
 | L005 | linearity | the assignment statement |
@@ -235,6 +240,45 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   leaves, D-082).  `hir.expr_children` / `hir.stmt_children` enumerate
   sub-expressions for HIR walks (lowering's `_may_exit`, sema's L010
   walk).
+* Phase-2e HIR (decisions D-090..D-095): `fn(A, B) R` evaluates to
+  `types.FnType` (`Checker.eval_fn_type`); a function named without a call
+  is `HFnRef` (`BodyChecker.fn_value`; not externs, `unsafe fn`s or
+  `main`); calling a non-function value goes through `call_value`: a `fn`
+  value is `HCallIndirect`, a closure `call_closure`, a value with a `call`
+  method an ordinary method call (`call_method_of`); `s.f(x)` / `t.0(x)`
+  call a callable field.  `check_closure` closure-converts a literal: the
+  captures (`check_capture`, checked like `x` / `&x` / `&mut x`) become the
+  fields of a fresh `StructType` with `closure` = `types.ClosureInfo`
+  (signature, `self_kind` "none" / "ref" / "mut" / "value", capture modes,
+  call function), listed in `HProgram.structs`; the body is checked by a
+  nested `BodyChecker` for a new `HFunction` (`closure_of`, collected in
+  `Checker.closure_fns` and appended to `HProgram.functions`) whose scope
+  (`closure_scope`) holds the captures (`CaptureEntry`), the params, the
+  enclosing local constants, and `Uncaptured` markers for every other
+  enclosing local (T027).  A capture denotes `(*self).x` / `*(*self).x`,
+  or for a linear closure a local the body's prologue
+  (`let Closure { .. } = self`) binds; capture places are read-only
+  (`place_mutability`: T005 / T006).  `closure_to_fn` is the spec 3.3
+  coercion (L009 for a linear capture); `check_map` desugars `map` /
+  `map_err` into an `HMatch` (`call_hir` builds the call;
+  `map_receiver_error` checks its receiver adjustment up front in terms
+  of the argument; a `never`-typed function still evaluates the receiver
+  first).  `ClosureInfo.has_error` marks a closure whose capture or
+  signature failed to check (no cascading T001).  A call or `fn` coercion
+  of a closure without captures evaluates the closure expression (an
+  `HExprStmt` reading the place) before the `HCall` / `HFnRef`, unless it
+  is the literal itself (D-096).  `(s.f)(x)` -- a parenthesized field
+  callee -- reads the field (`check_field`) and calls the value.
+  Value-entry checks in name lookups use `is_value_entry` (locals,
+  captures, uncaptured locals).
+* Call arguments go through `arg_to` (D-006, D-096): a place holding a
+  `&mut T` passed for a `&mut T` parameter is left as the place (lowering
+  reborrows it), with T006 when it is reached through a shared reference
+  (`unique_reason`); `expr_to` (every coercion site) skips the move-out
+  check for a `&mut` place that `coerce` reborrows shared
+  (`shared_reborrow`: `&mut T` to `&T`, `&mut [N]T` to `[]T`, D-027).
+* Desugaring locals (`$map_value`, `$map_fn`, `$ok`, ...) have names
+  starting with `$` (`hir.is_internal_local`); no message may show them.
 * Output is `hir.HProgram` (see `hir.py`, which documents the invariants).
   Sema is responsible for: types of every expression, literal ranges (T004),
   type sizes (T021, D-066), mutability (T005/T006, including `&mut`s held
@@ -332,6 +376,20 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   T025 that a nested defer inside a deferred block is only lowered at the
   normal end of its block, so the copies cost at most (exits x pending
   defers) source-sized blocks, never exponential in the nesting (D-082).
+* Phase 2e (D-090, D-092): `HFnRef` is `Const(<cir.Function>, FnType)`;
+  `HCallIndirect` evaluates the callee then the arguments (`lower_args`,
+  so a callee place is copied into a temporary first) into a `Call` with
+  `func` None and `callee` set.  Closures need nothing special: the literal
+  is a `MakeStruct` (borrow captures are `Ref`s), the call function is an
+  ordinary function.  The call function of a linear closure is marked
+  `Function.callable_once`; a call of it whose receiver is a place passes
+  `Move(place)` directly in the `Call` (after the other arguments), so a
+  second call is L009 at that call.  A desugaring local
+  (`hir.is_internal_local`) becomes a `"user"` local without a name (the
+  checkers call it a temporary), or, when a `let` moves a user local (or a
+  field of one) into it, takes that local's name and declaration span
+  (`name_internal_local`, as `hold_in_scope` does for call arguments,
+  D-049, D-095).
 * Unreachable code after a diverging expression is lowered into a fresh block
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
@@ -368,7 +426,15 @@ Enums are leaf nodes (D-070): a payload place `e.<k>` is part of `e`'s node
 copyable or no payload, anything else is a contract violation (I001);
 `Discriminant(e)` is a read.
 `TakeElem(a, i)` (a by-value `for` loop, D-080) needs the holder `a` live
-and changes no state; `IterEnd(a)` marks it consumed with no L006.  L001
+and changes no state; `IterEnd(a)` marks it consumed with no L006.
+A `Call` reads its `callee` operand (an indirect call, D-090); the first
+argument of a call to a `callable_once` function (a linear closure's call)
+that is no longer live is L009 instead of L002 (D-092).  `place_name`
+renders `(*self).x` / `*(*self).x` in a closure's call function as the
+capture `x` (`closure_capture`).  The nodes inside a closure value (its
+hidden captures) are shown as the closure (`Node.display` / `shown_ty` of
+the closure, `Node.in_closure`): L001 / L003 / L004 / L006 name `c`, never
+`c.t`, and their help says to call it (D-096).  L001
 for a holder with a `Local.note` reports that note instead of the
 still-holding list (which elements remain is only known at run time).
 
@@ -399,9 +465,18 @@ loans (D-069).
 References that may leave the function (decisions D-047): reference
 parameters hold a pseudo-loan EXTERNAL; storing through a reference that
 holds it puts the stored loans into always-live outside memory; a call
-may store argument loans through `&mut U` arguments whose `U` holds
-references; a loan on a temporary still held by the returned value or the
-outside memory at a `Return` is B003 there.  A two-phase receiver loan
+may store argument loans through any `&mut` reachable from an argument, at
+any depth (`call_stores`, refined by D-093): every loan the argument holds
+whose place could hold a reference to a stored loan's place receives it,
+outside memory too if a pointee type reachable in the argument could hold
+one -- except the argument's own pointee when it always points into the
+frame (`local_ref`: a reference local, not a parameter, whose every
+definition is `&mut x` of a place not behind a deref, a borrow through one
+deref of another such local, or a copy of one, and which is never mutably
+borrowed itself: a closure receiver, `let r = &mut add`, its reborrows,
+`map`'s `$map_fn`); a loan on
+a temporary still held by the returned value or the outside memory at a
+`Return` is B003 there.  An indirect call's `callee` is a read.  A two-phase receiver loan
 (decisions D-048) conflicts only with moves until the call that consumes its
 temporary, where it is checked like a fresh `&mut`.
 The instruction that creates a loan and the instruction that last uses it do
@@ -463,6 +538,16 @@ Places are named by `linearity.place_name`; `*tmp` of a temporary with a
   fields share a type at every level.  The kind queries (`is_linear`,
   `contains_ref`, `contains_mut_ref`) visit each nominal type once per
   query for the same reason.
+* Function values (D-090): `FnType` is an opaque `ptr`; a function constant
+  is the opaque constant `ptr @f` (`ir.values.FormattedConstant`, so it
+  stores into any pointer slot); one LLVM function type per `(params, ret)`
+  (`ModuleGen.charmi_fn_type`, also used by `declare_function`); an
+  indirect call loads the callee as a typed function pointer
+  (`FunctionGen.indirect_callee`; a constant callee is a direct call) and
+  passes arguments exactly like a direct Charmi call (`sret`, large
+  parameters by pointer).  Closure structs are ordinary identified structs
+  (`%"struct.{closure@f.charmi:3:9}.N"`), their call functions ordinary
+  internal functions (`@"charmi.main.{closure#1}"`).
 * Symbols: `main` and `is_export` functions have external linkage; all other
   Charmi functions are `internal` with the `symbol` given by lowering
   (`charmi.<qualified name>` in the entry module, `charmi.<module>:<module>.<qualified

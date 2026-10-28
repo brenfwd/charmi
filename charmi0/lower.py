@@ -73,6 +73,13 @@ with ``TakeElem`` from a scoped holder that only the normal exit ends
 in declaration order -- and every scope exit lowers a fresh copy of each
 pending deferred block, in reverse order, interleaved with the locals'
 ``StorageDead`` (``exit_scopes``).
+
+Phase 2e (decisions D-090..D-092): ``HFnRef`` is a function constant,
+``HCallIndirect`` a ``Call`` with a ``callee`` operand (evaluated first).
+Closures were converted by sema (a struct literal plus a call function), so
+they lower like any struct and call; the call function of a linear closure
+is ``Function.callable_once`` and a place receiver of it is moved by the
+``Call`` itself (L009 for a second call).
 """
 
 from __future__ import annotations
@@ -118,6 +125,9 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
         b.fn.is_unsafe = hf.is_unsafe
         b.fn.is_export = hf.is_export
+        info = T.closure_info(hf.closure_of)
+        if info is not None and info.self_kind == "value":
+            b.fn.callable_once = True  # a linear closure's call (D-092)
         if hf.body is not None:
             b.fn.end_span = hf.body.end_span
         ctx.functions[hf] = b.fn
@@ -152,6 +162,8 @@ def _is_pure(e: hir.HExpr) -> bool:
     if isinstance(e, hir.HStrLit) or isinstance(e, hir.HVoidLit):
         return True
     if isinstance(e, hir.HFloatLit) or isinstance(e, hir.HNullLit):
+        return True
+    if isinstance(e, hir.HFnRef):
         return True
     if isinstance(e, hir.HLocalRef):
         return True
@@ -461,7 +473,10 @@ class FunctionLowerer:
     # -- scopes ------------------------------------------------------------------
 
     def declare_local(self, hl: hir.HLocal) -> int:
-        loc = self.b.new_local(hl.ty, "user", name=hl.name, span=hl.span, mutable=hl.mutable)
+        name: str | None = hl.name
+        if hir.is_internal_local(hl):
+            name = None  # sema's desugaring locals are reported as temporaries
+        loc = self.b.new_local(hl.ty, "user", name=name, span=hl.span, mutable=hl.mutable)
         self.local_map[hl] = loc.id
         return loc.id
 
@@ -470,6 +485,21 @@ class FunctionLowerer:
         self.emit(cir.StorageLive(lid, live_span))
         self.emit(cir.Assign(cir.Place(lid), rv, span))
         self.scopes[-1].append(ScopeEntry(lid, None))
+
+    def name_internal_local(self, hl: hir.HLocal, rv: cir.Rvalue) -> None:
+        """A desugaring local (``$map_value``) that a user local (or a
+        field of one) was moved into keeps that name and declaration span
+        for diagnostics, like a held call argument (D-049); otherwise it is
+        a temporary."""
+        if not isinstance(rv, cir.Use) or not isinstance(rv.operand, cir.Move):
+            return
+        src = rv.operand.place
+        name = self.place_display(src)
+        if name is None:
+            return
+        loc = self.fn.locals[self.local_id(hl)]
+        loc.name = name
+        loc.span = self.fn.locals[src.local].span
 
     def local_id(self, hl: hir.HLocal) -> int:
         if hl not in self.local_map:
@@ -625,7 +655,13 @@ class FunctionLowerer:
         if isinstance(e, hir.HReturn):
             return self.lower_return(e)
         if isinstance(e, hir.HFnRef):
-            raise LowerError("function values are not supported in checkpoint 1")
+            # A function's address is a constant (D-090).
+            target = self.callee(e.func)
+            if not isinstance(target, cir.Function):
+                raise LowerError("an extern function used as a value")
+            return cir.Const(target, e.ty)
+        if isinstance(e, hir.HCallIndirect):
+            return self.lower_call_indirect(e)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
 
     def read_place(self, p: cir.Place) -> cir.Operand:
@@ -895,15 +931,56 @@ class FunctionLowerer:
             for t in func.params:
                 param_tys.append(t)
         pending = Pending()
-        # Left to right (D-043); a receiver borrow is created first, as a
-        # two-phase borrow that the call activates (D-048).
-        receiver = self.is_receiver_borrow(func, e.args)
-        ops = self.lower_args(e.args, param_tys, [], True, pending, receiver)
+        if (isinstance(callee, cir.Function) and callee.callable_once and len(e.args) > 0
+                and hir.is_place(e.args[0])):
+            # A linear closure called by name: its place is moved by the
+            # Call itself (after the other arguments), so calling it again
+            # is reported at the call as L009 (D-092).
+            recv_place = self.lower_place(e.args[0])
+            rest = self.lower_args(e.args[1:], param_tys[1:], [], True, pending)
+            ops = [self.use_place(recv_place)] + rest
+        else:
+            # Left to right (D-043); a receiver borrow is created first, as a
+            # two-phase borrow that the call activates (D-048).
+            receiver = self.is_receiver_borrow(func, e.args)
+            ops = self.lower_args(e.args, param_tys, [], True, pending, receiver)
         ret = func.ret
         dest: cir.Place | None = None
         if not _no_value(ret):
             dest = cir.Place(self.new_temp(ret, e.span))
         self.emit(cir.Call(dest, callee, ops, e.span))
+        self.finish_pending(pending, e.span)
+        if isinstance(ret, T.NeverType):
+            self.b.terminate(cir.Unreachable(e.span))
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
+        if dest is None:
+            return cir.Const(None, T.VOID)
+        return self.use_place(dest)
+
+    def lower_call_indirect(self, e: hir.HCallIndirect) -> cir.Operand:
+        """A call through a `fn` value (D-090): the callee is evaluated
+        first (copied into a temporary, so the arguments cannot change it),
+        then the arguments left to right."""
+        ft = e.callee.ty
+        if not isinstance(ft, T.FnType):
+            raise LowerError(f"indirect call through a value of type {ft}")
+        param_tys: list[T.Type] = [ft]
+        for p in ft.params:
+            param_tys.append(p)
+        pending = Pending()
+        exprs: list[hir.HExpr] = [e.callee]
+        for a in e.args:
+            exprs.append(a)
+        ops = self.lower_args(exprs, param_tys, [], True, pending)
+        callee_op = ops[0]
+        if isinstance(self.fn.operand_type(callee_op), T.NeverType):
+            return self.dead_operand(e.ty)
+        ret = ft.ret
+        dest: cir.Place | None = None
+        if not _no_value(ret):
+            dest = cir.Place(self.new_temp(ret, e.span))
+        self.emit(cir.Call(dest, None, ops[1:], e.span, callee_op))
         self.finish_pending(pending, e.span)
         if isinstance(ret, T.NeverType):
             self.b.terminate(cir.Unreachable(e.span))
@@ -950,6 +1027,8 @@ class FunctionLowerer:
             pending = Pending()
             rv = self.lower_rvalue(s.init, pending)
             self.bind_local(pat.local, rv, s.init.span, pat.span)
+            if hir.is_internal_local(pat.local):
+                self.name_internal_local(pat.local, rv)
             self.finish_pending(pending, s.init.span)
             return
         if isinstance(pat, hir.HPatWild):

@@ -201,6 +201,25 @@ class HirValidator:
             for i, a in enumerate(h.args):
                 if i < len(ptys) and a.ty != ptys[i] and not isinstance(a.ty, T.NeverType):
                     self.bad(f"call arg {i} type {a.ty} != param {ptys[i]}")
+        elif isinstance(h, hir.HFnRef):
+            # Phase 2e (D-090): the type is the function's signature.
+            if not isinstance(h.func, hir.HFunction) or not isinstance(h.ty, T.FnType):
+                self.bad(f"HFnRef of {h.func!r} typed {h.ty}")
+            elif tuple(p.ty for p in h.func.params) != h.ty.params or h.func.ret != h.ty.ret:
+                self.bad(f"HFnRef type {h.ty} vs function {h.func.name}")
+        elif isinstance(h, hir.HCallIndirect):
+            self.expr(h.callee)
+            for a in h.args:
+                self.expr(a)
+            ft = h.callee.ty
+            if not isinstance(ft, T.FnType):
+                self.bad(f"indirect call through {ft}")
+            else:
+                if len(h.args) != len(ft.params) or h.ty != ft.ret:
+                    self.bad(f"indirect call arity/result {len(h.args)} {h.ty} vs {ft}")
+                for i, a in enumerate(h.args):
+                    if i < len(ft.params) and a.ty != ft.params[i] and not isinstance(a.ty, T.NeverType):
+                        self.bad(f"indirect call arg {i} type {a.ty} != param {ft.params[i]}")
         elif isinstance(h, hir.HBinary):
             if h.op not in hir.BINOPS:
                 self.bad(f"unknown binop {h.op}")
@@ -435,6 +454,9 @@ def iter_exprs(h):
         elif isinstance(x, (hir.HBreak, hir.HReturn)):
             stack.append(x.value)
         elif isinstance(x, hir.HCall):
+            stack.extend(x.args)
+        elif isinstance(x, hir.HCallIndirect):
+            stack.append(x.callee)
             stack.extend(x.args)
         elif isinstance(x, hir.HBinary):
             stack.extend([x.lhs, x.rhs])
@@ -688,7 +710,7 @@ class TypeEvalTests(SemaTestCase):
             fn a(x: f64, y: []u8, z: [4]u8, w: (i32, i32), v: ?*u8) void {}
             fn b(x: []mut u8) void {}        // <- T015
             fn d(x: ?i32) void {}
-            fn g(x: fn(i32) i32) void {}     // <- T015
+            fn g(x: extern "c" fn(i32) i32) void {}     // <- T015
             fn h(x: struct { a: i32 }) void {}   // <- T015
             """)
 
@@ -1233,7 +1255,7 @@ class CallTests(SemaTestCase):
                 unsafe { printf("%d") }        // <- T001
                 x(1)                           // <- T003
                 nothere(1)                     // <- N001
-                add                            // <- T015
+                let e = printf                 // <- T015
             }
             """)
 
@@ -1695,7 +1717,7 @@ class UnsupportedTests(SemaTestCase):
             fn f(x: i32) void {
                 let a = match x { _ => 1 }
                 inline for i in 0..3 { }                 // <- T015
-                let c = fn || () void { }                // <- T015
+                let c = fn || () void { }
                 defer { }
                 let d = comptime { 1 }                   // <- T015
                 let k = @This()                          // <- T015

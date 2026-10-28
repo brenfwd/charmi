@@ -31,6 +31,15 @@ Model (MIR-like):
 * **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
   ``Discard``, ``Destructure``, and from phase 2c ``IterEnd``.
 * **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
+* Phase 2e (decisions D-090..D-092): a function's address is a ``Const``
+  whose value is the ``Function`` (type ``FnType``); a call through a
+  function value is a ``Call`` with ``func`` None and a ``callee`` operand.
+  Closures need nothing new: a closure is a struct value (``MakeStruct`` of
+  its captures, borrows included, so it holds their loans) and its call is
+  an ordinary ``Function`` taking it as the first argument; the call of a
+  linear closure is marked ``Function.callable_once``, and lowering passes
+  its receiver as a ``Move`` of the closure's place directly in the
+  ``Call``, so a second call is reported there as L009.
 
 Scope/linearity protocol (what lowering guarantees, what checkers rely on):
 
@@ -198,7 +207,9 @@ class Move:
 class Const:
     """value: int (integers, bool as 0/1), float (f32/f64; an f32 value is
     already rounded), bytes (string literal of type ``&[N]u8``: a pointer to
-    static NUL-terminated bytes), None (void, never, ``null`` of a ``?*T``)."""
+    static NUL-terminated bytes), None (void, never, ``null`` of a ``?*T``),
+    a ``Function`` (``ty`` a ``FnType``: the function's address, phase 2e,
+    decisions D-090)."""
 
     value: object
     ty: Type
@@ -393,12 +404,19 @@ class Assign:
 class Call:
     """Call a Charmi function (``Function``) or an extern (``ExternFn``).
     ``dest`` is None for void/never results.  If the callee returns never,
-    the block's terminator is ``Unreachable``."""
+    the block's terminator is ``Unreachable``.
+
+    An *indirect* call (phase 2e, decisions D-090) has ``func`` None and
+    ``callee``, an operand of a ``FnType`` (a function value), set; its
+    parameter and result types are the ``FnType``'s (``call_param_types``,
+    ``call_ret``).  The callee is read (copied) at the call, after the
+    arguments were evaluated."""
 
     dest: Place | None
-    func: "Function | ExternFn"
+    func: "Function | ExternFn | None"
     args: list[Operand]
     span: Span | None = None
+    callee: Operand | None = None
 
 
 @dataclass(eq=False)
@@ -522,6 +540,11 @@ class Function:
     end_span: Span | None = None  # closing `}` of the body
     is_unsafe: bool = False
     is_export: bool = False  # external linkage (main, @export)
+    # The call function of a linear closure (phase 2e, decisions D-092): its
+    # first parameter is the closure by value, so each call consumes the
+    # closure; the linearity checker reports a call of a consumed closure
+    # as L009 ("linear closure called twice") instead of L002.
+    callable_once: bool = False
 
     @property
     def entry(self) -> BasicBlock:
@@ -563,6 +586,42 @@ class Function:
             for s in b.successors:
                 preds[s.id].append(b)
         return preds
+
+
+def call_ret(fn: Function, call: Call) -> Type:
+    """The result type of ``call`` (an instruction of ``fn``): the callee's
+    return type, or for an indirect call the ``FnType``'s."""
+    if call.func is not None:
+        return call.func.ret
+    if call.callee is None:
+        raise TypeError("call without a callee")
+    ft = fn.operand_type(call.callee)
+    if not isinstance(ft, T.FnType):
+        raise TypeError(f"indirect call through a value of type {ft}")
+    return ft.ret
+
+
+def call_param_types(fn: Function, call: Call) -> list[Type]:
+    """The parameter types of the callee of ``call`` (fixed parameters only
+    for a variadic extern)."""
+    out: list[Type] = []
+    f = call.func
+    if isinstance(f, Function):
+        for lid in f.params:
+            out.append(f.locals[lid].ty)
+        return out
+    if isinstance(f, ExternFn):
+        for t in f.params:
+            out.append(t)
+        return out
+    if call.callee is None:
+        raise TypeError("call without a callee")
+    ft = fn.operand_type(call.callee)
+    if not isinstance(ft, T.FnType):
+        raise TypeError(f"indirect call through a value of type {ft}")
+    for t in ft.params:
+        out.append(t)
+    return out
 
 
 def projected_type(ty: Type, p: Projection) -> Type:
@@ -663,6 +722,8 @@ def fmt_operand(fn: Function, op: Operand) -> str:
     if isinstance(op, Move):
         return f"move {fmt_place(fn, op.place)}"
     v = op.value
+    if isinstance(v, Function):
+        return f"const @{v.symbol}: {op.ty}"
     if isinstance(v, bytes):
         return f"const {v!r}: {op.ty}"
     if v is None:
@@ -719,10 +780,17 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
         ty = fn.place_type(inst.dest)
         return f"{fmt_place(fn, inst.dest)} = {fmt_rvalue(fn, inst.value)}    : {ty}"
     if isinstance(inst, Call):
-        callee = inst.func.symbol if isinstance(inst.func, Function) else inst.func.name
+        if isinstance(inst.func, Function):
+            callee = "@" + inst.func.symbol
+        elif isinstance(inst.func, ExternFn):
+            callee = "@" + inst.func.name
+        elif inst.callee is not None:
+            callee = "indirect " + fmt_operand(fn, inst.callee)
+        else:
+            callee = "<no callee>"
         args = ", ".join(fmt_operand(fn, a) for a in inst.args)
         lhs = f"{fmt_place(fn, inst.dest)} = " if inst.dest is not None else ""
-        return f"{lhs}call @{callee}({args})"
+        return f"{lhs}call {callee}({args})"
     if isinstance(inst, StorageLive):
         return f"storage_live {fn.locals[inst.local].display()}"
     if isinstance(inst, StorageDead):

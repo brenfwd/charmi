@@ -18,6 +18,12 @@ Enums (phase 2b, decisions D-067): ``EnumType`` (user enums and the built-in
 
 Layout (``layout_of`` / ``size_of`` / ``align_of``) is cached on structs and
 enums once computed; it is only asked for once the types are complete.
+
+Function values and closures (phase 2e, decisions D-090, D-091): ``FnType``
+is a free, pointer-sized function pointer.  A closure literal's type is an
+ordinary ``StructType`` (one field per capture) whose ``closure`` is a
+``ClosureInfo``; its kind follows from the fields like any struct: linear
+iff a by-move capture is linear, affine iff a capture holds a ``&mut``.
 """
 
 from __future__ import annotations
@@ -225,6 +231,11 @@ class SliceType(Type):
 
 @dataclass(frozen=True, eq=True)
 class FnType(Type):
+    """``fn(A, B) R`` (spec 3, decisions D-090): a pointer to a Charmi
+    function, free and copyable, compared structurally.  Values are made
+    from free and associated functions (``HFnRef``) and from closures
+    without captures (spec 3.3); ``variadic`` is not accepted by sema yet."""
+
     params: tuple[Type, ...]
     ret: Type
     variadic: bool = False
@@ -256,6 +267,34 @@ class StructField:
 
 
 @dataclass(eq=False)
+class ClosureInfo:
+    """What makes a struct the type of a closure literal (spec 3.3,
+    decisions D-091): the signature of its call and how the call takes the
+    closure.  ``self_kind``:
+
+    * ``"none"``: no captures; the call function has no receiver parameter,
+      so it is itself a ``fn(params) ret`` (the closure coerces to that
+      ``FnType``);
+    * ``"ref"``: ``self: &Self`` (captures hold no ``&mut``);
+    * ``"mut"``: ``self: &mut Self`` (a capture holds a ``&mut``);
+    * ``"value"``: ``self: Self``: the closure is linear (it captures a
+      linear value by move), so calling it consumes it (callable once).
+
+    ``call`` is the ``hir.HFunction`` of the call (receiver first unless
+    ``"none"``); ``modes[i]`` is the capture mode of field ``i`` ("move",
+    "ref", "mut", as in ``ast.Capture``).  ``has_error``: a capture or a
+    signature type failed to check (and was reported); sema adds no
+    cascading errors for uses of such a closure."""
+
+    params: tuple[Type, ...]
+    ret: Type
+    self_kind: str
+    modes: list[str] = field(default_factory=list)
+    call: object = None
+    has_error: bool = False
+
+
+@dataclass(eq=False)
 class StructType(Type):
     """A nominal struct type.  Created by sema for each ``struct`` expression.
 
@@ -267,6 +306,8 @@ class StructType(Type):
     ``pub_destructure``: code in other modules may destructure it too;
     ``exported``: other modules can name it (it is bound by a ``pub`` const
     of its module whose enclosing types are exported too; D-089).
+    ``closure`` is set for the anonymous struct type of a closure literal
+    (one field per capture, in capture order; spec 3.3, decisions D-091).
     """
 
     name: str
@@ -278,6 +319,7 @@ class StructType(Type):
     repr_c: bool = False
     pub_destructure: bool = False
     exported: bool = False
+    closure: "ClosureInfo | None" = None
     uid: int = field(default_factory=_next_uid)
     # Cached by ``struct_layout_info`` once the fields are complete.
     layout_info: "StructLayoutInfo | None" = None
@@ -295,6 +337,13 @@ class StructType(Type):
         return f"<struct {self.name}#{self.uid}>"
 
     __hash__ = object.__hash__
+
+
+def closure_info(t: "Type | None") -> "ClosureInfo | None":
+    """The ``ClosureInfo`` of a closure literal's struct type, else None."""
+    if isinstance(t, StructType):
+        return t.closure
+    return None
 
 
 @dataclass(eq=False)

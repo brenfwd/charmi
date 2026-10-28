@@ -1,7 +1,9 @@
 """Linearity checker on CIR (spec 4.1-4.3; docs/internals.md "CIR checkers").
 
-API: ``check_program(prog, diags)``.  Errors: L001-L006 (plus a defensive
-L011 for moves out through a reference, which sema normally reports first).
+API: ``check_program(prog, diags)``.  Errors: L001-L006 and L009 (a
+linear closure called after it was consumed: the first argument of a call
+to a ``Function.callable_once``, decisions D-092), plus a defensive L011
+for moves out through a reference, which sema normally reports first.
 Rules beyond the spec: decisions D-006, D-018, D-033, D-034, D-035.
 
 Model
@@ -157,7 +159,7 @@ def check_terminators(fn: cir.Function, order: list[cir.BasicBlock]) -> None:
             ok = False
             if len(b.insts) > 0:
                 last = b.insts[len(b.insts) - 1]
-                if isinstance(last, cir.Call) and isinstance(last.func.ret, T.NeverType):
+                if isinstance(last, cir.Call) and isinstance(cir.call_ret(fn, last), T.NeverType):
                     ok = True
             if not ok:
                 raise ValueError(f"CIR contract violation: bb{b.id} of {fn.name} ends in `unreachable` "
@@ -213,6 +215,14 @@ def place_name(fn: cir.Function, place: cir.Place) -> str:
         s = loc.referent
         simple = not s.startswith("*")
         start = 1
+    cap = closure_capture(fn, place)
+    if cap is not None:
+        # `(*self).x` (a move capture) / `*(*self).x` (a borrow capture) in a
+        # closure's call is the capture `x` as the body names it (D-091).
+        s = cap[0]
+        start = 2
+        if cap[1] and len(place.proj) > 2 and isinstance(place.proj[2], cir.ProjDeref):
+            start = 3
     k = start
     while k < len(place.proj):
         p = place.proj[k]
@@ -231,6 +241,27 @@ def place_name(fn: cir.Function, place: cir.Place) -> str:
             else:
                 s = s + "." + str(p.index)
     return s
+
+
+def closure_capture(fn: cir.Function, place: cir.Place) -> tuple[str, bool] | None:
+    """(capture name, captured by borrow) if ``place`` starts with
+    ``(*self).<capture>`` where ``self`` is the receiver parameter of a
+    closure's call function."""
+    if len(fn.params) == 0 or place.local != fn.params[0] or len(place.proj) < 2:
+        return None
+    ty = fn.locals[place.local].ty
+    if not isinstance(ty, T.RefType) or T.closure_info(ty.pointee) is None:
+        return None
+    p0 = place.proj[0]
+    p1 = place.proj[1]
+    if not isinstance(p0, cir.ProjDeref) or not isinstance(p1, cir.ProjField):
+        return None
+    st = ty.pointee
+    assert isinstance(st, T.StructType) and st.closure is not None
+    if p1.index < 0 or p1.index >= len(st.fields):
+        return None
+    borrow = p1.index < len(st.closure.modes) and st.closure.modes[p1.index] != "move"
+    return st.fields[p1.index].name, borrow
 
 
 def is_prefix(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
@@ -262,13 +293,21 @@ def fallback_span(fn: cir.Function, block: cir.BasicBlock | None) -> Span | None
 
 
 class Node:
-    """One node of a tracked local's type tree."""
+    """One node of a tracked local's type tree.  The captures of a closure
+    are hidden fields (D-091): a node inside a closure value is shown as the
+    closure (``display`` / ``shown_ty`` of the closure node, ``in_closure``),
+    so diagnostics talk about calling ``c``, not about ``c.t``."""
 
-    def __init__(self, path: tuple[int, ...], ty: T.Type, obligation: bool, display: str):
+    def __init__(self, path: tuple[int, ...], ty: T.Type, obligation: bool, display: str,
+                 shown_ty: T.Type | None = None):
         self.path = path
         self.ty = ty
         self.obligation = obligation
         self.display = display  # source-like name: "t", "t.stream", "p.0"
+        self.in_closure = shown_ty is not None or T.closure_info(ty) is not None
+        if shown_ty is None:
+            shown_ty = ty
+        self.shown_ty = shown_ty  # the type diagnostics name (the closure's for its captures)
 
 
 class Tracked:
@@ -319,32 +358,48 @@ class Tracked:
         return out
 
 
-def build_nodes(ty: T.Type, path: tuple[int, ...], display: str, out: list[Node], depth: int) -> None:
+def build_nodes(ty: T.Type, path: tuple[int, ...], display: str, out: list[Node], depth: int,
+                shown_ty: T.Type | None = None) -> None:
+    """Preorder type tree of ``ty``.  ``shown_ty`` is set below a closure
+    value: its captures are shown as the closure (``display`` stays the
+    closure's name)."""
     if isinstance(ty, T.StructType) and depth < MAX_NODE_DEPTH:
-        out.append(Node(path, ty, ty.declared_linear, display))
+        out.append(Node(path, ty, ty.declared_linear, display, shown_ty))
+        inner = shown_ty
+        if inner is None and ty.closure is not None:
+            inner = ty
         i = 0
         for f in ty.fields:
-            build_nodes(f.ty, path + (i,), display + "." + f.name, out, depth + 1)
+            sub = display + "." + f.name
+            if inner is not None:
+                sub = display
+            build_nodes(f.ty, path + (i,), sub, out, depth + 1, inner)
             i += 1
         return
     if isinstance(ty, T.TupleType) and depth < MAX_NODE_DEPTH:
-        out.append(Node(path, ty, False, display))
+        out.append(Node(path, ty, False, display, shown_ty))
         i = 0
         for e in ty.elems:
-            build_nodes(e, path + (i,), display + "." + str(i), out, depth + 1)
+            sub = display + "." + str(i)
+            if shown_ty is not None:
+                sub = display
+            build_nodes(e, path + (i,), sub, out, depth + 1, shown_ty)
             i += 1
         return
     if (isinstance(ty, T.ArrayType) and depth < MAX_NODE_DEPTH and ty.length <= T.MAX_TRACKED_ARRAY_LEN
             and not T.is_copyable(ty.elem)):
         # One node per element (decisions D-057); like a tuple, the array
         # itself is no obligation, its linear elements are.
-        out.append(Node(path, ty, False, display))
+        out.append(Node(path, ty, False, display, shown_ty))
         i = 0
         while i < ty.length:
-            build_nodes(ty.elem, path + (i,), display + "[" + str(i) + "]", out, depth + 1)
+            sub = display + "[" + str(i) + "]"
+            if shown_ty is not None:
+                sub = display
+            build_nodes(ty.elem, path + (i,), sub, out, depth + 1, shown_ty)
             i += 1
         return
-    out.append(Node(path, ty, T.is_linear(ty), display))
+    out.append(Node(path, ty, T.is_linear(ty), display, shown_ty))
 
 
 # ---------------------------------------------------------------------------
@@ -480,10 +535,16 @@ class _FnChecker:
     def describe(self, tr: Tracked, k: int) -> str:
         """``linear value `t.a``` / ``value `r``` / ``linear temporary of type `T```."""
         n = tr.nodes[k]
-        linear = T.is_linear(n.ty)
+        linear = T.is_linear(n.shown_ty)
         if tr.named:
             return ("linear value" if linear else "value") + " `" + n.display + "`"
-        return ("linear temporary" if linear else "temporary") + " of type `" + str(n.ty) + "`"
+        return ("linear temporary" if linear else "temporary") + " of type `" + str(n.shown_ty) + "`"
+
+    def any_closure(self, tr: Tracked, nodes: list[int]) -> bool:
+        for k in nodes:
+            if tr.nodes[k].in_closure:
+                return True
+        return False
 
     def name_of(self, tr: Tracked, k: int) -> str:
         if tr.named:
@@ -519,9 +580,12 @@ class _FnChecker:
     # -- operand / place uses -------------------------------------------------
 
     def check_available(self, st: FnState, ti: int, path: tuple[int, ...], span: Span | None,
-                        verb: str) -> bool:
+                        verb: str, closure_call: bool = False) -> bool:
         """Every node overlapping ``path`` must be LIVE; else L002.  Returns
-        True if the place is usable (or the local is in conflict)."""
+        True if the place is usable (or the local is in conflict).  With
+        ``closure_call`` the place is a linear closure being called (the
+        receiver of a ``callable_once`` call): calling it after it was
+        consumed is L009, "linear closure called twice" (decisions D-092)."""
         if st.conflict[ti]:
             return True
         tr = self.tracked[ti]
@@ -551,12 +615,21 @@ class _FnChecker:
         extra = None
         if row[bad] == MOVED:
             extra = self.consumed_label(tr, st, bad)
+            if closure_call and len(bad_node.path) <= len(eff):
+                self.error("L009", tr, span,
+                           "linear closure " + self.name_of(tr, k_eff) + " is called after it was consumed",
+                           label="called again here", extra=extra,
+                           help="a closure that captures a linear value by move is linear: its call consumes "
+                                "it, so it can be called only once (spec 3.3; decisions D-092)")
+                return False
         self.error("L002", tr, span, msg, label=label, extra=extra)
         return False
 
-    def use_operand(self, st: FnState, op: cir.Operand, span: Span | None) -> bool:
+    def use_operand(self, st: FnState, op: cir.Operand, span: Span | None,
+                    closure_call: bool = False) -> bool:
         """Process a by-value use.  Returns True if a tracked, available value
-        was used directly (not through a reference)."""
+        was used directly (not through a reference).  ``closure_call``: see
+        ``check_available``."""
         if isinstance(op, cir.Const):
             return False
         place = op.place
@@ -578,7 +651,7 @@ class _FnChecker:
             return False
         if ti < 0:
             return False
-        ok = self.check_available(st, ti, path, span, "used")
+        ok = self.check_available(st, ti, path, span, "used", closure_call)
         if isinstance(op, cir.Move) and not copyable and not st.conflict[ti]:
             tr = self.tracked[ti]
             eff = tr.effective_path(path)
@@ -747,8 +820,13 @@ class _FnChecker:
             self.use_rvalue(st, inst.value, span)
             self.assign_place(st, inst.dest, span)
         elif isinstance(inst, cir.Call):
+            once = isinstance(inst.func, cir.Function) and inst.func.callable_once
+            i = 0
             for a in inst.args:
-                self.use_operand(st, a, span)
+                self.use_operand(st, a, span, once and i == 0)
+                i += 1
+            if inst.callee is not None:
+                self.use_operand(st, inst.callee, span)  # a `fn` value: a copy (D-090)
             if inst.dest is not None:
                 self.assign_place(st, inst.dest, span)
         elif isinstance(inst, cir.StorageLive):
@@ -783,10 +861,11 @@ class _FnChecker:
             if usable and T.is_linear(ty) and not through_deref:
                 tr = self.tracked[ti]
                 k = tr.node_at(tr.effective_path(path))
+                help = "linear values must be consumed: pass, return, or destructure " + self.name_of(tr, k)
+                if tr.nodes[k].in_closure:
+                    help = "a linear closure must be consumed by calling it (decisions D-092)"
                 self.error("L006", tr, span, self.describe(tr, k) + " is discarded",
-                           label="value discarded here",
-                           help="linear values must be consumed: pass, return, or destructure "
-                                + self.name_of(tr, k))
+                           label="value discarded here", help=help)
         elif isinstance(inst, cir.Destructure):
             self.check_destructure_contract(inst)
             self.destructure(st, inst.place, span, inst.wild_spans)
@@ -887,22 +966,31 @@ class _FnChecker:
     def report_discarded_fields(self, tr: Tracked, live: list[int], span: Span | None) -> None:
         names: list[str] = []
         for k in live:
+            nm = "of type `" + str(tr.nodes[k].shown_ty) + "`"
             if tr.named:
-                names.append("`" + tr.nodes[k].display + "`")
-            else:
-                names.append("of type `" + str(tr.nodes[k].ty) + "`")
-        plural = "s" if len(live) > 1 else ""
+                nm = "`" + tr.nodes[k].display + "`"
+            if nm not in names:
+                names.append(nm)
+        plural = "s" if len(names) > 1 else ""
         self.error("L006", tr, span,
                    "linear field" + plural + " " + ", ".join(names) + " discarded by `_` in a destructuring pattern",
                    label="discarded here",
                    help="bind the linear field" + plural + " to a name and consume "
-                        + ("them" if len(live) > 1 else "it"))
+                        + ("them" if len(names) > 1 else "it"))
 
     def report_unconsumed(self, tr: Tracked, live: list[int], span: Span | None, where: str) -> None:
         notes: list[str] = []
         help: str | None = ("consume " + self.name_of(tr, 0)
                             + " (pass it by value, return it, or destructure it) before this point")
-        root_live = len(live) == 1 and live[0] == 0
+        if tr.nodes[0].in_closure:
+            help = ("call " + self.name_of(tr, 0) + " before this point: a linear closure is consumed by "
+                    "its call (decisions D-092)")
+        names: list[str] = []
+        for k in live:
+            nm = "`" + tr.nodes[k].display + "`"
+            if nm not in names:
+                names.append(nm)
+        root_live = len(names) == 1 and tr.nodes[live[0]].display == tr.nodes[0].display
         if tr.local.note is not None:
             # The hidden holder of a by-value `for` loop (D-080): which
             # elements are left is only known at run time.
@@ -910,13 +998,14 @@ class _FnChecker:
             notes.append(tr.local.note)
             help = None
         elif root_live:
+            # Also a closure whose (hidden) captures are left (D-091).
             msg = self.describe(tr, 0) + " is not consumed on this path"
         else:
             msg = self.describe(tr, 0) + " is not fully consumed on this path"
-            names: list[str] = []
-            for k in live:
-                names.append("`" + tr.nodes[k].display + "`")
             notes.append("still holding: " + ", ".join(names))
+            if self.any_closure(tr, live):
+                help = ("consume " + self.name_of(tr, 0) + " before this point; the linear closures in it are "
+                        "consumed by calling them (decisions D-092)")
         label = self.name_of(tr, 0) + " " + where
         self.error("L001", tr, span, msg, label=label, notes=notes, help=help)
 
@@ -1026,15 +1115,19 @@ class _FnChecker:
                 if not back[i] and v == LIVE:
                     entry_live = True
                 i += 1
-            if entry_live and back_dead:
+            if entry_live and back_dead and tr.nodes[k].in_closure:
+                msg = "loop consumes " + desc + ", which is defined outside the loop, on every iteration"
+            elif entry_live and back_dead:
                 msg = ("loop consumes " + desc + ", which is defined outside the loop, "
                        "without re-initializing it before the next iteration")
             else:
                 msg = desc + " is not in the same state at the start of every loop iteration"
+            help = "re-initialize " + name + " before the loop repeats, or consume it after the loop"
+            if tr.nodes[k].in_closure:
+                help = ("a linear closure can be called only once (decisions D-092): call " + name
+                        + " after the loop, or make it inside the loop body")
             self.error("L004", tr, block.loop_span, msg,
-                       label="next iteration starts here",
-                       help="re-initialize " + name + " before the loop repeats, or consume it after the loop",
-                       always=True)
+                       label="next iteration starts here", help=help, always=True)
             return
         span = block.merge_span
         if span is None:
@@ -1043,10 +1136,11 @@ class _FnChecker:
         for st in incoming:
             if st.status[tr.index][k] != LIVE and extra is None:
                 extra = self.consumed_label(tr, st, k)
+        help = "consume " + name + " on every path, or on none of them"
+        if tr.nodes[k].in_closure:
+            help = "call " + name + " on every path, or on none of them (decisions D-092)"
         self.error("L003", tr, span, desc + " is consumed on some paths but not on others",
-                   label="paths join here",
-                   help="consume " + name + " on every path, or on none of them",
-                   always=True, extra=extra)
+                   label="paths join here", help=help, always=True, extra=extra)
 
     # -- driver ---------------------------------------------------------------------
 

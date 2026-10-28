@@ -2,7 +2,8 @@
 
 API: ``check_program(prog, diags)``.  Errors: B001, B002, B003, L008
 (decisions D-012).  Rules beyond the spec: decisions D-007, D-034, D-036,
-D-047 (references leaving the function), D-048 (two-phase receivers).
+D-047 (references leaving the function), D-048 (two-phase receivers),
+D-093 (the call-store model at any depth; closures holding borrows).
 
 Model
 -----
@@ -18,9 +19,14 @@ Model
   - ``Copy``/``Move`` of a value whose type contains a reference propagates
     the loans of the source local; values without references hold nothing.
   - A call's result (if its type contains a reference) holds the union of the
-    loans of its reference-carrying arguments.  A call also counts as a store
-    through every ``&mut U`` argument whose ``U`` holds references, of every
-    argument loan a ``U`` value could depend on (``store(&mut p, &x)``).
+    loans of its reference-carrying arguments.  A call also counts as a store,
+    through every ``&mut`` reachable from an argument and at any depth, of
+    every argument loan a reference in it could depend on (``store(&mut p,
+    &x)``, ``set(&x)`` for a closure with a ``&mut p`` capture; D-093):
+    into each place the argument may reach whose type could hold such a
+    reference, and into SINK if a pointee type it may reach could (not its
+    own pointee when the argument always points into the frame: ``&mut x``
+    of a local, a reborrow or copy of such a reference, ``local_ref``).
   - Assigning a whole local replaces (kills) its set; assigning a field adds;
     storing through a reference adds the loans both to the reference and to
     every local that reference may point to (whose type can contain the
@@ -128,6 +134,30 @@ class Loan:
         self.origin = origin
 
 
+def frame_ref_source(v: cir.Rvalue) -> int:
+    """For ``collect_local_refs``: -1 if the value ``v`` is a borrow of a
+    place not behind a deref (it points into the frame), the local ``r`` if
+    it points wherever the reference ``r`` does (``&mut *r``, ``&(*r).f``,
+    a copy / move of ``r``), -2 if it may point anywhere."""
+    if isinstance(v, cir.Ref):
+        p = v.place
+        if not p.has_deref:
+            return -1
+        if not isinstance(p.proj[0], cir.ProjDeref):
+            return -2
+        k = 1
+        while k < len(p.proj):
+            if isinstance(p.proj[k], cir.ProjDeref):
+                return -2  # through a reference stored in the referent
+            k += 1
+        return p.local
+    if isinstance(v, cir.Use):
+        op = v.operand
+        if isinstance(op, (cir.Copy, cir.Move)) and len(op.place.proj) == 0:
+            return op.place.local
+    return -2
+
+
 def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int]) -> None:
     """Pointee types of every reference reachable in a value of type ``ty``."""
     if isinstance(ty, T.RefType):
@@ -228,6 +258,10 @@ class _FnChecker:
         self.diags = diags
         self.loans: list[Loan] = []
         self.loan_at: dict[tuple[int, int], int] = {}  # (block id, inst index) -> loan id
+        # Reference locals that always point into this frame, never outside
+        # it (``collect_local_refs``, decisions D-093): local -> a local it
+        # was derived from.
+        self.local_ref: dict[int, int] = {}
         # local id -> loans on places *through* that local (reborrows of its referent)
         self.deref_loans: dict[int, list[int]] = {}
         self.reported: set[tuple[str, int, Span | None]] = set()
@@ -243,7 +277,68 @@ class _FnChecker:
 
     # -- loans ----------------------------------------------------------------
 
+    def collect_local_refs(self, order: list[cir.BasicBlock]) -> None:
+        """Fill ``local_ref``: reference locals (temporaries or user locals,
+        not parameters) that always point into this frame (decisions D-093).
+        Every definition of such a local is ``&p`` / ``&mut p`` of a place
+        not behind a deref (a method or closure receiver borrow of a local,
+        an argument ``&mut x``, ``let r = &mut add``), a borrow ``&(*r).f`` /
+        ``&mut *r`` through exactly one deref of another such local (the
+        D-006 reborrow of ``r``), or a copy / move of one; and the local is
+        never mutably borrowed itself (a store through ``&mut r`` could make
+        it point anywhere).  It maps to one local it was derived from."""
+        deps: dict[int, list[int]] = {}
+        bad: set[int] = set()
+        for b in order:
+            for inst in b.insts:
+                if isinstance(inst, cir.Call):
+                    if inst.dest is not None and len(inst.dest.proj) == 0:
+                        bad.add(inst.dest.local)
+                    continue
+                if not isinstance(inst, cir.Assign):
+                    continue
+                v = inst.value
+                if isinstance(v, cir.Ref) and v.mut and not v.place.has_deref:
+                    bad.add(v.place.local)  # `&mut r`: r may be overwritten through it
+                dest = inst.dest
+                if len(dest.proj) > 0:
+                    if not isinstance(dest.proj[0], cir.ProjDeref):
+                        bad.add(dest.local)  # a part of it is assigned: not a plain reference
+                    continue  # a store through the reference does not change it
+                loc = dest.local
+                src = frame_ref_source(v)
+                if src == -2:
+                    bad.add(loc)
+                    continue
+                lst = deps.get(loc)
+                if lst is None:
+                    lst = []
+                    deps[loc] = lst
+                if src >= 0:
+                    lst.append(src)
+                elif isinstance(v, cir.Ref):
+                    lst.append(-1 - v.place.local)  # points straight into `v.place.local`
+        ok: set[int] = set()
+        for loc in deps:
+            if loc not in bad and self.fn.locals[loc].kind != "param":
+                ok.add(loc)
+        changed = True
+        while changed:
+            changed = False
+            for loc in sorted(ok):
+                for d in deps[loc]:
+                    if d >= 0 and d not in ok:
+                        ok.discard(loc)
+                        changed = True
+                        break
+        for loc in sorted(ok):
+            first = deps[loc][0]
+            if first < 0:
+                first = -1 - first
+            self.local_ref[loc] = first
+
     def collect_loans(self, order: list[cir.BasicBlock]) -> None:
+        self.collect_local_refs(order)
         self.loans.append(Loan(EXTERNAL, cir.Place(SINK), True, None))
         for b in order:
             i = 0
@@ -435,23 +530,76 @@ class _FnChecker:
 
     def call_stores(self, h: dict[int, set[int]], inst: cir.Call, arg_loans: set[int]) -> None:
         """The callee may store references derived from its arguments into
-        memory reachable through a ``&mut U`` argument whose ``U`` holds
-        references (``fn store(out: &mut &T, v: &T) { *out = v }``).  Model it
-        as a store through each such argument of every argument loan a ``U``
-        value could depend on (decisions D-047)."""
+        any memory it can write through a ``&mut`` reachable from an
+        argument, at any depth: ``*out`` for ``out: &mut &T``, but also
+        ``**out`` for ``out: &mut &mut &T``, ``*t.0`` for ``t: &mut (&mut &T,
+        u8)``, a closure's ``&mut p`` capture (``fn |&mut p| (v: &T) void { p
+        = v }``) and a `&mut` inside a by-value argument (decisions D-047,
+        refined by D-093).
+
+        For each such argument: every argument loan a reference reachable in
+        it could depend on is *stored*; each loan the argument holds (the
+        memory it reaches: its referent and, inherited, whatever references
+        inside reach) whose place could hold a reference to a stored loan's
+        place receives it, and outside memory (EXTERNAL) receives it if a
+        pointee type reachable in the argument could hold such a reference.
+        An argument that always points into this frame (``local_ref``: one
+        ``&mut x`` of a local, a reborrow ``&mut *r`` or a copy of such a
+        reference) does not count its own pointee type for outside memory --
+        only the pointees reachable through ``x``'s references do."""
         for a in inst.args:
             if isinstance(a, cir.Const):
                 continue
-            ty = self.fn.operand_type(a)
-            if not isinstance(ty, T.RefType) or not ty.mut or not T.contains_ref(ty.pointee):
+            aty = self.fn.operand_type(a)
+            if not T.contains_mut_ref(aty):
                 continue
-            stored: set[int] = set()
-            for lid in arg_loans:
-                if lid == EXTERNAL:
-                    stored.add(lid)
-                elif can_point_into(ty.pointee, self.fn.place_type(self.loans[lid].place)):
-                    stored.add(lid)
-            self.write_holds(h, a.place.deref(), stored)
+            reachable: list[T.Type] = []
+            ref_pointees(aty, reachable, set())
+            writable = False
+            for ht in reachable:
+                if T.contains_ref(ht):
+                    writable = True
+            if not writable:
+                continue  # no reachable memory can hold a reference
+            # The types of memory outside the function the argument may reach.
+            holders: list[T.Type] = []
+            if isinstance(aty, T.RefType) and len(a.place.proj) == 0 and a.place.local in self.local_ref:
+                ref_pointees(aty.pointee, holders, set())
+            else:
+                holders = reachable
+            stored: list[int] = []
+            for lid in sorted(arg_loans):
+                if lid == EXTERNAL or can_point_into(aty, self.fn.place_type(self.loans[lid].place)):
+                    stored.append(lid)
+            if len(stored) == 0:
+                continue
+            for tl in sorted(self.held(h, a.place.local)):
+                if tl == EXTERNAL:
+                    for sl in stored:
+                        if sl == EXTERNAL or self.any_can_point(holders, self.loans[sl].place):
+                            self.add_hold(h, SINK, sl)
+                    continue
+                target = self.loans[tl].place
+                tty = self.fn.place_type(target)
+                for sl in stored:
+                    if sl == tl:
+                        continue
+                    if sl == EXTERNAL:
+                        if T.contains_ref(tty):
+                            self.add_hold(h, target.local, sl)
+                    elif can_point_into(tty, self.fn.place_type(self.loans[sl].place)):
+                        self.add_hold(h, target.local, sl)
+            for sl in stored:
+                self.add_hold(h, a.place.local, sl)
+
+    def any_can_point(self, holders: list[T.Type], place: cir.Place) -> bool:
+        """True if memory of one of the ``holders`` types could contain a
+        reference to (a part of) ``place``."""
+        pty = self.fn.place_type(place)
+        for ht in holders:
+            if can_point_into(ht, pty):
+                return True
+        return False
 
     def join_holds(self, states: list[dict[int, set[int]]]) -> dict[int, set[int]]:
         """Union of the predecessors' states, as a fresh copy (the transfer
@@ -527,6 +675,8 @@ class _FnChecker:
         elif isinstance(inst, cir.Call):
             for a in inst.args:
                 self.operand_use(a, uses)
+            if inst.callee is not None:
+                self.operand_use(inst.callee, uses)  # a `fn` value (D-090)
             if inst.dest is not None:
                 self.dest_uses_defs(inst.dest, uses, defs)
         elif isinstance(inst, (cir.StorageLive, cir.StorageDead)):
@@ -879,6 +1029,8 @@ class _FnChecker:
             else:
                 for a in inst.args:
                     self.check_operand(a, loans_in, span, reserved_in)
+                if inst.callee is not None:
+                    self.check_operand(inst.callee, loans_in, span, reserved_in)
                 self.check_activation(h, inst, before)
             dest = inst.dest
             if dest is not None:
