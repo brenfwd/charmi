@@ -1,0 +1,210 @@
+// Linearity through enums and `match` (spec 3, 4.1, 4.3; decisions D-069,
+// D-070): a `linear enum` and enums linear through a payload (`?Ticket`,
+// `Ticket!u32`); a by-value match consumes its scrutinee -- each arm binds
+// (moves) the linear payload or destructures a unit / free-payload variant;
+// linear enums are taken apart inside their own associated fns, inspected
+// anywhere through a reference (`match &x`, `match r`, `match self` with
+// `self: &Self`) with reference bindings; `match &mut x` changes a payload in
+// place; `match *r` copies free payloads out; `let` takes a single-variant
+// linear enum apart; `p | q` binding a linear value; `?` moving linear
+// payloads; matching a temporary.
+// expect-output:
+// release: 9 0
+// holds: 1 0
+// inspect: 9 -1
+// peek: 7 0
+// consume: 7 0
+// bump: 11 -1
+// copy out: 5 -1
+// result: 42 3
+// either: 8 6
+// unwrap: 21
+// try linear: 30 -10
+// drain: 11 0
+// temp: 5
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+const Ticket = linear struct {
+    id: u32,
+
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+
+    pub fn peek(self: &Self) u32 { self.id }
+
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+const Lease = linear enum {
+    Held(u32),
+    Free,
+
+    pub fn take(id: u32) Lease { Lease.Held(id) }
+
+    pub fn release(self: Self) u32 {
+        match self {
+            .Held(id) => id,
+            .Free => 0,
+        }
+    }
+
+    pub fn holds(self: &Self) bool {
+        match self {
+            .Held(_) => true,
+            .Free => false,
+        }
+    }
+}
+
+// Linear because of the payload; the only variant, so `let` destructures it.
+const Boxed = enum {
+    Of(Ticket),
+
+    pub fn open(self: Self) u32 {
+        let Boxed.Of(t) = self
+        t.redeem()
+    }
+}
+
+const Slot = struct {
+    t: ?Lease,
+
+    pub fn drain(self: Self) u32 {
+        let Slot { t } = self
+        match t {
+            Some(l) => l.release(),
+            None => 0,
+        }
+    }
+}
+
+fn inspect(l: &Lease) i64 {
+    match l {
+        .Held(id) => *id as i64,
+        .Free => -1,
+    }
+}
+
+fn peek(o: &?Ticket) u32 {
+    match o {
+        Some(t) => t.peek(),
+        None => 0,
+    }
+}
+
+fn consume(o: ?Ticket) u32 {
+    match o {
+        Some(t) => t.redeem(),
+        None => 0,
+    }
+}
+
+fn bump(o: &mut ?u32) void {
+    match o {
+        Some(v) => {
+            *v = *v +% 1
+        },
+        None => {},
+    }
+}
+
+fn copy_out(r: &?u32) i64 {
+    match *r {
+        Some(v) => v as i64,
+        None => -1,
+    }
+}
+
+fn settle(r: Ticket!u32) u32 {
+    match r {
+        Ok(n) => n,
+        Err(t) => t.redeem(),
+    }
+}
+
+fn either(r: Ticket!Ticket) u32 {
+    match r {
+        Ok(t) | Err(t) => t.redeem(),
+    }
+}
+
+fn make(n: u32) u32!Ticket {
+    if n == 0 {
+        return Err(0)
+    }
+    Ok(Ticket.new(n *% 10))
+}
+
+fn add_ids(a: u32, b: u32) u32!u32 {
+    let ta = make(a)?
+    let tb = match make(b) {
+        Ok(t) => t,
+        Err(code) => return Err(code +% ta.redeem()),   // consume `ta` first (spec 4.7)
+    }
+    Ok(ta.redeem() +% tb.redeem())
+}
+
+fn try_linear(a: u32, b: u32) i64 {
+    match add_ids(a, b) {
+        Ok(n) => n as i64,
+        Err(code) => 0 -% (code as i64),
+    }
+}
+
+fn print2(label: []u8, a: i64, b: i64) void {
+    // SAFETY: callers pass string literals, which are NUL-terminated (decisions D-055)
+    unsafe {
+        let _ = printf("%s: %lld %lld\n".ptr, label.ptr, a, b)
+    }
+}
+
+fn print1(label: []u8, a: i64) void {
+    // SAFETY: as in print2
+    unsafe {
+        let _ = printf("%s: %lld\n".ptr, label.ptr, a)
+    }
+}
+
+pub fn main() i32 {
+    let l = Lease.take(9)
+    let f = Lease.Free
+    let h1: i64 = if l.holds() { 1 } else { 0 }
+    let h2: i64 = if f.holds() { 1 } else { 0 }
+    let i1 = inspect(&l)
+    let i2 = inspect(&f)
+    print2("release", l.release() as i64, f.release() as i64)
+    print2("holds", h1, h2)
+    print2("inspect", i1, i2)
+    let held: ?Ticket = Some(Ticket.new(7))
+    let none: ?Ticket = None
+    print2("peek", peek(&held) as i64, peek(&none) as i64)
+    print2("consume", consume(held) as i64, consume(none) as i64)
+    var counter: ?u32 = Some(10)
+    var nothing: ?u32 = None
+    bump(&mut counter)
+    bump(&mut nothing)
+    let after = match counter { Some(v) => v as i64, None => -1 }
+    let still = match nothing { Some(v) => v as i64, None => -1 }
+    print2("bump", after, still)
+    let five: ?u32 = Some(5)
+    print2("copy out", copy_out(&five), copy_out(&nothing))
+    print2("result", settle(Ok(42)) as i64, settle(Err(Ticket.new(3))) as i64)
+    print2("either", either(Ok(Ticket.new(8))) as i64, either(Err(Ticket.new(6))) as i64)
+    let b = Boxed.Of(Ticket.new(21))
+    print1("unwrap", b.open() as i64)
+    print2("try linear", try_linear(1, 2), try_linear(1, 0))
+    let s = Slot { t: Some(Lease.take(11)) }
+    let s0 = Slot { t: None }
+    print2("drain", s.drain() as i64, s0.drain() as i64)
+    let n = match make(5) {
+        Ok(t) => t.redeem() / 10,
+        Err(code) => code,
+    }
+    print1("temp", n as i64)
+    0
+}

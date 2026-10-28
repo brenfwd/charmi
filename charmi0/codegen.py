@@ -32,6 +32,13 @@ Lowering rules (checkpoint 1):
   field, Charmi functions take them as a pointer to the caller's operand
   (the callee copies it into its own slot) and return them through a
   leading ``sret`` pointer argument;
+* enums (decisions D-067) are the literal struct ``{ iTAG, [n x iUNIT] }``
+  of ``types.enum_layout`` (payloads are stored into the payload area at
+  its alignment), except niche enums (``?&T``, and ``?*T``): one pointer,
+  null = ``None``.  ``MakeEnum`` stores the tag and payload into the
+  destination, ``Discriminant`` loads the tag (a null test for a niche),
+  ``ProjVariant`` addresses the payload area; ``IndexRef`` is a GEP and
+  ``OverflowOp`` the ``llvm.*.with.overflow`` intrinsics;
 * all functions are ``nounwind``; never-returning ones are ``noreturn``;
   ``mustprogress`` is never emitted;
 * only ``Function.reachable_blocks`` are emitted.
@@ -171,8 +178,8 @@ INDIRECT_BYTES = 64
 
 
 def is_indirect(ty: T.Type) -> bool:
-    """True for an array, struct or tuple larger than ``INDIRECT_BYTES``."""
-    if not isinstance(ty, (T.ArrayType, T.StructType, T.TupleType)):
+    """True for an array, struct, tuple or enum larger than ``INDIRECT_BYTES``."""
+    if not isinstance(ty, (T.ArrayType, T.StructType, T.TupleType, T.EnumType)):
         return False
     return T.size_of(ty) > INDIRECT_BYTES
 
@@ -258,9 +265,12 @@ class ModuleGen:
         self.externs_by_name: dict[str, ir.Function] = {}
         self.strings: dict[bytes, ir.GlobalVariable] = {}
         self.ptr_type = ir.PointerType()
+        # A typed pointer to a pointer slot (see FunctionGen.typed_ptr).
+        self.ptr_slot_type = ir.PointerType(ir.PointerType(ir.IntType(8)))
         self.empty_type = ir.LiteralStructType([])
         self.memcpy_fn: ir.Function | None = None
         self.memmove_fn: ir.Function | None = None
+        self.intrinsics: dict[str, ir.Function] = {}
 
     # --- types ------------------------------------------------------------
 
@@ -289,7 +299,36 @@ class ModuleGen:
             return ir.ArrayType(self.mem_type(ty.elem), ty.length)
         if isinstance(ty, T.SliceType):
             return ir.LiteralStructType([self.ptr_type, ir.IntType(T.POINTER_BITS)])
+        if isinstance(ty, T.EnumType):
+            return self.enum_type(ty)
         raise CodegenInternalError(f"type has no runtime representation: {ty}")
+
+    def enum_type(self, et: T.EnumType) -> ir.Type:
+        """``{ iTAG }`` or ``{ iTAG, [n x iUNIT] }``; a niche enum is a ``ptr``."""
+        if et.niche:
+            return self.ptr_type
+        lay = T.enum_layout(et)
+        if lay is None:
+            raise CodegenInternalError(f"enum without a layout: {et}")
+        tag = ir.IntType(lay.tag.bits)
+        if lay.units == 0:
+            return ir.LiteralStructType([tag])
+        return ir.LiteralStructType([tag, ir.ArrayType(ir.IntType(lay.unit_bits), lay.units)])
+
+    def overflow_intrinsic(self, op: str, ty: T.IntType) -> ir.Function:
+        """``llvm.{s,u}{add,sub,mul}.with.overflow.iN``: ``{ iN, i1 }``."""
+        sign = "u"
+        if ty.signed:
+            sign = "s"
+        name = f"llvm.{sign}{op}.with.overflow.i{ty.bits}"
+        fn = self.intrinsics.get(name)
+        if fn is not None:
+            return fn
+        it = ir.IntType(ty.bits)
+        fnty = ir.FunctionType(ir.LiteralStructType([it, ir.IntType(1)]), [it, it])
+        fn = ir.Function(self.module, fnty, name=name)
+        self.intrinsics[name] = fn
+        return fn
 
     def struct_layout(self, st: T.StructType) -> StructLayout:
         layout = self.layouts.get(st.uid)
@@ -555,9 +594,100 @@ class FunctionGen:
                 indices = [ir.Constant(ir.IntType(64), 0), ir.Constant(ir.IntType(64), p.index)]
                 ptr = self.elem_gep(ptr, llty, indices)
                 ty = ty.elem
+            elif isinstance(p, cir.ProjVariant):
+                ptr = self.payload_address(ptr, ty)
+                ty = cir.projected_type(ty, p)
             else:
                 raise CodegenInternalError(f"unknown projection {p!r}")
         return ptr
+
+    def payload_address(self, ptr: ir.Value, ty: T.Type) -> ir.Value:
+        """Address of the payload area of the enum at ``ptr`` (a niche enum's
+        payload is the pointer itself; a zero-sized area is at ``ptr``)."""
+        if T.is_niche(ty):
+            return ptr
+        if not isinstance(ty, T.EnumType):
+            raise CodegenInternalError(f"variant projection on {ty}")
+        lay = T.enum_layout(ty)
+        if lay is None or lay.units == 0:
+            return ptr
+        indices = [ir.Constant(I32, 0), ir.Constant(I32, 1)]
+        return self.elem_gep(ptr, self.m.mem_type(ty), indices)
+
+    def tag_address(self, ptr: ir.Value, ty: T.EnumType) -> ir.Value:
+        indices = [ir.Constant(I32, 0), ir.Constant(I32, 0)]
+        return self.elem_gep(ptr, self.m.mem_type(ty), indices)
+
+    def discriminant(self, rv: cir.Discriminant) -> ir.Value:
+        ty = self.fn.place_type(rv.place)
+        tag = T.tag_type_of(ty)
+        tag_ll = ir.IntType(tag.bits)
+        addr = self.place_address(rv.place)
+        if T.is_niche(ty):
+            # null is `None` (variant 1), anything else `Some` (variant 0).
+            p = self.builder.load(addr, typ=self.m.ptr_type)
+            is_null = self.builder.icmp_unsigned("==", p, ir.Constant(self.m.ptr_type, None))
+            return self.builder.zext(is_null, tag_ll)
+        if not isinstance(ty, T.EnumType):
+            raise CodegenInternalError(f"discriminant of {ty}")
+        return self.builder.load(self.typed_ptr(self.tag_address(addr, ty), tag_ll), typ=tag_ll)
+
+    def make_enum(self, rv: cir.MakeEnum, dest: cir.Place) -> None:
+        """Store variant ``rv.variant`` with its payload into ``dest``: the
+        tag, then the payload into the payload area (for a niche enum the
+        payload pointer, or null)."""
+        ty = rv.ty
+        if T.is_niche(ty):
+            addr = self.place_address(dest)
+            if rv.payload is None:
+                self.builder.store(ir.Constant(self.m.ptr_type, None), self.typed_ptr(addr, self.m.ptr_type))
+            else:
+                self.store_operand(addr, rv.payload)
+            return
+        if not isinstance(ty, T.EnumType):
+            raise CodegenInternalError(f"make_enum of {ty}")
+        direct = True
+        for p in dest.proj:
+            if isinstance(p, cir.ProjDeref):
+                direct = False
+        if rv.payload is not None and not isinstance(rv.payload, cir.Const):
+            if rv.payload.place.local == dest.local:
+                direct = False
+            for p in rv.payload.place.proj:
+                if isinstance(p, cir.ProjDeref):
+                    direct = False
+        if direct:
+            base = self.place_address(dest)
+        else:
+            base = self.entry_alloca(ty, "enum")
+        tag = T.tag_type_of(ty)
+        tag_ll = ir.IntType(tag.bits)
+        self.builder.store(ir.Constant(tag_ll, rv.variant), self.typed_ptr(self.tag_address(base, ty), tag_ll))
+        if rv.payload is not None and T.size_of(self.fn.operand_type(rv.payload)) > 0:
+            self.store_operand(self.payload_address(base, ty), rv.payload)
+        if not direct:
+            self.copy_memory(self.place_address(dest), base, ty, False)
+
+    def index_ref(self, rv: cir.IndexRef) -> ir.Value:
+        """``&(*ptr)[index]`` (no bounds check: lowering tested it)."""
+        pty = self.fn.operand_type(rv.ptr)
+        idx = self.operand(rv.index)
+        if isinstance(pty, T.RefType) and isinstance(pty.pointee, T.ArrayType):
+            base = self.operand(rv.ptr)
+            zero = ir.Constant(ir.IntType(64), 0)
+            return self.elem_gep(base, self.m.mem_type(pty.pointee), [zero, idx])
+        if isinstance(pty, T.SliceType):
+            sv = self.operand(rv.ptr)
+            data = self.builder.extract_value(sv, 0)
+            return self.elem_gep(data, self.m.mem_type(pty.elem), [idx])
+        raise CodegenInternalError(f"index_ref on {pty}")
+
+    def overflow_op(self, rv: cir.OverflowOp) -> ir.Value:
+        ty = rv.ty
+        if not isinstance(ty, T.IntType) or rv.op not in ("add", "sub", "mul"):
+            raise CodegenInternalError(f"overflow op {rv.op} on {ty}")
+        fn = self.m.overflow_intrinsic(rv.op, ty)
+        return self.builder.call(fn, [self.operand(rv.lhs), self.operand(rv.rhs)])
 
     def typed_ptr(self, ptr: ir.Value, llty: ir.Type) -> ir.Value:
         """``ptr`` usable as a pointer to ``llty``.  llvmlite types allocas and
@@ -568,6 +698,13 @@ class FunctionGen:
             return ptr
         if ptr.type.pointee == llty:
             return ptr
+        if isinstance(llty, ir.PointerType):
+            # llvmlite cannot spell a typed pointer to the opaque `ptr`
+            # (`PointerType(ptr)` is `ptr` itself, and a bitcast to it is
+            # dropped as a no-op), so a slot holding a pointer -- e.g. the
+            # payload area of `E!&T` -- is addressed as `i8**`: LLVM reads
+            # it as `ptr`, and llvmlite's store check accepts a `ptr` value.
+            return self.builder.bitcast(ptr, self.m.ptr_slot_type)
         return self.builder.bitcast(ptr, ir.PointerType(llty))
 
     def elem_gep(self, ptr: ir.Value, llty: ir.Type, indices: list) -> ir.Value:
@@ -706,6 +843,12 @@ class FunctionGen:
             return self.make_slice(rv)
         if isinstance(rv, cir.RawAddr):
             return self.place_address(rv.place)
+        if isinstance(rv, cir.Discriminant):
+            return self.discriminant(rv)
+        if isinstance(rv, cir.IndexRef):
+            return self.index_ref(rv)
+        if isinstance(rv, cir.OverflowOp):
+            return self.overflow_op(rv)
         raise CodegenInternalError(f"unknown rvalue {rv!r}")
 
     def make_aggregate(self, rv: cir.MakeAggregate) -> ir.Value:
@@ -948,6 +1091,9 @@ class FunctionGen:
                 return
             if isinstance(rv, cir.BitCast):
                 self.bit_cast(rv, self.place_address(inst.dest))
+                return
+            if isinstance(rv, cir.MakeEnum):
+                self.make_enum(rv, inst.dest)
                 return
             dest_ty = self.fn.place_type(inst.dest)
             if is_indirect(dest_ty):

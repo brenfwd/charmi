@@ -939,7 +939,8 @@ class Parser:
                 if n.kind == "ident" or n.kind == "kw":
                     self.advance()
                     self.advance()
-                    e = ast.Field(span=self.span_from(e.span.start), base=e, name=n.text, name_span=n.span)
+                    e = ast.Field(span=self.span_from(e.span.start), base=e, name=n.text, name_span=n.span,
+                                  line_start=line_start)
                 elif n.kind == "int":
                     self.advance()
                     self.advance()

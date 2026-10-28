@@ -261,7 +261,15 @@ def _operands_of_rvalue(rv) -> list:
         return [rv.operand]
     if isinstance(rv, cir.MakeSlice):
         return [rv.ptr, rv.start, rv.len]
-    if isinstance(rv, (cir.Ref, cir.RawAddr)):
+    if isinstance(rv, cir.MakeEnum):
+        if rv.payload is None:
+            return []
+        return [rv.payload]
+    if isinstance(rv, cir.IndexRef):
+        return [rv.ptr, rv.index]
+    if isinstance(rv, cir.OverflowOp):
+        return [rv.lhs, rv.rhs]
+    if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant)):
         return []
     raise AssertionError(f"Verifier: unknown rvalue {rv!r}")
 
@@ -310,7 +318,8 @@ class Verifier:
             if s is None:
                 self.fail(f"use of dead linear temp {cir.fmt_place(self.fn, p)}")
             if isinstance(op, cir.Move):
-                if len(p.proj) == 0:
+                if len(p.proj) == 0 or isinstance(p.proj[0], cir.ProjVariant):
+                    # Moving an enum's payload out (whole) consumes the enum (D-070).
                     if s != "live":
                         self.fail(f"move of partially moved temp {cir.fmt_place(self.fn, p)}")
                     del st.temps[p.local]
@@ -327,7 +336,7 @@ class Verifier:
     def transfer(self, st: _State, inst) -> None:
         if isinstance(inst, cir.Assign):
             rv = inst.value
-            if isinstance(rv, cir.Ref) or isinstance(rv, cir.RawAddr):
+            if isinstance(rv, cir.Ref) or isinstance(rv, cir.RawAddr) or isinstance(rv, cir.Discriminant):
                 self.check_base(st, rv.place, "borrow")
             for op in _operands_of_rvalue(rv):
                 self.use_operand(st, op)

@@ -63,6 +63,14 @@ Transfer rules (operands are processed left to right, then the destination):
   temporary, since lowering emits StorageDead for user locals and params).
 * ``Unreachable`` (after a call to a never-returning function): no checks,
   the path never continues (decisions D-034).
+* Enums (decisions D-070) are leaf nodes: which variant a value holds is
+  not known statically.  A place ``e.<k>...`` (``ProjVariant``) is a part
+  of the enum node ``e``: reading or borrowing it needs ``e`` ``LIVE``;
+  moving a non-copyable payload out (lowering always moves it whole)
+  consumes ``e``.  ``Destructure(e, variant=k)`` consumes an enum whose
+  variant ``k`` has a copyable payload or none (anything else is a CIR
+  contract violation: a linear payload would vanish).  ``Discriminant(e)``
+  is a read.
 
 Joins: for each obligation node, if one incoming edge has it ``LIVE`` and
 another does not, that is L004 at a loop header (``loop_span``), L003
@@ -152,15 +160,37 @@ def check_terminators(fn: cir.Function, order: list[cir.BasicBlock]) -> None:
 
 
 def place_path(place: cir.Place) -> tuple[tuple[int, ...], bool]:
-    """Field/element-index path of ``place`` up to its first deref, and
-    whether it derefs (``ProjField`` and ``ProjIndex`` are path elements
-    alike: a type is either a struct/tuple or an array)."""
+    """Field/element-index path of ``place`` up to its first deref or enum
+    payload projection, and whether the place goes through a deref
+    (``ProjField`` and ``ProjIndex`` are path elements alike: a type is
+    either a struct/tuple or an array).  The payload ``e.<k>`` of an enum
+    is a part of the enum's (leaf) node (decisions D-070)."""
     path: list[int] = []
-    for p in place.proj:
+    i = 0
+    while i < len(place.proj):
+        p = place.proj[i]
         if isinstance(p, cir.ProjDeref):
             return tuple(path), True
+        if isinstance(p, cir.ProjVariant):
+            j = i + 1
+            while j < len(place.proj):
+                if isinstance(place.proj[j], cir.ProjDeref):
+                    return tuple(path), True
+                j += 1
+            return tuple(path), False
         path.append(p.index)
+        i += 1
     return tuple(path), False
+
+
+def in_payload(place: cir.Place) -> bool:
+    """True if ``place`` reaches into an enum payload before any deref."""
+    for p in place.proj:
+        if isinstance(p, cir.ProjDeref):
+            return False
+        if isinstance(p, cir.ProjVariant):
+            return True
+    return False
 
 
 def place_name(fn: cir.Function, place: cir.Place) -> str:
@@ -562,11 +592,11 @@ class _FnChecker:
                         + " levels deep are not tracked one by one (decisions D-057, D-064); move the "
                         "whole value instead")
 
-    def use_borrow(self, st: FnState, place: cir.Place, span: Span | None) -> None:
+    def use_borrow(self, st: FnState, place: cir.Place, span: Span | None, verb: str = "borrowed") -> None:
         path, _through_deref = place_path(place)
         ti = self.index_of.get(place.local, -1)
         if ti >= 0:
-            self.check_available(st, ti, path, span, "borrowed")
+            self.check_available(st, ti, path, span, verb)
 
     def use_rvalue(self, st: FnState, rv: cir.Rvalue, span: Span | None) -> None:
         if isinstance(rv, cir.Use):
@@ -593,10 +623,24 @@ class _FnChecker:
             self.use_borrow(st, rv.place, span)
         elif isinstance(rv, cir.BitCast):
             self.use_operand(st, rv.operand, span)
+        elif isinstance(rv, cir.MakeEnum):
+            if rv.payload is not None:
+                self.use_operand(st, rv.payload, span)
+        elif isinstance(rv, cir.Discriminant):
+            self.use_borrow(st, rv.place, span, "matched")
+        elif isinstance(rv, cir.IndexRef):
+            self.use_operand(st, rv.ptr, span)
+            self.use_operand(st, rv.index, span)
+        elif isinstance(rv, cir.OverflowOp):
+            self.use_operand(st, rv.lhs, span)
+            self.use_operand(st, rv.rhs, span)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
     def assign_place(self, st: FnState, dest: cir.Place, span: Span | None) -> None:
+        if in_payload(dest):
+            raise ValueError(f"CIR contract violation in {self.fn.name}: assignment into the enum payload "
+                             f"{cir.fmt_place(self.fn, dest)}")
         path, through_deref = place_path(dest)
         ti = self.index_of.get(dest.local, -1)
         if through_deref:
@@ -725,11 +769,33 @@ class _FnChecker:
                            help="linear values must be consumed: pass, return, or destructure "
                                 + self.name_of(tr, k))
         elif isinstance(inst, cir.Destructure):
-            self.destructure(st, inst.place, span)
+            self.check_destructure_contract(inst)
+            self.destructure(st, inst.place, span, inst.wild_spans)
         else:
             raise TypeError(f"unknown instruction {inst!r}")
 
-    def destructure(self, st: FnState, place: cir.Place, span: Span | None) -> None:
+    def check_destructure_contract(self, inst: cir.Destructure) -> None:
+        """An enum is destructured only as a variant whose payload is
+        copyable or absent; a non-copyable payload must be moved out first
+        (decisions D-070).  Otherwise a linear payload could vanish."""
+        ty = self.fn.place_type(inst.place)
+        if in_payload(inst.place):
+            raise ValueError(f"CIR contract violation in {self.fn.name}: destructure inside the enum payload "
+                             f"{cir.fmt_place(self.fn, inst.place)}")
+        if not T.is_enum_like(ty):
+            return
+        k = inst.variant
+        if k < 0 or k >= T.variant_count(ty):
+            raise ValueError(f"CIR contract violation in {self.fn.name}: destructure of the enum "
+                             f"{cir.fmt_place(self.fn, inst.place)} without a valid variant")
+        pt = T.variant_payload(ty, k)
+        if pt is not None and not T.is_copyable(pt):
+            raise ValueError(f"CIR contract violation in {self.fn.name}: destructure of "
+                             f"{cir.fmt_place(self.fn, inst.place)} as `{T.variant_name(ty, k)}`, whose payload "
+                             f"`{pt}` is not copyable")
+
+    def destructure(self, st: FnState, place: cir.Place, span: Span | None,
+                    wild_spans: dict[int, Span]) -> None:
         path, through_deref = place_path(place)
         ti = self.index_of.get(place.local, -1)
         ty = self.fn.place_type(place)
@@ -765,17 +831,44 @@ class _FnChecker:
                 if k != k_eff:
                     inner.append(k)
             live = self.live_obligations(st, ti, inner)
-            if len(live) > 0:
-                names: list[str] = []
-                for k in live:
-                    names.append("`" + tr.nodes[k].display + "`" if tr.named else "`" + str(tr.nodes[k].ty) + "`")
-                plural = "s" if len(live) > 1 else ""
-                self.error("L006", tr, span,
-                           "linear field" + plural + " " + ", ".join(names) + " discarded by `_` in a destructuring pattern",
-                           label="discarded here",
-                           help="bind the linear field" + plural + " to a name and consume "
-                                + ("them" if len(live) > 1 else "it"))
+            # One L006 per `_` that leaves linear parts (at the `_`), and one
+            # at the destructuring for any other parts.
+            groups: list[int] = []  # field index under `eff`, -1 = no `_` span
+            group_live: list[list[int]] = []
+            for k in live:
+                g = -1
+                p = tr.nodes[k].path
+                if len(p) > len(eff) and p[len(eff)] in wild_spans:
+                    g = p[len(eff)]
+                gi = 0
+                while gi < len(groups) and groups[gi] != g:
+                    gi += 1
+                if gi == len(groups):
+                    groups.append(g)
+                    group_live.append([])
+                group_live[gi].append(k)
+            gi = 0
+            while gi < len(groups):
+                at = span
+                if groups[gi] >= 0:
+                    at = wild_spans[groups[gi]]
+                self.report_discarded_fields(tr, group_live[gi], at)
+                gi += 1
         self.mark_moved(st, ti, tr.subtree(eff), span)
+
+    def report_discarded_fields(self, tr: Tracked, live: list[int], span: Span | None) -> None:
+        names: list[str] = []
+        for k in live:
+            if tr.named:
+                names.append("`" + tr.nodes[k].display + "`")
+            else:
+                names.append("of type `" + str(tr.nodes[k].ty) + "`")
+        plural = "s" if len(live) > 1 else ""
+        self.error("L006", tr, span,
+                   "linear field" + plural + " " + ", ".join(names) + " discarded by `_` in a destructuring pattern",
+                   label="discarded here",
+                   help="bind the linear field" + plural + " to a name and consume "
+                        + ("them" if len(live) > 1 else "it"))
 
     def report_unconsumed(self, tr: Tracked, live: list[int], span: Span | None, where: str) -> None:
         notes: list[str] = []

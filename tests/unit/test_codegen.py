@@ -657,8 +657,11 @@ class IRShapeTests(CodegenTestCase):
             elems.append(str(e))
         self.assertEqual(elems, ["i64", "ptr", "i32", "i16", "i8", "i8", "i1", "{}"])
         self.assertIn("{i64, ptr, i32, i16, i8, i8, i1, {}}", str(gen.module))
-        st.repr_c = True
-        self.assertEqual(codegen.field_order(st), [0, 1, 2, 3, 4, 5, 6, 7])
+        # Layouts are cached on the type once it is complete, so the repr(c)
+        # variant is a separate struct with the same fields.
+        rc = T.StructType("MixedC", repr_c=True)
+        rc.fields = list(st.fields)
+        self.assertEqual(codegen.field_order(rc), [0, 1, 2, 3, 4, 5, 6, 7])
 
     def test_field_projection_uses_reordered_index(self):
         point = point_type()  # tag u8, x i64, y i32, flag bool -> {i64, i32, i8, i1}

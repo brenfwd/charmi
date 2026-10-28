@@ -199,11 +199,15 @@ class DotName(Expr):
 
 @dataclass(eq=False)
 class Field(Expr):
-    """``base.name``; tuple fields use the digit string (``t.0`` -> name "0")."""
+    """``base.name``; tuple fields use the digit string (``t.0`` -> name "0").
+    ``line_start``: the ``.`` began a line (it still continues ``base``,
+    decisions D-002); sema's diagnostics mention that a ``.Variant``
+    shorthand cannot start a line (D-067)."""
 
     base: Expr
     name: str
     name_span: Span
+    line_start: bool = False
 
 
 @dataclass(eq=False)

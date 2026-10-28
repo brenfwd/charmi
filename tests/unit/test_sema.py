@@ -251,6 +251,60 @@ class HirValidator:
         elif isinstance(h, hir.HReturn):
             if h.value is not None:
                 self.expr(h.value)
+        elif isinstance(h, hir.HMakeEnum):
+            # Phase 2b (decisions D-067): a variant of an EnumType with the
+            # payload its variant declares.
+            if not isinstance(h.ty, T.EnumType) or not (0 <= h.variant < len(h.ty.variants)):
+                self.bad(f"HMakeEnum variant {h.variant} of {h.ty}")
+                return
+            pt = h.ty.variants[h.variant].payload
+            if (pt is None) != (h.payload is None):
+                self.bad(f"HMakeEnum payload presence for {h.ty}.{h.ty.variants[h.variant].name}")
+            if h.payload is not None:
+                self.expr(h.payload)
+                if h.payload.ty != pt and not isinstance(h.payload.ty, T.NeverType):
+                    self.bad(f"HMakeEnum payload type {h.payload.ty} vs {pt}")
+        elif isinstance(h, hir.HMatch):
+            self.expr(h.scrutinee)
+            if h.ref_mode not in ("", "ref", "mut"):
+                self.bad(f"HMatch ref_mode {h.ref_mode!r}")
+            if h.ref_mode != "" and not hir.is_place(h.scrutinee):
+                self.bad("by-reference HMatch on a non-place")
+            if h.match_span is None:
+                self.bad("HMatch without match_span")
+            for arm in h.arms:
+                if len(arm.pats) == 0:
+                    self.bad("HMatchArm without patterns")
+                for p in arm.pats:
+                    if p.ty != h.scrutinee.ty:
+                        self.bad(f"arm pattern of type {p.ty} for a scrutinee of type {h.scrutinee.ty}")
+                    self.pattern(p)
+                self.expr(arm.body)
+                bt = arm.body.ty
+                if bt != h.ty and not isinstance(bt, T.NeverType) and not isinstance(h.ty, T.VoidType):
+                    self.bad(f"arm body type {bt} vs match type {h.ty}")
+        elif isinstance(h, hir.HIndexGet) or isinstance(h, hir.HSliceGet):
+            self.expr(h.base)
+            if isinstance(h, hir.HIndexGet):
+                self.expr(h.index)
+                want_payload = T.RefType
+            else:
+                self.expr(h.lo)
+                self.expr(h.hi)
+                want_payload = T.SliceType
+            if not T.is_option(h.ty) or not isinstance(T.variant_payload(h.ty, T.SOME_VARIANT), want_payload):
+                self.bad(f"{type(h).__name__} of type {h.ty}")
+        elif isinstance(h, hir.HIntConvert):
+            self.expr(h.expr)
+            if h.kind not in ("try_from", "truncate") or not isinstance(h.expr.ty, T.IntType):
+                self.bad(f"HIntConvert {h.kind} of {h.expr.ty}")
+        elif isinstance(h, hir.HCheckedArith):
+            self.expr(h.lhs)
+            self.expr(h.rhs)
+            if h.lhs.ty != h.rhs.ty or not isinstance(h.lhs.ty, T.IntType):
+                self.bad(f"HCheckedArith operands {h.lhs.ty} / {h.rhs.ty}")
+            elif T.variant_payload(h.ty, T.SOME_VARIANT) != h.lhs.ty:
+                self.bad(f"HCheckedArith type {h.ty} for {h.lhs.ty}")
 
     def stmt(self, s) -> None:
         if s.span is None:
@@ -280,6 +334,23 @@ class HirValidator:
                 self.bad(f"tuple pattern of type {p.ty}")
             for sub in p.elems:
                 self.pattern(sub)
+        elif isinstance(p, hir.HPatLit):
+            if isinstance(p.ty, T.IntType):
+                if not p.ty.contains(p.value):
+                    self.bad(f"literal pattern {p.value} out of range for {p.ty}")
+            elif not isinstance(p.ty, T.BoolType):
+                self.bad(f"literal pattern of type {p.ty}")
+        elif isinstance(p, hir.HPatVariant):
+            if not T.is_enum_like(p.ty) or not (0 <= p.variant < T.variant_count(p.ty)):
+                self.bad(f"variant pattern {p.variant} of {p.ty}")
+                return
+            pt = T.variant_payload(p.ty, p.variant)
+            if (pt is None) != (p.sub is None):
+                self.bad(f"variant pattern payload presence for {p.ty}")
+            if p.sub is not None:
+                if p.sub.ty != pt:
+                    self.bad(f"payload pattern of type {p.sub.ty} for {pt}")
+                self.pattern(p.sub)
 
 
 def iter_exprs(h):
@@ -339,6 +410,20 @@ def iter_exprs(h):
             stack.append(x.place)
         elif isinstance(x, hir.HBitCast):
             stack.append(x.expr)
+        elif isinstance(x, hir.HMakeEnum):
+            stack.append(x.payload)
+        elif isinstance(x, hir.HMatch):
+            stack.append(x.scrutinee)
+            for arm in x.arms:
+                stack.append(arm.body)
+        elif isinstance(x, hir.HIndexGet):
+            stack.extend([x.base, x.index])
+        elif isinstance(x, hir.HSliceGet):
+            stack.extend([x.base, x.lo, x.hi])
+        elif isinstance(x, hir.HIntConvert):
+            stack.append(x.expr)
+        elif isinstance(x, hir.HCheckedArith):
+            stack.extend([x.lhs, x.rhs])
     return out
 
 
@@ -550,7 +635,7 @@ class TypeEvalTests(SemaTestCase):
         self.expect("""
             fn a(x: f64, y: []u8, z: [4]u8, w: (i32, i32), v: ?*u8) void {}
             fn b(x: []mut u8) void {}        // <- T015
-            fn d(x: ?i32) void {}            // <- T015
+            fn d(x: ?i32) void {}
             fn g(x: fn(i32) i32) void {}     // <- T015
             fn h(x: struct { a: i32 }) void {}   // <- T015
             """)
@@ -1551,19 +1636,20 @@ class UnsupportedTests(SemaTestCase):
     def test_later_phase_constructs_t015(self):
         self.expect("""
             import std.io                                // <- T015
-            const E = enum { A, B }                      // <- T015
+            const E = enum { A, B }
             fn f(x: i32) void {
-                let a = match x { _ => 1 }               // <- T015
+                let a = match x { _ => 1 }
                 for i in 0..3 { }                        // <- T015
                 let c = fn || () void { }                // <- T015
                 defer { }                                // <- T015
                 let d = comptime { 1 }                   // <- T015
                 let k = @This()                          // <- T015
                 let p = E.A
-                let q: ?i32 = null                       // <- T015
-                let r = x?                               // <- T015
-                let u = try x                            // <- T015
+                let q: ?i32 = null                       // <- T001
+                let r = x?                               // <- T007
+                let u = try x                            // <- T007
                 let v = 0..3                             // <- T015
+                let w: !i32 = 0                          // <- T015
             }
             """)
 

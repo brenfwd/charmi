@@ -52,6 +52,18 @@ Phase 2a: tuple and array literals become ``MakeAggregate``, ``[x] ** N``
 ``MakeSlice`` over a borrow of the array (D-058), ``.ptr`` of an array
 ``RawAddr``, ``@bit_cast`` ``BitCast`` (D-061); tuple patterns destructure
 like struct patterns and tuple ``==``/``!=`` is expanded elementwise (D-059).
+
+Phase 2b (decisions D-067..D-072): ``HMakeEnum`` is ``MakeEnum``; ``match``
+is a chain of tests per or-free alternative (``Discriminant`` + ``eq``
+branches for variants, ``eq`` for literals) whose success edge binds the
+alternative's names and jumps to the arm body; the last alternative of the
+last arm is not tested (sema proved the match exhaustive).  Binding by value
+moves or copies parts into the bindings: a non-copyable payload is moved out
+whole (``Move(e.<k>)``, which consumes the enum), an enum whose payload is
+copyable or absent is consumed by ``Destructure(e, variant=k)``, and a
+linear value bound to ``_`` is discarded (L006).  A by-reference match binds
+``Ref``s and consumes nothing.  ``xs.get(i)``, ``try_from`` and the
+``checked_*`` methods are explicit tests (``IndexRef``, ``OverflowOp``).
 """
 
 from __future__ import annotations
@@ -108,7 +120,8 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         functions.append(builders[i].fn)
         i += 1
     return cir.Program(functions=functions, externs=ctx.extern_list,
-                       structs=list(hprog.structs), link_libs=list(hprog.link_libs))
+                       structs=list(hprog.structs), link_libs=list(hprog.link_libs),
+                       enums=list(hprog.enums))
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +173,8 @@ def _is_pure(e: hir.HExpr) -> bool:
             if not _is_pure(f):
                 return False
         return True
+    if isinstance(e, hir.HMakeEnum):
+        return e.payload is None or _is_pure(e.payload)
     return False
 
 
@@ -207,6 +222,23 @@ def _expr_children(e: hir.HExpr) -> list[hir.HExpr]:
         return [e.expr]
     if isinstance(e, hir.HStructLit):
         return list(e.fields)
+    if isinstance(e, hir.HMakeEnum):
+        if e.payload is not None:
+            return [e.payload]
+        return []
+    if isinstance(e, hir.HMatch):
+        out3: list[hir.HExpr] = [e.scrutinee]
+        for arm in e.arms:
+            out3.append(arm.body)
+        return out3
+    if isinstance(e, hir.HIndexGet):
+        return [e.base, e.index]
+    if isinstance(e, hir.HSliceGet):
+        return [e.base, e.lo, e.hi]
+    if isinstance(e, hir.HIntConvert):
+        return [e.expr]
+    if isinstance(e, hir.HCheckedArith):
+        return [e.lhs, e.rhs]
     if isinstance(e, hir.HBlock):
         out: list[hir.HExpr] = []
         for s in e.stmts:
@@ -249,6 +281,35 @@ def _any_may_exit(exprs: list[hir.HExpr]) -> bool:
     return False
 
 
+def _pattern_locals(p: hir.HPattern | None, out: list[hir.HLocal]) -> None:
+    """The locals ``p`` binds, in pattern order."""
+    if p is None:
+        return
+    if isinstance(p, hir.HPatBind):
+        out.append(p.local)
+    elif isinstance(p, hir.HPatVariant):
+        _pattern_locals(p.sub, out)
+    elif isinstance(p, hir.HPatTuple):
+        for el in p.elems:
+            _pattern_locals(el, out)
+    elif isinstance(p, hir.HPatStruct):
+        for f in p.fields:
+            _pattern_locals(f, out)
+
+
+def _has_variant_proj(p: cir.Place) -> bool:
+    for pr in p.proj:
+        if isinstance(pr, cir.ProjVariant):
+            return True
+    return False
+
+
+def _int_type(t: T.Type) -> T.IntType:
+    if not isinstance(t, T.IntType):
+        raise LowerError(f"expected an integer type, found {t}")
+    return t
+
+
 # ---------------------------------------------------------------------------
 # Function lowering
 
@@ -282,6 +343,9 @@ class FunctionLowerer:
         self.local_map: dict[hir.HLocal, int] = {}
         self.scopes: list[list[int]] = []
         self.loops: list[LoopContext] = []
+        # Match-arm bindings declared before their alternatives bind them
+        # (every alternative of an arm binds the same locals).
+        self.pre_bound: set[hir.HLocal] = set()
 
     # -- entry point -----------------------------------------------------------
 
@@ -562,6 +626,18 @@ class FunctionLowerer:
             return self.lower_rvalue_expr(e)
         if isinstance(e, hir.HUnary) or isinstance(e, hir.HCast) or isinstance(e, hir.HStructLit):
             return self.lower_rvalue_expr(e)
+        if isinstance(e, hir.HMakeEnum):
+            return self.lower_rvalue_expr(e)
+        if isinstance(e, hir.HMatch):
+            return self.lower_match(e)
+        if isinstance(e, hir.HIndexGet):
+            return self.lower_index_get(e)
+        if isinstance(e, hir.HSliceGet):
+            return self.lower_slice_get(e)
+        if isinstance(e, hir.HIntConvert):
+            return self.lower_int_convert(e)
+        if isinstance(e, hir.HCheckedArith):
+            return self.lower_checked(e)
         if isinstance(e, hir.HCoerce):
             return self.lower_coerce(e)
         if isinstance(e, hir.HCall):
@@ -616,8 +692,22 @@ class FunctionLowerer:
             return cir.BinOp(e.op, ops[0], ops[1], e.lhs.ty)
         if isinstance(e, hir.HUnary):
             return cir.UnOp(e.op, self.lower_operand(e.operand), e.operand.ty)
+        if isinstance(e, hir.HCast) and isinstance(e.expr.ty, T.EnumType):
+            # A payload-free enum as an integer: its tag (D-067).
+            if hir.is_place(e.expr):
+                ep = self.lower_place(e.expr)
+            else:
+                ep = cir.Place(self.operand_to_temp_local(self.lower_operand(e.expr), e.expr.span))
+            tag_ty = T.tag_type_of(e.expr.ty)
+            d = self.rvalue_to_temp(cir.Discriminant(ep), tag_ty, e.span)
+            return cir.Cast(d, tag_ty, e.ty)
         if isinstance(e, hir.HCast):
             return cir.Cast(self.lower_operand(e.expr), e.expr.ty, e.ty)
+        if isinstance(e, hir.HMakeEnum):
+            payload: cir.Operand | None = None
+            if e.payload is not None:
+                payload = self.lower_args([e.payload], None, [], True, pending)[0]
+            return cir.MakeEnum(e.ty, e.variant, payload)
         if isinstance(e, hir.HStructLit):
             ops = self.lower_args(e.fields, None, [], True, pending)
             return cir.MakeStruct(e.struct, tuple(ops))
@@ -895,7 +985,7 @@ class FunctionLowerer:
             op = self.lower_operand(s.init)
             self.discard_if_value(op, pat.span)
             return
-        if isinstance(pat, hir.HPatStruct) or isinstance(pat, hir.HPatTuple):
+        if isinstance(pat, hir.HPatStruct) or isinstance(pat, hir.HPatTuple) or isinstance(pat, hir.HPatVariant):
             if hir.is_place(s.init):
                 p = self.lower_place(s.init)
             else:
@@ -905,14 +995,24 @@ class FunctionLowerer:
                     p = cir.Place(self.new_temp(pat.ty, None))
                 else:
                     p = cir.Place(self.operand_to_temp_local(op, s.init.span))
-            self.lower_destructure(pat, p)
+            # `let` patterns are irrefutable (sema): no tests.
+            self.bind_pattern(pat, p, "value", True)
             return
-        raise LowerError(f"pattern {type(pat).__name__} is not supported yet")
+        raise LowerError(f"pattern {type(pat).__name__} is not supported in `let`")
 
-    def lower_destructure(self, pat: hir.HPattern, p: cir.Place) -> None:
-        """A struct or tuple pattern: move/copy each bound part into its
-        binding (left to right), recurse into nested patterns, then
-        ``Destructure`` the place (L006 for a linear part bound to `_`)."""
+    # -- patterns --------------------------------------------------------------------
+
+    def bind_to(self, hl: hir.HLocal, rv: cir.Rvalue, span: Span | None) -> None:
+        """Initialize the binding ``hl`` (a match-arm binding declared before
+        its alternatives, or a fresh local)."""
+        if hl in self.pre_bound:
+            lid = self.local_map[hl]
+            self.emit(cir.StorageLive(lid, span))
+            self.emit(cir.Assign(cir.Place(lid), rv, span))
+            return
+        self.bind_local(hl, rv, span, span)
+
+    def sub_patterns(self, pat: hir.HPattern) -> tuple[list[hir.HPattern], list[str]]:
         subs: list[hir.HPattern] = []
         names: list[str] = []
         if isinstance(pat, hir.HPatStruct):
@@ -932,20 +1032,356 @@ class FunctionLowerer:
                 i += 1
         else:
             raise LowerError(f"pattern {type(pat).__name__} is not a destructuring pattern")
-        i = 0
-        while i < len(subs):
-            fp = subs[i]
-            fplace = p.field(i, names[i])
-            if isinstance(fp, hir.HPatBind):
-                self.bind_local(fp.local, cir.Use(self.use_place(fplace)), fp.span, fp.span)
-            elif isinstance(fp, hir.HPatStruct) or isinstance(fp, hir.HPatTuple):
-                self.lower_destructure(fp, fplace)
-            elif isinstance(fp, hir.HPatWild):
-                pass  # left live: Destructure reports a linear field bound to `_` (L006)
+        return subs, names
+
+    def bind_pattern(self, pat: hir.HPattern, place: cir.Place, mode: str, top: bool = False,
+                     access: Span | None = None) -> None:
+        """Bind the names of ``pat`` (which matches ``place``) and consume
+        what a by-value pattern takes apart (``mode`` "value"); "ref" /
+        "mut" bind references and consume nothing (decisions D-069, D-070).
+        Struct and tuple patterns move/copy each bound part, then
+        ``Destructure`` the place (L006 for a linear part bound to `_`).
+        ``access`` (a match scrutinee's span) is the span of the reads and
+        moves of ``place`` and its parts, so that a scrutinee consumed
+        earlier is one L002 at the scrutinee rather than one per arm."""
+        if isinstance(pat, hir.HPatBind):
+            if mode == "value":
+                rv: cir.Rvalue = cir.Use(self.use_place(place))
             else:
-                raise LowerError(f"pattern {type(fp).__name__} is not supported yet")
-            i += 1
-        self.emit(cir.Destructure(p, pat.span))
+                rv = cir.Ref(place, mode == "mut")
+            span = pat.span
+            if access is not None:
+                span = access
+            self.bind_to(pat.local, rv, span)
+            return
+        ty = self.fn.place_type(place)
+        if isinstance(pat, hir.HPatWild):
+            if mode == "value" and top and T.is_linear(ty):
+                self.emit(cir.Discard(cir.Move(place), pat.span))  # L006 at the `_`
+            return
+        if isinstance(pat, hir.HPatLit):
+            return
+        span = pat.span
+        if access is not None:
+            span = access
+        if isinstance(pat, hir.HPatStruct) or isinstance(pat, hir.HPatTuple):
+            subs, names = self.sub_patterns(pat)
+            wild_spans: dict[int, Span] = {}
+            i = 0
+            while i < len(subs):
+                fp = subs[i]
+                if isinstance(fp, hir.HPatWild):
+                    # A `_` part is left live: Destructure reports a linear
+                    # one (L006) at the `_`.
+                    if fp.span is not None:
+                        wild_spans[i] = fp.span
+                elif not isinstance(fp, hir.HPatLit):
+                    self.bind_pattern(fp, place.field(i, names[i]), mode, False, access)
+                i += 1
+            if mode == "value" and not (T.is_copyable(ty) and _has_variant_proj(place)):
+                self.emit(cir.Destructure(place, span, -1, wild_spans))
+            return
+        if isinstance(pat, hir.HPatVariant):
+            k = pat.variant
+            pt = T.variant_payload(ty, k)
+            tracked = not T.is_copyable(ty)
+            if pt is None or pat.sub is None:
+                if mode == "value" and tracked:
+                    self.emit(cir.Destructure(place, span, k))
+                return
+            pplace = place.variant(k, T.variant_name(ty, k))
+            if mode != "value":
+                self.bind_pattern(pat.sub, pplace, mode, False, access)
+                return
+            if T.is_copyable(pt):
+                self.bind_pattern(pat.sub, pplace, "value", False, access)
+                if tracked:
+                    self.emit(cir.Destructure(place, span, k))
+                return
+            # A non-copyable payload is moved out whole, which consumes the
+            # enum (D-070); its sub-pattern then takes the moved value apart.
+            sub = pat.sub
+            move_span = sub.span
+            if access is not None:
+                move_span = access
+            if isinstance(sub, hir.HPatBind):
+                self.bind_to(sub.local, cir.Use(cir.Move(pplace)), move_span)
+                return
+            t = self.new_temp(pt, sub.span)
+            self.emit(cir.Assign(cir.Place(t), cir.Use(cir.Move(pplace)), move_span))
+            if isinstance(sub, hir.HPatWild):
+                self.emit(cir.Discard(cir.Move(cir.Place(t)), sub.span))  # L006 if linear
+                return
+            self.bind_pattern(sub, cir.Place(t), "value")
+            return
+        raise LowerError(f"pattern {type(pat).__name__} is not supported yet")
+
+    def branch_on(self, cond: cir.Operand, fail: cir.BasicBlock, span: Span | None) -> None:
+        ok = self.b.new_block()
+        self.b.terminate(cir.Branch(cond, ok, fail, span))
+        self.b.switch_to(ok)
+
+    def test_pattern(self, pat: hir.HPattern | None, place: cir.Place, fail: cir.BasicBlock,
+                     access: Span | None) -> None:
+        """Branch to ``fail`` unless the value at ``place`` matches ``pat``
+        (tests only read the place; ``access`` as in ``bind_pattern``)."""
+        if pat is None or isinstance(pat, hir.HPatWild) or isinstance(pat, hir.HPatBind):
+            return
+        ty = self.fn.place_type(place)
+        span = pat.span
+        if access is not None:
+            span = access
+        if isinstance(pat, hir.HPatLit):
+            cond = self.rvalue_to_temp(cir.BinOp("eq", cir.Copy(place), cir.Const(pat.value, ty), ty),
+                                       T.BOOL, span)
+            self.branch_on(cond, fail, pat.span)
+            return
+        if isinstance(pat, hir.HPatStruct) or isinstance(pat, hir.HPatTuple):
+            subs, names = self.sub_patterns(pat)
+            i = 0
+            while i < len(subs):
+                self.test_pattern(subs[i], place.field(i, names[i]), fail, access)
+                i += 1
+            return
+        if isinstance(pat, hir.HPatVariant):
+            k = pat.variant
+            if T.variant_count(ty) > 1:
+                tag_ty = T.tag_type_of(ty)
+                d = self.rvalue_to_temp(cir.Discriminant(place), tag_ty, span)
+                cond = self.rvalue_to_temp(cir.BinOp("eq", d, cir.Const(k, tag_ty), tag_ty), T.BOOL, span)
+                self.branch_on(cond, fail, pat.span)
+            if pat.sub is not None and T.variant_payload(ty, k) is not None:
+                self.test_pattern(pat.sub, place.variant(k, T.variant_name(ty, k)), fail, access)
+            return
+        raise LowerError(f"pattern {type(pat).__name__} is not supported yet")
+
+    def lower_match(self, e: hir.HMatch) -> cir.Operand:
+        mode = "value"
+        if e.ref_mode != "":
+            mode = e.ref_mode
+        scrut = e.scrutinee
+        if mode != "value" or hir.is_place(scrut):
+            base = self.lower_place(scrut)
+        else:
+            op = self.lower_operand(scrut)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            base = cir.Place(self.operand_to_temp_local(op, scrut.span))
+        if len(e.arms) == 0:
+            # No value of the (uninhabited) scrutinee type exists (D-051).
+            spin = self.b.new_block()
+            self.goto(spin, e.match_span)
+            self.b.switch_to(spin)
+            self.goto(spin, e.match_span)
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
+        result: int | None = None
+        if not _no_value(e.ty):
+            result = self.new_temp(e.ty, e.span)
+        join = self.b.new_block()
+        join.merge_span = e.match_span
+        n = len(e.arms)
+        ai = 0
+        while ai < n:
+            arm = e.arms[ai]
+            body_bb = self.b.new_block()
+            body_bb.merge_span = e.match_span
+            self.scopes.append([])
+            names: list[hir.HLocal] = []
+            if len(arm.pats) > 0:
+                _pattern_locals(arm.pats[0], names)
+            for hl in names:
+                self.scopes[-1].append(self.declare_local(hl))
+                self.pre_bound.add(hl)
+            pi = 0
+            while pi < len(arm.pats):
+                pat = arm.pats[pi]
+                last = ai == n - 1 and pi == len(arm.pats) - 1
+                fail: cir.BasicBlock | None = None
+                if not last:
+                    fail = self.b.new_block()
+                    self.test_pattern(pat, base, fail, scrut.span)
+                self.bind_pattern(pat, base, mode, True, scrut.span)
+                self.goto(body_bb, pat.span)
+                if fail is not None:
+                    self.b.switch_to(fail)
+                else:
+                    self.start_dead_block()  # exhaustive: nothing falls through
+                pi += 1
+            next_tests = self.b.current
+            self.b.switch_to(body_bb)
+            v = self.lower_operand(arm.body)
+            self.branch_result(v, result, arm.body.span)
+            end = arm.body.span
+            if isinstance(arm.body, hir.HBlock):
+                end = arm.body.end_span
+            self.exit_scopes(len(self.scopes) - 1, end)
+            self.scopes.pop()
+            for hl in names:
+                self.pre_bound.discard(hl)
+            self.goto(join, end)
+            self.b.switch_to(next_tests)
+            ai += 1
+        self.b.switch_to(join)
+        return self.result_operand(e.ty, result)
+
+    # -- no-panic helpers (decisions D-072) --------------------------------------------
+
+    def lower_index_get(self, e: hir.HIndexGet) -> cir.Operand:
+        """``xs.get(i)``: ``if i < len { Some(&xs[i]) } else { None }``."""
+        pending = Pending()
+        ops = self.lower_args([e.base, e.index], None, [], False, pending)
+        base = self.stabilize(ops[0], e.base.span)
+        idx = self.stabilize(ops[1], e.index.span)
+        self.finish_pending(pending, e.span)
+        bty = self.fn.operand_type(base)
+        if isinstance(bty, T.RefType) and isinstance(bty.pointee, T.ArrayType):
+            length: cir.Operand = cir.Const(bty.pointee.length, T.USIZE)
+        elif isinstance(bty, T.SliceType) and not isinstance(base, cir.Const):
+            length = cir.Copy(base.place.field(1, "len"))
+        else:
+            raise LowerError(f"`get` on {bty}")
+        ref_ty = T.variant_payload(e.ty, T.SOME_VARIANT)
+        if ref_ty is None:
+            raise LowerError(f"`get` result type {e.ty}")
+        cond = self.rvalue_to_temp(cir.BinOp("lt", idx, length, T.USIZE), T.BOOL, e.span)
+        result = self.new_temp(e.ty, e.span)
+        some_bb = self.b.new_block()
+        none_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = e.span
+        self.b.terminate(cir.Branch(cond, some_bb, none_bb, e.span))
+        self.b.switch_to(some_bb)
+        r = self.rvalue_to_temp(cir.IndexRef(ref_ty, base, idx), ref_ty, e.span)
+        self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(e.ty, T.SOME_VARIANT, r), e.span))
+        self.goto(join, e.span)
+        self.b.switch_to(none_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(e.ty, T.NONE_VARIANT, None), e.span))
+        self.goto(join, e.span)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
+
+    def lower_slice_get(self, e: hir.HSliceGet) -> cir.Operand:
+        """``xs.slice(a, b)``: ``if a > b or b > len { None } else {
+        Some(xs[a..b]) }`` (the slice holds the loans of ``xs``)."""
+        pending = Pending()
+        ops = self.lower_args([e.base, e.lo, e.hi], None, [], False, pending)
+        base = self.stabilize(ops[0], e.base.span)
+        lo = self.stabilize(ops[1], e.lo.span)
+        hi = self.stabilize(ops[2], e.hi.span)
+        self.finish_pending(pending, e.span)
+        bty = self.fn.operand_type(base)
+        ptr: cir.Operand = base
+        if isinstance(bty, T.RefType) and isinstance(bty.pointee, T.ArrayType):
+            length: cir.Operand = cir.Const(bty.pointee.length, T.USIZE)
+        elif isinstance(bty, T.SliceType) and not isinstance(base, cir.Const):
+            length = cir.Copy(base.place.field(1, "len"))
+            ptr = cir.Copy(base.place.field(0, "ptr"))
+        else:
+            raise LowerError(f"`slice` on {bty}")
+        sty = T.variant_payload(e.ty, T.SOME_VARIANT)
+        if sty is None:
+            raise LowerError(f"`slice` result type {e.ty}")
+        c1 = self.rvalue_to_temp(cir.BinOp("gt", lo, hi, T.USIZE), T.BOOL, e.span)
+        c2 = self.rvalue_to_temp(cir.BinOp("gt", hi, length, T.USIZE), T.BOOL, e.span)
+        bad = self.rvalue_to_temp(cir.BinOp("or", c1, c2, T.BOOL), T.BOOL, e.span)
+
+        def sub_slice() -> cir.Operand:
+            n = self.rvalue_to_temp(cir.BinOp("sub_wrap", hi, lo, T.USIZE), T.USIZE, e.span)
+            return self.rvalue_to_temp(cir.MakeSlice(sty, ptr, lo, n), sty, e.span)
+
+        return self.option_result(e.ty, bad, sub_slice, e.span)
+
+    def option_result(self, ty: T.Type, cond_none: cir.Operand, some_value, span: Span | None) -> cir.Operand:
+        """``if cond_none { None } else { Some(some_value()) }`` into a new
+        temporary of the option type ``ty``; ``some_value`` emits the payload
+        computation in the `Some` branch and returns its operand."""
+        result = self.new_temp(ty, span)
+        some_bb = self.b.new_block()
+        none_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = span
+        self.b.terminate(cir.Branch(cond_none, none_bb, some_bb, span))
+        self.b.switch_to(some_bb)
+        v = some_value()
+        self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(ty, T.SOME_VARIANT, v), span))
+        self.goto(join, span)
+        self.b.switch_to(none_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(ty, T.NONE_VARIANT, None), span))
+        self.goto(join, span)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
+
+    def lower_int_convert(self, e: hir.HIntConvert) -> cir.Operand:
+        x = self.stabilize(self.lower_operand(e.expr), e.expr.span)
+        if isinstance(self.fn.operand_type(x), T.NeverType):
+            return self.dead_operand(e.ty)
+        src = _int_type(e.expr.ty)
+        if e.kind == "truncate":
+            # Wraps modulo 2^bits (CIR `Cast` between integers truncates or
+            # extends by the source's signedness, which is that wrap).
+            return self.rvalue_to_temp(cir.Cast(x, src, e.ty), e.ty, e.span)
+        payload = T.variant_payload(e.ty, T.SOME_VARIANT)
+        if payload is None:
+            raise LowerError(f"`try_from` result type {e.ty}")
+        dst = _int_type(payload)
+        lo = dst.min
+        if src.min > lo:
+            lo = src.min
+        hi = dst.max
+        if src.max < hi:
+            hi = src.max
+        checks: list[cir.Operand] = []
+        if lo > src.min:
+            checks.append(self.rvalue_to_temp(cir.BinOp("lt", x, cir.Const(lo, src), src), T.BOOL, e.span))
+        if hi < src.max:
+            checks.append(self.rvalue_to_temp(cir.BinOp("gt", x, cir.Const(hi, src), src), T.BOOL, e.span))
+        if len(checks) == 0:
+            # Every value fits: always `Some`.
+            v = self.rvalue_to_temp(cir.Cast(x, src, dst), dst, e.span)
+            return self.rvalue_to_temp(cir.MakeEnum(e.ty, T.SOME_VARIANT, v), e.ty, e.span)
+        bad = checks[0]
+        if len(checks) == 2:
+            bad = self.rvalue_to_temp(cir.BinOp("or", checks[0], checks[1], T.BOOL), T.BOOL, e.span)
+
+        def payload_value() -> cir.Operand:
+            return self.rvalue_to_temp(cir.Cast(x, src, dst), dst, e.span)
+
+        return self.option_result(e.ty, bad, payload_value, e.span)
+
+    def lower_checked(self, e: hir.HCheckedArith) -> cir.Operand:
+        pending = Pending()
+        ops = self.lower_args([e.lhs, e.rhs], None, [], False, pending)
+        a = self.stabilize(ops[0], e.lhs.span)
+        b = self.stabilize(ops[1], e.rhs.span)
+        self.finish_pending(pending, e.span)
+        if isinstance(self.fn.operand_type(a), T.NeverType) or isinstance(self.fn.operand_type(b), T.NeverType):
+            return self.dead_operand(e.ty)
+        ty = _int_type(e.lhs.ty)
+        if e.op == "add" or e.op == "sub" or e.op == "mul":
+            pair_ty = T.TupleType((ty, T.BOOL))
+            pair = self.new_temp(pair_ty, e.span)
+            self.emit(cir.Assign(cir.Place(pair), cir.OverflowOp(e.op, a, b, ty), e.span))
+
+            def wrapped() -> cir.Operand:
+                return cir.Copy(cir.Place(pair).field(0, "0"))
+
+            return self.option_result(e.ty, cir.Copy(cir.Place(pair).field(1, "1")), wrapped, e.span)
+        if e.op != "div" and e.op != "rem":
+            raise LowerError(f"checked operation {e.op}")
+        bad = self.rvalue_to_temp(cir.BinOp("eq", b, cir.Const(0, ty), ty), T.BOOL, e.span)
+        if ty.signed:
+            am = self.rvalue_to_temp(cir.BinOp("eq", a, cir.Const(ty.min, ty), ty), T.BOOL, e.span)
+            bm = self.rvalue_to_temp(cir.BinOp("eq", b, cir.Const(-1, ty), ty), T.BOOL, e.span)
+            ov = self.rvalue_to_temp(cir.BinOp("and", am, bm, T.BOOL), T.BOOL, e.span)
+            bad = self.rvalue_to_temp(cir.BinOp("or", bad, ov, T.BOOL), T.BOOL, e.span)
+        op = e.op
+
+        def quotient() -> cir.Operand:
+            # Divisor nonzero and not MIN / -1 here (D-072).
+            return self.rvalue_to_temp(cir.BinOp(op, a, b, ty), ty, e.span)
+
+        return self.option_result(e.ty, bad, quotient, e.span)
 
     def lower_assign(self, s: hir.HAssign) -> None:
         # The value is evaluated before the place (left-hand side last).

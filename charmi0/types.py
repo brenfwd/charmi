@@ -10,6 +10,14 @@ it; it is never declared on structural types.  ``&mut T`` is free but *not
 copyable*: it is moved like an affine value (use ``is_copyable``).
 
 Target: charmi0 targets 64-bit hosts only; ``isize``/``usize`` are 64 bits.
+
+Enums (phase 2b, decisions D-067): ``EnumType`` (user enums and the built-in
+``Option`` / ``Result`` instances); the ``is_enum_like`` / ``variant_*`` /
+``tag_type_of`` / ``is_niche`` helpers also cover ``?*T``, which is
+``Option(*T)``; ``enum_layout`` is the shared tag + payload-area layout.
+
+Layout (``layout_of`` / ``size_of`` / ``align_of``) is cached on structs and
+enums once computed; it is only asked for once the types are complete.
 """
 
 from __future__ import annotations
@@ -266,6 +274,8 @@ class StructType(Type):
     repr_c: bool = False
     pub_destructure: bool = False
     uid: int = field(default_factory=_next_uid)
+    # Cached by ``struct_layout_info`` once the fields are complete.
+    layout_info: "StructLayoutInfo | None" = None
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -291,7 +301,23 @@ class EnumVariant:
 
 @dataclass(eq=False)
 class EnumType(Type):
-    """A nominal tagged union (phase 2).  ``Option(T)`` and ``Result(T, E)`` are instances."""
+    """A nominal tagged union (phase 2b, decisions D-067).
+
+    ``variants[k]`` is variant ``k``; its runtime tag value is ``k``
+    (``tag_type``: the explicit ``enum(u8)`` type, else the smallest unsigned
+    type holding every index).  A variant payload ``V(A, B)`` is the tuple
+    ``(A, B)`` (D-040).
+
+    The built-in ``Option(T)`` (``?T``) and ``Result(T, E)`` (``E!T``) are
+    instances with ``builtin`` = ``"Option"`` / ``"Result"`` and ``args`` =
+    ``(T,)`` / ``(T, E)``: ``Option`` is ``enum { Some(T), None }``,
+    ``Result`` is ``enum { Ok(T), Err(E) }``.  Sema creates one instance per
+    argument tuple (identity equality still works).  ``niche`` is True for
+    ``Option`` of a reference: it is laid out as one pointer, null = None
+    (spec 8.3).  ``?*T`` is not an ``EnumType``: it stays the nullable raw
+    pointer ``RawPtrType(nullable=True)``, which has the same niche layout
+    and which every enum operation treats as ``Option(*T)`` (see
+    ``is_enum_like``)."""
 
     name: str
     declared_linear: bool = False
@@ -300,7 +326,13 @@ class EnumType(Type):
     assoc: dict[str, object] = field(default_factory=dict)
     span: "Span | None" = None
     module: object = None
+    builtin: str = ""
+    args: tuple = ()
+    niche: bool = False
     uid: int = field(default_factory=_next_uid)
+    # Cached by ``enum_layout`` once the variants are complete.
+    layout_cache: "EnumLayout | None" = None
+    layout_known: bool = False
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):
@@ -317,12 +349,133 @@ class EnumType(Type):
     __hash__ = object.__hash__
 
 
+# Variant indices of the built-in enums (decisions D-067).
+SOME_VARIANT = 0
+NONE_VARIANT = 1
+OK_VARIANT = 0
+ERR_VARIANT = 1
+
+
+def option_name(payload: Type) -> str:
+    """``?T`` as written; a payload that is itself an error union is
+    parenthesized (``?(E!T)``)."""
+    if isinstance(payload, EnumType) and payload.builtin == "Result":
+        return "?(" + str(payload) + ")"
+    return "?" + str(payload)
+
+
+def result_name(ok: Type, err: Type) -> str:
+    e = str(err)
+    if isinstance(err, EnumType) and (err.builtin == "Result" or err.builtin == "Option"):
+        e = "(" + e + ")"
+    o = str(ok)
+    if isinstance(ok, EnumType) and ok.builtin == "Result":
+        o = "(" + o + ")"
+    return e + "!" + o
+
+
+def make_option(payload: Type) -> EnumType:
+    """A new ``Option(payload)`` instance (sema memoizes them per program)."""
+    et = EnumType(name=option_name(payload), builtin="Option", args=(payload,), tag_type=U8)
+    et.variants = [EnumVariant("Some", payload), EnumVariant("None", None)]
+    et.niche = isinstance(payload, RefType)
+    return et
+
+
+def make_result(ok: Type, err: Type) -> EnumType:
+    """A new ``Result(ok, err)`` instance (``err!ok``)."""
+    et = EnumType(name=result_name(ok, err), builtin="Result", args=(ok, err), tag_type=U8)
+    et.variants = [EnumVariant("Ok", ok), EnumVariant("Err", err)]
+    return et
+
+
+def is_option(t: Type | None) -> bool:
+    """``?T``: a built-in Option, or the nullable raw pointer ``?*T``."""
+    if isinstance(t, EnumType):
+        return t.builtin == "Option"
+    return isinstance(t, RawPtrType) and t.nullable
+
+
+def is_result(t: Type | None) -> bool:
+    return isinstance(t, EnumType) and t.builtin == "Result"
+
+
+def is_enum_like(t: Type | None) -> bool:
+    """Types with variants: enums and ``?*T`` (= ``Option(*T)``)."""
+    return isinstance(t, EnumType) or (isinstance(t, RawPtrType) and t.nullable)
+
+
+def variant_count(t: Type) -> int:
+    if isinstance(t, EnumType):
+        return len(t.variants)
+    if isinstance(t, RawPtrType) and t.nullable:
+        return 2
+    return 0
+
+
+def variant_name(t: Type, k: int) -> str:
+    if isinstance(t, EnumType):
+        return t.variants[k].name
+    if k == SOME_VARIANT:
+        return "Some"
+    return "None"
+
+
+def variant_payload(t: Type, k: int) -> Type | None:
+    """The payload type of variant ``k`` of ``t`` (None for a unit variant).
+    The payload of ``?*T``'s ``Some`` is the non-null ``*T``."""
+    if isinstance(t, EnumType):
+        return t.variants[k].payload
+    if isinstance(t, RawPtrType) and t.nullable and k == SOME_VARIANT:
+        return RawPtrType(t.pointee, t.mut, False)
+    return None
+
+
+def variant_index_of(t: Type, name: str) -> int | None:
+    if isinstance(t, EnumType):
+        return t.variant_index(name)
+    if isinstance(t, RawPtrType) and t.nullable:
+        if name == "Some":
+            return SOME_VARIANT
+        if name == "None":
+            return NONE_VARIANT
+    return None
+
+
+def tag_type_of(t: Type) -> IntType:
+    """The integer type of ``t``'s discriminant (``cir.Discriminant``)."""
+    if isinstance(t, EnumType) and t.tag_type is not None:
+        return t.tag_type
+    return U8
+
+
+def is_niche(t: Type) -> bool:
+    """Laid out as one pointer, null = the second variant (``None``)."""
+    if isinstance(t, EnumType):
+        return t.niche
+    return isinstance(t, RawPtrType) and t.nullable
+
+
+def default_tag_type(n_variants: int) -> IntType:
+    if n_variants <= 256:
+        return U8
+    if n_variants <= 65536:
+        return U16
+    return U32
+
+
 # ---------------------------------------------------------------------------
 # Kind computation
 
 
 def is_linear(t: Type) -> bool:
-    """True if values of ``t`` must be consumed exactly once (spec 3, 4.5)."""
+    """True if values of ``t`` must be consumed exactly once (spec 3, 4.5).
+
+    ``visiting`` (here and in the other kind queries) holds every nominal
+    type already explored by this query and is never emptied: one reached
+    again -- through a pointer cycle, or a second time in a struct whose
+    fields share a type -- adds nothing, because a True anywhere ends the
+    whole query.  So each query is linear in the number of types."""
     return _is_linear(t, set())
 
 
@@ -333,20 +486,14 @@ def _is_linear(t: Type, visiting: set[int]) -> bool:
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        try:
-            return any(_is_linear(f.ty, visiting) for f in t.fields)
-        finally:
-            visiting.discard(t.uid)
+        return any(_is_linear(f.ty, visiting) for f in t.fields)
     if isinstance(t, EnumType):
         if t.declared_linear:
             return True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        try:
-            return any(v.payload is not None and _is_linear(v.payload, visiting) for v in t.variants)
-        finally:
-            visiting.discard(t.uid)
+        return any(v.payload is not None and _is_linear(v.payload, visiting) for v in t.variants)
     if isinstance(t, TupleType):
         return any(_is_linear(e, visiting) for e in t.elems)
     if isinstance(t, ArrayType):
@@ -381,18 +528,12 @@ def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        try:
-            return any(_contains_mut_ref(f.ty, visiting) for f in t.fields)
-        finally:
-            visiting.discard(t.uid)
+        return any(_contains_mut_ref(f.ty, visiting) for f in t.fields)
     if isinstance(t, EnumType):
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        try:
-            return any(v.payload is not None and _contains_mut_ref(v.payload, visiting) for v in t.variants)
-        finally:
-            visiting.discard(t.uid)
+        return any(v.payload is not None and _contains_mut_ref(v.payload, visiting) for v in t.variants)
     if isinstance(t, TupleType):
         return any(_contains_mut_ref(e, visiting) for e in t.elems)
     if isinstance(t, ArrayType):
@@ -412,18 +553,12 @@ def _contains_ref(t: Type, visiting: set[int]) -> bool:
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        try:
-            return any(_contains_ref(f.ty, visiting) for f in t.fields)
-        finally:
-            visiting.discard(t.uid)
+        return any(_contains_ref(f.ty, visiting) for f in t.fields)
     if isinstance(t, EnumType):
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        try:
-            return any(v.payload is not None and _contains_ref(v.payload, visiting) for v in t.variants)
-        finally:
-            visiting.discard(t.uid)
+        return any(v.payload is not None and _contains_ref(v.payload, visiting) for v in t.variants)
     if isinstance(t, TupleType):
         return any(_contains_ref(e, visiting) for e in t.elems)
     if isinstance(t, ArrayType):
@@ -462,77 +597,33 @@ def is_zero_sized(t: Type) -> bool:
 # Layout (decisions D-010; 64-bit targets only)
 
 
+def _int_align(bits: int) -> int:
+    if bits <= 8:
+        return 1
+    if bits <= 16:
+        return 2
+    if bits <= 32:
+        return 4
+    if bits <= 64:
+        return 8
+    return 16
+
+
+class SizeAlign:
+    """A size and an alignment in bytes; both -1 if the type has no runtime
+    layout (yet)."""
+
+    def __init__(self, size: int, align: int):
+        self.size = size
+        self.align = align
+
+
+NO_LAYOUT = SizeAlign(-1, -1)
+
+
 def align_of(t: Type) -> int:
     """ABI alignment in bytes, or -1 if ``t`` has no runtime layout yet."""
-    if isinstance(t, IntType):
-        if t.bits <= 8:
-            return 1
-        if t.bits <= 16:
-            return 2
-        if t.bits <= 32:
-            return 4
-        if t.bits <= 64:
-            return 8
-        return 16
-    if isinstance(t, BoolType):
-        return 1
-    if isinstance(t, FloatType):
-        return t.bits // 8
-    if isinstance(t, (RefType, RawPtrType, SliceType, FnType)):
-        return POINTER_BITS // 8
-    if isinstance(t, (VoidType, NeverType)):
-        return 1
-    if isinstance(t, StructType):
-        best = 1
-        for f in t.fields:
-            a = align_of(f.ty)
-            if a < 0:
-                return -1
-            if a > best:
-                best = a
-        return best
-    if isinstance(t, TupleType):
-        best = 1
-        for e in t.elems:
-            a = align_of(e)
-            if a < 0:
-                return -1
-            if a > best:
-                best = a
-        return best
-    if isinstance(t, ArrayType):
-        return align_of(t.elem)
-    return -1
-
-
-def struct_field_order(st: StructType) -> list[int]:
-    """Declaration indices in memory order: descending alignment, stable for
-    equal alignment; declaration order for ``repr_c`` structs (D-010)."""
-    n = len(st.fields)
-    order: list[int] = []
-    if st.repr_c:
-        for i in range(n):
-            order.append(i)
-        return order
-    aligns: list[int] = []
-    for f in st.fields:
-        aligns.append(align_of(f.ty))
-    distinct: list[int] = []
-    for a in aligns:
-        if a not in distinct:
-            distinct.append(a)
-    distinct.sort(reverse=True)
-    for a in distinct:
-        for i in range(n):
-            if aligns[i] == a:
-                order.append(i)
-    return order
-
-
-def _round_up(n: int, align: int) -> int:
-    if align <= 1:
-        return n
-    return (n + align - 1) // align * align
+    return layout_of(t).align
 
 
 def size_of(t: Type) -> int:
@@ -540,40 +631,175 @@ def size_of(t: Type) -> int:
     runtime layout yet.  Matches the LLVM layout codegen emits: structs in
     ``struct_field_order``, tuples in declaration order, each field at its
     alignment."""
+    return layout_of(t).size
+
+
+def layout_of(t: Type) -> SizeAlign:
+    """Size and alignment of ``t`` in one pass over the type.  Structs and
+    enums cache their layout (``StructType.layout_info``,
+    ``EnumType.layout_cache``), so the work is linear in the number of
+    distinct types even for deeply nested ``????T`` or struct chains (each
+    level would otherwise compute its payload's layout once for the size and
+    once for the alignment).  Layouts are only asked for once every struct
+    and enum is complete (sema's ``layout_ready``, then codegen)."""
     if isinstance(t, IntType):
-        return _round_up((t.bits + 7) // 8, align_of(t))
+        a = _int_align(t.bits)
+        return SizeAlign(_round_up((t.bits + 7) // 8, a), a)
     if isinstance(t, BoolType):
-        return 1
+        return SizeAlign(1, 1)
     if isinstance(t, FloatType):
-        return t.bits // 8
+        return SizeAlign(t.bits // 8, t.bits // 8)
     if isinstance(t, (RefType, RawPtrType, FnType)):
-        return POINTER_BITS // 8
+        return SizeAlign(POINTER_BITS // 8, POINTER_BITS // 8)
     if isinstance(t, SliceType):
-        return 2 * (POINTER_BITS // 8)
+        return SizeAlign(2 * (POINTER_BITS // 8), POINTER_BITS // 8)
     if isinstance(t, (VoidType, NeverType)):
-        return 0
-    if isinstance(t, (StructType, TupleType)):
-        elems: list[Type] = []
-        if isinstance(t, StructType):
-            for i in struct_field_order(t):
-                elems.append(t.fields[i].ty)
-        else:
-            for e in t.elems:
-                elems.append(e)
-        offset = 0
-        for e in elems:
-            a = align_of(e)
-            sz = size_of(e)
-            if a < 0 or sz < 0:
-                return -1
-            offset = _round_up(offset, a) + sz
-        return _round_up(offset, align_of(t))
+        return SizeAlign(0, 1)
+    if isinstance(t, StructType):
+        info = struct_layout_info(t)
+        return SizeAlign(info.size, info.align)
+    if isinstance(t, TupleType):
+        parts: list[SizeAlign] = []
+        for e in t.elems:
+            parts.append(layout_of(e))
+        return _record_layout(parts)
     if isinstance(t, ArrayType):
-        sz = size_of(t.elem)
-        if sz < 0:
-            return -1
-        return t.length * sz
-    return -1
+        el = layout_of(t.elem)
+        if el.size < 0 or el.align < 0:
+            return NO_LAYOUT
+        return SizeAlign(t.length * el.size, el.align)
+    if isinstance(t, EnumType):
+        lay = enum_layout(t)
+        if lay is None:
+            return NO_LAYOUT
+        return SizeAlign(lay.size, lay.align)
+    return NO_LAYOUT
+
+
+def _record_layout(parts: list[SizeAlign]) -> SizeAlign:
+    """Fields laid out in the given order, each at its alignment."""
+    offset = 0
+    best = 1
+    for p in parts:
+        if p.size < 0 or p.align < 0:
+            return NO_LAYOUT
+        offset = _round_up(offset, p.align) + p.size
+        if p.align > best:
+            best = p.align
+    return SizeAlign(_round_up(offset, best), best)
+
+
+class EnumLayout:
+    """Memory layout of a tagged enum (spec 8.3, decisions D-067): the tag
+    (``tag_type``) at offset 0, then the payload area -- ``units`` integers
+    of ``unit_bits`` bits each (``unit_bits // 8`` = the largest payload
+    alignment) at ``payload_offset`` -- so the LLVM type is the literal
+    struct ``{ iTAG, [units x iUNIT] }`` (just ``{ iTAG }`` without
+    payload bytes).  A niche enum (``is_niche``) is one pointer instead."""
+
+    def __init__(self, tag: IntType, unit_bits: int, units: int, payload_offset: int,
+                 size: int, align: int):
+        self.tag = tag
+        self.unit_bits = unit_bits
+        self.units = units
+        self.payload_offset = payload_offset
+        self.size = size
+        self.align = align
+
+
+def enum_layout(t: EnumType) -> EnumLayout | None:
+    """The layout of ``t``, or None if a payload has no layout yet (cached
+    on ``t``, see ``layout_of``)."""
+    if t.layout_known:
+        return t.layout_cache
+    lay = _compute_enum_layout(t)
+    t.layout_cache = lay
+    t.layout_known = True
+    return lay
+
+
+def _compute_enum_layout(t: EnumType) -> EnumLayout | None:
+    tag = tag_type_of(t)
+    tag_lay = layout_of(tag)
+    if t.niche:
+        n = POINTER_BITS // 8
+        return EnumLayout(tag, 0, 0, 0, n, n)
+    payload_align = 1
+    payload_size = 0
+    for v in t.variants:
+        if v.payload is None:
+            continue
+        pl = layout_of(v.payload)
+        if pl.align < 0 or pl.size < 0:
+            return None
+        if pl.align > payload_align:
+            payload_align = pl.align
+        if pl.size > payload_size:
+            payload_size = pl.size
+    if payload_size == 0:
+        return EnumLayout(tag, 0, 0, 0, tag_lay.size, tag_lay.align)
+    units = (payload_size + payload_align - 1) // payload_align
+    offset = _round_up(tag_lay.size, payload_align)
+    align = tag_lay.align
+    if payload_align > align:
+        align = payload_align
+    size = _round_up(offset + units * payload_align, align)
+    return EnumLayout(tag, payload_align * 8, units, offset, size, align)
+
+
+class StructLayoutInfo:
+    """``order``: declaration indices in memory order; ``size``/``align``
+    in bytes (-1 without a layout).  Cached on ``StructType.layout_info``."""
+
+    def __init__(self, order: list[int], size: int, align: int):
+        self.order = order
+        self.size = size
+        self.align = align
+
+
+def struct_layout_info(st: StructType) -> StructLayoutInfo:
+    if st.layout_info is not None:
+        return st.layout_info
+    fields: list[SizeAlign] = []
+    for f in st.fields:
+        fields.append(layout_of(f.ty))
+    n = len(st.fields)
+    order: list[int] = []
+    if st.repr_c:
+        for i in range(n):
+            order.append(i)
+    else:
+        distinct: list[int] = []
+        for fl in fields:
+            if fl.align not in distinct:
+                distinct.append(fl.align)
+        distinct.sort(reverse=True)
+        for a in distinct:
+            for i in range(n):
+                if fields[i].align == a:
+                    order.append(i)
+    parts: list[SizeAlign] = []
+    for i in order:
+        parts.append(fields[i])
+    whole = _record_layout(parts)
+    info = StructLayoutInfo(order, whole.size, whole.align)
+    st.layout_info = info
+    return info
+
+
+def struct_field_order(st: StructType) -> list[int]:
+    """Declaration indices in memory order: descending alignment, stable for
+    equal alignment; declaration order for ``repr_c`` structs (D-010)."""
+    order: list[int] = []
+    for i in struct_layout_info(st).order:
+        order.append(i)
+    return order
+
+
+def _round_up(n: int, align: int) -> int:
+    if align <= 1:
+        return n
+    return (n + align - 1) // align * align
 
 
 def is_plain_data(t: Type) -> bool:

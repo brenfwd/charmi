@@ -53,6 +53,10 @@ base ``r``, so it never conflicts with the loan ``r`` holds on its referent):
   (``&mut``): B002
 * ``RawAddr(p)`` (``.ptr`` of an array) creates no loan: raw pointers are
   not tracked (using one is unsafe); it is checked as a read of ``p``
+* ``Discriminant(p)`` is a read of ``p``; a payload place ``e.<k>`` is a
+  part of ``e`` (prefix overlap); ``MakeEnum`` holds its payload's loans and
+  ``IndexRef(ptr, i)`` (``xs.get(i)``) those of ``ptr`` (decisions D-070,
+  D-072)
 * ``StorageDead(l)`` while a loan on ``l``'s own storage is live: B003
 * ``Return`` while the returned value or SINK holds a loan on a temporary's
   own storage (temporaries have no StorageDead): B003 at the return
@@ -134,6 +138,14 @@ def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int]) -> None:
             ref_pointees(e, out, visiting)
     elif isinstance(ty, T.ArrayType):
         ref_pointees(ty.elem, out, visiting)
+    elif isinstance(ty, T.EnumType):
+        if ty.uid in visiting:
+            return
+        visiting.add(ty.uid)
+        for v in ty.variants:
+            if v.payload is not None:
+                ref_pointees(v.payload, out, visiting)
+        visiting.discard(ty.uid)
 
 
 def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
@@ -159,6 +171,17 @@ def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
         return False
     if isinstance(container, T.ArrayType):
         return has_component(container.elem, ty, visiting)
+    if isinstance(container, T.EnumType):
+        if container.uid in visiting:
+            return False
+        visiting.add(container.uid)
+        found2 = False
+        for v in container.variants:
+            if v.payload is not None and has_component(v.payload, ty, visiting):
+                found2 = True
+                break
+        visiting.discard(container.uid)
+        return found2
     return False
 
 
@@ -295,7 +318,14 @@ class _FnChecker:
         if isinstance(rv, cir.MakeSlice):
             # The slice points where `ptr` points (decisions D-058).
             return self.ptr_loans(h, rv.ptr)
-        if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast)):
+        if isinstance(rv, cir.MakeEnum):
+            if rv.payload is None:
+                return set()
+            return self.operand_loans(h, rv.payload)
+        if isinstance(rv, cir.IndexRef):
+            # `&xs[i]` points into what `ptr` points to (decisions D-072).
+            return self.ptr_loans(h, rv.ptr)
+        if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp)):
             return set()
         raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -439,6 +469,17 @@ class _FnChecker:
             uses.append(rv.place.local)
         elif isinstance(rv, cir.BitCast):
             self.operand_use(rv.operand, uses)
+        elif isinstance(rv, cir.MakeEnum):
+            if rv.payload is not None:
+                self.operand_use(rv.payload, uses)
+        elif isinstance(rv, cir.Discriminant):
+            uses.append(rv.place.local)
+        elif isinstance(rv, cir.IndexRef):
+            self.operand_use(rv.ptr, uses)
+            self.operand_use(rv.index, uses)
+        elif isinstance(rv, cir.OverflowOp):
+            self.operand_use(rv.lhs, uses)
+            self.operand_use(rv.rhs, uses)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -684,6 +725,19 @@ class _FnChecker:
             self.check_access(rv.place, READ, live_loans, span, reserved)
         elif isinstance(rv, cir.BitCast):
             self.check_operand(rv.operand, live_loans, span, reserved)
+        elif isinstance(rv, cir.MakeEnum):
+            if rv.payload is not None:
+                self.check_operand(rv.payload, live_loans, span, reserved)
+        elif isinstance(rv, cir.Discriminant):
+            self.check_access(rv.place, READ, live_loans, span, reserved)
+        elif isinstance(rv, cir.IndexRef):
+            self.check_operand(rv.ptr, live_loans, span, reserved)
+            self.check_operand(rv.index, live_loans, span, reserved)
+        elif isinstance(rv, cir.OverflowOp):
+            self.check_operand(rv.lhs, live_loans, span, reserved)
+            self.check_operand(rv.rhs, live_loans, span, reserved)
+        else:
+            raise TypeError(f"unknown rvalue {rv!r}")
 
     def check_activation(self, h: dict[int, set[int]], inst: cir.Call, before: set[int]) -> None:
         """A call consuming the temporary of a reserved receiver borrow

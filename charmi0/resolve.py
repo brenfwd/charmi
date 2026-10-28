@@ -8,8 +8,9 @@ stages share one definition of shadowing.
 
 Symbols are plain classes.  Sema fills in the "result" fields
 (``FnSymbol.hfn``, ``ExternFnSymbol.hext``, ``ConstSymbol.value``) as it
-checks declarations; ``types.StructType.assoc`` maps associated-item names to
-``FnSymbol`` / ``ConstSymbol`` objects created by sema for struct bodies.
+checks declarations; ``types.StructType.assoc`` / ``types.EnumType.assoc``
+map associated-item names to ``FnSymbol`` / ``ConstSymbol`` objects created
+by sema for struct and enum bodies.
 """
 
 from __future__ import annotations
@@ -39,12 +40,12 @@ class Symbol:
 
 
 class FnSymbol(Symbol):
-    """A Charmi function (top-level or associated with a struct)."""
+    """A Charmi function (top-level or associated with a struct or enum)."""
 
     def __init__(self, name: str, name_span: Span, decl: ast.FnDecl,
-                 owner: T.StructType | None, qual_name: str):
+                 owner: T.Type | None, qual_name: str):
         super().__init__(name, name_span, decl)
-        self.owner = owner  # struct whose body declares the fn, or None
+        self.owner = owner  # struct or enum whose body declares the fn, or None
         self.qual_name = qual_name  # "ok", "Ticket.redeem"
         self.hfn = None  # hir.HFunction, set by sema once the signature is known
         # "value" | "ref" | "mut" if the first param is `self: Self/&Self/&mut Self`
@@ -100,7 +101,7 @@ class ConstSymbol(Symbol):
     """A ``const`` item (top-level or inside a struct body)."""
 
     def __init__(self, name: str, name_span: Span, decl: ast.ConstDecl,
-                 owner: T.StructType | None, qual_name: str):
+                 owner: T.Type | None, qual_name: str):
         super().__init__(name, name_span, decl)
         self.owner = owner
         self.qual_name = qual_name
@@ -108,6 +109,8 @@ class ConstSymbol(Symbol):
         self.value: ConstValue | None = None
         # The nominal struct type created by this const (`const P = struct {...}`).
         self.struct: T.StructType | None = None
+        # The nominal enum type created by this const (`const E = enum {...}`).
+        self.enum: T.EnumType | None = None
 
 
 class ImportSymbol(Symbol):

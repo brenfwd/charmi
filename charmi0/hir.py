@@ -17,7 +17,17 @@ explicit; lowering never has to consult the AST or re-derive types:
 * integer literals have a concrete integer type; constant expressions have
   been folded to literals;
 * implicit coercions are explicit ``HCoerce`` nodes;
-* arithmetic ops carry their checked/wrapping flavour in ``op``.
+* arithmetic ops carry their checked/wrapping flavour in ``op``;
+* phase 2b (decisions D-067..D-072): enum values are built by
+  ``HMakeEnum`` (``Some(x)``, ``E.B(x)``, ``.A``, and spec 3.4's ``T`` to
+  ``?T`` coercion); ``match`` is ``HMatch`` whose arms list or-free pattern
+  alternatives (sema expands ``p | q``, proves exhaustiveness and
+  reachability); ``e?`` / ``try e`` is desugared by sema into an ``HMatch``
+  whose failure arm is an ``HReturn`` at the ``?``; ``is_some()`` and
+  friends are an ``HMatch`` on a reference; ``xs.get(i)``,
+  ``U.try_from(x)``, ``x.truncate(U)`` and ``a.checked_add(b)`` are
+  ``HIndexGet`` / ``HIntConvert`` / ``HCheckedArith``, ``xs.slice(a, b)``
+  ``HSliceGet``.
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*; everything else is a value.  Lowering decides copy vs move from the
@@ -32,7 +42,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .diagnostics import Span
-from .types import StructType, Type
+from .types import EnumType, StructType, Type
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +89,7 @@ class HFunction:
     is_unsafe: bool = False
     is_pub: bool = False
     is_export: bool = False  # @export / main: external linkage
-    owner: StructType | None = None  # struct whose body declares this fn
+    owner: Type | None = None  # struct or enum whose body declares this fn
     locals: list[HLocal] = field(default_factory=list)  # every local incl. params
 
     def __repr__(self) -> str:
@@ -93,6 +103,8 @@ class HProgram:
     structs: list[StructType]
     main: HFunction | None
     link_libs: list[str] = field(default_factory=list)
+    # User enums and the built-in Option/Result instances, in creation order.
+    enums: list[EnumType] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +259,93 @@ class HBitCast(HExpr):
 
 
 @dataclass(eq=False)
+class HMakeEnum(HExpr):
+    """Variant ``variant`` of the enum ``ty`` (an ``EnumType``) with its
+    payload (None for a unit variant): ``Some(x)``, ``Ok(v)``, ``E.B(x)``,
+    ``E.A``, ``.A``, and the ``T -> ?T`` coercion (spec 3.4).  Values of the
+    nullable pointer ``?*T`` are never built this way: ``Some(p)`` is an
+    ``HCoerce("ptr")`` and ``None`` an ``HNullLit`` (decisions D-067)."""
+
+    variant: int
+    payload: HExpr | None
+
+
+@dataclass(eq=False)
+class HMatchArm:
+    """One arm: ``pats`` are its or-free alternatives (``p | q`` expanded
+    by sema, in order), all binding the same ``HLocal`` objects; ``body`` is
+    evaluated with those bindings in scope."""
+
+    pats: list["HPattern"]
+    body: HExpr
+    span: Span
+
+
+@dataclass(eq=False)
+class HMatch(HExpr):
+    """``match scrutinee { arms }``.  Sema has proved the arms exhaustive
+    and each alternative reachable (decisions D-068; arms for uninhabited
+    payloads may be absent or present, D-073), so lowering may assume that
+    a value that matches no earlier alternative matches the last one.
+
+    ``ref_mode`` "" matches by value: ``scrutinee`` is the matched value (a
+    place, or a value lowering puts in a temporary); patterns move or copy
+    its parts into their bindings and consume the rest (a linear value bound
+    to ``_`` is discarded, L006).  ``ref_mode`` "ref" / "mut" matches through
+    a reference (``match &x``, ``match r``, decisions D-069): ``scrutinee``
+    is the referent place (an ``HDeref``), bindings are ``&T`` / ``&mut T``
+    references to the parts and nothing is consumed.  ``match_span`` is the
+    ``match`` keyword (L003 at the join) or the ``?`` of a desugared try."""
+
+    scrutinee: HExpr
+    arms: list[HMatchArm]
+    match_span: Span
+    ref_mode: str = ""
+
+
+@dataclass(eq=False)
+class HIndexGet(HExpr):
+    """``xs.get(i)`` (spec 5.3): ``Some(&xs[i])`` if ``index < len`` else
+    ``None``; ``ty`` is ``?&T``.  ``base`` is a ``&[N]T`` or a ``[]T`` value,
+    ``index`` a ``usize``."""
+
+    base: HExpr
+    index: HExpr
+
+
+@dataclass(eq=False)
+class HSliceGet(HExpr):
+    """``xs.slice(lo, hi)`` (spec 5.3): ``Some(xs[lo..hi])`` if ``lo <= hi <=
+    len`` else ``None``; ``ty`` is ``?[]T``.  ``base`` as in ``HIndexGet``."""
+
+    base: HExpr
+    lo: HExpr
+    hi: HExpr
+
+
+@dataclass(eq=False)
+class HIntConvert(HExpr):
+    """``U.try_from(x)`` (``kind`` "try_from", ``ty`` ``?U``: ``None`` if
+    the value of ``x`` does not fit in ``U``) or ``x.truncate(U)`` (``kind``
+    "truncate", ``ty`` ``U``: the value wrapped modulo 2^bits(U)).  ``expr``
+    is an integer (spec 5.2; decisions D-072)."""
+
+    kind: str
+    expr: HExpr
+
+
+@dataclass(eq=False)
+class HCheckedArith(HExpr):
+    """``a.checked_add(b)`` and ``checked_sub/mul/div/rem``: ``op`` in
+    {"add", "sub", "mul", "div", "rem"}; ``ty`` is ``?T`` with ``T`` the
+    operand type; ``None`` on overflow (and division by zero or MIN / -1)."""
+
+    op: str
+    lhs: HExpr
+    rhs: HExpr
+
+
+@dataclass(eq=False)
 class HCall(HExpr):
     func: "HFunction | HExtern"
     args: list[HExpr]  # receiver first for desugared method calls
@@ -304,9 +403,10 @@ class HCast(HExpr):
 class HCoerce(HExpr):
     """Implicit coercion of ``expr`` to ``ty``.  kind in
     {"never" (never -> any), "mut_to_shared" (&mut T -> &T),
-     "ptr" (raw pointer weakening: ``*mut T -> *T``, ``*T -> ?*T``, D-060),
-     "to_optional", "range_to_int" (later phases)}.
-    ``&[N]T -> []T`` is an ``HMakeSlice``, not an HCoerce."""
+     "ptr" (raw pointer weakening: ``*mut T -> *T``, ``*T -> ?*T``, D-060;
+     also ``Some(p)`` of a ``?*T``, D-067), "range_to_int" (phase 3)}.
+    ``&[N]T -> []T`` is an ``HMakeSlice`` and ``T -> ?T`` an ``HMakeEnum``,
+    not HCoerces."""
 
     expr: HExpr
     kind: str
@@ -409,7 +509,10 @@ class HExprStmt(HStmt):
 
 
 # ---------------------------------------------------------------------------
-# Patterns (irrefutable in checkpoint 1: let bindings and struct destructuring)
+# Patterns.  ``ty`` is the type of the value the pattern matches (in a
+# by-reference match: of the referent part, decisions D-069).  ``let``
+# patterns are irrefutable (sema checks it); ``match`` alternatives are
+# or-free (sema expands ``p | q``).
 
 
 @dataclass(eq=False)
@@ -420,7 +523,27 @@ class HPattern:
 
 @dataclass(eq=False)
 class HPatBind(HPattern):
+    """Binds the matched part: ``local.ty`` is ``ty`` (by value) or a
+    reference to it (by-reference match)."""
+
     local: HLocal
+
+
+@dataclass(eq=False)
+class HPatLit(HPattern):
+    """An integer (also char/byte, negative) or bool literal, or a constant
+    of such a type: matches values equal to ``value`` (bool as 0/1)."""
+
+    value: int
+
+
+@dataclass(eq=False)
+class HPatVariant(HPattern):
+    """Variant ``variant`` of the enum-like ``ty`` (an ``EnumType`` or
+    ``?*T``); ``sub`` matches its payload (None exactly for unit variants)."""
+
+    variant: int
+    sub: "HPattern | None"
 
 
 @dataclass(eq=False)

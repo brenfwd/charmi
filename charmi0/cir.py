@@ -10,16 +10,22 @@ Model (MIR-like):
   too (``Local.kind``).
 * A **place** is a local plus projections (``ProjField(index)`` of a
   struct, tuple or slice, ``ProjIndex(index)`` -- a constant array element,
-  ``ProjDeref()``): ``%s.1``, ``(*%r).0``, ``%xs[2]``.  The two halves of a
+  ``ProjVariant(index)`` -- the payload of an enum variant, ``ProjDeref()``):
+  ``%s.1``, ``(*%r).0``, ``%xs[2]``, ``%o.<Some>``.  The two halves of a
   slice ``{ptr, len}`` are ``ProjField(0)`` (``*T``) and ``ProjField(1)``
-  (``usize``).
+  (``usize``).  A ``ProjVariant(k)`` place is only used where the enum is
+  known to hold variant ``k`` (after a ``Discriminant`` test, or in the
+  last alternative of an exhaustive match); the payload of ``?*T``'s
+  ``Some`` is the pointer itself, typed ``*T``.
 * An **operand** is ``Copy(place)``, ``Move(place)`` or ``Const(value, ty)``.
   Every use of a local's value is explicitly tagged; lowering chooses ``Copy``
   iff ``types.is_copyable(place_ty)``.
 * **Rvalues** compute a value: ``Use``, ``Ref`` (borrow), ``RawAddr`` (raw
   address, no loan), ``BinOp``, ``UnOp``, ``Cast``, ``BitCast``,
   ``MakeStruct``, ``MakeAggregate`` (tuples, arrays), ``RepeatArray``,
-  ``MakeSlice``.  Calls are ``Call`` instructions.
+  ``MakeSlice``, and from phase 2b ``MakeEnum``, ``Discriminant``,
+  ``IndexRef`` (``&xs[i]`` after a bounds test) and ``OverflowOp``
+  (``(wrapped, overflowed)``).  Calls are ``Call`` instructions.
 * **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
   ``Discard``, ``Destructure``.
 * **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
@@ -47,7 +53,12 @@ Scope/linearity protocol (what lowering guarantees, what checkers rely on):
 * ``Destructure(place, span)`` marks that every *remaining* part of a struct
   place is consumed by a destructuring pattern (after the bound fields were
   moved out by preceding Assigns).  L006 if any linear part is still Live
-  (a linear field bound to ``_``).
+  (a linear field bound to ``_``): reported at ``wild_spans[i]`` (the
+  ``_`` pattern) for a part under field ``i`` of the place that the pattern
+  left to a ``_``, else at ``span``.  On an enum place it carries the
+  ``variant`` the place is known to hold, whose payload is copyable or
+  absent (a non-copyable payload is consumed by moving it out whole:
+  ``Move(e.<k>)`` consumes the enum ``e``, decisions D-070).
 * Blocks carry ``merge_span`` when they are join points of a branching
   construct (``if``/``match``/``and``/``or``/loop exit): the linearity checker
   reports L003 there.  Loop header blocks have ``loop_span`` (the loop
@@ -101,11 +112,20 @@ class ProjIndex:
 
 
 @dataclass(frozen=True)
+class ProjVariant:
+    """The payload of variant ``index`` of an enum (or ``?*T``) place,
+    valid only where the place holds that variant (decisions D-070)."""
+
+    index: int
+    name: str = ""
+
+
+@dataclass(frozen=True)
 class ProjDeref:
     pass
 
 
-Projection = ProjField | ProjIndex | ProjDeref
+Projection = ProjField | ProjIndex | ProjVariant | ProjDeref
 
 
 @dataclass(frozen=True)
@@ -121,6 +141,9 @@ class Place:
 
     def index(self, index: int) -> "Place":
         return Place(self.local, self.proj + (ProjIndex(index),))
+
+    def variant(self, index: int, name: str = "") -> "Place":
+        return Place(self.local, self.proj + (ProjVariant(index, name),))
 
     @property
     def has_deref(self) -> bool:
@@ -268,8 +291,50 @@ class MakeSlice:
     len: Operand
 
 
+@dataclass(frozen=True)
+class MakeEnum:
+    """Variant ``variant`` of the enum ``ty`` with ``payload`` (None for a
+    unit variant).  ``ty`` is an ``EnumType`` (``?*T`` values are made by
+    ``Cast`` / a null ``Const``)."""
+
+    ty: Type
+    variant: int
+    payload: Operand | None
+
+
+@dataclass(frozen=True)
+class Discriminant:
+    """The variant index of the enum (or ``?*T``) in ``place``, as a value
+    of ``types.tag_type_of(place type)``.  A read of ``place``."""
+
+    place: Place
+
+
+@dataclass(frozen=True)
+class IndexRef:
+    """``&(*ptr)[index]``: a ``&T`` to element ``index`` of the array a
+    ``&[N]T`` ``ptr`` points to, or of the slice ``ptr`` (a ``[]T``).  No
+    bounds check: lowering emits it only where ``index < len`` was tested
+    (``xs.get(i)``).  Its loans are those of ``ptr``."""
+
+    ty: Type
+    ptr: Operand
+    index: Operand
+
+
+@dataclass(frozen=True)
+class OverflowOp:
+    """``op`` in {"add", "sub", "mul"} on integers of type ``ty``: the tuple
+    ``(wrapped result, overflowed: bool)`` (``a.checked_add(b)``)."""
+
+    op: str
+    lhs: Operand
+    rhs: Operand
+    ty: Type
+
+
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
-          | RepeatArray | MakeSlice)
+          | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp)
 
 
 # ---------------------------------------------------------------------------
@@ -315,8 +380,14 @@ class Discard:
 
 @dataclass(eq=False)
 class Destructure:
+    """``variant`` >= 0 for an enum place: the variant it holds.
+    ``wild_spans`` maps a field index of ``place`` to the ``_`` sub-pattern
+    that leaves it (where L006 for a linear part under it is reported)."""
+
     place: Place
     span: Span | None = None
+    variant: int = -1
+    wild_spans: dict[int, Span] = field(default_factory=dict)
 
 
 Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure
@@ -451,6 +522,12 @@ def projected_type(ty: Type, p: Projection) -> Type:
         if isinstance(ty, T.ArrayType):
             return ty.elem
         raise TypeError(f"index projection on {ty}")
+    if isinstance(p, ProjVariant):
+        if T.is_enum_like(ty) and 0 <= p.index < T.variant_count(ty):
+            pt = T.variant_payload(ty, p.index)
+            if pt is not None:
+                return pt
+        raise TypeError(f"variant projection {p.index} on {ty}")
     if isinstance(ty, StructType):
         return ty.fields[p.index].ty
     if isinstance(ty, T.TupleType):
@@ -468,6 +545,7 @@ class Program:
     externs: list[ExternFn]
     structs: list[StructType]
     link_libs: list[str] = field(default_factory=list)
+    enums: list[T.EnumType] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +597,8 @@ def fmt_place(fn: Function, p: Place) -> str:
             s = f"(*{s})"
         elif isinstance(pr, ProjIndex):
             s = f"{s}[{pr.index}]"
+        elif isinstance(pr, ProjVariant):
+            s = f"{s}.<{pr.name or pr.index}>"
         else:
             s = f"{s}.{pr.name or pr.index}"
     return s
@@ -565,6 +645,17 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
     if isinstance(rv, MakeSlice):
         return (f"make_slice {fmt_operand(fn, rv.ptr)} + {fmt_operand(fn, rv.start)}, "
                 f"len {fmt_operand(fn, rv.len)} : {rv.ty}")
+    if isinstance(rv, MakeEnum):
+        vname = T.variant_name(rv.ty, rv.variant)
+        if rv.payload is None:
+            return f"make_enum {rv.ty}.{vname}"
+        return f"make_enum {rv.ty}.{vname}({fmt_operand(fn, rv.payload)})"
+    if isinstance(rv, Discriminant):
+        return f"discriminant {fmt_place(fn, rv.place)}"
+    if isinstance(rv, IndexRef):
+        return f"index_ref {fmt_operand(fn, rv.ptr)}[{fmt_operand(fn, rv.index)}] : {rv.ty}"
+    if isinstance(rv, OverflowOp):
+        return f"{rv.op}_overflow {fmt_operand(fn, rv.lhs)}, {fmt_operand(fn, rv.rhs)} : {rv.ty}"
     raise TypeError(rv)
 
 
@@ -584,6 +675,9 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
     if isinstance(inst, Discard):
         return f"discard {fmt_operand(fn, inst.operand)}"
     if isinstance(inst, Destructure):
+        if inst.variant >= 0:
+            vname = T.variant_name(fn.place_type(inst.place), inst.variant)
+            return f"destructure {fmt_place(fn, inst.place)} (as {vname})"
         return f"destructure {fmt_place(fn, inst.place)}"
     raise TypeError(inst)
 

@@ -16,7 +16,7 @@ source text
   lexer.lex(src: SourceFile, diags) -> list[Token]
   parser.parse(src: SourceFile, diags) -> ast.Module          # calls lex()
   resolve.resolve(module: ast.Module, diags) -> resolve.ModuleScope
-  sema.check(module: ast.Module, scope, diags) -> hir.HProgram
+  sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # uses patterns.py
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
@@ -51,15 +51,18 @@ emitted. The **line** of the primary span is part of the test contract
 | --- | --- | --- |
 | S0xx | lexer/parser | the offending token |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
+| T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
+| T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
+| T016 (refutable `let`) | sema | the `let` pattern |
 | P001–P004 (ckpt 1) | sema | the operator token (binary) / the expression |
 | P005 (phase 2a) | sema | the index expression; for slicing the out-of-range bound, or the whole `xs[a..b]` |
 | L007, L011 | sema | the pattern / the moving expression |
-| L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early |
-| L002 | linearity | the use after the move |
+| L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm |
+| L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
 | L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or` operator, or the loop keyword for disagreeing `break`s |
 | L004 | linearity | the `loop_span` of the loop header = the `while`/`loop`/`for` keyword |
 | L005 | linearity | the assignment statement |
-| L006 | linearity | the expression statement / the `_` pattern |
+| L006 | linearity | the expression statement / the `_` pattern (for a linear part of a tuple or struct pattern: that part's `_`, from `Destructure.wild_spans`) |
 | L008 | borrow | the consuming use |
 | D003 | linearity | moving a part out of a value tracked only as a whole (D-064): the moving use |
 | B001, B002 | borrow | the conflicting use / move / assignment / borrow |
@@ -97,7 +100,9 @@ ambiguous at the start of a line, see decisions D-002): a `(` or `[` with
 `nl_before` does not continue the previous expression as a call/index, a
 `{` with `nl_before` does not start a struct literal, and a `-`, `*`, `&`
 with `nl_before` starts a new statement rather than continuing a binary
-expression.
+expression.  A `.name` at the start of a line still continues the previous
+expression; `ast.Field.line_start` records it so sema's errors can explain
+that a `.Variant` shorthand cannot start a line there (D-075).
 
 Struct literals are not allowed in `if`/`while`/`match`/`for` heads or in a
 function's return-type position unless parenthesized.
@@ -123,7 +128,9 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   `const X = struct {...}` bindings, `Self`, `&T`, `&mut T`, `*T`,
   `*mut T`, `?*T` / `?*mut T` (D-060), `[N]T` with a constant `usize` `N`
   (folded by a const-mode `BodyChecker`, D-057), `[]T` (D-058), tuples
-  `(A, B)` (D-059); later phases add the rest.
+  `(A, B)` (D-059), `const E = enum {...}` bindings, `?T` and `E!T`
+  (memoized built-in Option/Result instances, D-067); later phases add the
+  rest.
 * Phase-2a HIR (see `hir.py`): `HFloatLit`, `HNullLit`, `HTupleLit`,
   `HArrayLit`, `HArrayRepeat`, `HIndex` (constant index only), `HMakeSlice`
   (`&[N]T -> []T` and `xs[a..b]`), `HRawAddr` (`.ptr` of an array),
@@ -136,6 +143,25 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   operand makes its expression `never` (D-063), possibly as an `HBlock`
   that first evaluates the operands before it. `ast.FloatLit.text` keeps a
   float literal's digits so `f32` literals round once (D-056).
+* Phase-2b HIR (decisions D-067..D-072): `HMakeEnum` (variants, also
+  spec 3.4's `T` to `?T`), `HMatch` / `HMatchArm` (or-free alternatives,
+  `ref_mode` "" / "ref" / "mut"), patterns `HPatLit` / `HPatVariant`,
+  `HIndexGet` (`xs.get(i)`), `HSliceGet` (`xs.slice(a, b)`),
+  `HIntConvert` (`try_from` / `truncate`), `HCheckedArith`.  `e?` / `try e`
+  and `is_some()` & co. are desugared into `HMatch`.  Enum types are
+  `types.EnumType` (built-in Option/Result: `builtin`, `args`, `niche`);
+  `?*T` stays `RawPtrType(nullable=True)` and the `types.variant_*` /
+  `is_enum_like` helpers treat it as `Option(*T)`.  Exhaustiveness and
+  reachability (T022, T023, refutable `let`) come from `patterns.py`, a
+  usefulness check over a pattern matrix that returns a witness pattern
+  (`missing_pattern`, inhabited values only, D-073) and decides the
+  reachability of all alternatives in one batched pass
+  (`unreachable_alternatives` / `seq_useful`, D-074); `check_exhaustive`
+  groups the result per arm.  A pattern sema reported an error in (an
+  `ERR`-typed part, also a binding named like a variant) skips both checks.
+  Calls that fail (unknown callee, erroneous receiver, missing method)
+  still check their arguments, except ones naming a type
+  (`infer_unused_args`): an error never cascades.
 * Output is `hir.HProgram` (see `hir.py`, which documents the invariants).
   Sema is responsible for: types of every expression, literal ranges (T004),
   type sizes (T021, D-066), mutability (T005/T006, including `&mut`s held
@@ -181,6 +207,25 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   operand, `HRawAddr` -> `RawAddr(place)`, `HBitCast` -> `BitCast`,
   `HCoerce("ptr")` -> `Cast`. Tuple `==`/`!=` is expanded into per-element
   `BinOp`s joined by `and`/`or` (D-059); CIR `BinOp` never sees a tuple.
+* Phase 2b (D-068, D-070): `HMakeEnum` -> `MakeEnum`.  `HMatch` lowers the
+  scrutinee once (a place by value or by reference, or a temporary), then
+  per or-free alternative a chain of tests (`Discriminant` + `eq`, `eq` for
+  literals, branching to the next alternative) and the binding code
+  (`bind_pattern`), then a jump to the arm body; all alternatives of an arm
+  initialize the same pre-declared binding locals; the last alternative of
+  the last arm is not tested (exhaustive).  By value, a non-copyable
+  payload is moved out whole (`Move(e.<k>)`, consuming `e`), an enum
+  variant with a copyable or no payload is consumed by `Destructure(e,
+  variant=k)`, a linear value under `_` is `Discard`ed (L006); by
+  reference, bindings are `Ref`s.  Test and binding reads of the
+  scrutinee carry its span.  `HIndexGet` / `HSliceGet` / `HIntConvert` /
+  `HCheckedArith` become explicit range tests around `IndexRef` /
+  `MakeSlice` / `Cast` / `OverflowOp`, joined into an option temporary.
+  `let` patterns go through the same `bind_pattern` (no tests).
+* Struct and tuple patterns record each `_` part in `Destructure.wild_spans`
+  (field index -> the `_`'s span), so a linear part left to `_` is L006 at
+  that `_`, once per arm, while the other reads and moves of a match
+  scrutinee keep the scrutinee's span.
 * Unreachable code after a diverging expression is lowered into a fresh block
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
@@ -202,6 +247,8 @@ elements, nesting deeper than `linearity.MAX_NODE_DEPTH`) have no child
 nodes: assigning a strict part needs the node `Live` (L002) and changes no
 status (L005 for a linear part); moving a strict part of one holding
 linear values is D003 (D-064).
+`Destructure` reports the live linear parts it would drop grouped by the
+`_` that left them (`wild_spans`), else at its own span.
 Join of differing states: L004 at loop headers (back edge disagrees with
 entry), L003 elsewhere (at `merge_span`); after reporting, the joined state is
 an error-suppressing `Conflict`. `Moved` and `Uninit` join silently. A Move of
@@ -209,6 +256,11 @@ a non-Live place: L002. Assign to a Live linear place: L005 (an Assign
 directly after `StorageLive` is initialization). StorageDead of a (partly)
 Live linear local: L001. `Discard`/`Destructure` of linear Live parts: L006.
 Affine locals (`&mut T`) get L002 on use-after-move but no L001/L003/L004/L005.
+Enums are leaf nodes (D-070): a payload place `e.<k>` is part of `e`'s node
+(reads need it live; moving a non-copyable payload out consumes `e`);
+`Destructure(e, variant=k)` consumes an enum whose variant `k` has a
+copyable or no payload, anything else is a contract violation (I001);
+`Discriminant(e)` is a read.
 
 **borrow.py** (spec 4.4, simplified NLL): loans are created by `Ref`
 rvalues; a forward may-hold analysis tracks which loans each local may hold
@@ -228,6 +280,10 @@ reference local) are not accesses of the borrowed local.
 `MakeSlice` holds the loans of its pointer operand (a slice borrows like
 the reference it was made from, D-058); `RawAddr` (`.ptr` of an array) and
 casts to raw pointers create or keep no loan and are checked as reads.
+`MakeEnum` holds its payload's loans, `IndexRef` (`xs.get(i)`) those of its
+pointer, `Discriminant` is a read; a payload place `e.<k>` overlaps `e`
+(prefix rule) and the binding `Ref`s of a by-reference `match` are ordinary
+loans (D-069).
 References that may leave the function (decisions D-047): reference
 parameters hold a pseudo-loan EXTERNAL; storing through a reference that
 holds it puts the stored loans into always-live outside memory; a call
@@ -261,13 +317,33 @@ not conflict with themselves.
   (D-061); `ptr_add`/`ptr_sub` are GEPs by elements. No GEP is
   `inbounds` (spec 8.3: flags only for proven facts). Layout
   (`types.align_of` / `size_of` / `struct_field_order`) is shared with sema.
-* Aggregates larger than `codegen.INDIRECT_BYTES` (64) are never
+* Aggregates (arrays, structs, tuples, enums) larger than `codegen.INDIRECT_BYTES` (64) are never
   first-class values (D-065): copies are `llvm.memmove`, literals are
   stored per element, parameters are passed as a `ptr` the callee copies
   from on entry, results go through a leading `sret` pointer argument.
+* Enums (D-067): the literal struct `{ iTAG, [n x iUNIT] }` of
+  `types.enum_layout` (`{ iTAG }` without payload bytes); niche enums
+  (`?&T`, `?&mut T`) and `?*T` are one `ptr`, null = `None`.  `MakeEnum`
+  stores the tag and the payload into the destination (a scratch slot if
+  the destination is behind a reference), `Discriminant` loads the tag (for
+  a niche: `zext (icmp eq p, null)`), `ProjVariant` is a GEP to the payload
+  area (the pointer itself for a niche).  `IndexRef` is a GEP into the
+  array / slice data; `OverflowOp` calls `llvm.{s,u}{add,sub,mul}.with.
+  overflow.iN`, whose `{iN, i1}` result is the `(T, bool)` tuple.
+  A payload that is itself a pointer (`E!&T`, `??&T`, `P(*u8)`) is stored
+  through the payload area addressed as `i8**` (`FunctionGen.typed_ptr`):
+  llvmlite cannot spell a typed pointer to the opaque `ptr`.
 * Structs: LLVM identified struct types named `struct.<Name>.<N>` (`N`: position in `Program.structs`, so the IR does not depend on what else the process compiled), fields
   reordered by descending alignment (stable) unless `repr_c` (decisions D-010);
   `ProjField(i)` maps through the reordering.
+* Layout (`types.layout_of`: size and alignment in one pass) is cached on
+  each struct (`StructType.layout_info`: field order, size, alignment) and
+  enum (`EnumType.layout_cache`) the first time it is asked for, which sema
+  does only once every type is complete (`layout_ready`, after T019), so
+  layouts cost linear time even for `?`^80 `T` or struct chains whose
+  fields share a type at every level.  The kind queries (`is_linear`,
+  `contains_ref`, `contains_mut_ref`) visit each nominal type once per
+  query for the same reason.
 * Symbols: `main` and `is_export` functions have external linkage; all other
   Charmi functions are `internal` with the `symbol` given by lowering
   (`charmi.<qualified name>`). Externs are declared with their C name.

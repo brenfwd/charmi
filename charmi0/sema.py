@@ -8,7 +8,13 @@ comparisons and bitwise ops, ``extern "c"`` functions (variadic too),
 width, ``f32``/``f64`` (D-056), typed char/byte literals (D-062), tuples
 (D-059), fixed arrays with constant indexing (D-057), slices ``[]T`` (D-058),
 string literals as ``&[N]u8`` (D-055), raw pointers ``*T``/``*mut T``/``?*T``
-with ``null`` and ``p.add(n)`` (D-060), and ``@bit_cast`` (D-061).
+with ``null`` and ``p.add(n)`` (D-060), and ``@bit_cast`` (D-061).  Phase
+2b adds enums, the built-in ``?T`` / ``E!T`` and their variants (D-067),
+``match`` with exhaustiveness and reachability checks via ``patterns.py``
+and refutable-``let`` rejection (D-068), by-reference matching (D-069),
+the linearity rules of patterns that sema owns (L007, L011; D-070), the
+``?`` / ``try`` desugaring (D-071) and the no-panic helpers ``get``,
+``slice``, ``try_from``, ``truncate``, ``checked_*`` (D-072).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -36,6 +42,7 @@ from fractions import Fraction
 
 from . import ast
 from . import hir
+from . import patterns as PM
 from . import resolve as R
 from . import types as T
 from .diagnostics import Diagnostics, Label, Span
@@ -358,6 +365,19 @@ def always_diverges(h: hir.HExpr) -> bool:
         subs = [h.place]
     elif isinstance(h, hir.HMakeSlice):
         subs = [h.ptr]
+    elif isinstance(h, hir.HMakeEnum):
+        if h.payload is not None:
+            subs = [h.payload]
+    elif isinstance(h, hir.HMatch):
+        subs = [h.scrutinee]
+    elif isinstance(h, hir.HIndexGet):
+        subs = [h.base, h.index]
+    elif isinstance(h, hir.HSliceGet):
+        subs = [h.base, h.lo, h.hi]
+    elif isinstance(h, hir.HIntConvert):
+        subs = [h.expr]
+    elif isinstance(h, hir.HCheckedArith):
+        subs = [h.lhs, h.rhs]
     elif isinstance(h, hir.HIf) or isinstance(h, hir.HWhile):
         subs = [h.cond]
     elif isinstance(h, hir.HBlock):
@@ -382,12 +402,13 @@ def stmt_always_diverges(s: hir.HStmt) -> bool:
     return False
 
 
-def by_value_structs(ty: T.Type) -> list[T.StructType]:
-    """Struct types stored inline in a value of ``ty`` (not behind a pointer)."""
-    if isinstance(ty, T.StructType):
+def by_value_structs(ty: T.Type) -> list[T.Type]:
+    """Struct and enum types stored inline in a value of ``ty`` (not behind
+    a pointer)."""
+    if isinstance(ty, T.StructType) or isinstance(ty, T.EnumType):
         return [ty]
     if isinstance(ty, T.TupleType):
-        out: list[T.StructType] = []
+        out: list[T.Type] = []
         for e in ty.elems:
             out.extend(by_value_structs(e))
         return out
@@ -395,6 +416,165 @@ def by_value_structs(ty: T.Type) -> list[T.StructType]:
         if ty.length > 0:
             return by_value_structs(ty.elem)
     return []
+
+
+class Member:
+    """A by-value part of a nominal type for the recursion check (T019): a
+    struct field or an enum variant payload."""
+
+    def __init__(self, name: str, ty: T.Type, span: Span | None):
+        self.name = name
+        self.ty = ty
+        self.span = span
+
+
+def nominal_members(t: T.Type) -> list[Member]:
+    out: list[Member] = []
+    if isinstance(t, T.StructType):
+        for f in t.fields:
+            out.append(Member(f.name, f.ty, f.span))
+    elif isinstance(t, T.EnumType):
+        for v in t.variants:
+            if v.payload is not None:
+                out.append(Member(v.name, v.payload, v.span))
+    return out
+
+
+def is_nominal(t: T.Type | None) -> bool:
+    return isinstance(t, T.StructType) or isinstance(t, T.EnumType)
+
+
+# Built-in variant names (the prelude of Option and Result, decisions D-067):
+# name -> (kind, variant index).  A local or item of the same name shadows them.
+BUILTIN_VARIANTS: dict[str, tuple[str, int]] = {
+    "Some": ("Option", T.SOME_VARIANT),
+    "None": ("Option", T.NONE_VARIANT),
+    "Ok": ("Result", T.OK_VARIANT),
+    "Err": ("Result", T.ERR_VARIANT),
+}
+
+CHECKED_METHODS: dict[str, str] = {
+    "checked_add": "add", "checked_sub": "sub", "checked_mul": "mul",
+    "checked_div": "div", "checked_rem": "rem",
+}
+
+# A `match` arm expands into at most this many or-free alternatives
+# (`(A | B, C | D)` is 4); more is T015.
+MAX_ALTERNATIVES = 1024
+
+
+def expand_or(p: ast.Pattern, limit: int) -> list[ast.Pattern]:
+    """The or-free alternatives of ``p``, in order (``Some(1 | 2)`` ->
+    ``Some(1)``, ``Some(2)``); stops growing past ``limit`` (the caller
+    reports T015 when the result is longer than its limit)."""
+    if isinstance(p, ast.OrPat):
+        out: list[ast.Pattern] = []
+        for a in p.alts:
+            for x in expand_or(a, limit):
+                if len(out) <= limit:
+                    out.append(x)
+        return out
+    if isinstance(p, ast.EnumPat):
+        if p.sub is None:
+            return [p]
+        subs = expand_or(p.sub, limit)
+        if len(subs) == 1 and subs[0] is p.sub:
+            return [p]
+        out2: list[ast.Pattern] = []
+        for sub in subs:
+            out2.append(ast.EnumPat(span=p.span, path=p.path, sub=sub))
+        return out2
+    if isinstance(p, ast.TuplePat):
+        combos: list[list[ast.Pattern]] = [[]]
+        changed = False
+        for el in p.elems:
+            alts = expand_or(el, limit)
+            if len(alts) != 1 or alts[0] is not el:
+                changed = True
+            nxt: list[list[ast.Pattern]] = []
+            for c in combos:
+                for a in alts:
+                    if len(nxt) <= limit:
+                        nxt.append(c + [a])
+            combos = nxt
+        if not changed:
+            return [p]
+        out3: list[ast.Pattern] = []
+        for c in combos:
+            out3.append(ast.TuplePat(span=p.span, elems=c))
+        return out3
+    if isinstance(p, ast.StructPat):
+        fcombos: list[list[ast.FieldPat]] = [[]]
+        fchanged = False
+        for fp in p.fields:
+            alts2 = expand_or(fp.pattern, limit)
+            if len(alts2) != 1 or alts2[0] is not fp.pattern:
+                fchanged = True
+            nxt2: list[list[ast.FieldPat]] = []
+            for c in fcombos:
+                for a in alts2:
+                    if len(nxt2) <= limit:
+                        nxt2.append(c + [ast.FieldPat(span=fp.span, name=fp.name, name_span=fp.name_span,
+                                                      pattern=a)])
+            fcombos = nxt2
+        if not fchanged:
+            return [p]
+        out4: list[ast.Pattern] = []
+        for c in fcombos:
+            out4.append(ast.StructPat(span=p.span, path=p.path, fields=c, has_rest=p.has_rest))
+        return out4
+    return [p]
+
+
+def has_or_pattern(p: ast.Pattern) -> bool:
+    if isinstance(p, ast.OrPat):
+        return True
+    if isinstance(p, ast.EnumPat):
+        return p.sub is not None and has_or_pattern(p.sub)
+    if isinstance(p, ast.TuplePat):
+        for el in p.elems:
+            if has_or_pattern(el):
+                return True
+    if isinstance(p, ast.StructPat):
+        for fp in p.fields:
+            if has_or_pattern(fp.pattern):
+                return True
+    return False
+
+
+def is_type_syntax(e: ast.Expr) -> bool:
+    """A type expression that cannot be a value (`*T`, `[]T`, `?T`, ...)."""
+    e = unparen(e)
+    return isinstance(e, (ast.PtrType, ast.ArrayType, ast.SliceType, ast.OptionalType, ast.ErrorUnionType,
+                          ast.StructType, ast.EnumType, ast.UnionType))
+
+
+def line_start_help(e: ast.Field, default: str | None) -> str | None:
+    """The help of a failed field access: a ``.Name`` that began a line
+    continued the expression before it (decisions D-002), so a ``.Variant``
+    shorthand meant as a new statement or block tail ends up here (D-067)."""
+    if not e.line_start:
+        return default
+    return (f"`.{e.name}` at the start of a line continues the expression before it (decisions D-002); "
+            f"to start with an enum variant write `Type.{e.name}` or `(.{e.name})` (decisions D-067)")
+
+
+def pattern_has_error(p: hir.HPattern | None) -> bool:
+    if p is None:
+        return False
+    if is_err(p.ty):
+        return True
+    if isinstance(p, hir.HPatVariant):
+        return pattern_has_error(p.sub)
+    if isinstance(p, hir.HPatTuple):
+        for el in p.elems:
+            if pattern_has_error(el):
+                return True
+    if isinstance(p, hir.HPatStruct):
+        for f in p.fields:
+            if pattern_has_error(f):
+                return True
+    return False
 
 
 def place_root_value(h: hir.HExpr) -> hir.HExpr | None:
@@ -509,11 +689,9 @@ SHIFT_OPS = {"<<": "shl", ">>": "shr"}
 COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "&=": "&", "|=": "|", "^=": "^"}
 
 UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
-    (ast.DotName, "enum literals and anonymous tuples arrive in phase 2"),
+    (ast.DotName, "anonymous tuples `.{a, b}` arrive in phase 4"),
     (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
     (ast.BuiltinCall, "builtin functions (`@name(...)`) other than `@bit_cast` arrive in phase 4"),
-    (ast.Try, "the `?` operator arrives in phase 2"),
-    (ast.Match, "`match` arrives in phase 2"),
     (ast.For, "`for` loops arrive in phase 2"),
     (ast.Closure, "closures arrive in phase 2"),
     (ast.Quote, "`quote` arrives in phase 4"),
@@ -542,9 +720,17 @@ class Checker:
         self.scope = scope
         self.diags = diags
         self.structs: list[T.StructType] = []
-        # struct uid -> enclosing struct (for nested `const Inner = struct {...}`)
-        self.struct_parent: dict[int, T.StructType | None] = {}
-        # struct uid -> associated symbols in declaration order
+        # User enums and the built-in Option/Result instances (D-067), in
+        # creation order; ``nominals`` lists user structs and enums in
+        # creation order (their associated consts are evaluated in it).
+        self.enums: list[T.EnumType] = []
+        self.nominals: list[T.Type] = []
+        # Option(T) / Result(T, E) instances by argument (identity equality).
+        self.option_memo: dict[T.Type, T.EnumType] = {}
+        self.result_memo: dict[tuple[T.Type, T.Type], T.EnumType] = {}
+        # struct/enum uid -> enclosing struct/enum (for nested `const Inner = struct {...}`)
+        self.struct_parent: dict[int, T.Type | None] = {}
+        # struct/enum uid -> associated symbols in declaration order
         self.struct_assoc_order: dict[int, list[R.Symbol]] = {}
         self.fn_order: list[R.FnSymbol] = []
         self.extern_order: list[R.ExternFnSymbol] = []
@@ -581,9 +767,10 @@ class Checker:
             if isinstance(sym, R.ConstSymbol):
                 self.eval_const(sym, sym.name_span)
         i = 0
-        while i < len(self.structs):
-            st = self.structs[i]
-            for asym in self.struct_assoc_order[st.uid]:
+        while i < len(self.nominals):
+            nt = self.nominals[i]
+            assert isinstance(nt, (T.StructType, T.EnumType))
+            for asym in self.struct_assoc_order[nt.uid]:
                 if isinstance(asym, R.ConstSymbol):
                     self.eval_const(asym, asym.name_span)
             i += 1
@@ -601,6 +788,8 @@ class Checker:
                 sym = self.scope.lookup(item.name)
                 if isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.struct is not None:
                     self.collect_struct_fns(sym.struct)
+                elif isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.enum is not None:
+                    self.collect_struct_fns(sym.enum)
             elif isinstance(item, ast.ExternBlock):
                 for fn in item.fns:
                     sym = self.scope.lookup(fn.name)
@@ -625,7 +814,7 @@ class Checker:
             if esym.hext is not None:
                 externs.append(esym.hext)
         return hir.HProgram(functions=functions, externs=externs, structs=list(self.structs),
-                            main=self.main, link_libs=list(self.link_libs))
+                            main=self.main, link_libs=list(self.link_libs), enums=list(self.enums))
 
     def collect_fn(self, sym: R.FnSymbol) -> None:
         self.fn_order.append(sym)
@@ -633,12 +822,45 @@ class Checker:
     def collect_extern(self, sym: R.ExternFnSymbol) -> None:
         self.extern_order.append(sym)
 
-    def collect_struct_fns(self, st: T.StructType) -> None:
+    def collect_struct_fns(self, st: T.Type) -> None:
+        """The associated fns of a struct or enum (and of the types nested in
+        its body), in declaration order."""
+        assert isinstance(st, (T.StructType, T.EnumType))
         for asym in self.struct_assoc_order[st.uid]:
             if isinstance(asym, R.FnSymbol):
                 self.collect_fn(asym)
             elif isinstance(asym, R.ConstSymbol) and asym.struct is not None:
                 self.collect_struct_fns(asym.struct)
+            elif isinstance(asym, R.ConstSymbol) and asym.enum is not None:
+                self.collect_struct_fns(asym.enum)
+
+    # -- built-in Option / Result (decisions D-067) -------------------------
+
+    def option_of(self, payload: T.Type) -> T.Type:
+        """``?payload``: the nullable pointer ``?*T`` for a raw pointer
+        payload (D-060), else the memoized ``Option(payload)`` enum."""
+        if is_err(payload):
+            return ERR
+        if isinstance(payload, T.RawPtrType) and not payload.nullable:
+            return T.RawPtrType(payload.pointee, payload.mut, True)
+        et = self.option_memo.get(payload)
+        if et is None:
+            et = T.make_option(payload)
+            self.option_memo[payload] = et
+            self.enums.append(et)
+        return et
+
+    def result_of(self, ok: T.Type, err: T.Type) -> T.Type:
+        """``err!ok``: the memoized ``Result(ok, err)`` enum."""
+        if is_err(ok) or is_err(err):
+            return ERR
+        key = (ok, err)
+        et = self.result_memo.get(key)
+        if et is None:
+            et = T.make_result(ok, err)
+            self.result_memo[key] = et
+            self.enums.append(et)
+        return et
 
     def check_item_kind(self, item: ast.Item) -> None:
         if isinstance(item, ast.ImportDecl):
@@ -707,6 +929,11 @@ class Checker:
                 self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
             st = self.create_struct(init, sym)
             return R.ConstValue("type", T.TYPE, type_value=st)
+        if isinstance(init, ast.EnumType):
+            if decl.ty is not None:
+                self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
+            et = self.create_enum(init, sym)
+            return R.ConstValue("type", T.TYPE, type_value=et)
         if self.is_type_like(init, owner, None):
             if decl.ty is not None:
                 self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
@@ -723,35 +950,13 @@ class Checker:
         sym.struct = st
         sym.value = R.ConstValue("type", T.TYPE, type_value=st)
         self.structs.append(st)
+        self.nominals.append(st)
         self.struct_parent[st.uid] = sym.owner
         self.struct_assoc_order[st.uid] = []
         self.check_attrs(node.attrs)
         # Associated items first, so field types may name `Self.Inner`.
         first_span: dict[str, Span] = {}
-        for d in node.decls:
-            if isinstance(d, ast.FnDecl):
-                name = d.name
-                name_span = d.name_span
-                asym: R.Symbol = R.FnSymbol(name, name_span, d, st, st.name + "." + name)
-                if d.is_extern:
-                    self.error("T015", "extern fns inside struct bodies are not supported", d.span)
-                    continue
-            elif isinstance(d, ast.ConstDecl):
-                name = d.name
-                name_span = d.name_span
-                asym = R.ConstSymbol(name, name_span, d, st, st.name + "." + name)
-            else:
-                self.error("T015", "only `fn` and `const` declarations are supported inside a struct body",
-                           d.span)
-                continue
-            if not R.check_definable_name(name, name_span, self.diags):
-                continue
-            if name in first_span:
-                R.report_duplicate(name, name_span, first_span[name], self.diags)
-                continue
-            first_span[name] = name_span
-            st.assoc[name] = asym
-            self.struct_assoc_order[st.uid].append(asym)
+        self.collect_assoc(st, st.assoc, node.decls, "struct", first_span)
         field_spans: dict[str, Span] = {}
         for f in node.fields:
             fty = self.eval_type(f.ty, st, None)
@@ -772,41 +977,147 @@ class Checker:
             st.fields.append(T.StructField(f.name, fty, f.name_span, f.is_pub))
         return st
 
-    def check_recursive_structs(self) -> None:
-        reported: set[int] = set()
-        for st in self.structs:
-            if st.uid in reported:
+    def collect_assoc(self, owner: T.Type, assoc: dict[str, object], decls: list[ast.Item], what: str,
+                      first_span: dict[str, Span]) -> None:
+        """The associated fns and consts of a struct or enum body."""
+        assert isinstance(owner, (T.StructType, T.EnumType))
+        for d in decls:
+            if isinstance(d, ast.FnDecl):
+                name = d.name
+                name_span = d.name_span
+                asym: R.Symbol = R.FnSymbol(name, name_span, d, owner, owner.name + "." + name)
+                if d.is_extern:
+                    self.error("T015", f"extern fns inside {what} bodies are not supported", d.span)
+                    continue
+            elif isinstance(d, ast.ConstDecl):
+                name = d.name
+                name_span = d.name_span
+                asym = R.ConstSymbol(name, name_span, d, owner, owner.name + "." + name)
+            else:
+                self.error("T015", f"only `fn` and `const` declarations are supported inside a {what} body",
+                           d.span)
                 continue
-            path: list[tuple[T.StructType, T.StructField]] = []
+            if not R.check_definable_name(name, name_span, self.diags):
+                continue
+            if name in first_span:
+                R.report_duplicate(name, name_span, first_span[name], self.diags)
+                continue
+            first_span[name] = name_span
+            assoc[name] = asym
+            self.struct_assoc_order[owner.uid].append(asym)
+
+    def create_enum(self, node: ast.EnumType, sym: R.ConstSymbol) -> T.EnumType:
+        """``const E = [linear] enum [(Tag)] { A, B(T), fn ... }`` (spec 3,
+        decisions D-067).  Variant names and associated item names share one
+        namespace (N002)."""
+        et = T.EnumType(name=sym.qual_name, declared_linear=node.is_linear, span=sym.name_span,
+                        module=self.module)
+        sym.enum = et
+        sym.value = R.ConstValue("type", T.TYPE, type_value=et)
+        self.enums.append(et)
+        self.nominals.append(et)
+        self.struct_parent[et.uid] = sym.owner
+        self.struct_assoc_order[et.uid] = []
+        self.check_attrs(node.attrs)
+        first_span: dict[str, Span] = {}
+        for v in node.variants:
+            if v.name in first_span:
+                R.report_duplicate(v.name, v.name_span, first_span[v.name], self.diags)
+                continue
+            if not R.check_definable_name(v.name, v.name_span, self.diags):
+                continue
+            first_span[v.name] = v.name_span
+            et.variants.append(T.EnumVariant(v.name, None, v.name_span))
+        self.collect_assoc(et, et.assoc, node.decls, "enum", first_span)
+        n = len(et.variants)
+        tag = T.default_tag_type(n)
+        if node.tag_ty is not None:
+            tt = self.eval_type(node.tag_ty, et, None)
+            if isinstance(tt, T.IntType):
+                if n > 0 and not tt.contains(n - 1):
+                    self.error("T004", f"tag type `{tt}` cannot hold the {n} variants of `{et}`", node.tag_ty.span,
+                               label=f"needs the values 0..={n - 1}",
+                               help="variant tags are 0, 1, 2, ... in declaration order (decisions D-067)")
+                else:
+                    tag = tt
+            elif not is_err(tt):
+                self.error("T001", f"the tag type of an enum must be an integer type, found `{tt}`",
+                           node.tag_ty.span, label="expected an integer type")
+        et.tag_type = tag
+        k = 0
+        for v in node.variants:
+            if k >= len(et.variants) or et.variants[k].span is not v.name_span:
+                continue  # a duplicate, skipped above
+            if v.payload is not None:
+                pty = self.eval_type(v.payload, et, None)
+                if not is_err(pty) and T.contains_ref(pty):
+                    self.error("T020", f"variant `{v.name}` has payload type `{pty}`, which holds a reference; "
+                               "enum payloads cannot hold references yet", v.payload.span,
+                               label="reference-typed payload",
+                               help="view types arrive with the full borrow checker in phase 2f (decisions D-019); "
+                                    "the built-in `?&T` may hold a reference")
+                    pty = ERR
+                et.variants[k].payload = pty
+            k += 1
+        return et
+
+    def check_recursive_structs(self) -> None:
+        """T019 for structs and enums (also built-in Option/Result instances
+        such as `?Node` inside `Node`) that contain themselves by value."""
+        reported: set[int] = set()
+        all_nominals: list[T.Type] = []
+        for st in self.structs:
+            all_nominals.append(st)
+        for et in self.enums:
+            all_nominals.append(et)
+        for nt in all_nominals:
+            assert isinstance(nt, (T.StructType, T.EnumType))
+            if nt.uid in reported:
+                continue
+            path: list[tuple[T.Type, Member]] = []
             visited: set[int] = set()
-            if not self.find_cycle(st, st, visited, path):
+            if not self.find_cycle(nt, nt, visited, path):
                 continue
             notes = []
             for owner, f in path:
-                notes.append(f"`{owner.name}.{f.name}` stores `{f.ty}` by value")
+                notes.append(f"`{owner}.{f.name}` stores `{f.ty}` by value")
+                assert isinstance(owner, (T.StructType, T.EnumType))
                 reported.add(owner.uid)
             first_owner, first_field = path[0]
             self.has_recursive_struct = True
-            self.error("T019", f"recursive struct `{st.name}` has infinite size",
-                       first_field.span if first_field.span is not None else st.span,
+            what = "struct"
+            span = nt.span
+            if isinstance(nt, T.EnumType):
+                what = "enum"
+            if first_field.span is not None:
+                span = first_field.span
+            if span is None:
+                # A built-in enum: report at the user type in the cycle.
+                for owner, f in path:
+                    if span is None and f.span is not None:
+                        span = f.span
+            self.error("T019", f"recursive {what} `{nt}` has infinite size", span,
                        label="recursive without indirection", notes=notes,
                        help="store the recursive part behind a raw pointer (`*T`)")
 
     def check_struct_sizes(self) -> None:
-        """T021 for a struct larger than ``types.MAX_OBJECT_SIZE`` (D-066).
-        Layouts exist only once no struct is recursive (T019)."""
+        """T021 for a struct or enum larger than ``types.MAX_OBJECT_SIZE``
+        (D-066).  Layouts exist only once no type is recursive (T019)."""
         self.layout_ready = not self.has_recursive_struct
         if not self.layout_ready:
             return
         for st in self.structs:
             self.check_type_size(st, st.span)
+        for et in self.enums:
+            if et.span is not None:
+                self.check_type_size(et, et.span)
 
     def check_type_size(self, ty: T.Type, span: Span | None) -> bool:
         """False (after T021) if a value of ``ty`` would be larger than
         ``types.MAX_OBJECT_SIZE`` bytes (D-066).  Reported once per type."""
         if not self.layout_ready or is_err(ty):
             return True
-        if not isinstance(ty, (T.ArrayType, T.TupleType, T.StructType)):
+        if not isinstance(ty, (T.ArrayType, T.TupleType, T.StructType, T.EnumType)):
             return True
         size = T.size_of(ty)
         if size <= T.MAX_OBJECT_SIZE:
@@ -820,10 +1131,11 @@ class Checker:
                    help="no value may be larger than `isize.MAX` bytes (decisions D-066)")
         return False
 
-    def find_cycle(self, cur: T.StructType, target: T.StructType, visited: set[int],
-                   path: list[tuple[T.StructType, T.StructField]]) -> bool:
-        for f in cur.fields:
+    def find_cycle(self, cur: T.Type, target: T.Type, visited: set[int],
+                   path: list[tuple[T.Type, Member]]) -> bool:
+        for f in nominal_members(cur):
             for inner in by_value_structs(f.ty):
+                assert isinstance(inner, (T.StructType, T.EnumType))
                 path.append((cur, f))
                 if inner is target:
                     return True
@@ -836,7 +1148,7 @@ class Checker:
 
     # -- type evaluator ----------------------------------------------------
 
-    def type_path(self, e: ast.Expr, owner: T.StructType | None,
+    def type_path(self, e: ast.Expr, owner: T.Type | None,
                   scope: R.LocalScope | None) -> T.Type | None:
         """The type denoted by a Name/Field path, or None if it is not a type.
         Reports nothing except errors inside const definitions it evaluates."""
@@ -876,7 +1188,8 @@ class Checker:
                 return None
             if is_err(base):
                 return ERR
-            if isinstance(base, T.StructType):
+            if is_nominal(base):
+                assert isinstance(base, (T.StructType, T.EnumType))
                 asym = base.assoc.get(e.name)
                 if isinstance(asym, R.ConstSymbol):
                     v = self.eval_const(asym, e.name_span)
@@ -887,7 +1200,7 @@ class Checker:
             return None
         return None
 
-    def name_exists(self, name: str, owner: T.StructType | None, scope: R.LocalScope | None) -> bool:
+    def name_exists(self, name: str, owner: T.Type | None, scope: R.LocalScope | None) -> bool:
         if scope is not None and scope.lookup(name) is not None:
             return True
         if name == "Self" and owner is not None:
@@ -896,7 +1209,7 @@ class Checker:
             return True
         return name in T.PRIMITIVES
 
-    def is_type_like(self, e: ast.Expr, owner: T.StructType | None,
+    def is_type_like(self, e: ast.Expr, owner: T.Type | None,
                      scope: R.LocalScope | None) -> bool:
         e = unparen(e)
         if isinstance(e, (ast.Name, ast.Field)):
@@ -914,7 +1227,7 @@ class Checker:
             return True
         return False
 
-    def eval_type(self, e: ast.Expr, owner: T.StructType | None,
+    def eval_type(self, e: ast.Expr, owner: T.Type | None,
                   scope: R.LocalScope | None) -> T.Type:
         """Evaluate a type expression; reports N001/N005/T015 and returns ERR on failure."""
         e = unparen(e)
@@ -934,11 +1247,16 @@ class Checker:
                 return ERR
             if is_err(base):
                 return ERR
-            if not isinstance(base, T.StructType):
+            if not is_nominal(base):
                 self.error("T015", f"associated items of `{base}` are not supported yet", e.span)
                 return ERR
+            assert isinstance(base, (T.StructType, T.EnumType))
             asym = base.assoc.get(e.name)
             if asym is None:
+                if isinstance(base, T.EnumType) and base.variant_index(e.name) is not None:
+                    self.error("N005", f"expected a type, found the variant `{base}.{e.name}`", e.span,
+                               label="not a type", help=f"the type is `{base}`")
+                    return ERR
                 self.error("N004", f"no associated item named `{e.name}` in `{base}`", e.name_span,
                            label="not found")
                 return ERR
@@ -970,7 +1288,8 @@ class Checker:
                        e.span, help="`const Point = struct { x: i32, y: i32 }` (decisions D-023)")
             return ERR
         if isinstance(e, ast.EnumType):
-            self.error("T015", "enum types arrive in phase 2", e.span)
+            self.error("T015", "anonymous enum types are not supported; bind the enum to a `const`",
+                       e.span, help="`const Color = enum { Red, Green }` (decisions D-067)")
             return ERR
         if isinstance(e, ast.UnionType):
             self.error("T015", "union types arrive in phase 2", e.span)
@@ -996,16 +1315,25 @@ class Checker:
             inner = self.eval_type(e.inner, owner, scope)
             if is_err(inner):
                 return ERR
-            if isinstance(inner, T.RawPtrType) and not inner.nullable:
-                return T.RawPtrType(inner.pointee, inner.mut, True)
-            self.error("T015", f"optional type `?{inner}` is not supported yet", e.span,
-                       label="not supported yet",
-                       help="`?T` arrives with enums in phase 2b; only nullable raw pointers `?*T` "
-                            "exist so far (decisions D-060)")
-            return ERR
+            if is_never(inner):
+                self.error("T015", "`?never` is not supported", e.span, label="no value of type `never` exists")
+                return ERR
+            return self.option_of(inner)
         if isinstance(e, ast.ErrorUnionType):
-            self.error("T015", "error union types `E!T` arrive in phase 2", e.span)
-            return ERR
+            ok = self.eval_type(e.ok, owner, scope)
+            if e.error is None:
+                self.error("T015", "inferred error sets `!T` arrive in phase 3", e.span,
+                           label="not supported yet",
+                           help="name the error type: `MyError!T` (an explicit error enum, decisions D-071)")
+                return ERR
+            err = self.eval_type(e.error, owner, scope)
+            if is_err(ok) or is_err(err):
+                return ERR
+            if is_never(ok) or is_never(err):
+                self.error("T015", "`never` cannot be the success or error type of an error union", e.span,
+                           label="no value of type `never` exists")
+                return ERR
+            return self.result_of(ok, err)
         if isinstance(e, ast.FnTypeExpr):
             self.error("T015", "function types arrive in phase 2", e.span)
             return ERR
@@ -1029,7 +1357,7 @@ class Checker:
         self.error("N005", "expected a type, found an expression", e.span, label="not a type")
         return ERR
 
-    def eval_array_length(self, e: ast.Expr, owner: T.StructType | None,
+    def eval_array_length(self, e: ast.Expr, owner: T.Type | None,
                           scope: R.LocalScope | None) -> int:
         """The length of ``[e]T``: a compile-time ``usize`` constant (spec 3).
         Returns -1 after reporting an error."""
@@ -1052,7 +1380,7 @@ class Checker:
                    e.span, label="expected a `usize` constant")
         return -1
 
-    def lookup_type_name(self, name: str, span: Span, owner: T.StructType | None,
+    def lookup_type_name(self, name: str, span: Span, owner: T.Type | None,
                          scope: R.LocalScope | None) -> T.Type:
         if scope is not None:
             entry = scope.lookup(name)
@@ -1092,8 +1420,8 @@ class Checker:
                 return ERR
             return t
         if name == "Self":
-            self.error("N001", "`Self` is only available inside a struct body", span,
-                       label="not inside a struct")
+            self.error("N001", "`Self` is only available inside a struct or enum body", span,
+                       label="not inside a struct or enum")
             return ERR
         self.error("N001", f"cannot find type `{name}` in this scope", span, label="not found")
         return ERR
@@ -1226,7 +1554,7 @@ class BodyChecker:
     """Checks one function body (or one const initializer when ``const_mode``)."""
 
     def __init__(self, c: Checker, sym: R.FnSymbol | None, hfn: hir.HFunction | None,
-                 owner: T.StructType | None, const_mode: bool):
+                 owner: T.Type | None, const_mode: bool):
         self.c = c
         self.diags = c.diags
         self.sym = sym
@@ -1238,6 +1566,9 @@ class BodyChecker:
         if hfn is not None and hfn.is_unsafe:
             self.unsafe_depth = 1
         self.loops: list[LoopCtx] = []
+        # Bindings of the pattern being checked (decisions D-068).
+        self.pat_reuse: dict[str, hir.HLocal] | None = None
+        self.pat_bound: dict[str, hir.HLocal] = {}
         self.next_id = 0
         if hfn is not None:
             self.next_id = len(hfn.locals)
@@ -1268,13 +1599,15 @@ class BodyChecker:
     def type_path(self, e: ast.Expr) -> T.Type | None:
         return self.c.type_path(e, self.owner, self.scope)
 
-    def owns(self, st: T.StructType) -> bool:
-        """True if the current fn is an associated fn of ``st`` (or of a struct
-        nested in its body): the "defining module" of D-011 / D-026."""
+    def owns(self, st: T.Type) -> bool:
+        """True if the current fn is an associated fn of ``st`` (a struct or
+        enum, or a type nested in its body): the "defining module" of D-011 /
+        D-026 / D-070."""
         o = self.owner
         while o is not None:
             if o is st:
                 return True
+            assert isinstance(o, (T.StructType, T.EnumType))
             o = self.c.struct_parent.get(o.uid)
         return False
 
@@ -1343,6 +1676,11 @@ class BodyChecker:
             return h
         if is_never(src):
             return hir.HCoerce(target, h.span, h, "never")
+        if (isinstance(target, T.EnumType) and target.builtin == "Option"
+                and self.coerces_to(h, target.args[0])):
+            # spec 3.4: `T` to `?T` is `Some(x)` (decisions D-067).
+            inner = self.coerce(h, target.args[0])
+            return hir.HMakeEnum(target, h.span, T.SOME_VARIANT, inner)
         if is_comptime_int(src):
             if isinstance(target, T.IntType) and isinstance(h, hir.HIntLit):
                 if not target.contains(h.value):
@@ -1400,13 +1738,41 @@ class BodyChecker:
             if src.pointee.elem == target.pointee:
                 help = "a string or array reference is not a raw pointer: pass `s.ptr` (decisions D-055)"
         elif isinstance(target, T.RawPtrType) and isinstance(src, T.RawPtrType) and src.nullable:
-            help = ("a `?*T` may be null: compare it with `null`, then convert it with `@bit_cast` inside "
-                    "`unsafe` (decisions D-060)")
+            help = ("a `?*T` may be null: get the pointer with `match p { Some(q) => ..., None => ... }` "
+                    "(decisions D-060, D-067)")
         elif isinstance(target, T.RawPtrType) and isinstance(src, T.RefType):
             help = f"convert explicitly: `x as {target}` (decisions D-060)"
         self.error("T001", f"mismatched types: expected `{target}`, found `{src}`", h.span,
                    label=f"expected `{target}`", help=help)
         return h
+
+    def coerces_to(self, h: hir.HExpr, target: T.Type) -> bool:
+        """True if ``coerce(h, target)`` succeeds by the implicit coercions
+        of spec 3.4 (used to decide whether a value coerces to the payload of
+        an expected `?T`).  `T` to `?T` composes: a value that coerces to
+        `?T` also coerces to `??T` (decisions D-076)."""
+        src = h.ty
+        if src == target or is_never(src):
+            return True
+        if (isinstance(target, T.EnumType) and target.builtin == "Option"
+                and self.coerces_to(h, target.args[0])):
+            return True
+        if is_comptime_int(src):
+            return isinstance(target, T.IntType) and isinstance(h, hir.HIntLit)
+        if is_comptime_float(src):
+            return isinstance(target, T.FloatType) and isinstance(h, hir.HFloatLit)
+        if is_null(src):
+            return isinstance(target, T.RawPtrType) and target.nullable
+        if (isinstance(src, T.RefType) and isinstance(target, T.RefType) and src.mut
+                and not target.mut and src.pointee == target.pointee):
+            return True
+        if (isinstance(target, T.SliceType) and isinstance(src, T.RefType)
+                and isinstance(src.pointee, T.ArrayType) and src.pointee.elem == target.elem
+                and not target.mut):
+            return True
+        if isinstance(src, T.RawPtrType) and isinstance(target, T.RawPtrType):
+            return self.ptr_weakens(src, target)
+        return False
 
     def ptr_weakens(self, src: T.RawPtrType, target: T.RawPtrType) -> bool:
         """``*mut T -> *T``, ``*T -> ?*T`` and combinations (decisions D-060)."""
@@ -1453,21 +1819,27 @@ class BodyChecker:
             self.check_move_out(h)
         return h
 
-    def check_move_out(self, h: hir.HExpr) -> bool:
+    def check_move_out(self, h: hir.HExpr, matched: bool = False) -> bool:
         """Moving out through a dereference is L011 (D-013); otherwise every
         linear struct along the field path must belong to the current fn
-        (L007, D-011 / D-026)."""
+        (L007, D-011 / D-026).  ``matched``: the move is a by-value `match`
+        (or `?`) on the place ``h`` (D-069)."""
         cur = h
         while isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
             cur = cur.base
         if isinstance(cur, hir.HDeref):
             what = "linear value" if T.is_linear(h.ty) else "`&mut` reference"
+            if not T.is_linear(h.ty) and not isinstance(h.ty, T.RefType):
+                what = "value"
             behind = "a reference"
             if isinstance(cur.base.ty, T.RawPtrType):
                 behind = "a raw pointer"
+            help = "a linear value can only be moved out of a local it owns (decisions D-013)"
+            if matched:
+                help = ("matching by value moves the parts out; match on the reference instead "
+                        "(`match r` / `match &x`) to bind references to them (decisions D-069)")
             self.error("L011", f"cannot move {what} `{path_str(h)}` (type `{h.ty}`) out from behind {behind}",
-                       h.span, label="moved out of a borrowed place",
-                       help="a linear value can only be moved out of a local it owns (decisions D-013)")
+                       h.span, label="moved out of a borrowed place", help=help)
             return False
         cur = h
         while isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
@@ -1537,6 +1909,10 @@ class BodyChecker:
             return self.check_slice(e)
         if isinstance(e, ast.BuiltinCall) and e.name == "bit_cast":
             return self.check_bit_cast(e)
+        if isinstance(e, ast.Name) and self.is_builtin_variant(e.ident):
+            return self.check_builtin_ctor(e.ident, None, e.span, e.span, expected)
+        if isinstance(e, ast.DotName) and e.ident is not None and e.elems is None:
+            return self.check_dot_variant(e.ident, None, e.span, e.span, expected)
         if isinstance(e, ast.Name):
             return self.check_name(e)
         if isinstance(e, ast.Paren):
@@ -1544,7 +1920,12 @@ class BodyChecker:
         if isinstance(e, ast.Field):
             return self.check_field(e)
         if isinstance(e, ast.Call):
-            return self.check_call(e)
+            return self.check_call(e, expected)
+        if isinstance(e, ast.Match):
+            return self.check_match(e, expected)
+        if isinstance(e, ast.Try):
+            q_span = Span(e.span.file, e.span.end - 1, e.span.end)
+            return self.check_try(e.operand, q_span, e.span)
         if isinstance(e, ast.Unary):
             return self.check_unary(e, expected)
         if isinstance(e, ast.Binary):
@@ -1700,7 +2081,7 @@ class BodyChecker:
                 if e.name in st.assoc:
                     hint = f"`{e.name}` is an associated function; call it with `(...)`"
                 self.error("N003", f"no field `{e.name}` on type `{st}`", e.name_span,
-                           label="unknown field", help=hint)
+                           label="unknown field", help=line_start_help(e, hint))
                 return self.err_expr(e.span)
             fty = st.fields[idx].ty
             return hir.HField(fty, e.span, cur, idx, e.name)
@@ -1715,8 +2096,11 @@ class BodyChecker:
         hint = None
         if isinstance(st, T.RawPtrType):
             hint = "dereference the raw pointer explicitly inside `unsafe`: `(*p).field`"
-        self.error("T014", f"type `{base.ty}` has no fields", e.span, label=f"no field `{e.name}`",
-                   help=hint)
+        at = e.span
+        if e.line_start:
+            at = e.name_span  # the `.Name` line, not the expression before it
+        self.error("T014", f"type `{base.ty}` has no fields", at, label=f"no field `{e.name}`",
+                   help=line_start_help(e, hint))
         return self.err_expr(e.span)
 
     def tuple_field(self, cur: hir.HExpr, tt: T.TupleType, e: ast.Field) -> hir.HExpr:
@@ -1727,7 +2111,7 @@ class BodyChecker:
         if idx < 0 or idx >= len(tt.elems):
             last = len(tt.elems) - 1
             self.error("N003", f"no field `{e.name}` on tuple type `{tt}`", e.name_span, label="unknown field",
-                       help=f"the fields of a {len(tt.elems)}-tuple are `.0` to `.{last}`")
+                       help=line_start_help(e, f"the fields of a {len(tt.elems)}-tuple are `.0` to `.{last}`"))
             return self.err_expr(e.span)
         return hir.HField(tt.elems[idx], e.span, cur, idx, e.name)
 
@@ -1751,7 +2135,7 @@ class BodyChecker:
             mut = self.place_mutability(cur) is None
             return hir.HRawAddr(T.RawPtrType(at.elem, mut), e.span, cur)
         self.error("N003", f"no field `{e.name}` on array type `{at}`", e.name_span, label="unknown field",
-                   help="arrays have `.len` and `.ptr`; index elements with `xs[i]`")
+                   help=line_start_help(e, "arrays have `.len` and `.ptr`; index elements with `xs[i]`"))
         return self.err_expr(e.span)
 
     def slice_field(self, cur: hir.HExpr, st: T.SliceType, e: ast.Field) -> hir.HExpr:
@@ -1761,15 +2145,20 @@ class BodyChecker:
         if e.name == "ptr":
             return hir.HField(T.RawPtrType(st.elem, False), e.span, cur, 0, "ptr")
         self.error("N003", f"no field `{e.name}` on slice type `{st}`", e.name_span, label="unknown field",
-                   help="slices have `.len` and `.ptr`")
+                   help=line_start_help(e, "slices have `.len` and `.ptr`"))
         return self.err_expr(e.span)
 
     def check_assoc_value(self, tp: T.Type, e: ast.Field) -> hir.HExpr:
         if is_err(tp):
             return self.err_expr(e.span)
-        if not isinstance(tp, T.StructType):
+        if isinstance(tp, T.EnumType):
+            k = tp.variant_index(e.name)
+            if k is not None:
+                return self.make_variant(tp, k, None, e.span, e.name_span)
+        if not is_nominal(tp):
             self.error("T015", f"associated items of `{tp}` are not supported yet", e.span)
             return self.err_expr(e.span)
+        assert isinstance(tp, (T.StructType, T.EnumType))
         asym = tp.assoc.get(e.name)
         if asym is None:
             self.error("N004", f"no associated item named `{e.name}` in `{tp}`", e.name_span,
@@ -1784,11 +2173,15 @@ class BodyChecker:
 
     # -- calls ---------------------------------------------------------------
 
-    def check_call(self, e: ast.Call) -> hir.HExpr:
+    def check_call(self, e: ast.Call, expected: T.Type | None = None) -> hir.HExpr:
         callee = unparen(e.callee)
+        if isinstance(callee, ast.DotName) and callee.ident is not None and callee.elems is None:
+            return self.check_dot_variant(callee.ident, e.args, e.span, callee.span, expected)
         if isinstance(callee, ast.Name):
             entry = self.scope.lookup(callee.ident)
             sym = self.c.scope.lookup(callee.ident)
+            if entry is None and sym is None and callee.ident in BUILTIN_VARIANTS:
+                return self.check_builtin_ctor(callee.ident, e.args, e.span, callee.span, expected)
             if entry is None and isinstance(sym, R.FnSymbol):
                 return self.finish_fn_call(e, sym, [])
             if entry is None and isinstance(sym, R.ExternFnSymbol):
@@ -1807,8 +2200,7 @@ class BodyChecker:
         if not is_err(h.ty):
             self.error("T003", f"value of type `{h.ty}` is not callable", e.callee.span,
                        label="not a function")
-        for a in e.args:
-            self.expr_infer(a)
+        self.infer_unused_args(e.args)
         return self.err_expr(e.span)
 
     def check_args(self, e: ast.Call, name: str, params: list[T.Type], variadic: bool,
@@ -1857,8 +2249,7 @@ class BodyChecker:
     def finish_fn_call(self, e: ast.Call, sym: R.FnSymbol, pre: list[hir.HExpr]) -> hir.HExpr:
         hfn = sym.hfn
         if hfn is None:
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         params = [p.ty for p in hfn.params]
         d = sym.decl
@@ -1871,8 +2262,7 @@ class BodyChecker:
     def finish_extern_call(self, e: ast.Call, sym: R.ExternFnSymbol) -> hir.HExpr:
         hext = sym.hext
         if hext is None:
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         self.require_unsafe(f"call to extern function `{sym.name}`", e.span)
         args = self.check_args(e, sym.name, list(hext.params), hext.variadic, [])
@@ -1880,45 +2270,57 @@ class BodyChecker:
 
     def check_assoc_call(self, e: ast.Call, callee: ast.Field, tp: T.Type) -> hir.HExpr:
         if is_err(tp):
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
-        if not isinstance(tp, T.StructType):
+        if isinstance(tp, T.IntType) and callee.name == "try_from":
+            return self.check_try_from(e, tp)
+        if isinstance(tp, T.EnumType):
+            k = tp.variant_index(callee.name)
+            if k is not None:
+                return self.make_variant(tp, k, e.args, e.span, callee.name_span)
+        if not is_nominal(tp):
+            help = None
+            if isinstance(tp, T.IntType):
+                help = f"integer types have `{tp}.try_from(x)`; values have `x.truncate({tp})` and `checked_*` methods"
             self.error("T015", f"associated functions of `{tp}` are not supported yet", callee.span,
-                       label="not supported yet")
-            for a in e.args:
-                self.expr_infer(a)
+                       label="not supported yet", help=help)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        assert isinstance(tp, (T.StructType, T.EnumType))
         asym = tp.assoc.get(callee.name)
         if asym is None:
             self.error("N004", f"no associated function named `{callee.name}` in `{tp}`",
                        callee.name_span, label="not found")
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if not isinstance(asym, R.FnSymbol):
             self.error("T003", f"`{tp}.{callee.name}` is a constant, not a function", callee.span,
                        label="not a function")
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         return self.finish_fn_call(e, asym, [])
 
     def check_method_call(self, e: ast.Call, callee: ast.Field) -> hir.HExpr:
         recv = self.check_expr(callee.base, None)
         if is_err(recv.ty):
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if is_never(recv.ty):
-            for a in e.args:
-                self.expr_infer(a)  # checked, but never evaluated
+            self.infer_unused_args(e.args)  # checked, but never evaluated
             return recv  # the receiver diverges (D-063)
         cur = self.auto_deref(recv)
         st = cur.ty
         if isinstance(st, T.RawPtrType):
             return self.check_ptr_method(e, callee, cur, st)
-        if not isinstance(st, T.StructType):
+        if (is_int(st) or is_comptime_int(st)) and (callee.name in CHECKED_METHODS or callee.name == "truncate"):
+            return self.check_int_method(e, callee, cur)
+        if (isinstance(st, T.EnumType) and st.builtin != ""
+                and callee.name in ("is_some", "is_none", "is_ok", "is_err")):
+            return self.check_variant_query(e, callee, cur, st)
+        if (isinstance(st, T.ArrayType) or isinstance(st, T.SliceType)) and (callee.name == "get"
+                                                                           or callee.name == "slice"):
+            return self.check_get(e, recv, cur, st, callee.name)
+        if not is_nominal(st):
             if (is_int(st) or is_comptime_int(st) or isinstance(st, T.BoolType) or is_float(st)
                     or is_comptime_float(st)):
                 self.error("T015", f"methods on primitive type `{recv.ty}` are not supported yet",
@@ -1930,29 +2332,32 @@ class BodyChecker:
                     help = "`len` is a field: write `.len` without parentheses"
                 self.error("N004", f"no method named `{callee.name}` on type `{recv.ty}`",
                            callee.name_span, label="method not found", help=help)
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        assert isinstance(st, (T.StructType, T.EnumType))
         asym = st.assoc.get(callee.name)
         if not isinstance(asym, R.FnSymbol):
-            if st.field_index(callee.name) is not None:
+            if isinstance(st, T.StructType) and st.field_index(callee.name) is not None:
                 self.error("T003", f"field `{callee.name}` of `{st}` is not callable", callee.name_span,
                            label="not a method")
             elif asym is not None:
                 self.error("T003", f"`{st}.{callee.name}` is a constant, not a method", callee.name_span,
                            label="not a method")
             else:
+                help = None
+                if T.is_option(st):
+                    help = "`?T` values have `is_some()` and `is_none()`; use `match` or `?` to get the value"
+                elif T.is_result(st):
+                    help = "`E!T` values have `is_ok()` and `is_err()`; use `match` or `?` to get the value"
                 self.error("N004", f"no method named `{callee.name}` on type `{st}`", callee.name_span,
-                           label="method not found")
-            for a in e.args:
-                self.expr_infer(a)
+                           label="method not found", help=help)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if asym.self_kind is None:
             self.error("T017", self.not_a_method_message(asym), callee.name_span, label="not a method",
                        help=f"call it as `{st}.{callee.name}(...)`; methods take `self: Self`, "
                             "`self: &Self` or `self: &mut Self` first")
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         receiver = self.adjust_receiver(recv, cur, st, asym.self_kind, callee)
         return self.finish_fn_call(e, asym, [receiver])
@@ -1962,28 +2367,27 @@ class BodyChecker:
         """``p.add(n)`` / ``p.sub(n)``: pointer arithmetic by ``n`` elements,
         unsafe only (spec 7.1, decisions D-060)."""
         name = callee.name
+        if pt.nullable and (name == "is_some" or name == "is_none"):
+            return self.check_variant_query(e, callee, recv, pt)
         if name != "add" and name != "sub":
             self.error("N004", f"no method named `{name}` on raw pointer type `{pt}`", callee.name_span,
                        label="method not found",
                        help="raw pointers have `add(n)` and `sub(n)` (inside `unsafe`); read or write the "
                             "pointee with `*p`")
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         self.require_unsafe(f"pointer arithmetic `{name}`", e.span)
         if pt.nullable:
             self.error("T007", f"cannot offset a value of the nullable pointer type `{pt}`", callee.name_span,
                        label="may be null",
-                       help="compare it with `null`, then convert it to a non-null pointer with `@bit_cast` "
-                            "inside `unsafe` (decisions D-060)")
-            for a in e.args:
-                self.expr_infer(a)
+                       help="get the non-null pointer first: `match p { Some(q) => ..., None => ... }` "
+                            "(decisions D-060, D-067)")
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if len(e.args) != 1:
             self.error("T002", f"`{name}` takes 1 argument but {len(e.args)} "
                        f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected 1 argument")
-            for a in e.args:
-                self.expr_infer(a)
+            self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         n = self.expr_to(e.args[0], T.USIZE)
         if is_err(n.ty):
@@ -2013,7 +2417,7 @@ class BodyChecker:
             i += 1
         return f"`{name}` has no `self` parameter and cannot be called with method syntax"
 
-    def adjust_receiver(self, recv: hir.HExpr, cur: hir.HExpr, st: T.StructType, kind: str,
+    def adjust_receiver(self, recv: hir.HExpr, cur: hir.HExpr, st: T.Type, kind: str,
                         callee: ast.Field) -> hir.HExpr:
         """Receiver adjustment for ``recv.method(...)`` (spec 3.1, hir docstring)."""
         span = callee.base.span
@@ -2163,6 +2567,375 @@ class BodyChecker:
                         "(decisions D-014)")
         return "only `var` bindings and places behind `&mut` can be changed (decisions D-014)"
 
+    # -- enum values and built-in methods (phase 2b, decisions D-067, D-072) --
+
+    def is_variant_name_pat(self, p: ast.Pattern) -> bool:
+        """A bare `None` (or `Some`/`Ok`/`Err`) pattern naming the built-in
+        variant (D-040)."""
+        return isinstance(p, ast.BindPat) and self.is_builtin_variant(p.name)
+
+    def is_builtin_variant(self, name: str) -> bool:
+        """``Some``/``None``/``Ok``/``Err`` not shadowed by a local or item."""
+        if name not in BUILTIN_VARIANTS:
+            return False
+        return self.scope.lookup(name) is None and self.c.scope.lookup(name) is None
+
+    def variant_display(self, et: T.Type, k: int) -> str:
+        vname = T.variant_name(et, k)
+        if isinstance(et, T.EnumType) and et.builtin == "":
+            return f"{et}.{vname}"
+        return vname
+
+    def infer_unused_args(self, args: list[ast.Expr]) -> None:
+        """Check the arguments of a call that is an error (or whose receiver
+        diverges) for their own errors.  An argument that names a type
+        (`x.truncate(i32)` on an erroneous `x`) is not a misplaced value: no
+        N006 cascade (an error never cascades, decisions D-062)."""
+        for a in args:
+            if self.type_path(a) is not None or is_type_syntax(a):
+                continue
+            self.expr_infer(a)
+
+    def infer_args(self, args: list[ast.Expr] | None) -> None:
+        if args is None:
+            return
+        for a in args:
+            self.expr_infer(a)
+
+    def args_span(self, args: list[ast.Expr], span: Span) -> Span:
+        if len(args) == 0:
+            return span
+        return args[0].span.to(args[len(args) - 1].span)
+
+    def make_variant(self, et: T.Type, k: int, args: list[ast.Expr] | None, span: Span,
+                     name_span: Span) -> hir.HExpr:
+        """Variant ``k`` of the enum-like ``et`` with the payload written as
+        ``args`` (None: no parentheses).  ``V(a, b)`` builds the tuple payload
+        ``V((a, b))`` (D-040)."""
+        payload = T.variant_payload(et, k)
+        what = self.variant_display(et, k)
+        if args is None:
+            if payload is not None:
+                self.error("T002", f"`{what}` takes a payload of type `{payload}`", name_span,
+                           label="payload missing", help=f"write `{what}(...)`")
+                return self.err_expr(span)
+            return self.variant_value(et, k, None, span)
+        if payload is None:
+            self.error("T003", f"`{what}` has no payload and cannot be called", name_span,
+                       label="unit variant", help=f"write `{what}` without parentheses")
+            self.infer_args(args)
+            return self.err_expr(span)
+        if len(args) == 0:
+            self.error("T002", f"`{what}` takes a payload of type `{payload}`", span, label="payload missing")
+            return self.err_expr(span)
+        if len(args) == 1:
+            h = self.expr_to(args[0], payload)
+        else:
+            if not isinstance(payload, T.TupleType) or len(payload.elems) != len(args):
+                self.error("T002", f"`{what}` takes one payload of type `{payload}`, but {len(args)} values "
+                           "were given", span, label="wrong payload")
+                self.infer_args(args)
+                return self.err_expr(span)
+            elems: list[hir.HExpr] = []
+            bad = False
+            i = 0
+            for a in args:
+                el = self.expr_to(a, payload.elems[i])
+                if is_err(el.ty):
+                    bad = True
+                elems.append(el)
+                i += 1
+            if bad:
+                return self.err_expr(span)
+            h = hir.HTupleLit(payload, self.args_span(args, span), elems)
+        if is_err(h.ty):
+            return self.err_expr(span)
+        return self.variant_value(et, k, h, span)
+
+    def variant_value(self, et: T.Type, k: int, payload: hir.HExpr | None, span: Span) -> hir.HExpr:
+        """The HIR value of a variant; ``?*T`` values are pointers (D-067)."""
+        if isinstance(et, T.RawPtrType):
+            if payload is None:
+                return hir.HNullLit(et, span)
+            return hir.HCoerce(et, span, payload, "ptr")
+        return hir.HMakeEnum(et, span, k, payload)
+
+    def ctor_target(self, kind: str, expected: T.Type | None) -> T.Type | None:
+        """The type a built-in variant builds from the expected type: the
+        expected `?T` / `E!T` itself, or the payload of an expected `?(E!T)`
+        (spec 3.4's `T` to `?T` then wraps it)."""
+        if expected is None or is_err(expected):
+            return None
+        if kind == "Option" and T.is_option(expected):
+            return expected
+        if kind == "Result" and T.is_result(expected):
+            return expected
+        if isinstance(expected, T.EnumType) and expected.builtin == "Option":
+            inner = expected.args[0]
+            if kind == "Option" and T.is_option(inner):
+                return inner
+            if kind == "Result" and T.is_result(inner):
+                return inner
+        return None
+
+    def check_builtin_ctor(self, name: str, args: list[ast.Expr] | None, span: Span, name_span: Span,
+                           expected: T.Type | None) -> hir.HExpr:
+        """``Some(x)``, ``None``, ``Ok(v)``, ``Err(e)`` typed from the expected
+        type (contextual typing, decisions D-067); ``Some(x)`` alone infers
+        ``?T`` from ``x``."""
+        kind = BUILTIN_VARIANTS[name][0]
+        k = BUILTIN_VARIANTS[name][1]
+        if is_err(expected):
+            self.infer_args(args)
+            return self.err_expr(span)
+        target = self.ctor_target(kind, expected)
+        if target is not None:
+            return self.make_variant(target, k, args, span, name_span)
+        if name == "Some" and args is not None and len(args) > 0:
+            if len(args) == 1:
+                h = self.expr_infer(args[0])
+            else:
+                elems: list[hir.HExpr] = []
+                tys: list[T.Type] = []
+                for a in args:
+                    el = self.expr_infer(a)
+                    elems.append(el)
+                    tys.append(el.ty)
+                for el in elems:
+                    if is_err(el.ty):
+                        return self.err_expr(span)
+                h = hir.HTupleLit(T.TupleType(tuple(tys)), self.args_span(args, span), elems)
+            if is_err(h.ty):
+                return self.err_expr(span)
+            if is_never(h.ty):
+                return h  # `Some(return 1)` diverges (D-063)
+            opt = self.c.option_of(h.ty)
+            if is_err(opt):
+                return self.err_expr(span)
+            return self.variant_value(opt, k, h, span)
+        self.infer_args(args)
+        shown = name
+        if args is not None or name != "None":
+            shown = name + "(...)"
+        if expected is not None and not is_void(expected) and not is_never(expected):
+            family = "?T"
+            if kind == "Result":
+                family = "E!T"
+            self.error("T001", f"mismatched types: expected `{expected}`, found `{shown}` (a value of `{family}`)",
+                       span, label=f"expected `{expected}`")
+            return self.err_expr(span)
+        help = "give it a type, e.g. `let x: ?i32 = None` (decisions D-067)"
+        if kind == "Result":
+            help = "give it a type, e.g. `let r: MyError!u32 = Ok(1)` (decisions D-067)"
+        self.error("T018", f"cannot infer the type of `{shown}`", span, label="type unknown", help=help)
+        return self.err_expr(span)
+
+    def check_dot_variant(self, name: str, args: list[ast.Expr] | None, span: Span, name_span: Span,
+                          expected: T.Type | None) -> hir.HExpr:
+        """``.Red`` / ``.Circle(r)``: a variant of the expected enum type
+        (or of the payload of an expected ``?E``)."""
+        target: T.Type | None = None
+        if expected is not None and T.is_enum_like(expected) and T.variant_index_of(expected, name) is not None:
+            target = expected
+        elif isinstance(expected, T.EnumType) and expected.builtin == "Option":
+            inner = expected.args[0]
+            if T.is_enum_like(inner) and T.variant_index_of(inner, name) is not None:
+                target = inner
+        if target is None:
+            self.infer_args(args)
+            if is_err(expected):
+                return self.err_expr(span)
+            if expected is not None and T.is_enum_like(expected):
+                self.error("N004", f"no variant named `{name}` in `{expected}`", name_span, label="unknown variant")
+                return self.err_expr(span)
+            self.error("T018", f"cannot infer the enum type of `.{name}`", span, label="type unknown",
+                       help=f"write `Type.{name}`, or use it where an enum value is expected (decisions D-067)")
+            return self.err_expr(span)
+        k = T.variant_index_of(target, name)
+        assert k is not None
+        return self.make_variant(target, k, args, span, name_span)
+
+    def check_try_from(self, e: ast.Call, tp: T.IntType) -> hir.HExpr:
+        """``U.try_from(x)``: ``?U``, None if the value does not fit (spec
+        5.2; decisions D-072)."""
+        if len(e.args) != 1:
+            self.error("T002", f"`{tp}.try_from` takes 1 argument but {len(e.args)} were given", e.span,
+                       label="expected 1 argument")
+            self.infer_args(e.args)
+            return self.err_expr(e.span)
+        h = self.operand_value(e.args[0], None)
+        if is_err(h.ty):
+            return self.err_expr(e.span)
+        if is_never(h.ty):
+            return h
+        opt = self.c.option_of(tp)
+        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or is_int(h.ty)):
+            if tp.contains(h.value):
+                return hir.HMakeEnum(opt, e.span, T.SOME_VARIANT, hir.HIntLit(tp, e.span, h.value))
+            return hir.HMakeEnum(opt, e.span, T.NONE_VARIANT, None)
+        if not is_int(h.ty):
+            self.error("T001", f"`{tp}.try_from` converts an integer, found `{h.ty}`", h.span,
+                       label="expected an integer")
+            return self.err_expr(e.span)
+        return hir.HIntConvert(opt, e.span, "try_from", h)
+
+    def check_int_method(self, e: ast.Call, callee: ast.Field, cur: hir.HExpr) -> hir.HExpr:
+        """``x.truncate(U)`` and ``a.checked_add(b)`` (+ sub, mul, div, rem):
+        the explicit no-panic integer operations (spec 5.2; D-072)."""
+        name = callee.name
+        if len(e.args) != 1:
+            self.error("T002", f"`{name}` takes 1 argument but {len(e.args)} were given", e.span,
+                       label="expected 1 argument")
+            if name != "truncate":
+                self.infer_args(e.args)
+            return self.err_expr(e.span)
+        if name == "truncate":
+            target = self.eval_type(e.args[0])
+            if is_err(target):
+                return self.err_expr(e.span)
+            if not isinstance(target, T.IntType):
+                self.error("T001", f"`truncate` takes an integer type, found `{target}`", e.args[0].span,
+                           label="expected an integer type", help="write `x.truncate(u8)`")
+                return self.err_expr(e.span)
+            recv = self.use_value(cur)
+            if isinstance(recv, hir.HIntLit):
+                return hir.HIntLit(target, e.span, wrap_int(recv.value, target))
+            if recv.ty == target:
+                return recv
+            return hir.HIntConvert(target, e.span, "truncate", recv)
+        op = CHECKED_METHODS[name]
+        lhs = self.use_value(cur)
+        if is_comptime_int(lhs.ty):
+            rhs = self.operand_value(e.args[0], None)
+            if is_err(rhs.ty):
+                return self.err_expr(e.span)
+            if is_int(rhs.ty):
+                lhs = self.coerce(lhs, rhs.ty)
+            else:
+                lhs = self.materialize(lhs, None)
+                rhs = self.coerce(self.materialize(rhs, lhs.ty), lhs.ty)
+        else:
+            rhs = self.expr_to(e.args[0], lhs.ty)
+        if is_err(lhs.ty) or is_err(rhs.ty):
+            return self.err_expr(e.span)
+        ty = lhs.ty
+        if not isinstance(ty, T.IntType):
+            self.error("T007", f"`{name}` needs integer operands, found `{ty}`", callee.name_span,
+                       label="not an integer")
+            return self.err_expr(e.span)
+        opt = self.c.option_of(ty)
+        if isinstance(lhs, hir.HIntLit) and isinstance(rhs, hir.HIntLit):
+            a = lhs.value
+            b = rhs.value
+            ok = True
+            v = 0
+            if op == "add":
+                v = a + b
+            elif op == "sub":
+                v = a - b
+            elif op == "mul":
+                v = a * b
+            elif b == 0:
+                ok = False
+            elif op == "div":
+                v = trunc_div(a, b)
+            else:
+                v = trunc_rem(a, b)
+            if ok and ty.contains(v) and not (op == "rem" and ty.signed and a == ty.min and b == -1):
+                return hir.HMakeEnum(opt, e.span, T.SOME_VARIANT, hir.HIntLit(ty, e.span, v))
+            return hir.HMakeEnum(opt, e.span, T.NONE_VARIANT, None)
+        return hir.HCheckedArith(opt, e.span, op, lhs, rhs)
+
+    def check_variant_query(self, e: ast.Call, callee: ast.Field, cur: hir.HExpr, st: T.Type) -> hir.HExpr:
+        """``o.is_some()`` / ``is_none()`` on ``?T``, ``r.is_ok()`` / ``is_err()``
+        on ``E!T``: a by-reference ``match`` (nothing is consumed)."""
+        name = callee.name
+        k = -1
+        if name == "is_some" or name == "is_none":
+            if T.is_option(st):
+                k = T.SOME_VARIANT
+                if name == "is_none":
+                    k = T.NONE_VARIANT
+        elif T.is_result(st):
+            k = T.OK_VARIANT
+            if name == "is_err":
+                k = T.ERR_VARIANT
+        if k < 0:
+            help = "`?T` values have `is_some()` and `is_none()`"
+            if T.is_result(st):
+                help = "`E!T` values have `is_ok()` and `is_err()`"
+            self.error("N004", f"no method named `{name}` on type `{st}`", callee.name_span,
+                       label="method not found", help=help)
+            self.infer_args(e.args)
+            return self.err_expr(e.span)
+        if len(e.args) != 0:
+            self.error("T002", f"`{name}` takes no arguments", e.span, label="expected no arguments")
+            self.infer_args(e.args)
+            return self.err_expr(e.span)
+        place = cur
+        if not hir.is_place(cur):
+            if T.is_linear(st):
+                self.report_linear_temp_borrow(cur)
+                return self.err_expr(e.span)
+            place = hir.HDeref(st, cur.span, hir.HAddrOf(T.RefType(st, False), cur.span, cur, False))
+        sub: hir.HPattern | None = None
+        pt = T.variant_payload(st, k)
+        if pt is not None:
+            sub = hir.HPatWild(callee.name_span, pt)
+        arms = [
+            hir.HMatchArm([hir.HPatVariant(callee.name_span, st, k, sub)], hir.HBoolLit(T.BOOL, e.span, True), e.span),
+            hir.HMatchArm([hir.HPatWild(callee.name_span, st)], hir.HBoolLit(T.BOOL, e.span, False), e.span),
+        ]
+        return hir.HMatch(T.BOOL, e.span, place, arms, callee.name_span, "ref")
+
+    def check_get(self, e: ast.Call, recv: hir.HExpr, cur: hir.HExpr, st: T.Type, name: str) -> hir.HExpr:
+        """``xs.get(i)``: ``?&T``, None when ``i >= xs.len``; ``xs.slice(a,
+        b)``: ``?[]T``, None unless ``a <= b <= xs.len`` (spec 5.3)."""
+        want = 1
+        if name == "slice":
+            want = 2
+        if len(e.args) != want:
+            plural = "s"
+            if want == 1:
+                plural = ""
+            self.error("T002", f"`{name}` takes {want} argument{plural} but {len(e.args)} were given", e.span,
+                       label=f"expected {want} argument{plural}")
+            self.infer_args(e.args)
+            return self.err_expr(e.span)
+        idxs: list[hir.HExpr] = []
+        for a in e.args:
+            idxs.append(self.index_operand(a))
+        for ix in idxs:
+            if is_err(ix.ty):
+                return self.err_expr(e.span)
+        idx = idxs[0]
+        if isinstance(st, T.SliceType):
+            base = self.use_value(cur)
+            elem = st.elem
+        else:
+            assert isinstance(st, T.ArrayType)
+            elem = st.elem
+            if isinstance(recv.ty, T.RefType) and not recv.ty.mut and recv.ty.pointee == st:
+                base = recv
+            else:
+                if not hir.is_place(cur) and T.is_linear(st):
+                    self.report_linear_temp_borrow(cur)
+                    return self.err_expr(e.span)
+                base = hir.HAddrOf(T.RefType(st, False), cur.span, cur, False)
+        if name == "slice":
+            sty = self.c.option_of(T.SliceType(elem, False))
+            if always_diverges(idxs[0]):
+                return self.diverging_after([base], idxs[0], e.span)
+            if always_diverges(idxs[1]):
+                return self.diverging_after([base, idxs[0]], idxs[1], e.span)
+            return hir.HSliceGet(sty, e.span, base, idxs[0], idxs[1])
+        ty = self.c.option_of(T.RefType(elem, False))
+        if is_err(ty):
+            return self.err_expr(e.span)
+        if always_diverges(idx):
+            return self.diverging_after([base], idx, e.span)
+        return hir.HIndexGet(ty, e.span, base, idx)
+
     # -- operators -----------------------------------------------------------
 
     def check_unary(self, e: ast.Unary, expected: T.Type | None) -> hir.HExpr:
@@ -2232,8 +3005,7 @@ class BodyChecker:
         if op == "*":
             return self.check_deref(e)
         if op == "try":
-            self.error("T015", "feature not supported yet: `try` arrives in phase 2", e.span)
-            return self.err_expr(e.span)
+            return self.check_try(e.operand, kw_span(e.span, 3), e.span)
         self.error("T015", f"unary operator `{op}` is not supported", e.span)
         return self.err_expr(e.span)
 
@@ -2277,8 +3049,8 @@ class BodyChecker:
             if t.nullable:
                 self.error("T007", f"cannot dereference a value of the nullable pointer type `{t}`", e.span,
                            label="may be null",
-                           help="compare it with `null`, then convert it to a non-null pointer with `@bit_cast` "
-                                "inside `unsafe` (decisions D-060)")
+                           help="get the non-null pointer first: `match p { Some(q) => ..., None => ... }` "
+                                "(decisions D-060, D-067)")
                 return self.err_expr(e.span)
             return hir.HDeref(t.pointee, e.span, h)
         self.error("T007", f"type `{t}` cannot be dereferenced", e.span, label="not a reference or pointer")
@@ -2357,19 +3129,34 @@ class BodyChecker:
                 rts.append(h.ty)
             return (hir.HTupleLit(T.TupleType(tuple(lts)), lu.span, ls),
                     hir.HTupleLit(T.TupleType(tuple(rts)), ru.span, rs))
-        if isinstance(lu, ast.Tuple) and not isinstance(ru, ast.Tuple):
+        if ((isinstance(lu, ast.Tuple) and not isinstance(ru, ast.Tuple))
+                or (self.is_untyped_variant(lu) and not self.is_untyped_variant(ru))):
             rhs = self.operand_value(re, None)
             lhint: T.Type | None = None
-            if isinstance(rhs.ty, T.TupleType):
-                lhint = rhs.ty  # `(1, 2) == t` checks the literal against `t`'s type
+            if isinstance(rhs.ty, T.TupleType) or T.is_enum_like(rhs.ty):
+                # `(1, 2) == t` checks the literal against `t`'s type, `None
+                # == p` the variant (decisions D-078)
+                lhint = rhs.ty
             lhs = self.operand_value(le, lhint)
             return lhs, rhs
         lhs = self.operand_value(le, None)
         rhint: T.Type | None = None
-        if is_int(lhs.ty) or is_float(lhs.ty) or isinstance(lhs.ty, T.TupleType):
-            rhint = lhs.ty  # `t == (1, 2)` checks the literal against `t`'s type
+        if is_int(lhs.ty) or is_float(lhs.ty) or isinstance(lhs.ty, T.TupleType) or T.is_enum_like(lhs.ty):
+            # `t == (1, 2)` checks the literal against `t`'s type; `p ==
+            # None` builds `p`'s `None` (`null` for `?*T`, D-078)
+            rhint = lhs.ty
         rhs = self.operand_value(re, rhint)
         return lhs, rhs
+
+    def is_untyped_variant(self, e: ast.Expr) -> bool:
+        """``None``, ``Some(x)``, ``Ok(x)``, ``Err(x)``, ``.V``, ``.V(x)``:
+        a variant that takes its enum from the expected type."""
+        e = unparen(e)
+        if isinstance(e, ast.Call):
+            e = unparen(e.callee)
+        if isinstance(e, ast.DotName):
+            return True
+        return isinstance(e, ast.Name) and self.is_builtin_variant(e.ident)
 
     def unify_operands(self, op: str, l: hir.HExpr, r: hir.HExpr, op_span: Span,
                        expected: T.Type | None) -> tuple[hir.HExpr, hir.HExpr, T.Type]:
@@ -2586,10 +3373,17 @@ class BodyChecker:
             if isinstance(ty, T.TupleType) and eq_comparable(ty):
                 ok = True
         if not ok:
+            help = ("integers and floats support all comparisons; `bool`, raw pointers and tuples of "
+                    "comparable types support `==` and `!=` (decisions D-025, D-059)")
+            if isinstance(ty, T.EnumType):
+                help = "enums have no `==`: use `match`"
+                if T.is_option(ty):
+                    help = "enums have no `==`: use `match`, `is_some()` or `is_none()`"
+                elif T.is_result(ty):
+                    help = "enums have no `==`: use `match`, `is_ok()` or `is_err()`"
+                help = help + " (decisions D-067)"
             self.error("T007", f"operator `{op}` cannot be applied to `{ty}`", op_span,
-                       label="not comparable",
-                       help="integers and floats support all comparisons; `bool`, raw pointers and tuples of "
-                            "comparable types support `==` and `!=` (decisions D-025, D-059)")
+                       label="not comparable", help=help)
             return self.err_expr(span)
         both_num = isinstance(l, hir.HIntLit) and isinstance(r, hir.HIntLit)
         if isinstance(l, hir.HFloatLit) and isinstance(r, hir.HFloatLit):
@@ -2753,7 +3547,8 @@ class BodyChecker:
             if not lossless_widening(src, target):
                 self.error("T012", f"`{src} as {target}` may lose information", e.span,
                            label="not a lossless widening",
-                           help="`as` only widens; narrowing (`try_from`, `truncate`) arrives in phase 3")
+                           help=f"`as` only widens; narrow with `{target}.try_from(x)` (a `?{target}`) or "
+                                f"`x.truncate({target})` (wraps) (spec 5.2, decisions D-072)")
                 return self.err_expr(e.span)
             if isinstance(h, hir.HIntLit):
                 return hir.HIntLit(target, e.span, h.value)
@@ -2798,6 +3593,20 @@ class BodyChecker:
             help = "reinterpret pointers with `@bit_cast` inside `unsafe` (decisions D-060, D-061)"
             self.error("T012", f"cannot cast `{src}` to `{target}`", e.span, label="invalid cast", help=help)
             return self.err_expr(e.span)
+        if isinstance(src, T.EnumType) and isinstance(target, T.IntType):
+            # A payload-free enum converts to its tag value (decisions D-067).
+            for v in src.variants:
+                if v.payload is not None:
+                    self.error("T012", f"cannot cast `{src}` to `{target}`: variant `{v.name}` has a payload",
+                               e.span, label="invalid cast",
+                               help="only enums whose variants have no payloads convert to their tag value")
+                    return self.err_expr(e.span)
+            n = len(src.variants)
+            if n > 0 and not target.contains(n - 1):
+                self.error("T012", f"`{src} as {target}` may lose information: its tags go up to {n - 1}",
+                           e.span, label="not a lossless conversion")
+                return self.err_expr(e.span)
+            return hir.HCast(target, e.span, h)
         self.error("T012", f"cannot cast `{src}` to `{target}`", e.span, label="invalid cast",
                    help="`as` performs lossless numeric conversions and reference-to-pointer casts only "
                         "(decisions D-025, D-056, D-060)")
@@ -3018,8 +3827,8 @@ class BodyChecker:
                 return hir.HIndex(bt.elem, e.span, cur, idx)
             self.error("P005", f"index into `{bt}` is not proven in range", idx.span,
                        label="may be out of bounds",
-                       help="index arrays with a constant for now (range analysis arrives in phase 3; "
-                            "`xs.get(i)` returning `?&T` arrives with Option in phase 2b; decisions D-057)")
+                       help="use `xs.get(i)`, which returns a `?&T`, or a constant index (range analysis "
+                            "arrives in phase 3; decisions D-057, D-072)")
             return hir.HIndex(bt.elem, e.span, cur, idx)
         if isinstance(bt, T.SliceType):
             idx = idx0 if idx0 is not None else self.index_operand(e.index)
@@ -3027,7 +3836,7 @@ class BodyChecker:
                 return self.err_expr(e.span)
             self.error("P005", f"index into the slice `{bt}` is not proven in range", idx.span,
                        label="the slice length is only known at run time",
-                       help="range analysis arrives in phase 3 and `xs.get(i)` in phase 2b; inside `unsafe`, "
+                       help="use `xs.get(i)`, which returns a `?&T` (range analysis arrives in phase 3); inside `unsafe`, "
                             "`*xs.ptr.add(i)` reads an element (decisions D-058)")
             return self.err_expr(e.span)
         self.expr_infer(e.index)
@@ -3069,8 +3878,8 @@ class BodyChecker:
                 return cur  # `s[..]` / `s[0..]` is `s`
             self.error("P005", f"slice bounds for `{bt}` are not proven in range", e.span,
                        label="the slice length is only known at run time",
-                       help="range analysis arrives in phase 3 and `s.slice(a, b)` in phase 2b "
-                            "(decisions D-058)")
+                       help="use `s.slice(a, b)`, which returns a `?[]T` (range analysis arrives in phase 3; "
+                            "decisions D-058, D-072)")
             return self.err_expr(e.span)
         if not isinstance(bt, T.ArrayType):
             self.error("T007", f"type `{base.ty}` cannot be sliced", e.span, label="not an array or slice")
@@ -3229,7 +4038,7 @@ class BodyChecker:
 
     def is_blocklike(self, e: ast.Expr) -> bool:
         e = unparen(e)
-        return isinstance(e, (ast.Block, ast.If, ast.Loop, ast.While))
+        return isinstance(e, (ast.Block, ast.If, ast.Loop, ast.While, ast.Match))
 
     def check_block(self, b: ast.Block, expected: T.Type | None) -> hir.HBlock:
         if b.is_comptime:
@@ -3491,6 +4300,12 @@ class BodyChecker:
         return init
 
     def check_let(self, s: ast.Let) -> hir.HStmt:
+        if has_or_pattern(s.pattern):
+            self.error("T015", "`|` patterns in `let` are not supported yet", s.pattern.span,
+                       label="not supported yet", help="use `match` (decisions D-068)")
+            self.expr_infer(s.value)
+            self.bind_error_names(s.pattern)
+            return hir.HLet(s.span, hir.HPatWild(s.pattern.span, ERR), self.err_expr(s.value.span))
         ann: T.Type | None = None
         if s.ty is not None:
             ann = self.eval_type(s.ty)
@@ -3506,14 +4321,17 @@ class BodyChecker:
                 init = self.expr_infer(s.value)
                 self.bind_error_names(s.pattern)
                 return hir.HLet(s.span, hir.HPatWild(s.pattern.span, ERR), init)
-        if ann is None and hint is None and isinstance(s.pattern, ast.TuplePat):
+        if ann is None and hint is None and (isinstance(s.pattern, (ast.TuplePat, ast.EnumPat))
+                                             or self.is_variant_name_pat(s.pattern)):
             init = self.check_expr(s.value, None)
             init = self.use_value(init)
             if is_never(init.ty):
                 # `let (a, b) = return 1`: `never` coerces to a tuple of the
-                # pattern's shape whose bindings are `never` (spec 3, D-063).
+                # pattern's shape whose bindings are `never` (spec 3, D-063);
+                # `let E.V(x) = return 1` to the enum (D-077).
                 pty = self.never_pattern_type(s.pattern)
                 pat = self.check_pattern(s.pattern, pty)
+                self.check_irrefutable(s.pattern, pat, pty)
                 return hir.HLet(s.span, pat, hir.HCoerce(pty, init.span, init, "never"))
             init = self.materialize(init, None)
         else:
@@ -3522,11 +4340,25 @@ class BodyChecker:
         if ann is not None:
             ty = ann
         pat = self.check_pattern(s.pattern, ty)
+        self.check_irrefutable(s.pattern, pat, ty)
         return hir.HLet(s.span, pat, init)
+
+    def check_irrefutable(self, p: ast.Pattern, pat: hir.HPattern, ty: T.Type) -> None:
+        """T016 if the `let` pattern ``pat`` misses a value of ``ty`` (D-068)."""
+        if not is_err(ty) and not pattern_has_error(pat) and not isinstance(pat, hir.HPatBind):
+            missing = PM.missing_pattern([pat], ty)
+            if missing is not None:
+                self.error("T016", f"refutable pattern in `let`: `{missing}` is not covered", p.span,
+                           label="`let` patterns must match every value",
+                           help="use `match` to handle the other cases (decisions D-068)")
 
     def never_pattern_type(self, p: ast.Pattern) -> T.Type:
         """The type a diverging initializer takes for the pattern ``p``: a
-        tuple of the pattern's shape, a struct pattern's struct, else `never`."""
+        tuple of the pattern's shape, a struct pattern's struct, a variant
+        pattern's enum (``E.V(..)``; for ``Some``/``None``/``Ok``/``Err`` an
+        option / result whose payload has the shape of the sub-pattern and
+        whose unknown other side is `void`, so that ``let Some(a) = return
+        1`` is still refutable, D-077), else `never`."""
         if isinstance(p, ast.TuplePat):
             elems: list[T.Type] = []
             for sub in p.elems:
@@ -3537,6 +4369,28 @@ class BodyChecker:
             if isinstance(st, T.StructType):
                 return st
             return ERR
+        if self.is_variant_name_pat(p):
+            assert isinstance(p, ast.BindPat)
+            return self.never_pattern_type(ast.EnumPat(span=p.span, path=ast.Name(span=p.span, ident=p.name),
+                                                       sub=None))
+        if isinstance(p, ast.EnumPat):
+            path = unparen(p.path)
+            if isinstance(path, ast.Field):
+                et = self.type_path(path.base)  # reports nothing; check_pattern does
+                if isinstance(et, T.EnumType):
+                    return et
+                return ERR
+            if isinstance(path, ast.Name) and self.is_builtin_variant(path.ident):
+                inner: T.Type = T.VOID
+                if p.sub is not None:
+                    inner = self.never_pattern_type(p.sub)
+                kind = BUILTIN_VARIANTS[path.ident][0]
+                k = BUILTIN_VARIANTS[path.ident][1]
+                if kind == "Option":
+                    return self.c.option_of(inner)
+                if k == T.OK_VARIANT:
+                    return self.c.result_of(inner, T.VOID)
+                return self.c.result_of(T.VOID, inner)
         return T.NEVER
 
     def check_var(self, s: ast.Var) -> hir.HStmt:
@@ -3552,32 +4406,293 @@ class BodyChecker:
         self.scope.define(s.name, local)
         return hir.HLet(s.span, hir.HPatBind(s.name_span, ty, local), init)
 
+    # -- patterns (decisions D-015, D-059, D-068, D-069, D-070) ---------------
+
     def check_pattern(self, p: ast.Pattern, ty: T.Type) -> hir.HPattern:
-        if isinstance(p, ast.BindPat):
-            R.check_definable_name(p.name, p.span, self.diags)
-            local = self.new_local(p.name, ty, False, p.span)
-            self.scope.define(p.name, local)
-            return hir.HPatBind(p.span, ty, local)
+        """A by-value (``let``) pattern of type ``ty``."""
+        saved = self.begin_pattern(None)
+        h = self.check_pat(p, ty, "value")
+        self.end_pattern(saved)
+        return h
+
+    def begin_pattern(self, reuse: dict[str, hir.HLocal] | None) -> tuple:
+        """Start checking one or-free pattern; ``reuse`` maps the names the
+        first alternative of the same arm bound to its locals (a later
+        alternative must bind exactly those, with the same types)."""
+        saved = (self.pat_reuse, self.pat_bound)
+        self.pat_reuse = reuse
+        self.pat_bound = {}
+        return saved
+
+    def end_pattern(self, saved: tuple) -> dict[str, hir.HLocal]:
+        bound = self.pat_bound
+        self.pat_reuse = saved[0]
+        self.pat_bound = saved[1]
+        return bound
+
+    def pattern_local(self, name: str, ty: T.Type, span: Span) -> hir.HLocal:
+        R.check_definable_name(name, span, self.diags)
+        if name in self.pat_bound:
+            self.error("T016", f"`{name}` is bound more than once in the same pattern", span,
+                       label="bound again here")
+            return self.new_local(name, ERR, False, span)
+        local: hir.HLocal | None = None
+        if self.pat_reuse is not None:
+            prev = self.pat_reuse.get(name)
+            if prev is None:
+                self.error("T016", f"`{name}` is not bound in the first alternative of this `|` pattern", span,
+                           label="not in every alternative",
+                           help="every alternative of a `|` pattern must bind the same names (decisions D-068)")
+            else:
+                if not is_err(prev.ty) and not is_err(ty) and prev.ty != ty:
+                    self.error("T016", f"`{name}` has type `{ty}` here but `{prev.ty}` in the first alternative",
+                               span, label=f"`{ty}` here")
+                local = prev
+        if local is None:
+            local = self.new_local(name, ty, False, span)
+            self.scope.define(name, local)
+        self.pat_bound[name] = local
+        return local
+
+    def binding_type(self, ty: T.Type, mode: str) -> T.Type:
+        """The type of a binding of a part of type ``ty``: the part itself by
+        value, a reference to it in a by-reference match (D-069)."""
+        if is_err(ty):
+            return ERR
+        if mode == "ref":
+            return T.RefType(ty, False)
+        if mode == "mut":
+            return T.RefType(ty, True)
+        return ty
+
+    def check_pat(self, p: ast.Pattern, ty: T.Type, mode: str) -> hir.HPattern:
+        """Pattern ``p`` against values of ``ty``; ``mode`` is "value" (by
+        value: ``let``, ``match x``) or "ref" / "mut" (``match &x``,
+        ``match r``: bindings are references, D-069)."""
         if isinstance(p, ast.WildPat):
             return hir.HPatWild(p.span, ty)
+        if isinstance(p, ast.BindPat):
+            return self.check_bind_pat(p, ty, mode)
         if isinstance(p, ast.StructPat):
-            return self.check_struct_pattern(p, ty)
+            return self.check_struct_pattern(p, ty, mode)
         if isinstance(p, ast.TuplePat):
-            return self.check_tuple_pattern(p, ty)
+            return self.check_tuple_pattern(p, ty, mode)
         if isinstance(p, ast.LitPat):
-            self.error("T016", "refutable literal pattern in `let`", p.span,
-                       label="`let` patterns must always match")
-            return hir.HPatWild(p.span, ERR)
-        what = "this pattern"
+            return self.check_lit_pat(p, ty)
         if isinstance(p, ast.EnumPat):
-            what = "enum patterns"
-        elif isinstance(p, ast.OrPat):
-            what = "`|` patterns"
-        self.error("T015", f"feature not supported yet: {what} arrive in phase 2", p.span)
+            return self.check_enum_pat(p, ty, mode)
+        what = "this pattern"
+        if isinstance(p, ast.OrPat):
+            what = "`|` patterns here"
+        self.error("T015", f"feature not supported yet: {what}", p.span)
         self.bind_error_names(p)
         return hir.HPatWild(p.span, ERR)
 
-    def check_tuple_pattern(self, p: ast.TuplePat, ty: T.Type) -> hir.HPattern:
+    def check_bind_pat(self, p: ast.BindPat, ty: T.Type, mode: str) -> hir.HPattern:
+        """A bare name: a constant or a built-in variant in scope is that
+        constant / variant pattern (``MAX``, ``None``; D-040), anything else
+        binds a new name."""
+        name = p.name
+        entry = self.scope.lookup(name)
+        const_v: R.ConstValue | None = None
+        if isinstance(entry, R.ConstValue):
+            const_v = entry
+        elif entry is None:
+            sym = self.c.scope.lookup(name)
+            if isinstance(sym, R.ConstSymbol):
+                const_v = self.c.eval_const(sym, p.span)
+            elif sym is None and name in BUILTIN_VARIANTS:
+                return self.check_variant_pat(p.span, None, "builtin", name, None, ty, mode, p.span)
+        if const_v is not None:
+            return self.const_pattern(const_v, name, p.span, ty)
+        if (T.is_enum_like(ty) and isinstance(ty, T.EnumType) and ty.builtin == ""
+                and ty.variant_index(name) is not None):
+            self.error("T016", f"`{name}` would bind a new name, but `{ty}` has a variant `{name}`", p.span,
+                       label="binds a new name",
+                       help=f"write `.{name}` or `{ty}.{name}` to match the variant, or choose another name "
+                            "for the binding (decisions D-068)")
+            # An erroneous pattern: no exhaustiveness / reachability errors
+            # follow from it (its catch-all would make later arms T023).
+            local = self.pattern_local(name, ERR, p.span)
+            return hir.HPatBind(p.span, ERR, local)
+        local = self.pattern_local(name, self.binding_type(ty, mode), p.span)
+        return hir.HPatBind(p.span, ty, local)
+
+    def const_pattern(self, v: R.ConstValue, name: str, span: Span, ty: T.Type) -> hir.HPattern:
+        if v.kind == "error":
+            return hir.HPatWild(span, ERR)
+        if v.kind == "int" and v.ty is not None:
+            return self.int_pattern(v.int_value, v.ty, None, span, ty)
+        if v.kind == "bool":
+            return self.bool_pattern(v.bool_value, span, ty)
+        if v.kind == "type":
+            self.error("T016", f"`{name}` is a type, not a pattern", span, label="not a pattern")
+        else:
+            self.error("T016", f"the constant `{name}` cannot be a pattern", span, label="not a pattern",
+                       help="only integer and bool constants can be patterns (decisions D-068)")
+        return hir.HPatWild(span, ERR)
+
+    def int_pattern(self, value: int, lit_ty: T.Type, char_lit: hir.HIntLit | None, span: Span,
+                    ty: T.Type) -> hir.HPattern:
+        if is_err(ty):
+            return hir.HPatWild(span, ERR)
+        if not isinstance(ty, T.IntType):
+            self.error("T001", f"mismatched types: expected `{ty}`, found an integer pattern", span,
+                       label=f"expected `{ty}`")
+            return hir.HPatWild(span, ERR)
+        if not is_comptime_int(lit_ty) and lit_ty != ty:
+            help = None
+            if char_lit is not None:
+                help = char_lit_help(char_lit, ty)
+            self.error("T001", f"mismatched types: expected `{ty}`, found `{lit_ty}`", span,
+                       label=f"expected `{ty}`", help=help)
+            return hir.HPatWild(span, ERR)
+        if not ty.contains(value):
+            self.error("T004", f"integer {value} does not fit in `{ty}`", span,
+                       label=f"out of range for `{ty}` ({range_text(ty)})")
+            return hir.HPatWild(span, ERR)
+        return hir.HPatLit(span, ty, value)
+
+    def bool_pattern(self, value: bool, span: Span, ty: T.Type) -> hir.HPattern:
+        if is_err(ty):
+            return hir.HPatWild(span, ERR)
+        if not isinstance(ty, T.BoolType):
+            self.error("T001", f"mismatched types: expected `{ty}`, found a `bool` pattern", span,
+                       label=f"expected `{ty}`")
+            return hir.HPatWild(span, ERR)
+        v = 0
+        if value:
+            v = 1
+        return hir.HPatLit(span, ty, v)
+
+    def check_lit_pat(self, p: ast.LitPat, ty: T.Type) -> hir.HPattern:
+        v = p.value
+        if isinstance(v, ast.IntLit):
+            lit_ty: T.Type = T.COMPTIME_INT
+            if v.suffix is not None:
+                if v.suffix not in T.INT_TYPES:
+                    self.error("T016", f"`{v.suffix}` literals cannot be patterns", p.span,
+                               label="not an integer pattern")
+                    return hir.HPatWild(p.span, ERR)
+                lit_ty = T.INT_TYPES[v.suffix]
+            return self.int_pattern(v.value, lit_ty, None, p.span, ty)
+        if isinstance(v, ast.CharLit):
+            cty = T.U32
+            if v.is_byte:
+                cty = T.U8
+            return self.int_pattern(v.value, cty, hir.HIntLit(cty, v.span, v.value, True), p.span, ty)
+        if isinstance(v, ast.BoolLit):
+            return self.bool_pattern(v.value, p.span, ty)
+        if isinstance(v, ast.NullLit):
+            if isinstance(ty, T.RawPtrType) and ty.nullable:
+                return hir.HPatVariant(p.span, ty, T.NONE_VARIANT, None)
+            if not is_err(ty):
+                self.error("T001", f"mismatched types: expected `{ty}`, found `null`", p.span,
+                           label=f"expected `{ty}`")
+            return hir.HPatWild(p.span, ERR)
+        if isinstance(v, ast.FloatLit):
+            self.error("T016", "float literals cannot be patterns", p.span, label="not a pattern",
+                       help="compare floats with `==` / `<` in an `if` (decisions D-068)")
+            return hir.HPatWild(p.span, ERR)
+        self.error("T015", "string literal patterns are not supported yet", p.span, label="not supported yet")
+        return hir.HPatWild(p.span, ERR)
+
+    def check_enum_pat(self, p: ast.EnumPat, ty: T.Type, mode: str) -> hir.HPattern:
+        """``Some(x)``, ``Color.Red``, ``.Red``, ``Shape.Circle(r)``."""
+        path = unparen(p.path)
+        if isinstance(path, ast.DotName) and path.ident is not None:
+            return self.check_variant_pat(p.span, None, "dot", path.ident, p.sub, ty, mode, path.span)
+        if isinstance(path, ast.Name):
+            if self.is_builtin_variant(path.ident):
+                return self.check_variant_pat(p.span, None, "builtin", path.ident, p.sub, ty, mode, path.span)
+            self.error("T016", f"`{path.ident}` is not an enum variant", path.span, label="not a variant",
+                       help="write `Type.Variant(...)` or `.Variant(...)` (decisions D-068)")
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
+        if isinstance(path, ast.Field):
+            et = self.type_path(path.base)
+            if et is None or is_err(et):
+                if et is None:
+                    self.eval_type(path.base)  # reports N001 / N005
+                self.bind_error_names(p)
+                return hir.HPatWild(p.span, ERR)
+            if not isinstance(et, T.EnumType):
+                self.error("T016", f"`{et}` is not an enum type", path.base.span, label="not an enum")
+                self.bind_error_names(p)
+                return hir.HPatWild(p.span, ERR)
+            return self.check_variant_pat(p.span, et, "path", path.name, p.sub, ty, mode, path.name_span)
+        self.error("T016", "expected an enum variant", p.path.span, label="not a variant")
+        self.bind_error_names(p)
+        return hir.HPatWild(p.span, ERR)
+
+    def check_variant_pat(self, span: Span, et: T.EnumType | None, how: str, name: str,
+                          sub: ast.Pattern | None, ty: T.Type, mode: str, name_span: Span) -> hir.HPattern:
+        """The pattern of variant ``name`` (``how``: "builtin" Some/None/Ok/Err,
+        "dot" ``.Name`` of ``ty``, "path" ``et.Name``) against ``ty``."""
+        if is_err(ty):
+            if sub is not None:
+                self.bind_error_names(sub)
+            return hir.HPatWild(span, ERR)
+        k: int | None = None
+        if how == "builtin":
+            kind = BUILTIN_VARIANTS[name][0]
+            fits = (kind == "Option" and T.is_option(ty)) or (kind == "Result" and T.is_result(ty))
+            if not fits:
+                family = "?T"
+                if kind == "Result":
+                    family = "E!T"
+                self.error("T001", f"mismatched types: expected `{ty}`, found the `{name}` pattern of `{family}`",
+                           span, label=f"expected `{ty}`")
+                if sub is not None:
+                    self.bind_error_names(sub)
+                return hir.HPatWild(span, ERR)
+            k = BUILTIN_VARIANTS[name][1]
+        elif how == "dot":
+            if not T.is_enum_like(ty):
+                self.error("T001", f"mismatched types: expected `{ty}`, found the variant pattern `.{name}`", span,
+                           label=f"expected `{ty}`")
+                if sub is not None:
+                    self.bind_error_names(sub)
+                return hir.HPatWild(span, ERR)
+            k = T.variant_index_of(ty, name)
+        else:
+            assert et is not None
+            if et != ty:
+                self.error("T001", f"mismatched types: expected `{ty}`, found a pattern of `{et}`", span,
+                           label=f"expected `{ty}`")
+                if sub is not None:
+                    self.bind_error_names(sub)
+                return hir.HPatWild(span, ERR)
+            k = et.variant_index(name)
+        if k is None:
+            self.error("N004", f"no variant named `{name}` in `{ty}`", name_span, label="unknown variant")
+            if sub is not None:
+                self.bind_error_names(sub)
+            return hir.HPatWild(span, ERR)
+        payload = T.variant_payload(ty, k)
+        what = self.variant_display(ty, k)
+        if payload is None and sub is not None:
+            self.error("T016", f"variant `{what}` has no payload", sub.span, label="no payload to match",
+                       help=f"write `{what}` without parentheses")
+            self.bind_error_names(sub)
+            return hir.HPatWild(span, ERR)
+        if (mode == "value" and isinstance(ty, T.EnumType) and ty.builtin == "" and T.is_linear(ty)
+                and not self.owns(ty)):
+            self.error("L007", f"cannot destructure linear enum `{ty}` outside its associated functions", span,
+                       label="destructured here",
+                       help=f"only `{ty}`'s own associated fns may match it by value; match on a reference "
+                            "(`match &x`) to inspect it (decisions D-070)")
+        sub_h: hir.HPattern | None = None
+        if payload is not None:
+            if sub is None:
+                self.error("T016", f"variant `{what}` has a payload", span, label="payload pattern missing",
+                           help=f"write `{what}(_)` to ignore it")
+                sub_h = hir.HPatWild(span, ERR)
+            else:
+                sub_h = self.check_pat(sub, payload, mode)
+        return hir.HPatVariant(span, ty, k, sub_h)
+
+    def check_tuple_pattern(self, p: ast.TuplePat, ty: T.Type, mode: str = "value") -> hir.HPattern:
         """``let (a, b) = t`` (decisions D-059): the arity must match (T016)."""
         if is_err(ty):
             self.bind_error_names(p)
@@ -3597,11 +4712,11 @@ class BodyChecker:
         subs: list[hir.HPattern] = []
         i = 0
         for sp in p.elems:
-            subs.append(self.check_pattern(sp, ty.elems[i]))
+            subs.append(self.check_pat(sp, ty.elems[i], mode))
             i += 1
         return hir.HPatTuple(p.span, ty, subs)
 
-    def check_struct_pattern(self, p: ast.StructPat, ty: T.Type) -> hir.HPattern:
+    def check_struct_pattern(self, p: ast.StructPat, ty: T.Type, mode: str = "value") -> hir.HPattern:
         st = self.eval_type(p.path)
         if is_err(st):
             self.bind_error_names(p)
@@ -3615,7 +4730,7 @@ class BodyChecker:
                        label=f"expected `{ty}`")
             self.bind_error_names(p)
             return hir.HPatWild(p.span, ERR)
-        if T.is_linear(st) and not self.owns(st):
+        if mode == "value" and T.is_linear(st) and not self.owns(st):
             self.error("L007", f"cannot destructure linear type `{st}` outside its associated functions",
                        p.span, label="destructured here",
                        help=f"only `{st}`'s own associated fns may destructure it (decisions D-011)")
@@ -3634,7 +4749,7 @@ class BodyChecker:
                            label="duplicate field")
                 self.bind_error_names(fp.pattern)
                 continue
-            fields[idx] = self.check_pattern(fp.pattern, st.fields[idx].ty)
+            fields[idx] = self.check_pat(fp.pattern, st.fields[idx].ty, mode)
         out: list[hir.HPattern] = []
         for i in range(n):
             fpat = fields[i]
@@ -3647,6 +4762,10 @@ class BodyChecker:
         """Bind the names of a rejected pattern with type ERR so that later uses
         do not cascade into N001."""
         if isinstance(p, ast.BindPat):
+            if self.scope.lookup(p.name) is None and self.c.scope.lookup(p.name) is None and p.name in BUILTIN_VARIANTS:
+                return
+            if self.scope.lookup(p.name) is None and isinstance(self.c.scope.lookup(p.name), R.ConstSymbol):
+                return
             self.scope.define(p.name, self.new_local(p.name, ERR, False, p.span))
         elif isinstance(p, ast.StructPat):
             for fp in p.fields:
@@ -3660,6 +4779,266 @@ class BodyChecker:
         elif isinstance(p, ast.OrPat):
             if len(p.alts) > 0:
                 self.bind_error_names(p.alts[0])
+
+    # -- match and `?` (decisions D-068..D-071) -------------------------------
+
+    def check_match(self, e: ast.Match, expected: T.Type | None) -> hir.HExpr:
+        match_span = kw_span(e.span, 5)
+        scrut = self.check_expr(e.scrutinee, None)
+        if not is_err(scrut.ty) and not is_never(scrut.ty):
+            scrut = self.materialize(scrut, None)
+        if is_err(scrut.ty) or is_never(scrut.ty):
+            for arm in e.arms:
+                saved_scope = self.scope
+                self.scope = R.LocalScope(saved_scope)
+                self.bind_error_names(arm.pattern)
+                self.check_arm_body(arm.body, None)
+                self.scope = saved_scope
+            if is_never(scrut.ty):
+                return scrut  # the scrutinee diverges, so does the match (D-063)
+            return self.err_expr(e.span)
+        mode = "value"
+        matched = scrut
+        mty = scrut.ty
+        if isinstance(mty, T.RefType):
+            # Matching through a reference binds references (D-069).
+            mut = True
+            cur = scrut
+            while isinstance(cur.ty, T.RefType):
+                if not cur.ty.mut:
+                    mut = False
+                cur = hir.HDeref(cur.ty.pointee, cur.span, cur)
+            if mut and hir.is_place(scrut):
+                reason = self.unique_reason(scrut)
+                if reason is not None:
+                    self.error("T006", f"cannot match mutably through `{path_str(scrut)}`", scrut.span,
+                               label=reason, help=self.mutability_help(cur))
+            matched = cur
+            mty = cur.ty
+            mode = "ref"
+            if mut:
+                mode = "mut"
+        arms: list[hir.HMatchArm] = []
+        alts_all: list[hir.HPattern] = []
+        arm_pats: list[list[hir.HPattern]] = []
+        pat_spans: list[Span] = []
+        found: T.Type | None = None  # the type of the first typed, non-never arm (no expected type)
+        # Arms whose value is an untyped constant (`None => 0`) take the type
+        # of the first typed arm after them too (decisions D-068).
+        pending: list[int] = []
+        for arm in e.arms:
+            saved_scope = self.scope
+            self.scope = R.LocalScope(saved_scope)
+            alts = expand_or(arm.pattern, MAX_ALTERNATIVES)
+            hpats: list[hir.HPattern] = []
+            if len(alts) > MAX_ALTERNATIVES:
+                self.error("T015", f"this pattern has more than {MAX_ALTERNATIVES} alternatives", arm.pattern.span,
+                           label="too many `|` alternatives")
+                self.bind_error_names(arm.pattern)
+                hpats.append(hir.HPatWild(arm.pattern.span, ERR))
+            else:
+                reuse: dict[str, hir.HLocal] | None = None
+                for alt in alts:
+                    saved = self.begin_pattern(reuse)
+                    hp = self.check_pat(alt, mty, mode)
+                    bound = self.end_pattern(saved)
+                    if reuse is None:
+                        reuse = bound
+                    else:
+                        for name in reuse:
+                            if name not in bound:
+                                self.error("T016", f"`{name}` is not bound in this alternative", alt.span,
+                                           label=f"`{name}` missing",
+                                           help="every alternative of a `|` pattern must bind the same names "
+                                                "(decisions D-068)")
+                    hpats.append(hp)
+            if expected is None and found is None:
+                body = self.check_expr(arm.body, None)
+                body = self.use_value(body)
+                if is_comptime_int(body.ty) or is_comptime_float(body.ty) or is_null(body.ty):
+                    pending.append(len(arms))
+                elif not is_never(body.ty) and not is_err(body.ty):
+                    found = body.ty
+            else:
+                target = expected
+                if target is None and found is not None and not is_void(found):
+                    target = found  # (a `void` first arm: the others must be `void` too)
+                body = self.check_arm_body(arm.body, target)
+                if (expected is None and found is not None and is_void(found)
+                        and not (is_void(body.ty) or is_never(body.ty) or is_err(body.ty))):
+                    self.error("T001", f"`match` arms have incompatible types: `void` and `{body.ty}`", body.span,
+                               label="expected `void`")
+            self.scope = saved_scope
+            arms.append(hir.HMatchArm(hpats, body, arm.span))
+            arm_pats.append(hpats)
+            pat_spans.append(arm.pattern.span)
+            for hp in hpats:
+                alts_all.append(hp)
+        if len(pending) > 0:
+            if found is None:
+                found = self.materialize(arms[pending[0]].body, None).ty
+            if not is_err(found):
+                for idx in pending:
+                    arms[idx].body = self.coerce(arms[idx].body, found)
+        ty: T.Type = T.NEVER
+        all_never = True
+        for a in arms:
+            if not is_never(a.body.ty):
+                all_never = False
+        if expected is not None and not all_never:
+            ty = expected
+        elif found is not None:
+            ty = found
+        self.check_exhaustive(arm_pats, pat_spans, mty, match_span)
+        if mode == "value" and hir.is_place(scrut) and not T.is_copyable(mty):
+            moves = False
+            for p in alts_all:
+                if not isinstance(p, hir.HPatWild):
+                    moves = True
+            if moves:
+                self.check_move_out(scrut, True)
+        ref_mode = ""
+        if mode != "value":
+            ref_mode = mode
+        return hir.HMatch(ty, e.span, matched, arms, match_span, ref_mode)
+
+    def check_exhaustive(self, arm_pats: list[list[hir.HPattern]], pat_spans: list[Span], ty: T.Type,
+                         match_span: Span) -> None:
+        """T023 for unreachable alternatives, T022 if the alternatives miss a
+        value (with a witness pattern; decisions D-068, D-073).  ``arm_pats``
+        holds each arm's or-free alternatives, ``pat_spans`` each arm's
+        pattern.  An arm none of whose alternatives is reachable is one T023
+        at its pattern; otherwise each unreachable alternative is one T023,
+        once per source position (the expansions of `|` inside a tuple share
+        the tuple's span, D-074)."""
+        if is_err(ty):
+            return
+        alts: list[hir.HPattern] = []
+        for ps in arm_pats:
+            for p in ps:
+                if pattern_has_error(p):
+                    return
+                alts.append(p)
+        dead: list[bool] = []
+        for _ in alts:
+            dead.append(False)
+        for i in PM.unreachable_alternatives(alts, ty):
+            dead[i] = True
+        base = 0
+        ai = 0
+        while ai < len(arm_pats):
+            ps = arm_pats[ai]
+            n_dead = 0
+            k = 0
+            while k < len(ps):
+                if dead[base + k]:
+                    n_dead += 1
+                k += 1
+            spans: list[Span] = []
+            if n_dead > 0 and n_dead == len(ps):
+                spans.append(pat_spans[ai])
+            else:
+                k = 0
+                while k < len(ps):
+                    if dead[base + k] and ps[k].span not in spans:
+                        spans.append(ps[k].span)
+                    k += 1
+            for sp in spans:
+                self.error("T023", "unreachable `match` arm: the arms before it match every value it matches",
+                           sp, label="unreachable pattern",
+                           help="remove it, or move it before the arm that covers it (decisions D-068)")
+            base += len(ps)
+            ai += 1
+        missing = PM.missing_pattern(alts, ty)
+        if missing is not None:
+            self.error("T022", f"`match` is not exhaustive: pattern `{missing}` is not covered", match_span,
+                       label=f"pattern `{missing}` not covered",
+                       help=f"add an arm for `{missing}`, or a `_` arm (decisions D-068)")
+
+    def check_arm_body(self, body: ast.Expr, target: T.Type | None) -> hir.HExpr:
+        """A match arm's value: like an `if` branch (D-024: an arm of a
+        `void` match discards its value)."""
+        if target is not None and is_void(target):
+            if self.is_blocklike(body):
+                h = self.check_expr(body, T.VOID)
+            else:
+                h = self.check_expr(body, None)
+            h = self.use_value(h)
+            h = self.materialize(h, None)
+            if is_void(h.ty) or is_never(h.ty) or is_err(h.ty):
+                return h
+            return hir.HBlock(T.VOID, h.span, [hir.HExprStmt(h.span, h)], None, h.span, False)
+        h = self.check_expr(body, target)
+        h = self.use_value(h)
+        if is_never(h.ty):
+            return h
+        if target is not None:
+            return self.coerce(h, target)
+        return self.materialize(h, None)
+
+    def check_try(self, operand: ast.Expr, q_span: Span, span: Span) -> hir.HExpr:
+        """``e?`` / ``try e`` (spec 5.1): ``match e { Ok(v) => v, Err(x) =>
+        return Err(x) }`` (``Some`` / ``None`` for `?T`), checked like that
+        `return` at the ``?`` (spec 4.7; decisions D-071)."""
+        if self.hfn is None:
+            self.error("T015", "this expression is not a compile-time constant", span, label="not a constant")
+            return self.err_expr(span)
+        v = self.check_expr(operand, None)
+        if is_err(v.ty):
+            return self.err_expr(span)
+        if is_never(v.ty):
+            return v
+        v = self.materialize(v, None)
+        if is_err(v.ty):
+            return self.err_expr(span)
+        vt = v.ty
+        ret = self.hfn.ret
+        if T.is_result(vt):
+            assert isinstance(vt, T.EnumType)
+            ok_t = vt.args[0]
+            err_t = vt.args[1]
+            if not is_err(ret) and not (T.is_result(ret) and isinstance(ret, T.EnumType) and ret.args[1] == err_t):
+                self.error("T001", f"`?` propagates the error `{err_t}` of `{vt}`, but `{self.hfn.name}` returns "
+                           f"`{ret}`", q_span, label="error cannot be returned here",
+                           help=f"the function must return `{err_t}!U` (inferred error sets and error "
+                                "widening arrive in phase 3; decisions D-071)")
+                return self.err_expr(span)
+            some_k = T.OK_VARIANT
+            fail_k = T.ERR_VARIANT
+            fail_t: T.Type | None = err_t
+        elif T.is_option(vt):
+            if not is_err(ret) and not T.is_option(ret):
+                self.error("T001", f"`?` on `{vt}` returns `None`, but `{self.hfn.name}` returns `{ret}`", q_span,
+                           label="`None` cannot be returned here",
+                           help="`?` on a `?T` value needs a function that returns `?U` (decisions D-071)")
+                return self.err_expr(span)
+            some_k = T.SOME_VARIANT
+            fail_k = T.NONE_VARIANT
+            fail_t = None
+            ok_pt = T.variant_payload(vt, T.SOME_VARIANT)
+            assert ok_pt is not None
+            ok_t = ok_pt
+        else:
+            self.error("T007", f"the `?` operator needs a `E!T` or `?T` value, found `{vt}`", q_span,
+                       label=f"`{vt}` is not an error union or optional")
+            return self.err_expr(span)
+        if hir.is_place(v) and not T.is_copyable(vt):
+            self.check_move_out(v, True)
+        ok_local = self.new_local("$ok", ok_t, False, q_span)
+        ok_pat = hir.HPatVariant(q_span, vt, some_k, hir.HPatBind(q_span, ok_t, ok_local))
+        arms = [hir.HMatchArm([ok_pat], hir.HLocalRef(ok_t, q_span, ok_local), q_span)]
+        if fail_t is not None:
+            err_local = self.new_local("$err", fail_t, False, q_span)
+            fail_pat = hir.HPatVariant(q_span, vt, fail_k, hir.HPatBind(q_span, fail_t, err_local))
+            ret_val: hir.HExpr = hir.HMakeEnum(ret, q_span, T.ERR_VARIANT, hir.HLocalRef(fail_t, q_span, err_local))
+        else:
+            fail_pat = hir.HPatVariant(q_span, vt, fail_k, None)
+            if isinstance(ret, T.RawPtrType):
+                ret_val = hir.HNullLit(ret, q_span)
+            else:
+                ret_val = hir.HMakeEnum(ret, q_span, T.NONE_VARIANT, None)
+        arms.append(hir.HMatchArm([fail_pat], hir.HReturn(T.NEVER, q_span, ret_val), q_span))
+        return hir.HMatch(ok_t, span, v, arms, q_span, "")
 
     def check_assign(self, s: ast.Assign) -> list[hir.HStmt]:
         tgt = s.target

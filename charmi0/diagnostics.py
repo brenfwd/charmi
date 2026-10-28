@@ -161,6 +161,8 @@ ERROR_CODES: dict[str, str] = {
     "T019": "recursive struct type has infinite size",
     "T020": "invalid struct field type",
     "T021": "type is too large: its size exceeds `isize.MAX` bytes",
+    "T022": "`match` is not exhaustive",
+    "T023": "unreachable `match` arm",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations
