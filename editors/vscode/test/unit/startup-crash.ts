@@ -1,0 +1,43 @@
+// Child process of bundle.test.ts: a server that exits before answering
+// `initialize` (like a Python import error: a traceback on stderr, exit 1).
+// Run as a plain Bun script (not under `bun test`) because
+// vscode-languageclient 9 leaves rejections unhandled on this path: it calls
+// `void this.stop()` after a failed handshake, and the start promise it
+// rejects is no longer the one start() returned. VS Code only logs those two,
+// and so do we, while any other unhandled rejection fails the run.
+// Prints one JSON line: { errors, output, unexpected }.
+import { plugin } from "bun";
+import * as path from "node:path";
+import { createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./vscode-mock";
+
+const ROOT = path.resolve(import.meta.dir, "..", "..");
+const REPO = path.resolve(ROOT, "..", "..");
+const state: MockState = {
+  settings: { "charmi.server.command": "/bin/sh", "charmi.server.args": ["-c", "sleep 0.3; echo 'ModuleNotFoundError: charmi0.lsp' >&2; exit 1"], "charmi.server.cwd": REPO },
+  folders: [REPO],
+  documents: [fakeDocument(path.join(REPO, "x.charmi"), "fn main() i32 { 0 }\n")],
+  output: [],
+  errors: [],
+  diagnostics: new Map(),
+  commands: new Map(),
+  configChanged: new EventEmitter(),
+};
+const vscode = createVscodeMock(state);
+plugin({
+  name: "vscode-mock",
+  setup(build) {
+    build.module("vscode", () => ({ exports: vscode, loader: "object" }));
+  },
+});
+const unexpected: string[] = [];
+process.on("unhandledRejection", (reason: unknown) => {
+  const msg = reason instanceof Error ? reason.message : String(reason);
+  if (/^Client is not running and can't be stopped/.test(msg)) return;
+  if (/^Pending response rejected since connection got disposed/.test(msg)) return;
+  unexpected.push(msg);
+});
+const ext = require(path.join(ROOT, "dist", "extension.js"));
+await ext.activate({ subscriptions: [] });
+await new Promise((r) => setTimeout(r, 800));
+await ext.deactivate();
+console.log(JSON.stringify({ errors: state.errors, output: state.output, unexpected }));

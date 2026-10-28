@@ -1,0 +1,673 @@
+"""Language features, end to end: the server runs as a subprocess and every
+request goes through real JSON-RPC (didOpen -> publishDiagnostics, hover,
+definition, documentSymbol, completion, references, rename, ...)."""
+
+from __future__ import annotations
+
+import time
+import unittest
+
+from tests.lsp.lsp_client import LspClient, ResponseError, find, uri_for
+
+PROGRAM = """\
+/// A plain 2D point.
+const Point = struct {
+    /// Horizontal coordinate.
+    x: i32,
+    y: i32,
+
+    fn sum(self: &Self) i32 { self.x +% self.y }
+
+    fn origin() Point { Point { x: 0, y: 0 } }
+}
+
+/// A ticket that must be redeemed exactly once.
+const Ticket = linear struct {
+    id: i32,
+
+    pub fn new(id: i32) Ticket { Ticket { id } }
+
+    pub fn redeem(self: Ticket) i32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+const LIMIT: i32 = 10
+
+/// Adds two numbers, wrapping on overflow.
+fn add(a: i32, b: i32) i32 {
+    a +% b
+}
+
+pub fn main() i32 {
+    let p = Point { x: 1, y: 2 }
+    let total = add(p.x, LIMIT)
+    let t = Ticket.new(total)
+    let s = p.sum()
+    t.redeem() +% s
+}
+"""
+
+LEAK = """\
+const Ticket = linear struct {
+    id: i32,
+
+    pub fn new(id: i32) Ticket { Ticket { id: id } }
+}
+
+pub fn main() i32 {
+    let t = Ticket.new(7)
+    0
+}
+"""
+
+BROKEN = """\
+const Point = struct {
+    x: i32,
+}
+
+fn helper(p: Point) i32 {
+    p.x
+}
+
+fn broken() i32 {
+    let a = (1 +
+}
+
+pub fn main() i32 {
+    let q = Point { x: 3 }
+    helper(q)
+}
+"""
+
+
+def hover_text(result) -> str:
+    if result is None:
+        return ""
+    c = result["contents"]
+    return c["value"] if isinstance(c, dict) else str(c)
+
+
+class FeatureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("program.charmi")
+        cls.diags = cls.c.open(cls.uri, PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def at(self, needle, nth=0, delta=0):
+        line, ch = find(PROGRAM, needle, nth, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def hover(self, needle, nth=0, delta=0) -> str:
+        return hover_text(self.c.request("textDocument/hover", self.at(needle, nth, delta)))
+
+    def definition(self, needle, nth=0, delta=0):
+        r = self.c.request("textDocument/definition", self.at(needle, nth, delta))
+        self.assertEqual(len(r), 1, r)
+        self.assertEqual(r[0]["uri"], self.uri)
+        return r[0]["range"]
+
+    def range_of(self, needle, nth=0, delta=0, length=None):
+        line, ch = find(PROGRAM, needle, nth, delta)
+        n = len(needle) - delta if length is None else length
+        return {"start": {"line": line, "character": ch}, "end": {"line": line, "character": ch + n}}
+
+    # -- diagnostics --------------------------------------------------------
+
+    def test_clean_program_has_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    # -- hover --------------------------------------------------------------------
+
+    def test_hover_struct_with_kind_and_doc(self):
+        h = self.hover("Point = struct")
+        self.assertIn("const Point = struct {", h)
+        self.assertIn("x: i32,", h)
+        self.assertIn("kind: **free**", h)
+        self.assertIn("A plain 2D point.", h)
+        h = self.hover("Ticket = linear")
+        self.assertIn("const Ticket = linear struct {", h)
+        self.assertIn("kind: **linear**", h)
+        self.assertIn("redeemed exactly once", h)
+
+    def test_hover_function_signature_and_doc(self):
+        h = self.hover("add(p.x")
+        self.assertIn("fn add(a: i32, b: i32) i32", h)
+        self.assertIn("Adds two numbers", h)
+        h = self.hover("sum()")
+        self.assertIn("fn sum(self: &Point) i32", h)
+        self.assertIn("method of `Point`", h)
+        h = self.hover("new(total)")
+        self.assertIn("pub fn new(id: i32) Ticket", h)
+
+    def test_hover_local_types_from_hir(self):
+        self.assertIn("let p: Point", self.hover("p.x"))
+        self.assertIn("let total: i32", self.hover("total)"))
+        h = self.hover("t.redeem")
+        self.assertIn("let t: Ticket", h)
+        self.assertIn("linear value", h)
+        self.assertIn("self: &Point", self.hover("self.x"))
+
+    def test_hover_field_const_and_expression(self):
+        h = self.hover("x, LIMIT", delta=0)
+        self.assertIn("Point.x: i32", h)
+        self.assertIn("Horizontal coordinate.", h)
+        self.assertIn("const LIMIT: i32 = 10", self.hover("LIMIT)"))
+        # An operator: the type of the innermost HIR expression.
+        r = self.c.request("textDocument/hover", self.at("+% s\n"))
+        self.assertIn("i32", hover_text(r))
+        self.assertEqual(r["range"]["start"]["line"], find(PROGRAM, "t.redeem() +% s")[0])
+
+    def test_hover_primitive_and_nothing(self):
+        self.assertIn("32-bit signed integer", self.hover("i32 {\n    a +%"))
+        r = self.c.request("textDocument/hover", self.c.pos(self.uri, 11, 0))  # blank line
+        self.assertIsNone(r)
+
+    # -- definition -----------------------------------------------------------
+
+    def test_definition_local_and_param(self):
+        self.assertEqual(self.definition("p.sum"), self.range_of("p = Point", length=1))
+        self.assertEqual(self.definition("a +% b"), self.range_of("a: i32, b", length=1))
+        self.assertEqual(self.definition("id\n    }"), self.range_of("id } = self", length=2))
+
+    def test_definition_items(self):
+        self.assertEqual(self.definition("add(p.x"), self.range_of("add(a", length=3))
+        self.assertEqual(self.definition("Point { x: 1"), self.range_of("Point = struct", length=5))
+        self.assertEqual(self.definition("LIMIT)"), self.range_of("LIMIT: i32", length=5))
+        self.assertEqual(self.definition("Ticket.new"), self.range_of("Ticket = linear", length=6))
+        self.assertEqual(self.definition("Self) i32"), self.range_of("Point = struct", length=5))
+
+    def test_definition_fields_and_methods(self):
+        x_decl = self.range_of("x: i32", length=1)
+        self.assertEqual(self.definition("x, LIMIT"), x_decl)
+        self.assertEqual(self.definition("x +% self"), x_decl)
+        self.assertEqual(self.definition("x: 1"), x_decl)
+        self.assertEqual(self.definition("sum()"), self.range_of("sum(self", length=3))
+        self.assertEqual(self.definition("new(total)"), self.range_of("new(id", length=3))
+        self.assertEqual(self.definition("redeem() +%"), self.range_of("redeem(self", length=6))
+
+    def test_definition_nothing(self):
+        r = self.c.request("textDocument/definition", self.c.pos(self.uri, 11, 0))
+        self.assertEqual(r, [])
+
+    # -- symbols -------------------------------------------------------------
+
+    def test_document_symbols_hierarchical(self):
+        syms = self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": self.uri}})
+        names = [(s["name"], s["kind"]) for s in syms]
+        self.assertEqual(names, [("Point", 23), ("Ticket", 23), ("LIMIT", 14), ("add", 12), ("main", 12)])
+        point = syms[0]
+        kids = [(k["name"], k["kind"]) for k in point["children"]]
+        self.assertEqual(kids, [("x", 8), ("y", 8), ("sum", 6), ("origin", 12)])
+        self.assertEqual(point["selectionRange"], self.range_of("Point = struct", length=5))
+        self.assertEqual(point["range"]["start"], {"line": 1, "character": 0})
+        self.assertIn("linear", syms[1]["detail"])
+        self.assertEqual(syms[3]["detail"], "(a: i32, b: i32) i32")
+
+    def test_semantic_tokens(self):
+        legend_caps = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})
+        data = legend_caps["data"]
+        self.assertEqual(len(data) % 5, 0)
+        types = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
+                 "enumMember", "function", "method"]
+        mods = ["declaration", "readonly", "linear", "mutable"]
+        toks = {}
+        line = ch = 0
+        lines = PROGRAM.split("\n")
+        for i in range(0, len(data), 5):
+            dl, dc, n, t, m = data[i:i + 5]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            word = lines[line][ch:ch + n]
+            names = {mods[b] for b in range(len(mods)) if m & (1 << b)}
+            toks.setdefault(word, []).append((line, types[t], names))
+        self.assertEqual(toks["Ticket"][0], (12, "struct", {"declaration", "linear"}))
+        self.assertEqual(toks["Point"][0], (1, "struct", {"declaration"}))
+        self.assertIn((33, "variable", {"declaration", "readonly", "linear"}), toks["t"])
+        self.assertIn((34, "method", set()), toks["sum"])
+        self.assertIn((3, "property", {"declaration"}), toks["x"])
+        self.assertIn((26, "parameter", {"declaration", "readonly"}), toks["a"])
+
+    # -- completion ---------------------------------------------------------
+
+    def completion_at(self, text, needle, delta):
+        """Replace the document with ``text`` and complete at needle+delta."""
+        self.c.change(self.uri, self.version_bump(), [{"text": text}])
+        line, ch = find(text, needle, 0, delta)
+        r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+        items = r["items"] if isinstance(r, dict) else r
+        return {i["label"]: i for i in items}
+
+    _version = [10]
+
+    def version_bump(self):
+        self._version[0] += 1
+        return self._version[0]
+
+    def restore(self):
+        self.c.change(self.uri, self.version_bump(), [{"text": PROGRAM}])
+
+    def test_completion_scope(self):
+        try:
+            text = PROGRAM.replace("    t.redeem() +% s\n", "    let z = to\n    t.redeem() +% s\n")
+            items = self.completion_at(text, "let z = to", len("let z = to"))
+            for want in ("p", "total", "t", "s", "Point", "Ticket", "add", "LIMIT", "main",
+                         "let", "while", "linear", "i32"):
+                self.assertIn(want, items)
+            self.assertNotIn("id", items)  # not in scope here
+            self.assertNotIn("a", items)
+            self.assertEqual(items["p"]["kind"], 6)
+            self.assertEqual(items["p"]["detail"], "Point")
+            self.assertEqual(items["add"]["kind"], 3)
+            self.assertEqual(items["Point"]["kind"], 22)
+            self.assertEqual(items["let"]["kind"], 14)
+        finally:
+            self.restore()
+
+    def test_completion_members_after_dot(self):
+        try:
+            text = PROGRAM.replace("    t.redeem() +% s\n", "    p.\n    t.redeem() +% s\n")
+            items = self.completion_at(text, "    p.\n", 6)
+            self.assertEqual(sorted(items), ["sum", "x", "y"])
+            self.assertEqual(items["x"]["kind"], 5)
+            self.assertEqual(items["x"]["detail"], "i32")
+            self.assertEqual(items["sum"]["kind"], 2)
+            text = PROGRAM.replace("    t.redeem() +% s\n", "    let w = t.\n    t.redeem() +% s\n")
+            items = self.completion_at(text, "let w = t.\n", len("let w = t."))
+            self.assertEqual(sorted(items), ["id", "redeem"])
+            text = PROGRAM.replace("    t.redeem() +% s\n", "    Ticket.\n    t.redeem() +% s\n")
+            items = self.completion_at(text, "Ticket.\n", 7)
+            self.assertEqual(sorted(items), ["new", "redeem"])
+            text = PROGRAM.replace("self.x +% self.y", "self.x +% self.")
+            items = self.completion_at(text, "self.x +% self.", len("self.x +% self."))
+            self.assertIn("y", items)
+            # Inside a comment: nothing.
+            text = PROGRAM.replace("/// Adds two", "/// p. Adds two")
+            items = self.completion_at(text, "/// p.", 6)
+            self.assertEqual(items, {})
+        finally:
+            self.restore()
+
+    # -- references / rename / highlight ------------------------------------
+
+    def test_references(self):
+        refs = self.c.request("textDocument/references", {**self.at("add(p.x"),
+                                                          "context": {"includeDeclaration": True}})
+        self.assertEqual(sorted(r["range"]["start"]["line"] for r in refs), [26, 32])
+        refs = self.c.request("textDocument/references", {**self.at("p = Point"),
+                                                          "context": {"includeDeclaration": False}})
+        self.assertEqual(len(refs), 2)  # p.x, p.sum()
+        refs = self.c.request("textDocument/references", {**self.at("x: i32"),
+                                                          "context": {"includeDeclaration": True}})
+        self.assertEqual(len(refs), 5)  # decl, self.x, x: 0, x: 1, p.x
+
+    def test_highlight(self):
+        hl = self.c.request("textDocument/documentHighlight", self.at("total)"))
+        self.assertEqual(len(hl), 2)  # `let total` (write) and the use (read)
+        self.assertEqual(sorted(h["kind"] for h in hl), [2, 3])
+
+    def apply(self, text, edits):
+        lines = text.split("\n")
+        offs = []
+        acc = 0
+        for ln in lines:
+            offs.append(acc)
+            acc += len(ln) + 1
+
+        def off(p):
+            return offs[p["line"]] + p["character"]  # ASCII-only program
+        for e in sorted(edits, key=lambda e: off(e["range"]["start"]), reverse=True):
+            s = off(e["range"]["start"])
+            t = off(e["range"]["end"])
+            text = text[:s] + e["newText"] + text[t:]
+        return text
+
+    def test_rename_local_and_item(self):
+        prep = self.c.request("textDocument/prepareRename", self.at("p.sum"))
+        self.assertEqual(prep["placeholder"], "p")
+        edit = self.c.request("textDocument/rename", {**self.at("p.sum"), "newName": "pt"})
+        edits = edit["changes"][self.uri]
+        self.assertEqual(len(edits), 3)
+        new = self.apply(PROGRAM, edits)
+        self.assertIn("let pt = Point", new)
+        self.assertIn("add(pt.x, LIMIT)", new)
+        edit = self.c.request("textDocument/rename", {**self.at("Point = struct"), "newName": "Vec2"})
+        new = self.apply(PROGRAM, edit["changes"][self.uri])
+        self.assertNotIn("Point", new)
+        self.assertIn("fn sum(self: &Self)", new)  # `Self` is left alone
+        self.assertIn("let p = Vec2 { x: 1, y: 2 }", new)
+
+    def test_rename_field_with_shorthand_compiles(self):
+        edit = self.c.request("textDocument/rename", {**self.at("id: i32"), "newName": "serial"})
+        new = self.apply(PROGRAM, edit["changes"][self.uri])
+        self.assertIn("Ticket { serial: id }", new)
+        self.assertIn("let Ticket { serial: id } = self", new)
+        try:
+            self.c.change(self.uri, self.version_bump(), [{"text": new}])
+            v = self._version[0]
+            self.assertEqual(self.c.request("textDocument/documentSymbol",
+                                            {"textDocument": {"uri": self.uri}})[1]["children"][0]["name"],
+                             "serial")
+            self.assertEqual(self.c.diagnostics_for(self.uri, v), [])
+        finally:
+            self.restore()
+        # Renaming the parameter `id` of `new` expands the other half.
+        edit = self.c.request("textDocument/rename", {**self.at("id: i32) Ticket"), "newName": "n"})
+        new = self.apply(PROGRAM, edit["changes"][self.uri])
+        self.assertIn("pub fn new(n: i32) Ticket { Ticket { id: n } }", new)
+
+    def test_rename_rejects_bad_names(self):
+        for bad in ("while", "1x", "i32", "a-b"):
+            with self.assertRaises(ResponseError) as cm:
+                self.c.request("textDocument/rename", {**self.at("p.sum"), "newName": bad})
+            self.assertEqual(cm.exception.code, -32803)  # RequestFailed, with the reason
+            self.assertIn(bad, cm.exception.message)
+        self.assertIsNone(self.c.request("textDocument/prepareRename", self.at("self.x")))
+        self.assertIsNone(self.c.request("textDocument/prepareRename", self.c.pos(self.uri, 11, 0)))
+
+
+class DiagnosticsTest(unittest.TestCase):
+    def setUp(self):
+        self.c = LspClient()
+        self.c.initialize()
+
+    def tearDown(self):
+        self.assertEqual(self.c.shutdown_and_exit(), 0)
+
+    def test_l001_with_range_and_related_information(self):
+        uri = uri_for("leak.charmi")
+        diags = self.c.open(uri, LEAK)
+        self.assertEqual(len(diags), 1, diags)
+        d = diags[0]
+        self.assertEqual(d["code"], "L001")
+        self.assertEqual(d["severity"], 1)
+        self.assertEqual(d["source"], "charmi0")
+        self.assertIn("`t`", d["message"])
+        # Primary span: the `}` closing main's body (line 10, column 1).
+        self.assertEqual(d["range"], {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 1}})
+        rel = d["relatedInformation"]
+        self.assertEqual(rel[0]["location"]["uri"], uri)
+        self.assertEqual(rel[0]["location"]["range"]["start"], {"line": 7, "character": 8})
+        self.assertIn("created here", rel[0]["message"])
+
+    def test_syntax_and_name_errors(self):
+        uri = uri_for("errors.charmi")
+        diags = self.c.open(uri, "pub fn main() i32 {\n    let = 5\n    0\n}\n")
+        self.assertEqual([d["code"] for d in diags], ["S001"])
+        self.assertEqual(diags[0]["range"]["start"]["line"], 1)
+        diags = self.c.open(uri_for("n001.charmi"), "pub fn main() i32 {\n    nope +% 1\n}\n")
+        self.assertEqual([d["code"] for d in diags], ["N001"])
+        self.assertEqual(diags[0]["range"], {"start": {"line": 1, "character": 4},
+                                             "end": {"line": 1, "character": 8}})
+
+    def test_utf16_positions(self):
+        uri = uri_for("utf16.charmi")
+        text = ("pub fn main() i32 {\n"
+                "    let c: u32 = '😀' +% nope\n"
+                "    0\n"
+                "}\n")
+        diags = self.c.open(uri, text)
+        self.assertEqual([d["code"] for d in diags], ["N001"])
+        # `nope` starts after the emoji (2 UTF-16 code units, 1 code point).
+        line, ch = find(text, "nope")
+        self.assertEqual(ch, 25)
+        self.assertEqual(diags[0]["range"], {"start": {"line": 1, "character": ch},
+                                             "end": {"line": 1, "character": ch + 4}})
+        # Incremental edit addressed in UTF-16 units: replace `nope` with `c2`
+        # after declaring c2 -- positions after the emoji must line up.
+        self.c.change(uri, 2, [{"range": {"start": {"line": 1, "character": ch},
+                                          "end": {"line": 1, "character": ch + 4}}, "text": "k"},
+                               {"range": {"start": {"line": 1, "character": 0},
+                                          "end": {"line": 1, "character": 0}},
+                                "text": "    let k: u32 = 1\n"}])
+        self.assertEqual(self.c.diagnostics_for(uri, 2), [])
+        # Hover and definition on `k` after the emoji.
+        h = self.c.request("textDocument/hover", self.c.pos(uri, 2, ch))
+        self.assertIn("let k: u32", hover_text(h))
+        self.assertEqual(h["range"], {"start": {"line": 2, "character": ch},
+                                      "end": {"line": 2, "character": ch + 1}})
+        r = self.c.request("textDocument/definition", self.c.pos(uri, 2, ch))
+        self.assertEqual(r[0]["range"]["start"], {"line": 1, "character": 8})
+
+    def test_debounce_coalesces_changes(self):
+        c2 = LspClient()
+        try:
+            c2.initialize(options={})  # default delay (~200 ms)
+            uri = uri_for("debounce.charmi")
+            c2.open(uri, "pub fn main() i32 { 0 }\n")
+            t0 = time.monotonic()
+            for v in (2, 3, 4):
+                c2.change(uri, v, [{"text": f"pub fn main() i32 {{ nope{v} }}\n"}])
+            diags = c2.diagnostics_for(uri)
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertEqual([d["code"] for d in diags], ["N001"])
+            self.assertIn("nope4", diags[0]["message"])
+            c2.drain(0.4)
+            stale = [n for n in c2.notifications if n.get("method") == "textDocument/publishDiagnostics"]
+            self.assertEqual(stale, [])
+            self.assertEqual(c2.shutdown_and_exit(), 0)
+        finally:
+            c2.close()
+
+    def test_did_save_analyzes_immediately(self):
+        c2 = LspClient()
+        try:
+            c2.initialize(options={"diagnosticsDelayMs": 30000})  # debounce effectively off
+            uri = uri_for("save.charmi")
+            self.assertEqual(c2.open(uri, "pub fn main() i32 { 0 }\n"), [])
+            c2.change(uri, 2, [{"text": "pub fn main() i32 { missing }\n"}])
+            with self.assertRaises(TimeoutError):
+                c2.diagnostics_for(uri, 2, timeout=0.5)
+            c2.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
+            diags = c2.diagnostics_for(uri, 2, timeout=10)
+            self.assertEqual([d["code"] for d in diags], ["N001"])
+            # didSave with `text` (includeText clients) replaces the content.
+            c2.notify("textDocument/didSave", {"textDocument": {"uri": uri},
+                                               "text": "pub fn main() i32 { 1 }\n"})
+            self.assertEqual(c2.diagnostics_for(uri, timeout=10), [])
+            # A request on a stale document analyzes it first (and publishes).
+            c2.change(uri, 3, [{"text": "pub fn main() i32 { gone }\n"}])
+            h = c2.request("textDocument/hover", c2.pos(uri, 0, 21))
+            self.assertIsNone(h)
+            self.assertEqual([d["code"] for d in c2.diagnostics_for(uri, 3, timeout=10)], ["N001"])
+            self.assertEqual(c2.shutdown_and_exit(), 0)
+        finally:
+            c2.close()
+
+    def test_partially_broken_file(self):
+        uri = uri_for("broken.charmi")
+        diags = self.c.open(uri, BROKEN)
+        self.assertTrue(diags)
+        self.assertTrue(all(d["code"].startswith("S") for d in diags), diags)
+        syms = self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+        names = [s["name"] for s in syms]
+        for want in ("Point", "helper", "main"):
+            self.assertIn(want, names)
+        line, ch = find(BROKEN, "helper(q)")
+        r = self.c.request("textDocument/definition", self.c.pos(uri, line, ch))
+        self.assertEqual(r[0]["range"]["start"], {"line": 4, "character": 3})
+        line, ch = find(BROKEN, "q)")
+        r = self.c.request("textDocument/definition", self.c.pos(uri, line, ch))
+        self.assertEqual(r[0]["range"]["start"]["line"], 13)
+        line, ch = find(BROKEN, "x\n}")
+        r = self.c.request("textDocument/definition", self.c.pos(uri, line, ch))
+        self.assertEqual(r[0]["range"]["start"], {"line": 1, "character": 4})
+        h = self.c.request("textDocument/hover", self.c.pos(uri, line, ch))
+        self.assertIn("Point.x: i32", hover_text(h))
+
+    def test_flat_symbols_for_old_clients(self):
+        c2 = LspClient()
+        try:
+            c2.initialize(capabilities={"textDocument": {"documentSymbol": {}}})
+            uri = uri_for("flat.charmi")
+            c2.open(uri, PROGRAM)
+            syms = c2.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+            self.assertIn("location", syms[0])
+            pairs = [(s["name"], s.get("containerName")) for s in syms]
+            self.assertIn(("x", "Point"), pairs)
+            self.assertIn(("main", None), pairs)
+            self.assertEqual(c2.shutdown_and_exit(), 0)
+        finally:
+            c2.close()
+
+
+ITEMS = """\
+import std.io
+
+extern "c" {
+    /// C's printf.
+    fn printf(fmt: *u8, ...) i32
+    fn abs(x: i32) i32
+}
+
+const Color = enum(u8) {
+    Red,
+    Green,
+
+    fn is_red(self: Color) bool { true }
+}
+
+const Pair = struct { a: i32, b: i32 }
+
+const MAX = 3
+
+test "pairs" {
+    let p = Pair { a: 1, b: 2 }
+}
+
+pub fn main() i32 { 0 }
+"""
+
+
+class ItemSymbolsTest(unittest.TestCase):
+    """Items that sema rejects or does not support yet (imports, tests, enums
+    before phase 2b) still appear as symbols (from the AST)."""
+
+    def test_symbols_for_all_item_kinds(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("items.charmi")
+            c.open(uri, ITEMS)
+            syms = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+            top = [(s["name"], s["kind"]) for s in syms]
+            self.assertEqual(top, [("io", 2), ('extern "c"', 3), ("Color", 10), ("Pair", 23),
+                                   ("MAX", 14), ('test "pairs"', 24), ("main", 12)])
+            ext = syms[1]
+            self.assertEqual([(k["name"], k["kind"]) for k in ext["children"]], [("printf", 12), ("abs", 12)])
+            self.assertEqual(ext["children"][0]["detail"], "(fmt: *u8, ...) i32")
+            color = syms[2]
+            self.assertEqual([(k["name"], k["kind"]) for k in color["children"]],
+                             [("Red", 22), ("Green", 22), ("is_red", 6)])
+            line, ch = find(ITEMS, "printf(fmt")
+            h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+            self.assertIn('extern "c" fn printf(fmt: *u8, ...) i32', h)
+            self.assertIn("C's printf.", h)
+            line, ch = find(ITEMS, "io")
+            self.assertIsNone(c.request("textDocument/prepareRename", c.pos(uri, line, ch)))
+            line, ch = find(ITEMS, "Pair { a")
+            r = c.request("textDocument/definition", c.pos(uri, line, ch))
+            self.assertEqual(r[0]["range"]["start"], {"line": 15, "character": 6})
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
+
+
+class TypingSimulationTest(unittest.TestCase):
+    """Type PROGRAM into an empty document in small incremental edits, with
+    hover/completion/symbol requests in between (most intermediate states do
+    not parse).  Every request must succeed and the server log must show no
+    handler failure."""
+
+    def test_type_program(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("typing.charmi")
+            c.open(uri, "")
+            text = ""
+            version = 1
+            step = 11
+            while len(text) < len(PROGRAM):
+                chunk = PROGRAM[len(text):len(text) + step]
+                line = text.count("\n")
+                ch = len(text) - (text.rfind("\n") + 1)
+                version += 1
+                c.change(uri, version, [{"range": {"start": {"line": line, "character": ch},
+                                                   "end": {"line": line, "character": ch}},
+                                         "text": chunk}])
+                text += chunk
+                line = text.count("\n")
+                ch = len(text) - (text.rfind("\n") + 1)
+                c.request("textDocument/hover", c.pos(uri, line, max(0, ch - 1)))
+                r = c.request("textDocument/completion", c.pos(uri, line, ch))
+                self.assertIn("items", r)
+                c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+                c.request("textDocument/definition", c.pos(uri, line, max(0, ch - 2)))
+            self.assertEqual(c.diagnostics_for(uri, version), [])
+            syms = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+            self.assertEqual([s["name"] for s in syms], ["Point", "Ticket", "LIMIT", "add", "main"])
+            self.assertEqual(c.shutdown_and_exit(), 0)
+            log = "".join(c.stderr_lines)
+            self.assertNotIn("failed", log)
+            self.assertNotIn("Traceback", log)
+        finally:
+            c.close()
+
+
+class CompilerFailureTest(unittest.TestCase):
+    """A Python exception inside a compiler stage is an I001 diagnostic; the
+    server survives and the AST index still answers."""
+
+    def test_injected_sema_crash(self):
+        c = LspClient(env={"CHARMI_LSP_INJECT_FAULT": "sema"})
+        try:
+            c.initialize()
+            uri = uri_for("crash.charmi")
+            diags = c.open(uri, PROGRAM)
+            self.assertEqual([d["code"] for d in diags], ["I001"])
+            self.assertIn("internal compiler error in stage `sema`", diags[0]["message"])
+            self.assertIn("fault injected", diags[0]["message"])
+            log = c.wait_notification("window/logMessage",
+                                      lambda p: p["type"] == 1 and "compiler failure" in p["message"])
+            self.assertIn("Traceback", log["message"])
+            line, ch = find(PROGRAM, "add(p.x")
+            r = c.request("textDocument/definition", c.pos(uri, line, ch))
+            self.assertEqual(r[0]["range"]["start"]["line"], 26)
+            line, ch = find(PROGRAM, "x, LIMIT")
+            r = c.request("textDocument/definition", c.pos(uri, line, ch))
+            self.assertEqual(r[0]["range"]["start"], {"line": 3, "character": 4})
+            h = c.request("textDocument/hover", c.pos(uri, line, ch))
+            self.assertIn("Point.x: i32", hover_text(h))
+            line, ch = find(PROGRAM, "t.redeem")
+            self.assertIn("redeem", [i["label"] for i in c.request(
+                "textDocument/completion", c.pos(uri, line, ch + 2))["items"]])
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
+
+    def test_injected_parse_crash(self):
+        c = LspClient(env={"CHARMI_LSP_INJECT_FAULT": "parse"})
+        try:
+            c.initialize()
+            uri = uri_for("crash2.charmi")
+            diags = c.open(uri, PROGRAM)
+            self.assertEqual([d["code"] for d in diags], ["I001"])
+            self.assertEqual(c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}), [])
+            self.assertIsNone(c.request("textDocument/hover", c.pos(uri, 1, 7)))
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,169 @@
+# Charmi for Visual Studio Code
+
+Language support for Charmi (`docs/spec.md`), the linear-typed systems
+language of this repository:
+
+* **Syntax highlighting** (TextMate grammar `syntaxes/charmi.tmLanguage.json`)
+  for every token class of spec §2: `//` and `///` doc comments, all keywords
+  (plus `quote`, and the contextual `test`, `inline`, `pub destructure`),
+  `@builtins` and attributes (`@link`, `@repr`, `@export`, `@recursive`,
+  `@not_send`), integer literals in every base with type suffixes (`0x7fu8`),
+  floats, strings with escapes, multiline raw `\\` strings, char and byte
+  literals, all operators including wrapping `+% -% *%`, primitive and
+  PascalCase types, function declarations, parameters and calls, closures with
+  capture lists, `linear struct`/`enum`/`union`, `comptime`, `unsafe`, and
+  `quote` splices (`$x`, `$( ... )*`, `$$`). Tokens the compiler's lexer
+  rejects (bad escapes, digits outside the base, stray characters) are marked
+  invalid.
+* **Language server** client for `python -m charmi0.lsp` (see
+  `docs/lsp.md`): diagnostics exactly as `charmi0 check`
+  reports them (with error codes and related locations), hover with types and
+  linear/free kinds, go to definition, references, rename, document symbols,
+  completion (including members after `.`), and semantic highlighting (with a
+  `linear` modifier for linear types and values).
+* **Editing support**: comment toggling, bracket matching and auto-closing,
+  indentation rules, `///` continuation on Enter, word selection that keeps
+  `@builtin` names and suffixed literals whole.
+* **Snippets**: `fn`, `pubfn`, `method`, `linear struct`, `struct`, `enum`,
+  `extern "c"`, `main`, `hello`, `if`, `ifelse`, `while`, `for`, `loop`,
+  `match`, `unsafe`, `defer`, `test`.
+
+## Install
+
+There is no Marketplace release; build a `.vsix` from this directory and
+install it. Packaging needs [Bun](https://bun.sh) (there is no Node.js
+requirement):
+
+```sh
+cd editors/vscode
+bun install
+bun run package                         # builds dist/extension.js, writes charmi-0.1.0.vsix
+code --install-extension charmi-0.1.0.vsix
+```
+
+(or *Extensions: Install from VSIX...* in the command palette). The language
+server itself needs [uv](https://docs.astral.sh/uv/) and a checkout of this
+repository; nothing else is installed.
+
+`bun run package` is the supported way to package: it builds
+`dist/extension.js` first and then runs `vsce package --no-dependencies
+--skip-license --allow-missing-repository`. Running `bunx @vscode/vsce package`
+yourself works only after `bun run build` and with those three flags: `dist/`
+is a build output (not committed), there is deliberately no
+`vscode:prepublish` hook (vsce would run it with npm, which this setup does
+not need), and without `--no-dependencies` vsce calls npm to list
+dependencies (vscode-languageclient is bundled, so there are none to ship).
+
+Then **open the charmi repository (or any folder inside it) as the workspace**
+and open a `.charmi` file. The extension starts the server with
+
+```sh
+uv run --project ${workspaceFolder} python -m charmi0.lsp      # in ${workspaceFolder}
+```
+
+where `${workspaceFolder}` is the root of the charmi checkout: the workspace
+folder itself, or the checkout that contains it (or that contains the active
+file). The server must run from the repository root, because `charmi0` is
+imported from the working directory.
+
+With the default `charmi.server.args`, nothing is launched when no workspace
+folder or active file is inside a charmi checkout (a folder containing
+`charmi0/`): `uv run --project` would otherwise create a `.venv` and `uv.lock`
+in that unrelated project and then fail. You get a notification instead; to
+edit `.charmi` files elsewhere, point `charmi.server.args` at your checkout
+(see the `launch.py` example below).
+
+## Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `charmi.server.enable` | `true` | start the language server (highlighting and snippets work without it) |
+| `charmi.server.command` | `"uv"` | executable; a bare name is looked up on `PATH`, and for `uv` also in `~/.local/bin` and `~/.cargo/bin` |
+| `charmi.server.args` | `["run", "--project", "${workspaceFolder}", "python", "-m", "charmi0.lsp"]` | its arguments |
+| `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
+| `charmi.server.env` | `{}` | extra environment variables |
+| `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
+
+`command`, `args`, `cwd` and `env` values may use `${workspaceFolder}`,
+`${workspaceFolderBasename}`, `${userHome}`, `${pathSeparator}` and
+`${env:NAME}`. Changing any `charmi.server.*` setting restarts the server.
+
+Examples:
+
+```jsonc
+// a specific interpreter, no uv
+"charmi.server.command": "/path/to/charmi/.venv/bin/python",
+"charmi.server.args": ["-m", "charmi0.lsp"],
+"charmi.server.cwd": "/path/to/charmi",
+
+// a checkout that is not the workspace (launch.py works from any directory)
+"charmi.server.args": ["run", "--project", "/path/to/charmi", "python", "/path/to/charmi/charmi0/lsp/launch.py"],
+
+// underline everything the server marks linear
+"editor.semanticTokenColorCustomizations": {
+  "rules": { "*.linear:charmi": { "underline": true } }
+}
+```
+
+## Commands
+
+* **Charmi: Restart Language Server** (`charmi.restartServer`) — also
+  available from the `{}` language status item in the status bar.
+* **Charmi: Show Language Server Output** (`charmi.showServerOutput`) — the
+  *Charmi Language Server* output channel: the exact launch command line, the
+  server's stderr log, and client errors.
+
+If the server cannot be started (no charmi checkout for the default settings,
+uv not found, missing working directory, unresolved `${workspaceFolder}`), a
+notification says why and offers to open the settings; nothing is spawned. A
+server that exits during startup is not restarted (fix the problem, then run
+*Restart Language Server*); one that crashes later is restarted up to 4 times
+within 3 minutes. Activation does not wait for the server's handshake, and a
+server that never answers `initialize` (uv waiting on a lock, a hung import)
+does not block anything: *Restart Language Server*, a settings change or
+closing the window wait 2 seconds for it, then kill it.
+
+## Development
+
+```sh
+cd editors/vscode
+bun install
+bun run test            # everything below
+bun run test:grammar    # vscode-tmgrammar-test: scope assertions in test/grammar/*.charmi
+bun run test:snap       # vscode-tmgrammar-snap: test/grammar/spec/*.charmi against reviewed .snap files
+bun run test:crosscheck # grammar vs. the real charmi0 lexer on the spec examples, tests/ and test/grammar
+bun run typecheck       # tsc --noEmit over src/
+bun run build           # bun build -> dist/extension.js (vscode-languageclient bundled)
+bun run test:unit       # bun test test/unit: launch settings (config.test.ts); the bundle against a
+                        # mocked vscode API with a fake server and with the real python -m charmi0.lsp
+                        # (bundle.test.ts); snippets expanded and compiled by charmi0 check
+                        # (snippets.test.ts); manifest + language configuration (manifest.test.ts);
+                        # every lexer/spec keyword highlighted (grammar-keywords.test.ts)
+bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
+```
+
+* `test/grammar/*.charmi` are unit tests with `// ^^^ scope` assertions, one
+  file per token class (comments, keywords, numbers, strings, operators,
+  types, functions, builtins, comptime/unsafe/quote, invalid tokens).
+* `test/grammar/spec/` holds every Charmi code block of `docs/spec.md`
+  (extracted by `bun run spec-examples`; the EBNF, CIR sketch and directory
+  tree blocks are not Charmi and are skipped) with a snapshot of its scopes.
+  After changing the grammar, review the diff and accept it with
+  `bunx vscode-tmgrammar-snap -g syntaxes/charmi.tmLanguage.json -u "test/grammar/spec/*.charmi"`.
+* `test/crosscheck.ts` lexes files with `charmi0.lexer` (through
+  `test/lex_json.py`, run with uv from the repository root) and checks that
+  every lexer token gets a scope of its class (keyword, identifier, number,
+  string, char, builtin, punctuation), that text between tokens is a comment
+  (`///` a doc comment), and that nothing valid is marked invalid. It covers
+  the spec examples and every `.charmi` file under `tests/`, so new compiler
+  tests exercise the grammar automatically.
+* The language server's own tests: `uv run python -m unittest discover -s tests/lsp -t .`
+  from the repository root (see `docs/lsp.md`).
+* `CHARMI_VSCODE_SKIP_REAL_SERVER=1 bun run test:unit` skips the end-to-end
+  test against the real server.
+* To try changes interactively, open `editors/vscode` in VS Code and press
+  F5 (*Run Charmi extension*, `.vscode/launch.json`): it builds the bundle and
+  opens the repository in an Extension Development Host.
+
+The unit and integration tests need `uv` and this repository (they run
+`charmi0`); the grammar unit and snapshot tests need only Bun.

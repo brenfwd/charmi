@@ -1,0 +1,215 @@
+// Smoke test of the bundled client (dist/extension.js, built by `bun run build`)
+// with a mocked `vscode` module (vscode-mock.ts):
+//  * against test/unit/fake-server.ts: activation starts the server over stdio,
+//    diagnostics are published into VS Code's diagnostic collection, the
+//    restart command and a settings change restart it, deactivation sends
+//    shutdown + exit, a missing executable is reported to the user, and the
+//    default settings outside a charmi checkout spawn nothing;
+//  * in child processes: a server that exits during startup (startup-crash.ts)
+//    and one that never answers initialize (hung-start.ts);
+//  * against the real `python -m charmi0.lsp` with the default settings
+//    (`uv run --project <repo> python -m charmi0.lsp`), if the server module
+//    exists and CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
+import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./vscode-mock";
+
+const ROOT = path.resolve(import.meta.dir, "..", "..");
+const REPO = path.resolve(ROOT, "..", "..");
+const BUNDLE = path.join(ROOT, "dist", "extension.js");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "charmi-vscode-bundle-"));
+const serverLog = path.join(tmp, "server.log");
+
+const state: MockState = {
+  settings: {},
+  folders: [REPO],
+  documents: [],
+  output: [],
+  errors: [],
+  diagnostics: new Map(),
+  commands: new Map(),
+  configChanged: new EventEmitter(),
+};
+mock.module("vscode", () => createVscodeMock(state));
+
+async function waitFor(what: string, cond: () => boolean, ms = 20000): Promise<void> {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}\noutput:\n${state.output.join("\n")}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+const methods = () => (fs.existsSync(serverLog) ? fs.readFileSync(serverLog, "utf8").split("\n").filter((l) => l) : []);
+const count = (m: string) => methods().filter((x) => x === m).length;
+
+let ext: { activate(ctx: unknown): Promise<void>; deactivate(): Promise<void> };
+const context = { subscriptions: [] as { dispose(): unknown }[] };
+
+beforeAll(() => {
+  if (!fs.existsSync(BUNDLE)) throw new Error(`${BUNDLE} is missing: run \`bun run build\` first`);
+  ext = require(BUNDLE);
+});
+afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+function resetState(settings: Record<string, unknown>, documents = state.documents): void {
+  state.settings = settings;
+  state.documents = documents;
+  state.output.length = 0;
+  state.errors.length = 0;
+  state.diagnostics.clear();
+}
+
+describe("bundled client with a fake server", () => {
+  const docPath = path.join(tmp, "a.charmi");
+  const fakeSettings = {
+    "charmi.server.command": process.execPath, // bun
+    "charmi.server.args": [path.join(import.meta.dir, "fake-server.ts")],
+    "charmi.server.cwd": "${workspaceFolder}",
+    "charmi.server.env": { FAKE_LSP_LOG: serverLog },
+  };
+
+  test("activate: registers commands, starts the server, receives diagnostics", async () => {
+    resetState(fakeSettings, [fakeDocument(docPath, "fn main() i32 { 0 }\n"), fakeDocument(path.join(tmp, "x.py"), "", "python")]);
+    await ext.activate(context);
+    expect([...state.commands.keys()].sort()).toEqual(["charmi.restartServer", "charmi.showServerOutput"]);
+    await waitFor("diagnostics", () => state.diagnostics.size > 0);
+    const diags = state.diagnostics.get(fakeDocument(docPath, "").uri.toString())!;
+    expect(diags.length).toBe(1);
+    expect(diags[0].message).toBe("fake diagnostic");
+    expect(diags[0].range.start.character).toBe(3);
+    expect(methods().slice(0, 3)).toEqual(["initialize", "initialized", "textDocument/didOpen"]);
+    expect(count("textDocument/didOpen")).toBe(1); // the python document is not sent
+    expect(state.output.some((l) => l.includes("starting: ") && l.includes("fake-server.ts"))).toBe(true);
+  });
+
+  test("charmi.restartServer stops the old server and starts a new one", async () => {
+    await state.commands.get("charmi.restartServer")!();
+    await waitFor("second initialize", () => count("initialize") === 2);
+    expect(count("shutdown")).toBe(1);
+    expect(count("exit")).toBe(1);
+    expect(methods().indexOf("exit")).toBeLessThan(methods().lastIndexOf("initialize"));
+    expect(state.watchers).toBe(1); // one watcher reused across restarts
+  });
+
+  test("changing charmi.server.* restarts the server", async () => {
+    state.configChanged.fire({ affectsConfiguration: (s: string) => s === "charmi.server" || s === "charmi" });
+    await waitFor("third initialize", () => count("initialize") === 3);
+    state.configChanged.fire({ affectsConfiguration: (s: string) => s === "editor" });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(count("initialize")).toBe(3);
+  });
+
+  test("deactivate shuts the server down", async () => {
+    await ext.deactivate();
+    expect(count("shutdown")).toBe(3);
+    await waitFor("exit", () => count("exit") === 3, 5000);
+  });
+
+  test("a missing executable is reported, not thrown", async () => {
+    resetState({ ...fakeSettings, "charmi.server.command": "charmi-no-such-command-xyz" });
+    await state.commands.get("charmi.restartServer")!();
+    await waitFor("error message", () => state.errors.length > 0);
+    expect(state.errors).toEqual([
+      "Charmi language server: cannot find `charmi-no-such-command-xyz` on PATH; set charmi.server.command",
+    ]);
+  });
+
+  test("an unusable cwd is reported before spawning", async () => {
+    resetState({ ...fakeSettings, "charmi.server.cwd": path.join(tmp, "missing-dir") });
+    await state.commands.get("charmi.restartServer")!();
+    await waitFor("error message", () => state.errors.length > 0);
+    expect(state.errors.length).toBe(1);
+    expect(state.errors[0]).toContain("charmi.server.cwd does not exist");
+  });
+
+  test("a server that keeps crashing is restarted 4 times, then given up on", async () => {
+    fs.rmSync(serverLog, { force: true });
+    resetState({ ...fakeSettings, "charmi.server.env": { FAKE_LSP_LOG: serverLog, FAKE_LSP_CRASH_ON_OPEN: "1" } });
+    await state.commands.get("charmi.restartServer")!();
+    await waitFor("give-up message", () => state.errors.some((e) => e.includes("will not be restarted")), 20000);
+    expect(count("initialize")).toBe(5);
+    expect(state.errors.length).toBe(1);
+    expect(state.errors[0]).toContain("crashed 5 times");
+  }, 30000);
+
+  test("default settings outside a charmi checkout: a launch problem, and the project is left alone", async () => {
+    const proj = path.join(tmp, "someone-elses-project");
+    fs.mkdirSync(proj, { recursive: true });
+    fs.writeFileSync(path.join(proj, "pyproject.toml"), '[project]\nname = "x"\nversion = "0.1.0"\ndependencies = []\n');
+    fs.writeFileSync(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n");
+    const folders = state.folders;
+    state.folders = [proj];
+    try {
+      resetState({}, [fakeDocument(path.join(proj, "main.charmi"), "pub fn main() i32 { 0 }\n")]);
+      await state.commands.get("charmi.restartServer")!();
+      await waitFor("error message", () => state.errors.length > 0);
+      expect(state.errors.length).toBe(1);
+      expect(state.errors[0]).toContain("no charmi checkout found");
+      await new Promise((r) => setTimeout(r, 500));
+      expect(fs.readdirSync(proj).sort()).toEqual(["main.charmi", "pyproject.toml"]); // no .venv, no uv.lock
+      expect(state.output.some((l) => l.includes("server process"))).toBe(false); // nothing was spawned
+    } finally {
+      state.folders = folders;
+    }
+  });
+
+  test("charmi.server.enable = false starts nothing", async () => {
+    const before = count("initialize");
+    resetState({ ...fakeSettings, "charmi.server.enable": false });
+    await state.commands.get("charmi.restartServer")!();
+    expect(count("initialize")).toBe(before);
+    expect(state.errors.length).toBe(0);
+    await ext.deactivate();
+  });
+});
+
+test("a server that exits during startup is reported once and not restarted", () => {
+  // In a child process: see startup-crash.ts for why.
+  const r = spawnSync(process.execPath, [path.join(import.meta.dir, "startup-crash.ts")], { encoding: "utf8", timeout: 30000 });
+  expect(r.status).toBe(0);
+  const res = JSON.parse(r.stdout.trim().split("\n").pop()!);
+  expect(res.unexpected).toEqual([]);
+  expect(res.errors).toEqual(["Charmi Language Server client: couldn't create connection to server."]);
+  const starts = res.output.filter((l: string) => l.includes("starting: /bin/sh"));
+  expect(starts.length).toBe(1);
+  expect(res.output.some((l: string) => l.includes("failed to start: the server exited during startup"))).toBe(true);
+  expect(res.output.some((l: string) => l.includes("language server started"))).toBe(false);
+  expect(res.output.some((l: string) => l.includes("ModuleNotFoundError: charmi0.lsp"))).toBe(true); // server stderr
+});
+
+test("a server that never answers initialize can still be restarted and stopped", () => {
+  // In a child process, like the startup crash: see hung-start.ts.
+  const r = spawnSync(process.execPath, [path.join(import.meta.dir, "hung-start.ts")], { encoding: "utf8", timeout: 60000 });
+  expect(r.status).toBe(0);
+  const res = JSON.parse(r.stdout.trim().split("\n").pop()!);
+  expect(res.unexpected).toEqual([]);
+  expect(res.activateMs).toBeLessThan(2000); // activation does not wait for the handshake
+  expect(res.restartResolved).toBe(true);
+  expect(res.pidsAfterRestart).toBe(2); // the restart command + settings change: one restart
+  expect(res.deactivateMs).toBeLessThan(6000);
+  expect(res.alive).toEqual([]); // every hung server was killed
+  expect(res.errors).toEqual([]); // stopping a hung start is not reported as a failure
+  expect(res.output.some((l: string) => l.includes("did not finish starting; stopping it"))).toBe(true);
+}, 70000);
+
+const realServer = fs.existsSync(path.join(REPO, "charmi0", "lsp", "__main__.py")) && !process.env.CHARMI_VSCODE_SKIP_REAL_SERVER;
+
+describe.if(realServer)("bundled client with the real charmi0 language server (default settings)", () => {
+  test("diagnostics from python -m charmi0.lsp reach the editor", async () => {
+    const file = path.join(tmp, "unknown_name.charmi");
+    const text = "pub fn main() i32 {\n    undefined_name\n}\n";
+    resetState({}, [fakeDocument(file, text)]);
+    for (const d of context.subscriptions.splice(0)) d.dispose();
+    await ext.activate(context);
+    const key = fakeDocument(file, "").uri.toString();
+    await waitFor("diagnostics from charmi0.lsp", () => (state.diagnostics.get(key)?.length ?? 0) > 0, 60000);
+    const diags = state.diagnostics.get(key)!;
+    expect(diags.some((d) => d.range.start.line === 1)).toBe(true);
+    expect(state.output.some((l) => l.includes(`uv run --project ${REPO} python -m charmi0.lsp`))).toBe(true);
+    await ext.deactivate();
+  }, 90000);
+});

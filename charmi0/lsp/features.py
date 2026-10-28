@@ -1,0 +1,1058 @@
+"""Editor features over an ``index.Index``: hover, definition, references,
+rename, document highlights, document symbols, completion, and the
+conversion of compiler diagnostics to LSP diagnostics.
+
+Every function takes code point offsets and returns plain dicts shaped like
+the LSP 3.17 result types; positions are converted by the caller's
+``documents.LineIndex``.
+"""
+
+from __future__ import annotations
+
+from .. import ast as A
+from .. import types as T
+from .documents import LineIndex, path_to_uri
+from .index import (FN_KINDS, IDENT_RE, LOCAL_KINDS, TYPE_KINDS, Def, Index, is_error_type,
+                    unparen)
+
+# LSP enums
+SEVERITY = {"error": 1, "warning": 2, "info": 3, "information": 3, "note": 3, "hint": 4, "help": 4}
+
+SK_FILE, SK_MODULE, SK_NAMESPACE, SK_CLASS, SK_METHOD = 1, 2, 3, 5, 6
+SK_FIELD, SK_FUNCTION, SK_VARIABLE, SK_CONSTANT = 8, 12, 13, 14
+SK_ENUM, SK_ENUM_MEMBER, SK_STRUCT, SK_EVENT = 10, 22, 23, 24
+
+CK_TEXT, CK_METHOD, CK_FUNCTION, CK_FIELD, CK_VARIABLE = 1, 2, 3, 5, 6
+CK_MODULE, CK_KEYWORD, CK_SNIPPET = 9, 14, 15
+CK_ENUM, CK_CONSTANT, CK_STRUCT, CK_ENUM_MEMBER, CK_TYPE_PARAMETER = 13, 21, 22, 20, 25
+
+HL_TEXT, HL_READ, HL_WRITE = 1, 2, 3
+
+FALLBACK_KEYWORDS = (
+    "fn struct enum union type const let var mut if else while for in loop break continue "
+    "return match comptime pub import extern unsafe linear and or not true false null defer "
+    "try as quote"
+).split()
+
+PRIMITIVE_DOCS = {
+    "bool": "boolean: `true` or `false`",
+    "void": "zero-sized unit type; its only value is `{}`",
+    "never": "type of `return`, `break`, `continue` and diverging calls; coerces to any type",
+    "type": "the type of types (comptime only)",
+    "comptime_int": "arbitrary-precision integer constant (comptime only)",
+    "comptime_float": "arbitrary-precision float constant (comptime only)",
+    "f32": "32-bit IEEE 754 float",
+    "f64": "64-bit IEEE 754 float",
+}
+
+KIND_WORDS = {
+    "fn": "function", "method": "method", "assoc_fn": "associated function",
+    "extern_fn": "extern function", "struct": "struct", "enum": "enum", "union": "union",
+    "field": "field", "variant": "variant", "const": "constant", "assoc_const": "associated constant",
+    "param": "parameter", "let": "local", "var": "local (mutable)", "binding": "binding",
+    "local_const": "local constant", "import": "import", "test": "test", "extern_block": "extern block",
+}
+
+
+def keywords() -> list[str]:
+    try:
+        from .. import lexer
+        kws = getattr(lexer, "KEYWORDS", None)
+        if kws:
+            return sorted(kws)
+    except Exception:
+        pass
+    return sorted(FALLBACK_KEYWORDS)
+
+
+def primitives() -> dict:
+    p = getattr(T, "PRIMITIVES", None)
+    if isinstance(p, dict):
+        return p
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Text helpers
+
+
+def squash(s: str, limit: int = 80) -> str:
+    s = " ".join(s.split())
+    if len(s) > limit:
+        s = s[: limit - 3] + "..."
+    return s
+
+
+def node_text(idx: Index, node: object, limit: int = 80) -> str | None:
+    span = getattr(node, "span", None)
+    if span is None:
+        return None
+    return squash(idx.text[span.start:span.end], limit)
+
+
+def type_str(ty: object) -> str | None:
+    if ty is None or is_error_type(ty):
+        return None
+    try:
+        return str(ty)
+    except Exception:
+        return None
+
+
+def value_type_text(idx: Index, d: Def) -> str | None:
+    t = type_str(d.hir_type)
+    if t is not None:
+        return t
+    if d.type_expr is not None:
+        return node_text(idx, d.type_expr)
+    td = idx.value_type_def(d)
+    if td is not None:
+        return td.name
+    return None
+
+
+def kind_of(idx: Index, d: Def) -> str | None:
+    """``"linear"``/``"free"`` for a type def (spec 3: computed, never guessed)."""
+    if d.ctype is not None:
+        try:
+            return "linear" if T.is_linear(d.ctype) else "free"
+        except Exception:
+            pass
+    return "linear" if ast_is_linear(idx, d, set()) else "free"
+
+
+def ast_is_linear(idx: Index, d: Def, visiting: set) -> bool:
+    if d.kind not in TYPE_KINDS or id(d) in visiting:
+        return False
+    if bool(getattr(unparen(getattr(d.node, "value", None)), "is_linear", False)):
+        return True
+    visiting.add(id(d))
+    for m in d.children:
+        if m.kind in ("field", "variant") and m.type_expr is not None:
+            if is_by_value(m.type_expr):
+                td = idx.type_def_of_expr(m.type_expr)
+                if td is not None and ast_is_linear(idx, td, visiting):
+                    return True
+    return False
+
+
+def is_by_value(e: object) -> bool:
+    e = unparen(e)
+    return not (isinstance(e, A.Unary) and e.op in ("&", "&mut", "*")) and not isinstance(e, A.PtrType)
+
+
+def is_linear_type(ty: object) -> bool:
+    if ty is None or is_error_type(ty):
+        return False
+    try:
+        return T.is_linear(ty)
+    except Exception:
+        return False
+
+
+def fn_signature(idx: Index, d: Def) -> str:
+    fn = d.node
+    hf = d.hfunc
+    parts: list[str] = []
+    params = list(getattr(fn, "params", []) or [])
+    hparams = list(getattr(hf, "params", []) or []) if hf is not None else []
+    i = 0
+    while i < len(params):
+        p = params[i]
+        ty = None
+        if i < len(hparams):
+            hp = hparams[i]
+            ty = type_str(getattr(hp, "ty", hp))  # HFunction: HLocal; HExtern: Type
+        if ty is None:
+            ty = node_text(idx, p.ty, 60) or "?"
+        pre = "comptime " if getattr(p, "is_comptime", False) else ""
+        parts.append(f"{pre}{p.name}: {ty}")
+        i += 1
+    if getattr(fn, "is_variadic", False):
+        parts.append("...")
+    ret = None
+    if hf is not None:
+        r = getattr(hf, "ret", None)
+        if not (isinstance(r, T.VoidType) and getattr(fn, "ret", None) is None):
+            ret = type_str(r)
+    if ret is None and getattr(fn, "ret", None) is not None:
+        ret = node_text(idx, fn.ret, 60)
+    head = ""
+    if getattr(fn, "is_pub", False):
+        head += "pub "
+    if d.kind == "extern_fn":
+        head += f'extern "{getattr(fn, "abi", None) or "c"}" '
+    if getattr(fn, "is_unsafe", False):
+        head += "unsafe "
+    sig = f"{head}fn {d.name}({', '.join(parts)})"
+    if ret:
+        sig += " " + ret
+    return sig
+
+
+def type_decl_text(idx: Index, d: Def, max_members: int = 24) -> str:
+    val = unparen(getattr(d.node, "value", None))
+    head = ""
+    if getattr(d.node, "is_pub", False):
+        head = "pub "
+    word = d.kind
+    if bool(getattr(val, "is_linear", False)):
+        word = "linear " + word
+    tag = getattr(val, "tag_ty", None)
+    if tag is not None:
+        word += "(" + (node_text(idx, tag, 30) or "?") + ")"
+    lines = [f"{head}const {d.name} = {word} {{"]
+    n = 0
+    for m in d.children:
+        if m.kind == "field":
+            n += 1
+            if n <= max_members:
+                ty = type_str(m.hir_type) or node_text(idx, m.type_expr, 60) or "?"
+                pub = "pub " if m.is_pub else ""
+                lines.append(f"    {pub}{m.name}: {ty},")
+        elif m.kind == "variant":
+            n += 1
+            if n <= max_members:
+                if m.type_expr is not None:
+                    ty = type_str(m.hir_type) or node_text(idx, m.type_expr, 60) or "?"
+                    lines.append(f"    {m.name}({ty}),")
+                else:
+                    lines.append(f"    {m.name},")
+    if n > max_members:
+        lines.append(f"    // ... {n - max_members} more")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def const_text(idx: Index, d: Def) -> str:
+    cv = d.const_value
+    ty = None
+    val = None
+    if cv is not None:
+        k = getattr(cv, "kind", None)
+        if k == "int":
+            ty = type_str(getattr(cv, "ty", None))
+            val = str(getattr(cv, "int_value", ""))
+        elif k == "float":
+            ty = type_str(getattr(cv, "ty", None))
+            val = repr(getattr(cv, "float_value", 0.0))
+        elif k == "bool":
+            ty = "bool"
+            val = "true" if getattr(cv, "bool_value", False) else "false"
+        elif k == "type":
+            ty = "type"
+            val = type_str(getattr(cv, "type_value", None))
+    if ty is None and d.type_expr is not None:
+        ty = node_text(idx, d.type_expr, 40)
+    if val is None and d.init_expr is not None:
+        val = node_text(idx, d.init_expr, 60)
+    s = f"const {d.name}"
+    if ty:
+        s += f": {ty}"
+    if val:
+        s += f" = {val}"
+    if getattr(d.node, "is_pub", False):
+        s = "pub " + s
+    return s
+
+
+def def_code(idx: Index, d: Def) -> str:
+    """The code line(s) shown in a hover / completion detail for ``d``."""
+    k = d.kind
+    if k in FN_KINDS:
+        return fn_signature(idx, d)
+    if k in TYPE_KINDS:
+        return type_decl_text(idx, d)
+    if k in ("const", "assoc_const"):
+        return const_text(idx, d)
+    if k == "local_const":
+        return const_text(idx, d)
+    if k == "field":
+        ty = value_type_text(idx, d) or "?"
+        owner = d.owner.name + "." if d.owner is not None else ""
+        return f"{'pub ' if d.is_pub else ''}{owner}{d.name}: {ty}"
+    if k == "variant":
+        owner = d.owner.name + "." if d.owner is not None else ""
+        if d.type_expr is not None:
+            return f"{owner}{d.name}({type_str(d.hir_type) or node_text(idx, d.type_expr, 60)})"
+        return f"{owner}{d.name}"
+    if k in ("param", "let", "var", "binding"):
+        ty = value_type_text(idx, d)
+        word = {"param": "", "let": "let ", "var": "var ", "binding": "let "}[k]
+        return f"{word}{d.name}: {ty}" if ty else f"{word}{d.name}"
+    if k == "import":
+        return node_text(idx, d.node, 120) or f"import {d.name}"
+    if k == "extern_block":
+        return d.name
+    return d.name
+
+
+def def_notes(idx: Index, d: Def) -> list[str]:
+    notes: list[str] = []
+    k = d.kind
+    if k in ("method", "assoc_fn", "assoc_const") and d.owner is not None:
+        notes.append(f"{KIND_WORDS[k]} of `{d.owner.name}`")
+    if k in TYPE_KINDS:
+        kind = kind_of(idx, d)
+        declared = bool(getattr(unparen(getattr(d.node, "value", None)), "is_linear", False))
+        if kind == "linear" and declared:
+            notes.append("kind: **linear** — every value must be consumed exactly once")
+        elif kind == "linear":
+            notes.append("kind: **linear** (it contains a linear field) — every value must be "
+                         "consumed exactly once")
+        else:
+            notes.append("kind: **free** — values may be copied and discarded implicitly")
+        fns = [m.name for m in d.children if m.kind in ("method", "assoc_fn")]
+        if fns:
+            notes.append("associated fns: " + ", ".join(f"`{n}`" for n in fns))
+    if k in ("field", "variant") and d.owner is not None:
+        owner_kind = kind_of(idx, d.owner)
+        notes.append(f"{KIND_WORDS[k]} of {owner_kind} {d.owner.kind} `{d.owner.name}`")
+    if k in LOCAL_KINDS or k == "field":
+        if is_linear_type(d.hir_type):
+            notes.append("linear value: must be consumed exactly once")
+        if k == "param":
+            notes.append("parameter")
+        elif k == "var":
+            notes.append("mutable local")
+    return notes
+
+
+def hover_markdown(code: str, notes: list[str], doc: str | None) -> str:
+    out = "```charmi\n" + code + "\n```"
+    if notes:
+        out += "\n\n" + "  \n".join(notes)
+    if doc:
+        out += "\n\n---\n\n" + doc
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Hover / definition / references / rename / highlights
+
+
+def word_at(text: str, offset: int) -> tuple[int, int] | None:
+    n = len(text)
+    s = offset
+    while s > 0 and (text[s - 1].isalnum() or text[s - 1] == "_") and text[s - 1].isascii():
+        s -= 1
+    e = offset
+    while e < n and (text[e].isalnum() or text[e] == "_") and text[e].isascii():
+        e += 1
+    if s == e:
+        return None
+    if not IDENT_RE.fullmatch(text[s:e]):
+        return None
+    return s, e
+
+
+def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
+    o = idx.occurrence_at(offset)
+    if o is not None:
+        d = o.defn
+        md = hover_markdown(def_code(idx, d), def_notes(idx, d), d.doc)
+        return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(o.start, o.end)}
+    w = word_at(idx.text, offset)
+    if w is not None:
+        word = idx.text[w[0]:w[1]]
+        prims = primitives()
+        if word in prims and not in_comment_or_string(idx.text, offset):
+            t = prims[word]
+            if isinstance(t, T.IntType):
+                note = (f"{t.bits}-bit {'signed' if t.signed else 'unsigned'} integer, "
+                        f"range `{t.min}..={t.max}`")
+            else:
+                note = PRIMITIVE_DOCS.get(word, "primitive type")
+            md = hover_markdown(word, ["primitive type: " + note + " (free)"], None)
+            return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(w[0], w[1])}
+    hit = idx.type_at(offset)
+    if hit is not None:
+        s, e, ty = hit
+        ts = type_str(ty)
+        if ts:
+            notes = []
+            if is_linear_type(ty):
+                notes.append("linear value: must be consumed exactly once")
+            md = hover_markdown(ts, notes, None)
+            return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(s, e)}
+    return None
+
+
+def definition(idx: Index, li: LineIndex, uri: str, offset: int) -> list[dict]:
+    o = idx.occurrence_at(offset)
+    if o is None:
+        return []
+    d = o.defn
+    return [{"uri": uri, "range": li.range_of(d.name_start, d.name_end)}]
+
+
+def references(idx: Index, li: LineIndex, uri: str, offset: int, include_decl: bool) -> list[dict]:
+    o = idx.occurrence_at(offset)
+    if o is None:
+        return []
+    out = []
+    seen = set()
+    for r in o.defn.occurrences:
+        if r.is_def and not include_decl:
+            continue
+        key = (r.start, r.end)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"uri": uri, "range": li.range_of(r.start, r.end)})
+    return out
+
+
+def highlights(idx: Index, li: LineIndex, offset: int) -> list[dict]:
+    o = idx.occurrence_at(offset)
+    if o is None:
+        return []
+    out = []
+    seen = set()
+    for r in o.defn.occurrences:
+        key = (r.start, r.end)
+        if key in seen:
+            continue
+        seen.add(key)
+        kind = HL_WRITE if (r.is_def or r.write) else HL_READ
+        out.append({"range": li.range_of(r.start, r.end), "kind": kind})
+    return out
+
+
+class RenameError(Exception):
+    """A rename that is refused, with the reason shown to the user."""
+
+
+ENTRY_POINT = "main"  # `pub fn main` is the program's entry point (sema T013)
+
+
+def renameable(idx: Index, offset: int) -> tuple[int, int, Def] | None:
+    """(start, end, def) of the renameable name at ``offset``; None if there
+    is no symbol there; ``RenameError`` for a symbol whose name means
+    something outside this file and must not be renamed."""
+    o = idx.occurrence_at(offset)
+    if o is None:
+        return None
+    d = o.defn
+    if d.kind in ("extern_block", "test"):
+        return None
+    if d.kind == "import" and getattr(d.node, "alias", None) is None:
+        return None  # the name is the module path itself (`import std.io`)
+    if idx.text[o.start:o.end] != d.name:
+        return None  # e.g. `Self` standing for the struct
+    if d.kind == "param" and d.name == "self":
+        return None  # methods are recognized by it
+    if d.kind == "extern_fn":
+        raise RenameError(f"`{d.name}` is an extern function: its name is the symbol it links "
+                          "against, so renaming it would break linking")
+    if is_module_item(idx, d) and d.name == ENTRY_POINT:
+        raise RenameError(f"`{ENTRY_POINT}` is the program's entry point and cannot be renamed")
+    return o.start, o.end, d
+
+
+def prepare_rename(idx: Index, li: LineIndex, offset: int) -> dict | None:
+    r = renameable(idx, offset)
+    if r is None:
+        return None
+    s, e, d = r
+    return {"range": li.range_of(s, e), "placeholder": d.name}
+
+
+def is_module_item(idx: Index, d: Def) -> bool:
+    return idx.module_scope.get(d.name) is d
+
+
+def is_member(d: Def) -> bool:
+    """A field, variant or associated decl: named as ``x.name`` / ``T.name``,
+    so it lives in its type's namespace, not in a lexical scope."""
+    return d.kind not in LOCAL_KINDS and d.owner is not None and d.owner.members.get(d.name) is d
+
+
+def describe(idx: Index, d: Def) -> str:
+    line = idx.text.count("\n", 0, d.name_start) + 1
+    return f"the {KIND_WORDS.get(d.kind, d.kind)} `{d.name}` (line {line})"
+
+
+def line_of(idx: Index, offset: int) -> int:
+    return idx.text.count("\n", 0, offset) + 1
+
+
+def visible_at(d: Def, offset: int) -> bool:
+    return d.visible_from <= offset <= d.visible_to
+
+
+def rename_conflict(idx: Index, d: Def, new_name: str) -> str | None:
+    """Why renaming ``d`` to ``new_name`` would change what a name in this
+    file refers to, or None if it would not.
+
+    Charmi has one namespace for values and types, lexical scopes in which a
+    later binding hides an earlier one (also in the same block), and N002 for
+    a duplicate item or parameter.  The rename is refused if
+
+    * another member of the same type already has the name (members);
+    * another item already has the name (items);
+    * a binding of the new name would hide the renamed symbol at one of its
+      uses (it is visible there and was declared later, i.e. is inner);
+    * the renamed symbol would hide another symbol of the new name at one of
+      that symbol's uses (``x`` -> ``helper`` inside a fn calling ``helper()``);
+    * it would become a duplicate of a binding declared together with it
+      (two parameters, two bindings of one pattern)."""
+    if new_name == d.name:
+        return None
+    if is_member(d):
+        other = d.owner.members.get(new_name)
+        if other is not None and other is not d:
+            return f"`{d.owner.name}` already has {describe(idx, other)}"
+        return None
+    if is_module_item(idx, d) and new_name == ENTRY_POINT:
+        return f"`{ENTRY_POINT}` is the program's entry point"
+    others = [x for x in idx.defs if x.name == new_name and x is not d and not is_member(x)
+              and x.kind not in ("extern_block", "test")]
+    if not others:
+        return None
+    uses = [o for o in d.occurrences if not o.is_def]
+    if not d.is_local:
+        # A module item: one scope with every other item, below every local.
+        clash = idx.module_scope.get(new_name)
+        if clash is not None and clash is not d:
+            return f"{describe(idx, clash)} already exists"
+        for e in others:
+            if not e.is_local:
+                continue
+            for o in uses:
+                if visible_at(e, o.start):
+                    return (f"{describe(idx, e)} would hide `{d.name}` where it is used "
+                            f"at line {line_of(idx, o.start)}")
+        return None
+    for e in others:
+        if e.is_local:
+            if e.visible_from == d.visible_from and e.visible_to == d.visible_to:
+                return f"{describe(idx, e)} is declared together with `{d.name}`"
+            for o in uses:
+                if visible_at(e, o.start) and e.visible_from > d.visible_from:
+                    return (f"{describe(idx, e)} would hide `{d.name}` where it is used "
+                            f"at line {line_of(idx, o.start)}")
+        for o in e.occurrences:
+            if o.is_def or not visible_at(d, o.start):
+                continue
+            if not e.is_local or (d.visible_from > e.visible_from and visible_at(e, o.start)):
+                return (f"`{new_name}` at line {line_of(idx, o.start)} refers to {describe(idx, e)}; "
+                        f"the renamed `{d.name}` would hide it there")
+    return None
+
+
+def rename(idx: Index, li: LineIndex, uri: str, offset: int, new_name: str) -> dict:
+    r = renameable(idx, offset)
+    if r is None:
+        raise RenameError("there is no renameable symbol at this position")
+    _, _, d = r
+    if not IDENT_RE.fullmatch(new_name or ""):
+        raise RenameError(f"`{new_name}` is not a valid identifier")
+    if new_name in keywords():
+        raise RenameError(f"`{new_name}` is a keyword")
+    if new_name in primitives():
+        raise RenameError(f"`{new_name}` is a built-in type name")
+    if new_name in ("Self", "self", "_"):
+        raise RenameError(f"`{new_name}` is reserved")
+    why = rename_conflict(idx, d, new_name)
+    if why is not None:
+        raise RenameError(f"cannot rename `{d.name}` to `{new_name}`: {why}")
+    edits = []
+    seen = set()
+    for o in d.occurrences:
+        key = (o.start, o.end)
+        if key in seen:
+            continue
+        seen.add(key)
+        text = idx.text[o.start:o.end]
+        if text != d.name:
+            continue
+        others = [x for x in idx.same_span(o) if x.defn is not d]
+        if others:
+            # Shorthand `P { x }`: one span names both the field and the local.
+            if o.role == "field":
+                new_text = f"{new_name}: {d.name}"
+            else:
+                new_text = f"{d.name}: {new_name}"
+        else:
+            new_text = new_name
+        edits.append({"range": li.range_of(o.start, o.end), "newText": new_text})
+    return {"changes": {uri: edits}}
+
+
+# ---------------------------------------------------------------------------
+# Document symbols
+
+
+def symbol_kind(d: Def) -> int:
+    return {
+        "fn": SK_FUNCTION, "method": SK_METHOD, "assoc_fn": SK_FUNCTION, "extern_fn": SK_FUNCTION,
+        "struct": SK_STRUCT, "union": SK_STRUCT, "enum": SK_ENUM, "field": SK_FIELD,
+        "variant": SK_ENUM_MEMBER, "const": SK_CONSTANT, "assoc_const": SK_CONSTANT,
+        "import": SK_MODULE, "extern_block": SK_NAMESPACE, "test": SK_EVENT,
+    }.get(d.kind, SK_VARIABLE)
+
+
+def symbol_detail(idx: Index, d: Def) -> str:
+    k = d.kind
+    if k in FN_KINDS:
+        sig = fn_signature(idx, d)
+        i = sig.find("(")
+        return squash(sig[i:], 100) if i >= 0 else ""
+    if k in TYPE_KINDS:
+        val = unparen(getattr(d.node, "value", None))
+        word = k
+        if bool(getattr(val, "is_linear", False)):
+            word = "linear " + k
+        if kind_of(idx, d) == "linear" and not word.startswith("linear"):
+            word += " (linear)"
+        return word
+    if k in ("field", "variant"):
+        return value_type_text(idx, d) or ""
+    if k in ("const", "assoc_const"):
+        t = const_text(idx, d)
+        i = t.find(":")
+        return squash(t[i + 1:], 80).strip() if i >= 0 else ""
+    return ""
+
+
+def document_symbols(idx: Index, li: LineIndex, hierarchical: bool, uri: str) -> list[dict]:
+    if hierarchical:
+        return [symbol_tree(idx, li, d) for d in idx.top]
+    out: list[dict] = []
+    stack = [(d, None) for d in reversed(idx.top)]
+    while stack:
+        d, container = stack.pop()
+        item = {"name": d.name, "kind": symbol_kind(d),
+                "location": {"uri": uri, "range": li.range_of(d.start, d.end)}}
+        if container:
+            item["containerName"] = container
+        out.append(item)
+        for c in reversed(d.children):
+            if not c.is_local:
+                stack.append((c, d.name))
+    return out
+
+
+def symbol_tree(idx: Index, li: LineIndex, d: Def) -> dict:
+    start = min(d.start, d.name_start)
+    end = max(d.end, d.name_end)
+    sym = {
+        "name": d.name,
+        "detail": symbol_detail(idx, d),
+        "kind": symbol_kind(d),
+        "range": li.range_of(start, end),
+        "selectionRange": li.range_of(d.name_start, d.name_end),
+    }
+    kids = [symbol_tree(idx, li, c) for c in d.children if not c.is_local]
+    if kids:
+        sym["children"] = kids
+    return sym
+
+
+# ---------------------------------------------------------------------------
+# Completion
+
+
+def in_comment_or_string(text: str, offset: int) -> bool:
+    line_start = text.rfind("\n", 0, offset) + 1
+    i = line_start
+    in_str = False
+    in_char = False
+    while i < offset:
+        c = text[i]
+        if in_str:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                in_str = False
+        elif in_char:
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                in_char = False
+        else:
+            if c == "/" and i + 1 < len(text) and text[i + 1] == "/":
+                return True
+            if c == "\\" and i + 1 < len(text) and text[i + 1] == "\\":
+                return True  # multiline raw string line
+            if c == '"':
+                in_str = True
+            elif c == "'" and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+                                   and text[i - 1] != "b"):
+                in_char = True
+        i += 1
+    return in_str or in_char
+
+
+class Segment:
+    def __init__(self, name: str, start: int, end: int, call: bool):
+        self.name = name
+        self.start = start
+        self.end = end
+        self.call = call
+
+
+def receiver_chain(text: str, dot: int) -> list[Segment] | None:
+    """``a.b().c`` before the ``.`` at ``dot``, as segments (root first)."""
+    segs: list[Segment] = []
+    pos = dot
+    while True:
+        j = pos - 1
+        while j >= 0 and text[j] in " \t\r\n":
+            j -= 1
+        call = False
+        if j >= 0 and text[j] == ")":
+            depth = 0
+            k = j
+            while k >= 0:
+                if text[k] == ")":
+                    depth += 1
+                elif text[k] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k -= 1
+            if k < 0:
+                return None
+            call = True
+            j = k - 1
+            while j >= 0 and text[j] in " \t":
+                j -= 1
+        end = j + 1
+        while j >= 0 and (text[j].isalnum() or text[j] == "_") and text[j].isascii():
+            j -= 1
+        start = j + 1
+        name = text[start:end]
+        if not name or not IDENT_RE.fullmatch(name):
+            return None
+        segs.append(Segment(name, start, end, call))
+        k = start - 1
+        while k >= 0 and text[k] in " \t\r\n":
+            k -= 1
+        if k >= 0 and text[k] == "." and not (k > 0 and text[k - 1] == "."):
+            pos = k
+            continue
+        break
+    segs.reverse()
+    return segs
+
+
+class Target:
+    """What a receiver chain evaluates to: a type (``T.``), a value of a
+    struct/enum type (``x.``), or nothing known."""
+
+    def __init__(self, tdef: Def | None, is_type: bool):
+        self.tdef = tdef
+        self.is_type = is_type
+
+
+def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None:
+    root = segs[0]
+    cur: Target | None = None
+    if root.call:
+        f = idx.module_scope.get(root.name)
+        if f is not None and f.kind in FN_KINDS:
+            cur = Target(idx.ret_type_def(f), False)
+    else:
+        o = idx.occurrence_at(root.start)
+        d = o.defn if (o is not None and o.start == root.start and o.end == root.end) else None
+        if d is None:
+            for loc in idx.visible_locals(offset):
+                if loc.name == root.name:
+                    d = loc
+                    break
+        if d is None and root.name == "Self":
+            r = idx.fn_at(offset)
+            if r is not None and r.owner is not None:
+                d = r.owner
+        if d is None:
+            d = idx.module_scope.get(root.name)
+        if d is None:
+            return None
+        if d.kind in TYPE_KINDS:
+            cur = Target(d, True)
+        elif d.kind in ("const", "assoc_const", "local_const") and idx.as_type_def(d, 0) is not None:
+            cur = Target(idx.as_type_def(d, 0), True)
+        elif d.kind in FN_KINDS:
+            return None
+        else:
+            cur = Target(idx.value_type_def(d), False)
+    i = 1
+    while i < len(segs) and cur is not None and cur.tdef is not None:
+        s = segs[i]
+        m = cur.tdef.members.get(s.name)
+        if m is None:
+            return None
+        if m.kind in FN_KINDS:
+            cur = Target(idx.ret_type_def(m), False) if s.call else None
+        elif m.kind in TYPE_KINDS:
+            cur = Target(m, True)
+        elif m.kind == "variant":
+            cur = Target(cur.tdef, False)
+        else:
+            cur = Target(idx.value_type_def(m), False)
+        i += 1
+    return cur
+
+
+def member_items(idx: Index, t: Target) -> list[dict]:
+    items = []
+    d = t.tdef
+    if d is None:
+        return items
+    for m in d.children:
+        k = m.kind
+        if t.is_type:
+            if k == "field":
+                continue
+            if k == "method" or k == "assoc_fn":
+                items.append(completion_item(idx, m, CK_FUNCTION if k == "assoc_fn" else CK_METHOD, "0"))
+            elif k == "variant":
+                items.append(completion_item(idx, m, CK_ENUM_MEMBER, "0"))
+            elif k in TYPE_KINDS:
+                items.append(completion_item(idx, m, CK_STRUCT if k != "enum" else CK_ENUM, "1"))
+            elif k == "assoc_const":
+                items.append(completion_item(idx, m, CK_CONSTANT, "1"))
+        else:
+            if k == "field":
+                items.append(completion_item(idx, m, CK_FIELD, "0"))
+            elif k == "method":
+                items.append(completion_item(idx, m, CK_METHOD, "1"))
+    return items
+
+
+def completion_item(idx: Index, d: Def, kind: int, sort: str) -> dict:
+    item = {"label": d.name, "kind": kind, "sortText": sort + d.name}
+    try:
+        code = def_code(idx, d)
+        if d.kind in TYPE_KINDS:
+            word = "linear " + d.kind if kind_of(idx, d) == "linear" else d.kind
+            item["detail"] = word
+        elif d.kind in FN_KINDS:
+            sig = fn_signature(idx, d)
+            i = sig.find("(")
+            item["detail"] = sig[i:] if i >= 0 else sig
+        else:
+            t = value_type_text(idx, d) if d.kind not in ("const", "assoc_const", "local_const") else None
+            item["detail"] = t if t else squash(code, 60)
+        if d.doc:
+            item["documentation"] = {"kind": "markdown", "value": d.doc}
+    except Exception:
+        pass
+    return item
+
+
+ITEM_COMPLETION_KIND = {
+    "fn": CK_FUNCTION, "extern_fn": CK_FUNCTION, "struct": CK_STRUCT, "union": CK_STRUCT,
+    "enum": CK_ENUM, "const": CK_CONSTANT, "import": CK_MODULE,
+}
+
+
+def completion(idx: Index, offset: int) -> dict:
+    text = idx.text
+    if in_comment_or_string(text, offset):
+        return {"isIncomplete": False, "items": []}
+    j = offset
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_") and text[j - 1].isascii():
+        j -= 1
+    prefix_start = j
+    k = prefix_start - 1
+    while k >= 0 and text[k] in " \t":
+        k -= 1
+    if k >= 0 and text[k] == "." and not (k > 0 and text[k - 1] == "."):
+        # Member completion after `.`
+        segs = receiver_chain(text, k)
+        if segs is None:
+            return {"isIncomplete": False, "items": []}
+        try:
+            target = resolve_chain(idx, segs, offset)
+        except Exception:
+            target = None
+        if target is None or target.tdef is None:
+            return {"isIncomplete": False, "items": []}
+        return {"isIncomplete": False, "items": member_items(idx, target)}
+    if prefix_start > 0 and text[prefix_start - 1] == "@":
+        return {"isIncomplete": False, "items": []}
+    items: list[dict] = []
+    seen: set[str] = set()
+    for d in sorted(idx.visible_locals(offset), key=lambda x: x.name):
+        if d.name in seen:
+            continue
+        seen.add(d.name)
+        kind = CK_CONSTANT if d.kind == "local_const" else CK_VARIABLE
+        items.append(completion_item(idx, d, kind, "0"))
+    r = idx.fn_at(offset)
+    if r is not None and r.owner is not None and "Self" not in seen:
+        seen.add("Self")
+        items.append({"label": "Self", "kind": CK_STRUCT, "detail": r.owner.name, "sortText": "1Self"})
+    for name, d in sorted(idx.module_scope.items()):
+        if name in seen:
+            continue
+        seen.add(name)
+        items.append(completion_item(idx, d, ITEM_COMPLETION_KIND.get(d.kind, CK_TEXT), "1"))
+    for name in sorted(primitives()):
+        if name in seen:
+            continue
+        seen.add(name)
+        items.append({"label": name, "kind": CK_TYPE_PARAMETER, "detail": "primitive type",
+                      "sortText": "2" + name})
+    for kw in keywords():
+        if kw in seen:
+            continue
+        seen.add(kw)
+        items.append({"label": kw, "kind": CK_KEYWORD, "sortText": "3" + kw})
+    return {"isIncomplete": False, "items": items}
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics
+
+
+def diagnostic_message(d: object) -> str:
+    msg = str(getattr(d, "message", ""))
+    label = getattr(d, "label", "")
+    if label:
+        msg += f"\n{label}"
+    for note in list(getattr(d, "notes", []) or []):
+        note = str(note)
+        if note.startswith("traceback:"):
+            lines = note.rstrip().split("\n")
+            if len(lines) > 12:
+                note = "\n".join(lines[:1] + ["  ..."] + lines[len(lines) - 10:])
+        msg += f"\nnote: {note}"
+    hlp = getattr(d, "help", None)
+    if hlp:
+        msg += f"\nhelp: {hlp}"
+    return msg
+
+
+def to_lsp_diagnostic(d: object, own_path: str, own_file: object, li: LineIndex,
+                      other_index: dict) -> dict:
+    """Convert a ``diagnostics.Diagnostic``.  Spans in other files (imported
+    modules) become related information, the diagnostic itself is shown at the
+    top of this document."""
+    span = getattr(d, "span", None)
+    rng = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+    related = []
+    prefix = ""
+    if span is not None:
+        if is_own(span, own_file, own_path):
+            s, e = span.start, span.end
+            if e <= s and s < len(li.text) and li.text[s] not in "\r\n":
+                e = s + 1  # make zero-width spans visible
+            rng = li.range_of(s, e)
+        else:
+            path = getattr(span.file, "path", "?")
+            oli = other_line_index(span.file, other_index)
+            prefix = f"{path}:{span.line}:{span.col}: "
+            related.append({"location": {"uri": path_to_uri(path), "range": oli.range_of(span.start, span.end)},
+                            "message": str(getattr(d, "label", "") or getattr(d, "message", ""))})
+    for lab in list(getattr(d, "secondary", []) or []):
+        lspan = getattr(lab, "span", None)
+        if lspan is None:
+            continue
+        if is_own(lspan, own_file, own_path):
+            loc_uri = path_to_uri(own_path)
+            lrng = li.range_of(lspan.start, lspan.end)
+        else:
+            lpath = getattr(lspan.file, "path", "?")
+            loc_uri = path_to_uri(lpath)
+            lrng = other_line_index(lspan.file, other_index).range_of(lspan.start, lspan.end)
+        related.append({"location": {"uri": loc_uri, "range": lrng},
+                        "message": str(getattr(lab, "message", ""))})
+    out = {
+        "range": rng,
+        "severity": SEVERITY.get(str(getattr(d, "severity", "error")), 1),
+        "code": str(getattr(d, "code", "")),
+        "source": "charmi0",
+        "message": prefix + diagnostic_message(d),
+    }
+    if related:
+        out["relatedInformation"] = related
+    return out
+
+
+def is_own(span: object, own_file: object, own_path: str) -> bool:
+    f = getattr(span, "file", None)
+    return f is own_file or getattr(f, "path", None) == own_path
+
+
+def other_line_index(f: object, cache: dict) -> LineIndex:
+    li = cache.get(id(f))
+    if li is None:
+        li = LineIndex(str(getattr(f, "text", "")))
+        cache[id(f)] = li
+    return li
+
+
+# ---------------------------------------------------------------------------
+# Semantic tokens
+
+
+TOKEN_TYPES = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
+               "enumMember", "function", "method"]
+TOKEN_MODIFIERS = ["declaration", "readonly", "linear", "mutable"]
+
+_TT = {name: i for i, name in enumerate(TOKEN_TYPES)}
+_TM = {name: 1 << i for i, name in enumerate(TOKEN_MODIFIERS)}
+
+KIND_TOKEN = {
+    "struct": "struct", "union": "struct", "enum": "enum", "field": "property", "variant": "enumMember",
+    "fn": "function", "assoc_fn": "function", "extern_fn": "function", "method": "method",
+    "param": "parameter", "let": "variable", "binding": "variable", "var": "variable",
+    "local_const": "variable", "const": "variable", "assoc_const": "variable", "import": "namespace",
+}
+
+
+def semantic_legend() -> dict:
+    return {"tokenTypes": list(TOKEN_TYPES), "tokenModifiers": list(TOKEN_MODIFIERS)}
+
+
+def semantic_tokens(idx: Index, li: LineIndex) -> dict:
+    """``SemanticTokens`` for every resolved identifier (relative encoding,
+    UTF-16 columns)."""
+    data: list[int] = []
+    prev_line = 0
+    prev_char = 0
+    last_key = None
+    for o in idx.occ_list:  # sorted by (start, end)
+        if (o.start, o.end) == last_key:
+            continue  # shorthand `P { x }`: one token for the shared span
+        d = o.defn
+        tname = KIND_TOKEN.get(d.kind)
+        if tname is None:
+            continue
+        if o.role == "field":
+            others = [x for x in idx.same_span(o) if x.role == "name"]
+            if others:
+                d = others[0].defn
+                tname = KIND_TOKEN.get(d.kind, tname)
+        last_key = (o.start, o.end)
+        mods = 0
+        if o.is_def:
+            mods |= _TM["declaration"]
+        if d.kind in ("let", "binding", "local_const", "const", "assoc_const", "param"):
+            mods |= _TM["readonly"]
+        if d.kind == "var" or d.mutable:
+            mods |= _TM["mutable"]
+        if d.kind in TYPE_KINDS:
+            if kind_of(idx, d) == "linear":
+                mods |= _TM["linear"]
+        elif is_linear_type(d.hir_type):
+            mods |= _TM["linear"]
+        p = li.position_at(o.start)
+        q = li.position_at(o.end)
+        if q["line"] != p["line"]:
+            continue
+        line = p["line"]
+        char = p["character"]
+        length = q["character"] - char
+        if length <= 0:
+            continue
+        dl = line - prev_line
+        dc = char - prev_char if dl == 0 else char
+        data.extend([dl, dc, length, _TT[tname], mods])
+        prev_line = line
+        prev_char = char
+    return {"data": data}

@@ -1,0 +1,310 @@
+"""Run the charmi0 front end and CIR checkers on an in-memory document.
+
+The pipeline and its stop rules mirror ``driver.compile_file_stages`` (the
+diagnostics a user sees in the editor are exactly those of
+``charmi0 check FILE``)::
+
+    parse -> resolve -> sema -> [lower -> linearity + borrow]
+
+* the published diagnostics stop after the first stage that reported errors;
+  lowering runs only if sema reported nothing but the no-panic obligations
+  P001-P004 (decisions D-044), and then both CIR checkers run;
+* at most ``diagnostics.MAX_ERRORS`` errors are published (the driver aborts
+  there);
+* a Python exception inside a stage is reported as ``I001`` (with the
+  innermost ``TRACE_FRAMES`` frames of the traceback in a note) and logged;
+  ``RecursionError`` is ``D003`` with the innermost ``RECURSION_TRACE_FRAMES``
+  frames, like the driver (decisions D-045) -- the server never dies because
+  the compiler did, and a 100000-frame traceback is never formatted.
+
+For the editor features (hover, definition, completion) the AST and HIR are
+wanted even when a stage reported errors: after a syntax error the parser has
+recovered (broken items/statements are dropped), so resolve + sema still run
+on the recovered AST, into a *scratch* diagnostics sink whose errors are not
+published (they would be cascades the CLI never shows).
+
+The compiler is consumed only through the stage APIs of docs/internals.md
+(``parser.parse``, ``resolve.resolve``, ``sema.check``,
+``lower.lower_program``, ``linearity.check_program``,
+``borrow.check_program``) and the ``ast``/``hir``/``diagnostics`` data
+structures.  Compiler modules are imported lazily inside the guarded stage, so
+a compiler module that fails to import (it is being edited) is an I001
+diagnostic too, not a dead server.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sys
+import time
+import traceback
+
+from .. import diagnostics as D
+
+# Overall cap on errors a single stage may report before it is stopped (the
+# driver stops at diagnostics.MAX_ERRORS; the LSP lets stages run a little
+# further so the recovered AST/HIR stay available, and truncates afterwards).
+HARD_ERROR_CAP = 1000
+
+OBLIGATION_CODES_DEFAULT = ("P001", "P002", "P003", "P004")
+
+# Same limit as the driver (decisions D-045): the stages, and the LSP's own
+# AST walk (index.py), recurse over the program's nesting.
+RECURSION_LIMIT = 100000
+RECURSION_TRACE_FRAMES = 25  # innermost frames kept for D003 (as the driver)
+TRACE_FRAMES = 100  # innermost frames kept for I001
+
+
+@contextlib.contextmanager
+def deep_recursion():
+    """Raise Python's recursion limit to ``RECURSION_LIMIT`` for the block.
+    Python 3.12 keeps Python-to-Python calls off the C stack, so this is
+    safe; going past it is a ``RecursionError`` the callers handle."""
+    old_limit = sys.getrecursionlimit()
+    if old_limit < RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(old_limit)
+
+# Test hook: CHARMI_LSP_INJECT_FAULT=<stage> raises inside that stage, to
+# exercise the I001 path end to end (tests/lsp); <stage>:recursion recurses
+# until a RecursionError instead (the D003 path).
+FAULT_ENV = "CHARMI_LSP_INJECT_FAULT"
+
+
+class LspDiagnostics(D.Diagnostics):
+    """A ``Diagnostics`` sink that does not abort at ``MAX_ERRORS``.
+
+    ``error`` forwards everything to the real sink (new parameters added by
+    later phases pass through); ``TooManyErrors`` is swallowed until
+    ``HARD_ERROR_CAP`` so the stage finishes and its output stays usable.
+    """
+
+    def error(self, *args, **kwargs):  # type: ignore[override]
+        try:
+            return super().error(*args, **kwargs)
+        except D.TooManyErrors:
+            if self.error_count() >= HARD_ERROR_CAP:
+                raise
+            return self.items[len(self.items) - 1]
+
+
+class StageFailure:
+    def __init__(self, stage: str, exc: BaseException, tb: str):
+        self.stage = stage
+        self.exc = exc
+        self.tb = tb
+
+
+class Analysis:
+    """Everything the editor features need about one document version."""
+
+    def __init__(self, path: str, text: str, version: int | None):
+        self.path = path
+        self.text = text
+        self.version = version
+        self.source: D.SourceFile = D.SourceFile(path, text)
+        self.module = None  # ast.Module (recovered) or None
+        self.scope = None  # resolve.ModuleScope or None
+        self.hprog = None  # hir.HProgram or None
+        self.program = None  # cir.Program or None
+        # Published diagnostics (same set and order as `charmi0 check`).
+        self.diagnostics: list[D.Diagnostic] = []
+        self.failures: list[StageFailure] = []
+        self.stages_run: list[str] = []
+        self.parse_ok = False
+        self.sema_ok = False
+        self.elapsed = 0.0
+        self.index = None  # index.Index, built lazily by the server
+
+    @property
+    def max_errors(self) -> int:
+        return D.MAX_ERRORS
+
+
+def obligation_codes() -> tuple:
+    try:
+        from .. import driver
+        codes = getattr(driver, "OBLIGATION_CODES", None)
+        if codes:
+            return tuple(codes)
+    except Exception:
+        pass
+    return OBLIGATION_CODES_DEFAULT
+
+
+def only_obligation_errors(diags: D.Diagnostics, first: int, codes: tuple) -> bool:
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.severity == "error" and d.code not in codes:
+            return False
+        i += 1
+    return True
+
+
+def _inject_fault(stage: str) -> None:
+    want = os.environ.get(FAULT_ENV, "")
+    if not want:
+        return
+    if want == stage:
+        raise RuntimeError(f"fault injected into stage `{stage}` ({FAULT_ENV})")
+    if want == stage + ":recursion":
+        _recurse_a(0)  # a real RecursionError, ~RECURSION_LIMIT frames deep
+
+
+# Two functions, so consecutive frames differ and `traceback` cannot fold
+# them into "[Previous line repeated N more times]" (like a real parser's
+# mutual recursion).
+def _recurse_a(depth: int) -> int:
+    return _recurse_b(depth + 1) + 1
+
+
+def _recurse_b(depth: int) -> int:
+    return _recurse_a(depth + 1) + 1
+
+
+def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
+    _inject_fault(stage)
+    if stage == "parse":
+        from .. import parser
+        a.module = parser.parse(a.source, diags)
+    elif stage == "resolve":
+        from .. import resolve
+        a.scope = resolve.resolve(a.module, diags)
+    elif stage == "sema":
+        from .. import sema
+        a.hprog = sema.check(a.module, a.scope, diags)
+    elif stage == "lower":
+        from .. import lower
+        a.program = lower.lower_program(a.hprog, diags)
+    elif stage == "linearity":
+        from .. import linearity
+        linearity.check_program(a.program, diags)
+    elif stage == "borrow":
+        from .. import borrow
+        borrow.check_program(a.program, diags)
+    else:
+        raise ValueError(f"unknown stage {stage!r}")
+
+
+def _report_failure(a: Analysis, stage: str, exc: BaseException, diags: D.Diagnostics,
+                    publish: bool) -> None:
+    # Only the innermost frames: a RecursionError carries ~RECURSION_LIMIT of
+    # them, and formatting them all takes seconds and megabytes.  (Negative
+    # limits walk the traceback without looking up source lines.)
+    deep = isinstance(exc, RecursionError)
+    tb = traceback.format_exc(limit=-(RECURSION_TRACE_FRAMES if deep else TRACE_FRAMES))
+    try:
+        exc = exc.with_traceback(None)  # do not keep 100000 frames (and their locals) alive
+    except Exception:
+        pass
+    a.failures.append(StageFailure(stage, exc, tb))
+    if not publish:
+        return
+    try:
+        if deep:
+            diags.error(
+                "D003", f"the program nests too deeply for charmi0 (stage `{stage}`)", None,
+                notes=["charmi0 handles several thousand levels of nested expressions, blocks "
+                       "and operator chains; if this program is not that deeply nested, this "
+                       "is a bug in charmi0 (innermost frames):\n" + tb.rstrip()],
+            )
+        else:
+            diags.error(
+                "I001",
+                f"internal compiler error in stage `{stage}` while compiling `{a.path}`: "
+                f"{type(exc).__name__}: {exc}",
+                None,
+                notes=["traceback:\n" + tb.rstrip()],
+                help="this is a bug in charmi0; please report it with the input file",
+            )
+    except Exception:
+        pass
+
+
+def run_stage(stage: str, a: Analysis, diags: D.Diagnostics, publish: bool = True) -> bool:
+    """Run one stage; True iff it finished without reporting errors.
+    ``publish`` False: a scratch run whose failures are not reported."""
+    before = diags.error_count()
+    a.stages_run.append(stage)
+    try:
+        _do_stage(stage, a, diags)
+    except D.TooManyErrors:
+        return False
+    except D.CompileError:
+        if diags.error_count() == before:
+            _report_failure(a, stage, RuntimeError("CompileError without a diagnostic"), diags, publish)
+        return False
+    except (Exception, RecursionError) as exc:  # a compiler bug: report, never crash
+        _report_failure(a, stage, exc, diags, publish)
+        return False
+    return diags.error_count() == before
+
+
+def analyze(path: str, text: str, version: int | None = None) -> Analysis:
+    """Analyze ``text`` as the contents of ``path`` (used for imports and
+    messages; the file on disk is not read)."""
+    t0 = time.monotonic()
+    a = Analysis(path, text, version)
+    with deep_recursion():
+        _analyze(a)
+    a.elapsed = time.monotonic() - t0
+    return a
+
+
+def _analyze(a: Analysis) -> None:
+    diags = LspDiagnostics()
+    published_upto = -1  # number of diags.items that are published; -1 = all
+
+    a.parse_ok = run_stage("parse", a, diags)
+    if a.module is None:
+        a.diagnostics = _truncate(diags.items)
+        return
+    if not a.parse_ok:
+        published_upto = len(diags.items)
+    resolve_ok = run_stage("resolve", a, diags, publish=published_upto < 0)
+    if a.scope is None:
+        a.diagnostics = _truncate(_published(diags.items, published_upto))
+        return
+    if not resolve_ok and published_upto < 0:
+        published_upto = len(diags.items)
+    first_sema = len(diags.items)
+    a.sema_ok = run_stage("sema", a, diags, publish=published_upto < 0)
+    if published_upto >= 0:
+        a.diagnostics = _truncate(_published(diags.items, published_upto))
+        return
+    if not a.sema_ok:
+        if a.hprog is None or not only_obligation_errors(diags, first_sema, obligation_codes()):
+            a.diagnostics = _truncate(diags.items)
+            return
+        if diags.error_count() >= D.MAX_ERRORS:
+            a.diagnostics = _truncate(diags.items)  # the driver aborts here
+            return
+    if run_stage("lower", a, diags) and a.program is not None:
+        run_stage("linearity", a, diags)
+        if diags.error_count() < HARD_ERROR_CAP:
+            run_stage("borrow", a, diags)
+    a.diagnostics = _truncate(diags.items)
+
+
+def _published(items: list[D.Diagnostic], upto: int) -> list[D.Diagnostic]:
+    if upto < 0:
+        return list(items)
+    return list(items[:upto])
+
+
+def _truncate(items: list[D.Diagnostic]) -> list[D.Diagnostic]:
+    """Keep what the driver would have reported before aborting at MAX_ERRORS."""
+    out: list[D.Diagnostic] = []
+    errors = 0
+    for d in items:
+        out.append(d)
+        if d.severity == "error":
+            errors += 1
+            if errors >= D.MAX_ERRORS:
+                break
+    return out

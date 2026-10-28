@@ -1,0 +1,213 @@
+// Differential test: the TextMate grammar against the real charmi0 lexer.
+//
+//   bun test/crosscheck.ts [FILE...]
+//
+// Default inputs: the code blocks of docs/spec.md (test/grammar/spec/, kept
+// in sync by test/extract-spec-examples.ts), every .charmi file under the
+// repository's tests/ directory, and the grammar unit tests in test/grammar/.
+// Each file is lexed by charmi0.lexer (via test/lex_json.py, run with uv) and
+// tokenized with syntaxes/charmi.tmLanguage.json; then for every lexer token,
+// every TextMate token overlapping it must carry a scope of the matching
+// family (keyword -> keyword/storage/constant.language, int -> integer
+// constant, string -> string, ...), text between lexer tokens must be
+// whitespace or a comment (`///` but not `////` a documentation comment), and
+// nothing may be scoped `invalid.*`. Files the lexer rejects (S002-S006) are
+// skipped: those are covered by the invalid-token unit test instead.
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { extractSpecBlocks, renderSpecFile, SPEC_OUT_DIR } from "./extract-spec-examples";
+import { splitLines, tokenize, type TmToken } from "./tokenize";
+
+const ROOT = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(ROOT, "..", "..");
+
+interface LexToken {
+  kind: string;
+  text: string;
+  line: number;
+  start: number;
+  end: number;
+  lines: number;
+  suffix: string | null;
+  is_byte: boolean;
+  is_raw: boolean;
+  escaped: boolean;
+}
+
+interface LexResult {
+  tokens: LexToken[];
+  errors: { code: string; line: number; message: string }[];
+}
+
+function walk(dir: string, out: string[]): void {
+  if (!fs.existsSync(dir)) return;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walk(p, out);
+    else if (e.name.endsWith(".charmi")) out.push(p);
+  }
+}
+
+function defaultFiles(): string[] {
+  const files: string[] = [];
+  walk(SPEC_OUT_DIR, files);
+  walk(path.join(REPO, "tests"), files);
+  for (const f of fs.readdirSync(path.join(ROOT, "test", "grammar"))) {
+    if (f.endsWith(".charmi")) files.push(path.join(ROOT, "test", "grammar", f));
+  }
+  return files.sort();
+}
+
+function lexAll(files: string[]): Record<string, LexResult> {
+  const r = spawnSync("uv", ["run", "--project", REPO, "python", path.join(ROOT, "test", "lex_json.py"), ...files], {
+    cwd: REPO,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (r.status !== 0) {
+    throw new Error(`lex_json.py failed (${r.status}): ${r.error ?? ""}\n${r.stderr}`);
+  }
+  return JSON.parse(r.stdout);
+}
+
+const has = (t: TmToken, prefix: string) => t.scopes.some((s) => s.startsWith(prefix));
+const last = (t: TmToken) => t.scopes[t.scopes.length - 1];
+const lastIs = (t: TmToken, ...prefixes: string[]) => prefixes.some((p) => last(t).startsWith(p));
+
+/** Does TextMate token `t` (overlapping lexer token `k`) have an acceptable scope? */
+function acceptable(k: LexToken, t: TmToken): boolean {
+  switch (k.kind) {
+    case "kw":
+      if (k.text === "true" || k.text === "false" || k.text === "null") return lastIs(t, "constant.language.");
+      // after `.` a keyword is a member name (`T.linear`)
+      return lastIs(t, "keyword.", "storage.", "variable.other.member.", "entity.name.function.method.");
+    case "ident":
+      return lastIs(
+        t,
+        "variable.",
+        "entity.name.",
+        "support.type.primitive.",
+        "keyword.other.test.",
+        "storage.modifier.inline.",
+        "storage.modifier.destructure.",
+      );
+    case "int":
+      return lastIs(t, "constant.numeric.integer.", "entity.name.type.numeric.");
+    case "float":
+      return lastIs(t, "constant.numeric.float.", "entity.name.type.numeric.");
+    case "str":
+      return has(t, k.is_raw ? "string.quoted.other.raw." : "string.quoted.double.");
+    case "char":
+      return has(t, k.is_byte ? "string.quoted.single.byte." : "string.quoted.single.char.");
+    case "builtin":
+      return has(t, "support.function.builtin.") || has(t, "meta.attribute.");
+    case "punct":
+      if (k.escaped) return lastIs(t, "constant.character.escape.brace.");
+      return lastIs(t, "keyword.operator.", "punctuation.", "constant.character.escape.dollar.");
+    default:
+      return false;
+  }
+}
+
+function fmtTok(t: TmToken): string {
+  return `${JSON.stringify(t.text)} [${t.scopes.slice(1).join(" ")}]`;
+}
+
+async function checkFile(file: string, lex: LexResult): Promise<string[]> {
+  const text = fs.readFileSync(file, "utf8");
+  const lines = splitLines(text);
+  const tm = await tokenize(text);
+  const problems: string[] = [];
+  const rel = path.relative(REPO, file);
+  const where = (line: number, col: number) => `${rel}:${line + 1}:${col + 1}`;
+
+  // Coverage of each line by lexer tokens: owner[line][col] = token index or -1.
+  const owner: Int32Array[] = lines.map((l) => new Int32Array(l.length).fill(-1));
+  lex.tokens.forEach((k, idx) => {
+    for (let c = k.start; c < k.end; c++) owner[k.line][c] = idx;
+    // continuation lines of a multiline raw string: from the `\\` to the end
+    for (let d = 1; d < k.lines; d++) {
+      const ln = lines[k.line + d];
+      const from = ln.search(/\S/);
+      for (let c = Math.max(from, 0); c < ln.length; c++) owner[k.line + d][c] = idx;
+    }
+  });
+
+  for (const t of tm) {
+    if (has(t, "invalid.")) problems.push(`${where(t.line, t.start)}: invalid scope on ${fmtTok(t)}`);
+    const seen = new Set<number>();
+    let uncovered = false;
+    for (let c = t.start; c < t.end; c++) {
+      const o = owner[t.line][c];
+      if (o >= 0) seen.add(o);
+      else if (!/\s/.test(lines[t.line][c])) uncovered = true;
+    }
+    for (const o of seen) {
+      const k = lex.tokens[o];
+      if (!acceptable(k, t)) {
+        problems.push(`${where(t.line, t.start)}: lexer ${k.kind} ${JSON.stringify(k.text)} highlighted as ${fmtTok(t)}`);
+      }
+    }
+    if (suffixMismatch(t, seen, lex)) {
+      problems.push(`${where(t.line, t.start)}: numeric suffix mismatch on ${fmtTok(t)}`);
+    }
+    if (uncovered) {
+      // Non-token text is a comment; `///` (not `////`) is a doc comment.
+      const lineText = lines[t.line];
+      const cstart = lineText.indexOf("//", firstUncovered(owner[t.line], lineText));
+      const isDoc = lineText.startsWith("///", cstart) && !lineText.startsWith("////", cstart);
+      const want = isDoc ? "comment.line.documentation." : "comment.line.double-slash.";
+      if (!has(t, want)) problems.push(`${where(t.line, t.start)}: expected ${want.slice(0, -1)} on ${fmtTok(t)}`);
+    }
+  }
+  return problems;
+}
+
+function firstUncovered(own: Int32Array, line: string): number {
+  for (let c = 0; c < line.length; c++) if (own[c] < 0 && !/\s/.test(line[c])) return c;
+  return 0;
+}
+
+/** A TM token scoped as a numeric suffix must be exactly the lexer token's suffix. */
+function suffixMismatch(t: TmToken, seen: Set<number>, lex: LexResult): boolean {
+  if (!lastIs(t, "entity.name.type.numeric.")) return false;
+  for (const o of seen) {
+    const k = lex.tokens[o];
+    if ((k.kind !== "int" && k.kind !== "float") || k.suffix !== t.text) return true;
+  }
+  return false;
+}
+
+async function main(): Promise<number> {
+  const args = process.argv.slice(2);
+  // The committed spec examples must match docs/spec.md.
+  for (const b of extractSpecBlocks()) {
+    const p = path.join(SPEC_OUT_DIR, b.file);
+    if (!fs.existsSync(p) || fs.readFileSync(p, "utf8") !== renderSpecFile(b)) {
+      console.error(`${path.relative(ROOT, p)} is out of date with docs/spec.md: run \`bun run spec-examples\``);
+      return 1;
+    }
+  }
+  const files = (args.length > 0 ? args : defaultFiles()).map((f) => path.resolve(f));
+  const lexed = lexAll(files);
+  let checked = 0;
+  let skipped = 0;
+  let failures = 0;
+  for (const f of files) {
+    const lex = lexed[f];
+    const lexErrors = lex.errors.filter((e) => /^S00[2-6]$/.test(e.code));
+    if (lexErrors.length > 0) {
+      skipped++;
+      continue;
+    }
+    checked++;
+    const problems = await checkFile(f, lex);
+    for (const p of problems) console.error(p);
+    if (problems.length > 0) failures++;
+  }
+  console.log(`crosscheck: ${checked} files checked, ${skipped} skipped (lexer errors), ${failures} with problems`);
+  return failures > 0 ? 1 : 0;
+}
+
+process.exit(await main());

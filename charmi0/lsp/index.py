@@ -1,0 +1,1271 @@
+"""Symbol index of one analyzed document: definitions, occurrences, scopes,
+and expression types.
+
+Two passes:
+
+1. ``AstIndexer`` (always, whenever the parser produced a module -- also for
+   files with syntax errors, using the recovered AST): declares every item
+   (fns, structs/enums/unions with their fields, variants and associated
+   decls, consts, extern fns, imports) and walks bodies with lexical scopes
+   (params, ``let``/``var``, pattern bindings in ``for``/``match``, closure
+   params, local consts), recording an *occurrence* for every identifier it
+   can resolve.  Member names (``x.f``, ``T.f``, struct literal / pattern
+   fields) are resolved with a small AST-level type inference (annotations,
+   struct literals, declared return types).  This is the fallback that keeps
+   definition/symbols/completion working when sema fails.
+
+2. ``HirLinker`` (when sema returned an ``HProgram``): links resolve/sema
+   symbols to the AST definitions, attaches HIR types (``HLocal.ty``,
+   ``HFunction`` signatures, struct field types), records the type of every
+   HIR expression (``HExpr.ty`` + span) for hover, and replaces AST-level
+   resolutions with the exact ones from HIR (``HLocalRef.local``,
+   ``HCall.func``, ``HField``, struct literals and patterns).
+
+Both walkers are *generic*: unknown node classes (later phases add enums,
+match, closures, modules...) are traversed through ``dataclasses.fields`` and
+never crash the index.  Everything is keyed by code point offsets into the
+document text (``Span.start``/``Span.end``).
+
+The AST walk recurses over the program's nesting like the compiler does, so
+``build_index`` runs under the compiler's raised recursion limit
+(``analysis.deep_recursion``): an operator chain or nesting the compiler
+accepts is indexed completely.  Occurrence lookups by offset use binary
+search over the sorted occurrences (identifiers are short), so they cost
+O(log n) per query however large or single-line the file is.
+"""
+
+from __future__ import annotations
+
+import bisect
+import dataclasses
+import re
+
+from .. import ast as A
+from .. import hir as H
+from .. import types as T
+from ..diagnostics import Span
+
+LOCAL_KINDS = ("param", "let", "var", "binding", "local_const")
+TYPE_KINDS = ("struct", "enum", "union")
+FN_KINDS = ("fn", "method", "assoc_fn", "extern_fn")
+VALUE_KINDS = LOCAL_KINDS + ("const", "assoc_const", "field", "variant")
+SCRAPE_DOC_KINDS = ("field", "variant", "item")
+
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class Def:
+    """A definition the editor can navigate to."""
+
+    def __init__(self, kind: str, name: str, name_start: int, name_end: int,
+                 node: object = None, parent: "Def | None" = None):
+        self.kind = kind
+        self.name = name
+        self.name_start = name_start
+        self.name_end = name_end
+        self.start = name_start  # whole declaration
+        self.end = name_end
+        self.node = node
+        self.parent = parent  # enclosing def in the symbol tree
+        self.owner: Def | None = None  # struct/enum whose body declares it (for `Self`)
+        self.children: list[Def] = []
+        self.members: dict[str, Def] = {}  # type defs: fields, variants, assoc decls
+        self.doc: str | None = None
+        self.type_expr: object = None  # ast.Expr: annotation (values) / return type (fns)
+        self.init_expr: object = None  # ast.Expr: initializer (let/var/const)
+        self.hir_type: object = None  # types.Type of the value (or fn return type)
+        self.hlocal: object = None
+        self.hfunc: object = None  # hir.HFunction / hir.HExtern
+        self.ctype: object = None  # types.StructType / EnumType for type defs
+        self.const_value: object = None  # resolve.ConstValue
+        self.mutable = False
+        self.is_pub = False
+        self.visible_from = 0
+        self.visible_to = 0
+        self.occurrences: list[Occurrence] = []
+
+    @property
+    def is_local(self) -> bool:
+        return self.kind in LOCAL_KINDS
+
+    def __repr__(self) -> str:
+        return f"<def {self.kind} {self.name}@{self.name_start}>"
+
+
+class Occurrence:
+    """An identifier in the source that refers to ``defn``.
+
+    ``role`` is ``"name"`` for ordinary references and definitions, or
+    ``"field"`` for the field-name half of a shorthand struct literal field /
+    struct pattern field (``P { x }``), whose span also holds a ``"name"``
+    occurrence of the local ``x``."""
+
+    __slots__ = ("start", "end", "defn", "is_def", "role", "source", "write")
+
+    def __init__(self, start: int, end: int, defn: Def, is_def: bool, role: str, source: str):
+        self.start = start
+        self.end = end
+        self.defn = defn
+        self.is_def = is_def
+        self.role = role
+        self.source = source
+        self.write = False
+
+    def __repr__(self) -> str:
+        return f"<occ {self.start}-{self.end} {self.role} -> {self.defn!r}>"
+
+
+class FnRange:
+    def __init__(self, start: int, end: int, fn: Def | None, owner: Def | None):
+        self.start = start
+        self.end = end
+        self.fn = fn
+        self.owner = owner
+
+
+class Index:
+    def __init__(self, text: str):
+        self.text = text
+        self.defs: list[Def] = []
+        self.top: list[Def] = []  # symbol tree roots, in source order
+        self.module_scope: dict[str, Def] = {}
+        self.occ: dict[tuple[int, int, str], Occurrence] = {}
+        self.occ_list: list[Occurrence] = []
+        self.occ_starts: list[int] = []  # occ_list[i].start, for bisect
+        self.max_occ_len = 0
+        # (start, end) -> every occurrence with exactly that span (a shorthand
+        # field `P { x }` has two: the field and the local).
+        self.occ_by_span: dict[tuple[int, int], list[Occurrence]] = {}
+        # (start, end, order, type) of every HIR expression / pattern
+        self.expr_types: list[tuple[int, int, int, object]] = []
+        self.locals: list[Def] = []
+        self.fn_ranges: list[FnRange] = []
+        self.ast_calls: dict[tuple[int, int], A.Call] = {}
+        self.ast_fields: dict[tuple[int, int], A.Field] = {}
+        self.ast_struct_lits: dict[tuple[int, int], A.StructLit] = {}
+        self.ast_struct_pats: dict[tuple[int, int], A.StructPat] = {}
+        self.def_by_node: dict[int, Def] = {}
+        self.local_by_span: dict[tuple[int, int], Def] = {}
+        self.type_by_name_span: dict[tuple[int, int], Def] = {}
+        self.fn_by_span: dict[tuple[int, int], Def] = {}
+        self.struct_by_uid: dict[int, Def] = {}
+        self.has_hir = False
+        self.errors: list[str] = []
+
+    # -- construction -------------------------------------------------------
+
+    def add_def(self, d: Def) -> Def:
+        self.defs.append(d)
+        if d.node is not None:
+            self.def_by_node[id(d.node)] = d
+        if d.is_local:
+            self.locals.append(d)
+            self.local_by_span[(d.name_start, d.name_end)] = d
+        if d.kind in TYPE_KINDS:
+            self.type_by_name_span[(d.name_start, d.name_end)] = d
+        self.add_occ(d.name_start, d.name_end, d, True, "name", "ast")
+        return d
+
+    def add_occ(self, start: int, end: int, d: Def, is_def: bool, role: str, source: str) -> None:
+        if start >= end:
+            return
+        key = (start, end, role)
+        prev = self.occ.get(key)
+        if prev is not None:
+            if prev.is_def and not is_def:
+                return  # a definition site stays a definition
+            if prev.source == "hir" and source == "ast":
+                return  # HIR is authoritative
+        self.occ[key] = Occurrence(start, end, d, is_def, role, source)
+
+    def finish(self) -> None:
+        self.occ_list = sorted(self.occ.values(), key=lambda o: (o.start, o.end))
+        self.occ_starts = [o.start for o in self.occ_list]
+        self.max_occ_len = max((o.end - o.start for o in self.occ_list), default=0)
+        self.occ_by_span = {}
+        for d in self.defs:
+            d.occurrences = []
+        for o in self.occ_list:
+            o.defn.occurrences.append(o)
+            self.occ_by_span.setdefault((o.start, o.end), []).append(o)
+
+    def _near(self, offset: int) -> list[Occurrence]:
+        """The occurrences that may contain or touch ``offset``."""
+        lo = bisect.bisect_left(self.occ_starts, offset - self.max_occ_len)
+        hi = bisect.bisect_right(self.occ_starts, offset)
+        return self.occ_list[lo:hi]
+
+    # -- queries ------------------------------------------------------------
+
+    def occurrence_at(self, offset: int, role: str | None = None) -> Occurrence | None:
+        """The occurrence under ``offset`` (inside, or touching its end)."""
+        best: Occurrence | None = None
+        best_key = None
+        for o in self._near(offset):
+            if offset > o.end:
+                continue
+            if role is not None and o.role != role:
+                continue
+            inside = 0 if offset < o.end else 1
+            key = (inside, 0 if o.role == "name" else 1, o.end - o.start)
+            if best_key is None or key < best_key:
+                best = o
+                best_key = key
+        return best
+
+    def occurrences_at(self, offset: int) -> list[Occurrence]:
+        return [o for o in self._near(offset) if o.start <= offset <= o.end]
+
+    def same_span(self, o: Occurrence) -> list[Occurrence]:
+        """Every occurrence with exactly ``o``'s span (``o`` included)."""
+        return self.occ_by_span.get((o.start, o.end), [o])
+
+    def type_at(self, offset: int) -> tuple[int, int, object] | None:
+        """(start, end, type) of the innermost HIR expression under ``offset``."""
+        best = None
+        best_key = None
+        for (s, e, order, ty) in self.expr_types:
+            if s <= offset < e:
+                key = (e - s, -order)
+                if best_key is None or key < best_key:
+                    best = (s, e, ty)
+                    best_key = key
+        return best
+
+    def visible_locals(self, offset: int) -> list[Def]:
+        """Locals in scope at ``offset``; an inner (later) binding hides an
+        outer one with the same name."""
+        found: dict[str, Def] = {}
+        for d in self.locals:
+            if d.visible_from <= offset <= d.visible_to:
+                prev = found.get(d.name)
+                if prev is None or d.visible_from >= prev.visible_from:
+                    found[d.name] = d
+        return list(found.values())
+
+    def fn_at(self, offset: int) -> FnRange | None:
+        best = None
+        for r in self.fn_ranges:
+            if r.start <= offset <= r.end:
+                if best is None or (r.end - r.start) < (best.end - best.start):
+                    best = r
+        return best
+
+    def text_of(self, start: int, end: int) -> str:
+        return self.text[start:end]
+
+    # -- AST-level type inference (shared with completion) ------------------
+
+    def def_at_span(self, span: Span | None) -> Def | None:
+        if span is None:
+            return None
+        o = self.occ.get((span.start, span.end, "name"))
+        if o is None:
+            return None
+        return o.defn
+
+    def type_def_of_expr(self, e: object, depth: int = 0) -> Def | None:
+        """The struct/enum/union def a type expression denotes (through
+        ``&``, ``&mut``, ``*``, ``*mut``, type aliases), or None."""
+        if e is None or depth > 16:
+            return None
+        while isinstance(e, A.Paren):
+            e = e.inner
+        if isinstance(e, A.Unary) and e.op in ("&", "&mut", "*"):
+            return self.type_def_of_expr(e.operand, depth + 1)
+        if isinstance(e, A.PtrType):
+            return self.type_def_of_expr(e.pointee, depth + 1)
+        if isinstance(e, A.Name):
+            d = self.def_at_span(e.span)
+            if d is None and e.span is not None and (e.span.start, e.span.end, "name") not in self.occ:
+                d = self.module_scope.get(e.ident)  # not walked (yet)
+            return self.as_type_def(d, depth)
+        if isinstance(e, A.Field):
+            d = self.def_at_span(e.name_span)
+            if d is not None:
+                return self.as_type_def(d, depth)
+            base = self.type_def_of_expr(e.base, depth + 1)
+            if base is not None:
+                return self.as_type_def(base.members.get(e.name), depth)
+        return None
+
+    def as_type_def(self, d: Def | None, depth: int) -> Def | None:
+        if d is None:
+            return None
+        if d.kind in TYPE_KINDS:
+            return d
+        if d.kind in ("const", "assoc_const", "local_const") and d.init_expr is not None:
+            return self.type_def_of_expr(d.init_expr, depth + 1)  # `const P = Point`
+        return None
+
+    def value_type_def(self, d: Def | None, depth: int = 0) -> Def | None:
+        """The struct/enum def of the value a value def holds (auto-deref)."""
+        if d is None or depth > 16:
+            return None
+        if d.kind in TYPE_KINDS or d.kind in FN_KINDS:
+            return None
+        t = self.def_of_type(d.hir_type)
+        if t is not None:
+            return t
+        if d.type_expr is not None:
+            return self.type_def_of_expr(d.type_expr, depth + 1)
+        if d.init_expr is not None:
+            return self.expr_type_def(d.init_expr, depth + 1)
+        return None
+
+    def ret_type_def(self, d: Def | None, depth: int = 0) -> Def | None:
+        if d is None or d.kind not in FN_KINDS:
+            return None
+        hf = d.hfunc
+        if hf is not None:
+            t = self.def_of_type(getattr(hf, "ret", None))
+            if t is not None:
+                return t
+        return self.type_def_of_expr(d.type_expr, depth + 1)
+
+    def def_of_type(self, ty: object) -> Def | None:
+        """Def of a HIR type's struct/enum (through references and pointers)."""
+        n = 0
+        while ty is not None and n < 16:
+            if isinstance(ty, (T.RefType, T.RawPtrType)):
+                ty = ty.pointee
+                n += 1
+                continue
+            uid = getattr(ty, "uid", None)
+            if isinstance(uid, int):
+                return self.struct_by_uid.get(uid)
+            return None
+        return None
+
+    def expr_type_def(self, e: object, depth: int = 0) -> Def | None:
+        """AST-level inference: the struct/enum def of an expression's value."""
+        if e is None or depth > 16:
+            return None
+        while isinstance(e, A.Paren):
+            e = e.inner
+        if isinstance(e, A.Name):
+            return self.value_type_def(self.def_at_span(e.span), depth + 1)
+        if isinstance(e, A.StructLit):
+            return self.type_def_of_expr(e.ty, depth + 1)
+        if isinstance(e, A.Unary) and e.op in ("&", "&mut", "*"):
+            return self.expr_type_def(e.operand, depth + 1)
+        if isinstance(e, A.Field):
+            m = self.def_at_span(e.name_span)
+            if m is None:
+                base = self.expr_type_def(e.base, depth + 1)
+                if base is not None:
+                    m = base.members.get(e.name)
+            return self.value_type_def(m, depth + 1)
+        if isinstance(e, A.Call):
+            callee = e.callee
+            while isinstance(callee, A.Paren):
+                callee = callee.inner
+            f = None
+            if isinstance(callee, A.Name):
+                f = self.def_at_span(callee.span)
+            elif isinstance(callee, A.Field):
+                f = self.def_at_span(callee.name_span)
+            if f is not None and f.kind in FN_KINDS:
+                return self.ret_type_def(f, depth + 1)
+            return None
+        if isinstance(e, A.Block):
+            return self.expr_type_def(e.tail, depth + 1)
+        if isinstance(e, A.If):
+            return self.expr_type_def(e.then, depth + 1)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Generic tree helpers
+
+
+def unparen(e: object) -> object:
+    while isinstance(e, A.Paren):
+        e = e.inner
+    return e
+
+
+_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def field_names(node: object) -> tuple[str, ...]:
+    cls = type(node)
+    names = _FIELD_NAMES.get(cls)
+    if names is None:
+        try:
+            names = tuple(f.name for f in dataclasses.fields(node))
+        except TypeError:
+            names = ()
+        _FIELD_NAMES[cls] = names
+    return names
+
+
+def node_children(node: object) -> list:
+    """Child values of a dataclass node (lists/tuples flattened two levels)."""
+    out: list = []
+    for name in field_names(node):
+        if name == "span":
+            continue
+        _collect(getattr(node, name, None), out, 0)
+    return out
+
+
+def _collect(v: object, out: list, depth: int) -> None:
+    if v is None or isinstance(v, (str, bytes, int, float, bool, Span)):
+        return
+    if isinstance(v, (list, tuple)):
+        if depth > 2:
+            return
+        for x in v:
+            _collect(x, out, depth + 1)
+        return
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        out.append(v)
+
+
+def scrape_doc(text: str, decl_start: int) -> str | None:
+    """``///`` lines directly above the line containing ``decl_start``."""
+    line_start = text.rfind("\n", 0, decl_start) + 1
+    lines: list[str] = []
+    pos = line_start
+    while pos > 0:
+        prev_end = pos - 1  # the "\n" ending the previous line
+        prev_start = text.rfind("\n", 0, prev_end) + 1
+        line = text[prev_start:prev_end].strip()
+        if line.startswith("///") and not line.startswith("////"):
+            body = line[3:]
+            if body.startswith(" "):
+                body = body[1:]
+            lines.append(body)
+            pos = prev_start
+            continue
+        if line.startswith("@"):  # attributes between the doc and the item
+            pos = prev_start
+            continue
+        break
+    if not lines:
+        return None
+    lines.reverse()
+    return "\n".join(lines)
+
+
+def find_word(text: str, word: str, start: int, end: int, last: bool = True) -> int:
+    """Offset of ``word`` as a whole identifier within text[start:end], or -1."""
+    best = -1
+    for m in IDENT_RE.finditer(text, start, end):
+        if m.group(0) == word:
+            if not last:
+                return m.start()
+            best = m.start()
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Pass 1: AST
+
+
+class Scope:
+    def __init__(self, parent: "Scope | None", owner: Def | None = None):
+        self.parent = parent
+        self.names: dict[str, Def] = {}
+        if owner is None and parent is not None:
+            owner = parent.owner
+        self.owner = owner
+
+    def define(self, name: str, d: Def) -> None:
+        self.names[name] = d
+
+    def lookup(self, name: str) -> Def | None:
+        s: Scope | None = self
+        while s is not None:
+            d = s.names.get(name)
+            if d is not None:
+                return d
+            s = s.parent
+        return None
+
+
+class AstIndexer:
+    def __init__(self, idx: Index, src: object):
+        self.idx = idx
+        self.src = src
+        self.text = idx.text
+        self.pending: list[tuple] = []
+
+    def own(self, span: object) -> bool:
+        if not isinstance(span, Span):
+            return False
+        f = span.file
+        return f is self.src or getattr(f, "path", None) == getattr(self.src, "path", None)
+
+    def mk(self, kind: str, name: str, name_span: Span | None, node: object, parent: Def | None,
+           whole: Span | None = None) -> Def | None:
+        if name_span is None or not self.own(name_span):
+            return None
+        d = Def(kind, name, name_span.start, name_span.end, node, parent)
+        if whole is not None and self.own(whole):
+            d.start = min(whole.start, name_span.start)
+            d.end = max(whole.end, name_span.end)
+        doc = getattr(node, "doc", None) if node is not None else None
+        if isinstance(doc, str):
+            d.doc = doc
+        elif (kind in SCRAPE_DOC_KINDS and not hasattr(node, "doc") and whole is not None
+              and self.own(whole)):
+            # Fields and variants carry no `doc` in the AST: read the `///`
+            # lines above them from the text.
+            d.doc = scrape_doc(self.text, whole.start)
+        d.is_pub = bool(getattr(node, "is_pub", False))
+        if parent is not None:
+            parent.children.append(d)
+        return self.idx.add_def(d)
+
+    def ref(self, span: Span | None, d: Def | None, role: str = "name") -> None:
+        if d is None or span is None or not self.own(span):
+            return
+        self.idx.add_occ(span.start, span.end, d, False, role, "ast")
+
+    # -- items ----------------------------------------------------------------
+
+    def run(self, module: A.Module) -> None:
+        for item in module.items:
+            try:
+                self.declare_item(item, None, None, True)
+            except Exception as exc:  # never let one item break the index
+                self.idx.errors.append(f"declare {type(item).__name__}: {exc!r}")
+        for attr in getattr(module, "attrs", []) or []:
+            self.walk_generic(attr, Scope(None))
+        # Type bodies (field types) and const initializers first, so member
+        # resolution inside fn bodies can follow field and alias types
+        # declared anywhere in the file.
+        priority = {"type": 0, "const": 1}
+        jobs = sorted(self.pending, key=lambda j: priority.get(j[0], 2))
+        for job in jobs:
+            try:
+                self.run_job(job)
+            except Exception as exc:
+                self.idx.errors.append(f"walk {job[0]}: {exc!r}")
+
+    def register(self, d: Def | None, owner: Def | None, top: bool) -> None:
+        if d is None:
+            return
+        if owner is not None:
+            if d.name not in owner.members:
+                owner.members[d.name] = d
+        elif top:
+            if d.name not in self.idx.module_scope:
+                self.idx.module_scope[d.name] = d
+
+    def declare_item(self, item: object, parent: Def | None, owner: Def | None, top: bool) -> None:
+        if isinstance(item, A.FnDecl):
+            self.declare_fn(item, parent, owner, top)
+        elif isinstance(item, A.ConstDecl):
+            self.declare_const(item, parent, owner, top)
+        elif isinstance(item, A.ExternBlock):
+            kw = find_word(self.text, "extern", item.span.start, item.span.end, last=False)
+            if kw < 0:
+                kw = item.span.start
+            name_span = Span(item.span.file, kw, min(item.span.end, kw + 6))
+            blk = self.mk("extern_block", f'extern "{item.abi}"', name_span, item, parent, item.span)
+            if blk is not None:
+                self.idx.top.append(blk)
+            for fn in item.fns:
+                self.declare_fn(fn, blk, None, True)
+        elif isinstance(item, A.ImportDecl):
+            name = item.alias if item.alias else (item.path[len(item.path) - 1] if item.path else "")
+            if not name:
+                return
+            pos = find_word(self.text, name, item.span.start, item.span.end)
+            if pos < 0:
+                return
+            d = self.mk("import", name, Span(item.span.file, pos, pos + len(name)), item, parent, item.span)
+            if d is not None:
+                self.idx.top.append(d)
+                self.register(d, None, top)
+        elif isinstance(item, A.TestDecl):
+            kw = find_word(self.text, "test", item.span.start, item.span.end, last=False)
+            if kw < 0:
+                kw = item.span.start
+            name_span = Span(item.span.file, kw, min(item.span.end, kw + 4))
+            d = self.mk("test", f'test "{item.name}"', name_span, item, parent, item.span)
+            if d is not None and parent is None:
+                self.idx.top.append(d)
+            self.pending.append(("body", item.body, Scope(None, owner), d, owner))
+        elif isinstance(item, A.ComptimeItem):
+            self.pending.append(("body", item.body, Scope(None, owner), None, owner))
+        elif isinstance(item, A.Node):
+            # MacroItem and item kinds added later: named ones become symbols.
+            name = getattr(item, "name", None)
+            name_span = getattr(item, "name_span", None)
+            if isinstance(name, str) and isinstance(name_span, Span):
+                d = self.mk("item", name, name_span, item, parent, getattr(item, "span", None))
+                if d is not None and parent is None:
+                    self.idx.top.append(d)
+                self.register(d, owner, top)
+            self.pending.append(("generic", item, Scope(None, owner)))
+
+    def declare_fn(self, fn: A.FnDecl, parent: Def | None, owner: Def | None, top: bool) -> None:
+        if fn.is_extern:
+            kind = "extern_fn"
+        elif owner is None:
+            kind = "fn"
+        elif len(fn.params) > 0 and fn.params[0].name == "self":
+            kind = "method"
+        else:
+            kind = "assoc_fn"
+        d = self.mk(kind, fn.name, fn.name_span, fn, parent, fn.span)
+        if d is None:
+            return
+        d.owner = owner
+        d.type_expr = fn.ret
+        self.idx.fn_by_span[(fn.span.start, fn.span.end)] = d
+        if parent is None:
+            self.idx.top.append(d)
+        self.register(d, owner, top and owner is None)
+        self.pending.append(("fn", fn, d, owner))
+
+    def declare_const(self, c: A.ConstDecl, parent: Def | None, owner: Def | None, top: bool) -> None:
+        val = unparen(c.value)
+        kind = None
+        if isinstance(val, A.StructType):
+            kind = "struct"
+        elif isinstance(val, A.EnumType):
+            kind = "enum"
+        elif isinstance(val, A.UnionType):
+            kind = "union"
+        if kind is None:
+            d = self.mk("assoc_const" if owner is not None else "const", c.name, c.name_span, c, parent, c.span)
+            if d is None:
+                return
+            d.owner = owner
+            d.type_expr = c.ty
+            d.init_expr = c.value
+            if parent is None:
+                self.idx.top.append(d)
+            self.register(d, owner, top)
+            self.pending.append(("const", c, d, owner))
+            return
+        d = self.mk(kind, c.name, c.name_span, c, parent, c.span)
+        if d is None:
+            return
+        d.owner = owner
+        if parent is None:
+            self.idx.top.append(d)
+        self.register(d, owner, top)
+        for f in getattr(val, "fields", []) or []:
+            if isinstance(f, A.FieldDecl):
+                fd = self.mk("field", f.name, f.name_span, f, d, f.span)
+                if fd is not None:
+                    fd.owner = d
+                    fd.type_expr = f.ty
+                    self.register(fd, d, False)
+        for v in getattr(val, "variants", []) or []:
+            if isinstance(v, A.VariantDecl):
+                vd = self.mk("variant", v.name, v.name_span, v, d, v.span)
+                if vd is not None:
+                    vd.owner = d
+                    vd.type_expr = v.payload
+                    self.register(vd, d, False)
+        for decl in getattr(val, "decls", []) or []:
+            self.declare_item(decl, d, d, False)
+        self.pending.append(("type", val, d))
+
+    def run_job(self, job: tuple) -> None:
+        kind = job[0]
+        if kind == "fn":
+            self.walk_fn(job[1], job[2], job[3], None)
+        elif kind == "const":
+            c, d, owner = job[1], job[2], job[3]
+            scope = Scope(None, owner)
+            self.walk_attrs(c, scope)
+            self.walk_expr(c.ty, scope)
+            self.walk_expr(c.value, scope)
+        elif kind == "type":
+            val, d = job[1], job[2]
+            scope = Scope(None, d)
+            self.walk_attrs(val, scope)
+            for f in getattr(val, "fields", []) or []:
+                self.walk_expr(getattr(f, "ty", None), scope)
+            for v in getattr(val, "variants", []) or []:
+                self.walk_expr(getattr(v, "payload", None), scope)
+            self.walk_expr(getattr(val, "tag_ty", None), scope)
+        elif kind == "body":
+            body, scope, d, owner = job[1], job[2], job[3], job[4]
+            if isinstance(body, A.Node) and self.own(body.span):
+                self.idx.fn_ranges.append(FnRange(body.span.start, body.span.end, d, owner))
+            self.walk_expr(body, scope)
+        elif kind == "generic":
+            self.walk_generic(job[1], job[2])
+
+    def walk_attrs(self, node: object, scope: Scope) -> None:
+        for a in getattr(node, "attrs", []) or []:
+            self.walk_generic(a, scope)
+
+    def walk_fn(self, fn: A.FnDecl, d: Def | None, owner: Def | None, outer: Scope | None) -> None:
+        scope = Scope(outer, owner)
+        self.walk_attrs(fn, scope)
+        body = fn.body
+        vis_from = fn.span.end
+        vis_to = fn.span.end
+        if body is not None:
+            vis_from = body.span.start
+            vis_to = body.span.end
+        for p in fn.params:
+            self.walk_expr(p.ty, scope)
+            pd = self.mk("param", p.name, p.name_span, p, None, p.span)
+            if pd is not None:
+                pd.type_expr = p.ty
+                pd.owner = owner
+                pd.visible_from = vis_from
+                pd.visible_to = vis_to
+                scope.define(p.name, pd)
+        self.walk_expr(fn.ret, scope)
+        if body is not None:
+            if self.own(body.span):
+                self.idx.fn_ranges.append(FnRange(fn.span.start, body.span.end, d, owner))
+            self.walk_expr(body, scope)
+
+    # -- names ------------------------------------------------------------------
+
+    def resolve_name(self, name: str, scope: Scope) -> Def | None:
+        d = scope.lookup(name)
+        if d is not None:
+            return d
+        if name == "Self" and scope.owner is not None:
+            return scope.owner
+        return self.idx.module_scope.get(name)
+
+    # -- expressions ------------------------------------------------------------
+
+    def walk_expr(self, e: object, scope: Scope) -> None:
+        if e is None:
+            return
+        if isinstance(e, A.Name):
+            self.ref(e.span, self.resolve_name(e.ident, scope))
+        elif isinstance(e, A.Field):
+            self.walk_expr(e.base, scope)
+            if self.own(e.span):
+                self.idx.ast_fields[(e.span.start, e.span.end)] = e
+            self.ref(e.name_span, self.member_of(e))
+        elif isinstance(e, A.Call):
+            if self.own(e.span):
+                self.idx.ast_calls[(e.span.start, e.span.end)] = e
+            self.walk_expr(e.callee, scope)
+            for a in e.args:
+                self.walk_expr(a, scope)
+        elif isinstance(e, A.StructLit):
+            self.walk_expr(e.ty, scope)
+            if self.own(e.span):
+                self.idx.ast_struct_lits[(e.span.start, e.span.end)] = e
+            sdef = self.idx.type_def_of_expr(e.ty)
+            for fi in e.fields:
+                self.walk_expr(fi.value, scope)
+                if sdef is not None:
+                    fd = sdef.members.get(fi.name)
+                    if fd is not None and fd.kind == "field":
+                        self.ref(fi.name_span, fd, field_role(fi.value, fi.name_span))
+        elif isinstance(e, A.Block):
+            inner = Scope(scope)
+            end = e.span.end
+            for s in e.stmts:
+                self.walk_stmt(s, inner, end)
+            self.walk_expr(e.tail, inner)
+        elif isinstance(e, A.If):
+            self.walk_expr(e.cond, scope)
+            self.walk_expr(e.then, scope)
+            self.walk_expr(e.else_, scope)
+        elif isinstance(e, A.While):
+            self.walk_expr(e.cond, scope)
+            self.walk_expr(e.body, scope)
+        elif isinstance(e, A.For):
+            self.walk_expr(e.iter, scope)
+            inner = Scope(scope)
+            self.bind_pattern(e.pattern, inner, e.pattern.span.end, e.span.end, "binding")
+            self.walk_expr(e.body, inner)
+        elif isinstance(e, A.Match):
+            self.walk_expr(e.scrutinee, scope)
+            for arm in e.arms:
+                inner = Scope(scope)
+                pat = getattr(arm, "pattern", None)
+                if isinstance(pat, A.Node):
+                    self.bind_pattern(pat, inner, pat.span.end, arm.span.end, "binding")
+                self.walk_expr(getattr(arm, "body", None), inner)
+                for extra in node_children(arm):
+                    if extra is not pat and extra is not getattr(arm, "body", None):
+                        self.walk_generic(extra, inner)  # e.g. a future guard expression
+        elif isinstance(e, A.Closure):
+            for c in e.captures:
+                d = self.resolve_name(c.name, scope)
+                if d is not None and self.own(c.span):
+                    pos = find_word(self.text, c.name, c.span.start, c.span.end)
+                    if pos >= 0:
+                        self.idx.add_occ(pos, pos + len(c.name), d, False, "name", "ast")
+            inner = Scope(scope)
+            for p in e.params:
+                self.walk_expr(p.ty, inner)
+                pd = self.mk("param", p.name, p.name_span, p, None, p.span)
+                if pd is not None:
+                    pd.type_expr = p.ty
+                    pd.visible_from = e.body.span.start
+                    pd.visible_to = e.body.span.end
+                    inner.define(p.name, pd)
+            self.walk_expr(e.ret, inner)
+            self.walk_expr(e.body, inner)
+        elif isinstance(e, (A.StructType, A.EnumType, A.UnionType)):
+            # An anonymous type expression: walk field types and nested fns.
+            inner = Scope(scope)
+            for f in getattr(e, "fields", []) or []:
+                self.walk_expr(getattr(f, "ty", None), inner)
+            for v in getattr(e, "variants", []) or []:
+                self.walk_expr(getattr(v, "payload", None), inner)
+            for decl in getattr(e, "decls", []) or []:
+                if isinstance(decl, A.FnDecl):
+                    self.walk_fn(decl, None, scope.owner, None)
+                else:
+                    self.walk_generic(decl, inner)
+        elif isinstance(e, A.Stmt):
+            self.walk_stmt(e, scope, scope_end_hint(e))
+        elif isinstance(e, A.Pattern):
+            self.bind_pattern(e, scope, e.span.end, e.span.end, "binding")
+        elif isinstance(e, A.FnDecl):
+            self.walk_fn(e, None, scope.owner, None)
+        else:
+            self.walk_generic(e, scope)
+
+    def walk_generic(self, node: object, scope: Scope) -> None:
+        for child in node_children(node):
+            if isinstance(child, A.Node):
+                self.walk_expr(child, scope)
+
+    def walk_stmt(self, s: object, scope: Scope, block_end: int) -> None:
+        if isinstance(s, A.Let):
+            self.walk_expr(s.ty, scope)
+            self.walk_expr(s.value, scope)
+            pat = s.pattern
+            if isinstance(pat, A.BindPat):
+                d = self.bind_one(pat.name, pat.span, pat, scope, s.span.end, block_end, "let", s.span)
+                if d is not None:
+                    d.type_expr = s.ty
+                    d.init_expr = s.value
+            else:
+                self.bind_pattern(pat, scope, s.span.end, block_end, "binding")
+        elif isinstance(s, A.Var):
+            self.walk_expr(s.ty, scope)
+            self.walk_expr(s.value, scope)
+            d = self.bind_one(s.name, s.name_span, s, scope, s.span.end, block_end, "var", s.span)
+            if d is not None:
+                d.mutable = True
+                d.type_expr = s.ty
+                d.init_expr = s.value
+        elif isinstance(s, A.ConstStmt):
+            c = s.decl
+            self.walk_expr(c.ty, scope)
+            self.walk_expr(c.value, scope)
+            d = self.bind_one(c.name, c.name_span, c, scope, s.span.end, block_end, "local_const", c.span)
+            if d is not None:
+                d.type_expr = c.ty
+                d.init_expr = c.value
+        elif isinstance(s, A.Assign):
+            self.walk_expr(s.target, scope)
+            self.walk_expr(s.value, scope)
+            tgt = unparen(s.target)
+            if isinstance(tgt, A.Name) and self.own(tgt.span):
+                o = self.idx.occ.get((tgt.span.start, tgt.span.end, "name"))
+                if o is not None:
+                    o.write = True
+        elif isinstance(s, A.ExprStmt):
+            self.walk_expr(s.expr, scope)
+        elif isinstance(s, A.Defer):
+            self.walk_expr(s.body, scope)
+        else:
+            self.walk_generic(s, scope)
+
+    def bind_one(self, name: str, span: Span, node: object, scope: Scope, vis_from: int, vis_to: int,
+                 kind: str, whole: Span | None) -> Def | None:
+        d = self.mk(kind, name, span, node, None, whole)
+        if d is None:
+            return None
+        d.visible_from = vis_from
+        d.visible_to = vis_to
+        d.owner = scope.owner
+        scope.define(name, d)
+        return d
+
+    def bind_pattern(self, p: object, scope: Scope, vis_from: int, vis_to: int, kind: str,
+                     or_names: dict | None = None) -> None:
+        if p is None:
+            return
+        if isinstance(p, A.BindPat):
+            if or_names is not None and p.name in or_names:
+                self.ref(p.span, or_names[p.name])
+                return
+            if p.name == "_":
+                return
+            self.bind_one(p.name, p.span, p, scope, vis_from, vis_to, kind, p.span)
+        elif isinstance(p, A.WildPat):
+            return
+        elif isinstance(p, A.LitPat):
+            self.walk_expr(p.value, scope)
+        elif isinstance(p, A.EnumPat):
+            self.walk_expr(p.path, scope)
+            self.bind_pattern(p.sub, scope, vis_from, vis_to, kind, or_names)
+        elif isinstance(p, A.StructPat):
+            self.walk_expr(p.path, scope)
+            if self.own(p.span):
+                self.idx.ast_struct_pats[(p.span.start, p.span.end)] = p
+            sdef = self.idx.type_def_of_expr(p.path)
+            for fp in p.fields:
+                if sdef is not None:
+                    fd = sdef.members.get(fp.name)
+                    if fd is not None and fd.kind == "field":
+                        role = "name"
+                        sub = fp.pattern
+                        if isinstance(sub, A.BindPat) and same_span(sub.span, fp.name_span):
+                            role = "field"
+                        self.ref(fp.name_span, fd, role)
+                self.bind_pattern(fp.pattern, scope, vis_from, vis_to, kind, or_names)
+        elif isinstance(p, A.TuplePat):
+            for sub in p.elems:
+                self.bind_pattern(sub, scope, vis_from, vis_to, kind, or_names)
+        elif isinstance(p, A.OrPat):
+            if not p.alts:
+                return
+            before = dict(scope.names)
+            self.bind_pattern(p.alts[0], scope, vis_from, vis_to, kind, or_names)
+            names = dict(or_names or {})
+            for n, d in scope.names.items():
+                if before.get(n) is not d:
+                    names[n] = d
+            for alt in p.alts[1:]:
+                self.bind_pattern(alt, scope, vis_from, vis_to, kind, names)
+        else:
+            for child in node_children(p):
+                if isinstance(child, A.Pattern):
+                    self.bind_pattern(child, scope, vis_from, vis_to, kind, or_names)
+                elif isinstance(child, A.Node):
+                    self.walk_expr(child, scope)
+
+    def member_of(self, e: A.Field) -> Def | None:
+        """AST-level resolution of ``base.name``: an associated item / variant
+        of a type path, or a field / method of a value of known type."""
+        tdef = self.idx.type_def_of_expr(e.base)
+        if tdef is not None:
+            m = tdef.members.get(e.name)
+            if m is not None:
+                return m
+        base = unparen(e.base)
+        if isinstance(base, (A.Name, A.Field)):
+            bd = self.idx.def_at_span(base.span if isinstance(base, A.Name) else base.name_span)
+            if bd is not None and bd.kind in TYPE_KINDS:
+                return None  # unknown associated item of a known type
+        vdef = self.idx.expr_type_def(e.base)
+        if vdef is not None:
+            m = vdef.members.get(e.name)
+            if m is not None and m.kind in ("field", "method", "assoc_fn", "assoc_const"):
+                return m
+        return None
+
+
+def same_span(a: object, b: object) -> bool:
+    return (isinstance(a, Span) and isinstance(b, Span) and a.start == b.start and a.end == b.end)
+
+
+def field_role(value: object, name_span: Span) -> str:
+    """``"field"`` for a shorthand field init ``P { x }`` (the value is the
+    name itself), else ``"name"``."""
+    if isinstance(value, A.Name) and same_span(value.span, name_span):
+        return "field"
+    return "name"
+
+
+def scope_end_hint(s: object) -> int:
+    span = getattr(s, "span", None)
+    if isinstance(span, Span):
+        return span.end
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Pass 2: HIR
+
+
+_SYMBOL_CLASSES = tuple(c for c in (getattr(H, "HLocal", None), getattr(H, "HFunction", None),
+                                    getattr(H, "HExtern", None), getattr(H, "HProgram", None))
+                        if isinstance(c, type))
+_FUNC_CLASSES = tuple(c for c in (getattr(H, "HFunction", None), getattr(H, "HExtern", None))
+                      if isinstance(c, type))
+
+
+# Control-flow expressions whose type is noise when hovering a keyword or
+# whitespace somewhere inside them.
+BLOCK_LIKE = ("HBlock", "HIf", "HWhile", "HLoop", "HMatch", "HFor", "HMatchArm", "HDefer")
+
+
+def is_hir_node(v: object) -> bool:
+    if not dataclasses.is_dataclass(v) or isinstance(v, type):
+        return False
+    if isinstance(v, _SYMBOL_CLASSES) or isinstance(v, T.Type):
+        return False
+    mod = type(v).__module__
+    return mod == H.__name__ or mod.startswith(H.__name__ + "_") or mod.startswith(H.__name__ + ".")
+
+
+def hir_children(node: object) -> list:
+    out = []
+    for c in node_children(node):
+        if is_hir_node(c):
+            out.append(c)
+    return out
+
+
+def is_error_type(ty: object) -> bool:
+    return ty is None or type(ty).__name__ == "ErrorType"
+
+
+class HirLinker:
+    def __init__(self, idx: Index, src: object, hprog: object, scope: object):
+        self.idx = idx
+        self.src = src
+        self.hprog = hprog
+        self.scope = scope
+        self.order = 0
+        self.linked_syms: set[int] = set()
+
+    def own(self, span: object) -> bool:
+        if not isinstance(span, Span):
+            return False
+        f = span.file
+        return f is self.src or getattr(f, "path", None) == getattr(self.src, "path", None)
+
+    def run(self) -> None:
+        self.idx.has_hir = True
+        if self.scope is not None:
+            for sym in list(getattr(self.scope, "order", []) or []):
+                self.link_symbol(sym)
+        types = []
+        for attr in ("structs", "enums", "unions", "types"):
+            v = getattr(self.hprog, attr, None)
+            if isinstance(v, list):
+                types.extend(v)
+        for st in types:
+            self.link_type(st)
+        funcs = list(getattr(self.hprog, "functions", []) or [])
+        for f in funcs + list(getattr(self.hprog, "externs", []) or []):
+            span = getattr(f, "span", None)
+            if self.own(span):
+                d = self.idx.fn_by_span.get((span.start, span.end))
+                if d is not None and d.hfunc is None:
+                    d.hfunc = f
+                    d.hir_type = getattr(f, "ret", None)
+        for f in funcs:
+            if not self.own(getattr(f, "span", None)):
+                continue
+            for loc in list(getattr(f, "params", []) or []) + list(getattr(f, "locals", []) or []):
+                self.link_local(loc)
+            body = getattr(f, "body", None)
+            if body is not None:
+                self.walk(body)
+
+    def link_symbol(self, sym: object) -> None:
+        if sym is None or id(sym) in self.linked_syms:
+            return
+        self.linked_syms.add(id(sym))
+        decl = getattr(sym, "decl", None)
+        d = self.idx.def_by_node.get(id(decl)) if decl is not None else None
+        if d is None:
+            return
+        hfn = getattr(sym, "hfn", None)
+        if hfn is None:
+            hfn = getattr(sym, "hext", None)
+        if hfn is not None:
+            d.hfunc = hfn
+            d.hir_type = getattr(hfn, "ret", None)
+        if hasattr(sym, "value") and getattr(sym, "state", None) is not None:
+            d.const_value = getattr(sym, "value", None)
+        for attr in ("struct", "enum", "type_value"):
+            ct = getattr(sym, attr, None)
+            if isinstance(ct, T.Type) and getattr(ct, "uid", None) is not None:
+                self.bind_type(d, ct)
+        cv = d.const_value
+        tv = getattr(cv, "type_value", None)
+        if d.kind in TYPE_KINDS and isinstance(tv, T.Type) and getattr(tv, "uid", None) is not None:
+            self.bind_type(d, tv)
+        if cv is not None and getattr(cv, "kind", None) in ("int", "float", "bool"):
+            d.hir_type = getattr(cv, "ty", None)
+
+    def bind_type(self, d: Def, ct: object) -> None:
+        if d.ctype is ct:
+            return
+        d.ctype = ct
+        self.idx.struct_by_uid[ct.uid] = d
+        self.link_type(ct)
+
+    def link_type(self, st: object) -> None:
+        uid = getattr(st, "uid", None)
+        if not isinstance(uid, int):
+            return
+        d = self.idx.struct_by_uid.get(uid)
+        if d is None:
+            span = getattr(st, "span", None)
+            if self.own(span):
+                d = self.idx.type_by_name_span.get((span.start, span.end))
+                if d is not None:
+                    d.ctype = st
+                    self.idx.struct_by_uid[uid] = d
+        if d is None:
+            return
+        for f in list(getattr(st, "fields", []) or []):
+            fd = d.members.get(getattr(f, "name", ""))
+            if fd is not None and fd.kind == "field":
+                fd.hir_type = getattr(f, "ty", None)
+        for v in list(getattr(st, "variants", []) or []):
+            vd = d.members.get(getattr(v, "name", ""))
+            if vd is not None and vd.kind == "variant":
+                vd.hir_type = getattr(v, "payload", None)
+        assoc = getattr(st, "assoc", None)
+        if isinstance(assoc, dict):
+            for asym in list(assoc.values()):
+                self.link_symbol(asym)
+
+    def link_local(self, loc: object) -> Def | None:
+        span = getattr(loc, "span", None)
+        if not self.own(span):
+            return None
+        d = self.idx.local_by_span.get((span.start, span.end))
+        if d is None:
+            return None
+        d.hlocal = loc
+        d.hir_type = getattr(loc, "ty", None)
+        if getattr(loc, "mutable", False):
+            d.mutable = True
+        return d
+
+    def func_def(self, f: object) -> Def | None:
+        span = getattr(f, "span", None)
+        if not self.own(span):
+            return None
+        return self.idx.fn_by_span.get((span.start, span.end))
+
+    def walk(self, root: object) -> None:
+        stack = [root]
+        seen: set[int] = set()
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            try:
+                self.visit(node)
+            except Exception as exc:
+                self.idx.errors.append(f"hir {type(node).__name__}: {exc!r}")
+            kids = hir_children(node)
+            i = len(kids) - 1
+            while i >= 0:
+                stack.append(kids[i])
+                i -= 1
+
+    def visit(self, node: object) -> None:
+        span = getattr(node, "span", None)
+        if not self.own(span):
+            return
+        self.order += 1
+        ty = getattr(node, "ty", None)
+        if isinstance(ty, T.Type) and type(node).__name__ not in BLOCK_LIKE:
+            self.idx.expr_types.append((span.start, span.end, self.order, ty))
+        text = self.idx.text[span.start:span.end]
+        for fname in field_names(node):
+            v = getattr(node, fname, None)
+            if isinstance(v, getattr(H, "HLocal", ())):
+                d = self.link_local(v)
+                if d is not None and not same_span(span, getattr(v, "span", None)) and text == v.name:
+                    self.idx.add_occ(span.start, span.end, d, False, "name", "hir")
+            elif _FUNC_CLASSES and isinstance(v, _FUNC_CLASSES):
+                fd = self.func_def(v)
+                if fd is None:
+                    continue
+                if text == fd.name:
+                    self.idx.add_occ(span.start, span.end, fd, False, "name", "hir")
+                else:
+                    call = self.idx.ast_calls.get((span.start, span.end))
+                    if call is not None:
+                        callee = unparen(call.callee)
+                        if isinstance(callee, A.Name) and callee.ident == fd.name:
+                            self.idx.add_occ(callee.span.start, callee.span.end, fd, False, "name", "hir")
+                        elif isinstance(callee, A.Field) and callee.name == fd.name:
+                            self.idx.add_occ(callee.name_span.start, callee.name_span.end, fd, False,
+                                             "name", "hir")
+        cls = type(node).__name__
+        if cls == "HField":
+            self.visit_field(node, span)
+        elif cls == "HStructLit":
+            self.visit_struct_lit(node, span)
+        elif cls == "HPatStruct":
+            self.visit_struct_pat(node, span)
+
+    def struct_field_def(self, st: object, name: str) -> Def | None:
+        sd = self.idx.def_of_type(st)
+        if sd is None:
+            return None
+        fd = sd.members.get(name)
+        if fd is not None and fd.kind == "field":
+            return fd
+        return None
+
+    def visit_field(self, node: object, span: Span) -> None:
+        af = self.idx.ast_fields.get((span.start, span.end))
+        if af is None:
+            return
+        base = getattr(node, "base", None)
+        fd = self.struct_field_def(getattr(base, "ty", None), getattr(node, "name", af.name))
+        if fd is not None:
+            self.idx.add_occ(af.name_span.start, af.name_span.end, fd, False, "name", "hir")
+
+    def visit_struct_lit(self, node: object, span: Span) -> None:
+        lit = self.idx.ast_struct_lits.get((span.start, span.end))
+        if lit is None:
+            return
+        st = getattr(node, "struct", None) or getattr(node, "ty", None)
+        for fi in lit.fields:
+            fd = self.struct_field_def(st, fi.name)
+            if fd is not None:
+                self.idx.add_occ(fi.name_span.start, fi.name_span.end, fd, False,
+                                 field_role(fi.value, fi.name_span), "hir")
+
+    def visit_struct_pat(self, node: object, span: Span) -> None:
+        pat = self.idx.ast_struct_pats.get((span.start, span.end))
+        if pat is None:
+            return
+        st = getattr(node, "struct", None) or getattr(node, "ty", None)
+        for fp in pat.fields:
+            fd = self.struct_field_def(st, fp.name)
+            if fd is None:
+                continue
+            role = "name"
+            if isinstance(fp.pattern, A.BindPat) and same_span(fp.pattern.span, fp.name_span):
+                role = "field"
+            self.idx.add_occ(fp.name_span.start, fp.name_span.end, fd, False, role, "hir")
+
+
+def build_index(analysis: object) -> Index:
+    from .analysis import deep_recursion
+
+    with deep_recursion():
+        return _build_index(analysis)
+
+
+def _build_index(analysis: object) -> Index:
+    idx = Index(analysis.text)
+    module = getattr(analysis, "module", None)
+    src = getattr(analysis, "source", None)
+    if module is not None:
+        try:
+            AstIndexer(idx, src).run(module)
+        except Exception as exc:
+            idx.errors.append(f"ast index: {exc!r}")
+    hprog = getattr(analysis, "hprog", None)
+    if hprog is not None:
+        try:
+            HirLinker(idx, src, hprog, getattr(analysis, "scope", None)).run()
+        except Exception as exc:
+            idx.errors.append(f"hir link: {exc!r}")
+    idx.finish()
+    return idx

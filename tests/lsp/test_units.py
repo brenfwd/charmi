@@ -1,0 +1,223 @@
+"""In-process unit tests for the language server's building blocks: UTF-16
+positions, framing, the analysis pipeline (same diagnostics as ``charmi0
+check``) and the symbol index (generic over unknown node classes)."""
+
+from __future__ import annotations
+
+import dataclasses
+import glob
+import io
+import os
+import unittest
+
+from charmi0 import ast as A
+from charmi0 import diagnostics as D
+from charmi0 import driver
+from charmi0.lsp import analysis, index
+from charmi0.lsp import jsonrpc as J
+from charmi0.lsp.documents import LineIndex, TextDocument, uri_to_path, path_to_uri
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+class LineIndexTest(unittest.TestCase):
+    def test_ascii(self):
+        li = LineIndex("ab\ncd\n")
+        self.assertEqual(li.position_at(0), {"line": 0, "character": 0})
+        self.assertEqual(li.position_at(4), {"line": 1, "character": 1})
+        self.assertEqual(li.offset_at(1, 1), 4)
+        self.assertEqual(li.position_at(6), {"line": 2, "character": 0})
+
+    def test_utf16_surrogates(self):
+        text = "a😀b\nü😀😀x"
+        li = LineIndex(text)
+        # 'b' is code point 2 but UTF-16 unit 3.
+        self.assertEqual(li.position_at(2), {"line": 0, "character": 3})
+        self.assertEqual(li.offset_at(0, 3), 2)
+        # A position inside the surrogate pair snaps to the code point start.
+        self.assertEqual(li.offset_at(0, 2), 1)
+        x = text.index("x")
+        self.assertEqual(li.position_at(x), {"line": 1, "character": 5})
+        self.assertEqual(li.offset_at(1, 5), x)
+        for off in range(len(text) + 1):
+            p = li.position_at(off)
+            self.assertEqual(li.offset_at(p["line"], p["character"]), off)
+
+    def test_line_terminators_and_clamping(self):
+        text = "ab\r\ncd\ref\n"
+        li = LineIndex(text)
+        self.assertEqual(li.line_count, 4)
+        self.assertEqual(li.offset_at(1, 0), 4)
+        self.assertEqual(li.offset_at(2, 1), 8)
+        self.assertEqual(li.offset_at(0, 99), 2)  # past the line end: end of line
+        self.assertEqual(li.offset_at(99, 0), len(text))  # past the end: end of document
+        self.assertEqual(li.position_at(3), {"line": 0, "character": 2})  # inside \r\n
+
+    def test_incremental_changes(self):
+        doc = TextDocument("file:///tmp/x.charmi", "let a = '😀' +% b\n", 1)
+        doc.apply_change({"range": {"start": {"line": 0, "character": 16},
+                                    "end": {"line": 0, "character": 17}}, "text": "c"})
+        self.assertEqual(doc.text, "let a = '😀' +% c\n")
+        doc.apply_change({"text": "new"})
+        self.assertEqual(doc.text, "new")
+
+    def test_uris(self):
+        self.assertEqual(uri_to_path("file:///home/me/a%20b.charmi"), "/home/me/a b.charmi")
+        self.assertEqual(uri_to_path("untitled:Untitled-1"), "untitled:Untitled-1")
+        self.assertEqual(path_to_uri("/home/me/a b.charmi"), "file:///home/me/a%20b.charmi")
+
+
+class Trickle(io.RawIOBase):
+    """A stream that returns at most ``n`` bytes per read."""
+
+    def __init__(self, data: bytes, n: int):
+        self.data = data
+        self.pos = 0
+        self.n = n
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        chunk = self.data[self.pos:self.pos + min(self.n, len(b))]
+        b[:len(chunk)] = chunk
+        self.pos += len(chunk)
+        return len(chunk)
+
+
+class FramingTest(unittest.TestCase):
+    def reader(self, data: bytes, n: int = 3):
+        return J.MessageReader(io.BufferedReader(Trickle(data, n), buffer_size=4))
+
+    def test_chunked_messages(self):
+        data = J.encode_message({"a": "😀"}) + J.encode_message([1, 2])
+        r = self.reader(data, 1)
+        self.assertEqual(r.read(), {"a": "😀"})
+        self.assertEqual(r.read(), [1, 2])
+        self.assertIsNone(r.read())
+
+    def test_bad_frames_are_skipped(self):
+        data = (b"Content-Type: x\r\n\r\n" + b"Content-Length: 3\r\n\r\n{x}" +
+                J.encode_message({"ok": True}))
+        r = self.reader(data)
+        with self.assertRaises(J.FramingError):
+            r.read()
+        with self.assertRaises(J.ParseError):
+            r.read()
+        self.assertEqual(r.read(), {"ok": True})
+
+    def test_truncated_body_is_eof(self):
+        r = self.reader(b"Content-Length: 10\r\n\r\n{}")
+        self.assertIsNone(r.read())
+
+
+def corpus() -> list[str]:
+    files = sorted(glob.glob(os.path.join(ROOT, "tests", "run", "**", "*.charmi"), recursive=True))
+    files += sorted(glob.glob(os.path.join(ROOT, "tests", "reject", "**", "*.charmi"), recursive=True))
+    return files
+
+
+def summary(items) -> list[tuple]:
+    return sorted((d.code, d.span.start if d.span else -1, d.span.end if d.span else -1) for d in items)
+
+
+class PipelineTest(unittest.TestCase):
+    def test_same_diagnostics_as_charmi0_check(self):
+        """For every corpus file, the published diagnostics are exactly those
+        of `charmi0 check` (same codes and spans)."""
+        files = corpus()
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(path=os.path.relpath(path, ROOT)):
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                diags = D.Diagnostics()
+                driver.compile_file(path, driver.Options(check_only=True), diags)
+                a = analysis.analyze(path, text)
+                want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
+                got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]
+                self.assertEqual(sorted(got), sorted(want))
+                self.assertEqual(summary(a.diagnostics), summary(diags.items))
+
+    def test_index_builds_cleanly_on_corpus(self):
+        for path in corpus():
+            with self.subTest(path=os.path.relpath(path, ROOT)):
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+                a = analysis.analyze(path, text)
+                idx = index.build_index(a)
+                self.assertEqual(idx.errors, [])
+                if a.module is not None and a.module.items:
+                    self.assertTrue(idx.top)
+                # Every occurrence covers exactly its def's name (or `Self`).
+                for o in idx.occ_list:
+                    t = text[o.start:o.end]
+                    self.assertIn(t, (o.defn.name, "Self", "extern", "test"), (o, t))
+
+    def test_too_many_errors_truncates_like_driver(self):
+        text = "pub fn main() i32 {\n" + "".join(f"    nope{i} +% 1\n" for i in range(80)) + "    0\n}\n"
+        a = analysis.analyze("many.charmi", text)
+        self.assertEqual(len(a.diagnostics), D.MAX_ERRORS)
+        self.assertTrue(all(d.code == "N001" for d in a.diagnostics))
+
+    def test_stray_stage_exception_is_i001(self):
+        os.environ[analysis.FAULT_ENV] = "lower"
+        try:
+            a = analysis.analyze("x.charmi", "pub fn main() i32 { 0 }\n")
+        finally:
+            del os.environ[analysis.FAULT_ENV]
+        self.assertEqual([d.code for d in a.diagnostics], ["I001"])
+        self.assertIsNotNone(a.hprog)
+        self.assertEqual(a.failures[0].stage, "lower")
+
+
+@dataclasses.dataclass(eq=False)
+class FutureExpr(A.Expr):
+    """An AST node class the index has never heard of."""
+
+    inner: A.Expr
+    extra: list
+
+
+@dataclasses.dataclass(eq=False)
+class FuturePat(A.Pattern):
+    sub: A.Pattern
+
+
+class GenericWalkTest(unittest.TestCase):
+    def test_unknown_ast_nodes_are_walked(self):
+        text = "pub fn main() i32 {\n    let a = 1\n    a\n}\n"
+        a = analysis.analyze("w.charmi", text)
+        # Wrap the tail `a` in an unknown node and add an unknown statement.
+        body = a.module.items[0].body
+        tail = body.tail
+        body.tail = FutureExpr(tail.span, tail, [tail, (1, tail)])
+        a.hprog = None  # AST-only index
+        idx = index.build_index(a)
+        self.assertEqual(idx.errors, [])
+        o = idx.occurrence_at(text.index("a\n}"))
+        self.assertIsNotNone(o)
+        self.assertEqual(o.defn.kind, "let")
+
+    def test_unknown_hir_nodes_are_walked(self):
+        from charmi0 import hir as H
+
+        @dataclasses.dataclass(eq=False)
+        class HFuture(H.HExpr):
+            operands: list
+
+        HFuture.__module__ = H.__name__
+        text = "pub fn main() i32 {\n    let a = 1\n    a\n}\n"
+        a = analysis.analyze("h.charmi", text)
+        fn = a.hprog.functions[0]
+        tail = fn.body.tail
+        fn.body.tail = HFuture(tail.ty, tail.span, [tail])
+        idx = index.build_index(a)
+        self.assertEqual(idx.errors, [])
+        o = idx.occurrence_at(text.index("a\n}"))
+        self.assertEqual(o.source, "hir")
+        self.assertEqual(str(idx.type_at(text.index("a\n}"))[2]), "i32")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,4 +3,19 @@
 # Extra arguments go to tests/run_tests.py (e.g. ./ci.sh -k reject/ -v).
 set -e
 cd "$(dirname "$0")"
-exec uv run python tests/run_tests.py --unit "$@"
+uv run python tests/run_tests.py --unit "$@"
+
+# Tooling (docs/lsp.md): the language server tests, then the VS Code extension
+# tests (grammar scope assertions and snapshots, grammar/lexer cross-check,
+# type check, bundle, client tests) when Bun is installed.
+# CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
+if [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
+    echo "ci.sh: CHARMI_CI_SKIP_TOOLING is set; skipping the tooling tests" >&2
+    exit 0
+fi
+uv run python -m unittest discover -s tests/lsp -t .
+if command -v bun >/dev/null 2>&1; then
+    (cd editors/vscode && bun install --frozen-lockfile && bun run test)
+else
+    echo "ci.sh: bun not found; skipping the VS Code extension tests" >&2
+fi
