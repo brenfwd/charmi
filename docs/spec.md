@@ -1,6 +1,8 @@
 # Charmi Language Specification
 
-Oct 27, 2026 · @Brenden Forward
+Brenden Forward · started Oct 27, 2026
+
+> This file is the source of truth for the Charmi language. Edit it directly; implementation choices that fill gaps live in `docs/decisions.md`.
 
 ## 1. Overview
 
@@ -16,7 +18,7 @@ Charmi is a compiled systems language with **linear types**, **types as comptime
 
 ### Non-goals (v1)
 
-- Garbage collection, exceptions, inheritance, implicit conversions, operator overloading beyond a fixed trait-free set, macros beyond comptime.
+- Garbage collection, exceptions, inheritance (3.5 interfaces are structural method sets with no subtyping), implicit conversions, operator overloading beyond a fixed trait-free set, macros beyond comptime.
 - Full theorem proving. Safety proofs use range types and simple flow facts, not an SMT solver.
 
 ### Instructions for the implementing agent
@@ -93,6 +95,7 @@ pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats
 | 9 | `==` `!=` `<` `<=` `>` `>=` | none (no chaining) |
 | 10 | `and` | left |
 | 11 | `or` | left |
+| 12 | `??` (option default, 5.1) | right |
 
 The struct-literal ambiguity (`if x { ... }`) is resolved like Rust: struct literals are not allowed directly in `if`/`while`/`match`/`for` heads unless parenthesized.
 
@@ -145,6 +148,69 @@ For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u
 ### 3.4 Type equality and coercion
 
 Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`; `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges. All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
+
+### 3.5 Interfaces
+
+An interface is a named set of method signatures, associated constants and default methods. Satisfaction is structural: a type satisfies an interface by having the members, with no `impl` declaration and no subtyping between concrete types. Interfaces serve two purposes: constraints on comptime type parameters (static dispatch, monomorphized) and `dyn` views (dynamic dispatch through a function table).
+
+```
+const Reader = interface {
+    fn read(self: &mut Self, buf: []u8) IoError!usize
+}
+
+const Writer = interface {
+    const BUFFERED: bool = false                    // associated constant with a default
+    fn write(self: &mut Self, buf: []u8) IoError!usize
+    fn flush(self: &mut Self) IoError!void
+
+    fn write_all(self: &mut Self, buf: []u8) IoError!void {   // default method
+        var rest = buf
+        while rest.len > 0 {
+            let n = self.write(rest)?
+            rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
+        }
+        Ok({})
+    }
+}
+
+const Stream = interface { Reader, Writer }         // embedding: the union of both
+
+fn greet(comptime W: Writer, w: &mut W) IoError!void {   // static: W is any type satisfying Writer
+    w.write_all("hi\n")?
+    w.flush()
+}
+
+fn log_all(w: dyn Writer, lines: [][]u8) IoError!void {  // dynamic: an erased view
+    for l in lines { w.write_all(l)? }
+    w.flush()
+}
+
+var f = File.open(...)?
+greet(File, &mut f)?
+log_all(dyn Writer(&mut f), &lines)?                // borrows f while the view lives
+```
+
+**Members.**
+
+- **Method signatures** name a receiver (`self: Self`, `&Self` or `&mut Self`), parameters and a return type, with `Self` standing for the satisfying type. Interface methods may not take `comptime` parameters.
+- **Associated constants** `const NAME: T` require the type to declare a constant of that type; `= value` gives a default.
+- **Default methods** have bodies that may use only the interface's own members. They are checked once, at the interface's definition, like a constrained generic body (6.2).
+- **Embedding** a listed interface adds all of its members. A name declared twice with different signatures is an error at the interface (`C005`).
+
+**Satisfaction.** `T` satisfies `I` when, for every member of `I` (embedded ones included), `T` declares an associated function or constant with that name whose signature is equal after replacing `Self` by `T`, receiver kind included; members with defaults may be absent. A type's own method always wins over a default. Missing or mismatched members are `C005`, reported where satisfaction is required (the constraint's call site or the `dyn` conversion) with one note per member. Reflection adds `T.satisfies(I): bool` for `comptime if`.
+
+**Constraints.** `comptime T: I` accepts any type satisfying `I`. Inside the body, `T` has exactly the members of `I` (plus type reflection, 3.2), so the body is type-checked at the definition (6.2). To require several interfaces, declare one that embeds them. Default methods are called like methods on a constrained `T`, through `dyn`, or explicitly as `I.method(x)`; a plain call on a concrete type only sees that type's own methods.
+
+**`dyn I`.** `dyn I(&x)` and `dyn I(&mut x)` convert a reference to a type satisfying `I` into a `dyn I`: a free view type holding the erased reference and a pointer to a static function table. Associated constants are stored in the table and can be read through the view.
+
+- **What it can call.** A view made from `&x` can call only `&Self` methods; one made from `&mut x` can call `&Self` and `&mut Self` methods. Consuming (`self: Self`) methods cannot be called through `dyn` (`C007`).
+- **Borrowing.** It is a view (4.4): it borrows `x` for as long as it lives, and it may be returned only under the view rule.
+- **Upcasts.** `dyn Reader(s)` with `s: dyn Stream` produces a view of an embedded interface.
+- **No implicit conversions.** A `dyn` is never created implicitly.
+
+**`linear dyn I`.** `linear dyn I(b)` takes ownership of a `Box(T)` (Phase 5) and erases it. The result is linear: it must be consumed exactly once by calling one of `I`'s `self: Self` methods through it, so an interface used this way must declare at least one (`C007` otherwise). The table's entry for that method unboxes the value, and the compiler never drops it implicitly.
+
+**Errors.** `C005`: a type does not satisfy an interface, or an interface declares conflicting members. `C006`: a constrained generic body uses a member its interface does not declare. `C007`: a method that cannot be called through a `dyn`/`linear dyn` (a consuming method on a plain `dyn`, a `&mut` method through a view made from `&x`), or a `linear dyn` of an interface with no consuming method.
 
 ## 4. Linearity and borrowing
 
@@ -218,6 +284,7 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 - Error types are ordinary enums. `E!T` is `Result(T, E)`.
 - `!T` in a return type asks the compiler to infer `E` as the union of all error enums the body can propagate (Zig-style error sets). Inferred error sets are flattened tagged enums generated by the compiler, named `fnname.Error`.
 - `expr?` propagates `Err` to the caller, converting via an inferred-set widening. `try expr` is an alias.
+- `opt ?? alt` unwraps an `Option`. With `opt: ?T` it is the payload when `opt` is `Some`; only otherwise is `alt` evaluated, and `alt` must be a `T`, a `?T` (the result is then a `?T`, so `a ?? b ?? c` chains), or diverge (`?? return Err(e)`, `?? break`, `?? continue`). Because `alt` is evaluated lazily it never creates a linear value that would have to be dropped, which is why there is no eager `unwrap_or(v)`; `opt` is moved if `T` is linear. `??` applies to `?T` only: on `E!T` it is a type error, since it would discard the error (errors may carry linear payloads, 4.7). `??` is a single token, so applying `?` twice is written `(x?)?`.
 - Errors are values, so they may carry linear payloads (section 4.7).
 
 ### 5.2 Integer arithmetic
@@ -282,6 +349,8 @@ Types are values of type `type`, and generics are functions with `comptime` para
 Generic function bodies are fully checked **after instantiation**, on concrete types. For `pub` generic functions, the compiler additionally performs a **linear pre-check**: the body is checked once with each `comptime T: type` parameter treated as an opaque linear type, unless the function begins with `comptime assert_free(T)`. Failure produces `C003` at the definition, so library authors find linearity bugs before users do.
 
 During the pre-check, a `comptime if T.linear { @compile_error(...) }` branch is not an error: it marks that function as unavailable for linear `T`, and the pre-check skips the rest of its body for the linear case.
+
+A parameter constrained by an interface (`comptime W: Writer`, 3.5) is checked in full at the definition: the body may use exactly the interface's members, so method calls on `W` are type-checked once, before any instantiation (`C006` for anything else). An unconstrained `comptime T: type` keeps duck typing: during the pre-check, member access and method calls on `T` are only checked for linearity and are fully type-checked at each instantiation.
 
 ### 6.3 Example
 
@@ -466,6 +535,8 @@ Module paths mirror the directory tree under a source root, and every import is 
 
 **Source roots.** A package is a directory with `charmi.toml`; its source root is `src/` (configurable with `[source] roots = ["src"]`). Without a `charmi.toml` above the input file, the input file's directory is the source root. The standard library is the source root of package `std`; dependencies (Phase 7) add their roots under their package name.
 
+**Search path (classpath).** Besides its own roots, a package may list extra source roots in `charmi.toml` with `[source] path = ["../vendor/http/src", "../shared/src"]` (relative to `charmi.toml`), and the command line may add more with the repeatable `-I DIR` (alias `--path DIR`). Imports search, in order: the package's own roots, the `charmi.toml` path entries, the `-I` entries, dependencies (Phase 7), then `std`. The first root containing the module wins; if a later root also has a module with that path, the compiler reports warning `N013` naming both files and the shadowed one is not compiled. There is no environment-variable search path, so a build depends only on its files and flags (8.6).
+
 **Module paths.** A module's path is its file path under the source root with `/` replaced by `.` and `.charmi` dropped: `src/net/http/client.charmi` is module `net.http.client`, in package `net.http`. A directory is a package, never a module. A file may begin with `package net.http`; if present it must name the file's directory (error `N010`). Files directly under the root have no package line.
 
 ```
@@ -481,7 +552,7 @@ hello/
     http_test.charmi
 ```
 
-**Imports.** Every path is resolved against the source roots in order: this package, its dependencies, then `std`.
+**Imports.** Every path is resolved against the search path above, in order, ending with `std`.
 
 | Form | Brings into scope |
 | --- | --- |
@@ -750,39 +821,39 @@ Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program
 
 ### Setup
 
-- [ ] Create the repository layout from 8.4; `pyproject.toml` with `llvmlite` pinned; `charmi0` runnable as `python -m charmi0`.
-- [ ] `tests/run_tests.py`: discovers `run/` and `reject/` tests, parses `// expect-output:` and `// expect-error: CODE at line N` comments, reports pass/fail.
-- [ ] `docs/decisions.md` created.
+- [x] Create the repository layout from 8.4; `pyproject.toml` with `llvmlite` pinned; `charmi0` runnable as `python -m charmi0`.
+- [x] `tests/run_tests.py`: discovers `run/` and `reject/` tests, parses `// expect-output:` and `// expect-error: CODE at line N` comments, reports pass/fail.
+- [x] `docs/decisions.md` created.
 
 ### Front end
 
-- [ ] Lexer: all tokens in section 2 needed for scope, spans (file, line, col), comments, integer literals in all bases.
-- [ ] Parser: items (`fn`, `const` with struct types, `extern` blocks), statements, Pratt expression parser with the precedence table, struct literals with the `if`-head restriction.
-- [ ] Diagnostics module: coded errors, rustc-style rendering with source excerpt.
-- [ ] Name resolution within a single file.
-- [ ] Type checker for the scope: no implicit conversions except `comptime_int` literal to integer types; struct field access; method calls with `self: Self` / `&Self` / `&mut Self`; `&` and `&mut` creation and auto-borrow.
+- [x] Lexer: all tokens in section 2 needed for scope, spans (file, line, col), comments, integer literals in all bases.
+- [x] Parser: items (`fn`, `const` with struct types, `extern` blocks), statements, Pratt expression parser with the precedence table, struct literals with the `if`-head restriction.
+- [x] Diagnostics module: coded errors, rustc-style rendering with source excerpt.
+- [x] Name resolution within a single file.
+- [x] Type checker for the scope: no implicit conversions except `comptime_int` literal to integer types; struct field access; method calls with `self: Self` / `&Self` / `&mut Self`; `&` and `&mut` creation and auto-borrow.
 
 ### CIR and checks
 
-- [ ] Lower typed AST to CIR (8.2) with explicit `move`/`copy`/`borrow` operands.
-- [ ] CIR printer (`charmi0 check --dump-cir`) for debugging and tests.
-- [ ] Kind computation: struct is linear if declared or has a linear field.
-- [ ] Linearity checker (4.3) emitting `L001`–`L008` (closures and `defer` come later).
-- [ ] Minimal borrow checker: `B001`, `B002` for locals within one function.
-- [ ] Destructuring restriction `L007` (single-file: only within the struct's own methods).
+- [x] Lower typed AST to CIR (8.2) with explicit `move`/`copy`/`borrow` operands.
+- [x] CIR printer (`charmi0 check --dump-cir`) for debugging and tests.
+- [x] Kind computation: struct is linear if declared or has a linear field.
+- [x] Linearity checker (4.3) emitting `L001`–`L008` (closures and `defer` come later).
+- [x] Minimal borrow checker: `B001`, `B002` for locals within one function.
+- [x] Destructuring restriction `L007` (single-file: only within the struct's own methods).
 
 ### Back end
 
-- [ ] Codegen from CIR to LLVM IR via `llvmlite`: functions, locals as `alloca` + `mem2reg`, structs, branches, loops, calls, extern calls.
-- [ ] All functions `nounwind`; no `mustprogress`; plain (non-`nsw`) arithmetic.
-- [ ] Object emission and link with system `cc` into an executable; `charmi0 run` builds and executes.
-- [ ] `--emit-llvm` flag writing the `.ll` file.
+- [x] Codegen from CIR to LLVM IR via `llvmlite`: functions, locals as `alloca` + `mem2reg`, structs, branches, loops, calls, extern calls.
+- [x] All functions `nounwind`; no `mustprogress`; plain (non-`nsw`) arithmetic.
+- [x] Object emission and link with system `cc` into an executable; `charmi0 run` builds and executes.
+- [x] `--emit-llvm` flag writing the `.ll` file.
 
 ### Tests (minimum)
 
-- [ ] `run/hello.charmi` (via `puts`), `run/fib_iter.charmi`, `run/structs.charmi`, `run/methods.charmi`, `run/linear_ok.charmi` (9.2 accepted part), `run/wrapping.charmi`.
-- [ ] `reject/` cases for each of `L001` (early return, missing else branch, end of scope), `L002`, `L003`, `L004`, `L005`, `L006`, `L007`, `L008`, `B001`, `B002`, plus parse errors and type mismatches.
-- [ ] CI script runs the full suite; all green.
+- [x] `run/hello.charmi` (via `puts`), `run/fib_iter.charmi`, `run/structs.charmi`, `run/methods.charmi`, `run/linear_ok.charmi` (9.2 accepted part), `run/wrapping.charmi`.
+- [x] `reject/` cases for each of `L001` (early return, missing else branch, end of scope), `L002`, `L003`, `L004`, `L005`, `L006`, `L007`, `L008`, `B001`, `B002`, plus parse errors and type mismatches.
+- [x] CI script runs the full suite; all green.
 
 ## 11. Roadmap after Checkpoint 1
 
@@ -790,14 +861,14 @@ Phases run in order; each ends with its tests green. Phase 9 is the "could write
 
 ### Phase 2: Full core language
 
-- [ ] All integer widths, `f32`/`f64`, `bool` ops, `char`/byte literals, `never` type.
-- [ ] Enums with payloads, `match` with exhaustiveness checking, nested patterns, `let` destructuring of tuples/structs/enums.
-- [ ] Tuples, fixed arrays `[N]T`, slices `[]T`, raw pointers and `unsafe` blocks/functions (7.1).
-- [ ] `?T` and `E!T` sugar over built-in `Option`/`Result`; `?` operator; explicit error enums (inferred sets come in phase 3).
-- [ ] `for x in` over arrays, slices, and integer ranges `a..b`.
-- [ ] `defer` (free-only, `L010`).
-- [ ] Multiple files and `import`; `pub` visibility; `L007` across modules; `pub destructure`.
-- [ ] Closures with explicit captures, linear closures, `L009` (3.3).
+- [x] All integer widths, `f32`/`f64`, `bool` ops, `char`/byte literals, `never` type.
+- [x] Enums with payloads, `match` with exhaustiveness checking, nested patterns, `let` destructuring of tuples/structs/enums.
+- [x] Tuples, fixed arrays `[N]T`, slices `[]T`, raw pointers and `unsafe` blocks/functions (7.1).
+- [x] `?T` and `E!T` sugar over built-in `Option`/`Result`; `?` operator; explicit error enums (inferred sets come in phase 3).
+- [x] `for x in` over arrays, slices, and integer ranges `a..b`.
+- [x] `defer` (free-only, `L010`).
+- [x] Multiple files and `import`; `pub` visibility; `L007` across modules; `pub destructure`.
+- [x] Closures with explicit captures, linear closures, `L009` (3.3).
 - [ ] Full borrow checker with liveness (4.4), view types, `B003`, `B004`.
 - [ ] DWARF debug info; `-O2`.
 
@@ -815,6 +886,16 @@ Runs after Phase 2 and replaces its file-relative imports with the package syste
 - [ ] Multi-module test packages under `tests/run/` and `tests/reject/` for every import form and error; Phase 2 relative-import tests migrated.
 - [ ] Language server: definition, hover and references across modules; completion of module paths after `import`.
 - [ ] VS Code grammar: `package` keyword, import paths, `.*`.
+- [ ] Search path: `[source] path` entries and repeatable `-I DIR` / `--path DIR` roots, searched after the package's own roots and before dependencies and `std`; first root wins, warning `N013` for a shadowed module.
+
+### Phase 2.2: The `??` operator
+
+Runs after Phase 2.1 and adds the option-default operator of 5.1.
+
+- [ ] Lexer: `??` as one token; parser: precedence level 12 (below `or`), right-associative; double propagation written `(x?)?`.
+- [ ] Sema: `?T ?? T`, `?T ?? ?T` and `?T ?? never`, with the usual coercions on the right-hand side; a type error for `E!T` and non-option left operands (code recorded in `docs/decisions.md`).
+- [ ] Lowering: lazy right-hand side as a branch plus join, `merge_span` at the `??` token; linearity: the left operand is moved when `T` is linear, and disagreeing consumption in the right-hand side is `L003` at `??`.
+- [ ] Run and reject tests; `examples/` updated where `??` simplifies code; language-server and VS Code grammar support for the token.
 
 ### Phase 3: No-panic guarantees
 
@@ -837,6 +918,8 @@ Runs after Phase 2 and replaces its file-relative imports with the package syste
 - [ ] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.
 - [ ] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
 - [ ] `@embed_file("path")` (6.1): compiler-side read into a `&[N]u8` constant usable in comptime code; string-literal path relative to the calling file and confined to the package; `C004` for missing, unreadable or escaping paths; embedded files recorded as build inputs (`charmi0 build --emit-deps PATH`); tests include a comptime parser over an embedded table.
+- [ ] Interfaces (3.5): `interface { ... }` declarations with method signatures, embedding, default methods and associated constants; structural satisfaction with `C005` at the constraint site; `comptime T: I` constraints with bodies checked at the definition (`C006`); `T.satisfies(I)` in reflection.
+- [ ] `dyn I` (3.5): view types made by `dyn I(&x)` / `dyn I(&mut x)` with static function tables, upcasts to embedded interfaces, `C007` for methods not callable through the receiver, borrow-checked as views (4.4).
 - [ ] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
 
 ### Phase 5: Standard library, part 1
@@ -847,6 +930,7 @@ Runs after Phase 2 and replaces its file-relative imports with the package syste
 - [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
 - [ ] `std.testing` with `test` blocks and `charmi0 test`.
 - [ ] `std.math`, `std.hash` (SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5).
+- [ ] `linear dyn I` (3.5) owning a `Box(T)`, consumed exactly once through one of the interface's `self: Self` methods; `std.io` `Reader`/`Writer` and `Allocator` expressed as interfaces.
 
 ### Phase 6: Systems capability
 
@@ -863,7 +947,7 @@ Runs after Phase 2 and replaces its file-relative imports with the package syste
 - [ ] `charmi.toml` packages, path and git dependencies with lockfile.
 - [ ] Formatter (`charmi fmt`) with one canonical style.
 - [ ] `charmi audit`: lists every `unsafe` block and macro-generated `unsafe`.
-- [ ] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.
+- [x] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.
 - [ ] Incremental compilation cache keyed on module hashes.
 
 ### Phase 8: Self-hosting
