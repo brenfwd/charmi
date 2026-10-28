@@ -25,7 +25,7 @@ function isCharmi(lines: string[]): boolean {
   const first = lines.find((l) => l.trim() !== "") ?? "";
   if (/^module\s+=/.test(first)) return false; // EBNF
   if (/^fn @/.test(first)) return false; // CIR sketch
-  if (/^charmi\/\s*$/.test(first)) return false; // repository layout
+  if (/^[\w.-]+\/\s*$/.test(first)) return false; // directory layout trees (8.4, 7.6)
   return true;
 }
 
