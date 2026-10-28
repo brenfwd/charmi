@@ -11,7 +11,8 @@ Two entry points (docs/internals.md "Codegen"):
 Lowering rules (checkpoint 1):
 
 * every CIR local is an ``alloca`` in a dedicated entry block (which jumps to
-  ``bb0``); SROA promotes them to SSA values at every optimization level;
+  ``bb0``); SROA promotes them to SSA values at every optimization level
+  except ``-O0 -g`` (decisions D-099);
 * places are GEP chains: ``ProjField(i)`` is a struct GEP through the D-010
   field reordering, ``ProjDeref`` loads the pointer stored in the place;
   ``Copy``/``Move`` are loads, ``Assign`` is a store;
@@ -47,7 +48,12 @@ Lowering rules (checkpoint 1):
   declaration, so arguments pass exactly like a direct call);
 * all functions are ``nounwind``; never-returning ones are ``noreturn``;
   ``mustprogress`` is never emitted;
-* only ``Function.reachable_blocks`` are emitted.
+* only ``Function.reachable_blocks`` are emitted;
+* with ``Options.debug`` (``-g``, decisions D-098) the module carries DWARF
+  built by ``debuginfo.DebugInfo``: a ``DISubprogram`` per function, a
+  ``!dbg`` location on every instruction (``FunctionGen.set_location``
+  from the CIR spans) and ``llvm.dbg.declare`` for parameters and named
+  locals.
 
 ``CodegenError`` reports LLVM-level failures (invalid module, unknown target,
 emission failure); the driver turns it into ``D002``.  Any other exception is
@@ -61,6 +67,8 @@ from llvmlite import ir
 
 from . import cir
 from . import types as T
+from .debuginfo import DebugInfo, Subprogram
+from .diagnostics import Span
 
 
 class CodegenError(Exception):
@@ -86,13 +94,16 @@ def same_extern_signature(a: cir.ExternFn, b: cir.ExternFn) -> bool:
 class Options:
     """``opt_level``: 0, 2 or "s" (1 and 3 are accepted too).
     ``target_triple``: None for the host.  ``emit_llvm_path``: where
-    ``emit_object`` writes the verified, unoptimized module (None: nowhere)."""
+    ``emit_object`` writes the verified, unoptimized module (None: nowhere).
+    ``debug``: emit DWARF debug information (``-g``, decisions D-098;
+    ``debuginfo.py``)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
-                 emit_llvm_path: str | None = None):
+                 emit_llvm_path: str | None = None, debug: bool = False):
         self.opt_level = opt_level
         self.target_triple = target_triple
         self.emit_llvm_path = emit_llvm_path
+        self.debug = debug
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +302,10 @@ class ModuleGen:
         self.memcpy_fn: ir.Function | None = None
         self.memmove_fn: ir.Function | None = None
         self.intrinsics: dict[str, ir.Function] = {}
+        # DWARF (``-g``, decisions D-098): None without debug information.
+        self.dbg: DebugInfo | None = None
+        if opts.debug:
+            self.dbg = DebugInfo(self.module, prog, speed_level(opts.opt_level) > 0)
 
     # --- types ------------------------------------------------------------
 
@@ -570,6 +585,15 @@ class FunctionGen:
         self.builder = ir.IRBuilder()
         self.sret = is_indirect(fn.ret)
         self.entry: ir.Block | None = None
+        # The function's DISubprogram with -g (decisions D-098), else None.
+        self.sub: Subprogram | None = None
+
+    def set_location(self, span: Span | None) -> None:
+        """With -g: the source location of the instructions generated next
+        (``span`` None keeps the current one)."""
+        if self.sub is None or span is None or self.m.dbg is None:
+            return
+        self.builder.debug_metadata = self.m.dbg.location(self.sub, span)
 
     def run(self) -> None:
         fn = self.fn
@@ -580,8 +604,14 @@ class FunctionGen:
             self.blocks[b.id] = self.llfn.append_basic_block(f"bb{b.id}")
         builder = self.builder
         builder.position_at_end(entry)
+        dbg = self.m.dbg
+        if dbg is not None:
+            self.sub = dbg.subprogram(fn, self.llfn, self.llfn.linkage == "internal")
+            builder.debug_metadata = self.sub.entry_loc
         for loc in fn.locals:
             self.allocas.append(builder.alloca(self.m.mem_type(loc.ty), name=local_name(loc)))
+        if dbg is not None and self.sub is not None:
+            dbg.declare_locals(builder, fn, self.sub, self.allocas)
         k = 0
         if self.sret:
             k = 1
@@ -599,7 +629,10 @@ class FunctionGen:
         for b in reachable:
             builder.position_at_end(self.blocks[b.id])
             for inst in b.insts:
+                self.set_location(inst.span)
                 self.inst(inst)
+            if b.term is not None:
+                self.set_location(b.term.span)
             self.term(b)
 
     # --- places and operands ---------------------------------------------
@@ -816,6 +849,8 @@ class FunctionGen:
             raise CodegenInternalError("no entry block")
         eb = ir.IRBuilder(self.entry)
         eb.position_at_start(self.entry)
+        if self.sub is not None:
+            eb.debug_metadata = self.sub.entry_loc
         return eb.alloca(self.m.mem_type(ty), name=name)
 
     def aggregate_in_place(self, dest: cir.Place, rv: "cir.MakeAggregate | cir.MakeStruct", ty: T.Type) -> None:
@@ -1295,7 +1330,11 @@ class FunctionGen:
                 raise CodegenInternalError(
                     f"bb{block.id} of `{self.fn.name}` ends in `unreachable` without a never-returning call"
                 )
-            b.unreachable()
+            if self.sub is not None:
+                # With -g: an `unreachable` that prints its `!dbg` location.
+                b._set_terminator(LocatedUnreachable(b.block))
+            else:
+                b.unreachable()
             return
         if t is None:
             raise CodegenInternalError(f"bb{block.id} of `{self.fn.name}` has no terminator")
@@ -1319,6 +1358,16 @@ class FunctionGen:
             b.ret_void()
             return
         b.ret(self.operand(t.value))
+
+
+class LocatedUnreachable(ir.Unreachable):
+    """An ``unreachable`` terminator that prints its metadata: llvmlite's
+    ``Unreachable.descr`` leaves out the ``!dbg`` location the builder
+    attached, and D-098 puts one on every instruction (decisions D-099).
+    The LLVM-C API the self-hosted compiler uses has no such gap."""
+
+    def descr(self, buf: list[str]) -> None:
+        buf.append("unreachable" + self._stringify_metadata(leading_comma=True) + "\n")
 
 
 def block_calls_never(fn: cir.Function, block: cir.BasicBlock) -> bool:
@@ -1352,8 +1401,10 @@ def parse_and_verify(ir_text: str) -> "llvm.ModuleRef":
     return mod
 
 
-def optimize(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opt_level: object) -> None:
-    """-O0: SROA only (it performs mem2reg promotion of the locals' allocas);
+def optimize(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opt_level: object, debug: bool = False) -> None:
+    """-O0: SROA only (it performs mem2reg promotion of the locals' allocas),
+    or no pass at all with ``debug`` (``-O0 -g``: every store keeps its
+    instruction and so its line-table row, decisions D-099);
     -O1/-O2/-O3: LLVM's default per-module pipeline at that speed level;
     -Os: the -O2 pipeline on ``optsize`` functions with a smaller inlining
     threshold and no loop unrolling/vectorization (decisions D-029)."""
@@ -1367,7 +1418,8 @@ def optimize(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opt_level: object)
     pb = llvm.create_pass_builder(tm, pto)
     if level == 0:
         mpm = llvm.create_new_module_pass_manager()
-        mpm.add_sroa_pass()
+        if not debug:
+            mpm.add_sroa_pass()
     else:
         mpm = pb.getModulePassManager()
     mpm.run(mod, pb)
@@ -1386,7 +1438,7 @@ def emit_object(ir_text: str, opts: Options) -> bytes:
                 f.write(str(mod))
         except OSError as exc:
             raise CodegenError(f"cannot write `{opts.emit_llvm_path}`: {exc}")
-    optimize(mod, tm, opts.opt_level)
+    optimize(mod, tm, opts.opt_level, opts.debug)
     try:
         mod.verify()
     except RuntimeError as exc:

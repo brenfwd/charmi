@@ -181,11 +181,106 @@ class CheckerMessageTests(MessageTestCase):
         d = self.only("fn f(out: &mut &i32) void {\n    let x: i32 = 5\n    *out = &x\n}\n", "B003")
         self.assertIn("outlives this function", d.notes[0])
 
-    def test_b003_reference_to_temporary(self):
-        d = self.only("fn five() i32 { 5 }\nfn f() &i32 {\n    &five()\n}\n", "B003")
-        self.assertIn("temporary", d.message)
+    def test_b004_reference_to_temporary(self):
+        # Decisions D-097: a returned reference to a temporary is B004 (was B003).
+        d = self.only("fn five() i32 { 5 }\nfn f() &i32 {\n    &five()\n}\n", "B004")
+        self.assertIn("not derived from a parameter", d.message)
+        self.assertIn("a temporary", d.label)
         self.assertEqual(d.span.line, 4)
         self.assertEqual(d.secondary[0].span.line, 3)
+
+    def test_b003_temporary_stored_outside(self):
+        d = self.only("fn five() i32 { 5 }\nfn f(out: &mut &i32) void {\n    *out = &five()\n}\n", "B003")
+        self.assertIn("temporary", d.message)
+        self.assertEqual(d.span.line, 4)
+
+    def test_b004_reference_to_local(self):
+        d = self.only("fn f() &i32 {\n    let x = 5\n    &x\n}\n", "B004")
+        self.assertIn("`x`", d.label)
+        self.assertIn("local of this function", d.notes[0])
+        self.assertEqual(d.span.line, 4)
+        self.assertEqual(d.secondary[0].span.line, 3)
+
+    def test_places_through_references_use_auto_deref(self):
+        # Decisions D-097 / D-053: `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
+        src = ("const S = struct { x: i32, y: i32 }\n"
+               "fn f(r: &mut S) i32 {\n    let r2 = &mut *r\n    r.x = 5\n    r2.y = 1\n    r.y\n}\n")
+        d = self.only(src, "B001")
+        self.assertIn("`r.x`", d.message)
+        src2 = ("fn g(r: &mut [2]i32) i32 {\n    let a = &mut r[0]\n    let v = r[0]\n    *a = 1\n    v\n}\n")
+        d2 = self.only(src2, "B001")
+        self.assertIn("`r[0]`", d2.message)
+
+    def test_b004_view_from_two_parameters(self):
+        src = ("const V = struct { a: &i32, b: &i32 }\n"
+               "fn f(x: &i32, y: &i32) V {\n    V { a: x, b: y }\n}\n")
+        d = self.only(src, "B004")
+        self.assertIn("more than one parameter", d.message)
+        self.assertIn("`x` and `y`", d.label)
+        self.assertEqual(d.span.line, 4)
+
+    def test_b004_view_rule_spans_every_return(self):
+        # Decisions D-099: the single-parameter rule holds over all `return`s.
+        src = ("const V = struct { r: &i32 }\n"
+               "fn early(a: &i32, b: &i32, c: bool) V {\n"
+               "    if c { return V { r: a } }\n"
+               "    V { r: b }\n"
+               "}\n")
+        d = self.only(src, "B004")
+        self.assertIn("more than one parameter", d.message)
+        self.assertEqual(d.span.line, 5)
+        self.assertIn("`b`", d.label)
+        self.assertNotIn("`a`", d.label)
+        self.assertEqual([lab.span.line for lab in d.secondary], [3])
+        self.assertIn("`a`", d.secondary[0].message)
+        self.assertIn("every `return`", d.notes[0])
+
+    def test_b004_closure_receiver_is_named_by_its_captures(self):
+        # Decisions D-099: never the hidden `self` of a closure's call.
+        src = ("const Pair = struct { a: &i32, b: &i32 }\n"
+               "pub fn main() i32 {\n"
+               "    let x = 1\n"
+               "    let y = 2\n"
+               "    let mk = fn |&x| (p: &i32) Pair { Pair { a: &x, b: p } }\n"
+               "    let pr = mk(&y)\n"
+               "    *pr.a +% *pr.b\n"
+               "}\n")
+        d = self.only(src, "B004")
+        self.assertIn("the closure's capture `x` and `p`", d.label)
+        self.assertNotIn("self", d.label)
+
+    def test_places_auto_deref_through_several_references(self):
+        # Decisions D-099: `rr.a[1]` for `rr: &mut &mut S`, as written.
+        src = ("const S = struct { x: i32, a: [2]i32 }\n"
+               "fn two(rr: &mut &mut S) i32 {\n"
+               "    let p = &mut rr.a[1]\n"
+               "    let q = rr.a[1]\n"
+               "    *p = 1\n"
+               "    q\n"
+               "}\n")
+        d = self.only(src, "B001")
+        self.assertIn("`rr.a[1]`", d.message)
+
+    def test_one_conflict_per_place_and_position(self):
+        # Decisions D-099: `match o.t` by value reads the tag and moves the
+        # payload; it is one error, not B001 and B002.
+        src = ("const OptCur = struct { t: ?&mut i32 }\n"
+               "fn opt_get(c: &mut OptCur) ?&mut i32 {\n"
+               "    match &mut c.t {\n"
+               "        Some(r) => Some(&mut **r),\n"
+               "        None => None,\n"
+               "    }\n"
+               "}\n"
+               "fn c() i32 {\n"
+               "    var x = 1\n"
+               "    var o = OptCur { t: Some(&mut x) }\n"
+               "    let r = opt_get(&mut o)\n"
+               "    match o.t { Some(p) => { *p = 3 }, None => {} }\n"
+               "    match r { Some(p) => { *p = 4 }, None => {} }\n"
+               "    0\n"
+               "}\n")
+        d = self.only(src, "B001")
+        self.assertEqual(d.span.line, 12)
 
 
 if __name__ == "__main__":

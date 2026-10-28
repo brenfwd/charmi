@@ -49,14 +49,16 @@ from .diagnostics import CompileError, Diagnostics, SourceFile, TooManyErrors
 class Options:
     """``check_only``: stop after the CIR checkers (``charmi0 check``).
     ``output``: executable path to link (None: stop after the object file).
-    ``opt_level`` / ``target_triple`` / ``emit_llvm_path``: see ``codegen.Options``.
+    ``opt_level`` / ``target_triple`` / ``emit_llvm_path`` / ``debug``: see
+    ``codegen.Options`` (``debug``: DWARF, ``-g``, decisions D-098).
     ``stdlib``: the directory ``import std.*`` resolves in (None: ``<repo>/std``,
     ``resolve.default_stdlib``; decisions D-084)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, output: str | None = None,
-                 check_only: bool = False, stdlib: str | None = None):
+                 check_only: bool = False, stdlib: str | None = None, debug: bool = False):
         self.opt_level = opt_level
+        self.debug = debug
         self.target_triple = target_triple
         self.emit_llvm_path = emit_llvm_path
         self.output = output
@@ -64,7 +66,7 @@ class Options:
         self.stdlib = stdlib
 
     def codegen_options(self) -> codegen.Options:
-        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path)
+        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug)
 
 
 class Result:

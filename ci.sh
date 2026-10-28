@@ -4,6 +4,9 @@
 set -e
 cd "$(dirname "$0")"
 uv run python tests/run_tests.py --unit "$@"
+# Every run test again at -O2 and -Os and with DWARF (-g): each build must
+# print exactly what the default -O0 build prints (decisions D-098).
+uv run python tests/run_tests.py -k run/ --variants="-O2;-Os;-g;-O2 -g;-Os -g" "$@"
 uv run python examples/check.py
 
 # Tooling (docs/lsp.md): the language server tests, then the VS Code extension

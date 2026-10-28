@@ -2,7 +2,7 @@
 
 ::
 
-    python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
+    python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
     python -m charmi0 run FILE... [build flags] [-- program args]
     python -m charmi0 check FILE... [--dump-cir] [--error-format=human|short] [--stdlib DIR]
     python -m charmi0 test ...
@@ -15,7 +15,9 @@ Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage or
 internal errors (``I001``).  ``run`` exits with the program's exit status.
 Defaults (decisions D-031): ``build`` writes ``./<stem>``; ``--emit-llvm``
 without a path writes the output path with its extension replaced by ``.ll``
-(``run``: ``./<stem>.ll``).  Several FILEs (e.g. ``run tests/run/*.charmi``,
+(``run``: ``./<stem>.ll``).  ``-g`` emits DWARF debug information, at any
+optimization level; it is off unless given (``-g0`` turns it off again;
+decisions D-098).  Several FILEs (e.g. ``run tests/run/*.charmi``,
 spec 10) are handled one after another, each under a ``==> FILE <==`` header
 on stdout; the exit status is that of the first file that failed (D-046).
 """
@@ -36,10 +38,11 @@ USAGE = """\
 usage: python -m charmi0 <command> FILE [options]
 
 commands:
-  build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE]
+  build FILE... [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE]
              [--error-format=human|short] [--dump-cir] [--stdlib DIR]
       compile FILE (and the modules it imports) to a native executable
-      (default: ./<stem>)
+      (default: ./<stem>); -g adds DWARF debug information (off by default
+      at every optimization level; -g0 turns it off)
   run FILE... [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
   check FILE... [--dump-cir] [--error-format=human|short] [--stdlib DIR]
@@ -70,6 +73,7 @@ class CliArgs:
         self.files: list[str] = []
         self.output: str | None = None
         self.opt_level: object = 0
+        self.debug = False  # -g (decisions D-098)
         self.emit_llvm = False
         self.emit_llvm_path: str | None = None
         self.target: str | None = None
@@ -127,6 +131,10 @@ def parse_args(argv: list[str]) -> CliArgs:
                 args.opt_level = 2
             else:
                 args.opt_level = "s"
+        elif a == "-g":
+            args.debug = True
+        elif a == "-g0":
+            args.debug = False
         elif a == "--emit-llvm":
             args.emit_llvm = True
         elif a.startswith("--emit-llvm="):
@@ -182,6 +190,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`-o` is not valid with `check`")
         if args.emit_llvm:
             raise UsageError("`--emit-llvm` is not valid with `check`")
+        if args.debug:
+            raise UsageError("`-g` is not valid with `check`")
     return args
 
 
@@ -218,6 +228,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         output=output,
         check_only=check_only,
         stdlib=args.stdlib,
+        debug=args.debug,
     )
     diags = Diagnostics()
     res = driver.compile_file(args.file, opts, diags)

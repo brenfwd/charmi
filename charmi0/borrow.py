@@ -1,9 +1,11 @@
 """Borrow checker on CIR (spec 4.4, simplified NLL; docs/internals.md "CIR checkers").
 
-API: ``check_program(prog, diags)``.  Errors: B001, B002, B003, L008
+API: ``check_program(prog, diags)``.  Errors: B001, B002, B003, B004, L008
 (decisions D-012).  Rules beyond the spec: decisions D-007, D-034, D-036,
 D-047 (references leaving the function), D-048 (two-phase receivers),
-D-093 (the call-store model at any depth; closures holding borrows).
+D-093 (the call-store model at any depth; closures holding borrows), D-097
+(view types, B004, per-parameter EXTERNAL, type-filtered call results),
+D-099 (raw-pointer owners, copies out of views, the view rule per function).
 
 Model
 -----
@@ -17,24 +19,31 @@ Model
     reborrow ``&mut *r`` keeps ``r``'s loans alive; ``&r`` keeps the loans of
     the reference ``r`` alive).
   - ``Copy``/``Move`` of a value whose type contains a reference propagates
-    the loans of the source local; values without references hold nothing.
-  - A call's result (if its type contains a reference) holds the union of the
-    loans of its reference-carrying arguments.  A call also counts as a store,
+    the loans of the source local -- for a place behind a deref only those
+    its type allows it to depend on (``value_loans``, D-099); values
+    without references hold nothing (except owners of reference-holding
+    memory behind raw pointers, ``carries_loans``).
+  - A call's result (if its type contains a reference) holds the loans of
+    its reference-carrying arguments that its type allows it to depend on
+    (``call_result_loans``, D-097; a place reaching a ``&mut`` or a raw
+    pointer keeps its loan, D-099).  A call also counts as a store,
     through every ``&mut`` reachable from an argument and at any depth, of
     every argument loan a reference in it could depend on (``store(&mut p,
     &x)``, ``set(&x)`` for a closure with a ``&mut p`` capture; D-093):
     into each place the argument may reach whose type could hold such a
     reference, and into SINK if a pointee type it may reach could (not its
     own pointee when the argument always points into the frame: ``&mut x``
-    of a local, a reborrow or copy of such a reference, ``local_ref``).
+    of a local, a reborrow or copy of such a reference, ``local_ref``); raw
+    pointers count as references to memory of their pointee type there
+    (D-099).
   - Assigning a whole local replaces (kills) its set; assigning a field adds;
     storing through a reference adds the loans both to the reference and to
     every local that reference may point to (whose type can contain the
     stored value).  ``StorageLive``/``StorageDead`` clear the set.
-  - Reference-carrying parameters start holding the pseudo-loan EXTERNAL
-    (they may point outside the function); a store through a reference that
-    holds it lands in the pseudo-holder SINK, memory outside the function,
-    which is live everywhere.
+  - Each reference-carrying parameter starts holding its own pseudo-loan
+    EXTERNAL (it may point outside the function, D-097); a store through a
+    reference that holds one lands in the pseudo-holder SINK, memory outside
+    the function, which is live everywhere.
   - Overwriting a whole local ``r`` (or ending its storage) also kills the
     loans on places *through* it (``&mut *r``) everywhere: they reborrow the
     old referent, which the new ``r`` does not reach, and they keep holding
@@ -67,8 +76,15 @@ base ``r``, so it never conflicts with the loan ``r`` holds on its referent):
   holder ``a`` (a move of a non-copyable element is checked like a move of
   ``a``); the element holds ``a``'s loans.  ``IterEnd`` is no access.
 * ``StorageDead(l)`` while a loan on ``l``'s own storage is live: B003
-* ``Return`` while the returned value or SINK holds a loan on a temporary's
-  own storage (temporaries have no StorageDead): B003 at the return
+* ``Return`` while SINK holds a loan on a temporary's own storage
+  (temporaries have no StorageDead): B003 at the return
+* ``Return`` whose value holds a loan on this frame's storage (a local, a
+  parameter slot, a temporary), or -- for a result type containing a view
+  type -- the first return (in source order) at which the EXTERNAL loans of
+  all returns so far belong to more than one parameter: B004 at the return
+  (D-097, D-099); such a loan is not reported again as B003 at its
+  StorageDead
+* one conflict (B001 / B002 / L008) per place and source position (D-099)
 
 Operands are checked against loans held by locals live *before* the
 instruction (so ``f(move r, copy x)`` with ``r = &mut x`` conflicts); the
@@ -113,16 +129,17 @@ MAX_ROUNDS = 10000
 # after the function returns.
 SINK = -2
 
-# Loan id of the pseudo-loan EXTERNAL, held by every reference-carrying
-# parameter: "this value may point to memory outside the function".  Its
-# place is ``Place(SINK)``, so it never overlaps an accessed place, and a
-# store through a reference holding it lands in SINK.
-EXTERNAL = 0
+# The pseudo-loans EXTERNAL (decisions D-047, D-097): one per
+# reference-carrying parameter, held by it at entry: "this value may point to
+# memory outside the function, reached through parameter p" (``Loan.param``).
+# Their place is ``Place(SINK)``, so they never overlap an accessed place,
+# and a store through a reference holding one lands in SINK.  At a `return`
+# they name the parameters a returned reference is derived from (B004).
 
 
 class Loan:
     def __init__(self, id: int, place: cir.Place, mut: bool, span: Span | None,
-                 two_phase: bool = False, origin: int = -1):
+                 two_phase: bool = False, origin: int = -1, param: int = -1):
         self.id = id
         self.place = place
         self.mut = mut
@@ -132,6 +149,13 @@ class Loan:
         # was assigned to, is its only holder, i.e. until the call.
         self.two_phase = two_phase
         self.origin = origin
+        # For an EXTERNAL pseudo-loan: the parameter (local id) whose
+        # outside memory it stands for (decisions D-097); else -1.
+        self.param = param
+
+    @property
+    def external(self) -> bool:
+        return self.place.local == SINK
 
 
 def frame_ref_source(v: cir.Rvalue) -> int:
@@ -158,52 +182,58 @@ def frame_ref_source(v: cir.Rvalue) -> int:
     return -2
 
 
-def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int]) -> None:
-    """Pointee types of every reference reachable in a value of type ``ty``."""
-    if isinstance(ty, T.RefType):
+def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = False) -> None:
+    """Pointee types of every reference reachable in a value of type ``ty``
+    (with ``raw``, of every raw pointer too: the call-store model treats
+    memory owned through a ``*mut P`` as memory of type ``P``, D-099).
+
+    ``visiting`` (here and in the other type walks of this module) holds
+    every struct / enum this query has explored and is never emptied, as in
+    ``types.is_linear``: one reached again -- through a pointer cycle or a
+    second field of the same type -- adds nothing new, so a query is linear
+    in the number of types even for a DAG of them (``S{k} = struct { a:
+    &S{k-1}, b: &S{k-1} }``; decisions D-099)."""
+    if isinstance(ty, T.RefType) or (raw and isinstance(ty, T.RawPtrType)):
         out.append(ty.pointee)
-        ref_pointees(ty.pointee, out, visiting)
+        ref_pointees(ty.pointee, out, visiting, raw)
     elif isinstance(ty, T.SliceType):
         out.append(ty.elem)
-        ref_pointees(ty.elem, out, visiting)
+        ref_pointees(ty.elem, out, visiting, raw)
     elif isinstance(ty, T.StructType):
         if ty.uid in visiting:
             return
         visiting.add(ty.uid)
         for f in ty.fields:
-            ref_pointees(f.ty, out, visiting)
-        visiting.discard(ty.uid)
+            ref_pointees(f.ty, out, visiting, raw)
     elif isinstance(ty, T.TupleType):
         for e in ty.elems:
-            ref_pointees(e, out, visiting)
+            ref_pointees(e, out, visiting, raw)
     elif isinstance(ty, T.ArrayType):
-        ref_pointees(ty.elem, out, visiting)
+        ref_pointees(ty.elem, out, visiting, raw)
     elif isinstance(ty, T.EnumType):
         if ty.uid in visiting:
             return
         visiting.add(ty.uid)
         for v in ty.variants:
             if v.payload is not None:
-                ref_pointees(v.payload, out, visiting)
-        visiting.discard(ty.uid)
+                ref_pointees(v.payload, out, visiting, raw)
 
 
 def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
     """True if a value of type ``ty`` can be stored inline in ``container``
-    (``container`` itself or a field / element of it, transitively)."""
+    (``container`` itself or a field / element of it, transitively).  A
+    struct / enum explored once is not explored again (``ref_pointees``): a
+    False below it stays False, a True ends the whole query."""
     if container == ty:
         return True
     if isinstance(container, T.StructType):
         if container.uid in visiting:
             return False
         visiting.add(container.uid)
-        found = False
         for f in container.fields:
             if has_component(f.ty, ty, visiting):
-                found = True
-                break
-        visiting.discard(container.uid)
-        return found
+                return True
+        return False
     if isinstance(container, T.TupleType):
         for e in container.elems:
             if has_component(e, ty, visiting):
@@ -215,26 +245,85 @@ def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
         if container.uid in visiting:
             return False
         visiting.add(container.uid)
-        found2 = False
         for v in container.variants:
             if v.payload is not None and has_component(v.payload, ty, visiting):
-                found2 = True
-                break
-        visiting.discard(container.uid)
-        return found2
+                return True
+        return False
     return False
 
 
-def can_point_into(holder: T.Type, place_ty: T.Type) -> bool:
+def can_point_into(holder: T.Type, place_ty: T.Type, raw: bool = False) -> bool:
     """True if a value of type ``holder`` can contain a reference to (a part
     of) a place of type ``place_ty``, so it may depend on a loan on that
-    place: some pointee type reachable in ``holder`` is ``place_ty``, a
-    component of it (`&mut a.x` depends on the loan on `a`), or contains it."""
+    place: some pointee type reachable in ``holder`` (with ``raw``, through
+    raw pointers too) is ``place_ty``, a component of it (`&mut a.x`
+    depends on the loan on `a`), or contains it."""
     pointees: list[T.Type] = []
-    ref_pointees(holder, pointees, set())
+    ref_pointees(holder, pointees, set(), raw)
     for pt in pointees:
         if has_component(place_ty, pt, set()) or has_component(pt, place_ty, set()):
             return True
+    return False
+
+
+def types_overlap(pointees: list[T.Type], memory: list[T.Type]) -> bool:
+    """True if a reference to one of the ``pointees`` types could point into
+    (a part of) memory of one of the ``memory`` types, or the other way
+    round (as ``can_point_into``)."""
+    for pt in pointees:
+        for mt in memory:
+            if has_component(mt, pt, set()) or has_component(pt, mt, set()):
+                return True
+    return False
+
+
+def reaches_mut_ref(ty: T.Type) -> bool:
+    """True if a value of type ``ty`` holds a ``&mut``, inline or behind
+    one of its references."""
+    return _reaches(ty, False, set())
+
+
+def reaches_raw_ptr(ty: T.Type) -> bool:
+    """True if a value of type ``ty`` holds a raw pointer (``*T``, ``?*T``),
+    inline or behind one of its references: it may own memory of any type
+    that the borrow checker does not track (unsafe code may cast the
+    pointer), such as a heap cell (decisions D-099)."""
+    return _reaches(ty, True, set())
+
+
+def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
+    """``reaches_raw_ptr`` (``raw``) or ``reaches_mut_ref``."""
+    if isinstance(ty, T.RawPtrType):
+        return raw
+    if isinstance(ty, T.RefType):
+        if ty.mut and not raw:
+            return True
+        return _reaches(ty.pointee, raw, visiting)
+    if isinstance(ty, T.SliceType):
+        return _reaches(ty.elem, raw, visiting)
+    if isinstance(ty, T.StructType):
+        if ty.uid in visiting:
+            return False
+        visiting.add(ty.uid)
+        for f in ty.fields:
+            if _reaches(f.ty, raw, visiting):
+                return True
+        return False
+    if isinstance(ty, T.EnumType):
+        if ty.uid in visiting:
+            return False
+        visiting.add(ty.uid)
+        for v in ty.variants:
+            if v.payload is not None and _reaches(v.payload, raw, visiting):
+                return True
+        return False
+    if isinstance(ty, T.TupleType):
+        for e in ty.elems:
+            if _reaches(e, raw, visiting):
+                return True
+        return False
+    if isinstance(ty, T.ArrayType):
+        return _reaches(ty.elem, raw, visiting)
     return False
 
 
@@ -265,6 +354,12 @@ class _FnChecker:
         # local id -> loans on places *through* that local (reborrows of its referent)
         self.deref_loans: dict[int, list[int]] = {}
         self.reported: set[tuple[str, int, Span | None]] = set()
+        # parameter local id -> its EXTERNAL pseudo-loan (decisions D-097)
+        self.ext_loan: dict[int, int] = {}
+        # Loans on this frame's own storage that a `return` value may hold:
+        # reported as B004 there, so not again as B003 when the local dies
+        # (decisions D-097).
+        self.returned_bad: set[int] = set()
         # The check pass's position, for diagnostics: the loan the current
         # instruction creates (-1: none), the may-hold state and the live
         # locals before it; and the fixpoint results to replay.
@@ -274,6 +369,20 @@ class _FnChecker:
         self.order: list[cir.BasicBlock] = []
         self.preds: dict[int, list[cir.BasicBlock]] = {}
         self.outs: dict[int, dict[int, set[int]]] = {}
+        # The single-parameter rule for returned views, over all `return`s
+        # (``collect_returned``, decisions D-099): the block of the `return`
+        # where the borrowed parameters first become two or more (-1:
+        # none), those parameters, and for each one the span of the first
+        # `return` borrowing from it.
+        self.view_report_block = -1
+        self.view_params: list[int] = []
+        self.view_param_at: dict[int, Span | None] = {}
+        # Memoized type queries of the result filter (``value_loans``).
+        self.pointee_memo: dict[T.Type, list[T.Type]] = {}
+        self.owns_memo: dict[T.Type, bool] = {}
+        self.raw_memo: dict[T.Type, bool] = {}
+        self.compat_memo: dict[tuple[T.Type, T.Type], bool] = {}
+        self.raw_ref_memo: dict[T.Type, bool] = {}
 
     # -- loans ----------------------------------------------------------------
 
@@ -337,9 +446,18 @@ class _FnChecker:
                 first = -1 - first
             self.local_ref[loc] = first
 
+    def is_ext(self, lid: int) -> bool:
+        """True for an EXTERNAL pseudo-loan (its place is SINK: never ask
+        for its place's type)."""
+        return self.loans[lid].external
+
     def collect_loans(self, order: list[cir.BasicBlock]) -> None:
         self.collect_local_refs(order)
-        self.loans.append(Loan(EXTERNAL, cir.Place(SINK), True, None))
+        for pid in self.fn.params:
+            if T.contains_ref(self.fn.locals[pid].ty):
+                lid = len(self.loans)
+                self.loans.append(Loan(lid, cir.Place(SINK), True, None, param=pid))
+                self.ext_loan[pid] = lid
         for b in order:
             i = 0
             for inst in b.insts:
@@ -376,8 +494,9 @@ class _FnChecker:
         outside the function (D-047)."""
         h = self.empty_holds()
         for pid in self.fn.params:
-            if T.contains_ref(self.fn.locals[pid].ty):
-                self.add_hold(h, pid, EXTERNAL)
+            lid = self.ext_loan.get(pid)
+            if lid is not None:
+                self.add_hold(h, pid, lid)
         return h
 
     def held(self, h: dict[int, set[int]], local: int) -> set[int]:
@@ -402,12 +521,95 @@ class _FnChecker:
         h[local] = set(loans)
 
     def operand_loans(self, h: dict[int, set[int]], op: cir.Operand) -> set[int]:
+        """The loans the value of ``op`` may hold: those of its local; for a
+        value read from memory behind a reference (``copy (*hr).r``), only
+        those the value's type allows it to hold (``value_loans``): it is a
+        reference stored in that memory, so it may hold the loans stored
+        there, but not the loan on the memory it was read from (decisions
+        D-099)."""
         if isinstance(op, cir.Const):
             return set()
         ty = self.fn.place_type(op.place)
-        if not T.contains_ref(ty):
+        if not self.carries_loans(ty):
             return set()
-        return self.held(h, op.place.local)
+        held = self.held(h, op.place.local)
+        if op.place.has_deref and len(held) > 0 and not self.reaches_raw(ty):
+            # (A value reaching a raw pointer may own memory of any type,
+            # and with it any loan stored there: it keeps them all.)
+            return self.value_loans(held, self.pointees(ty))
+        return held
+
+    # -- the result filter (decisions D-097, D-099) ---------------------------
+
+    def pointees(self, ty: T.Type) -> list[T.Type]:
+        """The distinct pointee types of the references reachable in a
+        value of type ``ty`` (``ref_pointees``), memoized."""
+        found = self.pointee_memo.get(ty)
+        if found is not None:
+            return found
+        walked: list[T.Type] = []
+        ref_pointees(ty, walked, set())
+        out: list[T.Type] = []
+        for pt in walked:
+            if pt not in out:
+                out.append(pt)
+        self.pointee_memo[ty] = out
+        return out
+
+    def compatible(self, pointee: T.Type, memory: T.Type) -> bool:
+        """True if a reference to ``pointee`` could point into (a part of)
+        memory of type ``memory``, or ``pointee`` contains that memory
+        (``types_overlap``), memoized."""
+        key = (pointee, memory)
+        found = self.compat_memo.get(key)
+        if found is not None:
+            return found
+        r = has_component(memory, pointee, set()) or has_component(pointee, memory, set())
+        self.compat_memo[key] = r
+        return r
+
+    def reaches_raw(self, ty: T.Type) -> bool:
+        """``reaches_raw_ptr``, memoized."""
+        found = self.raw_memo.get(ty)
+        if found is not None:
+            return found
+        r = reaches_raw_ptr(ty)
+        self.raw_memo[ty] = r
+        return r
+
+    def may_own(self, ty: T.Type) -> bool:
+        """True if a place of type ``ty`` may own memory that a reference
+        derived from it points to without the checker knowing its type: it
+        reaches a ``&mut`` (the reference may be a reborrow through it,
+        ``&mut *c.t``, which must keep the holder ``c`` frozen) or a raw
+        pointer (memory owned through it, such as a heap cell, D-099)."""
+        found = self.owns_memo.get(ty)
+        if found is not None:
+            return found
+        r = reaches_mut_ref(ty) or self.reaches_raw(ty)
+        self.owns_memo[ty] = r
+        return r
+
+    def value_loans(self, loans: set[int], res: list[T.Type]) -> set[int]:
+        """The loans among ``loans`` a value whose references point to the
+        types ``res`` may depend on (decisions D-097, D-099): the EXTERNAL
+        ones, those on a place a reference in the value could point into
+        (``compatible``), and those on a place that may own what the value
+        points to (``may_own``)."""
+        out: set[int] = set()
+        for lid in sorted(loans):
+            if self.is_ext(lid):
+                out.add(lid)
+                continue
+            pty = self.fn.place_type(self.loans[lid].place)
+            if self.may_own(pty):
+                out.add(lid)
+                continue
+            for pt in res:
+                if self.compatible(pt, pty):
+                    out.add(lid)
+                    break
+        return out
 
     def rvalue_loans(self, h: dict[int, set[int]], rv: cir.Rvalue, new_loan: int) -> set[int]:
         if isinstance(rv, cir.Use):
@@ -468,7 +670,7 @@ class _FnChecker:
             targets: list[int] = []
             for lid in sorted(self.held(h, dest.local)):
                 loan = self.loans[lid]
-                if lid == EXTERNAL or has_component(self.fn.place_type(loan.place), written, set()):
+                if self.is_ext(lid) or has_component(self.fn.place_type(loan.place), written, set()):
                     targets.append(loan.place.local)
             for t in targets:
                 for l in new:
@@ -512,11 +714,13 @@ class _FnChecker:
             for a in inst.args:
                 for l in self.operand_loans(h, a):
                     arg_loans.add(l)
+            new: set[int] = set()
+            if inst.dest is not None:
+                rty = self.fn.place_type(inst.dest)
+                if self.carries_loans(rty):
+                    new = self.call_result_loans(h, inst, rty)
             self.call_stores(h, inst, arg_loans)
             if inst.dest is not None:
-                new: set[int] = set()
-                if T.contains_ref(self.fn.place_type(inst.dest)):
-                    new = set(arg_loans)
                 self.write_holds(h, inst.dest, new)
                 if len(inst.dest.proj) == 0:
                     self.kill_deref_loans(h, inst.dest.local)
@@ -527,6 +731,54 @@ class _FnChecker:
             pass
         else:
             raise TypeError(f"unknown instruction {inst!r}")
+
+    def call_result_loans(self, h: dict[int, set[int]], inst: cir.Call, rty: T.Type) -> set[int]:
+        """The loans a call's result of type ``rty`` (which holds references)
+        may hold (decisions D-097).  A callee can only return references
+        derived from its arguments (B004 rejects any other), so the result
+        may point into memory an argument reaches -- but only where the
+        types allow it: an argument contributes only if a reference in the
+        result could point into memory of a pointee type reachable from it
+        (``&u32`` cannot yield a ``&V``) or it reaches a raw pointer (it may
+        own memory of any type through it, decisions D-099), and of its
+        loans only those ``value_loans`` keeps: the EXTERNAL ones, those on
+        a place a reference in the result could point into, and those on a
+        place that reaches a ``&mut`` (the result may be a reborrow through
+        it, ``&mut *c.t``, which must keep the holder ``c`` frozen) or a raw
+        pointer (``cell.get()`` for ``Cell { p: *mut i32 }`` points into
+        the cell's heap memory, so ``cell`` stays borrowed).  So
+        ``it.next()`` returning ``?&i32`` for ``it: Iter { s: []i32, i:
+        usize }`` borrows what ``it.s`` views, not ``it``."""
+        res = self.pointees(rty)
+        # A result reaching a raw pointer may own memory of any type, and
+        # with it any argument loan: no filter (D-099).
+        unfiltered = self.reaches_raw(rty)
+        out: set[int] = set()
+        for a in inst.args:
+            if isinstance(a, cir.Const):
+                continue
+            aty = self.fn.operand_type(a)
+            if not self.carries_loans(aty):
+                continue
+            if unfiltered:
+                for lid in self.operand_loans(h, a):
+                    out.add(lid)
+                continue
+            if not self.reaches_raw(aty):
+                reach = self.pointees(aty)
+                related = False
+                for pt in res:
+                    for mt in reach:
+                        if self.compatible(pt, mt):
+                            related = True
+                            break
+                    if related:
+                        break
+                if not related:
+                    continue
+            for lid in self.value_loans(self.operand_loans(h, a), res):
+                out.add(lid)
+        return out
 
     def call_stores(self, h: dict[int, set[int]], inst: cir.Call, arg_loans: set[int]) -> None:
         """The callee may store references derived from its arguments into
@@ -546,15 +798,22 @@ class _FnChecker:
         An argument that always points into this frame (``local_ref``: one
         ``&mut x`` of a local, a reborrow ``&mut *r`` or a copy of such a
         reference) does not count its own pointee type for outside memory --
-        only the pointees reachable through ``x``'s references do."""
+        only the pointees reachable through ``x``'s references do.
+
+        Raw pointers count like ``&mut`` references to memory of their
+        pointee type, even behind a shared reference (unsafe code may write
+        through them): ``slot.put(&x)`` for ``Slot { p: *mut &i32 }`` may
+        store ``&x`` into the slot's memory, so ``slot`` -- the owner of
+        that memory -- then holds the loan on ``x`` (decisions D-099).  A
+        byte buffer ``*mut u8`` cannot hold a reference."""
         for a in inst.args:
             if isinstance(a, cir.Const):
                 continue
             aty = self.fn.operand_type(a)
-            if not T.contains_mut_ref(aty):
+            if not T.contains_mut_ref(aty) and not self.reaches_raw(aty):
                 continue
             reachable: list[T.Type] = []
-            ref_pointees(aty, reachable, set())
+            ref_pointees(aty, reachable, set(), True)
             writable = False
             for ht in reachable:
                 if T.contains_ref(ht):
@@ -564,19 +823,19 @@ class _FnChecker:
             # The types of memory outside the function the argument may reach.
             holders: list[T.Type] = []
             if isinstance(aty, T.RefType) and len(a.place.proj) == 0 and a.place.local in self.local_ref:
-                ref_pointees(aty.pointee, holders, set())
+                ref_pointees(aty.pointee, holders, set(), True)
             else:
                 holders = reachable
             stored: list[int] = []
             for lid in sorted(arg_loans):
-                if lid == EXTERNAL or can_point_into(aty, self.fn.place_type(self.loans[lid].place)):
+                if self.is_ext(lid) or can_point_into(aty, self.fn.place_type(self.loans[lid].place), True):
                     stored.append(lid)
             if len(stored) == 0:
                 continue
             for tl in sorted(self.held(h, a.place.local)):
-                if tl == EXTERNAL:
+                if self.is_ext(tl):
                     for sl in stored:
-                        if sl == EXTERNAL or self.any_can_point(holders, self.loans[sl].place):
+                        if self.is_ext(sl) or self.any_can_point(holders, self.loans[sl].place):
                             self.add_hold(h, SINK, sl)
                     continue
                 target = self.loans[tl].place
@@ -584,20 +843,45 @@ class _FnChecker:
                 for sl in stored:
                     if sl == tl:
                         continue
-                    if sl == EXTERNAL:
-                        if T.contains_ref(tty):
+                    if self.is_ext(sl):
+                        if T.contains_ref(tty) or self.holds_raw_ref_memory(tty):
                             self.add_hold(h, target.local, sl)
-                    elif can_point_into(tty, self.fn.place_type(self.loans[sl].place)):
+                    elif can_point_into(tty, self.fn.place_type(self.loans[sl].place), True):
                         self.add_hold(h, target.local, sl)
             for sl in stored:
                 self.add_hold(h, a.place.local, sl)
 
+    def holds_raw_ref_memory(self, ty: T.Type) -> bool:
+        """True if a place of type ``ty`` owns, through a raw pointer,
+        memory whose type can hold a reference (``Slot { p: *mut &i32 }``),
+        memoized."""
+        found = self.raw_ref_memo.get(ty)
+        if found is not None:
+            return found
+        r = False
+        if self.reaches_raw(ty):
+            pts: list[T.Type] = []
+            ref_pointees(ty, pts, set(), True)
+            for pt in pts:
+                if T.contains_ref(pt):
+                    r = True
+                    break
+        self.raw_ref_memo[ty] = r
+        return r
+
+    def carries_loans(self, ty: T.Type) -> bool:
+        """True if a value of type ``ty`` may hold loans: it holds a
+        reference, or owns memory through a raw pointer where a call may
+        have stored one (``holds_raw_ref_memory``, decisions D-099).  Making
+        a raw pointer (``&x as *T``) still creates no loan (D-060)."""
+        return T.contains_ref(ty) or self.holds_raw_ref_memory(ty)
+
     def any_can_point(self, holders: list[T.Type], place: cir.Place) -> bool:
         """True if memory of one of the ``holders`` types could contain a
-        reference to (a part of) ``place``."""
+        reference to (a part of) ``place`` (through raw pointers too)."""
         pty = self.fn.place_type(place)
         for ht in holders:
-            if can_point_into(ht, pty):
+            if can_point_into(ht, pty, True):
                 return True
         return False
 
@@ -837,6 +1121,15 @@ class _FnChecker:
             return
 
     def report_conflict(self, code: str, kind: str, place: cir.Place, loan: Loan, span: Span | None) -> None:
+        # One conflict per place and source position: `match o.t` reads the
+        # tag and moves the payload of one operand, which would otherwise
+        # be both B001 and B002 there (decisions D-099).
+        if span is None:
+            span = fallback_span(self.fn, None)
+        ckey = ("conflict", place.local, span)
+        if ckey in self.reported:
+            return
+        self.reported.add(ckey)
         if kind == BORROW_MUT and loan.id == self.cur_loan:
             self.report_reborrow_again(code, place, loan, span)
             return
@@ -1050,6 +1343,8 @@ class _FnChecker:
                 loan = self.loans[lid]
                 if loan.place.local != inst.local or loan.place.has_deref:
                     continue
+                if lid in self.returned_bad:
+                    continue  # B004 at the `return` (decisions D-097)
                 loc = self.fn.locals[inst.local]
                 name = "`" + (loc.name if loc.name is not None else "temporary") + "`"
                 lname = "`" + place_name(self.fn, loan.place) + "`"
@@ -1076,24 +1371,172 @@ class _FnChecker:
         elif isinstance(t, cir.Return):
             if t.value is not None:
                 self.check_operand(t.value, loans_in, span, reserved_in)
-            self.check_escaping_temps(h, t, span)
+                self.check_returned_borrows(h, t, b.id, span)
+            self.check_escaping_temps(h, span)
 
-    def check_escaping_temps(self, h: dict[int, set[int]], t: cir.Return, span: Span | None) -> None:
-        """Temporaries live in the function's frame but get no StorageDead, so
-        a reference to one that leaves the function -- in the returned value
-        or stored outside (SINK) -- is reported here (decisions D-047).
-        User locals and params were reported at their StorageDead already."""
-        escaping: set[int] = set()
-        if t.value is not None:
-            for lid in self.operand_loans(h, t.value):
-                escaping.add(lid)
-        sink = h.get(SINK)
-        if sink is not None:
-            for lid in sink:
-                escaping.add(lid)
-        for lid in sorted(escaping):
+    def frame_loans(self, loans: set[int]) -> list[int]:
+        """The loans among ``loans`` on this frame's own storage: a local,
+        parameter slot or temporary, not a place behind a reference (a
+        reborrow ``&(*r).f`` holds the loans it inherits from ``r`` too, so
+        those decide where it points) and not an EXTERNAL pseudo-loan."""
+        out: list[int] = []
+        for lid in sorted(loans):
             loan = self.loans[lid]
-            if lid == EXTERNAL or loan.place.local < 0 or loan.place.has_deref:
+            if loan.external or loan.place.has_deref:
+                continue
+            out.append(lid)
+        return out
+
+    def collect_returned(self, order: list[cir.BasicBlock]) -> None:
+        """Fill ``returned_bad``: the frame loans some `return` value may
+        hold (replaying each returning block from the fixpoint).  For a
+        result type containing a view, also find where the single-parameter
+        rule is broken over the whole function (decisions D-099): the
+        `return`s (without B004 for frame loans) in source order, the
+        parameters each one's value may borrow from, and the first `return`
+        at which they add up to two or more (``view_report_block``)."""
+        view = T.contains_view(self.fn.ret)
+        returns: list[tuple[int, int, Span | None, list[int]]] = []  # (position, block id, span, params)
+        for b in order:
+            t = b.term
+            if not isinstance(t, cir.Return) or t.value is None:
+                continue
+            if not self.carries_loans(self.fn.operand_type(t.value)):
+                continue
+            h = self.holds_in(b, self.preds, self.outs)
+            for i, inst in enumerate(b.insts):
+                self.transfer_holds(h, b.id, i, inst)
+            held = self.operand_loans(h, t.value)
+            bad = self.frame_loans(held)
+            for lid in bad:
+                self.returned_bad.add(lid)
+            if view and len(bad) == 0:
+                span = t.span
+                if span is None:
+                    span = fallback_span(self.fn, b)
+                pos = -1
+                if span is not None:
+                    pos = span.start
+                returns.append((pos, b.id, span, self.external_params(held)))
+        returns.sort(key=return_order)
+        acc: list[int] = []
+        for r in returns:
+            for pid in r[3]:
+                if pid not in acc:
+                    acc.append(pid)
+                    self.view_param_at[pid] = r[2]
+            if len(acc) >= 2:
+                self.view_report_block = r[1]
+                self.view_params = acc
+                return
+
+    def external_params(self, held: set[int]) -> list[int]:
+        """The parameters whose EXTERNAL pseudo-loans are among ``held``."""
+        params: list[int] = []
+        for lid in sorted(held):
+            loan = self.loans[lid]
+            if loan.external and loan.param not in params:
+                params.append(loan.param)
+        return params
+
+    def param_text(self, pid: int) -> str:
+        """A parameter as diagnostics name it: a closure's hidden receiver
+        is its captures (decisions D-096, D-099)."""
+        ty = self.fn.locals[pid].ty
+        if isinstance(ty, T.RefType):
+            ty = ty.pointee
+        if isinstance(ty, T.StructType) and ty.closure is not None:
+            names: list[str] = []
+            for f in ty.fields:
+                if T.contains_ref(f.ty):
+                    names.append("`" + f.name + "`")
+            if len(names) == 1:
+                return "the closure's capture " + names[0]
+            if len(names) > 1:
+                return "the closure's captures " + ", ".join(names[:-1]) + " and " + names[-1]
+            return "the closure's captures"
+        return "`" + str(self.fn.locals[pid].name) + "`"
+
+    def params_text(self, params: list[int]) -> str:
+        names: list[str] = []
+        for pid in params:
+            names.append(self.param_text(pid))
+        if len(names) == 1:
+            return names[0]
+        return ", ".join(names[:-1]) + " and " + names[-1]
+
+    def check_returned_borrows(self, h: dict[int, set[int]], t: cir.Return, block_id: int,
+                               span: Span | None) -> None:
+        """B004 (spec 4.4, decisions D-097): every borrow a returned value
+        holds must be derived from a parameter -- the value may only hold
+        EXTERNAL pseudo-loans (and reborrows of them), never a loan on a
+        local, a parameter's own slot or a temporary; and a returned view
+        type must borrow from one single reference parameter."""
+        assert t.value is not None
+        if not self.carries_loans(self.fn.operand_type(t.value)):
+            return
+        held = self.operand_loans(h, t.value)
+        bad = self.frame_loans(held)
+        if len(bad) > 0:
+            loan = self.loans[bad[0]]
+            loc = self.fn.locals[loan.place.local]
+            what = "`" + place_name(self.fn, loan.place) + "`"
+            if loc.kind == "temp":
+                what = "a temporary"
+                note = "the temporary lives in this function's frame, which ends when it returns"
+            elif loc.kind == "param":
+                note = ("`" + str(loc.name) + "` is a parameter: its value is a copy in this function's frame, "
+                        "which ends when it returns")
+            else:
+                note = "`" + str(loc.name) + "` is a local of this function: it dies when the function returns"
+            self.error("B004", loan.place.local, span,
+                       "returned reference is not derived from a parameter",
+                       "the returned value may borrow " + what, loan,
+                       "borrow of " + what + " created here", notes=[note],
+                       help="return the value itself, or a reference derived from a reference parameter")
+            return
+        if block_id != self.view_report_block:
+            return
+        # The single-parameter rule over every `return` of the function
+        # (``collect_returned``, decisions D-099): this is the first one at
+        # which the returned views borrow from two or more parameters.
+        own = self.external_params(held)
+        others: list[int] = []
+        for pid in self.view_params:
+            if pid not in own:
+                others.append(pid)
+        secondary: list[Label] = []
+        for pid in others:
+            at = self.view_param_at.get(pid)
+            if at is not None:
+                secondary.append(Label(at, "this returned `" + str(self.fn.ret) + "` may borrow from "
+                                       + self.param_text(pid)))
+        if span is None:
+            span = fallback_span(self.fn, None)
+        key = ("B004", self.view_params[0], span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        self.diags.error("B004", "returned view borrows from more than one parameter", span,
+                         label="the returned `" + str(self.fn.ret) + "` may borrow from " + self.params_text(own),
+                         secondary=secondary,
+                         notes=["without lifetime parameters, a view type may be returned only when all of its "
+                                "borrows, at every `return`, originate from the same single reference parameter "
+                                "(spec 4.4; decisions D-099)"],
+                         help="build the view from one parameter only, or return its parts separately")
+
+    def check_escaping_temps(self, h: dict[int, set[int]], span: Span | None) -> None:
+        """Temporaries live in the function's frame but get no StorageDead, so
+        a reference to one stored outside the function (SINK) is reported at
+        the `return` (decisions D-047).  User locals and params were reported
+        at their StorageDead already; a temporary the returned value holds
+        is B004 (``check_returned_borrows``)."""
+        sink = h.get(SINK)
+        if sink is None:
+            return
+        for lid in sorted(sink):
+            loan = self.loans[lid]
+            if loan.external or loan.place.has_deref or lid in self.returned_bad:
                 continue
             loc = self.fn.locals[loan.place.local]
             if loc.kind != "temp":
@@ -1157,6 +1600,7 @@ class _FnChecker:
         self.order = order
         self.preds = preds
         self.outs = outs
+        self.collect_returned(order)
         for b in order:
             h = self.holds_in(b, preds, outs)
             before, after, term_before = self.inst_liveness(b, self.block_live_out(b, live_in))
@@ -1190,6 +1634,11 @@ class _FnChecker:
                 for l in li:
                     out.add(l)
         return out
+
+
+def return_order(r: tuple[int, int, Span | None, list[int]]) -> tuple[int, int]:
+    """Sort key of ``collect_returned``'s returns: source position, then block id."""
+    return (r[0], r[1])
 
 
 def check_function(fn: cir.Function, diags: Diagnostics) -> None:

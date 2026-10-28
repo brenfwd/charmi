@@ -30,9 +30,13 @@ Test kinds:
 
 Usage::
 
-    uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--lint]
+    uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--lint] [--variants FLAGS;FLAGS...]
 
 ``--lint`` only parses and cross-checks the test headers (no compiler needed).
+``--variants`` builds every run test once per semicolon-separated set of
+extra ``build`` flags (``"-O0;-O2;-Os;-O0 -g;-O2 -g"``); each build must
+print exactly the expected output, i.e. what the default ``-O0`` build
+prints (decisions D-098).  Reject tests are unaffected.
 Exit status: 0 if everything passed, 1 otherwise, 2 on usage errors.
 """
 
@@ -523,6 +527,8 @@ class Options:
         self.run_timeout = DEFAULT_RUN_TIMEOUT
         self.verbose = False
         self.lint_only = False
+        # Extra `build` flags per build of a run test (``--variants``).
+        self.variants: list[list[str]] = [[]]
 
 
 class Result:
@@ -648,10 +654,24 @@ def run_case(case: TestCase, opts: Options) -> Result:
 
 
 def run_run_test(case: TestCase, exp: Expectations, opts: Options) -> Result:
+    """Build and run ``case`` once per build variant; the first failure is
+    the result."""
+    details: list[str] = []
+    for flags in opts.variants:
+        r = run_run_variant(case, exp, opts, flags)
+        if r.status != PASS:
+            if len(opts.variants) > 1:
+                r.detail = "with build flags `" + " ".join(flags) + "`:\n" + r.detail
+            return r
+        details.append(r.detail)
+    return Result(case, PASS, "\n".join(details))
+
+
+def run_run_variant(case: TestCase, exp: Expectations, opts: Options, flags: list[str]) -> Result:
     expected_out = exp.output if exp.output is not None else ""
     with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
         exe = os.path.join(tmp, "a.out")
-        argv = opts.compiler + ["build", case.path, "-o", exe] + case.compiler_flags()
+        argv = opts.compiler + ["build", case.path, "-o", exe] + flags + case.compiler_flags()
         cmd = command_line(argv)
         comp = run_process(argv, opts.compile_timeout, ROOT)
         if comp.timed_out:
@@ -794,6 +814,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="seconds a test program may run")
     ap.add_argument("--compile-timeout", type=float, default=DEFAULT_COMPILE_TIMEOUT,
                     help="seconds one compiler invocation may take")
+    ap.add_argument("--variants", default="", metavar="FLAGS;FLAGS...",
+                    help="build every run test once per semicolon-separated set of extra build "
+                         "flags (e.g. '-O0;-O2;-Os;-O0 -g'); each must print the expected output")
     return ap
 
 
@@ -806,6 +829,10 @@ def main(argv: list[str]) -> int:
     opts.compile_timeout = args.compile_timeout
     opts.verbose = args.verbose
     opts.lint_only = args.lint
+    if args.variants.strip() != "":
+        opts.variants = []
+        for part in args.variants.split(";"):
+            opts.variants.append(shlex.split(part))
 
     cases = select(discover(TESTS_DIR), args.filters)
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)

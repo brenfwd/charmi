@@ -23,6 +23,7 @@ source text
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
+      # with opts.debug: DWARF metadata built by debuginfo.DebugInfo (D-098)
   codegen.emit_object(ir_text: str, opts) -> bytes
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
 ```
@@ -86,7 +87,8 @@ emitted. The **line** of the primary span is part of the test contract
 | L008 | borrow | the consuming use |
 | D003 | linearity | moving a part out of a value tracked only as a whole (D-064): the moving use |
 | B001, B002 | borrow | the conflicting use / move / assignment / borrow (a loop's `&mut` borrow conflicting with its own loan from an earlier iteration: that borrow, e.g. a `&mut` loop's pattern, with a label at the assignment that kept the earlier loan, D-083) |
-| B003 | borrow | the `StorageDead` of the borrowed local; for a temporary, the `return` (or closing `}`) its reference leaves through (decisions D-047) |
+| B003 | borrow | the `StorageDead` of the borrowed local; for a temporary stored in memory outside the function, the `return` (or closing `}`) (decisions D-047, D-097) |
+| B004 | borrow | the `return` keyword / `?` / `try`, or the closing `}` for a tail value, whose value holds a borrow of this frame (a local, a parameter's slot, a temporary), or -- for a view-typed result -- borrows of more than one parameter; with a label at the borrow (decisions D-097) |
 
 Each linearity error names the value (``linear value `t` ...``) and carries a
 secondary label at the local's declaration (``created here``); L002 and L003
@@ -271,6 +273,15 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   callee -- reads the field (`check_field`) and calls the value.
   Value-entry checks in name lookups use `is_value_entry` (locals,
   captures, uncaptured locals).
+* Phase 2f (D-097): struct fields and user enum payloads may hold
+  references (view types, `types.is_view` / `contains_view`); T020 is only
+  a `never` field.  Sema needs nothing else: auto-deref, method calls and
+  `&mut` uniqueness (D-014) work through reference fields as through any
+  reference, and a view holding a `&mut` is affine.  Every coercion site
+  that checks a by-value use first (a block's tail, a `match` arm, a `let`
+  with an expected type, besides `expr_to`) goes through `use_value_as`,
+  which leaves a `&mut` place that `coerce` reborrows shared unmoved
+  (D-096, D-099).
 * Call arguments go through `arg_to` (D-006, D-096): a place holding a
   `&mut T` passed for a `&mut T` parameter is left as the place (lowering
   reborrows it), with T006 when it is reached through a shared reference
@@ -462,21 +473,46 @@ read (a move for non-copyable elements) of the holder and its result holds
 the holder's loans; `IterEnd` is no access; a payload place `e.<k>` overlaps `e`
 (prefix rule) and the binding `Ref`s of a by-reference `match` are ordinary
 loans (D-069).
-References that may leave the function (decisions D-047): reference
-parameters hold a pseudo-loan EXTERNAL; storing through a reference that
-holds it puts the stored loans into always-live outside memory; a call
+References that may leave the function (decisions D-047, D-097): each
+reference-carrying parameter holds its own pseudo-loan EXTERNAL
+(`Loan.param`); storing through a reference that holds one puts the
+stored loans into always-live outside memory (SINK); a call
 may store argument loans through any `&mut` reachable from an argument, at
 any depth (`call_stores`, refined by D-093): every loan the argument holds
 whose place could hold a reference to a stored loan's place receives it,
 outside memory too if a pointee type reachable in the argument could hold
-one -- except the argument's own pointee when it always points into the
+one (raw pointers count as references to memory of their pointee type
+here, even behind a shared reference, so `slot.put(&x)` for `Slot { p:
+*mut &i32 }` makes `slot` borrow `x`; a value owning such memory carries
+its loans, `carries_loans`, D-099) -- except the argument's own pointee when it always points into the
 frame (`local_ref`: a reference local, not a parameter, whose every
 definition is `&mut x` of a place not behind a deref, a borrow through one
 deref of another such local, or a copy of one, and which is never mutably
 borrowed itself: a closure receiver, `let r = &mut add`, its reborrows,
 `map`'s `$map_fn`); a loan on
-a temporary still held by the returned value or the outside memory at a
-`Return` is B003 there.  An indirect call's `callee` is a read.  A two-phase receiver loan
+a temporary still held by the outside memory at a `Return` is B003
+there.  A call's result holds only the argument loans its type allows
+(`call_result_loans`, D-097, D-099): arguments a reference in the result
+could be derived from (compatible pointee types, or the argument reaches a
+raw pointer: it may own memory of any type), and of their loans those
+`value_loans` keeps: the EXTERNAL ones, those on a place the result could
+point into, and those on a place reaching a `&mut` (a reborrow through it)
+or a raw pointer (memory it owns, `cell.get()`).  The same filter applies
+to a reference copied out of memory behind a reference (`copy (*hr).r`,
+`operand_loans`): it holds the loans stored there, not the container's.
+The type walks (`ref_pointees`, `has_component`, `reaches_mut_ref`,
+`reaches_raw_ptr`) never empty their `visiting` set, so they are linear on
+type DAGs, and the filter's queries are memoized per function.  At a
+`Return` whose value holds references (`check_returned_borrows`, B004):
+every loan it holds must be EXTERNAL or a reborrow (a place behind a
+deref, judged by the loans it inherits); for a result type containing a
+view type the EXTERNAL loans of all `return`s together must be one
+parameter's (B004 at the first `return` in source order that adds a
+second one).  `collect_returned` gathers, before the check pass, the frame
+loans any return may hold, so their local's StorageDead does not report
+them again as B003, and that first `return` (D-099).  One conflict
+(B001 / B002 / L008) is reported per place and source position.  An indirect
+call's `callee` is a read.  A two-phase receiver loan
 (decisions D-048) conflicts only with moves until the call that consumes its
 temporary, where it is checked like a fresh `&mut`.
 The instruction that creates a loan and the instruction that last uses it do
@@ -485,12 +521,19 @@ created itself in an earlier loop iteration is reported as "borrowed again"
 with the live named local holding that loan and the assignment that stored
 it there (found by replaying the may-hold transfer from the fixpoint, D-083).
 Places are named by `linearity.place_name`; `*tmp` of a temporary with a
-`Local.referent` renders as the referent.
+`Local.referent` renders as the referent, and a field or element through
+references is written with auto-deref (`r.x`, not `(*r).x`, D-097;
+`rr.a[1]` through two, D-099).  A closure's receiver parameter is named
+by its captures in B004 (`param_text`).
 
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
 * Every local is an `alloca` in the entry block; run `mem2reg`/`sroa` (new
-  pass manager) at all levels; `-O2` runs the full O2 pipeline.
+  pass manager) at all levels but `-O0 -g`, which runs no pass so every
+  statement keeps its line-table row (D-099); `-O2` runs the full O2 pipeline, `-Os` the
+  O2 pipeline on `optsize` functions with a smaller inline threshold and
+  no unrolling or vectorization (D-029); every run test and example is
+  verified at each level, with and without `-g` (D-098).
 * All functions `nounwind`; never `mustprogress`; no landing pads.
 * Plain `add`/`sub`/`mul` (no `nsw`/`nuw`) in checkpoint 1.
 * Integers: `iN`; `bool`: `i1`; `f32`/`f64`: `float`/`double` (plain IEEE
@@ -559,19 +602,38 @@ Places are named by `linearity.place_name`; `*tmp` of a temporary with a
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
   (default host; only targets with 64-bit pointers, else D002, decisions
-  D-052), `emit_llvm_path`.
+  D-052), `emit_llvm_path`, `debug` (`-g`).
+* Debug information (`-g`, decisions D-098; `charmi0/debuginfo.py`, an
+  extra module beside codegen): `ModuleGen.dbg` is a `debuginfo.DebugInfo`
+  (None without `-g`) holding the compile unit, the `DIFile`s and the type
+  nodes; `FunctionGen.run` creates the function's `DISubprogram`
+  (`debuginfo.Subprogram`), gives the entry block the function's line,
+  emits `llvm.dbg.declare` for parameters and named user locals after the
+  allocas, and sets `IRBuilder.debug_metadata` from every CIR
+  instruction's and terminator's span before generating it
+  (`FunctionGen.set_location`; no span keeps the current location), so
+  every LLVM instruction has a `!dbg` location (an `unreachable` is a
+  `codegen.LocatedUnreachable`, which prints it; llvmlite's does not).
+  Metadata nodes are uniqued by `DebugInfo.node` / `tuple` (child nodes by
+  identity), not by llvmlite's recursive hashing; `DILocalVariable`s are
+  distinct.  The compile unit has `nameTableKind: None` (no
+  `.debug_names`), `fn` types name their signature's types through the
+  forward-declaration guard of pointees, and sizes / offsets beyond 64 bits
+  are left out (D-099).
 
 ## Driver and CLI
 
 ```
-python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
+python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
 python -m charmi0 run FILE... [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 python -m charmi0 check FILE... [--dump-cir] [--error-format=...] [--stdlib DIR]  # front end + CIR checks, no codegen
 python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
 ```
 
 FILE is the entry module of a program; the modules it imports are found
-from it (D-084).  `--stdlib DIR` (`driver.Options.stdlib`) is where `import
+from it (D-084).  `-g` adds DWARF debug information at any optimization
+level; it is off by default (`-g0` turns it off again; `check` rejects it;
+D-098).  `--stdlib DIR` (`driver.Options.stdlib`) is where `import
 std.name` looks (default `<repo>/std`, `resolve.default_stdlib`).  The
 `parse` stage parses the entry file; the `resolve` stage reads and parses
 the imported ones, so their syntax errors stop the pipeline after resolve.
@@ -631,5 +693,10 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
 `run_tests.py` uses `python -m charmi0 check --error-format=short` for reject
 tests and `build` + executing the binary for run tests, runs tests in
 parallel, prints a summary, and exits non-zero on any failure. Options:
-`-k SUBSTR` to filter, `-v` for details, `--unit` to also run unit tests.
-`./ci.sh` runs everything (`uv run python tests/run_tests.py --unit`).
+`-k SUBSTR` to filter, `-v` for details, `--unit` to also run unit tests,
+`--variants "-O2;-Os;-g"` to build every run test once per set of extra
+build flags, each of which must print the expected output (D-098).
+`./ci.sh` runs everything (`uv run python tests/run_tests.py --unit`, then
+the run tests again at `-O2`, `-Os`, `-g`, `-O2 -g`, `-Os -g`, then
+`examples/check.py`, which builds each example at `-O0`, `-O2`, `-Os`,
+`-g` and `-O2 -g`).

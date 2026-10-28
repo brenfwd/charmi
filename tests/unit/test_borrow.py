@@ -449,9 +449,9 @@ class B003(unittest.TestCase):
         x = f.param("x", T.I32)
         t = f.temp(REF_I32)
         f.assign(t, cir.Ref(P(x), False), 2)
-        f.dead(x, 3)  # <- B003
-        f.ret(3, cir.Copy(P(t)))
-        self.assertEqual(codes(f), [("B003", 3)])
+        f.dead(x, 3)
+        f.ret(3, cir.Copy(P(t)))  # <- B004: the parameter's own slot (D-097)
+        self.assertEqual(codes(f), [("B004", 3)])
 
     def test_reborrow_may_outlive_reference_variable(self):
         # the referent, not the reference variable, bounds a reborrow
@@ -696,17 +696,17 @@ class EscapingReferences(unittest.TestCase):
         f.ret(9)
         self.assertEqual(codes(f), [])
 
-    def test_returning_reference_to_temporary_is_b003(self):
-        # fn dangling() &i32 { &five() }
+    def test_returning_reference_to_temporary_is_b004(self):
+        # fn dangling() &i32 { &five() }  -- B004 since D-097 (was B003)
         f = FB(REF_I32)
         t = f.temp(T.I32)
         f.call(t, FIVE, [], 2)
         r = f.temp(REF_I32)
         f.assign(r, cir.Ref(P(t), False), 2)
-        f.ret(3, cir.Copy(P(r)))  # <- B003 (temporaries have no StorageDead)
+        f.ret(3, cir.Copy(P(r)))  # <- B004 (not derived from a parameter)
         diags = run(f)
-        self.assertEqual(diags.codes(), [("B003", 3)])
-        self.assertIn("temporary", diags.items[0].message)
+        self.assertEqual(diags.codes(), [("B004", 3)])
+        self.assertIn("temporary", diags.items[0].label)
         self.assertEqual(diags.items[0].secondary[0].span.line, 2)
 
     def test_returning_reference_to_param_referent_ok(self):
@@ -845,6 +845,347 @@ class TwoPhase(unittest.TestCase):
         f.dead(x, 6)
         f.ret(6)
         self.assertEqual(codes(f), [("B001", 4)])
+
+
+# Phase 2f (decisions D-097): view types, B004, call results.
+PAIR = struct("Pair", False, [("a", REF_I32), ("b", REF_I32)])
+ITER = struct("Iter", False, [("s", T.SliceType(T.I32)), ("i", T.USIZE)])
+CURSOR = struct("Cursor", False, [("t", MUT_I32), ("n", T.U32)])
+OPT_REF_I32 = T.make_option(REF_I32)
+NEXT = cir.ExternFn("next", [T.RefType(ITER, True)], OPT_REF_I32)
+TARGET = cir.ExternFn("target", [T.RefType(CURSOR, True)], MUT_I32)
+LOOKUP = cir.ExternFn("lookup", [REF_I32, T.RefType(T.U8, False)], REF_I32)
+
+
+class ReturnedReferences(unittest.TestCase):
+    def test_reference_to_local_is_b004_not_b003(self):
+        # fn f() &i32 { let x = 5; &x }
+        f = FB(REF_I32)
+        x = f.var("x", T.I32, 2, i32(5))
+        t = f.temp(REF_I32)
+        f.assign(t, cir.Ref(P(x), False), 3)
+        f.dead(x, 4)
+        f.ret(4, cir.Copy(P(t)))
+        diags = run(f)
+        self.assertEqual(diags.codes(), [("B004", 4)])
+        self.assertIn("`x`", diags.items[0].label)
+
+    def test_reborrow_of_parameter_ok(self):
+        # fn f(p: &Pair) &i32 { &*p.b }
+        f = FB(REF_I32)
+        p = f.param("p", T.RefType(PAIR, False))
+        t = f.temp(REF_I32)
+        f.assign(t, cir.Ref(P(p).deref().field(1).deref(), False), 2)
+        f.dead(p, 3)
+        f.ret(3, cir.Copy(P(t)))
+        self.assertEqual(codes(f), [])
+
+    def test_plain_reference_from_two_parameters_ok(self):
+        f = FB(REF_I32)
+        a = f.param("a", REF_I32)
+        b = f.param("b", REF_I32)
+        c = f.temp(T.BOOL)
+        f.call(c, COND, [], 2)
+        then = f.block()
+        else_ = f.block()
+        join = f.block(merge=5)
+        t = f.temp(REF_I32)
+        f.branch(c, then, else_, 2)
+        f.at(then)
+        f.assign(t, cir.Use(cir.Copy(P(a))), 3)
+        f.goto(join)
+        f.at(else_)
+        f.assign(t, cir.Use(cir.Copy(P(b))), 4)
+        f.goto(join)
+        f.at(join)
+        f.dead(b, 5)
+        f.dead(a, 5)
+        f.ret(5, cir.Copy(P(t)))
+        self.assertEqual(codes(f), [])
+
+    def test_view_from_two_parameters_is_b004(self):
+        # fn f(a: &i32, b: &i32) Pair { Pair { a, b } }
+        f = FB(PAIR)
+        a = f.param("a", REF_I32)
+        b = f.param("b", REF_I32)
+        t = f.temp(PAIR)
+        f.assign(t, cir.MakeStruct(PAIR, (cir.Copy(P(a)), cir.Copy(P(b)))), 2)
+        f.dead(b, 3)
+        f.dead(a, 3)
+        f.ret(3, cir.Move(P(t)))
+        diags = run(f)
+        self.assertEqual(diags.codes(), [("B004", 3)])
+        self.assertIn("`a` and `b`", diags.items[0].label)
+
+    def test_view_from_one_parameter_ok(self):
+        f = FB(PAIR)
+        a = f.param("a", REF_I32)
+        t = f.temp(PAIR)
+        f.assign(t, cir.MakeStruct(PAIR, (cir.Copy(P(a)), cir.Copy(P(a)))), 2)
+        f.dead(a, 3)
+        f.ret(3, cir.Move(P(t)))
+        self.assertEqual(codes(f), [])
+
+
+class CallResults(unittest.TestCase):
+    def test_element_reference_does_not_borrow_the_iterator(self):
+        # var it = Iter {..}; let a = next(&mut it); let b = next(&mut it); use(a, b)
+        f = FB()
+        xs = f.var("xs", T.ArrayType(T.I32, 3), 2, cir.Use(cir.Const(0, T.ArrayType(T.I32, 3))))
+        s = f.temp(T.RefType(T.ArrayType(T.I32, 3), False))
+        f.assign(s, cir.Ref(P(xs), False), 3)
+        it = f.var("it", ITER, 3, cir.MakeStruct(ITER, (cir.Copy(P(s)), cir.Const(0, T.USIZE))))
+        t1 = f.temp(T.RefType(ITER, True))
+        f.assign(t1, cir.Ref(P(it), True, True), 4)
+        a = f.user("a", OPT_REF_I32, 4)
+        f.emit(cir.StorageLive(a, sp(4)))
+        f.call(a, NEXT, [cir.Move(P(t1))], 4)
+        t2 = f.temp(T.RefType(ITER, True))
+        f.assign(t2, cir.Ref(P(it), True, True), 5)
+        b = f.user("b", OPT_REF_I32, 5)
+        f.emit(cir.StorageLive(b, sp(5)))
+        f.call(b, NEXT, [cir.Move(P(t2))], 5)
+        f.emit(cir.Discard(cir.Copy(P(a)), sp(6)))
+        f.emit(cir.Discard(cir.Copy(P(b)), sp(6)))
+        x2 = f.temp(T.I32)
+        f.assign(x2, cir.Use(cir.Const(1, T.I32)), 7)
+        f.assign(P(xs).index(0), cir.Use(cir.Copy(P(x2))), 7)  # xs no longer viewed
+        for l in (b, a, it, xs):
+            f.dead(l, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [])
+
+    def test_element_reference_keeps_the_viewed_array_borrowed(self):
+        f = FB()
+        xs = f.var("xs", T.ArrayType(T.I32, 3), 2, cir.Use(cir.Const(0, T.ArrayType(T.I32, 3))))
+        s = f.temp(T.RefType(T.ArrayType(T.I32, 3), False))
+        f.assign(s, cir.Ref(P(xs), False), 3)
+        it = f.var("it", ITER, 3, cir.MakeStruct(ITER, (cir.Copy(P(s)), cir.Const(0, T.USIZE))))
+        t1 = f.temp(T.RefType(ITER, True))
+        f.assign(t1, cir.Ref(P(it), True, True), 4)
+        a = f.user("a", OPT_REF_I32, 4)
+        f.emit(cir.StorageLive(a, sp(4)))
+        f.call(a, NEXT, [cir.Move(P(t1))], 4)
+        f.assign(P(xs).index(0), i32(1), 5)  # <- B002: `a` may point into xs
+        f.emit(cir.Discard(cir.Copy(P(a)), sp(6)))
+        for l in (a, it, xs):
+            f.dead(l, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [("B002", 5)])
+
+    def test_reborrow_through_mut_field_keeps_holder_borrowed(self):
+        # let r = target(&mut cur); *cur.t = 5 (B001); use(r)
+        f = FB()
+        x = f.var("x", T.I32, 2, i32(1))
+        tx = f.temp(MUT_I32)
+        f.assign(tx, cir.Ref(P(x), True), 3)
+        cur = f.var("cur", CURSOR, 3, cir.MakeStruct(CURSOR, (cir.Move(P(tx)), cir.Const(0, T.U32))))
+        t1 = f.temp(T.RefType(CURSOR, True))
+        f.assign(t1, cir.Ref(P(cur), True), 4)
+        r = f.user("r", MUT_I32, 4)
+        f.emit(cir.StorageLive(r, sp(4)))
+        f.call(r, TARGET, [cir.Move(P(t1))], 4)
+        f.assign(P(cur).field(0).deref(), i32(5), 5)  # <- B001
+        f.call(None, USE_MUT, [cir.Move(P(r))], 6)
+        for l in (r, cur, x):
+            f.dead(l, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [("B001", 5)])
+
+    def test_unrelated_argument_type_is_not_borrowed(self):
+        # let r = lookup(&a, &k); k = 2; use(r)  -- a `&u8` cannot yield a `&i32`
+        f = FB()
+        a = f.var("a", T.I32, 2, i32(1))
+        k = f.var("k", T.U8, 2, cir.Use(cir.Const(1, T.U8)))
+        ta = f.temp(REF_I32)
+        tk = f.temp(T.RefType(T.U8, False))
+        f.assign(ta, cir.Ref(P(a), False), 3)
+        f.assign(tk, cir.Ref(P(k), False), 3)
+        r = f.user("r", REF_I32, 3)
+        f.emit(cir.StorageLive(r, sp(3)))
+        f.call(r, LOOKUP, [cir.Copy(P(ta)), cir.Copy(P(tk))], 3)
+        f.assign(P(k), cir.Use(cir.Const(2, T.U8)), 4)
+        f.assign(P(a), i32(3), 5)  # <- B002: `r` may point to `a`
+        f.call(None, USE_REF, [cir.Copy(P(r))], 6)
+        for l in (r, k, a):
+            f.dead(l, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [("B002", 5)])
+
+    def test_helpers(self):
+        self.assertTrue(borrow.reaches_mut_ref(CURSOR))
+        self.assertTrue(borrow.reaches_mut_ref(T.RefType(CURSOR, False)))
+        self.assertFalse(borrow.reaches_mut_ref(ITER))
+        self.assertTrue(borrow.types_overlap([T.I32], [POINT]))
+        self.assertFalse(borrow.types_overlap([T.I32], [ITER]))
+        self.assertTrue(T.contains_view(T.RefType(PAIR, False)))
+        self.assertFalse(T.contains_view(T.TupleType((REF_I32, REF_I32))))
+
+
+# Phase 2f review (decisions D-099): raw-pointer owners, copies through
+# references, linear type walks, one view rule per function.
+CELL = struct("Cell", True, [("p", T.RawPtrType(T.I32, True))])
+REF_CELL = T.RefType(CELL, False)
+CELL_GET = cir.ExternFn("get", [REF_CELL], REF_I32)
+CELL_RELEASE = cir.ExternFn("release", [CELL], T.VOID)
+SLOT = struct("Slot", False, [("p", T.RawPtrType(REF_I32, True))])
+SLOT_PUT = cir.ExternFn("put", [T.RefType(SLOT, True), REF_I32], T.VOID)
+SLOT_USE = cir.ExternFn("use_slot", [T.RefType(SLOT, False)], T.VOID)
+BUF = struct("Buf", False, [("data", T.RawPtrType(T.U8, True))])
+BUF_WRITE = cir.ExternFn("write", [T.RefType(BUF, True), REF_I32], T.VOID)
+BUF_USE = cir.ExternFn("use_buf", [T.RefType(BUF, False)], T.VOID)
+HOLDER = struct("Holder", False, [("r", REF_I32)])
+
+
+class RawPointerOwners(unittest.TestCase):
+    def test_result_keeps_the_owner_borrowed(self):
+        # let r = get(&cell); release(cell) (L008: r points into its heap cell); use(r)
+        f = FB()
+        cell = f.var("cell", CELL, 2, cir.MakeStruct(CELL, (cir.Const(0, T.RawPtrType(T.I32, True)),)))
+        t = f.temp(REF_CELL)
+        f.assign(t, cir.Ref(P(cell), False), 3)
+        r = f.user("r", REF_I32, 3)
+        f.emit(cir.StorageLive(r, sp(3)))
+        f.call(r, CELL_GET, [cir.Copy(P(t))], 3)
+        f.call(None, CELL_RELEASE, [cir.Move(P(cell))], 4)  # <- L008
+        f.call(None, USE_REF, [cir.Copy(P(r))], 5)
+        f.dead(r, 6)
+        f.dead(cell, 6)
+        f.ret(6)
+        self.assertEqual(codes(f), [("L008", 4)])
+
+    def test_store_into_owned_reference_memory(self):
+        # var slot; { let x = 1; put(&mut slot, &x) } (B003); use_slot(&slot)
+        f = FB()
+        slot = f.var("slot", SLOT, 2, cir.MakeStruct(SLOT, (cir.Const(0, T.RawPtrType(REF_I32, True)),)))
+        x = f.var("x", T.I32, 3, i32(1))
+        ts = f.temp(T.RefType(SLOT, True))
+        f.assign(ts, cir.Ref(P(slot), True), 4)
+        tx = f.temp(REF_I32)
+        f.assign(tx, cir.Ref(P(x), False), 4)
+        f.call(None, SLOT_PUT, [cir.Move(P(ts)), cir.Copy(P(tx))], 4)
+        f.dead(x, 5)  # <- B003
+        moved = f.var("moved", SLOT, 6, cir.Use(cir.Move(P(slot))))  # the loan moves along
+        tu = f.temp(T.RefType(SLOT, False))
+        f.assign(tu, cir.Ref(P(moved), False), 7)
+        f.call(None, SLOT_USE, [cir.Copy(P(tu))], 7)
+        f.dead(moved, 8)
+        f.dead(slot, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [("B003", 5)])
+
+    def test_byte_buffer_cannot_hold_a_reference(self):
+        # `*mut u8` memory holds no reference: writing from a temporary is fine.
+        f = FB()
+        buf = f.var("buf", BUF, 2, cir.MakeStruct(BUF, (cir.Const(0, T.RawPtrType(T.U8, True)),)))
+        x = f.var("x", T.I32, 3, i32(1))
+        tb = f.temp(T.RefType(BUF, True))
+        f.assign(tb, cir.Ref(P(buf), True), 4)
+        tx = f.temp(REF_I32)
+        f.assign(tx, cir.Ref(P(x), False), 4)
+        f.call(None, BUF_WRITE, [cir.Move(P(tb)), cir.Copy(P(tx))], 4)
+        f.dead(x, 5)
+        tu = f.temp(T.RefType(BUF, False))
+        f.assign(tu, cir.Ref(P(buf), False), 6)
+        f.call(None, BUF_USE, [cir.Copy(P(tu))], 6)
+        f.dead(buf, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [])
+
+    def test_helpers(self):
+        self.assertTrue(borrow.reaches_raw_ptr(CELL))
+        self.assertTrue(borrow.reaches_raw_ptr(T.RefType(T.TupleType((T.U8, CELL)), False)))
+        self.assertTrue(borrow.reaches_raw_ptr(T.RawPtrType(T.U8, False, True)))
+        self.assertFalse(borrow.reaches_raw_ptr(ITER))
+        self.assertFalse(borrow.reaches_mut_ref(CELL))
+
+
+class CopiesThroughReferences(unittest.TestCase):
+    def test_copied_reference_does_not_borrow_its_container(self):
+        # { let h = Holder { r: &x }; let hr = &h; keep = hr.r }  use(keep)
+        f = FB()
+        x = f.var("x", T.I32, 2, i32(5))
+        keep = f.user("keep", REF_I32, 3, True)
+        f.emit(cir.StorageLive(keep, sp(3)))
+        tx = f.temp(REF_I32)
+        f.assign(tx, cir.Ref(P(x), False), 3)
+        f.assign(keep, cir.Use(cir.Copy(P(tx))), 3)
+        tx2 = f.temp(REF_I32)
+        f.assign(tx2, cir.Ref(P(x), False), 4)
+        h = f.var("h", HOLDER, 4, cir.MakeStruct(HOLDER, (cir.Copy(P(tx2)),)))
+        hr = f.var("hr", T.RefType(HOLDER, False), 5, cir.Ref(P(h), False))
+        f.assign(keep, cir.Use(cir.Copy(P(hr).deref().field(0))), 6)
+        f.dead(hr, 7)
+        f.dead(h, 7)  # fine: `keep` points to `x`, not into `h`
+        f.call(None, USE_REF, [cir.Copy(P(keep))], 8)
+        f.assign(x, i32(6), 9)  # `keep` is no longer used
+        f.dead(keep, 10)
+        f.dead(x, 10)
+        f.ret(10)
+        self.assertEqual(codes(f), [])
+
+    def test_copied_reference_keeps_its_referent_borrowed(self):
+        f = FB()
+        x = f.var("x", T.I32, 2, i32(5))
+        tx = f.temp(REF_I32)
+        f.assign(tx, cir.Ref(P(x), False), 3)
+        h = f.var("h", HOLDER, 3, cir.MakeStruct(HOLDER, (cir.Copy(P(tx)),)))
+        hr = f.var("hr", T.RefType(HOLDER, False), 4, cir.Ref(P(h), False))
+        keep = f.var("keep", REF_I32, 5, cir.Use(cir.Copy(P(hr).deref().field(0))))
+        f.assign(x, i32(6), 6)  # <- B002
+        f.call(None, USE_REF, [cir.Copy(P(keep))], 7)
+        for l in (keep, hr, h, x):
+            f.dead(l, 8)
+        f.ret(8)
+        self.assertEqual(codes(f), [("B002", 6)])
+
+
+class TypeWalks(unittest.TestCase):
+    def test_dags_take_linear_time(self):
+        # S{k} = struct { a: &S{k-1}, b: &S{k-1} } (and by value): 2^60 paths.
+        refs = struct("R0", False, [("v", T.I32)])
+        inline = struct("I0", False, [("v", T.U16)])
+        k = 1
+        while k <= 60:
+            refs = struct("R" + str(k), False, [("a", T.RefType(refs, False)), ("b", T.RefType(refs, False))])
+            inline = struct("I" + str(k), False, [("a", inline), ("b", inline)])
+            k += 1
+        out: list[T.Type] = []
+        borrow.ref_pointees(T.RefType(refs, False), out, set())
+        self.assertEqual(len(out), 121)  # each struct's two fields, once
+        self.assertFalse(borrow.has_component(inline, T.U8, set()))
+        self.assertTrue(borrow.has_component(inline, T.U16, set()))
+        self.assertFalse(borrow.reaches_mut_ref(refs))
+        self.assertFalse(borrow.reaches_raw_ptr(refs))
+        self.assertTrue(borrow.can_point_into(T.RefType(refs, False), T.I32))
+
+
+class ViewReturnRule(unittest.TestCase):
+    def test_every_return_counts(self):
+        # fn early(a: &i32, b: &i32) Pair { if c { return Pair {a, a} } Pair {b, b} }
+        f = FB(PAIR)
+        a = f.param("a", REF_I32)
+        b = f.param("b", REF_I32)
+        c = f.temp(T.BOOL)
+        f.call(c, COND, [], 2)
+        then = f.block()
+        else_ = f.block()
+        f.branch(c, then, else_, 2)
+        f.at(then)
+        v1 = f.temp(PAIR)
+        f.assign(v1, cir.MakeStruct(PAIR, (cir.Copy(P(a)), cir.Copy(P(a)))), 3)
+        f.ret(3, cir.Move(P(v1)))
+        f.at(else_)
+        v2 = f.temp(PAIR)
+        f.assign(v2, cir.MakeStruct(PAIR, (cir.Copy(P(b)), cir.Copy(P(b)))), 4)
+        f.ret(5, cir.Move(P(v2)))
+        diags = run(f)
+        self.assertEqual(diags.codes(), [("B004", 5)])
+        d = diags.items[0]
+        self.assertIn("`b`", d.label)
+        self.assertEqual(len(d.secondary), 1)
+        self.assertEqual(d.secondary[0].span.line, 3)
+        self.assertIn("`a`", d.secondary[0].message)
 
 
 if __name__ == "__main__":

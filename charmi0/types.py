@@ -599,8 +599,52 @@ def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
 
 
 def contains_ref(t: Type) -> bool:
-    """True if ``t`` holds a reference (``&T``/``&mut T``/slice) -- a view type."""
+    """True if a value of ``t`` holds a reference (``&T``/``&mut T``/slice)."""
     return _contains_ref(t, set())
+
+
+def is_view(t: Type) -> bool:
+    """A *view type* (spec 4.4, decisions D-097): a user-declared struct or
+    enum (not a closure, not the built-in ``?T`` / ``E!T``) with a field or
+    payload that holds a reference.  Returning one requires all of its
+    borrows to come from one single reference parameter (B004)."""
+    if isinstance(t, StructType):
+        return t.closure is None and contains_ref(t)
+    if isinstance(t, EnumType):
+        return t.builtin == "" and contains_ref(t)
+    return False
+
+
+def contains_view(t: Type) -> bool:
+    """True if a value of ``t`` holds a view type anywhere: ``t`` itself, a
+    field, element or payload, or the pointee of a reference in it."""
+    return _contains_view(t, set())
+
+
+def _contains_view(t: Type, visiting: set[int]) -> bool:
+    if isinstance(t, RefType):
+        return _contains_view(t.pointee, visiting)
+    if isinstance(t, SliceType):
+        return _contains_view(t.elem, visiting)
+    if isinstance(t, StructType):
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        if is_view(t):
+            return True
+        return any(_contains_view(f.ty, visiting) for f in t.fields)
+    if isinstance(t, EnumType):
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        if is_view(t):
+            return True
+        return any(v.payload is not None and _contains_view(v.payload, visiting) for v in t.variants)
+    if isinstance(t, TupleType):
+        return any(_contains_view(e, visiting) for e in t.elems)
+    if isinstance(t, ArrayType):
+        return _contains_view(t.elem, visiting)
+    return False
 
 
 def _contains_ref(t: Type, visiting: set[int]) -> bool:

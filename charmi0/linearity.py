@@ -223,11 +223,23 @@ def place_name(fn: cir.Function, place: cir.Place) -> str:
         start = 2
         if cap[1] and len(place.proj) > 2 and isinstance(place.proj[2], cir.ProjDeref):
             start = 3
+    ty = loc.ty
+    j = 0
+    while j < start:
+        ty = cir.projected_type(ty, place.proj[j])
+        j += 1
     k = start
     while k < len(place.proj):
         p = place.proj[k]
         k += 1
+        pty = ty
+        ty = cir.projected_type(ty, p)
         if isinstance(p, cir.ProjDeref):
+            if isinstance(pty, T.RefType) and auto_derefs(ty, place, k):
+                # A field or element through references is written with
+                # auto-deref: `r.x`, `r[0]`, `rr.a[1]` for `rr: &mut &mut S`
+                # (decisions D-053, D-099).
+                continue
             s = "*" + s
             simple = False
         else:
@@ -241,6 +253,18 @@ def place_name(fn: cir.Function, place: cir.Place) -> str:
             else:
                 s = s + "." + str(p.index)
     return s
+
+
+def auto_derefs(ty: T.Type, place: cir.Place, k: int) -> bool:
+    """For ``place_name``: True if the projections of ``place`` from ``k``
+    on (``ty`` is the type there) are more derefs of references followed by
+    a field or element, which the source writes without the derefs."""
+    while k < len(place.proj) and isinstance(place.proj[k], cir.ProjDeref):
+        if not isinstance(ty, T.RefType):
+            return False
+        ty = cir.projected_type(ty, place.proj[k])
+        k += 1
+    return k < len(place.proj) and isinstance(place.proj[k], (cir.ProjField, cir.ProjIndex))
 
 
 def closure_capture(fn: cir.Function, place: cir.Place) -> tuple[str, bool] | None:

@@ -3,7 +3,8 @@
 Usage (from the repo root):  uv run python examples/check.py
 
 * examples/*.charmi must compile and print exactly the `// expect-output:`
-  block at the end of the file.
+  block at the end of the file -- built at -O0 (the default), -O2 and -Os,
+  and with DWARF debug information (-g), every build printing the same.
 * examples/rejected/*.charmi must fail to compile with exactly the
   `// expect-error: CODE at line N` errors listed in their header.
 """
@@ -16,6 +17,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 COMPILER = [sys.executable, "-m", "charmi0"]
+
+# Extra `build` flags; each build of an example must print the expected output.
+VARIANTS = [[], ["-O2"], ["-Os"], ["-g"], ["-O2", "-g"]]
 
 
 def expected_output(text):
@@ -38,11 +42,14 @@ def expected_errors(text):
 
 def check_run(path):
     want = expected_output(open(path).read())
-    proc = subprocess.run(COMPILER + ["run", path], cwd=ROOT, capture_output=True, text=True, timeout=300)
-    if proc.returncode != 0:
-        return f"exit status {proc.returncode}\n{proc.stderr}"
-    if want is not None and proc.stdout != want:
-        return f"output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
+    for flags in VARIANTS:
+        proc = subprocess.run(COMPILER + ["run", path] + flags, cwd=ROOT, capture_output=True, text=True,
+                              timeout=300)
+        label = " ".join(flags) if flags else "-O0"
+        if proc.returncode != 0:
+            return f"[{label}] exit status {proc.returncode}\n{proc.stderr}"
+        if want is not None and proc.stdout != want:
+            return f"[{label}] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
     return None
 
 

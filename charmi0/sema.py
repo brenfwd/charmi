@@ -1182,14 +1182,10 @@ class Checker:
                 R.report_duplicate(f.name, f.name_span, field_spans[f.name], self.diags)
                 continue
             field_spans[f.name] = f.name_span
-            if not is_err(fty) and T.contains_ref(fty):
-                self.error("T020", f"field `{f.name}` has type `{fty}`, which holds a reference; struct "
-                           "fields cannot hold references yet", f.ty.span,
-                           label="reference-typed field",
-                           help="view types arrive with the full borrow checker in phase 2 (decisions D-019); "
-                                "use a raw pointer inside `unsafe` code instead")
-                fty = ERR
-            elif is_never(fty):
+            # A field holding a reference makes the struct a view type
+            # (spec 4.4; decisions D-097): allowed, the borrow checker tracks
+            # its loans and B004 restricts returning it.
+            if is_never(fty):
                 self.error("T020", f"field `{f.name}` cannot have type `never`", f.ty.span)
                 fty = ERR
             st.fields.append(T.StructField(f.name, fty, f.name_span, f.is_pub))
@@ -1267,14 +1263,9 @@ class Checker:
             if k >= len(et.variants) or et.variants[k].span is not v.name_span:
                 continue  # a duplicate, skipped above
             if v.payload is not None:
+                # A payload holding a reference makes the enum a view type
+                # (spec 4.4; decisions D-097), like a struct field.
                 pty = self.eval_type(v.payload, et, None)
-                if not is_err(pty) and T.contains_ref(pty):
-                    self.error("T020", f"variant `{v.name}` has payload type `{pty}`, which holds a reference; "
-                               "enum payloads cannot hold references yet", v.payload.span,
-                               label="reference-typed payload",
-                               help="view types arrive with the full borrow checker in phase 2f (decisions D-019); "
-                                    "the built-in `?&T` may hold a reference")
-                    pty = ERR
                 et.variants[k].payload = pty
             k += 1
         return et
@@ -2361,6 +2352,15 @@ class BodyChecker:
         if hir.is_place(h) and not is_err(h.ty) and not T.is_copyable(h.ty):
             self.check_move_out(h)
         return h
+
+    def use_value_as(self, h: hir.HExpr, target: T.Type | None) -> hir.HExpr:
+        """``use_value`` for a value about to be coerced to ``target``: a
+        `&mut` place coerced to `&T` / `[]T` is a shared reborrow, not a move
+        (decisions D-096), at every coercion site -- a block's tail value and
+        a `match` arm as well as `return` (D-099)."""
+        if target is not None and self.shared_reborrow(h, target):
+            return h
+        return self.use_value(h)
 
     def check_move_out(self, h: hir.HExpr, matched: bool = False) -> bool:
         """Moving out through a dereference is L011 (D-013); otherwise every
@@ -5381,7 +5381,7 @@ class BodyChecker:
                     ty = T.VOID
             else:
                 h = self.check_expr(b.tail, expected)
-                h = self.use_value(h)
+                h = self.use_value_as(h, expected)
                 if is_never(h.ty):
                     ty = T.NEVER
                 elif expected is not None:
@@ -5960,7 +5960,7 @@ class BodyChecker:
         if ann is not None:
             return self.expr_to(value, ann)
         init = self.check_expr(value, hint)
-        init = self.use_value(init)
+        init = self.use_value_as(init, hint)
         if hint is not None:
             return self.coerce(init, hint)
         init = self.materialize(init, None)
@@ -6678,7 +6678,7 @@ class BodyChecker:
                 return h
             return hir.HBlock(T.VOID, h.span, [hir.HExprStmt(h.span, h)], None, h.span, False)
         h = self.check_expr(body, target)
-        h = self.use_value(h)
+        h = self.use_value_as(h, target)
         if is_never(h.ty):
             return h
         if target is not None:

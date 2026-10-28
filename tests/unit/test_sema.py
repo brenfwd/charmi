@@ -789,14 +789,31 @@ class StructTests(SemaTestCase):
             }
             """)
 
-    def test_reference_fields_t020(self):
-        self.expect("""
+    def test_reference_fields_are_view_types(self):
+        # Decisions D-097 (supersedes D-019): reference fields make a view type.
+        prog = self.ok("""
             const V = struct {
-                r: &i32,             // <- T020
-                m: &mut i32,         // <- T020
+                r: &i32,
+                m: &mut i32,
                 p: *i32,
             }
+            const W = struct { s: []u8, n: usize }
+            const E = enum { Borrowed(&i32), Owned(i32) }
+            const F = struct { n: i32 }
             """)
+        by_name = {}
+        for st in prog.structs:
+            by_name[st.name] = st
+        for et in prog.enums:
+            by_name[et.name] = et
+        self.assertTrue(T.is_view(by_name["V"]))
+        self.assertTrue(T.is_affine(by_name["V"]))
+        self.assertTrue(T.is_view(by_name["W"]))
+        self.assertTrue(T.is_copyable(by_name["W"]))
+        self.assertTrue(T.is_view(by_name["E"]))
+        self.assertFalse(T.is_view(by_name["F"]))
+        self.assertTrue(T.contains_view(T.make_option(by_name["W"])))
+        self.assertFalse(T.contains_view(T.make_option(T.RefType(T.I32, False))))
 
     def test_kind_computation(self):
         prog = self.ok("""
