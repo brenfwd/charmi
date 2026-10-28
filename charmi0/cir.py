@@ -25,9 +25,11 @@ Model (MIR-like):
   ``MakeStruct``, ``MakeAggregate`` (tuples, arrays), ``RepeatArray``,
   ``MakeSlice``, and from phase 2b ``MakeEnum``, ``Discriminant``,
   ``IndexRef`` (``&xs[i]`` after a bounds test) and ``OverflowOp``
-  (``(wrapped, overflowed)``).  Calls are ``Call`` instructions.
+  (``(wrapped, overflowed)``), and from phase 2c ``TakeElem`` (element
+  ``i`` of an array by value, in a ``for`` loop).  Calls are ``Call``
+  instructions.
 * **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
-  ``Discard``, ``Destructure``.
+  ``Discard``, ``Destructure``, and from phase 2c ``IterEnd``.
 * **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
 
 Scope/linearity protocol (what lowering guarantees, what checkers rely on):
@@ -63,6 +65,21 @@ Scope/linearity protocol (what lowering guarantees, what checkers rely on):
   construct (``if``/``match``/``and``/``or``/loop exit): the linearity checker
   reports L003 there.  Loop header blocks have ``loop_span`` (the loop
   keyword): disagreement between the entry edge and a back edge is L004.
+* ``for`` loops (phase 2c, decisions D-079, D-080) are ordinary CFGs: the
+  iterable is evaluated once into a hidden local, a ``usize`` counter
+  temporary is tested in the loop header (``loop_span`` = the ``for``
+  keyword) and incremented in a latch block (the ``continue`` target).  A
+  loop over an array *by value* moves the array into a hidden ``kind="user"``
+  holder local scoped around the loop; each iteration takes one element
+  with ``TakeElem`` (which leaves the holder's state alone: it still owns
+  the elements not taken yet), and only the normal exit -- the header test
+  failing after every element was taken -- ends the holder with
+  ``IterEnd``.  Every other exit (``break``, ``return``, ``?``) reaches the
+  holder's ``StorageDead`` while it is live, which is L001 for linear
+  elements.  The holder carries a ``note`` explaining that.
+* ``defer`` (phase 2c, decisions D-081) has no CIR form: lowering copies the
+  deferred block to every exit of its scope, before the StorageDead of the
+  locals declared before it (spec 8.1 step 5: explicit edges).
 
 Unreachable code is not lowered (lowering starts a fresh unreachable block
 after ``return``/``break``/``continue`` and drops it if it has no
@@ -90,6 +107,13 @@ class Local:
     name: str | None = None  # source name for params/user locals
     span: Span | None = None  # declaration (for "created here" labels)
     mutable: bool = False
+    # Extra note for errors about this local (the hidden holder of a
+    # by-value `for` loop explains why leaving the loop early is L001).
+    note: str | None = None
+    # For a hidden reference temporary: the source-like name of what it
+    # points to (`xs` for the `&mut xs` a `for` loop iterates, D-080), so
+    # diagnostics render `*tmp` as that name instead of `*temporary`.
+    referent: str | None = None
 
     def display(self) -> str:
         if self.name and self.kind != "temp":
@@ -313,9 +337,12 @@ class Discriminant:
 @dataclass(frozen=True)
 class IndexRef:
     """``&(*ptr)[index]``: a ``&T`` to element ``index`` of the array a
-    ``&[N]T`` ``ptr`` points to, or of the slice ``ptr`` (a ``[]T``).  No
-    bounds check: lowering emits it only where ``index < len`` was tested
-    (``xs.get(i)``).  Its loans are those of ``ptr``."""
+    ``&[N]T`` ``ptr`` points to, or of the slice ``ptr`` (a ``[]T``); a
+    ``&mut T`` (``ty``) into the array a ``&mut [N]T`` ``ptr`` points to
+    (a ``for`` loop over ``&mut xs``, which passes a fresh reborrow of its
+    hidden reference each iteration, decisions D-080).  No bounds check:
+    lowering emits it only where ``index < len`` was tested (``xs.get(i)``,
+    ``for``).  Its loans are those of ``ptr``."""
 
     ty: Type
     ptr: Operand
@@ -333,8 +360,22 @@ class OverflowOp:
     ty: Type
 
 
+@dataclass(frozen=True)
+class TakeElem:
+    """Element ``index`` (a ``usize`` operand) of the array at ``place``, by
+    value: copied if the element type is copyable, else moved out.  No
+    bounds check: lowering emits it only in a ``for`` loop over the array
+    by value (decisions D-080), where ``index < N`` was just tested and
+    every element is taken exactly once.  ``place`` is the loop's hidden
+    holder local; for the checkers this is a read of it that changes no
+    state (it keeps owning the elements not taken yet) until ``IterEnd``."""
+
+    place: Place
+    index: Operand
+
+
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
-          | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp)
+          | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp | TakeElem)
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +431,19 @@ class Destructure:
     wild_spans: dict[int, Span] = field(default_factory=dict)
 
 
-Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure
+@dataclass(eq=False)
+class IterEnd:
+    """The by-value ``for`` loop over the array in ``place`` (its hidden
+    holder local) has taken every element with ``TakeElem``: the holder no
+    longer holds a value.  Emitted only on the loop's normal exit (the
+    header test failed), never on ``break``/``return``/``?`` (decisions
+    D-080).  Linearity marks the holder consumed; no code."""
+
+    place: Place
+    span: Span | None = None
+
+
+Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure | IterEnd
 
 
 @dataclass(eq=False)
@@ -656,6 +709,8 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         return f"index_ref {fmt_operand(fn, rv.ptr)}[{fmt_operand(fn, rv.index)}] : {rv.ty}"
     if isinstance(rv, OverflowOp):
         return f"{rv.op}_overflow {fmt_operand(fn, rv.lhs)}, {fmt_operand(fn, rv.rhs)} : {rv.ty}"
+    if isinstance(rv, TakeElem):
+        return f"take_elem {fmt_place(fn, rv.place)}[{fmt_operand(fn, rv.index)}]"
     raise TypeError(rv)
 
 
@@ -679,6 +734,8 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
             vname = T.variant_name(fn.place_type(inst.place), inst.variant)
             return f"destructure {fmt_place(fn, inst.place)} (as {vname})"
         return f"destructure {fmt_place(fn, inst.place)}"
+    if isinstance(inst, IterEnd):
+        return f"iter_end {fmt_place(fn, inst.place)}"
     raise TypeError(inst)
 
 

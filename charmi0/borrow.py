@@ -57,6 +57,9 @@ base ``r``, so it never conflicts with the loan ``r`` holds on its referent):
   part of ``e`` (prefix overlap); ``MakeEnum`` holds its payload's loans and
   ``IndexRef(ptr, i)`` (``xs.get(i)``) those of ``ptr`` (decisions D-070,
   D-072)
+* ``TakeElem(a, i)`` (a by-value ``for`` loop, decisions D-080) reads the
+  holder ``a`` (a move of a non-copyable element is checked like a move of
+  ``a``); the element holds ``a``'s loans.  ``IterEnd`` is no access.
 * ``StorageDead(l)`` while a loan on ``l``'s own storage is live: B003
 * ``Return`` while the returned value or SINK holds a loan on a temporary's
   own storage (temporaries have no StorageDead): B003 at the return
@@ -74,6 +77,13 @@ move of the place.  The call that consumes the temporary activates it: it
 is checked there like a fresh ``&mut`` against every other live loan, and
 afterwards (held by the call result, if at all) it is an ordinary mutable
 loan.  So ``v.push(v.len())`` is accepted.
+
+Diagnostics: a ``Ref(mut)`` that conflicts with the loan it created itself
+in an earlier loop iteration is reported as "borrowed again", naming the
+live local that still holds that loan and the assignment that stored it
+there (``acquisition_span`` replays the may-hold transfer); for the
+per-iteration reborrow of a ``&mut`` ``for`` loop the hidden reference's
+``Local.referent`` names the array (decisions D-083).
 """
 
 from __future__ import annotations
@@ -221,6 +231,15 @@ class _FnChecker:
         # local id -> loans on places *through* that local (reborrows of its referent)
         self.deref_loans: dict[int, list[int]] = {}
         self.reported: set[tuple[str, int, Span | None]] = set()
+        # The check pass's position, for diagnostics: the loan the current
+        # instruction creates (-1: none), the may-hold state and the live
+        # locals before it; and the fixpoint results to replay.
+        self.cur_loan = -1
+        self.cur_h: dict[int, set[int]] = {}
+        self.cur_live: set[int] = set()
+        self.order: list[cir.BasicBlock] = []
+        self.preds: dict[int, list[cir.BasicBlock]] = {}
+        self.outs: dict[int, dict[int, set[int]]] = {}
 
     # -- loans ----------------------------------------------------------------
 
@@ -325,6 +344,12 @@ class _FnChecker:
         if isinstance(rv, cir.IndexRef):
             # `&xs[i]` points into what `ptr` points to (decisions D-072).
             return self.ptr_loans(h, rv.ptr)
+        if isinstance(rv, cir.TakeElem):
+            # An element of the holder holds what the holder holds (D-080).
+            ety = self.fn.place_type(rv.place)
+            if isinstance(ety, T.ArrayType) and T.contains_ref(ety.elem):
+                return self.held(h, rv.place.local)
+            return set()
         if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp)):
             return set()
         raise TypeError(f"unknown rvalue {rv!r}")
@@ -403,7 +428,7 @@ class _FnChecker:
         elif isinstance(inst, (cir.StorageLive, cir.StorageDead)):
             self.set_holds(h, inst.local, set())
             self.kill_deref_loans(h, inst.local)
-        elif isinstance(inst, (cir.Discard, cir.Destructure)):
+        elif isinstance(inst, (cir.Discard, cir.Destructure, cir.IterEnd)):
             pass
         else:
             raise TypeError(f"unknown instruction {inst!r}")
@@ -480,6 +505,9 @@ class _FnChecker:
         elif isinstance(rv, cir.OverflowOp):
             self.operand_use(rv.lhs, uses)
             self.operand_use(rv.rhs, uses)
+        elif isinstance(rv, cir.TakeElem):
+            uses.append(rv.place.local)
+            self.operand_use(rv.index, uses)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -507,6 +535,8 @@ class _FnChecker:
             self.operand_use(inst.operand, uses)
         elif isinstance(inst, cir.Destructure):
             uses.append(inst.place.local)
+        elif isinstance(inst, cir.IterEnd):
+            pass  # no access: the elements were all taken (D-080)
         else:
             raise TypeError(f"unknown instruction {inst!r}")
         return uses, defs
@@ -657,6 +687,9 @@ class _FnChecker:
             return
 
     def report_conflict(self, code: str, kind: str, place: cir.Place, loan: Loan, span: Span | None) -> None:
+        if kind == BORROW_MUT and loan.id == self.cur_loan:
+            self.report_reborrow_again(code, place, loan, span)
+            return
         name = "`" + place_name(self.fn, place) + "`"
         lname = "`" + place_name(self.fn, loan.place) + "`"
         if loan.mut:
@@ -691,6 +724,73 @@ class _FnChecker:
             help = None
         self.error(code, place.local, span, msg, label, loan, loan_label,
                    notes=["the borrow is used later"], help=help)
+
+    def report_reborrow_again(self, code: str, place: cir.Place, loan: Loan, span: Span | None) -> None:
+        """A loop comes back to the borrow that made ``loan`` while the
+        borrow from an earlier iteration is still in use: name the local
+        that keeps it and where it was stored there (for a `for` loop over
+        `&mut xs`, D-080: the element reference of an earlier iteration)."""
+        if span is None:
+            span = fallback_span(self.fn, None)
+        key = (code, place.local, span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        name = "`" + place_name(self.fn, place) + "`"
+        in_for = self.fn.locals[place.local].referent is not None and place.has_deref
+        msg = "cannot mutably borrow " + name + " again while the borrow from an earlier iteration is still in use"
+        label = "borrowed again here, in a later iteration"
+        if in_for:
+            msg = ("cannot borrow " + name + " for the next element while an element reference from an "
+                   "earlier iteration is still in use")
+            label = "the `for` loop borrows " + name + " mutably here, for each element"
+        secondary: list[Label] = []
+        notes: list[str] = []
+        holder = self.loan_holder(loan.id)
+        if holder >= 0:
+            hname = "`" + str(self.fn.locals[holder].name) + "`"
+            at = self.acquisition_span(holder, loan.id)
+            what = "the element reference" if in_for else "the borrow"
+            if at is not None:
+                secondary.append(Label(at, what + " of an earlier iteration is kept in " + hname + " here"))
+            notes.append(hname + " is used later, so " + what + " it holds is still in use when the loop "
+                         "borrows " + name + " again")
+        else:
+            notes.append("the borrow from an earlier iteration is used later")
+        help = None
+        if in_for:
+            help = ("each iteration of a `for` loop over `&mut` reborrows the array for its element, so element "
+                    "references of different iterations cannot be in use at the same time (decisions D-080); "
+                    "keep an index or a copy of the value instead of the reference")
+        self.diags.error(code, msg, span, label=label, secondary=secondary, notes=notes, help=help)
+
+    def loan_holder(self, lid: int) -> int:
+        """A named local, live at the current instruction, that may hold
+        loan ``lid`` (-1 if only temporaries do)."""
+        for l in sorted(self.cur_live):
+            if l < 0:
+                continue
+            s = self.cur_h.get(l)
+            if s is None or lid not in s:
+                continue
+            loc = self.fn.locals[l]
+            if loc.kind != "temp" and loc.name is not None:
+                return l
+        return -1
+
+    def acquisition_span(self, holder: int, lid: int) -> Span | None:
+        """The span of the first instruction (in reverse postorder) that
+        stores a value holding loan ``lid`` into ``holder``: replays the
+        may-hold transfer from the fixpoint's block entry states."""
+        for b in self.order:
+            h = self.holds_in(b, self.preds, self.outs)
+            for i, inst in enumerate(b.insts):
+                if isinstance(inst, cir.Assign) and inst.dest.local == holder and inst.span is not None:
+                    new = self.rvalue_loans(h, inst.value, self.loan_at.get((b.id, i), -1))
+                    if lid in new:
+                        return inst.span
+                self.transfer_holds(h, b.id, i, inst)
+        return None
 
     def check_operand(self, op: cir.Operand, live_loans: set[int], span: Span | None,
                       reserved: set[int] | None = None) -> None:
@@ -736,6 +836,13 @@ class _FnChecker:
         elif isinstance(rv, cir.OverflowOp):
             self.check_operand(rv.lhs, live_loans, span, reserved)
             self.check_operand(rv.rhs, live_loans, span, reserved)
+        elif isinstance(rv, cir.TakeElem):
+            kind = READ
+            ety = self.fn.place_type(rv.place)
+            if isinstance(ety, T.ArrayType) and not T.is_copyable(ety.elem):
+                kind = MOVE
+            self.check_access(rv.place, kind, live_loans, span, reserved)
+            self.check_operand(rv.index, live_loans, span, reserved)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -895,12 +1002,19 @@ class _FnChecker:
                 i -= 1
 
         # Check pass.
+        self.order = order
+        self.preds = preds
+        self.outs = outs
         for b in order:
             h = self.holds_in(b, preds, outs)
             before, after, term_before = self.inst_liveness(b, self.block_live_out(b, live_in))
             for i, inst in enumerate(b.insts):
+                self.cur_loan = self.loan_at.get((b.id, i), -1)
+                self.cur_h = h
+                self.cur_live = before[i]
                 self.check_inst(h, inst, before[i], after[i])
                 self.transfer_holds(h, b.id, i, inst)
+            self.cur_loan = -1
             self.check_term(h, b, term_before)
 
     def holds_in(self, b: cir.BasicBlock, preds: dict[int, list[cir.BasicBlock]],

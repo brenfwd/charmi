@@ -1120,8 +1120,7 @@ class Parser:
                 return self.parse_match()
             if w == "while":
                 self.advance()
-                cond = self.parse_head("while")
-                body = self.parse_block()
+                cond, body = self.parse_head_and_block("while")
                 return ast.While(span=self.span_from(start), cond=cond, body=body)
             if w == "for":
                 return self.parse_for(start, False)
@@ -1272,10 +1271,26 @@ class Parser:
             self.head_kw = saved
         return e
 
+    def parse_head_and_block(self, kw: str) -> tuple[ast.Expr, ast.Block]:
+        """The head of ``if``/``while``/``for`` and the block after it.  A
+        head ending in ``.. { ... }`` with no ``{`` after it was an open
+        range whose block was taken as the upper bound (``for i in 0.. {``):
+        S001 at the ``..`` and the block is the body (decisions D-083)."""
+        head = self.parse_head(kw)
+        if (not self.at("{") and isinstance(head, ast.Binary) and head.op == ".."
+                and isinstance(head.rhs, ast.Block)):
+            what = "a `for` range" if kw == "for" else "a range"
+            at = head.op_span if head.op_span is not None else head.span
+            self.diags.error("S001", f"{what} needs an upper bound", at,
+                             label="the block after `..` was read as the upper bound, so no body follows",
+                             help="write both bounds, `a..b` (open ranges `a..` are not supported; decisions "
+                                  "D-079, D-083); a block bound is followed by the body: `a..{ n } { ... }`")
+            return head.lhs, head.rhs
+        return head, self.parse_block()
+
     def parse_if(self, start: int, is_comptime: bool) -> ast.If:
         self.expect("if")
-        cond = self.parse_head("if")
-        then = self.parse_block()
+        cond, then = self.parse_head_and_block("if")
         else_: ast.Block | ast.If | None = None
         if self.accept("else"):
             if self.at("if"):
@@ -1322,8 +1337,7 @@ class Parser:
         self.expect("for")
         pattern = self.parse_pattern()
         self.expect("in")
-        it = self.parse_head("for")
-        body = self.parse_block()
+        it, body = self.parse_head_and_block("for")
         return ast.For(span=self.span_from(start), pattern=pattern, iter=it, body=body, is_comptime=is_comptime)
 
     def parse_comptime(self, no_struct: bool) -> ast.Expr:

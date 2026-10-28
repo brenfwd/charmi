@@ -64,6 +64,15 @@ copyable or absent is consumed by ``Destructure(e, variant=k)``, and a
 linear value bound to ``_`` is discarded (L006).  A by-reference match binds
 ``Ref``s and consumes nothing.  ``xs.get(i)``, ``try_from`` and the
 ``checked_*`` methods are explicit tests (``IndexRef``, ``OverflowOp``).
+
+Phase 2c (decisions D-079..D-081): ``for`` is a header / body / latch CFG
+over a hidden counter, with the iterable held in a hidden scope around the
+loop (``lower_for``); a by-value loop over non-copyable elements takes them
+with ``TakeElem`` from a scoped holder that only the normal exit ends
+(``IterEnd``).  Scopes are lists of ``ScopeEntry`` -- locals and ``defer``s
+in declaration order -- and every scope exit lowers a fresh copy of each
+pending deferred block, in reverse order, interleaved with the locals'
+``StorageDead`` (``exit_scopes``).
 """
 
 from __future__ import annotations
@@ -72,6 +81,7 @@ from . import cir
 from . import hir
 from . import types as T
 from .diagnostics import Diagnostics, Span
+from .linearity import place_name
 
 
 class LowerError(Exception):
@@ -185,82 +195,8 @@ def _all_pure(exprs: list[hir.HExpr]) -> bool:
     return True
 
 
-def _stmt_children(s: hir.HStmt) -> list[hir.HExpr]:
-    if isinstance(s, hir.HLet):
-        return [s.init]
-    if isinstance(s, hir.HAssign):
-        return [s.place, s.value]
-    if isinstance(s, hir.HExprStmt):
-        return [s.expr]
-    raise LowerError(f"unknown HIR statement {s!r}")
-
-
 def _expr_children(e: hir.HExpr) -> list[hir.HExpr]:
-    if isinstance(e, hir.HField) or isinstance(e, hir.HDeref):
-        return [e.base]
-    if isinstance(e, hir.HIndex):
-        return [e.base, e.index]
-    if isinstance(e, hir.HAddrOf):
-        return [e.place]
-    if isinstance(e, hir.HRawAddr):
-        return [e.place]
-    if isinstance(e, hir.HMakeSlice):
-        return [e.ptr]
-    if isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit):
-        return list(e.elems)
-    if isinstance(e, hir.HArrayRepeat):
-        return [e.base]
-    if isinstance(e, hir.HBitCast):
-        return [e.expr]
-    if isinstance(e, hir.HCall):
-        return list(e.args)
-    if isinstance(e, hir.HBinary):
-        return [e.lhs, e.rhs]
-    if isinstance(e, hir.HUnary):
-        return [e.operand]
-    if isinstance(e, hir.HCast) or isinstance(e, hir.HCoerce):
-        return [e.expr]
-    if isinstance(e, hir.HStructLit):
-        return list(e.fields)
-    if isinstance(e, hir.HMakeEnum):
-        if e.payload is not None:
-            return [e.payload]
-        return []
-    if isinstance(e, hir.HMatch):
-        out3: list[hir.HExpr] = [e.scrutinee]
-        for arm in e.arms:
-            out3.append(arm.body)
-        return out3
-    if isinstance(e, hir.HIndexGet):
-        return [e.base, e.index]
-    if isinstance(e, hir.HSliceGet):
-        return [e.base, e.lo, e.hi]
-    if isinstance(e, hir.HIntConvert):
-        return [e.expr]
-    if isinstance(e, hir.HCheckedArith):
-        return [e.lhs, e.rhs]
-    if isinstance(e, hir.HBlock):
-        out: list[hir.HExpr] = []
-        for s in e.stmts:
-            for c in _stmt_children(s):
-                out.append(c)
-        if e.tail is not None:
-            out.append(e.tail)
-        return out
-    if isinstance(e, hir.HIf):
-        out2: list[hir.HExpr] = [e.cond, e.then]
-        if e.else_ is not None:
-            out2.append(e.else_)
-        return out2
-    if isinstance(e, hir.HLoop):
-        return [e.body]
-    if isinstance(e, hir.HWhile):
-        return [e.cond, e.body]
-    if isinstance(e, hir.HBreak) or isinstance(e, hir.HReturn):
-        if e.value is not None:
-            return [e.value]
-        return []
-    return []
+    return hir.expr_children(e)
 
 
 def _may_exit(e: hir.HExpr) -> bool:
@@ -316,12 +252,27 @@ def _int_type(t: T.Type) -> T.IntType:
 
 class LoopContext:
     def __init__(self, target: hir.HExpr, header: cir.BasicBlock, exit_block: cir.BasicBlock,
-                 result: int | None, depth: int):
-        self.target = target  # the HLoop / HWhile
-        self.header = header  # `continue` target
+                 result: int | None, depth: int, continue_depth: int = -1):
+        self.target = target  # the HLoop / HWhile / HFor
+        self.header = header  # `continue` target (a `for` loop's latch)
         self.exit_block = exit_block  # `break` target
         self.result = result  # local id of the break-value temporary, or None
-        self.depth = depth  # len(scopes) outside the loop: break/continue leave scopes[depth:]
+        self.depth = depth  # len(scopes) outside the loop: break leaves scopes[depth:]
+        # `continue` leaves scopes[continue_depth:]: a `for` loop keeps its
+        # hidden scope (the by-value holder) across iterations (D-080).
+        self.continue_depth = depth
+        if continue_depth >= 0:
+            self.continue_depth = continue_depth
+
+
+class ScopeEntry:
+    """One entry of a lowering scope, in declaration order: a local whose
+    ``StorageDead`` is due at every exit of the scope, or a ``defer`` whose
+    body runs there (``local`` is -1; decisions D-081)."""
+
+    def __init__(self, local: int, defer: hir.HDefer | None):
+        self.local = local
+        self.defer = defer
 
 
 class Pending:
@@ -341,7 +292,7 @@ class FunctionLowerer:
         self.b = builder
         self.fn = builder.fn
         self.local_map: dict[hir.HLocal, int] = {}
-        self.scopes: list[list[int]] = []
+        self.scopes: list[list[ScopeEntry]] = []
         self.loops: list[LoopContext] = []
         # Match-arm bindings declared before their alternatives bind them
         # (every alternative of an arm binds the same locals).
@@ -354,11 +305,11 @@ class FunctionLowerer:
         body = hf.body
         if body is None:
             raise LowerError(f"function {hf.name} has no body")
-        params: list[int] = []
+        params: list[ScopeEntry] = []
         for p in hf.params:
             loc = self.b.new_local(p.ty, "param", name=p.name, span=p.span, mutable=p.mutable)
             self.local_map[p] = loc.id
-            params.append(loc.id)
+            params.append(ScopeEntry(loc.id, None))
         self.scopes = [params]
         value = self.lower_block(body)
         end = body.end_span
@@ -475,7 +426,7 @@ class FunctionLowerer:
         h = self.b.new_local(ty, "user", name=name, span=decl_span).id
         self.emit(cir.StorageLive(h, span))
         self.emit(cir.Assign(cir.Place(h), cir.Use(op), span))
-        self.scopes[-1].append(h)
+        self.scopes[-1].append(ScopeEntry(h, None))
         pending.hidden.append(h)
         return cir.Move(cir.Place(h))
 
@@ -501,7 +452,7 @@ class FunctionLowerer:
             scope = self.scopes[i]
             j = len(scope) - 1
             while j >= 0:
-                if scope[j] == lid:
+                if scope[j].defer is None and scope[j].local == lid:
                     del scope[j]
                     return
                 j -= 1
@@ -518,7 +469,7 @@ class FunctionLowerer:
         lid = self.declare_local(hl)
         self.emit(cir.StorageLive(lid, live_span))
         self.emit(cir.Assign(cir.Place(lid), rv, span))
-        self.scopes[-1].append(lid)
+        self.scopes[-1].append(ScopeEntry(lid, None))
 
     def local_id(self, hl: hir.HLocal) -> int:
         if hl not in self.local_map:
@@ -526,15 +477,30 @@ class FunctionLowerer:
         return self.local_map[hl]
 
     def exit_scopes(self, depth: int, span: Span | None) -> None:
-        """StorageDead for every local of scopes[depth:], innermost first."""
+        """Leave scopes[depth:], innermost first; within a scope in reverse
+        order of declaration: StorageDead for each local, and the body of
+        each ``defer`` (D-081), so a deferred block runs while every local
+        declared before it is still live.  The deferred code is lowered
+        afresh at every exit (spec 8.1 step 5: explicit edges)."""
         i = len(self.scopes) - 1
         while i >= depth:
             scope = self.scopes[i]
             j = len(scope) - 1
             while j >= 0:
-                self.emit(cir.StorageDead(scope[j], span))
+                ent = scope[j]
+                if ent.defer is not None:
+                    self.lower_deferred(ent.defer)
+                else:
+                    self.emit(cir.StorageDead(ent.local, span))
                 j -= 1
             i -= 1
+
+    def lower_deferred(self, d: hir.HDefer) -> None:
+        """One copy of a deferred block, at a scope exit.  Sema guarantees it
+        cannot jump out of itself (T024), so it ends where it started (or
+        diverges through a never-returning call)."""
+        v = self.lower_block(d.body)
+        self.discard_if_value(v, d.body.end_span)
 
     def find_loop(self, target: hir.HExpr) -> LoopContext:
         i = len(self.loops) - 1
@@ -650,6 +616,8 @@ class FunctionLowerer:
             return self.lower_loop(e)
         if isinstance(e, hir.HWhile):
             return self.lower_while(e)
+        if isinstance(e, hir.HFor):
+            return self.lower_for(e)
         if isinstance(e, hir.HBreak):
             return self.lower_break(e)
         if isinstance(e, hir.HContinue):
@@ -970,6 +938,9 @@ class FunctionLowerer:
         elif isinstance(s, hir.HExprStmt):
             op = self.lower_operand(s.expr)
             self.discard_if_value(op, s.span)
+        elif isinstance(s, hir.HDefer):
+            # Runs at every later exit of this scope (D-081).
+            self.scopes[-1].append(ScopeEntry(-1, s))
         else:
             raise LowerError(f"unknown HIR statement {type(s).__name__}")
 
@@ -1191,7 +1162,7 @@ class FunctionLowerer:
             if len(arm.pats) > 0:
                 _pattern_locals(arm.pats[0], names)
             for hl in names:
-                self.scopes[-1].append(self.declare_local(hl))
+                self.scopes[-1].append(ScopeEntry(self.declare_local(hl), None))
                 self.pre_bound.add(hl)
             pi = 0
             while pi < len(arm.pats):
@@ -1512,6 +1483,181 @@ class FunctionLowerer:
         self.b.switch_to(exit_block)
         return cir.Const(None, T.VOID)
 
+    def lower_for(self, e: hir.HFor) -> cir.Operand:
+        """``for`` (decisions D-079, D-080).  The iterable (or the two
+        bounds, left to right) is evaluated once, in a hidden scope around
+        the loop; the header tests a hidden counter against the length
+        (``loop_span`` = the ``for`` keyword), the body binds the element
+        (and index) in a per-iteration scope, and the latch -- the
+        ``continue`` target -- increments the counter.  The increment cannot
+        overflow: it follows an iteration with ``counter < length``.  A loop
+        over an array by value moves the array into a holder local of the
+        hidden scope, takes each element with ``TakeElem``, and ends the
+        holder with ``IterEnd`` only on the normal exit; ``break`` /
+        ``return`` / ``?`` reach the holder's StorageDead while it is live
+        (L001 for linear elements)."""
+        kw = e.kw_span
+        self.scopes.append([])
+        outer = len(self.scopes) - 1
+        ctr_ty: T.Type = T.USIZE
+        holder = -1
+        src = -1
+        length: cir.Operand = cir.Const(0, T.USIZE)
+        if e.kind == "range":
+            if e.lo is None or e.hi is None:
+                raise LowerError("range `for` without bounds")
+            ctr_ty = e.elem
+            lo = self.stabilize(self.lower_operand(e.lo), e.lo.span)
+            hi = self.stabilize(self.lower_operand(e.hi), e.hi.span)
+            if isinstance(self.fn.operand_type(lo), T.NeverType) or isinstance(self.fn.operand_type(hi), T.NeverType):
+                self.scopes.pop()
+                return cir.Const(None, T.NEVER)  # dead code (sema rewrites diverging heads)
+            cur = self.new_temp(ctr_ty, kw)
+            self.emit(cir.Assign(cir.Place(cur), cir.Use(lo), kw))
+            length = hi
+        else:
+            if e.iterable is None:
+                raise LowerError("`for` without an iterable")
+            ity = e.iterable.ty
+            op = self.lower_operand(e.iterable)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                self.scopes.pop()
+                return cir.Const(None, T.NEVER)
+            if e.kind == "array":
+                if not isinstance(ity, T.ArrayType):
+                    raise LowerError(f"by-value `for` over {ity}")
+                if T.is_copyable(ity):
+                    holder = self.operand_to_temp_local(op, e.iterable.span)
+                else:
+                    holder = self.for_holder(op, ity, e.iterable.span)
+                length = cir.Const(ity.length, T.USIZE)
+            elif e.kind == "view" or e.kind == "mut":
+                src = self.operand_to_temp_local(op, e.iterable.span)
+                self.name_referent(src)
+                if isinstance(ity, T.SliceType) and e.kind == "view":
+                    n = self.new_temp(T.USIZE, e.iterable.span)
+                    self.emit(cir.Assign(cir.Place(n), cir.Use(cir.Copy(cir.Place(src).field(1, "len"))),
+                                         e.iterable.span))
+                    length = cir.Copy(cir.Place(n))
+                elif isinstance(ity, T.RefType) and isinstance(ity.pointee, T.ArrayType):
+                    length = cir.Const(ity.pointee.length, T.USIZE)
+                else:
+                    raise LowerError(f"`for` over {ity}")
+            else:
+                raise LowerError(f"unknown `for` kind {e.kind!r}")
+            cur = self.new_temp(T.USIZE, kw)
+            self.emit(cir.Assign(cir.Place(cur), cir.Use(cir.Const(0, T.USIZE)), kw))
+        header = self.b.new_block()
+        header.loop_span = kw
+        body_bb = self.b.new_block()
+        latch = self.b.new_block()
+        done = self.b.new_block()
+        exit_block = self.b.new_block()
+        exit_block.merge_span = kw
+        self.goto(header, kw)
+        self.b.switch_to(header)
+        cond = self.rvalue_to_temp(cir.BinOp("lt", cir.Copy(cir.Place(cur)), length, ctr_ty), T.BOOL, kw)
+        self.b.terminate(cir.Branch(cond, body_bb, done, kw))
+        self.b.switch_to(body_bb)
+        self.loops.append(LoopContext(e, latch, exit_block, None, outer, outer + 1))
+        self.scopes.append([])
+        if e.index_pat is not None:
+            self.bind_for_value(e.index_pat, cir.Use(cir.Copy(cir.Place(cur))), T.USIZE)
+        self.bind_for_element(e, holder, src, cur)
+        v = self.lower_block(e.body)
+        self.discard_if_value(v, e.body.end_span)
+        self.exit_scopes(len(self.scopes) - 1, e.body.end_span)
+        self.scopes.pop()
+        self.goto(latch, e.body.end_span)
+        self.loops.pop()
+        self.b.switch_to(latch)
+        # `cur < length <= MAX` held before this increment: no overflow (D-079).
+        self.emit(cir.Assign(cir.Place(cur), cir.BinOp("add", cir.Copy(cir.Place(cur)), cir.Const(1, ctr_ty),
+                                                       ctr_ty), kw))
+        self.goto(header, kw)
+        self.b.switch_to(done)
+        if holder >= 0 and self.fn.locals[holder].kind == "user":
+            self.emit(cir.IterEnd(cir.Place(holder), kw))
+        self.exit_scopes(outer, kw)
+        self.scopes.pop()
+        self.goto(exit_block, kw)
+        self.b.switch_to(exit_block)
+        return cir.Const(None, T.VOID)
+
+    def name_referent(self, local: int) -> None:
+        """Give the hidden reference of a view or `&mut` loop the name of
+        what it points to, from the ``Ref`` that just made it (``&mut xs``
+        or the reborrow ``&mut *r``), so a conflict with the per-iteration
+        reborrow names `xs` / `*r` rather than `*temporary` (D-080)."""
+        insts = self.b.current.insts
+        i = len(insts) - 1
+        while i >= 0:
+            inst = insts[i]
+            if isinstance(inst, cir.Assign) and inst.dest.local == local and len(inst.dest.proj) == 0:
+                if isinstance(inst.value, cir.Ref):
+                    base = self.fn.locals[inst.value.place.local]
+                    if (base.kind != "temp" and base.name is not None) or base.referent is not None:
+                        self.fn.locals[local].referent = place_name(self.fn, inst.value.place)
+                return
+            i -= 1
+
+    def for_holder(self, op: cir.Operand, ty: T.Type, span: Span | None) -> int:
+        """The scoped local a by-value `for` loop over a non-copyable array
+        moves the array into (D-080).  Named after the source local, if the
+        iterable is one, so L001 names it."""
+        name: str | None = None
+        decl = span
+        if not isinstance(op, cir.Const):
+            name = self.place_display(op.place)
+            if name is not None:
+                decl = self.fn.locals[op.place.local].span
+        loc = self.b.new_local(ty, "user", name=name, span=decl)
+        what = "the array"
+        if name is not None:
+            what = "`" + name + "`"
+        loc.note = ("a `for` loop over " + what + " by value takes its elements one at a time and must take "
+                    "all of them: leaving the loop early (`break`, `return`, `?`) would drop the elements not "
+                    "taken yet; to stop early, iterate by reference (`for x in &xs`) and consume the array "
+                    "after the loop (decisions D-080)")
+        self.emit(cir.StorageLive(loc.id, span))
+        self.emit(cir.Assign(cir.Place(loc.id), cir.Use(op), span))
+        self.scopes[-1].append(ScopeEntry(loc.id, None))
+        return loc.id
+
+    def bind_for_value(self, pat: hir.HPattern, rv: cir.Rvalue, ty: T.Type) -> None:
+        """Bind a by-value loop pattern (the element, or the index of
+        ``enumerate()``) to the value ``rv`` computes, like a `let`."""
+        if isinstance(pat, hir.HPatBind):
+            self.bind_local(pat.local, rv, pat.span, pat.span)
+            return
+        if isinstance(pat, hir.HPatWild) and T.is_copyable(ty):
+            return
+        t = self.new_temp(ty, pat.span)
+        self.emit(cir.Assign(cir.Place(t), rv, pat.span))
+        self.bind_pattern(pat, cir.Place(t), "value", True)
+
+    def bind_for_element(self, e: hir.HFor, holder: int, src: int, cur: int) -> None:
+        pat = e.pattern
+        idx = cir.Copy(cir.Place(cur))
+        if e.kind == "range":
+            self.bind_for_value(pat, cir.Use(idx), e.elem)
+            return
+        if e.kind == "array":
+            self.bind_for_value(pat, cir.TakeElem(cir.Place(holder), idx), e.elem)
+            return
+        is_mut = e.kind == "mut"
+        ref_ty = T.RefType(e.elem, is_mut)
+        if is_mut:
+            # A fresh reborrow of the hidden `&mut [N]T` per iteration: the
+            # element references of different iterations do not overlap in
+            # time, and the hidden reference stays usable (D-006).
+            ptr = self.ref_into_temp(cir.Place(src).deref(), True, self.fn.locals[src].ty, pat.span)
+        else:
+            ptr = cir.Copy(cir.Place(src))
+        r = self.new_temp(ref_ty, pat.span)
+        self.emit(cir.Assign(cir.Place(r), cir.IndexRef(ref_ty, ptr, idx), pat.span))
+        self.bind_pattern(pat, cir.Place(r).deref(), e.mode, True)
+
     def lower_break(self, e: hir.HBreak) -> cir.Operand:
         ctx = self.find_loop(e.target)
         if e.value is not None:
@@ -1527,7 +1673,7 @@ class FunctionLowerer:
 
     def lower_continue(self, e: hir.HContinue) -> cir.Operand:
         ctx = self.find_loop(e.target)
-        self.exit_scopes(ctx.depth, e.span)
+        self.exit_scopes(ctx.continue_depth, e.span)
         self.goto(ctx.header, e.span)
         self.start_dead_block()
         return cir.Const(None, T.NEVER)

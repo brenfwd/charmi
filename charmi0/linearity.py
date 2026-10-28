@@ -71,6 +71,11 @@ Transfer rules (operands are processed left to right, then the destination):
   variant ``k`` has a copyable payload or none (anything else is a CIR
   contract violation: a linear payload would vanish).  ``Discriminant(e)``
   is a read.
+* ``TakeElem(a, i)`` (a by-value ``for`` loop, decisions D-080) needs the
+  holder ``a`` ``LIVE`` and changes no state: the holder keeps owning the
+  elements not taken yet, and the taken element is a fresh value in the
+  destination.  ``IterEnd(a)`` -- emitted only on the loop's normal exit,
+  after every element was taken -- marks ``a`` ``MOVED`` without L006.
 
 Joins: for each obligation node, if one incoming edge has it ``LIVE`` and
 another does not, that is L004 at a loop header (``loop_span``), L003
@@ -194,14 +199,24 @@ def in_payload(place: cir.Place) -> bool:
 
 
 def place_name(fn: cir.Function, place: cir.Place) -> str:
-    """Source-like rendering of a place: ``t``, ``s.a``, ``*r``, ``(*r).f``."""
+    """Source-like rendering of a place: ``t``, ``s.a``, ``*r``, ``(*r).f``.
+    ``*tmp`` for a hidden reference with a ``referent`` renders as that
+    name (``xs`` for the reference a ``for`` loop over ``&mut xs`` holds)."""
     loc = fn.locals[place.local]
     if loc.kind != "temp" and loc.name is not None:
         s = loc.name
     else:
         s = "temporary"
     simple = True  # s is a plain name or a field path (no leading `*`)
-    for p in place.proj:
+    start = 0
+    if loc.referent is not None and len(place.proj) > 0 and isinstance(place.proj[0], cir.ProjDeref):
+        s = loc.referent
+        simple = not s.startswith("*")
+        start = 1
+    k = start
+    while k < len(place.proj):
+        p = place.proj[k]
+        k += 1
         if isinstance(p, cir.ProjDeref):
             s = "*" + s
             simple = False
@@ -634,6 +649,10 @@ class _FnChecker:
         elif isinstance(rv, cir.OverflowOp):
             self.use_operand(st, rv.lhs, span)
             self.use_operand(st, rv.rhs, span)
+        elif isinstance(rv, cir.TakeElem):
+            # The holder still owns the elements not taken yet (D-080).
+            self.use_borrow(st, rv.place, span, "used")
+            self.use_operand(st, rv.index, span)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -771,6 +790,15 @@ class _FnChecker:
         elif isinstance(inst, cir.Destructure):
             self.check_destructure_contract(inst)
             self.destructure(st, inst.place, span, inst.wild_spans)
+        elif isinstance(inst, cir.IterEnd):
+            # Every element was taken by the loop (D-080).
+            if len(inst.place.proj) != 0:
+                raise ValueError(f"CIR contract violation in {self.fn.name}: iter_end of a part "
+                                 f"{cir.fmt_place(self.fn, inst.place)}")
+            ti = self.index_of.get(inst.place.local, -1)
+            if ti >= 0 and not st.conflict[ti]:
+                tr = self.tracked[ti]
+                self.mark_moved(st, ti, tr.subtree(()), span)
         else:
             raise TypeError(f"unknown instruction {inst!r}")
 
@@ -872,8 +900,16 @@ class _FnChecker:
 
     def report_unconsumed(self, tr: Tracked, live: list[int], span: Span | None, where: str) -> None:
         notes: list[str] = []
+        help: str | None = ("consume " + self.name_of(tr, 0)
+                            + " (pass it by value, return it, or destructure it) before this point")
         root_live = len(live) == 1 and live[0] == 0
-        if root_live:
+        if tr.local.note is not None:
+            # The hidden holder of a by-value `for` loop (D-080): which
+            # elements are left is only known at run time.
+            msg = self.describe(tr, 0) + " is not fully consumed on this path"
+            notes.append(tr.local.note)
+            help = None
+        elif root_live:
             msg = self.describe(tr, 0) + " is not consumed on this path"
         else:
             msg = self.describe(tr, 0) + " is not fully consumed on this path"
@@ -882,9 +918,7 @@ class _FnChecker:
                 names.append("`" + tr.nodes[k].display + "`")
             notes.append("still holding: " + ", ".join(names))
         label = self.name_of(tr, 0) + " " + where
-        self.error("L001", tr, span, msg, label=label, notes=notes,
-                   help="consume " + self.name_of(tr, 0)
-                        + " (pass it by value, return it, or destructure it) before this point")
+        self.error("L001", tr, span, msg, label=label, notes=notes, help=help)
 
     # -- terminators ------------------------------------------------------------
 

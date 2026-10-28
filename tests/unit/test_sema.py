@@ -245,6 +245,8 @@ class HirValidator:
         elif isinstance(h, hir.HWhile):
             self.expr(h.cond)
             self.expr(h.body)
+        elif isinstance(h, hir.HFor):
+            self.for_loop(h)
         elif isinstance(h, hir.HBreak):
             if h.value is not None:
                 self.expr(h.value)
@@ -306,6 +308,48 @@ class HirValidator:
             elif T.variant_payload(h.ty, T.SOME_VARIANT) != h.lhs.ty:
                 self.bad(f"HCheckedArith type {h.ty} for {h.lhs.ty}")
 
+    def for_loop(self, h: hir.HFor) -> None:
+        """Phase 2c (decisions D-079, D-080): the iterable's type decides the
+        kind, the element type and the binding mode."""
+        if not isinstance(h.ty, T.VoidType) or h.kw_span is None or not isinstance(h.body, hir.HBlock):
+            self.bad("HFor type / kw_span / body")
+        if h.kind == "range":
+            if h.iterable is not None or h.lo is None or h.hi is None:
+                self.bad("range HFor operands")
+                return
+            self.expr(h.lo)
+            self.expr(h.hi)
+            if not isinstance(h.elem, T.IntType) or h.lo.ty != h.elem or h.hi.ty != h.elem or h.mode != "value":
+                self.bad(f"range HFor over {h.lo.ty}..{h.hi.ty} typed {h.elem}")
+        else:
+            if h.iterable is None or h.lo is not None or h.hi is not None:
+                self.bad("HFor iterable")
+                return
+            self.expr(h.iterable)
+            it = h.iterable.ty
+            if h.kind == "array":
+                ok = isinstance(it, T.ArrayType) and it.elem == h.elem and h.mode == "value"
+            elif h.kind == "view":
+                arr = isinstance(it, T.RefType) and not it.mut and isinstance(it.pointee, T.ArrayType)
+                ok = (arr and it.pointee.elem == h.elem) or (isinstance(it, T.SliceType) and it.elem == h.elem)
+                want = "value" if T.is_copyable(h.elem) else "ref"
+                ok = ok and h.mode == want
+            elif h.kind == "mut":
+                ok = (isinstance(it, T.RefType) and it.mut and isinstance(it.pointee, T.ArrayType)
+                      and it.pointee.elem == h.elem and h.mode == "mut")
+            else:
+                ok = False
+            if not ok:
+                self.bad(f"HFor {h.kind} over {it} with element {h.elem} mode {h.mode}")
+        if h.pattern.ty != h.elem:
+            self.bad(f"HFor pattern of type {h.pattern.ty} for element {h.elem}")
+        self.pattern(h.pattern)
+        if h.index_pat is not None:
+            if h.index_pat.ty != T.USIZE:
+                self.bad(f"enumerate index pattern of type {h.index_pat.ty}")
+            self.pattern(h.index_pat)
+        self.expr(h.body)
+
     def stmt(self, s) -> None:
         if s.span is None:
             self.bad(f"{type(s).__name__} has span None")
@@ -319,6 +363,10 @@ class HirValidator:
                 self.bad("assignment to a non-place")
         elif isinstance(s, hir.HExprStmt):
             self.expr(s.expr)
+        elif isinstance(s, hir.HDefer):
+            self.expr(s.body)
+            if not isinstance(s.body.ty, (T.VoidType, T.NeverType)):
+                self.bad(f"defer body of type {s.body.ty}")
         else:
             self.bad(f"unknown stmt {s!r}")
 
@@ -367,6 +415,8 @@ def iter_exprs(h):
                 stack.append(x.place)
             elif isinstance(x, hir.HExprStmt):
                 stack.append(x.expr)
+            elif isinstance(x, hir.HDefer):
+                stack.append(x.body)
             continue
         if x is None:
             continue
@@ -380,6 +430,8 @@ def iter_exprs(h):
             stack.append(x.body)
         elif isinstance(x, hir.HWhile):
             stack.extend([x.cond, x.body])
+        elif isinstance(x, hir.HFor):
+            stack.extend([x.iterable, x.lo, x.hi, x.body])
         elif isinstance(x, (hir.HBreak, hir.HReturn)):
             stack.append(x.value)
         elif isinstance(x, hir.HCall):
@@ -1639,9 +1691,9 @@ class UnsupportedTests(SemaTestCase):
             const E = enum { A, B }
             fn f(x: i32) void {
                 let a = match x { _ => 1 }
-                for i in 0..3 { }                        // <- T015
+                inline for i in 0..3 { }                 // <- T015
                 let c = fn || () void { }                // <- T015
-                defer { }                                // <- T015
+                defer { }
                 let d = comptime { 1 }                   // <- T015
                 let k = @This()                          // <- T015
                 let p = E.A

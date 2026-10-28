@@ -269,6 +269,8 @@ def _operands_of_rvalue(rv) -> list:
         return [rv.ptr, rv.index]
     if isinstance(rv, cir.OverflowOp):
         return [rv.lhs, rv.rhs]
+    if isinstance(rv, cir.TakeElem):
+        return [rv.index]
     if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant)):
         return []
     raise AssertionError(f"Verifier: unknown rvalue {rv!r}")
@@ -336,7 +338,8 @@ class Verifier:
     def transfer(self, st: _State, inst) -> None:
         if isinstance(inst, cir.Assign):
             rv = inst.value
-            if isinstance(rv, cir.Ref) or isinstance(rv, cir.RawAddr) or isinstance(rv, cir.Discriminant):
+            if (isinstance(rv, cir.Ref) or isinstance(rv, cir.RawAddr) or isinstance(rv, cir.Discriminant)
+                    or isinstance(rv, cir.TakeElem)):
                 self.check_base(st, rv.place, "borrow")
             for op in _operands_of_rvalue(rv):
                 self.use_operand(st, op)
@@ -369,6 +372,13 @@ class Verifier:
                 if p.local not in st.temps:
                     self.fail(f"destructure of dead temp {cir.fmt_place(self.fn, p)}")
                 del st.temps[p.local]
+        elif isinstance(inst, cir.IterEnd):
+            # Only the scoped holder of a by-value `for` loop (D-080).
+            p = inst.place
+            loc = self.fn.locals[p.local]
+            if loc.kind != "user" or len(p.proj) != 0:
+                self.fail(f"iter_end of {cir.fmt_place(self.fn, p)} ({loc.kind})")
+            self.check_base(st, p, "iter_end")
         else:
             self.fail(f"unknown instruction {inst!r}")
 

@@ -163,6 +163,8 @@ ERROR_CODES: dict[str, str] = {
     "T021": "type is too large: its size exceeds `isize.MAX` bytes",
     "T022": "`match` is not exhaustive",
     "T023": "unreachable `match` arm",
+    "T024": "control flow cannot leave a `defer` block",
+    "T025": "a jump inside a `defer` block cannot run a nested `defer`",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

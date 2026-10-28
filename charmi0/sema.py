@@ -14,7 +14,10 @@ with ``null`` and ``p.add(n)`` (D-060), and ``@bit_cast`` (D-061).  Phase
 and refutable-``let`` rejection (D-068), by-reference matching (D-069),
 the linearity rules of patterns that sema owns (L007, L011; D-070), the
 ``?`` / ``try`` desugaring (D-071) and the no-panic helpers ``get``,
-``slice``, ``try_from``, ``truncate``, ``checked_*`` (D-072).
+``slice``, ``try_from``, ``truncate``, ``checked_*`` (D-072).  Phase 2c
+adds ``for`` over integer ranges (D-079), arrays, slices and
+``xs.enumerate()`` (D-080), and ``defer`` with its L010 / T024 rules
+(D-081) and T025 (D-082).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -380,6 +383,11 @@ def always_diverges(h: hir.HExpr) -> bool:
         subs = [h.lhs, h.rhs]
     elif isinstance(h, hir.HIf) or isinstance(h, hir.HWhile):
         subs = [h.cond]
+    elif isinstance(h, hir.HFor):
+        if h.iterable is not None:
+            subs = [h.iterable]
+        elif h.lo is not None and h.hi is not None:
+            subs = [h.lo, h.hi]
     elif isinstance(h, hir.HBlock):
         for s in h.stmts:
             if stmt_always_diverges(s):
@@ -593,6 +601,21 @@ def place_root_value(h: hir.HExpr) -> hir.HExpr | None:
         return cur
 
 
+def through_reference(h: hir.HExpr) -> bool:
+    """True if ``h`` is a place behind a dereference of a *reference*
+    (``*r``, ``r.f`` with auto-deref, ``(*r).a[i]``): using it reads or
+    borrows memory the reference points to, never an owned value (moving
+    out of it is L011).  A raw-pointer dereference does not count."""
+    cur = h
+    while True:
+        if isinstance(cur, hir.HDeref):
+            return isinstance(cur.base.ty, T.RefType)
+        if isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
+            cur = cur.base
+            continue
+        return False
+
+
 def path_str(h: hir.HExpr) -> str:
     """Source-like text of a place, for messages.  A field reached through a
     reference prints as written with auto-deref (``p.x``); through a raw
@@ -692,7 +715,6 @@ UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
     (ast.DotName, "anonymous tuples `.{a, b}` arrive in phase 4"),
     (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
     (ast.BuiltinCall, "builtin functions (`@name(...)`) other than `@bit_cast` arrive in phase 4"),
-    (ast.For, "`for` loops arrive in phase 2"),
     (ast.Closure, "closures arrive in phase 2"),
     (ast.Quote, "`quote` arrives in phase 4"),
 ]
@@ -1542,10 +1564,13 @@ class Checker:
 
 
 class LoopCtx:
-    def __init__(self, node: hir.HExpr, is_loop: bool, expected: T.Type | None):
-        self.node = node  # hir.HLoop | hir.HWhile
+    def __init__(self, node: hir.HExpr, is_loop: bool, expected: T.Type | None, block_base: int):
+        self.node = node  # hir.HLoop | hir.HWhile | hir.HFor
         self.is_loop = is_loop
         self.expected = expected
+        # len(BodyChecker.block_defers) outside the loop body: a `break` /
+        # `continue` leaves the blocks block_defers[block_base:] (D-082).
+        self.block_base = block_base
         self.break_ty: T.Type | None = None
         self.has_break = False
 
@@ -1566,6 +1591,18 @@ class BodyChecker:
         if hfn is not None and hfn.is_unsafe:
             self.unsafe_depth = 1
         self.loops: list[LoopCtx] = []
+        # `defer` bodies being checked (decisions D-081): their nesting depth
+        # and the number of enclosing loops when the innermost one started
+        # (a `break`/`continue` must target a loop inside the defer, T024).
+        self.defer_depth = 0
+        self.defer_loop_base = 0
+        # The `defer` keywords of the bodies being checked (L010 labels).
+        self.defer_kws: list[Span] = []
+        # Per open block, innermost last: the `defer` keyword of the latest
+        # `defer` statement it has declared so far (None: none yet), i.e.
+        # whether a jump out of it would run a deferred block (T025 inside
+        # a `defer` body, decisions D-082).
+        self.block_defers: list[Span | None] = []
         # Bindings of the pattern being checked (decisions D-068).
         self.pat_reuse: dict[str, hir.HLocal] | None = None
         self.pat_bound: dict[str, hir.HLocal] = {}
@@ -1942,6 +1979,8 @@ class BodyChecker:
             return self.check_if(e, expected)
         if isinstance(e, ast.While):
             return self.check_while(e)
+        if isinstance(e, ast.For):
+            return self.check_for(e)
         if isinstance(e, ast.Loop):
             return self.check_loop(e, expected)
         if isinstance(e, ast.Break):
@@ -2124,6 +2163,8 @@ class BodyChecker:
             if hir.is_place(cur):
                 root = place_root_value(cur)
             if root is None or is_literal(root):
+                # `ts.len` still names `ts` (L010 in a `defer`, D-082).
+                self.report_dropped_mentions(cur)
                 return lit
             # Keep the side effects of the array expression (`f().len`).
             return hir.HBlock(T.USIZE, e.span, [hir.HExprStmt(root.span, root)], lit, e.span, False)
@@ -2330,6 +2371,9 @@ class BodyChecker:
                 if (callee.name == "len" and isinstance(st, (T.ArrayType, T.SliceType))
                         and len(e.args) == 0):
                     help = "`len` is a field: write `.len` without parentheses"
+                if callee.name == "enumerate" and isinstance(st, (T.ArrayType, T.SliceType)):
+                    help = ("`enumerate()` is only available as the iterable of a `for` loop: "
+                            "`for (i, x) in xs.enumerate() { ... }` (decisions D-080)")
                 self.error("N004", f"no method named `{callee.name}` on type `{recv.ty}`",
                            callee.name_span, label="method not found", help=help)
             self.infer_unused_args(e.args)
@@ -3070,8 +3114,10 @@ class BodyChecker:
                 return hir.HBoolLit(T.BOOL, e.span, lhs.value or rhs.value)
             return hir.HBinary(T.BOOL, e.span, "land" if op == "and" else "lor", lhs, rhs, op_span)
         if op == "..":
-            self.error("T015", "feature not supported yet: ranges `a..b` arrive with `for` loops in phase 2c",
-                       op_span)
+            self.error("T015", "feature not supported yet: a range `a..b` is only allowed as the iterable of "
+                       "a `for` loop (`for i in a..b`) or in slicing (`xs[a..b]`)", op_span,
+                       label="not supported here", help="range values arrive with range types in phase 3 "
+                       "(decisions D-079)")
             return self.err_expr(e.span)
         if op == "**":
             return self.check_repeat(e, expected)
@@ -4038,7 +4084,7 @@ class BodyChecker:
 
     def is_blocklike(self, e: ast.Expr) -> bool:
         e = unparen(e)
-        return isinstance(e, (ast.Block, ast.If, ast.Loop, ast.While, ast.Match))
+        return isinstance(e, (ast.Block, ast.If, ast.Loop, ast.While, ast.For, ast.Match))
 
     def check_block(self, b: ast.Block, expected: T.Type | None) -> hir.HBlock:
         if b.is_comptime:
@@ -4047,6 +4093,7 @@ class BodyChecker:
         self.scope = R.LocalScope(saved_scope)
         if b.is_unsafe:
             self.unsafe_depth += 1
+        self.block_defers.append(None)
         stmts: list[hir.HStmt] = []
         div = False
         for s in b.stmts:
@@ -4095,6 +4142,7 @@ class BodyChecker:
                 ty = expected
         if b.is_unsafe:
             self.unsafe_depth -= 1
+        self.block_defers.pop()
         self.scope = saved_scope
         return hir.HBlock(ty, b.span, stmts, tail, b.end_span, b.is_unsafe)
 
@@ -4156,19 +4204,331 @@ class BodyChecker:
     def check_while(self, e: ast.While) -> hir.HExpr:
         cond = self.expr_to(e.cond, T.BOOL)
         node = hir.HWhile(T.VOID, e.span, cond, None, kw_span(e.span, 5))  # type: ignore[arg-type]
-        ctx = LoopCtx(node, False, None)
+        ctx = LoopCtx(node, False, None, len(self.block_defers))
         self.loops.append(ctx)
         body = self.check_block(e.body, T.VOID)
         self.loops.pop()
         node.body = body
         return node
 
+    # -- `for` loops (decisions D-079, D-080) ---------------------------------
+
+    def check_for(self, e: ast.For) -> hir.HExpr:
+        if e.is_comptime:
+            self.error("T015", "feature not supported yet: `comptime for` / `inline for` arrive in phase 4",
+                       e.span, label="not supported yet")
+            return self.err_expr(e.span)
+        kw = kw_span(e.span, 3)
+        it = unparen(e.iter)
+        if isinstance(it, ast.Binary) and it.op == "..":
+            return self.check_for_range(e, it, kw)
+        return self.check_for_each(e, it, kw)
+
+    def check_for_range(self, e: ast.For, it: ast.Binary, kw: Span) -> hir.HExpr:
+        """``for i in lo..hi``: both bounds have one integer type, which is
+        the loop variable's type; two untyped constants default to `i32`
+        (D-003).  The bounds are evaluated once, left to right (D-079)."""
+        op_span = it.op_span if it.op_span is not None else it.span
+        lo = self.operand_value(it.lhs, None)
+        hint: T.Type | None = None
+        if is_int(lo.ty):
+            hint = lo.ty
+        hi = self.operand_value(it.rhs, hint)
+        if always_diverges(lo) or always_diverges(hi):
+            return self.diverging_for(e, [lo, hi])
+        ty: T.Type = ERR
+        if not is_err(lo.ty) and not is_err(hi.ty):
+            lo, hi, ty = self.unify_operands("..", lo, hi, op_span, None)
+        if is_comptime_int(ty):
+            lo = self.coerce(lo, T.I32)
+            hi = self.coerce(hi, T.I32)
+            ty = T.I32
+            if is_err(lo.ty) or is_err(hi.ty):
+                ty = ERR
+        if not is_err(ty) and not isinstance(ty, T.IntType):
+            self.error("T007", f"the bounds of a `for` range must be integers, found `{ty}`", op_span,
+                       label="not an integer range",
+                       help="`for i in a..b` counts over integers; iterate over an array or slice with "
+                            "`for x in xs` (decisions D-079, D-080)")
+            ty = ERR
+        return self.finish_for(e, kw, "range", None, lo, hi, ty, "value", False)
+
+    def check_for_each(self, e: ast.For, it: ast.Expr, kw: Span) -> hir.HExpr:
+        """``for x in xs`` / ``for (i, x) in xs.enumerate()`` over an array
+        (by value), a slice or ``&[N]T`` (copies of copyable elements, else
+        references), or ``&mut [N]T`` (``&mut`` references), D-080."""
+        is_enumerate = False
+        src = it
+        if isinstance(it, ast.Unary) and (it.op == "&" or it.op == "&mut"):
+            inner = unparen(it.operand)
+            if isinstance(inner, ast.Call) and isinstance(unparen(inner.callee), ast.Field):
+                callee0 = unparen(inner.callee)
+                assert isinstance(callee0, ast.Field)
+                if callee0.name == "enumerate":
+                    return self.ref_enumerate_error(e, it.op, callee0, inner)
+        if isinstance(it, ast.Call) and isinstance(unparen(it.callee), ast.Field):
+            callee = unparen(it.callee)
+            assert isinstance(callee, ast.Field)
+            if callee.name == "enumerate":
+                is_enumerate = True
+                src = callee.base
+                if len(it.args) != 0:
+                    self.error("T002", "`enumerate()` takes no arguments", it.span,
+                               label=f"{len(it.args)} argument{'' if len(it.args) == 1 else 's'} given")
+                    self.infer_unused_args(it.args)
+        h = self.check_expr(src, None)
+        if not is_err(h.ty) and not is_never(h.ty):
+            h = self.materialize(h, None)
+        ty = h.ty
+        if is_err(ty):
+            return self.failed_for(e)
+        if always_diverges(h):
+            return self.diverging_for(e, [h])
+        kind = ""
+        elem: T.Type = ERR
+        mode = "value"
+        if isinstance(ty, T.ArrayType):
+            kind = "array"
+            elem = ty.elem
+            # By value: a non-copyable array is moved into the loop.
+            h = self.use_value(h)
+        elif isinstance(ty, T.RefType) and isinstance(ty.pointee, T.ArrayType):
+            elem = ty.pointee.elem
+            if ty.mut:
+                kind = "mut"
+                mode = "mut"
+                if hir.is_place(h):
+                    # A `&mut` place is reborrowed for the loop (D-006), so
+                    # it stays usable afterwards; that needs unique access
+                    # to the place holding it (D-014).
+                    reason = self.unique_reason(h)
+                    if reason is not None:
+                        self.error("T006", f"cannot iterate mutably through `{path_str(h)}`", h.span,
+                                   label=reason, help=self.mutability_help(hir.HDeref(ty.pointee, h.span, h)))
+                    h = hir.HAddrOf(ty, h.span, hir.HDeref(ty.pointee, h.span, h), True)
+            else:
+                kind = "view"
+                if not T.is_copyable(elem):
+                    mode = "ref"
+        elif isinstance(ty, T.SliceType):
+            kind = "view"
+            elem = ty.elem
+            if not T.is_copyable(elem):
+                mode = "ref"
+        else:
+            what = "`enumerate()` on" if is_enumerate else "over"
+            self.error("T001", f"cannot iterate {what} a value of type `{ty}`", h.span,
+                       label="not an array, slice or range",
+                       help="a `for` loop iterates over an integer range `a..b`, an array `[N]T` (by value), "
+                            "a slice `[]T`, or `&xs` / `&mut xs` of an array (decisions D-079, D-080)")
+            return self.failed_for(e)
+        return self.finish_for(e, kw, kind, h, None, None, elem, mode, is_enumerate)
+
+    def ref_enumerate_error(self, e: ast.For, op: str, callee: ast.Field, call: ast.Call) -> hir.HExpr:
+        """``for (i, x) in &xs.enumerate()``: postfix binds tighter than `&`,
+        so this borrows the result of ``xs.enumerate()``, which is not a
+        value (D-080).  Explain the precedence instead of the generic N004
+        help about `for` iterables."""
+        base = self.check_expr(callee.base, None)
+        self.infer_unused_args(call.args)
+        if not is_err(base.ty):
+            amp = "&mut " if op == "&mut" else "&"
+            xs = "xs"
+            if isinstance(base, hir.HLocalRef):
+                xs = base.local.name
+            self.error("N004", f"no method named `enumerate` on type `{base.ty}`", callee.name_span,
+                       label="method not found",
+                       help=f"`{amp}{xs}.enumerate()` means `{amp}({xs}.enumerate())`, since method calls bind "
+                            f"tighter than `{op}`; write `({amp}{xs}).enumerate()` to enumerate through a "
+                            f"reference, or `{xs}.enumerate()` (decisions D-080)")
+        return self.failed_for(e)
+
+    def failed_for(self, e: ast.For) -> hir.HExpr:
+        """The iterable is erroneous: still check the body (with error-typed
+        bindings, so nothing cascades)."""
+        saved_scope = self.scope
+        self.scope = R.LocalScope(saved_scope)
+        self.bind_error_names(e.pattern)
+        node = hir.HWhile(T.VOID, e.span, hir.HBoolLit(T.BOOL, e.span, False), None,  # type: ignore[arg-type]
+                          kw_span(e.span, 3))
+        self.loops.append(LoopCtx(node, False, None, len(self.block_defers)))
+        self.check_block(e.body, T.VOID)
+        self.loops.pop()
+        self.scope = saved_scope
+        return self.err_expr(e.span)
+
+    def diverging_for(self, e: ast.For, exprs: list[hir.HExpr]) -> hir.HExpr:
+        """The iterable (or a bound) always diverges: the loop is never
+        entered, so the `for` evaluates its head and diverges (D-063).  The
+        body is still checked, with `never`-typed bindings (no element
+        exists); it is never lowered."""
+        stmts: list[hir.HStmt] = []
+        for x in exprs:
+            if not is_err(x.ty) and not is_never(x.ty):
+                x = self.materialize(x, None)
+            stmts.append(hir.HExprStmt(x.span, x))
+            if always_diverges(x):
+                break
+        saved_scope = self.scope
+        self.scope = R.LocalScope(saved_scope)
+        # No element exists: the bindings have the pattern's shape of
+        # `never`s, like `let (a, b) = return 1` (D-063).
+        p = e.pattern
+        if has_or_pattern(p):
+            self.bind_error_names(p)
+        else:
+            pty = self.never_pattern_type(p)
+            saved = self.begin_pattern(None)
+            self.check_pat(p, pty, "value")
+            self.end_pattern(saved)
+        node = hir.HWhile(T.VOID, e.span, hir.HBoolLit(T.BOOL, e.span, False), None,  # type: ignore[arg-type]
+                          kw_span(e.span, 3))
+        self.loops.append(LoopCtx(node, False, None, len(self.block_defers)))
+        self.check_block(e.body, T.VOID)
+        self.loops.pop()
+        self.scope = saved_scope
+        return hir.HBlock(T.NEVER, e.span, stmts, None, e.span, False)
+
+    def finish_for(self, e: ast.For, kw: Span, kind: str, iterable: hir.HExpr | None, lo: hir.HExpr | None,
+                   hi: hir.HExpr | None, elem: T.Type, mode: str, is_enumerate: bool) -> hir.HExpr:
+        """Bind the loop pattern (per iteration, like a `let`) and check the
+        body in a new scope with the loop as `break`/`continue` target."""
+        node = hir.HFor(T.VOID, e.span, kind, iterable, lo, hi, elem, None, None, mode,  # type: ignore[arg-type]
+                        None, kw)
+        saved_scope = self.scope
+        self.scope = R.LocalScope(saved_scope)
+        p = e.pattern
+        pat: hir.HPattern = hir.HPatWild(p.span, ERR)
+        index_pat: hir.HPattern | None = None
+        if has_or_pattern(p):
+            self.error("T015", "`|` patterns in `for` are not supported yet", p.span,
+                       label="not supported yet", help="match on the element in the loop body (decisions D-068)")
+            self.bind_error_names(p)
+        elif is_enumerate:
+            if isinstance(p, ast.TuplePat) and len(p.elems) == 2:
+                saved = self.begin_pattern(None)
+                index_pat = self.check_pat(p.elems[0], T.USIZE, "value")
+                pat = self.check_pat(p.elems[1], elem, mode)
+                self.end_pattern(saved)
+                self.check_irrefutable(p.elems[0], index_pat, T.USIZE, "`for`")
+                self.check_irrefutable(p.elems[1], pat, elem, "`for`")
+            else:
+                self.error("T016", "the pattern of a `for` loop over `enumerate()` must be a pair `(i, x)`",
+                           p.span, label="expected `(index, element)`",
+                           help="write `for (i, x) in xs.enumerate()`; `i` is the `usize` index (decisions D-080)")
+                self.bind_error_names(p)
+        else:
+            saved = self.begin_pattern(None)
+            pat = self.check_pat(p, elem, mode)
+            self.end_pattern(saved)
+            self.check_irrefutable(p, pat, elem, "`for`")
+        node.pattern = pat
+        node.index_pat = index_pat
+        self.loops.append(LoopCtx(node, False, None, len(self.block_defers)))
+        body = self.check_block(e.body, T.VOID)
+        self.loops.pop()
+        self.scope = saved_scope
+        node.body = body
+        return node
+
+    # -- `defer` (decisions D-081) ---------------------------------------------
+
+    def check_defer(self, s: ast.Defer) -> hir.HStmt:
+        """``defer { ... }``: a void block checked where it is written; it
+        may not jump out of itself (T024) nor mention a linear value
+        (L010, spec 4.6)."""
+        saved_base = self.defer_loop_base
+        kw = kw_span(s.span, 5)
+        self.defer_depth += 1
+        self.defer_loop_base = len(self.loops)
+        self.defer_kws.append(kw)
+        body = self.check_block(s.body, T.VOID)
+        self.defer_kws.pop()
+        self.defer_depth -= 1
+        self.defer_loop_base = saved_base
+        self.report_linear_mentions(body, kw, set())
+        # The enclosing block now has a pending defer: a jump out of it
+        # inside a `defer` body is T025 (decisions D-082).
+        if len(self.block_defers) > 0:
+            self.block_defers[len(self.block_defers) - 1] = kw
+        return hir.HDefer(s.span, body)
+
+    def report_linear_mentions(self, h: hir.HExpr, defer_kw: Span, seen: set[tuple[int, int]]) -> None:
+        """L010 at every outermost expression of a linear type in a `defer`
+        body: names of linear locals and parameters (also as the base of a
+        field read or a borrow: `t.id`, `&t`) and any other linear value
+        (`Ticket.new(1)`).  A place reached through a reference (`r.id`,
+        `&r.inner`, the scrutinee `*o` of a by-reference `match`) is not a
+        mention: only the free reference is (decisions D-082).  Each span is
+        reported once (`t.id |= 1` reads and writes the same `t.id`).
+        Nested `defer` statements report their own."""
+        if is_err(h.ty):
+            return
+        if T.is_linear(h.ty):
+            if through_reference(h):
+                self.report_mentions_in_place(h, defer_kw, seen)
+                return
+            key = (h.span.start, h.span.end) if h.span is not None else (-1, -1)
+            if key in seen:
+                return
+            seen.add(key)
+            self.report_linear_mention(h, defer_kw)
+            return
+        if isinstance(h, hir.HBlock):
+            for st in h.stmts:
+                if isinstance(st, hir.HDefer):
+                    continue
+                for c in hir.stmt_children(st):
+                    self.report_linear_mentions(c, defer_kw, seen)
+            if h.tail is not None:
+                self.report_linear_mentions(h.tail, defer_kw, seen)
+            return
+        for c in hir.expr_children(h):
+            self.report_linear_mentions(c, defer_kw, seen)
+
+    def report_mentions_in_place(self, h: hir.HExpr, defer_kw: Span, seen: set[tuple[int, int]]) -> None:
+        """The parts of a place behind a reference that are evaluated as
+        values: the reference expression itself and any index."""
+        cur = h
+        while True:
+            if isinstance(cur, hir.HDeref):
+                self.report_linear_mentions(cur.base, defer_kw, seen)
+                return
+            if isinstance(cur, hir.HIndex):
+                self.report_linear_mentions(cur.index, defer_kw, seen)
+                cur = cur.base
+                continue
+            if isinstance(cur, hir.HField):
+                cur = cur.base
+                continue
+            self.report_linear_mentions(cur, defer_kw, seen)
+            return
+
+    def report_linear_mention(self, h: hir.HExpr, defer_kw: Span) -> None:
+        what = f"a linear value of type `{h.ty}`"
+        if isinstance(h, hir.HLocalRef):
+            what = f"the linear value `{h.local.name}`"
+        elif hir.is_place(h) and place_root_value(h) is None:
+            what = f"the linear value `{path_str(h)}`"  # `h.inner`, `(*p).t`
+        self.error("L010", f"`defer` block mentions {what}", h.span,
+                   label="linear value used in a deferred block",
+                   secondary=[Label(defer_kw, "in this `defer`")],
+                   help="a `defer` block may only mention free values (spec 4.6); consume linear values "
+                        "explicitly on every path instead (decisions D-081)")
+
+    def report_dropped_mentions(self, h: hir.HExpr) -> None:
+        """L010 for an expression a constant fold drops from the HIR inside a
+        `defer` body (`ts.len` of a linear array names `ts`, D-082): the
+        walk over the finished body would not see it."""
+        if self.defer_depth > 0 and len(self.defer_kws) > 0:
+            self.report_linear_mentions(h, self.defer_kws[len(self.defer_kws) - 1], set())
+
     def check_loop(self, e: ast.Loop, expected: T.Type | None) -> hir.HExpr:
         node = hir.HLoop(T.NEVER, e.span, None, kw_span(e.span, 4))  # type: ignore[arg-type]
         exp = expected
         if exp is not None and (is_void(exp) or is_err(exp) or is_never(exp)):
             exp = None
-        ctx = LoopCtx(node, True, exp)
+        ctx = LoopCtx(node, True, exp, len(self.block_defers))
         self.loops.append(ctx)
         body = self.check_block(e.body, T.VOID)
         self.loops.pop()
@@ -4183,18 +4543,62 @@ class BodyChecker:
             node.ty = T.NEVER
         return node
 
+    def defer_exit_error(self, what: str, span: Span) -> None:
+        """T024: ``what`` would leave the `defer` block being checked
+        (decisions D-081)."""
+        self.error("T024", f"{what} cannot leave a `defer` block", span,
+                   label="jumps out of the deferred block",
+                   help="a deferred block runs while its scope is being left, so it must run to its end; "
+                        "move the early exit out of the `defer` (decisions D-081)")
+
+    def leaves_defer(self) -> bool:
+        """True if a `break`/`continue` here would target a loop outside the
+        `defer` block being checked."""
+        return self.defer_depth > 0 and len(self.loops) > 0 and len(self.loops) == self.defer_loop_base
+
+    def check_nested_defer_jump(self, what: str, ctx: LoopCtx, span: Span) -> None:
+        """T025 (decisions D-082): inside a `defer` body, a `break` /
+        `continue` may not leave a block that has a pending `defer`.  Such
+        a nested deferred block runs only at the normal end of its block, so
+        each copy of the outer deferred block contains one copy of it and
+        the lowered code stays proportional to the source."""
+        if self.defer_depth == 0:
+            return
+        pending: Span | None = None
+        i = len(self.block_defers) - 1
+        while i >= ctx.block_base:
+            if self.block_defers[i] is not None:
+                pending = self.block_defers[i]
+                break
+            i -= 1
+        if pending is None:
+            return
+        self.error("T025", f"{what} cannot run a nested `defer` inside a `defer` block", span,
+                   label="this jump would run the nested deferred block",
+                   secondary=[Label(pending, "this `defer` is pending here")],
+                   help="inside a deferred block, a nested `defer` may only run at the normal end of its "
+                        "block, since every jump would copy it again (decisions D-082); run that code "
+                        "explicitly before the jump, or move the loop into a function and call it from "
+                        "the `defer`")
+
     def check_break(self, e: ast.Break) -> hir.HExpr:
+        if self.leaves_defer():
+            self.defer_exit_error("`break`", e.span)
+            if e.value is not None:
+                self.expr_infer(e.value)
+            return self.err_expr(e.span)
         if len(self.loops) == 0:
             self.error("T011", "`break` outside of a loop", e.span, label="not inside a loop")
             if e.value is not None:
                 self.expr_infer(e.value)
             return self.err_expr(e.span)
         ctx = self.loops[len(self.loops) - 1]
+        self.check_nested_defer_jump("`break`", ctx, kw_span(e.span, 5))
         value: hir.HExpr | None = None
         if e.value is not None:
             if not ctx.is_loop:
                 self.error("T001", "`break` with a value is only allowed inside `loop`", e.span,
-                           label="`while` loops have type `void`", help="use `loop` (decisions D-024)")
+                           label="`while` and `for` loops have type `void`", help="use `loop` (decisions D-024)")
                 self.expr_infer(e.value)
             else:
                 target = ctx.expected
@@ -4221,15 +4625,24 @@ class BodyChecker:
         return hir.HBreak(T.NEVER, e.span, value, ctx.node)  # type: ignore[arg-type]
 
     def check_continue(self, e: ast.Continue) -> hir.HExpr:
+        if self.leaves_defer():
+            self.defer_exit_error("`continue`", e.span)
+            return self.err_expr(e.span)
         if len(self.loops) == 0:
             self.error("T011", "`continue` outside of a loop", e.span, label="not inside a loop")
             return self.err_expr(e.span)
         ctx = self.loops[len(self.loops) - 1]
+        self.check_nested_defer_jump("`continue`", ctx, e.span)
         return hir.HContinue(T.NEVER, e.span, ctx.node)  # type: ignore[arg-type]
 
     def check_return(self, e: ast.Return) -> hir.HExpr:
         assert self.hfn is not None
         ret = self.hfn.ret
+        if self.defer_depth > 0:
+            self.defer_exit_error("`return`", kw_span(e.span, 6))
+            if e.value is not None:
+                self.expr_to(e.value, ret)
+            return self.err_expr(e.span)
         if e.value is None:
             if not is_void(ret) and not is_err(ret):
                 help = None
@@ -4263,8 +4676,7 @@ class BodyChecker:
             self.check_local_const(s.decl)
             return []
         if isinstance(s, ast.Defer):
-            self.error("T015", "feature not supported yet: `defer` arrives in phase 2", s.span)
-            return []
+            return [self.check_defer(s)]
         self.error("T015", f"`{type(s).__name__}` statements are not supported yet", s.span)
         return []
 
@@ -4343,13 +4755,14 @@ class BodyChecker:
         self.check_irrefutable(s.pattern, pat, ty)
         return hir.HLet(s.span, pat, init)
 
-    def check_irrefutable(self, p: ast.Pattern, pat: hir.HPattern, ty: T.Type) -> None:
-        """T016 if the `let` pattern ``pat`` misses a value of ``ty`` (D-068)."""
+    def check_irrefutable(self, p: ast.Pattern, pat: hir.HPattern, ty: T.Type, what: str = "`let`") -> None:
+        """T016 if the `let` (or `for`) pattern ``pat`` misses a value of
+        ``ty`` (D-068)."""
         if not is_err(ty) and not pattern_has_error(pat) and not isinstance(pat, hir.HPatBind):
             missing = PM.missing_pattern([pat], ty)
             if missing is not None:
-                self.error("T016", f"refutable pattern in `let`: `{missing}` is not covered", p.span,
-                           label="`let` patterns must match every value",
+                self.error("T016", f"refutable pattern in {what}: `{missing}` is not covered", p.span,
+                           label=f"{what} patterns must match every value",
                            help="use `match` to handle the other cases (decisions D-068)")
 
     def never_pattern_type(self, p: ast.Pattern) -> T.Type:
@@ -4982,6 +5395,13 @@ class BodyChecker:
         `return` at the ``?`` (spec 4.7; decisions D-071)."""
         if self.hfn is None:
             self.error("T015", "this expression is not a compile-time constant", span, label="not a constant")
+            return self.err_expr(span)
+        if self.defer_depth > 0:
+            what = "the `?` operator"
+            if source_text(q_span) == "try":
+                what = "`try`"
+            self.defer_exit_error(what, q_span)
+            self.expr_infer(operand)
             return self.err_expr(span)
         v = self.check_expr(operand, None)
         if is_err(v.ty):

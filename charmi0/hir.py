@@ -27,7 +27,11 @@ explicit; lowering never has to consult the AST or re-derive types:
   friends are an ``HMatch`` on a reference; ``xs.get(i)``,
   ``U.try_from(x)``, ``x.truncate(U)`` and ``a.checked_add(b)`` are
   ``HIndexGet`` / ``HIntConvert`` / ``HCheckedArith``, ``xs.slice(a, b)``
-  ``HSliceGet``.
+  ``HSliceGet``;
+* phase 2c (decisions D-079..D-081): ``for`` loops are ``HFor`` (integer
+  ranges, arrays by value, slices / ``&[N]T`` / ``&mut [N]T`` through the
+  reference, ``xs.enumerate()``); ``defer { ... }`` is the statement
+  ``HDefer``, whose body lowering runs at every exit of the enclosing block.
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*; everything else is a value.  Lowering decides copy vs move from the
@@ -454,16 +458,57 @@ class HWhile(HExpr):
 
 
 @dataclass(eq=False)
+class HFor(HExpr):
+    """``for pattern in iterable { body }`` (spec 5.3; decisions D-079,
+    D-080); ``ty`` is void.  The iterable (or the two bounds) is evaluated
+    once, before the loop; a hidden ``usize`` (for ranges: ``elem`` typed)
+    counter runs from the start while it is below the length, so every
+    element access is in range by construction (no P005, no P001).
+
+    ``kind``:
+
+    * ``"range"``: ``for i in lo..hi``; ``lo`` and ``hi`` have the integer
+      type ``elem`` (the loop variable's type), ``iterable`` is None.  Empty
+      when ``lo >= hi``; the counter is incremented only after an iteration
+      with ``counter < hi``, so it never overflows.
+    * ``"array"``: ``iterable`` is an array value or place ``[N]T`` taken by
+      value (``elem`` = ``T``): copied if copyable, else moved -- the loop
+      takes the elements one by one and must take all of them.
+    * ``"view"``: ``iterable`` is a ``[]T`` or ``&[N]T`` value.
+    * ``"mut"``: ``iterable`` is a ``&mut [N]T`` value (a ``&mut`` place is
+      wrapped by sema in an explicit reborrow ``HAddrOf(HDeref(r), mut)``).
+
+    ``pattern`` matches each element; ``mode`` is its binding mode:
+    ``"value"`` (copies or moves of the element), ``"ref"`` / ``"mut"``
+    (bindings are references into the element, decisions D-069).
+    ``index_pat`` is the pattern of the element index for
+    ``for (i, x) in xs.enumerate()`` (by value, type ``usize``), else None.
+    ``kw_span`` is the ``for`` keyword (L004 at the loop header, L003 at
+    the exit)."""
+
+    kind: str
+    iterable: HExpr | None
+    lo: HExpr | None
+    hi: HExpr | None
+    elem: Type
+    pattern: "HPattern"
+    index_pat: "HPattern | None"
+    mode: str
+    body: HBlock
+    kw_span: Span
+
+
+@dataclass(eq=False)
 class HBreak(HExpr):
-    """ty is never.  ``target`` is the HLoop/HWhile being exited."""
+    """ty is never.  ``target`` is the HLoop/HWhile/HFor being exited."""
 
     value: HExpr | None
-    target: "HLoop | HWhile"
+    target: "HLoop | HWhile | HFor"
 
 
 @dataclass(eq=False)
 class HContinue(HExpr):
-    target: "HLoop | HWhile"
+    target: "HLoop | HWhile | HFor"
 
 
 @dataclass(eq=False)
@@ -506,6 +551,23 @@ class HAssign(HStmt):
 @dataclass(eq=False)
 class HExprStmt(HStmt):
     expr: HExpr  # its value is discarded
+
+
+@dataclass(eq=False)
+class HDefer(HStmt):
+    """``defer { body }`` (spec 4.6; decisions D-081): ``body`` (void) runs at
+    every exit of the enclosing block that comes after this statement --
+    its normal end, ``return``, ``break``, ``continue`` and ``?`` -- in
+    reverse order of declaration, interleaved with the ``StorageDead`` of
+    the block's locals (a defer runs while every local declared before it
+    is still live).  Sema guarantees that ``body`` mentions no linear value
+    (L010; places behind a reference are not mentions, D-082), that no
+    ``return`` / ``?`` / ``break`` / ``continue`` leaves it (T024), and that
+    no jump inside it runs a nested defer (T025, D-082), so lowering may
+    copy it to every exit and each copy holds one copy of every nested
+    defer."""
+
+    body: HBlock
 
 
 # ---------------------------------------------------------------------------
@@ -576,3 +638,98 @@ def is_place(e: HExpr) -> bool:
     if isinstance(e, HField) or isinstance(e, HIndex):
         return is_place(e.base)
     return False
+
+
+def stmt_children(s: HStmt) -> list[HExpr]:
+    """The expressions a statement evaluates (a ``defer`` body counts: it
+    runs at the scope's exits)."""
+    if isinstance(s, HLet):
+        return [s.init]
+    if isinstance(s, HAssign):
+        return [s.place, s.value]
+    if isinstance(s, HExprStmt):
+        return [s.expr]
+    if isinstance(s, HDefer):
+        return [s.body]
+    raise TypeError(f"unknown HIR statement {s!r}")
+
+
+def expr_children(e: HExpr) -> list[HExpr]:
+    """The direct sub-expressions of ``e`` (statements of a block are
+    expanded with ``stmt_children``), in evaluation order where it is
+    fixed.  Leaves (literals, ``HLocalRef``, ``HContinue``) have none."""
+    if isinstance(e, HField) or isinstance(e, HDeref):
+        return [e.base]
+    if isinstance(e, HIndex):
+        return [e.base, e.index]
+    if isinstance(e, HAddrOf):
+        return [e.place]
+    if isinstance(e, HRawAddr):
+        return [e.place]
+    if isinstance(e, HMakeSlice):
+        return [e.ptr]
+    if isinstance(e, HTupleLit) or isinstance(e, HArrayLit):
+        return list(e.elems)
+    if isinstance(e, HArrayRepeat):
+        return [e.base]
+    if isinstance(e, HBitCast):
+        return [e.expr]
+    if isinstance(e, HCall):
+        return list(e.args)
+    if isinstance(e, HBinary):
+        return [e.lhs, e.rhs]
+    if isinstance(e, HUnary):
+        return [e.operand]
+    if isinstance(e, HCast) or isinstance(e, HCoerce):
+        return [e.expr]
+    if isinstance(e, HStructLit):
+        return list(e.fields)
+    if isinstance(e, HMakeEnum):
+        if e.payload is not None:
+            return [e.payload]
+        return []
+    if isinstance(e, HMatch):
+        out3: list[HExpr] = [e.scrutinee]
+        for arm in e.arms:
+            out3.append(arm.body)
+        return out3
+    if isinstance(e, HIndexGet):
+        return [e.base, e.index]
+    if isinstance(e, HSliceGet):
+        return [e.base, e.lo, e.hi]
+    if isinstance(e, HIntConvert):
+        return [e.expr]
+    if isinstance(e, HCheckedArith):
+        return [e.lhs, e.rhs]
+    if isinstance(e, HBlock):
+        out: list[HExpr] = []
+        for s in e.stmts:
+            for c in stmt_children(s):
+                out.append(c)
+        if e.tail is not None:
+            out.append(e.tail)
+        return out
+    if isinstance(e, HIf):
+        out2: list[HExpr] = [e.cond, e.then]
+        if e.else_ is not None:
+            out2.append(e.else_)
+        return out2
+    if isinstance(e, HLoop):
+        return [e.body]
+    if isinstance(e, HWhile):
+        return [e.cond, e.body]
+    if isinstance(e, HFor):
+        out4: list[HExpr] = []
+        if e.iterable is not None:
+            out4.append(e.iterable)
+        if e.lo is not None:
+            out4.append(e.lo)
+        if e.hi is not None:
+            out4.append(e.hi)
+        out4.append(e.body)
+        return out4
+    if isinstance(e, HBreak) or isinstance(e, HReturn):
+        if e.value is not None:
+            return [e.value]
+        return []
+    return []

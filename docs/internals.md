@@ -49,7 +49,7 @@ emitted. The **line** of the primary span is part of the test contract
 
 | Code | Emitted by | Primary span |
 | --- | --- | --- |
-| S0xx | lexer/parser | the offending token |
+| S0xx | lexer/parser | the offending token (an open range `a.. { ... }` in a head: the `..`, D-083) |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
 | T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
@@ -57,6 +57,9 @@ emitted. The **line** of the primary span is part of the test contract
 | P001–P004 (ckpt 1) | sema | the operator token (binary) / the expression |
 | P005 (phase 2a) | sema | the index expression; for slicing the out-of-range bound, or the whole `xs[a..b]` |
 | L007, L011 | sema | the pattern / the moving expression |
+| L010 | sema | each outermost linear-typed expression in a `defer` body (a linear local's name, a call making a linear value, ...), once per span, with a secondary label at the `defer` keyword (D-081); not a place behind a reference (`r.id`); a constant-folded `ts.len` at the `ts.len` (D-082) |
+| T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081) |
+| T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm |
 | L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
 | L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or` operator, or the loop keyword for disagreeing `break`s |
@@ -65,7 +68,7 @@ emitted. The **line** of the primary span is part of the test contract
 | L006 | linearity | the expression statement / the `_` pattern (for a linear part of a tuple or struct pattern: that part's `_`, from `Destructure.wild_spans`) |
 | L008 | borrow | the consuming use |
 | D003 | linearity | moving a part out of a value tracked only as a whole (D-064): the moving use |
-| B001, B002 | borrow | the conflicting use / move / assignment / borrow |
+| B001, B002 | borrow | the conflicting use / move / assignment / borrow (a loop's `&mut` borrow conflicting with its own loan from an earlier iteration: that borrow, e.g. a `&mut` loop's pattern, with a label at the assignment that kept the earlier loan, D-083) |
 | B003 | borrow | the `StorageDead` of the borrowed local; for a temporary, the `return` (or closing `}`) its reference leaves through (decisions D-047) |
 
 Each linearity error names the value (``linear value `t` ...``) and carries a
@@ -105,7 +108,10 @@ expression; `ast.Field.line_start` records it so sema's errors can explain
 that a `.Variant` shorthand cannot start a line there (D-075).
 
 Struct literals are not allowed in `if`/`while`/`match`/`for` heads or in a
-function's return-type position unless parenthesized.
+function's return-type position unless parenthesized.  An `if`/`while`/`for`
+head that is a range with a bare block as its upper bound and no `{` after it
+was an open range whose body became the bound (`for i in 0.. { ... }`): S001
+at the `..`, and the block is the body (`parse_head_and_block`, D-083).
 
 The last expression statement of a block (if not followed by `}`-less
 statements) becomes the block's `tail`.
@@ -162,6 +168,22 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   Calls that fail (unknown callee, erroneous receiver, missing method)
   still check their arguments, except ones naming a type
   (`infer_unused_args`): an error never cascades.
+* Phase-2c HIR (decisions D-079..D-081): `HFor` (`kind` "range" with
+  `lo`/`hi`, "array" by value, "view" over `[]T` / `&[N]T`, "mut" over
+  `&mut [N]T`; `elem` is the element type, `mode` the pattern's binding
+  mode "value" / "ref" / "mut", `index_pat` the `usize` index pattern of
+  `xs.enumerate()`; a `&mut [N]T` place iterable is wrapped in an explicit
+  reborrow `HAddrOf(HDeref(r), mut)`); the statement `HDefer(body)`.  A
+  `for` whose iterable or bound always diverges becomes an `HBlock` that
+  only evaluates the head (D-063).  Sema reports L010 (linear values in a
+  defer body; places behind a reference are not mentions, a folded
+  `ts.len` is reported when it is folded, D-082), T024 (control flow out
+  of one) and T025 (a `break` / `continue` inside a defer body leaving a
+  block with a pending nested defer: `BodyChecker.block_defers` holds the
+  latest `defer` per open block, `LoopCtx.block_base` the blocks a jump
+  leaves, D-082).  `hir.expr_children` / `hir.stmt_children` enumerate
+  sub-expressions for HIR walks (lowering's `_may_exit`, sema's L010
+  walk).
 * Output is `hir.HProgram` (see `hir.py`, which documents the invariants).
   Sema is responsible for: types of every expression, literal ranges (T004),
   type sizes (T021, D-066), mutability (T005/T006, including `&mut`s held
@@ -176,6 +198,8 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
 
 * One `cir.Function` per `hir.HFunction`, same `symbol`.
 * Locals: params (`kind="param"`), user bindings (`"user"`), temps (`"temp"`).
+  Diagnostic-only fields: `Local.note` (an extra L001 note) and
+  `Local.referent` (what a hidden reference temporary points to).
 * Expression lowering yields an `Operand` (or a `Place` for place expressions).
   By-value use of a place: `Copy` if `types.is_copyable(ty)` else `Move`.
 * `&mut T` used as a call argument where the parameter is `&mut T`, and the
@@ -226,6 +250,36 @@ point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
   (field index -> the `_`'s span), so a linear part left to `_` is L006 at
   that `_`, once per arm, while the other reads and moves of a match
   scrutinee keep the scrutinee's span.
+* Phase 2c (D-079, D-080): `HFor` evaluates the iterable (or both
+  bounds, left to right) once, inside a hidden scope pushed around the
+  loop; a `usize` counter temporary (the range type for ranges) is tested
+  in the header (`loop_span` = `for` keyword) against the length (`N`, the
+  slice's `len` copied once, or the upper bound) and incremented in a latch
+  block, which is the `continue` target (`LoopContext.continue_depth`
+  keeps the hidden scope alive across `continue`; `break` leaves it).  The
+  per-iteration bindings live in a scope between the hidden scope and the
+  body block.  Elements: ranges bind the counter; by-value arrays take
+  `TakeElem(holder, counter)` -- a copyable array is copied into a
+  temporary holder, a non-copyable one is moved into a scoped `kind="user"`
+  holder named after the source (with a `Local.note` for L001) that the
+  normal exit (the header test failing) ends with `IterEnd` before its
+  StorageDead; views bind through `IndexRef(&T, src, counter)`, `&mut`
+  loops through `IndexRef(&mut T, <fresh reborrow of the hidden &mut>,
+  counter)`, using `bind_pattern` in the HIR `mode`.  The exit block has
+  `merge_span` = `for` keyword.  The hidden reference of a view or `&mut`
+  loop gets `Local.referent` (the source-like name of its referent, `xs` /
+  `*r`) from the `Ref` that made it, for diagnostics (D-083).
+* Phase 2c (D-081): lowering scopes are lists of `ScopeEntry` (a local or
+  an `HDefer`) in declaration order; `HDefer` only appends its entry.
+  `exit_scopes` walks each exited scope backwards emitting `StorageDead`
+  for locals and lowering a fresh copy of each deferred block
+  (`lower_deferred`), so every exit -- block end (after the tail value is
+  stabilized), `return` (after its value), `break`, `continue`, `?` -- has
+  the defers' code inline, innermost scope first, reverse declaration
+  order.  Sema's T024 guarantees a deferred block ends where it began, and
+  T025 that a nested defer inside a deferred block is only lowered at the
+  normal end of its block, so the copies cost at most (exits x pending
+  defers) source-sized blocks, never exponential in the nesting (D-082).
 * Unreachable code after a diverging expression is lowered into a fresh block
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
@@ -261,6 +315,10 @@ Enums are leaf nodes (D-070): a payload place `e.<k>` is part of `e`'s node
 `Destructure(e, variant=k)` consumes an enum whose variant `k` has a
 copyable or no payload, anything else is a contract violation (I001);
 `Discriminant(e)` is a read.
+`TakeElem(a, i)` (a by-value `for` loop, D-080) needs the holder `a` live
+and changes no state; `IterEnd(a)` marks it consumed with no L006.  L001
+for a holder with a `Local.note` reports that note instead of the
+still-holding list (which elements remain is only known at run time).
 
 **borrow.py** (spec 4.4, simplified NLL): loans are created by `Ref`
 rvalues; a forward may-hold analysis tracks which loans each local may hold
@@ -280,8 +338,10 @@ reference local) are not accesses of the borrowed local.
 `MakeSlice` holds the loans of its pointer operand (a slice borrows like
 the reference it was made from, D-058); `RawAddr` (`.ptr` of an array) and
 casts to raw pointers create or keep no loan and are checked as reads.
-`MakeEnum` holds its payload's loans, `IndexRef` (`xs.get(i)`) those of its
-pointer, `Discriminant` is a read; a payload place `e.<k>` overlaps `e`
+`MakeEnum` holds its payload's loans, `IndexRef` (`xs.get(i)`, `for`
+loops) those of its pointer, `Discriminant` is a read; `TakeElem` is a
+read (a move for non-copyable elements) of the holder and its result holds
+the holder's loans; `IterEnd` is no access; a payload place `e.<k>` overlaps `e`
 (prefix rule) and the binding `Ref`s of a by-reference `match` are ordinary
 loans (D-069).
 References that may leave the function (decisions D-047): reference
@@ -293,7 +353,12 @@ outside memory at a `Return` is B003 there.  A two-phase receiver loan
 (decisions D-048) conflicts only with moves until the call that consumes its
 temporary, where it is checked like a fresh `&mut`.
 The instruction that creates a loan and the instruction that last uses it do
-not conflict with themselves.
+not conflict with themselves.  A `Ref(mut)` that conflicts with the loan it
+created itself in an earlier loop iteration is reported as "borrowed again"
+with the live named local holding that loan and the assignment that stored
+it there (found by replaying the may-hold transfer from the fixpoint, D-083).
+Places are named by `linearity.place_name`; `*tmp` of a temporary with a
+`Local.referent` renders as the referent.
 
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
@@ -315,7 +380,9 @@ not conflict with themselves.
   `start` elements plus two `insertvalue`s; `BitCast` stores the source
   bits into the destination's memory at the destination's alignment
   (D-061); `ptr_add`/`ptr_sub` are GEPs by elements. No GEP is
-  `inbounds` (spec 8.3: flags only for proven facts). Layout
+  `inbounds` (spec 8.3: flags only for proven facts). `TakeElem` loads
+  (or, for an element over 64 bytes, copies) the element at a GEP
+  `[0, index]` into its destination; `IterEnd` emits nothing. Layout
   (`types.align_of` / `size_of` / `struct_field_order`) is shared with sema.
 * Aggregates (arrays, structs, tuples, enums) larger than `codegen.INDIRECT_BYTES` (64) are never
   first-class values (D-065): copies are `llvm.memmove`, literals are

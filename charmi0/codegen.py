@@ -38,7 +38,9 @@ Lowering rules (checkpoint 1):
   null = ``None``.  ``MakeEnum`` stores the tag and payload into the
   destination, ``Discriminant`` loads the tag (a null test for a niche),
   ``ProjVariant`` addresses the payload area; ``IndexRef`` is a GEP and
-  ``OverflowOp`` the ``llvm.*.with.overflow`` intrinsics;
+  ``OverflowOp`` the ``llvm.*.with.overflow`` intrinsics; ``TakeElem`` (a
+  by-value ``for`` loop) loads or copies the element at a GEP by the
+  runtime index, and ``IterEnd`` emits nothing (decisions D-080);
 * all functions are ``nounwind``; never-returning ones are ``noreturn``;
   ``mustprogress`` is never emitted;
 * only ``Function.reachable_blocks`` are emitted.
@@ -682,6 +684,24 @@ class FunctionGen:
             return self.elem_gep(data, self.m.mem_type(pty.elem), [idx])
         raise CodegenInternalError(f"index_ref on {pty}")
 
+    def take_elem(self, rv: cir.TakeElem, dest: cir.Place) -> None:
+        """Element ``index`` of the array at ``rv.place`` into ``dest`` (no
+        bounds check: the ``for`` loop tested it, decisions D-080); a large
+        element is copied in memory (D-065)."""
+        aty = self.fn.place_type(rv.place)
+        if not isinstance(aty, T.ArrayType):
+            raise CodegenInternalError(f"take_elem on {aty}")
+        idx = self.operand(rv.index)
+        zero = ir.Constant(ir.IntType(64), 0)
+        src = self.elem_gep(self.place_address(rv.place), self.m.mem_type(aty), [zero, idx])
+        ety = aty.elem
+        if is_indirect(ety):
+            self.copy_memory(self.place_address(dest), src, ety, True)
+            return
+        llty = self.m.mem_type(ety)
+        value = self.builder.load(self.typed_ptr(src, llty), typ=llty)
+        self.builder.store(value, self.typed_ptr(self.place_address(dest), llty))
+
     def overflow_op(self, rv: cir.OverflowOp) -> ir.Value:
         ty = rv.ty
         if not isinstance(ty, T.IntType) or rv.op not in ("add", "sub", "mul"):
@@ -1095,6 +1115,9 @@ class FunctionGen:
             if isinstance(rv, cir.MakeEnum):
                 self.make_enum(rv, inst.dest)
                 return
+            if isinstance(rv, cir.TakeElem):
+                self.take_elem(rv, inst.dest)
+                return
             dest_ty = self.fn.place_type(inst.dest)
             if is_indirect(dest_ty):
                 if isinstance(rv, cir.Use):
@@ -1111,7 +1134,7 @@ class FunctionGen:
         if isinstance(inst, cir.Call):
             self.call(inst)
             return
-        if isinstance(inst, (cir.StorageLive, cir.StorageDead, cir.Discard, cir.Destructure)):
+        if isinstance(inst, (cir.StorageLive, cir.StorageDead, cir.Discard, cir.Destructure, cir.IterEnd)):
             # Scope and consumption markers for the checkers; no code.
             return
         raise CodegenInternalError(f"unknown instruction {inst!r}")
