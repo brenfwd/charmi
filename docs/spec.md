@@ -933,7 +933,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [x] Range analysis on CIR (5.2): intervals, branch narrowing, loop widening, `Range(T, lo, hi)` types.
 - [x] Overflow obligations `P001`; wrapping/checked/saturating ops; `nsw`/`nuw` emission when proven.
 - [x] Division `P002`/`P003`, shifts `P004`, indexing `P005`, slicing rules (5.3).
-- [ ] `as` restricted to lossless; `try_from`, `truncate`.
+- [x] `as` restricted to lossless; `try_from`, `truncate`.
 - [x] Call graph, recursion rejection `P006`, `@recursive(max_depth)` with stack-limit prologue.
 - [x] Stack-size section parsing and per-entry stack bounds `P007`.
 - [x] Inferred error sets `!T`.
