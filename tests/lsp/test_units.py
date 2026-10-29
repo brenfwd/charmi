@@ -231,5 +231,92 @@ class GenericWalkTest(unittest.TestCase):
         self.assertEqual(str(idx.type_at(text.index("a\n}"))[2]), "i32")
 
 
+COALESCE = """\
+const Ticket = linear struct {
+    id: u32,
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+}
+fn f(o: ??u8, d: u8) u8 { (o ?? None) ?? d }
+fn g(o: ?Ticket) Ticket { o ?? Ticket.new(1) }
+fn h(o: ?u32) ?u32 {
+    let v = o
+        ?? return None
+    Some(v)
+}
+pub fn main() i32 { 0 }
+"""
+
+
+class CoalesceTest(unittest.TestCase):
+    """Phase 2.2 (decisions D-111): hover and semantic tokens for `??`."""
+
+    def setUp(self):
+        from charmi0.lsp import features
+        self.F = features
+        self.a = analysis.analyze("c.charmi", COALESCE)
+        self.idx = index.build_index(self.a)
+        self.li = LineIndex(COALESCE)
+
+    def ops(self) -> list[int]:
+        return [i for i in range(len(COALESCE) - 2) if COALESCE[i:i + 3] == "?? "]
+
+    def hover_at(self, idx, offset):
+        h = self.F.hover(idx, self.li, offset)
+        assert h is not None
+        return h["contents"]["value"], h["range"]
+
+    def test_operators_are_indexed_not_type_prefixes(self):
+        self.assertEqual(self.idx.errors, [])
+        # `??u8` in the signature is two option prefixes, not an operator
+        self.assertEqual([s for (s, e) in self.idx.coalesce_ops], self.ops())
+        self.assertEqual(len(self.idx.coalesce_types), 4)
+
+    def test_hover_shows_operand_and_result_types(self):
+        first, second, linear, diverging = self.ops()
+        md, rng = self.hover_at(self.idx, first + 1)
+        self.assertIn("??u8 ?? ?u8", md)
+        self.assertIn("result: `?u8`", md)
+        self.assertEqual(rng, self.li.range_of(first, first + 2))
+        md, _ = self.hover_at(self.idx, second)
+        self.assertIn("?u8 ?? u8", md)
+        self.assertIn("result: `u8`", md)
+        md, _ = self.hover_at(self.idx, linear)
+        self.assertIn("?Ticket ?? Ticket", md)
+        self.assertIn("consumed", md)
+        md, _ = self.hover_at(self.idx, diverging)
+        self.assertIn("?u32 ?? never", md)
+        self.assertIn("leaves", md)
+        # next to the operator, hover is unchanged: the type prefix and a name
+        sig = COALESCE.index("??u8")
+        md, _ = self.hover_at(self.idx, sig + 2)
+        self.assertNotIn("option default", md)
+
+    def test_hover_without_hir(self):
+        self.a.hprog = None
+        idx = index.build_index(self.a)
+        first = self.ops()[0]
+        md, _ = self.hover_at(idx, first)
+        self.assertIn("option default", md)
+        self.assertNotIn("result:", md)
+
+    def test_semantic_tokens_mark_operators(self):
+        data = self.F.semantic_tokens(self.idx, self.li)["data"]
+        types = self.F.TOKEN_TYPES
+        line = ch = 0
+        lines = COALESCE.split("\n")
+        found = []
+        prev = (-1, -1)
+        for i in range(0, len(data), 5):
+            dl, dc, n, t, m = data[i:i + 5]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            self.assertGreater((line, ch), prev)  # sorted, as the relative encoding needs
+            prev = (line, ch)
+            if types[t] == "operator":
+                found.append((line, lines[line][ch:ch + n]))
+        self.assertEqual(found, [(4, "??"), (4, "??"), (5, "??"), (8, "??")])
+        self.assertIn("operator", self.F.semantic_legend()["tokenTypes"])
+
+
 if __name__ == "__main__":
     unittest.main()

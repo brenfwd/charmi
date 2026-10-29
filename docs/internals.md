@@ -90,11 +90,13 @@ emitted. The **line** of the primary span is part of the test contract
 | L007, L011 | sema | the pattern / the moving expression |
 | L010 | sema | each outermost linear-typed expression in a `defer` body (a linear local's name, a call making a linear value, ...), once per span, with a secondary label at the `defer` keyword (D-081); not a place behind a reference (`r.id`); a constant-folded `ts.len` at the `ts.len` (D-082) |
 | T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081) |
+| T028 | sema | the `??` token whose left operand is not a `?T` (an `E!T`, an integer, a `&?T`, ...), with a secondary label at the left operand (D-111) |
+| T029 | sema | the `break` keyword / `continue` in a `while` condition, outside a loop of the condition's own (D-112) |
 | T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm |
 | L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
 | L009 (called twice) | linearity | the call of a linear closure that was already consumed (`Function.callable_once`), with a label at the consuming use (D-092) |
-| L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or` operator, or the loop keyword for disagreeing `break`s |
+| L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or`/`??` operator, or the loop keyword for disagreeing `break`s |
 | L004 | linearity | the `loop_span` of the loop header = the `while`/`loop`/`for` keyword |
 | L005 | linearity | the assignment statement |
 | L006 | linearity | the expression statement / the `_` pattern (for a linear part of a tuple or struct pattern: that part's `_`, from `Destructure.wild_spans`) |
@@ -122,21 +124,30 @@ Report each (code, local, span) at most once.
 * Extra fields: `suffix` (`"u8"`, `"f32"` on int/float literals, else None),
   `is_byte` (`b'a'`), `is_raw` (`\\` raw string), `escaped` (`\{` / `\}`
   punctuation; its `text` is the two source characters). `text` is always
-  the exact source slice. Lexer details: decisions D-037.
+  the exact source slice. Lexer details: decisions D-037; `??` is one
+  token (longest match, so `x??` is never two `?`; decisions D-111).
 
 ## Parser
 
 Recursive descent for items/statements, Pratt for expressions, precedence per
 spec §2 plus: `as` binds just below prefix operators (level 2.5), `..` is the
-lowest (below `or`), non-associative. `!` (error union) binds like a postfix
-type operator: after parsing a postfix expression, `E!T` is `ErrorUnionType`.
+lowest (below `or`), non-associative. `??` (level 12, phase 2.2, D-111) binds
+between `..` and `or` and is right-associative (`ast.Binary` op `"??"`); in
+prefix position the `??` token is two option types (`??T`, like `**p`), and a
+binary `??` followed by a token that cannot start an expression is S001 at
+the `??` with a help naming `(x?)?` (`Parser.check_coalesce_rhs`). In an
+`if`/`while`/`match`/`for` head (`no_struct`), `break` / `return` take no
+value starting with `{`: the `{` is the body (`while o ?? break {`, D-112).
+`!` (error union) binds like a postfix type operator: after parsing a postfix
+expression, `E!T` is `ErrorUnionType`.
 
 Newline rules (the grammar is newline-insensitive, but a few tokens are
 ambiguous at the start of a line, see decisions D-002): a `(` or `[` with
 `nl_before` does not continue the previous expression as a call/index, a
 `{` with `nl_before` does not start a struct literal, and a `-`, `*`, `&`
 with `nl_before` starts a new statement rather than continuing a binary
-expression.  A `.name` at the start of a line still continues the previous
+expression (`??` is not one of them: at the start of a line it continues,
+D-111).  A `.name` at the start of a line still continues the previous
 expression; `ast.Field.line_start` records it so sema's errors can explain
 that a `.Variant` shorthand cannot start a line there (D-075).
 
@@ -368,6 +379,33 @@ resolve can reject them with a helpful N009.
   with an expected type, besides `expr_to`) goes through `use_value_as`,
   which leaves a `&mut` place that `coerce` reborrows shared unmoved
   (D-096, D-099).
+* Phase 2.2 (D-111): `opt ?? alt` (`BodyChecker.check_coalesce`) is
+  desugared into `match opt { Some($some) => $some, None => alt }`, an
+  `HMatch` whose `match_span` is the `??` token (so lowering's join, and
+  L003, are there), like `?` (D-071).  Neither operand sees the `??`'s own
+  expected type, so an annotation never changes what it computes.  The left
+  operand must be a `?T` (also `?*T`; T028 otherwise,
+  `report_coalesce_operand`; an untyped `None` / `null` / `.V` there is T018,
+  `untyped_coalesce_lhs`).  The right-hand side goes through `check_alt`
+  with payload `T`: through parentheses, blocks, `if`/`else` branches and
+  `match` arms (the optional `alt_opt` parameter of `check_block`,
+  `check_if`, `check_else`, `check_match`, `check_arm_body`) each tail is
+  checked against `T`, and a tail of exactly type `?T` is kept, making that
+  block / `if` / `match` a `?T` whose other `T` tails `alt_some` wraps in
+  `Some`; an option constructor (`None`, `Some(..)`, `.None`, `.Some(..)`,
+  `null` for `?*T`; `is_option_ctor`) is checked as a `?T` when `T` is not
+  an option.  Then `never` makes the result `T`, exactly `?T` makes it `?T`
+  (the `Some` arm rebuilds `Some($some)`, `variant_value`), anything that
+  coerces to `T` is coerced; otherwise T001 (`report_coalesce_alt`, with a
+  precedence help for a comparison / `and` / `or` on the right) and the `??`
+  is an error expression, so its uses report nothing more.  A
+  non-copyable left place is moved out (`check_move_out`, L011 / L007).  A
+  failed or diverging left operand still checks the right-hand side
+  (`check_unreached_alt`: no T018 for an untyped `None` there).
+* A `while` condition is checked with `while_cond_base` = the number of
+  enclosing loops, so a `break` / `continue` in it that is not inside a
+  loop of its own is T029 (D-112); the `while`'s `LoopCtx` is pushed only
+  for the body.
 * Call arguments go through `arg_to` (D-006, D-096): a place holding a
   `&mut T` passed for a `&mut T` parameter is left as the place (lowering
   reborrows it), with T006 when it is reached through a shared reference
@@ -405,7 +443,10 @@ resolve can reject them with a helpful N009.
   D-007, D-048).
 * `if`/`match`/`and`/`or` join blocks get `merge_span`; loop headers get
   `loop_span`; the exit block of a `loop` with breaks gets `merge_span = loop
-  keyword`.
+  keyword`.  `??` needs nothing of its own: its `HMatch` (D-111) lowers to
+  the discriminant test, the `Some` binding (a move of a non-copyable
+  payload), the right-hand side on the `None` edge only, and the join with
+  `merge_span` = the `??` token.
 * Scope exit protocol: see `cir.py` module docstring (StorageLive/Dead,
   Discard, Destructure). Early exits emit StorageDead for all locals of all
   scopes being exited, innermost first, with the exiting expression's span,

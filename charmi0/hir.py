@@ -23,7 +23,9 @@ explicit; lowering never has to consult the AST or re-derive types:
   ``?T`` coercion); ``match`` is ``HMatch`` whose arms list or-free pattern
   alternatives (sema expands ``p | q``, proves exhaustiveness and
   reachability); ``e?`` / ``try e`` is desugared by sema into an ``HMatch``
-  whose failure arm is an ``HReturn`` at the ``?``; ``is_some()`` and
+  whose failure arm is an ``HReturn`` at the ``?`` (phase 2.2: ``opt ??
+  alt`` into an ``HMatch`` whose ``None`` arm is ``alt``, ``match_span``
+  the ``??``, decisions D-111); ``is_some()`` and
   friends are an ``HMatch`` on a reference; ``xs.get(i)``,
   ``U.try_from(x)``, ``x.truncate(U)`` and ``a.checked_add(b)`` are
   ``HIndexGet`` / ``HIntConvert`` / ``HCheckedArith``, ``xs.slice(a, b)``
@@ -334,7 +336,8 @@ class HMatch(HExpr):
     a reference (``match &x``, ``match r``, decisions D-069): ``scrutinee``
     is the referent place (an ``HDeref``), bindings are ``&T`` / ``&mut T``
     references to the parts and nothing is consumed.  ``match_span`` is the
-    ``match`` keyword (L003 at the join) or the ``?`` of a desugared try."""
+    ``match`` keyword (L003 at the join), the ``?`` of a desugared try, or
+    the ``??`` of a desugared option default (decisions D-111)."""
 
     scrutinee: HExpr
     arms: list[HMatchArm]

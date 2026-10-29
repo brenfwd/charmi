@@ -29,8 +29,10 @@ Protocol (``cir.py`` module docstring, which the checkers rely on):
   -> ``Discard`` at the pattern span; struct patterns move/copy each bound
   field into its binding, then ``Destructure`` the (sub)place.
 * Join blocks: ``if`` -> ``merge_span = if_span``; ``and``/``or`` ->
-  ``merge_span`` = the operator; loop exits -> ``merge_span`` = the loop
-  keyword; loop headers -> ``loop_span`` = the loop keyword.
+  ``merge_span`` = the operator; ``match`` -> its ``match_span`` (the
+  ``match`` keyword, the ``?`` of a try, the ``??`` of an option default,
+  decisions D-111); loop exits -> ``merge_span`` = the loop keyword; loop
+  headers -> ``loop_span`` = the loop keyword.
 * After a diverging expression (``return``/``break``/``continue``, a call
   returning ``never``) lowering continues in a fresh block without
   predecessors, which ``Function.reachable_blocks`` drops.

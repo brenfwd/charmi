@@ -180,6 +180,8 @@ ERROR_CODES: dict[str, str] = {
     "T025": "a jump inside a `defer` block cannot run a nested `defer`",
     "T026": "conflicting declarations of an extern function",
     "T027": "invalid closure capture",
+    "T028": "`??` needs an option `?T` on its left",
+    "T029": "`break`/`continue` in the condition of a `while` loop",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

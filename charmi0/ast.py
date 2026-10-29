@@ -288,8 +288,9 @@ class Try(Expr):
 @dataclass(eq=False)
 class Binary(Expr):
     """op in {"*","/","%","*%","+","-","+%","-%","<<",">>","&","^","|",
-    "==","!=","<","<=",">",">=","and","or","..","**"}.
-    (``**`` is array repetition: ``[0] ** 4096``.)"""
+    "==","!=","<","<=",">",">=","and","or","..","**","??"}.
+    (``**`` is array repetition: ``[0] ** 4096``; ``??`` the option
+    default ``opt ?? alt``, spec 5.1, decisions D-111.)"""
 
     op: str
     lhs: Expr

@@ -892,10 +892,10 @@ Runs after Phase 2 and replaces its file-relative imports with the package syste
 
 Runs after Phase 2.1 and adds the option-default operator of 5.1.
 
-- [ ] Lexer: `??` as one token; parser: precedence level 12 (below `or`), right-associative; double propagation written `(x?)?`.
-- [ ] Sema: `?T ?? T`, `?T ?? ?T` and `?T ?? never`, with the usual coercions on the right-hand side; a type error for `E!T` and non-option left operands (code recorded in `docs/decisions.md`).
-- [ ] Lowering: lazy right-hand side as a branch plus join, `merge_span` at the `??` token; linearity: the left operand is moved when `T` is linear, and disagreeing consumption in the right-hand side is `L003` at `??`.
-- [ ] Run and reject tests; `examples/` updated where `??` simplifies code; language-server and VS Code grammar support for the token.
+- [x] Lexer: `??` as one token; parser: precedence level 12 (below `or`), right-associative; double propagation written `(x?)?`.
+- [x] Sema: `?T ?? T`, `?T ?? ?T` and `?T ?? never`, with the usual coercions on the right-hand side; a type error for `E!T` and non-option left operands (code recorded in `docs/decisions.md`).
+- [x] Lowering: lazy right-hand side as a branch plus join, `merge_span` at the `??` token; linearity: the left operand is moved when `T` is linear, and disagreeing consumption in the right-hand side is `L003` at `??`.
+- [x] Run and reject tests; `examples/` updated where `??` simplifies code; language-server and VS Code grammar support for the token.
 
 ### Phase 3: No-panic guarantees
 

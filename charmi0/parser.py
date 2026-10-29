@@ -4,9 +4,10 @@ Recursive descent for items, statements and patterns; Pratt (binding-power)
 parsing for binary operators.  The parser covers the whole surface grammar of
 the spec, including syntax whose semantics land in later phases.
 
-Precedence, loosest first (spec 2 table, decisions D-021):
+Precedence, loosest first (spec 2 table, decisions D-021, D-111):
 
     ..                                   non-associative
+    ??                                   right-associative (option default)
     or
     and
     == != < <= > >=                      non-associative (chaining is S007)
@@ -17,10 +18,11 @@ Precedence, loosest first (spec 2 table, decisions D-021):
     + - +% -%
     * / % *% **
     as                                   `x as T`, left-associative
-    prefix - not ~ & &mut * try          (and type prefixes ? ! *mut [N] [])
+    prefix - not ~ & &mut * try          (and type prefixes ? ?? ! *mut [N] [])
     postfix call .f [i] ? ; then `E!T`
 
-Newline rules: decisions D-002 and D-038.  Struct-literal rules: D-039.
+Newline rules: decisions D-002 and D-038.  Struct-literal rules: D-039
+(`break` / `return` in heads take no `{` value: D-112).
 
 Error handling: a syntax error is reported to ``diags`` and then
 ``ParseError`` is raised; it is caught at the nearest recovery point (module
@@ -53,32 +55,33 @@ class ParseError(Exception):
 # Binary operators and their binding power (higher binds tighter).
 BINARY_BP: dict[str, int] = {
     "..": 1,
-    "or": 2,
-    "and": 3,
-    "==": 4,
-    "!=": 4,
-    "<": 4,
-    "<=": 4,
-    ">": 4,
-    ">=": 4,
-    "|": 5,
-    "^": 6,
-    "&": 7,
-    "<<": 8,
-    ">>": 8,
-    "+": 9,
-    "-": 9,
-    "+%": 9,
-    "-%": 9,
-    "*": 10,
-    "/": 10,
-    "%": 10,
-    "*%": 10,
-    "**": 10,
+    "??": 2,  # option default (spec 5.1): right-associative, below `or` (D-111)
+    "or": 3,
+    "and": 4,
+    "==": 5,
+    "!=": 5,
+    "<": 5,
+    "<=": 5,
+    ">": 5,
+    ">=": 5,
+    "|": 6,
+    "^": 7,
+    "&": 8,
+    "<<": 9,
+    ">>": 9,
+    "+": 10,
+    "-": 10,
+    "+%": 10,
+    "-%": 10,
+    "*": 11,
+    "/": 11,
+    "%": 11,
+    "*%": 11,
+    "**": 11,
 }
 RANGE_BP = 1
-COMPARE_BP = 4
-CAST_BP = 11
+COMPARE_BP = 5
+CAST_BP = 12
 
 ASSIGN_OPS: list[str] = ["=", "+=", "-=", "*=", "&=", "|=", "^="]
 
@@ -126,7 +129,7 @@ def can_start_expr(tok: Token) -> bool:
             "struct", "enum", "union", "linear", "quote", "type", "extern",
         )
     if k == "punct":
-        return tok.text in ("-", "*", "**", "&", "~", "?", "!", "(", "[", "{", ".")
+        return tok.text in ("-", "*", "**", "&", "~", "?", "??", "!", "(", "[", "{", ".")
     return False
 
 
@@ -139,7 +142,9 @@ def starts_type(tok: Token) -> bool:
         return tok.text in ("fn", "struct", "enum", "union", "linear", "type", "extern")
     if k == "punct":
         # `**` is deliberately absent: `[0] ** 4096` is array repetition.
-        return tok.text in ("*", "&", "?", "[", "(")
+        # `??` is a type start (`[2]??u8`): an array literal is never an
+        # option, so `[x] ?? y` could only be a type error (D-111).
+        return tok.text in ("*", "&", "?", "??", "[", "(")
     return False
 
 
@@ -925,7 +930,12 @@ class Parser:
                     )
                 else:
                     self.report("S001", "range operator `..` cannot be chained", t.span)
-            rhs = self.parse_expr(bp + 1, no_struct)
+            rhs_bp = bp + 1
+            if op == "??":
+                # Right-associative: `a ?? b ?? c` is `a ?? (b ?? c)` (spec 2).
+                rhs_bp = bp
+                self.check_coalesce_rhs(t)
+            rhs = self.parse_expr(rhs_bp, no_struct)
             lhs = ast.Binary(span=self.span_from(lhs.span.start), op=op, lhs=lhs, rhs=rhs, op_span=t.span)
             if bp == COMPARE_BP or bp == RANGE_BP:
                 nonassoc_level = bp
@@ -933,6 +943,24 @@ class Parser:
                 nonassoc_level = -1
                 chain_reported = False
         return lhs
+
+    def check_coalesce_rhs(self, op_tok: Token) -> None:
+        """After a binary ``??``: its right-hand side must follow.  ``x??``
+        lexes as the operator, never as two postfix ``?`` (spec 5.1), so a
+        missing operand most likely meant double propagation: S001 at the
+        ``??`` with the fix (decisions D-111)."""
+        t = self.cur()
+        if can_start_expr(t) or t.kind == "eof":
+            return
+        self.diags.error(
+            "S001",
+            f"expected the right-hand side of `??`, found {describe(t)}",
+            op_tok.span,
+            label="`opt ?? alt` needs an alternative",
+            help="`??` is one token, the option-default operator (spec 5.1); to apply `?` twice, "
+                 "write `(x?)?` (decisions D-111)",
+        )
+        raise ParseError()
 
     def parse_unary(self, no_struct: bool) -> ast.Expr:
         t = self.cur()
@@ -970,6 +998,12 @@ class Parser:
             self.advance()
             inner_ty = self.parse_unary(no_struct)
             return ast.OptionalType(span=self.span_from(start), inner=inner_ty)
+        if tok_is(t, "??"):
+            # `??T`: two option prefixes lexed as one token (like `**`, D-111).
+            self.advance()
+            inner_ty = self.parse_unary(no_struct)
+            inner_opt = ast.OptionalType(span=self.span_from(start + 1), inner=inner_ty)
+            return ast.OptionalType(span=self.span_from(start), inner=inner_opt)
         if tok_is(t, "!"):
             self.advance()
             ok = self.parse_unary(no_struct)
@@ -1168,11 +1202,16 @@ class Parser:
         return ast.StructLit(span=self.span_from(ty.span.start), ty=ty, fields=fields)
 
     def parse_value_opt(self, no_struct: bool) -> ast.Expr | None:
-        """Operand of `return`/`break`: only if it starts on the same line (D-038)."""
+        """Operand of `return`/`break`: only if it starts on the same line
+        (D-038).  In an `if`/`while`/`match`/`for` head (``no_struct``) a
+        `{` after them is the body, never their value (D-112): `while o ??
+        break {` is `while (o ?? break) {`."""
         t = self.cur()
         if not can_start_expr(t):
             return None
         if t.nl_before and self.nl_sensitive:
+            return None
+        if no_struct and tok_is(t, "{"):
             return None
         return self.parse_expr(0, no_struct)
 

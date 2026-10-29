@@ -369,7 +369,38 @@ def module_hover(d: Def) -> str:
     return hover_markdown(f"module {d.module_path or d.name}", notes, None)
 
 
+COALESCE_DOC = ("option default `opt ?? alt` (spec 5.1): the payload of `opt` when it is `Some`, "
+                "otherwise `alt`, which is evaluated only then")
+
+
+def coalesce_hover(idx: Index, op: tuple[int, int]) -> str:
+    """Hover text of a ``??`` operator (phase 2.2, decisions D-111): the
+    operand and result types when sema typed it."""
+    notes = [COALESCE_DOC]
+    types = idx.coalesce_types.get(op)
+    if types is None:
+        return hover_markdown("??", notes, None)
+    lt, rt, res = types
+    ls = type_str(lt)
+    rs = type_str(rt)
+    out = type_str(res)
+    if ls is None or rs is None or out is None:
+        return hover_markdown("??", notes, None)
+    notes.append(f"result: `{out}`")
+    if isinstance(rt, T.NeverType):
+        notes.append("the right-hand side leaves (`return`, `break`, `continue`) when `opt` is `None`")
+    elif T.is_option(res):
+        notes.append("the right-hand side is an option too, so the result is one (`a ?? b ?? c` chains)")
+    if is_linear_type(lt):
+        notes.append("`opt` is consumed: its linear payload is moved out")
+    return hover_markdown(f"{ls} ?? {rs}", notes, None)
+
+
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
+    op = idx.coalesce_at(offset)
+    if op is not None:
+        md = coalesce_hover(idx, op)
+        return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(op[0], op[1])}
     o = idx.occurrence_at(offset)
     if o is not None:
         hidx, d = follow(idx, o.defn)
@@ -1201,7 +1232,7 @@ def other_line_index(f: object, cache: dict) -> LineIndex:
 
 
 TOKEN_TYPES = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
-               "enumMember", "function", "method"]
+               "enumMember", "function", "method", "operator"]
 TOKEN_MODIFIERS = ["declaration", "readonly", "linear", "mutable"]
 
 _TT = {name: i for i, name in enumerate(TOKEN_TYPES)}
@@ -1221,11 +1252,11 @@ def semantic_legend() -> dict:
 
 
 def semantic_tokens(idx: Index, li: LineIndex) -> dict:
-    """``SemanticTokens`` for every resolved identifier (relative encoding,
-    UTF-16 columns)."""
-    data: list[int] = []
-    prev_line = 0
-    prev_char = 0
+    """``SemanticTokens`` for every resolved identifier and every binary
+    ``??`` operator (an ``operator``: the TextMate grammar can only guess
+    which ``??`` is the operator and which two option prefixes ``??T``,
+    D-111), in relative encoding with UTF-16 columns."""
+    toks: list[tuple[int, int, int, int]] = []  # (start, end, type index, modifiers)
     last_key = None
     for o in idx.occ_list:  # sorted by (start, end)
         if (o.start, o.end) == last_key:
@@ -1252,8 +1283,16 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
                 mods |= _TM["linear"]
         elif is_linear_type(d.hir_type):
             mods |= _TM["linear"]
-        p = li.position_at(o.start)
-        q = li.position_at(o.end)
+        toks.append((o.start, o.end, _TT[tname], mods))
+    for (s, e) in idx.coalesce_ops:
+        toks.append((s, e, _TT["operator"], 0))
+    toks.sort()
+    data: list[int] = []
+    prev_line = 0
+    prev_char = 0
+    for (start, end, tt, mods) in toks:
+        p = li.position_at(start)
+        q = li.position_at(end)
         if q["line"] != p["line"]:
             continue
         line = p["line"]
@@ -1263,7 +1302,7 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
             continue
         dl = line - prev_line
         dc = char - prev_char if dl == 0 else char
-        data.extend([dl, dc, length, _TT[tname], mods])
+        data.extend([dl, dc, length, tt, mods])
         prev_line = line
         prev_char = char
     return {"data": data}

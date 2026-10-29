@@ -2146,6 +2146,14 @@ class BodyChecker:
         # (a `break`/`continue` must target a loop inside the defer, T024).
         self.defer_depth = 0
         self.defer_loop_base = 0
+        # Checking a `while` condition (decisions D-112): the number of
+        # enclosing loops when it started (-1: not in one).  A `break` /
+        # `continue` with exactly that many loops around it is T029.
+        self.while_cond_base = -1
+        # The right-hand side of the `??` being checked (decisions D-111):
+        # a `??` that is it has an untyped left operand only by
+        # right-associativity (`a ?? None ?? d`), which the T018 help names.
+        self.coalesce_rhs: ast.Expr | None = None
         # The `defer` keywords of the bodies being checked (L010 labels).
         self.defer_kws: list[Span] = []
         # Per open block, innermost last: the `defer` keyword of the latest
@@ -4490,6 +4498,8 @@ class BodyChecker:
             return self.err_expr(e.span)
         if op == "**":
             return self.check_repeat(e, expected)
+        if op == "??":
+            return self.check_coalesce(e, op_span, expected)
         if op in CMP_OPS:
             lhs, rhs = self.cmp_operands(e.lhs, e.rhs, op, op_span)
             return self.binary_op(op, lhs, rhs, e.span, op_span, None)
@@ -5493,7 +5503,11 @@ class BodyChecker:
         e = unparen(e)
         return isinstance(e, (ast.Block, ast.If, ast.Loop, ast.While, ast.For, ast.Match))
 
-    def check_block(self, b: ast.Block, expected: T.Type | None) -> hir.HBlock:
+    def check_block(self, b: ast.Block, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HBlock:
+        """``alt_opt``: the block is (a tail of) the right-hand side of a
+        ``??`` on that ``?T`` and ``expected`` is its payload ``T``: a tail
+        value of exactly type ``?T`` is kept, making the block a ``?T``
+        (``check_alt``, decisions D-111)."""
         if b.is_comptime:
             self.error("T015", "feature not supported yet: `comptime` blocks arrive in phase 4", b.span)
         saved_scope = self.scope
@@ -5529,10 +5543,15 @@ class BodyChecker:
                     stmts.append(hir.HExprStmt(b.tail.span, h))
                     ty = T.VOID
             else:
-                h = self.check_expr(b.tail, expected)
+                if alt_opt is not None and expected is not None:
+                    h = self.check_alt(b.tail, expected, alt_opt)
+                else:
+                    h = self.check_expr(b.tail, expected)
                 h = self.use_value_as(h, expected)
                 if is_never(h.ty):
                     ty = T.NEVER
+                elif alt_opt is not None and h.ty == alt_opt:
+                    ty = alt_opt
                 elif expected is not None:
                     h = self.coerce(h, expected)
                     ty = expected
@@ -5556,7 +5575,9 @@ class BodyChecker:
     def stmt_diverges(self, s: hir.HStmt) -> bool:
         return stmt_always_diverges(s)
 
-    def check_if(self, e: ast.If, expected: T.Type | None) -> hir.HExpr:
+    def check_if(self, e: ast.If, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
+        """``alt_opt``: as for ``check_block`` -- if a branch is a ``?T``, the
+        `if` is one and its ``T`` branches are wrapped in ``Some``."""
         if e.is_comptime:
             self.error("T015", "feature not supported yet: `comptime if` arrives in phase 4", e.span)
             return self.err_expr(e.span)
@@ -5573,11 +5594,17 @@ class BodyChecker:
                                help="add an `else` branch, or use the `if` as a statement")
             return hir.HIf(T.VOID, e.span, cond, then, None, if_span)
         if expected is not None:
-            then = self.check_block(e.then, expected)
-            els = self.check_else(e.else_, expected)
+            then = self.check_block(e.then, expected, alt_opt)
+            els = self.check_else(e.else_, expected, alt_opt)
             ty = expected
             if is_never(then.ty) and is_never(els.ty):
                 ty = T.NEVER
+            elif alt_opt is not None and (then.ty == alt_opt or els.ty == alt_opt):
+                then = self.alt_some_block(then, alt_opt)
+                els = self.alt_some(els, alt_opt)
+                if not isinstance(els, hir.HBlock) and not isinstance(els, hir.HIf):
+                    els = hir.HBlock(els.ty, els.span, [], els, els.span, False)  # `else if` wrapped
+                ty = alt_opt
             return hir.HIf(ty, e.span, cond, then, els, if_span)
         then = self.check_block(e.then, None)
         if is_never(then.ty):
@@ -5597,11 +5624,11 @@ class BodyChecker:
             return node.tail.span
         return node.span
 
-    def check_else(self, node: ast.Expr, expected: T.Type | None) -> hir.HExpr:
+    def check_else(self, node: ast.Expr, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
         if isinstance(node, ast.Block):
-            return self.check_block(node, expected)
+            return self.check_block(node, expected, alt_opt)
         if isinstance(node, ast.If):
-            h = self.check_if(node, expected)
+            h = self.check_if(node, expected, alt_opt)
             if isinstance(h, hir.HIf):
                 return h
             return hir.HBlock(h.ty, node.span, [], h, node.span, False)
@@ -5609,7 +5636,12 @@ class BodyChecker:
         return hir.HBlock(h.ty, node.span, [], h, node.span, False)
 
     def check_while(self, e: ast.While) -> hir.HExpr:
+        # The condition is checked outside the loop it controls: a `break` /
+        # `continue` in it (not inside a loop of its own) is T029 (D-112).
+        saved_base = self.while_cond_base
+        self.while_cond_base = len(self.loops)
         cond = self.expr_to(e.cond, T.BOOL)
+        self.while_cond_base = saved_base
         node = hir.HWhile(T.VOID, e.span, cond, None, kw_span(e.span, 5))  # type: ignore[arg-type]
         ctx = LoopCtx(node, False, None, len(self.block_defers))
         self.loops.append(ctx)
@@ -5988,7 +6020,25 @@ class BodyChecker:
                         "explicitly before the jump, or move the loop into a function and call it from "
                         "the `defer`")
 
+    def in_while_cond(self, what: str, span: Span) -> bool:
+        """T029 (decisions D-112): a `break` / `continue` in a `while`
+        condition, outside any loop of its own."""
+        if self.while_cond_base < 0 or len(self.loops) != self.while_cond_base:
+            return False
+        effect = "it cannot leave this `while`"
+        if len(self.loops) > 0:
+            effect = "it would leave the enclosing loop, not this `while`"
+        self.error("T029", f"{what} in the condition of a `while` loop", span,
+                   label="in the `while` condition",
+                   help=f"the condition is evaluated outside the loop body, so {effect}; test inside a "
+                        "`loop` instead: `let c = cond ?? break`, then `if not c { break }` (decisions D-112)")
+        return True
+
     def check_break(self, e: ast.Break) -> hir.HExpr:
+        if self.in_while_cond("`break`", kw_span(e.span, 5)):
+            if e.value is not None:
+                self.expr_infer(e.value)
+            return self.err_expr(e.span)
         if self.leaves_defer():
             self.defer_exit_error("`break`", e.span)
             if e.value is not None:
@@ -6032,6 +6082,8 @@ class BodyChecker:
         return hir.HBreak(T.NEVER, e.span, value, ctx.node)  # type: ignore[arg-type]
 
     def check_continue(self, e: ast.Continue) -> hir.HExpr:
+        if self.in_while_cond("`continue`", e.span):
+            return self.err_expr(e.span)
         if self.leaves_defer():
             self.defer_exit_error("`continue`", e.span)
             return self.err_expr(e.span)
@@ -6666,7 +6718,9 @@ class BodyChecker:
 
     # -- match and `?` (decisions D-068..D-071) -------------------------------
 
-    def check_match(self, e: ast.Match, expected: T.Type | None) -> hir.HExpr:
+    def check_match(self, e: ast.Match, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
+        """``alt_opt``: as for ``check_block`` -- if an arm is a ``?T``, the
+        `match` is one and its ``T`` arms are wrapped in ``Some``."""
         match_span = kw_span(e.span, 5)
         scrut = self.check_expr(e.scrutinee, None)
         if not is_err(scrut.ty) and not is_never(scrut.ty):
@@ -6747,7 +6801,7 @@ class BodyChecker:
                 target = expected
                 if target is None and found is not None and not is_void(found):
                     target = found  # (a `void` first arm: the others must be `void` too)
-                body = self.check_arm_body(arm.body, target)
+                body = self.check_arm_body(arm.body, target, alt_opt)
                 if (expected is None and found is not None and is_void(found)
                         and not (is_void(body.ty) or is_never(body.ty) or is_err(body.ty))):
                     self.error("T001", f"`match` arms have incompatible types: `void` and `{body.ty}`", body.span,
@@ -6771,6 +6825,10 @@ class BodyChecker:
                 all_never = False
         if expected is not None and not all_never:
             ty = expected
+            if alt_opt is not None and self.any_arm_is(arms, alt_opt):
+                for a in arms:
+                    a.body = self.alt_some(a.body, alt_opt)
+                ty = alt_opt
         elif found is not None:
             ty = found
         self.check_exhaustive(arm_pats, pat_spans, mty, match_span)
@@ -6839,9 +6897,10 @@ class BodyChecker:
                        label=f"pattern `{missing}` not covered",
                        help=f"add an arm for `{missing}`, or a `_` arm (decisions D-068)")
 
-    def check_arm_body(self, body: ast.Expr, target: T.Type | None) -> hir.HExpr:
+    def check_arm_body(self, body: ast.Expr, target: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
         """A match arm's value: like an `if` branch (D-024: an arm of a
-        `void` match discards its value)."""
+        `void` match discards its value).  ``alt_opt``: as for
+        ``check_block``, an arm of exactly that ``?T`` is kept."""
         if target is not None and is_void(target):
             if self.is_blocklike(body):
                 h = self.check_expr(body, T.VOID)
@@ -6852,9 +6911,14 @@ class BodyChecker:
             if is_void(h.ty) or is_never(h.ty) or is_err(h.ty):
                 return h
             return hir.HBlock(T.VOID, h.span, [hir.HExprStmt(h.span, h)], None, h.span, False)
-        h = self.check_expr(body, target)
+        if alt_opt is not None and target is not None:
+            h = self.check_alt(body, target, alt_opt)
+        else:
+            h = self.check_expr(body, target)
         h = self.use_value_as(h, target)
         if is_never(h.ty):
+            return h
+        if alt_opt is not None and h.ty == alt_opt:
             return h
         if target is not None:
             return self.coerce(h, target)
@@ -6930,6 +6994,277 @@ class BodyChecker:
                 ret_val = hir.HMakeEnum(ret, q_span, T.NONE_VARIANT, None)
         arms.append(hir.HMatchArm([fail_pat], hir.HReturn(T.NEVER, q_span, ret_val), q_span))
         return hir.HMatch(ok_t, span, v, arms, q_span, "")
+
+    def check_coalesce(self, e: ast.Binary, op_span: Span, expected: T.Type | None) -> hir.HExpr:
+        """``opt ?? alt`` (spec 5.1; decisions D-111): ``match opt { Some(v)
+        => v, None => alt }`` with ``match_span`` = the ``??`` token, so the
+        right-hand side runs only when ``opt`` is ``None`` and a value it
+        consumes on that path only is L003 at the ``??``.  Both operands are
+        typed without the ``??``'s own expected type, so annotating a
+        binding never changes what ``??`` computes.  With ``opt: ?T`` the
+        right-hand side is checked like a ``T`` (``check_alt``), except that
+        a tail of exactly type ``?T`` -- a value, or a block / `if` / `match`
+        tail -- makes it a ``?T``, and so do the option constructors when
+        ``T`` is not an option: a ``?T`` alternative makes the result ``?T``
+        (``a ?? b ?? c`` chains; the ``Some`` arm rebuilds ``Some(v)``), a
+        diverging one (``?? return e``, ``?? break``) makes it ``T``,
+        anything else is coerced to ``T``.  ``opt`` is matched by value: a
+        non-copyable payload is moved out, consuming it.  T028 for an
+        ``E!T`` or any other non-option left operand."""
+        if self.const_mode or self.hfn is None:
+            self.error("T015", "this expression is not a compile-time constant", e.span, label="not a constant")
+            return self.err_expr(e.span)
+        if self.untyped_coalesce_lhs(e):
+            self.check_unreached_alt(e.rhs)
+            return self.err_expr(e.span)
+        v = self.check_expr(e.lhs, None)
+        if is_never(v.ty):
+            # The left operand diverges, so does the `??` (D-063); the
+            # right-hand side is never evaluated, only checked.
+            self.check_unreached_alt(e.rhs)
+            return v
+        if not is_err(v.ty):
+            v = self.materialize(v, None)
+        if is_err(v.ty):
+            self.check_unreached_alt(e.rhs)
+            return self.err_expr(e.span)
+        vt = v.ty
+        if not T.is_option(vt):
+            self.report_coalesce_operand(v, op_span)
+            self.check_unreached_alt(e.rhs)
+            return self.err_expr(e.span)
+        payload = T.variant_payload(vt, T.SOME_VARIANT)
+        assert payload is not None
+        saved_rhs = self.coalesce_rhs
+        self.coalesce_rhs = e.rhs
+        if is_void(payload) or is_never(payload):
+            alt = self.check_expr(e.rhs, payload)
+        else:
+            alt = self.check_alt(e.rhs, payload, vt)
+        self.coalesce_rhs = saved_rhs
+        if is_err(alt.ty):
+            return self.err_expr(e.span)
+        alt = self.use_value_as(alt, payload)
+        ty = payload
+        if is_never(alt.ty):
+            pass
+        elif alt.ty == vt:
+            ty = vt  # a `?T` alternative: the result is `?T` (chains)
+        elif self.coerces_to(alt, payload):
+            alt = self.coerce(alt, payload)
+        else:
+            self.report_coalesce_alt(e, alt, vt, payload)
+            return self.err_expr(e.span)
+        if hir.is_place(v) and not T.is_copyable(vt):
+            self.check_move_out(v, True)
+        some_local = self.new_local("$some", payload, False, op_span)
+        some_pat = hir.HPatVariant(op_span, vt, T.SOME_VARIANT, hir.HPatBind(op_span, payload, some_local))
+        some_val: hir.HExpr = hir.HLocalRef(payload, op_span, some_local)
+        if ty == vt:
+            some_val = self.variant_value(vt, T.SOME_VARIANT, some_val, op_span)
+        none_pat = hir.HPatVariant(op_span, vt, T.NONE_VARIANT, None)
+        arms = [hir.HMatchArm([some_pat], some_val, op_span), hir.HMatchArm([none_pat], alt, e.rhs.span)]
+        result = hir.HMatch(ty, e.span, v, arms, op_span, "")
+        if self.defaulted_literal_mismatch(e, result, expected):
+            return self.err_expr(e.span)
+        return result
+
+    def check_alt(self, e: ast.Expr, payload: T.Type, opt: T.Type) -> hir.HExpr:
+        """The right-hand side of a ``??`` on ``opt`` = ``?payload``, or a
+        tail of it (decisions D-111): through parentheses, blocks (``unsafe``
+        too), `if`/`else` branches and `match` arms, each tail is checked
+        against ``payload``, and a tail of exactly type ``opt`` is kept as
+        it is (the block / `if` / `match` is then an ``opt``, its other
+        tails wrapped in ``Some``).  When ``payload`` is not an option, an
+        option constructor (``is_option_ctor``) is checked as an
+        ``opt``.  The result is not coerced: it is an ``opt``, ``never``,
+        an error, or a value the caller coerces to ``payload``."""
+        inner = unparen(e)
+        if isinstance(inner, ast.Block) and not inner.is_comptime and (
+                len(inner.stmts) > 0 or inner.tail is not None or inner.is_unsafe):
+            return self.check_block(inner, payload, opt)
+        if isinstance(inner, ast.If) and inner.else_ is not None and not inner.is_comptime:
+            return self.check_if(inner, payload, opt)
+        if isinstance(inner, ast.Match):
+            return self.check_match(inner, payload, opt)
+        if not T.is_option(payload) and self.is_option_ctor(inner, payload, opt):
+            h = self.check_expr(inner, opt)
+            if is_null(h.ty):
+                return self.coerce(h, opt)  # `null` is the `None` of a `?*T` (D-067)
+            return h
+        return self.check_expr(e, payload)
+
+    def is_option_ctor(self, e: ast.Expr, payload: T.Type, opt: T.Type) -> bool:
+        """An option constructor in a ``??`` alternative on ``opt`` (whose
+        ``payload`` is not an option): ``None`` / ``Some(..)`` naming the
+        built-in variant, ``.None`` / ``.Some(..)`` unless ``payload`` is an
+        enum with a variant of that name, and ``null`` for a ``?*T``
+        (D-067)."""
+        if isinstance(e, ast.NullLit):
+            return isinstance(opt, T.RawPtrType)
+        if isinstance(e, ast.Call):
+            e = unparen(e.callee)
+        if isinstance(e, ast.DotName):
+            if e.elems is not None or (e.ident != "Some" and e.ident != "None"):
+                return False
+            return not (T.is_enum_like(payload) and T.variant_index_of(payload, e.ident) is not None)
+        if not isinstance(e, ast.Name) or (e.ident != "Some" and e.ident != "None"):
+            return False
+        return self.is_builtin_variant(e.ident)
+
+    def alt_some(self, h: hir.HExpr, opt: T.Type) -> hir.HExpr:
+        """A ``T`` tail of a ``??`` alternative that is a ``?T`` (``opt``):
+        ``Some(h)`` (spec 3.4); ``?T``, ``never`` and failed tails stay."""
+        if h.ty == opt or is_never(h.ty) or is_err(h.ty):
+            return h
+        if isinstance(h, hir.HBlock):
+            return self.alt_some_block(h, opt)
+        if not self.coerces_to(h, opt):
+            return h  # a tail whose mismatch with `T` was reported
+        return self.coerce(h, opt)
+
+    def alt_some_block(self, b: hir.HBlock, opt: T.Type) -> hir.HBlock:
+        """``alt_some`` of a block: its tail is wrapped (``{ s; Some(t) }``)."""
+        if b.ty == opt or is_never(b.ty) or is_err(b.ty):
+            return b
+        if b.tail is not None:
+            if self.coerces_to(b.tail, opt):  # (else its mismatch was reported)
+                b.tail = self.coerce(b.tail, opt)
+            b.ty = opt
+            return b
+        return hir.HBlock(opt, b.span, [], self.coerce(b, opt), b.end_span, False)
+
+    def any_arm_is(self, arms: list[hir.HMatchArm], ty: T.Type) -> bool:
+        for a in arms:
+            if a.body.ty == ty:
+                return True
+        return False
+
+    def untyped_coalesce_lhs(self, e: ast.Binary) -> bool:
+        """T018 for a left operand of ``??`` that takes its type from an
+        expected type it never has (``None``, ``null``, ``.V``, ``.V(x)``;
+        decisions D-111).  As the unparenthesized right-hand side of
+        another ``??`` it is there only by right-associativity, so the
+        help shows the grouping: ``a ?? None ?? d`` is ``a ?? (None ??
+        d)``."""
+        lhs = unparen(e.lhs)
+        args: list[ast.Expr] | None = None
+        head = lhs
+        if isinstance(lhs, ast.Call):
+            head = unparen(lhs.callee)
+            args = lhs.args
+        shown = ""
+        msg = ""
+        example = ""
+        if isinstance(head, ast.DotName) and head.ident is not None and head.elems is None:
+            shown = "." + head.ident
+            if args is not None:
+                shown = shown + "(...)"
+            msg = f"cannot infer the enum type of `{shown}`"
+            example = f"write `Type.{head.ident}`"
+        elif isinstance(lhs, ast.NullLit):
+            shown = "null"
+            msg = "cannot infer the type of `null`"
+            example = "give it a type first, e.g. `let p: ?*u8 = null`"
+        elif isinstance(lhs, ast.Name) and lhs.ident == "None" and self.is_builtin_variant("None"):
+            shown = "None"
+            msg = "cannot infer the type of `None`"
+            example = "give it a type first, e.g. `let o: ?i32 = None`"
+        else:
+            return False
+        self.infer_args(args)
+        if self.coalesce_rhs is e:
+            help = (f"`??` is right-associative (spec 2), so `a ?? {shown} ?? d` is `a ?? ({shown} ?? d)`; "
+                    f"to default the result of `a ?? {shown}`, write `(a ?? {shown}) ?? d` (decisions D-111)")
+        else:
+            help = (f"the left operand of `??` is typed on its own, without an expected type; {example} "
+                    "(decisions D-067, D-111)")
+        self.error("T018", msg, lhs.span, label="type unknown", help=help)
+        return True
+
+    def report_coalesce_alt(self, e: ast.Binary, alt: hir.HExpr, vt: T.Type, payload: T.Type) -> None:
+        """T001: the right-hand side of a ``??`` on ``vt`` is neither a
+        ``payload``, a ``vt`` nor ``never`` (decisions D-111).  The ``??``
+        then has no type, so its uses report nothing more."""
+        rhs = e.rhs
+        if isinstance(rhs, ast.Binary) and (rhs.op in CMP_OPS or rhs.op == "and" or rhs.op == "or"):
+            op = rhs.op
+            self.error("T001", f"mismatched types: expected `{payload}`, found `{alt.ty}`", alt.span,
+                       label=f"expected `{payload}`",
+                       help=f"`??` binds looser than `{op}` (spec 2, level 12), so `a ?? b {op} c` is "
+                            f"`a ?? (b {op} c)`; to use the result of `??`, write `(a ?? b) {op} c` "
+                            "(decisions D-111)")
+            return
+        if T.is_option(alt.ty):
+            self.error("T001", f"mismatched types: expected `{payload}`, found `{alt.ty}`", alt.span,
+                       label=f"expected `{payload}`",
+                       help=f"the right-hand side of `??` on a `{vt}` is a `{payload}`, a `{vt}` (the result "
+                            "is then an option too), or leaves with `return`, `break` or `continue` (spec 5.1; "
+                            "decisions D-111)")
+            return
+        self.coerce(alt, payload)  # the usual T001, with its help
+
+    def defaulted_literal_mismatch(self, e: ast.Binary, result: hir.HExpr, expected: T.Type | None) -> bool:
+        """T001 with a help when ``Some(1) ?? d`` does not fit the expected
+        type only because the left operand is typed on its own, so its
+        literal defaulted to ``i32`` / ``f64`` (decisions D-003, D-111)."""
+        if expected is None or is_err(expected) or is_void(expected) or is_never(expected):
+            return False
+        lhs = unparen(e.lhs)
+        if not isinstance(lhs, ast.Call) or len(lhs.args) != 1:
+            return False
+        callee = unparen(lhs.callee)
+        if not isinstance(callee, ast.Name) or callee.ident != "Some" or not self.is_builtin_variant("Some"):
+            return False
+        lit = unparen(lhs.args[0])
+        if isinstance(lit, ast.Unary) and lit.op == "-":
+            lit = unparen(lit.operand)
+        if not ((isinstance(lit, ast.IntLit) or isinstance(lit, ast.FloatLit)) and lit.suffix is None):
+            return False
+        if self.coerces_to(result, expected):
+            return False
+        lit_ty = T.I32
+        if isinstance(lit, ast.FloatLit):
+            lit_ty = T.F64
+        fix = "give the option its type first (`let o: ?u8 = Some(1)`) or suffix the literal (`Some(1u8)`)"
+        if isinstance(expected, T.IntType) or isinstance(expected, T.FloatType):
+            fix = (f"give the option its type first (`let o: ?{expected} = ...`) or suffix the literal "
+                   f"(`{source_text(lhs.args[0].span)}{expected}`)")
+        self.error("T001", f"mismatched types: expected `{expected}`, found `{result.ty}`", e.span,
+                   label=f"expected `{expected}`",
+                   secondary=[Label(lhs.args[0].span, f"this literal is an `{lit_ty}`")],
+                   help="the left operand of `??` is typed on its own, without an expected type, so its "
+                        f"untyped literal defaults to `{lit_ty}` (decisions D-003, D-111); {fix}")
+        return True
+
+    def check_unreached_alt(self, alt: ast.Expr) -> None:
+        """The right-hand side of a `??` whose left operand failed or
+        diverges: checked for its own errors only.  Its type is unknown, so
+        an untyped `None` / `Some(x)` / `.V` is not a T018 cascade (only the
+        arguments are checked)."""
+        if self.is_untyped_variant(alt):
+            inner = unparen(alt)
+            if isinstance(inner, ast.Call):
+                self.infer_args(inner.args)
+            return
+        self.use_value(self.check_expr(alt, None))
+
+    def report_coalesce_operand(self, v: hir.HExpr, op_span: Span) -> None:
+        """T028: the left operand of `??` is not a `?T` (decisions D-111)."""
+        vt = v.ty
+        sec = [Label(v.span, f"this is `{vt}`")]
+        if T.is_result(vt):
+            self.error("T028", f"`??` needs an option `?T` on its left, found the error union `{vt}`", op_span,
+                       label="`??` would discard the error", secondary=sec,
+                       help="errors may carry linear payloads (spec 4.7), so `??` never drops one: propagate it "
+                            "with `?` or handle it with `match` (`Ok(v) => v, Err(e) => ...`) (decisions D-111)")
+            return
+        help = "`opt ?? alt` unwraps a `?T`: the payload of `Some`, else `alt` (spec 5.1; decisions D-111)"
+        if isinstance(vt, T.RefType) and T.is_option(vt.pointee):
+            help = ("`??` takes the option by value: dereference a copyable one (`*r ?? alt`), or match "
+                    "through the reference (`match r { Some(x) => ..., None => ... }`) (decisions D-069, D-111)")
+        self.error("T028", f"`??` needs an option `?T` on its left, found `{vt}`", op_span,
+                   label=f"`{vt}` is not an option", secondary=sec, help=help)
 
     def check_assign(self, s: ast.Assign) -> list[hir.HStmt]:
         tgt = s.target

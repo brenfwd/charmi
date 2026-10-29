@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phase 2.1). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -22,9 +22,9 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `08_defer.charmi` | `defer` on normal exit, loop iterations and early `return` |
 | `09_calculator.charmi` | byte literals, a checked-arithmetic evaluator, `?` chains |
 | `10_errors_linear.charmi` | spec 4.7: error paths hand linear values back inside the error |
-| `11_raw_pointers.charmi` | `malloc`/`free` via FFI, `?*mut u8`, pointer writes in `unsafe` |
+| `11_raw_pointers.charmi` | `malloc`/`free` via FFI, `?*mut u8` unwrapped with `?? { ... return 1 }`, pointer writes in `unsafe` |
 | `12_closures.charmi` | spec 3.3: `fn` values, closures with `x` / `&x` / `&mut x` captures, a linear closure called once, `map` / `map_err` |
-| `13_views.charmi` | spec 4.4: view types -- a word iterator over a text, a struct of two slices returned from one parameter |
+| `13_views.charmi` | spec 4.4: view types -- a word iterator over a text, a struct of two slices returned from one parameter; spec 5.1's `opt ?? alt` (`?? ""`, `?? return None`, `?? break`) |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 

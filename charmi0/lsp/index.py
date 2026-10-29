@@ -163,6 +163,12 @@ class Index:
         self.occ_by_span: dict[tuple[int, int], list[Occurrence]] = {}
         # (start, end, order, type) of every HIR expression / pattern
         self.expr_types: list[tuple[int, int, int, object]] = []
+        # The `??` operators of binary `opt ?? alt` expressions (phase 2.2,
+        # decisions D-111), as (start, end) of the token, in source order;
+        # `??T` in a type is two option prefixes and is not listed.  With
+        # HIR: (left operand type, right-hand side type, result type) of each.
+        self.coalesce_ops: list[tuple[int, int]] = []
+        self.coalesce_types: dict[tuple[int, int], tuple[object, object, object]] = {}
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
@@ -226,6 +232,7 @@ class Index:
         return (path, d.name_start, d.name_end)
 
     def finish(self) -> None:
+        self.coalesce_ops = sorted(set(self.coalesce_ops))
         self.occ_list = sorted(self.occ.values(), key=lambda o: (o.start, o.end))
         self.occ_starts = [o.start for o in self.occ_list]
         self.max_occ_len = max((o.end - o.start for o in self.occ_list), default=0)
@@ -280,6 +287,18 @@ class Index:
                     best = (s, e, ty)
                     best_key = key
         return best
+
+    def coalesce_at(self, offset: int) -> tuple[int, int] | None:
+        """The ``??`` operator token containing ``offset``, if any."""
+        # The tokens are sorted and never overlap: only the last one that
+        # starts at or before `offset` can contain it.
+        i = bisect.bisect_right(self.coalesce_ops, (offset, offset + 2)) - 1
+        if i < 0:
+            return None
+        s, e = self.coalesce_ops[i]
+        if s <= offset < e:
+            return (s, e)
+        return None
 
     def visible_locals(self, offset: int) -> list[Def]:
         """Locals in scope at ``offset``; an inner (later) binding hides an
@@ -970,6 +989,11 @@ class AstIndexer:
                     fd = sdef.members.get(fi.name)
                     if fd is not None and fd.kind == "field":
                         self.ref(fi.name_span, fd, field_role(fi.value, fi.name_span))
+        elif isinstance(e, A.Binary) and e.op == "??":
+            if e.op_span is not None and self.own(e.op_span):
+                self.idx.coalesce_ops.append((e.op_span.start, e.op_span.end))
+            self.walk_expr(e.lhs, scope)
+            self.walk_expr(e.rhs, scope)
         elif isinstance(e, A.Block):
             inner = Scope(scope)
             end = e.span.end
@@ -1411,12 +1435,30 @@ class HirLinker:
                             self.idx.add_occ(callee.name_span.start, callee.name_span.end, fd, False,
                                              "name", "hir")
         cls = type(node).__name__
-        if cls == "HField":
+        if cls == "HMatch":
+            self.visit_match(node)
+        elif cls == "HField":
             self.visit_field(node, span)
         elif cls == "HStructLit":
             self.visit_struct_lit(node, span)
         elif cls == "HPatStruct":
             self.visit_struct_pat(node, span)
+
+    def visit_match(self, node: object) -> None:
+        """An ``HMatch`` desugared from ``opt ?? alt`` (its ``match_span``
+        is the ``??`` token, D-111): record the operand and result types."""
+        ms = getattr(node, "match_span", None)
+        if not self.own(ms):
+            return
+        key = (ms.start, ms.end)
+        if self.idx.text[ms.start:ms.end] != "??" or key in self.idx.coalesce_types:
+            return
+        arms = getattr(node, "arms", None) or []
+        scrut = getattr(node, "scrutinee", None)
+        if len(arms) != 2 or scrut is None:
+            return
+        self.idx.coalesce_types[key] = (getattr(scrut, "ty", None), getattr(arms[1].body, "ty", None),
+                                        getattr(node, "ty", None))
 
     def struct_field_def(self, st: object, name: str) -> Def | None:
         sd = self.idx.def_of_type(st)

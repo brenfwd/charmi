@@ -217,7 +217,7 @@ class FeatureTest(unittest.TestCase):
         data = legend_caps["data"]
         self.assertEqual(len(data) % 5, 0)
         types = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
-                 "enumMember", "function", "method"]
+                 "enumMember", "function", "method", "operator"]
         mods = ["declaration", "readonly", "linear", "mutable"]
         toks = {}
         line = ch = 0
@@ -235,6 +235,30 @@ class FeatureTest(unittest.TestCase):
         self.assertIn((34, "method", set()), toks["sum"])
         self.assertIn((3, "property", {"declaration"}), toks["x"])
         self.assertIn((26, "parameter", {"declaration", "readonly"}), toks["a"])
+
+    def test_coalesce_hover_and_semantic_token(self):
+        # Phase 2.2 (decisions D-111), end to end over JSON-RPC.
+        text = PROGRAM.replace("    let s = p.sum()\n", "    let s = Some(p.sum()) ?? LIMIT\n")
+        try:
+            self.c.change(self.uri, self.version_bump(), [{"text": text}])
+            line, ch = find(text, "?? LIMIT")
+            h = self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch + 1))
+            self.assertIn("?i32 ?? i32", hover_text(h))
+            self.assertIn("result: `i32`", hover_text(h))
+            self.assertEqual(h["range"], {"start": {"line": line, "character": ch},
+                                          "end": {"line": line, "character": ch + 2}})
+            data = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+            ops = []
+            tl = tc = 0
+            for i in range(0, len(data), 5):
+                dl, dc, n, t, _m = data[i:i + 5]
+                tl += dl
+                tc = tc + dc if dl == 0 else dc
+                if t == 10:  # "operator" in the legend
+                    ops.append((tl, tc, n))
+            self.assertEqual(ops, [(line, ch, 2)])
+        finally:
+            self.restore()
 
     # -- completion ---------------------------------------------------------
 
