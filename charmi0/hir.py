@@ -50,9 +50,16 @@ explicit; lowering never has to consult the AST or re-derive types:
   ``HFnRef`` of a ``fn`` coercion, D-096); ``map`` / ``map_err`` on ``?T``
   / ``E!T`` are desugared into an ``HMatch``.  Locals sema makes for such
   desugarings have names starting with ``$`` (``is_internal_local``).
+* phase 3b (decisions D-119..D-122): ``HIndex`` takes any ``usize`` index
+  into an array or a slice (proven on CIR: P005), ``xs[a..b]`` with bounds
+  to prove is ``HSubslice``; ``Range(T, lo, hi)`` values coerce to and from
+  their integer through ``HCoerce(kind="range")`` (``checked``: P008 on
+  CIR); a ``for`` loop over constant bounds binds a ``Range`` loop variable
+  (``HFor.var_ty``).
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
-``HDeref`` are *places*; everything else is a value.  Lowering decides copy vs move from the
+``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
+slice borrows); everything else is a value.  Lowering decides copy vs move from the
 type: ``types.is_copyable(ty)`` -> copy, else move.
 
 ``HExprStmt`` marks a value that is discarded (lowering emits ``Discard`` so
@@ -64,7 +71,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .diagnostics import Span
-from .types import EnumType, StructType, Type
+from .types import EnumType, SliceType, StructType, Type
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +149,11 @@ class HProgram:
     link_libs: list[str] = field(default_factory=list)
     # User enums and the built-in Option/Result instances, in creation order.
     enums: list[EnumType] = field(default_factory=list)
+    # False when sema left an error to a P005 it reported (a non-copyable
+    # value moved out of, or a linear one assigned to, a constant index past
+    # an array's end: the element does not exist, decisions D-119): the
+    # P005 is then the only error, but the HIR cannot be lowered.
+    lowerable: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -222,13 +234,21 @@ class HField(HExpr):
 
 @dataclass(eq=False)
 class HIndex(HExpr):
-    """``base[index]``: element of an array place or value (``base.ty`` is an
-    ``ArrayType``).  Phase 2a: ``index`` is always an ``HIntLit`` of type
-    usize proven ``< base.ty.length`` (decisions D-057); a non-constant index
-    is P005, which stops the pipeline, so lowering never sees one."""
+    """``base[index]``: element of an array place or value (``base.ty`` an
+    ``ArrayType``) or of a slice value (``base.ty`` a ``SliceType``);
+    ``index`` is a ``usize``.  A constant index below an array's length is
+    a static element (CIR ``ProjIndex``, decisions D-057); any other index
+    (a runtime one, every slice index) carries the obligation ``index <
+    len`` that the range analysis discharges on CIR (P005, phase 3b,
+    decisions D-119), so lowering reaches the element through an
+    ``IndexRef``.  ``reported``: sema already reported P005 (a constant
+    index past an array's end), so the CIR carries no obligation for it.
+    Slice elements are never places one may assign or move out of
+    (``[]T`` is a shared borrow)."""
 
     base: HExpr
     index: HExpr
+    reported: bool = False
 
 
 @dataclass(eq=False)
@@ -266,6 +286,20 @@ class HMakeSlice(HExpr):
     ptr: HExpr
     start: int
     length: int
+
+
+@dataclass(eq=False)
+class HSubslice(HExpr):
+    """``xs[lo..hi]`` with bounds the range analysis must prove (phase 3b,
+    decisions D-119): ``ty`` is ``[]T``; ``base`` is a ``&[N]T`` (a borrow
+    of the array) or a ``[]T`` value; ``lo`` / ``hi`` are ``usize``
+    expressions, None when omitted (``0`` / the length).  The obligation
+    ``lo <= hi <= len`` is P005 on CIR.  Constant bounds of an array are
+    folded by sema into an ``HMakeSlice`` instead."""
+
+    base: HExpr
+    lo: "HExpr | None"
+    hi: "HExpr | None"
 
 
 @dataclass(eq=False)
@@ -497,12 +531,16 @@ class HCoerce(HExpr):
     """Implicit coercion of ``expr`` to ``ty``.  kind in
     {"never" (never -> any), "mut_to_shared" (&mut T -> &T),
      "ptr" (raw pointer weakening: ``*mut T -> *T``, ``*T -> ?*T``, D-060;
-     also ``Some(p)`` of a ``?*T``, D-067), "range_to_int" (phase 3)}.
+     also ``Some(p)`` of a ``?*T``, D-067), "range" (phase 3b, D-120:
+     between an integer type ``T`` and a ``Range(T, lo, hi)``, or two
+     ``Range`` types of one ``T`` -- the value is unchanged; ``checked``
+     when it may leave the target's bounds, P008 on CIR)}.
     ``&[N]T -> []T`` is an ``HMakeSlice`` and ``T -> ?T`` an ``HMakeEnum``,
     not HCoerces."""
 
     expr: HExpr
     kind: str
+    checked: bool = False
 
 
 @dataclass(eq=False)
@@ -573,7 +611,10 @@ class HFor(HExpr):
     ``index_pat`` is the pattern of the element index for
     ``for (i, x) in xs.enumerate()`` (by value, type ``usize``), else None.
     ``kw_span`` is the ``for`` keyword (L004 at the loop header, L003 at
-    the exit)."""
+    the exit).  ``var_ty`` is the loop variable's type for ``"range"``:
+    ``Range(elem, lo, hi)`` when both bounds are constants with ``lo <
+    hi`` (phase 3b, decisions D-122), else ``elem``; the hidden counter
+    keeps the type ``elem`` (it reaches ``hi``)."""
 
     kind: str
     iterable: HExpr | None
@@ -585,6 +626,7 @@ class HFor(HExpr):
     mode: str
     body: HBlock
     kw_span: Span
+    var_ty: "Type | None" = None
 
 
 @dataclass(eq=False)
@@ -724,6 +766,8 @@ def is_place(e: HExpr) -> bool:
         return True
     if isinstance(e, HDeref):
         return True
+    if isinstance(e, HIndex) and isinstance(e.base.ty, SliceType):
+        return True  # memory the slice borrows, like `*r` (decisions D-119)
     if isinstance(e, HField) or isinstance(e, HIndex):
         return is_place(e.base)
     return False
@@ -757,6 +801,13 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return [e.place]
     if isinstance(e, HMakeSlice):
         return [e.ptr]
+    if isinstance(e, HSubslice):
+        out6: list[HExpr] = [e.base]
+        if e.lo is not None:
+            out6.append(e.lo)
+        if e.hi is not None:
+            out6.append(e.hi)
+        return out6
     if isinstance(e, HTupleLit) or isinstance(e, HArrayLit):
         return list(e.elems)
     if isinstance(e, HArrayRepeat):

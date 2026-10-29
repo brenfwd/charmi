@@ -27,7 +27,7 @@ source text
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
-  ranges.check_program(prog: cir.Program, diags) -> None   # P001-P004; marks proven ops (phase 3a)
+  ranges.check_program(prog: cir.Program, diags) -> None   # P001-P005, P008; marks proven ops (phase 3a, 3b)
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
       # with opts.debug: DWARF metadata built by debuginfo.DebugInfo (D-098)
   codegen.emit_object(ir_text: str, opts) -> bytes
@@ -48,9 +48,12 @@ continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
 three CIR checkers (linearity, borrow, ranges) always all run once lowering
 succeeded. Lowering only runs if sema reported no errors other than the
-no-panic obligations P001-P004 it finds while folding constants (decisions
-D-044, D-114); P005 (indexing, D-057) stops the pipeline like a type error
-until phase 3b. No code is generated for a program with errors.
+no-panic obligations P001-P005 it finds while folding constants (decisions
+D-044, D-114, D-119: `driver.OBLIGATION_CODES`, shared with the language
+server), and `hir.HProgram.lowerable` is set: sema clears it when it left
+an error to one of those P005s (a linear element moved out of, or
+overwritten at, a constant index past an array's end, D-119). No code is
+generated for a program with errors.
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
 Internal failures (Python exceptions inside a stage) are reported as `I001`
@@ -87,7 +90,8 @@ emitted. The **line** of the primary span is part of the test contract
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
 | T016 (refutable `let`) | sema | the `let` pattern |
 | P001–P004 (phase 3a) | ranges (sema for a constant zero divisor, constant `MIN / -1`, a constant shift amount out of range, D-114) | the operator token (binary, also `+=` / `-=` / `*=`) / the whole `-x` (negation), with a note giving the intervals (D-113) |
-| P005 (phase 2a) | sema | the index expression; for slicing the out-of-range bound, or the whole `xs[a..b]` |
+| P005 (phase 3b) | ranges (sema for a constant index or constant slice bounds past an array's end, D-119) | the index expression (`cir.BoundsSite` of the `IndexRef`); for slicing the whole `xs[a..b]` (the `MakeSlice`'s site), saying which half failed |
+| P008 (phase 3b) | ranges | the expression coerced into a `Range` type (the `Cast`'s `BoundsSite`), with the interval found (D-120) |
 | L007, L011 | sema | the pattern / the moving expression |
 | L010 | sema | each outermost linear-typed expression in a `defer` body (a linear local's name, a call making a linear value, ...), once per span, with a secondary label at the `defer` keyword (D-081); not a place behind a reference (`r.id`); a constant-folded `ts.len` at the `ts.len` (D-082) |
 | T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081) |
@@ -429,6 +433,31 @@ resolve can reject them with a helpful N009.
   and the help line naming `v = v +% a` (`help`); `saturating_*`,
   `shl_wrapping` / `shr_wrapping`, `min` / `max` / `clamp` are
   `hir.HIntOp` (D-116); a shift amount may have any integer type (D-115).
+* Phase 3b (D-119..D-122): `Range(T, lo, hi)` in a type position is
+  `Checker.eval_range_type` (`is_range_ctor`: no declaration named `Range`
+  shadows it; bounds by `range_bound`, a const-mode `BodyChecker`), giving
+  `types.RangeType`; `X.Index` is `Checker.index_type` for an array local,
+  an earlier parameter (`Checker.sig_params` while a signature is
+  evaluated), a field path of one (`bb.data.Index`, `index_base_value`)
+  or an array type alias.  `coerce` handles `Range` sources and
+  targets in `coerce_range` (`HCoerce(kind="range")`, `checked` when the
+  value may leave the target's bounds: P008 on CIR); `BodyChecker.decay`
+  turns a `Range` value into its integer (`HCoerce` to the base type) in
+  `operand_value` -- every operator, method argument, index, `as`, `for`
+  bound -- and for method receivers, variadic arguments, compound
+  assignments and un-annotated `var`s; `as` from a `Range` is lossless when
+  the target holds all its values (`range_source`), never to one (T012);
+  integer patterns accept `Range` types (`int_pattern`).  `check_index`
+  makes `HIndex` for any `usize` index into an array or slice (P005 only for
+  a constant past an array's end, `HIndex.reported`); `check_slice` makes
+  `HMakeSlice` for constant array bounds and `hir.HSubslice` otherwise.
+  Runtime-indexed places: `runtime_index_on_path` (no move out: T015; no
+  linear overwrite: L005; a constant index past the end is
+  `reported_index_on_path` instead: no second error, `Checker.lowerable`
+  cleared), `slice_elem_on_path` (L011, T005, T006 through
+  `place_mutability` / `unique_reason`), `simple_place` accepts a local
+  index for `op=`.  `check_for_range` gives constant-bound counters the
+  type `Range(T, lo, hi)` (`HFor.var_ty`).
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -497,6 +526,22 @@ resolve can reject them with a helpful N009.
   shift an `and` with `bits - 1` then the shift, `min` / `max` / `clamp`
   comparisons selecting into a temporary (`select_by`).
   `let` patterns go through the same `bind_pattern` (no tests).
+* Phase 3b (D-119, D-120, D-122): `lower_place(e, mut)` -- an element that
+  is not a static constant one (`_static_index`) is `element_place`: the
+  index first, then the slice (`ptr`) or a borrow of the array
+  (`array_ref`: `&mut` when `mut`, or the element reference of an outer
+  index itself), an `IndexRef` with a `cir.BoundsSite` (none when sema
+  reported P005), and the place `*r`.  `mut` is set for assignment targets,
+  `&mut` borrows, reborrowed `&mut` arguments, `*mut` raw addresses and
+  `mut` matches, and passes through a `&mut` dereference.  Values read
+  through an element reference are copied into a temporary at once
+  (`read_dyn`); a by-value `match` / `let` destructuring of such a place
+  matches that copy.  `HSubslice` is `lower_subslice` (`len = end -%
+  start`, wrapping because it precedes the obligation that makes it exact,
+  then a `MakeSlice` with `end` and a site).  `HCoerce("range")` is a `Cast`
+  (with a site when `checked`); a `Range` loop variable is bound by a
+  `Cast` of the counter; literal patterns on a `Range` place compare its
+  base integer.
 * Struct and tuple patterns record each `_` part in `Destructure.wild_spans`
   (field index -> the `_`'s span), so a linear part left to `_` is L006 at
   that `_`, once per arm, while the other reads and moves of a match
@@ -664,6 +709,11 @@ not conflict with themselves.  A `Ref(mut)` that conflicts with the loan it
 created itself in an earlier loop iteration is reported as "borrowed again"
 with the live named local holding that loan and the assignment that stored
 it there (found by replaying the may-hold transfer from the fixpoint, D-083).
+A block's entry state keeps only the holders live at its entry (and SINK;
+the borrow checker's `liveness` runs before the may-hold fixpoint): a dead local's loans
+are never read again before it is redefined, so the states stay as small
+as the live references (phase 3b: every runtime index borrows its array,
+D-119).
 Places are named by `linearity.place_name`; `*tmp` of a temporary with a
 `Local.referent` renders as the referent, and a field or element through
 references is written with auto-deref (`r.x`, not `(*r).x`, D-097;
@@ -717,6 +767,29 @@ intervals and a help (`OpSite.help` for a compound assignment), once per
 `add` / `sub` / `mul` / negation or in-range shift gets `Assign.proven`
 (codegen: `nsw` / `nuw`, no mask; D-117), also for operations without a
 site.  Blocks no feasible edge reaches are not checked.
+Phase 3b (D-119..D-121): a `Range(T, lo, hi)` place has the bounds `[lo,
+hi - 1]` (`type_bounds`).  **Relational facts**: the key `p.key +
+(REL_MARK, t.local) + t.key` under `p`'s local holds the interval of `t -
+p` (`rel_key`, `rel_target`; `bounds` of such a key is the difference of
+the two places' bounds), so joins, widening, narrowing, preds and pruning
+treat it as an ordinary fact; comparisons of two tracked places create
+them (`eval_compare`), `dest = src +/- c` shifts them (`shift_rel_facts`),
+a copy link dropped by a join becomes a difference `[0, 0]` joined with the
+other side's (`join_same`), `a - b` meets its interval with one
+(`difference`).  Killing or pruning either place forgets the fact
+(`kill_rel_targets`, through `rel_owners`), after moving it to another
+member of the place's copy class if one stays (`rehome_rels`); locals that
+never took part in one skip the bookkeeping (`rel_holders`).  Obligations:
+an `IndexRef` with a site needs `0 <= index` and `index + 1 <= len`, a
+`MakeSlice` with a site `0 <= start <= end <= len` (P005; its `len` operand
+was computed by a wrapping `end -% start`, so no fact of that subtraction
+can prove `start <= end`), a `Cast` with a
+site into a `Range` the operand inside its bounds (P008); `proves_le` tries
+the intervals, a difference between copies of both sides (`class_of`,
+`rel_between`), then one difference through a third place bounded by its
+interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
+`MakeSlice` (also without a site) gets `Assign.proven` (codegen:
+`inbounds`, D-123).
 
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
@@ -731,8 +804,15 @@ site.  Blocks no feasible edge reaches are not checked.
   (unsigned) exactly when the range analysis proved them
   (`cir.Assign.proven`), else they are plain; a shift amount is brought to
   the shifted value's width and masked to `bits - 1` unless proven in
-  range; divisions never get `exact`; no `llvm.assume` / `!range` (decisions
-  D-117).
+  range; divisions never get `exact`; no `llvm.assume` (decisions D-117).
+  Phase 3b (D-123): GEPs are `inbounds` for constant array elements and
+  for `IndexRef` / `TakeElem` / `MakeSlice` the range analysis proved
+  (`elem_gep(..., inbounds)`); loads of a `Range(T, lo, hi)` place carry
+  `!range !{T lo, T hi}` (`load_place`, `ModuleGen.range_metadata`; none
+  for a range covering all of `T`).  A `RangeType` is its base integer
+  everywhere else (`mem_type`, constants, casts, comparisons, DWARF); a
+  `MakeSlice` whose `ptr` is a slice uses its data pointer.  No index or
+  slicing ever emits a runtime check or a trap.
 * Integers: `iN`; `bool`: `i1`; `f32`/`f64`: `float`/`double` (plain IEEE
   ops, ordered compares except `!=` = `une`, no fast-math flags, D-056);
   `void`: `{}` in memory, no value in signatures (void functions return
@@ -741,13 +821,13 @@ site.  Blocks no feasible edge reaches are not checked.
   String literals (`&[N]u8`, D-055): private constant arrays of N bytes plus
   a NUL; the operand value is a pointer to the first byte.
 * Tuples: literal structs in declaration order; arrays: `[N x T]`;
-  `ProjIndex(i)` is a GEP `[0, i]`; slices: `{ptr, i64}` (`ProjField` 0/1).
+  `ProjIndex(i)` is a GEP `[0, i]` (`inbounds`, D-123); slices: `{ptr, i64}` (`ProjField` 0/1).
   `MakeAggregate` is an `insertvalue` chain; `RepeatArray` a store loop into
   the destination (no code for a zero-sized element); `MakeSlice` a GEP by
   `start` elements plus two `insertvalue`s; `BitCast` stores the source
   bits into the destination's memory at the destination's alignment
-  (D-061); `ptr_add`/`ptr_sub` are GEPs by elements. No GEP is
-  `inbounds` (spec 8.3: flags only for proven facts). `TakeElem` loads
+  (D-061); `ptr_add`/`ptr_sub` are GEPs by elements, never `inbounds`
+  (spec 8.3: flags only for proven facts, D-123). `TakeElem` loads
   (or, for an element over 64 bytes, copies) the element at a GEP
   `[0, index]` into its destination; `IterEnd` emits nothing. Layout
   (`types.align_of` / `size_of` / `struct_field_order`) is shared with sema.

@@ -202,6 +202,38 @@ def _is_pure(e: hir.HExpr) -> bool:
     return False
 
 
+def _static_index(e: hir.HIndex) -> bool:
+    """A constant index below an array's length: a ``ProjIndex`` place.
+    Every other index (a runtime one, a slice's, one sema reported P005
+    for) reaches its element through an ``IndexRef`` (decisions D-119)."""
+    return isinstance(e.base.ty, T.ArrayType) and isinstance(e.index, hir.HIntLit) and not e.reported
+
+
+def _has_dyn_index(e: hir.HExpr) -> bool:
+    """The place ``e`` goes through an element reached by an ``IndexRef``."""
+    cur = e
+    while True:
+        if isinstance(cur, hir.HIndex):
+            if not _static_index(cur):
+                return True
+            cur = cur.base
+        elif isinstance(cur, hir.HField) or isinstance(cur, hir.HDeref):
+            cur = cur.base
+        else:
+            return False
+
+
+def _span_text(span: Span | None, fallback: str) -> str:
+    """The source text of ``span`` for a message (``fallback`` if it is long
+    or spans lines)."""
+    if span is None:
+        return fallback
+    text = span.file.text[span.start:span.end]
+    if "\n" in text or len(text) > 40 or len(text) == 0:
+        return fallback
+    return text
+
+
 def _all_pure(exprs: list[hir.HExpr]) -> bool:
     for e in exprs:
         if not _is_pure(e):
@@ -389,6 +421,8 @@ class FunctionLowerer:
             return cir.Const(None, ty)
         if isinstance(ty, T.IntType) or isinstance(ty, T.BoolType):
             return cir.Const(0, ty)
+        if isinstance(ty, T.RangeType):
+            return cir.Const(ty.lo, ty)
         if isinstance(ty, T.FloatType):
             return cir.Const(0.0, ty)
         return self.use_place(cir.Place(self.new_temp(ty, None)))
@@ -564,21 +598,28 @@ class FunctionLowerer:
 
     # -- places --------------------------------------------------------------------
 
-    def lower_place(self, e: hir.HExpr) -> cir.Place:
-        """Lower a place expression (``hir.is_place``)."""
+    def lower_place(self, e: hir.HExpr, mut: bool = False) -> cir.Place:
+        """Lower a place expression (``hir.is_place``).  ``mut``: the place
+        will be written or borrowed mutably; an element reached through an
+        ``IndexRef`` (a runtime index, a slice element: decisions D-119) is
+        then borrowed mutably, and so is a ``&mut`` dereferenced on the
+        way (writing through it needs unique access to it)."""
         if isinstance(e, hir.HLocalRef):
             return cir.Place(self.local_id(e.local))
         if isinstance(e, hir.HField):
             if not hir.is_place(e.base):
                 raise LowerError("field of a non-place used as a place")
-            return self.lower_place(e.base).field(e.index, e.name)
+            return self.lower_place(e.base, mut).field(e.index, e.name)
         if isinstance(e, hir.HIndex):
+            if not _static_index(e):
+                return self.element_place(e, mut)
             if not hir.is_place(e.base):
                 raise LowerError("element of a non-place used as a place")
-            return self.lower_place(e.base).index(self.const_index(e))
+            return self.lower_place(e.base, mut).index(self.const_index(e))
         if isinstance(e, hir.HDeref):
             if hir.is_place(e.base):
-                return self.lower_place(e.base).deref()
+                bt = e.base.ty
+                return self.lower_place(e.base, mut and isinstance(bt, T.RefType) and bt.mut).deref()
             op = self.lower_operand(e.base)
             if isinstance(self.fn.operand_type(op), T.NeverType):
                 # Dead code after a diverging base: a placeholder reference.
@@ -588,19 +629,75 @@ class FunctionLowerer:
         raise LowerError(f"not a place expression: {type(e).__name__}")
 
     def const_index(self, e: hir.HIndex) -> int:
-        """The constant index of ``e`` (sema rejects every other index with
-        P005, which stops the pipeline; decisions D-057)."""
+        """The constant index of a static element (``_static_index``,
+        decisions D-057)."""
         if not isinstance(e.index, hir.HIntLit):
             raise LowerError("array index is not a constant")
         return e.index.value
 
-    def lower_borrow_target(self, e: hir.HExpr, later: list[hir.HExpr], pending: Pending) -> cir.Place:
+    def element_place(self, e: hir.HIndex, mut: bool) -> cir.Place:
+        """``xs[i]`` with a runtime index, or any element of a slice
+        (decisions D-119): ``*r`` for ``r = IndexRef(&T, ptr, i)`` (``&mut T``
+        when ``mut``), where ``ptr`` is the slice or a borrow of the array
+        taken after the index was evaluated.  The ``IndexRef`` carries the
+        obligation ``i < len`` (P005) unless sema already reported it."""
+        bt = e.base.ty
+        site: cir.BoundsSite | None = None
+        if not e.reported:
+            site = cir.BoundsSite(e.index.span, _span_text(e.base.span, "the array" if isinstance(
+                bt, T.ArrayType) else "the slice"))
+        if isinstance(bt, T.SliceType):
+            if mut:
+                raise LowerError("mutable access to a slice element")
+            base_op = self.lower_operand(e.base)
+            if isinstance(self.fn.operand_type(base_op), T.NeverType):
+                return cir.Place(self.new_temp(T.RefType(e.ty, False), None)).deref()
+            if not _is_pure(e.index):
+                base_op = self.stabilize(base_op, e.base.span)
+            idx = self.lower_operand(e.index)
+            ref_ty = T.RefType(e.ty, False)
+            r = self.new_temp(ref_ty, e.span)
+            self.emit(cir.Assign(cir.Place(r), cir.IndexRef(ref_ty, base_op, idx, site), e.span))
+            return cir.Place(r).deref()
+        if not isinstance(bt, T.ArrayType):
+            raise LowerError(f"index into {bt}")
+        if hir.is_place(e.base):
+            ap = self.lower_place(e.base, mut)
+        else:
+            op = self.lower_operand(e.base)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return cir.Place(self.new_temp(T.RefType(e.ty, mut), None)).deref()
+            ap = cir.Place(self.operand_to_temp_local(op, e.base.span))
+        idx = self.lower_operand(e.index)
+        if not isinstance(idx, cir.Const) and not self.is_stable(idx.place):
+            idx = self.to_temp(idx, e.index.span)
+        ptr = self.array_ref(ap, bt, mut, e.base.span)
+        ref_ty = T.RefType(e.ty, mut)
+        r = self.new_temp(ref_ty, e.span)
+        self.emit(cir.Assign(cir.Place(r), cir.IndexRef(ref_ty, ptr, idx, site), e.span))
+        return cir.Place(r).deref()
+
+    def array_ref(self, ap: cir.Place, aty: T.Type, mut: bool, span: Span | None) -> cir.Operand:
+        """A ``&[N]T`` (``&mut`` when ``mut``) to the array place ``ap``: the
+        element reference temporary itself when ``ap`` is ``*t`` for one
+        (``m[i][j]``), else a new borrow."""
+        if len(ap.proj) == 1 and isinstance(ap.proj[0], cir.ProjDeref):
+            loc = self.fn.locals[ap.local]
+            lt = loc.ty
+            if loc.kind == "temp" and isinstance(lt, T.RefType) and lt.pointee == aty and (lt.mut or not mut):
+                if lt.mut and not mut:
+                    return self.ref_into_temp(ap, False, T.RefType(aty, False), span)
+                return self.use_place(cir.Place(ap.local))
+        return self.ref_into_temp(ap, mut, T.RefType(aty, mut), span)
+
+    def lower_borrow_target(self, e: hir.HExpr, later: list[hir.HExpr], pending: Pending,
+                            mut: bool = False) -> cir.Place:
         """The place a borrow of ``e`` refers to; a non-place value is
         materialized into a temporary first.  A linear temporary that is only
         borrowed can never be consumed: it is discarded after the consuming
         instruction (L006; sema normally reports this first, decisions D-026)."""
         if hir.is_place(e):
-            return self.lower_place(e)
+            return self.lower_place(e, mut)
         op = self.lower_operand(e)
         t = self.operand_to_temp_local(op, e.span)
         if not T.is_linear(self.fn.locals[t].ty):
@@ -628,10 +725,10 @@ class FunctionLowerer:
         if isinstance(e, hir.HNullLit):
             return cir.Const(None, e.ty)
         if isinstance(e, hir.HLocalRef) or isinstance(e, hir.HDeref):
-            return self.read_place(self.lower_place(e))
+            return self.read_dyn(e, self.read_place(self.lower_place(e)))
         if isinstance(e, hir.HField) or isinstance(e, hir.HIndex):
-            if hir.is_place(e.base):
-                return self.read_place(self.lower_place(e))
+            if hir.is_place(e):
+                return self.read_dyn(e, self.read_place(self.lower_place(e)))
             return self.lower_field_of_value(e)
         if (isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit) or isinstance(e, hir.HArrayRepeat)
                 or isinstance(e, hir.HMakeSlice) or isinstance(e, hir.HRawAddr) or isinstance(e, hir.HBitCast)):
@@ -652,6 +749,8 @@ class FunctionLowerer:
             return self.lower_index_get(e)
         if isinstance(e, hir.HSliceGet):
             return self.lower_slice_get(e)
+        if isinstance(e, hir.HSubslice):
+            return self.lower_subslice(e)
         if isinstance(e, hir.HIntConvert):
             return self.lower_int_convert(e)
         if isinstance(e, hir.HCheckedArith):
@@ -687,6 +786,15 @@ class FunctionLowerer:
         if isinstance(e, hir.HCallIndirect):
             return self.lower_call_indirect(e)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
+
+    def read_dyn(self, e: hir.HExpr, op: cir.Operand) -> cir.Operand:
+        """A value read through an element reference (``_has_dyn_index``) is
+        copied into a temporary right away, so the borrow behind it ends
+        here (``xs[i] = xs[j]``, D-119); such values are copyable (sema
+        rejects moving them out)."""
+        if isinstance(op, cir.Const) or not _has_dyn_index(e):
+            return op
+        return self.to_temp(op, e.span)
 
     def read_place(self, p: cir.Place) -> cir.Operand:
         """By-value read of a place.  No value of type `never` exists, so
@@ -725,7 +833,7 @@ class FunctionLowerer:
             return cir.UnOp(e.op, self.lower_operand(e.operand), e.operand.ty, site)
         if isinstance(e, hir.HCast) and isinstance(e.expr.ty, T.EnumType):
             # A payload-free enum as an integer: its tag (D-067).
-            if hir.is_place(e.expr):
+            if hir.is_place(e.expr) and not _has_dyn_index(e.expr):
                 ep = self.lower_place(e.expr)
             else:
                 ep = cir.Place(self.operand_to_temp_local(self.lower_operand(e.expr), e.expr.span))
@@ -751,11 +859,12 @@ class FunctionLowerer:
             ptr = self.lower_operand(e.ptr)
             return cir.MakeSlice(e.ty, ptr, cir.Const(e.start, T.USIZE), cir.Const(e.length, T.USIZE))
         if isinstance(e, hir.HRawAddr):
-            return cir.RawAddr(self.lower_place(e.place), e.ty)
+            raw_mut = isinstance(e.ty, T.RawPtrType) and e.ty.mut
+            return cir.RawAddr(self.lower_place(e.place, raw_mut), e.ty)
         if isinstance(e, hir.HBitCast):
             return cir.BitCast(self.lower_operand(e.expr), e.expr.ty, e.ty)
         if isinstance(e, hir.HAddrOf) and hir.is_place(e.place):
-            return cir.Ref(self.lower_place(e.place), e.mut)
+            return cir.Ref(self.lower_place(e.place, e.mut), e.mut)
         return cir.Use(self.lower_operand(e))
 
     def tuple_compare(self, op: str, lhs: cir.Operand, rhs: cir.Operand, ty: T.TupleType,
@@ -827,7 +936,7 @@ class FunctionLowerer:
                 if i < len(param_tys):
                     pty = param_tys[i]
                 if self.is_reborrow_arg(e, pty):
-                    p = self.lower_place(e)
+                    p = self.lower_place(e, True)
                     ops.append(self.ref_into_temp(p.deref(), True, e.ty, e.span, receiver and i == 0))
                     i += 1
                     continue
@@ -867,7 +976,7 @@ class FunctionLowerer:
         own = pending
         if own is None:
             own = Pending()
-        p = self.lower_borrow_target(e.place, later, own)
+        p = self.lower_borrow_target(e.place, later, own, e.mut)
         op = self.ref_into_temp(p, e.mut, e.ty, e.span, two_phase)
         if pending is None:
             self.finish_pending(own, e.span)
@@ -887,8 +996,24 @@ class FunctionLowerer:
         t = self.operand_to_temp_local(base_op, e.base.span)
         if isinstance(e, hir.HField):
             fplace = cir.Place(t).field(e.index, e.name)
-        else:
+        elif _static_index(e):
             fplace = cir.Place(t).index(self.const_index(e))
+        else:
+            # A runtime index into an array value (copyable elements, D-119).
+            site: cir.BoundsSite | None = None
+            if not e.reported:
+                site = cir.BoundsSite(e.index.span, _span_text(e.base.span, "the array"))
+            idx = self.lower_operand(e.index)
+            aty = self.fn.locals[t].ty
+            ptr = self.ref_into_temp(cir.Place(t), False, T.RefType(aty, False), e.base.span)
+            ref_ty = T.RefType(e.ty, False)
+            r = self.new_temp(ref_ty, e.span)
+            self.emit(cir.Assign(cir.Place(r), cir.IndexRef(ref_ty, ptr, idx, site), e.span))
+            fplace = cir.Place(r).deref()
+            fop = self.to_temp(self.use_place(fplace), e.span)
+            if T.is_linear(aty):
+                self.emit(cir.Discard(cir.Move(cir.Place(t)), e.base.span))
+            return fop
         fop = self.use_place(fplace)
         if not T.is_linear(self.fn.locals[t].ty):
             return fop
@@ -919,6 +1044,16 @@ class FunctionLowerer:
             if isinstance(self.fn.operand_type(op), T.NeverType):
                 return self.dead_operand(e.ty)
             return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty), e.ty, e.span)
+        if e.kind == "range":
+            # Between `T` and `Range(T, lo, hi)` (D-120): no code; one that
+            # may leave the target's bounds is an obligation (P008).
+            op = self.lower_operand(e.expr)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            site: cir.BoundsSite | None = None
+            if e.checked:
+                site = cir.BoundsSite(e.expr.span, _span_text(e.expr.span, "the value"))
+            return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty, site), e.ty, e.span)
         raise LowerError(f"coercion {e.kind!r} is not supported yet")
 
     # -- calls ------------------------------------------------------------------------
@@ -1063,7 +1198,7 @@ class FunctionLowerer:
             self.discard_if_value(op, pat.span)
             return
         if isinstance(pat, hir.HPatStruct) or isinstance(pat, hir.HPatTuple) or isinstance(pat, hir.HPatVariant):
-            if hir.is_place(s.init):
+            if hir.is_place(s.init) and not _has_dyn_index(s.init):
                 p = self.lower_place(s.init)
             else:
                 op = self.lower_operand(s.init)
@@ -1209,6 +1344,8 @@ class FunctionLowerer:
         if access is not None:
             span = access
         if isinstance(pat, hir.HPatLit):
+            if isinstance(ty, T.RangeType):
+                ty = ty.base  # compare the integer (D-120)
             cond = self.rvalue_to_temp(cir.BinOp("eq", cir.Copy(place), cir.Const(pat.value, ty), ty),
                                        T.BOOL, span)
             self.branch_on(cond, fail, pat.span)
@@ -1237,8 +1374,8 @@ class FunctionLowerer:
         if e.ref_mode != "":
             mode = e.ref_mode
         scrut = e.scrutinee
-        if mode != "value" or hir.is_place(scrut):
-            base = self.lower_place(scrut)
+        if mode != "value" or (hir.is_place(scrut) and not _has_dyn_index(scrut)):
+            base = self.lower_place(scrut, mode == "mut")
         else:
             op = self.lower_operand(scrut)
             if isinstance(self.fn.operand_type(op), T.NeverType):
@@ -1368,6 +1505,61 @@ class FunctionLowerer:
             return self.rvalue_to_temp(cir.MakeSlice(sty, ptr, lo, n), sty, e.span)
 
         return self.option_result(e.ty, bad, sub_slice, e.span)
+
+    def lower_subslice(self, e: hir.HSubslice) -> cir.Operand:
+        """``xs[a..b]`` with bounds to prove (decisions D-119): the base (a
+        borrow of the array, or the slice), then the bounds, left to right;
+        ``len = b -% a`` and a ``MakeSlice`` carrying the obligation ``a <=
+        b <= len(xs)`` (P005) and its ``end`` ``b``.  The length is a
+        wrapping subtraction: it is computed before the obligation that makes
+        it exact, so the range analysis must not assume that it does not
+        wrap -- that assumption (``b - len == a``) would prove ``a <= b``."""
+        pending = Pending()
+        exprs: list[hir.HExpr] = [e.base]
+        if e.lo is not None:
+            exprs.append(e.lo)
+        if e.hi is not None:
+            exprs.append(e.hi)
+        ops = self.lower_args(exprs, None, [], False, pending)
+        for op in ops:
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                self.finish_pending(pending, e.span)
+                return self.dead_operand(e.ty)
+        base = ops[0]
+        k = 1
+        lo: cir.Operand = cir.Const(0, T.USIZE)
+        if e.lo is not None:
+            lo = ops[k]
+            k += 1
+        bty = self.fn.operand_type(base)
+        if isinstance(bty, T.RefType) and isinstance(bty.pointee, T.ArrayType):
+            length: cir.Operand = cir.Const(bty.pointee.length, T.USIZE)
+        elif isinstance(bty, T.SliceType) and not isinstance(base, cir.Const):
+            length = cir.Copy(base.place.field(1, "len"))
+        else:
+            raise LowerError(f"slicing {bty}")
+        end = length
+        if e.hi is not None:
+            end = ops[k]
+        n = end
+        if not (isinstance(lo, cir.Const) and lo.value == 0):
+            n = self.rvalue_to_temp(cir.BinOp("sub_wrap", end, lo, T.USIZE), T.USIZE, e.span)
+        lo_span: Span | None = None
+        if e.lo is not None:
+            lo_span = e.lo.span
+        hi_span: Span | None = None
+        if e.hi is not None:
+            hi_span = e.hi.span
+        what = "the array"
+        if isinstance(bty, T.SliceType):
+            what = "the slice"
+        text_span = e.base.span
+        if isinstance(e.base, hir.HAddrOf):
+            text_span = e.base.place.span
+        site = cir.BoundsSite(e.span, _span_text(text_span, what), lo_span, hi_span)
+        op = self.rvalue_to_temp(cir.MakeSlice(e.ty, base, lo, n, end, site), e.ty, e.span)
+        self.finish_pending(pending, e.span)
+        return op
 
     def option_result(self, ty: T.Type, cond_none: cir.Operand, some_value, span: Span | None) -> cir.Operand:
         """``if cond_none { None } else { Some(some_value()) }`` into a new
@@ -1572,7 +1764,7 @@ class FunctionLowerer:
             cpending = Pending()
             rhs = self.lower_args([value.rhs], None, [], False, cpending)[0]
             lhs = self.lower_operand(value.lhs)
-            p = self.lower_place(s.place)
+            p = self.lower_place(s.place, True)
             self.emit(cir.Assign(p, cir.BinOp(value.op, lhs, rhs, value.lhs.ty, op_site(value)), s.span))
             self.finish_pending(cpending, s.span)
             return
@@ -1582,7 +1774,7 @@ class FunctionLowerer:
         else:
             ops = self.lower_args([s.value], None, [s.place], False, pending)
             rv = cir.Use(ops[0])
-        p = self.lower_place(s.place)
+        p = self.lower_place(s.place, True)
         self.emit(cir.Assign(p, rv, s.span))
         self.finish_pending(pending, s.span)
 
@@ -1847,6 +2039,11 @@ class FunctionLowerer:
         pat = e.pattern
         idx = cir.Copy(cir.Place(cur))
         if e.kind == "range":
+            if e.var_ty is not None and e.var_ty != e.elem:
+                # A `Range(T, lo, hi)` loop variable (D-122): the counter is
+                # in `[lo, hi)` here, so the cast needs no proof.
+                self.bind_for_value(pat, cir.Cast(idx, e.elem, e.var_ty), e.var_ty)
+                return
             self.bind_for_value(pat, cir.Use(idx), e.elem)
             return
         if e.kind == "array":

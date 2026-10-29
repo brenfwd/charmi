@@ -336,6 +336,8 @@ class DebugInfo:
         })
 
     def make_type(self, ty: T.Type) -> ir.DIValue:
+        if isinstance(ty, T.RangeType):
+            ty = ty.base  # described as its integer type (D-120)
         if isinstance(ty, T.IntType):
             return self.basic(ty.name, ty.bits, self.tok_signed if ty.signed else self.tok_unsigned)
         if isinstance(ty, T.BoolType):

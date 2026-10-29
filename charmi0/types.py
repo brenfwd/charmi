@@ -19,6 +19,10 @@ Enums (phase 2b, decisions D-067): ``EnumType`` (user enums and the built-in
 Layout (``layout_of`` / ``size_of`` / ``align_of``) is cached on structs and
 enums once computed; it is only asked for once the types are complete.
 
+``Range(T, lo, hi)`` (phase 3b, decisions D-120): ``RangeType``, a free
+integer type with constant bounds, laid out like its ``base``;
+``int_base`` / ``int_bounds`` treat it and ``IntType`` alike.
+
 Function values and closures (phase 2e, decisions D-090, D-091): ``FnType``
 is a free, pointer-sized function pointer.  A closure literal's type is an
 ordinary ``StructType`` (one field per capture) whose ``closure`` is a
@@ -70,6 +74,52 @@ class IntType(Type):
 
     def __str__(self) -> str:
         return self.name
+
+
+@dataclass(frozen=True, eq=True)
+class RangeType(Type):
+    """``Range(T, lo, hi)`` (spec 3, 5.2; phase 3b, decisions D-120): a value
+    of the integer type ``base`` statically known to lie in ``[lo, hi)``
+    (``base.min <= lo < hi <= base.max + 1``).  Free and copyable, laid out
+    exactly like ``base``.  It is not an integer type for sema: operators,
+    integer methods, casts and comparisons see the ``base`` value (the
+    coercion ``Range(T, a, b)`` -> ``T``, spec 3.4); a ``T`` becomes a
+    ``Range`` only through a proven coercion (P008).  The range analysis
+    gives Range-typed places the interval ``[lo, hi - 1]``, and codegen
+    attaches ``!range`` metadata to their loads."""
+
+    base: IntType
+    lo: int
+    hi: int
+
+    def contains(self, value: int) -> bool:
+        return self.lo <= value < self.hi
+
+    def is_full(self) -> bool:
+        """Every value of ``base`` (``Range(u8, 0, 256)``)."""
+        return self.lo == self.base.min and self.hi == self.base.max + 1
+
+    def __str__(self) -> str:
+        return f"Range({self.base}, {self.lo}, {self.hi})"
+
+
+def int_base(t: "Type") -> "IntType | None":
+    """The integer type of an integer or ``Range`` type, else None."""
+    if isinstance(t, IntType):
+        return t
+    if isinstance(t, RangeType):
+        return t.base
+    return None
+
+
+def int_bounds(t: "Type") -> "tuple[int, int] | None":
+    """The inclusive interval of every value of an integer or ``Range``
+    type, else None."""
+    if isinstance(t, IntType):
+        return (t.min, t.max)
+    if isinstance(t, RangeType):
+        return (t.lo, t.hi - 1)
+    return None
 
 
 @dataclass(frozen=True, eq=True)
@@ -759,6 +809,8 @@ def layout_of(t: Type) -> SizeAlign:
     if isinstance(t, IntType):
         a = _int_align(t.bits)
         return SizeAlign(_round_up((t.bits + 7) // 8, a), a)
+    if isinstance(t, RangeType):
+        return layout_of(t.base)
     if isinstance(t, BoolType):
         return SizeAlign(1, 1)
     if isinstance(t, FloatType):

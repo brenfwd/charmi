@@ -20,10 +20,10 @@ Stop rules (docs/internals.md "Pipeline and module APIs"):
   three CIR checkers (linearity, borrow, ranges) always all run once
   lowering succeeded;
 * lowering only runs if sema reported no errors other than the no-panic
-  obligations P001-P004 it finds while folding constants (decisions D-044,
-  D-114): those belong to the CIR checks of spec 8.1 step 6, so linearity,
-  borrow and range errors are still reported next to them; no code is
-  generated for such a program;
+  obligations P001-P005 it finds while folding constants (decisions D-044,
+  D-114, D-119): those belong to the CIR checks of spec 8.1 step 6, so
+  linearity, borrow and range errors are still reported next to them; no
+  code is generated for such a program;
 * ``TooManyErrors`` (50 errors) aborts the compile;
 * a Python exception inside a stage is a compiler bug: it is reported as
   ``I001`` with the traceback in a note, never as a crash;
@@ -263,6 +263,8 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
     if not sema_ok:
         if res.aborted or not only_obligation_errors(diags, first_sema_item):
             return res
+        if res.hprog is not None and not res.hprog.lowerable:
+            return res  # an error was left to one of its P005s (D-119)
     if not run_stage("lower", res, opts, diags):
         return res
     return check_and_finish(res, opts, diags, sema_ok)
@@ -270,9 +272,10 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
 
 # No-panic obligation codes that sema reports when it folds constants (two
 # constant operands, a constant zero divisor or out-of-range shift amount;
-# decisions D-114); the range analysis on CIR reports all the others.  They
-# do not stop lowering and the CIR checkers (decisions D-044).
-OBLIGATION_CODES = ("P001", "P002", "P003", "P004")
+# decisions D-114; a constant index or constant slice bounds past an array's
+# end, D-119); the range analysis on CIR reports all the others (and P008).
+# They do not stop lowering and the CIR checkers (decisions D-044).
+OBLIGATION_CODES = ("P001", "P002", "P003", "P004", "P005")
 
 
 def only_obligation_errors(diags: Diagnostics, first: int) -> bool:

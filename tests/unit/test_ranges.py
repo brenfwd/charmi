@@ -652,8 +652,8 @@ class SourceTests(unittest.TestCase):
             fn g(x: u32) u32 {
                 x - 1
             }
-            fn h(a: u8, b: u8) u8 {
-                if a < b { b - a } else { 0 }             // intervals are not relational
+            fn h(a: u8, b: u8, c: u8) u8 {
+                if a < c { b - a } else { 0 }             // a fact about `a` and `c` only
             }
             """, [("P001", 4), ("P001", 7), ("P001", 10)])
 

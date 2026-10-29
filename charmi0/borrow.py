@@ -885,16 +885,6 @@ class _FnChecker:
                 return True
         return False
 
-    def join_holds(self, states: list[dict[int, set[int]]]) -> dict[int, set[int]]:
-        """Union of the predecessors' states, as a fresh copy (the transfer
-        functions mutate the state in place)."""
-        out = self.empty_holds()
-        for st in states:
-            for local in st:
-                for l in st[local]:
-                    self.add_hold(out, local, l)
-        return out
-
     # -- liveness (backward) --------------------------------------------------
 
     def operand_use(self, op: cir.Operand, uses: list[int]) -> None:
@@ -922,6 +912,8 @@ class _FnChecker:
             self.operand_use(rv.ptr, uses)
             self.operand_use(rv.start, uses)
             self.operand_use(rv.len, uses)
+            if rv.end is not None:
+                self.operand_use(rv.end, uses)
         elif isinstance(rv, cir.RawAddr):
             uses.append(rv.place.local)
         elif isinstance(rv, cir.BitCast):
@@ -1264,6 +1256,8 @@ class _FnChecker:
             self.check_operand(rv.ptr, live_loans, span, reserved)
             self.check_operand(rv.start, live_loans, span, reserved)
             self.check_operand(rv.len, live_loans, span, reserved)
+            if rv.end is not None:
+                self.check_operand(rv.end, live_loans, span, reserved)
         elif isinstance(rv, cir.RawAddr):
             self.check_access(rv.place, READ, live_loans, span, reserved)
         elif isinstance(rv, cir.BitCast):
@@ -1556,6 +1550,14 @@ class _FnChecker:
         check_terminators(fn, order)
         self.collect_loans(order)
         preds = fn.predecessors()
+        live_in = self.liveness(order)
+        # A block's entry state keeps only the holders live there (and SINK):
+        # what a dead local holds is never read again before it is redefined
+        # (liveness counts every read, and a store through a reference reads
+        # it), so the states stay as small as the live references, not as
+        # big as every borrow the function ever made (phase 3b: every runtime
+        # index borrows its array, D-119).
+        self.live_in = live_in
 
         # Forward may-hold fixpoint.
         outs: dict[int, dict[int, set[int]]] = {}
@@ -1575,7 +1577,26 @@ class _FnChecker:
                     outs[b.id] = h
                     changed = True
 
-        # Backward liveness fixpoint.
+        # Check pass.
+        self.order = order
+        self.preds = preds
+        self.outs = outs
+        self.collect_returned(order)
+        for b in order:
+            h = self.holds_in(b, preds, outs)
+            before, after, term_before = self.inst_liveness(b, self.block_live_out(b, live_in))
+            for i, inst in enumerate(b.insts):
+                self.cur_loan = self.loan_at.get((b.id, i), -1)
+                self.cur_h = h
+                self.cur_live = before[i]
+                self.check_inst(h, inst, before[i], after[i])
+                self.transfer_holds(h, b.id, i, inst)
+            self.cur_loan = -1
+            self.check_term(h, b, term_before)
+
+    def liveness(self, order: list[cir.BasicBlock]) -> dict[int, set[int]]:
+        """Backward liveness fixpoint: the locals live at each block's entry."""
+        fn = self.fn
         live_in: dict[int, set[int]] = {}
         for b in order:
             live_in[b.id] = set()
@@ -1595,23 +1616,7 @@ class _FnChecker:
                     live_in[b.id] = li
                     changed = True
                 i -= 1
-
-        # Check pass.
-        self.order = order
-        self.preds = preds
-        self.outs = outs
-        self.collect_returned(order)
-        for b in order:
-            h = self.holds_in(b, preds, outs)
-            before, after, term_before = self.inst_liveness(b, self.block_live_out(b, live_in))
-            for i, inst in enumerate(b.insts):
-                self.cur_loan = self.loan_at.get((b.id, i), -1)
-                self.cur_h = h
-                self.cur_live = before[i]
-                self.check_inst(h, inst, before[i], after[i])
-                self.transfer_holds(h, b.id, i, inst)
-            self.cur_loan = -1
-            self.check_term(h, b, term_before)
+        return live_in
 
     def holds_in(self, b: cir.BasicBlock, preds: dict[int, list[cir.BasicBlock]],
                  outs: dict[int, dict[int, set[int]]]) -> dict[int, set[int]]:
@@ -1624,7 +1629,20 @@ class _FnChecker:
             states.append(self.entry_holds())
         if len(states) == 0:
             return self.empty_holds()
-        return self.join_holds(states)
+        return self.join_holds(states, self.live_in.get(b.id))
+
+    def join_holds(self, states: list[dict[int, set[int]]], live: set[int] | None = None) -> dict[int, set[int]]:
+        """Union of the predecessors' states, as a fresh copy (the transfer
+        functions mutate the state in place), keeping only the holders in
+        ``live`` (and SINK) when it is given."""
+        out = self.empty_holds()
+        for st in states:
+            for local in st:
+                if live is not None and local != SINK and local not in live:
+                    continue
+                for l in st[local]:
+                    self.add_hold(out, local, l)
+        return out
 
     def block_live_out(self, b: cir.BasicBlock, live_in: dict[int, set[int]]) -> set[int]:
         out: set[int] = set()

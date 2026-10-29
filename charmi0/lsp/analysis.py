@@ -8,7 +8,7 @@ diagnostics a user sees in the editor are exactly those of
 
 * the published diagnostics stop after the first stage that reported errors;
   lowering runs only if sema reported nothing but the no-panic obligations
-  P001-P004 (decisions D-044), and then the three CIR checkers run
+  P001-P005 (decisions D-044, D-119), and then the three CIR checkers run
   (linearity, borrow, and the range analysis, phase 3a);
 * at most ``diagnostics.MAX_ERRORS`` errors are published (the driver aborts
   there);
@@ -58,7 +58,7 @@ from .. import diagnostics as D
 # further so the recovered AST/HIR stay available, and truncates afterwards).
 HARD_ERROR_CAP = 1000
 
-OBLIGATION_CODES_DEFAULT = ("P001", "P002", "P003", "P004")
+OBLIGATION_CODES_DEFAULT = ("P001", "P002", "P003", "P004", "P005")
 
 # Same limit as the driver (decisions D-045): the stages, and the LSP's own
 # AST walk (index.py), recurse over the program's nesting.
@@ -318,7 +318,8 @@ def _analyze(a: Analysis) -> None:
         a.diagnostics = _truncate(_published(diags.items, published_upto))
         return
     if not a.sema_ok:
-        if a.hprog is None or not only_obligation_errors(diags, first_sema, obligation_codes()):
+        if a.hprog is None or not only_obligation_errors(diags, first_sema, obligation_codes()) \
+                or not a.hprog.lowerable:
             a.diagnostics = _truncate(diags.items)
             return
         if diags.error_count() >= D.MAX_ERRORS:

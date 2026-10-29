@@ -192,6 +192,7 @@ ERROR_CODES: dict[str, str] = {
     "P005": "index not proven in range",
     "P006": "recursion in safe code",
     "P007": "thread stack bound exceeded",
+    "P008": "value not proven in the bounds of its `Range` type",
     # Linearity
     "L001": "linear value not consumed on some path",
     "L002": "value used after being consumed",

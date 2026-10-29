@@ -137,12 +137,19 @@ class HirValidator:
             else:
                 self.bad(f"HField base is not a struct, tuple or slice: {st}")
         elif isinstance(h, hir.HIndex):
+            # Phase 3b (D-119): an array or slice element with a `usize`
+            # index; a constant index into an array is in range unless sema
+            # reported P005 (`reported`).
             self.expr(h.base)
             self.expr(h.index)
-            if not isinstance(h.base.ty, T.ArrayType) or h.base.ty.elem != h.ty:
+            bt = h.base.ty
+            if not isinstance(bt, (T.ArrayType, T.SliceType)) or bt.elem != h.ty:
                 self.bad(f"HIndex of {h.base.ty} typed {h.ty}")
-            elif not isinstance(h.index, hir.HIntLit) or not (0 <= h.index.value < h.base.ty.length):
-                self.bad("HIndex index is not a constant in range")
+            elif h.index.ty != T.USIZE:
+                self.bad(f"HIndex index of type {h.index.ty}")
+            elif (isinstance(bt, T.ArrayType) and isinstance(h.index, hir.HIntLit)
+                    and not h.reported and not (0 <= h.index.value < bt.length)):
+                self.bad("HIndex constant index out of range")
         elif isinstance(h, hir.HTupleLit):
             for el in h.elems:
                 self.expr(el)
@@ -168,6 +175,19 @@ class HirValidator:
                     or h.ty.length != bt.length * h.count or h.ty.elem != bt.elem
                     or not T.is_copyable(bt.elem)):
                 self.bad(f"array repetition {bt} ** {h.count} typed {h.ty}")
+        elif isinstance(h, hir.HSubslice):
+            self.expr(h.base)
+            bt = h.base.ty
+            ok = isinstance(h.ty, T.SliceType) and (
+                (isinstance(bt, T.RefType) and isinstance(bt.pointee, T.ArrayType) and bt.pointee.elem == h.ty.elem)
+                or (isinstance(bt, T.SliceType) and bt.elem == h.ty.elem))
+            for b in (h.lo, h.hi):
+                if b is not None:
+                    self.expr(b)
+                    if b.ty != T.USIZE:
+                        ok = False
+            if not ok:
+                self.bad(f"sub-slice {h.ty} of {bt}")
         elif isinstance(h, hir.HMakeSlice):
             self.expr(h.ptr)
             pt = h.ptr.ty
@@ -239,8 +259,11 @@ class HirValidator:
             self.expr(h.expr)
         elif isinstance(h, hir.HCoerce):
             self.expr(h.expr)
-            if h.kind not in ("never", "mut_to_shared", "ptr", "to_optional", "range_to_int"):
+            if h.kind not in ("never", "mut_to_shared", "ptr", "to_optional", "range"):
                 self.bad(f"unknown coercion {h.kind}")
+            if h.kind == "range" and (T.int_base(h.ty) is None or T.int_base(h.ty) != T.int_base(h.expr.ty)
+                                      or h.ty == h.expr.ty):
+                self.bad(f"range coercion {h.expr.ty} -> {h.ty}")
         elif isinstance(h, hir.HStructLit):
             if len(h.fields) != len(h.struct.fields):
                 self.bad("struct literal field count")
@@ -382,8 +405,13 @@ class HirValidator:
                 ok = False
             if not ok:
                 self.bad(f"HFor {h.kind} over {it} with element {h.elem} mode {h.mode}")
-        if h.pattern.ty != h.elem:
-            self.bad(f"HFor pattern of type {h.pattern.ty} for element {h.elem}")
+        want_ty = h.elem
+        if h.var_ty is not None:
+            want_ty = h.var_ty
+            if h.kind != "range" or T.int_base(h.var_ty) != h.elem:
+                self.bad(f"HFor loop variable type {h.var_ty} for counter {h.elem}")
+        if h.pattern.ty != want_ty:
+            self.bad(f"HFor pattern of type {h.pattern.ty} for element {want_ty}")
         self.pattern(h.pattern)
         if h.index_pat is not None:
             if h.index_pat.ty != T.USIZE:
@@ -502,6 +530,8 @@ def iter_exprs(h):
             stack.append(x.base)
         elif isinstance(x, hir.HMakeSlice):
             stack.append(x.ptr)
+        elif isinstance(x, hir.HSubslice):
+            stack.extend([x.base, x.lo, x.hi])
         elif isinstance(x, hir.HRawAddr):
             stack.append(x.place)
         elif isinstance(x, hir.HBitCast):

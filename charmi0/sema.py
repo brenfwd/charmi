@@ -404,6 +404,12 @@ def always_diverges(h: hir.HExpr) -> bool:
         subs = [h.place]
     elif isinstance(h, hir.HMakeSlice):
         subs = [h.ptr]
+    elif isinstance(h, hir.HSubslice):
+        subs = [h.base]
+        if h.lo is not None:
+            subs.append(h.lo)
+        if h.hi is not None:
+            subs.append(h.hi)
     elif isinstance(h, hir.HMakeEnum):
         if h.payload is not None:
             subs = [h.payload]
@@ -710,14 +716,68 @@ def place_root_value(h: hir.HExpr) -> hir.HExpr | None:
 
 def through_reference(h: hir.HExpr) -> bool:
     """True if ``h`` is a place behind a dereference of a *reference*
-    (``*r``, ``r.f`` with auto-deref, ``(*r).a[i]``): using it reads or
-    borrows memory the reference points to, never an owned value (moving
-    out of it is L011).  A raw-pointer dereference does not count."""
+    (``*r``, ``r.f`` with auto-deref, ``(*r).a[i]``) or an element of a
+    slice (``s[i]``, D-119): using it reads or borrows memory the reference
+    points to, never an owned value (moving out of it is L011).  A
+    raw-pointer dereference does not count."""
     cur = h
     while True:
         if isinstance(cur, hir.HDeref):
             return isinstance(cur.base.ty, T.RefType)
+        if isinstance(cur, hir.HIndex) and isinstance(cur.base.ty, T.SliceType):
+            return True
         if isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
+            cur = cur.base
+            continue
+        return False
+
+
+def runtime_index_on_path(h: hir.HExpr) -> bool:
+    """True if the place ``h`` goes through an array element chosen at run
+    time (``ts[i]``, ``ts[i].f``; not through a dereference): which element
+    it is is only known at run time (decisions D-119)."""
+    cur = h
+    while True:
+        if isinstance(cur, hir.HIndex):
+            if isinstance(cur.base.ty, T.ArrayType) and not isinstance(cur.index, hir.HIntLit):
+                return True
+            cur = cur.base
+            continue
+        if isinstance(cur, hir.HField):
+            cur = cur.base
+            continue
+        return False
+
+
+def reported_index_on_path(h: hir.HExpr) -> bool:
+    """True if the place ``h`` goes through a constant index past an
+    array's end (``ts[5]`` of a ``[2]T``, ``ts[5].f``): sema reported P005
+    there already (``HIndex.reported``), so the element does not exist and
+    no other error about it is reported (decisions D-119)."""
+    cur = h
+    while True:
+        if isinstance(cur, hir.HIndex):
+            if cur.reported:
+                return True
+            cur = cur.base
+            continue
+        if isinstance(cur, hir.HField):
+            cur = cur.base
+            continue
+        return False
+
+
+def slice_elem_on_path(h: hir.HExpr) -> bool:
+    """True if the place ``h`` is (part of) an element of a slice, reached
+    without a dereference: memory a shared ``[]T`` borrows (D-119)."""
+    cur = h
+    while True:
+        if isinstance(cur, hir.HIndex):
+            if isinstance(cur.base.ty, T.SliceType):
+                return True
+            cur = cur.base
+            continue
+        if isinstance(cur, hir.HField):
             cur = cur.base
             continue
         return False
@@ -788,17 +848,45 @@ def place_through_deref(h: hir.HExpr) -> bool:
         return False
 
 
+def range_source(h: hir.HExpr) -> T.RangeType | None:
+    """The ``Range`` type of a value decayed to its integer (``decay``)."""
+    if isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.expr.ty, T.RangeType):
+        return h.expr.ty
+    return None
+
+
+def simple_index(h: hir.HExpr) -> bool:
+    """An index that reads nothing but a local (or is a constant), so
+    evaluating it twice gives the same value (``xs[i] += 1``, D-119)."""
+    if isinstance(h, hir.HIntLit) or isinstance(h, hir.HLocalRef):
+        return True
+    if isinstance(h, hir.HCoerce) and h.kind == "range":
+        return simple_index(h.expr)
+    return False
+
+
 def simple_place(h: hir.HExpr) -> bool:
-    """A place rooted at a local through fields/derefs (no calls)."""
+    """A place rooted at a local through fields/derefs and constant or
+    local indexes (no calls)."""
     if isinstance(h, hir.HLocalRef):
         return True
     if isinstance(h, hir.HField):
         return simple_place(h.base)
     if isinstance(h, hir.HIndex):
-        return isinstance(h.index, hir.HIntLit) and simple_place(h.base)
+        return simple_index(h.index) and simple_place(h.base)
     if isinstance(h, hir.HDeref):
         return simple_place(h.base)
     return False
+
+
+def clone_index(h: hir.HExpr) -> hir.HExpr:
+    if isinstance(h, hir.HIntLit):
+        return hir.HIntLit(h.ty, h.span, h.value)
+    if isinstance(h, hir.HLocalRef):
+        return hir.HLocalRef(h.ty, h.span, h.local)
+    if isinstance(h, hir.HCoerce):
+        return hir.HCoerce(h.ty, h.span, clone_index(h.expr), h.kind, h.checked)
+    raise ValueError("clone_index on a computed index")
 
 
 def clone_place(h: hir.HExpr) -> hir.HExpr:
@@ -807,10 +895,7 @@ def clone_place(h: hir.HExpr) -> hir.HExpr:
     if isinstance(h, hir.HField):
         return hir.HField(h.ty, h.span, clone_place(h.base), h.index, h.name)
     if isinstance(h, hir.HIndex):
-        idx = h.index
-        if isinstance(idx, hir.HIntLit):
-            idx = hir.HIntLit(idx.ty, idx.span, idx.value)
-        return hir.HIndex(h.ty, h.span, clone_place(h.base), idx)
+        return hir.HIndex(h.ty, h.span, clone_place(h.base), clone_index(h.index), h.reported)
     if isinstance(h, hir.HDeref):
         return hir.HDeref(h.ty, h.span, clone_place(h.base))
     raise ValueError("clone_place on a non-place")
@@ -906,6 +991,9 @@ class Checker:
         # (code, file, start, end) of errors that lookups repeated on the
         # same expression (type_path is asked more than once) report once.
         self.reported_once: set[tuple[str, str, int, int]] = set()
+        # The parameters declared so far while a signature is evaluated, for
+        # `i: xs.Index` (decisions D-122); None outside signatures.
+        self.sig_params: dict[str, T.Type] | None = None
         self.structs: list[T.StructType] = []
         # User enums and the built-in Option/Result instances (D-067), in
         # creation order; ``nominals`` lists user structs and enums in
@@ -928,6 +1016,9 @@ class Checker:
         self.layout_ready = False
         self.has_recursive_struct = False
         self.too_large_reported: set[str] = set()
+        # False once an error was left to a P005 already reported for a
+        # constant index past an array's end (``hir.HProgram.lowerable``).
+        self.lowerable = True
         # Consts whose cycle was reported (T018): one error per cycle, even
         # though the type evaluator may look at the cyclic name twice.
         self.cycle_reported: set[str] = set()
@@ -1028,7 +1119,8 @@ class Checker:
             if esym.hext is not None:
                 externs.append(esym.hext)
         return hir.HProgram(functions=functions, externs=externs, structs=list(self.structs),
-                            main=self.main, link_libs=list(self.link_libs), enums=list(self.enums))
+                            main=self.main, link_libs=list(self.link_libs), enums=list(self.enums),
+                            lowerable=self.lowerable)
 
     def collect_module_fns(self, ms: R.ModuleScope) -> None:
         """The fns and externs of module ``ms``, in source order."""
@@ -1700,6 +1792,8 @@ class Checker:
                 return None
             if is_err(base):
                 return ERR
+            if e.name == "Index" and isinstance(base, T.ArrayType) and base.length > 0:
+                return T.RangeType(T.USIZE, 0, base.length)  # decisions D-122
             if is_nominal(base):
                 assert isinstance(base, (T.StructType, T.EnumType))
                 asym = base.assoc.get(e.name)
@@ -1738,7 +1832,51 @@ class Checker:
             return True
         if isinstance(e, TYPE_EXPR_NODES):
             return True
+        if isinstance(e, ast.Call) and self.is_range_ctor(e, owner, scope):
+            return True
         return False
+
+    def index_base_value(self, e: ast.Expr, scope: R.LocalScope | None) -> T.Type | None:
+        """The type of the local or parameter ``xs`` in a type ``xs.Index``
+        (D-122), or None if ``e`` names no value: a local of ``scope``, or a
+        parameter declared before the type in a signature (``sig_params``);
+        also a field path of one (``b.data.Index``, through references; ERR
+        after N003 / N008 for a missing or private field)."""
+        e = unparen(e)
+        if isinstance(e, ast.Field):
+            bt = self.index_base_value(e.base, scope)
+            if bt is None or is_err(bt):
+                return bt
+            while isinstance(bt, T.RefType):
+                bt = bt.pointee
+            if isinstance(bt, T.StructType):
+                idx = bt.field_index(e.name)
+                if idx is not None:
+                    if not self.field_visible(bt, idx):
+                        self.report_private_field(bt, idx, e.name_span)
+                        return ERR
+                    return bt.fields[idx].ty
+            elif isinstance(bt, T.TupleType) and e.name.isdigit():
+                k = int(e.name)
+                if k < len(bt.elems):
+                    return bt.elems[k]
+            elif (isinstance(bt, T.ArrayType) or isinstance(bt, T.SliceType)) and e.name == "len":
+                return T.USIZE
+            self.error("N003", f"no field `{e.name}` on type `{bt}`", e.name_span, label="unknown field")
+            return ERR
+        if not isinstance(e, ast.Name):
+            return None
+        if scope is not None:
+            entry = scope.lookup(e.ident)
+            if isinstance(entry, hir.HLocal):
+                return entry.ty
+            if entry is not None:
+                return None
+        if self.sig_params is not None:
+            t = self.sig_params.get(e.ident)
+            if t is not None:
+                return t
+        return None
 
     def eval_type(self, e: ast.Expr, owner: T.Type | None,
                   scope: R.LocalScope | None) -> T.Type:
@@ -1753,7 +1891,15 @@ class Checker:
                 if msym is None:
                     return ERR
                 return self.symbol_type(msym, e.span, source_text(e.span))
+            if e.name == "Index":
+                vt = self.index_base_value(e.base, scope)
+                if vt is not None:
+                    if is_err(vt):
+                        return ERR
+                    return self.index_type(vt, e.span, source_text(e.base.span))
             base = self.type_path(e.base, owner, scope)
+            if base is not None and not is_err(base) and e.name == "Index" and not is_nominal(base):
+                return self.index_type(base, e.span, source_text(e.base.span))
             if base is None:
                 root = unparen(e.base)
                 while isinstance(root, ast.Field):
@@ -1871,9 +2017,84 @@ class Checker:
             self.error("T015", f"`@{e.name}` is not supported yet (phase 4)", e.span)
             return ERR
         if isinstance(e, ast.Call):
+            if self.is_range_ctor(e, owner, scope):
+                return self.eval_range_type(e, owner, scope)
             self.error("T015", "type constructors (generic types) arrive in phase 4", e.span)
             return ERR
         self.error("N005", "expected a type, found an expression", e.span, label="not a type")
+        return ERR
+
+    def is_range_ctor(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> bool:
+        """``Range(...)`` naming the built-in type constructor (no user
+        declaration named ``Range`` in scope)."""
+        callee = unparen(e.callee)
+        return (isinstance(callee, ast.Name) and callee.ident == "Range"
+                and not self.name_exists("Range", owner, scope))
+
+    def eval_range_type(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> T.Type:
+        """``Range(T, lo, hi)`` (spec 3; phase 3b, decisions D-120): ``T`` an
+        integer type, ``lo`` and ``hi`` integer constants (comptime arrives
+        in phase 4) with ``T.MIN <= lo < hi <= T.MAX + 1``."""
+        if len(e.args) != 3:
+            self.error("T002", f"`Range` takes 3 arguments (a type and two bounds) but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected `Range(T, lo, hi)`")
+            return ERR
+        base = self.eval_type(e.args[0], owner, scope)
+        lo = self.range_bound(e.args[1], owner, scope)
+        hi = self.range_bound(e.args[2], owner, scope)
+        if is_err(base) or lo is None or hi is None:
+            return ERR
+        if not isinstance(base, T.IntType):
+            self.error("T001", f"`Range` takes an integer type, found `{base}`", e.args[0].span,
+                       label="expected an integer type", help="write `Range(u8, 0, 10)` (decisions D-120)")
+            return ERR
+        if lo >= hi or lo < base.min or hi > base.max + 1:
+            self.error("T004", f"`Range({base}, {lo}, {hi})` has no values in `{base}`" if lo >= hi
+                       else f"the bounds of `Range({base}, {lo}, {hi})` exceed `{base}`", e.span,
+                       label=f"needs {base.min} <= lo < hi <= {base.max + 1}",
+                       help="`Range(T, lo, hi)` holds the values of `T` from `lo` up to, but not including, "
+                            "`hi` (decisions D-120)")
+            return ERR
+        return T.RangeType(base, lo, hi)
+
+    def range_bound(self, e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None) -> int | None:
+        """A bound of ``Range(T, lo, hi)``: an integer constant (any integer
+        type or untyped).  None after reporting an error."""
+        bc = BodyChecker(self, None, None, owner, True)
+        if scope is not None:
+            bc.scope = R.LocalScope(scope)
+        h = bc.operand_value(e, None)
+        if is_err(h.ty):
+            return None
+        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or isinstance(h.ty, T.IntType)):
+            return h.value
+        self.error("T001", f"the bounds of `Range` must be integer constants, found `{h.ty}`", e.span,
+                   label="expected an integer constant",
+                   help="comptime-computed bounds arrive in phase 4 (decisions D-120)")
+        return None
+
+    def index_type(self, base: T.Type, span: Span, what: str) -> T.Type:
+        """``xs.Index`` (spec 5.3; decisions D-122) for a value or type
+        ``what`` of type ``base``: ``Range(usize, 0, N)`` for an array
+        ``[N]T`` (also through references); a slice's is a dependent type
+        (it depends on the slice's run-time length), deferred."""
+        t = base
+        while isinstance(t, T.RefType):
+            t = t.pointee
+        if isinstance(t, T.ArrayType):
+            if t.length == 0:
+                self.error("T015", f"`{what}.Index` of `{t}` has no values", span,
+                           label="an empty array has no index")
+                return ERR
+            return T.RangeType(T.USIZE, 0, t.length)
+        if isinstance(t, T.SliceType):
+            self.error("T015", f"`{what}.Index` of the slice type `{t}` is not supported", span,
+                       label="a slice's length is only known at run time",
+                       help="`xs.Index` of a slice would be a type depending on a run-time value; test the index "
+                            "instead (`if i < xs.len { xs[i] }`), or use `xs.get(i)` (decisions D-122)")
+            return ERR
+        self.error("N004", f"no associated item named `Index` in `{t}`", span, label="not found",
+                   help="`xs.Index` is the index type of an array `xs` (decisions D-122)")
         return ERR
 
     def eval_fn_type(self, e: ast.FnTypeExpr, owner: T.Type | None,
@@ -1994,10 +2215,14 @@ class Checker:
                             span=d.span, is_unsafe=d.is_unsafe, is_pub=d.is_pub, is_export=False,
                             owner=owner)
         seen: dict[str, Span] = {}
+        saved_sig = self.sig_params
+        self.sig_params = {}  # `i: xs.Index` names an earlier parameter (D-122)
         for p in d.params:
             if p.is_comptime:
                 self.error("T015", "`comptime` parameters arrive in phase 4", p.span)
             ty = self.eval_type(p.ty, owner, None)
+            if p.name not in self.sig_params:
+                self.sig_params[p.name] = ty
             if p.name in seen:
                 R.report_duplicate(p.name, p.name_span, seen[p.name], self.diags)
             else:
@@ -2013,6 +2238,7 @@ class Checker:
         if d.ret is not None:
             hfn.ret = self.eval_type(d.ret, owner, None)
             self.check_type_size(hfn.ret, d.ret.span)
+        self.sig_params = saved_sig
         if owner is not None and len(d.params) > 0 and d.params[0].name == "self":
             t0 = hfn.params[0].ty
             if t0 == owner:
@@ -2129,6 +2355,8 @@ class Checker:
             help = "a Charmi `fn` value cannot be passed to C; `extern \"c\" fn` types arrive in phase 6 (decisions D-090)"
         elif isinstance(ty, T.SliceType) or (isinstance(ty, T.RefType) and isinstance(ty.pointee, T.ArrayType)):
             help = "pass the data pointer (`s.ptr`, a `*T`) and the length separately (decisions D-055)"
+        elif isinstance(ty, T.RangeType):
+            help = f"C code cannot promise the bounds of `{ty}`: use `{ty.base}` (decisions D-120)"
         self.error("T001", f"type `{ty}` is not FFI-safe", span, label="not FFI-safe", help=help)
 
     # -- bodies --------------------------------------------------------------
@@ -2299,6 +2527,11 @@ class BodyChecker:
             return R.ConstValue("error", ERR)
         if isinstance(h, hir.HIntLit):
             return R.ConstValue("int", h.ty, int_value=h.value)
+        if (isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.ty, T.RangeType)
+                and isinstance(h.expr, hir.HIntLit)):
+            # `const SEVEN: Digit = 7`: an integer constant checked against
+            # the range once, here (T004 otherwise; decisions D-120).
+            return R.ConstValue("int", h.ty, int_value=h.expr.value)
         if isinstance(h, hir.HFloatLit):
             return R.ConstValue("float", h.ty, float_value=h.value)
         if isinstance(h, hir.HBoolLit):
@@ -2343,6 +2576,10 @@ class BodyChecker:
             # spec 3.4: `T` to `?T` is `Some(x)` (decisions D-067).
             inner = self.coerce(h, target.args[0])
             return hir.HMakeEnum(target, h.span, T.SOME_VARIANT, inner)
+        if isinstance(target, T.RangeType) or isinstance(src, T.RangeType):
+            r = self.coerce_range(h, target)
+            if r is not None:
+                return r
         if is_comptime_int(src):
             if isinstance(target, T.IntType) and isinstance(h, hir.HIntLit):
                 if not target.contains(h.value):
@@ -2410,6 +2647,33 @@ class BodyChecker:
                    label=f"expected `{target}`", help=help)
         return h
 
+    def coerce_range(self, h: hir.HExpr, target: T.Type) -> hir.HExpr | None:
+        """The coercions of ``Range`` types (spec 3.4; phase 3b, decisions
+        D-120), or None if ``h`` does not coerce to ``target`` this way:
+        ``Range(T, a, b)`` to ``T`` and to a wider ``Range(T, c, d)`` (no
+        check); a ``T`` (or a narrower-or-other ``Range`` of ``T``) to
+        ``Range(T, lo, hi)`` with a proof on CIR (P008, ``checked``); an
+        integer constant to a ``Range`` that contains it (else T004)."""
+        src = h.ty
+        if isinstance(src, T.RangeType):
+            if isinstance(target, T.IntType) and target == src.base:
+                return self.decay(h)
+            if isinstance(target, T.RangeType) and target.base == src.base:
+                wider = target.lo <= src.lo and src.hi <= target.hi
+                return hir.HCoerce(target, h.span, h, "range", not wider)
+            return None
+        if not isinstance(target, T.RangeType):
+            return None
+        base = target.base
+        if isinstance(h, hir.HIntLit) and (is_comptime_int(src) or src == base):
+            if not target.contains(h.value):
+                self.error("T004", f"integer {h.value} does not fit in `{target}`", h.span,
+                           label=f"out of range for `{target}` ([{target.lo}, {target.hi}))")
+            return hir.HCoerce(target, h.span, hir.HIntLit(base, h.span, h.value, h.is_char), "range")
+        if src == base:
+            return hir.HCoerce(target, h.span, h, "range", True)
+        return None
+
     def coerces_to(self, h: hir.HExpr, target: T.Type) -> bool:
         """True if ``coerce(h, target)`` succeeds by the implicit coercions
         of spec 3.4 (used to decide whether a value coerces to the payload of
@@ -2421,6 +2685,14 @@ class BodyChecker:
         if (isinstance(target, T.EnumType) and target.builtin == "Option"
                 and self.coerces_to(h, target.args[0])):
             return True
+        if isinstance(src, T.RangeType):
+            if isinstance(target, T.IntType):
+                return target == src.base
+            return isinstance(target, T.RangeType) and target.base == src.base
+        if isinstance(target, T.RangeType):
+            if isinstance(h, hir.HIntLit) and (is_comptime_int(src) or src == target.base):
+                return True
+            return src == target.base
         if is_comptime_int(src):
             return isinstance(target, T.IntType) and isinstance(h, hir.HIntLit)
         if is_comptime_float(src):
@@ -2512,7 +2784,7 @@ class BodyChecker:
         """Give a ``comptime_int`` constant a runtime type: ``expected`` if it is
         an integer type, else ``i32`` (decisions D-003)."""
         if is_comptime_int(h.ty):
-            if isinstance(expected, T.IntType):
+            if isinstance(expected, T.IntType) or isinstance(expected, T.RangeType):
                 return self.coerce(h, expected)
             return self.coerce(h, T.I32)
         if is_comptime_float(h.ty):
@@ -2547,7 +2819,27 @@ class BodyChecker:
         """Moving out through a dereference is L011 (D-013); otherwise every
         linear struct along the field path must belong to the current fn
         (L007, D-011 / D-026).  ``matched``: the move is a by-value `match`
-        (or `?`) on the place ``h`` (D-069)."""
+        (or `?`) on the place ``h`` (D-069).  An element of a slice is
+        behind a borrow (L011), one of an array chosen at run time cannot be
+        moved out alone (T015, D-119)."""
+        if slice_elem_on_path(h):
+            what = "linear value" if T.is_linear(h.ty) else "value"
+            self.error("L011", f"cannot move {what} `{path_str(h)}` (type `{h.ty}`) out of a slice", h.span,
+                       label="moved out of a borrowed place",
+                       help="a slice `[]T` borrows its elements: borrow the element (`&s[i]`) instead "
+                            "(decisions D-013, D-119)")
+            return False
+        if reported_index_on_path(h):
+            # No such element: the P005 at its index is the only error, and
+            # the HIR is not lowered (D-119).
+            self.c.lowerable = False
+            return False
+        if runtime_index_on_path(h):
+            self.error("T015", f"cannot move `{path_str(h)}` (type `{h.ty}`) out of an array element chosen at "
+                       "run time", h.span, label="element moved out here",
+                       help="only elements with a constant index can be moved out one by one; borrow it "
+                            "(`&xs[i]`), or take every element with `for x in xs` (decisions D-119)")
+            return False
         cur = h
         while isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
             cur = cur.base
@@ -2595,9 +2887,22 @@ class BodyChecker:
     # -- typed sub-expression helpers ---------------------------------------
 
     def operand_value(self, e: ast.Expr, hint: T.Type | None) -> hir.HExpr:
-        """Check ``e`` as a by-value operand; constants stay ``comptime_int``."""
+        """Check ``e`` as a by-value operand; constants stay ``comptime_int``.
+        A ``Range(T, lo, hi)`` value is used as its ``T`` (``decay``)."""
         h = self.check_expr(e, hint)
-        return self.use_value(h)
+        return self.decay(self.use_value(h))
+
+    def decay(self, h: hir.HExpr) -> hir.HExpr:
+        """A ``Range(T, lo, hi)`` value used as an integer: the coercion to
+        ``T`` (spec 3.4; phase 3b, decisions D-120).  Operators, integer
+        methods, casts, indexes and comparisons see the integer; the range
+        analysis still knows its interval."""
+        ty = h.ty
+        if not isinstance(ty, T.RangeType):
+            return h
+        if isinstance(h, hir.HCoerce) and h.kind == "range" and h.expr.ty == ty.base:
+            return h.expr  # `T -> Range -> T`
+        return hir.HCoerce(ty.base, h.span, h, "range")
 
     def expr_to(self, e: ast.Expr, ty: T.Type) -> hir.HExpr:
         h = self.check_expr(e, ty)
@@ -2784,6 +3089,9 @@ class BodyChecker:
         return lit
 
     def const_to_expr(self, v: R.ConstValue, span: Span, name: str) -> hir.HExpr:
+        if v.kind == "int" and isinstance(v.ty, T.RangeType):
+            # A constant of a `Range` type: its integer, known in range (D-120).
+            return hir.HCoerce(v.ty, span, hir.HIntLit(v.ty.base, span, v.int_value), "range")
         if v.kind == "int" and v.ty is not None:
             return hir.HIntLit(v.ty, span, v.int_value)
         if v.kind == "float" and v.ty is not None:
@@ -3617,6 +3925,7 @@ class BodyChecker:
             else:
                 h = self.expr_infer(a)
                 if variadic:
+                    h = self.decay(h)  # a `Range` value is passed as its integer (D-120)
                     self.check_variadic_arg(h)
             args.append(h)
             i += 1
@@ -3703,6 +4012,8 @@ class BodyChecker:
             self.infer_unused_args(e.args)  # checked, but never evaluated
             return recv  # the receiver diverges (D-063)
         cur = self.auto_deref(recv)
+        if isinstance(cur.ty, T.RangeType):
+            cur = self.decay(cur)  # integer methods on a `Range` value (D-120)
         st = cur.ty
         if isinstance(st, T.RawPtrType):
             return self.check_ptr_method(e, callee, cur, st)
@@ -3918,6 +4229,8 @@ class BodyChecker:
             return f"`{cap}` is captured by value, and captures are read-only"
         if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
             return f"`{path_str(h)}` is part of a slice, whose fields are read-only"
+        if isinstance(h, hir.HIndex) and isinstance(h.base.ty, T.SliceType):
+            return f"`{path_str(h)}` is an element of a slice `{h.base.ty}`, a shared borrow (decisions D-119)"
         if isinstance(h, hir.HField) and self.foreign_linear_struct(h.base.ty):
             return f"`{path_str(h)}` is a field of the linear type `{h.base.ty}`, read-only outside its module"
         if isinstance(h, hir.HField) or isinstance(h, hir.HIndex):
@@ -3975,6 +4288,8 @@ class BodyChecker:
         """None if the place ``h`` (which holds a `&mut`) is not reached
         through a shared reference or a const pointer, so the `&mut` in it
         may be written through or reborrowed mutably; else the reason."""
+        if slice_elem_on_path(h):
+            return f"`{path_str(h)}` is a `&mut` inside a slice, a shared borrow (decisions D-119)"
         d = self.shared_deref_of(h)
         if d is None:
             return None
@@ -4316,8 +4631,8 @@ class BodyChecker:
         want = INT_OP_METHODS[name]
         if len(e.args) != want:
             plural = "argument" if want == 1 else "arguments"
-            self.error("T002", f"`{name}` takes {want} {plural} but {len(e.args)} were given", e.span,
-                       label=f"expected {want} {plural}")
+            self.error("T002", f"`{name}` takes {want} {plural} but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label=f"expected {want} {plural}")
             self.infer_args(e.args)
             return self.err_expr(e.span)
         lhs = self.use_value(cur)
@@ -4457,7 +4772,8 @@ class BodyChecker:
             plural = "s"
             if want == 1:
                 plural = ""
-            self.error("T002", f"`{name}` takes {want} argument{plural} but {len(e.args)} were given", e.span,
+            self.error("T002", f"`{name}` takes {want} argument{plural} but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span,
                        label=f"expected {want} argument{plural}")
             self.infer_args(e.args)
             return self.err_expr(e.span)
@@ -5067,6 +5383,11 @@ class BodyChecker:
         h = self.operand_value(e.expr, None)
         if is_err(target) or is_err(h.ty):
             return self.err_expr(e.span)
+        if isinstance(target, T.RangeType):
+            self.error("T012", f"`as` cannot convert to the range type `{target}`", e.span, label="invalid cast",
+                       help=f"a `{target.base}` becomes a `{target}` by a coercion the range analysis proves: "
+                            f"`let r: {target} = x` after testing `x` (decisions D-120)")
+            return self.err_expr(e.span)
         src = h.ty
         if is_never(src):
             return hir.HCoerce(target, h.span, h, "never")
@@ -5106,8 +5427,16 @@ class BodyChecker:
         (spec 5.2; decisions D-025, D-056, D-060, D-062)."""
         src = h.ty
         if isinstance(src, T.IntType) and isinstance(target, T.IntType):
+            rt = range_source(h)
+            if (not lossless_widening(src, target) and rt is not None and target.contains(rt.lo)
+                    and target.contains(rt.hi - 1)):
+                # Every value of the `Range` fits: lossless (decisions D-120).
+                return hir.HCast(target, e.span, h)
             if not lossless_widening(src, target):
-                self.error("T012", f"`{src} as {target}` may lose information", e.span,
+                shown: T.Type = src
+                if rt is not None:
+                    shown = rt  # the `Range` the value came from (D-120)
+                self.error("T012", f"`{shown} as {target}` may lose information", e.span,
                            label="not a lossless widening",
                            help=f"`as` only widens; narrow with `{target}.try_from(x)` (a `?{target}`) or "
                                 f"`x.truncate({target})` (wraps) (spec 5.2, decisions D-072)")
@@ -5364,7 +5693,9 @@ class BodyChecker:
                 root = place_root_value(h)
             if root is not None and not is_literal(root):
                 stmts.append(hir.HExprStmt(root.span, root))
-        if len(stmts) == 0:
+        if isinstance(last, hir.HCoerce) and last.kind == "never":
+            last = last.expr  # `return 9`, not the `usize` index it was coerced to
+        if len(stmts) == 0 and is_never(last.ty):
             return last
         return hir.HBlock(T.NEVER, span, stmts, last, span, False)
 
@@ -5382,25 +5713,20 @@ class BodyChecker:
             idx = idx0 if idx0 is not None else self.index_operand(e.index)
             if is_err(idx.ty):
                 return self.err_expr(e.span)
-            if isinstance(idx, hir.HIntLit):
-                if idx.value >= bt.length:
-                    self.error("P005", f"index {idx.value} is out of bounds for `{bt}`", idx.span,
-                               label=f"the array has {bt.length} element{'' if bt.length == 1 else 's'}")
-                return hir.HIndex(bt.elem, e.span, cur, idx)
-            self.error("P005", f"index into `{bt}` is not proven in range", idx.span,
-                       label="may be out of bounds",
-                       help="use `xs.get(i)`, which returns a `?&T`, or a constant index (range analysis "
-                            "arrives in phase 3; decisions D-057, D-072)")
+            if isinstance(idx, hir.HIntLit) and idx.value >= bt.length:
+                # Never provable: reported here, whatever the range analysis
+                # would find (like a constant zero divisor, D-114, D-119).
+                self.error("P005", f"index {idx.value} is out of bounds for `{bt}`", idx.span,
+                           label=f"the array has {bt.length} element{'' if bt.length == 1 else 's'}")
+                return hir.HIndex(bt.elem, e.span, cur, idx, True)
+            # A constant index below N is a static element; a runtime one is
+            # proven by the range analysis on CIR (P005, decisions D-119).
             return hir.HIndex(bt.elem, e.span, cur, idx)
         if isinstance(bt, T.SliceType):
             idx = idx0 if idx0 is not None else self.index_operand(e.index)
             if is_err(idx.ty):
                 return self.err_expr(e.span)
-            self.error("P005", f"index into the slice `{bt}` is not proven in range", idx.span,
-                       label="the slice length is only known at run time",
-                       help="use `xs.get(i)`, which returns a `?&T` (range analysis arrives in phase 3); inside `unsafe`, "
-                            "`*xs.ptr.add(i)` reads an element (decisions D-058)")
-            return self.err_expr(e.span)
+            return hir.HIndex(bt.elem, e.span, cur, idx)  # proven on CIR (P005, D-119)
         self.expr_infer(e.index)
         help = None
         if isinstance(bt, T.RawPtrType):
@@ -5410,8 +5736,11 @@ class BodyChecker:
         return self.err_expr(e.span)
 
     def check_slice(self, e: ast.SliceExpr) -> hir.HExpr:
-        """``xs[a..b]`` on an array with constant ``a <= b <= N`` gives a
-        ``[]T`` borrowing ``xs`` (decisions D-058); anything else is P005."""
+        """``xs[a..b]`` gives a ``[]T`` borrowing ``xs`` (decisions D-058):
+        constant bounds of an array are checked here (P005 if ``a <= b <= N``
+        fails), any other bounds -- and every slicing of a slice -- carry the
+        obligation ``a <= b <= xs.len`` that the range analysis discharges on
+        CIR (P005, phase 3b, decisions D-119)."""
         base = self.check_expr(e.base, None)
         lo: hir.HExpr | None = None
         hi: hir.HExpr | None = None
@@ -5434,43 +5763,36 @@ class BodyChecker:
                 if lo is not None:
                     before.append(lo)
                 return self.diverging_after(before, hi, e.span)
+        sty: T.Type = bt
+        if isinstance(bt, T.ArrayType) or isinstance(bt, T.SliceType):
+            sty = T.SliceType(bt.elem, False)
         if isinstance(bt, T.SliceType):
             whole = (lo is None or (isinstance(lo, hir.HIntLit) and lo.value == 0)) and hi is None
             if whole:
                 return cur  # `s[..]` / `s[0..]` is `s`
-            self.error("P005", f"slice bounds for `{bt}` are not proven in range", e.span,
-                       label="the slice length is only known at run time",
-                       help="use `s.slice(a, b)`, which returns a `?[]T` (range analysis arrives in phase 3; "
-                            "decisions D-058, D-072)")
-            return self.err_expr(e.span)
+            return hir.HSubslice(sty, e.span, cur, lo, hi)  # proven on CIR (P005, D-119)
         if not isinstance(bt, T.ArrayType):
             self.error("T007", f"type `{base.ty}` cannot be sliced", e.span, label="not an array or slice")
-            return self.err_expr(e.span)
-        a = 0
-        b = bt.length
-        if lo is not None:
-            if not isinstance(lo, hir.HIntLit):
-                self.error("P005", f"slice start for `{bt}` is not proven in range", lo.span,
-                           label="may be out of bounds",
-                           help="use constant bounds for now (range analysis arrives in phase 3; decisions D-058)")
-                return self.err_expr(e.span)
-            a = lo.value
-        if hi is not None:
-            if not isinstance(hi, hir.HIntLit):
-                self.error("P005", f"slice end for `{bt}` is not proven in range", hi.span,
-                           label="may be out of bounds",
-                           help="use constant bounds for now (range analysis arrives in phase 3; decisions D-058)")
-                return self.err_expr(e.span)
-            b = hi.value
-        if a > b or b > bt.length:
-            self.error("P005", f"slice bounds {a}..{b} are out of range for `{bt}`", e.span,
-                       label=f"needs {a} <= {b} <= {bt.length}")
             return self.err_expr(e.span)
         if not hir.is_place(cur) and T.is_linear(bt):
             self.report_linear_temp_borrow(cur)
             return self.err_expr(e.span)
         ref = hir.HAddrOf(T.RefType(bt, False), e.span, cur, False)
-        return hir.HMakeSlice(T.SliceType(bt.elem, False), e.span, ref, a, b - a)
+        if (lo is not None and not isinstance(lo, hir.HIntLit)) or (hi is not None and not isinstance(hi, hir.HIntLit)):
+            return hir.HSubslice(sty, e.span, ref, lo, hi)  # proven on CIR (P005, D-119)
+        a = 0
+        b = bt.length
+        if lo is not None and isinstance(lo, hir.HIntLit):
+            a = lo.value
+        if hi is not None and isinstance(hi, hir.HIntLit):
+            b = hi.value
+        if a > b or b > bt.length:
+            # Never provable: reported here; the empty slice at the start
+            # stands in for it (no obligation on CIR, D-119).
+            self.error("P005", f"slice bounds {a}..{b} are out of range for `{bt}`", e.span,
+                       label=f"needs {a} <= {b} <= {bt.length}")
+            return hir.HMakeSlice(sty, e.span, ref, 0, 0)
+        return hir.HMakeSlice(sty, e.span, ref, a, b - a)
 
     def check_bit_cast(self, e: ast.BuiltinCall) -> hir.HExpr:
         """``@bit_cast(T, x)``: unsafe reinterpretation of plain data of the
@@ -5827,7 +6149,13 @@ class BodyChecker:
                        help="`for i in a..b` counts over integers; iterate over an array or slice with "
                             "`for x in xs` (decisions D-079, D-080)")
             ty = ERR
-        return self.finish_for(e, kw, "range", None, lo, hi, ty, "value", False)
+        var_ty: T.Type = ty
+        if (isinstance(ty, T.IntType) and isinstance(lo, hir.HIntLit) and isinstance(hi, hir.HIntLit)
+                and lo.value < hi.value):
+            # Constant bounds: the loop variable is a `Range(T, lo, hi)`
+            # (spec 9.6, decisions D-122).
+            var_ty = T.RangeType(ty, lo.value, hi.value)
+        return self.finish_for(e, kw, "range", None, lo, hi, ty, "value", False, var_ty)
 
     def check_for_each(self, e: ast.For, it: ast.Expr, kw: Span) -> hir.HExpr:
         """``for x in xs`` / ``for (i, x) in xs.enumerate()`` over an array
@@ -5966,11 +6294,17 @@ class BodyChecker:
         return hir.HBlock(T.NEVER, e.span, stmts, None, e.span, False)
 
     def finish_for(self, e: ast.For, kw: Span, kind: str, iterable: hir.HExpr | None, lo: hir.HExpr | None,
-                   hi: hir.HExpr | None, elem: T.Type, mode: str, is_enumerate: bool) -> hir.HExpr:
+                   hi: hir.HExpr | None, elem: T.Type, mode: str, is_enumerate: bool,
+                   var_ty: T.Type | None = None) -> hir.HExpr:
         """Bind the loop pattern (per iteration, like a `let`) and check the
-        body in a new scope with the loop as `break`/`continue` target."""
+        body in a new scope with the loop as `break`/`continue` target.
+        ``var_ty``: the loop variable's type of a range loop, if it is not
+        ``elem`` (a ``Range``, D-122)."""
         node = hir.HFor(T.VOID, e.span, kind, iterable, lo, hi, elem, None, None, mode,  # type: ignore[arg-type]
-                        None, kw)
+                        None, kw, var_ty)
+        pat_ty = elem
+        if var_ty is not None:
+            pat_ty = var_ty
         saved_scope = self.scope
         self.scope = R.LocalScope(saved_scope)
         p = e.pattern
@@ -5995,9 +6329,9 @@ class BodyChecker:
                 self.bind_error_names(p)
         else:
             saved = self.begin_pattern(None)
-            pat = self.check_pat(p, elem, mode)
+            pat = self.check_pat(p, pat_ty, mode)
             self.end_pattern(saved)
-            self.check_irrefutable(p, pat, elem, "`for`")
+            self.check_irrefutable(p, pat, pat_ty, "`for`")
         node.pattern = pat
         node.index_pat = index_pat
         self.loops.append(LoopCtx(node, False, None, len(self.block_defers)))
@@ -6407,6 +6741,10 @@ class BodyChecker:
         if s.ty is not None:
             ann = self.eval_type(s.ty)
         init = self.let_init(s.value, ann, None)
+        if ann is None:
+            # A `var` changes: without an annotation it holds the integer of
+            # a `Range` initializer, not the `Range` (decisions D-120).
+            init = self.decay(init)
         ty = init.ty
         if ann is not None:
             ty = ann
@@ -6563,7 +6901,10 @@ class BodyChecker:
         if v.kind == "error":
             return hir.HPatWild(span, ERR)
         if v.kind == "int" and v.ty is not None:
-            return self.int_pattern(v.int_value, v.ty, None, span, ty)
+            lit_ty = v.ty
+            if isinstance(lit_ty, T.RangeType):
+                lit_ty = lit_ty.base  # a `Range` constant matches as its integer (D-120)
+            return self.int_pattern(v.int_value, lit_ty, None, span, ty)
         if v.kind == "bool":
             return self.bool_pattern(v.bool_value, span, ty)
         if v.kind == "type":
@@ -6577,6 +6918,18 @@ class BodyChecker:
                     ty: T.Type) -> hir.HPattern:
         if is_err(ty):
             return hir.HPatWild(span, ERR)
+        if isinstance(ty, T.RangeType):
+            # A `Range(T, lo, hi)` matches the literals of `T` in its bounds
+            # (decisions D-120).
+            if not is_comptime_int(lit_ty) and lit_ty != ty.base:
+                self.error("T001", f"mismatched types: expected `{ty}`, found `{lit_ty}`", span,
+                           label=f"expected `{ty}`")
+                return hir.HPatWild(span, ERR)
+            if not ty.contains(value):
+                self.error("T004", f"integer {value} does not fit in `{ty}`", span,
+                           label=f"out of range for `{ty}` ([{ty.lo}, {ty.hi}))")
+                return hir.HPatWild(span, ERR)
+            return hir.HPatLit(span, ty, value)
         if not isinstance(ty, T.IntType):
             self.error("T001", f"mismatched types: expected `{ty}`, found an integer pattern", span,
                        label=f"expected `{ty}`")
@@ -7436,6 +7789,13 @@ class BodyChecker:
                 self.error("L005", f"assignment through a reference would overwrite the linear value in "
                            f"`{path_str(target)}`", s.span, label="old value would be destroyed implicitly",
                            help="linear values behind references cannot be replaced by assignment (decisions D-026)")
+            elif T.is_linear(target.ty) and reported_index_on_path(target):
+                self.c.lowerable = False  # no such element: only the P005 (D-119)
+            elif T.is_linear(target.ty) and runtime_index_on_path(target):
+                self.error("L005", f"assignment to an element chosen at run time would overwrite the linear value "
+                           f"in `{path_str(target)}`", s.span, label="old value would be destroyed implicitly",
+                           help="which element is replaced is only known at run time, so its old value cannot be "
+                                "consumed first; use a constant index (decisions D-119)")
             return [hir.HAssign(s.span, target, value)]
         if s.op not in COMPOUND_OPS:
             self.error("T015", f"assignment operator `{s.op}` is not supported", s.span)
@@ -7447,11 +7807,14 @@ class BodyChecker:
                        help="assign the result explicitly: `p = p op v` (decisions D-025)")
             self.expr_infer(s.value)
             return []
-        lhs = self.use_value(clone_place(target))
-        hint = target.ty if (is_int(target.ty) or is_float(target.ty)) else None
+        lhs = self.decay(self.use_value(clone_place(target)))
+        hint = lhs.ty if (is_int(lhs.ty) or is_float(lhs.ty)) else None
         rhs = self.operand_value(s.value, hint)
         op_span = s.op_span if s.op_span is not None else s.span
-        value = self.binary_op(op, lhs, rhs, s.span, op_span, target.ty, s)
+        expect = target.ty
+        if isinstance(expect, T.RangeType):
+            expect = expect.base
+        value = self.binary_op(op, lhs, rhs, s.span, op_span, expect, s)
         value = self.coerce(value, target.ty)
         return [hir.HAssign(s.span, target, value, compound=True)]
 

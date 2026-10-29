@@ -41,6 +41,16 @@ Model (MIR-like):
   compiler-generated and safe by construction (a ``for`` counter's
   increment, the division of ``checked_div`` after its tests): it carries
   no obligation.
+* Phase 3b (decisions D-119..D-123): an index written in the source with
+  a runtime index (or into a slice) is an ``IndexRef`` with a
+  ``BoundsSite`` -- a reference to the element, through which lowering
+  reads, writes or borrows it (``*e``); the reference to the array is a
+  ``Ref`` of the matching mutability -- and a slicing ``xs[a..b]`` a
+  ``MakeSlice`` with a site and its ``end``: their obligations (P005) are
+  discharged by the range analysis.  A constant index into an array stays
+  a ``ProjIndex``.  ``Range(T, lo, hi)`` values (``types.RangeType``) are
+  integers with narrower bounds; a ``Cast`` into a ``Range`` type may carry
+  a ``BoundsSite`` (P008).
 * Phase 2e (decisions D-090..D-092): a function's address is a ``Const``
   whose value is the ``Function`` (type ``FnType``); a call through a
   function value is a ``Call`` with ``func`` None and a ``callee`` operand.
@@ -274,6 +284,22 @@ class OpSite:
 
 
 @dataclass(frozen=True)
+class BoundsSite:
+    """Where an operation with a bounds obligation was written (phase 3b,
+    decisions D-119, D-120): ``xs[i]`` (an ``IndexRef``: P005, ``span`` the
+    index expression), ``xs[a..b]`` (a ``MakeSlice``: P005, ``span`` the
+    whole slicing, ``lo_span`` / ``hi_span`` the bounds written, None when
+    omitted) or a coercion to a ``Range`` type (a ``Cast``: P008, ``span``
+    the coerced expression).  ``text`` is the indexed / coerced expression
+    as written, for messages."""
+
+    span: Span
+    text: str = ""
+    lo_span: Span | None = None
+    hi_span: Span | None = None
+
+
+@dataclass(frozen=True)
 class BinOp:
     """op: see ``hir.BINOPS`` minus "land"/"lor" (lowered to control flow).
     ``ty`` is the type of ``lhs`` (comparisons produce bool; "ptr_add" /
@@ -303,9 +329,18 @@ class UnOp:
 
 @dataclass(frozen=True)
 class Cast:
+    """``operand`` converted from ``from_ty`` to ``to_ty``.  Between an
+    integer type and a ``Range`` of it, or two ``Range`` types of one
+    integer type, the value is unchanged (no code); a cast that may leave a
+    ``Range`` type's bounds carries a ``site`` (P008, decisions D-120): the
+    range analysis must prove the operand inside them.  Without a site it
+    is safe by construction (a ``for`` counter bound to a ``Range``
+    loop variable after its test)."""
+
     operand: Operand
     from_ty: Type
     to_ty: Type
+    site: "BoundsSite | None" = None
 
 
 @dataclass(frozen=True)
@@ -346,13 +381,23 @@ class RepeatArray:
 @dataclass(frozen=True)
 class MakeSlice:
     """A slice ``ty`` (``[]T``) of ``len`` elements starting ``start``
-    elements after the address ``ptr`` holds (a ``&[N]T``, ``&T`` or raw
-    pointer).  Its loans are those of ``ptr``."""
+    elements after the address ``ptr`` holds (a ``&[N]T``, a ``[]T``, ``&T``
+    or a raw pointer).  Its loans are those of ``ptr``.
+
+    Slicing ``xs[a..b]`` written in the source (phase 3b, decisions D-119)
+    carries a ``site`` and its ``end`` operand (``b``; ``len`` is ``b - a``,
+    computed before): the range analysis must prove ``start <= end <=``
+    the length of what ``ptr`` points to (``N`` for ``&[N]T``, the slice's
+    ``len``), else P005.  ``Assign.proven`` then marks the start GEP
+    ``inbounds``.  Without a site the bounds hold by construction (the
+    tests of ``xs.slice(a, b)``, the coercion ``&[N]T -> []T``)."""
 
     ty: Type
     ptr: Operand
     start: Operand
     len: Operand
+    end: "Operand | None" = None
+    site: "BoundsSite | None" = None
 
 
 @dataclass(frozen=True)
@@ -380,13 +425,20 @@ class IndexRef:
     ``&[N]T`` ``ptr`` points to, or of the slice ``ptr`` (a ``[]T``); a
     ``&mut T`` (``ty``) into the array a ``&mut [N]T`` ``ptr`` points to
     (a ``for`` loop over ``&mut xs``, which passes a fresh reborrow of its
-    hidden reference each iteration, decisions D-080).  No bounds check:
-    lowering emits it only where ``index < len`` was tested (``xs.get(i)``,
-    ``for``).  Its loans are those of ``ptr``."""
+    hidden reference each iteration, decisions D-080), also of a ``&mut
+    [N]T`` read through a ``&T`` ``ty``.  No bounds check is ever emitted:
+    lowering emits it without a ``site`` only where ``index < len`` was
+    tested (``xs.get(i)``, ``for``), and with a ``site`` for an index
+    written in the source (``xs[i]``, phase 3b, decisions D-119), whose
+    ``index < len`` the range analysis must prove (else P005).  The
+    analysis sets ``Assign.proven`` for every ``IndexRef`` it proves in
+    range: codegen then emits an ``inbounds`` GEP.  Its loans are those of
+    ``ptr``."""
 
     ty: Type
     ptr: Operand
     index: Operand
+    site: "BoundsSite | None" = None
 
 
 @dataclass(frozen=True)
@@ -428,8 +480,11 @@ class Assign:
     (``ranges.py``, decisions D-113, D-117) when ``value`` is an integer
     "add" / "sub" / "mul" / "neg" proven free of overflow (codegen emits
     ``nsw`` for signed, ``nuw`` for unsigned types) or a "shl" / "shr" whose
-    amount is proven in ``[0, bits)`` (codegen emits no mask); False keeps
-    the plain operation."""
+    amount is proven in ``[0, bits)`` (codegen emits no mask); from phase 3b
+    (D-123) also for an ``IndexRef`` / ``TakeElem`` whose index is proven
+    below the length and a ``MakeSlice`` whose start is proven at most the
+    length (codegen emits an ``inbounds`` GEP).  False keeps the plain
+    operation."""
 
     dest: Place
     value: Rvalue
@@ -781,7 +836,10 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
     if isinstance(rv, UnOp):
         return f"{rv.op} {fmt_operand(fn, rv.operand)}"
     if isinstance(rv, Cast):
-        return f"cast {fmt_operand(fn, rv.operand)} : {rv.from_ty} -> {rv.to_ty}"
+        chk = ""
+        if rv.site is not None:
+            chk = " (checked)"
+        return f"cast {fmt_operand(fn, rv.operand)} : {rv.from_ty} -> {rv.to_ty}{chk}"
     if isinstance(rv, MakeStruct):
         return f"make_struct {rv.struct.name} (" + ", ".join(fmt_operand(fn, o) for o in rv.fields) + ")"
     if isinstance(rv, RawAddr):
@@ -794,8 +852,11 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
     if isinstance(rv, RepeatArray):
         return f"repeat_array {fmt_operand(fn, rv.operand)} ** {rv.count} : {rv.ty}"
     if isinstance(rv, MakeSlice):
+        end = ""
+        if rv.end is not None:
+            end = f" (end {fmt_operand(fn, rv.end)}, checked)"
         return (f"make_slice {fmt_operand(fn, rv.ptr)} + {fmt_operand(fn, rv.start)}, "
-                f"len {fmt_operand(fn, rv.len)} : {rv.ty}")
+                f"len {fmt_operand(fn, rv.len)}{end} : {rv.ty}")
     if isinstance(rv, MakeEnum):
         vname = T.variant_name(rv.ty, rv.variant)
         if rv.payload is None:
@@ -804,7 +865,10 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
     if isinstance(rv, Discriminant):
         return f"discriminant {fmt_place(fn, rv.place)}"
     if isinstance(rv, IndexRef):
-        return f"index_ref {fmt_operand(fn, rv.ptr)}[{fmt_operand(fn, rv.index)}] : {rv.ty}"
+        chk = ""
+        if rv.site is not None:
+            chk = " (checked)"
+        return f"index_ref {fmt_operand(fn, rv.ptr)}[{fmt_operand(fn, rv.index)}]{chk} : {rv.ty}"
     if isinstance(rv, OverflowOp):
         return f"{rv.op}_overflow {fmt_operand(fn, rv.lhs)}, {fmt_operand(fn, rv.rhs)} : {rv.ty}"
     if isinstance(rv, TakeElem):

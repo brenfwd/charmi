@@ -327,9 +327,12 @@ def fmt_iv(iv: tuple[int, int]) -> str:
 
 
 def type_bounds(ty: T.Type) -> tuple[int, int] | None:
-    """The interval of every value of ``ty`` (None if not tracked)."""
+    """The interval of every value of ``ty`` (None if not tracked); a
+    ``Range(T, lo, hi)`` holds ``[lo, hi - 1]`` (D-120)."""
     if isinstance(ty, T.IntType):
         return (ty.min, ty.max)
+    if isinstance(ty, T.RangeType):
+        return (ty.lo, ty.hi - 1)
     if isinstance(ty, T.BoolType):
         return (0, 1)
     if T.is_enum_like(ty):
@@ -361,6 +364,42 @@ def variant_code(i: int) -> int:
 
 SLICE_LEN_CODE = 4  # field 1 of a slice
 
+# Relational facts (phase 3b, decisions D-121): the key ``okey + (REL_MARK,
+# tl) + tkey`` under local ``ol`` is the *difference* ``(tl, tkey) - (ol,
+# okey)`` between two tracked places; its interval is an ordinary fact
+# (``i < n`` is the difference ``n - i`` in ``[1, ...]``), so joins, widening,
+# narrowing and preds treat it like any place.  Assigning or killing either
+# place forgets it (``kill_rel_targets`` finds the owners of facts about a
+# target through ``FunctionRanges.rel_owners``).
+REL_MARK = -1
+
+
+def rel_split(key: tuple[int, ...]) -> int:
+    """The position of ``REL_MARK`` in ``key``, or -1 for a plain place
+    (every other code, and a target's local, is non-negative)."""
+    if REL_MARK not in key:
+        return -1
+    return key.index(REL_MARK)
+
+
+def rel_key(okey: tuple[int, ...], target: tuple[int, tuple[int, ...]]) -> tuple[int, ...]:
+    """The key, under the owner's local, of ``target - owner``."""
+    return okey + (REL_MARK, target[0]) + target[1]
+
+
+def rel_target(key: tuple[int, ...]) -> tuple[int, tuple[int, ...]] | None:
+    """The target place of a relational key, or None."""
+    i = rel_split(key)
+    if i < 0:
+        return None
+    return (key[i + 1], key[i + 2:])
+
+
+def rel_into(key: tuple[int, ...], local: int, prefix: tuple[int, ...]) -> bool:
+    """``key`` is a relational fact about ``(local, prefix)`` or a part of it."""
+    t = rel_target(key)
+    return t is not None and t[0] == local and has_prefix(t[1], prefix)
+
 
 def proj_code(p: cir.Projection) -> int:
     """A projection as an int: field i -> 4i, element i -> 4i + 1, variant i
@@ -379,8 +418,11 @@ def has_prefix(key: tuple[int, ...], prefix: tuple[int, ...]) -> bool:
 
 
 def in_payload(key: tuple[int, ...]) -> bool:
-    """The place is (inside) a variant's payload: EMPTY is a value there."""
+    """The place is (inside) a variant's payload: EMPTY is a value there
+    (for a relational fact: its owner is)."""
     for code in key:
+        if code == REL_MARK:
+            return False
         if code % 4 == 2:
             return True
     return False
@@ -593,6 +635,8 @@ def rvalue_uses(rv: cir.Rvalue, out: list[int]) -> None:
         out.append(operand_local(rv.ptr))
         out.append(operand_local(rv.start))
         out.append(operand_local(rv.len))
+        if rv.end is not None:
+            out.append(operand_local(rv.end))
     elif isinstance(rv, cir.MakeEnum):
         if rv.payload is not None:
             out.append(operand_local(rv.payload))
@@ -764,6 +808,10 @@ class FunctionRanges:
         # local -> the places whose ``same`` link (in some state) has that
         # local on either side (D-118).
         self.same_index: dict[int, set[tuple[int, tuple[int, ...]]]] = {}
+        # target local -> the locals owning a relational fact about it (in
+        # some state; D-121), and every local that owned one.
+        self.rel_owners: dict[int, set[int]] = {}
+        self.rel_holders: set[int] = set()
 
     def mention(self, local: int, k: tuple[int, tuple[int, ...]]) -> None:
         s = self.mentions.get(local)
@@ -773,14 +821,111 @@ class FunctionRanges:
         s.add(k)
 
     def index_pred(self, k: tuple[int, tuple[int, ...]], p: Pred) -> None:
-        """Record the locals a new pred stored under ``k`` mentions."""
+        """Record the locals a new pred stored under ``k`` mentions (both
+        places of a relational fact)."""
         self.mention(k[0], k)
         if p.when_true is not None:
             for place in p.when_true:
                 self.mention(place[0], k)
+                t = rel_target(place[1])
+                if t is not None:
+                    self.mention(t[0], k)
         if p.when_false is not None:
             for place in p.when_false:
                 self.mention(place[0], k)
+                t = rel_target(place[1])
+                if t is not None:
+                    self.mention(t[0], k)
+
+    def note_rel(self, owner: int, key: tuple[int, ...]) -> None:
+        t = rel_target(key)
+        if t is None:
+            return
+        self.rel_holders.add(owner)
+        s = self.rel_owners.get(t[0])
+        if s is None:
+            s = set()
+            self.rel_owners[t[0]] = s
+        s.add(owner)
+
+    def other_member(self, st: State, p: tuple[int, tuple[int, ...]], local: int, prefix: tuple[int, ...],
+                     live: int, use_live: bool) -> tuple[int, tuple[int, ...]] | None:
+        """A member of ``p``'s class of copies that stays: not ``(local,
+        prefix)`` or a part of it, and (``use_live``) live."""
+        for q in self.class_of(st, p):
+            if q == p:
+                continue
+            if q[0] == local and has_prefix(q[1], prefix):
+                continue
+            if use_live and not (live >> q[0]) & 1:
+                continue
+            return q
+        return None
+
+    def rehome_rels(self, st: State, local: int, prefix: tuple[int, ...], live: int, use_live: bool) -> None:
+        """``(local, prefix)`` and its parts are about to lose their facts
+        (reassigned, or dead): the relational facts about them move to a
+        copy of the same value that stays (a member of the class in
+        ``State.same``), so ``let n = xs.len; if i < n { xs[i] }`` keeps
+        ``i < xs.len`` once ``n`` is dead (D-121)."""
+        if len(st.same) == 0 or (local not in self.rel_holders and local not in self.rel_owners):
+            return
+        moves: list = []
+        d = st.vals.get(local)
+        if d is not None:
+            for key, iv in d.items():
+                i = rel_split(key)
+                if i < 0 or not has_prefix(key, prefix):
+                    continue
+                t = rel_target(key)
+                if t is None or (t[0] == local and has_prefix(t[1], prefix)):
+                    continue
+                m = self.other_member(st, (local, key[:i]), local, prefix, live, use_live)
+                if m is not None and m != t:
+                    moves.append((m[0], rel_key(m[1], t), iv))
+        owners = self.rel_owners.get(local)
+        if owners is not None:
+            for o in owners:
+                if o == local:
+                    continue
+                ov = st.vals.get(o)
+                if ov is None:
+                    continue
+                for key, iv in ov.items():
+                    t = rel_target(key)
+                    if t is None or t[0] != local or not has_prefix(t[1], prefix):
+                        continue
+                    okey = key[:rel_split(key)]
+                    m = self.other_member(st, t, local, prefix, live, use_live)
+                    if m is not None and m != (o, okey):
+                        moves.append((o, rel_key(okey, m), iv))
+        for mv in moves:
+            cur = self.lookup(st, mv[0], mv[1])
+            if cur is not None:
+                self.set_val(st, mv[0], mv[1], meet_iv(cur, mv[2]))
+
+    def kill_rel_targets(self, st: State, local: int, key: tuple[int, ...]) -> None:
+        """Forget the relational facts about ``(local, key)`` and its parts
+        that other places own (D-121)."""
+        owners = self.rel_owners.get(local)
+        if owners is None:
+            return
+        for o in owners:
+            d = st.vals.get(o)
+            if d is None:
+                continue
+            gone: list[tuple[int, ...]] = []
+            for k in d:
+                if rel_into(k, local, key):
+                    gone.append(k)
+            if len(gone) == 0:
+                continue
+            if len(gone) == len(d):
+                st.drop(o)
+                continue
+            w = st.writable(o)
+            for k in gone:
+                del w[k]
 
     def preds_mentioning(self, st: State, local: int) -> list[tuple[int, tuple[int, ...]]]:
         """The keys of ``st``'s preds that may mention ``local`` (``mentions``),
@@ -1251,6 +1396,16 @@ class FunctionRanges:
         ck = (local, key)
         if ck in self.bounds_cache:
             return self.bounds_cache[ck]
+        split = rel_split(key)
+        if split >= 0:
+            # A relational fact: the difference of two places' values.
+            ob = self.bounds(local, key[:split])
+            tb = self.bounds(key[split + 1], key[split + 2:])
+            rb: tuple[int, int] | None = None
+            if ob is not None and tb is not None:
+                rb = (tb[0] - ob[1], tb[1] - ob[0])
+            self.bounds_cache[ck] = rb
+            return rb
         ty = self.fn.locals[local].ty
         result: tuple[int, int] | None = None
         ok = True
@@ -1320,6 +1475,11 @@ class FunctionRanges:
     def set_val(self, st: State, local: int, key: tuple[int, ...], iv: tuple[int, int]) -> None:
         if local in self.escaped:
             return
+        if REL_MARK in key:
+            t = rel_target(key)
+            if t is None or t[0] in self.escaped or (t[0] == local and t[1] == key[:rel_split(key)]):
+                return  # untracked, or a place compared with itself
+            self.note_rel(local, key)
         b = self.bounds(local, key)
         if b is None:
             return
@@ -1454,19 +1614,43 @@ class FunctionRanges:
 
     def join_same(self, a: State, b: State, out: State) -> None:
         """The links both states have (``out`` is near them when it has
-        their anchor: then only their dirty places can differ)."""
+        their anchor: then only their dirty places can differ).  A link only
+        one side has is a difference ``[0, 0]`` there: joined with the other
+        side's relational fact between the two places, it stays a
+        relational fact (``var i = xs.len; while i > 0 { i -= 1; ... }``,
+        D-121)."""
+        dropped: list = []
         if out.anchor == a.anchor and a.anchor == b.anchor:
             out.same = dict(a.same)
             dirty = union(a.sdirty, b.sdirty)
             for k in dirty:
                 v = a.same.get(k)
-                if v is not None and b.same.get(k) != v:
+                w = b.same.get(k)
+                if v is not None and w != v:
                     del out.same[k]
+                    dropped.append((k, v, b))
+                if w is not None and w != v:
+                    dropped.append((k, w, a))
             out.sdirty = dirty
-            return
-        for k, v in a.same.items():
-            if b.same.get(k) == v:
-                out.same[k] = v
+        else:
+            for k, v in a.same.items():
+                w = b.same.get(k)
+                if w == v:
+                    out.same[k] = v
+                else:
+                    dropped.append((k, v, b))
+            for k, w in b.same.items():
+                if a.same.get(k) != w:
+                    dropped.append((k, w, a))
+        for k, v, other in dropped:
+            r = self.rel_between(other, k, v)
+            if r is None or is_empty(r):
+                continue
+            h = join_iv((0, 0), r)
+            rk = rel_key(k[1], v)
+            if out.vals.get(k[0]) is not None and out.vals[k[0]].get(rk) is not None:
+                h = join_iv(h, out.vals[k[0]][rk])
+            self.set_val(out, k[0], rk, h)
 
     def join_preds(self, a: State, b: State, out: State, names: list) -> None:
         for k in names:
@@ -1704,7 +1888,13 @@ class FunctionRanges:
             return
         live = self.live_in.get(succ, 0)
         for local in dying:
+            if local in self.rel_holders or local in self.rel_owners:
+                self.rehome_rels(st, local, (), live, True)
+        for local in dying:
             st.drop(local)
+        for local in dying:
+            if local in self.rel_owners:
+                self.kill_rel_targets(st, local, ())
         if len(st.preds) > 0:
             for local in dying:
                 for k in self.preds_mentioning(st, local):
@@ -1734,6 +1924,9 @@ class FunctionRanges:
         if key is None:
             return
         local = place.local
+        related = local in self.rel_holders or local in self.rel_owners
+        if related:
+            self.rehome_rels(st, local, key, 0, False)
         d = st.vals.get(local)
         if d is not None:
             if len(key) == 0:
@@ -1749,6 +1942,8 @@ class FunctionRanges:
                     w = st.writable(local)
                     for k in gone:
                         del w[k]
+        if related:
+            self.kill_rel_targets(st, local, key)
         if len(st.same) > 0:
             self.cut_same(st, [local], local, key, 0)
         for k in self.preds_mentioning(st, local):
@@ -1772,7 +1967,7 @@ class FunctionRanges:
             v = op.value
             if isinstance(v, bool):
                 return (int(v), int(v))
-            if isinstance(v, int) and (isinstance(op.ty, T.IntType) or isinstance(op.ty, T.BoolType)):
+            if isinstance(v, int) and (T.int_base(op.ty) is not None or isinstance(op.ty, T.BoolType)):
                 return (v, v)
             return None
         key = self.key_of(op.place)
@@ -1912,8 +2107,17 @@ class FunctionRanges:
             self.set_val(st, dest.local, dkey + suffix, iv)
         for suffix, p in preds:
             self.store_pred(st, (dest.local, dkey + suffix), p)
-        if isinstance(rv, cir.Use) and isinstance(self.fn.place_type(dest), T.IntType):
+        dty = self.fn.place_type(dest)
+        if isinstance(rv, cir.Use) and T.int_base(dty) is not None:
             self.link(st, rv.operand, dest.local, dkey)
+        elif isinstance(rv, cir.Use) and isinstance(dty, T.SliceType):
+            # A copy of a slice: its `len` is the same value (D-121).
+            k = self.tracked(rv.operand)
+            if k is not None and k[0] != dest.local:
+                lk = (k[0], k[1] + (SLICE_LEN_CODE,))
+                self.link_same(st, (dest.local, dkey + (SLICE_LEN_CODE,)), st.same.get(lk, lk))
+        elif isinstance(rv, cir.Cast) and same_value_cast(rv):
+            self.link(st, rv.operand, dest.local, dkey)  # `T` <-> `Range(T, ..)` (D-120)
         elif isinstance(rv, cir.MakeStruct) or (isinstance(rv, cir.MakeAggregate) and
                                                 isinstance(rv.ty, T.TupleType)):
             # Each integer field equals the place it was copied from: so
@@ -1922,7 +2126,7 @@ class FunctionRanges:
             i = 0
             while i < len(rv.fields):
                 f = rv.fields[i]
-                if isinstance(self.fn.operand_type(f), T.IntType):
+                if T.int_base(self.fn.operand_type(f)) is not None:
                     self.link(st, f, dest.local, dkey + (field_code(i),))
                 i += 1
         elif isinstance(rv, cir.Discriminant) and rv.place.local != dest.local:
@@ -1954,6 +2158,8 @@ class FunctionRanges:
         if d is not None:
             for key, iv in d.items():
                 if has_prefix(key, k[1]):
+                    if dkey is not None and rel_into(key, dest.local, dkey):
+                        continue  # about the place being overwritten (D-121)
                     facts.append((prefix + key[n:], iv))
         if dkey is None or len(st.preds) == 0:
             return
@@ -1986,14 +2192,7 @@ class FunctionRanges:
             self.eval_unop(st, inst, rv, facts, preds)
             return
         if isinstance(rv, cir.Cast):
-            iv = self.operand_iv(st, rv.operand)
-            to = type_bounds(rv.to_ty)
-            if iv is None or to is None or not isinstance(rv.to_ty, T.IntType):
-                return
-            if not (isinstance(rv.from_ty, T.IntType) or isinstance(rv.from_ty, T.BoolType)):
-                return
-            if subset_iv(iv, to):
-                facts.append(((), iv))  # widening, or a truncation that loses nothing
+            self.eval_cast(st, inst, rv, facts)
             return
         if isinstance(rv, cir.Discriminant):
             key = self.key_of(rv.place)
@@ -2029,17 +2228,26 @@ class FunctionRanges:
                 k += 1
             return
         if isinstance(rv, cir.MakeSlice):
+            self.check_slice(st, inst, rv)
             iv = self.operand_iv(st, rv.len)
             if iv is not None:
                 facts.append(((SLICE_LEN_CODE,), meet_iv(iv, SLICE_LEN)))
+            return
+        if isinstance(rv, cir.IndexRef):
+            self.check_index(st, inst, rv)
             return
         if isinstance(rv, cir.OverflowOp):
             self.eval_overflow(st, rv, dest, dkey, facts, preds)
             return
         if isinstance(rv, cir.TakeElem):
+            if self.checking:
+                aty = self.fn.place_type(rv.place)
+                iv = self.operand_iv(st, rv.index)
+                inst.proven = (isinstance(aty, T.ArrayType) and iv is not None
+                               and (is_empty(iv) or (iv[0] >= 0 and iv[1] < aty.length)))
             self.eval_take_elem(st, rv, facts)
             return
-        # Ref, RawAddr, IndexRef, RepeatArray, BitCast: no integer facts.
+        # Ref, RawAddr, RepeatArray, BitCast: no integer facts.
 
     def value_facts(self, st: State, op: cir.Operand, prefix: tuple[int, ...], dest: cir.Place,
                     dkey: tuple[int, ...] | None, facts: list, preds: list) -> None:
@@ -2051,6 +2259,190 @@ class FunctionRanges:
                 facts.append((prefix, iv))
         if not isinstance(op, cir.Const):
             self.copy_facts(st, op, prefix, dest, dkey, facts, preds)
+
+    def eval_cast(self, st: State, inst: cir.Assign, rv: cir.Cast, facts: list) -> None:
+        """A conversion between integer types (``Range`` types included,
+        D-120): the value when it fits the target.  A cast into a ``Range``
+        with a site must be proven inside its bounds (P008)."""
+        iv = self.operand_iv(st, rv.operand)
+        to = type_bounds(rv.to_ty)
+        if to is None or T.int_base(rv.to_ty) is None:
+            return
+        if not (T.int_base(rv.from_ty) is not None or isinstance(rv.from_ty, T.BoolType)):
+            return
+        ok = iv is not None and subset_iv(iv, to)
+        if self.checking and rv.site is not None and not ok:
+            self.report_p008(rv, iv, to)
+        if iv is None:
+            return
+        if ok:
+            facts.append(((), iv))  # a widening, or a conversion that loses nothing
+        elif isinstance(rv.to_ty, T.RangeType):
+            facts.append(((), self.after_obligation(iv, to, False)))
+
+    def class_of(self, st: State, k: tuple[int, tuple[int, ...]]) -> list[tuple[int, tuple[int, ...]]]:
+        """The places of ``k``'s class of copies (``State.same``), ``k`` first."""
+        out: list[tuple[int, tuple[int, ...]]] = [k]
+        if len(st.same) == 0:
+            return out
+        root = st.same.get(k, k)
+        if root != k:
+            out.append(root)
+        for p in self.links_mentioning(st, root[0]):
+            if p != k and st.same.get(p) == root and p not in out:
+                out.append(p)
+        return out
+
+    def rel_between(self, st: State, a: tuple[int, tuple[int, ...]],
+                    b: tuple[int, tuple[int, ...]]) -> tuple[int, int] | None:
+        """The interval of ``b - a`` from the relational facts on either side,
+        or None."""
+        d = None
+        if a[0] not in self.escaped:
+            dv = st.vals.get(a[0])
+            if dv is not None:
+                d = dv.get(rel_key(a[1], b))
+        e = None
+        if b[0] not in self.escaped:
+            ev = st.vals.get(b[0])
+            if ev is not None:
+                e = ev.get(rel_key(b[1], a))
+        if d is None and e is None:
+            return None
+        if d is None:
+            assert e is not None
+            return neg_iv(e)
+        if e is None:
+            return d
+        return meet_iv(d, neg_iv(e))
+
+    def difference(self, st: State, a: cir.Operand, b: cir.Operand) -> tuple[int, int] | None:
+        """The interval of ``b - a`` from a relational fact between copies of
+        the two operands, or None."""
+        ka = self.tracked(a)
+        kb = self.tracked(b)
+        if ka is None or kb is None:
+            return None
+        out: tuple[int, int] | None = None
+        for x in self.class_of(st, ka):
+            for y in self.class_of(st, kb):
+                r = self.rel_between(st, x, y)
+                if r is not None and not is_empty(r):
+                    if out is None:
+                        out = r
+                    else:
+                        out = meet_iv(out, r)
+        return out
+
+    def rel_facts_of(self, st: State, a: tuple[int, tuple[int, ...]]) -> list:
+        """Every relational fact about ``a``, as ``(t, iv)``: ``t - a`` lies
+        in ``iv``."""
+        out: list = []
+        dv = st.vals.get(a[0])
+        n = len(a[1])
+        if dv is not None:
+            for key, iv in dv.items():
+                if len(key) > n and key[n] == REL_MARK and key[:n] == a[1]:
+                    t = rel_target(key)
+                    if t is not None:
+                        out.append((t, iv))
+        owners = self.rel_owners.get(a[0])
+        if owners is not None:
+            for o in owners:
+                ov = st.vals.get(o)
+                if ov is None:
+                    continue
+                for key, iv in ov.items():
+                    t = rel_target(key)
+                    if t is not None and t == a:
+                        out.append(((o, key[:rel_split(key)]), neg_iv(iv)))
+        return out
+
+    def proves_le(self, st: State, a: cir.Operand, b: cir.Operand, delta: int) -> bool:
+        """``a + delta <= b`` holds: by the intervals, a relational fact
+        between copies of ``a`` and ``b``, or one relational fact through a
+        third place bounded by its interval (D-121)."""
+        av = self.operand_iv(st, a)
+        bv = self.operand_iv(st, b)
+        if av is None or bv is None:
+            return False
+        if is_empty(av) or is_empty(bv):
+            return True  # no value reaches here
+        if av[1] + delta <= bv[0]:
+            return True
+        if same_operand(a, b):
+            return delta <= 0
+        ka = self.tracked(a)
+        kb = self.tracked(b)
+        ma: list = []
+        mb: list = []
+        if ka is not None:
+            ma = self.class_of(st, ka)
+        if kb is not None:
+            mb = self.class_of(st, kb)
+        for x in ma:
+            for y in mb:
+                r = self.rel_between(st, x, y)
+                if r is not None and r[0] >= delta:
+                    return True
+        for x in ma:
+            for t, iv in self.rel_facts_of(st, x):
+                tv = self.lookup(st, t[0], t[1])
+                if tv is not None and not is_empty(iv) and not is_empty(tv) and tv[1] - iv[0] + delta <= bv[0]:
+                    return True
+        for y in mb:
+            for t, iv in self.rel_facts_of(st, y):
+                tv = self.lookup(st, t[0], t[1])
+                if tv is not None and not is_empty(iv) and not is_empty(tv) and av[1] + delta <= tv[0] - iv[1]:
+                    return True
+        return False
+
+    def length_of(self, ptr: cir.Operand) -> cir.Operand | None:
+        """The length of what an ``IndexRef`` / ``MakeSlice`` pointer points
+        to: ``N`` for a ``&[N]T``, the ``len`` of a slice place."""
+        pty = self.fn.operand_type(ptr)
+        if isinstance(pty, T.RefType) and isinstance(pty.pointee, T.ArrayType):
+            return cir.Const(pty.pointee.length, T.USIZE)
+        if isinstance(pty, T.SliceType) and not isinstance(ptr, cir.Const):
+            return cir.Copy(ptr.place.field(1, "len"))
+        return None
+
+    def check_index(self, st: State, inst: cir.Assign, rv: cir.IndexRef) -> None:
+        """``IndexRef``: the index is proven below the length (``0 <= i`` from
+        its interval, ``i < len`` from the intervals or a relational fact);
+        else P005 for one written in the source (D-119).  Proven -> an
+        ``inbounds`` GEP (D-123)."""
+        if not self.checking:
+            return
+        length = self.length_of(rv.ptr)
+        ok = False
+        iv = self.operand_iv(st, rv.index)
+        if length is not None and iv is not None:
+            ok = (is_empty(iv) or iv[0] >= 0) and self.proves_le(st, rv.index, length, 1)
+        inst.proven = ok
+        if not ok and rv.site is not None:
+            self.report_p005_index(st, rv, length, iv)
+
+    def check_slice(self, st: State, inst: cir.Assign, rv: cir.MakeSlice) -> None:
+        """``MakeSlice``: with a site (``xs[a..b]``), ``0 <= a <= b <= len``
+        must be proven (P005, D-119); proven, or a start proven at most the
+        length, marks the start GEP ``inbounds`` (D-123)."""
+        if not self.checking:
+            return
+        length = self.length_of(rv.ptr)
+        if length is None:
+            inst.proven = False
+            return
+        sv = self.operand_iv(st, rv.start)
+        nonneg = sv is not None and (is_empty(sv) or sv[0] >= 0)
+        if rv.site is None or rv.end is None:
+            inst.proven = nonneg and self.proves_le(st, rv.start, length, 0)
+            return
+        first = nonneg and self.proves_le(st, rv.start, rv.end, 0)
+        second = self.proves_le(st, rv.end, length, 0)
+        inst.proven = first and second
+        if not inst.proven:
+            self.report_p005_slice(st, rv, length, first, second)
 
     def eval_take_elem(self, st: State, rv: cir.TakeElem, facts: list) -> None:
         aty = self.fn.place_type(rv.place)
@@ -2152,6 +2544,8 @@ class FunctionRanges:
                    dkey: tuple[int, ...] | None, facts: list, preds: list) -> None:
         op = rv.op
         ty = rv.ty
+        if isinstance(ty, T.RangeType):
+            ty = ty.base  # an element-wise tuple comparison of `Range` values
         if op in CMP_OPS:
             if isinstance(ty, T.IntType):
                 self.eval_compare(st, rv, facts, preds)
@@ -2174,18 +2568,24 @@ class FunctionRanges:
                 exact = add_iv(a, b)
             elif op == "sub" or op == "sub_wrap":
                 exact = sub_iv(a, b)
+                d = self.difference(st, rv.rhs, rv.lhs)
+                if d is not None:
+                    exact = meet_iv(exact, d)  # `if a < b { b - a }` (D-121)
             else:
                 exact = mul_iv(a, b)
             ok = subset_iv(exact, tb)
             if op == "add_wrap" or op == "sub_wrap" or op == "mul_wrap":
                 if ok:
                     facts.append(((), exact))
+                    self.shift_rel_facts(st, rv, dest, dkey, facts)
                 return
             if self.checking:
                 inst.proven = ok
                 if not ok and rv.site is not None:
                     self.report_p001(rv, a, b, exact, tb)
             facts.append(((), self.after_obligation(exact, tb, ok)))
+            if ok or rv.site is None:
+                self.shift_rel_facts(st, rv, dest, dkey, facts)
             return
         if op == "div" or op == "rem":
             self.eval_division(inst, rv, a, b, tb, facts)
@@ -2210,6 +2610,45 @@ class FunctionRanges:
         if op == "or" or op == "xor":
             facts.append(((), or_xor_iv(a, b, op == "or", tb)))
             return
+
+    def shift_rel_facts(self, st: State, rv: cir.BinOp, dest: cir.Place, dkey: tuple[int, ...] | None,
+                        facts: list) -> None:
+        """``dest = src + c`` / ``src - c`` (``c`` a constant, no overflow):
+        every relational fact of ``src`` -- and its copies, at distance 0 --
+        holds for ``dest`` shifted by ``c`` (D-121), so ``i -= 1`` keeps
+        ``i < xs.len`` as ``i + 1 < xs.len``, i.e. ``xs.len - i`` in ``[2, ...]``."""
+        if dkey is None or dest.local in self.escaped:
+            return
+        op = rv.op
+        src: cir.Operand | None = None
+        c = 0
+        if (op == "add" or op == "add_wrap") and isinstance(rv.rhs, cir.Const) and isinstance(rv.rhs.value, int):
+            src = rv.lhs
+            c = rv.rhs.value
+        elif (op == "add" or op == "add_wrap") and isinstance(rv.lhs, cir.Const) and isinstance(rv.lhs.value, int):
+            src = rv.rhs
+            c = rv.lhs.value
+        elif (op == "sub" or op == "sub_wrap") and isinstance(rv.rhs, cir.Const) and isinstance(rv.rhs.value, int):
+            src = rv.lhs
+            c = -rv.rhs.value
+        if src is None:
+            return
+        k = self.tracked(src)
+        if k is None:
+            return
+        rels: list = []
+        for t, iv in self.rel_facts_of(st, k):
+            rels.append((t, iv))
+        for m in self.class_of(st, k):
+            if m != k:
+                rels.append((m, (0, 0)))
+        # `t - dest = (t - src) - c`
+        for t, iv in rels:
+            if is_empty(iv) or (t[0] == dest.local and has_prefix(t[1], dkey)):
+                continue
+            if t[0] in self.escaped:
+                continue
+            facts.append(((REL_MARK, t[0]) + t[1], (iv[0] - c, iv[1] - c)))
 
     def eval_division(self, inst: cir.Assign, rv: cir.BinOp, a: tuple[int, int], b: tuple[int, int],
                       tb: tuple[int, int], facts: list) -> None:
@@ -2307,6 +2746,23 @@ class FunctionRanges:
         if neg is not None:
             self.add_facts(st, neg, ka, a, af)
             self.add_facts(st, neg, kb, b, bf)
+        if ka is not None and kb is not None and ka != kb:
+            # The relational fact `rhs - lhs` (D-121): `i < n` leaves `n - i`
+            # in [1, ...] on the true edge and in [..., 0] on the false one.
+            rk = (ka[0], rel_key(ka[1], kb))
+            rcur = self.lookup(st, rk[0], rk[1])
+            if rcur is not None and not is_empty(rcur):
+                if op == "lt" or op == "le":
+                    d = 1
+                    if op == "le":
+                        d = 0
+                    if yes is not None:
+                        add_fact(yes, rk, rcur, meet_iv(rcur, (d, rcur[1])))
+                    if no is not None:
+                        add_fact(no, rk, rcur, meet_iv(rcur, (rcur[0], d - 1)))
+                elif op == "eq" or op == "ne":
+                    if pos is not None:
+                        add_fact(pos, rk, rcur, meet_iv(rcur, (0, 0)))
         if yes is not None and no is not None and len(yes) == 0 and len(no) == 0:
             return
         preds.append(((), Pred(yes, no)))
@@ -2396,6 +2852,81 @@ class FunctionRanges:
             help = site.help
         self.diags.error(code, message, site.span, label=label, help=help, notes=notes)
 
+    def report_at(self, code: str, span: Span, message: str, label: str, help: str, notes: list[str]) -> None:
+        key = (code, span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        self.diags.error(code, message, span, label=label, help=help, notes=notes)
+
+    def length_text(self, st: State, length: cir.Operand | None) -> str:
+        if length is None:
+            return "of unknown length"
+        if isinstance(length, cir.Const):
+            return f"has {length.value} element{'' if length.value == 1 else 's'}"
+        lv = self.operand_iv(st, length)
+        if lv is None:
+            return "has a length known only at run time"
+        return f"has a length in {fmt_iv(lv)}"
+
+    def report_p005_index(self, st: State, rv: cir.IndexRef, length: cir.Operand | None,
+                          iv: tuple[int, int] | None) -> None:
+        site = rv.site
+        assert site is not None
+        what = site.text
+        if what == "":
+            what = "the array"
+        note = f"range analysis: the index lies in {fmt_iv(iv) if iv is not None else '(unknown)'}, and `{what}` " \
+               f"{self.length_text(st, length)}"
+        help = ("test the index first (`if i < xs.len { xs[i] }`), loop with `for i in 0..xs.len`, or use "
+                "`xs.get(i)`, which returns a `?&T` (decisions D-119)")
+        self.report_at("P005", site.span, f"index into `{what}` is not proven in range", "may be out of bounds",
+                       help, [note])
+
+    def report_p005_slice(self, st: State, rv: cir.MakeSlice, length: cir.Operand | None, first: bool,
+                          second: bool) -> None:
+        site = rv.site
+        assert site is not None
+        what = site.text
+        if what == "":
+            what = "the slice"
+        sv = self.operand_iv(st, rv.start)
+        ev = None
+        if rv.end is not None:
+            ev = self.operand_iv(st, rv.end)
+        parts: list[str] = []
+        if not first:
+            parts.append("the start is not proven at most the end")
+        if not second:
+            parts.append(f"the end is not proven at most the length of `{what}`")
+        note = (f"range analysis: the start lies in {fmt_iv(sv) if sv is not None else '(unknown)'}, the end in "
+                f"{fmt_iv(ev) if ev is not None else '(unknown)'}, and `{what}` {self.length_text(st, length)}")
+        help = ("test the bounds first (`if a <= b and b <= xs.len { xs[a..b] }`), or use `xs.slice(a, b)`, "
+                "which returns a `?[]T` (decisions D-119)")
+        self.report_at("P005", site.span, f"slice bounds of `{what}` are not proven in range: "
+                       + " and ".join(parts), "needs start <= end <= length", help, [note])
+
+    def report_p008(self, rv: cir.Cast, iv: tuple[int, int] | None, to: tuple[int, int]) -> None:
+        site = rv.site
+        assert site is not None
+        what = site.text
+        if what == "":
+            what = "the value"
+        note = (f"range analysis: the value lies in {fmt_iv(iv) if iv is not None else '(unknown)'}, but "
+                f"`{rv.to_ty}` holds {fmt_iv(to)}")
+        x = what
+        if " " in x or x == "the value":
+            x = "x"
+        base = T.int_base(rv.to_ty)
+        test = f"{x} >= {to[0]} and {x} <= {to[1]}"
+        if base is not None and to[0] == base.min:
+            test = f"{x} <= {to[1]}"
+        elif base is not None and to[1] == base.max:
+            test = f"{x} >= {to[0]}"
+        help = f"test the value first (`if {test} {{ ... }}`), or keep the integer type (decisions D-120)"
+        self.report_at("P008", site.span, f"`{what}` is not proven to lie in `{rv.to_ty}`", "may be out of range",
+                       help, [note])
+
     def report_p001(self, rv: cir.BinOp, a: tuple[int, int], b: tuple[int, int],
                     exact: tuple[int, int], tb: tuple[int, int]) -> None:
         site = rv.site
@@ -2460,6 +2991,22 @@ class FunctionRanges:
 
 
 CMP_OPS = {"eq", "ne", "lt", "le", "gt", "ge"}
+
+
+def same_value_cast(rv: cir.Cast) -> bool:
+    """A cast that keeps the value: between an integer type and a ``Range``
+    of it, or two ``Range`` types of one integer type (D-120)."""
+    fb = T.int_base(rv.from_ty)
+    tb = T.int_base(rv.to_ty)
+    if fb is None or tb is None or fb != tb:
+        return False
+    return isinstance(rv.from_ty, T.RangeType) or isinstance(rv.to_ty, T.RangeType)
+
+
+def same_operand(a: cir.Operand, b: cir.Operand) -> bool:
+    if isinstance(a, cir.Const) or isinstance(b, cir.Const):
+        return False
+    return a.place == b.place
 OP_TEXT = {"add": "+", "sub": "-", "mul": "*", "div": "/", "rem": "%", "shl": "<<", "shr": ">>"}
 
 
@@ -2501,22 +3048,40 @@ def meet_facts(ca: dict | None, cb: dict | None) -> dict | None:
     return res
 
 
+def fact_live(place: tuple[int, tuple[int, ...]], live: int) -> bool:
+    """The place of a fact (both places of a relational one) is live."""
+    if not (live >> place[0]) & 1:
+        return False
+    if REL_MARK not in place[1]:
+        return True
+    t = rel_target(place[1])
+    return t is None or (live >> t[0]) & 1 == 1
+
+
 def prune_facts(facts: dict | None, live: int) -> dict | None:
     """``facts`` without those on dead locals (the same dict if none)."""
     if facts is None:
         return None
     hit = False
     for place in facts:
-        if not (live >> place[0]) & 1:
+        if not fact_live(place, live):
             hit = True
             break
     if not hit:
         return facts
     res: dict = {}
     for place, iv in facts.items():
-        if (live >> place[0]) & 1:
+        if fact_live(place, live):
             res[place] = iv
     return res
+
+
+def fact_on(place: tuple[int, tuple[int, ...]], local: int, key: tuple[int, ...]) -> bool:
+    """The fact on ``place`` is about ``(local, key)`` or a part of it (either
+    side of a relational fact)."""
+    if place[0] == local and has_prefix(place[1], key):
+        return True
+    return REL_MARK in place[1] and rel_into(place[1], local, key)
 
 
 def kill_facts(facts: dict | None, local: int, key: tuple[int, ...]) -> dict | None:
@@ -2526,14 +3091,14 @@ def kill_facts(facts: dict | None, local: int, key: tuple[int, ...]) -> dict | N
         return None
     hit = False
     for place in facts:
-        if place[0] == local and has_prefix(place[1], key):
+        if fact_on(place, local, key):
             hit = True
             break
     if not hit:
         return facts
     res: dict = {}
     for place, iv in facts.items():
-        if place[0] == local and has_prefix(place[1], key):
+        if fact_on(place, local, key):
             continue
         res[place] = iv
     return res
@@ -2555,6 +3120,8 @@ def rename_facts(facts: dict | None, src: int, skey: tuple[int, ...], dst: int, 
     res: dict = {}
     n = len(skey)
     for place, iv in facts.items():
+        if rel_into(place[1], dst, dkey):
+            continue  # about the overwritten part of ``dst``
         if place[0] == src and has_prefix(place[1], skey):
             res[(dst, dprefix + place[1][n:])] = iv
         elif place[0] == dst and has_prefix(place[1], dkey):

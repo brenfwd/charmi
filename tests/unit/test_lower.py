@@ -260,6 +260,8 @@ def _operands_of_rvalue(rv) -> list:
     if isinstance(rv, cir.RepeatArray) or isinstance(rv, cir.BitCast):
         return [rv.operand]
     if isinstance(rv, cir.MakeSlice):
+        if rv.end is not None:
+            return [rv.ptr, rv.start, rv.len, rv.end]
         return [rv.ptr, rv.start, rv.len]
     if isinstance(rv, cir.MakeEnum):
         if rv.payload is None:

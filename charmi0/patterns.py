@@ -112,6 +112,14 @@ def all_ctors(ty: T.Type) -> list[Ctor] | None:
             vals.append(Ctor(("lit", v), []))
             v += 1
         return vals
+    if isinstance(ty, T.RangeType) and ty.hi - ty.lo <= (1 << MAX_ENUMERATED_BITS):
+        # A small `Range(T, lo, hi)` is exhaustive with its values (D-120).
+        rvals: list[Ctor] = []
+        v = ty.lo
+        while v < ty.hi:
+            rvals.append(Ctor(("lit", v), []))
+            v += 1
+        return rvals
     return None
 
 

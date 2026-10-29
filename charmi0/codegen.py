@@ -218,6 +218,8 @@ def is_indirect(ty: T.Type) -> bool:
 
 
 def int_bits(ty: T.Type) -> int:
+    if isinstance(ty, T.RangeType):
+        return ty.base.bits
     if isinstance(ty, T.IntType):
         return ty.bits
     if isinstance(ty, T.BoolType):
@@ -226,7 +228,8 @@ def int_bits(ty: T.Type) -> int:
 
 
 def is_signed(ty: T.Type) -> bool:
-    return isinstance(ty, T.IntType) and ty.signed
+    b = T.int_base(ty)
+    return b is not None and b.signed
 
 
 def type_align(ty: T.Type) -> int:
@@ -285,6 +288,7 @@ class ModuleGen:
         self.opts = opts
         self.context = ir.Context()
         self.module = ir.Module(name="charmi", context=self.context)
+        self.range_mds: dict[tuple[int, int, int], ir.Value] = {}
         self.module.triple = triple
         self.module.data_layout = data_layout
         self.layouts: dict[int, StructLayout] = {}  # StructType.uid -> layout
@@ -317,6 +321,8 @@ class ModuleGen:
         """LLVM type of a value of ``ty`` in memory (allocas, fields, SSA values)."""
         if isinstance(ty, T.IntType):
             return ir.IntType(ty.bits)
+        if isinstance(ty, T.RangeType):
+            return ir.IntType(ty.base.bits)  # like its integer type (D-120)
         if isinstance(ty, T.BoolType):
             return ir.IntType(1)
         if isinstance(ty, (T.VoidType, T.NeverType)):
@@ -517,6 +523,18 @@ class ModuleGen:
         self.functions[fn] = llfn
         return llfn
 
+    def range_metadata(self, ty: T.RangeType) -> ir.Value:
+        """``!{iN lo, iN hi}`` for loads of ``Range(T, lo, hi)`` (LLVM's
+        half-open, possibly wrapping ``!range``; D-123), one node per type."""
+        key = (ty.base.bits, ty.lo, ty.hi)
+        md = self.range_mds.get(key)
+        if md is None:
+            llty = ir.IntType(ty.base.bits)
+            md = self.module.add_metadata([ir.Constant(llty, normalize_int(ty.lo, ty.base.bits)),
+                                           ir.Constant(llty, normalize_int(ty.hi, ty.base.bits))])
+            self.range_mds[key] = md
+        return md
+
     def string_global(self, data: bytes) -> ir.GlobalVariable:
         gv = self.strings.get(data)
         if gv is not None:
@@ -559,6 +577,8 @@ class ModuleGen:
 
 
 def ext_attr(ty: T.Type) -> str:
+    if isinstance(ty, T.RangeType):
+        ty = ty.base
     if isinstance(ty, T.BoolType):
         return "zeroext"
     if isinstance(ty, T.IntType) and ty.bits < 32:
@@ -662,7 +682,8 @@ class FunctionGen:
                     raise CodegenInternalError(f"index projection on {ty}")
                 llty = self.m.mem_type(ty)
                 indices = [ir.Constant(ir.IntType(64), 0), ir.Constant(ir.IntType(64), p.index)]
-                ptr = self.elem_gep(ptr, llty, indices)
+                # A constant element sema proved below the length (D-123).
+                ptr = self.elem_gep(ptr, llty, indices, p.index < ty.length)
                 ty = ty.elem
             elif isinstance(p, cir.ProjVariant):
                 ptr = self.payload_address(ptr, ty)
@@ -738,21 +759,23 @@ class FunctionGen:
         if not direct:
             self.copy_memory(self.place_address(dest), base, ty, False)
 
-    def index_ref(self, rv: cir.IndexRef) -> ir.Value:
-        """``&(*ptr)[index]`` (no bounds check: lowering tested it)."""
+    def index_ref(self, rv: cir.IndexRef, proven: bool = False) -> ir.Value:
+        """``&(*ptr)[index]``: never a bounds check (lowering tested the
+        index, or the range analysis proved it, D-119); ``inbounds`` when
+        the analysis proved it (D-123)."""
         pty = self.fn.operand_type(rv.ptr)
         idx = self.operand(rv.index)
         if isinstance(pty, T.RefType) and isinstance(pty.pointee, T.ArrayType):
             base = self.operand(rv.ptr)
             zero = ir.Constant(ir.IntType(64), 0)
-            return self.elem_gep(base, self.m.mem_type(pty.pointee), [zero, idx])
+            return self.elem_gep(base, self.m.mem_type(pty.pointee), [zero, idx], proven)
         if isinstance(pty, T.SliceType):
             sv = self.operand(rv.ptr)
             data = self.builder.extract_value(sv, 0)
-            return self.elem_gep(data, self.m.mem_type(pty.elem), [idx])
+            return self.elem_gep(data, self.m.mem_type(pty.elem), [idx], proven)
         raise CodegenInternalError(f"index_ref on {pty}")
 
-    def take_elem(self, rv: cir.TakeElem, dest: cir.Place) -> None:
+    def take_elem(self, rv: cir.TakeElem, dest: cir.Place, proven: bool = False) -> None:
         """Element ``index`` of the array at ``rv.place`` into ``dest`` (no
         bounds check: the ``for`` loop tested it, decisions D-080); a large
         element is copied in memory (D-065)."""
@@ -761,7 +784,7 @@ class FunctionGen:
             raise CodegenInternalError(f"take_elem on {aty}")
         idx = self.operand(rv.index)
         zero = ir.Constant(ir.IntType(64), 0)
-        src = self.elem_gep(self.place_address(rv.place), self.m.mem_type(aty), [zero, idx])
+        src = self.elem_gep(self.place_address(rv.place), self.m.mem_type(aty), [zero, idx], proven)
         ety = aty.elem
         if is_indirect(ety):
             self.copy_memory(self.place_address(dest), src, ety, True)
@@ -795,16 +818,23 @@ class FunctionGen:
             return self.builder.bitcast(ptr, self.m.ptr_slot_type)
         return self.builder.bitcast(ptr, ir.PointerType(llty))
 
-    def elem_gep(self, ptr: ir.Value, llty: ir.Type, indices: list) -> ir.Value:
-        """``getelementptr llty, ptr, indices`` (never ``inbounds``: spec 8.3
-        allows flags only for proven facts)."""
+    def elem_gep(self, ptr: ir.Value, llty: ir.Type, indices: list, inbounds: bool = False) -> ir.Value:
+        """``getelementptr llty, ptr, indices``; ``inbounds`` only for an
+        address proven inside its object (spec 8.3; decisions D-123): a
+        constant element of an array, an index or slice start the range
+        analysis proved."""
         if ptr.type.is_opaque:
-            return self.builder.gep(ptr, indices, inbounds=False, source_etype=llty)
-        return self.builder.gep(self.typed_ptr(ptr, llty), indices, inbounds=False)
+            return self.builder.gep(ptr, indices, inbounds=inbounds, source_etype=llty)
+        return self.builder.gep(self.typed_ptr(ptr, llty), indices, inbounds=inbounds)
 
     def load_place(self, place: cir.Place) -> ir.Value:
         ty = self.fn.place_type(place)
-        return self.builder.load(self.place_address(place), typ=self.m.mem_type(ty))
+        v = self.builder.load(self.place_address(place), typ=self.m.mem_type(ty))
+        if isinstance(ty, T.RangeType) and not ty.is_full():
+            # A `Range` value lies in its bounds: every one was made by a
+            # proven coercion (D-120, D-123).
+            v.set_metadata("range", self.m.range_metadata(ty))
+        return v
 
     def operand(self, op: cir.Operand) -> ir.Value:
         if not isinstance(op, cir.Const) and is_indirect(self.fn.place_type(op.place)):
@@ -898,6 +928,8 @@ class FunctionGen:
             if v:
                 return ir.Constant(ir.IntType(1), 1)
             return ir.Constant(ir.IntType(1), 0)
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
         if isinstance(ty, T.IntType):
             if not isinstance(v, int):
                 raise CodegenInternalError(f"integer constant with value {v!r}")
@@ -939,13 +971,13 @@ class FunctionGen:
         if isinstance(rv, cir.MakeAggregate):
             return self.make_aggregate(rv)
         if isinstance(rv, cir.MakeSlice):
-            return self.make_slice(rv)
+            return self.make_slice(rv, proven)
         if isinstance(rv, cir.RawAddr):
             return self.place_address(rv.place)
         if isinstance(rv, cir.Discriminant):
             return self.discriminant(rv)
         if isinstance(rv, cir.IndexRef):
-            return self.index_ref(rv)
+            return self.index_ref(rv, proven)
         if isinstance(rv, cir.OverflowOp):
             return self.overflow_op(rv)
         raise CodegenInternalError(f"unknown rvalue {rv!r}")
@@ -964,13 +996,15 @@ class FunctionGen:
             value = self.builder.insert_value(value, self.operand(rv.fields[i]), i)
         return value
 
-    def make_slice(self, rv: cir.MakeSlice) -> ir.Value:
+    def make_slice(self, rv: cir.MakeSlice, proven: bool = False) -> ir.Value:
         if not isinstance(rv.ty, T.SliceType):
             raise CodegenInternalError(f"make_slice of type {rv.ty}")
         ptr = self.operand(rv.ptr)
+        if isinstance(self.fn.operand_type(rv.ptr), T.SliceType):
+            ptr = self.builder.extract_value(ptr, 0)  # a sub-slice of a slice (D-119)
         start = rv.start
         if not (isinstance(start, cir.Const) and start.value == 0):
-            ptr = self.elem_gep(ptr, self.m.mem_type(rv.ty.elem), [self.operand(start)])
+            ptr = self.elem_gep(ptr, self.m.mem_type(rv.ty.elem), [self.operand(start)], proven)
         value: ir.Value = ir.Constant(self.m.mem_type(rv.ty), None)
         value = self.builder.insert_value(value, ptr, 0)
         return self.builder.insert_value(value, self.operand(rv.len), 1)
@@ -1040,6 +1074,8 @@ class FunctionGen:
         rhs = self.operand(rv.rhs)
         op = rv.op
         ty = rv.ty
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
         if isinstance(ty, T.FloatType):
             return self.float_binop(op, lhs, rhs)
         # `nsw` / `nuw` only for an operation the range analysis proved (D-117).
@@ -1162,6 +1198,10 @@ class FunctionGen:
         v = self.operand(rv.operand)
         src = rv.from_ty
         dst = rv.to_ty
+        if isinstance(src, T.RangeType):
+            src = src.base  # a `Range` value is its integer (D-120)
+        if isinstance(dst, T.RangeType):
+            dst = dst.base
         src_int = isinstance(src, (T.IntType, T.BoolType))
         src_ptr = isinstance(src, (T.RefType, T.RawPtrType))
         dst_ptr = isinstance(dst, (T.RefType, T.RawPtrType))
@@ -1218,7 +1258,7 @@ class FunctionGen:
                 self.make_enum(rv, inst.dest)
                 return
             if isinstance(rv, cir.TakeElem):
-                self.take_elem(rv, inst.dest)
+                self.take_elem(rv, inst.dest, inst.proven)
                 return
             dest_ty = self.fn.place_type(inst.dest)
             if is_indirect(dest_ty):
@@ -1327,6 +1367,8 @@ class FunctionGen:
         if is_novalue(ty):
             raise CodegenInternalError("void value passed as a variadic argument")
         v = self.operand(op)
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
         if isinstance(ty, T.BoolType):
             return self.builder.zext(v, I32)
         if isinstance(ty, T.IntType) and ty.bits < 32:

@@ -205,6 +205,17 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual([d.code for d in a.diagnostics], ["I001"])
         self.assertEqual(a.failures[0].stage, "ranges")
 
+    def test_constant_oob_move_publishes_p005_only(self):
+        # Phase 3b (decisions D-119): a linear element moved out at a
+        # constant index past the end is P005 alone; the HIR is not
+        # lowerable, so the CIR checkers do not run (like the driver).
+        text = ("const Fd = linear struct { n: i32 }\n"
+                "fn a(xs: [3]Fd) Fd { xs[5] }\n"
+                "pub fn main() i32 { 0 }\n")
+        a = analysis.analyze("oob.charmi", text)
+        self.assertEqual([(d.code, d.span.line) for d in a.diagnostics], [("P005", 2)])
+        self.assertNotIn("lower", a.stages_run)
+
 
 @dataclasses.dataclass(eq=False)
 class FutureExpr(A.Expr):

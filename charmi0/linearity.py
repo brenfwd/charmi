@@ -731,6 +731,8 @@ class _FnChecker:
             self.use_operand(st, rv.ptr, span)
             self.use_operand(st, rv.start, span)
             self.use_operand(st, rv.len, span)
+            if rv.end is not None:
+                self.use_operand(st, rv.end, span)
         elif isinstance(rv, cir.RawAddr):
             self.use_borrow(st, rv.place, span)
         elif isinstance(rv, cir.BitCast):

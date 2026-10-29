@@ -18,7 +18,7 @@ import unittest
 
 import llvmlite.binding as llvm
 
-from charmi0 import borrow, cir, codegen, hir, linearity, lower, parser, resolve, sema
+from charmi0 import borrow, cir, codegen, hir, linearity, lower, parser, ranges, resolve, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
 
@@ -63,8 +63,13 @@ def cir_text(cprog: cir.Program, name: str) -> str:
     raise AssertionError(f"no function {name}")
 
 
-def ir_of(tc: unittest.TestCase, text: str) -> str:
+def ir_of(tc: unittest.TestCase, text: str, analyze: bool = False) -> str:
     cprog = lower_src(tc, text)
+    if analyze:
+        # The range analysis marks the operations it proves (D-117, D-123).
+        diags = Diagnostics()
+        ranges.check_program(cprog, diags)
+        tc.assertFalse(diags.has_errors, diags.render("short"))
     return codegen.generate(cprog, codegen.Options())
 
 
@@ -318,11 +323,14 @@ class SemaShapeTests(SemaTestCase):
             """)
 
     def test_rejections(self):
+        # Phase 3b (D-119): a runtime index is P005 on CIR, after sema (the
+        # type errors here keep lowering from running); a constant index
+        # past the end is P005 in sema.
         self.expect("""
             fn f(xs: [3]i32, i: usize, s: []u8, p: ?*u8) void {
-                let a = xs[i]                       // <- P005
+                let a = xs[i]
                 let b = xs[3]                       // <- P005
-                let c = s[0]                        // <- P005
+                let c = s[0]
                 let d = 'λ' as u8                   // <- T004
                 let e = 1.0 % 2.0                   // <- T007
                 let g = unsafe { *p }               // <- T007
@@ -543,16 +551,24 @@ class CodegenShapeTests(unittest.TestCase):
         for flag in ("fast", "nnan", "ninf", "nsz", "arcp", "contract", "reassoc"):
             self.assertNotIn(" " + flag + " ", ir)
 
-    def test_geps_are_not_inbounds(self):
+    def test_geps_are_inbounds_only_when_proven(self):
+        # Spec 8.3, D-123: raw pointer arithmetic is never `inbounds`; a
+        # constant element of an array and a slice start proven at most the
+        # length are.
         ir = ir_of(self, """
             fn f(p: *u32, xs: [4]u8) u8 {
                 let q = unsafe { p.add(3).sub(1) }
                 let s = xs[1..3]
                 xs[2]
             }
-            """)
-        self.assertIn("getelementptr", ir)
-        self.assertNotIn("inbounds", ir)
+            """, analyze=True)
+        lines = [l for l in ir.splitlines() if "getelementptr" in l]
+        raw = [l for l in lines if "getelementptr i32" in l]
+        self.assertEqual(len(raw), 2, ir)
+        for l in raw:
+            self.assertNotIn("inbounds", l)
+        self.assertTrue(any("inbounds [4 x i8]" in l for l in lines), ir)
+        self.assertTrue(any("getelementptr inbounds i8" in l for l in lines), ir)
 
     def test_string_literal_is_nul_terminated_global(self):
         ir = ir_of(self, """
