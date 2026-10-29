@@ -19,9 +19,13 @@ Lowering rules (checkpoint 1):
 * integers are ``iN``, ``bool`` is ``i1``, ``void``/``never`` are ``{}`` in
   memory and have no value in signatures, references and raw pointers are
   opaque ``ptr``, structs are identified types ``struct.<Name>.<N>``;
-* arithmetic is plain (no ``nsw``/``nuw``/``exact``); shift amounts are
-  masked to the bit width (decisions D-029); float arithmetic is plain IEEE
-  (no fast-math flags, D-056); pointer arithmetic is a GEP without
+* integer ``add`` / ``sub`` / ``mul`` (and negation) get ``nsw`` (signed)
+  or ``nuw`` (unsigned) exactly when the range analysis proved them free of
+  overflow (``cir.Assign.proven``, decisions D-117), else they are plain;
+  divisions never get ``exact``; a shift amount is converted to the shifted
+  type's width and masked to the bit width unless it was proven in range
+  (D-029, D-115); no ``llvm.assume`` is emitted; float arithmetic is plain
+  IEEE (no fast-math flags, D-056); pointer arithmetic is a GEP without
   ``inbounds`` (D-060);
 * tuples are literal structs in declaration order, arrays ``[N x T]``,
   slices ``{ptr, i64}``; ``ProjIndex`` is a GEP ``[0, i]`` (constant);
@@ -917,15 +921,17 @@ class FunctionGen:
 
     # --- rvalues ----------------------------------------------------------
 
-    def rvalue(self, rv: cir.Rvalue) -> ir.Value:
+    def rvalue(self, rv: cir.Rvalue, proven: bool = False) -> ir.Value:
+        """``proven``: the range analysis proved the operation (``Assign.
+        proven``, decisions D-117)."""
         if isinstance(rv, cir.Use):
             return self.operand(rv.operand)
         if isinstance(rv, cir.Ref):
             return self.place_address(rv.place)
         if isinstance(rv, cir.BinOp):
-            return self.binop(rv)
+            return self.binop(rv, proven)
         if isinstance(rv, cir.UnOp):
-            return self.unop(rv)
+            return self.unop(rv, proven)
         if isinstance(rv, cir.Cast):
             return self.cast(rv)
         if isinstance(rv, cir.MakeStruct):
@@ -1028,7 +1034,7 @@ class FunctionGen:
         b.cbranch(b.icmp_unsigned("<", nxt, ir.Constant(i64, rv.count)), loop, done)
         b.position_at_end(done)
 
-    def binop(self, rv: cir.BinOp) -> ir.Value:
+    def binop(self, rv: cir.BinOp, proven: bool = False) -> ir.Value:
         b = self.builder
         lhs = self.operand(rv.lhs)
         rhs = self.operand(rv.rhs)
@@ -1036,6 +1042,13 @@ class FunctionGen:
         ty = rv.ty
         if isinstance(ty, T.FloatType):
             return self.float_binop(op, lhs, rhs)
+        # `nsw` / `nuw` only for an operation the range analysis proved (D-117).
+        flags: list[str] = []
+        if proven and (op == "add" or op == "sub" or op == "mul"):
+            if is_signed(ty):
+                flags.append("nsw")
+            else:
+                flags.append("nuw")
         if op == "ptr_add" or op == "ptr_sub":
             if not isinstance(ty, T.RawPtrType):
                 raise CodegenInternalError(f"`{op}` on {ty}")
@@ -1044,11 +1057,11 @@ class FunctionGen:
                 count = b.sub(ir.Constant(rhs.type, 0), rhs)
             return self.elem_gep(lhs, self.m.mem_type(ty.pointee), [count])
         if op == "add" or op == "add_wrap":
-            return b.add(lhs, rhs)
+            return b.add(lhs, rhs, flags=flags)
         if op == "sub" or op == "sub_wrap":
-            return b.sub(lhs, rhs)
+            return b.sub(lhs, rhs, flags=flags)
         if op == "mul" or op == "mul_wrap":
-            return b.mul(lhs, rhs)
+            return b.mul(lhs, rhs, flags=flags)
         if op == "div":
             if is_signed(ty):
                 return b.sdiv(lhs, rhs)
@@ -1058,8 +1071,18 @@ class FunctionGen:
                 return b.srem(lhs, rhs)
             return b.urem(lhs, rhs)
         if op == "shl" or op == "shr":
+            # The amount may have any integer type (D-115): bring it to the
+            # shifted value's width (a proven amount is below `bits` <= 128,
+            # so neither conversion changes it), and mask it unless proven.
             bits = int_bits(ty)
-            amount = b.and_(rhs, ir.Constant(lhs.type, bits - 1))
+            amount = rhs
+            abits = int_bits(self.fn.operand_type(rv.rhs))
+            if abits > bits:
+                amount = b.trunc(amount, lhs.type)
+            elif abits < bits:
+                amount = b.zext(amount, lhs.type)
+            if not proven:
+                amount = b.and_(amount, ir.Constant(lhs.type, bits - 1))
             if op == "shl":
                 return b.shl(lhs, amount)
             if is_signed(ty):
@@ -1114,7 +1137,7 @@ class FunctionGen:
             return b.fcmp_ordered(">=", lhs, rhs)
         raise CodegenInternalError(f"unknown float operator `{op}`")
 
-    def unop(self, rv: cir.UnOp) -> ir.Value:
+    def unop(self, rv: cir.UnOp, proven: bool = False) -> ir.Value:
         b = self.builder
         v = self.operand(rv.operand)
         if rv.op == "fneg":
@@ -1125,7 +1148,13 @@ class FunctionGen:
             bits = int_bits(rv.ty)
             return b.xor(v, ir.Constant(v.type, normalize_int(-1, bits)))
         if rv.op == "neg":
-            return b.sub(ir.Constant(v.type, 0), v)
+            flags: list[str] = []
+            if proven:
+                if is_signed(rv.ty):
+                    flags.append("nsw")
+                else:
+                    flags.append("nuw")
+            return b.sub(ir.Constant(v.type, 0), v, flags=flags)
         raise CodegenInternalError(f"unknown unary operator `{rv.op}`")
 
     def cast(self, rv: cir.Cast) -> ir.Value:
@@ -1201,7 +1230,7 @@ class FunctionGen:
                     self.aggregate_in_place(inst.dest, rv, dest_ty)
                     return
                 raise CodegenInternalError(f"rvalue {rv!r} of the large aggregate type {dest_ty}")
-            value = self.rvalue(rv)
+            value = self.rvalue(rv, inst.proven)
             self.builder.store(value, self.place_address(inst.dest))
             return
         if isinstance(inst, cir.Call):

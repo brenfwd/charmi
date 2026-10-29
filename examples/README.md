@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2 + Phase 3a range analysis). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -17,7 +17,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `03_linear_handle.charmi` | a linear resource the compiler forces every path to close |
 | `04_tickets.charmi` | spec 9.2: linear tokens consumed exactly once, in branches and loops |
 | `05_shapes.charmi` | algebraic data types: enums with payloads, exhaustive `match`, `enumerate()` |
-| `06_no_panic_math.charmi` | spec 9.3: `checked_*`, `try_from`, `xs.get(i)`, `?` on `Option` |
+| `06_no_panic_math.charmi` | spec 9.3 verbatim `average` (a division the range analysis proves nonzero), `checked_*`, `saturating_*`, `try_from`, `xs.get(i)`, `?` on `Option`, plain `+`/`*` proven by range tests |
 | `07_arrays_slices.charmi` | arrays, slices, `[x] ** N`, `for` over ranges, slices, and `&mut` arrays |
 | `08_defer.charmi` | `defer` on normal exit, loop iterations and early `return` |
 | `09_calculator.charmi` | byte literals, a checked-arithmetic evaluator, `?` chains |
@@ -33,7 +33,8 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/leaked_handle.charmi` | `L001`: a linear handle not closed on the error path |
 | `rejected/used_twice.charmi` | `L002`: a linear ticket redeemed twice |
 | `rejected/dangling_view.charmi` | `B004`: a view of a local buffer returned from the function |
-| `rejected/unproven_math.charmi` | `P001` / `P002` / `P005`: overflow, division and indexing not proven safe |
+| `rejected/unproven_math.charmi` | `P001` / `P002` / `P003` / `P004`: overflow, division, `MIN / -1` and shifts the range analysis cannot prove safe |
+| `rejected/unproven_index.charmi` | `P005`: an index not proven in range (`xs.get(i)` is always allowed) |
 | `rejected/borrow_conflict.charmi` | `B001`: reading a value while it is mutably borrowed |
 | `rejected/closure_called_twice.charmi` | `L009`: a linear closure (it owns a ticket) called twice |
 

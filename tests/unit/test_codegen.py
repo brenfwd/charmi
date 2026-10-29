@@ -1184,8 +1184,8 @@ class SmokeTests(CodegenTestCase):
         self.assertIsNone(res.ir_text)
 
     def test_obligation_errors_do_not_hide_checker_errors(self):
-        # D-044: P001-P004 from sema do not stop lowering and the CIR
-        # checkers, but no code is generated.
+        # D-044: P001-P004 from sema (here a constant division by zero) do
+        # not stop lowering and the CIR checkers, but no code is generated.
         path = self.write_src("oblig.charmi", (
             "const Ticket = linear struct {\n"
             "    id: u32,\n"
@@ -1194,21 +1194,43 @@ class SmokeTests(CodegenTestCase):
             "pub fn main() i32 {\n"
             "    let t = Ticket.new(7)\n"
             "    let a: i32 = 1\n"
-            "    a + 1\n"
+            "    a / 0\n"
             "}\n"
         ))
         out = os.path.join(self.tmp, "oblig")
         diags = Diagnostics()
         res = driver.compile_file(path, driver.Options(output=out), diags)
         self.assertFalse(res.ok)
-        self.assertEqual(set(diags.codes()), {("P001", 9), ("L001", 10)}, diags.render("short"))
+        self.assertEqual(set(diags.codes()), {("P002", 9), ("L001", 10)}, diags.render("short"))
         self.assertIsNotNone(res.program)
         self.assertIsNone(res.ir_text)
         self.assertFalse(os.path.exists(out))
         diags = Diagnostics()
         res = driver.compile_file(path, driver.Options(check_only=True), diags)
         self.assertFalse(res.ok)
+        self.assertEqual(set(diags.codes()), {("P002", 9), ("L001", 10)}, diags.render("short"))
+
+    def test_range_errors_next_to_checker_errors(self):
+        # The range analysis is the third CIR checker: its P001 is reported
+        # next to the linearity error, and no code is generated (D-113).
+        path = self.write_src("oblig2.charmi", (
+            "const Ticket = linear struct {\n"
+            "    id: u32,\n"
+            "    pub fn new(id: u32) Ticket { Ticket { id: id } }\n"
+            "}\n\n"
+            "pub fn main() i32 {\n"
+            "    let t = Ticket.new(7)\n"
+            "    let a: i32 = 1\n"
+            "    a + 2147483647\n"
+            "}\n"
+        ))
+        out = os.path.join(self.tmp, "oblig2")
+        diags = Diagnostics()
+        res = driver.compile_file(path, driver.Options(output=out), diags)
+        self.assertFalse(res.ok)
         self.assertEqual(set(diags.codes()), {("P001", 9), ("L001", 10)}, diags.render("short"))
+        self.assertIsNone(res.ir_text)
+        self.assertFalse(os.path.exists(out))
 
     def test_other_sema_errors_stop_before_lowering(self):
         # Any non-P sema error still stops the pipeline after sema.
@@ -1221,13 +1243,13 @@ class SmokeTests(CodegenTestCase):
             "    let t = Ticket.new(7)\n"
             "    let a: bool = 1\n"
             "    let b: i32 = 2\n"
-            "    b + 1\n"
+            "    b / 0\n"
             "}\n"
         ))
         diags = Diagnostics()
         res = driver.compile_file(path, driver.Options(check_only=True), diags)
         self.assertFalse(res.ok)
-        self.assertEqual(set(diags.codes()), {("T001", 8), ("P001", 10)}, diags.render("short"))
+        self.assertEqual(set(diags.codes()), {("T001", 8), ("P002", 10)}, diags.render("short"))
         self.assertIsNone(res.program)
 
     def test_ir_is_deterministic_within_a_process(self):

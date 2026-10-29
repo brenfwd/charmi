@@ -254,6 +254,26 @@ def _has_variant_proj(p: cir.Place) -> bool:
     return False
 
 
+# The source spelling of the HIR ops that carry a no-panic obligation
+# (spec 5.2; ``cir.OpSite``, decisions D-114).
+OBLIGATION_OPS: dict[str, str] = {
+    "add": "+", "sub": "-", "mul": "*", "div": "/", "rem": "%", "shl": "<<", "shr": ">>",
+}
+
+
+def op_site(e: hir.HBinary) -> cir.OpSite | None:
+    """The obligation site of an integer arithmetic ``HBinary`` (None for
+    every other op): the operator token, the operator as written (``+=``
+    for a compound assignment) and sema's help line."""
+    if e.op not in OBLIGATION_OPS or not isinstance(e.lhs.ty, T.IntType):
+        return None
+    span = e.op_span if e.op_span is not None else e.span
+    text = OBLIGATION_OPS[e.op]
+    if e.compound != "":
+        text = e.compound
+    return cir.OpSite(span, text, e.help)
+
+
 def _int_type(t: T.Type) -> T.IntType:
     if not isinstance(t, T.IntType):
         raise LowerError(f"expected an integer type, found {t}")
@@ -636,6 +656,8 @@ class FunctionLowerer:
             return self.lower_int_convert(e)
         if isinstance(e, hir.HCheckedArith):
             return self.lower_checked(e)
+        if isinstance(e, hir.HIntOp):
+            return self.lower_int_op(e)
         if isinstance(e, hir.HCoerce):
             return self.lower_coerce(e)
         if isinstance(e, hir.HCall):
@@ -695,9 +717,12 @@ class FunctionLowerer:
             ops = self.lower_args([e.lhs, e.rhs], None, [], False, pending)
             if isinstance(e.lhs.ty, T.TupleType):
                 return self.tuple_compare(e.op, ops[0], ops[1], e.lhs.ty, e.span)
-            return cir.BinOp(e.op, ops[0], ops[1], e.lhs.ty)
+            return cir.BinOp(e.op, ops[0], ops[1], e.lhs.ty, op_site(e))
         if isinstance(e, hir.HUnary):
-            return cir.UnOp(e.op, self.lower_operand(e.operand), e.operand.ty)
+            site: cir.OpSite | None = None
+            if e.op == "neg" and isinstance(e.operand.ty, T.IntType):
+                site = cir.OpSite(e.span, "-")
+            return cir.UnOp(e.op, self.lower_operand(e.operand), e.operand.ty, site)
         if isinstance(e, hir.HCast) and isinstance(e.expr.ty, T.EnumType):
             # A payload-free enum as an integer: its tag (D-067).
             if hir.is_place(e.expr):
@@ -1435,6 +1460,107 @@ class FunctionLowerer:
 
         return self.option_result(e.ty, bad, quotient, e.span)
 
+    def lower_int_op(self, e: hir.HIntOp) -> cir.Operand:
+        """``HIntOp`` (decisions D-116) as explicit control flow, so the range
+        analysis sees every value it can take: ``saturating_*`` is an
+        ``OverflowOp`` whose overflow edge stores the bound the exact result
+        passed; ``shl_wrapping`` / ``shr_wrapping`` mask the amount with ``bits
+        - 1`` first; ``min`` / ``max`` / ``clamp`` select with comparisons.
+        The operations made here carry no obligation (no ``OpSite``): each is
+        safe by construction."""
+        pending = Pending()
+        ops = self.lower_args(e.args, None, [], False, pending)
+        vals: list[cir.Operand] = []
+        i = 0
+        while i < len(ops):
+            vals.append(self.stabilize(ops[i], e.args[i].span))
+            i += 1
+        self.finish_pending(pending, e.span)
+        for v in vals:
+            if isinstance(self.fn.operand_type(v), T.NeverType):
+                return self.dead_operand(e.ty)
+        ty = _int_type(e.ty)
+        sp = e.span
+        op = e.op
+        if op == "shl_wrapping" or op == "shr_wrapping":
+            amount_ty = _int_type(self.fn.operand_type(vals[1]))
+            mask = self.rvalue_to_temp(cir.BinOp("and", vals[1], cir.Const(ty.bits - 1, amount_ty), amount_ty),
+                                       amount_ty, sp)
+            name = "shl"
+            if op == "shr_wrapping":
+                name = "shr"
+            return self.rvalue_to_temp(cir.BinOp(name, vals[0], mask, ty), ty, sp)
+        if op == "min" or op == "max":
+            cmp = "le"
+            if op == "max":
+                cmp = "ge"
+            return self.select_by(cmp, vals[0], vals[1], ty, sp)
+        if op == "clamp":
+            low = self.select_by("ge", vals[0], vals[1], ty, sp)
+            return self.select_by("le", low, vals[2], ty, sp)
+        if op != "saturating_add" and op != "saturating_sub" and op != "saturating_mul":
+            raise LowerError(f"integer operation {op}")
+        kind = op[len("saturating_"):]
+        pair_ty = T.TupleType((ty, T.BOOL))
+        pair = self.new_temp(pair_ty, sp)
+        self.emit(cir.Assign(cir.Place(pair), cir.OverflowOp(kind, vals[0], vals[1], ty), sp))
+        result = self.new_temp(ty, sp)
+        ok_bb = self.b.new_block()
+        over_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = sp
+        self.b.terminate(cir.Branch(cir.Copy(cir.Place(pair).field(1, "1")), over_bb, ok_bb, sp))
+        self.b.switch_to(ok_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Copy(cir.Place(pair).field(0, "0"))), sp))
+        self.goto(join, sp)
+        self.b.switch_to(over_bb)
+        if not ty.signed:
+            bound = ty.max
+            if kind == "sub":
+                bound = ty.min
+            self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Const(bound, ty)), sp))
+            self.goto(join, sp)
+        else:
+            # The exact result left the range downwards iff: `a + b` with b
+            # < 0, `a - b` with b > 0 (so: not b < 0, as b != 0 here), `a * b`
+            # with exactly one negative operand.
+            below = self.rvalue_to_temp(cir.BinOp("lt", vals[1], cir.Const(0, ty), ty), T.BOOL, sp)
+            if kind == "mul":
+                aneg = self.rvalue_to_temp(cir.BinOp("lt", vals[0], cir.Const(0, ty), ty), T.BOOL, sp)
+                below = self.rvalue_to_temp(cir.BinOp("xor", aneg, below, T.BOOL), T.BOOL, sp)
+            min_bb = self.b.new_block()
+            max_bb = self.b.new_block()
+            if kind == "sub":
+                self.b.terminate(cir.Branch(below, max_bb, min_bb, sp))
+            else:
+                self.b.terminate(cir.Branch(below, min_bb, max_bb, sp))
+            self.b.switch_to(min_bb)
+            self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Const(ty.min, ty)), sp))
+            self.goto(join, sp)
+            self.b.switch_to(max_bb)
+            self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Const(ty.max, ty)), sp))
+            self.goto(join, sp)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
+
+    def select_by(self, cmp: str, a: cir.Operand, b: cir.Operand, ty: T.IntType, span: Span | None) -> cir.Operand:
+        """``if a <cmp> b { a } else { b }`` into a new temporary."""
+        cond = self.rvalue_to_temp(cir.BinOp(cmp, a, b, ty), T.BOOL, span)
+        result = self.new_temp(ty, span)
+        then_bb = self.b.new_block()
+        else_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = span
+        self.b.terminate(cir.Branch(cond, then_bb, else_bb, span))
+        self.b.switch_to(then_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.Use(a), span))
+        self.goto(join, span)
+        self.b.switch_to(else_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.Use(b), span))
+        self.goto(join, span)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
+
     def lower_assign(self, s: hir.HAssign) -> None:
         # The value is evaluated before the place (left-hand side last).
         value = s.value
@@ -1447,7 +1573,7 @@ class FunctionLowerer:
             rhs = self.lower_args([value.rhs], None, [], False, cpending)[0]
             lhs = self.lower_operand(value.lhs)
             p = self.lower_place(s.place)
-            self.emit(cir.Assign(p, cir.BinOp(value.op, lhs, rhs, value.lhs.ty), s.span))
+            self.emit(cir.Assign(p, cir.BinOp(value.op, lhs, rhs, value.lhs.ty, op_site(value)), s.span))
             self.finish_pending(cpending, s.span)
             return
         pending = Pending()

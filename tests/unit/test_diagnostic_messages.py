@@ -95,11 +95,14 @@ class SemaMessageTests(MessageTestCase):
         self.assertIn("declare `x` with `var`", d.help)
 
     def test_p001_compound_assignment(self):
-        d = self.only("fn f(a: u32) u32 {\n    var v: u32 = 0\n    v += a\n    v\n}\n", "P001")
+        # Reported by the range analysis (D-114) at the operator, with sema's help.
+        d = self.only("fn f(a: u32, b: u32) u32 {\n    var v: u32 = b\n    v += a\n    v\n}\n", "P001")
         self.assertIn("`+=`", d.message)
         self.assertEqual((d.span.line, d.span.col), (3, 7))
         self.assertIn("`v = v +% a`", d.help)
+        self.assertIn("saturating_add", d.help)
         self.assertNotIn("+%=", d.help)
+        self.assertTrue(any("[0, 4294967295]" in n for n in d.notes), d.notes)
 
     def test_t017_explains_the_self_parameter(self):
         src = ("const P = struct {\n    x: u32,\n    fn wrong(self: u32) u32 { self }\n"

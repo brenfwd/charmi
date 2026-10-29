@@ -1,0 +1,265 @@
+// Phase 3a (spec 5.2, decisions D-113, D-114): plain `+ - *`, unary `-`,
+// compound assignments, `/ %` and `<< >>` on runtime values, accepted
+// because the range analysis proves them safe.  One function per interval
+// source: literals and declared types, comparisons (both operands, both
+// edges, `and` / `or` / `not`, a `bool` variable), `match` arms, `while`
+// conditions narrowed after the loop, array and slice lengths, `for`
+// counters, `min` / `max` / `clamp`, `%` by a constant, `&` masks, `>>` by
+// a constant, widening `as`, the payloads of `checked_*` / `try_from`, and
+// facts through shared references.  Spec 9.3 `average` and spec 9.6
+// `read_varint` verbatim (a `Reader` stands in for std, `@bit_cast` for
+// `value.bit_cast(i32)`).  Proven operations get `nsw` / `nuw` (D-117), so
+// every result is checked again at -O2 and -Os (./ci.sh).
+// expect-output:
+// declared: 25500 -254
+// compare: 1100 0 0 -100 100
+// logic: 9000 10000 98 0 0
+// match: 7 5000 41 0 101 0
+// while: 10 0 251 30 2500
+// lengths: 5 4 3
+// for: 15 135 590
+// select: 107 95 -30 0
+// bits: 10 258 16777216 9
+// payloads: 6 510 none 101 0
+// refs: 254 81 245
+// divide: 33 1 -7 0 0 0
+// divide: 14 2 0 7 7 0
+// shift: 1024 0 1024 -2 -16777216
+// average: 25 none 4294967295
+// varint: 300 127 -1 err
+// wrapping still wraps: 255 0
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+// Declared types of parameters: `u8 as u32` is at most 255.
+fn declared(a: u8, b: i8) void {
+    let x = (a as u32) * 100
+    let y = (b as i16) * 2
+    unsafe { printf("declared: %u %d\n".ptr, x, y as i32) }
+}
+
+fn compare(a: u32, b: u32, c: i32) void {
+    let s = if a < 1000 and b <= a { a + b } else { 0 }       // both operands narrowed
+    let d = if 100 > a { 99 - a } else { 0 }                  // operands swapped
+    let e: u32 = if a > 200 { 0 } else { 200 - a }                 // the else edge: a <= 200
+    let f = if c >= -100 and c < 0 { c * 1 } else { 0 }
+    let g = if c != -2147483648 { -c } else { 0 }             // != cuts an end
+    unsafe { printf("compare: %u %u %u %d %d\n".ptr, s, d, e, f, g) }
+}
+
+fn logic(a: u32, b: u8) void {
+    let x: u32 = if a > 100 or a == 0 { 0 } else { (a - 1) * 1000 }
+    let y = if not (a >= 50) { a * 1000 } else { 0 }
+    let small = b < 100
+    let z = if small { b + 1 } else { 0 }
+    let w = if not (b > 10 or a > 10) { b * a.truncate(u8) } else { 0 }
+    let v = if b >= 9 and b <= 9 { b * b } else { 0 }
+    unsafe { printf("logic: %u %u %u %u %u\n".ptr, x, y, z as u32, w as u32, v as u32) }
+}
+
+fn arm(x: u32) u32 {
+    match x {
+        0 => 7,
+        5 => x * 1000,
+        _ => x - 1,                       // x is not 0 here
+    }
+}
+
+fn payload_arm(x: ?u8) u8 {
+    match x {
+        Some(255) => 0,
+        Some(v) => v + 1,                 // v is not 255 here
+        None => 0,
+    }
+}
+
+fn loops(n: u32) void {
+    var i: u32 = 0
+    while i < 10 { i += 1 }               // i is 10 after the loop
+    var j = n
+    while j > 0 { j -= 1 }                // j is 0 after the loop
+    var k: u8 = 0
+    while k < 10 { k += 5 }               // k is 10..14 after the loop
+    var t: u32 = 0
+    var m: u32 = 0
+    while m < n and m < 1000 {
+        t = t +% m
+        m += 1
+    }
+    unsafe { printf("while: %u %u %u %u %u\n".ptr, i, j, (k + 241) as u32, i * 3, (m * m).min(2500)) }
+}
+
+fn lengths(s: []u8) void {
+    let a = [1u8, 2, 3, 4]
+    let x = a.len + 1
+    let y = s.len + 1                     // a slice length is at most isize.MAX
+    unsafe { printf("lengths: %u %u %u\n".ptr, x.truncate(u32), y.truncate(u32), s.len.truncate(u32)) }
+}
+
+fn counters(n: u32) void {
+    var t: u32 = 0
+    for i in 0..n { t = t +% (i + 1) }
+    var u: u32 = 0
+    for j in 3u32..8 { u = u +% j * j }
+    var w: usize = 0
+    for (k, c) in "abc".enumerate() { w = w +% (k + 1) * (c as usize) }
+    unsafe { printf("for: %u %u %u\n".ptr, t, u, w.truncate(u32)) }
+}
+
+fn select(a: u32, b: u32, c: i32) void {
+    let x = a.min(100) + b.min(200)
+    let y = a.max(5) - 5
+    let z = c.clamp(-10, 10) * 3
+    let w = (z + 30).truncate(u32)
+    unsafe { printf("select: %u %u %d %u\n".ptr, x, y.min(95), z, w) }
+}
+
+fn bits(a: u32, d: u64) void {
+    let r = a % 10 + 1
+    let m = (a & 0xff) * 2
+    let s = (d >> 40) + 1
+    let w = (r as u64) * 1000
+    unsafe { printf("bits: %u %u %llu %llu\n".ptr, r, m, s, w / 1000 - 1) }
+}
+
+fn payloads(a: u32, b: u64, c: u32) void {
+    let x = match a.checked_add(2) {
+        Some(s) => s / 2 + 1,             // s is at most u32.MAX
+        None => 0,
+    }
+    let y = match u8.try_from(b) {
+        Some(v) => (v as u16) * 2,        // v is at most 255
+        None => 0,
+    }
+    let z = u8.try_from(c)
+    unsafe { printf("payloads: %u %u %s".ptr, x, y as u32, if z.is_some() { "some".ptr } else { "none".ptr }) }
+    let s = (100u8).checked_add(1) ?? 0
+    let t = (250u8).checked_add(10) ?? 0
+    unsafe { printf(" %u %u\n".ptr, s as u32, t as u32) }
+}
+
+fn deref(r: &u8) u8 {
+    if *r < 255 { *r + 1 } else { 0 }
+}
+
+fn pair(p: &(u8, u8)) u8 {
+    if p.0 < 10 and p.1 < 10 { p.0 * p.1 } else { 0 }
+}
+
+fn copy_narrow(x: u8) u8 {
+    let y = x                             // a copy: narrowing it narrows x too
+    if y < 10 { x + 245 } else { 0 }
+}
+
+fn divide(a: u32, d: u32, s: i32, t: i32) void {
+    let q: u32 = if d == 0 { 0 } else { a / d }
+    let r = if d > 0 { a % d } else { 0 }
+    let u = if t > 0 { s / t } else { 0 }               // t > 0 excludes 0 and -1
+    let v = if t < -1 { s / t } else { 0 }              // t < -1 excludes 0 and -1
+    let w = if s > -100 and t < 0 { s / t } else { 0 }  // s is not MIN
+    let x = if t > 0 and t < 5 { 9 % t } else { 0 }
+    unsafe { printf("divide: %u %u %d %d %d %d\n".ptr, q, r, u, v, w, x) }
+}
+
+fn shift(a: u32, n: u32, b: i32, k: u8) void {
+    let x = if n < 32 { a << n } else { 0 }
+    let y = a >> (k & 31)
+    let z = (a as u64) << (n % 32)
+    let w = if k < 31 { b >> k } else { 0 }
+    let v = if n < 32 { b << (31 - n) } else { 0 }      // `31 - n` is proven too
+    unsafe { printf("shift: %u %u %llu %d %d\n".ptr, x, y, z, w, v) }
+}
+
+// Spec 9.3, verbatim.
+fn average(xs: []u32) ?u32 {
+    if xs.len == 0 { return None }
+    var sum: u64 = 0
+    for x in xs {
+        sum = sum.checked_add(x as u64)?       // ? on Option returns None
+    }
+    let n = xs.len as u64                       // range [1, isize.MAX] from the check above
+    Some(u32.try_from(sum / n)?)               // division proven nonzero
+}
+
+fn show_avg(v: ?u32) void {
+    match v {
+        Some(x) => unsafe { printf(" %u".ptr, x) },
+        None => unsafe { printf(" none".ptr) },
+    }
+}
+
+const ProtoError = enum { VarIntTooLong, Eof }
+
+// A stand-in for the std reader of spec 9.6.
+const Reader = struct {
+    data: []u8,
+    pos: usize,
+
+    pub fn read_u8(self: &mut Reader) ProtoError!u8 {
+        match self.data.get(self.pos) {
+            Some(b) => {
+                self.pos += 1                  // proven: `get` found an element, so pos < len
+                Ok(*b)
+            },
+            None => Err(ProtoError.Eof),
+        }
+    }
+}
+
+// Spec 9.6, verbatim but for `value.bit_cast(i32)` (std, decisions D-061).
+// VarInt decoding without panics: bounded loop, checked shifts
+pub fn read_varint(r: &mut Reader) ProtoError!i32 {
+    var value: u32 = 0
+    for i in 0..5 {                            // i: Range(u32, 0, 5)
+        let byte = r.read_u8()?
+        value |= ((byte & 0x7f) as u32) << (i * 7)   // shift amount proven < 32
+        if byte & 0x80 == 0 { return Ok(unsafe { @bit_cast(i32, value) }) }
+    }
+    Err(ProtoError.VarIntTooLong)
+}
+
+fn show_varint(data: []u8) void {
+    var r = Reader { data: data, pos: 0 }
+    match read_varint(&mut r) {
+        Ok(v) => unsafe { printf(" %d".ptr, v) },
+        Err(_) => unsafe { printf(" err".ptr) },
+    }
+}
+
+pub fn main() i32 {
+    declared(255, -127)
+    compare(600, 500, -100)
+    logic(10, 97)
+    unsafe {
+        printf("match: %u %u %u %u %u %u\n".ptr, arm(0), arm(5), arm(42), payload_arm(Some(255)) as u32,
+               payload_arm(Some(100)) as u32, payload_arm(None) as u32)
+    }
+    loops(50)
+    lengths("abc")
+    counters(5)
+    select(300, 7, -10)
+    bits(129, 18446744073709551615)
+    payloads(9, 255, 300)
+    let pr = (9u8, 9u8)
+    unsafe { printf("refs: %u %u %u\n".ptr, deref(&253) as u32, pair(&pr) as u32, copy_narrow(0) as u32) }
+    divide(100, 3, -21, 3)
+    divide(100, 7, -21, -3)
+    shift(1, 10, -8, 2)
+    unsafe { printf("average:".ptr) }
+    let data = [10u32, 20, 30, 40]
+    show_avg(average(&data))
+    let empty = [0u32] ** 0
+    show_avg(average(&empty))
+    let big = [4294967295u32, 4294967295]
+    show_avg(average(&big))
+    unsafe { printf("\nvarint:".ptr) }
+    show_varint(&[0xacu8, 0x02])
+    show_varint(&[0x7fu8])
+    show_varint(&[0xffu8, 0xff, 0xff, 0xff, 0x0f])
+    show_varint(&[0x80u8, 0x80, 0x80, 0x80, 0x80, 0x01])
+    let w: u8 = 255
+    unsafe { printf("\nwrapping still wraps: %u %u\n".ptr, (w +% 0) as u32, (w +% 1) as u32) }
+    0
+}

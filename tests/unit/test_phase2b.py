@@ -73,14 +73,16 @@ def lower_src(tc: unittest.TestCase, text: str) -> cir.Program:
 
 
 def all_diags(text: str) -> Diagnostics:
-    """Front end, lowering and both CIR checkers (when sema succeeded)."""
-    from charmi0 import borrow
+    """Front end, lowering and the three CIR checkers (when sema succeeded:
+    linearity, borrow and, from phase 3a, the range analysis)."""
+    from charmi0 import borrow, ranges
     prog, diags = front(text)
     if diags.has_errors:
         return diags
     cprog = lower.lower_program(prog, diags)
     linearity.check_program(cprog, diags)
     borrow.check_program(cprog, diags)
+    ranges.check_program(cprog, diags)
     return diags
 
 

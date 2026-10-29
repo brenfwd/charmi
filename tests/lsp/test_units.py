@@ -182,6 +182,29 @@ class PipelineTest(unittest.TestCase):
         self.assertIsNotNone(a.hprog)
         self.assertEqual(a.failures[0].stage, "lower")
 
+    def test_range_analysis_is_the_third_cir_checker(self):
+        # Phase 3a (decisions D-113, D-114): P001 comes from the range
+        # analysis on CIR, next to a linearity error, and only for what it
+        # cannot prove (`b + 1` after `b < 10` is fine).
+        text = ("const T = linear struct { id: u32 }\n"
+                "fn f(a: u32, b: u32) u32 {\n"
+                "    let t = T { id: 1 }\n"
+                "    if b < 10 { return b + 1 }\n"
+                "    a + b\n"
+                "}\n"
+                "pub fn main() i32 { 0 }\n")
+        a = analysis.analyze("r.charmi", text)
+        got = sorted((d.code, d.span.line) for d in a.diagnostics)
+        self.assertEqual(got, [("L001", 4), ("L001", 6), ("P001", 5)])
+        self.assertEqual(a.stages_run[len(a.stages_run) - 3:], ["linearity", "borrow", "ranges"])
+        os.environ[analysis.FAULT_ENV] = "ranges"
+        try:
+            a = analysis.analyze("r.charmi", "pub fn main() i32 { 0 }\n")
+        finally:
+            del os.environ[analysis.FAULT_ENV]
+        self.assertEqual([d.code for d in a.diagnostics], ["I001"])
+        self.assertEqual(a.failures[0].stage, "ranges")
+
 
 @dataclasses.dataclass(eq=False)
 class FutureExpr(A.Expr):

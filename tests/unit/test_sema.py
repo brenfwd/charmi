@@ -228,6 +228,9 @@ class HirValidator:
             if h.op == "ptr_add" or h.op == "ptr_sub":
                 if not isinstance(h.lhs.ty, T.RawPtrType) or h.rhs.ty != T.USIZE or h.ty != h.lhs.ty:
                     self.bad(f"pointer arithmetic on {h.lhs.ty} by {h.rhs.ty}")
+            elif h.op == "shl" or h.op == "shr":
+                if not isinstance(h.rhs.ty, (T.IntType, T.NeverType)) or h.ty != h.lhs.ty:
+                    self.bad(f"shift of {h.lhs.ty} by {h.rhs.ty}")
             elif h.lhs.ty != h.rhs.ty:
                 self.bad(f"binop operand types differ: {h.lhs.ty} vs {h.rhs.ty}")
         elif isinstance(h, hir.HUnary):
@@ -326,6 +329,25 @@ class HirValidator:
                 self.bad(f"HCheckedArith operands {h.lhs.ty} / {h.rhs.ty}")
             elif T.variant_payload(h.ty, T.SOME_VARIANT) != h.lhs.ty:
                 self.bad(f"HCheckedArith type {h.ty} for {h.lhs.ty}")
+        elif isinstance(h, hir.HIntOp):
+            # Phase 3a (D-116): every operand has the result's integer type,
+            # except a wrapping shift's amount (any integer type).
+            for a in h.args:
+                self.expr(a)
+            want = {"saturating_add": 2, "saturating_sub": 2, "saturating_mul": 2, "shl_wrapping": 2,
+                    "shr_wrapping": 2, "min": 2, "max": 2, "clamp": 3}
+            if h.op not in want or len(h.args) != want[h.op] or not isinstance(h.ty, T.IntType):
+                self.bad(f"HIntOp {h.op} with {len(h.args)} operands of type {h.ty}")
+            else:
+                i = 0
+                while i < len(h.args):
+                    at = h.args[i].ty
+                    if h.op.endswith("_wrapping") and i == 1:
+                        if not isinstance(at, T.IntType):
+                            self.bad(f"HIntOp {h.op} amount of type {at}")
+                    elif at != h.ty:
+                        self.bad(f"HIntOp {h.op} operand {i} of type {at}, not {h.ty}")
+                    i += 1
 
     def for_loop(self, h: hir.HFor) -> None:
         """Phase 2c (decisions D-079, D-080): the iterable's type decides the
@@ -498,6 +520,8 @@ def iter_exprs(h):
             stack.append(x.expr)
         elif isinstance(x, hir.HCheckedArith):
             stack.extend([x.lhs, x.rhs])
+        elif isinstance(x, hir.HIntOp):
+            stack.extend(x.args)
     return out
 
 
@@ -1062,7 +1086,7 @@ class LetVarAssignTests(SemaTestCase):
         rx = assigns[2].place
         self.assertIsInstance(rx, hir.HField)
         self.assertIsInstance(rx.base, hir.HDeref)
-        # compound assignment desugaring (D-004): a = a & 3
+        # compound assignment desugaring (D-004, D-114): a = a & 3
         comp = assigns[4]
         self.assertIsInstance(comp.value, hir.HBinary)
         self.assertEqual(comp.value.op, "and")
@@ -1081,9 +1105,9 @@ class LetVarAssignTests(SemaTestCase):
                 let p = P { x: 1 }
                 p.x = 2                // <- T005
                 var c = 1
-                c += 1                 // <- P001
-                c -= 1                 // <- P001
-                c *= 2                 // <- P001
+                c += 1                 // proven or P001 by the range analysis (D-114)
+                c -= 1
+                c *= 2
                 5 = c                  // <- T005
                 c = true               // <- T001
             }
@@ -1544,7 +1568,8 @@ class OperatorTests(SemaTestCase):
                 let w = c < c                // <- T007
                 let v = c & c
                 let v2 = c ^ 1               // <- T007
-                let u = a << b               // <- T007
+                let u = a << b               // the amount may have any integer type (D-115)
+                let u2 = a << c              // <- T007
                 let t = -c                   // <- T007
                 let s = ~c                   // <- T007
                 let q = a and c              // <- T001
@@ -1581,26 +1606,47 @@ class OperatorTests(SemaTestCase):
         self.assertFalse(self.let_init(f, "n").value)
 
     def test_no_panic_restrictions(self):
-        # D-004: P001-P004 and folding overflow T004
+        # D-114: sema reports P002-P004 only where they can never be proven
+        # (two constants, a constant zero divisor or out-of-range shift
+        # amount) and folding overflow T004; every other obligation is the
+        # range analysis' (tests/unit/test_ranges.py).
         self.expect("""
             fn f(a: u32, s: i32, n: u32) void {
-                let x = a + 1                // <- P001
-                let y = a - a                // <- P001
-                let z = a * 2                // <- P001
-                let w = -s                   // <- P001
-                let q = a / n                // <- P002
+                let x = a + 1
+                let y = a - a
+                let z = a * 2
+                let w = -s
+                let q = a / n
                 let r = a % 0                // <- P002
-                let t = s / -1               // <- P003
-                let u = s % -1               // <- P003
-                let v = a << n               // <- P004
+                let t = s / -1
+                let u = s % -1
+                let v = a << n
                 let k = a << 32              // <- P004
                 let j = a >> 40              // <- P004
                 let o: u8 = 200u8 + 100u8    // <- T004
                 let p: u8 = 255 + 1          // <- T004
                 let m = 2147483647 + 1       // <- T004
                 let l = -2147483648i32 / -1  // <- P003
+                let h = -2147483648i32 % -1  // <- P003
             }
             """)
+
+    def test_unfolded_obligations_are_left_to_the_range_analysis(self):
+        # The operations stay in the HIR with their op spans (D-114).
+        prog = self.ok("""
+            fn f(a: u32, s: i32, n: u32) void {
+                let x = a + 1
+                let w = -s
+                let q = a / n
+                let v = a << n
+            }
+            """)
+        f = self.fn(prog, "f")
+        self.assertEqual(self.let_init(f, "x").op, "add")
+        self.assertEqual(self.let_init(f, "w").op, "neg")
+        self.assertEqual(self.let_init(f, "q").op, "div")
+        self.assertEqual(self.let_init(f, "v").op, "shl")
+        self.assertIsNotNone(self.let_init(f, "x").op_span)
 
     def test_obligation_errors_leave_valid_hir(self):
         # D-044: lowering and the CIR checkers still run after P001-P004, so
@@ -1611,12 +1657,12 @@ class OperatorTests(SemaTestCase):
             fn f(a: u32, s: i32, n: u32) u32 {
                 let x = 5 / 0                // <- P002
                 let y: u8 = 1 << -1          // <- P004
-                var z = a + n                // <- P001
-                z += 1                       // <- P001
-                let w = -s                   // <- P001
-                let q = a / n                // <- P002
-                let v = a << n               // <- P004
-                let t = s / -1               // <- P003
+                var z = a + n
+                z += 1
+                let w = -s
+                let q = a / 0                // <- P002
+                let v = a << 40              // <- P004
+                let t = -2147483648i32 / -1  // <- P003
                 z +% C +% D
             }
             """

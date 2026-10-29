@@ -166,6 +166,29 @@ def trunc_div(a: int, b: int) -> int:
     return q
 
 
+def fold_int_op(name: str, vals: list[int], ty: T.IntType) -> int:
+    """Constant value of an ``HIntOp`` (saturating, min/max/clamp) on
+    constants of type ``ty`` (decisions D-116)."""
+    a = vals[0]
+    if name == "min":
+        return min(a, vals[1])
+    if name == "max":
+        return max(a, vals[1])
+    if name == "clamp":
+        return min(max(a, vals[1]), vals[2])
+    b = vals[1]
+    v = a * b
+    if name == "saturating_add":
+        v = a + b
+    elif name == "saturating_sub":
+        v = a - b
+    if v < ty.min:
+        return ty.min
+    if v > ty.max:
+        return ty.max
+    return v
+
+
 def trunc_rem(a: int, b: int) -> int:
     return a - b * trunc_div(a, b)
 
@@ -394,6 +417,8 @@ def always_diverges(h: hir.HExpr) -> bool:
         subs = [h.expr]
     elif isinstance(h, hir.HCheckedArith):
         subs = [h.lhs, h.rhs]
+    elif isinstance(h, hir.HIntOp):
+        subs = h.args
     elif isinstance(h, hir.HIf) or isinstance(h, hir.HWhile):
         subs = [h.cond]
     elif isinstance(h, hir.HFor):
@@ -538,6 +563,14 @@ BUILTIN_VARIANTS: dict[str, tuple[str, int]] = {
 CHECKED_METHODS: dict[str, str] = {
     "checked_add": "add", "checked_sub": "sub", "checked_mul": "mul",
     "checked_div": "div", "checked_rem": "rem",
+}
+
+# Integer methods that become an ``HIntOp`` (phase 3a, decisions D-116):
+# name -> number of arguments.
+INT_OP_METHODS: dict[str, int] = {
+    "saturating_add": 1, "saturating_sub": 1, "saturating_mul": 1,
+    "shl_wrapping": 1, "shr_wrapping": 1,
+    "min": 1, "max": 1, "clamp": 2,
 }
 
 # A `match` arm expands into at most this many or-free alternatives
@@ -729,8 +762,8 @@ def source_text(span: Span) -> str:
 
 
 def compound_wrap_help(s: ast.Assign, op: str) -> str:
-    """P001 help for `v += a`: there is no `+%=` (D-004), so spell out the
-    wrapping assignment."""
+    """P001 help for `v += a` (the range analysis reports it, D-114): there
+    is no `+%=`, so spell out the wrapping assignment."""
     target = source_text(s.target.span)
     value = source_text(s.value.span)
     if "\n" in target or len(target) > 40:
@@ -739,8 +772,9 @@ def compound_wrap_help(s: ast.Assign, op: str) -> str:
         value = "..."
     elif isinstance(s.value, ast.Binary):
         value = "(" + value + ")"  # `v -= a - b` is `v = v -% (a - b)`
-    return (f"write `{target} = {target} {op}% {value}`: there are no wrapping compound assignments "
-            "(range analysis arrives in phase 3; decisions D-004)")
+    method = CHECKED_NAMES.get(op, "add")
+    return (f"write `{target} = {target} {op}% {value}` (there are no wrapping compound assignments), "
+            f"or use `checked_{method}` / `saturating_{method}` (decisions D-114)")
 
 
 def place_through_deref(h: hir.HExpr) -> bool:
@@ -784,6 +818,8 @@ def clone_place(h: hir.HExpr) -> hir.HExpr:
 
 CMP_OPS = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
 ARITH_OPS = {"+": "add", "-": "sub", "*": "mul"}
+# The method stem of `checked_*` / `saturating_*` for an operator (P001 helps).
+CHECKED_NAMES = {"+": "add", "-": "sub", "*": "mul"}
 WRAP_OPS = {"+%": "add_wrap", "-%": "sub_wrap", "*%": "mul_wrap"}
 BIT_OPS = {"&": "and", "|": "or", "^": "xor"}
 DIV_OPS = {"/": "div", "%": "rem"}
@@ -3672,6 +3708,8 @@ class BodyChecker:
             return self.check_ptr_method(e, callee, cur, st)
         if (is_int(st) or is_comptime_int(st)) and (callee.name in CHECKED_METHODS or callee.name == "truncate"):
             return self.check_int_method(e, callee, cur)
+        if (is_int(st) or is_comptime_int(st)) and callee.name in INT_OP_METHODS:
+            return self.check_int_op(e, callee, cur)
         if (isinstance(st, T.EnumType) and st.builtin != ""
                 and callee.name in ("is_some", "is_none", "is_ok", "is_err")):
             return self.check_variant_query(e, callee, cur, st)
@@ -4267,6 +4305,106 @@ class BodyChecker:
             return hir.HMakeEnum(opt, e.span, T.NONE_VARIANT, None)
         return hir.HCheckedArith(opt, e.span, op, lhs, rhs)
 
+    def check_int_op(self, e: ast.Call, callee: ast.Field, cur: hir.HExpr) -> hir.HExpr:
+        """``a.saturating_add(b)`` (sub, mul), ``a.shl_wrapping(n)`` /
+        ``a.shr_wrapping(n)``, ``a.min(b)`` / ``a.max(b)``, ``x.clamp(lo,
+        hi)``: always-allowed integer operations (spec 5.2; decisions D-116).
+        The operands have one integer type (a ``comptime_int`` takes the
+        other's, two constants default to ``i32``), except a shift amount,
+        which may have any integer type (D-115).  Constants fold."""
+        name = callee.name
+        want = INT_OP_METHODS[name]
+        if len(e.args) != want:
+            plural = "argument" if want == 1 else "arguments"
+            self.error("T002", f"`{name}` takes {want} {plural} but {len(e.args)} were given", e.span,
+                       label=f"expected {want} {plural}")
+            self.infer_args(e.args)
+            return self.err_expr(e.span)
+        lhs = self.use_value(cur)
+        if name == "shl_wrapping" or name == "shr_wrapping":
+            return self.check_wrapping_shift(e, callee, lhs)
+        args: list[hir.HExpr] = [lhs]
+        for a in e.args:
+            hint = lhs.ty if is_int(lhs.ty) else None
+            h = self.operand_value(a, hint)
+            if is_err(h.ty):
+                return self.err_expr(e.span)
+            args.append(h)
+        ty: T.Type | None = None
+        for h in args:
+            if is_int(h.ty):
+                ty = h.ty
+                break
+        if ty is None:
+            ty = T.I32
+        for h in args:
+            if is_never(h.ty):
+                return self.int_op_never(args, e.span)
+        out: list[hir.HExpr] = []
+        for h in args:
+            if is_comptime_int(h.ty):
+                h = self.coerce(h, ty)
+            elif h.ty != ty:
+                self.error("T007", f"mismatched operand types for `{name}`: `{ty}` and `{h.ty}`", h.span,
+                           label="operand types differ",
+                           help="there are no implicit integer conversions; widen with `as` (decisions D-020)")
+                return self.err_expr(e.span)
+            if is_err(h.ty):
+                return self.err_expr(e.span)
+            out.append(h)
+        assert isinstance(ty, T.IntType)
+        consts: list[int] = []
+        for h in out:
+            if isinstance(h, hir.HIntLit):
+                consts.append(h.value)
+        if len(consts) == len(out):
+            return hir.HIntLit(ty, e.span, fold_int_op(name, consts, ty))
+        return hir.HIntOp(ty, e.span, name, out)
+
+    def int_op_never(self, args: list[hir.HExpr], span: Span) -> hir.HExpr:
+        """An integer method with a diverging operand: evaluate the operands
+        up to the first diverging one; the call is `never` (D-063)."""
+        stmts: list[hir.HStmt] = []
+        for h in args:
+            if is_never(h.ty):
+                return hir.HBlock(T.NEVER, span, stmts, h, span)
+            if not isinstance(h, hir.HIntLit):
+                stmts.append(hir.HExprStmt(h.span, self.materialize(h, None)))
+        return self.err_expr(span)
+
+    def check_wrapping_shift(self, e: ast.Call, callee: ast.Field, lhs: hir.HExpr) -> hir.HExpr:
+        """``a.shl_wrapping(n)`` / ``a.shr_wrapping(n)``: the shift by ``n &
+        (bits - 1)``, so it is always allowed (spec 5.2; D-116)."""
+        name = callee.name
+        amount = self.operand_value(e.args[0], None)
+        if is_err(lhs.ty) or is_err(amount.ty):
+            return self.err_expr(e.span)
+        if is_comptime_int(lhs.ty):
+            # The amount's type says nothing about the shifted value's
+            # (D-115): a constant receiver is an `i32`, like `1 << n` (D-003).
+            lhs = self.materialize(lhs, None)
+        if is_never(lhs.ty):
+            return lhs
+        lt = lhs.ty
+        if not isinstance(lt, T.IntType):
+            self.error("T007", f"`{name}` needs an integer, found `{lt}`", callee.name_span,
+                       label="not an integer")
+            return self.err_expr(e.span)
+        if is_never(amount.ty):
+            return hir.HBlock(T.NEVER, e.span, [hir.HExprStmt(lhs.span, lhs)], amount, e.span)
+        if not (is_int(amount.ty) or is_comptime_int(amount.ty)):
+            self.error("T007", f"shift amount must be an integer, found `{amount.ty}`", amount.span,
+                       label="not an integer")
+            return self.err_expr(e.span)
+        if isinstance(amount, hir.HIntLit):
+            k = amount.value & (lt.bits - 1)
+            if isinstance(lhs, hir.HIntLit):
+                if name == "shl_wrapping":
+                    return hir.HIntLit(lt, e.span, wrap_int(lhs.value << k, lt))
+                return hir.HIntLit(lt, e.span, lhs.value >> k)
+            amount = hir.HIntLit(lt, amount.span, k)
+        return hir.HIntOp(lt, e.span, name, [lhs, amount])
+
     def check_variant_query(self, e: ast.Call, callee: ast.Field, cur: hir.HExpr, st: T.Type) -> hir.HExpr:
         """``o.is_some()`` / ``is_none()`` on ``?T``, ``r.is_ok()`` / ``is_err()``
         on ``E!T``: a by-reference ``match`` (nothing is consumed)."""
@@ -4396,8 +4534,7 @@ class BodyChecker:
                                label=f"out of range for `{ty}` ({range_text(ty)})")
                     return self.err_expr(e.span)  # no cascading T001
                 return hir.HIntLit(h.ty, e.span, v)
-            self.error("P001", "negation is not proven free of overflow", e.span,
-                       label="may overflow", help="write `0 -% x` (range analysis arrives in phase 3; decisions D-004)")
+            # The range analysis on CIR proves it or reports P001 (D-114).
             return hir.HUnary(h.ty, e.span, "neg", h)
         if op == "not":
             h = self.expr_to(e.operand, T.BOOL)
@@ -4744,13 +4881,10 @@ class BodyChecker:
                 else:
                     v = l.value * r.value
                 return self.fold_result(v, ty, span)
+            # Not folded: the range analysis on CIR proves it free of
+            # overflow or reports P001 at the operator (D-113, D-114).
             if compound is not None:
-                self.error("P001", f"`{compound.op}` is not proven free of overflow", op_span,
-                           label="may overflow", help=compound_wrap_help(compound, op))
-                return hir.HBinary(ty, span, name, l, r, op_span)
-            self.error("P001", f"`{op}` is not proven free of overflow", op_span, label="may overflow",
-                       help=f"use the wrapping operator `{op}%` (range analysis arrives in phase 3; "
-                            "decisions D-004)")
+                return hir.HBinary(ty, span, name, l, r, op_span, compound.op, compound_wrap_help(compound, op))
             return hir.HBinary(ty, span, name, l, r, op_span)
         if op in WRAP_OPS:
             name = WRAP_OPS[op]
@@ -4838,39 +4972,45 @@ class BodyChecker:
 
     def div_op(self, op: str, l: hir.HExpr, r: hir.HExpr, ty: T.Type, span: Span,
                op_span: Span) -> hir.HExpr:
+        """``/`` and ``%`` on integers.  Two constants are folded here; a
+        constant zero divisor is P002 whatever the dividend (it can never be
+        proven), and the divisor becomes the placeholder 1 so the range
+        analysis does not report it again.  Every other division is the
+        range analysis' obligation (P002, P003; decisions D-113, D-114)."""
         name = DIV_OPS[op]
         if not isinstance(r, hir.HIntLit):
-            self.error("P002", f"divisor of `{op}` is not proven nonzero", op_span, label="may divide by zero",
-                       help="divide by a nonzero constant (range analysis arrives in phase 3; decisions D-004)")
             return hir.HBinary(ty, span, name, l, r, op_span)
         if r.value == 0:
-            self.error("P002", f"`{op}` by zero", op_span, label="divisor is zero")
-            if is_comptime_int(ty):
+            self.error("P002", f"`{op}` by zero", op_span, label="divisor is zero",
+                       help="test the divisor first, or use `checked_div` / `checked_rem` (decisions D-114)")
+            if is_comptime_int(ty) or isinstance(l, hir.HIntLit):
                 # Nothing to fold; a placeholder constant keeps the HIR free of
                 # comptime-typed operations (lowering still runs after P-codes,
                 # decisions D-044) and avoids follow-up type errors.
                 return hir.HIntLit(ty, span, 0)
+            return hir.HBinary(ty, span, name, l, hir.HIntLit(ty, r.span, 1), op_span)
+        if not isinstance(l, hir.HIntLit):
             return hir.HBinary(ty, span, name, l, r, op_span)
         signed = is_comptime_int(ty) or (isinstance(ty, T.IntType) and ty.signed)
-        if signed and r.value == -1:
-            bad = True
-            if isinstance(l, hir.HIntLit):
-                bad = isinstance(ty, T.IntType) and l.value == ty.min
-            if bad:
-                self.error("P003", f"`{op}` by -1 is not proven free of `{ty}` MIN / -1 overflow", op_span,
-                           label="may overflow",
-                           help="the dividend must be a constant other than MIN (decisions D-004)")
-                return hir.HBinary(ty, span, name, l, r, op_span)
-        if isinstance(l, hir.HIntLit):
-            if op == "/":
-                v = trunc_div(l.value, r.value)
-            else:
-                v = trunc_rem(l.value, r.value)
-            return self.fold_result(v, ty, span)
-        return hir.HBinary(ty, span, name, l, r, op_span)
+        if signed and r.value == -1 and isinstance(ty, T.IntType) and l.value == ty.min:
+            self.error("P003", f"`{op}` of `{ty}` MIN by -1 overflows", op_span, label="MIN / -1 overflows",
+                       help="use `checked_div` / `checked_rem` (decisions D-114)")
+            return hir.HIntLit(ty, span, 0)
+        if op == "/":
+            v = trunc_div(l.value, r.value)
+        else:
+            v = trunc_rem(l.value, r.value)
+        return self.fold_result(v, ty, span)
 
     def shift_op(self, op: str, l: hir.HExpr, r: hir.HExpr, span: Span, op_span: Span,
                  expected: T.Type | None) -> hir.HExpr:
+        """``<<`` / ``>>``.  The result has the left operand's type; the
+        amount may have any integer type (spec 5.2: it must lie in
+        ``[0, bits)``; decisions D-115).  Two constants are folded here, and
+        a constant amount outside ``[0, bits)`` is P004 whatever the shifted
+        value (it can never be proven; the amount becomes the placeholder
+        0).  Every other shift is the range analysis' obligation (P004;
+        decisions D-113, D-114)."""
         name = SHIFT_OPS[op]
         if is_comptime_int(l.ty) and is_comptime_int(r.ty):
             assert isinstance(l, hir.HIntLit) and isinstance(r, hir.HIntLit)
@@ -4895,34 +5035,31 @@ class BodyChecker:
                        label="expected an integer")
             return self.err_expr(span)
         bits = lt.bits
-        if isinstance(r, hir.HIntLit) and is_comptime_int(r.ty):
-            amount = r.value
-            r = hir.HIntLit(lt, r.span, amount)
-            if amount < 0 or amount >= bits:
-                self.error("P004", f"shift amount {amount} is not less than the bit width of `{lt}` ({bits})",
-                           op_span, label="shift amount out of range")
-                return hir.HBinary(lt, span, name, l, r, op_span)
-        elif is_never(r.ty):
+        if is_never(r.ty):
             r = hir.HCoerce(lt, r.span, r, "never")
             return hir.HBinary(lt, span, name, l, r, op_span)
-        elif r.ty != lt:
-            self.error("T007", f"shift amount must have type `{lt}`, found `{r.ty}`", op_span,
-                       label="operand types differ", help="convert the amount with `as` (decisions D-025)")
+        if not (is_int(r.ty) or is_comptime_int(r.ty)):
+            self.error("T007", f"shift amount must be an integer, found `{r.ty}`", op_span,
+                       label="not an integer", help="shift amounts have any integer type (decisions D-115)")
             return self.err_expr(span)
-        elif not isinstance(r, hir.HIntLit):
-            self.error("P004", f"shift amount is not proven less than the bit width of `{lt}` ({bits})",
-                       op_span, label="may shift out of range",
-                       help="shift by a constant (range analysis arrives in phase 3; decisions D-004)")
-            return hir.HBinary(lt, span, name, l, r, op_span)
-        else:
-            if r.value < 0 or r.value >= bits:
-                self.error("P004", f"shift amount {r.value} is not less than the bit width of `{lt}` ({bits})",
-                           op_span, label="shift amount out of range")
-                return hir.HBinary(lt, span, name, l, r, op_span)
-        if isinstance(l, hir.HIntLit) and isinstance(r, hir.HIntLit):
-            if op == "<<":
-                return hir.HIntLit(lt, span, wrap_int(l.value << r.value, lt))
-            return hir.HIntLit(lt, span, l.value >> r.value)
+        if isinstance(r, hir.HIntLit):
+            amount = r.value
+            if amount < 0 or amount >= bits:
+                msg = f"shift amount {amount} is not less than the bit width of `{lt}` ({bits})"
+                if amount < 0:
+                    msg = f"shift amount {amount} is negative"
+                self.error("P004", msg, op_span, label="shift amount out of range",
+                           help=f"`{lt}` shifts by 0 to {bits - 1}; `{'shl' if op == '<<' else 'shr'}_wrapping` "
+                                "masks the amount (decisions D-114)")
+                if isinstance(l, hir.HIntLit):
+                    return hir.HIntLit(lt, span, 0)
+                return hir.HBinary(lt, span, name, l, hir.HIntLit(lt, r.span, 0), op_span)
+            if is_comptime_int(r.ty):
+                r = hir.HIntLit(lt, r.span, amount)
+            if isinstance(l, hir.HIntLit):
+                if op == "<<":
+                    return hir.HIntLit(lt, span, wrap_int(l.value << amount, lt))
+                return hir.HIntLit(lt, span, l.value >> amount)
         return hir.HBinary(lt, span, name, l, r, op_span)
 
     def check_cast(self, e: ast.Cast) -> hir.HExpr:

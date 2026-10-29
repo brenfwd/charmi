@@ -1,7 +1,7 @@
 """CIR: Charmi IR, a CFG of basic blocks per function (spec 8.2).
 
 Produced by ``lower.py`` from HIR; consumed by ``linearity.py``,
-``borrow.py`` (and later ``ranges.py``, ``callgraph.py``) and ``codegen.py``.
+``borrow.py``, ``ranges.py`` (and later ``callgraph.py``) and ``codegen.py``.
 
 Model (MIR-like):
 
@@ -31,6 +31,16 @@ Model (MIR-like):
 * **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
   ``Discard``, ``Destructure``, and from phase 2c ``IterEnd``.
 * **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
+* Phase 3a (decisions D-113, D-114): an integer ``BinOp`` "add" / "sub" /
+  "mul" / "div" / "rem" / "shl" / "shr" or ``UnOp`` "neg" written in the
+  source carries an ``OpSite`` (the operator token, the operator as written,
+  a help line): its no-panic obligation (P001-P004) is discharged by the
+  range analysis (``ranges.py``), which reports the error at the site and,
+  for a proven operation, sets ``Assign.proven`` (codegen then emits
+  ``nsw`` / ``nuw`` and an unmasked shift).  An operation without a site is
+  compiler-generated and safe by construction (a ``for`` counter's
+  increment, the division of ``checked_div`` after its tests): it carries
+  no obligation.
 * Phase 2e (decisions D-090..D-092): a function's address is a ``Const``
   whose value is the ``Function`` (type ``FnType``); a call through a
   function value is a ``Call`` with ``func`` None and a ``callee`` operand.
@@ -251,25 +261,44 @@ class RawAddr:
 
 
 @dataclass(frozen=True)
+class OpSite:
+    """Where an arithmetic operation with a no-panic obligation (spec 5.2)
+    was written: ``span`` is the operator token (the whole ``-x`` for a
+    negation), ``text`` the operator as written (``"+"``, ``"+="``, ``"<<"``,
+    ``"-"``), ``help`` a help line sema chose ("" -> the range analysis'
+    default for the operator).  Decisions D-114."""
+
+    span: Span
+    text: str
+    help: str = ""
+
+
+@dataclass(frozen=True)
 class BinOp:
     """op: see ``hir.BINOPS`` minus "land"/"lor" (lowered to control flow).
     ``ty`` is the type of ``lhs`` (comparisons produce bool; "ptr_add" /
-    "ptr_sub" produce ``ty`` and take a usize ``rhs``).  "eq"/"ne" never
-    see tuples: lowering expands tuple equality elementwise."""
+    "ptr_sub" produce ``ty`` and take a usize ``rhs``; "shl" / "shr" take an
+    amount ``rhs`` of any integer type, decisions D-115).  "eq"/"ne" never
+    see tuples: lowering expands tuple equality elementwise.  ``site``: the
+    source operator of an operation with a no-panic obligation (P001-P004),
+    None for every other operation (see the module docstring)."""
 
     op: str
     lhs: Operand
     rhs: Operand
     ty: Type
+    site: OpSite | None = None
 
 
 @dataclass(frozen=True)
 class UnOp:
-    """op in {"not", "bitnot", "neg"}."""
+    """op in {"not", "bitnot", "neg"}; ``site`` as for ``BinOp`` (a source
+    negation: P001)."""
 
     op: str
     operand: Operand
     ty: Type
+    site: OpSite | None = None
 
 
 @dataclass(frozen=True)
@@ -395,9 +424,17 @@ Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | Mak
 
 @dataclass(eq=False)
 class Assign:
+    """``dest = value``.  ``proven`` is set by the range analysis
+    (``ranges.py``, decisions D-113, D-117) when ``value`` is an integer
+    "add" / "sub" / "mul" / "neg" proven free of overflow (codegen emits
+    ``nsw`` for signed, ``nuw`` for unsigned types) or a "shl" / "shr" whose
+    amount is proven in ``[0, bits)`` (codegen emits no mask); False keeps
+    the plain operation."""
+
     dest: Place
     value: Rvalue
     span: Span | None = None
+    proven: bool = False
 
 
 @dataclass(eq=False)
@@ -778,7 +815,10 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
 def fmt_inst(fn: Function, inst: Inst) -> str:
     if isinstance(inst, Assign):
         ty = fn.place_type(inst.dest)
-        return f"{fmt_place(fn, inst.dest)} = {fmt_rvalue(fn, inst.value)}    : {ty}"
+        proven = ""
+        if inst.proven:
+            proven = "  (proven)"
+        return f"{fmt_place(fn, inst.dest)} = {fmt_rvalue(fn, inst.value)}    : {ty}{proven}"
     if isinstance(inst, Call):
         if isinstance(inst.func, Function):
             callee = "@" + inst.func.symbol

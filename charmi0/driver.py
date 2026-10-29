@@ -2,7 +2,7 @@
 
 Stages, in order (each reports through the shared ``Diagnostics`` sink)::
 
-    project -> parse -> resolve -> sema -> lower -> linearity + borrow -> codegen -> link
+    project -> parse -> resolve -> sema -> lower -> linearity + borrow + ranges -> codegen -> link
 
 ``project`` builds the search path (spec 7.6): the ``charmi.toml`` above
 the entry file, if any (or ``Options.manifest``, already read by the
@@ -16,12 +16,14 @@ stage.
 
 Stop rules (docs/internals.md "Pipeline and module APIs"):
 
-* the driver stops after any stage that reported errors, except that the two
-  CIR checkers (linearity, borrow) always both run once lowering succeeded;
-* lowering only runs if sema reported no errors other than the checkpoint-1
-  no-panic obligations P001-P004 (decisions D-044): those belong to the CIR
-  checks of spec 8.1 step 6, so linearity and borrow errors are still
-  reported next to them; no code is generated for such a program;
+* the driver stops after any stage that reported errors, except that the
+  three CIR checkers (linearity, borrow, ranges) always all run once
+  lowering succeeded;
+* lowering only runs if sema reported no errors other than the no-panic
+  obligations P001-P004 it finds while folding constants (decisions D-044,
+  D-114): those belong to the CIR checks of spec 8.1 step 6, so linearity,
+  borrow and range errors are still reported next to them; no code is
+  generated for such a program;
 * ``TooManyErrors`` (50 errors) aborts the compile;
 * a Python exception inside a stage is a compiler bug: it is reported as
   ``I001`` with the traceback in a note, never as a crash;
@@ -198,6 +200,9 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
     elif stage == "borrow":
         from . import borrow
         borrow.check_program(res.program, diags)
+    elif stage == "ranges":
+        from . import ranges
+        ranges.check_program(res.program, diags)
     elif stage == "codegen":
         cg = opts.codegen_options()
         res.ir_text = codegen.generate(res.program, cg)
@@ -263,8 +268,10 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
     return check_and_finish(res, opts, diags, sema_ok)
 
 
-# No-panic obligation codes that sema reports in checkpoint 1 (decisions
-# D-004).  They do not stop lowering and the CIR checkers (decisions D-044).
+# No-panic obligation codes that sema reports when it folds constants (two
+# constant operands, a constant zero divisor or out-of-range shift amount;
+# decisions D-114); the range analysis on CIR reports all the others.  They
+# do not stop lowering and the CIR checkers (decisions D-044).
 OBLIGATION_CODES = ("P001", "P002", "P003", "P004")
 
 
@@ -298,16 +305,20 @@ def compile_program(prog: cir.Program, opts: Options, diags: Diagnostics,
 
 def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
                      front_ok: bool = True) -> Result:
-    """Run both CIR checkers, then (if everything passed and not
+    """Run the three CIR checkers, then (if everything passed and not
     ``check_only``) the back end.  ``front_ok`` is False when sema reported
     obligation errors (D-044): the checkers still run, nothing is generated."""
-    # Both CIR checkers always run once lowering succeeded; no code is
-    # generated for a program either of them rejected.
+    # The CIR checkers always run once lowering succeeded; no code is
+    # generated for a program any of them rejected.  The range analysis
+    # also marks the proven operations codegen relies on (D-117).
     lin_ok = run_stage("linearity", res, opts, diags)
     if res.aborted:
         return res
     borrow_ok = run_stage("borrow", res, opts, diags)
-    if not (front_ok and lin_ok and borrow_ok):
+    if res.aborted:
+        return res
+    ranges_ok = run_stage("ranges", res, opts, diags)
+    if not (front_ok and lin_ok and borrow_ok and ranges_ok):
         return res
     if opts.check_only:
         res.ok = True

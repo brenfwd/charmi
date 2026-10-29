@@ -29,7 +29,8 @@ explicit; lowering never has to consult the AST or re-derive types:
   friends are an ``HMatch`` on a reference; ``xs.get(i)``,
   ``U.try_from(x)``, ``x.truncate(U)`` and ``a.checked_add(b)`` are
   ``HIndexGet`` / ``HIntConvert`` / ``HCheckedArith``, ``xs.slice(a, b)``
-  ``HSliceGet``;
+  ``HSliceGet``; phase 3a: ``saturating_*``, ``shl_wrapping`` /
+  ``shr_wrapping``, ``min`` / ``max`` / ``clamp`` are ``HIntOp``;
 * phase 2c (decisions D-079..D-081): ``for`` loops are ``HFor`` (integer
   ranges, arrays by value, slices / ``&[N]T`` / ``&mut [N]T`` through the
   reference, ``xs.enumerate()``); ``defer { ... }`` is the statement
@@ -388,6 +389,26 @@ class HCheckedArith(HExpr):
 
 
 @dataclass(eq=False)
+class HIntOp(HExpr):
+    """A built-in integer method that lowers to explicit control flow
+    (phase 3a; decisions D-116): ``op`` in
+
+    * ``"saturating_add"`` / ``"saturating_sub"`` / ``"saturating_mul"``:
+      ``args`` = [a, b]; the exact result clamped to ``ty``'s bounds;
+    * ``"shl_wrapping"`` / ``"shr_wrapping"``: ``args`` = [a, amount]; the
+      shift by ``amount & (bits - 1)`` (any integer type for ``amount``);
+    * ``"min"`` / ``"max"``: ``args`` = [a, b];
+    * ``"clamp"``: ``args`` = [x, lo, hi]; ``x.max(lo).min(hi)`` (``hi``
+      when ``lo > hi``: never a panic).
+
+    ``ty`` is the receiver's integer type; every argument but a shift amount
+    has that type.  The arguments are evaluated once, left to right."""
+
+    op: str
+    args: list[HExpr]
+
+
+@dataclass(eq=False)
 class HCall(HExpr):
     """A direct call.  Method calls (and calls of closures and other values
     with a ``call`` method, ``c(x)``; decisions D-091) are desugared into
@@ -408,11 +429,16 @@ class HCallIndirect(HExpr):
     args: list[HExpr]
 
 
-# Binary op names.  Arithmetic ops are split by how they were justified:
-#   "add" "sub" "mul"           -- proven not to overflow (nsw/nuw allowed)
-#   "add_wrap" "sub_wrap" "mul_wrap" -- `+%` `-%` `*%`
-#   "div" "rem"                  -- divisor proven nonzero (and not MIN/-1)
-#   "shl" "shr"                  -- amount proven < bit width
+# Binary op names.  Arithmetic ops are split by their no-panic obligation
+# (spec 5.2), which the range analysis on CIR discharges (``ranges.py``,
+# phase 3a; decisions D-113):
+#   "add" "sub" "mul"           -- must be proven free of overflow (P001)
+#   "add_wrap" "sub_wrap" "mul_wrap" -- `+%` `-%` `*%`: no obligation
+#   "div" "rem"                  -- divisor must exclude 0 (P002) and, signed,
+#                                   MIN / -1 must be excluded (P003)
+#   "shl" "shr"                  -- amount must be in [0, bits) (P004); the
+#                                   amount may have any integer type (rhs),
+#                                   the result has the type of lhs
 #   "and" "or" "xor"             -- bitwise
 #   "eq" "ne" "lt" "le" "gt" "ge" -- comparisons (signedness from operand type)
 #   "land" "lor"                 -- short-circuit `and`/`or` on bool
@@ -421,6 +447,8 @@ class HCallIndirect(HExpr):
 #                                   (unsafe): lhs ``*T``, rhs usize, result ``*T``
 # "and" "or" "xor" also apply to bool (non-short-circuit, D-062); "eq"/"ne"
 # also to raw pointers and tuples (elementwise, D-059); comparisons to floats.
+# Operands have one type, except the amount of "shl"/"shr" and the usize
+# rhs of "ptr_add"/"ptr_sub".
 BINOPS = {
     "add", "sub", "mul", "add_wrap", "sub_wrap", "mul_wrap", "div", "rem",
     "shl", "shr", "and", "or", "xor", "eq", "ne", "lt", "le", "gt", "ge",
@@ -435,13 +463,21 @@ class HBinary(HExpr):
     rhs: HExpr
     # The operator token (``ast.Binary.op_span``).  Lowering uses it as the
     # ``merge_span`` of the join block of ``land``/``lor`` (L003 is reported at
-    # the `and`/`or` operator); None falls back to ``span``.
+    # the `and`/`or` operator) and as the span of the no-panic obligation of
+    # an arithmetic op (``cir.OpSite``, P001-P004); None falls back to ``span``.
     op_span: Span | None = None
+    # For an operation desugared from a compound assignment ``place op= v``
+    # (``HAssign.compound``): the operator as written (``"+="``), which the
+    # P001 message names, and the help line sema chose for it (there is no
+    # wrapping compound assignment, so it spells out ``v = v +% a``).
+    compound: str = ""
+    help: str = ""
 
 
 @dataclass(eq=False)
 class HUnary(HExpr):
-    """op in {"not" (bool), "bitnot" (~), "neg" (proven safe), "fneg" (float)}."""
+    """op in {"not" (bool), "bitnot" (~), "neg" (integer negation: must be
+    proven free of overflow, P001 at ``span``), "fneg" (float)}."""
 
     op: str
     operand: HExpr
@@ -759,6 +795,8 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return [e.expr]
     if isinstance(e, HCheckedArith):
         return [e.lhs, e.rhs]
+    if isinstance(e, HIntOp):
+        return list(e.args)
     if isinstance(e, HBlock):
         out: list[HExpr] = []
         for s in e.stmts:

@@ -27,6 +27,7 @@ source text
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
+  ranges.check_program(prog: cir.Program, diags) -> None   # P001-P004; marks proven ops (phase 3a)
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
       # with opts.debug: DWARF metadata built by debuginfo.DebugInfo (D-098)
   codegen.emit_object(ir_text: str, opts) -> bytes
@@ -45,11 +46,11 @@ Each stage reports errors through the shared `diagnostics.Diagnostics` sink and
 keeps going where it can (parser recovers at item/statement boundaries, sema
 continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
-two CIR checkers (linearity, borrow) always both run once lowering succeeded.
-Lowering only runs if sema reported no errors other than the checkpoint-1
-no-panic obligations P001-P004 (decisions D-044); P005 (indexing, D-057)
-stops the pipeline like a type error until phase 3. No code is generated
-for a program with errors.
+three CIR checkers (linearity, borrow, ranges) always all run once lowering
+succeeded. Lowering only runs if sema reported no errors other than the
+no-panic obligations P001-P004 it finds while folding constants (decisions
+D-044, D-114); P005 (indexing, D-057) stops the pipeline like a type error
+until phase 3b. No code is generated for a program with errors.
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
 Internal failures (Python exceptions inside a stage) are reported as `I001`
@@ -85,7 +86,7 @@ emitted. The **line** of the primary span is part of the test contract
 | T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
 | T016 (refutable `let`) | sema | the `let` pattern |
-| P001–P004 (ckpt 1) | sema | the operator token (binary) / the expression |
+| P001–P004 (phase 3a) | ranges (sema for a constant zero divisor, constant `MIN / -1`, a constant shift amount out of range, D-114) | the operator token (binary, also `+=` / `-=` / `*=`) / the whole `-x` (negation), with a note giving the intervals (D-113) |
 | P005 (phase 2a) | sema | the index expression; for slicing the out-of-range bound, or the whole `xs[a..b]` |
 | L007, L011 | sema | the pattern / the moving expression |
 | L010 | sema | each outermost linear-typed expression in a `defer` body (a linear local's name, a call making a linear value, ...), once per span, with a secondary label at the `defer` keyword (D-081); not a place behind a reference (`r.id`); a constant-folded `ts.len` at the `ts.len` (D-082) |
@@ -418,9 +419,16 @@ resolve can reject them with a helpful N009.
   Sema is responsible for: types of every expression, literal ranges (T004),
   type sizes (T021, D-066), mutability (T005/T006, including `&mut`s held
   behind a `&`, D-014), method resolution and receiver adjustment, auto-deref
-  for field access, unsafe checking (U001), checkpoint-1 arithmetic
-  restrictions (P001–P004, decisions D-004), constant-index proofs (P005,
-  D-057), L007 and L011.
+  for field access, unsafe checking (U001), constant folding and the
+  arithmetic obligations no range can discharge (P002 for a constant zero
+  divisor, P003 for constant `MIN / -1`, P004 for a constant shift amount
+  outside `[0, bits)`; decisions D-114 -- the range analysis on CIR
+  handles every other P001-P004), constant-index proofs (P005, D-057),
+  L007 and L011.  Phase 3a: an arithmetic `HBinary` keeps its `op_span`,
+  and one from a compound assignment the operator written (`compound`)
+  and the help line naming `v = v +% a` (`help`); `saturating_*`,
+  `shl_wrapping` / `shr_wrapping`, `min` / `max` / `clamp` are
+  `hir.HIntOp` (D-116); a shift amount may have any integer type (D-115).
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -479,6 +487,15 @@ resolve can reject them with a helpful N009.
   scrutinee carry its span.  `HIndexGet` / `HSliceGet` / `HIntConvert` /
   `HCheckedArith` become explicit range tests around `IndexRef` /
   `MakeSlice` / `Cast` / `OverflowOp`, joined into an option temporary.
+  Phase 3a (D-114, D-116): an integer `+ - * / % << >>` or negation from
+  the source carries a `cir.OpSite` (`lower.op_site`: the operator token,
+  the operator as written -- `+=` for a compound assignment -- and sema's
+  help), its no-panic obligation for the range analysis; operations
+  lowering creates itself carry none (safe by construction).  `HIntOp`
+  becomes control flow the analysis sees through: `saturating_*` an
+  `OverflowOp` whose overflow edge stores the bound passed, a wrapping
+  shift an `and` with `bits - 1` then the shift, `min` / `max` / `clamp`
+  comparisons selecting into a temporary (`select_by`).
   `let` patterns go through the same `bind_pattern` (no tests).
 * Struct and tuple patterns record each `_` part in `Destructure.wild_spans`
   (field index -> the `_`'s span), so a linear part left to `_` is L006 at
@@ -653,6 +670,54 @@ references is written with auto-deref (`r.x`, not `(*r).x`, D-097;
 `rr.a[1]` through two, D-099).  A closure's receiver parameter is named
 by its captures in B004 (`param_text`).
 
+**ranges.py** (spec 5.2, 8.1 step 6; decisions D-113, D-114, D-118, phase 3a):
+an intraprocedural interval analysis per function and the no-panic
+arithmetic obligations.  State per program point: an interval per tracked
+place (`State.vals`: local -> projection key -> `(lo, hi)`; integers,
+`bool`s, enum discriminants; projections are fields, constant indices,
+variant payloads and dereferences of references, never of raw pointers; a
+place without an entry has its type's bounds, a slice's `len` `[0,
+isize.MAX]`), the facts a `bool` place implies when true / false
+(`State.preds`, from comparisons, `not`, `and` / `or` and the joins of
+their short-circuit CFGs; at most 64 facts per side), and which integer
+places hold copies of one value (`State.same`: each place -> the root of
+its class; tuple and struct fields built from places are members too; a
+class whose root is reassigned or dies takes a new root).  A `Branch`
+assumes its edge's facts (a contradiction makes the edge dead; an empty
+meet on a variant payload is no contradiction, it means "the enum holds
+another variant", D-118), and a comparison narrows every member of its
+operands' classes.  Assignment kills a place's facts and its parts'; a `&mut`
+borrow (`Ref` mut, a mutable `IndexRef`) kills the borrowed place, a call
+kills the places of the two-phase `&mut` temporaries it receives; raw
+memory turns tracking off (`scan_memory`: a `RawAddr` local, every borrowed
+local of a function converting a reference into a raw pointer, every place
+behind a reference in a function touching raw memory).  Iteration: a
+priority worklist in reverse postorder; non-header entry states are the
+join of their incoming edges, a header's accumulate (2 plain joins of
+back-edge changes, then widening to the type bounds); a loop is narrowed
+(`narrow_loop`: 2 descending sweeps over its natural loop, `find_loops`)
+as soon as none of its blocks is queued, before its exits flow on; a final
+pass transfers every block once and reports.  States are pruned to the
+successor's live locals on every edge (`liveness`, `dying`); the per-local
+maps are copy-on-write (`State.owned`).  Cost (D-118): states with the
+same `State.anchor` descend from one state and record what changed since
+in `vdirty` / `pdirty` / `sdirty`, so their join (`join_near`), widening,
+narrowing and comparison visit only that; `FunctionRanges.mentions` /
+`same_index` map a local to the pred keys / copy links that may mention it,
+so a kill or a prune visits those, not every live pred; a state takes a new
+anchor once 32 entries are dirty.  A loop is narrowed only when a widening
+jumped one of its header's bounds (or an inner loop's narrowing fed it).
+The work is the number of blocks times about (loop nesting depth + 2),
+each visit costing what it changes (`PerformanceTests`).  Each `cir.OpSite` operation is
+checked there: P001 when the exact result's interval leaves the type, P002
+when the divisor's contains 0, P003 for signed MIN / -1, P004 when the
+amount is outside `[0, bits)`, each at `OpSite.span` with a note giving the
+intervals and a help (`OpSite.help` for a compound assignment), once per
+(code, span) (a `defer` body is lowered at each exit).  A proven integer
+`add` / `sub` / `mul` / negation or in-range shift gets `Assign.proven`
+(codegen: `nsw` / `nuw`, no mask; D-117), also for operations without a
+site.  Blocks no feasible edge reaches are not checked.
+
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
 * Every local is an `alloca` in the entry block; run `mem2reg`/`sroa` (new
@@ -662,7 +727,12 @@ by its captures in B004 (`param_text`).
   no unrolling or vectorization (D-029); every run test and example is
   verified at each level, with and without `-g` (D-098).
 * All functions `nounwind`; never `mustprogress`; no landing pads.
-* Plain `add`/`sub`/`mul` (no `nsw`/`nuw`) in checkpoint 1.
+* Integer `add`/`sub`/`mul` and negation get `nsw` (signed) / `nuw`
+  (unsigned) exactly when the range analysis proved them
+  (`cir.Assign.proven`), else they are plain; a shift amount is brought to
+  the shifted value's width and masked to `bits - 1` unless proven in
+  range; divisions never get `exact`; no `llvm.assume` / `!range` (decisions
+  D-117).
 * Integers: `iN`; `bool`: `i1`; `f32`/`f64`: `float`/`double` (plain IEEE
   ops, ordered compares except `!=` = `une`, no fast-math flags, D-056);
   `void`: `{}` in memory, no value in signatures (void functions return
