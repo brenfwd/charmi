@@ -960,10 +960,30 @@ class ConstTests(SemaTestCase):
             const C1 = C2 +% 1
             const C2 = C1 +% 1                // <- T018
             fn f() i32 { 1 }
-            const D = f()                     // <- T015
+            const D = f()
             const BIG = 1 << 40
             fn g() i32 { BIG }                // <- T004
             """)
+
+    def test_const_calls_evaluate(self):
+        # Phase 4a (decisions D-143): `const D = f()` evaluates the call.
+        _, scope, _, diags = run_front("fn f() i32 { 1 +% 2 }\nconst D = f()\n")
+        self.assertEqual(diags.items, [])
+        self.assertEqual((scope.lookup("D").value.kind, scope.lookup("D").value.int_value), ("int", 3))
+
+    def test_comptime_programs_keep_comptime_types_out_of_the_hir(self):
+        # Comptime-only functions and template bodies are never in
+        # `HProgram.functions`, comptime blocks are replaced by their value,
+        # so the validator finds no comptime-only types (D-137, D-142).
+        import os
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        paths = [os.path.join(here, "run", n + ".charmi") for n in
+                 ("comptime_consts", "comptime_blocks", "comptime_params", "comptime_alloc",
+                  "comptime_differential", "comptime_quota_raised")]
+        paths.append(os.path.join(os.path.dirname(here), "examples", "17_comptime.charmi"))
+        for path in paths:
+            with open(path, encoding="utf-8") as fh:
+                self.ok(fh.read())
 
     def test_local_const(self):
         prog = self.ok("""
@@ -1834,7 +1854,7 @@ class UnsupportedTests(SemaTestCase):
                 inline for i in 0..3 { }                 // <- T015
                 let c = fn || () void { }
                 defer { }
-                let d = comptime { 1 }                   // <- T015
+                let d = comptime { 1 }
                 let k = @This()                          // <- T015
                 let p = E.A
                 let q: ?i32 = null                       // <- T001
@@ -1842,6 +1862,23 @@ class UnsupportedTests(SemaTestCase):
                 let u = try x                            // <- T007
                 let v = 0..3                             // <- T015
                 let w: !i32 = 0                          // <- T015
+                comptime if true { }                     // <- T015
+                @compile_error("no")                     // <- T015
+            }
+            fn g(comptime T: type, x: i32) void { }      // <- T015
+            """)
+
+    def test_comptime_constructs_of_later_slices(self):
+        # Phase 4a keeps T015 for `comptime if` / `comptime for` (4c),
+        # `@compile_error` (4c) and `comptime T: type` (4b); its own
+        # constructs -- `comptime { }`, comptime value parameters, the
+        # comptime allocator builtins -- check (decisions D-137, D-142).
+        self.expect("""
+            fn zeros(comptime n: usize) [n]u8 { [0] ** n }
+            fn f() void {
+                let a = comptime { 1 +% 2 }
+                let z = zeros(3)
+                comptime for i in 0..3 { }               // <- T015
             }
             """)
 

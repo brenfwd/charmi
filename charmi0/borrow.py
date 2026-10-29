@@ -76,6 +76,7 @@ base ``r``, so it never conflicts with the loan ``r`` holds on its referent):
   holder ``a`` (a move of a non-copyable element is checked like a move of
   ``a``); the element holds ``a``'s loans.  ``IterEnd`` is no access.
 * ``StorageDead(l)`` while a loan on ``l``'s own storage is live: B003
+  (not for ``Function.frozen_locals``, D-144)
 * ``Return`` while SINK holds a loan on a temporary's own storage
   (temporaries have no StorageDead): B003 at the return
 * ``Return`` whose value holds a loan on this frame's storage (a local, a
@@ -83,7 +84,8 @@ base ``r``, so it never conflicts with the loan ``r`` holds on its referent):
   type -- the first return (in source order) at which the EXTERNAL loans of
   all returns so far belong to more than one parameter: B004 at the return
   (D-097, D-099); such a loan is not reported again as B003 at its
-  StorageDead
+  StorageDead.  A top-level comptime evaluation (``Function.frozen_result``,
+  D-144) has no B004: its result is frozen, so it may borrow the frame
 * one conflict (B001 / B002 / L008) per place and source position (D-099)
 
 Operands are checked against loans held by locals live *before* the
@@ -1337,6 +1339,8 @@ class _FnChecker:
         elif isinstance(inst, cir.Destructure):
             self.check_access(inst.place, MOVE, self.loans_of(h, before, -1), span)
         elif isinstance(inst, cir.StorageDead):
+            if inst.local in self.fn.frozen_locals:
+                return  # alive until the evaluation's result is frozen (D-144)
             live_loans = self.loans_of(h, before, inst.local)
             for lid in sorted(live_loans):
                 loan = self.loans[lid]
@@ -1394,6 +1398,8 @@ class _FnChecker:
         `return`s (without B004 for frame loans) in source order, the
         parameters each one's value may borrow from, and the first `return`
         at which they add up to two or more (``view_report_block``)."""
+        if self.fn.frozen_result:
+            return  # a frozen result may borrow this frame (D-144)
         view = T.contains_view(self.fn.ret)
         returns: list[tuple[int, int, Span | None, list[int]]] = []  # (position, block id, span, params)
         for b in order:
@@ -1472,8 +1478,8 @@ class _FnChecker:
         local, a parameter's own slot or a temporary; and a returned view
         type must borrow from one single reference parameter."""
         assert t.value is not None
-        if not self.carries_loans(self.fn.operand_type(t.value)):
-            return
+        if self.fn.frozen_result or not self.carries_loans(self.fn.operand_type(t.value)):
+            return  # a frozen result may borrow this frame (D-144)
         held = self.operand_loans(h, t.value)
         bad = self.frame_loans(held)
         if len(bad) > 0:

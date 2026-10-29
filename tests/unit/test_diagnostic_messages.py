@@ -135,6 +135,95 @@ class SemaMessageTests(MessageTestCase):
         self.assertEqual([d.code for d in ds], ["P003"])
 
 
+class ComptimeMessageTests(MessageTestCase):
+    """Phase 4a (decisions D-139, D-142): comptime errors carry one label per
+    comptime call site, innermost first and at most 10 (then a note), and
+    one at the top-level evaluation site; errors inside an instance name
+    the instance and its first call."""
+
+    def test_c009_frame_labels_and_cut_off(self):
+        fns = ["fn f11(x: u32) u32 { x + 4000000000 }"]
+        k = 10
+        while k >= 0:
+            fns.append(f"fn f{k}(x: u32) u32 {{ f{k + 1}(x) }}")
+            k -= 1
+        src = "\n".join(fns) + "\nconst BIG: u32 = {\n    f0(500000000)\n}\npub fn main() i32 { 0 }\n"
+        d = self.only(src, "C009")
+        self.assertEqual(d.message, "`x + 4000000000` overflows `u32`: 500000000 + 4000000000")
+        self.assertEqual(d.span.line, 1)
+        labels = [(lab.span.line, lab.message) for lab in d.secondary]
+        self.assertEqual(len(labels), 11)
+        # f11 is called on line 2 (in f10), f10 on line 3, ...: innermost first.
+        want = []
+        line = 2
+        while line < 12:
+            want.append((line, "in this call, evaluated at compile time"))
+            line += 1
+        want.append((13, "evaluating the constant `BIG`"))
+        self.assertEqual(labels, want)
+        self.assertIn("... 2 more frames", d.notes)
+
+    def test_the_site_call_is_not_a_hidden_frame(self):
+        # f(9, 1) is the evaluation site, then 9 recursive calls and `bottom`:
+        # 10 call labels plus the site's own label, nothing hidden (D-144).
+        src = ("fn bottom(a: u32, b: u32) u32 { a + b }\n"
+               "fn f(n: u32, a: u32) u32 {\n    if n == 0 { bottom(a, 4294967295) } else { f2(n - 1, a) }\n}\n"
+               "fn f2(n: u32, a: u32) u32 {\n    if n == 0 { bottom(a, 4294967295) } else { f(n - 1, a) }\n}\n"
+               "const X = f(9, 1)\npub fn main() i32 { 0 }\n")
+        d = self.only(src, "C009")
+        self.assertEqual(len(d.secondary), 11)
+        self.assertEqual([n for n in d.notes if "more frame" in n], [])
+        d = self.only(src.replace("f(9, 1)", "f(14, 1)"), "C009")
+        self.assertIn("... 5 more frames", d.notes)
+
+    def test_c008_for_a_comptime_argument_computed_by_comptime_code(self):
+        d = self.only("fn twice(comptime n: u64) u64 { n *% 2 }\n"
+                      "const X: u64 = {\n    var s: u64 = 0\n    for i in 0..4 { s = s +% twice(i) }\n    s\n}\n"
+                      "pub fn main() i32 { 0 }\n", "C008")
+        self.assertEqual(d.message, "`i` is not known when this call is checked")
+        self.assertTrue(any("evaluated when the call is checked" in n for n in d.notes), d.notes)
+        d = self.only("fn f(n: usize, a: [n]u8) usize { a.len }\npub fn main() i32 { 0 }\n", "C008")
+        self.assertEqual(d.message, "the parameter `n` is a run-time value; it is not known at compile time")
+        d = self.only("fn c() u32 {\n    let base: u32 = 4\n"
+                      "    let cl = fn |base| (x: u32) u32 { x +% comptime { base } }\n    cl(1)\n}\n"
+                      "pub fn main() i32 { 0 }\n", "C008")
+        self.assertEqual(d.message, "the capture `base` is a run-time value; it is not known at compile time")
+        self.assertEqual([(lab.span.line, lab.span.col) for lab in d.secondary], [(3, 18)])
+
+    def test_a_template_main_is_t013(self):
+        d = self.only("pub fn main(comptime n: i32) i32 { n }\n", "T013")
+        self.assertTrue(any("`comptime` parameters" in n for n in d.notes), d.notes)
+
+    def test_c008_labels_the_declaration_and_the_parameter(self):
+        d = self.only("fn zeros(comptime n: usize) [n]u8 { [0] ** n }\n"
+                      "fn f(k: usize) usize { zeros(k).len }\npub fn main() i32 { 0 }\n", "C008")
+        self.assertEqual(d.message, "`k` is a run-time value; it is not known at compile time")
+        self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
+                         [(2, "`k` declared here"), (1, "the comptime parameter `n`")])
+
+    def test_c001_and_c002_carry_the_frame_labels(self):
+        d = self.only('extern "c" { fn puts(s: *u8) i32 }\nfn say() i32 { unsafe { puts("x".ptr) } }\n'
+                      "const S: i32 = {\n    say()\n}\npub fn main() i32 { 0 }\n", "C001")
+        self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
+                         [(4, "in this call, evaluated at compile time"), (3, "evaluating the constant `S`")])
+        d = self.only("fn spin() u32 {\n    loop { }\n}\nconst S: u32 = {\n    spin()\n}\npub fn main() i32 { 0 }\n",
+                      "C002")
+        self.assertEqual(d.span.line, 2)
+        self.assertEqual([lab.span.line for lab in d.secondary], [5, 4])
+        self.assertIn("`@set_eval_quota(n)`", d.help)
+        self.assertIn("1000000", d.help)
+
+    def test_errors_in_an_instance_name_it(self):
+        src = ("fn narrow(comptime n: u32) u8 {\n    let x: u8 = n\n    x\n}\n"
+               "pub fn main() i32 {\n    let a = narrow(3)\n    let b = narrow(3)\n    0\n}\n")
+        d = self.only(src, "T001")
+        self.assertEqual(d.span.line, 2)
+        notes = [n for n in d.notes if n.startswith("in the instance")]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("in the instance `narrow(n = 3)`, first instantiated at "), notes)
+        self.assertTrue(notes[0].endswith("t.charmi:6:13"), notes)
+
+
 class SyntaxMessageTests(MessageTestCase):
     def test_struct_literal_in_if_head(self):
         src = ("const P = struct { x: u32 }\npub fn main() i32 {\n"

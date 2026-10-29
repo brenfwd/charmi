@@ -102,12 +102,17 @@ class LowerError(Exception):
 
 
 class ProgramContext:
-    """Maps HIR functions/externs to the CIR objects calls refer to."""
+    """Maps HIR functions/externs to the CIR objects calls refer to.
+    ``check_only``: lowering comptime code for the linearity and borrow
+    checkers only (``lower_for_checks``): a callee outside the program gets
+    a signature-only stub, and comptime-only nodes and types are accepted
+    (decisions D-144)."""
 
     def __init__(self) -> None:
         self.functions: dict[hir.HFunction, cir.Function] = {}
         self.externs: dict[hir.HExtern, cir.ExternFn] = {}
         self.extern_list: list[cir.ExternFn] = []
+        self.check_only = False
 
     def add_extern(self, he: hir.HExtern) -> cir.ExternFn:
         ce = cir.ExternFn(name=he.name, params=list(he.params), ret=he.ret,
@@ -124,17 +129,7 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
             ctx.add_extern(he)
     builders: list[cir.FunctionBuilder] = []
     for hf in hprog.functions:
-        b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
-        b.fn.is_unsafe = hf.is_unsafe
-        b.fn.is_export = hf.is_export
-        info = T.closure_info(hf.closure_of)
-        if info is not None and info.self_kind == "value":
-            b.fn.callable_once = True  # a linear closure's call (D-092)
-        if hf.body is not None:
-            b.fn.end_span = hf.body.end_span
-        b.fn.max_depth = hf.max_depth  # `@recursive(max_depth = N)` (D-128)
-        b.fn.recursive_span = hf.recursive_span
-        b.fn.name_span = hf.name_span
+        b = new_function_builder(hf)
         ctx.functions[hf] = b.fn
         builders.append(b)
     functions: list[cir.Function] = []
@@ -147,6 +142,40 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
     return cir.Program(functions=functions, externs=ctx.extern_list,
                        structs=list(hprog.structs), link_libs=list(hprog.link_libs),
                        enums=list(hprog.enums))
+
+
+def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
+    """The CIR function (signature and attributes) of ``hf``, still empty."""
+    b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
+    b.fn.is_unsafe = hf.is_unsafe
+    b.fn.is_export = hf.is_export
+    info = T.closure_info(hf.closure_of)
+    if info is not None and info.self_kind == "value":
+        b.fn.callable_once = True  # a linear closure's call (D-092)
+    if hf.body is not None:
+        b.fn.end_span = hf.body.end_span
+    b.fn.max_depth = hf.max_depth  # `@recursive(max_depth = N)` (D-128)
+    b.fn.recursive_span = hf.recursive_span
+    b.fn.name_span = hf.name_span
+    return b
+
+
+def lower_for_checks(hf: hir.HFunction, frozen_result: bool) -> cir.Function:
+    """Lower one body of comptime code for the linearity and borrow checkers
+    only (spec 4: their rules apply to all code; decisions D-144): the body
+    of a comptime-only function, or a top-level evaluation wrapped as a
+    function without parameters (``frozen_result``: its result is frozen,
+    so it may refer to the storage of its outermost block, which stays alive
+    until then).  Nothing here reaches codegen; callees are stubs."""
+    ctx = ProgramContext()
+    ctx.check_only = True
+    b = new_function_builder(hf)
+    b.fn.max_depth = 0  # no prologue: the checks do not need it
+    b.fn.frozen_result = frozen_result
+    ctx.functions[hf] = b.fn
+    lowerer = FunctionLowerer(ctx, hf, b)
+    lowerer.lower()
+    return b.fn
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +197,7 @@ def _is_pure(e: hir.HExpr) -> bool:
         return True
     if isinstance(e, hir.HFloatLit) or isinstance(e, hir.HNullLit):
         return True
-    if isinstance(e, hir.HFnRef):
+    if isinstance(e, hir.HFnRef) or isinstance(e, hir.HStatic):
         return True
     if isinstance(e, hir.HLocalRef):
         return True
@@ -628,6 +657,11 @@ class FunctionLowerer:
                     self.lower_deferred(ent.defer)
                     self.unsafe_depth = saved
                 else:
+                    if i == 1 and self.fn.frozen_result:
+                        # The outermost block of a top-level comptime
+                        # evaluation: its locals live until the result is
+                        # frozen (decisions D-140, D-144).
+                        self.fn.frozen_locals.add(ent.local)
                     self.emit(cir.StorageDead(ent.local, span))
                 j -= 1
             i -= 1
@@ -775,6 +809,8 @@ class FunctionLowerer:
             return cir.Const(e.value, e.ty)
         if isinstance(e, hir.HNullLit):
             return cir.Const(None, e.ty)
+        if isinstance(e, hir.HStatic):
+            return cir.Const(e.obj, e.ty)  # static data computed at compile time (D-140)
         if isinstance(e, hir.HLocalRef) or isinstance(e, hir.HDeref):
             return self.read_dyn(e, self.read_place(self.lower_place(e)))
         if isinstance(e, hir.HField) or isinstance(e, hir.HIndex):
@@ -838,7 +874,25 @@ class FunctionLowerer:
             return cir.Const(target, e.ty, e.span)
         if isinstance(e, hir.HCallIndirect):
             return self.lower_call_indirect(e)
+        if isinstance(e, hir.HComptimeBuiltin):
+            return self.lower_comptime_builtin(e)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
+
+    def lower_comptime_builtin(self, e: hir.HComptimeBuiltin) -> cir.Operand:
+        """A run-time ``@set_eval_quota(n)`` is a no-op (decisions D-141,
+        D-144).  The comptime allocator builtins only occur in comptime code,
+        lowered for the checkers alone: their arguments are used, and the
+        result -- a raw pointer, or a slice of raw-pointer memory -- holds
+        no borrow (``lower_for_checks``)."""
+        if e.name == "set_eval_quota":
+            return cir.Const(None, T.VOID)
+        if not self.ctx.check_only:
+            raise LowerError(f"`@{e.name}` outside comptime code")
+        for a in e.args:
+            self.discard_if_value(self.lower_operand(a), a.span)
+        if _no_value(e.ty):
+            return cir.Const(None, T.VOID)
+        return self.rvalue_to_temp(cir.Use(cir.Const(None, e.ty)), e.ty, e.span)
 
     def read_dyn(self, e: hir.HExpr, op: cir.Operand) -> cir.Operand:
         """A value read through an element reference (``_has_dyn_index``) is
@@ -1109,6 +1163,12 @@ class FunctionLowerer:
             if e.checked:
                 site = cir.BoundsSite(e.expr.span, _span_text(e.expr.span, "the value"))
             return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty, site), e.ty, e.span)
+        if (e.kind == "comptime_int" or e.kind == "comptime_float") and self.ctx.check_only:
+            # Only in comptime code (checked when evaluated, D-137).
+            op = self.lower_operand(e.expr)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty), e.ty, e.span)
         raise LowerError(f"coercion {e.kind!r} is not supported yet")
 
     # -- calls ------------------------------------------------------------------------
@@ -1116,7 +1176,11 @@ class FunctionLowerer:
     def callee(self, func: hir.HFunction | hir.HExtern) -> cir.Function | cir.ExternFn:
         if isinstance(func, hir.HFunction):
             if func not in self.ctx.functions:
-                raise LowerError(f"call to function {func.name} that is not in the program")
+                if not self.ctx.check_only:
+                    raise LowerError(f"call to function {func.name} that is not in the program")
+                stub = new_function_builder(func).fn  # its signature is all the checkers need
+                self.ctx.functions[func] = stub
+                return stub
             return self.ctx.functions[func]
         if func not in self.ctx.externs:
             return self.ctx.add_extern(func)
@@ -1507,6 +1571,8 @@ class FunctionLowerer:
             raise LowerError(f"`{ty}` is not an enum")
         k = ty.variant_index(name)
         if k is None:
+            if self.ctx.check_only:
+                return 0  # a set not resolved yet: the checkers do not look at the index
             raise LowerError(f"the error set `{ty.name}` has no variant `{name}`")
         return k
 

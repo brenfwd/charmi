@@ -177,7 +177,7 @@ ERROR_CODES: dict[str, str] = {
     "T021": "type is too large: its size exceeds `isize.MAX` bytes",
     "T022": "`match` is not exhaustive",
     "T023": "unreachable `match` arm",
-    "T024": "control flow cannot leave a `defer` block",
+    "T024": "control flow cannot leave a `defer` or `comptime` block",
     "T025": "a jump inside a `defer` block cannot run a nested `defer`",
     "T026": "conflicting declarations of an extern function",
     "T027": "invalid closure capture",
@@ -222,6 +222,10 @@ ERROR_CODES: dict[str, str] = {
     "C001": "comptime code performs I/O, calls extern, or creates linear values",
     "C002": "comptime evaluation quota exceeded",
     "C003": "generic linear pre-check failed",
+    # Phase 4 (docs/checklists/phase4a-comptime-eval.md): C008 / C009 are
+    # 4a's (decisions D-139), C010 4b's `assert_free`, C011 4c's `@compile_error`.
+    "C008": "not evaluable at compile time",
+    "C009": "comptime evaluation failed",
     "M001": "macro argument parse error",
     "M002": "unterminated brace group",
     "M003": "macro expansion depth limit exceeded",

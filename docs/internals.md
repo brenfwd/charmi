@@ -24,7 +24,13 @@ source text
       # scope.graph.modules lists them all, entry first (phase 2d); search
       # defaults to search_path_for_file(module.path, [], stdlib)
   sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # every module of scope.graph; uses patterns.py
-      # resolves every inferred error set `f.Error` (phase 3c, D-124)
+      # resolves every inferred error set `f.Error` (phase 3c, D-124); evaluates
+      # comptime code with comptime.Evaluator over its HIR (phase 4a, D-135),
+      # after checking its linearity and borrows on CIR lowered for the
+      # checkers only (lower.lower_for_checks, linearity/borrow.check_function,
+      # D-144)
+  lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
+      # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
@@ -104,7 +110,12 @@ emitted. The **line** of the primary span is part of the test contract
 | P008 (phase 3b) | ranges | the expression coerced into a `Range` type (the `Cast`'s `BoundsSite`), with the interval found (D-120) |
 | L007, L011 | sema | the pattern / the moving expression |
 | L010 | sema | each outermost linear-typed expression in a `defer` body (a linear local's name, a call making a linear value, ...), once per span, with a secondary label at the `defer` keyword (D-081); not a place behind a reference (`r.id`); a constant-folded `ts.len` at the `ts.len` (D-082) |
-| T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081) |
+| T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081), or a `comptime` block / a constant's initializer (`BodyChecker.comptime_exit_error`, phase 4a, D-137) |
+| C001 (phase 4a) | sema (comptime.py `Evaluator.ev_call` / `linear_value`; `Checker.finish_comptime` for a linear result) | the extern call, or the expression creating a linear value (a literal, a call returning one), when it executes; a top-level evaluation of a linear type: its site.  Secondary labels: each comptime call site, innermost first (at most 10, then a note "... N more frames"), and the top-level evaluation site (D-136, D-139) |
+| C002 (phase 4a) | sema (comptime.py `Evaluator.tick` / `charge` / `reserve` / `hold` / `call_function` / `eval`; `Checker.instantiate`) | the loop keyword or call that exceeded the eval quota, the read or `[x] ** n` whose copying work exceeded it, the call nesting deeper than 1,000 frames, the expression nesting deeper than `MAX_EVAL_DEPTH` levels, the expression exceeding the memory bound (also a literal bigger than it, or a temporary held while its siblings are evaluated), with the frame labels; the call that would make the 129th nested instantiation, with notes naming the chain (D-141, D-142, D-144) |
+| C008 (phase 4a) | sema (`BodyChecker.report_runtime_value`, `runtime_type`, `runtime_value_hir`, `const_to_expr`, `check_comptime_builtin`, `topic_ref`, the parameters in `declare_fn_in_module`; comptime.py for a pointer `@bit_cast`) | the run-time local / parameter / capture / `_` read in comptime code (labels at its declaration and at the comptime parameter; a comptime argument that comptime code computes: "not known when this call is checked"), an earlier run-time parameter in a signature's type, the comptime-only type in a run-time position (also an inferred `let` / `var` type), the run-time call / `comptime` block / constant use whose value holds a comptime-only type, the allocator builtin in run-time code, the `@bit_cast` (D-139, D-144) |
+| C009 (phase 4a) | sema (comptime.py `Evaluator.safety`; `Freezer` for values leaving the evaluation) | the failing operation (operator token, index, the whole `xs[a..b]`, the coerced expression, the dereference, a `@comptime_slice` outside a `@comptime_alloc` block), with the frame labels; for a `&mut` / raw pointer / freed cell / dead frame object leaving the evaluation: the evaluation site (D-139, D-140, D-144) |
+| L00x, B00x in comptime code (phase 4a) | sema (`Checker.check_comptime_code`, calling `linearity.check_function` / `borrow.check_function` on `lower.lower_for_checks`) | as for run-time code (the rows below), reported during sema: a comptime-only function's body after it is checked, a top-level evaluation before it runs (D-144) |
 | T028 | sema | the `??` token whose left operand is not a `?T` (an `E!T`, an integer, a `&?T`, ...), with a secondary label at the left operand (D-111) |
 | T029 | sema | the `break` keyword / `continue` in a `while` condition, outside a loop of the condition's own (D-112) |
 | T033 | sema (`BodyChecker.check_pipeline`, `report_unused_topic`) | the `\|>` token of a pipeline whose right-hand side has no `_` (none resolved to it, and checking it reported nothing else), with a secondary label at the right-hand side (D-133) |
@@ -314,11 +325,12 @@ resolve can reject them with a helpful N009.
   is the defining `ModuleScope`).  Only the entry module's `main` is
   checked as `main`, and only if `graph.entry_main` (D-107); a
   single-item import binding `main` in the entry module is T013 (D-109).
-* Type expressions are evaluated by a small type evaluator (checkpoint 1: no
-  comptime interpreter): primitive names (all integer widths, `f32`/`f64`),
+* Type expressions are evaluated by a small type evaluator: primitive names
+  (all integer widths, `f32`/`f64`; `comptime_int` / `comptime_float`
+  only where comptime code may hold them, phase 4a, D-137),
   `const X = struct {...}` bindings, `Self`, `&T`, `&mut T`, `*T`,
-  `*mut T`, `?*T` / `?*mut T` (D-060), `[N]T` with a constant `usize` `N`
-  (folded by a const-mode `BodyChecker`, D-057), `[]T` (D-058), tuples
+  `*mut T`, `?*T` / `?*mut T` (D-060), `[N]T` with a `usize` `N` known at
+  compile time (`Checker.comptime_eval`, phase 4a, D-143), `[]T` (D-058), tuples
   `(A, B)` (D-059), `const E = enum {...}` bindings, `?T` and `E!T`
   (memoized built-in Option/Result instances, D-067); later phases add the
   rest.
@@ -585,6 +597,81 @@ resolve can reject them with a helpful N009.
   nothing more; a `max_depth` that failed so counts as 1, so the call graph
   sees a breaker (no cascading P006).  `HFunction.name_span` is the declared
   name.
+* Phase 4a (comptime, D-135..D-143; `charmi0/comptime.py`, spec 8.1 step 4,
+  8.4).  **The interpreter** (`comptime.Evaluator`) walks sema's typed HIR
+  with an explicit frame stack (`Frame`: bound locals, a stack of live
+  objects and pending `defer`s); control flow and failures are
+  `Evaluator.flow` values (`FLOW_*`), dispatch is `expr_table` /
+  `binop_table`; every `hir` class is evaluated (`EVALUATED_STMTS`,
+  `EVALUATED_PATTERNS`) or is C008.  **Values**: Python ints (every
+  integer width, `Range`, `comptime_int`), floats, bools, `VOID`, `VAgg`,
+  `VEnum`, `VFn`, and handles `VRef` / `VSlice` / `VPtr` into
+  `MemObject`s -- frame (dead at its block's or call's end), static
+  (read-only: a string literal's bytes, or frozen data) and heap.
+  `comptime.Memory` counts live cells (bound `MAX_CELLS`) and is the
+  comptime allocator (`alloc` / `free`) under `@comptime_alloc` /
+  `@comptime_free` / `@comptime_slice` (`hir.HComptimeBuiltin`, only in
+  comptime code, D-138).  Every obligation the CIR checkers prove at run
+  time is checked on the values (C009), an extern call or a linear value
+  is C001, the quota (`DEFAULT_QUOTA` back edges and calls, and copying or
+  creating aggregates at `WORK_CELLS` work per unit, `charge` / `work_of`;
+  raised by `@set_eval_quota`), the call depth, the nesting depth
+  (`MAX_EVAL_DEPTH`) and the memory bound (frames, the heap and held
+  temporaries, `hold`) are C002; a `@recursive(max_depth = N)` function's
+  (N+1)-th live activation returns `Err(error.StackExhausted)`
+  (`Evaluator.active`) (D-139, D-141, D-144).  f32 values keep their exact
+  bits, NaN payloads included (`f32_from_bits` / `f32_bits`).  The fold helpers (`wrap_int`, `fold_int_op`,
+  `fold_float`, ...) live in comptime.py; sema imports them.
+  **Entry points**: `Checker.comptime_eval(expr, expected, owner, scope,
+  site, label)` checks an expression with a fresh `BodyChecker` whose
+  `ct_floor` is its root scope, then `finish_comptime` evaluates it (a
+  literal needs no interpreter; errors -- or only no-panic obligations,
+  placeholder 0 -- skip evaluation) and freezes the value
+  (`comptime.Freezer`, D-140) into a `CtResult`; regions of a body
+  (`BodyChecker.enter_ct_region` / `leave_ct_region`: `comptime { }`,
+  local constants, repeat counts, comptime arguments, run-time calls of
+  comptime-only functions, `@set_eval_quota`) call `finish_comptime`
+  directly.  `Checker.comptime_body` / `comptime_set_variant` are the
+  interpreter's host interface (bodies checked on demand, T018 for one
+  being checked).  A constant's value is a `resolve.ConstValue` (kind
+  "value" for aggregates, references, slices, `fn` values;
+  `Checker.const_value_hir` makes an aggregate's uses the place
+  `HDeref(HStatic(&T))` over one static object per constant).  A comptime
+  block's value becomes run-time HIR through `Checker.value_hir`
+  (`comptime.to_hir`; T015 for a reference to static data holding a `fn`
+  value, D-140).
+  **Comptime-only functions** (`FnSymbol.comptime_only`: the result type
+  holds a comptime-only type, `contains_comptime_only`) are checked with
+  `BodyChecker.ct_all` and never lowered for codegen; **templates** (`FnSymbol.is_template`: comptime parameters)
+  are instantiated per call by `BodyChecker.check_template_call` /
+  `Checker.instantiate` (key: template link name + `comptime.
+  canonical_text` of the frozen arguments; `instances`, `instance_order`;
+  the instance's `comptime_binds` are constants of its signature and body;
+  depth limit `MAX_INSTANCE_DEPTH`; `note_instance`); signatures and
+  bodies are declared / checked on demand (`FnSymbol.sig_state`,
+  `body_state`, `Checker.ensure_declared`).  `Checker.evaluations` lists
+  every top-level evaluation's site (tests), `HProgram.instance_calls` the
+  instance signature of each call (the language server).
+  **Linearity and borrows of comptime code** (D-144):
+  `Checker.check_comptime_code(hfn, frozen_result)` lowers a comptime-only
+  function's body (after `check_fn_body`; errors set `body_errors`) or a
+  top-level evaluation (`comptime_unit`: a parameterless `<comptime>`
+  function returning the value, its body the expression itself when that
+  is a block) with `lower.lower_for_checks` and runs
+  `linearity.check_function` and `borrow.check_function` on it before
+  `finish_comptime` evaluates it (errors skip the evaluation).  **Run-time
+  values of comptime-only types**: `BodyChecker.runtime_value_hir` (a
+  run-time call of a comptime-only function, a `comptime` block) and
+  `const_to_expr` report C008 for a type that holds a comptime-only type
+  other than a bare `comptime_int` / `comptime_float` (whose values become
+  literals; a `comptime` block's bare literal value is returned unwrapped
+  so it coerces like any constant).  A run-time `@set_eval_quota(n)` stays
+  an `HComptimeBuiltin` with `n` as an `HIntLit` (it raises the quota when
+  comptime code calls the function).  Instance comptime parameters are
+  `ConstValue`s with `is_param` (a pattern name shadows them).
+  `Checker.sig_param_spans` (beside `sig_params`, None outside a signature
+  and while a constant is evaluated) gives C008 for an earlier run-time
+  parameter in a signature's type.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -680,6 +767,25 @@ resolve can reject them with a helpful N009.
   and widens the error; a source without variants has no arm (the empty
   match: an infinite loop, D-051).  `hir.HErrorName` is a `MakeEnum` of the
   variant `set_variant(ty, name)`.
+* Phase 4a (D-140): `hir.HStatic` (read-only static data computed at
+  compile time, ``ty`` `&T` or `[]T`) lowers to `cir.Const(obj, ty)` whose
+  value is the frozen `comptime.MemObject`; an aggregate constant used at
+  run time is the place `HDeref(HStatic(&T))`, lowered through a
+  temporary holding the pointer like any dereference; a frozen `[]T` is
+  `HMakeSlice(HStatic(&[N]T), start, len)` (constant bounds, D-144).  A
+  run-time `@set_eval_quota` (`hir.HComptimeBuiltin`) lowers to nothing;
+  the allocator builtins never reach `lower_program` (C008 outside comptime
+  code).
+* Phase 4a (D-144): `lower_for_checks(hf, frozen_result)` lowers comptime
+  code for the linearity and borrow checkers only (`ProgramContext.
+  check_only`): a callee outside the program is a signature-only stub
+  (`new_function_builder`), an allocator builtin uses its arguments and
+  yields an opaque `Const`, a `comptime_int` / `comptime_float` coercion is
+  a `Cast`, an error-set variant that is not resolved yet is 0, and no
+  `@recursive` prologue is emitted.  With `frozen_result` (a top-level
+  evaluation) the function's `frozen_result` is set and the locals of its
+  outermost block are recorded in `frozen_locals` (their `StorageDead`s are
+  still emitted, for L001).
 * Phase 3d (D-127, D-129): `FunctionLowerer.unsafe_depth` counts the
   `unsafe { }` blocks around the code being lowered (a deferred block is
   lowered with the depth where it was written, `ScopeEntry.unsafe_depth`;
@@ -793,6 +899,14 @@ side must consume `_` (D-133), and to pipe a borrow `&t |> ...` when the
 left operand was the place `t`; an L002 whose "consumed here" is a topic's
 left operand (`_FnChecker.topic_spans`) says the value was moved into the
 pipeline (D-134).
+
+Both checkers also run, from sema, on comptime code lowered by
+`lower.lower_for_checks` (`check_function(fn, diags)` per function, D-144);
+such a function is never codegen'd.  For a top-level evaluation
+(`Function.frozen_result`) the borrow checker reports no B004 (its result
+is frozen, so it may borrow the frame) and no B003 at the `StorageDead` of
+a `Function.frozen_locals` local (the outermost block's locals live until
+the result is frozen).
 
 **borrow.py** (spec 4.4, simplified NLL): loans are created by `Ref`
 rvalues; a forward may-hold analysis tracks which loans each local may hold
@@ -1041,6 +1155,16 @@ the same way.
   `void`); `never` returns are followed by `unreachable`, and every call
   whose result type is `never` is a `noreturn` call site (also an indirect
   one, whose callee is a value; D-125).
+* Static data (phase 4a, D-140): a `cir.Const` whose value is a
+  `comptime.MemObject` is a pointer to `ModuleGen.static_global(obj)` --
+  `.static.N` in order of first use, private, constant, *not*
+  `unnamed_addr` (each has its own address at every optimization level,
+  D-144),
+  aligned like `obj.ty`, its initializer `comptime.static_image(obj)`: the
+  bytes of the value in the type's layout (little endian, zero padding) as
+  `[size x i8]`, or a packed struct of byte runs and `ptr` relocations (to
+  other static objects or string literals); a `[]T` constant is `{ptr,
+  len}` over the object's whole array.
 * References and raw pointers (also `?*T`, null = `ptr null`): opaque `ptr`.
   String literals (`&[N]u8`, D-055): private constant arrays of N bytes plus
   a NUL; the operand value is a pointer to the first byte.
@@ -1102,9 +1226,13 @@ the same way.
 * Variadic extern calls: integer arguments narrower than 32 bits are
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
-  (default host; only targets with 64-bit pointers, else D002, decisions
-  D-052), `emit_llvm_path`, `debug` (`-g`), `main_stack` (bytes, D-129,
-  D-131).
+  (default host; only little-endian targets with 64-bit pointers, else
+  D002, decisions D-052, D-144), `emit_llvm_path`, `debug` (`-g`),
+  `main_stack` (bytes, D-129, D-131).
+* Float constants: a NaN is written as the hex of the double that holds it
+  (`ir.FormattedConstant`), so an f32 signalling NaN (its payload at the
+  top of the double's mantissa, `comptime.f32_from_bits`) keeps its bits
+  (llvmlite's own formatting would quiet it; D-144).
 * Debug information (`-g`, decisions D-098; `charmi0/debuginfo.py`, an
   extra module beside codegen): `ModuleGen.dbg` is a `debuginfo.DebugInfo`
   (None without `-g`) holding the compile unit, the `DIFile`s and the type

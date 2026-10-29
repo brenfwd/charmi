@@ -13,6 +13,7 @@ import os
 import re
 
 from .. import ast as A
+from .. import comptime as CT
 from .. import project
 from .. import types as T
 from .documents import LineIndex, path_to_uri
@@ -247,6 +248,13 @@ def const_text(idx: Index, d: Def) -> str:
         elif k == "type":
             ty = "type"
             val = type_str(getattr(cv, "type_value", None))
+        elif k == "value":
+            # Any other comptime value (phase 4a): its evaluated value, an
+            # aggregate shortened (`[256]u32 = [0, 1996959894, ...]`).
+            cty = getattr(cv, "ty", None)
+            ty = type_str(cty)
+            if isinstance(cty, T.Type):
+                val = squash(CT.display_text(getattr(cv, "value", None), cty, 4), 72)
     if ty is None and d.type_expr is not None:
         ty = node_text(idx, d.type_expr, 40)
     if val is None and d.init_expr is not None:
@@ -548,8 +556,13 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     o = idx.occurrence_at(offset)
     if o is not None:
         hidx, d = follow(idx, o.defn)
+        inst = idx.instance_calls.get((o.start, o.end))
         if d.kind == "module":
             md = module_hover(d)
+        elif inst is not None:
+            # A call of a function with comptime parameters: the instance it
+            # calls (phase 4a, decisions D-142).
+            md = hover_markdown(inst, ["instance of `" + d.name + "` (comptime parameters bound)"], d.doc)
         else:
             md = hover_markdown(def_code(hidx, d), def_notes(hidx, d), d.doc)
             if hidx is not idx:
@@ -1273,7 +1286,7 @@ def completion(idx: Index, offset: int) -> dict:
             return {"isIncomplete": False, "items": []}
         return {"isIncomplete": False, "items": member_items(idx, target)}
     if prefix_start > 0 and text[prefix_start - 1] == "@":
-        return {"isIncomplete": False, "items": []}
+        return {"isIncomplete": False, "items": builtin_items()}
     items: list[dict] = []
     seen: set[str] = set()
     for d in sorted(idx.visible_locals(offset), key=lambda x: x.name):
@@ -1303,6 +1316,25 @@ def completion(idx: Index, offset: int) -> dict:
         seen.add(kw)
         items.append({"label": kw, "kind": CK_KEYWORD, "sortText": "3" + kw})
     return {"isIncomplete": False, "items": items}
+
+
+# The builtins completed after `@` (phase 4a; later slices extend the table):
+# name, signature, what it does.
+BUILTINS: list[tuple[str, str, str]] = [
+    ("bit_cast", "@bit_cast(T, x)", "reinterpret the bits of plain data as `T` (unsafe; decisions D-061)"),
+    ("set_eval_quota", "@set_eval_quota(n)", "raise the comptime eval quota of this evaluation to `n` (decisions D-141)"),
+    ("comptime_alloc", "@comptime_alloc(T, n) *mut T", "allocate `n` cells of comptime memory (decisions D-138)"),
+    ("comptime_free", "@comptime_free(p)", "free a `@comptime_alloc` block (decisions D-138)"),
+    ("comptime_slice", "@comptime_slice(p, n) []T", "a slice over `n` written cells of a comptime block (D-138)"),
+]
+
+
+def builtin_items() -> list[dict]:
+    items: list[dict] = []
+    for name, sig, doc in BUILTINS:
+        items.append({"label": name, "kind": CK_FUNCTION, "detail": sig, "documentation": doc,
+                      "sortText": "0" + name})
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -1348,6 +1380,14 @@ def to_lsp_diagnostic(d: object, own_path: str, own_file: object, li: LineIndex,
             prefix = f"{path}:{span.line}:{span.col}: "
             related.append({"location": {"uri": path_to_uri(path), "range": oli.range_of(span.start, span.end)},
                             "message": str(getattr(d, "label", "") or getattr(d, "message", ""))})
+            # Anchored at its first label in this document -- for a comptime
+            # error in another module, the evaluation site (phase 4a) --
+            # rather than at the top of the file.
+            for lab in list(getattr(d, "secondary", []) or []):
+                lspan = getattr(lab, "span", None)
+                if lspan is not None and is_own(lspan, own_file, own_path):
+                    rng = li.range_of(lspan.start, lspan.end)
+                    break
     for lab in list(getattr(d, "secondary", []) or []):
         lspan = getattr(lab, "span", None)
         if lspan is None:

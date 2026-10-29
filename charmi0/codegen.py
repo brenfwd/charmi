@@ -90,6 +90,7 @@ from llvmlite import ir
 from llvmlite.ir.values import FunctionAttributes
 
 from . import cir
+from . import comptime as CT
 from . import types as T
 from .debuginfo import DebugInfo, Subprogram
 from .diagnostics import Span
@@ -259,11 +260,27 @@ def create_target_machine(opts: Options) -> "llvm.TargetMachine":
     )
     # `usize`/`isize` are 64 bits (types.POINTER_BITS); a target with other
     # pointers would silently get a wrong `usize` and C ABI (decisions D-052).
-    bits = pointer_bits(str(tm.target_data))
+    layout = str(tm.target_data)
+    bits = pointer_bits(layout)
     if bits != T.POINTER_BITS:
         raise CodegenError(f"target `{triple}` has {bits}-bit pointers; charmi0 supports only "
                            f"targets with {T.POINTER_BITS}-bit pointers (`usize` is {T.POINTER_BITS} bits)")
+    # Static data computed at compile time is laid out little endian
+    # (comptime.static_image, `@bit_cast`): a big-endian target would read
+    # it byte-reversed (decisions D-052, D-144).
+    if big_endian(layout):
+        raise CodegenError(f"target `{triple}` is big endian; charmi0 supports only little-endian targets "
+                           "(constants computed at compile time are laid out little endian)")
     return tm
+
+
+def big_endian(data_layout: str) -> bool:
+    """An LLVM data layout string that says ``E`` (big endian; ``e`` or
+    nothing is little endian)."""
+    for part in data_layout.split("-"):
+        if part == "E":
+            return True
+    return False
 
 
 def pointer_bits(data_layout: str) -> int:
@@ -392,6 +409,10 @@ class ModuleGen:
         # C name -> the first declaration with that name (D-030, D-089).
         self.extern_decls_by_name: dict[str, cir.ExternFn] = {}
         self.strings: dict[bytes, ir.GlobalVariable] = {}
+        # Static data computed at compile time (phase 4a, D-140): one global
+        # per frozen `comptime.MemObject` (looked up by identity, named in
+        # order of first use: `.static.N`).
+        self.statics: dict[CT.MemObject, ir.GlobalVariable] = {}
         self.ptr_type = ir.PointerType()
         # A typed pointer to a pointer slot (see FunctionGen.typed_ptr).
         self.ptr_slot_type = ir.PointerType(ir.PointerType(ir.IntType(8)))
@@ -689,6 +710,70 @@ class ModuleGen:
         gv.align = 1
         gv.initializer = ir.Constant(arr, raw)
         self.strings[data] = gv
+        return gv
+
+    def static_global(self, obj: CT.MemObject) -> ir.GlobalVariable:
+        """The private constant global holding the static object ``obj``
+        (decisions D-140), emitted like a string literal (but with an
+        address of its own, D-144): its bytes as the
+        layout of ``obj.ty`` (``comptime.static_image``), a packed struct of
+        byte runs and ``ptr`` relocations when it points to other static
+        data; aligned like ``obj.ty``."""
+        if obj.data is not None:
+            return self.string_global(obj.data)
+        gv = self.statics.get(obj)
+        if gv is not None:
+            return gv
+        data, relocs = CT.static_image(obj)
+        i8 = ir.IntType(8)
+        if len(relocs) == 0:
+            llty: ir.Type = ir.ArrayType(i8, len(data))
+        else:
+            parts: list[ir.Type] = []
+            pos = 0
+            for off, _target in relocs:
+                if off > pos:
+                    parts.append(ir.ArrayType(i8, off - pos))
+                parts.append(self.ptr_type)
+                pos = off + 8
+            if pos < len(data):
+                parts.append(ir.ArrayType(i8, len(data) - pos))
+            llty = ir.LiteralStructType(parts, packed=True)
+        gv = ir.GlobalVariable(self.module, llty, name=f".static.{len(self.statics)}")
+        gv.linkage = "private"
+        # Not `unnamed_addr`: each static object has its own address at
+        # every optimization level (LLVM may merge `unnamed_addr` constants
+        # with equal bytes only when optimizing, and only those go to
+        # mergeable sections the linker folds), so `&A[0] as *u32 == &B[0]
+        # as *u32` prints what -O0 prints (decisions D-098, D-144).
+        gv.unnamed_addr = False
+        gv.global_constant = True
+        align = T.align_of(obj.ty)
+        if align < 1:
+            align = 1
+        gv.align = align
+        self.statics[obj] = gv
+        if len(relocs) == 0:
+            if len(data) == 0:
+                gv.initializer = ir.Constant(llty, None)
+            else:
+                gv.initializer = ir.Constant(llty, bytearray(data))
+            return gv
+        vals: list[ir.Value] = []
+        pos = 0
+        for off, target in relocs:
+            if off > pos:
+                vals.append(ir.Constant(ir.ArrayType(i8, off - pos), bytearray(data[pos:off])))
+            if isinstance(target, bytes):
+                tgv = self.string_global(target)
+            else:
+                assert isinstance(target, CT.MemObject)
+                tgv = self.static_global(target)
+            vals.append(ir.values.FormattedConstant(self.ptr_type, tgv.get_reference()))
+            pos = off + 8
+        if pos < len(data):
+            vals.append(ir.Constant(ir.ArrayType(i8, len(data) - pos), bytearray(data[pos:])))
+        gv.initializer = ir.Constant(llty, vals)
         return gv
 
     def callee(self, func: "cir.Function | cir.ExternFn") -> ir.Function:
@@ -1305,6 +1390,17 @@ class FunctionGen:
         v = c.value
         if isinstance(v, bytes):
             return self.m.string_global(v)
+        if isinstance(v, CT.MemObject):
+            # Static data computed at compile time (D-140): a `&T` is its
+            # address, a `[]T` the slice over its whole array.
+            gv = self.m.static_global(v)
+            ref = ir.values.FormattedConstant(self.m.ptr_type, gv.get_reference())
+            if isinstance(ty, T.SliceType):
+                n = 0
+                if isinstance(v.ty, T.ArrayType):
+                    n = v.ty.length
+                return ir.Constant(self.m.mem_type(ty), [ref, ir.Constant(ir.IntType(T.POINTER_BITS), n)])
+            return ref
         if isinstance(ty, T.BoolType):
             if v:
                 return ir.Constant(ir.IntType(1), 1)
@@ -1318,7 +1414,14 @@ class FunctionGen:
         if isinstance(ty, T.FloatType):
             if not isinstance(v, (int, float)) or isinstance(v, bool):
                 raise CodegenInternalError(f"float constant with value {v!r}")
-            return ir.Constant(self.m.mem_type(ty), float(v))
+            fv = float(v)
+            if fv != fv:
+                # A NaN keeps its bits: written as the double LLVM converts
+                # (a signalling f32 NaN is held with its payload at the top of
+                # the double's mantissa, comptime.f32_from_bits; llvmlite's
+                # own formatting would quiet it).
+                return ir.FormattedConstant(self.m.mem_type(ty), "0x%016X" % CT.f64_bits(fv))
+            return ir.Constant(self.m.mem_type(ty), fv)
         if isinstance(ty, (T.VoidType, T.NeverType)):
             return ir.Constant(self.m.empty_type, None)
         if isinstance(ty, T.RawPtrType) and (v is None or v == 0):

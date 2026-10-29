@@ -302,8 +302,10 @@ class SemaTests(unittest.TestCase):
         self.assertEqual(coalesce_matches(fn_named(prog, "f")), [])
 
     def test_not_a_constant(self):
+        # Phase 4a: a constant's initializer is checked in full (decisions
+        # D-143), so `5 ?? 1` is T028 like anywhere else.
         _, diags = front("const C: u32 = 5 ?? 1\n")
-        self.assertEqual(diags.codes(), [("T015", 1)])
+        self.assertEqual(diags.codes(), [("T028", 1)])
 
 
 class AlternativeTests(unittest.TestCase):

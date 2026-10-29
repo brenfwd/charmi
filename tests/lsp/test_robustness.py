@@ -467,5 +467,22 @@ class RenameSafetyTest(unittest.TestCase):
         self.refused("fn go() i32 { 0 }\n", "go", 0, "main", "entry point")
 
 
+class ComptimeLoopTest(ServerCase):
+    """Phase 4a (decisions D-141): an endless comptime loop in a document is
+    a C002 at its keyword after the eval quota, not a hung server."""
+
+    def test_infinite_comptime_loop_publishes_c002_and_the_server_answers(self):
+        text = ("const SPIN: u32 = {\n    while true { }\n    0\n}\n\n"
+                "fn helper(n: u32) u32 { n }\n\npub fn main() i32 { 0 }\n")
+        uri = uri_for("comptime_spin.charmi")
+        diags = self.c.open(uri, text)
+        self.assertEqual([d["code"] for d in diags], ["C002"])
+        self.assertEqual(diags[0]["range"]["start"]["line"], 1)
+        line, ch = find(text, "helper(n")
+        r = self.c.request("textDocument/hover", self.c.pos(uri, line, ch))
+        self.assertIn("fn helper(n: u32) u32", r["contents"]["value"])
+        self.assert_alive()
+
+
 if __name__ == "__main__":
     unittest.main()

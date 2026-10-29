@@ -1,0 +1,3069 @@
+"""The comptime interpreter (spec 6, 6.1, 8.1 step 4, 8.4; phase 4a).
+
+It evaluates sema's typed HIR (``hir.py``), not CIR: comptime code runs
+inside sema, before lowering, and a function instance's body is HIR
+(decisions D-135).  Sema calls it through ``Checker.comptime_eval`` /
+``Checker.run_comptime`` for every position that must be known at compile
+time (spec 6.1): ``const`` initializers, ``comptime { ... }`` blocks and
+``comptime expr``, array lengths, ``[x] ** N`` counts, ``Range`` bounds,
+comptime arguments and calls of comptime-only functions.
+
+Structure (so it ports line by line to charmc):
+
+* ``Evaluator`` is a tree walker with an explicit frame stack
+  (``Evaluator.frames``).  ``break`` / ``continue`` / ``return`` -- and a
+  failed evaluation -- are not Python exceptions: they set
+  ``Evaluator.flow`` (``FLOW_*``) and every evaluation step checks it after
+  each sub-evaluation.  Dispatch is a table from HIR class to method
+  (``Evaluator.expr_table``), no ``eval`` and no dynamic attributes.
+* **Value model** (``Value``): integers of every width, ``Range`` values and
+  ``comptime_int`` are exact Python ``int`` s; ``f32`` / ``f64`` /
+  ``comptime_float`` Python ``float`` s (an ``f32`` already rounded, D-056);
+  ``bool`` Python ``bool``; ``void`` the singleton ``VOID``.  Everything
+  else is a ``Value`` object: ``VAgg`` (struct, tuple, array; a closure is
+  the struct of its captures), ``VEnum`` (enums with payloads, ``Option`` /
+  ``Result``, inferred error sets), ``VFn`` (a function value), and the
+  handles into ``MemObject`` s: ``VRef`` (``&T`` / ``&mut T``, an object and
+  a path), ``VSlice`` (``[]T``: the array at a path, a start and a length)
+  and ``VPtr`` (``*T`` / ``*mut T`` / ``?*T``: the array at a path and an
+  element index, or one cell; ``obj`` None is ``null``).  Kinds for
+  ``type`` (4b) and ``Tokens`` / ``Ast`` (4e) are reserved.
+* **Memory** (``MemObject``): ``frame`` objects hold the locals and
+  temporaries of a comptime call and die at the end of their block or call
+  (a later dereference is C009); ``static`` objects are read-only -- a
+  string literal's ``bytes`` without a copy (O(1) ``.len``, indexing,
+  slicing; 4d reuses them for ``@embed_file``) or a frozen value that may
+  reach run time (``freeze``); ``heap`` objects come from the comptime
+  allocator (``Evaluator.alloc`` / ``free``: ``@comptime_alloc`` /
+  ``@comptime_free`` / ``@comptime_slice``), whose cells start
+  uninitialized (``None``).
+* **Dynamic safety** (spec 5.2-5.3, 5.7): every obligation the CIR checkers
+  prove for run-time code is checked on the actual values -- overflow,
+  division, shifts, bounds, ``Range`` coercions, dead / null / out-of-object
+  / uninitialized memory -- as C009, with one label per comptime call site
+  (innermost first, at most ``MAX_FRAME_LABELS``) and one at the top-level
+  evaluation site.  C001 is an ``extern`` call or a linear value created;
+  C002 the quota (``DEFAULT_QUOTA`` backward branches and calls, plus bulk
+  copies at ``WORK_CELLS`` per unit; raisable by ``@set_eval_quota``), the
+  call depth (``MAX_CALL_DEPTH``), the nesting depth (``MAX_EVAL_DEPTH``)
+  and the memory bound (``MAX_CELLS`` value cells, temporaries included);
+  C008 what has no value at compile time.  `@recursive(max_depth = N)`
+  functions return ``Err(error.StackExhausted)`` at the (N+1)-th live
+  activation, as their compiled prologue does.  (Linearity and borrows of
+  comptime code are checked on CIR before it runs: decisions D-144.)
+* ``freeze`` turns the result of a top-level evaluation into a value that
+  may leave it (shared references and slices into comptime memory that is
+  still alive become ``static`` objects; ``&mut``, raw pointers and
+  references to dead frame objects are C009); ``to_hir``
+  rebuilds run-time HIR from a frozen value (``hir.HStatic`` for static
+  data); ``static_image`` gives codegen a static object's bytes and
+  pointer relocations; ``canonical_text`` keys comptime instances.
+
+The fold helpers (``wrap_int``, ``fold_int_op``, ``fold_float``, ...) live
+here and sema imports them, so check-time folding and evaluation cannot
+disagree.  Nothing here iterates a Python set or an ``id``-keyed dict where
+the order matters (spec 8.6).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import struct
+import sys
+
+from . import hir
+from . import types as T
+from .diagnostics import Diagnostics, Label, Span
+
+
+# ---------------------------------------------------------------------------
+# Limits (decisions D-141)
+
+DEFAULT_QUOTA = 1_000_000  # backward branches and calls per top-level evaluation (spec 6.1)
+MAX_CELLS = 16_777_216  # value cells (frames, temporaries, the comptime heap) per top-level evaluation
+MAX_CALL_DEPTH = 1000  # comptime call frames (C002, never a RecursionError)
+MAX_FRAME_LABELS = 10  # comptime call-site labels on a C009 / C001 / C002
+MAX_INT_BITS = 65536  # magnitude of a `comptime_int` value (C002 beyond)
+MAX_LINK_ARGS = 80  # longer canonical argument texts are hashed in link names
+# Bulk work (decisions D-144): copying or creating aggregate values costs
+# quota like back edges do, so a loop copying a big array per iteration runs
+# out of quota instead of running for days.  One unit buys WORK_CELLS
+# scalar cells, or one aggregate value (a struct, tuple, array or enum value
+# made, which costs about as much as WORK_CELLS cells of a flat array).
+WORK_CELLS = 64
+# HIR nesting levels the interpreter may have open at once (all comptime
+# frames together): deeper is C002, never a RecursionError / D003.  Each
+# level takes a few Python frames, so `run` raises Python's recursion limit
+# to PYTHON_RECURSION while it evaluates (Python 3.12 keeps Python-to-Python
+# calls off the C stack, D-045).
+MAX_EVAL_DEPTH = 100_000
+PYTHON_FRAMES_PER_LEVEL = 8
+PYTHON_RECURSION = MAX_EVAL_DEPTH * PYTHON_FRAMES_PER_LEVEL + 100_000
+
+
+# ---------------------------------------------------------------------------
+# Integer folding helpers (shared with sema)
+
+
+def wrap_int(value: int, ty: T.IntType) -> int:
+    """``value`` modulo 2^bits, as a value of ``ty`` (two's complement)."""
+    mask = (1 << ty.bits) - 1
+    v = value & mask
+    if ty.signed and v >= (1 << (ty.bits - 1)):
+        v = v - (1 << ty.bits)
+    return v
+
+
+def trunc_div(a: int, b: int) -> int:
+    """Division truncating toward zero (LLVM sdiv/udiv semantics)."""
+    q = abs(a) // abs(b)
+    if (a < 0) != (b < 0):
+        return -q
+    return q
+
+
+def trunc_rem(a: int, b: int) -> int:
+    return a - b * trunc_div(a, b)
+
+
+def fold_int_op(name: str, vals: list[int], ty: T.IntType) -> int:
+    """Constant value of an ``HIntOp`` (saturating, min/max/clamp) on
+    constants of type ``ty`` (decisions D-116)."""
+    a = vals[0]
+    if name == "min":
+        return min(a, vals[1])
+    if name == "max":
+        return max(a, vals[1])
+    if name == "clamp":
+        return min(max(a, vals[1]), vals[2])
+    b = vals[1]
+    v = a * b
+    if name == "saturating_add":
+        v = a + b
+    elif name == "saturating_sub":
+        v = a - b
+    if v < ty.min:
+        return ty.min
+    if v > ty.max:
+        return ty.max
+    return v
+
+
+# ---------------------------------------------------------------------------
+# Float folding helpers (decisions D-056: comptime floats are f64 in charmi0)
+
+
+def round_f32(v: float) -> float:
+    """``v`` rounded to the nearest f32 (round to nearest even); +-inf when it
+    is too large for f32, like the IEEE conversion."""
+    if math.isnan(v) or math.isinf(v):
+        return v
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    except OverflowError:
+        return math.copysign(math.inf, v)
+
+
+def f32_from_bits(bits: int) -> float:
+    """The f32 with the bit pattern ``bits``, held as a Python float.  A NaN
+    keeps its sign, quiet bit and payload: its 23 payload bits are the top
+    of the double's mantissa (``struct``'s float-to-double conversion would
+    quiet a signalling NaN; decisions D-135)."""
+    bits = bits & 0xFFFFFFFF
+    mant = bits & 0x7FFFFF
+    if (bits >> 23) & 0xFF == 0xFF and mant != 0:
+        b64 = ((bits >> 31) << 63) | (0x7FF << 52) | (mant << 29)
+        return f64_from_bits(b64)
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def f32_bits(v: float) -> int:
+    """The bit pattern of the f32 ``v`` (the inverse of ``f32_from_bits``;
+    a NaN keeps its sign, quiet bit and payload)."""
+    if math.isnan(v):
+        b64 = f64_bits(v)
+        mant = (b64 >> 29) & 0x7FFFFF
+        if mant == 0:
+            mant = 0x400000  # a payload only in the low double bits: the quiet NaN
+        return ((b64 >> 63) << 31) | (0xFF << 23) | mant
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+def f64_bits(v: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", v))[0]
+
+
+def f64_from_bits(bits: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", bits & 0xFFFFFFFFFFFFFFFF))[0]
+
+
+def quiet_nan(v: float) -> float:
+    """``v`` with a NaN quieted (its quiet bit set), as an IEEE conversion
+    such as `f32 as f64` does (``fpext``)."""
+    if not math.isnan(v):
+        return v
+    return f64_from_bits(f64_bits(v) | (1 << 51))
+
+
+def round_float(v: float, ty: T.Type) -> float:
+    if isinstance(ty, T.FloatType) and ty.bits == 32:
+        return round_f32(v)
+    return v
+
+
+def fold_float(op: str, a: float, b: float) -> float:
+    """IEEE arithmetic in f64 (Python raises on division by zero, IEEE
+    gives an infinity or NaN)."""
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if b == 0.0:
+        if a == 0.0 or math.isnan(a):
+            return math.nan
+        neg = (math.copysign(1.0, a) < 0) != (math.copysign(1.0, b) < 0)
+        if neg:
+            return -math.inf
+        return math.inf
+    return a / b
+
+
+def source_text(span: Span | None, fallback: str) -> str:
+    """The source text of ``span`` for a message (``fallback`` when it is
+    long or spans lines)."""
+    if span is None:
+        return fallback
+    text = span.file.text[span.start:span.end]
+    if "\n" in text or len(text) > 40 or len(text) == 0:
+        return fallback
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Values
+
+
+class Value:
+    """Base class of the object values (scalars are plain Python values,
+    see the module docstring)."""
+
+
+class VoidValue(Value):
+    def __repr__(self) -> str:
+        return "{}"
+
+
+VOID = VoidValue()
+
+
+class VAgg(Value):
+    """A struct, tuple or array value: ``elems[i]`` is field / element i (a
+    heap object's cells are ``None`` until written)."""
+
+    def __init__(self, ty: T.Type, elems: list):
+        self.ty = ty
+        self.elems = elems
+
+    def __repr__(self) -> str:
+        return f"<agg {self.ty} {self.elems!r}>"
+
+
+class VEnum(Value):
+    """Variant ``variant`` of the enum ``ty`` with its payload (None for a
+    unit variant)."""
+
+    def __init__(self, ty: T.Type, variant: int, payload: object):
+        self.ty = ty
+        self.variant = variant
+        self.payload = payload
+
+    def __repr__(self) -> str:
+        return f"<enum {self.ty}.{self.variant} {self.payload!r}>"
+
+
+class VFn(Value):
+    """A function value: ``func`` is the ``hir.HFunction``."""
+
+    def __init__(self, func: object):
+        self.func = func
+
+
+class VRef(Value):
+    """``&T`` / ``&mut T``: the place at ``path`` in ``obj``."""
+
+    def __init__(self, obj: "MemObject", path: tuple, mut: bool):
+        self.obj = obj
+        self.path = path
+        self.mut = mut
+
+
+class VSlice(Value):
+    """``[]T``: elements ``start .. start + length`` of the array at ``path``
+    in ``obj``."""
+
+    def __init__(self, obj: "MemObject", path: tuple, start: int, length: int):
+        self.obj = obj
+        self.path = path
+        self.start = start
+        self.length = length
+
+
+class VPtr(Value):
+    """A raw pointer: element ``index`` of the array at ``path`` in ``obj``
+    (``single``: the place at ``path`` itself, only index 0 is in the
+    object); ``obj`` None is ``null``."""
+
+    def __init__(self, obj: "MemObject | None", path: tuple, index: int, single: bool):
+        self.obj = obj
+        self.path = path
+        self.index = index
+        self.single = single
+
+
+NULL_PTR = VPtr(None, (), 0, True)
+
+# The path step into an enum's payload.
+PAYLOAD = -1
+
+
+class MemObject:
+    """A block of comptime memory (see the module docstring): ``kind``
+    "frame", "static" or "heap"; ``ty`` the type of ``value`` (a heap
+    object's is ``[n]T``); ``data`` the bytes of a string literal (a static
+    ``[N]u8`` without a copy); ``alive`` False once its block or call ended
+    or it was freed (``freed``); ``name`` for messages."""
+
+    def __init__(self, kind: str, ty: T.Type, value: object, name: str, cells: int):
+        self.kind = kind
+        self.ty = ty
+        self.value = value
+        self.data: bytes | None = None
+        self.alive = True
+        self.freed = False
+        self.name = name
+        self.cells = cells
+
+
+class Memory:
+    """The comptime memory of one top-level evaluation (decisions D-138,
+    D-141): it counts the live value cells of its frame and heap objects
+    against ``limit`` (``MAX_CELLS``), so a huge comptime value is C002, not
+    a Python ``MemoryError``.  ``alloc`` / ``free`` are the comptime
+    allocator under ``@comptime_alloc`` / ``@comptime_free``."""
+
+    def __init__(self, limit: int = MAX_CELLS):
+        self.cells = 0
+        self.limit = limit
+
+    def fits(self, n: int) -> bool:
+        return self.cells + n <= self.limit
+
+    def frame_object(self, ty: T.Type, value: object, name: str, cells: int) -> MemObject:
+        """A frame object (the caller checked ``fits``)."""
+        obj = MemObject("frame", ty, value, name, cells)
+        self.cells += cells
+        return obj
+
+    def alloc(self, elem_ty: T.Type, n: int, elem_cells: int) -> MemObject | None:
+        """A heap object of ``n`` uninitialized cells of ``elem_ty`` (each of
+        ``elem_cells`` value cells), or None when it would exceed the bound."""
+        cells = n * elem_cells
+        if n < 0 or not self.fits(cells):
+            return None
+        ty = T.ArrayType(elem_ty, n)
+        cell_list: list = [None] * n
+        obj = MemObject("heap", ty, VAgg(ty, cell_list), "a `@comptime_alloc` block", cells)
+        self.cells += cells
+        return obj
+
+    def free(self, obj: MemObject) -> str:
+        """Free a heap object: "" on success, else why it cannot be freed."""
+        if obj.kind != "heap":
+            return "not an allocation"
+        if not obj.alive:
+            return "freed twice"
+        self.release(obj)
+        obj.freed = True
+        return ""
+
+    def release(self, obj: MemObject) -> None:
+        """The object dies (its block or call ended, or it was freed)."""
+        if obj.alive:
+            obj.alive = False
+            self.cells -= obj.cells
+
+
+def string_object(data: bytes) -> MemObject:
+    """A read-only static object over a string literal's bytes."""
+    obj = MemObject("static", T.ArrayType(T.U8, len(data)), None, "a string literal", 0)
+    obj.data = data
+    return obj
+
+
+def static_object(ty: T.Type, value: object) -> MemObject:
+    """A read-only static object holding the frozen ``value`` of ``ty``."""
+    return MemObject("static", ty, value, "static data", 0)
+
+
+def flat_array_type(ty: T.Type) -> bool:
+    """An array whose elements are immutable scalars or handles (a copy of
+    its list shares nothing mutable)."""
+    if not isinstance(ty, T.ArrayType):
+        return False
+    el = ty.elem
+    return not (isinstance(el, T.ArrayType) or isinstance(el, T.StructType) or isinstance(el, T.TupleType)
+                or isinstance(el, T.EnumType))
+
+
+def copy_value(v: object) -> object:
+    """A copy of ``v`` that shares nothing mutable with it (aggregates and
+    enums are copied; scalars and handles are immutable)."""
+    if isinstance(v, VAgg):
+        if flat_array_type(v.ty):
+            return VAgg(v.ty, list(v.elems))
+        out: list = []
+        for x in v.elems:
+            if isinstance(x, VAgg) or isinstance(x, VEnum):
+                out.append(copy_value(x))
+            else:
+                out.append(x)
+        return VAgg(v.ty, out)
+    if isinstance(v, VEnum):
+        return VEnum(v.ty, v.variant, copy_value(v.payload))
+    return v
+
+
+# Control flow (``Evaluator.flow``).
+FLOW_NONE = 0
+FLOW_BREAK = 1
+FLOW_CONTINUE = 2
+FLOW_RETURN = 3
+FLOW_ABORT = 4  # the evaluation failed (reported, or silently after an error elsewhere)
+
+
+class Frame:
+    """One comptime call (``func`` None for the top-level evaluation):
+    ``locals`` maps each bound ``hir.HLocal`` to its object (looked up,
+    never iterated); ``call_span`` is the call (a C009 label).  ``objects``
+    is a stack of the frame's live objects and ``defers`` of its pending
+    ``defer`` bodies: a block remembers both heights when it starts and, at
+    its exit, runs the defers above its height (innermost first) and kills
+    the objects above it."""
+
+    def __init__(self, func: object, call_span: Span | None):
+        self.func = func
+        self.call_span = call_span
+        self.locals: dict = {}
+        self.objects: list[MemObject] = []
+        self.defers: list[hir.HBlock] = []
+
+
+# The HIR statement and pattern classes the interpreter evaluates
+# (``Evaluator.exec_stmt``, ``match_pat`` / ``bind_value``); every expression
+# class is a key of ``Evaluator.expr_table``.  Anything else is C008, never
+# an internal error (tests/unit/test_comptime.py enumerates `hir`).
+EVALUATED_STMTS = (hir.HLet, hir.HAssign, hir.HExprStmt, hir.HDefer)
+EVALUATED_PATTERNS = (hir.HPatBind, hir.HPatLit, hir.HPatVariant, hir.HPatWild, hir.HPatTuple, hir.HPatStruct)
+
+# The comptime-only builtins (``hir.HComptimeBuiltin.name``), D-138.
+COMPTIME_BUILTINS = ("comptime_alloc", "comptime_free", "comptime_slice", "set_eval_quota")
+
+# The error a `@recursive` function returns when its depth is exhausted (D-128).
+STACK_EXHAUSTED = "StackExhausted"
+
+
+class Evaluator:
+    """One top-level evaluation (spec 6.1): its quota, memory bound and
+    frames.  ``host`` is sema's ``Checker``, which provides function bodies
+    on demand (``comptime_body``) and the variants of inferred error sets
+    (``comptime_set_variant``); ``site`` / ``site_label`` the evaluation
+    site every diagnostic labels."""
+
+    def __init__(self, host: object, diags: Diagnostics, site: Span, site_label: str):
+        self.host = host
+        self.diags = diags
+        self.site = site
+        self.site_label = site_label
+        self.quota = DEFAULT_QUOTA
+        self.branches = 0
+        self.work = 0  # value cells copied or created since the last quota unit (D-141)
+        self.depth = 0  # HIR nesting levels open (MAX_EVAL_DEPTH)
+        self.memory = Memory()
+        self.frames: list[Frame] = []
+        self.frame = Frame(None, None)  # the innermost frame
+        # Live activations of each `@recursive(max_depth = N)` function
+        # (looked up, never iterated; D-128 at compile time).
+        self.active: dict = {}
+        self.flow = FLOW_NONE
+        self.flow_target: object = None
+        self.flow_value: object = VOID
+        self.strings: dict[bytes, MemObject] = {}
+        self.linear_memo: dict[T.Type, bool] = {}
+        self.cells_memo: dict[T.Type, int] = {}
+        self.work_memo: dict[T.Type, int] = {}
+        self.flat_memo: dict[T.Type, bool] = {}
+        self.expr_table: dict = {
+            hir.HIntLit: self.ev_int_lit,
+            hir.HFloatLit: self.ev_float_lit,
+            hir.HBoolLit: self.ev_bool_lit,
+            hir.HNullLit: self.ev_null_lit,
+            hir.HStrLit: self.ev_str_lit,
+            hir.HVoidLit: self.ev_void_lit,
+            hir.HLocalRef: self.ev_local_ref,
+            hir.HFnRef: self.ev_fn_ref,
+            hir.HField: self.ev_field,
+            hir.HIndex: self.ev_index,
+            hir.HDeref: self.ev_deref,
+            hir.HAddrOf: self.ev_addr_of,
+            hir.HRawAddr: self.ev_raw_addr,
+            hir.HMakeSlice: self.ev_make_slice,
+            hir.HSubslice: self.ev_subslice,
+            hir.HTupleLit: self.ev_tuple_lit,
+            hir.HArrayLit: self.ev_array_lit,
+            hir.HArrayRepeat: self.ev_array_repeat,
+            hir.HBitCast: self.ev_bit_cast,
+            hir.HMakeEnum: self.ev_make_enum,
+            hir.HErrWiden: self.ev_err_widen,
+            hir.HErrorName: self.ev_error_name,
+            hir.HMatch: self.ev_match,
+            hir.HIndexGet: self.ev_index_get,
+            hir.HSliceGet: self.ev_slice_get,
+            hir.HIntConvert: self.ev_int_convert,
+            hir.HCheckedArith: self.ev_checked_arith,
+            hir.HIntOp: self.ev_int_op,
+            hir.HCall: self.ev_call,
+            hir.HCallIndirect: self.ev_call_indirect,
+            hir.HBinary: self.ev_binary,
+            hir.HUnary: self.ev_unary,
+            hir.HCast: self.ev_cast,
+            hir.HCoerce: self.ev_coerce,
+            hir.HStructLit: self.ev_struct_lit,
+            hir.HBlock: self.ev_block,
+            hir.HIf: self.ev_if,
+            hir.HLoop: self.ev_loop,
+            hir.HWhile: self.ev_while,
+            hir.HFor: self.ev_for,
+            hir.HBreak: self.ev_break,
+            hir.HContinue: self.ev_continue,
+            hir.HReturn: self.ev_return,
+            hir.HStatic: self.ev_static,
+            hir.HComptimeBuiltin: self.ev_builtin,
+        }
+        self.binop_table: dict = {
+            "add": self.op_arith, "sub": self.op_arith, "mul": self.op_arith,
+            "add_wrap": self.op_wrap, "sub_wrap": self.op_wrap, "mul_wrap": self.op_wrap,
+            "div": self.op_div, "rem": self.op_div, "shl": self.op_shift, "shr": self.op_shift,
+            "and": self.op_bits, "or": self.op_bits, "xor": self.op_bits,
+            "eq": self.op_eq, "ne": self.op_eq, "lt": self.op_lt, "le": self.op_le, "gt": self.op_gt,
+            "ge": self.op_ge, "fadd": self.op_float, "fsub": self.op_float, "fmul": self.op_float,
+            "fdiv": self.op_float, "ptr_add": self.op_ptr, "ptr_sub": self.op_ptr,
+        }
+
+    # -- entry point ----------------------------------------------------------
+
+    def run(self, e: hir.HExpr) -> object:
+        """The value of ``e``, or None after a failure (reported).  The
+        top-level frame's objects -- the evaluation's temporaries and, when
+        ``e`` is a block, that outermost block's locals -- stay alive: the
+        result may refer to them, and freezing copies what it refers to
+        (decisions D-140); everything is discarded afterwards.  (The borrow
+        check of comptime code treats them the same way, D-144.)"""
+        frame = Frame(None, None)
+        self.frames.append(frame)
+        self.frame = frame
+        old_limit = sys.getrecursionlimit()
+        if old_limit < PYTHON_RECURSION:
+            sys.setrecursionlimit(PYTHON_RECURSION)
+        try:
+            if isinstance(e, hir.HBlock):
+                v = self.block_value(e, False)
+            else:
+                v = self.eval(e)
+        finally:  # also when 50 errors abort the compile (TooManyErrors)
+            if old_limit < PYTHON_RECURSION:
+                sys.setrecursionlimit(old_limit)
+        self.frames.pop()
+        if self.flow == FLOW_ABORT:
+            return None
+        if self.flow != FLOW_NONE:
+            # Sema rejects control flow leaving a comptime evaluation (T024).
+            self.flow = FLOW_NONE
+            self.fail("C008", "control flow leaves the compile-time evaluation", e.span,
+                      "cannot be evaluated here")
+            return None
+        return v
+
+    # -- diagnostics ----------------------------------------------------------
+
+    def fail(self, code: str, message: str, span: Span | None, label: str = "",
+             notes: list[str] | None = None, help: str | None = None,
+             secondary: list[Label] | None = None) -> object:
+        """Report ``code`` with the comptime frame labels and stop the
+        evaluation (``FLOW_ABORT``).  Returns ``VOID`` for convenience."""
+        if self.flow == FLOW_ABORT:
+            return VOID
+        sec: list[Label] = []
+        if secondary is not None:
+            for lab in secondary:
+                sec.append(lab)
+        # The comptime call sites, innermost first; a call whose span is the
+        # evaluation site is covered by the site's own label (it is neither
+        # labelled again nor counted as a hidden frame).
+        calls: list[Span] = []
+        i = len(self.frames) - 1
+        while i >= 0:
+            cs = self.frames[i].call_span
+            if cs is not None and cs != self.site:
+                calls.append(cs)
+            i -= 1
+        nts: list[str] = []
+        if notes is not None:
+            for n in notes:
+                nts.append(n)
+        k = 0
+        while k < len(calls) and k < MAX_FRAME_LABELS:
+            sec.append(Label(calls[k], "in this call, evaluated at compile time"))
+            k += 1
+        if len(calls) > MAX_FRAME_LABELS:
+            more = len(calls) - MAX_FRAME_LABELS
+            nts.append(f"... {more} more frame{'' if more == 1 else 's'}")
+        sec.append(Label(self.site, self.site_label))
+        self.flow = FLOW_ABORT
+        self.diags.error(code, message, span, label=label, secondary=sec, notes=nts, help=help)
+        return VOID
+
+    def abort(self) -> object:
+        """Stop silently: the reason was reported elsewhere (a function body
+        with errors, a cycle)."""
+        self.flow = FLOW_ABORT
+        return VOID
+
+    def safety(self, message: str, span: Span | None, label: str, help: str | None = None) -> object:
+        return self.fail("C009", message, span, label, None, help)
+
+    # -- quota and memory (decisions D-141) -----------------------------------
+
+    def tick(self, span: Span | None) -> bool:
+        """One backward branch or call; False after C002."""
+        self.branches += 1
+        if self.branches <= self.quota:
+            return True
+        return self.over_quota(span)
+
+    def over_quota(self, span: Span | None) -> bool:
+        """C002 for the quota (always returns False)."""
+        self.fail("C002", f"compile-time evaluation exceeded its quota of {self.quota} backward branches and calls",
+                  span, "the quota ran out here",
+                  help=f"raise it with `@set_eval_quota(n)` in the evaluation (the current quota is {self.quota}); "
+                       "every back edge of a `while`, `loop` or `for`, every `continue` and every call counts 1, "
+                       f"and so does copying or creating {WORK_CELLS} scalar values or one aggregate value "
+                       "(decisions D-141, D-144)")
+        return False
+
+    def work_of(self, ty: T.Type) -> int:
+        """The work of copying or creating a value of ``ty``, in cells: one
+        per scalar, ``WORK_CELLS`` per aggregate value (``charge``)."""
+        w = self.work_memo.get(ty)
+        if w is not None:
+            return w
+        self.work_memo[ty] = WORK_CELLS  # a recursive type (T019)
+        w = 1
+        if isinstance(ty, T.ArrayType):
+            el = ty.elem
+            if is_aggregate(el):
+                w = WORK_CELLS + ty.length * self.work_of(el)
+            else:
+                w = WORK_CELLS + ty.length
+        elif isinstance(ty, T.StructType) or isinstance(ty, T.TupleType):
+            w = WORK_CELLS
+            n = 0
+            if isinstance(ty, T.StructType):
+                n = len(ty.fields)
+            else:
+                n = len(ty.elems)
+            i = 0
+            while i < n:
+                w += self.work_of(elem_type(ty, i))
+                i += 1
+        elif isinstance(ty, T.EnumType):
+            best = 0
+            for v in ty.variants:
+                if v.payload is not None:
+                    pw = self.work_of(v.payload)
+                    if pw > best:
+                        best = pw
+            w = WORK_CELLS + best
+        self.work_memo[ty] = w
+        return w
+
+    def charge(self, cells: int, span: Span | None) -> bool:
+        """Bulk work: ``cells`` of work (``work_of``) costs one quota unit per
+        ``WORK_CELLS`` (decisions D-144); False after C002."""
+        self.work += cells
+        if self.work < WORK_CELLS:
+            return True
+        units = self.work // WORK_CELLS
+        self.work -= units * WORK_CELLS
+        self.branches += units
+        if self.branches <= self.quota:
+            return True
+        return self.over_quota(span)
+
+    def copy(self, v: object, span: Span | None) -> object:
+        """``copy_value(v)``, charged as bulk work (the copy is made even
+        after C002; the evaluation stops at the next check)."""
+        if isinstance(v, VAgg) or isinstance(v, VEnum):
+            self.charge(self.work_of(v.ty), span)
+        return copy_value(v)
+
+    def hold(self, ty: T.Type, span: Span | None) -> int:
+        """Count a temporary value of ``ty`` held while its siblings are
+        evaluated (the elements of a literal, the arguments of a call, the
+        operands of a binary operator) toward the memory bound: the cells
+        added (release them with ``unhold``), or -1 after C002."""
+        n = self.cells_of(ty)
+        if n <= 1:
+            return 0
+        if not self.reserve(n, span):
+            return -1
+        self.memory.cells += n
+        return n
+
+    def unhold(self, n: int) -> None:
+        self.memory.cells -= n
+
+    def cells_of(self, ty: T.Type) -> int:
+        c = self.cells_memo.get(ty)
+        if c is not None:
+            return c
+        self.cells_memo[ty] = 1  # a recursive type (T019) counts as one cell
+        n = 1
+        if isinstance(ty, T.ArrayType):
+            # Every element counts at least one cell: an element of a
+            # zero-sized type is still an entry of the interpreter's list
+            # (`[{}] ** (1 << 40)` is C002, not a Python MemoryError; D-141).
+            n = ty.length * max(1, self.cells_of(ty.elem))
+        elif isinstance(ty, T.StructType):
+            n = 0
+            for f in ty.fields:
+                n += self.cells_of(f.ty)
+        elif isinstance(ty, T.TupleType):
+            n = 0
+            for el in ty.elems:
+                n += self.cells_of(el)
+        elif isinstance(ty, T.EnumType):
+            best = 0
+            for v in ty.variants:
+                if v.payload is not None:
+                    pc = self.cells_of(v.payload)
+                    if pc > best:
+                        best = pc
+            n = 1 + best
+        elif isinstance(ty, T.VoidType):
+            n = 0
+        self.cells_memo[ty] = n
+        return n
+
+    def reserve(self, n: int, span: Span | None) -> bool:
+        """Room for ``n`` more cells (a new object or aggregate); False after C002."""
+        if self.memory.fits(n):
+            return True
+        self.fail("C002", f"compile-time evaluation exceeds the memory bound of {MAX_CELLS} value cells",
+                  span, f"needs {n} more cells here",
+                  help="frames, temporaries and the comptime heap of one top-level evaluation hold at most "
+                       f"{MAX_CELLS} scalar values (decisions D-141)")
+        return False
+
+    def big_int(self, v: int, span: Span | None) -> bool:
+        if v.bit_length() <= MAX_INT_BITS:
+            return True
+        self.fail("C002", f"a `comptime_int` value exceeds the compiler's limit of {MAX_INT_BITS} bits", span,
+                  "this value is too large", help="comptime integers are exact but bounded (decisions D-141)")
+        return False
+
+    def is_linear(self, ty: T.Type) -> bool:
+        r = self.linear_memo.get(ty)
+        if r is None:
+            r = T.is_linear(ty)
+            self.linear_memo[ty] = r
+        return r
+
+    def linear_value(self, ty: T.Type, span: Span | None, what: str) -> bool:
+        """C001 when ``ty`` is linear: comptime code cannot create linear
+        values (spec 6.1).  Returns True after reporting."""
+        if not self.is_linear(ty):
+            return False
+        self.fail("C001", f"compile-time code cannot create a value of the linear type `{ty}`", span,
+                  what, help="a linear value must be consumed exactly once at run time; comptime code may not "
+                             "create one (spec 6.1, decisions D-136)")
+        return True
+
+    # -- objects --------------------------------------------------------------
+
+    def new_object(self, ty: T.Type, value: object, name: str, span: Span | None) -> MemObject | None:
+        """A frame object in the innermost block (or the frame), or None after C002."""
+        n = self.cells_of(ty)
+        if not self.reserve(n, span):
+            return None
+        obj = self.memory.frame_object(ty, value, name, n)
+        self.frame.objects.append(obj)
+        return obj
+
+    def kill_objects(self, objs: list[MemObject], base: int) -> None:
+        """Kill ``objs[base:]`` and drop them from the list."""
+        i = len(objs) - 1
+        while i >= base:
+            self.memory.release(objs[i])
+            i -= 1
+        del objs[base:]
+
+    def bind(self, local: hir.HLocal, value: object, span: Span | None) -> bool:
+        obj = self.new_object(local.ty, value, "`" + local.name + "`", span)
+        if obj is None:
+            return False
+        self.frame.locals[local] = obj
+        return True
+
+    def string_obj(self, data: bytes) -> MemObject:
+        obj = self.strings.get(data)
+        if obj is None:
+            obj = string_object(data)
+            self.strings[data] = obj
+        return obj
+
+    def lookup_local(self, local: hir.HLocal, span: Span) -> MemObject | None:
+        obj = self.frame.locals.get(local)
+        if obj is not None:
+            return obj
+        sec: list[Label] = []
+        if local.span is not None:
+            sec.append(Label(local.span, f"`{local.name}` declared here"))
+        self.fail("C008", f"`{local.name}` is a run-time value; it is not known at compile time", span,
+                  "not known at compile time", secondary=sec,
+                  help="compile-time code can use constants, comptime parameters and its own locals "
+                       "(decisions D-139)")
+        return None
+
+    # -- reading and writing places -------------------------------------------
+
+    def dead_message(self, obj: MemObject) -> str:
+        if obj.freed:
+            return f"this uses {obj.name} after `@comptime_free`"
+        return f"this uses {obj.name}, which no longer exists (its block or call ended)"
+
+    def check_alive(self, obj: MemObject, span: Span | None) -> bool:
+        if obj.alive:
+            return True
+        self.safety(self.dead_message(obj), span, "dangling reference")
+        return False
+
+    def peek(self, obj: MemObject, path: tuple, span: Span | None) -> object:
+        """The stored value at ``path`` (not copied; None after C009)."""
+        if obj.data is not None:
+            if len(path) == 0:
+                elems: list = []
+                for b in obj.data:
+                    elems.append(b)
+                return VAgg(obj.ty, elems)
+            return obj.data[path[0]]
+        v = obj.value
+        for step in path:
+            if v is None:
+                break
+            if isinstance(v, VAgg):
+                v = v.elems[step]
+            elif isinstance(v, VEnum):
+                v = v.payload
+            elif isinstance(v, VSlice):
+                if step == 0:
+                    v = VPtr(v.obj, v.path, v.start, False)
+                else:
+                    v = v.length
+            # a nullable raw pointer's `Some` payload is the pointer itself
+        if v is None:
+            self.safety(f"this reads an uninitialized cell of {obj.name}", span, "uninitialized",
+                        help="write every cell of a `@comptime_alloc` block before reading it (decisions D-138)")
+            return None
+        return v
+
+    def read(self, obj: MemObject, path: tuple, span: Span | None) -> object:
+        v = self.peek(obj, path, span)
+        if isinstance(v, VAgg) or isinstance(v, VEnum):
+            return self.copy(v, span)
+        return v
+
+    def write(self, obj: MemObject, path: tuple, value: object, span: Span | None) -> None:
+        if obj.kind == "static":
+            self.safety("this writes to read-only static data", span, "read-only memory")
+            return
+        if len(path) == 0:
+            obj.value = value
+            return
+        parent = obj.value
+        i = 0
+        while i < len(path) - 1:
+            step = path[i]
+            if parent is None:
+                break
+            if isinstance(parent, VAgg):
+                parent = parent.elems[step]
+            elif isinstance(parent, VEnum):
+                parent = parent.payload
+            i += 1
+        last = path[len(path) - 1]
+        if isinstance(parent, VAgg):
+            parent.elems[last] = value
+            return
+        if isinstance(parent, VEnum):
+            parent.payload = value
+            return
+        if parent is None:
+            self.safety(f"this writes part of an uninitialized cell of {obj.name}", span, "uninitialized",
+                        help="write the whole cell first (decisions D-138)")
+            return
+        self.fail("C008", "this place cannot be written at compile time", span, "not writable here")
+
+    # -- evaluation -----------------------------------------------------------
+
+    def eval(self, e: hir.HExpr) -> object:
+        f = self.expr_table.get(type(e))
+        if f is None:
+            return self.fail("C008", f"`{source_text(e.span, 'this expression')}` cannot be evaluated at compile time",
+                             e.span, "not evaluable at compile time")
+        if self.depth >= MAX_EVAL_DEPTH:
+            return self.fail("C002", f"compile-time evaluation nests deeper than {MAX_EVAL_DEPTH} levels", e.span,
+                             "too deeply nested",
+                             help="the expressions open in all comptime calls together are bounded; recurse less "
+                                  "deeply or loop instead (decisions D-141)")
+        self.depth += 1
+        v = f(e)
+        self.depth -= 1
+        return v
+
+    def ev_int_lit(self, e: hir.HIntLit) -> object:
+        return e.value
+
+    def ev_float_lit(self, e: hir.HFloatLit) -> object:
+        return e.value
+
+    def ev_bool_lit(self, e: hir.HBoolLit) -> object:
+        return e.value
+
+    def ev_null_lit(self, e: hir.HNullLit) -> object:
+        return NULL_PTR
+
+    def ev_void_lit(self, e: hir.HVoidLit) -> object:
+        return VOID
+
+    def ev_str_lit(self, e: hir.HStrLit) -> object:
+        return VRef(self.string_obj(e.value), (), False)
+
+    def ev_static(self, e: hir.HStatic) -> object:
+        obj = e.obj
+        assert isinstance(obj, MemObject)
+        if isinstance(e.ty, T.SliceType):
+            n = 0
+            if isinstance(obj.ty, T.ArrayType):
+                n = obj.ty.length
+            return VSlice(obj, (), 0, n)
+        return VRef(obj, (), False)
+
+    def ev_local_ref(self, e: hir.HLocalRef) -> object:
+        obj = self.frame.locals.get(e.local)
+        if obj is None:
+            obj = self.lookup_local(e.local, e.span)
+            if obj is None:
+                return VOID
+        v = obj.value
+        if isinstance(v, VAgg) or isinstance(v, VEnum):
+            return self.copy(v, e.span)
+        return v
+
+    def ev_fn_ref(self, e: hir.HFnRef) -> object:
+        return VFn(e.func)
+
+    def ev_field(self, e: hir.HField) -> object:
+        if hir.is_place(e):
+            loc = self.place(e)
+            if loc is None:
+                return VOID
+            return self.read(loc[0], loc[1], e.span)
+        v = self.eval(e.base)
+        if self.flow != FLOW_NONE:
+            return VOID
+        if isinstance(v, VSlice):
+            if e.index == 0:
+                return VPtr(v.obj, v.path, v.start, False)
+            return v.length
+        if isinstance(v, VAgg):
+            return v.elems[e.index]
+        return self.fail("C008", "this field cannot be read at compile time", e.span, "not evaluable")
+
+    def ev_index(self, e: hir.HIndex) -> object:
+        if hir.is_place(e):
+            loc = self.place(e)
+            if loc is None:
+                return VOID
+            return self.read(loc[0], loc[1], e.span)
+        v = self.eval(e.base)
+        if self.flow != FLOW_NONE:
+            return VOID
+        i = self.eval(e.index)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(v, VAgg) and isinstance(i, int)
+        if not self.index_ok(i, len(v.elems), e.base.ty, e.index.span):
+            return VOID
+        return v.elems[i]
+
+    def index_ok(self, i: int, n: int, ty: T.Type, span: Span | None) -> bool:
+        if 0 <= i < n:
+            return True
+        self.safety(f"index {i} is out of bounds for `{ty}` (length {n})", span, "index out of bounds",
+                    help="test the index first (`if i < xs.len`), or use `xs.get(i)` (spec 5.3)")
+        return False
+
+    def ev_deref(self, e: hir.HDeref) -> object:
+        loc = self.place(e)
+        if loc is None:
+            return VOID
+        return self.read(loc[0], loc[1], e.span)
+
+    def place(self, e: hir.HExpr) -> tuple | None:
+        """The location ``(object, path)`` of a place expression (a value is
+        put in a temporary object); None after a failure."""
+        if isinstance(e, hir.HLocalRef):
+            obj = self.lookup_local(e.local, e.span)
+            if obj is None:
+                return None
+            return (obj, ())
+        if isinstance(e, hir.HField) and hir.is_place(e.base):
+            loc = self.place(e.base)
+            if loc is None:
+                return None
+            return (loc[0], loc[1] + (e.index,))
+        if isinstance(e, hir.HIndex):
+            if isinstance(e.base.ty, T.SliceType):
+                s = self.eval(e.base)
+                if self.flow != FLOW_NONE:
+                    return None
+                i = self.eval(e.index)
+                if self.flow != FLOW_NONE:
+                    return None
+                assert isinstance(s, VSlice) and isinstance(i, int)
+                if not self.index_ok(i, s.length, e.base.ty, e.index.span):
+                    return None
+                if not self.check_alive(s.obj, e.span):
+                    return None
+                return (s.obj, s.path + (s.start + i,))
+            if hir.is_place(e.base):
+                loc = self.place(e.base)
+                if loc is None:
+                    return None
+                i = self.eval(e.index)
+                if self.flow != FLOW_NONE:
+                    return None
+                bt = e.base.ty
+                assert isinstance(bt, T.ArrayType) and isinstance(i, int)
+                if not self.index_ok(i, bt.length, bt, e.index.span):
+                    return None
+                return (loc[0], loc[1] + (i,))
+        if isinstance(e, hir.HDeref):
+            p = self.eval(e.base)
+            if self.flow != FLOW_NONE:
+                return None
+            if isinstance(p, VRef):
+                if not self.check_alive(p.obj, e.span):
+                    return None
+                return (p.obj, p.path)
+            if isinstance(p, VPtr):
+                return self.ptr_place(p, e.span)
+            self.fail("C008", "this dereference cannot be evaluated at compile time", e.span, "not evaluable")
+            return None
+        v = self.eval(e)
+        if self.flow != FLOW_NONE:
+            return None
+        obj = self.new_object(e.ty, v, "a temporary", e.span)
+        if obj is None:
+            return None
+        return (obj, ())
+
+    def ptr_place(self, p: VPtr, span: Span | None) -> tuple | None:
+        """The place a raw pointer dereference reaches (spec 5.7, 7.1: C009
+        for null, dead, freed or out-of-object pointers)."""
+        obj = p.obj
+        if obj is None:
+            self.safety("this dereferences a null pointer", span, "null pointer")
+            return None
+        if not obj.alive:
+            self.safety(self.dead_message(obj), span, "dangling pointer")
+            return None
+        if p.single:
+            if p.index != 0:
+                self.safety(f"this raw pointer is {p.index} element{'' if abs(p.index) == 1 else 's'} away from "
+                            f"{obj.name}, outside it", span, "out of its object")
+                return None
+            return (obj, p.path)
+        target = self.peek(obj, p.path, span)
+        if self.flow != FLOW_NONE:
+            return None
+        n = 0
+        if isinstance(target, VAgg):
+            n = len(target.elems)
+        if p.index < 0 or p.index >= n:
+            self.safety(f"this raw pointer points to element {p.index} of {obj.name}, which has {n} element"
+                        f"{'' if n == 1 else 's'}", span, "out of its object")
+            return None
+        return (obj, p.path + (p.index,))
+
+    def ev_addr_of(self, e: hir.HAddrOf) -> object:
+        loc = self.place(e.place)
+        if loc is None:
+            return VOID
+        return VRef(loc[0], loc[1], e.mut)
+
+    def ev_raw_addr(self, e: hir.HRawAddr) -> object:
+        loc = self.place(e.place)
+        if loc is None:
+            return VOID
+        return VPtr(loc[0], loc[1], 0, False)
+
+    def slice_of(self, v: object) -> VSlice:
+        """A ``&[N]T`` / ``[]T`` value as a slice."""
+        if isinstance(v, VSlice):
+            return v
+        assert isinstance(v, VRef)
+        n = 0
+        if v.obj.data is not None and len(v.path) == 0:
+            n = len(v.obj.data)
+        else:
+            target = v.obj.value
+            for step in v.path:
+                if isinstance(target, VAgg):
+                    target = target.elems[step]
+                elif isinstance(target, VEnum):
+                    target = target.payload
+            if isinstance(target, VAgg):
+                n = len(target.elems)
+        return VSlice(v.obj, v.path, 0, n)
+
+    def ev_make_slice(self, e: hir.HMakeSlice) -> object:
+        p = self.eval(e.ptr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        if isinstance(p, VSlice):
+            return VSlice(p.obj, p.path, p.start + e.start, e.length)
+        assert isinstance(p, VRef)
+        return VSlice(p.obj, p.path, e.start, e.length)
+
+    def ev_subslice(self, e: hir.HSubslice) -> object:
+        b = self.eval(e.base)
+        if self.flow != FLOW_NONE:
+            return VOID
+        s = self.slice_of(b)
+        lo = 0
+        hi = s.length
+        if e.lo is not None:
+            lo = self.eval(e.lo)
+            if self.flow != FLOW_NONE:
+                return VOID
+        if e.hi is not None:
+            hi = self.eval(e.hi)
+            if self.flow != FLOW_NONE:
+                return VOID
+        assert isinstance(lo, int) and isinstance(hi, int)
+        if lo > hi or hi > s.length:
+            what = f"the start {lo} is after the end {hi}"
+            if lo <= hi:
+                what = f"the end {hi} is past the length {s.length}"
+            return self.safety(f"slice bounds {lo}..{hi} are out of range: {what}", e.span, "slice out of range",
+                               help="test the bounds first, or use `xs.slice(a, b)` (spec 5.3)")
+        return VSlice(s.obj, s.path, s.start + lo, hi - lo)
+
+    def eval_list(self, exprs: list[hir.HExpr]) -> list | None:
+        """Evaluate ``exprs`` left to right, each value counted toward the
+        memory bound while the later ones are evaluated (a temporary,
+        decisions D-141); None after a failure or a jump."""
+        out: list = []
+        held = 0
+        n = len(exprs)
+        k = 0
+        while k < n:
+            x = exprs[k]
+            v = self.eval(x)
+            if self.flow != FLOW_NONE:
+                self.unhold(held)
+                return None
+            out.append(v)
+            k += 1
+            if k < n:
+                h = self.hold(x.ty, x.span)
+                if h < 0:
+                    self.unhold(held)
+                    return None
+                held += h
+        self.unhold(held)
+        return out
+
+    def ev_tuple_lit(self, e: hir.HTupleLit) -> object:
+        if self.linear_value(e.ty, e.span, "a linear tuple is created here"):
+            return VOID
+        if not self.reserve(self.cells_of(e.ty), e.span):  # no aggregate bigger than the bound (D-141)
+            return VOID
+        elems = self.eval_list(e.elems)
+        if elems is None:
+            return VOID
+        return VAgg(e.ty, elems)
+
+    def ev_array_lit(self, e: hir.HArrayLit) -> object:
+        if self.linear_value(e.ty, e.span, "a linear array is created here"):
+            return VOID
+        if not self.reserve(self.cells_of(e.ty), e.span):
+            return VOID
+        elems = self.eval_list(e.elems)
+        if elems is None:
+            return VOID
+        return VAgg(e.ty, elems)
+
+    def is_flat(self, ty: T.Type) -> bool:
+        """Elements of ``ty`` (an array) are immutable scalars or handles."""
+        r = self.flat_memo.get(ty)
+        if r is None:
+            r = True
+            if isinstance(ty, T.ArrayType):
+                el = ty.elem
+                if (isinstance(el, T.ArrayType) or isinstance(el, T.StructType) or isinstance(el, T.TupleType)
+                        or isinstance(el, T.EnumType)):
+                    r = False
+            self.flat_memo[ty] = r
+        return r
+
+    def ev_array_repeat(self, e: hir.HArrayRepeat) -> object:
+        if not self.reserve(self.cells_of(e.ty), e.span):
+            return VOID
+        b = self.eval(e.base)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(b, VAgg)
+        if not self.charge(self.work_of(e.ty), e.span):
+            return VOID
+        if self.is_flat(e.ty):
+            return VAgg(e.ty, b.elems * e.count)
+        out: list = []
+        k = 0
+        while k < e.count:
+            for x in b.elems:
+                out.append(copy_value(x))
+            k += 1
+        return VAgg(e.ty, out)
+
+    def ev_struct_lit(self, e: hir.HStructLit) -> object:
+        what = "a linear struct is created here"
+        if e.struct.closure is not None:
+            what = "a linear closure is created here"
+        if self.linear_value(e.ty, e.span, what):
+            return VOID
+        if not self.reserve(self.cells_of(e.ty), e.span):  # no aggregate bigger than the bound (D-141)
+            return VOID
+        elems = self.eval_list(e.fields)
+        if elems is None:
+            return VOID
+        return VAgg(e.ty, elems)
+
+    def ev_make_enum(self, e: hir.HMakeEnum) -> object:
+        if self.linear_value(e.ty, e.span, "a linear enum value is created here"):
+            return VOID
+        payload: object = None
+        if e.payload is not None:
+            payload = self.eval(e.payload)
+            if self.flow != FLOW_NONE:
+                return VOID
+        return VEnum(e.ty, e.variant, payload)
+
+    def set_variant(self, ty: T.Type, name: str, span: Span | None) -> int:
+        k = self.host.comptime_set_variant(ty, name, span)
+        if k < 0:
+            self.abort()
+        return k
+
+    def widen(self, v: object, target: T.Type, span: Span | None) -> object:
+        """An error value of a user enum or another set as a variant of the
+        inferred set ``target`` (decisions D-124)."""
+        assert isinstance(v, VEnum)
+        src = v.ty
+        name = T.variant_name(src, v.variant)
+        k = self.set_variant(target, name, span)
+        if k < 0:
+            return VOID
+        return VEnum(target, k, v.payload)
+
+    def ev_err_widen(self, e: hir.HErrWiden) -> object:
+        v = self.eval(e.expr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        ty = e.ty
+        if T.is_result(ty):
+            assert isinstance(v, VEnum) and isinstance(ty, T.EnumType)
+            if v.variant == T.OK_VARIANT:
+                return VEnum(ty, T.OK_VARIANT, v.payload)
+            inner = self.widen(v.payload, ty.args[1], e.span)
+            if self.flow != FLOW_NONE:
+                return VOID
+            return VEnum(ty, T.ERR_VARIANT, inner)
+        return self.widen(v, ty, e.span)
+
+    def ev_error_name(self, e: hir.HErrorName) -> object:
+        k = self.set_variant(e.ty, e.name, e.span)
+        if k < 0:
+            return VOID
+        return VEnum(e.ty, k, None)
+
+    # -- calls ----------------------------------------------------------------
+
+    def ev_call(self, e: hir.HCall) -> object:
+        args = self.eval_list(e.args)
+        if args is None:
+            return VOID
+        func = e.func
+        if isinstance(func, hir.HExtern):
+            return self.fail("C001", f"compile-time code cannot call the extern function `{func.name}`", e.span,
+                             "extern call at compile time",
+                             help="comptime code may not perform I/O or call `extern` functions; only an untaken "
+                                  "branch may contain such a call (spec 6.1, decisions D-136)")
+        return self.call_function(func, args, e.span)
+
+    def ev_call_indirect(self, e: hir.HCallIndirect) -> object:
+        f = self.eval(e.callee)
+        if self.flow != FLOW_NONE:
+            return VOID
+        args = self.eval_list(e.args)
+        if args is None:
+            return VOID
+        assert isinstance(f, VFn)
+        return self.call_function(f.func, args, e.span)
+
+    def call_function(self, func: object, args: list, span: Span) -> object:
+        assert isinstance(func, hir.HFunction)
+        if not self.tick(span):
+            return VOID
+        if func.max_depth > 0:
+            # `@recursive(max_depth = N)` (D-128): like the compiled
+            # prologue, the (N+1)-th live activation returns
+            # `Err(error.StackExhausted)` without running the body (only the
+            # depth is counted at compile time, not the stack).
+            live = self.active.get(func, 0)
+            if live >= func.max_depth:
+                return self.stack_exhausted(func, span)
+        if len(self.frames) > MAX_CALL_DEPTH:
+            return self.fail("C002", f"compile-time calls nest deeper than {MAX_CALL_DEPTH} frames", span,
+                             "too deep", help="comptime recursion is bounded by the call depth and the quota "
+                                              "(decisions D-141)")
+        if self.linear_value(func.ret, span, f"`{func.name}` returns a linear value"):
+            return VOID
+        body = self.host.comptime_body(func, span)
+        if body is None:
+            return self.abort()
+        if func.max_depth > 0:
+            self.active[func] = self.active.get(func, 0) + 1
+        frame = Frame(func, span)
+        caller = self.frame
+        self.frames.append(frame)
+        self.frame = frame
+        i = 0
+        while i < len(func.params) and i < len(args):
+            p = func.params[i]
+            obj = self.new_object(p.ty, args[i], "`" + p.name + "`", span)
+            if obj is None:
+                break
+            frame.locals[p] = obj
+            i += 1
+        v: object = VOID
+        if self.flow == FLOW_NONE:
+            v = self.ev_block(body)
+        self.frames.pop()
+        self.frame = caller
+        self.kill_objects(frame.objects, 0)
+        if func.max_depth > 0:
+            self.active[func] = self.active.get(func, 0) - 1
+        if self.flow == FLOW_RETURN:
+            v = self.flow_value
+            self.flow = FLOW_NONE
+            self.flow_value = VOID
+        return v
+
+    def stack_exhausted(self, func: hir.HFunction, span: Span | None) -> object:
+        """``Err(error.StackExhausted)`` of ``func``'s result type, as its
+        ``@recursive`` prologue returns it (D-128, D-129)."""
+        ret = func.ret
+        assert isinstance(ret, T.EnumType) and T.is_result(ret)
+        err_ty = ret.args[1]
+        k = self.set_variant(err_ty, STACK_EXHAUSTED, span)
+        if k < 0:
+            return VOID
+        return VEnum(ret, T.ERR_VARIANT, VEnum(err_ty, k, None))
+
+    # -- operators ------------------------------------------------------------
+
+    def ev_binary(self, e: hir.HBinary) -> object:
+        op = e.op
+        if op == "land" or op == "lor":
+            a = self.eval(e.lhs)
+            if self.flow != FLOW_NONE:
+                return VOID
+            if op == "land" and not a:
+                return False
+            if op == "lor" and a:
+                return True
+            return self.eval(e.rhs)
+        a = self.eval(e.lhs)
+        if self.flow != FLOW_NONE:
+            return VOID
+        held = self.hold(e.lhs.ty, e.lhs.span)
+        if held < 0:
+            return VOID
+        b = self.eval(e.rhs)
+        self.unhold(held)
+        if self.flow != FLOW_NONE:
+            return VOID
+        return self.binop(e, op, a, b)
+
+    def overflow(self, e: hir.HBinary, ty: T.Type, a: object, b: object, sym: str) -> object:
+        text = source_text(e.span, f"a {sym} b")
+        return self.safety(f"`{text}` overflows `{ty}`: {a} {sym} {b}", e.op_span or e.span,
+                           f"overflows `{ty}`",
+                           help="use the wrapping operators (`+%`, `-%`, `*%`), `checked_*` or `saturating_*` "
+                                "(spec 5.2)")
+
+    def binop(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        f = self.binop_table.get(op)
+        if f is None:
+            return self.fail("C008", f"operator `{op}` cannot be evaluated at compile time", e.span, "not evaluable")
+        return f(e, op, a, b)
+
+    def op_arith(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        assert isinstance(a, int) and isinstance(b, int)
+        ty = e.ty
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
+        sym = "+"
+        if op == "add":
+            v = a + b
+        elif op == "sub":
+            v = a - b
+            sym = "-"
+        else:
+            v = a * b
+            sym = "*"
+        if isinstance(ty, T.IntType):
+            if v < ty.min or v > ty.max:
+                return self.overflow(e, ty, a, b, sym)
+        elif not self.big_int(v, e.span):
+            return VOID
+        return v
+
+    def op_wrap(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        ty = e.ty
+        assert isinstance(a, int) and isinstance(b, int) and isinstance(ty, T.IntType)
+        if op == "add_wrap":
+            return wrap_int(a + b, ty)
+        if op == "sub_wrap":
+            return wrap_int(a - b, ty)
+        return wrap_int(a * b, ty)
+
+    def op_div(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        assert isinstance(a, int) and isinstance(b, int)
+        ty = e.ty
+        sym = "/" if op == "div" else "%"
+        if b == 0:
+            text = source_text(e.span, f"a {sym} b")
+            return self.safety(f"`{text}` divides by zero", e.op_span or e.span, "divisor is zero",
+                               help="test the divisor first, or use `checked_div` / `checked_rem` (spec 5.2)")
+        if isinstance(ty, T.IntType) and ty.signed and a == ty.min and b == -1:
+            text = source_text(e.span, f"a {sym} b")
+            return self.safety(f"`{text}` overflows `{ty}`: {a} {sym} -1", e.op_span or e.span,
+                               "MIN / -1 overflows", help="use `checked_div` / `checked_rem` (spec 5.2)")
+        if op == "div":
+            return trunc_div(a, b)
+        return trunc_rem(a, b)
+
+    def op_shift(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        assert isinstance(a, int) and isinstance(b, int)
+        ty = e.ty
+        sym = "<<" if op == "shl" else ">>"
+        if isinstance(ty, T.IntType):
+            if b < 0 or b >= ty.bits:
+                text = source_text(e.span, f"a {sym} b")
+                return self.safety(f"`{text}` shifts `{ty}` by {b}, outside [0, {ty.bits})",
+                                   e.op_span or e.span, "shift amount out of range",
+                                   help=f"test the amount, or use `{'shl' if op == 'shl' else 'shr'}_wrapping` "
+                                        "(spec 5.2)")
+            if op == "shl":
+                return wrap_int(a << b, ty)
+            return a >> b
+        if b < 0:
+            return self.safety(f"shift amount {b} is negative", e.op_span or e.span, "negative shift amount")
+        if op == "shl":
+            if a != 0 and b > MAX_INT_BITS:
+                self.big_int(1 << (MAX_INT_BITS + 1), e.span)
+                return VOID
+            v = a << b
+            if not self.big_int(v, e.span):
+                return VOID
+            return v
+        return a >> b
+
+    def op_bits(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        if isinstance(a, bool):
+            if op == "and":
+                return a and b
+            if op == "or":
+                return a or b
+            return a != b
+        assert isinstance(a, int) and isinstance(b, int)
+        if op == "and":
+            return a & b
+        if op == "or":
+            return a | b
+        return a ^ b
+
+    def op_eq(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        same = self.values_equal(a, b, e.lhs.ty)
+        if op == "eq":
+            return same
+        return not same
+
+    def op_lt(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        return a < b  # type: ignore[operator]
+
+    def op_le(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        return a <= b  # type: ignore[operator]
+
+    def op_gt(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        return a > b  # type: ignore[operator]
+
+    def op_ge(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        return a >= b  # type: ignore[operator]
+
+    def op_float(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        assert isinstance(a, float) and isinstance(b, float)
+        sym = "+"
+        if op == "fsub":
+            sym = "-"
+        elif op == "fmul":
+            sym = "*"
+        elif op == "fdiv":
+            sym = "/"
+        return round_float(fold_float(sym, a, b), e.ty)
+
+    def op_ptr(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
+        assert isinstance(a, VPtr) and isinstance(b, int)
+        if op == "ptr_add":
+            return VPtr(a.obj, a.path, a.index + b, a.single)
+        return VPtr(a.obj, a.path, a.index - b, a.single)
+
+    def values_equal(self, a: object, b: object, ty: T.Type) -> bool:
+        if isinstance(a, VPtr) and isinstance(b, VPtr):
+            if a.obj is None or b.obj is None:
+                return a.obj is None and b.obj is None
+            return a.obj is b.obj and a.path == b.path and a.index == b.index
+        if isinstance(a, VAgg) and isinstance(b, VAgg):
+            i = 0
+            elems: tuple = ()
+            if isinstance(ty, T.TupleType):
+                elems = ty.elems
+            while i < len(a.elems):
+                et: T.Type = T.VOID
+                if i < len(elems):
+                    et = elems[i]
+                if not self.values_equal(a.elems[i], b.elems[i], et):
+                    return False
+                i += 1
+            return True
+        return a == b
+
+    def ev_unary(self, e: hir.HUnary) -> object:
+        v = self.eval(e.operand)
+        if self.flow != FLOW_NONE:
+            return VOID
+        op = e.op
+        if op == "not":
+            return not v
+        if op == "fneg":
+            assert isinstance(v, float)
+            return -v
+        assert isinstance(v, int)
+        ty = e.ty
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
+        if op == "bitnot":
+            assert isinstance(ty, T.IntType)
+            return wrap_int(~v, ty)
+        r = -v
+        if isinstance(ty, T.IntType) and not (ty.min <= r <= ty.max):
+            text = source_text(e.span, "-x")
+            return self.safety(f"`{text}` overflows `{ty}`: -({v})", e.span, f"overflows `{ty}`",
+                               help="use `0 -% x` or `checked_sub` (spec 5.2)")
+        return r
+
+    def ev_cast(self, e: hir.HCast) -> object:
+        v = self.eval(e.expr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        src = e.expr.ty
+        dst = e.ty
+        if isinstance(dst, T.FloatType) or isinstance(dst, T.ComptimeFloatType):
+            if isinstance(v, bool):
+                return float(int(v))
+            if isinstance(v, float):
+                return round_float(quiet_nan(v), dst)  # `f32 as f64` quiets a NaN, like `fpext`
+            return round_float(float(v), dst)
+        if isinstance(dst, T.IntType) or isinstance(dst, T.RangeType) or isinstance(dst, T.ComptimeIntType):
+            if isinstance(v, bool):
+                return 1 if v else 0
+            if isinstance(v, VEnum):
+                return v.variant  # a payload-free enum's tag (decisions D-067)
+            return v
+        if isinstance(dst, T.RawPtrType):
+            if isinstance(v, VRef):
+                return self.ref_to_ptr(v)
+            return v
+        _ = src
+        return v
+
+    def ref_to_ptr(self, r: VRef) -> VPtr:
+        """``&x as *T``: a pointer to one place, or to an element of the
+        array it is in (so ``p.add(1)`` reaches the next element)."""
+        if len(r.path) > 0:
+            last = r.path[len(r.path) - 1]
+            parent_path = r.path[0:len(r.path) - 1]
+            parent = r.obj.value
+            if r.obj.data is not None:
+                return VPtr(r.obj, parent_path, last, False)
+            for step in parent_path:
+                if isinstance(parent, VAgg):
+                    parent = parent.elems[step]
+                elif isinstance(parent, VEnum):
+                    parent = parent.payload
+            if isinstance(parent, VAgg) and isinstance(parent.ty, T.ArrayType) and last >= 0:
+                return VPtr(r.obj, parent_path, last, False)
+        return VPtr(r.obj, r.path, 0, True)
+
+    def ev_coerce(self, e: hir.HCoerce) -> object:
+        v = self.eval(e.expr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        kind = e.kind
+        if kind == "mut_to_shared":
+            if isinstance(v, VRef):
+                return VRef(v.obj, v.path, False)
+            return v
+        if kind == "range":
+            ty = e.ty
+            if e.checked and isinstance(ty, T.RangeType) and isinstance(v, int) and not ty.contains(v):
+                text = source_text(e.expr.span, "the value")
+                return self.safety(f"`{text}` is {v}, outside `{ty}`", e.span, f"not in `{ty}`",
+                                   help=f"test the value first: `{ty}` holds {ty.lo} up to, not including, {ty.hi} "
+                                        "(spec 5.2, decisions D-120)")
+            return v
+        if kind == "comptime_int":
+            ty = e.ty
+            if isinstance(ty, T.IntType) and isinstance(v, int) and not ty.contains(v):
+                text = source_text(e.expr.span, "the value")
+                return self.safety(f"`{text}` is {v}, which does not fit in `{ty}`", e.span,
+                                   f"out of range for `{ty}`",
+                                   help=f"`{ty}` holds {ty.min} to {ty.max} (spec 3.4, decisions D-137)")
+            return v
+        if kind == "comptime_float":
+            assert isinstance(v, float)
+            return round_float(v, e.ty)
+        return v  # "ptr" (the same pointer), "never" (not reached)
+
+    def ev_bit_cast(self, e: hir.HBitCast) -> object:
+        v = self.eval(e.expr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        src = e.expr.ty
+        dst = e.ty
+        if isinstance(src, T.RawPtrType) and isinstance(dst, T.RawPtrType) and src.pointee == dst.pointee:
+            return v
+        if contains_ptr(src) or contains_ptr(dst):
+            return self.fail("C008", f"`@bit_cast` from `{src}` to `{dst}` cannot be evaluated at compile time",
+                             e.span, "addresses are not known at compile time",
+                             help="comptime pointers are handles into comptime memory, not numbers: they convert "
+                                  "only to pointers to the same type (decisions D-139)")
+        data = value_bytes(v, src)
+        return bytes_value(data, 0, dst)
+
+    # -- integer helpers ------------------------------------------------------
+
+    def ev_int_convert(self, e: hir.HIntConvert) -> object:
+        v = self.eval(e.expr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(v, int)
+        if e.kind == "truncate":
+            ty = e.ty
+            if isinstance(ty, T.RangeType):
+                ty = ty.base
+            assert isinstance(ty, T.IntType)
+            return wrap_int(v, ty)
+        opt = e.ty
+        assert isinstance(opt, T.EnumType)
+        target = T.int_base(opt.args[0])
+        if target is not None and target.contains(v):
+            return VEnum(opt, T.SOME_VARIANT, v)
+        return VEnum(opt, T.NONE_VARIANT, None)
+
+    def ev_checked_arith(self, e: hir.HCheckedArith) -> object:
+        a = self.eval(e.lhs)
+        if self.flow != FLOW_NONE:
+            return VOID
+        b = self.eval(e.rhs)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(a, int) and isinstance(b, int)
+        opt = e.ty
+        assert isinstance(opt, T.EnumType)
+        ty = T.int_base(opt.args[0])
+        assert ty is not None
+        op = e.op
+        v = 0
+        if op == "add":
+            v = a + b
+        elif op == "sub":
+            v = a - b
+        elif op == "mul":
+            v = a * b
+        else:
+            if b == 0 or (ty.signed and a == ty.min and b == -1):
+                return VEnum(opt, T.NONE_VARIANT, None)
+            if op == "div":
+                v = trunc_div(a, b)
+            else:
+                v = trunc_rem(a, b)
+        if not ty.contains(v):
+            return VEnum(opt, T.NONE_VARIANT, None)
+        return VEnum(opt, T.SOME_VARIANT, v)
+
+    def ev_int_op(self, e: hir.HIntOp) -> object:
+        vals: list[int] = []
+        for a in e.args:
+            v = self.eval(a)
+            if self.flow != FLOW_NONE:
+                return VOID
+            assert isinstance(v, int)
+            vals.append(v)
+        ty = e.ty
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
+        assert isinstance(ty, T.IntType)
+        if e.op == "shl_wrapping" or e.op == "shr_wrapping":
+            amount = vals[1] & (ty.bits - 1)
+            if e.op == "shl_wrapping":
+                return wrap_int(vals[0] << amount, ty)
+            return vals[0] >> amount
+        return fold_int_op(e.op, vals, ty)
+
+    def ev_index_get(self, e: hir.HIndexGet) -> object:
+        b = self.eval(e.base)
+        if self.flow != FLOW_NONE:
+            return VOID
+        i = self.eval(e.index)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(i, int)
+        s = self.slice_of(b)
+        if 0 <= i < s.length:
+            return VEnum(e.ty, T.SOME_VARIANT, VRef(s.obj, s.path + (s.start + i,), False))
+        return VEnum(e.ty, T.NONE_VARIANT, None)
+
+    def ev_slice_get(self, e: hir.HSliceGet) -> object:
+        b = self.eval(e.base)
+        if self.flow != FLOW_NONE:
+            return VOID
+        lo = self.eval(e.lo)
+        if self.flow != FLOW_NONE:
+            return VOID
+        hi = self.eval(e.hi)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(lo, int) and isinstance(hi, int)
+        s = self.slice_of(b)
+        if 0 <= lo <= hi <= s.length:
+            return VEnum(e.ty, T.SOME_VARIANT, VSlice(s.obj, s.path, s.start + lo, hi - lo))
+        return VEnum(e.ty, T.NONE_VARIANT, None)
+
+    # -- blocks and control flow ----------------------------------------------
+
+    def ev_block(self, e: hir.HBlock) -> object:
+        return self.block_value(e, True)
+
+    def block_value(self, e: hir.HBlock, kill: bool) -> object:
+        """The value of a block: its statements, its tail, then its pending
+        defers; ``kill``: its objects die at its end (not for the outermost
+        block of a top-level evaluation, whose locals the result may refer
+        to until it is frozen, decisions D-140)."""
+        frame = self.frame
+        base_o = len(frame.objects)
+        base_d = len(frame.defers)
+        v: object = VOID
+        for st in e.stmts:
+            self.exec_stmt(st)
+            if self.flow != FLOW_NONE:
+                break
+        if self.flow == FLOW_NONE and e.tail is not None:
+            v = self.eval(e.tail)
+        if len(frame.defers) > base_d:
+            self.run_defers(frame, base_d)
+        if kill and len(frame.objects) > base_o:
+            self.kill_objects(frame.objects, base_o)
+        return v
+
+    def run_defers(self, frame: Frame, base: int) -> None:
+        """Run the pending ``defer`` bodies above ``base``, innermost first
+        (spec 4.6): also when a ``break`` / ``continue`` / ``return`` leaves
+        the block, whose flow they keep; not after a failure."""
+        while len(frame.defers) > base:
+            body = frame.defers.pop()
+            if self.flow == FLOW_ABORT:
+                continue
+            saved_flow = self.flow
+            saved_target = self.flow_target
+            saved_value = self.flow_value
+            self.flow = FLOW_NONE
+            self.ev_block(body)
+            if self.flow != FLOW_ABORT:
+                self.flow = saved_flow
+                self.flow_target = saved_target
+                self.flow_value = saved_value
+
+    def leave(self, base_o: int, base_d: int) -> None:
+        """End a scope that is not a block (a `match` arm, a loop iteration)."""
+        frame = self.frame
+        if len(frame.defers) > base_d:
+            self.run_defers(frame, base_d)
+        if len(frame.objects) > base_o:
+            self.kill_objects(frame.objects, base_o)
+
+    def exec_stmt(self, st: hir.HStmt) -> None:
+        if isinstance(st, hir.HAssign):
+            self.exec_assign(st)
+            return
+        if isinstance(st, hir.HLet):
+            v = self.eval(st.init)
+            if self.flow != FLOW_NONE:
+                return
+            pat = st.pattern
+            if isinstance(pat, hir.HPatBind):
+                self.bind(pat.local, v, pat.span)
+                return
+            self.bind_value(pat, v, st.span)
+            return
+        if isinstance(st, hir.HExprStmt):
+            self.eval(st.expr)
+            return
+        if isinstance(st, hir.HDefer):
+            self.frame.defers.append(st.body)
+            return
+        self.fail("C008", "this statement cannot be evaluated at compile time", st.span, "not evaluable")
+
+    def exec_assign(self, st: hir.HAssign) -> None:
+        val = st.value
+        place = st.place
+        if st.compound and isinstance(val, hir.HBinary):
+            # `place op= v`: `v` first, then the read and the write (D-050).
+            b = self.eval(val.rhs)
+            if self.flow != FLOW_NONE:
+                return
+            if isinstance(place, hir.HLocalRef):
+                obj = self.frame.locals.get(place.local)
+                if obj is not None:
+                    r = self.binop(val, val.op, obj.value, b)
+                    if self.flow == FLOW_NONE:
+                        obj.value = r
+                    return
+            loc = self.place(place)
+            if loc is None:
+                return
+            a = self.read(loc[0], loc[1], place.span)
+            if self.flow != FLOW_NONE:
+                return
+            r = self.binop(val, val.op, a, b)
+            if self.flow != FLOW_NONE:
+                return
+            self.write(loc[0], loc[1], r, st.span)
+            return
+        v = self.eval(val)
+        if self.flow != FLOW_NONE:
+            return
+        if isinstance(place, hir.HLocalRef):
+            obj = self.frame.locals.get(place.local)
+            if obj is not None:
+                obj.value = v
+                return
+        loc = self.place(place)
+        if loc is None:
+            return
+        self.write(loc[0], loc[1], v, st.span)
+
+    def bind_value(self, pat: hir.HPattern, v: object, span: Span | None) -> None:
+        """An irrefutable ``let`` pattern over the value ``v``."""
+        if isinstance(pat, hir.HPatBind):
+            self.bind(pat.local, v, pat.span)
+            return
+        if isinstance(pat, hir.HPatWild):
+            return
+        if isinstance(pat, hir.HPatTuple) or isinstance(pat, hir.HPatStruct):
+            subs: list[hir.HPattern] = []
+            if isinstance(pat, hir.HPatTuple):
+                subs = pat.elems
+            else:
+                subs = pat.fields
+            assert isinstance(v, VAgg)
+            i = 0
+            while i < len(subs):
+                self.bind_value(subs[i], v.elems[i], span)
+                if self.flow != FLOW_NONE:
+                    return
+                i += 1
+            return
+        obj = self.new_object(pat.ty, v, "a temporary", span)
+        if obj is None:
+            return
+        binds: list = []
+        if not self.match_pat(pat, obj, (), "value", binds):
+            if self.flow == FLOW_NONE:
+                self.fail("C008", "this pattern does not match at compile time", pat.span, "no match")
+            return
+        self.bind_all(binds, span)
+
+    def bind_all(self, binds: list, span: Span | None) -> None:
+        for local, val in binds:
+            if not self.bind(local, val, span):
+                return
+
+    def match_pat(self, pat: hir.HPattern, obj: MemObject, path: tuple, mode: str, binds: list) -> bool:
+        """Test ``pat`` against the place ``path`` in ``obj``, collecting the
+        bindings (by value: copies; ``mode`` "ref" / "mut": references)."""
+        if isinstance(pat, hir.HPatWild):
+            return True
+        if isinstance(pat, hir.HPatBind):
+            if mode == "value":
+                v = self.read(obj, path, pat.span)
+                if self.flow != FLOW_NONE:
+                    return False
+                binds.append((pat.local, v))
+            else:
+                binds.append((pat.local, VRef(obj, path, mode == "mut")))
+            return True
+        if isinstance(pat, hir.HPatLit):
+            v = self.peek(obj, path, pat.span)
+            if self.flow != FLOW_NONE:
+                return False
+            if isinstance(v, bool):
+                return (1 if v else 0) == pat.value
+            return v == pat.value
+        if isinstance(pat, hir.HPatVariant):
+            v = self.peek(obj, path, pat.span)
+            if self.flow != FLOW_NONE:
+                return False
+            k = 0
+            sub_path = path + (PAYLOAD,)
+            if isinstance(v, VPtr):
+                k = T.SOME_VARIANT
+                if v.obj is None:
+                    k = T.NONE_VARIANT
+                sub_path = path
+            else:
+                assert isinstance(v, VEnum)
+                k = v.variant
+            if k != pat.variant:
+                return False
+            if pat.sub is None:
+                return True
+            return self.match_pat(pat.sub, obj, sub_path, mode, binds)
+        if isinstance(pat, hir.HPatTuple) or isinstance(pat, hir.HPatStruct):
+            subs: list[hir.HPattern] = []
+            if isinstance(pat, hir.HPatTuple):
+                subs = pat.elems
+            else:
+                subs = pat.fields
+            i = 0
+            while i < len(subs):
+                if not self.match_pat(subs[i], obj, path + (i,), mode, binds):
+                    return False
+                i += 1
+            return True
+        self.fail("C008", "this pattern cannot be evaluated at compile time", pat.span, "not evaluable")
+        return False
+
+    def ev_match(self, e: hir.HMatch) -> object:
+        frame = self.frame
+        base_o = len(frame.objects)
+        base_d = len(frame.defers)
+        loc: tuple | None = None
+        if e.ref_mode == "" and not hir.is_place(e.scrutinee):
+            v = self.eval(e.scrutinee)
+            if self.flow != FLOW_NONE:
+                return VOID
+            obj = self.new_object(e.scrutinee.ty, v, "a temporary", e.span)
+            if obj is None:
+                return VOID
+            loc = (obj, ())
+        else:
+            loc = self.place(e.scrutinee)
+            if loc is None:
+                return VOID
+        mode = "value"
+        if e.ref_mode == "ref":
+            mode = "ref"
+        elif e.ref_mode == "mut":
+            mode = "mut"
+        for arm in e.arms:
+            for pat in arm.pats:
+                binds: list = []
+                if self.match_pat(pat, loc[0], loc[1], mode, binds):
+                    self.bind_all(binds, arm.span)
+                    v2: object = VOID
+                    if self.flow == FLOW_NONE:
+                        v2 = self.eval(arm.body)
+                    self.leave(base_o, base_d)
+                    return v2
+                if self.flow != FLOW_NONE:
+                    return VOID
+        return self.fail("C008", "no `match` arm matches at compile time", e.match_span, "no arm matches")
+
+    def ev_if(self, e: hir.HIf) -> object:
+        c = self.eval(e.cond)
+        if self.flow != FLOW_NONE:
+            return VOID
+        if c:
+            return self.ev_block(e.then)
+        if e.else_ is None:
+            return VOID
+        return self.eval(e.else_)
+
+    def loop_flow(self, e: hir.HExpr) -> int:
+        """After a loop body: 0 go on, 1 leave the loop (``break``), 2
+        propagate (another loop's jump, ``return``, a failure)."""
+        if self.flow == FLOW_NONE:
+            return 0
+        if self.flow == FLOW_CONTINUE and self.flow_target is e:
+            self.flow = FLOW_NONE
+            return 0
+        if self.flow == FLOW_BREAK and self.flow_target is e:
+            self.flow = FLOW_NONE
+            return 1
+        return 2
+
+    def ev_loop(self, e: hir.HLoop) -> object:
+        body = e.body
+        while True:
+            self.ev_block(body)
+            if self.flow != FLOW_NONE:
+                k = self.loop_flow(e)
+                if k == 1:
+                    v = self.flow_value
+                    self.flow_value = VOID
+                    return v
+                if k == 2:
+                    return VOID
+            self.branches += 1
+            if self.branches > self.quota and not self.tick(e.kw_span):
+                return VOID
+
+    def ev_while(self, e: hir.HWhile) -> object:
+        cond = e.cond
+        body = e.body
+        while True:
+            c = self.eval(cond)
+            if self.flow != FLOW_NONE:
+                return VOID
+            if not c:
+                return VOID
+            self.ev_block(body)
+            if self.flow != FLOW_NONE:
+                k = self.loop_flow(e)
+                if k == 1:
+                    self.flow_value = VOID
+                    return VOID
+                if k == 2:
+                    return VOID
+            self.branches += 1
+            if self.branches > self.quota and not self.tick(e.kw_span):
+                return VOID
+
+    def ev_for(self, e: hir.HFor) -> object:
+        frame = self.frame
+        base_o = len(frame.objects)
+        base_d = len(frame.defers)
+        if e.kind == "range":
+            assert e.lo is not None and e.hi is not None
+            lo = self.eval(e.lo)
+            if self.flow != FLOW_NONE:
+                return VOID
+            hi = self.eval(e.hi)
+            if self.flow != FLOW_NONE:
+                return VOID
+            assert isinstance(lo, int) and isinstance(hi, int)
+            i = lo
+            while i < hi:
+                self.bind_value(e.pattern, i, e.kw_span)
+                if self.flow == FLOW_NONE:
+                    self.ev_block(e.body)
+                self.leave(base_o, base_d)
+                if self.flow != FLOW_NONE:
+                    k = self.loop_flow(e)
+                    if k == 1:
+                        break
+                    if k == 2:
+                        return VOID
+                i += 1
+                if not self.tick(e.kw_span):
+                    return VOID
+            self.flow_value = VOID
+            return VOID
+        assert e.iterable is not None
+        it = self.eval(e.iterable)
+        if self.flow != FLOW_NONE:
+            return VOID
+        holder: MemObject | None = None
+        sl: VSlice | None = None
+        n = 0
+        if e.kind == "array":
+            assert isinstance(it, VAgg)
+            holder = self.new_object(e.iterable.ty, it, "the iterated array", e.kw_span)
+            if holder is None:
+                return VOID
+            n = len(it.elems)
+        else:
+            sl = self.slice_of(it)
+            n = sl.length
+        base_o = len(frame.objects)
+        mode = e.mode
+        k = 0
+        while k < n:
+            if e.index_pat is not None:
+                self.bind_value(e.index_pat, k, e.kw_span)
+            if self.flow == FLOW_NONE:
+                if holder is not None:
+                    self.bind_value(e.pattern, self.read(holder, (k,), e.kw_span), e.kw_span)
+                else:
+                    assert sl is not None
+                    if self.check_alive(sl.obj, e.kw_span):
+                        binds: list = []
+                        if self.match_pat(e.pattern, sl.obj, sl.path + (sl.start + k,), mode, binds):
+                            self.bind_all(binds, e.kw_span)
+            if self.flow == FLOW_NONE:
+                self.ev_block(e.body)
+            self.leave(base_o, base_d)
+            if self.flow != FLOW_NONE:
+                r = self.loop_flow(e)
+                if r == 1:
+                    break
+                if r == 2:
+                    if holder is not None:
+                        self.kill_objects(frame.objects, base_o - 1)
+                    return VOID
+            k += 1
+            if not self.tick(e.kw_span):
+                return VOID
+        if holder is not None:
+            self.kill_objects(frame.objects, base_o - 1)
+        self.flow_value = VOID
+        return VOID
+
+    def ev_break(self, e: hir.HBreak) -> object:
+        v: object = VOID
+        if e.value is not None:
+            v = self.eval(e.value)
+            if self.flow != FLOW_NONE:
+                return VOID
+        self.flow = FLOW_BREAK
+        self.flow_target = e.target
+        self.flow_value = v
+        return VOID
+
+    def ev_continue(self, e: hir.HContinue) -> object:
+        self.flow = FLOW_CONTINUE
+        self.flow_target = e.target
+        return VOID
+
+    def ev_return(self, e: hir.HReturn) -> object:
+        v: object = VOID
+        if e.value is not None:
+            v = self.eval(e.value)
+            if self.flow != FLOW_NONE:
+                return VOID
+        self.flow = FLOW_RETURN
+        self.flow_value = v
+        return VOID
+
+    # -- the comptime allocator and @set_eval_quota (decisions D-138, D-141) ---
+
+    def ev_builtin(self, e: hir.HComptimeBuiltin) -> object:
+        args: list = []
+        for a in e.args:
+            v = self.eval(a)
+            if self.flow != FLOW_NONE:
+                return VOID
+            args.append(v)
+        name = e.name
+        if name == "set_eval_quota":
+            n = args[0]
+            assert isinstance(n, int)
+            if n < 0 or n > T.U64.max:
+                return self.fail("T004", f"the eval quota {n} is outside [0, {T.U64.max}]", e.args[0].span,
+                                 "out of range")
+            if n > self.quota:
+                self.quota = n
+            return VOID
+        if name == "comptime_alloc":
+            assert e.type_arg is not None
+            n = args[0]
+            assert isinstance(n, int)
+            return self.alloc(e.type_arg, n, e.span)
+        if name == "comptime_free":
+            p = args[0]
+            assert isinstance(p, VPtr)
+            self.free(p, e.span)
+            return VOID
+        if name == "comptime_slice":
+            p = args[0]
+            n = args[1]
+            assert isinstance(p, VPtr) and isinstance(n, int)
+            return self.heap_slice(p, n, e.span)
+        return self.fail("C008", f"`@{name}` cannot be evaluated at compile time", e.span, "not evaluable")
+
+    def alloc(self, elem: T.Type, n: int, span: Span | None) -> object:
+        """``@comptime_alloc(T, n)``: a heap object of ``n`` uninitialized
+        cells (each counts at least one toward the bound, also of a
+        zero-sized ``T``)."""
+        elem_cells = max(1, self.cells_of(elem))
+        cells = n * elem_cells
+        if not self.reserve(cells, span):
+            return VOID
+        obj = self.memory.alloc(elem, n, elem_cells)
+        if obj is None:
+            return self.safety(f"`@comptime_alloc` of {n} cells", span, "invalid size")
+        return VPtr(obj, (), 0, False)
+
+    def free(self, p: VPtr, span: Span | None) -> None:
+        obj = p.obj
+        if obj is None or obj.kind != "heap" or len(p.path) != 0 or p.index != 0:
+            self.safety("`@comptime_free` needs a pointer returned by `@comptime_alloc`", span, "not an allocation")
+            return
+        if self.memory.free(obj) != "":
+            self.safety(self.dead_message(obj), span, "freed twice")
+
+    def heap_slice(self, p: VPtr, n: int, span: Span | None) -> object:
+        """``@comptime_slice(p, n)``: a ``[]T`` over ``n`` written cells."""
+        obj = p.obj
+        if obj is None:
+            return self.safety("`@comptime_slice` of a null pointer", span, "null pointer")
+        if not obj.alive:
+            return self.safety(self.dead_message(obj), span, "dangling pointer")
+        if obj.kind != "heap":
+            return self.safety(f"`@comptime_slice` needs a pointer into a `@comptime_alloc` block, not into "
+                               f"{obj.name}", span, "not a comptime allocation",
+                               help="a slice of a local or of static data is `xs[a..b]` or `&xs`; "
+                                    "`@comptime_slice` only reaches the cells of a `@comptime_alloc` block "
+                                    "(decisions D-138)")
+        target = self.peek(obj, p.path, span)
+        if self.flow != FLOW_NONE:
+            return VOID
+        size = 1
+        if not p.single:
+            size = 0
+            if isinstance(target, VAgg):
+                size = len(target.elems)
+        if n < 0 or p.index < 0 or p.index + n > size:
+            return self.safety(f"`@comptime_slice` of {n} element{'' if n == 1 else 's'} from element {p.index} "
+                               f"leaves {obj.name}, which has {size}", span, "out of its object")
+        if p.single:
+            return VSlice(obj, p.path, 0, n)
+        assert isinstance(target, VAgg)
+        k = p.index
+        while k < p.index + n:
+            if target.elems[k] is None:
+                return self.safety(f"`@comptime_slice` covers the uninitialized element {k} of {obj.name}", span,
+                                   "uninitialized", help="write every cell before making a slice of it "
+                                                         "(decisions D-138)")
+            k += 1
+        return VSlice(obj, p.path, p.index, n)
+
+
+# ---------------------------------------------------------------------------
+# Bytes of plain data (`@bit_cast`, static data)
+
+
+def contains_ptr(ty: T.Type) -> bool:
+    if isinstance(ty, (T.RawPtrType, T.RefType, T.SliceType, T.FnType)):
+        return True
+    if isinstance(ty, T.ArrayType):
+        return contains_ptr(ty.elem)
+    return False
+
+
+def value_bytes(v: object, ty: T.Type) -> bytes:
+    """The little-endian bytes of a plain-data value (integers, floats,
+    arrays of them; decisions D-061)."""
+    if isinstance(ty, T.RangeType):
+        ty = ty.base
+    if isinstance(ty, T.IntType):
+        size = T.size_of(ty)
+        assert isinstance(v, int)
+        return (v & ((1 << (size * 8)) - 1)).to_bytes(size, "little")
+    if isinstance(ty, T.FloatType):
+        assert isinstance(v, float)
+        if ty.bits == 32:
+            return f32_bits(v).to_bytes(4, "little")
+        return struct.pack("<d", v)
+    if isinstance(ty, T.BoolType):
+        return bytes([1 if v else 0])
+    if isinstance(ty, T.ArrayType):
+        assert isinstance(v, VAgg)
+        out = bytearray()
+        for x in v.elems:
+            out.extend(value_bytes(x, ty.elem))
+        return bytes(out)
+    return b""
+
+
+def bytes_value(data: bytes, offset: int, ty: T.Type) -> object:
+    """The plain-data value of ``ty`` stored at ``offset`` in ``data``."""
+    if isinstance(ty, T.RangeType):
+        ty = ty.base
+    if isinstance(ty, T.IntType):
+        size = T.size_of(ty)
+        raw = int.from_bytes(data[offset:offset + size], "little")
+        return wrap_int(raw, ty)
+    if isinstance(ty, T.FloatType):
+        if ty.bits == 32:
+            return f32_from_bits(int.from_bytes(data[offset:offset + 4], "little"))
+        return struct.unpack("<d", data[offset:offset + 8])[0]
+    if isinstance(ty, T.BoolType):
+        return data[offset] != 0
+    if isinstance(ty, T.ArrayType):
+        size = T.size_of(ty.elem)
+        elems: list = []
+        k = 0
+        while k < ty.length:
+            elems.append(bytes_value(data, offset + k * size, ty.elem))
+            k += 1
+        return VAgg(ty, elems)
+    return VOID
+
+
+# ---------------------------------------------------------------------------
+# Freezing: values that leave a top-level evaluation (decisions D-140)
+
+
+class Freezer:
+    """Makes a value independent of the evaluation that computed it: every
+    shared reference or slice into comptime memory that is still alive (the
+    evaluation's top-level frame, the heap, a string literal's bytes)
+    becomes a read-only ``static`` object (string literals stay
+    themselves), sharing what was shared; a ``&mut``, a non-null raw
+    pointer or a reference to a dead frame object is C009 (it cannot be
+    used at run time, and a constant is immutable; decisions D-140,
+    D-144).  ``site`` / ``label``: the
+    evaluation site, labelled in every error."""
+
+    def __init__(self, diags: Diagnostics, site: Span, site_label: str):
+        self.diags = diags
+        self.site = site
+        self.site_label = site_label
+        self.failed = False
+        # (id(object), path, start, length) -> its static copy: lookups only.
+        self.memo: dict[tuple, MemObject] = {}
+
+    def error(self, message: str, label: str, help: str) -> None:
+        if self.failed:
+            return
+        self.failed = True
+        self.diags.error("C009", message, self.site, label=label, help=help)
+
+    def run(self, v: object, ty: T.Type) -> object:
+        """``freeze(v, ty)`` with the interpreter's recursion budget (a
+        frozen value is as deep as the data the evaluation built)."""
+        old_limit = sys.getrecursionlimit()
+        if old_limit < PYTHON_RECURSION:
+            sys.setrecursionlimit(PYTHON_RECURSION)
+        try:
+            return self.freeze(v, ty)
+        finally:
+            if old_limit < PYTHON_RECURSION:
+                sys.setrecursionlimit(old_limit)
+
+    def freeze(self, v: object, ty: T.Type) -> object:
+        if self.failed:
+            return VOID
+        if isinstance(v, VAgg):
+            out: list = []
+            i = 0
+            while i < len(v.elems):
+                out.append(self.freeze(v.elems[i], elem_type(ty, i)))
+                i += 1
+            return VAgg(v.ty, out)
+        if isinstance(v, VEnum):
+            payload: object = None
+            if v.payload is not None:
+                pt = T.variant_payload(v.ty, v.variant)
+                if pt is None:
+                    pt = T.VOID
+                payload = self.freeze(v.payload, pt)
+            return VEnum(v.ty, v.variant, payload)
+        if isinstance(v, VRef):
+            if v.mut:
+                self.error("a `&mut` reference into compile-time memory cannot be used at run time", self.site_label,
+                           "comptime memory is gone at run time; only shared references and slices become read-only "
+                           "static data (decisions D-140)")
+                return VOID
+            pointee = T.VOID
+            if isinstance(ty, T.RefType):
+                pointee = ty.pointee
+            return self.freeze_ref(v, pointee)
+        if isinstance(v, VSlice):
+            et = T.U8
+            if isinstance(ty, T.SliceType):
+                et = ty.elem
+            return self.freeze_slice(v, et)
+        if isinstance(v, VPtr):
+            if v.obj is None:
+                return v
+            if v.obj.data is not None:
+                self.error("a raw pointer computed at compile time cannot be used at run time, even one into a "
+                           "string literal", self.site_label,
+                           "only `null` raw pointers leave a compile-time evaluation; keep the string itself "
+                           "(`const S: []u8 = \"...\"`) and take `S.ptr` at run time (decisions D-140)")
+                return VOID
+            self.error("a raw pointer into compile-time memory cannot be used at run time", self.site_label,
+                       "comptime memory is gone at run time; a raw pointer cannot point into it "
+                       "(decisions D-140)")
+            return VOID
+        return v
+
+    def check_obj(self, obj: MemObject) -> bool:
+        if obj.freed:
+            self.error(f"the value refers to {obj.name} after `@comptime_free`", self.site_label,
+                       "keep the block allocated while the value refers to it (decisions D-138)")
+            return False
+        if not obj.alive:
+            # Only the evaluation's own temporaries outlive it (until it is
+            # frozen); a block's or a returned call's objects are gone.
+            self.error(f"the value refers to {obj.name}, which no longer exists (its block or call ended)",
+                       self.site_label, "a reference that leaves a compile-time evaluation must point to data "
+                                        "that is still alive when it ends: a constant, a string literal, a "
+                                        "`@comptime_alloc` block or the evaluation's own temporaries "
+                                        "(decisions D-140)")
+            return False
+        return True
+
+    def freeze_ref(self, r: VRef, pointee: T.Type) -> object:
+        obj = r.obj
+        if obj.kind == "static" and len(r.path) == 0:
+            return VRef(obj, (), False)
+        if not self.check_obj(obj):
+            return VOID
+        key = (id(obj), r.path, -1, -1)
+        found = self.memo.get(key)
+        if found is not None:
+            return VRef(found, (), False)
+        target = peek_quiet(obj, r.path)
+        if target is None:
+            self.error(f"the value refers to an uninitialized cell of {obj.name}", self.site_label,
+                       "write every cell before the value refers to it (decisions D-138)")
+            return VOID
+        st = static_object(pointee, None)
+        self.memo[key] = st
+        st.value = self.freeze(copy_value(target), pointee)
+        return VRef(st, (), False)
+
+    def freeze_slice(self, s: VSlice, elem: T.Type) -> object:
+        obj = s.obj
+        if obj.data is not None:
+            if s.start == 0 and s.length == len(obj.data):
+                return VSlice(obj, (), 0, s.length)
+            return VSlice(string_object(obj.data[s.start:s.start + s.length]), (), 0, s.length)
+        if obj.kind == "static" and len(s.path) == 0 and s.start == 0 and isinstance(obj.ty, T.ArrayType) \
+                and obj.ty.length == s.length:
+            return VSlice(obj, (), 0, s.length)
+        if not self.check_obj(obj):
+            return VOID
+        key = (id(obj), s.path, s.start, s.length)
+        found = self.memo.get(key)
+        if found is not None:
+            return VSlice(found, (), 0, s.length)
+        arr = peek_quiet(obj, s.path)
+        aty = T.ArrayType(elem, s.length)
+        st = static_object(aty, None)
+        self.memo[key] = st
+        elems: list = []
+        k = s.start
+        while k < s.start + s.length:
+            x: object = None
+            if isinstance(arr, VAgg) and 0 <= k < len(arr.elems):
+                x = arr.elems[k]
+            if x is None:
+                self.error(f"the value refers to an uninitialized cell of {obj.name}", self.site_label,
+                           "write every cell before the value refers to it (decisions D-138)")
+                return VOID
+            elems.append(self.freeze(copy_value(x), elem))
+            k += 1
+        st.value = VAgg(aty, elems)
+        return VSlice(st, (), 0, s.length)
+
+
+def peek_quiet(obj: MemObject, path: tuple) -> object:
+    """The stored value at ``path`` in ``obj`` (None if uninitialized)."""
+    if obj.data is not None:
+        if len(path) == 0:
+            elems: list = []
+            for b in obj.data:
+                elems.append(b)
+            return VAgg(obj.ty, elems)
+        return obj.data[path[0]]
+    v = obj.value
+    for step in path:
+        if v is None:
+            return None
+        if isinstance(v, VAgg):
+            v = v.elems[step]
+        elif isinstance(v, VEnum):
+            v = v.payload
+    return v
+
+
+def elem_type(ty: T.Type, i: int) -> T.Type:
+    """The type of field / element ``i`` of an aggregate type."""
+    if isinstance(ty, T.ArrayType):
+        return ty.elem
+    if isinstance(ty, T.TupleType):
+        return ty.elems[i]
+    if isinstance(ty, T.StructType):
+        return ty.fields[i].ty
+    return T.VOID
+
+
+def reaches_fn(v: object, only_behind_refs: bool) -> bool:
+    """A function value in ``v`` -- in its aggregates and enum payloads, or
+    in the static data its references and slices reach (``only_behind_refs``:
+    only there).  Iterative, each static object visited once (looked up by
+    ``id``, never iterated), so shared and cyclic frozen data is walked in
+    linear time (decisions D-140)."""
+    seen: dict[int, bool] = {}
+    work: list = [(v, False)]
+    while len(work) > 0:
+        item = work.pop()
+        x = item[0]
+        behind = item[1]
+        if isinstance(x, VFn):
+            if behind or not only_behind_refs:
+                return True
+        elif isinstance(x, VAgg):
+            for el in x.elems:
+                if isinstance(el, Value):
+                    work.append((el, behind))
+        elif isinstance(x, VEnum):
+            if isinstance(x.payload, Value):
+                work.append((x.payload, behind))
+        elif isinstance(x, VRef) or isinstance(x, VSlice):
+            obj = x.obj
+            if obj.kind == "static" and obj.data is None and id(obj) not in seen:
+                seen[id(obj)] = True
+                if isinstance(obj.value, Value):
+                    work.append((obj.value, True))
+    return False
+
+
+def has_fn_value(v: object) -> bool:
+    """A frozen value holding a function value, directly or in the static
+    data it refers to (static data cannot hold one yet: decisions D-140)."""
+    return reaches_fn(v, False)
+
+
+def fn_in_static(v: object) -> bool:
+    """A reference or slice in ``v`` points to static data holding a
+    function value, which static data cannot hold yet (D-140)."""
+    return reaches_fn(v, True)
+
+
+# ---------------------------------------------------------------------------
+# Run-time HIR from frozen values (decisions D-140)
+
+# Arrays longer than this become static data instead of an array literal.
+STATIC_ARRAY_MIN = 16
+
+
+def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
+    """Run-time HIR for the frozen value ``v`` of ``ty``: scalars become
+    literals, aggregates ``HStructLit`` / ``HTupleLit`` / ``HArrayLit`` /
+    ``HMakeEnum`` (an array of more than ``STATIC_ARRAY_MIN`` elements, and
+    -- ``consts_static`` -- every aggregate, read-only static data instead,
+    when it holds no function value), shared references and slices into
+    static data ``hir.HStatic``."""
+    if isinstance(ty, T.RangeType):
+        return hir.HCoerce(ty, span, hir.HIntLit(ty.base, span, v), "range")
+    if isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
+        return hir.HIntLit(ty, span, v)
+    if isinstance(ty, T.FloatType) or isinstance(ty, T.ComptimeFloatType):
+        return hir.HFloatLit(ty, span, v)
+    if isinstance(ty, T.BoolType):
+        return hir.HBoolLit(ty, span, bool(v))
+    if isinstance(ty, T.VoidType):
+        return hir.HVoidLit(ty, span)
+    if isinstance(ty, T.RawPtrType):
+        return hir.HNullLit(ty, span)
+    if isinstance(ty, T.FnType):
+        assert isinstance(v, VFn)
+        return hir.HFnRef(ty, span, v.func)
+    if isinstance(ty, T.RefType):
+        assert isinstance(v, VRef)
+        obj = v.obj
+        if obj.data is not None and isinstance(ty.pointee, T.ArrayType):
+            return hir.HStrLit(ty, span, obj.data)
+        return hir.HStatic(ty, span, obj)
+    if isinstance(ty, T.SliceType):
+        assert isinstance(v, VSlice)
+        obj = v.obj
+        if obj.data is not None:
+            lit = hir.HStrLit(T.RefType(T.ArrayType(T.U8, len(obj.data)), False), span, obj.data)
+            return hir.HMakeSlice(ty, span, lit, v.start, v.length)
+        # A slice of the static array, like a string literal's: its length
+        # is a constant the range analysis sees (`if s.len > 1 { s[1] }`,
+        # decisions D-121).
+        if isinstance(obj.ty, T.ArrayType):
+            arr = hir.HStatic(T.RefType(obj.ty, False), span, obj)
+            return hir.HMakeSlice(ty, span, arr, v.start, v.length)
+        return hir.HStatic(ty, span, obj)
+    if is_aggregate(ty) and not has_fn_value(v):
+        if consts_static or (isinstance(ty, T.ArrayType) and ty.length > STATIC_ARRAY_MIN):
+            obj = static_object(ty, v)
+            place = hir.HDeref(ty, span, hir.HStatic(T.RefType(ty, False), span, obj))
+            if consts_static:
+                return place
+            return hir.HBlock(ty, span, [], place, span, False)
+    if isinstance(ty, T.StructType):
+        assert isinstance(v, VAgg)
+        fields: list[hir.HExpr] = []
+        i = 0
+        while i < len(v.elems):
+            fields.append(to_hir(v.elems[i], ty.fields[i].ty, span, False))
+            i += 1
+        return hir.HStructLit(ty, span, ty, fields)
+    if isinstance(ty, T.TupleType):
+        assert isinstance(v, VAgg)
+        elems: list[hir.HExpr] = []
+        i = 0
+        while i < len(v.elems):
+            elems.append(to_hir(v.elems[i], ty.elems[i], span, False))
+            i += 1
+        return hir.HTupleLit(ty, span, elems)
+    if isinstance(ty, T.ArrayType):
+        assert isinstance(v, VAgg)
+        items: list[hir.HExpr] = []
+        for x in v.elems:
+            items.append(to_hir(x, ty.elem, span, False))
+        return hir.HArrayLit(ty, span, items)
+    if isinstance(ty, T.EnumType):
+        assert isinstance(v, VEnum)
+        payload: hir.HExpr | None = None
+        pt = T.variant_payload(ty, v.variant)
+        if pt is not None:
+            payload = to_hir(v.payload, pt, span, False)
+        return hir.HMakeEnum(ty, span, v.variant, payload)
+    return hir.HVoidLit(ty, span)
+
+
+def is_aggregate(ty: T.Type) -> bool:
+    return (isinstance(ty, T.ArrayType) or isinstance(ty, T.StructType) or isinstance(ty, T.TupleType)
+            or isinstance(ty, T.EnumType))
+
+
+# ---------------------------------------------------------------------------
+# Static data for codegen (decisions D-140)
+
+
+def field_offsets(ty: T.Type) -> list[int]:
+    """Byte offsets of the fields of a struct (declaration order) or the
+    elements of a tuple, as ``types.layout_of`` lays them out."""
+    parts: list[T.Type] = []
+    order: list[int] = []
+    if isinstance(ty, T.StructType):
+        for f in ty.fields:
+            parts.append(f.ty)
+        order = T.struct_field_order(ty)
+    elif isinstance(ty, T.TupleType):
+        for el in ty.elems:
+            parts.append(el)
+        i = 0
+        while i < len(parts):
+            order.append(i)
+            i += 1
+    offsets: list[int] = []
+    for _ in parts:
+        offsets.append(0)
+    off = 0
+    for i in order:
+        lay = T.layout_of(parts[i])
+        a = lay.align
+        if a > 1:
+            off = (off + a - 1) // a * a
+        offsets[i] = off
+        off += lay.size
+    return offsets
+
+
+def static_image(obj: MemObject) -> tuple[bytes, list[tuple[int, object]]]:
+    """The bytes of a static object as codegen lays out its type (little
+    endian, zero padding) and its pointer relocations: (offset, target),
+    target another static ``MemObject`` or the ``bytes`` of a string
+    literal; the pointer is to the target's first byte."""
+    size = T.size_of(obj.ty)
+    if size < 0:
+        size = 0
+    buf = bytearray(size)
+    relocs: list[tuple[int, object]] = []
+    if obj.data is not None:
+        buf[0:len(obj.data)] = obj.data
+        return (bytes(buf), relocs)
+    write_image(buf, relocs, 0, obj.value, obj.ty)
+    return (bytes(buf), relocs)
+
+
+def pointer_target(obj: MemObject) -> object:
+    if obj.data is not None:
+        return obj.data
+    return obj
+
+
+def write_image(buf: bytearray, relocs: list, off: int, v: object, ty: T.Type) -> None:
+    if isinstance(ty, T.RangeType):
+        ty = ty.base
+    if isinstance(ty, T.IntType):
+        size = T.size_of(ty)
+        assert isinstance(v, int)
+        buf[off:off + size] = (v & ((1 << (size * 8)) - 1)).to_bytes(size, "little")
+        return
+    if isinstance(ty, T.BoolType):
+        buf[off] = 1 if v else 0
+        return
+    if isinstance(ty, T.FloatType):
+        assert isinstance(v, float)
+        if ty.bits == 32:
+            buf[off:off + 4] = f32_bits(v).to_bytes(4, "little")
+        else:
+            buf[off:off + 8] = struct.pack("<d", v)
+        return
+    if isinstance(ty, T.RefType):
+        assert isinstance(v, VRef)
+        relocs.append((off, pointer_target(v.obj)))
+        return
+    if isinstance(ty, T.SliceType):
+        assert isinstance(v, VSlice)
+        if v.length > 0 or v.obj.data is not None:
+            relocs.append((off, pointer_target(v.obj)))
+        buf[off + 8:off + 16] = v.length.to_bytes(8, "little")
+        return
+    if isinstance(ty, T.RawPtrType):
+        return  # null (a frozen raw pointer is never anything else)
+    if isinstance(ty, T.ArrayType):
+        assert isinstance(v, VAgg)
+        stride = T.size_of(ty.elem)
+        k = 0
+        while k < len(v.elems):
+            write_image(buf, relocs, off + k * stride, v.elems[k], ty.elem)
+            k += 1
+        return
+    if isinstance(ty, T.StructType) or isinstance(ty, T.TupleType):
+        assert isinstance(v, VAgg)
+        offs = field_offsets(ty)
+        i = 0
+        while i < len(v.elems):
+            write_image(buf, relocs, off + offs[i], v.elems[i], elem_type(ty, i))
+            i += 1
+        return
+    if isinstance(ty, T.EnumType):
+        assert isinstance(v, VEnum)
+        if ty.niche:
+            if v.variant == T.SOME_VARIANT:
+                pt = T.variant_payload(ty, v.variant)
+                assert pt is not None
+                write_image(buf, relocs, off, v.payload, pt)
+            return
+        lay = T.enum_layout(ty)
+        assert lay is not None
+        tsize = T.size_of(lay.tag)
+        buf[off:off + tsize] = v.variant.to_bytes(tsize, "little")
+        pt = T.variant_payload(ty, v.variant)
+        if pt is not None and v.payload is not None:
+            write_image(buf, relocs, off + lay.payload_offset, v.payload, pt)
+        return
+    # void, zero-sized types: nothing
+
+
+# ---------------------------------------------------------------------------
+# Instance keys and texts (decisions D-142)
+
+
+def canonical_text(v: object, ty: T.Type) -> str:
+    """The canonical text of a frozen comptime argument: equal exactly when
+    the values are equal for instance memoization -- integers by value (the
+    parameter's type is fixed), floats by bit pattern, aggregates fieldwise,
+    references and slices by contents (a ``[]u8`` is ``b"..."`` whatever
+    holds its bytes), function values by symbol.  A referent that holds
+    references is written once: reached again (shared, or a cycle) it is
+    ``@k``, the k-th such referent in the walk, so the text stays linear in
+    the value's size (decisions D-142)."""
+    out: list[str] = []
+    seen: dict[tuple, int] = {}
+    canon_into(out, v, ty, seen)
+    return "".join(out)
+
+
+def slice_bytes(v: VSlice) -> bytes | None:
+    """The bytes a ``[]u8`` value covers (None if a cell is not a byte)."""
+    if v.obj.data is not None:
+        return v.obj.data[v.start:v.start + v.length]
+    arr = peek_quiet(v.obj, v.path)
+    out = bytearray()
+    k = v.start
+    while k < v.start + v.length:
+        x: object = None
+        if isinstance(arr, VAgg) and 0 <= k < len(arr.elems):
+            x = arr.elems[k]
+        if not isinstance(x, int) or isinstance(x, bool) or x < 0 or x > 255:
+            return None
+        out.append(x)
+        k += 1
+    return bytes(out)
+
+
+def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int]) -> None:
+    if isinstance(ty, T.RangeType) or isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
+        out.append(str(v))
+        return
+    if isinstance(ty, T.FloatType):
+        assert isinstance(v, float)
+        if ty.bits == 32:
+            out.append("f32:" + format(f32_bits(v), "08x"))
+        else:
+            out.append("f64:" + format(f64_bits(v), "016x"))
+        return
+    if isinstance(ty, T.ComptimeFloatType):
+        assert isinstance(v, float)
+        out.append("f64:" + format(f64_bits(v), "016x"))
+        return
+    if isinstance(ty, T.BoolType):
+        out.append("true" if v else "false")
+        return
+    if isinstance(ty, T.VoidType):
+        out.append("{}")
+        return
+    if isinstance(ty, T.RawPtrType):
+        out.append("null")
+        return
+    if isinstance(ty, T.FnType):
+        assert isinstance(v, VFn)
+        f = v.func
+        assert isinstance(f, hir.HFunction)
+        out.append("fn:" + f.symbol)
+        return
+    if isinstance(ty, T.RefType):
+        assert isinstance(v, VRef)
+        if T.contains_ref(ty.pointee):
+            key = (id(v.obj), v.path, -1, -1)
+            k = seen.get(key)
+            if k is not None:
+                out.append("@" + str(k))
+                return
+            seen[key] = len(seen)
+        out.append("&")
+        canon_into(out, peek_quiet(v.obj, v.path), ty.pointee, seen)
+        return
+    if isinstance(ty, T.SliceType):
+        assert isinstance(v, VSlice)
+        if ty.elem == T.U8:
+            data = slice_bytes(v)
+            if data is not None:
+                out.append("b\"" + escape_bytes(data) + "\"")
+                return
+        if T.contains_ref(ty.elem):
+            key = (id(v.obj), v.path, v.start, v.length)
+            k = seen.get(key)
+            if k is not None:
+                out.append("@" + str(k))
+                return
+            seen[key] = len(seen)
+        arr = peek_quiet(v.obj, v.path)
+        out.append("&[")
+        k2 = v.start
+        while k2 < v.start + v.length:
+            if k2 > v.start:
+                out.append(",")
+            x: object = None
+            if isinstance(arr, VAgg):
+                x = arr.elems[k2]
+            canon_into(out, x, ty.elem, seen)
+            k2 += 1
+        out.append("]")
+        return
+    if isinstance(ty, T.ArrayType) or isinstance(ty, T.TupleType) or isinstance(ty, T.StructType):
+        assert isinstance(v, VAgg)
+        if isinstance(ty, T.ArrayType):
+            out.append("[")
+        elif isinstance(ty, T.TupleType):
+            out.append("(")
+        else:
+            out.append(ty.name + "{")
+        i = 0
+        while i < len(v.elems):
+            if i > 0:
+                out.append(",")
+            canon_into(out, v.elems[i], elem_type(ty, i), seen)
+            i += 1
+        if isinstance(ty, T.ArrayType):
+            out.append("]")
+        elif isinstance(ty, T.TupleType):
+            out.append(")")
+        else:
+            out.append("}")
+        return
+    if isinstance(ty, T.EnumType):
+        assert isinstance(v, VEnum)
+        name = T.variant_name(ty, v.variant)
+        pt = T.variant_payload(ty, v.variant)
+        out.append("." + name)
+        if pt is not None:
+            out.append("(")
+            canon_into(out, v.payload, pt, seen)
+            out.append(")")
+        return
+    out.append("?")
+
+
+def escape_bytes(data: bytes) -> str:
+    out: list[str] = []
+    for b in data:
+        if 0x30 <= b <= 0x39 or 0x41 <= b <= 0x5A or 0x61 <= b <= 0x7A or b == 0x5F:
+            out.append(chr(b))
+        else:
+            out.append("\\x" + format(b, "02x"))
+    return "".join(out)
+
+
+# How many values ``display_text`` writes at most (shared and cyclic data
+# would otherwise be expanded again at every reference).
+DISPLAY_BUDGET = 200
+
+
+def display_text(v: object, ty: T.Type, limit: int = 8) -> str:
+    """A comptime value as messages and hovers show it (aggregates of more
+    than ``limit`` elements truncated: ``[0, 1996959894, ...]``; at most
+    ``DISPLAY_BUDGET`` values in all, and a referent that refers back to
+    itself shown as ``...``)."""
+    budget = [DISPLAY_BUDGET]
+    on_path: dict[tuple, bool] = {}
+    return disp(v, ty, limit, budget, on_path)
+
+
+def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tuple, bool]) -> str:
+    if budget[0] <= 0:
+        return "..."
+    budget[0] -= 1
+    if isinstance(ty, T.RangeType) or isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
+        return str(v)
+    if isinstance(ty, T.FloatType) or isinstance(ty, T.ComptimeFloatType):
+        return repr(v)
+    if isinstance(ty, T.BoolType):
+        if v:
+            return "true"
+        return "false"
+    if isinstance(ty, T.VoidType):
+        return "{}"
+    if isinstance(ty, T.RawPtrType):
+        return "null"
+    if isinstance(ty, T.FnType):
+        if isinstance(v, VFn) and isinstance(v.func, hir.HFunction):
+            return v.func.name
+        return "fn"
+    if isinstance(ty, T.RefType) and isinstance(v, VRef):
+        if v.obj.data is not None and len(v.path) == 0:
+            return "\"" + v.obj.data.decode("utf-8", errors="replace") + "\""
+        key = (id(v.obj), v.path, -1, -1)
+        if key in on_path:
+            return "&..."
+        on_path[key] = True
+        text = "&" + disp(peek_quiet(v.obj, v.path), ty.pointee, limit, budget, on_path)
+        del on_path[key]
+        return text
+    if isinstance(ty, T.SliceType) and isinstance(v, VSlice):
+        if v.obj.data is not None:
+            return "\"" + v.obj.data[v.start:v.start + v.length].decode("utf-8", errors="replace") + "\""
+        key = (id(v.obj), v.path, v.start, v.length)
+        if key in on_path:
+            return "[...]"
+        on_path[key] = True
+        arr = peek_quiet(v.obj, v.path)
+        items: list[str] = []
+        k = v.start
+        while k < v.start + v.length:
+            if len(items) == limit:
+                items.append("...")
+                break
+            x: object = None
+            if isinstance(arr, VAgg):
+                x = arr.elems[k]
+            items.append(disp(x, ty.elem, limit, budget, on_path))
+            k += 1
+        del on_path[key]
+        return "[" + ", ".join(items) + "]"
+    if isinstance(v, VAgg):
+        parts: list[str] = []
+        i = 0
+        while i < len(v.elems):
+            if len(parts) == limit:
+                parts.append("...")
+                break
+            parts.append(disp(v.elems[i], elem_type(ty, i), limit, budget, on_path))
+            i += 1
+        if isinstance(ty, T.TupleType):
+            if len(parts) == 1:
+                return "(" + parts[0] + ",)"
+            return "(" + ", ".join(parts) + ")"
+        if isinstance(ty, T.StructType):
+            names: list[str] = []
+            i = 0
+            while i < len(parts):
+                if parts[i] == "..." and i >= limit:
+                    names.append("...")
+                else:
+                    names.append(ty.fields[i].name + ": " + parts[i])
+                i += 1
+            return ty.name + " { " + ", ".join(names) + " }"
+        return "[" + ", ".join(parts) + "]"
+    if isinstance(v, VEnum) and isinstance(ty, T.EnumType):
+        name = T.variant_name(ty, v.variant)
+        pt = T.variant_payload(ty, v.variant)
+        if pt is None or v.payload is None:
+            return name
+        return name + "(" + disp(v.payload, pt, limit, budget, on_path) + ")"
+    return "?"
+
+
+def link_suffix(canon: str) -> str:
+    """The deterministic part of an instance's link name built from its
+    canonical argument text: the text itself when it is short and plain,
+    else ``#`` and 16 hex digits of its SHA-256 (decisions D-142)."""
+    plain = True
+    for ch in canon:
+        if not (ch.isalnum() or ch in "_.:,=-+&[](){}\"\\"):
+            plain = False
+            break
+    if plain and len(canon) <= MAX_LINK_ARGS and "\"" not in canon and "\\" not in canon:
+        return canon
+    return "#" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[0:16]

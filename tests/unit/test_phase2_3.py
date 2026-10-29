@@ -603,8 +603,8 @@ class ReviewTests(unittest.TestCase):
                 })
             }
             """)
-        self.assertEqual(diags.codes(), [("T015", 5), ("T035", 11)])
-        self.assertEqual(diags.items[0].message, "`_` is a runtime value here, not a compile-time constant")
+        self.assertEqual(diags.codes(), [("C008", 5), ("T035", 11)])
+        self.assertEqual(diags.items[0].message, "`_` is a run-time value here; it is not known at compile time")
 
     def test_defer_in_rhs_mentions_the_topic(self):
         self.assertEqual(codes(TICKET + """

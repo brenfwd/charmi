@@ -207,6 +207,10 @@ class HProgram:
     # trace in the HIR (its ``_``s are copies of the literal, often folded
     # away), so the language server's hover learns the topic here.
     literal_topics: list[tuple[Span, HExpr]] = field(default_factory=list)
+    # The calls of functions with comptime parameters (phase 4a, decisions
+    # D-142), for tools: (the callee's name, the signature of the instance
+    # it calls, e.g. ``fn zeros(comptime n: usize = 4) [4]u8``).
+    instance_calls: list[tuple[Span, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +389,41 @@ class HBitCast(HExpr):
     ``ty``.  Both types are plain data of equal size (decisions D-061)."""
 
     expr: HExpr
+
+
+@dataclass(eq=False)
+class HStatic(HExpr):
+    """Read-only static data computed at compile time (phase 4a, decisions
+    D-140): ``ty`` is ``&T`` (a pointer to the data, a value of type
+    ``T``) or ``[]T`` (the data is a ``[N]T`` array); ``obj`` is the
+    frozen ``comptime.MemObject`` (kind "static") holding it.  Made by
+    ``comptime.to_hir`` for a shared reference or slice into comptime
+    memory, and -- as ``HDeref(HStatic(&T))``, a place one cannot assign or
+    move out of -- for an aggregate constant used at run time (one global
+    per constant).  Lowering makes it a ``cir.Const`` whose value is
+    ``obj``; codegen emits it like a string literal (``static_global``:
+    private, ``unnamed_addr``, constant)."""
+
+    obj: object
+
+
+@dataclass(eq=False)
+class HComptimeBuiltin(HExpr):
+    """A comptime-only builtin (phase 4a, decisions D-138, D-141): ``name``
+    in ``comptime.COMPTIME_BUILTINS`` -- ``@comptime_alloc(T, n)``
+    (``type_arg`` is ``T``; ``ty`` ``*mut T``), ``@comptime_free(p)``,
+    ``@comptime_slice(p, n)`` (``ty`` ``[]T``), ``@set_eval_quota(n)``
+    (``void``).  Only comptime code contains the allocator builtins (sema
+    reports C008 elsewhere); a ``@set_eval_quota`` in run-time code stays,
+    with its argument as an ``HIntLit``, so it raises the quota when comptime
+    code calls that function, and lowering drops it (decisions D-144).
+    Comptime code is lowered only for the linearity and borrow checkers
+    (``lower.lower_for_checks``), which see the allocator builtins as uses of
+    their arguments."""
+
+    name: str
+    args: list[HExpr]
+    type_arg: "Type | None" = None
 
 
 @dataclass(eq=False)
@@ -927,6 +966,8 @@ def expr_children(e: HExpr) -> list[HExpr]:
     if isinstance(e, HCheckedArith):
         return [e.lhs, e.rhs]
     if isinstance(e, HIntOp):
+        return list(e.args)
+    if isinstance(e, HComptimeBuiltin):
         return list(e.args)
     if isinstance(e, HBlock):
         out: list[HExpr] = []

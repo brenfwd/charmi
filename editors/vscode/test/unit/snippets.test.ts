@@ -59,6 +59,7 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   Loop: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: true },
   Match: { wrap: (s) => `fn f(value: i32, expr: i32) i32 {\n${s}\n}\n${MAIN}`, full: false },
   "Unsafe block": { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: true },
+  "Comptime block": { wrap: (s) => `fn f() i32 {\n${s}\n}\n${MAIN}`, full: true },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
   Test: { wrap: (s) => s + MAIN, full: false },
 };

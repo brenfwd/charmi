@@ -245,7 +245,9 @@ class Const:
     already rounded), bytes (string literal of type ``&[N]u8``: a pointer to
     static NUL-terminated bytes), None (void, never, ``null`` of a ``?*T``),
     a ``Function`` (``ty`` a ``FnType``: the function's address, phase 2e,
-    decisions D-090).  ``span``: for a function's address, where it is
+    decisions D-090), a frozen ``comptime.MemObject`` (``ty`` ``&T`` or
+    ``[]T``: read-only static data computed at compile time, from
+    ``hir.HStatic``; phase 4a, decisions D-140).  ``span``: for a function's address, where it is
     taken (the function's name or the closure literal; phase 3d, P006's
     notes); it takes no part in equality."""
 
@@ -691,6 +693,14 @@ class Function:
     max_depth: int = 0
     recursive_span: Span | None = None
     name_span: Span | None = None  # the declared name (P007 at an entry point)
+    # Comptime code lowered for the linearity and borrow checkers only
+    # (phase 4a, decisions D-144; never codegen'd): a top-level evaluation
+    # has ``frozen_result`` -- its result is frozen into static data, so it
+    # may hold borrows of this frame (no B004), and the locals of its
+    # outermost block (``frozen_locals``) stay alive until then (no B003 at
+    # their ``StorageDead``).
+    frozen_result: bool = False
+    frozen_locals: set[int] = field(default_factory=set)
 
     @property
     def entry(self) -> BasicBlock:
@@ -876,7 +886,9 @@ def fmt_operand(fn: Function, op: Operand) -> str:
         if isinstance(op.ty, T.RawPtrType):
             return f"const null: {op.ty}"
         return "const {}"
-    return f"const {v}: {op.ty}"
+    if isinstance(v, (bool, int, float)):
+        return f"const {v}: {op.ty}"
+    return f"const static: {op.ty}"  # a `comptime.MemObject` (phase 4a, D-140)
 
 
 def fmt_rvalue(fn: Function, rv: Rvalue) -> str:

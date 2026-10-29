@@ -99,10 +99,18 @@ class Symbol:
             self.pub_package = decl.pub_package
 
 
-# FnSymbol body-check states (phase 3c, decisions D-124).
+# FnSymbol body-check states (phase 3c, decisions D-124; also comptime
+# calls, phase 4a, D-143).
 BODY_UNCHECKED = 0
 BODY_CHECKING = 1
 BODY_CHECKED = 2
+
+# FnSymbol signature states (phase 4a, decisions D-143): a constant may
+# call a function before step 3 declares every signature, so signatures
+# are declared on demand; one that needs itself is T018.
+SIG_UNDECLARED = 0
+SIG_DECLARING = 1
+SIG_DECLARED = 2
 
 
 class FnSymbol(Symbol):
@@ -125,6 +133,27 @@ class FnSymbol(Symbol):
         self.error_set = None
         self.body_state = BODY_UNCHECKED
         self.sets_ready = False
+        # Phase 4a (comptime, decisions D-137, D-142, D-143): the signature
+        # state; ``body_errors``: checking the body reported errors (a
+        # comptime call of it stops silently); ``comptime_only``: the result
+        # type is comptime-only (``comptime_int`` / ``comptime_float``), so
+        # every call is evaluated at compile time and the function is never
+        # lowered; ``is_template``: it has ``comptime`` parameters -- only
+        # its instances (one per distinct tuple of comptime arguments) are
+        # checked and lowered.  For an instance: ``template`` is the
+        # function it instantiates, ``comptime_binds`` its comptime
+        # parameters as (name, ConstValue) in order, ``first_call`` the call
+        # that made it, ``instance_text`` its display name (``zeros(n = 4)``)
+        # and ``link_suffix`` the deterministic part of its link name.
+        self.sig_state = SIG_UNDECLARED
+        self.body_errors = False
+        self.comptime_only = False
+        self.is_template = False
+        self.template: "FnSymbol | None" = None
+        self.comptime_binds: list[tuple[str, ConstValue]] = []
+        self.first_call: Span | None = None
+        self.instance_text = ""
+        self.link_suffix = ""
 
 
 class ExternFnSymbol(Symbol):
@@ -143,22 +172,34 @@ CONST_DONE = 2
 
 
 class ConstValue:
-    """The value of a ``const`` item: an integer, a float, a bool, or a type.
+    """The value of a ``const`` item (or of a comptime parameter bound in a
+    function instance): an integer, a float, a bool, a type, or any other
+    comptime value.
 
-    kind in {"int", "float", "bool", "type", "error"}.  For "int" and
-    "float", ``ty`` is the constant's type (``comptime_int`` /
-    ``comptime_float`` if unannotated, decisions D-003, D-056).
+    kind in {"int", "float", "bool", "type", "value", "error"}.  For "int"
+    and "float", ``ty`` is the constant's type (``comptime_int`` /
+    ``comptime_float`` if unannotated, decisions D-003, D-056).  Phase 4a
+    (decisions D-140, D-143): "value" holds a frozen ``comptime`` value of
+    type ``ty`` in ``value`` (a struct, tuple, array, enum, reference,
+    slice, function value, ``void``); ``static_obj`` is the read-only static
+    object an aggregate constant is emitted as (made once, so a constant
+    used in several functions is one global).  ``is_param``: the value of a
+    comptime parameter in an instance -- a name in a pattern shadows it
+    like any parameter instead of matching it (decisions D-144).
     """
 
     def __init__(self, kind: str, ty: T.Type | None, int_value: int = 0,
                  bool_value: bool = False, type_value: T.Type | None = None,
-                 float_value: float = 0.0):
+                 float_value: float = 0.0, value: object = None):
         self.kind = kind
         self.ty = ty
         self.int_value = int_value
         self.bool_value = bool_value
         self.type_value = type_value
         self.float_value = float_value
+        self.value = value
+        self.static_obj: object = None
+        self.is_param = False
 
     def __repr__(self) -> str:
         if self.kind == "int":
@@ -169,6 +210,8 @@ class ConstValue:
             return f"<const bool {self.bool_value}>"
         if self.kind == "type":
             return f"<const type {self.type_value}>"
+        if self.kind == "value":
+            return f"<const value {self.value!r}: {self.ty}>"
         return "<const error>"
 
 

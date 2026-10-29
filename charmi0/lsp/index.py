@@ -187,6 +187,10 @@ class Index:
         # literal, or a constant or constant expression folded to one;
         # ``hir.HProgram.literal_topics``, D-134) -> that literal.
         self.pipe_constants: dict[tuple[int, int], object] = {}
+        # With HIR: the callee names of calls of functions with comptime
+        # parameters -> the signature of the instance called (phase 4a,
+        # ``hir.HProgram.instance_calls``, decisions D-142).
+        self.instance_calls: dict[tuple[int, int], str] = {}
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
@@ -1377,6 +1381,10 @@ class HirLinker:
             op, lit = entry
             if self.own(op) and (op.start, op.end) not in self.idx.pipe_constants:
                 self.idx.pipe_constants[(op.start, op.end)] = lit
+        for entry in list(getattr(self.hprog, "instance_calls", []) or []):
+            name, sig = entry
+            if self.own(name):
+                self.idx.instance_calls[(name.start, name.end)] = sig
         if self.scope is not None:
             for sym in list(getattr(self.scope, "order", []) or []):
                 self.link_symbol(sym)

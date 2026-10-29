@@ -53,9 +53,11 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
 from fractions import Fraction
 
 from . import ast
+from . import comptime as CT
 from . import hir
 from . import patterns as PM
 from . import resolve as R
@@ -153,47 +155,12 @@ def kw_span(span: Span, length: int) -> Span:
 # Integer folding helpers
 
 
-def wrap_int(value: int, ty: T.IntType) -> int:
-    mask = (1 << ty.bits) - 1
-    v = value & mask
-    if ty.signed and v >= (1 << (ty.bits - 1)):
-        v = v - (1 << ty.bits)
-    return v
-
-
-def trunc_div(a: int, b: int) -> int:
-    """Division truncating toward zero (LLVM sdiv/udiv semantics)."""
-    q = abs(a) // abs(b)
-    if (a < 0) != (b < 0):
-        return -q
-    return q
-
-
-def fold_int_op(name: str, vals: list[int], ty: T.IntType) -> int:
-    """Constant value of an ``HIntOp`` (saturating, min/max/clamp) on
-    constants of type ``ty`` (decisions D-116)."""
-    a = vals[0]
-    if name == "min":
-        return min(a, vals[1])
-    if name == "max":
-        return max(a, vals[1])
-    if name == "clamp":
-        return min(max(a, vals[1]), vals[2])
-    b = vals[1]
-    v = a * b
-    if name == "saturating_add":
-        v = a + b
-    elif name == "saturating_sub":
-        v = a - b
-    if v < ty.min:
-        return ty.min
-    if v > ty.max:
-        return ty.max
-    return v
-
-
-def trunc_rem(a: int, b: int) -> int:
-    return a - b * trunc_div(a, b)
+# Shared with the comptime interpreter, so check-time folding and evaluation
+# cannot disagree (phase 4a).
+wrap_int = CT.wrap_int
+trunc_div = CT.trunc_div
+trunc_rem = CT.trunc_rem
+fold_int_op = CT.fold_int_op
 
 
 def range_text(ty: T.IntType) -> str:
@@ -204,29 +171,17 @@ def range_text(ty: T.IntType) -> str:
 # Float folding helpers (decisions D-056: comptime floats are f64 in charmi0)
 
 
-def round_f32(v: float) -> float:
-    """``v`` rounded to the nearest f32 (round to nearest even); +-inf when it
-    is too large for f32, like the IEEE conversion."""
-    if math.isnan(v) or math.isinf(v):
-        return v
-    try:
-        return struct.unpack("<f", struct.pack("<f", v))[0]
-    except OverflowError:
-        return math.copysign(math.inf, v)
+round_f32 = CT.round_f32
+f32_from_bits = CT.f32_from_bits
+f32_bits = CT.f32_bits
+round_float = CT.round_float
+fold_float = CT.fold_float
 
 
 F32_MAX_BITS = 0x7F7FFFFF
 # Values at or above this magnitude round to infinity in f32: the midpoint
 # between the largest f32 and 2**128 (ties go to the even infinity).
 F32_OVERFLOW = (1 << 128) - (1 << 103)
-
-
-def f32_from_bits(bits: int) -> float:
-    return struct.unpack("<f", struct.pack("<I", bits))[0]
-
-
-def f32_bits(v: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", v))[0]
 
 
 def decimal_to_f32(text: str) -> float:
@@ -257,31 +212,6 @@ def decimal_to_f32(text: str) -> float:
     if neg:
         return -r
     return r
-
-
-def round_float(v: float, ty: T.Type) -> float:
-    if isinstance(ty, T.FloatType) and ty.bits == 32:
-        return round_f32(v)
-    return v
-
-
-def fold_float(op: str, a: float, b: float) -> float:
-    """IEEE arithmetic in f64 (Python raises on division by zero, IEEE
-    gives an infinity or NaN)."""
-    if op == "+":
-        return a + b
-    if op == "-":
-        return a - b
-    if op == "*":
-        return a * b
-    if b == 0.0:
-        if a == 0.0 or math.isnan(a):
-            return math.nan
-        neg = (math.copysign(1.0, a) < 0) != (math.copysign(1.0, b) < 0)
-        if neg:
-            return -math.inf
-        return math.inf
-    return a / b
 
 
 def float_text(v: float) -> str:
@@ -856,6 +786,8 @@ def path_str(h: hir.HExpr) -> str:
     closure capture prints as its name (D-091)."""
     if isinstance(h, hir.HLocalRef):
         return h.local.name
+    if isinstance(h, hir.HStatic):
+        return source_text(h.span)  # a constant's static data (phase 4a)
     cap = capture_field_name(h)
     if cap is not None:
         return cap
@@ -878,6 +810,8 @@ def path_str(h: hir.HExpr) -> str:
         if isinstance(base, hir.HDeref):
             return "(" + path_str(base) + ")[" + idx + "]"
         return path_str(base) + "[" + idx + "]"
+    if isinstance(h, hir.HDeref) and isinstance(h.base, hir.HStatic):
+        return source_text(h.span)  # a constant's static data (phase 4a)
     if isinstance(h, hir.HDeref):
         return "*" + path_str(h.base)
     return "<value>"
@@ -981,7 +915,8 @@ COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "&=": "&", "|=": "|", "^=": "^"
 UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
     (ast.DotName, "anonymous tuples `.{a, b}` arrive in phase 4"),
     (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
-    (ast.BuiltinCall, "builtin functions (`@name(...)`) other than `@bit_cast` arrive in phase 4"),
+    (ast.BuiltinCall, "builtin functions (`@name(...)`) other than `@bit_cast`, `@set_eval_quota`, "
+                      "`@comptime_alloc`, `@comptime_free` and `@comptime_slice` arrive in later phase-4 slices"),
     (ast.Quote, "`quote` arrives in phase 4"),
 ]
 
@@ -1052,6 +987,153 @@ def unsupported_reason(e: ast.Node) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Comptime helpers (phase 4a, decisions D-135..D-143)
+
+# Instantiations may nest this deep (checking an instance creates another).
+MAX_INSTANCE_DEPTH = 128
+
+
+class CtResult:
+    """The outcome of a top-level comptime evaluation: ``ok`` with the
+    frozen ``value`` of type ``ty``; ``placeholder`` when only no-panic
+    obligations of check-time folding failed (the value is 0, D-044)."""
+
+    def __init__(self, ok: bool, ty: T.Type, value: object, placeholder: bool = False):
+        self.ok = ok
+        self.ty = ty
+        self.value = value
+        self.placeholder = placeholder
+
+
+def obligations_only(diags: Diagnostics, first: int) -> bool:
+    """At least one error since ``diags.items[first]`` and all of them are
+    the no-panic obligations P001-P004 (D-044)."""
+    found = False
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.severity == "error":
+            if d.code != "P001" and d.code != "P002" and d.code != "P003" and d.code != "P004":
+                return False
+            found = True
+        i += 1
+    return found
+
+
+def literal_value(h: hir.HExpr) -> tuple[bool, object]:
+    """The comptime value of a literal (no interpreter needed)."""
+    if isinstance(h, hir.HIntLit) or isinstance(h, hir.HFloatLit) or isinstance(h, hir.HBoolLit):
+        return (True, h.value)
+    if isinstance(h, hir.HVoidLit) and is_void(h.ty):
+        return (True, CT.VOID)
+    if isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.expr, hir.HIntLit):
+        return (True, h.expr.value)
+    return (False, None)
+
+
+def result_const(res: CtResult) -> R.ConstValue:
+    """The ``ConstValue`` of an evaluated constant (decisions D-143)."""
+    if not res.ok:
+        return R.ConstValue("error", ERR)
+    v = res.value
+    ty = res.ty
+    if isinstance(ty, T.BoolType):
+        return R.ConstValue("bool", T.BOOL, bool_value=bool(v))
+    if is_int_value(v) and (isinstance(ty, T.IntType) or isinstance(ty, T.RangeType)
+                            or isinstance(ty, T.ComptimeIntType)):
+        assert isinstance(v, int)
+        return R.ConstValue("int", ty, int_value=v)
+    if isinstance(v, float) and (isinstance(ty, T.FloatType) or isinstance(ty, T.ComptimeFloatType)):
+        return R.ConstValue("float", ty, float_value=v)
+    return R.ConstValue("value", ty, value=v)
+
+
+def is_int_value(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def has_comptime_params(d: ast.FnDecl) -> bool:
+    for p in d.params:
+        if p.is_comptime:
+            return True
+    return False
+
+
+def contains_comptime_only(t: T.Type) -> bool:
+    """``t`` is or holds a comptime-only type (``comptime_int``,
+    ``comptime_float``, ``type``): not allowed in run-time positions (C008)."""
+    if t.is_comptime_only():
+        return True
+    if isinstance(t, (T.RefType, T.RawPtrType)):
+        return contains_comptime_only(t.pointee)
+    if isinstance(t, (T.ArrayType, T.SliceType)):
+        return contains_comptime_only(t.elem)
+    if isinstance(t, T.TupleType):
+        for el in t.elems:
+            if contains_comptime_only(el):
+                return True
+    if isinstance(t, T.FnType):
+        for p in t.params:
+            if contains_comptime_only(p):
+                return True
+        return contains_comptime_only(t.ret)
+    if isinstance(t, T.EnumType):
+        # `?comptime_int`, `E!comptime_int`: the built-in generic enums (a
+        # user enum's payloads are checked where it is declared, D-137).
+        for a in t.args:
+            if isinstance(a, T.Type) and contains_comptime_only(a):
+                return True
+    return False
+
+
+def bare_comptime_scalar(t: T.Type) -> bool:
+    """``comptime_int`` / ``comptime_float`` themselves: their values reach
+    run-time code as literals, which coerce like any integer or float
+    constant (D-003, D-056)."""
+    return isinstance(t, T.ComptimeIntType) or isinstance(t, T.ComptimeFloatType)
+
+
+def comptime_param_problem(t: T.Type, visiting: set[int]) -> str:
+    """What makes ``t`` unfit for a comptime parameter ("" if nothing)."""
+    if isinstance(t, T.RawPtrType):
+        return "a raw pointer"
+    if isinstance(t, T.RefType):
+        if t.mut:
+            return "a `&mut` reference"
+        return comptime_param_problem(t.pointee, visiting)
+    if isinstance(t, (T.ArrayType, T.SliceType)):
+        return comptime_param_problem(t.elem, visiting)
+    if isinstance(t, T.TupleType):
+        for el in t.elems:
+            why = comptime_param_problem(el, visiting)
+            if why != "":
+                return why
+        return ""
+    if isinstance(t, T.StructType):
+        if t.uid in visiting:
+            return ""
+        visiting.add(t.uid)
+        for f in t.fields:
+            why = comptime_param_problem(f.ty, visiting)
+            if why != "":
+                return why
+        return ""
+    if isinstance(t, T.EnumType):
+        if t.uid in visiting:
+            return ""
+        visiting.add(t.uid)
+        for v in t.variants:
+            if v.payload is not None:
+                why = comptime_param_problem(v.payload, visiting)
+                if why != "":
+                    return why
+        return ""
+    if isinstance(t, T.NeverType):
+        return "`never`"
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Module-level checker
 
 
@@ -1082,6 +1164,9 @@ class Checker:
         # The parameters declared so far while a signature is evaluated, for
         # `i: xs.Index` (decisions D-122); None outside signatures.
         self.sig_params: dict[str, T.Type] | None = None
+        # The spans of the parameters in ``sig_params`` (C008 for one in an
+        # array length, D-144); None outside a signature.
+        self.sig_param_spans: dict[str, Span] | None = None
         self.structs: list[T.StructType] = []
         # User enums and the built-in Option/Result instances (D-067), in
         # creation order; ``nominals`` lists user structs and enums in
@@ -1158,6 +1243,27 @@ class Checker:
         # (T015, D-124); True inside an extern block's signatures (T015).
         self.sigs_declared = False
         self.in_extern_sig = False
+        # Module-level and associated constants being evaluated (phase 4a):
+        # they cannot name an inferred error set (T015, D-124); a function
+        # body checked on demand for one of them (D-143) can.
+        self.const_inits = 0
+        # Phase 4a (comptime; decisions D-135..D-143): the instances of
+        # functions with comptime parameters by key (the template's link
+        # name + the canonical argument text), and in creation order; the
+        # instantiations being checked, outermost first (the depth limit,
+        # C002 notes); the symbol of every declared function (the
+        # interpreter asks for bodies by `hir.HFunction`: lookups only);
+        # the site of every top-level evaluation run (for tests and tools).
+        self.instances: dict[str, R.FnSymbol] = {}
+        self.instance_order: list[R.FnSymbol] = []
+        self.instantiating: list[tuple[R.FnSymbol, Span]] = []
+        self.hfn_syms: dict[hir.HFunction, R.FnSymbol] = {}
+        self.evaluations: list[Span] = []
+        # (callee name, instance signature) of every call of a function with
+        # comptime parameters (``hir.HProgram.instance_calls``, for tools).
+        self.instance_calls: list[tuple[Span, str]] = []
+        # Functions whose signature cycle (T018) was reported.
+        self.sig_cycles: set[str] = set()
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -1191,6 +1297,19 @@ class Checker:
     # -- driver ------------------------------------------------------------
 
     def run(self) -> hir.HProgram:
+        # Comptime code nests: 128 instantiations, 1,000 comptime calls
+        # (phase 4a, D-141, D-142).  In-process callers get the driver's
+        # recursion budget (D-045).
+        old_limit = sys.getrecursionlimit()
+        if old_limit < CT.PYTHON_RECURSION:
+            sys.setrecursionlimit(CT.PYTHON_RECURSION)
+        try:
+            return self.run_phases()
+        finally:  # also when 50 errors abort the compile (TooManyErrors)
+            if old_limit < CT.PYTHON_RECURSION:
+                sys.setrecursionlimit(old_limit)
+
+    def run_phases(self) -> hir.HProgram:
         modules = self.graph.modules
         # 1. items that are not supported yet, attributes
         for ms in modules:
@@ -1214,6 +1333,14 @@ class Checker:
                 if isinstance(asym, R.ConstSymbol):
                     self.eval_const(asym, asym.name_span)
             i += 1
+        # Module-level `comptime { ... }` items: once each, in module order
+        # then source order (phase 4a, decisions D-137).
+        for ms in modules:
+            for item in ms.module.items:
+                if isinstance(item, ast.ComptimeItem):
+                    prev = self.enter(ms)
+                    self.eval_comptime_item(item)
+                    self.leave(prev)
         self.check_recursive_structs()
         self.check_struct_sizes()
         # 3. signatures, module by module in source order (associated fns
@@ -1247,8 +1374,13 @@ class Checker:
         self.check_recursive_results()
         functions = []
         for fsym in self.fn_order:
-            if fsym.hfn is not None:
+            # Comptime-only functions are never lowered; a function with
+            # comptime parameters only through its instances (D-137, D-142).
+            if fsym.hfn is not None and not fsym.comptime_only and not fsym.is_template:
                 functions.append(fsym.hfn)
+        for isym in self.instance_order:
+            if isym.hfn is not None and not isym.comptime_only:
+                functions.append(isym.hfn)
         for cfn in self.closure_fns:
             functions.append(cfn)
         externs = []
@@ -1257,7 +1389,8 @@ class Checker:
                 externs.append(esym.hext)
         return hir.HProgram(functions=functions, externs=externs, structs=list(self.structs),
                             main=self.main, link_libs=list(self.link_libs), enums=list(self.enums),
-                            lowerable=self.lowerable, literal_topics=list(self.literal_topics))
+                            lowerable=self.lowerable, literal_topics=list(self.literal_topics),
+                            instance_calls=list(self.instance_calls))
 
     def collect_module_fns(self, ms: R.ModuleScope) -> None:
         """The fns and externs of module ``ms``, in source order."""
@@ -1332,8 +1465,7 @@ class Checker:
         elif isinstance(item, ast.TestDecl):
             self.error("T015", "`test` blocks are not supported yet (phase 5)", item.span)
         elif isinstance(item, ast.ComptimeItem):
-            self.error("T015", "module-level `comptime` blocks are not supported yet (phase 4)",
-                       item.span)
+            pass  # evaluated after the constants (`eval_comptime_item`, phase 4a)
         elif isinstance(item, ast.MacroItem):
             self.error("T015", "module-level macro invocations are not supported yet (phase 4)",
                        item.span)
@@ -1384,14 +1516,14 @@ class Checker:
         if isinstance(unparen(e), ast.StrLit):
             return ("other", 0)  # never a constant here (strings are static data)
         before = self.diags.error_count()
-        bc = BodyChecker(self, None, None, owner, True)
-        h = bc.operand_value(e, None)
-        # A fold that failed (`3 / 0`: P002) may leave a literal behind:
-        # the error was reported, nothing more is (no cascade).
-        if is_err(h.ty) or self.diags.error_count() > before:
+        res = self.comptime_eval(e, None, owner, None, e.span, "evaluating this attribute argument")
+        # A fold that failed (`3 / 0`: P002) leaves a placeholder: the error
+        # was reported, nothing more is (no cascade).
+        if not res.ok or self.diags.error_count() > before:
             return ("error", 0)
-        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or isinstance(h.ty, T.IntType)):
-            return ("int", h.value)
+        if is_int_value(res.value) and (is_comptime_int(res.ty) or isinstance(res.ty, T.IntType)):
+            assert isinstance(res.value, int)
+            return ("int", res.value)
         return ("other", 0)
 
     def recursive_attr(self, d: ast.FnDecl, owner: T.Type | None) -> tuple[ast.Attribute, int] | None:
@@ -1484,7 +1616,12 @@ class Checker:
             return R.ConstValue("error", ERR)
         sym.state = R.CONST_EVALUATING
         prev = self.enter(sym.module)  # its names are looked up where it was written
+        self.const_inits += 1
+        saved_spans = self.sig_param_spans
+        self.sig_param_spans = None  # not inside a signature being declared
         v = self.compute_const(sym)
+        self.sig_param_spans = saved_spans
+        self.const_inits -= 1
         self.leave(prev)
         sym.value = v
         sym.state = R.CONST_DONE
@@ -1520,8 +1657,9 @@ class Checker:
             elif self.package_exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope:
                 self.mark_package_exported(t)
             return R.ConstValue("type", T.TYPE, type_value=t)
-        bc = BodyChecker(self, None, None, owner, True)
-        return bc.const_value(decl)
+        bc = BodyChecker(self, None, None, owner)
+        bc.ct_floor = bc.scope
+        return bc.const_value(decl, sym.qual_name)
 
     def exports(self, sym: R.ConstSymbol) -> bool:
         """True if other modules can name the const ``sym``: it is ``pub``,
@@ -1597,6 +1735,12 @@ class Checker:
             # its loans and B004 restricts returning it.
             if is_never(fty):
                 self.error("T020", f"field `{f.name}` cannot have type `never`", f.ty.span)
+                fty = ERR
+            if not is_err(fty) and contains_comptime_only(fty):
+                self.error("C008", f"field `{f.name}` cannot have the comptime-only type `{fty}`", f.ty.span,
+                           label="a comptime-only type",
+                           help="struct values may exist at run time; give the field a run-time type such as `i64` "
+                                "(decisions D-137)")
                 fty = ERR
             st.fields.append(T.StructField(f.name, fty, f.name_span, f.is_pub, f.pub_package))
         return st
@@ -1677,6 +1821,12 @@ class Checker:
                 # A payload holding a reference makes the enum a view type
                 # (spec 4.4; decisions D-097), like a struct field.
                 pty = self.eval_type(v.payload, et, None)
+                if not is_err(pty) and contains_comptime_only(pty):
+                    self.error("C008", f"variant `{v.name}` cannot have the comptime-only payload type `{pty}`",
+                               v.payload.span, label="a comptime-only type",
+                               help="enum values may exist at run time; give the payload a run-time type "
+                                    "(decisions D-137)")
+                    pty = ERR
                 et.variants[k].payload = pty
             k += 1
         return et
@@ -2324,7 +2474,7 @@ class Checker:
                                   "not part of the language); extern signatures may use integers, floats, `bool` "
                                   "and raw pointers (decisions D-028, D-124)")
             return False
-        if self.sig_params is None and (scope is None or not self.sigs_declared):
+        if self.sig_params is None and (scope is None or self.const_inits > 0):
             self.report_once("T015", f"the inferred error set `{fsym.qual_name}.Error` can only be named in "
                              "function signatures and bodies", e.span, label="not allowed here",
                              help="struct fields, enum payloads and constants (of a module or a type) are "
@@ -2367,20 +2517,19 @@ class Checker:
         return T.RangeType(base, lo, hi)
 
     def range_bound(self, e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None) -> int | None:
-        """A bound of ``Range(T, lo, hi)``: an integer constant (any integer
-        type or untyped).  None after reporting an error."""
-        bc = BodyChecker(self, None, None, owner, True)
-        if scope is not None:
-            bc.scope = R.LocalScope(scope)
-            bc.see_type_topics()
-        h = bc.operand_value(e, None)
-        if is_err(h.ty):
+        """A bound of ``Range(T, lo, hi)``: an integer known at compile time
+        (any integer type or untyped; computed by comptime code since phase
+        4a, decisions D-143 amending D-120).  None after reporting an error."""
+        res = self.comptime_eval(e, None, owner, scope, e.span, "evaluating this `Range` bound",
+                                 see_topics=scope is not None)
+        if not res.ok:
             return None
-        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or isinstance(h.ty, T.IntType)):
-            return h.value
-        self.error("T001", f"the bounds of `Range` must be integer constants, found `{h.ty}`", e.span,
-                   label="expected an integer constant",
-                   help="comptime-computed bounds arrive in phase 4 (decisions D-120)")
+        if is_int_value(res.value) and (is_comptime_int(res.ty) or isinstance(res.ty, T.IntType)):
+            assert isinstance(res.value, int)
+            return res.value
+        self.error("T001", f"the bounds of `Range` must be integers known at compile time, found `{res.ty}`", e.span,
+                   label="expected an integer",
+                   help="write integer constants or comptime integer expressions (decisions D-120, D-143)")
         return None
 
     def index_type(self, base: T.Type, span: Span, what: str) -> T.Type:
@@ -2438,26 +2587,22 @@ class Checker:
 
     def eval_array_length(self, e: ast.Expr, owner: T.Type | None,
                           scope: R.LocalScope | None) -> int:
-        """The length of ``[e]T``: a compile-time ``usize`` constant (spec 3).
-        Returns -1 after reporting an error."""
-        bc = BodyChecker(self, None, None, owner, True)
-        if scope is not None:
-            bc.scope = R.LocalScope(scope)
-            bc.see_type_topics()
-        h = bc.operand_value(e, T.USIZE)
-        if is_err(h.ty):
+        """The length of ``[e]T``: a ``usize`` known at compile time (spec 3,
+        6.1: evaluated by comptime code, decisions D-143).  Returns -1 after
+        reporting an error (a run-time value is C008)."""
+        res = self.comptime_eval(e, None, owner, scope, e.span, "evaluating this array length", hint=T.USIZE,
+                                 see_topics=scope is not None)
+        if not res.ok:
             return -1
-        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or h.ty == T.USIZE):
-            if not T.USIZE.contains(h.value):
-                self.error("T004", f"array length {h.value} does not fit in `usize`", e.span,
+        if is_int_value(res.value) and (is_comptime_int(res.ty) or res.ty == T.USIZE):
+            assert isinstance(res.value, int)
+            if not T.USIZE.contains(res.value):
+                self.error("T004", f"array length {res.value} does not fit in `usize`", e.span,
                            label=f"out of range for `usize` ({range_text(T.USIZE)})")
                 return -1
-            return h.value
-        found = f"`{h.ty}`"
-        if h.ty == T.USIZE:
-            found = "a runtime `usize` value"
-        self.error("T001", f"array length must be a compile-time `usize` constant, found {found}",
-                   e.span, label="expected a `usize` constant")
+            return res.value
+        self.error("T001", f"array length must be a `usize` known at compile time, found `{res.ty}`",
+                   e.span, label="expected a `usize`")
         return -1
 
     def lookup_type_name(self, name: str, span: Span, owner: T.Type | None,
@@ -2496,10 +2641,12 @@ class Checker:
             return self.symbol_type(sym, span, name)
         if name in T.PRIMITIVES:
             t = T.PRIMITIVES[name]
-            if t.is_comptime_only():
-                self.error("T015", f"comptime-only type `{name}` is not supported in this position yet",
-                           span)
+            if t == T.TYPE:
+                self.error("T015", "the type `type` arrives with generics (phase 4b)", span,
+                           label="not supported yet")
                 return ERR
+            # `comptime_int` / `comptime_float`: positions that run at run
+            # time check for them (C008, decisions D-137).
             return t
         if name == "Self":
             self.error("N001", "`Self` is only available inside a struct or enum body", span,
@@ -2511,29 +2658,76 @@ class Checker:
     # -- signatures --------------------------------------------------------
 
     def declare_fn(self, sym: R.FnSymbol) -> None:
+        """Declare the signature of ``sym`` once: in step 3, or earlier when
+        a constant or comptime code needs it (decisions D-143)."""
+        if sym.sig_state != R.SIG_UNDECLARED:
+            return
+        sym.sig_state = R.SIG_DECLARING
         prev = self.enter(sym.module)
         self.declare_fn_in_module(sym)
         self.leave(prev)
+        sym.sig_state = R.SIG_DECLARED
+
+    def ensure_declared(self, sym: R.FnSymbol, span: Span | None) -> bool:
+        """The signature of ``sym`` exists (declared on demand, decisions
+        D-143); False after T018 when evaluating it needs itself (``fn f(x:
+        [N]u8)`` with ``const N = f(...)``)."""
+        if sym.sig_state == R.SIG_DECLARED:
+            return True
+        if sym.sig_state == R.SIG_DECLARING:
+            if span is not None and sym.qual_name not in self.sig_cycles:
+                self.sig_cycles.add(sym.qual_name)
+                self.error("T018", f"the signature of `{sym.qual_name}` depends on itself", span,
+                           label="cyclic reference", secondary=[Label(sym.name_span, "defined here")],
+                           help="a type in a signature is evaluated before the function can be called "
+                                "(decisions D-143)")
+            return False
+        self.declare_fn(sym)
+        return True
 
     def declare_fn_in_module(self, sym: R.FnSymbol) -> None:
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         owner = sym.owner
-        if owner is not None:
+        if owner is not None and sym.template is None:
             self.check_attrs(d.attrs, ("recursive",))
+        if sym.template is None and has_comptime_params(d):
+            self.declare_template(sym)
+            return
         symbol = R.link_name(sym)  # `main` is renamed by check_main
+        scope: R.LocalScope | None = None
+        if sym.template is not None:
+            # An instance (decisions D-142): its comptime parameters are
+            # constants of the signature and the body.
+            scope = R.LocalScope(None)
+            for bname, cv in sym.comptime_binds:
+                scope.define(bname, cv)
+            symbol = R.link_name(sym.template) + "(" + sym.link_suffix + ")"
         hfn = hir.HFunction(name=sym.qual_name, symbol=symbol, params=[], ret=T.VOID, body=None,
                             span=d.span, is_unsafe=d.is_unsafe, is_pub=d.is_pub, is_export=False,
                             owner=owner, name_span=d.name_span)
         seen: dict[str, Span] = {}
         saved_sig = self.sig_params
+        saved_sig_spans = self.sig_param_spans
         self.sig_params = {}  # `i: xs.Index` names an earlier parameter (D-122)
+        self.sig_param_spans = {}
         for p in d.params:
             if p.is_comptime:
-                self.error("T015", "`comptime` parameters arrive in phase 4", p.span)
-            ty = self.eval_type(p.ty, owner, None)
+                if p.name in seen:
+                    R.report_duplicate(p.name, p.name_span, seen[p.name], self.diags)
+                elif p.name != "_":
+                    seen[p.name] = p.name_span
+                continue  # bound in `scope` (an instance)
+            ty = self.eval_type(p.ty, owner, scope)
+            if not is_err(ty) and contains_comptime_only(ty):
+                self.error("C008", f"the parameter `{p.name}` has the comptime-only type `{ty}`, so it must be "
+                           "`comptime`", p.ty.span, label="a run-time parameter of a comptime-only type",
+                           help=f"write `comptime {p.name}: {ty}`: a value of `{ty}` exists only at compile time "
+                                "(decisions D-137)")
+                ty = ERR
             if p.name not in self.sig_params and p.name != "_":
                 self.sig_params[p.name] = ty
+                self.sig_param_spans[p.name] = p.name_span
             if p.name == "_":
                 pass  # an unnamed parameter: `_` binds no name (D-133)
             elif p.name in seen:
@@ -2553,9 +2747,15 @@ class Checker:
             if isinstance(ret_e, ast.ErrorUnionType) and ret_e.error is None:
                 hfn.ret = self.inferred_result_type(sym, ret_e, owner)
             else:
-                hfn.ret = self.eval_type(d.ret, owner, None)
+                hfn.ret = self.eval_type(d.ret, owner, scope)
             self.check_type_size(hfn.ret, d.ret.span)
+            if not is_err(hfn.ret) and contains_comptime_only(hfn.ret):
+                # Every call is evaluated at compile time; never lowered
+                # (D-137) -- also for a result that only holds a
+                # comptime-only type, `(comptime_int, u32)` (D-144).
+                sym.comptime_only = True
         self.sig_params = saved_sig
+        self.sig_param_spans = saved_sig_spans
         rec = self.recursive_attr(d, owner)
         if rec is not None:
             self.declare_recursive(sym, hfn, rec[0], rec[1])
@@ -2565,7 +2765,36 @@ class Checker:
                 sym.self_kind = "value"
             elif isinstance(t0, T.RefType) and t0.pointee == owner:
                 sym.self_kind = "mut" if t0.mut else "ref"
+        self.hfn_syms[hfn] = sym
         sym.hfn = hfn
+
+    def declare_template(self, sym: R.FnSymbol) -> None:
+        """A function with ``comptime`` parameters (spec 6.1 rule 1;
+        decisions D-142): only its instances get signatures and bodies, so
+        here only the receiver kind of a method is found (``self`` is never
+        a comptime parameter).  ``comptime T: type`` waits for phase 4b."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        sym.is_template = True
+        for p in d.params:
+            if not p.is_comptime:
+                continue
+            pt = unparen(p.ty)
+            if isinstance(pt, ast.Name) and pt.ident == "type" and self.lookup_name("type", None) is None:
+                self.error("T015", "`comptime` parameters of type `type` arrive with generics (phase 4b)", p.span,
+                           label="not supported yet",
+                           help="phase 4a supports comptime values: integers, bools, floats and aggregates of "
+                                "them (decisions D-142)")
+                sym.body_errors = True
+        if d.is_extern:
+            return
+        owner = sym.owner
+        if owner is not None and len(d.params) > 0 and d.params[0].name == "self" and not d.params[0].is_comptime:
+            t0 = self.eval_type(d.params[0].ty, owner, None)
+            if t0 == owner:
+                sym.self_kind = "value"
+            elif isinstance(t0, T.RefType) and t0.pointee == owner:
+                sym.self_kind = "mut" if t0.mut else "ref"
 
     def declare_recursive(self, sym: R.FnSymbol, hfn: hir.HFunction, attr: ast.Attribute, depth: int) -> None:
         """``@recursive(max_depth = N)`` on ``sym`` (spec 5.5; decisions
@@ -2656,6 +2885,12 @@ class Checker:
         hfn = sym.hfn
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
+        if sym.is_template:
+            # It has no instance to link as the entry point (decisions D-016, D-144).
+            self.error("T013", "invalid `main` signature", d.name_span, label="invalid signature",
+                       notes=["`main` cannot take `comptime` parameters: the program calls it once, at run time"],
+                       help="use `pub fn main() i32` or `pub fn main() void` (decisions D-016)")
+            return
         if hfn is None:
             return
         hfn.symbol = "main"
@@ -2676,6 +2911,8 @@ class Checker:
                        notes=problems, help="use `pub fn main() i32` or `pub fn main() void` (decisions D-016)")
 
     def declare_extern(self, sym: R.ExternFnSymbol) -> None:
+        if sym.hext is not None:
+            return  # declared on demand by a constant (decisions D-143)
         prev = self.enter(sym.module)
         self.declare_extern_in_module(sym)
         self.leave(prev)
@@ -2775,10 +3012,16 @@ class Checker:
             return
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
+        if sym.is_template:
+            # Uninstantiated bodies are not checked; each instance's is
+            # (decisions D-142).
+            sym.body_state = R.BODY_CHECKED
+            return
+        if sym.hfn is None:
+            self.declare_fn(sym)  # needed early, by comptime code (D-143)
         hfn = sym.hfn
-        # Sets are resolved only once every signature is declared (constants
-        # cannot name one, ``error_set_nameable``).
-        assert hfn is not None, f"the body of `{sym.qual_name}` is needed before its signature"
+        if hfn is None:
+            return  # its signature is being declared (a T018 cycle is reported where it is used)
         if d.body is None:  # parser recovery: a body-less fn (reported)
             sym.body_state = R.BODY_CHECKED
             if sym.error_set is not None and sym.error_set.error_set is not None:
@@ -2792,17 +3035,297 @@ class Checker:
         self.checking_needed_at.append(need_at)
         errors_before = self.diags.error_count()
         prev = self.enter(sym.module)
-        bc = BodyChecker(self, sym, hfn, sym.owner, False)
+        saved_inits = self.const_inits
+        self.const_inits = 0  # a body may name inferred error sets
+        bc = BodyChecker(self, sym, hfn, sym.owner)
+        # The body of a comptime-only function is comptime code: its
+        # parameters and locals have values when it is evaluated (D-137).
+        bc.ct_all = sym.comptime_only
         hfn.body = bc.check_fn_body(d.body)
+        self.const_inits = saved_inits
         self.leave(prev)
         self.checking_fns.pop()
         self.checking_serials.pop()
         self.checking_needs.pop()
         self.checking_needed_at.pop()
         sym.body_state = R.BODY_CHECKED
+        if sym.comptime_only and hfn.body is not None and self.diags.error_count() == errors_before:
+            # Never lowered, so its linearity and borrows are checked here (D-144).
+            self.check_comptime_code(hfn, False)
+        if self.diags.error_count() > errors_before:
+            sym.body_errors = True  # a comptime call of it stops silently (D-143)
         es = sym.error_set
         if isinstance(es, T.EnumType) and es.error_set is not None and self.diags.error_count() > errors_before:
             es.error_set.has_error = True
+
+    # -- comptime evaluation (phase 4a, decisions D-135..D-143) --------------
+
+    def comptime_eval(self, e: ast.Expr, expected: T.Type | None, owner: T.Type | None,
+                      scope: R.LocalScope | None, site: Span, label: str, hint: T.Type | None = None,
+                      see_topics: bool = False) -> "CtResult":
+        """The one entry point of a comptime-required position (spec 6.1
+        "must be comptime", decisions D-143): ``e`` is checked by a full
+        ``BodyChecker`` in a comptime context (``scope``'s locals are
+        run-time values, C008; its constants are fine), coerced to
+        ``expected`` (else checked with ``hint``, an integer constant staying
+        ``comptime_int``), then evaluated; ``site`` / ``label`` label every
+        error of the evaluation.  ``see_topics``: a type written in a body
+        sees that body's pipelines (D-134)."""
+        bc = BodyChecker(self, None, None, owner)
+        bc.scope = R.LocalScope(scope)
+        if see_topics:
+            bc.see_type_topics()
+        bc.ct_floor = bc.scope
+        bc.ct_topic_base = len(bc.topics)
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        if expected is not None:
+            h = bc.expr_to(e, expected)
+        else:
+            h = bc.operand_value(e, hint)
+        return self.finish_comptime(h, first, errors_before, site, label)
+
+    def finish_comptime(self, h: hir.HExpr, first: int, errors_before: int, site: Span,
+                        label: str) -> "CtResult":
+        """Evaluate the checked comptime expression ``h`` (one top-level
+        evaluation, spec 6.1) unless checking it reported errors: then the
+        result fails, except that an integer whose only errors are no-panic
+        obligations of check-time folding (P002-P004, D-044, D-114) gets the
+        placeholder 0.  A literal needs no interpreter.  The value is frozen
+        (decisions D-140) so it may leave the evaluation."""
+        self.evaluations.append(site)
+        if is_err(h.ty):
+            self.comptime_failed(first)
+            return CtResult(False, ERR, None)
+        if self.diags.error_count() > errors_before:
+            if obligations_only(self.diags, first) and (is_int(h.ty) or is_comptime_int(h.ty)
+                                                        or isinstance(h.ty, T.RangeType)):
+                return CtResult(True, h.ty, 0, True)
+            self.comptime_failed(first)
+            return CtResult(False, ERR, None)
+        found, lit = literal_value(h)
+        if found:
+            return CtResult(True, h.ty, lit)
+        if T.is_linear(h.ty):
+            self.error("C001", f"a compile-time value cannot have the linear type `{h.ty}`", site,
+                       label=label,
+                       help="comptime code may not create linear values; naming a linear type is fine (spec 6.1, "
+                            "decisions D-136)")
+            return CtResult(False, ERR, None)
+        if not self.check_comptime_code(self.comptime_unit(h, site), True):
+            return CtResult(False, ERR, None)  # linearity or borrow errors (D-144)
+        v = self.run_comptime(h, site, label)
+        if v is None:
+            self.comptime_failed(first)
+            return CtResult(False, ERR, None)
+        fr = CT.Freezer(self.diags, site, label)
+        frozen = fr.run(v, h.ty)
+        if fr.failed:
+            return CtResult(False, ERR, None)
+        return CtResult(True, h.ty, frozen)
+
+    def comptime_unit(self, h: hir.HExpr, site: Span) -> hir.HFunction:
+        """A top-level evaluation as a function without parameters that
+        returns its value, for the linearity and borrow checkers (D-144):
+        its body is ``h`` itself when ``h`` is a block (whose locals stay
+        alive until the result is frozen, D-140)."""
+        body = h
+        if not isinstance(body, hir.HBlock):
+            body = hir.HBlock(h.ty, h.span, [], h, h.span, False)
+        return hir.HFunction(name="<comptime>", symbol="<comptime>", params=[], ret=h.ty, body=body, span=site)
+
+    def check_comptime_code(self, hfn: hir.HFunction, frozen_result: bool) -> bool:
+        """The linearity and borrow rules hold in comptime code too (spec 4,
+        7.1; decisions D-144): ``hfn`` -- a comptime-only function's body, or
+        a top-level evaluation (``frozen_result``, ``comptime_unit``) -- is
+        lowered for the CIR checkers only and checked now, before it is
+        evaluated.  False after an error (reported)."""
+        from . import borrow as BW
+        from . import linearity as LN
+        from . import lower as LW
+        errors_before = self.diags.error_count()
+        fn = LW.lower_for_checks(hfn, frozen_result)
+        LN.check_function(fn, self.diags)
+        BW.check_function(fn, self.diags)
+        return self.diags.error_count() == errors_before
+
+    def run_comptime(self, h: hir.HExpr, site: Span, label: str) -> object:
+        """One top-level evaluation of ``h`` by the interpreter: its value,
+        or None after an error (reported)."""
+        ev = CT.Evaluator(self, self.diags, site, label)
+        return ev.run(h)
+
+    def comptime_failed(self, first: int) -> None:
+        """An evaluation failed: when only no-panic obligations were
+        reported (lowering would still run, D-044), the HIR that holds the
+        failed value cannot be lowered."""
+        if obligations_only(self.diags, first):
+            self.lowerable = False
+
+    def comptime_body(self, fn: object, span: Span) -> hir.HBlock | None:
+        """The body of ``fn`` for a comptime call (the interpreter's host
+        interface): checked on demand (decisions D-143); None -- the call
+        stops silently -- when its body had errors, or after T018 for a
+        function whose body is being checked (a comptime block calling the
+        function that encloses it)."""
+        assert isinstance(fn, hir.HFunction)
+        sym = self.hfn_syms.get(fn)
+        if sym is None:
+            return fn.body  # a closure's call function: checked with its literal
+        if sym.body_errors:
+            return None
+        if sym.body_state == R.BODY_CHECKING:
+            key = ("T018", sym.qual_name, span.start)
+            if key not in self.set_errors_reported:
+                self.set_errors_reported.add(key)
+                self.error("T018", f"`{sym.qual_name}` is called at compile time while its body is being checked",
+                           span, label="cyclic comptime call",
+                           secondary=[Label(sym.name_span, f"`{sym.qual_name}` defined here")],
+                           help="comptime code can only call a function whose body is complete; move the comptime "
+                                "code out of it (decisions D-143)")
+            return None
+        if sym.body_state == R.BODY_UNCHECKED:
+            self.check_fn_body(sym, None, None)
+        if sym.body_errors:
+            return None
+        return fn.body
+
+    def comptime_set_variant(self, ty: T.Type, name: str, span: Span | None) -> int:
+        """The index of the variant ``name`` of the inferred error set
+        ``ty`` (resolved on demand), or -1 after an error."""
+        if isinstance(ty, T.EnumType):
+            if T.is_unresolved_error_set(ty) and not self.ensure_error_set(ty, span, False):
+                return -1  # T031 reported
+            k = ty.variant_index(name)
+            if k is not None:
+                return k
+        self.error("C008", f"the variant `{name}` of `{ty}` is not known at compile time", span,
+                   label="not known yet", help="its error set is still being inferred (decisions D-124)")
+        return -1
+
+    def eval_comptime_item(self, item: ast.ComptimeItem) -> None:
+        """A module-level ``comptime { ... }`` (spec 6.1): one top-level
+        evaluation, of type ``void`` (T001 otherwise; D-137)."""
+        bc = BodyChecker(self, None, None, None)
+        bc.ct_floor = bc.scope
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        h = bc.check_block(item.body, None)
+        if not is_err(h.ty) and not is_void(h.ty) and not is_never(h.ty):
+            self.error("T001", f"a module-level `comptime` block must have type `void`, found `{h.ty}`",
+                       item.body.span, label="has a value",
+                       help="its value would be lost; use a `const` to keep a computed value (decisions D-137)")
+            return
+        self.finish_comptime(h, first, errors_before, item.span, "evaluated at compile time here")
+
+    def const_value_hir(self, cv: R.ConstValue, span: Span) -> hir.HExpr:
+        """The HIR of a use of a constant of kind "value" (decisions D-140):
+        an aggregate is a place in its read-only static data (one global per
+        constant, ``ConstValue.static_obj``), anything else -- or an
+        aggregate holding a function value -- rebuilt as literals."""
+        ty = cv.ty
+        assert ty is not None
+        if CT.is_aggregate(ty) and not CT.has_fn_value(cv.value):
+            if cv.static_obj is None:
+                cv.static_obj = CT.static_object(ty, cv.value)
+            return hir.HDeref(ty, span, hir.HStatic(T.RefType(ty, False), span, cv.static_obj))
+        return self.value_hir(cv.value, ty, span)
+
+    def value_hir(self, v: object, ty: T.Type, span: Span) -> hir.HExpr:
+        """Run-time HIR for a frozen comptime value (``comptime.to_hir``);
+        T015 when a reference or slice in it points to data holding a
+        function value, which static data cannot hold yet (D-140)."""
+        if CT.fn_in_static(v):
+            self.report_once("T015", f"a compile-time `{ty}` pointing to data that holds a function value cannot be "
+                             "used at run time yet", span, label="function values in static data",
+                             help="static data computed at compile time cannot hold function values yet; build "
+                                  "the table at run time, or keep it in comptime code (decisions D-140)")
+            return hir.HVoidLit(ERR, span)
+        return CT.to_hir(v, ty, span, False)
+
+    def check_comptime_param_type(self, ty: T.Type, span: Span) -> bool:
+        """The types a comptime parameter may have in phase 4a (decisions
+        D-142): integers, ``bool``, floats, ``void``, aggregates, shared
+        references and slices of those, and ``fn`` types; T001 for a
+        ``&mut`` or raw pointer inside."""
+        why = comptime_param_problem(ty, set())
+        if why == "":
+            return True
+        self.report_once("T001", f"a comptime parameter cannot have the type `{ty}`: it holds {why}", span,
+                         label="not a comptime parameter type",
+                         help="comptime arguments are frozen values: integers, bools, floats, aggregates, shared "
+                              "references and slices of them, and functions (decisions D-142)")
+        return False
+
+    def instantiate(self, sym: R.FnSymbol, binds: list[tuple[str, R.ConstValue]], canon: str, display: str,
+                    call_span: Span) -> R.FnSymbol | None:
+        """The instance of the template ``sym`` for comptime arguments with
+        the canonical text ``canon`` (spec 6.1 rule 1, decisions D-142):
+        memoized by (template, values); a new one gets its signature and
+        body checked now, each comptime parameter a constant.  C002 when the
+        chain of instantiations would exceed ``MAX_INSTANCE_DEPTH``."""
+        key = R.link_name(sym) + "(" + canon + ")"
+        found = self.instances.get(key)
+        if found is not None:
+            if found.hfn is None and not self.ensure_declared(found, call_span):
+                return None  # T018: its signature needs this call (D-143, D-144)
+            return found
+        if len(self.instantiating) >= MAX_INSTANCE_DEPTH:
+            notes: list[str] = []
+            k = 0
+            n = len(self.instantiating)
+            while k < n:
+                if k == 3 and n > 6:
+                    notes.append(f"... {n - 6} more instantiations")
+                    k = n - 3
+                    continue
+                isym, at = self.instantiating[k]
+                notes.append(f"`{isym.instance_text}` instantiated at {at.file.path}:{at.line}:{at.col}")
+                k += 1
+            self.error("C002", f"instantiating `{display}` exceeds the limit of {MAX_INSTANCE_DEPTH} nested "
+                       "instantiations", call_span, label="one instantiation too many", notes=notes,
+                       help="checking an instance created another instance, and so on; make the recursion end "
+                            "at a comptime argument the chain reaches (decisions D-142)")
+            return None
+        inst = R.FnSymbol(sym.name, sym.name_span, sym.decl, sym.owner, display)
+        inst.module = sym.module
+        inst.is_pub = sym.is_pub
+        inst.pub_package = sym.pub_package
+        inst.template = sym
+        inst.comptime_binds = binds
+        inst.first_call = call_span
+        inst.instance_text = display
+        inst.link_suffix = CT.link_suffix(canon)
+        self.instances[key] = inst
+        self.instance_order.append(inst)
+        first = len(self.diags.items)
+        self.instantiating.append((inst, call_span))
+        self.declare_fn(inst)
+        if inst.hfn is not None:
+            self.check_fn_body(inst, None, None)
+        self.instantiating.pop()
+        self.note_instance(inst, first)
+        return inst
+
+    def note_instance(self, inst: R.FnSymbol, first: int) -> None:
+        """Errors reported while ``inst``'s signature or body was checked get
+        a note naming the instance and its first call site (D-142)."""
+        at = inst.first_call
+        where = ""
+        if at is not None:
+            where = f", first instantiated at {at.file.path}:{at.line}:{at.col}"
+        note = f"in the instance `{inst.instance_text}`{where}"
+        i = first
+        while i < len(self.diags.items):
+            d = self.diags.items[i]
+            if d.severity == "error":
+                noted = False
+                for n in d.notes:
+                    if n.startswith("in the instance `"):
+                        noted = True
+                if not noted:
+                    d.notes.append(note)
+            i += 1
 
     # -- inferred error sets (phase 3c, decisions D-124) ---------------------
 
@@ -3168,17 +3691,37 @@ class LoopCtx:
 
 
 class BodyChecker:
-    """Checks one function body (or one const initializer when ``const_mode``)."""
+    """Checks one function body, or one comptime expression (a constant's
+    initializer, an array length, ...: ``hfn`` None, ``ct_floor`` set)."""
 
     def __init__(self, c: Checker, sym: R.FnSymbol | None, hfn: hir.HFunction | None,
-                 owner: T.Type | None, const_mode: bool):
+                 owner: T.Type | None):
         self.c = c
         self.diags = c.diags
         self.sym = sym
         self.hfn = hfn
         self.owner = owner
-        self.const_mode = const_mode
         self.scope = R.LocalScope(None)
+        # Comptime contexts (phase 4a, decisions D-137, D-139): ``ct_all``:
+        # the whole body is comptime code (a comptime-only function), so
+        # its parameters and locals have values when it is evaluated;
+        # ``ct_floor``: the root scope of the comptime region being checked
+        # (a `comptime` block, a comptime argument, a constant's
+        # initializer, ...) -- a local declared above it is a run-time value
+        # there (C008), and a `return`, a `?`, or a `break` / `continue` to
+        # one of the loops outside it (``ct_loop_base``) would leave it
+        # (T024); the topics of the pipelines below ``ct_topic_base`` are
+        # run-time values too.  ``ct_param``: the comptime parameter whose
+        # argument is being checked (a C008 label).
+        self.ct_all = False
+        self.ct_floor: R.LocalScope | None = None
+        self.ct_loop_base = 0
+        self.ct_topic_base = 0
+        self.ct_param: Label | None = None
+        # The comptime argument being checked is in comptime code itself
+        # (a const initializer, a comptime-only function): its values are
+        # known only when that code runs, after the call is checked (D-144).
+        self.ct_param_in_ct = False
         self.unsafe_depth = 0
         if hfn is not None and hfn.is_unsafe:
             self.unsafe_depth = 1
@@ -3409,6 +3952,11 @@ class BodyChecker:
 
     def check_fn_body(self, body: ast.Block) -> hir.HBlock:
         assert self.hfn is not None
+        if self.sym is not None:
+            # An instance's comptime parameters are constants (D-142).
+            for bname, cv in self.sym.comptime_binds:
+                if bname != "_":
+                    self.scope.define(bname, cv)
         for p in self.hfn.params:
             self.c.ensure_error_sets(p.ty, p.span, False)  # `e: parse.Error` (D-124)
             if p.name != "_":  # `_` binds no name (D-133)
@@ -3429,56 +3977,131 @@ class BodyChecker:
             self.c.ensure_error_sets(rt, d.ret.span, True)
         return self.check_block(body, ret)
 
-    def const_value(self, decl: ast.ConstDecl) -> R.ConstValue:
-        """Fold a const initializer to an integer or bool constant."""
-        saved = self.const_mode
-        self.const_mode = True
-        first_diag = len(self.diags.items)
+    def const_value(self, decl: ast.ConstDecl, name: str) -> R.ConstValue:
+        """The value of a const initializer (module-level, associated or
+        local): one top-level comptime evaluation (spec 6.1; decisions
+        D-143).  An unannotated integer stays ``comptime_int`` (D-003), a
+        float is f64 (D-056); a typed operation whose check-time fold failed
+        on a no-panic obligation (`MIN8 / -1`, P003) gets the placeholder 0,
+        so its uses stay well typed (D-044)."""
+        saved = self.enter_ct_region()
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
         if decl.ty is not None:
             ty = self.eval_type(decl.ty)
             if is_err(ty):
-                self.const_mode = saved
+                self.leave_ct_region(saved)
                 return R.ConstValue("error", ERR)
             h = self.expr_to(decl.value, ty)
         else:
             h = self.operand_value(decl.value, None)
-        self.const_mode = saved
-        if is_err(h.ty):
-            return R.ConstValue("error", ERR)
-        if isinstance(h, hir.HIntLit):
-            return R.ConstValue("int", h.ty, int_value=h.value)
-        if (isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.ty, T.RangeType)
-                and isinstance(h.expr, hir.HIntLit)):
-            # `const SEVEN: Digit = 7`: an integer constant checked against
-            # the range once, here (T004 otherwise; decisions D-120).
-            return R.ConstValue("int", h.ty, int_value=h.expr.value)
-        if isinstance(h, hir.HFloatLit):
-            return R.ConstValue("float", h.ty, float_value=h.value)
-        if isinstance(h, hir.HBoolLit):
-            return R.ConstValue("bool", T.BOOL, bool_value=h.value)
-        if isinstance(h.ty, T.IntType) and self.only_obligations_since(first_diag):
-            # A typed operation sema could not fold because of a P error
-            # (`MIN8 / -1`): that error is the whole story.  The const gets
-            # the placeholder value 0 so its uses stay well typed (D-044).
-            return R.ConstValue("int", h.ty, int_value=0)
-        self.error("T015", "const initializer is not a compile-time integer, float or bool constant",
-                   decl.value.span, label="not a constant",
-                   help="there is no comptime interpreter yet; constants may be integers, floats, bools or types")
-        return R.ConstValue("error", ERR)
+        self.leave_ct_region(saved)
+        res = self.c.finish_comptime(h, first, errors_before, decl.value.span,
+                                     f"evaluating the constant `{name}`")
+        return result_const(res)
+
+    # -- comptime regions (phase 4a, decisions D-137, D-139) -----------------
+
+    def in_comptime(self) -> bool:
+        """The code being checked runs at compile time."""
+        return self.ct_all or self.ct_floor is not None
+
+    def enter_ct_region(self) -> tuple:
+        """Start checking a comptime region (a `comptime` block, a comptime
+        argument, a constant's initializer, ...): the locals declared so far
+        are run-time values in it.  Returns what ``leave_ct_region``
+        restores."""
+        n_locals = 0
+        if self.hfn is not None:
+            n_locals = len(self.hfn.locals)
+        saved = (self.ct_all, self.ct_floor, self.ct_loop_base, self.ct_topic_base, self.scope, n_locals,
+                 self.ct_param, self.ct_param_in_ct)
+        floor = R.LocalScope(self.scope)
+        self.scope = floor
+        self.ct_all = False
+        self.ct_floor = floor
+        self.ct_loop_base = len(self.loops)
+        self.ct_topic_base = len(self.topics)
+        return saved
+
+    def leave_ct_region(self, saved: tuple) -> None:
+        """The region's HIR is evaluated and replaced, so the locals it
+        declared are not the function's."""
+        self.ct_all = saved[0]
+        self.ct_floor = saved[1]
+        self.ct_loop_base = saved[2]
+        self.ct_topic_base = saved[3]
+        self.scope = saved[4]
+        self.ct_param = saved[6]
+        self.ct_param_in_ct = saved[7]
+        if self.hfn is not None:
+            del self.hfn.locals[saved[5]:]
+
+    def runtime_local(self, name: str) -> bool:
+        """The local ``name`` (found in ``self.scope``) is declared outside
+        the comptime region being checked, so it has no value at compile
+        time."""
+        if self.ct_floor is None:
+            return False
+        sc: R.LocalScope | None = self.scope
+        while sc is not None:
+            if name in sc.names:
+                return False
+            if sc is self.ct_floor:
+                return True
+            sc = sc.parent
+        return True
+
+    def report_runtime_value(self, what: str, decl: Span | None, span: Span) -> None:
+        """C008: a run-time value read in a comptime region (D-139)."""
+        sec: list[Label] = []
+        if decl is not None:
+            sec.append(Label(decl, f"{what} declared here"))
+        if self.ct_param is not None:
+            sec.append(self.ct_param)
+        if self.ct_param is not None and self.ct_param_in_ct:
+            # A local of comptime code: it has a value only when that code
+            # runs, but a comptime argument selects the instance when the
+            # call is checked (D-142, D-144).
+            self.error("C008", f"{what} is not known when this call is checked", span,
+                       label="known only while the compile-time code around it runs", secondary=sec,
+                       notes=["a comptime argument is evaluated when the call is checked, before the comptime code "
+                              "that contains the call runs, so it cannot be a value that code computes"],
+                       help="pass a constant, a literal or a comptime parameter, or make the parameter a run-time "
+                            "one (decisions D-142, D-144)")
+            return
+        self.error("C008", f"{what} is a run-time value; it is not known at compile time", span,
+                   label="not known at compile time", secondary=sec,
+                   help="compile-time code can use constants, comptime parameters and its own locals; pass the "
+                        "value as an argument at run time instead (decisions D-139)")
+
+    def comptime_exit_error(self, what: str, span: Span) -> None:
+        """T024: ``what`` would leave the comptime region being checked."""
+        self.error("T024", f"{what} cannot leave a `comptime` block", span,
+                   label="jumps out of the compile-time evaluation",
+                   help="a `comptime` block (and a constant's initializer) is evaluated on its own at compile time, "
+                        "so control flow must stay inside it (decisions D-137)")
+
+    def runtime_type(self, ty: T.Type, span: Span, what: str, always: bool = False) -> T.Type:
+        """``ty`` in a run-time position: C008 for a comptime-only type
+        (``comptime_int`` / ``comptime_float``) outside comptime code --
+        ``always`` also inside it (a closure's call function is always
+        lowered)."""
+        if is_err(ty) or (self.in_comptime() and not always) or not contains_comptime_only(ty):
+            return ty
+        where = " in run-time code"
+        if always:
+            where = " (a closure's call function is compiled for run time)"
+        self.error("C008", f"{what} cannot have the comptime-only type `{ty}`{where}", span,
+                   label="a comptime-only type",
+                   help="a value of this type exists only at compile time; give it a run-time type such as `i64`, "
+                        "or compute it in a `comptime` block (decisions D-137)")
+        return ERR
 
     def only_obligations_since(self, first: int) -> bool:
         """True if at least one error was reported since ``diags.items[first]``
         and all of them are no-panic obligations P001-P004 (D-044)."""
-        found = False
-        i = first
-        while i < len(self.diags.items):
-            d = self.diags.items[i]
-            if d.severity == "error":
-                if d.code != "P001" and d.code != "P002" and d.code != "P003" and d.code != "P004":
-                    return False
-                found = True
-            i += 1
-        return found
+        return obligations_only(self.diags, first)
 
     # -- coercion ------------------------------------------------------------
 
@@ -3509,6 +4132,11 @@ class BodyChecker:
                     self.error("T004", f"integer {h.value} does not fit in `{target}`", h.span,
                                label=f"out of range for `{target}` ({range_text(target)})")
                 return hir.HIntLit(target, h.span, h.value)
+            if isinstance(target, T.IntType):
+                # A `comptime_int` known only when comptime code runs (a call
+                # of a comptime-only function, a comptime local): checked
+                # against `target` then (C009, decisions D-137).
+                return hir.HCoerce(target, h.span, h, "comptime_int")
             help = None
             if isinstance(target, T.FloatType) and isinstance(h, hir.HIntLit):
                 help = f"write a float literal: `{h.value}.0` (decisions D-056)"
@@ -3518,6 +4146,8 @@ class BodyChecker:
         if is_comptime_float(src):
             if isinstance(target, T.FloatType) and isinstance(h, hir.HFloatLit):
                 return self.float_lit_to(h, target, h.span)
+            if isinstance(target, T.FloatType):
+                return hir.HCoerce(target, h.span, h, "comptime_float")  # rounded when evaluated (D-137)
             self.error("T001", f"mismatched types: expected `{target}`, found float constant", h.span,
                        label=f"expected `{target}`")
             return h
@@ -3604,6 +4234,12 @@ class BodyChecker:
             return hir.HCoerce(target, h.span, hir.HIntLit(base, h.span, h.value, h.is_char), "range")
         if src == base:
             return hir.HCoerce(target, h.span, h, "range", True)
+        if is_comptime_int(src) and self.in_comptime():
+            # A `comptime_int` known when comptime code runs (a call of a
+            # comptime-only function, a comptime local): checked against the
+            # base type, then the range, when evaluated (C009, D-137, D-144).
+            inner = hir.HCoerce(base, h.span, h, "comptime_int")
+            return hir.HCoerce(target, h.span, inner, "range", True)
         return None
 
     def coerces_to(self, h: hir.HExpr, target: T.Type) -> bool:
@@ -3626,11 +4262,13 @@ class BodyChecker:
         if isinstance(target, T.RangeType):
             if isinstance(h, hir.HIntLit) and (is_comptime_int(src) or src == target.base):
                 return True
+            if is_comptime_int(src) and self.in_comptime():
+                return True  # checked when evaluated (D-144)
             return src == target.base
         if is_comptime_int(src):
-            return isinstance(target, T.IntType) and isinstance(h, hir.HIntLit)
+            return isinstance(target, T.IntType)
         if is_comptime_float(src):
-            return isinstance(target, T.FloatType) and isinstance(h, hir.HFloatLit)
+            return isinstance(target, T.FloatType)
         if is_null(src):
             return isinstance(target, T.RawPtrType) and target.nullable
         if (isinstance(src, T.RefType) and isinstance(target, T.RefType) and src.mut
@@ -3716,7 +4354,13 @@ class BodyChecker:
 
     def materialize(self, h: hir.HExpr, expected: T.Type | None) -> hir.HExpr:
         """Give a ``comptime_int`` constant a runtime type: ``expected`` if it is
-        an integer type, else ``i32`` (decisions D-003)."""
+        an integer type, else ``i32`` (decisions D-003).  In comptime code a
+        ``comptime_int`` that is not a literal (a comptime-only call, a
+        comptime local) stays one (decisions D-137)."""
+        if (self.in_comptime() and (is_comptime_int(h.ty) or is_comptime_float(h.ty))
+                and not isinstance(h, hir.HIntLit) and not isinstance(h, hir.HFloatLit)
+                and expected is None):
+            return h
         if is_comptime_int(h.ty):
             if isinstance(expected, T.IntType) or isinstance(expected, T.RangeType):
                 return self.coerce(h, expected)
@@ -3886,13 +4530,6 @@ class BodyChecker:
     # -- expressions ---------------------------------------------------------
 
     def check_expr(self, e: ast.Expr, expected: T.Type | None) -> hir.HExpr:
-        if self.const_mode and not isinstance(e, (ast.IntLit, ast.BoolLit, ast.CharLit, ast.Name,
-                                                   ast.Paren, ast.Field, ast.Unary, ast.Binary,
-                                                   ast.Cast, ast.FloatLit)):
-            self.error("T015", "this expression is not a compile-time constant", e.span,
-                       label="not a constant",
-                       help="checkpoint 1 folds only integer and bool expressions (no comptime interpreter yet)")
-            return self.err_expr(e.span)
         if isinstance(e, ast.IntLit):
             return self.check_int_lit(e, False)
         if isinstance(e, ast.FloatLit):
@@ -3915,6 +4552,8 @@ class BodyChecker:
             return self.check_slice(e)
         if isinstance(e, ast.BuiltinCall) and e.name == "bit_cast":
             return self.check_bit_cast(e)
+        if isinstance(e, ast.BuiltinCall) and e.name in CT.COMPTIME_BUILTINS:
+            return self.check_comptime_builtin(e)
         if isinstance(e, ast.Name) and self.is_builtin_variant(e.ident):
             return self.check_builtin_ctor(e.ident, None, e.span, e.span, expected)
         if isinstance(e, ast.DotName) and e.ident is not None and e.elems is None:
@@ -3945,6 +4584,8 @@ class BodyChecker:
         if isinstance(e, ast.Block):
             if (len(e.stmts) == 0 and e.tail is None and not e.is_unsafe and not e.is_comptime):
                 return hir.HVoidLit(T.VOID, e.span)
+            if e.is_comptime and not self.in_comptime():
+                return self.check_comptime_block(e, expected, None)
             return self.check_block(e, expected)
         if isinstance(e, ast.If):
             return self.check_if(e, expected)
@@ -4025,6 +4666,14 @@ class BodyChecker:
         return lit
 
     def const_to_expr(self, v: R.ConstValue, span: Span, name: str) -> hir.HExpr:
+        if v.kind == "value" and v.ty is not None:
+            if not self.in_comptime() and contains_comptime_only(v.ty):
+                self.error("C008", f"the constant `{name}` has the comptime-only type `{v.ty}`, so it cannot be "
+                           "used at run time", span, label="a value that exists only at compile time",
+                           help="read it in comptime code and keep a run-time part of it in another constant: "
+                                f"`const N: i64 = {name}.0` (decisions D-137, D-144)")
+                return self.err_expr(span)
+            return self.c.const_value_hir(v, span)  # phase 4a, decisions D-140
         if v.kind == "int" and isinstance(v.ty, T.RangeType):
             # A constant of a `Range` type: its integer, known in range (D-120).
             return hir.HCoerce(v.ty, span, hir.HIntLit(v.ty.base, span, v.int_value), "range")
@@ -4044,12 +4693,16 @@ class BodyChecker:
             return self.topic_ref(e.span)
         entry = self.scope.lookup(name)
         if isinstance(entry, hir.HLocal):
-            if self.const_mode:
-                self.error("T015", f"`{name}` is a runtime value, not a compile-time constant", e.span,
-                           label="not a constant")
+            if self.runtime_local(name):
+                self.report_runtime_value(f"`{name}`", entry.span, e.span)
                 return self.err_expr(e.span)
             return hir.HLocalRef(entry.ty, e.span, entry)
         if isinstance(entry, CaptureEntry):
+            if self.runtime_local(name):
+                # A capture is a run-time value of the closure (D-139):
+                # named as written, not as the closure's hidden receiver.
+                self.report_runtime_value(f"the capture `{name}`", entry.decl_span, e.span)
+                return self.err_expr(e.span)
             return self.capture_expr(entry, e.span)
         if isinstance(entry, Uncaptured):
             self.report_uncaptured(entry, e.span)
@@ -4064,6 +4717,12 @@ class BodyChecker:
             return self.symbol_value(sym, e.span, name)
         if name in T.PRIMITIVES:
             self.error("N006", f"expected a value, found type `{name}`", e.span, label="this is a type")
+            return self.err_expr(e.span)
+        sig = self.c.sig_param_spans
+        if self.hfn is None and sig is not None and name in sig:
+            # A type in a signature naming an earlier (run-time) parameter:
+            # `fn f(n: usize, a: [n]u8)` (D-139, D-144).
+            self.report_runtime_value(f"the parameter `{name}`", sig[name], e.span)
             return self.err_expr(e.span)
         self.error("N001", f"cannot find value `{name}` in this scope", e.span, label="not found")
         return self.err_expr(e.span)
@@ -4309,8 +4968,16 @@ class BodyChecker:
         """A Charmi function named without a call is a `fn` value
         (decisions D-090).  `unsafe fn`s (a `fn` type is safe to call) and
         the entry point `main` are not."""
-        if self.const_mode:
-            self.error("T015", f"function `{text}` is not a compile-time constant", span, label="not a constant")
+        if not self.c.ensure_declared(sym, span):
+            return self.err_expr(span)
+        if sym.is_template or sym.comptime_only:
+            why = "it has `comptime` parameters"
+            if sym.comptime_only:
+                why = f"it returns the comptime-only type `{sym.hfn.ret if sym.hfn is not None else '?'}`"
+            self.error("T015", f"`{text}` cannot be used as a function value: {why}", span,
+                       label="not a function value",
+                       help="call it directly; a `fn` value is called at run time, but this function exists only "
+                            "at compile time or through its instances (decisions D-090, D-142)")
             return self.err_expr(span)
         hfn = sym.hfn
         if hfn is None:
@@ -4347,8 +5014,9 @@ class BodyChecker:
             return None
         assert isinstance(t, (T.StructType, T.EnumType))
         asym = t.assoc.get("call")
-        if isinstance(asym, R.FnSymbol) and asym.self_kind is not None and asym.hfn is not None:
-            return asym
+        if isinstance(asym, R.FnSymbol) and self.c.ensure_declared(asym, None):
+            if asym.self_kind is not None and asym.hfn is not None:
+                return asym
         return None
 
     def is_callable_type(self, t: T.Type) -> bool:
@@ -4507,9 +5175,6 @@ class BodyChecker:
         constants.  The call takes ``self: Self`` if the closure is linear
         (callable once), ``&mut Self`` if a capture holds a ``&mut``, else
         ``&Self``; a closure without captures has no receiver at all."""
-        if self.const_mode or self.hfn is None:
-            self.error("T015", "a closure is not a compile-time constant", e.span, label="not a constant")
-            return self.err_expr(e.span)
         names: dict[str, Span] = {}
         fields: list[T.StructField] = []
         values: list[hir.HExpr] = []
@@ -4522,6 +5187,10 @@ class BodyChecker:
                 continue
             names[cap.name] = name_span
             h = self.check_capture(cap, name_span)
+            if not is_err(h.ty) and contains_comptime_only(h.ty):
+                self.runtime_type(h.ty, name_span, f"the capture `{cap.name}`", True)
+                failed.append(cap.name)
+                continue
             if is_err(h.ty):
                 failed.append(cap.name)
                 continue
@@ -4532,8 +5201,11 @@ class BodyChecker:
         pnames: dict[str, Span] = {}
         for p in e.params:
             if p.is_comptime:
-                self.error("T015", "`comptime` parameters arrive in phase 4", p.span)
-            pt = self.eval_type(p.ty)
+                self.error("T015", "a closure cannot take `comptime` parameters", p.span,
+                           label="not supported",
+                           help="a closure is a value called at run time; declare a function with the `comptime` "
+                                "parameter instead (decisions D-142)")
+            pt = self.runtime_type(self.eval_type(p.ty), p.ty.span, f"the closure parameter `{p.name}`", True)
             self.c.check_type_size(pt, p.ty.span)
             first = pnames.get(p.name)
             if first is None:
@@ -4548,7 +5220,7 @@ class BodyChecker:
             ptypes.append(pt)
         ret: T.Type = T.VOID
         if e.ret is not None:
-            ret = self.eval_type(e.ret)
+            ret = self.runtime_type(self.eval_type(e.ret), e.ret.span, "a closure's result", True)
             self.c.check_type_size(ret, e.ret.span)
         st = T.StructType(name=closure_type_name(e.span), fields=fields, span=e.span, module=self.c.scope)
         if not self.c.check_type_size(st, e.span):
@@ -4561,7 +5233,9 @@ class BodyChecker:
         elif T.contains_mut_ref(st):
             kind = "mut"
         self.c.closure_count += 1
-        base_sym = self.hfn.symbol
+        base_sym = "charmi.comptime"  # a closure in a constant (phase 4a)
+        if self.hfn is not None:
+            base_sym = self.hfn.symbol
         if base_sym == "main":
             base_sym = "charmi.main"
         symbol = base_sym + ".{closure#" + str(self.c.closure_count) + "}"
@@ -4595,7 +5269,7 @@ class BodyChecker:
         self.c.closure_fns.append(cfn)
         # The body, in a checker of its own: no enclosing loops, defers or
         # locals; `unsafe` context is lexical.
-        bc = BodyChecker(self.c, None, cfn, self.owner, False)
+        bc = BodyChecker(self.c, None, cfn, self.owner)
         if self.unsafe_depth > 0:
             bc.unsafe_depth = 1
             cfn.unsafe_context = True  # its calls are written in `unsafe` code (D-127)
@@ -4939,10 +5613,17 @@ class BodyChecker:
         return ok
 
     def finish_fn_call(self, e: ast.Call, sym: R.FnSymbol, pre: list[hir.HExpr]) -> hir.HExpr:
+        if not self.c.ensure_declared(sym, e.span):
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if sym.is_template:
+            return self.check_template_call(e, sym, pre)
         hfn = sym.hfn
         if hfn is None:
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        if sym.comptime_only and not self.in_comptime():
+            return self.comptime_only_call(e, sym, hfn, pre)
         if not self.ensure_signature_sets(sym, e.span, self.pending_call is e):
             # T031: the arguments are checked for their own errors, against
             # no type (`helper(error.A)` reports nothing more; D-124).
@@ -4957,7 +5638,161 @@ class BodyChecker:
         args = self.check_args(e, sym.qual_name, params, False, pre)
         return hir.HCall(hfn.ret, e.span, hfn, args)
 
+    def comptime_only_call(self, e: ast.Call, sym: R.FnSymbol, hfn: hir.HFunction,
+                           pre: list[hir.HExpr]) -> hir.HExpr:
+        """A call of a comptime-only function in run-time code (decisions
+        D-137): its arguments are a comptime region (they must be known at
+        compile time, C008), the call is one top-level evaluation, and its
+        value replaces it.  (Inside comptime code the call is part of the
+        enclosing evaluation.)"""
+        saved = self.enter_ct_region()
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        params = [p.ty for p in hfn.params]
+        args = self.check_args(e, sym.qual_name, params, False, pre)
+        self.leave_ct_region(saved)
+        call = hir.HCall(hfn.ret, e.span, hfn, args)
+        res = self.c.finish_comptime(call, first, errors_before, e.span,
+                                     f"evaluating this call of the comptime-only `{sym.qual_name}`")
+        if not res.ok:
+            return self.err_expr(e.span)
+        return self.runtime_value_hir(res, e.span, f"the result of `{sym.qual_name}`")
+
+    def check_template_call(self, e: ast.Call, sym: R.FnSymbol, pre: list[hir.HExpr]) -> hir.HExpr:
+        """A call of a function with ``comptime`` parameters (spec 6.1 rule
+        1; decisions D-142): every comptime argument is one top-level
+        evaluation (C008 if it is not known at compile time, with a label at
+        the parameter), coerced to the parameter's type (evaluated where the
+        function is declared, earlier comptime parameters bound); the values
+        select -- or make -- the instance, whose run-time parameters take the
+        other arguments."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        call_first = len(self.diags.items)
+        call_errors = self.diags.error_count()
+        total = len(pre) + len(e.args)
+        if total != len(d.params):
+            want = len(d.params) - len(pre)
+            given = total - len(pre)
+            plural = "" if want == 1 else "s"
+            self.error("T002", f"`{sym.qual_name}` takes {want} argument{plural} but {given} "
+                       f"{'was' if given == 1 else 'were'} given", e.span, label=f"expected {want} argument{plural}")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if sym.body_errors:
+            self.infer_unused_args(e.args)  # its declaration was reported (T015)
+            return self.err_expr(e.span)
+        scope = R.LocalScope(None)
+        binds: list[tuple[str, R.ConstValue]] = []
+        canon: list[str] = []
+        shown: list[str] = []
+        sig_parts: list[str] = []
+        runtime: list[ast.Expr] = []
+        ok = True
+        i = 0
+        while i < len(d.params):
+            p = d.params[i]
+            if i < len(pre):
+                i += 1
+                continue
+            a = e.args[i - len(pre)]
+            if not p.is_comptime:
+                runtime.append(a)
+                i += 1
+                continue
+            prev = self.c.enter(sym.module)
+            pty = self.c.eval_type(p.ty, sym.owner, scope)
+            self.c.leave(prev)
+            if is_err(pty) or not self.c.check_comptime_param_type(pty, p.ty.span):
+                self.expr_infer(a)
+                ok = False
+                i += 1
+                continue
+            outer_ct = self.in_comptime()
+            saved = self.enter_ct_region()
+            self.ct_param = Label(p.name_span, f"the comptime parameter `{p.name}`")
+            self.ct_param_in_ct = outer_ct
+            first = len(self.diags.items)
+            errors_before = self.diags.error_count()
+            h = self.arg_to(a, pty)
+            self.leave_ct_region(saved)
+            res = self.c.finish_comptime(h, first, errors_before, a.span,
+                                         f"evaluating the comptime argument `{p.name}`")
+            if not res.ok or res.placeholder:
+                ok = False
+                i += 1
+                continue
+            cv = result_const(res)
+            cv.is_param = True  # shadowable like a parameter (D-144)
+            binds.append((p.name, cv))
+            if p.name != "_":
+                scope.define(p.name, cv)
+            canon.append(p.name + "=" + CT.canonical_text(res.value, res.ty))
+            shown.append(p.name + " = " + CT.display_text(res.value, res.ty))
+            sig_parts.append(f"comptime {p.name}: {pty} = {CT.display_text(res.value, res.ty)}")
+            i += 1
+        if not ok:
+            for a in runtime:
+                self.expr_infer(a)
+            return self.err_expr(e.span)
+        display = sym.qual_name + "(" + ", ".join(shown) + ")"
+        inst = self.c.instantiate(sym, binds, ",".join(canon), display, e.span)
+        if inst is None or inst.hfn is None:
+            for a in runtime:
+                self.expr_infer(a)
+            return self.err_expr(e.span)
+        hfn = inst.hfn
+        self.record_instance_call(e, d, sig_parts, hfn, sym)
+        if not self.ensure_signature_sets(inst, e.span, self.pending_call is e):
+            for a in runtime:
+                self.expr_to(a, ERR)
+            return self.err_expr(e.span)
+        if d.is_unsafe:
+            self.require_unsafe(f"call to unsafe function `{sym.qual_name}`", e.span)
+        args = list(pre)
+        k = len(pre)
+        for a in runtime:
+            if k < len(hfn.params):
+                args.append(self.arg_to(a, hfn.params[k].ty))
+            else:
+                args.append(self.expr_infer(a))
+            k += 1
+        call = hir.HCall(hfn.ret, e.span, hfn, args)
+        if inst.comptime_only and not self.in_comptime():
+            res2 = self.c.finish_comptime(call, call_first, call_errors, e.span,
+                                          f"evaluating this call of the comptime-only `{display}`")
+            if not res2.ok:
+                return self.err_expr(e.span)
+            return self.runtime_value_hir(res2, e.span, f"the result of `{display}`")
+        return call
+
+    def record_instance_call(self, e: ast.Call, d: ast.FnDecl, comptime_parts: list[str], hfn: hir.HFunction,
+                             sym: R.FnSymbol) -> None:
+        """The instance signature of this call, for hovers (D-142)."""
+        callee = unparen(e.callee)
+        name_span = callee.span
+        if isinstance(callee, ast.Field):
+            name_span = callee.name_span
+        parts: list[str] = []
+        k = 0
+        r = 0
+        for p in d.params:
+            if p.is_comptime:
+                if k < len(comptime_parts):
+                    parts.append(comptime_parts[k])
+                k += 1
+            else:
+                if r < len(hfn.params):
+                    parts.append(f"{p.name}: {hfn.params[r].ty}")
+                r += 1
+        sig = "fn " + sym.qual_name + "(" + ", ".join(parts) + ")"
+        if not is_void(hfn.ret):
+            sig = sig + " " + str(hfn.ret)
+        self.c.instance_calls.append((name_span, sig))
+
     def finish_extern_call(self, e: ast.Call, sym: R.ExternFnSymbol) -> hir.HExpr:
+        if sym.hext is None:
+            self.c.declare_extern(sym)  # on demand (a constant calling it, D-143)
         hext = sym.hext
         if hext is None:
             self.infer_unused_args(e.args)
@@ -5098,6 +5933,9 @@ class BodyChecker:
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         self.c.check_assoc_visible(st, asym, callee.name_span)
+        if not self.c.ensure_declared(asym, e.span):
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
         if asym.self_kind is None:
             self.error("T017", self.not_a_method_message(asym), callee.name_span, label="not a method",
                        help=f"call it as `{st}.{callee.name}(...)`; methods take `self: Self`, "
@@ -5243,6 +6081,8 @@ class BodyChecker:
             return None
         if isinstance(h, hir.HDeref):
             bt = h.base.ty
+            if isinstance(h.base, hir.HStatic):
+                return f"`{path_str(h)}` is a constant (read-only static data)"
             if isinstance(bt, T.RefType):
                 if bt.mut:
                     # Writing through a `&mut` needs unique access to the
@@ -5984,10 +6824,6 @@ class BodyChecker:
         return self.err_expr(e.span)
 
     def check_borrow(self, e: ast.Unary, mut: bool, expected: T.Type | None) -> hir.HExpr:
-        if self.const_mode:
-            self.error("T015", "this expression is not a compile-time constant", e.span,
-                       label="not a constant")
-            return self.err_expr(e.span)
         hint = None
         if isinstance(expected, T.RefType):
             hint = expected.pointee
@@ -6013,10 +6849,6 @@ class BodyChecker:
         return hir.HAddrOf(T.RefType(h.ty, mut), e.span, h, mut)
 
     def check_deref(self, e: ast.Unary) -> hir.HExpr:
-        if self.const_mode:
-            self.error("T015", "this expression is not a compile-time constant", e.span,
-                       label="not a constant")
-            return self.err_expr(e.span)
         h = self.check_expr(e.operand, None)
         t = h.ty
         if is_err(t):
@@ -6437,6 +7269,10 @@ class BodyChecker:
         0).  Every other shift is the range analysis' obligation (P004;
         decisions D-113, D-114)."""
         name = SHIFT_OPS[op]
+        if (is_comptime_int(l.ty) and is_comptime_int(r.ty)
+                and (not isinstance(l, hir.HIntLit) or not isinstance(r, hir.HIntLit))):
+            # Comptime integers known only when comptime code runs (D-137).
+            return hir.HBinary(T.COMPTIME_INT, span, name, l, r, op_span)
         if is_comptime_int(l.ty) and is_comptime_int(r.ty):
             assert isinstance(l, hir.HIntLit) and isinstance(r, hir.HIntLit)
             amount = r.value
@@ -6535,6 +7371,18 @@ class BodyChecker:
         """``h as target`` for a typed ``h``: lossless conversions only
         (spec 5.2; decisions D-025, D-056, D-060, D-062)."""
         src = h.ty
+        if (isinstance(src, T.IntType) and is_comptime_int(target)) or (isinstance(src, T.FloatType)
+                                                                       and is_comptime_float(target)):
+            # Into the comptime numbers: lossless, and only in comptime code
+            # (C008 elsewhere, decisions D-137).
+            if not self.in_comptime():
+                self.runtime_type(target, e.ty.span, "an `as` conversion")
+                return self.err_expr(e.span)
+            if isinstance(h, hir.HIntLit):
+                return hir.HIntLit(target, e.span, h.value)
+            if isinstance(h, hir.HFloatLit):
+                return hir.HFloatLit(target, e.span, h.value)
+            return hir.HCast(target, e.span, h)
         if isinstance(src, T.IntType) and isinstance(target, T.IntType):
             rt = range_source(h)
             if (not lossless_widening(src, target) and rt is not None and target.contains(rt.lo)
@@ -6708,22 +7556,26 @@ class BodyChecker:
         return hir.HArrayLit(T.ArrayType(elem_ty, n), e.span, out)
 
     def const_usize(self, e: ast.Expr, what: str) -> int:
-        """A compile-time ``usize`` operand (array repetition count); -1 after
-        an error."""
+        """A ``usize`` operand known at compile time (an array repetition
+        count: one top-level evaluation, decisions D-143); -1 after an error
+        (a run-time value is C008)."""
+        saved = self.enter_ct_region()
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
         h = self.operand_value(e, T.USIZE)
-        if is_err(h.ty):
+        self.leave_ct_region(saved)
+        res = self.c.finish_comptime(h, first, errors_before, e.span, f"evaluating this {what}")
+        if not res.ok:
             return -1
-        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or h.ty == T.USIZE):
-            if not T.USIZE.contains(h.value):
-                self.error("T004", f"{what} {h.value} does not fit in `usize`", e.span,
+        if is_int_value(res.value) and (is_comptime_int(res.ty) or res.ty == T.USIZE):
+            assert isinstance(res.value, int)
+            if not T.USIZE.contains(res.value):
+                self.error("T004", f"{what} {res.value} does not fit in `usize`", e.span,
                            label=f"out of range for `usize` ({range_text(T.USIZE)})")
                 return -1
-            return h.value
-        found = f"`{h.ty}`"
-        if h.ty == T.USIZE:
-            found = "a runtime `usize` value"
-        self.error("T001", f"{what} must be a compile-time `usize` constant, found {found}", e.span,
-                   label="expected a `usize` constant")
+            return res.value
+        self.error("T001", f"{what} must be a `usize` known at compile time, found `{res.ty}`", e.span,
+                   label="expected a `usize`")
         return -1
 
     def check_repeat(self, e: ast.Binary, expected: T.Type | None) -> hir.HExpr:
@@ -6965,6 +7817,108 @@ class BodyChecker:
             return h
         return hir.HBitCast(target, e.span, h)
 
+    # -- comptime-only builtins (phase 4a, decisions D-138, D-141) ------------
+
+    def check_comptime_builtin(self, e: ast.BuiltinCall) -> hir.HExpr:
+        """``@set_eval_quota(n)``, ``@comptime_alloc(T, n)``,
+        ``@comptime_free(p)``, ``@comptime_slice(p, n)``.  The allocator
+        builtins exist only in comptime code (C008 elsewhere, so they never
+        reach lowering); ``@set_eval_quota`` in run-time code checks that
+        ``n`` is known at compile time and stays in the HIR with ``n`` as a
+        literal: lowering drops it, and it raises the quota when comptime
+        code calls the function (decisions D-141, D-144)."""
+        name = e.name
+        want = 2
+        if name == "set_eval_quota" or name == "comptime_free":
+            want = 1
+        if len(e.args) != want or len(e.kwargs) != 0:
+            forms = {"set_eval_quota": "@set_eval_quota(n)", "comptime_alloc": "@comptime_alloc(T, n)",
+                     "comptime_free": "@comptime_free(p)", "comptime_slice": "@comptime_slice(p, n)"}
+            self.error("T002", f"`@{name}` takes {want} argument{'' if want == 1 else 's'}: `{forms[name]}`",
+                       e.span, label=f"expected {want} argument{'' if want == 1 else 's'}")
+            for a in e.args:
+                if not self.c.is_type_like(a, self.owner, self.scope):
+                    self.expr_infer(a)
+            return self.err_expr(e.span)
+        if name == "set_eval_quota":
+            return self.check_set_eval_quota(e)
+        if not self.in_comptime():
+            self.error("C008", f"`@{name}` is only available in compile-time code", e.span,
+                       label="run-time code",
+                       help="the comptime allocator's memory is gone at run time; use it in a `comptime` block, a "
+                            "constant's initializer or a comptime-only function (decisions D-138)")
+            for a in e.args:
+                if not self.c.is_type_like(a, self.owner, self.scope):
+                    self.expr_infer(a)
+            return self.err_expr(e.span)
+        if name == "comptime_alloc":
+            elem = self.eval_type(e.args[0])
+            n = self.expr_to(e.args[1], T.USIZE)
+            if is_err(elem) or is_err(n.ty):
+                return self.err_expr(e.span)
+            return hir.HComptimeBuiltin(T.RawPtrType(elem, True, False), e.span, name, [n], elem)
+        p = self.operand_value(e.args[0], None)
+        if is_err(p.ty):
+            if name == "comptime_slice":
+                self.expr_infer(e.args[1])
+            return self.err_expr(e.span)
+        pt = p.ty
+        if not isinstance(pt, T.RawPtrType) or pt.nullable:
+            self.error("T001", f"`@{name}` takes a raw pointer from `@comptime_alloc`, found `{pt}`", p.span,
+                       label="expected `*mut T`")
+            if name == "comptime_slice":
+                self.expr_infer(e.args[1])
+            return self.err_expr(e.span)
+        if name == "comptime_free":
+            return hir.HComptimeBuiltin(T.VOID, e.span, name, [p], None)
+        n = self.expr_to(e.args[1], T.USIZE)
+        if is_err(n.ty):
+            return self.err_expr(e.span)
+        return hir.HComptimeBuiltin(T.SliceType(pt.pointee, False), e.span, name, [p, n], None)
+
+    def check_set_eval_quota(self, e: ast.BuiltinCall) -> hir.HExpr:
+        """``@set_eval_quota(n)`` (spec 6.1; decisions D-141): ``n`` an
+        integer known at compile time in ``[0, u64.MAX]``."""
+        arg = e.args[0]
+        if self.in_comptime():
+            n = self.operand_value(arg, None)
+            if is_err(n.ty):
+                return self.err_expr(e.span)
+            if not (is_int(n.ty) or is_comptime_int(n.ty)):
+                self.error("T001", f"`@set_eval_quota` takes an integer, found `{n.ty}`", n.span,
+                           label="expected an integer")
+                return self.err_expr(e.span)
+            if isinstance(n, hir.HIntLit) and (n.value < 0 or n.value > T.U64.max):
+                self.error("T004", f"the eval quota {n.value} is outside [0, {T.U64.max}]", n.span,
+                           label="out of range")
+                return self.err_expr(e.span)
+            return hir.HComptimeBuiltin(T.VOID, e.span, "set_eval_quota", [n], None)
+        saved = self.enter_ct_region()
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        n = self.operand_value(arg, None)
+        self.leave_ct_region(saved)
+        if is_err(n.ty):
+            return self.err_expr(e.span)
+        if not (is_int(n.ty) or is_comptime_int(n.ty)):
+            self.error("T001", f"`@set_eval_quota` takes an integer, found `{n.ty}`", n.span,
+                       label="expected an integer")
+            return self.err_expr(e.span)
+        res = self.c.finish_comptime(n, first, errors_before, arg.span, "evaluating this eval quota")
+        if not res.ok:
+            return self.err_expr(e.span)
+        if not is_int_value(res.value):
+            return self.err_expr(e.span)
+        assert isinstance(res.value, int)
+        if res.value < 0 or res.value > T.U64.max:
+            self.error("T004", f"the eval quota {res.value} is outside [0, {T.U64.max}]", arg.span,
+                       label="out of range")
+            return self.err_expr(e.span)
+        # Kept in the HIR: a no-op at run time (lowering drops it), but it
+        # raises the quota when comptime code calls this function (D-144).
+        return hir.HComptimeBuiltin(T.VOID, e.span, "set_eval_quota", [hir.HIntLit(T.U64, arg.span, res.value)],
+                                    None)
+
     # -- struct literals -----------------------------------------------------
 
     def check_struct_lit(self, e: ast.StructLit) -> hir.HExpr:
@@ -7082,8 +8036,11 @@ class BodyChecker:
         ``??`` on that ``?T`` and ``expected`` is its payload ``T``: a tail
         value of exactly type ``?T`` is kept, making the block a ``?T``
         (``check_alt``, decisions D-111)."""
-        if b.is_comptime:
-            self.error("T015", "feature not supported yet: `comptime` blocks arrive in phase 4", b.span)
+        if b.is_comptime and not self.in_comptime():
+            ch = self.check_comptime_block(b, expected, alt_opt)
+            if isinstance(ch, hir.HBlock):
+                return ch
+            return hir.HBlock(ch.ty, b.span, [], ch, b.end_span, False)
         saved_scope = self.scope
         self.scope = R.LocalScope(saved_scope)
         if b.is_unsafe:
@@ -7145,6 +8102,43 @@ class BodyChecker:
         self.block_defers.pop()
         self.scope = saved_scope
         return hir.HBlock(ty, b.span, stmts, tail, b.end_span, b.is_unsafe)
+
+    def check_comptime_block(self, b: ast.Block, expected: T.Type | None, alt_opt: T.Type | None) -> hir.HExpr:
+        """``comptime { ... }`` / ``comptime expr`` in run-time code (spec
+        6.1, decisions D-040, D-137): checked as a comptime region, then
+        evaluated once (per function instance) and replaced by its value as
+        run-time HIR (``comptime.to_hir``), in a block so it is no place.
+        A ``comptime_int`` / ``comptime_float`` value is the bare literal,
+        which coerces like any constant (`let x = comptime { a }` is an
+        `i32`, D-003); a value of another comptime-only type is C008
+        (D-144).  Inside comptime code it is an ordinary block, part of the
+        enclosing evaluation."""
+        saved = self.enter_ct_region()
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        h = self.check_block(b, expected, alt_opt)
+        self.leave_ct_region(saved)
+        res = self.c.finish_comptime(h, first, errors_before, b.span, "evaluating this `comptime` block")
+        if not res.ok:
+            return hir.HBlock(ERR, b.span, [], None, b.end_span, False)
+        value_hir = self.runtime_value_hir(res, b.span, "the value of this `comptime` block")
+        if bare_comptime_scalar(value_hir.ty):
+            return value_hir
+        return hir.HBlock(value_hir.ty, b.span, [], value_hir, b.end_span, False)
+
+    def runtime_value_hir(self, res: "CtResult", span: Span, what: str) -> hir.HExpr:
+        """The frozen value of a top-level evaluation made in run-time code
+        (a `comptime` block, a run-time call of a comptime-only function) as
+        run-time HIR; C008 when its type holds a comptime-only type other
+        than a bare ``comptime_int`` / ``comptime_float`` (those become
+        literals), e.g. `(comptime_int, u32)` (decisions D-144)."""
+        if not bare_comptime_scalar(res.ty) and contains_comptime_only(res.ty):
+            self.error("C008", f"{what} has the comptime-only type `{res.ty}`, so it cannot be used at run time",
+                       span, label="a value that exists only at compile time",
+                       help="use it in comptime code (a `const` initializer, a `comptime` block) and pass a "
+                            "run-time value out of it, such as one of its integers (decisions D-137, D-144)")
+            return self.err_expr(span)
+        return self.c.value_hir(res.value, res.ty, span)
 
     def stmt_diverges(self, s: hir.HStmt) -> bool:
         return stmt_always_diverges(s)
@@ -7587,6 +8581,11 @@ class BodyChecker:
                    help="a deferred block runs while its scope is being left, so it must run to its end; "
                         "move the early exit out of the `defer` (decisions D-081)")
 
+    def leaves_comptime(self) -> bool:
+        """True if a `break`/`continue` here would target a loop outside the
+        comptime region being checked (T024, D-137)."""
+        return self.ct_floor is not None and len(self.loops) > 0 and len(self.loops) == self.ct_loop_base
+
     def leaves_defer(self) -> bool:
         """True if a `break`/`continue` here would target a loop outside the
         `defer` block being checked."""
@@ -7641,6 +8640,11 @@ class BodyChecker:
             if e.value is not None:
                 self.expr_infer(e.value)
             return self.err_expr(e.span)
+        if self.leaves_comptime():
+            self.comptime_exit_error("`break`", kw_span(e.span, 5))
+            if e.value is not None:
+                self.expr_infer(e.value)
+            return self.err_expr(e.span)
         if len(self.loops) == 0:
             self.error("T011", "`break` outside of a loop", e.span, label="not inside a loop")
             if e.value is not None:
@@ -7686,6 +8690,9 @@ class BodyChecker:
         if self.leaves_defer():
             self.defer_exit_error("`continue`", e.span)
             return self.err_expr(e.span)
+        if self.leaves_comptime():
+            self.comptime_exit_error("`continue`", e.span)
+            return self.err_expr(e.span)
         if len(self.loops) == 0:
             self.error("T011", "`continue` outside of a loop", e.span, label="not inside a loop")
             return self.err_expr(e.span)
@@ -7694,7 +8701,11 @@ class BodyChecker:
         return hir.HContinue(T.NEVER, e.span, ctx.node)  # type: ignore[arg-type]
 
     def check_return(self, e: ast.Return) -> hir.HExpr:
-        assert self.hfn is not None
+        if self.ct_floor is not None or self.hfn is None:
+            self.comptime_exit_error("`return`", kw_span(e.span, 6))
+            if e.value is not None:
+                self.expr_infer(e.value)
+            return self.err_expr(e.span)
         ret = self.hfn.ret
         if self.defer_depth > 0:
             self.defer_exit_error("`return`", kw_span(e.span, 6))
@@ -7754,7 +8765,7 @@ class BodyChecker:
             else:
                 self.scope.define(decl.name, R.ConstValue("type", T.TYPE, type_value=t))
             return
-        self.scope.define(decl.name, self.const_value(decl))
+        self.scope.define(decl.name, self.const_value(decl, decl.name))
 
     def let_init(self, value: ast.Expr, ann: T.Type | None, hint: T.Type | None) -> hir.HExpr:
         if ann is not None:
@@ -7778,7 +8789,7 @@ class BodyChecker:
             return hir.HLet(s.span, hir.HPatWild(s.pattern.span, ERR), self.err_expr(s.value.span))
         ann: T.Type | None = None
         if s.ty is not None:
-            ann = self.eval_type(s.ty)
+            ann = self.runtime_type(self.eval_type(s.ty), s.ty.span, "a `let` binding")
         hint: T.Type | None = None
         if isinstance(s.pattern, ast.StructPat) and ann is None:
             pt = self.eval_type(s.pattern.path)
@@ -7809,6 +8820,8 @@ class BodyChecker:
         ty = init.ty
         if ann is not None:
             ty = ann
+        else:
+            ty = self.runtime_type(ty, s.value.span, "a `let` binding")
         pat = self.check_pattern(s.pattern, ty)
         self.check_irrefutable(s.pattern, pat, ty)
         return hir.HLet(s.span, pat, init)
@@ -7884,7 +8897,7 @@ class BodyChecker:
     def check_var(self, s: ast.Var) -> hir.HStmt:
         ann: T.Type | None = None
         if s.ty is not None:
-            ann = self.eval_type(s.ty)
+            ann = self.runtime_type(self.eval_type(s.ty), s.ty.span, "a `var` binding")
         init = self.let_init(s.value, ann, None)
         if ann is None:
             # A `var` changes: without an annotation it holds the integer of
@@ -7893,6 +8906,8 @@ class BodyChecker:
         ty = init.ty
         if ann is not None:
             ty = ann
+        else:
+            ty = self.runtime_type(ty, s.value.span, "a `var` binding")
         R.check_definable_name(s.name, s.name_span, self.diags)
         local = self.new_local(s.name, ty, True, s.name_span)
         if s.name != "_":  # `var _ = e` binds no name (D-133)
@@ -7991,7 +9006,9 @@ class BodyChecker:
         name = p.name
         entry = self.scope.lookup(name)
         const_v: R.ConstValue | None = None
-        if isinstance(entry, R.ConstValue):
+        if isinstance(entry, R.ConstValue) and not entry.is_param:
+            # (A comptime parameter's name binds a new local, as for any
+            # parameter, D-144.)
             const_v = entry
         elif entry is None:
             if self.pattern_name_is_error(name, p.span):
@@ -8578,8 +9595,14 @@ class BodyChecker:
         """``e?`` / ``try e`` (spec 5.1): ``match e { Ok(v) => v, Err(x) =>
         return Err(x) }`` (``Some`` / ``None`` for `?T`), checked like that
         `return` at the ``?`` (spec 4.7; decisions D-071)."""
-        if self.hfn is None:
-            self.error("T015", "this expression is not a compile-time constant", span, label="not a constant")
+        if self.ct_floor is not None or self.hfn is None:
+            # It would return from the function around a comptime region
+            # (or from no function at all, in a constant): T024 (D-137).
+            what = "the `?` operator"
+            if source_text(q_span) == "try":
+                what = "`try`"
+            self.comptime_exit_error(what, q_span)
+            self.expr_infer(operand)
             return self.err_expr(span)
         if self.defer_depth > 0:
             what = "the `?` operator"
@@ -8686,9 +9709,6 @@ class BodyChecker:
         anything else is coerced to ``T``.  ``opt`` is matched by value: a
         non-copyable payload is moved out, consuming it.  T028 for an
         ``E!T`` or any other non-option left operand."""
-        if self.const_mode or self.hfn is None:
-            self.error("T015", "this expression is not a compile-time constant", e.span, label="not a constant")
-            return self.err_expr(e.span)
         if self.untyped_coalesce_lhs(e):
             self.check_unreached_alt(e.rhs)
             return self.err_expr(e.span)
@@ -8973,12 +9993,6 @@ class BodyChecker:
         elif is_literal_topic(v):
             topic.literal = v
             self.c.literal_topics.append((op_span, v))
-        elif self.const_mode or self.hfn is None:
-            self.error("T015", "this pipeline is not a compile-time constant", e.lhs.span,
-                       label="not a constant",
-                       help="in a constant, the left operand of `|>` must be a literal or a constant "
-                            "(decisions D-133)")
-            failed = True
         else:
             v = self.pipe_operand(v)
             if is_err(v.ty):
@@ -9051,12 +10065,15 @@ class BodyChecker:
             if t.literal is not None:
                 return copy_literal(t.literal, span)  # also when a borrow made the local (D-134)
             if t.local is not None:
-                if self.const_mode:
-                    self.error("T015", "`_` is a runtime value here, not a compile-time constant", span,
-                               label="not a constant",
-                               help="the value of this pipeline is known only when it runs; a type or "
-                                    "constant can use `_` only when the left operand is a literal or "
-                                    "constant (decisions D-134)")
+                if self.ct_floor is not None and len(self.topics) - 1 < self.ct_topic_base:
+                    # The pipeline is outside the comptime region (a type or
+                    # constant in its right-hand side): `_` is known only when
+                    # it runs (D-134, D-139).
+                    self.error("C008", "`_` is a run-time value here; it is not known at compile time", span,
+                               label="not known at compile time",
+                               secondary=[Label(t.op_span, "the pipeline whose value `_` is")],
+                               help="a type or constant can use `_` only when the left operand is a literal "
+                                    "or constant (decisions D-134, D-139)")
                     return self.err_expr(span)
                 return hir.HLocalRef(t.local.ty, span, t.local)
             return self.err_expr(span)
