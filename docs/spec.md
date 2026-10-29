@@ -20,6 +20,7 @@ Charmi is a compiled systems language with **linear types**, **types as comptime
 
 - Garbage collection, exceptions, inheritance (3.5 interfaces are structural method sets with no subtyping), implicit conversions, operator overloading beyond a fixed trait-free set, macros beyond comptime.
 - Full theorem proving. Safety proofs use range types and simple flow facts, not an SMT solver.
+- Currying and implicit partial application: write a closure with explicit captures (3.3) or a pipeline (section 2, Pipelines).
 
 ### Instructions for the implementing agent
 
@@ -96,8 +97,29 @@ pattern     = "_" | IDENT | literal | path "(" pattern ")" | path "{" field_pats
 | 10 | `and` | left |
 | 11 | `or` | left |
 | 12 | `??` (option default, 5.1) | right |
+| 13 | `\|>` (pipeline, see Pipelines below) | left |
 
 The struct-literal ambiguity (`if x { ... }`) is resolved like Rust: struct literals are not allowed directly in `if`/`while`/`match`/`for` heads unless parenthesized.
+
+### Pipelines
+
+`lhs |> rhs` evaluates `lhs` once into a hidden local, then evaluates `rhs` with every `_` in it referring to that value (Hack-style topic references). The result is the value of `rhs`.
+
+```
+let n = input |> trim(_) |> parse_int(_, 10)? |> clamp(_, 0, 100)
+//      = clamp(parse_int(trim(input), 10)?, 0, 100)
+
+let area = rect |> _.w *% _.h                     // any expression, several uses of a free value
+conn |> send_all(_, packet)?                      // a linear value is moved where `_` appears
+let line = xs
+    |> sum(_)
+    |> fmt_u64(&mut buf, _)                      // multi-line: a leading `|>` continues the expression
+```
+
+- **Placeholder.** `rhs` must contain at least one `_`; a pipeline whose right-hand side has none is an error (the value would be silently dropped). `_` refers to the nearest enclosing pipeline. Outside the right-hand side of a pipeline, `_` is only the discard target `_ = e` and the wildcard pattern.
+- **Linearity and borrowing.** The hidden local follows the ordinary rules: a linear `lhs` must be consumed exactly once by `rhs` (`L001`/`L002` otherwise), an affine `&mut` may be used once, and copyable values may be used any number of times. `&x |> f(_)` pipes a borrow.
+- **Closures.** `_` may not appear inside a closure body in `rhs`; captures stay explicit (3.3), so bind the value with `let` first.
+- **Precedence.** `|>` binds looser than every other binary operator except `..`, and associates left: `a |> f(_) |> g(_)` is `(a |> f(_)) |> g(_)`, and `x |> _ * 2 +% 1` takes the whole arithmetic expression as `rhs`. Postfix operators belong to `rhs`, so `x |> parse(_)?` applies `?` to the call. `|>` is a single token.
 
 ## 3. Type system
 
@@ -896,6 +918,15 @@ Runs after Phase 2.1 and adds the option-default operator of 5.1.
 - [x] Sema: `?T ?? T`, `?T ?? ?T` and `?T ?? never`, with the usual coercions on the right-hand side; a type error for `E!T` and non-option left operands (code recorded in `docs/decisions.md`).
 - [x] Lowering: lazy right-hand side as a branch plus join, `merge_span` at the `??` token; linearity: the left operand is moved when `T` is linear, and disagreeing consumption in the right-hand side is `L003` at `??`.
 - [x] Run and reject tests; `examples/` updated where `??` simplifies code; language-server and VS Code grammar support for the token.
+
+### Phase 2.3: The pipeline operator
+
+Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
+
+- [ ] Lexer: `|>` as one token; parser: precedence level 13 (looser than `??`, tighter than `..`), left-associative; a leading `|>` on a new line continues the expression.
+- [ ] `_` topic references in the right-hand side (nearest enclosing pipeline); errors for a right-hand side without `_`, for `_` outside a pipeline (except `_ = e` and patterns), and for `_` inside a closure body.
+- [ ] Lowering through a hidden local, so linearity, borrows, range analysis and `?` apply unchanged.
+- [ ] Run and reject tests; `examples/` updated where pipelines read better; language-server and VS Code grammar support for `|>` and the placeholder.
 
 ### Phase 3: No-panic guarantees
 
