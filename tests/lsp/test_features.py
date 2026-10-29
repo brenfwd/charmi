@@ -217,7 +217,7 @@ class FeatureTest(unittest.TestCase):
         data = legend_caps["data"]
         self.assertEqual(len(data) % 5, 0)
         types = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
-                 "enumMember", "function", "method", "operator"]
+                 "enumMember", "function", "method", "operator", "typeParameter"]
         mods = ["declaration", "readonly", "linear", "mutable"]
         toks = {}
         line = ch = 0
@@ -456,6 +456,22 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(rel[0]["location"]["uri"], uri)
         self.assertEqual(rel[0]["location"]["range"]["start"], {"line": 7, "character": 8})
         self.assertIn("created here", rel[0]["message"])
+
+    def test_generic_precheck_and_instance_notes(self):
+        # Phase 4b (decisions D-148..D-150): C003, C010 and the instance
+        # notes are published as `charmi0 check` reports them.
+        text = "pub fn keep(comptime T: type, a: T, b: T) T { a }\npub fn main() i32 { 0 }\n"
+        diags = self.c.open(uri_for("generic.charmi"), text)
+        self.assertEqual([d["code"] for d in diags], ["C003"], diags)
+        self.assertIn("`keep` fails the linear pre-check (L001)", diags[0]["message"])
+        self.assertIn("pre-checked with `T` linear", [r["message"] for r in diags[0]["relatedInformation"]])
+        text = (LEAK.replace("pub fn main() i32 {",
+                             "fn dup(comptime T: type, x: T) (T, T) {\n    comptime assert_free(T)\n    (x, x)\n}\n"
+                             "pub fn main() i32 {\n    let d = dup(Ticket, Ticket.new(1))"))
+        diags = self.c.open(uri_for("generic2.charmi"), text)
+        self.assertEqual([d["code"] for d in diags], ["C010"], diags)
+        self.assertIn("in the instance `dup(T = Ticket)`", diags[0]["message"])
+        self.assertIn("required free by this `assert_free`", [r["message"] for r in diags[0]["relatedInformation"]])
 
     def test_syntax_and_name_errors(self):
         uri = uri_for("errors.charmi")

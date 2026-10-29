@@ -99,7 +99,7 @@ from __future__ import annotations
 
 from . import cir
 from . import types as T
-from .diagnostics import Diagnostics, Label, Span
+from .diagnostics import Diagnostics, Label, Span, note_instance_errors, precheck_errors
 
 UNINIT = 0
 LIVE = 1
@@ -188,6 +188,22 @@ def place_path(place: cir.Place) -> tuple[tuple[int, ...], bool]:
         path.append(p.index)
         i += 1
     return tuple(path), False
+
+
+def in_raw_memory(fn: cir.Function, place: cir.Place) -> bool:
+    """The last dereference on ``place``'s path is of a raw pointer: in an
+    ``Assign`` marked ``raw`` (``p.read()`` / ``p.write(x)``, phase 4b,
+    decisions D-150) the place is memory the pointer owns, which no checker
+    tracks.  Unsafe code upholds that a linear value written there overwrites
+    nothing and that one moved out is not read again; ``*p`` and ``*p = x``
+    stay L011 / L005 (spec 7.1: the linearity rules apply in `unsafe`)."""
+    ty = fn.locals[place.local].ty
+    raw = False
+    for p in place.proj:
+        if isinstance(p, cir.ProjDeref):
+            raw = isinstance(ty, T.RawPtrType)
+        ty = cir.projected_type(ty, p)
+    return raw
 
 
 def in_payload(place: cir.Place) -> bool:
@@ -492,6 +508,7 @@ class _FnChecker:
         self.fn = fn
         self.diags = diags
         self.report = False
+        self.raw_assign = False  # in an `Assign` marked `raw` (D-150)
         self.reported: set[tuple[str, int, Span | None]] = set()
         self.tracked: list[Tracked] = []
         self.index_of: dict[int, int] = {}
@@ -706,7 +723,7 @@ class _FnChecker:
         if through_deref:
             if ti >= 0:
                 self.check_available(st, ti, path, span, "used")
-            if isinstance(op, cir.Move) and not copyable:
+            if isinstance(op, cir.Move) and not copyable and not (self.raw_assign and in_raw_memory(self.fn, place)):
                 self.error("L011", None, span,
                            "cannot move `" + place_name(self.fn, place) + "` out from behind a reference",
                            label="value is behind a reference",
@@ -806,7 +823,7 @@ class _FnChecker:
             if ti >= 0:
                 self.check_available(st, ti, path, span, "used")
             ty = self.fn.place_type(dest)
-            if T.is_linear(ty):
+            if T.is_linear(ty) and not (self.raw_assign and in_raw_memory(self.fn, dest)):
                 self.error("L005", None, span,
                            "assignment through a reference overwrites an unconsumed linear value of type `"
                            + str(ty) + "`",
@@ -884,8 +901,10 @@ class _FnChecker:
     def transfer_inst(self, st: FnState, inst: cir.Inst) -> None:
         span = inst.span
         if isinstance(inst, cir.Assign):
+            self.raw_assign = inst.raw  # `p.read()` / `p.write(x)` (D-150)
             self.use_rvalue(st, inst.value, span)
             self.assign_place(st, inst.dest, span)
+            self.raw_assign = False
         elif isinstance(inst, cir.Call):
             once = isinstance(inst.func, cir.Function) and inst.func.callable_once
             i = 0
@@ -945,6 +964,12 @@ class _FnChecker:
             if ti >= 0 and not st.conflict[ti]:
                 tr = self.tracked[ti]
                 self.mark_moved(st, ti, tr.subtree(()), span)
+        elif isinstance(inst, cir.Forget):
+            # A pre-check function (D-148): the receiver of a method call on
+            # a type parameter's value may have been consumed or borrowed.
+            ti = self.index_of.get(inst.place.local, -1)
+            if ti >= 0:
+                self.set_conflict(st, ti)
         else:
             raise TypeError(f"unknown instruction {inst!r}")
 
@@ -1280,5 +1305,21 @@ def check_function(fn: cir.Function, diags: Diagnostics) -> None:
 
 
 def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+    # The pre-check functions of `pub` generics first (spec 6.2, decisions
+    # D-148): each L-code is one C003 at the definition, anything else is
+    # dropped; the errors of their instances cannot hide them.
+    for fn in prog.prechecks:
+        first = len(diags.items)
+        diags.limit_suspended += 1
+        diags.precheck_depth += 1
+        try:
+            check_function(fn, diags)
+        finally:
+            diags.precheck_depth -= 1
+            precheck_errors(diags, first, fn.name, fn.name_span, fn.precheck_params)
+            diags.resume_limit()
     for fn in prog.functions:
+        first = len(diags.items)
         check_function(fn, diags)
+        if len(fn.instance_notes) > 0:
+            note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

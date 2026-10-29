@@ -79,6 +79,14 @@ explicit; lowering never has to consult the AST or re-derive types:
   ``HBlock`` (with no statements), since a pipeline is never a place
   (decisions D-134).
 
+* phase 4b (decisions D-145..D-150): a function with ``comptime T:
+  type`` parameters has one ``HFunction`` per instance
+  (``instance_text``); a type in comptime code is ``HTypeValue``, a
+  ``struct`` / ``enum`` expression there ``HTypeExpr`` (evaluated, each
+  time a new type) -- neither reaches run-time HIR.  The pre-check
+  functions of ``pub`` generics are in ``HProgram.prechecks``: their
+  operations on values of a type parameter are ``HOpaque``.
+
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
 slice borrows); everything else is a value.  Lowering decides copy vs move from the
@@ -177,6 +185,22 @@ class HFunction:
     # lexical), and its calls count as calls in an `unsafe` block for P006
     # (decisions D-127).
     unsafe_context: bool = False
+    # Phase 4b (decisions D-147, D-148): an instance of a function with
+    # comptime parameters is displayed ``instance_text`` (``max(T = i32)``;
+    # "" for any other function).  A *pre-check function* (``precheck``) is
+    # the body of a ``pub`` generic checked once with each ``comptime T:
+    # type`` bound to an opaque ``types.ParamType`` (spec 6.2): it is listed
+    # in ``HProgram.prechecks``, lowered and checked by linearity.py and
+    # borrow.py (their L-codes become C003), never compiled;
+    # ``precheck_params`` names the parameters pre-checked as linear.
+    instance_text: str = ""
+    instance_short: str = ""  # the same with the arguments only: ``max(i32)``
+    precheck: bool = False
+    precheck_params: list[str] = field(default_factory=list)
+    # The notes the CIR checkers add to an error in this instance (or in a
+    # member of a constructed type): "in the instance `max(T = i32)`, first
+    # instantiated at ...", innermost first (decisions D-150).
+    instance_notes: list[str] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"
@@ -211,6 +235,17 @@ class HProgram:
     # D-142), for tools: (the callee's name, the signature of the instance
     # it calls, e.g. ``fn zeros(comptime n: usize = 4) [4]u8``).
     instance_calls: list[tuple[Span, str]] = field(default_factory=list)
+    # Phase 4b (spec 6.2, decisions D-148): the pre-check functions of the
+    # ``pub`` generics (``HFunction.precheck``), never compiled.
+    prechecks: list[HFunction] = field(default_factory=list)
+    # Phase 4b (decisions D-146): the types made by type-constructor calls,
+    # in creation order, and each call of one in a type position (the
+    # callee's name, the type), for tools.
+    constructed: list[Type] = field(default_factory=list)
+    type_calls: list[tuple[Span, Type]] = field(default_factory=list)
+    # Uses of the associated constants of constructed types (``Box(u8).K``;
+    # decisions D-153), for tools: (the name, the ``resolve.ConstSymbol``).
+    member_uses: list[tuple[Span, object]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -310,9 +345,14 @@ class HIndex(HExpr):
 
 @dataclass(eq=False)
 class HDeref(HExpr):
-    """``*r`` for references (safe) or raw pointers (unsafe only)."""
+    """``*r`` for references (safe) or raw pointers (unsafe only).
+    ``raw_owned`` (phase 4b, decisions D-150): ``p.read()`` on a raw
+    pointer -- the pointee is moved out of memory the pointer owns, which no
+    checker tracks (no L011); it is no place (``is_place``) and lowers to
+    one ``cir.Assign`` marked ``raw``."""
 
     base: HExpr
+    raw_owned: bool = False
 
 
 @dataclass(eq=False)
@@ -413,7 +453,9 @@ class HComptimeBuiltin(HExpr):
     in ``comptime.COMPTIME_BUILTINS`` -- ``@comptime_alloc(T, n)``
     (``type_arg`` is ``T``; ``ty`` ``*mut T``), ``@comptime_free(p)``,
     ``@comptime_slice(p, n)`` (``ty`` ``[]T``), ``@set_eval_quota(n)``
-    (``void``).  Only comptime code contains the allocator builtins (sema
+    (``void``), and phase 4b's ``assert_free(T)`` (C010 at ``at`` when
+    evaluated, decisions D-149, D-153).  Only comptime code contains the
+    allocator builtins (sema
     reports C008 elsewhere); a ``@set_eval_quota`` in run-time code stays,
     with its argument as an ``HIntLit``, so it raises the quota when comptime
     code calls that function, and lowering drops it (decisions D-144).
@@ -424,6 +466,95 @@ class HComptimeBuiltin(HExpr):
     name: str
     args: list[HExpr]
     type_arg: "Type | None" = None
+    # ``assert_free`` (phase 4b, decisions D-149): where its C010 is
+    # reported -- the instantiating call's type argument (None: its own
+    # argument).
+    at: "Span | None" = None
+
+
+@dataclass(eq=False)
+class HTypeValue(HExpr):
+    """A type used as a value in comptime code (phase 4b, spec 3, 6.1,
+    decisions D-145): ``ty`` is ``type``, ``value`` the ``types.Type`` it
+    denotes (``u8``, ``[N]T``, ``Pair(i32, u8)``, a type parameter's
+    argument).  Only comptime code contains it (C008 elsewhere); comptime
+    code is lowered only for the linearity and borrow checkers, which see
+    an opaque constant."""
+
+    value: Type
+
+
+@dataclass(eq=False)
+class HTypeExpr(HExpr):
+    """A ``struct`` / ``enum`` type expression in comptime code (phase 4b,
+    decisions D-145, D-146): each evaluation makes a new nominal type
+    (``Checker.make_nominal``) whose field types and associated items are
+    checked in ``scope`` (the static scope where it is written) extended
+    with the values the comptime ``locals`` visible there have when it is
+    evaluated.  ``node`` is the ``ast.StructType`` / ``ast.EnumType``;
+    ``module`` the defining ``resolve.ModuleScope``; ``owner`` the enclosing
+    struct or enum (``Self`` outside the new type's body); ``exported`` /
+    ``package_exported`` whether other modules (its package) may name the
+    result (decisions D-146 (c))."""
+
+    node: object
+    scope: object
+    module: object
+    owner: Type | None = None
+    locals: list = field(default_factory=list)
+    exported: bool = False
+    package_exported: bool = False
+    # The type constructor's result expression (returned directly or
+    # through an immutable local): the type it makes is named after the
+    # call and is the call's type under construction (D-146 (a), (d)).
+    result: bool = False
+
+
+@dataclass(eq=False)
+class HTypeOp(HExpr):
+    """A type built when comptime code runs (phase 4b, decisions D-153): a
+    type expression naming a comptime local (``var t: type``), whose value
+    is only known then -- ``[n]t`` ("array", ``length`` the element count),
+    ``[]t`` ("slice"), ``?t`` ("option"), ``E!t`` ("result", ``operands``
+    ``[ok, err]``), ``*mut t`` ("ptr", ``mut``), ``fn(A) R`` ("fn", the
+    parameters then the result).  ``operands`` are values of type
+    ``type``; ``ty`` is ``type``.  Only comptime code contains it."""
+
+    op: str
+    operands: list[HExpr] = field(default_factory=list)
+    length: "HExpr | None" = None
+    mut: bool = False
+
+
+@dataclass(eq=False)
+class HDynCall(HExpr):
+    """A call of a type constructor whose comptime arguments comptime code
+    computes (``Wrap(t)`` with ``var t: type``; phase 4b, decisions D-153):
+    the instance is chosen when the code runs, from the values of ``args``
+    (one per parameter of ``template``, a ``resolve.FnSymbol`` all of whose
+    parameters are comptime; ``param_types`` theirs).  ``ty`` is ``type``.
+    Only comptime code contains it."""
+
+    template: object
+    args: list[HExpr] = field(default_factory=list)
+    param_types: list = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class HOpaque(HExpr):
+    """What the generic pre-check cannot type (phase 4b, spec 6.2,
+    decisions D-148): a member, method or operator of a value whose type is
+    a ``types.ParamType`` (or the untyped ``ANY_FREE``), and a call of a
+    generic whose comptime arguments depend on one.  ``reads`` are borrowed
+    for the operation (they must be live, nothing is consumed), ``moves``
+    are evaluated by value (consumed when not copyable), then ``forget`` --
+    the receiver place of a method call, whose receiver kind is unknown --
+    stops being tracked by the linearity checker (``cir.Forget``).  ``ty`` is
+    ``ANY_FREE`` (or ``never``).  Only pre-check functions contain it."""
+
+    reads: list[HExpr] = field(default_factory=list)
+    moves: list[HExpr] = field(default_factory=list)
+    forget: "HExpr | None" = None
 
 
 @dataclass(eq=False)
@@ -789,11 +920,17 @@ class HAssign(HStmt):
     calls).  Lowering evaluates ``v`` (the ``rhs``) first and then reads and
     writes ``place`` with nothing in between, so the read and the write name
     the same place even if ``v`` re-points a reference the place goes through
-    (decisions D-050)."""
+    (decisions D-050).
+
+    ``raw_owned`` (phase 4b, decisions D-150): ``p.write(x)`` on a raw
+    pointer -- ``place`` is ``*p``, memory the pointer owns that holds no
+    value, so writing a linear value there overwrites nothing (no L005); it
+    lowers to one ``cir.Assign`` marked ``raw``."""
 
     place: HExpr
     value: HExpr
     compound: bool = False
+    raw_owned: bool = False
 
 
 @dataclass(eq=False)
@@ -882,7 +1019,7 @@ def is_place(e: HExpr) -> bool:
     if isinstance(e, HLocalRef):
         return True
     if isinstance(e, HDeref):
-        return True
+        return not e.raw_owned  # `p.read()` is a value (D-150)
     if isinstance(e, HIndex) and isinstance(e.base.ty, SliceType):
         return True  # memory the slice borrows, like `*r` (decisions D-119)
     if isinstance(e, HField) or isinstance(e, HIndex):
@@ -969,6 +1106,22 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return list(e.args)
     if isinstance(e, HComptimeBuiltin):
         return list(e.args)
+    if isinstance(e, HTypeOp):
+        out8: list[HExpr] = []
+        for o in e.operands:
+            out8.append(o)
+        if e.length is not None:
+            out8.append(e.length)
+        return out8
+    if isinstance(e, HDynCall):
+        return list(e.args)
+    if isinstance(e, HOpaque):
+        out7: list[HExpr] = []
+        for r in e.reads:
+            out7.append(r)
+        for m in e.moves:
+            out7.append(m)
+        return out7
     if isinstance(e, HBlock):
         out: list[HExpr] = []
         for s in e.stmts:

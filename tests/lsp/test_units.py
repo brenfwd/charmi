@@ -591,3 +591,213 @@ class PipeOperatorTest(unittest.TestCase):
         last = text.rindex("_")
         self.assertIsNone(idx.topic_at(inner))
         self.assertIsNotNone(idx.topic_at(last))
+
+
+GENERICS = """\
+const Ticket = linear struct {
+    id: u32,
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+fn max(comptime T: type, a: T, b: T) T {
+    if a > b { a } else { b }
+}
+pub fn keep(comptime T: type, x: T) T {
+    let y = x
+    y
+}
+fn List(comptime T: type) type {
+    return struct {
+        len: usize,
+        pub fn init() Self { Self { len: 0 } }
+        pub fn push(self: &mut Self, x: T) void { self.len = self.len +% 1 }
+    }
+}
+fn Pair(comptime A: type, comptime B: type) type {
+    return struct { first: A, second: B }
+}
+const P = Pair(i32, Ticket)
+pub fn main() i32 {
+    let m = max(i32, 1, 2)
+    let n = max(u8, 3, 4)
+    var l = List(u8).init()
+    l.push(9)
+    let q: Pair(i32, u8) = Pair(i32, u8) { first: 1, second: 2 }
+    let p = P { first: 1, second: Ticket.new(2) }
+    let P { first, second } = p
+    let r = second.redeem()
+    m
+}
+"""
+
+
+class GenericsTest(unittest.TestCase):
+    """Phase 4b (decisions D-145..D-150): one HIR body per generic, hovers
+    of generics, instances and constructed types, uses of members of
+    constructed types, `typeParameter` tokens."""
+
+    @classmethod
+    def setUpClass(cls):
+        from charmi0.lsp import features
+        cls.features = features
+        cls.a = analysis.analyze("g.charmi", GENERICS)
+        cls.idx = index.build_index(cls.a)
+        cls.li = LineIndex(GENERICS)
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        h = self.features.hover(self.idx, self.li, GENERICS.index(needle) + delta)
+        self.assertIsNotNone(h, needle)
+        return h["contents"]["value"]
+
+    def test_clean(self):
+        self.assertEqual([d.code for d in self.a.diagnostics], [])
+        self.assertEqual(self.idx.errors, [])
+
+    def test_one_expression_type_per_span(self):
+        # `max` has two instances; its body is linked once (the first).
+        lo = GENERICS.index("if a > b")
+        hi = GENERICS.index("pub fn keep")
+        seen: set[tuple[int, int]] = set()
+        n = 0
+        for (s, e, _order, _ty) in self.idx.expr_types:
+            if lo <= s and e <= hi:
+                self.assertNotIn((s, e), seen, GENERICS[s:e])
+                seen.add((s, e))
+                n += 1
+        self.assertGreater(n, 0)
+
+    def test_generic_hover_lists_instances(self):
+        h = self.hover("max(comptime")
+        self.assertIn("fn max(comptime T: type, a: T, b: T) T", h)
+        self.assertIn("instances: `max(i32)`, `max(u8)`", h)
+
+    def test_body_of_first_instance_says_so(self):
+        h = self.hover("a > b")
+        self.assertIn("a: i32", h)
+        self.assertIn("in instance `max(i32)`", h)
+
+    def test_pre_checked_body_shows_the_parameter(self):
+        h = self.hover("y = x")
+        self.assertIn("let y: T", h)
+        self.assertNotIn("in instance", h)
+
+    def test_constructed_type_hovers(self):
+        h = self.hover("Pair(i32, u8) =")
+        self.assertIn("struct Pair(i32, u8) { first: i32, second: u8 }", h)
+        self.assertIn("kind: **free**", h)
+        h = self.hover("P = Pair")
+        self.assertIn("struct Pair(i32, Ticket) { first: i32, second: Ticket }", h)
+        self.assertIn("kind: **linear**", h)
+        h = self.hover("Pair(i32, Ticket)")
+        self.assertIn("made by `Pair`", h)
+
+    def test_member_of_constructed_type(self):
+        r = self.features.definition(self.idx, self.li, "file:///g.charmi", GENERICS.index("push(9)"))
+        self.assertEqual(len(r), 1)
+        line = r[0]["range"]["start"]["line"]
+        self.assertIn("pub fn push(", GENERICS.split("\n")[line])
+        r = self.features.definition(self.idx, self.li, "file:///g.charmi", GENERICS.index("init()"))
+        self.assertEqual(len(r), 1)
+        r = self.features.definition(self.idx, self.li, "file:///g.charmi", GENERICS.index("max(u8"))
+        self.assertEqual(r[0]["range"]["start"]["line"], 8)
+
+    def test_type_parameter_tokens(self):
+        legend = self.features.semantic_legend()["tokenTypes"]
+        self.assertEqual(legend[-1], "typeParameter")  # appended: older indices unchanged
+        self.assertEqual(legend.index("operator"), 10)
+        tp = legend.index("typeParameter")
+        data = self.features.semantic_tokens(self.idx, self.li)["data"]
+        lines = GENERICS.split("\n")
+        line = 0
+        col = 0
+        found: list[str] = []
+        i = 0
+        while i < len(data):
+            dl, dc, n, tt = data[i], data[i + 1], data[i + 2], data[i + 3]
+            line += dl
+            col = dc if dl > 0 else col + dc
+            if tt == tp:
+                found.append(f"{line}:{lines[line][col:col + n]}")
+            i += 5
+        self.assertIn("8:T", found)  # `comptime T: type`
+        self.assertEqual(len([f for f in found if f.startswith("8:")]), 4)  # and its 3 uses
+
+    def test_precheck_and_assert_free_errors_publish_like_check(self):
+        text = (GENERICS.replace("pub fn keep(comptime T: type, x: T) T {\n    let y = x\n    y\n}",
+                                 "pub fn keep(comptime T: type, x: T) T {\n    let y = x\n    x\n}"))
+        a = analysis.analyze("g2.charmi", text)
+        # `x` used after the move (L002) and `y` not consumed (L001), each a C003.
+        self.assertEqual([d.code for d in a.diagnostics], ["C003", "C003"])
+        diags = D.Diagnostics()
+        path = os.path.join(ROOT, "tests", "lsp", "g2_tmp.charmi")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            driver.compile_file(path, driver.Options(check_only=True), diags)
+        finally:
+            os.remove(path)
+        self.assertEqual(summary(a.diagnostics), summary(diags.items))
+        for d in a.diagnostics:
+            self.assertIn("pre-checked with `T` linear", [lab.message for lab in d.secondary])
+
+
+BOXES = """\
+fn Box(comptime T: type) type {
+    return struct {
+        val: T,
+        const K: usize = 7
+        pub fn get(self: &Self) T { self.val }
+    }
+}
+const S = struct {
+    const K: usize = 7
+}
+pub fn main() i32 {
+    let a = Box(u8) { val: 1 }
+    let x = a.get()
+    let b = Box(u64) { val: 2 }
+    let k = Box(u8).K
+    let j = S.K
+    0
+}
+"""
+
+
+class ConstructedMemberTest(unittest.TestCase):
+    """Phase 4b review (decisions D-153): inside a constructed type's
+    member, a field is typed like the instance whose body is linked there;
+    an associated constant of a constructed type has a hover and a
+    definition like one of a plain struct."""
+
+    @classmethod
+    def setUpClass(cls):
+        from charmi0.lsp import features
+        cls.features = features
+        cls.a = analysis.analyze("b.charmi", BOXES)
+        cls.idx = index.build_index(cls.a)
+        cls.li = LineIndex(BOXES)
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        h = self.features.hover(self.idx, self.li, BOXES.index(needle) + delta)
+        self.assertIsNotNone(h, needle)
+        return h["contents"]["value"]
+
+    def test_clean(self):
+        self.assertEqual([d.code for d in self.a.diagnostics], [])
+        self.assertEqual(self.idx.errors, [])
+
+    def test_field_in_member_body_is_typed_like_its_instance(self):
+        h = self.hover("self.val }", 5)
+        self.assertIn("val: u8", h)
+        self.assertNotIn("u64", h)
+        self.assertIn("in instance `Box(u8).get`", self.hover("self.val }"))
+
+    def test_associated_const_of_constructed_type(self):
+        h = self.hover("Box(u8).K", 8)
+        self.assertIn("const K: usize = 7", h)
+        defs = self.features.definition(self.idx, self.li, "file:///b.charmi", BOXES.index("Box(u8).K") + 8)
+        self.assertEqual(len(defs), 1)
+        self.assertEqual(defs[0]["range"]["start"]["line"], 3)

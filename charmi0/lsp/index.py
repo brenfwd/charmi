@@ -191,6 +191,16 @@ class Index:
         # parameters -> the signature of the instance called (phase 4a,
         # ``hir.HProgram.instance_calls``, decisions D-142).
         self.instance_calls: dict[tuple[int, int], str] = {}
+        # Phase 4b (decisions D-146, D-147): the type-constructor calls in
+        # type positions (callee name -> the type made), the instances of
+        # each generic by its declaration span (their display texts, in
+        # creation order), and the bodies linked as one instance (body
+        # declaration span -> its instance text: hovers inside say so; a
+        # pre-checked generic's body is its pre-check function, typed with
+        # `T` itself, and has no entry).
+        self.type_calls: dict[tuple[int, int], object] = {}
+        self.instances_of: dict[tuple[int, int], list[str]] = {}
+        self.body_instance: dict[tuple[int, int], str] = {}
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
@@ -633,6 +643,9 @@ class AstIndexer:
         # The `|>` tokens of the pipelines whose right-hand side is being
         # walked, innermost last (D-133); None for one in another file.
         self.pipes: list[tuple[int, int] | None] = []
+        # The function whose body is being walked (a type constructor names
+        # the type its `struct` expression makes, D-146).
+        self.cur_fn: Def | None = None
 
     def own(self, span: object) -> bool:
         if not isinstance(span, Span):
@@ -985,6 +998,9 @@ class AstIndexer:
     def walk_fn(self, fn: A.FnDecl, d: Def | None, owner: Def | None, outer: Scope | None) -> None:
         saved_pipes = self.pipes
         self.pipes = []  # a function body is outside every pipeline
+        saved_fn = self.cur_fn
+        if d is not None:
+            self.cur_fn = d
         scope = Scope(outer, owner)
         self.walk_attrs(fn, scope)
         body = fn.body
@@ -1010,6 +1026,7 @@ class AstIndexer:
                 self.idx.fn_ranges.append(FnRange(fn.span.start, body.span.end, d, owner))
             self.walk_expr(body, scope)
         self.pipes = saved_pipes
+        self.cur_fn = saved_fn
 
     # -- names ------------------------------------------------------------------
 
@@ -1144,15 +1161,21 @@ class AstIndexer:
             self.walk_expr(e.body, inner)
             self.pipes = saved_pipes
         elif isinstance(e, (A.StructType, A.EnumType, A.UnionType)):
-            # An anonymous type expression: walk field types and nested fns.
-            inner = Scope(scope)
+            # An anonymous type expression -- a type constructor's result
+            # (phase 4b, decisions D-146): a type def of its own (named after
+            # the constructor) whose fields, variants and fns are members, so
+            # `List(u8).push(..)` and `self.len` resolve; its body sees the
+            # constructor's parameters (`T`).
+            tdef = self.anon_type_def(e)
+            inner = Scope(scope, tdef if tdef is not None else scope.owner)
             for f in getattr(e, "fields", []) or []:
                 self.walk_expr(getattr(f, "ty", None), inner)
             for v in getattr(e, "variants", []) or []:
                 self.walk_expr(getattr(v, "payload", None), inner)
             for decl in getattr(e, "decls", []) or []:
                 if isinstance(decl, A.FnDecl):
-                    self.walk_fn(decl, None, scope.owner, None)
+                    fd = self.member_fn_def(decl, tdef)
+                    self.walk_fn(decl, fd, tdef if tdef is not None else scope.owner, inner)
                 else:
                     self.walk_generic(decl, inner)
         elif isinstance(e, A.Stmt):
@@ -1163,6 +1186,67 @@ class AstIndexer:
             self.walk_fn(e, None, scope.owner, None)
         else:
             self.walk_generic(e, scope)
+
+    def anon_type_def(self, e: object) -> Def | None:
+        """The type def of a ``struct`` / ``enum`` expression in a body (a
+        type constructor's result, D-146): named after the function around
+        it, with its fields and variants as members."""
+        span = getattr(e, "span", None)
+        if not self.own(span):
+            return None
+        kind = "struct"
+        if isinstance(e, A.EnumType):
+            kind = "enum"
+        elif isinstance(e, A.UnionType):
+            kind = "union"
+        name = kind
+        if self.cur_fn is not None:
+            name = self.cur_fn.name
+        d = Def(kind, name, span.start, span.start, e, None)
+        d.start = span.start
+        d.end = span.end
+        for f in getattr(e, "fields", []) or []:
+            if isinstance(f, A.FieldDecl):
+                fd = self.mk("field", f.name, f.name_span, f, d, f.span)
+                if fd is not None:
+                    fd.owner = d
+                    fd.type_expr = f.ty
+                    d.members[f.name] = fd
+        for v in getattr(e, "variants", []) or []:
+            if isinstance(v, A.VariantDecl):
+                vd = self.mk("variant", v.name, v.name_span, v, d, v.span)
+                if vd is not None:
+                    vd.owner = d
+                    vd.type_expr = v.payload
+                    d.members[v.name] = vd
+        for c in getattr(e, "decls", []) or []:
+            if isinstance(c, A.ConstDecl):
+                # An associated constant (`Box(u8).K`, decisions D-153).
+                cd = self.mk("assoc_const", c.name, c.name_span, c, d, c.span)
+                if cd is not None:
+                    cd.owner = d
+                    cd.type_expr = c.ty
+                    cd.init_expr = c.value
+                    d.members[c.name] = cd
+        self.idx.type_by_name_span[(span.start, span.end)] = d
+        return d
+
+    def member_fn_def(self, fn: A.FnDecl, owner: Def | None) -> Def | None:
+        """The def of a fn declared in a type constructor's ``struct`` (D-146):
+        a member of its type def, linked to its HIR by declaration span."""
+        if owner is None:
+            return None
+        kind = "assoc_fn"
+        if len(fn.params) > 0 and fn.params[0].name == "self":
+            kind = "method"
+        d = self.mk(kind, fn.name, fn.name_span, fn, owner, fn.span)
+        if d is None:
+            return None
+        d.owner = owner
+        d.type_expr = fn.ret
+        owner.members[fn.name] = d
+        self.idx.fn_by_span[(fn.span.start, fn.span.end)] = d
+        return d
 
     def walk_generic(self, node: object, scope: Scope) -> None:
         for child in node_children(node):
@@ -1368,6 +1452,9 @@ class HirLinker:
         self.program = program
         self.order = 0
         self.linked_syms: set[int] = set()
+        # The defs of `struct` expressions whose field types are set, and
+        # the constructed types that set them (decisions D-153).
+        self.typed_defs: set[int] = set()
 
     def own(self, span: object) -> bool:
         if not isinstance(span, Span):
@@ -1377,6 +1464,13 @@ class HirLinker:
 
     def run(self) -> None:
         self.idx.has_hir = True
+        for f in list(getattr(self.hprog, "prechecks", []) or []) + list(getattr(self.hprog, "functions", []) or []):
+            # The field types of a `struct` expression's def are those of
+            # the type whose member body is linked there (the first one,
+            # like ``bodies`` below; decisions D-153).
+            owner = getattr(f, "owner", None)
+            if owner is not None and getattr(owner, "constructed", False) and self.own(getattr(f, "span", None)):
+                self.link_type(owner)
         for entry in list(getattr(self.hprog, "literal_topics", []) or []):
             op, lit = entry
             if self.own(op) and (op.start, op.end) not in self.idx.pipe_constants:
@@ -1385,6 +1479,20 @@ class HirLinker:
             name, sig = entry
             if self.own(name):
                 self.idx.instance_calls[(name.start, name.end)] = sig
+        for entry in list(getattr(self.hprog, "type_calls", []) or []):
+            name, ty = entry
+            if self.own(name):
+                self.idx.type_calls[(name.start, name.end)] = ty
+        for entry in list(getattr(self.hprog, "member_uses", []) or []):
+            # `Box(u8).K`: the constant of the constructor's `struct`
+            # (decisions D-153).
+            name, csym = entry
+            cdecl = getattr(csym, "decl", None)
+            cd = self.idx.def_by_node.get(id(cdecl)) if cdecl is not None else None
+            if cd is not None and self.own(name):
+                if cd.const_value is None:
+                    cd.const_value = getattr(csym, "value", None)
+                self.idx.add_occ(name.start, name.end, cd, False, "name", "hir")
         if self.scope is not None:
             for sym in list(getattr(self.scope, "order", []) or []):
                 self.link_symbol(sym)
@@ -1400,12 +1508,33 @@ class HirLinker:
             span = getattr(f, "span", None)
             if self.own(span):
                 d = self.idx.fn_by_span.get((span.start, span.end))
-                if d is not None and d.hfunc is None:
+                if d is not None and d.hfunc is None and getattr(f, "instance_text", "") == "":
                     d.hfunc = f
                     d.hir_type = getattr(f, "ret", None)
-        for f in funcs:
-            if not self.own(getattr(f, "span", None)):
+                text = getattr(f, "instance_short", "") or getattr(f, "instance_text", "")
+                if text:
+                    self.idx.instances_of.setdefault((span.start, span.end), []).append(text)
+        # One HIR body per declaration (phase 4b, decisions D-147): a
+        # generic's pre-check function when it has one (typed with `T`),
+        # else its first instance; so `expr_types` holds one entry per span.
+        bodies: list[object] = []
+        chosen: dict[tuple[int, int], object] = {}
+        for f in list(getattr(self.hprog, "prechecks", []) or []) + funcs:
+            span = getattr(f, "span", None)
+            if not self.own(span):
                 continue
+            key = (span.start, span.end)
+            if key in chosen:
+                continue
+            chosen[key] = f
+            bodies.append(f)
+            text = getattr(f, "instance_short", "") or getattr(f, "instance_text", "")
+            owner = getattr(f, "owner", None)
+            if text == "" and getattr(owner, "constructed", False) and not getattr(owner, "precheck_only", False):
+                text = getattr(f, "name", "")  # a member of a constructed type: `Box(u8).get` (D-153)
+            if text and not getattr(f, "precheck", False):
+                self.idx.body_instance[key] = text
+        for f in bodies:
             for loc in list(getattr(f, "params", []) or []) + list(getattr(f, "locals", []) or []):
                 self.link_local(loc)
             body = getattr(f, "body", None)
@@ -1460,6 +1589,14 @@ class HirLinker:
                     self.idx.struct_by_uid[uid] = d
         if d is None:
             return
+        if getattr(st, "constructed", False):
+            # One def for every type a `struct` expression made: the first
+            # type linked (the one of the body linked there) types its
+            # fields (decisions D-153).
+            if uid in self.typed_defs or id(d) in self.typed_defs:
+                return
+            self.typed_defs.add(id(d))
+            self.typed_defs.add(uid)
         for f in list(getattr(st, "fields", []) or []):
             fd = d.members.get(getattr(f, "name", ""))
             if fd is not None and fd.kind == "field":

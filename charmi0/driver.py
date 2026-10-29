@@ -341,8 +341,11 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
 # constant operands, a constant zero divisor or out-of-range shift amount;
 # decisions D-114; a constant index or constant slice bounds past an array's
 # end, D-119); the range analysis on CIR reports all the others (and P008).
-# They do not stop lowering and the CIR checkers (decisions D-044).
-OBLIGATION_CODES = ("P001", "P002", "P003", "P004", "P005")
+# They do not stop lowering and the CIR checkers (decisions D-044).  Nor does
+# C003, which sema reports for a pre-check function only (phase 4b,
+# decisions D-148): the program's HIR is complete, and the other pre-check
+# functions are still checked on CIR.
+OBLIGATION_CODES = ("P001", "P002", "P003", "P004", "P005", "C003")
 
 
 def only_obligation_errors(diags: Diagnostics, first: int) -> bool:

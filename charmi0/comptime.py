@@ -26,8 +26,9 @@ Structure (so it ports line by line to charmc):
   handles into ``MemObject`` s: ``VRef`` (``&T`` / ``&mut T``, an object and
   a path), ``VSlice`` (``[]T``: the array at a path, a start and a length)
   and ``VPtr`` (``*T`` / ``*mut T`` / ``?*T``: the array at a path and an
-  element index, or one cell; ``obj`` None is ``null``).  Kinds for
-  ``type`` (4b) and ``Tokens`` / ``Ast`` (4e) are reserved.
+  element index, or one cell; ``obj`` None is ``null``); ``VType`` holds a
+  ``types.Type`` (phase 4b, decisions D-145).  Kinds for ``Tokens`` /
+  ``Ast`` (4e) are reserved.
 * **Memory** (``MemObject``): ``frame`` objects hold the locals and
   temporaries of a comptime call and die at the end of their block or call
   (a later dereference is C009); ``static`` objects are read-only -- a
@@ -291,6 +292,19 @@ class VFn(Value):
         self.func = func
 
 
+class VType(Value):
+    """A value of type ``type`` (phase 4b, spec 3, 6.1, decisions D-145):
+    ``ty`` is the ``types.Type``.  Two type values are equal when their
+    types are (``types.py`` equality: identity for nominal types, structure
+    for structural ones)."""
+
+    def __init__(self, ty: T.Type):
+        self.ty = ty
+
+    def __repr__(self) -> str:
+        return f"<type {self.ty}>"
+
+
 class VRef(Value):
     """``&T`` / ``&mut T``: the place at ``path`` in ``obj``."""
 
@@ -459,6 +473,47 @@ class Frame:
         self.locals: dict = {}
         self.objects: list[MemObject] = []
         self.defers: list[hir.HBlock] = []
+        # The memoized call this frame runs (a function returning `type`;
+        # phase 4b, decisions D-146), else None.
+        self.memo: "MemoEntry | None" = None
+
+
+# ``MemoEntry.state`` (phase 4b, decisions D-146).
+MEMO_RUNNING = 0
+MEMO_DONE = 1
+MEMO_FAILED = 2
+
+
+class MemoEntry:
+    """One memoized comptime call of a function whose result type holds
+    ``type`` (phase 4b, spec 6.1 "Calling ``List(u8)`` twice yields the same
+    type", decisions D-146), kept by sema per (function, canonical argument
+    text).  ``display`` is the call as types made by it are named
+    (``Pair(i32, u8)``); ``partial`` the first nominal type the running call
+    made -- what a recursive call with the same arguments returns while the
+    body still runs (``next: ?*Node(T)``); ``made`` how many it made."""
+
+    def __init__(self, display: str, span: Span | None):
+        self.state = MEMO_RUNNING
+        self.value: object = None
+        self.partial: T.Type | None = None
+        self.display = display
+        self.span = span
+        self.made = 0
+        self.started = False
+        # sema's: a call with a ``ParamType`` argument (the generic
+        # pre-check, D-148), and the pre-check depth a real evaluation
+        # started inside the pre-check restores (-1: none).
+        self.precheck_only = False
+        self.saved_precheck = -1
+        self.arg_spans: dict[str, Span] = {}
+        # The instance note of the errors its evaluation reports, from
+        # ``first_diag`` on (D-150).
+        self.note = ""
+        self.first_diag = 0
+        # The constructor's body has a result expression (``HTypeExpr.result``):
+        # only the type it makes is named after the call (D-146).
+        self.has_result = False
 
 
 # The HIR statement and pattern classes the interpreter evaluates
@@ -551,6 +606,11 @@ class Evaluator:
             hir.HReturn: self.ev_return,
             hir.HStatic: self.ev_static,
             hir.HComptimeBuiltin: self.ev_builtin,
+            hir.HTypeValue: self.ev_type_value,
+            hir.HTypeExpr: self.ev_type_expr,
+            hir.HTypeOp: self.ev_type_op,
+            hir.HDynCall: self.ev_dyn_call,
+            hir.HOpaque: self.ev_opaque,
         }
         self.binop_table: dict = {
             "add": self.op_arith, "sub": self.op_arith, "mul": self.op_arith,
@@ -600,9 +660,11 @@ class Evaluator:
 
     def fail(self, code: str, message: str, span: Span | None, label: str = "",
              notes: list[str] | None = None, help: str | None = None,
-             secondary: list[Label] | None = None) -> object:
+             secondary: list[Label] | None = None, site_label: bool = True) -> object:
         """Report ``code`` with the comptime frame labels and stop the
-        evaluation (``FLOW_ABORT``).  Returns ``VOID`` for convenience."""
+        evaluation (``FLOW_ABORT``).  Returns ``VOID`` for convenience.
+        Without ``site_label`` the evaluation site is not labelled when no
+        call frame is either (a secondary label already points into it)."""
         if self.flow == FLOW_ABORT:
             return VOID
         sec: list[Label] = []
@@ -630,7 +692,8 @@ class Evaluator:
         if len(calls) > MAX_FRAME_LABELS:
             more = len(calls) - MAX_FRAME_LABELS
             nts.append(f"... {more} more frame{'' if more == 1 else 's'}")
-        sec.append(Label(self.site, self.site_label))
+        if site_label or len(calls) > 0:
+            sec.append(Label(self.site, self.site_label))
         self.flow = FLOW_ABORT
         self.diags.error(code, message, span, label=label, secondary=sec, notes=nts, help=help)
         return VOID
@@ -960,6 +1023,94 @@ class Evaluator:
 
     def ev_str_lit(self, e: hir.HStrLit) -> object:
         return VRef(self.string_obj(e.value), (), False)
+
+    def ev_type_value(self, e: hir.HTypeValue) -> object:
+        return VType(e.value)
+
+    def ev_type_op(self, e: hir.HTypeOp) -> object:
+        """A type expression naming a comptime local, built now (decisions
+        D-153): ``[n]t``, ``[]t``, ``?t``, ``E!t``, ``*mut t``, ``fn(A) R``;
+        no bigger than ``types.MAX_TYPE_PARTS``."""
+        parts: list[T.Type] = []
+        for o in e.operands:
+            v = self.eval(o)
+            if self.flow != FLOW_NONE:
+                return VOID
+            assert isinstance(v, VType)
+            parts.append(v.ty)
+        t: T.Type | None = None
+        if e.op == "array":
+            assert e.length is not None
+            n = self.eval(e.length)
+            if self.flow != FLOW_NONE:
+                return VOID
+            assert isinstance(n, int)
+            t = T.ArrayType(parts[0], n)
+        elif e.op == "slice":
+            t = T.SliceType(parts[0], False)
+        elif e.op == "ptr":
+            t = T.RawPtrType(parts[0], e.mut)
+        elif e.op == "fn":
+            params: list[T.Type] = []
+            k = 0
+            while k < len(parts) - 1:
+                params.append(parts[k])
+                k += 1
+            t = T.FnType(tuple(params), parts[len(parts) - 1])
+        elif e.op == "option" or e.op == "result":
+            for p in parts:
+                if isinstance(p, T.NeverType):
+                    return self.fail("C009", f"cannot make `{'?never' if e.op == 'option' else 'an error union of never'}`",
+                                     e.span, "no value of type `never` exists")
+            if e.op == "option":
+                t = self.host.option_of(parts[0])
+            else:
+                t = self.host.result_of(parts[0], parts[1])
+        assert t is not None
+        if T.type_parts(t, T.MAX_TYPE_PARTS) > T.MAX_TYPE_PARTS:
+            return self.fail("C002", f"the type `{clip_text(str(t), MAX_ARG_TEXT)}` has more than "
+                             f"{T.MAX_TYPE_PARTS} parts", e.span, "too large a type",
+                             help="a type may have at most that many parts counted as a tree, so that compile "
+                                  "time stays bounded (decisions D-153)")
+        return VType(t)
+
+    def ev_dyn_call(self, e: hir.HDynCall) -> object:
+        """A type constructor called with comptime arguments this code
+        computed (decisions D-153): the host makes (or finds) the instance
+        for their values, then it is called like any memoized call."""
+        args = self.eval_list(e.args)
+        if args is None:
+            return VOID
+        func = self.host.dyn_instance(e.template, args, e.param_types, e.span)
+        if func is None:
+            return self.abort()  # reported
+        return self.call_function(func, [], e.span)
+
+    def ev_opaque(self, e: hir.HOpaque) -> object:
+        """A value the generic pre-check could not type (D-148): it has no
+        value at compile time."""
+        return self.fail("C008", "a value of an opaque type parameter cannot be evaluated at compile time", e.span,
+                         "not known in the generic pre-check")
+
+    def ev_type_expr(self, e: hir.HTypeExpr) -> object:
+        """A ``struct`` / ``enum`` expression (decisions D-145, D-146): each
+        evaluation makes a new nominal type (sema's ``make_nominal``), its
+        body seeing the values the visible comptime locals have now; in a
+        memoized call (a type constructor), named like the call."""
+        binds: list = []
+        for local in e.locals:
+            obj = self.frame.locals.get(local)
+            if obj is None or not obj.alive:
+                continue
+            v = peek_quiet(obj, ())
+            if v is None:
+                continue
+            binds.append((local, v))
+        entry = self.frame.memo
+        t = self.host.make_nominal(e, binds, entry)
+        if t is None:
+            return self.abort()
+        return VType(t)
 
     def ev_static(self, e: hir.HStatic) -> object:
         obj = e.obj
@@ -1347,7 +1498,27 @@ class Evaluator:
 
     def call_function(self, func: object, args: list, span: Span) -> object:
         assert isinstance(func, hir.HFunction)
+        entry: MemoEntry | None = None
+        if self.host.memoized(func):
+            # A function returning `type` (decisions D-146): one evaluation
+            # per argument tuple; a hit costs no quota.
+            entry = self.host.memo_entry(func, args, span)
+            if entry is None:
+                return self.abort()  # reported (C002 depth, T018)
+            if entry.state == MEMO_DONE:
+                return copy_value(entry.value)
+            if entry.state == MEMO_FAILED:
+                return self.abort()
+            if entry.state == MEMO_RUNNING and entry.partial is not None:
+                return VType(entry.partial)
+            if entry.state == MEMO_RUNNING and entry.started:
+                return self.fail("T018", f"`{entry.display}` depends on itself before it has made its type", span,
+                                 "cyclic type constructor call",
+                                 help="a type constructor may name its own result only inside the `struct` / "
+                                      "`enum` it returns, behind a pointer (`next: ?*Node(T)`; decisions D-146)")
         if not self.tick(span):
+            if entry is not None:
+                self.host.memo_finish(entry, None, func.ret)
             return VOID
         if func.max_depth > 0:
             # `@recursive(max_depth = N)` (D-128): like the compiled
@@ -1365,10 +1536,15 @@ class Evaluator:
             return VOID
         body = self.host.comptime_body(func, span)
         if body is None:
+            if entry is not None:
+                self.host.memo_finish(entry, None, func.ret)
             return self.abort()
         if func.max_depth > 0:
             self.active[func] = self.active.get(func, 0) + 1
         frame = Frame(func, span)
+        frame.memo = entry
+        if entry is not None:
+            self.host.memo_start(entry)
         caller = self.frame
         self.frames.append(frame)
         self.frame = frame
@@ -1392,6 +1568,11 @@ class Evaluator:
             v = self.flow_value
             self.flow = FLOW_NONE
             self.flow_value = VOID
+        if entry is not None:
+            if self.flow != FLOW_NONE:
+                self.host.memo_finish(entry, None, func.ret)
+            elif not self.host.memo_finish(entry, v, func.ret):
+                return self.abort()
         return v
 
     def stack_exhausted(self, func: hir.HFunction, span: Span | None) -> object:
@@ -1565,6 +1746,8 @@ class Evaluator:
         return VPtr(a.obj, a.path, a.index - b, a.single)
 
     def values_equal(self, a: object, b: object, ty: T.Type) -> bool:
+        if isinstance(a, VType) and isinstance(b, VType):
+            return a.ty == b.ty  # identity for nominal types (D-145)
         if isinstance(a, VPtr) and isinstance(b, VPtr):
             if a.obj is None or b.obj is None:
                 return a.obj is None and b.obj is None
@@ -2236,6 +2419,26 @@ class Evaluator:
             n = args[1]
             assert isinstance(p, VPtr) and isinstance(n, int)
             return self.heap_slice(p, n, e.span)
+        if name == "assert_free":
+            # `comptime assert_free(T)` (decisions D-149): checked when it
+            # is evaluated, so an untaken branch checks nothing; C010 at
+            # the instantiating call's type argument (``e.at``).
+            t = args[0]
+            assert isinstance(t, VType)
+            if T.is_linear(t.ty):
+                at = e.at
+                if at is None:
+                    at = e.span
+                written = "T"
+                if len(e.args) == 1 and e.args[0].span is not None:
+                    a_span = e.args[0].span
+                    written = a_span.file.text[a_span.start:a_span.end]
+                return self.fail("C010", f"type argument must be free: `{t.ty}` is linear", at, "a linear type",
+                                 secondary=[Label(e.span, "required free by this `assert_free`")],
+                                 help=f"this generic copies or drops its `{written}` values, so it accepts only "
+                                      "free types; pass a free type, or consume the values explicitly (decisions "
+                                      "D-149)", site_label=False)
+            return VOID
         return self.fail("C008", f"`@{name}` cannot be evaluated at compile time", e.span, "not evaluable")
 
     def alloc(self, elem: T.Type, n: int, span: Span | None) -> object:
@@ -2606,6 +2809,9 @@ def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
     -- ``consts_static`` -- every aggregate, read-only static data instead,
     when it holds no function value), shared references and slices into
     static data ``hir.HStatic``."""
+    if isinstance(ty, T.TypeType):
+        assert isinstance(v, VType)
+        return hir.HTypeValue(ty, span, v.ty)  # comptime code only (D-145)
     if isinstance(ty, T.RangeType):
         return hir.HCoerce(ty, span, hir.HIntLit(ty.base, span, v), "range")
     if isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
@@ -2810,7 +3016,115 @@ def write_image(buf: bytearray, relocs: list, off: int, v: object, ty: T.Type) -
 # Instance keys and texts (decisions D-142)
 
 
-def canonical_text(v: object, ty: T.Type) -> str:
+class TypeKeys:
+    """Identity numbers for nominal types in instance keys (phase 4b,
+    decisions D-147): one per program (sema's ``Checker.type_keys``), in
+    order of first use -- never a ``uid``, which is process-wide.  The dict
+    is only looked up."""
+
+    def __init__(self) -> None:
+        self.serials: dict[int, int] = {}
+
+    def serial(self, uid: int) -> int:
+        s = self.serials.get(uid)
+        if s is None:
+            s = len(self.serials)
+            self.serials[uid] = s
+        return s
+
+
+def type_key(t: T.Type, keys: TypeKeys) -> str:
+    """A text equal for two types exactly when they are equal (``types.py``
+    equality, spec 3.4): structural types by their parts, nominal ones by an
+    identity number (decisions D-147)."""
+    out: list[str] = []
+    type_key_into(out, t, keys)
+    return "".join(out)
+
+
+def type_key_into(out: list[str], t: T.Type, keys: TypeKeys) -> None:
+    if isinstance(t, T.EnumType) and t.builtin == "Option" and len(t.args) == 1:
+        out.append("?(")
+        type_key_into(out, t.args[0], keys)
+        out.append(")")
+        return
+    if isinstance(t, T.EnumType) and t.builtin == "Result" and len(t.args) == 2:
+        out.append("(")
+        type_key_into(out, t.args[1], keys)
+        out.append(")!(")
+        type_key_into(out, t.args[0], keys)
+        out.append(")")
+        return
+    if isinstance(t, T.StructType) or isinstance(t, T.EnumType) or isinstance(t, T.ParamType):
+        out.append("%" + str(keys.serial(t.uid)))
+        return
+    if isinstance(t, T.RangeType):
+        out.append("Range(" + t.base.name + "," + str(t.lo) + "," + str(t.hi) + ")")
+        return
+    if isinstance(t, T.RefType):
+        out.append("&mut(" if t.mut else "&(")
+        type_key_into(out, t.pointee, keys)
+        out.append(")")
+        return
+    if isinstance(t, T.RawPtrType):
+        head = "*"
+        if t.mut:
+            head = "*mut"
+        if t.nullable:
+            head = "?" + head
+        out.append(head + "(")
+        type_key_into(out, t.pointee, keys)
+        out.append(")")
+        return
+    if isinstance(t, T.SliceType):
+        out.append("[](")
+        type_key_into(out, t.elem, keys)
+        out.append(")")
+        return
+    if isinstance(t, T.ArrayType):
+        out.append("[" + str(t.length) + "](")
+        type_key_into(out, t.elem, keys)
+        out.append(")")
+        return
+    if isinstance(t, T.TupleType):
+        out.append("(")
+        i = 0
+        while i < len(t.elems):
+            if i > 0:
+                out.append(",")
+            type_key_into(out, t.elems[i], keys)
+            i += 1
+        out.append(",)")
+        return
+    if isinstance(t, T.FnType):
+        out.append("fn(")
+        i = 0
+        while i < len(t.params):
+            if i > 0:
+                out.append(",")
+            type_key_into(out, t.params[i], keys)
+            i += 1
+        out.append(")(")
+        type_key_into(out, t.ret, keys)
+        out.append(")")
+        return
+    out.append(str(t))
+
+
+def type_link_text(t: T.Type) -> str:
+    """A type as link names spell it (phase 4b, decisions D-147): its
+    display text without spaces (``Pair(i32,u8)``, ``[]u8``, ``&mut.T``);
+    nominal types by their (module-qualified) names.  Two different types may
+    spell alike; sema then adds a ``#k`` suffix."""
+    return link_spelling(str(t))
+
+
+def link_spelling(text: str) -> str:
+    """``text`` with ``", "`` written ``","`` and any other space ``.``."""
+    return text.replace(", ", ",").replace(" ", ".")
+
+
+def canonical_text(v: object, ty: T.Type, keys: "TypeKeys | None" = None) -> str:
     """The canonical text of a frozen comptime argument: equal exactly when
     the values are equal for instance memoization -- integers by value (the
     parameter's type is fixed), floats by bit pattern, aggregates fieldwise,
@@ -2821,7 +3135,9 @@ def canonical_text(v: object, ty: T.Type) -> str:
     the value's size (decisions D-142)."""
     out: list[str] = []
     seen: dict[tuple, int] = {}
-    canon_into(out, v, ty, seen)
+    if keys is None:
+        keys = TypeKeys()
+    canon_into(out, v, ty, seen, keys)
     return "".join(out)
 
 
@@ -2843,7 +3159,11 @@ def slice_bytes(v: VSlice) -> bytes | None:
     return bytes(out)
 
 
-def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int]) -> None:
+def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int], keys: TypeKeys) -> None:
+    if isinstance(ty, T.TypeType):
+        assert isinstance(v, VType)
+        out.append("type:" + type_key(v.ty, keys))
+        return
     if isinstance(ty, T.RangeType) or isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
         out.append(str(v))
         return
@@ -2883,7 +3203,7 @@ def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int]) ->
                 return
             seen[key] = len(seen)
         out.append("&")
-        canon_into(out, peek_quiet(v.obj, v.path), ty.pointee, seen)
+        canon_into(out, peek_quiet(v.obj, v.path), ty.pointee, seen, keys)
         return
     if isinstance(ty, T.SliceType):
         assert isinstance(v, VSlice)
@@ -2908,7 +3228,7 @@ def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int]) ->
             x: object = None
             if isinstance(arr, VAgg):
                 x = arr.elems[k2]
-            canon_into(out, x, ty.elem, seen)
+            canon_into(out, x, ty.elem, seen, keys)
             k2 += 1
         out.append("]")
         return
@@ -2919,12 +3239,12 @@ def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int]) ->
         elif isinstance(ty, T.TupleType):
             out.append("(")
         else:
-            out.append(ty.name + "{")
+            out.append(type_key(ty, keys) + "{")
         i = 0
         while i < len(v.elems):
             if i > 0:
                 out.append(",")
-            canon_into(out, v.elems[i], elem_type(ty, i), seen)
+            canon_into(out, v.elems[i], elem_type(ty, i), seen, keys)
             i += 1
         if isinstance(ty, T.ArrayType):
             out.append("]")
@@ -2940,7 +3260,7 @@ def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int]) ->
         out.append("." + name)
         if pt is not None:
             out.append("(")
-            canon_into(out, v.payload, pt, seen)
+            canon_into(out, v.payload, pt, seen, keys)
             out.append(")")
         return
     out.append("?")
@@ -2975,6 +3295,8 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
     if budget[0] <= 0:
         return "..."
     budget[0] -= 1
+    if isinstance(ty, T.TypeType) and isinstance(v, VType):
+        return str(v.ty)
     if isinstance(ty, T.RangeType) or isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
         return str(v)
     if isinstance(ty, T.FloatType) or isinstance(ty, T.ComptimeFloatType):
@@ -3055,13 +3377,36 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
     return "?"
 
 
+# The longest a comptime argument's text is shown in the name of an
+# instance or of a constructed type (decisions D-153): ``max(T = ....)``,
+# ``Pair(Pair(Pair(Pair(..., ...``.  Names that differ only after the cut get
+# D-147's ``#k`` where they must differ (link names, type names).
+MAX_ARG_TEXT = 48
+
+
+def clip_text(text: str, limit: int) -> str:
+    """``text``, cut to ``limit`` characters ending in ``...`` if longer."""
+    if len(text) <= limit:
+        return text
+    return text[0:limit - 3] + "..."
+
+
+def link_arg_text(v: object, ty: T.Type) -> str:
+    """A comptime argument as an instance's link name spells it (phase 4b,
+    decisions D-147): a type by ``type_link_text``, a value by its display
+    text without spaces (``3``, ``true``, ``[1,2]``)."""
+    if isinstance(ty, T.TypeType) and isinstance(v, VType):
+        return type_link_text(v.ty)
+    return link_spelling(display_text(v, ty))
+
+
 def link_suffix(canon: str) -> str:
     """The deterministic part of an instance's link name built from its
-    canonical argument text: the text itself when it is short and plain,
-    else ``#`` and 16 hex digits of its SHA-256 (decisions D-142)."""
+    argument text: the text itself when it is short and plain, else ``#``
+    and 16 hex digits of its SHA-256 (decisions D-142, D-147)."""
     plain = True
     for ch in canon:
-        if not (ch.isalnum() or ch in "_.:,=-+&[](){}\"\\"):
+        if not (ch.isalnum() or ch in "_.:,=-+&[](){}?!*\"\\"):
             plain = False
             break
     if plain and len(canon) <= MAX_LINK_ARGS and "\"" not in canon and "\\" not in canon:

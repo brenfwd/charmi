@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -29,6 +29,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `15_recursion.charmi` | spec 5.5: a recursive-descent parser marked `@recursive(max_depth = 16)`; input nested deeper returns `error.StackExhausted` instead of overflowing the stack, and the stack bound of `main` is checked after code generation |
 | `16_pipelines.charmi` | spec 2's pipelines `lhs \|> rhs`: multi-stage chains with `_` as the piped value (no currying), `?` in a stage, range facts flowing through the stages (`_.min(100) \|> Ok(_ * 2)` needs no wrapping), a linear report threaded through `\|> _.add(v)` stages and closed by the last one; `06` and `14` use pipelines too |
 | `17_comptime.charmi` | spec 6.1's comptime: a CRC-32 table computed by an ordinary function into a `const` (one static global), an array length from a comptime call, a comptime-only `tri(n) comptime_int` that recurses, and `ring(comptime n: usize) [n]u32` with one instance per distinct `n` |
+| `18_generics.charmi` | spec 6.1-6.3 and 9.4's generics: `max(comptime T: type, a: T, b: T)` with explicit type arguments (one instance per type), the type constructor `Pair(A, B)` (memoized, linear with a `Ticket` component, destructured through an alias), a `pub` generic that passes the linear pre-check, and a fixed-capacity `Stack(comptime T: type, comptime N: usize)` of free elements (`comptime assert_free(T)`) |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 
@@ -45,6 +46,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/unbounded_recursion.charmi` | `P006`: recursion with nothing bounding its depth (mark it `@recursive(max_depth = N)` or write a loop) |
 | `rejected/comptime_extern.charmi` | `C001`: a constant's evaluation reaches a call of the C function `puts` (comptime code performs no I/O; an untaken branch may hold such a call) |
 | `rejected/comptime_quota.charmi` | `C002`: a comptime loop that never ends runs out of the eval quota (1,000,000 backward branches and calls) at its keyword |
+| `rejected/generic_leak.charmi` | `C003`: the linear pre-check of a `pub` generic -- `keep_first(comptime T: type, a: T, b: T)` drops `b`, which would leak a linear `T` (consume it, or require a free `T` with `comptime assert_free(T)`) |
 
 `packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
 

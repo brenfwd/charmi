@@ -1209,7 +1209,9 @@ class Parser:
         `{` after them is the body, never their value (D-112): `while o ??
         break {` is `while (o ?? break) {`."""
         t = self.cur()
-        if not can_start_expr(t):
+        if not can_start_expr(t) and pub_destructure_len(self.tokens, self.pos) == 0:
+            # `return pub destructure linear struct { .. }` (a type
+            # constructor's result, decisions D-087, D-146) is a value too.
             return None
         if t.nl_before and self.nl_sensitive:
             return None

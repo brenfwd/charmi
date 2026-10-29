@@ -202,8 +202,11 @@ class DebugInfo:
             flags = flags + " | DISPFlagLocalToUnit"
         if self.optimized:
             flags = flags + " | DISPFlagOptimized"
+        name = fn.name
+        if fn.debug_name != "":
+            name = fn.debug_name  # an instance: `max(i32)` (phase 4b, D-147)
         node = self.node("DISubprogram", {
-            "name": fn.name,
+            "name": name,
             "linkageName": llfn.name,  # `charmi:main` for `main` (D-132)
             "scope": file,
             "file": file,

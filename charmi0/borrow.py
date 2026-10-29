@@ -114,7 +114,7 @@ from __future__ import annotations
 
 from . import cir
 from . import types as T
-from .diagnostics import Diagnostics, Label, Span
+from .diagnostics import Diagnostics, Label, Span, note_instance_errors, precheck_errors
 from .linearity import check_terminators, fallback_span, place_name, reverse_postorder
 
 READ = "read"
@@ -730,7 +730,7 @@ class _FnChecker:
         elif isinstance(inst, (cir.StorageLive, cir.StorageDead)):
             self.set_holds(h, inst.local, set())
             self.kill_deref_loans(h, inst.local)
-        elif isinstance(inst, (cir.Discard, cir.Destructure, cir.IterEnd)):
+        elif isinstance(inst, (cir.Discard, cir.Destructure, cir.IterEnd, cir.Forget)):
             pass
         else:
             raise TypeError(f"unknown instruction {inst!r}")
@@ -966,8 +966,8 @@ class _FnChecker:
             self.operand_use(inst.operand, uses)
         elif isinstance(inst, cir.Destructure):
             uses.append(inst.place.local)
-        elif isinstance(inst, cir.IterEnd):
-            pass  # no access: the elements were all taken (D-080)
+        elif isinstance(inst, cir.IterEnd) or isinstance(inst, cir.Forget):
+            pass  # no access: the elements were all taken (D-080); a pre-check's forget (D-148)
         else:
             raise TypeError(f"unknown instruction {inst!r}")
         return uses, defs
@@ -1675,5 +1675,21 @@ def check_function(fn: cir.Function, diags: Diagnostics) -> None:
 
 
 def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+    # The pre-check functions of `pub` generics first (spec 6.2, decisions
+    # D-148): each L-code is one C003 at the definition, anything else is
+    # dropped; the errors of their instances cannot hide them.
+    for fn in prog.prechecks:
+        first = len(diags.items)
+        diags.limit_suspended += 1
+        diags.precheck_depth += 1
+        try:
+            check_function(fn, diags)
+        finally:
+            diags.precheck_depth -= 1
+            precheck_errors(diags, first, fn.name, fn.name_span, fn.precheck_params)
+            diags.resume_limit()
     for fn in prog.functions:
+        first = len(diags.items)
         check_function(fn, diags)
+        if len(fn.instance_notes) > 0:
+            note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

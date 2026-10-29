@@ -355,8 +355,8 @@ class MemoizationTests(unittest.TestCase):
         names = [s.instance_text for s in c.instance_order]
         self.assertEqual(names, ["zeros(n = 4)", "zeros(n = 5)"])
         fns = [f.symbol for f in prog.functions]
-        self.assertIn("charmi.zeros(n=4)", fns)
-        self.assertIn("charmi.zeros(n=5)", fns)
+        self.assertIn("charmi.zeros(4)", fns)
+        self.assertIn("charmi.zeros(5)", fns)
         self.assertNotIn("charmi.zeros", fns)  # the template itself is never lowered
 
     def test_a_comptime_block_in_an_instance_runs_once_per_instance(self):

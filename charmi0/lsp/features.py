@@ -289,6 +289,8 @@ def def_code(idx: Index, d: Def) -> str:
         if d.type_expr is not None:
             return f"{owner}{d.name}({type_str(d.hir_type) or node_text(idx, d.type_expr, 60)})"
         return f"{owner}{d.name}"
+    if is_type_param(d):
+        return f"comptime {d.name}: type"  # phase 4b
     if k in ("param", "let", "var", "binding"):
         ty = value_type_text(idx, d)
         word = {"param": "", "let": "let ", "var": "var ", "binding": "let "}[k]
@@ -324,11 +326,95 @@ def def_notes(idx: Index, d: Def) -> list[str]:
     if k in LOCAL_KINDS or k == "field":
         if is_linear_type(d.hir_type):
             notes.append("linear value: must be consumed exactly once")
-        if k == "param":
+        if is_type_param(d):
+            notes.append("type parameter: bound to a type argument in each instance (decisions D-145)")
+        elif k == "param":
             notes.append("parameter")
         elif k == "var":
             notes.append("mutable local")
     return notes
+
+
+# A generic's hover lists at most this many of its instances (phase 4b).
+MAX_HOVER_INSTANCES = 8
+
+
+def constructed_type_text(ty: object) -> str:
+    """A type made by a type-constructor call (phase 4b, decisions D-146):
+    the struct or enum with its fields / variants at their concrete types
+    (``struct Pair(i32, u8) { first: i32, second: u8 }``)."""
+    name = type_str(ty) or "?"
+    if isinstance(ty, T.StructType):
+        word = "linear struct" if ty.declared_linear else "struct"
+        parts: list[str] = []
+        for f in ty.fields:
+            if len(parts) == 12:
+                parts.append("...")
+                break
+            parts.append(f"{f.name}: {type_str(f.ty) or '?'}")
+        return f"{word} {name} {{ " + ", ".join(parts) + " }" if parts else f"{word} {name} {{}}"
+    if isinstance(ty, T.EnumType):
+        word = "linear enum" if ty.declared_linear else "enum"
+        vparts: list[str] = []
+        for v in ty.variants:
+            if len(vparts) == 12:
+                vparts.append("...")
+                break
+            if v.payload is not None:
+                vparts.append(f"{v.name}({type_str(v.payload) or '?'})")
+            else:
+                vparts.append(v.name)
+        return f"{word} {name} {{ " + ", ".join(vparts) + " }"
+    return name
+
+
+def constructed_notes(ty: object) -> list[str]:
+    if is_linear_type(ty):
+        return ["kind: **linear** (computed from its contents) — every value must be consumed exactly once"]
+    return ["kind: **free** — values may be copied and discarded implicitly"]
+
+
+def is_generic_def(d: Def) -> bool:
+    """A fn declared with ``comptime`` parameters: only its instances
+    have HIR (phase 4a, 4b)."""
+    for p in list(getattr(d.node, "params", []) or []):
+        if getattr(p, "is_comptime", False):
+            return True
+    return False
+
+
+def instance_notes(idx: Index, d: Def) -> list[str]:
+    """Up to ``MAX_HOVER_INSTANCES`` instances of the generic ``d``."""
+    node = d.node
+    span = getattr(node, "span", None)
+    if span is None:
+        return []
+    insts = idx.instances_of.get((span.start, span.end), [])
+    if not insts:
+        return []
+    shown = ", ".join("`" + x + "`" for x in insts[:MAX_HOVER_INSTANCES])
+    more = len(insts) - MAX_HOVER_INSTANCES
+    if more > 0:
+        shown += f", and {more} more"
+    word = "instance" if len(insts) == 1 else "instances"
+    return [f"{word}: {shown}"]
+
+
+def body_instance_note(idx: Index, offset: int) -> str | None:
+    """The instance whose HIR the hovers in a generic's body show (phase
+    4b): "in instance `max(T = i32)`"; None in a pre-checked body (its
+    types are the parameters themselves) or a non-generic one."""
+    fr = idx.fn_at(offset)
+    while fr is not None:
+        fd = fr.fn
+        node = getattr(fd, "node", None) if fd is not None else None
+        span = getattr(node, "span", None)
+        if span is not None:
+            text = idx.body_instance.get((span.start, span.end))
+            if text is not None:
+                return f"in instance `{text}`"
+        break
+    return None
 
 
 def hover_markdown(code: str, notes: list[str], doc: str | None) -> str:
@@ -557,14 +643,32 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     if o is not None:
         hidx, d = follow(idx, o.defn)
         inst = idx.instance_calls.get((o.start, o.end))
+        made = idx.type_calls.get((o.start, o.end))
         if d.kind == "module":
             md = module_hover(d)
+        elif made is not None:
+            # A type-constructor call in a type position: the type it made
+            # (phase 4b, decisions D-146).
+            md = hover_markdown(constructed_type_text(made),
+                                constructed_notes(made) + ["made by `" + d.name + "` (a type constructor)"], d.doc)
         elif inst is not None:
             # A call of a function with comptime parameters: the instance it
             # calls (phase 4a, decisions D-142).
             md = hover_markdown(inst, ["instance of `" + d.name + "` (comptime parameters bound)"], d.doc)
         else:
-            md = hover_markdown(def_code(hidx, d), def_notes(hidx, d), d.doc)
+            notes = def_notes(hidx, d)
+            if d.kind in FN_KINDS and is_generic_def(d):
+                notes = notes + instance_notes(hidx, d)
+            if d.kind in LOCAL_KINDS and not is_type_param(d):
+                where = body_instance_note(idx, o.start)
+                if where is not None:
+                    notes = notes + [where]
+            cv = d.const_value
+            tv = getattr(cv, "type_value", None)
+            if (d.kind in ("const", "assoc_const", "local_const") and getattr(cv, "kind", None) == "type"
+                    and isinstance(tv, (T.StructType, T.EnumType)) and tv.constructed):
+                notes = notes + ["`" + constructed_type_text(tv) + "`"] + constructed_notes(tv)
+            md = hover_markdown(def_code(hidx, d), notes, d.doc)
             if hidx is not idx:
                 md = md + f"\n\n*defined in `{hidx.path}`*"
         return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(o.start, o.end)}
@@ -589,6 +693,9 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
             notes = []
             if is_linear_type(ty):
                 notes.append("linear value: must be consumed exactly once")
+            where = body_instance_note(idx, offset)
+            if where is not None:
+                notes.append(where)
             md = hover_markdown(ts, notes, None)
             return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(s, e)}
     return None
@@ -1431,7 +1538,7 @@ def other_line_index(f: object, cache: dict) -> LineIndex:
 
 
 TOKEN_TYPES = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
-               "enumMember", "function", "method", "operator"]
+               "enumMember", "function", "method", "operator", "typeParameter"]
 TOKEN_MODIFIERS = ["declaration", "readonly", "linear", "mutable"]
 
 _TT = {name: i for i, name in enumerate(TOKEN_TYPES)}
@@ -1444,6 +1551,17 @@ KIND_TOKEN = {
     "local_const": "variable", "const": "variable", "assoc_const": "variable", "import": "namespace",
     "module": "namespace",
 }
+
+
+def is_type_param(d: Def) -> bool:
+    """A ``comptime T: type`` parameter (phase 4b, decisions D-145)."""
+    if d.kind != "param":
+        return False
+    node = d.node
+    if not getattr(node, "is_comptime", False):
+        return False
+    ty = unparen(getattr(node, "ty", None))
+    return isinstance(ty, A.Name) and ty.ident == "type"
 
 
 def semantic_legend() -> dict:
@@ -1472,6 +1590,8 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
             if others:
                 d = others[0].defn
                 tname = KIND_TOKEN.get(d.kind, tname)
+        if is_type_param(d):
+            tname = "typeParameter"  # `comptime T: type` and its uses (phase 4b)
         last_key = (o.start, o.end)
         mods = 0
         if o.is_def:

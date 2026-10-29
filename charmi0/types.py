@@ -38,6 +38,18 @@ is *resolved* (a fixpoint over mutually recursive functions).  Until then
 it has no layout (``enum_layout`` returns None and caches nothing); after,
 it is an ordinary user enum (``builtin`` ""), printed with its variant
 names (``parse.Error { BadDigit, TooLong }``).
+
+Generics (phase 4b, decisions D-145..D-148): ``TYPE``'s values are
+``Type`` objects.  A struct or enum made by evaluating a type expression
+(a type constructor's result, ``Pair(i32, u8)``) has ``constructed`` set;
+one holding a ``type`` field is ``comptime_only``; ``ParamType`` is a
+``comptime T: type`` parameter as the generic linear pre-check sees it
+(opaque, linear unless exempted), ``ANY_FREE`` the pre-check's untyped
+value, and a type made from them is ``precheck_only`` (``contains_param``):
+never laid out or compiled.  Structural types are bounded (decisions D-153):
+``type_parts`` counts a type as a tree, and sema rejects one with more than
+``MAX_TYPE_PARTS`` parts (C002), so no query on a type (equality, hashing,
+display, layout) can take exponential time on a type that shares its parts.
 """
 
 from __future__ import annotations
@@ -176,9 +188,20 @@ class ComptimeFloatType(_Singleton):
 
 
 class TypeType(_Singleton):
-    """The type of types (comptime only)."""
+    """The type of types (comptime only; phase 4b, decisions D-145): its
+    values are ``Type`` objects (``comptime.VType`` in the interpreter)."""
 
     _name = "type"
+
+
+class AnyFreeType(_Singleton):
+    """The untyped free value of the generic pre-check (phase 4b, spec 6.2,
+    decisions D-148): what a member, method or operator of a ``ParamType``
+    value gives -- its real type is only known per instance.  It coerces to
+    and from every type without an error, is free and copyable, and has no
+    layout (pre-check functions are never compiled)."""
+
+    _name = "{unknown}"
 
 
 I8 = IntType("i8", 8, True)
@@ -201,6 +224,7 @@ NEVER = NeverType()
 COMPTIME_INT = ComptimeIntType()
 COMPTIME_FLOAT = ComptimeFloatType()
 TYPE = TypeType()
+ANY_FREE = AnyFreeType()
 
 INT_TYPES: dict[str, IntType] = {
     t.name: t for t in (I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, ISIZE, USIZE)
@@ -319,6 +343,102 @@ def _next_uid() -> int:
 
 
 @dataclass(eq=False)
+class ParamType(Type):
+    """A ``comptime T: type`` parameter as the generic linear pre-check sees
+    it (phase 4b, spec 6.2, decisions D-148): an opaque type named after the
+    parameter, compared by identity, with no members and no layout.
+    ``linear`` is True ("pre-checked with ``T`` linear") unless the body
+    begins with ``comptime assert_free(T)``.  ``constraint`` stays None until
+    4g's ``comptime W: I`` (an interface); 4c and 4g reuse the class."""
+
+    name: str
+    linear: bool = True
+    constraint: object = None
+    uid: int = field(default_factory=_next_uid)
+
+    def __str__(self) -> str:
+        return self.name
+
+    def __repr__(self) -> str:
+        return f"<param {self.name}#{self.uid}>"
+
+    __hash__ = object.__hash__
+
+
+# Phase 4b (decisions D-153): the most parts a structural type may have,
+# counted as a tree (``type_parts``).  Sharing a part (`(T, T)` with `T`
+# itself a pair) doubles the tree at each level, and every recursive query
+# walks the tree, so sema reports C002 for a bigger type where it is made.
+MAX_TYPE_PARTS = 4096
+
+
+def type_parts(t: Type, limit: int) -> int:
+    """The number of parts of ``t`` as a tree: one for each structural type
+    (a reference, pointer, slice, array, tuple, fn type, ``?T``, ``E!T``) and
+    for each leaf (a primitive, ``Range``, a struct, enum or type parameter,
+    which are not expanded); the walk stops at ``limit + 1``."""
+    count = 0
+    stack: list[Type] = [t]
+    while len(stack) > 0:
+        cur = stack.pop()
+        count += 1
+        if count > limit:
+            return count
+        if isinstance(cur, TupleType):
+            for el in cur.elems:
+                stack.append(el)
+        elif isinstance(cur, ArrayType) or isinstance(cur, SliceType):
+            stack.append(cur.elem)
+        elif isinstance(cur, RefType) or isinstance(cur, RawPtrType):
+            stack.append(cur.pointee)
+        elif isinstance(cur, FnType):
+            for pt in cur.params:
+                stack.append(pt)
+            stack.append(cur.ret)
+        elif isinstance(cur, EnumType) and (cur.builtin == "Option" or cur.builtin == "Result"):
+            for a in cur.args:
+                stack.append(a)
+    return count
+
+
+def contains_param(t: Type) -> bool:
+    """``t`` mentions a ``ParamType`` (or the pre-check's untyped value):
+    a type that only exists in the generic pre-check (decisions D-148)."""
+    return _contains_param(t, set())
+
+
+def _contains_param(t: Type, visiting: set[int]) -> bool:
+    if isinstance(t, (ParamType, AnyFreeType)):
+        return True
+    if isinstance(t, (RefType, RawPtrType)):
+        return _contains_param(t.pointee, visiting)
+    if isinstance(t, (SliceType, ArrayType)):
+        return _contains_param(t.elem, visiting)
+    if isinstance(t, TupleType):
+        return any(_contains_param(e, visiting) for e in t.elems)
+    if isinstance(t, FnType):
+        return any(_contains_param(p, visiting) for p in t.params) or _contains_param(t.ret, visiting)
+    if isinstance(t, StructType):
+        if t.precheck_only:
+            return True
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        return any(_contains_param(f.ty, visiting) for f in t.fields)
+    if isinstance(t, EnumType):
+        if t.precheck_only:
+            return True
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        for a in t.args:
+            if isinstance(a, Type) and _contains_param(a, visiting):
+                return True
+        return any(v.payload is not None and _contains_param(v.payload, visiting) for v in t.variants)
+    return False
+
+
+@dataclass(eq=False)
 class StructField:
     """``is_pub``: readable everywhere; ``pub_package``: readable in the
     modules of the struct's package directory (``pub(package)``, D-104)."""
@@ -393,6 +513,16 @@ class StructType(Type):
     uid: int = field(default_factory=_next_uid)
     # Cached by ``struct_layout_info`` once the fields are complete.
     layout_info: "StructLayoutInfo | None" = None
+    # Phase 4b (decisions D-146): made by evaluating a ``struct`` expression
+    # in comptime code (a type constructor's result, named like its call:
+    # ``Pair(i32, u8)``), whose associated items are declared lazily;
+    # ``precheck_only``: made with a ``ParamType`` argument by the generic
+    # pre-check, so it is never laid out or compiled.
+    constructed: bool = False
+    precheck_only: bool = False
+    # A field (payload) holds a `type` value: the type is comptime-only
+    # (phase 4b, spec 3.2's `Field`, decisions D-145).
+    comptime_only: bool = False
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -513,6 +643,12 @@ class EnumType(Type):
     layout_known: bool = False
     # An inferred error set `f.Error` (phase 3c, decisions D-124).
     error_set: "ErrorSetInfo | None" = None
+    # Phase 4b (decisions D-146): as for StructType.
+    constructed: bool = False
+    precheck_only: bool = False
+    # A field (payload) holds a `type` value: the type is comptime-only
+    # (phase 4b, spec 3.2's `Field`, decisions D-145).
+    comptime_only: bool = False
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):
@@ -754,6 +890,8 @@ def _is_linear(t: Type, visiting: set[int]) -> bool:
         return any(_is_linear(e, visiting) for e in t.elems)
     if isinstance(t, ArrayType):
         return t.length > 0 and _is_linear(t.elem, visiting)
+    if isinstance(t, ParamType):
+        return t.linear  # the pre-check's opaque `T` (decisions D-148)
     # Primitives, references, raw pointers, slices, fn types: free.
     return False
 

@@ -1952,10 +1952,13 @@ def generate(prog: cir.Program, opts: Options) -> str:
     return gen.run()
 
 
-def parse_and_verify(ir_text: str) -> "llvm.ModuleRef":
+def parse_and_verify(ir_text: str, context: "llvm.ContextRef | None" = None) -> "llvm.ModuleRef":
+    """``context``: the LLVM context to parse into (None: LLVM's global one,
+    where an identified struct type named like one parsed before is renamed
+    with a `.N` suffix)."""
     init_llvm(False)
     try:
-        mod = llvm.parse_assembly(ir_text)
+        mod = llvm.parse_assembly(ir_text, context)
     except RuntimeError as exc:
         raise CodegenError(f"LLVM rejected the generated IR: {exc}")
     try:
@@ -2090,7 +2093,20 @@ def emit_object(ir_text: str, opts: Options, frames: dict[str, int] | None = Non
     size of every function LLVM laid out a non-empty frame for goes into
     ``frames`` (symbol -> bytes; decisions D-130)."""
     tm = create_target_machine(opts)
-    mod = parse_and_verify(ir_text)
+    # A fresh LLVM context per object: in the global one, a struct type named
+    # like one an earlier compile of this process parsed would be renamed,
+    # so the IR would depend on what the process compiled before (spec 8.6;
+    # the language server compiles many programs, decisions D-147).
+    context = llvm.create_context()
+    mod = parse_and_verify(ir_text, context)
+    try:
+        return emit_parsed(mod, tm, opts, frames)
+    finally:
+        mod.close()  # before its context goes away
+
+
+def emit_parsed(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opts: Options,
+                frames: dict[str, int] | None) -> bytes:
     mod.triple = tm.triple
     mod.data_layout = str(tm.target_data)
     if opts.emit_llvm_path:

@@ -139,9 +139,32 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         lowerer.lower()
         functions.append(builders[i].fn)
         i += 1
+    check_link_names(functions, diags)
+    prechecks: list[cir.Function] = []
+    for hf in hprog.prechecks:
+        # A pre-check function (phase 4b, decisions D-148) is lowered for
+        # the linearity and borrow checkers only, like comptime code.
+        pf = lower_for_checks(hf, False)
+        pf.precheck_params = list(hf.precheck_params)
+        prechecks.append(pf)
     return cir.Program(functions=functions, externs=ctx.extern_list,
                        structs=list(hprog.structs), link_libs=list(hprog.link_libs),
-                       enums=list(hprog.enums))
+                       enums=list(hprog.enums), prechecks=prechecks)
+
+
+def check_link_names(functions: list[cir.Function], diags: Diagnostics) -> None:
+    """Every function has its own link name (phase 4b, decisions D-147):
+    instances and members of constructed types are named after their
+    arguments, with a ``#k`` suffix when two spell alike; a collision left
+    is a compiler bug (I001), never a silent rename by LLVM."""
+    seen: dict[str, cir.Function] = {}
+    for f in functions:
+        other = seen.get(f.symbol)
+        if other is not None:
+            diags.error("I001", f"internal compiler error: two functions have the link name `{f.symbol}`"
+                        f" (`{other.name}` and `{f.name}`)", f.span)
+            continue
+        seen[f.symbol] = f
 
 
 def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
@@ -157,6 +180,8 @@ def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
     b.fn.max_depth = hf.max_depth  # `@recursive(max_depth = N)` (D-128)
     b.fn.recursive_span = hf.recursive_span
     b.fn.name_span = hf.name_span
+    b.fn.instance_notes = list(hf.instance_notes)  # phase 4b (D-150)
+    b.fn.debug_name = hf.instance_short  # `max(i32)` (D-147)
     return b
 
 
@@ -811,6 +836,8 @@ class FunctionLowerer:
             return cir.Const(None, e.ty)
         if isinstance(e, hir.HStatic):
             return cir.Const(e.obj, e.ty)  # static data computed at compile time (D-140)
+        if isinstance(e, hir.HDeref) and e.raw_owned:
+            return self.lower_raw_read(e)
         if isinstance(e, hir.HLocalRef) or isinstance(e, hir.HDeref):
             return self.read_dyn(e, self.read_place(self.lower_place(e)))
         if isinstance(e, hir.HField) or isinstance(e, hir.HIndex):
@@ -876,7 +903,72 @@ class FunctionLowerer:
             return self.lower_call_indirect(e)
         if isinstance(e, hir.HComptimeBuiltin):
             return self.lower_comptime_builtin(e)
+        if isinstance(e, hir.HTypeValue) or isinstance(e, hir.HTypeExpr):
+            # Comptime code only (D-145): an opaque `type` value for the checkers.
+            if not self.ctx.check_only:
+                raise LowerError("a `type` value outside comptime code")
+            return cir.Const(None, T.TYPE, e.span)
+        if isinstance(e, hir.HTypeOp) or isinstance(e, hir.HDynCall):
+            # Comptime code only (D-153): its operands are used, the type it
+            # builds is an opaque `type` value for the checkers.
+            if not self.ctx.check_only:
+                raise LowerError("a type built at compile time outside comptime code")
+            for c in hir.expr_children(e):
+                self.discard_if_value(self.lower_operand(c), c.span)
+            return cir.Const(None, T.TYPE, e.span)
+        if isinstance(e, hir.HOpaque):
+            return self.lower_opaque(e)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
+
+    def lower_raw_read(self, e: hir.HDeref) -> cir.Operand:
+        """``p.read()`` (phase 4b, decisions D-150): one ``Assign`` marked
+        ``raw`` moves (or copies) the pointee out of the memory ``p``
+        owns into a temporary."""
+        op = self.lower_operand(e.base)
+        if isinstance(self.fn.operand_type(op), T.NeverType):
+            return self.dead_operand(e.ty)
+        t = self.operand_to_temp_local(op, e.base.span)
+        src = cir.Place(t).deref()
+        dest = cir.Place(self.new_temp(e.ty, e.span))
+        self.emit(cir.Assign(dest, cir.Use(self.read_place(src)), e.span, False, True))
+        return self.use_place(dest)
+
+    def lower_opaque(self, e: hir.HOpaque) -> cir.Operand:
+        """What the generic pre-check cannot type (phase 4b, decisions
+        D-148): a call of a stub taking a shared borrow of each ``reads``
+        place (non-places are consumed) and each ``moves`` value, then a
+        ``Forget`` of the ``forget`` place (a method call's receiver, whose
+        receiver kind is unknown).  Only pre-check functions, lowered for the
+        checkers alone, contain it."""
+        if not self.ctx.check_only:
+            raise LowerError("an opaque pre-check operation outside a pre-check function")
+        ops: list[cir.Operand] = []
+        for r in e.reads:
+            if hir.is_place(r):
+                p = self.lower_place(r)
+                ops.append(self.ref_into_temp(p, False, None, r.span))
+            else:
+                ops.append(self.stabilize(self.lower_operand(r), r.span))
+        for m in e.moves:
+            ops.append(self.stabilize(self.lower_operand(m), m.span))
+        stub = cir.FunctionBuilder("<opaque>", "<opaque>", e.ty, e.span)
+        for op in ops:
+            stub.new_local(self.fn.operand_type(op), "param")
+        dest: cir.Place | None = None
+        if not _no_value(e.ty):
+            dest = cir.Place(self.new_temp(e.ty, e.span))
+        self.emit(cir.Call(dest, stub.fn, ops, e.span, None, self.unsafe_depth > 0))
+        if e.forget is not None and hir.is_place(e.forget):
+            fp = self.lower_place(e.forget)
+            if not fp.has_deref:
+                self.emit(cir.Forget(cir.Place(fp.local), e.span))
+        if isinstance(e.ty, T.NeverType):
+            self.b.terminate(cir.Unreachable(e.span))
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
+        if dest is None:
+            return cir.Const(None, T.VOID)
+        return self.use_place(dest)
 
     def lower_comptime_builtin(self, e: hir.HComptimeBuiltin) -> cir.Operand:
         """A run-time ``@set_eval_quota(n)`` is a no-op (decisions D-141,
@@ -1953,7 +2045,7 @@ class FunctionLowerer:
             ops = self.lower_args([s.value], None, [s.place], False, pending)
             rv = cir.Use(ops[0])
         p = self.lower_place(s.place, True)
-        self.emit(cir.Assign(p, rv, s.span))
+        self.emit(cir.Assign(p, rv, s.span, False, s.raw_owned))  # `p.write(x)` (D-150)
         self.finish_pending(pending, s.span)
 
     # -- control flow ------------------------------------------------------------------------

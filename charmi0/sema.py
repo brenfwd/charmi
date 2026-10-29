@@ -62,7 +62,7 @@ from . import hir
 from . import patterns as PM
 from . import resolve as R
 from . import types as T
-from .diagnostics import Diagnostics, Label, Span
+from .diagnostics import MAX_INSTANCE_NOTES, Diagnostics, Label, Span, note_instance_errors, precheck_errors
 
 
 # ---------------------------------------------------------------------------
@@ -391,7 +391,9 @@ def stmt_always_diverges(s: hir.HStmt) -> bool:
 
 def by_value_structs(ty: T.Type) -> list[T.Type]:
     """Struct and enum types stored inline in a value of ``ty`` (not behind
-    a pointer)."""
+    a pointer).  An array's element type counts even for ``[0]T``: its
+    layout (the alignment) needs ``T``'s, so ``[0]N`` inside ``N`` is a
+    self-containment too (T019, decisions D-153)."""
     if isinstance(ty, T.StructType) or isinstance(ty, T.EnumType):
         return [ty]
     if isinstance(ty, T.TupleType):
@@ -400,8 +402,7 @@ def by_value_structs(ty: T.Type) -> list[T.Type]:
             out.extend(by_value_structs(e))
         return out
     if isinstance(ty, T.ArrayType):
-        if ty.length > 0:
-            return by_value_structs(ty.elem)
+        return by_value_structs(ty.elem)
     return []
 
 
@@ -519,6 +520,92 @@ def closure_type_name(span: Span) -> str:
         k -= 1
     base = path[k + 1:]
     return "{closure@" + base + ":" + str(span.line) + ":" + str(span.col) + "}"
+
+
+def ast_children(e: ast.Expr) -> list[ast.Expr]:
+    """The sub-expressions of the common value and type expressions (for
+    ``BodyChecker.mentions_local``; blocks, closures and control flow have
+    none here: an argument holding one is checked statically)."""
+    out: list[ast.Expr] = []
+    if isinstance(e, ast.Paren):
+        out.append(e.inner)
+    elif isinstance(e, ast.Field):
+        out.append(e.base)
+    elif isinstance(e, ast.Index):
+        out.append(e.base)
+        out.append(e.index)
+    elif isinstance(e, ast.Call):
+        out.append(e.callee)
+        for a in e.args:
+            out.append(a)
+    elif isinstance(e, ast.Unary):
+        out.append(e.operand)
+    elif isinstance(e, ast.Binary):
+        out.append(e.lhs)
+        out.append(e.rhs)
+    elif isinstance(e, ast.Cast):
+        out.append(e.expr)
+    elif isinstance(e, ast.StructLit):
+        for fi in e.fields:
+            out.append(fi.value)
+    elif isinstance(e, ast.ArrayLit) or isinstance(e, ast.Tuple):
+        for el in e.elems:
+            out.append(el)
+    elif isinstance(e, ast.ArrayType):
+        out.append(e.length)
+        out.append(e.elem)
+    elif isinstance(e, ast.SliceType):
+        out.append(e.elem)
+    elif isinstance(e, ast.OptionalType):
+        out.append(e.inner)
+    elif isinstance(e, ast.ErrorUnionType):
+        out.append(e.ok)
+        if e.error is not None:
+            out.append(e.error)
+    elif isinstance(e, ast.PtrType):
+        out.append(e.pointee)
+    elif isinstance(e, ast.FnTypeExpr):
+        for pe in e.params:
+            out.append(pe)
+        if e.ret is not None:
+            out.append(e.ret)
+    return out
+
+
+def runtime_local_in(h: hir.HExpr) -> hir.HLocal | None:
+    """A local that ``h`` (run-time code) reads, if any: its value is not
+    known at compile time."""
+    stack: list[hir.HExpr] = [h]
+    while len(stack) > 0:
+        cur = stack.pop()
+        if isinstance(cur, hir.HLocalRef):
+            return cur.local
+        for c in hir.expr_children(cur):
+            stack.append(c)
+    return None
+
+
+def hir_has_error(h: hir.HExpr) -> bool:
+    """``h`` holds an error placeholder (an expression of the error type):
+    a part of it failed and was reported where it was written."""
+    stack: list[hir.HExpr] = [h]
+    while len(stack) > 0:
+        cur = stack.pop()
+        if is_err(cur.ty):
+            return True
+        for c in hir.expr_children(cur):
+            stack.append(c)
+    return False
+
+
+def span_place(span: Span) -> str:
+    """``main.charmi:12:13``: a source position in a type's name (the file's
+    base name, never a uid; decisions D-146)."""
+    path = span.file.path
+    k = len(path) - 1
+    while k >= 0 and path[k] != "/" and path[k] != "\\":
+        k -= 1
+    return path[k + 1:] + ":" + str(span.line) + ":" + str(span.col)
 
 
 def capture_field_name(h: hir.HExpr) -> str | None:
@@ -848,6 +935,14 @@ def place_through_deref(h: hir.HExpr) -> bool:
         return False
 
 
+def place_through_raw(h: hir.HExpr) -> bool:
+    """The innermost dereference on the path of ``h`` is of a raw pointer."""
+    cur = h
+    while isinstance(cur, hir.HField) or isinstance(cur, hir.HIndex):
+        cur = cur.base
+    return isinstance(cur, hir.HDeref) and isinstance(cur.base.ty, T.RawPtrType)
+
+
 def range_source(h: hir.HExpr) -> T.RangeType | None:
     """The ``Range`` type of a value decayed to its integer (``decay``)."""
     if isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.expr.ty, T.RangeType):
@@ -972,6 +1067,15 @@ def short_type_name(t: T.Type) -> str:
     return str(t)
 
 
+def instance_error_set(t: T.Type) -> bool:
+    """``t`` is the inferred error set of an instance of a generic
+    (``parse(u8).Error``), which no type expression names (D-153)."""
+    if not isinstance(t, T.EnumType) or t.error_set is None:
+        return False
+    owner = t.error_set.owner
+    return isinstance(owner, R.FnSymbol) and owner.template is not None
+
+
 def is_error_enum(t: T.Type | None) -> bool:
     """A type that ``?`` and ``Err(..)`` may widen into an inferred error
     set: a user enum or another inferred set (spec 5.1: error types are
@@ -1028,6 +1132,8 @@ def literal_value(h: hir.HExpr) -> tuple[bool, object]:
         return (True, CT.VOID)
     if isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.expr, hir.HIntLit):
         return (True, h.expr.value)
+    if isinstance(h, hir.HTypeValue):
+        return (True, CT.VType(h.value))  # a type (phase 4b, D-145)
     return (False, None)
 
 
@@ -1037,6 +1143,8 @@ def result_const(res: CtResult) -> R.ConstValue:
         return R.ConstValue("error", ERR)
     v = res.value
     ty = res.ty
+    if isinstance(v, CT.VType):
+        return R.ConstValue("type", T.TYPE, type_value=v.ty)  # phase 4b (D-145)
     if isinstance(ty, T.BoolType):
         return R.ConstValue("bool", T.BOOL, bool_value=bool(v))
     if is_int_value(v) and (isinstance(ty, T.IntType) or isinstance(ty, T.RangeType)
@@ -1050,6 +1158,103 @@ def result_const(res: CtResult) -> R.ConstValue:
 
 def is_int_value(v: object) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def returns_type(d: ast.Node) -> bool:
+    """``fn F(...) type``: a type constructor (spec 6.1; decisions D-146)."""
+    if not isinstance(d, ast.FnDecl) or d.ret is None:
+        return False
+    r = unparen(d.ret)
+    return isinstance(r, ast.Name) and r.ident == "type"
+
+
+def has_type_params(d: ast.FnDecl) -> bool:
+    """A ``comptime T: type`` parameter: a generic (spec 6.2)."""
+    for p in d.params:
+        if p.is_comptime:
+            pt = unparen(p.ty)
+            if isinstance(pt, ast.Name) and pt.ident == "type":
+                return True
+    return False
+
+
+def holds_type(t: T.Type) -> bool:
+    """``t`` is or holds `type` (a function returning one is memoized,
+    decisions D-146)."""
+    if isinstance(t, T.TypeType):
+        return True
+    if isinstance(t, (T.RefType, T.RawPtrType)):
+        return holds_type(t.pointee)
+    if isinstance(t, (T.ArrayType, T.SliceType)):
+        return holds_type(t.elem)
+    if isinstance(t, T.TupleType):
+        for el in t.elems:
+            if holds_type(el):
+                return True
+        return False
+    if isinstance(t, (T.StructType, T.EnumType)):
+        return t.comptime_only
+    return False
+
+
+def leading_assert_free(d: ast.FnDecl) -> set[str]:
+    """The type parameters a generic body exempts from the C003 pre-check
+    with ``comptime assert_free(T)`` among its leading statements -- the
+    body's tail too, when every statement before it is one (spec 6.2;
+    decisions D-040, D-149).  The caller checks that ``assert_free`` is the
+    built-in (``Checker.assert_free_shadowed``)."""
+    out: set[str] = set()
+    if d.body is None:
+        return out
+    for st in d.body.stmts:
+        if not isinstance(st, ast.ExprStmt):
+            return out
+        name = assert_free_arg(st.expr)
+        if name == "":
+            return out
+        out.add(name)
+    if d.body.tail is not None:
+        name = assert_free_arg(d.body.tail)
+        if name != "":
+            out.add(name)
+    return out
+
+
+def assert_free_arg(e: ast.Expr) -> str:
+    """``comptime assert_free(T)`` / ``comptime { assert_free(T) }``: the
+    parameter name ``T``, else ""."""
+    e = unparen(e)
+    if not isinstance(e, ast.Block) or not e.is_comptime:
+        return ""
+    call: ast.Expr | None = None
+    if len(e.stmts) == 0 and e.tail is not None:
+        call = e.tail
+    elif len(e.stmts) == 1 and e.tail is None and isinstance(e.stmts[0], ast.ExprStmt):
+        call = e.stmts[0].expr
+    if call is None:
+        return ""
+    call = unparen(call)
+    if not isinstance(call, ast.Call) or len(call.args) != 1:
+        return ""
+    callee = unparen(call.callee)
+    arg = unparen(call.args[0])
+    if isinstance(callee, ast.Name) and callee.ident == "assert_free" and isinstance(arg, ast.Name):
+        return arg.ident
+    return ""
+
+
+def is_opaque(t: T.Type | None) -> bool:
+    """A type parameter's opaque type in the generic pre-check, or its
+    untyped values (decisions D-148)."""
+    return isinstance(t, T.ParamType) or isinstance(t, T.AnyFreeType)
+
+
+def tracked_root(h: hir.HExpr) -> bool:
+    """``h`` is a local or a field path of one, not through a reference:
+    a place the linearity checker tracks (a ``Forget`` target, D-148)."""
+    while isinstance(h, hir.HField):
+        h = h.base
+    return isinstance(h, hir.HLocalRef)
 
 
 def has_comptime_params(d: ast.FnDecl) -> bool:
@@ -1080,10 +1285,39 @@ def contains_comptime_only(t: T.Type) -> bool:
     if isinstance(t, T.EnumType):
         # `?comptime_int`, `E!comptime_int`: the built-in generic enums (a
         # user enum's payloads are checked where it is declared, D-137).
+        if t.comptime_only:
+            return True  # a `type` payload (phase 4b, D-145)
         for a in t.args:
             if isinstance(a, T.Type) and contains_comptime_only(a):
                 return True
+    if isinstance(t, T.StructType) and t.comptime_only:
+        return True  # a struct with a `type` field (spec 3.2's `Field`; D-145)
     return False
+
+
+def holds_only_types(t: T.Type) -> bool:
+    """Every comptime-only part of ``t`` is ``type`` (no ``comptime_int`` /
+    ``comptime_float``): a struct field or enum payload of such a type makes
+    its type comptime-only rather than being C008 (decisions D-145)."""
+    if isinstance(t, T.TypeType):
+        return True
+    if isinstance(t, T.ComptimeIntType) or isinstance(t, T.ComptimeFloatType):
+        return False
+    if isinstance(t, (T.RefType, T.RawPtrType)):
+        return holds_only_types(t.pointee) or not contains_comptime_only(t.pointee)
+    if isinstance(t, (T.ArrayType, T.SliceType)):
+        return holds_only_types(t.elem) or not contains_comptime_only(t.elem)
+    if isinstance(t, T.TupleType):
+        for el in t.elems:
+            if contains_comptime_only(el) and not holds_only_types(el):
+                return False
+        return True
+    if isinstance(t, T.EnumType):
+        for a in t.args:
+            if isinstance(a, T.Type) and contains_comptime_only(a) and not holds_only_types(a):
+                return False
+        return True
+    return True
 
 
 def bare_comptime_scalar(t: T.Type) -> bool:
@@ -1256,7 +1490,7 @@ class Checker:
         # the site of every top-level evaluation run (for tests and tools).
         self.instances: dict[str, R.FnSymbol] = {}
         self.instance_order: list[R.FnSymbol] = []
-        self.instantiating: list[tuple[R.FnSymbol, Span]] = []
+        self.instantiating: list[tuple[str, Span]] = []
         self.hfn_syms: dict[hir.HFunction, R.FnSymbol] = {}
         self.evaluations: list[Span] = []
         # (callee name, instance signature) of every call of a function with
@@ -1264,6 +1498,38 @@ class Checker:
         self.instance_calls: list[tuple[Span, str]] = []
         # Functions whose signature cycle (T018) was reported.
         self.sig_cycles: set[str] = set()
+        # Phase 4b (generics; decisions D-145..D-150).  ``type_keys``: the
+        # identity numbers of nominal types in instance keys; ``memo``: the
+        # memoized comptime calls of functions returning `type` by
+        # (function, canonical argument text); ``memo_depth``: how many run
+        # now (the types they made are checked for T019 / T021 once none
+        # does, ``pending_types``); ``link_owners`` / ``type_owners``: the
+        # keys that spelled each instance link name / constructed type name,
+        # in creation order (the `#k` suffixes); ``lazy_fns``: members of
+        # constructed types whose bodies are checked once used, in order of
+        # first use; ``constructed``: every type a constructor call made;
+        # ``ctor_cache``: a type-constructor call already evaluated in a
+        # scope (type positions look at one expression more than once);
+        # ``prechecks``: the pre-check functions of `pub` generics.
+        self.type_keys = CT.TypeKeys()
+        self.memo: dict[tuple, CT.MemoEntry] = {}
+        self.memo_depth = 0
+        self.pending_types: list[T.Type] = []
+        self.sizes_checked = False
+        self.link_owners: dict[str, list[str]] = {}
+        self.type_owners: dict[str, list[str]] = {}
+        self.lazy_fns: list[R.FnSymbol] = []
+        self.constructed: list[T.Type] = []
+        self.made_at: dict[int, Span] = {}
+        self.made_arg_spans: dict[int, dict[str, Span]] = {}
+        # (id of a template, parameter index): its comptime parameter's type
+        # is being evaluated (a type that calls the template is T018).
+        self.param_types_evaluating: set[tuple[int, int]] = set()
+        self.ctor_cache: dict[ast.Expr, list[tuple]] = {}
+        self.prechecks: list[hir.HFunction] = []
+        self.prechecking = 0
+        self.type_calls: list[tuple[Span, T.Type]] = []
+        self.member_uses: list[tuple[Span, object]] = []
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -1273,7 +1539,7 @@ class Checker:
 
     def report_once(self, code: str, message: str, span: Span, label: str = "",
                     help: str | None = None, secondary: list[Label] | None = None) -> None:
-        key = (code, span.file.path, span.start, span.end)
+        key = (code, span.file.path, span.start, span.end, self.prechecking > 0)
         if key in self.reported_once:
             return
         self.reported_once.add(key)
@@ -1365,11 +1631,18 @@ class Checker:
                        help="declare `pub fn main() i32 { ... }` in the entry module and call the imported "
                             "function from it (decisions D-016, D-109)")
         self.check_extern_names()
-        # 4. bodies (a body whose inferred error set another body needs is
-        # checked when it is needed; D-124), then the error sets left
-        # unresolved: those of mutually recursive functions
+        # 4. the generic linear pre-check of the `pub` generics (phase 4b,
+        # spec 6.2, decisions D-148), first, so that the errors of their
+        # instances never hide a library author's C003 (the 50-error limit);
+        # what real work it causes reports normally (D-153)
+        self.run_prechecks()
+        # 5. bodies (a body whose inferred error set another body needs is
+        # checked when it is needed; D-124), the members of constructed
+        # types that were used, then the error sets left unresolved: those
+        # of mutually recursive functions
         for fsym in self.fn_order:
             self.check_fn_body(fsym, None, None)
+        self.check_lazy_fns()
         self.resolve_all_error_sets()
         self.check_recursive_results()
         functions = []
@@ -1379,18 +1652,332 @@ class Checker:
             if fsym.hfn is not None and not fsym.comptime_only and not fsym.is_template:
                 functions.append(fsym.hfn)
         for isym in self.instance_order:
-            if isym.hfn is not None and not isym.comptime_only:
+            if isym.hfn is not None and not isym.comptime_only and not self.precheck_only_fn(isym):
                 functions.append(isym.hfn)
+        for lsym in self.lazy_fns:
+            # Members of constructed types, in order of first use (D-146).
+            if lsym.hfn is not None and not lsym.comptime_only and not lsym.is_template:
+                functions.append(lsym.hfn)
         for cfn in self.closure_fns:
-            functions.append(cfn)
+            if not cfn.precheck:
+                functions.append(cfn)
         externs = []
         for esym in self.extern_order:
             if esym.hext is not None:
                 externs.append(esym.hext)
-        return hir.HProgram(functions=functions, externs=externs, structs=list(self.structs),
-                            main=self.main, link_libs=list(self.link_libs), enums=list(self.enums),
+        # A pre-check-only type (D-148) and a comptime-only one (a `type`
+        # field, D-145) are never laid out or compiled.
+        structs: list[T.StructType] = []
+        for st in self.structs:
+            if not T.contains_param(st) and not contains_comptime_only(st):
+                structs.append(st)
+        enums: list[T.EnumType] = []
+        for et in self.enums:
+            if not T.contains_param(et) and not contains_comptime_only(et):
+                enums.append(et)
+        return hir.HProgram(functions=functions, externs=externs, structs=structs,
+                            main=self.main, link_libs=list(self.link_libs), enums=enums,
                             lowerable=self.lowerable, literal_topics=list(self.literal_topics),
-                            instance_calls=list(self.instance_calls))
+                            instance_calls=list(self.instance_calls), prechecks=list(self.prechecks),
+                            constructed=list(self.constructed), type_calls=list(self.type_calls),
+                            member_uses=list(self.member_uses))
+
+    def precheck_only_fn(self, sym: R.FnSymbol) -> bool:
+        """An instance made by the generic pre-check (a type argument is a
+        ``ParamType``): never compiled (decisions D-148)."""
+        for _name, cv in sym.comptime_binds:
+            if cv.kind == "type" and cv.type_value is not None and T.contains_param(cv.type_value):
+                return True
+            if cv.kind == "opaque":
+                return True
+        return isinstance(sym.owner, (T.StructType, T.EnumType)) and sym.owner.precheck_only
+
+    # -- the generic linear pre-check (phase 4b, spec 6.2, decisions D-148) --
+
+    def run_prechecks(self) -> None:
+        """Every `pub` / `pub(package)` generic -- a fn with a ``comptime T:
+        type`` parameter -- is checked once at its definition, even when
+        nothing instantiates it, with each type parameter an opaque linear
+        ``types.ParamType`` (spec 6.2): a fn's body directly, a type
+        constructor's by making its type with them and checking its `pub`
+        associated fns.  Their L-codes become C003; anything else they
+        report is dropped (and their CIR is not checked then)."""
+        order = list(self.fn_order)
+        for fsym in order:
+            d = fsym.decl
+            if not isinstance(d, ast.FnDecl) or d.body is None or d.is_extern:
+                continue
+            if not (fsym.is_pub or fsym.pub_package) or not has_type_params(d):
+                continue
+            if fsym.body_errors and not fsym.is_template:
+                continue
+            if returns_type(d):
+                self.precheck_constructor(fsym)
+            else:
+                self.precheck_fn(fsym)
+
+    def assert_free_shadowed(self, sym: R.FnSymbol) -> bool:
+        """A declaration named ``assert_free`` is visible in ``sym``'s body,
+        so its calls are not the built-in's (decisions D-149)."""
+        if sym.env is not None and sym.env.lookup("assert_free") is not None:
+            return True
+        d = sym.decl
+        if isinstance(d, ast.FnDecl):
+            for p in d.params:
+                if p.name == "assert_free":
+                    return True
+        prev = self.enter(sym.module)
+        found = self.lookup_name("assert_free", None) is not None
+        self.leave(prev)
+        return found
+
+    def exempt_params(self, sym: R.FnSymbol) -> set[str]:
+        """The type parameters a leading ``comptime assert_free(T)`` of
+        ``sym``'s body exempts from the pre-check (spec 6.2, D-149)."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        if self.assert_free_shadowed(sym):
+            return set()
+        return leading_assert_free(d)
+
+    def precheck_binds(self, sym: R.FnSymbol,
+                       exempt: set[str]) -> tuple[list[tuple[str, R.ConstValue]], list[str]]:
+        """The comptime parameters of ``sym`` as the pre-check binds them:
+        a type parameter a fresh ``ParamType`` (linear unless ``exempt``
+        names it: a leading ``comptime assert_free(T)``), a value parameter
+        an opaque value of its type; and the names of the linear ones."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        binds: list[tuple[str, R.ConstValue]] = []
+        linear: list[str] = []
+        scope = R.LocalScope(sym.env)
+        for p in d.params:
+            if not p.is_comptime:
+                continue
+            prev = self.enter(sym.module)
+            first = len(self.diags.items)
+            pty = self.eval_type(p.ty, sym.owner, scope)
+            self.leave(prev)
+            del self.diags.items[first:]  # reported by the instances, if any
+            if isinstance(pty, T.TypeType):
+                pt = T.ParamType(p.name, p.name not in exempt)
+                if pt.linear:
+                    linear.append(p.name)
+                cv = R.ConstValue("type", T.TYPE, type_value=pt)
+            else:
+                cv = R.ConstValue("opaque", pty)
+            cv.is_param = True
+            binds.append((p.name, cv))
+            if p.name != "_":
+                scope.define(p.name, cv)
+        return binds, linear
+
+    def precheck_fn(self, sym: R.FnSymbol) -> None:
+        """The pre-check function of the generic fn ``sym`` (D-148)."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        binds, linear = self.precheck_binds(sym, self.exempt_params(sym))
+        if len(linear) == 0:
+            return  # every type parameter is `assert_free`: nothing to pre-check
+        inst = R.FnSymbol(sym.name, sym.name_span, d, sym.owner, sym.qual_name)
+        inst.module = sym.module
+        inst.is_pub = sym.is_pub
+        inst.pub_package = sym.pub_package
+        inst.template = sym
+        inst.env = sym.env
+        inst.comptime_binds = binds
+        inst.precheck = True
+        inst.link_symbol = R.link_name(sym) + "(precheck)"
+        self.precheck_body(inst, linear)
+
+    def precheck_body(self, inst: R.FnSymbol, linear: list[str]) -> None:
+        """Check the signature and body of the pre-check function ``inst``
+        and report its linearity errors as C003 (``precheck_errors``); a
+        body it could fully type is lowered and checked on CIR later.  What
+        real work it causes reports normally (``begin_real``)."""
+        first = len(self.diags.items)
+        n_closures = len(self.closure_fns)
+        self.diags.limit_suspended += 1
+        self.begin_precheck()
+        dropped = True
+        try:
+            self.declare_fn(inst)
+            hfn = inst.hfn
+            if hfn is not None:
+                hfn.precheck = True
+                hfn.precheck_params = list(linear)
+                self.check_fn_body(inst, None, None)
+        finally:
+            self.end_precheck()
+            dropped = precheck_errors(self.diags, first, inst.qual_name, inst.name_span, linear)
+            self.diags.resume_limit()
+        hfn = inst.hfn
+        k = n_closures
+        while k < len(self.closure_fns):
+            cfn = self.closure_fns[k]
+            if cfn.precheck:
+                # A closure made by the pre-check (not one of a real
+                # instance it made): never compiled.
+                cfn.precheck_params = list(linear)
+                if not dropped:
+                    self.prechecks.append(cfn)
+            k += 1
+        if not dropped and hfn is not None and hfn.body is not None:
+            self.prechecks.append(hfn)
+
+    def begin_precheck(self) -> None:
+        """What is reported from now on belongs to the generic pre-check
+        (``Diagnostic.precheck``, decisions D-148)."""
+        self.prechecking += 1
+        self.diags.precheck_depth += 1
+
+    def end_precheck(self) -> None:
+        self.prechecking -= 1
+        self.diags.precheck_depth -= 1
+
+    def begin_real(self) -> int:
+        """Real work the generic pre-check causes -- a real instance (even
+        of the generic being pre-checked), a constant, a real type
+        constructor's evaluation -- reports as it would anywhere else: its
+        errors are never dropped or made C003s (decisions D-148).  Returns
+        what ``end_real`` restores."""
+        saved = self.prechecking
+        self.prechecking = 0
+        self.diags.precheck_depth = 0
+        return saved
+
+    def end_real(self, saved: int) -> None:
+        self.prechecking = saved
+        self.diags.precheck_depth = saved
+
+    def is_precheck_sym(self, sym: R.FnSymbol) -> bool:
+        """``sym`` is checked only for the generic pre-check: a pre-check
+        function, an instance with a ``ParamType`` argument, a member of a
+        pre-check-only type (decisions D-148)."""
+        return sym.precheck or self.precheck_only_fn(sym)
+
+    def precheck_constructor(self, sym: R.FnSymbol) -> None:
+        """A `pub` type constructor (D-148): its type made with opaque type
+        parameters (``List(T)``), then each of its `pub` associated fns
+        pre-checked like a generic fn.  A leading ``comptime assert_free(T)``
+        of the constructor exempts ``T`` for the whole type, one of a method
+        for that method (spec 6.2, D-149): the method is then pre-checked in
+        a type made with that parameter free."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        base = self.exempt_params(sym)
+        made_types: dict[str, tuple[T.Type, list[str]] | None] = {}
+        made = self.precheck_type(sym, base, made_types)
+        if made is None:
+            return
+        names: list[str] = []
+        for p in d.params:
+            if p.is_comptime:
+                names.append(p.name)
+        for asym in self.struct_assoc_order.get(made[0].uid, []):
+            if not isinstance(asym, R.FnSymbol) or not (asym.is_pub or asym.pub_package):
+                continue
+            ad = asym.decl
+            if not isinstance(ad, ast.FnDecl) or ad.body is None or has_comptime_params(ad):
+                continue
+            exempt = set(base)
+            if not self.assert_free_shadowed(asym):
+                for name in leading_assert_free(ad):
+                    if name in names:
+                        exempt.add(name)
+            target = asym
+            linear = made[1]
+            if exempt != base:
+                other = self.precheck_type(sym, exempt, made_types)
+                if other is None:
+                    continue  # every type parameter is `assert_free` for this method
+                linear = other[1]
+                found: R.FnSymbol | None = None
+                for osym in self.struct_assoc_order.get(other[0].uid, []):
+                    if isinstance(osym, R.FnSymbol) and osym.name == asym.name:
+                        found = osym
+                if found is None:
+                    continue
+                target = found
+            if target.sig_state != R.SIG_UNDECLARED or target.body_state != R.BODY_UNCHECKED:
+                continue
+            target.precheck = True
+            self.precheck_body(target, linear)
+
+    def precheck_type(self, sym: R.FnSymbol, exempt: set[str],
+                      made_types: dict[str, "tuple[T.Type, list[str]] | None"]) -> "tuple[T.Type, list[str]] | None":
+        """The type the constructor ``sym`` makes for the pre-check with
+        its type parameters ``ParamType``s, linear unless ``exempt``
+        (``List(T)``, never compiled), and the linear ones' names; None if
+        there is none to pre-check or it cannot be made (decisions D-148).
+        One per exemption set (``made_types``)."""
+        names = sorted(exempt)
+        key = ",".join(names)
+        if key in made_types:
+            return made_types[key]
+        made_types[key] = None
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        binds, linear = self.precheck_binds(sym, exempt)
+        if len(linear) == 0:
+            return None
+        first = len(self.diags.items)
+        self.diags.limit_suspended += 1
+        self.begin_precheck()
+        made: T.Type | None = None
+        try:
+            canon: list[str] = []
+            shown: list[str] = []
+            for name, cv in binds:
+                if cv.kind == "type" and cv.type_value is not None:
+                    canon.append("type:" + CT.type_key(cv.type_value, self.type_keys))
+                    shown.append(name + " = " + str(cv.type_value))
+                else:
+                    canon.append("opaque:" + name)
+                    shown.append(name + " = ?")
+            display = sym.qual_name + "(" + ", ".join(shown) + ")"
+            ok = True
+            for _name, cv in binds:
+                if cv.kind == "opaque":
+                    ok = False  # its type would need the values (D-148)
+            if ok and self.ensure_declared(sym, sym.name_span):
+                inst = self.instantiate(sym, binds, ",".join(canon), display, sym.name_span, ",".join(canon), {})
+                if inst is not None and inst.hfn is not None:
+                    call = hir.HCall(inst.hfn.ret, sym.name_span, inst.hfn, [])
+                    errors_before = self.diags.error_count()
+                    res = self.finish_comptime(call, len(self.diags.items), errors_before, sym.name_span,
+                                               f"making the type of `{sym.qual_name}` for the linear pre-check")
+                    if res.ok and isinstance(res.value, CT.VType):
+                        made = res.value.ty
+        finally:
+            self.end_precheck()
+            precheck_errors(self.diags, first, sym.qual_name, sym.name_span, linear)
+            self.diags.resume_limit()
+        if not isinstance(made, (T.StructType, T.EnumType)):
+            return None
+        out = (made, linear)
+        made_types[key] = out
+        return out
+
+    def check_lazy_fns(self) -> None:
+        """The bodies of the members of constructed types that were used
+        (decisions D-146), in order of first use; checking one may use more."""
+        i = 0
+        while i < len(self.lazy_fns):
+            self.check_fn_body(self.lazy_fns[i], None, None)
+            i += 1
+
+    def use_fn(self, sym: R.FnSymbol) -> None:
+        """``sym`` is called or used as a value: a member of a constructed
+        type (``lazy``) gets its body checked and emitted (decisions D-146);
+        not one of a pre-check-only type (D-148), nor a template (only its
+        instances are)."""
+        if not sym.lazy or sym.lazy_queued or sym.is_template:
+            return
+        if isinstance(sym.owner, (T.StructType, T.EnumType)) and sym.owner.precheck_only:
+            return
+        sym.lazy_queued = True
+        self.lazy_fns.append(sym)
 
     def collect_module_fns(self, ms: R.ModuleScope) -> None:
         """The fns and externs of module ``ms``, in source order."""
@@ -1614,18 +2201,37 @@ class Checker:
                 self.error("T018", f"the value of `{sym.qual_name}` depends on itself", use_span,
                            label="cyclic reference", secondary=[Label(sym.name_span, "defined here")])
             return R.ConstValue("error", ERR)
+        if self.prechecking > 0 and not self.precheck_only_const(sym):
+            # A real constant the generic pre-check needs (decisions D-148).
+            saved = self.begin_real()
+            v0 = self.eval_const(sym, use_span)
+            self.end_real(saved)
+            return v0
         sym.state = R.CONST_EVALUATING
         prev = self.enter(sym.module)  # its names are looked up where it was written
         self.const_inits += 1
         saved_spans = self.sig_param_spans
         self.sig_param_spans = None  # not inside a signature being declared
+        first = len(self.diags.items)
         v = self.compute_const(sym)
+        owner = sym.owner
+        if isinstance(owner, (T.StructType, T.EnumType)) and owner.constructed and not owner.precheck_only:
+            # An error in a member of a constructed type names the type
+            # (decisions D-150), once for all the types that report it.
+            note_instance_errors(self.diags, first, [self.member_note(sym.qual_name, owner)])
         self.sig_param_spans = saved_spans
         self.const_inits -= 1
         self.leave(prev)
         sym.value = v
         sym.state = R.CONST_DONE
         return v
+
+    def precheck_only_const(self, sym: R.ConstSymbol) -> bool:
+        """An associated constant of a pre-check-only type (decisions D-148)."""
+        owner = sym.owner
+        if isinstance(owner, (T.StructType, T.EnumType)) and owner.precheck_only:
+            return True
+        return self.scope_holds_param(sym.env)
 
     def compute_const(self, sym: R.ConstSymbol) -> R.ConstValue:
         decl = sym.decl
@@ -1634,32 +2240,58 @@ class Checker:
             self.check_attrs(decl.attrs)
         init = unparen(decl.value)
         owner = sym.owner
+        env = sym.env  # the constructor's bindings, for a constructed type's const (D-146)
         if isinstance(init, ast.StructType):
-            if decl.ty is not None:
-                self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
-            st = self.create_struct(init, sym)
+            if not self.type_annotation_ok(decl, owner, env):
+                return R.ConstValue("error", ERR)
+            st = self.create_struct(init, sym.qual_name, self.scope, env, self.exports(sym), self.package_exports(sym),
+                                    sym.name_span, None, self.scope_holds_param(env), sym)
             return R.ConstValue("type", T.TYPE, type_value=st)
         if isinstance(init, ast.EnumType):
-            if decl.ty is not None:
-                self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
-            et = self.create_enum(init, sym)
+            if not self.type_annotation_ok(decl, owner, env):
+                return R.ConstValue("error", ERR)
+            et = self.create_enum(init, sym.qual_name, self.scope, env, self.exports(sym), self.package_exports(sym),
+                                  sym.name_span, None, self.scope_holds_param(env), sym)
             return R.ConstValue("type", T.TYPE, type_value=et)
-        if self.is_type_like(init, owner, None):
-            t = self.eval_type(init, owner, None)
+        if self.is_type_like(init, owner, env):
+            t = self.eval_type(init, owner, env)
             if is_err(t):
                 # Also a name whose evaluation failed (a T018 cycle): not
                 # known to be a type, so no T015 for an annotation (D-109).
                 return R.ConstValue("error", ERR)
-            if decl.ty is not None:
-                self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
-            if self.exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope:
-                self.mark_exported(t)  # `pub const Alias = Hidden` names it for other modules
-            elif self.package_exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope:
+            if not self.type_annotation_ok(decl, owner, env):
+                return R.ConstValue("error", ERR)
+            constructed = isinstance(t, (T.StructType, T.EnumType)) and t.constructed
+            # `pub const Alias = Hidden` names it for other modules; a
+            # constructed type is exported by its constructor only (D-146 (c)).
+            if (self.exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope
+                    and not constructed):
+                self.mark_exported(t)
+            elif (self.package_exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope
+                  and not constructed):
                 self.mark_package_exported(t)
             return R.ConstValue("type", T.TYPE, type_value=t)
         bc = BodyChecker(self, None, None, owner)
+        if env is not None:
+            bc.scope = R.LocalScope(env)
         bc.ct_floor = bc.scope
         return bc.const_value(decl, sym.qual_name)
+
+    def type_annotation_ok(self, decl: ast.ConstDecl, owner: T.Type | None, env: R.LocalScope | None) -> bool:
+        """A type constant may be annotated `type` (``const X: type = u8``,
+        phase 4b, decisions D-145); any other annotation is T001."""
+        if decl.ty is None:
+            return True
+        at = self.eval_type(decl.ty, owner, env)
+        if is_err(at):
+            return False
+        if isinstance(at, T.TypeType):
+            return True
+        self.error("T001", f"type mismatch: the constant `{decl.name}` is annotated `{at}` but its value is a type",
+                   decl.value.span, label="a type, not a value", secondary=[Label(decl.ty.span, f"expected `{at}`")],
+                   help="annotate a type constant with `type` (`const X: type = u8`), or leave it out "
+                        "(decisions D-145)")
+        return False
 
     def exports(self, sym: R.ConstSymbol) -> bool:
         """True if other modules can name the const ``sym``: it is ``pub``,
@@ -1709,23 +2341,43 @@ class Checker:
                     if inner.module is t.module:
                         self.mark_package_exported(inner)
 
-    def create_struct(self, node: ast.StructType, sym: R.ConstSymbol) -> T.StructType:
-        st = T.StructType(name=sym.qual_name, declared_linear=node.is_linear,
-                          span=sym.name_span, module=self.scope, pub_destructure=node.pub_destructure,
-                          exported=self.exports(sym), package_destructure=node.package_destructure,
-                          package_exported=self.package_exports(sym))
-        sym.struct = st
-        sym.value = R.ConstValue("type", T.TYPE, type_value=st)
+    def create_struct(self, node: ast.StructType, name: str, module: R.ModuleScope, env: R.LocalScope | None,
+                      exported: bool, package_exported: bool, span: Span | None,
+                      entry: "CT.MemoEntry | None" = None, precheck_only: bool = False,
+                      sym: R.ConstSymbol | None = None) -> T.StructType:
+        """A nominal struct type (spec 3): bound by ``const X = struct {...}``
+        (``sym``), or made by evaluating a ``struct`` expression in comptime
+        code (phase 4b, decisions D-146): named ``name`` (a type
+        constructor's call, ``Pair(i32, u8)``), defined in ``module``, its
+        field types and associated items evaluated in the comptime
+        environment ``env`` (``T`` bound), exported as given.  A constructed
+        type is the result under construction of its memoized call
+        (``entry.partial``) before its fields are evaluated, so ``next:
+        ?*Node(T)`` refers to it; its associated fns are lazy."""
+        st = T.StructType(name=name, declared_linear=node.is_linear,
+                          span=span, module=module, pub_destructure=node.pub_destructure,
+                          exported=exported, package_destructure=node.package_destructure,
+                          package_exported=package_exported)
+        # Made by evaluating a type expression, or nested in such a type:
+        # lazy members, exported by the constructor (D-146).
+        st.constructed = sym is None or (isinstance(sym.owner, (T.StructType, T.EnumType)) and sym.owner.constructed)
+        st.precheck_only = precheck_only
+        if sym is not None:
+            sym.struct = st
+            sym.value = R.ConstValue("type", T.TYPE, type_value=st)
+        if entry is not None and entry.partial is None:
+            entry.partial = st
         self.structs.append(st)
-        self.nominals.append(st)
+        if sym is not None:
+            self.nominals.append(st)
         self.struct_assoc_order[st.uid] = []
         self.check_attrs(node.attrs)
         # Associated items first, so field types may name `Self.Inner`.
         first_span: dict[str, Span] = {}
-        self.collect_assoc(st, st.assoc, node.decls, "struct", first_span)
+        self.collect_assoc(st, st.assoc, node.decls, "struct", first_span, env)
         field_spans: dict[str, Span] = {}
         for f in node.fields:
-            fty = self.eval_type(f.ty, st, None)
+            fty = self.eval_type(f.ty, st, env)
             if f.name in field_spans:
                 R.report_duplicate(f.name, f.name_span, field_spans[f.name], self.diags)
                 continue
@@ -1736,18 +2388,23 @@ class Checker:
             if is_never(fty):
                 self.error("T020", f"field `{f.name}` cannot have type `never`", f.ty.span)
                 fty = ERR
-            if not is_err(fty) and contains_comptime_only(fty):
+            if not is_err(fty) and contains_comptime_only(fty) and not holds_only_types(fty):
                 self.error("C008", f"field `{f.name}` cannot have the comptime-only type `{fty}`", f.ty.span,
                            label="a comptime-only type",
                            help="struct values may exist at run time; give the field a run-time type such as `i64` "
                                 "(decisions D-137)")
                 fty = ERR
+            if not is_err(fty) and contains_comptime_only(fty):
+                st.comptime_only = True  # a `type` field: comptime-only struct (spec 3.2, D-145)
             st.fields.append(T.StructField(f.name, fty, f.name_span, f.is_pub, f.pub_package))
         return st
 
     def collect_assoc(self, owner: T.Type, assoc: dict[str, object], decls: list[ast.Item], what: str,
-                      first_span: dict[str, Span]) -> None:
-        """The associated fns and consts of a struct or enum body."""
+                      first_span: dict[str, Span], env: R.LocalScope | None = None) -> None:
+        """The associated fns and consts of a struct or enum body.  Those of
+        a constructed type see the constructor's bindings (``env``) and its
+        fns are lazy: declared on first lookup, checked and emitted once
+        used (phase 4b, decisions D-146)."""
         assert isinstance(owner, (T.StructType, T.EnumType))
         for d in decls:
             if isinstance(d, ast.FnDecl):
@@ -1757,10 +2414,15 @@ class Checker:
                 if d.is_extern:
                     self.error("T015", f"extern fns inside {what} bodies are not supported", d.span)
                     continue
+                assert isinstance(asym, R.FnSymbol)
+                asym.env = env
+                asym.lazy = owner.constructed
             elif isinstance(d, ast.ConstDecl):
                 name = d.name
                 name_span = d.name_span
                 asym = R.ConstSymbol(name, name_span, d, owner, owner.name + "." + name)
+                assert isinstance(asym, R.ConstSymbol)
+                asym.env = env
             else:
                 self.error("T015", f"only `fn` and `const` declarations are supported inside a {what} body",
                            d.span)
@@ -1775,17 +2437,29 @@ class Checker:
             assoc[name] = asym
             self.struct_assoc_order[owner.uid].append(asym)
 
-    def create_enum(self, node: ast.EnumType, sym: R.ConstSymbol) -> T.EnumType:
+    def create_enum(self, node: ast.EnumType, name: str, module: R.ModuleScope, env: R.LocalScope | None,
+                    exported: bool, package_exported: bool, span: Span | None,
+                    entry: "CT.MemoEntry | None" = None, precheck_only: bool = False,
+                    sym: R.ConstSymbol | None = None) -> T.EnumType:
         """``const E = [linear] enum [(Tag)] { A, B(T), fn ... }`` (spec 3,
-        decisions D-067).  Variant names and associated item names share one
-        namespace (N002)."""
-        et = T.EnumType(name=sym.qual_name, declared_linear=node.is_linear, span=sym.name_span,
-                        module=self.scope, pub_destructure=node.pub_destructure, exported=self.exports(sym),
-                        package_destructure=node.package_destructure, package_exported=self.package_exports(sym))
-        sym.enum = et
-        sym.value = R.ConstValue("type", T.TYPE, type_value=et)
+        decisions D-067), or an ``enum`` expression evaluated in comptime
+        code (``create_struct``, decisions D-146).  Variant names and
+        associated item names share one namespace (N002)."""
+        et = T.EnumType(name=name, declared_linear=node.is_linear, span=span,
+                        module=module, pub_destructure=node.pub_destructure, exported=exported,
+                        package_destructure=node.package_destructure, package_exported=package_exported)
+        # Made by evaluating a type expression, or nested in such a type:
+        # lazy members, exported by the constructor (D-146).
+        et.constructed = sym is None or (isinstance(sym.owner, (T.StructType, T.EnumType)) and sym.owner.constructed)
+        et.precheck_only = precheck_only
+        if sym is not None:
+            sym.enum = et
+            sym.value = R.ConstValue("type", T.TYPE, type_value=et)
+        if entry is not None and entry.partial is None:
+            entry.partial = et
         self.enums.append(et)
-        self.nominals.append(et)
+        if sym is not None:
+            self.nominals.append(et)
         self.struct_assoc_order[et.uid] = []
         self.check_attrs(node.attrs)
         first_span: dict[str, Span] = {}
@@ -1797,11 +2471,11 @@ class Checker:
                 continue
             first_span[v.name] = v.name_span
             et.variants.append(T.EnumVariant(v.name, None, v.name_span))
-        self.collect_assoc(et, et.assoc, node.decls, "enum", first_span)
+        self.collect_assoc(et, et.assoc, node.decls, "enum", first_span, env)
         n = len(et.variants)
         tag = T.default_tag_type(n)
         if node.tag_ty is not None:
-            tt = self.eval_type(node.tag_ty, et, None)
+            tt = self.eval_type(node.tag_ty, et, env)
             if isinstance(tt, T.IntType):
                 if n > 0 and not tt.contains(n - 1):
                     self.error("T004", f"tag type `{tt}` cannot hold the {n} variants of `{et}`", node.tag_ty.span,
@@ -1820,13 +2494,15 @@ class Checker:
             if v.payload is not None:
                 # A payload holding a reference makes the enum a view type
                 # (spec 4.4; decisions D-097), like a struct field.
-                pty = self.eval_type(v.payload, et, None)
-                if not is_err(pty) and contains_comptime_only(pty):
+                pty = self.eval_type(v.payload, et, env)
+                if not is_err(pty) and contains_comptime_only(pty) and not holds_only_types(pty):
                     self.error("C008", f"variant `{v.name}` cannot have the comptime-only payload type `{pty}`",
                                v.payload.span, label="a comptime-only type",
                                help="enum values may exist at run time; give the payload a run-time type "
                                     "(decisions D-137)")
                     pty = ERR
+                if not is_err(pty) and contains_comptime_only(pty):
+                    et.comptime_only = True  # a `type` payload (D-145)
                 et.variants[k].payload = pty
             k += 1
         return et
@@ -1874,12 +2550,14 @@ class Checker:
         """T021 for a struct or enum larger than ``types.MAX_OBJECT_SIZE``
         (D-066).  Layouts exist only once no type is recursive (T019)."""
         self.layout_ready = not self.has_recursive_struct
+        self.sizes_checked = True  # later constructed types: check_pending_types (D-146)
         if not self.layout_ready:
             return
         for st in self.structs:
-            self.check_type_size(st, st.span)
+            if not st.precheck_only:
+                self.check_type_size(st, st.span)
         for et in self.enums:
-            if et.span is not None:
+            if et.span is not None and not T.contains_param(et):
                 self.check_type_size(et, et.span)
 
     def check_type_size(self, ty: T.Type, span: Span | None) -> bool:
@@ -2180,6 +2858,13 @@ class Checker:
             if name in T.PRIMITIVES:
                 return T.PRIMITIVES[name]
             return None
+        if isinstance(e, ast.Call):
+            # `List(u8).init()`, `Pair(i32, u8) { .. }`: a type constructor
+            # call (phase 4b, decisions D-146), evaluated once per scope;
+            # also `Range(T, lo, hi)`.
+            if self.is_range_ctor(e, owner, scope) or self.ctor_symbol(e, owner, scope) is not None:
+                return self.eval_ctor_call(e, owner, scope)
+            return None
         if isinstance(e, ast.Field):
             isym = self.import_of(e.base, scope)
             if isym is not None:
@@ -2248,7 +2933,61 @@ class Checker:
             return True
         if isinstance(e, ast.Call) and self.is_range_ctor(e, owner, scope):
             return True
+        if isinstance(e, ast.Call) and self.ctor_symbol(e, owner, scope) is not None:
+            return True  # a type constructor call (phase 4b, D-146)
         return False
+
+    def ctor_symbol(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> R.FnSymbol | None:
+        """The function ``e`` calls when it is declared to return `type` -- a
+        type constructor (spec 6.1, decisions D-146) -- else None: ``F(..)``,
+        ``util.F(..)``, ``Outer.F(..)``."""
+        callee = unparen(e.callee)
+        sym: object = None
+        if isinstance(callee, ast.Name):
+            if scope is not None and scope.lookup(callee.ident) is not None:
+                return None
+            sym = self.lookup_name(callee.ident, callee.span)
+        elif isinstance(callee, ast.Field):
+            isym = self.import_of(callee.base, scope)
+            if isym is not None:
+                sym = self.module_member(isym, callee.name, callee.name_span)
+            else:
+                base = self.type_path(callee.base, owner, scope)
+                if base is not None and is_nominal(base):
+                    assert isinstance(base, (T.StructType, T.EnumType))
+                    sym = base.assoc.get(callee.name)
+        if isinstance(sym, R.FnSymbol) and returns_type(sym.decl):
+            return sym
+        return None
+
+    def eval_ctor_call(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> T.Type:
+        """A call in a type position (``List(u8)``, ``Pair(i32, Ticket)``):
+        evaluated at compile time to a `type` (spec 6.1, decisions D-146),
+        once per scope (type positions look at an expression more than
+        once); the constructor memoizes its calls."""
+        found = self.ctor_cache.get(e)
+        if found is not None:
+            for entry in found:
+                if entry[0] is scope and entry[1] is owner:
+                    return entry[2]
+        else:
+            found = []
+            self.ctor_cache[e] = found
+        t: T.Type = ERR
+        if self.is_range_ctor(e, owner, scope):
+            t = self.eval_range_type(e, owner, scope)
+        else:
+            res = self.comptime_eval(e, T.TYPE, owner, scope, e.span, "evaluating this type constructor call",
+                                     see_topics=scope is not None)
+            if res.ok and isinstance(res.value, CT.VType):
+                t = res.value.ty
+                callee = unparen(e.callee)
+                name_span = callee.span
+                if isinstance(callee, ast.Field):
+                    name_span = callee.name_span
+                self.type_calls.append((name_span, t))  # for tools (the language server's hover)
+        found.append((scope, owner, t))
+        return t
 
     def index_base_value(self, e: ast.Expr, scope: R.LocalScope | None) -> T.Type | None:
         """The type of the local or parameter ``xs`` in a type ``xs.Index``
@@ -2318,6 +3057,10 @@ class Checker:
             base = self.type_path(e.base, owner, scope)
             if base is not None and not is_err(base) and e.name == "Index" and not is_nominal(base):
                 return self.index_type(base, e.span, source_text(e.base.span))
+            if base is None and self.value_rooted(e.base, scope):
+                # `C.t`, `c.t`, `FIELDS[1].ty`: a `type` reached through a
+                # comptime value (decisions D-145, D-153).
+                return self.eval_type_value(e, owner, scope)
             if base is None:
                 root = unparen(e.base)
                 while isinstance(root, ast.Field):
@@ -2358,15 +3101,15 @@ class Checker:
                 if is_err(inner):
                     return ERR
                 if e.op == "*":
-                    return T.RawPtrType(inner, False)
-                return T.RefType(inner, e.op == "&mut")
+                    return self.bounded_type(T.RawPtrType(inner, False), e.span)
+                return self.bounded_type(T.RefType(inner, e.op == "&mut"), e.span)
             self.error("N005", "expected a type, found an expression", e.span, label="not a type")
             return ERR
         if isinstance(e, ast.PtrType):
             inner = self.eval_type(e.pointee, owner, scope)
             if is_err(inner):
                 return ERR
-            return T.RawPtrType(inner, e.mut)
+            return self.bounded_type(T.RawPtrType(inner, e.mut), e.span)
         if isinstance(e, ast.StructType):
             self.error("T015", "anonymous struct types are not supported; bind the struct to a `const`",
                        e.span, help="`const Point = struct { x: i32, y: i32 }` (decisions D-023)")
@@ -2376,14 +3119,14 @@ class Checker:
                        e.span, help="`const Color = enum { Red, Green }` (decisions D-067)")
             return ERR
         if isinstance(e, ast.UnionType):
-            self.error("T015", "union types arrive in phase 2", e.span)
+            self.union_unsupported(e.span)
             return ERR
         if isinstance(e, ast.ArrayType):
             n = self.eval_array_length(e.length, owner, scope)
             elem = self.eval_type(e.elem, owner, scope)
             if n < 0 or is_err(elem):
                 return ERR
-            return T.ArrayType(elem, n)
+            return self.bounded_type(T.ArrayType(elem, n), e.span)
         if isinstance(e, ast.SliceType):
             elem = self.eval_type(e.elem, owner, scope)
             if is_err(elem):
@@ -2394,13 +3137,16 @@ class Checker:
                            help="`[]mut T` arrives with the full borrow checker in phase 2f (decisions D-058); "
                                 "pass `&mut [N]T` instead")
                 return ERR
-            return T.SliceType(elem, False)
+            return self.bounded_type(T.SliceType(elem, False), e.span)
         if isinstance(e, ast.OptionalType):
             inner = self.eval_type(e.inner, owner, scope)
             if is_err(inner):
                 return ERR
             if is_never(inner):
                 self.error("T015", "`?never` is not supported", e.span, label="no value of type `never` exists")
+                return ERR
+            if T.type_parts(inner, T.MAX_TYPE_PARTS) >= T.MAX_TYPE_PARTS:
+                self.type_too_large_text("?" + str(inner), e.span)  # D-153
                 return ERR
             return self.option_of(inner)
         if isinstance(e, ast.ErrorUnionType):
@@ -2419,9 +3165,12 @@ class Checker:
                 self.error("T015", "`never` cannot be the success or error type of an error union", e.span,
                            label="no value of type `never` exists")
                 return ERR
+            if T.type_parts(T.TupleType((ok, err)), T.MAX_TYPE_PARTS) > T.MAX_TYPE_PARTS:
+                self.type_too_large_text(str(err) + "!" + str(ok), e.span)  # D-153
+                return ERR
             return self.result_of(ok, err)
         if isinstance(e, ast.FnTypeExpr):
-            return self.eval_fn_type(e, owner, scope)
+            return self.bounded_type(self.eval_fn_type(e, owner, scope), e.span)
         if isinstance(e, ast.Tuple):
             elems: list[T.Type] = []
             bad = False
@@ -2432,17 +3181,88 @@ class Checker:
                 elems.append(et)
             if bad:
                 return ERR
-            return T.TupleType(tuple(elems))
+            return self.bounded_type(T.TupleType(tuple(elems)), e.span)
         if isinstance(e, ast.BuiltinCall):
             self.error("T015", f"`@{e.name}` is not supported yet (phase 4)", e.span)
             return ERR
         if isinstance(e, ast.Call):
             if self.is_range_ctor(e, owner, scope):
                 return self.eval_range_type(e, owner, scope)
-            self.error("T015", "type constructors (generic types) arrive in phase 4", e.span)
-            return ERR
+            return self.eval_ctor_call(e, owner, scope)  # a type constructor (phase 4b, D-146)
+        if isinstance(e, ast.Index) and self.value_rooted(e, scope):
+            return self.eval_type_value(e, owner, scope)  # `TS[0]` (D-145, D-153)
         self.error("N005", "expected a type, found an expression", e.span, label="not a type")
         return ERR
+
+    def value_rooted(self, e: ast.Expr, scope: R.LocalScope | None) -> bool:
+        """``e`` is a path of fields and elements whose root names a comptime
+        value that is not a type -- a constant or a comptime parameter -- so
+        in a type position it is evaluated and must be a `type` (``C.t``,
+        ``TS[0]``, ``FIELDS[1].ty``, ``c.t`` for ``comptime c: Cfg``;
+        decisions D-145, D-153)."""
+        root = unparen(e)
+        while isinstance(root, ast.Field) or isinstance(root, ast.Index):
+            root = unparen(root.base)
+        if not isinstance(root, ast.Name):
+            return False
+        if scope is not None:
+            entry = scope.lookup(root.ident)
+            if entry is not None:
+                return (isinstance(entry, R.ConstValue) and entry.kind != "type" and entry.kind != "error"
+                        and entry.kind != "runtime" and entry.kind != "opaque")
+        sym = self.lookup_name(root.ident, None)
+        if not isinstance(sym, R.ConstSymbol) or sym.struct is not None or sym.enum is not None:
+            return False
+        v = self.eval_const(sym, root.span)
+        return v.kind != "type" and v.kind != "error" and v.kind != "runtime"
+
+    def eval_type_value(self, e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None) -> T.Type:
+        """A comptime expression in a type position that is not type syntax
+        (``C.t``, ``TS[0]``): evaluated once per (expression, scope, owner)
+        to a `type` (spec 6.1 "an expression in a position requiring a type
+        must be comptime"; decisions D-145, D-153)."""
+        found = self.ctor_cache.get(e)
+        if found is not None:
+            for entry in found:
+                if entry[0] is scope and entry[1] is owner:
+                    return entry[2]
+        else:
+            found = []
+            self.ctor_cache[e] = found
+        t: T.Type = ERR
+        res = self.comptime_eval(e, T.TYPE, owner, scope, e.span, "evaluating this type",
+                                 see_topics=scope is not None)
+        if res.ok and isinstance(res.value, CT.VType):
+            t = res.value.ty
+        found.append((scope, owner, t))
+        return t
+
+    def union_unsupported(self, span: Span) -> None:
+        """Untagged unions (spec 3) are not implemented by charmi0 yet, so a
+        `union` expression is no type value either (decisions D-153)."""
+        self.error("T015", "untagged `union` types are not implemented in charmi0 yet", span,
+                   label="not supported yet",
+                   help="use an `enum` with payloads (a tagged union) instead (decisions D-153)")
+
+    def bounded_type(self, t: T.Type, span: Span) -> T.Type:
+        """``t`` unless it has more than ``MAX_TYPE_PARTS`` parts (counted
+        as a tree): then C002 and the error type, so that no query on a type
+        takes exponential time (decisions D-153)."""
+        if is_err(t) or T.type_parts(t, T.MAX_TYPE_PARTS) <= T.MAX_TYPE_PARTS:
+            return t
+        self.type_too_large(t, span)
+        return ERR
+
+    def type_too_large(self, t: T.Type, span: Span) -> None:
+        self.type_too_large_text(str(t), span)
+
+    def type_too_large_text(self, shown: str, span: Span) -> None:
+        text = CT.clip_text(shown, CT.MAX_ARG_TEXT)
+        self.error("C002", f"the type `{text}` has more than {T.MAX_TYPE_PARTS} parts", span,
+                   label="too large a type",
+                   help=f"a type may have at most {T.MAX_TYPE_PARTS} parts counted as a tree (a type that "
+                        "contains a part twice counts it twice), so that compile time stays bounded; a type "
+                        "argument that doubles at every level of a recursion reaches it quickly (decisions D-153)")
 
     def eval_error_set_type(self, fsym: R.FnSymbol, e: ast.Field, scope: R.LocalScope | None) -> T.Type:
         """The type ``f.Error`` (spec 5.1): the inferred error set of the
@@ -2455,6 +3275,15 @@ class Checker:
                        e.name_span, label="no `Error` here",
                        help=f"`{fsym.qual_name}.Error` names the error set the compiler infers for a function "
                             "declared `fn f(...) !T` (decisions D-124)")
+            return ERR
+        d = fsym.decl
+        if fsym.template is None and isinstance(d, ast.FnDecl) and has_comptime_params(d):
+            # A generic: each instance infers its own set, and there is no
+            # syntax for an instance's (decisions D-153).
+            self.report_once("T015", f"`{fsym.qual_name}` is generic, so `{fsym.qual_name}.Error` names no error set: "
+                             "each instance infers its own", e.span, label="no single error set",
+                             help=f"declare the function using it with `!T` to infer a set that widens the "
+                                  f"instance's, or convert the error with `map_err` (decisions D-124, D-153)")
             return ERR
         if not self.error_set_nameable(fsym, e, scope):
             return ERR
@@ -2640,14 +3469,9 @@ class Checker:
         if isinstance(sym, R.ImportSymbol):
             return self.symbol_type(sym, span, name)
         if name in T.PRIMITIVES:
-            t = T.PRIMITIVES[name]
-            if t == T.TYPE:
-                self.error("T015", "the type `type` arrives with generics (phase 4b)", span,
-                           label="not supported yet")
-                return ERR
-            # `comptime_int` / `comptime_float`: positions that run at run
-            # time check for them (C008, decisions D-137).
-            return t
+            # `comptime_int` / `comptime_float` / `type`: positions that run
+            # at run time check for them (C008, decisions D-137, D-145).
+            return T.PRIMITIVES[name]
         if name == "Self":
             self.error("N001", "`Self` is only available inside a struct or enum body", span,
                        label="not inside a struct or enum")
@@ -2663,9 +3487,15 @@ class Checker:
         if sym.sig_state != R.SIG_UNDECLARED:
             return
         sym.sig_state = R.SIG_DECLARING
+        real = self.prechecking > 0 and not self.is_precheck_sym(sym)
+        saved = 0
+        if real:
+            saved = self.begin_real()  # a real function the pre-check needs (D-148)
         prev = self.enter(sym.module)
         self.declare_fn_in_module(sym)
         self.leave(prev)
+        if real:
+            self.end_real(saved)
         sym.sig_state = R.SIG_DECLARED
 
     def ensure_declared(self, sym: R.FnSymbol, span: Span | None) -> bool:
@@ -2695,29 +3525,47 @@ class Checker:
             self.declare_template(sym)
             return
         symbol = R.link_name(sym)  # `main` is renamed by check_main
-        scope: R.LocalScope | None = None
+        if isinstance(owner, (T.StructType, T.EnumType)) and owner.constructed:
+            # Members of constructed types whose names spell alike in link
+            # names (`Named("a b")` and `Named("a.b")`, a `struct` expression
+            # evaluated twice) get `#k` (decisions D-147).
+            member_key = "member:" + str(self.type_keys.serial(owner.uid)) + "." + sym.name
+            symbol = symbol + self.spelling_suffix(self.link_owners, symbol, member_key)
+        # A member of a constructed type sees the constructor's bindings
+        # (phase 4b, decisions D-146).
+        scope: R.LocalScope | None = sym.env
         if sym.template is not None:
             # An instance (decisions D-142): its comptime parameters are
             # constants of the signature and the body.
-            scope = R.LocalScope(None)
-            for bname, cv in sym.comptime_binds:
-                scope.define(bname, cv)
-            symbol = R.link_name(sym.template) + "(" + sym.link_suffix + ")"
+            # A run-time parameter sees the comptime parameters before it,
+            # the result type all of them, like the comptime parameters'
+            # own types (decisions D-153).
+            scope = R.LocalScope(sym.env)
+            symbol = sym.link_symbol  # `charmi.max(i32)` (D-147)
+            if symbol == "":
+                symbol = R.link_name(sym.template) + "(" + sym.link_suffix + ")"
         hfn = hir.HFunction(name=sym.qual_name, symbol=symbol, params=[], ret=T.VOID, body=None,
                             span=d.span, is_unsafe=d.is_unsafe, is_pub=d.is_pub, is_export=False,
-                            owner=owner, name_span=d.name_span)
+                            owner=owner, name_span=d.name_span, instance_text=sym.instance_text,
+                            instance_short=sym.short_text, precheck=sym.precheck)
         seen: dict[str, Span] = {}
         saved_sig = self.sig_params
         saved_sig_spans = self.sig_param_spans
         self.sig_params = {}  # `i: xs.Index` names an earlier parameter (D-122)
         self.sig_param_spans = {}
+        bound = 0
         for p in d.params:
             if p.is_comptime:
                 if p.name in seen:
                     R.report_duplicate(p.name, p.name_span, seen[p.name], self.diags)
                 elif p.name != "_":
                     seen[p.name] = p.name_span
-                continue  # bound in `scope` (an instance)
+                if sym.template is not None and scope is not None and bound < len(sym.comptime_binds):
+                    bname, cv = sym.comptime_binds[bound]
+                    if bname != "_":
+                        scope.define(bname, cv)  # an instance's comptime parameter
+                bound += 1
+                continue
             ty = self.eval_type(p.ty, owner, scope)
             if not is_err(ty) and contains_comptime_only(ty):
                 self.error("C008", f"the parameter `{p.name}` has the comptime-only type `{ty}`, so it must be "
@@ -2745,7 +3593,7 @@ class Checker:
         if d.ret is not None:
             ret_e = unparen(d.ret)
             if isinstance(ret_e, ast.ErrorUnionType) and ret_e.error is None:
-                hfn.ret = self.inferred_result_type(sym, ret_e, owner)
+                hfn.ret = self.inferred_result_type(sym, ret_e, owner, scope)
             else:
                 hfn.ret = self.eval_type(d.ret, owner, scope)
             self.check_type_size(hfn.ret, d.ret.span)
@@ -2754,6 +3602,9 @@ class Checker:
                 # (D-137) -- also for a result that only holds a
                 # comptime-only type, `(comptime_int, u32)` (D-144).
                 sym.comptime_only = True
+                # A result holding `type` (a type constructor): its calls
+                # are memoized per argument tuple (phase 4b, D-146).
+                sym.memoized = holds_type(hfn.ret)
         self.sig_params = saved_sig
         self.sig_param_spans = saved_sig_spans
         rec = self.recursive_attr(d, owner)
@@ -2772,25 +3623,27 @@ class Checker:
         """A function with ``comptime`` parameters (spec 6.1 rule 1;
         decisions D-142): only its instances get signatures and bodies, so
         here only the receiver kind of a method is found (``self`` is never
-        a comptime parameter).  ``comptime T: type`` waits for phase 4b."""
+        a comptime parameter).  Since phase 4b a comptime parameter may be a
+        type (``comptime T: type``, decisions D-145)."""
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         sym.is_template = True
+        if d.is_extern:
+            return
+        # The comptime-parameter record (phase 4b): a type parameter is
+        # `comptime T: type`; a value parameter's type may name earlier
+        # type parameters, so it is evaluated per call (`check_template_call`).
         for p in d.params:
             if not p.is_comptime:
                 continue
             pt = unparen(p.ty)
-            if isinstance(pt, ast.Name) and pt.ident == "type" and self.lookup_name("type", None) is None:
-                self.error("T015", "`comptime` parameters of type `type` arrive with generics (phase 4b)", p.span,
-                           label="not supported yet",
-                           help="phase 4a supports comptime values: integers, bools, floats and aggregates of "
-                                "them (decisions D-142)")
-                sym.body_errors = True
-        if d.is_extern:
-            return
+            if isinstance(pt, ast.Name) and pt.ident == "type":
+                sym.comptime_params.append(R.ComptimeParam(p.name, "type", T.TYPE, p.name_span))
+            else:
+                sym.comptime_params.append(R.ComptimeParam(p.name, "value", None, p.name_span))
         owner = sym.owner
         if owner is not None and len(d.params) > 0 and d.params[0].name == "self" and not d.params[0].is_comptime:
-            t0 = self.eval_type(d.params[0].ty, owner, None)
+            t0 = self.eval_type(d.params[0].ty, owner, sym.env)
             if t0 == owner:
                 sym.self_kind = "value"
             elif isinstance(t0, T.RefType) and t0.pointee == owner:
@@ -3010,6 +3863,13 @@ class Checker:
         fixpoint), ``checking_fns`` in which order (T031 notes)."""
         if sym.body_state != R.BODY_UNCHECKED:
             return
+        if self.prechecking > 0 and not self.is_precheck_sym(sym):
+            # A real body the generic pre-check needs (a real instance, an
+            # inferred error set): its errors are real (decisions D-148).
+            saved = self.begin_real()
+            self.check_fn_body(sym, need, need_at)
+            self.end_real(saved)
+            return
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         if sym.is_template:
@@ -3038,10 +3898,24 @@ class Checker:
         saved_inits = self.const_inits
         self.const_inits = 0  # a body may name inferred error sets
         bc = BodyChecker(self, sym, hfn, sym.owner)
+        if sym.env is not None:
+            bc.scope = R.LocalScope(sym.env)  # a constructed type's bindings (D-146)
+        bc.precheck = sym.precheck
         # The body of a comptime-only function is comptime code: its
         # parameters and locals have values when it is evaluated (D-137).
         bc.ct_all = sym.comptime_only
+        first_item = len(self.diags.items)
+        member_notes: list[str] = []
+        if (sym.lazy and sym.template is None and not sym.precheck
+                and isinstance(sym.owner, (T.StructType, T.EnumType))):
+            # An error in a member of a constructed type names the type
+            # and where it was made (decisions D-150); the closures of its
+            # body copy the notes for the CIR checkers.
+            member_notes = [self.member_note(sym.qual_name, sym.owner)]
+            hfn.instance_notes = list(member_notes)
         hfn.body = bc.check_fn_body(d.body)
+        if len(member_notes) > 0:
+            note_instance_errors(self.diags, first_item, member_notes)
         self.const_inits = saved_inits
         self.leave(prev)
         self.checking_fns.pop()
@@ -3097,6 +3971,11 @@ class Checker:
         if is_err(h.ty):
             self.comptime_failed(first)
             return CtResult(False, ERR, None)
+        if hir_has_error(h):
+            # A part failed where it was written, already reported (a
+            # constant that failed, `Field { ty: A }`): no value, silently
+            # (decisions D-143, D-153).
+            return CtResult(False, ERR, None)
         if self.diags.error_count() > errors_before:
             if obligations_only(self.diags, first) and (is_int(h.ty) or is_comptime_int(h.ty)
                                                         or isinstance(h.ty, T.RangeType)):
@@ -3106,6 +3985,9 @@ class Checker:
         found, lit = literal_value(h)
         if found:
             return CtResult(True, h.ty, lit)
+        hit = self.memo_hit(h)
+        if hit is not None:
+            return CtResult(True, h.ty, CT.copy_value(hit))
         if T.is_linear(h.ty):
             self.error("C001", f"a compile-time value cannot have the linear type `{h.ty}`", site,
                        label=label,
@@ -3123,6 +4005,29 @@ class Checker:
         if fr.failed:
             return CtResult(False, ERR, None)
         return CtResult(True, h.ty, frozen)
+
+    def memo_hit(self, h: hir.HExpr) -> object:
+        """The memoized value of a call of a function returning `type`
+        whose arguments are all literals (``List(u8)`` in a type position):
+        looked up without running the interpreter (a memo hit costs no
+        quota and nothing else, decisions D-146); None if not memoized yet."""
+        if not isinstance(h, hir.HCall) or not isinstance(h.func, hir.HFunction):
+            return None
+        sym = self.hfn_syms.get(h.func)
+        if sym is None or not sym.memoized:
+            return None
+        parts: list[str] = []
+        i = 0
+        while i < len(h.args) and i < len(h.func.params):
+            found, lit = literal_value(h.args[i])
+            if not found:
+                return None
+            parts.append(CT.canonical_text(lit, h.func.params[i].ty, self.type_keys))
+            i += 1
+        entry = self.memo.get((h.func, ",".join(parts)))
+        if entry is None or entry.state != CT.MEMO_DONE:
+            return None
+        return entry.value
 
     def comptime_unit(self, h: hir.HExpr, site: Span) -> hir.HFunction:
         """A top-level evaluation as a function without parameters that
@@ -3258,12 +4163,19 @@ class Checker:
         return False
 
     def instantiate(self, sym: R.FnSymbol, binds: list[tuple[str, R.ConstValue]], canon: str, display: str,
-                    call_span: Span) -> R.FnSymbol | None:
+                    call_span: Span, link_text: str = "", arg_spans: dict[str, Span] | None = None,
+                    short: str = "", body: bool = True) -> R.FnSymbol | None:
         """The instance of the template ``sym`` for comptime arguments with
-        the canonical text ``canon`` (spec 6.1 rule 1, decisions D-142):
-        memoized by (template, values); a new one gets its signature and
-        body checked now, each comptime parameter a constant.  C002 when the
-        chain of instantiations would exceed ``MAX_INSTANCE_DEPTH``."""
+        the canonical text ``canon`` (spec 6.1 rule 1, decisions D-142,
+        D-147): memoized by (template, values) -- types by ``types.py``
+        equality -- ; a new one gets its signature and body checked now, each
+        comptime parameter a constant, and its link name from ``link_text``
+        (``charmi.max(i32)``; ``#k`` when another instance spells alike).
+        C002 when the chain of instantiations would exceed
+        ``MAX_INSTANCE_DEPTH``.  Without ``body`` (a call in the generic
+        pre-check with a ``ParamType`` argument, decisions D-148) only the
+        signature is declared: the callee's body is not the caller's
+        pre-check."""
         key = R.link_name(sym) + "(" + canon + ")"
         found = self.instances.get(key)
         if found is not None:
@@ -3271,61 +4183,431 @@ class Checker:
                 return None  # T018: its signature needs this call (D-143, D-144)
             return found
         if len(self.instantiating) >= MAX_INSTANCE_DEPTH:
-            notes: list[str] = []
-            k = 0
-            n = len(self.instantiating)
-            while k < n:
-                if k == 3 and n > 6:
-                    notes.append(f"... {n - 6} more instantiations")
-                    k = n - 3
-                    continue
-                isym, at = self.instantiating[k]
-                notes.append(f"`{isym.instance_text}` instantiated at {at.file.path}:{at.line}:{at.col}")
-                k += 1
-            self.error("C002", f"instantiating `{display}` exceeds the limit of {MAX_INSTANCE_DEPTH} nested "
-                       "instantiations", call_span, label="one instantiation too many", notes=notes,
-                       help="checking an instance created another instance, and so on; make the recursion end "
-                            "at a comptime argument the chain reaches (decisions D-142)")
+            self.depth_error(display, call_span)
             return None
         inst = R.FnSymbol(sym.name, sym.name_span, sym.decl, sym.owner, display)
         inst.module = sym.module
         inst.is_pub = sym.is_pub
         inst.pub_package = sym.pub_package
         inst.template = sym
+        inst.env = sym.env
         inst.comptime_binds = binds
         inst.first_call = call_span
         inst.instance_text = display
+        inst.short_text = short
         inst.link_suffix = CT.link_suffix(canon)
+        if arg_spans is not None:
+            inst.arg_spans = arg_spans
+        base = R.link_name(sym) + "(" + CT.link_suffix(link_text) + ")"
+        inst.link_symbol = base + self.spelling_suffix(self.link_owners, base, key)
+        inst.precheck = self.precheck_only_fn(inst)
         self.instances[key] = inst
         self.instance_order.append(inst)
         first = len(self.diags.items)
-        self.instantiating.append((inst, call_span))
+        self.instantiating.append((display, call_span))
         self.declare_fn(inst)
-        if inst.hfn is not None:
+        if inst.hfn is not None and not body:
+            inst.body_state = R.BODY_CHECKED  # signature only (D-148)
+        elif inst.hfn is not None:
+            inst.hfn.instance_notes = self.instance_chain_notes()
             self.check_fn_body(inst, None, None)
         self.instantiating.pop()
-        self.note_instance(inst, first)
+        if not inst.precheck:
+            self.note_instance(inst, first)  # a pre-check's errors become C003 or are dropped (D-148)
         return inst
 
-    def note_instance(self, inst: R.FnSymbol, first: int) -> None:
-        """Errors reported while ``inst``'s signature or body was checked get
-        a note naming the instance and its first call site (D-142)."""
-        at = inst.first_call
+    def dyn_callable(self, sym: R.FnSymbol) -> bool:
+        """A type constructor whose parameters are all comptime and whose
+        parameters' types name no parameter: comptime code may call it with
+        arguments it computes, choosing the instance when it runs
+        (``hir.HDynCall``, decisions D-153)."""
+        d = sym.decl
+        if not isinstance(d, ast.FnDecl) or not returns_type(d) or len(d.params) == 0:
+            return False
+        names: set[str] = set()
+        for p in d.params:
+            names.add(p.name)
+        for p in d.params:
+            if not p.is_comptime:
+                return False
+            stack: list[ast.Expr] = [p.ty]
+            while len(stack) > 0:
+                cur = stack.pop()
+                if isinstance(cur, ast.Name) and cur.ident in names:
+                    return False
+                for c in ast_children(cur):
+                    stack.append(c)
+        return True
+
+    def dyn_instance(self, func_sym: object, vals: list, ptys: list, span: Span) -> hir.HFunction | None:
+        """The interpreter's request (``hir.HDynCall``, decisions D-153):
+        the instance of the type constructor ``func_sym`` for the comptime
+        argument values ``vals`` (of the parameter types ``ptys``), made and
+        checked now if new, exactly as a call checked with those arguments
+        would make it; None after an error (reported)."""
+        sym = func_sym
+        assert isinstance(sym, R.FnSymbol)
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        binds: list[tuple[str, R.ConstValue]] = []
+        canon: list[str] = []
+        shown: list[str] = []
+        values: list[str] = []
+        links: list[str] = []
+        arg_spans: dict[str, Span] = {}
+        k = 0
+        for p in d.params:
+            pty = ptys[k]
+            fr = CT.Freezer(self.diags, span, f"the comptime argument `{p.name}`")
+            frozen = fr.run(vals[k], pty)
+            k += 1
+            if fr.failed:
+                return None
+            cv = result_const(CtResult(True, pty, frozen))
+            if (cv.kind == "type" and cv.type_value is not None
+                    and T.type_parts(cv.type_value, T.MAX_TYPE_PARTS) > T.MAX_TYPE_PARTS):
+                self.type_too_large(cv.type_value, span)
+                return None
+            cv.is_param = True
+            binds.append((p.name, cv))
+            arg_spans[p.name] = span
+            canon.append(CT.canonical_text(frozen, pty, self.type_keys))
+            arg_text = CT.clip_text(CT.display_text(frozen, pty), CT.MAX_ARG_TEXT)
+            shown.append(p.name + " = " + arg_text)
+            values.append(arg_text)
+            links.append(CT.link_arg_text(frozen, pty))
+        display = sym.qual_name + "(" + ", ".join(shown) + ")"
+        short = sym.qual_name + "(" + ", ".join(values) + ")"
+        inst = self.instantiate(sym, binds, ",".join(canon), display, span, ",".join(links), arg_spans, short)
+        if inst is None or inst.hfn is None:
+            return None
+        return inst.hfn
+
+    def spelling_suffix(self, owners: dict[str, list[str]], text: str, key: str) -> str:
+        """"" for the first key spelling ``text``, else ``#k``: the k-th
+        other key that spells it, in creation order (decisions D-147)."""
+        keys = owners.get(text)
+        if keys is None:
+            keys = []
+            owners[text] = keys
+        k = 0
+        while k < len(keys):
+            if keys[k] == key:
+                break
+            k += 1
+        if k == len(keys):
+            keys.append(key)
+        if k == 0:
+            return ""
+        return "#" + str(k)
+
+    def depth_error(self, display: str, call_span: Span) -> None:
+        """C002: the chain of instantiations and type-constructor calls
+        (decisions D-142, D-147) would exceed ``MAX_INSTANCE_DEPTH``."""
+        notes: list[str] = []
+        k = 0
+        n = len(self.instantiating)
+        while k < n:
+            if k == 3 and n > 6:
+                notes.append(f"... {n - 6} more instantiations")
+                k = n - 3
+                continue
+            text, at = self.instantiating[k]
+            notes.append(f"`{text}` instantiated at {at.file.path}:{at.line}:{at.col}")
+            k += 1
+        self.error("C002", f"instantiating `{display}` exceeds the limit of {MAX_INSTANCE_DEPTH} nested "
+                   "instantiations", call_span, label="one instantiation too many", notes=notes,
+                   help="checking an instance (or evaluating a type constructor) created another one, and so on; "
+                        "make the recursion end at a comptime argument the chain reaches (decisions D-142, D-147)")
+
+    def member_note(self, qual_name: str, owner: T.Type) -> str:
+        """"in `List(u8).push`, a member of `List(u8)`, made at ..." (D-150)."""
+        where = ""
+        if isinstance(owner, (T.StructType, T.EnumType)):
+            at = self.made_at.get(owner.uid)
+            if at is not None:
+                where = f", made at {at.file.path}:{at.line}:{at.col}"
+        return f"in `{qual_name}`, a member of `{owner}`{where}"
+
+    def instance_note(self, text: str, at: Span | None) -> str:
         where = ""
         if at is not None:
             where = f", first instantiated at {at.file.path}:{at.line}:{at.col}"
-        note = f"in the instance `{inst.instance_text}`{where}"
-        i = first
-        while i < len(self.diags.items):
-            d = self.diags.items[i]
-            if d.severity == "error":
-                noted = False
-                for n in d.notes:
-                    if n.startswith("in the instance `"):
-                        noted = True
-                if not noted:
-                    d.notes.append(note)
+        return f"in the instance `{text}`{where}"
+
+    def instance_chain_notes(self) -> list[str]:
+        """The notes of an error found later (by the CIR checkers) in the
+        instance being checked now: it and the instances whose checking made
+        it, innermost first, at most ``MAX_INSTANCE_NOTES`` (D-150)."""
+        out: list[str] = []
+        i = len(self.instantiating) - 1
+        while i >= 0 and len(out) <= MAX_INSTANCE_NOTES:
+            # One more than shown: ``note_instance_errors`` then writes
+            # "... in more instances" (D-150).
+            text, at = self.instantiating[i]
+            out.append(self.instance_note(text, at))
+            i -= 1
+        return out
+
+    def note_instance(self, inst: R.FnSymbol, first: int) -> None:
+        """Errors reported while ``inst``'s signature or body was checked get
+        a note naming the instance and its first call site (D-142); nested
+        instantiations add their notes as they finish, so the chain reads
+        innermost first (at most ``MAX_INSTANCE_NOTES``), and an error equal
+        to one of another instance is reported once with a count (D-150)."""
+        note_instance_errors(self.diags, first, [self.instance_note(inst.instance_text, inst.first_call)])
+
+    # -- memoized comptime calls and constructed types (phase 4b, D-146) -----
+
+    def memoized(self, func: object) -> bool:
+        """The interpreter's question: comptime calls of ``func`` are
+        memoized (its result type holds `type`, decisions D-146)."""
+        sym = self.hfn_syms.get(func)
+        return sym is not None and sym.memoized
+
+    def memo_entry(self, func: object, args: list, span: Span) -> "CT.MemoEntry | None":
+        """The memo entry of a comptime call of ``func`` with ``args`` (made
+        if new); None after C002 (too deep a chain of type constructors)."""
+        assert isinstance(func, hir.HFunction)
+        sym = self.hfn_syms[func]
+        parts: list[str] = []
+        i = 0
+        while i < len(func.params) and i < len(args):
+            a = args[i]
+            if isinstance(a, CT.VType) and T.type_parts(a.ty, T.MAX_TYPE_PARTS) > T.MAX_TYPE_PARTS:
+                self.type_too_large(a.ty, span)  # D-153
+                return None
+            parts.append(CT.canonical_text(a, func.params[i].ty, self.type_keys))
             i += 1
+        key = ",".join(parts)
+        mk = (func, key)
+        entry = self.memo.get(mk)
+        if entry is not None:
+            return entry
+        display = self.memo_display(sym, func, args)
+        if len(self.instantiating) >= MAX_INSTANCE_DEPTH:
+            self.depth_error(display, span)
+            return None
+        name_key = func.symbol + "(" + key + ")"
+        display = display + self.spelling_suffix(self.type_owners, display, name_key)
+        entry = CT.MemoEntry(display, span)
+        entry.precheck_only = self.precheck_only_fn(sym)
+        text = sym.instance_text
+        if text == "":
+            text = display
+        entry.note = self.instance_note(text, span)  # for the errors of its evaluation (D-150)
+        entry.has_result = sym.result_expr
+        entry.made = sym.types_made
+        entry.arg_spans = sym.arg_spans  # where its type arguments are written (C010, D-149)
+        self.memo[mk] = entry
+        return entry
+
+    def memo_display(self, sym: R.FnSymbol, func: hir.HFunction, args: list) -> str:
+        """How the types a memoized call makes are named: the call, with its
+        arguments as values (``Pair(i32, u8)``, ``Vec(u8, 4)``; decisions
+        D-146 (a))."""
+        parts: list[str] = []
+        name = sym.qual_name
+        d = sym.decl
+        if sym.template is not None and isinstance(d, ast.FnDecl):
+            name = sym.template.qual_name
+            k = 0
+            r = 0
+            for p in d.params:
+                if p.is_comptime:
+                    if k < len(sym.comptime_binds):
+                        parts.append(CT.clip_text(self.const_display(sym.comptime_binds[k][1]), CT.MAX_ARG_TEXT))
+                    k += 1
+                else:
+                    if r < len(args) and r < len(func.params):
+                        parts.append(CT.clip_text(CT.display_text(args[r], func.params[r].ty), CT.MAX_ARG_TEXT))
+                    r += 1
+        else:
+            i = 0
+            while i < len(args) and i < len(func.params):
+                parts.append(CT.clip_text(CT.display_text(args[i], func.params[i].ty), CT.MAX_ARG_TEXT))
+                i += 1
+        return name + "(" + ", ".join(parts) + ")"
+
+    def const_display(self, cv: R.ConstValue) -> str:
+        if cv.kind == "type" and cv.type_value is not None:
+            return str(cv.type_value)
+        if cv.kind == "int":
+            return str(cv.int_value)
+        if cv.kind == "bool":
+            return "true" if cv.bool_value else "false"
+        if cv.kind == "float":
+            return repr(cv.float_value)
+        if cv.kind == "value" and cv.ty is not None:
+            return CT.display_text(cv.value, cv.ty)
+        return "?"
+
+    def memo_start(self, entry: "CT.MemoEntry") -> None:
+        entry.started = True
+        assert entry.span is not None
+        self.instantiating.append((entry.display, entry.span))
+        self.memo_depth += 1
+        entry.saved_precheck = -1
+        if self.prechecking > 0 and not entry.precheck_only:
+            # A real type constructor's evaluation (decisions D-148).
+            entry.saved_precheck = self.begin_real()
+        entry.first_diag = len(self.diags.items)
+
+    def memo_finish(self, entry: "CT.MemoEntry", v: object, ret: T.Type) -> bool:
+        """The memoized call ended with ``v`` (None: it failed, reported).
+        The value is frozen so every later call shares it; False if that
+        failed."""
+        ok = v is not None
+        if ok:
+            assert entry.span is not None
+            fr = CT.Freezer(self.diags, entry.span, f"the result of `{entry.display}`")
+            frozen = fr.run(v, ret)
+            if fr.failed:
+                ok = False
+            else:
+                entry.value = frozen
+        entry.state = CT.MEMO_DONE if ok else CT.MEMO_FAILED
+        if entry.started:
+            if not entry.precheck_only and entry.note != "":
+                # The errors of the constructor's evaluation (its `struct`'s
+                # fields, ...) are an instance's (decisions D-150).
+                note_instance_errors(self.diags, entry.first_diag, [entry.note])
+            if entry.saved_precheck >= 0:
+                self.end_real(entry.saved_precheck)
+                entry.saved_precheck = -1
+            self.instantiating.pop()
+            self.memo_depth -= 1
+            if self.memo_depth == 0:
+                self.check_pending_types()
+        return ok
+
+    def frozen_const(self, v: object, ty: T.Type, site: Span) -> R.ConstValue:
+        """A comptime local's value as a constant of a constructed type's
+        body (decisions D-146)."""
+        if isinstance(v, CT.VType):
+            return R.ConstValue("type", T.TYPE, type_value=v.ty)
+        if isinstance(v, bool):
+            return R.ConstValue("bool", T.BOOL, bool_value=v)
+        if is_int_value(v):
+            assert isinstance(v, int)
+            return R.ConstValue("int", ty, int_value=v)
+        if isinstance(v, float):
+            return R.ConstValue("float", ty, float_value=v)
+        fr = CT.Freezer(self.diags, site, "a local of the type constructor, used by the type it makes")
+        frozen = fr.run(v, ty)
+        if fr.failed:
+            return R.ConstValue("error", ERR)
+        return R.ConstValue("value", ty, value=frozen)
+
+    def make_nominal(self, e: hir.HTypeExpr, binds: list, entry: "CT.MemoEntry | None") -> T.Type | None:
+        """Evaluate a ``struct`` / ``enum`` expression (decisions D-145,
+        D-146): a new nominal type each time.  Its body sees the static scope
+        where it is written plus the values of the comptime locals there
+        (``binds``; a local without one is "runtime", C008 where used).  In a
+        memoized call (a type constructor) the first type made is named like
+        the call (``Pair(i32, u8)``) and is the call's result under
+        construction; others get ``.struct#k`` / ``.enum#k``."""
+        static = e.scope
+        assert static is None or isinstance(static, R.LocalScope)
+        env = R.LocalScope(static)
+        for local in e.locals:
+            cv = R.ConstValue("runtime", local.ty)
+            cv.decl_span = local.span
+            env.define(local.name, cv)
+        for local, v in binds:
+            env.define(local.name, self.frozen_const(v, local.ty, e.span))
+        node = e.node
+        kind = "struct"
+        if isinstance(node, ast.EnumType):
+            kind = "enum"
+        part_of = entry
+        if entry is not None:
+            # The k-th type a call made (counting those its instance's
+            # check made first) is `F(u8).struct#k`, except the one its
+            # result expression makes -- the first one when the body has
+            # none --, which is named after the call and is its type under
+            # construction (D-146 (a), (d)).
+            entry.made += 1
+            if entry.partial is None and (e.result or not entry.has_result):
+                name = entry.display
+            else:
+                name = entry.display + "." + kind + "#" + str(entry.made)
+                part_of = None
+        else:
+            name = "{" + kind + "@" + span_place(e.span) + "}"
+            if len(self.checking_fns) > 0:
+                csym = self.checking_fns[-1]
+                if csym.memoized and csym.template is not None and csym.short_text != "":
+                    # A constant of a type constructor's body (D-146 (a)).
+                    csym.types_made += 1
+                    name = csym.short_text + "." + kind + "#" + str(csym.types_made)
+        precheck_only = False
+        for _local, v in binds:
+            if isinstance(v, CT.VType) and T.contains_param(v.ty):
+                precheck_only = True
+        if self.scope_holds_param(env):
+            precheck_only = True
+        module = e.module
+        assert isinstance(module, R.ModuleScope)
+        prev = self.enter(module)
+        if isinstance(node, ast.StructType):
+            t: T.Type = self.create_struct(node, name, module, env, e.exported, e.package_exported, e.span,
+                                           part_of, precheck_only)
+        else:
+            assert isinstance(node, ast.EnumType)
+            t = self.create_enum(node, name, module, env, e.exported, e.package_exported, e.span,
+                                 part_of, precheck_only)
+        self.leave(prev)
+        self.constructed.append(t)
+        if entry is not None and entry.span is not None:
+            assert isinstance(t, (T.StructType, T.EnumType))
+            self.made_at[t.uid] = entry.span
+            self.made_arg_spans[t.uid] = entry.arg_spans
+        if self.sizes_checked and not precheck_only:
+            self.pending_types.append(t)
+            if self.memo_depth == 0:
+                self.check_pending_types()
+        return t
+
+    def scope_holds_param(self, scope: R.LocalScope | None) -> bool:
+        """A type parameter of the generic pre-check is bound in ``scope``
+        (its types are pre-check only, D-148)."""
+        sc = scope
+        while sc is not None:
+            for _name, entry in sc.names.items():
+                if isinstance(entry, R.ConstValue):
+                    if entry.kind == "opaque":
+                        return True
+                    if entry.kind == "type" and entry.type_value is not None and T.contains_param(entry.type_value):
+                        return True
+            sc = sc.parent
+        return False
+
+    def check_pending_types(self) -> None:
+        """T019 and T021 for the types constructed after step 2, once no
+        type constructor runs (a type under construction has no layout yet;
+        decisions D-146 (d))."""
+        pending = self.pending_types
+        self.pending_types = []
+        for t in pending:
+            assert isinstance(t, (T.StructType, T.EnumType))
+            path: list[tuple[T.Type, Member]] = []
+            visited: set[int] = set()
+            if self.find_cycle(t, t, visited, path):
+                notes = []
+                for owner, f in path:
+                    notes.append(f"`{owner}.{f.name}` stores `{f.ty}` by value")
+                first_field = path[0][1]
+                span = first_field.span if first_field.span is not None else t.span
+                self.has_recursive_struct = True
+                self.layout_ready = False
+                what = "enum" if isinstance(t, T.EnumType) else "struct"
+                self.error("T019", f"recursive {what} `{t}` has infinite size", span,
+                           label="recursive without indirection", notes=notes,
+                           help="store the recursive part behind a pointer (`?*T`, decisions D-146)")
+                continue
+            if self.layout_ready:
+                self.check_type_size(t, t.span)
 
     # -- inferred error sets (phase 3c, decisions D-124) ---------------------
 
@@ -3355,17 +4637,22 @@ class Checker:
         if isinstance(owner, (T.StructType, T.EnumType)):
             exported = exported and owner.exported
             package_exported = package_exported and owner.package_exported
-        et = T.EnumType(name=sym.qual_name + ".Error", span=span, module=sym.module, pub_destructure=True,
+        name = sym.qual_name
+        if sym.short_text != "":
+            name = sym.short_text  # an instance's set is `max(i32).Error` (phase 4b, D-147)
+        et = T.EnumType(name=name + ".Error", span=span, module=sym.module, pub_destructure=True,
                         exported=exported, package_exported=package_exported, tag_type=T.U8)
-        et.error_set = T.ErrorSetInfo(sym, sym.qual_name)
+        et.error_set = T.ErrorSetInfo(sym, name)
         sym.error_set = et
         self.error_sets.append(et)
         self.enums.append(et)
         return et
 
-    def inferred_result_type(self, sym: R.FnSymbol, e: ast.ErrorUnionType, owner: T.Type | None) -> T.Type:
-        """The return type ``!T`` of ``sym``: ``Result(T, f.Error)``."""
-        ok = self.eval_type(e.ok, owner, None)
+    def inferred_result_type(self, sym: R.FnSymbol, e: ast.ErrorUnionType, owner: T.Type | None,
+                             scope: R.LocalScope | None = None) -> T.Type:
+        """The return type ``!T`` of ``sym``: ``Result(T, f.Error)``
+        (``scope``: an instance's comptime parameters, phase 4b)."""
+        ok = self.eval_type(e.ok, owner, scope)
         if is_err(ok):
             return ERR
         if is_never(ok):
@@ -3774,6 +5061,13 @@ class BodyChecker:
         # still being inferred (decisions D-124): the operand of a `?`, or a
         # call whose value is this `!T` function's result.
         self.pending_call: ast.Expr | None = None
+        # Checking the pre-check function of a `pub` generic (phase 4b,
+        # spec 6.2, decisions D-148): values of a `types.ParamType` are
+        # opaque (``HOpaque``), calls of generics on them too.
+        self.precheck = False
+        # Immutable locals bound to a `struct` / `enum` expression, which a
+        # type constructor may return (``mark_result``, D-146).
+        self.type_expr_locals: dict[hir.HLocal, hir.HTypeExpr] = {}
         self.next_id = 0
         if hfn is not None:
             self.next_id = len(hfn.locals)
@@ -3975,7 +5269,27 @@ class BodyChecker:
                 assert isinstance(ret, T.EnumType)
                 rt = ret.args[0]
             self.c.ensure_error_sets(rt, d.ret.span, True)
-        return self.check_block(body, ret)
+        h = self.check_block(body, ret)
+        self.mark_result(h)
+        return h
+
+    def mark_result(self, h: hir.HExpr | None) -> None:
+        """In a type constructor's body, ``h`` is its result: a `struct` /
+        `enum` expression (or an immutable local bound to one) is its result
+        expression, whose type is named after the call (D-146 (a), (d))."""
+        sym = self.sym
+        if sym is None or not sym.memoized or h is None:
+            return
+        cur = h
+        while isinstance(cur, hir.HBlock) and len(cur.stmts) == 0 and cur.tail is not None:
+            cur = cur.tail
+        if isinstance(cur, hir.HLocalRef):
+            found = self.type_expr_locals.get(cur.local)
+            if found is not None:
+                cur = found
+        if isinstance(cur, hir.HTypeExpr):
+            cur.result = True
+            sym.result_expr = True
 
     def const_value(self, decl: ast.ConstDecl, name: str) -> R.ConstValue:
         """The value of a const initializer (module-level, associated or
@@ -4114,6 +5428,9 @@ class BodyChecker:
             return h
         if is_never(src):
             return hir.HCoerce(target, h.span, h, "never")
+        if isinstance(src, T.AnyFreeType) or isinstance(target, T.AnyFreeType):
+            # The generic pre-check's untyped value (decisions D-148).
+            return hir.HOpaque(target, h.span, [], [h], None)
         if self.widens_into(src, target) or self.widens_result_into(src, target):
             # Into this `!T` function's inferred error set (spec 5.1, D-124).
             return self.widen_error(h, target)
@@ -4426,9 +5743,11 @@ class BodyChecker:
             if not T.is_linear(h.ty) and not isinstance(h.ty, T.RefType):
                 what = "value"
             behind = "a reference"
+            help = "a linear value can only be moved out of a local it owns (decisions D-013)"
             if isinstance(cur.base.ty, T.RawPtrType):
                 behind = "a raw pointer"
-            help = "a linear value can only be moved out of a local it owns (decisions D-013)"
+                help = ("a linear value can only be moved out of a local it owns (decisions D-013); to move a value "
+                        "out of memory the pointer owns, use `p.read()` (decisions D-150)")
             part = h
             while isinstance(part, hir.HField) or isinstance(part, hir.HIndex):
                 if capture_field_name(part) is not None:
@@ -4614,14 +5933,171 @@ class BodyChecker:
                             "(the boolean operators are `and`, `or`, `not`)")
             return self.err_expr(e.span)
         if isinstance(e, TYPE_EXPR_NODES):
-            self.error("N006", "expected a value, found a type", e.span, label="this is a type")
-            return self.err_expr(e.span)
+            return self.check_type_expr(e)
         why = unsupported_reason(e)
         if why is None:
             why = f"`{type(e).__name__}` expressions are not supported yet"
         # Children of unsupported constructs are not checked: no cascades.
         self.error("T015", "feature not supported yet: " + why, e.span, label="not supported yet")
         return self.err_expr(e.span)
+
+    def check_type_expr(self, e: ast.Expr) -> hir.HExpr:
+        """A type expression used as a value (phase 4b, decisions D-145): in
+        comptime code a `type` value -- a ``struct`` / ``enum`` expression an
+        ``HTypeExpr`` that makes a new type each time it is evaluated (D-146)
+        -- and C008 in run-time code."""
+        if isinstance(e, ast.UnionType):
+            self.c.union_unsupported(e.span)
+            return self.err_expr(e.span)
+        if not self.in_comptime():
+            what = "`" + source_text(e.span) + "`"
+            if "\n" in what or len(what) > 42:
+                what = "expression"
+            return self.runtime_type_expr(e, what)
+        if isinstance(e, ast.StructType) or isinstance(e, ast.EnumType):
+            return self.type_expr_value(e)
+        dyn = self.dynamic_type(e)
+        if dyn is not None:
+            return dyn
+        t = self.eval_type(e)
+        if is_err(t):
+            return self.err_expr(e.span)
+        return hir.HTypeValue(T.TYPE, e.span, t)
+
+    def names_ct_local(self, e: ast.Expr) -> bool:
+        """The type expression ``e`` (in comptime code) names a local of
+        that code -- a `type` value (``var t: type``) or an array length --,
+        so its type is only known when the code runs (decisions D-153)."""
+        e = unparen(e)
+        if isinstance(e, ast.Name):
+            return isinstance(self.scope.lookup(e.ident), hir.HLocal)
+        if isinstance(e, ast.ArrayType):
+            return self.names_ct_local(e.length) or self.names_ct_local(e.elem)
+        if isinstance(e, ast.SliceType):
+            return self.names_ct_local(e.elem)
+        if isinstance(e, ast.OptionalType):
+            return self.names_ct_local(e.inner)
+        if isinstance(e, ast.ErrorUnionType):
+            return (self.names_ct_local(e.ok) or (e.error is not None and self.names_ct_local(e.error)))
+        if isinstance(e, ast.PtrType):
+            return self.names_ct_local(e.pointee)
+        if isinstance(e, ast.FnTypeExpr):
+            for pe in e.params:
+                if self.names_ct_local(pe):
+                    return True
+            return e.ret is not None and self.names_ct_local(e.ret)
+        return False
+
+    def type_operand(self, e: ast.Expr) -> hir.HExpr:
+        """A part of a type expression built when comptime code runs: a
+        `type` value (decisions D-153)."""
+        inner = unparen(e)
+        if not self.names_ct_local(inner):
+            t = self.eval_type(inner)
+            if is_err(t):
+                return self.err_expr(e.span)
+            return hir.HTypeValue(T.TYPE, e.span, t)
+        if isinstance(inner, ast.Name):
+            h = self.check_name(inner)
+            if is_err(h.ty):
+                return h
+            if not isinstance(h.ty, T.TypeType):
+                self.error("T001", f"expected a type, found `{inner.ident}` of type `{h.ty}`", e.span,
+                           label="expected a type")
+                return self.err_expr(e.span)
+            return h
+        dyn = self.dynamic_type(inner)
+        if dyn is None:
+            self.error("N005", "expected a type, found an expression", e.span, label="not a type")
+            return self.err_expr(e.span)
+        return dyn
+
+    def dynamic_type(self, e: ast.Expr) -> hir.HExpr | None:
+        """A type expression in comptime code that names a comptime local
+        (``[2]t``, ``?t``, ``[n]u8`` with ``var t: type`` / ``var n``): built
+        when the code runs (``hir.HTypeOp``, decisions D-153); None when it
+        names none (``eval_type`` makes it now).  ``&t``, ``*t`` and ``(t,
+        t)`` stay values (a borrow, a dereference, a tuple of types)."""
+        e = unparen(e)
+        if not self.names_ct_local(e):
+            return None
+        parts: list[hir.HExpr] = []
+        if isinstance(e, ast.ArrayType):
+            n = self.expr_to(e.length, T.USIZE)
+            elem = self.type_operand(e.elem)
+            if is_err(n.ty) or is_err(elem.ty):
+                return self.err_expr(e.span)
+            return hir.HTypeOp(T.TYPE, e.span, "array", [elem], n)
+        if isinstance(e, ast.SliceType) or isinstance(e, ast.OptionalType) or isinstance(e, ast.PtrType):
+            if isinstance(e, ast.SliceType) and e.mut:
+                return None  # T015 from `eval_type`
+            sub = e.inner if isinstance(e, ast.OptionalType) else (e.elem if isinstance(e, ast.SliceType)
+                                                                    else e.pointee)
+            h = self.type_operand(sub)
+            if is_err(h.ty):
+                return self.err_expr(e.span)
+            op = "option" if isinstance(e, ast.OptionalType) else ("slice" if isinstance(e, ast.SliceType) else "ptr")
+            mut = isinstance(e, ast.PtrType) and e.mut
+            return hir.HTypeOp(T.TYPE, e.span, op, [h], None, mut)
+        if isinstance(e, ast.ErrorUnionType):
+            if e.error is None:
+                return None  # `!T` outside a signature: T015 from `eval_type`
+            ok = self.type_operand(e.ok)
+            err = self.type_operand(e.error)
+            if is_err(ok.ty) or is_err(err.ty):
+                return self.err_expr(e.span)
+            return hir.HTypeOp(T.TYPE, e.span, "result", [ok, err])
+        if isinstance(e, ast.FnTypeExpr):
+            if e.is_extern_c or e.variadic:
+                return None
+            for pe in e.params:
+                h = self.type_operand(pe)
+                if is_err(h.ty):
+                    return self.err_expr(e.span)
+                parts.append(h)
+            if e.ret is None:
+                parts.append(hir.HTypeValue(T.TYPE, e.span, T.VOID))
+            else:
+                h = self.type_operand(e.ret)
+                if is_err(h.ty):
+                    return self.err_expr(e.span)
+                parts.append(h)
+            return hir.HTypeOp(T.TYPE, e.span, "fn", parts)
+        return None
+
+    def runtime_type_expr(self, e: ast.Expr, what: str) -> hir.HExpr:
+        self.error("C008", f"the type {what} is used as a run-time value", e.span,
+                   label="a type exists only at compile time",
+                   help="types are values of the comptime-only type `type`: pass them to `comptime` parameters, or "
+                        "use them in `comptime` code (decisions D-145)")
+        return self.err_expr(e.span)
+
+    def type_expr_value(self, e: ast.Expr) -> hir.HExpr:
+        """``struct { .. }`` / ``enum { .. }`` in comptime code (decisions
+        D-146): evaluated later, each time a new type whose body sees this
+        scope and the comptime locals visible here."""
+        locals: list[hir.HLocal] = []
+        seen: set[str] = set()
+        sc: R.LocalScope | None = self.scope
+        while sc is not None:
+            for name, entry in sc.names.items():
+                if name in seen:
+                    continue
+                seen.add(name)
+                if isinstance(entry, hir.HLocal):
+                    locals.append(entry)
+            sc = sc.parent
+        exported = False
+        package_exported = False
+        fsym = self.sym
+        if fsym is not None and fsym.template is not None:
+            fsym = fsym.template
+        if fsym is not None:
+            # Exported iff the constructor is `pub` (D-146 (c)).
+            exported = fsym.is_pub
+            package_exported = fsym.is_pub or fsym.pub_package
+        return hir.HTypeExpr(T.TYPE, e.span, e, self.scope, self.c.scope, self.owner, locals, exported,
+                             package_exported)
 
     def check_int_lit(self, e: ast.IntLit, negate: bool) -> hir.HExpr:
         value = e.value
@@ -4683,8 +6159,29 @@ class BodyChecker:
             return hir.HFloatLit(v.ty, span, v.float_value)
         if v.kind == "bool":
             return hir.HBoolLit(T.BOOL, span, v.bool_value)
-        if v.kind == "type":
-            self.error("N006", f"expected a value, found type `{name}`", span, label="this is a type")
+        if v.kind == "type" and v.type_value is not None:
+            return self.type_value(v.type_value, span, f"`{name}`")
+        if v.kind == "runtime":
+            # A local of a type constructor's body without a compile-time
+            # value, used by the type it made (decisions D-146).
+            self.report_runtime_value(f"`{name}`", v.decl_span, span)
+            return self.err_expr(span)
+        if v.kind == "opaque" and v.ty is not None:
+            return hir.HOpaque(T.ANY_FREE, span)  # a comptime value parameter in the pre-check (D-148)
+        return self.err_expr(span)
+
+    def type_value(self, t: T.Type, span: Span, what: str) -> hir.HExpr:
+        """A type used as a value (phase 4b, spec 3, 6.1, decisions D-145):
+        a value of type `type` in comptime code, C008 in run-time code (a type
+        exists only at compile time)."""
+        if is_err(t):
+            return self.err_expr(span)
+        if self.in_comptime():
+            return hir.HTypeValue(T.TYPE, span, t)
+        self.error("C008", f"the type {what} is used as a run-time value", span,
+                   label="a type exists only at compile time",
+                   help="types are values of the comptime-only type `type`: pass them to `comptime` parameters, or "
+                        "use them in `comptime` code (decisions D-145)")
         return self.err_expr(span)
 
     def check_name(self, e: ast.Name) -> hir.HExpr:
@@ -4710,14 +6207,12 @@ class BodyChecker:
         if isinstance(entry, R.ConstValue):
             return self.const_to_expr(entry, e.span, name)
         if name == "Self" and self.owner is not None:
-            self.error("N006", "expected a value, found type `Self`", e.span, label="this is a type")
-            return self.err_expr(e.span)
+            return self.type_value(self.owner, e.span, "`Self`")
         sym = self.c.lookup_name(name, e.span)
         if sym is not None:
             return self.symbol_value(sym, e.span, name)
         if name in T.PRIMITIVES:
-            self.error("N006", f"expected a value, found type `{name}`", e.span, label="this is a type")
-            return self.err_expr(e.span)
+            return self.type_value(T.PRIMITIVES[name], e.span, f"`{name}`")
         sig = self.c.sig_param_spans
         if self.hfn is None and sig is not None and name in sig:
             # A type in a signature naming an earlier (run-time) parameter:
@@ -4754,6 +6249,12 @@ class BodyChecker:
     def check_field(self, e: ast.Field, paren_callee: bool = False) -> hir.HExpr:
         """``base.name`` as a value.  ``paren_callee``: it is the callee
         ``(s.f)(x)``, which reads the field (only the hint differs)."""
+        if e.name == "Error" and self.c.path_fn_symbol(e.base, self.owner, self.scope) is not None:
+            # `f.Error`, the inferred error set of `f`, as a value: a type
+            # (a comptime type argument, decisions D-124, D-145, D-153).
+            et = self.type_path(e)
+            if et is not None:
+                return self.type_value(et, e.span, "`" + source_text(e.span) + "`")
         tp = self.type_path(e.base)
         if tp is not None:
             return self.check_assoc_value(tp, e)
@@ -4775,6 +6276,8 @@ class BodyChecker:
             return self.err_expr(e.span)
         cur = self.auto_deref(base)
         st = cur.ty
+        if is_opaque(st):
+            return self.opaque_op(e.span, [cur], [], None)  # a member in the generic pre-check (D-148)
         if T.closure_info(st) is not None:
             self.error("N003", f"no field `{e.name}` on closure type `{st}`", e.name_span,
                        label="unknown field",
@@ -4888,6 +6391,8 @@ class BodyChecker:
         self.c.check_assoc_visible(tp, asym, e.name_span)
         if isinstance(asym, R.ConstSymbol):
             v = self.c.eval_const(asym, e.name_span)
+            if tp.constructed:
+                self.c.member_uses.append((e.name_span, asym))  # for tools (D-153)
             return self.const_to_expr(v, e.span, tp.name + "." + e.name)
         if isinstance(asym, R.FnSymbol):
             return self.fn_value(asym, e.span, tp.name + "." + e.name)
@@ -4920,6 +6425,17 @@ class BodyChecker:
             sym = self.c.lookup_name(callee.ident, callee.span)
             if entry is None and sym is None and callee.ident in BUILTIN_VARIANTS:
                 return self.check_builtin_ctor(callee.ident, e.args, e.span, callee.span, expected)
+            if entry is None and sym is None and callee.ident == "Range" and self.c.is_range_ctor(e, self.owner,
+                                                                                                    self.scope):
+                # `Range(T, lo, hi)` as a value: a type (decisions D-145).
+                if not self.in_comptime():
+                    return self.runtime_type_expr(e, "`" + source_text(e.span) + "`")
+                rt = self.c.eval_range_type(e, self.owner, self.scope)
+                if is_err(rt):
+                    return self.err_expr(e.span)
+                return hir.HTypeValue(T.TYPE, e.span, rt)
+            if entry is None and sym is None and callee.ident == "assert_free":
+                return self.check_assert_free(e, callee)
             if entry is None and isinstance(sym, R.FnSymbol):
                 return self.finish_fn_call(e, sym, [])
             if entry is None and isinstance(sym, R.ExternFnSymbol):
@@ -5004,6 +6520,7 @@ class BodyChecker:
             return self.err_expr(span)
         if not self.ensure_signature_sets(sym, span, False):
             return self.err_expr(span)
+        self.c.use_fn(sym)  # a member of a constructed type is checked once used (D-146)
         return hir.HFnRef(T.FnType(tuple(params), hfn.ret, False), span, hfn)
 
     def call_method_of(self, t: T.Type) -> R.FnSymbol | None:
@@ -5267,9 +6784,17 @@ class BodyChecker:
                 st.closure.has_error = True
         self.c.structs.append(st)
         self.c.closure_fns.append(cfn)
+        # A closure made by the generic pre-check (not by a real instance it
+        # made) is never compiled (decisions D-148).
+        cfn.precheck = self.c.prechecking > 0
+        if self.hfn is not None:
+            # Its errors the CIR checkers find get the enclosing instance's
+            # notes (decisions D-150).
+            cfn.instance_notes = list(self.hfn.instance_notes)
         # The body, in a checker of its own: no enclosing loops, defers or
         # locals; `unsafe` context is lexical.
         bc = BodyChecker(self.c, None, cfn, self.owner)
+        bc.precheck = self.precheck
         if self.unsafe_depth > 0:
             bc.unsafe_depth = 1
             cfn.unsafe_context = True  # its calls are written in `unsafe` code (D-127)
@@ -5622,6 +7147,7 @@ class BodyChecker:
         if hfn is None:
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        self.c.use_fn(sym)  # a member of a constructed type is checked once used (D-146)
         if sym.comptime_only and not self.in_comptime():
             return self.comptime_only_call(e, sym, hfn, pre)
         if not self.ensure_signature_sets(sym, e.span, self.pending_call is e):
@@ -5648,6 +7174,12 @@ class BodyChecker:
         saved = self.enter_ct_region()
         first = len(self.diags.items)
         errors_before = self.diags.error_count()
+        for h in pre:
+            # A method's receiver was checked as run-time code: one that
+            # reads a run-time local is C008 like such an argument (D-137).
+            local = runtime_local_in(h)
+            if local is not None:
+                self.report_runtime_value(f"`{local.name}`", local.span, h.span)
         params = [p.ty for p in hfn.params]
         args = self.check_args(e, sym.qual_name, params, False, pre)
         self.leave_ct_region(saved)
@@ -5660,12 +7192,15 @@ class BodyChecker:
 
     def check_template_call(self, e: ast.Call, sym: R.FnSymbol, pre: list[hir.HExpr]) -> hir.HExpr:
         """A call of a function with ``comptime`` parameters (spec 6.1 rule
-        1; decisions D-142): every comptime argument is one top-level
+        1; decisions D-142, D-147): every comptime argument is one top-level
         evaluation (C008 if it is not known at compile time, with a label at
         the parameter), coerced to the parameter's type (evaluated where the
-        function is declared, earlier comptime parameters bound); the values
-        select -- or make -- the instance, whose run-time parameters take the
-        other arguments."""
+        function is declared, earlier comptime parameters bound; a `type`
+        argument must be a type, T001); the values -- types compared by
+        ``types.py`` equality -- select or make the instance, whose run-time
+        parameters take the other arguments.  In the generic pre-check a call
+        whose comptime arguments depend on a type parameter is opaque unless
+        it makes a type (decisions D-148)."""
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         call_first = len(self.diags.items)
@@ -5682,13 +7217,22 @@ class BodyChecker:
         if sym.body_errors:
             self.infer_unused_args(e.args)  # its declaration was reported (T015)
             return self.err_expr(e.span)
-        scope = R.LocalScope(None)
+        scope = R.LocalScope(sym.env)
         binds: list[tuple[str, R.ConstValue]] = []
         canon: list[str] = []
         shown: list[str] = []
+        values: list[str] = []
+        links: list[str] = []
         sig_parts: list[str] = []
         runtime: list[ast.Expr] = []
+        arg_spans: dict[str, Span] = {}
+        opaque = False
+        opaque_value = False
         ok = True
+        if self.in_comptime() and len(pre) == 0 and self.c.dyn_callable(sym):
+            dyn = self.dyn_template_call(e, sym)
+            if dyn is not None:
+                return dyn
         i = 0
         while i < len(d.params):
             p = d.params[i]
@@ -5700,9 +7244,27 @@ class BodyChecker:
                 runtime.append(a)
                 i += 1
                 continue
+            key = (id(sym), i)
+            if key in self.c.param_types_evaluating:
+                # The type of this comptime parameter calls the function
+                # itself (`fn L(comptime T: L(u8))`): it can never be known
+                # (T018, decisions D-143, D-153).
+                if sym.qual_name not in self.c.sig_cycles:
+                    self.c.sig_cycles.add(sym.qual_name)
+                    self.error("T018", f"the signature of `{sym.qual_name}` depends on itself", p.ty.span,
+                               label=f"the type of `{p.name}` needs `{sym.qual_name}` itself",
+                               secondary=[Label(sym.name_span, "defined here")],
+                               help="a comptime parameter's type is evaluated before the function can be called "
+                                    "(decisions D-143)")
+                self.expr_infer(a)
+                ok = False
+                i += 1
+                continue
+            self.c.param_types_evaluating.add(key)
             prev = self.c.enter(sym.module)
             pty = self.c.eval_type(p.ty, sym.owner, scope)
             self.c.leave(prev)
+            self.c.param_types_evaluating.discard(key)
             if is_err(pty) or not self.c.check_comptime_param_type(pty, p.ty.span):
                 self.expr_infer(a)
                 ok = False
@@ -5714,8 +7276,16 @@ class BodyChecker:
             self.ct_param_in_ct = outer_ct
             first = len(self.diags.items)
             errors_before = self.diags.error_count()
-            h = self.arg_to(a, pty)
+            if isinstance(pty, T.TypeType):
+                h = self.type_arg(a, p.name)
+            else:
+                h = self.arg_to(a, pty)
             self.leave_ct_region(saved)
+            if isinstance(h, hir.HOpaque):
+                opaque = True  # an opaque comptime value of the pre-check (D-148)
+                opaque_value = True
+                i += 1
+                continue
             res = self.c.finish_comptime(h, first, errors_before, a.span,
                                          f"evaluating the comptime argument `{p.name}`")
             if not res.ok or res.placeholder:
@@ -5723,20 +7293,72 @@ class BodyChecker:
                 i += 1
                 continue
             cv = result_const(res)
+            if (cv.kind == "type" and cv.type_value is not None
+                    and T.type_parts(cv.type_value, T.MAX_TYPE_PARTS) > T.MAX_TYPE_PARTS):
+                self.c.type_too_large(cv.type_value, a.span)  # D-153
+                ok = False
+                i += 1
+                continue
             cv.is_param = True  # shadowable like a parameter (D-144)
             binds.append((p.name, cv))
             if p.name != "_":
                 scope.define(p.name, cv)
-            canon.append(p.name + "=" + CT.canonical_text(res.value, res.ty))
-            shown.append(p.name + " = " + CT.display_text(res.value, res.ty))
+            if cv.kind == "type" and cv.type_value is not None and T.contains_param(cv.type_value):
+                opaque = True
+            arg_spans[p.name] = a.span
+            canon.append(CT.canonical_text(res.value, res.ty, self.c.type_keys))
+            arg_text = CT.clip_text(CT.display_text(res.value, res.ty), CT.MAX_ARG_TEXT)  # D-153
+            shown.append(p.name + " = " + arg_text)
+            values.append(arg_text)
+            links.append(CT.link_arg_text(res.value, res.ty))
             sig_parts.append(f"comptime {p.name}: {pty} = {CT.display_text(res.value, res.ty)}")
             i += 1
         if not ok:
             for a in runtime:
                 self.expr_infer(a)
             return self.err_expr(e.span)
+        if opaque_value and (not self.precheck or returns_type(d)):
+            # A type needs the value of a comptime value parameter, which
+            # the pre-check does not know: it cannot type this (the C008 is
+            # dropped, and the body's CIR is not pre-checked; D-148).
+            self.error("C008", f"`{sym.qual_name}` needs a comptime value the generic pre-check does not know", e.span,
+                       label="not known in the pre-check")
+            for a in runtime:
+                self.expr_infer(a)
+            return self.err_expr(e.span)
         display = sym.qual_name + "(" + ", ".join(shown) + ")"
-        inst = self.c.instantiate(sym, binds, ",".join(canon), display, e.span)
+        short = sym.qual_name + "(" + ", ".join(values) + ")"
+        if opaque and self.precheck and not returns_type(d):
+            # The generic pre-check: a generic called with a type parameter
+            # gets a signature-only instance, so its result has its declared
+            # type (`id(T, x)` is a `T`); a signature the pre-check cannot
+            # make (or a comptime-only or inferred-error-set callee) makes
+            # the call opaque: its by-value arguments are moved, its result
+            # untyped (decisions D-148).
+            sig_first = len(self.diags.items)
+            inst0 = self.c.instantiate(sym, binds, ",".join(canon), display, e.span, ",".join(links), arg_spans,
+                                       short, False)
+            usable = (inst0 is not None and inst0.hfn is not None and not inst0.comptime_only
+                      and not self.c.has_inferred_set(inst0) and not inst0.body_errors)
+            if usable and inst0 is not None and inst0.hfn is not None:
+                for pt in inst0.hfn.params:
+                    if is_err(pt.ty):
+                        usable = False
+                if is_err(inst0.hfn.ret):
+                    usable = False
+            k0 = sig_first
+            while k0 < len(self.diags.items):
+                if self.diags.items[k0].precheck:
+                    usable = False
+                    del self.diags.items[k0]  # the signature is not the caller's pre-check
+                    continue
+                k0 += 1
+            if not usable:
+                moves: list[hir.HExpr] = list(pre)
+                for a in runtime:
+                    moves.append(self.opaque_operand(a))
+                return hir.HOpaque(T.ANY_FREE, e.span, [], moves, None)
+        inst = self.c.instantiate(sym, binds, ",".join(canon), display, e.span, ",".join(links), arg_spans, short)
         if inst is None or inst.hfn is None:
             for a in runtime:
                 self.expr_infer(a)
@@ -5765,6 +7387,159 @@ class BodyChecker:
                 return self.err_expr(e.span)
             return self.runtime_value_hir(res2, e.span, f"the result of `{display}`")
         return call
+
+    def dyn_template_call(self, e: ast.Call, sym: R.FnSymbol) -> hir.HExpr | None:
+        """In comptime code, a type constructor called with an argument that
+        code computes (``Wrap(t)``, ``var t: type``): ``hir.HDynCall``, whose
+        instance is chosen when the code runs (decisions D-153); None when
+        no argument names a local of that code (the instance is chosen now).
+        Each argument is checked as part of that code; the parameters' types
+        do not depend on each other (``Checker.dyn_callable``)."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        mentions = False
+        for a in e.args:
+            if self.mentions_local(a):
+                mentions = True
+        if not mentions:
+            return None
+        args: list[hir.HExpr] = []
+        ptys: list[T.Type] = []
+        bad = False
+        k = 0
+        for p in d.params:
+            a = e.args[k]
+            k += 1
+            prev = self.c.enter(sym.module)
+            pty = self.c.eval_type(p.ty, sym.owner, R.LocalScope(sym.env))
+            self.c.leave(prev)
+            if is_err(pty) or not self.c.check_comptime_param_type(pty, p.ty.span):
+                self.expr_infer(a)
+                bad = True
+                continue
+            if isinstance(pty, T.TypeType):
+                h = self.type_arg(a, p.name)
+            else:
+                h = self.arg_to(a, pty)
+            if is_err(h.ty):
+                bad = True
+            args.append(h)
+            ptys.append(pty)
+        if bad:
+            return self.err_expr(e.span)
+        return hir.HDynCall(T.TYPE, e.span, sym, args, ptys)
+
+    def mentions_local(self, e: ast.Expr) -> bool:
+        """``e`` names a local (or parameter) visible here: in comptime code,
+        a value that code computes (decisions D-153)."""
+        stack: list[object] = [e]
+        while len(stack) > 0:
+            cur = stack.pop()
+            if isinstance(cur, ast.Name):
+                if isinstance(self.scope.lookup(cur.ident), hir.HLocal):
+                    return True
+                continue
+            if isinstance(cur, ast.Expr):
+                for c in ast_children(cur):
+                    stack.append(c)
+        return False
+
+    def check_assert_free(self, e: ast.Call, callee: ast.Name) -> hir.HExpr:
+        """``comptime assert_free(T)`` (spec 6.2; decisions D-040, D-149): a
+        built-in comptime function on a type (a declaration named
+        ``assert_free`` shadows it).  A free type passes; a linear one is
+        C010 at the instantiating call's type argument (when ``T`` is a type
+        parameter of this instance) with a label here.  Leading calls exempt
+        their parameter from the C003 pre-check (``leading_assert_free``)."""
+        if len(e.args) != 1:
+            self.error("T002", f"`assert_free` takes 1 argument (a type) but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected `assert_free(T)`")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if not self.in_comptime():
+            self.error("C008", "`assert_free` is evaluated at compile time", e.span, label="in run-time code",
+                       help="write `comptime assert_free(T)` (decisions D-149)")
+            return self.err_expr(e.span)
+        a = e.args[0]
+        h = self.type_arg(a, "")
+        if is_err(h.ty) or is_never(h.ty):
+            return h
+        if isinstance(h, hir.HOpaque):
+            return hir.HVoidLit(T.VOID, e.span)
+        if isinstance(h, hir.HTypeValue) and T.contains_param(h.value):
+            # The pre-check's opaque `T`: a leading call exempts it, any
+            # other one exempts nothing and never fails (D-149).
+            return hir.HVoidLit(T.VOID, e.span)
+        # Checked when it is evaluated (an untaken branch checks nothing):
+        # C010 at the instantiating call's type argument (D-149).
+        at = a.span
+        arg = unparen(a)
+        if isinstance(arg, ast.Name):
+            site = self.type_arg_site(arg.ident)
+            if site is not None:
+                at = site
+        return hir.HComptimeBuiltin(T.VOID, e.span, "assert_free", [h], None, at)
+
+    def type_arg_site(self, name: str) -> Span | None:
+        """Where the type parameter ``name`` -- if that is what ``name``
+        means here -- got its argument: the instance's first call, or for a
+        member of a constructed type the constructor's call (D-149)."""
+        entry = self.scope.lookup(name)
+        if not isinstance(entry, R.ConstValue) or not entry.is_param or entry.kind != "type":
+            return None
+        sym = self.sym
+        if sym is None:
+            return None
+        if name in sym.arg_spans:
+            return sym.arg_spans[name]
+        owner = sym.owner
+        if sym.lazy and isinstance(owner, (T.StructType, T.EnumType)):
+            spans = self.c.made_arg_spans.get(owner.uid)
+            if spans is not None and name in spans:
+                return spans[name]
+        return None
+
+    def type_arg(self, a: ast.Expr, pname: str) -> hir.HExpr:
+        """The argument of ``comptime {pname}: type`` (``pname`` "" for
+        ``assert_free``): a type (phase 4b, decisions D-145); anything else
+        is T001 "expected a type"."""
+        h = self.check_expr(a, T.TYPE)
+        if is_err(h.ty) or isinstance(h.ty, T.TypeType) or isinstance(h, hir.HOpaque):
+            return h
+        if is_never(h.ty):
+            return h
+        if pname == "":
+            self.error("T001", f"expected a type: `assert_free` takes a type, found a value of type `{h.ty}`",
+                       a.span, label="expected a type", help="write `comptime assert_free(T)` (decisions D-149)")
+            return self.err_expr(a.span)
+        self.error("T001", f"expected a type for the comptime parameter `{pname}`, found a value of type `{h.ty}`",
+                   a.span, label="expected a type",
+                   help=f"`{pname}` is `comptime {pname}: type`: pass a type such as `i32` (comptime arguments are "
+                        "always explicit, decisions D-145, D-151)")
+        return self.err_expr(a.span)
+
+    def opaque_op(self, span: Span, operands: list[hir.HExpr], moves: list[hir.HExpr],
+                  forget: hir.HExpr | None) -> hir.HExpr:
+        """An operation the generic pre-check cannot type (decisions D-148):
+        an untyped free value; the place operands are borrowed for it
+        (``reads``), a non-place operand is consumed."""
+        reads: list[hir.HExpr] = []
+        out_moves: list[hir.HExpr] = []
+        for h in operands:
+            if hir.is_place(h):
+                reads.append(h)
+            else:
+                out_moves.append(h)
+        for m in moves:
+            out_moves.append(m)
+        return hir.HOpaque(T.ANY_FREE, span, reads, out_moves, forget)
+
+    def opaque_operand(self, a: ast.Expr) -> hir.HExpr:
+        """An argument of an opaque pre-check operation: checked with no
+        expected type and used by value (decisions D-148)."""
+        h = self.check_expr(a, None)
+        h = self.use_value(h)
+        return self.materialize(h, None)
 
     def record_instance_call(self, e: ast.Call, d: ast.FnDecl, comptime_parts: list[str], hfn: hir.HFunction,
                              sym: R.FnSymbol) -> None:
@@ -5852,6 +7627,18 @@ class BodyChecker:
         if isinstance(cur.ty, T.RangeType):
             cur = self.decay(cur)  # integer methods on a `Range` value (D-120)
         st = cur.ty
+        if is_opaque(st):
+            # A method of a type parameter's value in the generic pre-check
+            # (decisions D-148): its arguments are moved, its result is
+            # untyped, and the receiver -- maybe consumed, maybe borrowed --
+            # is no longer tracked.
+            moves: list[hir.HExpr] = []
+            for a in e.args:
+                moves.append(self.opaque_operand(a))
+            forget: hir.HExpr | None = None
+            if tracked_root(cur):
+                forget = cur
+            return self.opaque_op(e.span, [cur], moves, forget)
         if isinstance(st, T.RawPtrType):
             return self.check_ptr_method(e, callee, cur, st)
         if (is_int(st) or is_comptime_int(st)) and (callee.name in CHECKED_METHODS or callee.name == "truncate"):
@@ -5948,15 +7735,18 @@ class BodyChecker:
     def check_ptr_method(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr,
                          pt: T.RawPtrType) -> hir.HExpr:
         """``p.add(n)`` / ``p.sub(n)``: pointer arithmetic by ``n`` elements,
-        unsafe only (spec 7.1, decisions D-060)."""
+        unsafe only (spec 7.1, decisions D-060); ``p.read()`` / ``p.write(x)``
+        (spec 6.3; decisions D-150)."""
         name = callee.name
         if pt.nullable and (name == "is_some" or name == "is_none"):
             return self.check_variant_query(e, callee, recv, pt)
+        if name == "read" or name == "write":
+            return self.check_ptr_read_write(e, callee, recv, pt)
         if name != "add" and name != "sub":
             self.error("N004", f"no method named `{name}` on raw pointer type `{pt}`", callee.name_span,
                        label="method not found",
-                       help="raw pointers have `add(n)` and `sub(n)` (inside `unsafe`); read or write the "
-                            "pointee with `*p`")
+                       help="raw pointers have `add(n)`, `sub(n)`, `read()` and `write(x)` (inside `unsafe`); "
+                            "read or write the pointee with `*p`")
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         self.require_unsafe(f"pointer arithmetic `{name}`", e.span)
@@ -5979,6 +7769,45 @@ class BodyChecker:
         if name == "sub":
             op = "ptr_sub"
         return hir.HBinary(pt, e.span, op, recv, n, callee.name_span)
+
+    def check_ptr_read_write(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr,
+                             pt: T.RawPtrType) -> hir.HExpr:
+        """``p.read()`` moves the pointee out of the memory the raw pointer
+        owns, ``p.write(x)`` moves ``x`` into it without reading or consuming
+        what it held (spec 6.3's ``self.items.add(self.len).write(x)``;
+        phase 4b, decisions D-150), unsafe only.  No checker tracks that
+        memory, so they are no L011 / L005: the unsafe code upholds that a
+        value read is not read again and that a write overwrites no value.
+        ``*p`` and ``*p = x`` keep the linearity rules (spec 7.1)."""
+        name = callee.name
+        self.require_unsafe(f"`{name}` through a raw pointer", e.span)
+        want = 0 if name == "read" else 1
+        if pt.nullable:
+            self.error("T007", f"cannot `{name}` through a value of the nullable pointer type `{pt}`",
+                       callee.name_span, label="may be null",
+                       help="get the non-null pointer first: `match p { Some(q) => ..., None => ... }` "
+                            "(decisions D-060, D-067)")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if len(e.args) != want:
+            what = "no arguments" if want == 0 else "1 argument"
+            self.error("T002", f"`{name}` takes {what} but {len(e.args)} {'was' if len(e.args) == 1 else 'were'} "
+                       "given", e.span, label=f"expected {what}")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if name == "read":
+            return hir.HDeref(pt.pointee, e.span, recv, True)
+        if not pt.mut:
+            self.error("T005", f"cannot write through `{pt}`: the pointer is not `*mut`", callee.name_span,
+                       label="not a `*mut` pointer", help="write through a `*mut T` (decisions D-060, D-150)")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        value = self.expr_to(e.args[0], pt.pointee)
+        if is_err(value.ty):
+            return self.err_expr(e.span)
+        place = hir.HDeref(pt.pointee, callee.span, recv)
+        assign = hir.HAssign(e.span, place, value, False, True)
+        return hir.HBlock(T.VOID, e.span, [assign], None, e.span, False)
 
     def not_a_method_message(self, asym: R.FnSymbol) -> str:
         """T017 headline: why ``asym`` cannot be called with method syntax
@@ -6755,6 +8584,14 @@ class BodyChecker:
 
     def check_unary(self, e: ast.Unary, expected: T.Type | None) -> hir.HExpr:
         op = e.op
+        if (op == "&" or op == "&mut" or op == "*") and self.c.is_type_like(e.operand, self.owner, self.scope):
+            # `&T`, `*T` as a value: a type (phase 4b, decisions D-145).
+            if not self.in_comptime():
+                return self.runtime_type_expr(e, "`" + source_text(e.span) + "`")
+            t = self.eval_type(e)
+            if is_err(t):
+                return self.err_expr(e.span)
+            return hir.HTypeValue(T.TYPE, e.span, t)
         if op == "-":
             inner = unparen(e.operand)
             if isinstance(inner, ast.IntLit):
@@ -6774,6 +8611,8 @@ class BodyChecker:
                 return self.err_expr(e.span)
             if is_never(h.ty):
                 return h  # the operand diverges, so does `-x` (spec 3, D-063)
+            if is_opaque(h.ty):
+                return self.opaque_op(e.span, [h], [], None)  # the generic pre-check (D-148)
             if is_float(h.ty) or is_comptime_float(h.ty):
                 # IEEE negation never traps (decisions D-056).
                 if isinstance(h, hir.HFloatLit):
@@ -6805,6 +8644,8 @@ class BodyChecker:
                 return self.err_expr(e.span)
             if is_never(h.ty):
                 return h  # the operand diverges (spec 3, D-063)
+            if is_opaque(h.ty):
+                return self.opaque_op(e.span, [h], [], None)  # the generic pre-check (D-148)
             h = self.materialize(h, expected)
             ty = h.ty
             if not isinstance(ty, T.IntType):
@@ -7094,6 +8935,8 @@ class BodyChecker:
         was desugared from (for its P001 message), else None."""
         if is_err(l.ty) or is_err(r.ty):
             return self.err_expr(span)
+        if is_opaque(l.ty) or is_opaque(r.ty):
+            return self.opaque_op(span, [l, r], [], None)  # the generic pre-check (D-148)
         if op in SHIFT_OPS:
             return self.shift_op(op, l, r, span, op_span, expected)
         if op in WRAP_OPS and is_comptime_int(l.ty) and is_comptime_int(r.ty):
@@ -7183,6 +9026,13 @@ class BodyChecker:
                    op_span: Span) -> hir.HExpr:
         name = CMP_OPS[op]
         ok = is_int(ty) or is_comptime_int(ty) or is_float(ty) or is_comptime_float(ty)
+        if (op == "==" or op == "!=") and isinstance(ty, T.TypeType):
+            # Types compare like `types.py` does: identity for nominal types,
+            # structure for structural ones (phase 4b, decisions D-145).
+            if isinstance(l, hir.HTypeValue) and isinstance(r, hir.HTypeValue):
+                same = l.value == r.value
+                return hir.HBoolLit(T.BOOL, span, same if op == "==" else not same)
+            return hir.HBinary(T.BOOL, span, name, l, r, op_span)
         if op == "==" or op == "!=":
             if isinstance(ty, (T.BoolType, T.RawPtrType)):
                 ok = True
@@ -7472,6 +9322,12 @@ class BodyChecker:
         """``(a, b, ...)`` (decisions D-059).  With an expected tuple type of
         the same arity each element is checked against its element type (so
         literals and coercions apply per element)."""
+        if self.in_comptime() and len(e.elems) > 0 and self.c.is_type_like(e, self.owner, self.scope):
+            # `(A, B)` in comptime code: a tuple type (decisions D-145).
+            t = self.eval_type(e)
+            if is_err(t):
+                return self.err_expr(e.span)
+            return hir.HTypeValue(T.TYPE, e.span, t)
         exp: T.TupleType | None = None
         if isinstance(expected, T.TupleType) and len(expected.elems) == len(e.elems):
             exp = expected
@@ -8722,6 +10578,7 @@ class BodyChecker:
                            label=f"expected a value of type `{ret}`", help=help)
             return hir.HReturn(T.NEVER, e.span, None)
         v = self.expr_to(e.value, ret)
+        self.mark_result(v)
         return hir.HReturn(T.NEVER, e.span, v)
 
     # -- statements ----------------------------------------------------------
@@ -8742,6 +10599,17 @@ class BodyChecker:
             h = self.materialize(h, None)
             return [hir.HExprStmt(s.span, h)]
         if isinstance(s, ast.ConstStmt):
+            init = unparen(s.decl.value)
+            if (isinstance(init, ast.StructType) or isinstance(init, ast.EnumType)) and self.in_comptime():
+                # In comptime code (a type constructor's body) a local
+                # `const X = struct { .. }` is an immutable comptime local
+                # like `let X = struct { .. }`: a new type each evaluation
+                # (decisions D-145, D-146, D-153).
+                if not R.check_item_name(s.decl.name, s.decl.name_span, self.diags):
+                    return []
+                let = ast.Let(span=s.span, pattern=ast.BindPat(span=s.decl.name_span, name=s.decl.name),
+                              ty=s.decl.ty, value=s.decl.value)
+                return [self.check_let(let)]
             self.check_local_const(s.decl)
             return []
         if isinstance(s, ast.Defer):
@@ -8753,9 +10621,13 @@ class BodyChecker:
         if not R.check_item_name(decl.name, decl.name_span, self.diags):
             return
         init = unparen(decl.value)
-        if isinstance(init, ast.StructType):
-            self.error("T015", "struct types must be declared at module level (or in a struct body)",
-                       init.span)
+        if isinstance(init, ast.StructType) or isinstance(init, ast.EnumType):
+            what = "struct" if isinstance(init, ast.StructType) else "enum"
+            self.error("T015", f"{what} types in run-time code must be declared at module level (or in a struct "
+                       "body)", init.span, label="in run-time code",
+                       help=f"declare it with a module-level `const`, or make it in comptime code: a type "
+                            f"constructor's body (`fn F(comptime T: type) type {{ const X = {what} {{ .. }} .. }}`) "
+                            "or a `comptime` block (decisions D-145, D-153)")
             self.scope.define(decl.name, R.ConstValue("error", ERR))
             return
         if self.c.is_type_like(init, self.owner, self.scope):
@@ -8824,6 +10696,8 @@ class BodyChecker:
             ty = self.runtime_type(ty, s.value.span, "a `let` binding")
         pat = self.check_pattern(s.pattern, ty)
         self.check_irrefutable(s.pattern, pat, ty)
+        if isinstance(pat, hir.HPatBind) and isinstance(init, hir.HTypeExpr):
+            self.type_expr_locals[pat.local] = init  # a constructor may return it (D-146)
         return hir.HLet(s.span, pat, init)
 
     def sets_checkable(self, ty: T.Type, span: Span) -> bool:
@@ -9625,6 +11499,8 @@ class BodyChecker:
             return self.err_expr(span)
         vt = v.ty
         ret = self.hfn.ret
+        if self.precheck and is_opaque(vt):
+            return self.opaque_try(v, q_span, span)
         widen = False
         if T.is_result(vt):
             assert isinstance(vt, T.EnumType)
@@ -9642,12 +11518,19 @@ class BodyChecker:
                 widen = True
             elif not is_err(ret) and not (T.is_result(ret) and isinstance(ret, T.EnumType) and ret.args[1] == err_t):
                 short = short_type_name(err_t)
-                help = (f"the function must return `{short}!U`, or `!U` to infer its error set "
-                        "(decisions D-071, D-124)")
-                if T.is_result(ret) and isinstance(ret, T.EnumType):
+                if instance_error_set(err_t):
+                    # An instance's set (`parse(u8).Error`) cannot be
+                    # written as a type (decisions D-153).
+                    help = (f"declare `{self.hfn.name}` with `!U` to infer a set that widens `{short}`, or convert "
+                            "the error with `map_err` (an instance's inferred error set cannot be named; "
+                            "decisions D-124, D-153)")
+                elif T.is_result(ret) and isinstance(ret, T.EnumType):
                     help = (f"an explicit error type takes only its own errors: return `{short}!U`, declare "
                             f"`{self.hfn.name}` with `!U` to infer a set that widens `{short}`, or convert the "
                             "error with `map_err` (decisions D-124)")
+                else:
+                    help = (f"the function must return `{short}!U`, or `!U` to infer its error set "
+                            "(decisions D-071, D-124)")
                 self.error("T001", f"`?` propagates the error `{err_t}` of `{vt}`, but `{self.hfn.name}` returns "
                            f"`{ret}`", q_span, label="error cannot be returned here", help=help)
                 return self.err_expr(span)
@@ -9693,6 +11576,53 @@ class BodyChecker:
         arms.append(hir.HMatchArm([fail_pat], hir.HReturn(T.NEVER, q_span, ret_val), q_span))
         return hir.HMatch(ok_t, span, v, arms, q_span, "")
 
+    def opaque_try(self, v: hir.HExpr, q_span: Span, span: Span) -> hir.HExpr:
+        """``x?`` on a value of a type parameter in the generic pre-check
+        (decisions D-148): like the real operator, it consumes ``x`` (matched
+        by value) and may return from the function, checked like that
+        ``return`` (spec 4.7): ``{ let $try = x; if ? { return ? } else {
+        $try } }``, with ``?`` opaque values and an untyped result."""
+        assert self.hfn is not None
+        if hir.is_place(v) and not T.is_copyable(v.ty):
+            self.check_move_out(v, True)
+        local = self.new_local("$try", T.ANY_FREE, False, q_span)
+        taken = hir.HOpaque(T.ANY_FREE, q_span, [], [v], None)
+        let = hir.HLet(q_span, hir.HPatBind(q_span, T.ANY_FREE, local), taken)
+        ret_val = hir.HOpaque(self.hfn.ret, q_span, [], [], None)
+        then = hir.HBlock(T.NEVER, q_span, [], hir.HReturn(T.NEVER, q_span, ret_val), q_span)
+        els = hir.HBlock(T.ANY_FREE, q_span, [], hir.HLocalRef(T.ANY_FREE, q_span, local), q_span)
+        cond = hir.HOpaque(T.BOOL, q_span, [], [], None)
+        branch = hir.HIf(T.ANY_FREE, span, cond, then, els, q_span)
+        return hir.HBlock(T.ANY_FREE, span, [let], branch, q_span)
+
+    def opaque_coalesce(self, e: ast.Binary, v: hir.HExpr, op_span: Span) -> hir.HExpr:
+        """``x ?? alt`` on a value of a type parameter in the generic
+        pre-check (decisions D-148): like the real operator, it consumes
+        ``x`` and evaluates ``alt`` only on one path, so a linear value
+        ``alt`` consumes there only is L003 at the ``??``: ``{ let $some =
+        x; if ? { $some } else { alt } }`` with an untyped result."""
+        if hir.is_place(v) and not T.is_copyable(v.ty):
+            self.check_move_out(v, True)
+        local = self.new_local("$some", T.ANY_FREE, False, op_span)
+        taken = hir.HOpaque(T.ANY_FREE, op_span, [], [v], None)
+        let = hir.HLet(op_span, hir.HPatBind(op_span, T.ANY_FREE, local), taken)
+        alt = self.check_expr(e.rhs, None)
+        if is_err(alt.ty):
+            return self.err_expr(e.span)
+        alt = self.use_value(alt)
+        alt = self.materialize(alt, None)
+        if is_err(alt.ty):
+            return self.err_expr(e.span)
+        alt_ty: T.Type = T.NEVER
+        if not is_never(alt.ty):
+            alt = hir.HOpaque(T.ANY_FREE, e.rhs.span, [], [alt], None)
+            alt_ty = T.ANY_FREE
+        then = hir.HBlock(T.ANY_FREE, op_span, [], hir.HLocalRef(T.ANY_FREE, op_span, local), op_span)
+        els = hir.HBlock(alt_ty, e.rhs.span, [], alt, e.rhs.span)
+        cond = hir.HOpaque(T.BOOL, op_span, [], [], None)
+        branch = hir.HIf(T.ANY_FREE, e.span, cond, then, els, op_span)
+        return hir.HBlock(T.ANY_FREE, e.span, [let], branch, op_span)
+
     def check_coalesce(self, e: ast.Binary, op_span: Span, expected: T.Type | None) -> hir.HExpr:
         """``opt ?? alt`` (spec 5.1; decisions D-111): ``match opt { Some(v)
         => v, None => alt }`` with ``match_span`` = the ``??`` token, so the
@@ -9724,6 +11654,8 @@ class BodyChecker:
             self.check_unreached_alt(e.rhs)
             return self.err_expr(e.span)
         vt = v.ty
+        if self.precheck and is_opaque(vt):
+            return self.opaque_coalesce(e, v, op_span)
         if not T.is_option(vt):
             self.report_coalesce_operand(v, op_span)
             self.check_unreached_alt(e.rhs)
@@ -10207,9 +12139,14 @@ class BodyChecker:
         if s.op == "=":
             value = self.expr_to(s.value, target.ty)
             if T.is_linear(target.ty) and place_through_deref(target):
+                help = "linear values behind references cannot be replaced by assignment (decisions D-026)"
+                if place_through_raw(target):
+                    help = ("linear values behind pointers cannot be replaced by assignment (decisions D-026); to "
+                            "move a value into memory the pointer owns that holds none, use `p.write(x)` "
+                            "(decisions D-150)")
                 self.error("L005", f"assignment through a reference would overwrite the linear value in "
                            f"`{path_str(target)}`", s.span, label="old value would be destroyed implicitly",
-                           help="linear values behind references cannot be replaced by assignment (decisions D-026)")
+                           help=help)
             elif T.is_linear(target.ty) and reported_index_on_path(target):
                 self.c.lowerable = False  # no such element: only the P005 (D-119)
             elif T.is_linear(target.ty) and runtime_index_on_path(target):

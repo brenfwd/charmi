@@ -1,0 +1,176 @@
+// Spec 6.3: the `List(T)` type constructor (phase 4b; decisions D-146,
+// D-148, D-152).  The list is the spec's, with `Self` for `@This()` and
+// without the two `comptime if T.linear { @compile_error(..) }` guards (4c
+// restores all three verbatim); its Phase 5 parts are stand-ins: the
+// `Allocator` free struct over `malloc` / `free` (generic `alloc` / `free`
+// taking the element type), `AllocError`, `null_ptr(T)`, `size_of(T)` (for
+// 4c's `T.size`), `grow`, and `pop` to get elements back (`p.read()`).
+// `p.write(x)` / `p.read()` are the raw-pointer methods of decisions D-150
+// (the spec's `self.items.add(self.len).write(x)` verbatim).  `self.len +=
+// 1` is `self.len = self.len +% 1`: the intraprocedural range analysis
+// cannot see `len < cap` across `grow`
+// (spec 5.2; interprocedural summaries are Phase 10).  `List` is `pub`, so
+// its `pub` methods pass the linear pre-check with `T` linear (C003
+// otherwise).  It holds `u8` and `Ticket` elements; a failed push hands the
+// ticket back in `Err((e, x))`.
+// expect-output:
+// bytes: 10 cap 16
+// sum: 45
+// tickets: 7 8
+// refused: 99
+// popped: 3 then none
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+    fn malloc(n: usize) ?*mut u8
+    fn free(p: *mut u8) void
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+const AllocError = enum { OutOfMemory }
+
+fn size_of(comptime T: type) usize {
+    unsafe {
+        let base: *mut T = @bit_cast(*mut T, 4096usize)
+        @bit_cast(usize, base.add(1)) -% 4096
+    }
+}
+
+fn null_ptr(comptime T: type) *mut T {
+    unsafe { @bit_cast(*mut T, 0usize) }
+}
+
+const Allocator = struct {
+    limit: usize,
+
+    pub fn alloc(self: Allocator, comptime T: type, n: usize) AllocError!*mut T {
+        if n > self.limit { return Err(AllocError.OutOfMemory) }
+        let bytes = n.checked_mul(size_of(T)) ?? return Err(AllocError.OutOfMemory)
+        match unsafe { malloc(bytes) } {
+            Some(p) => Ok(unsafe { @bit_cast(*mut T, p) }),
+            None => Err(AllocError.OutOfMemory),
+        }
+    }
+
+    pub fn free(self: Allocator, comptime T: type, p: *mut T, n: usize) void {
+        if n > 0 { unsafe { free(@bit_cast(*mut u8, p)) } }
+    }
+}
+
+pub fn List(comptime T: type) type {
+    return linear struct {
+        items: *mut T,
+        len: usize,
+        cap: usize,
+
+        pub fn init() Self { Self { items: null_ptr(T), len: 0, cap: 0 } }
+
+        pub fn push(self: &mut Self, alloc: Allocator, x: T) (AllocError, T)!void {
+            if self.len == self.cap {
+                match self.grow(alloc) {
+                    Ok(_) => {},
+                    Err(e) => return Err((e, x)),
+                }
+            }
+            unsafe { self.items.add(self.len).write(x) }
+            self.len = self.len +% 1
+            Ok({})
+        }
+
+        pub fn pop(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            self.len = n - 1
+            unsafe { Some(self.items.add(n - 1).read()) }
+        }
+
+        pub fn clear(self: &mut Self) void {
+            self.len = 0
+        }
+
+        pub fn deinit(self: Self, alloc: Allocator) void {
+            let Self { items, len: _, cap } = self
+            alloc.free(T, items, cap)
+        }
+
+        fn grow(self: &mut Self, alloc: Allocator) AllocError!void {
+            var new_cap: usize = 4
+            if self.cap > 0 { new_cap = self.cap.checked_mul(2) ?? return Err(AllocError.OutOfMemory) }
+            let fresh = alloc.alloc(T, new_cap)?
+            var i: usize = 0
+            while i < self.len {
+                unsafe { fresh.add(i).write(self.items.add(i).read()) }
+                i = i +% 1
+            }
+            alloc.free(T, self.items, self.cap)
+            self.items = fresh
+            self.cap = new_cap
+            Ok({})
+        }
+    }
+}
+
+fn redeem_all(list: &mut List(Ticket)) u32 {
+    var total: u32 = 0
+    loop {
+        match list.pop() {
+            Some(t) => { total = total +% t.redeem() },
+            None => break,
+        }
+    }
+    total
+}
+
+pub fn main() i32 {
+    let alloc = Allocator { limit: 16 }
+    var bytes = List(u8).init()
+    var k: u8 = 0
+    while k < 10 {
+        match bytes.push(alloc, k) { Ok(_) => {}, Err(_) => {} }
+        k += 1
+    }
+    var sum: u32 = 0
+    var i: usize = 0
+    while i < bytes.len {
+        unsafe { sum = sum +% (*bytes.items.add(i) as u32) }
+        i = i +% 1
+    }
+    unsafe { printf("bytes: %d cap %d\n".ptr, bytes.len.truncate(i32), bytes.cap.truncate(i32)) }
+    unsafe { printf("sum: %d\n".ptr, sum) }
+    bytes.clear()
+    bytes.deinit(alloc)
+
+    var tickets = List(Ticket).init()
+    match tickets.push(alloc, Ticket.new(7)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+    match tickets.push(alloc, Ticket.new(8)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+    let second = tickets.pop() ?? Ticket.new(0)
+    let first = tickets.pop() ?? Ticket.new(0)
+    let b = second.redeem()
+    unsafe { printf("tickets: %d %d\n".ptr, first.redeem(), b) }
+
+    // An allocator that refuses: the ticket comes back in the error.
+    let none = Allocator { limit: 0 }
+    var refused = List(Ticket).init()
+    let back = match refused.push(none, Ticket.new(99)) {
+        Ok(_) => 0,
+        Err((_, t)) => t.redeem(),
+    }
+    unsafe { printf("refused: %d\n".ptr, back) }
+    match refused.push(alloc, Ticket.new(1)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+    match refused.push(alloc, Ticket.new(2)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+    let n = redeem_all(&mut refused)
+    let empty = refused.pop()
+    let rest = match empty { Some(t) => t.redeem(), None => 0 }
+    unsafe { printf("popped: %d then %s\n".ptr, n, if rest == 0 { "none".ptr } else { "some".ptr }) }
+    refused.deinit(alloc)
+    tickets.deinit(alloc)
+    0
+}

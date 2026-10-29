@@ -772,12 +772,14 @@ class TypeEvalTests(SemaTestCase):
             }
             """)
 
-    def test_type_as_value_is_n006(self):
+    def test_type_as_value_is_c008(self):
+        # A type is a value of the comptime-only type `type` (phase 4b,
+        # decisions D-145): in run-time code it is C008.
         self.expect("""
             const P = struct { x: i32 }
             fn f() void {
-                let a = P               // <- N006
-                let b = i32             // <- N006
+                let a = P               // <- C008
+                let b = i32             // <- C008
             }
             """)
 
@@ -1865,7 +1867,7 @@ class UnsupportedTests(SemaTestCase):
                 comptime if true { }                     // <- T015
                 @compile_error("no")                     // <- T015
             }
-            fn g(comptime T: type, x: i32) void { }      // <- T015
+            fn g(comptime T: type, x: i32) void { }
             """)
 
     def test_comptime_constructs_of_later_slices(self):

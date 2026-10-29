@@ -527,6 +527,12 @@ class Assign:
     value: Rvalue
     span: Span | None = None
     proven: bool = False
+    # Phase 4b (decisions D-150): ``p.read()`` / ``p.write(x)`` on a raw
+    # pointer -- the place behind the pointer in ``value`` (a move out) or
+    # in ``dest`` (a write) is memory the pointer owns, which no checker
+    # tracks: no L011 for the move out, no L005 for the write; the unsafe
+    # code upholds that it is not read again / held no value.
+    raw: bool = False
 
 
 @dataclass(eq=False)
@@ -596,7 +602,20 @@ class IterEnd:
     span: Span | None = None
 
 
-Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure | IterEnd
+@dataclass(eq=False)
+class Forget:
+    """Only in pre-check functions (phase 4b, spec 6.2, decisions D-148):
+    after a method call on a value of a type parameter ``T`` the receiver's
+    kind is unknown (it may have been consumed or borrowed), so the
+    linearity checker stops tracking the local of ``place`` (its state
+    becomes the error-suppressing conflict) until it is reset.  No access
+    for the borrow checker; never compiled."""
+
+    place: Place
+    span: Span | None = None
+
+
+Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure | IterEnd | Forget
 
 
 @dataclass(eq=False)
@@ -701,6 +720,15 @@ class Function:
     # their ``StorageDead``).
     frozen_result: bool = False
     frozen_locals: set[int] = field(default_factory=set)
+    # Phase 4b (decisions D-148, D-150): a pre-check function's type
+    # parameters pre-checked as linear (non-empty: C003 instead of its
+    # L-codes); an instance's notes ("in the instance `max(T = i32)`, ...",
+    # innermost first) for the errors the CIR checkers find in it.
+    precheck_params: list[str] = field(default_factory=list)
+    instance_notes: list[str] = field(default_factory=list)
+    # An instance's name in debug information (``max(i32)``; "" for any
+    # other function, which uses ``name``; decisions D-147).
+    debug_name: str = ""
 
     @property
     def entry(self) -> BasicBlock:
@@ -814,6 +842,10 @@ class Program:
     structs: list[StructType]
     link_libs: list[str] = field(default_factory=list)
     enums: list[T.EnumType] = field(default_factory=list)
+    # The pre-check functions of the `pub` generics (phase 4b, spec 6.2,
+    # decisions D-148): checked by linearity.py and borrow.py only (their
+    # L-codes become C003), never by ranges.py, the call graph or codegen.
+    prechecks: list[Function] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -977,6 +1009,8 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
         return f"destructure {fmt_place(fn, inst.place)}"
     if isinstance(inst, IterEnd):
         return f"iter_end {fmt_place(fn, inst.place)}"
+    if isinstance(inst, Forget):
+        return f"forget {fmt_place(fn, inst.place)}"
     raise TypeError(inst)
 
 

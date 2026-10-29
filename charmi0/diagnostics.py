@@ -122,6 +122,11 @@ class Diagnostic:
     notes: list[str] = field(default_factory=list)
     help: str | None = None
     severity: str = "error"
+    # Reported while the generic pre-check ran (``Diagnostics.precheck_depth``
+    # positive; phase 4b, decisions D-148): ``precheck_errors`` maps it to a
+    # C003 or drops it.  Real work the pre-check causes (a real instance, a
+    # constant, a real type constructor's evaluation) reports outside it.
+    precheck: bool = False
 
 
 # Registry of every error code.  Stages may only emit codes listed here; add
@@ -223,9 +228,11 @@ ERROR_CODES: dict[str, str] = {
     "C002": "comptime evaluation quota exceeded",
     "C003": "generic linear pre-check failed",
     # Phase 4 (docs/checklists/phase4a-comptime-eval.md): C008 / C009 are
-    # 4a's (decisions D-139), C010 4b's `assert_free`, C011 4c's `@compile_error`.
+    # 4a's (decisions D-139), C010 4b's `assert_free` (D-149), C011 4c's
+    # `@compile_error`.
     "C008": "not evaluable at compile time",
     "C009": "comptime evaluation failed",
+    "C010": "type argument must be free",
     "M001": "macro argument parse error",
     "M002": "unterminated brace group",
     "M003": "macro expansion depth limit exceeded",
@@ -250,10 +257,19 @@ class TooManyErrors(Exception):
 
 
 class Diagnostics:
-    """Error sink shared by all stages."""
+    """Error sink shared by all stages.  ``limit_suspended``: while it is
+    positive, reaching MAX_ERRORS does not abort (the generic pre-check
+    drops most of what it reports, decisions D-148; ``resume_limit``
+    raises then).  ``instance_seen`` holds the errors reported in
+    instances, by (code, file, span, message), for ``note_instance_errors``
+    (decisions D-150).  ``precheck_depth``: while it is positive, what is
+    reported belongs to the generic pre-check (``Diagnostic.precheck``)."""
 
     def __init__(self) -> None:
         self.items: list[Diagnostic] = []
+        self.limit_suspended = 0
+        self.instance_seen: dict[tuple, list] = {}
+        self.precheck_depth = 0
 
     def error(
         self,
@@ -278,10 +294,18 @@ class Diagnostics:
             notes=list(notes or []),
             help=help,
         )
+        d.precheck = self.precheck_depth > 0
         self.items.append(d)
-        if self.error_count() >= MAX_ERRORS:
+        if self.limit_suspended == 0 and self.error_count() >= MAX_ERRORS:
             raise TooManyErrors()
         return d
+
+    def resume_limit(self) -> None:
+        """End one ``limit_suspended`` region; raise ``TooManyErrors`` if the
+        errors that stayed reached MAX_ERRORS."""
+        self.limit_suspended -= 1
+        if self.limit_suspended == 0 and self.error_count() >= MAX_ERRORS:
+            raise TooManyErrors()
 
     def warning(
         self,
@@ -307,6 +331,7 @@ class Diagnostics:
             help=help,
             severity="warning",
         )
+        d.precheck = self.precheck_depth > 0
         self.items.append(d)
         return d
 
@@ -355,6 +380,140 @@ class Diagnostics:
             elif warned != "":
                 out.append(f"warning: {warned}\n")
         return "".join(out)
+
+
+# Phase 4b (decisions D-148, D-150): the instance notes and the generic
+# pre-check's C003.
+
+# An error reported in nested instances names at most this many of them.
+MAX_INSTANCE_NOTES = 8
+INSTANCE_NOTE_PREFIX = "in the instance `"
+MORE_INSTANCES_PREFIX = "also reported for "
+
+# The codes the generic pre-check turns into C003 (spec 6.2): every
+# linearity rule, from sema (L007, L009, L010, L011) and from the CIR
+# checkers (L001-L008, L009).
+LINEARITY_CODES = ("L001", "L002", "L003", "L004", "L005", "L006", "L007", "L008", "L009", "L010", "L011")
+
+
+def instance_note_count(d: Diagnostic) -> int:
+    n = 0
+    for note in d.notes:
+        if note.startswith(INSTANCE_NOTE_PREFIX) or note.startswith("... in "):
+            n += 1
+    return n
+
+
+def instance_key(d: Diagnostic) -> tuple:
+    """What makes two errors of different instances the same error."""
+    if d.span is None:
+        return ("", -1, -1, d.code, d.message)
+    return (d.span.file.path, d.span.start, d.span.end, d.code, d.message)
+
+
+def note_instance_errors(diags: Diagnostics, first: int, notes: list[str]) -> None:
+    """The errors reported since ``diags.items[first]`` were found in an
+    instance (decisions D-150): each gets ``notes`` -- "in the instance
+    `max(T = i32)`, first instantiated at ...", innermost first, at most
+    MAX_INSTANCE_NOTES in all -- and one with the same code, span and message
+    as an error of another instance is dropped, counted in a note of the
+    first ("also reported for N more instances")."""
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.severity != "error":
+            i += 1
+            continue
+        if d.code != "C003":
+            for note in notes:
+                if instance_note_count(d) < MAX_INSTANCE_NOTES:
+                    d.notes.append(note)
+                elif instance_note_count(d) == MAX_INSTANCE_NOTES:
+                    d.notes.append("... in more instances")
+        key = instance_key(d)
+        found = diags.instance_seen.get(key)
+        if found is not None and found[0] is not d:
+            found[1] += 1
+            first_d = found[0]
+            j = 0
+            while j < len(first_d.notes):
+                if first_d.notes[j].startswith(MORE_INSTANCES_PREFIX):
+                    del first_d.notes[j]
+                    continue
+                j += 1
+            plural = "" if found[1] == 1 else "s"
+            first_d.notes.append(f"{MORE_INSTANCES_PREFIX}{found[1]} more instance{plural}")
+            del diags.items[i]
+            continue
+        if found is None:
+            diags.instance_seen[key] = [d, 0]
+        i += 1
+
+
+def precheck_errors(diags: Diagnostics, first: int, fn_name: str, name_span: Span | None,
+                    params: list[str]) -> bool:
+    """The diagnostics reported since ``diags.items[first]`` while
+    pre-checking the generic ``fn_name`` (spec 6.2, decisions D-148): each
+    linearity error (LINEARITY_CODES) becomes one C003 at its span naming
+    the rule and the type parameters, with a label at the function's name
+    and a help naming ``comptime assert_free(T)``; every other one is
+    dropped.  True if anything was reported or dropped: then sema's
+    pre-check function is not checked on CIR (the pre-check could not type
+    the body, or sema already found its linearity error).
+    Only the diagnostics marked ``precheck`` are the pre-check's: the others
+    come from real work it caused (a real instance -- even of this generic
+    --, a constant, a real type constructor's evaluation) and stay as they
+    are."""
+    kept: list[Diagnostic] = []
+    dropped = False
+    names = ", ".join("`" + p + "`" for p in params)
+    first_param = "T"
+    if len(params) > 0:
+        first_param = params[0]
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.severity != "error" or not d.precheck:
+            kept.append(d)
+        elif d.code in LINEARITY_CODES:
+            sec: list[Label] = []
+            for lab in d.secondary:
+                sec.append(lab)
+            if name_span is not None:
+                sec.append(Label(name_span, f"pre-checked with {names} linear"))
+            msg = d.message
+            if len(msg) > 0:
+                msg = msg[0].lower() + msg[1:]
+            c = Diagnostic(
+                code="C003",
+                message=f"`{fn_name}` fails the linear pre-check ({d.code}): {msg}",
+                span=d.span,
+                label=d.label,
+                secondary=sec,
+                notes=[f"a `pub` generic is checked once with {names} treated as an unknown linear type, "
+                       f"so that it works for every type argument (the rule broken is {d.code})"],
+                help=f"consume the value on every path, or begin the body with `comptime assert_free("
+                     f"{first_param})` if the function only works for free types (spec 6.2, decisions D-148)",
+            )
+            kept.append(c)
+            dropped = True
+        else:
+            dropped = True
+        i += 1
+    i = first
+    while i < len(diags.items):
+        # A dropped (or replaced) error must not swallow a later error of a
+        # real instance (``note_instance_errors``).
+        d = diags.items[i]
+        if d.severity == "error" and d.precheck:
+            found = diags.instance_seen.get(instance_key(d))
+            if found is not None and found[0] is d:
+                del diags.instance_seen[instance_key(d)]
+        i += 1
+    del diags.items[first:]
+    for d in kept:
+        diags.items.append(d)
+    return dropped
 
 
 def severity_tag(d: Diagnostic) -> str:

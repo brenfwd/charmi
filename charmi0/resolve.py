@@ -113,6 +113,21 @@ SIG_DECLARING = 1
 SIG_DECLARED = 2
 
 
+class ComptimeParam:
+    """A ``comptime`` parameter of a function (phase 4b, decisions D-145):
+    ``kind`` "type" (``comptime T: type``) or "value" (``comptime n:
+    usize``), ``ty`` its declared type (``types.TYPE`` for a type parameter;
+    None if it failed to evaluate), ``constraint`` the interface of 4g's
+    ``comptime W: I`` (None until then)."""
+
+    def __init__(self, name: str, kind: str, ty: object, span: Span | None):
+        self.name = name
+        self.kind = kind
+        self.ty = ty
+        self.span = span
+        self.constraint: object = None
+
+
 class FnSymbol(Symbol):
     """A Charmi function (top-level or associated with a struct or enum)."""
 
@@ -154,6 +169,36 @@ class FnSymbol(Symbol):
         self.first_call: Span | None = None
         self.instance_text = ""
         self.link_suffix = ""
+        # Phase 4b: an instance as types and error sets name it, with its
+        # arguments only (``max(i32)``: ``max(i32).Error``, D-147).
+        self.short_text = ""
+        # Phase 4b (decisions D-146, D-147, D-148, D-149): ``env`` -- the
+        # comptime environment of an associated fn of a constructed type
+        # (the constructor's bindings), the parent scope of its signature and
+        # body; ``memoized``: the result type holds ``type``, so comptime
+        # calls are memoized per argument tuple; ``link_symbol``: an
+        # instance's link name (``charmi.max(i32)``, a ``#k`` suffix when two
+        # spell alike); ``arg_spans``: the type arguments of the call that
+        # made an instance, by parameter name (C010); ``lazy``: a member of a
+        # constructed type, checked and emitted only once used
+        # (``lazy_queued`` then); ``precheck``: the pre-check of a ``pub``
+        # generic, never compiled.
+        self.env: "LocalScope | None" = None
+        # The comptime parameters of a template, in order (phase 4b).
+        self.comptime_params: list[ComptimeParam] = []
+        self.memoized = False
+        self.link_symbol = ""
+        self.arg_spans: dict[str, Span] = {}
+        self.lazy = False
+        self.lazy_queued = False
+        self.precheck = False
+        # A type constructor's instance: ``result_expr`` -- its body returns
+        # a `struct` / `enum` expression (directly or through an immutable
+        # local), whose type is named after the call and is the type under
+        # construction; ``types_made`` -- the types checking its body made
+        # (its constants), numbered before those of its calls (D-146 (a)).
+        self.result_expr = False
+        self.types_made = 0
 
 
 class ExternFnSymbol(Symbol):
@@ -176,16 +221,22 @@ class ConstValue:
     function instance): an integer, a float, a bool, a type, or any other
     comptime value.
 
-    kind in {"int", "float", "bool", "type", "value", "error"}.  For "int"
-    and "float", ``ty`` is the constant's type (``comptime_int`` /
-    ``comptime_float`` if unannotated, decisions D-003, D-056).  Phase 4a
-    (decisions D-140, D-143): "value" holds a frozen ``comptime`` value of
-    type ``ty`` in ``value`` (a struct, tuple, array, enum, reference,
-    slice, function value, ``void``); ``static_obj`` is the read-only static
-    object an aggregate constant is emitted as (made once, so a constant
-    used in several functions is one global).  ``is_param``: the value of a
-    comptime parameter in an instance -- a name in a pattern shadows it
-    like any parameter instead of matching it (decisions D-144).
+    kind in {"int", "float", "bool", "type", "value", "error", "runtime",
+    "opaque"}.  For "int" and "float", ``ty`` is the constant's type
+    (``comptime_int`` / ``comptime_float`` if unannotated, decisions D-003,
+    D-056).  Phase 4a (decisions D-140, D-143): "value" holds a frozen
+    ``comptime`` value of type ``ty`` in ``value`` (a struct, tuple, array,
+    enum, reference, slice, function value, ``void``); ``static_obj`` is the
+    read-only static object an aggregate constant is emitted as (made once,
+    so a constant used in several functions is one global).  ``is_param``:
+    the value of a comptime parameter in an instance -- a name in a pattern
+    shadows it like any parameter instead of matching it (decisions D-144).
+    Phase 4b: "type" is a type (``type_value``; also a type parameter's
+    argument, D-145); "runtime" a local of a type constructor's body that
+    had no compile-time value when its ``struct`` expression was evaluated
+    (C008 where the type's body uses it; ``decl_span`` its declaration,
+    D-146); "opaque" a comptime value parameter in the generic pre-check
+    (a value of type ``ty`` that is not known, D-148).
     """
 
     def __init__(self, kind: str, ty: T.Type | None, int_value: int = 0,
@@ -200,6 +251,7 @@ class ConstValue:
         self.value = value
         self.static_obj: object = None
         self.is_param = False
+        self.decl_span: Span | None = None
 
     def __repr__(self) -> str:
         if self.kind == "int":
@@ -225,6 +277,9 @@ class ConstSymbol(Symbol):
         self.qual_name = qual_name
         self.state = CONST_UNEVALUATED
         self.value: ConstValue | None = None
+        # Phase 4b (decisions D-146): the comptime environment of an
+        # associated const of a constructed type (the constructor's bindings).
+        self.env: "LocalScope | None" = None
         # The nominal struct type created by this const (`const P = struct {...}`).
         self.struct: T.StructType | None = None
         # The nominal enum type created by this const (`const E = enum {...}`).
@@ -633,6 +688,9 @@ def link_name(sym: Symbol) -> str:
     qual = sym.name
     if isinstance(sym, FnSymbol):
         qual = sym.qual_name
+    # A member of a constructed type is named after its call (`Pair(i32,
+    # u8).swap`); link names spell it without spaces (decisions D-147).
+    qual = qual.replace(", ", ",").replace(" ", ".")
     return "charmi." + prefix + qual
 
 

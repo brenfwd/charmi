@@ -29,11 +29,19 @@ source text
       # after checking its linearity and borrows on CIR lowered for the
       # checkers only (lower.lower_for_checks, linearity/borrow.check_function,
       # D-144)
+      # phase 4b (D-145..D-150, D-153): instances of generics, memoized type
+      # constructors, members of constructed types checked once used
+      # (lazy), and the pre-check functions of `pub` generics
+      # (HProgram.prechecks, never codegen'd; checked before the bodies)
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
+      # also cir.Program.prechecks (lower_for_checks each) and the link-name
+      # check (I001, D-147)
   linearity.check_program(prog: cir.Program, diags) -> None
-  borrow.check_program(prog: cir.Program, diags) -> None
+      # prechecks first: L-codes -> C003, the rest dropped (D-148, D-153);
+      # then the functions (instance notes added, D-150)
+  borrow.check_program(prog: cir.Program, diags) -> None      # likewise
   ranges.check_program(prog: cir.Program, diags) -> None   # P001-P005, P008; marks proven ops (phase 3a, 3b)
   callgraph.check_program(prog: cir.Program, diags) -> callgraph.CallGraph   # P006 (phase 3d, D-127)
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
@@ -61,7 +69,8 @@ cascades). The driver stops after a stage that reported errors, except that the
 four CIR checkers (linearity, borrow, ranges, callgraph) always all run once lowering
 succeeded. Lowering only runs if sema reported no errors other than the
 no-panic obligations P001-P005 it finds while folding constants (decisions
-D-044, D-114, D-119: `driver.OBLIGATION_CODES`, shared with the language
+D-044, D-114, D-119) and C003 for a pre-check function (D-148):
+`driver.OBLIGATION_CODES`, shared with the language
 server), and `hir.HProgram.lowerable` is set: sema clears it when it left
 an error to one of those P005s (a linear element moved out of, or
 overwritten at, a constant index past an array's end, D-119). No code is
@@ -112,8 +121,11 @@ emitted. The **line** of the primary span is part of the test contract
 | L010 | sema | each outermost linear-typed expression in a `defer` body (a linear local's name, a call making a linear value, ...), once per span, with a secondary label at the `defer` keyword (D-081); not a place behind a reference (`r.id`); a constant-folded `ts.len` at the `ts.len` (D-082) |
 | T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081), or a `comptime` block / a constant's initializer (`BodyChecker.comptime_exit_error`, phase 4a, D-137) |
 | C001 (phase 4a) | sema (comptime.py `Evaluator.ev_call` / `linear_value`; `Checker.finish_comptime` for a linear result) | the extern call, or the expression creating a linear value (a literal, a call returning one), when it executes; a top-level evaluation of a linear type: its site.  Secondary labels: each comptime call site, innermost first (at most 10, then a note "... N more frames"), and the top-level evaluation site (D-136, D-139) |
-| C002 (phase 4a) | sema (comptime.py `Evaluator.tick` / `charge` / `reserve` / `hold` / `call_function` / `eval`; `Checker.instantiate`) | the loop keyword or call that exceeded the eval quota, the read or `[x] ** n` whose copying work exceeded it, the call nesting deeper than 1,000 frames, the expression nesting deeper than `MAX_EVAL_DEPTH` levels, the expression exceeding the memory bound (also a literal bigger than it, or a temporary held while its siblings are evaluated), with the frame labels; the call that would make the 129th nested instantiation, with notes naming the chain (D-141, D-142, D-144) |
+| C002 (phase 4a; type size 4b, D-153) | sema (comptime.py `Evaluator.tick` / `charge` / `reserve` / `hold` / `call_function` / `eval` / `ev_type_op`; `Checker.instantiate`, `bounded_type`, `type_too_large`) | the loop keyword or call that exceeded the eval quota, the read or `[x] ** n` whose copying work exceeded it, the call nesting deeper than 1,000 frames, the expression nesting deeper than `MAX_EVAL_DEPTH` levels, the expression exceeding the memory bound (also a literal bigger than it, or a temporary held while its siblings are evaluated), with the frame labels; the call that would make the 129th nested instantiation, with notes naming the chain (D-141, D-142, D-144); the type expression, comptime type argument or type built at compile time with more than `types.MAX_TYPE_PARTS` parts (D-153) |
 | C008 (phase 4a) | sema (`BodyChecker.report_runtime_value`, `runtime_type`, `runtime_value_hir`, `const_to_expr`, `check_comptime_builtin`, `topic_ref`, the parameters in `declare_fn_in_module`; comptime.py for a pointer `@bit_cast`) | the run-time local / parameter / capture / `_` read in comptime code (labels at its declaration and at the comptime parameter; a comptime argument that comptime code computes: "not known when this call is checked"), an earlier run-time parameter in a signature's type, the comptime-only type in a run-time position (also an inferred `let` / `var` type), the run-time call / `comptime` block / constant use whose value holds a comptime-only type, the allocator builtin in run-time code, the `@bit_cast` (D-139, D-144) |
+| C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) |
+| C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
+| instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
 | C009 (phase 4a) | sema (comptime.py `Evaluator.safety`; `Freezer` for values leaving the evaluation) | the failing operation (operator token, index, the whole `xs[a..b]`, the coerced expression, the dereference, a `@comptime_slice` outside a `@comptime_alloc` block), with the frame labels; for a `&mut` / raw pointer / freed cell / dead frame object leaving the evaluation: the evaluation site (D-139, D-140, D-144) |
 | L00x, B00x in comptime code (phase 4a) | sema (`Checker.check_comptime_code`, calling `linearity.check_function` / `borrow.check_function` on `lower.lower_for_checks`) | as for run-time code (the rows below), reported during sema: a comptime-only function's body after it is checked, a top-level evaluation before it runs (D-144) |
 | T028 | sema | the `??` token whose left operand is not a `?T` (an `E!T`, an integer, a `&?T`, ...), with a secondary label at the left operand (D-111) |
@@ -633,7 +645,9 @@ resolve can reject them with a helpful N009.
   comptime-only functions, `@set_eval_quota`) call `finish_comptime`
   directly.  `Checker.comptime_body` / `comptime_set_variant` are the
   interpreter's host interface (bodies checked on demand, T018 for one
-  being checked).  A constant's value is a `resolve.ConstValue` (kind
+  being checked; phase 4b adds `memoized` / `memo_entry` / `memo_start` /
+  `memo_finish` / `make_nominal`, and D-153 `option_of` / `result_of` for
+  `HTypeOp` and `dyn_instance` for `HDynCall`).  A constant's value is a `resolve.ConstValue` (kind
   "value" for aggregates, references, slices, `fn` values;
   `Checker.const_value_hir` makes an aggregate's uses the place
   `HDeref(HStatic(&T))` over one static object per constant).  A comptime
@@ -672,6 +686,82 @@ resolve can reject them with a helpful N009.
   `Checker.sig_param_spans` (beside `sig_params`, None outside a signature
   and while a constant is evaluated) gives C008 for an earlier run-time
   parameter in a signature's type.
+* Phase 4b (generics; D-145..D-152).  **Types as values**: a type in
+  comptime code is `hir.HTypeValue` (`BodyChecker.type_value`,
+  `check_type_expr`, the `&T` / tuple / `Range` cases of `check_unary`,
+  `check_tuple`, `check_call`), a `struct` / `enum` expression
+  `hir.HTypeExpr` (`type_expr_value`: the scope and the visible locals);
+  in run-time code C008.  `comptime.VType` holds a type in the interpreter;
+  `ConstValue` kind "type" in constants and comptime parameters (`const X:
+  type = u8`, `type_annotation_ok`); `==` / `!=` on types in `compare_op`.
+  A struct with a `type` field is `comptime_only` (`holds_only_types`).
+  **Type parameters**: `comptime T: type` is an ordinary comptime parameter
+  (`check_template_call`: `type_arg` for a `type` parameter, T001 "expected
+  a type"; the key compares types with `comptime.type_key` /
+  `Checker.type_keys`; link names from `link_arg_text`, `#k` by
+  `spelling_suffix`; `FnSymbol.short_text` names an instance `max(i32)`,
+  its error set `max(i32).Error`); the instance binds `T` as a
+  `ConstValue` of kind "type" in the `LocalScope` of its signature and body.
+  **Type constructors**: a fn whose result holds `type` is comptime-only
+  and `FnSymbol.memoized`; the interpreter asks the host (`memoized`,
+  `memo_entry`, `memo_start`, `memo_finish`; `CT.MemoEntry`), and a type
+  position with literal arguments hits the memo directly (`memo_hit`).
+  `Checker.make_nominal` evaluates an `HTypeExpr` (`create_struct` /
+  `create_enum` with a name, module, environment and `MemoEntry`; the
+  environment's "runtime" constants for locals without values), names it
+  like the call (`memo_display`), registers it as the call's result under
+  construction (`MemoEntry.partial`), and checks T019 / T021 once no
+  constructor runs (`check_pending_types`).  `eval_type` / `type_path` /
+  `is_type_like` / `compute_const` take constructor calls (`ctor_symbol`,
+  `eval_ctor_call`, cached per (expression, scope, owner) in `ctor_cache`;
+  `type_calls` for tools).  **Lazy members**: the fns of a constructed type
+  (`FnSymbol.lazy`, `env`) are declared on first lookup and queued by
+  `use_fn` (calls, `fn` values) into `lazy_fns`, checked after the bodies
+  (`check_lazy_fns`) and emitted in that order; not those of a
+  pre-check-only type.  **Pre-check functions** (D-148):
+  `run_prechecks` -> `precheck_fn` / `precheck_constructor` ->
+  `precheck_body` binds each type parameter to a `types.ParamType`
+  (`precheck_binds`, `leading_assert_free`), checks the signature and body
+  with `BodyChecker.precheck` (`HOpaque` for members, methods, operators
+  and generic calls on `T` values: `opaque_op`, `is_opaque`,
+  `tracked_root`; `coerce` of `ANY_FREE`), maps its diagnostics
+  (`diagnostics.precheck_errors`, inside the generic's declaration only,
+  with `Diagnostics.limit_suspended`) and adds it to `prechecks` when
+  nothing was reported or dropped.  `assert_free` is `check_assert_free`
+  (C010).  **Instances**: `instantiate` (one chain `instantiating` of
+  instance checks and constructor evaluations for the depth limit;
+  `instance_chain_notes`) and `note_instance` (`note_instance_errors`).
+  `HProgram.structs` / `enums` leave out pre-check-only and comptime-only
+  types; `HProgram.prechecks`, `constructed`, `type_calls` are new.
+* Phase 4b review (D-153).  **Pre-check context**: `begin_precheck` /
+  `end_precheck` raise `Diagnostics.precheck_depth`, so what is reported
+  then is `Diagnostic.precheck` (what `precheck_errors` maps or drops);
+  real work the pre-check causes runs between `begin_real` / `end_real`
+  (`declare_fn`, `check_fn_body` and `eval_const` of a non-pre-check
+  symbol, `memo_start` / `memo_finish` of a real constructor call); a
+  closure made in the pre-check context is `HFunction.precheck`.
+  `run_prechecks` runs before the bodies.  A generic called with a
+  `ParamType` gets a signature-only instance (`instantiate(.., body=False)`);
+  `opaque_try` / `opaque_coalesce` model `?` / `??` on `T` values;
+  `precheck_constructor` makes one pre-check type per exemption set
+  (`precheck_type`; `exempt_params`, `assert_free_shadowed`).
+  `check_assert_free` makes an `HComptimeBuiltin` "assert_free" with `at`
+  (`type_arg_site`).  **Bounds**: `bounded_type` / `type_too_large` (C002
+  over `types.MAX_TYPE_PARTS`), argument texts cut by `comptime.clip_text`;
+  member link names get `#k` (`declare_fn_in_module`, `member:` keys).
+  **Constructors**: `BodyChecker.mark_result` marks the result expression
+  (`HTypeExpr.result`, `FnSymbol.result_expr`; `type_expr_locals`), which
+  `make_nominal` names after the call and registers as the type under
+  construction; other types are `F(u8).struct#k` (`MemoEntry.made`, from
+  `FnSymbol.types_made`); a local `const X = struct {..}` in comptime code is
+  checked as `let`.  **Types as values**: `value_rooted` /
+  `eval_type_value` (`C.t`, `TS[0]` in type positions); in comptime code
+  `dynamic_type` (`hir.HTypeOp`) and `dyn_template_call` (`hir.HDynCall`,
+  `Checker.dyn_callable`, `dyn_instance`) build types when the code runs.
+  `hir_has_error` keeps an evaluation with an error placeholder from
+  running; `ast_children` / `mentions_local` find comptime locals in
+  arguments.  `HProgram.member_uses` (constants of constructed types) is
+  new, for tools.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -786,6 +876,19 @@ resolve can reject them with a helpful N009.
   evaluation) the function's `frozen_result` is set and the locals of its
   outermost block are recorded in `frozen_locals` (their `StorageDead`s are
   still emitted, for L001).
+* Phase 4b (D-145, D-147, D-148): `hir.HTypeValue` / `HTypeExpr` lower to
+  an opaque `Const` of type `type` (comptime code, `check_only`, only);
+  `hir.HOpaque` (pre-check functions only) to a `Call` of a fresh stub whose
+  arguments are a shared `Ref` of each read place and each moved value,
+  then a `cir.Forget` of the receiver place (`lower_opaque`).
+  `lower_program` lowers `HProgram.prechecks` with `lower_for_checks` into
+  `cir.Program.prechecks` and checks that every link name is unique
+  (`check_link_names`, I001); `cir.Function.instance_notes` /
+  `debug_name` come from the `HFunction`.  D-153: `hir.HTypeOp` /
+  `HDynCall` (comptime code only) use their operands and are an opaque
+  `type` `Const`; `p.read()` (`HDeref.raw_owned`, no place) is one `Assign`
+  marked `raw` moving the pointee into a temporary (`lower_raw_read`), and
+  `p.write(x)` (`HAssign.raw_owned`) one `Assign` marked `raw` into `*p`.
 * Phase 3d (D-127, D-129): `FunctionLowerer.unsafe_depth` counts the
   `unsafe { }` blocks around the code being lowered (a deferred block is
   lowered with the depth where it was written, `ScopeEntry.unsafe_depth`;
@@ -899,6 +1002,18 @@ side must consume `_` (D-133), and to pipe a borrow `&t |> ...` when the
 left operand was the place `t`; an L002 whose "consumed here" is a topic's
 left operand (`_FnChecker.topic_spans`) says the value was moved into the
 pipeline (D-134).
+
+Phase 4b (D-148, D-150, D-153): `check_program` first checks
+`cir.Program.prechecks` in pre-check mode (`Diagnostics.precheck_depth`):
+every L-code is one C003 (`precheck_errors`), everything else is dropped;
+then the functions, adding an instance's `instance_notes` to the errors
+found in it (`note_instance_errors`, also in ranges.py).
+`cir.Forget(place)` (pre-check functions only) puts the local into the
+error-suppressing conflict state; the borrow checker ignores it.  In an
+`Assign` marked `raw` (`p.read()` / `p.write(x)`), a place whose last
+dereference is of a raw pointer (`linearity.in_raw_memory`) is memory the
+pointer owns: moving a linear value out of it is no L011 and assigning one
+into it no L005 (D-150, D-153); `*p` and `*p = x` keep both.
 
 Both checkers also run, from sema, on comptime code lowered by
 `lower.lower_for_checks` (`check_function(fn, diags)` per function, D-144);
@@ -1155,6 +1270,12 @@ the same way.
   `void`); `never` returns are followed by `unreachable`, and every call
   whose result type is `never` is a `noreturn` call site (also an indirect
   one, whose callee is a value; D-125).
+* Phase 4b (D-147): `emit_object` parses each module into a fresh LLVM
+  context (`parse_and_verify(text, context)`), so identified struct types
+  are never renamed by what the process compiled before; struct and
+  function names of instances and constructed types (`Pair(i32, u8)`,
+  `charmi.max(i32)`) are quoted LLVM names; an instance's `DISubprogram`
+  name is `cir.Function.debug_name` (`max(i32)`).
 * Static data (phase 4a, D-140): a `cir.Const` whose value is a
   `comptime.MemObject` is a pointer to `ModuleGen.static_global(obj)` --
   `.static.N` in order of first use, private, constant, *not*

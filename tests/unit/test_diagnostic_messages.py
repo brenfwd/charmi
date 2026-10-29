@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 from charmi0 import driver
@@ -373,6 +374,186 @@ class CheckerMessageTests(MessageTestCase):
                "}\n")
         d = self.only(src, "B001")
         self.assertEqual(d.span.line, 12)
+
+
+class GenericMessageTests(MessageTestCase):
+    """Phase 4b (decisions D-148..D-150): the instance notes, their chain
+    and count, C003's label and help, C010's span and label."""
+
+    def test_instance_note_names_types(self):
+        src = ("fn max(comptime T: type, a: T, b: T) T { if a > b { a } else { b } }\n"
+               "const P = struct { x: u8 }\n"
+               "fn f(p: P, q: P) P { max(P, p, q) }\n")
+        d = self.only(src, "T007")
+        self.assertEqual(d.span.line, 1)  # in the generic's body
+        self.assertEqual(len(d.notes), 1)
+        self.assertTrue(d.notes[0].startswith("in the instance `max(T = P)`, first instantiated at "), d.notes)
+        self.assertTrue(d.notes[0].endswith(":3:22"), d.notes)
+
+    def test_nested_instances_chain_innermost_first(self):
+        src = ("fn inner(comptime T: type, a: T) bool { a > a }\n"
+               "fn outer(comptime T: type, a: T) bool { inner(T, a) }\n"
+               "const P = struct { x: u8 }\n"
+               "fn f(p: P) bool { outer(P, p) }\n")
+        d = self.only(src, "T007")
+        self.assertEqual(len(d.notes), 2, d.notes)
+        self.assertTrue(d.notes[0].startswith("in the instance `inner(T = P)`, first instantiated at "))
+        self.assertTrue(d.notes[0].endswith(":2:41"), d.notes)
+        self.assertTrue(d.notes[1].startswith("in the instance `outer(T = P)`, first instantiated at "))
+
+    def test_the_chain_shows_at_most_eight(self):
+        src = "fn g0(comptime T: type, a: T) bool { a > a }\n"
+        for i in range(1, 12):
+            src += f"fn g{i}(comptime T: type, a: T) bool {{ g{i - 1}(T, a) }}\n"
+        src += "const P = struct { x: u8 }\nfn f(p: P) bool { g11(P, p) }\n"
+        d = self.only(src, "T007")
+        instance_notes = [n for n in d.notes if n.startswith("in the instance `")]
+        self.assertEqual(len(instance_notes), 8)
+        self.assertTrue(instance_notes[0].startswith("in the instance `g0(T = P)`"))
+        self.assertIn("... in more instances", d.notes)
+
+    def test_same_error_of_two_instances_is_counted(self):
+        src = ("fn f(comptime T: type, x: T) u8 { let a: u8 = 300 a }\n"
+               "fn g() u8 { f(i32, 1) +% f(u16, 2) +% f(bool, true) }\n")
+        d = self.only(src, "T004")
+        self.assertTrue(d.notes[0].startswith("in the instance `f(T = i32)`"), d.notes)
+        self.assertIn("also reported for 2 more instances", d.notes)
+
+    def test_c003_label_and_help(self):
+        d = self.only("pub fn keep(comptime T: type, a: T, b: T) T { a }\n", "C003")
+        self.assertIn("`keep` fails the linear pre-check (L001)", d.message)
+        self.assertIn("`b`", d.message)
+        labels = [lab.message for lab in d.secondary]
+        self.assertIn("pre-checked with `T` linear", labels)
+        name = [lab for lab in d.secondary if lab.message == "pre-checked with `T` linear"][0]
+        self.assertEqual((name.span.line, name.span.col), (1, 8))
+        self.assertIn("comptime assert_free(T)", d.help or "")
+
+    def test_c010_at_the_type_argument(self):
+        src = (TICKET +
+               "fn dup(comptime T: type, x: T) (T, T) {\n"
+               "    comptime assert_free(T)\n"
+               "    (x, x)\n"
+               "}\n"
+               "fn f() void { let p = dup(Ticket, Ticket.new(1)) }\n")
+        d = self.only(src, "C010")
+        self.assertIn("`Ticket` is linear", d.message)
+        self.assertEqual(d.span.line, src.count("\n"))  # the call's line
+        self.assertEqual(src.split("\n")[d.span.line - 1][d.span.col - 1:d.span.col + 5], "Ticket")
+        self.assertEqual([(lab.span.line, lab.message) for lab in d.secondary],
+                         [(src.count("\n") - 3, "required free by this `assert_free`")])
+        self.assertTrue(d.notes[0].startswith("in the instance `dup(T = Ticket)`"), d.notes)
+
+
+class GenericMessageFixTests(MessageTestCase):
+    """Phase 4b review fixes (decisions D-150, D-153): notes of
+    constructor evaluations, closures and members, the chain's trailer for
+    CIR errors, bounded names, help texts that name writable types, C003s
+    first, type names after the call."""
+
+    def test_constructor_body_errors_are_counted_with_a_note(self):
+        src = ("const Cfg = struct { t: type, n: usize }\n"
+               "fn G(comptime c: Cfg) type { return struct { x: c.n } }\n"
+               "fn f() void {\n"
+               "    let g = G(Cfg { t: u8, n: 1 })\n"
+               "    let h = G(Cfg { t: u16, n: 1 })\n"
+               "}\n")
+        ds = [d for d in self.check(src) if d.code == "T001"]
+        self.assertEqual(len(ds), 1, [d.message for d in ds])
+        d = ds[0]
+        self.assertEqual(d.span.line, 2)
+        self.assertTrue(d.notes[0].startswith("in the instance `G(c = Cfg { t: u8, n: 1 })`"), d.notes)
+        self.assertIn("also reported for 1 more instance", d.notes)
+
+    def test_constructed_type_const_gets_a_member_note(self):
+        src = ("fn W(comptime n: u8) type {\n"
+               "    return struct {\n"
+               "        const BIG: u8 = n * 100\n"
+               "        v: u8,\n"
+               "    }\n"
+               "}\n"
+               "fn f() u8 { W(3).BIG }\n")
+        d = self.only(src, "T004")
+        self.assertTrue(d.notes[0].startswith("in `W(3).BIG`, a member of `W(3)`, made at "), d.notes)
+
+    def test_closure_errors_of_an_instance_get_its_note(self):
+        src = (TICKET +
+               "fn mk(comptime T: type, x: T) u32 {\n"
+               "    let c = fn |x| () u32 { 1 }\n"
+               "    c()\n"
+               "}\n"
+               "fn f() u32 { mk(Ticket, Ticket.new(1)) }\n")
+        d = self.only(src, "L001")
+        self.assertTrue(any(n.startswith("in the instance `mk(T = Ticket)`") for n in d.notes), d.notes)
+
+    def test_cir_error_chain_has_the_trailer(self):
+        src = TICKET + "fn f0(comptime T: type, x: T) void { }\n"
+        for i in range(1, 12):
+            src += f"fn f{i}(comptime T: type, x: T) void {{ f{i - 1}(T, x) }}\n"
+        src += "fn f() void { f11(Ticket, Ticket.new(1)) }\n"
+        d = self.only(src, "L001")
+        instance_notes = [n for n in d.notes if n.startswith("in the instance `")]
+        self.assertEqual(len(instance_notes), 8)
+        self.assertEqual(d.notes[-1], "... in more instances")
+
+    def test_c002_depth_message_is_bounded(self):
+        src = "fn F(comptime T: type) type { return F(?T) }\nfn f() void { let x: F(u8) = 1 }\n"
+        ds = [d for d in self.check(src) if d.code == "C002"]
+        self.assertEqual(len(ds), 1)
+        self.assertLess(len(ds[0].message), 160, ds[0].message)
+        self.assertIn("...", ds[0].message)
+
+    def test_doubling_type_argument_is_c002_quickly(self):
+        t0 = time.process_time()
+        d = self.only("fn deep(comptime T: type) u8 { deep((T, T)) }\nfn f() u8 { deep(u8) }\n", "C002")
+        self.assertIn("has more than 4096 parts", d.message)
+        self.assertLess(len(d.message), 160)
+        self.assertLess(time.process_time() - t0, 10.0)
+
+    def test_error_set_help_names_no_instance_set(self):
+        src = ("const E = enum { Bad }\n"
+               "fn parse(comptime T: type, x: T) !T { if x > 3 { return Err(E.Bad) } Ok(x) }\n"
+               "const F = enum { Other }\n"
+               "fn wrap(x: u8) F!u8 {\n"
+               "    let v = parse(u8, x)?\n"
+               "    Ok(v)\n"
+               "}\n")
+        d = self.only(src, "T001")
+        self.assertIn("parse(u8).Error", d.message)
+        self.assertNotIn("return `parse(u8).Error!U`", d.help or "")
+        self.assertIn("cannot be named", d.help or "")
+
+    def test_second_type_of_a_call_is_numbered(self):
+        src = ("fn E(comptime T: type) type {\n"
+               "    const ts = [struct { v: T }, struct { w: T }]\n"
+               "    return ts[1]\n"
+               "}\n"
+               "fn F(comptime T: type) type {\n"
+               "    let first = struct { v: T }\n"
+               "    let second = struct { w: T }\n"
+               "    return second\n"
+               "}\n"
+               "fn f() void {\n"
+               "    let a: u32 = E(u8) { w: 5 }\n"
+               "    let b: u32 = F(u8) { w: 5 }\n"
+               "}\n")
+        ds = self.check(src)
+        msgs = [d.message for d in ds if d.code == "T001"]
+        self.assertEqual(len(msgs), 2, msgs)
+        self.assertIn("found `E(u8).struct#2`", msgs[0])
+        self.assertIn("found `F(u8)`", msgs[1])  # its result expression: named after the call
+
+    def test_c003_comes_before_instance_errors(self):
+        src = TICKET
+        for i in range(60):
+            src += f"pub fn leak{i}(comptime T: type, x: T) void {{ }}\n"
+        src += "fn f() void {\n"
+        for i in range(60):
+            src += f"    leak{i}(Ticket, Ticket.new(1))\n"
+        src += "}\n"
+        ds = self.check(src)
+        codes = [d.code for d in ds if d.severity == "error"]
+        self.assertGreaterEqual(codes.count("C003"), 40, codes[:5])
 
 
 if __name__ == "__main__":

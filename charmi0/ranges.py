@@ -103,7 +103,7 @@ import heapq
 
 from . import cir
 from . import types as T
-from .diagnostics import Diagnostics, Span
+from .diagnostics import Diagnostics, Span, note_instance_errors
 
 
 WIDEN_DELAY = 2  # plain joins at a loop header before widening (spec 5.2)
@@ -783,8 +783,14 @@ def liveness(blocks: list[cir.BasicBlock]) -> dict[int, int]:
 
 
 def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+    # Range obligations hold per instance (phase 4b, decisions D-150); the
+    # pre-check functions of `pub` generics (``prog.prechecks``) are not
+    # range-checked (spec 6.2: the pre-check is about linearity only).
     for fn in prog.functions:
+        first = len(diags.items)
         FunctionRanges(fn, diags).run()
+        if len(fn.instance_notes) > 0:
+            note_instance_errors(diags, first, fn.instance_notes)
 
 
 class FunctionRanges:
