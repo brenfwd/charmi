@@ -10,16 +10,14 @@ how to install the extension (from a `.vsix`) and for its settings.
 ## Running it
 
 ```
-uv run --project <repo> python -m charmi0.lsp            # from the repo root
+uv run --project <repo> python -m charmi0.lsp            # from any directory
 uv run --project <repo> python -m charmi0.lsp --stdio    # same; --stdio is accepted and ignored
-uv run --project <repo> python <repo>/charmi0/lsp/launch.py --stdio   # from any directory
 ```
 
-The server always talks over stdin/stdout. `python -m charmi0.lsp` has to be
-started **with the repository root as the working directory**: `charmi0` is not
-installed into the venv (the project has no build system), so `-m` only finds it
-through the current directory. `charmi0/lsp/launch.py` puts the root on
-`sys.path` itself and works from anywhere (alternatively set `PYTHONPATH=<repo>`).
+The server always talks over stdin/stdout. `uv sync` installs `charmi0` into the
+project venv as an editable package (pyproject `[build-system]`, `uv_build`), so
+`python -m charmi0.lsp` works from any working directory. `charmi0/lsp/launch.py`
+still exists for environments that run the server with a different interpreter.
 
 Options:
 

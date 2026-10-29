@@ -458,5 +458,10 @@ def main(argv: list[str]) -> int:
         return 2
 
 
+def console_main() -> int:
+    """Entry point of the `charmi0` console script (pyproject `[project.scripts]`)."""
+    return main(sys.argv[1:])
+
+
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
