@@ -580,6 +580,7 @@ class FunctionLowerer:
         if hir.is_internal_local(hl):
             name = None  # sema's desugaring locals are reported as temporaries
         loc = self.b.new_local(hl.ty, "user", name=name, span=hl.span, mutable=hl.mutable)
+        loc.topic = hl.topic  # a pipeline's `_` (D-133), for diagnostics
         self.local_map[hl] = loc.id
         return loc.id
 

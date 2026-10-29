@@ -11,7 +11,8 @@ language of this repository:
   floats, strings with escapes, multiline raw `\\` strings, char and byte
   literals, all operators including wrapping `+% -% *%` and the option
   default `??` (scoped `keyword.operator.coalesce`, while `??T` in a type is
-  two option prefixes), primitive and
+  two option prefixes) and the pipeline `|>` (`keyword.operator.pipeline`,
+  one token; its topic `_` is `variable.language.wildcard`), primitive and
   PascalCase types, function declarations, parameters and calls, closures with
   capture lists, `linear struct`/`enum`/`union`, `comptime`, `unsafe`, and
   `quote` splices (`$x`, `$( ... )*`, `$$`), and packages (spec §7.6): the
@@ -25,8 +26,12 @@ language of this repository:
   linear/free kinds, go to definition, references, rename, document symbols,
   completion (including members after `.`, and module paths and item names
   after `import`), and semantic highlighting (with a `linear` modifier for
-  linear types and values, and the `??` operator told apart from `??T`
-  exactly); hover on `??` shows its operand and result types; definition, hover and references work across the
+  linear types and values, the `??` operator told apart from `??T`
+  exactly, and a pipeline's topic `_` marked as a read-only variable); hover
+  on `??` shows its operand and result types, hover on `|>` the topic and
+  result types (`u32 |> bool`), hover on `_` the topic's type, definition on
+  `_` goes to the piped value, and highlights / references list the `_`s of
+  one pipeline; definition, hover and references work across the
   modules of a package, and every module is analyzed within its package.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps

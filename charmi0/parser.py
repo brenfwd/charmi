@@ -4,9 +4,10 @@ Recursive descent for items, statements and patterns; Pratt (binding-power)
 parsing for binary operators.  The parser covers the whole surface grammar of
 the spec, including syntax whose semantics land in later phases.
 
-Precedence, loosest first (spec 2 table, decisions D-021, D-111):
+Precedence, loosest first (spec 2 table, decisions D-021, D-111, D-133):
 
     ..                                   non-associative
+    |>                                   left-associative (pipeline)
     ??                                   right-associative (option default)
     or
     and
@@ -55,33 +56,34 @@ class ParseError(Exception):
 # Binary operators and their binding power (higher binds tighter).
 BINARY_BP: dict[str, int] = {
     "..": 1,
-    "??": 2,  # option default (spec 5.1): right-associative, below `or` (D-111)
-    "or": 3,
-    "and": 4,
-    "==": 5,
-    "!=": 5,
-    "<": 5,
-    "<=": 5,
-    ">": 5,
-    ">=": 5,
-    "|": 6,
-    "^": 7,
-    "&": 8,
-    "<<": 9,
-    ">>": 9,
-    "+": 10,
-    "-": 10,
-    "+%": 10,
-    "-%": 10,
-    "*": 11,
-    "/": 11,
-    "%": 11,
-    "*%": 11,
-    "**": 11,
+    "|>": 2,  # pipeline (spec 2 "Pipelines", level 13): left-associative, below `??` (D-133)
+    "??": 3,  # option default (spec 5.1): right-associative, below `or` (D-111)
+    "or": 4,
+    "and": 5,
+    "==": 6,
+    "!=": 6,
+    "<": 6,
+    "<=": 6,
+    ">": 6,
+    ">=": 6,
+    "|": 7,
+    "^": 8,
+    "&": 9,
+    "<<": 10,
+    ">>": 10,
+    "+": 11,
+    "-": 11,
+    "+%": 11,
+    "-%": 11,
+    "*": 12,
+    "/": 12,
+    "%": 12,
+    "*%": 12,
+    "**": 12,
 }
 RANGE_BP = 1
-COMPARE_BP = 5
-CAST_BP = 12
+COMPARE_BP = 6
+CAST_BP = 13
 
 ASSIGN_OPS: list[str] = ["=", "+=", "-=", "*=", "&=", "|=", "^="]
 

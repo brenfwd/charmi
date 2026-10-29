@@ -396,11 +396,155 @@ def coalesce_hover(idx: Index, op: tuple[int, int]) -> str:
     return hover_markdown(f"{ls} ?? {rs}", notes, None)
 
 
+PIPE_DOC = ("pipeline `lhs |> rhs` (spec 2, Pipelines): evaluates `lhs` once, then `rhs`, in which every `_` "
+            "is that value; the result is the value of `rhs`")
+
+
+def short_source(idx: Index, span: tuple[int, int]) -> str:
+    """The source text of ``span`` on one line, or ``...`` when long."""
+    text = idx.text[span[0]:span[1]]
+    if "\n" in text or len(text) > 40:
+        return "..."
+    return text
+
+
+def literal_text(lit: object) -> str:
+    """The value of a constant topic (an ``HIntLit`` / ``HFloatLit`` /
+    ``HBoolLit``) as source text."""
+    v = getattr(lit, "value", None)
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int) and getattr(lit, "is_char", False) and 32 <= v < 127 and v != 39 and v != 92:
+        return "'" + chr(v) + "'"
+    return str(v)
+
+
+def is_untyped(ty: object) -> bool:
+    """``comptime_int`` / ``comptime_float``: an untyped constant."""
+    return type_str(ty) in ("comptime_int", "comptime_float")
+
+
+def pipe_types_of(idx: Index, op: tuple[int, int]) -> tuple[object, object]:
+    """(topic type, result type) of the pipeline at ``op`` (D-133): a
+    constant topic's type (D-134), else its hidden local's, else -- no HIR
+    block -- from its `_`s; the result from the HIR block or the right-hand
+    side."""
+    types = idx.pipe_types.get(op)
+    const = idx.pipe_constants.get(op)
+    topic_ty = None
+    res = None
+    if types is not None:
+        topic_ty = types[0]
+        res = types[1]
+    if const is not None:
+        topic_ty = getattr(const, "ty", None)
+    if topic_ty is None:
+        uses = idx.topic_uses(op)
+        if len(uses) > 0:
+            topic_ty = idx.type_of_span(uses[0][0], uses[0][1])
+    parts = idx.pipe_parts.get(op)
+    if res is None and parts is not None:
+        res = idx.type_of_span(parts[1][0], parts[1][1])
+    return (topic_ty, res)
+
+
+def constant_note(idx: Index, op: tuple[int, int]) -> str | None:
+    """What a constant topic is (D-133, D-134): the literal, or the constant
+    expression and the value it folds to."""
+    parts = idx.pipe_parts.get(op)
+    if parts is None:
+        return None
+    src = short_source(idx, parts[0])
+    const = idx.pipe_constants.get(op)
+    if const is None:
+        if op in idx.pipe_literal:
+            return f"`_` is the literal `{src}` (a constant at every use)"
+        return None
+    val = literal_text(const)
+    if src == val:
+        return f"`_` is the literal `{src}` (a constant at every use)"
+    return f"`_` is the constant `{src}` = `{val}` (a constant at every use)"
+
+
+def pipe_hover(idx: Index, op: tuple[int, int]) -> str:
+    """Hover text of a ``|>`` operator (phase 2.3, decisions D-133): what it
+    does, and the topic and result types when sema typed them."""
+    notes = [PIPE_DOC]
+    cn = constant_note(idx, op)
+    if cn is not None:
+        notes.append(cn)
+    if not idx.has_hir:
+        return hover_markdown("|>", notes, None)
+    tt, res = pipe_types_of(idx, op)
+    ts = type_str(tt)
+    rs = type_str(res)
+    if ts is None or rs is None:
+        return hover_markdown("|>", notes, None)
+    n = len(idx.topic_uses(op))
+    notes.append(f"`_`: `{ts}` ({n} use{'' if n == 1 else 's'}); result: `{rs}`")
+    if is_linear_type(tt):
+        notes.append("`_` is linear: the right-hand side must consume it exactly once")
+    return hover_markdown(f"{ts} |> {rs}", notes, None)
+
+
+def topic_type(idx: Index, ref: tuple[int, int]) -> object:
+    """The type of the topic ``_`` at ``ref``: a constant topic's (D-134),
+    else its pipeline's hidden local's.  A ``_`` may also be the span of an
+    adjustment (the auto-borrow of a receiver ``_.f()``), so its own HIR
+    type is only the fallback (D-133)."""
+    op = idx.topic_refs[ref]
+    const = idx.pipe_constants.get(op)
+    if const is not None:
+        return getattr(const, "ty", None)
+    types = idx.pipe_types.get(op)
+    if types is not None and types[0] is not None:
+        return types[0]
+    return idx.type_of_span(ref[0], ref[1])
+
+
+def topic_hover(idx: Index, ref: tuple[int, int]) -> str:
+    """Hover text of a ``_`` in a pipeline's right-hand side (D-133): the
+    topic's type and which pipeline it belongs to."""
+    op = idx.topic_refs[ref]
+    ty = topic_type(idx, ref)
+    line = idx.text.count("\n", 0, op[0]) + 1
+    notes = []
+    parts = idx.pipe_parts.get(op)
+    if parts is not None:
+        notes.append(f"the value of the pipeline `{short_source(idx, parts[0])} |> ...` (line {line})")
+    if is_linear_type(ty):
+        notes.append("linear value: the right-hand side must consume it exactly once")
+    ts = type_str(ty)
+    const = idx.pipe_constants.get(op)
+    if const is not None:
+        # A constant topic (D-134): its value, and its type unless untyped.
+        notes.append("a constant: every `_` is this value (decisions D-133, D-134)")
+        if ts is None or is_untyped(ty):
+            if ts is not None:
+                notes.append(f"untyped (`{ts}`): it takes the type each use needs")
+            return hover_markdown("_ = " + literal_text(const), notes, None)
+        return hover_markdown("_: " + ts + " = " + literal_text(const), notes, None)
+    if ts is None:
+        if op in idx.pipe_literal and parts is not None:
+            notes.append("a literal: every `_` is this constant (decisions D-133)")
+            return hover_markdown("_ = " + short_source(idx, parts[0]), notes, None)
+        return hover_markdown("_", notes, None)
+    return hover_markdown("_: " + ts, notes, None)
+
+
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     op = idx.coalesce_at(offset)
     if op is not None:
         md = coalesce_hover(idx, op)
         return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(op[0], op[1])}
+    pop = idx.pipe_at(offset)
+    if pop is not None:
+        md = pipe_hover(idx, pop)
+        return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(pop[0], pop[1])}
+    ref = idx.topic_at(offset)
+    if ref is not None:
+        md = topic_hover(idx, ref)
+        return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(ref[0], ref[1])}
     o = idx.occurrence_at(offset)
     if o is not None:
         hidx, d = follow(idx, o.defn)
@@ -453,6 +597,13 @@ def external_location(idx: Index, d: Def) -> dict:
 
 
 def definition(idx: Index, li: LineIndex, uri: str, offset: int) -> list[dict]:
+    ref = idx.topic_at(offset)
+    if ref is not None:
+        # `_` is defined by its pipeline's left operand (D-133).
+        parts = idx.pipe_parts.get(idx.topic_refs[ref])
+        if parts is not None:
+            return [{"uri": uri, "range": li.range_of(parts[0][0], parts[0][1])}]
+        return []
     o = idx.occurrence_at(offset)
     if o is None:
         return []
@@ -468,7 +619,11 @@ def references(idx: Index, li: LineIndex, uri: str, offset: int, include_decl: b
                more: list | None = None) -> list[dict]:
     """Every occurrence of the symbol under ``offset``: in this document, in
     the other modules of its analysis, and in the indexes ``more`` (other
-    modules of the package, analyzed by the server; phase 2.1)."""
+    modules of the package, analyzed by the server; phase 2.1).  On a
+    pipeline's ``_``: every ``_`` of that pipeline (D-133)."""
+    ref = idx.topic_at(offset)
+    if ref is not None:
+        return [{"uri": uri, "range": li.range_of(s, e)} for (s, e) in idx.topic_uses(idx.topic_refs[ref])]
     o = idx.occurrence_at(offset)
     if o is None:
         return []
@@ -513,6 +668,10 @@ def matching_occurrences(idx: Index, key: tuple[str, int, int]) -> list:
 
 
 def highlights(idx: Index, li: LineIndex, offset: int) -> list[dict]:
+    ref = idx.topic_at(offset)
+    if ref is not None:
+        # The `_`s of one pipeline (D-133).
+        return [{"range": li.range_of(s, e), "kind": HL_READ} for (s, e) in idx.topic_uses(idx.topic_refs[ref])]
     o = idx.occurrence_at(offset)
     if o is None:
         return []
@@ -1255,7 +1414,10 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
     """``SemanticTokens`` for every resolved identifier and every binary
     ``??`` operator (an ``operator``: the TextMate grammar can only guess
     which ``??`` is the operator and which two option prefixes ``??T``,
-    D-111), in relative encoding with UTF-16 columns."""
+    D-111), every ``|>`` (an ``operator``) and every pipeline topic ``_``
+    (a ``readonly`` ``variable``, ``linear`` when it is: the grammar cannot
+    tell it from a wildcard, D-133), in relative encoding with UTF-16
+    columns."""
     toks: list[tuple[int, int, int, int]] = []  # (start, end, type index, modifiers)
     last_key = None
     for o in idx.occ_list:  # sorted by (start, end)
@@ -1286,6 +1448,14 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
         toks.append((o.start, o.end, _TT[tname], mods))
     for (s, e) in idx.coalesce_ops:
         toks.append((s, e, _TT["operator"], 0))
+    for (s, e) in idx.pipe_ops:
+        toks.append((s, e, _TT["operator"], 0))
+    for (s, e) in idx.topic_refs:
+        # A pipeline's `_` is a (read-only) variable, not a wildcard (D-133).
+        mods = _TM["readonly"]
+        if is_linear_type(topic_type(idx, (s, e))):
+            mods |= _TM["linear"]
+        toks.append((s, e, _TT["variable"], mods))
     toks.sort()
     data: list[int] = []
     prev_line = 0

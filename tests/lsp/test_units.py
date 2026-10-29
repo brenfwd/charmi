@@ -418,3 +418,176 @@ class ErrorSetHoverTest(unittest.TestCase):
         self.assertIn("let r: parse.Error { BadDigit, Empty, Huge }!u32", h["contents"]["value"])
         h = features.hover(idx, li, ERROR_SETS.index("parse(s)\n"))
         self.assertIn("fn parse(s: []u8) parse.Error { BadDigit, Empty, Huge }!u32", h["contents"]["value"])
+
+
+PIPELINE = """\
+const Ticket = linear struct {
+    id: u32,
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+fn double(x: u32) u32 { x *% 2 }
+fn add(a: u32, b: u32) u32 { a +% b }
+fn call0(f: fn() u32) u32 { f() }
+fn unnamed(_: u32, b: u32) u32 { b }
+pub fn main() i32 {
+    let a: u32 = 5
+    let b = a
+        |> double(_)
+        |> add(_, _)
+    let c = Ticket.new(1) |> _.redeem()
+    let d = 4 |> _ +% 1
+    let e = b |> call0(fn || () u32 { 7 }) +% _
+    _ = add(a, c)
+    0
+}
+"""
+
+
+class PipeOperatorTest(unittest.TestCase):
+    """Phase 2.3 (decisions D-133): hover, definition, highlights, references
+    and semantic tokens for `|>` and the topic `_`."""
+
+    def setUp(self):
+        from charmi0.lsp import features
+        self.F = features
+        self.a = analysis.analyze("p.charmi", PIPELINE)
+        self.idx = index.build_index(self.a)
+        self.li = LineIndex(PIPELINE)
+
+    def pipes(self) -> list[int]:
+        return [i for i in range(len(PIPELINE) - 1) if PIPELINE[i:i + 2] == "|>"]
+
+    def hover_at(self, idx, offset):
+        h = self.F.hover(idx, self.li, offset)
+        assert h is not None
+        return h["contents"]["value"], h["range"]
+
+    def test_operators_and_topics_are_indexed(self):
+        self.assertEqual(self.idx.errors, [])
+        self.assertEqual([s for (s, e) in self.idx.pipe_ops], self.pipes())
+        first, second, third, fourth, fifth = self.pipes()
+        uses = {op[0]: len(self.idx.topic_uses(op)) for op in self.idx.pipe_ops}
+        self.assertEqual(uses, {first: 1, second: 2, third: 1, fourth: 1, fifth: 1})
+        # `_ = add(a, c)` discards and the unnamed parameter `_` is no topic
+        discard = PIPELINE.index("_ = add")
+        self.assertIsNone(self.idx.topic_at(discard))
+        self.assertIsNone(self.idx.topic_at(PIPELINE.index("_: u32")))
+        # pipelines with a hidden local are typed from the HIR block
+        self.assertEqual(len(self.idx.pipe_types), 4)
+        self.assertEqual(self.idx.pipe_literal, {(fourth, fourth + 2)})
+
+    def test_hover_on_pipe_and_topic(self):
+        first, second, third, fourth, _fifth = self.pipes()
+        md, rng = self.hover_at(self.idx, first + 1)
+        self.assertIn("u32 |> u32", md)
+        self.assertIn("pipeline", md)
+        self.assertEqual(rng, self.li.range_of(first, first + 2))
+        md, _ = self.hover_at(self.idx, second)
+        self.assertIn("(2 uses)", md)
+        md, _ = self.hover_at(self.idx, third)
+        self.assertIn("Ticket |> u32", md)
+        self.assertIn("linear", md)
+        md, _ = self.hover_at(self.idx, fourth)
+        self.assertIn("the literal `4`", md)
+        # `_`: the topic's type and its pipeline
+        u = PIPELINE.index("_.redeem")
+        md, rng = self.hover_at(self.idx, u)
+        self.assertIn("_: Ticket", md)
+        self.assertIn("`Ticket.new(1) |> ...`", md)
+        self.assertIn("linear value", md)
+        self.assertEqual(rng, self.li.range_of(u, u + 1))
+        u = PIPELINE.index("add(_, _)") + 4
+        md, _ = self.hover_at(self.idx, u)
+        self.assertIn("_: u32", md)
+        md, _ = self.hover_at(self.idx, PIPELINE.index("_ +% 1"))
+        self.assertIn("_ = 4", md)
+
+    def test_definition_highlights_references(self):
+        u = PIPELINE.index("add(_, _)") + 4
+        locs = self.F.definition(self.idx, self.li, "file:///p.charmi", u)
+        # the left operand of the last stage: the whole `a |> double(_)` pipeline
+        start = PIPELINE.index("a\n        |> double")
+        end = PIPELINE.index("double(_)") + len("double(_)")
+        self.assertEqual(locs, [{"uri": "file:///p.charmi", "range": self.li.range_of(start, end)}])
+        hl = self.F.highlights(self.idx, self.li, u)
+        first_u = PIPELINE.index("add(_, _)") + 4
+        self.assertEqual([h["range"] for h in hl],
+                         [self.li.range_of(first_u, first_u + 1), self.li.range_of(first_u + 3, first_u + 4)])
+        refs = self.F.references(self.idx, self.li, "file:///p.charmi", first_u + 3, True)
+        self.assertEqual(len(refs), 2)
+
+    def test_hover_without_hir(self):
+        self.a.hprog = None
+        idx = index.build_index(self.a)
+        first = self.pipes()[0]
+        md, _ = self.hover_at(idx, first)
+        self.assertIn("pipeline", md)
+        self.assertNotIn("result:", md)
+        md, _ = self.hover_at(idx, PIPELINE.index("_.redeem"))
+        self.assertIn("`Ticket.new(1) |> ...`", md)
+
+    def test_semantic_tokens(self):
+        data = self.F.semantic_tokens(self.idx, self.li)["data"]
+        types = self.F.TOKEN_TYPES
+        mods = self.F.TOKEN_MODIFIERS
+        line = ch = 0
+        lines = PIPELINE.split("\n")
+        ops = []
+        topics = []
+        for i in range(0, len(data), 5):
+            dl, dc, n, t, m = data[i:i + 5]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            text = lines[line][ch:ch + n]
+            if types[t] == "operator":
+                ops.append(text)
+            if text == "_":
+                names = [mods[k] for k in range(len(mods)) if m & (1 << k)]
+                topics.append((line, types[t], names))
+        self.assertEqual(ops, ["|>"] * 5)
+        self.assertEqual(topics, [(15, "variable", ["readonly"]), (16, "variable", ["readonly"]),
+                                  (16, "variable", ["readonly"]), (17, "variable", ["readonly", "linear"]),
+                                  (18, "variable", ["readonly"]), (19, "variable", ["readonly"])])
+
+    def test_constant_topics(self):
+        # Sema folds a constant left operand to a literal topic, which leaves
+        # no HIR block: its type and value come from `HProgram.literal_topics`
+        # (decisions D-134).
+        text = ("const C: u32 = 4\n"
+                "pub fn main() i32 {\n"
+                "    let a = C |> _ *% 2\n"
+                "    let b = (1 + 2) |> _ *% 2\n"
+                "    if a == 8 { b } else { 1 }\n"
+                "}\n")
+        a = analysis.analyze("c.charmi", text)
+        idx = index.build_index(a)
+        li = LineIndex(text)
+        self.assertEqual(idx.errors, [])
+        self.assertEqual(len(idx.pipe_constants), 2)
+        first = text.index("|>")
+        second = text.index("|>", first + 1)
+        md = self.F.hover(idx, li, first)["contents"]["value"]
+        self.assertIn("u32 |> u32", md)
+        self.assertIn("the constant `C` = `4`", md)
+        md = self.F.hover(idx, li, first + 3)["contents"]["value"]
+        self.assertIn("_: u32 = 4", md)
+        md = self.F.hover(idx, li, second + 3)["contents"]["value"]
+        self.assertIn("_ = 3", md)
+        self.assertIn("comptime_int", md)
+        locs = self.F.definition(idx, li, "file:///c.charmi", second + 3)
+        start = text.index("(1 + 2)")
+        self.assertEqual(locs, [{"uri": "file:///c.charmi", "range": li.range_of(start, start + 7)}])
+
+    def test_underscore_outside_a_pipeline_is_not_a_topic(self):
+        text = "fn f(_: u32) u32 {\n    let k = fn || () u32 { 1 }\n    k() |> fn || () u32 { _ }() +% _\n}\n"
+        a = analysis.analyze("q.charmi", text)
+        idx = index.build_index(a)
+        # the `_` in the closure body is T035, not a topic; the last one is
+        inner = text.index("{ _ }") + 2
+        last = text.rindex("_")
+        self.assertIsNone(idx.topic_at(inner))
+        self.assertIsNotNone(idx.topic_at(last))

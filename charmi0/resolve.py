@@ -308,7 +308,7 @@ class ModuleScope:
     def define(self, sym: Symbol, diags: Diagnostics) -> bool:
         """Add the declaration ``sym``; report N002 and return False on a
         duplicate."""
-        if not check_definable_name(sym.name, sym.name_span, diags):
+        if not check_item_name(sym.name, sym.name_span, diags):
             return False
         prev = self.lookup(sym.name)
         if prev is not None:
@@ -531,6 +531,20 @@ def check_definable_name(name: str, span: Span, diags: Diagnostics) -> bool:
                     label="redefines a built-in type")
         return False
     return True
+
+
+def check_item_name(name: str, span: Span, diags: Diagnostics) -> bool:
+    """The name of an item, an import, an associated item, an enum variant
+    or a local constant: ``check_definable_name``, and never ``_`` (N015),
+    which is the topic of a pipeline, the discard and the wildcard but
+    never a name (decisions D-133, D-134)."""
+    if name == "_":
+        diags.error("N015", "`_` cannot name an item", span, label="`_` is not a name",
+                    help="`_` is the value of a pipeline in its right-hand side (`x |> f(_)`), the discard "
+                         "`_ = e` and the wildcard pattern, so nothing could refer to this item; give it a "
+                         "name (decisions D-134)")
+        return False
+    return check_definable_name(name, span, diags)
 
 
 def import_name(decl: ast.ImportDecl) -> str:
@@ -980,7 +994,7 @@ def bind_module_import(ms: ModuleScope, plan: ImportPlan, diags: Diagnostics) ->
     decl = plan.decl
     name = import_name(decl)
     nspan = import_name_span(decl)
-    if not check_definable_name(name, nspan, diags):
+    if not check_item_name(name, nspan, diags):
         return
     isym = ImportSymbol(name, decl.span, decl)
     isym.target = plan.target
@@ -1009,7 +1023,7 @@ def bind_item_import(ms: ModuleScope, plan: ImportPlan, diags: Diagnostics) -> N
     item = decl.path[len(decl.path) - 1]
     name = import_name(decl)
     nspan = import_name_span(decl)
-    if not check_definable_name(name, nspan, diags):
+    if not check_item_name(name, nspan, diags):
         return
     isym = ItemImportSymbol(name, decl.span, decl, item)
     isym.module = ms

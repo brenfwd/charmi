@@ -288,9 +288,11 @@ class Try(Expr):
 @dataclass(eq=False)
 class Binary(Expr):
     """op in {"*","/","%","*%","+","-","+%","-%","<<",">>","&","^","|",
-    "==","!=","<","<=",">",">=","and","or","..","**","??"}.
+    "==","!=","<","<=",">",">=","and","or","..","**","??","|>"}.
     (``**`` is array repetition: ``[0] ** 4096``; ``??`` the option
-    default ``opt ?? alt``, spec 5.1, decisions D-111.)"""
+    default ``opt ?? alt``, spec 5.1, decisions D-111; ``|>`` the pipeline
+    ``lhs |> rhs``, whose ``rhs`` refers to the value of ``lhs`` as ``_`` --
+    an ordinary ``Name`` -- spec 2 "Pipelines", decisions D-133.)"""
 
     op: str
     lhs: Expr

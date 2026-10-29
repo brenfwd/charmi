@@ -152,6 +152,7 @@ ERROR_CODES: dict[str, str] = {
     "N012": "ambiguous name from on-demand imports",
     "N013": "module shadowed by an earlier source root",
     "N014": "a module is not a value or a type",
+    "N015": "`_` cannot name an item",
     # Types
     "T001": "type mismatch",
     "T002": "wrong number of arguments",
@@ -185,6 +186,10 @@ ERROR_CODES: dict[str, str] = {
     "T030": "conflicting variants in an inferred error set",
     "T031": "inferred error set needed before it is known",
     "T032": "invalid `@recursive` function",
+    # Pipelines (spec 2 "Pipelines"; decisions D-133)
+    "T033": "the right-hand side of a pipeline `|>` does not use `_`",
+    "T034": "`_` used as a value outside the right-hand side of a pipeline",
+    "T035": "`_` inside a closure in the right-hand side of a pipeline",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

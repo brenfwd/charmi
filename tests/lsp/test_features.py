@@ -260,6 +260,41 @@ class FeatureTest(unittest.TestCase):
         finally:
             self.restore()
 
+    def test_pipeline_hover_definition_and_semantic_tokens(self):
+        # Phase 2.3 (decisions D-133), end to end over JSON-RPC.
+        text = PROGRAM.replace("    let s = p.sum()\n", "    let s = p |> _.sum() |> add(_, _)\n")
+        try:
+            version = self.version_bump()
+            self.c.change(self.uri, version, [{"text": text}])
+            self.assertEqual(self.c.diagnostics_for(self.uri, version), [])
+            line, ch = find(text, "|> add")
+            h = self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch))
+            self.assertIn("i32 |> i32", hover_text(h))
+            self.assertEqual(h["range"], {"start": {"line": line, "character": ch},
+                                          "end": {"line": line, "character": ch + 2}})
+            uline, uch = find(text, "_.sum")
+            h = self.c.request("textDocument/hover", self.c.pos(self.uri, uline, uch))
+            self.assertIn("_: Point", hover_text(h))
+            d = self.c.request("textDocument/definition", self.c.pos(self.uri, uline, uch))
+            pline, pch = find(text, "p |> _.sum")
+            self.assertEqual(d[0]["range"], {"start": {"line": pline, "character": pch},
+                                             "end": {"line": pline, "character": pch + 1}})
+            aline, ach = find(text, "add(_, _)")
+            hl = self.c.request("textDocument/documentHighlight", self.c.pos(self.uri, aline, ach + 4))
+            self.assertEqual([r["range"]["start"]["character"] for r in hl], [ach + 4, ach + 7])
+            data = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+            ops = []
+            tl = tc = 0
+            for i in range(0, len(data), 5):
+                dl, dc, n, t, _m = data[i:i + 5]
+                tl += dl
+                tc = tc + dc if dl == 0 else dc
+                if t == 10:  # "operator" in the legend
+                    ops.append((tl, tc, n))
+            self.assertEqual(ops, [(pline, pch + 2, 2), (line, ch, 2)])
+        finally:
+            self.restore()
+
     # -- completion ---------------------------------------------------------
 
     def completion_at(self, text, needle, delta):

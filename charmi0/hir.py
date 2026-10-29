@@ -66,7 +66,18 @@ explicit; lowering never has to consult the AST or re-derive types:
   ``@recursive(max_depth = N)`` (the result is an error union whose error
   type has a payload-less ``StackExhausted``; no parameter is linear), and
   ``HExtern.stack_hint`` an extern's ``@stack_hint(N)``; the body needs
-  nothing new (lowering adds the prologue).
+  nothing new (lowering adds the prologue);
+* phase 2.3 (decisions D-133): a pipeline ``lhs |> rhs`` is the ``HBlock``
+  ``{ let _ = lhs; rhs }`` whose ``end_span`` is the ``|>`` token: the
+  hidden local is an ``HLocal`` with ``topic`` set, and each ``_`` of
+  ``rhs`` an ``HLocalRef`` to it (a ``&mut`` place on the left is bound as
+  the reborrow ``HAddrOf(HDeref(place), mut=True)``).  A literal ``lhs``
+  (an integer, float or bool constant) needs no local: every ``_`` read is
+  a copy of the literal and the pipeline is ``rhs`` itself, listed in
+  ``HProgram.literal_topics``; when ``_`` is borrowed it gets the hidden
+  local after all, and a place-shaped ``rhs`` is still wrapped in the
+  ``HBlock`` (with no statements), since a pipeline is never a place
+  (decisions D-134).
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
@@ -99,6 +110,12 @@ class HLocal:
     span: Span  # where the binding was introduced (for "created here" labels)
     is_param: bool = False
     id: int = -1  # assigned by sema, unique within the function
+    # The hidden local of a pipeline ``lhs |> rhs`` (phase 2.3, spec 2
+    # "Pipelines", decisions D-133): named ``_``, bound to ``lhs`` by the
+    # ``HLet`` of the ``HBlock`` the pipeline is; every ``_`` of ``rhs`` is
+    # an ``HLocalRef`` to it.  No source name can refer to a local named
+    # ``_`` otherwise (a parameter or ``var`` named ``_`` binds no name).
+    topic: bool = False
 
     def __repr__(self) -> str:
         return f"<local {self.name}#{self.id}: {self.ty}>"
@@ -182,6 +199,14 @@ class HProgram:
     # an array's end: the element does not exist, decisions D-119): the
     # P005 is then the only error, but the HIR cannot be lowered.
     lowerable: bool = True
+    # The pipelines ``lhs |> rhs`` whose topic is a constant (a literal left
+    # operand, or one that folds to a literal: spec 2 "Pipelines", decisions
+    # D-133, D-134), for tools: (the ``|>`` token, the literal --
+    # ``HIntLit`` / ``HFloatLit`` / ``HBoolLit``, ``comptime_int`` /
+    # ``comptime_float`` when untyped).  Such a pipeline usually leaves no
+    # trace in the HIR (its ``_``s are copies of the literal, often folded
+    # away), so the language server's hover learns the topic here.
+    literal_topics: list[tuple[Span, HExpr]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

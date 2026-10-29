@@ -26,7 +26,10 @@ destructure`` (D-087).  Phase 2e adds ``fn`` types and function values with
 indirect calls (D-090), closures with explicit captures, closure-converted
 into a struct value plus a call function (D-091), linear closures and L009
 (D-092), borrow captures (D-093), calls of values with a ``call`` method
-(D-094) and the ``map`` / ``map_err`` helpers (D-095).
+(D-094) and the ``map`` / ``map_err`` helpers (D-095).  Phase 2.3 adds
+pipelines ``lhs |> rhs`` with the topic ``_`` (``check_pipeline``,
+``topic_ref``; T033-T035, D-133; N015, borrowed literal topics and topics
+in types, D-134).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -496,6 +499,49 @@ def nominal_members(t: T.Type) -> list[Member]:
 
 def is_nominal(t: T.Type | None) -> bool:
     return isinstance(t, T.StructType) or isinstance(t, T.EnumType)
+
+
+class TopicCtx:
+    """The topic of a pipeline ``lhs |> rhs`` whose right-hand side is being
+    checked (spec 2 "Pipelines"; decisions D-133): what ``_`` denotes there.
+    ``local`` is the hidden local ``_`` (``hir.HLocal.topic``) the pipeline
+    binds ``lhs`` to; ``literal`` a literal ``lhs`` that every ``_`` read
+    copies instead (a local only if ``_`` is borrowed, D-134); neither when
+    ``lhs`` failed or diverges, so that ``_`` is an error expression (no
+    cascade).  ``uses`` counts the ``_``s that referred to it -- also from
+    a closure body, where each is T035 -- so a right-hand side with none is
+    T033.  ``op_span`` is the ``|>`` token, ``lhs_text`` the left
+    operand's source (for helps)."""
+
+    def __init__(self, op_span: Span, lhs_text: str):
+        self.op_span = op_span
+        self.lhs_text = lhs_text
+        self.lhs_span = op_span  # the left operand (set by ``check_pipeline``)
+        self.local: hir.HLocal | None = None
+        self.literal: hir.HExpr | None = None
+        # A literal topic that is borrowed (``&_``) gets its hidden local
+        # after all, bound to ``init`` (``literal_topic_place``, D-134).
+        self.init: hir.HExpr | None = None
+        self.defer_depth = 0  # the ``BodyChecker.defer_depth`` of the pipeline
+        self.uses = 0
+
+
+def copy_literal(h: hir.HExpr, span: Span) -> hir.HExpr:
+    """A fresh copy of the literal ``h`` (an ``HIntLit`` / ``HFloatLit`` /
+    ``HBoolLit``) at ``span``: a literal pipeline topic at one ``_`` (D-133)."""
+    if isinstance(h, hir.HIntLit):
+        return hir.HIntLit(h.ty, span, h.value, h.is_char)
+    if isinstance(h, hir.HFloatLit):
+        return hir.HFloatLit(h.ty, span, h.value)
+    assert isinstance(h, hir.HBoolLit)
+    return hir.HBoolLit(h.ty, span, h.value)
+
+
+def is_literal_topic(h: hir.HExpr) -> bool:
+    """A pipeline's left operand that needs no hidden local (D-133): an
+    integer, float or bool constant, whose copies are indistinguishable
+    from one evaluation of it."""
+    return isinstance(h, hir.HIntLit) or isinstance(h, hir.HFloatLit) or isinstance(h, hir.HBoolLit)
 
 
 class CaptureEntry:
@@ -1061,6 +1107,15 @@ class Checker:
         # False once an error was left to a P005 already reported for a
         # constant index past an array's end (``hir.HProgram.lowerable``).
         self.lowerable = True
+        # The constant topics of the pipelines checked (``hir.HProgram.
+        # literal_topics``, decisions D-134): (the `|>` token, the literal).
+        self.literal_topics: list[tuple[Span, hir.HExpr]] = []
+        # While a body evaluates a type (``BodyChecker.eval_type`` /
+        # ``type_path``): its pipelines and closure topic, which the
+        # array lengths and `Range` bounds in the type see, so that `_`
+        # there is that topic (a literal folds; D-134).
+        self.type_topics: list["TopicCtx"] = []
+        self.type_closure_topic: "TopicCtx | None" = None
         # Consts whose cycle was reported (T018): one error per cycle, even
         # though the type evaluator may look at the cyclic name twice.
         self.cycle_reported: set[str] = set()
@@ -1202,7 +1257,7 @@ class Checker:
                 externs.append(esym.hext)
         return hir.HProgram(functions=functions, externs=externs, structs=list(self.structs),
                             main=self.main, link_libs=list(self.link_libs), enums=list(self.enums),
-                            lowerable=self.lowerable)
+                            lowerable=self.lowerable, literal_topics=list(self.literal_topics))
 
     def collect_module_fns(self, ms: R.ModuleScope) -> None:
         """The fns and externs of module ``ms``, in source order."""
@@ -1566,7 +1621,7 @@ class Checker:
                 self.error("T015", f"only `fn` and `const` declarations are supported inside a {what} body",
                            d.span)
                 continue
-            if not R.check_definable_name(name, name_span, self.diags):
+            if not R.check_item_name(name, name_span, self.diags):
                 continue
             if name in first_span:
                 R.report_duplicate(name, name_span, first_span[name], self.diags)
@@ -1594,7 +1649,7 @@ class Checker:
             if v.name in first_span:
                 R.report_duplicate(v.name, v.name_span, first_span[v.name], self.diags)
                 continue
-            if not R.check_definable_name(v.name, v.name_span, self.diags):
+            if not R.check_item_name(v.name, v.name_span, self.diags):
                 continue
             first_span[v.name] = v.name_span
             et.variants.append(T.EnumVariant(v.name, None, v.name_span))
@@ -1726,6 +1781,8 @@ class Checker:
         D-105); None if there is none.  A name two on-demand imports supply
         is N012 at ``span`` (once; a probe passes None) and an
         ``ErrorSymbol``, so its uses are silently erroneous."""
+        if name == "_":
+            return None  # `_` is never a name (decisions D-133; N015, D-134)
         cands = R.lookup_unqualified(self.scope, name)
         if len(cands) == 0:
             return None
@@ -2315,6 +2372,7 @@ class Checker:
         bc = BodyChecker(self, None, None, owner, True)
         if scope is not None:
             bc.scope = R.LocalScope(scope)
+            bc.see_type_topics()
         h = bc.operand_value(e, None)
         if is_err(h.ty):
             return None
@@ -2385,6 +2443,7 @@ class Checker:
         bc = BodyChecker(self, None, None, owner, True)
         if scope is not None:
             bc.scope = R.LocalScope(scope)
+            bc.see_type_topics()
         h = bc.operand_value(e, T.USIZE)
         if is_err(h.ty):
             return -1
@@ -2473,9 +2532,11 @@ class Checker:
             if p.is_comptime:
                 self.error("T015", "`comptime` parameters arrive in phase 4", p.span)
             ty = self.eval_type(p.ty, owner, None)
-            if p.name not in self.sig_params:
+            if p.name not in self.sig_params and p.name != "_":
                 self.sig_params[p.name] = ty
-            if p.name in seen:
+            if p.name == "_":
+                pass  # an unnamed parameter: `_` binds no name (D-133)
+            elif p.name in seen:
                 R.report_duplicate(p.name, p.name_span, seen[p.name], self.diags)
             else:
                 R.check_definable_name(p.name, p.name_span, self.diags)
@@ -3155,6 +3216,17 @@ class BodyChecker:
         # captures to (read-only like every capture).
         self.closure_struct: T.StructType | None = None
         self.capture_locals: set[hir.HLocal] = set()
+        # The pipelines whose right-hand side is being checked, innermost
+        # last (decisions D-133): `_` is the topic of the last one.  In a
+        # closure body, ``closure_topic`` is the topic of the pipeline whose
+        # right-hand side the closure is written in (None: none), so a `_`
+        # there is T035 rather than T034.
+        self.topics: list[TopicCtx] = []
+        self.closure_topic: TopicCtx | None = None
+        # The ``defer_depth`` at which each pipeline's hidden local was made:
+        # a `defer` body mentions the linear `_` of a pipeline around it
+        # (L010), not that of one written in it (decisions D-134).
+        self.topic_depth: dict[hir.HLocal, int] = {}
         # The call whose result may mention an inferred error set that is
         # still being inferred (decisions D-124): the operand of a `?`, or a
         # call whose value is this `!T` function's result.
@@ -3184,16 +3256,40 @@ class BodyChecker:
         return local
 
     def eval_type(self, e: ast.Expr) -> T.Type:
+        saved = self.lend_type_topics()
         t = self.c.eval_type(e, self.owner, self.scope)
+        self.c.type_topics = saved[0]
+        self.c.type_closure_topic = saved[1]
         if not self.c.ensure_error_sets(t, e.span, False):
             return ERR
         return t
 
     def type_path(self, e: ast.Expr) -> T.Type | None:
+        saved = self.lend_type_topics()
         t = self.c.type_path(e, self.owner, self.scope)
+        self.c.type_topics = saved[0]
+        self.c.type_closure_topic = saved[1]
         if t is not None and not self.c.ensure_error_sets(t, e.span, False):
             return ERR
         return t
+
+    def lend_type_topics(self) -> tuple[list["TopicCtx"], "TopicCtx | None"]:
+        """Let the type about to be evaluated see this body's pipelines (an
+        array length or `Range` bound in it is checked by a constant
+        ``BodyChecker``, ``see_type_topics``): `_` there is the topic of the
+        pipeline whose right-hand side holds the type (D-134).  Returns the
+        previous ones, which the caller restores."""
+        saved = (self.c.type_topics, self.c.type_closure_topic)
+        self.c.type_topics = self.topics
+        self.c.type_closure_topic = self.closure_topic
+        return saved
+
+    def see_type_topics(self) -> None:
+        """A constant checker of an array length or `Range` bound written in
+        a body: `_` refers to the topics of the type's place (D-134)."""
+        for t in self.c.type_topics:
+            self.topics.append(t)
+        self.closure_topic = self.c.type_closure_topic
 
     def own_error_set(self) -> T.EnumType | None:
         """The inferred error set of the function being checked (it returns
@@ -3315,7 +3411,8 @@ class BodyChecker:
         assert self.hfn is not None
         for p in self.hfn.params:
             self.c.ensure_error_sets(p.ty, p.span, False)  # `e: parse.Error` (D-124)
-            self.scope.define(p.name, p)
+            if p.name != "_":  # `_` binds no name (D-133)
+                self.scope.define(p.name, p)
         # The sets the declared result type names (`fn m() parse.Error!u32`)
         # are resolved before the body builds their values; a `!T`
         # function's own set is the one it infers (only its `T` is looked
@@ -3943,6 +4040,8 @@ class BodyChecker:
 
     def check_name(self, e: ast.Name) -> hir.HExpr:
         name = e.ident
+        if name == "_":
+            return self.topic_ref(e.span)
         entry = self.scope.lookup(name)
         if isinstance(entry, hir.HLocal):
             if self.const_mode:
@@ -4154,6 +4253,9 @@ class BodyChecker:
             # Its value is this `!T` function's result: a `!T` callee whose
             # set is still being inferred is fine (D-124).
             self.pending_call = e
+        if isinstance(callee, ast.Name) and callee.ident == "_":
+            # `x |> _(1)`: the topic is called (D-133).
+            return self.call_value(e, self.check_name(callee))
         if isinstance(callee, ast.Name):
             entry = self.scope.lookup(callee.ident)
             sym = self.c.lookup_name(callee.ident, callee.span)
@@ -4368,6 +4470,9 @@ class BodyChecker:
         """The value a capture stores in the closure: the variable itself
         (moved or copied), ``&x`` or ``&mut x`` (spec 3.3), checked like
         those expressions where the closure is written."""
+        if cap.name == "_":
+            self.report_topic_capture(name_span)
+            return self.err_expr(cap.span)
         entry = self.scope.lookup(cap.name)
         if not is_value_entry(entry):
             if entry is None and self.c.lookup_name(cap.name, None) is None:
@@ -4433,7 +4538,9 @@ class BodyChecker:
             first = pnames.get(p.name)
             if first is None:
                 first = names.get(p.name)
-            if first is not None:
+            if p.name == "_":
+                pass  # an unnamed parameter: `_` binds no name (D-133)
+            elif first is not None:
                 R.report_duplicate(p.name, p.name_span, first, self.diags)
             else:
                 R.check_definable_name(p.name, p.name_span, self.diags)
@@ -4493,6 +4600,7 @@ class BodyChecker:
             bc.unsafe_depth = 1
             cfn.unsafe_context = True  # its calls are written in `unsafe` code (D-127)
         bc.closure_struct = st
+        bc.closure_topic = self.enclosing_topic()
         root = self.closure_scope()
         bc.scope = root
         binds: list[hir.HPattern] = []
@@ -4514,7 +4622,8 @@ class BodyChecker:
         for name in failed:
             root.define(name, R.ConstValue("error", ERR))
         for pl in plocals:
-            root.define(pl.name, pl)
+            if pl.name != "_":  # `_` binds no name (D-133)
+                root.define(pl.name, pl)
         body = bc.check_block(e.body, ret)
         if kind == "value" and self_local is not None:
             # A linear closure owns its captures: the call first takes the
@@ -5116,6 +5225,8 @@ class BodyChecker:
                 return None
             if h.local.is_param:
                 return f"`{h.local.name}` is a parameter (parameters are immutable)"
+            if h.local.topic:
+                return "`_` is the value of a pipeline, which is immutable"
             return f"`{h.local.name}` is not declared with `var`"
         cap = capture_field_name(h)
         if cap is not None:
@@ -5211,6 +5322,9 @@ class BodyChecker:
                 return (f"parameters cannot be `var`: bind a mutable copy (`var {name} = {name}`), "
                         f"or take the parameter as `&mut {h.local.ty}` to change the caller's value "
                         "(decisions D-014)")
+            if h.local.topic:
+                return ("the value of a pipeline is bound like a `let`: bind it with `var v = ...` to change it, "
+                        "or pipe a mutable borrow (`&mut v |> ...`) to change `v` through `_` (decisions D-133)")
             return f"declare `{name}` with `var` (decisions D-014)"
         if isinstance(h, hir.HField) and isinstance(h.base.ty, T.SliceType):
             return "a slice's `ptr` and `len` cannot be changed; make a new slice instead (decisions D-058)"
@@ -5877,7 +5991,14 @@ class BodyChecker:
         hint = None
         if isinstance(expected, T.RefType):
             hint = expected.pointee
-        h = self.check_expr(e.operand, hint)
+        inner = unparen(e.operand)
+        if (isinstance(inner, ast.Name) and inner.ident == "_" and len(self.topics) > 0
+                and self.topics[len(self.topics) - 1].literal is not None):
+            # `5 |> f(&_)`: the borrow is of the pipeline's one (immutable)
+            # value, its hidden local (decisions D-134).
+            h = self.literal_topic_place(self.topics[len(self.topics) - 1], inner.span, hint)
+        else:
+            h = self.check_expr(e.operand, hint)
         if is_err(h.ty):
             return self.err_expr(e.span)
         h = self.materialize(h, hint)
@@ -5939,6 +6060,8 @@ class BodyChecker:
             return self.check_repeat(e, expected)
         if op == "??":
             return self.check_coalesce(e, op_span, expected)
+        if op == "|>":
+            return self.check_pipeline(e, op_span, expected)
         if op in CMP_OPS:
             lhs, rhs = self.cmp_operands(e.lhs, e.rhs, op, op_span)
             return self.binary_op(op, lhs, rhs, e.span, op_span, None)
@@ -7348,14 +7471,15 @@ class BodyChecker:
         self.defer_kws.pop()
         self.defer_depth -= 1
         self.defer_loop_base = saved_base
-        self.report_linear_mentions(body, kw, set())
+        self.report_linear_mentions(body, kw, set(), self.defer_depth + 1)
         # The enclosing block now has a pending defer: a jump out of it
         # inside a `defer` body is T025 (decisions D-082).
         if len(self.block_defers) > 0:
             self.block_defers[len(self.block_defers) - 1] = kw
         return hir.HDefer(s.span, body)
 
-    def report_linear_mentions(self, h: hir.HExpr, defer_kw: Span, seen: set[tuple[int, int]]) -> None:
+    def report_linear_mentions(self, h: hir.HExpr, defer_kw: Span, seen: set[tuple[int, int]],
+                               depth: int) -> None:
         """L010 at every outermost expression of a linear type in a `defer`
         body: names of linear locals and parameters (also as the base of a
         field read or a borrow: `t.id`, `&t`) and any other linear value
@@ -7363,12 +7487,19 @@ class BodyChecker:
         `&r.inner`, the scrutinee `*o` of a by-reference `match`) is not a
         mention: only the free reference is (decisions D-082).  Each span is
         reported once (`t.id |= 1` reads and writes the same `t.id`).
-        Nested `defer` statements report their own."""
+        Nested `defer` statements report their own.  ``depth`` is the
+        ``defer_depth`` of the body: the ``_`` of a pipeline written in it
+        (its hidden local made at ``depth`` or deeper) is not reported, its
+        left operand is; the ``_`` of a pipeline around the `defer` (a
+        `defer` in a right-hand side) is a mention like any local
+        (decisions D-133, D-134)."""
         if is_err(h.ty):
             return
         if T.is_linear(h.ty):
+            if isinstance(h, hir.HLocalRef) and h.local.topic and self.topic_depth.get(h.local, 0) >= depth:
+                return  # a pipeline in the body: its linear left operand was reported (D-133)
             if through_reference(h):
-                self.report_mentions_in_place(h, defer_kw, seen)
+                self.report_mentions_in_place(h, defer_kw, seen, depth)
                 return
             key = (h.span.start, h.span.end) if h.span is not None else (-1, -1)
             if key in seen:
@@ -7381,29 +7512,30 @@ class BodyChecker:
                 if isinstance(st, hir.HDefer):
                     continue
                 for c in hir.stmt_children(st):
-                    self.report_linear_mentions(c, defer_kw, seen)
+                    self.report_linear_mentions(c, defer_kw, seen, depth)
             if h.tail is not None:
-                self.report_linear_mentions(h.tail, defer_kw, seen)
+                self.report_linear_mentions(h.tail, defer_kw, seen, depth)
             return
         for c in hir.expr_children(h):
-            self.report_linear_mentions(c, defer_kw, seen)
+            self.report_linear_mentions(c, defer_kw, seen, depth)
 
-    def report_mentions_in_place(self, h: hir.HExpr, defer_kw: Span, seen: set[tuple[int, int]]) -> None:
+    def report_mentions_in_place(self, h: hir.HExpr, defer_kw: Span, seen: set[tuple[int, int]],
+                                 depth: int) -> None:
         """The parts of a place behind a reference that are evaluated as
         values: the reference expression itself and any index."""
         cur = h
         while True:
             if isinstance(cur, hir.HDeref):
-                self.report_linear_mentions(cur.base, defer_kw, seen)
+                self.report_linear_mentions(cur.base, defer_kw, seen, depth)
                 return
             if isinstance(cur, hir.HIndex):
-                self.report_linear_mentions(cur.index, defer_kw, seen)
+                self.report_linear_mentions(cur.index, defer_kw, seen, depth)
                 cur = cur.base
                 continue
             if isinstance(cur, hir.HField):
                 cur = cur.base
                 continue
-            self.report_linear_mentions(cur, defer_kw, seen)
+            self.report_linear_mentions(cur, defer_kw, seen, depth)
             return
 
     def report_linear_mention(self, h: hir.HExpr, defer_kw: Span) -> None:
@@ -7423,7 +7555,7 @@ class BodyChecker:
         `defer` body (`ts.len` of a linear array names `ts`, D-082): the
         walk over the finished body would not see it."""
         if self.defer_depth > 0 and len(self.defer_kws) > 0:
-            self.report_linear_mentions(h, self.defer_kws[len(self.defer_kws) - 1], set())
+            self.report_linear_mentions(h, self.defer_kws[len(self.defer_kws) - 1], set(), self.defer_depth)
 
     def check_loop(self, e: ast.Loop, expected: T.Type | None) -> hir.HExpr:
         node = hir.HLoop(T.NEVER, e.span, None, kw_span(e.span, 4))  # type: ignore[arg-type]
@@ -7607,7 +7739,7 @@ class BodyChecker:
         return []
 
     def check_local_const(self, decl: ast.ConstDecl) -> None:
-        if not R.check_definable_name(decl.name, decl.name_span, self.diags):
+        if not R.check_item_name(decl.name, decl.name_span, self.diags):
             return
         init = unparen(decl.value)
         if isinstance(init, ast.StructType):
@@ -7763,7 +7895,8 @@ class BodyChecker:
             ty = ann
         R.check_definable_name(s.name, s.name_span, self.diags)
         local = self.new_local(s.name, ty, True, s.name_span)
-        self.scope.define(s.name, local)
+        if s.name != "_":  # `var _ = e` binds no name (D-133)
+            self.scope.define(s.name, local)
         return hir.HLet(s.span, hir.HPatBind(s.name_span, ty, local), init)
 
     # -- patterns (decisions D-015, D-059, D-068, D-069, D-070) ---------------
@@ -8808,14 +8941,233 @@ class BodyChecker:
         self.error("T028", f"`??` needs an option `?T` on its left, found `{vt}`", op_span,
                    label=f"`{vt}` is not an option", secondary=sec, help=help)
 
+    # -- pipelines (spec 2 "Pipelines"; decisions D-133) --------------------
+
+    def check_pipeline(self, e: ast.Binary, op_span: Span, expected: T.Type | None) -> hir.HExpr:
+        """``lhs |> rhs``: ``lhs`` is evaluated once, into the hidden local
+        ``_`` (``hir.HLocal.topic``), then ``rhs`` with each ``_`` referring
+        to it; the value is ``rhs``'s.  The HIR is the block ``{ let _ =
+        lhs; rhs }`` whose ``end_span`` is the ``|>`` token, so linearity,
+        borrows, ranges and ``?`` see an ordinary local that goes out of
+        scope there (L001 / B003 at the ``|>``).  ``lhs`` is bound like a
+        call argument: a copyable value is copied, a linear one moved (L007,
+        L011 as for any move), and a place holding a ``&mut`` reborrowed
+        (D-006), so ``r |> f(_)`` is ``f(r)``.  A literal ``lhs`` (integer,
+        float, bool constant) needs no local where ``_`` is read: each such
+        ``_`` is a copy of it, so ``200 |> f(_)`` passes ``200`` to a ``u8``
+        parameter and pipelines work in constants; a borrow ``&_`` / ``&mut
+        _`` makes the hidden local after all (``literal_topic_place``), so
+        the topic stays one immutable value (D-134).  ``rhs`` is checked
+        like a block's tail with the pipeline's expected type, and the
+        pipeline is a value, never a place.  ``rhs`` must use ``_`` (T033);
+        ``_`` refers to the nearest pipeline whose right-hand side contains
+        it (``a |> (_ |> g(_))``: the first ``_`` is ``a``)."""
+        topic = TopicCtx(op_span, source_text(e.lhs.span))
+        topic.lhs_span = e.lhs.span
+        topic.defer_depth = self.defer_depth
+        v = self.check_expr(e.lhs, None)
+        stmts: list[hir.HStmt] = []
+        failed = is_err(v.ty) or is_never(v.ty)
+        if failed:
+            pass  # `_` is an error expression: the rhs is only checked
+        elif is_literal_topic(v):
+            topic.literal = v
+            self.c.literal_topics.append((op_span, v))
+        elif self.const_mode or self.hfn is None:
+            self.error("T015", "this pipeline is not a compile-time constant", e.lhs.span,
+                       label="not a constant",
+                       help="in a constant, the left operand of `|>` must be a literal or a constant "
+                            "(decisions D-133)")
+            failed = True
+        else:
+            v = self.pipe_operand(v)
+            if is_err(v.ty):
+                failed = True
+            else:
+                local = self.new_local("_", v.ty, False, e.lhs.span)
+                local.topic = True
+                topic.local = local
+                self.topic_depth[local] = self.defer_depth
+                stmts.append(hir.HLet(e.lhs.span, hir.HPatBind(e.lhs.span, v.ty, local), v))
+        errors_before = self.diags.error_count()
+        self.topics.append(topic)
+        h = self.check_expr(e.rhs, expected)
+        self.topics.pop()
+        if topic.uses == 0 and self.diags.error_count() == errors_before:
+            self.report_unused_topic(e, op_span)
+            return self.err_expr(e.span)
+        if failed:
+            if is_never(v.ty):
+                return v  # the left operand diverges, so does the pipeline (D-063)
+            return self.err_expr(e.span)
+        if topic.literal is not None:
+            if topic.local is None and not hir.is_place(h):
+                return h  # every `_` was the literal itself: the pipeline is `rhs`
+            if topic.local is not None and topic.init is not None:
+                # A borrow of `_` made the hidden local (D-134).
+                stmts.append(hir.HLet(e.lhs.span, hir.HPatBind(e.lhs.span, topic.local.ty, topic.local),
+                                      topic.init))
+            # `0 |> xs[_]` is a place: as a block, the pipeline is its value.
+        # The block's tail, exactly as `check_block` checks one.
+        h = self.use_value_as(h, expected)
+        ty = h.ty
+        if is_err(h.ty):
+            return self.err_expr(e.span)
+        if is_never(h.ty):
+            ty = T.NEVER
+        elif expected is not None:
+            h = self.coerce(h, expected)
+            ty = expected
+        else:
+            h = self.materialize(h, None)
+            ty = h.ty
+        return hir.HBlock(ty, e.span, stmts, h, op_span, False)
+
+    def pipe_operand(self, v: hir.HExpr) -> hir.HExpr:
+        """The value a pipeline binds its topic to (decisions D-133): like a
+        call argument, a place holding a ``&mut`` is reborrowed (``&mut
+        *r``, D-006; it needs unique access, T006 as for an argument, D-014),
+        anything else is used by value (copied, or moved out: L007 / L011);
+        a ``comptime_int`` becomes an ``i32`` (D-003)."""
+        vt = v.ty
+        if hir.is_place(v) and isinstance(vt, T.RefType) and vt.mut:
+            reason = self.unique_reason(v)
+            if reason is not None:
+                self.error("T006", f"cannot reborrow `{path_str(v)}` for this pipeline", v.span,
+                           label=reason, help=self.mutability_help(hir.HDeref(vt.pointee, v.span, v)))
+            return hir.HAddrOf(vt, v.span, hir.HDeref(vt.pointee, v.span, v), True)
+        v = self.use_value(v)
+        return self.materialize(v, None)
+
+    def topic_ref(self, span: Span) -> hir.HExpr:
+        """``_`` in an expression (spec 2 "Pipelines"; decisions D-133): the
+        topic of the nearest enclosing pipeline -- its hidden local, or a
+        copy of its literal.  ``_`` never names a binding.  In a closure body
+        inside a right-hand side it is T035 (captures are explicit, spec
+        3.3); anywhere else T034."""
+        if len(self.topics) > 0:
+            t = self.topics[len(self.topics) - 1]
+            t.uses += 1
+            if t.literal is not None:
+                return copy_literal(t.literal, span)  # also when a borrow made the local (D-134)
+            if t.local is not None:
+                if self.const_mode:
+                    self.error("T015", "`_` is a runtime value here, not a compile-time constant", span,
+                               label="not a constant",
+                               help="the value of this pipeline is known only when it runs; a type or "
+                                    "constant can use `_` only when the left operand is a literal or "
+                                    "constant (decisions D-134)")
+                    return self.err_expr(span)
+                return hir.HLocalRef(t.local.ty, span, t.local)
+            return self.err_expr(span)
+        if self.closure_topic is not None:
+            t = self.closure_topic
+            t.uses += 1
+            self.error("T035", "`_` cannot be used inside a closure in the right-hand side of a pipeline", span,
+                       label="the pipeline's value is not captured by this closure",
+                       secondary=[Label(t.op_span, "the pipeline whose value `_` would be")],
+                       help=self.topic_capture_help(t))
+            return self.err_expr(span)
+        self.error("T034", "`_` is not a value outside the right-hand side of a pipeline", span,
+                   label="`_` is not a variable",
+                   help="`_` is the value of a pipeline in its right-hand side, as in `x |> f(_)` (spec 2 "
+                        "\"Pipelines\"); elsewhere it only discards a value (`_ = expr`) or matches anything "
+                        "in a pattern (decisions D-133)")
+        return self.err_expr(span)
+
+    def literal_topic_place(self, t: TopicCtx, span: Span, hint: T.Type | None) -> hir.HExpr:
+        """The literal topic ``t`` at a ``_`` that is borrowed (``&_``,
+        ``&mut _``; decisions D-134): the pipeline's hidden local, made on
+        the first borrow and bound to the literal (typed by ``hint``, the
+        pointee the borrow is expected to have, else as ``let`` types it,
+        D-003), so the topic stays one immutable value: ``&mut _`` is T006
+        and ``&_`` lives until the ``|>`` (B003 if it escapes), as for any
+        other left operand.  Reading ``_`` still copies the literal."""
+        t.uses += 1
+        if t.local is None:
+            assert t.literal is not None
+            init = self.materialize(copy_literal(t.literal, span), hint)
+            if is_err(init.ty):
+                return self.err_expr(span)
+            if is_literal_topic(init):
+                init = copy_literal(init, t.lhs_span)
+            local = self.new_local("_", init.ty, False, t.lhs_span)
+            local.topic = True
+            self.topic_depth[local] = t.defer_depth
+            t.local = local
+            t.init = init
+        return hir.HLocalRef(t.local.ty, span, t.local)
+
+    def enclosing_topic(self) -> TopicCtx | None:
+        """The topic a `_` here would refer to, seen from a closure written
+        here: the innermost pipeline's, else the one around this closure."""
+        if len(self.topics) > 0:
+            return self.topics[len(self.topics) - 1]
+        return self.closure_topic
+
+    def topic_capture_help(self, t: TopicCtx) -> str:
+        """T035's help: bind the piped value with `let` and capture it."""
+        lhs = t.lhs_text
+        if "\n" in lhs or len(lhs) > 40:
+            lhs = "..."
+        return (f"a closure sees only its explicit captures (spec 3.3): bind the value first, `let v = {lhs}`, "
+                "and capture it, `fn |v| ...` (decisions D-133)")
+
+    def report_topic_capture(self, span: Span) -> None:
+        """``fn |_| ...``: `_` is never a variable; inside a right-hand side
+        the topic cannot be captured either (T035), elsewhere T034."""
+        t = self.enclosing_topic()
+        if t is None:
+            self.error("T034", "`_` is not a variable, so it cannot be captured", span,
+                       label="not a variable",
+                       help="`_` is the value of a pipeline in its right-hand side (spec 2 \"Pipelines\"); "
+                            "a closure captures local variables by name (decisions D-091, D-133)")
+            return
+        t.uses += 1
+        self.error("T035", "the value `_` of a pipeline cannot be captured by a closure", span,
+                   label="`_` is not a variable",
+                   secondary=[Label(t.op_span, "the pipeline whose value `_` is")],
+                   help=self.topic_capture_help(t))
+
+    def report_unused_topic(self, e: ast.Binary, op_span: Span) -> None:
+        """T033: the right-hand side of ``e`` has no ``_``, so the piped value
+        would be dropped (or silently ignored)."""
+        rhs = unparen(e.rhs)
+        help = ("write `_` where the value goes, e.g. `x |> f(_)` or `x |> f(a, _)`: `|>` never passes the "
+                "value as an argument by itself (no currying, spec 1; decisions D-133)")
+        text = source_text(rhs.span)
+        short = "\n" not in text and len(text) <= 40
+        if (isinstance(rhs, ast.Name) or isinstance(rhs, ast.Field)) and short:
+            help = (f"to call `{text}` with the value, write `|> {text}(_)` (no currying, spec 1; "
+                    "decisions D-133)")
+        elif isinstance(rhs, ast.Call) and short:
+            callee = source_text(rhs.callee.span)
+            args = "_"
+            if len(rhs.args) > 0:
+                args = "_, ..."
+            help = (f"write `_` where the value goes, e.g. `|> {callee}({args})`: `|>` never passes the value "
+                    "as an argument by itself (no currying, spec 1; decisions D-133)")
+        self.error("T033", "the right-hand side of this `|>` does not use `_`", op_span,
+                   label="the piped value would be dropped",
+                   secondary=[Label(e.rhs.span, "no `_` in here")], help=help)
+
     def check_assign(self, s: ast.Assign) -> list[hir.HStmt]:
         tgt = s.target
         if isinstance(tgt, ast.Name) and tgt.ident == "_":
             # `_ = expr` is an explicit discard (D-040, spec 9.6): the value is
             # dropped like an expression statement's (L006 if linear).
             if s.op != "=":
-                self.error("T005", f"`_` is not a place: `_ {s.op} ...` cannot assign to it", tgt.span,
-                           label="`_` only discards a value", help="write `_ = expr` to discard a value")
+                if len(self.topics) > 0:
+                    # In a pipeline's right-hand side `_` is its value, which
+                    # is immutable; `_ = e` stays the discard (D-133).
+                    self.topics[len(self.topics) - 1].uses += 1
+                    self.error("T005", f"cannot assign to `_`: `_ {s.op} ...` would change the value of a pipeline",
+                               tgt.span, label="`_` is the value of a pipeline, which is immutable",
+                               help="bind the value with `var v = ...` to change it, or pipe a mutable borrow "
+                                    "(`&mut v |> ...`) and assign through it (`*_ += 1`) (decisions D-133)")
+                else:
+                    self.error("T005", f"`_` is not a place: `_ {s.op} ...` cannot assign to it", tgt.span,
+                               label="`_` only discards a value", help="write `_ = expr` to discard a value")
                 self.expr_infer(s.value)
                 return []
             h = self.check_expr(s.value, None)

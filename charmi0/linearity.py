@@ -462,6 +462,31 @@ class FnState:
 # The checker
 
 
+def span_text(span: Span | None) -> str:
+    """The source text of ``span`` ("" without one)."""
+    if span is None:
+        return ""
+    return span.file.text[span.start:span.end]
+
+
+def is_simple_path(text: str) -> bool:
+    """``t`` or ``s.inner.t``: a place written as a name and field names,
+    on one line and short (for helps that quote it)."""
+    if text == "" or len(text) > 40 or text[0].isdigit():
+        return False
+    after_dot = True
+    for ch in text:
+        if ch == ".":
+            if after_dot:
+                return False
+            after_dot = True
+        elif ch.isalnum() or ch == "_":
+            after_dot = False
+        else:
+            return False
+    return not after_dot
+
+
 class _FnChecker:
     def __init__(self, fn: cir.Function, diags: Diagnostics):
         self.fn = fn
@@ -470,7 +495,13 @@ class _FnChecker:
         self.reported: set[tuple[str, int, Span | None]] = set()
         self.tracked: list[Tracked] = []
         self.index_of: dict[int, int] = {}
+        # The left operands of this fn's pipelines (the spans of their
+        # hidden locals `_`, D-133): a value moved there was moved into a
+        # pipeline, which L002 explains (D-134).
+        self.topic_spans: set[tuple[int, int]] = set()
         for loc in fn.locals:
+            if loc.topic and loc.span is not None:
+                self.topic_spans.add((loc.span.start, loc.span.end))
             linear = T.is_linear(loc.ty)
             if linear or T.is_affine(loc.ty):
                 tr = Tracked(len(self.tracked), loc, linear)
@@ -646,7 +677,15 @@ class _FnChecker:
                            help="a closure that captures a linear value by move is linear: its call consumes "
                                 "it, so it can be called only once (spec 3.3; decisions D-092)")
                 return False
-        self.error("L002", tr, span, msg, label=label, extra=extra)
+        help = None
+        moved = st.moved_at[ti][bad] if row[bad] == MOVED else None
+        if moved is not None and (moved.start, moved.end) in self.topic_spans:
+            # `let a = t |> _.peek()` then `t.redeem()` (D-134).
+            what = span_text(moved)
+            help = (f"`{what}` was moved into the `_` of a pipeline (the left operand of `|>` is taken by "
+                    f"value); to keep using `{what}`, pipe a borrow, `&{what} |> ...`, when the right-hand "
+                    "side only reads it (decisions D-133, D-134)")
+        self.error("L002", tr, span, msg, label=label, extra=extra, help=help)
         return False
 
     def use_operand(self, st: FnState, op: cir.Operand, span: Span | None,
@@ -1013,6 +1052,16 @@ class _FnChecker:
         if tr.nodes[0].in_closure:
             help = ("call " + self.name_of(tr, 0) + " before this point: a linear closure is consumed by "
                     "its call (decisions D-092)")
+        elif tr.local.topic and span is not None and span.file.text[span.start:span.end] == "|>":
+            # The hidden local of a pipeline (D-133) ends at its `|>`.
+            help = ("the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, "
+                    "or destructure it (decisions D-133)")
+            lhs = span_text(tr.local.span)
+            if is_simple_path(lhs):
+                # `t |> _.peek()`: `t` was moved into `_` (D-134).
+                help = ("the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, "
+                        f"or destructure it; `{lhs}` was moved into `_`, so to only borrow it pipe a borrow, "
+                        f"`&{lhs} |> ...` (decisions D-133, D-134)")
         names: list[str] = []
         for k in live:
             nm = "`" + tr.nodes[k].display + "`"

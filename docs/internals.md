@@ -94,6 +94,7 @@ emitted. The **line** of the primary span is part of the test contract
 | L011 / T006 (`map` through a reference) | sema | the argument of `map` / `map_err` (`&c`, `&cn`) whose call cannot be made through that reference (D-095) |
 | T006 (reborrowed argument) | sema | a `&mut` place passed for a `&mut` parameter but reached through a shared reference (`bump(*pp)`, D-096) |
 | N014 | sema | the module name used as a value or type (D-085; N010 before phase 2.1, D-102) |
+| N015 | resolve (`resolve.check_item_name`: module items, import aliases) / sema (associated items, enum variants, local constants) | the name `_` of the declaration (D-134) |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
 | T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
@@ -106,13 +107,16 @@ emitted. The **line** of the primary span is part of the test contract
 | T024 | sema | the `return` keyword / `?` / `try` / `break` / `continue` that would leave a `defer` body (D-081) |
 | T028 | sema | the `??` token whose left operand is not a `?T` (an `E!T`, an integer, a `&?T`, ...), with a secondary label at the left operand (D-111) |
 | T029 | sema | the `break` keyword / `continue` in a `while` condition, outside a loop of the condition's own (D-112) |
+| T033 | sema (`BodyChecker.check_pipeline`, `report_unused_topic`) | the `\|>` token of a pipeline whose right-hand side has no `_` (none resolved to it, and checking it reported nothing else), with a secondary label at the right-hand side (D-133) |
+| T034 | sema (`BodyChecker.topic_ref`, `report_topic_capture`) | the `_` used as a value (also a callee, a field base, a capture `fn \|_\|`) outside the right-hand side of a pipeline (D-133) |
+| T035 | sema (`BodyChecker.topic_ref`, `report_topic_capture`) | the `_` inside a closure body in a pipeline's right-hand side, or the capture `fn \|_\|` there, with a secondary label at that pipeline's `\|>` (D-133) |
 | T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
 | T030 | sema (`Checker.add_set_variant`, while resolving) | the contribution (`?`, the widened value, `error.Name`) that brings a second variant of one name with another payload into an inferred error set, with a note naming the first (D-124) |
 | T031 | sema (`Checker.ensure_error_set` / `report_t031`) | the use that needs the variants of an inferred error set while the body of its function (or of one it takes errors from) is being checked: the call, the type expression, the parameter, the pattern's `match`, the `error.Name` / `.Name` / variant pattern (`BodyChecker.set_unknown`); once per set and body (`Checker.t031_reported`), notes naming the chain of sets and of early body checks, secondary labels at each link (D-124, D-126) |
 | L007 (widening) | sema (`BodyChecker.widen_error`) | the `?` / the widened value / the returned call when a linear enum of another module (not `pub destructure`) is widened into an inferred error set (D-124) |
 | N007 (widening) | sema (`BodyChecker.widen_error`) | the `?` / the widened value / the returned call when an enum whose variants this module cannot use (`Checker.variants_visible`: a private enum of another module, a package-private one of another package) is widened into an inferred error set (D-126) |
 | T015 (`f.Error`) | sema (`Checker.error_set_nameable`) | the `f.Error` path in a struct field, enum payload, module / associated constant (annotation or value) or extern declaration, once per span (D-124, D-126) |
-| L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm |
+| L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm; for a pipeline's topic `_` the `\|>` token (D-133) |
 | L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
 | L009 (called twice) | linearity | the call of a linear closure that was already consumed (`Function.callable_once`), with a label at the consuming use (D-092) |
 | L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or`/`??` operator, or the loop keyword for disagreeing `break`s |
@@ -148,14 +152,17 @@ Report each (code, local, span) at most once.
   `is_byte` (`b'a'`), `is_raw` (`\\` raw string), `escaped` (`\{` / `\}`
   punctuation; its `text` is the two source characters). `text` is always
   the exact source slice. Lexer details: decisions D-037; `??` is one
-  token (longest match, so `x??` is never two `?`; decisions D-111).
+  token (longest match, so `x??` is never two `?`; decisions D-111), and
+  so is `|>` (phase 2.3, D-133; closure capture bars are unaffected).
 
 ## Parser
 
 Recursive descent for items/statements, Pratt for expressions, precedence per
 spec §2 plus: `as` binds just below prefix operators (level 2.5), `..` is the
-lowest (below `or`), non-associative. `??` (level 12, phase 2.2, D-111) binds
-between `..` and `or` and is right-associative (`ast.Binary` op `"??"`); in
+lowest (below `or`), non-associative. `|>` (level 13, phase 2.3, D-133)
+binds between `..` and `??` and is left-associative (`ast.Binary` op
+`"|>"`; `_` is an ordinary `ast.Name`). `??` (level 12, phase 2.2, D-111) binds
+between `|>` and `or` and is right-associative (`ast.Binary` op `"??"`); in
 prefix position the `??` token is two option types (`??T`, like `**p`), and a
 binary `??` followed by a token that cannot start an expression is S001 at
 the `??` with a help naming `(x?)?` (`Parser.check_coalesce_rhs`). In an
@@ -169,8 +176,8 @@ ambiguous at the start of a line, see decisions D-002): a `(` or `[` with
 `nl_before` does not continue the previous expression as a call/index, a
 `{` with `nl_before` does not start a struct literal, and a `-`, `*`, `&`
 with `nl_before` starts a new statement rather than continuing a binary
-expression (`??` is not one of them: at the start of a line it continues,
-D-111).  A `.name` at the start of a line still continues the previous
+expression (`??` and `|>` are not among them: at the start of a line they
+continue, D-111, D-133).  A `.name` at the start of a line still continues the previous
 expression; `ast.Field.line_start` records it so sema's errors can explain
 that a `.Variant` shorthand cannot start a line there (D-075).
 
@@ -425,6 +432,45 @@ resolve can reject them with a helpful N009.
   non-copyable left place is moved out (`check_move_out`, L011 / L007).  A
   failed or diverging left operand still checks the right-hand side
   (`check_unreached_alt`: no T018 for an untyped `None` there).
+* Phase 2.3 (D-133): `lhs |> rhs` (`BodyChecker.check_pipeline`) checks
+  `lhs` with no expected type and binds it like a call argument
+  (`pipe_operand`: a `&mut` place reborrowed as `HAddrOf(HDeref(place),
+  mut=True)`, T006 when not unique; anything else `use_value` +
+  `materialize`) to a fresh `HLocal` named `_` with `topic` set, then
+  checks `rhs` with the pipeline's expected type while a `TopicCtx` for it
+  is on `BodyChecker.topics`; the result is `HBlock { let _ = lhs; rhs }`
+  whose `end_span` is the `|>` token, the tail handled like a block's.  A
+  literal `lhs` (`is_literal_topic`: an `HIntLit` / `HFloatLit` /
+  `HBoolLit`, also a folded constant) makes no local: every `_` read is
+  `copy_literal` of it and the result is `rhs` itself (so pipelines fold
+  in constants; any other left operand there is T015), recorded in
+  `Checker.literal_topics` (`HProgram.literal_topics`, for tools).  A
+  borrow `&_` / `&mut _` of a literal topic (`check_borrow`) makes the
+  hidden local after all (`literal_topic_place`: typed by the expected
+  pointee, its `HLet` first in the block), and a place-shaped `rhs` or a
+  made local turns the result into the block (never a place, D-134).
+  Array lengths and `Range` bounds in a type written in a right-hand side
+  see its topics: `eval_type` / `type_path` lend `topics` /
+  `closure_topic` to the checker (`lend_type_topics`), whose constant
+  checkers for a body's types take them (`see_type_topics`; a literal
+  folds, another topic is T015, D-134).  `_` in an
+  expression is never looked up: `check_name` (and `check_call` for a
+  callee `_`) go to `topic_ref` -- the innermost `TopicCtx` (an
+  `HLocalRef`, a literal copy, or an error expression after a failed /
+  diverging `lhs`, which makes the pipeline `never`), else T035 when
+  `closure_topic` is set (a closure written in a right-hand side:
+  `check_closure` passes `enclosing_topic()` to the body's checker), else
+  T034; `check_capture` sends a capture `_` to `report_topic_capture`.
+  Each `_` counts in `TopicCtx.uses`; a right-hand side with none is T033
+  (`report_unused_topic`) unless checking it reported another error.
+  `_ = e` stays the discard (`check_assign`), `_ op= e` in a right-hand side
+  is T005 about the topic; `place_mutability` / `mutability_help` explain
+  that the topic is immutable.  Parameters named `_` (functions, closures)
+  and `var _` are not defined in the scope and never clash (N002); an item
+  named `_` is N015 and `Checker.lookup_name("_")` is None (D-134).  The
+  L010 walk skips the `HLocalRef`s of topics made in the `defer` body
+  (`topic_depth` at least the body's depth: their left operand is
+  reported), not those of a pipeline around the `defer` (D-134).
 * A `while` condition is checked with `while_cond_base` = the number of
   enclosing loops, so a `break` / `continue` in it that is not inside a
   loop of its own is T029 (D-112); the `while`'s `LoopCtx` is pushed only
@@ -437,7 +483,9 @@ resolve can reject them with a helpful N009.
   (`shared_reborrow`: `&mut T` to `&T`, `&mut [N]T` to `[]T`, D-027).
 * Desugaring locals (`$map_value`, `$map_fn`, `$ok`, ...) have names
   starting with `$` (`hir.is_internal_local`); no message may show them.
-* Output is `hir.HProgram` (see `hir.py`, which documents the invariants).
+* Output is `hir.HProgram` (see `hir.py`, which documents the invariants;
+  `literal_topics` lists the constant pipeline topics for the language
+  server, D-134).
   Sema is responsible for: types of every expression, literal ranges (T004),
   type sizes (T021, D-066), mutability (T005/T006, including `&mut`s held
   behind a `&`, D-014), method resolution and receiver adjustment, auto-deref
@@ -562,7 +610,10 @@ resolve can reject them with a helpful N009.
   keyword`.  `??` needs nothing of its own: its `HMatch` (D-111) lowers to
   the discriminant test, the `Some` binding (a move of a non-copyable
   payload), the right-hand side on the `None` edge only, and the join with
-  `merge_span` = the `??` token.
+  `merge_span` = the `??` token.  A pipeline (D-133) needs nothing either:
+  its `HBlock` declares the hidden `_` like any `let` in a block (the CIR
+  local is a user local named `_` with `Local.topic`), and ends it at the
+  `|>` (`end_span`), where L001 / B003 for the topic are reported.
 * Scope exit protocol: see `cir.py` module docstring (StorageLive/Dead,
   Discard, Destructure). Early exits emit StorageDead for all locals of all
   scopes being exited, innermost first, with the exiting expression's span,
@@ -736,7 +787,12 @@ hidden captures) are shown as the closure (`Node.display` / `shown_ty` of
 the closure, `Node.in_closure`): L001 / L003 / L004 / L006 name `c`, never
 `c.t`, and their help says to call it (D-096).  L001
 for a holder with a `Local.note` reports that note instead of the
-still-holding list (which elements remain is only known at run time).
+still-holding list (which elements remain is only known at run time); L001
+for a pipeline's topic (`Local.topic`) at its `|>` says that the right-hand
+side must consume `_` (D-133), and to pipe a borrow `&t |> ...` when the
+left operand was the place `t`; an L002 whose "consumed here" is a topic's
+left operand (`_FnChecker.topic_spans`) says the value was moved into the
+pipeline (D-134).
 
 **borrow.py** (spec 4.4, simplified NLL): loans are created by `Ref`
 rvalues; a forward may-hold analysis tracks which loans each local may hold

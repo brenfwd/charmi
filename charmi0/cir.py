@@ -155,6 +155,10 @@ class Local:
     # points to (`xs` for the `&mut xs` a `for` loop iterates, D-080), so
     # diagnostics render `*tmp` as that name instead of `*temporary`.
     referent: str | None = None
+    # The hidden local `_` of a pipeline `lhs |> rhs` (`hir.HLocal.topic`,
+    # D-133): an ordinary user local named `_`; L001 explains that the
+    # right-hand side must consume it.
+    topic: bool = False
 
     def display(self) -> str:
         if self.name and self.kind != "temp":

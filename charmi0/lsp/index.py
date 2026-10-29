@@ -169,6 +169,24 @@ class Index:
         # HIR: (left operand type, right-hand side type, result type) of each.
         self.coalesce_ops: list[tuple[int, int]] = []
         self.coalesce_types: dict[tuple[int, int], tuple[object, object, object]] = {}
+        # Pipelines `lhs |> rhs` (phase 2.3, decisions D-133), from the AST:
+        # the `|>` tokens in source order, each one's (left operand, right-
+        # hand side) spans, and every `_` of a right-hand side (outside
+        # closure bodies) -> the `|>` of the pipeline it refers to (the
+        # nearest one).  With HIR: (topic type, result type) of each
+        # pipeline whose topic is a hidden local (a literal topic has none:
+        # its `_`s are typed literals in `expr_types`).
+        self.pipe_ops: list[tuple[int, int]] = []
+        self.pipe_parts: dict[tuple[int, int], tuple[tuple[int, int], tuple[int, int]]] = {}
+        self.topic_refs: dict[tuple[int, int], tuple[int, int]] = {}
+        self.pipe_types: dict[tuple[int, int], tuple[object, object]] = {}
+        # The pipelines whose left operand is a literal: every `_` is that
+        # constant (sema makes no hidden local, D-133).
+        self.pipe_literal: set[tuple[int, int]] = set()
+        # With HIR: the pipelines whose topic sema found to be a constant (a
+        # literal, or a constant or constant expression folded to one;
+        # ``hir.HProgram.literal_topics``, D-134) -> that literal.
+        self.pipe_constants: dict[tuple[int, int], object] = {}
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
@@ -233,6 +251,7 @@ class Index:
 
     def finish(self) -> None:
         self.coalesce_ops = sorted(set(self.coalesce_ops))
+        self.pipe_ops = sorted(set(self.pipe_ops))
         self.occ_list = sorted(self.occ.values(), key=lambda o: (o.start, o.end))
         self.occ_starts = [o.start for o in self.occ_list]
         self.max_occ_len = max((o.end - o.start for o in self.occ_list), default=0)
@@ -286,6 +305,42 @@ class Index:
                 if best_key is None or key < best_key:
                     best = (s, e, ty)
                     best_key = key
+        return best
+
+    def pipe_at(self, offset: int) -> tuple[int, int] | None:
+        """The ``|>`` operator token containing ``offset``, if any (D-133)."""
+        i = bisect.bisect_right(self.pipe_ops, (offset, offset + 2)) - 1
+        if i < 0:
+            return None
+        s, e = self.pipe_ops[i]
+        if s <= offset < e:
+            return (s, e)
+        return None
+
+    def topic_at(self, offset: int) -> tuple[int, int] | None:
+        """The span of the pipeline topic ``_`` under ``offset`` (inside it,
+        or touching its end), if any (D-133)."""
+        if (offset, offset + 1) in self.topic_refs:
+            return (offset, offset + 1)
+        if (offset - 1, offset) in self.topic_refs:
+            return (offset - 1, offset)
+        return None
+
+    def topic_uses(self, op: tuple[int, int]) -> list[tuple[int, int]]:
+        """Every ``_`` referring to the pipeline whose ``|>`` is ``op``."""
+        out = [k for k in self.topic_refs if self.topic_refs[k] == op]
+        out.sort()
+        return out
+
+    def type_of_span(self, start: int, end: int) -> object:
+        """The type of the HIR expression with exactly this span (the
+        outermost, when several share it), or None."""
+        best = None
+        best_order = -1
+        for (s, e, order, ty) in self.expr_types:
+            if s == start and e == end and (best_order < 0 or order < best_order):
+                best = ty
+                best_order = order
         return best
 
     def coalesce_at(self, offset: int) -> tuple[int, int] | None:
@@ -453,6 +508,15 @@ def unparen(e: object) -> object:
     return e
 
 
+def is_literal_expr(e: object) -> bool:
+    """An integer, float, char or bool literal (also negated): a pipeline
+    topic sema copies to every `_` instead of binding a local (D-133)."""
+    e = unparen(e)
+    if isinstance(e, A.Unary) and e.op == "-":
+        e = unparen(e.operand)
+    return isinstance(e, (A.IntLit, A.FloatLit, A.CharLit, A.BoolLit))
+
+
 _FIELD_NAMES: dict[type, tuple[str, ...]] = {}
 
 
@@ -562,6 +626,9 @@ class AstIndexer:
         # The module's resolve.ModuleScope (None without resolve): names that
         # are not this file's own resolve through its imports (phase 2.1).
         self.scope = scope if isinstance(scope, R.ModuleScope) else None
+        # The `|>` tokens of the pipelines whose right-hand side is being
+        # walked, innermost last (D-133); None for one in another file.
+        self.pipes: list[tuple[int, int] | None] = []
 
     def own(self, span: object) -> bool:
         if not isinstance(span, Span):
@@ -912,6 +979,8 @@ class AstIndexer:
             self.walk_generic(a, scope)
 
     def walk_fn(self, fn: A.FnDecl, d: Def | None, owner: Def | None, outer: Scope | None) -> None:
+        saved_pipes = self.pipes
+        self.pipes = []  # a function body is outside every pipeline
         scope = Scope(outer, owner)
         self.walk_attrs(fn, scope)
         body = fn.body
@@ -922,6 +991,8 @@ class AstIndexer:
             vis_to = body.span.end
         for p in fn.params:
             self.walk_expr(p.ty, scope)
+            if p.name == "_":
+                continue  # an unnamed parameter binds no name (D-133)
             pd = self.mk("param", p.name, p.name_span, p, None, p.span)
             if pd is not None:
                 pd.type_expr = p.ty
@@ -934,6 +1005,7 @@ class AstIndexer:
             if self.own(body.span):
                 self.idx.fn_ranges.append(FnRange(fn.span.start, body.span.end, d, owner))
             self.walk_expr(body, scope)
+        self.pipes = saved_pipes
 
     # -- names ------------------------------------------------------------------
 
@@ -960,8 +1032,27 @@ class AstIndexer:
     def walk_expr(self, e: object, scope: Scope) -> None:
         if e is None:
             return
-        if isinstance(e, A.Name):
+        if isinstance(e, A.Name) and e.ident == "_":
+            # `_` never names a binding; in a right-hand side it is the
+            # topic of the nearest pipeline (D-133).
+            if len(self.pipes) > 0 and self.pipes[len(self.pipes) - 1] is not None and self.own(e.span):
+                op = self.pipes[len(self.pipes) - 1]
+                assert op is not None
+                self.idx.topic_refs[(e.span.start, e.span.end)] = op
+        elif isinstance(e, A.Name):
             self.ref(e.span, self.resolve_name(e.ident, scope))
+        elif isinstance(e, A.Binary) and e.op == "|>":
+            op: tuple[int, int] | None = None
+            if e.op_span is not None and self.own(e.op_span):
+                op = (e.op_span.start, e.op_span.end)
+                self.idx.pipe_ops.append(op)
+                self.idx.pipe_parts[op] = ((e.lhs.span.start, e.lhs.span.end), (e.rhs.span.start, e.rhs.span.end))
+                if is_literal_expr(e.lhs):
+                    self.idx.pipe_literal.add(op)
+            self.walk_expr(e.lhs, scope)
+            self.pipes.append(op)
+            self.walk_expr(e.rhs, scope)
+            self.pipes.pop()
         elif isinstance(e, A.Field):
             self.walk_expr(e.base, scope)
             if self.own(e.span):
@@ -1025,14 +1116,20 @@ class AstIndexer:
                         self.walk_generic(extra, inner)  # e.g. a future guard expression
         elif isinstance(e, A.Closure):
             for c in e.captures:
+                if c.name == "_":
+                    continue  # T035 / T034: `_` is no variable (D-133)
                 d = self.resolve_name(c.name, scope)
                 if d is not None and self.own(c.span):
                     pos = find_word(self.text, c.name, c.span.start, c.span.end)
                     if pos >= 0:
                         self.idx.add_occ(pos, pos + len(c.name), d, False, "name", "ast")
+            saved_pipes = self.pipes
+            self.pipes = []  # `_` in a closure body is no topic (T035, D-133)
             inner = Scope(scope)
             for p in e.params:
                 self.walk_expr(p.ty, inner)
+                if p.name == "_":
+                    continue
                 pd = self.mk("param", p.name, p.name_span, p, None, p.span)
                 if pd is not None:
                     pd.type_expr = p.ty
@@ -1041,6 +1138,7 @@ class AstIndexer:
                     inner.define(p.name, pd)
             self.walk_expr(e.ret, inner)
             self.walk_expr(e.body, inner)
+            self.pipes = saved_pipes
         elif isinstance(e, (A.StructType, A.EnumType, A.UnionType)):
             # An anonymous type expression: walk field types and nested fns.
             inner = Scope(scope)
@@ -1082,6 +1180,8 @@ class AstIndexer:
         elif isinstance(s, A.Var):
             self.walk_expr(s.ty, scope)
             self.walk_expr(s.value, scope)
+            if s.name == "_":
+                return  # `var _ = e` binds no name (D-133)
             d = self.bind_one(s.name, s.name_span, s, scope, s.span.end, block_end, "var", s.span)
             if d is not None:
                 d.mutable = True
@@ -1096,7 +1196,9 @@ class AstIndexer:
                 d.type_expr = c.ty
                 d.init_expr = c.value
         elif isinstance(s, A.Assign):
-            self.walk_expr(s.target, scope)
+            tgt0 = unparen(s.target)
+            if not (isinstance(tgt0, A.Name) and tgt0.ident == "_" and s.op == "="):
+                self.walk_expr(s.target, scope)  # `_ = e` discards: no topic (D-133)
             self.walk_expr(s.value, scope)
             tgt = unparen(s.target)
             if isinstance(tgt, A.Name) and self.own(tgt.span):
@@ -1271,6 +1373,10 @@ class HirLinker:
 
     def run(self) -> None:
         self.idx.has_hir = True
+        for entry in list(getattr(self.hprog, "literal_topics", []) or []):
+            op, lit = entry
+            if self.own(op) and (op.start, op.end) not in self.idx.pipe_constants:
+                self.idx.pipe_constants[(op.start, op.end)] = lit
         if self.scope is not None:
             for sym in list(getattr(self.scope, "order", []) or []):
                 self.link_symbol(sym)
@@ -1361,8 +1467,8 @@ class HirLinker:
 
     def link_local(self, loc: object) -> Def | None:
         span = getattr(loc, "span", None)
-        if not self.own(span):
-            return None
+        if not self.own(span) or getattr(loc, "topic", False):
+            return None  # a pipeline's hidden `_` has no def of its own (D-133)
         d = self.idx.local_by_span.get((span.start, span.end))
         if d is None:
             return None
@@ -1435,7 +1541,9 @@ class HirLinker:
                             self.idx.add_occ(callee.name_span.start, callee.name_span.end, fd, False,
                                              "name", "hir")
         cls = type(node).__name__
-        if cls == "HMatch":
+        if cls == "HBlock":
+            self.visit_block(node)
+        elif cls == "HMatch":
             self.visit_match(node)
         elif cls == "HField":
             self.visit_field(node, span)
@@ -1443,6 +1551,25 @@ class HirLinker:
             self.visit_struct_lit(node, span)
         elif cls == "HPatStruct":
             self.visit_struct_pat(node, span)
+
+    def visit_block(self, node: object) -> None:
+        """The ``HBlock`` of a pipeline ``lhs |> rhs`` (``end_span`` the
+        ``|>`` token, a first ``let`` of its hidden local ``_``, D-133):
+        record the topic and result types."""
+        es = getattr(node, "end_span", None)
+        if not self.own(es):
+            return
+        key = (es.start, es.end)
+        if self.idx.text[es.start:es.end] != "|>" or key in self.idx.pipe_types:
+            return
+        stmts = getattr(node, "stmts", None) or []
+        if len(stmts) == 0:
+            return
+        pat = getattr(stmts[0], "pattern", None)
+        local = getattr(pat, "local", None)
+        if local is None or not getattr(local, "topic", False):
+            return
+        self.idx.pipe_types[key] = (getattr(local, "ty", None), getattr(node, "ty", None))
 
     def visit_match(self, node: object) -> None:
         """An ``HMatch`` desugared from ``opt ?? alt`` (its ``match_span``

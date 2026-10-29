@@ -923,10 +923,10 @@ Runs after Phase 2.1 and adds the option-default operator of 5.1.
 
 Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 
-- [ ] Lexer: `|>` as one token; parser: precedence level 13 (looser than `??`, tighter than `..`), left-associative; a leading `|>` on a new line continues the expression.
-- [ ] `_` topic references in the right-hand side (nearest enclosing pipeline); errors for a right-hand side without `_`, for `_` outside a pipeline (except `_ = e` and patterns), and for `_` inside a closure body.
-- [ ] Lowering through a hidden local, so linearity, borrows, range analysis and `?` apply unchanged.
-- [ ] Run and reject tests; `examples/` updated where pipelines read better; language-server and VS Code grammar support for `|>` and the placeholder.
+- [x] Lexer: `|>` as one token; parser: precedence level 13 (looser than `??`, tighter than `..`), left-associative; a leading `|>` on a new line continues the expression.
+- [x] `_` topic references in the right-hand side (nearest enclosing pipeline); errors for a right-hand side without `_`, for `_` outside a pipeline (except `_ = e` and patterns), and for `_` inside a closure body.
+- [x] Lowering through a hidden local, so linearity, borrows, range analysis and `?` apply unchanged.
+- [x] Run and reject tests; `examples/` updated where pipelines read better; language-server and VS Code grammar support for `|>` and the placeholder.
 
 ### Phase 3: No-panic guarantees
 
