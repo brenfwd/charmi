@@ -87,6 +87,17 @@ explicit; lowering never has to consult the AST or re-derive types:
   functions of ``pub`` generics are in ``HProgram.prechecks``: their
   operations on values of a type parameter are ``HOpaque``.
 
+* phase 4c (decisions D-154..D-159): a reflection member of a type known
+  at check time (``T.size``, ``f.name``, ``T.kind_of``) is folded by sema
+  into literals (``HBoolLit``, a ``usize`` ``HIntLit``, a static ``[]u8``,
+  ``HMakeEnum`` of ``TypeKind``); the comptime-only lists (``T.fields``)
+  and members of types computed by comptime code (``hir.HReflect``) stay in
+  comptime code.  A ``comptime if`` is the ``HBlock`` of the branch taken
+  (no ``HIf``; untaken branches are not checked); a ``comptime for`` is an
+  ``HUnrolled`` holding one ``HBlock`` per iteration; a ``@compile_error``
+  is an ``HComptimeBuiltin`` "compile_error" of type ``never`` (an error
+  was reported, except in the generic pre-check, where it ends the path).
+
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
 slice borrows); everything else is a value.  Lowering decides copy vs move from the
@@ -201,6 +212,11 @@ class HFunction:
     # member of a constructed type): "in the instance `max(T = i32)`, first
     # instantiated at ...", innermost first (decisions D-150).
     instance_notes: list[str] = field(default_factory=list)
+    # Phase 4c (spec 6.2, decisions D-159): the generic pre-check evaluated
+    # a `@compile_error` on a path it knows is taken for a linear `T` (``comptime if
+    # T.linear { @compile_error(..) }``): the function is unavailable for
+    # linear type arguments, so the pre-check reports nothing for it.
+    unavailable_linear: bool = False
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"
@@ -246,6 +262,14 @@ class HProgram:
     # Uses of the associated constants of constructed types (``Box(u8).K``;
     # decisions D-153), for tools: (the name, the ``resolve.ConstSymbol``).
     member_uses: list[tuple[Span, object]] = field(default_factory=list)
+    # Phase 4c (decisions D-154, D-157, D-158), for tools: each reflection
+    # member sema answered (the member's name, the type, the member, its
+    # value as text -- ``8``, ``"Point"``, ``TypeKind.Struct``,
+    # ``comptime-only, 3 entries``), each ``@This()`` and the type it names,
+    # each ``@compile_error`` evaluated and its message.
+    reflect_uses: list[tuple[Span, Type, str, str]] = field(default_factory=list)
+    this_uses: list[tuple[Span, Type]] = field(default_factory=list)
+    compile_errors: list[tuple[Span, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +562,23 @@ class HDynCall(HExpr):
     template: object
     args: list[HExpr] = field(default_factory=list)
     param_types: list = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class HReflect(HExpr):
+    """A reflection member of a type known only while comptime code runs
+    (phase 4c, spec 3.2, decisions D-154): ``operand`` is a value of type
+    ``type`` (a comptime local, ``f.ty`` of one), ``member`` one of
+    ``reflect.MEMBERS`` and ``arg`` the name of ``has(name)`` (a ``[]u8``).
+    ``module`` is the ``resolve.ModuleScope`` where it is written (what
+    ``fields`` / ``decls`` / ``has`` may see).  The interpreter asks sema
+    (``Checker.reflect_dynamic``); a member of a statically known type is
+    folded by sema instead.  Only comptime code contains it."""
+
+    member: str
+    operand: HExpr
+    arg: "HExpr | None" = None
+    module: object = None
 
 
 @dataclass(eq=False)
@@ -878,16 +919,35 @@ class HFor(HExpr):
 
 
 @dataclass(eq=False)
+class HUnrolled(HExpr):
+    """A ``comptime for`` / ``inline for`` (phase 4c, spec 6.1, decisions
+    D-156) unrolled by sema: ``blocks[k]`` is the body checked for iteration
+    ``k`` (its loop pattern bound to that element as constants), run in
+    order; ``ty`` is void.  A ``continue`` in ``blocks[k]`` jumps to
+    ``blocks[k + 1]`` (or past the last one), a ``break`` past the last one
+    (``HBreak`` / ``HContinue`` target this node); there is no back edge.
+    ``kw_span`` is the ``comptime for`` / ``inline for`` keywords (the exit's
+    ``merge_span``); ``labels[k]`` names iteration ``k`` (``f = x``) for
+    diagnostics; ``bindings`` holds each name of the loop pattern (its span)
+    with the type of the constants it binds (for tools, decisions D-161)."""
+
+    blocks: list["HBlock"]
+    kw_span: Span
+    labels: list[str] = field(default_factory=list)
+    bindings: list[tuple[Span, Type]] = field(default_factory=list)
+
+
+@dataclass(eq=False)
 class HBreak(HExpr):
-    """ty is never.  ``target`` is the HLoop/HWhile/HFor being exited."""
+    """ty is never.  ``target`` is the HLoop/HWhile/HFor/HUnrolled being exited."""
 
     value: HExpr | None
-    target: "HLoop | HWhile | HFor"
+    target: "HLoop | HWhile | HFor | HUnrolled"
 
 
 @dataclass(eq=False)
 class HContinue(HExpr):
-    target: "HLoop | HWhile | HFor"
+    target: "HLoop | HWhile | HFor | HUnrolled"
 
 
 @dataclass(eq=False)
@@ -1115,6 +1175,16 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return out8
     if isinstance(e, HDynCall):
         return list(e.args)
+    if isinstance(e, HReflect):
+        out9: list[HExpr] = [e.operand]
+        if e.arg is not None:
+            out9.append(e.arg)
+        return out9
+    if isinstance(e, HUnrolled):
+        out10: list[HExpr] = []
+        for b in e.blocks:
+            out10.append(b)
+        return out10
     if isinstance(e, HOpaque):
         out7: list[HExpr] = []
         for r in e.reads:

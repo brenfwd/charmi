@@ -50,6 +50,11 @@ never laid out or compiled.  Structural types are bounded (decisions D-153):
 ``type_parts`` counts a type as a tree, and sema rejects one with more than
 ``MAX_TYPE_PARTS`` parts (C002), so no query on a type (equality, hashing,
 display, layout) can take exponential time on a type that shares its parts.
+
+Reflection (phase 4c, decisions D-154): ``charmi0/reflect.py`` answers the
+reflection members of a type value (``T.size``, ``T.fields``, ...) from
+these classes; the frozen ``fields`` / ``variants`` / ``decls`` lists of a
+struct or enum are cached in its ``reflect_cache``.
 """
 
 from __future__ import annotations
@@ -523,6 +528,11 @@ class StructType(Type):
     # A field (payload) holds a `type` value: the type is comptime-only
     # (phase 4b, spec 3.2's `Field`, decisions D-145).
     comptime_only: bool = False
+    # Phase 4c (spec 3.2, decisions D-154): the reflection lists of this
+    # type (``T.fields`` / ``T.decls`` as frozen comptime values), built
+    # once per visibility class ("fields:all", "decls:public", ...) by
+    # ``reflect.py`` and kept here next to ``layout_info``.
+    reflect_cache: dict = field(default_factory=dict)
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -649,6 +659,9 @@ class EnumType(Type):
     # A field (payload) holds a `type` value: the type is comptime-only
     # (phase 4b, spec 3.2's `Field`, decisions D-145).
     comptime_only: bool = False
+    # Phase 4c (decisions D-154): ``T.variants`` / ``T.decls`` built once
+    # (``reflect.py``), as for ``StructType.reflect_cache``.
+    reflect_cache: dict = field(default_factory=dict)
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):

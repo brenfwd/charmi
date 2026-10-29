@@ -887,6 +887,8 @@ class FunctionLowerer:
             return self.lower_while(e)
         if isinstance(e, hir.HFor):
             return self.lower_for(e)
+        if isinstance(e, hir.HUnrolled):
+            return self.lower_unrolled(e)
         if isinstance(e, hir.HBreak):
             return self.lower_break(e)
         if isinstance(e, hir.HContinue):
@@ -918,6 +920,14 @@ class FunctionLowerer:
             return cir.Const(None, T.TYPE, e.span)
         if isinstance(e, hir.HOpaque):
             return self.lower_opaque(e)
+        if isinstance(e, hir.HReflect):
+            # Comptime code only (phase 4c, D-154): the type operand and the
+            # name are used; the result is an opaque value for the checkers.
+            if not self.ctx.check_only:
+                raise LowerError("a reflection of a computed type outside comptime code")
+            for c in hir.expr_children(e):
+                self.discard_if_value(self.lower_operand(c), c.span)
+            return self.rvalue_to_temp(cir.Use(cir.Const(None, e.ty)), e.ty, e.span)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
 
     def lower_raw_read(self, e: hir.HDeref) -> cir.Operand:
@@ -978,6 +988,14 @@ class FunctionLowerer:
         no borrow (``lower_for_checks``)."""
         if e.name == "set_eval_quota":
             return cir.Const(None, T.VOID)
+        if e.name == "compile_error":
+            # Lowered only in a generic pre-check function (phase 4c,
+            # D-159): the path ends here, like a call that never returns.
+            if not self.ctx.check_only:
+                raise LowerError("`@compile_error` in a compiled function")
+            self.b.terminate(cir.Unreachable(e.span, True))
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
         if not self.ctx.check_only:
             raise LowerError(f"`@{e.name}` outside comptime code")
         for a in e.args:
@@ -2331,6 +2349,48 @@ class FunctionLowerer:
         r = self.new_temp(ref_ty, pat.span)
         self.emit(cir.Assign(cir.Place(r), cir.IndexRef(ref_ty, ptr, idx), pat.span))
         self.bind_pattern(pat, cir.Place(r).deref(), e.mode, True)
+
+    def lower_unrolled(self, e: hir.HUnrolled) -> cir.Operand:
+        """An unrolled `comptime for` (phase 4c, decisions D-156): its
+        blocks one after the other, with no back edge.  The ``continue``
+        target of block ``k`` is the start of block ``k + 1`` (past the last
+        one: the exit), the ``break`` target the exit, whose
+        ``merge_span`` is the ``comptime for`` keywords.  Each iteration
+        starts in a block of its own, and every block made for it carries
+        its label in ``iterations`` (after the labels of loops nested in
+        it), so the CIR checkers report an error once and name the
+        iteration (D-161)."""
+        exit_block = self.b.new_block()
+        exit_block.merge_span = e.kw_span
+        start = self.b.new_block()
+        self.goto(start, e.kw_span)
+        self.b.switch_to(start)
+        k = 0
+        while k < len(e.blocks):
+            blk = e.blocks[k]
+            label = ""
+            if k < len(e.labels):
+                label = e.labels[k]
+            entry = self.b.current
+            first_new = len(self.fn.blocks)
+            nxt = self.b.new_block()
+            self.loops.append(LoopContext(e, nxt, exit_block, None, len(self.scopes)))
+            v = self.lower_block(blk)
+            self.discard_if_value(v, blk.end_span)
+            self.goto(nxt, blk.end_span)
+            self.loops.pop()
+            if label != "":
+                made: list[cir.BasicBlock] = [entry]
+                for b in self.fn.blocks[first_new + 1:]:
+                    if b is not entry:
+                        made.append(b)
+                for b in made:
+                    b.iterations.append(label)  # inner loops' labels come first
+            self.b.switch_to(nxt)
+            k += 1
+        self.goto(exit_block, e.kw_span)
+        self.b.switch_to(exit_block)
+        return cir.Const(None, T.VOID)
 
     def lower_break(self, e: hir.HBreak) -> cir.Operand:
         ctx = self.find_loop(e.target)

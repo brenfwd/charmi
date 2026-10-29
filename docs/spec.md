@@ -943,7 +943,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 
 - [x] Comptime interpreter over typed IR: integers, structs, slices, control flow, comptime allocator, eval quota `C002`.
 - [x] `type` as a value; type constructors; memoized monomorphization.
-- [ ] Reflection (3.2), `comptime if`, `comptime for`, `@compile_error`, `@This`.
+- [x] Reflection (3.2), `comptime if`, `comptime for`, `@compile_error`, `@This`.
 - [x] Generic linear pre-check `C003` (6.2).
 - [ ] `Tokens`, `Ast(K)`, `quote` with `$` splices and repetition (6.4).
 - [ ] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.

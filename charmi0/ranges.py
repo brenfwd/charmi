@@ -103,7 +103,7 @@ import heapq
 
 from . import cir
 from . import types as T
-from .diagnostics import Diagnostics, Span, note_instance_errors
+from .diagnostics import Diagnostics, Span, iteration_notes, note_instance_errors
 
 
 WIDEN_DELAY = 2  # plain joins at a loop header before widening (spec 5.2)
@@ -805,6 +805,8 @@ class FunctionRanges:
         # A temporary holding a `&mut` borrow -> the places it borrows.
         self.ref_origin: dict[int, list[cir.Place]] = {}
         self.reported: set[tuple[str, Span]] = set()
+        self.cur_block: cir.BasicBlock | None = None  # the block of the check pass (D-161)
+        self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         self.checking = False
         self.flows = 0  # blocks transferred before the check pass (the work)
         # local -> the pred keys whose pred (in some state) has that local as
@@ -1213,7 +1215,9 @@ class FunctionRanges:
         for b in rpo:
             st = self.in_states[b.id]
             if st is not None:
+                self.cur_block = b  # its `iterations` name `comptime for` iterations (D-161)
                 self.transfer(b, st.copy())
+        self.cur_block = None
         self.checking = False
 
     def find_loops(self, latches: dict[int, list[cir.BasicBlock]]) -> None:
@@ -2856,14 +2860,26 @@ class FunctionRanges:
         self.reported.add(key)
         if site.help != "" and code == "P001":
             help = site.help
-        self.diags.error(code, message, site.span, label=label, help=help, notes=notes)
+        self.diags.error(code, message, site.span, label=label, help=help,
+                         notes=notes + self.unrolled_notes(code, site.span, message))
 
     def report_at(self, code: str, span: Span, message: str, label: str, help: str, notes: list[str]) -> None:
         key = (code, span)
         if key in self.reported:
             return
         self.reported.add(key)
-        self.diags.error(code, message, span, label=label, help=help, notes=notes)
+        self.diags.error(code, message, span, label=label, help=help,
+                         notes=notes + self.unrolled_notes(code, span, message))
+
+    def unrolled_notes(self, code: str, span: Span | None, message: str) -> list[str]:
+        """The `comptime for` iterations of the block being checked, as
+        notes (decisions D-161; one report per (code, span) already)."""
+        if self.cur_block is None:
+            return []
+        more = iteration_notes(self.unrolled_seen, self.cur_block.iterations, code, span, message)
+        if more is None:
+            return []
+        return more
 
     def length_text(self, st: State, length: cir.Operand | None) -> str:
         if length is None:

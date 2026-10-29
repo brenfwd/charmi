@@ -344,7 +344,10 @@ class FeatureTest(unittest.TestCase):
             self.assertEqual(sorted(items), ["id", "redeem"])
             text = PROGRAM.replace("    t.redeem() +% s\n", "    Ticket.\n    t.redeem() +% s\n")
             items = self.completion_at(text, "Ticket.\n", 7)
-            self.assertEqual(sorted(items), ["new", "redeem"])
+            # The associated fns, then the reflection members (phase 4c, D-154).
+            self.assertEqual(sorted(items), sorted(["new", "redeem", "linear", "view", "size", "align", "name",
+                                                    "kind_of", "fields", "variants", "decls", "has"]))
+            self.assertLess(items["new"]["sortText"], items["size"]["sortText"])
             text = PROGRAM.replace("self.x +% self.y", "self.x +% self.")
             items = self.completion_at(text, "self.x +% self.", len("self.x +% self."))
             self.assertIn("y", items)
@@ -742,6 +745,171 @@ class CompilerFailureTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
             c.close()
+
+
+REFLECT = """\
+const Point = struct {
+    x: i32,
+    y: u8,
+    const Self = @This()
+    pub fn new() Self { Self { x: 1, y: 2 } }
+}
+const Sized = struct {
+    n: u32,
+    pub fn size(self: &Sized) u32 { self.n }
+}
+const Rec = struct { a: u8, b: u16, c: u32 }
+
+fn width(comptime T: type) usize {
+    comptime if T.linear { @compile_error("no linear types") }
+    T.size
+}
+
+fn untaken() u32 {
+    let helper: u32 = 3
+    comptime if false { helper +% missing_name } else { helper }
+}
+
+fn guard(comptime T: type) void {
+    comptime if T.size > 2 { @compile_error("too big") }
+}
+
+pub fn main() i32 {
+    let s = Point.size
+    var n: usize = 0
+    comptime for f in Rec.fields {
+        let v: f.ty = 1
+        n = n +% f.offset
+        n = n +% (v as usize)
+    }
+    let w = width(u8) +% width(u64)
+    guard(u32)
+    0
+}
+"""
+
+
+class ReflectionFeatureTest(unittest.TestCase):
+    """Phase 4c (decisions D-154..D-160) over JSON-RPC: hovers on reflection
+    members, `@This()` and `@compile_error`, the types of an unrolled `comptime
+    for` body, completion of reflection members and the new builtins, their
+    semantic tokens, C011's instance notes as related information, and an
+    untaken `comptime if` branch (definition works, nothing crashes)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("reflect.charmi")
+        cls.diags = cls.c.open(cls.uri, REFLECT)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(REFLECT, needle, 0, delta)
+        return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def test_c011_with_instance_note_as_related_information(self):
+        self.assertEqual([d["code"] for d in self.diags], ["C011"])
+        d = self.diags[0]
+        self.assertTrue(d["message"].startswith("too big"))
+        line, ch = find(REFLECT, "guard(u32)")
+        starts = [r["location"]["range"]["start"] for r in d["relatedInformation"]]
+        self.assertIn({"line": line, "character": ch}, starts)
+
+    def test_reflection_member_hovers(self):
+        h = self.hover("Point.size", 7)
+        self.assertIn("usize = 8", h)
+        self.assertIn("reflection member `size` of `Point`", h)
+        h = self.hover("Rec.fields", 5)
+        self.assertIn("[]Field", h)
+        self.assertIn("comptime-only, 3 entries", h)
+        h = self.hover("T.size\n", 3)  # one answer per instance
+        self.assertIn("`u8.size` = 1", h)
+        self.assertIn("`u64.size` = 8", h)
+
+    def test_this_and_compile_error_hovers(self):
+        h = self.hover("@This()", 2)
+        self.assertIn("struct Point", h)
+        self.assertIn("TypeKind.Struct", h)
+        h = self.hover("@compile_error(\"too", 3)
+        self.assertIn("@compile_error(\"too big\")", h)
+        self.assertIn("evaluated here: error C011", h)
+        h = self.hover("@compile_error(\"no", 3)
+        self.assertIn("not evaluated here", h)
+
+    def test_unrolled_body_lists_the_types_of_each_iteration(self):
+        h = self.hover("= 1\n", 2)
+        self.assertIn("in the `comptime for` iterations: `u8`, `u16`, `u32`", h)
+
+    def test_unrolled_binding_hovers(self):
+        # A local of an unrolled body: its type in each iteration, at the
+        # declaration and at a use; the loop pattern's name: its element
+        # type and the iterations (decisions D-161).
+        for needle, delta in (("v: f.ty", 0), ("v as usize", 0)):
+            h = self.hover(needle, delta)
+            self.assertIn("let v: u8 / u16 / u32", h)
+            self.assertIn("in the `comptime for` iterations: `u8`, `u16`, `u32`", h)
+        h = self.hover("f in Rec", 0)
+        self.assertIn("let f: Field", h)
+        self.assertIn("`f = a`, `f = b`, `f = c`", h)
+
+    def test_untaken_branch(self):
+        line, ch = find(REFLECT, "helper +%")
+        d = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
+        dl, dch = find(REFLECT, "helper: u32")
+        self.assertEqual(d[0]["range"]["start"], {"line": dl, "character": dch})
+        mline, mch = find(REFLECT, "missing_name")
+        self.assertIsNone(self.c.request("textDocument/hover", self.c.pos(self.uri, mline, mch)))
+
+    def completion(self, text: str, needle: str, delta: int) -> list[dict]:
+        line, ch = find(text, needle, 0, delta)
+        r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+        return r["items"]
+
+    def test_completion_of_reflection_members(self):
+        text = REFLECT.replace("    let s = Point.size\n", "    let s = Point.size\n    let q = Point.\n"
+                                                           "    let r = Sized.\n    let k = u8.\n")
+        try:
+            self.c.change(self.uri, 2, [{"text": text}])
+            labels = [i["label"] for i in self.completion(text, "Point.\n", 6)]
+            self.assertIn("new", labels)
+            self.assertIn("size", labels)
+            self.assertIn("fields", labels)
+            self.assertLess(labels.index("new"), labels.index("linear"))
+            sized = [i["label"] for i in self.completion(text, "Sized.\n", 6)]
+            self.assertIn("size", sized)  # the method, which hides the member
+            self.assertEqual(len([x for x in sized if x == "size"]), 1)
+            self.assertIn("align", sized)
+            prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
+            self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
+                                    "decls", "has"])
+        finally:
+            self.c.change(self.uri, 3, [{"text": REFLECT}])
+
+    def test_completion_after_at_offers_the_new_builtins(self):
+        line, ch = find(REFLECT, "This()", 0, 0)
+        r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+        labels = [i["label"] for i in r["items"]]
+        self.assertIn("This", labels)
+        self.assertIn("compile_error", labels)
+
+    def test_semantic_tokens_mark_members_readonly_properties(self):
+        data = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+        lines = REFLECT.split("\n")
+        found = []
+        line = ch = 0
+        for i in range(0, len(data), 5):
+            dl, dc, n, t, m = data[i:i + 5]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            if lines[line][ch:ch + n] == "size" and t == 6 and m & 2:  # property, readonly
+                found.append(line)
+        sline, _ = find(REFLECT, "Point.size")
+        self.assertIn(sline, found)
 
 
 if __name__ == "__main__":

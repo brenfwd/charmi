@@ -84,6 +84,11 @@ class Def:
         self.type_expr: object = None  # ast.Expr: annotation (values) / return type (fns)
         self.init_expr: object = None  # ast.Expr: initializer (let/var/const)
         self.hir_type: object = None  # types.Type of the value (or fn return type)
+        # Phase 4c (decisions D-156, D-161): a local of an unrolled `comptime
+        # for` body has one type per iteration -- the distinct ones, in
+        # iteration order; a loop pattern's name, the iterations' labels.
+        self.hir_types: list[object] = []
+        self.unroll_labels: list[str] = []
         self.hlocal: object = None
         self.hfunc: object = None  # hir.HFunction / hir.HExtern
         self.ctype: object = None  # types.StructType / EnumType for type defs
@@ -201,6 +206,17 @@ class Index:
         self.type_calls: dict[tuple[int, int], object] = {}
         self.instances_of: dict[tuple[int, int], list[str]] = {}
         self.body_instance: dict[tuple[int, int], str] = {}
+        # Phase 4c (decisions D-154..D-158), with HIR: the reflection members
+        # sema answered (the member's name -> (type, member, value text), one
+        # per instance or `comptime for` iteration), the types `@This()`
+        # named, the `@compile_error`s evaluated (-> message), and the
+        # distinct types of each expression inside an unrolled `comptime
+        # for`, in iteration order.  From the AST: every `@name(...)` call.
+        self.reflect_members: dict[tuple[int, int], list[tuple[object, str, str]]] = {}
+        self.this_types: dict[tuple[int, int], object] = {}
+        self.compile_errors: dict[tuple[int, int], str] = {}
+        self.unrolled_types: dict[tuple[int, int], list[object]] = {}
+        self.ast_builtins: dict[tuple[int, int], A.BuiltinCall] = {}
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
@@ -345,6 +361,24 @@ class Index:
         out = [k for k in self.topic_refs if self.topic_refs[k] == op]
         out.sort()
         return out
+
+    def reflect_at(self, offset: int) -> tuple[int, int, list[tuple[object, str, str]]] | None:
+        """The reflection member name under ``offset`` (``size`` in
+        ``Point.size``) and what sema answered for it (phase 4c)."""
+        for (s, e), uses in self.reflect_members.items():
+            if s <= offset <= e:
+                return (s, e, uses)
+        return None
+
+    def builtin_at(self, offset: int) -> A.BuiltinCall | None:
+        """The innermost ``@name(...)`` call whose ``@name`` is under
+        ``offset``."""
+        best: A.BuiltinCall | None = None
+        for (s, e), node in self.ast_builtins.items():
+            if s <= offset <= s + 1 + len(node.name):
+                if best is None or s > best.span.start:
+                    best = node
+        return best
 
     def type_of_span(self, start: int, end: int) -> object:
         """The type of the HIR expression with exactly this span (the
@@ -1090,6 +1124,14 @@ class AstIndexer:
             self.walk_expr(e.callee, scope)
             for a in e.args:
                 self.walk_expr(a, scope)
+        elif isinstance(e, A.BuiltinCall):
+            # `@This()`, `@compile_error(msg)` (phase 4c): hovers.
+            if self.own(e.span):
+                self.idx.ast_builtins[(e.span.start, e.span.end)] = e
+            for a in e.args:
+                self.walk_expr(a, scope)
+            for kw in e.kwargs:
+                self.walk_expr(kw[1], scope)
         elif isinstance(e, A.StructLit):
             self.walk_expr(e.ty, scope)
             if self.own(e.span):
@@ -1418,7 +1460,7 @@ _FUNC_CLASSES = tuple(c for c in (getattr(H, "HFunction", None), getattr(H, "HEx
 
 # Control-flow expressions whose type is noise when hovering a keyword or
 # whitespace somewhere inside them.
-BLOCK_LIKE = ("HBlock", "HIf", "HWhile", "HLoop", "HMatch", "HFor", "HMatchArm", "HDefer")
+BLOCK_LIKE = ("HBlock", "HIf", "HWhile", "HLoop", "HMatch", "HFor", "HMatchArm", "HDefer", "HUnrolled")
 
 
 def is_hir_node(v: object) -> bool:
@@ -1483,6 +1525,19 @@ class HirLinker:
             name, ty = entry
             if self.own(name):
                 self.idx.type_calls[(name.start, name.end)] = ty
+        for entry in list(getattr(self.hprog, "reflect_uses", []) or []):
+            # `Point.size`: the type, member and value sema found (D-154).
+            name, rty, member, text = entry
+            if self.own(name):
+                self.idx.reflect_members.setdefault((name.start, name.end), []).append((rty, member, text))
+        for entry in list(getattr(self.hprog, "this_uses", []) or []):
+            tspan, tty = entry
+            if self.own(tspan):
+                self.idx.this_types[(tspan.start, tspan.end)] = tty
+        for entry in list(getattr(self.hprog, "compile_errors", []) or []):
+            cspan, msg = entry
+            if self.own(cspan):
+                self.idx.compile_errors[(cspan.start, cspan.end)] = msg
         for entry in list(getattr(self.hprog, "member_uses", []) or []):
             # `Box(u8).K`: the constant of the constructor's `struct`
             # (decisions D-153).
@@ -1619,6 +1674,13 @@ class HirLinker:
             return None
         d.hlocal = loc
         d.hir_type = getattr(loc, "ty", None)
+        if isinstance(d.hir_type, T.Type):
+            known = False
+            for t in d.hir_types:
+                if t is d.hir_type or t == d.hir_type:
+                    known = True
+            if not known:
+                d.hir_types.append(d.hir_type)  # one per unrolled iteration (D-161)
         if getattr(loc, "mutable", False):
             d.mutable = True
         return d
@@ -1696,6 +1758,48 @@ class HirLinker:
             self.visit_struct_lit(node, span)
         elif cls == "HPatStruct":
             self.visit_struct_pat(node, span)
+        elif cls == "HUnrolled":
+            self.visit_unrolled(node)
+
+    def visit_unrolled(self, node: object) -> None:
+        """An unrolled `comptime for` (phase 4c, decisions D-156): its body
+        was checked once per iteration, so a span has one type per
+        iteration; record the distinct ones in iteration order.  The loop
+        pattern's names get their element type and the iterations' labels
+        (D-161)."""
+        labels = [str(x) for x in list(getattr(node, "labels", []) or [])]
+        for entry in list(getattr(node, "bindings", []) or []):
+            bspan, bty = entry
+            if not self.own(bspan):
+                continue
+            bd = self.idx.local_by_span.get((bspan.start, bspan.end))
+            if bd is not None:
+                bd.hir_type = bty
+                bd.unroll_labels = labels
+        for blk in list(getattr(node, "blocks", []) or []):
+            stack = [blk]
+            seen: set[int] = set()
+            while stack:
+                n = stack.pop()
+                if id(n) in seen:
+                    continue
+                seen.add(id(n))
+                nspan = getattr(n, "span", None)
+                nty = getattr(n, "ty", None)
+                if (self.own(nspan) and isinstance(nty, T.Type) and type(n).__name__ not in BLOCK_LIKE
+                        and type(n).__name__ != "HUnrolled"):
+                    lst = self.idx.unrolled_types.setdefault((nspan.start, nspan.end), [])
+                    found = False
+                    for t in lst:
+                        if t is nty or t == nty:
+                            found = True
+                    if not found:
+                        lst.append(nty)
+                kids = hir_children(n)
+                i = len(kids) - 1
+                while i >= 0:
+                    stack.append(kids[i])
+                    i -= 1
 
     def visit_block(self, node: object) -> None:
         """The ``HBlock`` of a pipeline ``lhs |> rhs`` (``end_span`` the

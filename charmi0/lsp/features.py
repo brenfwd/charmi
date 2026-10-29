@@ -15,6 +15,7 @@ import re
 from .. import ast as A
 from .. import comptime as CT
 from .. import project
+from .. import reflect as RF
 from .. import types as T
 from .documents import LineIndex, path_to_uri
 from .index import (FN_KINDS, IDENT_RE, LOCAL_KINDS, TYPE_KINDS, Def, Index, is_error_type,
@@ -30,6 +31,10 @@ SK_ENUM, SK_ENUM_MEMBER, SK_STRUCT, SK_EVENT = 10, 22, 23, 24
 CK_TEXT, CK_METHOD, CK_FUNCTION, CK_FIELD, CK_VARIABLE = 1, 2, 3, 5, 6
 CK_MODULE, CK_KEYWORD, CK_SNIPPET = 9, 14, 15
 CK_ENUM, CK_CONSTANT, CK_STRUCT, CK_ENUM_MEMBER, CK_TYPE_PARAMETER = 13, 21, 22, 20, 25
+CK_PROPERTY = 10
+
+# Hovers list at most this many `comptime for` iterations (phase 4c).
+MAX_SHOWN_ITERATIONS = 8
 
 HL_TEXT, HL_READ, HL_WRITE = 1, 2, 3
 
@@ -106,6 +111,16 @@ def type_str(ty: object) -> str | None:
 
 
 def value_type_text(idx: Index, d: Def) -> str | None:
+    if len(d.hir_types) > 1:
+        # A local of an unrolled `comptime for` body: its type in each
+        # iteration, at most 8 (phase 4c, decisions D-161).
+        shown: list[str] = []
+        for t0 in d.hir_types[:MAX_SHOWN_ITERATIONS]:
+            shown.append(type_str(t0) or str(t0))
+        text = " / ".join(shown)
+        if len(d.hir_types) > MAX_SHOWN_ITERATIONS:
+            text += " / ..."
+        return text
     t = type_str(d.hir_type)
     if t is not None:
         return t
@@ -626,7 +641,99 @@ def topic_hover(idx: Index, ref: tuple[int, int]) -> str:
     return hover_markdown("_: " + ts, notes, None)
 
 
+def unrolled_notes(d: Def) -> list[str]:
+    """Hover notes of a local of an unrolled `comptime for`: its type in
+    each iteration, or -- the loop pattern's name -- the iterations' values
+    (phase 4c, decisions D-161)."""
+    out: list[str] = []
+    if len(d.hir_types) > 1:
+        names: list[str] = []
+        for t in d.hir_types[:MAX_SHOWN_ITERATIONS]:
+            names.append("`" + (type_str(t) or str(t)) + "`")
+        more = "" if len(d.hir_types) <= MAX_SHOWN_ITERATIONS else f", ... ({len(d.hir_types)} types)"
+        out.append("in the `comptime for` iterations: " + ", ".join(names) + more)
+    if len(d.unroll_labels) > 0:
+        shown: list[str] = []
+        for label in d.unroll_labels[:MAX_SHOWN_ITERATIONS]:
+            shown.append("`" + label + "`")
+        more = ""
+        if len(d.unroll_labels) > MAX_SHOWN_ITERATIONS:
+            more = f", ... ({len(d.unroll_labels)} iterations)"
+        out.append("a constant of each `comptime for` iteration: " + ", ".join(shown) + more)
+    return out
+
+
+def reflect_hover(uses: list[tuple[object, str, str]]) -> str:
+    """A reflection member (phase 4c, decisions D-154): its type and value
+    -- ``usize = 8`` -- or, for a member answered several times (instances,
+    `comptime for` iterations), each distinct answer."""
+    first_ty, member, text = uses[0]
+    rtype = RF.MEMBER_TYPES.get(member, "")
+    shown: list[str] = []
+    for (ty, _m, value) in uses:
+        line = f"`{type_str(ty) or ty}.{member}`"
+        if value != "":
+            line += f" = {value}"
+        if line not in shown:
+            shown.append(line)
+    code = rtype
+    notes: list[str] = []
+    if len(shown) == 1 and text != "" and member not in ("fields", "variants", "decls"):
+        code = f"{rtype} = {text}"
+    elif len(shown) == 1 and text != "":
+        notes.append(text)
+    notes.append(f"reflection member `{member}` of `{type_str(first_ty) or first_ty}` (spec 3.2)")
+    if len(shown) > 1:
+        notes.append("answered for each instance or `comptime for` iteration:")
+        for line in shown[:MAX_SHOWN_ITERATIONS]:
+            notes.append(line)
+        if len(shown) > MAX_SHOWN_ITERATIONS:
+            notes.append(f"... and {len(shown) - MAX_SHOWN_ITERATIONS} more")
+    return hover_markdown(code, notes, None)
+
+
+def builtin_hover(idx: Index, node: A.BuiltinCall) -> str | None:
+    """``@This()`` (the type it names, with its kind) and
+    ``@compile_error(msg)`` (its message) (phase 4c, D-157, D-158)."""
+    key = (node.span.start, node.span.end)
+    if node.name == "This":
+        t = idx.this_types.get(key)
+        notes = ["`@This()`: the innermost enclosing `struct` / `enum` type expression, like `Self` (spec 6.3)"]
+        if t is None:
+            return hover_markdown("@This()", notes, None)
+        kind = RF.kind_name(t) if isinstance(t, T.Type) else ""
+        word = kind.lower() if kind in ("Struct", "Enum") else "type"
+        if isinstance(t, T.Type) and T.is_linear(t):
+            word = "linear " + word
+        return hover_markdown(f"{word} {type_str(t) or t}", notes + [f"kind: `TypeKind.{kind}`"], None)
+    if node.name == "compile_error":
+        msg = idx.compile_errors.get(key)
+        notes = ["`@compile_error(msg)`: fails compilation with `msg` when it is evaluated (spec 6.1)"]
+        if msg is not None:
+            return hover_markdown("@compile_error(\"" + msg + "\")", notes + ["evaluated here: error C011"], None)
+        lit = ""
+        if len(node.args) == 1 and isinstance(node.args[0], A.StrLit):
+            lit = node.args[0].value.decode("utf-8", "replace")
+            return hover_markdown("@compile_error(\"" + lit + "\")", notes + ["not evaluated here"], None)
+        return hover_markdown("@compile_error(msg)", notes, None)
+    for name, sig, doc in BUILTINS:
+        if name == node.name:
+            return hover_markdown(sig, [doc], None)
+    return None
+
+
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
+    bnode = idx.builtin_at(offset)
+    if bnode is not None:
+        bmd = builtin_hover(idx, bnode)
+        if bmd is not None:
+            end = bnode.span.start + 1 + len(bnode.name)
+            if bnode.name == "This":
+                end = bnode.span.end
+            return {"contents": {"kind": "markdown", "value": bmd}, "range": li.range_of(bnode.span.start, end)}
+    rm = idx.reflect_at(offset)
+    if rm is not None:
+        return {"contents": {"kind": "markdown", "value": reflect_hover(rm[2])}, "range": li.range_of(rm[0], rm[1])}
     op = idx.coalesce_at(offset)
     if op is not None:
         md = coalesce_hover(idx, op)
@@ -663,6 +770,7 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
                 where = body_instance_note(idx, o.start)
                 if where is not None:
                     notes = notes + [where]
+                notes = notes + unrolled_notes(d)
             cv = d.const_value
             tv = getattr(cv, "type_value", None)
             if (d.kind in ("const", "assoc_const", "local_const") and getattr(cv, "kind", None) == "type"
@@ -696,6 +804,15 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
             where = body_instance_note(idx, offset)
             if where is not None:
                 notes.append(where)
+            per = idx.unrolled_types.get((s, e))
+            if per is not None and len(per) > 1:
+                # Inside an unrolled `comptime for` (phase 4c, D-156).
+                names: list[str] = []
+                for t in per[:MAX_SHOWN_ITERATIONS]:
+                    names.append("`" + (type_str(t) or str(t)) + "`")
+                more = "" if len(per) <= MAX_SHOWN_ITERATIONS else f", ... ({len(per)} types)"
+                notes.append("in the `comptime for` iterations: " + ", ".join(names) + more)
+                ts = " / ".join(type_str(t) or str(t) for t in per[:MAX_SHOWN_ITERATIONS])
             md = hover_markdown(ts, notes, None)
             return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(s, e)}
     return None
@@ -1169,6 +1286,8 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
             cur = Target(idx.as_type_def(d, 0), True)
         elif d.kind in FN_KINDS:
             return None
+        elif is_type_param(d):
+            cur = Target(None, True)  # `T.` for `comptime T: type` (phase 4c)
         else:
             cur = Target(idx.value_type_def(d), False)
     i = 1
@@ -1212,6 +1331,30 @@ def member_items(idx: Index, t: Target) -> list[dict]:
                 items.append(completion_item(idx, m, CK_FIELD, "0"))
             elif k == "method":
                 items.append(completion_item(idx, m, CK_METHOD, "1"))
+    if t.is_type:
+        # After the associated items, the reflection members their names do
+        # not hide (spec 3.2, decisions D-154).
+        hidden: set[str] = set()
+        for m in d.children:
+            if m.kind != "field":
+                hidden.add(m.name)
+        items.extend(reflect_items(hidden))
+    return items
+
+
+def reflect_items(hidden: set[str]) -> list[dict]:
+    """The reflection members of a type value (phase 4c), less those an
+    associated item or variant hides."""
+    items: list[dict] = []
+    for name in RF.MEMBERS:
+        if name in hidden:
+            continue
+        label = name
+        detail = RF.MEMBER_TYPES[name]
+        if name == "has":
+            detail = "has(name: []u8) bool"
+        items.append({"label": label, "kind": CK_PROPERTY, "detail": detail,
+                      "documentation": "type reflection (spec 3.2)", "sortText": "2" + name})
     return items
 
 
@@ -1389,6 +1532,11 @@ def completion(idx: Index, offset: int) -> dict:
             target = resolve_chain(idx, segs, offset)
         except Exception:
             target = None
+        if target is None and len(segs) == 1 and not segs[0].call and (
+                segs[0].name in primitives() or segs[0].name in RF.BUILTIN_TYPE_NAMES):
+            target = Target(None, True)  # `u8.`: a primitive type's reflection members (phase 4c)
+        if target is not None and target.tdef is None and target.is_type:
+            return {"isIncomplete": False, "items": reflect_items(set())}
         if target is None or target.tdef is None:
             return {"isIncomplete": False, "items": []}
         return {"isIncomplete": False, "items": member_items(idx, target)}
@@ -1433,6 +1581,9 @@ BUILTINS: list[tuple[str, str, str]] = [
     ("comptime_alloc", "@comptime_alloc(T, n) *mut T", "allocate `n` cells of comptime memory (decisions D-138)"),
     ("comptime_free", "@comptime_free(p)", "free a `@comptime_alloc` block (decisions D-138)"),
     ("comptime_slice", "@comptime_slice(p, n) []T", "a slice over `n` written cells of a comptime block (D-138)"),
+    ("This", "@This() type", "the innermost enclosing `struct` / `enum` type, like `Self` (spec 6.3, D-158)"),
+    ("compile_error", "@compile_error(msg) never",
+     "fail compilation with `msg` when evaluated: in a taken `comptime if` branch or a used instance (D-157)"),
 ]
 
 
@@ -1515,9 +1666,50 @@ def to_lsp_diagnostic(d: object, own_path: str, own_file: object, li: LineIndex,
         "source": "charmi0",
         "message": prefix + diagnostic_message(d),
     }
+    for note in list(getattr(d, "notes", []) or []):
+        # "in the instance `max(T = Point)`, first instantiated at
+        # FILE:LINE:COL" (and a member's "made at" / "first used at"): the
+        # instantiation chain of a C011 (phase 4c) or any instance error.
+        loc = note_location(str(note), own_path, li, other_index)
+        if loc is not None:
+            related.append({"location": loc, "message": str(note)})
     if related:
         out["relatedInformation"] = related
     return out
+
+
+NOTE_AT_RE = re.compile(r" at (\S+):(\d+):(\d+)(?:,|$)")
+
+
+def note_location(note: str, own_path: str, li: LineIndex, other_index: dict) -> dict | None:
+    """The last ``at FILE:LINE:COL`` of a note as an LSP location (lines
+    and columns are 1-based code points)."""
+    found = None
+    for m in NOTE_AT_RE.finditer(note):
+        found = m
+    if found is None:
+        return None
+    path = found.group(1)
+    line = int(found.group(2)) - 1
+    col = int(found.group(3)) - 1
+    if line < 0 or col < 0:
+        return None
+    text = None
+    if path == own_path:
+        text = li.text
+    if text is None:
+        start = {"line": line, "character": col}
+        return {"uri": path_to_uri(path), "range": {"start": start, "end": start}}
+    lines = text.split("\n")
+    if line >= len(lines):
+        return None
+    offset = 0
+    k = 0
+    while k < line:
+        offset += len(lines[k]) + 1
+        k += 1
+    offset += min(col, len(lines[line]))
+    return {"uri": path_to_uri(path), "range": li.range_of(offset, offset)}
 
 
 def is_own(span: object, own_file: object, own_path: str) -> bool:
@@ -1606,6 +1798,13 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
         elif is_linear_type(d.hir_type):
             mods |= _TM["linear"]
         toks.append((o.start, o.end, _TT[tname], mods))
+    taken: set[tuple[int, int]] = set()
+    for t0 in toks:
+        taken.add((t0[0], t0[1]))
+    for (s, e) in idx.reflect_members:
+        # `Point.size`: a read-only property (phase 4c, D-154).
+        if (s, e) not in taken:
+            toks.append((s, e, _TT["property"], _TM["readonly"]))
     for (s, e) in idx.coalesce_ops:
         toks.append((s, e, _TT["operator"], 0))
     for (s, e) in idx.pipe_ops:

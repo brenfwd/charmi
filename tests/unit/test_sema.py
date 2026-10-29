@@ -292,6 +292,14 @@ class HirValidator:
             self.expr(h.body)
         elif isinstance(h, hir.HFor):
             self.for_loop(h)
+        elif isinstance(h, hir.HUnrolled):
+            # Phase 4c (D-156): one void block per iteration, labelled.
+            if not isinstance(h.ty, T.VoidType) or h.kw_span is None or len(h.labels) != len(h.blocks):
+                self.bad("HUnrolled type / kw_span / labels")
+            for blk in h.blocks:
+                if not isinstance(blk, hir.HBlock):
+                    self.bad("HUnrolled block is not an HBlock")
+                self.expr(blk)
         elif isinstance(h, hir.HBreak):
             if h.value is not None:
                 self.expr(h.value)
@@ -523,6 +531,8 @@ def iter_exprs(h):
             stack.extend([x.cond, x.body])
         elif isinstance(x, hir.HFor):
             stack.extend([x.iterable, x.lo, x.hi, x.body])
+        elif isinstance(x, hir.HUnrolled):
+            stack.extend(reversed(x.blocks))
         elif isinstance(x, (hir.HBreak, hir.HReturn)):
             stack.append(x.value)
         elif isinstance(x, hir.HCall):
@@ -1853,34 +1863,35 @@ class UnsupportedTests(SemaTestCase):
             const E = enum { A, B }
             fn f(x: i32) void {
                 let a = match x { _ => 1 }
-                inline for i in 0..3 { }                 // <- T015
+                inline for i in 0..3 { }
                 let c = fn || () void { }
                 defer { }
                 let d = comptime { 1 }
-                let k = @This()                          // <- T015
+                let k = @This()                          // <- N001
                 let p = E.A
                 let q: ?i32 = null                       // <- T001
                 let r = x?                               // <- T007
                 let u = try x                            // <- T007
                 let v = 0..3                             // <- T015
                 let w: !i32 = 0                          // <- T015
-                comptime if true { }                     // <- T015
-                @compile_error("no")                     // <- T015
+                comptime if true { }
+                @compile_error("no")                     // <- C011
             }
             fn g(comptime T: type, x: i32) void { }
             """)
 
     def test_comptime_constructs_of_later_slices(self):
-        # Phase 4a keeps T015 for `comptime if` / `comptime for` (4c),
-        # `@compile_error` (4c) and `comptime T: type` (4b); its own
-        # constructs -- `comptime { }`, comptime value parameters, the
-        # comptime allocator builtins -- check (decisions D-137, D-142).
+        # Phase 4a's constructs -- `comptime { }`, comptime value parameters,
+        # the comptime allocator builtins -- check (decisions D-137, D-142);
+        # since phase 4c so do `comptime if` / `comptime for` (D-155,
+        # D-156); `@embed_file` (4d) stays T015.
         self.expect("""
             fn zeros(comptime n: usize) [n]u8 { [0] ** n }
             fn f() void {
                 let a = comptime { 1 +% 2 }
                 let z = zeros(3)
-                comptime for i in 0..3 { }               // <- T015
+                comptime for i in 0..3 { }
+                let e = @embed_file("x")                 // <- T015
             }
             """)
 

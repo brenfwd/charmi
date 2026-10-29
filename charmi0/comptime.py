@@ -611,6 +611,8 @@ class Evaluator:
             hir.HTypeOp: self.ev_type_op,
             hir.HDynCall: self.ev_dyn_call,
             hir.HOpaque: self.ev_opaque,
+            hir.HReflect: self.ev_reflect,
+            hir.HUnrolled: self.ev_unrolled,
         }
         self.binop_table: dict = {
             "add": self.op_arith, "sub": self.op_arith, "mul": self.op_arith,
@@ -1085,6 +1087,38 @@ class Evaluator:
         if func is None:
             return self.abort()  # reported
         return self.call_function(func, [], e.span)
+
+    def ev_reflect(self, e: hir.HReflect) -> object:
+        """A reflection member of a type this code computed (phase 4c,
+        decisions D-154): sema answers it (``Checker.reflect_dynamic``)."""
+        t = self.eval(e.operand)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(t, VType)
+        arg: object = None
+        if e.arg is not None:
+            arg = self.eval(e.arg)
+            if self.flow != FLOW_NONE:
+                return VOID
+        v = self.host.reflect_dynamic(e.member, t.ty, arg, e.module, e.span)
+        if v is None:
+            return self.abort()  # reported
+        return v
+
+    def ev_unrolled(self, e: hir.HUnrolled) -> object:
+        """A `comptime for` unrolled by sema (phase 4c, decisions D-156):
+        its blocks in order; ``continue`` goes on with the next one, ``break``
+        leaves.  No back edge, so no quota."""
+        for blk in e.blocks:
+            self.ev_block(blk)
+            if self.flow != FLOW_NONE:
+                k = self.loop_flow(e)
+                if k == 1:
+                    self.flow_value = VOID
+                    return VOID
+                if k == 2:
+                    return VOID
+        return VOID
 
     def ev_opaque(self, e: hir.HOpaque) -> object:
         """A value the generic pre-check could not type (D-148): it has no
@@ -2395,6 +2429,8 @@ class Evaluator:
                 return VOID
             args.append(v)
         name = e.name
+        if name == "compile_error":
+            return self.abort()  # reported by sema (C011): its code is never evaluated (D-157)
         if name == "set_eval_quota":
             n = args[0]
             assert isinstance(n, int)

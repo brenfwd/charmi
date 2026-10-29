@@ -60,6 +60,13 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   Match: { wrap: (s) => `fn f(value: i32, expr: i32) i32 {\n${s}\n}\n${MAIN}`, full: false },
   "Unsafe block": { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: true },
   "Comptime block": { wrap: (s) => `fn f() i32 {\n${s}\n}\n${MAIN}`, full: true },
+  // Phase 4c: a generic's guard (the default condition `T.linear` is false
+  // for `u8`, so the `@compile_error` is not evaluated) and an unrolled loop.
+  "Comptime if": { wrap: (s) => `fn f(comptime T: type) void {\n${s}\n}\n\npub fn main() i32 {\n    f(u8)\n    0\n}\n`, full: true },
+  "Comptime for": {
+    wrap: (s) => `const P = struct { x: u8 }\nfn f(comptime T: type) void {\n${s}\n}\n\npub fn main() i32 {\n    f(P)\n    0\n}\n`,
+    full: true,
+  },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
   Test: { wrap: (s) => s + MAIN, full: false },
 };

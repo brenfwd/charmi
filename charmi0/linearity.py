@@ -63,8 +63,9 @@ Transfer rules (operands are processed left to right, then the destination):
 * ``Return``: after the returned operand was consumed, any tracked local with
   a ``LIVE`` obligation is L001 at the return (normally only possible for a
   temporary, since lowering emits StorageDead for user locals and params).
-* ``Unreachable`` (after a call to a never-returning function): no checks,
-  the path never continues (decisions D-034).
+* ``Unreachable`` (after a call to a never-returning function, or a
+  ``@compile_error`` in check-only CIR): no checks, the path never
+  continues (decisions D-034, D-161).
 * Enums (decisions D-070) are leaf nodes: which variant a value holds is
   not known statically.  A place ``e.<k>...`` (``ProjVariant``) is a part
   of the enum node ``e``: reading or borrowing it needs ``e`` ``LIVE``;
@@ -99,7 +100,7 @@ from __future__ import annotations
 
 from . import cir
 from . import types as T
-from .diagnostics import Diagnostics, Label, Span, note_instance_errors, precheck_errors
+from .diagnostics import Diagnostics, Label, Span, iteration_notes, note_instance_errors, precheck_errors
 
 UNINIT = 0
 LIVE = 1
@@ -156,7 +157,7 @@ def check_terminators(fn: cir.Function, order: list[cir.BasicBlock]) -> None:
         if b.term is None:
             raise ValueError(f"CIR contract violation: reachable block bb{b.id} of {fn.name} has no terminator")
         if isinstance(b.term, cir.Unreachable):
-            ok = False
+            ok = b.term.compile_error  # a `@compile_error` in check-only CIR (D-161)
             if len(b.insts) > 0:
                 last = b.insts[len(b.insts) - 1]
                 if isinstance(last, cir.Call) and isinstance(cir.call_ret(fn, last), T.NeverType):
@@ -509,7 +510,9 @@ class _FnChecker:
         self.diags = diags
         self.report = False
         self.raw_assign = False  # in an `Assign` marked `raw` (D-150)
+        self.cur_block: cir.BasicBlock | None = None  # the block being transferred
         self.reported: set[tuple[str, int, Span | None]] = set()
+        self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         self.tracked: list[Tracked] = []
         self.index_of: dict[int, int] = {}
         # The left operands of this fn's pipelines (the spans of their
@@ -639,6 +642,12 @@ class _FnChecker:
         if key in self.reported:
             return
         self.reported.add(key)
+        if self.cur_block is not None:
+            more = iteration_notes(self.unrolled_seen, self.cur_block.iterations, code, span, message)
+            if more is None:
+                return  # reported for an earlier `comptime for` iteration (D-161)
+            if len(more) > 0:
+                notes = list(notes or []) + more
         secondary: list[Label] = []
         if tr is not None and tr.local.span is not None:
             if tr.named:
@@ -702,6 +711,9 @@ class _FnChecker:
             help = (f"`{what}` was moved into the `_` of a pipeline (the left operand of `|>` is taken by "
                     f"value); to keep using `{what}`, pipe a borrow, `&{what} |> ...`, when the right-hand "
                     "side only reads it (decisions D-133, D-134)")
+        # In an unrolled `comptime for` (no back edge) a value consumed by an
+        # earlier iteration is L002, not L004; ``error`` names the iteration
+        # (D-156, D-161).
         self.error("L002", tr, span, msg, label=label, extra=extra, help=help)
         return False
 
@@ -1139,6 +1151,7 @@ class _FnChecker:
         raise TypeError(f"unknown terminator {t!r}")
 
     def transfer_block(self, block: cir.BasicBlock, st_in: FnState) -> FnState:
+        self.cur_block = block  # its `iterations` name `comptime for` iterations (D-156, D-161)
         st = st_in.copy()
         for inst in block.insts:
             self.transfer_inst(st, inst)
@@ -1277,6 +1290,7 @@ class _FnChecker:
 
         self.report = True
         for b in order:
+            self.cur_block = b  # a join error (L003) is the join block's (D-161)
             st_in = self.block_in(b, init, preds, outs, rpo_index)
             self.transfer_block(b, st_in)
 

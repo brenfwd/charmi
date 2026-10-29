@@ -1,24 +1,30 @@
 // Spec 6.3: the `List(T)` type constructor (phase 4b; decisions D-146,
-// D-148, D-152).  The list is the spec's, with `Self` for `@This()` and
-// without the two `comptime if T.linear { @compile_error(..) }` guards (4c
-// restores all three verbatim); its Phase 5 parts are stand-ins: the
-// `Allocator` free struct over `malloc` / `free` (generic `alloc` / `free`
-// taking the element type), `AllocError`, `null_ptr(T)`, `size_of(T)` (for
-// 4c's `T.size`), `grow`, and `pop` to get elements back (`p.read()`).
-// `p.write(x)` / `p.read()` are the raw-pointer methods of decisions D-150
-// (the spec's `self.items.add(self.len).write(x)` verbatim).  `self.len +=
-// 1` is `self.len = self.len +% 1`: the intraprocedural range analysis
-// cannot see `len < cap` across `grow`
-// (spec 5.2; interprocedural summaries are Phase 10).  `List` is `pub`, so
-// its `pub` methods pass the linear pre-check with `T` linear (C003
-// otherwise).  It holds `u8` and `Ticket` elements; a failed push hands the
-// ticket back in `Err((e, x))`.
+// D-148, D-152; phase 4c, D-160).  The list is the spec's, with `const Self
+// = @This()` and both `comptime if T.linear { @compile_error(..) }` guards
+// verbatim; its Phase 5 parts are stand-ins: the `Allocator` free struct
+// over `malloc` / `free` (generic `alloc` / `free` taking the element type,
+// sized with `T.size`), `AllocError`, `null_ptr(T)`, `grow`, `pop` to get
+// elements back (`p.read()`), and the `drain(f)` and `free_empty(alloc)`
+// that the guard messages name (test-local: `drain` hands every element to
+// `f`).  `p.write(x)` / `p.read()` are the raw-pointer methods of decisions
+// D-150 (the spec's `self.items.add(self.len).write(x)` verbatim).
+// `self.len += 1` is `self.len = self.len +% 1`: the intraprocedural range
+// analysis cannot see `len < cap` across `grow` (spec 5.2; interprocedural
+// summaries are Phase 10).  `List` is `pub`, so its `pub` methods pass the
+// linear pre-check with `T` linear -- `clear` and `deinit` thanks to their
+// guards (spec 6.2).  It holds `u8` and `Ticket` elements; a list of
+// tickets is pushed, drained and freed (calling `clear` or `deinit` on it
+// is C011: tests/reject/c011_list_clear.charmi, c011_list_deinit.charmi),
+// and a failed push hands the ticket back in `Err((e, x))`.
 // expect-output:
 // bytes: 10 cap 16
 // sum: 45
 // tickets: 7 8
 // refused: 99
 // popped: 3 then none
+// drained 3
+// drained 2
+// drained 1
 
 extern "c" {
     fn printf(fmt: *u8, ...) i32
@@ -37,13 +43,6 @@ const Ticket = linear struct {
 
 const AllocError = enum { OutOfMemory }
 
-fn size_of(comptime T: type) usize {
-    unsafe {
-        let base: *mut T = @bit_cast(*mut T, 4096usize)
-        @bit_cast(usize, base.add(1)) -% 4096
-    }
-}
-
 fn null_ptr(comptime T: type) *mut T {
     unsafe { @bit_cast(*mut T, 0usize) }
 }
@@ -53,7 +52,7 @@ const Allocator = struct {
 
     pub fn alloc(self: Allocator, comptime T: type, n: usize) AllocError!*mut T {
         if n > self.limit { return Err(AllocError.OutOfMemory) }
-        let bytes = n.checked_mul(size_of(T)) ?? return Err(AllocError.OutOfMemory)
+        let bytes = n.checked_mul(T.size) ?? return Err(AllocError.OutOfMemory)
         match unsafe { malloc(bytes) } {
             Some(p) => Ok(unsafe { @bit_cast(*mut T, p) }),
             None => Err(AllocError.OutOfMemory),
@@ -70,6 +69,8 @@ pub fn List(comptime T: type) type {
         items: *mut T,
         len: usize,
         cap: usize,
+
+        const Self = @This()
 
         pub fn init() Self { Self { items: null_ptr(T), len: 0, cap: 0 } }
 
@@ -93,10 +94,30 @@ pub fn List(comptime T: type) type {
         }
 
         pub fn clear(self: &mut Self) void {
+            comptime if T.linear {
+                @compile_error("clear() would discard linear elements; use drain()")
+            }
             self.len = 0
         }
 
         pub fn deinit(self: Self, alloc: Allocator) void {
+            comptime if T.linear {
+                @compile_error("deinit() requires an empty list for linear T; use drain() then free_empty()")
+            }
+            let Self { items, len: _, cap } = self
+            alloc.free(T, items, cap)
+        }
+
+        pub fn drain(self: &mut Self, f: fn(T) void) void {
+            loop {
+                let n = self.len
+                if n == 0 { break }
+                self.len = n - 1
+                f(unsafe { self.items.add(n - 1).read() })
+            }
+        }
+
+        pub fn free_empty(self: Self, alloc: Allocator) void {
             let Self { items, len: _, cap } = self
             alloc.free(T, items, cap)
         }
@@ -116,6 +137,10 @@ pub fn List(comptime T: type) type {
             Ok({})
         }
     }
+}
+
+fn print_ticket(t: Ticket) void {
+    unsafe { printf("drained %d\n".ptr, t.redeem()) }
 }
 
 fn redeem_all(list: &mut List(Ticket)) u32 {
@@ -170,7 +195,16 @@ pub fn main() i32 {
     let empty = refused.pop()
     let rest = match empty { Some(t) => t.redeem(), None => 0 }
     unsafe { printf("popped: %d then %s\n".ptr, n, if rest == 0 { "none".ptr } else { "some".ptr }) }
-    refused.deinit(alloc)
-    tickets.deinit(alloc)
+    refused.free_empty(alloc)
+    tickets.free_empty(alloc)
+
+    var drained = List(Ticket).init()
+    var id: u32 = 1
+    while id <= 3 {
+        match drained.push(alloc, Ticket.new(id)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+        id += 1
+    }
+    drained.drain(print_ticket)
+    drained.free_empty(alloc)
     0
 }

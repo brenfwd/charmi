@@ -640,9 +640,14 @@ class Return:
 
 @dataclass(eq=False)
 class Unreachable:
-    """Only after a call to a never-returning function."""
+    """Only after a call to a never-returning function -- or, with
+    ``compile_error``, at a ``@compile_error`` in CIR lowered for the
+    checkers only (a generic pre-check function, its closures, comptime code;
+    phase 4c, decisions D-159, D-161): that path ends there, with no
+    obligations, as after ``abort()``.  Never in compiled code."""
 
     span: Span | None = None
+    compile_error: bool = False
 
 
 Terminator = Goto | Branch | Return | Unreachable
@@ -655,6 +660,13 @@ class BasicBlock:
     term: Terminator | None = None
     merge_span: Span | None = None  # join point of a branching construct (L003)
     loop_span: Span | None = None  # loop header (L004)
+    # Phase 4c (decisions D-156, D-161): the block belongs to iterations of
+    # unrolled `comptime for`s, innermost first ("f = y", then the
+    # enclosing loop's "i = 1"): an error a CIR checker reports in it is
+    # reported once per (code, span, message) in its function, with one
+    # note per label, "in the `comptime for` iteration `f = y`"
+    # (``diagnostics.iteration_notes``).  Empty outside unrolled bodies.
+    iterations: list[str] = field(default_factory=list)
 
     @property
     def successors(self) -> list["BasicBlock"]:

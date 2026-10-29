@@ -233,6 +233,7 @@ ERROR_CODES: dict[str, str] = {
     "C008": "not evaluable at compile time",
     "C009": "comptime evaluation failed",
     "C010": "type argument must be free",
+    "C011": "`@compile_error` evaluated",
     "M001": "macro argument parse error",
     "M002": "unterminated brace group",
     "M003": "macro expansion depth limit exceeded",
@@ -514,6 +515,44 @@ def precheck_errors(diags: Diagnostics, first: int, fn_name: str, name_span: Spa
     for d in kept:
         diags.items.append(d)
     return dropped
+
+
+def iteration_notes(seen: set, iterations: list[str], code: str, span: Span | None,
+                    message: str) -> list[str] | None:
+    """An error a CIR checker found in a block of unrolled `comptime for`
+    iterations (``cir.BasicBlock.iterations``, innermost label first;
+    decisions D-156, D-161): None if the same (code, span, message) was
+    already reported for this function (``seen``, one set per checked
+    function: drop it), else its notes -- "in the `comptime for` iteration
+    `f = x`", one per label.  Outside unrolled bodies: no notes."""
+    if len(iterations) == 0:
+        return []
+    key: tuple = (code, "", -1, -1, message)
+    if span is not None:
+        key = (code, span.file.path, span.start, span.end, message)
+    if key in seen:
+        return None
+    seen.add(key)
+    out: list[str] = []
+    for label in iterations:
+        out.append(f"in the `comptime for` iteration `{label}`")
+    return out
+
+
+def drop_precheck_errors(diags: Diagnostics, first: int) -> None:
+    """Drop the errors reported since ``diags.items[first]`` while the
+    generic pre-check ran (``Diagnostic.precheck``); the others -- real work
+    the pre-check caused -- stay (decisions D-153, D-161)."""
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.precheck and d.severity == "error":
+            found = diags.instance_seen.get(instance_key(d))
+            if found is not None and found[0] is d:
+                del diags.instance_seen[instance_key(d)]
+            del diags.items[i]
+            continue
+        i += 1
 
 
 def severity_tag(d: Diagnostic) -> str:

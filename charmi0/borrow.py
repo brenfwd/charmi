@@ -114,7 +114,7 @@ from __future__ import annotations
 
 from . import cir
 from . import types as T
-from .diagnostics import Diagnostics, Label, Span, note_instance_errors, precheck_errors
+from .diagnostics import Diagnostics, Label, Span, iteration_notes, note_instance_errors, precheck_errors
 from .linearity import check_terminators, fallback_span, place_name, reverse_postorder
 
 READ = "read"
@@ -356,6 +356,8 @@ class _FnChecker:
         # local id -> loans on places *through* that local (reborrows of its referent)
         self.deref_loans: dict[int, list[int]] = {}
         self.reported: set[tuple[str, int, Span | None]] = set()
+        self.cur_block: cir.BasicBlock | None = None  # the block of the check pass (D-161)
+        self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         # parameter local id -> its EXTERNAL pseudo-loan (decisions D-097)
         self.ext_loan: dict[int, int] = {}
         # Loans on this frame's own storage that a `return` value may hold:
@@ -1030,10 +1032,27 @@ class _FnChecker:
         if key in self.reported:
             return
         self.reported.add(key)
+        notes = self.unrolled_notes(code, span, message, notes)
+        if notes is None:
+            return  # reported for an earlier `comptime for` iteration (D-161)
         secondary: list[Label] = []
         if loan is not None and loan.span is not None:
             secondary.append(Label(loan.span, loan_label))
         self.diags.error(code, message, span, label=label, secondary=secondary, notes=notes, help=help)
+
+    def unrolled_notes(self, code: str, span: Span | None, message: str,
+                       notes: list[str] | None) -> list[str] | None:
+        """``notes`` plus the `comptime for` iterations of the block being
+        checked; None for an error already reported for an earlier
+        iteration (decisions D-161)."""
+        if self.cur_block is None:
+            return notes
+        more = iteration_notes(self.unrolled_seen, self.cur_block.iterations, code, span, message)
+        if more is None:
+            return None
+        if len(more) == 0:
+            return notes
+        return list(notes or []) + more
 
     def loans_of(self, h: dict[int, set[int]], live: set[int], skip: int) -> set[int]:
         """Loans held by the live locals other than ``skip``, plus the loans
@@ -1202,7 +1221,10 @@ class _FnChecker:
             help = ("each iteration of a `for` loop over `&mut` reborrows the array for its element, so element "
                     "references of different iterations cannot be in use at the same time (decisions D-080); "
                     "keep an index or a copy of the value instead of the reference")
-        self.diags.error(code, msg, span, label=label, secondary=secondary, notes=notes, help=help)
+        all_notes = self.unrolled_notes(code, span, msg, notes)
+        if all_notes is None:
+            return
+        self.diags.error(code, msg, span, label=label, secondary=secondary, notes=all_notes, help=help)
 
     def loan_holder(self, lid: int) -> int:
         """A named local, live at the current instruction, that may hold
@@ -1594,6 +1616,7 @@ class _FnChecker:
         self.outs = outs
         self.collect_returned(order)
         for b in order:
+            self.cur_block = b  # its `iterations` name `comptime for` iterations (D-161)
             h = self.holds_in(b, preds, outs)
             before, after, term_before = self.inst_liveness(b, self.block_live_out(b, live_in))
             for i, inst in enumerate(b.insts):

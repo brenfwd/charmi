@@ -191,6 +191,16 @@ class FnSymbol(Symbol):
         self.arg_spans: dict[str, Span] = {}
         self.lazy = False
         self.lazy_queued = False
+        # Phase 4c: where a lazy member was first used (its member note) and
+        # the instances whose checking used it there (their notes, innermost
+        # first; decisions D-161).  ``body_deferred``: a real instance the
+        # generic pre-check asked for -- its signature is declared, its body
+        # is checked (and the instance compiled) only once real code uses
+        # it, so the pre-check never evaluates a `@compile_error` in it
+        # (D-157, D-161).
+        self.first_use: Span | None = None
+        self.first_use_notes: list[str] = []
+        self.body_deferred = False
         self.precheck = False
         # A type constructor's instance: ``result_expr`` -- its body returns
         # a `struct` / `enum` expression (directly or through an immutable

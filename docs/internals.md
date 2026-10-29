@@ -33,6 +33,10 @@ source text
       # constructors, members of constructed types checked once used
       # (lazy), and the pre-check functions of `pub` generics
       # (HProgram.prechecks, never codegen'd; checked before the bodies)
+      # phase 4c (D-154..D-160): type reflection through reflect.py
+      # (pure functions over types.Type, lists cached on the types),
+      # `comptime if` (only the taken branch is checked), `comptime for`
+      # (unrolled into hir.HUnrolled), `@compile_error` (C011), `@This()`
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
@@ -126,6 +130,10 @@ emitted. The **line** of the primary span is part of the test contract
 | C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) |
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
+| C011 (phase 4c) | sema (`BodyChecker.check_compile_error`) | the `@compile_error(...)` call, message = `msg` verbatim; instance notes as for every instance error (a member of a constructed type also names its first use, `Checker.member_note`), the same (span, message) of another instance counted in the first; never in the generic pre-check (D-157, D-159) |
+| N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001); `@embed_file` / `@compile_error_at` (T015 until 4d / 4f) (D-157, D-158) |
+| N004 / T018 / T003 / T021 (reflection; phase 4c) | sema (`Checker.reflect`, `BodyChecker.reflect_member`, `check_assoc_call`) | N004: the member name of a reflection member that does not apply (`i32.fields`), with a help naming the one that does; T018: the whole `S.size` / `S.fields` / `S.linear` / `S.view` of a type whose fields are being evaluated (`Checker.defining`; a `true` kind is final), naming that type (`reflect.defining_part`: `` `(?S).size` ... `S` is still being defined ``); T021: the whole `T.size` / `T.align` / `T.fields` of a type larger than `isize.MAX` bytes, once per type; T003: `T.size()` (D-154, D-161) |
+| D003 (`comptime for`; phase 4c) | sema (`BodyChecker.check_comptime_for`) | the `comptime for` / `inline for` keywords of the loop whose iteration would be the function instance's 16,385th, once per function (D-156) |
 | C009 (phase 4a) | sema (comptime.py `Evaluator.safety`; `Freezer` for values leaving the evaluation) | the failing operation (operator token, index, the whole `xs[a..b]`, the coerced expression, the dereference, a `@comptime_slice` outside a `@comptime_alloc` block), with the frame labels; for a `&mut` / raw pointer / freed cell / dead frame object leaving the evaluation: the evaluation site (D-139, D-140, D-144) |
 | L00x, B00x in comptime code (phase 4a) | sema (`Checker.check_comptime_code`, calling `linearity.check_function` / `borrow.check_function` on `lower.lower_for_checks`) | as for run-time code (the rows below), reported during sema: a comptime-only function's body after it is checked, a top-level evaluation before it runs (D-144) |
 | T028 | sema | the `??` token whose left operand is not a `?T` (an `E!T`, an integer, a `&?T`, ...), with a secondary label at the left operand (D-111) |
@@ -140,7 +148,7 @@ emitted. The **line** of the primary span is part of the test contract
 | N007 (widening) | sema (`BodyChecker.widen_error`) | the `?` / the widened value / the returned call when an enum whose variants this module cannot use (`Checker.variants_visible`: a private enum of another module, a package-private one of another package) is widened into an inferred error set (D-126) |
 | T015 (`f.Error`) | sema (`Checker.error_set_nameable`) | the `f.Error` path in a struct field, enum payload, module / associated constant (annotation or value) or extern declaration, once per span (D-124, D-126) |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm; for a pipeline's topic `_` the `\|>` token (D-133) |
-| L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
+| L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068); in an unrolled `comptime for`, with the iteration notes every CIR error there gets (`cir.BasicBlock.iterations`, D-156, D-161) |
 | L009 (called twice) | linearity | the call of a linear closure that was already consumed (`Function.callable_once`), with a label at the consuming use (D-092) |
 | L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or`/`??` operator, or the loop keyword for disagreeing `break`s |
 | L004 | linearity | the `loop_span` of the loop header = the `while`/`loop`/`for` keyword |
@@ -762,6 +770,75 @@ resolve can reject them with a helpful N009.
   running; `ast_children` / `mentions_local` find comptime locals in
   arguments.  `HProgram.member_uses` (constants of constructed types) is
   new, for tools.
+* Phase 4c (reflection and the comptime constructs; D-154..D-160).
+  **Reflection** (`charmi0/reflect.py`: pure functions over `types.Type` --
+  `kind_name`, `layout_problem`, the row builders and `cached_list`, which
+  keeps one frozen list per type and visibility class in
+  `StructType.reflect_cache` / `EnumType.reflect_cache`, tuples in
+  `Builtins.structural`; `Builtins` holds the soft built-in types `TypeKind`,
+  `Field`, `Variant`, `Decl`, made on first use by `Checker.builtins`):
+  `Checker.reflect(member, t, arg, ...)` answers a member (`Reflected`:
+  "ok" with a frozen value, "unknown" in the pre-check, "error"), reporting
+  N004 / T018 unless quiet; `hides_reflection` (a variant or associated item
+  wins), `reflect_view` (the visibility class), `soft_builtin_type`.  The
+  hooks: `BodyChecker.check_assoc_value` / `check_assoc_call` (`T.x`,
+  `T.has(name)`, `check_reflect_has`), `check_field` / `check_call` for a
+  parenthesized compound type and for a `type` value (`reflect_value_member`:
+  `hir.HReflect`, answered by `Checker.reflect_dynamic` for the
+  interpreter), `check_method_call` (`kind.is_numeric()`,
+  `check_is_numeric`), `Checker.eval_type` / `type_path` (the `ast.Field`
+  branch, `@This()`), and `Checker.static_path` -- the value of a path over
+  data known at check time (a comptime-only constant such as a `comptime
+  for` element, a reflection list: `f.name`, `T.fields[1].offset`,
+  `f.ty`), used by `check_field`, `check_index` and `type_path`;
+  `BodyChecker.static_hir` turns such a value into HIR (C008 for a
+  comptime-only one in run-time code).  `Checker.defining` holds the
+  structs / enums whose fields or payloads are being evaluated
+  (`create_struct`, `create_enum`).  **`comptime if`**
+  (`check_comptime_if`, `comptime_cond`): the condition is a comptime
+  region evaluated by `finish_comptime`; only the taken branch is checked
+  and returned (an `HBlock`; a false condition without `else` an empty
+  `void` block); in the pre-check an unknown condition checks both branches
+  into an `HIf` on an `HOpaque` (`check_unknown_if`, `ct_unknown`).
+  **`comptime for`** (`check_comptime_for`, `comptime_iterable`,
+  `ct_pattern_ok`, `bind_ct_pattern`): the iterable is one top-level
+  evaluation; the body is checked once per element into `hir.HUnrolled`
+  with a `LoopCtx` whose node is the `HUnrolled`, the pattern bound as
+  `ConstValue`s (`is_param`); `note_iteration` keeps one error per (code,
+  span) with the note "in the `comptime for` iteration `f = x`";
+  `BodyChecker.unrolled` counts against `reflect.MAX_UNROLLED` (D003).
+  **Builtins** (`check_builtin_call`, `KNOWN_BUILTINS`, `LATER_BUILTINS`):
+  `check_this` / `Checker.this_type` (`@This()`: the owner, like `Self`),
+  `check_compile_error` (C011, then `ct_stopped`: `check_expr` and
+  `check_block` check nothing more of this body; in the pre-check, on a
+  known path, `unavailable_linear` -> `HFunction.unavailable_linear`, which
+  `precheck_body` turns into "report nothing, check nothing on CIR"),
+  `comptime_bytes` (a comptime-known `[]u8`).  For tools:
+  `HProgram.reflect_uses`, `this_uses`, `compile_errors`.
+* Phase 4c review (D-161).  `Checker.reflect` answers `linear` / `view` of
+  a type being defined only when final (`reflect.defining_part`, else
+  T018), and reports T021 (`report_too_large`) for a type larger than
+  `isize.MAX`; `method_names` decides `Decl.is_method`, and
+  `reflect.member_names` / `builtin_member_names` (`INT_VALUE_MEMBERS`,
+  ...) what `has` is true for.  **What the pre-check uses is not real
+  use**: `precheck_binds` evaluates the comptime parameter types inside
+  `begin_precheck` and drops only pre-check diagnostics
+  (`diagnostics.drop_precheck_errors`); `use_fn` queues no lazy member while
+  `prechecking`; a real instance made while `prechecking` is
+  signature-only and `FnSymbol.body_deferred` (left out of the program)
+  until a real call finds it (`check_deferred_instance`, with that call's
+  notes) or a body needs it (`check_fn_body` clears the flag).  A lazy
+  member's notes add the instances whose checking first used it
+  (`FnSymbol.first_use_notes`).  `check_alt` routes a `comptime if` to
+  `check_comptime_if` (and `check_unknown_if` handles `alt_opt`);
+  `static_walk` roots a reflection path at a compound type
+  (`compound_type_root`); `const_int_of` folds `-`, `+`, `*`, `/`, `%` and
+  static paths; `eval_type` evaluates a `comptime if` and a
+  `@compile_error` in a type position (`eval_type_value`); `names_ct_local`
+  looks into an array length (`mentions_local`); `select_region` /
+  `comptime_local` name a comptime local in a `comptime if` condition or
+  `comptime for` iterable (C008).  `HUnrolled.bindings` carries the loop
+  pattern's names and types for tools.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -889,6 +966,18 @@ resolve can reject them with a helpful N009.
   `type` `Const`; `p.read()` (`HDeref.raw_owned`, no place) is one `Assign`
   marked `raw` moving the pointee into a temporary (`lower_raw_read`), and
   `p.write(x)` (`HAssign.raw_owned`) one `Assign` marked `raw` into `*p`.
+* Phase 4c (D-156, D-157, D-159): `hir.HUnrolled` is `lower_unrolled`: its
+  blocks one after the other, no back edge and no loop header; block `k`'s
+  `continue` target is the start of block `k + 1` (past the last: the exit),
+  `break` goes to the exit (`merge_span` = the `comptime for` keywords);
+  each iteration starts in a block of its own and every block lowered for
+  it gets its label in `cir.BasicBlock.iterations` (after the labels of
+  loops nested in it; D-161).  `hir.HReflect` (comptime code, `check_only`)
+  uses its operands and is an opaque value; `HComptimeBuiltin`
+  "compile_error" (only in check-only CIR: a pre-check function, its
+  closures, comptime code) ends its path with `cir.Unreachable(span,
+  compile_error=True)`, which `linearity.check_terminators` accepts like one
+  after a never-returning call (D-161).
 * Phase 3d (D-127, D-129): `FunctionLowerer.unsafe_depth` counts the
   `unsafe { }` blocks around the code being lowered (a deferred block is
   lowered with the depth where it was written, `ScopeEntry.unsafe_depth`;
@@ -1009,7 +1098,12 @@ every L-code is one C003 (`precheck_errors`), everything else is dropped;
 then the functions, adding an instance's `instance_notes` to the errors
 found in it (`note_instance_errors`, also in ranges.py).
 `cir.Forget(place)` (pre-check functions only) puts the local into the
-error-suppressing conflict state; the borrow checker ignores it.  In an
+error-suppressing conflict state; the borrow checker ignores it.  Phase 4c
+(D-156, D-161): an error linearity.py, borrow.py or ranges.py reports in a
+block with `iterations` (an unrolled `comptime for`) is reported once per
+(code, span, message) of the function, with one note per label, "in the
+`comptime for` iteration `f = x`" (`diagnostics.iteration_notes`, the
+checker's `cur_block` and `unrolled_seen`; an L002 there is never L004).  In an
 `Assign` marked `raw` (`p.read()` / `p.write(x)`), a place whose last
 dereference is of a raw pointer (`linearity.in_raw_memory`) is memory the
 pointer owns: moving a linear value out of it is no L011 and assigning one
