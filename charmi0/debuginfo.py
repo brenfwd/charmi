@@ -204,13 +204,45 @@ class DebugInfo:
             flags = flags + " | DISPFlagOptimized"
         node = self.node("DISubprogram", {
             "name": fn.name,
-            "linkageName": fn.symbol,
+            "linkageName": llfn.name,  # `charmi:main` for `main` (D-132)
             "scope": file,
             "file": file,
             "line": line,
             "type": self.node("DISubroutineType", {"types": self.tuple(sig)}),
             "scopeLine": line,
             "flags": self.tok_prototyped,
+            "spFlags": ir.DIToken(flags),
+            "unit": self.cu,
+        }, distinct=True)
+        llfn.set_metadata("dbg", node)
+        entry_loc = self.node("DILocation", {"line": line, "column": col, "scope": node})
+        return Subprogram(node, src, file, entry_loc)
+
+    def startup_subprogram(self, llfn: ir.Function, entry: cir.Function, internal: bool) -> "Subprogram":
+        """An artificial ``DISubprogram`` for a function of the program's
+        start-up (``codegen.StartupGen``, decisions D-132), at the line of
+        the Charmi `main`; every instruction of it gets its entry location."""
+        src: SourceFile | None = None
+        line = 0
+        col = 0
+        if entry.span is not None:
+            src = entry.span.file
+            line, col = src.line_col(entry.span.start)
+        file = self.file_node(src) if src is not None else self.cu_file
+        flags = "DISPFlagDefinition"
+        if internal:
+            flags = flags + " | DISPFlagLocalToUnit"
+        if self.optimized:
+            flags = flags + " | DISPFlagOptimized"
+        node = self.node("DISubprogram", {
+            "name": llfn.name,
+            "linkageName": llfn.name,
+            "scope": file,
+            "file": file,
+            "line": line,
+            "type": self.node("DISubroutineType", {"types": self.tuple([None])}),
+            "scopeLine": line,
+            "flags": ir.DIToken("DIFlagPrototyped | DIFlagArtificial"),
             "spFlags": ir.DIToken(flags),
             "unit": self.cu,
         }, distinct=True)

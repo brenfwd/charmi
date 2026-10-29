@@ -2,7 +2,7 @@
 
 ::
 
-    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 run [FILE...] [build flags] [-- program args]
     python -m charmi0 check [FILE...] [--dump-cir] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test ...
@@ -23,7 +23,10 @@ Defaults (decisions D-031): ``build`` writes ``./<stem>``; ``--emit-llvm``
 without a path writes the output path with its extension replaced by ``.ll``
 (``run``: ``./<stem>.ll``).  ``-g`` emits DWARF debug information, at any
 optimization level; it is off unless given (``-g0`` turns it off again;
-decisions D-098).  Several FILEs (e.g. ``run tests/run/*.charmi``,
+decisions D-098).  ``--main-stack SIZE`` (``8M``, ``512K``, bytes) is the
+main thread's stack bound of the P007 check and of the ``@recursive``
+stack-pointer test, overriding ``[package] main-stack`` (default 8 MiB;
+decisions D-131).  Several FILEs (e.g. ``run tests/run/*.charmi``,
 spec 10) are handled one after another, each under a ``==> FILE <==`` header
 on stdout; the exit status is that of the first file that failed (D-046).
 """
@@ -45,10 +48,13 @@ usage: python -m charmi0 <command> FILE [options]
 
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE]
-             [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
+             [--main-stack SIZE] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
       compile FILE (and the modules it imports) to a native executable
       (default: ./<stem>); -g adds DWARF debug information (off by default
-      at every optimization level; -g0 turns it off)
+      at every optimization level; -g0 turns it off); --main-stack SIZE
+      (e.g. 8M, 512K, 65536) is the main thread's stack the stack bound
+      (P007) is checked against (default: charmi.toml's [package]
+      main-stack, else 8M)
   run [FILE...] [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
   check [FILE...] [--dump-cir] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
@@ -100,6 +106,7 @@ class CliArgs:
         # printed with the compile's own.
         self.pre_diagnostics: list = []
         self.program_args: list[str] = []
+        self.main_stack: int | None = None  # --main-stack SIZE (decisions D-131)
         self.help = False
         self.rest: list[str] = []  # arguments of `test`
 
@@ -173,6 +180,13 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.error_format = a[len("--error-format="):]
         elif a == "--dump-cir":
             args.dump_cir = True
+        elif a == "--main-stack" or a.startswith("--main-stack="):
+            if a == "--main-stack":
+                text = take_value(argv, i, a)
+                i += 1
+            else:
+                text = a[len("--main-stack="):]
+            args.main_stack = parse_main_stack(text)
         elif a == "--stdlib":
             args.stdlib = take_value(argv, i, a)
             i += 1
@@ -223,6 +237,15 @@ def parse_args(argv: list[str]) -> CliArgs:
     return args
 
 
+def parse_main_stack(text: str) -> int:
+    from . import project
+    size = project.parse_size(text)
+    if size <= 0 or size > project.MAX_STACK_SIZE:
+        raise UsageError(f"invalid `--main-stack` size `{text}` (expected bytes, optionally with the suffix K, "
+                         "M or G, e.g. `8M`)")
+    return size
+
+
 def file_stem(path: str) -> str:
     base = os.path.basename(path)
     stem = os.path.splitext(base)[0]
@@ -259,6 +282,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         debug=args.debug,
         search_paths=args.search_paths,
         manifest=args.manifest,
+        main_stack=args.main_stack,
     )
     diags = Diagnostics()
     for d in args.pre_diagnostics:

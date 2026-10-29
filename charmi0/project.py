@@ -89,6 +89,8 @@ class Manifest:
       ``main_span`` its value's line in the file (None if defaulted);
     * ``roots``: ``[source] roots`` (default ``["src"]``), ``path_entries``:
       ``[source] path`` (default empty), both relative to ``dir``;
+    * ``main_stack``: ``[package] main-stack`` in bytes, the main thread's
+      stack bound (None: not given; ``--main-stack`` wins; D-131);
     * ``source``: the file's text, for spans.
     """
 
@@ -102,6 +104,43 @@ class Manifest:
         self.main_span: Span | None = None
         self.roots: list[str] = list(DEFAULT_ROOTS)
         self.path_entries: list[str] = []
+        self.main_stack: int | None = None
+
+
+# The largest stack size `--main-stack` / `[package] main-stack` accept.
+MAX_STACK_SIZE = 1 << 40
+
+
+def parse_size(text: str) -> int:
+    """A stack size (decisions D-131): decimal digits, a single ``_``
+    allowed between two of them, directly followed by an optional suffix
+    ``K``/``KiB``, ``M``/``MiB``, ``G``/``GiB`` (powers of 1024, any case) or
+    ``B``; no spaces anywhere.  -1 if ``text`` is not one."""
+    lower = text.lower()
+    mult = 1
+    suffixes = [("kib", 1024), ("mib", 1024 * 1024), ("gib", 1024 * 1024 * 1024),
+                ("k", 1024), ("m", 1024 * 1024), ("g", 1024 * 1024 * 1024), ("b", 1)]
+    for suf, factor in suffixes:
+        if lower.endswith(suf):
+            lower = lower[:len(lower) - len(suf)]
+            mult = factor
+            break
+    if lower == "":
+        return -1
+    digits = ""
+    prev = ""
+    for ch in lower:
+        if ch == "_":
+            if prev == "" or prev == "_":
+                return -1  # leading or doubled
+        elif ch < "0" or ch > "9":
+            return -1
+        else:
+            digits = digits + ch
+        prev = ch
+    if prev == "_":
+        return -1  # trailing
+    return int(digits) * mult
 
 
 def find_manifest(start_dir: str) -> str | None:
@@ -278,6 +317,20 @@ def read_package_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
                 continue
             m.main = s
             m.main_span = span
+        elif key == "main-stack":
+            size = -1
+            if isinstance(value, str):
+                size = parse_size(value)
+            elif isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                size = value
+            if size <= 0 or size > MAX_STACK_SIZE:
+                diags.error("D004", f"`package.main-stack` in `{m.path}` must be a stack size such as "
+                            f"`\"8M\"`, `\"512K\"` or `65536`", key_span(m.source, "package", key),
+                            label="not a stack size",
+                            help="a positive number of bytes, optionally with the suffix K, M or G "
+                                 "(KiB, MiB, GiB); at most 1 TiB (decisions D-131)")
+                continue
+            m.main_stack = size
         else:
             diags.note(f"`package.{key}` in `{m.path}` is ignored", key_span(m.source, "package", key))
 

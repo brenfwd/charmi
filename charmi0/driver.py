@@ -2,7 +2,8 @@
 
 Stages, in order (each reports through the shared ``Diagnostics`` sink)::
 
-    project -> parse -> resolve -> sema -> lower -> linearity + borrow + ranges -> codegen -> link
+    project -> parse -> resolve -> sema -> lower -> linearity + borrow + ranges + callgraph
+            -> codegen -> stack -> link
 
 ``project`` builds the search path (spec 7.6): the ``charmi.toml`` above
 the entry file, if any (or ``Options.manifest``, already read by the
@@ -17,8 +18,12 @@ stage.
 Stop rules (docs/internals.md "Pipeline and module APIs"):
 
 * the driver stops after any stage that reported errors, except that the
-  three CIR checkers (linearity, borrow, ranges) always all run once
-  lowering succeeded;
+  four CIR checkers (linearity, borrow, ranges, callgraph -- P006) always
+  all run once lowering succeeded;
+* ``stack`` checks the stack bound of ``main`` (P007, spec 5.5; decisions
+  D-130) from the frame sizes LLVM reported while ``codegen`` emitted the
+  object, at every optimization level; no executable is linked when it
+  fails;
 * lowering only runs if sema reported no errors other than the no-panic
   obligations P001-P005 it finds while folding constants (decisions D-044,
   D-114, D-119): those belong to the CIR checks of spec 8.1 step 6, so
@@ -66,12 +71,15 @@ class Options:
     FILE), used instead of looking for the one above the entry file.
     ``entry_main``: the entry file is the program's entry point (its
     ``main`` is checked); False checks it as a library module, as the
-    language server does for a package's other modules."""
+    language server does for a package's other modules.  ``main_stack``:
+    the main thread's stack in bytes (``--main-stack``); None takes
+    ``[package] main-stack`` from charmi.toml, else 8 MiB (D-131)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, output: str | None = None,
                  check_only: bool = False, stdlib: str | None = None, debug: bool = False,
-                 search_paths: list[str] | None = None, manifest: object = None, entry_main: bool = True):
+                 search_paths: list[str] | None = None, manifest: object = None, entry_main: bool = True,
+                 main_stack: int | None = None):
         self.opt_level = opt_level
         self.debug = debug
         self.target_triple = target_triple
@@ -82,9 +90,10 @@ class Options:
         self.search_paths: list[str] = list(search_paths or [])
         self.manifest = manifest
         self.entry_main = entry_main
+        self.main_stack = main_stack
 
-    def codegen_options(self) -> codegen.Options:
-        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug)
+    def codegen_options(self, main_stack: int = codegen.DEFAULT_MAIN_STACK) -> codegen.Options:
+        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack)
 
 
 class Result:
@@ -105,6 +114,14 @@ class Result:
         self.ir_text: str | None = None
         self.object_code: bytes | None = None
         self.exe_path: str | None = None
+        self.callgraph: object = None  # callgraph.CallGraph (P006 checked)
+        # Frame sizes LLVM reported while emitting the object (CIR symbol ->
+        # bytes, D-130, D-132), the main thread's stack and where it comes from,
+        # and the bound computed for `main` (P007).
+        self.frame_sizes: dict[str, int] = {}
+        self.main_stack = codegen.DEFAULT_MAIN_STACK
+        self.main_stack_how = "of the main thread's default stack"
+        self.stack_bound = 0
 
 
 # ---------------------------------------------------------------------------
@@ -203,15 +220,65 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
     elif stage == "ranges":
         from . import ranges
         ranges.check_program(res.program, diags)
+    elif stage == "callgraph":
+        from . import callgraph
+        res.callgraph = callgraph.check_program(res.program, diags)
     elif stage == "codegen":
-        cg = opts.codegen_options()
+        choose_main_stack(res, opts)
+        cg = opts.codegen_options(res.main_stack)
         res.ir_text = codegen.generate(res.program, cg)
-        res.object_code = codegen.emit_object(res.ir_text, cg)
+        raw: dict[str, int] = {}
+        res.object_code = codegen.emit_object(res.ir_text, cg, raw)
+        res.frame_sizes = codegen.charmi_frames(raw)  # by CIR symbol (D-132)
+    elif stage == "stack":
+        from . import callgraph
+        entry = program_entry(res.program)
+        if entry is not None:
+            g = res.callgraph
+            if not isinstance(g, callgraph.CallGraph):
+                g = callgraph.build(res.program)
+            res.stack_bound = callgraph.check_stack_bounds(g, res.frame_sizes, entry, res.main_stack,
+                                                           res.main_stack_how, diags)
     elif stage == "link":
         if link(res.object_code, opts.output, res.program.link_libs, opts.target_triple, diags):
             res.exe_path = opts.output
     else:
         raise ValueError(f"unknown stage {stage!r}")
+
+
+def choose_main_stack(res: Result, opts: Options) -> None:
+    """The main thread's stack (D-131): ``--main-stack``, else ``[package]
+    main-stack`` of the program's charmi.toml, else 8 MiB."""
+    if opts.main_stack is not None:
+        res.main_stack = opts.main_stack
+        res.main_stack_how = "given by `--main-stack`"
+        return
+    manifest = None
+    if res.search is not None:
+        manifest = manifest_of(res.search)
+    if manifest is not None and manifest.main_stack is not None:
+        res.main_stack = manifest.main_stack
+        res.main_stack_how = f"of `[package] main-stack` in `{manifest.path}`"
+        return
+    res.main_stack = codegen.DEFAULT_MAIN_STACK
+    res.main_stack_how = "of the main thread's default stack (`--main-stack SIZE` changes it)"
+
+
+def manifest_of(search: object) -> object:
+    from . import project
+    if isinstance(search, project.SearchPath):
+        return search.manifest
+    return None
+
+
+def program_entry(prog: cir.Program | None) -> cir.Function | None:
+    """The program's entry point (``main``), or None (a library module)."""
+    if prog is None:
+        return None
+    for fn in prog.functions:
+        if fn.symbol == "main":
+            return fn
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +375,7 @@ def compile_program(prog: cir.Program, opts: Options, diags: Diagnostics,
 
 def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
                      front_ok: bool = True) -> Result:
-    """Run the three CIR checkers, then (if everything passed and not
+    """Run the four CIR checkers, then (if everything passed and not
     ``check_only``) the back end.  ``front_ok`` is False when sema reported
     obligation errors (D-044): the checkers still run, nothing is generated."""
     # The CIR checkers always run once lowering succeeded; no code is
@@ -321,7 +388,10 @@ def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
     if res.aborted:
         return res
     ranges_ok = run_stage("ranges", res, opts, diags)
-    if not (front_ok and lin_ok and borrow_ok and ranges_ok):
+    if res.aborted:
+        return res
+    calls_ok = run_stage("callgraph", res, opts, diags)
+    if not (front_ok and lin_ok and borrow_ok and ranges_ok and calls_ok):
         return res
     if opts.check_only:
         res.ok = True
@@ -331,6 +401,8 @@ def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
 
 def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
     if not run_stage("codegen", res, opts, diags):
+        return res
+    if not run_stage("stack", res, opts, diags):
         return res
     if opts.output is not None:
         if not run_stage("link", res, opts, diags):
@@ -374,6 +446,7 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         cmd.append(obj_path)
         cmd.append("-o")
         cmd.append(output)
+        cmd.append("-pthread")  # the start-up runs `main` on a thread (decisions D-132)
         for lib in libs:
             cmd.append("-l" + lib)
         try:

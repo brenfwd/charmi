@@ -4,12 +4,14 @@ The pipeline and its stop rules mirror ``driver.compile_file_stages`` (the
 diagnostics a user sees in the editor are exactly those of
 ``charmi0 check FILE``)::
 
-    parse -> resolve -> sema -> [lower -> linearity + borrow + ranges]
+    parse -> resolve -> sema -> [lower -> linearity + borrow + ranges + callgraph]
 
 * the published diagnostics stop after the first stage that reported errors;
   lowering runs only if sema reported nothing but the no-panic obligations
-  P001-P005 (decisions D-044, D-119), and then the three CIR checkers run
-  (linearity, borrow, and the range analysis, phase 3a);
+  P001-P005 (decisions D-044, D-119), and then the four CIR checkers run
+  (linearity, borrow, the range analysis, phase 3a, and the recursion
+  check P006 on the call graph, phase 3d; the stack bound P007 needs code
+  generation, which ``charmi0 check`` does not run either);
 * at most ``diagnostics.MAX_ERRORS`` errors are published (the driver aborts
   there);
 * a Python exception inside a stage is reported as ``I001`` (with the
@@ -36,7 +38,8 @@ published (they would be cascades the CLI never shows).
 The compiler is consumed only through the stage APIs of docs/internals.md
 (``parser.parse``, ``resolve.resolve``, ``sema.check``,
 ``lower.lower_program``, ``linearity.check_program``,
-``borrow.check_program``, ``ranges.check_program``) and the
+``borrow.check_program``, ``ranges.check_program``,
+``callgraph.check_program``) and the
 ``ast``/``hir``/``diagnostics`` data
 structures.  Compiler modules are imported lazily inside the guarded stage, so
 a compiler module that fails to import (it is being edited) is an I001
@@ -204,6 +207,9 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
     elif stage == "ranges":
         from .. import ranges
         ranges.check_program(a.program, diags)
+    elif stage == "callgraph":
+        from .. import callgraph
+        callgraph.check_program(a.program, diags)
     else:
         raise ValueError(f"unknown stage {stage!r}")
 
@@ -331,6 +337,8 @@ def _analyze(a: Analysis) -> None:
             run_stage("borrow", a, diags)
         if diags.error_count() < HARD_ERROR_CAP:
             run_stage("ranges", a, diags)
+        if diags.error_count() < HARD_ERROR_CAP:
+            run_stage("callgraph", a, diags)
     a.diagnostics = _truncate(diags.items)
 
 

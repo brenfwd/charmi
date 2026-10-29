@@ -111,7 +111,7 @@ class ProgramContext:
 
     def add_extern(self, he: hir.HExtern) -> cir.ExternFn:
         ce = cir.ExternFn(name=he.name, params=list(he.params), ret=he.ret,
-                          variadic=he.variadic, abi=he.abi)
+                          variadic=he.variadic, abi=he.abi, stack_hint=he.stack_hint, span=he.span)
         self.externs[he] = ce
         self.extern_list.append(ce)
         return ce
@@ -132,6 +132,9 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
             b.fn.callable_once = True  # a linear closure's call (D-092)
         if hf.body is not None:
             b.fn.end_span = hf.body.end_span
+        b.fn.max_depth = hf.max_depth  # `@recursive(max_depth = N)` (D-128)
+        b.fn.recursive_span = hf.recursive_span
+        b.fn.name_span = hf.name_span
         ctx.functions[hf] = b.fn
         builders.append(b)
     functions: list[cir.Function] = []
@@ -338,9 +341,10 @@ class ScopeEntry:
     ``StorageDead`` is due at every exit of the scope, or a ``defer`` whose
     body runs there (``local`` is -1; decisions D-081)."""
 
-    def __init__(self, local: int, defer: hir.HDefer | None):
+    def __init__(self, local: int, defer: hir.HDefer | None, unsafe_depth: int = 0):
         self.local = local
         self.defer = defer
+        self.unsafe_depth = unsafe_depth  # of a defer: the `unsafe` blocks around it
 
 
 class Pending:
@@ -365,6 +369,10 @@ class FunctionLowerer:
         # Match-arm bindings declared before their alternatives bind them
         # (every alternative of an arm binds the same locals).
         self.pre_bound: set[hir.HLocal] = set()
+        # How many `unsafe { }` blocks enclose the code being lowered: calls
+        # there get `Call.in_unsafe` (a recursion through them is allowed,
+        # spec 7.1; decisions D-127).
+        self.unsafe_depth = 0
 
     # -- entry point -----------------------------------------------------------
 
@@ -379,6 +387,10 @@ class FunctionLowerer:
             self.local_map[p] = loc.id
             params.append(ScopeEntry(loc.id, None))
         self.scopes = [params]
+        if hf.unsafe_context:
+            self.unsafe_depth = 1  # a closure written in `unsafe` code (D-127)
+        if hf.max_depth > 0:
+            self.lower_recursion_prologue()
         value = self.lower_block(body)
         end = body.end_span
         self.exit_scopes(0, end)
@@ -393,6 +405,39 @@ class FunctionLowerer:
             if isinstance(self.fn.operand_type(value), T.NeverType):
                 value = self.dead_operand(hf.ret)
             self.b.terminate(cir.Return(value, end))
+
+    def lower_recursion_prologue(self) -> None:
+        """``@recursive(max_depth = N)`` (spec 5.5, 8.3; decisions D-129):
+        ``EnterRecursion`` counts the activation and tests the depth and the
+        stack pointer; when it fails, the function returns
+        ``Err(error.StackExhausted)`` before its body runs (sema allows no
+        linear parameter here, so nothing is left unconsumed).  Codegen
+        restores the count at every ``Return``, this one included."""
+        hf = self.hf
+        span = hf.recursive_span
+        ret = hf.ret
+        if not isinstance(ret, T.EnumType) or ret.builtin != "Result" or len(ret.args) != 2:
+            raise LowerError(f"`@recursive` function `{hf.name}` does not return an error union")
+        err_ty = ret.args[1]
+        if not isinstance(err_ty, T.EnumType):
+            raise LowerError(f"`@recursive` function `{hf.name}` has the error type `{err_ty}`")
+        k = self.set_variant(err_ty, "StackExhausted")
+        err_k = ret.variant_index("Err")
+        if err_k is None:
+            raise LowerError("`Result` without `Err`")
+        ok = self.new_temp(T.BOOL, span)
+        self.emit(cir.Assign(cir.Place(ok), cir.EnterRecursion(hf.max_depth), span))
+        body = self.b.new_block()
+        fail = self.b.new_block()
+        self.b.terminate(cir.Branch(cir.Copy(cir.Place(ok)), body, fail, span))
+        self.b.switch_to(fail)
+        e = self.new_temp(err_ty, span)
+        self.emit(cir.Assign(cir.Place(e), cir.MakeEnum(err_ty, k, None), span))
+        r = self.new_temp(ret, span)
+        self.emit(cir.Assign(cir.Place(r), cir.MakeEnum(ret, err_k, self.use_place(cir.Place(e))), span))
+        self.exit_scopes(0, span)
+        self.b.terminate(cir.Return(self.use_place(cir.Place(r)), span))
+        self.b.switch_to(body)
 
     # -- small builders ----------------------------------------------------------
 
@@ -577,7 +622,10 @@ class FunctionLowerer:
             while j >= 0:
                 ent = scope[j]
                 if ent.defer is not None:
+                    saved = self.unsafe_depth
+                    self.unsafe_depth = ent.unsafe_depth
                     self.lower_deferred(ent.defer)
+                    self.unsafe_depth = saved
                 else:
                     self.emit(cir.StorageDead(ent.local, span))
                 j -= 1
@@ -786,7 +834,7 @@ class FunctionLowerer:
             target = self.callee(e.func)
             if not isinstance(target, cir.Function):
                 raise LowerError("an extern function used as a value")
-            return cir.Const(target, e.ty)
+            return cir.Const(target, e.ty, e.span)
         if isinstance(e, hir.HCallIndirect):
             return self.lower_call_indirect(e)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
@@ -1116,7 +1164,7 @@ class FunctionLowerer:
         dest: cir.Place | None = None
         if not _no_value(ret):
             dest = cir.Place(self.new_temp(ret, e.span))
-        self.emit(cir.Call(dest, callee, ops, e.span))
+        self.emit(cir.Call(dest, callee, ops, e.span, None, self.unsafe_depth > 0))
         self.finish_pending(pending, e.span)
         if isinstance(ret, T.NeverType):
             self.b.terminate(cir.Unreachable(e.span))
@@ -1148,7 +1196,7 @@ class FunctionLowerer:
         dest: cir.Place | None = None
         if not _no_value(ret):
             dest = cir.Place(self.new_temp(ret, e.span))
-        self.emit(cir.Call(dest, None, ops[1:], e.span, callee_op))
+        self.emit(cir.Call(dest, None, ops[1:], e.span, callee_op, self.unsafe_depth > 0))
         self.finish_pending(pending, e.span)
         if isinstance(ret, T.NeverType):
             self.b.terminate(cir.Unreachable(e.span))
@@ -1162,6 +1210,8 @@ class FunctionLowerer:
 
     def lower_block(self, blk: hir.HBlock) -> cir.Operand:
         self.scopes.append([])
+        if blk.is_unsafe:
+            self.unsafe_depth += 1
         for s in blk.stmts:
             self.lower_stmt(s)
         if blk.tail is not None:
@@ -1171,6 +1221,8 @@ class FunctionLowerer:
         else:
             # No tail and not void: the block diverges (its type is never).
             value = self.dead_operand(blk.ty)
+        if blk.is_unsafe:
+            self.unsafe_depth -= 1
         self.exit_scopes(len(self.scopes) - 1, blk.end_span)
         self.scopes.pop()
         return value
@@ -1184,8 +1236,9 @@ class FunctionLowerer:
             op = self.lower_operand(s.expr)
             self.discard_if_value(op, s.span)
         elif isinstance(s, hir.HDefer):
-            # Runs at every later exit of this scope (D-081).
-            self.scopes[-1].append(ScopeEntry(-1, s))
+            # Runs at every later exit of this scope (D-081), lowered as if
+            # where it was written (inside the `unsafe` blocks it is in).
+            self.scopes[-1].append(ScopeEntry(-1, s, self.unsafe_depth))
         else:
             raise LowerError(f"unknown HIR statement {type(s).__name__}")
 

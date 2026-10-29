@@ -184,6 +184,7 @@ ERROR_CODES: dict[str, str] = {
     "T029": "`break`/`continue` in the condition of a `while` loop",
     "T030": "conflicting variants in an inferred error set",
     "T031": "inferred error set needed before it is known",
+    "T032": "invalid `@recursive` function",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

@@ -12,7 +12,10 @@ Test kinds:
   --error-format=short`` must equal the expected set (decisions D-022).
   Offending lines carry a trailing ``// <- CODE`` marker; markers and
   ``expect-error`` lines must agree or the test is reported as a TEST BUG
-  (decisions D-032).
+  (decisions D-032).  A reject test expecting an error only the back end
+  reports (``BACKEND_CODES``: P007, the stack bound checked after LLVM
+  codegen) is compiled with ``charmi0 build`` to a temporary executable
+  instead (decisions D-131).
 * Package tests (decisions D-088, D-108): a directory below ``tests/run``
   or ``tests/reject`` that contains ``charmi.toml`` is *one* test, a
   package (spec 7.6): the compiler runs in that directory without FILE
@@ -71,6 +74,10 @@ MAX_DETAIL_LINES = 60
 PASS = "PASS"
 FAIL = "FAIL"
 TEST_BUG = "TEST BUG"
+
+# Error codes reported only after code generation (`charmi0 check` stops
+# before it): a reject test expecting one is built instead (D-131).
+BACKEND_CODES = ("P007",)
 
 
 # ---------------------------------------------------------------------------
@@ -815,8 +822,25 @@ def run_run_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[s
         return Result(case, PASS, detail)
 
 
+def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
+    for _f, code, _line in expected:
+        if code in BACKEND_CODES:
+            return True
+    return False
+
+
 def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
+    if needs_backend(spec.expected):
+        with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
+            exe = os.path.join(tmp, "a.out")
+            argv = (opts.compiler + ["build"] + case.target() + ["-o", exe, "--error-format=short"]
+                    + case.compiler_flags())
+            return run_reject_argv(case, spec, opts, argv)
     argv = opts.compiler + ["check"] + case.target() + ["--error-format=short"] + case.compiler_flags()
+    return run_reject_argv(case, spec, opts, argv)
+
+
+def run_reject_argv(case: TestCase, spec: CaseSpec, opts: Options, argv: list[str]) -> Result:
     cmd = command_line(argv)
     comp = run_process(argv, opts.compile_timeout, case.cwd)
     if comp.timed_out:

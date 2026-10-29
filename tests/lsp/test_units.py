@@ -196,7 +196,7 @@ class PipelineTest(unittest.TestCase):
         a = analysis.analyze("r.charmi", text)
         got = sorted((d.code, d.span.line) for d in a.diagnostics)
         self.assertEqual(got, [("L001", 4), ("L001", 6), ("P001", 5)])
-        self.assertEqual(a.stages_run[len(a.stages_run) - 3:], ["linearity", "borrow", "ranges"])
+        self.assertEqual(a.stages_run[len(a.stages_run) - 4:], ["linearity", "borrow", "ranges", "callgraph"])
         os.environ[analysis.FAULT_ENV] = "ranges"
         try:
             a = analysis.analyze("r.charmi", "pub fn main() i32 { 0 }\n")
@@ -204,6 +204,37 @@ class PipelineTest(unittest.TestCase):
             del os.environ[analysis.FAULT_ENV]
         self.assertEqual([d.code for d in a.diagnostics], ["I001"])
         self.assertEqual(a.failures[0].stage, "ranges")
+
+    def test_recursion_is_the_fourth_cir_checker(self):
+        # Phase 3d (decisions D-127): P006 comes from the call graph after
+        # the other CIR checkers, as in `charmi0 check`; recursion through
+        # an `@recursive` function is accepted, and P007 (after codegen) is
+        # never published.
+        text = ("fn f(n: u32) u32 {\n"
+                "    if n == 0 { return 0 }\n"
+                "    f(n - 1)\n"
+                "}\n"
+                "@recursive(max_depth = 3)\n"
+                "fn g(n: u32) !u32 {\n"
+                "    if n == 0 { return Ok(0) }\n"
+                "    g(n - 1)\n"
+                "}\n"
+                "pub fn main() i32 {\n"
+                "    var big = [0u8] ** 16000000\n"
+                "    big[0] = 1\n"
+                "    f(3) +% 1\n"
+                "    0\n"
+                "}\n")
+        a = analysis.analyze("rec.charmi", text)
+        self.assertEqual([(d.code, d.span.line) for d in a.diagnostics], [("P006", 3)])
+        self.assertEqual(a.stages_run[len(a.stages_run) - 1], "callgraph")
+        os.environ[analysis.FAULT_ENV] = "callgraph"
+        try:
+            a = analysis.analyze("rec.charmi", "pub fn main() i32 { 0 }\n")
+        finally:
+            del os.environ[analysis.FAULT_ENV]
+        self.assertEqual([d.code for d in a.diagnostics], ["I001"])
+        self.assertEqual(a.failures[0].stage, "callgraph")
 
     def test_constant_oob_move_publishes_p005_only(self):
         # Phase 3b (decisions D-119): a linear element moved out at a

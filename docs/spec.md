@@ -334,7 +334,7 @@ All allocation goes through an explicit `Allocator` value (a free struct of func
 
 ### 5.5 Stack depth
 
-- Safe code may not be recursive. The compiler builds the call graph after monomorphization and rejects cycles that do not pass through an `unsafe` function or an explicitly annotated `@recursive(max_depth = N)` function (`P006`). `@recursive` functions are compiled with a stack-check prologue that returns `error.StackExhausted` instead of overflowing, so they must return `!T`.
+- Safe code may not be recursive. The compiler builds the call graph after monomorphization and rejects cycles that do not pass through an `unsafe` function or block (7.1) or an explicitly annotated `@recursive(max_depth = N)` function (`P006`). `@recursive` functions are compiled with a stack-check prologue that returns `error.StackExhausted` instead of overflowing, so they must return `!T`.
 - Calls through function pointers are treated as calling every function whose address is taken with that signature.
 - After LLVM codegen, the compiler reads each function's frame size (LLVM's stack-size section) and computes the max stack depth of each thread entry point. Thread spawn takes a stack size; if the computed bound exceeds it, compile error `P007`. Main thread default: 8 MiB.
 - External (C) functions are assumed to use at most a declared `stack_hint` (default 64 KiB).
@@ -934,8 +934,8 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [x] Overflow obligations `P001`; wrapping/checked/saturating ops; `nsw`/`nuw` emission when proven.
 - [x] Division `P002`/`P003`, shifts `P004`, indexing `P005`, slicing rules (5.3).
 - [ ] `as` restricted to lossless; `try_from`, `truncate`.
-- [ ] Call graph, recursion rejection `P006`, `@recursive(max_depth)` with stack-limit prologue.
-- [ ] Stack-size section parsing and per-entry stack bounds `P007`.
+- [x] Call graph, recursion rejection `P006`, `@recursive(max_depth)` with stack-limit prologue.
+- [x] Stack-size section parsing and per-entry stack bounds `P007`.
 - [x] Inferred error sets `!T`.
 - [x] Remove any remaining runtime traps from codegen; add a test that greps emitted IR for `llvm.trap`/`unreachable` reachable from safe code.
 

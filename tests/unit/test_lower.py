@@ -273,7 +273,7 @@ def _operands_of_rvalue(rv) -> list:
         return [rv.lhs, rv.rhs]
     if isinstance(rv, cir.TakeElem):
         return [rv.index]
-    if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant)):
+    if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant, cir.EnterRecursion)):
         return []
     raise AssertionError(f"Verifier: unknown rvalue {rv!r}")
 

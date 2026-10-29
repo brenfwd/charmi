@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -26,6 +26,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `12_closures.charmi` | spec 3.3: `fn` values, closures with `x` / `&x` / `&mut x` captures, a linear closure called once, `map` / `map_err` |
 | `13_views.charmi` | spec 4.4: view types -- a word iterator over a text, a struct of two slices returned from one parameter; spec 5.1's `opt ?? alt` (`?? ""`, `?? return None`, `?? break`) |
 | `14_error_sets.charmi` | spec 5.1's inferred error sets: `!T` collects every error of three layers into `parse_setting.Error` (an explicit enum widened by `?`, `error.Name` members), matched exhaustively by name |
+| `15_recursion.charmi` | spec 5.5: a recursive-descent parser marked `@recursive(max_depth = 16)`; input nested deeper returns `error.StackExhausted` instead of overflowing the stack, and the stack bound of `main` is checked after code generation |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 
@@ -38,6 +39,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/unproven_index.charmi` | `P005`: an index not proven in range (test it first, or use `xs.get(i)`, which is always allowed) |
 | `rejected/borrow_conflict.charmi` | `B001`: reading a value while it is mutably borrowed |
 | `rejected/closure_called_twice.charmi` | `L009`: a linear closure (it owns a ticket) called twice |
+| `rejected/unbounded_recursion.charmi` | `P006`: recursion with nothing bounding its depth (mark it `@recursive(max_depth = N)` or write a loop) |
 
 `packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
 

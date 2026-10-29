@@ -51,6 +51,18 @@ Model (MIR-like):
   a ``ProjIndex``.  ``Range(T, lo, hi)`` values (``types.RangeType``) are
   integers with narrower bounds; a ``Cast`` into a ``Range`` type may carry
   a ``BoundsSite`` (P008).
+* Phase 3d (decisions D-127..D-131): ``callgraph.py`` builds the call
+  graph over CIR (``Call.func`` edges; an indirect call adds an edge to
+  every function whose address -- a ``Const`` of a ``Function`` -- is taken
+  with the callee's ``FnType``).  ``Call.in_unsafe`` marks a call written
+  inside an ``unsafe { }`` block (a cycle through it is allowed, spec 7.1).
+  An ``@recursive(max_depth = N)`` function has ``Function.max_depth`` N:
+  lowering starts it with ``EnterRecursion`` (a ``bool``: the thread's
+  activation count of the function is below N and the stack pointer is
+  above the thread's limit) and a branch to a block returning
+  ``Err(error.StackExhausted)``; codegen restores the activation count at
+  every ``Return`` of the function.  ``ExternFn.stack_hint`` is its
+  ``@stack_hint(N)`` (-1: none, the default 64 KiB).
 * Phase 2e (decisions D-090..D-092): a function's address is a ``Const``
   whose value is the ``Function`` (type ``FnType``); a call through a
   function value is a ``Call`` with ``func`` None and a ``callee`` operand.
@@ -229,10 +241,13 @@ class Const:
     already rounded), bytes (string literal of type ``&[N]u8``: a pointer to
     static NUL-terminated bytes), None (void, never, ``null`` of a ``?*T``),
     a ``Function`` (``ty`` a ``FnType``: the function's address, phase 2e,
-    decisions D-090)."""
+    decisions D-090).  ``span``: for a function's address, where it is
+    taken (the function's name or the closure literal; phase 3d, P006's
+    notes); it takes no part in equality."""
 
     value: object
     ty: Type
+    span: Span | None = field(default=None, compare=False)
 
 
 Operand = Copy | Move | Const
@@ -466,8 +481,24 @@ class TakeElem:
     index: Operand
 
 
+@dataclass(frozen=True)
+class EnterRecursion:
+    """The prologue test of an ``@recursive(max_depth = N)`` function
+    (phase 3d, spec 5.5 and 8.3, decisions D-129): a ``bool``, true when
+    fewer than ``max_depth`` activations of the function are live on this
+    thread and the stack pointer is above the thread's stack limit.  It
+    counts this activation either way (a thread-local counter per
+    function); codegen restores the count at every ``Return`` of the
+    function.  Lowering emits it once, first in the entry block, and
+    branches on it to a block returning ``Err(error.StackExhausted)``.  It
+    reads and writes no place: for the checkers it is an unknown ``bool``."""
+
+    max_depth: int
+
+
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
-          | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp | TakeElem)
+          | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp | TakeElem
+          | EnterRecursion)
 
 
 # ---------------------------------------------------------------------------
@@ -502,13 +533,19 @@ class Call:
     ``callee``, an operand of a ``FnType`` (a function value), set; its
     parameter and result types are the ``FnType``'s (``call_param_types``,
     ``call_ret``).  The callee is read (copied) at the call, after the
-    arguments were evaluated."""
+    arguments were evaluated.
+
+    ``in_unsafe`` (phase 3d, decisions D-127): the call is written inside an
+    ``unsafe { }`` block, so a recursion cycle through it is no P006 (spec
+    7.1); calls in an ``unsafe fn`` need no flag (the function itself
+    allows it)."""
 
     dest: Place | None
     func: "Function | ExternFn | None"
     args: list[Operand]
     span: Span | None = None
     callee: Operand | None = None
+    in_unsafe: bool = False
 
 
 @dataclass(eq=False)
@@ -613,11 +650,18 @@ class BasicBlock:
 
 @dataclass(eq=False)
 class ExternFn:
+    """``stack_hint``: the stack the C function may use, from its
+    ``@stack_hint(N)`` (-1: not declared, the stack bound assumes
+    ``callgraph.DEFAULT_EXTERN_STACK``; 0 is a declared hint of no stack;
+    spec 5.5, decisions D-130)."""
+
     name: str
     params: list[Type]
     ret: Type
     variadic: bool = False
     abi: str = "c"
+    stack_hint: int = -1
+    span: Span | None = None
 
 
 @dataclass(eq=False)
@@ -637,6 +681,12 @@ class Function:
     # closure; the linearity checker reports a call of a consumed closure
     # as L009 ("linear closure called twice") instead of L002.
     callable_once: bool = False
+    # `@recursive(max_depth = N)` (phase 3d, spec 5.5, decisions D-128): N,
+    # else 0.  Its body starts with `EnterRecursion`; `recursive_span` is
+    # the attribute (the span of the prologue's instructions).
+    max_depth: int = 0
+    recursive_span: Span | None = None
+    name_span: Span | None = None  # the declared name (P007 at an entry point)
 
     @property
     def entry(self) -> BasicBlock:
@@ -873,6 +923,8 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         return f"{rv.op}_overflow {fmt_operand(fn, rv.lhs)}, {fmt_operand(fn, rv.rhs)} : {rv.ty}"
     if isinstance(rv, TakeElem):
         return f"take_elem {fmt_place(fn, rv.place)}[{fmt_operand(fn, rv.index)}]"
+    if isinstance(rv, EnterRecursion):
+        return f"enter_recursion (max_depth {rv.max_depth})"
     raise TypeError(rv)
 
 
@@ -894,7 +946,8 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
             callee = "<no callee>"
         args = ", ".join(fmt_operand(fn, a) for a in inst.args)
         lhs = f"{fmt_place(fn, inst.dest)} = " if inst.dest is not None else ""
-        return f"{lhs}call {callee}({args})"
+        unsafe = "  (unsafe block)" if inst.in_unsafe else ""
+        return f"{lhs}call {callee}({args}){unsafe}"
     if isinstance(inst, StorageLive):
         return f"storage_live {fn.locals[inst.local].display()}"
     if isinstance(inst, StorageDead):
@@ -925,7 +978,10 @@ def fmt_term(fn: Function, t: Terminator | None) -> str:
 
 def format_function(fn: Function) -> str:
     params = ", ".join(f"{fn.locals[i].display()}: {fn.locals[i].ty}" for i in fn.params)
-    lines = [f"fn @{fn.symbol}({params}) -> {fn.ret} {{"]
+    rec = ""
+    if fn.max_depth > 0:
+        rec = f"@recursive(max_depth = {fn.max_depth}) "
+    lines = [f"{rec}fn @{fn.symbol}({params}) -> {fn.ret} {{"]
     for loc in fn.locals:
         if loc.kind != "param":
             mut = "mut " if loc.mutable else ""
@@ -950,7 +1006,10 @@ def format_program(prog: Program) -> str:
         ps = ", ".join(str(p) for p in e.params)
         if e.variadic:
             ps = ps + ", ..." if ps else "..."
-        parts.append(f"extern \"{e.abi}\" fn @{e.name}({ps}) -> {e.ret}")
+        hint = ""
+        if e.stack_hint >= 0:
+            hint = f"@stack_hint({e.stack_hint}) "
+        parts.append(f"{hint}extern \"{e.abi}\" fn @{e.name}({ps}) -> {e.ret}")
     for f in prog.functions:
         parts.append(format_function(f))
     return "\n\n".join(parts) + "\n"

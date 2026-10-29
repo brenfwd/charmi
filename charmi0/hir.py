@@ -61,7 +61,12 @@ explicit; lowering never has to consult the AST or re-derive types:
   ``E!T`` result returned from a ``!T`` function) is ``HErrWiden``;
   ``error.Name`` in that function is ``HErrorName``.  Both name variants of
   a set that is only resolved after every body is checked, so lowering
-  looks the variants up by name.
+  looks the variants up by name;
+* phase 3d (decisions D-128, D-130): ``HFunction.max_depth`` is the N of
+  ``@recursive(max_depth = N)`` (the result is an error union whose error
+  type has a payload-less ``StackExhausted``; no parameter is linear), and
+  ``HExtern.stack_hint`` an extern's ``@stack_hint(N)``; the body needs
+  nothing new (lowering adds the prologue).
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
@@ -116,6 +121,9 @@ class HExtern:
     variadic: bool
     span: Span
     abi: str = "c"
+    # `@stack_hint(N)` (phase 3d, spec 5.5, decisions D-130): the stack the C
+    # function may use; -1 when not declared (the bound assumes 64 KiB).
+    stack_hint: int = -1
 
 
 @dataclass(eq=False)
@@ -138,6 +146,20 @@ class HFunction:
     # ``closure`` describes the call; ``params[0]`` is the receiver unless
     # its ``self_kind`` is "none").  None for every other function.
     closure_of: Type | None = None
+    # `@recursive(max_depth = N)` (phase 3d, spec 5.5, decisions D-128): N,
+    # else 0; the result type is an error union whose error type has the
+    # payload-less variant `StackExhausted` (sema checks it).
+    # `recursive_span` is the attribute.
+    max_depth: int = 0
+    recursive_span: Span | None = None
+    # The function's name in its declaration (None for closures): where
+    # P007 is reported for an entry point (phase 3d).
+    name_span: Span | None = None
+    # The call function of a closure literal written inside an `unsafe`
+    # block or fn: its body is checked as `unsafe` code (the context is
+    # lexical), and its calls count as calls in an `unsafe` block for P006
+    # (decisions D-127).
+    unsafe_context: bool = False
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"

@@ -51,7 +51,21 @@ Lowering rules (checkpoint 1):
   of ``ModuleGen.charmi_fn_type`` (the same LLVM type as the function's
   declaration, so arguments pass exactly like a direct call);
 * all functions are ``nounwind``; never-returning ones are ``noreturn``;
-  ``mustprogress`` is never emitted;
+  ``mustprogress`` is never emitted; every defined function carries
+  ``"warn-stack-size"="0"``, so LLVM reports each frame it lays out and
+  ``emit_object`` collects the sizes for the stack bound (P007, spec 5.5;
+  decisions D-130);
+* an ``@recursive(max_depth = N)`` function (D-129): ``EnterRecursion``
+  increments the function's thread-local activation count
+  (``@"charmi:depth:<symbol>"``) and is true when the count before was
+  below N and the stack pointer (``llvm.stacksave``) is at or above the
+  thread-local limit ``@"charmi:stack_limit"``; every ``ret`` of the
+  function restores the count; the start-up sets the limit (below);
+* the program's start-up (``StartupGen``, D-132): the Charmi ``main`` is
+  ``@"charmi:main"`` (internal, ``noinline``), run on a thread whose stack
+  the C ``main`` sizes from ``Options.main_stack``; the thread's entry
+  ``@"charmi:start"`` checks the stack it got and sets the limit to its
+  stack pointer minus ``Options.main_stack``;
 * only ``Function.reachable_blocks`` are emitted;
 * with ``Options.debug`` (``-g``, decisions D-098) the module carries DWARF
   built by ``debuginfo.DebugInfo``: a ``DISubprogram`` per function, a
@@ -66,8 +80,14 @@ a compiler bug (``I001``).
 
 from __future__ import annotations
 
+import os
+import re
+import sys
+import tempfile
+
 import llvmlite.binding as llvm
 from llvmlite import ir
+from llvmlite.ir.values import FunctionAttributes
 
 from . import cir
 from . import types as T
@@ -95,19 +115,81 @@ def same_extern_signature(a: cir.ExternFn, b: cir.ExternFn) -> bool:
     return True
 
 
+# The main thread's stack (spec 5.5: 8 MiB unless `--main-stack` says
+# otherwise; ``callgraph.DEFAULT_MAIN_STACK``).
+DEFAULT_MAIN_STACK = 8 * 1024 * 1024
+# What the stack-pointer test of an `@recursive` prologue keeps free below
+# the limit for the function's callees (decisions D-129).
+STACK_RESERVE = 64 * 1024
+
+# The program's start-up (decisions D-132): the C `main` runs the Charmi
+# `main` (LLVM name ``MAIN_SYMBOL``) on a thread whose stack it sizes, entered
+# at ``START_SYMBOL``.  Both names start with `charmi:`, which no Charmi link
+# name does.
+MAIN_SYMBOL = "charmi:main"
+START_SYMBOL = "charmi:start"
+# Requested on top of the main thread's stack and `STACK_RESERVE`: the C
+# library keeps the thread's descriptor and static thread-local storage in
+# the same mapping (glibc, musl).  The start-up measures what is left and
+# asks again for more when it is not enough.
+THREAD_SLACK = 64 * 1024
+STACK_ROUND = 64 * 1024  # thread stack sizes are multiples of this (any page size)
+START_TRIES = 3
+START_FAILED = 71  # the exit status when no such thread can be made (EX_OSERR)
+ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc / musl)
+
+
+def thread_stack_size(main_stack: int) -> int:
+    """The stack the start-up first requests for a main thread of
+    ``main_stack`` bytes (D-132)."""
+    n = main_stack + STACK_RESERVE + THREAD_SLACK
+    return (n + STACK_ROUND - 1) // STACK_ROUND * STACK_ROUND
+
+
+def llvm_symbol(fn: cir.Function) -> str:
+    """The LLVM name of ``fn``: its link name, except that the Charmi `main`
+    is ``MAIN_SYMBOL`` (the C `main` is the start-up, D-132)."""
+    if fn.symbol == "main":
+        return MAIN_SYMBOL
+    return fn.symbol
+
+
+def charmi_frames(frames: dict[str, int]) -> dict[str, int]:
+    """The frame sizes LLVM reported (by LLVM name) by the CIR symbol of
+    the function they belong to: ``MAIN_SYMBOL`` (and the clones LLVM made of
+    it) is `main`; the start-up's own functions, which run before the stack
+    is measured, are left out (D-132)."""
+    out: dict[str, int] = {}
+    for name in frames:
+        if name == "main" or name == START_SYMBOL or name.startswith(START_SYMBOL + "."):
+            continue
+        key = name
+        if name == MAIN_SYMBOL:
+            key = "main"
+        elif name.startswith(MAIN_SYMBOL + "."):
+            key = "main" + name[len(MAIN_SYMBOL):]
+        out[key] = frames[name]
+    return out
+
+
 class Options:
     """``opt_level``: 0, 2 or "s" (1 and 3 are accepted too).
     ``target_triple``: None for the host.  ``emit_llvm_path``: where
     ``emit_object`` writes the verified, unoptimized module (None: nowhere).
     ``debug``: emit DWARF debug information (``-g``, decisions D-098;
-    ``debuginfo.py``)."""
+    ``debuginfo.py``).  ``main_stack``: the main thread's stack in bytes:
+    the start-up gives the thread running ``main`` that stack (plus the
+    reserve) and sets the limit of the ``@recursive`` stack-pointer test
+    from it (D-129, D-132)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
-                 emit_llvm_path: str | None = None, debug: bool = False):
+                 emit_llvm_path: str | None = None, debug: bool = False,
+                 main_stack: int = DEFAULT_MAIN_STACK):
         self.opt_level = opt_level
         self.target_triple = target_triple
         self.emit_llvm_path = emit_llvm_path
         self.debug = debug
+        self.main_stack = main_stack
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +203,12 @@ def init_llvm(all_targets: bool) -> None:
     if not _llvm_state["native"]:
         llvm.initialize_native_target()
         llvm.initialize_native_asmprinter()
+        # The x86 call-frame optimization sets up stack arguments with
+        # `push`es, which are not part of the frame LLVM reports: without it
+        # every call's outgoing arguments live in the caller's reserved
+        # frame, so the reported frames are the whole stack each function
+        # uses (P007, decisions D-130).  A process-wide LLVM option, set once.
+        llvm.set_option("charmi0", "-no-x86-call-frame-opt")
         _llvm_state["native"] = True
     if all_targets and not _llvm_state["all"]:
         llvm.initialize_all_targets()
@@ -280,6 +368,7 @@ def normalize_int(value: int, bits: int) -> int:
 
 
 I32 = ir.IntType(32)
+I64 = ir.IntType(64)
 
 
 class ModuleGen:
@@ -314,6 +403,15 @@ class ModuleGen:
         self.dbg: DebugInfo | None = None
         if opts.debug:
             self.dbg = DebugInfo(self.module, prog, speed_level(opts.opt_level) > 0)
+        # `@recursive` functions (D-129): their thread-local activation
+        # counts, the thread's stack limit, `llvm.stacksave`.
+        self.has_recursive = False
+        for fn in prog.functions:
+            if fn.max_depth > 0:
+                self.has_recursive = True
+        self.depth_globals: dict[cir.Function, ir.GlobalVariable] = {}
+        self.limit_global: ir.GlobalVariable | None = None
+        self.stacksave_fn: ir.Function | None = None
 
     # --- types ------------------------------------------------------------
 
@@ -500,8 +598,15 @@ class ModuleGen:
         for lid in fn.params:
             param_types.append(fn.locals[lid].ty)
         fnty = self.charmi_fn_type(param_types, fn.ret, is_main)
-        llfn = ir.Function(self.module, fnty, name=fn.symbol)
-        if not (is_main or fn.is_export):
+        llfn = ir.Function(self.module, fnty, name=llvm_symbol(fn))
+        # LLVM reports the frame it lays out for the function (D-130).
+        llfn.attributes = FrameSizeAttributes()
+        if is_main:
+            # Called once by the start-up (D-132), never inlined into it: its
+            # frame is the first of the stack bound.
+            llfn.linkage = "internal"
+            llfn.attributes.add("noinline")
+        elif not fn.is_export:
             llfn.linkage = "internal"
         else:
             self.add_c_abi_attrs(llfn, param_types, fn.ret)
@@ -522,6 +627,40 @@ class ModuleGen:
             k += 1
         self.functions[fn] = llfn
         return llfn
+
+    def thread_local_i64(self, name: str) -> ir.GlobalVariable:
+        gv = ir.GlobalVariable(self.module, I64, name=name)
+        gv.linkage = "internal"
+        # llvmlite has no thread-local flag; the storage class is printed
+        # where LLVM expects `thread_local` (after the linkage).
+        gv.storage_class = "thread_local"
+        gv.initializer = ir.Constant(I64, 0)
+        gv.align = 8
+        return gv
+
+    def depth_global(self, fn: cir.Function) -> ir.GlobalVariable:
+        """The thread-local activation count of the `@recursive` ``fn``."""
+        gv = self.depth_globals.get(fn)
+        if gv is None:
+            # `charmi:` cannot start the link name of a Charmi function
+            # (those are `charmi.` + a qualified name, resolve.link_name).
+            gv = self.thread_local_i64("charmi:depth:" + fn.symbol)
+            self.depth_globals[fn] = gv
+        return gv
+
+    def stack_limit(self) -> ir.GlobalVariable:
+        """The thread-local lowest stack pointer an `@recursive` prologue
+        accepts (0 until the thread's entry sets it)."""
+        if self.limit_global is None:
+            self.limit_global = self.thread_local_i64("charmi:stack_limit")
+        return self.limit_global
+
+    def stacksave(self) -> ir.Function:
+        if self.stacksave_fn is None:
+            self.stacksave_fn = ir.Function(self.module, ir.FunctionType(self.ptr_type, []),
+                                            name="llvm.stacksave.p0")
+            self.stacksave_fn.attributes.add("nounwind")
+        return self.stacksave_fn
 
     def range_metadata(self, ty: T.RangeType) -> ir.Value:
         """``!{iN lo, iN hi}`` for loads of ``Range(T, lo, hi)`` (LLVM's
@@ -573,7 +712,224 @@ class ModuleGen:
             self.declare_function(fn)
         for fn in self.prog.functions:
             FunctionGen(self, fn, self.functions[fn]).run()
+        for fn in self.prog.functions:
+            if fn.symbol == "main":
+                StartupGen(self, self.functions[fn], fn).run()
         return str(self.module)
+
+
+class FrameSizeAttributes(FunctionAttributes):
+    """A defined function's attributes plus ``"warn-stack-size"="0"``: LLVM
+    then reports the size of every non-empty frame it lays out ("stack frame
+    size (N) exceeds limit (0) in function 'f'"), which ``emit_object``
+    collects for the stack bound (P007, decisions D-130).  llvmlite's
+    attribute sets hold only keyword attributes; the LLVM-C API the
+    self-hosted compiler uses adds string attributes directly."""
+
+    def _to_list(self, ret_type: ir.Type) -> list[str]:
+        attrs = super()._to_list(ret_type)
+        attrs.append('"warn-stack-size"="0"')
+        return attrs
+
+
+class StartupGen:
+    """The program's C entry point (decisions D-132).  The C `main` creates
+    a thread whose stack holds the main thread's stack (``Options.
+    main_stack``, the bound P007 checked), ``STACK_RESERVE`` below it and
+    ``THREAD_SLACK`` for the C library, runs the Charmi `main`
+    (``MAIN_SYMBOL``) on it, joins it and returns its status.  The thread
+    starts at ``START_SYMBOL``: it measures the stack below its stack
+    pointer (``pthread_getattr_np``, ``pthread_attr_getstack``); with less
+    than the main thread's stack plus ``STACK_RESERVE`` it reports the
+    deficit and returns at once, and `main` asks again for that much more
+    (at most ``START_TRIES`` times).  Otherwise it sets the thread's
+    ``@recursive`` stack limit (D-129) -- its stack pointer minus the main
+    thread's stack -- and calls the Charmi `main`.  When no thread can be
+    made the program prints a line to standard error and exits with
+    ``START_FAILED``, before any Charmi code ran.
+
+    The context the two share is ``[3 x i64]``: the deficit, the status (0
+    ran, 1 too small, 2 not measurable) and the Charmi `main`'s result.
+    The C functions are those of POSIX threads plus ``pthread_getattr_np``
+    (glibc, musl); a program that declares one of them with another type
+    gets it called through a cast of its declaration."""
+
+    def __init__(self, m: ModuleGen, charmi_main: ir.Function, entry: cir.Function):
+        self.m = m
+        self.charmi_main = charmi_main
+        self.entry = entry
+        self.ptr = m.ptr_type
+        self.ctx_ty = ir.ArrayType(I64, 3)
+        self.attr_ty = ir.ArrayType(I64, ATTR_WORDS)
+
+    def run(self) -> None:
+        start = self.gen_start()
+        self.gen_main(start)
+
+    def c_fn(self, b: ir.IRBuilder, name: str, ret: ir.Type, params: list[ir.Type]) -> ir.Value:
+        """The C function ``name`` with this type, declared once."""
+        fnty = ir.FunctionType(ret, params)
+        existing = self.m.module.globals.get(name)
+        if existing is None:
+            f = ir.Function(self.m.module, fnty, name=name)
+            f.attributes.add("nounwind")
+            return f
+        if isinstance(existing, ir.Function) and existing.function_type == fnty:
+            return existing
+        return b.bitcast(existing, ir.PointerType(fnty))
+
+    def builder(self, fn: ir.Function) -> ir.IRBuilder:
+        """A builder at the new entry block of ``fn``; with -g, ``fn`` gets an
+        artificial subprogram and every instruction its location (D-098)."""
+        b = ir.IRBuilder(fn.append_basic_block("entry"))
+        dbg = self.m.dbg
+        if dbg is not None:
+            sub = dbg.startup_subprogram(fn, self.entry, fn.linkage == "internal")
+            b.debug_metadata = sub.entry_loc
+        return b
+
+    def slot(self, b: ir.IRBuilder, ctx: ir.Value, k: int) -> ir.Value:
+        zero = ir.Constant(I32, 0)
+        if ctx.type.is_opaque:
+            return b.gep(ctx, [zero, ir.Constant(I32, k)], inbounds=True, source_etype=self.ctx_ty)
+        return b.gep(ctx, [zero, ir.Constant(I32, k)], inbounds=True)
+
+    def gen_start(self) -> ir.Function:
+        m = self.m
+        fn = ir.Function(m.module, ir.FunctionType(self.ptr, [self.ptr]), name=START_SYMBOL)
+        fn.attributes = FrameSizeAttributes()  # reported like any frame; `charmi_frames` drops it
+        fn.linkage = "internal"
+        fn.attributes.add("nounwind")
+        b = self.builder(fn)
+        ctx = fn.args[0]
+        attr = b.alloca(self.attr_ty, name="attr")
+        lo_slot = b.alloca(self.ptr, name="stack.lo")
+        size_slot = b.alloca(I64, name="stack.size")
+        sp = b.ptrtoint(b.call(m.stacksave(), []), I64, name="sp")
+        me = b.call(self.c_fn(b, "pthread_self", I64, []), [])
+        rc = b.call(self.c_fn(b, "pthread_getattr_np", I32, [I64, self.ptr]), [me, b.bitcast(attr, self.ptr)])
+        got = fn.append_basic_block("got_attr")
+        unknown = fn.append_basic_block("unknown")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), got, unknown)
+        null = ir.Constant(self.ptr, None)
+
+        b.position_at_end(unknown)
+        b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
+        b.ret(null)
+
+        b.position_at_end(got)
+        rc2 = b.call(self.c_fn(b, "pthread_attr_getstack", I32, [self.ptr, self.ptr, self.ptr]),
+                     [b.bitcast(attr, self.ptr), b.bitcast(lo_slot, self.ptr), b.bitcast(size_slot, self.ptr)])
+        b.call(self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr]), [b.bitcast(attr, self.ptr)])
+        measured = fn.append_basic_block("measured")
+        b.cbranch(b.icmp_signed("==", rc2, ir.Constant(I32, 0)), measured, unknown)
+
+        b.position_at_end(measured)
+        lo = b.ptrtoint(b.load(lo_slot, typ=self.ptr), I64, name="lo")
+        need = m.opts.main_stack + STACK_RESERVE
+        room = b.select(b.icmp_unsigned(">", sp, lo), b.sub(sp, lo), ir.Constant(I64, 0), name="room")
+        enough = b.icmp_unsigned(">=", room, ir.Constant(I64, need))
+        run = fn.append_basic_block("run")
+        small = fn.append_basic_block("too_small")
+        b.cbranch(enough, run, small)
+
+        b.position_at_end(small)
+        b.store(b.sub(ir.Constant(I64, need), room), self.slot(b, ctx, 0))
+        b.store(ir.Constant(I64, 1), self.slot(b, ctx, 1))
+        b.ret(null)
+
+        b.position_at_end(run)
+        if m.has_recursive:
+            # sp >= need > main_stack: no wrap-around.
+            b.store(b.sub(sp, ir.Constant(I64, m.opts.main_stack)), m.stack_limit())
+        r = b.call(self.charmi_main, [])
+        b.store(b.sext(r, I64), self.slot(b, ctx, 2))
+        b.store(ir.Constant(I64, 0), self.slot(b, ctx, 1))
+        b.ret(null)
+        return fn
+
+    def gen_main(self, start: ir.Function) -> None:
+        m = self.m
+        fn = ir.Function(m.module, ir.FunctionType(I32, []), name="main")
+        fn.attributes = FrameSizeAttributes()
+        fn.attributes.add("nounwind")
+        b = self.builder(fn)
+        attr = b.bitcast(b.alloca(self.attr_ty, name="attr"), self.ptr)
+        tid = b.alloca(I64, name="thread")
+        ctx = b.alloca(self.ctx_ty, name="ctx")
+        size = b.alloca(I64, name="size")
+        tries = b.alloca(I32, name="tries")
+        b.store(ir.Constant(I64, thread_stack_size(m.opts.main_stack)), size)
+        b.store(ir.Constant(I32, 0), tries)
+        loop = fn.append_basic_block("try")
+        b.branch(loop)
+
+        b.position_at_end(loop)
+        b.store(ir.Constant(I64, 0), self.slot(b, ctx, 0))
+        b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
+        b.call(self.c_fn(b, "pthread_attr_init", I32, [self.ptr]), [attr])
+        destroy = self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr])
+        rc = b.call(self.c_fn(b, "pthread_attr_setstacksize", I32, [self.ptr, I64]), [attr, b.load(size)])
+        create = fn.append_basic_block("create")
+        bad_attr = fn.append_basic_block("bad_attr")
+        fail = fn.append_basic_block("fail")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), create, bad_attr)
+
+        b.position_at_end(bad_attr)
+        b.call(destroy, [attr])
+        b.branch(fail)
+
+        b.position_at_end(create)
+        rc = b.call(self.c_fn(b, "pthread_create", I32, [self.ptr, self.ptr, self.ptr, self.ptr]),
+                    [b.bitcast(tid, self.ptr), attr, start, b.bitcast(ctx, self.ptr)])
+        b.call(destroy, [attr])
+        join = fn.append_basic_block("join")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), join, fail)
+
+        b.position_at_end(join)
+        rc = b.call(self.c_fn(b, "pthread_join", I32, [I64, self.ptr]), [b.load(tid), ir.Constant(self.ptr, None)])
+        joined = fn.append_basic_block("joined")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), joined, fail)
+
+        b.position_at_end(joined)
+        status = b.load(self.slot(b, ctx, 1))
+        done = fn.append_basic_block("done")
+        retry = fn.append_basic_block("retry")
+        not_done = fn.append_basic_block("not_done")
+        b.cbranch(b.icmp_unsigned("==", status, ir.Constant(I64, 0)), done, not_done)
+        b.position_at_end(not_done)
+        b.cbranch(b.icmp_unsigned("==", status, ir.Constant(I64, 1)), retry, fail)
+
+        b.position_at_end(done)
+        b.ret(b.trunc(b.load(self.slot(b, ctx, 2)), I32))
+
+        b.position_at_end(retry)
+        t = b.add(b.load(tries), ir.Constant(I32, 1))
+        b.store(t, tries)
+        grow = fn.append_basic_block("grow")
+        b.cbranch(b.icmp_signed("<", t, ir.Constant(I32, START_TRIES)), grow, fail)
+        b.position_at_end(grow)
+        deficit = b.load(self.slot(b, ctx, 0))
+        extra = b.and_(b.add(deficit, ir.Constant(I64, STACK_ROUND - 1 + THREAD_SLACK)),
+                       ir.Constant(I64, -STACK_ROUND))
+        b.store(b.add(b.load(size), extra), size)
+        b.branch(loop)
+
+        b.position_at_end(fail)
+        text = (f"charmi: cannot start the main thread: no thread with a stack of "
+                f"{thread_stack_size(m.opts.main_stack)} bytes\n").encode("utf-8")
+        msg = ir.GlobalVariable(m.module, ir.ArrayType(ir.IntType(8), len(text)), name="charmi:start_failed")
+        msg.linkage = "private"
+        msg.unnamed_addr = True
+        msg.global_constant = True
+        msg.align = 1
+        msg.initializer = ir.Constant(msg.type.pointee, bytearray(text))
+        existing = m.module.globals.get("write")
+        if not (isinstance(existing, ir.Function) and len(existing.blocks) > 0):
+            # (An `export fn write` of the program is not C's: no message.)
+            write = self.c_fn(b, "write", I64, [I32, self.ptr, I64])
+            b.call(write, [ir.Constant(I32, 2), b.bitcast(msg, self.ptr), ir.Constant(I64, len(text))])
+        b.ret(ir.Constant(I32, START_FAILED))
 
 
 def ext_attr(ty: T.Type) -> str:
@@ -658,6 +1014,31 @@ class FunctionGen:
             if b.term is not None:
                 self.set_location(b.term.span)
             self.term(b)
+
+    # --- `@recursive` (decisions D-129) -----------------------------------
+
+    def stack_pointer(self) -> ir.Value:
+        sp = self.builder.call(self.m.stacksave(), [])
+        return self.builder.ptrtoint(sp, I64)
+
+    def enter_recursion(self, rv: cir.EnterRecursion) -> ir.Value:
+        """Count this activation; true iff the count before it was below
+        ``max_depth`` and the stack pointer is at or above the limit."""
+        b = self.builder
+        depth = self.m.depth_global(self.fn)
+        d = b.load(depth, typ=I64)
+        b.store(b.add(d, ir.Constant(I64, 1)), depth)
+        deep_ok = b.icmp_unsigned("<", d, ir.Constant(I64, rv.max_depth))
+        limit = b.load(self.m.stack_limit(), typ=I64)
+        sp_ok = b.icmp_unsigned(">=", self.stack_pointer(), limit)
+        return b.and_(deep_ok, sp_ok)
+
+    def leave_recursion(self) -> None:
+        """Every exit of an `@recursive` function restores its count."""
+        b = self.builder
+        depth = self.m.depth_global(self.fn)
+        d = b.load(depth, typ=I64)
+        b.store(b.sub(d, ir.Constant(I64, 1)), depth)
 
     # --- places and operands ---------------------------------------------
 
@@ -980,6 +1361,8 @@ class FunctionGen:
             return self.index_ref(rv, proven)
         if isinstance(rv, cir.OverflowOp):
             return self.overflow_op(rv)
+        if isinstance(rv, cir.EnterRecursion):
+            return self.enter_recursion(rv)
         raise CodegenInternalError(f"unknown rvalue {rv!r}")
 
     def make_aggregate(self, rv: cir.MakeAggregate) -> ir.Value:
@@ -1419,6 +1802,8 @@ class FunctionGen:
     def ret(self, t: cir.Return) -> None:
         b = self.builder
         ret = self.fn.ret
+        if self.fn.max_depth > 0:
+            self.leave_recursion()
         if isinstance(ret, T.NeverType):
             raise CodegenInternalError(f"`return` in never-returning function `{self.fn.name}`")
         if isinstance(ret, T.VoidType):
@@ -1501,9 +1886,106 @@ def optimize(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opt_level: object,
     mpm.run(mod, pb)
 
 
-def emit_object(ir_text: str, opts: Options) -> bytes:
+# LLVM's report of a frame (``FrameSizeAttributes``), as its default
+# diagnostic handler prints it: "warning: <location>: stack frame size (N)
+# exceeds limit (0) in function 'f'".
+FRAME_SIZE_RE = re.compile(r"stack frame size \((\d+)\) exceeds limit \((\d+)\) in function '(.*)'")
+
+
+def parse_frame_sizes(text: str, frames: dict[str, int]) -> str:
+    """Collect the frame sizes LLVM reported in ``text`` into ``frames``
+    (symbol -> bytes); returns the other lines of ``text``."""
+    rest: list[str] = []
+    for line in text.splitlines():
+        m = FRAME_SIZE_RE.search(line)
+        if m is not None and "warning" in line:
+            name = m.group(3)
+            size = int(m.group(1))
+            if size > frames.get(name, 0):
+                frames[name] = size
+        elif line.strip() != "":
+            rest.append(line)
+    if len(rest) == 0:
+        return ""
+    return "\n".join(rest) + "\n"
+
+
+def emit_capturing_stderr(tm: "llvm.TargetMachine", mod: "llvm.ModuleRef") -> tuple[bytes, str]:
+    """``tm.emit_object(mod)`` with its standard error (file descriptor 2,
+    where LLVM's default diagnostic handler prints) captured: the object and
+    what LLVM printed (decisions D-130).  The emission runs in a child
+    process (``os.fork``) whose descriptor 2 is a temporary file, so the
+    compiler's own standard error is never redirected, and an LLVM fatal
+    error -- ``report_fatal_error`` prints "LLVM ERROR: ..." and aborts, an
+    error diagnostic exits -- ends only the child: the parent reports what
+    it printed as a ``CodegenError`` (D002).  ``mod`` is unchanged in the
+    parent.  llvmlite installs neither a diagnostic nor a fatal-error
+    handler; the self-hosted compiler sets both through the LLVM-C API
+    (``LLVMContextSetDiagnosticHandler``, ``LLVMInstallFatalErrorHandler``)
+    and needs no child."""
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+    err = tempfile.TemporaryFile()
+    out = tempfile.TemporaryFile()
+    try:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(emit_in_child(tm, mod, err.fileno(), out.fileno()))
+        _pid, status = os.waitpid(pid, 0)
+        err.seek(0)
+        text = err.read().decode("utf-8", errors="replace")
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+            out.seek(0)
+            return out.read(), text
+    finally:
+        err.close()
+        out.close()
+    printed = parse_frame_sizes(text, {}).strip()
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == EMIT_FAILED:
+        raise CodegenError(f"LLVM object emission failed: {printed}")
+    if os.WIFSIGNALED(status):
+        how = f"LLVM stopped with signal {os.WTERMSIG(status)} while emitting the object"
+    else:
+        how = f"LLVM stopped with exit status {os.WEXITSTATUS(status)} while emitting the object"
+    if printed == "":
+        raise CodegenError(how + " (it printed nothing)")
+    raise CodegenError(how + ": " + printed)
+
+
+# The child's exit status when `emit_object` raised (its message is on the
+# captured standard error).
+EMIT_FAILED = 3
+
+
+def emit_in_child(tm: "llvm.TargetMachine", mod: "llvm.ModuleRef", err_fd: int, out_fd: int) -> int:
+    """The child of ``emit_capturing_stderr``: emit with descriptor 2 on
+    ``err_fd``, write the object to ``out_fd``; the exit status."""
+    try:
+        os.dup2(err_fd, 2)
+        obj = tm.emit_object(mod)
+        view = memoryview(obj)
+        while len(view) > 0:
+            n = os.write(out_fd, view)
+            view = view[n:]
+        return 0
+    except RuntimeError as exc:
+        try:
+            os.write(2, ("\n" + str(exc) + "\n").encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+        return EMIT_FAILED
+    except BaseException:
+        return EMIT_FAILED + 1
+
+
+def emit_object(ir_text: str, opts: Options, frames: dict[str, int] | None = None) -> bytes:
     """Verify ``ir_text``, write it to ``opts.emit_llvm_path`` if set,
-    optimize, and return an object file for the target triple."""
+    optimize, and return an object file for the target triple.  The frame
+    size of every function LLVM laid out a non-empty frame for goes into
+    ``frames`` (symbol -> bytes; decisions D-130)."""
     tm = create_target_machine(opts)
     mod = parse_and_verify(ir_text)
     mod.triple = tm.triple
@@ -1519,7 +2001,13 @@ def emit_object(ir_text: str, opts: Options) -> bytes:
         mod.verify()
     except RuntimeError as exc:
         raise CodegenError(f"LLVM IR verification failed after optimization: {exc}")
-    try:
-        return tm.emit_object(mod)
-    except RuntimeError as exc:
-        raise CodegenError(f"LLVM object emission failed: {exc}")
+    sizes: dict[str, int] = {}
+    obj, text = emit_capturing_stderr(tm, mod)
+    rest = parse_frame_sizes(text, sizes)
+    if rest != "":
+        sys.stderr.write(rest)  # anything else LLVM printed
+        sys.stderr.flush()
+    if frames is not None:
+        for name in sizes:
+            frames[name] = sizes[name]
+    return obj

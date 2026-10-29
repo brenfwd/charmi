@@ -545,7 +545,8 @@ class EndToEndTests(CodegenTestCase):
         m.ret(k(0))
         prog = cir.Program([m.fn], [puts], [])
         text = codegen.generate(prog, codegen.Options())
-        globals_ = [ln for ln in text.splitlines() if ln.startswith("@")]
+        # (`charmi:start_failed` is the start-up's message, D-132.)
+        globals_ = [ln for ln in text.splitlines() if ln.startswith("@") and "charmi:" not in ln]
         self.assertEqual(len(globals_), 2, globals_)
         for g in globals_:
             self.assertIn("private unnamed_addr constant", g)
@@ -758,7 +759,7 @@ class IRShapeTests(CodegenTestCase):
         mod = codegen.parse_and_verify(text)
         tm = codegen.create_target_machine(opts)
         codegen.optimize(mod, tm, 2)
-        main = mod.get_function("main")
+        main = mod.get_function(codegen.MAIN_SYMBOL)  # the C `main` is the start-up (D-132)
         opcodes = []
         for block in main.blocks:
             for ins in block.instructions:

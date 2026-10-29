@@ -585,6 +585,24 @@ INT_OP_METHODS: dict[str, int] = {
 # (`(A | B, C | D)` is 4); more is T015.
 MAX_ALTERNATIVES = 1024
 
+# `@recursive(max_depth = N)` (decisions D-128): the activation counter is a
+# thread-local `i64`, and N bounds the stack (N x the frames), so N is kept
+# to a `u32`.  `@stack_hint(N)` (D-130): at most 1 TiB.
+MAX_RECURSION_DEPTH = 4294967295
+STACK_EXHAUSTED = "StackExhausted"
+MAX_STACK_HINT = 1 << 40
+
+
+def item_attr_kinds(item: ast.Item) -> tuple[str, ...]:
+    """The attributes besides ``@link`` that ``item`` may carry (checked
+    with the item itself): ``@recursive`` on a function with a body,
+    ``@stack_hint`` on an extern function (phase 3d, D-128, D-130)."""
+    if isinstance(item, ast.FnDecl):
+        if item.is_extern:
+            return ("stack_hint",)
+        return ("recursive",)
+    return ()
+
 
 def expand_or(p: ast.Pattern, limit: int) -> list[ast.Pattern]:
     """The or-free alternatives of ``p``, in order (``Some(1 | 2)`` ->
@@ -1053,6 +1071,10 @@ class Checker:
         # Inferred error sets `f.Error` (phase 3c, decisions D-124), in
         # creation order; resolved on demand and finally in `run`.
         self.error_sets: list[T.EnumType] = []
+        # `@recursive` functions with an explicit `E!T` result: E must have
+        # the variant `StackExhausted`, checked once every set is resolved
+        # (`check_recursive_results`, phase 3d, D-128).
+        self.recursive_results: list[tuple[R.FnSymbol, ast.Attribute]] = []
         # (set uid, span start) of T030 errors already reported; (set uid,
         # body serial) of T031 errors: one per set per body, its other uses
         # in that body report nothing more (no cascade).
@@ -1122,7 +1144,7 @@ class Checker:
             for item in ms.module.items:
                 self.top_items.add(item)
                 self.check_item_kind(item)
-                self.check_attrs(item.attrs)
+                self.check_attrs(item.attrs, item_attr_kinds(item))
             self.leave(prev)
         # 2. constants: creates struct types, folds integer constants
         for ms in modules:
@@ -1167,6 +1189,7 @@ class Checker:
         for fsym in self.fn_order:
             self.check_fn_body(fsym, None, None)
         self.resolve_all_error_sets()
+        self.check_recursive_results()
         functions = []
         for fsym in self.fn_order:
             if fsym.hfn is not None:
@@ -1268,7 +1291,11 @@ class Checker:
                 self.error("T015", f"extern ABI \"{item.abi}\" is not supported; only \"c\"",
                            item.span)
 
-    def check_attrs(self, attrs: list[ast.Attribute]) -> None:
+    def check_attrs(self, attrs: list[ast.Attribute], allowed: tuple[str, ...] = ()) -> None:
+        """``@link`` anywhere; the attributes in ``allowed`` belong to the
+        item and are checked with it (``@recursive`` on a function with a
+        body by ``recursive_attr``, ``@stack_hint`` on an extern function by
+        ``stack_hint_attr``; phase 3d, decisions D-128, D-130)."""
         for a in attrs:
             if a.name == "link":
                 ok = len(a.args) == 1 and isinstance(a.args[0], ast.StrLit) and len(a.kwargs) == 0
@@ -1278,9 +1305,113 @@ class Checker:
                     self.link_libs.append(lit.value.decode("utf-8", errors="replace"))
                 else:
                     self.error("T001", "`@link` expects one string argument: `@link(\"z\")`", a.span)
+            elif a.name in allowed:
+                pass
+            elif a.name == "recursive":
+                self.error("T015", "`@recursive` applies only to functions with a body", a.span,
+                           label="not a function",
+                           help="write `@recursive(max_depth = N)` before a `fn` declaration (decisions D-128)")
+            elif a.name == "stack_hint":
+                self.error("T015", "`@stack_hint` applies only to extern functions", a.span,
+                           label="not an extern function",
+                           help="write `@stack_hint(N)` before an `fn` inside an `extern \"c\" { ... }` block "
+                                "(decisions D-130)")
             else:
                 self.error("T015", f"attribute `@{a.name}` is not supported yet", a.span,
-                           help="supported in checkpoint 1: `@link(\"lib\")`")
+                           help="supported: `@link(\"lib\")`, `@recursive(max_depth = N)` on functions, "
+                                "`@stack_hint(N)` on extern functions")
+
+    def attr_int(self, e: ast.Expr, owner: T.Type | None) -> tuple[str, int]:
+        """An integer constant argument of an attribute (any integer type
+        or untyped): ("int", value); ("error", 0) when evaluating it
+        reported an error; ("other", 0) when it is no integer constant (the
+        caller reports that)."""
+        if isinstance(unparen(e), ast.StrLit):
+            return ("other", 0)  # never a constant here (strings are static data)
+        before = self.diags.error_count()
+        bc = BodyChecker(self, None, None, owner, True)
+        h = bc.operand_value(e, None)
+        # A fold that failed (`3 / 0`: P002) may leave a literal behind:
+        # the error was reported, nothing more is (no cascade).
+        if is_err(h.ty) or self.diags.error_count() > before:
+            return ("error", 0)
+        if isinstance(h, hir.HIntLit) and (is_comptime_int(h.ty) or isinstance(h.ty, T.IntType)):
+            return ("int", h.value)
+        return ("other", 0)
+
+    def recursive_attr(self, d: ast.FnDecl, owner: T.Type | None) -> tuple[ast.Attribute, int] | None:
+        """The ``@recursive(max_depth = N)`` attribute of ``d`` and N (0 after
+        reporting an error in it), or None (spec 5.5; decisions D-128)."""
+        found: ast.Attribute | None = None
+        depth = 0
+        for a in d.attrs:
+            if a.name != "recursive":
+                continue
+            if found is not None:
+                self.error("T032", "`@recursive` is given twice", a.span, label="second `@recursive`",
+                           secondary=[Label(found.span, "first given here")])
+                continue
+            found = a
+            ok = len(a.args) == 0 and len(a.kwargs) == 1 and a.kwargs[0][0] == "max_depth"
+            if not ok:
+                self.error("T001", "`@recursive` expects one argument `max_depth = N`: `@recursive(max_depth = 64)`",
+                           a.span, label="expected `max_depth = N`",
+                           help="N is the most activations of the function that may be live at once on a thread "
+                                "(decisions D-128)")
+                continue
+            e = a.kwargs[0][1]
+            kind, n = self.attr_int(e, owner)
+            if kind == "error":
+                # Reported (a P00x while folding, which lets the CIR checkers
+                # run): a stand-in depth keeps the function a breaker, so the
+                # call graph reports no P006 for its recursion (D-128).
+                depth = 1
+                continue
+            if kind != "int":
+                self.error("T001", "`max_depth` must be an integer constant", e.span,
+                           label="expected an integer constant")
+                continue
+            if n < 1 or n > MAX_RECURSION_DEPTH:
+                self.error("T032", f"`max_depth` must be between 1 and {MAX_RECURSION_DEPTH}, found {n}", e.span,
+                           label="out of range")
+                continue
+            depth = n
+        if found is None:
+            return None
+        return (found, depth)
+
+    def stack_hint_attr(self, d: ast.FnDecl) -> int:
+        """The ``@stack_hint(N)`` of an extern function: N bytes (0 is a
+        valid hint), or -1 when absent or invalid (reported) -- the stack
+        bound then assumes ``callgraph.DEFAULT_EXTERN_STACK`` (spec 5.5;
+        decisions D-130)."""
+        found: ast.Attribute | None = None
+        hint = -1
+        for a in d.attrs:
+            if a.name != "stack_hint":
+                continue
+            if found is not None:
+                self.error("T001", "`@stack_hint` is given twice", a.span, label="second `@stack_hint`",
+                           secondary=[Label(found.span, "first given here")])
+                continue
+            found = a
+            if len(a.args) != 1 or len(a.kwargs) != 0:
+                self.error("T001", "`@stack_hint` expects one integer constant, the stack size in bytes: "
+                           "`@stack_hint(4096)`", a.span, label="expected one integer constant")
+                continue
+            kind, n = self.attr_int(a.args[0], None)
+            if kind == "error":
+                continue  # reported
+            if kind != "int":
+                self.error("T001", "`@stack_hint` expects one integer constant, the stack size in bytes: "
+                           "`@stack_hint(4096)`", a.args[0].span, label="expected an integer constant")
+                continue
+            if n < 0 or n > MAX_STACK_HINT:
+                self.error("T001", f"`@stack_hint` must be between 0 and {MAX_STACK_HINT} bytes, found {n}",
+                           a.args[0].span, label="out of range")
+                continue
+            hint = n
+        return hint
 
     # -- constants ---------------------------------------------------------
 
@@ -2330,11 +2461,11 @@ class Checker:
         assert isinstance(d, ast.FnDecl)
         owner = sym.owner
         if owner is not None:
-            self.check_attrs(d.attrs)
+            self.check_attrs(d.attrs, ("recursive",))
         symbol = R.link_name(sym)  # `main` is renamed by check_main
         hfn = hir.HFunction(name=sym.qual_name, symbol=symbol, params=[], ret=T.VOID, body=None,
                             span=d.span, is_unsafe=d.is_unsafe, is_pub=d.is_pub, is_export=False,
-                            owner=owner)
+                            owner=owner, name_span=d.name_span)
         seen: dict[str, Span] = {}
         saved_sig = self.sig_params
         self.sig_params = {}  # `i: xs.Index` names an earlier parameter (D-122)
@@ -2364,6 +2495,9 @@ class Checker:
                 hfn.ret = self.eval_type(d.ret, owner, None)
             self.check_type_size(hfn.ret, d.ret.span)
         self.sig_params = saved_sig
+        rec = self.recursive_attr(d, owner)
+        if rec is not None:
+            self.declare_recursive(sym, hfn, rec[0], rec[1])
         if owner is not None and len(d.params) > 0 and d.params[0].name == "self":
             t0 = hfn.params[0].ty
             if t0 == owner:
@@ -2371,6 +2505,87 @@ class Checker:
             elif isinstance(t0, T.RefType) and t0.pointee == owner:
                 sym.self_kind = "mut" if t0.mut else "ref"
         sym.hfn = hfn
+
+    def declare_recursive(self, sym: R.FnSymbol, hfn: hir.HFunction, attr: ast.Attribute, depth: int) -> None:
+        """``@recursive(max_depth = N)`` on ``sym`` (spec 5.5; decisions
+        D-128): its prologue returns ``Err(error.StackExhausted)`` before the
+        body runs, so the result must be an error union that can hold that
+        error -- an inferred ``!T`` set gets the variant here, an explicit
+        error type must have it (``check_recursive_results``, once sets are
+        resolved) -- and no parameter may be linear (it would be dropped)."""
+        hfn.recursive_span = attr.span
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        bad = False
+        i = 0
+        while i < len(hfn.params):
+            p = hfn.params[i]
+            if not is_err(p.ty) and T.is_linear(p.ty):
+                bad = True
+                self.error("T032", f"a `@recursive` function cannot take the linear parameter `{p.name}`",
+                           p.span, label=f"linear `{p.ty}`", secondary=[Label(attr.span, "`@recursive` here")],
+                           notes=["when the stack check fails, the function returns `error.StackExhausted` "
+                                  "before its body runs, so the value would never be consumed"],
+                           help="pass it by reference (`&mut`), or keep the linear value in a caller that is "
+                                "not `@recursive` (decisions D-128)")
+            i += 1
+        ret = hfn.ret
+        if is_err(ret):
+            return
+        if self.has_inferred_set(sym):
+            es = self.get_error_set(sym)
+            assert es.error_set is not None
+            es.error_set.add_source("name", None, STACK_EXHAUSTED, attr.span)
+        elif not (isinstance(ret, T.EnumType) and ret.builtin == "Result"):
+            bad = True
+            where = d.ret.span if d.ret is not None else d.name_span
+            self.error("T032", f"a `@recursive` function must return an error union, not `{ret}`", where,
+                       label="not an error union", secondary=[Label(attr.span, "`@recursive` here")],
+                       notes=["when the stack check fails, the function returns `error.StackExhausted`"],
+                       help="return `!T` (the error set then holds `StackExhausted`), or `E!T` where the enum "
+                            "`E` has a variant `StackExhausted` (decisions D-128)")
+        else:
+            self.recursive_results.append((sym, attr))
+        if not bad and depth > 0:
+            hfn.max_depth = depth
+
+    def check_recursive_results(self) -> None:
+        """Once every inferred error set is resolved: the error type of each
+        ``@recursive`` function with an explicit ``E!T`` result has a
+        payload-less variant ``StackExhausted`` (decisions D-128)."""
+        for sym, attr in self.recursive_results:
+            hfn = sym.hfn
+            if hfn is None or not isinstance(hfn.ret, T.EnumType) or len(hfn.ret.args) != 2:
+                continue
+            err = hfn.ret.args[1]
+            if is_err(err):
+                continue
+            d = sym.decl
+            assert isinstance(d, ast.FnDecl)
+            where = d.ret.span if d.ret is not None else d.name_span
+            if isinstance(err, T.EnumType):
+                info = err.error_set
+                if info is not None and info.has_error:
+                    continue  # its variants may be missing (no cascade, D-124)
+                k = err.variant_index(STACK_EXHAUSTED)
+                if k is not None and err.variants[k].payload is None:
+                    continue
+                if k is not None:
+                    msg = (f"the error type `{short_type_name(err)}` of a `@recursive` function has a variant "
+                           f"`{STACK_EXHAUSTED}` with a payload")
+                    label = "`StackExhausted` must have no payload"
+                else:
+                    msg = (f"the error type `{short_type_name(err)}` of a `@recursive` function has no variant "
+                           f"`{STACK_EXHAUSTED}`")
+                    label = f"no `{STACK_EXHAUSTED}` here"
+            else:
+                msg = f"the error type `{err}` of a `@recursive` function is not an enum"
+                label = "cannot hold `error.StackExhausted`"
+            hfn.max_depth = 0
+            self.error("T032", msg, where, label=label, secondary=[Label(attr.span, "`@recursive` here")],
+                       notes=["when the stack check fails, the function returns `error.StackExhausted`"],
+                       help=f"add a variant `{STACK_EXHAUSTED}` to the error enum, or return `!T` so that the "
+                            "inferred error set holds it (decisions D-128)")
 
     def check_main(self, sym: R.Symbol) -> None:
         if not isinstance(sym, R.FnSymbol):
@@ -2408,7 +2623,8 @@ class Checker:
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         if d not in self.top_items:
-            self.check_attrs(d.attrs)  # fns inside an `extern "c" { ... }` block
+            self.check_attrs(d.attrs, ("stack_hint",))  # fns inside an `extern "c" { ... }` block
+        hint = self.stack_hint_attr(d)
         params: list[T.Type] = []
         self.in_extern_sig = True  # no `f.Error` here (T015, D-124)
         for p in d.params:
@@ -2423,7 +2639,7 @@ class Checker:
             self.check_ffi_type(ret, d.ret.span, True)
         self.in_extern_sig = False
         sym.hext = hir.HExtern(name=d.name, params=params, ret=ret, variadic=d.is_variadic,
-                               span=d.span, abi="c")
+                               span=d.span, abi="c", stack_hint=hint)
 
     def check_extern_names(self) -> None:
         """The C names of the program's externs (decisions D-089): externs
@@ -4275,6 +4491,7 @@ class BodyChecker:
         bc = BodyChecker(self.c, None, cfn, self.owner, False)
         if self.unsafe_depth > 0:
             bc.unsafe_depth = 1
+            cfn.unsafe_context = True  # its calls are written in `unsafe` code (D-127)
         bc.closure_struct = st
         root = self.closure_scope()
         bc.scope = root

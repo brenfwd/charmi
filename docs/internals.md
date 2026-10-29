@@ -29,9 +29,14 @@ source text
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
   ranges.check_program(prog: cir.Program, diags) -> None   # P001-P005, P008; marks proven ops (phase 3a, 3b)
+  callgraph.check_program(prog: cir.Program, diags) -> callgraph.CallGraph   # P006 (phase 3d, D-127)
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
       # with opts.debug: DWARF metadata built by debuginfo.DebugInfo (D-098)
-  codegen.emit_object(ir_text: str, opts) -> bytes
+  codegen.emit_object(ir_text: str, opts, frames=None) -> bytes
+      # frames: dict filled with the frame size LLVM laid out per LLVM name (D-130);
+      # codegen.charmi_frames(frames) gives them by CIR symbol (D-132)
+  callgraph.check_stack_bounds(graph, frames, entry, limit, limit_how, diags) -> int
+      # P007 for the entry point `main`; returns its stack bound (phase 3d, D-130)
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
 ```
 
@@ -47,14 +52,17 @@ Each stage reports errors through the shared `diagnostics.Diagnostics` sink and
 keeps going where it can (parser recovers at item/statement boundaries, sema
 continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
-three CIR checkers (linearity, borrow, ranges) always all run once lowering
+four CIR checkers (linearity, borrow, ranges, callgraph) always all run once lowering
 succeeded. Lowering only runs if sema reported no errors other than the
 no-panic obligations P001-P005 it finds while folding constants (decisions
 D-044, D-114, D-119: `driver.OBLIGATION_CODES`, shared with the language
 server), and `hir.HProgram.lowerable` is set: sema clears it when it left
 an error to one of those P005s (a linear element moved out of, or
 overwritten at, a constant index past an array's end, D-119). No code is
-generated for a program with errors.
+generated for a program with errors.  After codegen the `stack` stage checks
+the stack bound of `main` (P007) from the frame sizes LLVM reported while
+emitting the object, at every optimization level; `charmi0 check` and the
+language server stop before codegen, so they never report P007 (D-130).
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
 Internal failures (Python exceptions inside a stage) are reported as `I001`
@@ -116,6 +124,10 @@ emitted. The **line** of the primary span is part of the test contract
 | B001, B002 | borrow | the conflicting use / move / assignment / borrow (a loop's `&mut` borrow conflicting with its own loan from an earlier iteration: that borrow, e.g. a `&mut` loop's pattern, with a label at the assignment that kept the earlier loan, D-083) |
 | B003 | borrow | the `StorageDead` of the borrowed local; for a temporary stored in memory outside the function, the `return` (or closing `}`) (decisions D-047, D-097) |
 | B004 | borrow | the `return` keyword / `?` / `try`, or the closing `}` for a tail value, whose value holds a borrow of this frame (a local, a parameter's slot, a temporary), or -- for a view-typed result -- borrows of more than one parameter; with a label at the borrow (decisions D-097) |
+| P006 (phase 3d) | callgraph (`check_recursion`) | the call that closes the cycle through the first function (program order) of a strongly connected component of the call graph without `unsafe fn`s, `@recursive` functions and calls in `unsafe` blocks, once per component; secondary labels at the cycle's other calls (and where the callee's address is taken, for a call through a `fn` value), notes listing the cycle (D-127) |
+| P007 (phase 3d) | callgraph (`check_stack_bounds`, the driver's `stack` stage after codegen) | the name of the entry point (`main`), with secondary labels at the calls of the deepest path and notes giving each frame, the recursion pieces, the extern's stack, the total and the limit's source (D-130) |
+| T032 (phase 3d) | sema (`Checker.declare_recursive`, `check_recursive_results`, `recursive_attr`) | an `@recursive` function's result type (not an error union; an explicit error type without a payload-less `StackExhausted`, checked once sets are resolved), its linear parameter, a `max_depth` out of `[1, 4294967295]` (the value), a second `@recursive` (the attribute) (D-128) |
+| T001 / T015 (attributes) | sema (`Checker.check_attrs`, `recursive_attr`, `stack_hint_attr`) | T001: the malformed attribute (`@recursive` without exactly `max_depth = N`; `@stack_hint` without one integer constant in `[0, 2^40]`, or given twice) or its non-integer argument; T015: `@recursive` on an item without a body, `@stack_hint` on anything but an extern fn, another attribute (D-128, D-130) |
 
 Each linearity error names the value (``linear value `t` ...``) and carries a
 secondary label at the local's declaration (``created here``); L002 and L003
@@ -509,6 +521,22 @@ resolve can reject them with a helpful N009.
   cascade); `as` of a set is T012.  Messages print a set with its
   variants (`types.error_set_text`); `short_type_name` / `variant_display`
   use its name (`parse.Error`).
+* Phase 3d (D-128, D-130): `check_attrs(attrs, allowed)` leaves the
+  attributes an item may carry to it (`item_attr_kinds`: `@recursive` on a
+  function with a body, `@stack_hint` on an extern fn).  `declare_fn_in_module`
+  reads `@recursive(max_depth = N)` (`recursive_attr`: the argument is a
+  constant folded by a const-mode `BodyChecker`, `attr_int`) and
+  `declare_recursive` checks it: no linear parameter, a result that is an
+  error union -- an inferred `!T` set gets the payload-less source
+  `StackExhausted` at the attribute, first; an explicit `E!T` is checked by
+  `check_recursive_results` once every set is resolved -- and sets
+  `HFunction.max_depth` / `recursive_span` (0 after a T032).
+  `declare_extern_in_module` reads `@stack_hint(N)` (`stack_hint_attr`) into
+  `HExtern.stack_hint` (-1 when absent; 0 is a hint).  An attribute argument
+  whose folding reported an error (`attr_int`: the error count grew) reports
+  nothing more; a `max_depth` that failed so counts as 1, so the call graph
+  sees a breaker (no cascading P006).  `HFunction.name_span` is the declared
+  name.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -601,6 +629,19 @@ resolve can reject them with a helpful N009.
   and widens the error; a source without variants has no arm (the empty
   match: an infinite loop, D-051).  `hir.HErrorName` is a `MakeEnum` of the
   variant `set_variant(ty, name)`.
+* Phase 3d (D-127, D-129): `FunctionLowerer.unsafe_depth` counts the
+  `unsafe { }` blocks around the code being lowered (a deferred block is
+  lowered with the depth where it was written, `ScopeEntry.unsafe_depth`;
+  the call function of a closure written in `unsafe` code,
+  `HFunction.unsafe_context`, starts at 1); every `Call` lowered inside one
+  has `in_unsafe`.  An `@recursive` function
+  (`Function.max_depth` from `HFunction.max_depth`) starts with
+  `lower_recursion_prologue`: `%ok = EnterRecursion(N)`, a branch to the body
+  or to a block that makes `Err(error.StackExhausted)` (the error type's
+  variant by name, `set_variant`), ends the parameters' storage and returns
+  it.  `ExternFn.stack_hint` / `span` come from the `HExtern`.  A function's
+  address (`HFnRef`) is a `Const` whose `span` is the reference's (where
+  P006 says the address is taken).
 * Struct and tuple patterns record each `_` part in `Destructure.wild_spans`
   (field index -> the `_`'s span), so a linear part left to `_` is L006 at
   that `_`, once per arm, while the other reads and moves of a match
@@ -850,6 +891,40 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 `MakeSlice` (also without a site) gets `Assign.proven` (codegen:
 `inbounds`, D-123).
 
+**callgraph.py** (spec 5.5, 7.1, 8.1 steps 6 and 8; decisions D-127,
+D-130, phase 3d): `build(prog)` makes a `CallGraph`: `functions` in program
+order, `edges[i]` one `Edge` per callee of `functions[i]` (its first call
+and first call outside `unsafe` blocks as `CallSite`s, `has_unsafe`), in
+the order of first calls in block-id order; a `Call` with `func` set (or a
+constant `callee`) is a direct edge, an indirect one an edge to every
+`AddressTaken` function (a `Const` of a `Function` anywhere: an operand of
+an instruction or terminator; taken at the `Const`'s span, else the
+instruction's) whose `fn` type equals the callee's.
+`sccs(n, succ)` is Tarjan's algorithm, iterative, components in reverse
+topological order.  `check_recursion` (P006) runs it on the graph without
+breakers (`is_breaker`: an `unsafe fn` or an `@recursive` function) and
+without calls in `unsafe` blocks; per cyclic component (in order of its
+first function), `find_cycle` gives the shortest cycle through the first
+function by a breadth-first search, reported at its closing call.
+`compute_bounds(g, frames)` gives each function's `Bound` over the
+condensation: a non-recursive function's frame (`frame_table`: LLVM's
+size, a derived symbol `f.x` counting for `f`, plus `FRAME_OVERHEAD`) plus
+its deepest callee (an extern: `@stack_hint` or `DEFAULT_EXTERN_STACK`); a
+recursive component's (`recursion_bounds`): `rest_depths` gives `deep[v]`
+for each function that is not `@recursive`, the deepest stack through
+calls among those only (over the condensation of that subgraph; a cyclic
+part of it -- recursion through an `unsafe fn` or an `unsafe` block alone --
+by `unchecked_depths`: pieces from its breakers through its other
+functions, each counted once); each `@recursive` function heads
+`max_depth` pieces of its frame plus the deepest `deep` of its callees;
+a function's bound is its own `deep` (0 for an `@recursive` one) + the sum
+of the pieces + the larger of the rejected frames and the deepest call
+leaving the component.  `check_stack_bounds` adds `LEAF_RESERVE` and
+reports P007 with the path the `Bound`s record (`exit`, `recursion`),
+showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
+count of those left out, the last `PATH_TAIL_STEPS`); P006 caps its cycle
+the same way.
+
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
 * Every local is an `alloca` in the entry block; run `mem2reg`/`sroa` (new
@@ -859,6 +934,38 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
   no unrolling or vectorization (D-029); every run test and example is
   verified at each level, with and without `-g` (D-098).
 * All functions `nounwind`; never `mustprogress`; no landing pads.
+* Frame sizes (phase 3d, D-130): every defined function carries
+  `"warn-stack-size"="0"` (`FrameSizeAttributes`), so LLVM's
+  prologue/epilogue inserter reports each non-empty frame through the
+  default diagnostic handler on standard error; `emit_object` emits in a
+  child process (`emit_capturing_stderr`, `os.fork`) whose file descriptor
+  2 is a temporary file, collects the sizes (`parse_frame_sizes`,
+  `FRAME_SIZE_RE`) into its `frames` argument and writes anything else LLVM
+  printed back to standard error; a child that LLVM ended (a fatal error
+  aborts, an error diagnostic exits) is a `CodegenError` with what it
+  printed (D002).  `init_llvm` turns off x86's call-frame optimization
+  (`-no-x86-call-frame-opt`), whose `push`ed arguments would lie outside
+  the reported frames.
+* `@recursive` functions (phase 3d, D-129): `EnterRecursion` loads the
+  function's thread-local count `@"charmi:depth:<symbol>"`, stores it plus 1
+  and is `count < N and stacksave() >= @"charmi:stack_limit"` (both
+  thread-local `i64`s, `ModuleGen.thread_local_i64`); every `ret` of the
+  function stores the count minus 1 (`leave_recursion`); the start-up's
+  thread entry sets the limit to its stack pointer minus
+  `Options.main_stack` when the program has an `@recursive` function
+  (nothing of this is emitted otherwise).
+* The start-up (phase 3d, D-132; `StartupGen`): the Charmi `main` is the
+  internal, `noinline` `@"charmi:main"` (`MAIN_SYMBOL`, `llvm_symbol`);
+  the C `@main` makes a POSIX thread with a stack of
+  `thread_stack_size(Options.main_stack)` (the main thread's stack +
+  `STACK_RESERVE` + `THREAD_SLACK`), joins it and returns its result; the
+  thread starts at `@"charmi:start"` (`START_SYMBOL`), which measures the
+  stack below its stack pointer (`pthread_getattr_np`) and either reports
+  the deficit (`main` retries with more, `START_TRIES` in all) or sets the
+  limit and calls `@"charmi:main"`.  With no thread: a line on standard
+  error, exit status `START_FAILED` (71).  With `-g` both get an artificial
+  `DISubprogram` (`DebugInfo.startup_subprogram`).  The driver links with
+  `-pthread`.
 * Integer `add`/`sub`/`mul` and negation get `nsw` (signed) / `nuw`
   (unsigned) exactly when the range analysis proved them
   (`cir.Assign.proven`), else they are plain; a shift amount is brought to
@@ -940,7 +1047,8 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
   (default host; only targets with 64-bit pointers, else D002, decisions
-  D-052), `emit_llvm_path`, `debug` (`-g`).
+  D-052), `emit_llvm_path`, `debug` (`-g`), `main_stack` (bytes, D-129,
+  D-131).
 * Debug information (`-g`, decisions D-098; `charmi0/debuginfo.py`, an
   extra module beside codegen): `ModuleGen.dbg` is a `debuginfo.DebugInfo`
   (None without `-g`) holding the compile unit, the `DIFile`s and the type
@@ -962,7 +1070,7 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 ## Driver and CLI
 
 ```
-python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
 python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 python -m charmi0 check [FILE...] [--dump-cir] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
 python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
@@ -989,7 +1097,14 @@ the search path (`res.search`; a D004 stops there); the `parse` stage
 parses the entry file; the `resolve` stage reads and parses the imported
 ones, so their syntax errors stop the pipeline after resolve.
 `driver.Options.entry_main` False checks the entry as a library module
-(its `main` is not checked; the language server, D-107).
+(its `main` is not checked; the language server, D-107).  After the CIR
+checkers (`callgraph` last, P006) the back end runs `codegen` (which first
+chooses the main thread's stack, `choose_main_stack`: `--main-stack SIZE` =
+`driver.Options.main_stack`, else `[package] main-stack` of the program's
+`charmi.toml` = `project.Manifest.main_stack`, else 8 MiB; sizes by
+`project.parse_size`, D-131) and the `stack` stage (P007 for
+`program_entry`, `main`, with `Result.frame_sizes`; `Result.stack_bound`);
+no executable is linked when it fails.
 
 Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
 another, each under a `==> FILE <==` line on stdout (decisions D-046).
@@ -1058,7 +1173,9 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   predecessors, in codegen's IR and after the `-O0` and `-O2` pipelines.
 
 `run_tests.py` uses `python -m charmi0 check --error-format=short` for reject
-tests and `build` + executing the binary for run tests, runs tests in
+tests -- `build` to a temporary executable for one expecting a code of
+`BACKEND_CODES` (P007, reported after codegen; D-131) -- and `build` +
+executing the binary for run tests, runs tests in
 parallel, prints a summary, and exits non-zero on any failure. Options:
 `-k SUBSTR` to filter, `-v` for details, `--unit` to also run unit tests,
 `--variants "-O2;-Os;-g"` to build every run test once per set of extra

@@ -647,7 +647,8 @@ class _FnChecker:
             if isinstance(ety, T.ArrayType) and T.contains_ref(ety.elem):
                 return self.held(h, rv.place.local)
             return set()
-        if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp)):
+        if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp,
+                           cir.EnterRecursion)):
             return set()
         raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -932,6 +933,8 @@ class _FnChecker:
         elif isinstance(rv, cir.TakeElem):
             uses.append(rv.place.local)
             self.operand_use(rv.index, uses)
+        elif isinstance(rv, cir.EnterRecursion):
+            pass  # reads no place (D-129)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -1280,6 +1283,8 @@ class _FnChecker:
                 kind = MOVE
             self.check_access(rv.place, kind, live_loans, span, reserved)
             self.check_operand(rv.index, live_loans, span, reserved)
+        elif isinstance(rv, cir.EnterRecursion):
+            pass  # reads no place (D-129)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 

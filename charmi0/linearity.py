@@ -752,6 +752,8 @@ class _FnChecker:
             # The holder still owns the elements not taken yet (D-080).
             self.use_borrow(st, rv.place, span, "used")
             self.use_operand(st, rv.index, span)
+        elif isinstance(rv, cir.EnterRecursion):
+            pass  # reads no place (D-129)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
