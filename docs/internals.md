@@ -13,11 +13,16 @@ attribute tricks: the structure must port line by line to Charmi later.
 
 ```
 source text
+  project.search_path_for_file(path, cli_paths, stdlib, diags) -> project.SearchPath
+      # the charmi.toml above the entry file (read_manifest), its source roots,
+      # [source] path, -I roots, the standard library (phase 2.1, D-100/D-101)
   lexer.lex(src: SourceFile, diags) -> list[Token]
   parser.parse(src: SourceFile, diags) -> ast.Module          # calls lex()
-  resolve.resolve(module: ast.Module, diags, stdlib=None) -> resolve.ModuleScope
+  resolve.resolve(module: ast.Module, diags, stdlib=None, search=None,
+                  entry_main=True, overlay=None) -> resolve.ModuleScope
       # the entry module's scope; loads (reads + parses) every imported module,
-      # scope.graph.modules lists them all, entry first (phase 2d)
+      # scope.graph.modules lists them all, entry first (phase 2d); search
+      # defaults to search_path_for_file(module.path, [], stdlib)
   sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # every module of scope.graph; uses patterns.py
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
@@ -29,9 +34,12 @@ source text
 ```
 
 A *program* is the entry file plus every module its imports reach (spec
-7.3, decisions D-084/D-085); from sema on it is one unit (one `HProgram`,
-one `cir.Program`, one object file).  Every `Span` points into the
-`SourceFile` of its own module, so diagnostics carry the right file path.
+7.6, decisions D-085, D-100, D-103); from sema on it is one unit (one
+`HProgram`, one `cir.Program`, one object file).  Every `Span` points into
+the `SourceFile` of its own module, so diagnostics carry the right file
+path.  Warnings (N013, `diagnostics.WARNING_CODES`, D-106) go through
+`Diagnostics.warning`, never count as errors and never stop a stage;
+code-less notes (`Diagnostics.note`, an ignored `charmi.toml` key) neither.
 
 Each stage reports errors through the shared `diagnostics.Diagnostics` sink and
 keeps going where it can (parser recovers at item/statement boundaries, sema
@@ -58,7 +66,13 @@ emitted. The **line** of the primary span is part of the test contract
 | Code | Emitted by | Primary span |
 | --- | --- | --- |
 | S0xx | lexer/parser | the offending token (an open range `a.. { ... }` in a head: the `..`, D-083) |
-| N009, D001 (imports), S0xx and N002 of imported files | resolve | the `import` item (a syntax error in an imported file: its token, in that file) (D-084) |
+| N009, D001 (imports), S0xx and N002 of imported files | resolve | the `import` item (a syntax error in an imported file: its token, in that file) (D-084, D-103) |
+| N007 / N001 / T015 (single-item imports) | resolve | the item's segment of the import (`Request` in `import a.b.Request`); T015 (`pub import` of an item or `.*`): the import (D-103) |
+| N010 | resolve | the `package a.b` line (D-102) |
+| N011 | resolve | the later of two clashing imports, or the import clashing with a declaration, with a label at the other binding (D-105) |
+| N012 | sema | each use of a name two on-demand imports supply, with labels at both candidates (D-105) |
+| N013 (warning) | resolve | the import that resolved the shadowed module (the `.*` import for a package import), once per module path (D-106) |
+| D004 | project (driver) / resolve | the line of the offending `charmi.toml` key, or the line a TOML syntax error names (D-101) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
 | N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
 | T026, N002 (externs) | sema | the later extern's name, with a label at the first declaration of that C name (T026) or at the program's `main` (N002) (`Checker.check_extern_names`, D-089) |
@@ -66,7 +80,7 @@ emitted. The **line** of the primary span is part of the test contract
 | L009 (non-linear use) | sema | the closure value coerced to a `fn` type (also an argument for a `fn` parameter) or passed to `map` / `map_err`, with a label at the linear capture (D-092) |
 | L011 / T006 (`map` through a reference) | sema | the argument of `map` / `map_err` (`&c`, `&cn`) whose call cannot be made through that reference (D-095) |
 | T006 (reborrowed argument) | sema | a `&mut` place passed for a `&mut` parameter but reached through a shared reference (`bump(*pp)`, D-096) |
-| N010 | sema | the module name used as a value or type (D-085) |
+| N014 | sema | the module name used as a value or type (D-085; N010 before phase 2.1, D-102) |
 | N0xx, T0xx, U001 | sema | the offending expression/name (T021: the type annotation, parameter/result type, struct name or literal where a too-large type is first used, D-066) |
 | T022 | sema | the `match` keyword (the message names a missing pattern, D-068) |
 | T023 | sema | the unreachable alternative's pattern; an arm with no reachable alternative: the arm's whole pattern, once (D-074) |
@@ -143,50 +157,122 @@ to `Module.attrs`; S005 points at the innermost unclosed delimiter. The AST
 never contains error nodes: a failed construct is dropped at the recovery
 point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
 
+Phase 2.1 (D-102..D-104): `package a.b` is parsed only as the first item
+(`Module.package`, `package_span`, `package_seg_spans`; elsewhere S008);
+`Parser.parse_visibility` reads `pub` / `pub(package)` before items, struct
+members and extern fns (`Item.pub_package` -- a keyword-only dataclass
+field, so every item class has it -- and `FieldDecl.pub_package`);
+`pub_destructure_len` recognizes the `pub destructure` / `pub(package)
+destructure` type prefixes (`StructType/EnumType.package_destructure`).
+An import path is identifiers joined by `.`, optionally ending in `.*`
+(`ImportDecl.star`, no alias allowed), with `seg_spans` per segment and
+`alias_span`; relative `./` / `../` paths still parse (`relative`) so that
+resolve can reject them with a helpful N009.
+
 ## Sema (resolve + sema)
 
-* `resolve` builds the module graph and one scope per module (phase 2d,
-  D-084/D-085): every top-level `const`/`fn`/`extern`/`import` name,
-  duplicate detection (N002); each `import` is resolved (`find_import`:
-  `./a/b`, `../x/y` relative to the importing file, `std.a.b` in the
-  `stdlib` directory; `<path>.charmi` or `<path>/mod.charmi`, N009
-  otherwise), its file read and parsed once per real path, and the
-  `ImportSymbol.target` set to that module's `ModuleScope` (None if it
-  failed).  `ModuleScope` carries `path`, `real_path`, `display_name` (""
-  for the entry module, else e.g. `util`: the prefix of its qualified names
-  and type names; `module_display_name` falls back to the path relative to
-  the entry module's directory, `sub/util` / `./util`, when the stem is
-  taken by another module or an entry-module `const`, D-089),
-  `link_prefix` (`util:`; link names are `charmi.` +
-  link prefix + qualified name, `resolve.link_name`), `imports` and
-  `graph`.  Every `Symbol` has `module` (its `ModuleScope`) and `is_pub`.
-  Local scopes are handled in sema while walking bodies (shadowing allowed
-  for `let`).
+* **Source roots and the search path** (`project.py`, phase 2.1, D-100,
+  D-101).  `find_manifest` walks up from a directory to the nearest
+  `charmi.toml`; `read_manifest` reads it with `tomllib` into a `Manifest`
+  (`name`, `version`, `main`, `roots`, `path_entries`; D004 for bad
+  values, a note for ignored keys); `make_search_path` builds the
+  `SearchPath`: `SourceRoot`s in search order -- own roots (`kind`
+  "package", or "file" = the entry file's directory without a manifest),
+  `[source] path` ("path"), `-I` ("cli"), the standard library ("std",
+  `prefix` `["std"]`).  `module_files(segs)` lists every `(root, file)`
+  where module `segs` exists, in order (the first wins), `package_dirs`
+  every directory of a package, `locate(file)` the first root containing
+  a file and its module path (every segment `is_identifier`: an
+  identifier that is not a keyword), `locate_dir(dir)` the package of a
+  directory (for an entry file named unlike a module), and
+  `no_module_path_reason(file)` why a file under a root has no module path
+  (for N010 / N009 helps); `entry_module_file` the file of `[package]
+  main` (or a message naming the files that do not exist),
+  `entry_module_help` / `entry_module_span` its N009's help and location
+  in `charmi.toml`; `is_file_name` checks `[package] name` (D004, D-109).
+* **Resolve** builds the module graph and one scope per module (phases
+  2d, 2.1; D-085, D-103, D-109): `setup_entry` gives the entry its module
+  path (`locate`; else, in a package directory, that package plus its
+  stem; else its stem); then breadth first, per module:
+  `check_package_decl` (N010) and `plan_import` per `import` (an
+  `ImportPlan`: "module", "item", "star-module", "star-package", or ""
+  after N009 / T015), loading the modules it names (`find_module` ->
+  `load_module`, keyed by module path and real path; a loaded file's
+  module path is always its `locate` path, whichever import reached it;
+  N013 via `warn_shadowed`, which says so when the shadowed file is the
+  entry; D001 for an unreadable file; `overlay` texts replace files).
+  `ModuleGraph.add` registers a module under its module path only if no
+  earlier root has another file for it (`first_on_search_path`: an entry
+  file in a later root is not what `import` names).  Once every module is
+  loaded, `assign_display_names` chooses the display names (they qualify
+  symbol names), `define_module_names` defines each module's declarations
+  (one symbol per top-level `const` / `fn` / extern fn, N002), and the
+  names are bound:
+  `bind_module_import` (an `ImportSymbol` in `symbols`, N011 / N002),
+  `bind_item_import` (an `ItemImportSymbol` in `item_imports`, N001 /
+  N007 / N011; each offending import is reported once,
+  `ModuleScope.clash_reported`), `bind_star_import` (a `StarImport` in `star_imports`; a
+  package's modules as synthesized `ImportSymbol`s), and failed imports
+  last (`bind_failed_import`: the name is bound to nothing, so uses do
+  not cascade).  `ModuleScope` carries `path`, `real_path`, `segs` /
+  `module_path` / `package_path`, `package_dir` (the real directory,
+  which decides `pub(package)`), `root`, `display_name` ("" for the entry
+  module, else its module path, or the `sub/util` / `./util` fallback when
+  the nested items of another module's top-level `const` would print like
+  it -- the entry's `const sub` for `sub.util`, module `a`'s `const b` for
+  `a.b`; D-100, D-109), `link_prefix`
+  (`util:`; link names are `charmi.` + link prefix + qualified name,
+  `resolve.link_name`), `imports` and `graph` (`ModuleGraph`: `search`,
+  `modules`, `by_module_path`, `by_real_path`, `entry_main`).  Every
+  `Symbol` has `module` (its `ModuleScope`), `is_pub` and `pub_package`.
+  `lookup_unqualified(ms, name)` is the Java lookup of D-105 (declarations
+  and module imports, then single items, then on-demand candidates, which
+  never supply a built-in type or variant name: `is_builtin_name`, D-109);
+  `visible_from(sym, ms)` / `same_package` the visibility of D-086 /
+  D-104.  Local scopes are handled in sema while walking bodies
+  (shadowing allowed for `let`).
 * Phase-2d sema (D-085..D-087): one `Checker` checks every module of the
   graph in phases (all constants, then T019/T021, then all signatures, then
   all bodies).  `Checker.scope` is the *current module*; `eval_const`,
   `declare_fn`, `declare_extern` and `check_fn_body` switch to the symbol's
-  module (`enter`/`leave`).  `import_of(e)` recognizes a module path
-  (`util`, `m.sub` through a `pub import`), `module_member` looks an item
-  up in it (N001, N007), and every name position handles `util.x`: values
-  and calls (`symbol_value`, `check_module_call`), types (`type_path`,
-  `eval_type`, `symbol_type`; a module as a type or value is N010),
-  constant patterns (`check_module_const_pat`).  Visibility (D-086):
-  `visible(sym)`, `check_assoc_visible` (associated items, methods),
+  module (`enter`/`leave`).  Every unqualified module-level name goes
+  through `Checker.lookup_name(name, span)` (phase 2.1, D-105:
+  `resolve.lookup_unqualified`; N012 once per use of an ambiguous
+  on-demand name, which is then an `ErrorSymbol` that every site treats
+  as already reported, like a failed single-item import; as the base of a
+  path, `import_of` treats it as an unresolved import, so `util.T` is
+  silently ERR; a bare pattern whose ambiguous candidates include a
+  constant is N012, `BodyChecker.pattern_name_is_error`, D-109).
+  `import_of(e)` recognizes a module path (`util`, `m.sub` through a `pub
+  import`, a module supplied by `import pkg.*`), `module_member` looks an
+  item up in
+  it (N001, N007), and every name position handles `util.x`: values and
+  calls (`symbol_value`, `check_module_call`), types (`type_path`,
+  `eval_type`, `symbol_type`; a module as a type or value is N014),
+  constant patterns (`check_module_const_pat`).  Visibility (D-086,
+  D-104): `visible(sym)` (`resolve.visible_from`: `pub`, or
+  `pub(package)` in the same package directory), `check_assoc_visible`
+  (associated items, methods),
   `field_visible` (N008 for field reads, patterns, struct literals with
   a private field, or a literal of a field-less struct of another
-  module); fields of a linear struct of another module are read-only
+  module; a `pub(package)` field is visible in its package); fields of a
+  linear struct of another module are read-only
   (`BodyChecker.place_mutability`: T005/T006; a binding inside its struct
   pattern matched through `&mut` is T006, `BodyChecker.pat_readonly`).  A
   struct or enum is `exported` (`types.StructType/EnumType.exported`, set
   by `create_struct` / `create_enum` / `mark_exported`) when a `pub` const
-  of its module names it; a `.Variant` shorthand of a non-exported enum
-  of another module is N007 (`check_variant_visible`).  Externs of
+  of its module names it, and `package_exported` (`mark_package_exported`)
+  when a `pub` or `pub(package)` one does; a `.Variant` shorthand of an
+  enum of another module that the current module cannot name is N007
+  (`check_variant_visible`).  Externs of
   different modules naming one C function must have identical signatures
-  (`check_extern_names`: T026; an extern `main` is N002; D-089).  L007 (D-087):
-  `BodyChecker.owns(t)` is "the current module defines `t`, or `t` is
-  `pub destructure`" (`types.StructType/EnumType.module` is the defining
-  `ModuleScope`).  Only the entry module's `main` is checked as `main`.
+  (`check_extern_names`: T026; an extern `main` is N002; D-089).  L007 (D-087,
+  D-104): `BodyChecker.owns(t)` is "the current module defines `t`, or `t`
+  is `pub destructure`, or `t` is `pub(package) destructure` and the
+  current module is in its package" (`types.StructType/EnumType.module`
+  is the defining `ModuleScope`).  Only the entry module's `main` is
+  checked as `main`, and only if `graph.entry_main` (D-107); a
+  single-item import binding `main` in the entry module is T013 (D-109).
 * Type expressions are evaluated by a small type evaluator (checkpoint 1: no
   comptime interpreter): primitive names (all integer widths, `f32`/`f64`),
   `const X = struct {...}` bindings, `Self`, `&T`, `&mut T`, `*T`,
@@ -624,19 +710,34 @@ by its captures in B004 (`param_text`).
 ## Driver and CLI
 
 ```
-python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
-python -m charmi0 run FILE... [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
-python -m charmi0 check FILE... [--dump-cir] [--error-format=...] [--stdlib DIR]  # front end + CIR checks, no codegen
+python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
+python -m charmi0 check [FILE...] [--dump-cir] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
 python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
 ```
 
 FILE is the entry module of a program; the modules it imports are found
-from it (D-084).  `-g` adds DWARF debug information at any optimization
-level; it is off by default (`-g0` turns it off again; `check` rejects it;
-D-098).  `--stdlib DIR` (`driver.Options.stdlib`) is where `import
-std.name` looks (default `<repo>/std`, `resolve.default_stdlib`).  The
-`parse` stage parses the entry file; the `resolve` stage reads and parses
-the imported ones, so their syntax errors stop the pipeline after resolve.
+on its search path (spec 7.6; D-100): the source roots of the package
+enclosing FILE (the `charmi.toml` at or above its directory, `[source]
+roots`, default `src`; without one, FILE's directory), the `[source] path`
+entries, the `-I DIR` / `--path DIR` roots (`driver.Options.search_paths`,
+repeatable), and the standard library, `--stdlib DIR`
+(`driver.Options.stdlib`, default `<repo>/std`,
+`project.default_stdlib`), as package `std`.  Without FILE, the package
+around the working directory is built from its entry module (`[package]
+main`, default `main`; `__main__.find_package_entry`, D-107), the manifest
+passed on as `driver.Options.manifest`; the default executable is named
+after `[package] name`.  A `-I` / `--path` / `--stdlib` that is not a
+directory is a usage error (`__main__.check_search_dirs`), and `link`
+reports an output path that is a directory as D002 before running the
+linker (an output starting with `-` is passed as `./-x`; D-109).  `-g` adds DWARF debug information at any
+optimization level; it is off by default (`-g0` turns it off again;
+`check` rejects it; D-098).  The driver's first stage, `project`, builds
+the search path (`res.search`; a D004 stops there); the `parse` stage
+parses the entry file; the `resolve` stage reads and parses the imported
+ones, so their syntax errors stop the pipeline after resolve.
+`driver.Options.entry_main` False checks the entry as a library module
+(its `main` is not checked; the language server, D-107).
 
 Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
 another, each under a `==> FILE <==` line on stdout (decisions D-046).
@@ -670,24 +771,33 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   Offending lines should also carry a trailing marker comment `// <- L001` so
   humans can see them; the harness cross-checks that every marker line is in
   the expected set (and vice versa) and flags mismatches as test bugs.
-* Multi-file tests (decisions D-088): a directory below `tests/run` or
-  `tests/reject` containing `main.charmi` is one test whose entry module is
-  `main.charmi`; every other `.charmi` file in that directory tree is one
-  of its modules, never a test of its own (only files directly in a
-  directory without `main.charmi` are single-file tests, and only if they
-  have an `// expect-*` directive: a file without one is a helper module
-  that tests import, e.g. `tests/run/shared/answer.charmi`, unless it
-  declares `pub fn main(`, which is a TEST BUG; D-089).  Directives go in
-  `main.charmi`; an error in another file of the test is expected with
+* Package tests (decisions D-088, D-108): a directory below `tests/run`
+  or `tests/reject` containing `charmi.toml` is one test, a package; the
+  harness runs the compiler in that directory without FILE (so it builds
+  the package's entry module, `src/main.charmi` or `[package] main`),
+  with the repository on `PYTHONPATH`.  Every `.charmi` file in that
+  directory tree belongs to it, never a test of its own (a file elsewhere
+  is a single-file test only if it has an `// expect-*` directive: a file
+  without one is a helper module that tests import, e.g.
+  `tests/run/shared/answer.charmi`, unless it declares `pub fn main(`,
+  which is a TEST BUG; D-089).  Directives go in the entry module's file;
+  an error in another file of the test is expected with
   ```
-  // expect-error: L007 at line 5 in util.charmi
+  // expect-error: L007 at line 5 in src/util.charmi
   ```
   (`FILE` relative to the test directory), and the offending line in that
   file carries the `// <- L007` marker.  Matching is on (file, code, line)
   with the diagnostic's file taken relative to the test directory.  A
-  `std` subdirectory of the test directory is passed as `--stdlib`.
-  Example: `tests/run/modules_basic/` (main.charmi, util.charmi,
-  geo/mod.charmi, lib/shapes.charmi, clib.charmi).
+  `std` subdirectory of the test directory is passed as `--stdlib std`.
+  Examples: `tests/run/modules_basic/` (charmi.toml, src/main.charmi,
+  src/util.charmi, src/geo.charmi, src/lib/shapes.charmi, src/clib.charmi),
+  `tests/run/pkg_imports/` (every import form), `tests/run/pkg_entry_main/`
+  (`main = "app.cli"`, two roots), `tests/run/pkg_search_path/` (`[source]
+  path`, N013), `tests/run/pkg_overlap_roots/` (overlapping roots, D-109).
+* `// expect-warning: N013 at line 4 [in FILE]` (run and reject tests,
+  D-106): the reported warnings must equal the expected set (run tests are
+  built with `--error-format=short`); warning lines carry `// <- N013`
+  markers like errors.
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
 
 `run_tests.py` uses `python -m charmi0 check --error-format=short` for reject

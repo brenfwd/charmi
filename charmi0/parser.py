@@ -86,7 +86,7 @@ ASSIGN_OPS: list[str] = ["=", "+=", "-=", "*=", "&=", "|=", "^="]
 # continuing a binary expression (D-002).
 NEWLINE_BREAKING_OPS: list[str] = ["-", "*", "**", "&"]
 
-ITEM_KEYWORDS: list[str] = ["fn", "pub", "const", "import", "extern", "unsafe", "comptime"]
+ITEM_KEYWORDS: list[str] = ["fn", "pub", "const", "import", "package", "extern", "unsafe", "comptime"]
 
 STATEMENT_KEYWORDS: list[str] = [
     "let", "var", "defer", "return", "break", "continue", "if", "while",
@@ -147,10 +147,20 @@ def is_type_decl_start(tok: Token) -> bool:
     return tok_is(tok, "struct") or tok_is(tok, "enum") or tok_is(tok, "union") or tok_is(tok, "linear")
 
 
-def is_pub_destructure(tok: Token, nxt: Token) -> bool:
-    """``pub destructure`` before a type expression (decisions D-087);
-    ``destructure`` is a contextual keyword, an identifier elsewhere."""
-    return tok_is(tok, "pub") and nxt.kind == "ident" and nxt.text == "destructure"
+def pub_destructure_len(tokens: list[Token], j: int) -> int:
+    """The number of tokens of a ``pub destructure`` (2) or ``pub(package)
+    destructure`` (5) prefix of a type expression starting at ``tokens[j]``,
+    else 0 (decisions D-087, D-104); ``destructure`` is a contextual
+    keyword, an identifier elsewhere."""
+    if j >= len(tokens) or not tok_is(tokens[j], "pub"):
+        return 0
+    k = j + 1
+    if k + 2 < len(tokens) and tok_is(tokens[k], "(") and tok_is(tokens[k + 1], "package") \
+            and tok_is(tokens[k + 2], ")"):
+        k += 3
+    if k < len(tokens) and tokens[k].kind == "ident" and tokens[k].text == "destructure":
+        return k - j + 1
+    return 0
 
 
 def is_struct_lit_type(e: ast.Expr) -> bool:
@@ -403,6 +413,16 @@ class Parser:
 
     def parse_module(self) -> ast.Module:
         items: list[ast.Item] = []
+        package: list[str] | None = None
+        package_span: Span | None = None
+        package_segs: list[Span] = []
+        if self.at("package"):
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                package, package_span, package_segs = self.parse_package_decl()
+            except ParseError:
+                self.recover(start_pos, mark, "item")
         while not self.at_eof():
             start_pos = self.pos
             mark = len(self.open_stack)
@@ -417,7 +437,47 @@ class Parser:
             path=self.src.path,
             items=items,
             attrs=self.module_attrs,
+            package=package,
+            package_span=package_span,
+            package_seg_spans=package_segs,
         )
+
+    def misplaced_package(self, message: str) -> None:
+        """S008 for a ``package`` line that is not the plain first item
+        (D-102); the line is skipped, so its tokens report nothing else."""
+        self.diags.error("S008", message, self.cur().span)
+        self.parse_package_decl()
+
+    def parse_package_decl(self) -> tuple[list[str], Span, list[Span]]:
+        """``package a.b`` (spec 7.6): only as the first item of a file
+        (decisions D-102)."""
+        start = self.expect("package").span.start
+        path: list[str] = []
+        segs: list[Span] = []
+        t = self.expect_ident("package name")
+        path.append(t.text)
+        segs.append(t.span)
+        while self.at(".") and not self.cur().nl_before:
+            self.advance()
+            t = self.expect_ident("package name")
+            path.append(t.text)
+            segs.append(t.span)
+        return path, self.span_from(start), segs
+
+    def parse_visibility(self) -> tuple[bool, bool]:
+        """``pub`` -> (True, False); ``pub(package)`` -> (False, True)
+        (spec 7.6; decisions D-104); nothing -> (False, False)."""
+        if not self.at("pub"):
+            return False, False
+        self.advance()
+        if not self.at("("):
+            return True, False
+        self.advance()
+        if not self.at("package"):
+            self.fail_expected("`package` in `pub(...)` (the only restricted visibility is `pub(package)`)")
+        self.advance()
+        self.expect_close(")")
+        return False, True
 
     def parse_attributes(self) -> list[ast.Attribute]:
         attrs: list[ast.Attribute] = []
@@ -465,18 +525,18 @@ class Parser:
                     self.module_attrs.append(a)
                 return None
             return None
-        is_pub = False
-        if self.accept("pub"):
-            is_pub = True
+        if self.at("package") and not attrs:
+            self.misplaced_package("the `package` declaration must be the first item of the file")
+            return None
+        is_pub, pub_package = self.parse_visibility()
         t = self.cur()
-        if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
-            return self.parse_fn_decl(start, is_pub, attrs, doc, False, None)
-        if self.at("const"):
-            return self.parse_const_decl(start, is_pub, attrs, doc)
-        if self.at("import"):
-            return self.parse_import(start, is_pub, attrs, doc)
-        if self.at("extern"):
-            return self.parse_extern_block(start, is_pub, attrs, doc)
+        if self.at("package"):
+            self.misplaced_package("a `package` declaration takes no attributes or visibility")
+            return None
+        item = self.parse_visible_item(start, is_pub, attrs, doc)
+        if item is not None:
+            item.pub_package = pub_package
+            return item
         if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
             self.advance()
             name_tok = self.advance()
@@ -502,6 +562,20 @@ class Parser:
             self.fail(f"`{t.text}` is not allowed at module level; expected an item", "S008")
         self.fail_expected("an item (`fn`, `const`, `import`, `extern`, `test`, `comptime`)")
         return None  # not reached
+
+    def parse_visible_item(self, start: int, is_pub: bool, attrs: list[ast.Attribute],
+                           doc: str | None) -> ast.Item | None:
+        """The items that take a visibility: fn, const, import, extern block
+        (None if the current token starts none of them)."""
+        if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
+            return self.parse_fn_decl(start, is_pub, attrs, doc, False, None)
+        if self.at("const"):
+            return self.parse_const_decl(start, is_pub, attrs, doc)
+        if self.at("import"):
+            return self.parse_import(start, is_pub, attrs, doc)
+        if self.at("extern"):
+            return self.parse_extern_block(start, is_pub, attrs, doc)
+        return None
 
     def parse_fn_decl(
         self,
@@ -634,16 +708,33 @@ class Parser:
             path.append(self.expect_ident("module name").text)
             while self.accept("/"):
                 path.append(self.expect_ident("module name").text)
-        else:
-            path.append(self.expect_ident("module path").text)
+        seg_spans: list[Span] = []
+        star = False
+        if not relative:
+            t = self.expect_ident("module path")
+            path.append(t.text)
+            seg_spans.append(t.span)
             while self.accept("."):
-                path.append(self.expect_ident("module name").text)
+                if self.at("*"):
+                    self.advance()
+                    star = True
+                    break
+                t = self.expect_ident("module name, item name or `*`")
+                path.append(t.text)
+                seg_spans.append(t.span)
         alias: str | None = None
-        if self.accept("as"):
-            alias = self.expect_ident("import alias").text
+        alias_span: Span | None = None
+        if self.at("as"):
+            as_tok = self.advance()
+            if star:
+                self.fail("an on-demand import (`.*`) cannot have an alias", "S001", as_tok.span)
+            a = self.expect_ident("import alias")
+            alias = a.text
+            alias_span = a.span
         return ast.ImportDecl(
             span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc,
-            path=path, relative=relative, alias=alias,
+            path=path, relative=relative, alias=alias, star=star, seg_spans=seg_spans,
+            alias_span=alias_span,
         )
 
     def parse_extern_block(
@@ -667,12 +758,12 @@ class Parser:
                 fstart = first.span.start
                 fdoc = first.doc
                 fattrs = self.parse_attributes()
-                fpub = False
-                if self.accept("pub"):
-                    fpub = True
+                fpub, fpkg = self.parse_visibility()
                 if not self.at("fn"):
                     self.fail_expected("`fn` declaration in extern block")
-                fns.append(self.parse_fn_decl(fstart, fpub, fattrs, fdoc, True, abi))
+                efn = self.parse_fn_decl(fstart, fpub, fattrs, fdoc, True, abi)
+                efn.pub_package = fpkg
+                fns.append(efn)
             except ParseError:
                 self.recover(start_pos, mark, "stmt")
         self.expect_close("}")
@@ -738,7 +829,7 @@ class Parser:
                 self.fail_expected("`{` after `defer`")
             body = self.parse_block()
             return ast.Defer(span=self.span_from(start), body=body)
-        if self.at("pub") or self.at("import") or self.at("extern"):
+        if self.at("pub") or self.at("import") or self.at("extern") or self.at("package"):
             self.fail(f"`{t.text}` is only allowed at module level", "S008")
         if self.at("fn") and self.peek(1).kind == "ident":
             self.fail("nested function declarations are not supported; use a closure or a module-level fn", "S008")
@@ -1166,7 +1257,7 @@ class Parser:
                 self.fail_expected("`(` (function type) or `|` (closure) after `fn`")
             if w == "struct" or w == "enum" or w == "union" or w == "linear":
                 return self.parse_type_decl_expr(start, [])
-            if is_pub_destructure(t, self.peek(1)):
+            if pub_destructure_len(self.tokens, self.pos) > 0:
                 return self.parse_type_decl_expr(start, [])
             if w == "quote":
                 return self.parse_quote()
@@ -1253,7 +1344,7 @@ class Parser:
                             j += 1
                             break
                     j += 1
-        if j + 1 < len(self.tokens) and is_pub_destructure(self.tokens[j], self.tokens[j + 1]):
+        if pub_destructure_len(self.tokens, j) > 0:
             return True
         return is_type_decl_start(self.tokens[j])
 
@@ -1437,14 +1528,23 @@ class Parser:
     # Type declarations: struct / enum / union
 
     def parse_type_decl_expr(self, start: int, attrs: list[ast.Attribute]) -> ast.Expr:
-        """``[attrs] [pub destructure] [linear] struct|enum|union { ... }``."""
+        """``[attrs] [pub destructure | pub(package) destructure] [linear]
+        struct|enum|union { ... }``."""
         pub_destructure = False
-        if is_pub_destructure(self.cur(), self.peek(1)):
-            self.advance()
-            self.advance()
-            pub_destructure = True
+        package_destructure = False
+        n = pub_destructure_len(self.tokens, self.pos)
+        if n > 0:
+            k = 0
+            while k < n:
+                self.advance()
+                k += 1
+            if n == 2:
+                pub_destructure = True
+            else:
+                package_destructure = True
             if not (self.at("linear") or self.at("struct") or self.at("enum")):
-                self.fail_expected("`struct` or `enum` after `pub destructure`")
+                what = "pub destructure" if n == 2 else "pub(package) destructure"
+                self.fail_expected(f"`struct` or `enum` after `{what}`")
         is_linear = False
         if self.accept("linear"):
             is_linear = True
@@ -1455,7 +1555,7 @@ class Parser:
             self.parse_members("struct", fields, variants, decls)
             return ast.StructType(
                 span=self.span_from(start), fields=fields, decls=decls, is_linear=is_linear, attrs=attrs,
-                pub_destructure=pub_destructure,
+                pub_destructure=pub_destructure, package_destructure=package_destructure,
             )
         if self.accept("enum"):
             tag_ty: ast.Expr | None = None
@@ -1473,6 +1573,7 @@ class Parser:
             return ast.EnumType(
                 span=self.span_from(start), tag_ty=tag_ty, variants=variants2, decls=decls2,
                 is_linear=is_linear, attrs=attrs, pub_destructure=pub_destructure,
+                package_destructure=package_destructure,
             )
         if self.at("union"):
             if is_linear:
@@ -1505,14 +1606,16 @@ class Parser:
                 mstart = first.span.start
                 doc = first.doc
                 attrs = self.parse_attributes()
-                is_pub = False
-                if self.accept("pub"):
-                    is_pub = True
+                is_pub, pub_package = self.parse_visibility()
                 t = self.cur()
                 if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
-                    decls.append(self.parse_fn_decl(mstart, is_pub, attrs, doc, False, None))
+                    mfn = self.parse_fn_decl(mstart, is_pub, attrs, doc, False, None)
+                    mfn.pub_package = pub_package
+                    decls.append(mfn)
                 elif self.at("const"):
-                    decls.append(self.parse_const_decl(mstart, is_pub, attrs, doc))
+                    mconst = self.parse_const_decl(mstart, is_pub, attrs, doc)
+                    mconst.pub_package = pub_package
+                    decls.append(mconst)
                 elif kind != "enum" and t.kind == "ident" and tok_is(self.peek(1), ":"):
                     if attrs:
                         self.report("S001", "attributes are not allowed on fields", attrs[0].span)
@@ -1520,13 +1623,14 @@ class Parser:
                     self.advance()
                     ty = self.parse_type()
                     fields.append(
-                        ast.FieldDecl(span=self.span_from(mstart), name=t.text, name_span=t.span, ty=ty, is_pub=is_pub)
+                        ast.FieldDecl(span=self.span_from(mstart), name=t.text, name_span=t.span, ty=ty, is_pub=is_pub,
+                                      pub_package=pub_package)
                     )
                     self.member_separator("field")
                 elif kind == "enum" and t.kind == "ident":
                     if attrs:
                         self.report("S001", "attributes are not allowed on enum variants", attrs[0].span)
-                    if is_pub:
+                    if is_pub or pub_package:
                         self.report("S001", "enum variants cannot be `pub`", first.span)
                     self.advance()
                     payload: ast.Expr | None = None
@@ -1821,6 +1925,8 @@ def item_flags(item: ast.Item) -> list:
     out: list = []
     if item.is_pub:
         out.append("pub")
+    if item.pub_package:
+        out.append("pub-package")
     return out
 
 
@@ -1828,6 +1934,8 @@ def to_tree(node: object, spans: bool) -> object:
     # -- items --
     if isinstance(node, ast.Module):
         t: list = [head("module", node, spans)]
+        if node.package is not None:
+            t.append(["package", ".".join(node.package)])
         for a in node.attrs:
             t.append(to_tree(a, spans))
         for it in node.items:
@@ -1876,6 +1984,8 @@ def to_tree(node: object, spans: bool) -> object:
             p = "./" + "/".join(node.path)
         else:
             p = ".".join(node.path)
+            if node.star:
+                p = p + ".*"
         t = [head("import", node, spans), p]
         t.extend(item_flags(node))
         if node.alias is not None:
@@ -2087,6 +2197,8 @@ def to_tree(node: object, spans: bool) -> object:
         t = [head(name, node, spans)]
         if node.pub_destructure:
             t.append("pub-destructure")
+        if node.package_destructure:
+            t.append("package-destructure")
         t.extend(attrs_tree(node.attrs, spans))
         for fd in node.fields:
             t.append(to_tree(fd, spans))
@@ -2097,6 +2209,8 @@ def to_tree(node: object, spans: bool) -> object:
         t = [head("field", node, spans), node.name]
         if node.is_pub:
             t.append("pub")
+        if node.pub_package:
+            t.append("pub-package")
         t.append(to_tree(node.ty, spans))
         return t
     if isinstance(node, ast.EnumType):
@@ -2106,6 +2220,8 @@ def to_tree(node: object, spans: bool) -> object:
         t = [head(name, node, spans)]
         if node.pub_destructure:
             t.append("pub-destructure")
+        if node.package_destructure:
+            t.append("package-destructure")
         t.extend(attrs_tree(node.attrs, spans))
         if node.tag_ty is not None:
             t.append(["tag", to_tree(node.tag_ty, spans)])

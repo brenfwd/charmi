@@ -17,6 +17,15 @@ diagnostics a user sees in the editor are exactly those of
   frames, like the driver (decisions D-045) -- the server never dies because
   the compiler did, and a 100000-frame traceback is never formatted.
 
+Packages (phase 2.1, spec 7.6): the document is analyzed within the package
+around it -- resolve finds the ``charmi.toml`` above it and uses its source
+roots -- as the root of the analysis.  It is the program's entry point (its
+``main`` is checked) only if it is the package's entry module (``[package]
+main``, default ``main``) or is not in a package; any other module of a
+package is analyzed like a library module (``entry_main`` False).  The
+texts of the other open documents replace their files (``overlay``), so a
+document sees its imports' unsaved edits.
+
 For the editor features (hover, definition, completion) the AST and HIR are
 wanted even when a stage reported errors: after a syntax error the parser has
 recovered (broken items/statements are dropped), so resolve + sema still run
@@ -119,6 +128,8 @@ class Analysis:
         self.sema_ok = False
         self.elapsed = 0.0
         self.index = None  # index.Index, built lazily by the server
+        self.entry_main = True  # the document is the program's entry module
+        self.overlay: dict[str, str] = {}  # real path -> text of other open documents
 
     @property
     def max_errors(self) -> int:
@@ -174,7 +185,8 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         a.module = parser.parse(a.source, diags)
     elif stage == "resolve":
         from .. import resolve
-        a.scope = resolve.resolve(a.module, diags)
+        a.entry_main = is_entry_module(a.path)
+        a.scope = resolve.resolve(a.module, diags, entry_main=a.entry_main, overlay=a.overlay)
     elif stage == "sema":
         from .. import sema
         a.hprog = sema.check(a.module, a.scope, diags)
@@ -245,11 +257,34 @@ def run_stage(stage: str, a: Analysis, diags: D.Diagnostics, publish: bool = Tru
     return diags.error_count() == before
 
 
-def analyze(path: str, text: str, version: int | None = None) -> Analysis:
+def is_entry_module(path: str) -> bool:
+    """True if ``path`` is the entry module of the package around it (or is
+    in no package: then it is a program of its own)."""
+    from .. import project
+
+    found = project.find_manifest(os.path.dirname(path))
+    if found is None:
+        return True
+    manifest = project.read_manifest(found, D.Diagnostics())
+    if manifest is None:
+        return True
+    sp = project.make_search_path(manifest, "", [], None)
+    entry, err = project.entry_module_file(sp)
+    if entry == "":
+        return False
+    return os.path.realpath(entry) == os.path.realpath(path)
+
+
+def analyze(path: str, text: str, version: int | None = None,
+            overlay: dict[str, str] | None = None) -> Analysis:
     """Analyze ``text`` as the contents of ``path`` (used for imports and
-    messages; the file on disk is not read)."""
+    messages; the file on disk is not read).  ``overlay``: texts of other
+    files by real path (open documents), used instead of the disk."""
     t0 = time.monotonic()
     a = Analysis(path, text, version)
+    if overlay is not None:
+        for k in overlay:
+            a.overlay[k] = overlay[k]
     with deep_recursion():
         _analyze(a)
     a.elapsed = time.monotonic() - t0

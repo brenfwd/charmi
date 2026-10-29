@@ -281,7 +281,7 @@ class SaveTest(ServerCase):
         for i, u in enumerate(plain):
             self.c.open(u, "".join(SAVE_DOC.format(i=i * 100 + k) for k in range(50)))
         importer = uri_for("importer.charmi")
-        self.c.open(importer, "import ./save0\npub fn main() i32 { 0 }\n")
+        self.c.open(importer, "import save0\npub fn main() i32 { 0 }\n")
         self.publishes()
         # What VS Code sends for a save of save0 with a **/*.charmi watcher.
         self.c.notify("textDocument/didSave", {"textDocument": {"uri": plain[0]}})

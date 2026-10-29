@@ -53,9 +53,14 @@ class Attribute(Node):
 
 @dataclass(eq=False)
 class Item(Node):
+    """``is_pub``: declared ``pub`` (visible everywhere); ``pub_package``:
+    declared ``pub(package)`` (visible in the modules of its package
+    directory, spec 7.6; decisions D-104) -- at most one of the two is set."""
+
     is_pub: bool
     attrs: list[Attribute]
     doc: str | None  # concatenated `///` comment text, or None
+    pub_package: bool = field(default=False, kw_only=True)
 
 
 @dataclass(eq=False)
@@ -89,12 +94,20 @@ class ConstDecl(Item):
 
 @dataclass(eq=False)
 class ImportDecl(Item):
-    """``import std.net`` -> path=["std","net"], relative=False;
-    ``import ./util`` -> path=["util"], relative=True (``../`` segments kept as "..")."""
+    """``import net.http.client`` -> path=["net","http","client"];
+    ``import net.http.*`` -> the same path without ``*`` and ``star`` True
+    (spec 7.6).  ``seg_spans[i]`` is the span of ``path[i]``; ``alias_span``
+    that of the ``as`` name.  ``import ./util`` / ``import ../x`` still
+    parse (``relative`` True, ``../`` segments kept as "..") so that
+    resolve can reject them with a help naming the absolute path
+    (decisions D-103)."""
 
     path: list[str]
     relative: bool
     alias: str | None
+    star: bool = False
+    seg_spans: list[Span] = field(default_factory=list)
+    alias_span: Span | None = None
 
 
 @dataclass(eq=False)
@@ -133,6 +146,12 @@ class Module(Node):
     # trailing ``@link("z")``, decisions D-041).  Collect ``@link`` from here
     # *and* from every item's ``attrs``.
     attrs: list[Attribute] = field(default_factory=list)
+    # ``package net.http`` (spec 7.6): the dotted path, or None without a
+    # package line; ``package_span`` covers the whole declaration and
+    # ``package_seg_spans`` each segment (decisions D-102).
+    package: list[str] | None = None
+    package_span: Span | None = None
+    package_seg_spans: list[Span] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -416,23 +435,29 @@ class Quote(Expr):
 
 @dataclass(eq=False)
 class FieldDecl(Node):
+    """A struct/union field; ``is_pub`` / ``pub_package`` as for ``Item``."""
+
     name: str
     name_span: Span
     ty: Expr
     is_pub: bool = False
+    pub_package: bool = False
 
 
 @dataclass(eq=False)
 class StructType(Expr):
-    """``[pub destructure] [linear] struct { ... }``.  ``pub_destructure``:
-    code outside the defining module may destructure the type and move its
-    linear fields out (spec 4.1 rule 4, 7.3; decisions D-087)."""
+    """``[pub destructure | pub(package) destructure] [linear] struct { ... }``.
+    ``pub_destructure``: code outside the defining module may destructure
+    the type and move its linear fields out (spec 4.1 rule 4, 7.3;
+    decisions D-087); ``package_destructure``: the same, but only for the
+    modules of its package directory (spec 7.6; decisions D-104)."""
 
     fields: list[FieldDecl]
     decls: list[Item]  # FnDecl / ConstDecl inside the body
     is_linear: bool = False
     attrs: list[Attribute] = field(default_factory=list)
     pub_destructure: bool = False
+    package_destructure: bool = False
 
 
 @dataclass(eq=False)
@@ -444,8 +469,9 @@ class VariantDecl(Node):
 
 @dataclass(eq=False)
 class EnumType(Expr):
-    """``[pub destructure] [linear] enum [(Tag)] { ... }`` (``pub_destructure``:
-    see ``StructType``)."""
+    """``[pub destructure | pub(package) destructure] [linear] enum [(Tag)]
+    { ... }`` (``pub_destructure`` / ``package_destructure``: see
+    ``StructType``)."""
 
     tag_ty: Expr | None
     variants: list[VariantDecl]
@@ -453,6 +479,7 @@ class EnumType(Expr):
     is_linear: bool = False
     attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) enum(u8) {...}`
     pub_destructure: bool = False
+    package_destructure: bool = False
 
 
 @dataclass(eq=False)

@@ -2,7 +2,11 @@
 
 Every error has a code (e.g. ``L001``), a primary span, optional labelled
 secondary spans, notes, and an optional help line.  All compiler stages report
-through a single ``Diagnostics`` sink.
+through a single ``Diagnostics`` sink.  Warnings (codes in ``WARNING_CODES``,
+e.g. ``N013``, reported with ``Diagnostics.warning``) and code-less notes
+(``Diagnostics.note``) are diagnostics of severity ``"warning"`` / ``"note"``:
+they render as ``warning[N013]`` / ``note`` and never count as errors
+(decisions D-101, D-106).
 
 Two output formats exist:
 
@@ -142,7 +146,12 @@ ERROR_CODES: dict[str, str] = {
     "N007": "item is private to its module",
     "N008": "field is private to its module",
     "N009": "cannot find module",
-    "N010": "a module is not a value or a type",
+    # Packages and imports (spec 7.6; decisions D-100..D-107)
+    "N010": "package declaration does not match the file's directory",
+    "N011": "conflicting import",
+    "N012": "ambiguous name from on-demand imports",
+    "N013": "module shadowed by an earlier source root",
+    "N014": "a module is not a value or a type",
     # Types
     "T001": "type mismatch",
     "T002": "wrong number of arguments",
@@ -209,8 +218,14 @@ ERROR_CODES: dict[str, str] = {
     "D001": "cannot read input file",
     "D002": "linker or LLVM failure",
     "D003": "program exceeds a compiler implementation limit (nesting too deep, value too large to track)",
+    "D004": "invalid `charmi.toml`",
     "I001": "internal compiler error",
 }
+
+# Codes reported as warnings (``Diagnostics.warning``); every other code is
+# an error.  Warnings never fail a build and do not count towards MAX_ERRORS
+# (decisions D-106).
+WARNING_CODES: set[str] = {"N013"}
 
 MAX_ERRORS = 50
 
@@ -237,6 +252,8 @@ class Diagnostics:
     ) -> Diagnostic:
         if code not in ERROR_CODES:
             raise ValueError(f"unregistered error code {code!r}; add it to ERROR_CODES")
+        if code in WARNING_CODES:
+            raise ValueError(f"{code} is a warning code; report it with Diagnostics.warning")
         d = Diagnostic(
             code=code,
             message=message,
@@ -251,8 +268,45 @@ class Diagnostics:
             raise TooManyErrors()
         return d
 
+    def warning(
+        self,
+        code: str,
+        message: str,
+        span: Span | None,
+        label: str = "",
+        secondary: list[Label] | None = None,
+        notes: list[str] | None = None,
+        help: str | None = None,
+    ) -> Diagnostic:
+        """Report a warning (a code in ``WARNING_CODES``): rendered as
+        ``warning[CODE]``, never fails a build (decisions D-106)."""
+        if code not in WARNING_CODES:
+            raise ValueError(f"{code!r} is not a registered warning code; add it to WARNING_CODES")
+        d = Diagnostic(
+            code=code,
+            message=message,
+            span=span,
+            label=label,
+            secondary=list(secondary or []),
+            notes=list(notes or []),
+            help=help,
+            severity="warning",
+        )
+        self.items.append(d)
+        return d
+
+    def note(self, message: str, span: Span | None, help: str | None = None) -> Diagnostic:
+        """An informational note without a code (``note: ...``), e.g. an
+        ignored ``charmi.toml`` key (decisions D-101)."""
+        d = Diagnostic(code="", message=message, span=span, help=help, severity="note")
+        self.items.append(d)
+        return d
+
     def error_count(self) -> int:
         return sum(1 for d in self.items if d.severity == "error")
+
+    def warning_count(self) -> int:
+        return sum(1 for d in self.items if d.severity == "warning")
 
     @property
     def has_errors(self) -> bool:
@@ -276,14 +330,29 @@ class Diagnostics:
             out.append(render_short(d) if fmt == "short" else render_human(d))
         if fmt == "human" and self.items:
             n = self.error_count()
-            out.append(f"error: aborting due to {n} previous error{'s' if n != 1 else ''}\n")
+            w = self.warning_count()
+            warned = ""
+            if w > 0:
+                warned = f"{w} warning{'s' if w != 1 else ''} emitted"
+            if n > 0:
+                tail = f"; {warned}" if warned != "" else ""
+                out.append(f"error: aborting due to {n} previous error{'s' if n != 1 else ''}{tail}\n")
+            elif warned != "":
+                out.append(f"warning: {warned}\n")
         return "".join(out)
+
+
+def severity_tag(d: Diagnostic) -> str:
+    """``error[L001]``, ``warning[N013]``, or ``note`` for a code-less note."""
+    if d.code == "":
+        return d.severity
+    return f"{d.severity}[{d.code}]"
 
 
 def render_short(d: Diagnostic) -> str:
     if d.span is None:
-        return f"<unknown>:0:0: {d.severity}[{d.code}]: {d.message}\n"
-    return f"{d.span.file.path}:{d.span.line}:{d.span.col}: {d.severity}[{d.code}]: {d.message}\n"
+        return f"<unknown>:0:0: {severity_tag(d)}: {d.message}\n"
+    return f"{d.span.file.path}:{d.span.line}:{d.span.col}: {severity_tag(d)}: {d.message}\n"
 
 
 TAB_WIDTH = 4
@@ -335,7 +404,7 @@ def _excerpt(span: Span, label: str, mark: str, gutter: int) -> list[str]:
 
 
 def render_human(d: Diagnostic) -> str:
-    out = [f"{d.severity}[{d.code}]: {d.message}\n"]
+    out = [f"{severity_tag(d)}: {d.message}\n"]
     spans = [d.span] if d.span else []
     spans += [lab.span for lab in d.secondary]
     gutter = max([len(str(s.line)) for s in spans] + [1])

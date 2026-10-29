@@ -124,7 +124,10 @@ def summary(items) -> list[tuple]:
 class PipelineTest(unittest.TestCase):
     def test_same_diagnostics_as_charmi0_check(self):
         """For every corpus file, the published diagnostics are exactly those
-        of `charmi0 check` (same codes and spans)."""
+        of `charmi0 check` (same codes and spans).  A module of a package
+        that is not its entry module is checked as a library module (its
+        `main` is not the program's; phase 2.1), as the driver does with
+        `entry_main=False`."""
         files = corpus()
         self.assertTrue(files)
         for path in files:
@@ -132,7 +135,8 @@ class PipelineTest(unittest.TestCase):
                 with open(path, encoding="utf-8") as f:
                     text = f.read()
                 diags = D.Diagnostics()
-                driver.compile_file(path, driver.Options(check_only=True), diags)
+                entry = analysis.is_entry_module(path)
+                driver.compile_file(path, driver.Options(check_only=True, entry_main=entry), diags)
                 a = analysis.analyze(path, text)
                 want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
                 got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]
@@ -149,10 +153,18 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(idx.errors, [])
                 if a.module is not None and a.module.items:
                     self.assertTrue(idx.top)
-                # Every occurrence covers exactly its def's name (or `Self`).
+                # Every occurrence covers exactly its def's name (or `Self`);
+                # a module's def is named by its last segment (phase 2.1).
                 for o in idx.occ_list:
                     t = text[o.start:o.end]
                     self.assertIn(t, (o.defn.name, "Self", "extern", "test"), (o, t))
+                # The other modules of the analysis index cleanly too.
+                if idx.program is not None:
+                    for other in idx.program.all_indexes():
+                        self.assertEqual(other.errors, [], other.path)
+                        for o in other.occ_list:
+                            t = other.text[o.start:o.end]
+                            self.assertIn(t, (o.defn.name, "Self", "extern", "test"), (other.path, o, t))
 
     def test_too_many_errors_truncates_like_driver(self):
         text = "pub fn main() i32 {\n" + "".join(f"    nope{i} +% 1\n" for i in range(80)) + "    0\n}\n"

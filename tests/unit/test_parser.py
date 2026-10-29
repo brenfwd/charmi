@@ -32,6 +32,13 @@ def parse_ok(tc: unittest.TestCase, text: str) -> ast.Module:
     return mod
 
 
+def parse_err(tc: unittest.TestCase, text: str) -> list[tuple[str, int]]:
+    """Parse ``text``, which must report at least one syntax error."""
+    _, diags = parse_text(text)
+    tc.assertTrue(diags.has_errors, f"expected a syntax error in {text!r}")
+    return codes(diags)
+
+
 def expr(text: str) -> ast.Expr:
     """Parse ``text`` as one expression (must consume everything, no errors)."""
     diags = Diagnostics()
@@ -143,6 +150,40 @@ class Items(unittest.TestCase):
         i = imp("pub import std.meta as m")
         self.assertEqual((i.path, i.alias, i.is_pub), (["std", "meta"], "m", True))
         self.assertEqual(i.span.end, len("pub import std.meta as m"))
+        # Phase 2.1 (spec 7.6; decisions D-103): `.*` and segment spans.
+        i = imp("import net.http.*")
+        self.assertEqual((i.path, i.star, i.alias, len(i.seg_spans)), (["net", "http"], True, None, 2))
+        self.assertEqual(i.span.end, len("import net.http.*"))
+        i = imp("import net.http.client.Request as R")
+        self.assertEqual((i.path, i.star, i.alias), (["net", "http", "client", "Request"], False, "R"))
+        self.assertEqual((i.alias_span.start, i.seg_spans[3].start), (34, 23))
+        i = imp("pub(package) import a.b")
+        self.assertEqual((i.is_pub, i.pub_package), (False, True))
+        self.assertEqual(item(self, "import a.b.*"), "(import a.b.*)")
+
+    def test_package_decl_and_pub_package(self):
+        # Decisions D-102, D-104: `package a.b` first; `pub(package)` on items,
+        # members, extern fns; `pub(package) destructure` on type expressions.
+        m = parse_ok(self, "/// doc\npackage net.http\nfn f() void {}\n")
+        self.assertEqual(m.package, ["net", "http"])
+        self.assertEqual((m.package_span.start, m.package_span.end), (8, 24))
+        self.assertEqual([sp.start for sp in m.package_seg_spans], [16, 20])
+        self.assertEqual(len(m.items), 1)
+        self.assertIsNone(parse_ok(self, "fn f() void {}\n").package)
+        self.assertEqual(item(self, "pub(package) fn f() void {}"), "(fn f pub-package (params) void (block))")
+        self.assertEqual(
+            item(self, "const T = pub(package) destructure linear struct { pub(package) x: i32, pub(package) fn m() void {} }"),
+            "(const T _ (linear-struct package-destructure (field x pub-package i32) (fn m pub-package (params) void (block))))")
+        self.assertEqual(item(self, 'pub(package) extern "c" { pub(package) fn abs(x: i32) i32 }'),
+                         '(extern "c" pub-package (fn abs pub-package extern (params (x i32)) i32))')
+        t = parse_ok(self, "const E = pub(package) destructure enum { A }").items[0].value
+        assert isinstance(t, ast.EnumType)
+        self.assertEqual((t.package_destructure, t.pub_destructure), (True, False))
+        self.assertEqual(sexp(parse_ok(self, "package a\n")), "(module (package a))")
+        for bad in ["fn f() void {}\npackage a\n", "pub package a\n", "pub(crate) fn f() void {}\n",
+                    "import a.* as b\n", "fn f() void { package }\n", "const E = pub(package) destructure union {}\n",
+                    "package\n"]:
+            parse_err(self, bad)
 
     def test_pub_destructure(self):
         # Decisions D-087: a prefix of struct / enum type expressions, after

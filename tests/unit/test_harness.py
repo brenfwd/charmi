@@ -298,7 +298,7 @@ class DiscoveryTests(unittest.TestCase):
         # main`, a TEST BUG without one) are tests; the rest are helpers.
         with tempfile.TemporaryDirectory() as tmp:
             write(os.path.join(tmp, "run", "uses.charmi"),
-                  "// expect-exit: 3\nimport ./shared/helper\npub fn main() i32 { helper.three() }\n")
+                  "// expect-exit: 3\nimport shared.helper\npub fn main() i32 { helper.three() }\n")
             write(os.path.join(tmp, "run", "shared", "helper.charmi"), "pub fn three() i32 { 3 }\n")
             write(os.path.join(tmp, "run", "top_helper.charmi"), "pub fn f() i32 { 1 }\n")
             write(os.path.join(tmp, "run", "shared", "forgot.charmi"), "pub fn main() i32 { 0 }\n")
@@ -309,27 +309,39 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIn("needs an `// expect-*` directive", bug.problems[0])
             self.assertEqual(rt.load_case(cases[1]).problems, [])
 
-    def test_discover_multi_file_tests(self):
-        # A directory with main.charmi is one test; nothing below it is a test.
+    def test_discover_package_tests(self):
+        # A directory with charmi.toml is one package test (D-108); nothing
+        # below it is a test.  A directory with only a main.charmi is not.
         with tempfile.TemporaryDirectory() as tmp:
             write(os.path.join(tmp, "run", "a.charmi"), "// expect-exit: 0\n")
-            write(os.path.join(tmp, "run", "mods", "main.charmi"), "")
-            write(os.path.join(tmp, "run", "mods", "util.charmi"), "// expect-exit: 0\n")
-            write(os.path.join(tmp, "run", "mods", "lib", "x.charmi"), "")
-            write(os.path.join(tmp, "run", "mods", "lib", "main.charmi"), "")
+            write(os.path.join(tmp, "run", "mods", "charmi.toml"), "[package]\nname = \"mods\"\n")
+            write(os.path.join(tmp, "run", "mods", "src", "main.charmi"), "")
+            write(os.path.join(tmp, "run", "mods", "src", "util.charmi"), "// expect-exit: 0\n")
+            write(os.path.join(tmp, "run", "mods", "src", "lib", "x.charmi"), "")
+            write(os.path.join(tmp, "run", "mods", "src", "lib", "charmi.toml"), "")
             write(os.path.join(tmp, "run", "mods", "std", "fmt.charmi"), "")
+            write(os.path.join(tmp, "run", "app", "charmi.toml"),
+                  "[package]\nmain = \"cli.tool\"\n[source]\nroots = [\"lib\", \"src\"]\n")
+            write(os.path.join(tmp, "run", "app", "lib", "cli", "tool.charmi"), "// expect-exit: 0\n")
+            write(os.path.join(tmp, "run", "old", "main.charmi"), "// expect-exit: 0\n")
             # directly in run/: a single-file test
             write(os.path.join(tmp, "run", "main.charmi"), "pub fn main() i32 { 0 }\n")
             cases = rt.discover(tmp)
-            self.assertEqual([c.name for c in cases], ["run/a.charmi", "run/main.charmi", "run/mods/main.charmi"])
-            multi = cases[2]
+            self.assertEqual([c.name for c in cases], ["run/a.charmi", "run/app/", "run/main.charmi", "run/mods/",
+                                                       "run/old/main.charmi"])
+            multi = cases[3]
             self.assertTrue(multi.multi)
-            self.assertFalse(cases[1].multi)
-            self.assertEqual(multi.entry, "main.charmi")
-            self.assertEqual(multi.files, ["main.charmi", "lib/main.charmi", "lib/x.charmi", "std/fmt.charmi",
-                                           "util.charmi"])
-            self.assertEqual(multi.compiler_flags(), ["--stdlib", os.path.join(tmp, "run", "mods", "std")])
+            self.assertFalse(cases[2].multi)
+            self.assertFalse(cases[4].multi)
+            self.assertEqual(multi.entry, "src/main.charmi")
+            self.assertEqual(multi.files, ["src/main.charmi", "src/lib/x.charmi", "src/util.charmi",
+                                           "std/fmt.charmi"])
+            self.assertEqual(multi.compiler_flags(), ["--stdlib", "std"])
+            self.assertEqual(multi.target(), [])
+            self.assertEqual(multi.cwd, os.path.join(tmp, "run", "mods"))
             self.assertEqual(cases[0].compiler_flags(), [])
+            self.assertEqual(cases[0].target(), [cases[0].path])
+            self.assertEqual(cases[1].entry, "lib/cli/tool.charmi")
 
 
 FAKE_COMPILER = '''\
@@ -342,7 +354,15 @@ import sys
 #   check FILE ...:    prints every `// fake-diag: LINE CODE` of FILE in the
 #                      short format and exits 1 (0 if there are none).
 cmd = sys.argv[1]
-path = sys.argv[2]
+# Without FILE (a package test, run in the package's directory) the entry
+# module is src/main.charmi; `FILE` in `fake-diag` is then relative to the
+# package directory, else to FILE's directory.
+if len(sys.argv) > 2 and not sys.argv[2].startswith("-"):
+    path = sys.argv[2]
+    base = os.path.dirname(path)
+else:
+    path = os.path.join("src", "main.charmi")
+    base = ""
 with open(path) as f:
     lines = f.read().split("\\n")
 if cmd == "build":
@@ -359,6 +379,10 @@ if cmd == "build":
         if line.startswith("// fake-compile-error"):
             sys.stderr.write(path + ":1:1: error[S001]: fake\\n")
             sys.exit(1)
+        if line.startswith("// fake-warn: "):
+            parts = line[len("// fake-warn: "):].split()
+            where = path if len(parts) < 3 else os.path.join(base, parts[2])
+            sys.stderr.write(where + ":" + parts[0] + ":1: warning[" + parts[1] + "]: fake\\n")
     with open(out, "w") as f:
         f.write("#!" + sys.executable + "\\n")
         f.write("import sys\\n")
@@ -378,9 +402,13 @@ if cmd == "check":
             parts = line[len("// fake-diag: "):].split()
             where = path
             if len(parts) > 2:  # `// fake-diag: LINE CODE FILE`: in another file
-                where = os.path.join(os.path.dirname(path), parts[2])
+                where = os.path.join(base, parts[2])
             sys.stderr.write(where + ":" + parts[0] + ":5: error[" + parts[1] + "]: fake\\n")
             n += 1
+        if line.startswith("// fake-warn: "):
+            parts = line[len("// fake-warn: "):].split()
+            where = path if len(parts) < 3 else os.path.join(base, parts[2])
+            sys.stderr.write(where + ":" + parts[0] + ":1: warning[" + parts[1] + "]: fake\\n")
     sys.exit(1 if n > 0 else 0)
 sys.exit(2)
 '''
@@ -478,40 +506,79 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertEqual(r.status, rt.TEST_BUG)
 
     def multi_case(self, kind: str, name: str, files: dict[str, str]) -> rt.TestCase:
+        """A package test (D-108): ``files`` relative to the package
+        directory, the entry module ``src/main.charmi`` (``main.charmi``
+        stands for it), plus a ``charmi.toml``."""
         root = os.path.join(self.dir, kind, name)
+        write(os.path.join(root, "charmi.toml"), "[package]\nname = \"" + name + "\"\n")
         for rel, text in files.items():
+            if rel == "main.charmi":
+                rel = "src/main.charmi"
             write(os.path.join(root, rel), text)
-        return rt.TestCase(kind, os.path.join(root, "main.charmi"), self.dir, root)
+        return rt.TestCase(kind, rt.package_entry(root), self.dir, root)
 
     def test_multi_file_reject_pass(self):
         c = self.multi_case("reject", "mods", {
-            "main.charmi": "// expect-error: L001 at line 4\n// expect-error: N007 at line 2 in lib/u.charmi\n"
-                           "// fake-diag: 4 L001\nx // <- L001\n// fake-diag: 2 N007 lib/u.charmi\n",
-            "lib/u.charmi": "fn f() {}\ny // <- N007\n",
+            "main.charmi": "// expect-error: L001 at line 4\n// expect-error: N007 at line 2 in src/lib/u.charmi\n"
+                           "// fake-diag: 4 L001\nx // <- L001\n// fake-diag: 2 N007 src/lib/u.charmi\n",
+            "src/lib/u.charmi": "fn f() {}\ny // <- N007\n",
         })
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
+        self.assertEqual(c.name, "reject/mods/")
 
     def test_multi_file_reject_wrong_file(self):
         c = self.multi_case("reject", "wrong", {
-            "main.charmi": "// expect-error: N007 at line 2 in u.charmi\n// fake-diag: 2 N007\n",
-            "u.charmi": "fn f() {}\ny // <- N007\n",
+            "main.charmi": "// expect-error: N007 at line 2 in src/u.charmi\n// fake-diag: 2 N007\n",
+            "src/u.charmi": "fn f() {}\ny // <- N007\n",
         })
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("missing:    N007 at line 2 in u.charmi", r.detail)
+        self.assertIn("missing:    N007 at line 2 in src/u.charmi", r.detail)
         self.assertIn("unexpected: N007 at line 2\n", r.detail + "\n")
+
+    def test_warnings_are_compared(self):
+        # expect-warning (D-106): reject and run tests compare the set of
+        # warnings, with markers like errors; warnings never fail a run test.
+        ok = self.multi_case("reject", "warn", {
+            "main.charmi": "// expect-error: L001 at line 5\n// expect-warning: N013 at line 6\n"
+                           "// expect-warning: N013 at line 1 in src/u.charmi\n// fake-diag: 5 L001\n"
+                           "x // <- L001\ny // <- N013\n// fake-warn: 6 N013\n// fake-warn: 1 N013 src/u.charmi\n",
+            "src/u.charmi": "a // <- N013\n",
+        })
+        r = rt.run_case(ok, self.opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+        missing = self.multi_case("reject", "nowarn", {
+            "main.charmi": "// expect-error: L001 at line 4\n// expect-warning: N013 at line 5\n// fake-diag: 4 L001\n"
+                           "x // <- L001\ny // <- N013\n",
+        })
+        r = rt.run_case(missing, self.opts)
+        self.assertEqual(r.status, rt.FAIL)
+        self.assertIn("expected warnings: N013 at line 5", r.detail)
+        run = self.multi_case("run", "warnrun", {
+            "main.charmi": "// expect-output:\n// hi\n// expect-warning: N013 at line 5\n\nx // <- N013\n"
+                           "// fake-stdout: hi\n// fake-warn: 5 N013\n",
+        })
+        r = rt.run_case(run, self.opts)
+        self.assertEqual(r.status, rt.PASS, r.detail)
+        extra = self.case("run", "extra_warn.charmi", "// expect-exit: 0\n// fake-warn: 1 N013\n")
+        r = rt.run_case(extra, self.opts)
+        self.assertEqual(r.status, rt.FAIL)
+        self.assertIn("reported warnings: N013 at line 1", r.detail)
 
     def test_multi_file_lint(self):
         # Markers in modules must match `in FILE` expectations; directives
-        # belong in main.charmi; `in FILE` must name a file of the test.
+        # belong in the entry module; `in FILE` must name a file of the test.
         bad = [
-            {"main.charmi": "// expect-error: N007 at line 2 in u.charmi\n", "u.charmi": "a\nb\n"},
-            {"main.charmi": "// expect-error: N007 at line 1\nx // <- N007\n", "u.charmi": "a // <- N007\n"},
+            {"main.charmi": "// expect-error: N007 at line 2 in src/u.charmi\n", "src/u.charmi": "a\nb\n"},
+            {"main.charmi": "// expect-error: N007 at line 1\nx // <- N007\n", "src/u.charmi": "a // <- N007\n"},
             {"main.charmi": "// expect-error: N007 at line 2\nx // <- N007\n",
-             "u.charmi": "// expect-error: N007 at line 1\n"},
-            {"main.charmi": "// expect-error: N007 at line 2 in v.charmi\nx\n", "u.charmi": ""},
-            {"main.charmi": "// expect-error: N007 at line 9 in u.charmi\n", "u.charmi": "// <- N007\n"},
+             "src/u.charmi": "// expect-error: N007 at line 1\n"},
+            {"main.charmi": "// expect-error: N007 at line 2 in src/v.charmi\nx\n", "src/u.charmi": ""},
+            {"main.charmi": "// expect-error: N007 at line 9 in src/u.charmi\n", "src/u.charmi": "// <- N007\n"},
+            {"main.charmi": "// expect-error: N007 at line 2\nx // <- N007\n",
+             "src/u.charmi": "// expect-warning: N013 at line 1\n"},
+            {"main.charmi": "// expect-error: N007 at line 3\n// expect-warning: N007 at line 3\nx // <- N007\n"},
         ]
         i = 0
         for files in bad:
@@ -520,12 +587,15 @@ class FakeCompilerTests(unittest.TestCase):
             self.assertNotEqual(spec.problems, [], files)
             i += 1
         ok = self.multi_case("reject", "ok", {
-            "main.charmi": "// expect-error: N007 at line 2 in u.charmi\n", "u.charmi": "a\nb // <- N007\n"})
+            "main.charmi": "// expect-error: N007 at line 2 in src/u.charmi\n",
+            "src/u.charmi": "a\nb // <- N007\n"})
         spec = rt.load_case(ok)
         self.assertEqual(spec.problems, [])
-        self.assertEqual(spec.expected, {("u.charmi", "N007", 2)})
-        run = self.multi_case("run", "r", {"main.charmi": "// expect-output:\n", "u.charmi": "a // <- L001\n"})
+        self.assertEqual(spec.expected, {("src/u.charmi", "N007", 2)})
+        run = self.multi_case("run", "r", {"main.charmi": "// expect-output:\n", "src/u.charmi": "a // <- L001\n"})
         self.assertNotEqual(rt.load_case(run).problems, [])
+        nofile = self.multi_case("run", "noentry", {"src/other.charmi": "// expect-exit: 0\n"})
+        self.assertEqual(rt.run_case(nofile, self.opts).status, rt.TEST_BUG)
 
     def test_single_file_in_file_is_a_test_bug(self):
         c = self.case("reject", "single.charmi", "// expect-error: L001 at line 2 in x.charmi\n")
@@ -560,7 +630,7 @@ class CorpusLintTests(unittest.TestCase):
                 self.assertIsNotNone(spec.exp.output, c.name + ": run tests need expect-output")
             if c.multi:
                 multi += 1
-        self.assertGreater(multi, 0, "the corpus has multi-file tests (decisions D-088)")
+        self.assertGreater(multi, 0, "the corpus has package tests (decisions D-088, D-108)")
 
     def test_main_lint_mode(self):
         buf = io.StringIO()

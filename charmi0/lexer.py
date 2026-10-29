@@ -33,7 +33,7 @@ from .diagnostics import Diagnostics, SourceFile, Span, TooManyErrors
 KEYWORDS: set[str] = {
     "fn", "struct", "enum", "union", "type", "const", "let", "var", "mut",
     "if", "else", "while", "for", "in", "loop", "break", "continue", "return",
-    "match", "comptime", "pub", "import", "extern", "unsafe", "linear",
+    "match", "comptime", "pub", "import", "package", "extern", "unsafe", "linear",
     "and", "or", "not", "true", "false", "null", "defer", "try", "as",
     "quote",
 }

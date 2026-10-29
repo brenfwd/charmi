@@ -2,14 +2,20 @@
 
 ::
 
-    python -m charmi0 build FILE... [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR]
-    python -m charmi0 run FILE... [build flags] [-- program args]
-    python -m charmi0 check FILE... [--dump-cir] [--error-format=human|short] [--stdlib DIR]
+    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+    python -m charmi0 run [FILE...] [build flags] [-- program args]
+    python -m charmi0 check [FILE...] [--dump-cir] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test ...
 
-FILE is the entry module of a program; the modules it imports are found
-from it (``import ./util`` next to FILE, ``import std.net`` in the
-``--stdlib`` directory, default ``<repo>/std``; decisions D-084).
+FILE is the entry module of a program; its imports are absolute module
+paths found on the search path (spec 7.6; decisions D-100): the source
+roots of the package enclosing FILE (the ``charmi.toml`` above it,
+``[source] roots``, default ``src``; without one, FILE's directory), its
+``[source] path`` entries, the ``-I DIR`` / ``--path DIR`` roots, then the
+standard library (``--stdlib``, default ``<repo>/std``) for ``std.*``.
+Without FILE, the package in the current directory (the nearest
+``charmi.toml`` above it) is built from its entry module: ``main``
+(``src/main.charmi``) or ``[package] main = "app.cli"``.
 
 Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage or
 internal errors (``I001``).  ``run`` exits with the program's exit status.
@@ -38,18 +44,25 @@ USAGE = """\
 usage: python -m charmi0 <command> FILE [options]
 
 commands:
-  build FILE... [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE]
-             [--error-format=human|short] [--dump-cir] [--stdlib DIR]
+  build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE]
+             [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
       compile FILE (and the modules it imports) to a native executable
       (default: ./<stem>); -g adds DWARF debug information (off by default
       at every optimization level; -g0 turns it off)
-  run FILE... [build options] [-- program args]
+  run [FILE...] [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
-  check FILE... [--dump-cir] [--error-format=human|short] [--stdlib DIR]
+  check [FILE...] [--dump-cir] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
       front end and CIR checks only (no code generation)
 
-  --stdlib DIR: where `import std.name` looks for name.charmi or
-  name/mod.charmi (default: the std directory of this repository)
+  without FILE: the package around the current directory (the nearest
+  charmi.toml above it) is built from its entry module `main`
+  (src/main.charmi) or `[package] main = "app.cli"` (default output:
+  ./<package name>)
+
+  -I DIR, --path DIR: an extra source root, searched after the package's
+  own roots and its charmi.toml `[source] path` entries (repeatable)
+  --stdlib DIR: the standard library, the source root of `std.*` (default:
+  the std directory of this repository)
 
   several FILEs are processed in order (each under a `==> FILE <==` header);
   -o and --emit-llvm=PATH need a single FILE
@@ -80,6 +93,12 @@ class CliArgs:
         self.error_format = "human"
         self.dump_cir = False
         self.stdlib: str | None = None  # --stdlib DIR (None: resolve.default_stdlib)
+        self.search_paths: list[str] = []  # -I DIR / --path DIR (decisions D-100)
+        self.manifest: object = None  # project.Manifest of the package built without FILE
+        self.package_name = ""  # its `[package] name`, for the default output name
+        # Diagnostics of reading that charmi.toml (notes about ignored keys),
+        # printed with the compile's own.
+        self.pre_diagnostics: list = []
         self.program_args: list[str] = []
         self.help = False
         self.rest: list[str] = []  # arguments of `test`
@@ -159,6 +178,13 @@ def parse_args(argv: list[str]) -> CliArgs:
             i += 1
         elif a.startswith("--stdlib="):
             args.stdlib = a[len("--stdlib="):]
+        elif a == "-I" or a == "--path":
+            args.search_paths.append(take_value(argv, i, a))
+            i += 1
+        elif a.startswith("-I") and len(a) > 2:
+            args.search_paths.append(a[2:])
+        elif a.startswith("--path="):
+            args.search_paths.append(a[len("--path="):])
         elif a.startswith("-") and a != "-":
             raise UsageError(f"unknown option `{a}`")
         else:
@@ -172,8 +198,9 @@ def parse_args(argv: list[str]) -> CliArgs:
         raise UsageError("`--target` needs a triple")
     if args.stdlib is not None and not args.stdlib:
         raise UsageError("`--stdlib` needs a directory")
-    if len(args.files) == 0:
-        raise UsageError(f"`{args.command}` needs a FILE")
+    for d in args.search_paths:
+        if not d:
+            raise UsageError("`-I` / `--path` needs a directory")
     if len(args.files) > 1:
         for f in args.files:
             if not f.endswith(".charmi"):
@@ -184,7 +211,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`-o` needs a single FILE")
         if args.emit_llvm_path is not None:
             raise UsageError("`--emit-llvm=PATH` needs a single FILE")
-    args.file = args.files[0]
+    if len(args.files) > 0:
+        args.file = args.files[0]
     if args.command == "check":
         if args.output is not None:
             raise UsageError("`-o` is not valid with `check`")
@@ -229,8 +257,13 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         check_only=check_only,
         stdlib=args.stdlib,
         debug=args.debug,
+        search_paths=args.search_paths,
+        manifest=args.manifest,
     )
     diags = Diagnostics()
+    for d in args.pre_diagnostics:
+        diags.items.append(d)
+    assert args.file is not None
     res = driver.compile_file(args.file, opts, diags)
     if args.dump_cir and res.program is not None:
         sys.stdout.write(cir.format_program(res.program))
@@ -247,10 +280,19 @@ def cmd_check(args: CliArgs) -> int:
     return status
 
 
+def output_stem(args: CliArgs) -> str:
+    """The default executable name: the package's name when built without
+    FILE (D-107), else FILE's stem."""
+    if args.package_name != "" and "/" not in args.package_name and os.sep not in args.package_name:
+        return args.package_name
+    assert args.file is not None
+    return file_stem(args.file)
+
+
 def cmd_build(args: CliArgs) -> int:
     output = args.output
     if output is None:
-        output = file_stem(args.file)
+        output = output_stem(args)
     emit_path = None
     if args.emit_llvm:
         emit_path = args.emit_llvm_path
@@ -268,12 +310,12 @@ def cmd_run(args: CliArgs) -> int:
     if args.emit_llvm:
         emit_path = args.emit_llvm_path
         if emit_path is None:
-            emit_path = file_stem(args.file) + ".ll"
+            emit_path = output_stem(args) + ".ll"
     tmpdir = tempfile.mkdtemp(prefix="charmi0-run-")
     try:
         output = args.output
         if output is None:
-            output = os.path.join(tmpdir, file_stem(args.file))
+            output = os.path.join(tmpdir, output_stem(args))
         res, diags = compile_with(args, output, emit_path, False)
         status = exit_status(diags)
         if status != 0:
@@ -288,8 +330,61 @@ def cmd_run(args: CliArgs) -> int:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def find_package_entry(args: CliArgs) -> int:
+    """``build``/``run``/``check`` without FILE (spec 7.6 "Entry point";
+    D-107): the package around the current directory is built from its
+    entry module.  Sets ``args.file`` / ``args.manifest`` and returns 0, or
+    prints the problem and returns its exit status."""
+    from . import project
+
+    found = project.find_manifest(".")
+    if found is None:
+        sys.stderr.write(f"error: `{args.command}` needs a FILE, or must run inside a package (a directory with "
+                         f"`{project.MANIFEST_NAME}`, here or above)\n\n{USAGE}")
+        return 2
+    diags = Diagnostics()
+    manifest = project.read_manifest(found, diags)
+    if manifest is None or diags.has_errors:
+        print_diagnostics(diags, args.error_format)
+        return 1
+    sp = project.make_search_path(manifest, "", args.search_paths, args.stdlib)
+    path, err = project.entry_module_file(sp)
+    if path == "":
+        diags.error("N009", err, project.entry_module_span(manifest), label="the entry module",
+                    help=project.entry_module_help(sp))
+        print_diagnostics(diags, args.error_format)
+        return 1
+    # The notes about ignored keys are printed with the compile's own
+    # diagnostics (the driver reuses this manifest, so it reads it once).
+    args.pre_diagnostics = list(diags.items)
+    args.file = path
+    args.manifest = manifest
+    if manifest.name is not None:
+        args.package_name = manifest.name
+    return 0
+
+
+def check_search_dirs(args: CliArgs) -> None:
+    """A ``-I`` / ``--path`` root or a ``--stdlib`` that is not a directory
+    is a usage error, not a silently empty root (``-I=vendor`` names
+    ``=vendor``; decisions D-109)."""
+    for d in args.search_paths:
+        if not os.path.isdir(d):
+            hint = ""
+            if d.startswith("="):
+                hint = f" (write `-I {d[1:]}`, `-I{d[1:]}` or `--path={d[1:]}`)"
+            raise UsageError(f"`-I` / `--path` directory `{d}` does not exist{hint}")
+    if args.stdlib is not None and not os.path.isdir(args.stdlib):
+        raise UsageError(f"`--stdlib` directory `{args.stdlib}` does not exist")
+
+
 def run_command(args: CliArgs) -> int:
-    """``build``/``run``/``check`` for ``args.file``."""
+    """``build``/``run``/``check`` for ``args.file`` (the package's entry
+    module without FILE)."""
+    if args.file is None:
+        status = find_package_entry(args)
+        if status != 0:
+            return status
     if args.command == "build":
         return cmd_build(args)
     if args.command == "run":
@@ -332,7 +427,12 @@ def main(argv: list[str]) -> int:
     try:
         if args.command == "test":
             return cmd_test(args)
-        if len(args.files) == 1:
+        try:
+            check_search_dirs(args)
+        except UsageError as exc:
+            sys.stderr.write(f"error: {exc}\n\n{USAGE}")
+            return 2
+        if len(args.files) <= 1:
             return run_command(args)
         status = 0
         for path in args.files:

@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phase 2.1). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -37,4 +37,14 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/borrow_conflict.charmi` | `B001`: reading a value while it is mutably borrowed |
 | `rejected/closure_called_twice.charmi` | `L009`: a linear closure (it owns a ticket) called twice |
 
-Printing goes through C `printf`/`puts` until the standard library (`std.io`, `Env`) arrives in Phase 5. Imports arrived with Phase 2d (see `tests/run/modules_*`); Java-style packages arrive with Phase 2.1.
+`packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
+
+| Package | Shows |
+| --- | --- |
+| `packages/hello_pkg/` | module paths from directories (`greet.english`), the import forms (a module, `as`, a single item, a package's modules on demand with `.*`), `package greet` lines, `pub(package)` shared inside a package |
+
+```
+cd examples/packages/hello_pkg && uv run --project ../../.. python -m charmi0 run
+```
+
+Printing goes through C `printf`/`puts` until the standard library (`std.io`, `Env`) arrives in Phase 5. Multi-file programs and imports: Phase 2d, Java-style packages and absolute imports: Phase 2.1 (see `tests/run/modules_*` and `tests/run/pkg_*`).

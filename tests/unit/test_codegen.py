@@ -1010,7 +1010,8 @@ class CliTests(CodegenTestCase):
 
     def test_usage_errors(self):
         bad = [
-            [], ["frob", "x"], ["build"], ["build", "x", "y"], ["build", "x", "--bogus"],
+            [], ["frob", "x"], ["build", "x", "y"], ["build", "x", "--bogus"], ["build", "-I"],
+            ["build", "-I", ""], ["check", "--path="],
             ["build", "x", "--error-format=json"], ["build", "x", "-o"], ["build", "x", "-O2", "-O0"],
             ["check", "x", "-o", "y"], ["check", "x", "--emit-llvm"], ["build", "x", "--", "a"],
             ["run", "x", "extra"], ["build", "x", "--emit-llvm="],
@@ -1020,6 +1021,10 @@ class CliTests(CodegenTestCase):
         for argv in bad:
             with self.assertRaises(cli.UsageError, msg=str(argv)):
                 cli.parse_args(argv)
+        # Without FILE, `build` / `run` / `check` build the package around the
+        # working directory (spec 7.6; decisions D-107): no usage error here.
+        for cmd in ("build", "run", "check"):
+            self.assertIsNone(cli.parse_args([cmd]).file)
 
     def test_parse_several_files(self):
         # D-046: `charmi0 run tests/run/*.charmi` (spec 10) takes several files.

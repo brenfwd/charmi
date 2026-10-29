@@ -2,12 +2,17 @@
 
 Stages, in order (each reports through the shared ``Diagnostics`` sink)::
 
-    parse -> resolve -> sema -> lower -> linearity + borrow -> codegen -> link
+    project -> parse -> resolve -> sema -> lower -> linearity + borrow -> codegen -> link
 
-``parse`` reads the entry file; ``resolve`` loads (reads and parses) every
-module the entry file imports, transitively (decisions D-084, D-085), so a
-syntax error in an imported file is reported by the resolve stage, with that
-file's path.  From sema on the whole program is one unit.
+``project`` builds the search path (spec 7.6): the ``charmi.toml`` above
+the entry file, if any (or ``Options.manifest``, already read by the
+CLI), its source roots and ``[source] path`` entries, the ``-I`` roots
+and the standard library (decisions D-100, D-101); ``parse`` reads the
+entry file; ``resolve`` loads (reads and parses) every module the entry
+file imports, transitively (decisions D-085, D-103), so a syntax error in
+an imported file is reported by the resolve stage, with that file's path.
+From sema on the whole program is one unit.  Warnings (N013) never stop a
+stage.
 
 Stop rules (docs/internals.md "Pipeline and module APIs"):
 
@@ -52,11 +57,19 @@ class Options:
     ``opt_level`` / ``target_triple`` / ``emit_llvm_path`` / ``debug``: see
     ``codegen.Options`` (``debug``: DWARF, ``-g``, decisions D-098).
     ``stdlib``: the directory ``import std.*`` resolves in (None: ``<repo>/std``,
-    ``resolve.default_stdlib``; decisions D-084)."""
+    ``resolve.default_stdlib``; decisions D-084).  ``search_paths``: the
+    ``-I DIR`` / ``--path DIR`` roots, searched after the package's own
+    roots and ``[source] path`` entries (D-100).  ``manifest``: a
+    ``project.Manifest`` the caller already read (``charmi0 build`` without
+    FILE), used instead of looking for the one above the entry file.
+    ``entry_main``: the entry file is the program's entry point (its
+    ``main`` is checked); False checks it as a library module, as the
+    language server does for a package's other modules."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, output: str | None = None,
-                 check_only: bool = False, stdlib: str | None = None, debug: bool = False):
+                 check_only: bool = False, stdlib: str | None = None, debug: bool = False,
+                 search_paths: list[str] | None = None, manifest: object = None, entry_main: bool = True):
         self.opt_level = opt_level
         self.debug = debug
         self.target_triple = target_triple
@@ -64,6 +77,9 @@ class Options:
         self.output = output
         self.check_only = check_only
         self.stdlib = stdlib
+        self.search_paths: list[str] = list(search_paths or [])
+        self.manifest = manifest
+        self.entry_main = entry_main
 
     def codegen_options(self) -> codegen.Options:
         return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug)
@@ -79,6 +95,7 @@ class Result:
         self.ok = False
         self.aborted = False  # TooManyErrors
         self.source: SourceFile | None = None
+        self.search: object = None  # project.SearchPath of the program
         self.module: object = None  # ast.Module of the entry file
         self.scope: object = None  # resolve.ModuleScope of the entry file (.graph: every module)
         self.hprog: object = None  # hir.HProgram
@@ -155,12 +172,20 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
 
 
 def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None:
-    if stage == "parse":
+    if stage == "project":
+        from . import project
+        if opts.manifest is not None:
+            assert isinstance(opts.manifest, project.Manifest)
+            res.search = project.make_search_path(opts.manifest, os.path.dirname(res.path), opts.search_paths,
+                                                  opts.stdlib)
+        else:
+            res.search = project.search_path_for_file(res.path, opts.search_paths, opts.stdlib, diags)
+    elif stage == "parse":
         from . import parser
         res.module = parser.parse(res.source, diags)
     elif stage == "resolve":
         from . import resolve
-        res.scope = resolve.resolve(res.module, diags, opts.stdlib)
+        res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main)
     elif stage == "sema":
         from . import sema
         res.hprog = sema.check(res.module, res.scope, diags)
@@ -220,6 +245,8 @@ def compile_file(path: str, opts: Options, diags: Diagnostics) -> Result:
 
 def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
     res = Result(path)
+    if not run_stage("project", res, opts, diags):
+        return res
     res.source = read_source(path, diags)
     if res.source is None:
         return res
@@ -316,6 +343,12 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
          diags: Diagnostics) -> bool:
     """Link one object file into the executable ``output``.  D002 on failure,
     with the linker's output in a note (``TooManyErrors`` propagates)."""
+    if os.path.isdir(output):
+        diags.error("D002", f"cannot write the executable `{output}`: it is a directory", None,
+                    notes=["choose another output path with `-o PATH` (or another `[package] name`)"])
+        return False
+    if output.startswith("-"):
+        output = os.path.join(".", output)  # never an option of the linker
     tmpdir = tempfile.mkdtemp(prefix="charmi0-")
     try:
         obj_path = os.path.join(tmpdir, "main.o")

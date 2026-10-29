@@ -18,7 +18,7 @@ import textwrap
 import unittest
 
 from charmi0 import __main__ as cli
-from charmi0 import ast, cir, codegen, hir, lower, parser, resolve, sema
+from charmi0 import ast, cir, codegen, hir, lower, parser, project, resolve, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
 
@@ -101,7 +101,7 @@ class ModuleTestCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Import paths (D-084)
+# Source roots, the search path and charmi.toml (D-100, D-101)
 
 
 def import_decl(text: str) -> ast.ImportDecl:
@@ -113,58 +113,102 @@ def import_decl(text: str) -> ast.ImportDecl:
     return it
 
 
-class FindImportTests(ModuleTestCase):
-    def find(self, text: str, importer: str, stdlib: str = "") -> resolve.ImportTarget:
-        if stdlib == "":
-            stdlib = os.path.join(self.root, "std")
-        return resolve.find_import(import_decl(text), os.path.join(self.root, importer), stdlib)
+class SearchPathTests(ModuleTestCase):
+    def manifest(self, text: str, rel: str = "charmi.toml") -> tuple[project.Manifest | None, Diagnostics]:
+        write_tree(self.root, {rel: text})
+        diags = Diagnostics()
+        return project.read_manifest(os.path.join(self.root, rel), diags), diags
 
-    def test_relative_paths(self):
-        write_tree(self.root, {"util.charmi": "", "a/b.charmi": "", "x/y/mod.charmi": "", "sub/z.charmi": ""})
-        self.assertEqual(self.find("import ./util", "main.charmi").path, os.path.join(self.root, "util.charmi"))
-        self.assertEqual(self.find("import ./a/b as c", "main.charmi").path,
-                         os.path.join(self.root, "a", "b.charmi"))
-        # `<path>/mod.charmi` when there is no `<path>.charmi`.
-        self.assertEqual(self.find("import ./x/y", "main.charmi").path,
-                         os.path.join(self.root, "x", "y", "mod.charmi"))
-        # Relative to the importing file, `..` going up.
-        self.assertEqual(self.find("import ../util", "sub/z.charmi").path, os.path.join(self.root, "util.charmi"))
-        self.assertEqual(self.find("import ../../util", "a/q/r.charmi").path,
-                         os.path.join(self.root, "util.charmi"))
-        self.assertEqual(self.find("import ./z", "sub/z.charmi").path, os.path.join(self.root, "sub", "z.charmi"))
-
-    def test_std_paths(self):
-        write_tree(self.root, {"std/fmt.charmi": "", "std/net/mod.charmi": "", "std/net/addr.charmi": ""})
-        self.assertEqual(self.find("import std.fmt", "main.charmi").path,
-                         os.path.join(self.root, "std", "fmt.charmi"))
-        self.assertEqual(self.find("import std.net", "deep/er/main.charmi").path,
-                         os.path.join(self.root, "std", "net", "mod.charmi"))
-        self.assertEqual(self.find("import std.net.addr as a", "main.charmi").path,
+    def test_module_paths_mirror_directories(self):
+        write_tree(self.root, {"charmi.toml": "", "src/main.charmi": "", "src/net/http/client.charmi": "",
+                               "vendor/util.charmi": "", "std/fmt.charmi": "", "std/net/addr.charmi": ""})
+        m, diags = self.manifest('[source]\npath = ["vendor"]\n')
+        self.assertEqual(diags.items, [])
+        sp = project.make_search_path(m, "", [os.path.join(self.root, "cli")], os.path.join(self.root, "std"))
+        self.assertEqual([(r.kind, os.path.relpath(r.dir, self.root), r.prefix) for r in sp.roots],
+                         [("package", "src", []), ("path", "vendor", []), ("cli", "cli", []), ("std", "std", ["std"])])
+        src = os.path.join(self.root, "src")
+        self.assertEqual(sp.module_files(["net", "http", "client"]),
+                         [(sp.roots[0], os.path.join(src, "net", "http", "client.charmi"))])
+        self.assertEqual(sp.module_files(["util"])[0][1], os.path.join(self.root, "vendor", "util.charmi"))
+        self.assertEqual(sp.module_files(["std", "net", "addr"])[0][1],
                          os.path.join(self.root, "std", "net", "addr.charmi"))
+        # A directory is a package, never a module; `std` alone is the std root.
+        self.assertEqual(sp.module_files(["net", "http"]), [])
+        self.assertEqual([d for _, d in sp.package_dirs(["net", "http"])], [os.path.join(src, "net", "http")])
+        self.assertEqual([d for _, d in sp.package_dirs(["std"])], [os.path.join(self.root, "std")])
+        loc = sp.locate(os.path.join(src, "net", "http", "client.charmi"))
+        self.assertEqual(loc[1], ["net", "http", "client"])
+        self.assertEqual(sp.locate(os.path.join(self.root, "std", "net", "addr.charmi"))[1], ["std", "net", "addr"])
+        self.assertIsNone(sp.locate(os.path.join(self.root, "elsewhere.charmi")))
+        path, err = project.entry_module_file(sp)
+        self.assertEqual((path, err), (os.path.join(src, "main.charmi"), ""))
 
-    def test_errors(self):
-        write_tree(self.root, {"amb.charmi": "", "amb/mod.charmi": ""})
-        r = self.find("import ./amb", "main.charmi")
-        self.assertEqual(r.path, "")
-        self.assertIn("ambiguous", r.error)
-        r = self.find("import ./nope", "main.charmi")
-        self.assertIn("cannot find module `./nope`", r.error)
-        self.assertIn("nope.charmi", r.error)
-        self.assertIn(os.path.join("nope", "mod.charmi"), r.error)
-        r = self.find("import pkg.thing", "main.charmi")
-        self.assertIn("must start with `std.`", r.error)
-        self.assertIn("./pkg/thing", r.help or "")
-        r = self.find("import std", "main.charmi")
-        self.assertIn("names no module", r.error)
-        r = self.find("import std.nothing", "main.charmi")
-        self.assertIn("standard library", r.error)
+    def test_find_manifest_walks_up(self):
+        write_tree(self.root, {"pkg/charmi.toml": "", "pkg/src/a/b/c.charmi": ""})
+        self.assertEqual(project.find_manifest(os.path.join(self.root, "pkg", "src", "a", "b")),
+                         os.path.join(self.root, "pkg", "charmi.toml"))
+        self.assertIsNone(project.find_manifest(self.root))
+        # Without charmi.toml the input file's directory is the only own root.
+        sp = project.search_path_for_file(os.path.join(self.root, "x", "main.charmi"), [], None, Diagnostics())
+        self.assertEqual([(r.kind, r.dir) for r in sp.roots],
+                         [("file", os.path.join(self.root, "x")), ("std", resolve.default_stdlib())])
+
+    def test_manifest_keys(self):
+        m, diags = self.manifest('# comment\n[package]\nname = "app"\nversion = "1.0"\nmain = "app.cli"\n'
+                                 'edition = 1\n\n[source]\nroots = ["src", "gen"]\npath = ["../v"]\n'
+                                 'cache = true\n\n[dependencies]\nhttp = "1"\n')
+        assert m is not None
+        self.assertEqual((m.name, m.version, m.main, m.roots, m.path_entries),
+                         ("app", "1.0", "app.cli", ["src", "gen"], ["../v"]))
+        self.assertEqual(m.main_span.line, 5)
+        notes = [(d.severity, d.code, d.span.line if d.span else 0) for d in diags.items]
+        self.assertEqual(notes, [("note", "", 6), ("note", "", 11), ("note", "", 13)])
+        self.assertIn("phase 7", diags.items[2].message)
+        self.assertFalse(diags.has_errors)
+        self.assertIn("charmi.toml:6:1: note: `package.edition`", diags.render("short"))
+
+    def test_manifest_defaults(self):
+        m, diags = self.manifest("")
+        assert m is not None
+        self.assertEqual((m.name, m.version, m.main, m.roots, m.path_entries, m.main_span),
+                         (None, None, "main", ["src"], [], None))
+        self.assertEqual(diags.items, [])
+
+    def test_manifest_errors_are_d004(self):
+        cases = [
+            ("[package\n", 1), ('[package]\nname = 3\n', 2), ('[package]\nmain = "a-b"\n', 2),
+            ('[package]\nmain = "a..b"\n', 2), ('[source]\nroots = "src"\n', 2), ('[source]\nroots = []\n', 2),
+            ('[source]\npath = [1]\n', 2), ('package = 1\n', 1), ('[package]\nversion = [1]\n', 2),
+        ]
+        for text, line in cases:
+            m, diags = self.manifest(text)
+            self.assertEqual([(d.code, d.span.line if d.span else 0) for d in diags.items], [("D004", line)], text)
+        m, _ = self.manifest("[source]\nroots = 1\n")
+        assert m is not None
+        self.assertEqual(m.roots, ["src"])  # the default is kept after D004
+
+    def test_entry_module_file(self):
+        write_tree(self.root, {"src/app/cli.charmi": "", "gen/x.charmi": ""})
+        m, _ = self.manifest('[package]\nmain = "app.cli"\n[source]\nroots = ["gen", "src"]\n')
+        sp = project.make_search_path(m, "", [], None)
+        self.assertEqual(project.entry_module_file(sp), (os.path.join(self.root, "src", "app", "cli.charmi"), ""))
+        m2, _ = self.manifest('[package]\nmain = "nope"\n')
+        path, err = project.entry_module_file(project.make_search_path(m2, "", [], None))
+        self.assertEqual(path, "")
+        self.assertIn("cannot find the entry module `nope`", err)
 
     def test_import_names_and_text(self):
-        self.assertEqual(resolve.import_name(import_decl("import ./a/b")), "b")
+        self.assertEqual(resolve.import_name(import_decl("import a.b")), "b")
         self.assertEqual(resolve.import_name(import_decl("import std.net as n")), "n")
         self.assertEqual(resolve.import_text(import_decl("import ../x/y")), "../x/y")
         self.assertEqual(resolve.import_text(import_decl("import ./x")), "./x")
         self.assertEqual(resolve.import_text(import_decl("import std.a.b")), "std.a.b")
+        self.assertEqual(resolve.import_text(import_decl("import a.b.*")), "a.b.*")
+        d = import_decl("import net.http.client.Request as R")
+        self.assertEqual((d.path, d.star, d.alias), (["net", "http", "client", "Request"], False, "R"))
+        self.assertEqual([sp.start for sp in d.seg_spans], [7, 11, 16, 23])
+        self.assertEqual(resolve.import_name_span(d).start, 34)
 
     def test_default_stdlib_is_repo_std(self):
         self.assertEqual(resolve.default_stdlib(), os.path.join(ROOT, "std"))
@@ -177,9 +221,9 @@ class FindImportTests(ModuleTestCase):
 class GraphTests(ModuleTestCase):
     def test_each_file_is_loaded_once_and_cycles_end(self):
         scope, _, diags = self.program({
-            "main.charmi": "import ./a\nimport ./sub/b\nimport ./main as me\npub fn main() i32 { 0 }\n",
-            "a.charmi": "import ./sub/b\nimport ./main\n",
-            "sub/b.charmi": "import ../a\nimport ../a as again\n",
+            "main.charmi": "import a\nimport sub.b\nimport main as me\npub fn main() i32 { 0 }\n",
+            "a.charmi": "import sub.b\nimport main\n",
+            "sub/b.charmi": "import a\nimport a as again\n",
         })
         self.assertEqual(diags.items, [], diags.render("short"))
         graph = scope.graph
@@ -189,7 +233,9 @@ class GraphTests(ModuleTestCase):
         main_ms, a_ms, b_ms = graph.modules
         self.assertIs(scope, main_ms)
         self.assertEqual([(m.index, m.display_name, m.link_prefix) for m in graph.modules],
-                         [(0, "", ""), (1, "a", "a:"), (2, "b", "b:")])
+                         [(0, "", ""), (1, "a", "a:"), (2, "sub.b", "sub.b:")])
+        self.assertEqual([(m.module_path, m.package_path) for m in graph.modules],
+                         [("main", ""), ("a", ""), ("sub.b", "sub")])
         targets = [i.target for i in main_ms.imports]
         self.assertEqual(targets, [a_ms, b_ms, main_ms])
         self.assertEqual([i.target for i in a_ms.imports], [b_ms, main_ms])
@@ -197,31 +243,32 @@ class GraphTests(ModuleTestCase):
 
     def test_display_names_are_unique(self):
         scope, prog, diags = self.program({
-            "main.charmi": "import ./x/util\nimport ./y/util as u2\nimport ./z/util as u3\n"
+            "main.charmi": "import x.util\nimport y.util as u2\nimport z.util as u3\n"
                            "pub fn main() i32 { util.f() +% u2.f() +% u3.f() }\n",
             "x/util.charmi": "pub const P = struct { a: i32 }\npub fn f() i32 { 1 }\n",
             "y/util.charmi": "pub const P = struct { a: i32 }\npub fn f() i32 { 2 }\n",
-            "z/util/mod.charmi": "pub fn f() i32 { 3 }\n",
+            "z/util.charmi": "pub fn f() i32 { 3 }\n",
         })
         self.assertEqual(diags.items, [], diags.render("short"))
+        # Module paths are unique in a program: they are the display names (D-100).
         names = [m.display_name for m in scope.graph.modules]
-        self.assertEqual(names, ["", "util", "y/util", "z/util"])
+        self.assertEqual(names, ["", "x.util", "y.util", "z.util"])
         structs = sorted(str(s) for s in prog.structs)
-        self.assertEqual(structs, ["util.P", "y/util.P"])
+        self.assertEqual(structs, ["x.util.P", "y.util.P"])
         symbols = sorted(f.symbol for f in prog.functions)
-        self.assertEqual(symbols, ["charmi.util:util.f", "charmi.y/util:y/util.f", "charmi.z/util:z/util.f",
+        self.assertEqual(symbols, ["charmi.x.util:x.util.f", "charmi.y.util:y.util.f", "charmi.z.util:z.util.f",
                                    "main"])
 
     def test_imported_parse_errors_carry_their_path(self):
         diags = self.expect({
-            "main.charmi": "import ./bad\npub fn main() i32 { 0 }\n",
+            "main.charmi": "import bad\npub fn main() i32 { 0 }\n",
             # (The driver stops after the S001; sema, run here anyway, adds a T001.)
             "bad.charmi": "pub fn f() i32 {\n    let x =\n}  // <- S001 T001\n",
         })
         self.assertTrue(diags.items[0].span.file.path.endswith("bad.charmi"))
 
     def test_unreadable_module_is_d001_at_the_import(self):
-        write_tree(self.root, {"main.charmi": "import ./bin\npub fn main() i32 { 0 }\n"})
+        write_tree(self.root, {"main.charmi": "import bin\npub fn main() i32 { 0 }\n"})
         with open(os.path.join(self.root, "bin.charmi"), "wb") as f:
             f.write(b"\xff\xfe\x00")
         _, _, diags = front(os.path.join(self.root, "main.charmi"))
@@ -229,8 +276,8 @@ class GraphTests(ModuleTestCase):
 
     def test_import_name_clashes(self):
         self.expect({
-            "main.charmi": "import ./a\nimport ./b as a  // <- N002\nimport ./a as bool  // <- N002\n"
-                           "fn b() void {}\nimport ./b  // <- N002\npub fn main() i32 { 0 }\n",
+            "main.charmi": "import a\nimport b as a  // <- N011\nimport a as bool  // <- N002\n"
+                           "fn b() void {}\nimport b  // <- N011\nimport a as a\npub fn main() i32 { 0 }\n",
             "a.charmi": "",
             "b.charmi": "",
         })
@@ -240,7 +287,7 @@ class GraphTests(ModuleTestCase):
         # runs it) treats everything under a failed import as already reported.
         self.expect({
             "main.charmi": """\
-                import ./missing  // <- N009
+                import missing  // <- N009
                 fn f(p: missing.Point) i32 {
                     let q = missing.Point { x: 1 }
                     let r = missing.make(p, missing.K)
@@ -272,8 +319,8 @@ class QualifiedAccessTests(ModuleTestCase):
     def test_qualified_items_and_link_names(self):
         prog = self.ok({
             "main.charmi": """\
-                import ./util
-                import ./util as u
+                import util
+                import util as u
                 const Point = struct { a: u8 }
                 fn f() i32 { 7 }
                 pub fn main() i32 {
@@ -312,7 +359,7 @@ class QualifiedAccessTests(ModuleTestCase):
 
     def test_only_the_entry_main_is_the_program_main(self):
         prog = self.ok({
-            "main.charmi": "import ./other\npub fn main() void { let x = other.main(3) }\n",
+            "main.charmi": "import other\npub fn main() void { let x = other.main(3) }\n",
             "other.charmi": "pub fn main(x: i32) i32 { x }\n",
         })
         self.assertEqual(prog.main.symbol, "main")
@@ -321,14 +368,14 @@ class QualifiedAccessTests(ModuleTestCase):
     def test_private_items(self):
         diags = self.expect({
             "main.charmi": """\
-                import ./util
+                import util
                 fn f(p: util.Point) i32 {
                     let a: util.Hidden = util.Hidden { v: 1 }   // <- N007 N008
                     let b = util.g()                            // <- N007
                     let c = p.y                                 // <- N008
                     let d = util.Point.zero()                   // <- N007
                     let e = util.nope                           // <- N001
-                    let w = util                                // <- N010
+                    let w = util                                // <- N014
                     0
                 }
                 pub fn main() i32 { 0 }
@@ -352,7 +399,7 @@ class QualifiedAccessTests(ModuleTestCase):
     def test_same_module_sees_private_items_through_a_self_import(self):
         self.ok({
             "main.charmi": """\
-                import ./main as me
+                import main as me
                 const SECRET = 3
                 const S = struct { hidden: i32 }
                 pub fn main() i32 {
@@ -365,19 +412,19 @@ class QualifiedAccessTests(ModuleTestCase):
     def test_pub_import_reexports(self):
         self.expect({
             "main.charmi": """\
-                import ./a
+                import a
                 pub fn main() i32 {
                     a.b.f() +% a.c.f()   // <- N007
                 }
                 """,
-            "a.charmi": "pub import ./b\nimport ./b as c\n",
+            "a.charmi": "pub import b\nimport b as c\n",
             "b.charmi": "pub fn f() i32 { 1 }\n",
         })
 
     def test_pub_extern_block(self):
         self.expect({
             "main.charmi": """\
-                import ./c
+                import c
                 pub fn main() i32 {
                     let a = unsafe { c.abs(-1) }
                     let b = unsafe { c.labs(-1) }    // <- N007
@@ -397,7 +444,7 @@ class QualifiedAccessTests(ModuleTestCase):
     def test_struct_literals_need_every_field(self):
         self.expect({
             "main.charmi": """\
-                import ./u
+                import u
                 pub fn main() i32 {
                     let a = u.Open { x: 1, y: 2 }
                     let b = u.Half { x: 1, y: 2 }       // <- N008
@@ -452,7 +499,7 @@ class LinearAcrossModulesTests(ModuleTestCase):
     def test_l007_outside_the_defining_module(self):
         self.expect({
             "main.charmi": """\
-                import ./tok
+                import tok
                 fn f(t: tok.Token, p: tok.Pair, l: tok.Lease) u32 {
                     let tok.Token { n } = t                   // <- L007
                     let a = p.a                               // <- L007
@@ -481,7 +528,7 @@ class LinearAcrossModulesTests(ModuleTestCase):
         })
 
     def test_pub_destructure_on_the_types(self):
-        _, prog, diags = self.program({"main.charmi": "import ./tok\npub fn main() i32 { 0 }\n",
+        _, prog, diags = self.program({"main.charmi": "import tok\npub fn main() i32 { 0 }\n",
                                        "tok.charmi": TOKENS})
         self.assertEqual(diags.items, [], diags.render("short"))
         flags = {}
@@ -496,7 +543,7 @@ class LinearAcrossModulesTests(ModuleTestCase):
     def test_linear_fields_are_read_only_outside(self):
         self.expect({
             "main.charmi": """\
-                import ./tok
+                import tok
                 fn f(t: tok.Token, r: &mut tok.Token) tok.Token {
                     var u = t
                     let n = u.n
@@ -539,7 +586,7 @@ class ReviewFixTests(ModuleTestCase):
     def test_mut_patterns_cannot_borrow_foreign_linear_fields(self):
         diags = self.expect({
             "main.charmi": """\
-                import ./res
+                import res
                 const W = linear struct { h: res.Handle }
                 fn f(h: &mut res.Handle, w: &mut W, arr: &mut [1]res.Handle) i32 {
                     match h { res.Handle { fd, meta: _ } => { *fd = 7 } }                  // <- T006
@@ -560,7 +607,7 @@ class ReviewFixTests(ModuleTestCase):
     def test_extern_signatures_must_agree_across_modules(self):
         diags = self.expect({
             "main.charmi": """\
-                import ./b
+                import b
                 extern "c" {
                     fn abs(x: u8) u8
                     fn labs(x: i64) i64
@@ -586,7 +633,7 @@ class ReviewFixTests(ModuleTestCase):
     def test_identical_externs_share_one_declaration(self):
         prog = self.ok({
             "main.charmi": """\
-                import ./b
+                import b
                 extern "c" { fn abs(x: i8) i8 }
                 pub fn main() i32 { unsafe { (abs(-5) as i32) +% b.g() } }
                 """,
@@ -615,7 +662,7 @@ class ReviewFixTests(ModuleTestCase):
     def test_private_enum_variants_need_the_enum(self):
         diags = self.expect({
             "main.charmi": """\
-                import ./u
+                import u
                 pub fn main() i32 {
                     let a = u.take(.A(1))                   // <- N007
                     let h = u.make()
@@ -647,7 +694,7 @@ class ReviewFixTests(ModuleTestCase):
 
     def test_exported_flags(self):
         _, prog, diags = self.program({
-            "main.charmi": "import ./u\npub fn main() i32 { 0 }\n",
+            "main.charmi": "import u\npub fn main() i32 { 0 }\n",
             "u.charmi": """\
                 const Hidden = enum { A }
                 pub const Alias = Hidden
@@ -671,7 +718,7 @@ class ReviewFixTests(ModuleTestCase):
     def test_fieldless_structs_are_built_only_at_home(self):
         self.expect({
             "main.charmi": """\
-                import ./cap
+                import cap
                 const Mine = struct {}
                 pub fn main() i32 {
                     let t = cap.Token {}                    // <- N008
@@ -693,19 +740,23 @@ class ReviewFixTests(ModuleTestCase):
 
     def test_import_of_a_directory_is_not_a_module(self):
         write_tree(self.root, {"isdir.charmi/keep.txt": ""})
-        found = resolve.find_import(import_decl("import ./isdir"), os.path.join(self.root, "main.charmi"),
-                                    os.path.join(self.root, "std"))
-        self.assertEqual(found.path, "")
-        self.assertIn("isdir.charmi` is not a regular file", found.error)
-        self.assertNotIn("neither", found.error)
+        sp = project.make_search_path(None, self.root, [], os.path.join(self.root, "std"))
+        self.assertEqual(sp.module_files(["isdir"]), [])
+        self.assertEqual(sp.odd_module_paths(["isdir"]), [os.path.join(self.root, "isdir.charmi")])
 
     def test_display_names_avoid_entry_consts(self):
         scope, prog, diags = self.program({
             "main.charmi": """\
-                import ./b
-                import ./util as top
+                import b
+                import util as top
                 const util = struct {
                     pub const Point = struct { pub x: i32 }
+                }
+                // Module `sub.util` would print like this const's `sub.util.Point`.
+                const sub = struct {
+                    pub const util = struct {
+                        pub const Point = struct { pub x: i32 }
+                    }
                 }
                 pub fn main() i32 {
                     let p = util.Point { x: 1 }
@@ -713,7 +764,7 @@ class ReviewFixTests(ModuleTestCase):
                     0
                 }
                 """,
-            "b.charmi": "import ./sub/util\npub fn take(p: util.Point) void {}\n",
+            "b.charmi": "import sub.util\npub fn take(p: util.Point) void {}\n",
             "sub/util.charmi": "pub const Point = struct { pub x: i32 }\n",
             "util.charmi": "pub const Point = struct { pub x: i32 }\n",
         })
@@ -749,7 +800,7 @@ class CliTests(ModuleTestCase):
 
     def test_check_with_stdlib(self):
         write_tree(self.root, {
-            "app/main.charmi": "import std.m\nimport ./util\npub fn main() i32 { m.f() +% util.g() }\n",
+            "app/main.charmi": "import std.m\nimport util\npub fn main() i32 { m.f() +% util.g() }\n",
             "app/util.charmi": "pub fn g() i32 { 1 }\nfn bad() i32 { true }\n",
             "lib/m.charmi": "pub fn f() i32 { 1 }\n",
         })
@@ -760,15 +811,18 @@ class CliTests(ModuleTestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         # The error is reported in the imported file, with its path.
         self.assertIn(os.path.join(self.root, "app", "util.charmi") + ":2:16: error[T001]", proc.stderr)
+        # A `--stdlib` that is not a directory is a usage error (D-109).
         argv[argv.index("--stdlib") + 1] = os.path.join(self.root, "nowhere")
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.assertIn("main.charmi:1:1: error[N009]", proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("error: `--stdlib` directory `" + os.path.join(self.root, "nowhere") + "` does not exist",
+                      proc.stderr)
 
     def test_check_import_of_a_directory(self):
         # The corpus cannot hold a directory named `*.charmi` (the LSP corpus
         # tests open every `*.charmi` path), so the D-089 N009 case is here.
         write_tree(self.root, {
-            "main.charmi": "// a module path that is a directory\nimport ./isdir\npub fn main() i32 { 0 }\n",
+            "main.charmi": "// a module path that is a directory\nimport isdir\npub fn main() i32 { 0 }\n",
             "isdir.charmi/keep.txt": "",
         })
         entry = os.path.join(self.root, "main.charmi")
@@ -776,7 +830,7 @@ class CliTests(ModuleTestCase):
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         lines = [line for line in proc.stderr.split("\n") if "error[" in line]
-        self.assertEqual(lines, [f"{entry}:2:1: error[N009]: cannot find module `./isdir`: "
+        self.assertEqual(lines, [f"{entry}:2:1: error[N009]: cannot find module `isdir`: "
                                  f"`{os.path.join(self.root, 'isdir.charmi')}` is not a regular file"])
 
 

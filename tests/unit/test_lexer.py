@@ -60,7 +60,7 @@ class LexerBasics(unittest.TestCase):
     def test_every_keyword(self):
         spec_keywords = (
             "fn struct enum union type const let var mut if else while for in loop break "
-            "continue return match comptime pub import extern unsafe linear and or not true "
+            "continue return match comptime pub import package extern unsafe linear and or not true "
             "false null defer try as quote"
         ).split()
         self.assertEqual(set(spec_keywords), KEYWORDS)

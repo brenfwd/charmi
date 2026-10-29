@@ -25,7 +25,7 @@ pub fn twice(x: i32) i32 {
 """
 
 MAIN = """\
-import ./util
+import util
 
 extern "c" { fn printf(fmt: *u8, ...) i32 }
 

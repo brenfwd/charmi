@@ -42,14 +42,14 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 - **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`.
 - **String literals:** `"..."` with escapes `\n \t \\ \" \0 \x7f \u{1F600}`; type `&[u8]` (static, UTF-8). Multiline raw: lines prefixed by `\\`.
 - **Char literals:** `'a'`, type `u32` (Unicode scalar). Byte: `b'a'`, type `u8`.
-- **Keywords:** `fn struct enum union type const let var mut if else while for in loop break continue return match comptime pub import extern unsafe linear and or not true false null defer try as`.
+- **Keywords:** `fn struct enum union type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear and or not true false null defer try as`.
 
 ### Grammar (EBNF, abridged)
 
 ```
-module      = { item } ;
-item        = [ "pub" ] ( fn_decl | const_decl | import_decl | extern_block ) ;
-import_decl = "import" path [ "as" IDENT ] ;
+module      = [ "package" IDENT { "." IDENT } ] { item } ;           (* 7.6 *)
+item        = [ "pub" [ "(" "package" ")" ] ] ( fn_decl | const_decl | import_decl | extern_block ) ;
+import_decl = "import" IDENT { "." IDENT } ( "." "*" | [ "as" IDENT ] ) ;
 const_decl  = "const" IDENT [ ":" expr ] "=" expr ;
 fn_decl     = [ "unsafe" ] "fn" IDENT "(" [ params ] ")" [ expr ] block ;
 params      = param { "," param } [ "," ] ;
@@ -876,17 +876,17 @@ Phases run in order; each ends with its tests green. Phase 9 is the "could write
 
 Runs after Phase 2 and replaces its file-relative imports with the package system of 7.6.
 
-- [ ] Source roots: find `charmi.toml` by walking up from the input file, honor `[source] roots`, fall back to the input file's directory; `std.*` resolves in the stdlib root.
-- [ ] Module paths from directories; optional `package a.b` line checked against the directory (`N010`); `package` becomes a keyword.
-- [ ] Absolute imports: module, `as` alias, single item, `.*` on a module, `.*` on a package; relative `./`/`../` imports and `mod.charmi` removed, with an error that suggests the absolute path.
-- [ ] Java conflict rules: duplicate single-item imports and import-vs-declaration clashes (`N011`), single-item imports shadow on-demand ones, ambiguous on-demand names reported where used (`N012`).
-- [ ] `pub(package)` visibility and `pub(package) destructure` (L007 across the package).
-- [ ] Import cycles accepted; constant-evaluation cycles still `T018`.
-- [ ] `charmi0 build|run|check` with no file builds the package's `main` module; `main = "..."` override in `charmi.toml`.
-- [ ] Multi-module test packages under `tests/run/` and `tests/reject/` for every import form and error; Phase 2 relative-import tests migrated.
-- [ ] Language server: definition, hover and references across modules; completion of module paths after `import`.
-- [ ] VS Code grammar: `package` keyword, import paths, `.*`.
-- [ ] Search path: `[source] path` entries and repeatable `-I DIR` / `--path DIR` roots, searched after the package's own roots and before dependencies and `std`; first root wins, warning `N013` for a shadowed module.
+- [x] Source roots: find `charmi.toml` by walking up from the input file, honor `[source] roots`, fall back to the input file's directory; `std.*` resolves in the stdlib root.
+- [x] Module paths from directories; optional `package a.b` line checked against the directory (`N010`); `package` becomes a keyword.
+- [x] Absolute imports: module, `as` alias, single item, `.*` on a module, `.*` on a package; relative `./`/`../` imports and `mod.charmi` removed, with an error that suggests the absolute path.
+- [x] Java conflict rules: duplicate single-item imports and import-vs-declaration clashes (`N011`), single-item imports shadow on-demand ones, ambiguous on-demand names reported where used (`N012`).
+- [x] `pub(package)` visibility and `pub(package) destructure` (L007 across the package).
+- [x] Import cycles accepted; constant-evaluation cycles still `T018`.
+- [x] `charmi0 build|run|check` with no file builds the package's `main` module; `main = "..."` override in `charmi.toml`.
+- [x] Multi-module test packages under `tests/run/` and `tests/reject/` for every import form and error; Phase 2 relative-import tests migrated.
+- [x] Language server: definition, hover and references across modules; completion of module paths after `import`.
+- [x] VS Code grammar: `package` keyword, import paths, `.*`.
+- [x] Search path: `[source] path` entries and repeatable `-I DIR` / `--path DIR` roots, searched after the package's own roots and before dependencies and `std`; first root wins, warning `N013` for a shadowed module.
 
 ### Phase 2.2: The `??` operator
 

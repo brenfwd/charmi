@@ -12,15 +12,19 @@ language of this repository:
   literals, all operators including wrapping `+% -% *%`, primitive and
   PascalCase types, function declarations, parameters and calls, closures with
   capture lists, `linear struct`/`enum`/`union`, `comptime`, `unsafe`, and
-  `quote` splices (`$x`, `$( ... )*`, `$$`). Tokens the compiler's lexer
-  rejects (bad escapes, digits outside the base, stray characters) are marked
-  invalid.
+  `quote` splices (`$x`, `$( ... )*`, `$$`), and packages (spec §7.6): the
+  `package net.http` line, dotted import paths as namespaces (`import
+  net.http.client as hc`, `.*` on-demand imports) and `pub(package)` (also
+  `pub(package) destructure`). Tokens the compiler's lexer rejects (bad
+  escapes, digits outside the base, stray characters) are marked invalid.
 * **Language server** client for `python -m charmi0.lsp` (see
   `docs/lsp.md`): diagnostics exactly as `charmi0 check`
   reports them (with error codes and related locations), hover with types and
   linear/free kinds, go to definition, references, rename, document symbols,
-  completion (including members after `.`), and semantic highlighting (with a
-  `linear` modifier for linear types and values).
+  completion (including members after `.`, and module paths and item names
+  after `import`), and semantic highlighting (with a `linear` modifier for
+  linear types and values); definition, hover and references work across the
+  modules of a package, and every module is analyzed within its package.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps
   `@builtin` names and suffixed literals whole.
@@ -144,7 +148,8 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
 
 * `test/grammar/*.charmi` are unit tests with `// ^^^ scope` assertions, one
   file per token class (comments, keywords, numbers, strings, operators,
-  types, functions, builtins, comptime/unsafe/quote, invalid tokens).
+  types, functions, builtins, comptime/unsafe/quote, packages and imports,
+  invalid tokens).
 * `test/grammar/spec/` holds every Charmi code block of `docs/spec.md`
   (extracted by `bun run spec-examples`; the EBNF, CIR sketch and directory
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.

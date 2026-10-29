@@ -260,10 +260,14 @@ def _next_uid() -> int:
 
 @dataclass(eq=False)
 class StructField:
+    """``is_pub``: readable everywhere; ``pub_package``: readable in the
+    modules of the struct's package directory (``pub(package)``, D-104)."""
+
     name: str
     ty: Type
     span: "Span | None" = None
     is_pub: bool = False
+    pub_package: bool = False
 
 
 @dataclass(eq=False)
@@ -304,8 +308,12 @@ class StructType(Type):
     ``module`` is the defining module's ``resolve.ModuleScope`` (field
     visibility, L007 across modules; decisions D-086, D-087);
     ``pub_destructure``: code in other modules may destructure it too;
+    ``package_destructure``: so may the modules of its package directory
+    (``pub(package) destructure``, D-104);
     ``exported``: other modules can name it (it is bound by a ``pub`` const
-    of its module whose enclosing types are exported too; D-089).
+    of its module whose enclosing types are exported too; D-089);
+    ``package_exported``: the modules of its package can (a ``pub`` or
+    ``pub(package)`` const names it, D-104).
     ``closure`` is set for the anonymous struct type of a closure literal
     (one field per capture, in capture order; spec 3.3, decisions D-091).
     """
@@ -320,6 +328,8 @@ class StructType(Type):
     pub_destructure: bool = False
     exported: bool = False
     closure: "ClosureInfo | None" = None
+    package_destructure: bool = False
+    package_exported: bool = False
     uid: int = field(default_factory=_next_uid)
     # Cached by ``struct_layout_info`` once the fields are complete.
     layout_info: "StructLayoutInfo | None" = None
@@ -384,6 +394,9 @@ class EnumType(Type):
     # Other modules can name it, and so use its variants (as for StructType; D-089).
     exported: bool = False
     builtin: str = ""
+    # `pub(package) destructure` / named by a `pub(package)` const (D-104).
+    package_destructure: bool = False
+    package_exported: bool = False
     args: tuple = ()
     niche: bool = False
     uid: int = field(default_factory=_next_uid)

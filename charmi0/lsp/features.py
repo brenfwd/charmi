@@ -9,7 +9,11 @@ the LSP 3.17 result types; positions are converted by the caller's
 
 from __future__ import annotations
 
+import os
+import re
+
 from .. import ast as A
+from .. import project
 from .. import types as T
 from .documents import LineIndex, path_to_uri
 from .index import (FN_KINDS, IDENT_RE, LOCAL_KINDS, TYPE_KINDS, Def, Index, is_error_type,
@@ -30,7 +34,7 @@ HL_TEXT, HL_READ, HL_WRITE = 1, 2, 3
 
 FALLBACK_KEYWORDS = (
     "fn struct enum union type const let var mut if else while for in loop break continue "
-    "return match comptime pub import extern unsafe linear and or not true false null defer "
+    "return match comptime pub import package extern unsafe linear and or not true false null defer "
     "try as quote"
 ).split()
 
@@ -51,6 +55,7 @@ KIND_WORDS = {
     "field": "field", "variant": "variant", "const": "constant", "assoc_const": "associated constant",
     "param": "parameter", "let": "local", "var": "local (mutable)", "binding": "binding",
     "local_const": "local constant", "import": "import", "test": "test", "extern_block": "extern block",
+    "module": "module", "item": "item",
 }
 
 
@@ -346,11 +351,34 @@ def word_at(text: str, offset: int) -> tuple[int, int] | None:
     return s, e
 
 
+def follow(idx: Index, d: Def) -> tuple[Index, Def]:
+    """The index and def to describe for ``d``: an import's target, and an
+    external def's own module (phase 2.1); else ``d`` itself."""
+    if d.kind == "import" and d.target is not None:
+        d = d.target
+    prog = idx.program
+    if d.is_external and d.kind != "module" and prog is not None:
+        hit = prog.resolve(d)
+        if hit is not None:
+            return hit
+    return idx, d
+
+
+def module_hover(d: Def) -> str:
+    notes = [f"file `{d.path}`"]
+    return hover_markdown(f"module {d.module_path or d.name}", notes, None)
+
+
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     o = idx.occurrence_at(offset)
     if o is not None:
-        d = o.defn
-        md = hover_markdown(def_code(idx, d), def_notes(idx, d), d.doc)
+        hidx, d = follow(idx, o.defn)
+        if d.kind == "module":
+            md = module_hover(d)
+        else:
+            md = hover_markdown(def_code(hidx, d), def_notes(hidx, d), d.doc)
+            if hidx is not idx:
+                md = md + f"\n\n*defined in `{hidx.path}`*"
         return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(o.start, o.end)}
     w = word_at(idx.text, offset)
     if w is not None:
@@ -378,28 +406,78 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     return None
 
 
+def external_location(idx: Index, d: Def) -> dict:
+    """The location of an external def (another file of the program)."""
+    text = None
+    if idx.program is not None:
+        text = idx.program.source_text(d.path)
+    if text is None:
+        try:
+            with open(d.path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            text = ""
+    oli = LineIndex(text)
+    return {"uri": path_to_uri(d.path), "range": oli.range_of(d.name_start, d.name_end)}
+
+
 def definition(idx: Index, li: LineIndex, uri: str, offset: int) -> list[dict]:
     o = idx.occurrence_at(offset)
     if o is None:
         return []
     d = o.defn
+    if d.kind == "import" and d.target is not None:
+        d = d.target
+    if d.is_external:
+        return [external_location(idx, d)]
     return [{"uri": uri, "range": li.range_of(d.name_start, d.name_end)}]
 
 
-def references(idx: Index, li: LineIndex, uri: str, offset: int, include_decl: bool) -> list[dict]:
+def references(idx: Index, li: LineIndex, uri: str, offset: int, include_decl: bool,
+               more: list | None = None) -> list[dict]:
+    """Every occurrence of the symbol under ``offset``: in this document, in
+    the other modules of its analysis, and in the indexes ``more`` (other
+    modules of the package, analyzed by the server; phase 2.1)."""
     o = idx.occurrence_at(offset)
     if o is None:
         return []
+    d = o.defn
+    if d.kind == "import" and d.target is not None:
+        d = d.target
+    key = idx.def_key(d)
+    out: list[dict] = []
+    seen: set[tuple[str, int, int]] = set()
+    indexes: list[Index] = [idx]
+    if idx.program is not None:
+        for other in idx.program.all_indexes():
+            if other is not idx:
+                indexes.append(other)
+    for other in list(more or []):
+        indexes.append(other)
+    for other in indexes:
+        if other.path in [x.path for x in indexes[:indexes.index(other)]]:
+            continue
+        ouri = uri if other is idx else path_to_uri(other.path)
+        oli = li if other is idx else None
+        for r in matching_occurrences(other, key):
+            if r.is_def and not include_decl:
+                continue
+            rkey = (other.path, r.start, r.end)
+            if rkey in seen:
+                continue
+            seen.add(rkey)
+            if oli is None:
+                oli = LineIndex(other.text)
+            out.append({"uri": ouri, "range": oli.range_of(r.start, r.end)})
+    return out
+
+
+def matching_occurrences(idx: Index, key: tuple[str, int, int]) -> list:
+    """The occurrences in ``idx`` of the def whose identity is ``key``."""
     out = []
-    seen = set()
-    for r in o.defn.occurrences:
-        if r.is_def and not include_decl:
-            continue
-        key = (r.start, r.end)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({"uri": uri, "range": li.range_of(r.start, r.end)})
+    for o in idx.occ_list:
+        if idx.def_key(o.defn) == key:
+            out.append(o)
     return out
 
 
@@ -438,6 +516,11 @@ def renameable(idx: Index, offset: int) -> tuple[int, int, Def] | None:
         return None
     if d.kind == "import" and getattr(d.node, "alias", None) is None:
         return None  # the name is the module path itself (`import std.io`)
+    if d.kind == "module":
+        return None  # a module's name is its file path
+    if d.is_external:
+        raise RenameError(f"`{d.name}` is defined in another module (`{d.path}`): rename it there "
+                          "(rename stays within one file)")
     if idx.text[o.start:o.end] != d.name:
         return None  # e.g. `Self` standing for the struct
     if d.kind == "param" and d.name == "self":
@@ -849,10 +932,137 @@ ITEM_COMPLETION_KIND = {
 }
 
 
+IMPORT_LINE_RE = re.compile(r"^\s*(?:pub(?:\s*\(\s*package\s*\))?\s+)?import\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)*)"
+                            r"([A-Za-z_][A-Za-z0-9_]*)?$")
+
+
+def import_completion(idx: Index, offset: int) -> dict | None:
+    """Completion of module paths and item names after ``import`` (phase
+    2.1): the packages and modules of the search path below the path typed
+    so far, and the visible items of the module it names (plus ``*``).
+    None if the cursor is not in an import path."""
+    text = idx.text
+    line_start = text.rfind("\n", 0, offset) + 1
+    m = IMPORT_LINE_RE.match(text[line_start:offset])
+    if m is None:
+        return None
+    segs = [x.strip() for x in m.group(1).split(".") if x.strip() != ""]
+    scope = idx.scope
+    graph = getattr(scope, "graph", None)
+    search = getattr(graph, "search", None)
+    items: list[dict] = []
+    if search is None:
+        return {"isIncomplete": False, "items": items}
+    seen: set[str] = set()
+    for _root, d in search.package_dirs(segs) if len(segs) > 0 else root_dirs(search):
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in entries:
+            full = os.path.join(d, fn)
+            name = fn
+            detail = "package"
+            if fn.endswith(".charmi"):
+                name = fn[:len(fn) - len(".charmi")]
+                detail = "module"
+                if not os.path.isfile(full):
+                    continue
+            elif not os.path.isdir(full):
+                continue
+            if not project.is_identifier(name) or (detail + ":" + name) in seen:  # no keywords (D-109)
+                continue
+            seen.add(detail + ":" + name)
+            path = ".".join(segs + [name])
+            items.append({"label": name, "kind": CK_MODULE, "detail": f"{detail} {path}",
+                          "sortText": ("0" if detail == "module" else "1") + name})
+    if len(segs) == 0:
+        if "package:std" not in seen:
+            items.append({"label": "std", "kind": CK_MODULE, "detail": "package std (standard library)",
+                          "sortText": "1std"})
+        return {"isIncomplete": False, "items": items}
+    files = search.module_files(segs)
+    if len(files) > 0:
+        target = graph.by_module_path.get(".".join(segs)) if graph is not None else None
+        for name, kind, detail in module_items(target, files[0][1], scope):
+            items.append({"label": name, "kind": kind, "detail": detail, "sortText": "2" + name})
+        items.append({"label": "*", "kind": CK_KEYWORD, "detail": "every visible item, on demand",
+                      "sortText": "3*"})
+    elif len(search.package_dirs(segs)) > 0:
+        items.append({"label": "*", "kind": CK_KEYWORD, "detail": "every module of the package, on demand",
+                      "sortText": "3*"})
+    return {"isIncomplete": False, "items": items}
+
+
+def root_dirs(search: object) -> list:
+    out = []
+    for r in getattr(search, "roots", []):
+        if getattr(r, "prefix", []) == [] and os.path.isdir(r.dir):
+            out.append((r, r.dir))
+    return out
+
+
+def module_items(target: object, path: str, viewer: object) -> list[tuple[str, int, str]]:
+    """(name, completion kind, detail) of the items of a module visible to
+    ``viewer``: from the loaded module, else from parsing its file."""
+    from .. import resolve as R
+
+    syms = []
+    if isinstance(target, R.ModuleScope):
+        syms = list(target.order)
+    else:
+        try:
+            from .. import parser as PR
+            from ..diagnostics import Diagnostics, SourceFile
+            with open(path, "r", encoding="utf-8") as f:
+                src = SourceFile(path, f.read())
+            ms = R.ModuleScope(PR.parse(src, Diagnostics()))
+            # Its package directory decides `pub(package)` (D-104), as for a
+            # loaded module, so the items offered are the visible ones.
+            ms.real_path = os.path.realpath(path)
+            ms.package_dir = os.path.dirname(ms.real_path)
+            R.define_module_names(ms, Diagnostics())
+            syms = list(ms.order)
+        except Exception:
+            syms = []
+    out: list[tuple[str, int, str]] = []
+    for sym in syms:
+        if isinstance(sym, R.ImportSymbol) and not sym.is_pub:
+            continue
+        if isinstance(viewer, R.ModuleScope):
+            if not R.visible_from(sym, viewer):
+                continue
+        elif not sym.is_pub:
+            continue
+        kind = CK_TEXT
+        detail = "item"
+        if isinstance(sym, R.FnSymbol) or isinstance(sym, R.ExternFnSymbol):
+            kind, detail = CK_FUNCTION, "function"
+        elif isinstance(sym, R.ConstSymbol):
+            kind, detail = CK_CONSTANT, "constant"
+            val = getattr(sym.decl, "value", None)
+            while isinstance(val, A.Paren):
+                val = val.inner
+            if isinstance(val, A.StructType) or isinstance(val, A.UnionType):
+                kind, detail = CK_STRUCT, "struct"
+            elif isinstance(val, A.EnumType):
+                kind, detail = CK_ENUM, "enum"
+        elif isinstance(sym, R.ImportSymbol):
+            kind, detail = CK_MODULE, "module (re-exported)"
+        out.append((sym.name, kind, detail))
+    return out
+
+
 def completion(idx: Index, offset: int) -> dict:
     text = idx.text
     if in_comment_or_string(text, offset):
         return {"isIncomplete": False, "items": []}
+    try:
+        imp = import_completion(idx, offset)
+    except Exception:
+        imp = None
+    if imp is not None:
+        return imp
     j = offset
     while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_") and text[j - 1].isascii():
         j -= 1
@@ -1002,6 +1212,7 @@ KIND_TOKEN = {
     "fn": "function", "assoc_fn": "function", "extern_fn": "function", "method": "method",
     "param": "parameter", "let": "variable", "binding": "variable", "var": "variable",
     "local_const": "variable", "const": "variable", "assoc_const": "variable", "import": "namespace",
+    "module": "namespace",
 }
 
 

@@ -21,6 +21,15 @@ Two passes:
    resolutions with the exact ones from HIR (``HLocalRef.local``,
    ``HCall.func``, ``HField``, struct literals and patterns).
 
+Across modules (phase 2.1): an index belongs to one module of an analysis
+(``Index.path``, ``Index.scope`` its ``resolve.ModuleScope``); a name that
+resolves to an item of another module -- a qualified ``m.x``, a
+single-item or on-demand import, a call or field the HIR resolved, the
+segments of an ``import`` -- gets an *external* ``Def`` (``Def.path`` is
+the other file, the name range is in that file).  ``ProgramIndex`` builds
+the indexes of the other modules of the same analysis on demand, so
+hover, definition and references can follow external defs.
+
 Both walkers are *generic*: unknown node classes (later phases add enums,
 match, closures, modules...) are traversed through ``dataclasses.fields`` and
 never crash the index.  Everything is keyed by code point offsets into the
@@ -42,6 +51,7 @@ import re
 
 from .. import ast as A
 from .. import hir as H
+from .. import resolve as R
 from .. import types as T
 from ..diagnostics import Span
 
@@ -83,10 +93,20 @@ class Def:
         self.visible_from = 0
         self.visible_to = 0
         self.occurrences: list[Occurrence] = []
+        # External defs (another module of the program): the file it is in;
+        # "" for a def of the indexed document itself.
+        self.path = ""
+        # An `import` def: what the import names (a module or an item def).
+        self.target: "Def | None" = None
+        self.module_path = ""  # kind "module": its module path
 
     @property
     def is_local(self) -> bool:
         return self.kind in LOCAL_KINDS
+
+    @property
+    def is_external(self) -> bool:
+        return self.path != ""
 
     def __repr__(self) -> str:
         return f"<def {self.kind} {self.name}@{self.name_start}>"
@@ -124,8 +144,13 @@ class FnRange:
 
 
 class Index:
-    def __init__(self, text: str):
+    def __init__(self, text: str, path: str = ""):
         self.text = text
+        self.path = path  # the indexed file
+        self.scope: object = None  # its resolve.ModuleScope, if resolve ran
+        self.program: "ProgramIndex | None" = None
+        # External defs by (path, name start, name end).
+        self.externals: dict[tuple[str, int, int], Def] = {}
         self.defs: list[Def] = []
         self.top: list[Def] = []  # symbol tree roots, in source order
         self.module_scope: dict[str, Def] = {}
@@ -178,11 +203,35 @@ class Index:
                 return  # HIR is authoritative
         self.occ[key] = Occurrence(start, end, d, is_def, role, source)
 
+    def external(self, kind: str, name: str, span: Span | None, module_path: str = "") -> Def | None:
+        """The def of an item of another module (``span``: its name in that
+        file), one object per (file, range)."""
+        if span is None:
+            return None
+        path = getattr(span.file, "path", "")
+        if path == "" or path == self.path:
+            return None
+        key = (path, span.start, span.end)
+        d = self.externals.get(key)
+        if d is None:
+            d = Def(kind, name, span.start, span.end)
+            d.path = path
+            d.module_path = module_path
+            self.externals[key] = d
+        return d
+
+    def def_key(self, d: Def) -> tuple[str, int, int]:
+        """(file, name start, name end): a def's identity across indexes."""
+        path = d.path if d.path != "" else self.path
+        return (path, d.name_start, d.name_end)
+
     def finish(self) -> None:
         self.occ_list = sorted(self.occ.values(), key=lambda o: (o.start, o.end))
         self.occ_starts = [o.start for o in self.occ_list]
         self.max_occ_len = max((o.end - o.start for o in self.occ_list), default=0)
         self.occ_by_span = {}
+        for d in list(self.externals.values()):
+            d.occurrences = []
         for d in self.defs:
             d.occurrences = []
         for o in self.occ_list:
@@ -486,11 +535,14 @@ class Scope:
 
 
 class AstIndexer:
-    def __init__(self, idx: Index, src: object):
+    def __init__(self, idx: Index, src: object, scope: object = None):
         self.idx = idx
         self.src = src
         self.text = idx.text
         self.pending: list[tuple] = []
+        # The module's resolve.ModuleScope (None without resolve): names that
+        # are not this file's own resolve through its imports (phase 2.1).
+        self.scope = scope if isinstance(scope, R.ModuleScope) else None
 
     def own(self, span: object) -> bool:
         if not isinstance(span, Span):
@@ -571,16 +623,7 @@ class AstIndexer:
             for fn in item.fns:
                 self.declare_fn(fn, blk, None, True)
         elif isinstance(item, A.ImportDecl):
-            name = item.alias if item.alias else (item.path[len(item.path) - 1] if item.path else "")
-            if not name:
-                return
-            pos = find_word(self.text, name, item.span.start, item.span.end)
-            if pos < 0:
-                return
-            d = self.mk("import", name, Span(item.span.file, pos, pos + len(name)), item, parent, item.span)
-            if d is not None:
-                self.idx.top.append(d)
-                self.register(d, None, top)
+            self.declare_import(item, parent, top)
         elif isinstance(item, A.TestDecl):
             kw = find_word(self.text, "test", item.span.start, item.span.end, last=False)
             if kw < 0:
@@ -602,6 +645,155 @@ class AstIndexer:
                     self.idx.top.append(d)
                 self.register(d, owner, top)
             self.pending.append(("generic", item, Scope(None, owner)))
+
+    def declare_import(self, item: A.ImportDecl, parent: Def | None, top: bool) -> None:
+        """An import binds a name (an ``import`` def, except for ``.*``).
+        When resolve knows what it names (phase 2.1), its path segments
+        refer to that module and item, and so do the uses of the bound name
+        (its def then has no occurrence of its own: the name is the
+        target's), so references and rename work across modules."""
+        module, sym, is_item = self.import_targets(item)
+        nsegs = len(item.seg_spans)
+        target = None
+        if sym is not None:
+            target = self.symbol_def(sym)
+        elif module is not None and not item.star and not is_item:
+            target = self.module_def(module)
+        if module is not None and nsegs > 0:
+            k = nsegs - 1
+            if is_item:
+                k = nsegs - 2  # `a.b.Item`: `b` is the module
+            if k >= 0:
+                self.ref(item.seg_spans[k], self.module_def(module))
+        if sym is not None and nsegs > 0:
+            self.ref(item.seg_spans[nsegs - 1], target)
+        if item.star:
+            return
+        name = item.alias if item.alias else (item.path[len(item.path) - 1] if item.path else "")
+        if not name:
+            return
+        name_span = item.alias_span
+        if name_span is None and nsegs > 0:
+            name_span = item.seg_spans[nsegs - 1]
+        if name_span is None:
+            pos = find_word(self.text, name, item.span.start, item.span.end)
+            if pos < 0:
+                return
+            name_span = Span(item.span.file, pos, pos + len(name))
+        if target is not None and self.own(name_span) and item.alias_span is None:
+            # Listed as a symbol of the file, but its name is the target's
+            # (an alias, below, is a name of this file).
+            d = Def("import", name, name_span.start, name_span.end, item, parent)
+            d.start = item.span.start
+            d.end = item.span.end
+            d.is_pub = item.is_pub
+            d.target = target
+            self.idx.defs.append(d)
+            self.idx.def_by_node[id(item)] = d
+            self.idx.top.append(d)
+            self.register(d, None, top)
+            return
+        d = self.mk("import", name, name_span, item, parent, item.span)
+        if d is not None:
+            d.target = target
+            self.idx.top.append(d)
+            self.register(d, None, top)
+
+    def import_targets(self, item: A.ImportDecl) -> tuple[object, object, bool]:
+        """(module, item symbol, is an item import) an import resolved to,
+        from the resolve scope: (M, None, False) for a module or ``M.*``,
+        (M, sym, True) for an item (sym None if it was not found)."""
+        ms = self.scope
+        if ms is None:
+            return None, None, False
+        for isym in ms.imports:
+            if isym.decl is item:
+                return isym.target, None, False
+        for name in ms.item_imports:
+            it = ms.item_imports[name]
+            if it.decl is item:
+                return it.from_module, it.target, True
+        for star in ms.star_imports:
+            if star.decl is item:
+                return star.target, None, False
+        return None, None, False
+
+    def module_def(self, module: object) -> Def | None:
+        """The external def of a module (named by its last segment, the name
+        an import without alias binds): the start of its file."""
+        if not isinstance(module, R.ModuleScope):
+            return None
+        span = Span(module.module.span.file, 0, 0)
+        short = module.module_path
+        if len(module.segs) > 0:
+            short = module.segs[len(module.segs) - 1]
+        d = self.idx.external("module", short, span, module.module_path)
+        if d is None and module is self.scope:
+            return None
+        return d
+
+    def symbol_def(self, sym: object) -> Def | None:
+        """The def of a resolve symbol: this file's own def, or an external
+        one for another module's item."""
+        if isinstance(sym, R.ImportSymbol):
+            decl = sym.decl
+            if isinstance(decl, A.ImportDecl) and decl.alias_span is not None and sym.module is not self.scope:
+                # `m.alias` through another module's `pub import x as alias`.
+                return self.idx.external("import", sym.name, decl.alias_span)
+            return self.module_def(sym.target)
+        if not isinstance(sym, R.Symbol):
+            return None
+        decl = getattr(sym, "decl", None)
+        if sym.module is self.scope or self.own(getattr(sym, "name_span", None)):
+            if decl is not None:
+                return self.idx.def_by_node.get(id(decl))
+            return None
+        kind = "item"
+        if isinstance(sym, R.FnSymbol):
+            kind = "fn"
+            if sym.owner is not None:
+                kind = "assoc_fn"
+                if isinstance(decl, A.FnDecl) and len(decl.params) > 0 and decl.params[0].name == "self":
+                    kind = "method"
+        elif isinstance(sym, R.ExternFnSymbol):
+            kind = "extern_fn"
+        elif isinstance(sym, R.ConstSymbol):
+            kind = "const" if sym.owner is None else "assoc_const"
+            if isinstance(decl, A.ConstDecl):
+                val = unparen(decl.value)
+                if isinstance(val, A.StructType):
+                    kind = "struct"
+                elif isinstance(val, A.EnumType):
+                    kind = "enum"
+                elif isinstance(val, A.UnionType):
+                    kind = "union"
+        d = self.idx.external(kind, sym.name, sym.name_span)
+        if d is not None and isinstance(sym, R.ConstSymbol):
+            ct = sym.struct if sym.struct is not None else sym.enum
+            if ct is not None:
+                d.ctype = ct  # its kind (linear / free) for hover and semantic tokens
+        return d
+
+    def module_of_expr(self, e: object, scope: "Scope") -> object:
+        """The module a path expression names (``util``, ``m.sub``), or None."""
+        e = unparen(e)
+        ms = self.scope
+        if ms is None:
+            return None
+        if isinstance(e, A.Name):
+            if scope.lookup(e.ident) is not None:
+                return None
+            cands = R.lookup_unqualified(ms, e.ident)
+            if len(cands) == 1 and isinstance(cands[0], R.ImportSymbol):
+                return cands[0].target
+            return None
+        if isinstance(e, A.Field):
+            base = self.module_of_expr(e.base, scope)
+            if isinstance(base, R.ModuleScope):
+                sym = base.lookup(e.name)
+                if isinstance(sym, R.ImportSymbol):
+                    return sym.target
+        return None
 
     def declare_fn(self, fn: A.FnDecl, parent: Def | None, owner: Def | None, top: bool) -> None:
         if fn.is_extern:
@@ -732,7 +924,17 @@ class AstIndexer:
             return d
         if name == "Self" and scope.owner is not None:
             return scope.owner
-        return self.idx.module_scope.get(name)
+        d = self.idx.module_scope.get(name)
+        if d is not None:
+            if d.kind == "import" and d.target is not None and getattr(d.node, "alias", None) is None:
+                return d.target  # the imported item / module itself (an alias stays a name here)
+            return d
+        if self.scope is not None:
+            # Single-item and on-demand imports (spec 7.6).
+            cands = R.lookup_unqualified(self.scope, name)
+            if len(cands) == 1:
+                return self.symbol_def(cands[0])
+        return None
 
     # -- expressions ------------------------------------------------------------
 
@@ -745,7 +947,12 @@ class AstIndexer:
             self.walk_expr(e.base, scope)
             if self.own(e.span):
                 self.idx.ast_fields[(e.span.start, e.span.end)] = e
-            self.ref(e.name_span, self.member_of(e))
+            module = self.module_of_expr(e.base, scope)
+            if isinstance(module, R.ModuleScope):
+                # `util.helper`: an item of another module (phase 2.1).
+                self.ref(e.name_span, self.symbol_def(module.lookup(e.name)))
+            else:
+                self.ref(e.name_span, self.member_of(e))
         elif isinstance(e, A.Call):
             if self.own(e.span):
                 self.idx.ast_calls[(e.span.start, e.span.end)] = e
@@ -1022,11 +1229,13 @@ def is_error_type(ty: object) -> bool:
 
 
 class HirLinker:
-    def __init__(self, idx: Index, src: object, hprog: object, scope: object):
+    def __init__(self, idx: Index, src: object, hprog: object, scope: object,
+                 program: "ProgramIndex | None" = None):
         self.idx = idx
         self.src = src
         self.hprog = hprog
         self.scope = scope
+        self.program = program
         self.order = 0
         self.linked_syms: set[int] = set()
 
@@ -1141,8 +1350,16 @@ class HirLinker:
 
     def func_def(self, f: object) -> Def | None:
         span = getattr(f, "span", None)
-        if not self.own(span):
+        if not isinstance(span, Span):
             return None
+        if not self.own(span):
+            # A function of another module: its name in that file (phase 2.1).
+            if self.program is None:
+                return None
+            hit = self.program.fn_name(span)
+            if hit is None:
+                return None
+            return self.idx.external(hit[1], hit[0].name, hit[0].name_span)
         return self.idx.fn_by_span.get((span.start, span.end))
 
     def walk(self, root: object) -> None:
@@ -1204,6 +1421,13 @@ class HirLinker:
     def struct_field_def(self, st: object, name: str) -> Def | None:
         sd = self.idx.def_of_type(st)
         if sd is None:
+            # A struct of another module: an external def of its field.
+            while isinstance(st, (T.RefType, T.RawPtrType)):
+                st = st.pointee
+            if isinstance(st, T.StructType) and not self.own(st.span):
+                for f in st.fields:
+                    if f.name == name and isinstance(f.span, Span):
+                        return self.idx.external("field", name, f.span)
             return None
         fd = sd.members.get(name)
         if fd is not None and fd.kind == "field":
@@ -1245,6 +1469,119 @@ class HirLinker:
             self.idx.add_occ(fp.name_span.start, fp.name_span.end, fd, False, role, "hir")
 
 
+class ProgramIndex:
+    """The indexes of the modules of one analysis (phase 2.1): the
+    document's own, and, built on demand, those of the other modules its
+    imports reached (``index_for``), so that external defs can be followed
+    (hover, definition) and references found in every module."""
+
+    def __init__(self, analysis: object):
+        self.analysis = analysis
+        self.by_path: dict[str, Index] = {}
+        self.fn_names: dict[tuple[str, int, int], tuple[object, str]] | None = None
+
+    def modules(self) -> list:
+        scope = getattr(self.analysis, "scope", None)
+        graph = getattr(scope, "graph", None)
+        if graph is None:
+            return []
+        return list(graph.modules)
+
+    def module_for(self, path: str) -> object:
+        for ms in self.modules():
+            if ms.path == path:
+                return ms
+        return None
+
+    def source_text(self, path: str) -> str | None:
+        ms = self.module_for(path)
+        if ms is None:
+            return None
+        return ms.module.span.file.text
+
+    def index_for(self, path: str) -> Index | None:
+        """The index of module ``path`` of this analysis (built once)."""
+        if path in self.by_path:
+            return self.by_path[path]
+        ms = self.module_for(path)
+        if ms is None:
+            return None
+        from .analysis import deep_recursion
+
+        with deep_recursion():
+            idx = index_module(ms, getattr(self.analysis, "hprog", None), self)
+        self.by_path[path] = idx
+        return idx
+
+    def all_indexes(self) -> list[Index]:
+        out: list[Index] = []
+        for ms in self.modules():
+            idx = self.index_for(ms.path)
+            if idx is not None:
+                out.append(idx)
+        return out
+
+    def resolve(self, d: Def) -> tuple[Index, Def] | None:
+        """The index and def an external def stands for (its own module's)."""
+        if not d.is_external:
+            return None
+        idx = self.index_for(d.path)
+        if idx is None:
+            return None
+        o = idx.occ.get((d.name_start, d.name_end, "name"))
+        if o is None:
+            return None
+        return idx, o.defn
+
+    def fn_name(self, span: Span) -> tuple[object, str] | None:
+        """(the FnDecl, its def kind) of a function declared at ``span`` in
+        any module of the program (HIR functions carry only their whole span)."""
+        if self.fn_names is None:
+            self.fn_names = {}
+            for ms in self.modules():
+                collect_fn_decls(ms.module.items, None, self.fn_names)
+        return self.fn_names.get((getattr(span.file, "path", ""), span.start, span.end))
+
+
+def collect_fn_decls(items: list, owner: object, out: dict) -> None:
+    for it in items:
+        if isinstance(it, A.FnDecl):
+            kind = "fn"
+            if it.is_extern:
+                kind = "extern_fn"
+            elif owner is not None:
+                kind = "assoc_fn"
+                if len(it.params) > 0 and it.params[0].name == "self":
+                    kind = "method"
+            out[(it.span.file.path, it.span.start, it.span.end)] = (it, kind)
+        elif isinstance(it, A.ConstDecl):
+            val = unparen(it.value)
+            if isinstance(val, (A.StructType, A.EnumType, A.UnionType)):
+                collect_fn_decls(list(getattr(val, "decls", []) or []), val, out)
+        elif isinstance(it, A.ExternBlock):
+            collect_fn_decls(list(it.fns), None, out)
+
+
+def index_module(ms: object, hprog: object, program: ProgramIndex) -> Index:
+    """The index of another module of an analysis (from its AST and the
+    analysis's HIR)."""
+    src = ms.module.span.file
+    idx = Index(src.text, ms.path)
+    idx.scope = ms
+    idx.program = program
+    try:
+        AstIndexer(idx, src, ms).run(ms.module)
+    except Exception as exc:
+        idx.errors.append(f"ast index: {exc!r}")
+    if hprog is not None:
+        try:
+            HirLinker(idx, src, hprog, ms, program).run()
+        except Exception as exc:
+            idx.errors.append(f"hir link: {exc!r}")
+    idx.finish()
+    return idx
+
+
 def build_index(analysis: object) -> Index:
     from .analysis import deep_recursion
 
@@ -1253,19 +1590,24 @@ def build_index(analysis: object) -> Index:
 
 
 def _build_index(analysis: object) -> Index:
-    idx = Index(analysis.text)
+    idx = Index(analysis.text, getattr(analysis, "path", ""))
+    program = ProgramIndex(analysis)
+    idx.program = program
     module = getattr(analysis, "module", None)
     src = getattr(analysis, "source", None)
+    scope = getattr(analysis, "scope", None)
+    idx.scope = scope
     if module is not None:
         try:
-            AstIndexer(idx, src).run(module)
+            AstIndexer(idx, src, scope).run(module)
         except Exception as exc:
             idx.errors.append(f"ast index: {exc!r}")
     hprog = getattr(analysis, "hprog", None)
     if hprog is not None:
         try:
-            HirLinker(idx, src, hprog, getattr(analysis, "scope", None)).run()
+            HirLinker(idx, src, hprog, scope, program).run()
         except Exception as exc:
             idx.errors.append(f"hir link: {exc!r}")
     idx.finish()
+    program.by_path[idx.path] = idx
     return idx

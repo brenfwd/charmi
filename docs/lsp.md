@@ -40,14 +40,15 @@ Options:
 | Request / notification | What it does |
 | --- | --- |
 | `textDocument/didOpen` / `didChange` / `didClose` / `didSave` | document store; incremental (`change: 2`) and full-text changes; positions in UTF-16 code units (`positionEncoding: "utf-16"`); a save re-analyzes the saved document only if its text changed since the last analysis |
-| `workspace/didChangeWatchedFiles` | changes to files that are not open (and saves, via `didSave`) re-check only the other open documents that may read files (they contain `import`); the compiler analyzes one file at a time, so nothing else can be affected |
-| `textDocument/publishDiagnostics` | lexer → parser → resolve → sema, then lowering + linearity + borrow when sema succeeded (only P001–P004 obligations: decisions D-044); code, message (with label, notes and help), range, severity, `relatedInformation` for secondary labels (e.g. L001's "created here"); debounced, at most 50 errors like the driver |
-| `textDocument/hover` | the definition under the cursor: function signatures (HIR types, e.g. `fn sum(self: &Point) i32`), struct/enum definitions with their **kind** (free / linear, computed as in spec 3), fields, consts with their value, locals and parameters with their HIR type (and "linear value" when it must be consumed); `///` doc comments; otherwise the type of the innermost HIR expression (`HExpr.ty`), or a primitive type's range |
-| `textDocument/definition` (and `declaration`) | locals and parameters (`HLocal.span`), functions, methods and associated fns, structs/enums (also through `Self`), fields (field access, struct literal and struct pattern fields), enum variants, consts, extern fns, imports |
-| `textDocument/references`, `documentHighlight` | every occurrence of the symbol in the file (highlight marks writes) |
-| `textDocument/prepareRename`, `rename` | locals, parameters (not `self`), top-level items, fields, methods, variants, within the file; `Self` is left alone; shorthand `P { x }` / `let P { x } = p` is expanded (`P { y: x }` or `P { x: y }`); keywords, built-in type names, `self`/`Self`/`_` and invalid identifiers are refused. A rename that would change what a name refers to is refused (`RequestFailed` with the reason): the new name is another item or member of the same type, a parameter declared together with it, a later binding that would hide the renamed symbol at one of its uses (`let a`/`let b`/`a + b`, `a` -> `b`), or the renamed symbol would hide another one where that is used (`x` -> `helper` in a fn calling `helper()`). Extern functions (their name is the C symbol they link against) and `main` (the entry point) cannot be renamed, and nothing can be renamed to `main` |
+| `workspace/didChangeWatchedFiles` | changes to files that are not open (and saves, via `didSave`) re-check only the other open documents that may read files (they contain `import`); an edit (`didChange`) also re-checks, debounced, the open documents whose last analysis loaded the edited one, since imports read the other open documents' unsaved texts |
+| `textDocument/publishDiagnostics` | lexer → parser → resolve → sema, then lowering + linearity + borrow when sema succeeded (only P001–P004 obligations: decisions D-044); code, message (with label, notes and help), range, severity (warnings such as N013 as Warning, notes about ignored `charmi.toml` keys as Information), `relatedInformation` for secondary labels (e.g. L001's "created here"); debounced, at most 50 errors like the driver. Every document is analyzed within its package (spec 7.6): the `charmi.toml` above it gives the source roots its imports resolve in, and a module that is not the package's entry module is checked as a library module (its `main` is not the program's, decisions D-107) |
+| `textDocument/hover` | the definition under the cursor: function signatures (HIR types, e.g. `fn sum(self: &Point) i32`), struct/enum definitions with their **kind** (free / linear, computed as in spec 3), fields, consts with their value, locals and parameters with their HIR type (and "linear value" when it must be consumed); `///` doc comments; also for items of other modules (with the file they are defined in) and modules (`module net.http.client`); otherwise the type of the innermost HIR expression (`HExpr.ty`), or a primitive type's range |
+| `textDocument/definition` (and `declaration`) | locals and parameters (`HLocal.span`), functions, methods and associated fns, structs/enums (also through `Self`), fields (field access, struct literal and struct pattern fields), enum variants, consts, extern fns; across modules: `util.helper`, single-item and on-demand imports, fields and methods of another module's types, and the segments of an `import` (a module goes to the start of its file, an alias to what it names) |
+| `textDocument/references` | every occurrence of the symbol in the file, in the other modules of the document's analysis, and in the other files of its package's source roots (each analyzed on its own, at most 400) |
+| `documentHighlight` | every occurrence of the symbol in the file (highlight marks writes) |
+| `textDocument/prepareRename`, `rename` | locals, parameters (not `self`), top-level items, fields, methods, variants, within the file (an item of another module is refused: rename it in its own file); `Self` is left alone; shorthand `P { x }` / `let P { x } = p` is expanded (`P { y: x }` or `P { x: y }`); keywords, built-in type names, `self`/`Self`/`_` and invalid identifiers are refused. A rename that would change what a name refers to is refused (`RequestFailed` with the reason): the new name is another item or member of the same type, a parameter declared together with it, a later binding that would hide the renamed symbol at one of its uses (`let a`/`let b`/`a + b`, `a` -> `b`), or the renamed symbol would hide another one where that is used (`x` -> `helper` in a fn calling `helper()`). Extern functions (their name is the C symbol they link against) and `main` (the entry point) cannot be renamed, and nothing can be renamed to `main` |
 | `textDocument/documentSymbol` | hierarchical (structs/enums/unions with fields, variants, methods, associated fns and consts; fns; consts; `extern "c"` blocks with their fns; imports; tests), or flat `SymbolInformation` for clients without hierarchical support |
-| `textDocument/completion` | keywords, primitive types, locals in scope at the cursor, `Self`, top-level items; after `.`: fields and methods of a value (`p.`, `self.`, `a.b().`), associated fns / consts / variants of a type (`Point.`); nothing inside comments and strings |
+| `textDocument/completion` | keywords, primitive types, locals in scope at the cursor, `Self`, top-level items; after `.`: fields and methods of a value (`p.`, `self.`, `a.b().`), associated fns / consts / variants of a type (`Point.`); after `import` (also `pub import`): the packages and modules of the search path below the path typed so far (`import net.` → `http`), the items of the module it names that the document can see (`import util.` → `helper`, `Point`; `pub(package)` items only from inside their package, also when the module is not loaded in the analysis) and `*`; directories and files named like keywords are no packages or modules and are not offered (decisions D-109); nothing inside comments and strings |
 | `textDocument/semanticTokens/full` | structs, enums, fields, variants, functions, methods, parameters, variables, namespaces; modifiers `declaration`, `readonly` (`let`, params, consts), `mutable` (`var`), and the Charmi-specific `linear` (linear types and values of linear type) |
 | `$/cancelRequest` | a request that is still queued is answered with `RequestCancelled` (-32800) |
 | `shutdown` / `exit` | exit status 0 after `shutdown`, 1 without it (or on stdin EOF) |
@@ -99,11 +100,15 @@ charmi0/lsp/
 * **Analysis** (`analysis.py`) calls the stage APIs of `docs/internals.md`
   (`parser.parse`, `resolve.resolve`, `sema.check`, `lower.lower_program`,
   `linearity.check_program`, `borrow.check_program`) on a `SourceFile` built
-  from the editor text (its path is the document's path, so later
-  module-relative imports resolve). The stop rules mirror
+  from the editor text (its path is the document's path, so its package's
+  `charmi.toml` and source roots are found from it). The document is the
+  root of the analysis; `is_entry_module` decides `resolve`'s `entry_main`
+  (the package's entry module, or a file in no package), and the other open
+  documents' texts are passed as `overlay`. The stop rules mirror
   `driver.compile_file_stages`; `tests/lsp/test_units.py` checks that the
   published diagnostics equal `charmi0 check`'s for every file in
-  `tests/run` and `tests/reject`. For the editor features, resolve + sema
+  `tests/run` and `tests/reject` (with `driver.Options.entry_main` as the
+  server decides it). For the editor features, resolve + sema
   still run after a syntax error, on the parser's recovered AST, into a scratch
   sink whose errors are not published (they would be cascades). Any Python
   exception in a stage (or a compiler module that fails to import because it is
@@ -121,7 +126,18 @@ charmi0/lsp/
   symbols to those definitions, attaches HIR types (`HLocal.ty`, function
   signatures, struct field types), records `(span, HExpr.ty)` for every HIR
   expression, and replaces AST-level resolutions by the exact ones from HIR
-  (`HLocalRef.local`, `HCall.func`, `HField`, struct literals/patterns). Both
+  (`HLocalRef.local`, `HCall.func`, `HField`, struct literals/patterns).
+  Across modules (phase 2.1): each index belongs to one module (`Index.path`,
+  `Index.scope`); a name that resolves -- through the resolve scope's
+  imports (`resolve.lookup_unqualified`, `m.x`) or the HIR (calls and fields
+  of another module) -- to another module's item gets an *external* `Def`
+  (`Def.path` is that file, keyed by its name range there); an `import`
+  def's `target` is the module or item it names, and the uses of an
+  import without alias are occurrences of the target itself, so references
+  find them in every module. `ProgramIndex` builds the index of every other
+  module of the same analysis on demand (`index_for`), for hover and
+  definition of external defs and for references (`def_key` = file + name
+  range identifies a def across indexes). Both
   passes walk nodes generically (`dataclasses.fields`), so node classes added by
   later phases are traversed without code changes and never crash the index.
   The AST pass recurses over the program's nesting, so it runs under the
@@ -153,6 +169,14 @@ uv run python -m unittest discover -s tests/lsp -t .
   `.`), semantic tokens, partially broken files, a typing simulation, and an
   injected compiler crash (`CHARMI_LSP_INJECT_FAULT=<stage>`) that must yield
   `I001` while definition/hover/completion keep answering from the AST.
+* `tests/lsp/test_packages.py` — a package on disk (`charmi.toml` + `src/`):
+  definition, hover and references across modules (also into a module the
+  document does not import), the refused rename of another module's item,
+  completion after `import` (packages, modules, items, `*`; only the items
+  visible to the document, D-109), no T013 for a
+  non-entry module's `main`, N010 for a wrong `package` line, and an
+  unsaved edit of an open imported module re-checking (and being seen by)
+  the importer.
 * `tests/lsp/test_units.py` — in-process: `LineIndex` (surrogate pairs, `\r\n`,
   clamping), framing over a trickling stream, same diagnostics as `charmi0
   check` over the whole corpus, index sanity over the corpus, unknown AST/HIR
@@ -174,11 +198,13 @@ handy way to poke the server by hand.
 
 ## Limitations
 
-* One file at a time: references and rename stay within the current document
-  (renaming a `pub` item does not update other files that use it, and the
-  rename conflict check only sees this file); diagnostics whose primary span
-  lies in another file (imports, once modules exist) are shown at the top of
-  the document with the real location in `relatedInformation`.
+* Rename stays within the current document (renaming a `pub` item does not
+  update other files that use it, an item of another module is refused, and
+  the rename conflict check only sees this file); diagnostics whose primary
+  span lies in another file (an imported module's syntax error, an N013) are
+  shown at the top of the document with the real location in
+  `relatedInformation`. References outside the analysis cover the package's
+  own source roots, not `[source] path` or `-I` roots.
 * Member completion and AST-level member resolution know the types of
   annotated bindings, struct literals and call results with declared return
   types; anything else needs sema's HIR (available whenever sema did not crash).

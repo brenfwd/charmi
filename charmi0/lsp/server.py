@@ -13,9 +13,13 @@ analysis is stale analyzes it first (and publishes the fresh diagnostics), so
 answers always match the current text.
 
 Saving a document, or a ``.charmi`` file changing on disk, re-checks only
-the *other* open documents that may read files (``import``): the compiler
-analyzes one file, so nothing else can be affected.  After ``shutdown`` no
-analysis runs and nothing but responses is sent.
+the *other* open documents that may read files (``import``).  A document is
+analyzed within its package (spec 7.6): its imports are read from the
+other open documents' texts when they are open (an *overlay*), so an edit
+also re-checks, debounced, the open documents whose last analysis loaded
+the edited one.  References search every module of the analysis and the
+other files of the package's source roots.  After ``shutdown`` no analysis
+runs and nothing but responses is sent.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ DEFAULT_DELAY = 0.2
 MAX_DELAY_MS = 60_000  # larger diagnosticsDelayMs values are clamped
 MAX_WAIT = 3600.0  # seconds; queue.get timeouts are capped (time_t overflow)
 MAX_LOG_CHARS = 20_000  # a longer log message is shortened in the middle
+MAX_REFERENCE_FILES = 400  # package files a references request analyzes at most
 
 TEXT_SYNC_INCREMENTAL = 2
 
@@ -62,6 +67,15 @@ class DocState:
 
     def reads_files(self) -> bool:
         return READS_FILES_RE.search(self.doc.text) is not None
+
+    def loaded(self, real_path: str) -> bool:
+        """True if the last analysis loaded the file ``real_path`` (as one
+        of the program's modules)."""
+        a = self.analysis
+        graph = getattr(getattr(a, "scope", None), "graph", None)
+        if graph is None:
+            return False
+        return real_path in graph.by_real_path
 
 
 class Server:
@@ -393,6 +407,7 @@ class Server:
             if "version" in td:
                 st.doc.version = _version(td.get("version"))
             st.deadline = time.monotonic() + self.delay
+            self.recheck_dependents(uri)
 
     def on_did_close(self, params: dict) -> None:
         uri = _obj(params.get("textDocument")).get("uri")
@@ -425,6 +440,28 @@ class Server:
         if any(isinstance(c, dict) and c.get("uri") not in self.states for c in changes):
             self.recheck_file_readers(exclude=None)
 
+    def recheck_dependents(self, uri: str) -> None:
+        """Schedule a re-check of the other open documents whose analysis
+        loaded ``uri`` (they read its text through the overlay)."""
+        st = self.states.get(uri)
+        if st is None:
+            return
+        real = os.path.realpath(st.doc.path)
+        due = time.monotonic() + self.delay
+        for other_uri, other in self.states.items():
+            if other_uri != uri and other.loaded(real):
+                other.analyzed_text = None
+                if other.deadline is None or other.deadline > due:
+                    other.deadline = due
+
+    def overlay_for(self, uri: str) -> dict[str, str]:
+        """The texts of the open documents other than ``uri``, by real path."""
+        out: dict[str, str] = {}
+        for other_uri, other in self.states.items():
+            if other_uri != uri:
+                out[os.path.realpath(other.doc.path)] = other.doc.text
+        return out
+
     def recheck_file_readers(self, exclude: str | None) -> None:
         """Schedule a re-check of the open documents (but ``exclude``) whose
         analysis may depend on files on disk."""
@@ -446,7 +483,7 @@ class Server:
             return st
         doc = st.doc
         try:
-            a = AN.analyze(doc.path, doc.text, doc.version)
+            a = AN.analyze(doc.path, doc.text, doc.version, self.overlay_for(uri))
         except Exception as exc:  # analyze() guards every stage; this is a last resort
             tb = traceback.format_exc(limit=-50)
             a = AN.Analysis(doc.path, doc.text, doc.version)
@@ -521,7 +558,66 @@ class Server:
         if idx is None:
             return []
         ctx = _obj(params.get("context"))
-        return F.references(idx, st.doc.index, st.doc.uri, offset, bool(ctx.get("includeDeclaration", True)))
+        more = []
+        if idx.occurrence_at(offset) is not None:
+            more = self.package_indexes(st)
+        return F.references(idx, st.doc.index, st.doc.uri, offset, bool(ctx.get("includeDeclaration", True)),
+                            more)
+
+    def package_indexes(self, st: DocState) -> list:
+        """The indexes of the package's other files (its own source roots)
+        that the document's analysis did not load: each analyzed on its own,
+        for references across the package (phase 2.1)."""
+        from .. import project
+
+        a = st.analysis
+        graph = getattr(getattr(a, "scope", None), "graph", None)
+        search = getattr(graph, "search", None)
+        if graph is None or search is None or search.manifest is None:
+            return []
+        covered = set(graph.by_real_path.keys())
+        open_docs: dict[str, DocState] = {}
+        for other in self.states.values():
+            open_docs[os.path.realpath(other.doc.path)] = other
+        out = []
+        files = 0
+        for root in search.own_roots():
+            for dirpath, dirnames, filenames in os.walk(root.dir):
+                dirnames.sort()
+                for fn in sorted(filenames):
+                    if not fn.endswith(project.SOURCE_EXT):
+                        continue
+                    path = os.path.join(dirpath, fn)
+                    real = os.path.realpath(path)
+                    if real in covered or files >= MAX_REFERENCE_FILES:
+                        continue
+                    covered.add(real)
+                    files += 1
+                    idx = self.file_index(path, real, open_docs)
+                    if idx is not None:
+                        out.append(idx)
+        return out
+
+    def file_index(self, path: str, real: str, open_docs: dict) -> object:
+        other = open_docs.get(real)
+        if other is not None:
+            for uri, s2 in self.states.items():
+                if s2 is other:
+                    self.refresh(uri)
+            if other.analysis is not None:
+                return other.analysis.index
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+        try:
+            a = AN.analyze(path, text, None, self.overlay_for(""))
+            return build_index(a)
+        except Exception:
+            self.log("references: cannot index " + path + ":\n" + traceback.format_exc(limit=-20), 2)
+            return None
 
     def on_highlight(self, params: dict):
         st, idx, offset = self.index_and_offset(params)

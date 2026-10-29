@@ -864,8 +864,7 @@ class Checker:
         self.entry = scope
         graph = scope.graph
         if graph is None:
-            graph = R.ModuleGraph(R.default_stdlib())
-            graph.add(scope)
+            graph = R.standalone_graph(scope)
         self.graph = graph
         self.diags = diags
         # (code, file, start, end) of errors that lookups repeated on the
@@ -968,8 +967,16 @@ class Checker:
             self.declare_extern(esym)
         # Only the entry module's `main` is the program's entry point.
         main_sym = self.entry.lookup("main")
-        if main_sym is not None:
+        if main_sym is not None and self.graph.entry_main:
             self.check_main(main_sym)
+        elif main_sym is None and self.graph.entry_main and "main" in self.entry.item_imports:
+            # `import util.main` in the entry module: the program's `main`
+            # must be declared there (D-109), not imported.
+            imp = self.entry.item_imports["main"]
+            self.error("T013", "the program's `main` must be declared in the entry module, not imported",
+                       imp.decl.span, label="imports a `main`",
+                       help="declare `pub fn main() i32 { ... }` in the entry module and call the imported "
+                            "function from it (decisions D-016, D-109)")
         self.check_extern_names()
         # 4. bodies
         for fsym in self.fn_order:
@@ -1128,13 +1135,17 @@ class Checker:
             et = self.create_enum(init, sym)
             return R.ConstValue("type", T.TYPE, type_value=et)
         if self.is_type_like(init, owner, None):
-            if decl.ty is not None:
-                self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
             t = self.eval_type(init, owner, None)
             if is_err(t):
+                # Also a name whose evaluation failed (a T018 cycle): not
+                # known to be a type, so no T015 for an annotation (D-109).
                 return R.ConstValue("error", ERR)
+            if decl.ty is not None:
+                self.error("T015", "type annotations on type constants are not supported", decl.ty.span)
             if self.exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope:
                 self.mark_exported(t)  # `pub const Alias = Hidden` names it for other modules
+            elif self.package_exports(sym) and isinstance(t, (T.StructType, T.EnumType)) and t.module is self.scope:
+                self.mark_package_exported(t)
             return R.ConstValue("type", T.TYPE, type_value=t)
         bc = BodyChecker(self, None, None, owner, True)
         return bc.const_value(decl)
@@ -1155,6 +1166,7 @@ class Checker:
         if not isinstance(t, (T.StructType, T.EnumType)) or t.exported:
             return
         t.exported = True
+        self.mark_package_exported(t)
         for asym in self.struct_assoc_order.get(t.uid, []):
             if isinstance(asym, R.ConstSymbol) and asym.is_pub and asym.value is not None:
                 inner = asym.value.type_value
@@ -1162,10 +1174,35 @@ class Checker:
                     if inner.module is t.module:
                         self.mark_exported(inner)
 
+    def package_exports(self, sym: R.ConstSymbol) -> bool:
+        """True if the modules of its package can name the const ``sym``:
+        it is ``pub`` or ``pub(package)``, and every type whose body
+        encloses it is package-exported (D-104)."""
+        if not sym.is_pub and not sym.pub_package:
+            return False
+        owner = sym.owner
+        if isinstance(owner, (T.StructType, T.EnumType)):
+            return owner.package_exported
+        return True
+
+    def mark_package_exported(self, t: T.Type) -> None:
+        """``t`` can be named in its package, and so can the types its
+        ``pub`` / ``pub(package)`` associated consts name (D-104)."""
+        if not isinstance(t, (T.StructType, T.EnumType)) or t.package_exported:
+            return
+        t.package_exported = True
+        for asym in self.struct_assoc_order.get(t.uid, []):
+            if isinstance(asym, R.ConstSymbol) and (asym.is_pub or asym.pub_package) and asym.value is not None:
+                inner = asym.value.type_value
+                if asym.value.kind == "type" and isinstance(inner, (T.StructType, T.EnumType)):
+                    if inner.module is t.module:
+                        self.mark_package_exported(inner)
+
     def create_struct(self, node: ast.StructType, sym: R.ConstSymbol) -> T.StructType:
         st = T.StructType(name=sym.qual_name, declared_linear=node.is_linear,
                           span=sym.name_span, module=self.scope, pub_destructure=node.pub_destructure,
-                          exported=self.exports(sym))
+                          exported=self.exports(sym), package_destructure=node.package_destructure,
+                          package_exported=self.package_exports(sym))
         sym.struct = st
         sym.value = R.ConstValue("type", T.TYPE, type_value=st)
         self.structs.append(st)
@@ -1188,7 +1225,7 @@ class Checker:
             if is_never(fty):
                 self.error("T020", f"field `{f.name}` cannot have type `never`", f.ty.span)
                 fty = ERR
-            st.fields.append(T.StructField(f.name, fty, f.name_span, f.is_pub))
+            st.fields.append(T.StructField(f.name, fty, f.name_span, f.is_pub, f.pub_package))
         return st
 
     def collect_assoc(self, owner: T.Type, assoc: dict[str, object], decls: list[ast.Item], what: str,
@@ -1226,7 +1263,8 @@ class Checker:
         decisions D-067).  Variant names and associated item names share one
         namespace (N002)."""
         et = T.EnumType(name=sym.qual_name, declared_linear=node.is_linear, span=sym.name_span,
-                        module=self.scope, pub_destructure=node.pub_destructure, exported=self.exports(sym))
+                        module=self.scope, pub_destructure=node.pub_destructure, exported=self.exports(sym),
+                        package_destructure=node.package_destructure, package_exported=self.package_exports(sym))
         sym.enum = et
         sym.value = R.ConstValue("type", T.TYPE, type_value=et)
         self.enums.append(et)
@@ -1358,9 +1396,48 @@ class Checker:
     # -- modules and visibility (decisions D-085, D-086) ---------------------
 
     def visible(self, sym: R.Symbol) -> bool:
-        """A ``pub`` symbol is visible everywhere, any other one only in its
-        own module (the current module, D-086)."""
-        return sym.is_pub or sym.module is None or sym.module is self.scope
+        """A ``pub`` symbol is visible everywhere, a ``pub(package)`` one in
+        the modules of its package directory, any other one only in its own
+        module (the current module; D-086, D-104)."""
+        return R.visible_from(sym, self.scope)
+
+    def lookup_name(self, name: str, span: Span | None) -> R.Symbol | None:
+        """The module-level symbol the unqualified ``name`` denotes in the
+        current module: its declarations and module imports, then its
+        single-item imports, then its on-demand imports (Java rules,
+        D-105); None if there is none.  A name two on-demand imports supply
+        is N012 at ``span`` (once; a probe passes None) and an
+        ``ErrorSymbol``, so its uses are silently erroneous."""
+        cands = R.lookup_unqualified(self.scope, name)
+        if len(cands) == 0:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        if span is not None:
+            self.report_ambiguous(name, cands, span)
+        return R.ErrorSymbol(name, cands[0].name_span, cands[0].decl)
+
+    def report_ambiguous(self, name: str, cands: list[R.Symbol], span: Span) -> None:
+        """N012: ``name`` is supplied by two on-demand imports (D-105)."""
+        parts: list[str] = []
+        secondary: list[Label] = []
+        for c in cands:
+            parts.append(f"{R.star_source(self.scope, c)} ({R.symbol_origin(c)})")
+            if isinstance(c, R.ImportSymbol) and c.target is not None:
+                secondary.append(Label(c.decl.span, f"supplies module `{c.target.module_path}`"))
+            else:
+                secondary.append(Label(c.name_span, f"`{name}` defined here"))
+        first = cands[0]
+        source = R.symbol_origin(first)
+        hint = f"`{name}`"
+        if isinstance(first, R.ImportSymbol) and first.target is not None:
+            hint = f"`{first.target.module_path}`"
+        elif first.module is not None:
+            hint = f"`{first.module.module_path}.{name}`"
+        self.report_once("N012", f"`{name}` is ambiguous: it is supplied by " + " and by ".join(parts), span,
+                         label="ambiguous name", secondary=secondary,
+                         help=f"import the one you mean by name, e.g. `import {hint[1:len(hint) - 1]}` for the "
+                              f"{source} (a single-item import shadows on-demand ones; decisions D-105)")
 
     def import_of(self, e: ast.Expr, scope: R.LocalScope | None) -> R.ImportSymbol | None:
         """The import a module path names, or None if ``e`` is not one: a
@@ -1372,9 +1449,14 @@ class Checker:
         if isinstance(e, ast.Name):
             if scope is not None and scope.lookup(e.ident) is not None:
                 return None
-            sym = self.scope.lookup(e.ident)
+            sym = self.lookup_name(e.ident, e.span)
             if isinstance(sym, R.ImportSymbol):
                 return sym
+            if isinstance(sym, R.ErrorSymbol):
+                # An ambiguous name (N012 reported) or a failed single-item
+                # import used as a path: like an unresolved import, so
+                # everything under it is silently ERR (D-105, D-109).
+                return R.ImportSymbol(sym.name, sym.name_span, sym.decl)
             return None
         if isinstance(e, ast.Field):
             base = self.import_of(e.base, scope)
@@ -1398,26 +1480,34 @@ class Checker:
             return None
         sym = target.lookup(name)
         if sym is None:
-            decl = isym.decl
-            assert isinstance(decl, ast.ImportDecl)
-            self.report_once("N001", f"cannot find `{name}` in module `{R.import_text(decl)}`", name_span,
+            self.report_once("N001", f"cannot find `{name}` in module `{target.module_path}`", name_span,
                              label="not found in this module")
             return None
         self.check_visible(sym, isym, name_span)
         return sym
 
     def check_visible(self, sym: R.Symbol, isym: R.ImportSymbol, span: Span) -> None:
-        """N007 for a private item of another module (D-086)."""
+        """N007 for a private (or package-private) item of another module
+        (D-086, D-104)."""
         if self.visible(sym):
             return
-        decl = isym.decl
-        assert isinstance(decl, ast.ImportDecl)
+        target = isym.target
+        mpath = R.import_text(isym.decl) if isinstance(isym.decl, ast.ImportDecl) else isym.name
+        if target is not None:
+            mpath = target.module_path
         path = "its module"
         if sym.module is not None:
             path = f"`{sym.module.path}`"
-        self.report_once("N007", f"`{sym.name}` is private to module `{R.import_text(decl)}`", span,
+        if sym.pub_package and sym.module is not None:
+            self.report_once("N007", f"`{sym.name}` is visible only in package `{R.package_label(sym.module)}`",
+                             span, label="package-private item",
+                             help=f"declare it `pub` in {path} to use it from other packages (decisions D-104)",
+                             secondary=[Label(sym.name_span, f"`{sym.name}` defined here")])
+            return
+        self.report_once("N007", f"`{sym.name}` is private to module `{mpath}`", span,
                          label="private item",
-                         help=f"declare it `pub` in {path} to use it from other modules (decisions D-086)",
+                         help=f"declare it `pub` (or `pub(package)`) in {path} to use it from other modules "
+                              "(decisions D-086, D-104)",
                          secondary=[Label(sym.name_span, f"`{sym.name}` defined here")])
 
     def check_assoc_visible(self, owner: T.Type, asym: R.Symbol, span: Span) -> None:
@@ -1428,6 +1518,12 @@ class Checker:
         path = "its module"
         if asym.module is not None:
             path = f"`{asym.module.path}`"
+        if asym.pub_package and asym.module is not None:
+            self.report_once("N007", f"`{owner}.{asym.name}` is visible only in package "
+                             f"`{R.package_label(asym.module)}`", span, label="package-private item",
+                             help=f"declare it `pub` in {path} to use it from other packages (decisions D-104)",
+                             secondary=[Label(asym.name_span, f"`{asym.name}` defined here")])
+            return
         self.report_once("N007", f"`{owner}.{asym.name}` is private to the module that defines `{owner}`", span,
                          label="private item",
                          help=f"declare it `pub` in {path} to use it from other modules (decisions D-086)",
@@ -1439,12 +1535,22 @@ class Checker:
         are visible only where the enum is (D-086, D-089)."""
         if not isinstance(et, T.EnumType) or et.builtin != "" or et.exported or not self.foreign(et):
             return
+        if et.package_exported and isinstance(et.module, R.ModuleScope) and R.same_package(et.module, self.scope):
+            return
         path = "its module"
         if isinstance(et.module, R.ModuleScope):
             path = f"`{et.module.path}`"
         secondary: list[Label] = []
         if et.span is not None:
             secondary.append(Label(et.span, f"`{et}` defined here"))
+        if et.package_exported and isinstance(et.module, R.ModuleScope):
+            self.report_once("N007", f"variant `.{name}` of `{et}` cannot be used here: the enum is visible only "
+                             f"in package `{R.package_label(et.module)}`", span,
+                             label="variant of a package-private enum",
+                             help=f"declare `{et}` `pub` in {path} to use its variants from other packages "
+                                  "(decisions D-104)",
+                             secondary=secondary)
+            return
         self.report_once("N007", f"variant `.{name}` of `{et}` cannot be used here: the enum is private to its "
                          "module", span, label="variant of a private enum",
                          help=f"declare `{et}` `pub` in {path} to use its variants from other modules "
@@ -1459,8 +1565,12 @@ class Checker:
         return False
 
     def field_visible(self, st: T.StructType, idx: int) -> bool:
-        """Struct fields are private to the defining module unless `pub` (D-086)."""
-        return st.fields[idx].is_pub or not self.foreign(st)
+        """Struct fields are private to the defining module unless `pub`
+        (D-086), or `pub(package)` and seen from its package (D-104)."""
+        f = st.fields[idx]
+        if f.is_pub or not self.foreign(st):
+            return True
+        return f.pub_package and isinstance(st.module, R.ModuleScope) and R.same_package(st.module, self.scope)
 
     def report_private_field(self, st: T.StructType, idx: int, span: Span) -> None:
         f = st.fields[idx]
@@ -1470,6 +1580,13 @@ class Checker:
         secondary = []
         if f.span is not None:
             secondary.append(Label(f.span, f"`{f.name}` declared here"))
+        if f.pub_package and isinstance(st.module, R.ModuleScope):
+            self.error("N008", f"field `{f.name}` of `{st}` is visible only in package "
+                       f"`{R.package_label(st.module)}`", span, label="package-private field",
+                       help=f"declare it `pub {f.name}: ...` in {path} to use it from other packages "
+                            "(decisions D-104)",
+                       secondary=secondary)
+            return
         self.error("N008", f"field `{f.name}` of `{st}` is private", span, label="private field",
                    help=f"only code in {path} can use it; declare it `pub {f.name}: ...` there to read it from "
                         "other modules (decisions D-086)",
@@ -1477,7 +1594,7 @@ class Checker:
 
     def symbol_type(self, sym: R.Symbol, span: Span, text: str) -> T.Type:
         """The type a module-level symbol names (``util.Point``), or ERR
-        after N005 / N010."""
+        after N005 / N014."""
         if isinstance(sym, R.ConstSymbol):
             v = self.eval_const(sym, span)
             if v.kind == "type" and v.type_value is not None:
@@ -1487,8 +1604,10 @@ class Checker:
             self.error("N005", f"expected a type, found constant `{text}`", span, label="not a type")
             return ERR
         if isinstance(sym, R.ImportSymbol):
-            self.error("N010", f"expected a type, found module `{text}`", span, label="a module",
+            self.error("N014", f"expected a type, found module `{text}`", span, label="a module",
                        help=f"name an item of the module: `{text}.Name` (decisions D-086)")
+            return ERR
+        if isinstance(sym, R.ErrorSymbol):
             return ERR
         self.error("N005", f"expected a type, found function `{text}`", span, label="not a type")
         return ERR
@@ -1514,7 +1633,7 @@ class Checker:
                     return None
             if name == "Self" and owner is not None:
                 return owner
-            sym = self.scope.lookup(name)
+            sym = self.lookup_name(name, e.span)
             if isinstance(sym, R.ConstSymbol):
                 v = self.eval_const(sym, e.span)
                 if v.kind == "type":
@@ -1563,7 +1682,7 @@ class Checker:
             return True
         if name == "Self" and owner is not None:
             return True
-        if self.scope.lookup(name) is not None:
+        if self.lookup_name(name, None) is not None:
             return True
         return name in T.PRIMITIVES
 
@@ -1791,7 +1910,9 @@ class Checker:
         if name == "Self":
             if owner is not None:
                 return owner
-        sym = self.scope.lookup(name)
+        sym = self.lookup_name(name, span)
+        if isinstance(sym, R.ErrorSymbol):
+            return ERR
         if isinstance(sym, R.ConstSymbol):
             v = self.eval_const(sym, span)
             if v.kind == "type" and v.type_value is not None:
@@ -2082,15 +2203,31 @@ class BodyChecker:
         rule 4, 7.3; decisions D-087, superseding D-011)."""
         if isinstance(st, (T.StructType, T.EnumType)) and st.pub_destructure:
             return True
+        if (isinstance(st, (T.StructType, T.EnumType)) and st.package_destructure
+                and isinstance(st.module, R.ModuleScope) and R.same_package(st.module, self.c.scope)):
+            return True  # `pub(package) destructure` (D-104)
         return not self.c.foreign(st)
+
+    def owner_where(self, st: T.Type) -> str:
+        """Where ``st`` may be taken apart, for L007 messages: "its defining
+        module", or "its package" for a ``pub(package) destructure`` type."""
+        if isinstance(st, (T.StructType, T.EnumType)) and st.package_destructure:
+            return "its package"
+        return "its defining module"
 
     def defining_module_help(self, st: T.Type, what: str) -> str:
         """``what``: the operation, e.g. "destructure `Ticket`"."""
         path = "its defining module"
         if isinstance(st, (T.StructType, T.EnumType)) and isinstance(st.module, R.ModuleScope):
             path = f"`{st.module.path}`"
+        if (isinstance(st, (T.StructType, T.EnumType)) and st.package_destructure
+                and isinstance(st.module, R.ModuleScope)):
+            return (f"only code in package `{R.package_label(st.module)}` may {what} (it is `pub(package) "
+                    "destructure`); call one of its consuming methods, or declare the type `pub destructure` "
+                    "to allow it in every module (decisions D-087, D-104)")
         return (f"only code in {path} may {what}; call one of its consuming methods, or declare the type "
-                "`pub destructure` there to allow it in every module (decisions D-087)")
+                "`pub destructure` (or `pub(package) destructure`) there to allow it in every module (or "
+                "package) (decisions D-087, D-104)")
 
     # -- entry points --------------------------------------------------------
 
@@ -2398,7 +2535,7 @@ class BodyChecker:
             if (isinstance(cur, hir.HField) and isinstance(base_ty, T.StructType) and T.is_linear(base_ty)
                     and not self.owns(base_ty)):
                 self.error("L007", f"cannot move field `{cur.name}` out of linear type `{base_ty}` outside "
-                           f"its defining module", h.span, label="field moved out here",
+                           f"{self.owner_where(base_ty)}", h.span, label="field moved out here",
                            help=self.defining_module_help(base_ty, f"move fields out of `{base_ty}`"))
                 return False
             if (isinstance(cur, hir.HIndex) and isinstance(base_ty, T.ArrayType)
@@ -2632,7 +2769,7 @@ class BodyChecker:
         if name == "Self" and self.owner is not None:
             self.error("N006", "expected a value, found type `Self`", e.span, label="this is a type")
             return self.err_expr(e.span)
-        sym = self.c.scope.lookup(name)
+        sym = self.c.lookup_name(name, e.span)
         if sym is not None:
             return self.symbol_value(sym, e.span, name)
         if name in T.PRIMITIVES:
@@ -2655,7 +2792,7 @@ class BodyChecker:
                             "(`extern \"c\" fn` types) arrive in phase 6 (decisions D-090)")
             return self.err_expr(span)
         if isinstance(sym, R.ImportSymbol):
-            self.error("N010", f"expected a value, found module `{text}`", span, label="a module",
+            self.error("N014", f"expected a value, found module `{text}`", span, label="a module",
                        help=f"name an item of the module: `{text}.name` (decisions D-086)")
             return self.err_expr(span)
         return self.err_expr(span)
@@ -2812,7 +2949,7 @@ class BodyChecker:
             return self.check_dot_variant(callee.ident, e.args, e.span, callee.span, expected)
         if isinstance(callee, ast.Name):
             entry = self.scope.lookup(callee.ident)
-            sym = self.c.scope.lookup(callee.ident)
+            sym = self.c.lookup_name(callee.ident, callee.span)
             if entry is None and sym is None and callee.ident in BUILTIN_VARIANTS:
                 return self.check_builtin_ctor(callee.ident, e.args, e.span, callee.span, expected)
             if entry is None and isinstance(sym, R.FnSymbol):
@@ -3024,7 +3161,7 @@ class BodyChecker:
         those expressions where the closure is written."""
         entry = self.scope.lookup(cap.name)
         if not is_value_entry(entry):
-            if entry is None and self.c.scope.lookup(cap.name) is None:
+            if entry is None and self.c.lookup_name(cap.name, None) is None:
                 self.error("N001", f"cannot find value `{cap.name}` in this scope", name_span, label="not found")
             else:
                 self.error("T027", f"`{cap.name}` is not a local variable, so it cannot be captured", name_span,
@@ -3853,7 +3990,7 @@ class BodyChecker:
         """``Some``/``None``/``Ok``/``Err`` not shadowed by a local or item."""
         if name not in BUILTIN_VARIANTS:
             return False
-        return self.scope.lookup(name) is None and self.c.scope.lookup(name) is None
+        return self.scope.lookup(name) is None and self.c.lookup_name(name, None) is None
 
     def variant_display(self, et: T.Type, k: int) -> str:
         vname = T.variant_name(et, k)
@@ -5258,9 +5395,12 @@ class BodyChecker:
                 self.expr_infer(fi.value)
             return self.err_expr(e.span)
         private: list[str] = []
+        n_module_private = 0  # blocking fields private to the module (not `pub(package)`)
         for i in range(len(st.fields)):
             if not self.c.field_visible(st, i):
                 private.append("`" + st.fields[i].name + "`")
+                if not st.fields[i].pub_package:
+                    n_module_private += 1
         if len(st.fields) == 0 and self.c.foreign(st):
             # A struct without fields counts as having a private one, so a
             # capability token `linear struct {}` cannot be minted by other
@@ -5276,10 +5416,19 @@ class BodyChecker:
             # fields is built by its own module's functions only.
             plural = "s" if len(private) > 1 else ""
             verb = "are" if len(private) > 1 else "is"
-            self.error("N008", f"cannot construct `{st}` outside its module: field{plural} "
-                       f"{', '.join(private)} {verb} private", e.ty.span, label="has private fields",
+            # Outside its module if a module-private field blocks it (even
+            # inside the package), else outside its package (D-104, D-109).
+            where = "its module"
+            what = "private"
+            if n_module_private == 0:
+                where = "its package"
+                what = "not visible here"
+            elif n_module_private < len(private):
+                what = "not visible here"
+            self.error("N008", f"cannot construct `{st}` outside {where}: field{plural} "
+                       f"{', '.join(private)} {verb} {what}", e.ty.span, label="has private fields",
                        help=f"call a constructor function of `{st}`, or declare every field `pub` "
-                            "(decisions D-086)")
+                            "(decisions D-086, D-104)")
             for fi in e.fields:
                 self.expr_infer(fi.value)
             return self.err_expr(e.span)
@@ -6162,14 +6311,19 @@ class BodyChecker:
     def check_bind_pat(self, p: ast.BindPat, ty: T.Type, mode: str) -> hir.HPattern:
         """A bare name: a constant or a built-in variant in scope is that
         constant / variant pattern (``MAX``, ``None``; D-040), anything else
-        binds a new name."""
+        binds a new name.  A name that two on-demand imports supply, one of
+        them a constant, is N012 (with either import alone it would be a
+        constant pattern; D-109), and a failed single-item import is an
+        erroneous pattern: neither silently binds."""
         name = p.name
         entry = self.scope.lookup(name)
         const_v: R.ConstValue | None = None
         if isinstance(entry, R.ConstValue):
             const_v = entry
         elif entry is None:
-            sym = self.c.scope.lookup(name)
+            if self.pattern_name_is_error(name, p.span):
+                return hir.HPatWild(p.span, ERR)
+            sym = self.c.lookup_name(name, None)
             if isinstance(sym, R.ConstSymbol):
                 const_v = self.c.eval_const(sym, p.span)
             elif sym is None and name in BUILTIN_VARIANTS:
@@ -6196,6 +6350,25 @@ class BodyChecker:
                             "instead (decisions D-086)")
         local = self.pattern_local(name, self.binding_type(ty, mode), p.span)
         return hir.HPatBind(p.span, ty, local)
+
+    def pattern_name_is_error(self, name: str, span: Span | None) -> bool:
+        """True if the bare pattern ``name`` (not a local) cannot bind: a
+        failed single-item import (its error was reported), or a name two
+        on-demand imports supply when one of them is a constant -- N012 at
+        ``span`` (a probe passes None; D-109).  Ambiguous names that are
+        all non-constants still bind, as with either import alone."""
+        cands = R.lookup_unqualified(self.c.scope, name)
+        if len(cands) == 1:
+            return isinstance(cands[0], R.ErrorSymbol)
+        if len(cands) < 2:
+            return False
+        has_const = False
+        for c in cands:
+            if isinstance(c, R.ConstSymbol):
+                has_const = True
+        if has_const and span is not None:
+            self.c.report_ambiguous(name, cands, span)
+        return has_const
 
     def const_pattern(self, v: R.ConstValue, name: str, span: Span, ty: T.Type) -> hir.HPattern:
         if v.kind == "error":
@@ -6381,7 +6554,7 @@ class BodyChecker:
             return hir.HPatWild(span, ERR)
         if (mode == "value" and isinstance(ty, T.EnumType) and ty.builtin == "" and T.is_linear(ty)
                 and not self.owns(ty)):
-            self.error("L007", f"cannot destructure linear enum `{ty}` outside its defining module", span,
+            self.error("L007", f"cannot destructure linear enum `{ty}` outside {self.owner_where(ty)}", span,
                        label="destructured here",
                        help=self.defining_module_help(ty, f"match `{ty}` by value")
                        + "; match on a reference (`match &x`) to inspect it (D-070)")
@@ -6434,7 +6607,7 @@ class BodyChecker:
             self.bind_error_names(p)
             return hir.HPatWild(p.span, ERR)
         if mode == "value" and T.is_linear(st) and not self.owns(st):
-            self.error("L007", f"cannot destructure linear type `{st}` outside its defining module",
+            self.error("L007", f"cannot destructure linear type `{st}` outside {self.owner_where(st)}",
                        p.span, label="destructured here",
                        help=self.defining_module_help(st, f"destructure `{st}`"))
         n = len(st.fields)
@@ -6471,9 +6644,11 @@ class BodyChecker:
         """Bind the names of a rejected pattern with type ERR so that later uses
         do not cascade into N001."""
         if isinstance(p, ast.BindPat):
-            if self.scope.lookup(p.name) is None and self.c.scope.lookup(p.name) is None and p.name in BUILTIN_VARIANTS:
+            if self.scope.lookup(p.name) is None and self.c.lookup_name(p.name, None) is None and p.name in BUILTIN_VARIANTS:
                 return
-            if self.scope.lookup(p.name) is None and isinstance(self.c.scope.lookup(p.name), R.ConstSymbol):
+            if self.scope.lookup(p.name) is None and isinstance(self.c.lookup_name(p.name, None), R.ConstSymbol):
+                return
+            if self.scope.lookup(p.name) is None and self.pattern_name_is_error(p.name, None):
                 return
             self.scope.define(p.name, self.new_local(p.name, ERR, False, p.span))
         elif isinstance(p, ast.StructPat):
