@@ -354,3 +354,36 @@ class CoalesceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ERROR_SETS = """\
+const DigitError = enum { BadDigit(u8), Empty }
+fn parse(s: []u8) !u32 {
+    if s.len == 0 { return Err(DigitError.Empty) }
+    if s.len > 4 { return Err(error.Huge) }
+    Ok(1)
+}
+fn use(s: []u8) u32 {
+    let r = parse(s)
+    match r {
+        Ok(v) => v,
+        Err(e) => match e { .BadDigit(_) => 1, .Empty => 2, .Huge => 3 },
+    }
+}
+pub fn main() i32 { 0 }
+"""
+
+
+class ErrorSetHoverTest(unittest.TestCase):
+    """Phase 3c (decisions D-124): hovers show inferred error sets with their
+    variants, like the compiler's diagnostics."""
+
+    def test_hover_shows_the_variants(self):
+        from charmi0.lsp import features
+        a = analysis.analyze("e.charmi", ERROR_SETS)
+        idx = index.build_index(a)
+        li = LineIndex(ERROR_SETS)
+        h = features.hover(idx, li, ERROR_SETS.index("r = parse"))
+        self.assertIn("let r: parse.Error { BadDigit, Empty, Huge }!u32", h["contents"]["value"])
+        h = features.hover(idx, li, ERROR_SETS.index("parse(s)\n"))
+        self.assertIn("fn parse(s: []u8) parse.Error { BadDigit, Empty, Huge }!u32", h["contents"]["value"])

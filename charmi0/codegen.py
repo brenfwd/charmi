@@ -1353,7 +1353,12 @@ class FunctionGen:
                 args.append(self.operand(op))
             else:
                 args.append(self.variadic_arg(op))
-        result = self.builder.call(llfn, args)
+        attrs: tuple[str, ...] = ()
+        if isinstance(ret, T.NeverType):
+            # The call site says so too: an indirect call's callee is a
+            # value, and the `unreachable` after it relies on this (D-125).
+            attrs = ("noreturn",)
+        result = self.builder.call(llfn, args, attrs=attrs)
         if sret:
             if inst.dest is not None and not sret_direct and sret_slot is not None:
                 self.copy_memory(self.place_address(inst.dest), sret_slot, ret, False)

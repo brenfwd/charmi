@@ -24,6 +24,7 @@ source text
       # scope.graph.modules lists them all, entry first (phase 2d); search
       # defaults to search_path_for_file(module.path, [], stdlib)
   sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # every module of scope.graph; uses patterns.py
+      # resolves every inferred error set `f.Error` (phase 3c, D-124)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
   linearity.check_program(prog: cir.Program, diags) -> None
   borrow.check_program(prog: cir.Program, diags) -> None
@@ -98,6 +99,11 @@ emitted. The **line** of the primary span is part of the test contract
 | T028 | sema | the `??` token whose left operand is not a `?T` (an `E!T`, an integer, a `&?T`, ...), with a secondary label at the left operand (D-111) |
 | T029 | sema | the `break` keyword / `continue` in a `while` condition, outside a loop of the condition's own (D-112) |
 | T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
+| T030 | sema (`Checker.add_set_variant`, while resolving) | the contribution (`?`, the widened value, `error.Name`) that brings a second variant of one name with another payload into an inferred error set, with a note naming the first (D-124) |
+| T031 | sema (`Checker.ensure_error_set` / `report_t031`) | the use that needs the variants of an inferred error set while the body of its function (or of one it takes errors from) is being checked: the call, the type expression, the parameter, the pattern's `match`, the `error.Name` / `.Name` / variant pattern (`BodyChecker.set_unknown`); once per set and body (`Checker.t031_reported`), notes naming the chain of sets and of early body checks, secondary labels at each link (D-124, D-126) |
+| L007 (widening) | sema (`BodyChecker.widen_error`) | the `?` / the widened value / the returned call when a linear enum of another module (not `pub destructure`) is widened into an inferred error set (D-124) |
+| N007 (widening) | sema (`BodyChecker.widen_error`) | the `?` / the widened value / the returned call when an enum whose variants this module cannot use (`Checker.variants_visible`: a private enum of another module, a package-private one of another package) is widened into an inferred error set (D-126) |
+| T015 (`f.Error`) | sema (`Checker.error_set_nameable`) | the `f.Error` path in a struct field, enum payload, module / associated constant (annotation or value) or extern declaration, once per span (D-124, D-126) |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm |
 | L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068) |
 | L009 (called twice) | linearity | the call of a linear closure that was already consumed (`Function.callable_once`), with a label at the consuming use (D-092) |
@@ -458,6 +464,51 @@ resolve can reject them with a helpful N009.
   `place_mutability` / `unique_reason`), `simple_place` accepts a local
   index for `op=`.  `check_for_range` gives constant-bound counters the
   type `Range(T, lo, hi)` (`HFor.var_ty`).
+* Phase 3c (D-124): inferred error sets.  `declare_fn_in_module` gives a
+  `!T` return type `Result(T, f.Error)` (`inferred_result_type`); the set
+  is `Checker.get_error_set(sym)` -- an `EnumType` with `error_set` =
+  `types.ErrorSetInfo` (owner `FnSymbol`, `sources`, `resolved`,
+  `has_error`), made on first use, kept on `FnSymbol.error_set` and in
+  `Checker.error_sets` / `enums`.  `eval_type` makes `!T` elsewhere T015;
+  `f.Error` is `eval_error_set_type` (`path_fn_symbol` finds `parse`,
+  `util.parse`, `Parser.next`; N004 for a fn without `!T`; T015 outside
+  signatures and bodies, `error_set_nameable`: also in every constant
+  evaluated before `Checker.sigs_declared`, and in extern declarations,
+  `in_extern_sig`), `type_path` returns it too (after the same check).  The body adds to its
+  own set (`BodyChecker.own_error_set`): `check_try` widens the operand's
+  error, `coerce` widens an error enum or set into the own set
+  (`widens_into`) and an `E!T` into `S!T` (`widens_result_into`) --
+  `widen_error` records the source (`ErrorSetInfo.add_source`), checks N007
+  for an enum whose variants are not visible here and L007 for a linear
+  foreign enum, and builds `hir.HErrWiden`; `error.Name`
+  (`is_error_name`: no local or item `error` in scope; `check_error_name`)
+  and `.Name` against the own set (`check_dot_variant`) build
+  `hir.HErrorName`; patterns `error.Name` are `check_error_name_pat`.
+  Bodies are checked in `fn_order`, but every use of a set first resolves
+  it (`Checker.ensure_error_sets`: the callee signature in
+  `BodyChecker.ensure_signature_sets` from `finish_fn_call` / `fn_value`,
+  parameters and -- without T031 -- the result type at a body's start,
+  types from `BodyChecker.eval_type` / `type_path`, `sets_checkable`
+  before exhaustiveness and irrefutability, `set_unknown` before a variant
+  pattern, `error.Name` or `.Name` looks a variant up):
+  `try_resolve` checks the bodies of the set and its unresolved sources
+  first (`Checker.check_fn_body(sym, need, need_at)`, guarded by
+  `FnSymbol.body_state`; it asserts the signature exists, and keeps the
+  stack of bodies being checked and why in `checking_fns` /
+  `checking_needs` / `checking_needed_at`), then
+  flattens each (`flatten_error_set`, `add_set_variant`: T030) -- the
+  fixpoint of a cycle -- unless a body of the group is being checked: then
+  only `BodyChecker.pending_call` (the call operand of a `?`, a call
+  checked against the own `!T` result type) may use it, anything else is
+  T031 (`report_t031`, from the chain `try_resolve` leaves in
+  `block_chain` / `block_via`); after a T031 the call's arguments are
+  checked against no type, and a `loop` / `match` whose value had an error
+  has an error type (no cascade).  `resolve_all_error_sets` resolves what is left after every body
+  and checks the signatures' sizes (T021).  Sets of functions whose body
+  had errors (`has_error`) report no N004 / T022 / T023 / T016 (no
+  cascade); `as` of a set is T012.  Messages print a set with its
+  variants (`types.error_set_text`); `short_type_name` / `variant_display`
+  use its name (`parse.Error`).
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -542,6 +593,14 @@ resolve can reject them with a helpful N009.
   (with a site when `checked`); a `Range` loop variable is bound by a
   `Cast` of the counter; literal patterns on a `Range` place compare its
   base integer.
+* Phase 3c (D-124): `hir.HErrWiden` is `lower_match(widen_match(e))`: a
+  by-value `HMatch` built on the fly (fresh `$payload` / `$ok` / `$err`
+  HIR locals) with one arm per variant of the source error type, each
+  rebuilding the set's variant of the same name (`set_variant`) with the
+  payload moved; `Result(T, E)` into `Result(T, S)` matches `Ok` / `Err`
+  and widens the error; a source without variants has no arm (the empty
+  match: an infinite loop, D-051).  `hir.HErrorName` is a `MakeEnum` of the
+  variant `set_variant(ty, name)`.
 * Struct and tuple patterns record each `_` part in `Destructure.wild_spans`
   (field index -> the `_`'s span), so a linear part left to `_` is L006 at
   that `_`, once per arm, while the other reads and moves of a match
@@ -816,7 +875,9 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 * Integers: `iN`; `bool`: `i1`; `f32`/`f64`: `float`/`double` (plain IEEE
   ops, ordered compares except `!=` = `une`, no fast-math flags, D-056);
   `void`: `{}` in memory, no value in signatures (void functions return
-  `void`); `never` returns are followed by `unreachable`.
+  `void`); `never` returns are followed by `unreachable`, and every call
+  whose result type is `never` is a `noreturn` call site (also an indirect
+  one, whose callee is a value; D-125).
 * References and raw pointers (also `?*T`, null = `ptr null`): opaque `ptr`.
   String literals (`&[N]u8`, D-055): private constant arrays of N bytes plus
   a NUL; the operand value is a pointer to the first byte.
@@ -990,6 +1051,11 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   built with `--error-format=short`); warning lines carry `// <- N013`
   markers like errors.
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
+  `tests/unit/test_trap_audit.py` is the trap audit (D-125): it compiles
+  every `tests/run` program and example in-process and fails on any
+  `llvm.trap` / `llvm.debugtrap` / `llvm.ubsantrap`, or an `unreachable`
+  that is neither directly after a `noreturn` call nor in a block without
+  predecessors, in codegen's IR and after the `-O0` and `-O2` pipelines.
 
 `run_tests.py` uses `python -m charmi0 check --error-format=short` for reject
 tests and `build` + executing the binary for run tests, runs tests in

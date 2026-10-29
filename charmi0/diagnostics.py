@@ -182,6 +182,8 @@ ERROR_CODES: dict[str, str] = {
     "T027": "invalid closure capture",
     "T028": "`??` needs an option `?T` on its left",
     "T029": "`break`/`continue` in the condition of a `while` loop",
+    "T030": "conflicting variants in an inferred error set",
+    "T031": "inferred error set needed before it is known",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

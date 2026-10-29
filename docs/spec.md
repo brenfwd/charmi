@@ -169,7 +169,7 @@ For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u
 
 ### 3.4 Type equality and coercion
 
-Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`; `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges. All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
+Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`; `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges; inside a function returning `!T`, an error enum or inferred error set (and an `E!T`) to that function's own inferred error set (5.1). All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
 
 ### 3.5 Interfaces
 
@@ -936,8 +936,8 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [ ] `as` restricted to lossless; `try_from`, `truncate`.
 - [ ] Call graph, recursion rejection `P006`, `@recursive(max_depth)` with stack-limit prologue.
 - [ ] Stack-size section parsing and per-entry stack bounds `P007`.
-- [ ] Inferred error sets `!T`.
-- [ ] Remove any remaining runtime traps from codegen; add a test that greps emitted IR for `llvm.trap`/`unreachable` reachable from safe code.
+- [x] Inferred error sets `!T`.
+- [x] Remove any remaining runtime traps from codegen; add a test that greps emitted IR for `llvm.trap`/`unreachable` reachable from safe code.
 
 ### Phase 4: Comptime and macros
 

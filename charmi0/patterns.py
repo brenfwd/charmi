@@ -496,8 +496,8 @@ def ctor_text(ty: T.Type, key: tuple, subs: list[str]) -> str:
         vname = T.variant_name(ty, key[1])
         builtin = isinstance(ty, T.RawPtrType) or (isinstance(ty, T.EnumType) and ty.builtin != "")
         head = vname
-        if not builtin:
-            head = str(ty) + "." + vname
+        if not builtin and isinstance(ty, T.EnumType):
+            head = ty.name + "." + vname  # `parse.Error.TooLong` for an inferred error set (D-124)
         if len(subs) == 0:
             return head
         inner = subs[0]

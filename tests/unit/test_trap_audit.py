@@ -1,0 +1,274 @@
+"""The trap audit (spec 5, 8.3; Phase 3 item 8; decisions D-125).
+
+Safe Charmi code cannot panic or trap, so the LLVM IR charmi0 emits must not
+either: no call to (or declaration of) ``llvm.trap``, ``llvm.debugtrap`` or
+``llvm.ubsantrap``, and every ``unreachable`` instruction is either directly
+after a call to a never-returning function (a ``noreturn`` callee or call
+site: what codegen emits after a call returning ``never``, D-029) or in a
+block no branch reaches (provably dead).  Anything else would let LLVM turn
+a reachable path into undefined behaviour.
+
+``test_every_program`` compiles every program of ``tests/run`` (single
+files with an ``// expect-`` directive, and package directories) and every
+example (``examples/*.charmi``, ``examples/packages/*``), then audits the
+IR codegen produced and the module after LLVM's ``-O0`` and ``-O2``
+pipelines (codegen's IR does not depend on the level; only ``-Os`` and
+``-g`` change it).  ``AuditRuleTests`` checks the audit itself on
+hand-written IR.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import unittest
+
+import llvmlite.binding as llvm
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from charmi0 import codegen, driver, project  # noqa: E402
+from charmi0.diagnostics import Diagnostics  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+TRAP_NAMES = ("llvm.trap", "llvm.debugtrap", "llvm.ubsantrap")
+TERMINATORS = ("br", "switch", "indirectbr", "invoke", "callbr", "catchswitch", "cleanupret", "catchret")
+ATTR_GROUP = re.compile(r"^attributes #(\d+) = \{(.*)\}\s*$", re.MULTILINE)
+CALL_GROUPS = re.compile(r"#(\d+)")
+
+
+def noreturn_groups(text: str) -> set[str]:
+    """The attribute group numbers (``attributes #N = { ... }``) that hold
+    ``noreturn``."""
+    out: set[str] = set()
+    for m in ATTR_GROUP.finditer(text):
+        if re.search(r"\bnoreturn\b", m.group(2)):
+            out.add(m.group(1))
+    return out
+
+
+def is_noreturn_call(ins, groups: set[str], noreturn_fns: set[str]) -> bool:
+    """``ins`` is a call that never returns: its callee is a function
+    declared ``noreturn``, or the call site has ``noreturn``."""
+    if ins.opcode != "call":
+        return False
+    ops = list(ins.operands)
+    if len(ops) > 0:
+        callee = ops[len(ops) - 1]
+        if callee.value_kind == llvm.ValueKind.function and callee.name in noreturn_fns:
+            return True
+    text = str(ins)
+    if re.search(r"\bnoreturn\b", text):
+        return True
+    # Call-site attribute groups follow the argument list: `call void @f() #3`.
+    tail = text[text.rfind(")"):]
+    for g in CALL_GROUPS.findall(tail):
+        if g in groups:
+            return True
+    return False
+
+
+def audit_module(mod, text: str, where: str) -> list[str]:
+    """The trap-audit problems of the parsed module ``mod`` (``text`` is
+    its IR text, for attribute groups)."""
+    problems: list[str] = []
+    groups = noreturn_groups(text)
+    noreturn_fns: set[str] = set()
+    for fn in mod.functions:
+        if fn.name in TRAP_NAMES:
+            problems.append(f"{where}: declares or calls `@{fn.name}`")
+        attrs = b" ".join(fn.attributes).decode("utf-8", "replace")
+        if re.search(r"\bnoreturn\b", attrs):
+            noreturn_fns.add(fn.name)
+    for fn in mod.functions:
+        if fn.is_declaration:
+            continue
+        blocks = list(fn.blocks)
+        targets = []
+        for b in blocks:
+            for ins in b.instructions:
+                if ins.opcode in TERMINATORS:
+                    for o in ins.operands:
+                        if o.value_kind == llvm.ValueKind.basic_block:
+                            targets.append(o)
+        bi = 0
+        while bi < len(blocks):
+            b = blocks[bi]
+            prev = None
+            for ins in b.instructions:
+                if ins.opcode == "call":
+                    ops = list(ins.operands)
+                    if len(ops) > 0 and ops[len(ops) - 1].name in TRAP_NAMES:
+                        problems.append(f"{where}: `@{fn.name}` calls `@{ops[len(ops) - 1].name}`")
+                if ins.opcode == "unreachable":
+                    dead = bi > 0 and not any(t == b for t in targets)
+                    if not dead and (prev is None or not is_noreturn_call(prev, groups, noreturn_fns)):
+                        after = "at the start of its block" if prev is None else f"after `{str(prev).strip()}`"
+                        problems.append(f"{where}: `@{fn.name}` has a reachable `unreachable` {after}")
+                prev = ins
+            bi += 1
+    return problems
+
+
+def audit_ir_text(text: str, where: str) -> list[str]:
+    mod = llvm.parse_assembly(text)
+    return audit_module(mod, str(mod), where)  # LLVM renumbers attribute groups
+
+
+def has_directive(path: str) -> bool:
+    with open(path, encoding="utf-8") as f:
+        return "// expect-" in f.read()
+
+
+def run_programs() -> list[tuple[str, str, str | None]]:
+    """(label, directory to build in, entry file or None for a package) of
+    every program the run tests and the examples build."""
+    out: list[tuple[str, str, str | None]] = []
+    run_dir = os.path.join(ROOT, "tests", "run")
+    for dirpath, dirnames, filenames in os.walk(run_dir):
+        dirnames.sort()
+        if "charmi.toml" in filenames:
+            out.append((os.path.relpath(dirpath, ROOT), dirpath, None))
+            dirnames[:] = []
+            continue
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            if name.endswith(".charmi") and has_directive(path):
+                out.append((os.path.relpath(path, ROOT), dirpath, path))
+    ex = os.path.join(ROOT, "examples")
+    for name in sorted(os.listdir(ex)):
+        if name.endswith(".charmi"):
+            out.append((os.path.join("examples", name), ex, os.path.join(ex, name)))
+    pk = os.path.join(ex, "packages")
+    for name in sorted(os.listdir(pk)):
+        d = os.path.join(pk, name)
+        if os.path.isfile(os.path.join(d, "charmi.toml")):
+            out.append((os.path.join("examples", "packages", name), d, None))
+    return out
+
+
+def unoptimized_ir(directory: str, entry: str | None) -> tuple[str | None, str]:
+    """Codegen's IR of a program (a file, or the package in ``directory``),
+    or None with the diagnostics."""
+    diags = Diagnostics()
+    stdlib = None
+    if os.path.isdir(os.path.join(directory, "std")):
+        stdlib = os.path.join(directory, "std")
+    manifest = None
+    path = entry
+    if entry is None:
+        found = project.find_manifest(directory)
+        if found is None:
+            return None, "no charmi.toml"
+        manifest = project.read_manifest(found, diags)
+        if manifest is None:
+            return None, diags.render("short")
+        sp = project.make_search_path(manifest, "", [], stdlib)
+        path, err = project.entry_module_file(sp)
+        if path == "":
+            return None, err
+    opts = driver.Options(opt_level=0, stdlib=stdlib, manifest=manifest)
+    res = driver.compile_file(path, opts, diags)
+    if res.ir_text is None or diags.has_errors:
+        return None, diags.render("short")
+    return res.ir_text, ""
+
+
+def optimized_ir(ir_text: str, level: int) -> tuple[object, str]:
+    copts = codegen.Options(level)
+    tm = codegen.create_target_machine(copts)
+    mod = codegen.parse_and_verify(ir_text)
+    mod.triple = tm.triple
+    mod.data_layout = str(tm.target_data)
+    codegen.optimize(mod, tm, level, False)
+    return mod, str(mod)
+
+
+class AuditRuleTests(unittest.TestCase):
+    """The audit's rules on hand-written IR."""
+
+    BASE = """
+declare void @exit(i32) noreturn nounwind
+declare void @puts(ptr) nounwind
+"""
+
+    def test_unreachable_after_a_noreturn_call_or_in_a_dead_block_is_allowed(self):
+        ir = self.BASE + """
+define i32 @f(i1 %c) nounwind {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  call void @exit(i32 1)
+  unreachable
+b:
+  ret i32 0
+dead:
+  unreachable
+}
+"""
+        self.assertEqual(audit_ir_text(ir, "t"), [])
+
+    def test_noreturn_call_site_attribute_counts(self):
+        ir = self.BASE + """
+define void @g(ptr %p) nounwind {
+entry:
+  call void %p() #0
+  unreachable
+}
+attributes #0 = { noreturn }
+"""
+        self.assertEqual(audit_ir_text(ir, "t"), [])
+
+    def test_reachable_unreachable_is_reported(self):
+        ir = self.BASE + """
+define i32 @f(i1 %c) nounwind {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  call void @puts(ptr null)
+  unreachable
+b:
+  unreachable
+}
+"""
+        problems = audit_ir_text(ir, "t")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("after `call void @puts(ptr null)`", problems[0])
+        self.assertIn("at the start of its block", problems[1])
+
+    def test_traps_are_reported(self):
+        for name in TRAP_NAMES:
+            arg = "i8 0" if name == "llvm.ubsantrap" else ""
+            decl_arg = "i8" if name == "llvm.ubsantrap" else ""
+            ir = f"""
+declare void @{name}({decl_arg}) cold noreturn nounwind
+define void @f() nounwind {{
+entry:
+  call void @{name}({arg})
+  unreachable
+}}
+"""
+            problems = audit_ir_text(ir, "t")
+            self.assertTrue(any(f"`@{name}`" in p for p in problems), (name, problems))
+
+
+class TrapAuditTests(unittest.TestCase):
+    def test_every_program(self):
+        progs = run_programs()
+        self.assertGreater(len(progs), 100)  # the discovery found the corpus
+        problems: list[str] = []
+        for label, directory, entry in progs:
+            ir, err = unoptimized_ir(directory, entry)
+            if ir is None:
+                problems.append(f"{label}: does not compile\n{err}")
+                continue
+            problems.extend(audit_ir_text(ir, f"{label} (codegen)"))
+            for level in (0, 2):
+                mod, text = optimized_ir(ir, level)
+                problems.extend(audit_module(mod, text, f"{label} -O{level}"))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+
+if __name__ == "__main__":
+    unittest.main()

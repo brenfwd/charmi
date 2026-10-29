@@ -413,6 +413,8 @@ def always_diverges(h: hir.HExpr) -> bool:
     elif isinstance(h, hir.HMakeEnum):
         if h.payload is not None:
             subs = [h.payload]
+    elif isinstance(h, hir.HErrWiden):
+        subs = [h.expr]
     elif isinstance(h, hir.HMatch):
         subs = [h.scrutinee]
     elif isinstance(h, hir.HIndexGet):
@@ -956,6 +958,28 @@ def extern_signature_text(ext: hir.HExtern) -> str:
     return "fn(" + ", ".join(parts) + ") " + str(ext.ret)
 
 
+def variant_shape(name: str, payload: T.Type | None) -> str:
+    """``Name(T)`` / ``Name`` (no payload), quoted, for T030 (D-124)."""
+    if payload is None:
+        return f"`{name}` (no payload)"
+    return f"`{name}({payload})`"
+
+
+def short_type_name(t: T.Type) -> str:
+    """``t`` as written in source: an inferred error set by its name
+    (``parse.Error``), without the variant list ``str`` shows (D-124)."""
+    if isinstance(t, T.EnumType) and t.error_set is not None:
+        return t.name
+    return str(t)
+
+
+def is_error_enum(t: T.Type | None) -> bool:
+    """A type that ``?`` and ``Err(..)`` may widen into an inferred error
+    set: a user enum or another inferred set (spec 5.1: error types are
+    enums; D-124).  Not ``?T`` / ``E!T``, tuples, integers, structs."""
+    return isinstance(t, T.EnumType) and t.builtin == ""
+
+
 def unsupported_reason(e: ast.Node) -> str | None:
     for cls, why in UNSUPPORTED_EXPRS:
         if isinstance(e, cls):
@@ -1026,6 +1050,37 @@ class Checker:
         # order their bodies were checked; numbered for their link names.
         self.closure_fns: list[hir.HFunction] = []
         self.closure_count = 0
+        # Inferred error sets `f.Error` (phase 3c, decisions D-124), in
+        # creation order; resolved on demand and finally in `run`.
+        self.error_sets: list[T.EnumType] = []
+        # (set uid, span start) of T030 errors already reported; (set uid,
+        # body serial) of T031 errors: one per set per body, its other uses
+        # in that body report nothing more (no cascade).
+        self.set_errors_reported: set[tuple[int, str, int]] = set()
+        self.t031_reported: set[tuple[int, int]] = set()
+        # The bodies being checked, outermost first (a body checked early
+        # because another one needs its error set is nested, D-124): each
+        # one's function, serial number, and -- for an early check -- the
+        # set that was needed and the use that needed it (T031 notes).
+        self.checking_fns: list[R.FnSymbol] = []
+        self.checking_serials: list[int] = []
+        self.checking_needs: list[T.EnumType | None] = []
+        self.checking_needed_at: list[Span | None] = []
+        self.body_serial = 0
+        # The set ``try_resolve`` is resolving and the use that needs it (the
+        # reason for the early checks it starts), and the chain of sets it
+        # last found blocked: ``block_chain[0]`` takes errors from
+        # ``block_chain[1]`` (at ``block_via[0]``), ..., the last one's
+        # function is being checked.
+        self.resolve_need: T.EnumType | None = None
+        self.resolve_at: Span | None = None
+        self.block_chain: list[T.EnumType] = []
+        self.block_via: list[Span | None] = []
+        # False until every signature is declared (phase 3): constants,
+        # struct fields and enum payloads cannot name an inferred error set
+        # (T015, D-124); True inside an extern block's signatures (T015).
+        self.sigs_declared = False
+        self.in_extern_sig = False
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -1092,6 +1147,7 @@ class Checker:
             self.declare_fn(fsym)
         for esym in self.extern_order:
             self.declare_extern(esym)
+        self.sigs_declared = True
         # Only the entry module's `main` is the program's entry point.
         main_sym = self.entry.lookup("main")
         if main_sym is not None and self.graph.entry_main:
@@ -1105,9 +1161,12 @@ class Checker:
                        help="declare `pub fn main() i32 { ... }` in the entry module and call the imported "
                             "function from it (decisions D-016, D-109)")
         self.check_extern_names()
-        # 4. bodies
+        # 4. bodies (a body whose inferred error set another body needs is
+        # checked when it is needed; D-124), then the error sets left
+        # unresolved: those of mutually recursive functions
         for fsym in self.fn_order:
-            self.check_fn_body(fsym)
+            self.check_fn_body(fsym, None, None)
+        self.resolve_all_error_sets()
         functions = []
         for fsym in self.fn_order:
             if fsym.hfn is not None:
@@ -1657,14 +1716,23 @@ class Checker:
                          help=f"declare it `pub` in {path} to use it from other modules (decisions D-086)",
                          secondary=[Label(asym.name_span, f"`{asym.name}` defined here")])
 
+    def variants_visible(self, et: T.Type) -> bool:
+        """The current module may use the variants of the enum ``et``: it
+        is not a private enum of another module (or a package-private one
+        of another package; D-086, D-089, D-104)."""
+        if not isinstance(et, T.EnumType) or et.builtin != "" or et.exported or not self.foreign(et):
+            return True
+        if et.package_exported and isinstance(et.module, R.ModuleScope) and R.same_package(et.module, self.scope):
+            return True
+        return False
+
     def check_variant_visible(self, et: T.Type, name: str, span: Span) -> None:
         """N007 for a ``.Variant`` shorthand of an enum that the current
         module cannot name (a private enum of another module): its variants
         are visible only where the enum is (D-086, D-089)."""
-        if not isinstance(et, T.EnumType) or et.builtin != "" or et.exported or not self.foreign(et):
+        if self.variants_visible(et):
             return
-        if et.package_exported and isinstance(et.module, R.ModuleScope) and R.same_package(et.module, self.scope):
-            return
+        assert isinstance(et, T.EnumType)
         path = "its module"
         if isinstance(et.module, R.ModuleScope):
             path = f"`{et.module.path}`"
@@ -1787,6 +1855,14 @@ class Checker:
                     if v.kind == "error":
                         return ERR
                 return None
+            if e.name == "Error":
+                fsym = self.path_fn_symbol(e.base, owner, scope)
+                if fsym is not None:
+                    if self.has_inferred_set(fsym):
+                        if not self.error_set_nameable(fsym, e, scope):
+                            return ERR
+                        return self.get_error_set(fsym)  # `f.Error` (D-124)
+                    return None
             base = self.type_path(e.base, owner, scope)
             if base is None:
                 return None
@@ -1897,6 +1973,10 @@ class Checker:
                     if is_err(vt):
                         return ERR
                     return self.index_type(vt, e.span, source_text(e.base.span))
+            if e.name == "Error":
+                fsym = self.path_fn_symbol(e.base, owner, scope)
+                if fsym is not None:
+                    return self.eval_error_set_type(fsym, e, scope)
             base = self.type_path(e.base, owner, scope)
             if base is not None and not is_err(base) and e.name == "Index" and not is_nominal(base):
                 return self.index_type(base, e.span, source_text(e.base.span))
@@ -1986,12 +2066,14 @@ class Checker:
                 return ERR
             return self.option_of(inner)
         if isinstance(e, ast.ErrorUnionType):
-            ok = self.eval_type(e.ok, owner, scope)
             if e.error is None:
-                self.error("T015", "inferred error sets `!T` arrive in phase 3", e.span,
-                           label="not supported yet",
-                           help="name the error type: `MyError!T` (an explicit error enum, decisions D-071)")
+                self.eval_type(e.ok, owner, scope)
+                self.error("T015", "an inferred error set `!T` is only allowed as the return type of a declared "
+                           "function", e.span, label="no function body to infer the error set from",
+                           help="name the error type: `MyError!T` (an error enum), or `f.Error!T` for the "
+                                "error set inferred for a function `f` declared with `!T` (decisions D-124)")
                 return ERR
+            ok = self.eval_type(e.ok, owner, scope)
             err = self.eval_type(e.error, owner, scope)
             if is_err(ok) or is_err(err):
                 return ERR
@@ -2023,6 +2105,45 @@ class Checker:
             return ERR
         self.error("N005", "expected a type, found an expression", e.span, label="not a type")
         return ERR
+
+    def eval_error_set_type(self, fsym: R.FnSymbol, e: ast.Field, scope: R.LocalScope | None) -> T.Type:
+        """The type ``f.Error`` (spec 5.1): the inferred error set of the
+        function ``f``, which must return ``!T``.  It names a set that
+        only exists once function bodies are checked, so it may be written
+        in signatures and bodies, not in struct fields, enum payloads or
+        type constants (T015; D-124)."""
+        if not self.has_inferred_set(fsym):
+            self.error("N004", f"`{fsym.qual_name}` has no inferred error set: it does not return `!T`",
+                       e.name_span, label="no `Error` here",
+                       help=f"`{fsym.qual_name}.Error` names the error set the compiler infers for a function "
+                            "declared `fn f(...) !T` (decisions D-124)")
+            return ERR
+        if not self.error_set_nameable(fsym, e, scope):
+            return ERR
+        return self.get_error_set(fsym)
+
+    def error_set_nameable(self, fsym: R.FnSymbol, e: ast.Field, scope: R.LocalScope | None) -> bool:
+        """``f.Error`` may be named here (D-124): in a function signature or
+        body.  Otherwise T015 (once per expression: ``type_path`` and
+        ``eval_type`` may both look at it) and False: in an extern
+        declaration (no C layout), and in struct fields, enum payloads and
+        constants outside function bodies, which are evaluated before any
+        signature exists (no body could be checked to resolve the set)."""
+        if self.in_extern_sig:
+            self.report_once("T015", f"the inferred error set `{fsym.qual_name}.Error` cannot appear in an extern "
+                             "declaration", e.span, label="no C layout",
+                             help="C code cannot know the variants or the tag of an inferred error set (they are "
+                                  "not part of the language); extern signatures may use integers, floats, `bool` "
+                                  "and raw pointers (decisions D-028, D-124)")
+            return False
+        if self.sig_params is None and (scope is None or not self.sigs_declared):
+            self.report_once("T015", f"the inferred error set `{fsym.qual_name}.Error` can only be named in "
+                             "function signatures and bodies", e.span, label="not allowed here",
+                             help="struct fields, enum payloads and constants (of a module or a type) are "
+                                  "evaluated before any function body is checked, so they cannot use a set "
+                                  "inferred from one: name an error enum (decisions D-124)")
+            return False
+        return True
 
     def is_range_ctor(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> bool:
         """``Range(...)`` naming the built-in type constructor (no user
@@ -2236,7 +2357,11 @@ class Checker:
         if d.is_variadic:
             self.error("T015", "variadic parameters are only supported on extern fns", d.span)
         if d.ret is not None:
-            hfn.ret = self.eval_type(d.ret, owner, None)
+            ret_e = unparen(d.ret)
+            if isinstance(ret_e, ast.ErrorUnionType) and ret_e.error is None:
+                hfn.ret = self.inferred_result_type(sym, ret_e, owner)
+            else:
+                hfn.ret = self.eval_type(d.ret, owner, None)
             self.check_type_size(hfn.ret, d.ret.span)
         self.sig_params = saved_sig
         if owner is not None and len(d.params) > 0 and d.params[0].name == "self":
@@ -2285,6 +2410,7 @@ class Checker:
         if d not in self.top_items:
             self.check_attrs(d.attrs)  # fns inside an `extern "c" { ... }` block
         params: list[T.Type] = []
+        self.in_extern_sig = True  # no `f.Error` here (T015, D-124)
         for p in d.params:
             if p.is_comptime:
                 self.error("T015", "`comptime` parameters are not allowed on extern fns", p.span)
@@ -2295,6 +2421,7 @@ class Checker:
         if d.ret is not None:
             ret = self.eval_type(d.ret, None, None)
             self.check_ffi_type(ret, d.ret.span, True)
+        self.in_extern_sig = False
         sym.hext = hir.HExtern(name=d.name, params=params, ret=ret, variadic=d.is_variadic,
                                span=d.span, abi="c")
 
@@ -2361,16 +2488,388 @@ class Checker:
 
     # -- bodies --------------------------------------------------------------
 
-    def check_fn_body(self, sym: R.FnSymbol) -> None:
+    def check_fn_body(self, sym: R.FnSymbol, need: T.EnumType | None, need_at: Span | None) -> None:
+        """Check the body of ``sym`` once.  Called in source order, and
+        earlier when another body needs the inferred error set ``need`` of
+        ``sym`` at ``need_at`` (``try_resolve``, D-124); ``sym.body_state``
+        says which bodies are being checked (a cycle through them is a
+        fixpoint), ``checking_fns`` in which order (T031 notes)."""
+        if sym.body_state != R.BODY_UNCHECKED:
+            return
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         hfn = sym.hfn
-        if hfn is None or d.body is None:
+        # Sets are resolved only once every signature is declared (constants
+        # cannot name one, ``error_set_nameable``).
+        assert hfn is not None, f"the body of `{sym.qual_name}` is needed before its signature"
+        if d.body is None:  # parser recovery: a body-less fn (reported)
+            sym.body_state = R.BODY_CHECKED
+            if sym.error_set is not None and sym.error_set.error_set is not None:
+                sym.error_set.error_set.has_error = True
             return
+        sym.body_state = R.BODY_CHECKING
+        self.body_serial += 1
+        self.checking_fns.append(sym)
+        self.checking_serials.append(self.body_serial)
+        self.checking_needs.append(need)
+        self.checking_needed_at.append(need_at)
+        errors_before = self.diags.error_count()
         prev = self.enter(sym.module)
         bc = BodyChecker(self, sym, hfn, sym.owner, False)
         hfn.body = bc.check_fn_body(d.body)
         self.leave(prev)
+        self.checking_fns.pop()
+        self.checking_serials.pop()
+        self.checking_needs.pop()
+        self.checking_needed_at.pop()
+        sym.body_state = R.BODY_CHECKED
+        es = sym.error_set
+        if isinstance(es, T.EnumType) and es.error_set is not None and self.diags.error_count() > errors_before:
+            es.error_set.has_error = True
+
+    # -- inferred error sets (phase 3c, decisions D-124) ---------------------
+
+    def has_inferred_set(self, sym: R.FnSymbol) -> bool:
+        """``sym`` is declared with a return type ``!T``."""
+        d = sym.decl
+        if not isinstance(d, ast.FnDecl) or d.ret is None:
+            return False
+        ret = unparen(d.ret)
+        return isinstance(ret, ast.ErrorUnionType) and ret.error is None
+
+    def get_error_set(self, sym: R.FnSymbol) -> T.EnumType:
+        """The inferred error set ``f.Error`` of ``sym`` (which returns
+        ``!T``), made on first use: by its signature, or by a signature or
+        body naming ``f.Error`` before it.  Nameable wherever the function
+        is; any module may match it by value (like ``E!T``)."""
+        es = sym.error_set
+        if isinstance(es, T.EnumType):
+            return es
+        d = sym.decl
+        span = sym.name_span
+        if isinstance(d, ast.FnDecl) and d.ret is not None:
+            span = d.ret.span
+        exported = sym.is_pub
+        package_exported = sym.is_pub or sym.pub_package
+        owner = sym.owner
+        if isinstance(owner, (T.StructType, T.EnumType)):
+            exported = exported and owner.exported
+            package_exported = package_exported and owner.package_exported
+        et = T.EnumType(name=sym.qual_name + ".Error", span=span, module=sym.module, pub_destructure=True,
+                        exported=exported, package_exported=package_exported, tag_type=T.U8)
+        et.error_set = T.ErrorSetInfo(sym, sym.qual_name)
+        sym.error_set = et
+        self.error_sets.append(et)
+        self.enums.append(et)
+        return et
+
+    def inferred_result_type(self, sym: R.FnSymbol, e: ast.ErrorUnionType, owner: T.Type | None) -> T.Type:
+        """The return type ``!T`` of ``sym``: ``Result(T, f.Error)``."""
+        ok = self.eval_type(e.ok, owner, None)
+        if is_err(ok):
+            return ERR
+        if is_never(ok):
+            self.error("T015", "`never` cannot be the success type of an error union", e.span,
+                       label="no value of type `never` exists")
+            return ERR
+        return self.result_of(ok, self.get_error_set(sym))
+
+    def path_fn_symbol(self, e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None) -> R.FnSymbol | None:
+        """The function a path names (``parse``, ``util.parse``,
+        ``Parser.next``, ``Self.next``), or None: the base of an
+        ``f.Error`` type (D-124).  A local value of that name shadows it."""
+        e = unparen(e)
+        if isinstance(e, ast.Name):
+            if scope is not None and scope.lookup(e.ident) is not None:
+                return None
+            if self.sig_params is not None and e.ident in self.sig_params:
+                return None
+            sym = self.lookup_name(e.ident, None)
+            if isinstance(sym, R.FnSymbol):
+                return sym
+            return None
+        if isinstance(e, ast.Field):
+            isym = self.import_of(e.base, scope)
+            if isym is not None:
+                msym = self.module_member(isym, e.name, e.name_span)
+                if isinstance(msym, R.FnSymbol):
+                    return msym
+                return None
+            base = self.type_path(e.base, owner, scope)
+            if base is not None and is_nominal(base):
+                assert isinstance(base, (T.StructType, T.EnumType))
+                asym = base.assoc.get(e.name)
+                if isinstance(asym, R.FnSymbol):
+                    self.check_assoc_visible(base, asym, e.name_span)
+                    return asym
+        return None
+
+    def ensure_error_sets(self, ty: T.Type, span: Span | None, allow_pending: bool) -> bool:
+        """Resolve every inferred error set ``ty`` mentions before a body
+        uses a value or type of it (D-124): its owner's body is checked
+        first if it was not yet.  A set that cannot be resolved because its
+        function's body (or that of a set it takes errors from) is being
+        checked is allowed only where nothing about it is needed yet
+        (``allow_pending``: the call operand of a ``?``, a call returned from
+        a ``!T`` function, a result type); anywhere else it is T031 (once
+        per set and body, D-126) and the result is False."""
+        if is_err(ty):
+            return True
+        sets: list[T.EnumType] = []
+        T.collect_error_sets(ty, sets, set())
+        ok = True
+        for s in sets:
+            if not self.ensure_error_set(s, span, allow_pending):
+                ok = False
+        return ok
+
+    def ensure_error_set(self, s: T.EnumType, span: Span | None, allow_pending: bool) -> bool:
+        """``ensure_error_sets`` for the one set ``s``."""
+        info = s.error_set
+        assert info is not None
+        if info.resolved:
+            return True
+        saved_at = self.resolve_at
+        saved_need = self.resolve_need
+        self.resolve_at = span
+        self.resolve_need = s
+        blocker = self.try_resolve(s)
+        self.resolve_at = saved_at
+        self.resolve_need = saved_need
+        if info.resolved or allow_pending:
+            return True
+        if span is not None and blocker is not None:
+            self.report_t031(s, span, blocker)
+        return False
+
+    def report_t031(self, s: T.EnumType, span: Span, blocker: R.FnSymbol) -> None:
+        """T031 at ``span``: a use needs the variants of ``s``, which cannot
+        be resolved while the body of ``blocker`` is being checked (the
+        chain ``block_chain`` / ``block_via`` from ``try_resolve`` leads
+        to its set).  Once per set per body: its other uses there report
+        nothing more (no cascade, D-124)."""
+        serial = -1
+        if len(self.checking_serials) > 0:
+            serial = self.checking_serials[len(self.checking_serials) - 1]
+        if serial >= 0:
+            key = (s.uid, serial)
+            if key in self.t031_reported:
+                return
+            self.t031_reported.add(key)
+        else:
+            key3 = (s.uid, span.file.path, span.start)
+            if key3 in self.set_errors_reported:
+                return
+            self.set_errors_reported.add(key3)
+        notes: list[str] = []
+        secondary: list[Label] = []
+        chain = self.block_chain
+        via = self.block_via
+        # `s` takes errors from the set of `blocker` through `chain`.
+        if len(chain) > 1:
+            links = f"`{chain[0].name}` takes errors from `{chain[1].name}`"
+            i = 1
+            while i + 1 < len(chain):
+                links += f", which takes errors from `{chain[i + 1].name}`"
+                i += 1
+            notes.append(links)
+            j = 0
+            while j < len(via):
+                at = via[j]
+                if at is not None and j + 1 < len(chain):
+                    secondary.append(Label(at, f"`{chain[j].name}` takes errors from `{chain[j + 1].name}` here"))
+                j += 1
+        bset = blocker.qual_name + ".Error"
+        here: R.FnSymbol | None = None
+        if len(self.checking_fns) > 0:
+            here = self.checking_fns[len(self.checking_fns) - 1]
+        fn_name = s.error_set.fn_name if s.error_set is not None else blocker.qual_name
+        if here is blocker and len(chain) <= 1:
+            notes.append(f"`{s.name}` is the set of `{blocker.qual_name}`, the function this is in: a function "
+                         "cannot name or inspect its own inferred error set in its signature or body, whose "
+                         "errors are what the set is inferred from")
+            help = (f"only add to `{s.name}` here (`Err(error.Name)`, `?`, `Err(e)`); to name or match its "
+                    f"errors inside `{blocker.qual_name}`, give it an error enum instead of `!T` (decisions D-124)")
+        else:
+            if here is blocker:
+                notes.append(f"`{bset}` is the set of `{blocker.qual_name}`, the function this is in: it is known "
+                             "only once this body is checked")
+            else:
+                notes.append(f"`{bset}` is the set of `{blocker.qual_name}`, whose body is being checked: it is "
+                             "known only once that check ends")
+                k = len(self.checking_fns) - 1
+                path: list[str] = []
+                while k > 0 and self.checking_fns[k] is not blocker:
+                    need = self.checking_needs[k]
+                    at = self.checking_needed_at[k]
+                    outer = self.checking_fns[k - 1]
+                    inner = self.checking_fns[k]
+                    need_name = f"`{inner.qual_name}.Error`"
+                    if need is not None and need is not inner.error_set:
+                        need_name = f"`{need.name}` (which takes errors from `{inner.qual_name}.Error`)"
+                    elif need is not None:
+                        need_name = f"`{need.name}`"
+                    path.append(f"the body of `{inner.qual_name}`, checked first because the body of "
+                                f"`{outer.qual_name}` needs {need_name}")
+                    if at is not None:
+                        secondary.append(Label(at, f"the body of `{outer.qual_name}` needs {need_name} here, so "
+                                               f"the body of `{inner.qual_name}` is checked first"))
+                    k -= 1
+                if len(path) > 0:
+                    notes.append("this use is in " + "; that is in ".join(path))
+            help = (f"`{s.name}` can be inspected only once the body of `{blocker.qual_name}` is checked: here, "
+                    f"only propagate its errors (`{fn_name}(..)?`, or return the call itself), or give `{fn_name}` "
+                    "an error enum instead of `!T` (decisions D-124)")
+        self.error("T031", f"the inferred error set `{s.name}` is not known yet here", span,
+                   label=f"needs the variants of `{s.name}`", notes=notes, secondary=secondary, help=help)
+
+    def try_resolve(self, s: T.EnumType) -> R.FnSymbol | None:
+        """Resolve ``s`` and every unresolved set it takes errors from, if
+        none of their bodies is being checked: the bodies not checked yet
+        are checked now, then each set gets the flattened union of its
+        sources -- the least fixpoint, which for mutually recursive
+        functions is the union over the whole cycle (D-124).  Returns the
+        function whose body being checked prevents it, else None; then
+        ``block_chain`` / ``block_via`` hold the sets from ``s`` to that
+        function's set and where each takes errors from the next."""
+        group: list[T.EnumType] = []
+        seen: set[int] = set()
+        stack: list[T.EnumType] = [s]
+        # set uid -> (the set taking errors from it, where), for block_chain
+        parent: dict[int, tuple[T.EnumType, Span | None]] = {}
+        while len(stack) > 0:
+            cur = stack.pop()
+            info = cur.error_set
+            assert info is not None
+            if cur.uid in seen or info.resolved:
+                continue
+            seen.add(cur.uid)
+            group.append(cur)
+            owner = info.owner
+            if isinstance(owner, R.FnSymbol):
+                if owner.body_state == R.BODY_UNCHECKED:
+                    self.check_fn_body(owner, self.resolve_need, self.resolve_at)
+                if owner.body_state == R.BODY_CHECKING:
+                    chain: list[T.EnumType] = [cur]
+                    vias: list[Span | None] = []
+                    while chain[0].uid in parent:
+                        up = parent[chain[0].uid]
+                        chain.insert(0, up[0])
+                        vias.insert(0, up[1])
+                    self.block_chain = chain
+                    self.block_via = vias
+                    return owner
+            if info.resolved:
+                continue  # resolved while its owner was checked
+            for src in info.sources:
+                if src.kind == "set" and isinstance(src.ty, T.EnumType):
+                    if src.ty.uid not in seen and src.ty.uid not in parent:
+                        parent[src.ty.uid] = (cur, src.span)
+                    stack.append(src.ty)
+        results: list[list[T.EnumVariant]] = []
+        linear: list[bool] = []
+        for g in group:
+            if g.error_set is not None and g.error_set.resolved:
+                results.append(g.variants)
+                linear.append(g.declared_linear)
+                continue
+            out: list[T.EnumVariant] = []
+            lin = [False]
+            self.flatten_error_set(g, g, None, out, {g.uid}, lin)
+            results.append(out)
+            linear.append(lin[0])
+        i = 0
+        while i < len(group):
+            g = group[i]
+            info = g.error_set
+            assert info is not None
+            if not info.resolved:
+                g.variants = results[i]
+                g.declared_linear = linear[i]
+                g.tag_type = T.default_tag_type(len(g.variants))
+                info.resolved = True
+                for src in info.sources:
+                    if isinstance(src.ty, T.EnumType) and src.ty.error_set is not None:
+                        if src.ty.error_set.has_error:
+                            info.has_error = True
+            i += 1
+        return None
+
+    def flatten_error_set(self, root: T.EnumType, cur: T.EnumType, via: Span | None,
+                          out: list[T.EnumVariant], visited: set[int], linear: list[bool]) -> None:
+        """Append the variants of ``cur``'s sources to ``out`` (``root``'s
+        variants): each source enum's variants in declaration order, a
+        resolved set's variants, an unresolved set's sources recursively (a
+        cycle is visited once), an ``error.Name``; ``via`` is the source of
+        ``root`` through which ``cur`` contributes (for T030)."""
+        info = cur.error_set
+        assert info is not None
+        for src in info.sources:
+            at = via
+            if at is None:
+                at = src.span
+            if src.kind == "name":
+                self.add_set_variant(root, out, src.name, None, at, "`error." + src.name + "`", None)
+            elif src.kind == "enum" and isinstance(src.ty, T.EnumType):
+                if src.ty.declared_linear:
+                    linear[0] = True
+                for v in src.ty.variants:
+                    self.add_set_variant(root, out, v.name, v.payload, at, f"`{src.ty.name}`", v.span)
+            elif src.kind == "set" and isinstance(src.ty, T.EnumType):
+                sub = src.ty
+                sinfo = sub.error_set
+                assert sinfo is not None
+                if sinfo.resolved:
+                    if sub.declared_linear:
+                        linear[0] = True
+                    for v in sub.variants:
+                        self.add_set_variant(root, out, v.name, v.payload, at, f"`{sub.name}`", v.span)
+                elif sub.uid not in visited:
+                    visited.add(sub.uid)
+                    self.flatten_error_set(root, sub, at, out, visited, linear)
+
+    def add_set_variant(self, root: T.EnumType, out: list[T.EnumVariant], name: str, payload: T.Type | None,
+                        at: Span | None, origin: str, vspan: Span | None) -> None:
+        """Add variant ``name`` to the flattened set: a variant of that name
+        already there is the same member when the payload types are equal
+        (both none included); otherwise T030 (D-124)."""
+        for v in out:
+            if v.name != name:
+                continue
+            same = (v.payload is None and payload is None) or (
+                v.payload is not None and payload is not None and v.payload == payload)
+            if same:
+                return
+            if at is not None:
+                key = (root.uid, at.file.path, at.start)
+                if key not in self.set_errors_reported:
+                    self.set_errors_reported.add(key)
+                    self.error("T030", f"conflicting variants `{name}` in the inferred error set `{root.name}`",
+                               at, label=f"brings {variant_shape(name, payload)} from {origin}",
+                               notes=[f"the set already has {variant_shape(name, v.payload)}"],
+                               help="an inferred error set has one variant per name; rename one of the variants, "
+                                    "or convert the error before propagating it (decisions D-124)")
+            return
+        out.append(T.EnumVariant(name, payload, vspan))
+
+    def resolve_all_error_sets(self) -> None:
+        """After every body: resolve the sets left (those of mutually
+        recursive functions), then check the sizes of the signatures that
+        mention them (T021 needs their layout)."""
+        for s in self.error_sets:
+            if s.error_set is not None and not s.error_set.resolved:
+                self.try_resolve(s)
+        for s in self.error_sets:
+            info = s.error_set
+            assert info is not None
+            if not info.resolved:  # cannot happen: every body is checked
+                s.variants = []
+                info.resolved = True
+        for fsym in self.fn_order:
+            if fsym.error_set is not None and fsym.hfn is not None:
+                d = fsym.decl
+                if isinstance(d, ast.FnDecl) and d.ret is not None:
+                    self.check_type_size(fsym.hfn.ret, d.ret.span)
 
 
 # ---------------------------------------------------------------------------
@@ -2387,6 +2886,8 @@ class LoopCtx:
         self.block_base = block_base
         self.break_ty: T.Type | None = None
         self.has_break = False
+        # A `break` value had an error before the loop's type was known.
+        self.break_err = False
 
 
 class BodyChecker:
@@ -2438,6 +2939,10 @@ class BodyChecker:
         # captures to (read-only like every capture).
         self.closure_struct: T.StructType | None = None
         self.capture_locals: set[hir.HLocal] = set()
+        # The call whose result may mention an inferred error set that is
+        # still being inferred (decisions D-124): the operand of a `?`, or a
+        # call whose value is this `!T` function's result.
+        self.pending_call: ast.Expr | None = None
         self.next_id = 0
         if hfn is not None:
             self.next_id = len(hfn.locals)
@@ -2463,10 +2968,97 @@ class BodyChecker:
         return local
 
     def eval_type(self, e: ast.Expr) -> T.Type:
-        return self.c.eval_type(e, self.owner, self.scope)
+        t = self.c.eval_type(e, self.owner, self.scope)
+        if not self.c.ensure_error_sets(t, e.span, False):
+            return ERR
+        return t
 
     def type_path(self, e: ast.Expr) -> T.Type | None:
-        return self.c.type_path(e, self.owner, self.scope)
+        t = self.c.type_path(e, self.owner, self.scope)
+        if t is not None and not self.c.ensure_error_sets(t, e.span, False):
+            return ERR
+        return t
+
+    def own_error_set(self) -> T.EnumType | None:
+        """The inferred error set of the function being checked (it returns
+        ``!T``), which its ``?``, ``Err(..)`` and ``error.Name`` add to
+        (D-124); None for any other function or closure."""
+        if self.hfn is None or self.sym is None or self.closure_struct is not None:
+            return None
+        es = self.sym.error_set
+        ret = self.hfn.ret
+        if isinstance(es, T.EnumType) and T.is_result(ret) and isinstance(ret, T.EnumType) and ret.args[1] is es:
+            return es
+        return None
+
+    def set_unknown(self, ty: T.Type | None, span: Span) -> bool:
+        """``ty`` is an inferred error set whose variants cannot be known
+        here (its function's body, or one it takes errors from, is being
+        checked): T031 -- once per set and body, so a later use reports
+        nothing -- and True; the caller reports nothing more about it (no
+        N004 for a variant it may well have; D-124).  A set not resolved
+        yet whose bodies can be checked now is resolved: False."""
+        if not T.is_unresolved_error_set(ty):
+            return False
+        assert isinstance(ty, T.EnumType)
+        return not self.c.ensure_error_set(ty, span, False)
+
+    def widens_into(self, src: T.Type, target: T.Type) -> bool:
+        """``src`` converts into the inferred set ``target`` by widening:
+        ``target`` is this function's own set and ``src`` another error enum
+        or inferred set (spec 5.1; D-124)."""
+        own = self.own_error_set()
+        return own is not None and target is own and src is not own and is_error_enum(src)
+
+    def widens_result_into(self, src: T.Type, target: T.Type) -> bool:
+        """``E!T`` converts into this ``!T`` function's ``f.Error!T`` (a
+        tail or ``return`` of a call returning another error type)."""
+        if not T.is_result(src) or not T.is_result(target):
+            return False
+        assert isinstance(src, T.EnumType) and isinstance(target, T.EnumType)
+        return src.args[0] == target.args[0] and self.widens_into(src.args[1], target.args[1])
+
+    def widen_error(self, h: hir.HExpr, target: T.Type) -> hir.HExpr:
+        """The widening ``h`` -> ``target`` (``widens_into`` /
+        ``widens_result_into``), recording the source in the set."""
+        src = h.ty
+        err_t = src
+        if T.is_result(src):
+            assert isinstance(src, T.EnumType)
+            err_t = src.args[1]
+        own = self.own_error_set()
+        assert own is not None and own.error_set is not None and isinstance(err_t, T.EnumType)
+        kind = "enum"
+        if T.is_error_set(err_t):
+            kind = "set"
+        elif not self.c.variants_visible(err_t):
+            # Widening rebuilds each variant as the set's, which this module
+            # (and every caller) may match: it would use them (D-089).
+            where = "its module"
+            how = "private to its module"
+            if err_t.package_exported:
+                how = "visible only in its package"
+                if isinstance(err_t.module, R.ModuleScope):
+                    how = f"visible only in package `{R.package_label(err_t.module)}`"
+            if isinstance(err_t.module, R.ModuleScope):
+                where = f"`{err_t.module.path}`"
+            secondary: list[Label] = []
+            if err_t.span is not None:
+                secondary.append(Label(err_t.span, f"`{err_t}` defined here"))
+            self.error("N007", f"cannot widen `{err_t}` into the inferred error set `{own.name}`: the enum is "
+                       f"{how}", h.span, label="uses the variants of a private enum", secondary=secondary,
+                       help=f"widening rebuilds each variant of `{err_t}` as a variant of `{own.name}`, which "
+                            f"this module and its callers could match; declare `{err_t}` `pub` in {where}, or "
+                            "convert the error first (`map_err`, or a `match`) (decisions D-089, D-124)")
+        elif T.is_linear(err_t) and not self.owns(err_t):
+            # Widening takes the enum apart into the set's variants, which
+            # any module may match: a by-value destructuring (D-070).
+            self.error("L007", f"cannot widen linear enum `{err_t}` into the inferred error set `{own.name}` outside "
+                       f"{self.owner_where(err_t)}", h.span, label="taken apart here",
+                       help=self.defining_module_help(err_t, f"widen `{err_t}` into an inferred error set")
+                       + "; widening rebuilds each variant as a variant of the set (decisions D-124)")
+        own.error_set.add_source(kind, err_t, "", h.span)
+        return hir.HErrWiden(target, h.span, h)
 
     def owns(self, st: T.Type) -> bool:
         """True if code here may take the linear struct or enum ``st`` apart
@@ -2506,8 +3098,23 @@ class BodyChecker:
     def check_fn_body(self, body: ast.Block) -> hir.HBlock:
         assert self.hfn is not None
         for p in self.hfn.params:
+            self.c.ensure_error_sets(p.ty, p.span, False)  # `e: parse.Error` (D-124)
             self.scope.define(p.name, p)
-        return self.check_block(body, self.hfn.ret)
+        # The sets the declared result type names (`fn m() parse.Error!u32`)
+        # are resolved before the body builds their values; a `!T`
+        # function's own set is the one it infers (only its `T` is looked
+        # at).  One that cannot be resolved yet (its function's body is
+        # being checked) is no error here: only the uses that need its
+        # variants are T031 (`Err(.Y)`, a pattern; ``set_unknown``).
+        ret = self.hfn.ret
+        d = self.sym.decl if self.sym is not None else None
+        if isinstance(d, ast.FnDecl) and d.ret is not None:
+            rt = ret
+            if self.own_error_set() is not None:
+                assert isinstance(ret, T.EnumType)
+                rt = ret.args[0]
+            self.c.ensure_error_sets(rt, d.ret.span, True)
+        return self.check_block(body, ret)
 
     def const_value(self, decl: ast.ConstDecl) -> R.ConstValue:
         """Fold a const initializer to an integer or bool constant."""
@@ -2571,6 +3178,9 @@ class BodyChecker:
             return h
         if is_never(src):
             return hir.HCoerce(target, h.span, h, "never")
+        if self.widens_into(src, target) or self.widens_result_into(src, target):
+            # Into this `!T` function's inferred error set (spec 5.1, D-124).
+            return self.widen_error(h, target)
         if (isinstance(target, T.EnumType) and target.builtin == "Option"
                 and self.coerces_to(h, target.args[0])):
             # spec 3.4: `T` to `?T` is `Some(x)` (decisions D-067).
@@ -2643,6 +3253,15 @@ class BodyChecker:
                     "(decisions D-060, D-067)")
         elif isinstance(target, T.RawPtrType) and isinstance(src, T.RefType):
             help = f"convert explicitly: `x as {target}` (decisions D-060)"
+        elif T.is_error_set(target) or (T.is_result(target) and isinstance(target, T.EnumType)
+                                        and T.is_error_set(target.args[1])):
+            help = ("errors widen into an inferred error set only inside the `!T` function it is inferred for "
+                    "(with `?`, `Err(e)` or by returning the result); elsewhere it is a fixed enum "
+                    "(decisions D-124)")
+        elif (T.is_result(target) and T.is_result(src) and isinstance(target, T.EnumType)
+              and isinstance(src, T.EnumType) and src.args[0] == target.args[0] and is_error_enum(src.args[1])):
+            help = ("an explicit error type takes only its own errors: declare the function with `!T` to infer an "
+                    "error set, or convert with `map_err` (decisions D-124)")
         self.error("T001", f"mismatched types: expected `{target}`, found `{src}`", h.span,
                    label=f"expected `{target}`", help=help)
         return h
@@ -2681,6 +3300,8 @@ class BodyChecker:
         `?T` also coerces to `??T` (decisions D-076)."""
         src = h.ty
         if src == target or is_never(src):
+            return True
+        if self.widens_into(src, target) or self.widens_result_into(src, target):
             return True
         if (isinstance(target, T.EnumType) and target.builtin == "Option"
                 and self.coerces_to(h, target.args[0])):
@@ -2989,6 +3610,8 @@ class BodyChecker:
             return self.check_name(e)
         if isinstance(e, ast.Paren):
             return self.check_expr(e.inner, expected)
+        if isinstance(e, ast.Field) and self.is_error_name(e):
+            return self.check_error_name(e, expected)
         if isinstance(e, ast.Field):
             return self.check_field(e)
         if isinstance(e, ast.Call):
@@ -3275,6 +3898,10 @@ class BodyChecker:
             k = tp.variant_index(e.name)
             if k is not None:
                 return self.make_variant(tp, k, None, e.span, e.name_span)
+            if tp.error_set is not None:
+                if not tp.error_set.has_error:
+                    self.error("N004", f"no variant named `{e.name}` in `{tp}`", e.name_span, label="unknown variant")
+                return self.err_expr(e.span)
         if not is_nominal(tp):
             self.error("T015", f"associated items of `{tp}` are not supported yet", e.span)
             return self.err_expr(e.span)
@@ -3299,6 +3926,18 @@ class BodyChecker:
         callee = unparen(e.callee)
         if isinstance(callee, ast.DotName) and callee.ident is not None and callee.elems is None:
             return self.check_dot_variant(callee.ident, e.args, e.span, callee.span, expected)
+        if isinstance(callee, ast.Field) and self.is_error_name(callee):
+            self.error("T003", f"`error.{callee.name}` has no payload and cannot be called", callee.span,
+                       label="a payload-less error name",
+                       help="`error.Name` is a member of an inferred error set without a payload; to carry a "
+                            "value, return a variant of an error enum: `Err(MyError.Name(x))` (decisions D-124)")
+            self.infer_args(e.args)
+            return self.err_expr(e.span)
+        if (expected is not None and self.hfn is not None and expected is self.hfn.ret
+                and self.own_error_set() is not None):
+            # Its value is this `!T` function's result: a `!T` callee whose
+            # set is still being inferred is fine (D-124).
+            self.pending_call = e
         if isinstance(callee, ast.Name):
             entry = self.scope.lookup(callee.ident)
             sym = self.c.lookup_name(callee.ident, callee.span)
@@ -3377,6 +4016,8 @@ class BodyChecker:
                 return self.err_expr(span)
             params.append(p.ty)
         if is_err(hfn.ret):
+            return self.err_expr(span)
+        if not self.ensure_signature_sets(sym, span, False):
             return self.err_expr(span)
         return hir.HFnRef(T.FnType(tuple(params), hfn.ret, False), span, hfn)
 
@@ -3948,10 +4589,39 @@ class BodyChecker:
             self.error("U001", f"{what} requires an `unsafe` block or function", span,
                        label="requires `unsafe`", help="wrap it in `unsafe { ... }` (decisions D-008)")
 
+    def ensure_signature_sets(self, sym: R.FnSymbol, span: Span, allow_pending: bool) -> bool:
+        """The inferred error sets in ``sym``'s signature are resolved
+        before a call or a `fn` value uses it (D-124)."""
+        hfn = sym.hfn
+        if hfn is None or sym.sets_ready:
+            return True
+        ok = True
+        all_resolved = True
+        tys: list[T.Type] = [hfn.ret]
+        for p in hfn.params:
+            tys.append(p.ty)
+        for t in tys:
+            if not self.c.ensure_error_sets(t, span, allow_pending):
+                ok = False
+            sets: list[T.EnumType] = []
+            T.collect_error_sets(t, sets, set())
+            for s in sets:
+                if T.is_unresolved_error_set(s):
+                    all_resolved = False
+        if all_resolved:
+            sym.sets_ready = True
+        return ok
+
     def finish_fn_call(self, e: ast.Call, sym: R.FnSymbol, pre: list[hir.HExpr]) -> hir.HExpr:
         hfn = sym.hfn
         if hfn is None:
             self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if not self.ensure_signature_sets(sym, e.span, self.pending_call is e):
+            # T031: the arguments are checked for their own errors, against
+            # no type (`helper(error.A)` reports nothing more; D-124).
+            for a in e.args:
+                self.expr_to(a, ERR)
             return self.err_expr(e.span)
         params = [p.ty for p in hfn.params]
         d = sym.decl
@@ -3980,6 +4650,12 @@ class BodyChecker:
             k = tp.variant_index(callee.name)
             if k is not None:
                 return self.make_variant(tp, k, e.args, e.span, callee.name_span)
+            if tp.error_set is not None:
+                if not tp.error_set.has_error:
+                    self.error("N004", f"no variant named `{callee.name}` in `{tp}`", callee.name_span,
+                               label="unknown variant")
+                self.infer_unused_args(e.args)
+                return self.err_expr(e.span)
         if not is_nominal(tp):
             help = None
             if isinstance(tp, T.IntType):
@@ -4356,7 +5032,7 @@ class BodyChecker:
     def variant_display(self, et: T.Type, k: int) -> str:
         vname = T.variant_name(et, k)
         if isinstance(et, T.EnumType) and et.builtin == "":
-            return f"{et}.{vname}"
+            return f"{et.name}.{vname}"  # `parse.Error.TooLong`, not the set's variant list
         return vname
 
     def infer_unused_args(self, args: list[ast.Expr]) -> None:
@@ -4503,10 +5179,101 @@ class BodyChecker:
         self.error("T018", f"cannot infer the type of `{shown}`", span, label="type unknown", help=help)
         return self.err_expr(span)
 
+    def is_error_name(self, e: ast.Field) -> bool:
+        """``error.Name`` (spec 5.5, 6.4; D-124): ``error`` names no local
+        or item here (like the prelude's ``Some`` / ``Ok``, a declaration
+        named ``error`` shadows it)."""
+        base = unparen(e.base)
+        if not isinstance(base, ast.Name) or base.ident != "error":
+            return False
+        return self.scope.lookup("error") is None and self.c.lookup_name("error", None) is None
+
+    def check_error_name(self, e: ast.Field, expected: T.Type | None) -> hir.HExpr:
+        """``error.Name`` (decisions D-124): a payload-less member of an
+        inferred error set, Zig-style.  Where this ``!T`` function's own set
+        is expected (``return Err(error.TooLong)``) it adds ``Name`` to the
+        set; where another, resolved set is expected it is that set's
+        variant ``Name``; anywhere else it has no type."""
+        name = e.name
+        if is_err(expected):
+            return self.err_expr(e.span)
+        if isinstance(expected, T.EnumType) and expected.error_set is not None:
+            info = expected.error_set
+            if expected is self.own_error_set():
+                info.add_source("name", None, name, e.span)
+                return hir.HErrorName(expected, e.span, name)
+            if self.set_unknown(expected, e.span):
+                return self.err_expr(e.span)
+            k = expected.variant_index(name)
+            if k is None:
+                if not info.has_error:
+                    self.error("N004", f"no variant named `{name}` in `{expected}`", e.name_span,
+                               label="unknown variant",
+                               help=f"`error.Name` adds a variant only to the error set of the `!T` function it is "
+                                    f"written in; `{expected.name}` is inferred from `{info.fn_name}` "
+                                    "(decisions D-124)")
+                return self.err_expr(e.span)
+            payload = expected.variants[k].payload
+            if payload is not None:
+                self.error("T002", f"`{expected.name}.{name}` takes a payload of type `{payload}`", e.span,
+                           label="payload missing", help=f"write `{expected.name}.{name}(...)`")
+                return self.err_expr(e.span)
+            return hir.HMakeEnum(expected, e.span, k, None)
+        if expected is not None and is_error_enum(expected):
+            assert isinstance(expected, T.EnumType)
+            self.error("T001", f"mismatched types: expected `{expected}`, found the error name `error.{name}`",
+                       e.span, label=f"expected `{expected}`",
+                       help=f"`error.Name` is a member of an inferred error set (a function returning `!T`); "
+                            f"for `{expected}` write `{expected.name}.{name}` or `.{name}` (decisions D-124)")
+            return self.err_expr(e.span)
+        if T.is_result(expected) and isinstance(expected, T.EnumType) and T.is_error_set(expected.args[1]):
+            self.error("T001", f"mismatched types: expected `{expected}`, found the error name `error.{name}`",
+                       e.span, label=f"expected `{expected}`", help=f"an error is returned as `Err(error.{name})`")
+            return self.err_expr(e.span)
+        self.error("T018", f"cannot infer the error set of `error.{name}`", e.span, label="error set unknown",
+                   help="`error.Name` is a member of the error set inferred for a function returning `!T`: write "
+                        f"`return Err(error.{name})` in such a function (decisions D-124)")
+        return self.err_expr(e.span)
+
+    def check_error_name_pat(self, p: ast.EnumPat, path: ast.Field, ty: T.Type, mode: str) -> hir.HPattern:
+        """The pattern ``error.Name``: variant ``Name`` of the inferred error
+        set being matched (D-124)."""
+        if is_err(ty):
+            if p.sub is not None:
+                self.bind_error_names(p.sub)
+            return hir.HPatWild(p.span, ERR)
+        if not T.is_error_set(ty):
+            self.error("T001", f"mismatched types: expected `{ty}`, found the error-set pattern `error.{path.name}`",
+                       p.span, label=f"expected `{ty}`",
+                       help=f"`error.Name` patterns match the variants of an inferred error set; write `.{path.name}` "
+                            "for a variant of an enum (decisions D-124)")
+            if p.sub is not None:
+                self.bind_error_names(p.sub)
+            return hir.HPatWild(p.span, ERR)
+        return self.check_variant_pat(p.span, None, "dot", path.name, p.sub, ty, mode, path.name_span)
+
     def check_dot_variant(self, name: str, args: list[ast.Expr] | None, span: Span, name_span: Span,
                           expected: T.Type | None) -> hir.HExpr:
         """``.Red`` / ``.Circle(r)``: a variant of the expected enum type
-        (or of the payload of an expected ``?E``)."""
+        (or of the payload of an expected ``?E``).  Where this ``!T``
+        function's own error set is expected, ``.Name`` is ``error.Name``
+        (D-124)."""
+        own = self.own_error_set()
+        if own is not None and expected is own and own.error_set is not None:
+            if args is None:
+                own.error_set.add_source("name", None, name, span)
+                return hir.HErrorName(own, span, name)
+            self.infer_args(args)
+            self.error("T018", f"`.{name}(...)` cannot name a variant of `{own.name}`: its variants are still being "
+                       "inferred", span, label="variant unknown",
+                       help=f"build the variant of its error enum, `Err(MyError.{name}(..))`; a payload-less "
+                            f"`.{name}` or `error.{name}` adds a new name (decisions D-124)")
+            return self.err_expr(span)
+        if self.set_unknown(expected, span) or (
+                isinstance(expected, T.EnumType) and expected.builtin == "Option"
+                and self.set_unknown(expected.args[0], span)):
+            self.infer_args(args)  # T031 (once per set and body): nothing more (D-124)
+            return self.err_expr(span)
         target: T.Type | None = None
         if expected is not None and T.is_enum_like(expected) and T.variant_index_of(expected, name) is not None:
             target = expected
@@ -4518,6 +5285,8 @@ class BodyChecker:
             self.infer_args(args)
             if is_err(expected):
                 return self.err_expr(span)
+            if isinstance(expected, T.EnumType) and expected.error_set is not None and expected.error_set.has_error:
+                return self.err_expr(span)  # the set may miss it: its function had errors (no cascade)
             if expected is not None and T.is_enum_like(expected):
                 self.error("N004", f"no variant named `{name}` in `{expected}`", name_span, label="unknown variant")
                 return self.err_expr(span)
@@ -5484,6 +6253,12 @@ class BodyChecker:
             help = "reinterpret pointers with `@bit_cast` inside `unsafe` (decisions D-060, D-061)"
             self.error("T012", f"cannot cast `{src}` to `{target}`", e.span, label="invalid cast", help=help)
             return self.err_expr(e.span)
+        if isinstance(src, T.EnumType) and isinstance(target, T.IntType) and src.error_set is not None:
+            self.error("T012", f"cannot cast the inferred error set `{src.name}` to `{target}`", e.span,
+                       label="invalid cast",
+                       help="the variants of an inferred error set have no defined tag values: `match` on them "
+                            "instead (decisions D-124)")
+            return self.err_expr(e.span)
         if isinstance(src, T.EnumType) and isinstance(target, T.IntType):
             # A payload-free enum converts to its tag value (decisions D-067).
             for v in src.variants:
@@ -6449,6 +7224,8 @@ class BodyChecker:
             node.ty = ctx.expected
         elif ctx.break_ty is not None:
             node.ty = ctx.break_ty
+        elif ctx.break_err:
+            node.ty = ERR
         else:
             node.ty = T.NEVER
         return node
@@ -6538,6 +7315,8 @@ class BodyChecker:
                     value = self.expr_infer(e.value)
                     if not is_never(value.ty) and not is_err(value.ty):
                         ctx.break_ty = value.ty
+                    elif is_err(value.ty):
+                        ctx.break_err = True  # the loop's type is unknown (no cascade)
         elif ctx.is_loop:
             target = ctx.expected
             if target is None:
@@ -6685,10 +7464,27 @@ class BodyChecker:
         self.check_irrefutable(s.pattern, pat, ty)
         return hir.HLet(s.span, pat, init)
 
+    def sets_checkable(self, ty: T.Type, span: Span) -> bool:
+        """The inferred error sets in ``ty`` are known, so patterns over it
+        can be checked (D-124): False after T031 for one still being
+        inferred, and -- silently -- for one whose function had errors (it
+        may miss variants, so exhaustiveness would cascade; the program is
+        rejected anyway)."""
+        sets: list[T.EnumType] = []
+        T.collect_error_sets(ty, sets, set())
+        ok = True
+        for s in sets:
+            if not self.c.ensure_error_set(s, span, False):
+                ok = False
+            elif s.error_set is not None and s.error_set.has_error:
+                ok = False
+        return ok
+
     def check_irrefutable(self, p: ast.Pattern, pat: hir.HPattern, ty: T.Type, what: str = "`let`") -> None:
         """T016 if the `let` (or `for`) pattern ``pat`` misses a value of
         ``ty`` (D-068)."""
-        if not is_err(ty) and not pattern_has_error(pat) and not isinstance(pat, hir.HPatBind):
+        if (not is_err(ty) and not pattern_has_error(pat) and not isinstance(pat, hir.HPatBind)
+                and self.sets_checkable(ty, p.span)):
             missing = PM.missing_pattern([pat], ty)
             if missing is not None:
                 self.error("T016", f"refutable pattern in {what}: `{missing}` is not covered", p.span,
@@ -7003,6 +7799,8 @@ class BodyChecker:
                        help="write `Type.Variant(...)` or `.Variant(...)` (decisions D-068)")
             self.bind_error_names(p)
             return hir.HPatWild(p.span, ERR)
+        if isinstance(path, ast.Field) and self.is_error_name(path):
+            return self.check_error_name_pat(p, path, ty, mode)
         if isinstance(path, ast.Field):
             et = self.type_path(path.base)
             if et is None:
@@ -7045,7 +7843,7 @@ class BodyChecker:
                           sub: ast.Pattern | None, ty: T.Type, mode: str, name_span: Span) -> hir.HPattern:
         """The pattern of variant ``name`` (``how``: "builtin" Some/None/Ok/Err,
         "dot" ``.Name`` of ``ty``, "path" ``et.Name``) against ``ty``."""
-        if is_err(ty):
+        if is_err(ty) or self.set_unknown(ty, span):
             if sub is not None:
                 self.bind_error_names(sub)
             return hir.HPatWild(span, ERR)
@@ -7083,7 +7881,13 @@ class BodyChecker:
                 return hir.HPatWild(span, ERR)
             k = et.variant_index(name)
         if k is None:
-            self.error("N004", f"no variant named `{name}` in `{ty}`", name_span, label="unknown variant")
+            if not (isinstance(ty, T.EnumType) and ty.error_set is not None and ty.error_set.has_error):
+                help = None
+                if T.is_error_set(ty):
+                    help = ("the variants of an inferred error set are the errors its function can return "
+                            "(decisions D-124)")
+                self.error("N004", f"no variant named `{name}` in `{ty}`", name_span, label="unknown variant",
+                           help=help)
             if sub is not None:
                 self.bind_error_names(sub)
             return hir.HPatWild(span, ERR)
@@ -7220,7 +8024,8 @@ class BodyChecker:
                 saved_scope = self.scope
                 self.scope = R.LocalScope(saved_scope)
                 self.bind_error_names(arm.pattern)
-                self.check_arm_body(arm.body, None)
+                # Against the expected type: `Ok(v)` arms report no T018.
+                self.check_arm_body(arm.body, expected)
                 self.scope = saved_scope
             if is_never(scrut.ty):
                 return scrut  # the scrutinee diverges, so does the match (D-063)
@@ -7251,6 +8056,7 @@ class BodyChecker:
         arm_pats: list[list[hir.HPattern]] = []
         pat_spans: list[Span] = []
         found: T.Type | None = None  # the type of the first typed, non-never arm (no expected type)
+        arm_err = False  # an arm before `found` had an error: the type may be unknown
         # Arms whose value is an untyped constant (`None => 0`) take the type
         # of the first typed arm after them too (decisions D-068).
         pending: list[int] = []
@@ -7287,6 +8093,8 @@ class BodyChecker:
                     pending.append(len(arms))
                 elif not is_never(body.ty) and not is_err(body.ty):
                     found = body.ty
+                elif is_err(body.ty):
+                    arm_err = True
             else:
                 target = expected
                 if target is None and found is not None and not is_void(found):
@@ -7321,6 +8129,8 @@ class BodyChecker:
                 ty = alt_opt
         elif found is not None:
             ty = found
+        elif arm_err:
+            ty = ERR  # no cascade from an arm whose type is unknown
         self.check_exhaustive(arm_pats, pat_spans, mty, match_span)
         if mode == "value" and hir.is_place(scrut) and not T.is_copyable(mty):
             moves = False
@@ -7343,7 +8153,7 @@ class BodyChecker:
         at its pattern; otherwise each unreachable alternative is one T023,
         once per source position (the expansions of `|` inside a tuple share
         the tuple's span, D-074)."""
-        if is_err(ty):
+        if is_err(ty) or not self.sets_checkable(ty, match_span):
             return
         alts: list[hir.HPattern] = []
         for ps in arm_pats:
@@ -7428,6 +8238,10 @@ class BodyChecker:
             self.defer_exit_error(what, q_span)
             self.expr_infer(operand)
             return self.err_expr(span)
+        inner = unparen(operand)
+        if isinstance(inner, ast.Call):
+            # `g()?` needs nothing of g's error set yet (D-124).
+            self.pending_call = inner
         v = self.check_expr(operand, None)
         if is_err(v.ty):
             return self.err_expr(span)
@@ -7438,15 +8252,31 @@ class BodyChecker:
             return self.err_expr(span)
         vt = v.ty
         ret = self.hfn.ret
+        widen = False
         if T.is_result(vt):
             assert isinstance(vt, T.EnumType)
             ok_t = vt.args[0]
             err_t = vt.args[1]
-            if not is_err(ret) and not (T.is_result(ret) and isinstance(ret, T.EnumType) and ret.args[1] == err_t):
+            own = self.own_error_set()
+            if own is not None and err_t is not own:
+                if not is_error_enum(err_t):
+                    self.error("T001", f"`?` cannot propagate the error `{err_t}` of `{vt}` into the inferred "
+                               f"error set of `{self.hfn.name}`", q_span, label="not an error enum",
+                               help="an inferred error set is a union of error enums (spec 5.1): wrap the error in "
+                                    "a variant of an enum, or name the error type in the return type "
+                                    "(decisions D-124)")
+                    return self.err_expr(span)
+                widen = True
+            elif not is_err(ret) and not (T.is_result(ret) and isinstance(ret, T.EnumType) and ret.args[1] == err_t):
+                short = short_type_name(err_t)
+                help = (f"the function must return `{short}!U`, or `!U` to infer its error set "
+                        "(decisions D-071, D-124)")
+                if T.is_result(ret) and isinstance(ret, T.EnumType):
+                    help = (f"an explicit error type takes only its own errors: return `{short}!U`, declare "
+                            f"`{self.hfn.name}` with `!U` to infer a set that widens `{short}`, or convert the "
+                            "error with `map_err` (decisions D-124)")
                 self.error("T001", f"`?` propagates the error `{err_t}` of `{vt}`, but `{self.hfn.name}` returns "
-                           f"`{ret}`", q_span, label="error cannot be returned here",
-                           help=f"the function must return `{err_t}!U` (inferred error sets and error "
-                                "widening arrive in phase 3; decisions D-071)")
+                           f"`{ret}`", q_span, label="error cannot be returned here", help=help)
                 return self.err_expr(span)
             some_k = T.OK_VARIANT
             fail_k = T.ERR_VARIANT
@@ -7475,7 +8305,12 @@ class BodyChecker:
         if fail_t is not None:
             err_local = self.new_local("$err", fail_t, False, q_span)
             fail_pat = hir.HPatVariant(q_span, vt, fail_k, hir.HPatBind(q_span, fail_t, err_local))
-            ret_val: hir.HExpr = hir.HMakeEnum(ret, q_span, T.ERR_VARIANT, hir.HLocalRef(fail_t, q_span, err_local))
+            err_val: hir.HExpr = hir.HLocalRef(fail_t, q_span, err_local)
+            if widen:
+                own_set = self.own_error_set()
+                assert own_set is not None
+                err_val = self.widen_error(err_val, own_set)
+            ret_val: hir.HExpr = hir.HMakeEnum(ret, q_span, T.ERR_VARIANT, err_val)
         else:
             fail_pat = hir.HPatVariant(q_span, vt, fail_k, None)
             if isinstance(ret, T.RawPtrType):

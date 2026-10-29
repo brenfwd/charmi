@@ -99,6 +99,12 @@ class Symbol:
             self.pub_package = decl.pub_package
 
 
+# FnSymbol body-check states (phase 3c, decisions D-124).
+BODY_UNCHECKED = 0
+BODY_CHECKING = 1
+BODY_CHECKED = 2
+
+
 class FnSymbol(Symbol):
     """A Charmi function (top-level or associated with a struct or enum)."""
 
@@ -110,6 +116,15 @@ class FnSymbol(Symbol):
         self.hfn = None  # hir.HFunction, set by sema once the signature is known
         # "value" | "ref" | "mut" if the first param is `self: Self/&Self/&mut Self`
         self.self_kind: str | None = None
+        # Phase 3c (decisions D-124): the inferred error set `name.Error` of
+        # a fn returning `!T` (a types.EnumType, made by sema on demand);
+        # the state of its body check (BODY_UNCHECKED / BODY_CHECKING /
+        # BODY_CHECKED: sema checks a body early when another one needs its
+        # error set); `sets_ready`: every error set its signature mentions
+        # is resolved.
+        self.error_set = None
+        self.body_state = BODY_UNCHECKED
+        self.sets_ready = False
 
 
 class ExternFnSymbol(Symbol):

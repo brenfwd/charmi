@@ -371,6 +371,28 @@ class HirValidator:
                     elif at != h.ty:
                         self.bad(f"HIntOp {h.op} operand {i} of type {at}, not {h.ty}")
                     i += 1
+        elif isinstance(h, hir.HErrWiden):
+            # Phase 3c (D-124): a user error enum or set into an inferred
+            # set holding each of its variants (same name, same payload), or
+            # `E!T` into `S!T`.
+            self.expr(h.expr)
+            src, dst = h.expr.ty, h.ty
+            if T.is_result(dst):
+                if not T.is_result(src) or src.args[0] != dst.args[0]:
+                    self.bad(f"HErrWiden of {src} into {dst}")
+                    return
+                src, dst = src.args[1], dst.args[1]
+            if not T.is_error_set(dst) or not isinstance(src, T.EnumType) or src.builtin != "" or src is dst:
+                self.bad(f"HErrWiden of {src} into {dst}")
+                return
+            for v in src.variants:
+                k = dst.variant_index(v.name)
+                if k is None or dst.variants[k].payload != v.payload:
+                    self.bad(f"HErrWiden: {dst} lacks {v.name}({v.payload})")
+        elif isinstance(h, hir.HErrorName):
+            k = h.ty.variant_index(h.name) if T.is_error_set(h.ty) else None
+            if k is None or h.ty.variants[k].payload is not None:
+                self.bad(f"HErrorName {h.name} of {h.ty}")
 
     def for_loop(self, h: hir.HFor) -> None:
         """Phase 2c (decisions D-079, D-080): the iterable's type decides the
@@ -512,7 +534,7 @@ def iter_exprs(h):
             stack.extend([x.lhs, x.rhs])
         elif isinstance(x, hir.HUnary):
             stack.append(x.operand)
-        elif isinstance(x, (hir.HCast, hir.HCoerce)):
+        elif isinstance(x, (hir.HCast, hir.HCoerce, hir.HErrWiden)):
             stack.append(x.expr)
         elif isinstance(x, hir.HField):
             stack.append(x.base)

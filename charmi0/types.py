@@ -28,6 +28,16 @@ is a free, pointer-sized function pointer.  A closure literal's type is an
 ordinary ``StructType`` (one field per capture) whose ``closure`` is a
 ``ClosureInfo``; its kind follows from the fields like any struct: linear
 iff a by-move capture is linear, affine iff a capture holds a ``&mut``.
+
+Inferred error sets (phase 3c, decisions D-124): the ``E`` of a function
+returning ``!T`` is an ``EnumType`` named ``fnname.Error`` whose
+``error_set`` is an ``ErrorSetInfo``.  Sema creates it with no variants
+when the signature is declared, records the error types the body
+propagates (``ErrorSetInfo.sources``) and fills ``variants`` once the set
+is *resolved* (a fixpoint over mutually recursive functions).  Until then
+it has no layout (``enum_layout`` returns None and caches nothing); after,
+it is an ordinary user enum (``builtin`` ""), printed with its variant
+names (``parse.Error { BadDigit, TooLong }``).
 """
 
 from __future__ import annotations
@@ -413,6 +423,54 @@ class EnumVariant:
     span: "Span | None" = None
 
 
+class ErrorSource:
+    """One contribution to an inferred error set (phase 3c, decisions
+    D-124), recorded in the order the owner's body makes them.  ``kind``:
+
+    * ``"enum"``: every variant of the user enum ``ty`` (a ``?`` on a
+      ``ty!U`` value, or a ``ty`` value widened into the set: ``Err(e)``);
+    * ``"set"``: every variant of the inferred set ``ty`` (the same, for a
+      ``g.Error``: the set is flattened, never nested);
+    * ``"name"``: the payload-less variant ``name`` (``error.Name``).
+
+    ``span``: where (the ``?``, the widened value, the ``error.Name``)."""
+
+    def __init__(self, kind: str, ty: "Type | None", name: str, span: "Span | None"):
+        self.kind = kind
+        self.ty = ty
+        self.name = name
+        self.span = span
+
+
+class ErrorSetInfo:
+    """What makes an ``EnumType`` the inferred error set ``fn_name.Error``
+    of a function returning ``!T`` (spec 5.1; phase 3c, decisions D-124).
+    ``owner`` is the function's ``resolve.FnSymbol``; ``sources`` the
+    contributions of its body; ``resolved`` is set once ``variants`` holds
+    the flattened union (sema's fixpoint).  ``has_error``: the owner's body
+    reported errors, so the set may miss variants -- sema reports no
+    unknown-variant or non-exhaustive errors against it (no cascades)."""
+
+    def __init__(self, owner: object, fn_name: str):
+        self.owner = owner
+        self.fn_name = fn_name
+        self.sources: list[ErrorSource] = []
+        self.resolved = False
+        self.has_error = False
+
+    def add_source(self, kind: str, ty: "Type | None", name: str, span: "Span | None") -> None:
+        """Record a contribution once (the first one of each type / name
+        keeps its span)."""
+        for s in self.sources:
+            if s.kind == kind and s.ty is ty and s.name == name:
+                return
+        self.sources.append(ErrorSource(kind, ty, name, span))
+
+
+# Inferred error sets print at most this many variant names.
+MAX_SHOWN_ERROR_NAMES = 8
+
+
 @dataclass(eq=False)
 class EnumType(Type):
     """A nominal tagged union (phase 2b, decisions D-067).
@@ -453,6 +511,8 @@ class EnumType(Type):
     # Cached by ``enum_layout`` once the variants are complete.
     layout_cache: "EnumLayout | None" = None
     layout_known: bool = False
+    # An inferred error set `f.Error` (phase 3c, decisions D-124).
+    error_set: "ErrorSetInfo | None" = None
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):
@@ -461,6 +521,14 @@ class EnumType(Type):
         return None
 
     def __str__(self) -> str:
+        # The built-in instances print from their arguments, so that an
+        # inferred error set inside one shows its variants once resolved.
+        if self.builtin == "Option" and len(self.args) == 1:
+            return option_name(self.args[0])
+        if self.builtin == "Result" and len(self.args) == 2:
+            return result_name(self.args[0], self.args[1])
+        if self.error_set is not None and self.error_set.resolved:
+            return error_set_text(self)
         return self.name
 
     def __repr__(self) -> str:
@@ -474,6 +542,74 @@ SOME_VARIANT = 0
 NONE_VARIANT = 1
 OK_VARIANT = 0
 ERR_VARIANT = 1
+
+
+def error_set_text(et: "EnumType") -> str:
+    """A resolved inferred error set as shown in diagnostics and hovers:
+    ``parse.Error { BadDigit, TooLong }`` (at most
+    ``MAX_SHOWN_ERROR_NAMES`` names, then ``...``), ``parse.Error {}``
+    when it is empty (decisions D-124)."""
+    if len(et.variants) == 0:
+        return et.name + " {}"
+    names: list[str] = []
+    for v in et.variants:
+        if len(names) == MAX_SHOWN_ERROR_NAMES:
+            names.append("...")
+            break
+        names.append(v.name)
+    return et.name + " { " + ", ".join(names) + " }"
+
+
+def is_error_set(t: "Type | None") -> bool:
+    """An inferred error set ``f.Error`` (resolved or not)."""
+    return isinstance(t, EnumType) and t.error_set is not None
+
+
+def is_unresolved_error_set(t: "Type | None") -> bool:
+    return isinstance(t, EnumType) and t.error_set is not None and not t.error_set.resolved
+
+
+def collect_error_sets(t: "Type", out: list, seen: set[int]) -> None:
+    """Append to ``out`` every inferred error set a value of ``t`` may hold
+    or mention (through ``?T`` / ``E!T`` arguments, tuples, arrays,
+    references, slices, raw pointers, fn types and closure captures); each
+    set once.  A set's own variants are not searched: they come from user
+    enums, which cannot name a set, and from flattened sets (D-124)."""
+    if isinstance(t, EnumType):
+        if t.uid in seen:
+            return
+        seen.add(t.uid)
+        if t.error_set is not None:
+            out.append(t)
+            return
+        for a in t.args:
+            if isinstance(a, Type):
+                collect_error_sets(a, out, seen)
+        return
+    if isinstance(t, (RefType, RawPtrType)):
+        collect_error_sets(t.pointee, out, seen)
+        return
+    if isinstance(t, (SliceType, ArrayType)):
+        collect_error_sets(t.elem, out, seen)
+        return
+    if isinstance(t, TupleType):
+        for e in t.elems:
+            collect_error_sets(e, out, seen)
+        return
+    if isinstance(t, FnType):
+        for p in t.params:
+            collect_error_sets(p, out, seen)
+        collect_error_sets(t.ret, out, seen)
+        return
+    if isinstance(t, StructType) and t.closure is not None:
+        if t.uid in seen:
+            return
+        seen.add(t.uid)
+        for f in t.fields:
+            collect_error_sets(f.ty, out, seen)
+        for p in t.closure.params:
+            collect_error_sets(p, out, seen)
+        collect_error_sets(t.closure.ret, out, seen)
 
 
 def option_name(payload: Type) -> str:
@@ -875,10 +1011,16 @@ class EnumLayout:
 
 def enum_layout(t: EnumType) -> EnumLayout | None:
     """The layout of ``t``, or None if a payload has no layout yet (cached
-    on ``t``, see ``layout_of``)."""
+    on ``t``, see ``layout_of``; None is never cached: an inferred error
+    set has no layout until it is resolved, D-124, and neither has an
+    ``E!T`` holding one)."""
     if t.layout_known:
         return t.layout_cache
+    if t.error_set is not None and not t.error_set.resolved:
+        return None
     lay = _compute_enum_layout(t)
+    if lay is None:
+        return None
     t.layout_cache = lay
     t.layout_known = True
     return lay

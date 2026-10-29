@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2 + Phase 3a range analysis + Phase 3b indexing and `Range` types). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1 and 2.2 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -25,6 +25,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `11_raw_pointers.charmi` | `malloc`/`free` via FFI, `?*mut u8` unwrapped with `?? { ... return 1 }`, pointer writes in `unsafe` |
 | `12_closures.charmi` | spec 3.3: `fn` values, closures with `x` / `&x` / `&mut x` captures, a linear closure called once, `map` / `map_err` |
 | `13_views.charmi` | spec 4.4: view types -- a word iterator over a text, a struct of two slices returned from one parameter; spec 5.1's `opt ?? alt` (`?? ""`, `?? return None`, `?? break`) |
+| `14_error_sets.charmi` | spec 5.1's inferred error sets: `!T` collects every error of three layers into `parse_setting.Error` (an explicit enum widened by `?`, `error.Name` members), matched exhaustively by name |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 

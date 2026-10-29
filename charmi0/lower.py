@@ -199,6 +199,8 @@ def _is_pure(e: hir.HExpr) -> bool:
         return True
     if isinstance(e, hir.HMakeEnum):
         return e.payload is None or _is_pure(e.payload)
+    if isinstance(e, hir.HErrorName):
+        return True
     return False
 
 
@@ -741,8 +743,10 @@ class FunctionLowerer:
             return self.lower_rvalue_expr(e)
         if isinstance(e, hir.HUnary) or isinstance(e, hir.HCast) or isinstance(e, hir.HStructLit):
             return self.lower_rvalue_expr(e)
-        if isinstance(e, hir.HMakeEnum):
+        if isinstance(e, hir.HMakeEnum) or isinstance(e, hir.HErrorName):
             return self.lower_rvalue_expr(e)
+        if isinstance(e, hir.HErrWiden):
+            return self.lower_match(self.widen_match(e))
         if isinstance(e, hir.HMatch):
             return self.lower_match(e)
         if isinstance(e, hir.HIndexGet):
@@ -847,6 +851,8 @@ class FunctionLowerer:
             if e.payload is not None:
                 payload = self.lower_args([e.payload], None, [], True, pending)[0]
             return cir.MakeEnum(e.ty, e.variant, payload)
+        if isinstance(e, hir.HErrorName):
+            return cir.MakeEnum(e.ty, self.set_variant(e.ty, e.name), None)
         if isinstance(e, hir.HStructLit):
             ops = self.lower_args(e.fields, None, [], True, pending)
             return cir.MakeStruct(e.struct, tuple(ops))
@@ -1438,6 +1444,58 @@ class FunctionLowerer:
             ai += 1
         self.b.switch_to(join)
         return self.result_operand(e.ty, result)
+
+    # -- inferred error sets (phase 3c, decisions D-124) -------------------------------
+
+    def set_variant(self, ty: T.Type, name: str) -> int:
+        """The index of variant ``name`` of the (resolved) error set ``ty``."""
+        if not isinstance(ty, T.EnumType):
+            raise LowerError(f"`{ty}` is not an enum")
+        k = ty.variant_index(name)
+        if k is None:
+            raise LowerError(f"the error set `{ty.name}` has no variant `{name}`")
+        return k
+
+    def widen_match(self, e: hir.HErrWiden) -> hir.HMatch:
+        """``HErrWiden`` as the ``match`` it means: each variant of the
+        source error type becomes the variant of the same name of the
+        inferred set, its payload moved over (``Result(T, E)`` sources:
+        ``Ok(v) => Ok(v), Err(x) => Err(widen(x))``).  An empty source has
+        no arms: it holds no value, like ``match e {}`` (D-051)."""
+        span = e.span
+        src = e.expr.ty
+        dst = e.ty
+        if not isinstance(src, T.EnumType) or not isinstance(dst, T.EnumType):
+            raise LowerError("error widening of a non-enum")
+        arms: list[hir.HMatchArm] = []
+        if T.is_result(dst):
+            ok_t = dst.args[0]
+            err_src = src.args[1]
+            err_dst = dst.args[1]
+            ok_local = hir.HLocal("$ok", ok_t, False, span)
+            err_local = hir.HLocal("$err", err_src, False, span)
+            ok_pat = hir.HPatVariant(span, src, T.OK_VARIANT, hir.HPatBind(span, ok_t, ok_local))
+            ok_body = hir.HMakeEnum(dst, span, T.OK_VARIANT, hir.HLocalRef(ok_t, span, ok_local))
+            err_pat = hir.HPatVariant(span, src, T.ERR_VARIANT, hir.HPatBind(span, err_src, err_local))
+            widened = hir.HErrWiden(err_dst, span, hir.HLocalRef(err_src, span, err_local))
+            err_body = hir.HMakeEnum(dst, span, T.ERR_VARIANT, widened)
+            arms.append(hir.HMatchArm([ok_pat], ok_body, span))
+            arms.append(hir.HMatchArm([err_pat], err_body, span))
+            return hir.HMatch(dst, span, e.expr, arms, span, "")
+        k = 0
+        while k < len(src.variants):
+            v = src.variants[k]
+            j = self.set_variant(dst, v.name)
+            if v.payload is None:
+                pat = hir.HPatVariant(span, src, k, None)
+                body: hir.HExpr = hir.HMakeEnum(dst, span, j, None)
+            else:
+                p = hir.HLocal("$payload", v.payload, False, span)
+                pat = hir.HPatVariant(span, src, k, hir.HPatBind(span, v.payload, p))
+                body = hir.HMakeEnum(dst, span, j, hir.HLocalRef(v.payload, span, p))
+            arms.append(hir.HMatchArm([pat], body, span))
+            k += 1
+        return hir.HMatch(dst, span, e.expr, arms, span, "")
 
     # -- no-panic helpers (decisions D-072) --------------------------------------------
 

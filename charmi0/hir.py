@@ -55,7 +55,13 @@ explicit; lowering never has to consult the AST or re-derive types:
   to prove is ``HSubslice``; ``Range(T, lo, hi)`` values coerce to and from
   their integer through ``HCoerce(kind="range")`` (``checked``: P008 on
   CIR); a ``for`` loop over constant bounds binds a ``Range`` loop variable
-  (``HFor.var_ty``).
+  (``HFor.var_ty``);
+* phase 3c (decisions D-124): an error value converted into the inferred
+  error set of the function being checked (by ``?``, ``Err(e)``, or an
+  ``E!T`` result returned from a ``!T`` function) is ``HErrWiden``;
+  ``error.Name`` in that function is ``HErrorName``.  Both name variants of
+  a set that is only resolved after every body is checked, so lowering
+  looks the variants up by name.
 
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
@@ -344,6 +350,31 @@ class HMakeEnum(HExpr):
 
     variant: int
     payload: HExpr | None
+
+
+@dataclass(eq=False)
+class HErrWiden(HExpr):
+    """Widening into an inferred error set (spec 5.1; phase 3c, decisions
+    D-124).  ``ty`` is the set ``S`` (an ``EnumType`` with ``error_set``)
+    and ``expr`` a value of a user error enum or of another inferred set
+    whose variants are all variants of ``S`` (same name, same payload
+    type); or ``ty`` is ``Result(T, S)`` and ``expr`` a ``Result(T, E)``
+    whose error side widens like that.  Lowering is a by-value ``match``
+    over ``expr``'s variants rebuilding each as the variant of ``S`` with
+    the same name, moving the payload, so a linear payload is consumed
+    exactly once."""
+
+    expr: HExpr
+
+
+@dataclass(eq=False)
+class HErrorName(HExpr):
+    """``error.Name`` (phase 3c, decisions D-124): the payload-less variant
+    ``name`` of the inferred error set ``ty`` of the function being
+    checked, which the expression adds to that set.  Its index is only
+    known once the set is resolved, so lowering looks it up by name."""
+
+    name: str
 
 
 @dataclass(eq=False)
@@ -833,6 +864,8 @@ def expr_children(e: HExpr) -> list[HExpr]:
         if e.payload is not None:
             return [e.payload]
         return []
+    if isinstance(e, HErrWiden):
+        return [e.expr]
     if isinstance(e, HMatch):
         out3: list[HExpr] = [e.scrutinee]
         for arm in e.arms:
