@@ -61,10 +61,12 @@ from . import ast
 from . import comptime as CT
 from . import embed as EM
 from . import hir
+from . import macros as MC
 from . import patterns as PM
 from . import reflect as RF
 from . import resolve as R
 from . import types as T
+from .lexer import Token
 from .diagnostics import (MAX_INSTANCE_NOTES, Diagnostics, Label, Span, drop_precheck_errors, instance_key,
                           note_instance_errors, precheck_errors)
 
@@ -123,6 +125,47 @@ def is_comptime_int(t: T.Type | None) -> bool:
 
 def is_int(t: T.Type | None) -> bool:
     return isinstance(t, T.IntType)
+
+
+# `[]u8` (phase 4e: `tok.text`, `to_text()`).
+BYTES = T.SliceType(T.U8, False)
+
+
+def is_byte_string(t: T.Type | None) -> bool:
+    """``[]u8`` or ``&[N]u8`` (a string literal)."""
+    if isinstance(t, T.SliceType):
+        return t.elem == T.U8
+    return isinstance(t, T.RefType) and isinstance(t.pointee, T.ArrayType) and t.pointee.elem == T.U8
+
+
+def slice_elem_type(t: T.Type | None) -> T.Type | None:
+    """The element type of a ``[]T``, ``[N]T`` or ``&[N]T`` (what drives a
+    `quote` repetition, D-172), else None."""
+    if isinstance(t, T.SliceType) or isinstance(t, T.ArrayType):
+        return t.elem
+    if isinstance(t, T.RefType) and isinstance(t.pointee, T.ArrayType):
+        return t.pointee.elem
+    return None
+
+
+def collect_splice_roots(parts: list, out: list[ast.Name]) -> None:
+    """The root names of the splices of a `quote` template (``fields`` of
+    ``$fields.name``), each once, in order -- also inside groups and
+    nested repetitions."""
+    for p in parts:
+        if isinstance(p, ast.QuoteSplice):
+            r = p.expr
+            while isinstance(r, ast.Field):
+                r = r.base
+            if isinstance(r, ast.Name):
+                dup = False
+                for o in out:
+                    if o.ident == r.ident:
+                        dup = True
+                if not dup:
+                    out.append(r)
+        elif isinstance(p, ast.QuoteGroup) or isinstance(p, ast.QuoteRepeat):
+            collect_splice_roots(p.parts, out)
 
 
 def is_comptime_float(t: T.Type | None) -> bool:
@@ -689,7 +732,7 @@ def item_attr_kinds(item: ast.Item) -> tuple[str, ...]:
     if isinstance(item, ast.FnDecl):
         if item.is_extern:
             return ("stack_hint",)
-        return ("recursive",)
+        return ("recursive", "intrinsic")
     return ()
 
 
@@ -930,6 +973,54 @@ def path_str(h: hir.HExpr) -> str:
     return "<value>"
 
 
+META_FIELD_OPS: tuple[str, ...] = ("token.kind", "token.text", "token.span", "token.escaped", "group.delim",
+                                    "group.tokens", "group.span", "span.line", "span.col", "span.file",
+                                    "ast.kind_of", "ast.children", "ast.span")
+
+
+def is_meta_field_op(op: str) -> bool:
+    """``hir.HMeta.op`` of a read-only field-like member of a code value
+    (decisions D-173)."""
+    return op in META_FIELD_OPS
+
+
+def runtime_part_example(name: str, ty: T.Type) -> str:
+    """A constant keeping a run-time part of the comptime-only constant
+    ``name`` (C008's help): ``const N: usize = Q.len()`` for `Tokens`,
+    ``const S: []u8 = Q.to_text()`` for another code value, a field of a
+    struct, the first element of a tuple."""
+    if ty is T.TOKENS:
+        return f"`const N: usize = {name}.len()` or `const S: []u8 = {name}.to_text()`"
+    if T.is_meta(ty) or isinstance(ty, T.AstType):
+        return f"`const S: []u8 = {name}.to_text()`"
+    if isinstance(ty, T.StructType):
+        for f in ty.fields:
+            if not contains_comptime_only(f.ty):
+                return f"`const X: {f.ty} = {name}.{f.name}`"
+    if isinstance(ty, T.TupleType):
+        k = 0
+        while k < len(ty.elems):
+            if not contains_comptime_only(ty.elems[k]):
+                return f"`const X: {ty.elems[k]} = {name}.{k}`"
+            k += 1
+    return f"`const X = ...` computed from `{name}`"
+
+
+def type_origin(t: T.Type) -> str:
+    """What a type is, for a message telling apart two types spelled alike:
+    the built-in type of macros, or a declared type and where."""
+    if T.is_meta(t) or isinstance(t, T.AstType):
+        return f"`{t}`, the built-in type of code values (spec 6.4)"
+    sp: Span | None = None
+    if isinstance(t, T.StructType) or isinstance(t, T.EnumType):
+        sp = t.span
+    if sp is not None:
+        return f"`{t}` declared at {sp.file.path}:{sp.line}:{sp.col}"
+    if (isinstance(t, T.EnumType) or isinstance(t, T.StructType)) and t.name in MC.META_TYPE_NAMES:
+        return f"`{t}`, the built-in type of macros (spec 6.4)"
+    return f"`{t}`"
+
+
 def source_text(span: Span) -> str:
     return span.file.text[span.start:span.end]
 
@@ -1036,12 +1127,37 @@ COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "&=": "&", "|=": "|", "^=": "^"
 UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
     (ast.DotName, "anonymous tuples `.{a, b}` arrive in phase 4"),
     (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
-    (ast.Quote, "`quote` arrives in phase 4"),
 ]
 
 # The builtin functions `@name(...)` (phase 4c, decisions D-157): the known
 # ones are checked by `BodyChecker.check_builtin_call`; those of later
 # slices stay T015 until they land; any other `@name` is N001.
+# The operations a std function declared `@intrinsic("name")` stands for
+# (phase 4e, decisions D-173).
+INTRINSICS: tuple[str, ...] = ("meta.lit", "meta.ast.lit", "meta.ast.binary", "meta.ast.field")
+# The signature the compiler's operation has, per intrinsic: the types of
+# its parameters, all `comptime` (`anytype`: any comptime value), and its
+# result; a declaration that differs is T001 (decisions D-179).
+INTRINSIC_SIGS: dict[str, tuple[tuple[str, ...], str]] = {
+    "meta.lit": (("anytype",), "Tokens"),
+    "meta.ast.lit": (("anytype",), "Ast(.Expr)"),
+    "meta.ast.binary": (("[]u8", "Ast(.Expr)", "Ast(.Expr)"), "Ast(.Expr)"),
+    "meta.ast.field": (("Ast(.Expr)", "Token"), "Ast(.Expr)"),
+}
+
+
+def intrinsic_type(text: str) -> T.Type:
+    """A type of ``INTRINSIC_SIGS``."""
+    if text == "anytype":
+        return T.ANY_VALUE
+    if text == "Tokens":
+        return T.TOKENS
+    if text == "Token":
+        return T.TOKEN
+    if text == "[]u8":
+        return BYTES
+    return T.ast_type("Expr")
+
 KNOWN_BUILTINS: tuple[str, ...] = ("bit_cast", "This", "compile_error", "embed_file", "set_eval_quota",
                                    "comptime_alloc", "comptime_free", "comptime_slice")
 LATER_BUILTINS: dict[str, str] = {
@@ -1271,6 +1387,125 @@ def returns_type(d: ast.Node) -> bool:
         return False
     r = unparen(d.ret)
     return isinstance(r, ast.Name) and r.ident == "type"
+
+
+def returns_code(ret: ast.Expr | None) -> bool:
+    """The result type expression of a macro (spec 6.4): ``Tokens``, an
+    ``Ast(K)``, or ``?`` / ``E!`` / ``[]`` / ``[N]`` / a tuple of those, as
+    written (a declaration named ``Tokens`` or ``Ast`` is not checked here;
+    sema evaluates the type afterwards)."""
+    if ret is None:
+        return False
+    r = unparen(ret)
+    if isinstance(r, ast.Name):
+        return r.ident == "Tokens"
+    if isinstance(r, ast.Call):
+        c = unparen(r.callee)
+        return isinstance(c, ast.Name) and c.ident == "Ast"
+    if isinstance(r, ast.ErrorUnionType):
+        return returns_code(r.ok)
+    if isinstance(r, ast.OptionalType):
+        return returns_code(r.inner)
+    if isinstance(r, ast.SliceType) or isinstance(r, ast.ArrayType):
+        return returns_code(r.elem)
+    if isinstance(r, ast.Tuple):
+        for el in r.elems:
+            if returns_code(el):
+                return True
+    return False
+
+
+# The types of code values a macro function's parameters may have, as
+# written (decisions D-170): these, `Ast(K)`, and `?T` / `[]T` of them.
+CODE_TYPE_NAMES: tuple[str, ...] = ("Tokens", "Token", "Group", "TokenTree", "Span", "AstChild", "CallNode",
+                                    "BinaryNode", "FieldNode", "ParseError")
+
+
+def is_code_param_type(e: ast.Expr) -> bool:
+    """A type of code values as written: one of ``CODE_TYPE_NAMES``, an
+    ``Ast(...)``, or ``?T`` / ``[]T`` of one."""
+    r = unparen(e)
+    if isinstance(r, ast.Name):
+        return r.ident in CODE_TYPE_NAMES
+    if isinstance(r, ast.Call):
+        c = unparen(r.callee)
+        return isinstance(c, ast.Name) and c.ident == "Ast"
+    if isinstance(r, ast.OptionalType):
+        return is_code_param_type(r.inner)
+    if isinstance(r, ast.SliceType):
+        return is_code_param_type(r.elem)
+    return False
+
+
+def mentions_name(e: ast.Expr | None, names: list[str]) -> bool:
+    """``e`` (a type expression) names one of ``names``."""
+    if e is None:
+        return False
+    if isinstance(e, ast.Name):
+        return e.ident in names
+    if isinstance(e, ast.DotName):
+        return False
+    if isinstance(e, ast.SliceType) or isinstance(e, ast.ArrayType):
+        if isinstance(e, ast.ArrayType) and mentions_name(e.length, names):
+            return True
+        return mentions_name(e.elem, names)
+    if isinstance(e, ast.OptionalType):
+        return mentions_name(e.inner, names)
+    if isinstance(e, ast.ErrorUnionType):
+        return mentions_name(e.error, names) or mentions_name(e.ok, names)
+    if isinstance(e, ast.PtrType):
+        return mentions_name(e.pointee, names)
+    if isinstance(e, ast.FnTypeExpr):
+        for pe in e.params:
+            if mentions_name(pe, names):
+                return True
+        return mentions_name(e.ret, names)
+    for c in ast_children(e):
+        if mentions_name(c, names):
+            return True
+    return False
+
+
+def is_macro_decl(d: ast.FnDecl) -> bool:
+    """A *macro function* (decisions D-170): every parameter is ``comptime``
+    and holds code (``is_code_param_type``), and no type of the signature
+    names one -- so the signature does not depend on the arguments.  It is
+    no template: one signature, one body checked at its definition, and,
+    being comptime-only, every call runs at compile time."""
+    if d.is_extern or len(d.params) == 0:
+        return False
+    names: list[str] = []
+    for p in d.params:
+        if not p.is_comptime or not is_code_param_type(p.ty):
+            return False
+        names.append(p.name)
+    for p in d.params:
+        if mentions_name(p.ty, names):
+            return False
+    return not mentions_name(d.ret, names)
+
+
+def code_template_decl(d: ast.FnDecl) -> bool:
+    """A template checked once at its definition (decisions D-170): it has
+    comptime parameters, all of them hold code (``is_code_param_type``),
+    no type of the signature names one, and the result is no inferred error
+    set ``!T``."""
+    names: list[str] = []
+    for p in d.params:
+        if p.is_comptime:
+            if not is_code_param_type(p.ty):
+                return False
+            names.append(p.name)
+    if len(names) == 0:
+        return False
+    for p in d.params:
+        if mentions_name(p.ty, names):
+            return False
+    if d.ret is not None:
+        r = unparen(d.ret)
+        if isinstance(r, ast.ErrorUnionType) and r.error is None:
+            return False
+    return not mentions_name(d.ret, names)
 
 
 def has_type_params(d: ast.FnDecl) -> bool:
@@ -1642,6 +1877,18 @@ class Checker:
         # evaluated (``T.size`` of one is T018); the reflection uses, for
         # tools (the member's span, the type, the member, its value text).
         self.reflect_b: RF.Builtins | None = None
+        # Phase 4e (spec 6.4, decisions D-170, D-171): the built-in types of
+        # macros (`AstKind`, `TokenTree`, `CallNode`, ...), made on first use.
+        self.meta_b: MC.MetaBuiltins | None = None
+        # Uses of a built-in name of macros that an on-demand import of the
+        # module also supplies (it never does, D-109): (span, name, import)
+        # for a note on an error there (decisions D-179).
+        self.soft_shadows: list[tuple[Span, str, str]] = []
+        # > 0 while the definition check of a template whose comptime
+        # parameters hold code runs (D-170): its comptime evaluations are
+        # skipped (the parameters have no values); real work it causes
+        # (another body, a constant) runs with the count saved at 0.
+        self.defn_checks = 0
         self.defining: set[int] = set()
         self.reflect_uses: list[tuple[Span, T.Type, str, str]] = []
         # `@compile_error` messages evaluated (phase 4c, D-157) and the types
@@ -1776,15 +2023,21 @@ class Checker:
         self.resolve_all_error_sets()
         self.check_recursive_results()
         functions = []
+        comptime_fns: list[hir.HFunction] = []
         for fsym in self.fn_order:
             # Comptime-only functions are never lowered; a function with
             # comptime parameters only through its instances (D-137, D-142).
             if fsym.hfn is not None and not fsym.comptime_only and not fsym.is_template:
                 functions.append(fsym.hfn)
+            elif fsym.hfn is not None and fsym.comptime_only and fsym.hfn.body is not None:
+                comptime_fns.append(fsym.hfn)  # for tools (phase 4e)
         for isym in self.instance_order:
             if (isym.hfn is not None and not isym.comptime_only and not self.precheck_only_fn(isym)
                     and not isym.body_deferred):
                 functions.append(isym.hfn)
+            elif (isym.hfn is not None and isym.comptime_only and isym.hfn.body is not None
+                  and not self.precheck_only_fn(isym)):
+                comptime_fns.append(isym.hfn)  # an instance of a comptime-only template, for tools (D-179)
         for lsym in self.lazy_fns:
             # Members of constructed types, in order of first use (D-146).
             if lsym.hfn is not None and not lsym.comptime_only and not lsym.is_template:
@@ -1806,7 +2059,8 @@ class Checker:
         for et in self.enums:
             if not T.contains_param(et) and not contains_comptime_only(et):
                 enums.append(et)
-        return hir.HProgram(functions=functions, externs=externs, structs=structs,
+        self.note_soft_shadows()
+        return hir.HProgram(functions=functions, externs=externs, structs=structs, comptime_fns=comptime_fns,
                             main=self.main, link_libs=list(self.link_libs), enums=enums,
                             lowerable=self.lowerable, literal_topics=list(self.literal_topics),
                             instance_calls=list(self.instance_calls), prechecks=list(self.prechecks),
@@ -2345,6 +2599,12 @@ class Checker:
     def eval_const(self, sym: R.ConstSymbol, use_span: Span) -> R.ConstValue:
         if sym.state == R.CONST_DONE and sym.value is not None:
             return sym.value
+        if self.defn_checks > 0:
+            saved = self.defn_checks
+            self.defn_checks = 0  # a real constant, evaluated for real (D-170)
+            v = self.eval_const(sym, use_span)
+            self.defn_checks = saved
+            return v
         if sym.state == R.CONST_EVALUATING:
             if sym.value is not None:
                 # A struct type under construction: refer to it (e.g. `next: *Node`).
@@ -2822,15 +3082,35 @@ class Checker:
             return None
         if isinstance(e, ast.Field):
             base = self.import_of(e.base, scope)
-            if base is None:
-                return None
-            if base.target is None:
-                return base
-            sym = base.target.lookup(e.name)
-            if isinstance(sym, R.ImportSymbol):
-                self.check_visible(sym, base, e.name_span)
-                return sym
+            if base is not None:
+                if base.target is None:
+                    return base
+                sym = base.target.lookup(e.name)
+                if isinstance(sym, R.ImportSymbol):
+                    self.check_visible(sym, base, e.name_span)
+                    return sym
+            return self.full_path_import(e, scope)
         return None
+
+    def full_path_import(self, e: ast.Field, scope: R.LocalScope | None) -> R.ImportSymbol | None:
+        """``a.b`` after ``import a.b`` (also ``import a.b as m``): the full
+        module path names the module when ``a`` is not bound here (Java's
+        fully qualified names; phase 4e, decisions D-178), so
+        ``std.meta.assert(..)`` works next to ``meta.assert(..)``."""
+        segs: list[str] = []
+        cur: ast.Expr = e
+        while isinstance(cur, ast.Field):
+            segs.append(cur.name)
+            cur = unparen(cur.base)
+        if not isinstance(cur, ast.Name):
+            return None
+        if scope is not None and scope.lookup(cur.ident) is not None:
+            return None
+        if self.lookup_name(cur.ident, None) is not None:
+            return None
+        segs.append(cur.ident)
+        segs.reverse()
+        return R.import_by_path(self.scope, segs)
 
     def module_member(self, isym: R.ImportSymbol, name: str, name_span: Span) -> R.Symbol | None:
         """The item ``name`` of the module ``isym`` names: N001 if it has
@@ -3016,7 +3296,7 @@ class Checker:
                 return None  # also an import: a module is not a type
             if name in T.PRIMITIVES:
                 return T.PRIMITIVES[name]
-            return self.soft_builtin_type(name)  # `TypeKind`, `Field`, ... (D-154)
+            return self.soft_builtin_type(name, e.span)  # `TypeKind`, `Field`, ... (D-154)
         if isinstance(e, ast.BuiltinCall) and e.name == "This" and len(e.args) == 0 and len(e.kwargs) == 0:
             if owner is not None:
                 self.this_uses.append((e.span, owner))  # for tools
@@ -3025,7 +3305,8 @@ class Checker:
             # `List(u8).init()`, `Pair(i32, u8) { .. }`: a type constructor
             # call (phase 4b, decisions D-146), evaluated once per scope;
             # also `Range(T, lo, hi)`.
-            if self.is_range_ctor(e, owner, scope) or self.ctor_symbol(e, owner, scope) is not None:
+            if (self.is_range_ctor(e, owner, scope) or self.is_ast_ctor(e, owner, scope)
+                    or self.ctor_symbol(e, owner, scope) is not None):
                 return self.eval_ctor_call(e, owner, scope)
             return None
         if isinstance(e, ast.Field):
@@ -3081,13 +3362,18 @@ class Checker:
         return None
 
     def name_exists(self, name: str, owner: T.Type | None, scope: R.LocalScope | None) -> bool:
+        if self.user_name_exists(name, owner, scope):
+            return True
+        return name in T.PRIMITIVES or name in RF.BUILTIN_TYPE_NAMES or name in MC.META_TYPE_NAMES
+
+    def user_name_exists(self, name: str, owner: T.Type | None, scope: R.LocalScope | None) -> bool:
+        """A local, ``Self`` or a module-level name (a declaration or an
+        import) called ``name``: it hides a soft built-in name."""
         if scope is not None and scope.lookup(name) is not None:
             return True
         if name == "Self" and owner is not None:
             return True
-        if self.lookup_name(name, None) is not None:
-            return True
-        return name in T.PRIMITIVES or name in RF.BUILTIN_TYPE_NAMES
+        return self.lookup_name(name, None) is not None
 
     def is_type_like(self, e: ast.Expr, owner: T.Type | None,
                      scope: R.LocalScope | None) -> bool:
@@ -3105,7 +3391,7 @@ class Checker:
             return True
         if isinstance(e, TYPE_EXPR_NODES):
             return True
-        if isinstance(e, ast.Call) and self.is_range_ctor(e, owner, scope):
+        if isinstance(e, ast.Call) and (self.is_range_ctor(e, owner, scope) or self.is_ast_ctor(e, owner, scope)):
             return True
         if isinstance(e, ast.Call) and self.ctor_symbol(e, owner, scope) is not None:
             return True  # a type constructor call (phase 4b, D-146)
@@ -3152,6 +3438,8 @@ class Checker:
         t: T.Type = ERR
         if self.is_range_ctor(e, owner, scope):
             t = self.eval_range_type(e, owner, scope)
+        elif self.is_ast_ctor(e, owner, scope):
+            t = self.eval_ast_type(e, owner, scope)  # `Ast(.Expr)` (phase 4e, D-170)
         else:
             res = self.comptime_eval(e, T.TYPE, owner, scope, e.span, "evaluating this type constructor call",
                                      see_topics=scope is not None)
@@ -3395,6 +3683,12 @@ class Checker:
         if isinstance(e, ast.Call):
             if self.is_range_ctor(e, owner, scope):
                 return self.eval_range_type(e, owner, scope)
+            if self.is_ast_ctor(e, owner, scope):
+                return self.eval_ctor_call(e, owner, scope)  # `Ast(K)` (phase 4e, D-170)
+            csym = self.code_callee(e, owner, scope)
+            if csym is not None:
+                self.report_splice_later(csym, e.span)  # a macro in a type position (D-170)
+                return ERR
             return self.eval_ctor_call(e, owner, scope)  # a type constructor (phase 4b, D-146)
         if isinstance(e, ast.Index) and self.value_rooted(e, scope):
             return self.eval_type_value(e, owner, scope)  # `TS[0]` (D-145, D-153)
@@ -3683,7 +3977,7 @@ class Checker:
             self.error("N001", "`Self` is only available inside a struct or enum body", span,
                        label="not inside a struct or enum")
             return ERR
-        soft = self.soft_builtin_type(name)  # `TypeKind`, `Field`, `Variant`, `Decl` (D-154)
+        soft = self.soft_builtin_type(name, span)  # `TypeKind`, `Field`, `Variant`, `Decl` (D-154)
         if soft is not None:
             return soft
         self.error("N001", f"cannot find type `{name}` in this scope", span, label="not found")
@@ -3700,13 +3994,118 @@ class Checker:
             self.enums.append(self.reflect_b.type_kind)
         return self.reflect_b
 
-    def soft_builtin_type(self, name: str) -> T.Type | None:
-        """``TypeKind`` / ``Field`` / ``Variant`` / ``Decl``: callers have
-        found no declaration of ``name`` (a user declaration wins, like
-        ``Range``)."""
-        if name not in RF.BUILTIN_TYPE_NAMES:
+    def soft_builtin_type(self, name: str, span: Span | None = None) -> T.Type | None:
+        """``TypeKind`` / ``Field`` / ``Variant`` / ``Decl`` (phase 4c) and
+        the types of macros, ``Tokens``, ``Token``, ``TokenTree``, ``AstKind``,
+        ... (phase 4e, D-170): callers have found no declaration of ``name``
+        (a user declaration wins, like ``Range``).  ``span``: the use, noted
+        when an on-demand import also supplies a macro type's name."""
+        if name in RF.BUILTIN_TYPE_NAMES:
+            return self.builtins().by_name(name)
+        if name in MC.META_TYPE_NAMES:
+            if span is not None:
+                self.soft_shadow_use(name, span)
+            return self.meta().by_name(name)  # None for `Ast`, a type constructor
+        return None
+
+    def soft_shadow_use(self, name: str, span: Span) -> None:
+        """Record a use of the built-in ``name`` in a module one of whose
+        on-demand imports has an item ``name`` (which it does not supply,
+        D-109): an error at the use gets a note (decisions D-179)."""
+        ms = self.scope
+        if not isinstance(ms, R.ModuleScope):
+            return
+        for star in ms.star_imports:
+            if star.kind == "module" and star.target is not None:
+                s = star.target.lookup(name)
+                if s is not None and R.visible_from(s, ms):
+                    self.soft_shadows.append((span, name, star.text()))
+                    return
+
+    def note_soft_shadows(self) -> None:
+        for sp, name, imp in self.soft_shadows:
+            path = imp
+            if path.endswith(".*"):
+                path = path[0:len(path) - 2]
+            note = (f"`{name}` here is the built-in type of macros (spec 6.4): `import {imp}` has an item "
+                    f"`{name}` too, but an on-demand import never supplies a built-in name (decisions D-109, "
+                    f"D-170); import it by name, `import {path}.{name}`, to use it")
+            for d in self.diags.items:
+                if (d.severity == "error" and d.span is not None and d.span.file is sp.file
+                        and d.span.start == sp.start and note not in d.notes):
+                    d.notes.append(note)
+
+    def meta(self) -> MC.MetaBuiltins:
+        """The built-in types of macros of this program (phase 4e, D-171),
+        made on first use; the free enums (`AstKind`, `TokenKind`,
+        `Delimiter`, `NodeKind`) join the program's enums like `TypeKind`."""
+        if self.meta_b is None:
+            self.meta_b = MC.MetaBuiltins()
+            for et in self.meta_b.free_enums():
+                self.enums.append(et)
+        return self.meta_b
+
+    def is_ast_ctor(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> bool:
+        """``Ast(...)`` naming the built-in type constructor ``Ast(K)`` (spec
+        6.4): no declaration named ``Ast`` in scope (D-170)."""
+        callee = unparen(e.callee)
+        return (isinstance(callee, ast.Name) and callee.ident == "Ast"
+                and not self.user_name_exists("Ast", owner, scope))
+
+    def eval_ast_type(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> T.Type:
+        """``Ast(K)`` (spec 6.4; decisions D-170): ``K`` a comptime-known
+        ``AstKind`` (T001 otherwise), one memoized ``types.AstType`` per
+        kind."""
+        if len(e.args) != 1:
+            self.error("T002", f"`Ast` takes 1 argument (an `AstKind`) but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected `Ast(K)`",
+                       help="write `Ast(.Expr)`; the kinds are " + ", ".join("`." + k + "`" for k in T.AST_KIND_NAMES)
+                            + " (decisions D-170)")
+            return ERR
+        res = self.comptime_eval(e.args[0], self.meta().ast_kind, owner, scope, e.args[0].span,
+                                 "evaluating this `AstKind`", see_topics=scope is not None)
+        if not res.ok or not isinstance(res.value, CT.VEnum):
+            return ERR
+        k = res.value.variant
+        if k < 0 or k >= len(T.AST_KIND_NAMES):
+            return ERR
+        return T.ast_type(T.AST_KIND_NAMES[k])
+
+    def code_callee(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> R.FnSymbol | None:
+        """The function ``e`` calls when it returns ``Tokens`` or an
+        ``Ast(K)`` -- a macro, whose result is code (spec 6.4) -- else None:
+        ``f(..)``, ``util.f(..)``, ``Outer.f(..)``."""
+        callee = unparen(e.callee)
+        sym: object = None
+        if isinstance(callee, ast.Name):
+            if scope is not None and scope.lookup(callee.ident) is not None:
+                return None
+            sym = self.lookup_name(callee.ident, None)
+        elif isinstance(callee, ast.Field):
+            isym = self.import_of(callee.base, scope)
+            if isym is not None:
+                if isym.target is not None:
+                    sym = isym.target.lookup(callee.name)
+            else:
+                base = self.type_path(callee.base, owner, scope)
+                if base is not None and is_nominal(base):
+                    assert isinstance(base, (T.StructType, T.EnumType))
+                    sym = base.assoc.get(callee.name)
+        if not isinstance(sym, R.FnSymbol) or sym.decl is None or not isinstance(sym.decl, ast.FnDecl):
             return None
-        return self.builtins().by_name(name)
+        if sym.intrinsic != "" or returns_code(sym.decl.ret):
+            return sym
+        return None
+
+    def report_splice_later(self, sym: R.FnSymbol, span: Span) -> None:
+        """T015 until phase 4f: the result of a macro used where code is
+        expected (an expression, statement, item or type position of run-time
+        code) would be spliced (spec 6.4 "Getting code out: splicing")."""
+        self.error("T015", f"splicing the code `{sym.qual_name}` returns into the program arrives in phase 4f",
+                   span, label="code used as a run-time value",
+                   help="until then, call macros from comptime code (a `comptime { }` block, a constant, a "
+                        "comptime-only function) and inspect the code there: `.to_text()`, `.len()`, "
+                        "`.parse(K)` (decisions D-170)")
 
     def reflect_view(self, t: T.Type, ms: R.ModuleScope | None) -> str:
         """The visibility class ("all", "package", "public") of the module
@@ -4291,6 +4690,17 @@ class Checker:
         if real:
             self.end_real(saved)
         sym.sig_state = R.SIG_DECLARED
+        hfn = sym.hfn
+        if sym.comptime_only and hfn is not None:
+            bad = is_err(hfn.ret)
+            for p in hfn.params:
+                if is_err(p.ty):
+                    bad = True
+            if bad:
+                # An error in its signature (a run-time parameter of a
+                # comptime-only type, C008): the interpreter cannot run it,
+                # so its comptime calls stop silently (D-143, D-179).
+                sym.body_errors = True
 
     def ensure_declared(self, sym: R.FnSymbol, span: Span | None) -> bool:
         """The signature of ``sym`` exists (declared on demand, decisions
@@ -4315,9 +4725,15 @@ class Checker:
         owner = sym.owner
         if owner is not None and sym.template is None:
             self.check_attrs(d.attrs, ("recursive",))
-        if sym.template is None and has_comptime_params(d):
-            self.declare_template(sym)
+        if self.intrinsic_attr(sym, d):
+            self.declare_intrinsic(sym)
             return
+        if sym.template is None and has_comptime_params(d):
+            if is_macro_decl(d):
+                sym.macro_params = True  # no instances: one body, checked at its definition (D-170)
+            else:
+                self.declare_template(sym)
+                return
         symbol = R.link_name(sym)  # `main` is renamed by check_main
         if isinstance(owner, (T.StructType, T.EnumType)) and owner.constructed:
             # Members of constructed types whose names spell alike in link
@@ -4349,7 +4765,7 @@ class Checker:
         self.sig_param_spans = {}
         bound = 0
         for p in d.params:
-            if p.is_comptime:
+            if p.is_comptime and not sym.macro_params:
                 if p.name in seen:
                     R.report_duplicate(p.name, p.name_span, seen[p.name], self.diags)
                 elif p.name != "_":
@@ -4361,7 +4777,15 @@ class Checker:
                 bound += 1
                 continue
             ty = self.eval_type(p.ty, owner, scope)
-            if not is_err(ty) and contains_comptime_only(ty):
+            if p.is_comptime and not is_err(ty) and not contains_comptime_only(ty):
+                # A declaration named `Tokens` / `Ast` hid the built-in: not a
+                # macro function after all (rare; D-170).
+                self.error("T015", f"the comptime parameter `{p.name}` of the macro function `{sym.qual_name}` "
+                           f"must hold code (`Tokens`, `Token`, `Ast(K)`, ...), not `{ty}`", p.ty.span,
+                           label="not code",
+                           help="rename the declaration that hides the built-in type (decisions D-170)")
+                ty = ERR
+            if not p.is_comptime and not is_err(ty) and contains_comptime_only(ty):
                 self.error("C008", f"the parameter `{p.name}` has the comptime-only type `{ty}`, so it must be "
                            "`comptime`", p.ty.span, label="a run-time parameter of a comptime-only type",
                            help=f"write `comptime {p.name}: {ty}`: a value of `{ty}` exists only at compile time "
@@ -4399,6 +4823,10 @@ class Checker:
                 # A result holding `type` (a type constructor): its calls
                 # are memoized per argument tuple (phase 4b, D-146).
                 sym.memoized = holds_type(hfn.ret)
+        if sym.macro_params:
+            # A macro function takes only code, which exists only at compile
+            # time: it is comptime-only whatever it returns (D-170).
+            sym.comptime_only = True
         self.sig_params = saved_sig
         self.sig_param_spans = saved_sig_spans
         rec = self.recursive_attr(d, owner)
@@ -4412,6 +4840,170 @@ class Checker:
                 sym.self_kind = "mut" if t0.mut else "ref"
         self.hfn_syms[hfn] = sym
         sym.hfn = hfn
+
+    def intrinsic_attr(self, sym: R.FnSymbol, d: ast.FnDecl) -> bool:
+        """``@intrinsic("name")`` before a function (phase 4e, decisions
+        D-173): only the standard library may declare one (T015 elsewhere),
+        it names a compiler operation (``INTRINSICS``; T001 otherwise) and the
+        declaration has no body.  True when ``sym`` is a valid intrinsic."""
+        found = False
+        for a in d.attrs:
+            if a.name != "intrinsic":
+                continue
+            found = True
+            if not self.in_stdlib(sym.module):
+                self.error("T015", "`@intrinsic` is reserved for the standard library", a.span,
+                           label="not in the standard library",
+                           help="an intrinsic binds a body-less declaration in `std` to an operation of the "
+                                "compiler, such as `std.meta.lit` (decisions D-173)")
+                return False
+            if len(a.args) != 1 or not isinstance(a.args[0], ast.StrLit) or len(a.kwargs) != 0:
+                self.error("T001", "`@intrinsic` expects one string argument: `@intrinsic(\"meta.lit\")`", a.span)
+                return False
+            lit = a.args[0]
+            assert isinstance(lit, ast.StrLit)
+            name = lit.value.decode("utf-8", errors="replace")
+            if name not in INTRINSICS:
+                self.error("T001", f"unknown intrinsic `{name}`", lit.span, label="not an operation of the compiler",
+                           help="the intrinsics are " + ", ".join("`" + n + "`" for n in INTRINSICS)
+                                + " (decisions D-173)")
+                return False
+            if d.body is not None or sym.owner is not None:
+                self.error("T015", "an intrinsic is a body-less module-level function", d.name_span,
+                           label="remove the body",
+                           help="the compiler implements it; write only its signature (decisions D-173)")
+                return False
+            sym.intrinsic = name
+        return found and sym.intrinsic != ""
+
+    def in_stdlib(self, ms: object) -> bool:
+        """The module ``ms`` is a file of the standard library (its source
+        root is `std`'s, or -- found through another root that contains the
+        standard library directory -- its real path is under it)."""
+        if not isinstance(ms, R.ModuleScope):
+            return False
+        if ms.root is not None and ms.root.kind == "std":
+            return True
+        stdlib = self.graph.search.stdlib if self.graph.search is not None else None
+        if stdlib is None or stdlib == "":
+            return False
+        top = os.path.realpath(stdlib)
+        real = os.path.realpath(ms.real_path)
+        return real.startswith(top + os.sep)
+
+    def declare_intrinsic(self, sym: R.FnSymbol) -> None:
+        """The signature of an intrinsic (decisions D-173): its parameter
+        and result types are evaluated, except a parameter written
+        ``anytype``, which takes any comptime value (``std.meta.lit``);
+        ``BodyChecker.check_intrinsic_call`` checks the calls."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        ret: T.Type = T.VOID
+        if d.ret is not None:
+            ret = self.eval_type(d.ret, None, None)
+        hfn = hir.HFunction(name=sym.qual_name, symbol=R.link_name(sym), params=[], ret=ret, body=None,
+                            span=d.span, is_pub=d.is_pub, name_span=d.name_span)
+        for p in d.params:
+            pt = unparen(p.ty)
+            ty: T.Type = T.ANY_VALUE
+            if not (isinstance(pt, ast.Name) and pt.ident == "anytype"):
+                ty = self.eval_type(p.ty, None, None)
+            local = hir.HLocal(name=p.name, ty=ty, mutable=False, span=p.name_span, is_param=True,
+                               id=len(hfn.params))
+            hfn.params.append(local)
+        if not is_err(ret) and contains_comptime_only(ret):
+            sym.comptime_only = True
+        self.hfn_syms[hfn] = sym
+        sym.hfn = hfn
+        self.check_intrinsic_sig(sym, hfn, d)
+
+    def check_intrinsic_sig(self, sym: R.FnSymbol, hfn: hir.HFunction, d: ast.FnDecl) -> None:
+        """The declaration of an intrinsic must have the signature of the
+        compiler's operation (``INTRINSIC_SIGS``): T001 at it otherwise, and
+        its calls are then erroneous without more errors (``body_errors``;
+        decisions D-179) -- a standard library given with ``--stdlib`` may
+        declare anything."""
+        want = INTRINSIC_SIGS.get(sym.intrinsic)
+        if want is None:
+            return
+        ok = len(d.params) == len(want[0]) and hfn.ret == intrinsic_type(want[1])
+        i = 0
+        while ok and i < len(d.params):
+            pty = hfn.params[i].ty
+            if not d.params[i].is_comptime or pty != intrinsic_type(want[0][i]):
+                ok = False
+            i += 1
+        if ok:
+            return
+        names = ("v", "a", "b", "c")
+        if sym.intrinsic == "meta.ast.binary":
+            names = ("op", "l", "r", "c")
+        elif sym.intrinsic == "meta.ast.field":
+            names = ("base", "name", "c", "d")
+        parts: list[str] = []
+        k = 0
+        while k < len(want[0]):
+            parts.append(f"comptime {names[k]}: {want[0][k]}")
+            k += 1
+        self.error("T001", f"the intrinsic `{sym.intrinsic}` has the signature `fn({', '.join(parts)}) {want[1]}`",
+                   d.name_span, label="declared with another signature",
+                   help="an intrinsic's declaration must match the operation of the compiler it binds "
+                        "(decisions D-173, D-179)")
+        sym.body_errors = True
+
+    def definition_check(self, sym: R.FnSymbol) -> None:
+        """Check the body of a template whose comptime parameters all hold
+        code (``Tokens``, ``Ast(K)``, ...) once at its definition (decisions
+        D-170, an exception to D-142's "uninstantiated bodies are not
+        checked"): each such parameter is a comptime constant of its type
+        whose value is unknown, so the comptime code using it is checked but
+        not evaluated, and M004 / N001 in a template nobody calls are
+        reported.  The HIR is dropped.  When it reports errors, calls of the
+        template report nothing more (``body_errors``); otherwise every
+        instance is checked as usual."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        if d.body is None:
+            return
+        errors_before = self.diags.error_count()
+        n_closures = len(self.closure_fns)
+        prev = self.enter(sym.module)
+        self.defn_checks += 1
+        scope = R.LocalScope(sym.env)
+        hfn = hir.HFunction(name=sym.qual_name, symbol="", params=[], ret=T.VOID, body=None, span=d.span,
+                            is_unsafe=d.is_unsafe, owner=sym.owner, name_span=d.name_span)
+        ok = True
+        for p in d.params:
+            pty = self.eval_type(p.ty, sym.owner, scope)
+            if is_err(pty):
+                ok = False
+                continue
+            if p.is_comptime:
+                cv = R.ConstValue("value", pty)
+                cv.is_param = True
+                if p.name != "_":
+                    scope.define(p.name, cv)
+            else:
+                local = hir.HLocal(name=p.name, ty=pty, mutable=False, span=p.name_span, is_param=True,
+                                   id=len(hfn.params))
+                hfn.params.append(local)
+                hfn.locals.append(local)
+        if ok and d.ret is not None:
+            hfn.ret = self.eval_type(d.ret, sym.owner, scope)
+            if is_err(hfn.ret):
+                ok = False
+        if ok:
+            bc = BodyChecker(self, None, hfn, sym.owner)
+            bc.scope = R.LocalScope(scope)
+            bc.ct_all = contains_comptime_only(hfn.ret)
+            bc.check_fn_body(d.body)
+        self.defn_checks -= 1
+        self.leave(prev)
+        # The closures of the dropped HIR are not the program's (each
+        # instance makes its own).
+        del self.closure_fns[n_closures:]
+        if self.diags.error_count() > errors_before:
+            sym.body_errors = True  # its calls report nothing more (no duplicates per instance)
 
     def declare_template(self, sym: R.FnSymbol) -> None:
         """A function with ``comptime`` parameters (spec 6.1 rule 1;
@@ -4657,6 +5249,12 @@ class Checker:
         fixpoint), ``checking_fns`` in which order (T031 notes)."""
         if sym.body_state != R.BODY_UNCHECKED:
             return
+        if self.defn_checks > 0:
+            saved_defn = self.defn_checks
+            self.defn_checks = 0  # a real body, checked for real (D-170)
+            self.check_fn_body(sym, need, need_at)
+            self.defn_checks = saved_defn
+            return
         if self.prechecking > 0 and not self.is_precheck_sym(sym):
             # A real body the generic pre-check needs (a real instance, an
             # inferred error set): its errors are real (decisions D-148).
@@ -4668,8 +5266,12 @@ class Checker:
         assert isinstance(d, ast.FnDecl)
         if sym.is_template:
             # Uninstantiated bodies are not checked; each instance's is
-            # (decisions D-142).
+            # (decisions D-142) -- except that a template whose comptime
+            # parameters all hold code is checked once at its definition too
+            # (D-170).
             sym.body_state = R.BODY_CHECKED
+            if sym.template is None and code_template_decl(d):
+                self.definition_check(sym)
             return
         if sym.hfn is None:
             self.declare_fn(sym)  # needed early, by comptime code (D-143)
@@ -4699,6 +5301,7 @@ class Checker:
         # The body of a comptime-only function is comptime code: its
         # parameters and locals have values when it is evaluated (D-137).
         bc.ct_all = sym.comptime_only
+        bc.late_ct = sym.comptime_only and sym.template is None and not sym.precheck
         first_item = len(self.diags.items)
         member_notes: list[str] = []
         if (sym.lazy and sym.template is None and not sym.precheck
@@ -4766,6 +5369,10 @@ class Checker:
         obligations of check-time folding (P002-P004, D-044, D-114) gets the
         placeholder 0.  A literal needs no interpreter.  The value is frozen
         (decisions D-140) so it may leave the evaluation."""
+        if self.defn_checks > 0:
+            # A template's definition check: its code parameters have no
+            # values, so nothing is evaluated (D-170).
+            return CtResult(False, ERR, None)
         self.evaluations.append(site)
         if is_err(h.ty):
             self.comptime_failed(first)
@@ -4929,6 +5536,12 @@ class Checker:
         aggregate holding a function value -- rebuilt as literals."""
         ty = cv.ty
         assert ty is not None
+        if cv.value is None and self.defn_checks > 0:
+            # A code parameter of a template's definition check: a comptime
+            # value of type `ty` that is not known, so the code using it is
+            # checked but not evaluated (`[]Tokens`, `?Ast(.Expr)`; D-170,
+            # D-179).
+            return hir.HOpaque(ty, span)
         if CT.is_aggregate(ty) and not CT.has_fn_value(cv.value):
             if cv.static_obj is None:
                 cv.static_obj = CT.static_object(ty, cv.value)
@@ -5914,6 +6527,16 @@ class BodyChecker:
         self.ct_stopped = False
         self.ct_unknown = 0
         self.unavailable_linear = False
+        # Phase 4e (decisions D-179): checking the body of a comptime-only
+        # function that is no template instance -- a macro function, or one
+        # over run-time parameters -- whose parameters have values only when
+        # the interpreter runs it: there `@compile_error` is reported when
+        # it is evaluated, and a `comptime if` / `comptime for` naming a
+        # parameter is checked as the plain form.
+        self.late_ct = False
+        # The element locals of the `$( ... )*` repetitions checked so far
+        # (for M004's help, decisions D-179).
+        self.repeat_elems: set[hir.HLocal] = set()
         self.unrolled = 0
         self.next_id = 0
         if hfn is not None:
@@ -6409,8 +7032,13 @@ class BodyChecker:
               and isinstance(src, T.EnumType) and src.args[0] == target.args[0] and is_error_enum(src.args[1])):
             help = ("an explicit error type takes only its own errors: declare the function with `!T` to infer an "
                     "error set, or convert with `map_err` (decisions D-124)")
+        notes: list[str] = []
+        if str(target) == str(src):
+            # Two types spelled alike: a declaration named like a built-in
+            # (`Tokens`, `Span`) and the built-in (decisions D-170, D-179).
+            notes.append(f"expected {type_origin(target)}, found {type_origin(src)}")
         self.error("T001", f"mismatched types: expected `{target}`, found `{src}`", h.span,
-                   label=f"expected `{target}`", help=help)
+                   label=f"expected `{target}`", help=help, notes=notes)
         return h
 
     def coerce_range(self, h: hir.HExpr, target: T.Type) -> hir.HExpr | None:
@@ -6821,12 +7449,462 @@ class BodyChecker:
             return self.err_expr(e.span)
         if isinstance(e, TYPE_EXPR_NODES):
             return self.check_type_expr(e)
+        if isinstance(e, ast.Quote):
+            return self.check_quote(e)  # phase 4e (D-172)
         why = unsupported_reason(e)
         if why is None:
             why = f"`{type(e).__name__}` expressions are not supported yet"
         # Children of unsupported constructs are not checked: no cascades.
         self.error("T015", "feature not supported yet: " + why, e.span, label="not supported yet")
         return self.err_expr(e.span)
+
+    # -- code as comptime values (phase 4e, spec 6.4, decisions D-170..D-178) --
+
+    def hygiene_ctx(self) -> str:
+        """The hygiene context ``quote`` stamps its tokens with (spec 6.4
+        "Hygiene"; ignored until 4f): the defining function's qualified
+        name, "" outside one (a constant)."""
+        if self.sym is not None:
+            return self.sym.qual_name
+        if self.hfn is not None:
+            return self.hfn.name
+        return ""
+
+    def check_quote(self, e: ast.Quote) -> hir.HExpr:
+        """``quote { ... }`` (spec 6.4; decisions D-172): a ``Tokens`` value
+        made from the template when comptime code runs.  Only comptime code
+        may contain one (C008 elsewhere); each splice is a comptime
+        expression of the enclosing scope."""
+        if not self.in_comptime():
+            self.error("C008", "`quote` is used in run-time code", e.span,
+                       label="a `quote` makes code, which exists only at compile time",
+                       help="build code in comptime code -- a comptime-only function returning `Tokens`, a "
+                            "`comptime { }` block or a constant -- and inspect it there; splicing it into the "
+                            "program arrives in phase 4f (decisions D-172)")
+            return self.err_expr(e.span)
+        bad = [False]
+        parts = self.quote_parts(e.parts, self.hygiene_ctx(), bad)
+        if bad[0]:
+            return self.err_expr(e.span)
+        return hir.HQuote(T.TOKENS, e.span, parts)
+
+    def quote_parts(self, parts: list, ctx: str, bad: list[bool]) -> list:
+        out: list = []
+        for p in parts:
+            if isinstance(p, ast.QuoteTok):
+                tok = p.tok
+                assert isinstance(tok, Token)
+                out.append(hir.HQuoteTok(MC.MTok(tok, ctx)))
+            elif isinstance(p, ast.QuoteGroup):
+                out.append(hir.HQuoteGroup(p.delim, self.quote_parts(p.parts, ctx, bad), p.open_tok, p.close_tok))
+            elif isinstance(p, ast.QuoteSplice):
+                sp = self.quote_splice(p)
+                if sp is None:
+                    bad[0] = True
+                else:
+                    out.append(sp)
+            elif isinstance(p, ast.QuoteRepeat):
+                rp = self.quote_repeat(p, ctx, bad)
+                if rp is not None:
+                    out.append(rp)
+        return out
+
+    def splice_kind(self, t: T.Type) -> str:
+        """How a value of ``t`` is spliced ("" if it is not code)."""
+        if t is T.TOKENS:
+            return "tokens"
+        if t is T.TOKEN:
+            return "token"
+        if t is T.GROUP:
+            return "group"
+        if isinstance(t, T.AstType):
+            return "ast"
+        if self.c.meta_b is not None and t is self.c.meta_b.token_tree:
+            return "tree"
+        return ""
+
+    def quote_splice(self, p: ast.QuoteSplice) -> hir.HQuoteSplice | None:
+        """``$path``: a ``Tokens`` / ``Token`` / ``Group`` / ``TokenTree`` /
+        ``Ast(K)`` value; anything else is M004 at the splice."""
+        h = self.check_expr(p.expr, None)
+        if is_err(h.ty):
+            return None
+        ty0 = h.ty
+        if isinstance(ty0, T.RefType) and self.splice_kind(ty0.pointee) != "":
+            h = self.auto_deref(h)
+        kind = self.splice_kind(h.ty)
+        if kind != "":
+            return hir.HQuoteSplice(self.use_value(h), kind, p.span, p.nl_before)
+        self.report_bad_splice(ty0, p)
+        return None
+
+    def repeat_root(self, p: ast.QuoteSplice) -> str:
+        """The root of the splice path ``p`` when it denotes the current
+        element of an enclosing repetition's slice, else ""."""
+        root: ast.Expr = p.expr
+        while isinstance(root, ast.Field):
+            root = root.base
+        if isinstance(root, ast.Name):
+            entry = self.scope.lookup(root.ident)
+            if isinstance(entry, hir.HLocal) and entry in self.repeat_elems:
+                return root.ident
+        return ""
+
+    def report_bad_splice(self, t: T.Type, p: ast.QuoteSplice) -> None:
+        what = "`$" + source_text(p.expr.span) + "`"
+        if is_int(t) or is_comptime_int(t) or is_float(t) or is_comptime_float(t) or isinstance(t, T.BoolType) \
+                or isinstance(t, T.RangeType) or is_byte_string(t):
+            help = (f"make a literal token from it with `std.meta.lit({source_text(p.expr.span)})` and splice that "
+                    "(decisions D-172)")
+            root = self.repeat_root(p)
+            if root != "":
+                # Inside `$( ... )*` the root is each element of the slice
+                # (decisions D-172, D-179): `lit` belongs to each element.
+                help = (f"in this repetition `{root}` is each element of the slice, so each `{t}` needs its own "
+                        f"literal: build a `[]Tokens` of `std.meta.lit(..)` values from `{root}` first and repeat "
+                        "over that (decisions D-172)")
+            self.error("M004", f"cannot splice {what} of type `{t}`: it is a value, not code", p.span,
+                       label="not `Tokens`, a token or an `Ast`", help=help)
+            return
+        if isinstance(t, T.TypeType):
+            self.error("M004", f"cannot splice the type {what}: types are not spliceable in v1", p.span,
+                       label="a `type` value",
+                       help="splice the tokens that name the type instead (`quote { u8 }`, or a `Tokens` the "
+                            "macro received) (decisions D-172)")
+            return
+        if slice_elem_type(t) is not None:
+            self.error("M004", f"cannot splice the slice {what} of type `{t}` outside `$( ... )*`", p.span,
+                       label="a slice is spliced element by element",
+                       help=f"repeat over its elements: `$( ${source_text(p.expr.span)} )*` (decisions D-172)")
+            return
+        self.error("M004", f"cannot splice {what} of type `{t}`: it is not code", p.span,
+                   label="not `Tokens`, a token or an `Ast`",
+                   help="only `Tokens`, `Token`, `Group`, `TokenTree` and `Ast(K)` values can be spliced "
+                        "(decisions D-172)")
+
+    def quote_repeat(self, p: ast.QuoteRepeat, ctx: str, bad: list[bool]) -> hir.HQuoteRepeat | None:
+        """``$( ... )*`` (decisions D-172, Rust `macro_rules` semantics):
+        every splice root that is a comptime slice (``[]T``, ``[N]T``,
+        ``&[N]T``) drives the repetition and denotes its current element
+        inside it; other roots repeat unchanged; a nested repetition
+        iterates one slice level further.  A body that names no slice is
+        M004."""
+        roots: list[ast.Name] = []
+        collect_splice_roots(p.parts, roots)
+        inner = R.LocalScope(self.scope)
+        drivers: list[hir.HExpr] = []
+        elems: list[hir.HLocal] = []
+        failed = False
+        for root in roots:
+            if self.quiet_slice_elem(root.ident) is None:
+                continue
+            hd = self.check_name(root)
+            if is_err(hd.ty):
+                failed = True
+                continue
+            hd = self.auto_deref(hd)
+            et = slice_elem_type(hd.ty)
+            if et is None:
+                continue
+            if isinstance(hd.ty, T.ArrayType):
+                hd = self.use_value(hd)
+            local = self.new_local(root.ident, et, False, root.span)
+            inner.define(root.ident, local)
+            drivers.append(hd)
+            elems.append(local)
+            self.repeat_elems.add(local)
+        if failed:
+            bad[0] = True
+            return None
+        if len(drivers) == 0:
+            self.error("M004", "this repetition names no comptime slice to repeat over", p.open_span,
+                       label="`$( ... )*` without a slice",
+                       help="a repetition emits its body once per element of the slices its splices name: "
+                            "`$( $xs, )*` with `xs: []Tokens`; `Tokens` values never drive one (decisions D-172)")
+            bad[0] = True
+            return None
+        saved = self.scope
+        self.scope = inner
+        parts = self.quote_parts(p.parts, ctx, bad)
+        self.scope = saved
+        return hir.HQuoteRepeat(parts, drivers, elems, p.open_span, p.close_span)
+
+    def quiet_slice_elem(self, name: str) -> T.Type | None:
+        """The element type of the comptime slice ``name`` denotes (a
+        local, a comptime parameter, a constant), None if it is no slice --
+        without reporting anything (the splice reports its own errors)."""
+        entry = self.scope.lookup(name)
+        ty: T.Type | None = None
+        if isinstance(entry, hir.HLocal):
+            ty = entry.ty
+        elif isinstance(entry, R.ConstValue):
+            ty = entry.ty
+        elif entry is None:
+            sym = self.c.lookup_name(name, None)
+            if isinstance(sym, R.ConstSymbol):
+                cv = self.c.eval_const(sym, None)
+                ty = cv.ty
+        if ty is None or is_err(ty):
+            return None
+        while isinstance(ty, T.RefType) and not isinstance(ty.pointee, T.ArrayType):
+            ty = ty.pointee
+        return slice_elem_type(ty)
+
+    def meta_api_help(self, t: T.Type) -> str:
+        if t is T.TOKENS:
+            return "`Tokens` has the methods " + ", ".join("`" + m[0] + "`" for m in MC.TOKENS_METHODS)
+        if t is T.TOKEN:
+            return "a `Token` has the fields " + ", ".join("`" + m[0] + "`" for m in MC.TOKEN_FIELDS) + \
+                " and the method `to_text()`"
+        if t is T.GROUP:
+            return "a `Group` has the fields " + ", ".join("`" + m[0] + "`" for m in MC.GROUP_FIELDS) + \
+                " and the method `to_text()`"
+        if t is T.SPAN:
+            return "a `Span` has the fields " + ", ".join("`" + m[0] + "`" for m in MC.SPAN_FIELDS)
+        return ("an `Ast(K)` has the fields " + ", ".join("`" + m[0] + "`" for m in MC.AST_FIELDS)
+                + " and the methods " + ", ".join("`" + m[0] + "`" for m in MC.AST_METHODS))
+
+    def check_meta_field(self, e: ast.Field, cur: hir.HExpr, st: T.Type) -> hir.HExpr:
+        """The field-like members of code values (decisions D-173, D-176):
+        ``tok.kind`` / ``text`` / ``span`` / ``escaped``, ``g.delim`` /
+        ``tokens`` / ``span``, ``node.kind_of`` / ``children`` / ``span``,
+        ``sp.line`` / ``col`` / ``file``.  Read-only values."""
+        mb = self.c.meta()
+        name = e.name
+        ty: T.Type | None = None
+        op = ""
+        if st is T.TOKEN:
+            op = "token." + name
+            if name == "kind":
+                ty = mb.token_kind
+            elif name == "text":
+                ty = BYTES
+            elif name == "span":
+                ty = T.SPAN
+            elif name == "escaped":
+                ty = T.BOOL
+        elif st is T.GROUP:
+            op = "group." + name
+            if name == "delim":
+                ty = mb.delimiter
+            elif name == "tokens":
+                ty = T.TOKENS
+            elif name == "span":
+                ty = T.SPAN
+        elif st is T.SPAN:
+            op = "span." + name
+            if name == "line" or name == "col":
+                ty = T.U32
+            elif name == "file":
+                ty = BYTES
+        elif isinstance(st, T.AstType):
+            op = "ast." + name
+            if name == "kind_of":
+                ty = mb.node_kind
+            elif name == "children":
+                ty = T.SliceType(mb.ast_child, False)
+            elif name == "span":
+                ty = T.SPAN
+        if ty is None:
+            help = self.meta_api_help(st)
+            if self.meta_method_type(st, name) is not None:
+                help = f"`{name}` is a method: call it with `.{name}()` (decisions D-173)"
+            self.error("N003", f"no field `{name}` on type `{st}`", e.name_span, label="unknown field", help=help)
+            return self.err_expr(e.span)
+        return hir.HMeta(ty, e.span, op, [self.use_value(cur)])
+
+    def code_readonly_reason(self, h: hir.HExpr) -> str:
+        """Why the code value ``h`` (no place) cannot be borrowed mutably
+        (decisions D-173, D-179)."""
+        if isinstance(h, hir.HMetaValue) or isinstance(h, hir.HOpaque):
+            return "a constant or comptime parameter: its value is fixed"
+        if isinstance(h, hir.HMeta) and is_meta_field_op(h.op):
+            return "a read-only field of a code value"
+        return "a temporary value: what is pushed would be lost with it"
+
+    def meta_method_type(self, st: T.Type, name: str) -> str | None:
+        if st is T.TOKENS:
+            for m in MC.TOKENS_METHODS:
+                if m[0] == name:
+                    return m[1]
+            return None
+        if st is T.TOKEN or st is T.GROUP:
+            if name == "to_text":
+                return "fn to_text(self: &Self) []u8"
+            return None
+        if isinstance(st, T.AstType):
+            for m in MC.AST_METHODS:
+                if m[0] == name:
+                    return m[1]
+        return None
+
+    def check_meta_method(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr, cur: hir.HExpr,
+                          st: T.Type) -> hir.HExpr:
+        """The built-in methods of code values (spec 6.4; decisions D-173,
+        D-176), like ``xs.get`` / ``xs.slice`` (D-072): ``hir.HMeta``
+        evaluated by the interpreter."""
+        mb = self.c.meta()
+        name = callee.name
+        sig = self.meta_method_type(st, name)
+        if sig is None:
+            help = self.meta_api_help(st)
+            if (st is T.TOKEN or st is T.GROUP or st is T.SPAN or isinstance(st, T.AstType)) and \
+                    name in ("kind", "text", "span", "escaped", "delim", "tokens", "kind_of", "children", "line",
+                             "col", "file"):
+                help = f"`{name}` is a field: write `.{name}` without parentheses (decisions D-173)"
+            self.error("N004", f"no method named `{name}` on type `{st}`", callee.name_span,
+                       label="method not found", help=help)
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        want = 0
+        if name in ("get", "concat", "push", "parse"):
+            want = 1
+        elif name == "slice":
+            want = 2
+        if len(e.args) != want:
+            what = "no arguments" if want == 0 else ("1 argument" if want == 1 else f"{want} arguments")
+            self.error("T002", f"`{name}` takes {what} but {len(e.args)} {'was' if len(e.args) == 1 else 'were'} "
+                       "given", e.span, label=f"expected {what}", help=f"`{sig}` (decisions D-173)")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if st is T.TOKENS:
+            if name == "push":
+                rt = recv.ty
+                if not (isinstance(rt, T.RefType) and rt.mut and rt.pointee == st) and not hir.is_place(cur):
+                    # `push` changes the `Tokens` it is called on: on a
+                    # constant, a read-only field or a temporary the token
+                    # would go to a copy and be lost (decisions D-173, D-179).
+                    self.error("T006", f"cannot borrow `{source_text(callee.base.span)}` as mutable for method "
+                               "`push`", callee.base.span, label=self.code_readonly_reason(cur),
+                               help="push to a `var` holding the tokens -- `var t = ...  t.push(x)` -- or through "
+                                    "a `&mut Tokens` (decisions D-173)")
+                    self.infer_unused_args(e.args)
+                    return self.err_expr(e.span)
+                receiver = self.adjust_receiver(recv, cur, st, "mut", callee.base.span, name)
+                arg = self.expr_to(e.args[0], mb.token_tree)
+                if is_err(arg.ty):
+                    return self.err_expr(e.span)
+                return hir.HMeta(T.VOID, e.span, "tokens.push", [receiver, arg])
+            r = self.use_value(cur)
+            if name == "parse":
+                kind = self.parse_kind_arg(e.args[0], callee)
+                if kind == "":
+                    return self.err_expr(e.span)
+                ty = self.c.result_of(T.ast_type(kind), mb.parse_error)
+                return hir.HMeta(ty, e.span, "tokens.parse", [r], kind)
+            args: list[hir.HExpr] = [r]
+            ty2: T.Type = T.VOID
+            if name == "len":
+                ty2 = T.USIZE
+            elif name == "get":
+                args.append(self.expr_to(e.args[0], T.USIZE))
+                ty2 = self.c.option_of(mb.token_tree)
+            elif name == "slice":
+                args.append(self.expr_to(e.args[0], T.USIZE))
+                args.append(self.expr_to(e.args[1], T.USIZE))
+                ty2 = self.c.option_of(T.TOKENS)
+            elif name == "concat":
+                args.append(self.expr_to(e.args[0], T.TOKENS))
+                ty2 = T.TOKENS
+            elif name == "span":
+                ty2 = T.SPAN
+            elif name == "to_text":
+                ty2 = BYTES
+            for a in args:
+                if is_err(a.ty):
+                    return self.err_expr(e.span)
+            return hir.HMeta(ty2, e.span, "tokens." + name, args)
+        r2 = self.use_value(cur)
+        if st is T.TOKEN:
+            return hir.HMeta(BYTES, e.span, "token.to_text", [r2])
+        if st is T.GROUP:
+            return hir.HMeta(BYTES, e.span, "group.to_text", [r2])
+        ty3: T.Type = BYTES
+        if name == "as_ident" or name == "as_lit":
+            ty3 = self.c.option_of(T.TOKEN)
+        elif name == "as_call":
+            ty3 = self.c.option_of(mb.call_node)
+        elif name == "as_binary":
+            ty3 = self.c.option_of(mb.binary_node)
+        elif name == "as_field":
+            ty3 = self.c.option_of(mb.field_node)
+        elif name == "to_tokens":
+            ty3 = T.TOKENS
+        return hir.HMeta(ty3, e.span, "ast." + name, [r2])
+
+    def parse_kind_arg(self, a: ast.Expr, callee: ast.Field) -> str:
+        """The ``AstKind`` argument of ``toks.parse(K)``: a comptime argument
+        known when the call is checked, since the result type ``Ast(K)``
+        depends on it (C008 for a run-time value or a local of the comptime
+        code around it; decisions D-175).  "" after an error."""
+        mb = self.c.meta()
+        outer_ct = self.in_comptime()
+        saved = self.enter_ct_region()
+        self.ct_param = Label(callee.name_span, "the comptime parameter `K` of `parse`")
+        self.ct_param_in_ct = outer_ct
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        h = self.expr_to(a, mb.ast_kind)
+        self.leave_ct_region(saved)
+        res = self.c.finish_comptime(h, first, errors_before, a.span, "evaluating the `AstKind` of `parse`")
+        if not res.ok or not isinstance(res.value, CT.VEnum):
+            return ""
+        k = res.value.variant
+        if k < 0 or k >= len(T.AST_KIND_NAMES):
+            return ""
+        return T.AST_KIND_NAMES[k]
+
+    def check_intrinsic_call(self, e: ast.Call, sym: R.FnSymbol, pre: list[hir.HExpr]) -> hir.HExpr:
+        """A call of a std intrinsic (decisions D-173): ``hir.HMeta`` whose
+        ``op`` is the intrinsic's name, evaluated by the interpreter.  Its
+        arguments are checked against the declared parameter types; an
+        ``anytype`` parameter (``std.meta.lit(v)``) takes an integer, a
+        float, a `bool` or a `[]u8` / `&[N]u8` (M004 for another type).  In
+        run-time code the call is T015 like any macro until 4f."""
+        hfn = sym.hfn
+        if hfn is None or sym.body_errors:
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)  # a declaration with another signature (T001 there, D-179)
+        given = len(pre) + len(e.args)
+        want = len(hfn.params)
+        if given != want:
+            plural = "" if want == 1 else "s"
+            self.error("T002", f"`{sym.qual_name}` takes {want} argument{plural} but {given} "
+                       f"{'was' if given == 1 else 'were'} given", e.span, label=f"expected {want} argument{plural}")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if not self.in_comptime():
+            self.c.report_splice_later(sym, e.span)
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        args: list[hir.HExpr] = list(pre)
+        ok = True
+        i = len(pre)
+        for a in e.args:
+            pt = hfn.params[i].ty
+            if isinstance(pt, T.AnyValueType):
+                h = self.operand_value(a, None)
+                if is_err(h.ty):
+                    ok = False
+                else:
+                    t = h.ty
+                    if not (is_int(t) or is_comptime_int(t) or is_float(t) or is_comptime_float(t)
+                            or isinstance(t, T.BoolType) or isinstance(t, T.RangeType) or is_byte_string(t)):
+                        self.error("M004", f"`{sym.qual_name}` cannot make a literal from a value of type `{t}`",
+                                   e.span, label="not an integer, float, `bool` or string",
+                                   help="`std.meta.lit(v)` makes one literal token from an integer, a float, a "
+                                        "`bool` or a `[]u8` (decisions D-173)")
+                        ok = False
+                    h = self.use_value(h)
+            else:
+                h = self.expr_to(a, pt)
+                if is_err(h.ty):
+                    ok = False
+            args.append(h)
+            i += 1
+        if not ok:
+            return self.err_expr(e.span)
+        return hir.HMeta(hfn.ret, e.span, sym.intrinsic, args, "", self.hygiene_ctx())
 
     def check_type_expr(self, e: ast.Expr) -> hir.HExpr:
         """A type expression used as a value (phase 4b, decisions D-145): in
@@ -7035,7 +8113,7 @@ class BodyChecker:
                 self.error("C008", f"the constant `{name}` has the comptime-only type `{v.ty}`, so it cannot be "
                            "used at run time", span, label="a value that exists only at compile time",
                            help="read it in comptime code and keep a run-time part of it in another constant: "
-                                f"`const N: i64 = {name}.0` (decisions D-137, D-144)")
+                                f"{runtime_part_example(name, v.ty)} (decisions D-137, D-144)")
                 return self.err_expr(span)
             return self.c.const_value_hir(v, span)  # phase 4a, decisions D-140
         if v.kind == "int" and isinstance(v.ty, T.RangeType):
@@ -7101,7 +8179,7 @@ class BodyChecker:
             return self.symbol_value(sym, e.span, name)
         if name in T.PRIMITIVES:
             return self.type_value(T.PRIMITIVES[name], e.span, f"`{name}`")
-        soft = self.c.soft_builtin_type(name)
+        soft = self.c.soft_builtin_type(name, e.span)
         if soft is not None:
             return self.type_value(soft, e.span, f"`{name}`")  # `TypeKind`, `Field`, ... (D-154)
         sig = self.c.sig_param_spans
@@ -7189,6 +8267,8 @@ class BodyChecker:
         st = cur.ty
         if is_opaque(st):
             return self.opaque_op(e.span, [cur], [], None)  # a member in the generic pre-check (D-148)
+        if T.is_meta(st):
+            return self.check_meta_field(e, cur, st)  # phase 4e (D-173, D-176)
         if T.closure_info(st) is not None:
             self.error("N003", f"no field `{e.name}` on closure type `{st}`", e.name_span,
                        label="unknown field",
@@ -7354,6 +8434,15 @@ class BodyChecker:
                 if is_err(rt):
                     return self.err_expr(e.span)
                 return hir.HTypeValue(T.TYPE, e.span, rt)
+            if entry is None and sym is None and callee.ident == "Ast" and self.c.is_ast_ctor(e, self.owner,
+                                                                                                  self.scope):
+                # `Ast(.Expr)` as a value: a type (phase 4e, D-170).
+                if not self.in_comptime():
+                    return self.runtime_type_expr(e, "`" + source_text(e.span) + "`")
+                at = self.c.eval_ast_type(e, self.owner, self.scope)
+                if is_err(at):
+                    return self.err_expr(e.span)
+                return hir.HTypeValue(T.TYPE, e.span, at)
             if entry is None and sym is None and callee.ident == "assert_free":
                 return self.check_assert_free(e, callee)
             if entry is None and isinstance(sym, R.FnSymbol):
@@ -7418,7 +8507,10 @@ class BodyChecker:
             return self.err_expr(span)
         if sym.is_template or sym.comptime_only:
             why = "it has `comptime` parameters"
-            if sym.comptime_only:
+            if sym.macro_params:
+                # Every parameter holds code (decisions D-170, D-179).
+                why = "it is a macro function (its parameters hold code), which runs only at compile time"
+            elif sym.comptime_only:
                 why = f"it returns the comptime-only type `{sym.hfn.ret if sym.hfn is not None else '?'}`"
             self.error("T015", f"`{text}` cannot be used as a function value: {why}", span,
                        label="not a function value",
@@ -8071,6 +9163,8 @@ class BodyChecker:
         if not self.c.ensure_declared(sym, e.span):
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        if sym.intrinsic != "":
+            return self.check_intrinsic_call(e, sym, pre)  # `std.meta.lit` (phase 4e, D-173)
         if sym.is_template:
             return self.check_template_call(e, sym, pre)
         hfn = sym.hfn
@@ -8113,6 +9207,10 @@ class BodyChecker:
         params = [p.ty for p in hfn.params]
         args = self.check_args(e, sym.qual_name, params, False, pre)
         self.leave_ct_region(saved)
+        if T.is_code_type(hfn.ret):
+            # A macro's code in a run-time position: spliced in 4f (D-170).
+            self.c.report_splice_later(sym, e.span)
+            return self.err_expr(e.span)
         call = hir.HCall(hfn.ret, e.span, hfn, args)
         res = self.c.finish_comptime(call, first, errors_before, e.span,
                                      f"evaluating this call of the comptime-only `{sym.qual_name}`")
@@ -8145,7 +9243,11 @@ class BodyChecker:
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if sym.body_errors:
-            self.infer_unused_args(e.args)  # its declaration was reported (T015)
+            # Its declaration (T015) or its definition check (D-170) was
+            # reported: nothing more, not even its arguments, whose comptime
+            # parts (a `quote`) mean nothing without the callee.
+            if not code_template_decl(d):
+                self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         scope = R.LocalScope(sym.env)
         binds: list[tuple[str, R.ConstValue]] = []
@@ -8310,6 +9412,9 @@ class BodyChecker:
                 args.append(self.expr_infer(a))
             k += 1
         call = hir.HCall(hfn.ret, e.span, hfn, args)
+        if inst.comptime_only and not self.in_comptime() and T.is_code_type(hfn.ret):
+            self.c.report_splice_later(sym, e.span)  # spliced in 4f (D-170)
+            return self.err_expr(e.span)
         if inst.comptime_only and not self.in_comptime():
             res2 = self.c.finish_comptime(call, call_first, call_errors, e.span,
                                           f"evaluating this call of the comptime-only `{display}`")
@@ -8594,6 +9699,8 @@ class BodyChecker:
             return self.opaque_op(e.span, [cur], moves, forget)
         if isinstance(st, T.RawPtrType):
             return self.check_ptr_method(e, callee, cur, st)
+        if T.is_meta(st):
+            return self.check_meta_method(e, callee, recv, cur, st)  # phase 4e (D-173, D-176)
         if (is_int(st) or is_comptime_int(st)) and (callee.name in CHECKED_METHODS or callee.name == "truncate"):
             return self.check_int_method(e, callee, cur)
         if (is_int(st) or is_comptime_int(st)) and callee.name in INT_OP_METHODS:
@@ -9638,6 +10745,14 @@ class BodyChecker:
                 if reason is not None:
                     self.error("T006", f"cannot borrow `{path_str(h)}` as mutable", e.span, label=reason,
                                help=self.mutability_help(h))
+        elif mut and (isinstance(h, hir.HMetaValue) or (isinstance(h, hir.HMeta) and is_meta_field_op(h.op))):
+            # `&mut g.tokens`, `&mut Q` of a constant `Tokens`: a write
+            # through it would change a copy (decisions D-173, D-179).
+            self.error("T006", f"cannot borrow `{source_text(e.operand.span)}` as mutable", e.span,
+                       label=self.code_readonly_reason(h),
+                       help="copy it into a `var` first: `var t = " + source_text(e.operand.span) + "` "
+                            "(decisions D-173)")
+            return self.err_expr(e.span)
         elif T.is_linear(h.ty):
             self.report_linear_temp_borrow(h)
         return hir.HAddrOf(T.RefType(h.ty, mut), e.span, h, mut)
@@ -10683,6 +11798,15 @@ class BodyChecker:
                 self.unavailable_linear = True
                 self.ct_stopped = True
             return hir.HComptimeBuiltin(T.NEVER, e.span, "compile_error", [], None)
+        if self.late_ct and self.ct_floor is None:
+            # In a comptime-only function that is no instance, sema cannot
+            # know which path a call takes: the interpreter reports C011
+            # when it evaluates this, with the message it computes then
+            # (decisions D-179).
+            msg_h = self.expr_to(e.args[0], BYTES)
+            if is_err(msg_h.ty):
+                return self.err_expr(e.span)
+            return hir.HComptimeBuiltin(T.NEVER, e.span, "compile_error", [msg_h], None)
         data = self.comptime_bytes(e.args[0], "evaluating this message")
         if data is None:
             return self.err_expr(e.span)
@@ -11547,7 +12671,7 @@ class BodyChecker:
     def check_if(self, e: ast.If, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
         """``alt_opt``: as for ``check_block`` -- if a branch is a ``?T``, the
         `if` is one and its ``T`` branches are wrapped in ``Some``."""
-        if e.is_comptime:
+        if e.is_comptime and not self.plain_select(e.cond):
             return self.check_comptime_if(e, expected, alt_opt)  # phase 4c (D-155)
         cond = self.expr_to(e.cond, T.BOOL)
         if_span = kw_span(e.span, 2)
@@ -11620,8 +12744,30 @@ class BodyChecker:
 
     # -- `for` loops (decisions D-079, D-080) ---------------------------------
 
+    def plain_select(self, e: ast.Expr) -> bool:
+        """A `comptime if` condition / `comptime for` iterable ``e`` in the
+        body of a comptime-only function that is no template instance (a
+        macro function, ``late_ct``) that names one of its parameters: they
+        have values only when the interpreter runs the body, so the
+        `comptime if` / `for` is checked as the plain form -- both branches,
+        one loop body -- and the interpreter chooses (decisions D-179)."""
+        if not self.late_ct or self.ct_floor is not None or self.hfn is None:
+            return False
+        stack: list[object] = [e]
+        while len(stack) > 0:
+            cur = stack.pop()
+            if isinstance(cur, ast.Name):
+                entry = self.scope.lookup(cur.ident)
+                if isinstance(entry, hir.HLocal) and entry.is_param and entry in self.hfn.params:
+                    return True
+                continue
+            if isinstance(cur, ast.Expr):
+                for c in ast_children(cur):
+                    stack.append(c)
+        return False
+
     def check_for(self, e: ast.For) -> hir.HExpr:
-        if e.is_comptime:
+        if e.is_comptime and not self.plain_select(e.iter):
             return self.check_comptime_for(e)  # phase 4c (D-156)
         kw = kw_span(e.span, 3)
         it = unparen(e.iter)
@@ -11726,6 +12872,12 @@ class BodyChecker:
             elem = ty.elem
             if not T.is_copyable(elem):
                 mode = "ref"
+        elif ty is T.TOKENS:
+            # The token trees, one `TokenTree` per iteration (phase 4e,
+            # D-173); each iteration counts against the eval quota.
+            kind = "tokens"
+            elem = self.c.meta().token_tree
+            h = self.use_value(h)
         else:
             what = "`enumerate()` on" if is_enumerate else "over"
             self.error("T001", f"cannot iterate {what} a value of type `{ty}`", h.span,

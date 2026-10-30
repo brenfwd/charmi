@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file`). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote`). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -31,6 +31,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `17_comptime.charmi` | spec 6.1's comptime: a CRC-32 table computed by an ordinary function into a `const` (one static global), an array length from a comptime call, a comptime-only `tri(n) comptime_int` that recurses, and `ring(comptime n: usize) [n]u32` with one instance per distinct `n` |
 | `18_generics.charmi` | spec 6.1-6.3 and 9.4's generics: `max(comptime T: type, a: T, b: T)` with explicit type arguments (one instance per type) and spec 9.4's "numbers only" guard, the type constructor `Pair(A, B)` (memoized, linear with a `Ticket` component, destructured through an alias), a `pub` generic that passes the linear pre-check, and a fixed-capacity `Stack(comptime T: type, comptime N: usize)` of free elements (`comptime assert_free(T)`) |
 | `19_reflection.charmi` | spec 3.2's reflection: a layout dump of a struct -- field names, types, sizes and offsets -- unrolled with `comptime for f in T.fields`, `T.variants` with payload types, `T.kind_of` in a `match` (with a `comptime if T.linear` inside), `T.has(name)`, `const Self = @This()`, and spec 9.4's `max` guarded by `comptime if ... { @compile_error(..) }` |
+| `20_tokens_quote.charmi` | spec 6.4's code as comptime values: `quote { ... }` with `$x` splices and a `$( pub $names: $types, )*` repetition building a record type from two slices, an `Ast(.Expr)` splice that stays one operand (`$e * 2` with `e` = `x + 1`), `parse(.Expr)` and the accessors (`as_binary()`, `children`, `kind_of`), `std.meta.lit` and the `std.meta.ast` constructors; macro functions run at compile time, so the generated code is printed through `[]u8` constants (splicing it into the program is phase 4f) |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 

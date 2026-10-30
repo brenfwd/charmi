@@ -986,5 +986,56 @@ class EmbedFeatureTest(unittest.TestCase):
         self.assertIn("&[N]u8", items[0]["detail"])
 
 
+
+QUOTED = """\
+fn bad(comptime t: Tokens) Tokens {
+    let n = 5
+    quote { $t + $n }
+}
+
+fn zip(comptime a: []Tokens, comptime b: []Tokens) Tokens {
+    quote { $( $a $b )* }
+}
+
+const X = [quote { x }]
+const Y = [quote { y }, quote { z }]
+const Z = zip(&X, &Y).len()
+
+pub fn main() i32 { 0 }
+"""
+
+
+class QuoteFeatureTest(unittest.TestCase):
+    """Phase 4e (decisions D-172) over JSON-RPC: M004 found when the quote is
+    checked and when it is evaluated are published with ranges inside the
+    quote; a splice name is a reference of its binding."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("quoted.charmi")
+        cls.diags = cls.c.open(cls.uri, QUOTED)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def test_m004_ranges_are_inside_the_quote(self):
+        got = sorted([(d["range"]["start"]["line"], d["code"], d["range"]["start"], d["range"]["end"])
+                      for d in self.diags])
+        self.assertEqual(got, [(2, "M004", {"line": 2, "character": 17}, {"line": 2, "character": 19}),
+                               (6, "M004", {"line": 6, "character": 12}, {"line": 6, "character": 14})])
+        msgs = " ".join(d["message"] for d in self.diags)
+        self.assertIn("cannot splice `$n`", msgs)
+        self.assertIn("different lengths", msgs)
+
+    def test_definition_of_a_splice(self):
+        line, ch = find(QUOTED, "$t", 0, 1)
+        r = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
+        self.assertEqual(r[0]["range"]["start"], {"line": 0, "character": 16})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -70,10 +70,30 @@ RESERVED_TYPE_NAMES: set[str] = set(T.PRIMITIVES.keys())
 BUILTIN_VARIANT_NAMES: set[str] = {"Some", "None", "Ok", "Err"}
 
 
+def import_by_path(ms: "ModuleScope", segs: list[str]) -> "ImportSymbol | None":
+    """The module import of ``ms`` whose module's path is ``segs`` (``import
+    a.b`` or ``import a.b as m`` for ``["a", "b"]``): the target of a fully
+    qualified path ``a.b.x`` (phase 4e, decisions D-178)."""
+    path = ".".join(segs)
+    for isym in ms.imports:
+        if isym.target is not None and isym.target.module_path == path:
+            return isym
+    return None
+
+
+# The soft built-in type names of macros (phase 4e, decisions D-170; the
+# list is ``macros.META_TYPE_NAMES``): a declaration or a single-item import
+# of one wins, an on-demand import never supplies one.
+SOFT_BUILTIN_NAMES: set[str] = {"Tokens", "Ast", "AstKind", "Token", "Group", "TokenTree", "TokenKind",
+                                "Delimiter", "Span", "ParseError", "NodeKind", "AstChild", "CallNode",
+                                "BinaryNode", "FieldNode"}
+
+
 def is_builtin_name(name: str) -> bool:
-    """A built-in type name (``u8``, ``void``) or built-in variant
-    (``None``, ``Ok``): names an on-demand import never supplies (D-109)."""
-    return name in RESERVED_TYPE_NAMES or name in BUILTIN_VARIANT_NAMES
+    """A built-in type name (``u8``, ``void``), built-in variant (``None``,
+    ``Ok``) or soft built-in type of macros (``Tokens``, ``Span``): names an
+    on-demand import never supplies (D-109, D-170)."""
+    return name in RESERVED_TYPE_NAMES or name in BUILTIN_VARIANT_NAMES or name in SOFT_BUILTIN_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +229,16 @@ class FnSymbol(Symbol):
         # (its constants), numbered before those of its calls (D-146 (a)).
         self.result_expr = False
         self.types_made = 0
+        # Phase 4e (spec 6.4, decisions D-170, D-173): ``intrinsic`` -- the
+        # name of the compiler operation a body-less std function declared
+        # ``@intrinsic("meta.lit")`` stands for ("" otherwise);
+        # ``macro_params`` -- a macro whose comptime parameters are all
+        # ``Tokens`` / ``Ast(K)`` and whose result is code: it is no
+        # template (one signature, one body, checked at its definition) and
+        # those parameters are ordinary parameters of a comptime-only
+        # function (its calls run at compile time).
+        self.intrinsic = ""
+        self.macro_params = False
 
 
 class ExternFnSymbol(Symbol):
@@ -907,6 +937,10 @@ def load_module(graph: ModuleGraph, root: P.SourceRoot, path: str, segs: list[st
     if loc is not None:
         root = loc[0]
         segs = loc[1]
+    if root.kind == "std" and len(segs) > 1:
+        # Code values show a standard-library file by its place in the
+        # library, not where it is installed (phase 4e, decisions D-179).
+        src.value_path = "<std>/" + "/".join(segs[1:]) + P.SOURCE_EXT
     ms.set_module_path(segs, root)
     graph.add(ms)  # its display name is chosen once every module is loaded
     return ms

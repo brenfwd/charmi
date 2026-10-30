@@ -337,9 +337,13 @@ class Tuple(Expr):
 
 @dataclass(eq=False)
 class Paren(Expr):
-    """``(expr)``; kept so struct-literal-in-head rules and spans are exact."""
+    """``(expr)``; kept so struct-literal-in-head rules and spans are exact.
+    ``invisible``: made by a fragment parse for the invisible group of an
+    ``Ast(.Expr)`` / ``Ast(.Type)`` splice (phase 4e, decisions D-174),
+    never by source text."""
 
     inner: Expr
+    invisible: bool = False
 
 
 @dataclass(eq=False)
@@ -428,9 +432,63 @@ class Closure(Expr):
 
 @dataclass(eq=False)
 class Quote(Expr):
-    """``quote { ... }`` (phase 4): raw tokens between the braces."""
+    """``quote { ... }`` (spec 6.4; phase 4e, decisions D-172): a template.
+    ``parts`` are ``QuoteTok`` / ``QuoteGroup`` / ``QuoteSplice`` /
+    ``QuoteRepeat`` nodes in source order; ``open_span`` / ``close_span``
+    the quote's own braces."""
 
-    tokens: list
+    parts: list["QuotePart"]
+    open_span: Span
+    close_span: Span
+
+
+@dataclass(eq=False)
+class QuotePart(Node):
+    """A part of a ``quote`` template (phase 4e)."""
+
+
+@dataclass(eq=False)
+class QuoteTok(QuotePart):
+    """One literal token (a ``lexer.Token``; ``$$`` is one ``$`` token
+    spanning both characters).  String and char literals are opaque: no
+    splicing inside them."""
+
+    tok: object
+
+
+@dataclass(eq=False)
+class QuoteGroup(QuotePart):
+    """A balanced ``(...)`` / ``[...]`` / ``{...}``: ``delim`` "Paren",
+    "Bracket" or "Brace"; ``open_tok`` / ``close_tok`` the delimiters'
+    lexer tokens.  ``\\{`` / ``\\}`` are plain ``QuoteTok`` s."""
+
+    delim: str
+    parts: list[QuotePart]
+    open_tok: object
+    close_tok: object
+
+
+@dataclass(eq=False)
+class QuoteSplice(QuotePart):
+    """``$path``: ``expr`` is the path as ordinary AST -- an ``ast.Name``
+    followed by ``.IDENT`` / ``.INT`` steps (``ast.Field``), so resolve,
+    sema and the language server walk it; ``span`` covers the ``$`` too;
+    ``nl_before``: the ``$`` starts a line (the spliced code does, for the
+    newline rules of a later ``parse``)."""
+
+    expr: Expr
+    nl_before: bool = False
+
+
+@dataclass(eq=False)
+class QuoteRepeat(QuotePart):
+    """``$( ... )*``: ``parts`` repeated once per element of the comptime
+    slices its splices name; ``span`` covers ``$(`` to ``)*``,
+    ``open_span`` the ``$(`` and ``close_span`` the ``)*``."""
+
+    parts: list[QuotePart]
+    open_span: Span
+    close_span: Span
 
 
 # Type expressions -----------------------------------------------------------

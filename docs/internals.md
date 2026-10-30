@@ -18,6 +18,12 @@ source text
       # [source] path, -I roots, the standard library (phase 2.1, D-100/D-101)
   lexer.lex(src: SourceFile, diags) -> list[Token]
   parser.parse(src: SourceFile, diags) -> ast.Module          # calls lex()
+  parser.parse_fragment(src, tokens, kind, diags) -> ast.Node | None
+      # exactly one `AstKind` `kind` ("Expr", "Stmt", "Block", "Item",
+      # "Type", "Pattern") from a token list ending in `eof`, every token
+      # consumed (phase 4e, D-175: `Tokens.parse(K)` through
+      # macros.parse_tokens, which flattens a `Tokens` value into virtual
+      # slots and maps the first diagnostic back to a `ParseError`)
   resolve.resolve(module: ast.Module, diags, stdlib=None, search=None,
                   entry_main=True, overlay=None) -> resolve.ModuleScope
       # the entry module's scope; loads (reads + parses) every imported module,
@@ -40,6 +46,8 @@ source text
       # phase 4d (D-162..D-166): `@embed_file` through embed.py -- embeds:
       # the embed.EmbedSession that reads each file once (default: a new
       # one; the driver and the language server pass theirs)
+      # phase 4e (D-170..D-179): `Tokens`, `Ast(K)` and `quote` -- code
+      # values evaluated by comptime.py over macros.py's value model
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
@@ -134,7 +142,12 @@ emitted. The **line** of the primary span is part of the test contract
 | C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) |
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
-| C011 (phase 4c) | sema (`BodyChecker.check_compile_error`) | the `@compile_error(...)` call, message = `msg` verbatim; instance notes as for every instance error (a member of a constructed type also names its first use, `Checker.member_note`), the same (span, message) of another instance counted in the first; never in the generic pre-check (D-157, D-159) |
+| M004 (phase 4e) | sema (`BodyChecker.quote_splice` / `report_bad_splice`, `quote_repeat`, `check_intrinsic_call`) and comptime.py (`Evaluator.emit_repeat`, `meta_lit`, `meta_ast_binary`, `meta_ast_field`) | the `$x` splice of a value that is not code (an integer, bool, string, `type`, struct, a slice outside `$( ... )*`), the `$(` of a repetition naming no slice or -- when evaluated -- over slices of different lengths (a note with both lengths, frame labels as for C009), the `std.meta.lit(..)` / `std.meta.ast.binary(..)` / `std.meta.ast.field(..)` call whose value has no literal / whose operator is not a binary one / whose name token is no identifier or decimal tuple index (D-172, D-173, D-176, D-179) |
+| T001 (intrinsics, phase 4e) | sema (`Checker.intrinsic_attr`, `check_intrinsic_sig`) | an unknown intrinsic name; the name of a declaration whose signature differs from the operation's (`INTRINSIC_SIGS`; its calls then report nothing, D-173, D-179) |
+| T006 (`push`, phase 4e) | sema (`BodyChecker.check_meta_method`, `check_borrow`; `code_readonly_reason`) | the receiver of `push` that is no mutable place -- a constant, a comptime parameter, a read-only field such as `g.tokens`, a temporary -- and `&mut` of a constant code value or a read-only field (D-173, D-179) |
+| T015 (splicing, phase 4e) | sema (`Checker.report_splice_later`: `comptime_only_call`, the template path of `check_template_call`, `check_intrinsic_call`, `eval_type`'s call branch) | the run-time call of a function returning `Tokens` / `Ast(K)` (an expression, a statement, a type position), until 4f splices it (D-170); `@intrinsic` outside the standard library: the attribute (D-173) |
+| C008 (`quote`, phase 4e) | sema (`BodyChecker.check_quote`, `parse_kind_arg`) | the `quote` in run-time code; a run-time `AstKind` passed to `parse` (the comptime parameter `K`), as for any comptime argument (D-172, D-175) |
+| C011 (phase 4c) | sema (`BodyChecker.check_compile_error`); comptime.py (`Evaluator.ev_builtin`) in the body of a comptime-only function that is no template instance (`BodyChecker.late_ct`, phase 4e, D-179) | the `@compile_error(...)` call, message = `msg` verbatim; instance notes as for every instance error (a member of a constructed type also names its first use, `Checker.member_note`), the same (span, message) of another instance counted in the first; never in the generic pre-check (D-157, D-159); when the interpreter reports it, the message it computed and the frame labels, once per evaluation that reaches it (D-179) |
 | N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001); `@compile_error_at` (T015 until 4f) (D-157, D-158) |
 | C004 / D003 / T002 (`@embed_file`; phase 4d) | sema (`BodyChecker.check_embed_file`, `Checker.embed`, `Checker.embed_report`; the rules in `embed.resolve_path` / `embed.read_file`) | C004: the path literal (the argument itself when it is not a literal: a name, a concatenation, a `comptime` block), once per call site, with a note naming the root and, once resolved, the file and the directory it is relative to; D003: the literal of a file over `embed.EMBED_LIMIT` (16 MiB); T002: the whole call with zero or two arguments or a keyword argument (D-162..D-165) |
 | N004 / T018 / T003 / T021 (reflection; phase 4c) | sema (`Checker.reflect`, `BodyChecker.reflect_member`, `check_assoc_call`) | N004: the member name of a reflection member that does not apply (`i32.fields`), with a help naming the one that does; T018: the whole `S.size` / `S.fields` / `S.linear` / `S.view` of a type whose fields are being evaluated (`Checker.defining`; a `true` kind is final), naming that type (`reflect.defining_part`: `` `(?S).size` ... `S` is still being defined ``); T021: the whole `T.size` / `T.align` / `T.fields` of a type larger than `isize.MAX` bytes, once per type; T003: `T.size()` (D-154, D-161) |
@@ -187,7 +200,10 @@ Report each (code, local, span) at most once.
 * Extra fields: `suffix` (`"u8"`, `"f32"` on int/float literals, else None),
   `is_byte` (`b'a'`), `is_raw` (`\\` raw string), `escaped` (`\{` / `\}`
   punctuation; its `text` is the two source characters). `text` is always
-  the exact source slice. Lexer details: decisions D-037; `??` is one
+  the exact source slice.  `invisible` (phase 4e, D-174) marks a
+  parenthesis made up by a fragment parse for an invisible group; `lex`
+  never sets it, and the parser copies it into `ast.Paren.invisible`.
+  Lexer details: decisions D-037; `??` is one
   token (longest match, so `x??` is never two `?`; decisions D-111), and
   so is `|>` (phase 2.3, D-133; closure capture bars are unaffected).
 
@@ -233,6 +249,23 @@ struct-literal vs block and array-literal vs array-type disambiguation;
 to `Module.attrs`; S005 points at the innermost unclosed delimiter. The AST
 never contains error nodes: a failed construct is dropped at the recovery
 point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
+
+Phase 4e (D-172): `quote { ... }` is `Parser.parse_quote`, a template in
+`ast.Quote.parts` -- `QuoteTok` (one lexer token; `$$` is one `$` token over
+both characters), `QuoteGroup` (a balanced group: `delim`, both delimiter
+tokens, inner parts; `parse_quote_parts` recurses), `QuoteSplice` (`$` and a
+greedy path `Name { .IDENT | .INT }` as ordinary AST, `nl_before` of the
+`$`), `QuoteRepeat` (`$( ... )*`, `open_span` / `close_span`).
+`parse_quote_dollar` reports S001 at the `$` for anything else after it and
+for `$( ... )` without `*`; `closes_enclosing` (delimiters from
+`quote_base`, the quote's own `{`, up) tells an unclosed delimiter (S005 at
+it) from a stray closer (S001).  `parse_fragment` (D-175) runs one `K`
+parse on a token list and fails on a trailing token ("unexpected ... after
+the expression"; an invisible parenthesis reads as the token after it).
+An invisible parenthesis (`Token.invisible`, an `Ast(K)` splice) is never
+call parentheses in `parse_postfix`, and `is_struct_lit_type` looks
+through it, so `$P { x: 1 }` is a struct literal (D-179).  A function declared with `@intrinsic` may omit its body
+(`has_attr`, D-173).
 
 Phase 2.1 (D-102..D-104): `package a.b` is parsed only as the first item
 (`Module.package`, `package_span`, `package_seg_spans`; elsewhere S008);
@@ -873,6 +906,73 @@ resolve can reject them with a helpful N009.
   attempted` lists every real path asked for (also failed ones and links
   leading out of the root); `embed.FileCache` lets the language server
   keep bytes across sessions.
+* Phase 4e (`Tokens`, `Ast(K)`, `quote`; D-170..D-179; `charmi0/macros.py`).
+  **Code values in the interpreter** (D-174, D-177, D-179): `macros.MTok` /
+  `MGroup` / `MTokens` / `MAst`; `macros.canonical` (instance keys, through
+  `comptime.canonical_text`) covers everything observable -- kind, text,
+  `escaped`, `nl_before`, hygiene context and span of each token, the
+  delimiter, `AstKind` and spans of each group, an empty value's span, an
+  `Ast(K)` by the value it was parsed from and its slots -- memoized per
+  object (`key`) and compacted with SHA-256 above `KEY_HASH_MIN`, so a tree
+  sharing its groups is keyed in time linear in its distinct objects;
+  `tokens_size` / `tree_size` (memoized `size`) give the tokens a walk
+  visits, and the evaluator charges `TOKEN_CELLS` per token before it
+  walks (`Evaluator.charge_walk`: `to_text`, `parse`, `std.meta.ast`'s
+  parses; C002 when over the quota); `display` makes only a prefix of the
+  text; `concat` appends in place when the left window ends its list
+  (`concat_cost`); spans show files by `SourceFile.value_path`
+  (`<std>/meta/ast.charmi` for the standard library, set by
+  `resolve.load_module`).
+  **Types**: `types.MetaType` (`TOKENS`, `TOKEN`, `GROUP`, `SPAN`) and the
+  memoized `types.AstType` per `AstKind` (`types.ast_type`), comptime-only
+  and free; `macros.MetaBuiltins` (`Checker.meta`) the per-program enums
+  (`AstKind`, `TokenKind`, `Delimiter`, `NodeKind`, free: they join
+  `enums`) and comptime-only types (`TokenTree`, `AstChild`, `ParseError`,
+  `CallNode`, `BinaryNode`, `FieldNode`); `Checker.soft_builtin_type` names
+  them (`macros.META_TYPE_NAMES`; `user_name_exists` lets a declaration
+  win; `resolve.SOFT_BUILTIN_NAMES` keeps on-demand imports from supplying
+  them), `is_ast_ctor` / `eval_ast_type` make `Ast(K)` in `type_path`,
+  `eval_type`, `is_type_like`, `eval_ctor_call` and `check_call`.
+  **Macro functions** (`is_macro_decl`, `FnSymbol.macro_params`): every
+  parameter `comptime` and of a code type as written
+  (`is_code_param_type`), declared as an ordinary comptime-only function
+  whose comptime parameters are `HLocal` parameters; other templates whose
+  comptime parameters hold code get `Checker.definition_check` (the body
+  checked once with unknown comptime constants, `defn_checks` > 0 making
+  `finish_comptime` fail silently; `body_errors` after an error).
+  `code_callee` / `report_splice_later` give T015 for code used at run time.
+  **`quote`** (`BodyChecker.check_quote`): only in comptime code (C008
+  elsewhere); `quote_parts` builds `hir.HQuote`'s template -- `HQuoteTok`
+  (a `macros.MTok` made once, with `hygiene_ctx()`), `HQuoteGroup`,
+  `HQuoteSplice` (`splice_kind`: "tokens", "token", "group", "tree", "ast";
+  `report_bad_splice` M004), `HQuoteRepeat` (`quote_repeat`:
+  `collect_splice_roots`, `quiet_slice_elem`; each driving root rebound in an
+  inner scope to an element local, `new_local`; M004 without one).  **API**
+  (`check_meta_method`, `check_meta_field`, `meta_method_type`): `hir.HMeta`
+  with an `op` name (`tokens.*`, `token.*`, `group.*`, `span.*`, `ast.*`);
+  `push` adjusts the receiver to `&mut` (`adjust_receiver`), `parse`'s `K`
+  is a comptime argument (`parse_kind_arg`), the result types come from
+  `option_of` / `result_of`.  `for t in toks` is `HFor` kind "tokens"
+  (`check_for_each`).  **Intrinsics** (`intrinsic_attr`, `in_stdlib`,
+  `declare_intrinsic`, `check_intrinsic_call`; `INTRINSICS`): a body-less
+  std declaration whose calls are `HMeta` named after it; `anytype`
+  parameters are `types.ANY_VALUE`; `check_intrinsic_sig` compares the
+  declaration with `INTRINSIC_SIGS` (T001, then `body_errors`).  **Review
+  rules (D-179)**: in the body of a comptime-only function that is no
+  template instance (`BodyChecker.late_ct`) `@compile_error` becomes an
+  `HComptimeBuiltin` with its message as an argument, reported by the
+  interpreter, and `plain_select` checks a `comptime if` / `for` naming a
+  parameter as the plain form; `push` needs a mutable place
+  (`code_readonly_reason`); a comptime-only function whose signature has an
+  error gets `body_errors` (`declare_fn`); a code parameter of a definition
+  check is an `HOpaque` of its type (`const_value_hir`); `note_soft_shadows`
+  notes an on-demand import that has an item named like a built-in of
+  macros; `type_origin` tells apart two types spelled alike in T001.  **Full module paths**: `import_of`
+  falls back to `full_path_import` (`resolve.import_by_path`, D-178).
+  Constants and comptime parameters of code types reach comptime code as
+  `hir.HMetaValue` (`comptime.to_hir`).  `HProgram.comptime_fns` lists the
+  comptime-only functions with a body and the instances of comptime-only
+  templates, for tools (D-179).
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -1012,6 +1112,13 @@ resolve can reject them with a helpful N009.
   closures, comptime code) ends its path with `cir.Unreachable(span,
   compile_error=True)`, which `linearity.check_terminators` accepts like one
   after a never-returning call (D-161).
+* Phase 4e (D-172..D-174): `hir.HQuote` / `HMeta` / `HMetaValue` (comptime
+  code, `check_only`, only) are uses of their operands and an opaque value
+  (`lower_quote`, `lower_quote_parts`: a repetition uses its drivers, binds
+  its element locals to opaque values in a scope of its own around its
+  parts); a `push` receiver is a `&mut` borrow, so the borrow checker sees
+  it.  `HFor` kind "tokens" uses its iterable and loops over an opaque
+  length, binding each element to an opaque `TokenTree`.
 * Phase 3d (D-127, D-129): `FunctionLowerer.unsafe_depth` counts the
   `unsafe { }` blocks around the code being lowered (a deferred block is
   lowered with the depth where it was written, `ScopeEntry.unsafe_depth`;
@@ -1617,6 +1724,10 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   files are tests or modules.  Files a test must not commit (symbolic
   links, FIFOs, unreadable or huge files) are made by
   `tests/unit/test_embed.py` in temporary directories.
+* `// expect-error: CODE at line N in <std>/FILE` (phase 4e, D-178; also in
+  single-file tests) expects an error in a file of the repository's
+  standard library, e.g. `std.meta.assert(false)`'s C011 at the
+  `@compile_error` of std/meta.charmi; std files carry no markers.
 * `// expect-warning: N013 at line 4 [in FILE]` (run and reject tests,
   D-106): the reported warnings must equal the expected set (run tests are
   built with `--error-format=short`); warning lines carry `// <- N013`

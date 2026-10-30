@@ -743,15 +743,107 @@ class ControlFlow(unittest.TestCase):
         self.assertEqual(c.captures[2].span.end - c.captures[2].span.start, len("&mut z"))
 
     def test_quote(self):
+        # A template (phase 4e, decisions D-172): tokens, groups, splices.
         q = expr("quote { if not ($cond) { return Err($err) } }")
         assert isinstance(q, ast.Quote)
-        self.assertEqual(
-            [t.text for t in q.tokens],
-            ["if", "not", "(", "$", "cond", ")", "{", "return", "Err", "(", "$", "err", ")", "}"],
-        )
+        self.assertEqual(E("quote { if not ($cond) { return Err($err) } }"),
+                         "(quote if not (Paren ($ cond)) (Brace return Err (Paren ($ err))))")
+        g = q.parts[2]
+        assert isinstance(g, ast.QuoteGroup)
+        self.assertEqual((g.delim, g.open_tok.text, g.close_tok.text), ("Paren", "(", ")"))
+        sp = g.parts[0]
+        assert isinstance(sp, ast.QuoteSplice) and isinstance(sp.expr, ast.Name)
+        self.assertEqual(sp.expr.ident, "cond")
+        self.assertEqual(sp.span.end - sp.span.start, len("$cond"))
+        # `\}` is a plain (escaped) brace token, never a group delimiter.
         q2 = expr("quote { a \\} b }")
         assert isinstance(q2, ast.Quote)
-        self.assertEqual([t.text for t in q2.tokens], ["a", "\\}", "b"])
+        self.assertEqual([p.tok.text for p in q2.parts], ["a", "\\}", "b"])
+        self.assertTrue(q2.parts[1].tok.escaped)
+
+    def test_quote_template(self):
+        # `$$` is one literal `$`; paths are greedy over `.IDENT` / `.INT`;
+        # `$ x` is `$x`; strings are opaque (no splicing inside).
+        self.assertEqual(E("quote { $$x }"), "(quote $ x)")
+        self.assertEqual(E("quote { $ x }"), "(quote ($ x))")
+        self.assertEqual(E("quote { $a.b.0 c }"), "(quote ($ (. (. a b) 0)) c)")
+        self.assertEqual(E("quote { $a.$b }"), "(quote ($ a) . ($ b))")
+        self.assertEqual(E("quote { ($e).name }"), "(quote (Paren ($ e)) . name)")
+        self.assertEqual(E('quote { "$x" }'), "(quote '\"$x\"')")
+        self.assertEqual(E("quote { $( $f.name : $f.ty, )* }"),
+                         "(quote ($* ($ (. f name)) : ($ (. f ty)) ,))")
+        self.assertEqual(E("quote { $( a $( $xs )* )* }"), "(quote ($* a ($* ($ xs))))")
+        self.assertEqual(E("quote { [x] {} }"), "(quote (Bracket x) (Brace))")
+        # a nested `quote` is not special: `$$x` makes the inner splice
+        self.assertEqual(E("quote { quote { $$x } }"), "(quote quote (Brace $ x))")
+        r = expr("quote { $( x )* }")
+        assert isinstance(r, ast.Quote)
+        rep = r.parts[0]
+        assert isinstance(rep, ast.QuoteRepeat)
+        self.assertEqual(rep.open_span.end - rep.open_span.start, 2)
+        self.assertEqual(rep.close_span.end - rep.close_span.start, 2)
+
+    def test_quote_errors(self):
+        # `$` before a keyword, a literal or the end of the quote, and
+        # `$( ... )` without `*`: S001 at the `$` (D-172).
+        for src, col in (("fn f() { quote { $true } }", 18), ("fn f() { quote { $5 } }", 18),
+                         ("fn f() { quote { a $ } }", 20), ("fn f() { quote { $(a) b } }", 18),
+                         ('fn f() { quote { $"s" } }', 18)):
+            mod, diags = parse_text(src)
+            self.assertEqual(codes(diags), [("S001", 1)], src)
+            self.assertEqual(diags.items[0].span.col, col, src)
+            self.assertIn("$$", diags.items[0].help or "", src)
+        # an unbalanced `(` / `[`: S005 at it; a stray closer: S001 at it
+        mod, diags = parse_text("fn f() { quote { a ( b } }")
+        self.assertEqual(codes(diags), [("S005", 1)])
+        self.assertEqual(diags.items[0].span.col, 20)
+        mod, diags = parse_text("fn f() { quote { [ } }")
+        self.assertEqual(codes(diags), [("S005", 1)])
+        mod, diags = parse_text("fn f() { quote { a ) } }")
+        self.assertEqual(codes(diags), [("S001", 1)])
+        self.assertEqual(diags.items[0].span.col, 20)
+        # a stray closer that closes something outside the quote is still stray
+        mod, diags = parse_text("fn f() { g(quote { ] }) }")
+        self.assertEqual(codes(diags), [("S001", 1)])
+        # an invalid character is S006 as anywhere
+        mod, diags = parse_text("fn f() { quote { a # b } }")
+        self.assertEqual(codes(diags), [("S006", 1)])
+
+    def test_parse_fragment(self):
+        from charmi0.parser import parse_fragment
+        from charmi0.diagnostics import Span
+        from charmi0.lexer import Token
+
+        def frag(text: str, kind: str) -> tuple[object, Diagnostics]:
+            src = SourceFile("<f>", text)
+            d = Diagnostics()
+            toks = lex(src, d)
+            return parse_fragment(src, toks, kind, d), d
+
+        n, d = frag("a + b * 2", "Expr")
+        self.assertEqual(sexp(n), "(+ a (* b 2))")
+        n, d = frag("P { x: 1 }", "Expr")  # struct literals allowed
+        self.assertEqual(sexp(n), "(structlit P (x 1))")
+        n, d = frag("let x = 1", "Stmt")
+        self.assertEqual(sexp(n), "(let x _ 1)")
+        n, d = frag("{ a }", "Block")
+        self.assertEqual(sexp(n), "(block (tail a))")
+        n, d = frag("fn f() {}", "Item")
+        self.assertEqual(sexp(n), "(fn f (params) _ (block))")
+        n, d = frag("?[]u8", "Type")
+        self.assertEqual(sexp(n), "(optional (slicetype u8))")
+        n, d = frag("Some(x)", "Pattern")
+        self.assertEqual(sexp(n), "(enumpat Some x)")
+        # every token must be consumed: the first extra one is S001
+        n, d = frag("a b", "Expr")
+        self.assertIsNone(n)
+        self.assertEqual(codes(d), [("S001", 1)])
+        self.assertEqual(d.items[0].span.col, 3)
+        n, d = frag("a", "Block")
+        self.assertIsNone(n)
+        n, d = frag("", "Stmt")
+        self.assertIsNone(n)
+        self.assertEqual(len(d.items), 1)
 
     def test_builtins_and_dot_names(self):
         self.assertEqual(E("@This()"), "(@This)")

@@ -81,6 +81,7 @@ def sample_types() -> dict[type, tuple[T.Type, str]]:
         T.ComptimeFloatType: (T.COMPTIME_FLOAT, "ComptimeFloat"),
         T.TypeType: (T.TYPE, "Type"),
         T.AnyFreeType: (T.ANY_FREE, ""),
+        T.AnyValueType: (T.ANY_VALUE, ""),
         T.RefType: (T.RefType(T.U8, False), "Ref"),
         T.RawPtrType: (T.RawPtrType(T.U8, True, True), "Pointer"),
         T.TupleType: (T.TupleType((T.U8, T.U16)), "Tuple"),
@@ -90,6 +91,8 @@ def sample_types() -> dict[type, tuple[T.Type, str]]:
         T.ParamType: (T.ParamType("T"), ""),
         T.StructType: (st, "Struct"),
         T.EnumType: (et, "Enum"),
+        T.MetaType: (T.TOKENS, "Code"),
+        T.AstType: (T.ast_type("Expr"), "Code"),
     }
 
 
@@ -116,7 +119,7 @@ class TypeKindTests(unittest.TestCase):
         self.assertEqual(reflect.kind_name(closure), "Struct")
         self.assertEqual(list(reflect.TYPE_KIND_NAMES),
                          ["Bool", "Int", "Float", "Void", "Never", "Type", "ComptimeInt", "ComptimeFloat", "Range",
-                          "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union", "Fn"])
+                          "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union", "Fn", "Code"])
 
     def test_is_numeric(self):
         numeric = []

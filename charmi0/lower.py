@@ -920,6 +920,19 @@ class FunctionLowerer:
             return cir.Const(None, T.TYPE, e.span)
         if isinstance(e, hir.HOpaque):
             return self.lower_opaque(e)
+        if isinstance(e, hir.HQuote):
+            return self.lower_quote(e)
+        if isinstance(e, hir.HMeta) or isinstance(e, hir.HMetaValue):
+            # Comptime code only (phase 4e, D-173): the operands are used
+            # (a `push` receiver is a `&mut` borrow), the result is an opaque
+            # value for the checkers.
+            if not self.ctx.check_only:
+                raise LowerError("an operation on code values outside comptime code")
+            for c in hir.expr_children(e):
+                self.discard_if_value(self.lower_operand(c), c.span)
+            if _no_value(e.ty):
+                return cir.Const(None, T.VOID)
+            return self.rvalue_to_temp(cir.Use(cir.Const(None, e.ty)), e.ty, e.span)
         if isinstance(e, hir.HReflect):
             # Comptime code only (phase 4c, D-154): the type operand and the
             # name are used; the result is an opaque value for the checkers.
@@ -929,6 +942,32 @@ class FunctionLowerer:
                 self.discard_if_value(self.lower_operand(c), c.span)
             return self.rvalue_to_temp(cir.Use(cir.Const(None, e.ty)), e.ty, e.span)
         raise LowerError(f"unknown HIR expression {type(e).__name__}")
+
+    def lower_quote(self, e: hir.HQuote) -> cir.Operand:
+        """``quote { ... }`` (comptime code only, phase 4e, D-172): each
+        splice is used; a repetition uses its drivers, then binds its
+        element locals to opaque values around its parts.  The result is
+        an opaque ``Tokens`` for the checkers."""
+        if not self.ctx.check_only:
+            raise LowerError("`quote` outside comptime code")
+        self.lower_quote_parts(e.parts)
+        return self.rvalue_to_temp(cir.Use(cir.Const(None, e.ty)), e.ty, e.span)
+
+    def lower_quote_parts(self, parts: list) -> None:
+        for p in parts:
+            if isinstance(p, hir.HQuoteSplice):
+                self.discard_if_value(self.lower_operand(p.expr), p.expr.span)
+            elif isinstance(p, hir.HQuoteGroup):
+                self.lower_quote_parts(p.parts)
+            elif isinstance(p, hir.HQuoteRepeat):
+                for d in p.drivers:
+                    self.discard_if_value(self.lower_operand(d), d.span)
+                self.scopes.append([])
+                for el in p.elems:
+                    self.bind_local(el, cir.Use(cir.Const(None, el.ty)), p.open_span, p.open_span)
+                self.lower_quote_parts(p.parts)
+                self.exit_scopes(len(self.scopes) - 1, p.close_span)
+                self.scopes.pop()
 
     def lower_raw_read(self, e: hir.HDeref) -> cir.Operand:
         """``p.read()`` (phase 4b, decisions D-150): one ``Assign`` marked
@@ -2218,6 +2257,13 @@ class FunctionLowerer:
                 else:
                     holder = self.for_holder(op, ity, e.iterable.span)
                 length = cir.Const(ity.length, T.USIZE)
+            elif e.kind == "tokens":
+                # Over a `Tokens` value (comptime code only, phase 4e): its
+                # length and elements are opaque to the checkers.
+                if not self.ctx.check_only:
+                    raise LowerError("`for` over `Tokens` outside comptime code")
+                self.discard_if_value(op, e.iterable.span)
+                length = cir.Const(None, T.USIZE)
             elif e.kind == "view" or e.kind == "mut":
                 src = self.operand_to_temp_local(op, e.iterable.span)
                 self.name_referent(src)
@@ -2336,6 +2382,9 @@ class FunctionLowerer:
             return
         if e.kind == "array":
             self.bind_for_value(pat, cir.TakeElem(cir.Place(holder), idx), e.elem)
+            return
+        if e.kind == "tokens":
+            self.bind_for_value(pat, cir.Use(cir.Const(None, e.elem)), e.elem)
             return
         is_mut = e.kind == "mut"
         ref_ty = T.RefType(e.elem, is_mut)

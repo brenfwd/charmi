@@ -51,6 +51,12 @@ never laid out or compiled.  Structural types are bounded (decisions D-153):
 ``MAX_TYPE_PARTS`` parts (C002), so no query on a type (equality, hashing,
 display, layout) can take exponential time on a type that shares its parts.
 
+Code as values (phase 4e, decisions D-170): ``MetaType`` (``Tokens``,
+``Token``, ``Group``, ``Span``) and ``AstType`` (``Ast(K)``, one per
+``AstKind``) are comptime-only and free; their values are ``macros.py``
+objects.  ``ANY_VALUE`` (``anytype``) is the parameter type of a std
+intrinsic that takes any comptime value.
+
 Reflection (phase 4c, decisions D-154): ``charmi0/reflect.py`` answers the
 reflection members of a type value (``T.size``, ``T.fields``, ...) from
 these classes; the frozen ``fields`` / ``variants`` / ``decls`` lists of a
@@ -75,7 +81,7 @@ class Type:
         return isinstance(self, IntType)
 
     def is_comptime_only(self) -> bool:
-        return isinstance(self, (ComptimeIntType, ComptimeFloatType, TypeType))
+        return isinstance(self, (ComptimeIntType, ComptimeFloatType, TypeType, MetaType, AstType))
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +215,14 @@ class AnyFreeType(_Singleton):
     _name = "{unknown}"
 
 
+class AnyValueType(_Singleton):
+    """``anytype``: the parameter type of a std intrinsic that takes any
+    comptime value (``std.meta.lit(v)``; phase 4e, decisions D-173).  Only
+    an intrinsic's declaration names it; sema checks those calls itself."""
+
+    _name = "anytype"
+
+
 I8 = IntType("i8", 8, True)
 I16 = IntType("i16", 16, True)
 I32 = IntType("i32", 32, True)
@@ -230,6 +244,7 @@ COMPTIME_INT = ComptimeIntType()
 COMPTIME_FLOAT = ComptimeFloatType()
 TYPE = TypeType()
 ANY_FREE = AnyFreeType()
+ANY_VALUE = AnyValueType()
 
 INT_TYPES: dict[str, IntType] = {
     t.name: t for t in (I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, ISIZE, USIZE)
@@ -368,6 +383,83 @@ class ParamType(Type):
         return f"<param {self.name}#{self.uid}>"
 
     __hash__ = object.__hash__
+
+
+# ---------------------------------------------------------------------------
+# Code as comptime values (phase 4e, spec 6.4, decisions D-170)
+
+
+class MetaType(Type):
+    """One of the built-in comptime-only free types of macros (phase 4e,
+    spec 6.4, decisions D-170): ``Tokens`` (a token tree), ``Token``,
+    ``Group`` and ``Span``.  Compared by identity: there is one instance of
+    each (``TOKENS``, ``TOKEN``, ``GROUP``, ``SPAN``).  Values are the
+    Python objects of ``macros.py`` (``MTokens``, ``MTok``, ``MGroup`` and a
+    ``diagnostics.Span``); they never reach run-time code (C008)."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __str__(self) -> str:
+        return self.name
+
+    def __repr__(self) -> str:
+        return f"<type {self.name}>"
+
+
+TOKENS = MetaType("Tokens")
+TOKEN = MetaType("Token")
+GROUP = MetaType("Group")
+SPAN = MetaType("Span")
+
+# The variants of the comptime enum ``AstKind`` (spec 6.4), in order.
+AST_KIND_NAMES: tuple[str, ...] = ("Expr", "Stmt", "Block", "Item", "Type", "Pattern")
+
+
+class AstType(Type):
+    """``Ast(K)`` (phase 4e, spec 6.4, decisions D-170): a parsed piece of
+    code of the ``AstKind`` ``kind`` (one of ``AST_KIND_NAMES``).  One
+    memoized instance per kind (``ast_type``), compared by identity like the
+    built-in ``Option`` / ``Result`` instances (D-067): ``Ast(.Expr)`` and
+    ``Ast(.Type)`` are distinct types with no coercion between them.
+    Comptime-only and free; a value is a ``macros.MAst``."""
+
+    def __init__(self, kind: str):
+        self.kind = kind
+
+    def __str__(self) -> str:
+        return "Ast(." + self.kind + ")"
+
+    def __repr__(self) -> str:
+        return f"<type Ast(.{self.kind})>"
+
+
+AST_TYPES: dict[str, AstType] = {}
+
+
+def ast_type(kind: str) -> AstType:
+    """The one ``Ast(K)`` of the ``AstKind`` variant ``kind``."""
+    t = AST_TYPES.get(kind)
+    if t is None:
+        t = AstType(kind)
+        AST_TYPES[kind] = t
+    return t
+
+
+for _k in AST_KIND_NAMES:
+    ast_type(_k)
+
+
+def is_meta(t: "Type | None") -> bool:
+    """``Tokens``, ``Token``, ``Group``, ``Span`` or an ``Ast(K)``."""
+    return isinstance(t, MetaType) or isinstance(t, AstType)
+
+
+def is_code_type(t: "Type | None") -> bool:
+    """``Tokens`` or an ``Ast(K)``: what a macro returns (spec 6.4 "a
+    comptime function whose parameters or return type are `Tokens` or
+    `Ast(K)`")."""
+    return t is TOKENS or isinstance(t, AstType)
 
 
 # Phase 4b (decisions D-153): the most parts a structural type may have,

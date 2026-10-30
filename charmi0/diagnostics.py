@@ -43,6 +43,11 @@ class SourceFile:
     def __init__(self, path: str, text: str):
         self.path = path
         self.text = text
+        # The path comptime code values show (``Span.file``) and instance
+        # keys spell (phase 4e, decisions D-179): ``path``, or
+        # ``<std>/meta/ast.charmi`` for a file of the standard library (set
+        # by ``resolve.load_module``), so no install path reaches a binary.
+        self.value_path = path
         self.line_starts = [0]
         for i, ch in enumerate(text):
             if ch == "\n":
@@ -241,6 +246,11 @@ ERROR_CODES: dict[str, str] = {
     "M001": "macro argument parse error",
     "M002": "unterminated brace group",
     "M003": "macro expansion depth limit exceeded",
+    # Phase 4e (decisions D-172): a `$x` splice of a value that is not code
+    # (an integer, a type, a struct, a slice outside `$( ... )*`), a
+    # repetition naming no slice or over slices of different lengths, and
+    # `std.meta.lit` of a value with no literal.
+    "M004": "invalid `quote` splice",
     # Driver
     "D001": "cannot read input file",
     "D002": "linker or LLVM failure",

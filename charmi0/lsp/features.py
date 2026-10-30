@@ -15,6 +15,7 @@ import re
 from .. import ast as A
 from .. import comptime as CT
 from .. import project
+from .. import macros as MC
 from .. import reflect as RF
 from .. import types as T
 from .documents import LineIndex, path_to_uri
@@ -54,6 +55,100 @@ PRIMITIVE_DOCS = {
     "f32": "32-bit IEEE 754 float",
     "f64": "64-bit IEEE 754 float",
 }
+
+# Phase 4e (spec 6.4, decisions D-170..D-176): the built-in types of macros,
+# for hover (a user declaration of the same name wins: it has an occurrence).
+META_DOCS: dict[str, str] = {
+    "Tokens": "a token tree (comptime only): a sequence of `TokenTree`s, made by `quote { ... }`",
+    "Ast": "`Ast(K)`: a parsed piece of code of the `AstKind` `K` (comptime only), made by `toks.parse(K)` "
+           "or the `std.meta.ast` constructors",
+    "AstKind": "the kinds of code `Tokens.parse` makes: `Expr`, `Stmt`, `Block`, `Item`, `Type`, `Pattern`",
+    "Token": "one token of a `Tokens` value (comptime only)",
+    "Group": "a delimited group of a `Tokens` value (comptime only): `()`, `[]`, `{}`, or the invisible "
+             "group of an `Ast(K)` splice (`Delimiter.None`)",
+    "TokenTree": "`enum { Token(Token), Group(Group) }` (comptime only): one element of a `Tokens` value",
+    "TokenKind": "`enum { Ident, Keyword, Int, Float, Str, Char, Punct, Builtin }`: the kind of a `Token`",
+    "Delimiter": "`enum { Brace, Paren, Bracket, None }`: the delimiter of a `Group`",
+    "Span": "where code came from (comptime only): file, line and column",
+    "ParseError": "`struct { span: Span, message: []u8 }` (comptime only): why `Tokens.parse` failed",
+    "NodeKind": "the syntax class of an `Ast(K)` node: `Binary`, `Call`, `Name`, `Let`, `FnDecl`, ... "
+                "(one per class of `charmi0/ast.py`)",
+    "AstChild": "`enum { Expr(Ast(.Expr)), Stmt(Ast(.Stmt)), Block(Ast(.Block)), Item(Ast(.Item)), "
+                "Type(Ast(.Type)), Pattern(Ast(.Pattern)) }` (comptime only): one of `node.children`",
+    "CallNode": "`struct { callee: Ast(.Expr), args: []Ast(.Expr) }` (comptime only): `node.as_call()`",
+    "BinaryNode": "`struct { op: Token, lhs: Ast(.Expr), rhs: Ast(.Expr) }` (comptime only): `node.as_binary()`",
+    "FieldNode": "`struct { base: Ast(.Expr), name: Token }` (comptime only): `node.as_field()`",
+}
+
+
+def meta_members(name: str) -> list[tuple[str, str, bool]]:
+    """(name, type or signature, is a method) of the API of a code type."""
+    out: list[tuple[str, str, bool]] = []
+    if name == "Tokens":
+        for m in MC.TOKENS_METHODS:
+            out.append((m[0], m[1], True))
+    elif name == "Token":
+        for f in MC.TOKEN_FIELDS:
+            out.append((f[0], f[1], False))
+        out.append(("to_text", "fn to_text(self: &Self) []u8", True))
+    elif name == "Group":
+        for f in MC.GROUP_FIELDS:
+            out.append((f[0], f[1], False))
+        out.append(("to_text", "fn to_text(self: &Self) []u8", True))
+    elif name == "Span":
+        for f in MC.SPAN_FIELDS:
+            out.append((f[0], f[1], False))
+    elif name == "Ast":
+        for f in MC.AST_FIELDS:
+            out.append((f[0], f[1], False))
+        for m in MC.AST_METHODS:
+            out.append((m[0], m[1], True))
+    return out
+
+
+def meta_hover(name: str) -> str:
+    notes = [META_DOCS[name] + " (spec 6.4)"]
+    members = meta_members(name)
+    if len(members) > 0:
+        lines: list[str] = []
+        for m in members:
+            if m[2]:
+                lines.append("- `" + m[1] + "`")
+            else:
+                lines.append("- `" + m[0] + ": " + m[1] + "`")
+        notes.append("members:\n" + "\n".join(lines))
+    shown = name
+    if name == "Ast":
+        shown = "Ast(K)"
+    return hover_markdown(shown, notes, None)
+
+
+def meta_type_name(t: object) -> str:
+    """The `META_DOCS` key of a code type (`Ast` for any `Ast(K)`), else ""."""
+    if isinstance(t, T.AstType):
+        return "Ast"
+    if isinstance(t, T.MetaType):
+        return t.name
+    return ""
+
+
+def meta_items(name: str) -> list[dict]:
+    """Completion after `.` on a value of a code type (phase 4e)."""
+    items: list[dict] = []
+    for m in meta_members(name):
+        kind = CK_METHOD if m[2] else CK_PROPERTY
+        items.append({"label": m[0], "kind": kind, "detail": m[1], "documentation": "spec 6.4",
+                      "sortText": "1" + m[0]})
+    return items
+
+
+def ast_kind_items() -> list[dict]:
+    """`.Expr`, `.Stmt`, ... inside `Ast(` and `.parse(` (phase 4e)."""
+    items: list[dict] = []
+    for k in T.AST_KIND_NAMES:
+        items.append({"label": k, "kind": CK_ENUM_MEMBER, "detail": "AstKind." + k, "sortText": "0" + k})
+    return items
+
 
 KIND_WORDS = {
     "fn": "function", "method": "method", "assoc_fn": "associated function",
@@ -814,6 +909,10 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
                 note = PRIMITIVE_DOCS.get(word, "primitive type")
             md = hover_markdown(word, ["primitive type: " + note + " (free)"], None)
             return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(w[0], w[1])}
+        if word in META_DOCS and not in_comment_or_string(idx.text, offset):
+            # A soft built-in type of macros, named where no declaration of
+            # the name exists (that one would have an occurrence; D-170).
+            return {"contents": {"kind": "markdown", "value": meta_hover(word)}, "range": li.range_of(w[0], w[1])}
     hit = idx.type_at(offset)
     if hit is not None:
         s, e, ty = hit
@@ -1286,6 +1385,36 @@ class Target:
         self.is_type = is_type
 
 
+def receiver_meta_type(idx: Index, segs: list[Segment] | None, dot: int, offset: int) -> str:
+    """The code type (``meta_type_name``) of the receiver before the ``.``
+    at ``dot`` -- a local or parameter of type `Tokens`, `Ast(K)`, ... --,
+    or "" (phase 4e)."""
+    hit = None
+    j = dot - 1
+    while j >= 0 and idx.text[j] in " \t\r\n":
+        j -= 1
+    if j >= 0:
+        hit = idx.type_at(j)
+    if hit is not None and hit[1] == j + 1:
+        name = meta_type_name(hit[2])
+        if name != "":
+            return name
+    if segs is None or len(segs) != 1 or segs[0].call:
+        return ""
+    for loc in idx.visible_locals(offset):
+        if loc.name == segs[0].name:
+            name = meta_type_name(loc.hir_type)
+            if name == "" and loc.type_expr is not None:
+                te = unparen(loc.type_expr)
+                if isinstance(te, A.Name) and te.ident in META_DOCS:
+                    name = te.ident
+                elif isinstance(te, A.Call) and isinstance(unparen(te.callee), A.Name) and \
+                        unparen(te.callee).ident == "Ast":
+                    name = "Ast"
+            return name if name in ("Tokens", "Token", "Group", "Span", "Ast") else ""
+    return ""
+
+
 def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None:
     root = segs[0]
     cur: Target | None = None
@@ -1553,8 +1682,16 @@ def completion(idx: Index, offset: int) -> dict:
     while k >= 0 and text[k] in " \t":
         k -= 1
     if k >= 0 and text[k] == "." and not (k > 0 and text[k - 1] == "."):
+        # `Ast(.`, `.parse(.`: the `AstKind` variants (phase 4e).
+        before = text[:k].rstrip()
+        if before.endswith("(") and (before[:len(before) - 1].rstrip().endswith("Ast")
+                                     or before[:len(before) - 1].rstrip().endswith(".parse")):
+            return {"isIncomplete": False, "items": ast_kind_items()}
         # Member completion after `.`
         segs = receiver_chain(text, k)
+        mt = receiver_meta_type(idx, segs, k, offset)
+        if mt != "":
+            return {"isIncomplete": False, "items": meta_items(mt)}
         if segs is None:
             return {"isIncomplete": False, "items": []}
         try:

@@ -945,6 +945,20 @@ class AstIndexer:
                 sym = base.lookup(e.name)
                 if isinstance(sym, R.ImportSymbol):
                     return sym.target
+            # `std.meta` after `import std.meta`: the full module path names
+            # the module when its first segment is not bound (D-178).
+            segs: list[str] = []
+            cur: object = e
+            while isinstance(cur, A.Field):
+                segs.append(cur.name)
+                cur = unparen(cur.base)
+            if isinstance(cur, A.Name) and scope.lookup(cur.ident) is None and \
+                    len(R.lookup_unqualified(ms, cur.ident)) == 0:
+                segs.append(cur.ident)
+                segs.reverse()
+                isym = R.import_by_path(ms, segs)
+                if isym is not None:
+                    return isym.target
         return None
 
     def declare_fn(self, fn: A.FnDecl, parent: Def | None, owner: Def | None, top: bool) -> None:
@@ -1593,7 +1607,8 @@ class HirLinker:
         # else its first instance; so `expr_types` holds one entry per span.
         bodies: list[object] = []
         chosen: dict[tuple[int, int], object] = {}
-        for f in list(getattr(self.hprog, "prechecks", []) or []) + funcs:
+        comptime_fns = list(getattr(self.hprog, "comptime_fns", []) or [])  # phase 4e: macros and the like
+        for f in list(getattr(self.hprog, "prechecks", []) or []) + funcs + comptime_fns:
             span = getattr(f, "span", None)
             if not self.own(span):
                 continue

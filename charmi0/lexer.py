@@ -16,6 +16,8 @@ Token fields beyond docs/internals.md's ``kind/text/span/value/nl_before/doc``:
 * ``is_raw``  -- ``str`` token written as ``\\\\`` multiline raw lines
 * ``escaped`` -- ``punct`` token ``\\{`` or ``\\}`` (spec 6.4 rule 3); its
   ``text`` is the two-character source text, so it never matches ``{``/``}``.
+* ``invisible`` -- a parenthesis made up by ``parser.parse_fragment``'s
+  caller for an invisible group (phase 4e, D-174); never set by ``lex``.
 
 ``text`` is always the exact source slice of the token.  ``value`` is the
 decoded literal: ``int`` for int tokens, ``float`` for float tokens, ``bytes``
@@ -79,6 +81,11 @@ class Token:
     is_byte: bool = False
     is_raw: bool = False
     escaped: bool = False
+    # A parenthesis a fragment parse made up for an invisible group (an
+    # `Ast(.Expr)` / `Ast(.Type)` splice, phase 4e, decisions D-174): the
+    # parser marks the `ast.Paren` it opens, which `Ast(K)` accessors look
+    # through.  Never set by `lex`.
+    invisible: bool = False
 
     def __repr__(self) -> str:
         return f"Token({self.kind}, {self.text!r}, {self.span.line}:{self.span.col})"

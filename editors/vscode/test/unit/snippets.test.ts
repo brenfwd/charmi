@@ -19,7 +19,8 @@ afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 /** Expand a snippet body the way VS Code does when every placeholder keeps its default. */
 export function expand(body: string[]): string {
   const values = new Map<string, string>();
-  let text = body.join("\n");
+  // `\$` is a literal `$` (a `quote` splice in the snippet text).
+  let text = body.join("\n").replace(/\\\$/g, "\u0000");
   // ${N:default} (no nesting in our snippets) and ${N|a,b|} define values; $N / ${N} mirror them.
   text = text.replace(/\$\{(\d+):([^}]*)\}|\$\{(\d+)\|([^|]*)\|\}|\$\{(\d+)\}|\$(\d+)/g, (_m, n1, def, n2, choices, n3, n4) => {
     if (n1 !== undefined) {
@@ -34,7 +35,7 @@ export function expand(body: string[]): string {
     const n = n3 ?? n4;
     return values.get(n) ?? "";
   });
-  return text.replace(/\t/g, "    ");
+  return text.replace(/\t/g, "    ").replace(/\u0000/g, "$");
 }
 
 const MAIN = "\npub fn main() i32 { 0 }\n";
@@ -67,6 +68,8 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
     wrap: (s) => `const P = struct { x: u8 }\nfn f(comptime T: type) void {\n${s}\n}\n\npub fn main() i32 {\n    f(P)\n    0\n}\n`,
     full: true,
   },
+  // Phase 4e: a macro function (comptime-only), called from a constant.
+  Quote: { wrap: (s) => `${s}\n\nconst N: usize = twice(quote { x }).len()\n${MAIN}`, full: true },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
   Test: { wrap: (s) => s + MAIN, full: false },
 };

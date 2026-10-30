@@ -27,8 +27,11 @@ Structure (so it ports line by line to charmc):
   a path), ``VSlice`` (``[]T``: the array at a path, a start and a length)
   and ``VPtr`` (``*T`` / ``*mut T`` / ``?*T``: the array at a path and an
   element index, or one cell; ``obj`` None is ``null``); ``VType`` holds a
-  ``types.Type`` (phase 4b, decisions D-145).  Kinds for ``Tokens`` /
-  ``Ast`` (4e) are reserved.
+  ``types.Type`` (phase 4b, decisions D-145).  Code values (phase 4e,
+  decisions D-174) are the immutable objects of ``macros.py`` --
+  ``MTokens`` (``Tokens``), ``MTok`` (``Token``), ``MGroup`` (``Group``),
+  ``MAst`` (``Ast(K)``) and ``diagnostics.Span`` (``Span``) --, made by
+  ``ev_quote`` and the ``hir.HMeta`` operations (``meta_table``).
 * **Memory** (``MemObject``): ``frame`` objects hold the locals and
   temporaries of a comptime call and die at the end of their block or call
   (a later dereference is C009); ``static`` objects are read-only -- a
@@ -74,8 +77,10 @@ import struct
 import sys
 
 from . import hir
+from . import macros as MC
 from . import types as T
 from .diagnostics import Diagnostics, Label, Span
+from .lexer import Token
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +98,11 @@ MAX_LINK_ARGS = 80  # longer canonical argument texts are hashed in link names
 # scalar cells, or one aggregate value (a struct, tuple, array or enum value
 # made, which costs about as much as WORK_CELLS cells of a flat array).
 WORK_CELLS = 64
+# Walking one token of a code value (``to_text``, ``parse``) costs this many
+# cells, charged before the walk from the value's memoized size, so a tree
+# that shares its groups (exponentially many tokens from a few splices)
+# stops at C002 instead of being walked (phase 4e, decisions D-179).
+TOKEN_CELLS = 16
 # HIR nesting levels the interpreter may have open at once (all comptime
 # frames together): deeper is C002, never a RecursionError / D003.  Each
 # level takes a few Python frames, so `run` raises Python's recursion limit
@@ -660,6 +670,29 @@ class Evaluator:
             hir.HOpaque: self.ev_opaque,
             hir.HReflect: self.ev_reflect,
             hir.HUnrolled: self.ev_unrolled,
+            hir.HQuote: self.ev_quote,
+            hir.HMeta: self.ev_meta,
+            hir.HMetaValue: self.ev_meta_value,
+        }
+        # The operations of `hir.HMeta` (phase 4e, decisions D-173, D-176).
+        self.meta_table: dict = {
+            "tokens.len": self.meta_tokens_len, "tokens.get": self.meta_tokens_get,
+            "tokens.slice": self.meta_tokens_slice, "tokens.concat": self.meta_tokens_concat,
+            "tokens.push": self.meta_tokens_push, "tokens.span": self.meta_tokens_span,
+            "tokens.parse": self.meta_tokens_parse, "tokens.to_text": self.meta_to_text,
+            "token.to_text": self.meta_to_text, "group.to_text": self.meta_to_text, "ast.to_text": self.meta_to_text,
+            "token.kind": self.meta_token_member, "token.text": self.meta_token_member,
+            "token.span": self.meta_token_member, "token.escaped": self.meta_token_member,
+            "group.delim": self.meta_group_member, "group.tokens": self.meta_group_member,
+            "group.span": self.meta_group_member, "span.line": self.meta_span_member,
+            "span.col": self.meta_span_member, "span.file": self.meta_span_member,
+            "ast.kind_of": self.meta_ast_member, "ast.children": self.meta_ast_member,
+            "ast.span": self.meta_ast_member, "ast.as_ident": self.meta_ast_member,
+            "ast.as_lit": self.meta_ast_member, "ast.as_call": self.meta_ast_member,
+            "ast.as_binary": self.meta_ast_member, "ast.as_field": self.meta_ast_member,
+            "ast.to_tokens": self.meta_ast_member, "meta.lit": self.meta_lit,
+            "meta.ast.lit": self.meta_ast_lit, "meta.ast.binary": self.meta_ast_binary,
+            "meta.ast.field": self.meta_ast_field,
         }
         self.binop_table: dict = {
             "add": self.op_arith, "sub": self.op_arith, "mul": self.op_arith,
@@ -2400,6 +2433,9 @@ class Evaluator:
         it = self.eval(e.iterable)
         if self.flow != FLOW_NONE:
             return VOID
+        if e.kind == "tokens":
+            assert isinstance(it, MC.MTokens)
+            return self.for_tokens(e, it)
         holder: MemObject | None = None
         sl: VSlice | None = None
         n = 0
@@ -2446,6 +2482,467 @@ class Evaluator:
         self.flow_value = VOID
         return VOID
 
+    # -- code values (phase 4e, spec 6.4, decisions D-172..D-177) -------------
+
+    def bytes_value(self, data: bytes) -> VSlice:
+        """A ``[]u8`` over static bytes (a token's text, ``to_text()``)."""
+        return VSlice(self.string_obj(data, [""]), (), 0, len(data))
+
+    def static_slice(self, elem: T.Type, values: list) -> VSlice:
+        """A read-only ``[]elem`` over ``values`` (``node.children``, a
+        call's ``args``)."""
+        aty = T.ArrayType(elem, len(values))
+        obj = static_object(aty, VAgg(aty, values))
+        return VSlice(obj, (), 0, len(values))
+
+    def ev_meta_value(self, e: hir.HMetaValue) -> object:
+        return e.value
+
+    def ev_quote(self, e: hir.HQuote) -> object:
+        """``quote { ... }``: the template's tokens, with the splices'
+        values inserted (decisions D-172, D-174)."""
+        out: list = []
+        if not self.emit_parts(e.parts, out, e.span):
+            return VOID
+        return MC.tokens_of(out, e.span)
+
+    def emit_parts(self, parts: list, out: list, span: Span) -> bool:
+        self.charge(len(parts), span)
+        for p in parts:
+            if isinstance(p, hir.HQuoteTok):
+                out.append(p.tok)
+            elif isinstance(p, hir.HQuoteGroup):
+                inner: list = []
+                if not self.emit_parts(p.parts, inner, span):
+                    return False
+                o = p.open_tok
+                c = p.close_tok
+                assert isinstance(o, Token) and isinstance(c, Token)
+                out.append(MC.MGroup(p.delim, MC.tokens_of(inner, o.span), o, c, o.span, c.span, o.nl_before))
+            elif isinstance(p, hir.HQuoteSplice):
+                v = self.eval(p.expr)
+                if self.flow != FLOW_NONE:
+                    return False
+                self.splice_into(out, v, p)
+            elif isinstance(p, hir.HQuoteRepeat):
+                if not self.emit_repeat(p, out, span):
+                    return False
+            if self.flow != FLOW_NONE:
+                return False
+        return True
+
+    def splice_into(self, out: list, v: object, p: hir.HQuoteSplice) -> None:
+        """Insert a spliced value: a ``Tokens`` value's trees, a token or
+        group as it is, an ``Ast(K)`` as one invisible group of its tokens
+        that the parser reads as one ``K`` (D-174).  The first inserted tree
+        starts a line exactly when the ``$`` did."""
+        first = len(out)
+        if p.kind == "tokens":
+            assert isinstance(v, MC.MTokens)
+            self.charge(v.length, p.span)
+            k = 0
+            while k < v.length:
+                out.append(v.tree(k))
+                k += 1
+        elif p.kind == "tree":
+            assert isinstance(v, VEnum)
+            out.append(v.payload)
+        elif p.kind == "ast":
+            assert isinstance(v, MC.MAst)
+            out.append(MC.with_nl(MC.ast_group(v, p.span), p.nl_before))
+            return
+        else:
+            out.append(v)
+        if len(out) > first:
+            out[first] = MC.with_nl(out[first], p.nl_before)
+
+    def emit_repeat(self, p: hir.HQuoteRepeat, out: list, span: Span) -> bool:
+        """``$( ... )*``: once per element of the driving slices, which must
+        have one length (M004 at the ``$(`` otherwise); each iteration
+        counts one backward branch of the quota (D-177)."""
+        seqs: list[VSlice] = []
+        k = 0
+        while k < len(p.drivers):
+            d = p.drivers[k]
+            v = self.eval(d)
+            if self.flow != FLOW_NONE:
+                return False
+            if isinstance(v, VAgg):
+                holder = self.new_object(d.ty, v, "the repeated array", p.open_span)
+                if holder is None:
+                    return False
+                seqs.append(VSlice(holder, (), 0, len(v.elems)))
+            else:
+                seqs.append(self.slice_of(v))
+            k += 1
+        n = seqs[0].length
+        k = 1
+        while k < len(seqs):
+            if seqs[k].length != n:
+                a = p.elems[0].name
+                b = p.elems[k].name
+                self.fail("M004", "the slices of this repetition have different lengths", p.open_span,
+                          "repeats over all of them at once",
+                          notes=[f"`{a}` has {n} element{'' if n == 1 else 's'}, `{b}` has {seqs[k].length}"],
+                          help="every comptime slice a `$( ... )*` names is iterated in step; give them one length, "
+                               "or repeat over one of them (decisions D-172)")
+                return False
+            k += 1
+        if n == 0:
+            return True
+        # One object per element local, rebound to the next element each
+        # iteration (what an iteration makes dies at its end).
+        frame = self.frame
+        objs: list[MemObject] = []
+        k = 0
+        while k < len(seqs):
+            if not self.check_alive(seqs[k].obj, p.open_span):
+                return False
+            if not self.bind(p.elems[k], VOID, p.open_span):
+                return False
+            objs.append(frame.locals[p.elems[k]])
+            k += 1
+        base_o = len(frame.objects)
+        base_d = len(frame.defers)
+        i = 0
+        while i < n:
+            k = 0
+            while k < len(seqs):
+                sl = seqs[k]
+                val = self.read(sl.obj, sl.path + (sl.start + i,), p.open_span)
+                if self.flow != FLOW_NONE:
+                    return False
+                objs[k].value = val
+                k += 1
+            ok = self.emit_parts(p.parts, out, span)
+            self.leave(base_o, base_d)
+            if not ok or self.flow != FLOW_NONE:
+                return False
+            i += 1
+            if not self.tick(p.close_span):
+                return False
+        return True
+
+    def ev_meta(self, e: hir.HMeta) -> object:
+        vals: list = []
+        for a in e.args:
+            v = self.eval(a)
+            if self.flow != FLOW_NONE:
+                return VOID
+            vals.append(v)
+        f = self.meta_table.get(e.op)
+        if f is None:
+            return self.fail("C008", f"`{e.op}` cannot be evaluated at compile time", e.span, "unknown operation")
+        return f(e, vals)
+
+    def meta_tokens_len(self, e: hir.HMeta, vals: list) -> object:
+        t = vals[0]
+        assert isinstance(t, MC.MTokens)
+        return t.length
+
+    def tree_value(self, tt: T.Type, tree: object) -> VEnum:
+        """A ``TokenTree`` value: variant ``Token`` or ``Group``."""
+        if isinstance(tree, MC.MTok):
+            return VEnum(tt, 0, tree)
+        return VEnum(tt, 1, tree)
+
+    def meta_tokens_get(self, e: hir.HMeta, vals: list) -> object:
+        t = vals[0]
+        i = vals[1]
+        assert isinstance(t, MC.MTokens) and isinstance(i, int) and isinstance(e.ty, T.EnumType)
+        if 0 <= i < t.length:
+            return VEnum(e.ty, T.SOME_VARIANT, self.tree_value(e.ty.args[0], t.tree(i)))
+        return VEnum(e.ty, T.NONE_VARIANT, None)
+
+    def meta_tokens_slice(self, e: hir.HMeta, vals: list) -> object:
+        t = vals[0]
+        a = vals[1]
+        b = vals[2]
+        assert isinstance(t, MC.MTokens) and isinstance(a, int) and isinstance(b, int)
+        if 0 <= a <= b <= t.length:
+            return VEnum(e.ty, T.SOME_VARIANT, t.sliced(a, b, e.span))
+        return VEnum(e.ty, T.NONE_VARIANT, None)
+
+    def meta_tokens_concat(self, e: hir.HMeta, vals: list) -> object:
+        a = vals[0]
+        b = vals[1]
+        assert isinstance(a, MC.MTokens) and isinstance(b, MC.MTokens)
+        if not self.charge(MC.concat_cost(a, b), e.span):
+            return VOID
+        r = MC.concat(a, b)
+        if r.length == 0:
+            return MC.tokens_of([], e.span)
+        return r
+
+    def meta_tokens_push(self, e: hir.HMeta, vals: list) -> object:
+        r = vals[0]
+        tree = vals[1]
+        assert isinstance(r, VRef) and isinstance(tree, VEnum)
+        if not self.check_alive(r.obj, e.span):
+            return VOID
+        cur = self.read(r.obj, r.path, e.span)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(cur, MC.MTokens)
+        self.write(r.obj, r.path, cur.appended(tree.payload), e.span)
+        return VOID
+
+    def meta_tokens_span(self, e: hir.HMeta, vals: list) -> object:
+        t = vals[0]
+        assert isinstance(t, MC.MTokens)
+        return MC.tokens_span(t, e.span)
+
+    def charge_walk(self, v: object, span: Span) -> bool:
+        """Charge walking every token of the code value ``v`` before it is
+        walked (``TOKEN_CELLS`` each); False after C002 (decisions D-179)."""
+        return self.charge(MC.value_size(v) * TOKEN_CELLS, span)
+
+    def meta_tokens_parse(self, e: hir.HMeta, vals: list) -> object:
+        t = vals[0]
+        assert isinstance(t, MC.MTokens) and isinstance(e.ty, T.EnumType)
+        if not self.charge_walk(t, e.span):
+            return VOID
+        res = MC.parse_tokens(t, e.kind, e.span)
+        if isinstance(res, MC.MAst):
+            return VEnum(e.ty, T.OK_VARIANT, res)
+        pe = e.ty.args[1]
+        assert isinstance(res, MC.ParseFailure)
+        return VEnum(e.ty, T.ERR_VARIANT, VAgg(pe, [res.span, self.bytes_value(res.message.encode("utf-8"))]))
+
+    def meta_to_text(self, e: hir.HMeta, vals: list) -> object:
+        v = vals[0]
+        if not self.charge_walk(v, e.span):
+            return VOID
+        text = ""
+        if isinstance(v, MC.MTokens):
+            text = MC.to_text(v)
+        elif isinstance(v, MC.MAst):
+            text = MC.to_text(v.to_tokens())
+        else:
+            text = MC.tree_text(v)
+        if not self.charge(len(text), e.span):
+            return VOID
+        return self.bytes_value(text.encode("utf-8"))
+
+    def meta_token_member(self, e: hir.HMeta, vals: list) -> object:
+        m = vals[0]
+        assert isinstance(m, MC.MTok)
+        tok = m.tok
+        if e.op == "token.kind":
+            return VEnum(e.ty, MC.name_index(MC.TOKEN_KIND_NAMES, MC.LEXER_KINDS.get(tok.kind, "Punct")), None)
+        if e.op == "token.text":
+            return self.bytes_value(tok.text.encode("utf-8"))
+        if e.op == "token.span":
+            return tok.span
+        return tok.escaped
+
+    def meta_group_member(self, e: hir.HMeta, vals: list) -> object:
+        g = vals[0]
+        assert isinstance(g, MC.MGroup)
+        if e.op == "group.delim":
+            return VEnum(e.ty, MC.name_index(MC.DELIM_NAMES, g.delim), None)
+        if e.op == "group.tokens":
+            return g.tokens
+        return MC.group_span(g)
+
+    def meta_span_member(self, e: hir.HMeta, vals: list) -> object:
+        sp = vals[0]
+        assert isinstance(sp, Span)
+        if e.op == "span.line":
+            return sp.line
+        if e.op == "span.col":
+            return sp.col
+        return self.bytes_value(MC.file_name(sp.file).encode("utf-8", errors="replace"))
+
+    def meta_ast_member(self, e: hir.HMeta, vals: list) -> object:
+        a = vals[0]
+        assert isinstance(a, MC.MAst)
+        op = e.op
+        if op == "ast.kind_of":
+            return VEnum(e.ty, MC.name_index(MC.NODE_KIND_NAMES, MC.node_kind_name(a.node)), None)
+        if op == "ast.span":
+            sp = a.span()
+            if sp is None:
+                return e.span
+            return sp
+        if op == "ast.children":
+            assert isinstance(e.ty, T.SliceType)
+            ac = e.ty.elem
+            kids = MC.children(a)
+            if not self.charge(len(kids) * TOKEN_CELLS, e.span):
+                return VOID
+            values: list = []
+            for c in kids:
+                values.append(VEnum(ac, MC.name_index(T.AST_KIND_NAMES, c.kind), c))
+            return self.static_slice(ac, values)
+        if op == "ast.to_tokens":
+            return a.to_tokens()
+        assert isinstance(e.ty, T.EnumType)
+        if op == "ast.as_ident" or op == "ast.as_lit":
+            tok = MC.as_ident(a) if op == "ast.as_ident" else MC.as_lit(a)
+            if tok is None:
+                return VEnum(e.ty, T.NONE_VARIANT, None)
+            return VEnum(e.ty, T.SOME_VARIANT, tok)
+        node_ty = e.ty.args[0]
+        assert isinstance(node_ty, T.StructType)
+        if op == "ast.as_call":
+            c = MC.as_call(a)
+            if c is None:
+                return VEnum(e.ty, T.NONE_VARIANT, None)
+            args_ty = node_ty.fields[1].ty
+            assert isinstance(args_ty, T.SliceType)
+            return VEnum(e.ty, T.SOME_VARIANT, VAgg(node_ty, [c[0], self.static_slice(args_ty.elem, c[1])]))
+        if op == "ast.as_binary":
+            b = MC.as_binary(a)
+            if b is None:
+                return VEnum(e.ty, T.NONE_VARIANT, None)
+            return VEnum(e.ty, T.SOME_VARIANT, VAgg(node_ty, [b[0], b[1], b[2]]))
+        fl = MC.as_field(a)
+        if fl is None:
+            return VEnum(e.ty, T.NONE_VARIANT, None)
+        return VEnum(e.ty, T.SOME_VARIANT, VAgg(node_ty, [fl[0], fl[1]]))
+
+    def meta_lit(self, e: hir.HMeta, vals: list) -> object:
+        """``std.meta.lit(v)`` (decisions D-173): one literal token, a
+        negative number the group ``( - x )``; M004 for a value that has no
+        literal."""
+        v = vals[0]
+        ty = e.args[0].ty
+        tree: object = None
+        why = ""
+        if isinstance(ty, T.BoolType):
+            tree = MC.lit_bool(bool(v), e.span, e.ctx)
+        elif isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType) or isinstance(ty, T.RangeType):
+            assert isinstance(v, int)
+            suffix: str | None = None
+            if isinstance(ty, T.IntType):
+                suffix = ty.name
+            elif isinstance(ty, T.RangeType):
+                suffix = ty.base.name
+            tree = MC.lit_int(v, suffix, e.span, e.ctx)
+        elif isinstance(ty, T.FloatType) or isinstance(ty, T.ComptimeFloatType):
+            assert isinstance(v, float)
+            bits = 64
+            fsuffix: str | None = None
+            if isinstance(ty, T.FloatType):
+                bits = ty.bits
+                fsuffix = ty.name
+            tree = MC.lit_float(v, bits, fsuffix, e.span, e.ctx)
+            if tree is None:
+                why = f"the float {v!r} has no literal (it is not finite)"
+        else:
+            data: bytes | None = None
+            if isinstance(v, VSlice):
+                data = slice_bytes(v)
+            elif isinstance(v, VRef):
+                data = slice_bytes(self.slice_of(v))
+            if data is not None:
+                tree = MC.lit_str(data, e.span, e.ctx)
+                if tree is None:
+                    why = "the bytes are not valid UTF-8, so they have no string literal"
+            else:
+                why = f"a value of type `{ty}` has no literal"
+        if tree is None:
+            return self.fail("M004", f"`std.meta.lit` cannot make a literal: {why}", e.span, "no literal for this value",
+                             help="`std.meta.lit(v)` makes one literal token from an integer, a finite float, a "
+                                  "`bool` or a UTF-8 `[]u8` (decisions D-173)")
+        return MC.tokens_of([tree], e.span)
+
+    def parsed_expr(self, t: MC.MTokens, e: hir.HMeta) -> object:
+        """``t`` parsed as an `Expr` (built well formed by the caller)."""
+        if not self.charge_walk(t, e.span):
+            return VOID
+        res = MC.parse_tokens(t, "Expr", e.span)
+        if isinstance(res, MC.MAst):
+            return res
+        assert isinstance(res, MC.ParseFailure)
+        return self.fail("M004", f"the code built here does not parse: {res.message}", e.span, "built here")
+
+    def meta_ast_lit(self, e: hir.HMeta, vals: list) -> object:
+        """``std.meta.ast.lit(v)``: ``std.meta.lit(v)`` as an `Ast(.Expr)`."""
+        t = self.meta_lit(e, vals)
+        if self.flow != FLOW_NONE:
+            return VOID
+        assert isinstance(t, MC.MTokens)
+        return self.parsed_expr(t, e)
+
+    def meta_ast_binary(self, e: hir.HMeta, vals: list) -> object:
+        """``std.meta.ast.binary(op, l, r)`` (decisions D-176): ``l op r``
+        for a binary operator of spec 2's table (M004 at the call for any
+        other text)."""
+        op = vals[0]
+        l = vals[1]
+        r = vals[2]
+        data: bytes | None = None
+        if isinstance(op, VSlice):
+            data = slice_bytes(op)
+        elif isinstance(op, VRef):
+            data = slice_bytes(self.slice_of(op))
+        text = ""
+        if data is not None:
+            text = data.decode("utf-8", errors="replace")
+        if text not in MC.BINARY_OPS:
+            return self.fail("M004", f"`{MC.escape_str(data or b'') or '?'}` is not a binary operator", e.span,
+                             "expected a binary operator",
+                             help="the binary operators are " + " ".join("`" + o + "`" for o in MC.BINARY_OPS)
+                                  + " (spec 2; decisions D-176)")
+        assert isinstance(l, MC.MAst) and isinstance(r, MC.MAst)
+        kind = "punct"
+        if text == "and" or text == "or":
+            kind = "kw"
+        tok = MC.lit_token(kind, text, None, e.span, e.ctx)
+        trees: list = [MC.ast_group(l, e.span), tok, MC.ast_group(r, e.span)]
+        return self.parsed_expr(MC.tokens_of(trees, e.span), e)
+
+    def meta_ast_field(self, e: hir.HMeta, vals: list) -> object:
+        """``std.meta.ast.field(base, name)`` (decisions D-176, D-179):
+        ``base.name`` for a name token that is an identifier or a plain
+        decimal tuple index; M004 at the call for any other token."""
+        base = vals[0]
+        name = vals[1]
+        assert isinstance(base, MC.MAst) and isinstance(name, MC.MTok)
+        tok = name.tok
+        plain_index = tok.kind == "int" and len(tok.text) > 0
+        for ch in tok.text:
+            if ch < "0" or ch > "9":
+                plain_index = False
+        if tok.kind != "ident" and not plain_index:
+            return self.fail("M004", f"`{tok.text}` is not a field name", e.span,
+                             "expected an identifier or a tuple index",
+                             help="`std.meta.ast.field(base, name)` takes an identifier token (`quote { name }`) or a "
+                                  "decimal tuple index such as `0` (decisions D-176, D-179)")
+        dot = MC.lit_token("punct", ".", None, e.span, e.ctx)
+        trees: list = [MC.ast_group(base, e.span), dot, MC.with_nl(name, False)]
+        return self.parsed_expr(MC.tokens_of(trees, e.span), e)
+
+    def for_tokens(self, e: hir.HFor, it: MC.MTokens) -> object:
+        """``for t in toks`` (phase 4e, D-173): one ``TokenTree`` per
+        iteration of the value ``toks`` had when the loop started; every
+        iteration counts one backward branch (D-177)."""
+        frame = self.frame
+        base_o = len(frame.objects)
+        base_d = len(frame.defers)
+        k = 0
+        while k < it.length:
+            if e.index_pat is not None:
+                self.bind_value(e.index_pat, k, e.kw_span)
+            if self.flow == FLOW_NONE:
+                self.bind_value(e.pattern, self.tree_value(e.elem, it.tree(k)), e.kw_span)
+            if self.flow == FLOW_NONE:
+                self.ev_block(e.body)
+            self.leave(base_o, base_d)
+            if self.flow != FLOW_NONE:
+                r = self.loop_flow(e)
+                if r == 1:
+                    break
+                if r == 2:
+                    return VOID
+            k += 1
+            if not self.tick(e.kw_span):
+                return VOID
+        self.flow_value = VOID
+        return VOID
+
     def ev_break(self, e: hir.HBreak) -> object:
         v: object = VOID
         if e.value is not None:
@@ -2483,7 +2980,20 @@ class Evaluator:
             args.append(v)
         name = e.name
         if name == "compile_error":
-            return self.abort()  # reported by sema (C011): its code is never evaluated (D-157)
+            if len(args) == 0:
+                return self.abort()  # reported by sema (C011): its code is never evaluated (D-157)
+            # In a comptime-only function that is no instance, C011 is
+            # reported when the evaluation reaches it (decisions D-179).
+            m = args[0]
+            data: bytes | None = None
+            if isinstance(m, VSlice):
+                data = slice_bytes(m)
+            elif isinstance(m, VRef):
+                data = slice_bytes(self.slice_of(m))
+            msg = "?"
+            if data is not None:
+                msg = data.decode("utf-8", "replace")
+            return self.fail("C011", msg, e.span, "`@compile_error` evaluated here")
         if name == "set_eval_quota":
             n = args[0]
             assert isinstance(n, int)
@@ -2913,6 +3423,8 @@ def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
     if isinstance(ty, T.TypeType):
         assert isinstance(v, VType)
         return hir.HTypeValue(ty, span, v.ty)  # comptime code only (D-145)
+    if T.is_meta(ty):
+        return hir.HMetaValue(ty, span, v)  # comptime code only (phase 4e)
     if isinstance(ty, T.RangeType):
         return hir.HCoerce(ty, span, hir.HIntLit(ty.base, span, v), "range")
     if isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):
@@ -3261,6 +3773,9 @@ def slice_bytes(v: VSlice) -> bytes | None:
 
 
 def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int], keys: TypeKeys) -> None:
+    if T.is_meta(ty):
+        out.append(MC.canonical(v))  # all a program can observe, spans included (phase 4e, D-179)
+        return
     if isinstance(ty, T.TypeType):
         assert isinstance(v, VType)
         out.append("type:" + type_key(v.ty, keys))
@@ -3396,6 +3911,8 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
     if budget[0] <= 0:
         return "..."
     budget[0] -= 1
+    if T.is_meta(ty):
+        return MC.display(v)
     if isinstance(ty, T.TypeType) and isinstance(v, VType):
         return str(v.ty)
     if isinstance(ty, T.RangeType) or isinstance(ty, T.IntType) or isinstance(ty, T.ComptimeIntType):

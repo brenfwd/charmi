@@ -52,10 +52,11 @@ MEMBER_TYPES: dict[str, str] = {
 }
 
 # The variants of the built-in enum ``TypeKind``, in order (decisions D-154):
-# one per ``types.py`` class.  4g adds ``Interface``, 4h ``Dyn``.
+# one per ``types.py`` class.  4e adds ``Code`` (``Tokens``, ``Token``,
+# ``Group``, ``Span``, ``Ast(K)``; D-170), 4g ``Interface``, 4h ``Dyn``.
 TYPE_KIND_NAMES: tuple[str, ...] = ("Bool", "Int", "Float", "Void", "Never", "Type", "ComptimeInt", "ComptimeFloat",
                                     "Range", "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union",
-                                    "Fn")
+                                    "Fn", "Code")
 
 # ``kind.is_numeric()`` (spec 9.4) is true for these kinds.
 NUMERIC_KINDS: tuple[str, ...] = ("Int", "Float", "ComptimeInt", "ComptimeFloat", "Range")
@@ -105,6 +106,8 @@ def kind_name(t: T.Type) -> str:
         return "Enum"  # also `?T`, `E!T` and inferred error sets
     if isinstance(t, T.FnType):
         return "Fn"
+    if T.is_meta(t):
+        return "Code"  # the comptime-only code types of macros (phase 4e, D-170)
     return ""
 
 

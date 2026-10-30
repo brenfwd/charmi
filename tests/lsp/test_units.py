@@ -801,3 +801,151 @@ class ConstructedMemberTest(unittest.TestCase):
         defs = self.features.definition(self.idx, self.li, "file:///b.charmi", BOXES.index("Box(u8).K") + 8)
         self.assertEqual(len(defs), 1)
         self.assertEqual(defs[0]["range"]["start"]["line"], 3)
+
+
+QUOTE = """\
+import std.meta
+
+pub fn ensure(comptime cond: Ast(.Expr), comptime err: Ast(.Expr)) Tokens {
+    return quote { if not ($cond) { return Err($err) } }
+}
+
+pub fn fields(comptime names: []Tokens) Tokens {
+    let t: Tokens = quote { a b }
+    quote { $( $names : u8, )* $t }
+}
+
+const L = std.meta.lit(5)
+
+pub fn main() i32 { 0 }
+"""
+
+
+class QuoteIndexTest(unittest.TestCase):
+    """Phase 4e (decisions D-170..D-178): splice names are references of
+    their bindings; literal quote tokens are neither occurrences nor
+    semantic tokens; the built-in types of macros and `std.meta.lit` hover;
+    completion on code values and of `AstKind` variants."""
+
+    def setUp(self):
+        from charmi0.lsp import features
+        self.F = features
+        self.a = analysis.analyze("q.charmi", QUOTE)
+        self.idx = index.build_index(self.a)
+        self.li = LineIndex(QUOTE)
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        h = self.F.hover(self.idx, self.li, QUOTE.index(needle) + delta)
+        assert h is not None, needle
+        return h["contents"]["value"]
+
+    def test_clean(self):
+        self.assertEqual(self.idx.errors, [])
+        self.assertEqual([d.code for d in self.a.diagnostics], [])
+
+    def test_splices_are_references(self):
+        decl = QUOTE.index("cond:")
+        use = QUOTE.index("$cond") + 1
+        locs = self.F.definition(self.idx, self.li, "file:///q.charmi", use)
+        self.assertEqual(locs, [{"uri": "file:///q.charmi", "range": self.li.range_of(decl, decl + 4)}])
+        self.assertIn("cond: Ast(.Expr)", self.hover("$cond", 1))
+        refs = self.F.references(self.idx, self.li, "file:///q.charmi", decl, True)
+        self.assertEqual(len(refs), 2)
+        hl = self.F.highlights(self.idx, self.li, use)
+        self.assertEqual(len(hl), 2)
+        edit = self.F.rename(self.idx, self.li, "file:///q.charmi", decl, "c2")
+        ranges = [e["range"] for e in edit["changes"]["file:///q.charmi"]]
+        self.assertEqual(ranges, [self.li.range_of(decl, decl + 4), self.li.range_of(use, use + 4)])
+        # a repetition's root renames with its parameter
+        nd = QUOTE.index("names:")
+        edit = self.F.rename(self.idx, self.li, "file:///q.charmi", nd, "ns")
+        self.assertEqual(len(edit["changes"]["file:///q.charmi"]), 2)
+
+    def test_field_uses_in_comptime_templates_are_references(self):
+        # `rep` / `loop_` are templates over a `[]Field` (not code, so no
+        # macro functions) whose instances are comptime-only: their bodies
+        # are indexed too (`HProgram.comptime_fns`; decisions D-179), so
+        # `$fs.name` in a repetition and `f.name` in a `for` over the slice
+        # are uses of the field.
+        src = (
+            "const Field = struct { name: Tokens, ty: Tokens }\n"
+            "fn rep(comptime fs: []Field) Tokens {\n"
+            "    quote { $( $fs.name )* }\n"
+            "}\n"
+            "fn loop_(comptime fs: []Field) Tokens {\n"
+            "    var out = quote {}\n"
+            "    for f in fs { out = out.concat(f.name) }\n"
+            "    out\n"
+            "}\n"
+            "const FS = [Field { name: quote { a }, ty: quote { b } }]\n"
+            "const X = rep(&FS).len()\n"
+            "const Y = loop_(&FS).len()\n"
+            "pub fn main() i32 { 0 }\n"
+        )
+        a = analysis.analyze("r.charmi", src)
+        self.assertEqual([d.code for d in a.diagnostics], [])
+        idx = index.build_index(a)
+        li = LineIndex(src)
+        uri = "file:///r.charmi"
+        edit = self.F.rename(idx, li, uri, src.index("name: Tokens"), "nm")
+        starts = [(e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in edit["changes"][uri]]
+        self.assertEqual(starts, [(0, 23), (2, 19), (6, 37), (9, 20)])
+        decl = src.index("name: Tokens")
+        want = [{"uri": uri, "range": li.range_of(decl, decl + 4)}]
+        self.assertEqual(self.F.definition(idx, li, uri, src.index("$fs.name") + 4), want)
+        self.assertEqual(self.F.definition(idx, li, uri, src.index("f.name)") + 2), want)
+
+    def test_literal_tokens_are_not_indexed(self):
+        start = QUOTE.index("quote { if")
+        end = QUOTE.index("} }", start) + 3
+        names = []
+        for o in self.idx.occ_list:
+            if start <= o.start < end:
+                names.append(QUOTE[o.start:o.end])
+        self.assertEqual(names, ["cond", "err"])
+        data = self.F.semantic_tokens(self.idx, self.li)["data"]
+        lines = QUOTE.split("\n")
+        line = ch = 0
+        quoted = []
+        for i in range(0, len(data), 5):
+            dl, dc, n, t, m = data[i:i + 5]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            if line == 3:
+                quoted.append(lines[line][ch:ch + n])
+        self.assertEqual(quoted, ["cond", "err"])
+
+    def test_hover_of_the_builtin_types(self):
+        md = self.hover("Tokens {")
+        self.assertIn("token tree", md)
+        self.assertIn("fn push(self: &mut Tokens, t: TokenTree) void", md)
+        md = self.hover("Ast(.Expr)")
+        self.assertIn("Ast(K)", md)
+        self.assertIn("fn as_call(self: &Self) ?CallNode", md)
+        self.assertIn("kind_of: NodeKind", md)
+
+    def test_hover_of_std_meta_lit_shows_its_docs(self):
+        md = self.hover("lit(5)")
+        self.assertIn("pub fn lit(comptime v: anytype) Tokens", md)
+        self.assertIn("Makes one literal token", md)
+
+    def test_types_inside_macros(self):
+        # Comptime-only functions are linked too (`HProgram.comptime_fns`).
+        self.assertIn("Tokens", self.hover("$t", 1))
+
+    def complete(self, text: str, at: int) -> list[str]:
+        a = analysis.analyze("c.charmi", text)
+        idx = index.build_index(a)
+        return [it["label"] for it in self.F.completion(idx, at)["items"]]
+
+    def test_completion(self):
+        text = QUOTE.replace("quote { $( $names", "t.\n    quote { $( $names")
+        at = text.index("t.\n") + 2
+        self.assertEqual(self.complete(text, at), ["len", "get", "slice", "concat", "push", "span", "parse",
+                                                    "to_text"])
+        text = QUOTE.replace("comptime err: Ast(.Expr)", "comptime err: Ast(.")
+        at = text.index("Ast(.)") + 5
+        self.assertEqual(self.complete(text, at), ["Expr", "Stmt", "Block", "Item", "Type", "Pattern"])
+        text = QUOTE.replace("let t: Tokens = quote { a b }", "let t: Tokens = quote { a b }\n    let p = t.parse(.")
+        at = text.index("parse(.") + 7
+        self.assertEqual(self.complete(text, at)[:2], ["Expr", "Stmt"])

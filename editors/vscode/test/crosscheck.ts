@@ -88,6 +88,7 @@ function acceptable(k: LexToken, t: TmToken): boolean {
         "variable.",
         "entity.name.",
         "support.type.primitive.",
+        "support.type.builtin.",
         "keyword.other.test.",
         "storage.modifier.inline.",
         "storage.modifier.destructure.",

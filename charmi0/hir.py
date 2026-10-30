@@ -103,6 +103,14 @@ explicit; lowering never has to consult the AST or re-derive types:
   so it needs no new case downstream; ``HProgram.embedded_files`` lists
   the files read, as build inputs.
 
+* phase 4e (decisions D-170..D-176): ``quote { ... }`` is ``HQuote``
+  (a template of ``HQuoteTok`` / ``HQuoteGroup`` / ``HQuoteSplice`` /
+  ``HQuoteRepeat``), every built-in operation on code values -- the
+  ``Tokens`` methods, the field-like members of tokens, groups, spans and
+  ``Ast(K)`` nodes, std intrinsics -- an ``HMeta`` naming it, and a frozen
+  code value an ``HMetaValue``; ``for t in toks`` is ``HFor`` kind
+  "tokens".  None of them reaches run-time HIR.
+
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
 slice borrows); everything else is a value.  Lowering decides copy vs move from the
@@ -283,6 +291,13 @@ class HProgram:
     # real path).
     embedded_files: list[tuple[str, str, int]] = field(default_factory=list)
     embed_uses: list[tuple[Span, Type, str, str]] = field(default_factory=list)
+    # Phase 4e, for tools: the comptime-only functions with a checked body
+    # (macro functions, functions returning `Tokens` / `type` / ...) and the
+    # instances of comptime-only templates (decisions D-179), which are
+    # never in ``functions`` (never lowered or compiled); the language
+    # server links their locals, field uses and expression types like the
+    # others'.
+    comptime_fns: list[HFunction] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +623,101 @@ class HReflect(HExpr):
 
 
 @dataclass(eq=False)
+class HQuoteTok:
+    """A literal token of a ``quote`` template: ``tok`` is the
+    ``macros.MTok`` made once, at sema, stamped with the quote's hygiene
+    context (phase 4e, decisions D-172, D-174)."""
+
+    tok: object
+
+
+@dataclass(eq=False)
+class HQuoteGroup:
+    """A balanced group of a template: ``delim`` "Paren" / "Bracket" /
+    "Brace", the delimiters' lexer tokens and the inner parts."""
+
+    delim: str
+    parts: list
+    open_tok: object
+    close_tok: object
+
+
+@dataclass(eq=False)
+class HQuoteSplice:
+    """``$path``: ``expr`` is the comptime value spliced (checked in the
+    enclosing comptime scope; inside a repetition a driving root is the
+    repetition's element local), ``kind`` how it is inserted: "tokens"
+    (``Tokens``: its trees), "token", "group", "tree" (``TokenTree``), "ast"
+    (``Ast(K)``: one invisible group, D-174).  ``span`` covers the ``$``."""
+
+    expr: HExpr
+    kind: str
+    span: Span
+    nl_before: bool = False
+
+
+@dataclass(eq=False)
+class HQuoteRepeat:
+    """``$( ... )*`` (decisions D-172): ``drivers`` are the comptime slices
+    (``[]T``, ``[N]T``, ``&[N]T``) its splices name, evaluated once, before
+    the first iteration; ``elems[i]`` is the local bound to the current
+    element of ``drivers[i]`` while ``parts`` are emitted (once per
+    element; every driver must have the same length, M004 at
+    ``open_span`` otherwise).  ``open_span`` is the ``$(``, ``close_span``
+    the ``)*``."""
+
+    parts: list
+    drivers: list[HExpr]
+    elems: list[HLocal]
+    open_span: Span
+    close_span: Span
+
+
+@dataclass(eq=False)
+class HQuote(HExpr):
+    """``quote { ... }`` (spec 6.4; phase 4e, decisions D-172): ``ty`` is
+    ``Tokens``; ``parts`` the template (``HQuoteTok`` / ``HQuoteGroup`` /
+    ``HQuoteSplice`` / ``HQuoteRepeat``), built once by sema, so evaluating
+    it is linear in the output.  Only comptime code contains it."""
+
+    parts: list
+
+
+@dataclass(eq=False)
+class HMeta(HExpr):
+    """A built-in operation on code values (phase 4e, decisions D-173,
+    D-176), evaluated by the interpreter (``comptime.Evaluator.ev_meta``):
+    ``op`` names it -- the ``Tokens`` methods ("tokens.len", "tokens.get",
+    "tokens.slice", "tokens.concat", "tokens.push" (``args[0]`` a ``&mut
+    Tokens``), "tokens.span", "tokens.parse" (``kind`` the ``AstKind``),
+    "tokens.to_text", "tokens.at" (the ``for`` loop's unchecked element)),
+    the field-like members ("token.kind", "token.text", "token.span",
+    "token.escaped", "group.delim", "group.tokens", "group.span",
+    "span.line", "span.col", "span.file", "ast.kind_of", "ast.children",
+    "ast.span"), the ``Ast(K)`` methods ("ast.as_ident", "ast.as_lit",
+    "ast.as_call", "ast.as_binary", "ast.as_field", "ast.to_tokens"),
+    "token.to_text" / "group.to_text" / "ast.to_text", and ``std.meta.lit``
+    ("lit", ``args[0]`` any comptime value, ``ctx`` the hygiene context).
+    ``args[0]`` is the receiver; ``ty`` the result type.  Only comptime
+    code contains it."""
+
+    op: str
+    args: list[HExpr]
+    kind: str = ""
+    ctx: str = ""
+
+
+@dataclass(eq=False)
+class HMetaValue(HExpr):
+    """A frozen code value (a ``Tokens``, ``Token``, ``Group``, ``Span`` or
+    ``Ast(K)``; a ``macros`` object) used in comptime code -- a constant or
+    comptime parameter of such a type (phase 4e).  Only comptime code
+    contains it."""
+
+    value: object
+
+
+@dataclass(eq=False)
 class HOpaque(HExpr):
     """What the generic pre-check cannot type (phase 4b, spec 6.2,
     decisions D-148): a member, method or operator of a value whose type is
@@ -919,6 +1029,8 @@ class HFor(HExpr):
     * ``"view"``: ``iterable`` is a ``[]T`` or ``&[N]T`` value.
     * ``"mut"``: ``iterable`` is a ``&mut [N]T`` value (a ``&mut`` place is
       wrapped by sema in an explicit reborrow ``HAddrOf(HDeref(r), mut)``).
+    * ``"tokens"`` (phase 4e, comptime code only): ``iterable`` is a
+      ``Tokens`` value, ``elem`` the built-in ``TokenTree``.
 
     ``pattern`` matches each element; ``mode`` is its binding mode:
     ``"value"`` (copies or moves of the element), ``"ref"`` / ``"mut"``
@@ -1127,6 +1239,20 @@ def stmt_children(s: HStmt) -> list[HExpr]:
     raise TypeError(f"unknown HIR statement {s!r}")
 
 
+def quote_children(parts: list, out: list[HExpr]) -> None:
+    """The expressions of a ``quote`` template, in order: each splice, and
+    each repetition's drivers before its parts."""
+    for p in parts:
+        if isinstance(p, HQuoteSplice):
+            out.append(p.expr)
+        elif isinstance(p, HQuoteGroup):
+            quote_children(p.parts, out)
+        elif isinstance(p, HQuoteRepeat):
+            for d in p.drivers:
+                out.append(d)
+            quote_children(p.parts, out)
+
+
 def expr_children(e: HExpr) -> list[HExpr]:
     """The direct sub-expressions of ``e`` (statements of a block are
     expanded with ``stmt_children``), in evaluation order where it is
@@ -1211,6 +1337,12 @@ def expr_children(e: HExpr) -> list[HExpr]:
         for b in e.blocks:
             out10.append(b)
         return out10
+    if isinstance(e, HMeta):
+        return list(e.args)
+    if isinstance(e, HQuote):
+        out11: list[HExpr] = []
+        quote_children(e.parts, out11)
+        return out11
     if isinstance(e, HOpaque):
         out7: list[HExpr] = []
         for r in e.reads:

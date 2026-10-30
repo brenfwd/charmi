@@ -96,6 +96,12 @@ KNOWN_DIRECTIVES = ("output", "exit", "error", "warning")
 MANIFEST_NAME = "charmi.toml"
 ENTRY_NAME = "src/main.charmi"  # the default entry module of a package test
 STDLIB_NAME = "std"
+# `// expect-error: CODE at line N in <std>/meta.charmi` expects an error in a
+# file of the repository's standard library (an instance of a std generic
+# reporting `@compile_error`, phase 4e, decisions D-178): std files carry no
+# `// <-` markers.
+STD_PREFIX = "<std>/"
+STD_DIR = os.path.join(ROOT, STDLIB_NAME)
 
 
 class Expectations:
@@ -239,12 +245,20 @@ def lint_expectations(kind: str, exp: Expectations, num_lines: int) -> list[str]
     """Header problems of a single-file test that make the test itself wrong
     (reported as TEST BUG)."""
     problems = list(exp.problems)
-    if len(exp.other_errors) > 0 or len(exp.other_warnings) > 0:
+    others = 0
+    for f, code, line in exp.other_errors:
+        if not f.startswith(STD_PREFIX):
+            others += 1
+    if others > 0 or len(exp.other_warnings) > 0:
         problems.append(f"`expect-error/warning: ... in FILE` needs a package test (a directory with "
                         f"{MANIFEST_NAME})")
+    problems += lint_std_errors(exp)
     expected: set[tuple[str, str, int]] = set()
     for code, line in exp.errors:
         expected.add(("", code, line))
+    for f, code, line in exp.other_errors:
+        if f.startswith(STD_PREFIX):
+            expected.add((f, code, line))
     warned: set[tuple[str, str, int]] = set()
     for code, line in exp.warnings:
         warned.add(("", code, line))
@@ -252,6 +266,24 @@ def lint_expectations(kind: str, exp: Expectations, num_lines: int) -> list[str]
     for code, line in exp.markers:
         marked.add(("", code, line))
     return problems + lint_errors(kind, exp, expected, marked, {"": num_lines}, "", warned)
+
+
+def lint_std_errors(exp: Expectations) -> list[str]:
+    """Problems of the `in <std>/FILE` expectations: the file must exist in
+    the standard library and the line in range (no marker is needed)."""
+    problems: list[str] = []
+    for f, code, line in exp.other_errors:
+        if not f.startswith(STD_PREFIX):
+            continue
+        path = os.path.join(STD_DIR, f[len(STD_PREFIX):])
+        try:
+            n = len(read_source(path).split("\n"))
+        except OSError:
+            problems.append(f"expect-error {code} at line {line} in {f}: no such file in the standard library")
+            continue
+        if line < 1 or line > n:
+            problems.append(f"expect-error {code} at line {line} in {f}: line out of range")
+    return problems
 
 
 def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]],
@@ -289,11 +321,15 @@ def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]
     if len(expected - warned) == 0:
         problems.append("reject test has no `// expect-error: CODE at line N` line")
     for f, code, line in sorted(expected, key=triple_key):
+        if f.startswith(STD_PREFIX):
+            continue  # checked by `lint_std_errors`; std files carry no markers
         if f not in line_counts:
             problems.append(f"expect-error {describe_error(f, code, line, entry)}: no such file in this test")
         elif line < 1 or line > line_counts[f]:
             problems.append(f"expect-error {describe_error(f, code, line, entry)}: line out of range")
     for f, code, line in sorted(expected - marked, key=triple_key):
+        if f.startswith(STD_PREFIX):
+            continue
         problems.append(f"expect-error {describe_error(f, code, line, entry)} has no `// <- {code}` marker "
                         f"on line {line}{in_file(f, entry)}")
     for f, code, line in sorted(marked - expected, key=triple_key):
@@ -378,7 +414,13 @@ def rel_file(path: str, root: str, cwd: str = ROOT) -> str:
     p = path
     if not os.path.isabs(p):
         p = os.path.join(cwd, p)
-    return os.path.relpath(os.path.normpath(p), root).replace(os.sep, "/")
+    p = os.path.normpath(p)
+    rel = os.path.relpath(p, root)
+    if rel.startswith(".."):
+        std_rel = os.path.relpath(p, STD_DIR)
+        if not std_rel.startswith(".."):
+            return STD_PREFIX + std_rel.replace(os.sep, "/")
+    return rel.replace(os.sep, "/")
 
 
 def error_triples(diags: list[ShortDiag], root: str, cwd: str = ROOT,
@@ -710,6 +752,9 @@ def load_case(case: TestCase) -> CaseSpec:
         spec.warnings.add((case.entry, code, line))
     if not case.multi:
         spec.problems = lint_expectations(case.kind, exp, len(text.split("\n")))
+        for f, code, line in exp.other_errors:
+            if f.startswith(STD_PREFIX):
+                spec.expected.add((f, code, line))
         if not has_directives(exp):
             spec.problems.append("a test needs an `// expect-*` directive (`// expect-exit: 0` for a run test "
                                  "with no output); a file without one and without `pub fn main` is a helper "

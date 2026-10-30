@@ -14,8 +14,12 @@ language of this repository:
   two option prefixes) and the pipeline `|>` (`keyword.operator.pipeline`,
   one token; its topic `_` is `variable.language.wildcard`), primitive and
   PascalCase types, function declarations, parameters and calls, closures with
-  capture lists, `linear struct`/`enum`/`union`, `comptime`, `unsafe`, and
-  `quote` splices (`$x`, `$( ... )*`, `$$`), and packages (spec §7.6): the
+  capture lists, `linear struct`/`enum`/`union`, `comptime`, `unsafe`,
+  `quote` splices (spec §6.4: `$x` and path splices `$f.name` / `$p.0`
+  scoped `keyword.operator.splice` + `variable.other.splice`, a repetition's
+  `$(` and closing `)*` both `keyword.operator.splice`, `$$` an escape;
+  nothing inside strings or comments), the built-in types of macros
+  `Tokens`, `Ast`, `AstKind` (`support.type.builtin`), and packages (spec §7.6): the
   `package net.http` line, dotted import paths as namespaces (`import
   net.http.client as hc`, `.*` on-demand imports) and `pub(package)` (also
   `pub(package) destructure`). Tokens the compiler's lexer rejects (bad
@@ -33,12 +37,18 @@ language of this repository:
   `_` goes to the piped value, and highlights / references list the `_`s of
   one pipeline; definition, hover and references work across the
   modules of a package, and every module is analyzed within its package.
+  In a `quote`, splice names (`$cond`, `$fields.name`) are references of
+  their bindings (renaming `cond` renames `$cond`), the literal tokens are
+  not; `Tokens`, `Ast(K)` and the other built-in types of macros hover with
+  their fields and methods, `.` after a code value completes its API, and
+  `Ast(.` / `.parse(.` complete the `AstKind`s.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps
   `@builtin` names and suffixed literals whole.
 * **Snippets**: `fn`, `pubfn`, `method`, `linear struct`, `struct`, `enum`,
   `extern "c"`, `main`, `hello`, `if`, `ifelse`, `while`, `for`, `loop`,
-  `match`, `unsafe`, `defer`, `test`.
+  `match`, `unsafe`, `comptime`, `comptimeif`, `comptimefor`, `quote` (a
+  macro function: code in, code out), `defer`, `test`.
 
 ## Install
 

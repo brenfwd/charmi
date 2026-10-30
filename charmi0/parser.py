@@ -107,6 +107,11 @@ def tok_is(tok: Token, text: str) -> bool:
 def describe(tok: Token) -> str:
     if tok.kind == "eof":
         return "end of file"
+    if tok.invisible:
+        # The made-up parenthesis of an `Ast(K)` splice (phase 4e, D-174).
+        if tok.text == "(":
+            return "spliced code"
+        return "the end of spliced code"
     if tok.kind == "ident":
         return f"identifier `{tok.text}`"
     if tok.kind == "kw":
@@ -118,6 +123,30 @@ def describe(tok: Token) -> str:
     if tok.kind == "char":
         return "character literal"
     return f"`{tok.text}`"
+
+
+def has_attr(attrs: list[ast.Attribute], name: str) -> bool:
+    for a in attrs:
+        if a.name == name:
+            return True
+    return False
+
+
+def closer_of(text: str) -> str:
+    if text == "(":
+        return ")"
+    if text == "[":
+        return "]"
+    return "}"
+
+
+def delim_name(text: str) -> str:
+    """The ``Delimiter`` variant of an opening delimiter (spec 6.4)."""
+    if text == "(":
+        return "Paren"
+    if text == "[":
+        return "Bracket"
+    return "Brace"
 
 
 def can_start_expr(tok: Token) -> bool:
@@ -180,6 +209,10 @@ def is_struct_lit_type(e: ast.Expr) -> bool:
         return True
     if isinstance(e, ast.BuiltinCall):
         return True
+    if isinstance(e, ast.Paren) and e.invisible:
+        # `$P { x: 1 }` with an `Ast(.Type)` (or `Ast(.Expr)`) `P` naming the
+        # type: the splice is the type expression itself (decisions D-179).
+        return is_struct_lit_type(e.inner)
     return False
 
 
@@ -240,6 +273,9 @@ class Parser:
         self.nl_sensitive = True
         # Attributes not followed by any item (e.g. a trailing `@link("z")`).
         self.module_attrs: list[ast.Attribute] = []
+        # The index in `open_stack` of the `{` of the `quote` being parsed
+        # (phase 4e): a closer inside it only matches delimiters from there.
+        self.quote_base = 0
         # Name of the construct whose head is being parsed (`if`, `while`,
         # `match`, `for`), for the struct-literal-in-head hint; "" elsewhere.
         self.head_kw = ""
@@ -304,14 +340,15 @@ class Parser:
         """Report without aborting the current construct."""
         self.diags.error(code, message, span, label=label)
 
-    def fail(self, message: str, code: str = "S001", span: Span | None = None, label: str = "") -> None:
+    def fail(self, message: str, code: str = "S001", span: Span | None = None, label: str = "",
+             help: str | None = None) -> None:
         """Report a syntax error at the current token (or ``span``) and raise ParseError."""
         if span is None:
             t = self.cur()
             if t.kind == "eof":
                 self.fail_eof(message)
             span = t.span
-        self.diags.error(code, message, span, label=label)
+        self.diags.error(code, message, span, label=label, help=help)
         raise ParseError()
 
     def fail_expected(self, what: str) -> None:
@@ -607,7 +644,10 @@ class Parser:
         else:
             if not self.at("{"):
                 ret = self.parse_type()
-            body = self.parse_block()
+            if not self.at("{") and has_attr(attrs, "intrinsic"):
+                body = None  # `@intrinsic("...")`: the compiler implements it (std only, D-173)
+            else:
+                body = self.parse_block()
         return ast.FnDecl(
             span=self.span_from(start),
             is_pub=is_pub,
@@ -1062,7 +1102,10 @@ class Parser:
         while True:
             t = self.cur()
             line_start = t.nl_before and self.nl_sensitive
-            if tok_is(t, "(") and not line_start:
+            if tok_is(t, "(") and not line_start and not t.invisible:
+                # The invisible parenthesis of an `Ast(K)` splice is one
+                # operand, never call parentheses: `f $a` is `f` then an
+                # operand, like `f x` (decisions D-174, D-179).
                 args = self.parse_call_args()
                 e = ast.Call(span=self.span_from(e.span.start), callee=e, args=args)
             elif tok_is(t, "[") and not line_start:
@@ -1344,7 +1387,7 @@ class Parser:
             return ast.Tuple(span=self.span_from(start), elems=elems)
         self.expect_close(")")
         self.nl_sensitive = saved
-        return ast.Paren(span=self.span_from(start), inner=first)
+        return ast.Paren(span=self.span_from(start), inner=first, invisible=open_tok.invisible)
 
     def parse_dot_name(self) -> ast.Expr:
         dot = self.advance()
@@ -1548,24 +1591,105 @@ class Parser:
         )
 
     def parse_quote(self) -> ast.Quote:
+        """``quote { ... }`` (spec 6.4; phase 4e, decisions D-172): the body
+        is lexed as ordinary Charmi and parsed into a template of literal
+        tokens, balanced groups, ``$path`` splices and ``$( ... )*``
+        repetitions; ``$$`` is one literal ``$``."""
         start = self.advance().span.start  # quote
-        self.expect("{")
-        depth = 1
-        toks: list = []
+        open_tok = self.expect("{")
+        saved_base = self.quote_base
+        self.quote_base = len(self.open_stack) - 1
+        try:
+            parts, close = self.parse_quote_parts("}", open_tok)
+        finally:
+            self.quote_base = saved_base
+        return ast.Quote(span=self.span_from(start), parts=parts, open_span=open_tok.span, close_span=close.span)
+
+    def parse_quote_parts(self, closer: str, opener: Token) -> tuple[list[ast.QuotePart], Token]:
+        """The parts up to the ``closer`` matching ``opener`` (consumed and
+        returned).  A closer of another kind is S005 at the innermost
+        unclosed delimiter when it closes an enclosing one, else a stray
+        closer (S001); the end of the file is S005 at the unclosed
+        delimiter (``fail_eof``)."""
+        parts: list[ast.QuotePart] = []
         while True:
             c = self.cur()
             if c.kind == "eof":
                 self.fail_eof("in `quote { ... }`")
-            if tok_is(c, "{"):
-                depth += 1
-            elif tok_is(c, "}"):
-                depth -= 1
-                if depth == 0:
-                    self.advance()
-                    break
-            toks.append(c)
-            self.advance()
-        return ast.Quote(span=self.span_from(start), tokens=toks)
+            if c.kind == "punct" and (c.text == ")" or c.text == "]" or c.text == "}"):
+                if c.text == closer:
+                    return parts, self.advance()
+                if self.closes_enclosing(c.text):
+                    self.diags.error("S005", f"unclosed delimiter `{opener.text}`", opener.span,
+                                     label="this delimiter is never closed",
+                                     secondary=[Label(c.span, f"`{c.text}` closes an enclosing delimiter here")],
+                                     notes=["in `quote { ... }`"])
+                    raise ParseError()
+                self.fail(f"unexpected closing delimiter `{c.text}` in `quote {{ ... }}`",
+                          label="no matching opening delimiter")
+            if c.kind == "punct" and (c.text == "(" or c.text == "[" or c.text == "{"):
+                o = self.advance()
+                inner, cl = self.parse_quote_parts(closer_of(o.text), o)
+                parts.append(ast.QuoteGroup(span=Span(self.src, o.span.start, cl.span.end),
+                                            delim=delim_name(o.text), parts=inner, open_tok=o, close_tok=cl))
+                continue
+            if tok_is(c, "$"):
+                parts.append(self.parse_quote_dollar())
+                continue
+            parts.append(ast.QuoteTok(span=c.span, tok=self.advance()))
+
+    def closes_enclosing(self, text: str) -> bool:
+        """``text`` closes a delimiter of the quote opened before the
+        innermost one (the quote's own ``{`` included)."""
+        want = opener_of(text)
+        k = len(self.open_stack) - 2
+        while k >= self.quote_base and k >= 0:
+            if self.open_stack[k].text == want:
+                return True
+            k -= 1
+        return False
+
+    def parse_quote_dollar(self) -> ast.QuotePart:
+        """``$$`` (a literal ``$``), ``$( ... )*`` or ``$path`` (decisions
+        D-172): token-based, so ``$ x`` is ``$x``; a path is greedy (``$e.name``
+        takes ``.name``: write ``($e).name`` for a literal field)."""
+        dollar = self.advance()
+        n = self.cur()
+        if tok_is(n, "$"):
+            second = self.advance()
+            sp = Span(self.src, dollar.span.start, second.span.end)
+            tok = Token(kind="punct", text="$", span=sp, value=None, nl_before=dollar.nl_before)
+            return ast.QuoteTok(span=sp, tok=tok)
+        if tok_is(n, "("):
+            o = self.advance()
+            inner, cl = self.parse_quote_parts(")", o)
+            if not self.at("*"):
+                self.fail("`$( ... )` must be followed by `*`", span=dollar.span,
+                          label="a repetition is written `$( ... )*`",
+                          help="write `$( ... )*` to repeat over a comptime slice, or `$$( ... )` for a literal "
+                               "`$` before a group (decisions D-172)")
+            star = self.advance()
+            return ast.QuoteRepeat(span=Span(self.src, dollar.span.start, star.span.end), parts=inner,
+                                   open_span=Span(self.src, dollar.span.start, o.span.end),
+                                   close_span=Span(self.src, cl.span.start, star.span.end))
+        if n.kind == "ident":
+            t = self.advance()
+            path: ast.Expr = ast.Name(span=t.span, ident=t.text)
+            while self.at(".") and (self.peek(1).kind == "ident" or self.peek(1).kind == "int"):
+                self.advance()
+                nt = self.advance()
+                path = ast.Field(span=Span(self.src, t.span.start, nt.span.end), base=path, name=nt.text,
+                                 name_span=nt.span)
+            return ast.QuoteSplice(span=Span(self.src, dollar.span.start, path.span.end), expr=path,
+                                   nl_before=dollar.nl_before)
+        what = "the end of the quote"
+        if n.kind != "eof" and not tok_is(n, "}"):
+            what = describe(n)
+        self.fail(f"expected a name, `(` or `$` after `$` in `quote`, found {what}", span=dollar.span,
+                  label="`$` starts a splice here",
+                  help="`$x` / `$x.field` splices a comptime value, `$( ... )*` repeats over a comptime slice, "
+                       "and `$$` is a literal `$` (decisions D-172)")
+        raise ParseError()  # not reached
 
     # ------------------------------------------------------------------
     # Type declarations: struct / enum / union
@@ -1904,6 +2028,66 @@ def parse(src: SourceFile, diags: Diagnostics) -> ast.Module:
     return p.parse_module()
 
 
+def parse_fragment(src: SourceFile, tokens: list[Token], kind: str, diags: Diagnostics) -> ast.Node | None:
+    """Parse exactly one ``kind`` (an ``AstKind`` name: "Expr" -- struct
+    literals allowed --, "Stmt", "Block" -- one ``{ }`` --, "Item", "Type"
+    or "Pattern") from ``tokens``, which end with an ``eof`` token and carry
+    spans into ``src`` (phase 4e, decisions D-175: ``Tokens.parse(K)``).
+    Every token must be consumed: a token after the ``kind`` is S001 at that
+    token.  None after an error (reported to ``diags``)."""
+    p = Parser(src, tokens, diags)
+    node: ast.Node | None = None
+    try:
+        if kind == "Expr":
+            node = p.parse_expr(0, False)
+        elif kind == "Type":
+            node = p.parse_type()
+        elif kind == "Pattern":
+            node = p.parse_pattern()
+        elif kind == "Block":
+            if not p.at("{"):
+                p.fail_expected("a block `{ ... }`")
+            node = p.parse_block()
+        elif kind == "Stmt":
+            if p.at_eof():
+                p.fail_expected("a statement")
+            node = p.parse_stmt()
+            if node is None and len(diags.items) == 0:
+                p.fail_expected("a statement")
+        elif kind == "Item":
+            if p.at_eof():
+                p.fail_expected("an item")
+            node = p.parse_item()
+            if node is None and len(diags.items) == 0:
+                p.fail_expected("an item")
+        else:
+            raise ValueError(f"unknown AstKind {kind!r}")
+        if len(diags.items) == 0 and not p.at_eof():
+            extra = p.cur()
+            if extra.invisible and extra.text == "(":
+                extra = p.peek(1)  # a spliced operand reads as its first token (D-179)
+            p.fail(f"unexpected {describe(extra)} after the {kind_noun(kind)}", label="expected the end here")
+    except ParseError:
+        return None
+    if len(diags.items) > 0:
+        return None
+    return node
+
+
+def kind_noun(kind: str) -> str:
+    if kind == "Expr":
+        return "expression"
+    if kind == "Stmt":
+        return "statement"
+    if kind == "Block":
+        return "block"
+    if kind == "Item":
+        return "item"
+    if kind == "Type":
+        return "type"
+    return "pattern"
+
+
 # ---------------------------------------------------------------------------
 # S-expression dump (debugging and unit tests)
 #
@@ -2228,9 +2412,27 @@ def to_tree(node: object, spans: bool) -> object:
         return [head("closure", node, spans), caps, ps2, opt_tree(node.ret, spans), to_tree(node.body, spans)]
     if isinstance(node, ast.Quote):
         t = [head("quote", node, spans)]
-        for tok in node.tokens:
-            if isinstance(tok, Token):
-                t.append(tok.text)
+        for part in node.parts:
+            t.append(to_tree(part, spans))
+        return t
+    if isinstance(node, ast.QuoteTok):
+        tok = node.tok
+        assert isinstance(tok, Token)
+        text = tok.text
+        if tok.kind == "str" or tok.kind == "char" or text == "(" or text == ")" or text == " ":
+            text = repr(text)
+        return head(text, node, spans)
+    if isinstance(node, ast.QuoteGroup):
+        t = [head(node.delim, node, spans)]
+        for part in node.parts:
+            t.append(to_tree(part, spans))
+        return t
+    if isinstance(node, ast.QuoteSplice):
+        return [head("$", node, spans), to_tree(node.expr, spans)]
+    if isinstance(node, ast.QuoteRepeat):
+        t = [head("$*", node, spans)]
+        for part in node.parts:
+            t.append(to_tree(part, spans))
         return t
     # -- type expressions --
     if isinstance(node, ast.StructType):
