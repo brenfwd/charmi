@@ -148,6 +148,10 @@ class HLocal:
     # an ``HLocalRef`` to it.  No source name can refer to a local named
     # ``_`` otherwise (a parameter or ``var`` named ``_`` binds no name).
     topic: bool = False
+    # Phase 4f (decisions D-185, D-190): the hygiene context of a parameter
+    # or binding whose name a macro made (0: written by the user); sema
+    # binds it by (name, context), ``resolve.hkey``.
+    hygiene: int = 0
 
     def __repr__(self) -> str:
         return f"<local {self.name}#{self.id}: {self.ty}>"
@@ -173,6 +177,18 @@ class HExtern:
     # `@stack_hint(N)` (phase 3d, spec 5.5, decisions D-130): the stack the C
     # function may use; -1 when not declared (the bound assumes 64 KiB).
     stack_hint: int = -1
+
+
+@dataclass(eq=False)
+class MacroOrigin:
+    """Where macro-generated code came from (phase 4f, spec 6.4 "`unsafe`
+    in expanded code is attributed to the macro definition for audit",
+    decisions D-188): the macro's qualified name, its definition (the
+    function's name), and the outermost caller-written call."""
+
+    macro: str
+    def_span: Span
+    call: Span
 
 
 @dataclass(eq=False)
@@ -230,6 +246,12 @@ class HFunction:
     # T.linear { @compile_error(..) }``): the function is unavailable for
     # linear type arguments, so the pre-check reports nothing for it.
     unavailable_linear: bool = False
+    # Phase 4f (decisions D-188): an `unsafe fn` whose `unsafe` keyword a
+    # macro's `quote` made -- the audit's attribution.
+    macro_origin: MacroOrigin | None = None
+    # Its `unsafe` blocks in the order sema checked them (source order),
+    # recorded by sema for ``unsafe_sites``.
+    unsafe_blocks: list["HBlock"] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"
@@ -298,6 +320,13 @@ class HProgram:
     # server links their locals, field uses and expression types like the
     # others'.
     comptime_fns: list[HFunction] = field(default_factory=list)
+    # Phase 4f (decisions D-180..D-189), for tools: each macro call sema
+    # expanded -- (the call's span, its callee's, the macro's signature, the
+    # expansion's text, pretty-printed and cut) -- and the spans of the raw
+    # `{ ... }` arguments read as `Tokens` (raw token trees: no rename
+    # edits inside).
+    expansions: list[tuple[Span, Span, str, str]] = field(default_factory=list)
+    raw_token_args: list[Span] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -982,6 +1011,10 @@ class HBlock(HExpr):
     tail: HExpr | None  # None -> value is {} (void), or never if a stmt diverges
     end_span: Span  # closing `}`: scope-end point for StorageDead / L001
     is_unsafe: bool = False
+    # Phase 4f (decisions D-188): an `unsafe` block whose `unsafe` keyword a
+    # macro's `quote` made (one the caller wrote inside an argument stays
+    # the caller's: None).
+    macro_origin: MacroOrigin | None = None
 
 
 @dataclass(eq=False)
@@ -1382,3 +1415,33 @@ def expr_children(e: HExpr) -> list[HExpr]:
             return [e.value]
         return []
     return []
+
+
+# ---------------------------------------------------------------------------
+# `unsafe` sites, for Phase 7's `charmi audit` (phase 4f, decisions D-188)
+
+
+@dataclass(eq=False)
+class UnsafeSite:
+    """One ``unsafe`` block or ``unsafe fn``: ``kind`` "block" / "fn", its
+    span (the block, or the function's name), the function it is in, and
+    ``origin``, set when a macro's ``quote`` made the ``unsafe`` keyword."""
+
+    kind: str
+    span: Span
+    function: str
+    origin: MacroOrigin | None
+
+
+def unsafe_sites(prog: HProgram) -> list[UnsafeSite]:
+    """Every ``unsafe`` block and ``unsafe fn`` of the program's run-time
+    functions (closures included), in program order, each function's
+    blocks in source order: the input of ``charmi audit`` (spec Phase 7)."""
+    out: list[UnsafeSite] = []
+    for fn in prog.functions:
+        if fn.is_unsafe and fn.closure_of is None:
+            sp = fn.name_span if fn.name_span is not None else fn.span
+            out.append(UnsafeSite("fn", sp, fn.name, fn.macro_origin))
+        for b in fn.unsafe_blocks:
+            out.append(UnsafeSite("block", b.span, fn.name, b.macro_origin))
+    return out

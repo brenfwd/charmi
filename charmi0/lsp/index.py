@@ -104,6 +104,9 @@ class Def:
         # An `import` def: what the import names (a module or an item def).
         self.target: "Def | None" = None
         self.module_path = ""  # kind "module": its module path
+        # Phase 4f (D-189): an item a macro generated under a name the macro
+        # made; its range is the call's.
+        self.generated = False
 
     @property
     def is_local(self) -> bool:
@@ -155,7 +158,7 @@ class Index:
         self.scope: object = None  # its resolve.ModuleScope, if resolve ran
         self.program: "ProgramIndex | None" = None
         # External defs by (path, name start, name end).
-        self.externals: dict[tuple[str, int, int], Def] = {}
+        self.externals: dict[tuple[str, int, int, str], Def] = {}
         self.defs: list[Def] = []
         self.top: list[Def] = []  # symbol tree roots, in source order
         self.module_scope: dict[str, Def] = {}
@@ -224,6 +227,11 @@ class Index:
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
+        # Phase 4f (decisions D-189): the macro calls expanded here -- (callee
+        # start, end, the macro's signature, the expansion's text) -- and the
+        # raw `{ ... }` arguments read as `Tokens`.
+        self.macro_calls: list[tuple[int, int, str, str]] = []
+        self.raw_token_args: list[tuple[int, int]] = []
         self.ast_fields: dict[tuple[int, int], A.Field] = {}
         self.ast_struct_lits: dict[tuple[int, int], A.StructLit] = {}
         self.ast_struct_pats: dict[tuple[int, int], A.StructPat] = {}
@@ -269,7 +277,9 @@ class Index:
         path = getattr(span.file, "path", "")
         if path == "" or path == self.path:
             return None
-        key = (path, span.start, span.end)
+        # The name too: the items one macro call generates share its range
+        # (phase 4f, D-189).
+        key = (path, span.start, span.end, name)
         d = self.externals.get(key)
         if d is None:
             d = Def(kind, name, span.start, span.end)
@@ -278,10 +288,12 @@ class Index:
             self.externals[key] = d
         return d
 
-    def def_key(self, d: Def) -> tuple[str, int, int]:
-        """(file, name start, name end): a def's identity across indexes."""
+    def def_key(self, d: Def) -> tuple[str, int, int, str]:
+        """(file, name start, name end, name): a def's identity across
+        indexes (the name tells apart the items one macro call generates,
+        which share its range; phase 4f, D-189)."""
         path = d.path if d.path != "" else self.path
-        return (path, d.name_start, d.name_end)
+        return (path, d.name_start, d.name_end, d.name)
 
     def finish(self) -> None:
         self.coalesce_ops = sorted(set(self.coalesce_ops))
@@ -383,6 +395,21 @@ class Index:
             arg = node.args[0]
             if arg.span.start <= offset < arg.span.end:
                 return (node, arg)
+        return None
+
+    def macro_at(self, offset: int) -> tuple[int, int, str, str] | None:
+        """The expanded macro call whose callee is at ``offset``."""
+        for m in self.macro_calls:
+            if m[0] <= offset < m[1]:
+                return m
+        return None
+
+    def in_raw_tokens(self, name: str) -> tuple[int, int] | None:
+        """A raw `Tokens` argument holding an identifier ``name``: its range."""
+        for a, b in self.raw_token_args:
+            k = find_word(self.text, name, a, b, last=False)
+            if k >= 0:
+                return (a, b)
         return None
 
     def builtin_at(self, offset: int) -> A.BuiltinCall | None:
@@ -699,6 +726,8 @@ class AstIndexer:
     def own(self, span: object) -> bool:
         if not isinstance(span, Span):
             return False
+        if span.expansion is not None:
+            return False  # code a macro made (phase 4f, D-189): no occurrence, no type
         f = span.file
         return f is self.src or getattr(f, "path", None) == getattr(self.src, "path", None)
 
@@ -760,6 +789,16 @@ class AstIndexer:
                 self.idx.module_scope[d.name] = d
 
     def declare_item(self, item: object, parent: Def | None, owner: Def | None, top: bool) -> None:
+        name_span = getattr(item, "name_span", None)
+        if isinstance(name_span, Span) and name_span.expansion is not None and top:
+            # An item a module-level macro call generated under a name the
+            # macro made (phase 4f, D-189): a symbol at the call's range,
+            # with nothing to rename there and no body to walk.
+            self.generated_def(item, name_span)
+            return
+        if isinstance(item, A.MacroItem):
+            self.walk_expr(item.expr, Scope(None, owner))
+            return
         if isinstance(item, A.FnDecl):
             self.declare_fn(item, parent, owner, top)
         elif isinstance(item, A.ConstDecl):
@@ -1113,8 +1152,33 @@ class AstIndexer:
 
     # -- expressions ------------------------------------------------------------
 
+    def generated_def(self, item: object, name_span: Span) -> None:
+        name = getattr(item, "name", None)
+        if not isinstance(name, str) or name_span.expansion is None:
+            return
+        f = name_span.file
+        if not (f is self.src or getattr(f, "path", None) == getattr(self.src, "path", None)):
+            return
+        kind = "const"
+        if isinstance(item, A.FnDecl):
+            kind = "fn"
+        d = Def(kind, name, name_span.start, name_span.end, item, None)
+        d.generated = True
+        d.is_pub = bool(getattr(item, "is_pub", False))
+        self.idx.defs.append(d)
+        self.idx.top.append(d)
+        if name not in self.idx.module_scope:
+            self.idx.module_scope[name] = d
+
     def walk_expr(self, e: object, scope: Scope) -> None:
         if e is None:
+            return
+        if isinstance(e, A.RawGroup):
+            # A raw `{ ... }` argument (phase 4f, D-181): its block parse is
+            # walked as the code it may be (a block, an `Ast(K)`
+            # argument); a DSL whose tokens parse as no block has none.
+            if e.block is not None:
+                self.walk_expr(e.block, scope)
             return
         if isinstance(e, A.Name) and e.ident == "_":
             # `_` never names a binding; in a right-hand side it is the
@@ -1530,11 +1594,14 @@ class HirLinker:
     def own(self, span: object) -> bool:
         if not isinstance(span, Span):
             return False
+        if span.expansion is not None:
+            return False  # code a macro made (phase 4f, D-189): no occurrence, no type
         f = span.file
         return f is self.src or getattr(f, "path", None) == getattr(self.src, "path", None)
 
     def run(self) -> None:
         self.idx.has_hir = True
+        self.link_macros()
         for f in list(getattr(self.hprog, "prechecks", []) or []) + list(getattr(self.hprog, "functions", []) or []):
             # The field types of a `struct` expression's def are those of
             # the type whose member body is linked there (the first one,
@@ -1629,6 +1696,18 @@ class HirLinker:
             body = getattr(f, "body", None)
             if body is not None:
                 self.walk(body)
+
+    def link_macros(self) -> None:
+        """Phase 4f (decisions D-189): each macro call sema expanded in this
+        file (hover: the macro's signature and the expansion's text), and
+        the raw `{ ... }` arguments read as `Tokens` (no rename inside)."""
+        for entry in list(getattr(self.hprog, "expansions", []) or []):
+            call, callee, sig, text = entry
+            if self.own(call) and self.own(callee):
+                self.idx.macro_calls.append((callee.start, callee.end, sig, text))
+        for sp in list(getattr(self.hprog, "raw_token_args", []) or []):
+            if self.own(sp):
+                self.idx.raw_token_args.append((sp.start, sp.end))
 
     def link_symbol(self, sym: object) -> None:
         if sym is None or id(sym) in self.linked_syms:

@@ -23,7 +23,9 @@ source text
       # "Type", "Pattern") from a token list ending in `eof`, every token
       # consumed (phase 4e, D-175: `Tokens.parse(K)` through
       # macros.parse_tokens, which flattens a `Tokens` value into virtual
-      # slots and maps the first diagnostic back to a `ParseError`)
+      # slots and maps the first diagnostic back to a `ParseError`); phase
+      # 4f's splice positions add "Stmts" (block contents: an ast.Block
+      # without braces) and "Items" (an ast.Module), D-182
   resolve.resolve(module: ast.Module, diags, stdlib=None, search=None,
                   entry_main=True, overlay=None) -> resolve.ModuleScope
       # the entry module's scope; loads (reads + parses) every imported module,
@@ -48,6 +50,8 @@ source text
       # one; the driver and the language server pass theirs)
       # phase 4e (D-170..D-179): `Tokens`, `Ast(K)` and `quote` -- code
       # values evaluated by comptime.py over macros.py's value model
+      # phase 4f (D-180..D-189): raw `{ ... }` arguments converted per
+      # parameter, macro calls expanded in place (see "Macros" below)
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
@@ -145,10 +149,16 @@ emitted. The **line** of the primary span is part of the test contract
 | M004 (phase 4e) | sema (`BodyChecker.quote_splice` / `report_bad_splice`, `quote_repeat`, `check_intrinsic_call`) and comptime.py (`Evaluator.emit_repeat`, `meta_lit`, `meta_ast_binary`, `meta_ast_field`) | the `$x` splice of a value that is not code (an integer, bool, string, `type`, struct, a slice outside `$( ... )*`), the `$(` of a repetition naming no slice or -- when evaluated -- over slices of different lengths (a note with both lengths, frame labels as for C009), the `std.meta.lit(..)` / `std.meta.ast.binary(..)` / `std.meta.ast.field(..)` call whose value has no literal / whose operator is not a binary one / whose name token is no identifier or decimal tuple index (D-172, D-173, D-176, D-179) |
 | T001 (intrinsics, phase 4e) | sema (`Checker.intrinsic_attr`, `check_intrinsic_sig`) | an unknown intrinsic name; the name of a declaration whose signature differs from the operation's (`INTRINSIC_SIGS`; its calls then report nothing, D-173, D-179) |
 | T006 (`push`, phase 4e) | sema (`BodyChecker.check_meta_method`, `check_borrow`; `code_readonly_reason`) | the receiver of `push` that is no mutable place -- a constant, a comptime parameter, a read-only field such as `g.tokens`, a temporary -- and `&mut` of a constant code value or a read-only field (D-173, D-179) |
-| T015 (splicing, phase 4e) | sema (`Checker.report_splice_later`: `comptime_only_call`, the template path of `check_template_call`, `check_intrinsic_call`, `eval_type`'s call branch) | the run-time call of a function returning `Tokens` / `Ast(K)` (an expression, a statement, a type position), until 4f splices it (D-170); `@intrinsic` outside the standard library: the attribute (D-173) |
+| T015 (splicing, phase 4e / 4f) | sema (`Checker.report_splice_later`: `comptime_only_call`, `check_intrinsic_call`) | the run-time call of a macro through method-call syntax, which is not spliced (D-182); `@intrinsic` outside the standard library: the attribute (D-173); a generated `import` (D-183) |
+| M001 (phase 4f) | sema (`BodyChecker.check_raw_group`; `Checker.expand_call`) | for a `comptime Ast(K)` argument: the offending token of the `{ ... }` group (its `}` for an early end; a deferred lexical error: its token), with a label at the whole group naming the parameter (D-181); for a result: the outermost caller-written call, when an `Ast(K)` result does not fit the position (label at the macro) or a `Tokens` result does not parse there (label at the offending token) (D-182) |
+| M002 (phase 4f) | lexer (`Lexer.close_unterminated`) | the `{` of the outermost raw group the file ends inside, with a label at the end of the file; no S005 follows (D-180) |
+| M003 (phase 4f) | sema (`Checker.report_depth`) | the outermost caller-written call of a chain whose 129th nested expansion it would be, once per root expansion, with a note naming the chain (D-187) |
+| C002 (expansions, phase 4f) | sema (`Checker.expand_call`; the interpreter for the macro's own code) | the outermost caller-written call when splicing a result exhausts the quota its root expansion shares (D-186) |
+| (expansions, phase 4f) | every stage (`diagnostics.link_expansion` in `Diagnostics.error`) | an error at code a macro made has the outermost caller-written call as its primary span (`Span.expansion` set), a secondary label at the macro-made token and the note ``in this expansion of `m` ``; argument tokens keep their own spans (D-184) |
 | C008 (`quote`, phase 4e) | sema (`BodyChecker.check_quote`, `parse_kind_arg`) | the `quote` in run-time code; a run-time `AstKind` passed to `parse` (the comptime parameter `K`), as for any comptime argument (D-172, D-175) |
 | C011 (phase 4c) | sema (`BodyChecker.check_compile_error`); comptime.py (`Evaluator.ev_builtin`) in the body of a comptime-only function that is no template instance (`BodyChecker.late_ct`, phase 4e, D-179) | the `@compile_error(...)` call, message = `msg` verbatim; instance notes as for every instance error (a member of a constructed type also names its first use, `Checker.member_note`), the same (span, message) of another instance counted in the first; never in the generic pre-check (D-157, D-159); when the interpreter reports it, the message it computed and the frame labels, once per evaluation that reaches it (D-179) |
-| N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001); `@compile_error_at` (T015 until 4f) (D-157, D-158) |
+| N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001) (D-157, D-158) |
+| C011 / C008 (`@compile_error_at`, phase 4f) | comptime.py (`Evaluator.ev_builtin`); sema (`BodyChecker.compile_error_at`) | C011: the `Span` value it was given (a caller token's span for argument tokens), message `msg`, with a label at the call and the frame labels; C008: the call in run-time code (D-188) |
 | C004 / D003 / T002 (`@embed_file`; phase 4d) | sema (`BodyChecker.check_embed_file`, `Checker.embed`, `Checker.embed_report`; the rules in `embed.resolve_path` / `embed.read_file`) | C004: the path literal (the argument itself when it is not a literal: a name, a concatenation, a `comptime` block), once per call site, with a note naming the root and, once resolved, the file and the directory it is relative to; D003: the literal of a file over `embed.EMBED_LIMIT` (16 MiB); T002: the whole call with zero or two arguments or a keyword argument (D-162..D-165) |
 | N004 / T018 / T003 / T021 (reflection; phase 4c) | sema (`Checker.reflect`, `BodyChecker.reflect_member`, `check_assoc_call`) | N004: the member name of a reflection member that does not apply (`i32.fields`), with a help naming the one that does; T018: the whole `S.size` / `S.fields` / `S.linear` / `S.view` of a type whose fields are being evaluated (`Checker.defining`; a `true` kind is final), naming that type (`reflect.defining_part`: `` `(?S).size` ... `S` is still being defined ``); T021: the whole `T.size` / `T.align` / `T.fields` of a type larger than `isize.MAX` bytes, once per type; T003: `T.size()` (D-154, D-161) |
 | D003 (`comptime for`; phase 4c) | sema (`BodyChecker.check_comptime_for`) | the `comptime for` / `inline for` keywords of the loop whose iteration would be the function instance's 16,385th, once per function (D-156) |
@@ -191,7 +201,30 @@ Report each (code, local, span) at most once.
 
 `Token(kind, text, span, value, nl_before)`:
 * `kind`: `"ident"`, `"int"`, `"float"`, `"str"`, `"char"`, `"kw"`,
-  `"punct"`, `"builtin"` (`@name`), `"eof"`; later `"group"` (raw brace group).
+  `"punct"`, `"builtin"` (`@name`), `"group"` (a raw brace group, phase
+  4f), `"eof"`.
+* Raw brace groups (phase 4f, decisions D-180, D-190): `lexer.GroupMarker`
+  decides from the tokens so far whether a plain `{` is in a candidate
+  argument position -- the first token after a call's `(` or after a `,`
+  in it, or on the same line after a call's `)` (a trailing group); never
+  after a name or a path (a struct literal and the paren-less `name { .. }`
+  are ordinary code), nor the `{` ending an `if` / `while` / `match` /
+  `for` head or opening a `fn` / closure body.  The group is one `group` token: `value` its inner tokens
+  (nested groups are `group` tokens), `open_tok` / `close_tok` its braces,
+  its span `{`..`}`, the `{`'s `nl_before` / `doc`; braces are counted
+  iteratively (escaped `\{` `\}` never count).  Inside, a mid-line `\\`
+  is one escaped `punct`, a `\\` starting its line still a raw string;
+  any other `\`, a stray `@`, `#`, a backquote or a non-ASCII character a
+  one-character `punct` with `invalid` set; S003 / S004 / S006 are kept on
+  the token (`deferred`, `lexer.LexError`) for the parser, S002 is
+  reported.  An unterminated group is M002 at its `{`.  A group with a
+  mid-line `\\` directly inside has `relex` set: read as code (a block, a
+  struct-literal body) the parser takes `lexer.relex_group(src, g)`, its
+  text lexed again as ordinary Charmi (errors kept on the tokens; None
+  when that reading does not end at the group's `}`), so a raw string may
+  start there (D-190).
+  `lexer.nest_groups(src, flat)` makes the same groups of a flat token
+  list (a macro expansion's).
 * `nl_before`: True if at least one newline separates this token from the
   previous one. The parser uses it for the newline rules below.
 * `value`: decoded int / float / bytes / code point; for `builtin` the name
@@ -249,6 +282,23 @@ struct-literal vs block and array-literal vs array-type disambiguation;
 to `Module.attrs`; S005 points at the innermost unclosed delimiter. The AST
 never contains error nodes: a failed construct is dropped at the recovery
 point. Debug dump: `uv run python -m charmi0.parser FILE [--spans] [--tokens]`.
+
+Phase 4f (D-180, D-181): `Parser.__init__` flattens `group` tokens back
+(`flatten_groups`: the braces and inner tokens, `group_end` / `group_tok`
+by flat index, `deferred_at` the lexical errors `advance` reports when it
+consumes a token, rule-6 `invalid` tokens dropped).  Where the grammar needs
+an ordinary `{` the tokens parse exactly as before.  A raw group that is a
+whole call argument (`,` / `)` after it) is `take_raw_group` ->
+`ast.RawGroup` (tokens, braces, its block parse made silently --
+`silent_begin` / `silent_end`, a scratch sink -- and that parse's errors);
+a same-line group after a call, a name or a path (`parse_group_after`, not
+in `no_struct` heads or type positions) is a struct literal with `raw` set
+when it has the D-039 shape and parses as one, else a call
+(`trailing_group`, `paren_less`) whose last argument is the group
+(`struct_errors` keeps the failed struct-literal parse's diagnostics).
+`pub` before a module-level macro call is S008.  `parse_fragment`'s
+"Stmts" / "Items" (`parse_fragment_stmts` / `parse_fragment_items`) read
+block contents / items up to the end.
 
 Phase 4e (D-172): `quote { ... }` is `Parser.parse_quote`, a template in
 `ast.Quote.parts` -- `QuoteTok` (one lexer token; `$$` is one `$` token over
@@ -977,6 +1027,94 @@ resolve can reject them with a helpful N009.
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
 
+## Macros (phase 4f: raw arguments, splicing, hygiene; decisions D-180..D-189)
+
+* **Raw arguments** (`sema.BodyChecker.check_raw_group`): an
+  `ast.RawGroup` checked against a `comptime Tokens` parameter is an
+  `hir.HMetaValue` of `macros.raw_trees(tokens, ctx)` (explicit stacks;
+  balanced groups are `Group`s, unbalanced `(` `[` `)` `]` plain `Punct`s,
+  the caller's hygiene context); against `comptime Ast(K)` its
+  `macros.parse_tokens` (M001 at the offending token, label at the group,
+  `BodyChecker.raw_param` names the parameter); against anything else its
+  block (`raw_block`, reporting the parse's kept errors).  A
+  `StructLit.raw` is a macro call when its type names a function whose
+  remaining parameter takes code (`Checker.struct_macro_call`).  The
+  parser makes the paren-less call `name({ .. })` only of a
+  struct-literal-shaped group of ordinary tokens that is no struct literal
+  (`Parser.parse_parenless`, `flat_raw_group`; D-190).  Every reading sets
+  `RawGroup.read`; at the end of sema, `Checker.check_unread_groups`
+  checks the groups of code no phase checked (untaken `comptime if`
+  branches, uninstantiated generics, unused comptime fns): the callee is
+  looked up by name only (`sweep_callee`), and a block / struct-literal
+  reading reports its kept errors, an `Ast(.K)` one its M001; a callee
+  that depends on a comptime parameter is left alone.  When the file has
+  syntax errors (sema does not run), `parser.parse` reports the
+  struct-literal errors of a paren-less `P { .. }` of a `const` the file
+  declares (`Parser.report_struct_fallbacks`).  A token of a group keeps
+  its lexical errors in a fragment (`macros.virtual_token`), so parsing it
+  as code -- `Tokens.parse`, a splice -- fails there (M001).
+* **Expansion** (`Checker.expand_call(call, sym, pos, owner, scope)`):
+  the call is checked by a fresh comptime `BodyChecker` over `scope` and
+  evaluated once (`finish_comptime`; `Checker.quota_state` hands the root
+  expansion's `macros.QuotaState` to `run_comptime`), its `Tokens` /
+  `Ast(K)` value charged (`SPLICE_TOKEN_UNITS` per token +
+  `SPLICE_UNITS`), stamped with the expansion's context (`macros.stamp`),
+  parsed for `pos` ("Expr", "Stmts", "Items", "Type"; `macros.parse_code`
+  re-finds raw groups with `lexer.nest_groups`) and given real spans and
+  hygiene ids by `macros.Remapper`.  Only a result type written `Tokens` /
+  `Ast(K)` makes a macro (`sema.returns_code`); a `?Tokens` / `E!Tokens`
+  / `[N]Tokens` result is a comptime-only value (C008 at run time).
+  Callers: `BodyChecker.check_call` (expressions; `spliced_expr` expands
+  a `for` iterable and an index first, so a macro-made range slices),
+  `block_stmt` / `check_block` (statements, the tail),
+  `Checker.expand_type` (types, cached per call and scope),
+  `compute_const` (`const_macro_call`: brace-argument forms, again while
+  the expansion is one), and `expand_macro_items` (module level, first in
+  `run_phases`, the modules a module imports first:
+  `expand_module_macros`; generated items inserted after the call and
+  defined by `define_generated`; a callee nothing defines is N001,
+  `unknown_callee`).  Calls in comptime code are values, never expanded.
+* **Records**: `macros.Expansion` (id = hygiene context `#id`, kind
+  "macro" / "gensym", macro, definition span and module, the outermost
+  caller-written call, parent, depth, root, the root's quota and
+  `stopped`, `def_owner` the struct or enum whose body declares the
+  macro), in `Checker.expansions`; `Checker.expanding` is the stack
+  being evaluated (`ident_ctx`, `gensym_ctx`: the interpreter's host
+  interface for `std.meta.ident` / `gensym`).  M003 beyond depth 128
+  (`report_depth`).
+* **Spans** (D-184): a node of an expansion spans its tokens when the
+  caller wrote all of them (inside `Expansion.call`), else the call, with
+  a `diagnostics.ExpansionLink(macro, origin)` naming the macro whose
+  `quote` made the origin token (`Remapper.exp_at`, by the token's
+  context: a token an outer macro passed in is the outer macro's);
+  `Diagnostics.error` adds the origin label and the note.  A span derived
+  from a node's (`kw_span`, a `?`, a capture name) keeps the link whole.
+  `@embed_file` resolves a macro-made literal against the link's origin
+  file.
+* **Hygiene** (D-185, D-190): `resolve.hkey(name, hyg)` keys every local
+  entry -- bindings, comptime parameters, local constants, closure
+  captures and parameters (`sema.scope_entry`; `resolve.hkey_name` shows
+  `tmp#3` as `tmp`); every name lookup of sema passes the name's
+  `hygiene`, so `Checker.lookup_name(name, span, hyg)` looks up a
+  macro's free names -- in value and type positions -- in the macro's
+  module (`lookup_hygienic`, N007 for an item the caller may not see) and
+  among generated items (`Symbol.generated`; a gensym-named item is kept
+  under `hkey`, `Symbol.gensym`, its link name spelled with
+  `Symbol.link_qual` = `hkey(qual, N)` and its type's members' with
+  `types.StructType.link_base`).  A macro-made `Self` names the macro's
+  own struct (`Checker.self_owner`, `Expansion.def_owner`) unless it is
+  inside a type the same expansion wrote (`StructType.hygiene`).  A
+  pipeline's topic `_` is hygienic: `_` refers to the nearest `|>` of its
+  context (`ast.Binary.hygiene`, `TopicCtx.hygiene`,
+  `BodyChecker.topic_of`).
+* **Audit** (D-188): `hir.MacroOrigin` on `HBlock` / `HFunction` -- the
+  macro whose `quote` wrote the `unsafe` keyword (by the token's context,
+  so one an outer macro passed through an inner one is the outer's) --,
+  `HFunction.unsafe_blocks`, and `hir.unsafe_sites(prog)` -- the input of
+  Phase 7's `charmi audit`.
+* **Tools** (D-189): `HProgram.expansions` (call, callee, signature,
+  text) and `raw_token_args` for the language server.
+
 ## Lowering (HIR -> CIR)
 
 * One `cir.Function` per `hir.HFunction`, same `symbol`.
@@ -1109,9 +1247,11 @@ resolve can reject them with a helpful N009.
   loops nested in it; D-161).  `hir.HReflect` (comptime code, `check_only`)
   uses its operands and is an opaque value; `HComptimeBuiltin`
   "compile_error" (only in check-only CIR: a pre-check function, its
-  closures, comptime code) ends its path with `cir.Unreachable(span,
-  compile_error=True)`, which `linearity.check_terminators` accepts like one
-  after a never-returning call (D-161).
+  closures, comptime code) and "compile_error_at" (comptime code, after
+  using its operands; phase 4f, D-188) end their path with
+  `cir.Unreachable(span, compile_error=True)`, which
+  `linearity.check_terminators` accepts like one after a never-returning
+  call (D-161).
 * Phase 4e (D-172..D-174): `hir.HQuote` / `HMeta` / `HMetaValue` (comptime
   code, `check_only`, only) are uses of their operands and an opaque value
   (`lower_quote`, `lower_quote_parts`: a repetition uses its drivers, binds

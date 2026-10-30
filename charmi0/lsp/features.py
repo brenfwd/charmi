@@ -838,7 +838,19 @@ def builtin_hover(idx: Index, node: A.BuiltinCall) -> str | None:
     return None
 
 
+def macro_hover(m: tuple[int, int, str, str]) -> str:
+    """A macro call (phase 4f, decisions D-189): the macro's signature and
+    the code its expansion spliced here (pretty-printed tokens, cut)."""
+    text = m[3]
+    if len(text) > 300:
+        text = text[0:297] + "..."
+    return "```charmi\n" + m[2] + "\n```\n\nexpands to:\n\n```charmi\n" + text + "\n```"
+
+
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
+    mc = idx.macro_at(offset)
+    if mc is not None:
+        return {"contents": {"kind": "markdown", "value": macro_hover(mc)}, "range": li.range_of(mc[0], mc[1])}
     bnode = idx.builtin_at(offset)
     if bnode is not None:
         bmd = builtin_hover(idx, bnode)
@@ -1069,6 +1081,14 @@ def renameable(idx: Index, offset: int) -> tuple[int, int, Def] | None:
     d = o.defn
     if d.kind in ("extern_block", "test"):
         return None
+    if d.generated:
+        raise RenameError(f"`{d.name}` is named by the code a macro generates: rename it in the macro")
+    raw = idx.in_raw_tokens(d.name)
+    if raw is not None:
+        line = idx.text.count("\n", 0, raw[0]) + 1
+        raise RenameError(f"`{d.name}` also occurs in the raw `{{ ... }}` argument of a macro on line {line}, "
+                          "whose tokens are not code the editor can follow: rename it there by hand "
+                          "(decisions D-189)")
     if d.kind == "import" and getattr(d.node, "alias", None) is None:
         return None  # the name is the module path itself (`import std.io`)
     if d.kind == "module":
@@ -1750,6 +1770,9 @@ BUILTINS: list[tuple[str, str, str]] = [
     ("This", "@This() type", "the innermost enclosing `struct` / `enum` type, like `Self` (spec 6.3, D-158)"),
     ("compile_error", "@compile_error(msg) never",
      "fail compilation with `msg` when evaluated: in a taken `comptime if` branch or a used instance (D-157)"),
+    ("compile_error_at", "@compile_error_at(span, msg) never",
+     "fail compilation with `msg` at `span` -- a token's or node's `Span`, so a macro reports in the caller's "
+     "code -- when comptime code evaluates it (spec 6.4, D-188)"),
     ("embed_file", "@embed_file(\"path\") &[N]u8",
      "the bytes of a file, read by the compiler, as a constant: the path is a string literal relative to this "
      "file's directory, inside its source root (spec 6.1, D-162)"),

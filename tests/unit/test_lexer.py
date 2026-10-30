@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from charmi0.diagnostics import Diagnostics, SourceFile, TooManyErrors
-from charmi0.lexer import KEYWORDS, Token, lex
+from charmi0.lexer import KEYWORDS, Token, lex, relex_group
 
 
 def lex_text(text: str) -> tuple[list[Token], Diagnostics]:
@@ -366,6 +366,168 @@ class LexerErrors(unittest.TestCase):
         toks, diags = lex_text("﻿fn")
         self.assertEqual(codes(diags), [])
         self.assertEqual(toks[0].text, "fn")
+
+
+# ---------------------------------------------------------------------------
+# Raw brace groups (spec 6.4 rules 1-6; phase 4f, decisions D-180)
+
+
+def group_shape(toks: list[Token]) -> list:
+    """The token texts, a group as a nested list (``{`` ``}`` left out)."""
+    out: list = []
+    for t in toks:
+        if t.kind == "eof":
+            continue
+        if t.kind == "group":
+            out.append(group_shape(t.value))
+        else:
+            out.append(t.text)
+    return out
+
+
+class RawGroupTests(unittest.TestCase):
+    def shape(self, text: str) -> list:
+        toks, diags = lex_text(text)
+        self.assertEqual(codes(diags), [], diags.render("short"))
+        return group_shape(toks)
+
+    def test_candidate_positions(self):
+        # after a call's `(` and `,`, after its `)` on the same line
+        self.assertEqual(self.shape("f({ a }, { b })"), ["f", "(", ["a"], ",", ["b"], ")"])
+        self.assertEqual(self.shape("html() { x }"), ["html", "(", ")", ["x"]])
+        self.assertEqual(self.shape("List(u8) { len: 0 }"), ["List", "(", "u8", ")", ["len", ":", "0"]])
+        self.assertEqual(self.shape("@b({ a })"), ["@b", "(", ["a"], ")"])
+        # never after a name or a path: struct literals and the paren-less
+        # `packet { .. }` are ordinary code (decisions D-190)
+        self.assertEqual(self.shape("packet { a: B }"), ["packet", "{", "a", ":", "B", "}"])
+        self.assertEqual(self.shape("m.n { a }"), ["m", ".", "n", "{", "a", "}"])
+
+    def test_never_a_group(self):
+        # heads, fn and closure bodies, a `(` that is no call, a `{` on the next line
+        self.assertEqual(self.shape("if f() { a }"), ["if", "f", "(", ")", "{", "a", "}"])
+        self.assertEqual(self.shape("while x { a }"), ["while", "x", "{", "a", "}"])
+        self.assertEqual(self.shape("match x { _ => 1 }"), ["match", "x", "{", "_", "=>", "1", "}"])
+        self.assertEqual(self.shape("for i in xs { a }"), ["for", "i", "in", "xs", "{", "a", "}"])
+        self.assertEqual(self.shape("fn f() T { a }"), ["fn", "f", "(", ")", "T", "{", "a", "}"])
+        self.assertEqual(self.shape("fn f(x: u8) { a }"), ["fn", "f", "(", "x", ":", "u8", ")", "{", "a", "}"])
+        self.assertEqual(self.shape("fn |x| (a: u8) u8 { a }"),
+                         ["fn", "|", "x", "|", "(", "a", ":", "u8", ")", "u8", "{", "a", "}"])
+        self.assertEqual(self.shape("(a, { b })"), ["(", "a", ",", "{", "b", "}", ")"])
+        self.assertEqual(self.shape("f()\n{ a }"), ["f", "(", ")", "{", "a", "}"])
+        self.assertEqual(self.shape("const E = enum(u8) { A }"),
+                         ["const", "E", "=", "enum", "(", "u8", ")", "{", "A", "}"])
+
+    def test_group_token_fields(self):
+        toks, _ = lex_text("/// d\nf({ a })")
+        g = toks[2]
+        self.assertEqual(g.kind, "group")
+        self.assertEqual(g.text, "{ a }")
+        self.assertEqual((g.span.start, g.span.end), (8, 13))
+        self.assertIsNotNone(g.open_tok)
+        self.assertIsNotNone(g.close_tok)
+        self.assertEqual([t.text for t in g.value], ["a"])
+        toks2, _ = lex_text("/// doc\nf() {\n x }")
+        self.assertEqual(toks2[3].kind, "group")
+        self.assertEqual(toks[0].doc, "d")
+        self.assertFalse(toks2[3].nl_before)
+
+    def test_nested_braces_need_no_escaping(self):
+        self.assertEqual(self.shape("f({ { { } } x })"), ["f", "(", ["{", "{", "}", "}", "x"], ")"])
+
+    def test_escaped_braces_do_not_count(self):
+        toks, diags = lex_text("f({ \\} a \\{ })")
+        self.assertEqual(codes(diags), [])
+        inner = toks[2].value
+        self.assertEqual([t.text for t in inner], ["\\}", "a", "\\{"])
+        self.assertTrue(inner[0].escaped and inner[2].escaped)
+
+    def test_backslash_backslash(self):
+        # mid-line: one escaped backslash token (rule 4) ...
+        toks, diags = lex_text("f({ a \\\\ b })")
+        self.assertEqual(codes(diags), [])
+        inner = toks[2].value
+        self.assertEqual([t.text for t in inner], ["a", "\\\\", "b"])
+        self.assertTrue(inner[1].escaped and inner[1].invalid)
+        self.assertEqual([le.code for le in inner[1].deferred], ["S006"])
+        # ... at the start of its line still a raw string (D-037)
+        toks, diags = lex_text("f() {\n  s:\n    \\\\raw }\n  }")
+        self.assertEqual(codes(diags), [])
+        inner = toks[3].value
+        self.assertEqual(inner[2].kind, "str")
+        self.assertTrue(inner[2].is_raw)
+
+    def test_a_mid_line_backslash_backslash_group_is_lexed_again_as_code(self):
+        # read as code, a group with a mid-line `\\` is ordinary Charmi again,
+        # where it starts a raw string (decisions D-190); its group token
+        # keeps rule 4's tokens for a `Tokens` reading
+        src = SourceFile("t.charmi", "f({ \\\\abc\n})")
+        toks = lex(src, Diagnostics())
+        g = toks[2]
+        self.assertEqual(g.kind, "group")
+        self.assertTrue(g.relex)
+        self.assertEqual([t.text for t in g.value], ["\\\\", "abc"])
+        again = relex_group(src, g)
+        assert again is not None
+        self.assertEqual([(t.kind, t.is_raw) for t in again], [("str", True)])
+        # a raw string that would swallow the group's `}`: rule 4's tokens stay
+        src2 = SourceFile("t.charmi", "f({ \\\\a}b\n})")
+        toks2 = lex(src2, Diagnostics())
+        self.assertIsNone(relex_group(src2, toks2[2]))
+
+    def test_braces_in_strings_chars_and_comments_are_not_counted(self):
+        toks, diags = lex_text("f({ \"{\" '}' // }\n x })")
+        self.assertEqual(codes(diags), [])
+        self.assertEqual([t.kind for t in toks[2].value], ["str", "char", "ident"])
+
+    def test_rule_6_characters_are_punct(self):
+        toks, diags = lex_text("html() { <div>@#</div> é ` \\x }")
+        self.assertEqual(codes(diags), [])
+        inner = toks[3].value
+        invalid = [t.text for t in inner if t.invalid]
+        self.assertEqual(invalid, ["@", "#", "é", "`", "\\"])
+        for t in inner:
+            if t.invalid:
+                self.assertEqual(t.kind, "punct")
+                self.assertEqual([le.code for le in t.deferred], ["S006"])
+
+    def test_deferred_s003_s004_and_immediate_s002(self):
+        toks, diags = lex_text('f({ "\\q" 5px })')
+        self.assertEqual(codes(diags), [])
+        inner = toks[2].value
+        self.assertEqual([le.code for le in inner[0].deferred], ["S003"])
+        self.assertEqual([le.code for le in inner[1].deferred], ["S004"])
+        toks, diags = lex_text('f({ "abc\n })')
+        self.assertEqual(codes(diags), ["S002"])
+
+    def test_unterminated_group_is_one_m002(self):
+        toks, diags = lex_text("fn main() {\n  f({ { x )\n}\n")
+        self.assertEqual(codes(diags), ["M002"])
+        d = diags.items[0]
+        self.assertEqual((d.span.line, d.span.col), (2, 5))
+        self.assertEqual(len(d.secondary), 1)
+        self.assertEqual(toks[7].kind, "group")
+        self.assertIsNone(toks[7].close_tok)
+
+    def test_deep_nesting_is_iterative(self):
+        n = 10000
+        text = "f({" + "{" * n + "x" + "}" * n + "})"
+        toks, diags = lex_text(text)
+        self.assertEqual(codes(diags), [])
+        g = toks[2]
+        self.assertEqual(g.kind, "group")
+        self.assertEqual(sum(1 for t in g.value if t.text == "{"), n)  # plain braces inside, counted
+
+    def test_megabyte_group_lexes_in_linear_time(self):
+        import time
+        body = "a + (b, c) [1] { x } " * 50000  # about 1 MB
+        text = "f({ " + body + " })"
+        self.assertGreater(len(text), 1000000)
+        t0 = time.monotonic()
+        toks, diags = lex_text(text)
+        dt = time.monotonic() - t0
+        self.assertEqual(codes(diags), [])
+        self.assertEqual(toks[2].kind, "group")
+        self.assertLess(dt, 20.0)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,16 @@ Values (all immutable once made, so the interpreter shares them freely):
 
 ``Span`` values are ``diagnostics.Span`` objects.
 
+Phase 4f (decisions D-180..D-189) adds what splicing needs: ``raw_trees``
+(a raw ``{ ... }`` argument as a ``Tokens`` value, explicit stacks),
+``first_lex_error``, hygiene contexts (``is_definition_ctx``, ``ctx_text``
+/ ``ctx_id``, ``stamp``), the expansion records (``Expansion``,
+``QuotaState``), ``parse_code`` (a result parsed for its splice position,
+raw groups found again) and ``Remapper``, which gives the nodes of an
+expansion real spans -- the caller's tokens keep theirs, macro-made code
+spans the outermost call with a ``diagnostics.ExpansionLink`` -- and their
+hygiene ids (``ast_kids`` lists every child of a node).
+
 Equality and determinism (spec 6.1, 8.6; decisions D-179): ``canonical``
 writes a value as a key over everything a program can observe of it --
 each token's kind, text, ``escaped``, ``nl_before``, hygiene context and
@@ -56,8 +66,8 @@ import struct
 from . import ast
 from . import parser
 from . import types as T
-from .diagnostics import Diagnostics, SourceFile, Span, TooManyErrors
-from .lexer import Token
+from .diagnostics import Diagnostic, Diagnostics, ExpansionLink, SourceFile, Span, TooManyErrors
+from .lexer import LexError, Token
 
 # The variants of the built-in enums, in order (decisions D-171).
 TOKEN_KIND_NAMES: tuple[str, ...] = ("Ident", "Keyword", "Int", "Float", "Str", "Char", "Punct", "Builtin")
@@ -757,10 +767,19 @@ def prefix_into(parts: list[str], t: MTokens, budget: list[int]) -> None:
 
 
 def virtual_token(tok: Token, k: int, src: SourceFile, invisible: bool, nl_before: bool) -> Token:
-    """A copy of ``tok`` for slot ``k`` of a fragment."""
-    return Token(kind=tok.kind, text=tok.text, span=Span(src, 2 * k, 2 * k + 1), value=tok.value,
-                 nl_before=nl_before, doc=None, suffix=tok.suffix, is_byte=tok.is_byte, is_raw=tok.is_raw,
-                 escaped=tok.escaped, invisible=invisible)
+    """A copy of ``tok`` for slot ``k`` of a fragment.  The lexical errors
+    the lexer kept on a raw group's token (``5px``, a bad escape; phase 4f,
+    decisions D-180) come along at the slot, so parsing the token as code
+    fails there however it reached the parse (``Tokens.parse``, a splice)."""
+    t2 = Token(kind=tok.kind, text=tok.text, span=Span(src, 2 * k, 2 * k + 1), value=tok.value,
+               nl_before=nl_before, doc=None, suffix=tok.suffix, is_byte=tok.is_byte, is_raw=tok.is_raw,
+               escaped=tok.escaped, invisible=invisible)
+    if tok.deferred is not None and len(tok.deferred) > 0:
+        errs: list[LexError] = []
+        for le in tok.deferred:
+            errs.append(LexError(le.code, le.message, Span(src, 2 * k, 2 * k + 1), le.label))
+        t2.deferred = errs
+    return t2
 
 
 def flatten(frag: Fragment, t: MTokens) -> None:
@@ -833,8 +852,10 @@ class ParseFailure:
         self.message = message
 
 
-def parse_tokens(t: MTokens, kind: str, fallback: Span) -> "MAst | ParseFailure":
-    """``t.parse(K)``: exactly one ``kind`` from all of ``t``'s tokens."""
+def parse_tokens(t: MTokens, kind: str, fallback: Span, end: Span | None = None) -> "MAst | ParseFailure":
+    """``t.parse(K)``: exactly one ``kind`` from all of ``t``'s tokens.
+    ``end``: where an unexpected end is reported (a raw group's ``}``,
+    decisions D-181), else just after the last token."""
     frag = build_fragment(t)
     diags = Diagnostics()
     node: ast.Node | None = None
@@ -847,7 +868,7 @@ def parse_tokens(t: MTokens, kind: str, fallback: Span) -> "MAst | ParseFailure"
         if len(diags.items) == 0:
             return ParseFailure(tokens_span(t, fallback), f"expected {article(kind)}")
         d = diags.items[0]
-        return ParseFailure(failure_span(frag, d.span.start, t, fallback), fragment_message(d.message))
+        return ParseFailure(failure_span(frag, d.span.start, t, fallback, end), fragment_message(d.message))
     lo, hi = 0, len(frag.flat)
     return MAst(kind, visible_node(node), frag, lo, hi, t)
 
@@ -865,10 +886,12 @@ def fragment_message(message: str) -> str:
     return message.replace("found end of file", "found the end of the tokens")
 
 
-def failure_span(frag: Fragment, offset: int, t: MTokens, fallback: Span) -> Span:
+def failure_span(frag: Fragment, offset: int, t: MTokens, fallback: Span, end: Span | None = None) -> Span:
     i = offset // 2
     if 0 <= i < len(frag.flat):
         return frag.flat[i].real
+    if end is not None:
+        return end
     if len(frag.flat) > 0:
         last = frag.flat[len(frag.flat) - 1].real
         return Span(last.file, last.end, last.end)
@@ -1279,3 +1302,720 @@ def lit_str(data: bytes, span: Span, ctx: str) -> MTok | None:
     if body is None:
         return None
     return lit_token("str", "\"" + body + "\"", data, span, ctx)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4f: raw brace arguments, splicing and hygiene (spec 6.4; decisions
+# D-180..D-189)
+
+
+class RawFrame:
+    """An open delimiter while a raw group's tokens become trees: its kind
+    (``(`` / ``[`` / ``{``, "" for the result), its token, and the trees so
+    far."""
+
+    def __init__(self, kind: str, open_tok: Token | None):
+        self.kind = kind
+        self.open_tok = open_tok
+        self.items: list = []
+
+
+def opener_kind(text: str) -> str:
+    if text == ")":
+        return "("
+    if text == "]":
+        return "["
+    return "{"
+
+
+def delim_of(kind: str) -> str:
+    if kind == "(":
+        return "Paren"
+    if kind == "[":
+        return "Bracket"
+    return "Brace"
+
+
+def dissolve_top(frames: list[RawFrame], ctx: str) -> None:
+    """The innermost frame was never closed: an unbalanced ``(`` / ``[``
+    stays a plain ``Punct`` with its trees after it (decisions D-181)."""
+    f = frames.pop()
+    parent = frames[len(frames) - 1].items
+    if f.open_tok is not None:
+        parent.append(MTok(f.open_tok, ctx))
+    for x in f.items:
+        parent.append(x)
+
+
+def close_raw_frame(frames: list[RawFrame], j: int, close_tok: Token | None, ctx: str) -> None:
+    """Close ``frames[j]`` (dissolving the unbalanced ones above it) into
+    an ``MGroup`` of its parent."""
+    while len(frames) - 1 > j:
+        dissolve_top(frames, ctx)
+    f = frames.pop()
+    assert f.open_tok is not None
+    inner = tokens_of(f.items, f.open_tok.span)
+    close_span = f.open_tok.span
+    if close_tok is not None:
+        close_span = close_tok.span
+    elif len(f.items) > 0:
+        close_span = tree_last_span(f.items[len(f.items) - 1])
+    frames[len(frames) - 1].items.append(MGroup(delim_of(f.kind), inner, f.open_tok, close_tok, f.open_tok.span,
+                                                close_span, f.open_tok.nl_before))
+
+
+def raw_trees(tokens: list[Token], ctx: str, span: Span | None) -> MTokens:
+    """The ``Tokens`` value of a raw ``{ ... }`` argument's inner tokens
+    (spec 6.4 table: ``comptime Tokens``; decisions D-181), every token with
+    the caller's hygiene context ``ctx``: balanced ``{}`` / ``()`` / ``[]``
+    are ``Group`` s (a nested raw group too), an unbalanced ``(`` / ``[`` /
+    ``)`` / ``]`` stays a plain ``Punct``, escaped braces and ``\\\\`` are
+    ``Punct`` tokens with ``escaped`` set, rule-6 characters ``Punct`` s.
+    Built with explicit stacks: arbitrarily deep nesting, no recursion."""
+    frames: list[RawFrame] = [RawFrame("", None)]
+    work: list[tuple[list[Token], int, Token | None]] = [(tokens, 0, None)]
+    while len(work) > 0:
+        toks, k, owner = work.pop()
+        if k >= len(toks):
+            if owner is not None:
+                j = len(frames) - 1
+                while j > 0 and not (frames[j].kind == "{" and frames[j].open_tok is owner.open_tok):
+                    j -= 1
+                close_raw_frame(frames, j, owner.close_tok, ctx)
+            continue
+        t = toks[k]
+        work.append((toks, k + 1, owner))
+        if t.kind == "group" and t.open_tok is not None:
+            frames.append(RawFrame("{", t.open_tok))
+            v = t.value
+            inner: list[Token] = []
+            if isinstance(v, list):
+                inner = v
+            work.append((inner, 0, t))
+            continue
+        if t.kind == "punct" and (t.text == "(" or t.text == "[" or t.text == "{"):
+            frames.append(RawFrame(t.text, t))
+            continue
+        if t.kind == "punct" and (t.text == ")" or t.text == "]" or t.text == "}"):
+            want = opener_kind(t.text)
+            j = len(frames) - 1
+            while j > 0 and frames[j].kind != want and not (want != "{" and frames[j].kind == "{"):
+                j -= 1
+            if j > 0 and frames[j].kind == want:
+                close_raw_frame(frames, j, t, ctx)
+            else:
+                frames[len(frames) - 1].items.append(MTok(t, ctx))  # a stray closer
+            continue
+        frames[len(frames) - 1].items.append(MTok(t, ctx))
+    while len(frames) > 1:
+        dissolve_top(frames, ctx)
+    return tokens_of(frames[0].items, span)
+
+
+def first_lex_error(tokens: list[Token]) -> object:
+    """The first lexical error the lexer kept in a raw group's tokens
+    (``Token.deferred``, nested groups included), or None."""
+    work: list[tuple[list[Token], int]] = [(tokens, 0)]
+    while len(work) > 0:
+        toks, k = work.pop()
+        if k >= len(toks):
+            continue
+        t = toks[k]
+        work.append((toks, k + 1))
+        if t.deferred is not None and len(t.deferred) > 0:
+            return t.deferred[0]
+        if t.kind == "group":
+            v = t.value
+            if isinstance(v, list):
+                work.append((v, 0))
+    return None
+
+
+def is_definition_ctx(ctx: str) -> bool:
+    """A hygiene context 4e's ``quote`` stamps (the defining function's
+    qualified name, ``<const>``), which a splice replaces by the
+    expansion's own (decisions D-185); "" (code the user wrote) and
+    ``#N`` (an expansion's or ``gensym`` 's) are kept."""
+    return ctx != "" and not ctx.startswith("#")
+
+
+def ctx_text(hyg: int) -> str:
+    if hyg == 0:
+        return ""
+    return "#" + str(hyg)
+
+
+def ctx_id(ctx: str) -> int:
+    """The hygiene id of a context: 0 for the user's, N for ``#N``."""
+    if ctx.startswith("#"):
+        k = 1
+        n = 0
+        while k < len(ctx) and "0" <= ctx[k] <= "9":
+            n = n * 10 + (ord(ctx[k]) - 48)
+            k += 1
+        return n
+    return 0
+
+
+def stamp(t: MTokens, ctx: str) -> MTokens:
+    """``t`` with every definition context replaced by ``ctx`` (an
+    expansion's fresh context, decisions D-185): a copy, made with an
+    explicit stack (shared groups are copied once per occurrence, which
+    the splice's quota charge bounds)."""
+    root: list = []
+    stack: list[tuple[MTokens, int, list, MGroup | None]] = [(t, 0, root, None)]
+    while len(stack) > 0:
+        src, k, out, g = stack.pop()
+        if k >= src.length:
+            if g is not None:
+                ng = MGroup(g.delim, MTokens(out, 0, len(out), g.tokens.span), g.open_tok, g.close_tok, g.open_span,
+                            g.close_span, g.nl_before, g.ast_kind)
+                stack[len(stack) - 1][2].append(ng)
+            continue
+        stack.append((src, k + 1, out, g))
+        tree = src.tree(k)
+        if isinstance(tree, MTok):
+            if is_definition_ctx(tree.ctx):
+                out.append(MTok(tree.tok, ctx))
+            else:
+                out.append(tree)
+        else:
+            assert isinstance(tree, MGroup)
+            stack.append((tree.tokens, 0, [], tree))
+    return MTokens(root, 0, len(root), t.span)
+
+
+class QuotaState:
+    """The eval quota all nested expansions of one top-level expansion
+    share (spec 6.4 "shares the comptime eval quota"; decisions D-186):
+    the backward branches and calls used so far and the quota (raised by
+    ``@set_eval_quota``)."""
+
+    def __init__(self, quota: int):
+        self.quota = quota
+        self.branches = 0
+
+
+class Expansion:
+    """One expansion of a macro call (or one ``std.meta.gensym`` context,
+    ``kind`` "gensym"), whose id is the hygiene context of the identifiers
+    its ``quote`` s made (decisions D-185): the macro's qualified name and
+    definition (name span, module), ``call`` the outermost caller-written
+    call (a real span), the enclosing expansion (``parent``) and the depth
+    it makes (M003 beyond 128, D-187); the root's ``quota`` and
+    ``stopped`` (M003 or C002 reported: nothing more is expanded);
+    ``caller_ctx`` the context of the call (what ``std.meta.ident`` uses);
+    ``name`` the identifier of a gensym context."""
+
+    def __init__(self, id: int, kind: str, macro: str, def_span: Span | None, def_module: object, call: Span,
+                 parent: "Expansion | None", caller_ctx: str, name: str = ""):
+        self.id = id
+        self.kind = kind
+        self.macro = macro
+        self.def_span = def_span
+        self.def_module = def_module
+        self.call = call
+        self.parent = parent
+        self.caller_ctx = caller_ctx
+        self.name = name
+        self.depth = 1
+        self.root: Expansion = self
+        if parent is not None:
+            self.depth = parent.depth + 1
+            self.root = parent.root
+        self.stopped = False
+        self.quota: QuotaState | None = None
+        if parent is not None:
+            self.quota = parent.root.quota
+        # The struct or enum whose body declares the macro (``types.Type``,
+        # None at module level): a `Self` its code writes names it (D-185).
+        self.def_owner: object = None
+
+    def __repr__(self) -> str:
+        return f"<expansion #{self.id} of {self.macro}>"
+
+
+def strip_link(sp: Span) -> Span:
+    if sp.expansion is None:
+        return sp
+    return Span(sp.file, sp.start, sp.end)
+
+
+def inside(sp: Span, outer: Span) -> bool:
+    return sp.file is outer.file and outer.start <= sp.start and sp.end <= outer.end
+
+
+def parse_code(t: MTokens, kind: str, fallback: Span) -> "tuple[ast.Node, Fragment] | ParseFailure":
+    """The code a macro returned parsed as ``kind`` for its splice position
+    (decisions D-182): "Expr", "Stmts", "Items" or "Type" -- raw brace
+    groups are found again (``lexer.nest_groups``), so nested macro calls
+    with brace arguments work; a failure is the first diagnostic."""
+    frag = build_fragment(t)
+    assert frag.src is not None
+    from .lexer import nest_groups
+    toks = nest_groups(frag.src, frag.toks)
+    diags = Diagnostics()
+    node: ast.Node | None = None
+    try:
+        node = parser.parse_fragment(frag.src, toks, kind, diags)
+    except TooManyErrors:
+        node = None
+    if node is None or len(diags.items) > 0:
+        if len(diags.items) == 0:
+            return ParseFailure(tokens_span(t, fallback), f"expected {article(kind)}")
+        d = diags.items[0]
+        return ParseFailure(failure_span(frag, d.span.start, t, fallback), fragment_message(d.message))
+    return node, frag
+
+
+class Remapper:
+    """Gives the nodes a fragment parse made real spans and hygiene
+    contexts (decisions D-184, D-185): a node whose tokens the caller wrote
+    (all inside ``call``) spans them; any other one spans ``call`` with an
+    ``ExpansionLink`` to its first macro-made token.  ``exp`` is the
+    expansion (stamped on calls); ``by_id`` every expansion by id - 1, so
+    a token another macro's ``quote`` made and passed in through an
+    argument is that macro's (in the link, and for an ``unsafe`` block or
+    fn it starts: D-184, D-188)."""
+
+    def __init__(self, frag: Fragment, exp: Expansion, by_id: "list[Expansion] | None" = None):
+        self.frag = frag
+        self.exp = exp
+        self.by_id = by_id
+        self.call = exp.call
+        n = len(frag.flat)
+        self.made: list[bool] = []
+        self.count: list[int] = [0]
+        c = 0
+        for f in frag.flat:
+            m = not inside(f.real, self.call)
+            self.made.append(m)
+            if m:
+                c += 1
+            self.count.append(c)
+        self.next_made: list[int] = [n] * (n + 1)
+        i = n - 1
+        while i >= 0:
+            if self.made[i]:
+                self.next_made[i] = i
+            else:
+                self.next_made[i] = self.next_made[i + 1]
+            i -= 1
+        self.seen: set = set()
+
+    def slots(self, sp: Span) -> tuple[int, int]:
+        n = len(self.frag.flat)
+        lo = sp.start // 2
+        hi = (sp.end + 1) // 2
+        if lo >= n:
+            lo = n - 1
+        if lo < 0:
+            lo = 0
+        if hi <= lo:
+            hi = lo + 1
+        if hi > n:
+            hi = n
+        return lo, hi
+
+    def span(self, sp: Span) -> Span:
+        if sp.file is not self.frag.src or len(self.frag.flat) == 0:
+            return sp
+        lo, hi = self.slots(sp)
+        flat = self.frag.flat
+        if self.count[hi] - self.count[lo] == 0:
+            a = flat[lo].real
+            b = flat[hi - 1].real
+            if a.file is b.file and b.end >= a.start:
+                return Span(a.file, a.start, b.end)
+            return a
+        j = self.next_made[lo]
+        if j >= hi:
+            j = lo
+        origin = strip_link(flat[j].real)
+        return Span(self.call.file, self.call.start, self.call.end, ExpansionLink(self.exp_at(j).macro, origin))
+
+    def opt(self, sp: Span | None) -> Span | None:
+        if sp is None:
+            return None
+        return self.span(sp)
+
+    def exp_at(self, i: int) -> Expansion:
+        """The expansion whose ``quote`` made the token of slot ``i`` -- by
+        its hygiene context, so a token an enclosing macro wrote and passed
+        in is the enclosing macro's -- else this one."""
+        if self.by_id is None or i < 0 or i >= len(self.frag.flat):
+            return self.exp
+        f = self.frag.flat[i]
+        if f.role != 0 or not isinstance(f.tree, MTok):
+            return self.exp
+        k = ctx_id(f.tree.ctx)
+        if k <= 0 or k > len(self.by_id):
+            return self.exp
+        e = self.by_id[k - 1]
+        if e.kind == "gensym" and e.parent is not None:
+            return e.parent  # a gensym name: made by the macro that asked for it
+        if e.kind != "macro":
+            return self.exp
+        return e
+
+    def made_at(self, sp: Span) -> bool:
+        """The first token of ``sp`` is macro-made."""
+        if sp.file is not self.frag.src or len(self.frag.flat) == 0:
+            return False
+        lo, _hi = self.slots(sp)
+        return self.made[lo]
+
+    def hyg_at(self, offset: int) -> int:
+        """The hygiene id of the token at the virtual ``offset``."""
+        m = self.frag.slot_tok(offset)
+        if m is None:
+            return 0
+        return ctx_id(m.ctx)
+
+    def token(self, tok: object) -> object:
+        """A copy of a lexer token with its span remapped."""
+        if not isinstance(tok, Token):
+            return tok
+        t2 = Token(kind=tok.kind, text=tok.text, span=self.span(tok.span), value=tok.value, nl_before=tok.nl_before,
+                   doc=tok.doc, suffix=tok.suffix, is_byte=tok.is_byte, is_raw=tok.is_raw, escaped=tok.escaped,
+                   invisible=tok.invisible)
+        return t2
+
+    def errors(self, errs: list) -> None:
+        for d in errs:
+            if isinstance(d, Diagnostic):
+                if d.span is not None:
+                    d.span = self.span(d.span)
+                for lab in d.secondary:
+                    lab.span = self.span(lab.span)
+            else:
+                d.span = self.span(d.span)
+
+    def raw(self, g: ast.RawGroup) -> None:
+        """A raw group in the expansion: the original trees between its
+        braces (with their spans and contexts) for a nested macro."""
+        sp = g.span
+        if sp.file is self.frag.src and len(self.frag.flat) > 0:
+            lo, hi = self.slots(sp)
+            inner_hi = hi - 1
+            if g.close_tok is None:
+                inner_hi = hi
+            if inner_hi < lo + 1:
+                inner_hi = lo + 1
+            g.trees = self.frag.trees_between(lo + 1, inner_hi)
+        if g.block is not None:
+            self.node(g.block)
+        self.errors(g.errors)
+        self.errors(g.struct_errors)
+        g.open_tok = self.token(g.open_tok)
+        g.close_tok = self.token(g.close_tok)
+        g.span = self.span(g.span)
+
+    def nodes(self, xs: list) -> None:
+        for x in xs:
+            self.node(x)
+
+    def node(self, n: object) -> None:
+        """Remap ``n`` and everything under it, once."""
+        if n is None or not isinstance(n, ast.Node):
+            return
+        if n in self.seen:
+            return
+        self.seen.add(n)
+        if isinstance(n, ast.RawGroup):
+            self.raw(n)
+            return
+        if isinstance(n, ast.Name):
+            n.hygiene = self.hyg_at(n.span.start)
+        elif isinstance(n, ast.BindPat):
+            n.hygiene = self.hyg_at(n.span.start)
+        elif isinstance(n, ast.Var):
+            n.hygiene = self.hyg_at(n.name_span.start)
+            n.name_span = self.span(n.name_span)
+        elif isinstance(n, ast.Param):
+            n.hygiene = self.hyg_at(n.name_span.start)
+            n.name_span = self.span(n.name_span)
+        elif isinstance(n, ast.Capture):
+            n.hygiene = self.hyg_at(n.span.end - 1)
+        elif isinstance(n, ast.Call) or isinstance(n, ast.StructLit):
+            n.expansion = self.exp.id
+        elif isinstance(n, ast.StructType) or isinstance(n, ast.EnumType):
+            n.hygiene = self.hyg_at(n.span.start)
+        elif isinstance(n, ast.Block):
+            if n.is_unsafe and self.made_at(n.span):
+                n.macro_origin = self.exp_at(self.slots(n.span)[0])
+            n.end_span = self.span(n.end_span)
+        elif isinstance(n, ast.FnDecl):
+            n.hygiene = self.hyg_at(n.name_span.start)
+            if n.unsafe_span is not None:
+                if self.made_at(n.unsafe_span):
+                    n.macro_origin = self.exp_at(self.slots(n.unsafe_span)[0])
+                n.unsafe_span = self.span(n.unsafe_span)
+            n.name_span = self.span(n.name_span)
+        elif isinstance(n, ast.ConstDecl):
+            n.hygiene = self.hyg_at(n.name_span.start)
+            n.name_span = self.span(n.name_span)
+        elif isinstance(n, ast.FieldDecl) or isinstance(n, ast.VariantDecl):
+            n.name_span = self.span(n.name_span)
+        elif isinstance(n, ast.Field) or isinstance(n, ast.FieldInit) or isinstance(n, ast.FieldPat):
+            n.name_span = self.span(n.name_span)
+        elif isinstance(n, ast.Binary) or isinstance(n, ast.Assign):
+            if isinstance(n, ast.Binary) and n.op_span is not None:
+                n.hygiene = self.hyg_at(n.op_span.start)
+            n.op_span = self.opt(n.op_span)
+        elif isinstance(n, ast.ImportDecl):
+            segs: list[Span] = []
+            for sp in n.seg_spans:
+                segs.append(self.span(sp))
+            n.seg_spans = segs
+            n.alias_span = self.opt(n.alias_span)
+        elif isinstance(n, ast.Quote):
+            n.open_span = self.span(n.open_span)
+            n.close_span = self.span(n.close_span)
+        elif isinstance(n, ast.QuoteTok):
+            n.tok = self.token(n.tok)
+        elif isinstance(n, ast.QuoteGroup):
+            n.open_tok = self.token(n.open_tok)
+            n.close_tok = self.token(n.close_tok)
+        elif isinstance(n, ast.QuoteRepeat):
+            n.open_span = self.span(n.open_span)
+            n.close_span = self.span(n.close_span)
+        for c in ast_kids(n):
+            self.node(c)
+        n.span = self.span(n.span)
+
+
+def ast_kids(n: ast.Node) -> list:
+    """Every node directly under ``n`` (in any position), for ``Remapper``."""
+    out: list = []
+    if isinstance(n, ast.Item):
+        for a in n.attrs:
+            out.append(a)
+    if isinstance(n, ast.Attribute) or isinstance(n, ast.BuiltinCall):
+        for x in n.args:
+            out.append(x)
+        for kw in n.kwargs:
+            out.append(kw[1])
+        return out
+    if isinstance(n, ast.Module):
+        for a in n.attrs:
+            out.append(a)
+        for it in n.items:
+            out.append(it)
+        return out
+    if isinstance(n, ast.FnDecl):
+        for p in n.params:
+            out.append(p)
+        out.append(n.ret)
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.Param):
+        out.append(n.ty)
+        return out
+    if isinstance(n, ast.ConstDecl):
+        out.append(n.ty)
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.ExternBlock):
+        for f in n.fns:
+            out.append(f)
+        return out
+    if isinstance(n, ast.TestDecl) or isinstance(n, ast.ComptimeItem):
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.MacroItem):
+        out.append(n.expr)
+        return out
+    if isinstance(n, ast.DotName):
+        if n.elems is not None:
+            for x in n.elems:
+                out.append(x)
+        return out
+    if isinstance(n, ast.Field):
+        out.append(n.base)
+        return out
+    if isinstance(n, ast.Index):
+        out.append(n.base)
+        out.append(n.index)
+        return out
+    if isinstance(n, ast.SliceExpr):
+        out.append(n.base)
+        out.append(n.lo)
+        out.append(n.hi)
+        return out
+    if isinstance(n, ast.Call):
+        out.append(n.callee)
+        for x in n.args:
+            out.append(x)
+        return out
+    if isinstance(n, ast.Unary) or isinstance(n, ast.Try):
+        out.append(n.operand)
+        return out
+    if isinstance(n, ast.Binary):
+        out.append(n.lhs)
+        out.append(n.rhs)
+        return out
+    if isinstance(n, ast.Cast):
+        out.append(n.expr)
+        out.append(n.ty)
+        return out
+    if isinstance(n, ast.StructLit):
+        out.append(n.ty)
+        for fi in n.fields:
+            out.append(fi)
+        out.append(n.raw)
+        return out
+    if isinstance(n, ast.FieldInit):
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.ArrayLit) or isinstance(n, ast.Tuple):
+        for x in n.elems:
+            out.append(x)
+        return out
+    if isinstance(n, ast.Paren):
+        out.append(n.inner)
+        return out
+    if isinstance(n, ast.Block):
+        for st in n.stmts:
+            out.append(st)
+        out.append(n.tail)
+        return out
+    if isinstance(n, ast.If):
+        out.append(n.cond)
+        out.append(n.then)
+        out.append(n.else_)
+        return out
+    if isinstance(n, ast.MatchArm):
+        out.append(n.pattern)
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.Match):
+        out.append(n.scrutinee)
+        for arm in n.arms:
+            out.append(arm)
+        return out
+    if isinstance(n, ast.While):
+        out.append(n.cond)
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.For):
+        out.append(n.pattern)
+        out.append(n.iter)
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.Loop):
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.Break) or isinstance(n, ast.Return):
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.Closure):
+        for cap in n.captures:
+            out.append(cap)
+        for p in n.params:
+            out.append(p)
+        out.append(n.ret)
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.Quote):
+        for p in n.parts:
+            out.append(p)
+        return out
+    if isinstance(n, ast.QuoteGroup) or isinstance(n, ast.QuoteRepeat):
+        for p in n.parts:
+            out.append(p)
+        return out
+    if isinstance(n, ast.QuoteSplice):
+        out.append(n.expr)
+        return out
+    if isinstance(n, ast.FieldDecl):
+        out.append(n.ty)
+        return out
+    if isinstance(n, ast.StructType) or isinstance(n, ast.UnionType):
+        for a in n.attrs:
+            out.append(a)
+        for fd in n.fields:
+            out.append(fd)
+        for d in n.decls:
+            out.append(d)
+        return out
+    if isinstance(n, ast.VariantDecl):
+        out.append(n.payload)
+        return out
+    if isinstance(n, ast.EnumType):
+        for a in n.attrs:
+            out.append(a)
+        out.append(n.tag_ty)
+        for v in n.variants:
+            out.append(v)
+        for d in n.decls:
+            out.append(d)
+        return out
+    if isinstance(n, ast.PtrType):
+        out.append(n.pointee)
+        return out
+    if isinstance(n, ast.ArrayType):
+        out.append(n.length)
+        out.append(n.elem)
+        return out
+    if isinstance(n, ast.SliceType):
+        out.append(n.elem)
+        return out
+    if isinstance(n, ast.OptionalType):
+        out.append(n.inner)
+        return out
+    if isinstance(n, ast.ErrorUnionType):
+        out.append(n.error)
+        out.append(n.ok)
+        return out
+    if isinstance(n, ast.FnTypeExpr):
+        for x in n.params:
+            out.append(x)
+        out.append(n.ret)
+        return out
+    if isinstance(n, ast.Let):
+        out.append(n.pattern)
+        out.append(n.ty)
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.Var):
+        out.append(n.ty)
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.Assign):
+        out.append(n.target)
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.ExprStmt):
+        out.append(n.expr)
+        return out
+    if isinstance(n, ast.Defer):
+        out.append(n.body)
+        return out
+    if isinstance(n, ast.ConstStmt):
+        out.append(n.decl)
+        return out
+    if isinstance(n, ast.LitPat):
+        out.append(n.value)
+        return out
+    if isinstance(n, ast.EnumPat):
+        out.append(n.path)
+        out.append(n.sub)
+        return out
+    if isinstance(n, ast.StructPat):
+        out.append(n.path)
+        for fp in n.fields:
+            out.append(fp)
+        return out
+    if isinstance(n, ast.FieldPat):
+        out.append(n.pattern)
+        return out
+    if isinstance(n, ast.TuplePat):
+        for p in n.elems:
+            out.append(p)
+        return out
+    if isinstance(n, ast.OrPat):
+        for p in n.alts:
+            out.append(p)
+        return out
+    return out

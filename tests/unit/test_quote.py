@@ -41,10 +41,11 @@ def const_value(test: unittest.TestCase, text: str, name: str) -> resolve.ConstV
 
 
 def tokens_of_text(text: str, path: str = "x.charmi") -> macros.MTokens:
-    """A ``Tokens`` value of the tokens of ``text`` (no groups: flat)."""
+    """A ``Tokens`` value of the tokens of ``text`` (no groups: flat; the
+    lexer's raw brace groups of phase 4f are flattened back)."""
     src = SourceFile(path, text)
     d = Diagnostics()
-    toks = lex(src, d)
+    toks = parser.flatten_groups(lex(src, d))[0]
     trees: list = []
     for t in toks:
         if t.kind != "eof":

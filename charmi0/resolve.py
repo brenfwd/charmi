@@ -114,6 +114,19 @@ class Symbol:
         self.module: ModuleScope | None = None
         self.is_pub = False
         self.pub_package = False
+        # Phase 4f (decisions D-183): an item a module-level macro call
+        # generated (also found by the names of its macro's code).
+        self.generated = False
+        # ... under a `std.meta.gensym` name: kept under ``hkey(name, N)``,
+        # shown as ``name``.
+        self.gensym = 0
+        # The qualified name its link name spells instead of ``qual_name``
+        # (``link_name``): ``hkey(qual, N)`` for a gensym item and
+        # ``<owner link base>.<name>`` for the members of a type bound to a
+        # gensym name (``types.StructType.link_base``), so they can never
+        # meet another function's link name (``#`` is no identifier
+        # character; phase 4f, decisions D-185).
+        self.link_qual: str | None = None
         if isinstance(decl, ast.Item):
             self.is_pub = decl.is_pub
             self.pub_package = decl.pub_package
@@ -351,6 +364,10 @@ class ItemImportSymbol(Symbol):
         self.item = item
         self.from_module: ModuleScope | None = None
         self.target: Symbol | None = None
+        # Phase 4f (decisions D-183): the item is not declared in the target,
+        # which has module-level macro calls -- bound by sema once they are
+        # expanded (``Checker.bind_pending_imports``).
+        self.pending = False
 
 
 class ErrorSymbol(Symbol):
@@ -445,15 +462,17 @@ class ModuleScope:
 
     def define(self, sym: Symbol, diags: Diagnostics) -> bool:
         """Add the declaration ``sym``; report N002 and return False on a
-        duplicate."""
+        duplicate.  A generated item with a ``gensym`` name (phase 4f) is
+        kept under ``hkey(name, N)``, apart from every other name."""
         if not check_item_name(sym.name, sym.name_span, diags):
             return False
-        prev = self.lookup(sym.name)
+        key = hkey(sym.name, sym.gensym)
+        prev = self.lookup(key)
         if prev is not None:
             report_duplicate(sym.name, sym.name_span, prev.name_span, diags)
             return False
         sym.module = self
-        self.symbols[sym.name] = sym
+        self.symbols[key] = sym
         self.order.append(sym)
         return True
 
@@ -515,12 +534,33 @@ class ModuleGraph:
         return os.path.realpath(found[0][1]) == ms.real_path
 
 
+def hkey(name: str, hygiene: int) -> str:
+    """The key a local binding is kept under (phase 4f, spec 6.4 "Hygiene",
+    decisions D-185): its name for code the user wrote, ``name#N`` for a
+    name made in the hygiene context N (an expansion or a ``gensym``), so a
+    macro's ``let tmp`` neither captures nor is captured by a caller's
+    ``tmp`` (``#`` never occurs in an identifier)."""
+    if hygiene == 0:
+        return name
+    return name + "#" + str(hygiene)
+
+
+def hkey_name(key: str) -> str:
+    """The name a ``hkey`` key shows in messages: ``tmp`` for ``tmp#3``."""
+    k = key.find("#")
+    if k < 0:
+        return key
+    return key[:k]
+
+
 class LocalScope:
     """A block scope inside a function body.
 
     Entries are ``hir.HLocal`` (bindings) or ``ConstValue`` (local ``const``).
     Redefining a name in the same scope shadows the earlier binding (``let x
-    = 1`` then ``let x = x +% 1``).
+    = 1`` then ``let x = x +% 1``).  Keys are ``hkey(name, hygiene)`` (phase
+    4f): bindings, comptime parameters and local ``const`` declarations are
+    all hygienic (decisions D-185).
     """
 
     def __init__(self, parent: "LocalScope | None"):
@@ -730,6 +770,8 @@ def link_name(sym: Symbol) -> str:
         qual = sym.qual_name
     # A member of a constructed type is named after its call (`Pair(i32,
     # u8).swap`); link names spell it without spaces (decisions D-147).
+    if sym.link_qual is not None:
+        qual = sym.link_qual  # a `gensym` name or a member of its type (phase 4f, D-185)
     qual = qual.replace(", ", ",").replace(" ", ".")
     return "charmi." + prefix + qual
 
@@ -1177,7 +1219,9 @@ def bind_item_import(ms: ModuleScope, plan: ImportPlan, diags: Diagnostics) -> N
     if target is not None:
         found = target.lookup(item)
         item_span = decl.seg_spans[len(decl.seg_spans) - 1] if len(decl.seg_spans) > 0 else decl.span
-        if found is None:
+        if found is None and has_macro_items(target):
+            isym.pending = True  # a macro item may generate it (phase 4f, D-183)
+        elif found is None:
             help = None
             for other in target.module.items:
                 if isinstance(other, ast.ImportDecl) and not other.star and import_name(other) == item:
@@ -1213,6 +1257,13 @@ def bind_item_import(ms: ModuleScope, plan: ImportPlan, diags: Diagnostics) -> N
         conflict_error(name, decl.span, first.decl.span, "another import", diags)
         return
     ms.item_imports[name] = isym
+
+
+def has_macro_items(ms: ModuleScope) -> bool:
+    for it in ms.module.items:
+        if isinstance(it, ast.MacroItem):
+            return True
+    return False
 
 
 def report_private(sym: Symbol, target: ModuleScope, span: Span, diags: Diagnostics) -> None:

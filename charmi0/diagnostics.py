@@ -74,13 +74,34 @@ class SourceFile:
         return self.text[start:end]
 
 
+class ExpansionLink:
+    """Where a token a macro made came from (phase 4f, decisions D-184): a
+    span inside a macro expansion is the outermost caller-written call's,
+    with this link -- the macro's qualified name and ``origin``, the token's
+    own span (a ``quote`` token in the macro's definition, or the
+    ``std.meta.lit`` / ``ident`` / ``gensym`` call that made it).  A
+    diagnostic whose primary span has one gets a secondary label at
+    ``origin`` and the note "in this expansion of `m`"."""
+
+    def __init__(self, macro: str, origin: "Span"):
+        self.macro = macro
+        self.origin = origin
+
+    def __repr__(self) -> str:
+        return f"<expansion of {self.macro}>"
+
+
 @dataclass(frozen=True)
 class Span:
-    """Half-open character range [start, end) in ``file``."""
+    """Half-open character range [start, end) in ``file``.  ``expansion``
+    (phase 4f, decisions D-184): set on the span of code a macro made --
+    then the range is the outermost caller-written call's -- else None.  It
+    takes no part in equality or hashing."""
 
     file: SourceFile
     start: int
     end: int
+    expansion: ExpansionLink | None = None
 
     @property
     def line(self) -> int:
@@ -310,6 +331,7 @@ class Diagnostics:
             help=help,
         )
         d.precheck = self.precheck_depth > 0
+        link_expansion(d)
         self.items.append(d)
         if self.limit_suspended == 0 and self.error_count() >= MAX_ERRORS:
             raise TooManyErrors()
@@ -395,6 +417,21 @@ class Diagnostics:
             elif warned != "":
                 out.append(f"warning: {warned}\n")
         return "".join(out)
+
+
+def link_expansion(d: Diagnostic) -> None:
+    """A diagnostic at code a macro made (its primary span has an
+    ``ExpansionLink``, phase 4f, decisions D-184): a secondary label at the
+    token's origin and the note naming the macro, once."""
+    if d.span is None or d.span.expansion is None:
+        return
+    link = d.span.expansion
+    note = f"in this expansion of `{link.macro}`"
+    for n in d.notes:
+        if n == note:
+            return
+    d.secondary.append(Label(link.origin, f"`{link.macro}` made this code"))
+    d.notes.append(note)
 
 
 # Phase 4b (decisions D-148, D-150): the instance notes and the generic

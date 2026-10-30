@@ -79,6 +79,7 @@ import sys
 from . import hir
 from . import macros as MC
 from . import types as T
+from . import lexer as LX
 from .diagnostics import Diagnostics, Label, Span
 from .lexer import Token
 
@@ -692,7 +693,7 @@ class Evaluator:
             "ast.as_binary": self.meta_ast_member, "ast.as_field": self.meta_ast_member,
             "ast.to_tokens": self.meta_ast_member, "meta.lit": self.meta_lit,
             "meta.ast.lit": self.meta_ast_lit, "meta.ast.binary": self.meta_ast_binary,
-            "meta.ast.field": self.meta_ast_field,
+            "meta.ast.field": self.meta_ast_field, "meta.ident": self.meta_ident, "meta.gensym": self.meta_gensym,
         }
         self.binop_table: dict = {
             "add": self.op_arith, "sub": self.op_arith, "mul": self.op_arith,
@@ -2848,6 +2849,49 @@ class Evaluator:
                                   "`bool` or a UTF-8 `[]u8` (decisions D-173)")
         return MC.tokens_of([tree], e.span)
 
+    def ident_name(self, e: hir.HMeta, v: object, what: str) -> str | None:
+        """The identifier text ``std.meta.ident`` / ``gensym`` takes (M004
+        for bytes that are no identifier)."""
+        data: bytes | None = None
+        if isinstance(v, VSlice):
+            data = slice_bytes(v)
+        elif isinstance(v, VRef):
+            data = slice_bytes(self.slice_of(v))
+        text = ""
+        if data is not None:
+            text = data.decode("utf-8", "replace")
+        ok = len(text) > 0 and text not in LX.KEYWORDS and LX.is_ident_start(text[0])
+        for c in text:
+            if not LX.is_ident_char(c):
+                ok = False
+        if not ok:
+            self.fail("M004", f"`std.meta.{what}` needs an identifier, not `{text}`", e.span, "not an identifier",
+                      help="an identifier is `[A-Za-z_][A-Za-z0-9_]*` and no keyword (spec 2, decisions D-185)")
+            return None
+        return text
+
+    def meta_ident(self, e: hir.HMeta, vals: list) -> object:
+        """``std.meta.ident("name")`` (spec 6.4 "Hygiene", decisions D-185):
+        an identifier with the hygiene context of the call being expanded --
+        deliberate capture of (and by) the caller's names."""
+        text = self.ident_name(e, vals[0], "ident")
+        if text is None:
+            return VOID
+        ctx = self.host.ident_ctx()
+        tok = Token(kind="ident", text=text, span=e.span, value=None, nl_before=False)
+        return MC.MTok(tok, ctx)
+
+    def meta_gensym(self, e: hir.HMeta, vals: list) -> object:
+        """``std.meta.gensym("tmp")`` (decisions D-185): an identifier
+        ``tmp`` with a fresh hygiene context of its own, numbered in
+        expansion order."""
+        text = self.ident_name(e, vals[0], "gensym")
+        if text is None:
+            return VOID
+        ctx = self.host.gensym_ctx(text, e.span)
+        tok = Token(kind="ident", text=text, span=e.span, value=None, nl_before=False)
+        return MC.MTok(tok, ctx)
+
     def parsed_expr(self, t: MC.MTokens, e: hir.HMeta) -> object:
         """``t`` parsed as an `Expr` (built well formed by the caller)."""
         if not self.charge_walk(t, e.span):
@@ -2994,6 +3038,24 @@ class Evaluator:
             if data is not None:
                 msg = data.decode("utf-8", "replace")
             return self.fail("C011", msg, e.span, "`@compile_error` evaluated here")
+        if name == "compile_error_at":
+            # Phase 4f (spec 6.4 "Errors from macros", decisions D-188): C011
+            # at the span comptime code computed.
+            at = args[0]
+            m2 = args[1]
+            data2: bytes | None = None
+            if isinstance(m2, VSlice):
+                data2 = slice_bytes(m2)
+            elif isinstance(m2, VRef):
+                data2 = slice_bytes(self.slice_of(m2))
+            msg2 = "?"
+            if data2 is not None:
+                msg2 = data2.decode("utf-8", "replace")
+            where = e.span
+            if isinstance(at, Span):
+                where = at
+            return self.fail("C011", msg2, where, "reported here by `@compile_error_at`",
+                             secondary=[Label(e.span, "`@compile_error_at` called here")])
         if name == "set_eval_quota":
             n = args[0]
             assert isinstance(n, int)

@@ -302,10 +302,12 @@ class Items(unittest.TestCase):
     def test_macro_item(self):
         it = parse_ok(self, "ensure({ len <= 4096 }, { error.TooLong })").items[0]
         assert isinstance(it, ast.MacroItem)
-        self.assertEqual(
-            sexp(it.expr),
-            "(call ensure (block (tail (<= len 4096))) (block (tail (. error TooLong))))",
-        )
+        # Phase 4f (decisions D-181): a whole `{ ... }` argument is a raw
+        # group, with its block parse kept for sema's block reading.
+        self.assertEqual(sexp(it.expr), "(call ensure (rawgroup 3) (rawgroup 3))")
+        assert isinstance(it.expr, ast.Call) and isinstance(it.expr.args[0], ast.RawGroup)
+        self.assertEqual(sexp(it.expr.args[0].block), "(block (tail (<= len 4096)))")
+        self.assertEqual(sexp(it.expr.args[1].block), "(block (tail (. error TooLong)))")
         mod, diags = parse_text("foo\nfn ok() {}")
         self.assertEqual(codes(diags), [("S008", 1)])
         self.assertEqual(len(mod.items), 1)
@@ -567,7 +569,7 @@ class Postfix(unittest.TestCase):
             ("xs[..]", "(slice xs _ _)"), ("f()?", "(? (call f))"), ("r.read_u8()?", "(? (call (. r read_u8)))"),
             ("a.b(c)[d].e?", "(? (. (index (call (. a b) c) d) e))"), ("T.linear", "(. T linear)"),
             ("x.type", "(. x type)"), ("f()()", "(call (call f))"), ("xs[i + 1..j]", "(slice xs (+ i 1) j)"),
-            ("Ok({})", "(call Ok (block))"),
+            ("Ok({})", "(call Ok (rawgroup 0))"),  # a raw group, read as a block by sema (D-181)
         ]
         for text, want in cases:
             with self.subTest(text=text):
@@ -617,8 +619,11 @@ class Postfix(unittest.TestCase):
         self.assertEqual([c for c, _ in codes(diags)], ["S001"])
 
     def test_struct_literal_lookahead(self):
-        # `{` not followed by a field list is not a struct literal (D-039)
+        # `{` not followed by a field list is not a struct literal (D-039):
+        # it starts a block of its own, on the same line too (a paren-less
+        # macro call needs the struct-literal shape, decisions D-190)
         self.assertEqual(body(self, "x { 1 }"), "(block x (tail (block (tail 1))))")
+        self.assertEqual(body(self, "x\n{ 1 }"), "(block x (tail (block (tail 1))))")
 
 
 class ControlFlow(unittest.TestCase):
@@ -1227,6 +1232,126 @@ class DebugEntryPoint(unittest.TestCase):
         self.assertGreater(len(text.split("\n")), 3)
         # pretty output has the same atoms as the flat form
         self.assertEqual(" ".join(text.split()), sexp(mod))
+
+
+# ---------------------------------------------------------------------------
+# Raw brace groups (spec 6.4; phase 4f, decisions D-180, D-181)
+
+
+class RawGroupParseTests(unittest.TestCase):
+    def test_each_position(self):
+        # a whole call argument, after `(` and after `,`
+        e = expr("f({ a b }, x, { c })")
+        assert isinstance(e, ast.Call)
+        self.assertIsInstance(e.args[0], ast.RawGroup)
+        self.assertIsInstance(e.args[2], ast.RawGroup)
+        self.assertFalse(e.trailing_group)
+        # a trailing group after a call's `)`
+        self.assertEqual(E("html() { <div> }"), "(call trailing html (rawgroup 3))")
+        self.assertEqual(E("f(x) { y + 1 }"), "(call trailing f x (rawgroup 3))")
+        # a paren-less call after a name or a path needs the struct-literal
+        # shape (ordinary tokens, D-190); without it `{` starts a block
+        self.assertEqual(E("make { a: 1 2 }"), "(call paren-less make (rawgroup 4))")
+        self.assertEqual(E("m.make { a, b c }"), "(call paren-less (. m make) (rawgroup 4))")
+        _, diags = parse_text("fn f() { m { a: # } }")
+        self.assertEqual(codes(diags), [("S006", 1)])  # ordinary tokens: rule 6 is for argument groups
+        self.assertEqual(body(self, "make { 1 }"), "(block make (tail (block (tail 1))))")
+
+    def test_block_parse_is_kept_for_the_block_reading(self):
+        e = expr("f({ let y = 1\n y })")
+        assert isinstance(e, ast.Call) and isinstance(e.args[0], ast.RawGroup)
+        self.assertEqual(sexp(e.args[0].block), "(block (let y _ 1) (tail y))")
+        self.assertEqual(e.args[0].errors, [])
+        # a DSL that is no block: no block, its errors kept silently
+        mod, diags = parse_text("fn m() { html() { <div>@#</div> } }")
+        self.assertEqual(codes(diags), [])
+        fn = mod.items[0]
+        assert isinstance(fn, ast.FnDecl) and fn.body is not None and fn.body.tail is not None
+        call = fn.body.tail
+        assert isinstance(call, ast.Call)
+        raw = call.args[0]
+        assert isinstance(raw, ast.RawGroup)
+        self.assertIsNone(raw.block)
+        self.assertTrue(len(raw.errors) > 0)
+
+    def test_a_group_that_is_no_whole_argument_is_a_block(self):
+        self.assertEqual(E("f({ a } + 1)"), "(call f (+ (block (tail a)) 1))")
+
+    def test_heads_are_unchanged(self):
+        self.assertEqual(E("if f() { a }"), "(if (call f) (block (tail a)))")
+        self.assertEqual(E("while g(x) { a }"), "(while (call g x) (block (tail a)))")
+        self.assertEqual(E("match f() { _ => 1 }"), "(match (call f) (arm _ 1))")
+        self.assertEqual(E("for x in f() { a }"), "(for x (call f) (block (tail a)))")
+
+    def test_next_line_brace_is_two_statements(self):
+        self.assertEqual(body(self, "f()\n{ a }"), "(block (call f) (tail (block (tail a))))")
+        self.assertEqual(body(self, "x\n{ a }"), "(block x (tail (block (tail a))))")
+
+    def test_struct_literals_keep_their_raw_group(self):
+        e = expr("List(u8) { len: 0 }")
+        assert isinstance(e, ast.StructLit)
+        self.assertEqual(sexp(e), "(structlit (call List u8) (len 0))")
+        self.assertIsNotNone(e.raw)
+        e2 = expr("P { x: 1 }")
+        assert isinstance(e2, ast.StructLit)
+        self.assertEqual(sexp(e2), "(structlit P (x 1))")
+        self.assertIsNotNone(e2.raw)
+        # the struct-literal shape that is no struct-literal body: a call,
+        # with the struct literal's errors kept for a non-macro callee
+        e3 = expr("P { x: 1 2 }")
+        assert isinstance(e3, ast.Call) and e3.paren_less
+        raw = e3.args[0]
+        assert isinstance(raw, ast.RawGroup)
+        self.assertTrue(len(raw.struct_errors) > 0)
+
+    def test_spec_packet_example_parses_verbatim(self):
+        text = (
+            "const Handshake = packet {\n"
+            "    protocol: VarInt,\n"
+            "    address: String { max: 255 },     // nested pair: no escaping needed\n"
+            "    port: u16,\n"
+            "    note: Doc { \\} is a lone brace },   // escaped, does not end the group\n"
+            "}\n")
+        mod = parse_ok(self, text)
+        c = mod.items[0]
+        assert isinstance(c, ast.ConstDecl)
+        # `Doc { \} .. }` is no struct literal, so neither is the whole: the
+        # paren-less call `packet({ .. })` of ordinary tokens (D-190)
+        assert isinstance(c.value, ast.Call) and c.value.paren_less
+        raw = c.value.args[0]
+        assert isinstance(raw, ast.RawGroup)
+        self.assertEqual([t.text for t in raw.tokens][0:3], ["protocol", ":", "VarInt"])
+        self.assertEqual(raw.tokens[len(raw.tokens) - 2].text, "}")
+        self.assertTrue(len(raw.struct_errors) > 0)
+
+    def test_module_level_macro_items(self):
+        mod = parse_ok(self, "make { a }\nmake2() { b }\nmake3({ c })\nmake4 { a: 1 2 }")
+        self.assertEqual([type(it).__name__ for it in mod.items], ["MacroItem"] * 4)
+        _, diags = parse_text("pub make()")
+        self.assertEqual(codes(diags), [("S008", 1)])
+
+    def test_type_positions_take_no_group(self):
+        mod = parse_ok(self, "fn f() List(u8) { 1 }")
+        fn = mod.items[0]
+        assert isinstance(fn, ast.FnDecl) and fn.body is not None
+        self.assertEqual(sexp(fn.ret), "(call List u8)")
+
+    def test_tokens_dump_prints_groups(self):
+        import io
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from charmi0 import parser as P
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "g.charmi")
+        with open(path, "w") as f:
+            f.write("f({ a f({ b }) })\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            P.main([path, "--tokens"])
+        out = buf.getvalue()
+        self.assertIn("group 5 tokens", out)  # `a f ( { b } )`: the nested group is one token
+        self.assertIn("end-group", out)
 
 
 if __name__ == "__main__":

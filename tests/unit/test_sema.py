@@ -1885,7 +1885,8 @@ class UnsupportedTests(SemaTestCase):
         # the comptime allocator builtins -- check (decisions D-137, D-142);
         # since phase 4c so do `comptime if` / `comptime for` (D-155,
         # D-156), since 4d `@embed_file` (here of a missing file: C004,
-        # D-163); `@compile_error_at` (4f) stays T015.
+        # D-163), since 4f `@compile_error_at` -- comptime code only, so
+        # C008 in run-time code (D-188).
         self.expect("""
             fn zeros(comptime n: usize) [n]u8 { [0] ** n }
             fn f() void {
@@ -1893,7 +1894,7 @@ class UnsupportedTests(SemaTestCase):
                 let z = zeros(3)
                 comptime for i in 0..3 { }
                 let e = @embed_file("no_such_embedded_file.txt")   // <- C004
-                @compile_error_at(e, "m")                // <- T015
+                @compile_error_at(e, "m")                // <- C008
             }
             """)
 

@@ -21,6 +21,15 @@ Conventions:
 * Plain classes (not dataclasses with defaults order issues) are avoided:
   every node is a ``@dataclass(eq=False)`` so nodes hash by identity and may be
   used as dict keys by later stages.
+* Macro expansions (phase 4f, decisions D-180..D-189): the code a macro
+  returns is parsed into ordinary nodes whose spans are real -- a token the
+  caller wrote keeps its span, a macro-made one has the span of the
+  outermost caller-written call with an expansion link
+  (``diagnostics.Span.expansion``).  ``hygiene`` (on ``Name``, ``BindPat``,
+  ``Var``, ``Param``, ``Capture``) is the hygiene context of the binding
+  or name: 0 for code the user wrote, else the id of the expansion (or
+  ``gensym``) whose context the identifier carries; ``Call.expansion`` the
+  expansion a call was spliced from (its nesting depth, M003).
 """
 
 from __future__ import annotations
@@ -69,6 +78,7 @@ class Param(Node):
     name_span: Span
     ty: "Expr"
     is_comptime: bool = False
+    hygiene: int = 0  # phase 4f: the context of a macro-made name (decisions D-185)
 
 
 @dataclass(eq=False)
@@ -82,6 +92,15 @@ class FnDecl(Item):
     is_extern: bool = False
     is_variadic: bool = False  # trailing `...` in params (extern only)
     abi: str | None = None  # "c" for extern fns
+    # Phase 4f (decisions D-188): the `unsafe` keyword; for an `unsafe fn` a
+    # macro's `quote` made, the expansion (``macros.Expansion``) it came
+    # from, for `charmi audit` (``hir.HFunction.macro_origin``).
+    unsafe_span: Span | None = None
+    macro_origin: object = None
+    # Phase 4f (decisions D-185): the hygiene context of the name, set for
+    # an item a macro generated; a `gensym` name keeps the item apart from
+    # every other item named alike.
+    hygiene: int = 0
 
 
 @dataclass(eq=False)
@@ -90,6 +109,7 @@ class ConstDecl(Item):
     name_span: Span
     ty: "Expr | None"
     value: "Expr"
+    hygiene: int = 0  # as for ``FnDecl`` (phase 4f)
 
 
 @dataclass(eq=False)
@@ -133,9 +153,13 @@ class ComptimeItem(Item):
 
 @dataclass(eq=False)
 class MacroItem(Item):
-    """A module-level macro invocation (phase 4): an ``Expr`` in item position."""
+    """A module-level macro invocation (phase 4f, spec 6.4): a ``Call`` in
+    item position (also paren-less, ``make_fns { ... }``).  Sema expands it
+    into ``expanded``, the items it generated, which join the module (for
+    tools: documentSymbol lists them under the call)."""
 
     expr: "Expr"
+    expanded: list["Item"] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -246,10 +270,40 @@ class SliceExpr(Expr):
 
 @dataclass(eq=False)
 class RawGroup(Expr):
-    """A raw ``{ ... }`` token tree in call-argument position (phase 4).
-    ``tokens`` is the list of lexer tokens between the braces."""
+    """A raw ``{ ... }`` brace group in argument position (spec 6.4; phase
+    4f, decisions D-180, D-181): a whole call argument ``f({ ... })``, a
+    trailing ``f(x) { ... }`` or paren-less ``name { ... }`` group, or the
+    body of a struct literal that may be a macro's argument
+    (``StructLit.raw``).  Sema converts it once the callee is known: a
+    ``comptime Tokens`` parameter takes ``tokens``, a ``comptime Ast(K)``
+    one their parse as ``K`` (M001), anything else the ordinary block.
+
+    * ``tokens``: the lexer tokens between the braces (nested raw groups are
+      ``group`` tokens); ``open_tok`` / ``close_tok`` the braces
+      (``close_tok`` None for an unterminated group, M002).
+    * ``block``: the tokens parsed as an ordinary block (None if that parse
+      failed); ``errors``: the diagnostics of that parse -- its syntax
+      errors and the deferred lexical errors (S003 / S004 / S006) of the
+      tokens it read as code -- which sema reports when it takes the block
+      reading.
+    * ``struct_errors``: for a group that has the struct-literal shape
+      (D-039) but is no valid struct-literal body, that parse's
+      diagnostics, reported instead when no macro takes it.
+    * ``trees``: set for a group in a macro's expansion -- the original
+      token trees (``macros.MTokens``: caller and macro spans, hygiene
+      contexts), which a nested macro receives instead of ``tokens``.
+    * ``read``: set by sema when it takes a reading of the group; one it
+      never read (code sema does not check) has its syntax checked at the
+      end (``sema.Checker.check_unread_groups``, decisions D-190)."""
 
     tokens: list
+    open_tok: object = None
+    close_tok: object = None
+    block: "Block | None" = None
+    errors: list = field(default_factory=list)
+    struct_errors: list = field(default_factory=list)
+    trees: object = None
+    read: bool = False
 
 
 @dataclass(eq=False)
@@ -257,8 +311,14 @@ class Call(Expr):
     callee: Expr
     args: list[Expr]
     # True if the last argument was written as a trailing brace group
-    # after the closing paren: `html() { ... }`.
+    # after the closing paren: `html() { ... }` (a ``RawGroup``, phase 4f).
     trailing_group: bool = False
+    # A paren-less call `packet { ... }` (the group is the only argument;
+    # ``trailing_group`` is set too).
+    paren_less: bool = False
+    # Phase 4f: the id of the macro expansion this call was spliced from (0:
+    # written by the user), which decides its expansion depth (M003).
+    expansion: int = 0
 
 
 @dataclass(eq=False)
@@ -298,6 +358,10 @@ class Binary(Expr):
     lhs: Expr
     rhs: Expr
     op_span: Span | None = None
+    # Phase 4f (decisions D-185): the hygiene context of the operator token
+    # -- a `|>` a macro's `quote` wrote has a topic `_` only its own `_`s
+    # (same context) refer to.
+    hygiene: int = 0
 
 
 @dataclass(eq=False)
@@ -310,10 +374,17 @@ class Cast(Expr):
 
 @dataclass(eq=False)
 class StructLit(Expr):
-    """``Type { a: x, b }``.  Shorthand ``b`` stores ``Name("b")`` as the value."""
+    """``Type { a: x, b }``.  Shorthand ``b`` stores ``Name("b")`` as the value.
+    ``raw`` (phase 4f, decisions D-181): the body was lexed as a raw group
+    (``name { ... }``, ``f(x) { ... }``), so when ``ty`` names a macro whose
+    remaining parameter is ``comptime Tokens`` / ``comptime Ast(K)``, sema
+    reads the whole literal as that macro's call instead; its ``errors``
+    are the deferred lexical errors of the struct reading."""
 
     ty: Expr
     fields: list["FieldInit"]
+    raw: "RawGroup | None" = None
+    expansion: int = 0  # as for ``Call`` (phase 4f)
 
 
 @dataclass(eq=False)
@@ -353,6 +424,10 @@ class Block(Expr):
     end_span: Span  # the closing `}`
     is_unsafe: bool = False
     is_comptime: bool = False
+    # Phase 4f (decisions D-188): an `unsafe` block whose keyword a macro's
+    # `quote` made: the ``macros.Expansion`` it came from (for `charmi
+    # audit`, ``hir.HBlock.macro_origin``).
+    macro_origin: object = None
 
 
 @dataclass(eq=False)
@@ -418,6 +493,7 @@ class Capture(Node):
 
     name: str
     mode: str
+    hygiene: int = 0  # phase 4f (decisions D-185)
 
 
 @dataclass(eq=False)
@@ -519,6 +595,10 @@ class StructType(Expr):
     attrs: list[Attribute] = field(default_factory=list)
     pub_destructure: bool = False
     package_destructure: bool = False
+    # Phase 4f (decisions D-185): the hygiene context of the expansion
+    # whose `quote` wrote the type (0: the user's), so a macro-made `Self`
+    # inside it names it.
+    hygiene: int = 0
 
 
 @dataclass(eq=False)
@@ -541,6 +621,7 @@ class EnumType(Expr):
     attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) enum(u8) {...}`
     pub_destructure: bool = False
     package_destructure: bool = False
+    hygiene: int = 0  # as for ``StructType`` (phase 4f)
 
 
 @dataclass(eq=False)
@@ -613,6 +694,7 @@ class Var(Stmt):
     name_span: Span
     ty: Expr | None
     value: Expr
+    hygiene: int = 0  # phase 4f (decisions D-185)
 
 
 @dataclass(eq=False)

@@ -946,12 +946,12 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [x] Reflection (3.2), `comptime if`, `comptime for`, `@compile_error`, `@This`.
 - [x] Generic linear pre-check `C003` (6.2).
 - [x] `Tokens`, `Ast(K)`, `quote` with `$` splices and repetition (6.4).
-- [ ] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.
-- [ ] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
+- [x] Raw brace-group arguments: lexing, depth counting, `\{` `\}` `\\` escapes, strings/comments not counted, trailing brace argument; `M001`, `M002`.
+- [x] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
 - [x] `@embed_file("path")` (6.1): compiler-side read into a `&[N]u8` constant usable in comptime code; string-literal path relative to the calling file and confined to the package; `C004` for missing, unreadable or escaping paths; embedded files recorded as build inputs (`charmi0 build --emit-deps PATH`); tests include a comptime parser over an embedded table.
 - [ ] Interfaces (3.5): `interface { ... }` declarations with method signatures, embedding, default methods and associated constants; structural satisfaction with `C005` at the constraint site; `comptime T: I` constraints with bodies checked at the definition (`C006`); `T.satisfies(I)` in reflection.
 - [ ] `dyn I` (3.5): view types made by `dyn I(&x)` / `dyn I(&mut x)` with static function tables, upcasts to embedded interfaces, `C007` for methods not callable through the receiver, borrow-checked as views (4.4).
-- [ ] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
+- [x] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
 
 ### Phase 5: Standard library, part 1
 

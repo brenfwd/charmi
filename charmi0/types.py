@@ -625,6 +625,13 @@ class StructType(Type):
     # once per visibility class ("fields:all", "decls:public", ...) by
     # ``reflect.py`` and kept here next to ``layout_info``.
     reflect_cache: dict = field(default_factory=dict)
+    # Phase 4f (decisions D-185): the qualified name its members' link
+    # names start with when the type is bound to a `std.meta.gensym` name
+    # (``hkey(qual, N)``), None for the type's own ``name``.
+    link_base: "str | None" = None
+    # Phase 4f (decisions D-185): the hygiene context of the expansion
+    # that wrote the type (``ast.StructType.hygiene``), 0 for the user's.
+    hygiene: int = 0
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -754,6 +761,13 @@ class EnumType(Type):
     # Phase 4c (decisions D-154): ``T.variants`` / ``T.decls`` built once
     # (``reflect.py``), as for ``StructType.reflect_cache``.
     reflect_cache: dict = field(default_factory=dict)
+    # Phase 4f (decisions D-185): the qualified name its members' link
+    # names start with when the type is bound to a `std.meta.gensym` name
+    # (``hkey(qual, N)``), None for the type's own ``name``.
+    link_base: "str | None" = None
+    # Phase 4f (decisions D-185): the hygiene context of the expansion
+    # that wrote the type (``ast.StructType.hygiene``), 0 for the user's.
+    hygiene: int = 0
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):

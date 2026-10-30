@@ -1037,6 +1037,14 @@ class FunctionLowerer:
             return cir.Const(None, T.NEVER)
         if not self.ctx.check_only:
             raise LowerError(f"`@{e.name}` outside comptime code")
+        if e.name == "compile_error_at":
+            # Comptime code lowered for the checkers (phase 4f, D-188): its
+            # arguments are used, then the path ends like `@compile_error`.
+            for a in e.args:
+                self.discard_if_value(self.lower_operand(a), a.span)
+            self.b.terminate(cir.Unreachable(e.span, True))
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
         for a in e.args:
             self.discard_if_value(self.lower_operand(a), a.span)
         if _no_value(e.ty):

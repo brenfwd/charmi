@@ -30,6 +30,13 @@ into a struct value plus a call function (D-091), linear closures and L009
 pipelines ``lhs |> rhs`` with the topic ``_`` (``check_pipeline``,
 ``topic_ref``; T033-T035, D-133; N015, borrowed literal topics and topics
 in types, D-134).
+Phase 4f (decisions D-180..D-190) reads raw ``{ ... }`` arguments per
+parameter (``check_raw_group``; those of code no phase checks at the end,
+``check_unread_groups``), expands macro calls where run-time code, module
+level, a type or a brace-argument constant splices them
+(``Checker.expand_call`` and its callers), keeps their names hygienic
+(``scope_entry``, ``resolve.hkey``, ``lookup_hygienic``, ``self_owner``,
+``topic_of``) and tracks the `unsafe` they make (``macro_origin``).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -65,8 +72,9 @@ from . import macros as MC
 from . import patterns as PM
 from . import reflect as RF
 from . import resolve as R
+from . import parser as PR
 from . import types as T
-from .lexer import Token
+from .lexer import LexError, Token
 from .diagnostics import (MAX_INSTANCE_NOTES, Diagnostics, Label, Span, drop_precheck_errors, instance_key,
                           note_instance_errors, precheck_errors)
 
@@ -191,7 +199,11 @@ def unparen(e: ast.Expr) -> ast.Expr:
 
 
 def kw_span(span: Span, length: int) -> Span:
-    """The keyword at the start of ``span`` (``if``/``while``/``loop``)."""
+    """The keyword at the start of ``span`` (``if``/``while``/``loop``).  A
+    macro-made node's span is the call's, with its expansion link (phase
+    4f, decisions D-184): kept whole."""
+    if span.expansion is not None:
+        return span
     end = span.start + length
     if end > span.end:
         end = span.end
@@ -497,11 +509,14 @@ class TopicCtx:
     cascade).  ``uses`` counts the ``_``s that referred to it -- also from
     a closure body, where each is T035 -- so a right-hand side with none is
     T033.  ``op_span`` is the ``|>`` token, ``lhs_text`` the left
-    operand's source (for helps)."""
+    operand's source (for helps).  ``hygiene`` is the ``|>`` token's
+    hygiene context: a ``_`` refers to the nearest pipeline of its own
+    context (phase 4f, decisions D-185)."""
 
-    def __init__(self, op_span: Span, lhs_text: str):
+    def __init__(self, op_span: Span, lhs_text: str, hygiene: int = 0):
         self.op_span = op_span
         self.lhs_text = lhs_text
+        self.hygiene = hygiene
         self.lhs_span = op_span  # the left operand (set by ``check_pipeline``)
         self.local: hir.HLocal | None = None
         self.literal: hir.HExpr | None = None
@@ -1030,9 +1045,13 @@ def compound_wrap_help(s: ast.Assign, op: str) -> str:
     is no `+%=`, so spell out the wrapping assignment."""
     target = source_text(s.target.span)
     value = source_text(s.value.span)
-    if "\n" in target or len(target) > 40:
-        target = "x"
-    if "\n" in value or len(value) > 40:
+    if "\n" in target or len(target) > 40 or s.target.span.expansion is not None:
+        target = "x"  # long, or made by a macro (its span is the call's, D-184)
+    if s.value.span.expansion is not None and isinstance(s.value, ast.IntLit):
+        value = str(s.value.value)
+        if s.value.suffix is not None:
+            value = value + s.value.suffix
+    elif "\n" in value or len(value) > 40 or s.value.span.expansion is not None:
         value = "..."
     elif isinstance(s.value, ast.Binary):
         value = "(" + value + ")"  # `v -= a - b` is `v = v -% (a - b)`
@@ -1126,15 +1145,25 @@ COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "&=": "&", "|=": "|", "^=": "^"
 
 UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
     (ast.DotName, "anonymous tuples `.{a, b}` arrive in phase 4"),
-    (ast.RawGroup, "raw brace-group arguments arrive in phase 4"),
 ]
+
+# Phase 4f (spec 6.4 "Expansion is recursive with a depth limit of 128",
+# decisions D-187): the deepest nesting of expansions, and the quota units
+# one splice costs beyond walking its tokens (D-186).
+MAX_EXPANSION_DEPTH = 128
+SPLICE_UNITS = 100
+# Quota units per token of a spliced result: a splice walks its tokens
+# about four times (stamping, the fragment, the parse, the new spans), so a
+# root expansion splices at most about 250,000 tokens at the default quota.
+SPLICE_TOKEN_UNITS = 4
 
 # The builtin functions `@name(...)` (phase 4c, decisions D-157): the known
 # ones are checked by `BodyChecker.check_builtin_call`; those of later
 # slices stay T015 until they land; any other `@name` is N001.
 # The operations a std function declared `@intrinsic("name")` stands for
 # (phase 4e, decisions D-173).
-INTRINSICS: tuple[str, ...] = ("meta.lit", "meta.ast.lit", "meta.ast.binary", "meta.ast.field")
+INTRINSICS: tuple[str, ...] = ("meta.lit", "meta.ast.lit", "meta.ast.binary", "meta.ast.field", "meta.ident",
+                               "meta.gensym")
 # The signature the compiler's operation has, per intrinsic: the types of
 # its parameters, all `comptime` (`anytype`: any comptime value), and its
 # result; a declaration that differs is T001 (decisions D-179).
@@ -1143,6 +1172,9 @@ INTRINSIC_SIGS: dict[str, tuple[tuple[str, ...], str]] = {
     "meta.ast.lit": (("anytype",), "Ast(.Expr)"),
     "meta.ast.binary": (("[]u8", "Ast(.Expr)", "Ast(.Expr)"), "Ast(.Expr)"),
     "meta.ast.field": (("Ast(.Expr)", "Token"), "Ast(.Expr)"),
+    # Phase 4f (spec 6.4 "Hygiene", decisions D-185).
+    "meta.ident": (("[]u8",), "Token"),
+    "meta.gensym": (("[]u8",), "Token"),
 }
 
 
@@ -1158,11 +1190,9 @@ def intrinsic_type(text: str) -> T.Type:
         return BYTES
     return T.ast_type("Expr")
 
-KNOWN_BUILTINS: tuple[str, ...] = ("bit_cast", "This", "compile_error", "embed_file", "set_eval_quota",
-                                   "comptime_alloc", "comptime_free", "comptime_slice")
-LATER_BUILTINS: dict[str, str] = {
-    "compile_error_at": "`@compile_error_at` arrives with macros in phase 4f",
-}
+KNOWN_BUILTINS: tuple[str, ...] = ("bit_cast", "This", "compile_error", "compile_error_at", "embed_file",
+                                   "set_eval_quota", "comptime_alloc", "comptime_free", "comptime_slice")
+LATER_BUILTINS: dict[str, str] = {}
 
 TYPE_EXPR_NODES = (
     ast.StructType, ast.EnumType, ast.UnionType, ast.PtrType, ast.ArrayType,
@@ -1390,10 +1420,12 @@ def returns_type(d: ast.Node) -> bool:
 
 
 def returns_code(ret: ast.Expr | None) -> bool:
-    """The result type expression of a macro (spec 6.4): ``Tokens``, an
-    ``Ast(K)``, or ``?`` / ``E!`` / ``[]`` / ``[N]`` / a tuple of those, as
-    written (a declaration named ``Tokens`` or ``Ast`` is not checked here;
-    sema evaluates the type afterwards)."""
+    """The result type expression of a macro whose calls are spliced (spec
+    6.4 "a comptime function returning `Tokens` or `Ast(K)`"): ``Tokens``
+    or an ``Ast(K)``, as written (a declaration named ``Tokens`` or ``Ast``
+    is not checked here; sema evaluates the type afterwards).  A ``?Tokens``
+    / ``E!Tokens`` / ``[N]Tokens`` result is an ordinary comptime-only
+    value: C008 in run-time code (decisions D-182)."""
     if ret is None:
         return False
     r = unparen(ret)
@@ -1402,16 +1434,6 @@ def returns_code(ret: ast.Expr | None) -> bool:
     if isinstance(r, ast.Call):
         c = unparen(r.callee)
         return isinstance(c, ast.Name) and c.ident == "Ast"
-    if isinstance(r, ast.ErrorUnionType):
-        return returns_code(r.ok)
-    if isinstance(r, ast.OptionalType):
-        return returns_code(r.inner)
-    if isinstance(r, ast.SliceType) or isinstance(r, ast.ArrayType):
-        return returns_code(r.elem)
-    if isinstance(r, ast.Tuple):
-        for el in r.elems:
-            if returns_code(el):
-                return True
     return False
 
 
@@ -1464,6 +1486,72 @@ def mentions_name(e: ast.Expr | None, names: list[str]) -> bool:
         if mentions_name(c, names):
             return True
     return False
+
+
+def scope_entry(scope: R.LocalScope | None, name: str, hyg: int) -> object | None:
+    """The local entry the name ``name`` written in hygiene context ``hyg``
+    denotes (phase 4f, decisions D-185): every local entry -- a binding, a
+    comptime parameter, a local ``const`` -- is kept by (name, context)
+    (``resolve.hkey``), so a macro's code neither sees nor is seen by the
+    caller's locals."""
+    if scope is None:
+        return None
+    return scope.lookup(R.hkey(name, hyg))
+
+
+def is_raw_param_type(e: ast.Expr) -> bool:
+    """A parameter type, as written, that takes a raw ``{ ... }`` argument
+    unparsed or parsed (spec 6.4's table; phase 4f): ``Tokens`` or
+    ``Ast(K)``."""
+    r = unparen(e)
+    if isinstance(r, ast.Name):
+        return r.ident == "Tokens"
+    if isinstance(r, ast.Call):
+        c = unparen(r.callee)
+        return isinstance(c, ast.Name) and c.ident == "Ast"
+    return False
+
+
+def ast_kind_fits(k: str, pos: str) -> bool:
+    """An ``Ast(K)`` result fits the splice position ``pos`` (decisions
+    D-182): an expression takes an `Expr` or a `Block`, a statement also a
+    `Stmt`, module level an `Item`, a type a `Type` or an `Expr`."""
+    if pos == "Expr":
+        return k == "Expr" or k == "Block"
+    if pos == "Stmts":
+        return k == "Stmt" or k == "Expr" or k == "Block"
+    if pos == "Items":
+        return k == "Item"
+    return k == "Type" or k == "Expr"
+
+
+def position_text(pos: str) -> str:
+    if pos == "Expr":
+        return "in an expression position"
+    if pos == "Stmts":
+        return "in a statement position"
+    if pos == "Items":
+        return "at module level"
+    return "in a type position"
+
+
+def position_kind(pos: str) -> str:
+    if pos == "Expr":
+        return "an expression"
+    if pos == "Stmts":
+        return "statements"
+    if pos == "Items":
+        return "items"
+    return "a type"
+
+
+def callee_root_name(e: ast.Expr) -> ast.Name | None:
+    c = unparen(e)
+    while isinstance(c, ast.Field):
+        c = unparen(c.base)
+    if isinstance(c, ast.Name):
+        return c
+    return None
 
 
 def is_macro_decl(d: ast.FnDecl) -> bool:
@@ -1907,6 +1995,24 @@ class Checker:
         self.embedded: dict[tuple[str, str], int] = {}
         self.embed_uses: list[tuple[Span, T.Type, str, str]] = []
         self.embed_reported: set[tuple[str, int, int, bool]] = set()
+        # Phase 4f (macro calls, splicing and hygiene; decisions D-180..D-189):
+        # every expansion and `gensym` context in creation order (the id of
+        # one is its index + 1: the hygiene context of the identifiers it
+        # made); the expansions whose macro call is being evaluated
+        # (``std.meta.ident`` / ``gensym`` use the innermost); the quota the
+        # next top-level evaluation shares (``run_comptime``); the expansions
+        # of type positions by call and scope (a type is evaluated more than
+        # once); for tools, each expansion (call, signature, text) and the
+        # spans of the raw `{ ... }` arguments read as `Tokens`.
+        self.expansions: list[MC.Expansion] = []
+        self.expanding: list[MC.Expansion] = []
+        self.quota_state: MC.QuotaState | None = None
+        self.type_expansions: dict[ast.Expr, list[tuple[object, ast.Node | None]]] = {}
+        self.expansion_uses: list[tuple[Span, Span, str, str]] = []
+        self.raw_token_args: list[Span] = []
+        # A module-level macro call of the module being expanded failed, so
+        # a later call of a name nothing defines is no N001 (a cascade).
+        self.macro_item_failed = False
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -1954,6 +2060,14 @@ class Checker:
 
     def run_phases(self) -> hir.HProgram:
         modules = self.graph.modules
+        # 0. module-level macro calls, per module in source order, before
+        # anything else is checked: the items they generate join the module
+        # (phase 4f, spec 6.4, decisions D-183); a module's imports first, so
+        # a macro another module's macro call generates can be called here
+        macro_state: dict[int, int] = {}
+        for ms in modules:
+            self.expand_module_macros(ms, macro_state)
+        self.bind_pending_imports()
         # 1. items that are not supported yet, attributes
         for ms in modules:
             prev = self.enter(ms)
@@ -2022,6 +2136,8 @@ class Checker:
         self.check_lazy_fns()
         self.resolve_all_error_sets()
         self.check_recursive_results()
+        # 6. the brace arguments of code no phase checked (phase 4f, D-190)
+        self.check_unread_groups()
         functions = []
         comptime_fns: list[hir.HFunction] = []
         for fsym in self.fn_order:
@@ -2067,7 +2183,8 @@ class Checker:
                             constructed=list(self.constructed), type_calls=list(self.type_calls),
                             member_uses=list(self.member_uses), reflect_uses=list(self.reflect_uses),
                             this_uses=list(self.this_uses), compile_errors=list(self.compile_errors),
-                            embedded_files=self.embedded_list(), embed_uses=list(self.embed_uses))
+                            embedded_files=self.embedded_list(), embed_uses=list(self.embed_uses),
+                            expansions=list(self.expansion_uses), raw_token_args=list(self.raw_token_args))
 
     def precheck_only_fn(self, sym: R.FnSymbol) -> bool:
         """An instance made by the generic pre-check (a type argument is a
@@ -2159,9 +2276,9 @@ class Checker:
             else:
                 cv = R.ConstValue("opaque", pty)
             cv.is_param = True
-            binds.append((p.name, cv))
+            binds.append((R.hkey(p.name, p.hygiene), cv))
             if p.name != "_":
-                scope.define(p.name, cv)
+                scope.define(R.hkey(p.name, p.hygiene), cv)
         return binds, linear
 
     def precheck_fn(self, sym: R.FnSymbol) -> None:
@@ -2390,13 +2507,13 @@ class Checker:
         """The fns and externs of module ``ms``, in source order."""
         for item in ms.module.items:
             if isinstance(item, ast.FnDecl):
-                sym = ms.lookup(item.name)
+                sym = ms.lookup(self.item_key(item.name, item.hygiene))
                 if isinstance(sym, R.FnSymbol) and sym.decl is item:
                     self.collect_fn(sym)
                 elif isinstance(sym, R.ExternFnSymbol) and sym.decl is item:
                     self.collect_extern(sym)
             elif isinstance(item, ast.ConstDecl):
-                sym = ms.lookup(item.name)
+                sym = ms.lookup(self.item_key(item.name, item.hygiene))
                 if isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.struct is not None:
                     self.collect_struct_fns(sym.struct)
                 elif isinstance(sym, R.ConstSymbol) and sym.decl is item and sym.enum is not None:
@@ -2406,6 +2523,14 @@ class Checker:
                     sym = ms.lookup(fn.name)
                     if isinstance(sym, R.ExternFnSymbol) and sym.decl is fn:
                         self.collect_extern(sym)
+
+    def item_key(self, name: str, hyg: int) -> str:
+        """The key a module item is kept under: its name, or for one a
+        macro generated under a `gensym` name ``resolve.hkey`` (D-185)."""
+        g = self.expansion(hyg)
+        if g is not None and g.kind == "gensym":
+            return R.hkey(name, hyg)
+        return name
 
     def collect_fn(self, sym: R.FnSymbol) -> None:
         self.fn_order.append(sym)
@@ -2461,8 +2586,7 @@ class Checker:
         elif isinstance(item, ast.ComptimeItem):
             pass  # evaluated after the constants (`eval_comptime_item`, phase 4a)
         elif isinstance(item, ast.MacroItem):
-            self.error("T015", "module-level macro invocations are not supported yet (phase 4)",
-                       item.span)
+            pass  # expanded first (`expand_macro_items`, phase 4f)
         elif isinstance(item, ast.FnDecl):
             if not item.is_extern and item.body is None:
                 # Parser recovery produced a body-less fn; it reported already.
@@ -2654,6 +2778,22 @@ class Checker:
         init = unparen(decl.value)
         owner = sym.owner
         env = sym.env  # the constructor's bindings, for a constructed type's const (D-146)
+        call = self.const_macro_call(init, owner, env)
+        while call is not None:
+            # `const Handshake = packet { ... }`: a macro called with a brace
+            # argument is expanded as the constant's initializer (phase 4f,
+            # decisions D-182); its code is the initializer, expanded again
+            # when it is such a call in its turn (recursive, M003 at depth
+            # 129, D-187).
+            msym = self.code_callee(call, owner, env)
+            assert msym is not None
+            node = self.expand_call(call, msym, "Expr", owner, env)
+            if not isinstance(node, ast.Expr):
+                return R.ConstValue("error", ERR)
+            decl = ast.ConstDecl(span=decl.span, is_pub=decl.is_pub, attrs=decl.attrs, doc=decl.doc, name=decl.name,
+                                 name_span=decl.name_span, ty=decl.ty, value=node, pub_package=decl.pub_package)
+            init = unparen(node)
+            call = self.const_macro_call(init, owner, env)
         if isinstance(init, ast.StructType):
             if not self.type_annotation_ok(decl, owner, env):
                 return R.ConstValue("error", ERR)
@@ -2689,6 +2829,18 @@ class Checker:
             bc.scope = R.LocalScope(env)
         bc.ct_floor = bc.scope
         return bc.const_value(decl, sym.qual_name)
+
+    def const_macro_call(self, init: ast.Expr, owner: T.Type | None, env: R.LocalScope | None) -> ast.Call | None:
+        """A constant's initializer that is a macro call written with a
+        brace argument -- ``m { ... }``, ``m(x) { ... }``, ``m({ ... })`` --
+        whose code becomes the initializer (decisions D-182); a macro called
+        with parenthesized comptime values only stays a value of comptime
+        code (a `Tokens` / `Ast(K)` constant, phase 4e)."""
+        if isinstance(init, ast.StructLit) and init.raw is not None:
+            return self.struct_macro_call(init, owner, env)
+        if isinstance(init, ast.Call) and self.has_brace_arg(init) and self.code_callee(init, owner, env) is not None:
+            return init
+        return None
 
     def type_annotation_ok(self, decl: ast.ConstDecl, owner: T.Type | None, env: R.LocalScope | None) -> bool:
         """A type constant may be annotated `type` (``const X: type = u8``,
@@ -2767,7 +2919,7 @@ class Checker:
         type is the result under construction of its memoized call
         (``entry.partial``) before its fields are evaluated, so ``next:
         ?*Node(T)`` refers to it; its associated fns are lazy."""
-        st = T.StructType(name=name, declared_linear=node.is_linear,
+        st = T.StructType(name=name, declared_linear=node.is_linear, hygiene=node.hygiene,
                           span=span, module=module, pub_destructure=node.pub_destructure,
                           exported=exported, package_destructure=node.package_destructure,
                           package_exported=package_exported)
@@ -2778,6 +2930,7 @@ class Checker:
         if sym is not None:
             sym.struct = st
             sym.value = R.ConstValue("type", T.TYPE, type_value=st)
+            st.link_base = sym.link_qual  # a gensym name (phase 4f, D-185)
         if entry is not None and entry.partial is None:
             entry.partial = st
         self.structs.append(st)
@@ -2828,6 +2981,8 @@ class Checker:
                 name = d.name
                 name_span = d.name_span
                 asym: R.Symbol = R.FnSymbol(name, name_span, d, owner, owner.name + "." + name)
+                if owner.link_base is not None:
+                    asym.link_qual = owner.link_base + "." + name  # a gensym type's member (D-185)
                 if d.is_extern:
                     self.error("T015", f"extern fns inside {what} bodies are not supported", d.span)
                     continue
@@ -2838,6 +2993,8 @@ class Checker:
                 name = d.name
                 name_span = d.name_span
                 asym = R.ConstSymbol(name, name_span, d, owner, owner.name + "." + name)
+                if owner.link_base is not None:
+                    asym.link_qual = owner.link_base + "." + name
                 assert isinstance(asym, R.ConstSymbol)
                 asym.env = env
             else:
@@ -2862,7 +3019,7 @@ class Checker:
         decisions D-067), or an ``enum`` expression evaluated in comptime
         code (``create_struct``, decisions D-146).  Variant names and
         associated item names share one namespace (N002)."""
-        et = T.EnumType(name=name, declared_linear=node.is_linear, span=span,
+        et = T.EnumType(name=name, declared_linear=node.is_linear, span=span, hygiene=node.hygiene,
                         module=module, pub_destructure=node.pub_destructure, exported=exported,
                         package_destructure=node.package_destructure, package_exported=package_exported)
         # Made by evaluating a type expression, or nested in such a type:
@@ -2871,6 +3028,7 @@ class Checker:
         et.precheck_only = precheck_only
         if sym is not None:
             sym.enum = et
+            et.link_base = sym.link_qual  # a gensym name (phase 4f, D-185)
             sym.value = R.ConstValue("type", T.TYPE, type_value=et)
         if entry is not None and entry.partial is None:
             entry.partial = et
@@ -3021,15 +3179,21 @@ class Checker:
         module (the current module; D-086, D-104)."""
         return R.visible_from(sym, self.scope)
 
-    def lookup_name(self, name: str, span: Span | None) -> R.Symbol | None:
+    def lookup_name(self, name: str, span: Span | None, hyg: int = 0) -> R.Symbol | None:
         """The module-level symbol the unqualified ``name`` denotes in the
         current module: its declarations and module imports, then its
         single-item imports, then its on-demand imports (Java rules,
         D-105); None if there is none.  A name two on-demand imports supply
         is N012 at ``span`` (once; a probe passes None) and an
-        ``ErrorSymbol``, so its uses are silently erroneous."""
+        ``ErrorSymbol``, so its uses are silently erroneous.
+        ``hyg`` (phase 4f, decisions D-185): a name a macro's ``quote`` made
+        in that hygiene context is looked up where the macro is defined,
+        then among the items macros generated in this module; what it finds
+        must be visible from this module (N007), as for code written here."""
         if name == "_":
             return None  # `_` is never a name (decisions D-133; N015, D-134)
+        if hyg != 0:
+            return self.lookup_hygienic(name, span, hyg)
         cands = R.lookup_unqualified(self.scope, name)
         if len(cands) == 0:
             return None
@@ -3038,6 +3202,40 @@ class Checker:
         if span is not None:
             self.report_ambiguous(name, cands, span)
         return R.ErrorSymbol(name, cands[0].name_span, cands[0].decl)
+
+    def lookup_hygienic(self, name: str, span: Span | None, hyg: int) -> R.Symbol | None:
+        made = self.scope.lookup(R.hkey(name, hyg))
+        if made is not None:
+            return made  # an item generated under this `gensym` name (D-185)
+        exp = self.expansion(hyg)
+        ms = None
+        if exp is not None:
+            ms = exp.def_module
+        if not isinstance(ms, R.ModuleScope) or ms is self.scope:
+            return self.lookup_name(name, span)
+        caller = self.scope
+        self.scope = ms
+        self.module = ms.module
+        try:
+            sym = self.lookup_name(name, span)
+        finally:
+            self.scope = caller
+            self.module = caller.module
+        if sym is None:
+            own = caller.lookup(name)
+            if own is not None and own.generated:
+                return own
+            return None
+        if (span is not None and not isinstance(sym, R.ImportSymbol) and not isinstance(sym, R.ErrorSymbol)
+                and not R.visible_from(sym, caller)):
+            where = "its module"
+            if sym.pub_package:
+                where = "its package"
+            self.report_once("N007", f"`{name}` is private to {where} `{ms.module_path}`", span,
+                             label="named by the macro's code",
+                             help=f"the code a macro generates has the rights of code written where it is "
+                                  f"called: make `{name}` `pub` in `{ms.module_path}` (spec 6.4; decisions D-185)")
+        return sym
 
     def report_ambiguous(self, name: str, cands: list[R.Symbol], span: Span) -> None:
         """N012: ``name`` is supplied by two on-demand imports (D-105)."""
@@ -3069,9 +3267,9 @@ class Checker:
         (its ``target`` is None): everything under it is silently ``ERR``."""
         e = unparen(e)
         if isinstance(e, ast.Name):
-            if scope is not None and scope.lookup(e.ident) is not None:
+            if scope_entry(scope, e.ident, e.hygiene) is not None:
                 return None
-            sym = self.lookup_name(e.ident, e.span)
+            sym = self.lookup_name(e.ident, e.span, e.hygiene)
             if isinstance(sym, R.ImportSymbol):
                 return sym
             if isinstance(sym, R.ErrorSymbol):
@@ -3104,9 +3302,9 @@ class Checker:
             cur = unparen(cur.base)
         if not isinstance(cur, ast.Name):
             return None
-        if scope is not None and scope.lookup(cur.ident) is not None:
+        if scope is not None and scope_entry(scope, cur.ident, cur.hygiene) is not None:
             return None
-        if self.lookup_name(cur.ident, None) is not None:
+        if self.lookup_name(cur.ident, None, cur.hygiene) is not None:
             return None
         segs.append(cur.ident)
         segs.reverse()
@@ -3273,7 +3471,7 @@ class Checker:
         if isinstance(e, ast.Name):
             name = e.ident
             if scope is not None:
-                entry = scope.lookup(name)
+                entry = scope_entry(scope, name, e.hygiene)
                 if is_value_entry(entry):
                     return None
                 if isinstance(entry, R.ConstValue):
@@ -3282,9 +3480,11 @@ class Checker:
                     if entry.kind == "error":
                         return ERR
                     return None
-            if name == "Self" and owner is not None:
-                return owner
-            sym = self.lookup_name(name, e.span)
+            if name == "Self":
+                so = self.self_owner(owner, e.hygiene)
+                if so is not None:
+                    return so
+            sym = self.lookup_name(name, e.span, e.hygiene)
             if isinstance(sym, R.ConstSymbol):
                 v = self.eval_const(sym, e.span)
                 if v.kind == "type":
@@ -3406,9 +3606,9 @@ class Checker:
         callee = unparen(e.callee)
         sym: object = None
         if isinstance(callee, ast.Name):
-            if scope is not None and scope.lookup(callee.ident) is not None:
+            if scope is not None and scope_entry(scope, callee.ident, callee.hygiene) is not None:
                 return None
-            sym = self.lookup_name(callee.ident, callee.span)
+            sym = self.lookup_name(callee.ident, callee.span, callee.hygiene)
         elif isinstance(callee, ast.Field):
             isym = self.import_of(callee.base, scope)
             if isym is not None:
@@ -3484,7 +3684,7 @@ class Checker:
         if not isinstance(e, ast.Name):
             return None
         if scope is not None:
-            entry = scope.lookup(e.ident)
+            entry = scope_entry(scope, e.ident, e.hygiene)
             if isinstance(entry, hir.HLocal):
                 return entry.ty
             if entry is not None:
@@ -3500,7 +3700,7 @@ class Checker:
         """Evaluate a type expression; reports N001/N005/T015 and returns ERR on failure."""
         e = unparen(e)
         if isinstance(e, ast.Name):
-            return self.lookup_type_name(e.ident, e.span, owner, scope)
+            return self.lookup_type_name(e.ident, e.span, owner, scope, e.hygiene)
         if isinstance(e, ast.Field):
             isym = self.import_of(e.base, scope)
             if isym is not None:
@@ -3687,8 +3887,7 @@ class Checker:
                 return self.eval_ctor_call(e, owner, scope)  # `Ast(K)` (phase 4e, D-170)
             csym = self.code_callee(e, owner, scope)
             if csym is not None:
-                self.report_splice_later(csym, e.span)  # a macro in a type position (D-170)
-                return ERR
+                return self.expand_type(e, csym, owner, scope)  # a macro in a type position (phase 4f, D-182)
             return self.eval_ctor_call(e, owner, scope)  # a type constructor (phase 4b, D-146)
         if isinstance(e, ast.Index) and self.value_rooted(e, scope):
             return self.eval_type_value(e, owner, scope)  # `TS[0]` (D-145, D-153)
@@ -3707,11 +3906,11 @@ class Checker:
         if not isinstance(root, ast.Name):
             return False
         if scope is not None:
-            entry = scope.lookup(root.ident)
+            entry = scope_entry(scope, root.ident, root.hygiene)
             if entry is not None:
                 return (isinstance(entry, R.ConstValue) and entry.kind != "type" and entry.kind != "error"
                         and entry.kind != "runtime" and entry.kind != "opaque")
-        sym = self.lookup_name(root.ident, None)
+        sym = self.lookup_name(root.ident, None, root.hygiene)
         if not isinstance(sym, R.ConstSymbol) or sym.struct is not None or sym.enum is not None:
             return False
         v = self.eval_const(sym, root.span)
@@ -3936,9 +4135,9 @@ class Checker:
         return -1
 
     def lookup_type_name(self, name: str, span: Span, owner: T.Type | None,
-                         scope: R.LocalScope | None) -> T.Type:
+                         scope: R.LocalScope | None, hyg: int = 0) -> T.Type:
         if scope is not None:
-            entry = scope.lookup(name)
+            entry = scope_entry(scope, name, hyg)
             if is_value_entry(entry):
                 self.error("N005", f"expected a type, found local variable `{name}`", span,
                            label="not a type")
@@ -3951,9 +4150,10 @@ class Checker:
                 self.error("N005", f"expected a type, found constant `{name}`", span, label="not a type")
                 return ERR
         if name == "Self":
-            if owner is not None:
-                return owner
-        sym = self.lookup_name(name, span)
+            so = self.self_owner(owner, hyg)
+            if so is not None:
+                return so
+        sym = self.lookup_name(name, span, hyg)
         if isinstance(sym, R.ErrorSymbol):
             return ERR
         if isinstance(sym, R.ConstSymbol):
@@ -4071,16 +4271,15 @@ class Checker:
             return ERR
         return T.ast_type(T.AST_KIND_NAMES[k])
 
-    def code_callee(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> R.FnSymbol | None:
-        """The function ``e`` calls when it returns ``Tokens`` or an
-        ``Ast(K)`` -- a macro, whose result is code (spec 6.4) -- else None:
-        ``f(..)``, ``util.f(..)``, ``Outer.f(..)``."""
-        callee = unparen(e.callee)
+    def callee_fn(self, callee_e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None) -> R.FnSymbol | None:
+        """The function a call's callee names directly -- ``f``, ``util.f``,
+        ``Outer.f`` -- else None (a probe: reports nothing)."""
+        callee = unparen(callee_e)
         sym: object = None
         if isinstance(callee, ast.Name):
-            if scope is not None and scope.lookup(callee.ident) is not None:
+            if scope_entry(scope, callee.ident, callee.hygiene) is not None:
                 return None
-            sym = self.lookup_name(callee.ident, None)
+            sym = self.lookup_name(callee.ident, None, callee.hygiene)
         elif isinstance(callee, ast.Field):
             isym = self.import_of(callee.base, scope)
             if isym is not None:
@@ -4093,19 +4292,656 @@ class Checker:
                     sym = base.assoc.get(callee.name)
         if not isinstance(sym, R.FnSymbol) or sym.decl is None or not isinstance(sym.decl, ast.FnDecl):
             return None
-        if sym.intrinsic != "" or returns_code(sym.decl.ret):
+        return sym
+
+    def code_callee(self, e: ast.Call, owner: T.Type | None, scope: R.LocalScope | None) -> R.FnSymbol | None:
+        """The function ``e`` calls when it returns ``Tokens`` or an
+        ``Ast(K)`` -- a macro, whose result is code (spec 6.4) -- else None:
+        ``f(..)``, ``util.f(..)``, ``Outer.f(..)``."""
+        sym = self.callee_fn(e.callee, owner, scope)
+        if sym is None:
+            return None
+        if sym.intrinsic != "":
+            want = INTRINSIC_SIGS.get(sym.intrinsic)
+            if want is not None and (want[1] == "Tokens" or want[1].startswith("Ast(")):
+                return sym
+            return None
+        assert isinstance(sym.decl, ast.FnDecl)
+        if returns_code(sym.decl.ret):
             return sym
         return None
 
+    def takes_raw_code(self, callee_e: ast.Expr, index: int, owner: T.Type | None,
+                       scope: R.LocalScope | None) -> bool:
+        """The function ``callee_e`` names takes its argument ``index`` as a
+        ``comptime Tokens`` / ``comptime Ast(K)`` parameter (a raw group
+        there is code, not a block; decisions D-181)."""
+        sym = self.callee_fn(callee_e, owner, scope)
+        if sym is None:
+            return False
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        if index < 0 or index >= len(d.params):
+            return False
+        prm = d.params[index]
+        return prm.is_comptime and is_raw_param_type(prm.ty)
+
+    def struct_macro_call(self, e: ast.StructLit, owner: T.Type | None,
+                          scope: R.LocalScope | None) -> ast.Call | None:
+        """``m { ... }`` / ``f(x) { ... }`` lexed as a raw group and parsed as
+        a struct literal (``StructLit.raw``): the macro call it is when its
+        type expression names a function whose remaining parameter is
+        ``comptime Tokens`` / ``comptime Ast(K)`` (decisions D-181), else
+        None (an ordinary struct literal)."""
+        raw = e.raw
+        if raw is None:
+            return None
+        ty = unparen(e.ty)
+        if isinstance(ty, ast.Call):
+            if not self.takes_raw_code(ty.callee, len(ty.args), owner, scope):
+                return None
+            args: list[ast.Expr] = []
+            for a in ty.args:
+                args.append(a)
+            args.append(raw)
+            return ast.Call(span=e.span, callee=ty.callee, args=args, trailing_group=True, expansion=e.expansion)
+        if not isinstance(ty, ast.Name) and not isinstance(ty, ast.Field):
+            return None
+        if not self.takes_raw_code(ty, 0, owner, scope):
+            return None
+        return ast.Call(span=e.span, callee=ty, args=[raw], trailing_group=True, paren_less=True,
+                        expansion=e.expansion)
+
+    def has_brace_arg(self, e: ast.Call) -> bool:
+        if e.trailing_group:
+            return True
+        for a in e.args:
+            if isinstance(a, ast.RawGroup):
+                return True
+        return False
+
+    # -- macro expansion (phase 4f, spec 6.4 "Getting code out: splicing";
+    #    decisions D-182..D-187) ----------------------------------------------
+
+    def expansion(self, hyg: int) -> MC.Expansion | None:
+        """The expansion (or gensym context) whose id is ``hyg``."""
+        if hyg <= 0 or hyg > len(self.expansions):
+            return None
+        return self.expansions[hyg - 1]
+
+    def new_expansion(self, kind: str, macro: str, def_span: Span | None, def_module: object, call: Span,
+                      parent: MC.Expansion | None, caller_ctx: str, name: str = "") -> MC.Expansion:
+        exp = MC.Expansion(len(self.expansions) + 1, kind, macro, def_span, def_module, call, parent, caller_ctx,
+                           name)
+        self.expansions.append(exp)
+        return exp
+
+    def self_owner(self, owner: T.Type | None, hyg: int) -> T.Type | None:
+        """The type a `Self` written in hygiene context ``hyg`` names (spec
+        6.4 "Hygiene"; decisions D-185): for the user's code, and inside a
+        type the same expansion wrote, the enclosing type ``owner``; for a
+        macro declared in a struct or enum body, that type (its definition's
+        context); else ``owner``."""
+        if hyg == 0:
+            return owner
+        if isinstance(owner, (T.StructType, T.EnumType)) and owner.hygiene == hyg:
+            return owner
+        exp = self.expansion(hyg)
+        if exp is not None and isinstance(exp.def_owner, (T.StructType, T.EnumType)):
+            return exp.def_owner
+        return owner
+
+    def macro_signature(self, sym: R.FnSymbol) -> str:
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        end = d.span.end
+        if d.body is not None:
+            end = d.body.span.start
+        text = source_text(Span(d.span.file, d.span.start, end)).strip()
+        lines = text.split("\n")
+        out: list[str] = []
+        for ln in lines:
+            out.append(ln.strip())
+        return " ".join(out)
+
+    def expand_call(self, call: ast.Call, sym: R.FnSymbol, pos: str, owner: T.Type | None,
+                    scope: R.LocalScope | None) -> ast.Node | None:
+        """Expand the macro call ``call`` in the splice position ``pos``
+        ("Expr", "Stmts", "Items", "Type"; spec 6.4, decisions D-182): the
+        call is one top-level evaluation (its arguments a comptime region of
+        ``scope``; nested expansions share their root's quota, D-186), its
+        `Tokens` / `Ast(K)` result is stamped with the expansion's fresh
+        hygiene context (D-185), parsed for ``pos`` and given real spans
+        (D-184).  None after an error (reported): M001 for a result that
+        does not fit or parse, M003 beyond 128 nested expansions (D-187),
+        C002 for the quota; nothing at all once the root expansion stopped."""
+        parent = self.expansion(call.expansion)
+        call_span = MC.strip_link(call.span)
+        if parent is not None and parent.root.stopped:
+            return None
+        depth = 1
+        if parent is not None:
+            depth = parent.depth + 1
+        if depth > MAX_EXPANSION_DEPTH:
+            assert parent is not None
+            self.report_depth(parent, sym)
+            return None
+        root_name = callee_root_name(call.callee)
+        caller_hyg = 0
+        if root_name is not None:
+            caller_hyg = root_name.hygiene
+        exp = self.new_expansion("macro", sym.qual_name, sym.name_span, sym.module, call_span, parent,
+                                 MC.ctx_text(caller_hyg))
+        exp.def_owner = sym.owner  # its `Self` (D-185)
+        if parent is None:
+            exp.quota = MC.QuotaState(CT.DEFAULT_QUOTA)
+        quota = exp.root.quota
+        assert quota is not None
+        bc = BodyChecker(self, None, None, owner)
+        bc.scope = R.LocalScope(scope)
+        bc.ct_floor = bc.scope
+        bc.ct_topic_base = len(bc.topics)
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        h = bc.operand_value(call, None)
+        label = f"expanding this call of the macro `{sym.qual_name}`"
+        self.expanding.append(exp)
+        self.quota_state = quota
+        try:
+            res = self.finish_comptime(h, first, errors_before, call_span, label)
+        finally:
+            self.quota_state = None
+            self.expanding.pop()
+        if not res.ok:
+            if quota.branches > quota.quota:
+                exp.root.stopped = True  # C002: the shared quota is gone
+            return None
+        v = res.value
+        toks: MC.MTokens | None = None
+        if isinstance(v, MC.MAst):
+            if not ast_kind_fits(v.kind, pos):
+                self.error("M001", f"the macro `{sym.qual_name}` returns an `Ast(.{v.kind})`, which cannot be "
+                           f"spliced {position_text(pos)}", call_span, label=f"{position_kind(pos)} is expected here",
+                           secondary=[Label(sym.name_span, f"`{sym.qual_name}` returns `{res.ty}`")],
+                           help="an expression takes an `Ast(.Expr)` or `Ast(.Block)`, a statement also an "
+                                "`Ast(.Stmt)`, a type an `Ast(.Type)`, module level an `Ast(.Item)`; or return "
+                                "`Tokens` (decisions D-182)")
+                return None
+            toks = v.to_tokens()
+        elif isinstance(v, MC.MTokens):
+            toks = v
+        if toks is None:
+            # `Tokens` / `Ast` named a declaration of the program: no code.
+            self.error("M001", f"the result of `{sym.qual_name}` is a `{res.ty}` value, not code", call_span,
+                       label="expanded here", secondary=[Label(sym.name_span, f"`{sym.qual_name}` returns `{res.ty}`")],
+                       help="a macro returns the built-in `Tokens` or an `Ast(K)` (spec 6.4, decisions D-182)")
+            return None
+        quota.branches += MC.tokens_size(toks) * SPLICE_TOKEN_UNITS + SPLICE_UNITS
+        if quota.branches > quota.quota:
+            exp.root.stopped = True
+            self.error("C002", f"macro expansion exceeded its eval quota of {quota.quota} backward branches and "
+                       "calls", exp.root.call, label="expanding this call ran out of quota",
+                       notes=[f"all nested expansions of a macro call share one quota; this one has expanded "
+                              f"{depth} level{'' if depth == 1 else 's'} deep"],
+                       help="raise it with `@set_eval_quota(n)` in the macro, or make the macro generate less "
+                            "code (spec 6.4, decisions D-186)")
+            return None
+        stamped = MC.stamp(toks, MC.ctx_text(exp.id))
+        parsed = MC.parse_code(stamped, pos, call_span)
+        if isinstance(parsed, MC.ParseFailure):
+            self.error("M001", f"the code the macro `{sym.qual_name}` returned does not parse as "
+                       f"{position_kind(pos)}: {parsed.message}", call_span, label=f"expanded {position_text(pos)}",
+                       secondary=[Label(MC.strip_link(parsed.span), "here")],
+                       help="the result of a macro is parsed for the position of its call: an expression, "
+                            "statements, items or a type (spec 6.4, decisions D-182)")
+            return None
+        node, frag = parsed
+        MC.Remapper(frag, exp, self.expansions).node(node)
+        if call.callee.span.expansion is None:
+            # For tools: a call whose callee the user wrote (D-189).
+            self.expansion_uses.append((call_span, call.callee.span, self.macro_signature(sym),
+                                        MC.text_prefix(stamped, 400)))
+        return node
+
+    def ident_ctx(self) -> str:
+        """``std.meta.ident``'s context (the interpreter's host interface):
+        that of the call being expanded -- deliberate capture (D-185)."""
+        if len(self.expanding) == 0:
+            return ""
+        return self.expanding[len(self.expanding) - 1].caller_ctx
+
+    def gensym_ctx(self, name: str, span: Span) -> str:
+        """``std.meta.gensym``'s context: a fresh one, numbered in expansion
+        order, whose free names resolve where the expanding macro is defined
+        (D-185)."""
+        parent: MC.Expansion | None = None
+        mod: object = self.scope
+        macro = "gensym"
+        call = span
+        if len(self.expanding) > 0:
+            parent = self.expanding[len(self.expanding) - 1]
+            mod = parent.def_module
+            macro = parent.macro
+            call = parent.call
+        g = self.new_expansion("gensym", macro, span, mod, call, parent, "", name)
+        if parent is not None:
+            g.def_owner = parent.def_owner
+        return MC.ctx_text(g.id)
+
+    def macro_origin(self, exp: object) -> hir.MacroOrigin | None:
+        """The audit attribution of code an expansion made (D-188)."""
+        if not isinstance(exp, MC.Expansion):
+            return None
+        sp = exp.def_span
+        if sp is None:
+            sp = exp.call
+        return hir.MacroOrigin(exp.macro, sp, exp.call)
+
+    def report_depth(self, parent: MC.Expansion, sym: R.FnSymbol) -> None:
+        """M003 (decisions D-187): the 129th nested expansion, once, at the
+        outermost caller-written call, naming the chain."""
+        root = parent.root
+        root.stopped = True
+        names: list[str] = []
+        e: MC.Expansion | None = parent
+        while e is not None:
+            names.append(e.macro)
+            e = e.parent
+        names.reverse()
+        names.append(sym.qual_name)
+        shown: list[str] = []
+        if len(names) <= 8:
+            for n in names:
+                shown.append("`" + n + "`")
+        else:
+            k = 0
+            while k < 4:
+                shown.append("`" + names[k] + "`")
+                k += 1
+            shown.append(f"... ({len(names) - 8} more)")
+            k = len(names) - 4
+            while k < len(names):
+                shown.append("`" + names[k] + "`")
+                k += 1
+        self.error("M003", f"macro expansion exceeds the depth limit of {MAX_EXPANSION_DEPTH} nested expansions",
+                   root.call, label="expanding this call nests too deep",
+                   notes=["the expansions: " + " -> ".join(shown)],
+                   help="a macro whose expansion calls a macro (itself, or one that calls it back) must stop "
+                        "recursing; nothing more is expanded here (spec 6.4, decisions D-187)")
+
+    def expand_type(self, e: ast.Call, sym: R.FnSymbol, owner: T.Type | None,
+                    scope: R.LocalScope | None) -> T.Type:
+        """A macro call in a type position (decisions D-182): expanded once
+        per call and scope, its `Type` evaluated."""
+        cached = self.type_expansions.get(e)
+        node: ast.Node | None = None
+        found = False
+        if cached is not None:
+            for sc, n in cached:
+                if sc is scope:
+                    node = n
+                    found = True
+        if not found:
+            node = self.expand_call(e, sym, "Type", owner, scope)
+            if cached is None:
+                cached = []
+                self.type_expansions[e] = cached
+            cached.append((scope, node))
+        if node is None or not isinstance(node, ast.Expr):
+            return ERR
+        return self.eval_type(node, owner, scope)
+
+    def expand_module_macros(self, ms: R.ModuleScope, state: dict[int, int]) -> None:
+        """Expand the module-level macro calls of the modules ``ms``
+        imports (``state``: 1 while in progress, 2 when done, by module
+        index; an import cycle takes the modules in the order reached),
+        then those of ``ms`` (decisions D-183)."""
+        if ms.index in state:
+            return
+        state[ms.index] = 1
+        deps: list[R.ModuleScope] = []
+        for isym in ms.imports:
+            if isym.target is not None:
+                deps.append(isym.target)
+        for name in ms.item_imports:
+            fm = ms.item_imports[name].from_module
+            if fm is not None:
+                deps.append(fm)
+        for star in ms.star_imports:
+            if star.target is not None:
+                deps.append(star.target)
+            for mname in star.modules:
+                t = star.modules[mname].target
+                if t is not None:
+                    deps.append(t)
+        for dep in deps:
+            self.expand_module_macros(dep, state)
+        self.expand_macro_items(ms)
+        state[ms.index] = 2
+
+    def expand_macro_items(self, ms: R.ModuleScope) -> None:
+        """The module-level macro calls of ``ms``, in source order
+        (decisions D-183): each expands to zero or more items, inserted after
+        it and defined in the module (N002 on a clash), so a later call sees
+        them and an earlier one does not; a generated macro call is expanded
+        in its turn."""
+        prev = self.enter(ms)
+        items = ms.module.items
+        i = 0
+        self.macro_item_failed = False
+        while i < len(items):
+            item = items[i]
+            if isinstance(item, ast.MacroItem):
+                gen = self.expand_item(item, ms)
+                item.expanded = gen
+                k = 0
+                while k < len(gen):
+                    items.insert(i + 1 + k, gen[k])
+                    self.define_generated(ms, gen[k])
+                    k += 1
+            i += 1
+        self.leave(prev)
+
+    def bind_pending_imports(self) -> None:
+        """Single-item imports of items module-level macro calls generate
+        (decisions D-183): bound once every module's macro items are
+        expanded -- N001 / N007 as for any item import."""
+        for ms in self.graph.modules:
+            for name in ms.item_imports:
+                isym = ms.item_imports[name]
+                if not isym.pending:
+                    continue
+                isym.pending = False
+                target = isym.from_module
+                if target is None:
+                    continue
+                decl = isym.decl
+                assert isinstance(decl, ast.ImportDecl)
+                span = decl.span
+                if len(decl.seg_spans) > 0:
+                    span = decl.seg_spans[len(decl.seg_spans) - 1]
+                found = target.lookup(isym.item)
+                if found is None:
+                    self.error("N001", f"cannot find `{isym.item}` in module `{target.module_path}` (and there is "
+                               f"no module `{R.import_text(decl)}`)", span, label="not found in this module",
+                               help="its module-level macro calls do not generate it either (decisions D-183)")
+                    continue
+                if not R.visible_from(found, ms):
+                    R.report_private(found, target, span, self.diags)
+                isym.target = found
+
+    def expand_item(self, item: ast.MacroItem, ms: R.ModuleScope) -> list[ast.Item]:
+        e = item.expr
+        call: ast.Call | None = None
+        if isinstance(e, ast.StructLit):
+            call = self.struct_macro_call(e, None, None)
+        elif isinstance(e, ast.Call):
+            call = e
+        sym: R.FnSymbol | None = None
+        if call is not None:
+            sym = self.code_callee(call, None, None)
+        if call is not None and sym is None and self.unknown_callee(call):
+            return []  # N001 (reported)
+        if call is None or sym is None:
+            self.error("S008", "only macro calls may appear as expressions at module level", e.span,
+                       label="not a call of a macro",
+                       help="a module-level call must call a macro: a comptime function returning `Tokens` or "
+                            "`Ast(.Item)`, whose code becomes items here (spec 6.4, decisions D-183)")
+            return []
+        node = self.expand_call(call, sym, "Items", None, None)
+        if not isinstance(node, ast.Module):
+            self.macro_item_failed = True  # later unknown callees: no cascade
+            return []
+        for a in node.attrs:
+            ms.module.attrs.append(a)
+        out: list[ast.Item] = []
+        for it in node.items:
+            if isinstance(it, ast.ImportDecl):
+                self.error("T015", "a macro cannot generate an `import`", it.span, label="generated here",
+                           help="imports are resolved before macros run: write the `import` in the module that "
+                                "calls the macro (decisions D-183)")
+                continue
+            out.append(it)
+        return out
+
+    # -- brace arguments of code sema never checks (phase 4f, decisions D-190)
+
+    def check_unread_groups(self) -> None:
+        """Raw ``{ ... }`` arguments sema never read -- in an untaken
+        ``comptime if`` branch, a generic body never instantiated, a
+        function never checked -- still have their syntax checked, as
+        before macros: the callee is looked up by name only (a name or a
+        module / type path; no locals, no types made from a call); a
+        function whose parameter there is ``comptime Tokens`` takes the
+        tokens as they are, ``comptime Ast(.K)`` checks their parse as
+        ``K`` (M001); a callee whose meaning depends on a comptime
+        parameter (``T.m({ .. })``) is left alone; anything else reports
+        the errors of the ordinary block (or struct-literal) reading."""
+        for ms in self.graph.modules:
+            prev = self.enter(ms)
+            stack: list[tuple[object, tuple[str, ...]]] = []
+            k = len(ms.module.items) - 1
+            while k >= 0:
+                it = ms.module.items[k]
+                if not isinstance(it, ast.MacroItem):  # its call is read, or S008 / N001
+                    stack.append((it, ()))
+                k -= 1
+            while len(stack) > 0:
+                node, ct = stack.pop()
+                if not isinstance(node, ast.Node):
+                    continue
+                if isinstance(node, ast.FnDecl):
+                    names: list[str] = []
+                    for nm in ct:
+                        names.append(nm)
+                    for p in node.params:
+                        if p.is_comptime:
+                            names.append(p.name)
+                    ct = tuple(names)
+                if isinstance(node, ast.RawGroup):
+                    continue  # reached through its call (below)
+                if isinstance(node, ast.Call):
+                    j = 0
+                    while j < len(node.args):
+                        a = node.args[j]
+                        if isinstance(a, ast.RawGroup) and not a.read:
+                            self.sweep_group(a, node.callee, j, ct, stack)
+                        j += 1
+                if isinstance(node, ast.StructLit) and node.raw is not None and not node.raw.read:
+                    self.sweep_struct_lit(node, ct)
+                kids = MC.ast_kids(node)
+                i = len(kids) - 1
+                while i >= 0:
+                    stack.append((kids[i], ct))
+                    i -= 1
+            self.leave(prev)
+
+    def sweep_callee(self, callee_e: ast.Expr, ct: tuple[str, ...]) -> tuple[str, R.FnSymbol | None]:
+        """How ``check_unread_groups`` sees a callee: ("fn", its symbol),
+        ("dependent", None) when it depends on a comptime parameter or a
+        type made by a call, else ("other", None)."""
+        callee = unparen(callee_e)
+        root = callee
+        while isinstance(root, ast.Field):
+            root = unparen(root.base)
+        if not isinstance(root, ast.Name):
+            if isinstance(callee, ast.Field):
+                return ("dependent", None)  # `List(T).m(..)`, `x.y().m(..)`
+            return ("other", None)
+        if root.ident in ct:
+            return ("dependent", None)
+        sym: object = None
+        if isinstance(callee, ast.Name):
+            sym = self.lookup_name(callee.ident, None, callee.hygiene)
+        elif isinstance(callee, ast.Field):
+            isym = self.import_of(callee.base, None)
+            if isym is not None:
+                if isym.target is not None:
+                    sym = isym.target.lookup(callee.name)
+            else:
+                base = self.type_path(callee.base, None, None)
+                if base is not None and is_nominal(base):
+                    assert isinstance(base, (T.StructType, T.EnumType))
+                    sym = base.assoc.get(callee.name)
+                elif base is None:
+                    return ("dependent", None)  # a method call: its receiver's type decides
+        if isinstance(sym, R.FnSymbol) and isinstance(sym.decl, ast.FnDecl):
+            return ("fn", sym)
+        return ("other", None)
+
+    def sweep_param(self, sym: R.FnSymbol, index: int) -> tuple[str, str]:
+        """("tokens", ""), ("ast", K) or ("block", "") for parameter
+        ``index`` of ``sym`` as written; ("dependent", "") for an
+        ``Ast(K)`` whose ``K`` is no literal variant."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        if index < 0 or index >= len(d.params):
+            return ("block", "")
+        prm = d.params[index]
+        if not prm.is_comptime or not is_raw_param_type(prm.ty):
+            return ("block", "")
+        r = unparen(prm.ty)
+        if isinstance(r, ast.Name):
+            return ("tokens", "")
+        assert isinstance(r, ast.Call)
+        if len(r.args) == 1:
+            k = unparen(r.args[0])
+            if isinstance(k, ast.DotName) and k.ident is not None and k.elems is None and k.ident in T.AST_KIND_NAMES:
+                return ("ast", k.ident)
+        return ("dependent", "")
+
+    def sweep_group(self, g: ast.RawGroup, callee: ast.Expr, index: int, ct: tuple[str, ...],
+                    stack: list) -> None:
+        g.read = True
+        how, sym = self.sweep_callee(callee, ct)
+        if how == "dependent":
+            return
+        reading = ("block", "")
+        if how == "fn":
+            assert sym is not None
+            reading = self.sweep_param(sym, index)
+        if reading[0] == "tokens" or reading[0] == "dependent":
+            return
+        if reading[0] == "ast":
+            assert sym is not None
+            self.sweep_ast_arg(g, reading[1], sym, index)
+            return
+        if len(g.struct_errors) > 0:
+            PR.report_saved(self.diags, g.struct_errors)
+            return
+        if len(g.errors) > 0:
+            PR.report_saved(self.diags, g.errors)
+        if g.block is not None:
+            stack.append((g.block, ct))  # its own brace arguments
+
+    def sweep_struct_lit(self, e: ast.StructLit, ct: tuple[str, ...]) -> None:
+        raw = e.raw
+        assert raw is not None
+        raw.read = True
+        ty = unparen(e.ty)
+        callee: ast.Expr = ty
+        index = 0
+        if isinstance(ty, ast.Call):
+            callee = ty.callee
+            index = len(ty.args)
+        how, sym = self.sweep_callee(callee, ct)
+        if how == "dependent":
+            return
+        if how == "fn":
+            assert sym is not None
+            reading = self.sweep_param(sym, index)
+            if reading[0] == "tokens" or reading[0] == "dependent":
+                return
+            if reading[0] == "ast":
+                self.sweep_ast_arg(raw, reading[1], sym, index)
+                return
+        if len(raw.errors) > 0:
+            PR.report_saved(self.diags, raw.errors)  # its deferred lexical errors (D-180)
+
+    def sweep_ast_arg(self, g: ast.RawGroup, kind: str, sym: R.FnSymbol, index: int) -> None:
+        """M001 for an unread ``Ast(.K)`` argument that does not parse as
+        ``K``, as ``BodyChecker.check_raw_group`` reports it."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        what = f"parsed as `{kind}` for parameter `{d.params[index].name}` of `{sym.qual_name}`"
+        le = MC.first_lex_error(g.tokens)
+        if le is not None:
+            assert isinstance(le, LexError)
+            self.error("M001", f"invalid `{kind}` argument: {le.message}", le.span, label="not valid code here",
+                       secondary=[Label(g.span, what)],
+                       help=f"a `comptime Ast(.{kind})` parameter takes its `{{ ... }}` argument as Charmi code "
+                            "(spec 6.4, decisions D-181)")
+            return
+        end: Span | None = None
+        if g.close_tok is not None:
+            end = g.close_tok.span
+        res = MC.parse_tokens(MC.raw_trees(g.tokens, "", g.span), kind, g.span, end)
+        if isinstance(res, MC.ParseFailure):
+            self.error("M001", f"invalid `{kind}` argument: {res.message}", res.span, label="here",
+                       secondary=[Label(g.span, what)],
+                       help=f"a `comptime Ast(.{kind})` parameter takes its `{{ ... }}` argument parsed as one "
+                            f"`{kind}` (spec 6.4, decisions D-181)")
+
+    def unknown_callee(self, call: ast.Call) -> bool:
+        """A module-level call whose callee names nothing: N001 at the name
+        (reported here) rather than S008."""
+        callee = unparen(call.callee)
+        if isinstance(callee, ast.Name):
+            if self.lookup_name(callee.ident, None, callee.hygiene) is not None:
+                return False
+            if self.macro_item_failed:
+                return True  # an earlier macro call of this module failed: it may have made it
+            self.error("N001", f"cannot find the macro `{callee.ident}` in this scope", callee.span,
+                       label="not found")
+            return True
+        if isinstance(callee, ast.Field):
+            isym = self.import_of(callee.base, None)
+            if isym is not None and isym.target is not None and isym.target.lookup(callee.name) is None:
+                self.error("N001", f"cannot find the macro `{callee.name}` in module `{isym.target.module_path}`",
+                           callee.name_span, label="not found")
+                return True
+        return False
+
+    def define_generated(self, ms: R.ModuleScope, item: ast.Item) -> None:
+        """Define a generated item like ``resolve.define_module_names`` does
+        (N002 with labels at both definitions on a clash)."""
+        syms: list[R.Symbol] = []
+        if isinstance(item, ast.FnDecl):
+            if item.is_extern:
+                abi = item.abi if item.abi is not None else "c"
+                syms.append(R.ExternFnSymbol(item.name, item.name_span, item, abi))
+            else:
+                syms.append(R.FnSymbol(item.name, item.name_span, item, None, ms.qualify(item.name)))
+        elif isinstance(item, ast.ConstDecl):
+            syms.append(R.ConstSymbol(item.name, item.name_span, item, None, ms.qualify(item.name)))
+        elif isinstance(item, ast.ExternBlock):
+            for fn in item.fns:
+                esym = R.ExternFnSymbol(fn.name, fn.name_span, fn, item.abi)
+                if item.is_pub:
+                    esym.is_pub = True
+                if item.pub_package and not esym.is_pub:
+                    esym.pub_package = True
+                syms.append(esym)
+        hyg = 0
+        if isinstance(item, ast.FnDecl) or isinstance(item, ast.ConstDecl):
+            hyg = item.hygiene
+        g = self.expansion(hyg)
+        for sym in syms:
+            sym.generated = True
+            if g is not None and g.kind == "gensym":
+                sym.gensym = hyg
+                if isinstance(sym, R.FnSymbol) or isinstance(sym, R.ConstSymbol):
+                    sym.link_qual = R.hkey(sym.qual_name, hyg)  # never another link name (D-185)
+            ms.define(sym, self.diags)
+
     def report_splice_later(self, sym: R.FnSymbol, span: Span) -> None:
-        """T015 until phase 4f: the result of a macro used where code is
-        expected (an expression, statement, item or type position of run-time
-        code) would be spliced (spec 6.4 "Getting code out: splicing")."""
-        self.error("T015", f"splicing the code `{sym.qual_name}` returns into the program arrives in phase 4f",
+        """T015 (phase 4f, decisions D-182): code a macro returns is spliced
+        only for a direct call -- ``m(..)``, ``module.m(..)``,
+        ``Type.m(..)`` -- not one through method-call syntax."""
+        self.error("T015", f"the code `{sym.qual_name}` returns is spliced only by a direct call of the macro",
                    span, label="code used as a run-time value",
-                   help="until then, call macros from comptime code (a `comptime { }` block, a constant, a "
-                        "comptime-only function) and inspect the code there: `.to_text()`, `.len()`, "
-                        "`.parse(K)` (decisions D-170)")
+                   help="call the macro as `m(..)`, `module.m(..)` or `Type.m(..)`, or call it from comptime "
+                        "code and inspect the code there: `.to_text()`, `.len()`, `.parse(K)` (decisions D-182)")
 
     def reflect_view(self, t: T.Type, ms: R.ModuleScope | None) -> str:
         """The visibility class ("all", "package", "public") of the module
@@ -4388,8 +5224,15 @@ class Checker:
     def embed(self, lit: ast.StrLit) -> tuple[bytes, str, str] | None:
         """Read the file the literal path of an ``@embed_file`` call names
         (D-163..D-165, D-169): (its bytes, the printed path, the real
-        path), or None after reporting C004 / D003 at the literal."""
-        ms = self.module_of_file(lit.span.file)
+        path), or None after reporting C004 / D003 at the literal.  A
+        literal a macro's ``quote`` made resolves relative to the macro's
+        file -- the lexical rule through the token's own span (phase 4f,
+        decisions D-184) -- one the caller wrote in an argument to the
+        caller's."""
+        file = lit.span.file
+        if lit.span.expansion is not None:
+            file = lit.span.expansion.origin.file
+        ms = self.module_of_file(file)
         if ms.path in self.embeds.unsaved:
             self.embed_report("C004", f"`@embed_file` cannot be used in `{EM.show(ms.path)}`: it is not saved to a "
                               "file, so it has no directory to resolve paths against", lit.span,
@@ -4476,11 +5319,11 @@ class Checker:
         if not isinstance(cur, ast.Name):
             return False
         if scope is not None:
-            entry = scope.lookup(cur.ident)
+            entry = scope_entry(scope, cur.ident, cur.hygiene)
             if entry is not None:
                 return (isinstance(entry, R.ConstValue) and entry.kind == "value" and entry.ty is not None
                         and contains_comptime_only(entry.ty))
-        sym = self.lookup_name(cur.ident, None)
+        sym = self.lookup_name(cur.ident, None, cur.hygiene)
         return isinstance(sym, R.ConstSymbol) and sym.struct is None and sym.enum is None
 
     def static_walk(self, e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None, quiet: bool,
@@ -4522,7 +5365,7 @@ class Checker:
             stack: list[ast.Expr] = [sb]
             while len(stack) > 0:
                 cur = stack.pop()
-                if isinstance(cur, ast.Name) and is_value_entry(scope.lookup(cur.ident)):
+                if isinstance(cur, ast.Name) and is_value_entry(scope_entry(scope, cur.ident, cur.hygiene)):
                     return None
                 for c in ast_children(cur):
                     stack.append(c)
@@ -4531,14 +5374,14 @@ class Checker:
     def static_root(self, e: ast.Name, scope: R.LocalScope | None) -> StaticVal | None:
         cv: R.ConstValue | None = None
         if scope is not None:
-            entry = scope.lookup(e.ident)
+            entry = scope_entry(scope, e.ident, e.hygiene)
             if entry is not None:
                 if isinstance(entry, R.ConstValue):
                     cv = entry
                 else:
                     return None
         if cv is None:
-            sym = self.lookup_name(e.ident, None)
+            sym = self.lookup_name(e.ident, None, e.hygiene)
             if not isinstance(sym, R.ConstSymbol) or sym.struct is not None or sym.enum is not None:
                 return None
             cv = self.eval_const(sym, e.span)
@@ -4663,9 +5506,9 @@ class Checker:
         if isinstance(e, ast.Name):
             entry = None
             if scope is not None:
-                entry = scope.lookup(e.ident)
+                entry = scope_entry(scope, e.ident, e.hygiene)
             if entry is None:
-                sym = self.lookup_name(e.ident, None)
+                sym = self.lookup_name(e.ident, None, e.hygiene)
                 if isinstance(sym, R.ConstSymbol):
                     entry = self.eval_const(sym, e.span)
             if isinstance(entry, R.ConstValue) and entry.kind == "int":
@@ -4758,6 +5601,8 @@ class Checker:
                             span=d.span, is_unsafe=d.is_unsafe, is_pub=d.is_pub, is_export=False,
                             owner=owner, name_span=d.name_span, instance_text=sym.instance_text,
                             instance_short=sym.short_text, precheck=sym.precheck)
+        if d.is_unsafe:
+            hfn.macro_origin = self.macro_origin(d.macro_origin)  # `charmi audit` (phase 4f, D-188)
         seen: dict[str, Span] = {}
         saved_sig = self.sig_params
         saved_sig_spans = self.sig_param_spans
@@ -4803,7 +5648,7 @@ class Checker:
                 seen[p.name] = p.name_span
             self.check_type_size(ty, p.ty.span)
             local = hir.HLocal(name=p.name, ty=ty, mutable=False, span=p.name_span, is_param=True,
-                               id=len(hfn.params))
+                               id=len(hfn.params), hygiene=p.hygiene)
             hfn.params.append(local)
             hfn.locals.append(local)
         if d.is_variadic:
@@ -4982,7 +5827,7 @@ class Checker:
                 cv = R.ConstValue("value", pty)
                 cv.is_param = True
                 if p.name != "_":
-                    scope.define(p.name, cv)
+                    scope.define(R.hkey(p.name, p.hygiene), cv)
             else:
                 local = hir.HLocal(name=p.name, ty=pty, mutable=False, span=p.name_span, is_param=True,
                                    id=len(hfn.params))
@@ -5464,7 +6309,19 @@ class Checker:
         """One top-level evaluation of ``h`` by the interpreter: its value,
         or None after an error (reported)."""
         ev = CT.Evaluator(self, self.diags, site, label)
-        return ev.run(h)
+        qs = self.quota_state
+        self.quota_state = None
+        if qs is None:
+            return ev.run(h)
+        # A macro call being expanded: the quota its root expansion shares
+        # (phase 4f, decisions D-186).
+        ev.quota = qs.quota
+        ev.branches = qs.branches
+        try:
+            return ev.run(h)
+        finally:
+            qs.quota = ev.quota
+            qs.branches = ev.branches
 
     def comptime_failed(self, first: int) -> None:
         """An evaluation failed: when only no-panic obligations were
@@ -5949,9 +6806,9 @@ class Checker:
         for local in e.locals:
             cv = R.ConstValue("runtime", local.ty)
             cv.decl_span = local.span
-            env.define(local.name, cv)
+            env.define(R.hkey(local.name, local.hygiene), cv)  # its scope key (D-185)
         for local, v in binds:
-            env.define(local.name, self.frozen_const(v, local.ty, e.span))
+            env.define(R.hkey(local.name, local.hygiene), self.frozen_const(v, local.ty, e.span))
         node = e.node
         kind = "struct"
         if isinstance(node, ast.EnumType):
@@ -6103,11 +6960,11 @@ class Checker:
         ``f.Error`` type (D-124).  A local value of that name shadows it."""
         e = unparen(e)
         if isinstance(e, ast.Name):
-            if scope is not None and scope.lookup(e.ident) is not None:
+            if scope is not None and scope_entry(scope, e.ident, e.hygiene) is not None:
                 return None
             if self.sig_params is not None and e.ident in self.sig_params:
                 return None
-            sym = self.lookup_name(e.ident, None)
+            sym = self.lookup_name(e.ident, None, e.hygiene)
             if isinstance(sym, R.FnSymbol):
                 return sym
             return None
@@ -6537,6 +7394,9 @@ class BodyChecker:
         # The element locals of the `$( ... )*` repetitions checked so far
         # (for M004's help, decisions D-179).
         self.repeat_elems: set[hir.HLocal] = set()
+        # Phase 4f (D-181): (function, parameter) a raw group argument is
+        # being converted for (M001's label).
+        self.raw_param: tuple[str, str] | None = None
         self.unrolled = 0
         self.next_id = 0
         if hfn is not None:
@@ -6724,7 +7584,7 @@ class BodyChecker:
         for p in self.hfn.params:
             self.c.ensure_error_sets(p.ty, p.span, False)  # `e: parse.Error` (D-124)
             if p.name != "_":  # `_` binds no name (D-133)
-                self.scope.define(p.name, p)
+                self.scope.define(R.hkey(p.name, p.hygiene), p)
         # The sets the declared result type names (`fn m() parse.Error!u32`)
         # are resolved before the body builds their values; a `!T`
         # function's own set is the one it infers (only its `T` is looked
@@ -7149,8 +8009,8 @@ class BodyChecker:
             if i < len(info.modes) and info.modes[i] == "move" and T.is_linear(f.ty):
                 sec: list[Label] = []
                 if f.span is not None:
-                    sec.append(Label(f.span, f"captures the linear value `{f.name}` by move"))
-                self.error("L009", f"linear value `{f.name}` captured by a closure that is used as a "
+                    sec.append(Label(f.span, f"captures the linear value `{R.hkey_name(f.name)}` by move"))
+                self.error("L009", f"linear value `{R.hkey_name(f.name)}` captured by a closure that is used as a "
                            f"non-linear `{target}` value", h.span,
                            label="a linear closure cannot become a `fn` value", secondary=sec,
                            help="a `fn` value may be called any number of times (or never), but the linear "
@@ -7406,6 +8266,8 @@ class BodyChecker:
             return self.check_match(e, expected)
         if isinstance(e, ast.Try):
             q_span = Span(e.span.file, e.span.end - 1, e.span.end)
+            if e.span.expansion is not None:
+                q_span = e.span  # a macro-made `?`: the call (D-184)
             return self.check_try(e.operand, q_span, e.span)
         if isinstance(e, ast.Unary):
             return self.check_unary(e, expected)
@@ -7415,6 +8277,8 @@ class BodyChecker:
             return self.check_cast(e)
         if isinstance(e, ast.StructLit):
             return self.check_struct_lit(e)
+        if isinstance(e, ast.RawGroup):
+            return self.check_raw_group(e, expected)  # phase 4f (D-181)
         if isinstance(e, ast.Block):
             if (len(e.stmts) == 0 and e.tail is None and not e.is_unsafe and not e.is_comptime):
                 return hir.HVoidLit(T.VOID, e.span)
@@ -7457,6 +8321,157 @@ class BodyChecker:
         # Children of unsupported constructs are not checked: no cascades.
         self.error("T015", "feature not supported yet: " + why, e.span, label="not supported yet")
         return self.err_expr(e.span)
+
+    # -- raw brace arguments and splicing (phase 4f, spec 6.4, D-180..D-188) --
+
+    def raw_ctx(self) -> str:
+        """The hygiene context of the tokens of a raw group written here:
+        the caller's ("" for code the user wrote), or -- in the body of a
+        comptime-only function, a macro's -- its definition context, which a
+        splice replaces (decisions D-185)."""
+        if self.in_comptime() and self.sym is not None and self.sym.comptime_only:
+            return self.hygiene_ctx()
+        return ""
+
+    def check_raw_group(self, e: ast.RawGroup, expected: T.Type | None) -> hir.HExpr:
+        """A raw ``{ ... }`` argument (spec 6.4's table; decisions D-181): a
+        ``comptime Tokens`` parameter takes the token tree between the
+        braces, a ``comptime Ast(K)`` one its parse as ``K`` (M001 at the
+        offending token, with a label at the whole group), anything else the
+        ordinary block -- reporting the errors its parse found then."""
+        e.read = True
+        if expected is T.TOKENS or isinstance(expected, T.AstType):
+            toks = e.trees
+            if not isinstance(toks, MC.MTokens):
+                toks = MC.raw_trees(e.tokens, self.raw_ctx(), e.span)
+                if expected is T.TOKENS:
+                    self.c.raw_token_args.append(e.span)
+            if expected is T.TOKENS:
+                return hir.HMetaValue(T.TOKENS, e.span, toks)
+            assert isinstance(expected, T.AstType)
+            what = f"parsed as `{expected.kind}`"
+            if self.raw_param is not None:
+                what = what + f" for parameter `{self.raw_param[1]}` of `{self.raw_param[0]}`"
+            if e.trees is None:
+                le = MC.first_lex_error(e.tokens)
+                if le is not None:
+                    assert isinstance(le, LexError)
+                    self.error("M001", f"invalid `{expected.kind}` argument: {le.message}", le.span,
+                               label="not valid code here", secondary=[Label(e.span, what)],
+                               help=f"a `comptime {expected}` parameter takes its `{{ ... }}` argument as Charmi code "
+                                    "(spec 6.4, decisions D-181)")
+                    return self.err_expr(e.span)
+            end: Span | None = None
+            if e.close_tok is not None:
+                end = e.close_tok.span  # an early end: at the group's `}` (D-181)
+            res = MC.parse_tokens(toks, expected.kind, e.span, end)
+            if isinstance(res, MC.ParseFailure):
+                self.error("M001", f"invalid `{expected.kind}` argument: {res.message}", res.span,
+                           label="here", secondary=[Label(e.span, what)],
+                           help=f"a `comptime {expected}` parameter takes its `{{ ... }}` argument parsed as one "
+                                f"`{expected.kind}` (spec 6.4, decisions D-181)")
+                return self.err_expr(e.span)
+            return hir.HMetaValue(expected, e.span, res)
+        return self.raw_block(e, expected)
+
+    def raw_block(self, e: ast.RawGroup, expected: T.Type | None) -> hir.HExpr:
+        """The block reading of a raw group, exactly as if no macro feature
+        existed (spec 6.4): the errors its parse found -- a struct-literal
+        shape's own, or the block's -- are reported now (D-181)."""
+        e.read = True
+        if len(e.struct_errors) > 0:
+            PR.report_saved(self.diags, e.struct_errors)
+            return self.err_expr(e.span)
+        if len(e.errors) > 0:
+            PR.report_saved(self.diags, e.errors)
+        if e.block is None:
+            return self.err_expr(e.span)
+        return self.check_expr(e.block, expected)
+
+    def raw_struct_errors(self, e: ast.Call) -> bool:
+        """A trailing or paren-less group with the struct-literal shape that
+        is no struct-literal body, of a call that does not take it as code:
+        the struct literal's errors, as before macros (decisions D-181)."""
+        if not e.trailing_group or len(e.args) == 0:
+            return False
+        last = e.args[len(e.args) - 1]
+        if not isinstance(last, ast.RawGroup) or len(last.struct_errors) == 0:
+            return False
+        if self.c.takes_raw_code(e.callee, len(e.args) - 1, self.owner, self.scope):
+            return False
+        last.read = True
+        PR.report_saved(self.diags, last.struct_errors)
+        return True
+
+    def macro_call(self, e: ast.Expr) -> ast.Call | None:
+        """``e`` is a macro call whose code run-time code splices here: a
+        call (also trailing / paren-less) of a function returning `Tokens` /
+        `Ast(K)`, or a struct literal ``m { ... }`` naming a macro that
+        takes the group (decisions D-181, D-182); None in comptime code,
+        where a macro call is an ordinary value."""
+        if self.in_comptime():
+            return None
+        if isinstance(e, ast.StructLit) and e.raw is not None:
+            return self.c.struct_macro_call(e, self.owner, self.scope)
+        if isinstance(e, ast.Call) and self.c.code_callee(e, self.owner, self.scope) is not None:
+            return e
+        return None
+
+    def expand_here(self, call: ast.Call, pos: str) -> ast.Node | None:
+        sym = self.c.code_callee(call, self.owner, self.scope)
+        if sym is None:
+            return None
+        return self.c.expand_call(call, sym, pos, self.owner, self.scope)
+
+    def block_stmt(self, s: ast.Stmt, stmts: list[hir.HStmt]) -> bool:
+        """Check one statement of a block, appending its HIR; a macro call
+        in statement position is expanded into block contents spliced in
+        place, without a new scope (decisions D-182).  True if it diverges."""
+        if isinstance(s, ast.ExprStmt):
+            call = self.macro_call(s.expr)
+            if call is not None:
+                node = self.expand_here(call, "Stmts")
+                if not isinstance(node, ast.Block):
+                    return False
+                div = False
+                for s2 in node.stmts:
+                    if self.ct_stopped:
+                        break
+                    if self.block_stmt(s2, stmts):
+                        div = True
+                if node.tail is not None and not self.ct_stopped:
+                    if self.block_stmt(ast.ExprStmt(span=node.tail.span, expr=node.tail), stmts):
+                        div = True
+                return div
+        div = False
+        for hs in self.check_stmt(s):
+            stmts.append(hs)
+            if self.stmt_diverges(hs):
+                div = True
+        return div
+
+    def compile_error_at(self, e: ast.BuiltinCall) -> hir.HExpr:
+        """``@compile_error_at(span, msg)`` (spec 6.4 "Errors from macros";
+        decisions D-188): comptime code reports C011 with ``msg`` at a
+        token's or node's ``Span`` -- in the caller's code for its argument
+        tokens -- with a label at this call, when it is evaluated.  The
+        evaluation stops there (its type is ``never``), so nothing
+        cascades."""
+        if len(e.args) != 2 or len(e.kwargs) != 0:
+            self.error("T002", "`@compile_error_at` takes two arguments: a `Span` and the message", e.span,
+                       label=builtin_args_label(e))
+            return self.err_expr(e.span)
+        if not self.in_comptime():
+            self.error("C008", "`@compile_error_at` is only available in compile-time code", e.span,
+                       label="run-time code",
+                       help="call it from a macro or other comptime code, with the span of a token or node of "
+                            "the code it rejects (spec 6.4, decisions D-188)")
+            return self.err_expr(e.span)
+        sp = self.expr_to(e.args[0], T.SPAN)
+        msg = self.expr_to(e.args[1], BYTES)
+        if is_err(sp.ty) or is_err(msg.ty):
+            return self.err_expr(e.span)
+        return hir.HComptimeBuiltin(T.NEVER, e.span, "compile_error_at", [sp, msg], None)
 
     # -- code as comptime values (phase 4e, spec 6.4, decisions D-170..D-178) --
 
@@ -7545,7 +8560,7 @@ class BodyChecker:
         while isinstance(root, ast.Field):
             root = root.base
         if isinstance(root, ast.Name):
-            entry = self.scope.lookup(root.ident)
+            entry = scope_entry(self.scope, root.ident, root.hygiene)
             if isinstance(entry, hir.HLocal) and entry in self.repeat_elems:
                 return root.ident
         return ""
@@ -7596,7 +8611,7 @@ class BodyChecker:
         elems: list[hir.HLocal] = []
         failed = False
         for root in roots:
-            if self.quiet_slice_elem(root.ident) is None:
+            if self.quiet_slice_elem(root.ident, root.hygiene) is None:
                 continue
             hd = self.check_name(root)
             if is_err(hd.ty):
@@ -7609,7 +8624,8 @@ class BodyChecker:
             if isinstance(hd.ty, T.ArrayType):
                 hd = self.use_value(hd)
             local = self.new_local(root.ident, et, False, root.span)
-            inner.define(root.ident, local)
+            local.hygiene = root.hygiene
+            inner.define(R.hkey(root.ident, root.hygiene), local)
             drivers.append(hd)
             elems.append(local)
             self.repeat_elems.add(local)
@@ -7629,18 +8645,18 @@ class BodyChecker:
         self.scope = saved
         return hir.HQuoteRepeat(parts, drivers, elems, p.open_span, p.close_span)
 
-    def quiet_slice_elem(self, name: str) -> T.Type | None:
+    def quiet_slice_elem(self, name: str, hyg: int = 0) -> T.Type | None:
         """The element type of the comptime slice ``name`` denotes (a
         local, a comptime parameter, a constant), None if it is no slice --
         without reporting anything (the splice reports its own errors)."""
-        entry = self.scope.lookup(name)
+        entry = scope_entry(self.scope, name, hyg)
         ty: T.Type | None = None
         if isinstance(entry, hir.HLocal):
             ty = entry.ty
         elif isinstance(entry, R.ConstValue):
             ty = entry.ty
         elif entry is None:
-            sym = self.c.lookup_name(name, None)
+            sym = self.c.lookup_name(name, None, hyg)
             if isinstance(sym, R.ConstSymbol):
                 cv = self.c.eval_const(sym, None)
                 ty = cv.ty
@@ -7874,7 +8890,12 @@ class BodyChecker:
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if not self.in_comptime():
-            self.c.report_splice_later(sym, e.span)
+            if T.is_code_type(hfn.ret):
+                self.c.report_splice_later(sym, e.span)
+            else:
+                self.error("C008", f"`{sym.qual_name}` makes a `{hfn.ret}`, which exists only at compile time",
+                           e.span, label="used in run-time code",
+                           help="call it from a macro or other comptime code (spec 6.4, decisions D-185)")
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         args: list[hir.HExpr] = list(pre)
@@ -7935,7 +8956,7 @@ class BodyChecker:
         so its type is only known when the code runs (decisions D-153)."""
         e = unparen(e)
         if isinstance(e, ast.Name):
-            return isinstance(self.scope.lookup(e.ident), hir.HLocal)
+            return isinstance(scope_entry(self.scope, e.ident, e.hygiene), hir.HLocal)
         if isinstance(e, ast.ArrayType):
             # The length is an expression: `[n]u8`, `[t.size]u8` (D-161).
             return self.mentions_local(e.length) or self.names_ct_local(e.elem)
@@ -8153,15 +9174,16 @@ class BodyChecker:
     def check_name(self, e: ast.Name) -> hir.HExpr:
         name = e.ident
         if name == "_":
-            return self.topic_ref(e.span)
-        entry = self.scope.lookup(name)
+            return self.topic_ref(e.span, e.hygiene)
+        entry = scope_entry(self.scope, name, e.hygiene)
+        key = R.hkey(name, e.hygiene)
         if isinstance(entry, hir.HLocal):
-            if self.runtime_local(name):
+            if self.runtime_local(key):
                 self.report_runtime_value(f"`{name}`", entry.span, e.span, name)
                 return self.err_expr(e.span)
             return hir.HLocalRef(entry.ty, e.span, entry)
         if isinstance(entry, CaptureEntry):
-            if self.runtime_local(name):
+            if self.runtime_local(key):
                 # A capture is a run-time value of the closure (D-139):
                 # named as written, not as the closure's hidden receiver.
                 self.report_runtime_value(f"the capture `{name}`", entry.decl_span, e.span)
@@ -8172,9 +9194,11 @@ class BodyChecker:
             return self.err_expr(e.span)
         if isinstance(entry, R.ConstValue):
             return self.const_to_expr(entry, e.span, name)
-        if name == "Self" and self.owner is not None:
-            return self.type_value(self.owner, e.span, "`Self`")
-        sym = self.c.lookup_name(name, e.span)
+        if name == "Self" and self.c.self_owner(self.owner, e.hygiene) is not None:
+            so = self.c.self_owner(self.owner, e.hygiene)
+            assert so is not None
+            return self.type_value(so, e.span, "`Self`")
+        sym = self.c.lookup_name(name, e.span, e.hygiene)
         if sym is not None:
             return self.symbol_value(sym, e.span, name)
         if name in T.PRIMITIVES:
@@ -8402,6 +9426,17 @@ class BodyChecker:
     # -- calls ---------------------------------------------------------------
 
     def check_call(self, e: ast.Call, expected: T.Type | None = None) -> hir.HExpr:
+        if self.raw_struct_errors(e):
+            return self.err_expr(e.span)
+        if not self.in_comptime():
+            msym = self.c.code_callee(e, self.owner, self.scope)
+            if msym is not None:
+                # A macro call in an expression position of run-time code:
+                # its code is spliced here (phase 4f, decisions D-182).
+                node = self.c.expand_call(e, msym, "Expr", self.owner, self.scope)
+                if not isinstance(node, ast.Expr):
+                    return self.err_expr(e.span)
+                return self.check_expr(node, expected)
         callee = unparen(e.callee)
         if isinstance(callee, ast.DotName) and callee.ident is not None and callee.elems is None:
             return self.check_dot_variant(callee.ident, e.args, e.span, callee.span, expected)
@@ -8421,8 +9456,8 @@ class BodyChecker:
             # `x |> _(1)`: the topic is called (D-133).
             return self.call_value(e, self.check_name(callee))
         if isinstance(callee, ast.Name):
-            entry = self.scope.lookup(callee.ident)
-            sym = self.c.lookup_name(callee.ident, callee.span)
+            entry = scope_entry(self.scope, callee.ident, callee.hygiene)
+            sym = self.c.lookup_name(callee.ident, callee.span, callee.hygiene)
             if entry is None and sym is None and callee.ident in BUILTIN_VARIANTS:
                 return self.check_builtin_ctor(callee.ident, e.args, e.span, callee.span, expected)
             if entry is None and sym is None and callee.ident == "Range" and self.c.is_range_ctor(e, self.owner,
@@ -8680,9 +9715,9 @@ class BodyChecker:
         if cap.name == "_":
             self.report_topic_capture(name_span)
             return self.err_expr(cap.span)
-        entry = self.scope.lookup(cap.name)
+        entry = scope_entry(self.scope, cap.name, cap.hygiene)
         if not is_value_entry(entry):
-            if entry is None and self.c.lookup_name(cap.name, None) is None:
+            if entry is None and self.c.lookup_name(cap.name, None, cap.hygiene) is None:
                 self.error("N001", f"cannot find value `{cap.name}` in this scope", name_span, label="not found")
             else:
                 self.error("T027", f"`{cap.name}` is not a local variable, so it cannot be captured", name_span,
@@ -8690,7 +9725,7 @@ class BodyChecker:
                            help="a closure body can use constants, functions and other items directly; only "
                                 "local variables are captured (decisions D-091)")
             return self.err_expr(cap.span)
-        name_e = ast.Name(span=name_span, ident=cap.name)
+        name_e = ast.Name(span=name_span, ident=cap.name, hygiene=cap.hygiene)
         if cap.mode == "move":
             h = self.check_name(name_e)
             if is_err(h.ty):
@@ -8719,23 +9754,28 @@ class BodyChecker:
         values: list[hir.HExpr] = []
         modes: list[str] = []
         failed: list[str] = []
+        cap_keys: list[str] = []
         for cap in e.captures:
             name_span = Span(cap.span.file, cap.span.end - len(cap.name), cap.span.end)
-            if cap.name in names:
-                R.report_duplicate(cap.name, name_span, names[cap.name], self.diags)
+            if cap.span.expansion is not None:
+                name_span = cap.span  # macro-made: the call (D-184)
+            ckey = R.hkey(cap.name, cap.hygiene)  # hygienic (D-185)
+            if ckey in names:
+                R.report_duplicate(cap.name, name_span, names[ckey], self.diags)
                 continue
-            names[cap.name] = name_span
+            names[ckey] = name_span
             h = self.check_capture(cap, name_span)
             if not is_err(h.ty) and contains_comptime_only(h.ty):
                 self.runtime_type(h.ty, name_span, f"the capture `{cap.name}`", True)
-                failed.append(cap.name)
+                failed.append(ckey)
                 continue
             if is_err(h.ty):
-                failed.append(cap.name)
+                failed.append(ckey)
                 continue
-            fields.append(T.StructField(cap.name, h.ty, name_span, False))
+            fields.append(T.StructField(ckey, h.ty, name_span, False))  # `tmp#N` for a macro's (D-185)
             values.append(h)
             modes.append(cap.mode)
+            cap_keys.append(ckey)
         ptypes: list[T.Type] = []
         pnames: dict[str, Span] = {}
         for p in e.params:
@@ -8746,16 +9786,17 @@ class BodyChecker:
                                 "parameter instead (decisions D-142)")
             pt = self.runtime_type(self.eval_type(p.ty), p.ty.span, f"the closure parameter `{p.name}`", True)
             self.c.check_type_size(pt, p.ty.span)
-            first = pnames.get(p.name)
+            pkey = R.hkey(p.name, p.hygiene)
+            first = pnames.get(pkey)
             if first is None:
-                first = names.get(p.name)
+                first = names.get(pkey)
             if p.name == "_":
                 pass  # an unnamed parameter: `_` binds no name (D-133)
             elif first is not None:
                 R.report_duplicate(p.name, p.name_span, first, self.diags)
             else:
                 R.check_definable_name(p.name, p.name_span, self.diags)
-                pnames[p.name] = p.name_span
+                pnames[pkey] = p.name_span
             ptypes.append(pt)
         ret: T.Type = T.VOID
         if e.ret is not None:
@@ -8832,19 +9873,21 @@ class BodyChecker:
             via_self: hir.HLocal | None = self_local
             if kind == "value":
                 assert f.span is not None
-                local = bc.new_local(f.name, f.ty, False, f.span)
+                local = bc.new_local(R.hkey_name(f.name), f.ty, False, f.span)
                 bc.capture_locals.add(local)
                 binds.append(hir.HPatBind(f.span, f.ty, local))
                 via_self = None
-            ce = CaptureEntry(f.name, modes[k], k, f.ty, via_self, local)
+            ce = CaptureEntry(R.hkey_name(f.name), modes[k], k, f.ty, via_self, local)
             ce.decl_span = f.span
-            root.define(f.name, ce)
+            root.define(cap_keys[k], ce)
             k += 1
         for name in failed:
             root.define(name, R.ConstValue("error", ERR))
+        k = 0
         for pl in plocals:
             if pl.name != "_":  # `_` binds no name (D-133)
-                root.define(pl.name, pl)
+                root.define(R.hkey(pl.name, e.params[k].hygiene), pl)
+            k += 1
         body = bc.check_block(e.body, ret)
         if kind == "value" and self_local is not None:
             # A linear closure owns its captures: the call first takes the
@@ -9093,7 +10136,7 @@ class BodyChecker:
         return False
 
     def check_args(self, e: ast.Call, name: str, params: list[T.Type], variadic: bool,
-                   pre: list[hir.HExpr]) -> list[hir.HExpr]:
+                   pre: list[hir.HExpr], pnames: list[str] | None = None) -> list[hir.HExpr]:
         n_fixed = len(params)
         total = len(pre) + len(e.args)
         if (not variadic and total != n_fixed) or (variadic and total < n_fixed):
@@ -9109,7 +10152,10 @@ class BodyChecker:
         i = len(pre)
         for a in e.args:
             if i < n_fixed:
+                if isinstance(a, ast.RawGroup) and pnames is not None and i < len(pnames):
+                    self.raw_param = (name, pnames[i])
                 h = self.arg_to(a, params[i])
+                self.raw_param = None
             else:
                 h = self.expr_infer(a)
                 if variadic:
@@ -9185,7 +10231,7 @@ class BodyChecker:
         assert isinstance(d, ast.FnDecl)
         if d.is_unsafe:
             self.require_unsafe(f"call to unsafe function `{sym.qual_name}`", e.span)
-        args = self.check_args(e, sym.qual_name, params, False, pre)
+        args = self.check_args(e, sym.qual_name, params, False, pre, [p.name for p in hfn.params])
         return hir.HCall(hfn.ret, e.span, hfn, args)
 
     def comptime_only_call(self, e: ast.Call, sym: R.FnSymbol, hfn: hir.HFunction,
@@ -9205,10 +10251,11 @@ class BodyChecker:
             if local is not None:
                 self.report_runtime_value(f"`{local.name}`", local.span, h.span)
         params = [p.ty for p in hfn.params]
-        args = self.check_args(e, sym.qual_name, params, False, pre)
+        args = self.check_args(e, sym.qual_name, params, False, pre, [p.name for p in hfn.params])
         self.leave_ct_region(saved)
         if T.is_code_type(hfn.ret):
-            # A macro's code in a run-time position: spliced in 4f (D-170).
+            # A macro reached through method-call syntax: only `m(..)`,
+            # `module.m(..)` and `Type.m(..)` calls are spliced (D-182).
             self.c.report_splice_later(sym, e.span)
             return self.err_expr(e.span)
         call = hir.HCall(hfn.ret, e.span, hfn, args)
@@ -9332,9 +10379,9 @@ class BodyChecker:
                 i += 1
                 continue
             cv.is_param = True  # shadowable like a parameter (D-144)
-            binds.append((p.name, cv))
+            binds.append((R.hkey(p.name, p.hygiene), cv))
             if p.name != "_":
-                scope.define(p.name, cv)
+                scope.define(R.hkey(p.name, p.hygiene), cv)
             if cv.kind == "type" and cv.type_value is not None and T.contains_param(cv.type_value):
                 opaque = True
             arg_spans[p.name] = a.span
@@ -9471,7 +10518,7 @@ class BodyChecker:
         while len(stack) > 0:
             cur = stack.pop()
             if isinstance(cur, ast.Name):
-                if isinstance(self.scope.lookup(cur.ident), hir.HLocal):
+                if isinstance(scope_entry(self.scope, cur.ident, cur.hygiene), hir.HLocal):
                     return True
                 continue
             if isinstance(cur, ast.Expr):
@@ -10729,11 +11776,15 @@ class BodyChecker:
         if isinstance(expected, T.RefType):
             hint = expected.pointee
         inner = unparen(e.operand)
-        if (isinstance(inner, ast.Name) and inner.ident == "_" and len(self.topics) > 0
-                and self.topics[len(self.topics) - 1].literal is not None):
+        lit_topic: TopicCtx | None = None
+        if isinstance(inner, ast.Name) and inner.ident == "_":
+            lit_topic = self.topic_of(inner.hygiene)
+            if lit_topic is not None and lit_topic.literal is None:
+                lit_topic = None
+        if lit_topic is not None:
             # `5 |> f(&_)`: the borrow is of the pipeline's one (immutable)
             # value, its hidden local (decisions D-134).
-            h = self.literal_topic_place(self.topics[len(self.topics) - 1], inner.span, hint)
+            h = self.literal_topic_place(lit_topic, inner.span, hint)
         else:
             h = self.check_expr(e.operand, hint)
         if is_err(h.ty):
@@ -11552,7 +12603,18 @@ class BodyChecker:
 
     def check_index(self, e: ast.Index) -> hir.HExpr:
         """``xs[i]`` on an array with a constant ``i < N`` (decisions D-057);
-        anything else is P005 until range analysis (phase 3)."""
+        anything else is P005 until range analysis (phase 3).  A macro call
+        as the index is expanded first, so one that makes a range `a..b`
+        slices like ``xs[a..b]`` (phase 4f, decisions D-182)."""
+        if isinstance(unparen(e.index), ast.Call) and not self.in_comptime():
+            idx = self.spliced_expr(e.index)
+            if idx is None:
+                self.expr_infer(e.base)
+                return self.err_expr(e.span)
+            if isinstance(idx, ast.Binary) and idx.op == "..":
+                return self.check_expr(ast.SliceExpr(span=e.span, base=e.base, lo=idx.lhs, hi=idx.rhs), None)
+            if idx is not unparen(e.index):
+                e = ast.Index(span=e.span, base=e.base, index=idx)
         sv = self.c.static_path(e, self.owner, self.scope, False, self.precheck)
         if sv is not None:
             # `T.fields[1]`, `FS[0]`: an element of data known when this code
@@ -11763,6 +12825,8 @@ class BodyChecker:
             return self.check_this(e)
         if name == "compile_error":
             return self.check_compile_error(e)
+        if name == "compile_error_at":
+            return self.compile_error_at(e)  # phase 4f (D-188)
         if name == "embed_file":
             return self.check_embed_file(e)
         if name in LATER_BUILTINS:
@@ -12063,7 +13127,7 @@ class BodyChecker:
         """The ``comptime for`` / ``inline for`` keywords."""
         text = source_text(e.span)
         i = text.find("for")
-        if i < 0:
+        if i < 0 or e.span.expansion is not None:
             return kw_span(e.span, 3)
         return Span(e.span.file, e.span.start, e.span.start + i + 3)
 
@@ -12284,7 +13348,7 @@ class BodyChecker:
                 return
             cv = result_const(CtResult(True, ty, v))
             cv.is_param = True
-            self.scope.define(p.name, cv)
+            self.scope.define(R.hkey(p.name, p.hygiene), cv)
             return
         if isinstance(p, ast.TuplePat) and isinstance(ty, T.TupleType) and isinstance(v, CT.VAgg):
             i = 0
@@ -12441,6 +13505,13 @@ class BodyChecker:
     # -- struct literals -----------------------------------------------------
 
     def check_struct_lit(self, e: ast.StructLit) -> hir.HExpr:
+        if e.raw is not None:
+            call = self.c.struct_macro_call(e, self.owner, self.scope)
+            if call is not None:
+                return self.check_call(call, None)  # `packet { ... }`: a macro's call (phase 4f, D-181)
+            e.raw.read = True
+            if len(e.raw.errors) > 0:
+                PR.report_saved(self.diags, e.raw.errors)  # its deferred lexical errors (D-180)
         st = self.eval_type(e.ty)
         if is_err(st):
             for fi in e.fields:
@@ -12570,21 +13641,43 @@ class BodyChecker:
         for s in b.stmts:
             if self.ct_stopped:
                 break  # a `@compile_error` was evaluated: the rest is not checked (D-157)
-            for hs in self.check_stmt(s):
-                stmts.append(hs)
-                if self.stmt_diverges(hs):
+            if self.block_stmt(s, stmts):
+                div = True
+        # A macro call as the tail: its code is block contents spliced here,
+        # whose own tail is the block's (phase 4f, decisions D-182).
+        tail_node = b.tail
+        tail_failed = False
+        while tail_node is not None and not self.ct_stopped:
+            tcall = self.macro_call(tail_node)
+            if tcall is None:
+                break
+            tnode = self.expand_here(tcall, "Stmts")
+            if not isinstance(tnode, ast.Block):
+                tail_node = None
+                tail_failed = True
+                break
+            for s2 in tnode.stmts:
+                if self.ct_stopped:
+                    break
+                if self.block_stmt(s2, stmts):
                     div = True
+            tail_node = tnode.tail
         tail: hir.HExpr | None = None
         ty: T.Type = T.VOID
         if self.ct_stopped:
             ty = T.NEVER  # reported (C011), or unavailable in the pre-check (D-159): never lowered
-        elif b.tail is not None:
+        elif tail_failed:
+            tail = self.err_expr(b.end_span)
+            ty = ERR
+            if expected is not None:
+                ty = expected
+        elif tail_node is not None:
             if is_void(expected):
                 # decisions D-024: a void-expected block discards its tail value.
-                if self.is_blocklike(b.tail):
-                    h = self.check_expr(b.tail, T.VOID)
+                if self.is_blocklike(tail_node):
+                    h = self.check_expr(tail_node, T.VOID)
                 else:
-                    h = self.check_expr(b.tail, None)
+                    h = self.check_expr(tail_node, None)
                 h = self.use_value(h)
                 h = self.materialize(h, None)
                 if is_void(h.ty) or is_never(h.ty):
@@ -12594,13 +13687,13 @@ class BodyChecker:
                     tail = h
                     ty = T.VOID
                 else:
-                    stmts.append(hir.HExprStmt(b.tail.span, h))
+                    stmts.append(hir.HExprStmt(tail_node.span, h))
                     ty = T.VOID
             else:
                 if alt_opt is not None and expected is not None:
-                    h = self.check_alt(b.tail, expected, alt_opt)
+                    h = self.check_alt(tail_node, expected, alt_opt)
                 else:
-                    h = self.check_expr(b.tail, expected)
+                    h = self.check_expr(tail_node, expected)
                 h = self.use_value_as(h, expected)
                 if is_never(h.ty):
                     ty = T.NEVER
@@ -12626,7 +13719,14 @@ class BodyChecker:
             self.unsafe_depth -= 1
         self.block_defers.pop()
         self.scope = saved_scope
-        return hir.HBlock(ty, b.span, stmts, tail, b.end_span, b.is_unsafe)
+        hb = hir.HBlock(ty, b.span, stmts, tail, b.end_span, b.is_unsafe)
+        if b.is_unsafe:
+            # For `charmi audit` (phase 4f, decisions D-188): the macro whose
+            # `quote` made the `unsafe` keyword, if one did.
+            hb.macro_origin = self.c.macro_origin(b.macro_origin)
+            if self.hfn is not None:
+                self.hfn.unsafe_blocks.append(hb)
+        return hb
 
     def check_comptime_block(self, b: ast.Block, expected: T.Type | None, alt_opt: T.Type | None) -> hir.HExpr:
         """``comptime { ... }`` / ``comptime expr`` in run-time code (spec
@@ -12757,7 +13857,7 @@ class BodyChecker:
         while len(stack) > 0:
             cur = stack.pop()
             if isinstance(cur, ast.Name):
-                entry = self.scope.lookup(cur.ident)
+                entry = scope_entry(self.scope, cur.ident, cur.hygiene)
                 if isinstance(entry, hir.HLocal) and entry.is_param and entry in self.hfn.params:
                     return True
                 continue
@@ -12766,11 +13866,31 @@ class BodyChecker:
                     stack.append(c)
         return False
 
+    def spliced_expr(self, e: ast.Expr) -> ast.Expr | None:
+        """``e`` with a macro call of run-time code replaced by its expansion
+        (again while the expansion is one), for the positions that look at
+        the syntax of their code -- a `for` iterable and an index, where a
+        range `a..b` is allowed (phase 4f, decisions D-182: expanded code is
+        checked like hand-written code); None after an error (reported)."""
+        cur = unparen(e)
+        while isinstance(cur, ast.Call) and not self.in_comptime():
+            msym = self.c.code_callee(cur, self.owner, self.scope)
+            if msym is None:
+                break
+            node = self.c.expand_call(cur, msym, "Expr", self.owner, self.scope)
+            if not isinstance(node, ast.Expr):
+                return None
+            cur = unparen(node)
+        return cur
+
     def check_for(self, e: ast.For) -> hir.HExpr:
         if e.is_comptime and not self.plain_select(e.iter):
             return self.check_comptime_for(e)  # phase 4c (D-156)
         kw = kw_span(e.span, 3)
-        it = unparen(e.iter)
+        it0 = self.spliced_expr(e.iter)
+        if it0 is None:
+            return self.err_expr(e.span)
+        it = it0
         if isinstance(it, ast.Binary) and it.op == "..":
             return self.check_for_range(e, it, kw)
         return self.check_for_each(e, it, kw)
@@ -13301,7 +14421,8 @@ class BodyChecker:
                 # (decisions D-145, D-146, D-153).
                 if not R.check_item_name(s.decl.name, s.decl.name_span, self.diags):
                     return []
-                let = ast.Let(span=s.span, pattern=ast.BindPat(span=s.decl.name_span, name=s.decl.name),
+                let = ast.Let(span=s.span, pattern=ast.BindPat(span=s.decl.name_span, name=s.decl.name,
+                                                               hygiene=s.decl.hygiene),
                               ty=s.decl.ty, value=s.decl.value)
                 return [self.check_let(let)]
             self.check_local_const(s.decl)
@@ -13314,6 +14435,7 @@ class BodyChecker:
     def check_local_const(self, decl: ast.ConstDecl) -> None:
         if not R.check_item_name(decl.name, decl.name_span, self.diags):
             return
+        key = R.hkey(decl.name, decl.hygiene)  # hygienic like a binding (D-185)
         init = unparen(decl.value)
         if isinstance(init, ast.StructType) or isinstance(init, ast.EnumType):
             what = "struct" if isinstance(init, ast.StructType) else "enum"
@@ -13322,16 +14444,16 @@ class BodyChecker:
                        help=f"declare it with a module-level `const`, or make it in comptime code: a type "
                             f"constructor's body (`fn F(comptime T: type) type {{ const X = {what} {{ .. }} .. }}`) "
                             "or a `comptime` block (decisions D-145, D-153)")
-            self.scope.define(decl.name, R.ConstValue("error", ERR))
+            self.scope.define(key, R.ConstValue("error", ERR))
             return
         if self.c.is_type_like(init, self.owner, self.scope):
             t = self.eval_type(init)
             if is_err(t):
-                self.scope.define(decl.name, R.ConstValue("error", ERR))
+                self.scope.define(key, R.ConstValue("error", ERR))
             else:
-                self.scope.define(decl.name, R.ConstValue("type", T.TYPE, type_value=t))
+                self.scope.define(key, R.ConstValue("type", T.TYPE, type_value=t))
             return
-        self.scope.define(decl.name, self.const_value(decl, decl.name))
+        self.scope.define(key, self.const_value(decl, decl.name))
 
     def let_init(self, value: ast.Expr, ann: T.Type | None, hint: T.Type | None) -> hir.HExpr:
         if ann is not None:
@@ -13479,7 +14601,8 @@ class BodyChecker:
         R.check_definable_name(s.name, s.name_span, self.diags)
         local = self.new_local(s.name, ty, True, s.name_span)
         if s.name != "_":  # `var _ = e` binds no name (D-133)
-            self.scope.define(s.name, local)
+            local.hygiene = s.hygiene
+            self.scope.define(R.hkey(s.name, s.hygiene), local)
         return hir.HLet(s.span, hir.HPatBind(s.name_span, ty, local), init)
 
     # -- patterns (decisions D-015, D-059, D-068, D-069, D-070) ---------------
@@ -13506,15 +14629,16 @@ class BodyChecker:
         self.pat_bound = saved[1]
         return bound
 
-    def pattern_local(self, name: str, ty: T.Type, span: Span) -> hir.HLocal:
+    def pattern_local(self, name: str, ty: T.Type, span: Span, hyg: int = 0) -> hir.HLocal:
         R.check_definable_name(name, span, self.diags)
-        if name in self.pat_bound:
+        key = R.hkey(name, hyg)
+        if key in self.pat_bound:
             self.error("T016", f"`{name}` is bound more than once in the same pattern", span,
                        label="bound again here")
             return self.new_local(name, ERR, False, span)
         local: hir.HLocal | None = None
         if self.pat_reuse is not None:
-            prev = self.pat_reuse.get(name)
+            prev = self.pat_reuse.get(key)
             if prev is None:
                 self.error("T016", f"`{name}` is not bound in the first alternative of this `|` pattern", span,
                            label="not in every alternative",
@@ -13526,8 +14650,9 @@ class BodyChecker:
                 local = prev
         if local is None:
             local = self.new_local(name, ty, False, span)
-            self.scope.define(name, local)
-        self.pat_bound[name] = local
+            local.hygiene = hyg
+            self.scope.define(key, local)
+        self.pat_bound[key] = local
         return local
 
     def binding_type(self, ty: T.Type, mode: str) -> T.Type:
@@ -13572,7 +14697,7 @@ class BodyChecker:
         constant pattern; D-109), and a failed single-item import is an
         erroneous pattern: neither silently binds."""
         name = p.name
-        entry = self.scope.lookup(name)
+        entry = scope_entry(self.scope, name, p.hygiene)
         const_v: R.ConstValue | None = None
         if isinstance(entry, R.ConstValue) and not entry.is_param:
             # (A comptime parameter's name binds a new local, as for any
@@ -13581,7 +14706,7 @@ class BodyChecker:
         elif entry is None:
             if self.pattern_name_is_error(name, p.span):
                 return hir.HPatWild(p.span, ERR)
-            sym = self.c.lookup_name(name, None)
+            sym = self.c.lookup_name(name, None, p.hygiene)
             if isinstance(sym, R.ConstSymbol):
                 const_v = self.c.eval_const(sym, p.span)
             elif sym is None and name in BUILTIN_VARIANTS:
@@ -13596,7 +14721,7 @@ class BodyChecker:
                             "for the binding (decisions D-068)")
             # An erroneous pattern: no exhaustiveness / reachability errors
             # follow from it (its catch-all would make later arms T023).
-            local = self.pattern_local(name, ERR, p.span)
+            local = self.pattern_local(name, ERR, p.span, p.hygiene)
             return hir.HPatBind(p.span, ERR, local)
         if mode == "mut" and self.pat_readonly is not None:
             owner = self.pat_readonly
@@ -13606,7 +14731,7 @@ class BodyChecker:
                        help=f"match through a shared reference (`match &x`) to read it; only the module that "
                             f"defines `{owner}` can change its fields, so call one of its `&mut self` methods "
                             "instead (decisions D-086)")
-        local = self.pattern_local(name, self.binding_type(ty, mode), p.span)
+        local = self.pattern_local(name, self.binding_type(ty, mode), p.span, p.hygiene)
         return hir.HPatBind(p.span, ty, local)
 
     def pattern_name_is_error(self, name: str, span: Span | None) -> bool:
@@ -13925,13 +15050,16 @@ class BodyChecker:
         """Bind the names of a rejected pattern with type ERR so that later uses
         do not cascade into N001."""
         if isinstance(p, ast.BindPat):
-            if self.scope.lookup(p.name) is None and self.c.lookup_name(p.name, None) is None and p.name in BUILTIN_VARIANTS:
+            key = R.hkey(p.name, p.hygiene)
+            if (self.scope.lookup(key) is None and self.c.lookup_name(p.name, None, p.hygiene) is None
+                    and p.name in BUILTIN_VARIANTS):
                 return
-            if self.scope.lookup(p.name) is None and isinstance(self.c.lookup_name(p.name, None), R.ConstSymbol):
+            if self.scope.lookup(key) is None and isinstance(self.c.lookup_name(p.name, None, p.hygiene),
+                                                             R.ConstSymbol):
                 return
-            if self.scope.lookup(p.name) is None and self.pattern_name_is_error(p.name, None):
+            if self.scope.lookup(key) is None and self.pattern_name_is_error(p.name, None):
                 return
-            self.scope.define(p.name, self.new_local(p.name, ERR, False, p.span))
+            self.scope.define(key, self.new_local(p.name, ERR, False, p.span))
         elif isinstance(p, ast.StructPat):
             for fp in p.fields:
                 self.bind_error_names(fp.pattern)
@@ -14612,7 +15740,7 @@ class BodyChecker:
         pipeline is a value, never a place.  ``rhs`` must use ``_`` (T033);
         ``_`` refers to the nearest pipeline whose right-hand side contains
         it (``a |> (_ |> g(_))``: the first ``_`` is ``a``)."""
-        topic = TopicCtx(op_span, source_text(e.lhs.span))
+        topic = TopicCtx(op_span, source_text(e.lhs.span), e.hygiene)
         topic.lhs_span = e.lhs.span
         topic.defer_depth = self.defer_depth
         v = self.check_expr(e.lhs, None)
@@ -14683,19 +15811,38 @@ class BodyChecker:
         v = self.use_value(v)
         return self.materialize(v, None)
 
-    def topic_ref(self, span: Span) -> hir.HExpr:
+    def topic_of(self, hyg: int) -> "TopicCtx | None":
+        """The nearest enclosing pipeline whose ``|>`` has the hygiene
+        context ``hyg`` (phase 4f, decisions D-185): a macro's own ``|>``
+        is invisible to the caller's ``_`` and the other way round."""
+        k = self.topic_index(hyg)
+        if k < 0:
+            return None
+        return self.topics[k]
+
+    def topic_index(self, hyg: int) -> int:
+        k = len(self.topics) - 1
+        while k >= 0:
+            if self.topics[k].hygiene == hyg:
+                return k
+            k -= 1
+        return -1
+
+    def topic_ref(self, span: Span, hyg: int = 0) -> hir.HExpr:
         """``_`` in an expression (spec 2 "Pipelines"; decisions D-133): the
-        topic of the nearest enclosing pipeline -- its hidden local, or a
-        copy of its literal.  ``_`` never names a binding.  In a closure body
-        inside a right-hand side it is T035 (captures are explicit, spec
-        3.3); anywhere else T034."""
-        if len(self.topics) > 0:
-            t = self.topics[len(self.topics) - 1]
+        topic of the nearest enclosing pipeline of its hygiene context (a
+        macro's ``|>`` and the caller's are apart, D-185) -- its hidden
+        local, or a copy of its literal.  ``_`` never names a binding.  In a
+        closure body inside a right-hand side it is T035 (captures are
+        explicit, spec 3.3); anywhere else T034."""
+        k = self.topic_index(hyg)
+        if k >= 0:
+            t = self.topics[k]
             t.uses += 1
             if t.literal is not None:
                 return copy_literal(t.literal, span)  # also when a borrow made the local (D-134)
             if t.local is not None:
-                if self.ct_floor is not None and len(self.topics) - 1 < self.ct_topic_base:
+                if self.ct_floor is not None and k < self.ct_topic_base:
                     # The pipeline is outside the comptime region (a type or
                     # constant in its right-hand side): `_` is known only when
                     # it runs (D-134, D-139).
@@ -14707,7 +15854,7 @@ class BodyChecker:
                     return self.err_expr(span)
                 return hir.HLocalRef(t.local.ty, span, t.local)
             return self.err_expr(span)
-        if self.closure_topic is not None:
+        if self.closure_topic is not None and self.closure_topic.hygiene == hyg:
             t = self.closure_topic
             t.uses += 1
             self.error("T035", "`_` cannot be used inside a closure in the right-hand side of a pipeline", span,

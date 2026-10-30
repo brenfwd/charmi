@@ -25,6 +25,26 @@ Precedence, loosest first (spec 2 table, decisions D-021, D-111, D-133):
 Newline rules: decisions D-002 and D-038.  Struct-literal rules: D-039
 (`break` / `return` in heads take no `{` value: D-112).
 
+Raw brace groups (spec 6.4; phase 4f, decisions D-180, D-181): the lexer
+makes each ``{`` in a candidate argument position one ``group`` token.  The
+parser flattens them back (``flatten_groups``: the ``{``, the inner tokens,
+the ``}``, remembering where each group starts and ends), so wherever the
+grammar needs an ordinary ``{`` -- a block, a struct-literal body, a
+pattern -- it parses the tokens exactly as before, reporting the lexical
+errors the lexer kept on them (``Token.deferred``) as it reads them and
+dropping the rule-6 ``invalid`` tokens (a group with a mid-line ``\\\\``
+is flattened into its text lexed again as code, ``lexer.relex_group``,
+D-190).  Where the grammar takes a raw group -- a whole call argument
+``f({ ... })`` or a trailing ``f(x) { ... }`` group on the same line, never
+in a ``no_struct`` head or type position -- it makes an ``ast.RawGroup`` of
+the tokens, with their parse as an ordinary block made silently into a
+scratch sink (``silent_begin`` / ``silent_end``) for sema's block reading;
+a trailing group with the struct-literal shape (D-039) that parses as a
+struct-literal body stays an ``ast.StructLit`` with ``raw`` set.  A `{`
+after a name is ordinary code: with the struct-literal shape it is a
+struct literal (``raw`` set from its tokens) or, when it is none, the
+paren-less call ``name({ .. })`` (``parse_parenless``, D-190).
+
 Error handling: a syntax error is reported to ``diags`` and then
 ``ParseError`` is raised; it is caught at the nearest recovery point (module
 item, block statement, struct/enum member, match arm, extern fn), which skips
@@ -45,8 +65,8 @@ from __future__ import annotations
 import sys
 
 from . import ast
-from .diagnostics import Diagnostics, Label, SourceFile, Span, TooManyErrors
-from .lexer import Token, format_token, lex
+from .diagnostics import Diagnostic, Diagnostics, Label, SourceFile, Span, TooManyErrors
+from .lexer import LexError, Token, format_tokens, lex, relex_group, tok_list
 
 
 class ParseError(Exception):
@@ -258,17 +278,116 @@ def opener_of(closer: str) -> str:
     return "{"
 
 
+def flatten_groups(tokens: list[Token], src: SourceFile | None = None) -> tuple[
+        list[Token], dict[int, int], dict[int, Token], dict[int, list[LexError]], bool]:
+    """The lexer's tokens with every ``group`` token replaced by its braces
+    and inner tokens (iteratively; phase 4f, decisions D-180): the flat
+    list; for the flat index of each group's ``{`` the index of its ``}``
+    (-1 when the file ends inside it, M002) and the ``group`` token; for a
+    flat index the ``LexError`` s reported when that token is read as code
+    (its own, and those of the ``invalid`` tokens dropped before it); and
+    whether some group is unterminated.  A group with a mid-line ``\\\\``
+    (``Token.relex``) is flattened into its tokens lexed again as ordinary
+    code (``lexer.relex_group``, decisions D-190): these are what the
+    parser reads as a block or struct-literal body, while the ``group``
+    token keeps rule 4's tokens for ``Tokens`` / ``Ast(K)`` readings."""
+    flat: list[Token] = []
+    group_end: dict[int, int] = {}
+    group_tok: dict[int, Token] = {}
+    deferred: dict[int, list[LexError]] = {}
+    unterminated = False
+    pending: list[LexError] = []
+    stack: list[tuple[list[Token], int, int, Token | None]] = [(tokens, 0, -1, None)]
+    while len(stack) > 0:
+        toks, k, open_i, g = stack.pop()
+        if k >= len(toks):
+            if g is not None:
+                if g.close_tok is not None:
+                    if len(pending) > 0:
+                        deferred[len(flat)] = pending
+                        pending = []
+                    group_end[open_i] = len(flat)
+                    flat.append(g.close_tok)
+                else:
+                    group_end[open_i] = -1
+                    unterminated = True
+            continue
+        t = toks[k]
+        stack.append((toks, k + 1, open_i, g))
+        if t.kind == "group" and t.open_tok is not None:
+            i = len(flat)
+            if len(pending) > 0:
+                deferred[i] = pending
+                pending = []
+            group_tok[i] = t
+            flat.append(t.open_tok)
+            inner = tok_list(t)
+            if t.relex and src is not None:
+                again = relex_group(src, t)
+                if again is not None:
+                    inner = again
+            stack.append((inner, 0, i, t))
+            continue
+        if t.invalid:
+            if t.deferred is not None:
+                for le in t.deferred:
+                    pending.append(le)
+            continue
+        if t.deferred is not None or len(pending) > 0:
+            errs = pending
+            pending = []
+            if t.deferred is not None:
+                for le in t.deferred:
+                    errs.append(le)
+            if t.kind != "eof":
+                deferred[len(flat)] = errs
+        flat.append(t)
+    return flat, group_end, group_tok, deferred, unterminated
+
+
+def report_saved(diags: Diagnostics, errs: list) -> None:
+    """Report the diagnostics a silent parse kept (``RawGroup.errors``):
+    ``LexError`` s and ``Diagnostic`` s, in order."""
+    for d in errs:
+        if isinstance(d, LexError):
+            diags.error(d.code, d.message, d.span, label=d.label)
+        else:
+            assert isinstance(d, Diagnostic)
+            diags.error(d.code, d.message, d.span, label=d.label, secondary=d.secondary, notes=d.notes,
+                        help=d.help)
+
+
+def has_syntax_error(errs: list) -> bool:
+    for d in errs:
+        if isinstance(d, Diagnostic):
+            return True
+    return False
+
+
 class Parser:
     def __init__(self, src: SourceFile, tokens: list[Token], diags: Diagnostics):
         self.src = src
-        self.tokens = tokens
+        flat, group_end, group_tok, deferred, unterminated = flatten_groups(tokens, src)
+        self.tokens = flat
+        # Raw brace groups (phase 4f, D-180): the flat index of each group's
+        # `{` -> its `}` (-1: unterminated) and its `group` token; the lexical
+        # errors to report when a token is read as code; while a silent
+        # parse runs, the list they go to instead.
+        self.group_end = group_end
+        self.group_tok = group_tok
+        self.deferred_at = deferred
+        self.lex_sink: list | None = None
+        # The paren-less calls made of struct-literal-shaped groups that are
+        # no struct literal (``report_struct_fallbacks``, D-190).
+        self.parenless: list[ast.Call] = []
         self.pos = 0
         self.diags = diags
         self.prev_end = 0
         # Opening delimiters consumed and not yet closed (innermost last);
         # used to point S005 at the unclosed delimiter.
         self.open_stack: list[Token] = []
-        self.eof_reported = False
+        # An unterminated raw group was M002 already: no S005 cascade (D-180).
+        self.eof_reported = unterminated
         # D-002 newline rules apply only outside `(...)` / `[...]` (D-038).
         self.nl_sensitive = True
         # Attributes not followed by any item (e.g. a trailing `@link("z")`).
@@ -305,6 +424,10 @@ class Parser:
     def advance(self) -> Token:
         t = self.tokens[self.pos]
         if t.kind != "eof":
+            if len(self.deferred_at) > 0:
+                errs = self.deferred_at.get(self.pos)
+                if errs is not None:
+                    self.report_deferred(errs)
             self.pos += 1
             self.prev_end = t.span.end
         if t.kind == "punct":
@@ -323,6 +446,238 @@ class Parser:
         if self.at(text):
             return self.advance()
         return None
+
+    # ------------------------------------------------------------------
+    # Raw brace groups (spec 6.4; phase 4f, decisions D-180, D-181)
+
+    def report_deferred(self, errs: list[LexError]) -> None:
+        """The lexical errors of a token inside a raw group, now read as
+        code: reported, or kept by the silent parse that reads it."""
+        if self.lex_sink is not None:
+            for le in errs:
+                self.lex_sink.append(le)
+            return
+        for le in errs:
+            self.diags.error(le.code, le.message, le.span, label=le.label)
+
+    def at_group(self) -> bool:
+        """The current token is the ``{`` of a raw group."""
+        return self.pos in self.group_tok
+
+    def after_group(self) -> Token:
+        """The token after the current raw group's ``}``."""
+        end = self.group_end[self.pos]
+        if end < 0 or end + 1 >= len(self.tokens):
+            return self.tokens[len(self.tokens) - 1]
+        return self.tokens[end + 1]
+
+    def whole_arg_group(self) -> bool:
+        """At a raw group that is a whole call argument (``,`` or ``)``
+        follows): ``f({ a } + 1)`` is an ordinary block expression."""
+        if not self.at_group():
+            return False
+        n = self.after_group()
+        return n.kind == "eof" or tok_is(n, ",") or tok_is(n, ")")
+
+    def silent_begin(self) -> tuple:
+        """Start a silent parse: diagnostics go to a scratch sink, deferred
+        lexical errors to a list (both returned by ``silent_end``)."""
+        saved = (self.pos, self.prev_end, list(self.open_stack), self.diags, self.lex_sink, self.nl_sensitive,
+                 self.head_kw, self.eof_reported, self.quote_base)
+        scratch = Diagnostics()
+        scratch.limit_suspended = 1
+        self.diags = scratch
+        self.lex_sink = []
+        self.eof_reported = False
+        return saved
+
+    def silent_end(self, saved: tuple) -> list:
+        """End a silent parse: the state is restored and its diagnostics
+        returned (``LexError`` s, then ``Diagnostic`` s)."""
+        out: list = []
+        sink = self.lex_sink
+        assert sink is not None
+        for le in sink:
+            out.append(le)
+        for d in self.diags.items:
+            out.append(d)
+        (self.pos, self.prev_end, self.open_stack, self.diags, self.lex_sink, self.nl_sensitive, self.head_kw,
+         self.eof_reported, self.quote_base) = saved
+        return out
+
+    def skip_group(self, i: int) -> None:
+        """Move past the raw group whose ``{`` is at ``i``."""
+        end = self.group_end[i]
+        if end < 0:
+            self.pos = len(self.tokens) - 1
+            self.prev_end = self.tokens[self.pos].span.start
+            return
+        self.pos = end + 1
+        self.prev_end = self.tokens[end].span.end
+
+    def make_raw_group(self, i: int, block: ast.Block | None, errors: list) -> ast.RawGroup:
+        g = self.group_tok[i]
+        return ast.RawGroup(span=g.span, tokens=tok_list(g), open_tok=g.open_tok, close_tok=g.close_tok,
+                            block=block, errors=errors)
+
+    def take_raw_group(self) -> ast.RawGroup:
+        """The raw group at the current ``{``, with its silent parse as an
+        ordinary block (sema's reading for any parameter that is no
+        ``comptime Tokens`` / ``comptime Ast(K)``)."""
+        i = self.pos
+        saved = self.silent_begin()
+        block: ast.Block | None = None
+        try:
+            block = self.parse_block()
+        except ParseError:
+            block = None
+        errs = self.silent_end(saved)
+        if has_syntax_error(errs):
+            block = None
+        raw = self.make_raw_group(i, block, errs)
+        self.skip_group(i)
+        return raw
+
+    def report_struct_fallbacks(self, module: ast.Module) -> None:
+        """The file has syntax errors, so sema -- which reports the errors
+        of a paren-less group no macro takes (D-181) -- does not run:
+        report those of each ``P { .. }`` whose ``P`` this file declares as
+        a ``const`` (a struct literal's, as before macros; D-190)."""
+        consts: set[str] = set()
+        for it in module.items:
+            if isinstance(it, ast.ConstDecl):
+                consts.add(it.name)
+        for call in self.parenless:
+            callee = call.callee
+            if isinstance(callee, ast.Name) and callee.ident in consts and len(call.args) == 1:
+                raw = call.args[0]
+                if isinstance(raw, ast.RawGroup) and not raw.read:
+                    raw.read = True
+                    report_saved(self.diags, raw.struct_errors)
+
+    def report_saved_lex(self, errs: list) -> None:
+        """The deferred lexical errors a silent parse that succeeded kept
+        (it had no syntax error): reported now, as by a parse for real."""
+        lex_errs: list[LexError] = []
+        for d in errs:
+            if isinstance(d, LexError):
+                lex_errs.append(d)
+        if len(lex_errs) > 0:
+            self.report_deferred(lex_errs)
+
+    def parse_group_after(self, e: ast.Expr) -> ast.Expr:
+        """A same-line raw group after a name, path or call (D-181): a
+        struct literal when it has the D-039 shape and parses as one
+        (``StructLit.raw`` set), else the call ``e({ ... })`` -- a trailing
+        group after a call's arguments, a paren-less call after a name."""
+        i = self.pos
+        struct_errs: list = []
+        if self.struct_lit_ahead():
+            saved = self.silent_begin()
+            node: ast.StructLit | None = None
+            try:
+                node = self.parse_struct_lit(e)
+            except ParseError:
+                node = None
+            errs = self.silent_end(saved)
+            if node is not None and not has_syntax_error(errs):
+                node.raw = self.make_raw_group(i, None, errs)
+                self.skip_group(i)
+                return node
+            struct_errs = errs
+        if len(struct_errs) > 0:
+            # Only a macro takes it (its block reading reports these, D-181).
+            raw = self.make_raw_group(i, None, [])
+            self.skip_group(i)
+        else:
+            raw = self.take_raw_group()
+        raw.struct_errors = struct_errs
+        span = Span(self.src, e.span.start, raw.span.end)
+        if isinstance(e, ast.Call):
+            args: list[ast.Expr] = []
+            for a in e.args:
+                args.append(a)
+            args.append(raw)
+            return ast.Call(span=span, callee=e.callee, args=args, trailing_group=True)
+        return ast.Call(span=span, callee=e, args=[raw], trailing_group=True, paren_less=True)
+
+    def flat_raw_group(self, i: int) -> tuple[ast.RawGroup, int]:
+        """The ordinary tokens from the ``{`` at ``i`` to its ``}`` as a
+        raw group (a paren-less ``name { .. }``, D-190), with a nested raw
+        group as its ``group`` token, and the index of that ``}`` (-1: the
+        file ends first).  Escaped braces never count (D-037)."""
+        open_tok = self.tokens[i]
+        inner: list[Token] = []
+        depth = 1
+        j = i + 1
+        close = -1
+        n = len(self.tokens)
+        while j < n:
+            t = self.tokens[j]
+            if t.kind == "eof":
+                break
+            g = self.group_tok.get(j)
+            if g is not None:
+                inner.append(g)
+                end = self.group_end[j]
+                if end < 0:
+                    break
+                j = end + 1
+                continue
+            if tok_is(t, "{"):
+                depth += 1
+            elif tok_is(t, "}"):
+                depth -= 1
+                if depth == 0:
+                    close = j
+                    break
+            inner.append(t)
+            j += 1
+        close_tok: Token | None = None
+        end_off = self.tokens[n - 1].span.start
+        if close >= 0:
+            close_tok = self.tokens[close]
+            end_off = close_tok.span.end
+        raw = ast.RawGroup(span=Span(self.src, open_tok.span.start, end_off), tokens=inner, open_tok=open_tok,
+                           close_tok=close_tok)
+        return raw, close
+
+    def parse_parenless(self, e: ast.Expr) -> ast.Expr:
+        """``name { .. }`` / ``a.b { .. }`` with the struct-literal shape
+        (D-039) on one line, ordinary tokens (D-190): a struct literal when
+        it parses as one -- ``raw`` set, so sema can still take it as a
+        macro's argument (``packet { protocol: VarInt, .. }``) -- else the
+        paren-less call ``e({ .. })``, the struct literal's errors kept for
+        when no macro takes the group (D-181)."""
+        i = self.pos
+        raw, close = self.flat_raw_group(i)
+        saved = self.silent_begin()
+        node: ast.StructLit | None = None
+        try:
+            node = self.parse_struct_lit(e)
+        except ParseError:
+            node = None
+        after = (self.pos, self.prev_end)
+        errs = self.silent_end(saved)
+        if node is not None and not has_syntax_error(errs):
+            self.pos, self.prev_end = after
+            node.raw = raw
+            self.report_saved_lex(errs)
+            return node
+        # No struct-literal body: the paren-less call, whose group is code
+        # only for a macro (else these errors are reported, D-181).
+        raw.struct_errors = errs
+        if close < 0:
+            self.pos = len(self.tokens) - 1
+            self.prev_end = self.tokens[self.pos].span.start
+        else:
+            self.pos = close + 1
+            self.prev_end = self.tokens[close].span.end
+        span = Span(self.src, e.span.start, raw.span.end)
+        call = ast.Call(span=span, callee=e, args=[raw], trailing_group=True, paren_less=True)
+        if self.lex_sink is None:
+            self.parenless.append(call)
+        return call
 
     def span_from(self, start: int) -> Span:
         end = self.prev_end
@@ -572,6 +927,7 @@ class Parser:
         if self.at("package") and not attrs:
             self.misplaced_package("the `package` declaration must be the first item of the file")
             return None
+        pub_tok = self.cur()
         is_pub, pub_package = self.parse_visibility()
         t = self.cur()
         if self.at("package"):
@@ -595,12 +951,17 @@ class Parser:
             return ast.ComptimeItem(span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc, body=body)
         if t.kind == "ident":
             expr = self.parse_expr(0, False)
-            if not isinstance(expr, ast.Call):
+            if not isinstance(expr, ast.Call) and not (isinstance(expr, ast.StructLit) and expr.raw is not None):
                 self.fail(
                     "expected an item; only macro calls may appear as expressions at module level",
                     "S008",
                     expr.span,
                 )
+            if is_pub or pub_package:
+                # The items a macro generates carry their own visibility
+                # (phase 4f, decisions D-183).
+                self.report("S008", "`pub` cannot be applied to a module-level macro call", pub_tok.span,
+                            label="the generated items carry their own visibility")
             return ast.MacroItem(span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc, expr=expr)
         if t.kind == "kw" and t.text in STATEMENT_KEYWORDS:
             self.fail(f"`{t.text}` is not allowed at module level; expected an item", "S008")
@@ -631,7 +992,9 @@ class Parser:
         abi: str | None,
     ) -> ast.FnDecl:
         is_unsafe = False
-        if self.accept("unsafe"):
+        unsafe_span: Span | None = None
+        if self.at("unsafe"):
+            unsafe_span = self.advance().span
             is_unsafe = True
         self.expect("fn")
         name_tok = self.expect_ident("function name")
@@ -662,6 +1025,7 @@ class Parser:
             is_extern=in_extern,
             is_variadic=variadic,
             abi=abi,
+            unsafe_span=unsafe_span,
         )
 
     def extern_ret_follows(self) -> bool:
@@ -1131,6 +1495,10 @@ class Parser:
             elif tok_is(t, "?"):
                 self.advance()
                 e = ast.Try(span=self.span_from(e.span.start), operand=e)
+            elif self.at_group() and not no_struct and not line_start and isinstance(e, ast.Call):
+                # A trailing raw group, or a struct literal that may be a
+                # macro's argument (phase 4f, D-181).
+                e = self.parse_group_after(e)
             elif (
                 tok_is(t, "{")
                 and not no_struct
@@ -1138,7 +1506,12 @@ class Parser:
                 and is_struct_lit_type(e)
                 and self.struct_lit_ahead()
             ):
-                e = self.parse_struct_lit(e)
+                if (isinstance(e, ast.Name) or isinstance(e, ast.Field)) and not self.at_group():
+                    # `P { x: 1 }`, or the paren-less macro call `packet {
+                    # .. }` in its shape (phase 4f, D-181, D-190).
+                    e = self.parse_parenless(e)
+                else:
+                    e = self.parse_struct_lit(e)
             elif (
                 tok_is(t, "{")
                 and no_struct
@@ -1187,7 +1560,10 @@ class Parser:
         self.nl_sensitive = False
         args: list[ast.Expr] = []
         while not self.at(")"):
-            args.append(self.parse_expr(0, False))
+            if self.whole_arg_group():
+                args.append(self.take_raw_group())  # `f({ ... })`: a raw group (phase 4f, D-181)
+            else:
+                args.append(self.parse_expr(0, False))
             if not self.accept(","):
                 break
         self.expect_close(")", "`,` or `)`")
@@ -1692,6 +2068,40 @@ class Parser:
         raise ParseError()  # not reached
 
     # ------------------------------------------------------------------
+    # Splice positions of macro expansions (phase 4f, decisions D-182)
+
+    def parse_fragment_stmts(self, diags: Diagnostics) -> ast.Block:
+        """Block contents up to the end: statements and an optional tail
+        (the last expression statement), stopping at the first error."""
+        stmts: list[ast.Stmt] = []
+        while not self.at_eof():
+            st = self.parse_stmt()
+            if len(diags.items) > 0:
+                raise ParseError()
+            if st is not None:
+                stmts.append(st)
+        tail: ast.Expr | None = None
+        if len(stmts) > 0:
+            last = stmts[len(stmts) - 1]
+            if isinstance(last, ast.ExprStmt):
+                stmts.pop()
+                tail = last.expr
+        end = self.cur().span
+        return ast.Block(span=Span(self.src, 0, end.end), stmts=stmts, tail=tail, end_span=end)
+
+    def parse_fragment_items(self, diags: Diagnostics) -> ast.Module:
+        """Zero or more items up to the end, stopping at the first error."""
+        items: list[ast.Item] = []
+        while not self.at_eof():
+            it = self.parse_item()
+            if len(diags.items) > 0:
+                raise ParseError()
+            if it is not None:
+                items.append(it)
+        return ast.Module(span=Span(self.src, 0, self.cur().span.end), path=self.src.path, items=items,
+                          attrs=self.module_attrs)
+
+    # ------------------------------------------------------------------
     # Type declarations: struct / enum / union
 
     def parse_type_decl_expr(self, start: int, attrs: list[ast.Attribute]) -> ast.Expr:
@@ -2023,9 +2433,13 @@ def bytes_to_str(v: object) -> str:
 
 def parse(src: SourceFile, diags: Diagnostics) -> ast.Module:
     """Lex and parse ``src`` into an ``ast.Module`` (errors go to ``diags``)."""
+    before = diags.error_count()
     tokens = lex(src, diags)
     p = Parser(src, tokens, diags)
-    return p.parse_module()
+    module = p.parse_module()
+    if diags.error_count() > before:
+        p.report_struct_fallbacks(module)
+    return module
 
 
 def parse_fragment(src: SourceFile, tokens: list[Token], kind: str, diags: Diagnostics) -> ast.Node | None:
@@ -2034,7 +2448,11 @@ def parse_fragment(src: SourceFile, tokens: list[Token], kind: str, diags: Diagn
     or "Pattern") from ``tokens``, which end with an ``eof`` token and carry
     spans into ``src`` (phase 4e, decisions D-175: ``Tokens.parse(K)``).
     Every token must be consumed: a token after the ``kind`` is S001 at that
-    token.  None after an error (reported to ``diags``)."""
+    token.  None after an error (reported to ``diags``).
+    The plural kinds of phase 4f's splice positions (decisions D-182):
+    "Stmts" -- block contents, statements and an optional tail, as an
+    ``ast.Block`` without braces (``end_span`` the end) -- and "Items" --
+    zero or more items, as an ``ast.Module``."""
     p = Parser(src, tokens, diags)
     node: ast.Node | None = None
     try:
@@ -2060,6 +2478,10 @@ def parse_fragment(src: SourceFile, tokens: list[Token], kind: str, diags: Diagn
             node = p.parse_item()
             if node is None and len(diags.items) == 0:
                 p.fail_expected("an item")
+        elif kind == "Stmts":
+            node = p.parse_fragment_stmts(diags)
+        elif kind == "Items":
+            node = p.parse_fragment_items(diags)
         else:
             raise ValueError(f"unknown AstKind {kind!r}")
         if len(diags.items) == 0 and not p.at_eof():
@@ -2075,6 +2497,10 @@ def parse_fragment(src: SourceFile, tokens: list[Token], kind: str, diags: Diagn
 
 
 def kind_noun(kind: str) -> str:
+    if kind == "Stmts":
+        return "statements"
+    if kind == "Items":
+        return "items"
     if kind == "Expr":
         return "expression"
     if kind == "Stmt":
@@ -2317,7 +2743,12 @@ def to_tree(node: object, spans: bool) -> object:
     if isinstance(node, ast.RawGroup):
         return [head("rawgroup", node, spans), str(len(node.tokens))]
     if isinstance(node, ast.Call):
-        t = [head("call", node, spans), to_tree(node.callee, spans)]
+        t = [head("call", node, spans)]
+        if node.paren_less:
+            t.append("paren-less")
+        elif node.trailing_group:
+            t.append("trailing")
+        t.append(to_tree(node.callee, spans))
         for e in node.args:
             t.append(to_tree(e, spans))
         return t
@@ -2543,8 +2974,8 @@ def main(argv: list[str]) -> int:
     diags = Diagnostics()
     try:
         if show_tokens:
-            for tok in lex(src, diags):
-                print(format_token(tok))
+            for line in format_tokens(lex(src, diags)):
+                print(line)
         else:
             module = parse(src, diags)
             print(dump(module, spans))

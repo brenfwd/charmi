@@ -9,6 +9,9 @@ start/end columns on that line -- VS Code's coordinates; a token spanning
 several lines, i.e. a multiline raw string, is clipped to its first line and
 reported with ``lines``), and ``errors`` (lexer diagnostic codes with
 1-based lines).  Only the stable stage API ``charmi0.lexer.lex`` is used.
+A raw brace group (``group`` token, phase 4f, decisions D-180) is flattened
+into its braces and inner tokens, so the cross-check compares those; a
+rule-6 character inside one is a ``punct`` with ``invalid`` set.
 """
 
 from __future__ import annotations
@@ -30,6 +33,27 @@ def utf16_len(s: str) -> int:
     return len(s.encode("utf-16-le")) // 2
 
 
+def flatten(toks: list) -> list:
+    """The lexer's tokens with each ``group`` token replaced by its braces
+    and inner tokens (iteratively)."""
+    out = []
+    stack = [(toks, 0, None)]
+    while stack:
+        lst, k, g = stack.pop()
+        if k >= len(lst):
+            if g is not None and g.close_tok is not None:
+                out.append(g.close_tok)
+            continue
+        t = lst[k]
+        stack.append((lst, k + 1, g))
+        if t.kind == "group":
+            out.append(t.open_tok)
+            stack.append((t.value, 0, t))
+            continue
+        out.append(t)
+    return out
+
+
 def dump(name: str, text: str) -> dict:
     src = SourceFile(name, text)
     diags = Diagnostics()
@@ -39,7 +63,7 @@ def dump(name: str, text: str) -> dict:
     except TooManyErrors:
         pass
     out_toks = []
-    for tok in toks:
+    for tok in flatten(toks):
         if tok.kind == "eof":
             continue
         line, col = src.line_col(tok.span.start)
@@ -64,6 +88,7 @@ def dump(name: str, text: str) -> dict:
                 "is_byte": tok.is_byte,
                 "is_raw": tok.is_raw,
                 "escaped": tok.escaped,
+                "invalid": tok.invalid,
             }
         )
     errors = []

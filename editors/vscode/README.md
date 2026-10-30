@@ -19,11 +19,33 @@ language of this repository:
   scoped `keyword.operator.splice` + `variable.other.splice`, a repetition's
   `$(` and closing `)*` both `keyword.operator.splice`, `$$` an escape;
   nothing inside strings or comments), the built-in types of macros
-  `Tokens`, `Ast`, `AstKind` (`support.type.builtin`), and packages (spec §7.6): the
+  `Tokens`, `Ast`, `AstKind` (`support.type.builtin`), raw brace groups
+  (see below), and packages (spec §7.6): the
   `package net.http` line, dotted import paths as namespaces (`import
   net.http.client as hc`, `.*` on-demand imports) and `pub(package)` (also
   `pub(package) destructure`). Tokens the compiler's lexer rejects (bad
   escapes, digits outside the base, stray characters) are marked invalid.
+* **Raw brace groups** (spec §6.4, phase 4f, decisions D-180, D-189,
+  D-190): a `{ ... }` macro argument the compiler's lexer reads as a raw
+  token tree is a `meta.group.raw.charmi` region -- after `(` or `,`, and on
+  the same line after a call's `)` (`ensure({ x }, { y })`, `html() {
+  <div>@#</div> }`, `List(u8) { len: 0 }`).  A `{` after a name is
+  ordinary code, as in the lexer: a struct literal, or the paren-less macro
+  call `packet { a: B }`.  `fn` signatures, closures, `if` / `while` /
+  `match` / `for` heads and `enum(T)` consume their body `{`, so it never
+  opens a group.  Inside: nested balanced `{}`, strings, chars and comments
+  as usual, `\{` `\}` `constant.character.escape.brace`, a mid-line `\\`
+  `constant.character.escape.backslash`, and `#`, a lone `@` or `\` and
+  non-ASCII characters `punctuation.other.raw.charmi` instead of invalid; a
+  malformed number (`5px`) or escape (`"\q"`) is no invalid scope there
+  either (`constant.numeric.integer.other.raw`,
+  `constant.character.escape.other.raw`): the lexer reports it only when
+  the group is read as code.
+  What a line-based grammar cannot see: a `(` on an earlier line (`f(` then
+  `{ ... }` on the next line is a raw group to the compiler, not to the
+  grammar), whether a `)` closed a call (`enum(T)` and heads are handled;
+  other non-call `) {` would open a region), and a head whose first `{` is a
+  block inside the head (`if { a } == b {`).
 * **Language server** client for `python -m charmi0.lsp` (see
   `docs/lsp.md`): diagnostics exactly as `charmi0 check`
   reports them (with error codes and related locations), hover with types and
@@ -166,8 +188,8 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
 
 * `test/grammar/*.charmi` are unit tests with `// ^^^ scope` assertions, one
   file per token class (comments, keywords, numbers, strings, operators,
-  types, functions, builtins, comptime/unsafe/quote, packages and imports,
-  invalid tokens).
+  types, functions, builtins, comptime/unsafe/quote, raw brace groups
+  (`macros.charmi`), packages and imports, invalid tokens).
 * `test/grammar/spec/` holds every Charmi code block of `docs/spec.md`
   (extracted by `bun run spec-examples`; the EBNF, CIR sketch and directory
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.
@@ -176,7 +198,9 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
 * `test/crosscheck.ts` lexes files with `charmi0.lexer` (through
   `test/lex_json.py`, run with uv from the repository root) and checks that
   every lexer token gets a scope of its class (keyword, identifier, number,
-  string, char, builtin, punctuation), that text between tokens is a comment
+  string, char, builtin, punctuation; inside a raw group a rule-6 `Punct`
+  is `punctuation.other.raw` -- `lex_json.py` flattens `group` tokens), that
+  text between tokens is a comment
   (`///` a doc comment), and that nothing valid is marked invalid. It covers
   the spec examples and every `.charmi` file under `tests/`, so new compiler
   tests exercise the grammar automatically.
