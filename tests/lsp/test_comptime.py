@@ -216,3 +216,120 @@ class SharedDataTest(unittest.TestCase):
             self.assertLess(len(h), 4000)
         finally:
             c.shutdown_and_exit()
+
+
+UNTAKEN = """\
+const S = struct { a: u8, b: u16 }
+const SCALE: usize = 2
+
+fn each(comptime T: type) usize {
+    var n: usize = 0
+    comptime for f in T.fields {
+        comptime if false { n = n +% SCALE +% f.offset +% typo_in_loop } else { n = n +% f.ty.size }
+    }
+    n
+}
+
+pub fn width(comptime T: type) usize {
+    comptime if T.size != 0 { T.size *% SCALE } else { no_such_width(T) }
+}
+
+pub fn main() i32 {
+    (each(S) +% width(u8) +% width(u32)).truncate(i32)
+}
+"""
+
+
+class UntakenComptimeTest(unittest.TestCase):
+    """Phase 4i (decisions D-208): an untaken branch inside an unrolled
+    `comptime for` resolves with the iteration's loop names bound, and a
+    `pub` generic's untaken `else` is resolved by its instances and its
+    pre-check -- each unknown name published once, like `charmi0 check`, and
+    the names that resolve linked (definition, references)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("untaken.charmi")
+        cls.diags = cls.c.open(cls.uri, UNTAKEN)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def test_errors_once(self):
+        got = sorted((d["code"], d["range"]["start"]["line"], d["range"]["start"]["character"]) for d in self.diags)
+        tl, tch = find(UNTAKEN, "typo_in_loop")
+        wl, wch = find(UNTAKEN, "no_such_width")
+        self.assertEqual(got, sorted([("N001", tl, tch), ("N001", wl, wch)]))
+        for d in self.diags:
+            self.assertNotIn("relatedInformation", d)  # no instance or iteration notes with locations
+
+    def test_names_in_the_unrolled_branch_are_linked(self):
+        line, ch = find(UNTAKEN, "SCALE +% f.offset")
+        d = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
+        dl, dch = find(UNTAKEN, "SCALE: usize")
+        self.assertEqual(d[0]["range"]["start"], {"line": dl, "character": dch})
+        refs = self.c.request("textDocument/references", {**self.c.pos(self.uri, dl, dch),
+                                                          "context": {"includeDeclaration": False}})
+        gl, _ = find(UNTAKEN, "T.size *% SCALE")
+        self.assertEqual(sorted(r["range"]["start"]["line"] for r in refs), sorted([line, gl]))
+        nl, nch = find(UNTAKEN, "n +% SCALE")
+        h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, nl, nch + 5)))
+        self.assertIn("untaken `comptime if` branch: not type-checked", h)
+
+
+
+PICK_TEMPLATE = """\
+fn helper2(x: u32) u32 {{ x }}
+fn pick(comptime n: u32) u32 {{
+    let helper: u32 = 3
+    comptime if n == 0 {{ helper2(1) +% helper }} else {{ n }}
+}}
+pub fn main() i32 {{
+    {first}
+    {second}
+    (a +% b).truncate(i32)
+}}
+"""
+
+
+class CheckedElsewhereTest(unittest.TestCase):
+    """Phase 4i review (decisions D-208): a branch one instance takes and
+    another does not is checked code, so hover shows the names in it
+    without the untaken note, whichever instance comes first (the language
+    server links one instance's body), and references and rename edit
+    each name once (``HProgram.untaken_checked``)."""
+
+    def check_order(self, first: str, second: str, name: str) -> None:
+        text = PICK_TEMPLATE.format(first=first, second=second)
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for(name)
+            diags = c.open(uri, text)
+            self.assertEqual(diags, [])
+            for needle, want in (("helper2(1)", "fn helper2(x: u32) u32"), ("helper }", "let helper: u32")):
+                line, ch = find(text, needle)
+                h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
+                self.assertIn(want, h)
+                self.assertNotIn("untaken", h)
+            dl, dch = find(text, "helper2(x")
+            refs = c.request("textDocument/references", {**c.pos(uri, dl, dch),
+                                                        "context": {"includeDeclaration": True}})
+            ul, uch = find(text, "helper2(1)")
+            self.assertEqual(sorted((r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in refs),
+                             [(dl, dch), (ul, uch)])
+            ed = c.request("textDocument/rename", {**c.pos(uri, ul, uch), "newName": "zz"})
+            self.assertEqual(len(ed["changes"][uri]), 2)
+        finally:
+            code = c.shutdown_and_exit()
+            self.assertEqual(code, 0)
+
+    def test_untaking_instance_first(self):
+        self.check_order("let a = pick(1)", "let b = pick(0)", "elsewhere1.charmi")
+
+    def test_taking_instance_first(self):
+        self.check_order("let b = pick(0)", "let a = pick(1)", "elsewhere2.charmi")

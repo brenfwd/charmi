@@ -978,6 +978,9 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
             if (d.kind in ("const", "assoc_const", "local_const") and getattr(cv, "kind", None) == "type"
                     and isinstance(tv, (T.StructType, T.EnumType)) and tv.constructed):
                 notes = notes + ["`" + constructed_type_text(tv) + "`"] + constructed_notes(tv)
+            if (o.start, o.end) in idx.untaken_spans:
+                # Name-resolved but not type-checked (phase 4i, D-208).
+                notes = ["untaken `comptime if` branch: not type-checked"] + notes
             vu = idx.view_uses.get((o.start, o.end))
             if vu is not None:
                 # A member used through a view (phase 4h, decisions D-204).

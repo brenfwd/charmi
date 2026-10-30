@@ -44,6 +44,10 @@ whose bodies are checked once at the definition (``definition_check_fn``,
 C006 for a non-member), default methods instantiated per type
 (``default_instance``), ``I.m(x)`` (``check_iface_call``) and
 ``T.satisfies(I)`` (``check_reflect_satisfies``).
+Phase 4i: ``@embed_file`` is confined to the package (``embed_boundary``,
+D-206); an untaken `comptime if` branch is name-resolved but not
+type-checked (``UntakenResolver``, ``Checker.resolve_untaken``, its errors
+once per (code, span) when sema ends; ``HProgram.untaken_uses``; D-208).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -82,8 +86,8 @@ from . import resolve as R
 from . import parser as PR
 from . import types as T
 from .lexer import LexError, Token
-from .diagnostics import (MAX_INSTANCE_NOTES, Diagnostics, Label, Span, drop_errors_since, drop_precheck_errors,
-                          instance_key, note_instance_errors, precheck_errors)
+from .diagnostics import (MAX_INSTANCE_NOTES, Diagnostic, Diagnostics, Label, Span, drop_errors_since,
+                          drop_precheck_errors, instance_key, note_instance_errors, precheck_errors)
 
 
 # ---------------------------------------------------------------------------
@@ -2261,6 +2265,22 @@ class Checker:
         self.vtable_list: list[hir.HVTable] = []
         self.vtable_failed: set[tuple[int, str]] = set()
         self.view_uses: list[tuple[Span, T.Type, T.Type | None, str]] = []
+        # Phase 4i (decisions D-208): what name resolution of untaken
+        # `comptime if` branches found -- its errors, once per (code, span)
+        # whichever instance, pre-check or iteration resolved them first,
+        # reported when sema ends (``emit_untaken_errors``); each resolved
+        # use (span, the symbol or local, its definition's span) for tools.
+        self.untaken_errors: list[Diagnostic] = []
+        self.untaken_keys: set[tuple] = set()
+        self.untaken_uses: list[tuple[Span, object, Span | None]] = []
+        self.untaken_use_keys: set[tuple[str, int, int]] = set()
+        # The innermost branch (a `comptime if` branch or `comptime for` body,
+        # by its span) holding each use, and the branches a checking pass
+        # type-checked (a taken branch, an iteration's body, both branches of
+        # the pre-check's unknown condition): a use in a checked branch is
+        # checked code for tools (``HProgram.untaken_checked``).
+        self.untaken_use_branch: dict[tuple[str, int, int], tuple[str, int, int]] = {}
+        self.checked_branches: set[tuple[str, int, int]] = set()
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -2290,6 +2310,107 @@ class Checker:
     def leave(self, prev: R.ModuleScope) -> None:
         self.scope = prev
         self.module = prev.module
+
+    # -- untaken `comptime if` branches (phase 4i, decisions D-208) ------------
+
+    def resolve_untaken(self, bc: "BodyChecker", node: ast.Node, pattern: ast.Pattern | None,
+                        as_type: bool = False) -> None:
+        """Name-resolve ``node`` (an untaken branch, or a `comptime for` body
+        with no iteration whose ``pattern`` is bound untyped around it) in
+        the scopes of the body ``bc`` is checking (``UntakenResolver``);
+        ``as_type``: a branch of a `comptime if` in a type position, whose
+        value is a type (D-161).  A
+        name there does not depend on the comptime arguments, so its errors
+        are real everywhere -- never pre-check errors to drop, never given
+        instance or iteration notes: they go to a scratch sink and are kept
+        once per (code, span) of the program, reported when sema ends."""
+        scratch = Diagnostics()
+        scratch.limit_suspended = 1
+        saved = self.diags
+        self.diags = scratch
+        try:
+            r = UntakenResolver(bc, node.span)
+            r.push()
+            if pattern is not None:
+                r.pattern(pattern, "loop", None)
+            if as_type:
+                r.type_branch(node)
+            elif isinstance(node, ast.Block):
+                r.block(node)
+            elif isinstance(node, ast.Expr):
+                r.expr(node)
+        finally:
+            self.diags = saved
+        for d in scratch.items:
+            if d.severity != "error":
+                continue
+            key = (d.code,) + diag_place(d)
+            if key in self.untaken_keys:
+                continue
+            self.untaken_keys.add(key)
+            self.untaken_errors.append(d)
+
+    def untaken_use(self, span: Span, target: object, def_span: Span | None, branch: Span) -> None:
+        """A name an untaken branch resolved (``HProgram.untaken_uses``);
+        ``branch``: the innermost branch holding it."""
+        key = (span.file.path, span.start, span.end)
+        if key in self.untaken_use_keys:
+            return
+        self.untaken_use_keys.add(key)
+        self.untaken_uses.append((span, target, def_span))
+        self.untaken_use_branch[key] = (branch.file.path, branch.start, branch.end)
+
+    def pub_const_fns(self) -> list[hir.HFunction]:
+        """``HProgram.pub_const_fns``: the functions whose addresses the
+        values of `pub` constants hold -- module-level ones and the
+        associated constants of the types the modules declare -- which any
+        client may call (run-time roots of a library without `main`; phase
+        4i review, decisions D-207)."""
+        out: list[hir.HFunction] = []
+        seen: set[int] = set()
+        for ms in self.graph.modules:
+            for sym in ms.order:
+                if isinstance(sym, R.ConstSymbol) and sym.is_pub and sym.value is not None:
+                    const_fns(sym.value.value, out, seen)
+        for nt in self.nominals:
+            if not isinstance(nt, (T.StructType, T.EnumType)) or nt.constructed or T.contains_param(nt):
+                continue
+            for asym in self.struct_assoc_order.get(nt.uid, []):
+                if isinstance(asym, R.ConstSymbol) and asym.is_pub and asym.value is not None:
+                    const_fns(asym.value.value, out, seen)
+        return out
+
+    def checked_branch(self, node: ast.Node) -> None:
+        """A `comptime if` branch or `comptime for` body a checking pass
+        type-checks (``untaken_use_branch``)."""
+        self.checked_branches.add((node.span.file.path, node.span.start, node.span.end))
+
+    def untaken_checked(self) -> list[Span]:
+        """``HProgram.untaken_checked``."""
+        out: list[Span] = []
+        for entry in self.untaken_uses:
+            span = entry[0]
+            b = self.untaken_use_branch.get((span.file.path, span.start, span.end))
+            if b is not None and b in self.checked_branches:
+                out.append(span)
+        return out
+
+    def emit_untaken_errors(self) -> None:
+        """Report the errors of untaken branches, each once, unless a checked
+        branch (another instance that takes the branch) already reported an
+        error at the same place, whatever its code: one mistake, one
+        diagnostic (D-208).  A place is the span and, inside a macro
+        expansion, the token's origin (``diag_place``), so distinct names
+        that share a macro call's span are distinct places."""
+        checked: set[tuple] = set()
+        for d in self.diags.items:
+            if d.severity == "error" and d.span is not None:
+                checked.add(diag_place(d))
+        for d in self.untaken_errors:
+            if d.span is not None and diag_place(d) in checked:
+                continue
+            self.diags.error(d.code, d.message, d.span, label=d.label, secondary=d.secondary, notes=d.notes,
+                             help=d.help)
 
     # -- driver ------------------------------------------------------------
 
@@ -2388,6 +2509,8 @@ class Checker:
         self.check_recursive_results()
         # 6. the brace arguments of code no phase checked (phase 4f, D-190)
         self.check_unread_groups()
+        # 7. what name resolution of untaken branches found (phase 4i, D-208)
+        self.emit_untaken_errors()
         functions = []
         comptime_fns: list[hir.HFunction] = []
         for fsym in self.fn_order:
@@ -2435,7 +2558,9 @@ class Checker:
                             this_uses=list(self.this_uses), compile_errors=list(self.compile_errors),
                             embedded_files=self.embedded_list(), embed_uses=list(self.embed_uses),
                             expansions=list(self.expansion_uses), raw_token_args=list(self.raw_token_args),
-                            vtables=list(self.vtable_list), view_uses=list(self.view_uses))
+                            vtables=list(self.vtable_list), view_uses=list(self.view_uses),
+                            untaken_uses=list(self.untaken_uses), untaken_checked=self.untaken_checked(),
+                            pub_const_fns=self.pub_const_fns())
 
     def precheck_only_fn(self, sym: R.FnSymbol) -> bool:
         """An instance made by the generic pre-check (a type argument is a
@@ -7104,10 +7229,47 @@ class Checker:
             self.embed_report("C004", f"`@embed_file` cannot be used in `{EM.show(ms.path)}`: it is not saved to a "
                               "file, so it has no directory to resolve paths against", lit.span,
                               ["`@embed_file` paths are relative to the calling file's directory and confined to "
-                               "its source root (spec 6.1; decisions D-163, D-169)"],
+                               "its package (spec 6.1; decisions D-163, D-169, D-206)"],
                               "save the document to a file")
             return None
         module_real = os.path.realpath(ms.real_path)
+        boundary = self.embed_boundary(ms, module_real)
+        res = EM.resolve_path(lit.value, ms.path, module_real, boundary)
+        if res.problem != "":
+            # A symbolic link leading out may be changed to lead inside: the
+            # language server watches it (a `..` out of the boundary stays out).
+            self.embeds.note_attempt(res.real)
+            self.embed_report("C004", res.problem, lit.span, [res.note], None)
+            return None
+        rd = self.embeds.read(res)
+        if not rd.ok:
+            notes = []
+            if rd.note != "":
+                notes.append(rd.note)
+            if res.module_shown == os.path.normpath(ms.path):
+                whose = f"the directory of `{EM.show(ms.path)}`"
+            else:
+                whose = (f"the directory of `{EM.show(res.module_shown)}`, the real path of "
+                         f"`{EM.show(ms.path)}`")
+            notes.append(f"`{EM.show(res.text)}` is relative to `{EM.show(res.from_dir)}`, {whose}; it names "
+                         f"`{EM.show(res.printed)}`, inside {boundary.what()}")
+            self.embed_report(rd.code, EM.failure_message(res, rd), lit.span, notes, None)
+            return None
+        self.embedded[(res.printed, res.real)] = len(rd.data)
+        return (rd.data, res.printed, res.real)
+
+    def embed_boundary(self, ms: R.ModuleScope, module_real: str) -> EM.Boundary:
+        """Where the ``@embed_file`` paths of module ``ms`` may lead (D-163,
+        D-206): for a module of the package -- its source root (an own root,
+        a ``[source] path`` or ``-I`` root) lies inside the directory holding
+        ``charmi.toml``, or it is an entry file outside every root inside that
+        directory -- the package directory (its own root too, which differs
+        only for a root that is a symbolic link out of the package);
+        otherwise its source root alone: without a ``charmi.toml`` the input
+        file's directory, and a root outside the package (``[source] path =
+        ["../vendor/src"]``, an outside ``-I``, the ``std`` root) or below a
+        nested ``charmi.toml`` (``embed.nested_manifest``) belongs to
+        another package (Phase 7's dependencies get their own)."""
         if ms.root is not None:
             root_dir = ms.root.dir
             root_real = ms.root.real
@@ -7125,29 +7287,33 @@ class Checker:
                     root_dir = os.path.relpath(root_real)
         if root_dir == "":
             root_dir = "."
-        res = EM.resolve_path(lit.value, ms.path, module_real, root_dir, root_real)
-        if res.problem != "":
-            # A symbolic link leading out may be changed to lead inside: the
-            # language server watches it (a `..` out of the root stays out).
-            self.embeds.note_attempt(res.real)
-            self.embed_report("C004", res.problem, lit.span, [res.note], None)
-            return None
-        rd = self.embeds.read(res)
-        if not rd.ok:
-            notes = []
-            if rd.note != "":
-                notes.append(rd.note)
-            if res.module_shown == os.path.normpath(ms.path):
-                whose = f"the directory of `{EM.show(ms.path)}`"
-            else:
-                whose = (f"the directory of `{EM.show(res.module_shown)}`, the real path of "
-                         f"`{EM.show(ms.path)}`")
-            notes.append(f"`{EM.show(res.text)}` is relative to `{EM.show(res.from_dir)}`, {whose}; it names "
-                         f"`{EM.show(res.printed)}`, inside the source root `{EM.show(res.root_dir)}`")
-            self.embed_report(rd.code, EM.failure_message(res, rd), lit.span, notes, None)
-            return None
-        self.embedded[(res.printed, res.real)] = len(rd.data)
-        return (rd.data, res.printed, res.real)
+        manifest = self.graph.search.manifest
+        if manifest is None:
+            return EM.root_boundary(root_dir, root_real)
+        pkg_dir = manifest.dir
+        if pkg_dir == "":
+            pkg_dir = "."
+        pkg_abs = os.path.abspath(pkg_dir)
+        pkg_real = os.path.realpath(pkg_dir)
+        if ms.root is not None:
+            if ms.root.kind == "std":
+                return EM.root_boundary(root_dir, root_real)
+            where_abs = os.path.abspath(ms.root.dir)
+            where_real = ms.root.real
+        else:
+            where_abs = os.path.dirname(os.path.abspath(ms.path))
+            where_real = os.path.dirname(os.path.realpath(ms.path))
+        if EM.inside(where_abs, pkg_abs):
+            if EM.nested_manifest(where_abs, pkg_abs):
+                # A root of a package nested in this one (its own
+                # `charmi.toml` nearer): another package's root (D-206).
+                return EM.root_boundary(root_dir, root_real)
+            return EM.package_boundary(pkg_dir, pkg_real, root_dir, root_real)
+        if EM.inside(where_real, pkg_real):
+            if EM.nested_manifest(where_real, pkg_real):
+                return EM.root_boundary(root_dir, root_real)
+            return EM.package_boundary(pkg_dir, pkg_real, root_dir, root_real)
+        return EM.root_boundary(root_dir, root_real)
 
     def embedded_list(self) -> list[tuple[str, str, int]]:
         """``HProgram.embedded_files``: sorted (printed, real, bytes)."""
@@ -10413,7 +10579,13 @@ class BodyChecker:
         if self.in_comptime():
             return None
         if isinstance(e, ast.StructLit) and e.raw is not None:
-            return self.c.struct_macro_call(e, self.owner, self.scope)
+            # `tokens { a: b }` naming a function that takes the group but
+            # returns no code is an ordinary call, checked as an expression
+            # (it was taken for a macro whose expansion failed silently).
+            call = self.c.struct_macro_call(e, self.owner, self.scope)
+            if call is not None and self.c.code_callee(call, self.owner, self.scope) is not None:
+                return call
+            return None
         if isinstance(e, ast.Call) and self.c.code_callee(e, self.owner, self.scope) is not None:
             return e
         return None
@@ -10433,6 +10605,8 @@ class BodyChecker:
             if call is not None:
                 node = self.expand_here(call, "Stmts")
                 if not isinstance(node, ast.Block):
+                    if self.scope is not None:
+                        self.scope.macro_failed = True  # what it would declare is missing (D-208)
                     return False
                 div = False
                 for s2 in node.stmts:
@@ -16110,8 +16284,9 @@ class BodyChecker:
         """``comptime if c { .. } else { .. }``: ``c`` is one top-level
         evaluation of a `bool` known at compile time; only the branch taken
         is checked, and it is the result (its own ``HBlock``, no ``HIf``),
-        so its value and type are the branch's; an untaken branch is not
-        even name-resolved.  A false condition without `else` is an empty
+        so its value and type are the branch's; an untaken branch is only
+        name-resolved (``resolve_untaken``, phase 4i, D-208).  A false
+        condition without `else` is an empty
         `void` block.  In the generic pre-check a condition it cannot know
         checks both branches, for linearity (D-159)."""
         cond = self.comptime_cond(e.cond)
@@ -16124,14 +16299,28 @@ class BodyChecker:
             # holds, `P` has `J`'s members too (phase 4g, decisions D-199).
             return self.check_unknown_if(e, expected, alt_opt, self.narrowings(e.cond))
         branch: ast.Expr | None = e.then
+        untaken: ast.Expr | None = e.else_
         if cond == "false":
             branch = e.else_
+            untaken = e.then
+        if untaken is not None:
+            # Not type-checked, but name-resolved (phase 4i, D-208); in a
+            # type position (D-161) its value is a type.
+            self.resolve_untaken(untaken, None, isinstance(expected, T.TypeType))
         if branch is None:
             return hir.HBlock(T.VOID, e.span, [], None, e.then.end_span, False)
+        self.c.checked_branch(branch)
         if isinstance(branch, ast.If):
             return self.check_if(branch, expected, alt_opt)  # `else if` of a comptime chain (D-040)
         assert isinstance(branch, ast.Block)
         return self.check_block(branch, expected, alt_opt)
+
+    def resolve_untaken(self, node: ast.Node, pattern: ast.Pattern | None = None, as_type: bool = False) -> None:
+        """Name-resolve ``node`` without checking it (an untaken `comptime
+        if` branch -- ``as_type`` when its value is a type; a `comptime for`
+        body no iteration checks, ``pattern`` bound untyped): phase 4i,
+        decisions D-208 (``Checker.resolve_untaken``)."""
+        self.c.resolve_untaken(self, node, pattern, as_type)
 
     def comptime_cond(self, cond: ast.Expr) -> str:
         """The value of a `comptime if` condition: "true", "false",
@@ -16159,6 +16348,16 @@ class BodyChecker:
         checker sees both paths (D-159).  ``narrow``: the constrained
         parameters the condition proves satisfy more interfaces in the
         then-branch (``W.satisfies(J)``; decisions D-199)."""
+        if self.c.prechecking > 0:
+            # The names of both branches are real errors, not pre-check ones
+            # to drop: an uninstantiated `pub` generic reports its typos
+            # (phase 4i, D-208).
+            self.resolve_untaken(e.then)
+            if e.else_ is not None:
+                self.resolve_untaken(e.else_)
+        self.c.checked_branch(e.then)  # both are checked, for linearity
+        if e.else_ is not None:
+            self.c.checked_branch(e.else_)
         self.ct_unknown += 1
         els: hir.HExpr | None = None
         n_before = len(self.narrowed)
@@ -16222,11 +16421,18 @@ class BodyChecker:
         if status == "skip":
             if self.defn_check:
                 self.defn_partial = True  # unrolled per instance (phase 4g, D-196)
+            # Its body is still name-resolved once, the pattern's names bound
+            # untyped (phase 4i, D-208).
+            self.resolve_untaken(e.body, e.pattern)
             return hir.HBlock(T.VOID, e.span, [], None, e.body.end_span, False)
         if status != "ok":
             return self.err_expr(e.span)
         if not self.ct_pattern_ok(e.pattern, ety, is_enum):
             return self.err_expr(e.span)
+        if len(elems) == 0:
+            # No iteration checks the body: it is name-resolved once (D-208),
+            # so a typo in a loop over a fieldless struct is still N001.
+            self.resolve_untaken(e.body, e.pattern)
         if is_enum:
             assert isinstance(e.pattern, ast.TuplePat) and isinstance(ety, T.TupleType)
             ct_pattern_bindings(e.pattern.elems[0], T.USIZE, node.bindings)
@@ -16261,6 +16467,7 @@ class BodyChecker:
             first = len(self.diags.items)
             ctx = LoopCtx(node, False, None, len(self.block_defers))
             self.loops.append(ctx)
+            self.c.checked_branch(e.body)
             body = self.check_block(e.body, T.VOID)
             self.loops.pop()
             self.scope = saved_scope
@@ -19120,6 +19327,930 @@ class BodyChecker:
         value = self.binary_op(op, lhs, rhs, s.span, op_span, expect, s)
         value = self.coerce(value, target.ty)
         return [hir.HAssign(s.span, target, value, compound=True)]
+
+
+# ---------------------------------------------------------------------------
+# Untaken `comptime if` branches: name resolution only (phase 4i, spec 6.1,
+# decisions D-208)
+
+
+class UntakenLocal:
+    """A name an untaken branch binds -- a `let` / `var` / local `const`, a
+    pattern of a `match` arm or a `for` head, a closure parameter, the
+    pattern of a `comptime for` with no iteration (``kind``) -- resolved,
+    never typed.  ``span``: its declaration."""
+
+    def __init__(self, name: str, span: Span, kind: str):
+        self.name = name
+        self.span = span
+        self.kind = kind
+
+
+class UntakenScope:
+    """A block of an untaken branch: its own bindings, by ``resolve.hkey``."""
+
+    def __init__(self, parent: "UntakenScope | None"):
+        self.parent = parent
+        self.names: dict[str, UntakenLocal] = {}
+        # An earlier statement of this block may be a macro call, which is
+        # not expanded here: its code may declare names the rest of the
+        # block uses (spec 6.4 "a `let` the caller then uses"; D-208).
+        self.macro_made = False
+
+    def lookup(self, key: str) -> UntakenLocal | None:
+        s: UntakenScope | None = self
+        while s is not None:
+            if key in s.names:
+                return s.names[key]
+            s = s.parent
+        return None
+
+    def after_macro(self) -> bool:
+        """This block, or one it is nested in, ran past a possible macro
+        statement (``macro_made``)."""
+        s: UntakenScope | None = self
+        while s is not None:
+            if s.macro_made:
+                return True
+            s = s.parent
+        return False
+
+
+UNTAKEN_NOTE = ("this code is not type-checked here (an untaken `comptime if` branch, or a `comptime for` body "
+                "with no iteration), but its names are resolved (spec 6.1; decisions D-208)")
+
+
+def untaken_builtin_name(name: str) -> bool:
+    """A name sema gives a meaning without a declaration: a primitive type,
+    a built-in variant (``None``, ``Ok``), a reflection type (``Field``), a
+    built-in type of macros (``Tokens``, ``Ast``), ``Range`` and
+    ``assert_free`` (a declaration of the name wins, as everywhere)."""
+    return (name in T.PRIMITIVES or name in R.BUILTIN_VARIANT_NAMES or name in RF.BUILTIN_TYPE_NAMES
+            or name in MC.META_TYPE_NAMES or name == "Range" or name == "assert_free")
+
+
+def const_fns(v: object, out: list[hir.HFunction], seen: set[int]) -> None:
+    """The functions (``CT.VFn``) a frozen comptime value holds, also inside
+    aggregates, enum payloads and the objects references point to, in
+    order, each once (``seen``: the ids of the values walked)."""
+    stack: list[object] = [v]
+    while len(stack) > 0:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        if isinstance(cur, CT.VFn):
+            seen.add(id(cur))
+            f = cur.func
+            if isinstance(f, hir.HFunction) and id(f) not in seen:
+                seen.add(id(f))
+                out.append(f)
+        elif isinstance(cur, CT.VAgg):
+            seen.add(id(cur))
+            k = len(cur.elems) - 1
+            while k >= 0:
+                stack.append(cur.elems[k])
+                k -= 1
+        elif isinstance(cur, CT.VEnum):
+            seen.add(id(cur))
+            stack.append(cur.payload)
+        elif isinstance(cur, CT.VRef) or isinstance(cur, CT.VSlice) or isinstance(cur, CT.VPtr):
+            seen.add(id(cur))
+            if cur.obj is not None:
+                stack.append(cur.obj)
+        elif isinstance(cur, CT.MemObject):
+            seen.add(id(cur))
+            stack.append(cur.value)
+        elif isinstance(cur, list):
+            seen.add(id(cur))
+            k = len(cur) - 1
+            while k >= 0:
+                stack.append(cur[k])
+                k -= 1
+
+
+def diag_place(d: Diagnostic) -> tuple:
+    """Where a diagnostic is, for deduplicating the errors of untaken
+    branches (D-208): its span and, in code a macro made (whose span is the
+    call's), the origin of the token (``ExpansionLink.origin``)."""
+    if d.span is None:
+        return ("", -1, -1, "", -1, -1)
+    exp = d.span.expansion
+    if exp is None:
+        return (d.span.file.path, d.span.start, d.span.end, "", -1, -1)
+    o = exp.origin
+    return (d.span.file.path, d.span.start, d.span.end, o.file.path, o.start, o.end)
+
+
+def fn_target(sym: object) -> tuple[str, R.FnSymbol | None]:
+    """``UntakenResolver.callee_target`` of a symbol a callee names."""
+    if isinstance(sym, R.FnSymbol) and isinstance(sym.decl, ast.FnDecl):
+        return ("fn", sym)
+    return ("no", None)
+
+
+def local_kind(entry: object, comptime: bool) -> str:
+    """What a local entry of an untaken branch holds, for a call of one of
+    its members (``UntakenResolver.callee_target``): "type" (a type local
+    or type parameter: ``R.ConstValue.type_value``, or unknown), "value"
+    (its members are a value's methods, never macros) or "unknown" (an
+    untyped binding of the branch that may hold a type: a local `const`, a
+    loop name, a `let` in comptime code)."""
+    if isinstance(entry, R.ConstValue):
+        if entry.kind == "type":
+            if entry.type_value is None or T.contains_param(entry.type_value):
+                return "unknown"
+            return "type"
+        return "value"
+    if isinstance(entry, hir.HLocal):
+        if isinstance(entry.ty, T.TypeType):
+            return "unknown"
+        return "value"
+    if isinstance(entry, UntakenLocal):
+        if comptime or entry.kind == "const" or entry.kind == "loop" or entry.kind == "pending":
+            return "unknown"
+        return "value"
+    return "value"
+
+
+def is_type_body(e: ast.Expr | None) -> bool:
+    """A `struct` / `enum` / `union` / `interface` expression."""
+    if e is None:
+        return False
+    e = unparen(e)
+    return (isinstance(e, ast.StructType) or isinstance(e, ast.EnumType) or isinstance(e, ast.UnionType)
+            or isinstance(e, ast.InterfaceType))
+
+
+def scalar_const_kind(kind: str) -> bool:
+    """A constant of this ``ConstValue.kind`` is a value, not a type: N005
+    in a type position (``lookup_type_name``; decisions D-208)."""
+    return kind == "int" or kind == "float" or kind == "bool" or kind == "value" or kind == "opaque"
+
+
+class UntakenResolver:
+    """Name-resolves an untaken `comptime if` branch (or the body of a
+    `comptime for` with no iteration) without checking it (spec 6.1;
+    decisions D-208).  It starts from the enclosing body's scopes
+    (``BodyChecker.scope``: locals, parameters, comptime parameters, the
+    loop names of an enclosing `comptime for`, captures) and opens scopes
+    for the branch's own `let`s, patterns, blocks and closure parameters.
+    It resolves every identifier in a value or type position, type names,
+    module paths and the item at their end (``std.mem.copy``, D-178),
+    `@builtin` names, ``Self`` / ``@This()``, macro callee names and the
+    ``$`` splices of a ``quote``; it does not resolve what depends on types
+    -- a member after a value or a type (``x.len``, ``T.fields``, method
+    names), struct-literal field names, ``.Variant`` shorthands -- nor raw
+    ``{ ... }`` arguments, and it never declares, instantiates, evaluates,
+    expands or reads anything -- so after a statement that may be a macro
+    call (``may_declare``) a name it cannot find may be one the macro
+    declares, and is no N001 (``after_macro``; D-209).  Its errors are the
+    codes the name would get in a taken branch (N001, N005, N006, N007,
+    N012, N014, T016), reported through the Checker
+    (``Checker.resolve_untaken``) into a scratch sink; each use it resolves
+    is recorded for the language server (``Checker.untaken_use``)."""
+
+    def __init__(self, bc: "BodyChecker", branch: Span):
+        self.bc = bc
+        self.c = bc.c
+        self.scope: UntakenScope | None = None
+        # The innermost `comptime if` branch or `comptime for` body being
+        # walked, by its span (``Checker.untaken_use``).
+        self.branch = branch
+        # Inside a `struct` / `enum` / `union` / `interface` expression of
+        # the branch: `Self` and `@This()` name it.
+        self.types = 0
+
+    # -- scopes ------------------------------------------------------------
+
+    def push(self) -> None:
+        self.scope = UntakenScope(self.scope)
+
+    def pop(self) -> None:
+        assert self.scope is not None
+        self.scope = self.scope.parent
+
+    def bind(self, name: str, hyg: int, span: Span, kind: str) -> UntakenLocal | None:
+        if name == "_":
+            return None
+        if self.scope is None:
+            self.push()
+        assert self.scope is not None
+        ul = UntakenLocal(name, span, kind)
+        self.scope.names[R.hkey(name, hyg)] = ul
+        self.c.untaken_use(span, ul, span, self.branch)  # its declaration
+        return ul
+
+    def local(self, name: str, hyg: int) -> object | None:
+        """The local entry ``name`` denotes: one of the branch's own, else
+        one of the enclosing body (``scope_entry``)."""
+        if self.scope is not None:
+            ul = self.scope.lookup(R.hkey(name, hyg))
+            if ul is not None:
+                return ul
+        return scope_entry(self.bc.scope, name, hyg)
+
+    def use_local(self, span: Span, entry: object) -> None:
+        def_span: Span | None = None
+        if isinstance(entry, UntakenLocal):
+            def_span = entry.span
+        elif isinstance(entry, hir.HLocal):
+            def_span = entry.span
+        elif isinstance(entry, CaptureEntry):
+            def_span = entry.decl_span
+        elif isinstance(entry, Uncaptured):
+            def_span = entry.decl_span
+        elif isinstance(entry, R.ConstValue):
+            def_span = entry.decl_span
+        self.c.untaken_use(span, entry, def_span, self.branch)
+
+    def use_symbol(self, span: Span, sym: R.Symbol) -> None:
+        if isinstance(sym, R.ErrorSymbol):
+            return
+        self.c.untaken_use(span, sym, sym.name_span, self.branch)
+
+    def has_self(self, hyg: int) -> bool:
+        return self.types > 0 or self.c.self_owner(self.bc.owner, hyg) is not None
+
+    # -- names -------------------------------------------------------------
+
+    def value_name(self, e: ast.Name) -> None:
+        name = e.ident
+        if name == "_":
+            return  # a pipeline topic or a discard, never a name (D-133)
+        entry = self.local(name, e.hygiene)
+        if entry is not None:
+            self.use_local(e.span, entry)
+            return
+        if name == "Self" and self.has_self(e.hygiene):
+            return
+        sym = self.c.lookup_name(name, e.span, e.hygiene)
+        if sym is not None:
+            if isinstance(sym, R.ImportSymbol):
+                self.c.error("N014", f"expected a value, found module `{name}`", e.span, label="a module",
+                             help=f"name an item of the module: `{name}.name` (decisions D-086)")
+                return
+            self.use_symbol(e.span, sym)
+            return
+        if untaken_builtin_name(name) and name != "Self":
+            return
+        if name == "Self":
+            self.c.error("N001", "`Self` is only available inside a struct or enum body", e.span,
+                         label="not inside a struct or enum")
+            return
+        if self.after_macro():
+            return  # a macro statement before it may declare it
+        self.c.error("N001", f"cannot find value `{name}` in this scope", e.span, label="not found",
+                     notes=[UNTAKEN_NOTE])
+
+    def after_macro(self) -> bool:
+        """A name the branch cannot find after a statement that may be a
+        macro call (``may_declare``), or in a block where one failed to
+        expand (``LocalScope.macro_failed``, also in the generic pre-check,
+        which drops its error): the macro may declare it, as a module-level
+        macro call may make an item (D-190), so it is not N001 (D-208)."""
+        if self.scope is not None and self.scope.after_macro():
+            return True
+        return self.bc.scope is not None and self.bc.scope.after_failed_macro()
+
+    def type_name(self, e: ast.Name) -> None:
+        name = e.ident
+        if name == "_":
+            return
+        entry = self.local(name, e.hygiene)
+        if entry is not None:
+            if (isinstance(entry, (hir.HLocal, CaptureEntry, Uncaptured)) and not self.bc.in_comptime()):
+                self.c.error("N005", f"expected a type, found local variable `{name}`", e.span, label="not a type")
+                return
+            if isinstance(entry, UntakenLocal) and entry.kind == "pending" and self.bc.in_comptime():
+                # Named in its own `struct` / `enum` initializer: a comptime
+                # local still being made, as in a taken branch.
+                self.c.error("N005", f"expected a type, found local variable `{name}`", e.span, label="not a type")
+                return
+            if isinstance(entry, R.ConstValue) and scalar_const_kind(entry.kind):
+                self.c.error("N005", f"expected a type, found constant `{name}`", e.span, label="not a type")
+                return
+            self.use_local(e.span, entry)
+            return
+        if name == "Self" and self.has_self(e.hygiene):
+            return
+        sym = self.c.lookup_name(name, e.span, e.hygiene)
+        if sym is not None:
+            if isinstance(sym, R.FnSymbol) or isinstance(sym, R.ExternFnSymbol):
+                self.c.error("N005", f"expected a type, found function `{name}`", e.span, label="not a type")
+                return
+            if isinstance(sym, R.ConstSymbol) and sym.value is not None and scalar_const_kind(sym.value.kind):
+                # A module-level constant (evaluated before any body: its
+                # value is only read here, never evaluated).
+                self.c.error("N005", f"expected a type, found constant `{name}`", e.span, label="not a type")
+                return
+            if isinstance(sym, R.ImportSymbol):
+                self.c.error("N014", f"expected a type, found module `{name}`", e.span, label="a module",
+                             help=f"name a type of the module: `{name}.Name` (decisions D-086)")
+                return
+            self.use_symbol(e.span, sym)
+            return
+        if untaken_builtin_name(name) and name != "Self":
+            return
+        if name == "Self":
+            self.c.error("N001", "`Self` is only available inside a struct or enum body", e.span,
+                         label="not inside a struct or enum")
+            return
+        if self.after_macro():
+            return
+        self.c.error("N001", f"cannot find type `{name}` in this scope", e.span, label="not found",
+                     notes=[UNTAKEN_NOTE])
+
+    def field_chain(self, e: ast.Field) -> tuple[ast.Expr, list[ast.Field]]:
+        """``a.b.c``: the root ``a`` and the fields from the innermost out."""
+        chain: list[ast.Field] = []
+        cur: ast.Expr = e
+        while isinstance(cur, ast.Field):
+            chain.append(cur)
+            cur = unparen(cur.base)
+        chain.reverse()
+        return cur, chain
+
+    def path(self, e: ast.Field, what: str) -> None:
+        """``a.b.c`` in a value (``what`` "value") or type ("type") position:
+        a module path and the item at its end are resolved -- N001 for a
+        name a module does not have, N007 for a private item -- also a
+        fully qualified one (``std.meta.assert``, D-178); a member after a
+        value or a type is not (it depends on types)."""
+        root, chain = self.field_chain(e)
+        if not isinstance(root, ast.Name):
+            self.expr(root)  # `f().x`, `[1, 2].len`: the base is a value
+            return
+        if root.ident == "_":
+            return  # `_.w`: a member of the pipeline topic (D-133)
+        if (root.ident == "error" and self.local("error", root.hygiene) is None
+                and self.c.lookup_name("error", None, root.hygiene) is None):
+            return  # `error.Name` of an inferred error set (D-124)
+        entry = self.local(root.ident, root.hygiene)
+        if entry is not None:
+            self.use_local(root.span, entry)
+            return
+        if root.ident == "Self" and self.has_self(root.hygiene):
+            return
+        sym = self.c.lookup_name(root.ident, root.span, root.hygiene)
+        if isinstance(sym, R.ImportSymbol):
+            self.use_symbol(root.span, sym)
+            self.module_path(sym, chain)
+            return
+        if sym is not None:
+            self.use_symbol(root.span, sym)  # `Point.new`, `T.fields`: members are not resolved
+            return
+        segs = [root.ident]
+        k = 0
+        while k < len(chain):
+            segs.append(chain[k].name)
+            isym = R.import_by_path(self.c.scope, segs)
+            if isym is not None:
+                self.module_path(isym, chain[k + 1:])
+                return
+            k += 1
+        if untaken_builtin_name(root.ident) and root.ident != "Self":
+            return  # `u8.size`, `Field.name`
+        if root.ident == "Self":
+            self.c.error("N001", "`Self` is only available inside a struct or enum body", root.span,
+                         label="not inside a struct or enum")
+            return
+        if self.after_macro():
+            return
+        kind = "value"
+        if what == "type":
+            kind = "type"
+        self.c.error("N001", f"cannot find {kind} `{root.ident}` in this scope", root.span, label="not found",
+                     notes=[UNTAKEN_NOTE])
+
+    def module_path(self, isym: R.ImportSymbol, rest: list[ast.Field]) -> None:
+        """The names after a module: submodules a ``pub import`` makes, then
+        the item (N001 if the module has none, N007 if it is private)."""
+        cur = isym
+        k = 0
+        while k < len(rest):
+            f = rest[k]
+            target = cur.target
+            if target is None:
+                return  # an import that failed: reported at the import
+            sym = target.lookup(f.name)
+            if sym is None:
+                self.c.report_once("N001", f"cannot find `{f.name}` in module `{target.module_path}`", f.name_span,
+                                   label="not found in this module")
+                return
+            self.c.check_visible(sym, cur, f.name_span)
+            self.use_symbol(f.name_span, sym)
+            if not isinstance(sym, R.ImportSymbol):
+                return  # the item; what follows is a member
+            cur = sym
+            k += 1
+
+    def callee_target(self, callee: ast.Expr) -> tuple[str, R.FnSymbol | None]:
+        """What a callee names, without reporting anything: ("fn", the
+        function) when it names one directly -- ``m``, ``util.m``, a fully
+        qualified ``a.b.m``, ``Holder.m`` / ``Self.m`` of a type whose
+        associated functions are known; ("unknown", None) for a member of a
+        type the branch cannot know without types (``T.m`` of a type
+        parameter, a constructed ``Gen(u8).m``, ``Self`` of a type the
+        branch writes); ("no", None) for anything else (a local ``fn``
+        value, a method of a value, an item that is no function), which is
+        never a macro (``Checker.callee_fn``)."""
+        callee = unparen(callee)
+        if isinstance(callee, ast.Name):
+            if self.local(callee.ident, callee.hygiene) is not None:
+                return ("no", None)
+            return fn_target(self.c.lookup_name(callee.ident, None, callee.hygiene))
+        if not isinstance(callee, ast.Field):
+            return ("no", None)
+        root, chain = self.field_chain(callee)
+        if not isinstance(root, ast.Name) or root.ident == "_":
+            return ("no", None)  # a member of a value
+        entry = self.local(root.ident, root.hygiene)
+        if entry is not None:
+            how = local_kind(entry, self.bc.in_comptime())
+            if how == "type" and isinstance(entry, R.ConstValue) and entry.type_value is not None:
+                return self.member_target(entry.type_value, chain)
+            if how == "value":
+                return ("no", None)  # a method of a value
+            return ("unknown", None)
+        if root.ident == "Self" and self.has_self(root.hygiene):
+            if self.types > 0:
+                return ("unknown", None)  # a type the branch writes
+            return self.member_target(self.c.self_owner(self.bc.owner, root.hygiene), chain)
+        cur: object = self.c.lookup_name(root.ident, None, root.hygiene)
+        k = 0
+        if cur is None:
+            segs = [root.ident]
+            while k < len(chain) and cur is None:
+                segs.append(chain[k].name)
+                cur = R.import_by_path(self.c.scope, segs)
+                k += 1
+            if cur is None:
+                return ("no", None)
+        while k < len(chain) and isinstance(cur, R.ImportSymbol):
+            if cur.target is None:
+                return ("no", None)
+            cur = cur.target.lookup(chain[k].name)
+            k += 1
+        if k == len(chain):
+            return fn_target(cur)
+        if isinstance(cur, R.ConstSymbol):
+            ty: T.Type | None = cur.struct
+            if ty is None:
+                ty = cur.enum
+            if ty is None:
+                return ("unknown", None)  # a type alias, a constructed type
+            return self.member_target(ty, chain[k:])
+        return ("no", None)
+
+    def member_target(self, ty: T.Type | None, rest: list[ast.Field]) -> tuple[str, R.FnSymbol | None]:
+        """``Type.m``: the associated function ``m`` of ``ty`` ("unknown"
+        where the walk cannot know it without types)."""
+        if ty is None:
+            return ("unknown", None)
+        if len(rest) != 1:
+            return ("unknown", None)  # `Outer.Inner.m`: a member of a member
+        if isinstance(ty, T.StructType) or isinstance(ty, T.EnumType):
+            if T.contains_param(ty) or ty.constructed:
+                return ("unknown", None)
+            asym = ty.assoc.get(rest[0].name)
+            if asym is None:
+                return ("unknown", None)  # a default method, a member made later
+            return fn_target(asym)
+        return ("unknown", None)
+
+    def macro_struct_lit(self, e: ast.StructLit) -> bool:
+        """``m { ... }`` / ``f(x) { ... }`` lexed as a raw group that names a
+        function whose remaining parameter is ``comptime Tokens`` / ``comptime
+        Ast(K)``: a macro call, whose group stays tokens (D-181) -- also when
+        it names a member of a type the branch cannot know (``T.m { .. }``)."""
+        if e.raw is None:
+            return False
+        ty = unparen(e.ty)
+        index = 0
+        callee: ast.Expr = ty
+        if isinstance(ty, ast.Call):
+            callee = ty.callee
+            index = len(ty.args)
+        how, sym = self.callee_target(callee)
+        if how == "unknown":
+            return True
+        if sym is None:
+            return False
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        if index >= len(d.params):
+            return False
+        prm = d.params[index]
+        return prm.is_comptime and is_raw_param_type(prm.ty)
+
+    def may_declare(self, e: ast.Expr) -> bool:
+        """An expression statement that may be a macro call (spec 6.4), not
+        expanded here: a call of a function returning ``Tokens`` /
+        ``Ast(K)`` (``code_callee``), as ``m(..)``, ``m { .. }`` or ``m(..)
+        { .. }``, or of a member of a type the branch cannot know.  The code
+        it splices may declare names the rest of the block uses (D-208)."""
+        if self.bc.in_comptime():
+            return False  # a macro call is an ordinary value there (``macro_call``)
+        e = unparen(e)
+        callee: ast.Expr | None = None
+        if isinstance(e, ast.Call):
+            callee = e.callee
+        elif isinstance(e, ast.StructLit) and e.raw is not None:
+            ty = unparen(e.ty)
+            callee = ty
+            if isinstance(ty, ast.Call):
+                callee = ty.callee
+        if callee is None:
+            return False
+        how, sym = self.callee_target(callee)
+        if how == "unknown":
+            return True
+        if sym is None:
+            return False
+        if sym.intrinsic != "":
+            want = INTRINSIC_SIGS.get(sym.intrinsic)
+            return want is not None and (want[1] == "Tokens" or want[1].startswith("Ast("))
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        return returns_code(d.ret)
+
+    # -- expressions -------------------------------------------------------
+
+    def expr(self, e: ast.Expr | None) -> None:
+        if e is None:
+            return
+        if isinstance(e, ast.Name):
+            self.value_name(e)
+        elif isinstance(e, ast.Field):
+            self.path(e, "value")
+        elif isinstance(e, ast.DotName):
+            if e.elems is not None:
+                for x in e.elems:
+                    self.expr(x)
+        elif isinstance(e, ast.Index):
+            self.expr(e.base)
+            self.expr(e.index)
+        elif isinstance(e, ast.SliceExpr):
+            self.expr(e.base)
+            self.expr(e.lo)
+            self.expr(e.hi)
+        elif isinstance(e, ast.RawGroup):
+            return  # a raw `{ ... }` argument stays tokens
+        elif isinstance(e, ast.Call):
+            self.expr(e.callee)
+            for a in e.args:
+                self.expr(a)
+        elif isinstance(e, ast.BuiltinCall):
+            self.builtin(e)
+        elif isinstance(e, ast.Unary):
+            self.expr(e.operand)
+        elif isinstance(e, ast.Try):
+            self.expr(e.operand)
+        elif isinstance(e, ast.Binary):
+            self.expr(e.lhs)
+            self.expr(e.rhs)
+        elif isinstance(e, ast.Cast):
+            self.expr(e.expr)
+            self.type_expr(e.ty)
+        elif isinstance(e, ast.StructLit):
+            if self.macro_struct_lit(e):
+                self.expr(unparen(e.ty))  # the macro's name (and its parenthesized arguments)
+                return
+            self.type_expr(e.ty)
+            for fi in e.fields:
+                self.expr(fi.value)  # the field names depend on the type
+        elif isinstance(e, ast.ArrayLit):
+            for x in e.elems:
+                self.expr(x)
+        elif isinstance(e, ast.Tuple):
+            for x in e.elems:
+                self.expr(x)
+        elif isinstance(e, ast.Paren):
+            self.expr(e.inner)
+        elif isinstance(e, ast.Block):
+            self.block(e)
+        elif isinstance(e, ast.If):
+            self.expr(e.cond)
+            if e.is_comptime:
+                self.in_branch(e.then)
+                if e.else_ is not None:
+                    self.in_branch(e.else_)
+            else:
+                self.block(e.then)
+                self.expr(e.else_)
+        elif isinstance(e, ast.Match):
+            self.expr(e.scrutinee)
+            for arm in e.arms:
+                self.push()
+                self.pattern(arm.pattern, "binding", None)
+                self.expr(arm.body)
+                self.pop()
+        elif isinstance(e, ast.While):
+            self.expr(e.cond)
+            self.block(e.body)
+        elif isinstance(e, ast.For):
+            self.expr(e.iter)
+            self.push()
+            self.pattern(e.pattern, "binding", None)
+            if e.is_comptime:
+                self.in_branch(e.body)
+            else:
+                self.block(e.body)
+            self.pop()
+        elif isinstance(e, ast.Loop):
+            self.block(e.body)
+        elif isinstance(e, ast.Break):
+            self.expr(e.value)
+        elif isinstance(e, ast.Return):
+            self.expr(e.value)
+        elif isinstance(e, ast.Closure):
+            self.closure(e)
+        elif isinstance(e, ast.Quote):
+            self.quote_parts(e.parts)
+        elif isinstance(e, ast.DynConvert):
+            self.type_expr(e.iface)
+            self.expr(e.arg)
+        elif isinstance(e, ast.ErrorUnionType) and e.error is None:
+            # C-style `!x` in a value position: N006, as in a taken branch
+            # (``check_expr``); `x` is not resolved there either.
+            inner = source_text(e.ok.span)
+            if "\n" in inner or len(inner) > 40:
+                inner = "x"
+            self.c.error("N006", f"expected a value, found the error-union type `!{inner}`", e.span,
+                         label="`!T` is a type, not negation",
+                         help=f"Charmi has no `!` operator: to negate a `bool`, write `not {inner}` "
+                              "(the boolean operators are `and`, `or`, `not`)")
+        elif isinstance(e, TYPE_EXPR_NODES):
+            self.type_expr(e)
+        # Literals, `continue`, `null`: no names.
+
+    def in_branch(self, node: ast.Expr) -> None:
+        """A branch of a `comptime if` (or a `comptime for` body) inside the
+        branch being walked: the innermost branch of the uses in it."""
+        saved = self.branch
+        self.branch = node.span
+        self.expr(node)
+        self.branch = saved
+
+    def type_expr(self, e: ast.Expr | None) -> None:
+        if e is None:
+            return
+        if isinstance(e, ast.Name):
+            self.type_name(e)
+        elif isinstance(e, ast.Field):
+            self.path(e, "type")
+        elif isinstance(e, ast.Paren):
+            self.type_expr(e.inner)
+        elif isinstance(e, ast.Unary):
+            self.type_expr(e.operand)  # `&T`, `*T`
+        elif isinstance(e, ast.PtrType):
+            self.type_expr(e.pointee)
+        elif isinstance(e, ast.ArrayType):
+            self.expr(e.length)
+            self.type_expr(e.elem)
+        elif isinstance(e, ast.SliceType):
+            self.type_expr(e.elem)
+        elif isinstance(e, ast.OptionalType):
+            self.type_expr(e.inner)
+        elif isinstance(e, ast.ErrorUnionType):
+            self.type_expr(e.error)
+            self.type_expr(e.ok)
+        elif isinstance(e, ast.FnTypeExpr):
+            for p in e.params:
+                self.type_expr(p)
+            self.type_expr(e.ret)
+        elif isinstance(e, ast.Tuple):
+            for x in e.elems:
+                self.type_expr(x)
+        elif isinstance(e, ast.DynType):
+            self.type_expr(e.iface)
+        elif (isinstance(e, ast.StructType) or isinstance(e, ast.EnumType) or isinstance(e, ast.UnionType)
+              or isinstance(e, ast.InterfaceType)):
+            self.type_body(e)
+        else:
+            self.expr(e)  # a type constructor's call, `@This()`, a `comptime if`, `TS[0]`
+
+    def type_body(self, e: ast.Expr) -> None:
+        """A `struct` / `enum` / `union` / `interface` expression in the
+        branch (a type constructor's result): its field and payload types,
+        and its functions and constants, with ``Self`` naming it."""
+        self.types += 1
+        self.push()
+        if isinstance(e, ast.StructType) or isinstance(e, ast.UnionType):
+            for f in e.fields:
+                self.type_expr(f.ty)
+        if isinstance(e, ast.EnumType):
+            self.type_expr(e.tag_ty)
+            for v in e.variants:
+                self.type_expr(v.payload)
+        if isinstance(e, ast.InterfaceType):
+            for x in e.embeds:
+                self.type_expr(x)
+        decls: list[ast.Item] = []
+        if (isinstance(e, ast.StructType) or isinstance(e, ast.EnumType) or isinstance(e, ast.UnionType)
+                or isinstance(e, ast.InterfaceType)):
+            decls = e.decls
+        for d in decls:
+            if isinstance(d, ast.FnDecl):
+                self.fn_decl(d)
+            elif isinstance(d, ast.ConstDecl):
+                self.type_expr(d.ty)
+                self.expr(d.value)
+        self.pop()
+        self.types -= 1
+
+    def fn_decl(self, d: ast.FnDecl) -> None:
+        self.push()
+        for p in d.params:
+            self.type_expr(p.ty)
+            self.bind(p.name, p.hygiene, p.name_span, "param")
+        self.type_expr(d.ret)
+        if d.body is not None:
+            self.block(d.body)
+        self.pop()
+
+    def builtin(self, e: ast.BuiltinCall) -> None:
+        if e.name not in KNOWN_BUILTINS and e.name not in LATER_BUILTINS:
+            self.c.error("N001", f"cannot find the builtin `@{e.name}`", e.span, label="unknown builtin",
+                         help="the builtins are " + ", ".join("`@" + n + "`" for n in KNOWN_BUILTINS)
+                              + " (decisions D-157)")
+            return  # its arguments are not resolved (D-157)
+        if e.name == "This":
+            if len(e.args) == 0 and len(e.kwargs) == 0 and self.types == 0 and self.bc.owner is None:
+                self.c.error("N001", "`@This()` is only available inside a struct or enum body", e.span,
+                             label="not inside a struct or enum",
+                             help="`@This()` names the innermost enclosing `struct` / `enum` type expression, like "
+                                  "`Self` (decisions D-158)")
+            return
+        if e.name == "embed_file":
+            return  # never read in an untaken branch (D-165)
+        for a in e.args:
+            self.expr(a)
+        for kw in e.kwargs:
+            self.expr(kw[1])
+
+    def closure(self, e: ast.Closure) -> None:
+        for cap in e.captures:
+            if cap.name == "_":
+                continue
+            name_span = Span(cap.span.file, cap.span.end - len(cap.name), cap.span.end)
+            if cap.span.expansion is not None:
+                name_span = cap.span
+            entry = self.local(cap.name, cap.hygiene)
+            if entry is not None:
+                self.use_local(name_span, entry)
+            elif self.c.lookup_name(cap.name, None, cap.hygiene) is None and not self.after_macro():
+                self.c.error("N001", f"cannot find value `{cap.name}` in this scope", name_span, label="not found")
+        # The body names a capture as the variable itself, so the captures
+        # bind nothing new (D-091).
+        self.push()
+        for p in e.params:
+            self.type_expr(p.ty)
+            self.bind(p.name, p.hygiene, p.name_span, "param")
+        self.type_expr(e.ret)
+        self.block(e.body)
+        self.pop()
+
+    def quote_parts(self, parts: list[ast.QuotePart]) -> None:
+        """The ``$`` splices of a ``quote`` (its other tokens stay tokens)."""
+        for qp in parts:
+            if isinstance(qp, ast.QuoteSplice):
+                self.expr(qp.expr)
+            elif isinstance(qp, ast.QuoteGroup):
+                self.quote_parts(qp.parts)
+            elif isinstance(qp, ast.QuoteRepeat):
+                self.quote_parts(qp.parts)
+
+    # -- blocks, statements, patterns ----------------------------------------
+
+    def type_branch(self, node: ast.Node) -> None:
+        """A branch of a `comptime if` in a type position (D-161): a block
+        whose value is a type, or an `else comptime if` chain of them."""
+        if isinstance(node, ast.If):
+            self.expr(node.cond)
+            saved = self.branch
+            self.branch = node.then.span
+            self.type_branch(node.then)
+            if node.else_ is not None:
+                self.branch = node.else_.span
+                self.type_branch(node.else_)
+            self.branch = saved
+            return
+        if not isinstance(node, ast.Block):
+            if isinstance(node, ast.Expr):
+                self.type_expr(node)
+            return
+        self.push()
+        for s in node.stmts:
+            self.stmt(s)
+        self.type_expr(node.tail)
+        self.pop()
+
+    def block(self, b: ast.Block) -> None:
+        self.push()
+        for s in b.stmts:
+            self.stmt(s)
+        self.expr(b.tail)
+        self.pop()
+
+    def stmt(self, s: ast.Stmt) -> None:
+        if isinstance(s, ast.Let):
+            self.type_expr(s.ty)
+            p = s.pattern
+            if isinstance(p, ast.BindPat) and is_type_body(s.value):
+                self.type_local(p.name, p.hygiene, p.span, s.value, "let")
+            else:
+                self.expr(s.value)
+                self.pattern(s.pattern, "let", None)
+        elif isinstance(s, ast.Var):
+            self.type_expr(s.ty)
+            self.expr(s.value)
+            self.bind(s.name, s.hygiene, s.name_span, "var")
+        elif isinstance(s, ast.ConstStmt):
+            d = s.decl
+            self.type_expr(d.ty)
+            if is_type_body(d.value):
+                self.type_local(d.name, d.hygiene, d.name_span, d.value, "const")
+            else:
+                self.expr(d.value)
+                self.bind(d.name, d.hygiene, d.name_span, "const")
+        elif isinstance(s, ast.Assign):
+            tgt = unparen(s.target)
+            if not (isinstance(tgt, ast.Name) and tgt.ident == "_" and s.op == "="):
+                self.expr(s.target)
+            self.expr(s.value)
+        elif isinstance(s, ast.ExprStmt):
+            self.expr(s.expr)
+            if self.scope is not None and self.may_declare(s.expr):
+                self.scope.macro_made = True
+        elif isinstance(s, ast.Defer):
+            self.block(s.body)
+
+    def type_local(self, name: str, hyg: int, span: Span, value: ast.Expr | None, kind: str) -> None:
+        """``const N = struct { .. }`` (or a `let`): bound while its
+        initializer is resolved, "pending", so a use of ``N`` inside it gets
+        the code it gets in a taken branch (N005 in comptime code, where the
+        local is still being made: ``lookup_type_name``) instead of N001."""
+        ul = self.bind(name, hyg, span, "pending")
+        self.expr(value)
+        if ul is not None:
+            ul.kind = kind
+
+    def pattern(self, p: ast.Pattern | None, kind: str, alt_of: dict[str, UntakenLocal] | None) -> None:
+        """Bind the names of ``p`` in the current scope; resolve its paths
+        (``Shape.Circle``, ``util.Kind.A``, a struct pattern's type).  In a
+        later alternative of an or-pattern (``alt_of``) a name is the first
+        alternative's binding."""
+        if p is None:
+            return
+        if isinstance(p, ast.BindPat):
+            key = R.hkey(p.name, p.hygiene)
+            if alt_of is not None and key in alt_of:
+                self.c.untaken_use(p.span, alt_of[key], alt_of[key].span, self.branch)
+                return
+            if (p.name in R.BUILTIN_VARIANT_NAMES and self.local(p.name, p.hygiene) is None
+                    and self.c.lookup_name(p.name, None, p.hygiene) is None):
+                return  # `None`: the built-in variant (D-067)
+            self.bind(p.name, p.hygiene, p.span, kind)
+        elif isinstance(p, ast.LitPat):
+            self.expr(p.value)
+        elif isinstance(p, ast.EnumPat):
+            path = unparen(p.path)
+            if isinstance(path, ast.Name):
+                # A bare name is a built-in variant or nothing, whatever the
+                # scrutinee's type: T016 as in a taken branch
+                # (``check_enum_pat``).
+                if not (path.ident in BUILTIN_VARIANTS and self.local(path.ident, path.hygiene) is None
+                        and self.c.lookup_name(path.ident, None, path.hygiene) is None):
+                    self.c.error("T016", f"`{path.ident}` is not an enum variant", path.span, label="not a variant",
+                                 help="write `Type.Variant(...)` or `.Variant(...)` (decisions D-068)")
+            elif not isinstance(path, ast.DotName):
+                self.expr(path)  # `.Red` depends on the scrutinee's type
+            self.pattern(p.sub, kind, alt_of)
+        elif isinstance(p, ast.StructPat):
+            self.type_expr(p.path)
+            for fp in p.fields:
+                self.pattern(fp.pattern, kind, alt_of)
+        elif isinstance(p, ast.TuplePat):
+            for x in p.elems:
+                self.pattern(x, kind, alt_of)
+        elif isinstance(p, ast.OrPat):
+            if len(p.alts) == 0:
+                return
+            before: dict[str, UntakenLocal] = {}
+            if self.scope is not None:
+                for k in self.scope.names:
+                    before[k] = self.scope.names[k]
+            self.pattern(p.alts[0], kind, alt_of)
+            first: dict[str, UntakenLocal] = {}
+            if self.scope is not None:
+                for k in self.scope.names:
+                    if k not in before or before[k] is not self.scope.names[k]:
+                        first[k] = self.scope.names[k]
+            i = 1
+            while i < len(p.alts):
+                self.pattern(p.alts[i], kind, first)
+                i += 1
 
 
 # ---------------------------------------------------------------------------

@@ -346,6 +346,23 @@ class HProgram:
     # sema checked -- (the span, the view type, the erased concrete type or
     # None for an upcast / a call, the member's signature text or "").
     view_uses: list[tuple[Span, Type, Type | None, str]] = field(default_factory=list)
+    # Phase 4i (decisions D-208), for tools: each name sema resolved in an
+    # untaken `comptime if` branch (or a `comptime for` body with no
+    # iteration), which has no HIR -- (its span, what it names: a
+    # ``resolve.Symbol``, an ``HLocal``, a ``resolve.ConstValue``, a closure
+    # capture, or a ``sema.UntakenLocal`` the branch declares, and its
+    # definition's span, None if unknown).  A declaration in the branch is
+    # listed with its own span as the definition's.  Once per span.
+    untaken_uses: list[tuple[Span, object, Span | None]] = field(default_factory=list)
+    # Phase 4i review: the spans of ``untaken_uses`` that another instance
+    # (or iteration, or the pre-check) type-checks, because it takes the
+    # innermost branch holding them -- so tools show them as checked code.
+    untaken_checked: list[Span] = field(default_factory=list)
+    # Phase 4i review (decisions D-207): the functions whose addresses the
+    # values of `pub` constants hold (``pub const F: fn(u32) u32 = rec``,
+    # also inside an aggregate), which any client may call at run time --
+    # run-time roots of a library without `main`.
+    pub_const_fns: list[HFunction] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

@@ -255,7 +255,7 @@ EMBED_FILES = {
         package lib
 
         pub const K: usize = 1
-        pub const ESCAPES = @embed_file("../../charmi.toml")
+        pub const ESCAPES = @embed_file("../../../outside.txt")
         """,
     # Reads files (an import) but embeds none.
     "src/other.charmi": """\
@@ -263,11 +263,23 @@ EMBED_FILES = {
 
         pub fn k() usize { m.K }
         """,
+    # Phase 4i (decisions D-206): `data/` beside `src/` and the manifest,
+    # inside the package directory.
+    "data/table.txt": "a,1\nb,2\n",
+    "src/beside.charmi": """\
+        const TABLE = @embed_file("../data/table.txt")
+        const MANIFEST = @embed_file("../charmi.toml")
+        comptime {
+            comptime if TABLE.len != 8 { @compile_error("table.txt must hold 8 bytes") }
+        }
+
+        pub fn rows() usize { TABLE.len +% MANIFEST.len }
+        """,
 }
 
 
 class EmbedPackageTest(unittest.TestCase):
-    """Phase 4d (decisions D-167): C004 with the package's source root (also
+    """Phase 4d (decisions D-167; phase 4i, D-206): C004 at a path leaving the package (also
     in a module that is not the entry), embedded files watched through
     `client/registerCapability`, and a change on disk re-checking exactly
     the documents that embed the file -- read from disk, never from an
@@ -299,7 +311,40 @@ class EmbedPackageTest(unittest.TestCase):
     def test_c004_in_a_library_module(self):
         diags = self.c.open(self.uri("src/lib/m.charmi"), self.texts["src/lib/m.charmi"])
         self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C004", 3)], diags)
-        self.assertIn("leaves the source root", diags[0]["message"])
+        self.assertIn("leaves the package", diags[0]["message"])
+        # The same (code, span) as `charmi0 check` of the package's entry.
+        from charmi0 import driver
+        from charmi0.diagnostics import Diagnostics
+        cd = Diagnostics()
+        driver.compile_file(os.path.join(self.tmp, "src/main.charmi"), driver.Options(check_only=True), cd)
+        mine = [(d.code, d.span.line - 1, d.span.col - 1) for d in cd.items if d.span is not None
+                and d.span.file.path.endswith("m.charmi")]
+        theirs = [(d["code"], d["range"]["start"]["line"], d["range"]["start"]["character"]) for d in diags]
+        self.assertEqual(mine, theirs)
+
+    def test_data_beside_src(self):
+        # Phase 4i (decisions D-206): a file beside `src/` is embedded, its
+        # watcher's base is its own directory, hover and definition reach it,
+        # and a change on disk re-checks the document.
+        uri = self.uri("src/beside.charmi")
+        text = self.texts["src/beside.charmi"]
+        self.assertEqual(self.c.open(uri, text), [])
+        reg = self.c.wait_notification("client/registerCapability")
+        watchers = reg["registrations"][0]["registerOptions"]["watchers"]
+        self.assertEqual(watchers, [{"globPattern": {"baseUri": self.uri("data"), "pattern": "table.txt"}},
+                                    {"globPattern": {"baseUri": uri_of(self.tmp), "pattern": "charmi.toml"}}])
+        line, ch = find(text, "@embed_file(\"../data", 0, 3)
+        h = hover_text(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
+        self.assertIn("&[8]u8", h)
+        self.assertIn("table.txt", h)
+        line, ch = find(text, "../data/table.txt", 0, 2)
+        d = self.c.request("textDocument/definition", self.c.pos(uri, line, ch))
+        self.assertEqual(d[0]["uri"], self.uri("data/table.txt"))
+        with open(os.path.join(self.tmp, "data/table.txt"), "w") as f:
+            f.write("a,1\n")
+        self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": self.uri("data/table.txt"),
+                                                                       "type": 2}]})
+        self.assertEqual([d["code"] for d in self.c.diagnostics_for(uri)], ["C011"])
 
     def test_watched_change_rechecks_exactly_the_embedding_documents(self):
         main = self.uri("src/main.charmi")

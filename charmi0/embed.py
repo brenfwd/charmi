@@ -7,21 +7,25 @@ names.  Nothing here reports a diagnostic: the results carry the code
 (C004, or D003 for a file over ``EMBED_LIMIT``), the message and a note,
 and sema reports them at the path literal.
 
-* **Resolution** (``resolve_path``, D-163, D-169): the path is relative to
-  the directory of the module whose source contains the call (its real
-  path, ``resolve.ModuleScope.real_path``) and must stay inside that
-  module's source root (``project.SourceRoot.real``; an entry file outside
-  every root: its own real directory).  ``/`` is the only separator; an
-  empty path, a NUL, a ``\\``, an absolute path, a path ending in ``/``,
-  ``/.`` or ``/..`` and a path that is not UTF-8 are refused before the
-  file system is asked.  ``..`` is resolved lexically
-  (``os.path.normpath``) and may not leave the root; then
-  ``os.path.realpath`` (symbolic links followed) must be inside the root
-  too.  A module whose real path lies outside its root (a symbolic link
-  out of it) embeds nothing.  The *printed* path, which every message,
-  ``--emit-deps`` and ``HProgram.embedded_files`` show, is the root as
-  printed joined with the file's path below the root's real path, so it
-  names the file actually read.
+* **Resolution** (``resolve_path``, D-163, D-169, D-206): the path is
+  relative to the directory of the module whose source contains the call
+  (its real path, ``resolve.ModuleScope.real_path``) and must stay inside
+  that module's ``Boundary``: for a module of a package (its source root
+  lies inside the directory holding ``charmi.toml``) the package directory,
+  or the module's own source root; otherwise (no ``charmi.toml``, or a root
+  outside the package: ``[source] path``, ``-I``, ``std``) the module's own
+  source root (``project.SourceRoot.real``; an entry file outside every
+  root: its own real directory).  ``/`` is the only separator; an empty
+  path, a NUL, a ``\\``, an absolute path, a path ending in ``/``, ``/.``
+  or ``/..`` and a path that is not UTF-8 are refused before the file
+  system is asked.  ``..`` is resolved lexically (``os.path.normpath``) and
+  may not leave the boundary; then ``os.path.realpath`` (symbolic links
+  followed) must be inside it too.  A module whose real path lies outside
+  its boundary (a symbolic link out of it) embeds nothing.  The *printed*
+  path, which every message, ``--emit-deps`` and
+  ``HProgram.embedded_files`` show, is the boundary as printed (the source
+  root for a file inside it, else the package directory) joined with the
+  file's path below its real path, so it names the file actually read.
 * **Reading** (``read_file``, D-164): ``stat`` first, so a directory, FIFO,
   socket or device is refused without being opened; then ``open`` with
   ``O_RDONLY | O_NONBLOCK`` (a FIFO swapped in after the ``stat`` cannot
@@ -69,6 +73,25 @@ def inside(path: str, root: str) -> bool:
     if not prefix.endswith(os.sep):
         prefix = prefix + os.sep
     return path.startswith(prefix)
+
+
+MANIFEST_NAME = "charmi.toml"  # project.MANIFEST_NAME (embed.py imports no stage)
+
+
+def nested_manifest(where: str, pkg: str) -> bool:
+    """A ``charmi.toml`` lies in ``where`` or a directory above it below
+    ``pkg`` (both normalized, absolute; ``where`` inside ``pkg``): a source
+    root there belongs to that nested package, not to ``pkg`` (phase 4i
+    review, decisions D-206)."""
+    cur = where
+    while cur != pkg and inside(cur, pkg):
+        if os.path.isfile(os.path.join(cur, MANIFEST_NAME)):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    return False
 
 
 def show(text: str) -> str:
@@ -119,36 +142,101 @@ def path_problem(raw: bytes) -> str:
     return ""
 
 
+class Boundary:
+    """Where the ``@embed_file`` paths of one module may lead (D-163,
+    D-206).  ``kind`` "package": the module belongs to the package whose
+    ``charmi.toml`` lies in ``dir`` (as printed; ``real`` its real path), so
+    a path may lead anywhere in the package directory -- or, as before the
+    package rule, anywhere in the module's own source root ``root_dir`` /
+    ``root_real``, which matters only for a root that is a symbolic link out
+    of the package.  ``kind`` "root": a module of no package (no
+    ``charmi.toml``: the input file's directory) or of a root outside the
+    package (``[source] path``, ``-I``, ``std``; Phase 7's dependencies will
+    get a package directory of their own): its source root alone, so
+    ``dir`` / ``real`` equal ``root_dir`` / ``root_real``."""
+
+    def __init__(self, kind: str, dir: str, real: str, root_dir: str, root_real: str) -> None:
+        self.kind = kind
+        self.dir = dir
+        self.real = real
+        self.root_dir = root_dir
+        self.root_real = root_real
+
+    def contains(self, path: str) -> bool:
+        """The absolute normalized ``path`` is inside the boundary."""
+        return inside(path, self.real) or inside(path, self.root_real)
+
+    def printed(self, path: str) -> str:
+        """``path`` (absolute, normalized) as printed (D-169): below the
+        source root as printed when it is inside the root (``src/data/x``),
+        else below the package directory as printed (``data/x``)."""
+        if inside(path, self.root_real) or self.kind != "package":
+            return printed_below(path, self.root_dir, self.root_real)
+        return printed_below(path, self.dir, self.real)
+
+    def what(self) -> str:
+        """``the package `p``` / ``the source root `src```, for messages."""
+        if self.kind == "package":
+            return f"the package `{show(self.dir)}`"
+        return f"the source root `{show(self.dir)}`"
+
+    def own(self) -> str:
+        """``its package`` / ``its source root``."""
+        if self.kind == "package":
+            return "its package"
+        return "its source root"
+
+
+def root_boundary(root_dir: str, root_real: str) -> Boundary:
+    """The boundary of a module of no package: its source root alone."""
+    return Boundary("root", root_dir, root_real, root_dir, root_real)
+
+
+def package_boundary(pkg_dir: str, pkg_real: str, root_dir: str, root_real: str) -> Boundary:
+    """The boundary of a module of the package in ``pkg_dir`` whose source
+    root is ``root_dir`` (D-206)."""
+    if pkg_dir == "":
+        pkg_dir = "."
+    return Boundary("package", pkg_dir, pkg_real, root_dir, root_real)
+
+
 class Resolved:
     """Where an ``@embed_file`` path leads.  ``problem``: "" when it may be
     read, else the C004 message (``note`` says why); ``text``: the path as
-    written; ``printed``: the file as the driver prints paths -- the source
-    root as printed joined with the file's path below the root's real path
-    (what diagnostics, ``--emit-deps`` and ``HProgram.embedded_files``
-    show, so it names the file actually read, D-169); ``lexical``: the real
-    directory of the module joined with ``text``, normalized; ``real``: its
-    ``os.path.realpath``; ``root_dir`` / ``root_real``: the source root as
-    printed and its real path; ``from_dir``: the module's real directory as
+    written; ``printed``: the file as the driver prints paths -- the
+    boundary as printed joined with the file's path below its real path
+    (``Boundary.printed``: what diagnostics, ``--emit-deps`` and
+    ``HProgram.embedded_files`` show, so it names the file actually read,
+    D-169); ``lexical``: the real directory of the module joined with
+    ``text``, normalized; ``real``: its ``os.path.realpath``; ``boundary``:
+    where it must stay (``Boundary``); ``root_dir`` / ``root_real``: the
+    boundary as printed and its real path (the package directory for a
+    module of a package); ``from_dir``: the module's real directory as
     printed (what ``text`` is relative to); ``module_shown``: the module's
     real path as printed (differs from the module's printed path when it
     is reached through a symbolic link)."""
 
-    def __init__(self) -> None:
+    def __init__(self, boundary: Boundary) -> None:
         self.problem = ""
         self.note = ""
         self.text = ""
         self.printed = ""
         self.lexical = ""
         self.real = ""
-        self.root_dir = ""
-        self.root_real = ""
+        self.boundary = boundary
+        self.root_dir = boundary.dir
+        self.root_real = boundary.real
         self.from_dir = ""
         self.module_shown = ""
 
 
 def root_note(res: Resolved) -> str:
+    b = res.boundary
+    if b.kind == "package":
+        return (f"`@embed_file` paths are relative to the calling file's directory and must stay inside its package "
+                f"`{show(b.dir)}`, the directory holding `charmi.toml` (decisions D-163, D-206)")
     return f"`@embed_file` paths are relative to the calling file's directory and must stay inside its source root " \
-           f"`{show(res.root_dir)}` (decisions D-163)"
+           f"`{show(b.dir)}` (decisions D-163)"
 
 
 def printed_below(real: str, root_dir: str, root_real: str) -> str:
@@ -162,13 +250,11 @@ def printed_below(real: str, root_dir: str, root_real: str) -> str:
     return os.path.normpath(os.path.join(root_dir, rel))
 
 
-def resolve_path(raw: bytes, module_path: str, module_real: str, root_dir: str, root_real: str) -> Resolved:
+def resolve_path(raw: bytes, module_path: str, module_real: str, boundary: Boundary) -> Resolved:
     """Resolve the literal path ``raw`` of a call in the module printed as
-    ``module_path`` (real path ``module_real``) whose source root is
-    ``root_dir`` (real path ``root_real``)."""
-    res = Resolved()
-    res.root_dir = root_dir
-    res.root_real = root_real
+    ``module_path`` (real path ``module_real``) whose paths must stay inside
+    ``boundary`` (its package directory or source root, D-206)."""
+    res = Resolved(boundary)
     why = path_problem(raw)
     if why != "":
         res.problem = why
@@ -177,31 +263,31 @@ def resolve_path(raw: bytes, module_path: str, module_real: str, root_dir: str, 
     text = raw.decode("utf-8")
     res.text = text
     real_dir = os.path.dirname(module_real)
-    if not inside(real_dir, root_real):
-        # The module file is a symbolic link out of its root: every file
-        # next to its real path is outside the root (D-169).
+    if not boundary.contains(real_dir):
+        # The module file is a symbolic link out of its boundary: every file
+        # next to its real path is outside it (D-169).
         res.problem = (f"`@embed_file` cannot be used in `{show(module_path)}`: its real path `{show(module_real)}` "
-                       f"lies outside its source root `{show(root_dir)}`")
+                       f"lies outside {boundary.own()} `{show(boundary.dir)}`")
         res.note = (f"`{show(module_path)}` is reached through a symbolic link; `@embed_file` paths are relative to "
-                    f"the directory of the file's real path, and every file there is outside the source root "
-                    f"(decisions D-163, D-169)")
+                    f"the directory of the file's real path, and every file there is outside {boundary.own()} "
+                    f"(decisions D-163, D-169, D-206)")
         return res
-    res.from_dir = printed_below(real_dir, root_dir, root_real)
-    res.module_shown = printed_below(module_real, root_dir, root_real)
+    res.from_dir = boundary.printed(real_dir)
+    res.module_shown = boundary.printed(module_real)
     parts = text.split("/")
     res.lexical = os.path.normpath(os.path.join(real_dir, *parts))
-    res.printed = printed_below(res.lexical, root_dir, root_real)
-    if not inside(res.lexical, root_real):
-        res.problem = f"the `@embed_file` path `{show(text)}` leaves the source root `{show(root_dir)}`"
-        res.note = (f"`{show(text)}` from `{show(res.from_dir)}` is `{show(res.printed)}`, outside the source "
-                    f"root `{show(root_dir)}`; `..` may not leave it (decisions D-163)")
+    res.printed = boundary.printed(res.lexical)
+    if not boundary.contains(res.lexical):
+        res.problem = f"the `@embed_file` path `{show(text)}` leaves {boundary.what()}"
+        res.note = (f"`{show(text)}` from `{show(res.from_dir)}` is `{show(res.printed)}`, outside "
+                    f"{boundary.what()}; `..` may not leave it (decisions D-163, D-206)")
         return res
     res.real = os.path.realpath(res.lexical)
-    if not inside(res.real, root_real):
-        res.problem = (f"the `@embed_file` path `{show(text)}` leads outside the source root `{show(root_dir)}` "
+    if not boundary.contains(res.real):
+        res.problem = (f"the `@embed_file` path `{show(text)}` leads outside {boundary.what()} "
                        "through a symbolic link")
-        res.note = (f"`{show(res.printed)}` leads to `{show(res.real)}`, outside the source root `{show(root_dir)}` "
-                    "(decisions D-163)")
+        res.note = (f"`{show(res.printed)}` leads to `{show(res.real)}`, outside {boundary.what()} "
+                    "(decisions D-163, D-206)")
         return res
     return res
 

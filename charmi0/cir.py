@@ -81,6 +81,12 @@ Model (MIR-like):
   D-006 reborrow of a view place ``w`` is ``Ref(*w, mut)`` into a
   view-typed temporary: ``*w`` has the erased type ``types.ErasedType``, so
   the loan freezes ``w`` like a reborrow of a ``&mut``.
+* Phase 4i (decisions D-207): ``Function.is_pub`` marks a ``pub`` function
+  or method the program declares (a run-time root of a program without
+  ``main``); ``callgraph.mark_reachable`` sets ``Function.reachable`` and
+  ``VTable.reachable`` -- False for what no run-time root reaches, which
+  the call graph (P006, P007) and codegen leave out while linearity.py,
+  borrow.py and ranges.py still check it.
 
 Scope/linearity protocol (what lowering guarantees, what checkers rely on):
 
@@ -533,6 +539,9 @@ class VTable:
     consts: list["Const"] = field(default_factory=list)
     const_names: list[str] = field(default_factory=list)
     embeds: list["VTable"] = field(default_factory=list)
+    # Phase 4i (decisions D-207): False when no conversion in code reachable
+    # at run time makes or upcasts to this table (codegen skips it).
+    reachable: bool = True
 
 
 @dataclass(frozen=True)
@@ -812,6 +821,15 @@ class Function:
     end_span: Span | None = None  # closing `}` of the body
     is_unsafe: bool = False
     is_export: bool = False  # external linkage (main, @export)
+    # Phase 4i (decisions D-207): a `pub` function or method the program
+    # declares -- no instance of a generic, no member of a constructed type,
+    # no closure; a run-time root when the program has no `main`
+    # (``callgraph.run_time_roots``).  ``reachable``: set by
+    # ``callgraph.mark_reachable`` -- False for a function no run-time root
+    # reaches, which P006 / P007 leave out and codegen does not emit (the
+    # other CIR checkers still check it); True until the call graph ran.
+    is_pub: bool = False
+    reachable: bool = True
     # The call function of a linear closure (phase 2e, decisions D-092): its
     # first parameter is the closure by value, so each call consumes the
     # closure; the linearity checker reports a call of a consumed closure
@@ -970,6 +988,10 @@ class Program:
     # The function tables of the `dyn I` views (phase 4h, decisions D-202),
     # one per (concrete type, interface), in creation order.
     vtables: list[VTable] = field(default_factory=list)
+    # The functions whose addresses `pub` constants hold
+    # (``hir.HProgram.pub_const_fns``): run-time roots of a library
+    # without `main` (``callgraph.run_time_roots``; phase 4i review, D-207).
+    pub_const_fns: list[Function] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1220,7 +1242,17 @@ def format_program(prog: Program) -> str:
             hint = f"@stack_hint({e.stack_hint}) "
         parts.append(f"{hint}extern \"{e.abi}\" fn @{e.name}({ps}) -> {e.ret}")
     for vt in prog.vtables:
-        parts.append(format_vtable(vt))
+        if not vt.reachable:
+            # No conversion in reachable code makes it: codegen leaves it
+            # out, like an unreachable function (phase 4i, D-207).
+            parts.append("; not reachable at run time\n" + format_vtable(vt))
+        else:
+            parts.append(format_vtable(vt))
     for f in prog.functions:
-        parts.append(format_function(f))
+        if not f.reachable:
+            # Lowered and checked, but no run-time root reaches it: neither
+            # P006 / P007 nor codegen see it (phase 4i, decisions D-207).
+            parts.append("; not reachable at run time\n" + format_function(f))
+        else:
+            parts.append(format_function(f))
     return "\n\n".join(parts) + "\n"

@@ -2159,10 +2159,32 @@ def block_calls_never(fn: cir.Function, block: cir.BasicBlock) -> bool:
 # Public API
 
 
+def emitted_program(prog: cir.Program) -> cir.Program:
+    """What codegen emits of ``prog`` (phase 4i, decisions D-207): the
+    functions and function tables reachable at run time
+    (``Function.reachable`` / ``VTable.reachable``, set by the call graph;
+    True for a program the call graph never saw), so the binary holds no
+    code nothing can run -- in particular no recursion only comptime code
+    calls.  The other CIR checkers still checked every function."""
+    functions: list[cir.Function] = []
+    for fn in prog.functions:
+        if fn.reachable:
+            functions.append(fn)
+    vtables: list[cir.VTable] = []
+    for vt in prog.vtables:
+        if vt.reachable:
+            vtables.append(vt)
+    if len(functions) == len(prog.functions) and len(vtables) == len(prog.vtables):
+        return prog
+    return cir.Program(functions=functions, externs=prog.externs, structs=prog.structs,
+                       link_libs=prog.link_libs, enums=prog.enums, prechecks=prog.prechecks, vtables=vtables)
+
+
 def generate(prog: cir.Program, opts: Options) -> str:
-    """LLVM IR text for ``prog`` (unoptimized; allocas for every local)."""
+    """LLVM IR text for ``prog`` (unoptimized; allocas for every local):
+    its functions reachable at run time (``emitted_program``)."""
     tm = create_target_machine(opts)
-    gen = ModuleGen(prog, opts, tm.triple, str(tm.target_data))
+    gen = ModuleGen(emitted_program(prog), opts, tm.triple, str(tm.target_data))
     return gen.run()
 
 

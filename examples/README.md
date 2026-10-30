@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch + Phase 4h `dyn I` views). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch + Phase 4h `dyn I` views + Phase 4i's revisions: `@embed_file` confined to the package, untaken `comptime if` branches name-resolved, P006 / P007 over what runs at run time). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -53,7 +53,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/comptime_quota.charmi` | `C002`: a comptime loop that never ends runs out of the eval quota (1,000,000 backward branches and calls) at its keyword |
 | `rejected/generic_leak.charmi` | `C003`: the linear pre-check of a `pub` generic -- `keep_first(comptime T: type, a: T, b: T)` drops `b`, which would leak a linear `T` (consume it, or require a free `T` with `comptime assert_free(T)`) |
 | `rejected/compile_error.charmi` | `C011`: spec 9.4's `max(Point, p, p)` stops at its `@compile_error("max needs a number")` guard -- the only error, with a note naming the instance |
-| `rejected/embed_escape.charmi` | `C004`: `@embed_file("../01_hello.charmi")` leaves the file's source root (its own directory, outside every package); paths must stay inside the root |
+| `rejected/embed_escape.charmi` | `C004`: `@embed_file("../01_hello.charmi")` leaves the file's boundary -- no `charmi.toml` lies above it, so it is in no package and the boundary is its own directory; inside a package, paths must stay inside the package directory |
 | `rejected/macro_capture.charmi` | `N001`: macro hygiene -- the caller reads `sq`, a binding the macro's `quote` made, so it lives in the expansion's own context (export a name with `std.meta.ident`, or take it as an argument) |
 | `rejected/unsatisfied_interface.charmi` | `C005`: `log_to(Console, ..)` requires `Console` to satisfy `Writer`, but its `write` takes `&Console` instead of `&mut Self` and it has no `flush` -- one error at the type argument, one note per member (the defaulted `write_all` may be left out) |
 | `rejected/dyn_mut_through_shared.charmi` | `C007`: `bump` takes `self: &mut Self`, but `dyn Counter(&c)` is a view made from `&c` (a `dyn &Counter`), which calls only `&Self` methods -- make the view from `&mut c` |
@@ -63,7 +63,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | Package | Shows |
 | --- | --- |
 | `packages/hello_pkg/` | module paths from directories (`greet.english`), the import forms (a module, `as`, a single item, a package's modules on demand with `.*`), `package greet` lines, `pub(package)` shared inside a package |
-| `packages/embed_table/` | spec 6.1's `@embed_file`: `src/data/blocks.txt` (a table of blocks with `#` comment lines) embedded as a constant `&[N]u8`, its rows counted and parsed at compile time by a hand-written digit loop into a constant `[ROWS]Block` (names are slices of the embedded bytes), checked by a `comptime` block (a malformed row or a repeated id would be `C011`), and printed and searched at run time; `--emit-deps` lists `blocks.txt` as a build input |
+| `packages/embed_table/` | spec 6.1's `@embed_file`: `data/blocks.txt` beside `src/` (a table of blocks with `#` comment lines; `@embed_file("../data/blocks.txt")` is confined to the package directory, the one holding `charmi.toml`) embedded as a constant `&[N]u8`, its rows counted and parsed at compile time by a hand-written digit loop into a constant `[ROWS]Block` (names are slices of the embedded bytes), checked by a `comptime` block (a malformed row or a repeated id would be `C011`), and printed and searched at run time; `--emit-deps` lists `blocks.txt` as a build input |
 
 ```
 cd examples/packages/hello_pkg && uv run --project ../../.. python -m charmi0 run

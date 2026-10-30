@@ -586,6 +586,11 @@ class LocalScope:
     def __init__(self, parent: "LocalScope | None"):
         self.parent = parent
         self.names: dict[str, object] = {}
+        # Phase 4i review (decisions D-208): a statement-position macro call
+        # of this block failed to expand (its error is reported, or dropped
+        # by the generic pre-check), so the names its code would declare are
+        # missing; an untaken branch after it reports no N001 for them.
+        self.macro_failed = False
 
     def define(self, name: str, entry: object) -> None:
         self.names[name] = entry
@@ -597,6 +602,15 @@ class LocalScope:
                 return scope.names[name]
             scope = scope.parent
         return None
+
+    def after_failed_macro(self) -> bool:
+        """This block, or one it is nested in, has a ``macro_failed``."""
+        scope: LocalScope | None = self
+        while scope is not None:
+            if scope.macro_failed:
+                return True
+            scope = scope.parent
+        return False
 
 
 # ---------------------------------------------------------------------------

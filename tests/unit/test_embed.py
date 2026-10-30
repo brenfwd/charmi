@@ -107,15 +107,34 @@ class PathRuleTests(unittest.TestCase):
         self.assertEqual(embed.path_problem(b"../src/x.txt"), "")
 
     def test_dot_dot_is_lexical_and_confined(self):
-        res = embed.resolve_path(b"../data/./x.txt", "src/util/m.charmi", "/p/src/util/m.charmi", "src", "/p/src")
+        # A module of the package `/p` (printed `.`) whose root is src/
+        # (phase 4i, decisions D-206): `..` may climb to the package
+        # directory, not beyond it.
+        pkg = embed.package_boundary(".", "/p", "src", "/p/src")
+        res = embed.resolve_path(b"../data/./x.txt", "src/util/m.charmi", "/p/src/util/m.charmi", pkg)
+        self.assertEqual(res.problem, "")
         self.assertEqual(res.printed, "src/data/x.txt")
         self.assertEqual(res.lexical, "/p/src/data/x.txt")
-        res = embed.resolve_path(b"../../charmi.toml", "src/util/m.charmi", "/p/src/util/m.charmi", "src",
-                                 "/p/src")
+        # `charmi.toml` and a sibling of `src` sharing its name prefix lie
+        # inside the package, printed below the package directory.
+        res = embed.resolve_path(b"../../charmi.toml", "src/util/m.charmi", "/p/src/util/m.charmi", pkg)
+        self.assertEqual(res.problem, "")
+        self.assertEqual(res.printed, "charmi.toml")
+        res = embed.resolve_path(b"../src2/x", "src/m.charmi", "/p/src/m.charmi", pkg)
+        self.assertEqual(res.problem, "")
+        self.assertEqual(res.printed, "src2/x")
+        res = embed.resolve_path(b"../../../outside.txt", "src/util/m.charmi", "/p/src/util/m.charmi", pkg)
+        self.assertIn("leaves the package `.`", res.problem)
+        self.assertIn("`../outside.txt`", res.note)
+        # A sibling of the package sharing its name prefix is outside it.
+        res = embed.resolve_path(b"../../p2/x", "src/m.charmi", "/p/src/m.charmi", pkg)
+        self.assertIn("leaves the package `.`", res.problem)
+        # Without a package the source root is the boundary, as before.
+        root = embed.root_boundary("src", "/p/src")
+        res = embed.resolve_path(b"../../charmi.toml", "src/util/m.charmi", "/p/src/util/m.charmi", root)
         self.assertIn("leaves the source root `src`", res.problem)
         self.assertIn("`charmi.toml`", res.note)
-        # A sibling directory sharing the root's name prefix is outside.
-        res = embed.resolve_path(b"../src2/x", "src/m.charmi", "/p/src/m.charmi", "src", "/p/src")
+        res = embed.resolve_path(b"../src2/x", "src/m.charmi", "/p/src/m.charmi", root)
         self.assertNotEqual(res.problem, "")
 
     def test_inside(self):
@@ -163,19 +182,39 @@ class PathRuleTests(unittest.TestCase):
 
     def test_printed_path_follows_the_real_directory(self):
         # Review 4d #1 / #8 (D-169): the printed path names the file read.
-        res = embed.resolve_path(b"x.txt", "src/a/m.charmi", "/p/src/b/m.charmi", "src", "/p/src")
+        pkg = embed.package_boundary(".", "/p", "src", "/p/src")
+        res = embed.resolve_path(b"x.txt", "src/a/m.charmi", "/p/src/b/m.charmi", pkg)
         self.assertEqual(res.problem, "")
         self.assertEqual(res.lexical, "/p/src/b/x.txt")
         self.assertEqual(res.printed, "src/b/x.txt")
         self.assertEqual(res.from_dir, "src/b")
         self.assertEqual(res.module_shown, "src/b/m.charmi")
-        res = embed.resolve_path(b"../../x.txt", "src/a/m.charmi", "/p/src/b/m.charmi", "src", "/p/src")
+        # `../../x.txt` from src/b is the package's x.txt (phase 4i, D-206).
+        res = embed.resolve_path(b"../../x.txt", "src/a/m.charmi", "/p/src/b/m.charmi", pkg)
+        self.assertEqual(res.problem, "")
+        self.assertEqual(res.printed, "x.txt")
+        res = embed.resolve_path(b"../../../x.txt", "src/a/m.charmi", "/p/src/b/m.charmi", pkg)
+        self.assertIn("leaves the package `.`", res.problem)
+        self.assertIn("from `src/b` is `../x.txt`", res.note)
+        root = embed.root_boundary("src", "/p/src")
+        res = embed.resolve_path(b"../../x.txt", "src/a/m.charmi", "/p/src/b/m.charmi", root)
         self.assertIn("leaves the source root `src`", res.problem)
         self.assertIn("from `src/b` is `x.txt`", res.note)
-        # A module whose real path lies outside its root embeds nothing.
-        res = embed.resolve_path(b"x.txt", "elsewhere/main.charmi", "/q/main.charmi", "elsewhere", "/p/elsewhere")
+        # A module whose real path lies outside its boundary embeds nothing.
+        res = embed.resolve_path(b"x.txt", "elsewhere/main.charmi", "/q/main.charmi",
+                                 embed.root_boundary("elsewhere", "/p/elsewhere"))
         self.assertIn("its real path `/q/main.charmi` lies outside its source root `elsewhere`", res.problem)
         self.assertNotIn("`..`", res.note)
+        res = embed.resolve_path(b"x.txt", "src/main.charmi", "/q/main.charmi", pkg)
+        self.assertIn("its real path `/q/main.charmi` lies outside its package `.`", res.problem)
+        # A source root that is a symbolic link out of the package: what its
+        # root holds stays accepted, printed below the root.
+        linked = embed.package_boundary(".", "/p", "src", "/elsewhere/src")
+        res = embed.resolve_path(b"data/x.txt", "src/main.charmi", "/elsewhere/src/main.charmi", linked)
+        self.assertEqual(res.problem, "")
+        self.assertEqual(res.printed, "src/data/x.txt")
+        res = embed.resolve_path(b"../charmi.toml", "src/main.charmi", "/elsewhere/src/main.charmi", linked)
+        self.assertIn("leaves the package `.`", res.problem)
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +510,238 @@ class FileSystemTests(EmbedCase):
 
 
 # ---------------------------------------------------------------------------
+# The package boundary (phase 4i, decisions D-206)
+
+
+class PackageBoundaryTests(EmbedCase):
+    """``@embed_file`` is confined to the package directory (the one holding
+    ``charmi.toml``) for the modules of the package; a module of a root
+    outside it, of the ``std`` root, or of no package keeps its own root."""
+
+    def package(self, toml: str = "[package]\nname = \"p\"\n") -> None:
+        self.write("pkg/charmi.toml", toml)
+        self.write("pkg/data/table.txt", "abc")
+
+    def test_data_beside_src_and_the_manifest(self):
+        self.package()
+        self.write("pkg/src/util/read.charmi", """\
+            package util
+            pub const T = @embed_file("../../data/table.txt")
+            """)
+        self.write("pkg/src/main.charmi", """\
+            import util.read
+            const A = @embed_file("../data/table.txt")
+            const M = @embed_file("../charmi.toml")
+            pub fn main() i32 { (A.len +% M.len +% read.T.len).truncate(i32) }
+            """)
+        res, diags = self.check("pkg/src/main.charmi")
+        self.assertEqual(self.errors(diags), [])
+        self.assertEqual([(e[0], e[2]) for e in res.hprog.embedded_files],
+                         [(self.path("pkg/charmi.toml"), 21), (self.path("pkg/data/table.txt"), 3)])
+        # The manifest embedded as data is one build input.
+        deps = driver.build_inputs(res)
+        self.assertEqual(deps.count(self.path("pkg/charmi.toml")), 1)
+        self.assertIn(self.path("pkg/data/table.txt"), deps)
+
+    def test_leaving_the_package_is_c004(self):
+        self.package()
+        self.write("outside.txt", "secret")
+        self.write("pkg/src/main.charmi", """\
+            const A = @embed_file("../../outside.txt")
+            pub fn main() i32 { A.len.truncate(i32) }
+            """)
+        _, diags = self.check("pkg/src/main.charmi")
+        d = self.one_error(diags, "C004", 1)
+        self.assertEqual(d.message, f"the `@embed_file` path `../../outside.txt` leaves the package "
+                                    f"`{self.path('pkg')}`")
+        self.assertIn(f"is `{self.path('outside.txt')}`, outside the package `{self.path('pkg')}`",
+                      "\n".join(d.notes))
+
+    def test_symlink_from_data_out_of_the_package(self):
+        self.package()
+        self.write("outside.txt", "secret")
+        os.symlink("../../outside.txt", self.path("pkg/data/link.txt"))
+        self.write("pkg/src/main.charmi", """\
+            const A = @embed_file("../data/link.txt")
+            pub fn main() i32 { A.len.truncate(i32) }
+            """)
+        _, diags = self.check("pkg/src/main.charmi")
+        d = self.one_error(diags, "C004", 1)
+        self.assertIn(f"leads outside the package `{self.path('pkg')}` through a symbolic link", d.message)
+
+    def test_symlink_from_src_to_data_is_followed(self):
+        self.package()
+        os.makedirs(self.path("pkg/src"))
+        os.symlink("../data/table.txt", self.path("pkg/src/alias.txt"))
+        self.write("pkg/src/main.charmi", """\
+            const A = @embed_file("alias.txt")
+            pub fn main() i32 { A.len.truncate(i32) }
+            """)
+        res, diags = self.check("pkg/src/main.charmi")
+        self.assertEqual(self.errors(diags), [])
+        self.assertEqual(res.hprog.embedded_files,
+                         [(self.path("pkg/src/alias.txt"), self.path("pkg/data/table.txt"), 3)])
+
+    def test_roots_outside_the_package_keep_their_own_root(self):
+        # `[source] path` and `-I` roots outside the package belong to other
+        # packages: confined to their own roots, with the root wording.
+        self.package("[package]\nname = \"p\"\n[source]\npath = [\"../vendor/src\"]\n")
+        self.write("vendor/data.txt", "vendor")
+        self.write("vendor/src/v/m.charmi", """\
+            package v
+            pub const D = @embed_file("../../data.txt")
+            pub const OK = @embed_file("x.txt")
+            """)
+        self.write("vendor/src/v/x.txt", "x")
+        self.write("cli/data.txt", "cli")
+        self.write("cli/src/c/n.charmi", """\
+            package c
+            pub const D = @embed_file("../../data.txt")
+            """)
+        self.write("pkg/src/main.charmi", """\
+            import v.m
+            import c.n
+            pub fn main() i32 { (m.D.len +% m.OK.len +% n.D.len).truncate(i32) }
+            """)
+        opts = driver.Options(check_only=True, search_paths=[self.path("cli/src")])
+        _, diags = self.check("pkg/src/main.charmi", opts)
+        errs = self.errors(diags)
+        self.assertEqual([(c, l) for (c, l, _) in errs], [("C004", 2), ("C004", 2)], diags.render("short"))
+        msgs = sorted(m for (_, _, m) in errs)
+        self.assertIn(f"leaves the source root `{self.path('cli/src')}`", msgs[0])
+        self.assertIn("leaves the source root", msgs[1])
+        self.assertIn("vendor", msgs[1])
+
+    def test_cli_root_inside_the_package_is_the_package(self):
+        self.package()
+        self.write("pkg/extra/e/m.charmi", """\
+            package e
+            pub const D = @embed_file("../../data/table.txt")
+            """)
+        self.write("pkg/src/main.charmi", """\
+            import e.m
+            pub fn main() i32 { m.D.len.truncate(i32) }
+            """)
+        opts = driver.Options(check_only=True, search_paths=[self.path("pkg/extra")])
+        res, diags = self.check("pkg/src/main.charmi", opts)
+        self.assertEqual(self.errors(diags), [])
+        self.assertEqual([e[1] for e in res.hprog.embedded_files], [self.path("pkg/data/table.txt")])
+
+    def test_root_of_a_nested_package_keeps_its_own_root(self):
+        # A `-I` root inside the package but below another `charmi.toml`
+        # (a package nested in this one) belongs to that package: its
+        # modules keep their own source root (phase 4i review, D-206).
+        self.package()
+        self.write("pkg/nested/vend/charmi.toml", "[package]\nname = \"vend\"\n")
+        self.write("pkg/nested/vend/src/vmod.charmi", """\
+            pub const OUTER = @embed_file("../../../data/table.txt")
+            pub const OWN = @embed_file("own.txt")
+            """)
+        self.write("pkg/nested/vend/src/own.txt", "own")
+        self.write("pkg/src/main.charmi", """\
+            import vmod
+            const N = @embed_file("../nested/vend/charmi.toml")
+            pub fn main() i32 { (vmod.OUTER.len +% vmod.OWN.len +% N.len).truncate(i32) }
+            """)
+        opts = driver.Options(check_only=True, search_paths=[self.path("pkg/nested/vend/src")])
+        _, diags = self.check("pkg/src/main.charmi", opts)
+        d = self.one_error(diags, "C004", 1)
+        self.assertEqual(d.message, "the `@embed_file` path `../../../data/table.txt` leaves the source root "
+                                    f"`{self.path('pkg/nested/vend/src')}`")
+        # Without the nested manifest the root is the package's.
+        os.unlink(self.path("pkg/nested/vend/charmi.toml"))
+        self.write("pkg/src/main.charmi", """\
+            import vmod
+            pub fn main() i32 { (vmod.OUTER.len +% vmod.OWN.len).truncate(i32) }
+            """)
+        _, diags = self.check("pkg/src/main.charmi", opts)
+        self.assertEqual(self.errors(diags), [])
+
+    def test_std_root_keeps_its_own_root(self):
+        # Even a standard library inside the package directory is the `std`
+        # package's own root.
+        self.package()
+        self.write("pkg/std/s.charmi", """\
+            pub const D = @embed_file("../data/table.txt")
+            """)
+        self.write("pkg/src/main.charmi", """\
+            import std.s
+            pub fn main() i32 { s.D.len.truncate(i32) }
+            """)
+        opts = driver.Options(check_only=True, stdlib=self.path("pkg/std"))
+        _, diags = self.check("pkg/src/main.charmi", opts)
+        d = self.one_error(diags, "C004", 1)
+        self.assertIn(f"leaves the source root `{self.path('pkg/std')}`", d.message)
+
+    def test_no_manifest_keeps_the_file_directory(self):
+        self.write("data.txt", "abc")
+        self.write("app/main.charmi", """\
+            const A = @embed_file("../data.txt")
+            pub fn main() i32 { A.len.truncate(i32) }
+            """)
+        _, diags = self.check("app/main.charmi")
+        d = self.one_error(diags, "C004", 1)
+        self.assertIn(f"leaves the source root `{self.path('app')}`", d.message)
+
+    def test_entry_file_outside_every_root_inside_the_package(self):
+        self.package()
+        self.write("pkg/tools/gen.charmi", """\
+            const A = @embed_file("../data/table.txt")
+            pub fn main() i32 { A.len.truncate(i32) }
+            """)
+        res, diags = self.check("pkg/tools/gen.charmi")
+        self.assertEqual(self.errors(diags), [])
+        self.assertEqual([e[1] for e in res.hprog.embedded_files], [self.path("pkg/data/table.txt")])
+
+    def test_source_root_linked_out_of_the_package(self):
+        # A root that is a symbolic link out of the package: every path its
+        # modules embedded before is still accepted; beside it is the
+        # package.
+        self.package()
+        self.write("elsewhere/src/main.charmi", """\
+            const A = @embed_file("data/x.txt")
+            const B = @embed_file("../charmi.toml")
+            pub fn main() i32 { (A.len +% B.len).truncate(i32) }
+            """)
+        self.write("elsewhere/src/data/x.txt", "xy")
+        self.write("elsewhere/charmi.toml", "[package]\nname = \"other\"\n")
+        os.symlink("../elsewhere/src", self.path("pkg/src"))
+        res, diags = self.check("pkg/src/main.charmi")
+        errs = self.errors(diags)
+        # `..` is relative to the real directory elsewhere/src: outside both
+        # the root and the package.
+        self.assertEqual([(c, l) for (c, l, _) in errs], [("C004", 2)], diags.render("short"))
+        self.assertIn(f"leaves the package `{self.path('pkg')}`", errs[0][2])
+        self.write("elsewhere/src/main.charmi", """\
+            const A = @embed_file("data/x.txt")
+            const B = @embed_file("../../pkg/data/table.txt")
+            pub fn main() i32 { (A.len +% B.len).truncate(i32) }
+            """)
+        res, diags = self.check("pkg/src/main.charmi")
+        self.assertEqual(self.errors(diags), [])
+        self.assertEqual(res.hprog.embedded_files,
+                         [(self.path("pkg/data/table.txt"), self.path("pkg/data/table.txt"), 3),
+                          (self.path("pkg/src/data/x.txt"), self.path("elsewhere/src/data/x.txt"), 2)])
+
+    def test_linked_entry_file_out_of_the_package(self):
+        # D-169's linked entry file, in a package: src/main.charmi is a link
+        # to a file outside the package -- "outside its package".
+        self.package()
+        self.write("real/main.charmi", """\
+            const A = @embed_file("abc.txt")
+            pub fn main() i32 { A.len.truncate(i32) }
+            """)
+        self.write("real/abc.txt", "abc")
+        os.makedirs(self.path("pkg/src"))
+        os.symlink("../../real/main.charmi", self.path("pkg/src/main.charmi"))
+        _, diags = self.check("pkg/src/main.charmi")
+        d = self.one_error(diags, "C004", 1)
+        self.assertIn(f"its real path `{self.path('real/main.charmi')}` lies outside its package "
+                      f"`{self.path('pkg')}`", d.message)
+        self.assertIn("reached through a symbolic link", "\n".join(d.notes))
+
+
+# ---------------------------------------------------------------------------
 # --emit-deps
 
 
@@ -504,6 +775,23 @@ class DepfileTests(EmbedCase):
                                " src/lib/m.charmi \\\n src/main.charmi \\\n std/util.charmi\n")
         self.assertEqual(sorted(os.listdir(self.dir)),
                          ["app.d", "charmi.toml", "out", "src", "std"])  # no temporary file left
+
+    def test_files_beside_src_are_listed_once(self):
+        # Phase 4i (decisions D-206): `data/table.txt` beside `src/` and
+        # `charmi.toml` embedded as data are build inputs, the manifest once.
+        self.write("charmi.toml", "[package]\nname = \"app\"\n")
+        self.write("data/table.txt", "a,b\n")
+        self.write("src/main.charmi", """\
+            const T = @embed_file("../data/table.txt")
+            const M = @embed_file("../charmi.toml")
+            pub fn main() i32 { (T.len +% M.len).truncate(i32) }
+            """)
+        proc = self.run_cli(["check", "--emit-deps=app.d", "src/main.charmi"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(self.path("app.d")) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("src/main.charmi: \\\n charmi.toml \\\n data/table.txt \\\n"), text)
+        self.assertEqual(text.count("charmi.toml"), 1)
 
     def test_check_target_is_the_entry_file(self):
         self.package()
@@ -838,7 +1126,8 @@ class OutputTests(EmbedCase):
 class SessionTests(EmbedCase):
     def test_session_reads_each_file_once(self):
         p = self.write("t.txt", "one")
-        res = embed.resolve_path(b"t.txt", self.path("m.charmi"), self.path("m.charmi"), self.dir, self.dir)
+        res = embed.resolve_path(b"t.txt", self.path("m.charmi"), self.path("m.charmi"),
+                                 embed.root_boundary(self.dir, self.dir))
         s = embed.EmbedSession()
         first = s.read(res)
         with open(p, "w") as f:
@@ -849,7 +1138,8 @@ class SessionTests(EmbedCase):
 
     def test_file_cache_reuses_unchanged_bytes(self):
         p = self.write("t.txt", "one")
-        res = embed.resolve_path(b"t.txt", self.path("m.charmi"), self.path("m.charmi"), self.dir, self.dir)
+        res = embed.resolve_path(b"t.txt", self.path("m.charmi"), self.path("m.charmi"),
+                                 embed.root_boundary(self.dir, self.dir))
         cache = embed.FileCache()
         self.assertEqual(embed.EmbedSession(cache).read(res).data, b"one")
         self.assertEqual(embed.EmbedSession(cache).read(res).data, b"one")

@@ -1660,9 +1660,16 @@ class Evaluator:
             if live >= func.max_depth:
                 return self.stack_exhausted(func, span)
         if len(self.frames) > MAX_CALL_DEPTH:
+            # A function only compile-time code calls is outside the
+            # run-time call graph, so no P006 bounds its recursion: this
+            # depth and the quota do (spec 5.5, 6.1; decisions D-136, D-207).
             return self.fail("C002", f"compile-time calls nest deeper than {MAX_CALL_DEPTH} frames", span,
-                             "too deep", help="comptime recursion is bounded by the call depth and the quota "
-                                              "(decisions D-141)")
+                             "too deep",
+                             notes=[f"compile-time recursion is bounded by a call depth of {MAX_CALL_DEPTH} frames "
+                                    "and the eval quota; a function only compile-time code calls is not part of the "
+                                    "run-time call graph, so P006 does not reject its recursion (spec 5.5, 6.1)"],
+                             help="comptime recursion is bounded by the call depth and the quota "
+                                  "(decisions D-141, D-207)")
         if self.linear_value(func.ret, span, f"`{func.name}` returns a linear value"):
             return VOID
         body = self.host.comptime_body(func, span)

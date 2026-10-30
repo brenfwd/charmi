@@ -69,7 +69,10 @@ source text
   borrow.check_program(prog: cir.Program, diags) -> None      # likewise
   ranges.check_program(prog: cir.Program, diags) -> None   # P001-P005, P008; marks proven ops (phase 3a, 3b)
   callgraph.check_program(prog: cir.Program, diags) -> callgraph.CallGraph   # P006 (phase 3d, D-127)
+      # over the functions reachable from callgraph.run_time_roots(prog);
+      # marks cir.Function.reachable / cir.VTable.reachable (phase 4i, D-207)
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
+      # of the reachable functions and tables only (emitted_program, D-207)
       # with opts.debug: DWARF metadata built by debuginfo.DebugInfo (D-098)
   codegen.emit_object(ir_text: str, opts, frames=None) -> bytes
       # frames: dict filled with the frame size LLVM laid out per LLVM name (D-130);
@@ -128,6 +131,7 @@ emitted. The **line** of the primary span is part of the test contract
 | N013 (warning) | resolve | the import that resolved the shadowed module (the `.*` import for a package import), once per module path (D-106) |
 | D004 | project (driver) / resolve | the line of the offending `charmi.toml` key, or the line a TOML syntax error names (D-101) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
+| N001 / N005 / N006 / N007 / N012 / N014 / T016 (untaken branches; phase 4i) | sema (`UntakenResolver`, `Checker.resolve_untaken`, reported by `emit_untaken_errors` when sema ends) | the name as written in an untaken `comptime if` branch (or a `comptime for` body with no iteration), once per (code, place) of the program (`diag_place`: the span and, in expanded code, the token's origin), without instance or iteration notes; never where a checked branch reported any error at the same place; no N001 after a statement that may be a macro call, or in a block whose macro call failed to expand (D-208, D-209) |
 | N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
 | T026, N002 (externs) | sema | the later extern's name, with a label at the first declaration of that C name (T026) or at the program's `main` (N002) (`Checker.check_extern_names`, D-089) |
 | T027 | sema | the capture's name in the capture list (not a local variable), or the use of an enclosing local the closure did not capture, with a label at its declaration (D-091) |
@@ -170,7 +174,7 @@ emitted. The **line** of the primary span is part of the test contract
 | C011 (phase 4c) | sema (`BodyChecker.check_compile_error`); comptime.py (`Evaluator.ev_builtin`) in the body of a comptime-only function that is no template instance (`BodyChecker.late_ct`, phase 4e, D-179) | the `@compile_error(...)` call, message = `msg` verbatim; instance notes as for every instance error (a member of a constructed type also names its first use, `Checker.member_note`), the same (span, message) of another instance counted in the first; never in the generic pre-check (D-157, D-159); when the interpreter reports it, the message it computed and the frame labels, once per evaluation that reaches it (D-179) |
 | N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001) (D-157, D-158) |
 | C011 / C008 (`@compile_error_at`, phase 4f) | comptime.py (`Evaluator.ev_builtin`); sema (`BodyChecker.compile_error_at`) | C011: the `Span` value it was given (a caller token's span for argument tokens), message `msg`, with a label at the call and the frame labels; C008: the call in run-time code (D-188) |
-| C004 / D003 / T002 (`@embed_file`; phase 4d) | sema (`BodyChecker.check_embed_file`, `Checker.embed`, `Checker.embed_report`; the rules in `embed.resolve_path` / `embed.read_file`) | C004: the path literal (the argument itself when it is not a literal: a name, a concatenation, a `comptime` block), once per call site, with a note naming the root and, once resolved, the file and the directory it is relative to; D003: the literal of a file over `embed.EMBED_LIMIT` (16 MiB); T002: the whole call with zero or two arguments or a keyword argument (D-162..D-165) |
+| C004 / D003 / T002 (`@embed_file`; phase 4d; C004 "leaves its package", phase 4i) | sema (`BodyChecker.check_embed_file`, `Checker.embed`, `Checker.embed_boundary`, `Checker.embed_report`; the rules in `embed.resolve_path` / `embed.read_file`) | C004: the path literal (the argument itself when it is not a literal: a name, a concatenation, a `comptime` block), once per call site, with a note naming the boundary (the package directory, or the source root of a module of no package, D-206) and, once resolved, the file and the directory it is relative to; D003: the literal of a file over `embed.EMBED_LIMIT` (16 MiB); T002: the whole call with zero or two arguments or a keyword argument (D-162..D-165) |
 | N004 / T018 / T003 / T021 (reflection; phase 4c) | sema (`Checker.reflect`, `BodyChecker.reflect_member`, `check_assoc_call`) | N004: the member name of a reflection member that does not apply (`i32.fields`), with a help naming the one that does; T018: the whole `S.size` / `S.fields` / `S.linear` / `S.view` of a type whose fields are being evaluated (`Checker.defining`; a `true` kind is final), naming that type (`reflect.defining_part`: `` `(?S).size` ... `S` is still being defined ``); T021: the whole `T.size` / `T.align` / `T.fields` of a type larger than `isize.MAX` bytes, once per type; T003: `T.size()` (D-154, D-161) |
 | D003 (`comptime for`; phase 4c) | sema (`BodyChecker.check_comptime_for`) | the `comptime for` / `inline for` keywords of the loop whose iteration would be the function instance's 16,385th, once per function (D-156) |
 | C009 (phase 4a) | sema (comptime.py `Evaluator.safety`; `Freezer` for values leaving the evaluation) | the failing operation (operator token, index, the whole `xs[a..b]`, the coerced expression, the dereference, a `@comptime_slice` outside a `@comptime_alloc` block), with the frame labels; for a `&mut` / raw pointer / freed cell / dead frame object leaving the evaluation: the evaluation site (D-139, D-140, D-144) |
@@ -921,6 +925,45 @@ resolve can reject them with a helpful N009.
   and returned (an `HBlock`; a false condition without `else` an empty
   `void` block); in the pre-check an unknown condition checks both branches
   into an `HIf` on an `HOpaque` (`check_unknown_if`, `ct_unknown`).
+  **Untaken branches** (phase 4i, D-208): `check_comptime_if` hands the
+  untaken branch to `BodyChecker.resolve_untaken` -- also, in the
+  pre-check, both branches of an unknown condition, and a `comptime for`
+  body no iteration checks (an empty iterable, or one the pre-check skips),
+  its pattern bound untyped -- which runs an `UntakenResolver` over the AST
+  in the body's scopes (`UntakenScope`s of `UntakenLocal`s for the
+  branch's own bindings on top of `BodyChecker.scope`): names in value
+  and type positions (`value_name`, `type_name`, `untaken_builtin_name`),
+  module paths and the item at their end (`path`, `module_path`, with
+  `Checker.check_visible`; D-178's fully qualified paths by
+  `resolve.import_by_path`), builtins, `Self` / `@This()`, macro callees
+  (a struct-literal-shaped macro call keeps its group: `macro_struct_lit`,
+  with `callee_target` / `member_target` finding the function a callee
+  names -- also `Gen.mac` / `Self.mac` of a known type -- or "unknown"
+  for a member of a type it cannot know, which may be a macro), closure
+  captures and `quote` splices; never members (`_.w` of the pipeline
+  topic too), struct-literal field names, `.Variant`s, raw groups, and
+  nothing is declared, instantiated, evaluated, expanded or read.  After
+  an expression statement that may be a macro call (`may_declare`) the
+  block's `UntakenScope.macro_made` is set, and in such a block, or below
+  a checked block whose statement macro failed to expand
+  (`resolve.LocalScope.macro_failed`, set by `BodyChecker.block_stmt`), a
+  name the walk cannot find is no N001 (`after_macro`; D-209).  The codes
+  follow the taken branch's: N006 for `!a`, T016 for a bare enum-pattern
+  name, N005 for a comptime local type named in its own initializer
+  (bound "pending" by `type_local`) and for a constant whose value is no
+  type (`scalar_const_kind`; a module-level one by the value phase 2
+  computed).  `Checker.resolve_untaken`
+  points `Checker.diags` at a scratch sink for the walk and keeps its
+  errors once per (code, place) of the program (`untaken_errors`,
+  `diag_place`), so no pre-check drops them and no instance or iteration
+  note is added; `emit_untaken_errors` reports them at the end of
+  `run_phases` unless a checked branch reported an error at the same
+  place, whatever its code.  `Checker.untaken_use` records each resolved
+  name for `HProgram.untaken_uses`, with the innermost branch holding it
+  (`UntakenResolver.branch`); `Checker.checked_branch` records the
+  branches a checking pass type-checks (a taken branch, an iteration's
+  body, both branches of an unknown condition), and the uses in such a
+  branch are `HProgram.untaken_checked` (checked code for tools).
   **`comptime for`** (`check_comptime_for`, `comptime_iterable`,
   `ct_pattern_ok`, `bind_ct_pattern`): the iterable is one top-level
   evaluation; the body is checked once per element into `hir.HUnrolled`
@@ -966,18 +1009,27 @@ resolve can reject them with a helpful N009.
   non-literal argument, `embed_arg_text`) hands the literal to
   `Checker.embed`: `module_of_file` finds the module whose source contains
   the literal (its span's file), `embed.resolve_path` applies the path
-  rules against that module's real directory and source root
-  (`ModuleScope.root`, else the module's real directory; a module whose
-  real path is outside its root embeds nothing; one in
-  `EmbedSession.unsaved`, an editor buffer without a file, neither), and
+  rules against that module's real directory and its boundary
+  (`Checker.embed_boundary`, an `embed.Boundary`; phase 4i, D-206): for a
+  module of the package -- its source root (`ModuleScope.root`: an own,
+  `[source] path` or `-I` root) lies inside the directory holding
+  `charmi.toml` (`SearchPath.manifest.dir`), or it is an entry file
+  outside every root inside it -- the package directory or the module's
+  own root (`embed.package_boundary`); otherwise its source root alone
+  (`embed.root_boundary`: no `charmi.toml`, a root outside the package or
+  below a nested `charmi.toml` -- `embed.nested_manifest`, D-209 -- the
+  `std` root; an entry file outside every root: its real directory).  A
+  module whose real path is outside its boundary embeds nothing; one in
+  `EmbedSession.unsaved`, an editor buffer without a file, neither; and
   the per-compilation `embed.EmbedSession` (`Checker.embeds`) reads each
   real path once (`embed.read_file`: `stat`, `open(O_NONBLOCK)`, `fstat`,
   read; C004 / D003 come back as `embed.EmbedRead`s, worded per call by
   `embed.failure_message` and reported once per call site by
   `embed_report`).  Every path a message, the depfile or
-  `embedded_files` shows is `Resolved.printed`: the root as printed joined
-  with the file's path below the root's real path, so it names the file
-  read (`embed.printed_below`), with control characters escaped in
+  `embedded_files` shows is `Resolved.printed`: the boundary as printed
+  (the source root for a file inside it, else the package directory)
+  joined with the file's path below its real path, so it names the file
+  read (`Boundary.printed`, `embed.printed_below`), with control characters escaped in
   messages (`embed.show`).  The result is an `hir.HStrLit` of
   `str_lit_type(N)` with `origin` the printed path, so nothing downstream
   changes; the interpreter keeps every source of a content's one static
@@ -1766,14 +1818,37 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 `inbounds`, D-123).
 
 **callgraph.py** (spec 5.5, 7.1, 8.1 steps 6 and 8; decisions D-127,
-D-130, phase 3d): `build(prog)` makes a `CallGraph`: `functions` in program
+D-130, phase 3d; run-time roots and reachability, phase 4i, D-207):
+`run_time_roots(prog)` lists the functions run time starts from, in
+program order: `main` and every `@export` function (`Function.is_export`),
+and -- only in a program without `main` (`charmi0 check` of a library, the
+language server on a library module) -- every `Function.is_pub` (a `pub`
+function or method the program declares: lowering sets it for no generic
+instance, member of a constructed type or closure, which are reached
+through their callers) and every function a `pub` constant's value holds
+(`Program.pub_const_fns`, lowered from `HProgram.pub_const_fns`, which
+sema collects from the frozen values, `sema.const_fns`; D-209); 5a's test
+entries and phase 6's thread entries join it.  `mark_reachable(prog, roots)` sets `Function.reachable` /
+`VTable.reachable` to the closure of the roots: a reachable function
+reaches every `Call.func`, every function a `Const` in it holds (an
+address taken counts as reachable without a visible call; frozen static
+data holds no function values, D-140), and the tables of its `MakeView`s
+with their `embeds` (`reach_table`: their methods and the functions their
+constants hold).  `build(prog)` marks reachability, then makes a
+`CallGraph` of the reachable functions only: `functions` in program
 order, `edges[i]` one `Edge` per callee of `functions[i]` (its first call
 and first call outside `unsafe` blocks as `CallSite`s, `has_unsafe`), in
 the order of first calls in block-id order; a `Call` with `func` set (or a
 constant `callee`) is a direct edge, an indirect one an edge to every
-`AddressTaken` function (a `Const` of a `Function` anywhere: an operand of
-an instruction or terminator; taken at the `Const`'s span, else the
-instruction's) whose `fn` type equals the callee's.
+`AddressTaken` function (a `Const` of a `Function` in a reachable
+function or a reachable table: an operand of an instruction or
+terminator; taken at the `Const`'s span, else the instruction's) whose
+`fn` type equals the callee's, a call through a view an edge to its slot
+in every reachable table of the interface.  So P006 and P007 see what
+runs at run time: a function only comptime code calls (`const F =
+fib(10)`) is outside the graph (the interpreter's 1,000-frame depth, C002,
+bounds it), and indirect calls have fewer candidates.  linearity.py,
+borrow.py and ranges.py still check every lowered function.
 `sccs(n, succ)` is Tarjan's algorithm, iterative, components in reverse
 topological order.  `check_recursion` (P006) runs it on the graph without
 breakers (`is_breaker`: an `unsafe fn` or an `@recursive` function) and
@@ -1801,6 +1876,15 @@ the same way.
 
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
+* What is emitted (phase 4i, D-207): `generate` takes
+  `emitted_program(prog)`, the functions and function tables the call graph
+  marked reachable at run time (`Function.reachable`, `VTable.reachable`;
+  both default to True for a program the call graph never saw, such as a
+  hand-built one), so a function only comptime code calls, or that no
+  root reaches, has no symbol in `--emit-llvm` or the object, and the trap
+  audit covers exactly what is emitted.  `--dump-cir` still prints every
+  lowered function and function table, an unreachable one after a `; not
+  reachable at run time` line (`cir.format_program`; tables: D-209).
 * Every local is an `alloca` in the entry block; run `mem2reg`/`sroa` (new
   pass manager) at all levels but `-O0 -g`, which runs no pass so every
   statement keeps its line-table row (D-099); `-O2` runs the full O2 pipeline, `-Os` the

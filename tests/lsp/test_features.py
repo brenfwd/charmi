@@ -86,6 +86,24 @@ pub fn main() i32 {
 """
 
 
+def apply_edits(text: str, edits: list[dict]) -> str:
+    """``text`` with the LSP ``TextEdit``s applied (ASCII-only text)."""
+    lines = text.split("\n")
+    offs = []
+    acc = 0
+    for ln in lines:
+        offs.append(acc)
+        acc += len(ln) + 1
+
+    def off(p):
+        return offs[p["line"]] + p["character"]
+    for e in sorted(edits, key=lambda e: off(e["range"]["start"]), reverse=True):
+        s = off(e["range"]["start"])
+        t = off(e["range"]["end"])
+        text = text[:s] + e["newText"] + text[t:]
+    return text
+
+
 def hover_text(result) -> str:
     if result is None:
         return ""
@@ -771,8 +789,13 @@ fn width(comptime T: type) usize {
 
 fn untaken() u32 {
     let helper: u32 = 3
-    comptime if false { helper +% missing_name } else { helper }
+    comptime if false {
+        let inner = helper
+        inner +% missing_name +% LIMIT
+    } else { helper }
 }
+
+const LIMIT: u32 = 4
 
 fn guard(comptime T: type) void {
     comptime if T.size > 2 { @compile_error("too big") }
@@ -817,8 +840,12 @@ class ReflectionFeatureTest(unittest.TestCase):
         return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
 
     def test_c011_with_instance_note_as_related_information(self):
-        self.assertEqual([d["code"] for d in self.diags], ["C011"])
-        d = self.diags[0]
+        # The untaken branch's unknown name is N001 (phase 4i, D-208).
+        self.assertEqual(sorted(d["code"] for d in self.diags), ["C011", "N001"])
+        n001 = [d for d in self.diags if d["code"] == "N001"][0]
+        mline, mch = find(REFLECT, "missing_name")
+        self.assertEqual(n001["range"]["start"], {"line": mline, "character": mch})
+        d = [d for d in self.diags if d["code"] == "C011"][0]
         self.assertTrue(d["message"].startswith("too big"))
         line, ch = find(REFLECT, "guard(u32)")
         starts = [r["location"]["range"]["start"] for r in d["relatedInformation"]]
@@ -862,12 +889,66 @@ class ReflectionFeatureTest(unittest.TestCase):
         self.assertIn("`f = a`, `f = b`, `f = c`", h)
 
     def test_untaken_branch(self):
-        line, ch = find(REFLECT, "helper +%")
+        # Phase 4i (decisions D-208): sema resolves the names of an untaken
+        # branch (`HProgram.untaken_uses`), so definition, references,
+        # highlight and rename include them; hover says it is not
+        # type-checked; an unknown name has no hover (and is N001).
+        line, ch = find(REFLECT, "helper\n")
         d = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
         dl, dch = find(REFLECT, "helper: u32")
         self.assertEqual(d[0]["range"]["start"], {"line": dl, "character": dch})
         mline, mch = find(REFLECT, "missing_name")
         self.assertIsNone(self.c.request("textDocument/hover", self.c.pos(self.uri, mline, mch)))
+        h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+        self.assertIn("untaken `comptime if` branch: not type-checked", h)
+        self.assertIn("helper", h)
+        # References of `helper`: its declaration, the untaken use and the
+        # taken one; highlight the same.
+        refs = self.c.request("textDocument/references", {**self.c.pos(self.uri, dl, dch),
+                                                          "context": {"includeDeclaration": True}})
+        tl, _ = find(REFLECT, "{ helper }")
+        self.assertEqual(sorted(r["range"]["start"]["line"] for r in refs), [dl, line, tl])
+        hl = self.c.request("textDocument/documentHighlight", self.c.pos(self.uri, line, ch))
+        self.assertEqual(len(hl), 3)
+        # Rename across a taken and an untaken branch.
+        edit = self.c.request("textDocument/rename", {**self.c.pos(self.uri, tl, 13), "newName": "aid"})
+        self.assertEqual(len(edit["changes"][self.uri]), 3)
+        new = apply_edits(REFLECT, edit["changes"][self.uri])
+        self.assertIn("let aid: u32 = 3", new)
+        self.assertIn("let inner = aid\n", new)
+        self.assertIn("} else { aid }", new)
+        # A local declared in the untaken branch renames within it.
+        il, ich = find(REFLECT, "inner +%")
+        edit = self.c.request("textDocument/rename", {**self.c.pos(self.uri, il, ich), "newName": "first"})
+        new = apply_edits(REFLECT, edit["changes"][self.uri])
+        self.assertIn("let first = helper", new)
+        self.assertIn("first +% missing_name", new)
+        # An item used only in the untaken branch: its references and a
+        # rename reach the use there.
+        cl, cch = find(REFLECT, "const LIMIT")
+        refs = self.c.request("textDocument/references", {**self.c.pos(self.uri, cl, cch + 6),
+                                                          "context": {"includeDeclaration": False}})
+        self.assertEqual([r["range"]["start"]["line"] for r in refs], [il])
+        edit = self.c.request("textDocument/rename", {**self.c.pos(self.uri, cl, cch + 6), "newName": "CAP"})
+        new = apply_edits(REFLECT, edit["changes"][self.uri])
+        self.assertIn("inner +% missing_name +% CAP", new)
+        self.assertIn("const CAP: u32 = 4", new)
+        # Semantic tokens classify the names there.
+        toks = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+        starts = set()
+        row = 0
+        col = 0
+        k = 0
+        while k < len(toks):
+            if toks[k] != 0:
+                col = 0
+            row += toks[k]
+            col += toks[k + 1]
+            starts.add((row, col))
+            k += 5
+        lpos = find(REFLECT, "LIMIT\n")
+        self.assertIn(lpos, starts)
+        self.assertIn((line, ch), starts)
 
     def completion(self, text: str, needle: str, delta: int) -> list[dict]:
         line, ch = find(text, needle, 0, delta)

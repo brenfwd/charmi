@@ -232,6 +232,12 @@ class Index:
         # name) -> (the view type, the erased concrete type or None, what it
         # borrows / the member's signature).
         self.view_uses: dict[tuple[int, int], tuple[object, object, str]] = {}
+        # With HIR (phase 4i, ``hir.HProgram.untaken_uses``, decisions
+        # D-208): the spans of the names sema resolved in untaken `comptime
+        # if` branches (and `comptime for` bodies with no iteration), which
+        # have no HIR: linked to the defs they name, hovered as "not
+        # type-checked".
+        self.untaken_spans: set[tuple[int, int]] = set()
         self.unrolled_types: dict[tuple[int, int], list[object]] = {}
         self.ast_builtins: dict[tuple[int, int], A.BuiltinCall] = {}
         self.locals: list[Def] = []
@@ -1792,6 +1798,49 @@ class HirLinker:
             if body is not None:
                 self.walk(body)
         self.link_view_members()
+        self.link_untaken()
+
+    def link_untaken(self) -> None:
+        """The names sema resolved in untaken `comptime if` branches (phase
+        4i, decisions D-208; ``HProgram.untaken_uses``): no HIR exists there,
+        so each use is linked to the def of what it names -- an item by its
+        declaration (another module's: an external def, like the AST pass's
+        ``symbol_def``), a local by its declaration's span (the AST pass
+        declared the branch's own locals) -- so definition, references,
+        highlight, rename and semantic tokens include them."""
+        uses = list(getattr(self.hprog, "untaken_uses", []) or [])
+        if len(uses) == 0:
+            return
+        # Uses another instance type-checks (it takes the branch): linked,
+        # but no untaken note, whichever instance's body HIR came from.
+        checked: set[tuple[int, int]] = set()
+        for cs in list(getattr(self.hprog, "untaken_checked", []) or []):
+            if self.own(cs):
+                checked.add((cs.start, cs.end))
+        resolver = AstIndexer(self.idx, self.src, self.scope)
+        for entry in uses:
+            span, target, def_span = entry
+            if not self.own(span):
+                continue
+            d: Def | None = None
+            if isinstance(target, R.Symbol):
+                d = resolver.symbol_def(target)
+            elif isinstance(def_span, Span) and self.own(def_span):
+                d = self.idx.local_by_span.get((def_span.start, def_span.end))
+            if d is None:
+                continue
+            text = self.idx.text[span.start:span.end]
+            if text != d.name:
+                continue  # `Self`, a macro call's span: not the name itself
+            prev = self.idx.occ.get((span.start, span.end, "name"))
+            if prev is not None and prev.source == "hir":
+                # Another instance takes this branch and checked the name:
+                # that use, with its type, is the one to show (D-208).
+                continue
+            is_def = isinstance(def_span, Span) and same_span(span, def_span)
+            self.idx.add_occ(span.start, span.end, d, is_def, "name", "hir")
+            if (span.start, span.end) not in checked:
+                self.idx.untaken_spans.add((span.start, span.end))
 
     def link_view_members(self) -> None:
         """A member used through a view (phase 4h review, decisions D-205):

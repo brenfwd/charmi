@@ -204,7 +204,7 @@ class RecursionTests(unittest.TestCase):
                 let y = b(n - 1)
                 x +% y
             }
-            pub fn main() i32 { 0 }
+            pub fn main() i32 { (f(3) +% a(2)).truncate(i32) }
             """)
         # One error per group of functions that recurse together, at the
         # call closing the cycle through its first function: `b` calls `a`.
@@ -225,7 +225,7 @@ class RecursionTests(unittest.TestCase):
                 if x == 0 { return 0 }
                 apply(step, x - 1)
             }
-            pub fn main() i32 { 0 }
+            pub fn main() i32 { step(3).truncate(i32) }
             """)
         self.assertEqual(codes(diags), [("P006", 5)])
         d = diags.items[0]
@@ -251,7 +251,7 @@ class RecursionTests(unittest.TestCase):
                 if n == 0 { return 0 }
                 pick(true)(n - 1) +% 1
             }
-            pub fn main() i32 { 0 }
+            pub fn main() i32 { (f(1) as u64 +% walk(2)).truncate(i32) }
             """)
         self.assertEqual(codes(diags), [("P006", 7), ("P006", 15)])
         spots = []
@@ -267,7 +267,7 @@ class RecursionTests(unittest.TestCase):
         for i in range(n):
             nxt = (i + 1) % n
             lines.append(f"fn g{i}(x: u32) u32 {{ if x == 0 {{ return 0 }} g{nxt}(x - 1) }}")
-        lines.append("pub fn main() i32 { 0 }")
+        lines.append("pub fn main() i32 { g0(1).truncate(i32) }")
         diags = p006("\n".join(lines) + "\n")
         self.assertEqual([c for c, _ in diags.codes()], ["P006"])
         d = diags.items[0]
@@ -340,7 +340,7 @@ fn explicit(n: u32) Limit!u32 {
     explicit(n - 1)
 }
 pub fn main() i32 {
-    unsafe { puts("x".ptr) }
+    if down(2).is_ok() and explicit(1).is_ok() { unsafe { puts("x".ptr) } }
     0
 }
 """
@@ -411,6 +411,287 @@ class SemaTests(unittest.TestCase):
         self.assertIn("enter_recursion (max_depth 6)", text)
         self.assertIn("@stack_hint(2048) extern", cir.format_program(cprog))
         self.assertEqual(cprog.externs[0].stack_hint, 2048)
+
+
+# ---------------------------------------------------------------------------
+# Run-time roots and reachability (phase 4i, decisions D-207)
+
+
+def reachable_names(cprog: cir.Program) -> list[str]:
+    return [f.name for f in cprog.functions if f.reachable]
+
+
+class ReachabilityTests(unittest.TestCase):
+    def test_roots(self):
+        cprog = lower_src(self, """
+            pub fn lib() i32 { 1 }
+            fn helper() i32 { 2 }
+            pub fn main() i32 { 0 }
+            """)
+        self.assertEqual([f.name for f in callgraph.run_time_roots(cprog)], ["main"])
+        # Without `main`: every `pub` function (a library).
+        cprog = lower_src(self, """
+            pub fn lib() i32 { helper() }
+            fn helper() i32 { 2 }
+            fn unused() i32 { 3 }
+            const Point = struct {
+                x: i32,
+                pub fn get(self: &Point) i32 { self.x }
+                fn hidden(self: &Point) i32 { self.x }
+            }
+            """)
+        self.assertEqual([f.name for f in callgraph.run_time_roots(cprog)], ["lib", "Point.get"])
+        callgraph.build(cprog)
+        self.assertEqual(reachable_names(cprog), ["lib", "helper", "Point.get"])
+        # `@export` functions are roots (set by hand until phase 6 adds the
+        # attribute; `main` sets the flag today).
+        cprog = lower_src(self, """
+            fn exported() i32 { helper() }
+            fn helper() i32 { 2 }
+            fn other() i32 { 3 }
+            pub fn main() i32 { 0 }
+            """)
+        fn_named(cprog, "exported").is_export = True
+        self.assertEqual([f.name for f in callgraph.run_time_roots(cprog)], ["exported", "main"])
+        callgraph.build(cprog)
+        self.assertEqual(reachable_names(cprog), ["exported", "helper", "main"])
+
+    def test_generic_instances_are_reached_through_their_callers(self):
+        cprog = lower_src(self, """
+            pub fn id(comptime T: type, x: T) T { x }
+            pub fn twice(x: u8) u8 { id(u8, x) +% id(u8, x) }
+            """)
+        self.assertEqual([f.name for f in callgraph.run_time_roots(cprog)], ["twice"])
+        callgraph.build(cprog)
+        self.assertEqual(sorted(reachable_names(cprog)), ["id(T = u8)", "twice"])
+
+    def test_library_without_main(self):
+        diags = p006("""
+            pub fn walk(n: u32) u32 {
+                if n == 0 { return 0 }
+                walk(n - 1)
+            }
+            fn hidden(n: u32) u32 {
+                if n == 0 { return 0 }
+                hidden(n - 1)
+            }
+            """)
+        self.assertEqual(codes(diags), [("P006", 4)])
+
+    def test_library_roots_include_pub_constant_functions(self):
+        # A `pub` constant holding a function lets any client call it: in a
+        # library without `main` it is a root, also inside an aggregate and
+        # as an associated constant; a private constant's is not (phase 4i
+        # review, D-207).
+        cprog = lower_src(self, """
+            fn rec(n: u32) u32 { if n == 0 { 0 } else { rec(n - 1) +% 1 } }
+            fn step(n: u32) u32 { n +% 1 }
+            fn hidden(n: u32) u32 { n }
+            pub const F: fn(u32) u32 = rec
+            pub const Table = struct {
+                pub const STEPS: [2]fn(u32) u32 = [step, step]
+            }
+            const PRIVATE: fn(u32) u32 = hidden
+            """)
+        self.assertEqual([f.name for f in callgraph.run_time_roots(cprog)], ["rec", "step"])
+        diags = Diagnostics()
+        callgraph.check_program(cprog, diags)
+        self.assertEqual(codes(diags), [("P006", 2)])
+        self.assertEqual(sorted(reachable_names(cprog)), ["rec", "step"])
+        # With `main`, the constants count only where reachable code uses
+        # them (through their `Const`s, as before).
+        cprog = lower_src(self, """
+            fn rec(n: u32) u32 { if n == 0 { 0 } else { rec(n - 1) +% 1 } }
+            pub const F: fn(u32) u32 = rec
+            pub fn main() i32 { 0 }
+            """)
+        self.assertEqual([f.name for f in callgraph.run_time_roots(cprog)], ["main"])
+
+    def test_dump_cir_marks_unreachable_tables(self):
+        # `--dump-cir` marks a function table codegen leaves out like an
+        # unreachable function (phase 4i review, D-207).
+        cprog = lower_src(self, """
+            const Named = interface { fn id(self: &Self) u32 }
+            const A = struct { pub fn id(self: &A) u32 { 1 } }
+            const B = struct { pub fn id(self: &B) u32 { 2 } }
+            fn show(n: dyn &Named) u32 { n.id() }
+            fn dead_view() u32 {
+                let b = B {}
+                show(dyn Named(&b))
+            }
+            pub fn main() i32 {
+                let a = A {}
+                show(dyn Named(&a)).truncate(i32)
+            }
+            """)
+        callgraph.check_program(cprog, Diagnostics())
+        text = cir.format_program(cprog)
+        self.assertIn("; not reachable at run time\nvtable @vtable.B.Named = B as Named {", text)
+        self.assertIn("\n\nvtable @vtable.A.Named = A as Named {", text)
+        self.assertNotIn("; not reachable at run time\nvtable @vtable.A.Named", text)
+
+    def test_only_comptime_calls_are_not_reachable(self):
+        cprog = lower_src(self, """
+            fn fib(n: u32) u32 {
+                if n < 2 { n } else { fib(n - 1) +% fib(n - 2) }
+            }
+            const F = fib(10)
+            pub fn main() i32 { (F +% 1).truncate(i32) }
+            """)
+        diags = Diagnostics()
+        callgraph.check_program(cprog, diags)
+        self.assertEqual(diags.codes(), [])
+        self.assertEqual(reachable_names(cprog), ["main"])
+        self.assertIn("; not reachable at run time\nfn @charmi.fib(", cir.format_program(cprog))
+        self.assertNotIn("; not reachable at run time\nfn @main(", cir.format_program(cprog))
+        text = codegen.generate(cprog, codegen.Options())
+        self.assertNotIn("charmi.fib", text)
+        codegen.parse_and_verify(text)
+
+    def test_emit_llvm_has_no_comptime_only_recursion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.ll")
+            r = subprocess.run([sys.executable, "-m", "charmi0", "build",
+                                os.path.join(ROOT, "tests", "run", "comptime_recursion.charmi"),
+                                "-o", os.path.join(tmp, "a.out"), "--emit-llvm=" + out],
+                               capture_output=True, text=True, cwd=ROOT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out) as f:
+                text = f.read()
+        self.assertNotIn("charmi.fib", text)  # no `fib` symbol (the format string names it)
+        self.assertNotIn("@fib", text)
+        self.assertIn('@"charmi:main"', text)
+
+    def test_address_taken_only_at_comptime(self):
+        diags = p006("""
+            fn rec(n: u32) u32 {
+                if n == 0 { return 0 }
+                rec(n - 1)
+            }
+            pub fn main() i32 {
+                let x = comptime {
+                    let f: fn(u32) u32 = rec
+                    f(3)
+                }
+                x.truncate(i32)
+            }
+            """)
+        self.assertEqual(codes(diags), [])
+        # A value comptime code computes that holds the address reaches it.
+        diags = p006("""
+            fn rec(n: u32) u32 {
+                if n == 0 { return 0 }
+                rec(n - 1)
+            }
+            pub fn main() i32 {
+                let f: fn(u32) u32 = comptime { rec }
+                f(3).truncate(i32)
+            }
+            """)
+        self.assertEqual(codes(diags), [("P006", 4)])
+
+    def test_fn_table_constant_called_from_main(self):
+        # A `const` table of `fn` values (frozen, D-140) that `main` calls
+        # through: its functions' addresses are taken in `main`, so the
+        # recursion through the table is reachable -- P006.
+        diags = p006("""
+            fn f(n: u32) u32 {
+                if n == 0 { return 0 }
+                TABLE[1](n - 1)
+            }
+            fn g(n: u32) u32 { f(n) }
+            const TABLE = [f, g]
+            pub fn main() i32 { TABLE[0](3).truncate(i32) }
+            """)
+        self.assertEqual(codes(diags), [("P006", 4)])
+        # The same table nothing at run time reads: nothing reachable.
+        diags = p006("""
+            fn f(n: u32) u32 {
+                if n == 0 { return 0 }
+                TABLE[1](n - 1)
+            }
+            fn g(n: u32) u32 { f(n) }
+            const TABLE = [f, g]
+            pub fn main() i32 { 0 }
+            """)
+        self.assertEqual(codes(diags), [])
+
+    def test_indirect_candidates_are_reachable_only(self):
+        # `huge`'s address is taken only in `unused`, which nothing reaches:
+        # the call through `f` cannot reach it, so the bound of `main` no
+        # longer includes its frame (it shrinks), and it is not emitted.
+        g = synthetic(self, """
+            fn small(x: u32) u32 { x }
+            fn huge(x: u32) u32 { x +% 1 }
+            fn unused() fn(u32) u32 { huge }
+            fn call(f: fn(u32) u32) u32 { f(1) }
+            pub fn main() i32 { call(small).truncate(i32) }
+            """)
+        names = [f.name for f in g.functions]
+        self.assertEqual(names, ["small", "call", "main"])
+        frames = {"charmi.small": 10, "charmi.huge": 100000, "charmi.unused": 5, "charmi.call": 20, "main": 30}
+        self.assertEqual(bound_of(g, frames, "main"), 30 + OH + 20 + OH + 10 + OH)
+        self.assertEqual(edge_names(g, "call"), ["small"])
+        # Taken in reachable code, it is a candidate again.
+        g = synthetic(self, """
+            fn small(x: u32) u32 { x }
+            fn huge(x: u32) u32 { x +% 1 }
+            fn pick() fn(u32) u32 { huge }
+            fn call(f: fn(u32) u32) u32 { f(1) }
+            pub fn main() i32 { (call(small) +% pick()(2)).truncate(i32) }
+            """)
+        self.assertEqual(bound_of(g, frames, "main"), 30 + OH + 20 + OH + 100000 + OH)
+
+    def test_view_tables_of_reachable_conversions(self):
+        g = synthetic(self, """
+            const Get = interface { fn get(self: &Self) u32 }
+            const A = struct {
+                n: u32,
+                pub fn get(self: &A) u32 { self.n }
+            }
+            const B = struct {
+                n: u32,
+                pub fn get(self: &B) u32 { self.n +% 1 }
+            }
+            fn via(v: dyn &Get) u32 { v.get() }
+            fn unused(b: &B) u32 { via(dyn Get(b)) }
+            pub fn main() i32 {
+                let a = A { n: 3 }
+                via(dyn Get(&a)).truncate(i32)
+            }
+            """)
+        self.assertEqual(edge_names(g, "via"), ["A.get"])
+        self.assertNotIn("B.get", [f.name for f in g.functions])
+        self.assertEqual(sorted((str(vt.concrete), vt.reachable) for vt in g.prog.vtables),
+                         [("A", True), ("B", False)])
+        text = codegen.generate(g.prog, codegen.Options())
+        self.assertNotIn("charmi.B.get", text)
+        codegen.parse_and_verify(text)
+
+    def test_check_and_the_language_server_agree(self):
+        # One function computes the roots (`run_time_roots`): `charmi0
+        # check` of a library and the language server on it report the
+        # same P006, for the recursive `pub` function only.
+        from charmi0.lsp import analysis
+        text = textwrap.dedent("""\
+            pub fn walk(n: u32) u32 {
+                if n == 0 { return 0 }
+                walk(n - 1)
+            }
+            fn hidden(n: u32) u32 {
+                if n == 0 { return 0 }
+                hidden(n - 1)
+            }
+            """)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_program(tmp, "lib.charmi", text)
+            d = Diagnostics()
+            driver.compile_file(path, driver.Options(check_only=True), d)
+            a = analysis.analyze(path, text)
+        want = [(x.code, x.span.start, x.span.end) for x in d.items]
+        got = [(x.code, x.span.start, x.span.end) for x in a.diagnostics]
+        self.assertEqual([c for c, _, _ in want], ["P006"])
+        self.assertEqual(got, want)
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +864,7 @@ class FrameSizeTests(unittest.TestCase):
         for sym in ("charmi.f", "charmi.f.g", "main"):
             b = cir.FunctionBuilder(sym, sym, T.VOID)
             b.terminate(cir.Return(None))
+            b.fn.is_export = True  # roots, as `@export` will make them (D-207)
             prog.functions.append(b.fn)
         g = callgraph.build(prog)
         table = callgraph.frame_table(g, {"charmi.f": 40, "charmi.f.specialized.1": 64,

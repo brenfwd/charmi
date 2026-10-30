@@ -397,6 +397,52 @@ class DeepNestingTest(unittest.TestCase):
             c.close()
 
 
+class UntakenTypingTest(ServerCase):
+    """Phase 4i (decisions D-208): an untaken `comptime if` branch is
+    name-resolved, so every prefix of one being typed -- unfinished
+    expressions, a half-written `match`, a closure, a `quote`, a nested
+    `comptime for` -- is analyzed without a crash (no I001) or a hang, and
+    the server answers hovers throughout."""
+
+    FULL = """\
+const P = struct { a: u8, b: u16 }
+fn f(comptime T: type, x: u32) u32 {
+    comptime if T.size > 100 {
+        let y = match x { 0 => helper(x), n => n +% P.size }
+        let c = fn |y| (k: u32) u32 { k +% y }
+        let q = quote { $x + undefined_token }
+        comptime for g in T.fields { let z: g.ty = 0 }
+        c(y) +% missing
+    } else { x }
+}
+pub fn main() i32 { f(u8, 1).truncate(i32) }
+"""
+
+    def test_every_prefix_of_an_untaken_branch(self):
+        uri = uri_for("typing_untaken.charmi")
+        start = self.FULL.index("comptime if")
+        end = self.FULL.index("} else { x }")
+        self.c.open(uri, self.FULL[:start])
+        version = 1
+        cut = start
+        t0 = time.monotonic()
+        while cut <= end:
+            version += 1
+            text = self.FULL[:cut] + "\n}\npub fn main() i32 { f(u8, 1).truncate(i32) }\n"
+            self.c.change(uri, version, [{"text": text}])
+            diags = self.c.diagnostics_for(uri, version)
+            self.assertNotIn("I001", [d["code"] for d in diags], text)
+            cut += 7
+        version += 1
+        self.c.change(uri, version, [{"text": self.FULL}])
+        diags = self.c.diagnostics_for(uri, version)
+        self.assertEqual(sorted(d["code"] for d in diags), ["N001", "N001"], diags)
+        self.assertLess(time.monotonic() - t0, 120.0)
+        line, ch = find(self.FULL, "missing")
+        self.assertIsNone(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
+        self.assert_alive()
+
+
 # ---------------------------------------------------------------------------
 # Rename safety
 

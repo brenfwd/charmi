@@ -261,7 +261,7 @@ ERROR_CODES: dict[str, str] = {
     # Phase 4d (docs/checklists/phase4d-embed-file.md, decisions D-163,
     # D-164): `@embed_file` with a path that is not a string literal, is
     # malformed, leaves the source root, or names no readable regular file.
-    "C004": "`@embed_file` path is not a literal, leaves its source root, or cannot be read",
+    "C004": "`@embed_file` path is not a literal, leaves its package, or cannot be read",
     # Phase 4g (spec 3.5, 6.2; decisions D-191..D-198): interfaces; phase
     # 4h (decisions D-201): C007, a member not usable through a `dyn` view.
     "C005": "type does not satisfy an interface, or an interface declares conflicting members",

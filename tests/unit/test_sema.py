@@ -2016,5 +2016,407 @@ class InvariantTests(SemaTestCase):
                 self.assertIsNotNone(x.span)
 
 
+
+# ---------------------------------------------------------------------------
+# Untaken `comptime if` branches: name resolution only (phase 4i, D-208)
+
+
+class UntakenBranchTests(SemaTestCase):
+    def test_resolved_positions(self):
+        # Every position that names something: values, calls, annotations,
+        # casts, struct-literal types and values, array lengths, generic
+        # arguments, patterns' paths, closure captures and parameter types,
+        # `dyn` interfaces, `quote` splices, builtins, `Self`, `@This()`.
+        self.expect("""
+            const Point = struct { x: i32 }
+            const Get = interface { fn get(self: &Self) u32 }
+            fn mk(comptime T: type) type { struct { v: T } }
+            fn f(n: i32) i32 {
+                comptime if false {
+                    let a = nope1                                   // <- N001
+                    let b = nope2(n)                                // <- N001
+                    let c: Nope3 = 1                                // <- N001
+                    let d = n as Nope4                              // <- N001
+                    let e = Nope5 { x: 1 }                          // <- N001
+                    let g = Point { x: nope6 }                      // <- N001
+                    let h: [nope7]u8 = [0]                          // <- N001
+                    let i: mk(Nope8) = 0                            // <- N001
+                    match n { 1 => nope9, _ => 0 }                  // <- N001
+                    let cl = fn |nope10| (x: Nope11) i32 { x }      // <- N001 N001
+                    let v: dyn &Nope12 = 0                          // <- N001
+                    let q = quote { $nope13 }                       // <- N001
+                    let r = @nope14()                               // <- N001
+                    let s = Self                                    // <- N001
+                    let t = @This()                                 // <- N001
+                    let u: ?Nope15 = None                           // <- N001
+                    let w: (u8, Nope16) = (1, 2)                    // <- N001
+                    let z: fn(Nope17) u8 = 0                        // <- N001
+                    0
+                } else { n }
+            }
+            """)
+
+    def test_unresolved_positions(self):
+        # What depends on types is not resolved: members after a value or a
+        # type, method names, struct-literal field names, `.Variant`
+        # shorthands; nor are raw arguments, `quote` tokens, type errors,
+        # `@compile_error`, unsupported features or `@embed_file`.
+        self.ok("""
+            const Point = struct { x: i32 }
+            const Color = enum { Red, Blue }
+            fn mac(comptime t: Tokens) Tokens { t }
+            fn f(n: i32, p: Point) i32 {
+                comptime if false {
+                    let a = p.no_field +% Point.no_assoc +% n.no_method()
+                    let b = Point { no_field: 1 }
+                    let c: Color = .NoVariant
+                    let d = mac({ totally unknown tokens })
+                    let d2 = mac { field: unknown_value }
+                    let e = quote { unknown_token_name }
+                    let g: u8 = "a string"
+                    let h = @embed_file("no/such/file.txt")
+                    match c { .NoSuch => 1, Color.Other => 2, _ => 3 }
+                    @compile_error("not evaluated")
+                } else { n }
+            }
+            pub fn main() i32 { f(1, Point { x: 2 }) }
+            """)
+
+    def test_branch_scopes(self):
+        # A name bound in the branch resolves inside it; one bound only in
+        # the other branch or after its block does not.
+        self.expect("""
+            fn f(comptime c: bool, n: i32) i32 {
+                comptime if c {
+                    let only_then = 1
+                    only_then
+                } else {
+                    let x = 1
+                    var y = x
+                    const K = y
+                    for i in 0..3 { y = y +% i +% K }
+                    match y { v => v +% x }
+                    let cl = fn |x| (k: i32) i32 { k +% x }
+                    { let inner = 2 }
+                    let z = inner                                   // <- N001
+                    only_then                                       // <- N001
+                }
+            }
+            pub fn main() i32 { f(true, 1) }
+            """)
+
+    def test_wrong_kinds(self):
+        self.expect("""
+            import std.meta
+            fn g() i32 { 1 }
+            fn f(comptime c: bool, n: i32) i32 {
+                comptime if c { n } else {
+                    let a: n = 1                                    // <- N005
+                    let b: g = 1                                    // <- N005
+                    let m = meta                                    // <- N014
+                    let t: meta = 1                                 // <- N014
+                    0
+                }
+            }
+            pub fn main() i32 { f(true, 1) }
+            """)
+
+    def test_builtin_names_and_shadowing(self):
+        self.ok("""
+            const Point = struct {
+                x: i32,
+                pub fn get(self: &Point) i32 {
+                    comptime if false {
+                        let a: Self = Self { x: 1 }
+                        let b = @This()
+                        let r: Range(u8, 0, 4) = 1
+                        let o: ?u8 = None
+                        let e = Err(error.Bad)
+                        let f: Field = u8.fields[0]
+                        let k: Tokens = quote { x }
+                        self.x
+                    } else { self.x }
+                }
+            }
+            pub fn main() i32 { (Point { x: 1 }).get() }
+            """)
+
+    def test_once_with_no_instance_or_iteration_notes(self):
+        _, _, _, diags = run_front("""
+            fn width(comptime T: type) usize {
+                comptime if T.size != 0 { T.size } else { gone }
+            }
+            fn each(comptime T: type) usize {
+                var n: usize = 0
+                comptime for f in T.fields {
+                    comptime if false { n = typo } else { n = n +% 1 }
+                }
+                n
+            }
+            const P = struct { a: u8, b: u8, c: u8 }
+            pub fn main() i32 {
+                (width(u8) +% width(u16) +% width(u32) +% each(P)).truncate(i32)
+            }
+            """)
+        errs = [d for d in diags.items if d.severity == "error"]
+        self.assertEqual([(d.code, d.span.line) for d in errs], [("N001", 3), ("N001", 8)], diags.render("short"))
+        for d in errs:
+            for n in d.notes:
+                self.assertNotIn("in the instance", n)
+                self.assertNotIn("in the `comptime for` iteration", n)
+
+    def test_nothing_is_declared_instantiated_or_read(self):
+        # Resolving a name never instantiates it, evaluates it or reads a
+        # file: no instance, no build input.
+        _, _, prog, diags = run_front("""
+            fn gen(comptime T: type) T { 0 }
+            fn f() i32 {
+                comptime if false {
+                    let a = gen(u64)
+                    let b = @embed_file("nothing.txt")
+                    a
+                } else { 1 }
+            }
+            pub fn main() i32 { f() }
+            """)
+        self.assertFalse(diags.has_errors, diags.render("short"))
+        self.assertEqual([x.name for x in prog.functions if x.instance_text != ""], [])
+        self.assertEqual(prog.embedded_files, [])
+
+    def test_linearity_stays_untouched(self):
+        # `comptime if false { t.redeem() }` still leaves `t` live (L001 is
+        # the CIR checker's; sema reports nothing for the branch).
+        _, _, prog, diags = run_front(PRELUDE + """
+            fn f() u32 {
+                let t = Ticket.new(1)
+                comptime if false { t.redeem() } else { 0 }
+            }
+            pub fn main() i32 { f().truncate(i32) }
+            """)
+        self.assertFalse(diags.has_errors, diags.render("short"))
+
+    def test_uses_are_recorded_for_tools(self):
+        _, _, prog, diags = run_front("""
+            const LIMIT: u32 = 3
+            fn f(n: u32) u32 {
+                comptime if false {
+                    let k = n +% LIMIT
+                    k
+                } else { n }
+            }
+            pub fn main() i32 { f(1).truncate(i32) }
+            """)
+        self.assertFalse(diags.has_errors, diags.render("short"))
+        got = []
+        for span, target, def_span in prog.untaken_uses:
+            got.append((span.line, type(target).__name__, def_span.line if def_span is not None else 0))
+        self.assertEqual(got, [(5, "HLocal", 3), (5, "ConstSymbol", 2), (5, "UntakenLocal", 5),
+                               (6, "UntakenLocal", 5)])
+
+    def test_type_position_branches(self):
+        # 4c's type-position `comptime if` (D-161): the untaken branch's
+        # value is a type, so an unknown name there is "cannot find type".
+        _, _, _, diags = run_front("""
+            const S = struct {
+                v: comptime if true { u8 } else { NopeField },
+            }
+            fn f(comptime T: type) comptime if T.linear { NopeRet } else { u32 } {
+                let x: comptime if false { NopeLocal } else comptime if true { u8 } else { NopeToo } = 1
+                x as u32
+            }
+            pub fn main() i32 {
+                let s = S { v: 1 }
+                (f(u8) +% s.v as u32).truncate(i32)
+            }
+            """)
+        got = sorted((d.code, d.span.line, d.message) for d in diags.items)
+        self.assertEqual(got, [("N001", 3, "cannot find type `NopeField` in this scope"),
+                               ("N001", 5, "cannot find type `NopeRet` in this scope"),
+                               ("N001", 6, "cannot find type `NopeLocal` in this scope"),
+                               ("N001", 6, "cannot find type `NopeToo` in this scope")], diags.render("short"))
+
+    def test_macro_statements_may_declare_names(self):
+        # A statement that may be a macro call is not expanded in an untaken
+        # branch: a name it may declare is no N001 for the rest of its block
+        # (also in nested blocks), but before it, after a plain call and once
+        # its block has ended it is (phase 4i review, D-208).
+        self.expect("""
+            import std.meta
+            fn declare(comptime name: Tokens, comptime v: Ast(.Expr)) Tokens { quote { let $name: i32 = $v } }
+            fn make_made() Tokens {
+                let t = std.meta.ident("made")
+                quote { let $t: i32 = 5 }
+            }
+            fn plain(x: i32) i32 { x }
+            const Gen = struct {
+                pub fn mac() Tokens { quote { let g: i32 = 1 } }
+                pub fn run(comptime T: type) i32 {
+                    comptime if false { Self.mac()  g } else { 0 }
+                    comptime if false { T.mac()  t_made } else { 0 }
+                    comptime if false { Gen.mac()  g2 } else { 0 }
+                }
+            }
+            fn f(n: i32) i32 {
+                comptime if false {
+                    let a = before                                  // <- N001
+                    declare({ ten }, { 10 })
+                    let b = ten +% maybe
+                    { let c = ten +% inside }
+                    let t: MaybeType = 1
+                }
+                comptime if false { make_made()  made }
+                comptime if false {
+                    { make_made() }
+                    let d = made                                    // <- N001
+                    plain(1)
+                    let e = after_plain                             // <- N001
+                }
+                comptime if false { ten }                           // <- N001
+                n
+            }
+            pub fn main() i32 { f(1) +% Gen.run(Gen) }
+            """)
+
+    def test_failed_macro_expansion_hides_its_names(self):
+        # The pre-check cannot expand a macro that reads `T.fields`; the
+        # names its code would declare are missing, so the branches it then
+        # resolves report no N001 for them (``LocalScope.macro_failed``).
+        self.ok("""
+            import std.meta
+            fn declare_first(comptime T: type) Tokens {
+                let t = std.meta.ident(T.fields[0].name)
+                quote { let $t: usize = 5 }
+            }
+            pub fn first(comptime T: type) usize {
+                declare_first(T)
+                comptime if T.size == 1 { a } else { 0 }
+            }
+            const One = struct { a: u8 }
+            pub fn main() i32 { first(One).truncate(i32) }
+            """)
+
+    def test_struct_shaped_macro_calls_through_types(self):
+        # `Gen.mac { .. }`, `Self.mac { .. }`, `T.mac { .. }`: members of
+        # types, so the group may be a macro's and stays tokens; a nested
+        # type's struct literal `Outer.Inner { .. }` is still code.
+        self.expect("""
+            const Gen = struct {
+                pub const Inner = struct { x: i32 }
+                pub fn mac(comptime t: Tokens) usize { 1 }
+                pub fn run(comptime T: type) usize {
+                    comptime if false {
+                        let a = Self.mac { a: nope1 }
+                        let b = Gen.mac { a: nope2 }
+                        let c = T.mac { a: nope3 }
+                        let d = Gen.Inner { x: nope4 }              // <- N001
+                        0
+                    } else { 0 }
+                }
+            }
+            pub fn main() i32 { Gen.run(Gen).truncate(i32) }
+            """)
+
+    def test_pipeline_topic_members(self):
+        self.ok("""
+            const Rect = struct { w: u32, h: u32 }
+            pub fn area(comptime T: type, r: Rect, s: []u8) u32 {
+                comptime if T.size != 0 { (r |> _.w *% _.h) +% (s |> _.len).truncate(u32) } else { 0 }
+            }
+            pub fn main() i32 {
+                let r = Rect { w: 3, h: 4 }
+                comptime if false { let b = r |> _.w *% _.h }
+                area(u8, r, "ab").truncate(i32)
+            }
+            """)
+
+    def test_codes_match_a_taken_branch(self):
+        _, _, _, diags = run_front("""
+            const SIZE = 4
+            fn F(comptime b: bool) type {
+                comptime if b { u8 } else {
+                    const N = struct { next: ?*N }
+                    N
+                }
+            }
+            fn f(a: bool, o: ?u32) u32 {
+                comptime if false {
+                    let neg = !a
+                    match o { Thing(x) => x, None => 0 }
+                    let y: SIZE = 3
+                    0
+                } else { 0 }
+            }
+            pub fn main() i32 {
+                let t: F(true) = 1
+                f(true, None).truncate(i32)
+            }
+            """)
+        got = sorted((d.code, d.span.line, d.message) for d in diags.items)
+        self.assertEqual(got, [("N005", 5, "expected a type, found local variable `N`"),
+                               ("N005", 13, "expected a type, found constant `SIZE`"),
+                               ("N006", 11, "expected a value, found the error-union type `!a`"),
+                               ("T016", 12, "`Thing` is not an enum variant")], diags.render("short"))
+
+    def test_one_diagnostic_per_place(self):
+        # A branch one instance takes and another does not: one diagnostic
+        # per place, whatever the codes; distinct names a macro's template
+        # holds share the call's span but are distinct places.
+        _, _, _, diags = run_front("""
+            fn variant(comptime b: bool, o: ?u32) u32 {
+                comptime if b { match o { Thing(x) => x, None => 0 } } else { 0 }
+            }
+            fn names(comptime e: Ast(.Expr)) Tokens {
+                quote { comptime if false { nope_a +% nope_b +% $e } else { $e } }
+            }
+            fn names_taken(comptime e: Ast(.Expr)) Tokens {
+                quote { comptime if true { nope_a +% nope_b +% $e } else { $e } }
+            }
+            pub fn main() i32 {
+                let ok = 1
+                let a = names({ ok })
+                let b = names_taken({ ok })
+                (variant(false, None) +% variant(true, None)).truncate(i32) +% a +% b
+            }
+            """)
+        got = sorted((d.code, d.span.line, d.message) for d in diags.items)
+        self.assertEqual(got, [("N001", 13, "cannot find value `nope_a` in this scope"),
+                               ("N001", 13, "cannot find value `nope_b` in this scope"),
+                               ("N001", 14, "cannot find value `nope_a` in this scope"),
+                               ("N001", 14, "cannot find value `nope_b` in this scope"),
+                               ("T016", 3, "`Thing` is not an enum variant")], diags.render("short"))
+
+    def test_uses_another_instance_checks(self):
+        # `HProgram.untaken_checked`: the uses in a branch that another
+        # instance takes (and type-checks), for tools.
+        _, _, prog, diags = run_front("""
+            fn helper(x: u32) u32 { x }
+            fn pick(comptime n: u32) u32 {
+                comptime if n == 0 { helper(1) } else { n }
+            }
+            fn other(comptime n: u32) u32 {
+                comptime if n == 0 { helper(2) } else { n }
+            }
+            pub fn main() i32 { (pick(1) +% pick(0) +% other(1)).truncate(i32) }
+            """)
+        self.assertFalse(diags.has_errors, diags.render("short"))
+        def text(sp):
+            return (sp.line, sp.file.text[sp.start:sp.end])
+        # `helper` in `pick(1)` and `n` in `pick(0)` are checked by the other
+        # instance; `helper` in `other` is checked by none.
+        self.assertEqual(sorted(text(sp) for sp, _t, _d in prog.untaken_uses),
+                         [(4, "helper"), (4, "n"), (7, "helper")])
+        self.assertEqual(sorted(text(sp) for sp in prog.untaken_checked), [(4, "helper"), (4, "n")])
+
+    def test_empty_comptime_for_and_unknown_iterables(self):
+        self.expect("""
+            const E = struct {}
+            pub fn walk(comptime T: type) usize {
+                var n: usize = 0
+                comptime for f in T.fields { n = n +% f.offset +% missing }     // <- N001
+                n
+            }
+            pub fn main() i32 { walk(E).truncate(i32) }
+            """)
+
 if __name__ == "__main__":
     unittest.main()

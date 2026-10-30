@@ -205,9 +205,15 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         pf = lower_for_checks(hf, False)
         pf.precheck_params = list(hf.precheck_params)
         prechecks.append(pf)
+    pub_const_fns: list[cir.Function] = []
+    for hf in hprog.pub_const_fns:
+        cf = ctx.functions.get(hf)
+        if cf is not None and cf not in pub_const_fns:
+            pub_const_fns.append(cf)
     return cir.Program(functions=functions, externs=ctx.extern_list,
                        structs=list(hprog.structs), link_libs=list(hprog.link_libs),
-                       enums=list(hprog.enums), prechecks=prechecks, vtables=ctx.vtable_list)
+                       enums=list(hprog.enums), prechecks=prechecks, vtables=ctx.vtable_list,
+                       pub_const_fns=pub_const_fns)
 
 
 def check_link_names(functions: list[cir.Function], diags: Diagnostics) -> None:
@@ -230,6 +236,12 @@ def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
     b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
     b.fn.is_unsafe = hf.is_unsafe
     b.fn.is_export = hf.is_export
+    # A run-time root of a library (phase 4i, D-207): a `pub` function the
+    # program declares; generic instances and members of constructed types
+    # are reached through their callers.
+    owner = hf.owner
+    constructed = isinstance(owner, (T.StructType, T.EnumType)) and owner.constructed
+    b.fn.is_pub = hf.is_pub and hf.instance_text == "" and hf.closure_of is None and not constructed
     info = T.closure_info(hf.closure_of)
     if info is not None and info.self_kind == "value":
         b.fn.callable_once = True  # a linear closure's call (D-092)

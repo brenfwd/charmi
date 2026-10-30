@@ -323,13 +323,17 @@ class ShapeTests(unittest.TestCase):
             self.assertFalse(diags.has_errors, name + ": " + diags.render("short"))
             self.assertEqual(HirValidator().program(prog), [], name)
 
-    def test_untaken_branch_is_not_resolved(self):
+    def test_untaken_branch_is_resolved(self):
+        # Phase 4i (decisions D-208): an untaken branch is name-resolved but
+        # not type-checked: N001 at `nope` and at `also_nope`, nothing for
+        # the member `.x` (it depends on a type) or for the type error.
         c, prog, diags = front("""
             fn f() u32 {
-                comptime if false { nope + also_nope.x } else { 3 }
+                comptime if false { nope + also_nope.x + "a" } else { 3 }
             }
             """)
-        self.assertEqual(diags.items, [], diags.render("short"))
+        got = [(d.code, d.span.line, d.span.col) for d in diags.items]
+        self.assertEqual(got, [("N001", 3, 37), ("N001", 3, 44)], diags.render("short"))
 
 
 def check_short(test: unittest.TestCase, text: str) -> tuple[int, str]:

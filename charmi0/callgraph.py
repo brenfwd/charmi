@@ -4,13 +4,21 @@ Spec 5.5, 7.1 and 8.1 steps 6 and 8 (phase 3d; decisions D-127..D-131).
 
 The **call graph** is built over CIR after monomorphization (every
 ``cir.Function`` is an instance; phase 4 adds the instances of generic
-functions): a direct ``Call`` is an edge to its ``func`` (a ``Function`` or
-an ``ExternFn``); a call through a ``fn`` value (``Call.callee``) is an edge
-to every function whose address is taken -- a ``Const`` holding the
-``Function`` anywhere in the program -- with the callee's ``FnType`` (a
-non-capturing closure converted to ``fn`` is its call function; a closure
-called as a closure is a direct call of its call function).  A callee that
-is a constant function is a direct edge.
+functions) and holds the functions reachable at run time (phase 4i,
+decisions D-207): the closure of the run-time roots (``run_time_roots``:
+``main``, ``@export`` functions; every ``pub`` function of a program without
+``main``) over direct calls, address-taken functions and the function
+tables of views (``mark_reachable``), so a function only comptime code
+calls (``const F = fib(10)``) is left out -- the interpreter's call depth
+(C002) bounds its recursion -- and codegen does not emit it.  A direct
+``Call`` is an edge to its ``func`` (a ``Function`` or an ``ExternFn``); a
+call through a ``fn`` value (``Call.callee``) is an edge to every function
+whose address is taken in reachable code -- a ``Const`` holding the
+``Function`` -- with the callee's ``FnType`` (a non-capturing closure
+converted to ``fn`` is its call function; a closure called as a closure is
+a direct call of its call function); a call through a view, to the slot of
+every reachable table of its interface.  A callee that is a constant
+function is a direct edge.
 
 **P006** (``check_recursion``, a CIR checker): safe code may not recurse.  A
 cycle of the graph is accepted when it passes through an ``unsafe fn``, an
@@ -138,14 +146,18 @@ class AddressTaken:
 
 
 class CallGraph:
-    """``functions`` in program order (``index`` maps them back);
+    """``functions``: the functions reachable at run time (D-207), in
+    program order (``index`` maps them back);
     ``edges[i]`` the edges of ``functions[i]`` in order of their first
     call; ``taken`` every function whose address is taken, with the ``fn``
     type it is taken as and where (first in program order)."""
 
     def __init__(self, prog: cir.Program):
         self.prog = prog
-        self.functions: list[cir.Function] = list(prog.functions)
+        self.functions: list[cir.Function] = []
+        for fn in prog.functions:
+            if fn.reachable:
+                self.functions.append(fn)  # the reachable subgraph (D-207)
         self.index: dict[cir.Function, int] = {}
         i = 0
         while i < len(self.functions):
@@ -246,10 +258,118 @@ def taken_span(op: cir.Const, fallback: Span | None) -> Span | None:
     return fallback
 
 
+# ---------------------------------------------------------------------------
+# Run-time roots and reachability (phase 4i, decisions D-207)
+
+
+def run_time_roots(prog: cir.Program) -> list[cir.Function]:
+    """The functions run time starts from (spec 5.5; decisions D-207), in
+    program order: ``main`` (reached through the start-up, D-132) and every
+    ``@export`` function (``Function.is_export``); when the program has no
+    ``main`` (``charmi0 check`` of a library, the language server on a
+    library module), every lowered ``pub`` function and method
+    (``Function.is_pub``: generic templates are not lowered, and their
+    instances, like the members of constructed types, are reached through
+    their callers) and every function a ``pub`` constant's value holds
+    (``Program.pub_const_fns``: ``pub const F: fn(u32) u32 = rec`` lets any
+    client call ``rec``).  Phase 5a's test entry points (``charmi:test_main``
+    and the tests it calls) and Phase 6's thread entries join this list.
+    ``charmi0 check``, ``charmi0 build`` and the language server all take
+    their roots from here, so for one entry they report the same P006."""
+    has_main = False
+    for fn in prog.functions:
+        if fn.symbol == "main":
+            has_main = True
+    out: list[cir.Function] = []
+    for fn in prog.functions:
+        if fn.symbol == "main" or fn.is_export:
+            out.append(fn)
+        elif not has_main and fn.is_pub:
+            out.append(fn)
+    if not has_main:
+        for fn in prog.pub_const_fns:
+            if fn not in out:
+                out.append(fn)
+    return out
+
+
+def reach_table(vt: cir.VTable, tables: dict[cir.VTable, bool], work: list[cir.Function]) -> None:
+    """A function table reachable code converts to (or upcasts to, through
+    ``embeds``): its methods and the functions its constants hold are
+    reachable (phase 4h tables, D-202, D-207)."""
+    stack = [vt]
+    while len(stack) > 0:
+        t = stack.pop()
+        if t in tables:
+            continue
+        tables[t] = True
+        for m in t.methods:
+            work.append(m)
+        for c in t.consts:
+            f = function_const(c)
+            if f is not None:
+                work.append(f)
+        for e in t.embeds:
+            stack.append(e)
+
+
+def mark_reachable(prog: cir.Program, roots: list[cir.Function]) -> None:
+    """Set ``Function.reachable`` / ``VTable.reachable``: the closure of
+    ``roots`` over CIR (decisions D-207).  A reachable function reaches
+    every function a ``Call`` names directly and every function whose
+    address a ``Const`` in it holds (an address taken counts as reachable
+    even if no call through it is visible; frozen static data holds no
+    function values -- an aggregate holding one stays an HIR literal, D-140
+    -- so its addresses are ``Const``s of the functions reading it), and
+    the tables of the views it makes (``MakeView``), with their embedded
+    tables.  A call through a ``fn`` value or a view then reaches only
+    address-taken functions and tables that are reachable themselves, so
+    it adds nothing here.  An address taken only in comptime code (never
+    lowered for codegen) or only in unreachable functions counts for
+    nothing."""
+    reached: dict[cir.Function, bool] = {}
+    tables: dict[cir.VTable, bool] = {}
+    work: list[cir.Function] = []
+    i = len(roots) - 1
+    while i >= 0:
+        work.append(roots[i])
+        i -= 1
+    while len(work) > 0:
+        fn = work.pop()
+        if fn in reached:
+            continue
+        reached[fn] = True
+        for b in ordered_blocks(fn):
+            for inst in b.insts:
+                if isinstance(inst, cir.Call) and isinstance(inst.func, cir.Function):
+                    work.append(inst.func)
+                if isinstance(inst, cir.Assign) and isinstance(inst.value, cir.MakeView):
+                    if inst.value.table is not None:
+                        reach_table(inst.value.table, tables, work)
+                for op in inst_operands(inst):
+                    f = function_const(op)
+                    if f is not None:
+                        work.append(f)
+            for op in term_operands(b.term):
+                f = function_const(op)
+                if f is not None:
+                    work.append(f)
+    for fn in prog.functions:
+        fn.reachable = fn in reached
+    for vt in prog.vtables:
+        vt.reachable = vt in tables
+
+
 def build(prog: cir.Program) -> CallGraph:
-    """The call graph of ``prog`` (see the module docstring)."""
+    """The call graph of ``prog``: its functions reachable from the run-time
+    roots (``run_time_roots``, ``mark_reachable``; decisions D-207), with
+    the indirect candidates limited to what is reachable (see the module
+    docstring).  Marks ``Function.reachable`` and ``VTable.reachable``."""
+    mark_reachable(prog, run_time_roots(prog))
     g = CallGraph(prog)
     for vt in prog.vtables:
+        if not vt.reachable:
+            continue
         # A function value stored as a table's constant is taken too (phase 4h).
         for c in vt.consts:
             f0 = function_const(c)
@@ -295,7 +415,7 @@ def build(prog: cir.Program) -> CallGraph:
                     sl = inst.slot
                     member = f"{sl.iface}.{sl.name}"
                     for vt in prog.vtables:
-                        if vt.iface is sl.iface and sl.slot < len(vt.methods):
+                        if vt.reachable and vt.iface is sl.iface and sl.slot < len(vt.methods):
                             targets.append((vt.methods[sl.slot], CallSite(inst.span, True, None, None, inst.in_unsafe,
                                                                          member, str(vt.concrete))))
                 for callee, site in targets:
