@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -33,6 +33,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `19_reflection.charmi` | spec 3.2's reflection: a layout dump of a struct -- field names, types, sizes and offsets -- unrolled with `comptime for f in T.fields`, `T.variants` with payload types, `T.kind_of` in a `match` (with a `comptime if T.linear` inside), `T.has(name)`, `const Self = @This()`, and spec 9.4's `max` guarded by `comptime if ... { @compile_error(..) }` |
 | `20_tokens_quote.charmi` | spec 6.4's code as comptime values: `quote { ... }` with `$x` splices and a `$( pub $names: $types, )*` repetition building a record type from two slices, an `Ast(.Expr)` splice that stays one operand (`$e * 2` with `e` = `x + 1`), `parse(.Expr)` and the accessors (`as_binary()`, `children`, `kind_of`), `std.meta.lit` and the `std.meta.ast` constructors; macro functions run at compile time, so the generated code is printed through `[]u8` constants (`21` splices it into the program) |
 | `21_macros.charmi` | spec 6.4's macros: `ensure({ len <= 4096 }, { error.TooLong })` spliced as statements into a `!T` function (both `{ ... }` arguments parsed as `Ast(.Expr)`), a `Tokens` DSL taking a trailing brace argument `csv() { name \| { nested \| pair } \| \{ brace \} }` with a nested group and escaped braces (`tok.escaped`), and a `swap` whose temporary is a `std.meta.gensym("tmp")` next to the caller's own `tmp` |
+| `22_interfaces.charmi` | spec 3.5's interfaces with static dispatch: a `Shape` interface with an associated constant and a default `describe` built from the required `area` / `name` (a `Circle` with its own `describe`, which wins), a `Writer` whose default `write_all` loops over `write` -- satisfied by a writer into a fixed `[64]u8` buffer (4 bytes per call) and by a counting writer --, `greet(comptime W: Writer, ..)` instantiated for both, `Writer.write_all(&mut bw, "!")` called explicitly, and `comptime if T.satisfies(Writer)` choosing a branch per instance |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 
@@ -53,6 +54,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/compile_error.charmi` | `C011`: spec 9.4's `max(Point, p, p)` stops at its `@compile_error("max needs a number")` guard -- the only error, with a note naming the instance |
 | `rejected/embed_escape.charmi` | `C004`: `@embed_file("../01_hello.charmi")` leaves the file's source root (its own directory, outside every package); paths must stay inside the root |
 | `rejected/macro_capture.charmi` | `N001`: macro hygiene -- the caller reads `sq`, a binding the macro's `quote` made, so it lives in the expansion's own context (export a name with `std.meta.ident`, or take it as an argument) |
+| `rejected/unsatisfied_interface.charmi` | `C005`: `log_to(Console, ..)` requires `Console` to satisfy `Writer`, but its `write` takes `&Console` instead of `&mut Self` and it has no `flush` -- one error at the type argument, one note per member (the defaulted `write_all` may be left out) |
 
 `packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
 

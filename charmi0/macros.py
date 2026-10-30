@@ -89,6 +89,7 @@ NODE_KIND_NAMES: tuple[str, ...] = (
     "Let", "Var", "Assign", "ExprStmt", "Defer", "ConstStmt",
     "FnDecl", "ConstDecl", "ImportDecl", "ExternBlock", "TestDecl", "ComptimeItem", "MacroItem",
     "WildPat", "BindPat", "LitPat", "EnumPat", "StructPat", "TuplePat", "OrPat",
+    "InterfaceType",  # phase 4g, appended so the earlier indices stay the same
 )
 
 # The soft built-in type names of macros (decisions D-170): a user
@@ -1074,7 +1075,13 @@ def child_nodes(n: ast.Node) -> list[tuple[str, ast.Node]]:
     elif isinstance(n, ast.ConstDecl):
         if n.ty is not None:
             out.append(("Type", n.ty))
-        out.append(("Expr", n.value))
+        if n.value is not None:  # None: a required constant of an interface (phase 4g)
+            out.append(("Expr", n.value))
+    elif isinstance(n, ast.InterfaceType):
+        for em in n.embeds:
+            out.append(("Type", em))
+        for d in n.decls:
+            out.append(("Item", d))
     elif isinstance(n, ast.ExternBlock):
         for f in n.fns:
             out.append(("Item", f))
@@ -1739,7 +1746,7 @@ class Remapper:
             n.hygiene = self.hyg_at(n.span.end - 1)
         elif isinstance(n, ast.Call) or isinstance(n, ast.StructLit):
             n.expansion = self.exp.id
-        elif isinstance(n, ast.StructType) or isinstance(n, ast.EnumType):
+        elif isinstance(n, ast.StructType) or isinstance(n, ast.EnumType) or isinstance(n, ast.InterfaceType):
             n.hygiene = self.hyg_at(n.span.start)
         elif isinstance(n, ast.Block):
             if n.is_unsafe and self.made_at(n.span):
@@ -1936,6 +1943,14 @@ def ast_kids(n: ast.Node) -> list:
             out.append(a)
         for fd in n.fields:
             out.append(fd)
+        for d in n.decls:
+            out.append(d)
+        return out
+    if isinstance(n, ast.InterfaceType):
+        for a in n.attrs:
+            out.append(a)
+        for em in n.embeds:
+            out.append(em)
         for d in n.decls:
             out.append(d)
         return out

@@ -151,7 +151,8 @@ class ComptimeParam:
     ``kind`` "type" (``comptime T: type``) or "value" (``comptime n:
     usize``), ``ty`` its declared type (``types.TYPE`` for a type parameter;
     None if it failed to evaluate), ``constraint`` the interface of 4g's
-    ``comptime W: I`` (None until then)."""
+    ``comptime W: I``: a ``types.InterfaceType`` the argument must
+    satisfy (phase 4g, decisions D-195), else None."""
 
     def __init__(self, name: str, kind: str, ty: object, span: Span | None):
         self.name = name
@@ -252,6 +253,20 @@ class FnSymbol(Symbol):
         # function (its calls run at compile time).
         self.intrinsic = ""
         self.macro_params = False
+        # Phase 4g (spec 3.5, 6.2; decisions D-195, D-196): ``constrained``
+        # -- a comptime parameter is constrained by an interface known at the
+        # declaration (``comptime W: Writer``), so the body is checked once
+        # at its definition (``defn_state``: 0 not yet, 1 running, 2 done);
+        # ``defn_failed`` -- that check reported an error (C006, ...), so its
+        # calls make no instances (nothing cascades); ``late_constraint``
+        # -- a comptime parameter's annotation names an earlier comptime
+        # parameter (``comptime S: Sink(T)``), so whether it is a constraint
+        # is known only once the definition check evaluates it (D-199).
+        self.constrained = False
+        self.late_constraint = False
+        self.constraints_probed = False
+        self.defn_state = 0
+        self.defn_failed = False
 
 
 class ExternFnSymbol(Symbol):
@@ -305,6 +320,11 @@ class ConstValue:
         self.static_obj: object = None
         self.is_param = False
         self.decl_span: Span | None = None
+        # Phase 4g (decisions D-196): the interface a comptime type
+        # parameter's argument satisfies (``comptime W: Writer`` bound to
+        # ``File``; also a default method's ``Self``): in that instance the
+        # type has the interface's members, defaults included.
+        self.constraint: object = None
 
     def __repr__(self) -> str:
         if self.kind == "int":

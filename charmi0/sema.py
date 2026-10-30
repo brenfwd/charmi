@@ -37,6 +37,13 @@ level, a type or a brace-argument constant splices them
 (``Checker.expand_call`` and its callers), keeps their names hygienic
 (``scope_entry``, ``resolve.hkey``, ``lookup_hygienic``, ``self_owner``,
 ``topic_of``) and tracks the `unsafe` they make (``macro_origin``).
+Phase 4g (decisions D-191..D-198) adds interfaces: ``create_interface``
+and its member table (C005 at the interface), structural satisfaction
+(``satisfies``, C005 where it is required), ``comptime W: I`` constraints
+whose bodies are checked once at the definition (``definition_check_fn``,
+C006 for a non-member), default methods instantiated per type
+(``default_instance``), ``I.m(x)`` (``check_iface_call``) and
+``T.satisfies(I)`` (``check_reflect_satisfies``).
 Every other construct is reported as T015 rather than crashing.
 
 Structure:
@@ -75,8 +82,8 @@ from . import resolve as R
 from . import parser as PR
 from . import types as T
 from .lexer import LexError, Token
-from .diagnostics import (MAX_INSTANCE_NOTES, Diagnostics, Label, Span, drop_precheck_errors, instance_key,
-                          note_instance_errors, precheck_errors)
+from .diagnostics import (MAX_INSTANCE_NOTES, Diagnostics, Label, Span, drop_errors_since, drop_precheck_errors,
+                          instance_key, note_instance_errors, precheck_errors)
 
 
 # ---------------------------------------------------------------------------
@@ -834,7 +841,7 @@ def is_type_syntax(e: ast.Expr) -> bool:
     """A type expression that cannot be a value (`*T`, `[]T`, `?T`, ...)."""
     e = unparen(e)
     return isinstance(e, (ast.PtrType, ast.ArrayType, ast.SliceType, ast.OptionalType, ast.ErrorUnionType,
-                          ast.StructType, ast.EnumType, ast.UnionType))
+                          ast.StructType, ast.EnumType, ast.UnionType, ast.InterfaceType))
 
 
 def line_start_help(e: ast.Field, default: str | None) -> str | None:
@@ -1196,7 +1203,7 @@ LATER_BUILTINS: dict[str, str] = {}
 
 TYPE_EXPR_NODES = (
     ast.StructType, ast.EnumType, ast.UnionType, ast.PtrType, ast.ArrayType,
-    ast.SliceType, ast.OptionalType, ast.ErrorUnionType, ast.FnTypeExpr,
+    ast.SliceType, ast.OptionalType, ast.ErrorUnionType, ast.FnTypeExpr, ast.InterfaceType,
 )
 
 
@@ -1668,6 +1675,11 @@ def assert_free_arg(e: ast.Expr) -> str:
     arg = unparen(call.args[0])
     if isinstance(callee, ast.Name) and callee.ident == "assert_free" and isinstance(arg, ast.Name):
         return arg.ident
+    if (isinstance(callee, ast.Name) and callee.ident == "assert_free" and isinstance(arg, ast.Field)
+            and isinstance(unparen(arg.base), ast.Name)):
+        base = unparen(arg.base)
+        assert isinstance(base, ast.Name)
+        return base.ident + "." + arg.name  # `assert_free(S.Item)` (phase 4g, D-199)
     return ""
 
 
@@ -1793,6 +1805,133 @@ def comptime_param_problem(t: T.Type, visiting: set[int]) -> str:
     if isinstance(t, T.NeverType):
         return "`never`"
     return ""
+
+
+class MemberSig:
+    """An interface member's signature with ``Self`` bound to one type
+    (phase 4g, decisions D-193): for a method ``self_kind`` ("value",
+    "ref", "mut"; "" without a receiver), the other parameters' types and
+    names, the result and ``unsafe``; for a constant its type ``ty``."""
+
+    def __init__(self, kind: str, self_kind: str, params: list[T.Type], names: list[str], ret: T.Type,
+                 is_unsafe: bool, ty: T.Type):
+        self.kind = kind
+        self.self_kind = self_kind
+        self.params = params
+        self.names = names
+        self.ret = ret
+        self.is_unsafe = is_unsafe
+        self.ty = ty
+
+    def same_as(self, other: "MemberSig") -> bool:
+        """Equal signatures: receiver kind, parameter types in order,
+        result and ``unsafe`` (parameter names do not matter; D-193)."""
+        if self.kind != other.kind:
+            return False
+        if self.kind == "const":
+            return self.ty == other.ty
+        if self.self_kind != other.self_kind or self.is_unsafe != other.is_unsafe:
+            return False
+        if len(self.params) != len(other.params):
+            return False
+        i = 0
+        while i < len(self.params):
+            if self.params[i] != other.params[i]:
+                return False
+            i += 1
+        return self.ret == other.ret
+
+
+class Mismatch:
+    """Why a type fails one member of an interface (C005's note, decisions
+    D-193): the interface member, the note, and the type's member that
+    differs (None when it is missing)."""
+
+    def __init__(self, member: T.InterfaceMember, note: str, at: Span | None):
+        self.member = member
+        self.note = note
+        self.at = at
+
+
+class MemberBinding:
+    """What a definition check resolved one use of a constrained parameter
+    to (phase 4g, decisions D-199): the interface member, the parameter's
+    name in the generic (its comptime binding in every instance) and, for
+    a method call, how many references the receiver was dereferenced
+    through.  An instance resolves the same use to the bound type's own
+    member, else that member's default for it, so it calls what the
+    definition check typed."""
+
+    def __init__(self, node: ast.Node, member: T.InterfaceMember, param: str, derefs: int, narrowed: bool):
+        # The use itself: kept, so the key's `id` is never reused by another node.
+        self.node = node
+        self.member = member
+        self.param = param
+        self.derefs = derefs
+        # Found through a `comptime if P.satisfies(J)` branch (``member`` is
+        # `J`'s), not through the parameter's own constraint, which an
+        # instance looks the name up in again (it may be made per call:
+        # `comptime S: Sink(T)`).
+        self.narrowed = narrowed
+
+
+def define_self(scope: R.LocalScope, cv: R.ConstValue, it: T.InterfaceType) -> None:
+    """Bind ``Self`` for an interface's member signatures and default
+    methods: also under the hygiene context of the expansion that wrote
+    the interface, whose ``Self`` tokens carry it (spec 6.4; D-199)."""
+    scope.define("Self", cv)
+    if it.hygiene != 0:
+        scope.define(R.hkey("Self", it.hygiene), cv)
+
+
+def binding_key(sym: R.FnSymbol) -> int:
+    """The key of the generic (or default template) whose definition check
+    and instances share ``Checker.member_bindings``."""
+    if sym.template is not None:
+        return id(sym.template)
+    return id(sym)
+
+
+def closed_part(t: T.Type) -> T.Type | None:
+    """The first closed type parameter ``t`` mentions (``T.is_closed_param``)."""
+    stack: list[T.Type] = [t]
+    seen = 0
+    while len(stack) > 0 and seen < 256:
+        cur = stack.pop()
+        seen += 1
+        if T.is_closed_param(cur):
+            return cur
+        if isinstance(cur, (T.RefType, T.RawPtrType)):
+            stack.append(cur.pointee)
+        elif isinstance(cur, (T.SliceType, T.ArrayType)):
+            stack.append(cur.elem)
+        elif isinstance(cur, T.TupleType):
+            for e in cur.elems:
+                stack.append(e)
+        elif isinstance(cur, T.FnType):
+            for q in cur.params:
+                stack.append(q)
+            stack.append(cur.ret)
+        elif isinstance(cur, T.EnumType) and cur.builtin != "":
+            for a in cur.args:
+                if isinstance(a, T.Type):
+                    stack.append(a)
+    return None
+
+
+def find_self_name(e: ast.Expr) -> ast.Name | None:
+    """A ``Self`` written in the expression ``e`` (a default constant may
+    not use it, C006; decisions D-197)."""
+    stack: list[ast.Expr] = [e]
+    while len(stack) > 0:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name) and cur.ident == "Self":
+            return cur
+        if isinstance(cur, ast.BuiltinCall) and cur.name == "This":
+            return None
+        for c in ast_children(cur):
+            stack.append(c)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2013,6 +2152,36 @@ class Checker:
         # A module-level macro call of the module being expanded failed, so
         # a later call of a name nothing defines is no N001 (a cascade).
         self.macro_item_failed = False
+        # Phase 4g (interfaces; spec 3.5, 6.2; decisions D-191..D-198): every
+        # interface made, in creation order (``iface_defaults_next``: those
+        # whose default methods were checked); member signatures by
+        # (declaration, `Self` type); satisfaction by (interface, type,
+        # module) and how often the memo answered (tests); the default-method
+        # instances by (default, type) and their templates by default; the
+        # opaque `W.Item` types; the member stubs a definition check calls;
+        # for tools, each use of an interface member: (name span, interface,
+        # member name).
+        self.interfaces: list[T.InterfaceType] = []
+        self.iface_defaults_next = 0
+        self.sig_memo: dict[tuple, MemberSig | None] = {}
+        self.satisfy_memo: dict[tuple, list[Mismatch]] = {}
+        self.satisfy_hits = 0
+        self.default_instances: dict[str, R.FnSymbol] = {}
+        self.default_templates: dict[tuple[int, int], R.FnSymbol] = {}
+        self.item_params: dict[tuple[int, str], T.ParamType] = {}
+        self.member_stubs: dict[tuple, hir.HFunction] = {}
+        self.iface_uses: list[tuple[Span, T.InterfaceType, str]] = []
+        # Decisions D-199: the `W.Item` types a leading `comptime
+        # assert_free(W.Item)` frees, by (parameter uid, name); the member
+        # each constrained use of a definition check resolved to, by (the
+        # generic or default template, the use's AST node), which every
+        # instance then uses (``MemberBinding``); the generic or default
+        # whose definition check is recording them (innermost last).
+        self.free_items: set[tuple[int, str]] = set()
+        self.sig_unknown: set[tuple] = set()
+        self.defaults_checked: set[tuple[int, int]] = set()
+        self.member_bindings: dict[tuple[int, int], MemberBinding] = {}
+        self.binding_owner: list[int] = []
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -2134,6 +2303,8 @@ class Checker:
         for fsym in self.fn_order:
             self.check_fn_body(fsym, None, None)
         self.check_lazy_fns()
+        self.check_interface_defaults()  # interfaces type constructors made since (phase 4g)
+        self.check_lazy_fns()
         self.resolve_all_error_sets()
         self.check_recursive_results()
         # 6. the brace arguments of code no phase checked (phase 4f, D-190)
@@ -2211,14 +2382,30 @@ class Checker:
             d = fsym.decl
             if not isinstance(d, ast.FnDecl) or d.body is None or d.is_extern:
                 continue
+            self.probe_constraints(fsym)
+            if (fsym.constrained or fsym.late_constraint) and not returns_type(d):
+                # A constrained generic, `pub` or not, is checked in full at
+                # its definition, which includes the linear pre-check (phase
+                # 4g, spec 6.2, decisions D-196).
+                self.ensure_definition_checked(fsym)
+                if fsym.constrained or not (fsym.is_pub or fsym.pub_package) or not has_type_params(d):
+                    continue
+            if fsym.constrained and returns_type(d):
+                # A constrained type constructor, `pub` or not: its type made
+                # with the constrained parameters, each member checked at
+                # the definition (D-199).
+                self.precheck_constructor(fsym, True)
+                continue
             if not (fsym.is_pub or fsym.pub_package) or not has_type_params(d):
                 continue
             if fsym.body_errors and not fsym.is_template:
                 continue
             if returns_type(d):
-                self.precheck_constructor(fsym)
+                self.precheck_constructor(fsym, False)
             else:
                 self.precheck_fn(fsym)
+        # The default methods of the interfaces made so far (phase 4g).
+        self.check_interface_defaults()
 
     def assert_free_shadowed(self, sym: R.FnSymbol) -> bool:
         """A declaration named ``assert_free`` is visible in ``sym``'s body,
@@ -2261,7 +2448,7 @@ class Checker:
             prev = self.enter(sym.module)
             first = len(self.diags.items)
             self.begin_precheck()
-            pty = self.eval_type(p.ty, sym.owner, scope)
+            pty, cons = self.comptime_param_type(p.ty, sym.owner, scope)
             self.end_precheck()
             self.leave(prev)
             # What the opaque parameters make fail is the instances' to
@@ -2269,7 +2456,9 @@ class Checker:
             # evaluation, `Mk(u8)`) reports as anywhere else (D-161).
             drop_precheck_errors(self.diags, first)
             if isinstance(pty, T.TypeType):
-                pt = T.ParamType(p.name, p.name not in exempt)
+                # A constrained parameter has its interface's members
+                # (phase 4g, decisions D-195).
+                pt = T.ParamType(p.name, p.name not in exempt, cons)
                 if pt.linear:
                     linear.append(p.name)
                 cv = R.ConstValue("type", T.TYPE, type_value=pt)
@@ -2299,11 +2488,13 @@ class Checker:
         inst.link_symbol = R.link_name(sym) + "(precheck)"
         self.precheck_body(inst, linear)
 
-    def precheck_body(self, inst: R.FnSymbol, linear: list[str]) -> None:
+    def precheck_body(self, inst: R.FnSymbol, linear: list[str], full: bool = False) -> None:
         """Check the signature and body of the pre-check function ``inst``
         and report its linearity errors as C003 (``precheck_errors``); a
         body it could fully type is lowered and checked on CIR later.  What
-        real work it causes reports normally (``begin_real``)."""
+        real work it causes reports normally (``begin_real``).  ``full``: a
+        full definition check (phase 4g, D-199), whose other errors are real
+        too."""
         first = len(self.diags.items)
         n_closures = len(self.closure_fns)
         self.diags.limit_suspended += 1
@@ -2324,7 +2515,7 @@ class Checker:
                 # function is unavailable for a linear `T`, so nothing the
                 # pre-check found matters (spec 6.2, decisions D-159).
                 drop_precheck_errors(self.diags, first)
-            dropped = precheck_errors(self.diags, first, inst.qual_name, inst.name_span, linear)
+            dropped = precheck_errors(self.diags, first, inst.qual_name, inst.name_span, linear, full)
             self.diags.resume_limit()
         hfn = inst.hfn
         if hfn is not None and hfn.unavailable_linear:
@@ -2373,26 +2564,57 @@ class Checker:
         pre-check-only type (decisions D-148)."""
         return sym.precheck or self.precheck_only_fn(sym)
 
-    def precheck_constructor(self, sym: R.FnSymbol) -> None:
+    def precheck_constructor(self, sym: R.FnSymbol, constrained: bool) -> None:
         """A `pub` type constructor (D-148): its type made with opaque type
         parameters (``List(T)``), then each of its `pub` associated fns
         pre-checked like a generic fn.  A leading ``comptime assert_free(T)``
         of the constructor exempts ``T`` for the whole type, one of a method
         for that method (spec 6.2, D-149): the method is then pre-checked in
-        a type made with that parameter free."""
+        a type made with that parameter free.  ``constrained``: a type
+        constructor with a constrained parameter, `pub` or not, whose every
+        member is checked at the definition like a constrained generic (in
+        full when every parameter is constrained; decisions D-199).  For an
+        interface constructor its default methods are checked (D-199)."""
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         base = self.exempt_params(sym)
         made_types: dict[str, tuple[T.Type, list[str]] | None] = {}
-        made = self.precheck_type(sym, base, made_types)
+        errors_before = self.diags.error_count()
+        made = self.precheck_type(sym, base, made_types, constrained)
         if made is None:
             return
         names: list[str] = []
         for p in d.params:
             if p.is_comptime:
                 names.append(p.name)
+        full = constrained and self.all_params_constrained(sym)
+        if isinstance(made[0], T.InterfaceType):
+            for m in self.own_defaults(made[0]):
+                md = m.default_decl
+                assert isinstance(md, ast.FnDecl)
+                exempt = set(base)
+                if not self.assert_free_shadowed(sym):
+                    for name in leading_assert_free(md):
+                        if name in names:
+                            exempt.add(name)
+                it0 = made[0]
+                env_linear = made[1]
+                if exempt != base:
+                    # `comptime assert_free(T)` at the start of the default:
+                    # checked in an interface made with `T` free (D-199).
+                    other = self.precheck_type(sym, exempt, made_types, constrained)
+                    if other is None or not isinstance(other[0], T.InterfaceType):
+                        continue
+                    it0 = other[0]
+                    env_linear = other[1]
+                    om = it0.member(m.name)
+                    if om is None or om.default_decl is not md:
+                        continue
+                    m = om
+                self.check_default_method(it0, m, env_linear, False)
+            return
         for asym in self.struct_assoc_order.get(made[0].uid, []):
-            if not isinstance(asym, R.FnSymbol) or not (asym.is_pub or asym.pub_package):
+            if not isinstance(asym, R.FnSymbol) or not (asym.is_pub or asym.pub_package or constrained):
                 continue
             ad = asym.decl
             if not isinstance(ad, ast.FnDecl) or ad.body is None or has_comptime_params(ad):
@@ -2405,7 +2627,7 @@ class Checker:
             target = asym
             linear = made[1]
             if exempt != base:
-                other = self.precheck_type(sym, exempt, made_types)
+                other = self.precheck_type(sym, exempt, made_types, constrained)
                 if other is None:
                     continue  # every type parameter is `assert_free` for this method
                 linear = other[1]
@@ -2419,15 +2641,37 @@ class Checker:
             if target.sig_state != R.SIG_UNDECLARED or target.body_state != R.BODY_UNCHECKED:
                 continue
             target.precheck = True
-            self.precheck_body(target, linear)
+            if constrained:
+                self.binding_owner.append(id(sym))
+                self.precheck_body(target, linear, full)
+                self.binding_owner.pop()
+            else:
+                self.precheck_body(target, linear)
+        if constrained and self.diags.error_count() > errors_before:
+            sym.defn_failed = True  # its calls make no instances (no cascade; D-196)
+
+    def all_params_constrained(self, sym: R.FnSymbol) -> bool:
+        """Every comptime parameter of the template ``sym`` is a type
+        constrained by an interface known at its declaration, and it is no
+        member of a type a pre-check made: nothing in its definition check
+        is duck-typed (decisions D-199)."""
+        if sym.late_constraint or self.scope_holds_param(sym.env):
+            return False
+        for cp in sym.comptime_params:
+            if cp.kind != "type" or cp.constraint is None:
+                return False
+        return True
 
     def precheck_type(self, sym: R.FnSymbol, exempt: set[str],
-                      made_types: dict[str, "tuple[T.Type, list[str]] | None"]) -> "tuple[T.Type, list[str]] | None":
+                      made_types: dict[str, "tuple[T.Type, list[str]] | None"],
+                      constrained: bool = False) -> "tuple[T.Type, list[str]] | None":
         """The type the constructor ``sym`` makes for the pre-check with
         its type parameters ``ParamType``s, linear unless ``exempt``
         (``List(T)``, never compiled), and the linear ones' names; None if
         there is none to pre-check or it cannot be made (decisions D-148).
-        One per exemption set (``made_types``)."""
+        One per exemption set (``made_types``).  ``constrained``: made even
+        when no parameter is linear (C006 still applies; D-199); an
+        interface constructor makes an interface."""
         names = sorted(exempt)
         key = ",".join(names)
         if key in made_types:
@@ -2436,7 +2680,7 @@ class Checker:
         d = sym.decl
         assert isinstance(d, ast.FnDecl)
         binds, linear = self.precheck_binds(sym, exempt)
-        if len(linear) == 0:
+        if len(linear) == 0 and not constrained:
             return None
         first = len(self.diags.items)
         self.diags.limit_suspended += 1
@@ -2449,6 +2693,8 @@ class Checker:
                 if cv.kind == "type" and cv.type_value is not None:
                     canon.append("type:" + CT.type_key(cv.type_value, self.type_keys))
                     shown.append(name + " = " + str(cv.type_value))
+                    if isinstance(cv.type_value, T.ParamType):
+                        self.note_free_items(cv.type_value, R.hkey_name(name), exempt)
                 else:
                     canon.append("opaque:" + name)
                     shown.append(name + " = ?")
@@ -2473,7 +2719,7 @@ class Checker:
             self.end_precheck()
             precheck_errors(self.diags, first, sym.qual_name, sym.name_span, linear)
             self.diags.resume_limit()
-        if not isinstance(made, (T.StructType, T.EnumType)):
+        if not isinstance(made, (T.StructType, T.EnumType, T.InterfaceType)):
             return None
         out = (made, linear)
         made_types[key] = out
@@ -2775,6 +3021,8 @@ class Checker:
         assert isinstance(decl, ast.ConstDecl)
         if sym.owner is not None:
             self.check_attrs(decl.attrs)
+        if decl.value is None:
+            return R.ConstValue("error", ERR)  # parser recovery only: an item always has a value
         init = unparen(decl.value)
         owner = sym.owner
         env = sym.env  # the constructor's bindings, for a constructed type's const (D-146)
@@ -2800,6 +3048,12 @@ class Checker:
             st = self.create_struct(init, sym.qual_name, self.scope, env, self.exports(sym), self.package_exports(sym),
                                     sym.name_span, None, self.scope_holds_param(env), sym)
             return R.ConstValue("type", T.TYPE, type_value=st)
+        if isinstance(init, ast.InterfaceType):
+            if not self.type_annotation_ok(decl, owner, env):
+                return R.ConstValue("error", ERR)
+            it = self.create_interface(init, sym.qual_name, self.scope, env, self.exports(sym),
+                                       self.package_exports(sym), sym.name_span, sym)
+            return R.ConstValue("type", T.TYPE, type_value=it)
         if isinstance(init, ast.EnumType):
             if not self.type_annotation_ok(decl, owner, env):
                 return R.ConstValue("error", ERR)
@@ -2807,7 +3061,7 @@ class Checker:
                                   sym.name_span, None, self.scope_holds_param(env), sym)
             return R.ConstValue("type", T.TYPE, type_value=et)
         if self.is_type_like(init, owner, env):
-            t = self.eval_type(init, owner, env)
+            t = self.eval_type_inner(init, owner, env)  # also an interface: `const W = io.Writer` (phase 4g)
             if is_err(t):
                 # Also a name whose evaluation failed (a T018 cycle): not
                 # known to be a type, so no T015 for an annotation (D-109).
@@ -3548,16 +3802,30 @@ class Checker:
                 return ERR
             if e.name == "Index" and isinstance(base, T.ArrayType) and base.length > 0:
                 return T.RangeType(T.USIZE, 0, base.length)  # decisions D-122
+            cons = T.constraint_of(base)
+            if cons is not None:
+                # `W.Item` for a constrained `W` (phase 4g, decisions D-195).
+                m = cons.member(e.name)
+                if m is not None and m.kind == "const":
+                    assert isinstance(base, T.ParamType)
+                    sig = self.member_sig(m, base, True)
+                    if sig is not None and isinstance(sig.ty, T.TypeType):
+                        return self.item_param(base, e.name)
+                return None
             if is_nominal(base):
                 assert isinstance(base, (T.StructType, T.EnumType))
                 asym = base.assoc.get(e.name)
                 if isinstance(asym, R.ConstSymbol):
                     v = self.eval_const(asym, e.name_span)
                     if v.kind == "type":
-                        self.check_assoc_visible(base, asym, e.name_span)
+                        if not self.constraint_requires(base, e.name, scope):
+                            self.check_assoc_visible(base, asym, e.name_span)
                         return v.type_value
                     if v.kind == "error":
                         return ERR
+            dt = self.default_type_member(base, e.name, scope, e.base)
+            if dt is not None:
+                return dt
             return None
         return None
 
@@ -3697,7 +3965,19 @@ class Checker:
 
     def eval_type(self, e: ast.Expr, owner: T.Type | None,
                   scope: R.LocalScope | None) -> T.Type:
-        """Evaluate a type expression; reports N001/N005/T015 and returns ERR on failure."""
+        """Evaluate a type expression; reports N001/N005/T015 and returns ERR on
+        failure.  An interface is no type of values: N005 here and in every
+        part (``&Writer``, ``[]Writer``; phase 4g, decisions D-192)."""
+        t = self.eval_type_inner(e, owner, scope)
+        if isinstance(t, T.InterfaceType):
+            self.report_interface_as_type(t, e.span)
+            return ERR
+        return t
+
+    def eval_type_inner(self, e: ast.Expr, owner: T.Type | None,
+                        scope: R.LocalScope | None) -> T.Type:
+        """``eval_type`` without the check of the whole result: an
+        interface is returned (a constraint, an embedding, ``satisfies``)."""
         e = unparen(e)
         if isinstance(e, ast.Name):
             return self.lookup_type_name(e.ident, e.span, owner, scope, e.hygiene)
@@ -3749,6 +4029,14 @@ class Checker:
                            label="not a type", help=f"`{e.name}` is a value of type `{RF.MEMBER_TYPES[e.name]}` "
                                                     "(spec 3.2, decisions D-154)")
                 return ERR
+            if isinstance(base, T.ParamType) and T.constraint_of(base) is not None:
+                pt = self.param_assoc_type(base, e.name, e.name_span)  # `W.Item` (phase 4g, D-195)
+                if pt is None:
+                    return ERR
+                return pt
+            dt = self.default_type_member(base, e.name, scope, e.base)
+            if dt is not None:
+                return dt  # an interface's default `const Item: type = u8` (phase 4g, D-197)
             if not is_nominal(base):
                 self.error("T015", f"associated items of `{base}` are not supported yet", e.span)
                 return ERR
@@ -3765,7 +4053,8 @@ class Checker:
             if isinstance(asym, R.ConstSymbol):
                 v = self.eval_const(asym, e.name_span)
                 if v.kind == "type" and v.type_value is not None:
-                    self.check_assoc_visible(base, asym, e.name_span)
+                    if not self.constraint_requires(base, e.name, scope):
+                        self.check_assoc_visible(base, asym, e.name_span)
                     return v.type_value
                 if v.kind == "error":
                     return ERR
@@ -3796,6 +4085,10 @@ class Checker:
             return ERR
         if isinstance(e, ast.UnionType):
             self.union_unsupported(e.span)
+            return ERR
+        if isinstance(e, ast.InterfaceType):
+            self.error("T015", "anonymous interfaces are not supported; bind the interface to a `const`",
+                       e.span, help="`const Writer = interface { ... }` (spec 3.5, decisions D-191)")
             return ERR
         if isinstance(e, ast.ArrayType):
             n = self.eval_array_length(e.length, owner, scope)
@@ -4182,6 +4475,1202 @@ class Checker:
             return soft
         self.error("N001", f"cannot find type `{name}` in this scope", span, label="not found")
         return ERR
+
+    # -- interfaces (phase 4g, spec 3.5, decisions D-191..D-198) -------------
+
+    def report_interface_as_type(self, it: T.InterfaceType, span: Span) -> None:
+        """N005: an interface in a position that needs the type of a value
+        (``let x: Writer``, a field, a run-time parameter, ``&Writer``,
+        ``[]Writer``, ``?Writer``; decisions D-192)."""
+        self.report_once("N005", f"`{it}` is an interface, not a type", span,
+                         label="an interface is no value type",
+                         help=f"take a type that satisfies it: `comptime W: {it}` and a `W` (or `&mut W`) "
+                              f"parameter; `dyn {it}` (a view through a function table) arrives with phase 4h "
+                              "(spec 3.5, decisions D-192)")
+
+    def eval_constraint_type(self, e: ast.Expr, owner: T.Type | None,
+                             scope: R.LocalScope | None) -> T.Type:
+        """The annotation of a comptime parameter or the argument of
+        ``satisfies``: like ``eval_type``, except that an interface is
+        accepted (``comptime W: Writer``, decisions D-195)."""
+        return self.eval_type_inner(e, owner, scope)
+
+    def comptime_param_type(self, e: ast.Expr, owner: T.Type | None,
+                            scope: R.LocalScope | None) -> tuple[T.Type, T.InterfaceType | None]:
+        """A comptime parameter's declared type and constraint: ``comptime
+        W: Writer`` is a type parameter (``type``) constrained by ``Writer``
+        (spec 3.5 "Constraints", decisions D-195)."""
+        t = self.eval_constraint_type(e, owner, scope)
+        if isinstance(t, T.InterfaceType):
+            return T.TYPE, t
+        return t, None
+
+    def declared_constraint(self, e: ast.Expr, owner: T.Type | None, env: R.LocalScope | None,
+                            earlier: list[str], key: tuple[int, int]) -> T.InterfaceType | None:
+        """The interface a comptime parameter's annotation names when it is
+        known at the declaration (``Writer``, ``io.Writer``, ``Sink(u8)``):
+        a path or a type-constructor call that names no earlier comptime
+        parameter (a constraint that does, ``Sink(T)``, is known per call
+        only).  Reports nothing but the errors of constants it evaluates."""
+        u = unparen(e)
+        if isinstance(u, ast.Name) and u.ident == "type":
+            return None
+        if mentions_name(u, earlier):
+            return None
+        if not isinstance(u, (ast.Name, ast.Field, ast.Call)):
+            return None
+        # A type that needs this very parameter's type is T018 there, as
+        # when a call evaluates it (``check_template_call``, D-143, D-153).
+        self.param_types_evaluating.add(key)
+        t = self.type_path(u, owner, env)
+        self.param_types_evaluating.discard(key)
+        if isinstance(t, T.InterfaceType):
+            return t
+        return None
+
+    def create_interface(self, node: ast.InterfaceType, name: str, module: R.ModuleScope, env: R.LocalScope | None,
+                         exported: bool, package_exported: bool, span: Span | None,
+                         sym: R.ConstSymbol | None = None, entry: "CT.MemoEntry | None" = None) -> T.InterfaceType:
+        """``const I = interface { ... }`` (``sym``), or an ``interface``
+        expression evaluated in comptime code (a type constructor's result,
+        named like its call): a new nominal interface (decisions D-191,
+        D-192).  Its embedded interfaces are evaluated now (a cycle is the
+        constant evaluator's T018), then its member table is built and its
+        own members are checked (C005, N002)."""
+        it = T.InterfaceType(name=name, span=span, module=module, node=node, env=env, exported=exported,
+                             package_exported=package_exported, hygiene=node.hygiene)
+        it.constructed = sym is None
+        it.precheck_only = self.scope_holds_param(env)  # made by a generic's pre-check (D-199)
+        it.self_param = T.ParamType("Self", True, it)
+        if entry is not None and entry.partial is None:
+            entry.partial = it
+        self.interfaces.append(it)
+        errors_before = self.diags.error_count()
+        self.check_attrs(node.attrs)
+        embed_spans: list[Span] = []
+        for em in node.embeds:
+            ue = unparen(em)
+            if (isinstance(ue, ast.Call) and not self.is_type_like(ue, None, env)
+                    and self.path_fn_symbol(ue.callee, None, env) is None):
+                # `Ok(u8)`: a variant-shaped entry is no embedded interface
+                # (decisions D-191, D-199).
+                self.error("N005", f"`{source_text(em.span)}` is not an interface", em.span,
+                           label="not an interface",
+                           help="an interface lists methods (`fn`), associated constants (`const`) and embedded "
+                                "interfaces; variants belong in an `enum` (spec 3.5)")
+                it.has_error = True
+                continue
+            et = self.eval_constraint_type(em, None, env)
+            if is_err(et):
+                continue
+            if not isinstance(et, T.InterfaceType):
+                self.report_not_interface(et, em.span, "embedded", self.return_type_hint(node, em))
+                continue
+            if not et.built:
+                # A memoized constructor returned an interface still being
+                # built: an embedding cycle (`I(T)` embedding `J(T)`
+                # embedding `I(T)`), T018 as for `const A = interface { A }`
+                # (decisions D-199).
+                self.error("T018", f"the interface `{et}` embeds itself", em.span,
+                           label="an embedding cycle",
+                           help="an interface cannot embed itself, directly or through other interfaces (spec 3.5)")
+                it.has_error = True
+                continue
+            it.embeds.append(et)
+            embed_spans.append(em.span)
+        self.build_members(it, embed_spans)
+        if self.diags.error_count() > errors_before:
+            it.has_error = True
+        return it
+
+    def return_type_hint(self, node: ast.InterfaceType, em: ast.Expr) -> str | None:
+        """The help for an embedded type written on the line after a method
+        signature without a return type: it is that method's return type,
+        which must start on the signature's line (decisions D-191, D-199)."""
+        for d in node.decls:
+            if not isinstance(d, ast.FnDecl) or d.body is not None or d.ret is not None:
+                continue
+            if d.span.file is not em.span.file or d.span.end > em.span.start:
+                continue
+            between = d.span.file.text[d.span.end:em.span.start]
+            if between.strip() == "" and between.count("\n") == 1:
+                return (f"a method's return type starts on its signature's line: write `{source_text(d.span)} "
+                        f"{source_text(em.span)}` on one line; on its own line `{source_text(em.span)}` is an "
+                        "embedded interface (decisions D-191)")
+        return None
+
+    def report_not_interface(self, t: T.Type, span: Span, what: str, hint: str | None = None) -> None:
+        """N005: a type where an interface is needed (an embedding, the
+        argument of ``satisfies``; decisions D-192)."""
+        if hint is not None:
+            help = hint
+        elif what == "embedded":
+            help = "an interface embeds other interfaces: `interface { Reader, Writer }` (spec 3.5)"
+        else:
+            help = "`T.satisfies(I)` asks whether `T` has the members of the interface `I` (spec 3.2, 3.5)"
+        self.error("N005", f"`{t}` is not an interface", span, label="not an interface", help=help)
+
+    def build_members(self, it: T.InterfaceType, embed_spans: list[Span]) -> None:
+        """The member table of ``it`` (decisions D-192): the embedded
+        tables in listing order (depth-first, as their own tables are), a
+        name reached twice through a diamond kept once at its first
+        position, then the own members in declaration order.  C005 at the
+        interface for a name reached twice with different signatures, a
+        method and a constant with one name, or two different defaults."""
+        node = it.node
+        assert isinstance(node, ast.InterfaceType)
+        table: list[T.InterfaceMember] = []
+        index: dict[str, int] = {}
+        k = 0
+        while k < len(it.embeds):
+            for m in it.embeds[k].members:
+                self.add_member(it, table, index, m, embed_spans[k], True)
+            k += 1
+        own: dict[str, Span] = {}
+        own_members: list[T.InterfaceMember] = []
+        for d in node.decls:
+            if isinstance(d, ast.FnDecl):
+                kind = "fn"
+            elif isinstance(d, ast.ConstDecl):
+                kind = "const"
+            else:
+                continue
+            if not R.check_item_name(d.name, d.name_span, self.diags):
+                continue
+            if d.name in own:
+                R.report_duplicate(d.name, d.name_span, own[d.name], self.diags)
+                continue
+            own[d.name] = d.name_span
+            m = T.InterfaceMember(d.name, kind, d, it)
+            if isinstance(d, ast.FnDecl) and d.body is not None:
+                m.default_decl = d
+                m.default_iface = it
+            if isinstance(d, ast.ConstDecl) and d.value is not None:
+                m.default_decl = d
+                m.default_iface = it
+            m.text = self.member_text(d)
+            own_members.append(m)
+        # Every name is known before any own signature is evaluated, so a
+        # signature may name a member declared after it (`Self.Item`).
+        lookup: dict[str, T.InterfaceMember] = {}
+        for m in table:
+            lookup[m.name] = m
+        for m in own_members:
+            lookup[m.name] = m
+        it.by_name = lookup
+        for m in own_members:
+            if not self.check_own_member(it, m):
+                m.has_error = True
+            self.add_member(it, table, index, m, m.decl.name_span, False)
+        it.members = table
+        by_name: dict[str, T.InterfaceMember] = {}
+        for m in table:
+            by_name[m.name] = m
+        it.by_name = by_name
+        it.built = True
+
+    def member_text(self, d: ast.Item) -> str:
+        """A member's signature as written, on one line (``fn flush(self:
+        &mut Self) IoError!void``, ``const MAX: usize``)."""
+        if isinstance(d, ast.FnDecl):
+            end = d.span.end
+            if d.body is not None:
+                end = d.body.span.start
+            text = source_text(Span(d.span.file, d.span.start, end))
+        elif isinstance(d, ast.ConstDecl):
+            end = d.span.end
+            if d.value is not None:
+                end = d.name_span.end
+                if d.ty is not None:
+                    end = d.ty.span.end
+            text = source_text(Span(d.span.file, d.span.start, end))
+        else:
+            return ""
+        parts: list[str] = []
+        for ln in text.split("\n"):
+            s = ln.strip()
+            if s != "":
+                parts.append(s)
+        return " ".join(parts)
+
+    def check_own_member(self, it: T.InterfaceType, m: T.InterfaceMember) -> bool:
+        """C005 at the interface for a method without a ``self: Self`` /
+        ``&Self`` / ``&mut Self`` receiver or with a ``comptime`` parameter
+        and for a constant without a type (spec 3.5 "Members", decisions
+        D-192); the signature is evaluated with ``Self`` the interface's
+        opaque ``self_param`` (its errors reported here, once).  A default
+        constant's value is evaluated now, once."""
+        d = m.decl
+        if isinstance(d, ast.FnDecl):
+            ret = unparen(d.ret) if d.ret is not None else None
+            if isinstance(ret, ast.ErrorUnionType) and ret.error is None:
+                # A member's signature is the same for every satisfying type
+                # (spec 3.5 "Satisfaction"), so no error set is inferred per
+                # type -- not for a default method either (decisions D-199).
+                self.error("C005", f"the interface method `{it}.{m.name}` cannot return an inferred error set `!T`",
+                           ret.span, label="an inferred error set",
+                           help="an interface method's signature is the same for every satisfying type: name the "
+                                "error type, e.g. `IoError!usize` (spec 3.5, decisions D-199)")
+                return False
+            for p in d.params:
+                if p.is_comptime:
+                    self.error("C005", f"the interface method `{it}.{m.name}` cannot take the `comptime` parameter "
+                               f"`{p.name}`", p.name_span, label="a comptime parameter",
+                               help="an interface method is called through constraints and function tables, so "
+                                    "its parameters are run-time values (spec 3.5 \"Members\")")
+                    return False
+            sig = self.member_sig(m, it.self_param, False)
+            if sig is None:
+                return self.sig_known_per_type(m, it.self_param)
+            if sig.self_kind == "":
+                self.error("C005", f"the interface method `{it}.{m.name}` has no receiver", d.name_span,
+                           label="needs `self: Self`, `self: &Self` or `self: &mut Self` first",
+                           help="an interface method names its receiver first, with `Self` standing for the "
+                                "satisfying type: `fn len(self: &Self) usize` (spec 3.5 \"Members\")")
+                return False
+            return True
+        assert isinstance(d, ast.ConstDecl)
+        if d.ty is None:
+            self.error("C005", f"the associated constant `{it}.{m.name}` of an interface needs a type", d.name_span,
+                       label="no type", help=f"declare its type: `const {m.name}: usize` (spec 3.5 \"Members\")")
+            return False
+        sig = self.member_sig(m, it.self_param, False)
+        if sig is None:
+            return False
+        if d.value is not None:
+            m.default_value = self.default_const_value(it, m, sig.ty)
+            if m.default_value is None:
+                return False
+        return True
+
+    def default_const_value(self, it: T.InterfaceType, m: T.InterfaceMember, ty: T.Type) -> R.ConstValue | None:
+        """A default constant's value, evaluated once at the interface; it
+        may not mention ``Self`` (C006: it is the same for every satisfying
+        type; decisions D-197)."""
+        d = m.decl
+        assert isinstance(d, ast.ConstDecl) and d.value is not None
+        found = find_self_name(d.value)
+        if found is not None:
+            self.error("C006", f"the default value of `{it}.{m.name}` cannot use `Self`", found.span,
+                       label=f"not a member of `{it}`",
+                       help="a default constant is evaluated once, at the interface, so it is the same for every "
+                            "type; declare the constant without a default and give each type its own value "
+                            "(spec 3.5, decisions D-197)")
+            return None
+        if T.contains_param(ty):
+            self.error("C006", f"the default value of `{it}.{m.name}` cannot depend on `Self`", d.value.span,
+                       label=f"its type `{ty}` depends on `Self`",
+                       help="declare the constant without a default (decisions D-197)")
+            return None
+        prev = self.enter(it.module)
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        bc = BodyChecker(self, None, None, None)
+        if it.env is not None:
+            assert isinstance(it.env, R.LocalScope)
+            bc.scope = R.LocalScope(it.env)
+        bc.ct_floor = bc.scope
+        saved = bc.enter_ct_region()
+        h = bc.expr_to(d.value, ty)
+        bc.leave_ct_region(saved)
+        res = self.finish_comptime(h, first, errors_before, d.value.span,
+                                   f"evaluating the default value of `{it}.{m.name}`")
+        self.leave(prev)
+        if not res.ok:
+            return None
+        return result_const(res)
+
+    def add_member(self, it: T.InterfaceType, table: list[T.InterfaceMember], index: dict[str, int],
+                   m: T.InterfaceMember, at: Span, via_embed: bool) -> None:
+        j = index.get(m.name)
+        if j is None:
+            index[m.name] = len(table)
+            table.append(m)
+            return
+        old = table[j]
+        if old is m or (old.decl is m.decl and old.default_decl is m.default_decl):
+            return  # one member reached twice (a diamond)
+        if old.has_error or m.has_error:
+            return  # reported where it is declared
+        secondary = [Label(old.decl.name_span, f"`{m.name}` first declared here")]
+        if via_embed:
+            secondary.append(Label(m.decl.name_span, f"`{m.name}` declared again here"))
+        what = "embeds" if via_embed else "declares"
+        if old.kind != m.kind:
+            self.error("C005", f"interface `{it}` {what} `{m.name}` both as a method and as a constant", at,
+                       label="conflicting member", secondary=secondary,
+                       help="a name is one member: rename one of them (spec 3.5 \"Members\")")
+            it.has_error = True
+            return
+        if not self.same_member_sig(old, m, it.self_param):
+            self.error("C005", f"interface `{it}` {what} `{m.name}` twice with different signatures: "
+                       f"`{old.text}` and `{m.text}`", at, label="conflicting member", secondary=secondary,
+                       help="a name declared twice, also through embedding, must have one signature "
+                            "(spec 3.5 \"Members\")")
+            it.has_error = True
+            return
+        if old.default_decl is not None and m.default_decl is not None and old.default_decl is not m.default_decl:
+            self.error("C005", f"interface `{it}` has two default bodies for `{m.name}`", at,
+                       label="a second default", secondary=secondary,
+                       help="keep one default (a type's own member always wins over it; spec 3.5)")
+            it.has_error = True
+            return
+        if old.default_decl is None and m.default_decl is not None:
+            merged = T.InterfaceMember(old.name, old.kind, old.decl, old.iface)
+            merged.default_decl = m.default_decl
+            merged.default_iface = m.default_iface
+            merged.default_value = m.default_value
+            merged.text = old.text
+            table[j] = merged
+
+    def member_sig(self, m: T.InterfaceMember, self_ty: T.Type, quiet: bool) -> "MemberSig | None":
+        """The signature of the member ``m`` with ``Self`` bound to
+        ``self_ty`` (spec 3.5 "Satisfaction": equal after replacing `Self`
+        by `T`; decisions D-193), evaluated in its interface's module and
+        environment and memoized per (declaration, type).  ``quiet``: the
+        errors of an evaluation for a satisfying type are not reported (the
+        member's own evaluation reported them); None when it fails."""
+        # One declaration may belong to several interfaces made by one
+        # constructor (`Sink(u8)`, `Sink(u16)`), each with its environment.
+        key = (id(m.decl), m.iface.uid, self_ty)
+        if key in self.sig_memo:
+            return self.sig_memo[key]
+        self.sig_memo[key] = None  # a signature naming itself fails once
+        d = m.decl
+        iface = m.iface
+        assert isinstance(iface.module, R.ModuleScope)
+        prev = self.enter(iface.module)
+        env = iface.env
+        assert env is None or isinstance(env, R.LocalScope)
+        scope = R.LocalScope(env)
+        cv = R.ConstValue("type", T.TYPE, type_value=self_ty)
+        cv.is_param = True
+        if not isinstance(self_ty, T.ParamType):
+            # `Self.Item` of a type without its own `Item` is the
+            # interface's default (decisions D-195, D-199).
+            cv.constraint = iface
+        define_self(scope, cv, iface)
+        first = len(self.diags.items)
+        errors_before = self.diags.error_count()
+        opaque_self = isinstance(self_ty, T.ParamType)
+        if opaque_self:
+            # With an opaque `Self` a part may need a value known per type
+            # only (`[Self.N]u8`): an artefact, not an error (D-199).
+            self.begin_precheck()
+        saved_sig = self.sig_params
+        saved_spans = self.sig_param_spans
+        self.sig_params = {}
+        self.sig_param_spans = {}
+        sig: MemberSig | None = None
+        if isinstance(d, ast.ConstDecl):
+            ct = ERR
+            if d.ty is not None:
+                ct = self.eval_type(d.ty, None, scope)
+            sig = MemberSig("const", "", [], [], T.VOID, False, ct)
+            if is_err(ct):
+                sig = None
+        elif isinstance(d, ast.FnDecl):
+            params: list[T.Type] = []
+            names: list[str] = []
+            bad = False
+            self_kind = ""
+            i = 0
+            while i < len(d.params):
+                p = d.params[i]
+                if p.is_comptime:
+                    bad = True
+                    i += 1
+                    continue
+                pt = self.eval_type(p.ty, None, scope)
+                if is_err(pt):
+                    bad = True
+                elif not is_err(pt) and contains_comptime_only(pt):
+                    if not quiet:
+                        self.error("C008", f"the parameter `{p.name}` of `{iface}.{m.name}` has the comptime-only "
+                                   f"type `{pt}`", p.ty.span, label="a comptime-only type",
+                                   help="interface methods take run-time values (spec 3.5)")
+                    bad = True
+                if i == 0 and p.name == "self":
+                    if pt == self_ty:
+                        self_kind = "value"
+                    elif isinstance(pt, T.RefType) and pt.pointee == self_ty:
+                        self_kind = "mut" if pt.mut else "ref"
+                    if self_kind != "":
+                        i += 1
+                        continue
+                params.append(pt)
+                names.append(p.name)
+                if p.name not in self.sig_params and p.name != "_":
+                    self.sig_params[p.name] = pt
+                    self.sig_param_spans[p.name] = p.name_span
+                i += 1
+            ret: T.Type = T.VOID
+            if d.ret is not None:
+                ret = self.eval_type(d.ret, None, scope)
+                if is_err(ret):
+                    bad = True
+            if not bad:
+                sig = MemberSig("fn", self_kind, params, names, ret, d.is_unsafe, T.VOID)
+        self.sig_params = saved_sig
+        self.sig_param_spans = saved_spans
+        if opaque_self:
+            self.end_precheck()
+            artefact = False
+            k = first
+            while k < len(self.diags.items):
+                if self.diags.items[k].artefact:
+                    artefact = True
+                k += 1
+            if artefact:
+                # Known per satisfying type only: no signature here, and
+                # nothing reported (decisions D-199).
+                drop_errors_since(self.diags, first)
+                self.sig_unknown.add(key)
+                sig = None
+            else:
+                k = first
+                while k < len(self.diags.items):
+                    self.diags.items[k].precheck = False  # real errors of the signature
+                    k += 1
+        self.leave(prev)
+        if self.diags.error_count() > errors_before:
+            sig = None
+            if quiet:
+                drop_errors_since(self.diags, first)
+        self.sig_memo[key] = sig
+        return sig
+
+    def sig_known_per_type(self, m: T.InterfaceMember, self_ty: T.Type) -> bool:
+        """``member_sig(m, self_ty)`` with an opaque ``Self`` needs a value
+        each satisfying type gives (``[Self.N]u8``; decisions D-199)."""
+        return (id(m.decl), m.iface.uid, self_ty) in self.sig_unknown
+
+    def same_member_sig(self, a: T.InterfaceMember, b: T.InterfaceMember, self_ty: T.Type) -> bool:
+        sa = self.member_sig(a, self_ty, True)
+        sb = self.member_sig(b, self_ty, True)
+        if sa is None or sb is None:
+            return True  # reported where it is declared
+        return sa.same_as(sb)
+
+    def item_param(self, p: T.ParamType, name: str) -> T.ParamType:
+        """``W.Item`` for a constrained ``W`` whose interface declares
+        ``const Item: type``: an opaque type of its own with no members
+        (decisions D-195), one per (parameter, name)."""
+        key = (p.uid, name)
+        found = self.item_params.get(key)
+        if found is not None:
+            return found
+        # Linear (unknown) unless the body begins with `comptime
+        # assert_free(W.Item)` (decisions D-199).
+        t = T.ParamType(p.name + "." + name, key not in self.free_items, None)
+        t.item_of = (p, name)
+        self.item_params[key] = t
+        return t
+
+    def param_assoc_type(self, base: T.ParamType, name: str, span: Span) -> T.Type | None:
+        """``W.Item`` in a type position for a constrained ``W``: the opaque
+        item type when ``W``'s interface declares ``const Item: type``; C006
+        for any other name (None: not reported, the caller does)."""
+        it = T.constraint_of(base)
+        if it is None:
+            return None
+        m = it.member(name)
+        if m is not None and m.kind == "const":
+            sig = self.member_sig(m, base, True)
+            if sig is not None and isinstance(sig.ty, T.TypeType):
+                return self.item_param(base, name)
+        self.report_c006(f"`{name}` is not a type member of `{it}`", span, it,
+                         f"`{base}` is constrained by `{it}`, so it has only `{it}`'s members; declare "
+                         f"`const {name}: type` in `{it}` to use `{base}.{name}` as a type (spec 3.5, 6.2)")
+        return ERR
+
+    def constraint_requires(self, t: T.Type, name: str, scope: R.LocalScope | None) -> bool:
+        """An interface ``t`` must satisfy where ``scope`` is declares the
+        member ``name`` (so its visibility was checked by satisfaction)."""
+        for it in self.constraints_for(t, scope):
+            if it.member(name) is not None:
+                return True
+        return False
+
+    def default_type_member(self, t: T.Type, name: str, scope: R.LocalScope | None,
+                            base_e: ast.Expr | None = None) -> T.Type | None:
+        """``W.Item`` in an instance where ``W``'s argument has no own
+        ``Item``: the default ``const Item: type = ..`` of its interface --
+        the interface of the parameter ``W`` names when it is one (two
+        parameters bound to one type keep their own interfaces, D-199)."""
+        if isinstance(t, (T.StructType, T.EnumType)) and name in t.assoc:
+            return None
+        cons = self.constraints_for(t, scope)
+        if base_e is not None:
+            u = unparen(base_e)
+            if isinstance(u, ast.Name):
+                entry = scope_entry(scope, u.ident, u.hygiene)
+                if isinstance(entry, R.ConstValue) and entry.kind == "type" and entry.constraint is not None:
+                    cons = [entry.constraint]
+        for it in cons:
+            m = it.member(name)
+            if m is not None and m.kind == "const" and isinstance(m.default_value, R.ConstValue):
+                if m.default_value.kind == "type" and m.default_value.type_value is not None:
+                    return m.default_value.type_value
+        return None
+
+    def report_c006(self, message: str, span: Span, it: T.InterfaceType | None, help: str | None,
+                    label: str | None = None) -> None:
+        """C006 (spec 3.5, 6.2; decisions D-196): a constrained generic body
+        uses something its interface does not declare.  Reported for real
+        while the definition check runs (it is no pre-check artefact), once
+        per span."""
+        if label is None:
+            label = f"not a member of `{it}`"
+        saved = self.begin_real()
+        self.report_once("C006", message, span, label=label, help=help)
+        self.end_real(saved)
+
+    def constraints_for(self, t: T.Type, scope: R.LocalScope | None) -> list[T.InterfaceType]:
+        """The interfaces the type ``t`` is required to satisfy where
+        ``scope`` is: ``t`` is the argument of a constrained comptime
+        parameter of the instance (or default-method instance) whose scope
+        encloses it (decisions D-196).  Their members -- defaults included --
+        are ``t``'s there."""
+        out: list[T.InterfaceType] = []
+        sc = scope
+        while sc is not None:
+            for _name, entry in sc.names.items():
+                if (isinstance(entry, R.ConstValue) and entry.kind == "type" and entry.constraint is not None
+                        and entry.type_value == t):
+                    if entry.constraint not in out:
+                        out.append(entry.constraint)
+            sc = sc.parent
+        return out
+
+    def satisfies(self, t: T.Type, it: T.InterfaceType, ms: R.ModuleScope | None = None) -> list["Mismatch"]:
+        """Why ``t`` does not satisfy ``it`` seen from module ``ms`` (default:
+        the current one): one ``Mismatch`` per member in member-table order,
+        empty when it does (spec 3.5 "Satisfaction", decisions D-193).
+        Memoized per (interface, type, module)."""
+        if ms is None:
+            ms = self.scope
+        key = (it.uid, t, id(ms))
+        found = self.satisfy_memo.get(key)
+        if found is not None:
+            self.satisfy_hits += 1
+            return found
+        out: list[Mismatch] = []
+        self.satisfy_memo[key] = out  # a cycle through the same question is satisfied
+        prev = self.enter(ms)
+        cons = T.constraint_of(t)
+        if it.has_error:
+            pass  # reported at the interface (no cascade)
+        elif cons is not None:
+            self.opaque_satisfies(t, cons, it, out)
+        elif T.is_closed_param(t):
+            # `W.Item` has no members: it satisfies only an interface whose
+            # members all have defaults (decisions D-199).
+            for m in it.members:
+                if not m.has_error and not m.has_default():
+                    what = "method" if m.kind == "fn" else "constant"
+                    out.append(Mismatch(m, f"`{t}` has no members, so no {what} `{m.text}`", None))
+        elif isinstance(t, T.ParamType) or isinstance(t, T.AnyFreeType) or is_err(t):
+            pass  # an unconstrained type parameter of the pre-check: each instance checks (D-195)
+        else:
+            for m in it.members:
+                if m.has_error:
+                    continue
+                mm = self.member_mismatch(t, it, m)
+                if mm is not None:
+                    out.append(mm)
+        self.leave(prev)
+        return out
+
+    def opaque_proves(self, p: T.ParamType, have: T.InterfaceType, want: T.InterfaceType) -> bool:
+        """Every member of ``want`` (defaults included) is a member of
+        ``have`` with an equal signature, so every type satisfying ``have``
+        satisfies ``want``: ``p.satisfies(want)`` is comptime-true in the
+        definition check (decisions D-198)."""
+        if have is want:
+            return True
+        for m in want.members:
+            if m.has_error:
+                continue
+            hm = have.member(m.name)
+            if hm is None or hm.kind != m.kind:
+                return False
+            if not m.has_default() and hm.has_default():
+                return False  # a type may rely on `have`'s default and lack it (decisions D-199)
+            sa = self.member_sig(m, p, True)
+            sb = self.member_sig(hm, p, True)
+            if sa is None or sb is None or not sa.same_as(sb):
+                return False
+        return True
+
+    def interface_visible(self, it: T.InterfaceType) -> bool:
+        """The current module can name ``it`` (decisions D-086, D-104)."""
+        if it.module is None or it.module is self.scope or it.exported:
+            return True
+        return (it.package_exported and isinstance(it.module, R.ModuleScope)
+                and R.same_package(it.module, self.scope))
+
+    def opaque_satisfies(self, p: T.ParamType, have: T.InterfaceType, want: T.InterfaceType,
+                         out: list["Mismatch"]) -> None:
+        """An opaque ``p: have`` satisfies ``want`` when every member of
+        ``want`` without a default is a member of ``have`` with an equal
+        signature (``Self`` for ``Self``); a defaulted member ``have`` lacks
+        is accepted here and checked again in each instance (decisions
+        D-195)."""
+        if have is want:
+            return
+        for m in want.members:
+            if m.has_error:
+                continue
+            hm = have.member(m.name)
+            if hm is None:
+                if m.has_default():
+                    continue
+                what = "method" if m.kind == "fn" else "constant"
+                out.append(Mismatch(m, f"`{have}` has no {what} `{m.text}`", None))
+                continue
+            if hm.kind != m.kind:
+                out.append(Mismatch(m, f"`{m.name}` is a {'method' if hm.kind == 'fn' else 'constant'} of "
+                                       f"`{have}`, `{want}` requires `{m.text}`", hm.decl.name_span))
+                continue
+            sa = self.member_sig(m, p, True)
+            sb = self.member_sig(hm, p, True)
+            if sa is not None and sb is not None and not sa.same_as(sb):
+                out.append(Mismatch(m, f"`{have}` declares `{hm.text}`, `{want}` requires `{m.text}`",
+                                    hm.decl.name_span))
+
+    def member_mismatch(self, t: T.Type, it: T.InterfaceType, m: T.InterfaceMember) -> "Mismatch | None":
+        """Whether ``t`` has the member ``m`` of ``it`` (decisions D-193):
+        an associated fn or const of that name, visible from the current
+        module, with an equal signature after replacing ``Self`` by ``t``;
+        a member with a default may be absent, but when ``t`` declares it,
+        it must match (its own member wins)."""
+        asym: R.Symbol | None = None
+        if isinstance(t, (T.StructType, T.EnumType)):
+            got = t.assoc.get(m.name)
+            if isinstance(got, R.Symbol):
+                asym = got
+        if asym is None:
+            if m.has_default():
+                return None
+            what = "method" if m.kind == "fn" else "constant"
+            return Mismatch(m, f"missing {what} `{m.text}`", None)
+        if not self.visible(asym):
+            where = "its module"
+            if asym.pub_package:
+                where = "its package"
+            return Mismatch(m, f"`{t}.{m.name}` is private to {where}, so it cannot satisfy `{m.text}` here",
+                            asym.name_span)
+        want = self.member_sig(m, t, True)
+        if want is None:
+            return Mismatch(m, f"`{m.text}` cannot be evaluated for `{t}`", asym.name_span)
+        if m.kind == "const":
+            if not isinstance(asym, R.ConstSymbol):
+                return Mismatch(m, f"`{t}.{m.name}` is a function, `{it}` requires `{m.text}`", asym.name_span)
+            cv = self.eval_const(asym, asym.name_span)
+            if cv.kind == "error":
+                return None  # reported where it is declared
+            have = cv.ty
+            if cv.kind == "type":
+                have = T.TYPE
+            if have == want.ty:
+                return None
+            if self.const_coerces(cv, want.ty):
+                return None
+            if is_comptime_int(have) and cv.kind == "int" and isinstance(want.ty, T.FloatType):
+                return Mismatch(m, f"`{t}.{m.name}` is the integer constant {cv.int_value}, which is no float (write "
+                                   f"`{cv.int_value}.0`); `{it}` requires `{m.text}`", asym.name_span)
+            if is_comptime_int(have) and cv.kind == "int":
+                return Mismatch(m, f"`{t}.{m.name}` is the integer constant {cv.int_value}, which `{want.ty}` cannot "
+                                   f"hold; `{it}` requires `{m.text}`", asym.name_span)
+            if is_comptime_float(have) and cv.kind == "float" and isinstance(want.ty, T.FloatType):
+                return Mismatch(m, f"`{t}.{m.name}` is the float constant {float_text(cv.float_value)}, which is out of "
+                                   f"range for `{want.ty}`; `{it}` requires `{m.text}`", asym.name_span)
+            return Mismatch(m, f"`{t}.{m.name}` has type `{have}`, `{it}` requires `{m.text}`", asym.name_span)
+        if not isinstance(asym, R.FnSymbol):
+            return Mismatch(m, f"`{t}.{m.name}` is a constant, `{it}` requires the method `{m.text}`", asym.name_span)
+        if not self.ensure_declared(asym, asym.name_span):
+            return None
+        if asym.is_template or asym.hfn is None:
+            return Mismatch(m, f"`{t}.{m.name}` takes comptime parameters, `{it}` requires `{m.text}`",
+                            asym.name_span)
+        hfn = asym.hfn
+        have_kind = asym.self_kind
+        if have_kind is None:
+            have_kind = ""
+        params: list[T.Type] = []
+        k = 0
+        if have_kind != "":
+            k = 1
+        while k < len(hfn.params):
+            params.append(hfn.params[k].ty)
+            k += 1
+        for pt in params:
+            if is_err(pt):
+                return None
+        if is_err(hfn.ret):
+            return None
+        have_text = self.fn_sig_text(asym)
+        if have_kind != want.self_kind:
+            return Mismatch(m, f"`{m.name}` takes `{self.receiver_text(have_kind, t)}`, `{it}` requires "
+                               f"`{self.receiver_text(want.self_kind, None)}`", asym.name_span)
+        if len(params) != len(want.params):
+            return Mismatch(m, f"`{have_text}` takes {len(params)} parameter{'' if len(params) == 1 else 's'} "
+                               f"after the receiver, `{it}` requires `{m.text}`", asym.name_span)
+        i = 0
+        while i < len(params):
+            if params[i] != want.params[i]:
+                return Mismatch(m, f"parameter {i + 1} of `{t}.{m.name}` has type `{params[i]}`, `{it}` requires "
+                                   f"`{want.params[i]}` (`{m.text}`)", asym.name_span)
+            i += 1
+        if hfn.ret != want.ret:
+            return Mismatch(m, f"`{t}.{m.name}` returns `{hfn.ret}`, `{it}` requires `{want.ret}` (`{m.text}`)",
+                            asym.name_span)
+        d = asym.decl
+        unsafe = isinstance(d, ast.FnDecl) and d.is_unsafe
+        if unsafe != want.is_unsafe:
+            what = "is `unsafe`" if unsafe else "is not `unsafe`"
+            return Mismatch(m, f"`{t}.{m.name}` {what}, `{it}` requires `{m.text}`", asym.name_span)
+        return None
+
+    def const_coerces(self, cv: R.ConstValue, want: T.Type) -> bool:
+        """An unannotated ``comptime_int`` / ``comptime_float`` constant
+        whose value coerces to the member's type (spec 3.4; decisions
+        D-193)."""
+        if cv.kind == "int" and is_comptime_int(cv.ty):
+            base = T.int_base(want)
+            if base is not None:
+                if isinstance(want, T.RangeType):
+                    return want.contains(cv.int_value)
+                return base.contains(cv.int_value)
+            return False  # an integer constant is no float (spec 3.4; decisions D-199)
+        if cv.kind == "float" and is_comptime_float(cv.ty) and isinstance(want, T.FloatType):
+            fv = cv.float_value
+            if not isinstance(fv, float):
+                return True
+            v = round_float(fv, want)
+            return not (math.isinf(v) and not math.isinf(fv))  # 1e300 is out of range for `f32` (D-199)
+        return False
+
+    def receiver_text(self, kind: str, t: T.Type | None) -> str:
+        shown = "Self" if t is None else str(t)
+        if kind == "value":
+            return "self: " + shown
+        if kind == "ref":
+            return "self: &" + shown
+        if kind == "mut":
+            return "self: &mut " + shown
+        return "no `self` receiver"
+
+    def fn_sig_text(self, sym: R.FnSymbol) -> str:
+        d = sym.decl
+        if not isinstance(d, ast.FnDecl):
+            return sym.name
+        end = d.span.end
+        if d.body is not None:
+            end = d.body.span.start
+        parts: list[str] = []
+        for ln in source_text(Span(d.span.file, d.span.start, end)).split("\n"):
+            s = ln.strip()
+            if s != "":
+                parts.append(s)
+        text = " ".join(parts)
+        if text.startswith("pub(package) "):
+            text = text[len("pub(package) "):]
+        elif text.startswith("pub "):
+            text = text[4:]
+        return text
+
+    def require_satisfies(self, t: T.Type, it: T.InterfaceType, span: Span, what: str) -> bool:
+        """C005 at ``span`` (the comptime argument, the ``I.m(x)`` receiver)
+        when ``t`` does not satisfy ``it``: one note per member, secondary
+        labels at the interface member ("required here") and at the type's
+        member or declaration (decisions D-193).  An interface whose
+        definition reported an error satisfies nothing, silently (no
+        cascade)."""
+        if it.has_error:
+            return False
+        mism = self.satisfies(t, it)
+        if len(mism) == 0:
+            return True
+        notes: list[str] = []
+        secondary: list[Label] = []
+        for mm in mism:
+            notes.append(mm.note)
+            secondary.append(Label(mm.member.decl.name_span, "required here"))
+            if mm.at is not None:
+                secondary.append(Label(mm.at, "declared here"))
+        tspan = None
+        if isinstance(t, (T.StructType, T.EnumType)) and t.span is not None:
+            tspan = t.span
+        if tspan is not None:
+            found = False
+            for mm in mism:
+                if mm.at is not None:
+                    found = True
+            if not found:
+                secondary.append(Label(tspan, f"`{t}` declared here"))
+        n = len(mism)
+        real = T.constraint_of(t) is not None  # a definition check's own error (D-195), never a pre-check artefact
+        saved = 0
+        if real:
+            saved = self.begin_real()
+        self.error("C005", f"`{t}` does not satisfy the interface `{it}` ({n} member{'' if n == 1 else 's'} "
+                   f"missing or different)", span, label=f"{what} must satisfy `{it}`", secondary=secondary,
+                   notes=notes, help=f"give `{t}` the members `{it}` requires, with `Self` replaced by `{t}` "
+                                     "(spec 3.5 \"Satisfaction\")")
+        if real:
+            self.end_real(saved)
+        return False
+
+    def check_interface_defaults(self) -> None:
+        """The default methods of every interface made so far, each checked
+        once at its interface like a constrained generic with ``comptime
+        Self: I`` (spec 3.5 "Default methods", decisions D-196), even when
+        no type uses it -- except those of an interface made by a generic's
+        pre-check (``precheck_only``: each real one is checked, D-199)."""
+        while self.iface_defaults_next < len(self.interfaces):
+            it = self.interfaces[self.iface_defaults_next]
+            self.iface_defaults_next += 1
+            if it.precheck_only:
+                continue
+            for m in self.own_defaults(it):
+                self.ensure_default_checked(m)
+
+    def ensure_default_checked(self, m: T.InterfaceMember) -> None:
+        """The definition check of the default ``m`` at its interface, once,
+        before its first instance (decisions D-196, D-199)."""
+        d = m.default_decl
+        di = m.default_iface
+        if not isinstance(d, ast.FnDecl) or di is None or di.precheck_only:
+            return
+        key = (id(d), di.uid)
+        if key in self.defaults_checked:
+            return
+        self.defaults_checked.add(key)
+        dm = di.member(m.name)
+        if dm is None or dm.has_error or dm.default_decl is not d:
+            return
+        if self.prechecking > 0:
+            saved = self.begin_real()
+            self.check_default_method(di, dm, [], True)
+            self.end_real(saved)
+            return
+        self.check_default_method(di, dm, [], True)
+
+    def own_defaults(self, it: T.InterfaceType) -> list[T.InterfaceMember]:
+        """The default methods ``it`` declares itself, in declaration order."""
+        out: list[T.InterfaceMember] = []
+        node = it.node
+        assert isinstance(node, ast.InterfaceType)
+        for d in node.decls:
+            if isinstance(d, ast.FnDecl) and d.body is not None:
+                m = it.member(d.name)
+                if m is None or m.has_error or m.default_decl is not d:
+                    continue
+                out.append(m)
+        return out
+
+    def default_template(self, m: T.InterfaceMember) -> R.FnSymbol:
+        """The function ``I.m`` that a default method's instances
+        instantiate (one per default declaration): named after its
+        interface, in the interface's module."""
+        d = m.default_decl
+        assert isinstance(d, ast.FnDecl)
+        di = m.default_iface
+        assert di is not None
+        found = self.default_templates.get((id(d), di.uid))
+        if found is not None:
+            return found
+        tmpl = R.FnSymbol(m.name, d.name_span, d, None, di.name + "." + m.name)
+        assert isinstance(di.module, R.ModuleScope)
+        tmpl.module = di.module
+        tmpl.is_pub = di.exported
+        tmpl.pub_package = di.package_exported
+        self.default_templates[(id(d), di.uid)] = tmpl
+        return tmpl
+
+    def check_default_method(self, it: T.InterfaceType, m: T.InterfaceMember, env_linear: list[str],
+                             full: bool) -> None:
+        """The definition check of the default method ``m`` of ``it``
+        (decisions D-196, D-197): ``Self`` an opaque parameter constrained by
+        ``it``, linear unless the body begins with ``comptime
+        assert_free(Self)``.  ``env_linear``: the linear type parameters of
+        a `pub` interface constructor's pre-check that its environment binds
+        (named in a C003); ``full``: nothing in it is duck-typed, so every
+        error it finds is real (D-199)."""
+        d = m.default_decl
+        assert isinstance(d, ast.FnDecl)
+        tmpl = self.default_template(m)
+        exempt: set[str] = set()
+        if not self.assert_free_shadowed(tmpl):
+            exempt = leading_assert_free(d)
+        sp = T.ParamType("Self", "Self" not in exempt, it)
+        self.note_free_items(sp, "Self", exempt)
+        env = R.LocalScope(it.env if isinstance(it.env, R.LocalScope) else None)
+        cv = R.ConstValue("type", T.TYPE, type_value=sp)
+        cv.is_param = True
+        define_self(env, cv, it)
+        inst = R.FnSymbol(m.name, d.name_span, d, None, tmpl.qual_name)
+        inst.module = tmpl.module
+        inst.template = tmpl
+        inst.env = env
+        inst.comptime_binds = [("Self", cv)]
+        inst.precheck = True
+        inst.link_symbol = R.link_name(tmpl) + "(precheck)"
+        linear: list[str] = []
+        for name in env_linear:
+            if name not in exempt:
+                linear.append(name)  # named first: the C003 help suggests `assert_free` of the first
+        if sp.linear:
+            linear.append("Self")
+        self.run_definition_check(inst, linear, None, full)
+
+    def note_free_items(self, p: T.ParamType, name: str, exempt: set[str]) -> None:
+        """A leading ``comptime assert_free(W.Item)`` frees the opaque
+        ``W.Item`` of the definition check's parameter ``p`` named ``name``
+        (decisions D-199)."""
+        for e in exempt:
+            if e.startswith(name + "."):
+                self.free_items.add((p.uid, e[len(name) + 1:]))
+
+    def default_instance(self, m: T.InterfaceMember, t: T.Type, span: Span) -> R.FnSymbol | None:
+        """The default method ``m`` instantiated for ``t``: one function per
+        (default, type), memoized and shared by every path that calls it,
+        named after its interface (``Writer.write_all(File)``; decisions
+        D-197); its body is checked like a generic instance's, with ``Self``
+        bound to ``t`` and constrained by the default's interface."""
+        d = m.default_decl
+        di = m.default_iface
+        assert isinstance(d, ast.FnDecl) and di is not None
+        key = "default:" + str(id(d)) + ":" + str(di.uid) + ":" + CT.type_key(t, self.type_keys)
+        found = self.default_instances.get(key)
+        if found is not None:
+            if found.hfn is None and not self.ensure_declared(found, span):
+                return None
+            if found.body_deferred and self.prechecking == 0:
+                self.check_deferred_instance(found, span)
+            return found
+        if len(self.instantiating) >= MAX_INSTANCE_DEPTH:
+            self.depth_error(di.name + "." + m.name + "(Self = " + str(t) + ")", span)
+            return None
+        tmpl = self.default_template(m)
+        self.ensure_default_checked(m)
+        if tmpl.defn_failed:
+            return None  # its definition check reported the error (no cascade, D-196)
+        display = tmpl.qual_name + "(Self = " + str(t) + ")"
+        short = tmpl.qual_name + "(" + str(t) + ")"
+        inst = R.FnSymbol(m.name, d.name_span, d, None, display)
+        inst.module = tmpl.module
+        inst.is_pub = tmpl.is_pub
+        inst.pub_package = tmpl.pub_package
+        inst.template = tmpl
+        env = R.LocalScope(di.env if isinstance(di.env, R.LocalScope) else None)
+        cv = R.ConstValue("type", T.TYPE, type_value=t)
+        cv.is_param = True
+        cv.constraint = di
+        define_self(env, cv, di)
+        inst.env = env
+        inst.comptime_binds = [("Self", cv)]
+        inst.first_call = span
+        inst.instance_text = display
+        inst.short_text = short
+        canon = CT.canonical_text(CT.VType(t), T.TYPE, self.type_keys)
+        inst.link_suffix = CT.link_suffix(canon)
+        base = R.link_name(tmpl) + "(" + CT.link_suffix(CT.link_arg_text(CT.VType(t), T.TYPE)) + ")"
+        inst.link_symbol = base + self.spelling_suffix(self.link_owners, base, key)
+        inst.precheck = self.precheck_only_fn(inst)
+        self.default_instances[key] = inst
+        self.instance_order.append(inst)
+        first = len(self.diags.items)
+        self.instantiating.append((display, span))
+        self.declare_fn(inst)
+        sig = self.member_sig(m, t, True)
+        if sig is not None:
+            inst.self_kind = sig.self_kind
+        if inst.hfn is not None and self.prechecking > 0 and not inst.precheck:
+            inst.body_deferred = True
+        elif inst.hfn is not None:
+            inst.hfn.instance_notes = self.instance_chain_notes()
+            self.check_fn_body(inst, None, None)
+        self.instantiating.pop()
+        if not inst.precheck:
+            self.note_instance(inst, first)
+        return inst
+
+    def member_stub(self, m: T.InterfaceMember, self_ty: T.Type, sig: "MemberSig") -> hir.HFunction:
+        """The interface member ``m`` as a callee in a definition check
+        (``Self`` an opaque constrained parameter): a body-less function of
+        its signature, which only the CIR checkers ever see (definition
+        checks are never compiled; decisions D-196)."""
+        key = (id(m.decl), m.iface.uid, self_ty)
+        found = self.member_stubs.get(key)
+        if found is not None:
+            return found
+        d = m.decl
+        assert isinstance(d, ast.FnDecl)
+        hfn = hir.HFunction(name=m.iface.name + "." + m.name, symbol="<member " + m.iface.name + "." + m.name + ">",
+                            params=[], ret=sig.ret, body=None, span=d.span, is_unsafe=d.is_unsafe,
+                            name_span=d.name_span, precheck=True)
+        if sig.self_kind != "":
+            rt: T.Type = self_ty
+            if sig.self_kind == "ref":
+                rt = T.RefType(self_ty, False)
+            elif sig.self_kind == "mut":
+                rt = T.RefType(self_ty, True)
+            hfn.params.append(hir.HLocal(name="self", ty=rt, mutable=False, span=d.name_span, is_param=True, id=0))
+        i = 0
+        while i < len(sig.params):
+            hfn.params.append(hir.HLocal(name=sig.names[i], ty=sig.params[i], mutable=False, span=d.name_span,
+                                         is_param=True, id=len(hfn.params)))
+            i += 1
+        hfn.locals = list(hfn.params)
+        self.member_stubs[key] = hfn
+        return hfn
+
+    def probe_constraints(self, sym: R.FnSymbol) -> None:
+        """Find the comptime parameters of the template ``sym`` constrained
+        by an interface known at its declaration (``comptime W: Writer``,
+        ``comptime S: Sink(u8)``; decisions D-195), once: then ``sym`` is
+        ``constrained`` and its body gets a definition check.  A constraint
+        naming an earlier comptime parameter (``Sink(T)``) is known per call
+        only; ``late_constraint`` asks the definition check to find out
+        (D-199)."""
+        if sym.constraints_probed or not sym.is_template or sym.template is not None:
+            return
+        sym.constraints_probed = True
+        d = sym.decl
+        if not isinstance(d, ast.FnDecl) or d.is_extern:
+            return
+        earlier: list[str] = []
+        k = 0
+        pi = -1
+        for p in d.params:
+            pi += 1
+            if not p.is_comptime:
+                continue
+            cp: R.ComptimeParam | None = None
+            if k < len(sym.comptime_params):
+                cp = sym.comptime_params[k]
+            k += 1
+            if cp is not None and cp.kind == "value":
+                u = unparen(p.ty)
+                if isinstance(u, (ast.Call, ast.Field, ast.Name)) and mentions_name(u, earlier):
+                    sym.late_constraint = True
+                prev = self.enter(sym.module)
+                cons = self.declared_constraint(p.ty, sym.owner, sym.env, earlier, (id(sym), pi))
+                self.leave(prev)
+                if cons is not None:
+                    cp.kind = "type"
+                    cp.ty = T.TYPE
+                    cp.constraint = cons
+                    sym.constrained = True
+            earlier.append(p.name)
+
+    def ensure_definition_checked(self, sym: R.FnSymbol) -> None:
+        """The definition check of a constrained generic (spec 6.2), once,
+        before any instance: also on demand, when a constant needs an
+        instance before step 4 (decisions D-196)."""
+        self.probe_constraints(sym)
+        if not (sym.constrained or sym.late_constraint) or sym.defn_state != 0 or sym.template is not None:
+            return
+        sym.defn_state = 1
+        self.definition_check_fn(sym)
+        sym.defn_state = 2
+
+    def definition_check_fn(self, sym: R.FnSymbol) -> None:
+        """Check the body of the constrained generic ``sym`` once at its
+        definition (spec 3.5 "Constraints", 6.2; decisions D-196, D-199):
+        each constrained ``T`` is an opaque ``ParamType`` whose only members
+        are its interface's (C006 for anything else), linear unless the body
+        begins with ``comptime assert_free(T)`` (C003); unconstrained type
+        parameters are opaque as in the pre-check.  When every comptime
+        parameter is a constrained type (nothing is duck-typed), the check
+        is full: every error it finds is real."""
+        d = sym.decl
+        assert isinstance(d, ast.FnDecl)
+        if d.body is None or d.is_extern or returns_type(d):
+            return
+        if self.prechecking > 0:
+            saved = self.begin_real()
+            self.definition_check_fn(sym)
+            self.end_real(saved)
+            return
+        exempt = self.exempt_params(sym)
+        binds, linear = self.precheck_binds(sym, exempt)
+        any_constrained = False
+        full = True
+        for name, cv in binds:
+            if cv.kind == "type" and T.constraint_of(cv.type_value) is not None:
+                any_constrained = True
+                assert isinstance(cv.type_value, T.ParamType)
+                self.note_free_items(cv.type_value, R.hkey_name(name), exempt)
+            else:
+                full = False
+        if not any_constrained:
+            return  # `comptime S: Sink(T)` evaluated to no interface: an ordinary generic
+        sym.constrained = True
+        inst = R.FnSymbol(sym.name, sym.name_span, d, sym.owner, sym.qual_name)
+        inst.module = sym.module
+        inst.is_pub = sym.is_pub
+        inst.pub_package = sym.pub_package
+        inst.template = sym
+        inst.env = sym.env
+        inst.comptime_binds = binds
+        inst.precheck = True
+        inst.link_symbol = R.link_name(sym) + "(precheck)"
+        if self.scope_holds_param(sym.env):
+            full = False  # a member of a type made by a pre-check: duck-typed parts
+        self.run_definition_check(inst, linear, sym, full)
+
+    def run_definition_check(self, inst: R.FnSymbol, linear: list[str], generic: R.FnSymbol | None,
+                             full: bool) -> None:
+        """``precheck_body`` for a definition check (decisions D-196,
+        D-199): its C006 (and C005 at an inner constrained call) are real
+        errors, and in a ``full`` check every other error too; then the
+        generic gets no instances, so nothing cascades.  Its linearity errors
+        are C003, checked again on its CIR (unless it could not be typed)."""
+        errors_before = self.diags.error_count()
+        first = len(self.diags.items)
+        names = list(linear)
+        if len(names) == 0:
+            for name, cv in inst.comptime_binds:
+                if cv.kind == "type":
+                    names.append(R.hkey_name(name))
+        n_prechecks = len(self.prechecks)
+        self.binding_owner.append(binding_key(inst))
+        self.precheck_body(inst, names, full)
+        self.binding_owner.pop()
+        own = False
+        k = first
+        while k < len(self.diags.items):
+            dk = self.diags.items[k]
+            if dk.severity == "error" and dk.code != "C003":
+                own = True
+            k += 1
+        if own:
+            # After another error the body was not typed in full, so its
+            # pre-check's C003s may be consequences: dropped (no cascade).
+            k = first
+            while k < len(self.diags.items):
+                if self.diags.items[k].code == "C003":
+                    del self.diags.items[k]
+                    continue
+                k += 1
+        if self.diags.error_count() > errors_before:
+            if generic is not None:
+                generic.defn_failed = True
+            else:
+                tmpl = inst.template
+                if tmpl is not None:
+                    tmpl.defn_failed = True
+            del self.prechecks[n_prechecks:]  # its HIR may hold errors: not checked on CIR
+            return
+        hfn = inst.hfn
+        if hfn is not None and hfn.defn_partial:
+            # A `comptime for` over what the check cannot know was left to
+            # the instances (D-196): its CIR is not checked here.
+            del self.prechecks[n_prechecks:]
 
     # -- type reflection (phase 4c, spec 3.2, decisions D-154) ---------------
 
@@ -4960,6 +6449,9 @@ class Checker:
                 return True
             if isinstance(t, T.EnumType) and t.variant_index(name) is not None:
                 return True
+        cons = T.constraint_of(t)
+        if cons is not None and cons.member(name) is not None:
+            return True  # a member of a constrained parameter's interface (phase 4g)
         return False
 
     def member_type(self, member: str) -> T.Type:
@@ -4992,6 +6484,14 @@ class Checker:
             ms = self.scope
         b = self.builtins()
         if is_err(t):
+            return Reflected("error")
+        if isinstance(t, T.InterfaceType) and member != "name" and member != "kind_of":
+            # An interface is no value type (phase 4g, decisions D-192).
+            if not quiet:
+                self.report_once("N004", f"the reflection member `{member}` does not apply to the interface `{t}`",
+                                 name_span, label="not a member of an interface",
+                                 help=f"an interface is no type of values: `{t}.name` and `{t}.kind_of` apply, and "
+                                      f"`T.satisfies({t})` asks whether a type `T` has its members (spec 3.2, 3.5)")
             return Reflected("error")
         if member != "linear" and member != "view" and T.contains_param(t):
             if precheck:
@@ -5166,6 +6666,14 @@ class Checker:
         module: R.ModuleScope | None = None
         if isinstance(ms, R.ModuleScope):
             module = ms
+        if member == "satisfies":
+            # `t.satisfies(I)` over a type comptime code computes (phase 4g,
+            # decisions D-198): the memoized answer, no quota beyond the call.
+            if isinstance(arg, CT.VType) and isinstance(arg.ty, T.InterfaceType):
+                return len(self.satisfies(t, arg.ty, module)) == 0
+            self.diags.error("C009", f"`{t}.satisfies(..)` needs an interface", span,
+                             label="not an interface", help="`T.satisfies(I)` takes an interface (spec 3.2, 3.5)")
+            return None
         out = self.reflect(member, t, name, span, span, True, False, module)
         if out.status == "ok":
             return out.value
@@ -5871,6 +7379,8 @@ class Checker:
             if isinstance(pt, ast.Name) and pt.ident == "type":
                 sym.comptime_params.append(R.ComptimeParam(p.name, "type", T.TYPE, p.name_span))
             else:
+                # Maybe constrained by an interface: found by
+                # ``probe_constraints`` once signatures are declared (4g).
                 sym.comptime_params.append(R.ComptimeParam(p.name, "value", None, p.name_span))
         owner = sym.owner
         if owner is not None and len(d.params) > 0 and d.params[0].name == "self" and not d.params[0].is_comptime:
@@ -6143,6 +7653,13 @@ class Checker:
         if sym.env is not None:
             bc.scope = R.LocalScope(sym.env)  # a constructed type's bindings (D-146)
         bc.precheck = sym.precheck
+        for _bname, bcv in sym.comptime_binds:
+            if sym.precheck and bcv.kind == "type" and T.constraint_of(bcv.type_value) is not None:
+                bc.defn_check = True  # a constrained generic's definition check (phase 4g, D-196)
+        if sym.precheck and len(self.binding_owner) > 0:
+            bc.record_key = self.binding_owner[-1]  # D-199
+        elif not self.is_precheck_sym(sym):
+            bc.lookup_key = binding_key(sym)
         # The body of a comptime-only function is comptime code: its
         # parameters and locals have values when it is evaluated (D-137).
         bc.ct_all = sym.comptime_only
@@ -6160,6 +7677,7 @@ class Checker:
             hfn.instance_notes = list(member_notes)
         hfn.body = bc.check_fn_body(d.body)
         hfn.unavailable_linear = bc.unavailable_linear  # the pre-check's `@compile_error` (D-159)
+        hfn.defn_partial = bc.defn_partial  # a `comptime if` left to the instances (D-196)
         if len(member_notes) > 0:
             note_instance_errors(self.diags, first_item, member_notes)
         self.const_inits = saved_inits
@@ -6247,7 +7765,14 @@ class Checker:
             return CtResult(False, ERR, None)
         if not self.check_comptime_code(self.comptime_unit(h, site), True):
             return CtResult(False, ERR, None)  # linearity or borrow errors (D-144)
+        unknown = self.prechecking > 0 and has_opaque(h)
+        if unknown:
+            # What the pre-check (or a definition check) does not know
+            # cannot be evaluated: an artefact, never a real error (D-199).
+            self.diags.artefact_depth += 1
         v = self.run_comptime(h, site, label)
+        if unknown:
+            self.diags.artefact_depth -= 1
         if v is None:
             self.comptime_failed(first)
             return CtResult(False, ERR, None)
@@ -6559,6 +8084,15 @@ class Checker:
                 self.type_too_large(cv.type_value, span)
                 return None
             cv.is_param = True
+            prev = self.enter(sym.module)
+            _pty, cons = self.comptime_param_type(p.ty, sym.owner, R.LocalScope(sym.env))
+            self.leave(prev)
+            if cons is not None and cv.kind == "type" and cv.type_value is not None:
+                # A constrained parameter of a call comptime code makes with
+                # a type it computes: C005 at the call (phase 4g, D-199).
+                if not self.require_satisfies(cv.type_value, cons, span, f"the argument of `{p.name}`"):
+                    return None
+                cv.constraint = cons
             binds.append((p.name, cv))
             arg_spans[p.name] = span
             canon.append(CT.canonical_text(frozen, pty, self.type_keys))
@@ -6813,6 +8347,8 @@ class Checker:
         kind = "struct"
         if isinstance(node, ast.EnumType):
             kind = "enum"
+        elif isinstance(node, ast.InterfaceType):
+            kind = "interface"
         part_of = entry
         if entry is not None:
             # The k-th type a call made (counting those its instance's
@@ -6843,6 +8379,11 @@ class Checker:
         module = e.module
         assert isinstance(module, R.ModuleScope)
         prev = self.enter(module)
+        if isinstance(node, ast.InterfaceType):
+            it = self.create_interface(node, name, module, env, e.exported, e.package_exported, e.span, None,
+                                       part_of)
+            self.leave(prev)
+            return it
         if isinstance(node, ast.StructType):
             t: T.Type = self.create_struct(node, name, module, env, e.exported, e.package_exported, e.span,
                                            part_of, precheck_only)
@@ -7384,6 +8925,23 @@ class BodyChecker:
         self.ct_stopped = False
         self.ct_unknown = 0
         self.unavailable_linear = False
+        # Phase 4g (decisions D-196): checking the definition of a
+        # constrained generic or of a default method (a comptime type bound
+        # to a constrained ``ParamType``); ``defn_partial``: a `comptime
+        # if` / `comptime for` there depended on a constrained parameter and
+        # was left to the instances.
+        self.defn_check = False
+        self.defn_partial = False
+        # The constrained parameters a `comptime if P.satisfies(J)` branch
+        # being checked gives `J`'s members too (decisions D-199).
+        self.narrowed: list[tuple[T.ParamType, T.InterfaceType]] = []
+        # ``record_key``: this body is a definition check recording the
+        # member each constrained use resolves to; ``lookup_key``: this
+        # body is an instance that resolves those uses the same way
+        # (``Checker.member_bindings``, decisions D-199).
+        self.record_key: int | None = None
+        self.lookup_key: int | None = None
+        self.count_receiver = False
         # Phase 4e (decisions D-179): checking the body of a comptime-only
         # function that is no template instance -- a macro function, or one
         # over run-time parameters -- whose parameters have values only when
@@ -7789,6 +9347,45 @@ class BodyChecker:
 
     # -- coercion ------------------------------------------------------------
 
+    def closed_mismatch(self, h: hir.HExpr, target: T.Type) -> bool:
+        """C006 for a value that does not coerce to ``target`` when either
+        type is (or holds) a closed type parameter of a definition check (a
+        constrained ``W``, an opaque ``W.Item``) and neither a duck-typed
+        one: such a value has only its interface's members, so using it as
+        another type -- a `bool` condition, a `u32` -- is no member of it
+        (decisions D-199).  Reported for real; True if reported."""
+        src = h.ty
+        if self.c.prechecking == 0:
+            return False
+        if not (T.contains_closed_param(src) or T.contains_closed_param(target)):
+            return False
+        if T.contains_open_param(src) or T.contains_open_param(target):
+            return False
+        p: T.Type | None = None
+        if T.contains_closed_param(src):
+            p = closed_part(src)
+        else:
+            p = closed_part(target)
+        it = T.constraint_of(p)
+        what = "an integer constant"
+        if is_comptime_float(src):
+            what = "a float constant"
+        elif is_null(src):
+            what = "`null`"
+        elif not is_comptime_int(src):
+            what = f"a value of type `{src}`"
+        msg = f"mismatched types: expected `{target}`, found {what}"
+        if it is None:
+            self.report_c006(msg, h.span, None, self.item_help(p) if p is not None else None,
+                             f"expected `{target}`; `{p}` has no members")
+            return True
+        self.report_c006(msg, h.span, it,
+                         f"`{p}` is a type parameter constrained by `{it}`: it is the same as no other type and "
+                         f"its values have exactly `{it}`'s members, so a use that needs another type is no "
+                         f"member of `{it}`; use `comptime {p}: type` for duck typing (spec 3.5, 6.2, decisions "
+                         "D-199)", f"expected `{target}`, which is not a member of `{it}`")
+        return True
+
     def coerce(self, h: hir.HExpr, target: T.Type | None) -> hir.HExpr:
         """Coerce the value ``h`` to ``target`` (spec 3.4); T001 on mismatch."""
         if target is None:
@@ -7827,6 +9424,8 @@ class BodyChecker:
             help = None
             if isinstance(target, T.FloatType) and isinstance(h, hir.HIntLit):
                 help = f"write a float literal: `{h.value}.0` (decisions D-056)"
+            if self.closed_mismatch(h, target):
+                return h
             self.error("T001", f"mismatched types: expected `{target}`, found integer constant", h.span,
                        label=f"expected `{target}`", help=help)
             return h
@@ -7835,6 +9434,8 @@ class BodyChecker:
                 return self.float_lit_to(h, target, h.span)
             if isinstance(target, T.FloatType):
                 return hir.HCoerce(target, h.span, h, "comptime_float")  # rounded when evaluated (D-137)
+            if self.closed_mismatch(h, target):
+                return h
             self.error("T001", f"mismatched types: expected `{target}`, found float constant", h.span,
                        label=f"expected `{target}`")
             return h
@@ -7845,6 +9446,8 @@ class BodyChecker:
             if isinstance(target, T.RawPtrType):
                 help = (f"`{target}` is never null; use `?{target}` for a pointer that may be null "
                         "(decisions D-060)")
+            if self.closed_mismatch(h, target):
+                return h
             self.error("T001", f"mismatched types: expected `{target}`, found `null`", h.span,
                        label=f"expected `{target}`", help=help)
             return h
@@ -7892,6 +9495,8 @@ class BodyChecker:
               and isinstance(src, T.EnumType) and src.args[0] == target.args[0] and is_error_enum(src.args[1])):
             help = ("an explicit error type takes only its own errors: declare the function with `!T` to infer an "
                     "error set, or convert with `map_err` (decisions D-124)")
+        if self.closed_mismatch(h, target):
+            return h
         notes: list[str] = []
         if str(target) == str(src):
             # Two types spelled alike: a declaration named like a built-in
@@ -8940,7 +10545,7 @@ class BodyChecker:
             if "\n" in what or len(what) > 42:
                 what = "expression"
             return self.runtime_type_expr(e, what)
-        if isinstance(e, ast.StructType) or isinstance(e, ast.EnumType):
+        if isinstance(e, ast.StructType) or isinstance(e, ast.EnumType) or isinstance(e, ast.InterfaceType):
             return self.type_expr_value(e)
         dyn = self.dynamic_type(e)
         if dyn is not None:
@@ -9289,6 +10894,8 @@ class BodyChecker:
             return self.err_expr(e.span)
         cur = self.auto_deref(base)
         st = cur.ty
+        if self.constrained_misuse(st, f"the field `{e.name}`", e.name_span):
+            return self.err_expr(e.span)  # fields are no interface members (phase 4g, D-196)
         if is_opaque(st):
             return self.opaque_op(e.span, [cur], [], None)  # a member in the generic pre-check (D-148)
         if T.is_meta(st):
@@ -9389,10 +10996,32 @@ class BodyChecker:
         that name hides the member, decisions D-154)."""
         if is_err(tp):
             return self.err_expr(e.span)
+        b = self.find_binding(e)
+        if b is not None:
+            bound = self.bound_assoc_value(e, tp, b)  # what the definition check bound (D-199)
+            if bound is not None:
+                return bound
         if isinstance(tp, T.EnumType):
             k = tp.variant_index(e.name)
             if k is not None:
                 return self.make_variant(tp, k, None, e.span, e.name_span)
+        cons = T.constraint_of(tp)
+        if cons is not None and not (e.name in RF.MEMBERS and self.param_member(tp, e.name) is None):
+            return self.constrained_assoc_value(e, tp, cons)  # `W.BUFFERED` (phase 4g, D-196)
+        if T.is_closed_param(tp) and cons is None and e.name not in RF.MEMBERS:
+            self.constrained_misuse(tp, f"`{e.name}`", e.name_span)  # `S.Item.X` (D-199)
+            return self.err_expr(e.span)
+        if isinstance(tp, T.InterfaceType) and e.name not in RF.MEMBERS:
+            im = tp.member(e.name)
+            if im is not None and im.kind == "fn":
+                self.error("N004", f"the method `{tp}.{e.name}` cannot be used as a value", e.name_span,
+                           label="call it", help=f"call it with its receiver first: `{tp}.{e.name}(x, ...)` "
+                                                 "(spec 3.5, decisions D-197)")
+                return self.err_expr(e.span)
+            self.error("N004", f"`{tp}.{e.name}` is not a value: v1 has no `I.CONST` form", e.name_span,
+                       label="read it through a type",
+                       help=f"read a constant through a type that satisfies `{tp}`: `T.{e.name}` (decisions D-197)")
+            return self.err_expr(e.span)
         if e.name in RF.MEMBERS and not self.c.hides_reflection(tp, e.name):
             return self.reflect_member(tp, e)
         if isinstance(tp, T.EnumType):
@@ -9402,17 +11031,26 @@ class BodyChecker:
                 return self.err_expr(e.span)
         members = ", ".join("`" + m + "`" for m in RF.MEMBERS)
         if not is_nominal(tp):
+            cm1 = self.constrained_member(tp, e.name)
+            if cm1 is not None and cm1.kind == "const" and isinstance(cm1.default_value, R.ConstValue):
+                return self.const_to_expr(cm1.default_value, e.span, str(tp) + "." + e.name)
             self.error("T015", f"associated items of `{tp}` are not supported yet", e.span,
                        help=f"types have the reflection members {members} (spec 3.2, decisions D-154)")
             return self.err_expr(e.span)
         assert isinstance(tp, (T.StructType, T.EnumType))
         asym = tp.assoc.get(e.name)
         if asym is None:
+            cm = self.constrained_member(tp, e.name)
+            if cm is not None and cm.kind == "const" and cm.default_value is not None:
+                # The interface's default (phase 4g, decisions D-197).
+                assert isinstance(cm.default_value, R.ConstValue)
+                self.c.iface_uses.append((e.name_span, cm.iface, cm.name))
+                return self.const_to_expr(cm.default_value, e.span, str(tp) + "." + e.name)
             self.error("N004", f"no associated item named `{e.name}` in `{tp}`", e.name_span,
                        label="not found", help=f"besides its associated items, a type has the reflection members "
                                                f"{members} (spec 3.2, decisions D-154)")
             return self.err_expr(e.span)
-        self.c.check_assoc_visible(tp, asym, e.name_span)
+        self.check_assoc_visibility(tp, asym, e.name, e.name_span)
         if isinstance(asym, R.ConstSymbol):
             v = self.c.eval_const(asym, e.name_span)
             if tp.constructed:
@@ -9624,6 +11262,9 @@ class BodyChecker:
             return hir.HCallIndirect(st.ret, e.span, cur, args)
         if isinstance(st, T.StructType) and st.closure is not None:
             return self.call_closure(e, h, cur, st, e.callee.span)
+        if self.constrained_misuse(st, "calling a value", e.callee.span):
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)  # phase 4g (D-199)
         asym = self.call_method_of(st)
         if asym is not None:
             self.c.check_assoc_visible(st, asym, e.callee.span)
@@ -9858,6 +11499,9 @@ class BodyChecker:
         # locals; `unsafe` context is lexical.
         bc = BodyChecker(self.c, None, cfn, self.owner)
         bc.precheck = self.precheck
+        bc.record_key = self.record_key  # the enclosing definition check's or instance's bindings (D-199)
+        bc.lookup_key = self.lookup_key
+        bc.narrowed = list(self.narrowed)
         if self.unsafe_depth > 0:
             bc.unsafe_depth = 1
             cfn.unsafe_context = True  # its calls are written in `unsafe` code (D-127)
@@ -10139,10 +11783,16 @@ class BodyChecker:
                    pre: list[hir.HExpr], pnames: list[str] | None = None) -> list[hir.HExpr]:
         n_fixed = len(params)
         total = len(pre) + len(e.args)
+        count_receiver = self.count_receiver
+        self.count_receiver = False  # not for the calls inside the arguments
         if (not variadic and total != n_fixed) or (variadic and total < n_fixed):
-            # Counts exclude a method-call receiver (`pre`).
+            # Counts exclude a method-call receiver (`pre`), but not the one
+            # an explicit `I.m(x, ..)` passes (``count_receiver``, D-199).
             want = n_fixed - len(pre)
             given = total - len(pre)
+            if count_receiver:
+                want = n_fixed
+                given = total
             at_least = "at least " if variadic else ""
             plural = "" if want == 1 else "s"
             self.error("T002", f"`{name}` takes {at_least}{want} argument{plural} but {given} "
@@ -10296,6 +11946,13 @@ class BodyChecker:
             if not code_template_decl(d):
                 self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        # A constrained generic is checked at its definition before any
+        # instance; after an error there its calls make none (phase 4g,
+        # decisions D-196).
+        self.c.ensure_definition_checked(sym)
+        if sym.defn_failed:
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
         scope = R.LocalScope(sym.env)
         binds: list[tuple[str, R.ConstValue]] = []
         canon: list[str] = []
@@ -10341,11 +11998,11 @@ class BodyChecker:
                 continue
             self.c.param_types_evaluating.add(key)
             prev = self.c.enter(sym.module)
-            pty = self.c.eval_type(p.ty, sym.owner, scope)
+            pty, cons = self.c.comptime_param_type(p.ty, sym.owner, scope)  # `comptime W: Writer` (4g)
             self.c.leave(prev)
             self.c.param_types_evaluating.discard(key)
             if is_err(pty) or not self.c.check_comptime_param_type(pty, p.ty.span):
-                self.expr_infer(a)
+                self.infer_unused_args([a])  # a type argument is no misplaced value (no C008 cascade)
                 ok = False
                 i += 1
                 continue
@@ -10363,6 +12020,18 @@ class BodyChecker:
             if isinstance(h, hir.HOpaque):
                 opaque = True  # an opaque comptime value of the pre-check (D-148)
                 opaque_value = True
+                # Bound as an opaque value, so the instance is a pre-check one
+                # (never compiled), signature only (decisions D-199).
+                ocv = R.ConstValue("opaque", pty)
+                ocv.is_param = True
+                binds.append((R.hkey(p.name, p.hygiene), ocv))
+                if p.name != "_":
+                    scope.define(R.hkey(p.name, p.hygiene), ocv)
+                canon.append("opaque:" + p.name)
+                shown.append(p.name + " = ?")
+                values.append("?")
+                links.append("opaque")
+                sig_parts.append(f"comptime {p.name}: {pty} = ?")
                 i += 1
                 continue
             res = self.c.finish_comptime(h, first, errors_before, a.span,
@@ -10379,6 +12048,17 @@ class BodyChecker:
                 i += 1
                 continue
             cv.is_param = True  # shadowable like a parameter (D-144)
+            if cons is not None and cv.kind == "type" and cv.type_value is not None:
+                # The argument must satisfy the constraint: C005 at it, and
+                # no instance (phase 4g, spec 3.5, decisions D-195); in the
+                # instance the type has the interface's members (D-196).
+                if (not self.narrow_proves(cv.type_value, cons)
+                        and not self.c.require_satisfies(cv.type_value, cons, a.span, f"the argument of `{p.name}`")):
+                    ok = False
+                    i += 1
+                    continue
+                if not isinstance(cv.type_value, T.ParamType):
+                    cv.constraint = cons
             binds.append((R.hkey(p.name, p.hygiene), cv))
             if p.name != "_":
                 scope.define(R.hkey(p.name, p.hygiene), cv)
@@ -10400,8 +12080,10 @@ class BodyChecker:
             # A type needs the value of a comptime value parameter, which
             # the pre-check does not know: it cannot type this (the C008 is
             # dropped, and the body's CIR is not pre-checked; D-148).
+            self.diags.artefact_depth += 1  # never real (D-199)
             self.error("C008", f"`{sym.qual_name}` needs a comptime value the generic pre-check does not know", e.span,
                        label="not known in the pre-check")
+            self.diags.artefact_depth -= 1
             for a in runtime:
                 self.expr_infer(a)
             return self.err_expr(e.span)
@@ -10493,10 +12175,12 @@ class BodyChecker:
             a = e.args[k]
             k += 1
             prev = self.c.enter(sym.module)
-            pty = self.c.eval_type(p.ty, sym.owner, R.LocalScope(sym.env))
+            # A constrained parameter is a type (`comptime T: Id`); the
+            # interpreter's request checks satisfaction (phase 4g, D-199).
+            pty, _cons = self.c.comptime_param_type(p.ty, sym.owner, R.LocalScope(sym.env))
             self.c.leave(prev)
             if is_err(pty) or not self.c.check_comptime_param_type(pty, p.ty.span):
-                self.expr_infer(a)
+                self.infer_unused_args([a])
                 bad = True
                 continue
             if isinstance(pty, T.TypeType):
@@ -10618,7 +12302,14 @@ class BodyChecker:
 
     def opaque_operand(self, a: ast.Expr) -> hir.HExpr:
         """An argument of an opaque pre-check operation: checked with no
-        expected type and used by value (decisions D-148)."""
+        expected type and used by value (decisions D-148).  A type (`x.
+        truncate(u32)` on an opaque `x`) is checked as one and moves
+        nothing (D-199)."""
+        if self.type_path(a) is not None or is_type_syntax(a) or self.c.is_type_like(a, self.owner, self.scope):
+            first = len(self.diags.items)
+            self.type_arg(a, "")
+            drop_precheck_errors(self.diags, first)
+            return hir.HVoidLit(T.VOID, a.span)
         h = self.check_expr(a, None)
         h = self.use_value(h)
         return self.materialize(h, None)
@@ -10662,6 +12353,22 @@ class BodyChecker:
         if is_err(tp):
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        if isinstance(tp, T.InterfaceType):
+            return self.check_iface_call(e, callee, tp)  # `Writer.write_all(&mut f, ..)` (phase 4g, D-197)
+        if callee.name == "satisfies" and not self.c.hides_reflection(tp, "satisfies"):
+            return self.check_reflect_satisfies(e, callee, tp, None)  # spec 3.2 (phase 4g, D-198)
+        b = self.find_binding(e)
+        if b is not None:
+            bound = self.bound_assoc_call(e, callee, tp, b)  # what the definition check bound (D-199)
+            if bound is not None:
+                return bound
+        cons = T.constraint_of(tp)
+        if cons is not None and not (callee.name in RF.MEMBERS and self.param_member(tp, callee.name) is None):
+            return self.constrained_assoc_call(e, callee, tp, cons)  # `W.m(x)` (phase 4g, D-196)
+        if T.is_closed_param(tp) and cons is None and callee.name not in RF.MEMBERS:
+            self.constrained_misuse(tp, f"`{callee.name}`", callee.name_span)  # `S.Item.m(x)` (D-199)
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
         if isinstance(tp, T.IntType) and callee.name == "try_from":
             return self.check_try_from(e, tp)
         if isinstance(tp, T.EnumType):
@@ -10683,6 +12390,13 @@ class BodyChecker:
                 self.infer_unused_args(e.args)
                 return self.err_expr(e.span)
         if not is_nominal(tp):
+            cm0 = self.constrained_member(tp, callee.name)
+            if cm0 is not None and cm0.kind == "fn" and cm0.has_default():
+                inst0 = self.c.default_instance(cm0, tp, e.span)  # `T.show(x)` on `i32` (phase 4g, D-197)
+                if inst0 is None:
+                    self.infer_unused_args(e.args)
+                    return self.err_expr(e.span)
+                return self.finish_fn_call(e, inst0, [])
             help = None
             if isinstance(tp, T.IntType):
                 help = f"integer types have `{tp}.try_from(x)`; values have `x.truncate({tp})` and `checked_*` methods"
@@ -10693,11 +12407,19 @@ class BodyChecker:
         assert isinstance(tp, (T.StructType, T.EnumType))
         asym = tp.assoc.get(callee.name)
         if asym is None:
+            cm = self.constrained_member(tp, callee.name)
+            if cm is not None and cm.kind == "fn" and cm.has_default():
+                inst = self.c.default_instance(cm, tp, e.span)  # `W.write_all(w, ..)` (phase 4g, D-197)
+                if inst is None:
+                    self.infer_unused_args(e.args)
+                    return self.err_expr(e.span)
+                self.c.iface_uses.append((callee.name_span, cm.iface, cm.name))
+                return self.finish_fn_call(e, inst, [])
             self.error("N004", f"no associated function named `{callee.name}` in `{tp}`",
                        callee.name_span, label="not found")
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
-        self.c.check_assoc_visible(tp, asym, callee.name_span)
+        self.check_assoc_visibility(tp, asym, callee.name, callee.name_span)
         if not isinstance(asym, R.FnSymbol):
             self.error("T003", f"`{tp}.{callee.name}` is a constant, not a function", callee.span,
                        label="not a function")
@@ -10713,6 +12435,13 @@ class BodyChecker:
         if is_never(recv.ty):
             self.infer_unused_args(e.args)  # checked, but never evaluated
             return recv  # the receiver diverges (D-063)
+        b = self.find_binding(e)
+        if b is not None:
+            # An instance calls the member its definition check bound this
+            # call to, before any built-in method (phase 4g, D-199).
+            bound = self.bound_method_call(e, callee, recv, b)
+            if bound is not None:
+                return bound
         cur = self.auto_deref(recv)
         if isinstance(cur.ty, T.RangeType):
             cur = self.decay(cur)  # integer methods on a `Range` value (D-120)
@@ -10726,10 +12455,24 @@ class BodyChecker:
                 if isinstance(cur, hir.HTypeValue):
                     t0 = cur.value
                 return self.check_reflect_has(e, callee, t0, cur)
+            if callee.name == "satisfies":
+                t1: T.Type | None = None
+                if isinstance(cur, hir.HTypeValue):
+                    t1 = cur.value
+                return self.check_reflect_satisfies(e, callee, t1, cur)  # phase 4g (D-198)
             self.error("N004", f"no method named `{callee.name}` on a type value", callee.name_span,
                        label="method not found",
                        help="a type value has the reflection members " + ", ".join("`" + m + "`" for m in RF.MEMBERS)
-                            + "; `has(name)` is the one that is called (decisions D-154)")
+                            + "; `has(name)` and `satisfies(I)` are the ones that are called (decisions D-154)")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        cons = T.constraint_of(st)
+        if cons is not None:
+            # A value of a constrained type parameter in a definition check:
+            # exactly its interface's members (phase 4g, decisions D-196).
+            return self.constrained_method_call(e, callee, recv, cur, st, cons)
+        if T.is_closed_param(st):
+            self.constrained_misuse(st, f"`{callee.name}`", callee.name_span)  # `W.Item` has no members (D-199)
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
         if is_opaque(st):
@@ -10771,6 +12514,11 @@ class BodyChecker:
                 # `t.0(x)`: a tuple element holding a function (D-090).
                 return self.call_value(e, hir.HField(st.elems[k], callee.span, cur, k, callee.name))
         if not is_nominal(st):
+            cm = self.constrained_member(st, callee.name)
+            if cm is not None and cm.kind == "fn" and cm.has_default():
+                # `x.show()` on an `i32` that satisfies `Show` in this
+                # instance: the default (phase 4g, decisions D-197).
+                return self.default_method_call(e, callee, recv, cur, st, cm)
             if (is_int(st) or is_comptime_int(st) or isinstance(st, T.BoolType) or is_float(st)
                     or is_comptime_float(st)):
                 self.error("T015", f"methods on primitive type `{recv.ty}` are not supported yet",
@@ -10789,6 +12537,13 @@ class BodyChecker:
             return self.err_expr(e.span)
         assert isinstance(st, (T.StructType, T.EnumType))
         asym = st.assoc.get(callee.name)
+        if asym is None:
+            cm = self.constrained_member(st, callee.name)
+            if cm is not None and cm.kind == "fn" and cm.has_default():
+                # In an instance of a constrained generic (or of a default
+                # method), the type has its interface's defaults (phase 4g,
+                # decisions D-197).
+                return self.default_method_call(e, callee, recv, cur, st, cm)
         if not isinstance(asym, R.FnSymbol):
             fidx = None
             if isinstance(st, T.StructType) and info is None:
@@ -10822,11 +12577,13 @@ class BodyChecker:
                 elif T.is_result(st):
                     help = ("`E!T` values have `is_ok()`, `is_err()`, `map(f)` and `map_err(f)`; use `match` or "
                             "`?` to get the value")
+                else:
+                    help = self.default_method_help(st, callee.name, callee.base.span, recv.ty)
                 self.error("N004", f"no method named `{callee.name}` on type `{st}`", callee.name_span,
                            label="method not found", help=help)
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
-        self.c.check_assoc_visible(st, asym, callee.name_span)
+        self.check_assoc_visibility(st, asym, callee.name, callee.name_span)
         if not self.c.ensure_declared(asym, e.span):
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
@@ -11150,6 +12907,8 @@ class BodyChecker:
         for a in args:
             if self.type_path(a) is not None or is_type_syntax(a):
                 continue
+            if self.c.is_type_like(a, self.owner, self.scope):
+                continue  # a type argument `(u32, u32)`, `&u32` (phase 4g, D-199)
             self.expr_infer(a)
 
     def infer_args(self, args: list[ast.Expr] | None) -> None:
@@ -11718,6 +13477,8 @@ class BodyChecker:
                 return self.err_expr(e.span)
             if is_never(h.ty):
                 return h  # the operand diverges, so does `-x` (spec 3, D-063)
+            if self.constrained_misuse(h.ty, "the operator `-`", kw_span(e.span, 1)):
+                return self.err_expr(e.span)
             if is_opaque(h.ty):
                 return self.opaque_op(e.span, [h], [], None)  # the generic pre-check (D-148)
             if is_float(h.ty) or is_comptime_float(h.ty):
@@ -11751,6 +13512,8 @@ class BodyChecker:
                 return self.err_expr(e.span)
             if is_never(h.ty):
                 return h  # the operand diverges (spec 3, D-063)
+            if self.constrained_misuse(h.ty, "the operator `~`", kw_span(e.span, 1)):
+                return self.err_expr(e.span)
             if is_opaque(h.ty):
                 return self.opaque_op(e.span, [h], [], None)  # the generic pre-check (D-148)
             h = self.materialize(h, expected)
@@ -11826,6 +13589,8 @@ class BodyChecker:
                                 "(decisions D-060, D-067)")
                 return self.err_expr(e.span)
             return hir.HDeref(t.pointee, e.span, h)
+        if self.constrained_misuse(t, "dereferencing", kw_span(e.span, 1)):
+            return self.err_expr(e.span)  # phase 4g (D-199)
         self.error("T007", f"type `{t}` cannot be dereferenced", e.span, label="not a reference or pointer")
         return self.err_expr(e.span)
 
@@ -11955,6 +13720,8 @@ class BodyChecker:
             return l, r, T.COMPTIME_INT
         if is_comptime_float(lt) and is_comptime_float(rt):
             return l, r, T.COMPTIME_FLOAT
+        if self.closed_misuse_any([l, r], f"the operator `{op}`", op_span):
+            return l, r, ERR  # phase 4g (D-199)
         if is_comptime_int(lt):
             if is_int(rt):
                 return self.coerce(l, rt), r, rt
@@ -12054,6 +13821,9 @@ class BodyChecker:
         was desugared from (for its P001 message), else None."""
         if is_err(l.ty) or is_err(r.ty):
             return self.err_expr(span)
+        if self.constrained_misuse(l.ty, f"the operator `{op}`", op_span) or self.constrained_misuse(
+                r.ty, f"the operator `{op}`", op_span):
+            return self.err_expr(span)  # operators are no interface members (phase 4g, D-196)
         if is_opaque(l.ty) or is_opaque(r.ty):
             return self.opaque_op(span, [l, r], [], None)  # the generic pre-check (D-148)
         if op in SHIFT_OPS:
@@ -12297,6 +14067,11 @@ class BodyChecker:
         h = self.operand_value(e.expr, None)
         if is_err(target) or is_err(h.ty):
             return self.err_expr(e.span)
+        as_span = e.span
+        if e.span.expansion is None and e.expr.span.file is e.ty.span.file and e.expr.span.end <= e.ty.span.start:
+            as_span = Span(e.span.file, e.expr.span.end, e.ty.span.start)
+        if self.constrained_misuse(h.ty, "`as`", as_span) or self.constrained_misuse(target, "`as`", as_span):
+            return self.err_expr(e.span)  # a cast is no interface member (phase 4g, D-196)
         if isinstance(target, T.RangeType):
             self.error("T012", f"`as` cannot convert to the range type `{target}`", e.span, label="invalid cast",
                        help=f"a `{target.base}` becomes a `{target}` by a coercion the range analysis proves: "
@@ -12596,6 +14371,8 @@ class BodyChecker:
         if is_never(h.ty):
             return hir.HCoerce(T.USIZE, h.span, h, "never")
         if h.ty != T.USIZE:
+            if self.closed_mismatch(h, T.USIZE):
+                return self.err_expr(h.span)  # phase 4g (D-199)
             self.error("T001", f"mismatched types: an index must be `usize`, found `{h.ty}`", h.span,
                        label="expected `usize`", help="convert it with `as usize` (decisions D-020)")
             return self.err_expr(h.span)
@@ -12631,6 +14408,9 @@ class BodyChecker:
             return base  # diverges at its base (D-063)
         cur = self.auto_deref(base)
         bt = cur.ty
+        if self.constrained_misuse(bt, "indexing", e.index.span):
+            self.expr_infer(e.index)
+            return self.err_expr(e.span)  # phase 4g (D-196)
         if isinstance(bt, T.ArrayType) or isinstance(bt, T.SliceType):
             if not (isinstance(bt, T.ArrayType) and not hir.is_place(cur) and T.is_linear(bt)):
                 idx0 = self.index_operand(e.index)
@@ -12954,6 +14734,11 @@ class BodyChecker:
     def reflect_hir(self, member: str, t: T.Type, arg: bytes | None, span: Span, name_span: Span) -> hir.HExpr:
         out = self.c.reflect(member, t, arg, span, name_span, False, self.precheck)
         if out.status == "unknown":
+            if (T.contains_closed_param(t) and not T.contains_open_param(t)
+                    and member in ("size", "align", "linear", "view", "has", "name", "kind_of")):
+                # Of a constrained parameter: a value of the member's type,
+                # known per instance (decisions D-199).
+                return hir.HOpaque(self.c.member_type(member), span)
             return hir.HOpaque(T.ANY_FREE, span)  # the generic pre-check (D-159)
         if out.status != "ok" or out.ty is None:
             return self.err_expr(span)
@@ -13018,6 +14803,563 @@ class BodyChecker:
             return self.err_expr(e.span)
         return self.reflect_hir("has", t, name, e.span, callee.name_span)
 
+    # -- interfaces in bodies (phase 4g, spec 3.5, 6.2; decisions D-195..D-198) --
+
+    def constrained_member(self, t: T.Type, name: str) -> T.InterfaceMember | None:
+        """The member ``name`` of an interface ``t`` must satisfy here (the
+        argument of a constrained parameter of this instance, or a default
+        method's ``Self``; decisions D-196), else None.  Only for uses the
+        definition check bound no member to (``find_binding``)."""
+        for it in self.c.constraints_for(t, self.scope):
+            m = it.member(name)
+            if m is not None:
+                return m
+        return None
+
+    def check_assoc_visibility(self, st: T.Type, asym: R.Symbol, name: str, span: Span) -> None:
+        """N007 for a private member of another module, unless a constraint
+        of this instance requires it: satisfaction already checked that it
+        is visible where the constraint was required (decisions D-193)."""
+        if self.c.visible(asym):
+            return
+        if self.constrained_member(st, name) is not None:
+            return
+        self.c.check_assoc_visible(st, asym, span)
+
+    def report_c006(self, message: str, span: Span, it: T.InterfaceType | None, help: str | None = None,
+                    label: str | None = None) -> None:
+        if help is None and it is not None:
+            help = (f"a type parameter constrained by `{it}` has exactly `{it}`'s members (and the reflection "
+                    f"members of spec 3.2); declare what the body needs in `{it}`, or use `comptime T: type` for "
+                    "duck typing (spec 3.5, 6.2)")
+        self.c.report_c006(message, span, it, help, label)
+
+    def constrained_misuse(self, t: T.Type, what: str, span: Span) -> bool:
+        """C006 when ``t`` is a closed type parameter's type (a constrained
+        ``W`` or an opaque ``W.Item``): ``what`` (an operator, a field, a
+        literal, a pattern, a cast, a call, a dereference, an iteration) is
+        not a member of its interface (decisions D-196, D-199).  True if
+        reported."""
+        if not T.is_closed_param(t):
+            return False
+        it = T.constraint_of(t)
+        if it is None:
+            self.report_c006(f"{what} is not a member of `{t}`", span, None, self.item_help(t),
+                             f"`{t}` has no members")
+            return True
+        self.report_c006(f"{what} is not a member of `{it}`", span, it)
+        return True
+
+    def item_help(self, t: T.Type) -> str:
+        return (f"`{t}` is an opaque type of the interface, known only per instance: it has no members, so its "
+                "values can only be moved, borrowed, passed and returned (spec 3.5, decisions D-195, D-199)")
+
+    def closed_misuse_any(self, hs: list[hir.HExpr], what: str, span: Span) -> bool:
+        """``constrained_misuse`` for the first operand whose type is a closed
+        type parameter."""
+        for h in hs:
+            if self.constrained_misuse(h.ty, what, span):
+                return True
+        return False
+
+    def param_interfaces(self, t: T.Type) -> list[T.InterfaceType]:
+        """The interfaces whose members the constrained parameter ``t`` has
+        here: its constraint, then those a ``comptime if t.satisfies(J)``
+        branch being checked adds (decisions D-199)."""
+        out: list[T.InterfaceType] = []
+        it = T.constraint_of(t)
+        if it is not None:
+            out.append(it)
+        for pair in self.narrowed:
+            if pair[0] is t and pair[1] not in out:
+                out.append(pair[1])
+        return out
+
+    def param_member(self, t: T.Type, name: str) -> T.InterfaceMember | None:
+        for it in self.param_interfaces(t):
+            m = it.member(name)
+            if m is not None:
+                return m
+        return None
+
+    def narrowings(self, cond: ast.Expr) -> list[tuple[T.ParamType, T.InterfaceType]]:
+        """``P.satisfies(J)`` (or an `and` chain of them) on a constrained
+        ``P``: the then-branch of a `comptime if` on it gives ``P`` the
+        members of ``J`` too (decisions D-199).  Reports nothing."""
+        out: list[tuple[T.ParamType, T.InterfaceType]] = []
+        u = unparen(cond)
+        if isinstance(u, ast.Binary) and u.op == "and":
+            out = self.narrowings(u.lhs)
+            for pair in self.narrowings(u.rhs):
+                out.append(pair)
+            return out
+        if not isinstance(u, ast.Call) or len(u.args) != 1:
+            return out
+        callee = unparen(u.callee)
+        if not isinstance(callee, ast.Field) or callee.name != "satisfies":
+            return out
+        base = unparen(callee.base)
+        if not isinstance(base, ast.Name):
+            return out
+        entry = scope_entry(self.scope, base.ident, base.hygiene)
+        if not isinstance(entry, R.ConstValue) or entry.kind != "type":
+            return out
+        p = entry.type_value
+        if not isinstance(p, T.ParamType) or T.constraint_of(p) is None:
+            return out
+        first = len(self.diags.items)
+        j = self.c.eval_constraint_type(u.args[0], self.owner, self.scope)
+        drop_errors_since(self.diags, first)
+        if isinstance(j, T.InterfaceType) and not j.has_error:
+            out.append((p, j))
+        return out
+
+    def narrow_proves(self, t: T.Type, want: T.InterfaceType) -> bool:
+        """A ``comptime if t.satisfies(J)`` branch being checked proves that
+        ``t`` satisfies ``want`` (D-199)."""
+        if not isinstance(t, T.ParamType):
+            return False
+        for pair in self.narrowed:
+            if pair[0] is t and (pair[1] is want or self.c.opaque_proves(t, pair[1], want)):
+                return True
+        return False
+
+    def param_key(self, st: T.ParamType) -> str | None:
+        """The key under which the definition check binds the comptime
+        parameter whose opaque type is ``st``."""
+        sc: R.LocalScope | None = self.scope
+        while sc is not None:
+            for name, entry in sc.names.items():
+                if isinstance(entry, R.ConstValue) and entry.kind == "type" and entry.type_value is st:
+                    return name
+            sc = sc.parent
+        return None
+
+    def record_binding(self, node: ast.Node, m: T.InterfaceMember, st: T.ParamType, derefs: int) -> None:
+        """Remember the member a definition check resolved the use ``node``
+        to, for every instance (decisions D-199)."""
+        if self.record_key is None:
+            return
+        key = self.param_key(st)
+        if key is None:
+            return
+        own = T.constraint_of(st)
+        narrowed = own is None or own.member(m.name) is not m
+        self.c.member_bindings[(self.record_key, id(node))] = MemberBinding(node, m, key, derefs, narrowed)
+
+    def find_binding(self, node: ast.Node) -> MemberBinding | None:
+        """The member the definition check of this instance's generic (or
+        default method, or type constructor) bound ``node`` to."""
+        if self.lookup_key is None:
+            return None
+        b = self.c.member_bindings.get((self.lookup_key, id(node)))
+        if b is None:
+            b = self.c.member_bindings.get((0, id(node)))
+        if b is None or b.node is not node:
+            return None
+        return b
+
+    def bound_type(self, b: MemberBinding) -> T.Type | None:
+        """The type this instance binds the parameter of ``b`` to."""
+        entry = self.scope.lookup(b.param)
+        if not isinstance(entry, R.ConstValue) or entry.kind != "type" or entry.type_value is None:
+            return None
+        t = entry.type_value
+        if T.contains_param(t):
+            return None  # an instance of the pre-check: no binding applies
+        return t
+
+    def bound_member(self, b: MemberBinding) -> T.InterfaceMember | None:
+        """The member ``b`` names in this instance: of the parameter's
+        constraint here (made per call for ``comptime S: Sink(T)``), or the
+        narrowing interface's."""
+        if b.narrowed:
+            return b.member
+        entry = self.scope.lookup(b.param)
+        if not isinstance(entry, R.ConstValue) or entry.constraint is None:
+            return None
+        return entry.constraint.member(b.member.name)
+
+    def own_member(self, t: T.Type, name: str) -> R.Symbol | None:
+        if isinstance(t, (T.StructType, T.EnumType)):
+            got = t.assoc.get(name)
+            if isinstance(got, R.Symbol):
+                return got
+        return None
+
+    def bound_method_call(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr,
+                          b: MemberBinding) -> hir.HExpr | None:
+        """``x.m(...)`` in an instance, where the definition check called the
+        member ``b.member`` of a constrained parameter: the bound type's own
+        method, else the member's default for it, with the receiver
+        dereferenced as often as there (``Self`` may be a reference type);
+        None if the binding does not apply (decisions D-199)."""
+        t = self.bound_type(b)
+        if t is None:
+            return None
+        cur = recv
+        k = 0
+        while k < b.derefs and isinstance(cur.ty, T.RefType):
+            cur = hir.HDeref(cur.ty.pointee, cur.span, cur)
+            k += 1
+        if cur.ty != t:
+            return None
+        m = self.bound_member(b)
+        if m is None:
+            return None
+        own = self.own_member(t, m.name)
+        if isinstance(own, R.FnSymbol):
+            if not self.c.ensure_declared(own, e.span):
+                self.infer_unused_args(e.args)
+                return self.err_expr(e.span)
+            if own.self_kind is None:
+                return None
+            receiver = self.adjust_receiver(recv, cur, t, own.self_kind, callee.base.span, callee.name)
+            return self.finish_fn_call(e, own, [receiver])
+        if own is not None or not m.has_default():
+            return None
+        return self.default_method_call(e, callee, recv, cur, t, m)
+
+    def bound_assoc_call(self, e: ast.Call, callee: ast.Field, t: T.Type, b: MemberBinding) -> hir.HExpr | None:
+        """``T.m(x, ...)`` in an instance (decisions D-199): as
+        ``bound_method_call``, with the receiver passed explicitly."""
+        if self.bound_type(b) != t:
+            return None
+        m = self.bound_member(b)
+        if m is None:
+            return None
+        own = self.own_member(t, m.name)
+        if isinstance(own, R.FnSymbol):
+            if not self.c.ensure_declared(own, e.span):
+                self.infer_unused_args(e.args)
+                return self.err_expr(e.span)
+            return self.finish_fn_call(e, own, [])
+        if own is not None or not m.has_default():
+            return None
+        inst = self.c.default_instance(m, t, e.span)
+        if inst is None:
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((callee.name_span, m.iface, m.name))
+        return self.finish_fn_call(e, inst, [])
+
+    def bound_assoc_value(self, e: ast.Field, t: T.Type, b: MemberBinding) -> hir.HExpr | None:
+        """``T.CONST`` / ``T.Item`` in an instance (decisions D-199): the
+        bound type's own constant with the member's type (an unannotated
+        ``comptime_int`` coerced to it, as the definition check typed it),
+        else the member's default."""
+        if self.bound_type(b) != t:
+            return None
+        m = self.bound_member(b)
+        if m is None or m.kind != "const":
+            return None
+        own = self.own_member(t, m.name)
+        if isinstance(own, R.ConstSymbol):
+            v = self.c.eval_const(own, e.name_span)
+            if v.kind == "error":
+                return self.err_expr(e.span)
+            text = str(t) + "." + e.name
+            if v.kind == "type":
+                if v.type_value is None:
+                    return self.err_expr(e.span)
+                return self.type_value(v.type_value, e.span, "`" + text + "`")
+            sig = self.c.member_sig(m, t, True)
+            h = self.const_to_expr(v, e.span, text)
+            if sig is None or is_err(h.ty):
+                return h
+            return self.coerce(h, sig.ty)
+        if own is not None or not isinstance(m.default_value, R.ConstValue):
+            return None
+        self.c.iface_uses.append((e.name_span, m.iface, m.name))
+        dv = m.default_value
+        if dv.kind == "type" and dv.type_value is not None:
+            return self.type_value(dv.type_value, e.span, "`" + str(t) + "." + e.name + "`")
+        return self.const_to_expr(dv, e.span, str(t) + "." + e.name)
+
+    def receiver_derefs(self, recv: hir.HExpr, st: T.Type) -> int:
+        n = 0
+        t = recv.ty
+        while isinstance(t, T.RefType) and t != st:
+            t = t.pointee
+            n += 1
+        return n
+
+    def constrained_method_call(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr, cur: hir.HExpr,
+                                st: T.ParamType, it: T.InterfaceType) -> hir.HExpr:
+        """``x.m(...)`` on a value of a constrained type parameter in a
+        definition check: ``m`` must be a method of the interface (C006
+        otherwise); the call is typed by its signature with ``Self`` the
+        parameter, the receiver adjusted by its receiver kind (decisions
+        D-196); each instance calls what it is bound to here (D-199)."""
+        m = self.param_member(st, callee.name)
+        if m is None or m.kind != "fn":
+            if m is not None:
+                what = f"`{callee.name}` is a constant of `{it}`, not a method, so `{st}.{callee.name}(...)`"
+                self.report_c006(what + " is not a method call it can make", callee.name_span, it,
+                                 label=f"a constant of `{it}`")
+            else:
+                self.report_c006(f"`{callee.name}` is not a member of `{it}`", callee.name_span, it)
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        sig = self.c.member_sig(m, st, True)
+        if sig is None or sig.self_kind == "":
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((callee.name_span, m.iface, m.name))
+        self.record_binding(e, m, st, self.receiver_derefs(recv, st))
+        receiver = self.adjust_receiver(recv, cur, st, sig.self_kind, callee.base.span, callee.name)
+        return self.member_stub_call(e, m, st, sig, [receiver])
+
+    def member_stub_call(self, e: ast.Call, m: T.InterfaceMember, st: T.Type, sig: MemberSig,
+                         pre: list[hir.HExpr]) -> hir.HExpr:
+        stub = self.c.member_stub(m, st, sig)
+        if sig.is_unsafe:
+            self.require_unsafe(f"call to unsafe method `{m.iface.name}.{m.name}`", e.span)
+        params: list[T.Type] = []
+        names: list[str] = []
+        for p in stub.params:
+            params.append(p.ty)
+            names.append(p.name)
+        args = self.check_args(e, f"{m.iface.name}.{m.name}", params, False, pre, names)
+        return hir.HCall(stub.ret, e.span, stub, args)
+
+    def constrained_assoc_call(self, e: ast.Call, callee: ast.Field, tp: T.ParamType,
+                               it: T.InterfaceType) -> hir.HExpr:
+        """``T.m(x, ...)`` for a constrained ``T`` in a definition check:
+        the member called with its receiver passed explicitly."""
+        m = self.param_member(tp, callee.name)
+        if m is None:
+            self.report_c006(f"`{callee.name}` is not a member of `{it}`", callee.name_span, it)
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if m.kind != "fn":
+            self.error("T003", f"`{tp}.{callee.name}` is a constant, not a function", callee.span,
+                       label="not a function")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        sig = self.c.member_sig(m, tp, True)
+        if sig is None:
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((callee.name_span, m.iface, m.name))
+        self.record_binding(e, m, tp, 0)
+        return self.member_stub_call(e, m, tp, sig, [])
+
+    def constrained_assoc_value(self, e: ast.Field, tp: T.ParamType, it: T.InterfaceType) -> hir.HExpr:
+        """``T.CONST`` for a constrained ``T`` in a definition check: a value
+        of the constant's type that is known only per instance (decisions
+        D-196); ``T.Item`` for ``const Item: type`` an opaque type."""
+        m = self.param_member(tp, e.name)
+        if m is None:
+            self.report_c006(f"`{e.name}` is not a member of `{it}`", e.name_span, it)
+            return self.err_expr(e.span)
+        if m.kind != "const":
+            self.report_c006(f"the method `{m.iface}.{e.name}` cannot be used as a value", e.name_span, it,
+                             f"call it: `x.{e.name}(...)` or `{tp}.{e.name}(x, ...)` (spec 3.5)",
+                             "a method, used as a value")
+            return self.err_expr(e.span)
+        sig = self.c.member_sig(m, tp, True)
+        if sig is None:
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((e.name_span, m.iface, m.name))
+        self.record_binding(e, m, tp, 0)
+        if isinstance(sig.ty, T.TypeType):
+            return self.type_value(self.c.item_param(tp, e.name), e.span, "`" + source_text(e.span) + "`")
+        return hir.HOpaque(sig.ty, e.span)
+
+    def default_method_call(self, e: ast.Call, callee: ast.Field, recv: hir.HExpr, cur: hir.HExpr, st: T.Type,
+                            m: T.InterfaceMember) -> hir.HExpr:
+        """``x.m(...)`` where ``x``'s type is a constrained parameter's
+        argument without an own ``m``: the default instantiated for it
+        (spec 3.5, decisions D-197)."""
+        inst = self.c.default_instance(m, st, e.span)
+        if inst is None or inst.hfn is None or inst.self_kind is None or inst.self_kind == "":
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((callee.name_span, m.iface, m.name))
+        receiver = self.adjust_receiver(recv, cur, st, inst.self_kind, callee.base.span, callee.name)
+        return self.finish_fn_call(e, inst, [receiver])
+
+    def default_method_help(self, st: T.Type, name: str, base: Span, recv_ty: T.Type | None = None) -> str | None:
+        """N004's help for ``f.write_all(..)`` on a concrete type without
+        an own ``write_all`` when it satisfies a visible interface with that
+        default (spec 3.5 "a plain call on a concrete type only sees that
+        type's own methods"; decisions D-197)."""
+        for it in self.c.interfaces:
+            if it.has_error or not self.c.interface_visible(it):
+                continue
+            m = it.member(name)
+            if m is None or m.kind != "fn" or not m.has_default():
+                continue
+            if len(self.c.satisfies(st, it)) != 0:
+                continue
+            sig = self.c.member_sig(m, st, True)
+            text = source_text(base)
+            if "\n" in text or len(text) > 30:
+                text = "x"
+            recv = text
+            # The receiver as the signature takes it: borrowed unless it is
+            # already a reference of that kind (`t: &mut File`; D-199).
+            if sig is not None and sig.self_kind == "mut":
+                if not (isinstance(recv_ty, T.RefType) and recv_ty.mut):
+                    recv = "&mut " + text
+            elif sig is not None and sig.self_kind == "ref":
+                if not isinstance(recv_ty, T.RefType):
+                    recv = "&" + text
+            rest = ", ..."
+            if sig is not None and len(sig.params) == 0:
+                rest = ""
+            return (f"`{name}` is a default method of `{it}`; call `{it}.{name}({recv}{rest})` (a plain call on a "
+                    f"concrete type sees only its own methods; spec 3.5, decisions D-197)")
+        return None
+
+    def check_iface_call(self, e: ast.Call, callee: ast.Field, it: T.InterfaceType) -> hir.HExpr:
+        """``I.m(x, args)`` (spec 3.5): the member ``m`` of ``I`` called
+        explicitly.  ``x`` is passed as the signature's receiver type, with
+        no auto-borrow (``Writer.write_all(&mut f, "hi")``); its type must
+        satisfy ``I`` (C005 at ``x``); ``x``'s own ``m`` wins over the default
+        (decisions D-197).  N004 for a name ``I`` has no method of."""
+        m = it.member(callee.name)
+        if m is None or m.kind != "fn":
+            help = None
+            if m is not None:
+                help = f"`{callee.name}` is an associated constant of `{it}`; read it through a type: `T.{callee.name}`"
+            self.error("N004", f"no method named `{callee.name}` in the interface `{it}`", callee.name_span,
+                       label="not a method of the interface", help=help)
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if len(e.args) == 0:
+            self.error("T002", f"`{it}.{callee.name}` takes the receiver first, but no argument was given", e.span,
+                       label=f"expected `{it}.{callee.name}(x, ...)`")
+            return self.err_expr(e.span)
+        dsig = self.c.member_sig(m, it.self_param, True)
+        if dsig is None or dsig.self_kind == "":
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        a0 = e.args[0]
+        h0 = self.check_expr(a0, None)
+        if is_err(h0.ty):
+            self.infer_unused_args(e.args[1:])
+            return self.err_expr(e.span)
+        rt = h0.ty
+        t: T.Type | None = None
+        want = "Self"
+        if dsig.self_kind == "mut":
+            want = "&mut Self"
+            if isinstance(rt, T.RefType) and rt.mut:
+                t = rt.pointee
+        elif dsig.self_kind == "ref":
+            want = "&Self"
+            if isinstance(rt, T.RefType):
+                t = rt.pointee
+        else:
+            t = rt
+            if isinstance(rt, T.RangeType):
+                t = rt.base
+        if t is None:
+            self.error("T001", f"`{it}.{callee.name}` takes its receiver as `{want}`, found `{rt}`", a0.span,
+                       label=f"expected `{want}`",
+                       help=f"pass the receiver explicitly, e.g. `{it}.{callee.name}(&mut x, ...)`: an explicit "
+                            "interface call never borrows it for you (decisions D-197)")
+            self.infer_unused_args(e.args[1:])
+            return self.err_expr(e.span)
+        if not self.c.require_satisfies(t, it, a0.span, "the receiver's type"):
+            self.infer_unused_args(e.args[1:])
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((callee.name_span, it, m.name))
+        rest = ast.Call(span=e.span, callee=e.callee, args=e.args[1:])
+        cons = T.constraint_of(t)
+        if cons is None and (is_opaque(t) or T.contains_param(t)):
+            # An unconstrained type parameter of the pre-check: each
+            # instance makes this call (decisions D-148).
+            moves: list[hir.HExpr] = [self.use_value(h0)]
+            for a in e.args[1:]:
+                moves.append(self.opaque_operand(a))
+            return self.opaque_op(e.span, [], moves, None)
+        if cons is not None:
+            sig = self.c.member_sig(m, t, True)
+            if sig is None:
+                self.infer_unused_args(e.args[1:])
+                return self.err_expr(e.span)
+            stub = self.c.member_stub(m, t, sig)
+            recv = self.receiver_arg(h0, stub.params[0].ty)
+            self.count_receiver = True
+            args = self.check_args(rest, f"{it}.{m.name}", [p.ty for p in stub.params], False, [recv],
+                                   [p.name for p in stub.params])
+            self.count_receiver = False
+            return hir.HCall(stub.ret, e.span, stub, args)
+        target: R.FnSymbol | None = None
+        if isinstance(t, (T.StructType, T.EnumType)):
+            own = t.assoc.get(m.name)
+            if isinstance(own, R.FnSymbol):
+                target = own
+        if target is None:
+            target = self.c.default_instance(m, t, e.span)
+        if target is None or not self.c.ensure_declared(target, e.span) or target.hfn is None:
+            self.infer_unused_args(e.args[1:])
+            return self.err_expr(e.span)
+        recv = self.receiver_arg(h0, target.hfn.params[0].ty)
+        self.count_receiver = True  # `I.m(x, a)` counts `x` (D-199)
+        out = self.finish_fn_call(rest, target, [recv])
+        self.count_receiver = False
+        return out
+
+    def receiver_arg(self, h: hir.HExpr, ty: T.Type) -> hir.HExpr:
+        """An already checked argument passed for a parameter of type
+        ``ty``, as ``arg_to`` passes one (a `&mut` place is reborrowed)."""
+        src = h.ty
+        if (hir.is_place(h) and isinstance(src, T.RefType) and src.mut and isinstance(ty, T.RefType)
+                and ty.mut):
+            reason = self.unique_reason(h)
+            if reason is not None:
+                self.error("T006", f"cannot reborrow `{path_str(h)}` for this `&mut` argument", h.span,
+                           label=reason, help=self.mutability_help(hir.HDeref(src.pointee, h.span, h)))
+            return self.coerce(h, ty)
+        if not self.shared_reborrow(h, ty):
+            h = self.use_value(h)
+        return self.coerce(h, ty)
+
+    def check_reflect_satisfies(self, e: ast.Call, callee: ast.Field, t: T.Type | None,
+                                operand: hir.HExpr | None) -> hir.HExpr:
+        """``T.satisfies(I) bool`` (spec 3.2, 3.5; decisions D-198):
+        comptime-known for every type, from the memoized ``satisfies``; ``I``
+        must be an interface (N005).  On a constrained type parameter in a
+        definition check it is true when the opaque rule proves it, else
+        known per instance (an opaque value); in comptime code over a type
+        that code computes it is evaluated when the code runs."""
+        if len(e.args) != 1:
+            self.error("T002", f"`satisfies` takes one argument (an interface) but {len(e.args)} "
+                       f"{'was' if len(e.args) == 1 else 'were'} given", e.span, label="expected `T.satisfies(I)`")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        a = e.args[0]
+        it_t = self.c.eval_constraint_type(a, self.owner, self.scope)
+        if is_err(it_t):
+            return self.err_expr(e.span)
+        if not isinstance(it_t, T.InterfaceType):
+            self.c.report_not_interface(it_t, a.span, "satisfies")
+            return self.err_expr(e.span)
+        if t is None:
+            if operand is None:
+                return self.err_expr(e.span)
+            arg = hir.HTypeValue(T.TYPE, a.span, it_t)
+            return hir.HReflect(T.BOOL, e.span, "satisfies", operand, arg, self.c.scope)
+        if is_err(t):
+            return self.err_expr(e.span)
+        cons = T.constraint_of(t)
+        if cons is None and is_opaque(t):
+            return hir.HOpaque(T.BOOL, e.span)  # the pre-check: each instance knows (D-148)
+        if T.contains_param(t) and cons is None:
+            return hir.HOpaque(T.BOOL, e.span)
+        mism = self.c.satisfies(t, it_t)
+        if cons is not None and len(mism) == 0 and self.c.opaque_proves(t, cons, it_t):
+            return hir.HBoolLit(T.BOOL, e.span, True)
+        if cons is not None:
+            return hir.HOpaque(T.BOOL, e.span)  # decided per instance (D-198)
+        answer = len(mism) == 0
+        self.c.reflect_uses.append((callee.name_span, t, "satisfies", "true" if answer else "false"))
+        return hir.HBoolLit(T.BOOL, e.span, answer)
+
     def check_is_numeric(self, e: ast.Call, callee: ast.Field, cur: hir.HExpr, st: T.Type) -> hir.HExpr:
         """``kind.is_numeric()`` on a ``TypeKind`` (spec 9.4; decisions
         D-154): true for ``Int``, ``Float``, ``ComptimeInt``,
@@ -13058,7 +15400,11 @@ class BodyChecker:
         if cond == "error":
             return self.err_expr(e.span)
         if cond == "unknown":
-            return self.check_unknown_if(e, expected, alt_opt)
+            # A condition the pre-check (or a constrained generic's
+            # definition check: `W.BUFFERED`, `T.satisfies(J)`) cannot know
+            # checks both branches; in the branch where `P.satisfies(J)`
+            # holds, `P` has `J`'s members too (phase 4g, decisions D-199).
+            return self.check_unknown_if(e, expected, alt_opt, self.narrowings(e.cond))
         branch: ast.Expr | None = e.then
         if cond == "false":
             branch = e.else_
@@ -13087,17 +15433,26 @@ class BodyChecker:
             return "true"
         return "false"
 
-    def check_unknown_if(self, e: ast.If, expected: T.Type | None, alt_opt: T.Type | None) -> hir.HExpr:
+    def check_unknown_if(self, e: ast.If, expected: T.Type | None, alt_opt: T.Type | None,
+                         narrow: list[tuple[T.ParamType, T.InterfaceType]] | None = None) -> hir.HExpr:
         """The generic pre-check of a `comptime if` whose condition depends
         on what it cannot know (``T.size``, ``T.kind_of``): both branches
         are checked, an ``HIf`` on an opaque condition, so the linearity
-        checker sees both paths (D-159)."""
+        checker sees both paths (D-159).  ``narrow``: the constrained
+        parameters the condition proves satisfy more interfaces in the
+        then-branch (``W.satisfies(J)``; decisions D-199)."""
         self.ct_unknown += 1
         els: hir.HExpr | None = None
+        n_before = len(self.narrowed)
+        if narrow is not None:
+            for pair in narrow:
+                self.narrowed.append(pair)
         if e.else_ is None:
             then = self.check_block(e.then, T.VOID)
         else:
             then = self.check_block(e.then, expected, alt_opt)
+        del self.narrowed[n_before:]
+        if e.else_ is not None:
             els = self.check_else(e.else_, expected, alt_opt)
         self.ct_unknown -= 1
         ty: T.Type = T.VOID
@@ -13147,6 +15502,8 @@ class BodyChecker:
         node = hir.HUnrolled(T.VOID, e.span, [], kw, [])
         status, elems, ety, is_enum = self.comptime_iterable(e)
         if status == "skip":
+            if self.defn_check:
+                self.defn_partial = True  # unrolled per instance (phase 4g, D-196)
             return hir.HBlock(T.VOID, e.span, [], None, e.body.end_span, False)
         if status != "ok":
             return self.err_expr(e.span)
@@ -13517,6 +15874,10 @@ class BodyChecker:
             for fi in e.fields:
                 self.expr_infer(fi.value)
             return self.err_expr(e.span)
+        if self.constrained_misuse(st, f"a struct literal `{source_text(e.ty.span)} {{ .. }}`", e.ty.span):
+            for fi in e.fields:
+                self.expr_infer(fi.value)
+            return self.err_expr(e.span)  # phase 4g (D-196)
         if not isinstance(st, T.StructType):
             self.error("T009", f"`{st}` is not a struct type", e.ty.span, label="not a struct")
             for fi in e.fields:
@@ -14000,6 +16361,9 @@ class BodyChecker:
             h = self.use_value(h)
         else:
             what = "`enumerate()` on" if is_enumerate else "over"
+            if self.constrained_misuse(closed_part(ty) if T.contains_closed_param(ty) else ty,
+                                       f"iterating over a value of type `{ty}`", h.span):
+                return self.failed_for(e)  # phase 4g (D-199)
             self.error("T001", f"cannot iterate {what} a value of type `{ty}`", h.span,
                        label="not an array, slice or range",
                        help="a `for` loop iterates over an integer range `a..b`, an array `[N]T` (by value), "
@@ -14413,8 +16777,11 @@ class BodyChecker:
             h = self.materialize(h, None)
             return [hir.HExprStmt(s.span, h)]
         if isinstance(s, ast.ConstStmt):
+            if s.decl.value is None:
+                return []  # parser recovery only
             init = unparen(s.decl.value)
-            if (isinstance(init, ast.StructType) or isinstance(init, ast.EnumType)) and self.in_comptime():
+            if (isinstance(init, ast.StructType) or isinstance(init, ast.EnumType)
+                    or isinstance(init, ast.InterfaceType)) and self.in_comptime():
                 # In comptime code (a type constructor's body) a local
                 # `const X = struct { .. }` is an immutable comptime local
                 # like `let X = struct { .. }`: a new type each evaluation
@@ -14436,9 +16803,14 @@ class BodyChecker:
         if not R.check_item_name(decl.name, decl.name_span, self.diags):
             return
         key = R.hkey(decl.name, decl.hygiene)  # hygienic like a binding (D-185)
+        assert decl.value is not None
         init = unparen(decl.value)
-        if isinstance(init, ast.StructType) or isinstance(init, ast.EnumType):
-            what = "struct" if isinstance(init, ast.StructType) else "enum"
+        if isinstance(init, ast.StructType) or isinstance(init, ast.EnumType) or isinstance(init, ast.InterfaceType):
+            what = "struct"
+            if isinstance(init, ast.EnumType):
+                what = "enum"
+            elif isinstance(init, ast.InterfaceType):
+                what = "interface"
             self.error("T015", f"{what} types in run-time code must be declared at module level (or in a struct "
                        "body)", init.span, label="in run-time code",
                        help=f"declare it with a module-level `const`, or make it in comptime code: a type "
@@ -14447,7 +16819,7 @@ class BodyChecker:
             self.scope.define(key, R.ConstValue("error", ERR))
             return
         if self.c.is_type_like(init, self.owner, self.scope):
-            t = self.eval_type(init)
+            t = self.c.eval_type_inner(init, self.owner, self.scope)  # an interface too (phase 4g)
             if is_err(t):
                 self.scope.define(key, R.ConstValue("error", ERR))
             else:
@@ -14674,6 +17046,11 @@ class BodyChecker:
             return hir.HPatWild(p.span, ty)
         if isinstance(p, ast.BindPat):
             return self.check_bind_pat(p, ty, mode)
+        if self.constrained_misuse(ty, "this pattern", p.span):
+            # Only a binding or `_` matches a constrained parameter's value:
+            # its shape is no member of the interface (phase 4g, D-196).
+            self.bind_error_names(p)
+            return hir.HPatWild(p.span, ERR)
         if isinstance(p, ast.StructPat):
             return self.check_struct_pattern(p, ty, mode)
         if isinstance(p, ast.TuplePat):
@@ -15321,6 +17698,8 @@ class BodyChecker:
             return self.err_expr(span)
         vt = v.ty
         ret = self.hfn.ret
+        if self.constrained_misuse(vt, "`?`", q_span):
+            return self.err_expr(span)  # phase 4g (D-196)
         if self.precheck and is_opaque(vt):
             return self.opaque_try(v, q_span, span)
         widen = False
@@ -15476,6 +17855,9 @@ class BodyChecker:
             self.check_unreached_alt(e.rhs)
             return self.err_expr(e.span)
         vt = v.ty
+        if self.constrained_misuse(vt, "`??`", op_span):
+            self.check_unreached_alt(e.rhs)
+            return self.err_expr(e.span)  # phase 4g (D-196)
         if self.precheck and is_opaque(vt):
             return self.opaque_coalesce(e, v, op_span)
         if not T.is_option(vt):

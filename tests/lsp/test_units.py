@@ -706,7 +706,8 @@ class GenericsTest(unittest.TestCase):
 
     def test_type_parameter_tokens(self):
         legend = self.features.semantic_legend()["tokenTypes"]
-        self.assertEqual(legend[-1], "typeParameter")  # appended: older indices unchanged
+        self.assertEqual(legend.index("typeParameter"), 11)  # appended: older indices unchanged
+        self.assertEqual(legend[-1], "interface")  # phase 4g appended after it
         self.assertEqual(legend.index("operator"), 10)
         tp = legend.index("typeParameter")
         data = self.features.semantic_tokens(self.idx, self.li)["data"]
@@ -949,3 +950,59 @@ class QuoteIndexTest(unittest.TestCase):
         text = QUOTE.replace("let t: Tokens = quote { a b }", "let t: Tokens = quote { a b }\n    let p = t.parse(.")
         at = text.index("parse(.") + 7
         self.assertEqual(self.complete(text, at)[:2], ["Expr", "Stmt"])
+
+
+
+INTERFACES = """\
+const Reader = interface { fn read(self: &mut Self) u8 }
+const Writer = interface {
+    const N: usize = 1
+    fn write(self: &mut Self, b: u8) u32
+    fn twice(self: &mut Self, b: u8) u32 { self.write(b) +% self.write(b) }
+}
+const Stream = interface { Reader, Writer }
+fn go(comptime S: Stream, s: &mut S) u32 { s.twice(s.read()) }
+pub fn main() i32 { 0 }
+"""
+
+
+class InterfaceIndexTest(unittest.TestCase):
+    """Phase 4g (decisions D-194): an interface def (kind "interface") with
+    member defs for its methods, defaults and constants, references for the
+    embedded names, embedded members reached through the embedding one, and
+    constrained parameters."""
+
+    def setUp(self):
+        self.a = analysis.analyze("i.charmi", INTERFACES)
+        self.idx = index.build_index(self.a)
+
+    def test_defs_members_and_embeds(self):
+        self.assertEqual(self.idx.errors, [])
+        w = self.idx.module_scope["Writer"]
+        self.assertEqual(w.kind, "interface")
+        self.assertEqual([(m.kind, m.name) for m in w.children],
+                         [("assoc_const", "N"), ("method", "write"), ("method", "twice")])
+        st = self.idx.module_scope["Stream"]
+        self.assertEqual([e.name for e in st.embed_defs], ["Reader", "Writer"])
+        self.assertEqual([m.name for m in self.idx.all_members(st)], ["read", "N", "write", "twice"])
+        self.assertIs(self.idx.member_lookup(st, "twice"), w.members["twice"])
+        # `Reader, Writer` in `Stream` are references to the interfaces.
+        at = INTERFACES.index("Reader, Writer")
+        o = self.idx.occurrence_at(at)
+        self.assertIsNotNone(o)
+        assert o is not None
+        self.assertIs(o.defn, self.idx.module_scope["Reader"])
+
+    def test_constrained_parameter_members(self):
+        at = INTERFACES.index("twice(s.read")
+        o = self.idx.occurrence_at(at)
+        assert o is not None
+        self.assertIs(o.defn, self.idx.module_scope["Writer"].members["twice"])
+        at = INTERFACES.index("read())")
+        o = self.idx.occurrence_at(at)
+        assert o is not None
+        self.assertIs(o.defn, self.idx.module_scope["Reader"].members["read"])
+        sp = INTERFACES.index("S: Stream")
+        o = self.idx.occurrence_at(sp)
+        assert o is not None
+        self.assertIs(o.defn.constraint, self.idx.module_scope["Stream"])

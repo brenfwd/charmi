@@ -52,6 +52,9 @@ source text
       # values evaluated by comptime.py over macros.py's value model
       # phase 4f (D-180..D-189): raw `{ ... }` arguments converted per
       # parameter, macro calls expanded in place (see "Macros" below)
+      # phase 4g (D-191..D-199): interfaces -- member tables, satisfaction,
+      # constrained generics checked at their definition, default-method
+      # instances (see "Sema", Phase 4g)
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
@@ -143,7 +146,9 @@ emitted. The **line** of the primary span is part of the test contract
 | C001 (phase 4a) | sema (comptime.py `Evaluator.ev_call` / `linear_value`; `Checker.finish_comptime` for a linear result) | the extern call, or the expression creating a linear value (a literal, a call returning one), when it executes; a top-level evaluation of a linear type: its site.  Secondary labels: each comptime call site, innermost first (at most 10, then a note "... N more frames"), and the top-level evaluation site (D-136, D-139) |
 | C002 (phase 4a; type size 4b, D-153) | sema (comptime.py `Evaluator.tick` / `charge` / `reserve` / `hold` / `call_function` / `eval` / `ev_type_op`; `Checker.instantiate`, `bounded_type`, `type_too_large`) | the loop keyword or call that exceeded the eval quota, the read or `[x] ** n` whose copying work exceeded it, the call nesting deeper than 1,000 frames, the expression nesting deeper than `MAX_EVAL_DEPTH` levels, the expression exceeding the memory bound (also a literal bigger than it, or a temporary held while its siblings are evaluated), with the frame labels; the call that would make the 129th nested instantiation, with notes naming the chain (D-141, D-142, D-144); the type expression, comptime type argument or type built at compile time with more than `types.MAX_TYPE_PARTS` parts (D-153) |
 | C008 (phase 4a) | sema (`BodyChecker.report_runtime_value`, `runtime_type`, `runtime_value_hir`, `const_to_expr`, `check_comptime_builtin`, `topic_ref`, the parameters in `declare_fn_in_module`; comptime.py for a pointer `@bit_cast`) | the run-time local / parameter / capture / `_` read in comptime code (labels at its declaration and at the comptime parameter; a comptime argument that comptime code computes: "not known when this call is checked"), an earlier run-time parameter in a signature's type, the comptime-only type in a run-time position (also an inferred `let` / `var` type), the run-time call / `comptime` block / constant use whose value holds a comptime-only type, the allocator builtin in run-time code, the `@bit_cast` (D-139, D-144) |
-| C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) |
+| C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) -- except in a full definition check of a constrained generic, which keeps them as real errors and drops only its artefacts (`Diagnostic.artefact`, D-199) |
+| C005 (phase 4g) | sema (`Checker.require_satisfies` from `check_template_call` and `BodyChecker.check_iface_call`; `Checker.add_member` / `check_own_member` while an interface is built) | the comptime type argument (`File` in `greet(File, &mut f)`, also a constrained type constructor's, and the inner call of an instance, with its instance note), the `I.m(x)` receiver; one note per member missing or different, in member-table order, labels "required here" at the interface member and "declared here" at the type's member (or its declaration).  At the interface: the later conflicting member (its name, or the embedding entry that brings it) with a label "first declared here" at the earlier one; the method without a receiver, the `comptime` parameter, the constant without a type (D-192, D-193, D-195) |
+| C006 (phase 4g) | sema (`Checker.report_c006`, from the definition check of a constrained generic, a constrained type constructor's member or a default method: `BodyChecker.constrained_method_call`, `constrained_assoc_call`, `constrained_assoc_value`, `constrained_misuse`, `closed_mismatch`, `Checker.param_assoc_type`; `default_const_value`) | the member name (`flush` in `w.flush()`, `MAX` in `W.MAX`, a field's name), the operator token, the struct literal's type, the pattern, the `as`, the index, the `?` / `??`, the `*`, the callee, the iterable; the value used as another type (a condition, an argument, `let y: u32 = x`); a `Self` in a default constant's value; label "not a member of `Writer`" (or "`S.Item` has no members", "a method, used as a value"), once per span (D-196, D-197, D-199) |
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
 | M004 (phase 4e) | sema (`BodyChecker.quote_splice` / `report_bad_splice`, `quote_repeat`, `check_intrinsic_call`) and comptime.py (`Evaluator.emit_repeat`, `meta_lit`, `meta_ast_binary`, `meta_ast_field`) | the `$x` splice of a value that is not code (an integer, bool, string, `type`, struct, a slice outside `$( ... )*`), the `$(` of a repetition naming no slice or -- when evaluated -- over slices of different lengths (a note with both lengths, frame labels as for C009), the `std.meta.lit(..)` / `std.meta.ast.binary(..)` / `std.meta.ast.field(..)` call whose value has no literal / whose operator is not a binary one / whose name token is no identifier or decimal tuple index (D-172, D-173, D-176, D-179) |
@@ -316,6 +321,18 @@ An invisible parenthesis (`Token.invisible`, an `Ast(K)` splice) is never
 call parentheses in `parse_postfix`, and `is_struct_lit_type` looks
 through it, so `$P { x: 1 }` is a struct literal (D-179).  A function declared with `@intrinsic` may omit its body
 (`has_attr`, D-173).
+
+Phase 4g (D-191): `interface { ... }` is `Parser.parse_interface_type`
+(from `parse_primary`, and after attributes through `is_type_decl_start`):
+`ast.InterfaceType(embeds, decls, attrs)`.  `parse_interface_member` reads
+a member -- `parse_interface_fn` (a signature whose return type starts on
+its line, `extern_ret_follows`, then an optional body: a default method),
+`parse_interface_const` (`const NAME [: T] [= value]`; `ConstDecl.value`
+None for a required constant), or any expression (an embedded interface)
+-- and `interface_separator` wants `,` or a newline; a field, `pub` or an
+attribute on a member is S001 with recovery at the member
+(`attrs_before_member_ahead` tells attributes from a builtin call).  A
+body-less `fn` elsewhere is S001 at its name.
 
 Phase 2.1 (D-102..D-104): `package a.b` is parsed only as the first item
 (`Module.package`, `package_span`, `package_seg_spans`; elsewhere S008);
@@ -1023,6 +1040,101 @@ resolve can reject them with a helpful N009.
   `hir.HMetaValue` (`comptime.to_hir`).  `HProgram.comptime_fns` lists the
   comptime-only functions with a body and the instances of comptime-only
   templates, for tools (D-179).
+* Phase 4g (interfaces; D-191..D-199).  **Interface values**:
+  `Checker.create_interface` (from `compute_const`, `make_nominal`) makes a
+  `types.InterfaceType` -- nominal, a `type` value of kind `Interface`,
+  with `module`, `env`, `exported` / `package_exported` -- evaluates its
+  embeddings (`eval_constraint_type`, the `eval_type_inner` that returns
+  interfaces; N005 for a non-interface, T018 for a cycle) and builds its
+  member table (`build_members`, `add_member`: embedded tables first, a
+  diamond member once, then the own members; C005 for conflicts,
+  `check_own_member` for a missing receiver, a `comptime` parameter, an
+  untyped constant, `default_const_value` for a default constant, C006 for
+  `Self` in it).  `eval_type` reports N005 for an interface in any value
+  type (`report_interface_as_type`); `Checker.interfaces` lists them all.
+  **Signatures**: `member_sig(m, self_ty, quiet)` evaluates a member with
+  `Self` defined in a scope over the interface's `env`, in its module,
+  memoized per (declaration, interface, type) in `sig_memo` (`MemberSig`,
+  `same_as`; a failed quiet evaluation drops its errors,
+  `diagnostics.drop_errors_since`).  **Satisfaction**: `satisfies(t, I,
+  ms)` -> `list[Mismatch]` memoized per (interface, type, module) in
+  `satisfy_memo` (`satisfy_hits` for tests): `member_mismatch` for a struct
+  or enum (declared on demand, visibility from `ms`, the constant rule
+  `const_coerces`), `opaque_satisfies` / `opaque_proves` for a constrained
+  `ParamType`; `require_satisfies` reports C005 (real even in a definition
+  check: `begin_real`).  **Constraints**: `comptime_param_type` gives
+  (`type`, interface) for `comptime W: I`; `probe_constraints` /
+  `declared_constraint` set `FnSymbol.constrained` and
+  `ComptimeParam.constraint` (step 4, or on demand); `check_template_call`
+  checks the argument and puts the interface on its `ConstValue`
+  (`constraint`); `constraints_for(t, scope)` finds the interfaces a type
+  must satisfy where a scope is (an instance's, a default instance's
+  `Self`), which `BodyChecker.constrained_member`,
+  `check_assoc_visibility`, `Checker.constraint_requires` and
+  `default_type_member` use.  **Definition checks**:
+  `ensure_definition_checked` -> `definition_check_fn` /
+  `check_interface_defaults` -> `check_default_method` ->
+  `run_definition_check` (on `precheck_body`: C006 / C005 kept, C003s
+  after another error dropped, `FnSymbol.defn_failed` after an error, the
+  CIR not checked for a `HFunction.defn_partial` body -- a `comptime for`
+  over an unknown iterable).  A constrained type constructor, `pub` or not,
+  is checked by `precheck_constructor(sym, True)` (every member); a `pub`
+  interface constructor's defaults by `precheck_constructor` too, with its
+  type parameters opaque (`check_default_method(.., env_linear, ..)`);
+  `ensure_default_checked` checks a default before its first instance, and
+  an interface made by a pre-check (`InterfaceType.precheck_only`) has no
+  defaults checked of its own; `FnSymbol.late_constraint` (`comptime S:
+  Sink(T)`) asks `definition_check_fn` to evaluate the constraint.  **Full
+  checks** (D-199): when every comptime parameter is a constrained type
+  (`all_params_constrained`, the binds of `definition_check_fn`, always for
+  a default method of a real interface), `precheck_errors(.., full=True)`
+  keeps every error the check finds as a real one, except the artefacts
+  of values it does not know (`Diagnostic.artefact`, reported while
+  `Diagnostics.artefact_depth` is positive: `finish_comptime` evaluating an
+  `HOpaque`, the C008 of `check_template_call`), which are dropped (the CIR
+  is then not checked).  **Closed parameters**: `types.is_closed_param` --
+  a constrained `ParamType` or an opaque `W.Item` (`item_param`, linear
+  unless `free_items` holds it: a leading `comptime assert_free(W.Item)`,
+  `note_free_items`) -- is never duck-typed: `constrained_misuse` reports
+  C006 for operators (also `unify_operands`), fields, literals, patterns,
+  casts, indexing, `?`, `??`, `*w`, `w(x)`, `for x in w` and member calls
+  of an item; `BodyChecker.closed_mismatch` (from `coerce` and
+  `index_operand`) reports C006 for a value that would coerce to another
+  type (`types.contains_closed_param` / `contains_open_param`).  In the
+  body a constrained `ParamType` value has only its interface's members --
+  and those of `J` in the branch of `comptime if P.satisfies(J)`
+  (`narrowings`, `BodyChecker.narrowed`, `param_member`, `narrow_proves`):
+  `constrained_method_call` / `constrained_assoc_call` call
+  `member_stub_call` (an `HCall` to `Checker.member_stub`, a body-less
+  `HFunction` of the member's signature), `constrained_assoc_value` gives
+  an `HOpaque` of the constant's type (or the opaque item type); an unknown
+  `comptime if` checks both branches (`check_unknown_if`).  A member
+  signature that needs a per-type value with an opaque `Self` (`[Self.N]u8`)
+  is no error at the interface (`member_sig` -> `sig_unknown`,
+  `sig_known_per_type`).  **Bindings** (D-199): each constrained use a
+  definition check resolves is recorded in `Checker.member_bindings` under
+  (the generic or default template -- `binding_key`, 0 for a constructor's
+  members --, the use's AST node) as a `MemberBinding` (member, the
+  parameter's scope key, receiver dereferences, narrowed?);
+  `BodyChecker.record_key` / `lookup_key` select the recording check and
+  the instances, and `find_binding` / `bound_method_call` /
+  `bound_assoc_call` / `bound_assoc_value` resolve the use in an instance
+  to the bound type's own member, else the member's default, before any
+  built-in method (an associated constant coerced to the member's type);
+  the type-based `constrained_member` is only the fallback of an unbound
+  use.  **Defaults and explicit calls**: `default_instance(m, t, span)`
+  makes one instance per (default declaration, interface, type)
+  (`default_instances`, a template per default `default_template`; link
+  name `charmi.Writer.write_all(File)`, appended to `instance_order`; none
+  after its definition check failed), called by `default_method_call`, the
+  bindings and the `check_assoc_call` / `check_assoc_value` fallbacks;
+  `check_iface_call` is `I.m(x, ..)` (`receiver_arg`; its argument count
+  includes the receiver, `count_receiver`); `default_method_help` is
+  N004's help.
+  **Reflection**: `check_reflect_satisfies` (`T.satisfies(I)`; `HReflect`
+  "satisfies" for a computed type, `reflect_dynamic`); `Checker.reflect`
+  answers only `name` / `kind_of` for an interface.  For tools:
+  `Checker.iface_uses` (member uses).
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).

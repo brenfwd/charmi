@@ -177,7 +177,7 @@ def can_start_expr(tok: Token) -> bool:
         return tok.text in (
             "true", "false", "null", "not", "try", "if", "match", "while", "for",
             "loop", "break", "continue", "return", "comptime", "unsafe", "fn",
-            "struct", "enum", "union", "linear", "quote", "type", "extern",
+            "struct", "enum", "union", "linear", "quote", "type", "extern", "interface",
         )
     if k == "punct":
         return tok.text in ("-", "*", "**", "&", "~", "?", "??", "!", "(", "[", "{", ".")
@@ -190,7 +190,7 @@ def starts_type(tok: Token) -> bool:
     if k == "ident" or k == "builtin":
         return True
     if k == "kw":
-        return tok.text in ("fn", "struct", "enum", "union", "linear", "type", "extern")
+        return tok.text in ("fn", "struct", "enum", "union", "linear", "type", "extern", "interface")
     if k == "punct":
         # `**` is deliberately absent: `[0] ** 4096` is array repetition.
         # `??` is a type start (`[2]??u8`): an array literal is never an
@@ -200,7 +200,8 @@ def starts_type(tok: Token) -> bool:
 
 
 def is_type_decl_start(tok: Token) -> bool:
-    return tok_is(tok, "struct") or tok_is(tok, "enum") or tok_is(tok, "union") or tok_is(tok, "linear")
+    return (tok_is(tok, "struct") or tok_is(tok, "enum") or tok_is(tok, "union") or tok_is(tok, "linear")
+            or tok_is(tok, "interface"))
 
 
 def pub_destructure_len(tokens: list[Token], j: int) -> int:
@@ -1009,6 +1010,13 @@ class Parser:
                 ret = self.parse_type()
             if not self.at("{") and has_attr(attrs, "intrinsic"):
                 body = None  # `@intrinsic("...")`: the compiler implements it (std only, D-173)
+            elif not self.at("{"):
+                # Only an interface's method signatures (spec 3.5) and extern
+                # fns are declared without a body (phase 4g, decisions D-191).
+                self.fail(f"`{name_tok.text}` has no body: expected `{{`, found {describe(self.cur())}",
+                          "S001", name_tok.span, label="no body",
+                          help="every function needs a body; a signature without one is only allowed for an "
+                               "`interface` method or inside `extern \"c\" { ... }` (spec 3.5, 7.2)")
             else:
                 body = self.parse_block()
         return ast.FnDecl(
@@ -1719,6 +1727,8 @@ class Parser:
                 self.fail_expected("`(` (function type) or `|` (closure) after `fn`")
             if w == "struct" or w == "enum" or w == "union" or w == "linear":
                 return self.parse_type_decl_expr(start, [])
+            if w == "interface":
+                return self.parse_interface_type(start, [])
             if pub_destructure_len(self.tokens, self.pos) > 0:
                 return self.parse_type_decl_expr(start, [])
             if w == "quote":
@@ -2106,7 +2116,9 @@ class Parser:
 
     def parse_type_decl_expr(self, start: int, attrs: list[ast.Attribute]) -> ast.Expr:
         """``[attrs] [pub destructure | pub(package) destructure] [linear]
-        struct|enum|union { ... }``."""
+        struct|enum|union { ... }``, or ``[attrs] interface { ... }``."""
+        if self.at("interface"):
+            return self.parse_interface_type(start, attrs)
         pub_destructure = False
         package_destructure = False
         n = pub_destructure_len(self.tokens, self.pos)
@@ -2163,6 +2175,133 @@ class Parser:
             return ast.UnionType(span=self.span_from(start), fields=fields3, decls=decls3, attrs=attrs)
         self.fail_expected("`struct` or `enum` after `linear`")
         raise ParseError()  # not reached
+
+    def parse_interface_type(self, start: int, attrs: list[ast.Attribute]) -> ast.InterfaceType:
+        """``[attrs] interface { member* }`` (spec 3.5; phase 4g, decisions
+        D-191).  Members, in any order, separated by ``,`` or a newline:
+        method signatures (``fn name(params) [Ret]``, the return type on
+        the signature's line, as for an extern fn), default methods (a
+        signature followed by a body), associated constants (``const NAME:
+        T [= value]``) and embedded interfaces (any comptime expression).  A
+        field, ``pub`` or an attribute on a member is S001; the parser
+        recovers at the next member."""
+        self.expect("interface")
+        self.expect("{")
+        saved = self.nl_sensitive
+        self.nl_sensitive = True
+        embeds: list[ast.Expr] = []
+        decls: list[ast.Item] = []
+        while not self.at("}") and not self.at_eof():
+            start_pos = self.pos
+            mark = len(self.open_stack)
+            try:
+                self.parse_interface_member(embeds, decls)
+            except ParseError:
+                self.recover(start_pos, mark, "member")
+        self.expect_close("}")
+        self.nl_sensitive = saved
+        return ast.InterfaceType(span=self.span_from(start), embeds=embeds, decls=decls, attrs=attrs)
+
+    def parse_interface_member(self, embeds: list[ast.Expr], decls: list[ast.Item]) -> None:
+        first = self.cur()
+        mstart = first.span.start
+        doc = first.doc
+        if first.kind == "builtin" and self.attrs_before_member_ahead():
+            attrs = self.parse_attributes()
+            self.fail("attributes are not allowed on interface members", "S001", attrs[0].span,
+                      label="not allowed here")
+        if self.at("pub"):
+            pub_tok = self.cur()
+            self.parse_visibility()
+            self.fail("interface members cannot be `pub`: they take the interface's visibility", "S001",
+                      pub_tok.span, label="remove this",
+                      help="make the interface itself `pub` (`pub const Writer = interface { ... }`; spec 3.5, "
+                           "decisions D-191)")
+        t = self.cur()
+        if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
+            decls.append(self.parse_interface_fn(mstart, doc))
+        elif self.at("const"):
+            decls.append(self.parse_interface_const(mstart, doc))
+        elif t.kind == "ident" and tok_is(self.peek(1), ":"):
+            self.fail("an interface has no fields", "S001", t.span, label="a field",
+                      help="declare a method (`fn name(self: &Self) T`) or an associated constant "
+                           "(`const NAME: T`) instead (spec 3.5)")
+        elif can_start_expr(t) and not tok_is(t, "{"):
+            embeds.append(self.parse_expr(0, True))  # an embedded interface
+        else:
+            self.fail_expected("an interface member (`fn`, `const` or an embedded interface)")
+        self.interface_separator()
+
+    def attrs_before_member_ahead(self) -> bool:
+        """At a builtin token in an interface body: an attribute run
+        followed by a member keyword (``@inline fn ..``, ``@x(1) const ..``),
+        not a builtin call starting an embedded entry."""
+        j = self.pos
+        while self.tokens[j].kind == "builtin":
+            j += 1
+            if tok_is(self.tokens[j], "("):
+                depth = 0
+                while True:
+                    tj = self.tokens[j]
+                    if tj.kind == "eof":
+                        return False
+                    if tok_is(tj, "(") or tok_is(tj, "[") or tok_is(tj, "{"):
+                        depth += 1
+                    elif tok_is(tj, ")") or tok_is(tj, "]") or tok_is(tj, "}"):
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+        t = self.tokens[j]
+        return tok_is(t, "fn") or tok_is(t, "const") or tok_is(t, "unsafe") or tok_is(t, "pub")
+
+    def interface_separator(self) -> None:
+        """Interface members are separated by `,` or a newline (spec 3.5)."""
+        if self.accept(","):
+            return
+        if self.at("}") or self.at_eof():
+            return
+        if self.cur().nl_before:
+            return
+        self.fail_expected("`,` or a new line after an interface member")
+
+    def parse_interface_fn(self, start: int, doc: str | None) -> ast.FnDecl:
+        """A method signature, or a default method when a body follows.
+        The return type starts on the signature's line (``fn flush(self:
+        &mut Self)`` followed by a line starting with ``fn`` is two
+        members)."""
+        is_unsafe = False
+        unsafe_span: Span | None = None
+        if self.at("unsafe"):
+            unsafe_span = self.advance().span
+            is_unsafe = True
+        self.expect("fn")
+        name_tok = self.expect_ident("method name")
+        params, _variadic = self.parse_params(False)
+        ret: ast.Expr | None = None
+        if not self.at("{") and self.extern_ret_follows():
+            ret = self.parse_type()
+        body: ast.Block | None = None
+        if self.at("{"):
+            body = self.parse_block()
+        return ast.FnDecl(span=self.span_from(start), is_pub=False, attrs=[], doc=doc, name=name_tok.text,
+                          name_span=name_tok.span, params=params, ret=ret, body=body, is_unsafe=is_unsafe,
+                          unsafe_span=unsafe_span)
+
+    def parse_interface_const(self, start: int, doc: str | None) -> ast.ConstDecl:
+        """``const NAME [: T] [= value]``: a required associated constant
+        without a value, one with a default with it."""
+        self.expect("const")
+        name_tok = self.expect_ident("constant name")
+        ty: ast.Expr | None = None
+        if self.accept(":"):
+            ty = self.parse_type()
+        value: ast.Expr | None = None
+        if self.accept("="):
+            value = self.parse_expr(0, False)
+        return ast.ConstDecl(span=self.span_from(start), is_pub=False, attrs=[], doc=doc, name=name_tok.text,
+                             name_span=name_tok.span, ty=ty, value=value)
 
     def parse_members(
         self,
@@ -2628,7 +2767,7 @@ def to_tree(node: object, spans: bool) -> object:
         t.extend(item_flags(node))
         t.extend(attrs_tree(node.attrs, spans))
         t.append(opt_tree(node.ty, spans))
-        t.append(to_tree(node.value, spans))
+        t.append(opt_tree(node.value, spans))
         return t
     if isinstance(node, ast.ImportDecl):
         if node.relative and len(node.path) > 0 and node.path[0] == "..":
@@ -2878,6 +3017,14 @@ def to_tree(node: object, spans: bool) -> object:
         t.extend(attrs_tree(node.attrs, spans))
         for fd in node.fields:
             t.append(to_tree(fd, spans))
+        for d in node.decls:
+            t.append(to_tree(d, spans))
+        return t
+    if isinstance(node, ast.InterfaceType):
+        t = [head("interface", node, spans)]
+        t.extend(attrs_tree(node.attrs, spans))
+        for em in node.embeds:
+            t.append(["embed", to_tree(em, spans)])
         for d in node.decls:
             t.append(to_tree(d, spans))
         return t

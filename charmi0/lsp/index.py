@@ -56,7 +56,7 @@ from .. import types as T
 from ..diagnostics import Span
 
 LOCAL_KINDS = ("param", "let", "var", "binding", "local_const")
-TYPE_KINDS = ("struct", "enum", "union")
+TYPE_KINDS = ("struct", "enum", "union", "interface")
 FN_KINDS = ("fn", "method", "assoc_fn", "extern_fn")
 VALUE_KINDS = LOCAL_KINDS + ("const", "assoc_const", "field", "variant")
 SCRAPE_DOC_KINDS = ("field", "variant", "item")
@@ -107,6 +107,11 @@ class Def:
         # Phase 4f (D-189): an item a macro generated under a name the macro
         # made; its range is the call's.
         self.generated = False
+        # Phase 4g (decisions D-194): an interface def's embedded interfaces
+        # (their members are its members too); a `comptime W: Writer`
+        # parameter's interface def.
+        self.embed_defs: list[Def] = []
+        self.constraint: "Def | None" = None
 
     @property
     def is_local(self) -> bool:
@@ -477,6 +482,39 @@ class Index:
             return None
         return o.defn
 
+    def member_lookup(self, tdef: Def | None, name: str, depth: int = 0) -> Def | None:
+        """The member ``name`` of a type def; an interface's embedded
+        interfaces' members are its own (phase 4g, depth-first)."""
+        if tdef is None or depth > 16:
+            return None
+        m = tdef.members.get(name)
+        if m is not None:
+            return m
+        for e in tdef.embed_defs:
+            m = self.member_lookup(e, name, depth + 1)
+            if m is not None:
+                return m
+        return None
+
+    def all_members(self, tdef: Def) -> list[Def]:
+        """The member defs of ``tdef`` in table order: an interface's
+        embedded interfaces' first (listing order, depth-first, each name
+        once), then its own (phase 4g, decisions D-192)."""
+        out: list[Def] = []
+        self.collect_members(tdef, out, set(), set(), 0)
+        return out
+
+    def collect_members(self, d: Def, out: list[Def], names: set[str], visited: set[int], depth: int) -> None:
+        if id(d) in visited or depth > 16:
+            return
+        visited.add(id(d))
+        for e in d.embed_defs:
+            self.collect_members(e, out, names, visited, depth + 1)
+        for m in d.children:
+            if m.name not in names and m.kind in ("method", "assoc_fn", "assoc_const", "field", "variant"):
+                names.add(m.name)
+                out.append(m)
+
     def type_def_of_expr(self, e: object, depth: int = 0) -> Def | None:
         """The struct/enum/union def a type expression denotes (through
         ``&``, ``&mut``, ``*``, ``*mut``, type aliases), or None."""
@@ -499,7 +537,7 @@ class Index:
                 return self.as_type_def(d, depth)
             base = self.type_def_of_expr(e.base, depth + 1)
             if base is not None:
-                return self.as_type_def(base.members.get(e.name), depth)
+                return self.as_type_def(self.member_lookup(base, e.name), depth)
         return None
 
     def as_type_def(self, d: Def | None, depth: int) -> Def | None:
@@ -507,6 +545,8 @@ class Index:
             return None
         if d.kind in TYPE_KINDS:
             return d
+        if d.constraint is not None:
+            return d.constraint  # `comptime W: Writer`: `W` has `Writer`'s members (phase 4g)
         if d.kind in ("const", "assoc_const", "local_const") and d.init_expr is not None:
             return self.type_def_of_expr(d.init_expr, depth + 1)  # `const P = Point`
         return None
@@ -567,7 +607,7 @@ class Index:
             if m is None:
                 base = self.expr_type_def(e.base, depth + 1)
                 if base is not None:
-                    m = base.members.get(e.name)
+                    m = self.member_lookup(base, e.name)
             return self.value_type_def(m, depth + 1)
         if isinstance(e, A.Call):
             callee = e.callee
@@ -1021,7 +1061,7 @@ class AstIndexer:
         self.pending.append(("fn", fn, d, owner))
 
     def declare_const(self, c: A.ConstDecl, parent: Def | None, owner: Def | None, top: bool) -> None:
-        val = unparen(c.value)
+        val = unparen(c.value)  # None for a required constant of an interface (phase 4g)
         kind = None
         if isinstance(val, A.StructType):
             kind = "struct"
@@ -1029,6 +1069,8 @@ class AstIndexer:
             kind = "enum"
         elif isinstance(val, A.UnionType):
             kind = "union"
+        elif isinstance(val, A.InterfaceType):
+            kind = "interface"  # its methods, defaults and constants are members (phase 4g)
         if kind is None:
             d = self.mk("assoc_const" if owner is not None else "const", c.name, c.name_span, c, parent, c.span)
             if d is None:
@@ -1080,6 +1122,13 @@ class AstIndexer:
             val, d = job[1], job[2]
             scope = Scope(None, d)
             self.walk_attrs(val, scope)
+            for em in getattr(val, "embeds", []) or []:
+                # An embedded interface: a reference to it, and its members
+                # are this interface's too (phase 4g).
+                self.walk_expr(em, scope)
+                ed = self.idx.type_def_of_expr(em)
+                if ed is not None and ed.kind == "interface" and d is not None and ed is not d:
+                    d.embed_defs.append(ed)
             for f in getattr(val, "fields", []) or []:
                 self.walk_expr(getattr(f, "ty", None), scope)
             for v in getattr(val, "variants", []) or []:
@@ -1121,6 +1170,10 @@ class AstIndexer:
                 pd.owner = owner
                 pd.visible_from = vis_from
                 pd.visible_to = vis_to
+                if p.is_comptime:
+                    cd = self.idx.type_def_of_expr(p.ty)
+                    if cd is not None and cd.kind == "interface":
+                        pd.constraint = cd  # `comptime W: Writer` (phase 4g)
                 scope.define(p.name, pd)
         self.walk_expr(fn.ret, scope)
         if body is not None:
@@ -1505,7 +1558,7 @@ class AstIndexer:
         of a type path, or a field / method of a value of known type."""
         tdef = self.idx.type_def_of_expr(e.base)
         if tdef is not None:
-            m = tdef.members.get(e.name)
+            m = self.idx.member_lookup(tdef, e.name)
             if m is not None:
                 return m
         base = unparen(e.base)
@@ -1515,7 +1568,7 @@ class AstIndexer:
                 return None  # unknown associated item of a known type
         vdef = self.idx.expr_type_def(e.base)
         if vdef is not None:
-            m = vdef.members.get(e.name)
+            m = self.idx.member_lookup(vdef, e.name)
             if m is not None and m.kind in ("field", "method", "assoc_fn", "assoc_const"):
                 return m
         return None

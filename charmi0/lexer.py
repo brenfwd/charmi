@@ -65,7 +65,7 @@ KEYWORDS: set[str] = {
     "if", "else", "while", "for", "in", "loop", "break", "continue", "return",
     "match", "comptime", "pub", "import", "package", "extern", "unsafe", "linear",
     "and", "or", "not", "true", "false", "null", "defer", "try", "as",
-    "quote",
+    "quote", "interface",
 }
 
 INT_SUFFIXES: set[str] = {

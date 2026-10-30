@@ -153,6 +153,11 @@ class Diagnostic:
     # C003 or drops it.  Real work the pre-check causes (a real instance, a
     # constant, a real type constructor's evaluation) reports outside it.
     precheck: bool = False
+    # Reported while ``Diagnostics.artefact_depth`` was positive (phase 4g,
+    # decisions D-196): an artefact of a comptime value the generic
+    # pre-check does not know (an ``HOpaque`` evaluated at compile time), so
+    # a full definition check drops it even though it keeps the rest.
+    artefact: bool = False
 
 
 # Registry of every error code.  Stages may only emit codes listed here; add
@@ -257,6 +262,10 @@ ERROR_CODES: dict[str, str] = {
     # D-164): `@embed_file` with a path that is not a string literal, is
     # malformed, leaves the source root, or names no readable regular file.
     "C004": "`@embed_file` path is not a literal, leaves its source root, or cannot be read",
+    # Phase 4g (spec 3.5, 6.2; decisions D-191..D-198): interfaces.  C007
+    # (a method not callable through a `dyn`) is 4h's.
+    "C005": "type does not satisfy an interface, or an interface declares conflicting members",
+    "C006": "constrained generic body uses a member its interface does not declare",
     # Phase 4 (docs/checklists/phase4a-comptime-eval.md): C008 / C009 are
     # 4a's (decisions D-139), C010 4b's `assert_free` (D-149), C011 4c's
     # `@compile_error`.
@@ -299,13 +308,16 @@ class Diagnostics:
     raises then).  ``instance_seen`` holds the errors reported in
     instances, by (code, file, span, message), for ``note_instance_errors``
     (decisions D-150).  ``precheck_depth``: while it is positive, what is
-    reported belongs to the generic pre-check (``Diagnostic.precheck``)."""
+    reported belongs to the generic pre-check (``Diagnostic.precheck``);
+    ``artefact_depth``: while it is positive, it is an artefact of a value
+    the pre-check does not know (``Diagnostic.artefact``, phase 4g)."""
 
     def __init__(self) -> None:
         self.items: list[Diagnostic] = []
         self.limit_suspended = 0
         self.instance_seen: dict[tuple, list] = {}
         self.precheck_depth = 0
+        self.artefact_depth = 0
 
     def error(
         self,
@@ -331,6 +343,7 @@ class Diagnostics:
             help=help,
         )
         d.precheck = self.precheck_depth > 0
+        d.artefact = d.precheck and self.artefact_depth > 0
         link_expansion(d)
         self.items.append(d)
         if self.limit_suspended == 0 and self.error_count() >= MAX_ERRORS:
@@ -503,7 +516,7 @@ def note_instance_errors(diags: Diagnostics, first: int, notes: list[str]) -> No
 
 
 def precheck_errors(diags: Diagnostics, first: int, fn_name: str, name_span: Span | None,
-                    params: list[str]) -> bool:
+                    params: list[str], full: bool = False) -> bool:
     """The diagnostics reported since ``diags.items[first]`` while
     pre-checking the generic ``fn_name`` (spec 6.2, decisions D-148): each
     linearity error (LINEARITY_CODES) becomes one C003 at its span naming
@@ -515,7 +528,11 @@ def precheck_errors(diags: Diagnostics, first: int, fn_name: str, name_span: Spa
     Only the diagnostics marked ``precheck`` are the pre-check's: the others
     come from real work it caused (a real instance -- even of this generic
     --, a constant, a real type constructor's evaluation) and stay as they
-    are."""
+    are.
+    ``full``: a full definition check of a constrained generic (phase 4g,
+    decisions D-196): its other errors are real (kept, no longer marked),
+    except the artefacts of values it does not know (``Diagnostic.
+    artefact``), which are dropped."""
     kept: list[Diagnostic] = []
     dropped = False
     names = ", ".join("`" + p + "`" for p in params)
@@ -542,12 +559,16 @@ def precheck_errors(diags: Diagnostics, first: int, fn_name: str, name_span: Spa
                 span=d.span,
                 label=d.label,
                 secondary=sec,
-                notes=[f"a `pub` generic is checked once with {names} treated as an unknown linear type, "
+                notes=[f"a `pub` or constrained generic is checked once with {names} treated as an unknown linear type, "
                        f"so that it works for every type argument (the rule broken is {d.code})"],
                 help=f"consume the value on every path, or begin the body with `comptime assert_free("
                      f"{first_param})` if the function only works for free types (spec 6.2, decisions D-148)",
             )
             kept.append(c)
+            dropped = True
+        elif full and not d.artefact:
+            d.precheck = False
+            kept.append(d)
             dropped = True
         else:
             dropped = True
@@ -598,6 +619,23 @@ def drop_precheck_errors(diags: Diagnostics, first: int) -> None:
     while i < len(diags.items):
         d = diags.items[i]
         if d.precheck and d.severity == "error":
+            found = diags.instance_seen.get(instance_key(d))
+            if found is not None and found[0] is d:
+                del diags.instance_seen[instance_key(d)]
+            del diags.items[i]
+            continue
+        i += 1
+
+
+def drop_errors_since(diags: Diagnostics, first: int) -> None:
+    """Drop every error reported since ``diags.items[first]`` (an
+    evaluation whose failure the caller reports its own way, such as an
+    interface member's signature evaluated for a satisfying type: phase 4g,
+    decisions D-193)."""
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        if d.severity == "error":
             found = diags.instance_seen.get(instance_key(d))
             if found is not None and found[0] is d:
                 del diags.instance_seen[instance_key(d)]

@@ -558,3 +558,165 @@ class GenericMessageFixTests(MessageTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InterfaceMessageTests(MessageTestCase):
+    """C005 / C006 wording, notes and labels (phase 4g, decisions D-192,
+    D-193, D-196, D-197)."""
+
+    WRITER = """
+const IoError = enum { Short }
+const Writer = interface {
+    const MAX: usize
+    fn write(self: &mut Self, buf: []u8) IoError!usize
+    fn flush(self: &mut Self) IoError!void
+    fn write_all(self: &mut Self, buf: []u8) IoError!void { Ok({}) }
+}
+fn greet(comptime W: Writer, w: &mut W) void {}
+"""
+
+    def test_several_mismatches_are_one_error_with_a_note_each(self):
+        d = self.only(self.WRITER + """
+const File = struct {
+    pub const MAX: u32 = 1
+    pub fn write(self: &File, buf: []u8) IoError!usize { Ok(0) }
+    pub fn write_all(self: &mut File, buf: []u8) void {}
+}
+pub fn main() i32 {
+    var f = File {}
+    greet(File, &mut f)
+    0
+}
+""", "C005")
+        self.assertIn("`File` does not satisfy the interface `Writer` (4 members missing or different)", d.message)
+        self.assertEqual(d.label, "the argument of `W` must satisfy `Writer`")
+        # One note per member, in member-table order.
+        self.assertEqual(d.notes, [
+            "`File.MAX` has type `u32`, `Writer` requires `const MAX: usize`",
+            "`write` takes `self: &File`, `Writer` requires `self: &mut Self`",
+            "missing method `fn flush(self: &mut Self) IoError!void`",
+            "`File.write_all` returns `void`, `Writer` requires `IoError!void` "
+            "(`fn write_all(self: &mut Self, buf: []u8) IoError!void`)",
+        ])
+        labels = [lab.message for lab in d.secondary]
+        self.assertEqual(labels.count("required here"), 4)
+        self.assertEqual(labels.count("declared here"), 3)
+
+    def test_conflict_at_the_interface_labels_the_earlier_member(self):
+        d = self.only("""
+const A = interface { fn f(self: &Self) u32 }
+const B = interface {
+    A
+    fn f(self: &Self) u64
+}
+pub fn main() i32 { 0 }
+""", "C005")
+        self.assertIn("interface `B` declares `f` twice with different signatures", d.message)
+        self.assertEqual(d.span.line, 5)
+        self.assertEqual([lab.message for lab in d.secondary], ["`f` first declared here"])
+        self.assertEqual(d.secondary[0].span.line, 2)
+
+    def test_c006_names_the_interface(self):
+        d = self.only("""
+const Writer = interface { fn write(self: &mut Self, b: u8) u32 }
+fn f(comptime W: Writer, w: &mut W) void { w.flush() }
+pub fn main() i32 { 0 }
+""", "C006")
+        self.assertEqual(d.message, "`flush` is not a member of `Writer`")
+        self.assertEqual(d.label, "not a member of `Writer`")
+        self.assertEqual(d.span.line, 3)
+
+    def test_default_method_help_on_a_concrete_type(self):
+        d = self.only("""
+const Writer = interface {
+    fn write(self: &mut Self, b: u8) u32
+    fn twice(self: &mut Self, b: u8) u32 { self.write(b) +% self.write(b) }
+}
+const File = struct { pub fn write(self: &mut File, b: u8) u32 { 1 } }
+pub fn main() i32 {
+    var f = File {}
+    let n = f.twice(1)
+    0
+}
+""", "N004")
+        self.assertIn("`twice` is a default method of `Writer`; call `Writer.twice(&mut f, ...)`", d.help)
+
+    def test_default_method_help_for_a_reference_receiver(self):
+        # The receiver is already a `&mut File`: no second borrow, and no
+        # `...` for a default without arguments (decisions D-199).
+        d = self.only("""
+const Wr = interface {
+    fn write(self: &mut Self, b: u8) u32
+    fn twice(self: &mut Self) u32 { self.write(1) +% self.write(1) }
+}
+const File = struct { pub fn write(self: &mut File, b: u8) u32 { 1 } }
+fn go(t: &mut File) u32 { t.twice() }
+pub fn main() i32 { 0 }
+""", "N004")
+        self.assertIn("call `Wr.twice(t)`", d.help)
+
+    def test_c006_wording_for_uses_that_are_no_member(self):
+        # A member used as a value is labelled as such; a value of a
+        # constrained type used as another type, and an opaque `S.Item`
+        # (decisions D-199).
+        d = self.only("""
+const Show = interface { fn id(self: &Self) u32 }
+fn f(comptime S: Show) u32 { let g = S.id
+ 0 }
+pub fn main() i32 { 0 }
+""", "C006")
+        self.assertEqual(d.message, "the method `Show.id` cannot be used as a value")
+        self.assertEqual(d.label, "a method, used as a value")
+        d = self.only("""
+const Any = interface {}
+fn f(comptime W: Any, x: W) bool {
+    comptime assert_free(W)
+    not x
+}
+pub fn main() i32 { 0 }
+""", "C006")
+        self.assertEqual(d.message, "mismatched types: expected `bool`, found a value of type `W`")
+        self.assertEqual(d.label, "expected `bool`, which is not a member of `Any`")
+        d = self.only("""
+const Src = interface { const Item: type, fn next(self: &mut Self) Self.Item }
+fn f(comptime S: Src, s: &mut S) u32 {
+    comptime assert_free(S.Item)
+    s.next().double()
+}
+pub fn main() i32 { 0 }
+""", "C006")
+        self.assertEqual(d.message, "`double` is not a member of `S.Item`")
+        self.assertEqual(d.label, "`S.Item` has no members")
+
+    def test_constant_notes(self):
+        d = self.only("""
+const Db = interface { const D: f64 }
+const Int = struct { pub const D = 16 }
+fn d(comptime T: Db) f64 { T.D }
+pub fn main() i32 {
+    let x = d(Int)
+    0
+}
+""", "C005")
+        self.assertEqual(d.notes, ["`Int.D` is the integer constant 16, which is no float (write `16.0`); `Db` "
+                                   "requires `const D: f64`"])
+
+    def test_return_type_on_the_next_line(self):
+        d = self.only("""
+const B = interface {
+    fn c(self: &Self)
+        u32
+}
+pub fn main() i32 { 0 }
+""", "N005")
+        self.assertIn("write `fn c(self: &Self) u32` on one line", d.help)
+
+    def test_interface_as_a_value_type(self):
+        d = self.only("""
+const Writer = interface { fn write(self: &mut Self, b: u8) u32 }
+fn f(w: &Writer) void {}
+pub fn main() i32 { 0 }
+""", "N005")
+        self.assertEqual(d.message, "`Writer` is an interface, not a type")
+        self.assertIn("comptime W: Writer", d.help)
+        self.assertIn("dyn Writer", d.help)

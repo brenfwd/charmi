@@ -50,6 +50,14 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   },
   Struct: { wrap: (s) => s + MAIN, full: true },
   Enum: { wrap: (s) => s + MAIN, full: false },
+  // Phase 4g: an interface with a default method, satisfied by a struct.
+  Interface: {
+    wrap: (s) =>
+      `${s}\n\nconst Buf = struct {\n    n: usize,\n    pub fn write(self: &mut Buf, bytes: []u8) usize { bytes.len }\n}\n` +
+      `fn twice(comptime W: Writer, w: &mut W) usize { w.write_twice("ab") }\n\n` +
+      `pub fn main() i32 {\n    var b = Buf { n: 0 }\n    let n = twice(Buf, &mut b)\n    0\n}\n`,
+    full: true,
+  },
   "Extern C block": { wrap: (s) => s + MAIN, full: true },
   Main: { wrap: (s) => s + "\n", full: true },
   "Hello world": { wrap: (s) => s + "\n", full: true },

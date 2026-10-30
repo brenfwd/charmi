@@ -105,10 +105,14 @@ class FnDecl(Item):
 
 @dataclass(eq=False)
 class ConstDecl(Item):
+    """``const NAME [: T] = value``.  ``value`` is None only for a required
+    associated constant of an interface (``const MAX: usize``, phase 4g,
+    spec 3.5); every consumer handles None."""
+
     name: str
     name_span: Span
     ty: "Expr | None"
-    value: "Expr"
+    value: "Expr | None"
     hygiene: int = 0  # as for ``FnDecl`` (phase 4f)
 
 
@@ -629,6 +633,23 @@ class UnionType(Expr):
     fields: list[FieldDecl]
     decls: list[Item]
     attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) union {...}`
+
+
+@dataclass(eq=False)
+class InterfaceType(Expr):
+    """``interface { ... }`` (spec 3.5; phase 4g, decisions D-191): the
+    members in source order.  ``embeds`` are the embedded interfaces (any
+    comptime expression: ``Reader``, ``io.Reader``, ``Sink(u8)``);
+    ``decls`` the method signatures (``FnDecl`` with ``body`` None), the
+    default methods (``FnDecl`` with a body) and the associated constants
+    (``ConstDecl``; ``value`` None for a required one), in declaration
+    order.  Members carry no visibility of their own: they take the
+    interface's."""
+
+    embeds: list[Expr]
+    decls: list[Item]
+    attrs: list[Attribute] = field(default_factory=list)
+    hygiene: int = 0  # as for ``StructType`` (phase 4f)
 
 
 @dataclass(eq=False)

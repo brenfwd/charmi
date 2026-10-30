@@ -93,6 +93,7 @@ def sample_types() -> dict[type, tuple[T.Type, str]]:
         T.EnumType: (et, "Enum"),
         T.MetaType: (T.TOKENS, "Code"),
         T.AstType: (T.ast_type("Expr"), "Code"),
+        T.InterfaceType: (T.InterfaceType(name="Writer"), "Interface"),
     }
 
 
@@ -119,7 +120,8 @@ class TypeKindTests(unittest.TestCase):
         self.assertEqual(reflect.kind_name(closure), "Struct")
         self.assertEqual(list(reflect.TYPE_KIND_NAMES),
                          ["Bool", "Int", "Float", "Void", "Never", "Type", "ComptimeInt", "ComptimeFloat", "Range",
-                          "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union", "Fn", "Code"])
+                          "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union", "Fn", "Code",
+                          "Interface"])
 
     def test_is_numeric(self):
         numeric = []

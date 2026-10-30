@@ -26,6 +26,7 @@ from .index import (FN_KINDS, IDENT_RE, LOCAL_KINDS, TYPE_KINDS, Def, Index, is_
 SEVERITY = {"error": 1, "warning": 2, "info": 3, "information": 3, "note": 3, "hint": 4, "help": 4}
 
 SK_FILE, SK_MODULE, SK_NAMESPACE, SK_CLASS, SK_METHOD = 1, 2, 3, 5, 6
+SK_INTERFACE = 11
 SK_FIELD, SK_FUNCTION, SK_VARIABLE, SK_CONSTANT = 8, 12, 13, 14
 SK_ENUM, SK_ENUM_MEMBER, SK_STRUCT, SK_EVENT = 10, 22, 23, 24
 
@@ -33,6 +34,7 @@ CK_TEXT, CK_METHOD, CK_FUNCTION, CK_FIELD, CK_VARIABLE = 1, 2, 3, 5, 6
 CK_MODULE, CK_KEYWORD, CK_SNIPPET = 9, 14, 15
 CK_ENUM, CK_CONSTANT, CK_STRUCT, CK_ENUM_MEMBER, CK_TYPE_PARAMETER = 13, 21, 22, 20, 25
 CK_PROPERTY = 10
+CK_INTERFACE = 8
 
 # Hovers list at most this many `comptime for` iterations (phase 4c).
 MAX_SHOWN_ITERATIONS = 8
@@ -152,7 +154,7 @@ def ast_kind_items() -> list[dict]:
 
 KIND_WORDS = {
     "fn": "function", "method": "method", "assoc_fn": "associated function",
-    "extern_fn": "extern function", "struct": "struct", "enum": "enum", "union": "union",
+    "extern_fn": "extern function", "struct": "struct", "enum": "enum", "union": "union", "interface": "interface",
     "field": "field", "variant": "variant", "const": "constant", "assoc_const": "associated constant",
     "param": "parameter", "let": "local", "var": "local (mutable)", "binding": "binding",
     "local_const": "local constant", "import": "import", "test": "test", "extern_block": "extern block",
@@ -306,7 +308,54 @@ def fn_signature(idx: Index, d: Def) -> str:
     return sig
 
 
+def interface_decl_text(idx: Index, d: Def, max_members: int = 24) -> str:
+    """An interface's hover (phase 4g, decisions D-194): its embedded
+    interfaces and its own members' signatures, defaults marked."""
+    val = unparen(getattr(d.node, "value", None))
+    head = ""
+    if getattr(d.node, "is_pub", False):
+        head = "pub "
+    lines = [f"{head}const {d.name} = interface {{"]
+    n = 0
+    for em in getattr(val, "embeds", []) or []:
+        n += 1
+        if n <= max_members:
+            lines.append(f"    {node_text(idx, em, 60) or '?'},")
+    for m in d.children:
+        if m.kind not in ("method", "assoc_fn", "assoc_const"):
+            continue
+        n += 1
+        if n > max_members:
+            continue
+        node = m.node
+        if m.kind == "assoc_const":
+            ty = node_text(idx, getattr(node, "ty", None), 60) or "?"
+            line = f"    const {m.name}: {ty}"
+            value = getattr(node, "value", None)
+            if value is not None:
+                line += " = " + (node_text(idx, value, 40) or "..") + "  // default"
+            lines.append(line)
+        else:
+            line = "    " + fn_signature(idx, m)
+            if getattr(node, "body", None) is not None:
+                line += " { .. }  // default"
+            lines.append(line)
+    if n > max_members:
+        lines.append(f"    // ... {n - max_members} more")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def interface_of_member(d: Def) -> Def | None:
+    """The interface def that declares ``d`` (a method or constant)."""
+    if d.owner is not None and d.owner.kind == "interface":
+        return d.owner
+    return None
+
+
 def type_decl_text(idx: Index, d: Def, max_members: int = 24) -> str:
+    if d.kind == "interface":
+        return interface_decl_text(idx, d, max_members)
     val = unparen(getattr(d.node, "value", None))
     head = ""
     if getattr(d.node, "is_pub", False):
@@ -400,6 +449,8 @@ def def_code(idx: Index, d: Def) -> str:
             return f"{owner}{d.name}({type_str(d.hir_type) or node_text(idx, d.type_expr, 60)})"
         return f"{owner}{d.name}"
     if is_type_param(d):
+        if d.constraint is not None:
+            return f"comptime {d.name}: {d.constraint.name}"  # a constrained parameter (phase 4g)
         return f"comptime {d.name}: type"  # phase 4b
     if k in ("param", "let", "var", "binding"):
         ty = value_type_text(idx, d)
@@ -415,9 +466,26 @@ def def_code(idx: Index, d: Def) -> str:
 def def_notes(idx: Index, d: Def) -> list[str]:
     notes: list[str] = []
     k = d.kind
-    if k in ("method", "assoc_fn", "assoc_const") and d.owner is not None:
+    iface = interface_of_member(d)
+    if k in ("method", "assoc_fn", "assoc_const") and iface is not None:
+        # An interface member (phase 4g): written with `Self`, the satisfying type.
+        has_default = getattr(d.node, "body", None) is not None or (
+            k == "assoc_const" and getattr(d.node, "value", None) is not None)
+        what = "method" if k != "assoc_const" else "associated constant"
+        if has_default:
+            notes.append(f"default {what} of the interface `{iface.name}` (a type's own `{d.name}` wins)")
+        else:
+            notes.append(f"required {what} of the interface `{iface.name}`")
+    elif k in ("method", "assoc_fn", "assoc_const") and d.owner is not None:
         notes.append(f"{KIND_WORDS[k]} of `{d.owner.name}`")
-    if k in TYPE_KINDS:
+    if k == "interface":
+        n = len(idx.all_members(d))
+        names = [e.name for e in d.embed_defs]
+        line = f"interface: {n} member{'' if n == 1 else 's'}; a type satisfies it by declaring them (spec 3.5)"
+        notes.append(line)
+        if names:
+            notes.append("embeds " + ", ".join(f"`{x}`" for x in names))
+    elif k in TYPE_KINDS:
         kind = kind_of(idx, d)
         declared = bool(getattr(unparen(getattr(d.node, "value", None)), "is_linear", False))
         if kind == "linear" and declared:
@@ -436,7 +504,10 @@ def def_notes(idx: Index, d: Def) -> list[str]:
     if k in LOCAL_KINDS or k == "field":
         if is_linear_type(d.hir_type):
             notes.append("linear value: must be consumed exactly once")
-        if is_type_param(d):
+        if is_type_param(d) and d.constraint is not None:
+            notes.append(f"type parameter satisfying `{d.constraint.name}`: in the body it has exactly "
+                         f"`{d.constraint.name}`'s members (spec 3.5)")
+        elif is_type_param(d):
             notes.append("type parameter: bound to a type argument in each instance (decisions D-145)")
         elif k == "param":
             notes.append("parameter")
@@ -1245,7 +1316,7 @@ def rename(idx: Index, li: LineIndex, uri: str, offset: int, new_name: str) -> d
 def symbol_kind(d: Def) -> int:
     return {
         "fn": SK_FUNCTION, "method": SK_METHOD, "assoc_fn": SK_FUNCTION, "extern_fn": SK_FUNCTION,
-        "struct": SK_STRUCT, "union": SK_STRUCT, "enum": SK_ENUM, "field": SK_FIELD,
+        "struct": SK_STRUCT, "union": SK_STRUCT, "enum": SK_ENUM, "field": SK_FIELD, "interface": SK_INTERFACE,
         "variant": SK_ENUM_MEMBER, "const": SK_CONSTANT, "assoc_const": SK_CONSTANT,
         "import": SK_MODULE, "extern_block": SK_NAMESPACE, "test": SK_EVENT,
     }.get(d.kind, SK_VARIABLE)
@@ -1257,6 +1328,8 @@ def symbol_detail(idx: Index, d: Def) -> str:
         sig = fn_signature(idx, d)
         i = sig.find("(")
         return squash(sig[i:], 100) if i >= 0 else ""
+    if k == "interface":
+        return "interface"
     if k in TYPE_KINDS:
         val = unparen(getattr(d.node, "value", None))
         word = k
@@ -1403,6 +1476,9 @@ class Target:
     def __init__(self, tdef: Def | None, is_type: bool):
         self.tdef = tdef
         self.is_type = is_type
+        # The chain names an interface itself (`Writer.`): only its methods
+        # follow (phase 4g).
+        self.iface_itself = False
 
 
 def receiver_meta_type(idx: Index, segs: list[Segment] | None, dot: int, offset: int) -> str:
@@ -1460,10 +1536,13 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
             return None
         if d.kind in TYPE_KINDS:
             cur = Target(d, True)
+            cur.iface_itself = d.kind == "interface"
         elif d.kind in ("const", "assoc_const", "local_const") and idx.as_type_def(d, 0) is not None:
             cur = Target(idx.as_type_def(d, 0), True)
         elif d.kind in FN_KINDS:
             return None
+        elif is_type_param(d) and d.constraint is not None:
+            cur = Target(d.constraint, True)  # `W.` for `comptime W: Writer`: its members (phase 4g)
         elif is_type_param(d):
             cur = Target(None, True)  # `T.` for `comptime T: type` (phase 4c)
         else:
@@ -1471,7 +1550,7 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
     i = 1
     while i < len(segs) and cur is not None and cur.tdef is not None:
         s = segs[i]
-        m = cur.tdef.members.get(s.name)
+        m = idx.member_lookup(cur.tdef, s.name)
         if m is None:
             return None
         if m.kind in FN_KINDS:
@@ -1486,12 +1565,22 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
     return cur
 
 
-def member_items(idx: Index, t: Target) -> list[dict]:
+def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict]:
     items = []
     d = t.tdef
     if d is None:
         return items
-    for m in d.children:
+    members = d.children
+    if d.kind == "interface":
+        # Embedded members too (phase 4g); after `Writer.` only its methods
+        # (`Writer.write_all(&mut f, ..)`; v1 has no `I.CONST`).
+        members = idx.all_members(d)
+        if iface_itself:
+            for m in members:
+                if m.kind == "method" or m.kind == "assoc_fn":
+                    items.append(completion_item(idx, m, CK_METHOD, "0"))
+            return items
+    for m in members:
         k = m.kind
         if t.is_type:
             if k == "field":
@@ -1559,7 +1648,7 @@ def completion_item(idx: Index, d: Def, kind: int, sort: str) -> dict:
 
 ITEM_COMPLETION_KIND = {
     "fn": CK_FUNCTION, "extern_fn": CK_FUNCTION, "struct": CK_STRUCT, "union": CK_STRUCT,
-    "enum": CK_ENUM, "const": CK_CONSTANT, "import": CK_MODULE,
+    "enum": CK_ENUM, "const": CK_CONSTANT, "import": CK_MODULE, "interface": CK_INTERFACE,
 }
 
 
@@ -1725,7 +1814,7 @@ def completion(idx: Index, offset: int) -> dict:
             return {"isIncomplete": False, "items": reflect_items(set())}
         if target is None or target.tdef is None:
             return {"isIncomplete": False, "items": []}
-        return {"isIncomplete": False, "items": member_items(idx, target)}
+        return {"isIncomplete": False, "items": member_items(idx, target, target.iface_itself and len(segs) == 1)}
     if prefix_start > 0 and text[prefix_start - 1] == "@":
         return {"isIncomplete": False, "items": builtin_items()}
     items: list[dict] = []
@@ -1922,7 +2011,7 @@ def other_line_index(f: object, cache: dict) -> LineIndex:
 
 
 TOKEN_TYPES = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
-               "enumMember", "function", "method", "operator", "typeParameter"]
+               "enumMember", "function", "method", "operator", "typeParameter", "interface"]
 TOKEN_MODIFIERS = ["declaration", "readonly", "linear", "mutable"]
 
 _TT = {name: i for i, name in enumerate(TOKEN_TYPES)}
@@ -1933,7 +2022,7 @@ KIND_TOKEN = {
     "fn": "function", "assoc_fn": "function", "extern_fn": "function", "method": "method",
     "param": "parameter", "let": "variable", "binding": "variable", "var": "variable",
     "local_const": "variable", "const": "variable", "assoc_const": "variable", "import": "namespace",
-    "module": "namespace",
+    "module": "namespace", "interface": "interface",
 }
 
 
@@ -1941,6 +2030,8 @@ def is_type_param(d: Def) -> bool:
     """A ``comptime T: type`` parameter (phase 4b, decisions D-145)."""
     if d.kind != "param":
         return False
+    if d.constraint is not None:
+        return True  # `comptime W: Writer` (phase 4g)
     node = d.node
     if not getattr(node, "is_comptime", False):
         return False

@@ -3730,7 +3730,8 @@ def type_key_into(out: list[str], t: T.Type, keys: TypeKeys) -> None:
         type_key_into(out, t.args[0], keys)
         out.append(")")
         return
-    if isinstance(t, T.StructType) or isinstance(t, T.EnumType) or isinstance(t, T.ParamType):
+    if (isinstance(t, T.StructType) or isinstance(t, T.EnumType) or isinstance(t, T.ParamType)
+            or isinstance(t, T.InterfaceType)):
         out.append("%" + str(keys.serial(t.uid)))
         return
     if isinstance(t, T.RangeType):

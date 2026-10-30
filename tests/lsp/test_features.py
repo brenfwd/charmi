@@ -1037,5 +1037,206 @@ class QuoteFeatureTest(unittest.TestCase):
         self.assertEqual(r[0]["range"]["start"], {"line": 0, "character": 16})
 
 
+# ---------------------------------------------------------------------------
+# Interfaces (phase 4g, spec 3.5; decisions D-191..D-198): hovers on an
+# interface, a constrained parameter and a member called in a constrained
+# body; definition from `w.write`, `W.BUFFERED`, `Writer.write_all` and an
+# embedded `Reader`; completion after `w.` / `W.` / `Writer.`; document
+# symbols (`SymbolKind.Interface`); the `interface` semantic token; C005's
+# notes and labels.
+
+
+def iface_hover_text(result) -> str:
+    if result is None:
+        return ""
+    c = result["contents"]
+    return c["value"] if isinstance(c, dict) else str(c)
+
+
+IFACE_PROGRAM = """\
+const IoError = enum { Short }
+
+/// Something bytes can be read from.
+const Reader = interface {
+    fn read(self: &mut Self, buf: []u8) IoError!usize
+}
+
+/// Something bytes can be written to.
+const Writer = interface {
+    const BUFFERED: bool = false
+    fn write(self: &mut Self, buf: []u8) IoError!usize
+    fn flush(self: &mut Self) IoError!void
+    fn write_all(self: &mut Self, buf: []u8) IoError!void {
+        _ = self.write(buf)?
+        Ok({})
+    }
+}
+
+const Stream = interface { Reader, Writer }
+
+const File = struct {
+    n: usize,
+    pub fn write(self: &mut File, buf: []u8) IoError!usize { Ok(buf.len) }
+    pub fn flush(self: &mut File) IoError!void { Ok({}) }
+    pub fn read(self: &mut File, buf: []u8) IoError!usize { Ok(0) }
+}
+
+fn greet(comptime W: Writer, w: &mut W) IoError!void {
+    w.write_all("hi")?
+    let b = W.BUFFERED
+    w.flush()
+}
+
+fn pump(comptime S: Stream, s: &mut S) IoError!usize {
+    var buf: [4]u8 = [0] ** 4
+    s.read(&mut buf)
+}
+
+pub fn main() i32 {
+    var f = File { n: 0 }
+    if greet(File, &mut f).is_err() { return 1 }
+    if Writer.write_all(&mut f, "x").is_err() { return 1 }
+    if pump(File, &mut f).is_err() { return 1 }
+    0
+}
+"""
+
+IFACE_BAD = """\
+const Writer = interface {
+    fn write(self: &mut Self, b: u8) u32
+    fn flush(self: &mut Self) void
+}
+const Console = struct {
+    pub fn write(self: &Console, b: u8) u32 { 1 }
+}
+fn use_it(comptime W: Writer, w: &mut W) void {}
+pub fn main() i32 {
+    var c = Console {}
+    use_it(Console, &mut c)
+    0
+}
+"""
+
+
+class InterfaceFeatureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.init = cls.c.initialize()
+        cls.uri = uri_for("ifaces.charmi")
+        cls.diags = cls.c.open(cls.uri, IFACE_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def at(self, needle: str, nth: int = 0, delta: int = 0) -> dict:
+        line, ch = find(IFACE_PROGRAM, needle, nth, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def hover(self, needle: str, nth: int = 0, delta: int = 0) -> str:
+        return iface_hover_text(self.c.request("textDocument/hover", self.at(needle, nth, delta)))
+
+    def definition_line(self, needle: str, nth: int = 0, delta: int = 0) -> int:
+        r = self.c.request("textDocument/definition", self.at(needle, nth, delta))
+        self.assertTrue(r, needle)
+        loc = r[0] if isinstance(r, list) else r
+        return loc["range"]["start"]["line"]
+
+    def line_of(self, needle: str) -> int:
+        return find(IFACE_PROGRAM, needle)[0]
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_on_an_interface(self):
+        h = self.hover("Writer = interface")
+        self.assertIn("const Writer = interface {", h)
+        self.assertIn("fn write(self: &mut Self, buf: []u8) IoError!usize", h)
+        self.assertIn("fn write_all(self: &mut Self, buf: []u8) IoError!void { .. }  // default", h)
+        self.assertIn("const BUFFERED: bool = false  // default", h)
+        self.assertIn("Something bytes can be written to.", h)
+        s = self.hover("Stream = interface")
+        self.assertIn("Reader,", s)
+        self.assertIn("embeds `Reader`, `Writer`", s)
+
+    def test_hover_on_a_constrained_parameter(self):
+        h = self.hover("W: Writer")
+        self.assertIn("comptime W: Writer", h)
+        self.assertIn("type parameter satisfying `Writer`", h)
+
+    def test_hover_on_a_member_in_a_constrained_body(self):
+        h = self.hover("write_all(\"hi\")")
+        self.assertIn("fn write_all(self: &mut Self, buf: []u8) IoError!void", h)
+        self.assertIn("default method of the interface `Writer`", h)
+        h2 = self.hover("flush()", 0)
+        self.assertIn("required method of the interface `Writer`", h2)
+
+    def test_definitions(self):
+        self.assertEqual(self.definition_line("write_all(\"hi\")"), self.line_of("fn write_all("))
+        self.assertEqual(self.definition_line("BUFFERED", 1), self.line_of("const BUFFERED"))
+        self.assertEqual(self.definition_line("write_all(&mut f"), self.line_of("fn write_all("))
+        self.assertEqual(self.definition_line("Reader, Writer }"), self.line_of("const Reader"))
+        # A member reached through an embedded interface.
+        self.assertEqual(self.definition_line("read(&mut buf"), self.line_of("fn read(self: &mut Self"))
+
+    def completion_labels(self, needle: str) -> list[str]:
+        r = self.c.request("textDocument/completion", self.at(needle))
+        return [i["label"] for i in r["items"]]
+
+    def test_completion_of_members(self):
+        after_w = self.completion_labels("write_all(\"hi\")")
+        for name in ("write", "flush", "write_all"):
+            self.assertIn(name, after_w)
+        after_t = self.completion_labels("BUFFERED\n")
+        self.assertIn("BUFFERED", after_t)
+        self.assertIn("write_all", after_t)
+        after_iface = self.completion_labels("write_all(&mut f")
+        self.assertIn("write_all", after_iface)
+        self.assertIn("flush", after_iface)
+        self.assertNotIn("BUFFERED", after_iface)  # v1 has no `I.CONST`
+        after_s = self.completion_labels("read(&mut buf")
+        for name in ("read", "write", "write_all"):
+            self.assertIn(name, after_s)  # embedded members too
+
+    def test_document_symbols(self):
+        r = self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": self.uri}})
+        by_name = {s["name"]: s for s in r}
+        self.assertEqual(by_name["Writer"]["kind"], 11)
+        kids = [k["name"] for k in by_name["Writer"].get("children", [])]
+        self.assertEqual(kids, ["BUFFERED", "write", "flush", "write_all"])
+
+    def test_semantic_token(self):
+        legend = self.init["capabilities"]["semanticTokensProvider"]["legend"]
+        types = legend["tokenTypes"]
+        self.assertEqual(types[-1], "interface")
+        self.assertEqual(types.index("typeParameter"), 11)  # older indices unchanged
+        r = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})
+        data = r["data"]
+        kinds = [data[i + 3] for i in range(0, len(data), 5)]
+        self.assertIn(types.index("interface"), kinds)
+
+
+class InterfaceDiagnosticsTest(unittest.TestCase):
+    def test_c005_notes_and_related_information(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("bad.charmi")
+            diags = c.open(uri, IFACE_BAD)
+            self.assertEqual([d["code"] for d in diags], ["C005"])
+            d = diags[0]
+            self.assertIn("`Console` does not satisfy the interface `Writer`", d["message"])
+            self.assertIn("missing method `fn flush(self: &mut Self) void`", d["message"])
+            self.assertIn("`write` takes `self: &Console`", d["message"])
+            labels = [ri["message"] for ri in d.get("relatedInformation", [])]
+            self.assertIn("required here", labels)
+            self.assertIn("declared here", labels)
+            self.assertEqual(d["range"]["start"]["line"], find(IFACE_BAD, "Console, &mut c")[0])
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

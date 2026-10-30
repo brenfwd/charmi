@@ -1,0 +1,150 @@
+// Phase 4g review (decisions D-199): comptime parts of constrained bodies.
+// An associated constant or `Self.size` passed as a comptime argument; a
+// constrained type constructor called from comptime code with a type that
+// code computes; interfaces made by macros using `Self`; `comptime
+// assert_free(S.Item)`; a `comptime if P.satisfies(J)` branch that uses
+// `J`'s members; a `pub` interface constructor whose default begins with
+// `comptime assert_free(T)`.
+// expect-output:
+// args: 28 16 8
+// dyn: 1
+// macro: 7 11
+// items: 42 9
+// narrow: 30 2
+// ctor: 6
+import std.meta
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+// A comptime argument from an associated constant or a reflection member
+// (finding 22: an internal error before).
+fn twice(comptime N: usize) usize { N *% 2 }
+const Sized = interface {
+    const N: usize
+    fn size2(self: &Self) usize { twice(Self.size) }
+}
+fn args(comptime W: Sized, w: &W) usize { twice(W.N) +% twice(W.size) +% 0 *% w.size2() }
+const Ten = struct {
+    pad: u32,
+    pub const N: usize = 10
+}
+fn defaults(comptime W: Sized, w: &W) usize { w.size2() }
+
+// A constrained type constructor called by comptime code with a type it
+// computes (finding 10).
+const Id = interface { fn id(self: &Self) u32 }
+fn Wrap(comptime T: Id) type {
+    return struct {
+        inner: T,
+        pub fn get(self: &Self) u32 { self.inner.id() }
+    }
+}
+const NoId = struct { x: u32 }
+const HasId = struct { pub fn id(self: &HasId) u32 { 1 } }
+fn Pick(comptime b: bool) type {
+    var t: type = HasId
+    if b { t = NoId }
+    return Wrap(t)
+}
+
+// Interfaces made by macros, their `Self` written in the quote (findings
+// 11, 27).
+fn iface(comptime t: Tokens) Tokens { quote { interface { fn id(self: &Self) u32 } } }
+const MId = iface { x }
+fn mk_iface(comptime name: Tokens, comptime k: Ast(.Expr)) Tokens {
+    let h = std.meta.gensym("Hidden")
+    quote {
+        const $h = interface {
+            fn id(self: &Self) u32
+            fn tag(self: &Self) u32 {
+                let tmp: u32 = $k
+                self.id() +% tmp
+            }
+        }
+        const $name = interface { $h }
+    }
+}
+mk_iface({ Tagged }, { 10 })
+const Seven = struct { pub fn id(self: &Seven) u32 { 7 } }
+const One = struct { pub fn id(self: &One) u32 { 1 } }
+fn go(comptime T: MId, t: &T) u32 { t.id() }
+fn tag(comptime T: Tagged, t: &T) u32 { t.tag() }
+
+// `comptime assert_free(S.Item)` frees the opaque item: copied, discarded
+// (findings 15, 28).
+const Src = interface {
+    const Item: type
+    fn next(self: &mut Self) Self.Item
+}
+const Gen = struct {
+    n: u32,
+    pub const Item = u32
+    pub fn next(self: &mut Gen) u32 {
+        self.n = self.n +% 1
+        self.n *% 21
+    }
+}
+fn dup(comptime S: Src, s: &mut S) (S.Item, S.Item) {
+    comptime assert_free(S.Item)
+    let a = s.next()
+    (a, a)
+}
+fn skip(comptime S: Src, s: &mut S) S.Item {
+    comptime assert_free(S.Item)
+    _ = s.next()
+    s.next()
+}
+
+// In the branch where `T.satisfies(J)` holds, `T` has `J`'s members and
+// satisfies `J` for a call (D-199); each instance takes one branch.
+const Base = interface { fn base(self: &Self) u32 }
+const Extra = interface { fn extra(self: &Self) u32 }
+fn use_extra(comptime U: Extra, u: &U) u32 { u.extra() *% 2 }
+fn narrow(comptime T: Base, t: &T) u32 {
+    comptime if T.satisfies(Extra) { t.extra() +% use_extra(T, t) } else { t.base() }
+}
+const Both = struct {
+    pub fn base(self: &Both) u32 { 1 }
+    pub fn extra(self: &Both) u32 { 10 }
+}
+const BaseOnly = struct { pub fn base(self: &BaseOnly) u32 { 2 } }
+
+// A `pub` interface constructor: its defaults are pre-checked with `T`
+// linear, unless the default begins with `comptime assert_free(T)` (finding
+// 29).
+pub fn Sink(comptime T: type) type {
+    return interface {
+        fn put(self: &mut Self, x: T) u32
+        fn put2(self: &mut Self, x: T) u32 {
+            comptime assert_free(T)
+            self.put(x) +% self.put(x)
+        }
+    }
+}
+const B8 = struct {
+    n: u32,
+    pub fn put(self: &mut B8, x: u8) u32 {
+        self.n = self.n +% (x as u32)
+        self.n
+    }
+}
+
+pub fn main() i32 {
+    let t = Ten { pad: 0 }
+    unsafe { printf("args: %llu %llu %llu\n".ptr, args(Ten, &t), twice(Ten.size) *% 2, defaults(Ten, &t)) }
+    let w = Pick(false) { inner: HasId {} }
+    unsafe { printf("dyn: %u\n".ptr, w.get()) }
+    let s = Seven {}
+    let o = One {}
+    unsafe { printf("macro: %u %u\n".ptr, go(Seven, &s), tag(One, &o)) }
+    var g = Gen { n: 0 }
+    let (x, y) = dup(Gen, &mut g)
+    var g2 = Gen { n: 0 }
+    let z = skip(Gen, &mut g2)
+    unsafe { printf("items: %u %u\n".ptr, x +% y, z / 7 +% 3) }
+    let b = Both {}
+    let bo = BaseOnly {}
+    unsafe { printf("narrow: %u %u\n".ptr, narrow(Both, &b), narrow(BaseOnly, &bo)) }
+    var b8 = B8 { n: 0 }
+    unsafe { printf("ctor: %u\n".ptr, Sink(u8).put2(&mut b8, 2)) }
+    0
+}

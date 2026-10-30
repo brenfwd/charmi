@@ -246,6 +246,11 @@ class HFunction:
     # T.linear { @compile_error(..) }``): the function is unavailable for
     # linear type arguments, so the pre-check reports nothing for it.
     unavailable_linear: bool = False
+    # Phase 4g (decisions D-196): the definition check of a constrained
+    # generic left a `comptime if` / `comptime for` that depends on a
+    # constrained parameter to the instances (both branches unchecked), so
+    # its CIR is not linearity-checked at the definition.
+    defn_partial: bool = False
     # Phase 4f (decisions D-188): an `unsafe fn` whose `unsafe` keyword a
     # macro's `quote` made -- the audit's attribution.
     macro_origin: MacroOrigin | None = None
@@ -639,7 +644,9 @@ class HReflect(HExpr):
     """A reflection member of a type known only while comptime code runs
     (phase 4c, spec 3.2, decisions D-154): ``operand`` is a value of type
     ``type`` (a comptime local, ``f.ty`` of one), ``member`` one of
-    ``reflect.MEMBERS`` and ``arg`` the name of ``has(name)`` (a ``[]u8``).
+    ``reflect.MEMBERS`` -- or "satisfies" (phase 4g, decisions D-198) -- and
+    ``arg`` the name of ``has(name)`` (a ``[]u8``) or the interface of
+    ``satisfies(I)`` (an ``HTypeValue``).
     ``module`` is the ``resolve.ModuleScope`` where it is written (what
     ``fields`` / ``decls`` / ``has`` may see).  The interpreter asks sema
     (``Checker.reflect_dynamic``); a member of a statically known type is
@@ -756,7 +763,11 @@ class HOpaque(HExpr):
     are evaluated by value (consumed when not copyable), then ``forget`` --
     the receiver place of a method call, whose receiver kind is unknown --
     stops being tracked by the linearity checker (``cir.Forget``).  ``ty`` is
-    ``ANY_FREE`` (or ``never``).  Only pre-check functions contain it."""
+    ``ANY_FREE`` (or ``never``); in the definition check of a constrained
+    generic (phase 4g, decisions D-196) also the type of a constant member
+    of a constrained parameter (``W.BUFFERED``: a ``bool`` known only per
+    instance) or ``bool`` for a ``satisfies`` decided per instance.  Only
+    pre-check functions contain it."""
 
     reads: list[HExpr] = field(default_factory=list)
     moves: list[HExpr] = field(default_factory=list)

@@ -57,6 +57,13 @@ Code as values (phase 4e, decisions D-170): ``MetaType`` (``Tokens``,
 objects.  ``ANY_VALUE`` (``anytype``) is the parameter type of a std
 intrinsic that takes any comptime value.
 
+Interfaces (phase 4g, decisions D-191..D-198): ``InterfaceType`` is a
+nominal ``type`` value that is never the type of a value (sema rejects it
+in every value position, N005); its member table is a list of
+``InterfaceMember`` s.  A constrained type parameter's opaque type in a
+definition check is a ``ParamType`` whose ``constraint`` is the interface
+(``constraint_of``).
+
 Reflection (phase 4c, decisions D-154): ``charmi0/reflect.py`` answers the
 reflection members of a type value (``T.size``, ``T.fields``, ...) from
 these classes; the frozen ``fields`` / ``variants`` / ``decls`` lists of a
@@ -368,13 +375,19 @@ class ParamType(Type):
     it (phase 4b, spec 6.2, decisions D-148): an opaque type named after the
     parameter, compared by identity, with no members and no layout.
     ``linear`` is True ("pre-checked with ``T`` linear") unless the body
-    begins with ``comptime assert_free(T)``.  ``constraint`` stays None until
-    4g's ``comptime W: I`` (an interface); 4c and 4g reuse the class."""
+    begins with ``comptime assert_free(T)``.  ``constraint`` is the
+    ``InterfaceType`` of a constrained parameter ``comptime W: I`` (phase
+    4g, decisions D-195): its values then have exactly ``I``'s members, and
+    the definition check of the generic reports C006 for anything else;
+    None for ``comptime T: type`` (duck typing).  ``item_of`` is set for the
+    opaque type ``W.Item`` of a ``const Item: type`` member of ``W``'s
+    interface: (the parameter, the member name)."""
 
     name: str
     linear: bool = True
     constraint: object = None
     uid: int = field(default_factory=_next_uid)
+    item_of: object = None
 
     def __str__(self) -> str:
         return self.name
@@ -383,6 +396,184 @@ class ParamType(Type):
         return f"<param {self.name}#{self.uid}>"
 
     __hash__ = object.__hash__
+
+
+# ---------------------------------------------------------------------------
+# Interfaces (phase 4g, spec 3.5, decisions D-191..D-198)
+
+
+class InterfaceMember:
+    """One entry of an interface's member table (phase 4g, decisions D-192):
+    ``name``, ``kind`` "fn" (a method) or "const" (an associated constant),
+    ``decl`` the declaration whose signature it has (an ``ast.FnDecl`` /
+    ``ast.ConstDecl``) and ``iface`` the interface that declares it (its
+    signature is evaluated in that interface's module and environment);
+    ``default_decl`` / ``default_iface`` the declaration with the default
+    (a body or a value) and its interface, None for a required member.  A
+    member reached twice through a diamond is one object.  ``has_error``:
+    its signature failed to evaluate at its interface (reported there), so
+    satisfaction never reports it again; ``default_value`` the value of a
+    default constant (a ``resolve.ConstValue``), evaluated once at the
+    interface; ``text`` the signature as messages print it
+    (``fn flush(self: &mut Self) IoError!void``, ``const MAX: usize``)."""
+
+    def __init__(self, name: str, kind: str, decl: object, iface: "InterfaceType"):
+        self.name = name
+        self.kind = kind
+        self.decl = decl
+        self.iface = iface
+        self.default_decl: object = None
+        self.default_iface: "InterfaceType | None" = None
+        self.has_error = False
+        self.default_value: object = None
+        self.default_checked = False
+        self.text = ""
+
+    def has_default(self) -> bool:
+        return self.default_decl is not None
+
+    def __repr__(self) -> str:
+        return f"<member {self.iface.name}.{self.name}>"
+
+
+@dataclass(eq=False)
+class InterfaceType(Type):
+    """An interface (spec 3.5; phase 4g, decisions D-191, D-192): a
+    ``type`` value of ``kind_of == .Interface``, nominal like a struct (one
+    per evaluation of an ``interface`` expression; a memoized type
+    constructor gives one per argument tuple).  It is never the type of a
+    value: sema accepts it only as a ``comptime T: I`` constraint, in an
+    embedding list, as the argument of ``satisfies``, in ``I.method(x)``
+    and (4h) in ``dyn I``; a value position is N005.
+
+    ``module`` / ``env`` are where its member signatures are evaluated
+    (the defining ``resolve.ModuleScope`` and, inside a type constructor,
+    its comptime bindings); ``node`` the ``ast.InterfaceType``; ``exported``
+    / ``package_exported`` as for ``StructType``.  ``embeds`` are the
+    embedded interfaces in listing order; ``members`` the member table in
+    canonical order -- the embedded interfaces' tables first, in listing
+    order and depth-first (a name reached through a diamond keeps its first
+    position), then the own members in declaration order -- and ``by_name``
+    its index.  ``self_param`` is ``Self`` as the definition sees it: an
+    opaque ``ParamType`` constrained by this interface (default methods
+    are checked with it, decisions D-196).  ``built``: the table is
+    complete; ``has_error``: building it reported an error (C005, N005,
+    T018), so satisfying it reports nothing more.  ``precheck_only``: its
+    environment binds a value of the generic pre-check (a ``ParamType``,
+    an opaque value), so it exists only for that pre-check and its default
+    methods are not checked on their own (decisions D-199)."""
+
+    name: str
+    span: "Span | None" = None
+    module: object = None
+    node: object = None
+    env: object = None
+    exported: bool = False
+    package_exported: bool = False
+    embeds: list = field(default_factory=list)
+    members: list = field(default_factory=list)
+    by_name: dict = field(default_factory=dict)
+    self_param: "ParamType | None" = None
+    built: bool = False
+    has_error: bool = False
+    constructed: bool = False
+    hygiene: int = 0
+    precheck_only: bool = False
+    uid: int = field(default_factory=_next_uid)
+
+    def member(self, name: str) -> "InterfaceMember | None":
+        return self.by_name.get(name)
+
+    def __str__(self) -> str:
+        return self.name
+
+    def __repr__(self) -> str:
+        return f"<interface {self.name}#{self.uid}>"
+
+    __hash__ = object.__hash__
+
+
+def is_interface(t: "Type | None") -> bool:
+    return isinstance(t, InterfaceType)
+
+
+def constraint_of(t: "Type | None") -> "InterfaceType | None":
+    """The interface a constrained type parameter of a definition check
+    satisfies (``comptime W: Writer``), else None (decisions D-195)."""
+    if isinstance(t, ParamType) and isinstance(t.constraint, InterfaceType):
+        return t.constraint
+    return None
+
+
+def is_closed_param(t: "Type | None") -> bool:
+    """A type parameter of a definition check whose members are known
+    exactly (phase 4g, decisions D-196, D-199): a constrained ``comptime W:
+    I`` (``I``'s members) or the opaque ``W.Item`` of a ``const Item: type``
+    member (no members).  Its values are never duck-typed."""
+    return isinstance(t, ParamType) and (isinstance(t.constraint, InterfaceType) or t.item_of is not None)
+
+
+def contains_closed_param(t: "Type") -> bool:
+    """``t`` mentions a closed type parameter (``W``, ``&W``, ``[]W.Item``,
+    ``?W``; ``is_closed_param``)."""
+    stack: list[Type] = [t]
+    seen = 0
+    while len(stack) > 0 and seen < 256:
+        cur = stack.pop()
+        seen += 1
+        if is_closed_param(cur):
+            return True
+        if isinstance(cur, (RefType, RawPtrType)):
+            stack.append(cur.pointee)
+        elif isinstance(cur, (SliceType, ArrayType)):
+            stack.append(cur.elem)
+        elif isinstance(cur, TupleType):
+            for e in cur.elems:
+                stack.append(e)
+        elif isinstance(cur, FnType):
+            for p in cur.params:
+                stack.append(p)
+            stack.append(cur.ret)
+        elif isinstance(cur, EnumType) and cur.builtin != "":
+            for a in cur.args:
+                if isinstance(a, Type):
+                    stack.append(a)
+    return False
+
+
+def contains_open_param(t: "Type") -> bool:
+    """``t`` mentions an unconstrained type parameter of the pre-check
+    (``comptime T: type``, duck-typed) or its untyped value."""
+    stack: list[Type] = [t]
+    seen = 0
+    while len(stack) > 0 and seen < 256:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, AnyFreeType):
+            return True
+        if isinstance(cur, ParamType):
+            if not is_closed_param(cur):
+                return True
+            continue
+        if isinstance(cur, (RefType, RawPtrType)):
+            stack.append(cur.pointee)
+        elif isinstance(cur, (SliceType, ArrayType)):
+            stack.append(cur.elem)
+        elif isinstance(cur, TupleType):
+            for e in cur.elems:
+                stack.append(e)
+        elif isinstance(cur, FnType):
+            for p in cur.params:
+                stack.append(p)
+            stack.append(cur.ret)
+        elif isinstance(cur, (StructType, EnumType)):
+            if cur.precheck_only:
+                return True
+            if isinstance(cur, EnumType) and cur.builtin != "":
+                for a in cur.args:
+                    if isinstance(a, Type):
+                        stack.append(a)
+    return False
 
 
 # ---------------------------------------------------------------------------

@@ -1354,5 +1354,125 @@ class RawGroupParseTests(unittest.TestCase):
         self.assertIn("end-group", out)
 
 
+
+# ---------------------------------------------------------------------------
+# Interfaces (phase 4g, spec 3.5, decisions D-191)
+
+
+def spec_3_5_static() -> str:
+    """Spec 3.5's example without its `dyn` parts (phase 4h) and with the
+    elided `File.open(...)` argument filled in."""
+    with open(SPEC, "r", encoding="utf-8") as f:
+        text = f.read()
+    start = text.index("### 3.5 Interfaces")
+    block = text[text.index("```", start) + 4:]
+    block = block[:block.index("```")]
+    out: list[str] = []
+    skip = False
+    for line in block.split("\n"):
+        if line.startswith("fn log_all("):
+            skip = True
+        if skip:
+            if line == "}":
+                skip = False
+            continue
+        if "dyn " in line:
+            continue
+        if line.startswith("var f = ") or line.startswith("greet(File"):
+            line = "    " + line  # the example's statements, inside a function below
+        out.append(line.replace("File.open(...)", "File.open(path)"))
+    k = 0
+    while not out[k].startswith("    var f = "):
+        k += 1
+    out.insert(k, "fn demo(path: []u8) IoError!void {")
+    out.append("}")
+    return "\n".join(out)
+
+
+class InterfaceParserTests(unittest.TestCase):
+    def interface(self, text: str) -> ast.InterfaceType:
+        mod = parse_ok(self, "const I = " + text + "\n")
+        c = mod.items[0]
+        assert isinstance(c, ast.ConstDecl) and isinstance(c.value, ast.InterfaceType)
+        return c.value
+
+    def test_spec_example_parses(self):
+        mod = parse_ok(self, spec_3_5_static())
+        names = [it.name for it in mod.items if isinstance(it, (ast.ConstDecl, ast.FnDecl))]
+        self.assertEqual(names, ["Reader", "Writer", "Stream", "greet", "demo"])
+        writer = mod.items[1]
+        assert isinstance(writer, ast.ConstDecl) and isinstance(writer.value, ast.InterfaceType)
+        decls = writer.value.decls
+        self.assertEqual([d.name for d in decls if isinstance(d, (ast.FnDecl, ast.ConstDecl))],
+                         ["BUFFERED", "write", "flush", "write_all"])
+        assert isinstance(decls[0], ast.ConstDecl) and decls[0].value is not None
+        assert isinstance(decls[1], ast.FnDecl) and decls[1].body is None and decls[1].ret is not None
+        assert isinstance(decls[2], ast.FnDecl) and decls[2].body is None
+        assert isinstance(decls[3], ast.FnDecl) and decls[3].body is not None
+        stream = mod.items[2]
+        assert isinstance(stream, ast.ConstDecl) and isinstance(stream.value, ast.InterfaceType)
+        self.assertEqual([sexp(e) for e in stream.value.embeds], ["Reader", "Writer"])
+        greet = mod.items[3]
+        assert isinstance(greet, ast.FnDecl)
+        self.assertTrue(greet.params[0].is_comptime)
+
+    def test_members_in_any_order_and_separators(self):
+        it = self.interface("""interface {
+    fn flush(self: &mut Self)
+    fn write(self: &mut Self, b: u8) usize, const MAX: usize
+    Reader, io.Writer
+    Sink(u8)
+    const DEFAULT: bool = true
+    fn twice(self: &Self) u32 { 2 }
+}""")
+        self.assertEqual([sexp(e) for e in it.embeds], ["Reader", "(. io Writer)", "(call Sink u8)"])
+        kinds = [type(d).__name__ + ":" + d.name for d in it.decls if isinstance(d, (ast.FnDecl, ast.ConstDecl))]
+        self.assertEqual(kinds, ["FnDecl:flush", "FnDecl:write", "ConstDecl:MAX", "ConstDecl:DEFAULT",
+                                 "FnDecl:twice"])
+        flush = it.decls[0]
+        assert isinstance(flush, ast.FnDecl)
+        self.assertIsNone(flush.ret)  # the next line's `fn` is another member, not a return type
+        self.assertIsNone(flush.body)
+        mx = it.decls[2]
+        assert isinstance(mx, ast.ConstDecl)
+        self.assertIsNone(mx.value)
+        self.assertEqual(sexp(mx.ty), "usize")
+
+    def test_empty_interface_and_dump(self):
+        it = self.interface("interface {}")
+        self.assertEqual(it.embeds, [])
+        self.assertEqual(it.decls, [])
+        mod = parse_ok(self, "const S = interface { Reader, fn r(self: &Self) u8, const N: u8 }\n")
+        self.assertEqual(sexp(mod.items[0]),
+                         "(const S _ (interface (embed Reader) (fn r (params (self (& Self))) u8) (const N u8 _)))")
+
+    def test_member_errors_recover_at_the_next_member(self):
+        cases = [
+            ("const I = interface {\n    x: i32,\n    fn ok(self: &Self) u8\n}\n", [("S001", 2)]),
+            ("const I = interface {\n    pub fn f(self: &Self) u8\n    fn ok(self: &Self) u8\n}\n", [("S001", 2)]),
+            ("const I = interface {\n    @inline fn f(self: &Self) u8\n    fn ok(self: &Self) u8\n}\n",
+             [("S001", 2)]),
+            ("const I = interface {\n    Reader Writer\n    fn ok(self: &Self) u8\n}\n", [("S001", 2)]),
+        ]
+        for text, want in cases:
+            with self.subTest(text=text):
+                mod, diags = parse_text(text)
+                self.assertEqual(codes(diags), want)
+                c = mod.items[0]
+                assert isinstance(c, ast.ConstDecl) and isinstance(c.value, ast.InterfaceType)
+                names = [d.name for d in c.value.decls if isinstance(d, ast.FnDecl)]
+                self.assertIn("ok", names)
+
+    def test_bodiless_fn_outside_an_interface(self):
+        self.assertEqual(parse_err(self, "const S = struct {\n    fn f(self: &S) u8\n}\n"), [("S001", 2)])
+        self.assertEqual(parse_err(self, "fn f() u8\nfn g() u8 { 1 }\n"), [("S001", 1)])
+
+    def test_interface_is_a_keyword(self):
+        self.assertEqual(parse_err(self, "fn interface() void {}\n"), [("S001", 1)])
+        self.assertEqual(parse_err(self, "fn f() void { let interface = 1 }\n"), [("S001", 1)])
+        # `dyn` stays an identifier until phase 4h.
+        parse_ok(self, "fn f(dyn: u8) u8 { dyn }\n")
+
+
 if __name__ == "__main__":
     unittest.main()
