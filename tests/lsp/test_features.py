@@ -1238,5 +1238,145 @@ class InterfaceDiagnosticsTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
 
 
+DYN_PROGRAM = """\
+const IoError = enum { Short }
+
+const Writer = interface {
+    const BUFFERED: bool = false
+    fn write(self: &mut Self, buf: []u8) IoError!usize
+    fn size(self: &Self) usize
+    fn close(self: Self) void
+    fn write_all(self: &mut Self, buf: []u8) IoError!void { Ok({}) }
+}
+
+const File = struct {
+    n: usize,
+    pub fn write(self: &mut File, buf: []u8) IoError!usize { Ok(buf.len) }
+    pub fn size(self: &File) usize { self.n }
+    pub fn close(self: File) void {}
+}
+
+fn log(w: dyn Writer) IoError!void {
+    let b = w.BUFFERED
+    w.write_all("x")
+}
+
+fn peek(s: dyn &Writer) usize {
+    s.size()
+}
+
+pub fn main() i32 {
+    var f = File { n: 0 }
+    if log(dyn Writer(&mut f)).is_err() { return 1 }
+    let v = dyn Writer(&f)
+    _ = v.size() +% peek(v)
+    0
+}
+"""
+
+DYN_BAD = """\
+const Shape = interface {
+    fn area(self: &Self) u32
+    fn grow(self: &mut Self) void
+}
+const Sq = struct {
+    side: u32,
+    pub fn area(self: &Sq) u32 { self.side }
+    pub fn grow(self: &mut Sq) void {}
+}
+pub fn main() i32 {
+    let q = Sq { side: 1 }
+    let v = dyn Shape(&q)
+    v.grow()
+    0
+}
+"""
+
+
+class DynViewFeatureTest(unittest.TestCase):
+    """Phase 4h (decisions D-204): hover on a conversion and on a call
+    through a view, definition of a member called through one, completion
+    of what a view can use, `dyn` as a keyword, a published C007."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.init = cls.c.initialize()
+        cls.uri = uri_for("views.charmi")
+        cls.diags = cls.c.open(cls.uri, DYN_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def at(self, needle: str, nth: int = 0, delta: int = 0) -> dict:
+        line, ch = find(DYN_PROGRAM, needle, nth, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def hover(self, needle: str, nth: int = 0, delta: int = 0) -> str:
+        return iface_hover_text(self.c.request("textDocument/hover", self.at(needle, nth, delta)))
+
+    def completion_labels(self, needle: str) -> list[str]:
+        r = self.c.request("textDocument/completion", self.at(needle))
+        return [i["label"] for i in r["items"]]
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_on_a_conversion(self):
+        h = self.hover("dyn Writer(&mut f)", 0, 1)
+        self.assertIn("dyn Writer", h)
+        self.assertIn("a view of `File` (erased)", h)
+        self.assertIn("borrows `f` mutably while the view lives", h)
+        h2 = self.hover("dyn Writer(&f)", 0, 1)
+        self.assertIn("dyn &Writer", h2)
+        self.assertIn("borrows `f` (shared)", h2)
+
+    def test_hover_on_a_call_through_a_view(self):
+        h = self.hover("write_all(\"x\")")
+        self.assertIn("fn write_all(self: &mut Self, buf: []u8) IoError!void", h)
+        self.assertIn("dynamic call through the function table of `dyn Writer`", h)
+        h2 = self.hover("BUFFERED\n")
+        self.assertIn("read from the function table of `dyn Writer`", h2)
+
+    def test_definition_of_a_member_through_a_view(self):
+        r = self.c.request("textDocument/definition", self.at("write_all(\"x\")"))
+        self.assertTrue(r)
+        loc = r[0] if isinstance(r, list) else r
+        self.assertEqual(loc["range"]["start"]["line"], find(DYN_PROGRAM, "fn write_all(")[0])
+
+    def test_completion_after_a_view(self):
+        after_w = self.completion_labels("write_all(\"x\")")
+        self.assertEqual(sorted(after_w), ["BUFFERED", "size", "write", "write_all"])  # no `close`
+        after_s = self.completion_labels("size()\n}")
+        self.assertEqual(sorted(after_s), ["BUFFERED", "size"])  # no `&mut Self` methods
+
+    def test_dyn_is_a_keyword(self):
+        r = self.c.request("textDocument/completion", self.at("0\n}"))
+        labels = [i["label"] for i in r["items"]]
+        self.assertIn("dyn", labels)
+        pos = self.at("dyn Writer(&f)", 0, 1)
+        r2 = self.c.request("textDocument/prepareRename", pos)
+        self.assertIsNone(r2)
+
+
+class DynViewDiagnosticsTest(unittest.TestCase):
+    def test_c007_is_published(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("bad_view.charmi")
+            diags = c.open(uri, DYN_BAD)
+            self.assertEqual([d["code"] for d in diags], ["C007"])
+            d = diags[0]
+            self.assertIn("`grow` takes `self: &mut Self`, so it cannot be called through `dyn &Shape`", d["message"])
+            self.assertEqual(d["range"]["start"]["line"], find(DYN_BAD, "grow()")[0])
+            labels = [ri["message"] for ri in d.get("relatedInformation", [])]
+            self.assertIn("the receiver is declared here", labels)
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

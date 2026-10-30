@@ -14,7 +14,10 @@ language of this repository:
   two option prefixes) and the pipeline `|>` (`keyword.operator.pipeline`,
   one token; its topic `_` is `variable.language.wildcard`), primitive and
   PascalCase types, function declarations, parameters and calls, closures with
-  capture lists, `linear struct`/`enum`/`union`, `comptime`, `unsafe`,
+  capture lists, `linear struct`/`enum`/`union`, `interface`
+  (`storage.type.interface`, phase 4g), `dyn` views (`storage.modifier.dyn`,
+  phase 4h: `dyn Writer`, `dyn &Shape` with the `&` as the borrow operator,
+  `dyn Writer(&mut f)`, `linear dyn I`), `comptime`, `unsafe`,
   `quote` splices (spec §6.4: `$x` and path splices `$f.name` / `$p.0`
   scoped `keyword.operator.splice` + `variable.other.splice`, a repetition's
   `$(` and closing `)*` both `keyword.operator.splice`, `$$` an escape;
@@ -189,7 +192,8 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
 * `test/grammar/*.charmi` are unit tests with `// ^^^ scope` assertions, one
   file per token class (comments, keywords, numbers, strings, operators,
   types, functions, builtins, comptime/unsafe/quote, raw brace groups
-  (`macros.charmi`), packages and imports, invalid tokens).
+  (`macros.charmi`), packages and imports, interfaces (`interfaces.charmi`),
+  `dyn` views (`dyn.charmi`), invalid tokens).
 * `test/grammar/spec/` holds every Charmi code block of `docs/spec.md`
   (extracted by `bun run spec-examples`; the EBNF, CIR sketch and directory
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.

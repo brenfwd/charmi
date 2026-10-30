@@ -1006,3 +1006,150 @@ class InterfaceIndexTest(unittest.TestCase):
         o = self.idx.occurrence_at(sp)
         assert o is not None
         self.assertIs(o.defn.constraint, self.idx.module_scope["Stream"])
+
+
+DYN_VIEWS = """\
+const IoError = enum { Short }
+const Writer = interface {
+    const BUFFERED: bool = false
+    fn write(self: &mut Self, buf: []u8) IoError!usize
+    fn size(self: &Self) usize
+    fn close(self: Self) void
+    fn write_all(self: &mut Self, buf: []u8) IoError!void { Ok({}) }
+}
+const File = struct {
+    n: usize,
+    pub fn write(self: &mut File, buf: []u8) IoError!usize { Ok(buf.len) }
+    pub fn size(self: &File) usize { self.n }
+    pub fn close(self: File) void {}
+}
+fn log(w: dyn Writer) IoError!void { w.write_all("x") }
+fn peek(s: dyn &Writer) usize { s.size() }
+pub fn main() i32 {
+    var f = File { n: 0 }
+    if log(dyn Writer(&mut f)).is_err() { return 1 }
+    let v = dyn Writer(&f)
+    _ = v.size() +% peek(v)
+    0
+}
+"""
+
+
+class DynViewTest(unittest.TestCase):
+    """Phase 4h (decisions D-204): names inside `dyn I` / `dyn I(e)` are
+    indexed, a view has its interface's members, and the conversions and
+    member uses sema saw are linked for hovers."""
+
+    def setUp(self):
+        self.a = analysis.analyze("v.charmi", DYN_VIEWS)
+        self.idx = index.build_index(self.a)
+
+    def test_names_inside_dyn_are_references(self):
+        self.assertEqual(self.idx.errors, [])
+        w = self.idx.module_scope["Writer"]
+        for needle in ("Writer) IoError", "Writer(&mut f)", "Writer(&f)", "Writer) usize"):
+            at = DYN_VIEWS.index(needle)
+            o = self.idx.occurrence_at(at)
+            assert o is not None, needle
+            self.assertIs(o.defn, w, needle)
+        at = DYN_VIEWS.index("f)).is_err")
+        o = self.idx.occurrence_at(at)
+        assert o is not None
+        self.assertEqual(o.defn.name, "f")
+
+    def test_members_through_a_view(self):
+        w = self.idx.module_scope["Writer"]
+        at = DYN_VIEWS.index("write_all(\"x\")")
+        o = self.idx.occurrence_at(at)
+        assert o is not None
+        self.assertIs(o.defn, w.members["write_all"])
+        at2 = DYN_VIEWS.index("size() +%")
+        o2 = self.idx.occurrence_at(at2)
+        assert o2 is not None
+        self.assertIs(o2.defn, w.members["size"])
+        w_param = self.idx.occurrence_at(DYN_VIEWS.index("w: dyn"))
+        s_param = self.idx.occurrence_at(DYN_VIEWS.index("s: dyn"))
+        v_local = self.idx.occurrence_at(DYN_VIEWS.index("v = dyn"))
+        assert w_param is not None and s_param is not None and v_local is not None
+        self.assertEqual(self.idx.view_of(w_param.defn), "mut")
+        self.assertEqual(self.idx.view_of(s_param.defn), "shared")
+        self.assertEqual(self.idx.view_of(v_local.defn), "shared")
+
+    def test_view_uses_are_linked(self):
+        conv = DYN_VIEWS.index("dyn Writer(&mut f)")
+        found = None
+        for key, val in self.idx.view_uses.items():
+            if key[0] == conv:
+                found = val
+        assert found is not None
+        self.assertEqual(str(found[0]), "dyn Writer")
+        self.assertEqual(str(found[1]), "File")
+        self.assertEqual(found[2], "borrows `f` mutably while the view lives")
+        name = DYN_VIEWS.index("write_all(\"x\")")
+        call = self.idx.view_uses.get((name, name + len("write_all")))
+        assert call is not None
+        self.assertEqual(call[2], "fn write_all(self: &mut Self, buf: []u8) IoError!void")
+
+
+DYN_REVIEW = """\
+const Bump = interface { fn bump(self: &mut Self) void, fn get(self: &Self) u32 }
+const C = struct {
+    n: u32,
+    pub fn bump(self: &mut C) void { self.n = self.n +% 1 }
+    pub fn get(self: &C) u32 { self.n }
+}
+const Sh = struct { v: dyn &Bump, m: dyn Bump }
+fn pick(s: &Sh) dyn &Bump { s.v }
+fn f(s: Sh, arr: [2]dyn &Bump) u32 {
+    let a = s.v.get()
+    let b = arr[0].get()
+    a +% b +% pick(&s).get()
+}
+pub fn main() i32 {
+    var c = C { n: 0 }
+    let m = dyn Bump(&mut c)
+    m.bump()
+    let r = dyn Bump(&c)
+    0
+}
+"""
+
+
+class DynViewReviewTest(unittest.TestCase):
+    """Phase 4h review (decisions D-205): completion through a field or a
+    method result holding a `dyn &I` leaves out `&mut Self` methods, a
+    member called through an indexed view is linked to the interface
+    member, and the hover on a conversion tells a mutable view (affine)
+    from a shared one (free)."""
+
+    def labels_after(self, line: str) -> list[str]:
+        from charmi0.lsp import features
+        probe = DYN_REVIEW.replace("    a +% b +% pick(&s).get()\n", "    " + line + "\n    a +% b\n")
+        idx = index.build_index(analysis.analyze("r.charmi", probe))
+        off = probe.index("    " + line + "\n") + 4 + len(line)
+        return sorted(i["label"] for i in features.completion(idx, off)["items"])
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        from charmi0.lsp import features
+        from charmi0.lsp.documents import LineIndex
+        idx = index.build_index(analysis.analyze("r.charmi", DYN_REVIEW))
+        h = features.hover(idx, LineIndex(DYN_REVIEW), DYN_REVIEW.index(needle) + delta)
+        assert h is not None, needle
+        return h["contents"]["value"]
+
+    def test_completion_through_a_view_field_or_result(self):
+        self.assertEqual(self.labels_after("s.v."), ["get"])
+        self.assertEqual(self.labels_after("s.m."), ["bump", "get"])
+        self.assertEqual(self.labels_after("pick(&s)."), ["get"])
+
+    def test_hover_on_a_call_through_an_indexed_view(self):
+        h = self.hover("get()\n    a +% b")
+        self.assertIn("fn get(self: &Self) u32", h)
+        self.assertIn("dynamic call through the function table of `dyn &Bump`", h)
+
+    def test_hover_tells_mutable_from_shared_views(self):
+        m = self.hover("dyn Bump(&mut c)", 1)
+        self.assertIn("affine like `&mut T`", m)
+        self.assertNotIn("free", m)
+        r = self.hover("dyn Bump(&c)", 1)
+        self.assertIn("free and copyable like `&T`", r)

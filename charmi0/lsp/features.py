@@ -20,7 +20,7 @@ from .. import reflect as RF
 from .. import types as T
 from .documents import LineIndex, path_to_uri
 from .index import (FN_KINDS, IDENT_RE, LOCAL_KINDS, TYPE_KINDS, Def, Index, is_error_type,
-                    unparen)
+                    node_children, unparen)
 
 # LSP enums
 SEVERITY = {"error": 1, "warning": 2, "info": 3, "information": 3, "note": 3, "hint": 4, "help": 4}
@@ -945,6 +945,9 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     if ref is not None:
         md = topic_hover(idx, ref)
         return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(ref[0], ref[1])}
+    conv = view_conversion_at(idx, offset)
+    if conv is not None:
+        return {"contents": {"kind": "markdown", "value": conv[2]}, "range": li.range_of(conv[0], conv[1])}
     o = idx.occurrence_at(offset)
     if o is not None:
         hidx, d = follow(idx, o.defn)
@@ -975,6 +978,13 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
             if (d.kind in ("const", "assoc_const", "local_const") and getattr(cv, "kind", None) == "type"
                     and isinstance(tv, (T.StructType, T.EnumType)) and tv.constructed):
                 notes = notes + ["`" + constructed_type_text(tv) + "`"] + constructed_notes(tv)
+            vu = idx.view_uses.get((o.start, o.end))
+            if vu is not None:
+                # A member used through a view (phase 4h, decisions D-204).
+                what = "dynamic call through the function table"
+                if d.kind == "assoc_const":
+                    what = "read from the function table"
+                notes = [what + " of `" + str(vu[0]) + "`"] + notes
             md = hover_markdown(def_code(hidx, d), notes, d.doc)
             if hidx is not idx:
                 md = md + f"\n\n*defined in `{hidx.path}`*"
@@ -1018,6 +1028,32 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
                 ts = " / ".join(type_str(t) or str(t) for t in per[:MAX_SHOWN_ITERATIONS])
             md = hover_markdown(ts, notes, None)
             return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(s, e)}
+    return None
+
+
+def view_conversion_at(idx: Index, offset: int) -> tuple[int, int, str] | None:
+    """On the `dyn` keyword of a conversion sema checked (phase 4h,
+    decisions D-204): its range and hover -- the view type, the erased
+    concrete type and what it borrows (an upcast: the view it reuses)."""
+    for key in idx.view_uses:
+        vty, concrete, text = idx.view_uses[key]
+        s, e = key
+        if not (s <= offset <= s + 3) or not idx.text.startswith("dyn", s):
+            continue
+        notes: list[str] = []
+        if concrete is not None:
+            notes.append("a view of `" + str(concrete) + "` (erased) through its function table for `"
+                         + str(getattr(vty, "iface", "?")) + "`")
+        if text != "":
+            notes.append(text)
+        if getattr(vty, "mut", False):
+            # Made from `&mut x`: affine like `&mut T` (decisions D-200).
+            notes.append("a mutable `dyn` view: two pointers, affine like `&mut T` (moved, not copied; reborrowed "
+                         "for calls), borrow-checked as a view (spec 3.5, 4.4)")
+        else:
+            notes.append("a shared `dyn &` view: free and copyable like `&T`, two pointers, borrow-checked as a view "
+                         "(spec 3.5, 4.4)")
+        return (s, s + 3, hover_markdown(str(vty), notes, None))
     return None
 
 
@@ -1479,6 +1515,8 @@ class Target:
         # The chain names an interface itself (`Writer.`): only its methods
         # follow (phase 4g).
         self.iface_itself = False
+        # A `dyn I` view (phase 4h): "mut" / "shared", else "".
+        self.view = ""
 
 
 def receiver_meta_type(idx: Index, segs: list[Segment] | None, dot: int, offset: int) -> str:
@@ -1518,6 +1556,7 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
         f = idx.module_scope.get(root.name)
         if f is not None and f.kind in FN_KINDS:
             cur = Target(idx.ret_type_def(f), False)
+            cur.view = idx.view_of(f)  # a function returning a view (phase 4h review)
     else:
         o = idx.occurrence_at(root.start)
         d = o.defn if (o is not None and o.start == root.start and o.end == root.end) else None
@@ -1547,6 +1586,7 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
             cur = Target(None, True)  # `T.` for `comptime T: type` (phase 4c)
         else:
             cur = Target(idx.value_type_def(d), False)
+            cur.view = idx.view_of(d)
     i = 1
     while i < len(segs) and cur is not None and cur.tdef is not None:
         s = segs[i]
@@ -1554,13 +1594,17 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
         if m is None:
             return None
         if m.kind in FN_KINDS:
-            cur = Target(idx.ret_type_def(m), False) if s.call else None
+            cur = None
+            if s.call:
+                cur = Target(idx.ret_type_def(m), False)
+                cur.view = idx.view_of(m)  # a method returning a view (phase 4h review)
         elif m.kind in TYPE_KINDS:
             cur = Target(m, True)
         elif m.kind == "variant":
             cur = Target(cur.tdef, False)
         else:
             cur = Target(idx.value_type_def(m), False)
+            cur.view = idx.view_of(m)  # a field holding a view: `s.v.` (phase 4h review)
         i += 1
     return cur
 
@@ -1575,6 +1619,16 @@ def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict
         # Embedded members too (phase 4g); after `Writer.` only its methods
         # (`Writer.write_all(&mut f, ..)`; v1 has no `I.CONST`).
         members = idx.all_members(d)
+        if t.view != "" and not t.is_type:
+            # Through a view (phase 4h): the methods it can call and the
+            # constants it can read (decisions D-201).
+            for m in members:
+                ok = view_member_kind(m, t.view == "shared")
+                if ok == "method":
+                    items.append(completion_item(idx, m, CK_METHOD, "0"))
+                elif ok == "const":
+                    items.append(completion_item(idx, m, CK_CONSTANT, "1"))
+            return items
         if iface_itself:
             for m in members:
                 if m.kind == "method" or m.kind == "assoc_fn":
@@ -1607,6 +1661,49 @@ def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict
                 hidden.add(m.name)
         items.extend(reflect_items(hidden))
     return items
+
+
+def view_member_kind(m: Def, shared: bool) -> str:
+    """"method" / "const" when the interface member ``m`` can be used
+    through a view (a `dyn &I` when ``shared``), else "": no `self: Self`
+    method, no `&mut Self` one through `dyn &I`, nothing mentioning `Self`
+    outside the receiver, no `type` constant (spec 3.5, decisions D-201)."""
+    node = m.node
+    if isinstance(node, A.ConstDecl):
+        te = unparen(node.ty)
+        if te is None or mentions_self(te) or (isinstance(te, A.Name) and te.ident in ("type", "comptime_int",
+                                                                                       "comptime_float")):
+            return ""
+        return "const"
+    if not isinstance(node, A.FnDecl) or len(node.params) == 0 or node.params[0].name != "self":
+        return ""
+    rt = unparen(node.params[0].ty)
+    if not isinstance(rt, A.Unary) or (rt.op != "&" and rt.op != "&mut"):
+        return ""  # `self: Self`: consuming
+    if rt.op == "&mut" and shared:
+        return ""
+    k = 1
+    while k < len(node.params):
+        if mentions_self(node.params[k].ty):
+            return ""
+        k += 1
+    if node.ret is not None and mentions_self(node.ret):
+        return ""
+    return "method"
+
+
+def mentions_self(e: object) -> bool:
+    """The type expression ``e`` names `Self` (a walk of its nodes)."""
+    stack: list[object] = [e]
+    n = 0
+    while len(stack) > 0 and n < 512:
+        cur = stack.pop()
+        n += 1
+        if isinstance(cur, A.Name) and cur.ident == "Self":
+            return True
+        for ch in node_children(cur):
+            stack.append(ch)
+    return False
 
 
 def reflect_items(hidden: set[str]) -> list[dict]:

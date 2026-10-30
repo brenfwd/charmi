@@ -198,6 +198,21 @@ def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = 
     if isinstance(ty, T.RefType) or (raw and isinstance(ty, T.RawPtrType)):
         out.append(ty.pointee)
         ref_pointees(ty.pointee, out, visiting, raw)
+    elif isinstance(ty, T.DynType):
+        # A view points to a value of one of the types that have a table
+        # for its interface (the program is closed after sema: phase 4h,
+        # decisions D-203), its erased pointee.
+        et = T.ErasedType(ty.iface)
+        out.append(et)
+        ref_pointees(et, out, visiting, raw)
+    elif isinstance(ty, T.ErasedType):
+        # The references inside a value of each of those types (each
+        # interface once: a type with a table may hold a view of it).
+        if ty.iface.uid in visiting:
+            return
+        visiting.add(ty.iface.uid)
+        for ct in ty.iface.view_types:
+            ref_pointees(ct, out, visiting, raw)
     elif isinstance(ty, T.SliceType):
         out.append(ty.elem)
         ref_pointees(ty.elem, out, visiting, raw)
@@ -225,9 +240,21 @@ def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
     """True if a value of type ``ty`` can be stored inline in ``container``
     (``container`` itself or a field / element of it, transitively).  A
     struct / enum explored once is not explored again (``ref_pointees``): a
-    False below it stays False, a True ends the whole query."""
+    False below it stays False, a True ends the whole query.  A view's
+    erased pointee (``types.ErasedType``) is each of the types with a table
+    for its interface (decisions D-203)."""
     if container == ty:
         return True
+    if isinstance(container, T.ErasedType):
+        for ct in container.iface.view_types:
+            if has_component(ct, ty, visiting):
+                return True
+        return False
+    if isinstance(ty, T.ErasedType):
+        for ct in ty.iface.view_types:
+            if has_component(container, ct, visiting):
+                return True
+        return False
     if isinstance(container, T.StructType):
         if container.uid in visiting:
             return False
@@ -301,6 +328,20 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
         if ty.mut and not raw:
             return True
         return _reaches(ty.pointee, raw, visiting)
+    if isinstance(ty, T.DynType):
+        # A mutable view is a `&mut`; behind it is a value of one of the
+        # types with a table for its interface (decisions D-203).
+        if ty.mut and not raw:
+            return True
+        return _reaches(T.ErasedType(ty.iface), raw, visiting)
+    if isinstance(ty, T.ErasedType):
+        if ty.iface.uid in visiting:
+            return False
+        visiting.add(ty.iface.uid)
+        for ct in ty.iface.view_types:
+            if _reaches(ct, raw, visiting):
+                return True
+        return False
     if isinstance(ty, T.SliceType):
         return _reaches(ty.elem, raw, visiting)
     if isinstance(ty, T.StructType):
@@ -651,8 +692,13 @@ class _FnChecker:
             if isinstance(ety, T.ArrayType) and T.contains_ref(ety.elem):
                 return self.held(h, rv.place.local)
             return set()
+        if isinstance(rv, cir.MakeView):
+            # A view holds what its reference holds (phase 4h, D-203).
+            return self.ptr_loans(h, rv.ref)
+        if isinstance(rv, cir.Upcast):
+            return self.ptr_loans(h, rv.operand)
         if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp,
-                           cir.EnterRecursion)):
+                           cir.EnterRecursion, cir.ViewConst)):
             return set()
         raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -765,7 +811,9 @@ class _FnChecker:
             aty = self.fn.operand_type(a)
             if not self.carries_loans(aty):
                 continue
-            if unfiltered:
+            if unfiltered or (inst.slot is not None and a is inst.args[0]):
+                # Through a view the callee is not known: its result may
+                # hold every loan of the view, conservatively (D-203).
                 for lid in self.operand_loans(h, a):
                     out.add(lid)
                 continue
@@ -939,6 +987,12 @@ class _FnChecker:
             self.operand_use(rv.index, uses)
         elif isinstance(rv, cir.EnterRecursion):
             pass  # reads no place (D-129)
+        elif isinstance(rv, cir.MakeView):
+            self.operand_use(rv.ref, uses)
+        elif isinstance(rv, cir.ViewConst):
+            uses.append(rv.place.local)
+        elif isinstance(rv, cir.Upcast):
+            self.operand_use(rv.operand, uses)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -1309,6 +1363,12 @@ class _FnChecker:
             self.check_operand(rv.index, live_loans, span, reserved)
         elif isinstance(rv, cir.EnterRecursion):
             pass  # reads no place (D-129)
+        elif isinstance(rv, cir.MakeView):
+            self.check_operand(rv.ref, live_loans, span, reserved)
+        elif isinstance(rv, cir.ViewConst):
+            self.check_access(rv.place, READ, live_loans, span, reserved)
+        elif isinstance(rv, cir.Upcast):
+            self.check_operand(rv.operand, live_loans, span, reserved)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 

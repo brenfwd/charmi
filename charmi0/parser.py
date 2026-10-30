@@ -177,7 +177,7 @@ def can_start_expr(tok: Token) -> bool:
         return tok.text in (
             "true", "false", "null", "not", "try", "if", "match", "while", "for",
             "loop", "break", "continue", "return", "comptime", "unsafe", "fn",
-            "struct", "enum", "union", "linear", "quote", "type", "extern", "interface",
+            "struct", "enum", "union", "linear", "quote", "type", "extern", "interface", "dyn",
         )
     if k == "punct":
         return tok.text in ("-", "*", "**", "&", "~", "?", "??", "!", "(", "[", "{", ".")
@@ -190,7 +190,7 @@ def starts_type(tok: Token) -> bool:
     if k == "ident" or k == "builtin":
         return True
     if k == "kw":
-        return tok.text in ("fn", "struct", "enum", "union", "linear", "type", "extern", "interface")
+        return tok.text in ("fn", "struct", "enum", "union", "linear", "type", "extern", "interface", "dyn")
     if k == "punct":
         # `**` is deliberately absent: `[0] ** 4096` is array repetition.
         # `??` is a type start (`[2]??u8`): an array literal is never an
@@ -1725,6 +1725,11 @@ class Parser:
                     return self.parse_fn_type(start, False)
                 self.advance()
                 self.fail_expected("`(` (function type) or `|` (closure) after `fn`")
+            if w == "dyn":
+                return self.parse_dyn(start, False)
+            if w == "linear" and tok_is(self.peek(1), "dyn"):
+                self.advance()
+                return self.parse_dyn(start, True)
             if w == "struct" or w == "enum" or w == "union" or w == "linear":
                 return self.parse_type_decl_expr(start, [])
             if w == "interface":
@@ -1753,6 +1758,70 @@ class Parser:
                 return self.parse_dot_name()
         self.fail_expected("expression")
         raise ParseError()  # not reached
+
+    def parse_dyn(self, start: int, linear: bool) -> ast.Expr:
+        """``dyn_expr = "dyn" [ "&" ] ( path | "(" expr ")" ) [ "(" expr ")" ]``
+        (spec 3.5; phase 4h, decisions D-200): ``ast.DynType`` without an
+        argument, ``ast.DynConvert`` with one.  It is a primary, so postfix
+        operators apply to the view (``dyn W(&mut f).flush()``).  The
+        argument's ``(`` must be on the ``dyn`` line (D-002's call rule).
+        ``dyn &I(e)``, no or several arguments and a missing interface are
+        S001 with a help."""
+        dyn_tok = self.advance()  # dyn
+        shared = False
+        amp: Token | None = None
+        if self.at("&"):
+            amp = self.advance()
+            shared = True
+        t = self.cur()
+        iface: ast.Expr
+        if t.kind == "ident":
+            self.advance()
+            iface = ast.Name(span=t.span, ident=t.text)
+            while self.at(".") and self.peek(1).kind == "ident":
+                self.advance()
+                n = self.advance()
+                iface = ast.Field(span=self.span_from(t.span.start), base=iface, name=n.text, name_span=n.span)
+        elif tok_is(t, "(") and not t.invisible:
+            iface = self.parse_paren()
+        elif t.kind == "builtin" or (tok_is(t, "(") and t.invisible):
+            # `dyn @This()` is no interface either, but sema says why
+            # (N005); an `Ast(.Type)` splice is the interface itself.
+            iface = self.parse_primary(False)
+        else:
+            help = "write the interface's name, `dyn Writer`; a generic one in parentheses, `dyn (Iter(u8))`"
+            if tok_is(t, "mut"):
+                help = ("a `dyn I` is the view made from `&mut x` and `dyn &I` the one made from `&x`: write "
+                        "`dyn I` (decisions D-200)")
+            at = t.span
+            if t.nl_before or t.kind == "eof":
+                at = dyn_tok.span  # nothing follows on its line: the `dyn` itself
+                if amp is not None:
+                    at = Span(self.src, dyn_tok.span.start, amp.span.end)
+            self.diags.error("S001", f"expected an interface after `{'dyn &' if shared else 'dyn'}`, found "
+                             f"{describe(t)}", at, label="expected an interface", help=help)
+            raise ParseError()
+        nxt = self.cur()
+        if not tok_is(nxt, "(") or nxt.invisible or (nxt.nl_before and self.nl_sensitive):
+            return ast.DynType(span=self.span_from(start), iface=iface, shared=shared, linear=linear)
+        open_tok = nxt
+        args = self.parse_call_args()
+        whole = self.span_from(start)
+        if shared and amp is not None:
+            text = self.src.text[iface.span.start:iface.span.end]
+            self.diags.error("S001", "a conversion is written `dyn I(&x)`, not `dyn &I(x)`",
+                             Span(self.src, amp.span.start, whole.end), label="`&` before the interface",
+                             help=f"borrow the argument instead: `dyn {text}(&x)` makes the view of `&x`, whose type "
+                                  f"is `dyn &{text}` (decisions D-200)")
+        if len(args) != 1:
+            what = "no argument" if len(args) == 0 else f"{len(args)} arguments"
+            self.diags.error("S001", f"`dyn` conversion takes exactly one argument, found {what}",
+                             Span(self.src, open_tok.span.start, whole.end), label="expected one argument",
+                             help="write `dyn I(&x)` or `dyn I(&mut x)` (one reference), or `dyn I` alone for the "
+                                  "type (decisions D-200)")
+        if len(args) == 0 or (shared and amp is not None):
+            return ast.DynType(span=whole, iface=iface, shared=shared, linear=linear)
+        return ast.DynConvert(span=whole, iface=iface, arg=args[0], linear=linear)
 
     def parse_paren(self) -> ast.Expr:
         open_tok = self.advance()
@@ -3077,6 +3146,21 @@ def to_tree(node: object, spans: bool) -> object:
         return [head("slicetype", node, spans), to_tree(node.elem, spans)]
     if isinstance(node, ast.OptionalType):
         return [head("optional", node, spans), to_tree(node.inner, spans)]
+    if isinstance(node, ast.DynType):
+        t = [head("dyn", node, spans)]
+        if node.linear:
+            t.append("linear")
+        if node.shared:
+            t.append("&")
+        t.append(to_tree(node.iface, spans))
+        return t
+    if isinstance(node, ast.DynConvert):
+        t = [head("dyn-convert", node, spans)]
+        if node.linear:
+            t.append("linear")
+        t.append(to_tree(node.iface, spans))
+        t.append(to_tree(node.arg, spans))
+        return t
     if isinstance(node, ast.ErrorUnionType):
         return [head("errunion", node, spans), opt_tree(node.error, spans), to_tree(node.ok, spans)]
     if isinstance(node, ast.FnTypeExpr):

@@ -649,6 +649,11 @@ def ast_children(e: ast.Expr) -> list[ast.Expr]:
         out.append(e.elem)
     elif isinstance(e, ast.OptionalType):
         out.append(e.inner)
+    elif isinstance(e, ast.DynType):
+        out.append(e.iface)
+    elif isinstance(e, ast.DynConvert):
+        out.append(e.iface)
+        out.append(e.arg)
     elif isinstance(e, ast.ErrorUnionType):
         out.append(e.ok)
         if e.error is not None:
@@ -841,7 +846,7 @@ def is_type_syntax(e: ast.Expr) -> bool:
     """A type expression that cannot be a value (`*T`, `[]T`, `?T`, ...)."""
     e = unparen(e)
     return isinstance(e, (ast.PtrType, ast.ArrayType, ast.SliceType, ast.OptionalType, ast.ErrorUnionType,
-                          ast.StructType, ast.EnumType, ast.UnionType, ast.InterfaceType))
+                          ast.StructType, ast.EnumType, ast.UnionType, ast.InterfaceType, ast.DynType))
 
 
 def line_start_help(e: ast.Field, default: str | None) -> str | None:
@@ -966,6 +971,8 @@ def path_str(h: hir.HExpr) -> str:
         return h.local.name
     if isinstance(h, hir.HStatic):
         return source_text(h.span)  # a constant's static data (phase 4a)
+    if isinstance(h, hir.HViewConst):
+        return source_text(h.span)  # `v.DIMS`, read through a view's table (phase 4h, D-205)
     cap = capture_field_name(h)
     if cap is not None:
         return cap
@@ -990,6 +997,8 @@ def path_str(h: hir.HExpr) -> str:
         return path_str(base) + "[" + idx + "]"
     if isinstance(h, hir.HDeref) and isinstance(h.base, hir.HStatic):
         return source_text(h.span)  # a constant's static data (phase 4a)
+    if isinstance(h, hir.HDeref) and isinstance(h.base, hir.HViewConst):
+        return source_text(h.span)  # `v.DIMS`: read through a view's table (phase 4h, D-205)
     if isinstance(h, hir.HDeref):
         return "*" + path_str(h.base)
     return "<value>"
@@ -1203,7 +1212,7 @@ LATER_BUILTINS: dict[str, str] = {}
 
 TYPE_EXPR_NODES = (
     ast.StructType, ast.EnumType, ast.UnionType, ast.PtrType, ast.ArrayType,
-    ast.SliceType, ast.OptionalType, ast.ErrorUnionType, ast.FnTypeExpr, ast.InterfaceType,
+    ast.SliceType, ast.OptionalType, ast.ErrorUnionType, ast.FnTypeExpr, ast.InterfaceType, ast.DynType,
 )
 
 
@@ -1875,6 +1884,67 @@ class MemberBinding:
         self.narrowed = narrowed
 
 
+class ViewMember:
+    """How one member of an interface is reached through a ``dyn`` view
+    (phase 4h, spec 3.5 "What it can call", decisions D-201, D-202):
+    ``sig`` its signature with ``Self`` the interface's opaque ``Self``
+    (None when it failed), ``slot`` its method or constant slot in the
+    interface's tables (-1: none), ``reason`` why it has none ("" when it
+    has one): "consuming" (a ``self: Self`` method), "self" (``Self``
+    outside the receiver, or a constant of a ``Self``-dependent type),
+    "comptime" (a constant of a comptime-only type), "error" (its
+    signature failed and was reported at the interface).  ``static``: a
+    constant whose slot points to static data (a slice or aggregate)."""
+
+    def __init__(self, member: T.InterfaceMember, sig: "MemberSig | None", reason: str):
+        self.member = member
+        self.sig = sig
+        self.slot = -1
+        self.reason = reason
+        self.static = False
+
+
+class ViewInfo:
+    """Sema's view of an interface's tables (``Checker.view_layout``):
+    every member's ``ViewMember`` by name, and the ``types.ViewLayout``
+    codegen lays the tables out by."""
+
+    def __init__(self, layout: T.ViewLayout):
+        self.layout = layout
+        self.by_name: dict[str, ViewMember] = {}
+        self.methods: list[ViewMember] = []
+        self.consts: list[ViewMember] = []
+
+
+def view_borrow_text(arg: ast.Expr, mut: bool) -> str:
+    """What a `dyn` conversion's view borrows, for tools (D-204)."""
+    a = unparen(arg)
+    if isinstance(a, ast.Unary) and (a.op == "&" or a.op == "&mut"):
+        text = source_text(a.operand.span)
+        if "\n" in text or len(text) > 30:
+            text = "the value"
+        else:
+            text = "`" + text + "`"
+        if a.op == "&mut":
+            return "borrows " + text + " mutably while the view lives"
+        return "borrows " + text + " (shared) while the view lives"
+    text = source_text(arg.span)
+    if "\n" in text or len(text) > 30:
+        text = "the reference"
+    else:
+        text = "`" + text + "`"
+    if mut:
+        return "reborrows " + text + " while the view lives"
+    return "borrows what " + text + " borrows"
+
+
+def view_scalar(t: T.Type) -> bool:
+    """A constant of type ``t`` is stored in its table slot by value (else
+    the slot points to read-only static data holding it; D-202)."""
+    return (isinstance(t, (T.IntType, T.RangeType, T.BoolType, T.FloatType, T.RawPtrType, T.FnType,
+                           T.RefType)))
+
+
 def define_self(scope: R.LocalScope, cv: R.ConstValue, it: T.InterfaceType) -> None:
     """Bind ``Self`` for an interface's member signatures and default
     methods: also under the hygiene context of the expansion that wrote
@@ -2182,6 +2252,15 @@ class Checker:
         self.defaults_checked: set[tuple[int, int]] = set()
         self.member_bindings: dict[tuple[int, int], MemberBinding] = {}
         self.binding_owner: list[int] = []
+        # Phase 4h (`dyn I` views; decisions D-200..D-203): the slots of
+        # each interface's tables by interface uid; the tables by (interface
+        # uid, type key) and in creation order; for tools, each conversion
+        # and call through a view (``hir.HProgram.view_uses``).
+        self.view_infos: dict[int, ViewInfo] = {}
+        self.vtables: dict[tuple[int, str], hir.HVTable] = {}
+        self.vtable_list: list[hir.HVTable] = []
+        self.vtable_failed: set[tuple[int, str]] = set()
+        self.view_uses: list[tuple[Span, T.Type, T.Type | None, str]] = []
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -2355,7 +2434,8 @@ class Checker:
                             member_uses=list(self.member_uses), reflect_uses=list(self.reflect_uses),
                             this_uses=list(self.this_uses), compile_errors=list(self.compile_errors),
                             embedded_files=self.embedded_list(), embed_uses=list(self.embed_uses),
-                            expansions=list(self.expansion_uses), raw_token_args=list(self.raw_token_args))
+                            expansions=list(self.expansion_uses), raw_token_args=list(self.raw_token_args),
+                            vtables=list(self.vtable_list), view_uses=list(self.view_uses))
 
     def precheck_only_fn(self, sym: R.FnSymbol) -> bool:
         """An instance made by the generic pre-check (a type argument is a
@@ -4140,6 +4220,16 @@ class Checker:
             return self.result_of(ok, err)
         if isinstance(e, ast.FnTypeExpr):
             return self.bounded_type(self.eval_fn_type(e, owner, scope), e.span)
+        if isinstance(e, ast.DynType):
+            it = self.dyn_iface(e.iface, e.linear, e.span, owner, scope)
+            if it is None:
+                return ERR
+            return T.DynType(it, not e.shared)  # phase 4h (decisions D-200)
+        if isinstance(e, ast.DynConvert):
+            self.error("N005", "expected a type, found a `dyn` conversion", e.span, label="a value, not a type",
+                       help="the type of a view is written without an argument: `dyn I` (made from `&mut x`) or "
+                            "`dyn &I` (made from `&x`) (decisions D-200)")
+            return ERR
         if isinstance(e, ast.Tuple):
             elems: list[T.Type] = []
             bad = False
@@ -4485,15 +4575,40 @@ class Checker:
         self.report_once("N005", f"`{it}` is an interface, not a type", span,
                          label="an interface is no value type",
                          help=f"take a type that satisfies it: `comptime W: {it}` and a `W` (or `&mut W`) "
-                              f"parameter; `dyn {it}` (a view through a function table) arrives with phase 4h "
-                              "(spec 3.5, decisions D-192)")
+                              f"parameter, or a view of one through its function table: `dyn {it}` (made from "
+                              f"`&mut x`) or `dyn &{it}` (made from `&x`) (spec 3.5, decisions D-192, D-200)")
 
     def eval_constraint_type(self, e: ast.Expr, owner: T.Type | None,
                              scope: R.LocalScope | None) -> T.Type:
         """The annotation of a comptime parameter or the argument of
         ``satisfies``: like ``eval_type``, except that an interface is
-        accepted (``comptime W: Writer``, decisions D-195)."""
-        return self.eval_type_inner(e, owner, scope)
+        accepted (``comptime W: Writer``, decisions D-195).  An interface
+        still being built (named from one of its own member signatures,
+        which may name its view, decisions D-205) has no members yet: T018,
+        as for any value that depends on itself (D-199)."""
+        t = self.eval_type_inner(e, owner, scope)
+        if isinstance(t, T.InterfaceType) and self.unbuilt_interface(t, e.span):
+            return ERR
+        return t
+
+    def unbuilt_interface(self, it: T.InterfaceType, span: Span) -> bool:
+        """T018 (once per place) when ``it``'s member table is still being
+        built, so nothing can be asked of its members: a constraint or a
+        satisfaction question in one of its own member signatures
+        (decisions D-199, D-205).  Naming its view, ``dyn &I``, is fine."""
+        if it.built:
+            return False
+        self.report_once("T018", f"the interface `{it}` is used while it is being defined", span,
+                         label="its member table is still being built",
+                         help=f"a member signature of `{it}` may name its view (`dyn &{it}`), but cannot constrain a "
+                              "type by it or ask what satisfies it (decisions D-199, D-205)",
+                         secondary=self.defined_here(it))
+        return True
+
+    def defined_here(self, it: T.InterfaceType) -> list[Label]:
+        if it.span is None:
+            return []
+        return [Label(it.span, "defined here")]
 
     def comptime_param_type(self, e: ast.Expr, owner: T.Type | None,
                             scope: R.LocalScope | None) -> tuple[T.Type, T.InterfaceType | None]:
@@ -4524,8 +4639,8 @@ class Checker:
         self.param_types_evaluating.add(key)
         t = self.type_path(u, owner, env)
         self.param_types_evaluating.discard(key)
-        if isinstance(t, T.InterfaceType):
-            return t
+        if isinstance(t, T.InterfaceType) and t.built:
+            return t  # one still being built is T018 where the annotation is evaluated (D-205)
         return None
 
     def create_interface(self, node: ast.InterfaceType, name: str, module: R.ModuleScope, env: R.LocalScope | None,
@@ -4542,6 +4657,11 @@ class Checker:
         it.constructed = sym is None
         it.precheck_only = self.scope_holds_param(env)  # made by a generic's pre-check (D-199)
         it.self_param = T.ParamType("Self", True, it)
+        if sym is not None:
+            # Named while its members are built, as a struct is (`next:
+            # ?&L`): a member signature may name the interface's own view,
+            # `dyn &Node`, or a type that does (decisions D-205).
+            sym.value = R.ConstValue("type", T.TYPE, type_value=it)
         if entry is not None and entry.partial is None:
             entry.partial = it
         self.interfaces.append(it)
@@ -4560,17 +4680,18 @@ class Checker:
                                 "interfaces; variants belong in an `enum` (spec 3.5)")
                 it.has_error = True
                 continue
-            et = self.eval_constraint_type(em, None, env)
+            et = self.eval_type_inner(em, None, env)
             if is_err(et):
                 continue
             if not isinstance(et, T.InterfaceType):
                 self.report_not_interface(et, em.span, "embedded", self.return_type_hint(node, em))
                 continue
             if not et.built:
-                # A memoized constructor returned an interface still being
-                # built: an embedding cycle (`I(T)` embedding `J(T)`
-                # embedding `I(T)`), T018 as for `const A = interface { A }`
-                # (decisions D-199).
+                # An interface still being built (a constant's, named while
+                # its members are built, or a memoized constructor's): an
+                # embedding cycle (`const A = interface { A }`, `I(T)`
+                # embedding `J(T)` embedding `I(T)`), T018 (decisions D-199,
+                # D-205).
                 self.error("T018", f"the interface `{et}` embeds itself", em.span,
                            label="an embedding cycle",
                            help="an interface cannot embed itself, directly or through other interfaces (spec 3.5)")
@@ -5050,6 +5171,9 @@ class Checker:
         Memoized per (interface, type, module)."""
         if ms is None:
             ms = self.scope
+        # Its callers report T018 for an interface still being built (no
+        # member table yet: nothing may be memoized; D-205).
+        assert it.built, "satisfaction asked of an interface being built"
         key = (it.uid, t, id(ms))
         found = self.satisfy_memo.get(key)
         if found is not None:
@@ -5288,7 +5412,7 @@ class Checker:
         member or declaration (decisions D-193).  An interface whose
         definition reported an error satisfies nothing, silently (no
         cascade)."""
-        if it.has_error:
+        if it.has_error or self.unbuilt_interface(it, span):
             return False
         mism = self.satisfies(t, it)
         if len(mism) == 0:
@@ -5527,6 +5651,239 @@ class Checker:
         hfn.locals = list(hfn.params)
         self.member_stubs[key] = hfn
         return hfn
+
+    # -- `dyn I` views (phase 4h, spec 3.5 "`dyn I`", decisions D-200..D-203) --
+
+    def dyn_iface(self, iface_e: ast.Expr, linear: bool, span: Span, owner: T.Type | None,
+                  scope: R.LocalScope | None) -> T.InterfaceType | None:
+        """The interface of ``dyn I`` / ``dyn I(e)``: N005 for anything else
+        (4g's not-an-interface code), T015 for ``linear dyn`` (Phase 5);
+        None after an error (an interface whose definition failed, reported
+        there, makes no view: no cascade).  An interface still being built
+        is fine: its member signatures may name its own view (D-205)."""
+        t = self.eval_type_inner(iface_e, owner, scope)
+        if is_err(t):
+            return None
+        if not isinstance(t, T.InterfaceType):
+            hint = ("`dyn I` is a view through the interface `I`'s function table: name an interface, e.g. "
+                    "`dyn Writer`; a generic one in parentheses, `dyn (Iter(u8))` (spec 3.5, decisions D-200)")
+            self.report_not_interface(t, iface_e.span, "dyn", hint)
+            return None
+        if linear:
+            self.error("T015", "`linear dyn` is not supported yet", span, label="arrives with Phase 5",
+                       help="`linear dyn I(b)` owns a `Box(T)` and is consumed by one of `I`'s `self: Self` methods "
+                            "(spec 3.5); it arrives with `Box(T)` in Phase 5 -- use `dyn I(&mut x)`, a view, meanwhile "
+                            "(decisions D-200)")
+            return None
+        if t.has_error:
+            return None
+        return t
+
+    def view_layout(self, it: T.InterfaceType) -> ViewInfo:
+        """The slots of ``it``'s function tables (decisions D-202), once per
+        interface: one method slot per member callable through a view (a
+        ``&Self`` or ``&mut Self`` receiver, no ``Self`` elsewhere), in
+        member-table order; one constant slot per constant readable through
+        one (no comptime-only or ``Self``-dependent type); one pointer per
+        directly embedded interface.  ``self: Self`` methods get no slot
+        (Phase 5's ``linear dyn`` adds them)."""
+        found = self.view_infos.get(it.uid)
+        if found is not None:
+            return found
+        lay = T.ViewLayout()
+        info = ViewInfo(lay)
+        self.view_infos[it.uid] = info
+        sp = it.self_param
+        for m in it.members:
+            sig: MemberSig | None = None
+            if sp is not None:
+                sig = self.member_sig(m, sp, True)
+            reason = ""
+            if sig is None:
+                reason = "error"
+                if sp is not None and self.sig_known_per_type(m, sp):
+                    reason = "self"  # `[Self.N]u8`: known per type only (D-199)
+            elif m.kind == "fn":
+                if sig.self_kind == "value":
+                    reason = "consuming"
+                elif sig.self_kind == "":
+                    reason = "error"  # no receiver: C005 at the interface
+                else:
+                    for pt in sig.params:
+                        if T.contains_param(pt):
+                            reason = "self"
+                    if T.contains_param(sig.ret):
+                        reason = "self"
+            else:
+                if contains_comptime_only(sig.ty):
+                    reason = "comptime"
+                elif T.contains_param(sig.ty):
+                    reason = "self"
+            vm = ViewMember(m, sig, reason)
+            info.by_name[m.name] = vm
+            if reason != "" or sig is None:
+                continue
+            if m.kind == "fn":
+                vm.slot = len(info.methods)
+                info.methods.append(vm)
+                lay.methods.append(m.name)
+            else:
+                vm.slot = len(info.consts)
+                vm.static = not view_scalar(sig.ty)
+                info.consts.append(vm)
+                slot_ty = sig.ty
+                if vm.static:
+                    slot_ty = T.RefType(sig.ty, False)
+                lay.consts.append((m.name, slot_ty))
+        lay.embeds = len(it.embeds)
+        if not it.built:
+            # Asked while the table is still being built (a signature or
+            # default naming the interface's own view): not kept.
+            del self.view_infos[it.uid]
+            return info
+        it.view_layout = lay
+        return info
+
+    def embed_path(self, src: T.InterfaceType, dst: T.InterfaceType) -> list[int] | None:
+        """The indices into each table's embedded tables that lead from a
+        table of ``src`` to the one of ``dst`` (spec 3.5 "Upcasts"): empty
+        when they are one interface, the first path in listing order
+        (depth-first) when ``src`` embeds ``dst`` at any depth, else None.
+        An interface reached again through a diamond, already known not to
+        lead to ``dst``, is not searched again (linear in the embeddings;
+        decisions D-205)."""
+        failed: set[int] = set()
+        return self.embed_path_from(src, dst, failed)
+
+    def embed_path_from(self, src: T.InterfaceType, dst: T.InterfaceType, failed: set[int]) -> list[int] | None:
+        if src is dst:
+            return []
+        if src.uid in failed:
+            return None
+        i = 0
+        while i < len(src.embeds):
+            sub = self.embed_path_from(src.embeds[i], dst, failed)
+            if sub is not None:
+                out = [i]
+                for k in sub:
+                    out.append(k)
+                return out
+            i += 1
+        failed.add(src.uid)
+        return None
+
+    def vtable_for(self, t: T.Type, it: T.InterfaceType, span: Span) -> hir.HVTable | None:
+        """The function table of ``t`` for ``it`` (decisions D-202), made
+        once per (interface, type) after monomorphization -- with the tables
+        of ``t`` for every interface ``it`` embeds -- and listed in
+        ``HProgram.vtables``.  A slot holds ``t``'s own method, which wins,
+        else the default instantiated for ``t`` (4g's instance, shared with
+        the static calls); a constant slot ``t``'s constant (coerced to the
+        member's type) or the default.  None in a pre-check or definition
+        check (never compiled) or after an error (reported)."""
+        if self.prechecking > 0 or T.contains_param(t) or not it.built or it.has_error:
+            return None
+        key = (it.uid, CT.type_key(t, self.type_keys))
+        found = self.vtables.get(key)
+        if found is not None:
+            return found
+        if key in self.vtable_failed:
+            return None
+        info = self.view_layout(it)
+        name = "vtable." + CT.type_link_text(t) + "." + CT.link_spelling(str(it))
+        tbl = hir.HVTable(t, it, name)
+        self.vtables[key] = tbl
+        ok = True
+        for vm in info.methods:
+            hfn = self.table_method(t, vm.member, span)
+            if hfn is None:
+                ok = False
+                continue
+            tbl.methods.append(hfn)
+            tbl.method_names.append(vm.member.name)
+        for vm in info.consts:
+            h = self.table_const(t, vm, span)
+            if h is None:
+                ok = False
+                continue
+            tbl.consts.append(h)
+            tbl.const_names.append(vm.member.name)
+        for emb in it.embeds:
+            sub = self.vtable_for(t, emb, span)
+            if sub is None:
+                ok = False
+                continue
+            tbl.embeds.append(sub)
+        if not ok:
+            # Its error was reported (a default's definition check, D-196);
+            # a view made while it was filled keeps the incomplete table,
+            # which lowering leaves out (the program is not compiled).
+            assert self.diags.error_count() > 0, "a function table failed silently"
+            del self.vtables[key]
+            self.vtable_failed.add(key)
+            return None
+        tbl.complete = True
+        self.vtable_list.append(tbl)
+        it.view_types.append(t)  # what a `dyn I` may point to (D-203)
+        return tbl
+
+    def table_method(self, t: T.Type, m: T.InterfaceMember, span: Span) -> hir.HFunction | None:
+        """The function a table of ``t`` holds for the method ``m``: ``t``'s
+        own method (satisfaction checked that it is there and visible), else
+        the default instantiated for ``t``."""
+        if isinstance(t, (T.StructType, T.EnumType)):
+            own = t.assoc.get(m.name)
+            if isinstance(own, R.FnSymbol):
+                if not self.ensure_declared(own, span) or own.is_template:
+                    return None
+                self.use_fn(own, span)  # a member of a constructed type is checked once used (D-146)
+                return own.hfn
+        if not m.has_default():
+            return None
+        inst = self.default_instance(m, t, span)
+        if inst is None:
+            return None
+        return inst.hfn
+
+    def table_const(self, t: T.Type, vm: ViewMember, span: Span) -> hir.HExpr | None:
+        """The value a table of ``t`` holds for the constant ``vm``: ``t``'s
+        own constant coerced to the member's type, else the default; a
+        slice or aggregate as ``HDeref(HStatic)`` (the slot points to it)."""
+        m = vm.member
+        assert vm.sig is not None
+        ty = vm.sig.ty
+        cv: R.ConstValue | None = None
+        if isinstance(t, (T.StructType, T.EnumType)):
+            own = t.assoc.get(m.name)
+            if isinstance(own, R.ConstSymbol):
+                cv = self.eval_const(own, span)
+        if cv is None and isinstance(m.default_value, R.ConstValue):
+            cv = m.default_value
+        if cv is None or cv.kind == "error":
+            return None
+        if cv.kind == "int":
+            if isinstance(ty, T.RangeType):
+                return hir.HCoerce(ty, span, hir.HIntLit(ty.base, span, cv.int_value), "range")
+            if isinstance(ty, T.IntType):
+                return hir.HIntLit(ty, span, cv.int_value)
+            return None
+        if cv.kind == "float":
+            if isinstance(ty, T.FloatType):
+                return hir.HFloatLit(ty, span, round_float(cv.float_value, ty))
+            return None
+        if cv.kind == "bool":
+            return hir.HBoolLit(T.BOOL, span, cv.bool_value)
+        if cv.kind != "value":
+            return None
+        if CT.fn_in_static(cv.value):
+            self.report_once("T015", f"the constant `{m.iface}.{m.name}` of `{t}` points to data that holds a function "
+                             "value, which a function table cannot hold yet", span, label="function values in static data",
+                             help="read the constant on the type instead of through the view (decisions D-140, D-202)")
+            return None
+        if vm.static:
+            obj = CT.static_object(ty, cv.value)
+            return hir.HDeref(ty, span, hir.HStatic(T.RefType(ty, False), span, obj))
+        return CT.to_hir(cv.value, ty, span, True)
 
     def probe_constraints(self, sym: R.FnSymbol) -> None:
         """Find the comptime parameters of the template ``sym`` constrained
@@ -6670,6 +7027,8 @@ class Checker:
             # `t.satisfies(I)` over a type comptime code computes (phase 4g,
             # decisions D-198): the memoized answer, no quota beyond the call.
             if isinstance(arg, CT.VType) and isinstance(arg.ty, T.InterfaceType):
+                if self.unbuilt_interface(arg.ty, span):
+                    return None
                 return len(self.satisfies(t, arg.ty, module)) == 0
             self.diags.error("C009", f"`{t}.satisfies(..)` needs an interface", span,
                              label="not an interface", help="`T.satisfies(I)` takes an interface (spec 3.2, 3.5)")
@@ -9473,6 +9832,11 @@ class BodyChecker:
             return hir.HMakeSlice(target, h.span, ref, 0, arr.length)
         if isinstance(src, T.RawPtrType) and isinstance(target, T.RawPtrType) and self.ptr_weakens(src, target):
             return hir.HCoerce(target, h.span, h, "ptr")
+        if (isinstance(src, T.DynType) and isinstance(target, T.DynType) and src.iface is target.iface and src.mut
+                and not target.mut):
+            # `dyn I` -> `dyn &I`: a shared reborrow of the view, like `&mut T`
+            # -> `&T` (phase 4h, decisions D-200).
+            return hir.HCoerce(target, h.span, h, "view_shared")
         if isinstance(target, T.FnType) and isinstance(src, T.StructType) and src.closure is not None:
             return self.closure_to_fn(h, src, src.closure, target)
         help = None
@@ -9486,6 +9850,8 @@ class BodyChecker:
                     "(decisions D-060, D-067)")
         elif isinstance(target, T.RawPtrType) and isinstance(src, T.RefType):
             help = f"convert explicitly: `x as {target}` (decisions D-060)"
+        elif isinstance(target, T.DynType):
+            help = self.view_mismatch_help(h, src, target)
         elif T.is_error_set(target) or (T.is_result(target) and isinstance(target, T.EnumType)
                                         and T.is_error_set(target.args[1])):
             help = ("errors widen into an inferred error set only inside the `!T` function it is inferred for "
@@ -9505,6 +9871,26 @@ class BodyChecker:
         self.error("T001", f"mismatched types: expected `{target}`, found `{src}`", h.span,
                    label=f"expected `{target}`", help=help, notes=notes)
         return h
+
+    def view_mismatch_help(self, h: hir.HExpr, src: T.Type, target: T.DynType) -> str | None:
+        """The help of a T001 where a view is expected (phase 4h, decisions
+        D-201): a `dyn` is never made implicitly; a `dyn &I` cannot stand for
+        a `dyn I`; an upcast is explicit."""
+        text = source_text(h.span)
+        if "\n" in text or len(text) > 30:
+            text = "x"
+        it = target.iface
+        if isinstance(src, T.RefType) and not isinstance(src.pointee, T.DynType):
+            return (f"a view is never made implicitly: write `dyn {it}({text})` (spec 3.5 \"No implicit "
+                    "conversions\")")
+        if isinstance(src, T.DynType):
+            if src.iface is it and not src.mut and target.mut:
+                return (f"a view made from `&x` calls only `&Self` methods: declare the parameter `dyn &{it}` if it "
+                        f"calls no `&mut Self` method, or make the view from `&mut x` (decisions D-200)")
+            if self.c.embed_path(src.iface, it) is not None:
+                if src.mut or not target.mut:
+                    return f"upcast it explicitly: `dyn {it}({text})` (spec 3.5 \"Upcasts\")"
+        return None
 
     def coerce_range(self, h: hir.HExpr, target: T.Type) -> hir.HExpr | None:
         """The coercions of ``Range`` types (spec 3.4; phase 3b, decisions
@@ -9804,6 +10190,11 @@ class BodyChecker:
                 self.error("T006", f"cannot reborrow `{path_str(h)}` for this `&mut` argument", h.span,
                            label=reason, help=self.mutability_help(hir.HDeref(src.pointee, h.span, h)))
             return self.coerce(h, ty)
+        if (hir.is_place(h) and isinstance(src, T.DynType) and src.mut and isinstance(ty, T.DynType) and ty.mut
+                and src.iface is ty.iface):
+            # A mutable view passed for a `dyn I` parameter is reborrowed like
+            # a `&mut` (D-006), so it stays usable (phase 4h, decisions D-201).
+            return self.view_operand(h, True, "this argument")
         if not self.shared_reborrow(h, ty):
             h = self.use_value(h)
         return self.coerce(h, ty)
@@ -9813,6 +10204,9 @@ class BodyChecker:
         place ``h`` (`&mut T` to `&T`, `&mut [N]T` to `[]T`; decisions D-027,
         D-058): the `&mut` is not moved, so it stays usable."""
         src = h.ty
+        if (hir.is_place(h) and isinstance(src, T.DynType) and src.mut and isinstance(ty, T.DynType)
+                and not ty.mut and src.iface is ty.iface):
+            return True  # `dyn I` -> `dyn &I` (phase 4h, decisions D-200)
         if not hir.is_place(h) or not isinstance(src, T.RefType) or not src.mut:
             return False
         if isinstance(ty, T.RefType):
@@ -9920,6 +10314,8 @@ class BodyChecker:
             return self.check_type_expr(e)
         if isinstance(e, ast.Quote):
             return self.check_quote(e)  # phase 4e (D-172)
+        if isinstance(e, ast.DynConvert):
+            return self.check_dyn_convert(e)  # phase 4h (D-201)
         why = unsupported_reason(e)
         if why is None:
             why = f"`{type(e).__name__}` expressions are not supported yet"
@@ -10894,6 +11290,8 @@ class BodyChecker:
             return self.err_expr(e.span)
         cur = self.auto_deref(base)
         st = cur.ty
+        if isinstance(st, T.DynType):
+            return self.check_view_const(e, cur, st)  # a constant through a view (phase 4h, D-201)
         if self.constrained_misuse(st, f"the field `{e.name}`", e.name_span):
             return self.err_expr(e.span)  # fields are no interface members (phase 4g, D-196)
         if is_opaque(st):
@@ -12466,6 +12864,8 @@ class BodyChecker:
                             + "; `has(name)` and `satisfies(I)` are the ones that are called (decisions D-154)")
             self.infer_unused_args(e.args)
             return self.err_expr(e.span)
+        if isinstance(st, T.DynType):
+            return self.check_view_call(e, callee, cur, st)  # a call through a view (phase 4h, D-201)
         cons = T.constraint_of(st)
         if cons is not None:
             # A value of a constrained type parameter in a definition check:
@@ -12774,7 +13174,8 @@ class BodyChecker:
             return None
         if isinstance(h, hir.HDeref):
             bt = h.base.ty
-            if isinstance(h.base, hir.HStatic):
+            if isinstance(h.base, hir.HStatic) or isinstance(h.base, hir.HViewConst):
+                # Also `v.DIMS` read through a view's table (D-205).
                 return f"`{path_str(h)}` is a constant (read-only static data)"
             if isinstance(bt, T.RefType):
                 if bt.mut:
@@ -12869,6 +13270,13 @@ class BodyChecker:
                 return self.mutability_help(h.base)
         if isinstance(h, hir.HDeref):
             bt = h.base.ty
+            if isinstance(h.base, hir.HStatic) or isinstance(h.base, hir.HViewConst):
+                text = path_str(h)
+                if isinstance(h.ty, T.SliceType):
+                    return (f"`{text}` is a constant slice of read-only static data: copy its elements into a `var` "
+                            "array to change them (decisions D-014, D-140, D-205)")
+                return (f"a constant cannot be changed: copy it into a variable first (`var c = {text}`) "
+                        "(decisions D-014, D-140, D-205)")
             what = "the reference"
             if hir.is_place(h.base):
                 what = f"`{path_str(h.base)}`"
@@ -13930,6 +14338,9 @@ class BodyChecker:
         if not ok:
             help = ("integers and floats support all comparisons; `bool`, raw pointers and tuples of "
                     "comparable types support `==` and `!=` (decisions D-025, D-059)")
+            if isinstance(ty, T.DynType):
+                help = ("views have no `==`: they erase the type behind them; compare the values through a method "
+                        "of the interface (decisions D-200)")
             if isinstance(ty, T.EnumType):
                 help = "enums have no `==`: use `match`"
                 if T.is_option(ty):
@@ -15186,7 +15597,7 @@ class BodyChecker:
         default (spec 3.5 "a plain call on a concrete type only sees that
         type's own methods"; decisions D-197)."""
         for it in self.c.interfaces:
-            if it.has_error or not self.c.interface_visible(it):
+            if it.has_error or not it.built or not self.c.interface_visible(it):
                 continue
             m = it.member(name)
             if m is None or m.kind != "fn" or not m.has_default():
@@ -15318,6 +15729,313 @@ class BodyChecker:
         if not self.shared_reborrow(h, ty):
             h = self.use_value(h)
         return self.coerce(h, ty)
+
+    # -- `dyn I` views (phase 4h, spec 3.5 "`dyn I`", decisions D-200..D-203) --
+
+    def dyn_iface(self, iface_e: ast.Expr, linear: bool, span: Span) -> T.InterfaceType | None:
+        saved = self.lend_type_topics()
+        it = self.c.dyn_iface(iface_e, linear, span, self.owner, self.scope)
+        self.c.type_topics = saved[0]
+        self.c.type_closure_topic = saved[1]
+        return it
+
+    def check_dyn_convert(self, e: ast.DynConvert) -> hir.HExpr:
+        """``dyn I(e)`` (spec 3.5): a view of the reference ``e`` (``&x``,
+        ``&mut x``, a reference parameter -- reborrowed, D-006) whose
+        pointee satisfies ``I`` (C005 at the conversion), or the upcast of
+        the view ``e`` to ``I`` or an interface it embeds.  Never at compile
+        time (C008, decisions D-201)."""
+        it = self.dyn_iface(e.iface, e.linear, e.span)
+        if it is None:
+            self.infer_unused_args([e.arg])
+            return self.err_expr(e.span)
+        if self.in_comptime():
+            self.infer_unused_args([e.arg])
+            self.error("C008", f"a `dyn {it}` view cannot be made at compile time", e.span,
+                       label="not evaluable at compile time",
+                       help="views and calls through them are run-time only in v1; call the concrete value's methods "
+                            "in compile-time code (decisions D-201)")
+            return self.err_expr(e.span)
+        h = self.check_expr(e.arg, None)
+        if is_err(h.ty):
+            return self.err_expr(e.span)
+        if is_never(h.ty):
+            # The argument diverges (D-063): the conversion is still a view,
+            # as a call with a diverging argument has its result type; a
+            # mutable one, which may call every method (D-205).
+            return hir.HCoerce(T.DynType(it, True), e.span, h, "never")
+        src = h.ty
+        if isinstance(src, T.DynType):
+            return self.check_upcast(e, it, h, src)
+        if isinstance(src, T.RefType) and not isinstance(src.pointee, T.DynType):
+            return self.make_view(e, it, h, src)
+        if (isinstance(src, T.RefType) and isinstance(src.pointee, T.DynType) and it.built and not it.has_error
+                and len(self.c.satisfies(src.pointee, it)) == 0):
+            # A view type has no members, so it satisfies only an interface
+            # whose members all have defaults; a reference to one is then an
+            # ordinary conversion, a view of the view -- also in a generic
+            # instance with `T` a view type, whose definition check passed
+            # (spec 3.5, 6.2; decisions D-205).
+            return self.make_view(e, it, h, src)
+        self.report_dyn_arg(e, it, h)
+        return self.err_expr(e.span)
+
+    def make_view(self, e: ast.DynConvert, it: T.InterfaceType, h: hir.HExpr, src: T.RefType) -> hir.HExpr:
+        pointee = src.pointee
+        if not (is_opaque(pointee) and T.constraint_of(pointee) is None and not T.is_closed_param(pointee)):
+            # Only an unconstrained type parameter itself is checked at each
+            # instance; a constrained one by the opaque rule, and a type
+            # built from parameters (`Wrap(T)`, `(T, u8)`) by its members,
+            # at the definition, as a method call on it is (6.2; a
+            # pre-check keeps only its L codes, D-148; D-205).
+            if not self.c.require_satisfies(pointee, it, e.span, f"the type behind the reference (`{pointee}`)"):
+                return self.err_expr(e.span)
+        table: hir.HVTable | None = None
+        if not T.contains_param(pointee) and not is_opaque(pointee):
+            table = self.c.vtable_for(pointee, it, e.span)
+        ref = h
+        if hir.is_place(h) and src.mut:
+            reason = self.unique_reason(h)
+            if reason is not None:
+                self.error("T006", f"cannot reborrow `{path_str(h)}` for this view", h.span, label=reason,
+                           help=self.mutability_help(hir.HDeref(src.pointee, h.span, h)))
+            # Left as the place: lowering reborrows it, so it stays usable (D-006).
+        else:
+            ref = self.use_value(h)
+        dt = T.DynType(it, src.mut)
+        self.c.view_uses.append((e.span, dt, pointee, view_borrow_text(e.arg, src.mut)))
+        return hir.HMakeView(dt, e.span, ref, table)
+
+    def view_operand(self, h: hir.HExpr, mut: bool, what: str, written: Span | None = None) -> hir.HExpr:
+        """A view place or value used as a receiver or upcast: a mutable
+        view place is reborrowed by lowering (mutably for ``mut``, which
+        needs it reached uniquely: T006 through a shared reference, D-014,
+        D-096), a shared one copied, a value used as it is."""
+        dt = h.ty
+        if hir.is_place(h) and isinstance(dt, T.DynType) and dt.mut:
+            if mut:
+                d = self.shared_deref_of(h)
+                if d is not None or slice_elem_on_path(h):
+                    behind = "a `&` reference"
+                    if d is not None and isinstance(d.base.ty, T.RawPtrType):
+                        behind = "a `*` (const) pointer"
+                    if d is None:
+                        behind = "a slice, a shared borrow"
+                    shown = "the view `" + path_str(h) + "`"
+                    at = h.span
+                    if written is not None:
+                        at = written
+                        if "<" in shown:
+                            text = source_text(written)
+                            shown = "the view"
+                            if "\n" not in text and len(text) <= 30:
+                                shown = "the view `" + text + "` points to"
+                    self.error("T006", f"cannot borrow {shown} as mutable for {what}", at,
+                               label=f"a mutable view behind {behind}",
+                               help="a view's `&mut Self` methods need unique access to it: reach it through a "
+                                    "`&mut` or own it (decisions D-014, D-201)")
+            return h
+        return self.use_value(h)
+
+    def check_upcast(self, e: ast.DynConvert, it: T.InterfaceType, h: hir.HExpr, src: T.DynType) -> hir.HExpr:
+        """``dyn J(v)`` for a view ``v`` (spec 3.5 "Upcasts"): ``J`` is
+        ``v``'s interface or one it embeds at any depth (C005 otherwise);
+        the receiver kind stays ``v``'s."""
+        path = self.c.embed_path(src.iface, it)
+        if path is None:
+            self.error("C005", f"`{src}` cannot be converted to `dyn {it}`: `{src.iface}` does not embed `{it}`",
+                       e.span, label=f"`{src.iface}` does not embed `{it}`",
+                       notes=[f"`{src.iface}` does not embed `{it}`"],
+                       help="an upcast goes to the view's own interface or to one it embeds (spec 3.5 \"Upcasts\"); "
+                            f"make a new view of the value the view was made from instead: `dyn {it}(&value)` "
+                            "(decisions D-201, D-205)")
+            return self.err_expr(e.span)
+        cur = src.iface
+        for k in path:
+            self.c.view_layout(cur)  # each table on the way is laid out (D-202)
+            cur = cur.embeds[k]
+        self.c.view_layout(cur)
+        view = self.view_operand(h, src.mut, "this upcast")
+        dt = T.DynType(it, src.mut)
+        shown = source_text(e.arg.span)
+        if "\n" in shown or len(shown) > 30:
+            shown = "the view"
+        else:
+            shown = "`" + shown + "`"
+        self.c.view_uses.append((e.span, dt, None, f"upcast of {shown} (`{src}`): the same reference, through the "
+                                                    f"table of `{it}`"))
+        return hir.HUpcast(dt, e.span, view, path)
+
+    def report_dyn_arg(self, e: ast.DynConvert, it: T.InterfaceType, h: hir.HExpr) -> None:
+        """T001 for a `dyn` conversion of something that is no reference
+        or view (decisions D-201)."""
+        src = h.ty
+        text = source_text(e.arg.span)
+        shown = "\n" not in text and len(text) <= 30
+        if not shown:
+            text = "x"
+        iface_text = source_text(e.iface.span)
+        if "\n" in iface_text or len(iface_text) > 30:
+            iface_text = str(it)
+        if isinstance(src, T.RefType) and isinstance(src.pointee, T.DynType):
+            view = src.pointee
+            inner = ""
+            if text.startswith("&mut "):
+                inner = text[5:]
+            elif text.startswith("&"):
+                inner = text[1:]
+            elif shown:
+                inner = "*" + text  # a reference to a view (a parameter, a generic's `&T`)
+            if self.c.embed_path(view.iface, it) is None:
+                # No upcast leads there: suggest the value, not the view
+                # (decisions D-205).
+                help = (f"`{view.iface}` does not embed `{it}`, so the view cannot be upcast to it; make a view of the "
+                        f"value the view was made from: `dyn {iface_text}(&value)` (decisions D-201, D-205)")
+            elif inner == "":
+                help = (f"pass the view itself, an upcast: `dyn {iface_text}(v)`, or `v` where a view is expected "
+                        "(decisions D-201)")
+            else:
+                help = (f"pass the view itself: `dyn {iface_text}({inner})` (an upcast) or `{inner}` where a view is "
+                        "expected (decisions D-201)")
+            self.error("T001", f"`dyn {iface_text}(..)` takes a reference to a value, found a reference to the view "
+                       f"type `{view}`", e.arg.span, label="a reference to a view", help=help)
+            return
+        help = (f"borrow the value: `dyn {iface_text}(&{text})` or `dyn {iface_text}(&mut {text})` -- a view borrows "
+                "what it is made from (spec 3.5, decisions D-201)")
+        if isinstance(src, T.RawPtrType):
+            help = ("a view erases a reference, not a raw pointer: get a reference first (inside `unsafe`, `&*p`), "
+                    "then `dyn I(r)` (decisions D-201)")
+        elif T.is_option(src):
+            help = ("an optional reference may be `None`: match it first and convert the reference in the `Some` arm "
+                    "(decisions D-201)")
+        self.error("T001", f"`dyn {iface_text}(..)` takes a reference (`&T` or `&mut T`), found `{src}`", e.arg.span,
+                   label="expected `&T` or `&mut T`", help=help)
+
+    def report_c007(self, name: str, at: Span, dt: T.DynType, vm: ViewMember, kind: str) -> None:
+        """C007 (spec 3.5 "Errors"): ``vm`` cannot be used through the view
+        ``dt``, at the member's name, with a label at the member's receiver
+        declaration (decisions D-201)."""
+        m = vm.member
+        it = dt.iface
+        d = m.decl
+        sec: list[Label] = []
+        if isinstance(d, ast.FnDecl) and len(d.params) > 0 and d.params[0].name == "self":
+            sec.append(Label(d.params[0].span, "the receiver is declared here"))
+        elif isinstance(d, ast.FnDecl) or isinstance(d, ast.ConstDecl):
+            sec.append(Label(d.name_span, "declared here"))
+        if kind == "mut":
+            self.error("C007", f"`{name}` takes `self: &mut Self`, so it cannot be called through `{dt}`, a view "
+                       "made from `&x`", at, label="needs a view made from `&mut x`", secondary=sec,
+                       help=f"make the view from `&mut x`: `dyn {it}(&mut x)` (a `dyn {it}`), or call it on the concrete "
+                            "value (spec 3.5 \"What it can call\")")
+            return
+        if vm.reason == "consuming":
+            self.error("C007", f"`{name}` takes `self: Self`, so it cannot be called through `{dt}`", at,
+                       label="a consuming method", secondary=sec,
+                       help="a view only borrows the value: call it on the concrete value (spec 3.5 \"What it can "
+                            "call\"; Phase 5's `linear dyn I` owns it)")
+            return
+        if m.kind == "const":
+            what = "a comptime-only type" if vm.reason == "comptime" else "a type that depends on `Self`"
+            if vm.sig is not None:
+                what = f"the comptime-only type `{vm.sig.ty}`" if vm.reason == "comptime" else what
+            self.error("C007", f"the constant `{it}.{name}` has {what}, so it cannot be read through `{dt}`", at,
+                       label="not in the function table", secondary=sec,
+                       help=f"read it on the concrete type, `T.{name}`, where the type is known (decisions D-201)")
+            return
+        self.error("C007", f"`{name}` mentions `Self` outside its receiver, so it cannot be called through `{dt}`", at,
+                   label="the type behind a view is unknown", secondary=sec,
+                   help="call it on the concrete value, or through a constrained type parameter "
+                        f"`comptime T: {it}` (decisions D-201)")
+
+    def check_view_call(self, e: ast.Call, callee: ast.Field, cur: hir.HExpr, dt: T.DynType) -> hir.HExpr:
+        """``v.m(args)`` through a view (spec 3.5 "What it can call"): ``m``
+        is a member of the view's interface (its own, embedded ones and
+        defaults) that has a method slot; ``&mut Self`` methods need a view
+        made from ``&mut x`` (C007), which is reborrowed for the call."""
+        it = dt.iface
+        info = self.c.view_layout(it)
+        vm = info.by_name.get(callee.name)
+        if vm is None:
+            self.error("N004", f"no method named `{callee.name}` in the interface `{it}`", callee.name_span,
+                       label="not a member of the view's interface",
+                       help=f"a `{dt}` has the methods and constants of `{it}` only (spec 3.5)")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        m = vm.member
+        if m.kind != "fn":
+            self.error("T003", f"`{it}.{callee.name}` is a constant, not a method", callee.name_span,
+                       label="not a method", help=f"read it without parentheses: `v.{callee.name}`")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if vm.reason == "error" or vm.sig is None:
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)  # reported at the interface
+        if vm.reason != "":
+            self.report_c007(callee.name, callee.name_span, dt, vm, "")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        sig = vm.sig
+        mut = sig.self_kind == "mut"
+        if mut and not dt.mut:
+            self.report_c007(callee.name, callee.name_span, dt, vm, "mut")
+            self.infer_unused_args(e.args)
+            return self.err_expr(e.span)
+        if self.in_comptime():
+            self.infer_unused_args(e.args)
+            self.error("C008", f"a call through `{dt}` cannot be evaluated at compile time", e.span,
+                       label="not evaluable at compile time",
+                       help="views and calls through them are run-time only in v1; call the concrete value's methods "
+                            "in compile-time code (decisions D-201)")
+            return self.err_expr(e.span)
+        receiver = self.view_operand(cur, mut, f"method `{callee.name}`", callee.base.span)
+        if sig.is_unsafe:
+            self.require_unsafe(f"call to unsafe method `{it}.{m.name}`", e.span)
+        params: list[T.Type] = [dt]
+        names: list[str] = ["self"]
+        for pt in sig.params:
+            params.append(pt)
+        for pn in sig.names:
+            names.append(pn)
+        args = self.check_args(e, f"{it}.{m.name}", params, False, [receiver], names)
+        self.c.iface_uses.append((callee.name_span, m.iface, m.name))
+        self.c.view_uses.append((callee.name_span, dt, None, m.text))
+        rest = args[1:]
+        return hir.HCallView(sig.ret, e.span, receiver, vm.slot, rest, it, m.name, mut, list(sig.params),
+                             sig.is_unsafe)
+
+    def check_view_const(self, e: ast.Field, cur: hir.HExpr, dt: T.DynType) -> hir.HExpr:
+        """``v.NAME``: an associated constant read through the view's table
+        (spec 3.5: "Associated constants are stored in the table")."""
+        it = dt.iface
+        info = self.c.view_layout(it)
+        vm = info.by_name.get(e.name)
+        if vm is None:
+            self.error("N003", f"no constant `{e.name}` in the interface `{it}`", e.name_span, label="unknown member",
+                       help=line_start_help(e, f"a `{dt}` has the methods and constants of `{it}` only (spec 3.5)"))
+            return self.err_expr(e.span)
+        m = vm.member
+        if m.kind != "const":
+            self.error("T003", f"the method `{it}.{e.name}` cannot be used as a value", e.name_span,
+                       label="a method, used as a value", help=f"call it: `v.{e.name}(...)`")
+            return self.err_expr(e.span)
+        if vm.reason == "error" or vm.sig is None:
+            return self.err_expr(e.span)
+        if vm.reason != "":
+            self.report_c007(e.name, e.name_span, dt, vm, "")
+            return self.err_expr(e.span)
+        if self.in_comptime():
+            self.error("C008", f"a constant read through `{dt}` cannot be evaluated at compile time", e.span,
+                       label="not evaluable at compile time",
+                       help=f"read it on the concrete type, `T.{e.name}` (decisions D-201)")
+            return self.err_expr(e.span)
+        self.c.iface_uses.append((e.name_span, m.iface, m.name))
+        self.c.view_uses.append((e.name_span, dt, None, m.text))
+        ty = vm.sig.ty
+        if vm.static:
+            ptr = hir.HViewConst(T.RefType(ty, False), e.span, cur, vm.slot, e.name)
+            return hir.HDeref(ty, e.span, ptr)
+        return hir.HViewConst(ty, e.span, cur, vm.slot, e.name)
 
     def check_reflect_satisfies(self, e: ast.Call, callee: ast.Field, t: T.Type | None,
                                 operand: hir.HExpr | None) -> hir.HExpr:

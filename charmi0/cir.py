@@ -73,6 +73,15 @@ Model (MIR-like):
   its receiver as a ``Move`` of the closure's place directly in the
   ``Call``, so a second call is reported there as L009.
 
+* Phase 4h (decisions D-202, D-203): a ``dyn I`` view (``types.DynType``)
+  is made by ``MakeView(ref, table, ty)`` from a reference and one of the
+  program's function tables (``VTable``, ``Program.vtables``), upcast by
+  ``Upcast`` and read by ``ViewConst``; a call through it is a ``Call``
+  with ``slot`` (a ``ViewSlot``) whose first argument is the view.  The
+  D-006 reborrow of a view place ``w`` is ``Ref(*w, mut)`` into a
+  view-typed temporary: ``*w`` has the erased type ``types.ErasedType``, so
+  the loan freezes ``w`` like a reborrow of a ``&mut``.
+
 Scope/linearity protocol (what lowering guarantees, what checkers rely on):
 
 * ``StorageLive(l)`` before a user local's initializing ``Assign``; the
@@ -502,9 +511,84 @@ class EnterRecursion:
     max_depth: int
 
 
+@dataclass(eq=False)
+class VTable:
+    """The static function table of ``concrete`` for the interface
+    ``iface`` (phase 4h, decisions D-202), one per (concrete type,
+    interface) in ``Program.vtables``: ``methods`` one function per method
+    slot (the slots ``sema.Checker.view_layout`` gives the interface, in
+    member-table order; ``method_names`` their members), ``consts`` one
+    constant per constant slot (a scalar's value; a reference; for a slice
+    or aggregate the ``&T`` to its static data), ``embeds`` the table of
+    the same type for each directly embedded interface, so an upcast is one
+    load per level.  Codegen emits it as the ``private unnamed_addr
+    constant`` global ``name`` (made unique per program): the literal
+    struct ``{ ptr x methods, consts..., ptr x embeds }``."""
+
+    name: str
+    concrete: Type
+    iface: object
+    methods: list["Function"] = field(default_factory=list)
+    method_names: list[str] = field(default_factory=list)
+    consts: list["Const"] = field(default_factory=list)
+    const_names: list[str] = field(default_factory=list)
+    embeds: list["VTable"] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class MakeView:
+    """``dyn I(&x)`` (phase 4h, decisions D-202): the view ``ty`` (a
+    ``types.DynType``) ``{ ref, &table }`` of the reference operand ``ref``.
+    Its loans are those of ``ref``.  ``table`` is None only in CIR lowered
+    for the checkers (a pre-check, a definition check)."""
+
+    ref: Operand
+    table: VTable | None
+    ty: Type
+
+
+@dataclass(frozen=True)
+class ViewConst:
+    """Constant slot ``index`` of the table of the view at ``place`` (a
+    read of ``place``): an associated constant read through a view, of
+    type ``ty`` (``&T`` for a slice or aggregate constant)."""
+
+    place: Place
+    index: int
+    ty: Type
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class Upcast:
+    """The view ``ty`` of the reference ``operand`` (a view) holds, through
+    the table reached by following ``path`` (indices into each table's
+    ``embeds``; spec 3.5 "Upcasts").  Its loans are those of ``operand``."""
+
+    operand: Operand
+    path: tuple[int, ...]
+    ty: Type
+
+
+@dataclass(frozen=True)
+class ViewSlot:
+    """What a call through a view calls (``Call.slot``, phase 4h): method
+    slot ``slot`` of the table of the view ``Call.args[0]``, the member
+    ``name`` of ``iface``; ``params`` the member's parameter types after
+    the receiver (``Call.args[1:]``), ``ret`` its result, ``mut`` its
+    receiver kind (``&mut Self``)."""
+
+    iface: object
+    name: str
+    slot: int
+    params: tuple[Type, ...]
+    ret: Type
+    mut: bool
+
+
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
           | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp | TakeElem
-          | EnterRecursion)
+          | EnterRecursion | MakeView | ViewConst | Upcast)
 
 
 # ---------------------------------------------------------------------------
@@ -550,7 +634,14 @@ class Call:
     ``in_unsafe`` (phase 3d, decisions D-127): the call is written inside an
     ``unsafe { }`` block, so a recursion cycle through it is no P006 (spec
     7.1); calls in an ``unsafe fn`` need no flag (the function itself
-    allows it)."""
+    allows it).
+
+    A *view call* (phase 4h, decisions D-202) has ``func`` and ``callee``
+    None and ``slot`` set: it calls method slot ``slot.slot`` of the table
+    of the view ``args[0]`` (its ``view``) with the view's erased reference
+    as the receiver and ``args[1:]`` after it.  For the checkers the view is
+    an ordinary argument (a reborrowed mutable view is a two-phase
+    receiver, D-048)."""
 
     dest: Place | None
     func: "Function | ExternFn | None"
@@ -558,6 +649,14 @@ class Call:
     span: Span | None = None
     callee: Operand | None = None
     in_unsafe: bool = False
+    slot: "ViewSlot | None" = None
+
+    @property
+    def view(self) -> "Operand | None":
+        """The view of a view call, else None."""
+        if self.slot is None or len(self.args) == 0:
+            return None
+        return self.args[0]
 
 
 @dataclass(eq=False)
@@ -789,6 +888,8 @@ def call_ret(fn: Function, call: Call) -> Type:
     return type, or for an indirect call the ``FnType``'s."""
     if call.func is not None:
         return call.func.ret
+    if call.slot is not None:
+        return call.slot.ret
     if call.callee is None:
         raise TypeError("call without a callee")
     ft = fn.operand_type(call.callee)
@@ -810,6 +911,11 @@ def call_param_types(fn: Function, call: Call) -> list[Type]:
         for t in f.params:
             out.append(t)
         return out
+    if call.slot is not None:
+        out.append(fn.operand_type(call.args[0]))  # the view (phase 4h)
+        for t in call.slot.params:
+            out.append(t)
+        return out
     if call.callee is None:
         raise TypeError("call without a callee")
     ft = fn.operand_type(call.callee)
@@ -821,10 +927,13 @@ def call_param_types(fn: Function, call: Call) -> list[Type]:
 
 
 def projected_type(ty: Type, p: Projection) -> Type:
-    """The type of projection ``p`` applied to a place of type ``ty``."""
+    """The type of projection ``p`` applied to a place of type ``ty``.  The
+    pointee of a view (``*w``) is ``types.ErasedType`` (phase 4h, D-202)."""
     if isinstance(p, ProjDeref):
         if isinstance(ty, (T.RefType, T.RawPtrType)):
             return ty.pointee
+        if isinstance(ty, T.DynType):
+            return T.ErasedType(ty.iface)
         raise TypeError(f"deref of non-pointer type {ty}")
     if isinstance(p, ProjIndex):
         if isinstance(ty, T.ArrayType):
@@ -858,6 +967,9 @@ class Program:
     # decisions D-148): checked by linearity.py and borrow.py only (their
     # L-codes become C003), never by ranges.py, the call graph or codegen.
     prechecks: list[Function] = field(default_factory=list)
+    # The function tables of the `dyn I` views (phase 4h, decisions D-202),
+    # one per (concrete type, interface), in creation order.
+    vtables: list[VTable] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -921,6 +1033,10 @@ def fmt_operand(fn: Function, op: Operand) -> str:
         return f"copy {fmt_place(fn, op.place)}"
     if isinstance(op, Move):
         return f"move {fmt_place(fn, op.place)}"
+    return fmt_const(op)
+
+
+def fmt_const(op: Const) -> str:
     v = op.value
     if isinstance(v, Function):
         return f"const @{v.symbol}: {op.ty}"
@@ -985,6 +1101,16 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         return f"take_elem {fmt_place(fn, rv.place)}[{fmt_operand(fn, rv.index)}]"
     if isinstance(rv, EnterRecursion):
         return f"enter_recursion (max_depth {rv.max_depth})"
+    if isinstance(rv, MakeView):
+        table = "<no table>"
+        if rv.table is not None:
+            table = "@" + rv.table.name
+        return f"make_view {fmt_operand(fn, rv.ref)}, {table} : {rv.ty}"
+    if isinstance(rv, ViewConst):
+        return f"view_const {fmt_place(fn, rv.place)}.<{rv.name} #{rv.index}> : {rv.ty}"
+    if isinstance(rv, Upcast):
+        path = ", ".join(str(k) for k in rv.path)
+        return f"upcast {fmt_operand(fn, rv.operand)} via [{path}] : {rv.ty}"
     raise TypeError(rv)
 
 
@@ -1002,6 +1128,8 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
             callee = "@" + inst.func.name
         elif inst.callee is not None:
             callee = "indirect " + fmt_operand(fn, inst.callee)
+        elif inst.slot is not None:
+            callee = f"view <{inst.slot.iface}.{inst.slot.name} #{inst.slot.slot}>"
         else:
             callee = "<no callee>"
         args = ", ".join(fmt_operand(fn, a) for a in inst.args)
@@ -1062,6 +1190,25 @@ def format_function(fn: Function) -> str:
     return "\n".join(lines)
 
 
+def format_vtable(t: VTable) -> str:
+    """``vtable @vtable.File.Writer = File as Writer { ... }`` (phase 4h)."""
+    lines = [f"vtable @{t.name} = {t.concrete} as {t.iface} {{"]
+    i = 0
+    while i < len(t.methods):
+        lines.append(f"    fn #{i} {t.method_names[i]} = @{t.methods[i].symbol}")
+        i += 1
+    i = 0
+    while i < len(t.consts):
+        lines.append(f"    const #{i} {t.const_names[i]} = {fmt_const(t.consts[i])}")
+        i += 1
+    i = 0
+    while i < len(t.embeds):
+        lines.append(f"    embed #{i} {t.embeds[i].iface} = @{t.embeds[i].name}")
+        i += 1
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def format_program(prog: Program) -> str:
     parts = []
     for e in prog.externs:
@@ -1072,6 +1219,8 @@ def format_program(prog: Program) -> str:
         if e.stack_hint >= 0:
             hint = f"@stack_hint({e.stack_hint}) "
         parts.append(f"{hint}extern \"{e.abi}\" fn @{e.name}({ps}) -> {e.ret}")
+    for vt in prog.vtables:
+        parts.append(format_vtable(vt))
     for f in prog.functions:
         parts.append(format_function(f))
     return "\n\n".join(parts) + "\n"

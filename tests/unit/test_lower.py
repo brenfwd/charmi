@@ -273,7 +273,11 @@ def _operands_of_rvalue(rv) -> list:
         return [rv.lhs, rv.rhs]
     if isinstance(rv, cir.TakeElem):
         return [rv.index]
-    if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant, cir.EnterRecursion)):
+    if isinstance(rv, cir.MakeView):
+        return [rv.ref]
+    if isinstance(rv, cir.Upcast):
+        return [rv.operand]
+    if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant, cir.EnterRecursion, cir.ViewConst)):
         return []
     raise AssertionError(f"Verifier: unknown rvalue {rv!r}")
 
@@ -341,7 +345,7 @@ class Verifier:
         if isinstance(inst, cir.Assign):
             rv = inst.value
             if (isinstance(rv, cir.Ref) or isinstance(rv, cir.RawAddr) or isinstance(rv, cir.Discriminant)
-                    or isinstance(rv, cir.TakeElem)):
+                    or isinstance(rv, cir.TakeElem) or isinstance(rv, cir.ViewConst)):
                 self.check_base(st, rv.place, "borrow")
             for op in _operands_of_rvalue(rv):
                 self.use_operand(st, op)
@@ -349,7 +353,12 @@ class Verifier:
         elif isinstance(inst, cir.Call):
             for op in inst.args:
                 self.use_operand(st, op)
-            if inst.func is None:
+            if inst.func is None and inst.slot is not None:
+                # A call through a view (phase 4h, D-202): its view is `args[0]`.
+                if inst.callee is not None or len(inst.args) == 0 or not isinstance(
+                        self.fn.operand_type(inst.args[0]), T.DynType):
+                    self.fail("view call without a view")
+            elif inst.func is None:
                 # An indirect call (D-090) through a `fn` value.
                 if inst.callee is None or not isinstance(self.fn.operand_type(inst.callee), T.FnType):
                     self.fail("indirect call without a `fn`-typed callee")

@@ -433,6 +433,8 @@ class ModuleGen:
         self.depth_globals: dict[cir.Function, ir.GlobalVariable] = {}
         self.limit_global: ir.GlobalVariable | None = None
         self.stacksave_fn: ir.Function | None = None
+        # The function tables of the views (phase 4h, decisions D-202).
+        self.vtable_globals: dict[cir.VTable, ir.GlobalVariable] = {}
 
     # --- types ------------------------------------------------------------
 
@@ -465,7 +467,65 @@ class ModuleGen:
             return ir.LiteralStructType([self.ptr_type, ir.IntType(T.POINTER_BITS)])
         if isinstance(ty, T.EnumType):
             return self.enum_type(ty)
+        if isinstance(ty, T.DynType):
+            # A view: the erased reference and its table (phase 4h, D-202).
+            return ir.LiteralStructType([self.ptr_type, self.ptr_type])
         raise CodegenInternalError(f"type has no runtime representation: {ty}")
+
+    def vtable_type(self, it: T.InterfaceType) -> ir.LiteralStructType:
+        """The literal struct every function table of ``it`` is (decisions
+        D-202): one ``ptr`` per method slot, the constant slots, one ``ptr``
+        per embedded interface (``types.ViewLayout``)."""
+        lay = it.view_layout
+        if lay is None:
+            raise CodegenInternalError(f"the interface `{it}` has no table layout")
+        parts: list[ir.Type] = []
+        for _n in lay.methods:
+            parts.append(self.ptr_type)
+        for _cn, cty in lay.consts:
+            parts.append(self.mem_type(cty))
+        k = 0
+        while k < lay.embeds:
+            parts.append(self.ptr_type)
+            k += 1
+        return ir.LiteralStructType(parts)
+
+    def declare_vtables(self) -> None:
+        """Every function table of the program, in ``Program.vtables`` order
+        (sema's creation order, so the module is the same for every compile
+        of the program): a ``private unnamed_addr constant`` global named
+        after the table, ``.k`` added when two spell alike (D-202)."""
+        used: set[str] = set()
+        for vt in self.prog.vtables:
+            name = vt.name
+            k = 1
+            while name in used:
+                name = vt.name + "." + str(k)
+                k += 1
+            used.add(name)
+            assert isinstance(vt.iface, T.InterfaceType)
+            gv = ir.GlobalVariable(self.module, self.vtable_type(vt.iface), name=name)
+            gv.linkage = "private"
+            gv.unnamed_addr = True
+            gv.global_constant = True
+            gv.align = 8
+            self.vtable_globals[vt] = gv
+        for vt in self.prog.vtables:
+            gv = self.vtable_globals[vt]
+            vals: list[ir.Value] = []
+            for f in vt.methods:
+                vals.append(ir.values.FormattedConstant(self.ptr_type, self.callee(f).get_reference()))
+            for c in vt.consts:
+                vals.append(self.const_value(c))
+            for sub in vt.embeds:
+                vals.append(ir.values.FormattedConstant(self.ptr_type, self.vtable_globals[sub].get_reference()))
+            gv.initializer = ir.Constant(gv.value_type, vals)
+
+    def vtable_ref(self, vt: cir.VTable) -> ir.Value:
+        gv = self.vtable_globals.get(vt)
+        if gv is None:
+            raise CodegenInternalError(f"the function table {vt.name} is not part of the program")
+        return ir.values.FormattedConstant(self.ptr_type, gv.get_reference())
 
     def enum_type(self, et: T.EnumType) -> ir.Type:
         """``{ iTAG }`` or ``{ iTAG, [n x iUNIT] }``; a niche enum is a ``ptr``."""
@@ -776,6 +836,46 @@ class ModuleGen:
         gv.initializer = ir.Constant(llty, vals)
         return gv
 
+    def const_value(self, c: cir.Const) -> ir.Value:
+        """A constant as an LLVM constant expression, for a global's
+        initializer (a table slot, phase 4h) as well as an operand: static
+        data (D-140) -- a `&T` is its address, a `[]T` the slice over its
+        whole array --, a string literal's address, a scalar, a function's
+        address."""
+        ty = c.ty
+        v = c.value
+        if isinstance(v, bytes):
+            return ir.values.FormattedConstant(self.ptr_type, self.string_global(v).get_reference())
+        if isinstance(v, CT.MemObject):
+            gv = self.static_global(v)
+            ref = ir.values.FormattedConstant(self.ptr_type, gv.get_reference())
+            if isinstance(ty, T.SliceType):
+                n = 0
+                if isinstance(v.ty, T.ArrayType):
+                    n = v.ty.length
+                return ir.Constant(self.mem_type(ty), [ref, ir.Constant(ir.IntType(T.POINTER_BITS), n)])
+            return ref
+        if isinstance(ty, T.BoolType):
+            if v:
+                return ir.Constant(ir.IntType(1), 1)
+            return ir.Constant(ir.IntType(1), 0)
+        if isinstance(ty, T.RangeType):
+            ty = ty.base
+        if isinstance(ty, T.IntType) and isinstance(v, int):
+            return ir.Constant(ir.IntType(ty.bits), normalize_int(v, ty.bits))
+        if isinstance(ty, T.FloatType) and isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if fv != fv:
+                return ir.FormattedConstant(self.mem_type(ty), "0x%016X" % CT.f64_bits(fv))
+            return ir.Constant(self.mem_type(ty), fv)
+        if isinstance(ty, (T.VoidType, T.NeverType)):
+            return ir.Constant(self.empty_type, None)
+        if isinstance(ty, T.RawPtrType) and (v is None or v == 0):
+            return ir.Constant(self.ptr_type, None)
+        if isinstance(ty, T.FnType) and isinstance(v, cir.Function):
+            return ir.values.FormattedConstant(self.ptr_type, self.callee(v).get_reference())
+        raise CodegenInternalError(f"unsupported constant {v!r}: {ty}")
+
     def callee(self, func: "cir.Function | cir.ExternFn") -> ir.Function:
         if isinstance(func, cir.ExternFn):
             return self.declare_extern(func)
@@ -795,6 +895,7 @@ class ModuleGen:
             self.declare_extern(ext)
         for fn in self.prog.functions:
             self.declare_function(fn)
+        self.declare_vtables()
         for fn in self.prog.functions:
             FunctionGen(self, fn, self.functions[fn]).run()
         for fn in self.prog.functions:
@@ -1391,16 +1492,7 @@ class FunctionGen:
         if isinstance(v, bytes):
             return self.m.string_global(v)
         if isinstance(v, CT.MemObject):
-            # Static data computed at compile time (D-140): a `&T` is its
-            # address, a `[]T` the slice over its whole array.
-            gv = self.m.static_global(v)
-            ref = ir.values.FormattedConstant(self.m.ptr_type, gv.get_reference())
-            if isinstance(ty, T.SliceType):
-                n = 0
-                if isinstance(v.ty, T.ArrayType):
-                    n = v.ty.length
-                return ir.Constant(self.m.mem_type(ty), [ref, ir.Constant(ir.IntType(T.POINTER_BITS), n)])
-            return ref
+            return self.m.const_value(c)
         if isinstance(ty, T.BoolType):
             if v:
                 return ir.Constant(ir.IntType(1), 1)
@@ -1443,7 +1535,18 @@ class FunctionGen:
         if isinstance(rv, cir.Use):
             return self.operand(rv.operand)
         if isinstance(rv, cir.Ref):
+            view = self.view_of_deref(rv.place)
+            if view is not None:
+                # `&*w` / `&mut *w` of a view: the reborrowed view itself
+                # (the same reference and table; phase 4h, D-202).
+                return self.load_place(view)
             return self.place_address(rv.place)
+        if isinstance(rv, cir.MakeView):
+            return self.make_view(rv)
+        if isinstance(rv, cir.ViewConst):
+            return self.view_const(rv)
+        if isinstance(rv, cir.Upcast):
+            return self.upcast(rv)
         if isinstance(rv, cir.BinOp):
             return self.binop(rv, proven)
         if isinstance(rv, cir.UnOp):
@@ -1467,6 +1570,73 @@ class FunctionGen:
         if isinstance(rv, cir.EnterRecursion):
             return self.enter_recursion(rv)
         raise CodegenInternalError(f"unknown rvalue {rv!r}")
+
+    # --- views (phase 4h, decisions D-202) --------------------------------
+
+    def view_of_deref(self, place: cir.Place) -> cir.Place | None:
+        """The view place ``w`` when ``place`` is ``*w`` (its erased pointee),
+        else None."""
+        if len(place.proj) == 0 or not isinstance(place.proj[len(place.proj) - 1], cir.ProjDeref):
+            return None
+        base = cir.Place(place.local, place.proj[:len(place.proj) - 1])
+        if isinstance(self.fn.place_type(base), T.DynType):
+            return base
+        return None
+
+    def make_view(self, rv: cir.MakeView) -> ir.Value:
+        if rv.table is None:
+            raise CodegenInternalError("a view without a function table")
+        llty = self.m.mem_type(rv.ty)
+        v = self.builder.insert_value(ir.Constant(llty, None), self.operand(rv.ref), 0)
+        return self.builder.insert_value(v, self.m.vtable_ref(rv.table), 1)
+
+    def table_slot(self, table: ir.Value, it: T.InterfaceType, field: int) -> ir.Value:
+        """The address of field ``field`` of a table of ``it``."""
+        llty = self.m.vtable_type(it)
+        indices = [ir.Constant(I32, 0), ir.Constant(I32, field)]
+        return self.builder.gep(table, indices, inbounds=True, source_etype=llty)
+
+    def view_const(self, rv: cir.ViewConst) -> ir.Value:
+        dt = self.fn.place_type(rv.place)
+        if not isinstance(dt, T.DynType) or dt.iface.view_layout is None:
+            raise CodegenInternalError(f"view_const on {dt}")
+        view = self.load_place(rv.place)
+        table = self.builder.extract_value(view, 1)
+        addr = self.table_slot(table, dt.iface, dt.iface.view_layout.const_field(rv.index))
+        return self.builder.load(addr, typ=self.m.mem_type(rv.ty))
+
+    def upcast(self, rv: cir.Upcast) -> ir.Value:
+        dt = self.fn.operand_type(rv.operand)
+        if not isinstance(dt, T.DynType):
+            raise CodegenInternalError(f"upcast of {dt}")
+        view = self.operand(rv.operand)
+        table = self.builder.extract_value(view, 1)
+        cur = dt.iface
+        for k in rv.path:
+            lay = cur.view_layout
+            if lay is None:
+                raise CodegenInternalError(f"the interface `{cur}` has no table layout")
+            addr = self.table_slot(table, cur, lay.embed_field(k))
+            table = self.builder.load(addr, typ=self.m.ptr_type)
+            cur = cur.embeds[k]
+        return self.builder.insert_value(view, table, 1)
+
+    def view_callee(self, inst: cir.Call, view: ir.Value) -> ir.Value:
+        """The function in the call's slot of the view's table, typed for
+        the call: the member's signature with an opaque receiver (the
+        concrete method's own type, so no thunk is needed; D-202)."""
+        sl = inst.slot
+        assert sl is not None
+        it = sl.iface
+        if not isinstance(it, T.InterfaceType):
+            raise CodegenInternalError("a view call without an interface")
+        table = self.builder.extract_value(view, 1)
+        addr = self.table_slot(table, it, sl.slot)
+        params: list[T.Type] = [T.RefType(T.ErasedType(it), sl.mut)]
+        for p in sl.params:
+            params.append(p)
+        fnty = self.m.charmi_fn_type(params, sl.ret, False)
+        return self.builder.load(addr, typ=ir.PointerType(fnty))
 
     def make_aggregate(self, rv: cir.MakeAggregate) -> ir.Value:
         llty = self.m.mem_type(rv.ty)
@@ -1704,6 +1874,8 @@ class FunctionGen:
             return v
         if src_ptr and dst_ptr:
             return v
+        if isinstance(src, T.DynType) and isinstance(dst, T.DynType):
+            return v  # `dyn I` -> `dyn &I`: the same view (phase 4h)
         if src_ptr and isinstance(dst, T.IntType):
             return b.ptrtoint(v, ir.IntType(dst.bits))
         if src_int and dst_ptr:
@@ -1785,6 +1957,9 @@ class FunctionGen:
     def call(self, inst: cir.Call) -> None:
         func = inst.func
         charmi = True
+        if func is None and inst.slot is not None:
+            self.view_call(inst)
+            return
         if func is None:
             if inst.callee is None:
                 raise CodegenInternalError("call without a callee")
@@ -1847,6 +2022,45 @@ class FunctionGen:
         result = self.builder.call(llfn, args, attrs=attrs)
         if sret:
             if inst.dest is not None and not sret_direct and sret_slot is not None:
+                self.copy_memory(self.place_address(inst.dest), sret_slot, ret, False)
+            return
+        if inst.dest is not None and not is_novalue(ret):
+            self.builder.store(result, self.place_address(inst.dest))
+
+    def view_call(self, inst: cir.Call) -> None:
+        """A call through a view (D-202): the table's slot, called with the
+        view's reference as the receiver."""
+        sl = inst.slot
+        assert sl is not None
+        if len(inst.args) != len(sl.params) + 1:
+            raise CodegenInternalError(f"view call of `{sl.name}` with {len(inst.args)} arguments")
+        view = self.operand(inst.args[0])
+        llfn = self.view_callee(inst, view)
+        ret = sl.ret
+        args: list[ir.Value] = []
+        sret = is_indirect(ret)
+        sret_slot: ir.Value | None = None
+        if sret:
+            sret_slot = self.entry_alloca(ret, "ret")
+            args.append(self.opaque(sret_slot))
+        args.append(self.builder.extract_value(view, 0))
+        i = 0
+        while i < len(sl.params):
+            pt = sl.params[i]
+            op = inst.args[i + 1]
+            i += 1
+            if is_novalue(pt):
+                continue
+            if is_indirect(pt):
+                args.append(self.opaque(self.operand_address(op)))
+                continue
+            args.append(self.operand(op))
+        attrs: tuple[str, ...] = ()
+        if isinstance(ret, T.NeverType):
+            attrs = ("noreturn",)
+        result = self.builder.call(llfn, args, attrs=attrs)
+        if sret:
+            if inst.dest is not None and sret_slot is not None:
                 self.copy_memory(self.place_address(inst.dest), sret_slot, ret, False)
             return
         if inst.dest is not None and not is_novalue(ret):

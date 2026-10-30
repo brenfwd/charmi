@@ -55,6 +55,9 @@ source text
       # phase 4g (D-191..D-199): interfaces -- member tables, satisfaction,
       # constrained generics checked at their definition, default-method
       # instances (see "Sema", Phase 4g)
+      # phase 4h (D-200..D-204): `dyn I` views -- conversions, calls and
+      # constants through views, upcasts, one function table per (type,
+      # interface) in HProgram.vtables (see "Sema", Phase 4h)
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
@@ -148,6 +151,9 @@ emitted. The **line** of the primary span is part of the test contract
 | C008 (phase 4a) | sema (`BodyChecker.report_runtime_value`, `runtime_type`, `runtime_value_hir`, `const_to_expr`, `check_comptime_builtin`, `topic_ref`, the parameters in `declare_fn_in_module`; comptime.py for a pointer `@bit_cast`) | the run-time local / parameter / capture / `_` read in comptime code (labels at its declaration and at the comptime parameter; a comptime argument that comptime code computes: "not known when this call is checked"), an earlier run-time parameter in a signature's type, the comptime-only type in a run-time position (also an inferred `let` / `var` type), the run-time call / `comptime` block / constant use whose value holds a comptime-only type, the allocator builtin in run-time code, the `@bit_cast` (D-139, D-144) |
 | C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) -- except in a full definition check of a constrained generic, which keeps them as real errors and drops only its artefacts (`Diagnostic.artefact`, D-199) |
 | C005 (phase 4g) | sema (`Checker.require_satisfies` from `check_template_call` and `BodyChecker.check_iface_call`; `Checker.add_member` / `check_own_member` while an interface is built) | the comptime type argument (`File` in `greet(File, &mut f)`, also a constrained type constructor's, and the inner call of an instance, with its instance note), the `I.m(x)` receiver; one note per member missing or different, in member-table order, labels "required here" at the interface member and "declared here" at the type's member (or its declaration).  At the interface: the later conflicting member (its name, or the embedding entry that brings it) with a label "first declared here" at the earlier one; the method without a receiver, the `comptime` parameter, the constant without a type (D-192, D-193, D-195) |
+| C005 (`dyn` conversions, phase 4h) | sema (`BodyChecker.make_view` through `Checker.require_satisfies`; `check_upcast`) | the whole `dyn I(&x)` conversion, with one note per member missing or different as for a constraint; an upcast to an interface the view's does not embed: the whole `dyn J(v)`, note "`I` does not embed `J`" (D-201) |
+| C007 (phase 4h) | sema (`BodyChecker.report_c007`, from `check_view_call` and `check_view_const`; reasons from `Checker.view_layout`) | the method or constant name used through a view (`take` in `v.take()`): a `self: Self` method through any view, a `&mut Self` method through a `dyn &I` (also a parameter, after an upcast), a method mentioning `Self` outside its receiver, a constant of a comptime-only or `Self`-dependent type; a label at the member's receiver declaration (a constant's name) and a help (D-201) |
+| T001 / T006 / N005 / C008 / T015 (views, phase 4h) | sema (`BodyChecker.report_dyn_arg`, `view_mismatch_help` in `coerce`, `make_view`, `view_operand`, `Checker.dyn_iface`, `check_dyn_convert`, `check_view_call`, `check_view_const`) | T001: the argument of `dyn I(..)` that is no reference (also a reference to a view, a raw pointer, a `?&T`), or the value where a view is expected (`&mut f` for `dyn Writer`, a `dyn &I` for a `dyn I`), with a help; T006: the `&mut` place reached through a shared reference that a conversion, a view argument or a `&mut Self` call through a view would reborrow (`(&w).write(x)`: the receiver); N005: the `X` of `dyn X` that is no interface; C008: the conversion / call / constant read in comptime code; T015: `linear dyn` (D-201) |
 | C006 (phase 4g) | sema (`Checker.report_c006`, from the definition check of a constrained generic, a constrained type constructor's member or a default method: `BodyChecker.constrained_method_call`, `constrained_assoc_call`, `constrained_assoc_value`, `constrained_misuse`, `closed_mismatch`, `Checker.param_assoc_type`; `default_const_value`) | the member name (`flush` in `w.flush()`, `MAX` in `W.MAX`, a field's name), the operator token, the struct literal's type, the pattern, the `as`, the index, the `?` / `??`, the `*`, the callee, the iterable; the value used as another type (a condition, an argument, `let y: u32 = x`); a `Self` in a default constant's value; label "not a member of `Writer`" (or "`S.Item` has no members", "a method, used as a value"), once per span (D-196, D-197, D-199) |
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
@@ -192,7 +198,7 @@ emitted. The **line** of the primary span is part of the test contract
 | B001, B002 | borrow | the conflicting use / move / assignment / borrow (a loop's `&mut` borrow conflicting with its own loan from an earlier iteration: that borrow, e.g. a `&mut` loop's pattern, with a label at the assignment that kept the earlier loan, D-083) |
 | B003 | borrow | the `StorageDead` of the borrowed local; for a temporary stored in memory outside the function, the `return` (or closing `}`) (decisions D-047, D-097) |
 | B004 | borrow | the `return` keyword / `?` / `try`, or the closing `}` for a tail value, whose value holds a borrow of this frame (a local, a parameter's slot, a temporary), or -- for a view-typed result -- borrows of more than one parameter; with a label at the borrow (decisions D-097) |
-| P006 (phase 3d) | callgraph (`check_recursion`) | the call that closes the cycle through the first function (program order) of a strongly connected component of the call graph without `unsafe fn`s, `@recursive` functions and calls in `unsafe` blocks, once per component; secondary labels at the cycle's other calls (and where the callee's address is taken, for a call through a `fn` value), notes listing the cycle (D-127) |
+| P006 (phase 3d) | callgraph (`check_recursion`) | the call that closes the cycle through the first function (program order) of a strongly connected component of the call graph without `unsafe fn`s, `@recursive` functions and calls in `unsafe` blocks, once per component; secondary labels at the cycle's other calls (and where the callee's address is taken, for a call through a `fn` value), notes listing the cycle (D-127); a call through a view: "calls `Node.visit` through a view, which may be `Walker.visit` (in the function table of `Walker`)" (phase 4h, D-203) |
 | P007 (phase 3d) | callgraph (`check_stack_bounds`, the driver's `stack` stage after codegen) | the name of the entry point (`main`), with secondary labels at the calls of the deepest path and notes giving each frame, the recursion pieces, the extern's stack, the total and the limit's source (D-130) |
 | T032 (phase 3d) | sema (`Checker.declare_recursive`, `check_recursive_results`, `recursive_attr`) | an `@recursive` function's result type (not an error union; an explicit error type without a payload-less `StackExhausted`, checked once sets are resolved), its linear parameter, a `max_depth` out of `[1, 4294967295]` (the value), a second `@recursive` (the attribute) (D-128) |
 | T001 / T015 (attributes) | sema (`Checker.check_attrs`, `recursive_attr`, `stack_hint_attr`) | T001: the malformed attribute (`@recursive` without exactly `max_depth = N`; `@stack_hint` without one integer constant in `[0, 2^40]`, or given twice) or its non-integer argument; T015: `@recursive` on an item without a body, `@stack_hint` on anything but an extern fn, another attribute (D-128, D-130) |
@@ -244,6 +250,7 @@ Report each (code, local, span) at most once.
   Lexer details: decisions D-037; `??` is one
   token (longest match, so `x??` is never two `?`; decisions D-111), and
   so is `|>` (phase 2.3, D-133; closure capture bars are unaffected).
+  `interface` (4g, D-191) and `dyn` (4h, D-200) are reserved keywords.
 
 ## Parser
 
@@ -333,6 +340,15 @@ None for a required constant), or any expression (an embedded interface)
 attribute on a member is S001 with recovery at the member
 (`attrs_before_member_ahead` tells attributes from a builtin call).  A
 body-less `fn` elsewhere is S001 at its name.
+
+Phase 4h (D-200): `dyn` is `Parser.parse_dyn` (from `parse_primary`;
+`linear dyn` too): `dyn [&] (path | "(" expr ")")` is `ast.DynType`
+(`shared` for `&`, `linear`), with a same-line `( arg )` after it
+`ast.DynConvert`.  A primary, so postfix operators apply to the view.
+S001 with a help for `dyn &I(e)`, no or several arguments, a missing
+interface (at the `dyn` when nothing follows on its line) and `dyn &mut`.
+`can_start_expr` / `starts_type` accept `dyn` (`[3]dyn &I`, `?dyn I`).
+The dump prints `(dyn & Shape)` / `(dyn-convert Writer (&mut f))`.
 
 Phase 2.1 (D-102..D-104): `package a.b` is parsed only as the first item
 (`Module.package`, `package_span`, `package_seg_spans`; elsewhere S008);
@@ -1043,9 +1059,12 @@ resolve can reject them with a helpful N009.
 * Phase 4g (interfaces; D-191..D-199).  **Interface values**:
   `Checker.create_interface` (from `compute_const`, `make_nominal`) makes a
   `types.InterfaceType` -- nominal, a `type` value of kind `Interface`,
-  with `module`, `env`, `exported` / `package_exported` -- evaluates its
-  embeddings (`eval_constraint_type`, the `eval_type_inner` that returns
-  interfaces; N005 for a non-interface, T018 for a cycle) and builds its
+  with `module`, `env`, `exported` / `package_exported` -- binds the
+  constant's value to it first (phase 4h review, D-205: its own member
+  signatures may name its view), evaluates its
+  embeddings (`eval_type_inner`, which returns
+  interfaces; N005 for a non-interface, T018 "embeds itself" for an
+  interface still being built: a cycle) and builds its
   member table (`build_members`, `add_member`: embedded tables first, a
   diamond member once, then the own members; C005 for conflicts,
   `check_own_member` for a missing receiver, a `comptime` parameter, an
@@ -1135,6 +1154,54 @@ resolve can reject them with a helpful N009.
   "satisfies" for a computed type, `reflect_dynamic`); `Checker.reflect`
   answers only `name` / `kind_of` for an interface.  For tools:
   `Checker.iface_uses` (member uses).
+* Phase 4h (`dyn I` views; D-200..D-205).  **Types**: `ast.DynType` in a
+  type position is `types.DynType(I, mut)` (`Checker.dyn_iface`: the
+  interface via `eval_type_inner` -- one still being built is fine, so a
+  member signature may name its own interface's view, D-205: `create_
+  interface` binds the constant's value before its members are built, as
+  `create_struct` does; `eval_constraint_type`, `require_satisfies` and
+  `reflect_dynamic` report T018 through `unbuilt_interface` for a
+  constraint or satisfaction question on it, and `satisfies` asserts it is
+  built --, N005 for anything else, T015 for
+  `linear dyn`, None after an interface error); `dyn I` (mutable, affine)
+  coerces to `dyn &I` of the same interface (`coerce` -> `HCoerce(kind=
+  "view_shared")`; `shared_reborrow` keeps a view place usable), other
+  view mismatches are T001 with `view_mismatch_help`.  **Conversions**:
+  `BodyChecker.check_dyn_convert` -> `make_view` (`&T` / `&mut T`, also
+  `&V` for a view type `V` that satisfies `I`, an all-default interface:
+  a view of the view, D-205; C005 through `require_satisfies` unless `T`
+  is itself an unconstrained type parameter -- a type built from
+  parameters, `Wrap(T)`, is checked at the definition, D-205; a `&mut`
+  place is reborrowed, T006 when not unique; `hir.HMakeView` with the
+  table `Checker.vtable_for` made, None in a pre-check or definition
+  check) or `check_upcast` (`Checker.embed_path`, linear: a failed
+  interface is not searched twice; `hir.HUpcast`), `report_dyn_arg` for
+  anything else (T001; the help names an upcast only when one exists).  A
+  diverging argument makes `HCoerce(dyn I, "never")` (D-205).
+  **Calls and constants**: `check_method_call` / `check_field` send a
+  view-typed receiver (after auto-deref) to `check_view_call` ->
+  `hir.HCallView` (the slot, the member's parameter types and result with
+  `Self` the interface's opaque `Self`; `view_operand` checks the unique
+  path of a mutable view a `&mut Self` call reborrows) and
+  `check_view_const` -> `hir.HViewConst` (wrapped in `HDeref` for a
+  constant whose slot points to static data); `report_c007`; C008 in
+  comptime code.  `arg_to` reborrows a mutable view place passed for a
+  mutable view parameter (D-006).  **Tables**: `Checker.view_layout(I)`
+  (memoized `ViewInfo`: a `ViewMember` per member -- signature, slot,
+  reason -- and the `types.ViewLayout` it stores on the interface),
+  `vtable_for(T, I, span)` (memoized per (interface, type key); embedded
+  interfaces' tables first; `table_method`: the type's own method --
+  queued by `use_fn` -- or `default_instance`; `table_const`: the type's
+  constant or the default, as a literal / `HStatic`, or `HDeref(HStatic)`
+  for a slice or aggregate), appended to `vtable_list`
+  (`HProgram.vtables`) and the concrete type to `InterfaceType.
+  view_types` (the borrow checker's pointee types of a view) once every
+  slot is filled (`HVTable.complete`); a table whose making failed after
+  an error that does not stop lowering (a default's C003 or folded
+  P-code) stays incomplete and out of the list (D-205).  For tools:
+  `Checker.view_uses` (`HProgram.view_uses`: each conversion with its
+  concrete type and what it borrows, each member used through a view with
+  its signature).
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -1432,6 +1499,23 @@ resolve can reject them with a helpful N009.
   field of one) into it, takes that local's name and declaration span
   (`name_internal_local`, as `hold_in_scope` does for call arguments,
   D-049, D-095).
+* Phase 4h (D-202): `ProgramContext.vtable` makes one `cir.VTable` per
+  `hir.HVTable` (in `HProgram.vtables` order, before the functions are
+  lowered; `table_const` turns each constant into a `cir.Const`).
+  `HMakeView` is `lower_make_view` (the reference through `lower_args`, so
+  a `&mut` place is reborrowed, then `MakeView(ref, table, ty)`; the table
+  is None for an incomplete `HVTable` only when `ProgramContext.
+  errors_reported`, the program then being checked but never compiled,
+  D-205, else LowerError);
+  `HCallView` is `lower_call_view`: `view_value` reborrows a mutable view
+  place as `Ref(*w, mut)` into a view-typed temporary (a two-phase receiver
+  for a `&mut Self` method; `ref_into_temp` accepts a view type), copies a
+  shared one, then the arguments, then `Call(dest, None, [view] + args,
+  slot=ViewSlot(..))`; `HViewConst` is `ViewConst(place, index, ty)` (a
+  value is materialized first); `HUpcast` is `Upcast(view_value(..),
+  path, ty)`; `HCoerce` "view_shared" is `Ref(*w, False)` for a place, else
+  a `Cast`.  `is_reborrow_arg` covers a mutable view place passed for a
+  mutable view parameter.
 * Unreachable code after a diverging expression is lowered into a fresh block
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
@@ -1441,6 +1525,24 @@ resolve can reject them with a helpful N009.
   protocol that every lowered function is run through.
 
 ## CIR checkers
+
+Phase 4h (D-202, D-203): views need almost nothing new.  linearity.py:
+a mutable view is affine (`contains_mut_ref`), so a moved one used again
+is L002; `MakeView` / `Upcast` use their operand, `ViewConst` reads its
+place; a view call's view is its first argument.  borrow.py: `MakeView`
+and `Upcast` hold their operand's loans, `ViewConst` none; the reborrow
+`Ref(*w)` is an ordinary loan on the place `*w` (type
+`types.ErasedType(I)`), so it freezes `w` while it lives; the erased type
+stands for each of the concrete types of the interface's tables
+(`InterfaceType.view_types`): `ref_pointees` of a view is it (and what
+those types point to), `has_component` / `_reaches` ask each of them,
+`reaches_mut_ref` is true for a mutable view, and the result of a view
+call holds every loan of its view (`call_result_loans`).  ranges.py:
+the new rvalues carry no integer facts; the view call's two-phase reborrow
+kills `*w` like any `&mut` receiver.  callgraph.py: a view call is an edge
+to the function in its slot of every table of its interface
+(`Program.vtables`), a function stored as a table constant is
+address-taken.
 
 **linearity.py** (spec 4.3): forward dataflow per function over reachable
 blocks. State per *tracked* local (linear or affine type) and, for struct
@@ -1773,6 +1875,23 @@ the same way.
   `[size x i8]`, or a packed struct of byte runs and `ptr` relocations (to
   other static objects or string literals); a `[]T` constant is `{ptr,
   len}` over the object's whole array.
+* Views (phase 4h, D-202): a `DynType` is the literal struct `{ ptr, ptr
+  }` (reference, table).  `ModuleGen.declare_vtables` emits every
+  `cir.VTable` as a `private unnamed_addr constant` global named after it
+  (`vtable.File.Writer`, `.k` for a repeated spelling) in
+  `Program.vtables` order, typed `vtable_type(I)` -- the literal struct of
+  `I.view_layout`: a `ptr` per method slot, the constant slots, a `ptr`
+  per embedded interface -- its initializer the functions' addresses, the
+  constants (`ModuleGen.const_value`, shared with operands) and the
+  embedded tables' addresses.  `MakeView` is two `insertvalue`s; a view
+  call (`FunctionGen.view_call`) extracts the table, loads the slot
+  (`table_slot`, an `inbounds` GEP) as a pointer to `charmi_fn_type` of the
+  member's signature with an opaque `ptr` receiver, and calls it with the
+  extracted reference first (the concrete method itself: no thunk);
+  `ViewConst` loads a constant slot, `Upcast` one embedded-table pointer
+  per level; `Ref(*w)` is the view value itself (`view_of_deref`); a
+  `Cast` between views is no code.  `debuginfo.py`: a struct with `data`
+  and `vtable` pointer members.
 * References and raw pointers (also `?*T`, null = `ptr null`): opaque `ptr`.
   String literals (`&[N]u8`, D-055): private constant arrays of N bytes plus
   a NUL; the operand value is a pointer to the first byte.

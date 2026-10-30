@@ -64,6 +64,12 @@ in every value position, N005); its member table is a list of
 definition check is a ``ParamType`` whose ``constraint`` is the interface
 (``constraint_of``).
 
+Views (phase 4h, decisions D-200..D-203): ``DynType(iface, mut)`` is a
+``dyn I`` (``mut``: made from ``&mut x``) or ``dyn &I`` view, free, two
+pointers, a reference-holding view type (``contains_ref``, ``is_view``;
+affine when ``mut``); ``ErasedType(iface)`` is the type of a view's erased
+pointee, which only the CIR reborrow ``&*w`` names.
+
 Reflection (phase 4c, decisions D-154): ``charmi0/reflect.py`` answers the
 reflection members of a type value (``T.size``, ``T.fields``, ...) from
 these classes; the frozen ``fields`` / ``variants`` / ``decls`` lists of a
@@ -480,6 +486,12 @@ class InterfaceType(Type):
     hygiene: int = 0
     precheck_only: bool = False
     uid: int = field(default_factory=_next_uid)
+    # Phase 4h (decisions D-202, D-203): the slots of this interface's
+    # function tables, set by sema the first time a view of it is used, and
+    # the concrete types that have a table for it, in creation order (what
+    # a `dyn I` may point to: the borrow checker's view of its pointee).
+    view_layout: "ViewLayout | None" = None
+    view_types: list = field(default_factory=list)
 
     def member(self, name: str) -> "InterfaceMember | None":
         return self.by_name.get(name)
@@ -495,6 +507,103 @@ class InterfaceType(Type):
 
 def is_interface(t: "Type | None") -> bool:
     return isinstance(t, InterfaceType)
+
+
+class ViewLayout:
+    """The slots of every function table of one interface (phase 4h,
+    decisions D-202), as sema's ``Checker.view_layout`` chose them: one
+    pointer per method callable through a view (``methods``, the member
+    names in member-table order), then one field per constant readable
+    through one (``consts``: the member name and the slot's type -- the
+    constant's type, or ``&T`` to static data for a slice or aggregate),
+    then one pointer per directly embedded interface (``embeds`` of them)
+    to that interface's table for the same type.  Codegen lays a table out
+    as the literal struct of these fields."""
+
+    def __init__(self) -> None:
+        self.methods: list[str] = []
+        self.consts: list[tuple[str, "Type"]] = []
+        self.embeds = 0
+
+    def const_field(self, k: int) -> int:
+        """The field index of constant slot ``k``."""
+        return len(self.methods) + k
+
+    def embed_field(self, j: int) -> int:
+        """The field index of the pointer to the table of embedded interface ``j``."""
+        return len(self.methods) + len(self.consts) + j
+
+
+@dataclass(frozen=True, eq=True)
+class DynType(Type):
+    """A ``dyn I`` view (spec 3.5 "`dyn I`", 4.4; phase 4h, decisions
+    D-200..D-202): an erased reference to a value of some type satisfying
+    the interface ``iface`` plus a pointer to that type's static function
+    table for ``iface``.  ``mut`` is the receiver kind it was made from and
+    is part of the type: ``dyn I`` (``mut``, made from ``&mut x``) calls
+    ``&Self`` and ``&mut Self`` methods and is affine like ``&mut T``
+    (D-006); ``dyn &I`` (made from ``&x``) calls only ``&Self`` methods and
+    is free and copyable like ``&T``.  Compared by interface identity and
+    ``mut``.  A view holds a reference, so it is a view type for the borrow
+    rules (``is_view``): it borrows what it was made from while it lives
+    and may be returned only under the single-parameter view rule (B004).
+    Laid out as two pointers ``{ data, vtable }``; never plain data."""
+
+    iface: "InterfaceType"
+    mut: bool
+
+    def __str__(self) -> str:
+        name = str(self.iface)
+        if "(" in name or " " in name:
+            name = "(" + name + ")"  # `dyn (Iter(u8))`, as it is written
+        if self.mut:
+            return "dyn " + name
+        return "dyn &" + name
+
+
+@dataclass(frozen=True, eq=True)
+class ErasedType(Type):
+    """The erased pointee of a view of the interface ``iface`` (phase 4h,
+    decisions D-202, D-203): the type of the CIR place ``*w`` for a view
+    ``w``, which only a ``cir.Ref`` (the D-006 reborrow of a view) ever
+    names.  It stands for any of the types that have a table for ``iface``
+    (``InterfaceType.view_types``): the borrow checker asks its questions
+    of each of them.  It has no layout and no value."""
+
+    iface: "InterfaceType"
+
+    def __str__(self) -> str:
+        return "{erased " + str(self.iface) + "}"
+
+
+def is_dyn(t: "Type | None") -> bool:
+    return isinstance(t, DynType)
+
+
+def contains_dyn(t: "Type") -> bool:
+    """A value of ``t`` holds a view (``t`` itself, a field, element or
+    payload; not behind a reference)."""
+    return _contains_dyn(t, set())
+
+
+def _contains_dyn(t: "Type", visiting: set[int]) -> bool:
+    if isinstance(t, DynType):
+        return True
+    if isinstance(t, StructType):
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        return any(_contains_dyn(f.ty, visiting) for f in t.fields)
+    if isinstance(t, EnumType):
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        return any(v.payload is not None and _contains_dyn(v.payload, visiting) for v in t.variants)
+    if isinstance(t, TupleType):
+        return any(_contains_dyn(e, visiting) for e in t.elems)
+    if isinstance(t, ArrayType):
+        return _contains_dyn(t.elem, visiting)
+    return False
 
 
 def constraint_of(t: "Type | None") -> "InterfaceType | None":
@@ -706,6 +815,8 @@ def _contains_param(t: Type, visiting: set[int]) -> bool:
         return any(_contains_param(e, visiting) for e in t.elems)
     if isinstance(t, FnType):
         return any(_contains_param(p, visiting) for p in t.params) or _contains_param(t.ret, visiting)
+    if isinstance(t, DynType):
+        return t.iface.precheck_only  # a view of an interface a pre-check made (phase 4h)
     if isinstance(t, StructType):
         if t.precheck_only:
             return True
@@ -1228,6 +1339,8 @@ def contains_mut_ref(t: Type) -> bool:
 def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
     if isinstance(t, RefType):
         return t.mut
+    if isinstance(t, DynType):
+        return t.mut  # a view made from `&mut x` is affine (phase 4h, D-200)
     if isinstance(t, StructType):
         if t.uid in visiting:
             return False
@@ -1254,7 +1367,10 @@ def is_view(t: Type) -> bool:
     """A *view type* (spec 4.4, decisions D-097): a user-declared struct or
     enum (not a closure, not the built-in ``?T`` / ``E!T``) with a field or
     payload that holds a reference.  Returning one requires all of its
-    borrows to come from one single reference parameter (B004)."""
+    borrows to come from one single reference parameter (B004).  A ``dyn
+    I`` view is one too (spec 3.5 "Borrowing"; phase 4h, decisions D-200)."""
+    if isinstance(t, DynType):
+        return True
     if isinstance(t, StructType):
         return t.closure is None and contains_ref(t)
     if isinstance(t, EnumType):
@@ -1269,6 +1385,8 @@ def contains_view(t: Type) -> bool:
 
 
 def _contains_view(t: Type, visiting: set[int]) -> bool:
+    if isinstance(t, DynType):
+        return True
     if isinstance(t, RefType):
         return _contains_view(t.pointee, visiting)
     if isinstance(t, SliceType):
@@ -1295,8 +1413,15 @@ def _contains_view(t: Type, visiting: set[int]) -> bool:
 
 
 def _contains_ref(t: Type, visiting: set[int]) -> bool:
-    if isinstance(t, (RefType, SliceType)):
+    if isinstance(t, (RefType, SliceType, DynType)):
         return True
+    if isinstance(t, ErasedType):
+        # A view's erased pointee: one of the types with a table for its
+        # interface (phase 4h, D-203).
+        if t.iface.uid in visiting:
+            return False
+        visiting.add(t.iface.uid)
+        return any(_contains_ref(vt, visiting) for vt in t.iface.view_types)
     if isinstance(t, StructType):
         if t.uid in visiting:
             return False
@@ -1401,7 +1526,8 @@ def layout_of(t: Type) -> SizeAlign:
         return SizeAlign(t.bits // 8, t.bits // 8)
     if isinstance(t, (RefType, RawPtrType, FnType)):
         return SizeAlign(POINTER_BITS // 8, POINTER_BITS // 8)
-    if isinstance(t, SliceType):
+    if isinstance(t, SliceType) or isinstance(t, DynType):
+        # A slice `{ ptr, len }`; a view `{ data, vtable }` (phase 4h, D-200).
         return SizeAlign(2 * (POINTER_BITS // 8), POINTER_BITS // 8)
     if isinstance(t, (VoidType, NeverType)):
         return SizeAlign(0, 1)

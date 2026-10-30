@@ -262,10 +262,11 @@ ERROR_CODES: dict[str, str] = {
     # D-164): `@embed_file` with a path that is not a string literal, is
     # malformed, leaves the source root, or names no readable regular file.
     "C004": "`@embed_file` path is not a literal, leaves its source root, or cannot be read",
-    # Phase 4g (spec 3.5, 6.2; decisions D-191..D-198): interfaces.  C007
-    # (a method not callable through a `dyn`) is 4h's.
+    # Phase 4g (spec 3.5, 6.2; decisions D-191..D-198): interfaces; phase
+    # 4h (decisions D-201): C007, a member not usable through a `dyn` view.
     "C005": "type does not satisfy an interface, or an interface declares conflicting members",
     "C006": "constrained generic body uses a member its interface does not declare",
+    "C007": "member cannot be used through a `dyn` view",
     # Phase 4 (docs/checklists/phase4a-comptime-eval.md): C008 / C009 are
     # 4a's (decisions D-139), C010 4b's `assert_free` (D-149), C011 4c's
     # `@compile_error`.

@@ -88,16 +88,23 @@ def where(span: Span | None) -> str:
 
 class CallSite:
     """One call: ``span``; ``indirect`` when it is through a ``fn`` value of
-    type ``via``, the callee's address being taken at ``taken_at``;
+    type ``via``, the callee's address being taken at ``taken_at``, or
+    through a view (``view`` the member, ``table`` the type whose table
+    holds the callee);
     ``in_unsafe`` when it is written inside an ``unsafe`` block."""
 
     def __init__(self, span: Span | None, indirect: bool, via: T.FnType | None, taken_at: Span | None,
-                 in_unsafe: bool):
+                 in_unsafe: bool, view: str = "", table: str = ""):
         self.span = span
         self.indirect = indirect
         self.via = via
         self.taken_at = taken_at
         self.in_unsafe = in_unsafe
+        # A call through a view (phase 4h, decisions D-203): the member
+        # called (`Writer.write`) and the concrete type of the table whose
+        # slot holds the callee; "" for every other call.
+        self.view = view
+        self.table = table
 
 
 class Edge:
@@ -197,7 +204,11 @@ def rvalue_operands(rv: cir.Rvalue) -> list[cir.Operand]:
         return [rv.ptr, rv.index]
     if isinstance(rv, cir.TakeElem):
         return [rv.index]
-    return []  # Ref, RawAddr, Discriminant, EnterRecursion: places only
+    if isinstance(rv, cir.MakeView):
+        return [rv.ref]
+    if isinstance(rv, cir.Upcast):
+        return [rv.operand]
+    return []  # Ref, RawAddr, Discriminant, EnterRecursion, ViewConst: places only
 
 
 def inst_operands(inst: cir.Inst) -> list[cir.Operand]:
@@ -238,6 +249,12 @@ def taken_span(op: cir.Const, fallback: Span | None) -> Span | None:
 def build(prog: cir.Program) -> CallGraph:
     """The call graph of ``prog`` (see the module docstring)."""
     g = CallGraph(prog)
+    for vt in prog.vtables:
+        # A function value stored as a table's constant is taken too (phase 4h).
+        for c in vt.consts:
+            f0 = function_const(c)
+            if f0 is not None and isinstance(c.ty, T.FnType):
+                g.note_taken(f0, c.ty, c.span)
     for fn in g.functions:
         for b in ordered_blocks(fn):
             for inst in b.insts:
@@ -271,6 +288,16 @@ def build(prog: cir.Program) -> CallGraph:
                         for a in g.taken:
                             if a.ty == ft:
                                 targets.append((a.fn, CallSite(inst.span, True, ft, a.span, inst.in_unsafe)))
+                elif inst.slot is not None:
+                    # A call through a view (phase 4h, decisions D-203): every
+                    # function in that slot of every table of the interface
+                    # (embedded interfaces' tables are in the program's list).
+                    sl = inst.slot
+                    member = f"{sl.iface}.{sl.name}"
+                    for vt in prog.vtables:
+                        if vt.iface is sl.iface and sl.slot < len(vt.methods):
+                            targets.append((vt.methods[sl.slot], CallSite(inst.span, True, None, None, inst.in_unsafe,
+                                                                         member, str(vt.concrete))))
                 for callee, site in targets:
                     e = by_callee.get(callee)
                     if e is None:
@@ -427,7 +454,10 @@ def fn_label(fn: cir.Function) -> str:
 def call_text(caller: cir.Function, callee: "cir.Function | cir.ExternFn", site: CallSite) -> str:
     """``f` calls `g` at FILE:LINE:COL`` (through a ``fn`` value: where)."""
     cname = callee.name
-    if site.indirect:
+    if site.view != "":
+        text = (f"{fn_label(caller)} calls `{site.view}` through a view at {where(site.span)}, which may be "
+                f"`{cname}` (in the function table of `{site.table}`)")
+    elif site.indirect:
         text = (f"{fn_label(caller)} calls a `{site.via}` value at {where(site.span)}, which may be `{cname}` "
                 f"(its address is taken at {where(site.taken_at)})")
     else:
@@ -468,7 +498,10 @@ def report_cycle(g: CallGraph, comp: list[int], succ: list[list[int]], safe_edge
         if k + 1 == len(path):
             closing = site
         elif site.span is not None:
-            if site.indirect:
+            if site.view != "":
+                secondary.append(Label(site.span, f"calls `{site.view}` through a view, which may be "
+                                                  f"`{fns[w].name}`"))
+            elif site.indirect:
                 secondary.append(Label(site.span, f"calls a `{site.via}` value, which may be `{fns[w].name}`"))
             else:
                 secondary.append(Label(site.span, f"`{fns[v].name}` calls `{fns[w].name}`"))
@@ -477,7 +510,9 @@ def report_cycle(g: CallGraph, comp: list[int], succ: list[list[int]], safe_edge
         msg = f"recursion in safe code: {fn_label(fns[start])} calls itself"
     else:
         msg = f"recursion in safe code: {chain}"
-    if closing.indirect:
+    if closing.view != "":
+        label = f"calls `{closing.view}` through a view, which may be `{fns[start].name}`"
+    elif closing.indirect:
         label = f"calls a `{closing.via}` value, which may be `{fns[start].name}`"
         if closing.taken_at is not None:
             secondary.append(Label(closing.taken_at, f"the address of `{fns[start].name}` is taken here"))

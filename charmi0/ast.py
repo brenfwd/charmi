@@ -653,6 +653,32 @@ class InterfaceType(Expr):
 
 
 @dataclass(eq=False)
+class DynType(Expr):
+    """``dyn I`` / ``dyn &I`` in a type position (spec 3.5 "`dyn I`"; phase
+    4h, decisions D-200): the view type made from ``&mut x`` (``shared``
+    False) or from ``&x`` (``shared``).  ``iface`` is the interface: a path
+    (``Writer``, ``io.Writer``) or a parenthesized expression
+    (``(Iter(u8))``).  ``linear``: ``linear dyn I`` (Phase 5; sema reports
+    T015)."""
+
+    iface: Expr
+    shared: bool = False
+    linear: bool = False
+
+
+@dataclass(eq=False)
+class DynConvert(Expr):
+    """``dyn I(e)`` (spec 3.5; phase 4h, decisions D-200, D-201): converts
+    the reference ``e`` (``&x``, ``&mut x``, a reference parameter) into a
+    view of the interface ``iface``, or upcasts the view ``e`` to an
+    interface it embeds.  ``linear``: ``linear dyn I(b)`` (Phase 5)."""
+
+    iface: Expr
+    arg: Expr
+    linear: bool = False
+
+
+@dataclass(eq=False)
 class PtrType(Expr):
     """``*mut T`` (``*T`` parses as ``Unary("*", T)``)."""
 

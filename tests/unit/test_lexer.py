@@ -61,7 +61,7 @@ class LexerBasics(unittest.TestCase):
         spec_keywords = (
             "fn struct enum union type const let var mut if else while for in loop break "
             "continue return match comptime pub import package extern unsafe linear and or not true "
-            "false null defer try as quote interface"
+            "false null defer try as quote interface dyn"
         ).split()
         self.assertEqual(set(spec_keywords), KEYWORDS)
         for kw in spec_keywords:
@@ -70,11 +70,11 @@ class LexerBasics(unittest.TestCase):
         # keyword prefixes/suffixes are identifiers
         self.assertEqual(kinds_texts("fnx iff typed"), [("ident", "fnx"), ("ident", "iff"), ("ident", "typed")])
 
-    def test_interface_keyword_and_dyn_identifier(self):
+    def test_interface_and_dyn_keywords(self):
         # Phase 4g (decisions D-191): `interface` is reserved like `quote`;
-        # `dyn` stays an identifier until phase 4h.
-        self.assertEqual(kinds_texts("interface interfaces dyn"),
-                         [("kw", "interface"), ("ident", "interfaces"), ("ident", "dyn")])
+        # phase 4h (decisions D-200): so is `dyn`.
+        self.assertEqual(kinds_texts("interface interfaces dyn dyns"),
+                         [("kw", "interface"), ("ident", "interfaces"), ("kw", "dyn"), ("ident", "dyns")])
 
     def test_comments_skipped(self):
         self.assertEqual(

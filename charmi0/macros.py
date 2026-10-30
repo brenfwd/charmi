@@ -90,6 +90,7 @@ NODE_KIND_NAMES: tuple[str, ...] = (
     "FnDecl", "ConstDecl", "ImportDecl", "ExternBlock", "TestDecl", "ComptimeItem", "MacroItem",
     "WildPat", "BindPat", "LitPat", "EnumPat", "StructPat", "TuplePat", "OrPat",
     "InterfaceType",  # phase 4g, appended so the earlier indices stay the same
+    "DynType", "DynConvert",  # phase 4h, likewise
 )
 
 # The soft built-in type names of macros (decisions D-170): a user
@@ -1038,6 +1039,11 @@ def child_nodes(n: ast.Node) -> list[tuple[str, ast.Node]]:
         out.append(("Type", n.elem))
     elif isinstance(n, ast.OptionalType):
         out.append(("Type", n.inner))
+    elif isinstance(n, ast.DynType):
+        out.append(("Type", n.iface))  # phase 4h (decisions D-200)
+    elif isinstance(n, ast.DynConvert):
+        out.append(("Type", n.iface))
+        out.append(("Expr", n.arg))
     elif isinstance(n, ast.ErrorUnionType):
         if n.error is not None:
             out.append(("Type", n.error))
@@ -1978,6 +1984,13 @@ def ast_kids(n: ast.Node) -> list:
         return out
     if isinstance(n, ast.OptionalType):
         out.append(n.inner)
+        return out
+    if isinstance(n, ast.DynType):
+        out.append(n.iface)
+        return out
+    if isinstance(n, ast.DynConvert):
+        out.append(n.iface)
+        out.append(n.arg)
         return out
     if isinstance(n, ast.ErrorUnionType):
         out.append(n.error)

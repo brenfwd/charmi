@@ -400,6 +400,12 @@ class DebugInfo:
             names = ["ptr", "len"]
             types: list[T.Type] = [T.RawPtrType(ty.elem, ty.mut), T.USIZE]
             return self.record(str(ty), ty, names, types, [0, 1])
+        if isinstance(ty, T.DynType):
+            # A view (phase 4h, decisions D-202): the erased reference and
+            # its function table, both `*void` pointers.
+            vnames = ["data", "vtable"]
+            vtypes: list[T.Type] = [T.RawPtrType(T.VOID, ty.mut), T.RawPtrType(T.VOID, False)]
+            return self.record(str(ty), ty, vnames, vtypes, [0, 1])
         if isinstance(ty, T.ArrayType):
             sub_range = self.node("DISubrange", {"count": ty.length})
             arr: dict[str, object] = {

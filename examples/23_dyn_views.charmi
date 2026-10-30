@@ -1,0 +1,136 @@
+// `dyn I` views (spec 3.5 "`dyn I`"): `dyn I(&x)` / `dyn I(&mut x)` erase
+// the type of a borrowed value behind the interface `I`.  A view is two
+// pointers -- the reference and the type's static function table for `I`
+// -- so a heterogeneous array of shapes, a writer passed to a function that
+// knows nothing about its type, and an upcast from a `Stream` to the
+// `Reader` it embeds all run without a heap.  A view borrows what it was
+// made from for as long as it lives (spec 4.4); a view made from `&x`
+// (type `dyn &I`) calls only `&Self` methods, one made from `&mut x` (type
+// `dyn I`) the `&mut Self` ones too.
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+const IoError = enum { Full }
+
+// --- shapes: a heterogeneous `[3]dyn &Shape` -----------------------------
+
+const Shape = interface {
+    fn area(self: &Self) u32
+    fn name(self: &Self) []u8
+}
+
+const Square = struct {
+    side: u32,
+    pub fn area(self: &Square) u32 { self.side *% self.side }
+    pub fn name(self: &Square) []u8 { "square" }
+}
+
+const Rect = struct {
+    w: u32,
+    h: u32,
+    pub fn area(self: &Rect) u32 { self.w *% self.h }
+    pub fn name(self: &Rect) []u8 { "rect" }
+}
+
+const Dot = struct {                          // zero-sized: still a value to point to
+    pub fn area(self: &Dot) u32 { 0 }
+    pub fn name(self: &Dot) []u8 { "dot" }
+}
+
+// --- a writer: a default method and a constant through the table --------
+
+const Writer = interface {
+    const BUFFERED: bool = false              // stored in the table, read through the view
+    fn write(self: &mut Self, bytes: []u8) IoError!usize
+    fn flush(self: &mut Self) IoError!void
+
+    fn write_all(self: &mut Self, bytes: []u8) IoError!void {   // a default method
+        var rest = bytes
+        while rest.len > 0 {
+            let n = self.write(rest)?
+            rest = rest.slice(n, rest.len) ?? return Err(IoError.Full)
+        }
+        Ok({})
+    }
+}
+
+const Reader = interface {
+    fn read(self: &mut Self) u32
+}
+
+const Stream = interface { Reader, Writer }    // embedding: the union of both
+
+// Writes into a fixed byte buffer, 4 bytes per `write` call.
+const BufWriter = struct {
+    buf: [32]u8,
+    len: usize,
+    calls: u32,
+    pub const BUFFERED: bool = true
+
+    pub fn write(self: &mut BufWriter, bytes: []u8) IoError!usize {
+        var n: usize = 0
+        for b in bytes {
+            if n == 4 { break }
+            if self.len >= 32 { return Err(IoError.Full) }
+            self.buf[self.len] = b
+            self.len += 1
+            n = n +% 1
+        }
+        self.calls = self.calls +% 1
+        Ok(n)
+    }
+
+    pub fn flush(self: &mut BufWriter) IoError!void { Ok({}) }
+
+    pub fn read(self: &mut BufWriter) u32 { self.len.truncate(u32) }
+
+    pub fn text(self: &BufWriter) []u8 { self.buf.slice(0, self.len) ?? "" }
+}
+
+// Knows only the view: the call goes through the table, to `BufWriter`'s
+// `write` and to the default `write_all` instantiated for it.
+fn log_all(w: dyn Writer, lines: [][]u8) IoError!void {
+    for l in lines { w.write_all(l)? }
+    w.flush()
+}
+
+fn buffered(w: dyn Writer) bool { w.BUFFERED }
+
+fn pull(r: dyn Reader) u32 { r.read() }
+
+pub fn main() i32 {
+    let sq = Square { side: 3 }
+    let re = Rect { w: 2, h: 5 }
+    let dot = Dot {}
+    let shapes: [3]dyn &Shape = [dyn Shape(&sq), dyn Shape(&re), dyn Shape(&dot)]
+    var total: u32 = 0
+    for s in shapes {
+        let n = s.name()
+        unsafe { printf("%-6.*s area %u\n".ptr, n.len.truncate(i32), n.ptr, s.area()) }
+        total = total +% s.area()
+    }
+    unsafe { printf("total area %u\n".ptr, total) }
+
+    var bw = BufWriter { buf: [0] ** 32, len: 0, calls: 0 }
+    let lines: [2][]u8 = ["hello ", "views"]
+    if log_all(dyn Writer(&mut bw), &lines).is_err() { return 1 }   // borrows `bw` for the call only
+    let mode: []u8 = if buffered(dyn Writer(&mut bw)) { "buffered" } else { "unbuffered" }
+    let t = bw.text()
+    unsafe { printf("wrote \"%.*s\" in %u calls (%.*s)\n".ptr, t.len.truncate(i32), t.ptr, bw.calls,
+                    mode.len.truncate(i32), mode.ptr) }
+
+    let s = dyn Stream(&mut bw)
+    let got = pull(dyn Reader(s))                 // an upcast: the `Reader` table of the same value
+    if s.write_all("!").is_err() { return 1 }     // `s` is usable again once the upcast view is dead
+    unsafe { printf("read %u through a Reader, now %u\n".ptr, got, pull(dyn Reader(s))) }
+    0
+}
+
+// expect-output:
+// square area 9
+// rect   area 10
+// dot    area 0
+// total area 19
+// wrote "hello views" in 4 calls (buffered)
+// read 11 through a Reader, now 12

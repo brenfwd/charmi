@@ -103,6 +103,12 @@ explicit; lowering never has to consult the AST or re-derive types:
   so it needs no new case downstream; ``HProgram.embedded_files`` lists
   the files read, as build inputs.
 
+* phase 4h (decisions D-200..D-203): ``dyn I(&x)`` is ``HMakeView`` (its
+  ``HVTable`` made per (concrete type, interface)), a call through a view
+  ``HCallView`` (a method slot), ``v.CONST`` ``HViewConst``, an upcast
+  ``HUpcast``, ``dyn I`` -> ``dyn &I`` ``HCoerce(kind="view_shared")``;
+  ``HProgram.vtables`` lists the tables.
+
 * phase 4e (decisions D-170..D-176): ``quote { ... }`` is ``HQuote``
   (a template of ``HQuoteTok`` / ``HQuoteGroup`` / ``HQuoteSplice`` /
   ``HQuoteRepeat``), every built-in operation on code values -- the
@@ -332,6 +338,14 @@ class HProgram:
     # edits inside).
     expansions: list[tuple[Span, Span, str, str]] = field(default_factory=list)
     raw_token_args: list[Span] = field(default_factory=list)
+    # Phase 4h (decisions D-202): the function tables of the `dyn I`
+    # conversions, one per (concrete type, interface), in creation order
+    # (embedded interfaces' tables before the table embedding them).
+    vtables: list[HVTable] = field(default_factory=list)
+    # For tools (phase 4h): each `dyn` conversion and call through a view
+    # sema checked -- (the span, the view type, the erased concrete type or
+    # None for an upcast / a call, the member's signature text or "").
+    view_uses: list[tuple[Span, Type, Type | None, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -999,13 +1013,109 @@ class HCoerce(HExpr):
      also ``Some(p)`` of a ``?*T``, D-067), "range" (phase 3b, D-120:
      between an integer type ``T`` and a ``Range(T, lo, hi)``, or two
      ``Range`` types of one ``T`` -- the value is unchanged; ``checked``
-     when it may leave the target's bounds, P008 on CIR)}.
+     when it may leave the target's bounds, P008 on CIR), "view_shared"
+     (phase 4h, D-200: ``dyn I`` -> ``dyn &I``, a shared reborrow of a view
+     place, like ``&mut T -> &T``)}.
     ``&[N]T -> []T`` is an ``HMakeSlice`` and ``T -> ?T`` an ``HMakeEnum``,
     not HCoerces."""
 
     expr: HExpr
     kind: str
     checked: bool = False
+
+
+# ---------------------------------------------------------------------------
+# `dyn I` views (phase 4h, spec 3.5 "`dyn I`", decisions D-200..D-203)
+
+
+@dataclass(eq=False)
+class HVTable:
+    """The static function table of the concrete type ``concrete`` for the
+    interface ``iface`` (a ``types.InterfaceType``), made once per pair by
+    sema after monomorphization (``Checker.vtable_for``, decisions D-202) and
+    listed in ``HProgram.vtables`` in creation order.  ``methods`` holds one
+    function per method slot (``Checker.view_layout``: the members callable
+    through a view, in member-table order): the type's own method, or the
+    default instantiated for it; ``consts`` one value per constant slot, as
+    a constant HIR expression (a literal, ``HFnRef``, ``HStrLit`` /
+    ``HStatic``; a slice or aggregate is ``HDeref(HStatic)`` and its slot
+    holds the pointer to that static data); ``embeds`` the table of the same
+    type for each directly embedded interface, in listing order.  ``name``
+    is the table's global's name before codegen makes it unique
+    (``vtable.File.Writer``).  ``complete`` is set once every slot is
+    filled: a table whose making failed (a default method whose definition
+    check reported an error, such as a C003 or a folded P-code, which do
+    not stop lowering) stays incomplete and is not in ``HProgram.vtables``;
+    a view made while it was being filled (a default making a view of its
+    own type) still names it, and lowering leaves such a view without a
+    table, as the program is not compiled (phase 4h review)."""
+
+    concrete: Type
+    iface: object
+    name: str
+    methods: list["HFunction"] = field(default_factory=list)
+    method_names: list[str] = field(default_factory=list)
+    consts: list[HExpr] = field(default_factory=list)
+    const_names: list[str] = field(default_factory=list)
+    embeds: list["HVTable"] = field(default_factory=list)
+    complete: bool = False
+
+
+@dataclass(eq=False)
+class HMakeView(HExpr):
+    """``dyn I(&x)`` / ``dyn I(&mut x)`` (spec 3.5): the view ``ty`` (a
+    ``types.DynType``) of the reference ``ref`` (``&T`` / ``&mut T``; a
+    ``&mut`` place is reborrowed, decisions D-006) through ``table``.
+    ``table`` is None only in a pre-check or definition check (never
+    compiled).  The view holds ``ref``'s loans."""
+
+    ref: HExpr
+    table: HVTable | None
+
+
+@dataclass(eq=False)
+class HCallView(HExpr):
+    """``v.m(args)`` through a view (spec 3.5 "What it can call"): calls the
+    function in method slot ``slot`` of ``view``'s table with the erased
+    reference as the receiver.  ``view`` is a view-typed place or value
+    (auto-dereferenced); a ``&mut Self`` method (``mut``) reborrows a
+    mutable view place, a ``&Self`` one reborrows it shared (D-006).
+    ``params`` are the member's parameter types after the receiver (they
+    never mention ``Self``), ``ty`` its result; ``iface`` / ``name`` the
+    interface and member (for messages and tools)."""
+
+    view: HExpr
+    slot: int
+    args: list[HExpr]
+    iface: object
+    name: str
+    mut: bool
+    params: list[Type] = field(default_factory=list)
+    is_unsafe: bool = False
+
+
+@dataclass(eq=False)
+class HViewConst(HExpr):
+    """``v.NAME`` for an associated constant read through a view: constant
+    slot ``index`` of ``view``'s table.  A scalar or reference constant is
+    the slot's value (``ty``); a slice or aggregate one is a pointer to
+    static data (``ty`` ``&T``), which sema wraps in an ``HDeref``."""
+
+    view: HExpr
+    index: int
+    name: str
+
+
+@dataclass(eq=False)
+class HUpcast(HExpr):
+    """``dyn J(v)`` for a view ``v`` of an interface that embeds ``J``
+    (spec 3.5 "Upcasts"): the view ``ty`` of the same reference through
+    the table of ``J``, reached by following ``path`` -- indices into the
+    ``embeds`` of each table (empty: ``J`` is ``v``'s interface).  Keeps
+    ``v``'s receiver kind; a mutable view place is reborrowed."""
+
+    view: HExpr
+    path: list[int] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -1337,6 +1447,15 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return [e.operand]
     if isinstance(e, HCast) or isinstance(e, HCoerce):
         return [e.expr]
+    if isinstance(e, HMakeView):
+        return [e.ref]
+    if isinstance(e, HCallView):
+        out12: list[HExpr] = [e.view]
+        for a in e.args:
+            out12.append(a)
+        return out12
+    if isinstance(e, HViewConst) or isinstance(e, HUpcast):
+        return [e.view]
     if isinstance(e, HStructLit):
         return list(e.fields)
     if isinstance(e, HMakeEnum):

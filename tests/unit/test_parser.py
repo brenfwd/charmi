@@ -1470,8 +1470,8 @@ class InterfaceParserTests(unittest.TestCase):
     def test_interface_is_a_keyword(self):
         self.assertEqual(parse_err(self, "fn interface() void {}\n"), [("S001", 1)])
         self.assertEqual(parse_err(self, "fn f() void { let interface = 1 }\n"), [("S001", 1)])
-        # `dyn` stays an identifier until phase 4h.
-        parse_ok(self, "fn f(dyn: u8) u8 { dyn }\n")
+        # Phase 4h (decisions D-200): `dyn` is a keyword too.
+        self.assertEqual(parse_err(self, "fn f(dyn: u8) u8 { 1 }\n"), [("S001", 1)])
 
 
 if __name__ == "__main__":

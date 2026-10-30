@@ -646,6 +646,12 @@ def rvalue_uses(rv: cir.Rvalue, out: list[int]) -> None:
     elif isinstance(rv, cir.TakeElem):
         out.append(rv.place.local)
         out.append(operand_local(rv.index))
+    elif isinstance(rv, cir.MakeView):
+        out.append(operand_local(rv.ref))  # phase 4h (D-203)
+    elif isinstance(rv, cir.ViewConst):
+        out.append(rv.place.local)
+    elif isinstance(rv, cir.Upcast):
+        out.append(operand_local(rv.operand))
 
 
 def inst_uses_defs(inst: cir.Inst, uses: list[int]) -> int:
@@ -684,8 +690,12 @@ def rvalue_places(rv: cir.Rvalue, out: list[cir.Place]) -> None:
     ops: list[cir.Operand] = []
     if isinstance(rv, cir.Use):
         ops.append(rv.operand)
-    elif isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant, cir.TakeElem)):
+    elif isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant, cir.TakeElem, cir.ViewConst)):
         out.append(rv.place)
+    elif isinstance(rv, cir.MakeView):
+        ops.append(rv.ref)
+    elif isinstance(rv, cir.Upcast):
+        ops.append(rv.operand)
     elif isinstance(rv, (cir.BinOp, cir.OverflowOp)):
         ops.append(rv.lhs)
         ops.append(rv.rhs)
@@ -2257,7 +2267,8 @@ class FunctionRanges:
                                and (is_empty(iv) or (iv[0] >= 0 and iv[1] < aty.length)))
             self.eval_take_elem(st, rv, facts)
             return
-        # Ref, RawAddr, RepeatArray, BitCast: no integer facts.
+        # Ref, RawAddr, RepeatArray, BitCast, MakeView, Upcast: no integer
+        # facts; ViewConst: a value of its type only (a table's constant).
 
     def value_facts(self, st: State, op: cir.Operand, prefix: tuple[int, ...], dest: cir.Place,
                     dkey: tuple[int, ...] | None, facts: list, preds: list) -> None:

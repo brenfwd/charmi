@@ -113,6 +113,61 @@ class ProgramContext:
         self.externs: dict[hir.HExtern, cir.ExternFn] = {}
         self.extern_list: list[cir.ExternFn] = []
         self.check_only = False
+        # An error was reported before lowering (only no-panic obligations
+        # and C003 let it run, D-044, D-148): the program is checked, never
+        # compiled, so a view whose table failed is lowered without one.
+        self.errors_reported = False
+        # Phase 4h (decisions D-202): the CIR function table of each HIR one.
+        self.vtables: dict[hir.HVTable, cir.VTable] = {}
+        self.vtable_list: list[cir.VTable] = []
+
+    def vtable(self, ht: hir.HVTable) -> cir.VTable:
+        """The CIR table of ``ht`` (its functions are in the program; its
+        embedded tables were made before it, ``HProgram.vtables`` order)."""
+        found = self.vtables.get(ht)
+        if found is not None:
+            return found
+        t = cir.VTable(name=ht.name, concrete=ht.concrete, iface=ht.iface)
+        self.vtables[ht] = t
+        for hf in ht.methods:
+            f = self.functions.get(hf)
+            if f is None:
+                raise LowerError(f"function table {ht.name} names {hf.name}, which is not in the program")
+            t.methods.append(f)
+        for n in ht.method_names:
+            t.method_names.append(n)
+        for h in ht.consts:
+            t.consts.append(self.table_const(h))
+        for n in ht.const_names:
+            t.const_names.append(n)
+        for sub in ht.embeds:
+            t.embeds.append(self.vtable(sub))
+        self.vtable_list.append(t)
+        return t
+
+    def table_const(self, h: hir.HExpr) -> cir.Const:
+        """The constant a table slot holds for the constant HIR ``h``
+        (``sema.Checker.table_const``)."""
+        if isinstance(h, hir.HIntLit) or isinstance(h, hir.HFloatLit):
+            return cir.Const(h.value, h.ty)
+        if isinstance(h, hir.HBoolLit):
+            return cir.Const(1 if h.value else 0, h.ty)
+        if isinstance(h, hir.HNullLit) or isinstance(h, hir.HVoidLit):
+            return cir.Const(None, h.ty)
+        if isinstance(h, hir.HStrLit):
+            return cir.Const(h.value, h.ty)
+        if isinstance(h, hir.HStatic):
+            return cir.Const(h.obj, h.ty)
+        if isinstance(h, hir.HCoerce) and h.kind == "range" and isinstance(h.expr, hir.HIntLit):
+            return cir.Const(h.expr.value, h.ty)
+        if isinstance(h, hir.HFnRef):
+            f = self.functions.get(h.func)
+            if f is None:
+                raise LowerError(f"a table constant names {h.func.name}, which is not in the program")
+            return cir.Const(f, h.ty, h.span)
+        if isinstance(h, hir.HDeref) and isinstance(h.base, hir.HStatic):
+            return cir.Const(h.base.obj, h.base.ty)  # the slot points to the static data
+        raise LowerError(f"a table constant cannot be {type(h).__name__}")
 
     def add_extern(self, he: hir.HExtern) -> cir.ExternFn:
         ce = cir.ExternFn(name=he.name, params=list(he.params), ret=he.ret,
@@ -124,6 +179,7 @@ class ProgramContext:
 
 def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
     ctx = ProgramContext()
+    ctx.errors_reported = diags.error_count() > 0
     for he in hprog.externs:
         if he not in ctx.externs:
             ctx.add_extern(he)
@@ -132,6 +188,8 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         b = new_function_builder(hf)
         ctx.functions[hf] = b.fn
         builders.append(b)
+    for ht in hprog.vtables:
+        ctx.vtable(ht)  # phase 4h (decisions D-202), in sema's order
     functions: list[cir.Function] = []
     i = 0
     while i < len(hprog.functions):
@@ -149,7 +207,7 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         prechecks.append(pf)
     return cir.Program(functions=functions, externs=ctx.extern_list,
                        structs=list(hprog.structs), link_libs=list(hprog.link_libs),
-                       enums=list(hprog.enums), prechecks=prechecks)
+                       enums=list(hprog.enums), prechecks=prechecks, vtables=ctx.vtable_list)
 
 
 def check_link_names(functions: list[cir.Function], diags: Diagnostics) -> None:
@@ -562,7 +620,10 @@ class FunctionLowerer:
 
     def ref_into_temp(self, p: cir.Place, mut: bool, ty: T.Type | None, span: Span | None,
                       two_phase: bool = False) -> cir.Operand:
-        if ty is None or not isinstance(ty, T.RefType):
+        """``&p`` / ``&mut p`` into a temporary of type ``ty``; for ``p`` the
+        erased pointee ``*w`` of a view ``w`` it is the reborrow of the view,
+        a view of type ``ty`` (phase 4h, decisions D-202)."""
+        if ty is None or not (isinstance(ty, T.RefType) or isinstance(ty, T.DynType)):
             ty = T.RefType(self.fn.place_type(p), mut)
         return self.rvalue_to_temp(cir.Ref(p, mut, two_phase and mut), ty, span)
 
@@ -903,6 +964,14 @@ class FunctionLowerer:
             return cir.Const(target, e.ty, e.span)
         if isinstance(e, hir.HCallIndirect):
             return self.lower_call_indirect(e)
+        if isinstance(e, hir.HMakeView):
+            return self.lower_make_view(e)
+        if isinstance(e, hir.HCallView):
+            return self.lower_call_view(e)
+        if isinstance(e, hir.HViewConst):
+            return self.lower_view_const(e)
+        if isinstance(e, hir.HUpcast):
+            return self.lower_upcast(e)
         if isinstance(e, hir.HComptimeBuiltin):
             return self.lower_comptime_builtin(e)
         if isinstance(e, hir.HTypeValue) or isinstance(e, hir.HTypeExpr):
@@ -1165,9 +1234,12 @@ class FunctionLowerer:
 
     def is_reborrow_arg(self, e: hir.HExpr, param_ty: T.Type | None) -> bool:
         """D-006: a place holding ``&mut T`` passed for a ``&mut T`` parameter
-        (or a variadic slot) is reborrowed instead of moved."""
+        (or a variadic slot) is reborrowed instead of moved; so is a place
+        holding a mutable view passed for one (phase 4h, D-201)."""
         if not hir.is_place(e):
             return False
+        if isinstance(e.ty, T.DynType):
+            return e.ty.mut and isinstance(param_ty, T.DynType) and param_ty.mut
         if not isinstance(e.ty, T.RefType) or not e.ty.mut:
             return False
         if param_ty is None:
@@ -1304,6 +1376,15 @@ class FunctionLowerer:
                     return self.dead_operand(e.ty)
                 p = cir.Place(self.operand_to_temp_local(op, e.expr.span))
             return self.ref_into_temp(p.deref(), False, e.ty, e.span)
+        if e.kind == "view_shared":
+            # `dyn I` -> `dyn &I` (phase 4h, D-200): a shared reborrow `&*w`
+            # of a view place, so it stays usable; a value is reinterpreted.
+            if hir.is_place(e.expr):
+                return self.ref_into_temp(self.lower_place(e.expr).deref(), False, e.ty, e.span)
+            op = self.lower_operand(e.expr)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty), e.ty, e.span)
         if e.kind == "ptr":
             # Raw pointer weakening (`*mut T -> *T`, `*T -> ?*T`): no code.
             op = self.lower_operand(e.expr)
@@ -1427,6 +1508,88 @@ class FunctionLowerer:
         if dest is None:
             return cir.Const(None, T.VOID)
         return self.use_place(dest)
+
+    # -- views (phase 4h, decisions D-202) ---------------------------------------------
+
+    def lower_make_view(self, e: hir.HMakeView) -> cir.Operand:
+        """``dyn I(r)``: the reference (a `&mut` place reborrowed, D-006)
+        and the address of the table."""
+        pending = Pending()
+        ops = self.lower_args([e.ref], [e.ref.ty], [], True, pending)
+        ref = ops[0]
+        if isinstance(self.fn.operand_type(ref), T.NeverType):
+            return self.dead_operand(e.ty)
+        table: cir.VTable | None = None
+        if e.table is not None and e.table.complete:
+            table = self.ctx.vtable(e.table)
+        elif not self.ctx.check_only and not self.hf.precheck and not self.ctx.errors_reported:
+            # Without a table only after the error that stopped making it
+            # (a default method's C003 or folded P-code, which do not stop
+            # lowering: the checkers run, nothing is compiled; D-044, D-148).
+            raise LowerError("a view without a function table in compiled code")
+        op = self.rvalue_to_temp(cir.MakeView(ref, table, e.ty), e.ty, e.span)
+        self.finish_pending(pending, e.span)
+        return op
+
+    def view_value(self, view: hir.HExpr, mut: bool, later: list[hir.HExpr], pending: Pending,
+                   two_phase: bool) -> cir.Operand:
+        """The view ``view`` as a receiver or upcast operand: a mutable view
+        place is reborrowed (mutably for ``mut``, a two-phase receiver
+        borrow with ``two_phase``, D-048), a shared view place copied, a
+        value used as it is."""
+        dt = view.ty
+        if hir.is_place(view) and isinstance(dt, T.DynType) and dt.mut:
+            p = self.lower_place(view, mut)
+            return self.ref_into_temp(p.deref(), mut, T.DynType(dt.iface, mut), view.span, two_phase and mut)
+        op = self.lower_operand(view)
+        return self.pend_operand(op, view, later, True, pending)
+
+    def lower_call_view(self, e: hir.HCallView) -> cir.Operand:
+        """A call through a view (D-202): the view operand first (reborrowed
+        as a two-phase receiver), then the arguments, then the ``Call`` with
+        the method slot."""
+        pending = Pending()
+        recv = self.view_value(e.view, e.mut, e.args, pending, True)
+        if isinstance(self.fn.operand_type(recv), T.NeverType):
+            return self.dead_operand(e.ty)
+        rest = self.lower_args(e.args, list(e.params), [], True, pending)
+        ret = e.ty
+        dest: cir.Place | None = None
+        if not _no_value(ret):
+            dest = cir.Place(self.new_temp(ret, e.span))
+        slot = cir.ViewSlot(e.iface, e.name, e.slot, tuple(e.params), ret, e.mut)
+        ops = [recv] + rest
+        self.emit(cir.Call(dest, None, ops, e.span, None, self.unsafe_depth > 0, slot))
+        self.finish_pending(pending, e.span)
+        if isinstance(ret, T.NeverType):
+            self.b.terminate(cir.Unreachable(e.span))
+            self.start_dead_block()
+            return cir.Const(None, T.NEVER)
+        if dest is None:
+            return cir.Const(None, T.VOID)
+        return self.use_place(dest)
+
+    def lower_view_const(self, e: hir.HViewConst) -> cir.Operand:
+        """``v.NAME``: a read of the view's table, no access to what it erases."""
+        if hir.is_place(e.view):
+            p = self.lower_place(e.view)
+        else:
+            op = self.lower_operand(e.view)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            p = cir.Place(self.operand_to_temp_local(op, e.view.span))
+        return self.rvalue_to_temp(cir.ViewConst(p, e.index, e.ty, e.name), e.ty, e.span)
+
+    def lower_upcast(self, e: hir.HUpcast) -> cir.Operand:
+        dt = e.view.ty
+        mut = isinstance(dt, T.DynType) and dt.mut
+        pending = Pending()
+        op = self.view_value(e.view, mut, [], pending, False)
+        if isinstance(self.fn.operand_type(op), T.NeverType):
+            return self.dead_operand(e.ty)
+        out = self.rvalue_to_temp(cir.Upcast(op, tuple(e.path), e.ty), e.ty, e.span)
+        self.finish_pending(pending, e.span)
+        return out
 
     # -- blocks and statements ----------------------------------------------------------
 

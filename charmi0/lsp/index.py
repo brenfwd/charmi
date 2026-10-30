@@ -227,6 +227,11 @@ class Index:
         # sema checked -> (its type `&[N]u8`, the printed path, the real
         # path of the file it read).
         self.embed_uses: dict[tuple[int, int], tuple[object, str, str]] = {}
+        # With HIR (phase 4h, ``hir.HProgram.view_uses``): each `dyn`
+        # conversion (its span) and each member used through a view (its
+        # name) -> (the view type, the erased concrete type or None, what it
+        # borrows / the member's signature).
+        self.view_uses: dict[tuple[int, int], tuple[object, object, str]] = {}
         self.unrolled_types: dict[tuple[int, int], list[object]] = {}
         self.ast_builtins: dict[tuple[int, int], A.BuiltinCall] = {}
         self.locals: list[Def] = []
@@ -526,6 +531,9 @@ class Index:
             return self.type_def_of_expr(e.operand, depth + 1)
         if isinstance(e, A.PtrType):
             return self.type_def_of_expr(e.pointee, depth + 1)
+        if isinstance(e, A.DynType):
+            # A view has its interface's members (phase 4h, decisions D-204).
+            return self.type_def_of_expr(e.iface, depth + 1)
         if isinstance(e, A.Name):
             d = self.def_at_span(e.span)
             if d is None and e.span is not None and (e.span.start, e.span.end, "name") not in self.occ:
@@ -566,6 +574,34 @@ class Index:
             return self.expr_type_def(d.init_expr, depth + 1)
         return None
 
+    def view_of(self, d: Def | None) -> str:
+        """"mut" when the value of ``d`` is a `dyn I` view (made from `&mut
+        x`), "shared" for a `dyn &I`, else "" (phase 4h): its HIR type, else
+        its annotation, else a `dyn` conversion it is initialized with.  For
+        a field its declared type, for a function its result (phase 4h
+        review)."""
+        if d is None:
+            return ""
+        ht = d.hir_type
+        while isinstance(ht, T.RefType):
+            ht = ht.pointee
+        if isinstance(ht, T.DynType):
+            return "mut" if ht.mut else "shared"
+        te = d.type_expr
+        while isinstance(te, A.Paren) or (isinstance(te, A.Unary) and te.op in ("&", "&mut")):
+            te = te.inner if isinstance(te, A.Paren) else te.operand
+        if isinstance(te, A.DynType):
+            return "shared" if te.shared else "mut"
+        ie = d.init_expr
+        while isinstance(ie, A.Paren):
+            ie = ie.inner
+        if isinstance(ie, A.DynConvert):
+            arg = ie.arg
+            if isinstance(arg, A.Unary) and arg.op == "&":
+                return "shared"
+            return "mut"
+        return ""
+
     def ret_type_def(self, d: Def | None, depth: int = 0) -> Def | None:
         if d is None or d.kind not in FN_KINDS:
             return None
@@ -600,6 +636,8 @@ class Index:
             return self.value_type_def(self.def_at_span(e.span), depth + 1)
         if isinstance(e, A.StructLit):
             return self.type_def_of_expr(e.ty, depth + 1)
+        if isinstance(e, A.DynConvert):
+            return self.type_def_of_expr(e.iface, depth + 1)  # a view (phase 4h)
         if isinstance(e, A.Unary) and e.op in ("&", "&mut", "*"):
             return self.expr_type_def(e.operand, depth + 1)
         if isinstance(e, A.Field):
@@ -1691,6 +1729,10 @@ class HirLinker:
             espan, ety, printed, real = entry
             if self.own(espan):
                 self.idx.embed_uses[(espan.start, espan.end)] = (ety, printed, real)
+        for entry in list(getattr(self.hprog, "view_uses", []) or []):
+            vspan, vty, concrete, text = entry
+            if self.own(vspan) and (vspan.start, vspan.end) not in self.idx.view_uses:
+                self.idx.view_uses[(vspan.start, vspan.end)] = (vty, concrete, text)
         for entry in list(getattr(self.hprog, "member_uses", []) or []):
             # `Box(u8).K`: the constant of the constructor's `struct`
             # (decisions D-153).
@@ -1749,6 +1791,27 @@ class HirLinker:
             body = getattr(f, "body", None)
             if body is not None:
                 self.walk(body)
+        self.link_view_members()
+
+    def link_view_members(self) -> None:
+        """A member used through a view (phase 4h review, decisions D-205):
+        its name is an occurrence of the interface member, also where the
+        AST walk cannot type the receiver (`arr[0].get()`), so hover and
+        definition work there too.  Run last: the interface defs are bound
+        to their types by then."""
+        for entry in list(getattr(self.hprog, "view_uses", []) or []):
+            vspan, vty, concrete, _text = entry
+            if concrete is not None or not isinstance(vty, T.DynType) or not self.own(vspan):
+                continue
+            if (vspan.start, vspan.end, "name") in self.idx.occ:
+                continue
+            name = self.idx.text[vspan.start:vspan.end]
+            if IDENT_RE.fullmatch(name) is None:
+                continue  # an upcast: the whole `dyn J(v)`
+            idef = self.idx.struct_by_uid.get(vty.iface.uid)
+            m = self.idx.member_lookup(idef, name)
+            if m is not None:
+                self.idx.add_occ(vspan.start, vspan.end, m, False, "name", "hir")
 
     def link_macros(self) -> None:
         """Phase 4f (decisions D-189): each macro call sema expanded in this

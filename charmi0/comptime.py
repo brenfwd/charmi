@@ -669,6 +669,10 @@ class Evaluator:
             hir.HTypeOp: self.ev_type_op,
             hir.HDynCall: self.ev_dyn_call,
             hir.HOpaque: self.ev_opaque,
+            hir.HMakeView: self.ev_view,
+            hir.HCallView: self.ev_view,
+            hir.HViewConst: self.ev_view,
+            hir.HUpcast: self.ev_view,
             hir.HReflect: self.ev_reflect,
             hir.HUnrolled: self.ev_unrolled,
             hir.HQuote: self.ev_quote,
@@ -1212,6 +1216,12 @@ class Evaluator:
         value at compile time."""
         return self.fail("C008", "a value of an opaque type parameter cannot be evaluated at compile time", e.span,
                          "not known in the generic pre-check")
+
+    def ev_view(self, e: hir.HExpr) -> object:
+        """A `dyn` conversion, a call or constant through a view, an upcast:
+        views are run-time only in v1 (phase 4h, decisions D-201)."""
+        return self.fail("C008", "a `dyn` view cannot be made or used at compile time", e.span,
+                         "not evaluable at compile time")
 
     def ev_type_expr(self, e: hir.HTypeExpr) -> object:
         """A ``struct`` / ``enum`` expression (decisions D-145, D-146): each
@@ -3736,6 +3746,11 @@ def type_key_into(out: list[str], t: T.Type, keys: TypeKeys) -> None:
         return
     if isinstance(t, T.RangeType):
         out.append("Range(" + t.base.name + "," + str(t.lo) + "," + str(t.hi) + ")")
+        return
+    if isinstance(t, T.DynType):
+        out.append("dyn(" if t.mut else "dyn&(")  # phase 4h (decisions D-200)
+        type_key_into(out, t.iface, keys)
+        out.append(")")
         return
     if isinstance(t, T.RefType):
         out.append("&mut(" if t.mut else "&(")

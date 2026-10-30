@@ -169,7 +169,7 @@ For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u
 
 ### 3.4 Type equality and coercion
 
-Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`; `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges; inside a function returning `!T`, an error enum or inferred error set (and an `E!T`) to that function's own inferred error set (5.1). All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
+Structural for tuples, arrays, slices, pointers, function types; nominal for structs, enums, unions. Implicit coercions are limited to: `comptime_int` to any integer type whose range contains the value; `never` to any type; `&[N]T` to `[]T`; `&mut T` to `&T`, and likewise a mutable view `dyn I` to `dyn &I` (3.5); `T` to `?T`; `Range(T, a, b)` to `T` and to wider ranges; inside a function returning `!T`, an error enum or inferred error set (and an `E!T`) to that function's own inferred error set (5.1). All other conversions use `as` (only numeric widening, which cannot fail) or explicit functions (`i32.try_from(x)` returns `?i32`).
 
 ### 3.5 Interfaces
 
@@ -950,7 +950,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [x] Splicing in expression, statement, item, and type positions; hygiene; recursion limit `M003`; `@compile_error_at`.
 - [x] `@embed_file("path")` (6.1): compiler-side read into a `&[N]u8` constant usable in comptime code; string-literal path relative to the calling file and confined to the package; `C004` for missing, unreadable or escaping paths; embedded files recorded as build inputs (`charmi0 build --emit-deps PATH`); tests include a comptime parser over an embedded table.
 - [x] Interfaces (3.5): `interface { ... }` declarations with method signatures, embedding, default methods and associated constants; structural satisfaction with `C005` at the constraint site; `comptime T: I` constraints with bodies checked at the definition (`C006`); `T.satisfies(I)` in reflection.
-- [ ] `dyn I` (3.5): view types made by `dyn I(&x)` / `dyn I(&mut x)` with static function tables, upcasts to embedded interfaces, `C007` for methods not callable through the receiver, borrow-checked as views (4.4).
+- [x] `dyn I` (3.5): view types made by `dyn I(&x)` / `dyn I(&mut x)` with static function tables, upcasts to embedded interfaces, `C007` for methods not callable through the receiver, borrow-checked as views (4.4).
 - [x] Tests: the 6.4 examples, nested-brace and escaped-brace cases, unterminated group, hygiene capture cases.
 
 ### Phase 5: Standard library, part 1

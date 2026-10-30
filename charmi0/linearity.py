@@ -822,6 +822,12 @@ class _FnChecker:
             self.use_operand(st, rv.index, span)
         elif isinstance(rv, cir.EnterRecursion):
             pass  # reads no place (D-129)
+        elif isinstance(rv, cir.MakeView):
+            self.use_operand(st, rv.ref, span)  # the view takes the reference (phase 4h)
+        elif isinstance(rv, cir.ViewConst):
+            self.use_borrow(st, rv.place, span, "used")  # reads the view's table
+        elif isinstance(rv, cir.Upcast):
+            self.use_operand(st, rv.operand, span)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
