@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This`). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file`). Each file ends with its exact output in an `// expect-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -49,12 +49,14 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/comptime_quota.charmi` | `C002`: a comptime loop that never ends runs out of the eval quota (1,000,000 backward branches and calls) at its keyword |
 | `rejected/generic_leak.charmi` | `C003`: the linear pre-check of a `pub` generic -- `keep_first(comptime T: type, a: T, b: T)` drops `b`, which would leak a linear `T` (consume it, or require a free `T` with `comptime assert_free(T)`) |
 | `rejected/compile_error.charmi` | `C011`: spec 9.4's `max(Point, p, p)` stops at its `@compile_error("max needs a number")` guard -- the only error, with a note naming the instance |
+| `rejected/embed_escape.charmi` | `C004`: `@embed_file("../01_hello.charmi")` leaves the file's source root (its own directory, outside every package); paths must stay inside the root |
 
 `packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
 
 | Package | Shows |
 | --- | --- |
 | `packages/hello_pkg/` | module paths from directories (`greet.english`), the import forms (a module, `as`, a single item, a package's modules on demand with `.*`), `package greet` lines, `pub(package)` shared inside a package |
+| `packages/embed_table/` | spec 6.1's `@embed_file`: `src/data/blocks.txt` (a table of blocks with `#` comment lines) embedded as a constant `&[N]u8`, its rows counted and parsed at compile time by a hand-written digit loop into a constant `[ROWS]Block` (names are slices of the embedded bytes), checked by a `comptime` block (a malformed row or a repeated id would be `C011`), and printed and searched at run time; `--emit-deps` lists `blocks.txt` as a build input |
 
 ```
 cd examples/packages/hello_pkg && uv run --project ../../.. python -m charmi0 run

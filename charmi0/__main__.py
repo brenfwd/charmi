@@ -2,9 +2,9 @@
 
 ::
 
-    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 run [FILE...] [build flags] [-- program args]
-    python -m charmi0 check [FILE...] [--dump-cir] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+    python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test ...
 
 FILE is the entry module of a program; its imports are absolute module
@@ -26,7 +26,11 @@ optimization level; it is off unless given (``-g0`` turns it off again;
 decisions D-098).  ``--main-stack SIZE`` (``8M``, ``512K``, bytes) is the
 main thread's stack bound of the P007 check and of the ``@recursive``
 stack-pointer test, overriding ``[package] main-stack`` (default 8 MiB;
-decisions D-131).  Several FILEs (e.g. ``run tests/run/*.charmi``,
+decisions D-131).  ``--emit-deps PATH`` (``build`` and ``check``, one FILE)
+writes a Make-style dependency file ``TARGET: DEP...`` once the compile
+succeeded: the target is the executable (``check``: the entry FILE), the
+dependencies every module file read, the ``charmi.toml`` and every file
+``@embed_file`` embedded (phase 4d, decisions D-166).  Several FILEs (e.g. ``run tests/run/*.charmi``,
 spec 10) are handled one after another, each under a ``==> FILE <==`` header
 on stdout; the exit status is that of the first file that failed (D-046).
 """
@@ -47,8 +51,9 @@ USAGE = """\
 usage: python -m charmi0 <command> FILE [options]
 
 commands:
-  build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE]
-             [--main-stack SIZE] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
+  build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
+             [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--dump-cir]
+             [--stdlib DIR] [-I DIR]...
       compile FILE (and the modules it imports) to a native executable
       (default: ./<stem>); -g adds DWARF debug information (off by default
       at every optimization level; -g0 turns it off); --main-stack SIZE
@@ -57,8 +62,13 @@ commands:
       main-stack, else 8M)
   run [FILE...] [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
-  check [FILE...] [--dump-cir] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+  check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
       front end and CIR checks only (no code generation)
+
+  --emit-deps PATH (build, check): once the compile succeeded, write a
+  Make-style dependency file `TARGET: DEP...` to PATH -- the target is the
+  executable (check: FILE), the dependencies every module file, the
+  charmi.toml and every file @embed_file embedded
 
   without FILE: the package around the current directory (the nearest
   charmi.toml above it) is built from its entry module `main`
@@ -71,7 +81,7 @@ commands:
   the std directory of this repository)
 
   several FILEs are processed in order (each under a `==> FILE <==` header);
-  -o and --emit-llvm=PATH need a single FILE
+  -o, --emit-llvm=PATH and --emit-deps need a single FILE
   test ...
       run `test` blocks (arrives with std.testing in phase 5)
 
@@ -95,6 +105,7 @@ class CliArgs:
         self.debug = False  # -g (decisions D-098)
         self.emit_llvm = False
         self.emit_llvm_path: str | None = None
+        self.emit_deps_path: str | None = None  # --emit-deps PATH (phase 4d, decisions D-166)
         self.target: str | None = None
         self.error_format = "human"
         self.dump_cir = False
@@ -168,6 +179,11 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.emit_llvm_path = a[len("--emit-llvm="):]
             if not args.emit_llvm_path:
                 raise UsageError("`--emit-llvm=` needs a path")
+        elif a == "--emit-deps":
+            args.emit_deps_path = take_value(argv, i, a)
+            i += 1
+        elif a.startswith("--emit-deps="):
+            args.emit_deps_path = a[len("--emit-deps="):]
         elif a == "--target":
             args.target = take_value(argv, i, a)
             i += 1
@@ -215,6 +231,11 @@ def parse_args(argv: list[str]) -> CliArgs:
     for d in args.search_paths:
         if not d:
             raise UsageError("`-I` / `--path` needs a directory")
+    if args.emit_deps_path is not None:
+        if not args.emit_deps_path:
+            raise UsageError("`--emit-deps` needs a path")
+        if args.command == "run":
+            raise UsageError("`--emit-deps` is not valid with `run` (use `build` or `check`)")
     if len(args.files) > 1:
         for f in args.files:
             if not f.endswith(".charmi"):
@@ -225,6 +246,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`-o` needs a single FILE")
         if args.emit_llvm_path is not None:
             raise UsageError("`--emit-llvm=PATH` needs a single FILE")
+        if args.emit_deps_path is not None:
+            raise UsageError("`--emit-deps` needs a single FILE")
     if len(args.files) > 0:
         args.file = args.files[0]
     if args.command == "check":
@@ -283,6 +306,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         search_paths=args.search_paths,
         manifest=args.manifest,
         main_stack=args.main_stack,
+        emit_deps_path=args.emit_deps_path,
     )
     diags = Diagnostics()
     for d in args.pre_diagnostics:

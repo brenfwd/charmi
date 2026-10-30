@@ -9,8 +9,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
+import tempfile
 import time
 import unittest
+import urllib.parse
 
 from charmi0.lsp import analysis, features, index
 from charmi0.lsp import jsonrpc as J
@@ -482,6 +485,140 @@ class ComptimeLoopTest(ServerCase):
         r = self.c.request("textDocument/hover", self.c.pos(uri, line, ch))
         self.assertIn("fn helper(n: u32) u32", r["contents"]["value"])
         self.assert_alive()
+
+
+
+class EmbedRobustnessTest(ServerCase):
+    """Phase 4d (decisions D-167): `@embed_file` of a FIFO (with no writer),
+    a directory, an unreadable file and one over the size limit publishes
+    C004 / D003 at the literal -- the server neither blocks nor crashes and
+    keeps answering."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-bad-"))
+
+    def tearDown(self):
+        for name in os.listdir(self.tmp):
+            p = os.path.join(self.tmp, name)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        super().tearDown()
+
+    def test_bad_files_neither_hang_nor_crash(self):
+        lines = []
+        expected = []
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(self.tmp, "pipe"))
+            lines.append('const A = @embed_file("pipe")')
+            expected.append(("C004", "FIFO"))
+        os.makedirs(os.path.join(self.tmp, "dir"))
+        lines.append('const B = @embed_file("dir")')
+        expected.append(("C004", "directory"))
+        if os.geteuid() != 0:
+            with open(os.path.join(self.tmp, "secret.txt"), "w") as f:
+                f.write("x")
+            os.chmod(os.path.join(self.tmp, "secret.txt"), 0)
+            lines.append('const C = @embed_file("secret.txt")')
+            expected.append(("C004", "permission denied"))
+        with open(os.path.join(self.tmp, "huge.bin"), "wb") as f:
+            f.truncate(16 * 1024 * 1024 + 1)
+        lines.append('const D = @embed_file("huge.bin")')
+        expected.append(("D003", "16 MiB"))
+        text = "\n".join(lines) + "\n\npub fn main() i32 { 0 }\n"
+        path = os.path.join(self.tmp, "main.charmi")
+        with open(path, "w") as f:
+            f.write(text)
+        uri = "file://" + urllib.parse.quote(path)
+        diags = self.c.open(uri, text)
+        got = [(d["code"], d["range"]["start"]["line"]) for d in diags]
+        self.assertEqual(got, [(code, i) for i, (code, _) in enumerate(expected)], diags)
+        for d, (_, word) in zip(diags, expected):
+            self.assertIn(word, d["message"])
+        # Typing re-analyzes; the server is still there and answers.
+        self.c.change(uri, 2, [{"text": text + "\n"}])
+        self.assertEqual(len(self.c.diagnostics_for(uri, 2)), len(expected))
+        self.assert_alive()
+        self.assertEqual(self.error_logs(), [])
+
+
+
+class EmbedCacheTest(unittest.TestCase):
+    """Phase 4d (decisions D-167): re-analysis while typing does not read
+    a large embedded file again; a change on disk does."""
+
+    def test_large_file_is_read_once_while_typing(self):
+        from charmi0 import embed
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-cache-"))
+        try:
+            with open(os.path.join(tmp, "big.bin"), "wb") as f:
+                f.write(b"x" * (4 * 1024 * 1024))
+            path = os.path.join(tmp, "main.charmi")
+            text = 'const B = @embed_file("big.bin")\n\npub fn main() i32 { B.len.truncate(i32) }\n'
+            cache = analysis.new_file_cache()
+            self.assertIsInstance(cache, embed.FileCache)
+            for i in range(5):
+                a = analysis.analyze(path, text + "\n" * i, i, None, cache)
+                self.assertEqual(a.diagnostics, [])
+                self.assertEqual(a.embedded, [os.path.join(tmp, "big.bin")])
+            self.assertEqual(cache.reads, 1)
+            with open(os.path.join(tmp, "big.bin"), "ab") as f:
+                f.write(b"y")
+            analysis.analyze(path, text, 9, None, cache)
+            self.assertEqual(cache.reads, 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_cached_file_that_became_unreadable_is_c004(self):
+        # Review 4d #4 (D-169): the cache saves the reading, not the open:
+        # after `chmod 000` the editor reports what `charmi0 check` does.
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-chmod-"))
+        data = os.path.join(tmp, "t.txt")
+        try:
+            with open(data, "w") as f:
+                f.write("abc")
+            path = os.path.join(tmp, "main.charmi")
+            text = 'const T = @embed_file("t.txt")\n\npub fn main() i32 { T.len.truncate(i32) }\n'
+            cache = analysis.new_file_cache()
+            self.assertEqual(analysis.analyze(path, text, 1, None, cache).diagnostics, [])
+            self.assertEqual(cache.reads, 1)
+            os.chmod(data, 0)
+            a = analysis.analyze(path, text, 2, None, cache)
+            self.assertEqual([(d.code, d.message) for d in a.diagnostics],
+                             [("C004", f"cannot embed `{data}`: permission denied")])
+            os.chmod(data, 0o600)
+            self.assertEqual(analysis.analyze(path, text, 3, None, cache).diagnostics, [])
+            # `chmod` changed `st_ctime_ns`: read again, once, then cached.
+            self.assertEqual(cache.reads, 2)
+            self.assertEqual(analysis.analyze(path, text, 4, None, cache).diagnostics, [])
+            self.assertEqual(cache.reads, 2)
+        finally:
+            os.chmod(data, 0o600)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_untitled_document_embeds_nothing(self):
+        # Review 4d #3 / #15 (D-169): an `untitled:` document has no
+        # directory; the server's working directory is never used.
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-untitled-"))
+        try:
+            with open(os.path.join(tmp, "here.txt"), "w") as f:
+                f.write("SECRET")
+            c = LspClient(cwd=tmp)
+            c.initialize()
+            text = 'const D = @embed_file("here.txt")\n\npub fn main() i32 { D.len.truncate(i32) }\n'
+            diags = c.open("untitled:Untitled-1", text)
+            self.assertEqual([(d["code"], d["range"]["start"]) for d in diags],
+                             [("C004", {"line": 0, "character": 22})], diags)
+            self.assertIn("`untitled:Untitled-1`: it is not saved to a file", diags[0]["message"])
+            h = c.request("textDocument/hover", {"textDocument": {"uri": "untitled:Untitled-1"},
+                                                 "position": {"line": 0, "character": 12}})
+            self.assertIn("not embedded here", h["contents"]["value"])
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

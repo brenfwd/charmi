@@ -227,6 +227,10 @@ ERROR_CODES: dict[str, str] = {
     "C001": "comptime code performs I/O, calls extern, or creates linear values",
     "C002": "comptime evaluation quota exceeded",
     "C003": "generic linear pre-check failed",
+    # Phase 4d (docs/checklists/phase4d-embed-file.md, decisions D-163,
+    # D-164): `@embed_file` with a path that is not a string literal, is
+    # malformed, leaves the source root, or names no readable regular file.
+    "C004": "`@embed_file` path is not a literal, leaves its source root, or cannot be read",
     # Phase 4 (docs/checklists/phase4a-comptime-eval.md): C008 / C009 are
     # 4a's (decisions D-139), C010 4b's `assert_free` (D-149), C011 4c's
     # `@compile_error`.

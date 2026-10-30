@@ -237,5 +237,172 @@ class PackageFeatureTest(unittest.TestCase):
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
 
 
+
+EMBED_FILES = {
+    "charmi.toml": '[package]\nname = "embeds"\n',
+    "src/data/t.txt": "abc",
+    "src/main.charmi": """\
+        import lib.m
+
+        const T = @embed_file("data/t.txt")
+        comptime {
+            comptime if T.len != 3 { @compile_error("t.txt must hold 3 bytes") }
+        }
+
+        pub fn main() i32 { (T.len +% m.K).truncate(i32) }
+        """,
+    "src/lib/m.charmi": """\
+        package lib
+
+        pub const K: usize = 1
+        pub const ESCAPES = @embed_file("../../charmi.toml")
+        """,
+    # Reads files (an import) but embeds none.
+    "src/other.charmi": """\
+        import lib.m
+
+        pub fn k() usize { m.K }
+        """,
+}
+
+
+class EmbedPackageTest(unittest.TestCase):
+    """Phase 4d (decisions D-167): C004 with the package's source root (also
+    in a module that is not the entry), embedded files watched through
+    `client/registerCapability`, and a change on disk re-checking exactly
+    the documents that embed the file -- read from disk, never from an
+    open document's text."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-pkg-"))
+        self.texts: dict[str, str] = {}
+        for rel, text in EMBED_FILES.items():
+            path = os.path.join(self.tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            body = textwrap.dedent(text)
+            self.texts[rel] = body
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+        self.c = LspClient()
+        caps = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True,
+                                                        "relativePatternSupport": True}}}
+        self.c.initialize(capabilities=caps)
+
+    def tearDown(self):
+        code = self.c.shutdown_and_exit()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.assertEqual(code, 0)
+
+    def uri(self, rel: str) -> str:
+        return uri_of(os.path.join(self.tmp, rel))
+
+    def test_c004_in_a_library_module(self):
+        diags = self.c.open(self.uri("src/lib/m.charmi"), self.texts["src/lib/m.charmi"])
+        self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C004", 3)], diags)
+        self.assertIn("leaves the source root", diags[0]["message"])
+
+    def test_watched_change_rechecks_exactly_the_embedding_documents(self):
+        main = self.uri("src/main.charmi")
+        other = self.uri("src/other.charmi")
+        # main's analysis loads lib/m.charmi, whose C004 it reports too.
+        self.assertEqual([d["code"] for d in self.c.open(main, self.texts["src/main.charmi"])], ["C004"])
+        reg = self.c.wait_notification("client/registerCapability")
+        self.assertEqual(reg["registrations"][0]["method"], "workspace/didChangeWatchedFiles")
+        watchers = reg["registrations"][0]["registerOptions"]["watchers"]
+        self.assertEqual(watchers, [{"globPattern": {"baseUri": self.uri("src/data"), "pattern": "t.txt"}}])
+        self.c.open(other, self.texts["src/other.charmi"])
+        # An open document of the embedded file whose text differs from the
+        # disk: the embedding is read from disk, as `charmi0 check` would.
+        data_uri = self.uri("src/data/t.txt")
+        self.c.notify("textDocument/didOpen", {"textDocument": {"uri": data_uri, "languageId": "plaintext",
+                                                                "version": 1, "text": "abcdef"}})
+        self.c.change(main, 2, [{"text": self.texts["src/main.charmi"] + "\n"}])
+        self.assertEqual([d["code"] for d in self.c.diagnostics_for(main, 2)], ["C004"])
+        self.c.notify("textDocument/didClose", {"textDocument": {"uri": data_uri}})
+        self.c.drain()
+        with open(os.path.join(self.tmp, "src/data/t.txt"), "w") as f:
+            f.write("abcd")
+        self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": data_uri, "type": 2}]})
+        diags = self.c.diagnostics_for(main)
+        self.assertEqual(sorted(d["code"] for d in diags), ["C004", "C011"], diags)
+        self.c.drain(0.5)
+        others = [n for n in self.c.notifications if n.get("method") == "textDocument/publishDiagnostics"
+                  and n["params"]["uri"] == other]
+        self.assertEqual(others, [])  # other.charmi embeds nothing: not re-checked
+        with open(os.path.join(self.tmp, "src/data/t.txt"), "w") as f:
+            f.write("xyz")
+        self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": data_uri, "type": 2}]})
+        self.assertEqual([d["code"] for d in self.c.diagnostics_for(main)], ["C004"])
+
+
+class EmbedGlobTest(unittest.TestCase):
+    """Review 4d #11 (D-169): LSP glob patterns have no escape, so an
+    embedded file whose name holds a glob metacharacter is watched through
+    a wider pattern (`*` in its directory, or `DIR/**` without
+    `relativePatternSupport`), and a change of it still re-checks the
+    document; other files there do not."""
+
+    TEXT = 'const A = @embed_file("t[1].txt")\nconst B = @embed_file("plain.txt")\n\n' \
+           'pub fn main() i32 { (A.len +% B.len).truncate(i32) }\n'
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-glob-"))
+        for name, data in (("t[1].txt", "abc"), ("t1.txt", "decoy"), ("plain.txt", "p")):
+            with open(os.path.join(self.tmp, name), "w") as f:
+                f.write(data)
+        self.path = os.path.join(self.tmp, "main.charmi")
+        with open(self.path, "w") as f:
+            f.write(self.TEXT)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def start(self, relative: bool) -> LspClient:
+        c = LspClient()
+        caps = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True,
+                                                        "relativePatternSupport": relative}}}
+        c.initialize(capabilities=caps)
+        return c
+
+    def test_relative_patterns(self):
+        c = self.start(True)
+        uri = uri_of(self.path)
+        self.assertEqual(c.open(uri, self.TEXT), [])
+        reg = c.wait_notification("client/registerCapability")
+        watchers = reg["registrations"][0]["registerOptions"]["watchers"]
+        base = uri_of(self.tmp)
+        self.assertEqual(watchers, [{"globPattern": {"baseUri": base, "pattern": "*"}},
+                                    {"globPattern": {"baseUri": base, "pattern": "plain.txt"}}])
+        # Another file of the directory: nothing to re-check.
+        c.drain(0.3)
+
+        def published() -> int:
+            return len([n for n in c.notifications if n.get("method") == "textDocument/publishDiagnostics"
+                        and n["params"]["uri"] == uri])
+
+        before = published()
+        c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": uri_of(os.path.join(self.tmp, "t1.txt")),
+                                                                  "type": 2}]})
+        c.drain(0.5)
+        self.assertEqual(published(), before)
+        with open(os.path.join(self.tmp, "t[1].txt"), "w") as f:
+            f.write("much longer now")
+        c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": uri_of(os.path.join(self.tmp, "t[1].txt")),
+                                                                  "type": 2}]})
+        self.assertEqual(c.diagnostics_for(uri), [])
+        h = c.request("textDocument/hover", c.pos(uri, 0, 12))
+        self.assertIn("&[15]u8", hover_text(h))
+        self.assertEqual(c.shutdown_and_exit(), 0)
+
+    def test_absolute_patterns(self):
+        c = self.start(False)
+        self.assertEqual(c.open(uri_of(self.path), self.TEXT), [])
+        reg = c.wait_notification("client/registerCapability")
+        watchers = reg["registrations"][0]["registerOptions"]["watchers"]
+        self.assertEqual(watchers, [{"globPattern": self.tmp + "/**"},
+                                    {"globPattern": os.path.join(self.tmp, "plain.txt")}])
+        self.assertEqual(c.shutdown_and_exit(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

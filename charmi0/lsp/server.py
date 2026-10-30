@@ -13,7 +13,13 @@ analysis is stale analyzes it first (and publishes the fresh diagnostics), so
 answers always match the current text.
 
 Saving a document, or a ``.charmi`` file changing on disk, re-checks only
-the *other* open documents that may read files (``import``).  A document is
+the *other* open documents that may read files (``import``).  A file that
+``@embed_file`` read changing on disk re-checks exactly the documents
+whose analysis embedded it (phase 4d, decisions D-167): the server asks
+the client to watch those files (``client/registerCapability`` for
+``workspace/didChangeWatchedFiles``, when the client supports dynamic
+registration), and keeps their bytes in an ``embed.FileCache`` so a
+re-analysis while typing does not read them again.  A document is
 analyzed within its package (spec 7.6): its imports are read from the
 other open documents' texts when they are open (an *overlay*), so an edit
 also re-checks, debounced, the open documents whose last analysis loaded
@@ -36,7 +42,7 @@ import traceback
 from . import analysis as AN
 from . import features as F
 from . import jsonrpc as J
-from .documents import DocumentStore, ParamsError, TextDocument
+from .documents import DocumentStore, ParamsError, TextDocument, path_to_uri, uri_to_path
 from .index import build_index
 
 SERVER_NAME = "charmi0-lsp"
@@ -57,6 +63,18 @@ READS_FILES_RE = re.compile(r"\bimport\b|@\w*(?:import|embed|include)")
 _EOF = object()
 
 
+# The characters an LSP glob pattern gives a meaning (it has no escape).
+GLOB_META = "*?[]{}\\"
+
+
+def glob_safe(text: str) -> bool:
+    """``text`` matches itself as an LSP glob pattern."""
+    for ch in text:
+        if ch in GLOB_META:
+            return False
+    return True
+
+
 class DocState:
     def __init__(self, doc: TextDocument):
         self.doc = doc
@@ -70,12 +88,22 @@ class DocState:
 
     def loaded(self, real_path: str) -> bool:
         """True if the last analysis loaded the file ``real_path`` (as one
-        of the program's modules)."""
+        of the program's modules, or as a file ``@embed_file`` read)."""
         a = self.analysis
+        if self.embeds(real_path):
+            return True
         graph = getattr(getattr(a, "scope", None), "graph", None)
         if graph is None:
             return False
         return real_path in graph.by_real_path
+
+    def embeds(self, real_path: str) -> bool:
+        """True if the last analysis asked ``@embed_file`` for the file
+        ``real_path`` (phase 4d)."""
+        a = self.analysis
+        if a is None:
+            return False
+        return real_path in a.embedded
 
 
 class Server:
@@ -96,6 +124,17 @@ class Server:
         self.trace = "off"
         self.client_info: dict = {}
         self.root_uri: str | None = None
+        # Phase 4d (D-167): the bytes of embedded files across analyses, the
+        # client's dynamic registration of file watchers, and the embedded
+        # files already watched.
+        self.embed_cache = AN.new_file_cache()
+        self.watch_dynamic = False
+        self.watch_relative = False
+        self.watched: set[str] = set()
+        self.broad_dirs: set[str] = set()  # watched through `*` (D-169)
+        self.broad_trees: set[str] = set()  # watched through `DIR/**` (D-169)
+        self.patterns: set[str] = set()  # glob patterns registered
+        self.registrations = 0
         self.handlers = {
             "initialize": self.on_initialize,
             "shutdown": self.on_shutdown,
@@ -252,7 +291,7 @@ class Server:
             return
         method = item.get("method")
         if J.is_response(item):
-            return  # we send no requests; ignore stray responses
+            return  # answers to our client/registerCapability requests (D-167) need nothing
         if not isinstance(method, str):
             self.send(J.error_response(item.get("id"), J.JsonRpcError(J.INVALID_REQUEST, "missing method")))
             return
@@ -322,6 +361,10 @@ class Server:
         td = _obj(caps.get("textDocument"))
         ds = _obj(td.get("documentSymbol"))
         self.hierarchical_symbols = bool(ds.get("hierarchicalDocumentSymbolSupport", False))
+        ws = _obj(caps.get("workspace"))
+        watch = _obj(ws.get("didChangeWatchedFiles"))
+        self.watch_dynamic = watch.get("dynamicRegistration") is True
+        self.watch_relative = watch.get("relativePatternSupport") is True
         opts = _obj(params.get("initializationOptions"))
         delay = opts.get("diagnosticsDelayMs", opts.get("debounceMs"))
         if (isinstance(delay, (int, float)) and not isinstance(delay, bool)
@@ -437,8 +480,100 @@ class Server:
             return
         # Open documents are owned by the editor (their saves arrive as
         # didSave); only a change to another file can affect an open one.
-        if any(isinstance(c, dict) and c.get("uri") not in self.states for c in changes):
+        # A file `@embed_file` read re-checks exactly the documents that
+        # embed it (D-167); any other file (a module) every document that
+        # may read files.
+        readers = False
+        due = time.monotonic() + self.delay
+        for c in changes:
+            if not isinstance(c, dict):
+                continue
+            uri = c.get("uri")
+            if not isinstance(uri, str) or uri in self.states:
+                continue
+            real = os.path.realpath(uri_to_path(uri))
+            embedded = False
+            for st in self.states.values():
+                if st.embeds(real):
+                    embedded = True
+                    st.analyzed_text = None
+                    if st.deadline is None or st.deadline > due:
+                        st.deadline = due
+            if embedded and not real.endswith(".charmi"):
+                continue
+            if not embedded and self.broadly_watched(real):
+                # Only our wider pattern for a file name LSP globs cannot
+                # spell (D-169) reported it: no document reads it.
+                continue
+            readers = True
+        if readers:
             self.recheck_file_readers(exclude=None)
+
+    def broadly_watched(self, real: str) -> bool:
+        """``real`` (no module, no ``charmi.toml``) lies where only a wider
+        watcher of ours (``watch_pattern``) looks."""
+        if real.endswith(".charmi") or os.path.basename(real) == "charmi.toml":
+            return False
+        if os.path.dirname(real) in self.broad_dirs:
+            return True
+        for d in self.broad_trees:
+            if real.startswith(d.rstrip(os.sep) + os.sep):
+                return True
+        return False
+
+    def watch_pattern(self, p: str) -> object:
+        """The ``globPattern`` watching the file ``p`` (D-167, D-169).  LSP
+        globs have no escape, so a name with a glob metacharacter is
+        watched through a wider pattern -- every file of its directory
+        (``RelativePattern`` ``*``), or without ``relativePatternSupport``
+        every file below the nearest directory a glob can spell -- and
+        the server filters the events itself (``on_watched_files``)."""
+        d = os.path.dirname(p)
+        name = os.path.basename(p)
+        if self.watch_relative:
+            if glob_safe(name):
+                return {"baseUri": path_to_uri(d), "pattern": name}
+            self.broad_dirs.add(d)
+            return {"baseUri": path_to_uri(d), "pattern": "*"}
+        if glob_safe(p):
+            return p
+        while not glob_safe(d) and os.path.dirname(d) != d:
+            d = os.path.dirname(d)
+        if not glob_safe(d):
+            d = os.sep
+        self.broad_trees.add(d)
+        return d.rstrip(os.sep) + "/**"
+
+    def watch_embedded(self, a: AN.Analysis) -> None:
+        """Ask the client to watch the embedded files of ``a`` not watched
+        yet (D-167): its VS Code watcher covers only ``**/*.charmi``."""
+        if not self.watch_dynamic or not self.initialized or self.shutdown_requested:
+            return
+        new: list[str] = []
+        for p in a.embedded:
+            if p not in self.watched and p not in new:
+                new.append(p)
+        if len(new) == 0:
+            return
+        watchers = []
+        for p in new:
+            self.watched.add(p)
+            pat = self.watch_pattern(p)
+            key = str(pat)
+            if isinstance(pat, dict):
+                key = str(pat.get("baseUri")) + "\0" + str(pat.get("pattern"))
+            if key in self.patterns:
+                continue  # a wider pattern already covers it
+            self.patterns.add(key)
+            watchers.append({"globPattern": pat})
+        if len(watchers) == 0:
+            return
+        self.registrations += 1
+        n = self.registrations
+        self.send({"jsonrpc": "2.0", "id": f"charmi0-watch-{n}", "method": "client/registerCapability",
+                   "params": {"registrations": [{"id": f"charmi0-embedded-files-{n}",
+                                                 "method": "workspace/didChangeWatchedFiles",
+                                                 "registerOptions": {"watchers": watchers}}]}})
 
     def recheck_dependents(self, uri: str) -> None:
         """Schedule a re-check of the other open documents whose analysis
@@ -483,7 +618,7 @@ class Server:
             return st
         doc = st.doc
         try:
-            a = AN.analyze(doc.path, doc.text, doc.version, self.overlay_for(uri))
+            a = AN.analyze(doc.path, doc.text, doc.version, self.overlay_for(uri), self.embed_cache)
         except Exception as exc:  # analyze() guards every stage; this is a last resort
             tb = traceback.format_exc(limit=-50)
             a = AN.Analysis(doc.path, doc.text, doc.version)
@@ -503,6 +638,10 @@ class Server:
         st.analysis = a
         st.analyzed_text = doc.text
         self.publish(st)
+        try:
+            self.watch_embedded(a)
+        except Exception:
+            self.log("cannot register file watchers:\n" + traceback.format_exc(limit=-50), 2)
         return st
 
     def publish(self, st: DocState) -> None:

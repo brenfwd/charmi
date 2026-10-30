@@ -73,13 +73,18 @@ class Options:
     ``main`` is checked); False checks it as a library module, as the
     language server does for a package's other modules.  ``main_stack``:
     the main thread's stack in bytes (``--main-stack``); None takes
-    ``[package] main-stack`` from charmi.toml, else 8 MiB (D-131)."""
+    ``[package] main-stack`` from charmi.toml, else 8 MiB (D-131).
+    ``emit_deps_path``: where to write a Make-style depfile once the compile
+    succeeded (``--emit-deps PATH``, phase 4d, decisions D-166): its target
+    is ``output``, or the entry file when there is none (``check``).
+    ``embed_cache``: an ``embed.FileCache`` the files ``@embed_file`` reads
+    are looked up in (the language server's; None: none)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, output: str | None = None,
                  check_only: bool = False, stdlib: str | None = None, debug: bool = False,
                  search_paths: list[str] | None = None, manifest: object = None, entry_main: bool = True,
-                 main_stack: int | None = None):
+                 main_stack: int | None = None, emit_deps_path: str | None = None, embed_cache: object = None):
         self.opt_level = opt_level
         self.debug = debug
         self.target_triple = target_triple
@@ -91,6 +96,8 @@ class Options:
         self.manifest = manifest
         self.entry_main = entry_main
         self.main_stack = main_stack
+        self.emit_deps_path = emit_deps_path
+        self.embed_cache = embed_cache
 
     def codegen_options(self, main_stack: int = codegen.DEFAULT_MAIN_STACK) -> codegen.Options:
         return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack)
@@ -110,6 +117,7 @@ class Result:
         self.module: object = None  # ast.Module of the entry file
         self.scope: object = None  # resolve.ModuleScope of the entry file (.graph: every module)
         self.hprog: object = None  # hir.HProgram
+        self.embeds: object = None  # embed.EmbedSession of sema (phase 4d): every file `@embed_file` asked for
         self.program: cir.Program | None = None
         self.ir_text: str | None = None
         self.object_code: bytes | None = None
@@ -206,8 +214,13 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         from . import resolve
         res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main)
     elif stage == "sema":
+        from . import embed
         from . import sema
-        res.hprog = sema.check(res.module, res.scope, diags)
+        cache = None
+        if isinstance(opts.embed_cache, embed.FileCache):
+            cache = opts.embed_cache
+        res.embeds = embed.EmbedSession(cache)
+        res.hprog = sema.check(res.module, res.scope, diags, res.embeds)
     elif stage == "lower":
         from . import lower
         res.program = lower.lower_program(res.hprog, diags)
@@ -310,9 +323,11 @@ def compile_file(path: str, opts: Options, diags: Diagnostics) -> Result:
     if old_limit < RECURSION_LIMIT:
         sys.setrecursionlimit(RECURSION_LIMIT)
     try:
-        return compile_file_stages(path, opts, diags)
+        res = compile_file_stages(path, opts, diags)
     finally:
         sys.setrecursionlimit(old_limit)
+    write_depfile(res, opts, diags)
+    return res
 
 
 def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
@@ -412,6 +427,59 @@ def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
             return res
     res.ok = True
     return res
+
+
+# ---------------------------------------------------------------------------
+# Build inputs (``--emit-deps``, phase 4d, decisions D-166)
+
+
+def build_inputs(res: Result) -> list[str]:
+    """Every file the compile read, as printed: each module of the program
+    (the standard library's too), the package's ``charmi.toml`` and every
+    file ``@embed_file`` embedded; sorted, without duplicates."""
+    from . import hir
+    from . import resolve
+    deps: list[str] = []
+    if isinstance(res.scope, resolve.ModuleScope) and res.scope.graph is not None:
+        for ms in res.scope.graph.modules:
+            deps.append(ms.path)
+    elif res.source is not None:
+        deps.append(res.source.path)
+    manifest = manifest_of(res.search)
+    if manifest is not None:
+        deps.append(manifest.path)
+    if isinstance(res.hprog, hir.HProgram):
+        for entry in res.hprog.embedded_files:
+            deps.append(entry[0])
+    out = sorted(set(deps))
+    return out
+
+
+def write_depfile(res: Result, opts: Options, diags: Diagnostics) -> bool:
+    """Write ``opts.emit_deps_path`` (atomically) once the compile
+    succeeded; D002 when it cannot be written (D-166)."""
+    from . import embed
+    path = opts.emit_deps_path
+    if path is None or not res.ok:
+        return True
+    target = opts.output
+    if target is None:
+        target = res.path
+    try:
+        text = embed.depfile_text(target, build_inputs(res))
+    except ValueError as exc:
+        # A path with no Make spelling (a newline; D-169): no depfile at all,
+        # never a wrong one.
+        res.ok = False
+        report_driver_error(diags, "D002", f"cannot write the dependency file `{embed.show(path)}`: {exc}")
+        return False
+    try:
+        embed.write_atomic(path, text)
+    except (OSError, ValueError) as exc:
+        res.ok = False
+        report_driver_error(diags, "D002", f"cannot write the dependency file `{embed.show(path)}`: {exc}")
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

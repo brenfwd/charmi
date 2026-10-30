@@ -215,6 +215,10 @@ class Index:
         self.reflect_members: dict[tuple[int, int], list[tuple[object, str, str]]] = {}
         self.this_types: dict[tuple[int, int], object] = {}
         self.compile_errors: dict[tuple[int, int], str] = {}
+        # Phase 4d (decisions D-167), with HIR: each `@embed_file(..)` call
+        # sema checked -> (its type `&[N]u8`, the printed path, the real
+        # path of the file it read).
+        self.embed_uses: dict[tuple[int, int], tuple[object, str, str]] = {}
         self.unrolled_types: dict[tuple[int, int], list[object]] = {}
         self.ast_builtins: dict[tuple[int, int], A.BuiltinCall] = {}
         self.locals: list[Def] = []
@@ -368,6 +372,17 @@ class Index:
         for (s, e), uses in self.reflect_members.items():
             if s <= offset <= e:
                 return (s, e, uses)
+        return None
+
+    def embed_path_at(self, offset: int) -> tuple[A.BuiltinCall, A.Expr] | None:
+        """The ``@embed_file(..)`` call whose path literal is under
+        ``offset``, and that literal (phase 4d)."""
+        for (s, e), node in self.ast_builtins.items():
+            if node.name != "embed_file" or len(node.args) != 1:
+                continue
+            arg = node.args[0]
+            if arg.span.start <= offset < arg.span.end:
+                return (node, arg)
         return None
 
     def builtin_at(self, offset: int) -> A.BuiltinCall | None:
@@ -1538,6 +1553,10 @@ class HirLinker:
             cspan, msg = entry
             if self.own(cspan):
                 self.idx.compile_errors[(cspan.start, cspan.end)] = msg
+        for entry in list(getattr(self.hprog, "embed_uses", []) or []):
+            espan, ety, printed, real = entry
+            if self.own(espan):
+                self.idx.embed_uses[(espan.start, espan.end)] = (ety, printed, real)
         for entry in list(getattr(self.hprog, "member_uses", []) or []):
             # `Box(u8).K`: the constant of the constructor's `struct`
             # (decisions D-153).

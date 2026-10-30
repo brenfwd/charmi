@@ -29,6 +29,16 @@ package is analyzed like a library module (``entry_main`` False).  The
 texts of the other open documents replace their files (``overlay``), so a
 document sees its imports' unsaved edits.
 
+Embedded files (phase 4d, ``@embed_file``, decisions D-167, D-169) are
+always read from disk, never from the overlay, so the editor shows what
+``charmi0 check`` reports after a save; ``files`` (the server's
+``embed.FileCache``) keeps their bytes between analyses while the opened
+file's (device, inode, ``st_mtime_ns``, ``st_ctime_ns``, ``st_size``) are
+unchanged, and ``Analysis.embedded`` lists the real path of every file the
+analysis asked for (failed ones too), which the server watches.  An
+``untitled:`` document has no directory, so its ``@embed_file`` calls are
+C004 (``EmbedSession.unsaved``).
+
 For the editor features (hover, definition, completion) the AST and HIR are
 wanted even when a stage reported errors: after a syntax error the parser has
 recovered (broken items/statements are dropped), so resolve + sema still run
@@ -55,6 +65,7 @@ import time
 import traceback
 
 from .. import diagnostics as D
+from .documents import is_unsaved_path
 
 # Overall cap on errors a single stage may report before it is stopped (the
 # driver stops at diagnostics.MAX_ERRORS; the LSP lets stages run a little
@@ -135,6 +146,11 @@ class Analysis:
         self.index = None  # index.Index, built lazily by the server
         self.entry_main = True  # the document is the program's entry module
         self.overlay: dict[str, str] = {}  # real path -> text of other open documents
+        # Phase 4d: the server's embed.FileCache (None: none), sema's
+        # embed.EmbedSession, and the real paths `@embed_file` asked for.
+        self.files: object = None
+        self.embeds: object = None
+        self.embedded: list[str] = []
 
     @property
     def max_errors(self) -> int:
@@ -193,8 +209,19 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         a.entry_main = is_entry_module(a.path)
         a.scope = resolve.resolve(a.module, diags, entry_main=a.entry_main, overlay=a.overlay)
     elif stage == "sema":
+        from .. import embed
         from .. import sema
-        a.hprog = sema.check(a.module, a.scope, diags)
+        cache = None
+        if isinstance(a.files, embed.FileCache):
+            cache = a.files
+        session = embed.EmbedSession(cache)
+        if is_unsaved_path(a.path):
+            # An `untitled:` document has no directory: its `@embed_file`
+            # calls are C004, never resolved against the server's working
+            # directory (D-169).
+            session.unsaved.add(a.path)
+        a.embeds = session
+        a.hprog = sema.check(a.module, a.scope, diags, session)
     elif stage == "lower":
         from .. import lower
         a.program = lower.lower_program(a.hprog, diags)
@@ -287,19 +314,46 @@ def is_entry_module(path: str) -> bool:
 
 
 def analyze(path: str, text: str, version: int | None = None,
-            overlay: dict[str, str] | None = None) -> Analysis:
+            overlay: dict[str, str] | None = None, files: object = None) -> Analysis:
     """Analyze ``text`` as the contents of ``path`` (used for imports and
     messages; the file on disk is not read).  ``overlay``: texts of other
-    files by real path (open documents), used instead of the disk."""
+    files by real path (open documents), used instead of the disk.
+    ``files``: an ``embed.FileCache`` for the files ``@embed_file`` reads
+    (``new_file_cache``; they are always read from disk)."""
     t0 = time.monotonic()
     a = Analysis(path, text, version)
     if overlay is not None:
         for k in overlay:
             a.overlay[k] = overlay[k]
+    a.files = files
     with deep_recursion():
-        _analyze(a)
+        try:
+            _analyze(a)
+        finally:
+            a.embedded = embedded_paths(a)
     a.elapsed = time.monotonic() - t0
     return a
+
+
+def new_file_cache() -> object:
+    """An ``embed.FileCache`` for the server, or None when the compiler
+    module cannot be imported (it is being edited: analyses report I001)."""
+    try:
+        from .. import embed
+        return embed.FileCache()
+    except Exception:
+        return None
+
+
+def embedded_paths(a: Analysis) -> list[str]:
+    """The real paths the analysis's ``@embed_file`` calls asked for."""
+    try:
+        from .. import embed
+    except Exception:
+        return []
+    if isinstance(a.embeds, embed.EmbedSession):
+        return list(a.embeds.attempted)
+    return []
 
 
 def _analyze(a: Analysis) -> None:

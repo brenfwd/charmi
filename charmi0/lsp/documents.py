@@ -210,7 +210,13 @@ def uri_to_path(uri: str) -> str:
     return path
 
 
+def is_unsaved_path(path: str) -> bool:
+    """``path`` (from ``uri_to_path``) is an editor buffer with no file on
+    disk: an ``untitled:`` document, or a URI of another non-file scheme."""
+    return "://" in path or path.startswith("untitled:")
+
+
 def path_to_uri(path: str) -> str:
-    if "://" in path or path.startswith("untitled:"):
+    if is_unsaved_path(path):
         return path
     return "file://" + urllib.parse.quote(os.path.abspath(path).replace(os.sep, "/"))

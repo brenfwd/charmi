@@ -98,6 +98,11 @@ explicit; lowering never has to consult the AST or re-derive types:
   is an ``HComptimeBuiltin`` "compile_error" of type ``never`` (an error
   was reported, except in the generic pre-check, where it ends the path).
 
+* phase 4d (decisions D-162..D-166): ``@embed_file("path")`` is an
+  ``HStrLit`` of the bytes the compiler read (``origin`` names the file),
+  so it needs no new case downstream; ``HProgram.embedded_files`` lists
+  the files read, as build inputs.
+
 Value categories: ``HLocalRef``, ``HField`` / ``HIndex`` (of a place),
 ``HDeref`` are *places*, and so is ``HIndex`` of any slice value (memory the
 slice borrows); everything else is a value.  Lowering decides copy vs move from the
@@ -270,6 +275,14 @@ class HProgram:
     reflect_uses: list[tuple[Span, Type, str, str]] = field(default_factory=list)
     this_uses: list[tuple[Span, Type]] = field(default_factory=list)
     compile_errors: list[tuple[Span, str]] = field(default_factory=list)
+    # Phase 4d (spec 6.1, decisions D-165, D-166): the files ``@embed_file``
+    # read, as build inputs -- (printed path, real path, bytes), sorted and
+    # without duplicates, like ``link_libs`` the same whatever order the
+    # bodies were checked in; and for tools each call sema checked: (the
+    # ``@embed_file(..)`` call, its type ``&[N]u8``, the printed path, the
+    # real path).
+    embedded_files: list[tuple[str, str, int]] = field(default_factory=list)
+    embed_uses: list[tuple[Span, Type, str, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -314,9 +327,22 @@ class HBoolLit(HExpr):
 class HStrLit(HExpr):
     """Type ``&[N]u8`` with ``N = len(value)`` (spec 2, decisions D-055): a
     shared reference to static bytes.  Codegen stores them NUL-terminated
-    (the NUL is not part of ``N``), so ``s.ptr`` can be passed to C."""
+    (the NUL is not part of ``N``), so ``s.ptr`` can be passed to C.
+
+    Phase 4d (spec 6.1, decisions D-162): ``@embed_file("path")`` is an
+    ``HStrLit`` too, over the bytes the compiler read, with ``origin`` the
+    embedded file as printed (``src/data/blocks.txt``; "" for a string
+    literal).  ``shared``: further origins of the same bytes, when the
+    literal was rebuilt from a comptime value whose bytes several sources
+    shared (``comptime.to_hir``; D-169).  Nothing downstream looks at
+    either but the interpreter's messages: lowering makes the same
+    ``cir.Const``, codegen interns the bytes with every other string (one
+    ``.str.N`` global per distinct content), the interpreter holds them as
+    a static object without a copy."""
 
     value: bytes
+    origin: str = ""
+    shared: tuple[str, ...] = ()
 
 
 @dataclass(eq=False)

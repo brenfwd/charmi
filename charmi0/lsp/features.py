@@ -692,10 +692,31 @@ def reflect_hover(uses: list[tuple[object, str, str]]) -> str:
     return hover_markdown(code, notes, None)
 
 
+def embed_hover(idx: Index, node: A.BuiltinCall) -> str:
+    """``@embed_file("path")`` (phase 4d, D-167): its type ``&[N]u8`` and
+    the file it read; the signature when sema did not embed it."""
+    doc = "`@embed_file(\"path\")`: the bytes of a file, read by the compiler, as a constant (spec 6.1)"
+    got = idx.embed_uses.get((node.span.start, node.span.end))
+    if got is None:
+        return hover_markdown("@embed_file(\"path\") &[N]u8", [doc, "not embedded here"], None)
+    ty, printed, real = got
+    size = "?"
+    if isinstance(ty, T.RefType) and isinstance(ty.pointee, T.ArrayType):
+        n = ty.pointee.length
+        size = f"{n} byte{'' if n == 1 else 's'}"
+    notes = [doc, f"embeds `{printed}` ({size})"]
+    if real != os.path.abspath(printed):
+        notes.append(f"real path: `{real}`")
+    return hover_markdown(type_str(ty) or str(ty), notes, None)
+
+
 def builtin_hover(idx: Index, node: A.BuiltinCall) -> str | None:
-    """``@This()`` (the type it names, with its kind) and
-    ``@compile_error(msg)`` (its message) (phase 4c, D-157, D-158)."""
+    """``@This()`` (the type it names, with its kind),
+    ``@compile_error(msg)`` (its message) (phase 4c, D-157, D-158) and
+    ``@embed_file("path")`` (its type and file, phase 4d)."""
     key = (node.span.start, node.span.end)
+    if node.name == "embed_file":
+        return embed_hover(idx, node)
     if node.name == "This":
         t = idx.this_types.get(key)
         notes = ["`@This()`: the innermost enclosing `struct` / `enum` type expression, like `Self` (spec 6.3)"]
@@ -834,6 +855,14 @@ def external_location(idx: Index, d: Def) -> dict:
 
 
 def definition(idx: Index, li: LineIndex, uri: str, offset: int) -> list[dict]:
+    emb = idx.embed_path_at(offset)
+    if emb is not None:
+        # The path literal of `@embed_file`: the file it embedded (D-167).
+        got = idx.embed_uses.get((emb[0].span.start, emb[0].span.end))
+        if got is None:
+            return []
+        zero = {"line": 0, "character": 0}
+        return [{"uri": path_to_uri(got[2]), "range": {"start": zero, "end": zero}}]
     ref = idx.topic_at(offset)
     if ref is not None:
         # `_` is defined by its pipeline's left operand (D-133).
@@ -1584,6 +1613,9 @@ BUILTINS: list[tuple[str, str, str]] = [
     ("This", "@This() type", "the innermost enclosing `struct` / `enum` type, like `Self` (spec 6.3, D-158)"),
     ("compile_error", "@compile_error(msg) never",
      "fail compilation with `msg` when evaluated: in a taken `comptime if` branch or a used instance (D-157)"),
+    ("embed_file", "@embed_file(\"path\") &[N]u8",
+     "the bytes of a file, read by the compiler, as a constant: the path is a string literal relative to this "
+     "file's directory, inside its source root (spec 6.1, D-162)"),
 ]
 
 

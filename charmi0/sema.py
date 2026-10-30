@@ -52,12 +52,14 @@ D-009, D-011, D-013..D-016, D-019, D-020, D-023..D-028).
 from __future__ import annotations
 
 import math
+import os
 import struct
 import sys
 from fractions import Fraction
 
 from . import ast
 from . import comptime as CT
+from . import embed as EM
 from . import hir
 from . import patterns as PM
 from . import reflect as RF
@@ -1040,10 +1042,9 @@ UNSUPPORTED_EXPRS: list[tuple[type, str]] = [
 # The builtin functions `@name(...)` (phase 4c, decisions D-157): the known
 # ones are checked by `BodyChecker.check_builtin_call`; those of later
 # slices stay T015 until they land; any other `@name` is N001.
-KNOWN_BUILTINS: tuple[str, ...] = ("bit_cast", "This", "compile_error", "set_eval_quota", "comptime_alloc",
-                                   "comptime_free", "comptime_slice")
+KNOWN_BUILTINS: tuple[str, ...] = ("bit_cast", "This", "compile_error", "embed_file", "set_eval_quota",
+                                   "comptime_alloc", "comptime_free", "comptime_slice")
 LATER_BUILTINS: dict[str, str] = {
-    "embed_file": "`@embed_file` arrives in phase 4d",
     "compile_error_at": "`@compile_error_at` arrives with macros in phase 4f",
 }
 
@@ -1152,6 +1153,31 @@ class StaticVal:
         self.value = value
         self.ty = ty
         self.failed = failed
+
+
+def builtin_args_label(e: ast.BuiltinCall) -> str:
+    """The label of a T002 for a builtin call with the wrong arguments: a
+    keyword argument is named (no builtin of 4c / 4d takes one), else the
+    number of arguments given (decisions D-169)."""
+    if len(e.kwargs) > 0:
+        more = ""
+        if len(e.kwargs) > 1:
+            more = f" (and {len(e.kwargs) - 1} more)"
+        return f"keyword argument `{e.kwargs[0][0]}` is not accepted{more}"
+    n = len(e.args)
+    return f"{n} argument{'' if n == 1 else 's'} given"
+
+
+def embed_arg_text(e: ast.Expr) -> str:
+    """What an ``@embed_file`` argument that is not a string literal is,
+    for C004 (D-163)."""
+    if isinstance(e, ast.Name):
+        return f"the name `{e.ident}`"
+    if isinstance(e, ast.Binary) and e.op == "+":
+        return "a concatenation (`+`)"
+    if isinstance(e, ast.Block) or isinstance(e, ast.Call) or isinstance(e, ast.BuiltinCall):
+        return "a value computed at compile time"
+    return "an expression"
 
 
 def literal_bytes(h: hir.HExpr) -> bytes | None:
@@ -1462,7 +1488,8 @@ class Checker:
     and back, so evaluating a constant of another module on demand looks
     its names up where it was written."""
 
-    def __init__(self, module: ast.Module, scope: R.ModuleScope, diags: Diagnostics):
+    def __init__(self, module: ast.Module, scope: R.ModuleScope, diags: Diagnostics,
+                 embeds: EM.EmbedSession | None = None):
         self.module = module
         self.scope = scope
         self.entry = scope
@@ -1621,6 +1648,18 @@ class Checker:
         # `@This()` named (D-158), for tools.
         self.compile_errors: list[tuple[Span, str]] = []
         self.this_uses: list[tuple[Span, T.Type]] = []
+        # Phase 4d (`@embed_file`, decisions D-162..D-166): the files read in
+        # this compilation (each real path at most once, ``embed.
+        # EmbedSession``; the language server passes one over its own
+        # cache), the files embedded by (printed, real) path -> bytes
+        # (``HProgram.embedded_files``), each call checked for tools, and the
+        # call sites whose C004 / D003 was reported (once each).
+        if embeds is None:
+            embeds = EM.EmbedSession()
+        self.embeds = embeds
+        self.embedded: dict[tuple[str, str], int] = {}
+        self.embed_uses: list[tuple[Span, T.Type, str, str]] = []
+        self.embed_reported: set[tuple[str, int, int, bool]] = set()
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -1773,7 +1812,8 @@ class Checker:
                             instance_calls=list(self.instance_calls), prechecks=list(self.prechecks),
                             constructed=list(self.constructed), type_calls=list(self.type_calls),
                             member_uses=list(self.member_uses), reflect_uses=list(self.reflect_uses),
-                            this_uses=list(self.this_uses), compile_errors=list(self.compile_errors))
+                            this_uses=list(self.this_uses), compile_errors=list(self.compile_errors),
+                            embedded_files=self.embedded_list(), embed_uses=list(self.embed_uses))
 
     def precheck_only_fn(self, sym: R.FnSymbol) -> bool:
         """An instance made by the generic pre-check (a type argument is a
@@ -3908,9 +3948,7 @@ class Checker:
         `struct` / `enum` type expression, chosen syntactically like
         ``Self``; N001 outside every one, T002 with arguments."""
         if len(e.args) != 0 or len(e.kwargs) != 0:
-            n = len(e.args) + len(e.kwargs)
-            self.report_once("T002", "`@This()` takes no arguments", e.span,
-                             label=f"{n} argument{'' if n == 1 else 's'} given")
+            self.report_once("T002", "`@This()` takes no arguments", e.span, label=builtin_args_label(e))
             return ERR
         if owner is None:
             self.report_once("N001", "`@This()` is only available inside a struct or enum body", e.span,
@@ -3920,6 +3958,95 @@ class Checker:
             return ERR
         self.this_uses.append((e.span, owner))
         return owner
+
+    # -- `@embed_file` (phase 4d, spec 6.1, 7.6, decisions D-162..D-165) -----
+
+    def module_of_file(self, f: object) -> R.ModuleScope:
+        """The module whose source is the file ``f`` of a span: where an
+        ``@embed_file`` literal is written decides its directory and root
+        (a generic's call is resolved where it is written, never where it
+        is instantiated; D-163).  The current module if none matches."""
+        if self.scope.module.span.file is f:
+            return self.scope
+        for ms in self.graph.modules:
+            if ms.module.span.file is f:
+                return ms
+        return self.scope
+
+    def embed_report(self, code: str, message: str, span: Span, notes: list[str], help: str | None) -> None:
+        """C004 / D003 at the path literal, once per call site (a call
+        checked again for another instance or `comptime for` iteration
+        reports nothing more; D-165)."""
+        key = (span.file.path, span.start, span.end, self.prechecking > 0)
+        if key in self.embed_reported:
+            return
+        self.embed_reported.add(key)
+        label = "cannot embed this file"
+        if code == "D003":
+            label = "file too large to embed"
+        self.error(code, message, span, label=label, notes=notes, help=help)
+
+    def embed(self, lit: ast.StrLit) -> tuple[bytes, str, str] | None:
+        """Read the file the literal path of an ``@embed_file`` call names
+        (D-163..D-165, D-169): (its bytes, the printed path, the real
+        path), or None after reporting C004 / D003 at the literal."""
+        ms = self.module_of_file(lit.span.file)
+        if ms.path in self.embeds.unsaved:
+            self.embed_report("C004", f"`@embed_file` cannot be used in `{EM.show(ms.path)}`: it is not saved to a "
+                              "file, so it has no directory to resolve paths against", lit.span,
+                              ["`@embed_file` paths are relative to the calling file's directory and confined to "
+                               "its source root (spec 6.1; decisions D-163, D-169)"],
+                              "save the document to a file")
+            return None
+        module_real = os.path.realpath(ms.real_path)
+        if ms.root is not None:
+            root_dir = ms.root.dir
+            root_real = ms.root.real
+        else:
+            # Outside every root: the module's own (real) directory, printed
+            # as its directory when that is the same directory (D-163, D-169).
+            root_real = os.path.dirname(module_real)
+            root_dir = os.path.dirname(ms.path)
+            if root_dir == "":
+                root_dir = "."
+            if os.path.realpath(root_dir) != root_real:
+                if os.path.isabs(ms.path):
+                    root_dir = root_real
+                else:
+                    root_dir = os.path.relpath(root_real)
+        if root_dir == "":
+            root_dir = "."
+        res = EM.resolve_path(lit.value, ms.path, module_real, root_dir, root_real)
+        if res.problem != "":
+            # A symbolic link leading out may be changed to lead inside: the
+            # language server watches it (a `..` out of the root stays out).
+            self.embeds.note_attempt(res.real)
+            self.embed_report("C004", res.problem, lit.span, [res.note], None)
+            return None
+        rd = self.embeds.read(res)
+        if not rd.ok:
+            notes = []
+            if rd.note != "":
+                notes.append(rd.note)
+            if res.module_shown == os.path.normpath(ms.path):
+                whose = f"the directory of `{EM.show(ms.path)}`"
+            else:
+                whose = (f"the directory of `{EM.show(res.module_shown)}`, the real path of "
+                         f"`{EM.show(ms.path)}`")
+            notes.append(f"`{EM.show(res.text)}` is relative to `{EM.show(res.from_dir)}`, {whose}; it names "
+                         f"`{EM.show(res.printed)}`, inside the source root `{EM.show(res.root_dir)}`")
+            self.embed_report(rd.code, EM.failure_message(res, rd), lit.span, notes, None)
+            return None
+        self.embedded[(res.printed, res.real)] = len(rd.data)
+        return (rd.data, res.printed, res.real)
+
+    def embedded_list(self) -> list[tuple[str, str, int]]:
+        """``HProgram.embedded_files``: sorted (printed, real, bytes)."""
+        out: list[tuple[str, str, int]] = []
+        for key in self.embedded:
+            out.append((key[0], key[1], self.embedded[key]))
+        out.sort()
+        return out
 
     def static_path(self, e: ast.Expr, owner: T.Type | None, scope: R.LocalScope | None, quiet: bool,
                     precheck: bool) -> StaticVal | None:
@@ -10521,6 +10648,8 @@ class BodyChecker:
             return self.check_this(e)
         if name == "compile_error":
             return self.check_compile_error(e)
+        if name == "embed_file":
+            return self.check_embed_file(e)
         if name in LATER_BUILTINS:
             self.error("T015", "feature not supported yet: " + LATER_BUILTINS[name], e.span, label="not supported yet")
             return self.err_expr(e.span)
@@ -10546,9 +10675,8 @@ class BodyChecker:
         function unavailable for a linear `T` (D-159).  Its type is
         ``never``."""
         if len(e.args) != 1 or len(e.kwargs) != 0:
-            n = len(e.args) + len(e.kwargs)
             self.error("T002", "`@compile_error` takes one argument: the message", e.span,
-                       label=f"{n} argument{'' if n == 1 else 's'} given")
+                       label=builtin_args_label(e))
             return self.err_expr(e.span)
         if self.precheck:
             if self.ct_unknown == 0:
@@ -10563,6 +10691,36 @@ class BodyChecker:
         self.error("C011", msg, e.span, label="`@compile_error` evaluated here")
         self.ct_stopped = True
         return hir.HComptimeBuiltin(T.NEVER, e.span, "compile_error", [], None)
+
+    def check_embed_file(self, e: ast.BuiltinCall) -> hir.HExpr:
+        """``@embed_file("path")`` (spec 6.1, decisions D-162..D-165): the
+        bytes of the file, read by the compiler when sema checks the call,
+        as an ``HStrLit`` of type ``&[N]u8`` -- a constant usable at run
+        time and in comptime code, like a string literal.  One string
+        literal argument (plain or raw; T002 for another number of
+        arguments or a keyword argument, C004 for an argument that is not
+        a literal); C004 / D003 for a path that cannot be embedded."""
+        if len(e.args) != 1 or len(e.kwargs) != 0:
+            self.error("T002", "`@embed_file` takes one argument: the path, as a string literal", e.span,
+                       label=builtin_args_label(e),
+                       help="write `@embed_file(\"data/table.txt\")`, relative to this file's directory (spec 6.1)")
+            return self.err_expr(e.span)
+        arg = e.args[0]
+        lit = unparen(arg)
+        if not isinstance(lit, ast.StrLit):
+            self.c.embed_report("C004", "the `@embed_file` path must be a string literal, found "
+                                + embed_arg_text(lit), arg.span,
+                                ["the compiler reads the file while it checks the call, before any comptime code "
+                                 "runs, so the path is written in the call (spec 6.1, decisions D-163)"],
+                                "write the path itself: `@embed_file(\"data/table.txt\")`")
+            return self.err_expr(e.span)
+        got = self.c.embed(lit)
+        if got is None:
+            return self.err_expr(e.span)
+        data, printed, real = got
+        ty = str_lit_type(len(data))
+        self.c.embed_uses.append((e.span, ty, printed, real))
+        return hir.HStrLit(ty, e.span, data, printed)
 
     def comptime_bytes(self, a: ast.Expr, label: str) -> bytes | None:
         """A string known at compile time (``@compile_error(msg)``,
@@ -13569,9 +13727,12 @@ class BodyChecker:
 # Entry point
 
 
-def check(module: ast.Module, scope: R.ModuleScope, diags: Diagnostics) -> hir.HProgram:
+def check(module: ast.Module, scope: R.ModuleScope, diags: Diagnostics,
+          embeds: EM.EmbedSession | None = None) -> hir.HProgram:
     """Check the program whose entry module is ``module`` (``scope`` from
     ``resolve.resolve``): every module of ``scope.graph``, or ``module``
-    alone if the scope has no graph."""
-    c = Checker(module, scope, diags)
+    alone if the scope has no graph.  ``embeds``: the files ``@embed_file``
+    reads (phase 4d, D-165; default: a fresh ``embed.EmbedSession``, so
+    each file is read once per compilation)."""
+    c = Checker(module, scope, diags, embeds)
     return c.run()

@@ -23,7 +23,7 @@ source text
       # the entry module's scope; loads (reads + parses) every imported module,
       # scope.graph.modules lists them all, entry first (phase 2d); search
       # defaults to search_path_for_file(module.path, [], stdlib)
-  sema.check(module: ast.Module, scope, diags) -> hir.HProgram   # every module of scope.graph; uses patterns.py
+  sema.check(module: ast.Module, scope, diags, embeds=None) -> hir.HProgram   # every module of scope.graph; uses patterns.py
       # resolves every inferred error set `f.Error` (phase 3c, D-124); evaluates
       # comptime code with comptime.Evaluator over its HIR (phase 4a, D-135),
       # after checking its linearity and borrows on CIR lowered for the
@@ -37,6 +37,9 @@ source text
       # (pure functions over types.Type, lists cached on the types),
       # `comptime if` (only the taken branch is checked), `comptime for`
       # (unrolled into hir.HUnrolled), `@compile_error` (C011), `@This()`
+      # phase 4d (D-162..D-166): `@embed_file` through embed.py -- embeds:
+      # the embed.EmbedSession that reads each file once (default: a new
+      # one; the driver and the language server pass theirs)
   lower.lower_for_checks(fn: hir.HFunction, frozen_result: bool) -> cir.Function
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
@@ -56,6 +59,7 @@ source text
   callgraph.check_stack_bounds(graph, frames, entry, limit, limit_how, diags) -> int
       # P007 for the entry point `main`; returns its stack bound (phase 3d, D-130)
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
+      # then writes opts.emit_deps_path when the compile succeeded (D-166)
 ```
 
 A *program* is the entry file plus every module its imports reach (spec
@@ -131,7 +135,8 @@ emitted. The **line** of the primary span is part of the test contract
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
 | C011 (phase 4c) | sema (`BodyChecker.check_compile_error`) | the `@compile_error(...)` call, message = `msg` verbatim; instance notes as for every instance error (a member of a constructed type also names its first use, `Checker.member_note`), the same (span, message) of another instance counted in the first; never in the generic pre-check (D-157, D-159) |
-| N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001); `@embed_file` / `@compile_error_at` (T015 until 4d / 4f) (D-157, D-158) |
+| N001 / T002 (`@This()`, builtins; phase 4c) | sema (`Checker.this_type`, `BodyChecker.check_builtin_call`, `Checker.eval_type`) | the `@This()` outside every struct / enum body (N001) or with arguments (T002); an unknown `@name(...)` (N001); `@compile_error_at` (T015 until 4f) (D-157, D-158) |
+| C004 / D003 / T002 (`@embed_file`; phase 4d) | sema (`BodyChecker.check_embed_file`, `Checker.embed`, `Checker.embed_report`; the rules in `embed.resolve_path` / `embed.read_file`) | C004: the path literal (the argument itself when it is not a literal: a name, a concatenation, a `comptime` block), once per call site, with a note naming the root and, once resolved, the file and the directory it is relative to; D003: the literal of a file over `embed.EMBED_LIMIT` (16 MiB); T002: the whole call with zero or two arguments or a keyword argument (D-162..D-165) |
 | N004 / T018 / T003 / T021 (reflection; phase 4c) | sema (`Checker.reflect`, `BodyChecker.reflect_member`, `check_assoc_call`) | N004: the member name of a reflection member that does not apply (`i32.fields`), with a help naming the one that does; T018: the whole `S.size` / `S.fields` / `S.linear` / `S.view` of a type whose fields are being evaluated (`Checker.defining`; a `true` kind is final), naming that type (`reflect.defining_part`: `` `(?S).size` ... `S` is still being defined ``); T021: the whole `T.size` / `T.align` / `T.fields` of a type larger than `isize.MAX` bytes, once per type; T003: `T.size()` (D-154, D-161) |
 | D003 (`comptime for`; phase 4c) | sema (`BodyChecker.check_comptime_for`) | the `comptime for` / `inline for` keywords of the loop whose iteration would be the function instance's 16,385th, once per function (D-156) |
 | C009 (phase 4a) | sema (comptime.py `Evaluator.safety`; `Freezer` for values leaving the evaluation) | the failing operation (operator token, index, the whole `xs[a..b]`, the coerced expression, the dereference, a `@comptime_slice` outside a `@comptime_alloc` block), with the frame labels; for a `&mut` / raw pointer / freed cell / dead frame object leaving the evaluation: the evaluation site (D-139, D-140, D-144) |
@@ -839,6 +844,35 @@ resolve can reject them with a helpful N009.
   `comptime_local` name a comptime local in a `comptime if` condition or
   `comptime for` iterable (C008).  `HUnrolled.bindings` carries the loop
   pattern's names and types for tools.
+* Phase 4d (`@embed_file`, D-162..D-166, D-169; `charmi0/embed.py`).
+  `BodyChecker.check_embed_file` (dispatched by `check_builtin_call`; T002
+  for another number of arguments or a keyword argument, C004 for a
+  non-literal argument, `embed_arg_text`) hands the literal to
+  `Checker.embed`: `module_of_file` finds the module whose source contains
+  the literal (its span's file), `embed.resolve_path` applies the path
+  rules against that module's real directory and source root
+  (`ModuleScope.root`, else the module's real directory; a module whose
+  real path is outside its root embeds nothing; one in
+  `EmbedSession.unsaved`, an editor buffer without a file, neither), and
+  the per-compilation `embed.EmbedSession` (`Checker.embeds`) reads each
+  real path once (`embed.read_file`: `stat`, `open(O_NONBLOCK)`, `fstat`,
+  read; C004 / D003 come back as `embed.EmbedRead`s, worded per call by
+  `embed.failure_message` and reported once per call site by
+  `embed_report`).  Every path a message, the depfile or
+  `embedded_files` shows is `Resolved.printed`: the root as printed joined
+  with the file's path below the root's real path, so it names the file
+  read (`embed.printed_below`), with control characters escaped in
+  messages (`embed.show`).  The result is an `hir.HStrLit` of
+  `str_lit_type(N)` with `origin` the printed path, so nothing downstream
+  changes; the interpreter keeps every source of a content's one static
+  object in `MemObject.origins` for its messages (`comptime.bytes_name`;
+  `HStrLit.shared` carries the further ones through a frozen constant).
+  `Checker.embedded` ((printed, real) -> bytes) becomes
+  `HProgram.embedded_files` (sorted, `embedded_list`), each checked call
+  `HProgram.embed_uses` (for the language server).  `EmbedSession.
+  attempted` lists every real path asked for (also failed ones and links
+  leading out of the root); `embed.FileCache` lets the language server
+  keep bytes across sessions.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -1469,9 +1503,9 @@ the same way.
 ## Driver and CLI
 
 ```
-python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
 python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
-python -m charmi0 check [FILE...] [--dump-cir] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
+python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
 python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
 ```
 
@@ -1504,6 +1538,23 @@ chooses the main thread's stack, `choose_main_stack`: `--main-stack SIZE` =
 `project.parse_size`, D-131) and the `stack` stage (P007 for
 `program_entry`, `main`, with `Result.frame_sizes`; `Result.stack_bound`);
 no executable is linked when it fails.
+
+`--emit-deps PATH` / `--emit-deps=PATH` (phase 4d, D-166;
+`driver.Options.emit_deps_path`) makes `compile_file` write a Make-style
+depfile once the compile succeeded (`driver.write_depfile`, atomically
+through `embed.write_atomic`; D002 when it cannot be written; nothing when
+the compile failed): `TARGET: DEP...` from `embed.depfile_text` -- the
+target is `Options.output` (`-o`, or the default executable), for `check`
+the entry FILE; the dependencies (`driver.build_inputs`) are every module
+file of `scope.graph.modules` (std included), the `charmi.toml` and every
+file of `HProgram.embedded_files`, as printed, sorted, deduplicated, with
+`\ ` / `\<TAB>` for a space / tab, `\#` for `#`, `\:` for `:` and `$$`
+for `$` (`embed.make_escape`); a path with a newline or carriage return is
+D002 and nothing is written (`embed.depfile_problem`, D-169).  Paths are
+written back as their bytes (surrogate escapes).  It needs a single FILE
+and is a usage error with `run`.  `driver.Options.embed_cache` (an
+`embed.FileCache`) is passed to the sema stage's `embed.EmbedSession`
+(`Result.embeds`).
 
 Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
 another, each under a `==> FILE <==` line on stdout (decisions D-046).
@@ -1560,6 +1611,12 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   `tests/run/pkg_imports/` (every import form), `tests/run/pkg_entry_main/`
   (`main = "app.cli"`, two roots), `tests/run/pkg_search_path/` (`[source]
   path`, N013), `tests/run/pkg_overlap_roots/` (overlapping roots, D-109).
+* Files that tests embed with `@embed_file` (phase 4d, D-168) sit next to
+  them -- `tests/run/embed_data/`, `tests/reject/embed_data/`, a package
+  test's `src/data/` -- inside the test's source root; only `.charmi`
+  files are tests or modules.  Files a test must not commit (symbolic
+  links, FIFOs, unreadable or huge files) are made by
+  `tests/unit/test_embed.py` in temporary directories.
 * `// expect-warning: N013 at line 4 [in FILE]` (run and reject tests,
   D-106): the reported warnings must equal the expected set (run tests are
   built with `--error-format=short`); warning lines carry `// <- N013`

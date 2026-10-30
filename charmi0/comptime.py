@@ -347,14 +347,18 @@ class MemObject:
     """A block of comptime memory (see the module docstring): ``kind``
     "frame", "static" or "heap"; ``ty`` the type of ``value`` (a heap
     object's is ``[n]T``); ``data`` the bytes of a string literal (a static
-    ``[N]u8`` without a copy); ``alive`` False once its block or call ended
-    or it was freed (``freed``); ``name`` for messages."""
+    ``[N]u8`` without a copy) and ``origins`` where they came from, in the
+    order seen: "" for a string literal, else the file ``@embed_file``
+    read (phase 4d; one object serves every source with these bytes, so
+    messages name all of them, D-169); ``alive`` False once its block or
+    call ended or it was freed (``freed``); ``name`` for messages."""
 
     def __init__(self, kind: str, ty: T.Type, value: object, name: str, cells: int):
         self.kind = kind
         self.ty = ty
         self.value = value
         self.data: bytes | None = None
+        self.origins: list[str] = []
         self.alive = True
         self.freed = False
         self.name = name
@@ -410,11 +414,54 @@ class Memory:
             self.cells -= obj.cells
 
 
-def string_object(data: bytes) -> MemObject:
-    """A read-only static object over a string literal's bytes."""
-    obj = MemObject("static", T.ArrayType(T.U8, len(data)), None, "a string literal", 0)
+def bytes_name(origins: list[str]) -> str:
+    """How messages name static bytes from ``origins`` (``MemObject.origins``,
+    D-169): "a string literal", "the embedded file `x`", or, when one object
+    serves several sources with the same bytes, all of them."""
+    names: list[str] = []
+    for o in origins:
+        if o == "":
+            names.append("a string literal")
+        else:
+            names.append(f"the embedded file `{o}`")
+    if len(names) == 0:
+        return "a string literal"
+    if len(names) == 1:
+        return names[0]
+    return "the bytes shared by " + ", ".join(names[:len(names) - 1]) + " and " + names[len(names) - 1]
+
+
+def add_origin(obj: MemObject, origin: str) -> None:
+    """Record that ``obj``'s bytes are also reached from ``origin``."""
+    if origin not in obj.origins:
+        obj.origins.append(origin)
+        obj.name = bytes_name(obj.origins)
+
+
+def string_object(data: bytes, origins: list[str] | None = None) -> MemObject:
+    """A read-only static object over a string literal's bytes (or those
+    of a file that ``@embed_file`` read, phase 4d; ``origins`` as in
+    ``MemObject``, None: a string literal)."""
+    obj = MemObject("static", T.ArrayType(T.U8, len(data)), None, "", 0)
     obj.data = data
+    if origins is None:
+        obj.origins.append("")
+    else:
+        for o in origins:
+            if o not in obj.origins:
+                obj.origins.append(o)
+    obj.name = bytes_name(obj.origins)
     return obj
+
+
+def lit_origins(e: hir.HStrLit) -> list[str]:
+    """Every source of the bytes of ``e`` (``HStrLit.origin`` and
+    ``shared``)."""
+    out = [e.origin]
+    for o in e.shared:
+        if o not in out:
+            out.append(o)
+    return out
 
 
 def static_object(ty: T.Type, value: object) -> MemObject:
@@ -892,11 +939,17 @@ class Evaluator:
         self.frame.locals[local] = obj
         return True
 
-    def string_obj(self, data: bytes) -> MemObject:
+    def string_obj(self, data: bytes, origins: list[str]) -> MemObject:
+        """The static object of these bytes (one per content: a literal and
+        an embedded file with the same bytes share it, as their global does,
+        D-055, D-162; it is named after every source, D-169)."""
         obj = self.strings.get(data)
         if obj is None:
-            obj = string_object(data)
+            obj = string_object(data, origins)
             self.strings[data] = obj
+            return obj
+        for o in origins:
+            add_origin(obj, o)
         return obj
 
     def lookup_local(self, local: hir.HLocal, span: Span) -> MemObject | None:
@@ -1024,7 +1077,7 @@ class Evaluator:
         return VOID
 
     def ev_str_lit(self, e: hir.HStrLit) -> object:
-        return VRef(self.string_obj(e.value), (), False)
+        return VRef(self.string_obj(e.value, lit_origins(e)), (), False)
 
     def ev_type_value(self, e: hir.HTypeValue) -> object:
         return VType(e.value)
@@ -2727,7 +2780,7 @@ class Freezer:
         if obj.data is not None:
             if s.start == 0 and s.length == len(obj.data):
                 return VSlice(obj, (), 0, s.length)
-            return VSlice(string_object(obj.data[s.start:s.start + s.length]), (), 0, s.length)
+            return VSlice(string_object(obj.data[s.start:s.start + s.length], obj.origins), (), 0, s.length)
         if obj.kind == "static" and len(s.path) == 0 and s.start == 0 and isinstance(obj.ty, T.ArrayType) \
                 and obj.ty.length == s.length:
             return VSlice(obj, (), 0, s.length)
@@ -2838,6 +2891,18 @@ def fn_in_static(v: object) -> bool:
 STATIC_ARRAY_MIN = 16
 
 
+def str_lit_hir(ty: T.Type, span: Span, obj: MemObject) -> hir.HStrLit:
+    """The ``HStrLit`` of the bytes of ``obj`` (a string object), with all
+    its origins (D-169)."""
+    assert obj.data is not None
+    origin = ""
+    shared: list[str] = []
+    if len(obj.origins) > 0:
+        origin = obj.origins[0]
+        shared = obj.origins[1:]
+    return hir.HStrLit(ty, span, obj.data, origin, tuple(shared))
+
+
 def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
     """Run-time HIR for the frozen value ``v`` of ``ty``: scalars become
     literals, aggregates ``HStructLit`` / ``HTupleLit`` / ``HArrayLit`` /
@@ -2867,13 +2932,13 @@ def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
         assert isinstance(v, VRef)
         obj = v.obj
         if obj.data is not None and isinstance(ty.pointee, T.ArrayType):
-            return hir.HStrLit(ty, span, obj.data)
+            return str_lit_hir(ty, span, obj)
         return hir.HStatic(ty, span, obj)
     if isinstance(ty, T.SliceType):
         assert isinstance(v, VSlice)
         obj = v.obj
         if obj.data is not None:
-            lit = hir.HStrLit(T.RefType(T.ArrayType(T.U8, len(obj.data)), False), span, obj.data)
+            lit = str_lit_hir(T.RefType(T.ArrayType(T.U8, len(obj.data)), False), span, obj)
             return hir.HMakeSlice(ty, span, lit, v.start, v.length)
         # A slice of the static array, like a string literal's: its length
         # is a constant the range analysis sees (`if s.len > 1 { s[1] }`,

@@ -4,8 +4,12 @@ definition, documentSymbol, completion, references, rename, ...)."""
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 import time
 import unittest
+import urllib.parse
 
 from tests.lsp.lsp_client import LspClient, ResponseError, find, uri_for
 
@@ -910,6 +914,76 @@ class ReflectionFeatureTest(unittest.TestCase):
                 found.append(line)
         sline, _ = find(REFLECT, "Point.size")
         self.assertIn(sline, found)
+
+
+
+EMBED = """\
+const TABLE = @embed_file("data/table.txt")
+
+fn rows() usize { TABLE.len }
+
+pub fn main() i32 {
+    let missing = @embed_file("data/missing.txt")
+    (rows() +% missing.len).truncate(i32)
+}
+"""
+
+
+class EmbedFeatureTest(unittest.TestCase):
+    """Phase 4d (decisions D-167) over JSON-RPC: C004 at the literal, the
+    hover on `@embed_file(..)` (its type `&[N]u8` and the file), go to
+    definition on the path literal (the embedded file), completion after
+    `@`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-"))
+        os.makedirs(os.path.join(cls.tmp, "data"))
+        with open(os.path.join(cls.tmp, "data", "table.txt"), "w") as f:
+            f.write("a,1\nb,2\n")
+        cls.path = os.path.join(cls.tmp, "main.charmi")
+        with open(cls.path, "w") as f:
+            f.write(EMBED)
+        cls.uri = "file://" + urllib.parse.quote(cls.path)
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.diags = cls.c.open(cls.uri, EMBED)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        assert code == 0, code
+
+    def at(self, needle: str, delta: int = 0) -> dict:
+        line, ch = find(EMBED, needle, 0, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def test_c004_at_the_literal(self):
+        self.assertEqual([(d["code"], d["range"]["start"]) for d in self.diags],
+                         [("C004", {"line": 5, "character": 30})])
+        self.assertIn("cannot embed `", self.diags[0]["message"])
+
+    def test_hover_shows_the_type_and_the_file(self):
+        h = hover_text(self.c.request("textDocument/hover", self.at("@embed_file(\"data/table", 3)))
+        self.assertIn("&[8]u8", h)
+        self.assertIn("data/table.txt", h)
+        self.assertIn("8 bytes", h)
+        h = hover_text(self.c.request("textDocument/hover", self.at("@embed_file(\"data/missing", 3)))
+        self.assertIn("not embedded here", h)
+
+    def test_definition_on_the_path_opens_the_file(self):
+        r = self.c.request("textDocument/definition", self.at("data/table.txt", 4))
+        self.assertEqual(len(r), 1, r)
+        self.assertEqual(urllib.parse.unquote(r[0]["uri"]), "file://" + os.path.join(self.tmp, "data", "table.txt"))
+        self.assertEqual(r[0]["range"]["start"], {"line": 0, "character": 0})
+        self.assertEqual(self.c.request("textDocument/definition", self.at("data/missing.txt", 4)), [])
+
+    def test_completion_after_at(self):
+        r = self.c.request("textDocument/completion", self.at("@embed_file(\"data/table", 1))
+        items = [i for i in r["items"] if i["label"] == "embed_file"]
+        self.assertEqual(len(items), 1)
+        self.assertIn("&[N]u8", items[0]["detail"])
 
 
 if __name__ == "__main__":
