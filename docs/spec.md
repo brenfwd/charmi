@@ -968,6 +968,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 Runs after Phase 5. Removes the owner/worker split that `?` forces today in any function owning a live linear value (4.7).
 
 - [ ] `errdefer <call>`: an explicit call that runs only on the error exits of its scope (`?`, `return Err(..)`), counted by the linearity checker as the consumption of the values it names on those paths; normal exits still consume them explicitly. Rules for moves out of the named values, loops, nesting with `defer` (`L010`), hand-back errors (`try_push`) and inferred error sets, with codes recorded in `docs/decisions.md`.
+- [ ] An unused free `E!T` in statement position is warning `W001` unless written `_ = e`, so a bare `xs.push(1)` cannot ignore `AllocError` silently.
 - [ ] Standard library and `examples/` simplified where the split existed only for `?`; run and reject tests; language-server and VS Code grammar support.
 
 ### Phase 6: Systems capability
