@@ -40,7 +40,34 @@ export CHARMI_UNIT_JOBS CHARMI_LSP_JOBS CHARMI_EXAMPLES_JOBS
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/charmi-ci.XXXXXX") || exit 2
 trap 'rm -rf "$logs"' EXIT
-trap 'trap "" INT TERM; kill 0; exit 130' INT TERM
+
+# On Ctrl-C or TERM, stop every stage and everything it started.  (The
+# stages ignore SIGINT: a non-interactive shell's background jobs do.)
+# When ci.sh leads its process group (run from an interactive shell) that
+# is the whole group; otherwise the group is the caller's too, so ci.sh
+# signals only its own descendants, frozen first so none starts more.
+descendants() {
+    for c in $(pgrep -P "$1" 2>/dev/null); do
+        echo "$c"
+        descendants "$c"
+    done
+}
+stop_all() {
+    trap '' INT TERM
+    if [ "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" = "$$" ]; then
+        kill -TERM 0 2>/dev/null
+    else
+        tree=$(descendants $$)
+        if [ -n "$tree" ]; then
+            kill -STOP $tree 2>/dev/null
+            kill -TERM $tree 2>/dev/null
+            kill -CONT $tree 2>/dev/null
+        fi
+    fi
+    exit "$1"
+}
+trap 'stop_all 130' INT
+trap 'stop_all 143' TERM
 
 # Create or update the environment once, before stages run `uv run` at once.
 uv run python -c "" || exit 2
