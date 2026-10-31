@@ -125,7 +125,11 @@ language server stop before codegen, so they never report P007 (D-130).
 Internal failures (Python exceptions inside a stage) are reported as `I001`
 with the traceback in a note, never as a crash. Nesting deeper than the driver's
 recursion budget (a `RecursionError`) is `D003`, an implementation limit
-(decisions D-045).
+(decisions D-045).  While `compile_file` runs it also raises the cyclic
+garbage collector's generation-0 threshold to `driver.GC_THRESHOLD`
+(`tune_collector`; the old thresholds are restored afterwards): the
+compiler's objects live for the whole run, and Python's default made the
+collector cost 15-25% of a large compile (D-253).
 
 ## Error codes and where they are reported
 
@@ -177,6 +181,7 @@ emitted. The **line** of the primary span is part of the test contract
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
 | M004 (phase 4e) | sema (`BodyChecker.quote_splice` / `report_bad_splice`, `quote_repeat`, `check_intrinsic_call`) and comptime.py (`Evaluator.emit_repeat`, `meta_lit`, `meta_ast_binary`, `meta_ast_field`) | the `$x` splice of a value that is not code (an integer, bool, string, `type`, struct, a slice outside `$( ... )*`), the `$(` of a repetition naming no slice or -- when evaluated -- over slices of different lengths (a note with both lengths, frame labels as for C009), the `std.meta.lit(..)` / `std.meta.ast.binary(..)` / `std.meta.ast.field(..)` call whose value has no literal / whose operator is not a binary one / whose name token is no identifier or decimal tuple index (D-172, D-173, D-176, D-179) |
+| M005 (phase 5e, warning) | sema (`BodyChecker.warn_unexpanded_macro`, from `check_method_call`) | in comptime code, a method call on a call of a function returning code written with a brace argument (`fmt("{}", .{12}).len()` in a `const` initializer is `Tokens.len`; once per call site; D-254) |
 | T001 (intrinsics, phase 4e) | sema (`Checker.intrinsic_attr`, `check_intrinsic_sig`) | an unknown intrinsic name; the name of a declaration whose signature differs from the operation's (`INTRINSIC_SIGS`; its calls then report nothing, D-173, D-179) |
 | T006 (`push`, phase 4e) | sema (`BodyChecker.check_meta_method`, `check_borrow`; `code_readonly_reason`) | the receiver of `push` that is no mutable place -- a constant, a comptime parameter, a read-only field such as `g.tokens`, a temporary -- and `&mut` of a constant code value or a read-only field (D-173, D-179) |
 | T015 (splicing, phase 4e / 4f) | sema (`Checker.report_splice_later`: `comptime_only_call`, `check_intrinsic_call`) | the run-time call of a macro through method-call syntax, which is not spliced (D-182); `@intrinsic` outside the standard library: the attribute (D-173); a generated `import` (D-183) |
@@ -781,7 +786,9 @@ resolve can reject them with a helpful N009.
   with an explicit frame stack (`Frame`: bound locals, a stack of live
   objects and pending `defer`s); control flow and failures are
   `Evaluator.flow` values (`FLOW_*`), dispatch is `expr_table` /
-  `binop_table`; every `hir` class is evaluated (`EVALUATED_STMTS`,
+  `binop_table` / `meta_table` (the module-level `EXPR_TABLE` /
+  `BINOP_TABLE` / `META_TABLE` of unbound methods, called `f(self, ..)`,
+  built once rather than per evaluation, D-253); every `hir` class is evaluated (`EVALUATED_STMTS`,
   `EVALUATED_PATTERNS`) or is C008.  **Values**: Python ints (every
   integer width, `Range`, `comptime_int`), floats, bools, `VOID`, `VAgg`,
   `VEnum`, `VFn`, and handles `VRef` / `VSlice` / `VPtr` into
@@ -840,7 +847,11 @@ resolve can reject them with a helpful N009.
   function returning the value, its body the expression itself when that
   is a block) with `lower.lower_for_checks` and runs
   `linearity.check_function` and `borrow.check_function` on it before
-  `finish_comptime` evaluates it (errors skip the evaluation).  **Run-time
+  `finish_comptime` evaluates it (errors skip the evaluation) -- except
+  code `sema.borrow_free_comptime` / `borrow_free_fn` show cannot break
+  either rule (literals, static data, local and field reads, arithmetic,
+  constructors, calls, `quote`, blocks of `let x = e`; every type
+  copyable, no address taken), which is not lowered at all (D-253).  **Run-time
   values of comptime-only types**: `BodyChecker.runtime_value_hir` (a
   run-time call of a comptime-only function, a `comptime` block) and
   `const_to_expr` report C008 for a type that holds a comptime-only type
@@ -1376,6 +1387,42 @@ resolve can reject them with a helpful N009.
   per consuming member (`Checker.ldyn_entry`: HIR `unsafe {
   Box(T).from_raw(p, alloc) }.unbox().member(args)`), listed in
   `HProgram.functions`.  `HProgram.ldyn_uses` / `iface_uses` are for tools.
+
+### Phase 5e: `.{...}` and `@type_of` (D-248, D-249)
+
+* `BodyChecker.check_expr` reads an `ast.DotName` with `elems` as the
+  tuple literal `ast.Tuple(elems)` (`.{}` is `HVoidLit`); `sema.UNSUPPORTED_EXPRS`
+  is empty now.
+* `@type_of(e)` (`KNOWN_BUILTINS`): `BodyChecker.unevaluated_type` checks
+  `e` with `ct_floor` cleared (so run-time locals may be named inside a
+  comptime argument) and returns only its type; the HIR is discarded, so
+  nothing reaches lowering or the checkers.  As a value
+  (`check_type_of`) it is `HTypeValue` in comptime code and C008 in
+  run-time code; in a type expression `Checker.eval_type_inner` calls
+  `type_of_type`, which needs `Checker.type_of_body`, set by
+  `BodyChecker.eval_type` while it lends its scope.
+* Raw `.{ ... }` (D-248): `lexer.GroupMarker.candidate` opens a raw group
+  for the `{` of a `.{` directly after a call's `(` or `,`; the parser
+  (`Parser.raw_dot_tuple`) parses the elements silently and keeps the
+  group in `ast.DotName.raw` (`bad` when the element parse failed, its
+  diagnostics in `raw.errors`); `macros.ast_kids` walks `raw`, so the
+  remapper gives a group in an expansion its `trees`.  `check_expr` hands
+  `raw` to `check_raw_group` for a `Tokens` / `Ast(K)` expected type, else
+  reports `raw.errors` and checks the tuple; `check_unread_groups` reports
+  a `bad` group no code checked.
+* `@field(x, name)`, `@tag_of(r)`, `@payload_of(r, i)` (D-250):
+  `check_field_builtin` evaluates `name` (`comptime_bytes`) and checks a
+  fresh `ast.Field`; `check_variant_builtin` builds a by-reference
+  `HMatch` (one arm per variant returning its index, or variant `i`
+  binding `&payload` into `Some`, `_` into `None`), so lowering and the
+  checkers see ordinary matches.
+* For tools, `Checker.type_uses` -> `HProgram.type_uses`: (span, type,
+  "tuple" / "type_of") of each `.{..}` and `@type_of(e)`; the language
+  server shows them on hover, and a macro-made `@type_of(args)` (fmt's)
+  gives a `fmt` call's argument types.
+* Link names (D-252): `resolve.link_safe` / `comptime.link_spelling`
+  write control characters of an instance's arguments as `\xNN`, so every
+  LLVM symbol is one line in LLVM's frame-size report (P007).
 
 ### Phase 5d: `for` over iterators and drains (D-244), `T.copyable`
 
@@ -2438,6 +2485,59 @@ false (Linux only until Phase 6).
 * **Hashing** (phase 5d, D-242): `std.hash.fxhash` (`std/hash/fxhash.charmi`):
   `FxHasher` (`init`, `update`, `update_u64`, `finish`) and `fxhash`, the
   first file of 5g's `std.hash`.
+
+### std.str (phase 5e, D-247)
+
+* `std/str.charmi` (`std.str`: `Str`, `String`, `StrBuf(N)`, `CharError`,
+  the iterators, `fmt`, `Format` and the forwarders), `std/str/utf8.charmi`
+  (validation, `decode`, `encode`, `lossy`), `std/str/num.charmi` (integer
+  and float text), `std/str/parse.charmi` (integer / float / bool parsing,
+  ASCII helpers), `std/str/format.charmi` (fmt's machinery).
+* The UTF-8 invariant: `Str.b` and `String.bytes` are private, and every
+  path that sets them validates (`from_utf8`, `from_list`, `lit` at
+  compile time) or appends whole encoded scalars / other `Str`s.
+* No P-obligations and no `extern`; `unsafe` only for the float bit casts
+  and fmt's comptime cell writes: every byte is read through `.get(i) ??`
+  / `.slice(a, b) ??`, divisors are proven nonzero by an explicit range
+  test, wrapping operators carry a comment proving their bound, and
+  `String` grows through `List(u8)`'s API (tests/unit/test_std_str.py
+  greps for `extern`, `printf` and `unsafe`).
+* `Map` / `Set` borrowed-key methods live in std/collections (`find_str`
+  is the probe loop comparing with `String.eql_str`), guarded by
+  `K != str.String` (C011); `Map.take_slot` moves an entry out of a found
+  slot, so `Set.remove` / `remove_str` return a key that borrows nothing
+  of the lookup key (D-252).
+* Floats (D-251): `std/str/num.charmi`'s `Decimal` (an exact
+  800-digit decimal; shifts by powers of two, half-even rounding,
+  `round_shortest`) formats, and `std/str/parse.charmi`'s `parse_bits` /
+  `float_bits` parse with it; the only run-time `unsafe` of std/str are the
+  float bit casts there.  std.testing renders floats with `std.str.num`.
+* `fmt` (D-252, D-253): the macro (std/str.charmi; two statements, as it
+  is instantiated per call) quotes `{ let args = .{ $args }  comptime if
+  not format.check(F, @type_of(args)) { @compile_error(format.why(..)) }
+  format.Formatted(F, @type_of(args)).new(args) }`.
+  `std/str/format.charmi` holds `parsed(f)` (no template: one pass,
+  `parse_into`, memoized per string because its result holds a `type`;
+  the layout `[]Slot`, the text pieces, the placeholder columns and the
+  first error), `check(F, A) bool` (`comptime { verdict(F, A).0 == 0 }`;
+  `verdict(f, A)` is one instance per argument types, memoized per
+  string: `check_codes` over the layout and `codes_of(A)`), `why` (the
+  message, comptime-only cell writes), and `Formatted(F, A)` -- one type
+  per string, with thin members: `write_to`, `len` and `append_to` call
+  `write_shaped(A, SHAPE, &args, TEXTS, W, w)`, one instance per layout
+  (`Slot`s carry the spec without its column) and argument types, shared
+  by every string with that layout; text pieces are read from the
+  per-string `TEXTS` at run time.  Every writer takes `comptime W: type,
+  w: &mut W` (`w.write_all(b)`): at run time `W` is `Out` (a `dyn
+  io.Writer` -- the caller's or a `Counter`'s), so one set of instances
+  serves `write_to`, `len` and padding, and `StringSink` (a `&mut String`,
+  no `Writer`) for `append_to` / `to_string`, whose user `format`
+  arguments write to a `dyn io.Writer` over `FmtSink`, which reaches the
+  string only through the sealed `dyn Appender` (D-254); `Formatted.text()` (comptime-only)
+  runs them with `Counter` and `CtText` (a `@comptime_alloc` block), as
+  no `dyn` view exists at compile time.  Every `comptime if` there that
+  returns has an `else` (code after a taken branch is still checked for
+  that `T`).
 
 ## Tests
 

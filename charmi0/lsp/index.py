@@ -51,6 +51,7 @@ import re
 
 from .. import ast as A
 from .. import hir as H
+from .. import macros as MC
 from .. import resolve as R
 from .. import types as T
 from ..diagnostics import Span
@@ -251,6 +252,10 @@ class Index:
         # start, end, the macro's signature, the expansion's text) -- and the
         # raw `{ ... }` arguments read as `Tokens`.
         self.macro_calls: list[tuple[int, int, str, str]] = []
+        # Phase 5e (D-248, D-249): the type of each `.{..}` tuple and each
+        # `@type_of(e)` sema checked, by span -> (type, "tuple" / "type_of").
+        self.tuple_types: dict[tuple[int, int], tuple[object, str]] = {}
+        self.macro_types: dict[int, list[object]] = {}
         self.raw_token_args: list[tuple[int, int]] = []
         self.ast_fields: dict[tuple[int, int], A.Field] = {}
         self.ast_struct_lits: dict[tuple[int, int], A.StructLit] = {}
@@ -431,6 +436,18 @@ class Index:
             if k >= 0:
                 return (a, b)
         return None
+
+    def tuple_at(self, offset: int) -> tuple[int, int, object] | None:
+        """The innermost `.{..}` tuple whose `.{` or `}` is under
+        ``offset`` (phase 5e): its range and type."""
+        best: tuple[int, int, object] | None = None
+        for (s, e), (ty, what) in self.tuple_types.items():
+            if what != "tuple":
+                continue
+            if s <= offset <= s + 1 or e - 1 <= offset < e:
+                if best is None or s > best[0]:
+                    best = (s, e, ty)
+        return best
 
     def builtin_at(self, offset: int) -> A.BuiltinCall | None:
         """The innermost ``@name(...)`` call whose ``@name`` is under
@@ -1913,6 +1930,14 @@ class HirLinker:
         for sp in list(getattr(self.hprog, "raw_token_args", []) or []):
             if self.own(sp):
                 self.idx.raw_token_args.append((sp.start, sp.end))
+        for entry in list(getattr(self.hprog, "type_uses", []) or []):
+            tsp, tty, what = entry
+            if self.own(tsp) and tsp.expansion is None:
+                self.idx.tuple_types[(tsp.start, tsp.end)] = (tty, what)
+            elif what == "type_of" and isinstance(tsp, Span) and self.own(MC.strip_link(tsp)):
+                # Made by a macro (its span is the call's): `fmt`'s
+                # `@type_of(args)`, for the call's hover (phase 5e, D-252).
+                self.idx.macro_types.setdefault(tsp.start, []).append(tty)
 
     def link_symbol(self, sym: object) -> None:
         if sym is None or id(sym) in self.linked_syms:

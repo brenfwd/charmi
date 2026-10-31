@@ -248,6 +248,14 @@ class DotName(Expr):
 
     ident: str | None
     elems: list["Expr"] | None = None
+    # Phase 5e (decisions D-248): a ``.{ ... }`` that is a whole call
+    # argument was lexed as a raw group, kept here so a ``comptime Tokens``
+    # / ``comptime Ast(K)`` parameter can take its tokens (spec 6.4's
+    # table); ``elems`` is its silent parse as tuple elements, whose
+    # diagnostics are ``raw.errors``, reported only when sema takes the
+    # tuple reading.  ``bad``: that parse failed (``elems`` is then empty).
+    raw: "RawGroup | None" = None
+    bad: bool = False
 
 
 @dataclass(eq=False)

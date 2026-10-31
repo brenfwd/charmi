@@ -1066,6 +1066,10 @@ class EmbedFeatureTest(unittest.TestCase):
         items = [i for i in r["items"] if i["label"] == "embed_file"]
         self.assertEqual(len(items), 1)
         self.assertIn("&[N]u8", items[0]["detail"])
+        # Phase 5e (decisions D-249): `@type_of` is completed too.
+        tys = [i for i in r["items"] if i["label"] == "type_of"]
+        self.assertEqual(len(tys), 1)
+        self.assertIn("@type_of(e) type", tys[0]["detail"])
 
 
 
@@ -1681,5 +1685,84 @@ class LinearDynDiagnosticsTest(unittest.TestCase):
             uri2 = uri_for("bad_ldyn2.charmi")
             diags2 = c.open(uri2, LINEAR_DYN_BAD.replace("fn f(x: linear dyn Show) void {}\n", ""))
             self.assertEqual([d["code"] for d in diags2], ["L001"])
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+
+
+# Phase 5e (decisions D-248, D-249, D-252): hover on `.{..}`, `@type_of(e)`
+# and a `fmt(..)` call; fmt's C011 is published at the call with the
+# expansion label as related information.
+STR_PROGRAM = """\
+import std.str.fmt
+
+fn width(x: i32, ok: bool) usize {
+    let t = .{x, ok}
+    let n: @type_of(t.0) = 3
+    fmt("{} and {:>5}", .{x, ok}).len() +% n.truncate(usize)
+}
+
+pub fn main() i32 {
+    let _ = width(1, true)
+    0
+}
+"""
+
+STR_BAD = """\
+import std.str.fmt
+
+pub fn main() i32 {
+    let n = fmt("{:x}", .{2.5}).len()
+    n.truncate(i32)
+}
+"""
+
+
+class StrFmtFeatureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.init = cls.c.initialize()
+        cls.uri = uri_for("strfmt.charmi")
+        cls.diags = cls.c.open(cls.uri, STR_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def hover(self, needle: str, nth: int = 0, delta: int = 0) -> str:
+        line, ch = find(STR_PROGRAM, needle, nth, delta)
+        return iface_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_on_an_anonymous_tuple(self):
+        h = self.hover(".{x, ok}")
+        self.assertIn("(i32, bool)", h)
+        self.assertIn("anonymous tuple", h)
+
+    def test_hover_on_type_of(self):
+        h = self.hover("@type_of", delta=1)
+        self.assertIn("type i32", h)
+
+    def test_hover_on_a_fmt_call(self):
+        h = self.hover("fmt(\"{}", delta=1)
+        self.assertIn("pub fn fmt(comptime f: []u8, comptime args: Tokens) Tokens", h)
+        self.assertIn("placeholder 1 `{}`: `i32`", h)
+        self.assertIn("placeholder 2 `{:>5}`: `bool`", h)
+        self.assertIn("expands to:", h)
+
+    def test_fmt_error_at_the_call_with_related_information(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            diags = c.open(uri_for("strfmt_bad.charmi"), STR_BAD)
+            self.assertEqual([d["code"] for d in diags], ["C011"])
+            d = diags[0]
+            self.assertEqual(d["range"]["start"], {"line": 3, "character": 12})
+            self.assertIn("fmt: placeholder 1 (column 1) with an argument of type `f64`", d["message"])
+            rel = [r["message"] for r in d.get("relatedInformation", [])]
+            self.assertIn("`std.str.fmt` made this code", rel)
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)

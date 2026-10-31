@@ -1,0 +1,142 @@
+// std.str's String, Str and StrBuf (phase 5e, decisions D-247): building a
+// String from pieces and chars, growth, from_list handing invalid bytes
+// back, AllocError from an exhausted FixedBuffer leaving the String
+// unchanged, Map(String, u32) with borrowed-key lookups, and zero live Gpa
+// allocations at the end.
+// expect-output:
+// built: hello, wörld! (14 bytes, 13 chars)
+// caps grow: true
+// pop: 33 truncate mid-char: none
+// from_list: handed back 3 bytes
+// into_list: 5
+// oom: unchanged abc
+// chars: 0:104 1:233 3:8364 6:128512
+// words: the=2 cat=1 sat=1
+// strbuf: [ab\u{e9}] full: true
+// leaks: 0
+
+import std.str
+import std.str.Str
+import std.str.String
+import std.str.StrBuf
+import std.collections.List
+import std.collections.Map
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+fn show(label: []u8, s: Str) void {
+    let b = s.bytes()
+    unsafe { printf("%.*s%.*s".ptr, label.len.truncate(i32), label.ptr, b.len.truncate(i32), b.ptr) }
+}
+
+fn build(a: mem.Allocator) !void {
+    var s = String.new(a)
+    let r = fill(&mut s)
+    s.deinit()
+    r
+}
+
+fn fill(s: &mut String) !void {
+    s.push_str(Str.lit("hello, w"))?
+    s.push_char(0xF6)?
+    s.push_str(Str.lit("rld"))?
+    s.push_char(33)?
+    show("built: ", s.as_str())
+    unsafe { printf(" (%zu bytes, %zu chars)\n".ptr, s.len(), s.as_str().char_count()) }
+    let c0 = s.capacity()
+    for _ in 0..40 { s.push_str(Str.lit("xyz"))? }
+    unsafe { printf("caps grow: %s\n".ptr, if s.capacity() > c0 { "true".ptr } else { "false".ptr }) }
+    s.clear()
+    s.push_str(Str.lit("h\u{e9}!"))?
+    let p = s.pop() ?? 0
+    let t = if s.truncate(2).is_none() { "none" } else { "some" }
+    unsafe { printf("pop: %u truncate mid-char: %s\n".ptr, p, t.ptr) }
+    Ok({})
+}
+
+fn lists(a: mem.Allocator) !void {
+    let raw: [3]u8 = [0x61, 0xFF, 0x62]
+    let bad = List(u8).from_slice(a, &raw)?
+    match String.from_list(bad) {
+        Ok(s) => s.deinit(),
+        Err((_, back)) => {
+            unsafe { printf("from_list: handed back %zu bytes\n".ptr, back.len()) }
+            back.deinit()
+        },
+    }
+    let good = List(u8).from_slice(a, "hello")?
+    match String.from_list(good) {
+        Ok(s) => {
+            let l = s.into_list()
+            unsafe { printf("into_list: %zu\n".ptr, l.len()) }
+            l.deinit()
+        },
+        Err((_, back)) => back.deinit(),
+    }
+    Ok({})
+}
+
+fn oom() !void {
+    var mem_buf: [24]u8 = [0u8] ** 24
+    var fb = heap.FixedBuffer.init(&mut mem_buf)
+    var s = String.from(fb.allocator(), Str.lit("abc"))?
+    let r = s.push_str(Str.lit("0123456789"))
+    let failed = match r { Err(_) => true, Ok(_) => false }
+    if failed { show("oom: unchanged ", s.as_str()) }
+    unsafe { printf("\n".ptr) }
+    s.deinit()
+    Ok({})
+}
+
+fn chars() void {
+    unsafe { printf("chars:".ptr) }
+    for (i, c) in Str.lit("h\u{e9}\u{20ac}\u{1f600}").char_indices() {
+        unsafe { printf(" %zu:%u".ptr, i, c) }
+    }
+    unsafe { printf("\n".ptr) }
+}
+
+fn words(a: mem.Allocator) !void {
+    var m = Map(String, u32).init(a)
+    let r = count(&mut m)
+    m.deinit()
+    r
+}
+
+fn count(m: &mut Map(String, u32)) !void {
+    for w in Str.lit("the cat sat the").split(32) {
+        let n = m.entry_str(w, 0)?
+        *n = (*n).saturating_add(1)
+    }
+    let the = *(m.get_str(Str.lit("the")) ?? return Ok({}))
+    let cat = *(m.get_str(Str.lit("cat")) ?? return Ok({}))
+    let sat = *(m.get_str(Str.lit("sat")) ?? return Ok({}))
+    unsafe { printf("words: the=%u cat=%u sat=%u\n".ptr, the, cat, sat) }
+    Ok({})
+}
+
+fn strbuf() void {
+    var b = StrBuf(4).new()
+    let _ = b.push_str(Str.lit("ab"))
+    let _ = b.push_char(0xE9)
+    let full = b.push_char(0x41).is_none()
+    let t = b.as_str().bytes()
+    unsafe { printf("strbuf: [ab\\u{e9}] full: %s\n".ptr, if full and t.len == 4 { "true".ptr } else { "false".ptr }) }
+}
+
+pub fn main() i32 {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    let a = gpa.allocator()
+    match build(a) { Ok(_) => {}, Err(_) => unsafe { printf("build failed\n".ptr) } }
+    match lists(a) { Ok(_) => {}, Err(_) => unsafe { printf("lists failed\n".ptr) } }
+    match oom() { Ok(_) => {}, Err(_) => unsafe { printf("oom failed\n".ptr) } }
+    chars()
+    match words(a) { Ok(_) => {}, Err(_) => unsafe { printf("words failed\n".ptr) } }
+    strbuf()
+    let live = gpa.stats().live_allocations
+    let _ = gpa.deinit()
+    unsafe { printf("leaks: %zu\n".ptr, live) }
+    0
+}

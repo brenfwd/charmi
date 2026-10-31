@@ -618,99 +618,11 @@ class Evaluator:
         self.cells_memo: dict[T.Type, int] = {}
         self.work_memo: dict[T.Type, int] = {}
         self.flat_memo: dict[T.Type, bool] = {}
-        self.expr_table: dict = {
-            hir.HIntLit: self.ev_int_lit,
-            hir.HFloatLit: self.ev_float_lit,
-            hir.HBoolLit: self.ev_bool_lit,
-            hir.HNullLit: self.ev_null_lit,
-            hir.HStrLit: self.ev_str_lit,
-            hir.HVoidLit: self.ev_void_lit,
-            hir.HLocalRef: self.ev_local_ref,
-            hir.HFnRef: self.ev_fn_ref,
-            hir.HField: self.ev_field,
-            hir.HIndex: self.ev_index,
-            hir.HDeref: self.ev_deref,
-            hir.HAddrOf: self.ev_addr_of,
-            hir.HRawAddr: self.ev_raw_addr,
-            hir.HMakeSlice: self.ev_make_slice,
-            hir.HSubslice: self.ev_subslice,
-            hir.HTupleLit: self.ev_tuple_lit,
-            hir.HArrayLit: self.ev_array_lit,
-            hir.HArrayRepeat: self.ev_array_repeat,
-            hir.HBitCast: self.ev_bit_cast,
-            hir.HMakeEnum: self.ev_make_enum,
-            hir.HErrWiden: self.ev_err_widen,
-            hir.HErrorName: self.ev_error_name,
-            hir.HMatch: self.ev_match,
-            hir.HIndexGet: self.ev_index_get,
-            hir.HSliceGet: self.ev_slice_get,
-            hir.HIntConvert: self.ev_int_convert,
-            hir.HCheckedArith: self.ev_checked_arith,
-            hir.HIntOp: self.ev_int_op,
-            hir.HCall: self.ev_call,
-            hir.HCallIndirect: self.ev_call_indirect,
-            hir.HBinary: self.ev_binary,
-            hir.HUnary: self.ev_unary,
-            hir.HCast: self.ev_cast,
-            hir.HCoerce: self.ev_coerce,
-            hir.HStructLit: self.ev_struct_lit,
-            hir.HBlock: self.ev_block,
-            hir.HIf: self.ev_if,
-            hir.HLoop: self.ev_loop,
-            hir.HWhile: self.ev_while,
-            hir.HFor: self.ev_for,
-            hir.HBreak: self.ev_break,
-            hir.HContinue: self.ev_continue,
-            hir.HReturn: self.ev_return,
-            hir.HStatic: self.ev_static,
-            hir.HComptimeBuiltin: self.ev_builtin,
-            hir.HTypeValue: self.ev_type_value,
-            hir.HTypeExpr: self.ev_type_expr,
-            hir.HTypeOp: self.ev_type_op,
-            hir.HDynCall: self.ev_dyn_call,
-            hir.HOpaque: self.ev_opaque,
-            hir.HMakeView: self.ev_view,
-            hir.HMakeLinearDyn: self.ev_view,
-            hir.HLinearDynView: self.ev_view,
-            hir.HCallView: self.ev_view,
-            hir.HViewConst: self.ev_view,
-            hir.HUpcast: self.ev_view,
-            hir.HReflect: self.ev_reflect,
-            hir.HUnrolled: self.ev_unrolled,
-            hir.HQuote: self.ev_quote,
-            hir.HMeta: self.ev_meta,
-            hir.HMetaValue: self.ev_meta_value,
-            hir.HIntrinsicCall: self.ev_intrinsic_call,
-        }
-        # The operations of `hir.HMeta` (phase 4e, decisions D-173, D-176).
-        self.meta_table: dict = {
-            "tokens.len": self.meta_tokens_len, "tokens.get": self.meta_tokens_get,
-            "tokens.slice": self.meta_tokens_slice, "tokens.concat": self.meta_tokens_concat,
-            "tokens.push": self.meta_tokens_push, "tokens.span": self.meta_tokens_span,
-            "tokens.parse": self.meta_tokens_parse, "tokens.to_text": self.meta_to_text,
-            "token.to_text": self.meta_to_text, "group.to_text": self.meta_to_text, "ast.to_text": self.meta_to_text,
-            "token.kind": self.meta_token_member, "token.text": self.meta_token_member,
-            "token.span": self.meta_token_member, "token.escaped": self.meta_token_member,
-            "group.delim": self.meta_group_member, "group.tokens": self.meta_group_member,
-            "group.span": self.meta_group_member, "span.line": self.meta_span_member,
-            "span.col": self.meta_span_member, "span.file": self.meta_span_member,
-            "ast.kind_of": self.meta_ast_member, "ast.children": self.meta_ast_member,
-            "ast.span": self.meta_ast_member, "ast.as_ident": self.meta_ast_member,
-            "ast.as_lit": self.meta_ast_member, "ast.as_call": self.meta_ast_member,
-            "ast.as_binary": self.meta_ast_member, "ast.as_field": self.meta_ast_member,
-            "ast.to_tokens": self.meta_ast_member, "meta.lit": self.meta_lit,
-            "meta.ast.lit": self.meta_ast_lit, "meta.ast.binary": self.meta_ast_binary,
-            "meta.ast.field": self.meta_ast_field, "meta.ident": self.meta_ident, "meta.gensym": self.meta_gensym,
-        }
-        self.binop_table: dict = {
-            "add": self.op_arith, "sub": self.op_arith, "mul": self.op_arith,
-            "add_wrap": self.op_wrap, "sub_wrap": self.op_wrap, "mul_wrap": self.op_wrap,
-            "div": self.op_div, "rem": self.op_div, "shl": self.op_shift, "shr": self.op_shift,
-            "and": self.op_bits, "or": self.op_bits, "xor": self.op_bits,
-            "eq": self.op_eq, "ne": self.op_eq, "lt": self.op_lt, "le": self.op_le, "gt": self.op_gt,
-            "ge": self.op_ge, "fadd": self.op_float, "fsub": self.op_float, "fmul": self.op_float,
-            "fdiv": self.op_float, "ptr_add": self.op_ptr, "ptr_sub": self.op_ptr,
-        }
+        # The dispatch tables are built once, below the class (an Evaluator
+        # is made for every top-level evaluation; phase 5e, D-253).
+        self.expr_table = EXPR_TABLE
+        self.meta_table = META_TABLE  # the operations of `hir.HMeta` (phase 4e, D-173, D-176)
+        self.binop_table = BINOP_TABLE
 
     # -- entry point ----------------------------------------------------------
 
@@ -877,6 +789,8 @@ class Evaluator:
         evaluated (the elements of a literal, the arguments of a call, the
         operands of a binary operator) toward the memory bound: the cells
         added (release them with ``unhold``), or -1 after C002."""
+        if isinstance(ty, T.IntType) or isinstance(ty, T.BoolType) or isinstance(ty, T.RangeType):
+            return 0  # one cell: nothing to hold (the common case, D-253)
         n = self.cells_of(ty)
         if n <= 1:
             return 0
@@ -1098,7 +1012,7 @@ class Evaluator:
                              help="the expressions open in all comptime calls together are bounded; recurse less "
                                   "deeply or loop instead (decisions D-141)")
         self.depth += 1
-        v = f(e)
+        v = f(self, e)
         self.depth -= 1
         return v
 
@@ -1763,7 +1677,7 @@ class Evaluator:
         f = self.binop_table.get(op)
         if f is None:
             return self.fail("C008", f"operator `{op}` cannot be evaluated at compile time", e.span, "not evaluable")
-        return f(e, op, a, b)
+        return f(self, e, op, a, b)
 
     def op_arith(self, e: hir.HBinary, op: str, a: object, b: object) -> object:
         assert isinstance(a, int) and isinstance(b, int)
@@ -2667,7 +2581,7 @@ class Evaluator:
         f = self.meta_table.get(e.op)
         if f is None:
             return self.fail("C008", f"`{e.op}` cannot be evaluated at compile time", e.span, "unknown operation")
-        return f(e, vals)
+        return f(self, e, vals)
 
     def meta_tokens_len(self, e: hir.HMeta, vals: list) -> object:
         t = vals[0]
@@ -3195,6 +3109,106 @@ class Evaluator:
 
 # ---------------------------------------------------------------------------
 # Bytes of plain data (`@bit_cast`, static data)
+
+
+# The interpreter's dispatch tables (``Evaluator.expr_table`` and friends):
+# from HIR class, `hir.HMeta` operation and binary operator to the method
+# that evaluates it, called as ``f(self, ...)``.
+
+EXPR_TABLE: dict = {
+    hir.HIntLit: Evaluator.ev_int_lit,
+    hir.HFloatLit: Evaluator.ev_float_lit,
+    hir.HBoolLit: Evaluator.ev_bool_lit,
+    hir.HNullLit: Evaluator.ev_null_lit,
+    hir.HStrLit: Evaluator.ev_str_lit,
+    hir.HVoidLit: Evaluator.ev_void_lit,
+    hir.HLocalRef: Evaluator.ev_local_ref,
+    hir.HFnRef: Evaluator.ev_fn_ref,
+    hir.HField: Evaluator.ev_field,
+    hir.HIndex: Evaluator.ev_index,
+    hir.HDeref: Evaluator.ev_deref,
+    hir.HAddrOf: Evaluator.ev_addr_of,
+    hir.HRawAddr: Evaluator.ev_raw_addr,
+    hir.HMakeSlice: Evaluator.ev_make_slice,
+    hir.HSubslice: Evaluator.ev_subslice,
+    hir.HTupleLit: Evaluator.ev_tuple_lit,
+    hir.HArrayLit: Evaluator.ev_array_lit,
+    hir.HArrayRepeat: Evaluator.ev_array_repeat,
+    hir.HBitCast: Evaluator.ev_bit_cast,
+    hir.HMakeEnum: Evaluator.ev_make_enum,
+    hir.HErrWiden: Evaluator.ev_err_widen,
+    hir.HErrorName: Evaluator.ev_error_name,
+    hir.HMatch: Evaluator.ev_match,
+    hir.HIndexGet: Evaluator.ev_index_get,
+    hir.HSliceGet: Evaluator.ev_slice_get,
+    hir.HIntConvert: Evaluator.ev_int_convert,
+    hir.HCheckedArith: Evaluator.ev_checked_arith,
+    hir.HIntOp: Evaluator.ev_int_op,
+    hir.HCall: Evaluator.ev_call,
+    hir.HCallIndirect: Evaluator.ev_call_indirect,
+    hir.HBinary: Evaluator.ev_binary,
+    hir.HUnary: Evaluator.ev_unary,
+    hir.HCast: Evaluator.ev_cast,
+    hir.HCoerce: Evaluator.ev_coerce,
+    hir.HStructLit: Evaluator.ev_struct_lit,
+    hir.HBlock: Evaluator.ev_block,
+    hir.HIf: Evaluator.ev_if,
+    hir.HLoop: Evaluator.ev_loop,
+    hir.HWhile: Evaluator.ev_while,
+    hir.HFor: Evaluator.ev_for,
+    hir.HBreak: Evaluator.ev_break,
+    hir.HContinue: Evaluator.ev_continue,
+    hir.HReturn: Evaluator.ev_return,
+    hir.HStatic: Evaluator.ev_static,
+    hir.HComptimeBuiltin: Evaluator.ev_builtin,
+    hir.HTypeValue: Evaluator.ev_type_value,
+    hir.HTypeExpr: Evaluator.ev_type_expr,
+    hir.HTypeOp: Evaluator.ev_type_op,
+    hir.HDynCall: Evaluator.ev_dyn_call,
+    hir.HOpaque: Evaluator.ev_opaque,
+    hir.HMakeView: Evaluator.ev_view,
+    hir.HMakeLinearDyn: Evaluator.ev_view,
+    hir.HLinearDynView: Evaluator.ev_view,
+    hir.HCallView: Evaluator.ev_view,
+    hir.HViewConst: Evaluator.ev_view,
+    hir.HUpcast: Evaluator.ev_view,
+    hir.HReflect: Evaluator.ev_reflect,
+    hir.HUnrolled: Evaluator.ev_unrolled,
+    hir.HQuote: Evaluator.ev_quote,
+    hir.HMeta: Evaluator.ev_meta,
+    hir.HMetaValue: Evaluator.ev_meta_value,
+    hir.HIntrinsicCall: Evaluator.ev_intrinsic_call,
+}
+
+META_TABLE: dict = {
+    "tokens.len": Evaluator.meta_tokens_len, "tokens.get": Evaluator.meta_tokens_get,
+    "tokens.slice": Evaluator.meta_tokens_slice, "tokens.concat": Evaluator.meta_tokens_concat,
+    "tokens.push": Evaluator.meta_tokens_push, "tokens.span": Evaluator.meta_tokens_span,
+    "tokens.parse": Evaluator.meta_tokens_parse, "tokens.to_text": Evaluator.meta_to_text,
+    "token.to_text": Evaluator.meta_to_text, "group.to_text": Evaluator.meta_to_text, "ast.to_text": Evaluator.meta_to_text,
+    "token.kind": Evaluator.meta_token_member, "token.text": Evaluator.meta_token_member,
+    "token.span": Evaluator.meta_token_member, "token.escaped": Evaluator.meta_token_member,
+    "group.delim": Evaluator.meta_group_member, "group.tokens": Evaluator.meta_group_member,
+    "group.span": Evaluator.meta_group_member, "span.line": Evaluator.meta_span_member,
+    "span.col": Evaluator.meta_span_member, "span.file": Evaluator.meta_span_member,
+    "ast.kind_of": Evaluator.meta_ast_member, "ast.children": Evaluator.meta_ast_member,
+    "ast.span": Evaluator.meta_ast_member, "ast.as_ident": Evaluator.meta_ast_member,
+    "ast.as_lit": Evaluator.meta_ast_member, "ast.as_call": Evaluator.meta_ast_member,
+    "ast.as_binary": Evaluator.meta_ast_member, "ast.as_field": Evaluator.meta_ast_member,
+    "ast.to_tokens": Evaluator.meta_ast_member, "meta.lit": Evaluator.meta_lit,
+    "meta.ast.lit": Evaluator.meta_ast_lit, "meta.ast.binary": Evaluator.meta_ast_binary,
+    "meta.ast.field": Evaluator.meta_ast_field, "meta.ident": Evaluator.meta_ident, "meta.gensym": Evaluator.meta_gensym,
+}
+
+BINOP_TABLE: dict = {
+    "add": Evaluator.op_arith, "sub": Evaluator.op_arith, "mul": Evaluator.op_arith,
+    "add_wrap": Evaluator.op_wrap, "sub_wrap": Evaluator.op_wrap, "mul_wrap": Evaluator.op_wrap,
+    "div": Evaluator.op_div, "rem": Evaluator.op_div, "shl": Evaluator.op_shift, "shr": Evaluator.op_shift,
+    "and": Evaluator.op_bits, "or": Evaluator.op_bits, "xor": Evaluator.op_bits,
+    "eq": Evaluator.op_eq, "ne": Evaluator.op_eq, "lt": Evaluator.op_lt, "le": Evaluator.op_le, "gt": Evaluator.op_gt,
+    "ge": Evaluator.op_ge, "fadd": Evaluator.op_float, "fsub": Evaluator.op_float, "fmul": Evaluator.op_float,
+    "fdiv": Evaluator.op_float, "ptr_add": Evaluator.op_ptr, "ptr_sub": Evaluator.op_ptr,
+}
 
 
 def contains_ptr(ty: T.Type) -> bool:
@@ -3839,8 +3853,17 @@ def type_link_text(t: T.Type) -> str:
 
 
 def link_spelling(text: str) -> str:
-    """``text`` with ``", "`` written ``","`` and any other space ``.``."""
-    return text.replace(", ", ",").replace(" ", ".")
+    """``text`` with ``", "`` written ``","``, any other space ``.`` and a
+    control character as ``\\xNN`` (as ``resolve.link_safe``; D-252)."""
+    t = text.replace(", ", ",").replace(" ", ".")
+    out: list[str] = []
+    for ch in t:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:
+            out.append("\\x%02x" % o)
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def canonical_text(v: object, ty: T.Type, keys: "TypeKeys | None" = None) -> str:
@@ -4013,6 +4036,31 @@ def display_text(v: object, ty: T.Type, limit: int = 8) -> str:
     return disp(v, ty, limit, budget, on_path)
 
 
+def quoted_text(text: str) -> str:
+    """``text`` as a string literal: ``\\n``, ``\\t``, ``\\0``, ``\\\\``,
+    ``\\"`` and ``\\x7f``-style escapes, so an instance name or a note
+    stays one line (phase 5e, decisions D-252)."""
+    out: list[str] = ["\""]
+    for ch in text:
+        o = ord(ch)
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif o == 0:
+            out.append("\\0")
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\"":
+            out.append("\\\"")
+        elif o < 0x20 or o == 0x7F:
+            out.append("\\x%02x" % o)
+        else:
+            out.append(ch)
+    out.append("\"")
+    return "".join(out)
+
+
 def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tuple, bool]) -> str:
     if budget[0] <= 0:
         return "..."
@@ -4039,7 +4087,7 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
         return "fn"
     if isinstance(ty, T.RefType) and isinstance(v, VRef):
         if v.obj.data is not None and len(v.path) == 0:
-            return "\"" + v.obj.data.decode("utf-8", errors="replace") + "\""
+            return quoted_text(v.obj.data.decode("utf-8", errors="replace"))
         key = (id(v.obj), v.path, -1, -1)
         if key in on_path:
             return "&..."
@@ -4049,7 +4097,7 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
         return text
     if isinstance(ty, T.SliceType) and isinstance(v, VSlice):
         if v.obj.data is not None:
-            return "\"" + v.obj.data[v.start:v.start + v.length].decode("utf-8", errors="replace") + "\""
+            return quoted_text(v.obj.data[v.start:v.start + v.length].decode("utf-8", errors="replace"))
         key = (id(v.obj), v.path, v.start, v.length)
         if key in on_path:
             return "[...]"

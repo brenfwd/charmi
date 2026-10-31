@@ -372,8 +372,18 @@ class StructLayout:
 def struct_type_name(st: T.StructType, index: int) -> str:
     """``index`` numbers the program's structs in ``Program.structs`` order
     (source order), so the module text depends only on the program, not on
-    what else the process compiled before (``uid`` is process-wide)."""
-    return f"struct.{st.name}.{index}"
+    what else the process compiled before (``uid`` is process-wide).  A
+    control character of the name (a string argument of an instance,
+    ``Formatted("a\\0b", ..)``) is written ``\\xNN``: LLVM's IR reader
+    cannot take a NUL in a type name (phase 5e, decisions D-252)."""
+    out: list[str] = []
+    for ch in st.name:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:
+            out.append("\\x%02x" % o)
+        else:
+            out.append(ch)
+    return "struct." + "".join(out) + "." + str(index)
 
 
 def normalize_int(value: int, bits: int) -> int:

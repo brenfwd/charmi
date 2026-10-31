@@ -1843,6 +1843,8 @@ def ast_kids(n: ast.Node) -> list:
         if n.elems is not None:
             for x in n.elems:
                 out.append(x)
+        if n.raw is not None:
+            out.append(n.raw)  # a raw `.{ ... }` (D-248)
         return out
     if isinstance(n, ast.Field):
         out.append(n.base)

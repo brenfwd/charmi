@@ -1,0 +1,710 @@
+// std.str: UTF-8 text (spec 7.5; phase 5e, decisions D-247).
+//
+// * `Str` is a free view of bytes that are always valid UTF-8: its field
+//   is private, so only std.str builds one (N008 elsewhere).
+// * `String` is a linear, growable UTF-8 buffer.  It stores the allocator
+//   it was made with in the read-only `pub alloc` field (like 5d's
+//   containers); only the constructors take one.  It is disposable
+//   (`deinit(self)`), and `clone` is its explicit copy.
+// * `StrBuf(N)` is a free, fixed-capacity, allocation-free UTF-8 buffer.
+// * The submodules: `std.str.utf8` (re-exported), `std.str.num` (numbers
+//   to text), `std.str.parse` (text to numbers) and `std.str.format`
+//   (the machinery of the `fmt` macro), with forwarders here for their
+//   items (D-103).
+// * `fmt("{} {:>8.3}", .{a, b})` is checked at compile time (C011) and is a
+//   lazy `Formatted` value (decisions D-252).
+//
+// Nothing here traps, and std/str has no `extern`: bytes are read through
+// `.get(i) ??` and `.slice(a, b) ??`.
+
+pub import std.str.utf8
+import std.str.num
+import std.str.parse
+import std.str.format
+import std.meta
+import std.collections
+import std.collections.List
+import std.mem
+import std.heap
+import std.io
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const OOM = mem.AllocError.OutOfMemory
+const Utf8Error = utf8.Utf8Error
+
+/// A type with its own `{}` form in `fmt`: `fn format(self: &Self, w: dyn
+/// io.Writer) io.IoError!void`.
+pub const Format = format.Format
+
+/// Comptime-checked formatting (spec 7.5): `fmt("{} = {:>8.3}", .{name,
+/// x})` checks the format string against the argument types at compile
+/// time (C011 at this call with a `fmt:` message otherwise) and is a lazy
+/// `format.Formatted` value with `write_to(w: dyn io.Writer)`, `len()`,
+/// `to_string(alloc)` and `append_to(&mut s)`.  Each argument is
+/// evaluated once, left to right, by value; pass a linear one as `&x`.
+/// Placeholders: `{}`, `{:?}` and `{:[[fill]align][+][0][width][.prec][type]}`
+/// with align `<` `>` `^` and type `x X b o e c ?`; `{{` / `}}` are braces.
+pub fn fmt(comptime f: []u8, comptime args: Tokens) Tokens {
+    // `.{ a, b, }` is the tuple `(a, b,)` and `.{}` is `{}` (D-248); the
+    // body is this small because it is checked once per call (D-253).
+    let spec = meta.lit(f)
+    quote {
+        {
+            let args = .{ $args }
+            comptime if not format.check($spec, @type_of(args)) { @compile_error(format.why($spec, @type_of(args))) }
+            format.Formatted($spec, @type_of(args)).new(args)
+        }
+    }
+}
+
+/// A `push_char` of a value that is not a Unicode scalar.
+pub const CharError = enum { NotScalar(u32) }
+
+// -- Str ---------------------------------------------------------------------------
+
+/// A view of valid UTF-8 bytes.
+pub const Str = struct {
+    b: []u8,
+
+    /// Validates `b` and borrows it.
+    pub fn from_utf8(b: []u8) Utf8Error!Str {
+        utf8.validate(b)?
+        Ok(Str { b: b })
+    }
+
+    /// A `Str` of comptime bytes, validated at compile time (C011
+    /// otherwise).
+    pub fn lit(comptime s: []u8) Str {
+        comptime if not valid(s) {
+            @compile_error("Str.lit: the bytes are not valid UTF-8")
+        }
+        Str { b: s }
+    }
+
+    /// The empty string.
+    pub fn empty() Str { Str { b: "" } }
+
+    /// Itself (as `String.as_str` and `StrBuf.as_str`).
+    pub fn as_str(self: &Self) Str { *self }
+
+    /// `Format`: the text.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void { w.write_all(self.b) }
+
+    /// The bytes.
+    pub fn bytes(self: Str) []u8 { self.b }
+    /// The length in bytes.
+    pub fn len(self: Str) usize { self.b.len }
+    /// True when there is no byte.
+    pub fn is_empty(self: Str) bool { self.b.len == 0 }
+
+    /// True at 0, at the end, and at the start of every encoded char.
+    pub fn is_char_boundary(self: Str, i: usize) bool {
+        if i == self.b.len { return true }
+        let x = *(self.b.get(i) ?? return false)
+        not utf8.is_continuation(x)
+    }
+
+    /// The bytes `a..b`; None unless `a <= b <= len` are boundaries.
+    pub fn slice(self: Str, a: usize, b: usize) ?Str {
+        if not self.is_char_boundary(a) or not self.is_char_boundary(b) { return None }
+        let s = self.b.slice(a, b) ?? return None
+        Some(Str { b: s })
+    }
+
+    /// The two halves at byte `i` (a boundary).
+    pub fn split_at(self: Str, i: usize) ?(Str, Str) {
+        let x = self.slice(0, i) ?? return None
+        let y = self.slice(i, self.b.len) ?? return None
+        Some((x, y))
+    }
+
+    /// The scalar at byte `i` and its encoded length.
+    pub fn char_at(self: Str, i: usize) ?(u32, usize) { utf8.decode(self.b, i) }
+
+    /// The `n`th scalar (O(n)).
+    pub fn nth_char(self: Str, n: usize) ?u32 {
+        var k: usize = 0
+        var it = self.chars()
+        loop {
+            let c = it.next() ?? return None
+            if k == n { return Some(c) }
+            k = k +% 1  // k < len
+        }
+    }
+
+    /// The number of scalars (O(n)).
+    pub fn char_count(self: Str) usize {
+        var k: usize = 0
+        for i in 0..self.b.len {
+            let x = *(self.b.get(i) ?? return k)
+            if not utf8.is_continuation(x) { k = k +% 1 }  // k <= len
+        }
+        k
+    }
+
+    /// The length in UTF-16 code units.
+    pub fn utf16_len(self: Str) usize {
+        var k: usize = 0
+        var it = self.chars()
+        loop {
+            let c = it.next() ?? return k
+            // Each scalar is at least as many bytes as UTF-16 units.
+            if c >= 0x10000 { k = k +% 2 } else { k = k +% 1 }
+        }
+    }
+
+    /// The scalars.
+    pub fn chars(self: Str) Chars { Chars { b: self.b, i: 0 } }
+    /// The scalars with their byte offsets.
+    pub fn char_indices(self: Str) CharIndices { CharIndices { b: self.b, i: 0 } }
+    /// The lines (split at `\n`, one trailing `\r` dropped).
+    pub fn lines(self: Str) Lines { Lines { b: self.b, i: 0, done: false } }
+    /// The pieces between occurrences of the scalar `sep`.
+    pub fn split(self: Str, sep: u32) Split { Split { b: self.b, i: 0, sep: sep, done: false } }
+
+    /// The byte offset of the first occurrence of `needle`.
+    pub fn find(self: Str, needle: Str) ?usize { find_bytes(self.b, needle.b) }
+
+    /// The byte offset of the last occurrence of `needle`.
+    pub fn rfind(self: Str, needle: Str) ?usize {
+        if needle.b.len > self.b.len { return None }
+        var i = self.b.len - needle.b.len
+        loop {
+            let w = self.b.slice(i, i +% needle.b.len) ?? return None
+            if mem.eql(u8, w, needle.b) { return Some(i) }
+            if i == 0 { return None }
+            i = i - 1
+        }
+    }
+
+    /// The text before and after the first `sep`.
+    pub fn split_once(self: Str, sep: Str) ?(Str, Str) {
+        let i = self.find(sep) ?? return None
+        let a = self.b.slice(0, i) ?? return None
+        let b = self.b.slice(i +% sep.b.len, self.b.len) ?? return None
+        Some((Str { b: a }, Str { b: b }))
+    }
+
+    /// True when the text begins with `p`.
+    pub fn starts_with(self: Str, p: Str) bool { mem.starts_with(u8, self.b, p.b) }
+    /// True when the text ends with `p`.
+    pub fn ends_with(self: Str, p: Str) bool { mem.ends_with(u8, self.b, p.b) }
+
+    /// The rest after the prefix `p`.
+    pub fn strip_prefix(self: Str, p: Str) ?Str {
+        if not self.starts_with(p) { return None }
+        Some(Str { b: self.b.slice(p.b.len, self.b.len) ?? return None })
+    }
+
+    /// The text before the suffix `p`.
+    pub fn strip_suffix(self: Str, p: Str) ?Str {
+        if not self.ends_with(p) { return None }
+        Some(Str { b: self.b.slice(0, self.b.len -% p.b.len) ?? return None })
+    }
+
+    /// Without leading and trailing Unicode White_Space.
+    pub fn trim(self: Str) Str { self.trim_start().trim_end() }
+
+    /// Without leading Unicode White_Space.
+    pub fn trim_start(self: Str) Str {
+        var i: usize = 0
+        loop {
+            let (c, n) = utf8.decode(self.b, i) ?? break
+            if not is_white_space(c) { break }
+            i = i +% n
+        }
+        Str { b: self.b.slice(i, self.b.len) ?? self.b }
+    }
+
+    /// Without trailing Unicode White_Space.
+    pub fn trim_end(self: Str) Str {
+        var end = self.b.len
+        loop {
+            if end == 0 { break }
+            // Back to the start of the last scalar.
+            var s = end - 1
+            while s > 0 and utf8.is_continuation(byte_at(self.b, s)) { s = s - 1 }
+            let (c, _) = utf8.decode(self.b, s) ?? break
+            if not is_white_space(c) { break }
+            end = s
+        }
+        Str { b: self.b.slice(0, end) ?? self.b }
+    }
+
+    /// True when every byte is ASCII.
+    pub fn is_ascii(self: Str) bool {
+        for x in self.b { if x >= 0x80 { return false } }
+        true
+    }
+
+    /// Bytewise (= code point order) comparison.
+    pub fn eq(self: &Self, other: &Self) bool { mem.eql(u8, self.b, other.b) }
+    /// The same bytes (5d's `Hashable` spelling of `eq`).
+    pub fn eql(self: &Self, other: &Self) bool { mem.eql(u8, self.b, other.b) }
+    /// Before `other` in byte (= code point) order (5d's `Ordered`).
+    pub fn less(self: &Self, other: &Self) bool { bytes_less(self.b, other.b) }
+    /// The hash of the bytes (equal to `String.hash` of the same text).
+    pub fn hash(self: &Self) u64 { collections.hash_key([]u8, &self.b) }
+}
+
+fn bytes_less(a: []u8, b: []u8) bool {
+    match mem.compare(u8, a, b) {
+        mem.Order.Less => true,
+        _ => false,
+    }
+}
+
+fn find_bytes(h: []u8, n: []u8) ?usize {
+    if n.len > h.len { return None }
+    var i: usize = 0
+    while i +% n.len <= h.len {
+        let w = h.slice(i, i +% n.len) ?? return None
+        if mem.eql(u8, w, n) { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+// True for comptime bytes that are UTF-8.
+fn valid(comptime s: []u8) bool {
+    match utf8.validate(s) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// Unicode White_Space (25 code points).
+const WHITE_SPACE: [25]u32 = [
+    0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003,
+    0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+]
+
+fn is_white_space(c: u32) bool {
+    for w in WHITE_SPACE { if w == c { return true } }
+    false
+}
+
+/// `b` without leading and trailing ASCII whitespace (spec 2's
+/// `input |> trim(_)`).
+pub fn trim(b: []u8) []u8 {
+    var a: usize = 0
+    var e = b.len
+    while a < e and parse.is_ascii_whitespace(byte_at(b, a) as u32) { a = a +% 1 }
+    while e > a and parse.is_ascii_whitespace(byte_at(b, e -% 1) as u32) { e = e -% 1 }
+    b.slice(a, e) ?? b
+}
+
+/// The scalars of a `Str`.
+pub const Chars = struct {
+    b: []u8,
+    i: usize,
+    /// The next scalar.
+    pub fn next(self: &mut Self) ?u32 {
+        let (c, n) = utf8.decode(self.b, self.i) ?? return None
+        self.i = self.i +% n
+        Some(c)
+    }
+}
+
+/// The scalars of a `Str` with their byte offsets.
+pub const CharIndices = struct {
+    b: []u8,
+    i: usize,
+    /// The next byte offset and scalar.
+    pub fn next(self: &mut Self) ?(usize, u32) {
+        let at = self.i
+        let (c, n) = utf8.decode(self.b, at) ?? return None
+        self.i = at +% n
+        Some((at, c))
+    }
+}
+
+/// The lines of a `Str`.
+pub const Lines = struct {
+    b: []u8,
+    i: usize,
+    done: bool,
+    /// The next piece.
+    pub fn next(self: &mut Self) ?Str {
+        if self.done or self.i >= self.b.len { return None }
+        let start = self.i
+        var j = start
+        while j < self.b.len and byte_at(self.b, j) != 10 { j = j +% 1 }
+        var end = j
+        if end > start and *(self.b.get(end -% 1) ?? return None) == 13 { end = end -% 1 }
+        self.i = j +% 1
+        Some(Str { b: self.b.slice(start, end) ?? return None })
+    }
+}
+
+/// The pieces of a `Str` between occurrences of a scalar.
+pub const Split = struct {
+    b: []u8,
+    i: usize,
+    sep: u32,
+    done: bool,
+    /// The next piece.
+    pub fn next(self: &mut Self) ?Str {
+        if self.done { return None }
+        let start = self.i
+        var j = start
+        loop {
+            match utf8.decode(self.b, j) {
+                Some((c, n)) => {
+                    if c == self.sep {
+                        self.i = j +% n
+                        return Some(Str { b: self.b.slice(start, j) ?? return None })
+                    }
+                    j = j +% n
+                },
+                None => {
+                    self.done = true
+                    return Some(Str { b: self.b.slice(start, self.b.len) ?? return None })
+                },
+            }
+        }
+    }
+}
+
+// -- String ------------------------------------------------------------------------
+
+/// A growable, heap-allocated UTF-8 string.
+pub const String = linear struct {
+    pub alloc: Allocator,
+    bytes: List(u8),
+
+    const OWNS_POINTEE: bool = true
+
+    /// Released by `deinit()` (`mem.Deinit`).
+    pub const DISPOSABLE: bool = true
+
+    /// An empty string over `alloc`; allocates nothing.
+    pub fn new(alloc: Allocator) String { String { alloc: alloc, bytes: List(u8).init(alloc) } }
+
+    /// An empty string with room for `n` bytes.
+    pub fn with_capacity(alloc: Allocator, n: usize) AllocError!String {
+        Ok(String { alloc: alloc, bytes: List(u8).with_capacity(alloc, n)? })
+    }
+
+    /// A copy of `s`.
+    pub fn from(alloc: Allocator, s: Str) AllocError!String {
+        var out = String.new(alloc)
+        match out.bytes.extend_from_slice(s.b) {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// A copy of comptime bytes, validated at compile time (C011
+    /// otherwise).
+    pub fn lit(alloc: Allocator, comptime s: []u8) AllocError!String {
+        comptime if not valid(s) {
+            @compile_error("String.lit: the bytes are not valid UTF-8")
+        }
+        var out = String.new(alloc)
+        match out.bytes.extend_from_slice(s) {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// A copy of `b` when it is UTF-8.
+    pub fn from_utf8(alloc: Allocator, b: []u8) !String {
+        utf8.validate(b)?
+        var out = String.new(alloc)
+        match out.bytes.extend_from_slice(b) {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Takes over `b` (no copy) when it is UTF-8; else hands it back.
+    pub fn from_list(b: List(u8)) (Utf8Error, List(u8))!String {
+        match utf8.validate(b.as_slice()) {
+            Ok(_) => {},
+            Err(e) => return Err((e, b)),
+        }
+        let a = b.alloc
+        Ok(String { alloc: a, bytes: b })
+    }
+
+    /// The bytes as a list (no copy).
+    pub fn into_list(self: String) List(u8) {
+        let String { alloc: _, bytes } = self
+        bytes
+    }
+
+    /// Frees the bytes.
+    pub fn deinit(self: String) void {
+        let String { alloc: _, bytes } = self
+        bytes.deinit()
+    }
+
+    /// A copy, from the stored allocator.
+    pub fn clone(self: &Self) AllocError!String {
+        Ok(String { alloc: self.alloc, bytes: self.bytes.clone()? })
+    }
+
+    /// The text (a view of `self`).
+    pub fn as_str(self: &Self) Str { Str { b: self.bytes.as_slice() } }
+    /// `Format`: the text.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void { w.write_all(self.bytes.as_slice()) }
+    /// The bytes (a view of `self`).
+    pub fn as_bytes(self: &Self) []u8 { self.bytes.as_slice() }
+    /// The length in bytes.
+    pub fn len(self: &Self) usize { self.bytes.len() }
+    /// The bytes it can hold before growing.
+    pub fn capacity(self: &Self) usize { self.bytes.capacity() }
+    /// True when there is no byte.
+    pub fn is_empty(self: &Self) bool { self.bytes.is_empty() }
+
+    /// Room for `n` more bytes; on `Err` nothing changed.
+    pub fn reserve(self: &mut Self, n: usize) AllocError!void { self.bytes.reserve(n) }
+
+    /// Appends `s`; on `Err` nothing changed.
+    pub fn push_str(self: &mut Self, s: Str) AllocError!void { self.bytes.extend_from_slice(s.b) }
+
+    /// Appends the scalar `c`.
+    pub fn push_char(self: &mut Self, c: u32) !void {
+        var tmp: [4]u8 = [0u8] ** 4
+        let e = utf8.encode(c, &mut tmp) ?? return Err(CharError.NotScalar(c))
+        self.bytes.extend_from_slice(e)?
+        Ok({})
+    }
+
+    /// Removes and returns the last scalar.
+    pub fn pop(self: &mut Self) ?u32 {
+        let n = self.bytes.len()
+        if n == 0 { return None }
+        var s = n - 1
+        while s > 0 and utf8.is_continuation(*(self.bytes.get(s) ?? return None)) { s = s - 1 }
+        let (c, _) = utf8.decode(self.bytes.as_slice(), s) ?? return None
+        self.bytes.truncate(s)
+        Some(c)
+    }
+
+    /// Keeps the first `n` bytes; None (unchanged) unless `n` is a
+    /// boundary.
+    pub fn truncate(self: &mut Self, n: usize) ?void {
+        if not self.as_str().is_char_boundary(n) { return None }
+        self.bytes.truncate(n)
+        Some({})
+    }
+
+    /// Removes every byte (keeps the capacity).
+    pub fn clear(self: &mut Self) void { self.bytes.clear() }
+
+    /// The same text as `s`.
+    pub fn eql_str(self: &Self, s: Str) bool { mem.eql(u8, self.bytes.as_slice(), s.b) }
+    /// The same text (5a's `HasEq`).
+    pub fn eq(self: &Self, other: &Self) bool { mem.eql(u8, self.bytes.as_slice(), other.bytes.as_slice()) }
+    /// The same text (5d's `Hashable`).
+    pub fn eql(self: &Self, other: &Self) bool { mem.eql(u8, self.bytes.as_slice(), other.bytes.as_slice()) }
+    /// Before `other` in byte (= code point) order (5d's `Ordered`).
+    pub fn less(self: &Self, other: &Self) bool { bytes_less(self.bytes.as_slice(), other.bytes.as_slice()) }
+    /// The hash of the bytes (equal to `Str.hash` of the same text).
+    pub fn hash(self: &Self) u64 {
+        let b = self.bytes.as_slice()
+        collections.hash_key([]u8, &b)
+    }
+}
+
+// -- StrBuf ------------------------------------------------------------------------
+
+/// A fixed-capacity, allocation-free UTF-8 buffer of `N` bytes.
+pub fn StrBuf(comptime N: usize) type {
+    return struct {
+        data: [N]u8,
+        len: usize,
+
+        const Self = @This()
+
+        /// An empty buffer.
+        pub fn new() Self { Self { data: [0u8] ** N, len: 0 } }
+
+        /// The text.
+        pub fn as_str(self: &Self) Str {
+            let all: []u8 = &self.data
+            Str { b: all.slice(0, self.len) ?? "" }
+        }
+
+        /// Appends `s`; None (unchanged) when it does not fit.
+        pub fn push_str(self: &mut Self, s: Str) ?void {
+            let start = self.len
+            let end = start.checked_add(s.b.len) ?? return None
+            if end > N { return None }
+            let all: []mut u8 = &mut self.data
+            let dst = all.slice_mut(start, end) ?? return None
+            match mem.copy(u8, dst, s.b) { Ok(_) => {}, Err(_) => return None }
+            self.len = end
+            Some({})
+        }
+
+        /// Appends the scalar `c`; None (unchanged) when full or not a
+        /// scalar.
+        pub fn push_char(self: &mut Self, c: u32) ?void {
+            var tmp: [4]u8 = [0u8] ** 4
+            let e = utf8.encode(c, &mut tmp) ?? return None
+            self.push_str(Str { b: e })
+        }
+
+        /// Empties the buffer.
+        pub fn clear(self: &mut Self) void { self.len = 0 }
+
+        /// `Format`: the text.
+        pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void { w.write_all(self.as_str().b) }
+
+        /// `io.Writer`: takes the longest prefix of whole UTF-8 sequences
+        /// that fits; `Short` when none fits or the bytes are not UTF-8.
+        pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+            let room = N -% self.len  // len <= N
+            var take: usize = 0
+            loop {
+                match utf8.decode(buf, take) {
+                    Some((_, n)) => {
+                        if take +% n > room { break }
+                        take = take +% n
+                    },
+                    None => break,
+                }
+            }
+            if take == 0 and buf.len > 0 { return Err(io.IoError.Short) }
+            let part = buf.slice(0, take) ?? return Err(io.IoError.Short)
+            self.push_str(Str { b: part }) ?? return Err(io.IoError.Short)
+            Ok(take)
+        }
+
+        /// `io.Writer`: nothing to flush.
+        pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+    }
+}
+
+// -- forwarders (D-103) ------------------------------------------------------------
+
+/// The buffer size `fmt_int` needs.
+pub const INT_BUF: usize = num.INT_BUF
+
+/// `x` in decimal; the result borrows `buf`.
+pub fn fmt_u64(buf: &mut [20]u8, x: u64) []u8 { num.fmt_u64(buf, x) }
+
+/// `x` in `radix`; see `std.str.num.fmt_int`.
+pub fn fmt_int(comptime T: type, buf: &mut [num.INT_BUF]u8, x: T, radix: Range(u32, 2, 37), upper: bool) []u8 {
+    num.fmt_int(T, buf, x, radix, upper)
+}
+
+/// The buffer size `fmt_f64` / `fmt_f32` need.
+pub const F64_BUF: usize = num.F64_BUF
+/// The buffer size `fmt_f64_fixed` / `fmt_f64_exp` need.
+pub const F64_FIXED_BUF: usize = num.F64_FIXED_BUF
+
+/// The shortest text that reads back as `x`; see `std.str.num.fmt_f64`.
+pub fn fmt_f64(buf: &mut [num.F64_BUF]u8, x: f64) []u8 { num.fmt_f64(buf, x) }
+/// The shortest text that reads back as the `f32` `x`.
+pub fn fmt_f32(buf: &mut [num.F64_BUF]u8, x: f32) []u8 { num.fmt_f32(buf, x) }
+/// `x` with `prec` decimals, correctly rounded.
+pub fn fmt_f64_fixed(buf: &mut [num.F64_FIXED_BUF]u8, x: f64, prec: Range(u32, 0, 65)) []u8 {
+    num.fmt_f64_fixed(buf, x, prec)
+}
+/// `x` in scientific notation with `prec` digits after the point.
+pub fn fmt_f64_exp(buf: &mut [num.F64_FIXED_BUF]u8, x: f64, prec: Range(u32, 0, 65)) []u8 {
+    num.fmt_f64_exp(buf, x, prec)
+}
+/// `s` as the nearest `f64`; see `std.str.parse.parse_f64`.
+pub fn parse_f64(s: []u8) ?f64 { parse.parse_f64(s) }
+/// `s` as the nearest `f32`.
+pub fn parse_f32(s: []u8) ?f32 { parse.parse_f32(s) }
+
+/// `s` as a `T` in `radix`; see `std.str.parse.parse`.
+pub fn parse_t(comptime T: type, s: []u8, radix: Range(u32, 2, 37)) ?T { parse.parse(T, s, radix) }
+/// `s` as an `i64` (spec 2's `parse_int(_, 10)?`).
+pub fn parse_int(s: []u8, radix: Range(u32, 2, 37)) ?i64 { parse.parse_int(s, radix) }
+/// `s` as a `u64`.
+pub fn parse_uint(s: []u8, radix: Range(u32, 2, 37)) ?u64 { parse.parse_uint(s, radix) }
+/// `true` or `false` exactly.
+pub fn parse_bool(s: []u8) ?bool { parse.parse_bool(s) }
+
+// -- tests -------------------------------------------------------------------------
+
+test "str views" {
+    let s = Str.lit("h\u{e9}llo, \u{4e16}")
+    testing.expect_msg(s.len() == 11 and s.char_count() == 8, "v1")?
+    testing.expect_msg(s.slice(0, 2).is_none() and s.slice(0, 3).is_some(), "v2")?
+    testing.expect_msg(s.char_at(2).is_none(), "v3")?
+    let (c, n) = s.char_at(1) ?? return Err(testing.fail("char_at"))
+    testing.expect_msg(c == 0xE9 and n == 2, "v4")?
+    testing.expect_msg((s.nth_char(7) ?? 0) == 0x4E16, "v5")?
+    let (a, b) = s.split_once(Str.lit(", ")) ?? return Err(testing.fail("split_once"))
+    testing.expect_msg(a.eq(&Str.lit("h\u{e9}llo")) and b.len() == 3, "v6")?
+    testing.expect_msg(Str.lit("  x \u{3000}").trim().len() == 1, "v7")?
+    testing.expect_msg(trim(" \t ab \n").len == 2, "v8")?
+    testing.expect_msg((Str.lit("abcabc").rfind(Str.lit("bc")) ?? 0) == 4, "v9")?
+}
+
+test "str iterators" {
+    var k: usize = 0
+    for line in Str.lit("a\r\nbb\nccc").lines() { k = k +% line.len() }
+    testing.expect(k == 6)?
+    var parts: usize = 0
+    for _ in Str.lit("a,b,,c").split(44) { parts = parts +% 1 }
+    testing.expect(parts == 4)?
+    var last: usize = 0
+    for (i, _) in Str.lit("a\u{e9}b").char_indices() { last = i }
+    testing.expect(last == 3)?
+}
+
+test "string" {
+    var gpa = heap.Gpa.init(heap.page())?
+    let r = string_test(&gpa)
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn string_test(gpa: &heap.Gpa) !void {
+    var s = String.from(gpa.allocator(), Str.lit("ab"))?
+    let r = string_ops(&mut s)
+    s.deinit()
+    r
+}
+
+fn string_ops(s: &mut String) !void {
+    s.push_char(0x1F600)?
+    testing.expect(s.len() == 6)?
+    testing.expect(match s.push_char(0xD800) { Err(_) => true, Ok(_) => false })?
+    testing.expect((s.pop() ?? 0) == 0x1F600)?
+    s.push_str(Str.lit("\u{e9}"))?
+    testing.expect(s.truncate(3).is_none() and s.truncate(2).is_some())?
+    testing.expect(s.eql_str(Str.lit("ab")))?
+    var t = s.clone()?
+    let same = t.eq(s) and t.hash() == Str.lit("ab").hash()
+    t.deinit()
+    testing.expect(same)?
+    Ok({})
+}
+
+test "strbuf" {
+    var b = StrBuf(4).new()
+    testing.expect(b.push_str(Str.lit("ab")).is_some())?
+    testing.expect(b.push_char(0x4E16).is_none())?
+    testing.expect(match b.write("\u{e9}\u{e9}") { Ok(n) => n == 2, Err(_) => false })?
+    testing.expect(match b.write("x") { Err(io.IoError.Short) => true, _ => false })?
+    testing.expect(b.as_str().len() == 4)?
+}
+
+// The byte at `i` (0 past the end).
+fn byte_at(b: []u8, i: usize) u8 { *(b.get(i) ?? return 0) }

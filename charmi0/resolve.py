@@ -813,8 +813,24 @@ def link_name(sym: Symbol) -> str:
     # u8).swap`); link names spell it without spaces (decisions D-147).
     if sym.link_qual is not None:
         qual = sym.link_qual  # a `gensym` name or a member of its type (phase 4f, D-185)
-    qual = qual.replace(", ", ",").replace(" ", ".")
-    return "charmi." + prefix + qual
+    return "charmi." + prefix + link_safe(qual)
+
+
+def link_safe(text: str) -> str:
+    """``text`` as link names spell it: ``", "`` as ``","``, any other space
+    as ``.``, and a control character (from a string argument of an
+    instance, ``Formatted("a\\n", ..)``) as ``\\xNN``,
+    so every symbol is one printable line LLVM's frame-size report can
+    name (phase 5e, decisions D-252)."""
+    t = text.replace(", ", ",").replace(" ", ".")
+    out: list[str] = []
+    for ch in t:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F:
+            out.append("\\x%02x" % o)
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def default_stdlib() -> str:

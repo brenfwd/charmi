@@ -285,6 +285,7 @@ ERROR_CODES: dict[str, str] = {
     # repetition naming no slice or over slices of different lengths, and
     # `std.meta.lit` of a value with no literal.
     "M004": "invalid `quote` splice",
+    "M005": "a macro call with a brace argument used as a value in comptime code (it is not expanded there)",
     # Driver
     "D001": "cannot read input file",
     "D002": "linker or LLVM failure",
@@ -297,7 +298,7 @@ ERROR_CODES: dict[str, str] = {
 # Codes reported as warnings (``Diagnostics.warning``); every other code is
 # an error.  Warnings never fail a build and do not count towards MAX_ERRORS
 # (decisions D-106).
-WARNING_CODES: set[str] = {"N013"}
+WARNING_CODES: set[str] = {"N013", "M005"}
 
 MAX_ERRORS = 50
 

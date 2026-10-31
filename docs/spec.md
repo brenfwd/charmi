@@ -560,7 +560,7 @@ extern "c" {
 | `std.mem` | `Allocator`, `copy`, `set`, `eql`, `Box(T)`, `leak` (unsafe), `swap`, `replace` (returns old value), `Deinit`, `disposable`, `dispose` |
 | `std.heap` | page allocator, `Arena`, `Gpa`, `FixedBuffer` |
 | `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs); plain / `try_` ownership pairs (`push` / `try_push`), `deinit` of disposable elements, `drain` for the rest, `sort` / `sort_unstable` / `sort_by`, `from_slice`, `Map.entry` |
-| `std.str` | UTF-8 `String` (linear, owns buffer), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T` |
+| `std.str` | UTF-8 `String` (linear, owns buffer; stores its allocator at creation: `String.from(alloc, s)?`, `String.lit(alloc, "..")?`, released by `deinit()`), `Str` (a validated UTF-8 view), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T`; `Map(String, V)` looks up borrowed keys with `get_str` / `get_str_mut` / `entry_str` (decisions D-247) |
 | `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
 | `std.fs` | `File` (linear; `close(self) !void`), directories, paths |
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
@@ -1004,7 +1004,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 
 - [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`, `std.mem.Deinit` / `disposable` / `dispose`.
 - [x] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values), plain / `try_` ownership pairs, `deinit` of disposable elements, sort, `Map.entry`.
-- [ ] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
+- [x] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
 - [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
 - [x] `std.testing` with `test` blocks and `charmi0 test`.
 - [ ] `std.math`, `std.hash` (SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5).

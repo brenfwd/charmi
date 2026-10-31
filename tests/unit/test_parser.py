@@ -1291,6 +1291,29 @@ class RawGroupParseTests(unittest.TestCase):
         self.assertEqual(codes(diags), [("S006", 1)])  # ordinary tokens: rule 6 is for argument groups
         self.assertEqual(body(self, "make { 1 }"), "(block make (tail (block (tail 1))))")
 
+    def test_dot_tuple_arguments_keep_their_group(self):
+        # phase 5e (D-248): `.{a, b}` as a whole argument is a tuple reading
+        # plus the raw group a `comptime Tokens` parameter takes
+        e = expr("f(.{a, b + 1,})")
+        assert isinstance(e, ast.Call)
+        d = e.args[0]
+        assert isinstance(d, ast.DotName) and d.elems is not None and d.raw is not None
+        self.assertEqual([sexp(x) for x in d.elems], ["a", "(+ b 1)"])
+        self.assertFalse(d.bad)
+        self.assertEqual([t.text for t in d.raw.tokens], ["a", ",", "b", "+", "1", ","])
+        # a tuple reading that does not parse keeps its errors silently
+        e2 = expr("f(.{a +})")
+        assert isinstance(e2, ast.Call)
+        d2 = e2.args[0]
+        assert isinstance(d2, ast.DotName) and d2.raw is not None
+        self.assertTrue(d2.bad)
+        self.assertEqual(d2.elems, [])
+        self.assertTrue(len(d2.raw.errors) > 0)
+        # outside an argument position it is an ordinary tuple
+        e3 = expr("(.{a})")
+        assert isinstance(e3, ast.Paren) and isinstance(e3.inner, ast.DotName)
+        self.assertIsNone(e3.inner.raw)
+
     def test_block_parse_is_kept_for_the_block_reading(self):
         e = expr("f({ let y = 1\n y })")
         assert isinstance(e, ast.Call) and isinstance(e.args[0], ast.RawGroup)

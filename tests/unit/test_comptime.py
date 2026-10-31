@@ -587,6 +587,17 @@ class ReviewFixTests(ComptimeTestCase):
         self.assertEqual(self.codes("const X: &u32 = {\n    let r: &u32 = {\n        let x: u32 = 7\n"
                                     "        &x\n    }\n    r\n}\n"), [("B003", 5)])
 
+    def test_borrow_free_comptime_code_skips_the_checkers_only_when_safe(self):
+        # Decisions D-253: code the checkers cannot fault is not lowered for
+        # them; a `&mut`, a linear value or an address taken keeps the checks.
+        self.assertTrue(sema.borrow_free_comptime(hir.HIntLit(T.I32, None, 1)))
+        self.assertEqual(self.codes("fn twice(r: &mut u32) comptime_int {\n    let a = r\n    let b = r\n"
+                                    "    0\n}\n"), [("L002", 3)])
+        self.assertEqual(self.codes("const Tok = linear struct { v: u32 }\nfn mk() Tok { Tok { v: 1 } }\n"
+                                    "fn g() comptime_int {\n    let t = mk()\n    0\n}\n"), [("L001", 6)])
+        self.assertEqual(self.text_of("fn sq(x: u32) (u32, comptime_int) {\n    let y = x * x\n    (y, 0)\n}\n"
+                                      "const A: u32 = sq(7).0\n", "A"), "49")
+
     def test_big_endian_targets_are_rejected(self):
         tmp = tempfile.mkdtemp(prefix="charmi0-ct-")
         self.addCleanup(shutil.rmtree, tmp, True)

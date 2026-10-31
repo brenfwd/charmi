@@ -408,6 +408,15 @@ class RawGroupTests(unittest.TestCase):
         self.assertEqual(self.shape("packet { a: B }"), ["packet", "{", "a", ":", "B", "}"])
         self.assertEqual(self.shape("m.n { a }"), ["m", ".", "n", "{", "a", "}"])
 
+    def test_dot_brace_arguments(self):
+        # `.{ ... }` as a whole call argument is raw too (phase 5e, D-248),
+        # so a `comptime Tokens` parameter can take it; elsewhere it is not
+        self.assertEqual(self.shape('fmt("{}", .{a, b})'), ["fmt", "(", '"{}"', ",", ".", ["a", ",", "b"], ")"])
+        self.assertEqual(self.shape("f(.{})"), ["f", "(", ".", [], ")"])
+        self.assertEqual(self.shape("let t = .{a, b}"), ["let", "t", "=", ".", "{", "a", ",", "b", "}"])
+        self.assertEqual(self.shape("(a, .{ b })"), ["(", "a", ",", ".", "{", "b", "}", ")"])
+        self.assertEqual(self.shape("f(x.{ b })"), ["f", "(", "x", ".", "{", "b", "}", ")"])
+
     def test_never_a_group(self):
         # heads, fn and closure bodies, a `(` that is no call, a `{` on the next line
         self.assertEqual(self.shape("if f() { a }"), ["if", "f", "(", ")", "{", "a", "}"])

@@ -23,6 +23,7 @@ import std.mem
 import std.heap
 import std.testing
 import std.hash.fxhash
+import std.str
 
 const Allocator = mem.Allocator
 const AllocError = mem.AllocError
@@ -1799,6 +1800,34 @@ pub fn Map(comptime K: type, comptime V: type) type {
             None
         }
 
+        // `find` for a borrowed `str.Str` key (K = `str.String` only).
+        fn find_str(self: &Self, k: str.Str, h: u64) ?usize {
+            comptime if K != str.String {
+                return None
+            } else {
+                if self.cap == 0 { return None }
+                let groups = self.cap >> 3
+                let mask = groups -% 1  // groups >= 1
+                let tag = (h & 0x7f).truncate(u8)
+                var g = h.shr_wrapping(7).truncate(usize) & mask
+                var stride: usize = 0
+                while stride < groups {
+                    let w = self.group(g)
+                    var m = match_byte(w, tag)
+                    while m != 0 {
+                        let i = (g *% 8) +% lowest(m)  // < cap
+                        // SAFETY: a matching control byte marks a full slot.
+                        if self.ctrl_of(i) == tag and unsafe { &*self.keys.at(i) }.eql_str(k) { return Some(i) }
+                        m = m & (m -% 1)
+                    }
+                    if match_empty(w) != 0 { return None }
+                    stride = stride +% 1  // < groups
+                    g = (g +% stride) & mask
+                }
+                None
+            }
+        }
+
         // A free slot for hash `h` (one exists: the load stays below 1).
         fn free_slot(self: &Self, h: u64) usize {
             let groups = self.cap >> 3
@@ -2002,6 +2031,72 @@ pub fn Map(comptime K: type, comptime V: type) type {
             Ok(unsafe { &mut *self.vals.at(slot) })
         }
 
+        /// The value under the borrowed key `k` (K = `str.String` only).
+        pub fn get_str(self: &Self, k: str.Str) ?&V {
+            comptime if K != str.String { @compile_error("Map.get_str() needs K = str.String") }
+            let i = self.find_str(k, hash_key(str.Str, &k)) ?? return None
+            // SAFETY: slot `i` is full.
+            Some(unsafe { &*self.vals.at(i) })
+        }
+
+        /// The value under the borrowed key `k`, mutably (K = `str.String`).
+        pub fn get_str_mut(self: &mut Self, k: str.Str) ?&mut V {
+            comptime if K != str.String { @compile_error("Map.get_str_mut() needs K = str.String") }
+            let i = self.find_str(k, hash_key(str.Str, &k)) ?? return None
+            // SAFETY: slot `i` is full, reached only through this `&mut`.
+            Some(unsafe { &mut *self.vals.at(i) })
+        }
+
+        /// True when the borrowed key `k` has a value (K = `str.String`).
+        pub fn contains_str(self: &Self, k: str.Str) bool {
+            comptime if K != str.String { @compile_error("Map.contains_str() needs K = str.String") }
+            self.find_str(k, hash_key(str.Str, &k)).is_some()
+        }
+
+        /// Removes the entry under the borrowed key `k`; the stored key
+        /// comes back with the value (K = `str.String`).
+        pub fn remove_str(self: &mut Self, k: str.Str) ?(K, V) {
+            comptime if K != str.String { @compile_error("Map.remove_str() needs K = str.String") }
+            let i = self.find_str(k, hash_key(str.Str, &k)) ?? return None
+            Some(self.take_slot(i))
+        }
+
+        // Moves the key and value out of the full slot `i` (a result that
+        // borrows nothing of a lookup key, for `Set.remove_str`).
+        fn take_slot(self: &mut Self, i: usize) (K, V) {
+            // SAFETY: slot `i` is full; key and value move out once.
+            let out = unsafe { (self.keys.at(i).read(), self.vals.at(i).read()) }
+            self.vacate(i)
+            if self.len == 0 { self.reset_ctrl() }
+            out
+        }
+
+        /// The value under the borrowed key `k`, inserting `default` under
+        /// a new `String.from(self.alloc, k)` only when `k` is absent
+        /// (K = `str.String`, V free: a present key drops `default`).
+        pub fn entry_str(self: &mut Self, k: str.Str, default: V) AllocError!&mut V {
+            comptime if K != str.String { @compile_error("Map.entry_str() needs K = str.String") }
+            comptime if V.linear { @compile_error("Map.entry_str() drops `default` when the key is present; V must not be linear") }
+            let h = hash_key(str.Str, &k)
+            var slot: usize = 0
+            match self.find_str(k, h) {
+                Some(i) => { slot = i },
+                None => {
+                    let key = str.String.from(self.alloc, k)?
+                    match self.insert_new(h, key, default) {
+                        Ok(i) => { slot = i },
+                        Err(e) => {
+                            let (err, k2, _) = e
+                            mem.dispose(K, k2)
+                            return Err(err)
+                        },
+                    }
+                },
+            }
+            // SAFETY: slot `slot` is full, reached only through this `&mut`.
+            Ok(unsafe { &mut *self.vals.at(slot) })
+        }
+
         // Empties slot `i` (its key and value moved out).
         fn vacate(self: &mut Self, i: usize) void {
             self.set_ctrl(i, CTRL_DELETED)
@@ -2012,11 +2107,7 @@ pub fn Map(comptime K: type, comptime V: type) type {
         /// Removes and returns the entry under `k`.
         pub fn remove(self: &mut Self, k: &K) ?(K, V) {
             let i = self.find(k, hash_key(K, k)) ?? return None
-            // SAFETY: slot `i` is full; key and value move out once.
-            let out = unsafe { (self.keys.at(i).read(), self.vals.at(i).read()) }
-            self.vacate(i)
-            if self.len == 0 { self.reset_ctrl() }
-            Some(out)
+            Some(self.take_slot(i))
         }
 
         // Marks every slot empty (no entry is left).
@@ -2251,10 +2342,25 @@ pub fn Set(comptime T: type) type {
             }
         }
 
+        /// True when the borrowed `k` is in the set (T = `str.String`).
+        pub fn contains_str(self: &Self, k: str.Str) bool {
+            comptime if T != str.String { @compile_error("Set.contains_str() needs T = str.String") }
+            self.m.contains_str(k)
+        }
+
+        /// Removes and returns the element equal to the borrowed `k`
+        /// (T = `str.String`).
+        pub fn remove_str(self: &mut Self, k: str.Str) ?T {
+            comptime if T != str.String { @compile_error("Set.remove_str() needs T = str.String") }
+            let i = self.m.find_str(k, hash_key(str.Str, &k)) ?? return None
+            let (key, _) = self.m.take_slot(i)
+            Some(key)
+        }
+
         /// Removes and returns the element equal to `x`.
         pub fn remove(self: &mut Self, x: &T) ?T {
-            let kv = self.m.remove(x) ?? return None
-            let (k, _) = kv
+            let i = self.m.find(x, hash_key(T, x)) ?? return None
+            let (k, _) = self.m.take_slot(i)
             Some(k)
         }
 
@@ -2444,5 +2550,39 @@ fn drain_fill(xs: &mut List(u32)) !void {
     xs.push(1)?
     xs.push(2)?
     xs.push(3)?
+    Ok({})
+}
+
+test "map borrowed string keys" {
+    var gpa = heap.Gpa.init(heap.page())?
+    let r = str_keys(&gpa)
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn str_keys(gpa: &heap.Gpa) !void {
+    var m = Map(str.String, u32).init(gpa.allocator())
+    let r = str_keys_in(&mut m)
+    m.deinit()
+    r
+}
+
+fn str_keys_in(m: &mut Map(str.String, u32)) !void {
+    let a = str.Str.lit("apple")
+    let n = m.entry_str(a, 0)?
+    *n = (*n).saturating_add(1)
+    let n2 = m.entry_str(a, 0)?
+    *n2 = (*n2).saturating_add(1)
+    testing.expect(m.len() == 1 and *(m.get_str(a) ?? return Err(testing.fail("get_str"))) == 2)?
+    testing.expect(m.contains_str(a) and not m.contains_str(str.Str.lit("pear")))?
+    let (k, v) = m.remove_str(a) ?? return Err(testing.fail("remove_str"))
+    let ok = k.eql_str(a) and v == 2
+    k.deinit()
+    testing.expect(ok and m.is_empty())?
     Ok({})
 }

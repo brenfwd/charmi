@@ -81,6 +81,12 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
   // Phase 5a: test blocks are checked by `charmi0 check` (decisions D-211).
   Test: { wrap: (s) => s + MAIN, full: true },
+  // Phase 5e: std.str's `fmt`, measured (a lazy `Formatted` value).
+  Fmt: {
+    wrap: (s) =>
+      `import std.str.fmt\n\nfn f(name: []u8, x: f64) usize {\n    ${s}.len()\n}\n${MAIN}`,
+    full: true,
+  },
   "Expect eq": {
     wrap: (s) => `import std.testing\n\ntest "eq" {\n    let expected: u32 = 1\n    let actual: u32 = 1\n    ${s}\n}\n${MAIN}`,
     full: true,

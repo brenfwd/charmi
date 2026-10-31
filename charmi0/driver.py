@@ -45,6 +45,7 @@ that needs them, so ``codegen``/``link`` can be used (and tested) without them.
 
 from __future__ import annotations
 
+import gc
 import os
 import shlex
 import shutil
@@ -456,12 +457,30 @@ def compile_file(path: str, opts: Options, diags: Diagnostics) -> Result:
     old_limit = sys.getrecursionlimit()
     if old_limit < RECURSION_LIMIT:
         sys.setrecursionlimit(RECURSION_LIMIT)
+    old_gc = gc.get_threshold()
+    tune_collector()
     try:
         res = compile_file_stages(path, opts, diags)
     finally:
         sys.setrecursionlimit(old_limit)
+        gc.set_threshold(old_gc[0], old_gc[1], old_gc[2])
     write_depfile(res, opts, diags)
     return res
+
+
+# The cyclic garbage collector's generation-0 threshold while compiling
+# (decisions D-253): the compiler makes millions of small objects that
+# live for the whole run (tokens, AST, types, HIR, CIR), and with
+# Python's default of 700 the collector rescans them so often that it
+# costs 15-25% of a large compile.  Nothing in charmi0 relies on prompt
+# collection (no finalizers; cycles are freed at the next collection).
+GC_THRESHOLD = 100000
+
+
+def tune_collector() -> None:
+    """Collect less often while compiling (``GC_THRESHOLD``); only the
+    Python bootstrap has a collector to tune."""
+    gc.set_threshold(GC_THRESHOLD, 50, 100)
 
 
 def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:

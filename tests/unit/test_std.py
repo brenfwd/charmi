@@ -20,7 +20,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from charmi0 import project
@@ -165,14 +164,18 @@ class StdCompileTests(unittest.TestCase):
         heap = os.path.join(self.tmp.name, "hello_heap.charmi")
         with open(heap, "w", encoding="utf-8") as f:
             f.write("import std.heap\npub fn main() void {}\n")
-        t0 = time.monotonic()
-        r0 = charmi0(["check", hello])
-        t1 = time.monotonic()
-        r1 = charmi0(["check", heap])
-        t2 = time.monotonic()
-        self.assertEqual(r0.returncode, 0, r0.stderr)
-        self.assertEqual(r1.returncode, 0, r1.stderr)
-        self.assertLess((t2 - t1) - (t1 - t0), 1.0)
+        # Child CPU time, best of 3, so a loaded CI host does not fail it.
+        def cost(path: str) -> float:
+            best = float("inf")
+            for _ in range(3):
+                before = os.times()
+                r = charmi0(["check", path])
+                after = os.times()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                used = (after.children_user - before.children_user) + (after.children_system - before.children_system)
+                best = min(best, used)
+            return best
+        self.assertLess(cost(heap) - cost(hello), 1.0)
 
     def test_deterministic_ir(self):
         texts = []

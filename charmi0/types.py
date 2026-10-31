@@ -1375,6 +1375,10 @@ def is_copyable(t: Type) -> bool:
     which are moved like affine values: no obligation to consume, but no reuse
     after a move.
     """
+    if isinstance(t, IntType) or isinstance(t, BoolType) or isinstance(t, RangeType) or isinstance(t, FloatType):
+        return True  # the common case, without the two walks (phase 5e, D-253)
+    if isinstance(t, RefType):
+        return not t.mut
     return not is_linear(t) and not contains_mut_ref(t)
 
 

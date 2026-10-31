@@ -121,6 +121,27 @@ pub fn main() i32 { f(1) }
         self.assertEqual(len(d.secondary), 1)
         self.assertIn("parsed as `Expr` for parameter `cond` of `ensure`", d.secondary[0].message)
 
+    def test_dot_tuple_for_a_tokens_parameter(self):
+        # phase 5e (D-248): a `.{..}` argument is the token tree for a
+        # `comptime Tokens` parameter, an ordinary tuple otherwise; its
+        # syntax errors are reported only for the tuple reading
+        _, _, diags = front("""
+fn count(comptime t: Tokens) Tokens { let n = std.meta.lit(t.len()) quote { $n } }
+import std.meta
+fn pair(t: (i32, i32)) i32 { t.0 }
+pub fn main() i32 {
+    let a = count(.{x + , ,})
+    let b = pair(.{1, 2})
+    a.truncate(i32) +% b
+}
+""")
+        self.assertEqual(diags.items, [], diags.render("short"))
+        _, _, diags2 = front("""
+fn pair(t: (i32, i32)) i32 { t.0 }
+pub fn main() i32 { pair(.{1 +, 2}) }
+""")
+        self.assertEqual([d.code for d in diags2.items], ["S001"], diags2.render("short"))
+
     def test_block_reading_for_ordinary_parameters(self):
         _, _, diags = front("""
 fn twice(x: i32) i32 { x *% 2 }

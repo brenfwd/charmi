@@ -1888,9 +1888,46 @@ class Parser:
         self.nl_sensitive = saved
         return ast.Paren(span=self.span_from(start), inner=first, invisible=open_tok.invisible)
 
+    def dot_tuple_elems(self) -> list[ast.Expr]:
+        """The elements of ``.{ ... }`` from its ``{`` to its ``}``."""
+        self.advance()
+        saved = self.nl_sensitive
+        self.nl_sensitive = False
+        elems: list[ast.Expr] = []
+        while not self.at("}"):
+            elems.append(self.parse_expr(0, False))
+            if not self.accept(","):
+                break
+        self.expect_close("}", "`,` or `}`")
+        self.nl_sensitive = saved
+        return elems
+
+    def raw_dot_tuple(self, start: int) -> ast.Expr:
+        """A ``.{ ... }`` lexed as a raw group (a whole call argument; phase
+        5e, decisions D-248): its silent parse as tuple elements, and the
+        group, which a ``comptime Tokens`` parameter takes instead."""
+        i = self.pos
+        saved = self.silent_begin()
+        elems: list[ast.Expr] = []
+        bad = False
+        try:
+            elems = self.dot_tuple_elems()
+        except ParseError:
+            bad = True
+        errs = self.silent_end(saved)
+        if has_syntax_error(errs):
+            bad = True
+        if bad:
+            elems = []
+        raw = self.make_raw_group(i, None, errs)
+        self.skip_group(i)
+        return ast.DotName(span=self.span_from(start), ident=None, elems=elems, raw=raw, bad=bad)
+
     def parse_dot_name(self) -> ast.Expr:
         dot = self.advance()
         start = dot.span.start
+        if self.at("{") and self.at_group():
+            return self.raw_dot_tuple(start)
         if self.at("{"):
             self.advance()
             saved = self.nl_sensitive

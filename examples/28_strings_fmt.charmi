@@ -1,0 +1,132 @@
+// std.str (spec 7.5; phase 5e): UTF-8 text without panics, and `fmt`,
+// whose format strings are checked at compile time.  A `String` is linear
+// and stores the allocator it was made with; a `Str` is a view of bytes that
+// are always valid UTF-8; indexing goes by byte offset and gives `None` off
+// a char boundary.  `fmt("..", .{a, b})` is a lazy value written to any
+// `dyn io.Writer` (here a small stdout writer until 5f's `env.stdout()`),
+// measured with `len()` or appended to a `String`; a `StrBuf(64)` is a
+// fixed buffer that is itself a `Writer`, so formatting into it allocates
+// nothing.  Words are collected into a `List(String)` and counted in a
+// `Map(String, u32)` through borrowed `Str` keys, then each container is
+// released with one deep `deinit()`.
+// expect-output:
+// built: Hello, wörld!
+// 0 U+68
+// 1 U+E9
+// 3 U+6C
+// 4 U+6C
+// 5 U+6F
+// 6 U+2C
+// 7 U+20
+// 8 U+4E16
+// 11 U+754C
+// 14 U+20
+// 15 U+1F600
+// slice(0, 2): None  char_at(2): None  slice(0, 3): hé
+// parsed: 42 -7 0.25 1.5e300 (bad: -1)
+// name      |  qty |   price | hex
+// apple     |    3 |   0.500 | 0x03
+// kiwi      |   12 |   2.125 | 0x0c
+// debug: Item { name: "apple", qty: 3, price: 0.5 } Kind.Weight(1.25) Some(Kind.Each)
+// strbuf: [  42|ok] (9 bytes, no allocation)
+// words: 5, the = 2, cat = 1
+// live allocations: 0
+
+import std.str
+import std.str.Str
+import std.str.String
+import std.str.StrBuf
+import std.str.fmt
+import std.collections.List
+import std.collections.Map
+import std.heap
+import std.io
+
+extern "c" { fn write(fd: i32, buf: *u8, n: usize) isize }
+
+// A stand-in for 5f's `env.stdout()`: a `Writer` over file descriptor 1.
+const Stdout = struct {
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        let r = unsafe { write(1, buf.ptr, buf.len) }
+        Ok(usize.try_from(r) ?? return Err(io.IoError.Os(5)))
+    }
+    pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+}
+
+const Kind = enum { Each, Weight(f64) }
+
+const Item = struct {
+    pub name: []u8,
+    pub qty: u32,
+    pub price: f64,
+}
+
+// The worker: borrows the containers and uses `?`.
+fn run(out: dyn io.Writer, words: &mut List(String), counts: &mut Map(String, u32)) !void {
+    var s = String.from(words.alloc, Str.lit("Hello, w"))?
+    let grown = grow(&mut s)
+    let shown = fmt("built: {}\n", .{&s}).write_to(out)
+    s.deinit()
+    grown?
+    shown?
+
+    let text = Str.lit("h\u{e9}llo, \u{4e16}\u{754c} \u{1f600}")
+    for (i, c) in text.char_indices() {
+        fmt("{} U+{:X}\n", .{i, c}).write_to(out)?
+    }
+    let a = if text.slice(0, 2).is_none() { "None" } else { "Some" }
+    let b = if text.char_at(2).is_none() { "None" } else { "Some" }
+    fmt("slice(0, 2): {}  char_at(2): {}  slice(0, 3): {}\n", .{a, b, text.slice(0, 3) ?? Str.empty()}).write_to(out)?
+
+    let x = str.parse_int("42", 10) ?? 0
+    let y = str.parse_int("-7", 10) ?? 0
+    let f = str.parse_f64("2.5e-1") ?? 0.0
+    let g = str.parse_f64("1.5e300") ?? 0.0
+    let bad = str.parse_int("4x2", 10) ?? -1
+    fmt("parsed: {} {} {} {} (bad: {})\n", .{x, y, f, g, bad}).write_to(out)?
+
+    let items = [Item { name: "apple", qty: 3, price: 0.5 }, Item { name: "kiwi", qty: 12, price: 2.125 }]
+    fmt("{:<10}| {:>4} | {:>7} | {}\n", .{"name", "qty", "price", "hex"}).write_to(out)?
+    for it in items {
+        fmt("{:<10}| {:>4} | {:>7.3} | 0x{:02x}\n", .{it.name, it.qty, it.price, it.qty}).write_to(out)?
+    }
+    let some: ?Kind = Some(Kind.Each)
+    fmt("debug: {:?} {:?} {:?}\n", .{items[0], Kind.Weight(1.25), some}).write_to(out)?
+
+    // Formatting into a fixed buffer: no allocation.
+    var sb = StrBuf(64).new()
+    fmt("[{:>4}|{}]", .{x, "ok"}).write_to(dyn io.Writer(&mut sb))?
+    fmt("strbuf: {} ({} bytes, no allocation)\n", .{&sb, sb.as_str().len()}).write_to(out)?
+
+    for w in Str.lit("the cat sat on the").split(32) {
+        words.push(String.from(words.alloc, w)?)?
+        let n = counts.entry_str(w, 0)?
+        *n = (*n).saturating_add(1)
+    }
+    let the = *(counts.get_str(Str.lit("the")) ?? return Ok({}))
+    let cat = *(counts.get_str(Str.lit("cat")) ?? return Ok({}))
+    fmt("words: {}, the = {}, cat = {}\n", .{words.len(), the, cat}).write_to(out)?
+    Ok({})
+}
+
+fn grow(s: &mut String) !void {
+    s.push_char(0xF6)?
+    s.push_str(Str.lit("rld!"))?
+    Ok({})
+}
+
+// The owner: creates and releases.
+pub fn main() i32 {
+    var stdout = Stdout {}
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    var words = List(String).init(gpa.allocator())
+    var counts = Map(String, u32).init(gpa.allocator())
+    let r = run(dyn io.Writer(&mut stdout), &mut words, &mut counts)
+    words.deinit()
+    counts.deinit()
+    let live = gpa.stats().live_allocations
+    let _ = gpa.deinit()
+    let note: []u8 = match r { Ok(_) => "", Err(_) => "failed\n" }
+    let _ = fmt("{}live allocations: {}\n", .{note, live}).write_to(dyn io.Writer(&mut stdout))
+    0
+}

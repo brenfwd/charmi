@@ -1,0 +1,232 @@
+// std.str.utf8: strict UTF-8 (RFC 3629, Unicode 3.9) validation, decoding
+// and encoding (phase 5e, decisions D-247).  Pure safe Charmi: every byte
+// is read through `.get(i) ??`, so nothing here can trap or index out of
+// bounds, and nothing allocates.
+
+import std.testing
+
+/// Why bytes are not UTF-8; the payload is the byte offset where the bad
+/// sequence starts.  A lead `C0`, `C1`, `F5`..`FF` or a stray continuation
+/// byte is `InvalidLead`; `E0 80..9F` / `F0 80..8F` are `Overlong`;
+/// `ED A0..BF` is `Surrogate`; `F4 90..BF` is `TooLarge`; a sequence cut by
+/// the end is `Truncated`; any other bad continuation byte is
+/// `InvalidContinuation`.
+pub const Utf8Error = enum {
+    InvalidLead(usize),
+    InvalidContinuation(usize),
+    Overlong(usize),
+    Surrogate(usize),
+    TooLarge(usize),
+    Truncated(usize),
+}
+
+/// True for a Unicode scalar value (not a surrogate, at most U+10FFFF).
+pub fn is_scalar(c: u32) bool {
+    c < 0xD800 or (c > 0xDFFF and c <= 0x10FFFF)
+}
+
+/// True for a continuation byte (`10xxxxxx`).
+pub fn is_continuation(b: u8) bool {
+    (b & 0xC0) == 0x80
+}
+
+/// The number of bytes `c` encodes to; None for a non-scalar.
+pub fn encoded_len(c: u32) ?usize {
+    if not is_scalar(c) { return None }
+    if c < 0x80 { return Some(1) }
+    if c < 0x800 { return Some(2) }
+    if c < 0x10000 { return Some(3) }
+    Some(4)
+}
+
+// The sequence starting at `i` of `b`: its scalar and length, or the error.
+// `i < b.len` is the caller's.
+fn step(b: []u8, i: usize) Utf8Error!(u32, usize) {
+    let b0 = *(b.get(i) ?? return Err(Utf8Error.Truncated(i)))
+    if b0 < 0x80 { return Ok((b0 as u32, 1)) }
+    var n: usize = 0
+    var lo: u8 = 0x80
+    var hi: u8 = 0xBF
+    var c: u32 = 0
+    if b0 >= 0xC2 and b0 <= 0xDF {
+        n = 2
+        c = (b0 & 0x1F) as u32
+    } else if b0 >= 0xE0 and b0 <= 0xEF {
+        n = 3
+        c = (b0 & 0x0F) as u32
+        if b0 == 0xE0 { lo = 0xA0 }
+        if b0 == 0xED { hi = 0x9F }
+    } else if b0 >= 0xF0 and b0 <= 0xF4 {
+        n = 4
+        c = (b0 & 0x07) as u32
+        if b0 == 0xF0 { lo = 0x90 }
+        if b0 == 0xF4 { hi = 0x8F }
+    } else {
+        return Err(Utf8Error.InvalidLead(i))
+    }
+    var k: usize = 1
+    while k < n {
+        let x = *(b.get(i +% k) ?? return Err(Utf8Error.Truncated(i)))
+        if not is_continuation(x) { return Err(Utf8Error.InvalidContinuation(i)) }
+        if k == 1 {
+            if x < lo {
+                return Err(Utf8Error.Overlong(i))
+            }
+            if x > hi {
+                if b0 == 0xED { return Err(Utf8Error.Surrogate(i)) }
+                return Err(Utf8Error.TooLarge(i))
+            }
+        }
+        c = c.shl_wrapping(6) | ((x & 0x3F) as u32)
+        k = k +% 1
+    }
+    Ok((c, n))
+}
+
+/// `Ok` when all of `b` is UTF-8, else the first error.
+pub fn validate(b: []u8) Utf8Error!void {
+    var i: usize = 0
+    while i < b.len {
+        // ASCII fast path.
+        let x = *(b.get(i) ?? return Ok({}))
+        if x < 0x80 {
+            i = i +% 1
+        } else {
+            let (_, n) = step(b, i)?
+            i = i +% n
+        }
+    }
+    Ok({})
+}
+
+/// The scalar starting at byte `i` and its encoded length; None at the end
+/// and at an invalid or non-boundary offset.
+pub fn decode(b: []u8, i: usize) ?(u32, usize) {
+    if i >= b.len { return None }
+    match step(b, i) {
+        Ok(r) => Some(r),
+        Err(_) => None,
+    }
+}
+
+/// Encodes `c` into `out`; the result borrows `out`.  None for a
+/// non-scalar.
+pub fn encode(c: u32, out: &mut [4]u8) ?[]u8 {
+    let n = encoded_len(c) ?? return None
+    if n == 1 {
+        out[0] = c.truncate(u8)
+    } else if n == 2 {
+        out[0] = 0xC0 | c.shr_wrapping(6).truncate(u8)
+        out[1] = 0x80 | (c & 0x3F).truncate(u8)
+    } else if n == 3 {
+        out[0] = 0xE0 | c.shr_wrapping(12).truncate(u8)
+        out[1] = 0x80 | (c.shr_wrapping(6) & 0x3F).truncate(u8)
+        out[2] = 0x80 | (c & 0x3F).truncate(u8)
+    } else {
+        out[0] = 0xF0 | c.shr_wrapping(18).truncate(u8)
+        out[1] = 0x80 | (c.shr_wrapping(12) & 0x3F).truncate(u8)
+        out[2] = 0x80 | (c.shr_wrapping(6) & 0x3F).truncate(u8)
+        out[3] = 0x80 | (c & 0x3F).truncate(u8)
+    }
+    let all: []u8 = out
+    all.slice(0, n)
+}
+
+/// One piece of a lossy decoding: valid bytes, or one U+FFFD.
+pub const Piece = enum {
+    Valid([]u8),
+    Replacement,
+}
+
+/// The lossy decoding of bytes: valid runs, and one U+FFFD per maximal
+/// invalid subpart (Unicode 3.9).  A free view of the bytes.
+pub const Lossy = struct {
+    b: []u8,
+    i: usize,
+
+    /// The next piece.
+    pub fn next(self: &mut Self) ?Piece {
+        let start = self.i
+        if start >= self.b.len { return None }
+        var j = start
+        while j < self.b.len {
+            match step(self.b, j) {
+                Ok((_, n)) => { j = j +% n },
+                Err(e) => {
+                    if j > start {
+                        self.i = j
+                        return Some(Piece.Valid(self.b.slice(start, j) ?? return None))
+                    }
+                    self.i = j +% bad_len(self.b, j, e)
+                    return Some(Piece.Replacement)
+                },
+            }
+        }
+        self.i = j
+        Some(Piece.Valid(self.b.slice(start, j) ?? return None))
+    }
+}
+
+// The length of the maximal subpart at `i` that failed with `e`: the lead
+// plus the continuation bytes accepted before the failure (at least 1).
+fn bad_len(b: []u8, i: usize, e: Utf8Error) usize {
+    match e {
+        Utf8Error.InvalidLead(_) => return 1,
+        Utf8Error.Overlong(_) => return 1,
+        Utf8Error.Surrogate(_) => return 1,
+        Utf8Error.TooLarge(_) => return 1,
+        _ => {},
+    }
+    // Truncated or InvalidContinuation: the first byte after the lead that
+    // is not a continuation ends the subpart.
+    var k: usize = 1
+    while k < 4 {
+        let x = *(b.get(i +% k) ?? return k)
+        if not is_continuation(x) { return k }
+        k = k +% 1
+    }
+    k
+}
+
+/// The lossy decoding of `b`.
+pub fn lossy(b: []u8) Lossy { Lossy { b: b, i: 0 } }
+
+// `Ok` for UTF-8, else the error's kind code (1..6) and offset.
+fn kind(b: []u8) (u32, usize) {
+    match validate(b) {
+        Ok(_) => (0, 0),
+        Err(Utf8Error.InvalidLead(i)) => (1, i),
+        Err(Utf8Error.InvalidContinuation(i)) => (2, i),
+        Err(Utf8Error.Overlong(i)) => (3, i),
+        Err(Utf8Error.Surrogate(i)) => (4, i),
+        Err(Utf8Error.TooLarge(i)) => (5, i),
+        Err(Utf8Error.Truncated(i)) => (6, i),
+    }
+}
+
+test "validate" {
+    testing.expect(kind("h\u{e9}llo") == (0, 0))?
+    let a: [4]u8 = [0x61, 0x62, 0xC0, 0x80]
+    testing.expect(kind(&a) == (1, 2))?
+    let b: [3]u8 = [0xE0, 0x80, 0x80]
+    testing.expect(kind(&b) == (3, 0))?
+    let c: [4]u8 = [0x78, 0xED, 0xA0, 0x80]
+    testing.expect(kind(&c) == (4, 1))?
+    let d: [4]u8 = [0xF4, 0x90, 0x80, 0x80]
+    testing.expect(kind(&d) == (5, 0))?
+    let e: [2]u8 = [0xE2, 0x82]
+    testing.expect(kind(&e) == (6, 0))?
+    let f: [3]u8 = [0xE2, 0x41, 0x41]
+    testing.expect(kind(&f) == (2, 0))?
+}
+
+test "encode and decode" {
+    var buf: [4]u8 = [0u8] ** 4
+    let e = encode(0x1F600, &mut buf) ?? return Err(testing.fail("encode"))
+    testing.expect(e.len == 4)?
+    let (c, n) = decode(e, 0) ?? return Err(testing.fail("decode"))
+    testing.expect(c == 0x1F600 and n == 4)?
+    var other: [4]u8 = [0u8] ** 4
+    testing.expect(encode(0xD800, &mut other).is_none())?
+    testing.expect(decode(e, 1).is_none())?
+}

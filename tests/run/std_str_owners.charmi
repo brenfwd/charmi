@@ -1,0 +1,139 @@
+// Owners of `String`s (phase 5e, decisions D-247): a worker taking `xs:
+// &mut List(String)` pushes `String.from(xs.alloc, w)?` (the stored
+// allocator, 5b's decision (g)); `split_lines(text, a)` written as owner and
+// worker returns strings copied from `text` without borrowing it (the copies
+// own their bytes), so `text` can be gone while the list lives; a failed
+// `List(String).push` and a failed `Box(String).new` free the string they
+// could not store, leaving the Gpa's live count unchanged.
+// expect-output:
+// words: 3 [one] [two] [three]
+// lines: 2 [alpha] [beta]
+// push failed: true, live unchanged: true
+// box failed: true, live unchanged: true
+// live allocations: 0
+
+import std.str.Str
+import std.str.String
+import std.collections.List
+import std.mem
+import std.mem.Box
+import std.heap
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+fn yes(b: bool) *u8 { if b { "true".ptr } else { "false".ptr } }
+
+fn put(s: &String) void {
+    let b = s.as_bytes()
+    unsafe { printf(" [%.*s]".ptr, b.len.truncate(i32), b.ptr) }
+}
+
+// The worker: grows the caller's list through its stored allocator.
+fn add_words(xs: &mut List(String), text: Str) mem.AllocError!void {
+    for w in text.split(32) {
+        xs.push(String.from(xs.alloc, w)?)?
+    }
+    Ok({})
+}
+
+// The owner: makes the list, lets the worker fill it, releases it on error.
+fn split_lines(text: Str, a: mem.Allocator) mem.AllocError!List(String) {
+    var out = List(String).init(a)
+    match lines_into(&mut out, text) {
+        Ok(_) => Ok(out),
+        Err(e) => {
+            out.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn lines_into(out: &mut List(String), text: Str) mem.AllocError!void {
+    for line in text.lines() {
+        out.push(String.from(out.alloc, line)?)?
+    }
+    Ok({})
+}
+
+fn words(gpa: &heap.Gpa) mem.AllocError!void {
+    var xs = List(String).init(gpa.allocator())
+    match add_words(&mut xs, Str.lit("one two three")) {
+        Ok(_) => {},
+        Err(e) => {
+            xs.deinit()
+            return Err(e)
+        },
+    }
+    unsafe { printf("words: %zu".ptr, xs.len()) }
+    for s in xs.iter() { put(s) }
+    unsafe { printf("\n".ptr) }
+    xs.deinit()
+    Ok({})
+}
+
+fn lines(gpa: &heap.Gpa) mem.AllocError!void {
+    var text = String.from(gpa.allocator(), Str.lit("alpha\r\nbeta\n"))?
+    let got = split_lines(text.as_str(), gpa.allocator())
+    text.deinit()  // the lines own their bytes
+    let ls = got?
+    unsafe { printf("lines: %zu".ptr, ls.len()) }
+    for s in ls.iter() { put(s) }
+    unsafe { printf("\n".ptr) }
+    ls.deinit()
+    Ok({})
+}
+
+// A list over a 64-byte buffer, filled until a push fails.
+fn failing_push(gpa: &heap.Gpa) !void {
+    var mem_buf: [64]u8 = [0u8] ** 64
+    var fb = heap.FixedBuffer.init(&mut mem_buf)
+    var xs = List(String).init(fb.allocator())
+    let before = gpa.stats().live_allocations
+    var failed = false
+    var k: u32 = 0
+    while k < 8 and not failed {
+        let s = match String.from(gpa.allocator(), Str.lit("x")) {
+            Ok(s) => s,
+            Err(_) => break,
+        }
+        match xs.push(s) {
+            Ok(_) => {},
+            Err(_) => { failed = true },  // `push` freed `s`
+        }
+        k = k +% 1
+    }
+    let pushed = xs.len()
+    xs.deinit()
+    let after = gpa.stats().live_allocations
+    unsafe { printf("push failed: %s, live unchanged: %s\n".ptr, yes(failed and pushed < 8), yes(after == before)) }
+    Ok({})
+}
+
+fn failing_box(gpa: &heap.Gpa) !void {
+    var mem_buf: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut mem_buf)
+    let before = gpa.stats().live_allocations
+    let s = String.from(gpa.allocator(), Str.lit("boxed"))?
+    let failed = match Box(String).new(fb.allocator(), s) {
+        Ok(b) => {
+            b.deinit()
+            false
+        },
+        Err(_) => true,  // `Box.new` freed `s`
+    }
+    let after = gpa.stats().live_allocations
+    unsafe { printf("box failed: %s, live unchanged: %s\n".ptr, yes(failed), yes(after == before)) }
+    Ok({})
+}
+
+pub fn main() i32 {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    match words(&gpa) { Ok(_) => {}, Err(_) => unsafe { printf("words failed\n".ptr) } }
+    match lines(&gpa) { Ok(_) => {}, Err(_) => unsafe { printf("lines failed\n".ptr) } }
+    match failing_push(&gpa) { Ok(_) => {}, Err(_) => unsafe { printf("push test failed\n".ptr) } }
+    match failing_box(&gpa) { Ok(_) => {}, Err(_) => unsafe { printf("box test failed\n".ptr) } }
+    let live = gpa.stats().live_allocations
+    let _ = gpa.deinit()
+    unsafe { printf("live allocations: %zu\n".ptr, live) }
+    0
+}

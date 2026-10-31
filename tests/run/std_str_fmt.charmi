@@ -1,0 +1,139 @@
+// std.str's fmt (phase 5e, decisions D-252): every placeholder form, padding
+// with a multi-byte fill, {:?} of structs, enums, options and results,
+// nested Formatted values, a user Format type, to_string / append_to, a
+// failing Writer's error, and zero live Gpa allocations at the end.
+// expect-output:
+// ints: -42 255 +7 ff -FF 101 10 -0042 3    |
+// min: -9223372036854775808 -80
+// floats: 0.1 1.5e300 0.1 3.142 1.2345e3 1.23e-04 -0.0 100.0
+// pad: [    ab] [ab****] [--ab---] [ééé1] [-003.142]
+// chars: h世� 104
+// text: hé own buf lit a�b {}
+// debug: Point { x: 1, y: -2 } Shape.Rect(3, 4) Shape.Dot Some(3) None Err(std.mem.AllocError.OutOfMemory)
+// debug2: "a\"b\n" (1, true) [1, 2, 3] "own"
+// nested: <5> $12.34    $0.05|
+// string: ab-12ab-12 len 10
+// no leaks: true
+// failing writer: true
+// none
+
+import std.str
+import std.str.fmt
+import std.str.Str
+import std.str.String
+import std.str.StrBuf
+import std.str.format
+import std.io
+import std.heap
+import std.mem
+
+extern "c" { fn write(fd: i32, buf: *u8, n: usize) isize }
+
+const Out = struct {
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        let r = unsafe { write(1, buf.ptr, buf.len) }
+        Ok(usize.try_from(r) ?? 0)
+    }
+    pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+}
+
+const Point = struct { pub x: i32, pub y: i32 }
+const Shape = enum { Dot, Circle(u32), Rect(u32, u32) }
+
+const Money = struct {
+    pub cents: u64,
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        let f = fmt("${}.{:02}", .{self.cents / 100, self.cents % 100})
+        f.write_to(w)
+    }
+}
+
+// Fails after `limit` bytes.
+const Tight = struct {
+    left: usize,
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        if self.left == 0 { return Err(io.IoError.BrokenPipe) }
+        var n = buf.len
+        if n > self.left { n = self.left }
+        self.left = self.left - n
+        Ok(n)
+    }
+    pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+}
+
+
+pub fn main() i32 {
+    var o = Out {}
+    let w = dyn io.Writer(&mut o)
+    let r = run(w)
+    match r { Ok(_) => 0, Err(_) => 1 }
+}
+
+fn run(w: dyn io.Writer) !void {
+    fmt("ints: {} {} {:+} {:x} {:X} {:b} {:o} {:05} {:<5}|\n", .{-42, 255u8, 7, 255, -255, 5u8, 8, -42, 3}).write_to(w)?
+    let m1: i64 = i64.MIN
+    let m2: i8 = i8.MIN
+    fmt("min: {} {:x}\n", .{m1, m2}).write_to(w)?
+    fmt("floats: {} {} {} {:.3} {:e} {:.2e} {} {}\n", .{0.1, 1.5e300, 0.1f32, 3.14159, 1234.5, 0.000123, -0.0, 100.0}).write_to(w)?
+    fmt("pad: [{:>6}] [{:*<6}] [{:-^7}] [{:é>4}] [{:08.3}]\n", .{"ab", "ab", "ab", 1, -3.14159}).write_to(w)?
+    fmt("chars: {:c}{:c}{:c} {}\n", .{104, 0x4E16, 0xD800, 104u32}).write_to(w)?
+    var gpa = heap.Gpa.init(heap.page())?
+    let r = owned_part(&gpa)
+    let ok = match gpa.deinit() { Ok(_) => true, Err(_) => false }
+    fmt("no leaks: {}\n", .{ok}).write_to(w)?
+    r?
+    var tight = Tight { left: 3 }
+    let failed = match fmt("{}{}", .{"abc", "def"}).write_to(dyn io.Writer(&mut tight)) { Err(io.IoError.BrokenPipe) => true, _ => false }
+    fmt("failing writer: {}\n", .{failed}).write_to(w)?
+    fmt("none\n", .{}).write_to(w)?
+    Ok({})
+}
+
+fn owned_part(gpa: &heap.Gpa) !void {
+    var o = Out {}
+    var owned = String.from(gpa.allocator(), Str.lit("own"))?
+    let r = with_string(dyn io.Writer(&mut o), gpa, &owned)
+    owned.deinit()
+    r
+}
+
+fn with_string(w: dyn io.Writer, gpa: &heap.Gpa, owned: &String) !void {
+    let s = Str.lit("h\u{e9}")
+    var sb = StrBuf(8).new()
+    let _ = sb.push_str(Str.lit("buf"))
+    let bad: [3]u8 = [0x61, 0xFF, 0x62]
+    fmt("text: {} {} {} {} {} {{}}\n", .{s, owned, &sb, "lit", &bad}).write_to(w)?
+    let p = Point { x: 1, y: -2 }
+    let o: ?u32 = Some(3)
+    let n: ?u32 = None
+    let e: mem.AllocError!u8 = Err(mem.AllocError.OutOfMemory)
+    fmt("debug: {:?} {:?} {:?} {:?} {:?} {:?}\n", .{p, Shape.Rect(3, 4), Shape.Dot, o, n, e}).write_to(w)?
+    fmt("debug2: {:?} {:?} {:?} {:?}\n", .{"a\"b\n", (1, true), [1, 2, 3], owned}).write_to(w)?
+    let inner = fmt("<{}>", .{5})
+    fmt("nested: {} {} {:>8}|\n", .{&inner, Money { cents: 1234 }, Money { cents: 5 }}).write_to(w)?
+    string_part(gpa)?
+    Ok({})
+}
+
+
+fn build(gpa: &heap.Gpa) mem.AllocError!String {
+    let f = fmt("{}-{}", .{"ab", 12})
+    var t = f.to_string(gpa.allocator())?
+    match f.append_to(&mut t) {
+        Ok(_) => Ok(t),
+        Err(e) => {
+            t.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn string_part(gpa: &heap.Gpa) !void {
+    var o = Out {}
+    var t = build(gpa)?
+    let tlen = t.len()
+    let shown = fmt("string: {} len {}\n", .{&t, tlen}).write_to(dyn io.Writer(&mut o))
+    t.deinit()
+    shown?
+    Ok({})
+}

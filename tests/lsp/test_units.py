@@ -1216,3 +1216,16 @@ class LinearDynTest(unittest.TestCase):
         t = [d for d in self.idx.locals if d.name == "t"]
         self.assertEqual(len(t), 1)
         self.assertEqual(self.idx.view_of(t[0]), "linear")
+
+
+class StrFmtHelperTest(unittest.TestCase):
+    """Phase 5e (decisions D-252): the fmt hover's placeholder reading."""
+
+    def test_placeholders(self):
+        from charmi0.lsp import features as FT
+        self.assertEqual(FT.fmt_placeholders("a {} {{}} {:>8.3} }} {:?}"), ["{}", "{:>8.3}", "{:?}"])
+        self.assertEqual(FT.fmt_placeholders("no braces"), [])
+
+    def test_unescape(self):
+        from charmi0.lsp import features as FT
+        self.assertEqual(FT.unescape_charmi('"a\\n{}\\u{e9}\\""'), 'a\n{}é"')

@@ -333,6 +333,14 @@ def fallback_span(fn: cir.Function, block: cir.BasicBlock | None) -> Span | None
 # Tracked locals and their type trees
 
 
+
+def disposable(t: T.Type) -> bool:
+    """A linear type that releases itself with ``deinit(self)`` (5b's
+    ``DISPOSABLE = true``): helps name ``deinit()`` (phase 5e, D-252)."""
+    if isinstance(t, (T.StructType, T.EnumType)):
+        return "DISPOSABLE" in t.assoc and "deinit" in t.assoc
+    return False
+
 class Node:
     """One node of a tracked local's type tree.  The captures of a closure
     are hidden fields (D-091): a node inside a closure value is shown as the
@@ -711,6 +719,9 @@ class _FnChecker:
             help = (f"`{what}` was moved into the `_` of a pipeline (the left operand of `|>` is taken by "
                     f"value); to keep using `{what}`, pipe a borrow, `&{what} |> ...`, when the right-hand "
                     "side only reads it (decisions D-133, D-134)")
+        if help is None and row[bad] == MOVED and disposable(tr.nodes[k_eff].ty):
+            help = (self.name_of(tr, k_eff) + " was consumed (e.g. released by `deinit()`): use it before "
+                    "that point, or `clone()` it first")
         # In an unrolled `comptime for` (no back edge) a value consumed by an
         # earlier iteration is L002, not L004; ``error`` names the iteration
         # (D-156, D-161).
@@ -969,6 +980,9 @@ class _FnChecker:
                 tr = self.tracked[ti]
                 k = tr.node_at(tr.effective_path(path))
                 help = "linear values must be consumed: pass, return, or destructure " + self.name_of(tr, k)
+                if disposable(ty):
+                    help = ("linear values must be consumed: release " + self.name_of(tr, k) + " with `deinit()` "
+                            "(e.g. `let s = ...` then `s.deinit()`), or pass, return or destructure it")
                 if tr.nodes[k].in_closure:
                     help = "a linear closure must be consumed by calling it (decisions D-092)"
                 self.error("L006", tr, span, self.describe(tr, k) + " is discarded",
@@ -1105,6 +1119,10 @@ class _FnChecker:
         notes: list[str] = []
         help: str | None = ("consume " + self.name_of(tr, 0)
                             + " (pass it by value, return it, or destructure it) before this point")
+        if disposable(tr.nodes[0].ty) and tr.named:
+            # A `String`, a `List`, a `Box` (phase 5e, decisions D-252).
+            help = ("release " + self.name_of(tr, 0) + " with `" + tr.nodes[0].display + ".deinit()` (or "
+                    "consume it otherwise: pass it by value, return it, or destructure it) before this point")
         if tr.nodes[0].in_closure:
             help = ("call " + self.name_of(tr, 0) + " before this point: a linear closure is consumed by "
                     "its call (decisions D-092)")

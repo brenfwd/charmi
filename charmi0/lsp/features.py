@@ -916,25 +916,122 @@ def builtin_hover(idx: Index, node: A.BuiltinCall) -> str | None:
             lit = node.args[0].value.decode("utf-8", "replace")
             return hover_markdown("@compile_error(\"" + lit + "\")", notes + ["not evaluated here"], None)
         return hover_markdown("@compile_error(msg)", notes, None)
+    if node.name == "type_of":
+        # Phase 5e (D-249): the type `@type_of(e)` named here.
+        got = idx.tuple_types.get(key)
+        notes = ["`@type_of(e)`: the type of `e`, checked without evaluating it (nothing is moved or borrowed)"]
+        if got is not None:
+            return hover_markdown("type " + (type_str(got[0]) or str(got[0])), notes, None)
     for name, sig, doc in BUILTINS:
         if name == node.name:
             return hover_markdown(sig, [doc], None)
     return None
 
 
-def macro_hover(m: tuple[int, int, str, str]) -> str:
+FMT_SIGNATURE = "pub fn fmt(comptime f: []u8, comptime args: Tokens) Tokens"
+
+
+def unescape_charmi(lit: str) -> str:
+    """The text of a Charmi string literal's token text (``"a\\n"``):
+    the common escapes only (hover text, not code)."""
+    body = lit[1:-1] if len(lit) >= 2 else lit
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            d = body[i + 1]
+            if d == "n":
+                out.append("\n")
+            elif d == "t":
+                out.append("\t")
+            elif d == "u" and i + 2 < len(body) and body[i + 2] == "{":
+                j = body.find("}", i + 3)
+                if j > 0:
+                    try:
+                        out.append(chr(int(body[i + 3:j], 16)))
+                    except ValueError:
+                        out.append("?")
+                    i = j + 1
+                    continue
+            else:
+                out.append(d)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def fmt_placeholders(f: str) -> list[str]:
+    """The placeholders of a `fmt` format string, as written (``{}``,
+    ``{:>8.3}``); ``{{`` / ``}}`` are text."""
+    out: list[str] = []
+    i = 0
+    while i < len(f):
+        if f.startswith("{{", i) or f.startswith("}}", i):
+            i += 2
+            continue
+        if f[i] == "{":
+            j = f.find("}", i)
+            if j < 0:
+                break
+            out.append(f[i:j + 1])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def fmt_hover_notes(idx: "Index", m: tuple[int, int, str, str]) -> list[str]:
+    """For a `std.str.fmt` call (phase 5e, D-252): each placeholder with
+    the type of its argument, read from the `Formatted` type the call
+    made."""
+    text = m[3]
+    k = text.find("format . check ( ")
+    if k < 0:
+        return []
+    start = k + len("format . check ( ")
+    end = text.find('" , ', start)
+    if end < 0:
+        return []
+    f = unescape_charmi(text[start:end + 1])
+    args: list[object] = []
+    for ty in idx.macro_types.get(m[0], []):
+        if isinstance(ty, T.TupleType):
+            args = list(ty.elems)
+    lines: list[str] = []
+    for i, ph in enumerate(fmt_placeholders(f)):
+        at = type_str(args[i]) if i < len(args) else None
+        lines.append(f"placeholder {i + 1} `{ph}`" + (f": `{at}`" if at else ""))
+    return lines
+
+
+def macro_hover(m: tuple[int, int, str, str], idx: "Index | None" = None) -> str:
     """A macro call (phase 4f, decisions D-189): the macro's signature and
-    the code its expansion spliced here (pretty-printed tokens, cut)."""
+    the code its expansion spliced here (pretty-printed tokens, cut); for
+    `std.str.fmt`, its placeholders and their argument types too."""
     text = m[3]
     if len(text) > 300:
         text = text[0:297] + "..."
-    return "```charmi\n" + m[2] + "\n```\n\nexpands to:\n\n```charmi\n" + text + "\n```"
+    head = "```charmi\n" + m[2] + "\n```\n\n"
+    if idx is not None and m[2] == FMT_SIGNATURE:
+        notes = fmt_hover_notes(idx, m)
+        if len(notes) > 0:
+            head = head + "\n\n".join(notes) + "\n\n"
+    return head + "expands to:\n\n```charmi\n" + text + "\n```"
 
 
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     mc = idx.macro_at(offset)
     if mc is not None:
-        return {"contents": {"kind": "markdown", "value": macro_hover(mc)}, "range": li.range_of(mc[0], mc[1])}
+        return {"contents": {"kind": "markdown", "value": macro_hover(mc, idx)}, "range": li.range_of(mc[0], mc[1])}
+    tup = idx.tuple_at(offset)
+    if tup is not None:
+        # `.{a, b}` (phase 5e, D-248): the tuple type it is.
+        md = hover_markdown(type_str(tup[2]) or str(tup[2]), ["anonymous tuple `.{..}`: the tuple literal `(a, b,)`"],
+                            None)
+        return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(tup[0], tup[1])}
     bnode = idx.builtin_at(offset)
     if bnode is not None:
         bmd = builtin_hover(idx, bnode)
@@ -2138,6 +2235,8 @@ BUILTINS: list[tuple[str, str, str]] = [
     ("comptime_alloc", "@comptime_alloc(T, n) *mut T", "allocate `n` cells of comptime memory (decisions D-138)"),
     ("comptime_free", "@comptime_free(p)", "free a `@comptime_alloc` block (decisions D-138)"),
     ("comptime_slice", "@comptime_slice(p, n) []T", "a slice over `n` written cells of a comptime block (D-138)"),
+    ("type_of", "@type_of(e) type",
+     "the type of `e`, checked without evaluating it: nothing is moved or borrowed (phase 5e, D-249)"),
     ("This", "@This() type", "the innermost enclosing `struct` / `enum` type, like `Self` (spec 6.3, D-158)"),
     ("compile_error", "@compile_error(msg) never",
      "fail compilation with `msg` when evaluated: in a taken `comptime if` branch or a used instance (D-157)"),

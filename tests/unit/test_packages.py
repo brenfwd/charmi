@@ -397,7 +397,7 @@ class WarningTests(PackageTestCase):
         self.assertEqual(diags.render("short"), "<unknown>:0:0: warning[N013]: w\n<unknown>:0:0: note: n\n")
         for code in ("N010", "N011", "N012", "N013", "N014", "D004"):
             self.assertIn(code, D.ERROR_CODES)
-        self.assertEqual(D.WARNING_CODES, {"N013"})
+        self.assertEqual(D.WARNING_CODES, {"N013", "M005"})
 
 
 # ---------------------------------------------------------------------------
