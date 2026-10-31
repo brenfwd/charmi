@@ -263,9 +263,28 @@ class HFunction:
     # Its `unsafe` blocks in the order sema checked them (source order),
     # recorded by sema for ``unsafe_sites``.
     unsafe_blocks: list["HBlock"] = field(default_factory=list)
+    # Phase 5a (spec 7.5, decisions D-210): a `test "name" { ... }` block
+    # checked as a parameterless `!void` function -- ``test_name`` is its
+    # name as written (``adds``; "" for every other function), ``name`` the
+    # display name ``test "adds"``, ``symbol`` ``charmi:test:<module>:<k>``.
+    test_name: str = ""
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"
+
+
+@dataclass(eq=False)
+class HTest:
+    """One checked test (phase 5a, decisions D-210): its name as written,
+    the module path of its module, the function sema made for it and the
+    span of its name literal.  ``HProgram.tests`` lists them by module
+    path, then in source order; the runner's index of a test is its
+    position there."""
+
+    name: str
+    module: str
+    function: HFunction
+    span: Span
 
 
 @dataclass
@@ -363,6 +382,14 @@ class HProgram:
     # also inside an aggregate), which any client may call at run time --
     # run-time roots of a library without `main`.
     pub_const_fns: list[HFunction] = field(default_factory=list)
+    # Phase 5a (spec 7.5, 8.4; decisions D-210, D-213): the tests sema
+    # checked (``driver.Options.tests``: `check`, `test`, the language
+    # server), and for `charmi0 test` the generated runner
+    # ``charmi:test_main(index: u32) i32`` (also in ``functions``), which
+    # calls the index-th test and reports its verdict through std.testing's
+    # private runner functions; None otherwise.
+    tests: list[HTest] = field(default_factory=list)
+    test_main: HFunction | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -27,10 +27,15 @@ describe("package.json", () => {
       "charmi.server.cwd",
       "charmi.server.enable",
       "charmi.server.env",
+      "charmi.test.command",
       "charmi.trace.server",
     ]);
     const cmds = pkg.contributes.commands.map((c: any) => c.command).sort();
-    expect(cmds).toEqual(["charmi.restartServer", "charmi.showServerOutput"]);
+    // The test code lenses' commands (phase 5a, decisions D-218).
+    expect(cmds).toEqual(["charmi.restartServer", "charmi.runTest", "charmi.runTests", "charmi.showServerOutput"]);
+    expect(pkg.contributes.configuration.properties["charmi.test.command"].default).toBe(
+      "uv run --project ${workspaceFolder} charmi0 test",
+    );
     expect(pkg.activationEvents).toContain("onLanguage:charmi");
     expect(pkg.contributes.semanticTokenModifiers.map((m: any) => m.id)).toEqual(["linear"]);
   });

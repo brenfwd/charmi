@@ -55,7 +55,7 @@ import traceback
 
 from . import cir
 from . import codegen
-from .diagnostics import CompileError, Diagnostics, SourceFile, TooManyErrors
+from .diagnostics import CompileError, Diagnostics, SourceFile, Span, TooManyErrors
 
 
 class Options:
@@ -78,13 +78,26 @@ class Options:
     succeeded (``--emit-deps PATH``, phase 4d, decisions D-166): its target
     is ``output``, or the entry file when there is none (``check``).
     ``embed_cache``: an ``embed.FileCache`` the files ``@embed_file`` reads
-    are looked up in (the language server's; None: none)."""
+    are looked up in (the language server's; None: none).
+
+    Phase 5a (spec 7.5, 8.4; decisions D-211, D-215, D-216): ``tests`` --
+    the `test` blocks of the test-root modules are checked (`check`,
+    `test`, the language server; False for `build` / `run`, which do not
+    even name-resolve a test body); ``test_runner`` -- also generate the
+    runner ``charmi:test_main`` and build the test executable (`charmi0
+    test`); ``test_scope`` -- which modules are test roots: "file" (the
+    entry FILE), "package" (every module of the package's own roots and,
+    with ``test_files``, of its ``tests/`` root), "std" (every module of
+    the standard library); ``test_files`` -- files loaded as modules too
+    (every file of those roots)."""
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, output: str | None = None,
                  check_only: bool = False, stdlib: str | None = None, debug: bool = False,
                  search_paths: list[str] | None = None, manifest: object = None, entry_main: bool = True,
-                 main_stack: int | None = None, emit_deps_path: str | None = None, embed_cache: object = None):
+                 main_stack: int | None = None, emit_deps_path: str | None = None, embed_cache: object = None,
+                 tests: bool = False, test_runner: bool = False, test_scope: str = "file",
+                 test_files: list[str] | None = None):
         self.opt_level = opt_level
         self.debug = debug
         self.target_triple = target_triple
@@ -98,6 +111,10 @@ class Options:
         self.main_stack = main_stack
         self.emit_deps_path = emit_deps_path
         self.embed_cache = embed_cache
+        self.tests = tests or test_runner
+        self.test_runner = test_runner
+        self.test_scope = test_scope
+        self.test_files: list[str] = list(test_files or [])
 
     def codegen_options(self, main_stack: int = codegen.DEFAULT_MAIN_STACK) -> codegen.Options:
         return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack)
@@ -201,18 +218,29 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
 def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None:
     if stage == "project":
         from . import project
-        if opts.manifest is not None:
+        if opts.test_scope == "std":
+            # The standard library tested as itself (phase 5a, D-216): its
+            # files are `std.*` modules, so it is the only source root.
+            res.search = project.make_search_path(None, "", opts.search_paths, opts.stdlib)
+            project.drop_file_root(res.search)
+        elif opts.manifest is not None:
             assert isinstance(opts.manifest, project.Manifest)
             res.search = project.make_search_path(opts.manifest, os.path.dirname(res.path), opts.search_paths,
                                                   opts.stdlib)
         else:
             res.search = project.search_path_for_file(res.path, opts.search_paths, opts.stdlib, diags)
+        if opts.test_runner and opts.test_scope == "package" and isinstance(res.search, project.SearchPath):
+            project.add_tests_root(res.search)  # a package's `tests/` (phase 5a, D-216)
     elif stage == "parse":
         from . import parser
         res.module = parser.parse(res.source, diags)
     elif stage == "resolve":
         from . import resolve
-        res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main)
+        implicit: list[list[str]] = []
+        if opts.test_runner:
+            implicit.append(["std", "testing"])  # runs the tests (phase 5a, D-215)
+        res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main,
+                                    extra=opts.test_files, implicit=implicit)
     elif stage == "sema":
         from . import embed
         from . import sema
@@ -220,7 +248,10 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         if isinstance(opts.embed_cache, embed.FileCache):
             cache = opts.embed_cache
         res.embeds = embed.EmbedSession(cache)
-        res.hprog = sema.check(res.module, res.scope, diags, res.embeds)
+        mode = None
+        if opts.tests:
+            mode = sema.TestMode(test_roots(res.scope, opts.test_scope), opts.test_runner)
+        res.hprog = sema.check(res.module, res.scope, diags, res.embeds, mode)
     elif stage == "lower":
         from . import lower
         res.program = lower.lower_program(res.hprog, diags)
@@ -284,14 +315,73 @@ def manifest_of(search: object) -> object:
     return None
 
 
+def report_no_main(res: Result, diags: Diagnostics) -> bool:
+    """T013 when an executable is built from an entry module without
+    `main` (review 5a, decisions D-219): at the module's first `test`
+    (with a help naming `charmi0 test`) or at its start, instead of a
+    linker error.  False if the error limit was reached."""
+    from . import ast
+    if not isinstance(res.source, SourceFile):
+        return report_driver_error(diags, "T013", "the entry module has no `main` function")
+    span = Span(res.source, 0, 0)
+    first_test: ast.TestDecl | None = None
+    if isinstance(res.module, ast.Module):
+        for item in res.module.items:
+            if isinstance(item, ast.TestDecl) and first_test is None:
+                first_test = item
+    label = "no `main` in this module"
+    help_text = "add `pub fn main() void { ... }` (or `pub fn main() i32`) to the entry module (decisions D-016)"
+    if first_test is not None:
+        span = first_test.span
+        if first_test.name_span is not None:
+            span = first_test.span.to(first_test.name_span)
+        label = "this module has tests but no `main`"
+        help_text = ("run its tests with `charmi0 test " + res.source.path + "`, or add `pub fn main() void "
+                     "{ ... }` (decisions D-016, D-219)")
+    try:
+        diags.error("T013", "the entry module has no `main` function, so there is no program to build", span,
+                    label=label, help=help_text)
+    except TooManyErrors:
+        return False
+    return True
+
+
 def program_entry(prog: cir.Program | None) -> cir.Function | None:
-    """The program's entry point (``main``), or None (a library module)."""
+    """The program's entry point: the test runner ``charmi:test_main`` of a
+    test executable (phase 5a, D-215), else ``main``, or None (a library
+    module)."""
     if prog is None:
         return None
+    if prog.test_main is not None:
+        return prog.test_main
     for fn in prog.functions:
         if fn.symbol == "main":
             return fn
     return None
+
+
+def test_roots(scope: object, how: str) -> list:
+    """The test-root modules of the program (phase 5a, decisions D-211):
+    "file" -- the entry module; "package" -- the modules of the package's
+    own roots and of its ``tests/`` root; "std" -- the standard library's
+    modules.  `std`, ``-I`` and ``[source] path`` modules are never roots
+    otherwise."""
+    from . import resolve
+    out: list = []
+    if not isinstance(scope, resolve.ModuleScope):
+        return out
+    if how == "file" or scope.graph is None:
+        out.append(scope)
+        return out
+    for ms in scope.graph.modules:
+        kind = ""
+        if ms.root is not None:
+            kind = ms.root.kind
+        if how == "package" and (kind == "package" or kind == "tests"):
+            out.append(ms)
+        elif how == "std" and kind == "std":
+            out.append(ms)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +508,10 @@ def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
 
 
 def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
+    if opts.output is not None and res.program is not None and program_entry(res.program) is None:
+        if not report_no_main(res, diags):
+            res.aborted = True
+        return res
     if not run_stage("codegen", res, opts, diags):
         return res
     if not run_stage("stack", res, opts, diags):

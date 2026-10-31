@@ -137,6 +137,7 @@ THREAD_SLACK = 64 * 1024
 STACK_ROUND = 64 * 1024  # thread stack sizes are multiples of this (any page size)
 START_TRIES = 3
 START_FAILED = 71  # the exit status when no such thread can be made (EX_OSERR)
+TEST_USAGE = 2  # a test executable run without a valid test index (phase 5a, decisions D-215)
 ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc / musl)
 
 
@@ -682,9 +683,10 @@ class ModuleGen:
         llfn = ir.Function(self.module, fnty, name=llvm_symbol(fn))
         # LLVM reports the frame it lays out for the function (D-130).
         llfn.attributes = FrameSizeAttributes()
-        if is_main:
+        if is_main or fn is self.prog.test_main:
             # Called once by the start-up (D-132), never inlined into it: its
-            # frame is the first of the stack bound.
+            # frame is the first of the stack bound (also the test runner's,
+            # phase 5a, D-215).
             llfn.linkage = "internal"
             llfn.attributes.add("noinline")
         elif not fn.is_export:
@@ -898,6 +900,13 @@ class ModuleGen:
         self.declare_vtables()
         for fn in self.prog.functions:
             FunctionGen(self, fn, self.functions[fn]).run()
+        tm = self.prog.test_main
+        if tm is not None and tm in self.functions:
+            # A test executable (phase 5a, D-215): the start-up runs the
+            # runner with the index the C `main` parsed; a user `main` is an
+            # ordinary function nothing calls.
+            StartupGen(self, self.functions[tm], tm, self.prog.test_count).run()
+            return str(self.module)
         for fn in self.prog.functions:
             if fn.symbol == "main":
                 StartupGen(self, self.functions[fn], fn).run()
@@ -934,18 +943,27 @@ class StartupGen:
     made the program prints a line to standard error and exits with
     ``START_FAILED``, before any Charmi code ran.
 
-    The context the two share is ``[3 x i64]``: the deficit, the status (0
-    ran, 1 too small, 2 not measurable) and the Charmi `main`'s result.
+    The context the two share is ``[4 x i64]``: the deficit, the status (0
+    ran, 1 too small, 2 not measurable), the Charmi `main`'s result and --
+    for a test executable -- the test index.
     The C functions are those of POSIX threads plus ``pthread_getattr_np``
     (glibc, musl); a program that declares one of them with another type
-    gets it called through a cast of its declaration."""
+    gets it called through a cast of its declaration.
 
-    def __init__(self, m: ModuleGen, charmi_main: ir.Function, entry: cir.Function):
+    A test executable (phase 5a, decisions D-215; ``tests`` >= 0, the
+    number of tests) runs the runner ``charmi:test_main(index)`` instead:
+    its C `main` takes exactly one argument, a decimal index below
+    ``tests``, passed through the context; anything else prints a usage
+    line to standard error and exits with ``TEST_USAGE`` before any Charmi
+    code ran."""
+
+    def __init__(self, m: ModuleGen, charmi_main: ir.Function, entry: cir.Function, tests: int = -1):
         self.m = m
         self.charmi_main = charmi_main
         self.entry = entry
+        self.tests = tests
         self.ptr = m.ptr_type
-        self.ctx_ty = ir.ArrayType(I64, 3)
+        self.ctx_ty = ir.ArrayType(I64, 4)
         self.attr_ty = ir.ArrayType(I64, ATTR_WORDS)
 
     def run(self) -> None:
@@ -1028,15 +1046,99 @@ class StartupGen:
         if m.has_recursive:
             # sp >= need > main_stack: no wrap-around.
             b.store(b.sub(sp, ir.Constant(I64, m.opts.main_stack)), m.stack_limit())
-        r = b.call(self.charmi_main, [])
+        if self.tests >= 0:
+            index = b.trunc(b.load(self.slot(b, ctx, 3), typ=I64), I32, name="index")
+            r = b.call(self.charmi_main, [index])
+        else:
+            r = b.call(self.charmi_main, [])
         b.store(b.sext(r, I64), self.slot(b, ctx, 2))
         b.store(ir.Constant(I64, 0), self.slot(b, ctx, 1))
         b.ret(null)
         return fn
 
+    def message(self, name: str, text: str) -> ir.GlobalVariable:
+        data = text.encode("utf-8")
+        msg = ir.GlobalVariable(self.m.module, ir.ArrayType(ir.IntType(8), len(data)), name=name)
+        msg.linkage = "private"
+        msg.unnamed_addr = True
+        msg.global_constant = True
+        msg.align = 1
+        msg.initializer = ir.Constant(msg.type.pointee, bytearray(data))
+        return msg
+
+    def write_stderr(self, b: ir.IRBuilder, msg: ir.GlobalVariable) -> None:
+        """``write(2, msg, len)``, unless the program defines a `write` of
+        its own (an `export fn write` is not C's: no message)."""
+        existing = self.m.module.globals.get("write")
+        if isinstance(existing, ir.Function) and len(existing.blocks) > 0:
+            return
+        write = self.c_fn(b, "write", I64, [I32, self.ptr, I64])
+        n = msg.type.pointee.count
+        b.call(write, [ir.Constant(I32, 2), b.bitcast(msg, self.ptr), ir.Constant(I64, n)])
+
+    def parse_test_index(self, fn: ir.Function, b: ir.IRBuilder, ctx: ir.Value) -> None:
+        """A test executable's argument (D-215): ``argc == 2`` and
+        ``argv[1]`` a decimal number below ``self.tests`` (digits only, at
+        least one; the value is compared after each digit, so it never
+        overflows), stored in the context's index slot; otherwise a usage
+        line on standard error and the status ``TEST_USAGE``."""
+        argc = fn.args[0]
+        argv = fn.args[1]
+        i8 = ir.IntType(8)
+        usage = fn.append_basic_block("usage")
+        have = fn.append_basic_block("have_arg")
+        b.cbranch(b.icmp_signed("==", argc, ir.Constant(I32, 2)), have, usage)
+
+        b.position_at_end(have)
+        slot1 = b.gep(argv, [ir.Constant(I64, 1)], inbounds=True, source_etype=self.ptr)
+        arg = b.load(slot1, typ=self.ptr)
+        pos = b.alloca(I64, name="pos")
+        val = b.alloca(I64, name="value")
+        b.store(ir.Constant(I64, 0), pos)
+        b.store(ir.Constant(I64, 0), val)
+        loop = fn.append_basic_block("digit")
+        b.branch(loop)
+
+        b.position_at_end(loop)
+        p = b.load(pos)
+        cp = b.gep(arg, [p], inbounds=True, source_etype=i8)
+        ch = b.load(cp, typ=i8)
+        end = fn.append_basic_block("arg_end")
+        more = fn.append_basic_block("not_end")
+        b.cbranch(b.icmp_unsigned("==", ch, ir.Constant(i8, 0)), end, more)
+
+        b.position_at_end(more)
+        d = b.sub(b.zext(ch, I64), ir.Constant(I64, 48))
+        is_digit = fn.append_basic_block("is_digit")
+        b.cbranch(b.icmp_unsigned("<", d, ir.Constant(I64, 10)), is_digit, usage)
+
+        b.position_at_end(is_digit)
+        v = b.add(b.mul(b.load(val), ir.Constant(I64, 10)), d)
+        b.store(v, val)
+        b.store(b.add(p, ir.Constant(I64, 1)), pos)
+        b.cbranch(b.icmp_unsigned("<", v, ir.Constant(I64, max(self.tests, 0))), loop, usage)
+
+        b.position_at_end(end)
+        good = fn.append_basic_block("index_ok")
+        b.cbranch(b.icmp_unsigned(">", b.load(pos), ir.Constant(I64, 0)), good, usage)
+
+        b.position_at_end(usage)
+        text = (f"usage: a test executable takes one argument, the index of the test to run "
+                f"(0 to {self.tests - 1}); run it with `charmi0 test`\n")
+        if self.tests <= 0:
+            text = "usage: this test executable has no tests; run it with `charmi0 test`\n"
+        self.write_stderr(b, self.message("charmi:test_usage", text))
+        b.ret(ir.Constant(I32, TEST_USAGE))
+
+        b.position_at_end(good)
+        b.store(b.load(val), self.slot(b, ctx, 3))
+
     def gen_main(self, start: ir.Function) -> None:
         m = self.m
-        fn = ir.Function(m.module, ir.FunctionType(I32, []), name="main")
+        if self.tests >= 0:
+            fn = ir.Function(m.module, ir.FunctionType(I32, [I32, self.ptr]), name="main")
+        else:
+            fn = ir.Function(m.module, ir.FunctionType(I32, []), name="main")
         fn.attributes = FrameSizeAttributes()
         fn.attributes.add("nounwind")
         b = self.builder(fn)
@@ -1045,6 +1147,9 @@ class StartupGen:
         ctx = b.alloca(self.ctx_ty, name="ctx")
         size = b.alloca(I64, name="size")
         tries = b.alloca(I32, name="tries")
+        b.store(ir.Constant(I64, 0), self.slot(b, ctx, 3))
+        if self.tests >= 0:
+            self.parse_test_index(fn, b, ctx)
         b.store(ir.Constant(I64, thread_stack_size(m.opts.main_stack)), size)
         b.store(ir.Constant(I32, 0), tries)
         loop = fn.append_basic_block("try")
@@ -1103,18 +1208,8 @@ class StartupGen:
 
         b.position_at_end(fail)
         text = (f"charmi: cannot start the main thread: no thread with a stack of "
-                f"{thread_stack_size(m.opts.main_stack)} bytes\n").encode("utf-8")
-        msg = ir.GlobalVariable(m.module, ir.ArrayType(ir.IntType(8), len(text)), name="charmi:start_failed")
-        msg.linkage = "private"
-        msg.unnamed_addr = True
-        msg.global_constant = True
-        msg.align = 1
-        msg.initializer = ir.Constant(msg.type.pointee, bytearray(text))
-        existing = m.module.globals.get("write")
-        if not (isinstance(existing, ir.Function) and len(existing.blocks) > 0):
-            # (An `export fn write` of the program is not C's: no message.)
-            write = self.c_fn(b, "write", I64, [I32, self.ptr, I64])
-            b.call(write, [ir.Constant(I32, 2), b.bitcast(msg, self.ptr), ir.Constant(I64, len(text))])
+                f"{thread_stack_size(m.opts.main_stack)} bytes\n")
+        self.write_stderr(b, self.message("charmi:start_failed", text))
         b.ret(ir.Constant(I32, START_FAILED))
 
 
@@ -2177,7 +2272,8 @@ def emitted_program(prog: cir.Program) -> cir.Program:
     if len(functions) == len(prog.functions) and len(vtables) == len(prog.vtables):
         return prog
     return cir.Program(functions=functions, externs=prog.externs, structs=prog.structs,
-                       link_libs=prog.link_libs, enums=prog.enums, prechecks=prog.prechecks, vtables=vtables)
+                       link_libs=prog.link_libs, enums=prog.enums, prechecks=prog.prechecks, vtables=vtables,
+                       test_main=prog.test_main, test_count=prog.test_count)
 
 
 def generate(prog: cir.Program, opts: Options) -> str:

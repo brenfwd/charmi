@@ -970,8 +970,9 @@ class ReflectionFeatureTest(unittest.TestCase):
             self.assertEqual(len([x for x in sized if x == "size"]), 1)
             self.assertIn("align", sized)
             prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
+            # An integer type also has phase 5a's members (D-214), not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
-                                    "decls", "has"])
+                                    "decls", "has", "MIN", "MAX", "BITS", "signed"])
         finally:
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 

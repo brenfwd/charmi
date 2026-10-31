@@ -210,10 +210,13 @@ def lower_program(hprog: hir.HProgram, diags: Diagnostics) -> cir.Program:
         cf = ctx.functions.get(hf)
         if cf is not None and cf not in pub_const_fns:
             pub_const_fns.append(cf)
+    test_main: cir.Function | None = None
+    if hprog.test_main is not None:
+        test_main = ctx.functions.get(hprog.test_main)  # phase 5a (D-215)
     return cir.Program(functions=functions, externs=ctx.extern_list,
                        structs=list(hprog.structs), link_libs=list(hprog.link_libs),
                        enums=list(hprog.enums), prechecks=prechecks, vtables=ctx.vtable_list,
-                       pub_const_fns=pub_const_fns)
+                       pub_const_fns=pub_const_fns, test_main=test_main, test_count=len(hprog.tests))
 
 
 def check_link_names(functions: list[cir.Function], diags: Diagnostics) -> None:
@@ -236,6 +239,7 @@ def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
     b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
     b.fn.is_unsafe = hf.is_unsafe
     b.fn.is_export = hf.is_export
+    b.fn.test_name = hf.test_name  # a test: a run-time root (phase 5a, D-211)
     # A run-time root of a library (phase 4i, D-207): a `pub` function the
     # program declares; generic instances and members of constructed types
     # are reached through their callers.

@@ -66,14 +66,20 @@ language of this repository:
   their bindings (renaming `cond` renames `$cond`), the literal tokens are
   not; `Tokens`, `Ast(K)` and the other built-in types of macros hover with
   their fields and methods, `.` after a code value completes its API, and
-  `Ast(.` / `.parse(.` complete the `AstKind`s.
+  `Ast(.` / `.parse(.` complete the `AstKind`s.  `test` blocks (phase 5a)
+  are checked like `charmi0 check` checks them; hover on a test shows its
+  error set and docs, `testing.` completes std.testing's API, `u32.` / `T.`
+  complete `MIN`, `MAX`, `BITS`, `signed` and `child`, and each test gets a
+  **Run test** code lens (the first one also **Run all tests**), which runs
+  `charmi0 test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps
   `@builtin` names and suffixed literals whole.
 * **Snippets**: `fn`, `pubfn`, `method`, `linear struct`, `struct`, `enum`,
   `extern "c"`, `main`, `hello`, `if`, `ifelse`, `while`, `for`, `loop`,
   `match`, `unsafe`, `comptime`, `comptimeif`, `comptimefor`, `quote` (a
-  macro function: code in, code out), `defer`, `test`.
+  macro function: code in, code out), `defer`, `test`, `expecteq`
+  (`testing.expect_eq(u32, expected, actual)?`).
 
 ## Install
 
@@ -130,6 +136,7 @@ edit `.charmi` files elsewhere, point `charmi.server.args` at your checkout
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
 | `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
+| `charmi.test.command` | `"uv run --project ${workspaceFolder} charmi0 test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
 
 `command`, `args`, `cwd` and `env` values may use `${workspaceFolder}`,
 `${workspaceFolderBasename}`, `${userHome}`, `${pathSeparator}` and
@@ -159,6 +166,10 @@ Examples:
 * **Charmi: Show Language Server Output** (`charmi.showServerOutput`) — the
   *Charmi Language Server* output channel: the exact launch command line, the
   server's stderr log, and client errors.
+* **Charmi: Run Test** (`charmi.runTest`, arguments: the file and the test's
+  name) and **Charmi: Run All Tests in File** (`charmi.runTests`, the file;
+  without arguments the active file) — what the code lenses on `test`
+  blocks run, through `charmi.test.command` (phase 5a).
 
 If the server cannot be started (no charmi checkout for the default settings,
 uv not found, missing working directory, unresolved `${workspaceFolder}`), a

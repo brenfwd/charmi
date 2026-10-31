@@ -114,6 +114,7 @@ class FramingTest(unittest.TestCase):
 def corpus() -> list[str]:
     files = sorted(glob.glob(os.path.join(ROOT, "tests", "run", "**", "*.charmi"), recursive=True))
     files += sorted(glob.glob(os.path.join(ROOT, "tests", "reject", "**", "*.charmi"), recursive=True))
+    files += sorted(glob.glob(os.path.join(ROOT, "tests", "test", "**", "*.charmi"), recursive=True))
     return files
 
 
@@ -127,7 +128,8 @@ class PipelineTest(unittest.TestCase):
         of `charmi0 check` (same codes and spans).  A module of a package
         that is not its entry module is checked as a library module (its
         `main` is not the program's; phase 2.1), as the driver does with
-        `entry_main=False`."""
+        `entry_main=False`.  Both check the file's `test` blocks (phase 5a,
+        decisions D-211), also those of the `tests/test` corpus."""
         files = corpus()
         self.assertTrue(files)
         for path in files:
@@ -136,7 +138,7 @@ class PipelineTest(unittest.TestCase):
                     text = f.read()
                 diags = D.Diagnostics()
                 entry = analysis.is_entry_module(path)
-                driver.compile_file(path, driver.Options(check_only=True, entry_main=entry), diags)
+                driver.compile_file(path, driver.Options(check_only=True, entry_main=entry, tests=True), diags)
                 a = analysis.analyze(path, text)
                 want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
                 got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]

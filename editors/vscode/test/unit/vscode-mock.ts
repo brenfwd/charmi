@@ -241,6 +241,10 @@ export interface MockState {
   configChanged: EventEmitter<{ affectsConfiguration(s: string): boolean }>;
   /** number of FileSystemWatchers created */
   watchers?: number;
+  /** text sent to terminals created with `window.createTerminal` (phase 5a's test lenses) */
+  terminalText?: string[];
+  /** number of terminals created */
+  terminals?: number;
 }
 
 export function createVscodeMock(state: MockState): any {
@@ -306,6 +310,15 @@ export function createVscodeMock(state: MockState): any {
     activeTextEditor: undefined,
     visibleTextEditors: [],
     createOutputChannel: outputChannel,
+    createTerminal: (_opts?: unknown) => {
+      state.terminals = (state.terminals ?? 0) + 1;
+      return {
+        exitStatus: undefined,
+        show: () => {},
+        sendText: (text: string) => (state.terminalText = state.terminalText ?? []).push(text),
+        dispose: () => {},
+      };
+    },
     showErrorMessage: message,
     showWarningMessage: message,
     showInformationMessage: async () => undefined,

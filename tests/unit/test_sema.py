@@ -2418,5 +2418,49 @@ class UntakenBranchTests(SemaTestCase):
             pub fn main() i32 { walk(E).truncate(i32) }
             """)
 
+
+
+class TestBlockTests(SemaTestCase):
+    """Phase 5a (spec 7.5; decisions D-211): a checked `test` is a
+    parameterless `!void` function named `test "name"`, linked as
+    `charmi:test:<module>:<k>`, never `pub`; no tail (or a `void` one) is
+    `Ok({})`; tests are checked only in a test-root module."""
+
+    def check_tests(self, text: str):
+        src = SourceFile("tb.charmi", textwrap.dedent(text))
+        diags = Diagnostics()
+        module = parser.parse(src, diags)
+        scope = resolve.resolve(module, diags)
+        prog = sema.check(module, scope, diags, None, sema.TestMode([scope], False))
+        return prog, diags
+
+    def test_function_shape(self):
+        prog, diags = self.check_tests("""\
+            test "first" {}
+            test "with \\"quotes\\"" {
+                let x: u32 = 1
+                if x > 1 { return Err(error.Big) }
+            }
+            """)
+        self.assertEqual(diags.items, [], diags.render("short"))
+        tests = [f for f in prog.functions if f.test_name != ""]
+        self.assertEqual([(f.name, f.symbol, f.is_pub, f.params) for f in tests],
+                         [('test "first"', "charmi:test:tb:0", False, []),
+                          ('test "with \\"quotes\\""', "charmi:test:tb:1", False, [])])
+        self.assertEqual(str(tests[1].ret), 'test "with \\"quotes\\"".Error { Big }!void')
+        # The implied `Ok({})` is the body's tail.
+        body = tests[0].body
+        self.assertIsInstance(body.tail, hir.HMakeEnum)
+        self.assertEqual(body.tail.variant, T.OK_VARIANT)
+        self.assertEqual(HirValidator().program(prog), [])
+
+    def test_not_checked_without_test_mode(self):
+        _, _, prog, diags = run_front('test "t" { let x: u32 = missing }\n')
+        self.assertEqual(diags.items, [])
+        self.assertEqual([f for f in prog.functions if f.test_name != ""], [])
+        _, diags = self.check_tests('test "t" { let x: u32 = missing }\n')
+        self.assertEqual([d.code for d in diags.items], ["N001"])
+
+
 if __name__ == "__main__":
     unittest.main()

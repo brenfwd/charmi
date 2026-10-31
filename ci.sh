@@ -1,12 +1,16 @@
 #!/bin/sh
-# Full charmi0 test suite: tests/run + tests/reject corpus and tests/unit.
+# Full charmi0 test suite: tests/run + tests/reject + tests/test corpus,
+# tests/unit and the standard library's tests.
 # Extra arguments go to tests/run_tests.py (e.g. ./ci.sh -k reject/ -v).
 set -e
 cd "$(dirname "$0")"
 uv run python tests/run_tests.py --unit "$@"
 # Every run test again at -O2 and -Os and with DWARF (-g): each build must
 # print exactly what the default -O0 build prints (decisions D-098).
-uv run python tests/run_tests.py -k run/ --variants="-O2;-Os;-g;-O2 -g;-Os -g" "$@"
+uv run python tests/run_tests.py -k run/ -k test/ --variants="-O2;-Os;-g;-O2 -g;-Os -g" "$@"
+# The standard library's own `test` blocks (phase 5a, decisions D-217).
+uv run charmi0 test std
+uv run charmi0 test std -O2 -g
 uv run python examples/check.py
 
 # Tooling (docs/lsp.md): the language server tests, then the VS Code extension

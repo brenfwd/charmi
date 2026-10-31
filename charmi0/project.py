@@ -364,7 +364,8 @@ class SourceRoot:
     with (``["std"]`` for the standard library, else empty); ``kind``:
     ``"package"`` (an own root from ``charmi.toml``), ``"file"`` (the input
     file's directory, no ``charmi.toml``), ``"path"`` (``[source] path``),
-    ``"cli"`` (``-I``), ``"std"``."""
+    ``"cli"`` (``-I``), ``"std"``, ``"tests"`` (a package's ``tests/``
+    directory while `charmi0 test` tests the package, phase 5a)."""
 
     def __init__(self, dir: str, prefix: list[str], kind: str):
         self.dir = dir
@@ -562,6 +563,67 @@ def make_search_path(manifest: Manifest | None, entry_dir: str, cli_paths: list[
         sp.roots.append(SourceRoot(os.path.normpath(p), [], "cli"))
     sp.roots.append(SourceRoot(stdlib, ["std"], "std"))
     return sp
+
+
+# The test-only source root of a package (spec 7.6's layout; phase 5a,
+# decisions D-216): ``<package>/tests``, searched after the package's own
+# roots and its ``[source] path`` entries when `charmi0 test` tests the
+# package.
+TESTS_DIR = "tests"
+
+
+def add_tests_root(sp: SearchPath) -> SourceRoot | None:
+    """Add the package's ``tests/`` directory (if it exists) as a source
+    root of kind ``"tests"`` after the own roots and ``[source] path``
+    entries; returns it (None without a package or the directory)."""
+    m = sp.manifest
+    if m is None:
+        return None
+    d = os.path.normpath(os.path.join(m.dir, TESTS_DIR))
+    if not os.path.isdir(d):
+        return None
+    for r in sp.roots:
+        if r.kind == "tests" or r.real == os.path.realpath(d):
+            return None
+    root = SourceRoot(d, [], "tests")
+    k = 0
+    while k < len(sp.roots) and (sp.roots[k].kind == "package" or sp.roots[k].kind == "path"):
+        k += 1
+    sp.roots.insert(k, root)
+    return root
+
+
+def drop_file_root(sp: SearchPath) -> None:
+    """Remove the input file's directory from ``sp`` (`charmi0 test` of the
+    standard library: its files are found under the ``std`` root only)."""
+    roots: list[SourceRoot] = []
+    for r in sp.roots:
+        if r.kind != "file":
+            roots.append(r)
+    sp.roots = roots
+
+
+def module_files_under(d: str) -> list[str]:
+    """Every ``*.charmi`` file below the directory ``d``, sorted by path
+    (directories in name order, files before subdirectories): the modules
+    `charmi0 test` loads from a source root (D-216)."""
+    out: list[str] = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    subdirs: list[str] = []
+    for n in names:
+        full = os.path.join(d, n)
+        if os.path.isdir(full):
+            if not n.startswith("."):
+                subdirs.append(full)
+        elif n.endswith(SOURCE_EXT) and os.path.isfile(full):
+            out.append(full)
+    for sd in subdirs:
+        for f in module_files_under(sd):
+            out.append(f)
+    return out
 
 
 def search_path_for_file(path: str, cli_paths: list[str], stdlib: str | None,

@@ -858,6 +858,10 @@ class Function:
     # An instance's name in debug information (``max(i32)``; "" for any
     # other function, which uses ``name``; decisions D-147).
     debug_name: str = ""
+    # Phase 5a (decisions D-211): a test's name as written (``adds``; "" for
+    # every other function): a run-time root wherever tests are checked
+    # (``callgraph.run_time_roots``).
+    test_name: str = ""
 
     @property
     def entry(self) -> BasicBlock:
@@ -992,6 +996,12 @@ class Program:
     # (``hir.HProgram.pub_const_fns``): run-time roots of a library
     # without `main` (``callgraph.run_time_roots``; phase 4i review, D-207).
     pub_const_fns: list[Function] = field(default_factory=list)
+    # Phase 5a (decisions D-215): the test runner ``charmi:test_main(index:
+    # u32) i32`` of a `charmi0 test` executable (the program's entry point,
+    # called by the start-up with the index the C `main` parsed) and the
+    # number of tests it runs; None / 0 otherwise.
+    test_main: Function | None = None
+    test_count: int = 0
 
 
 # ---------------------------------------------------------------------------

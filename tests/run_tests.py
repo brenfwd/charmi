@@ -36,6 +36,13 @@ Test kinds:
   ``// expect-*`` directive (or declares ``pub fn main(``, which without a
   directive is a TEST BUG); other files are helper modules that tests
   import (``tests/run/shared/helper.charmi``), never tests of their own.
+* ``tests/test/**/*.charmi`` (phase 5a, decisions D-217): `test` blocks,
+  run with ``charmi0 test FILE --error-format=short`` (a package directory
+  below ``tests/test``: ``charmi0 test`` in that directory, its directives
+  in ``src/main.charmi``); the report on stdout must equal the ``//
+  expect-output:`` block exactly and the exit status ``// expect-exit:``
+  (default 0); warnings are matched as for run tests.  ``--variants``
+  applies to them too.
 * ``tests/unit/test_*.py``: unittest modules, run with ``--unit``.
 
 Usage::
@@ -303,6 +310,27 @@ def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]
             problems.append(f"expect-warning {describe_error(f, code, line, entry)}: line out of range")
     for f, code, line in sorted(warned & expected, key=triple_key):
         problems.append(f"{describe_error(f, code, line, entry)} is expected both as an error and as a warning")
+    if kind == "test":
+        # `tests/test` (D-217): errors (compile errors stop the run: exit 1,
+        # no report) and warnings are expected with markers, next to the
+        # report and the exit status.
+        expected = expected | warned
+        for f, code, line in sorted(expected, key=triple_key):
+            if f.startswith(STD_PREFIX):
+                continue
+            if f not in line_counts:
+                problems.append(f"expect-error {describe_error(f, code, line, entry)}: no such file in this test")
+            elif line < 1 or line > line_counts[f]:
+                problems.append(f"expect-error {describe_error(f, code, line, entry)}: line out of range")
+        for f, code, line in sorted(expected - marked, key=triple_key):
+            if f.startswith(STD_PREFIX):
+                continue
+            problems.append(f"expect-error/warning {describe_error(f, code, line, entry)} has no `// <- {code}` "
+                            f"marker on line {line}{in_file(f, entry)}")
+        for f, code, line in sorted(marked - expected, key=triple_key):
+            problems.append(f"marker `// <- {code}` on line {line}{in_file(f, entry)} has no "
+                            f"`// expect-error: {describe_error(f, code, line, entry)}`")
+        return problems
     if kind == "run":
         if len(expected) > 0:
             problems.append("run test has `// expect-error:` lines")
@@ -607,7 +635,7 @@ def discover(tests_dir: str = TESTS_DIR) -> list[TestCase]:
     is a test of its own); any other ``.charmi`` file is a single-file
     test if ``is_test_file`` says so (decisions D-088, D-108)."""
     cases: list[TestCase] = []
-    for kind in ("run", "reject"):
+    for kind in ("run", "reject", "test"):
         base = os.path.join(tests_dir, kind)
         found: list[TestCase] = []
         for dirpath, dirnames, filenames in os.walk(base):
@@ -797,7 +825,7 @@ def run_case(case: TestCase, opts: Options) -> Result:
         return Result(case, TEST_BUG, "\n".join(spec.problems))
     if opts.lint_only:
         return Result(case, PASS, "headers ok")
-    if case.kind == "run":
+    if case.kind == "run" or case.kind == "test":
         return run_run_test(case, spec, opts)
     return run_reject_test(case, spec, opts)
 
@@ -816,7 +844,45 @@ def run_run_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
     return Result(case, PASS, "\n".join(details))
 
 
+def run_test_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str]) -> Result:
+    """A `tests/test` case (phase 5a, D-217): ``charmi0 test`` prints the
+    report the case expects and exits with its status."""
+    exp = spec.exp
+    expected_out = exp.output if exp.output is not None else ""
+    argv = opts.compiler + ["test"] + case.target() + ["--error-format=short"] + flags + case.compiler_flags()
+    cmd = command_line(argv)
+    timeout = opts.compile_timeout + opts.run_timeout
+    comp = run_process(argv, timeout, case.cwd)
+    if comp.timed_out:
+        return Result(case, FAIL, f"`charmi0 test` timed out after {timeout:g}s\n$ {cmd}\nstdout so far:\n"
+                      + clip(comp.stdout))
+    if comp.start_error != "":
+        return Result(case, FAIL, comp.start_error)
+    if looks_like_crash(comp.stderr) or is_internal_error(comp.stderr):
+        return Result(case, FAIL, f"compiler crashed or reported I001 ({comp.describe()})\n$ {cmd}\n"
+                      + clip(comp.stderr + comp.stdout))
+    reported = parse_short_diagnostics(comp.stderr)
+    warned = error_triples(reported, case.root, case.cwd, "warning")
+    errors = error_triples(reported, case.root, case.cwd)
+    msgs: list[str] = []
+    if warned != spec.warnings:
+        msgs += compare_sets("warnings", spec.warnings, warned, case.entry)
+    if errors != spec.expected:
+        msgs += compare_sets("errors", spec.expected, errors, case.entry)
+    if comp.stdout != expected_out:
+        msgs.append("stdout differs:\n" + clip(output_diff(expected_out, comp.stdout)))
+    if comp.returncode != exp.exit_code:
+        msgs.append(f"expected exit status {exp.exit_code}, got {comp.describe()}")
+    if len(msgs) > 0:
+        if comp.stderr.strip() != "":
+            msgs.append("stderr:\n" + clip(comp.stderr))
+        return Result(case, FAIL, "\n".join(msgs + [f"$ {cmd}"]))
+    return Result(case, PASS, f"$ {cmd}\n{comp.describe()}")
+
+
 def run_run_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str]) -> Result:
+    if case.kind == "test":
+        return run_test_variant(case, spec, opts, flags)
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
     with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:

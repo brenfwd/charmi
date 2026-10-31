@@ -834,5 +834,34 @@ class CliTests(ModuleTestCase):
                                  f"`{os.path.join(self.root, 'isdir.charmi')}` is not a regular file"])
 
 
+
+
+class TestNameTests(ModuleTestCase):
+    """Phase 5a (decisions D-210): two tests of one module named alike are
+    N002, labelled at both; tests of different modules may share a name,
+    and a test defines no name (an item named like it is no clash)."""
+
+    def test_duplicate_test_names(self):
+        diags = self.expect({
+            "main.charmi": """\
+                import util
+                fn adds() u32 { 1 }
+                test "adds" {}
+                test "adds" {}  // <- N002
+                test "subs" {}
+                pub fn main() i32 { util.f().truncate(i32) +% adds().truncate(i32) }
+                """,
+            "util.charmi": """\
+                pub fn f() u32 { 2 }
+                test "adds" {}
+                test "x" {}
+                test "x" {}  // <- N002
+                """,
+        })
+        d = [x for x in diags.items if x.span is not None and x.span.line == 4 and x.code == "N002"][0]
+        self.assertEqual(d.message, 'two tests are named `test "adds"`')
+        self.assertEqual([lab.span.line for lab in d.secondary], [3])
+
+
 if __name__ == "__main__":
     unittest.main()

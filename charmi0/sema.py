@@ -2012,6 +2012,38 @@ def find_self_name(e: ast.Expr) -> ast.Name | None:
 # Module-level checker
 
 
+def test_display(name: str) -> str:
+    """A test's display name, ``test "adds"`` (phase 5a, D-211): the name
+    as a string literal again (``\\`` and ``"`` escaped; control characters
+    are S008)."""
+    out = ""
+    for ch in name:
+        if ch == "\\" or ch == '"':
+            out += "\\"
+        out += ch
+    return 'test "' + out + '"'
+
+
+def test_module_label(ms: R.ModuleScope) -> str:
+    """The module part of a test's link name and qualified name: the
+    module path (the file's stem for an entry file outside every root)."""
+    if ms.module_path != "":
+        return ms.module_path
+    stem = os.path.splitext(os.path.basename(ms.path))[0]
+    return stem
+
+
+def test_module_key(ms: R.ModuleScope) -> str:
+    return test_module_label(ms) + "\x00" + ms.path
+
+
+def byte_slice(data: bytes, span: Span) -> hir.HExpr:
+    """The string literal ``data`` as a ``[]u8`` (the ``&[N]u8 -> []u8``
+    coercion, D-058)."""
+    lit = hir.HStrLit(str_lit_type(len(data)), span, data)
+    return hir.HMakeSlice(T.SliceType(T.U8, False), span, lit, 0, len(data))
+
+
 class Checker:
     """Checks a whole program: the entry module ``scope`` and every module
     in ``scope.graph`` (phase 2d, decisions D-085).
@@ -2025,7 +2057,7 @@ class Checker:
     its names up where it was written."""
 
     def __init__(self, module: ast.Module, scope: R.ModuleScope, diags: Diagnostics,
-                 embeds: EM.EmbedSession | None = None):
+                 embeds: EM.EmbedSession | None = None, tests: "TestMode | None" = None):
         self.module = module
         self.scope = scope
         self.entry = scope
@@ -2281,6 +2313,15 @@ class Checker:
         # checked code for tools (``HProgram.untaken_checked``).
         self.untaken_use_branch: dict[tuple[str, int, int], tuple[str, int, int]] = {}
         self.checked_branches: set[tuple[str, int, int]] = set()
+        # Phase 5a (spec 7.5; decisions D-211..D-215): which tests are
+        # checked (``tests``: None -- `build` / `run`, no test body is even
+        # name-resolved), the symbols made for them (module path order, then
+        # source order), their items, and the generated runner.
+        self.tests = tests
+        self.test_syms: list[R.FnSymbol] = []
+        self.test_items: list[ast.TestDecl] = []
+        self.test_list: list[hir.HTest] = []
+        self.test_main: hir.HFunction | None = None
 
     def error(self, code: str, message: str, span: Span | None, label: str = "",
               help: str | None = None, secondary: list[Label] | None = None,
@@ -2473,6 +2514,7 @@ class Checker:
         # after their struct)
         for ms in modules:
             self.collect_module_fns(ms)
+        self.collect_tests()  # phase 5a: the tests of the test-root modules (D-211)
         for fsym in self.fn_order:
             self.declare_fn(fsym)
         for esym in self.extern_order:
@@ -2507,6 +2549,8 @@ class Checker:
         self.check_lazy_fns()
         self.resolve_all_error_sets()
         self.check_recursive_results()
+        self.check_test_sets()  # T036 once the tests' sets are resolved (phase 5a, D-212)
+        self.build_test_runner()  # `charmi0 test` only (D-215)
         # 6. the brace arguments of code no phase checked (phase 4f, D-190)
         self.check_unread_groups()
         # 7. what name resolution of untaken branches found (phase 4i, D-208)
@@ -2534,6 +2578,8 @@ class Checker:
         for cfn in self.closure_fns:
             if not cfn.precheck:
                 functions.append(cfn)
+        if self.test_main is not None:
+            functions.append(self.test_main)
         externs = []
         for esym in self.extern_order:
             if esym.hext is not None:
@@ -2560,7 +2606,8 @@ class Checker:
                             expansions=list(self.expansion_uses), raw_token_args=list(self.raw_token_args),
                             vtables=list(self.vtable_list), view_uses=list(self.view_uses),
                             untaken_uses=list(self.untaken_uses), untaken_checked=self.untaken_checked(),
-                            pub_const_fns=self.pub_const_fns())
+                            pub_const_fns=self.pub_const_fns(), tests=list(self.test_list),
+                            test_main=self.test_main)
 
     def precheck_only_fn(self, sym: R.FnSymbol) -> bool:
         """An instance made by the generic pre-check (a type argument is a
@@ -3033,7 +3080,7 @@ class Checker:
         if isinstance(item, ast.ImportDecl):
             pass  # resolved by `resolve` (decisions D-084)
         elif isinstance(item, ast.TestDecl):
-            self.error("T015", "`test` blocks are not supported yet (phase 5)", item.span)
+            pass  # checked as a function in a test-root module (`collect_tests`, phase 5a)
         elif isinstance(item, ast.ComptimeItem):
             pass  # evaluated after the constants (`eval_comptime_item`, phase 4a)
         elif isinstance(item, ast.MacroItem):
@@ -4007,6 +4054,8 @@ class Checker:
                 return ERR
             if e.name == "Index" and isinstance(base, T.ArrayType) and base.length > 0:
                 return T.RangeType(T.USIZE, 0, base.length)  # decisions D-122
+            if e.name == "child" and not self.hides_reflection(base, "child") and not T.contains_param(base):
+                return RF.child_type(base)  # `T.child` (phase 5a, decisions D-214)
             cons = T.constraint_of(base)
             if cons is not None:
                 # `W.Item` for a constrained `W` (phase 4g, decisions D-195).
@@ -4229,6 +4278,12 @@ class Checker:
                 return ERR
             if is_err(base):
                 return ERR
+            if e.name == "child" and not self.hides_reflection(base, "child"):
+                # `T.child` is a type (phase 5a, decisions D-214).
+                out = self.reflect("child", base, None, e.span, e.name_span, False, self.prechecking > 0)
+                if out.status == "ok" and isinstance(out.value, CT.VType):
+                    return out.value.ty
+                return ERR  # N004 (reported), or unknown in the generic pre-check
             if e.name in RF.MEMBERS and not self.hides_reflection(base, e.name):
                 self.error("N005", f"expected a type, found the reflection member `{source_text(e.span)}`", e.span,
                            label="not a type", help=f"`{e.name}` is a value of type `{RF.MEMBER_TYPES[e.name]}` "
@@ -6694,7 +6749,9 @@ class Checker:
             k = len(ms.module.items) - 1
             while k >= 0:
                 it = ms.module.items[k]
-                if not isinstance(it, ast.MacroItem):  # its call is read, or S008 / N001
+                if isinstance(it, ast.TestDecl) and it not in self.test_items:
+                    pass  # a test nothing checks is not even name-resolved (phase 5a, D-211)
+                elif not isinstance(it, ast.MacroItem):  # its call is read, or S008 / N001
                     stack.append((it, ()))
                 k -= 1
             while len(stack) > 0:
@@ -6939,8 +6996,12 @@ class Checker:
     def member_type(self, member: str) -> T.Type:
         """The type of a reflection member's value."""
         b = self.builtins()
-        if member == "linear" or member == "view" or member == "has":
+        if member == "linear" or member == "view" or member == "has" or member == "signed":
             return T.BOOL
+        if member == "child":
+            return T.TYPE
+        if member == "MIN" or member == "MAX" or member == "BITS":
+            return T.COMPTIME_INT
         if member == "size" or member == "align":
             return T.USIZE
         if member == "name":
@@ -7000,6 +7061,23 @@ class Checker:
             if RF.kind_name(t) == "":
                 return Reflected("error")
             return self.reflected(Reflected("ok", RF.kind_value(b, t), b.type_kind), t, member, name_span, quiet)
+        if member == "child" or member in RF.INT_MEMBERS:
+            # Phase 5a (decisions D-214): the element / target / base type,
+            # and the bounds, width and signedness of an integer type.
+            why = RF.applies(member, t)
+            if why != "":
+                if not quiet:
+                    self.report_once("N004", f"the reflection member `{member}` does not apply to `{t}`", name_span,
+                                     label="not a member of this type", help=why + " (decisions D-214)")
+                return Reflected("error")
+            if member == "child":
+                ct = RF.child_type(t)
+                assert ct is not None
+                return self.reflected(Reflected("ok", CT.VType(ct), T.TYPE), t, member, name_span, quiet)
+            v = RF.int_member(member, t)
+            if member == "signed":
+                return self.reflected(Reflected("ok", v, T.BOOL), t, member, name_span, quiet)
+            return self.reflected(Reflected("ok", v, T.COMPTIME_INT), t, member, name_span, quiet)
         why = RF.applies(member, t)
         if why != "":
             if not quiet:
@@ -7079,6 +7157,8 @@ class Checker:
             elif isinstance(v, CT.VSlice):
                 plural = "y" if v.length == 1 else "ies"
                 text = f"comptime-only, {v.length} entr{plural}"
+            elif isinstance(v, CT.VType):
+                text = str(v.ty)  # `T.child` (phase 5a)
             self.reflect_uses.append((span, t, member, text))
         return out
 
@@ -7611,6 +7691,8 @@ class Checker:
                 self.declare_template(sym)
                 return
         symbol = R.link_name(sym)  # `main` is renamed by check_main
+        if sym.test_decl is not None:
+            symbol = sym.test_symbol  # `charmi:test:<module>:<k>` (phase 5a, D-211)
         if isinstance(owner, (T.StructType, T.EnumType)) and owner.constructed:
             # Members of constructed types whose names spell alike in link
             # names (`Named("a b")` and `Named("a.b")`, a `struct` expression
@@ -7636,6 +7718,8 @@ class Checker:
                             instance_short=sym.short_text, precheck=sym.precheck)
         if d.is_unsafe:
             hfn.macro_origin = self.macro_origin(d.macro_origin)  # `charmi audit` (phase 4f, D-188)
+        if sym.test_decl is not None:
+            hfn.test_name = sym.test_decl.name
         seen: dict[str, Span] = {}
         saved_sig = self.sig_params
         saved_sig_spans = self.sig_param_spans
@@ -8028,6 +8112,258 @@ class Checker:
                 problems.append(f"`main` must return `i32` or `void`, not `{hfn.ret}`")
             self.error("T013", "invalid `main` signature", d.name_span, label="invalid signature",
                        notes=problems, help="use `pub fn main() i32` or `pub fn main() void` (decisions D-016)")
+
+    # -- tests (phase 5a, spec 7.5; decisions D-210..D-215) -------------------
+
+    def test_root_order(self) -> list[R.ModuleScope]:
+        """The test-root modules, by module path (then file path): the order
+        of ``HProgram.tests`` and of the runner's indexes."""
+        out: list[R.ModuleScope] = []
+        if self.tests is None:
+            return out
+        for ms in self.tests.roots:
+            if ms in out:
+                continue
+            j = len(out)
+            while j > 0 and test_module_key(out[j - 1]) > test_module_key(ms):
+                j -= 1
+            out.insert(j, ms)
+        return out
+
+    def collect_tests(self) -> None:
+        """One parameterless `!void` function per `test` block of a
+        test-root module (D-211), in module path order, then source order;
+        appended to ``fn_order``, so signatures, bodies, inferred error sets
+        and the CIR checkers treat it like any function.  The test of a
+        module that is no root -- every test in `build` / `run` -- is not
+        even name-resolved."""
+        for ms in self.test_root_order():
+            k = 0
+            for item in ms.module.items:
+                if not isinstance(item, ast.TestDecl):
+                    continue
+                name_span = item.name_span
+                if name_span is None:
+                    name_span = item.span
+                display = test_display(item.name)
+                ret = ast.ErrorUnionType(span=name_span, error=None, ok=ast.Name(span=name_span, ident="void"))
+                d = ast.FnDecl(span=item.span, is_pub=False, attrs=[], doc=item.doc, name=display,
+                               name_span=name_span, params=[], ret=ret, body=item.body)
+                sym = R.FnSymbol(display, name_span, d, None, display)
+                sym.module = ms
+                sym.is_pub = False
+                sym.test_decl = item
+                sym.test_symbol = "charmi:test:" + test_module_label(ms) + ":" + str(k)
+                self.test_syms.append(sym)
+                self.test_items.append(item)
+                self.fn_order.append(sym)
+                k += 1
+
+    def testing_module(self) -> R.ModuleScope | None:
+        """std.testing -- the standard library's ``testing.charmi`` -- when
+        the program has it (imported, loaded implicitly by `charmi0 test`,
+        or the entry file itself)."""
+        ms = self.graph.by_module_path.get(TESTING_MODULE)
+        if ms is not None and ms.root is not None and ms.root.kind == "std":
+            return ms
+        real = os.path.realpath(os.path.join(self.graph.stdlib, "testing.charmi"))
+        return self.graph.by_real_path.get(real)
+
+    def failure_type(self) -> T.Type | None:
+        """std.testing's `Failure`, the one linear payload a test's error
+        set may hold (as `TestFailed(Failure)`, D-212)."""
+        tms = self.testing_module()
+        if tms is None:
+            return None
+        sym = tms.lookup("Failure")
+        if not isinstance(sym, R.ConstSymbol):
+            return None
+        cv = self.eval_const(sym, sym.name_span)
+        if cv.kind == "type" and cv.type_value is not None:
+            return cv.type_value
+        return None
+
+    def check_test_sets(self) -> None:
+        """T036 (D-212): once a test's inferred set is resolved (through
+        nested `!T` helpers too), a variant with a linear payload other
+        than std.testing's `TestFailed(Failure)` would reach the runner,
+        which cannot consume it.  Reported at the test's name, with a label
+        and a note at the contribution that brought it."""
+        failure: T.Type | None = None
+        failure_known = False
+        for sym in self.test_syms:
+            es = sym.error_set
+            if not isinstance(es, T.EnumType) or es.error_set is None or es.error_set.has_error:
+                continue
+            for v in es.variants:
+                if v.payload is None or not T.is_linear(v.payload):
+                    continue
+                if not failure_known:
+                    failure = self.failure_type()
+                    failure_known = True
+                if v.name == "TestFailed" and failure is not None and v.payload is failure:
+                    continue
+                where = self.set_contribution(es, v.name)
+                secondary: list[Label] = []
+                notes: list[str] = []
+                if where is not None:
+                    secondary.append(Label(where, f"brings {variant_shape(v.name, v.payload)} into the test's "
+                                                  "errors"))
+                    notes.append(f"`{v.name}` reaches the test's error set `{es}` at "
+                                 f"{where.file.path}:{where.line}:{where.col}")
+                self.error("T036", f"a test's error carries a linear value: {variant_shape(v.name, v.payload)} "
+                           f"in `{es}`", sym.name_span, label="this test could fail with a linear value",
+                           secondary=secondary, notes=notes,
+                           help=f"the test runner cannot consume a `{v.payload}`: consume it before propagating "
+                                "the error (match the result, hand the value to its consuming function, then "
+                                "return an error without it, e.g. `testing.fail(..)`) (decisions D-212)")
+
+    def set_contribution(self, es: T.EnumType, name: str) -> Span | None:
+        """Where the inferred set ``es`` first got its variant ``name``: the
+        span of the source (``?``, ``Err(..)``, ``error.Name``) whose enum or
+        set has it."""
+        info = es.error_set
+        if info is None:
+            return None
+        for src in info.sources:
+            if src.kind == "name" and src.name == name:
+                return src.span
+            if (src.kind == "enum" or src.kind == "set") and isinstance(src.ty, T.EnumType):
+                if src.ty.variant_index(name) is not None:
+                    return src.span
+        return None
+
+    def build_test_runner(self) -> None:
+        """`charmi0 test` (D-215): ``charmi:test_main(index: u32) i32``,
+        HIR that calls the index-th test and matches its result by value --
+        `Ok` calls std.testing's private ``runner_pass()`` (status 0),
+        ``Err(.TestFailed(f))`` ``runner_fail(name, f)``, which consumes
+        ``f`` (status 1), any other variant ``runner_error(name, "V")``
+        (status 1; free payloads are dropped, linear ones are T036); an
+        index past the tests gives 2.  N009 at the first test when the
+        standard library has no std.testing."""
+        if self.tests is None or not self.tests.runner:
+            return
+        for sym in self.test_syms:
+            d = sym.test_decl
+            assert d is not None
+            span = d.name_span if d.name_span is not None else d.span
+            hfn = sym.hfn
+            if hfn is not None:
+                mod = ""
+                if sym.module is not None:
+                    mod = test_module_label(sym.module)
+                self.test_list.append(hir.HTest(d.name, mod, hfn, span))
+        tms = self.testing_module()
+        first: Span = self.entry.module.span
+        if len(self.test_syms) > 0:
+            first = self.test_syms[0].name_span
+        if tms is None:
+            if len(self.test_syms) > 0:
+                self.error("N009", "cannot find `std.testing`, which runs the tests", first,
+                           label="tests need std.testing",
+                           help=f"`charmi0 test` loads `std.testing` from the standard library "
+                                f"(`{self.graph.stdlib}`); pass `--stdlib DIR` naming one that has "
+                                "`testing.charmi` (decisions D-215)")
+            return
+        runners: list[hir.HFunction] = []
+        for rname in RUNNER_NAMES:
+            rsym = tms.lookup(rname)
+            if not isinstance(rsym, R.FnSymbol) or rsym.hfn is None:
+                if len(self.test_syms) > 0:
+                    self.error("N009", f"`std.testing` has no runner function `{rname}`", first,
+                               label="cannot run the tests",
+                               help="the standard library's testing.charmi is incomplete (decisions D-215)")
+                return
+            runners.append(rsym.hfn)
+        failure = self.failure_type()
+        # The runners are found by name; their signatures are checked too, so
+        # a damaged standard library is N009, not a bad call (D-215).
+        bytes_ty = T.SliceType(T.U8, False)
+        want: list[list[T.Type | None]] = [[], [bytes_ty, failure], [bytes_ty, bytes_ty]]
+        sigs = ["fn runner_pass() void", "fn runner_fail(name: []u8, f: Failure) void",
+                "fn runner_error(name: []u8, variant: []u8) void"]
+        ri = 0
+        while ri < len(runners):
+            rfn = runners[ri]
+            good = is_void(rfn.ret) and len(rfn.params) == len(want[ri])
+            pi = 0
+            while good and pi < len(want[ri]):
+                w = want[ri][pi]
+                if w is None or rfn.params[pi].ty != w:
+                    good = False
+                pi += 1
+            if not good:
+                if len(self.test_syms) > 0:
+                    self.error("N009", f"`std.testing`'s runner function `{RUNNER_NAMES[ri]}` has the wrong signature",
+                               first, label="cannot run the tests",
+                               help=f"the standard library's testing.charmi must declare `{sigs[ri]}` "
+                                    "(decisions D-215)")
+                return
+            ri += 1
+        index = hir.HLocal(name="index", ty=T.U32, mutable=False, span=first, is_param=True, id=0)
+        main = hir.HFunction(name=TEST_MAIN_SYMBOL, symbol=TEST_MAIN_SYMBOL, params=[index], ret=T.I32, body=None,
+                             span=first, name_span=first)
+        main.locals.append(index)
+        arms: list[hir.HMatchArm] = []
+        k = 0
+        while k < len(self.test_list):
+            t = self.test_list[k]
+            case = self.test_case(main, t, runners, failure)
+            if case is None:
+                return  # the test's signature or set failed (reported): nothing is lowered
+            arms.append(hir.HMatchArm([hir.HPatLit(t.span, T.U32, k)], case, t.span))
+            k += 1
+        arms.append(hir.HMatchArm([hir.HPatWild(first, T.U32)], hir.HIntLit(T.I32, first, 2), first))
+        scrut = hir.HLocalRef(T.U32, first, index)
+        match = hir.HMatch(T.I32, first, scrut, arms, first)
+        main.body = hir.HBlock(T.I32, first, [], match, first)
+        self.test_main = main
+
+    def test_case(self, main: hir.HFunction, t: hir.HTest, runners: list[hir.HFunction],
+                  failure: T.Type | None) -> hir.HExpr | None:
+        """The runner's arm for test ``t``: a by-value `match` of its result
+        (``build_test_runner``)."""
+        fn = t.function
+        res = fn.ret
+        if not isinstance(res, T.EnumType) or not T.is_result(res):
+            return None
+        es = res.args[1]
+        if not isinstance(es, T.EnumType):
+            return None
+        span = t.span
+        name = test_display(t.name).encode("utf-8")
+        call = hir.HCall(res, span, fn, [])
+        arms: list[hir.HMatchArm] = []
+        ok_pat = hir.HPatVariant(span, res, T.OK_VARIANT, hir.HPatWild(span, T.VOID))
+        arms.append(hir.HMatchArm([ok_pat], self.runner_call(runners[0], [], 0, span), span))
+        vi = 0
+        while vi < len(es.variants):
+            v = es.variants[vi]
+            sub: hir.HPattern | None = None
+            body: hir.HExpr
+            if v.payload is not None and failure is not None and v.name == "TestFailed" and v.payload is failure:
+                f = hir.HLocal(name="$failure", ty=v.payload, mutable=False, span=span, id=len(main.locals))
+                main.locals.append(f)
+                sub = hir.HPatBind(span, v.payload, f)
+                body = self.runner_call(runners[1], [byte_slice(name, span), hir.HLocalRef(v.payload, span, f)], 1,
+                                        span)
+            else:
+                if v.payload is not None:
+                    if T.is_linear(v.payload):
+                        return None  # T036 (reported)
+                    sub = hir.HPatWild(span, v.payload)
+                body = self.runner_call(runners[2], [byte_slice(name, span),
+                                                     byte_slice(v.name.encode("utf-8"), span)], 1, span)
+            inner = hir.HPatVariant(span, es, vi, sub)
+            arms.append(hir.HMatchArm([hir.HPatVariant(span, res, T.ERR_VARIANT, inner)], body, span))
+            vi += 1
+        return hir.HMatch(T.I32, span, call, arms, span)
+
+    def runner_call(self, fn: hir.HFunction, args: list[hir.HExpr], status: int, span: Span) -> hir.HExpr:
+        """``{ fn(args); status }``."""
+        call = hir.HCall(fn.ret, span, fn, args)
+        return hir.HBlock(T.I32, span, [hir.HExprStmt(span, call)], hir.HIntLit(T.I32, span, status), span)
 
     def declare_extern(self, sym: R.ExternFnSymbol) -> None:
         if sym.hext is not None:
@@ -9682,6 +10018,10 @@ class BodyChecker:
                 assert isinstance(ret, T.EnumType)
                 rt = ret.args[0]
             self.c.ensure_error_sets(rt, d.ret.span, True)
+        if self.sym is not None and self.sym.test_decl is not None:
+            # A test (phase 5a, decisions D-211): a missing or `void` tail
+            # is `Ok({})`, an `E!void` tail is returned like a `return`.
+            return self.check_block(body, None, None, ret)
         h = self.check_block(body, ret)
         self.mark_result(h)
         return h
@@ -11578,7 +11918,7 @@ class BodyChecker:
             if k is not None:
                 return self.make_variant(tp, k, None, e.span, e.name_span)
         cons = T.constraint_of(tp)
-        if cons is not None and not (e.name in RF.MEMBERS and self.param_member(tp, e.name) is None):
+        if cons is not None and not (e.name in RF.SPEC_MEMBERS and self.param_member(tp, e.name) is None):
             return self.constrained_assoc_value(e, tp, cons)  # `W.BUFFERED` (phase 4g, D-196)
         if T.is_closed_param(tp) and cons is None and e.name not in RF.MEMBERS:
             self.constrained_misuse(tp, f"`{e.name}`", e.name_span)  # `S.Item.X` (D-199)
@@ -12935,7 +13275,7 @@ class BodyChecker:
             if bound is not None:
                 return bound
         cons = T.constraint_of(tp)
-        if cons is not None and not (callee.name in RF.MEMBERS and self.param_member(tp, callee.name) is None):
+        if cons is not None and not (callee.name in RF.SPEC_MEMBERS and self.param_member(tp, callee.name) is None):
             return self.constrained_assoc_call(e, callee, tp, cons)  # `W.m(x)` (phase 4g, D-196)
         if T.is_closed_param(tp) and cons is None and callee.name not in RF.MEMBERS:
             self.constrained_misuse(tp, f"`{callee.name}`", callee.name_span)  # `S.Item.m(x)` (D-199)
@@ -16907,11 +17247,16 @@ class BodyChecker:
         e = unparen(e)
         return isinstance(e, (ast.Block, ast.If, ast.Loop, ast.While, ast.For, ast.Match))
 
-    def check_block(self, b: ast.Block, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HBlock:
+    def check_block(self, b: ast.Block, expected: T.Type | None, alt_opt: T.Type | None = None,
+                    test_result: T.Type | None = None) -> hir.HBlock:
         """``alt_opt``: the block is (a tail of) the right-hand side of a
         ``??`` on that ``?T`` and ``expected`` is its payload ``T``: a tail
         value of exactly type ``?T`` is kept, making the block a ``?T``
-        (``check_alt``, decisions D-111)."""
+        (``check_alt``, decisions D-111).  ``test_result``: the block is a
+        test's body and this its `!void` result (``expected`` None; phase
+        5a, decisions D-211): no tail or a `void` one means ``Ok({})``, a
+        tail coercing to the result is returned (an `E!void` widens like a
+        `return`), anything else is T001."""
         if b.is_comptime and not self.in_comptime():
             ch = self.check_comptime_block(b, expected, alt_opt)
             if isinstance(ch, hir.HBlock):
@@ -16952,6 +17297,8 @@ class BodyChecker:
         ty: T.Type = T.VOID
         if self.ct_stopped:
             ty = T.NEVER  # reported (C011), or unavailable in the pre-check (D-159): never lowered
+        elif test_result is not None and not tail_failed:
+            tail, ty = self.test_tail(tail_node, test_result, stmts, div, b)
         elif tail_failed:
             tail = self.err_expr(b.end_span)
             ty = ERR
@@ -17014,6 +17361,57 @@ class BodyChecker:
                 self.hfn.unsafe_blocks.append(hb)
         return hb
 
+    def test_tail(self, tail_node: ast.Expr | None, result: T.Type, stmts: list[hir.HStmt], div: bool,
+                  b: ast.Block) -> tuple[hir.HExpr | None, T.Type]:
+        """The value of a test's body (``check_block``'s ``test_result``;
+        phase 5a, decisions D-211): ``Ok({})`` after a missing tail, else
+        ``test_value`` of the tail."""
+        if tail_node is not None:
+            h = self.test_value(tail_node, result)
+            if is_never(h.ty):
+                return h, T.NEVER
+            return h, result
+        if div:
+            return None, T.NEVER
+        assert isinstance(result, T.EnumType)
+        ok = hir.HMakeEnum(result, b.end_span, T.OK_VARIANT, hir.HVoidLit(T.VOID, b.end_span))
+        return ok, result
+
+    def test_value(self, node: ast.Expr, result: T.Type) -> hir.HExpr:
+        """A test's tail, or a branch of a tail `if` / `match` / block, as a
+        value of the test's result (phase 5a, decisions D-211, D-219): a
+        block, an `if` with `else` and a `match` pass the result on to their
+        branches, so each branch is a test tail of its own (`void` means
+        ``Ok({})``, an `E!void` widens into the test's set like a `return`);
+        a `void` expression is a statement followed by ``Ok({})``; another
+        value coercing to the result is returned; anything else is T001."""
+        inner = unparen(node)
+        if isinstance(inner, ast.Block) and not (inner.is_comptime and not self.in_comptime()):
+            return self.check_block(inner, None, None, result)
+        if isinstance(inner, ast.If) and inner.else_ is not None and not (
+                inner.is_comptime and not self.plain_select(inner.cond)):
+            return self.check_if(inner, None, None, result)
+        if isinstance(inner, ast.Match):
+            return self.check_match(inner, None, None, result)
+        hint: T.Type | None = result
+        if self.is_blocklike(node):
+            hint = None  # a loop, an `if` without `else`: a statement
+        h = self.check_expr(node, hint)
+        h = self.use_value_as(h, hint)
+        if is_never(h.ty) or is_err(h.ty):
+            return h
+        if not is_void(h.ty):
+            if self.coerces_to(h, result):
+                return self.coerce(h, result)
+            self.error("T001", f"mismatched types: a test ends with `Ok({{}})`, an `E!void` value or nothing, "
+                       f"found `{h.ty}`", h.span, label="not the test's result",
+                       help="add `?` to propagate an error (`testing.expect_eq(u32, 1, x)?`), end the test with "
+                            "`Ok({})`, or make this value a statement (decisions D-211)")
+            return h
+        assert isinstance(result, T.EnumType)
+        ok = hir.HMakeEnum(result, h.span, T.OK_VARIANT, hir.HVoidLit(T.VOID, h.span))
+        return hir.HBlock(result, h.span, [hir.HExprStmt(h.span, h)], ok, h.span, False)
+
     def check_comptime_block(self, b: ast.Block, expected: T.Type | None, alt_opt: T.Type | None) -> hir.HExpr:
         """``comptime { ... }`` / ``comptime expr`` in run-time code (spec
         6.1, decisions D-040, D-137): checked as a comptime region, then
@@ -17054,13 +17452,23 @@ class BodyChecker:
     def stmt_diverges(self, s: hir.HStmt) -> bool:
         return stmt_always_diverges(s)
 
-    def check_if(self, e: ast.If, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
+    def check_if(self, e: ast.If, expected: T.Type | None, alt_opt: T.Type | None = None,
+                 test_result: T.Type | None = None) -> hir.HExpr:
         """``alt_opt``: as for ``check_block`` -- if a branch is a ``?T``, the
-        `if` is one and its ``T`` branches are wrapped in ``Some``."""
+        `if` is one and its ``T`` branches are wrapped in ``Some``.
+        ``test_result``: the `if` (with `else`) ends a test, and each branch
+        is a test tail of that result (``test_value``, D-219)."""
         if e.is_comptime and not self.plain_select(e.cond):
             return self.check_comptime_if(e, expected, alt_opt)  # phase 4c (D-155)
         cond = self.expr_to(e.cond, T.BOOL)
         if_span = kw_span(e.span, 2)
+        if test_result is not None and e.else_ is not None:
+            then = self.check_block(e.then, None, None, test_result)
+            els = self.check_else(e.else_, None, None, test_result)
+            ty = test_result
+            if is_never(then.ty) and is_never(els.ty):
+                ty = T.NEVER
+            return hir.HIf(ty, e.span, cond, then, els, if_span)
         if e.else_ is None:
             if is_void(expected):
                 then = self.check_block(e.then, T.VOID)
@@ -17102,9 +17510,15 @@ class BodyChecker:
             return node.tail.span
         return node.span
 
-    def check_else(self, node: ast.Expr, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
+    def check_else(self, node: ast.Expr, expected: T.Type | None, alt_opt: T.Type | None = None,
+                   test_result: T.Type | None = None) -> hir.HExpr:
         if isinstance(node, ast.Block):
-            return self.check_block(node, expected, alt_opt)
+            return self.check_block(node, expected, alt_opt, test_result)
+        if test_result is not None:
+            h = self.test_value(node, test_result)  # an `else if` ending a test (D-219)
+            if isinstance(h, (hir.HIf, hir.HBlock)):
+                return h
+            return hir.HBlock(h.ty, node.span, [], h, node.span, False)
         if isinstance(node, ast.If):
             h = self.check_if(node, expected, alt_opt)
             if isinstance(h, hir.HIf):
@@ -18377,9 +18791,12 @@ class BodyChecker:
 
     # -- match and `?` (decisions D-068..D-071) -------------------------------
 
-    def check_match(self, e: ast.Match, expected: T.Type | None, alt_opt: T.Type | None = None) -> hir.HExpr:
+    def check_match(self, e: ast.Match, expected: T.Type | None, alt_opt: T.Type | None = None,
+                    test_result: T.Type | None = None) -> hir.HExpr:
         """``alt_opt``: as for ``check_block`` -- if an arm is a ``?T``, the
-        `match` is one and its ``T`` arms are wrapped in ``Some``."""
+        `match` is one and its ``T`` arms are wrapped in ``Some``.
+        ``test_result``: the `match` ends a test, and each arm is a test
+        tail of that result (``test_value``, D-219)."""
         match_span = kw_span(e.span, 5)
         scrut = self.check_expr(e.scrutinee, None)
         if not is_err(scrut.ty) and not is_never(scrut.ty):
@@ -18451,7 +18868,9 @@ class BodyChecker:
                                            help="every alternative of a `|` pattern must bind the same names "
                                                 "(decisions D-068)")
                     hpats.append(hp)
-            if expected is None and found is None:
+            if test_result is not None:
+                body = self.test_value(arm.body, test_result)
+            elif expected is None and found is None:
                 body = self.check_expr(arm.body, None)
                 body = self.use_value(body)
                 if is_comptime_int(body.ty) or is_comptime_float(body.ty) or is_null(body.ty):
@@ -18486,7 +18905,9 @@ class BodyChecker:
         for a in arms:
             if not is_never(a.body.ty):
                 all_never = False
-        if expected is not None and not all_never:
+        if test_result is not None and not all_never:
+            ty = test_result
+        elif expected is not None and not all_never:
             ty = expected
             if alt_opt is not None and self.any_arm_is(arms, alt_opt):
                 for a in arms:
@@ -20258,11 +20679,33 @@ class UntakenResolver:
 
 
 def check(module: ast.Module, scope: R.ModuleScope, diags: Diagnostics,
-          embeds: EM.EmbedSession | None = None) -> hir.HProgram:
+          embeds: EM.EmbedSession | None = None, tests: "TestMode | None" = None) -> hir.HProgram:
     """Check the program whose entry module is ``module`` (``scope`` from
     ``resolve.resolve``): every module of ``scope.graph``, or ``module``
     alone if the scope has no graph.  ``embeds``: the files ``@embed_file``
     reads (phase 4d, D-165; default: a fresh ``embed.EmbedSession``, so
-    each file is read once per compilation)."""
-    c = Checker(module, scope, diags, embeds)
+    each file is read once per compilation).  ``tests``: the modules whose
+    `test` blocks are checked, and whether the runner is generated (phase
+    5a, decisions D-211); None checks no test (`build`, `run`)."""
+    c = Checker(module, scope, diags, embeds, tests)
     return c.run()
+
+
+class TestMode:
+    """Which tests sema checks (phase 5a, decisions D-211): the `test`
+    blocks of ``roots`` (modules of the program: the entry FILE, or the
+    package's modules, or the standard library's), and -- ``runner``, for
+    `charmi0 test` -- the generated ``charmi:test_main`` that runs them."""
+
+    def __init__(self, roots: list[R.ModuleScope], runner: bool):
+        self.roots = roots
+        self.runner = runner
+
+
+# The generated test runner's link name (phase 5a, decisions D-215): the
+# start-up calls it with the index the C `main` parsed; `charmi:` names are
+# never Charmi link names (D-132).
+TEST_MAIN_SYMBOL = "charmi:test_main"
+# std.testing's private runner functions and its failure type (D-213).
+RUNNER_NAMES = ["runner_pass", "runner_fail", "runner_error"]
+TESTING_MODULE = "std.testing"

@@ -144,6 +144,7 @@ class Server:
             "textDocument/references": self.on_references,
             "textDocument/documentHighlight": self.on_highlight,
             "textDocument/documentSymbol": self.on_document_symbol,
+            "textDocument/codeLens": self.on_code_lens,
             "textDocument/completion": self.on_completion,
             "textDocument/prepareRename": self.on_prepare_rename,
             "textDocument/rename": self.on_rename,
@@ -771,6 +772,15 @@ class Server:
             return []
         return F.document_symbols(idx, st.doc.index, self.hierarchical_symbols, st.doc.uri)
 
+    def on_code_lens(self, params: dict):
+        """"Run test" / "Run all tests" lenses on `test` blocks (phase 5a,
+        decisions D-218)."""
+        st = self.state_for(params)
+        idx = st.analysis.index if st.analysis is not None else None
+        if idx is None:
+            return []
+        return F.code_lenses(idx, st.doc.index, uri_to_path(st.doc.uri))
+
     def on_completion(self, params: dict):
         st, idx, offset = self.index_and_offset(params)
         if idx is None:
@@ -823,6 +833,7 @@ def capabilities() -> dict:
         "documentSymbolProvider": True,
         "completionProvider": {"triggerCharacters": ["."], "resolveProvider": False},
         "renameProvider": {"prepareProvider": True},
+        "codeLensProvider": {"resolveProvider": False},
         "semanticTokensProvider": {"legend": F.semantic_legend(), "full": True, "range": False},
     }
 

@@ -272,17 +272,21 @@ def run_time_roots(prog: cir.Program) -> list[cir.Function]:
     instances, like the members of constructed types, are reached through
     their callers) and every function a ``pub`` constant's value holds
     (``Program.pub_const_fns``: ``pub const F: fn(u32) u32 = rec`` lets any
-    client call ``rec``).  Phase 5a's test entry points (``charmi:test_main``
-    and the tests it calls) and Phase 6's thread entries join this list.
-    ``charmi0 check``, ``charmi0 build`` and the language server all take
-    their roots from here, so for one entry they report the same P006."""
+    client call ``rec``).  Phase 5a's test entry points join them
+    (decisions D-211, D-215): every checked test (``Function.test_name``;
+    `check`, `test` and the language server check tests) and the test
+    runner ``Program.test_main``, which calls them -- a user `main` stays
+    a root in a test executable, so `test` reports the same P006 as
+    `check`.  Phase 6's thread entries will join this list.  ``charmi0
+    check``, ``charmi0 build`` and the language server all take their roots
+    from here, so for one entry they report the same P006."""
     has_main = False
     for fn in prog.functions:
         if fn.symbol == "main":
             has_main = True
     out: list[cir.Function] = []
     for fn in prog.functions:
-        if fn.symbol == "main" or fn.is_export:
+        if fn.symbol == "main" or fn.is_export or fn.test_name != "" or fn is prog.test_main:
             out.append(fn)
         elif not has_main and fn.is_pub:
             out.append(fn)

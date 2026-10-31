@@ -11,6 +11,12 @@ Usage (from the repo root):  uv run python examples/check.py
   spec 7.6): each is run without FILE from its own directory (so it builds
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi.
+* An example with `test` blocks (phase 5a, decisions D-216) is also run
+  with `charmi0 test` at each of those builds: it must exit 0 and print
+  exactly its `// expect-test-output:` block.
+
+A block ends at the first line that is not a `//` comment or is another
+`// expect-...:` directive.
 """
 
 import os
@@ -26,16 +32,36 @@ COMPILER = [sys.executable, "-m", "charmi0"]
 VARIANTS = [[], ["-O2"], ["-Os"], ["-g"], ["-O2", "-g"]]
 
 
-def expected_output(text):
+def expected_output(text, directive="// expect-output:"):
     lines = text.splitlines()
     for i, line in enumerate(lines):
-        if line.strip() == "// expect-output:":
+        if line.strip() == directive:
             out = []
             for rest in lines[i + 1:]:
-                if not rest.startswith("//"):
+                if not rest.startswith("//") or re.match(r"^// expect-[a-z-]+:", rest):
                     break
                 out.append(rest[3:] if rest.startswith("// ") else rest[2:])
             return "\n".join(out) + "\n"
+    return None
+
+
+TEST_BLOCK = re.compile(r'^test\s+"', re.MULTILINE)
+
+
+def check_tests(path, text):
+    """`charmi0 test` of an example with `test` blocks: exit 0 and the
+    `// expect-test-output:` block, at every variant."""
+    want = expected_output(text, "// expect-test-output:")
+    if want is None:
+        return "has `test` blocks but no `// expect-test-output:` block"
+    for flags in VARIANTS:
+        proc = subprocess.run(COMPILER + ["test", path] + flags, cwd=ROOT, capture_output=True, text=True,
+                              timeout=300)
+        label = " ".join(flags) if flags else "-O0"
+        if proc.returncode != 0:
+            return f"[test {label}] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
+        if proc.stdout != want:
+            return f"[test {label}] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
     return None
 
 
@@ -45,7 +71,12 @@ def expected_errors(text):
 
 
 def check_run(path):
-    want = expected_output(open(path).read())
+    text = open(path).read()
+    want = expected_output(text)
+    if TEST_BLOCK.search(text) is not None:
+        err = check_tests(path, text)
+        if err is not None:
+            return err
     for flags in VARIANTS:
         proc = subprocess.run(COMPILER + ["run", path] + flags, cwd=ROOT, capture_output=True, text=True,
                               timeout=300)

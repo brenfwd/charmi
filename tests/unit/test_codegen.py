@@ -1007,7 +1007,20 @@ class CliTests(CodegenTestCase):
         c = cli.parse_args(["check", "x.charmi", "--dump-cir", "--error-format=short"])
         self.assertTrue(c.dump_cir)
         self.assertEqual(c.command, "check")
-        self.assertEqual(cli.parse_args(["test", "whatever"]).rest, ["whatever"])
+        # `test` (phase 5a, decisions D-216) takes FILEs or a DIR, the build
+        # flags but `-o`, and `--filter TEXT` / `--exact`.
+        t = cli.parse_args(["test", "whatever.charmi", "-O2", "-g", "--filter", "adds", "--filter=sub",
+                            "--exact"])
+        self.assertEqual(t.files, ["whatever.charmi"])
+        self.assertEqual(t.filters, ["adds", "sub"])
+        self.assertTrue(t.exact)
+        self.assertTrue(t.debug)
+        self.assertEqual(t.opt_level, 2)
+        for bad in (["test", "x.charmi", "-o", "y"], ["test", "x.charmi", "--bogus"],
+                    ["test", "x.charmi", "--dump-cir"], ["test", "x.charmi", "--exact"],
+                    ["test", "x.charmi", "--", "a"], ["test", "x.charmi", "--emit-deps", "d"]):
+            with self.assertRaises(cli.UsageError, msg=str(bad)):
+                cli.parse_args(bad)
 
     def test_usage_errors(self):
         bad = [
@@ -1058,9 +1071,14 @@ class CliTests(CodegenTestCase):
         proc = run_cli(["--help"])
         self.assertEqual(proc.returncode, 0)
         self.assertIn("usage:", proc.stdout)
-        proc = run_cli(["test"])
-        self.assertEqual(proc.returncode, 0)
-        self.assertIn("phase 5", proc.stderr)
+        # `test` with no FILE outside a package, or a DIR that is neither a
+        # package nor the standard library: usage errors (phase 5a, D-216).
+        proc = run_cli(["test"], cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("usage:", proc.stderr)
+        proc = run_cli(["test", self.tmp])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("neither a package", proc.stderr)
         missing = os.path.join(self.tmp, "missing.charmi")
         proc = run_cli(["check", missing, "--error-format=short"])
         self.assertEqual(proc.returncode, 1)

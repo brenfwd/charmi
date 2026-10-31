@@ -30,6 +30,7 @@ import {
 } from "vscode-languageclient/node";
 import {
   buildServerLaunch,
+  buildTestCommand,
   describeLaunch,
   launchProblem,
   pickWorkspaceFolder,
@@ -325,6 +326,32 @@ async function stopClient(): Promise<void> {
   terminate(s.process, KILL_GRACE_MS);
 }
 
+// The terminal the test code lenses run `charmi0 test` in (phase 5a,
+// decisions D-218): reused while it is open.
+let testTerminal: vscode.Terminal | undefined;
+
+/** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmi0 test` in a terminal. */
+function runTests(file: unknown, name?: unknown): void {
+  let path = typeof file === "string" ? file : undefined;
+  if (path === undefined) {
+    const doc = vscode.window.activeTextEditor?.document;
+    if (doc === undefined || doc.uri.scheme !== "file") {
+      void vscode.window.showErrorMessage("Charmi: save the file to run its tests");
+      return;
+    }
+    path = doc.uri.fsPath;
+  }
+  const setting = vscode.workspace.getConfiguration("charmi").get<string>("test.command");
+  const cmd = buildTestCommand(setting, path, typeof name === "string" ? name : undefined,
+    { workspaceFolder: workspaceFolderPath(), env: process.env, home: os.homedir() });
+  if (testTerminal === undefined || testTerminal.exitStatus !== undefined) {
+    testTerminal = vscode.window.createTerminal({ name: "Charmi Tests", cwd: workspaceFolderPath() });
+  }
+  testTerminal.show(true);
+  testTerminal.sendText(cmd);
+  log(`running tests: ${cmd}`);
+}
+
 export function restartServer(): Promise<void> {
   if (restartQueued) return queue; // coalesce: one restart that has not begun yet covers this one
   restartQueued = true;
@@ -352,6 +379,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     watcher,
     vscode.commands.registerCommand("charmi.restartServer", () => restartServer()),
     vscode.commands.registerCommand("charmi.showServerOutput", () => output?.show(true)),
+    vscode.commands.registerCommand("charmi.runTest", (file: unknown, name: unknown) => runTests(file, name)),
+    vscode.commands.registerCommand("charmi.runTests", (file: unknown) => runTests(file)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("charmi.server")) {
         log("charmi.server settings changed");

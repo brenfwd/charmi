@@ -41,15 +41,91 @@ from . import resolve as R
 from . import types as T
 
 # The reflection members of a type value (spec 3.2; ``view`` closes D-118's
-# "left to phase 4").  ``has`` is called: ``T.has(name)``.
+# "left to phase 4").  ``has`` is called: ``T.has(name)``.  Phase 5a
+# (decisions D-214) adds ``child`` (the element, target or base type) and
+# the integer members ``MIN``, ``MAX``, ``BITS`` and ``signed``.
 MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kind_of", "fields", "variants", "decls",
-                            "has")
+                            "has", "child", "MIN", "MAX", "BITS", "signed")
+
+# The members spec 3.2 lists: what a parameter constrained by an interface
+# has besides the interface's members (spec 3.5 "Constraints"; the phase 5a
+# members depend on the type being an integer, a sequence or a reference,
+# which no interface can require, so there they are C006 like any other
+# undeclared member).
+SPEC_MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
+                                 "decls", "has")
+
+# The members whose answer is about an integer type (phase 5a): of every
+# integer type and of a `Range(T, lo, hi)`.
+INT_MEMBERS: tuple[str, ...] = ("MIN", "MAX", "BITS", "signed")
 
 # What each member gives (hovers, completion, messages).
 MEMBER_TYPES: dict[str, str] = {
     "linear": "bool", "view": "bool", "size": "usize", "align": "usize", "name": "[]u8",
     "kind_of": "TypeKind", "fields": "[]Field", "variants": "[]Variant", "decls": "[]Decl", "has": "fn([]u8) bool",
+    "child": "type", "MIN": "comptime_int", "MAX": "comptime_int", "BITS": "comptime_int", "signed": "bool",
 }
+
+# One line per member for hovers and completion (phase 5a adds the docs of
+# the members; the language server shows them).
+MEMBER_DOCS: dict[str, str] = {
+    "linear": "the type must be consumed exactly once (spec 3, 4)",
+    "view": "the type holds a reference: a view type (spec 4.4)",
+    "size": "the size in bytes",
+    "align": "the alignment in bytes",
+    "name": "the type's name as diagnostics print it",
+    "kind_of": "which kind of type it is (`TypeKind`)",
+    "fields": "the fields of a struct or tuple, in declaration order",
+    "variants": "the variants of an enum, in declaration order",
+    "decls": "the associated functions and constants",
+    "has": "whether `T.name` or `x.name` resolves",
+    "child": "the element of an array or slice, the target of a reference or raw pointer, the integer type of "
+             "a `Range`",
+    "MIN": "the smallest value of an integer type (`lo` of a `Range`)",
+    "MAX": "the largest value of an integer type (`hi - 1` of a `Range`)",
+    "BITS": "the width of an integer type in bits",
+    "signed": "whether an integer type is signed",
+}
+
+
+def child_type(t: T.Type) -> T.Type | None:
+    """``T.child`` (phase 5a, decisions D-214): the element type of an
+    array or slice, the target of a reference or raw pointer (``?*T``
+    too), the integer type of a ``Range``; None for any other type."""
+    if isinstance(t, T.ArrayType) or isinstance(t, T.SliceType):
+        return t.elem
+    if isinstance(t, T.RefType) or isinstance(t, T.RawPtrType):
+        return t.pointee
+    if isinstance(t, T.RangeType):
+        return t.base
+    return None
+
+
+def int_member(member: str, t: T.Type) -> object:
+    """``T.MIN`` / ``T.MAX`` / ``T.BITS`` (an ``int``, a ``comptime_int``)
+    and ``T.signed`` (a ``bool``) of an integer type or a ``Range(T, lo,
+    hi)`` (``lo``, ``hi - 1``, ``T``'s bits and signedness); None for any
+    other type (phase 5a, decisions D-214)."""
+    base: T.IntType | None = None
+    lo = 0
+    hi = 0
+    if isinstance(t, T.IntType):
+        base = t
+        lo = t.min
+        hi = t.max
+    elif isinstance(t, T.RangeType):
+        base = t.base
+        lo = t.lo
+        hi = t.hi - 1
+    if base is None:
+        return None
+    if member == "MIN":
+        return lo
+    if member == "MAX":
+        return hi
+    if member == "BITS":
+        return base.bits
+    return base.signed
 
 # The variants of the built-in enum ``TypeKind``, in order (decisions D-154):
 # one per ``types.py`` class.  4e adds ``Code`` (``Tokens``, ``Token``,
@@ -496,6 +572,17 @@ def cached_list(b: Builtins, member: str, t: T.Type, view: str, methods: set[str
 def applies(member: str, t: T.Type) -> str:
     """"" if the member applies to ``t``, else the help naming what does
     (N004, decisions D-154)."""
+    if member == "child":
+        if child_type(t) is not None:
+            return ""
+        return (f"`child` is the element of an array or slice, the target of a reference or raw pointer, or the "
+                f"integer type of a `Range`; `{t}` is {article_kind(t)}")
+    if member in INT_MEMBERS:
+        if isinstance(t, T.IntType) or isinstance(t, T.RangeType):
+            return ""
+        if isinstance(t, T.FloatType):
+            return f"`{member}` applies to integer types; the float constants of `{t}` arrive with std.math"
+        return f"`{member}` applies to integer types and `Range` types; `{t}` is {article_kind(t)}"
     if member == "fields":
         if isinstance(t, T.StructType) or isinstance(t, T.TupleType):
             return ""

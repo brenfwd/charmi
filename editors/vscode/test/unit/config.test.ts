@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   buildServerLaunch,
+  buildTestCommand,
   DEFAULT_ARGS,
+  DEFAULT_TEST_COMMAND,
   describeLaunch,
   findCharmiCheckout,
   findCharmiRoot,
@@ -13,6 +15,7 @@ import {
   NO_CHECKOUT_PROBLEM,
   pickWorkspaceFolder,
   resolveCommand,
+  shellQuote,
   substituteVariables,
 } from "../../src/config";
 
@@ -179,5 +182,40 @@ describe("buildServerLaunch", () => {
     expect(launchProblem(buildServerLaunch({}, { workspaceFolder: root, env, home: "/h" }))).toBeUndefined();
     expect(launchProblem(buildServerLaunch({}, { env, home: "/h" }))).toBe(NO_CHECKOUT_PROBLEM);
     expect(fs.readdirSync(other)).toEqual(["pyproject.toml"]);
+  });
+});
+
+describe("buildTestCommand (phase 5a, decisions D-218)", () => {
+  const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
+
+  test("the default runs the repository's charmi0 test on the file", () => {
+    expect(DEFAULT_TEST_COMMAND).toBe("uv run --project ${workspaceFolder} charmi0 test");
+    expect(buildTestCommand(undefined, "/repo/a.charmi", undefined, ctx)).toBe(
+      "uv run --project /repo charmi0 test /repo/a.charmi",
+    );
+    expect(buildTestCommand("  ", "/repo/a.charmi", undefined, ctx)).toBe(
+      "uv run --project /repo charmi0 test /repo/a.charmi",
+    );
+  });
+
+  test("one test is selected with --filter NAME --exact, quoted for the shell", () => {
+    expect(buildTestCommand(undefined, "/repo/a.charmi", "adds", ctx)).toBe(
+      "uv run --project /repo charmi0 test /repo/a.charmi --filter adds --exact",
+    );
+    expect(buildTestCommand(undefined, "/my dir/b.charmi", "it's \"odd\"", ctx)).toBe(
+      "uv run --project /repo charmi0 test '/my dir/b.charmi' --filter 'it'\\''s \"odd\"' --exact",
+    );
+  });
+
+  test("the setting replaces the command and expands variables", () => {
+    expect(buildTestCommand("${userHome}/bin/charmi0 test -O2", "x.charmi", undefined, ctx)).toBe(
+      "/home/u/bin/charmi0 test -O2 x.charmi",
+    );
+  });
+
+  test("shellQuote", () => {
+    expect(shellQuote("plain-name_1.charmi")).toBe("plain-name_1.charmi");
+    expect(shellQuote("two words")).toBe("'two words'");
+    expect(shellQuote("a'b")).toBe("'a'\\''b'");
   });
 });

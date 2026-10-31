@@ -208,3 +208,27 @@ export function describeLaunch(launch: ServerLaunch): string {
   const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
   return `${[launch.command, ...launch.args].map(q).join(" ")}  (cwd: ${launch.cwd})`;
 }
+
+// -- running tests (phase 5a, decisions D-218) --------------------------------
+
+/** The default `charmi.test.command`: the repository's `charmi0 test`. */
+export const DEFAULT_TEST_COMMAND = "uv run --project ${workspaceFolder} charmi0 test";
+
+/** A word for a POSIX shell: quoted unless it is plainly safe. */
+export function shellQuote(s: string): string {
+  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * The command line the "Run test" / "Run all tests" code lenses type into a
+ * terminal: `charmi.test.command` (default `DEFAULT_TEST_COMMAND`, with its
+ * `${...}` variables expanded) followed by the file and, for one test,
+ * `--filter NAME --exact` (the name alone selects it within the file).
+ */
+export function buildTestCommand(setting: string | undefined, file: string, name: string | undefined,
+                                 ctx: VariableContext): string {
+  const base = setting !== undefined && setting.trim() !== "" ? setting : DEFAULT_TEST_COMMAND;
+  const parts = [substituteVariables(base, ctx).trim(), shellQuote(file)];
+  if (name !== undefined) parts.push("--filter", shellQuote(name), "--exact");
+  return parts.join(" ");
+}

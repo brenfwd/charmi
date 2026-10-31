@@ -903,10 +903,21 @@ class AstIndexer:
             kw = find_word(self.text, "test", item.span.start, item.span.end, last=False)
             if kw < 0:
                 kw = item.span.start
-            name_span = Span(item.span.file, kw, min(item.span.end, kw + 4))
-            d = self.mk("test", f'test "{item.name}"', name_span, item, parent, item.span)
+            # `test "adds"`: the keyword through the name literal (phase 5a),
+            # so hover works on both.
+            end = min(item.span.end, kw + 4)
+            label = f'test "{item.name}"'
+            if item.name_span is not None and self.own(item.name_span):
+                end = item.name_span.end
+                label = "test " + self.text[item.name_span.start:item.name_span.end]  # as written
+            name_span = Span(item.span.file, kw, end)
+            d = self.mk("test", label, name_span, item, parent, item.span)
             if d is not None and parent is None:
                 self.idx.top.append(d)
+            if d is not None:
+                # sema checks it as a function (phase 5a, D-211): HirLinker
+                # links that function's type and body to this def.
+                self.idx.fn_by_span[(item.span.start, item.span.end)] = d
             self.pending.append(("body", item.body, Scope(None, owner), d, owner))
         elif isinstance(item, A.ComptimeItem):
             self.pending.append(("body", item.body, Scope(None, owner), None, owner))

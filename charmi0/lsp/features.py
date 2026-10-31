@@ -17,6 +17,7 @@ from .. import comptime as CT
 from .. import project
 from .. import macros as MC
 from .. import reflect as RF
+from .. import resolve as R
 from .. import types as T
 from .documents import LineIndex, path_to_uri
 from .index import (FN_KINDS, IDENT_RE, LOCAL_KINDS, TYPE_KINDS, Def, Index, is_error_type,
@@ -463,9 +464,21 @@ def def_code(idx: Index, d: Def) -> str:
     return d.name
 
 
+def test_notes(d: Def) -> list[str]:
+    """A `test` block (phase 5a, decisions D-211): what `charmi0 test` runs
+    and the errors it may fail with (its inferred set)."""
+    notes = ["a test: `charmi0 test` runs it in its own process; `build` and `run` ignore it"]
+    ret = d.hir_type
+    if isinstance(ret, T.EnumType) and T.is_result(ret):
+        notes.append(f"returns `{type_str(ret) or ret}`")
+    return notes
+
+
 def def_notes(idx: Index, d: Def) -> list[str]:
     notes: list[str] = []
     k = d.kind
+    if k == "test":
+        return test_notes(d)
     iface = interface_of_member(d)
     if k in ("method", "assoc_fn", "assoc_const") and iface is not None:
         # An interface member (phase 4g): written with `Self`, the satisfying type.
@@ -1386,6 +1399,32 @@ def symbol_detail(idx: Index, d: Def) -> str:
     return ""
 
 
+# The VS Code commands the test code lenses run (phase 5a, decisions D-218;
+# editors/vscode/src/extension.ts registers them).
+RUN_TEST_COMMAND = "charmi.runTest"
+RUN_TESTS_COMMAND = "charmi.runTests"
+
+
+def code_lenses(idx: Index, li: LineIndex, path: str) -> list[dict]:
+    """`textDocument/codeLens` (phase 5a, decisions D-218): a "Run test"
+    lens on each `test` block -- command ``charmi.runTest`` with the file
+    and the test's name -- and a "Run all tests" lens (``charmi.runTests``
+    with the file) on the file's first test."""
+    out: list[dict] = []
+    first = True
+    for d in idx.top:
+        if d.kind != "test" or not isinstance(d.node, A.TestDecl):
+            continue
+        rng = li.range_of(d.name_start, d.name_end)
+        if first:
+            out.append({"range": rng, "command": {"title": "Run all tests", "command": RUN_TESTS_COMMAND,
+                                                   "arguments": [path]}})
+            first = False
+        out.append({"range": rng, "command": {"title": "Run test", "command": RUN_TEST_COMMAND,
+                                               "arguments": [path, d.node.name]}})
+    return out
+
+
 def document_symbols(idx: Index, li: LineIndex, hierarchical: bool, uri: str) -> list[dict]:
     if hierarchical:
         return [symbol_tree(idx, li, d) for d in idx.top]
@@ -1520,6 +1559,10 @@ class Target:
         self.iface_itself = False
         # A `dyn I` view (phase 4h): "mut" / "shared", else "".
         self.view = ""
+        # A constant naming a type with no def of its own (`const R =
+        # Range(u8, 3, 10)`, `const A = [4]u16`): that type, whose
+        # reflection members follow (review 5a).
+        self.type_value: T.Type | None = None
 
 
 def receiver_meta_type(idx: Index, segs: list[Segment] | None, dot: int, offset: int) -> str:
@@ -1552,6 +1595,33 @@ def receiver_meta_type(idx: Index, segs: list[Segment] | None, dot: int, offset:
     return ""
 
 
+def module_member_items(idx: Index, segs: list[Segment], offset: int) -> list[dict] | None:
+    """After `m.` where `m` names an imported module (`testing.`, phase
+    5a): its `pub` items, with their docs; None when the receiver is no
+    module."""
+    if len(segs) != 1 or segs[0].call:
+        return None
+    root = segs[0]
+    for loc in idx.visible_locals(offset):
+        if loc.name == root.name:
+            return None
+    d = idx.module_scope.get(root.name)
+    if d is not None and d.kind == "import" and d.target is not None:
+        d = d.target
+    if d is None or d.kind != "module" or idx.program is None or not d.path:
+        return None
+    midx = idx.program.index_for(d.path)
+    if midx is None:
+        return None
+    items: list[dict] = []
+    for m in midx.top:
+        if not m.is_pub or m.kind in ("test", "extern_block", "import", "module"):
+            continue
+        kind = ITEM_COMPLETION_KIND.get(m.kind, CK_VARIABLE)
+        items.append(completion_item(midx, m, kind, "0"))
+    return items
+
+
 def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None:
     root = segs[0]
     cur: Target | None = None
@@ -1581,6 +1651,9 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
             cur.iface_itself = d.kind == "interface"
         elif d.kind in ("const", "assoc_const", "local_const") and idx.as_type_def(d, 0) is not None:
             cur = Target(idx.as_type_def(d, 0), True)
+        elif d.kind in ("const", "assoc_const", "local_const") and const_type_value(d) is not None:
+            cur = Target(None, True)
+            cur.type_value = const_type_value(d)
         elif d.kind in FN_KINDS:
             return None
         elif is_type_param(d) and d.constraint is not None:
@@ -1610,6 +1683,14 @@ def resolve_chain(idx: Index, segs: list[Segment], offset: int) -> Target | None
             cur.view = idx.view_of(m)  # a field holding a view: `s.v.` (phase 4h review)
         i += 1
     return cur
+
+
+def const_type_value(d: Def) -> T.Type | None:
+    """The type a constant names, from its evaluated value, or None."""
+    cv = d.const_value
+    if isinstance(cv, R.ConstValue) and cv.kind == "type" and isinstance(cv.type_value, T.Type):
+        return cv.type_value
+    return None
 
 
 def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict]:
@@ -1662,7 +1743,7 @@ def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict
         for m in d.children:
             if m.kind != "field":
                 hidden.add(m.name)
-        items.extend(reflect_items(hidden))
+        items.extend(reflect_items(hidden, "spec"))
     return items
 
 
@@ -1709,19 +1790,39 @@ def mentions_self(e: object) -> bool:
     return False
 
 
-def reflect_items(hidden: set[str]) -> list[dict]:
+def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None = None) -> list[dict]:
     """The reflection members of a type value (phase 4c), less those an
-    associated item or variant hides."""
+    associated item or variant hides.  ``which``: "all" (a type the editor
+    cannot know: a type parameter), "spec" (spec 3.2's: a struct, enum or
+    a non-integer primitive), "int" (those and phase 5a's `MIN` / `MAX` /
+    `BITS` / `signed`: an integer type), "type" (spec 3.2's and those of
+    phase 5a that apply to ``of_type``, ``reflect.applies``: a constant
+    naming a `Range`, an array, ...)."""
     items: list[dict] = []
     for name in RF.MEMBERS:
         if name in hidden:
+            continue
+        if which == "type" and name not in RF.SPEC_MEMBERS and (of_type is None
+                                                               or RF.applies(name, of_type) != ""):
+            continue
+        if which == "spec" and name not in RF.SPEC_MEMBERS:
+            continue
+        if which == "int" and name not in RF.SPEC_MEMBERS and name not in RF.INT_MEMBERS:
             continue
         label = name
         detail = RF.MEMBER_TYPES[name]
         if name == "has":
             detail = "has(name: []u8) bool"
+        doc = RF.MEMBER_DOCS.get(name, "")
+        where = "type reflection (spec 3.2)"
+        if name not in RF.SPEC_MEMBERS:
+            where = "type reflection (phase 5a, decisions D-214)"
+        if doc != "":
+            doc = doc + " -- " + where
+        else:
+            doc = where
         items.append({"label": label, "kind": CK_PROPERTY, "detail": detail,
-                      "documentation": "type reflection (spec 3.2)", "sortText": "2" + name})
+                      "documentation": doc, "sortText": "2" + name})
     return items
 
 
@@ -1903,15 +2004,24 @@ def completion(idx: Index, offset: int) -> dict:
             return {"isIncomplete": False, "items": meta_items(mt)}
         if segs is None:
             return {"isIncomplete": False, "items": []}
+        mitems = module_member_items(idx, segs, offset)
+        if mitems is not None:
+            return {"isIncomplete": False, "items": mitems}
         try:
             target = resolve_chain(idx, segs, offset)
         except Exception:
             target = None
+        which = "all"
         if target is None and len(segs) == 1 and not segs[0].call and (
                 segs[0].name in primitives() or segs[0].name in RF.BUILTIN_TYPE_NAMES):
             target = Target(None, True)  # `u8.`: a primitive type's reflection members (phase 4c)
+            which = "spec"
+            if isinstance(primitives().get(segs[0].name), T.IntType):
+                which = "int"  # `u32.MAX` (phase 5a, D-214)
+        if target is not None and target.tdef is None and target.is_type and target.type_value is not None:
+            return {"isIncomplete": False, "items": reflect_items(set(), "type", target.type_value)}
         if target is not None and target.tdef is None and target.is_type:
-            return {"isIncomplete": False, "items": reflect_items(set())}
+            return {"isIncomplete": False, "items": reflect_items(set(), which)}
         if target is None or target.tdef is None:
             return {"isIncomplete": False, "items": []}
         return {"isIncomplete": False, "items": member_items(idx, target, target.iface_itself and len(segs) == 1)}

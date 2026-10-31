@@ -267,6 +267,13 @@ class FnSymbol(Symbol):
         self.constraints_probed = False
         self.defn_state = 0
         self.defn_failed = False
+        # Phase 5a (spec 7.5, decisions D-211): a `test "name" { ... }`
+        # block checked as this parameterless `!void` function (sema makes
+        # the symbol and its ``decl``; it is defined in no scope, so nothing
+        # can name it): the test item, and its link name
+        # ``charmi:test:<module>:<k>``.
+        self.test_decl: ast.TestDecl | None = None
+        self.test_symbol = ""
 
 
 class ExternFnSymbol(Symbol):
@@ -913,6 +920,18 @@ def read_module_source(graph: ModuleGraph, path: str, span: Span | None,
     return SourceFile(path, text)
 
 
+def file_start_span(graph: ModuleGraph, path: str) -> Span | None:
+    """The first line of the file ``path`` (where a warning about a whole
+    file is reported), or None if it cannot be read."""
+    src = read_module_source(graph, path, None, Diagnostics())
+    if src is None:
+        return None
+    end = src.text.find("\n")
+    if end < 0:
+        end = len(src.text)
+    return Span(src, 0, end)
+
+
 def check_package_decl(ms: ModuleScope, diags: Diagnostics) -> None:
     """N010 if the file's ``package a.b`` line does not name its directory
     (D-102)."""
@@ -1346,8 +1365,21 @@ def bind_star_import(ms: ModuleScope, plan: ImportPlan) -> None:
 def define_module_names(scope: ModuleScope, diags: Diagnostics) -> None:
     """One symbol per top-level declaration of ``scope.module`` (N002 on
     duplicates).  Imports are bound by ``resolve`` once their targets are
-    known."""
+    known.  A ``test`` defines no name, but two tests of one module named
+    alike are N002 too, labelled at both (phase 5a, decisions D-210)."""
+    tests: dict[str, Span] = {}
     for item in scope.module.items:
+        if isinstance(item, ast.TestDecl):
+            span = item.name_span if item.name_span is not None else item.span
+            first = tests.get(item.name)
+            if first is not None:
+                diags.error("N002", f"two tests are named `test \"{item.name}\"`", span,
+                            label="second test of this name", secondary=[Label(first, "first test of this name")],
+                            help="test names identify tests in `charmi0 test` output and `--filter`; rename one "
+                                 "(decisions D-210)")
+            else:
+                tests[item.name] = span
+            continue
         if isinstance(item, ast.FnDecl):
             if item.is_extern:
                 abi = item.abi if item.abi is not None else "c"
@@ -1364,8 +1396,8 @@ def define_module_names(scope: ModuleScope, diags: Diagnostics) -> None:
                 if item.pub_package and not esym.is_pub:
                     esym.pub_package = True
                 scope.define(esym, diags)
-        # ImportDecl: bound by resolve; TestDecl / ComptimeItem / MacroItem
-        # define no names (sema reports T015).
+        # ImportDecl: bound by resolve; ComptimeItem / MacroItem define no
+        # names (a macro's generated items are defined by sema).
 
 
 def standalone_graph(scope: ModuleScope) -> ModuleGraph:
@@ -1399,7 +1431,8 @@ def setup_entry(entry: ModuleScope, search: P.SearchPath) -> None:
 
 def resolve(module: ast.Module, diags: Diagnostics, stdlib: str | None = None,
             search: P.SearchPath | None = None, entry_main: bool = True,
-            overlay: dict[str, str] | None = None) -> ModuleScope:
+            overlay: dict[str, str] | None = None, extra: list[str] | None = None,
+            implicit: list[list[str]] | None = None) -> ModuleScope:
     """Resolve ``module`` and every module its imports reach.  Returns the
     entry module's scope; ``scope.graph.modules`` lists all of them.
 
@@ -1407,7 +1440,13 @@ def resolve(module: ast.Module, diags: Diagnostics, stdlib: str | None = None,
     ``module.path``, or its directory, plus ``stdlib``); ``entry_main``:
     the entry module is the program's entry point (its ``main`` is
     checked); ``overlay``: in-memory texts by real path used instead of
-    the files (the language server's open documents)."""
+    the files (the language server's open documents).  Phase 5a
+    (decisions D-216): ``extra`` -- files loaded as modules of the program
+    too (`charmi0 test` of a package: every file of its own roots and its
+    ``tests/`` root; of the standard library: every ``std.*`` file), each
+    by its module path on the search path (the first root wins, N013 for
+    the shadowed file); ``implicit`` -- module paths loaded when they
+    exist (std.testing for the test runner, D-215)."""
     if search is None:
         search = P.search_path_for_file(module.path, [], stdlib, diags)
     graph = ModuleGraph(search)
@@ -1418,6 +1457,26 @@ def resolve(module: ast.Module, diags: Diagnostics, stdlib: str | None = None,
     entry = ModuleScope(module)
     setup_entry(entry, search)
     graph.add(entry)
+    if extra is not None:
+        for path in extra:
+            if os.path.realpath(path) in graph.by_real_path:
+                continue
+            loc = search.locate(path)
+            if loc is None:
+                continue
+            found = search.module_files(loc[1])
+            if len(found) == 0:
+                continue
+            if os.path.realpath(found[0][1]) != os.path.realpath(path):
+                # This file is shadowed by an earlier root's (`tests/util`
+                # by `src/util`): N013 at its first line, and it is not
+                # compiled (spec 7.6; D-106, D-216).
+                warn_shadowed(graph, ".".join(loc[1]), found, file_start_span(graph, path), diags)
+            load_module(graph, found[0][0], found[0][1], loc[1], None, diags)
+    if implicit is not None:
+        for segs in implicit:
+            if ".".join(segs) not in graph.by_module_path:
+                find_module(graph, segs, None, diags)
     plans: dict[int, list[ImportPlan]] = {}
     i = 0
     while i < len(graph.modules):

@@ -5,7 +5,15 @@
     python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 run [FILE...] [build flags] [-- program args]
     python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
-    python -m charmi0 test ...
+    python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags]
+
+``test`` (phase 5a, decisions D-216; ``testrun.py``) builds the `test`
+blocks of FILE (or of the package around the current directory, or of a
+DIR holding ``charmi.toml``, or of the standard library's directory) into
+one executable in a temporary directory and runs each selected test in its
+own process; it prints one ``test <module>: "<name>" ... ok|FAILED`` line
+per test, then each failure's description and captured output, then
+``test result: ...``.
 
 FILE is the entry module of a program; its imports are absolute module
 paths found on the search path (spec 7.6; decisions D-100): the source
@@ -82,13 +90,28 @@ commands:
 
   several FILEs are processed in order (each under a `==> FILE <==` header);
   -o, --emit-llvm=PATH and --emit-deps need a single FILE
-  test ...
-      run `test` blocks (arrives with std.testing in phase 5)
+
+  test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]]
+             [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+      build the `test` blocks into one executable (in a temporary directory)
+      and run each test in its own process: FILE tests that module; no
+      argument, or a DIR with charmi.toml, tests the package (its source
+      roots and its tests/ directory); the standard library's directory
+      tests every std module.  --filter TEXT (repeatable) runs the tests
+      whose `module: name` contains TEXT; --exact wants it equal to the
+      name or to `module: name`.  --timeout SECS (default 60, 0 for none)
+      kills a test still running after SECS seconds and reports it FAILED.
+      Exit status 0 when every selected test passed, 1 for a failure or
+      compile errors
 
 exit status: 0 success, 1 compile errors, 2 usage or internal errors
 """
 
 COMMANDS = ("build", "run", "check", "test")
+
+
+# `charmi0 test`'s default per-test time limit in seconds (D-216).
+DEFAULT_TEST_TIMEOUT = 60
 
 
 class UsageError(Exception):
@@ -119,7 +142,13 @@ class CliArgs:
         self.program_args: list[str] = []
         self.main_stack: int | None = None  # --main-stack SIZE (decisions D-131)
         self.help = False
-        self.rest: list[str] = []  # arguments of `test`
+        # `test` (phase 5a, decisions D-216): `--filter TEXT` (repeatable)
+        # and `--exact`.
+        self.filters: list[str] = []
+        self.exact = False
+        # `--timeout SECS` (review 5a, decisions D-216): a test still running
+        # after it is killed and FAILED; 0 means no limit.
+        self.timeout = DEFAULT_TEST_TIMEOUT
 
 
 def take_value(argv: list[str], i: int, flag: str) -> str:
@@ -139,9 +168,6 @@ def parse_args(argv: list[str]) -> CliArgs:
     if first not in COMMANDS:
         raise UsageError(f"unknown command `{first}`")
     args.command = first
-    if first == "test":
-        args.rest = argv[1:]
-        return args
     seen_opt = False
     i = 1
     while i < len(argv):
@@ -215,6 +241,18 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.search_paths.append(a[2:])
         elif a.startswith("--path="):
             args.search_paths.append(a[len("--path="):])
+        elif args.command == "test" and a == "--filter":
+            args.filters.append(take_value(argv, i, a))
+            i += 1
+        elif args.command == "test" and a.startswith("--filter="):
+            args.filters.append(a[len("--filter="):])
+        elif args.command == "test" and a == "--exact":
+            args.exact = True
+        elif args.command == "test" and a == "--timeout":
+            args.timeout = parse_timeout(take_value(argv, i, a))
+            i += 1
+        elif args.command == "test" and a.startswith("--timeout="):
+            args.timeout = parse_timeout(a[len("--timeout="):])
         elif a.startswith("-") and a != "-":
             raise UsageError(f"unknown option `{a}`")
         else:
@@ -236,7 +274,9 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`--emit-deps` needs a path")
         if args.command == "run":
             raise UsageError("`--emit-deps` is not valid with `run` (use `build` or `check`)")
-    if len(args.files) > 1:
+    if args.command == "test":
+        check_test_args(args)
+    elif len(args.files) > 1:
         for f in args.files:
             if not f.endswith(".charmi"):
                 if args.command == "run":
@@ -258,6 +298,36 @@ def parse_args(argv: list[str]) -> CliArgs:
         if args.debug:
             raise UsageError("`-g` is not valid with `check`")
     return args
+
+
+def check_test_args(args: CliArgs) -> None:
+    """The flags `test` takes (phase 5a, decisions D-216): the build flags
+    but `-o` (the executable lives in a temporary directory), `--dump-cir`,
+    `--emit-deps` and `--target` (it runs here)."""
+    if args.output is not None:
+        raise UsageError("`-o` is not valid with `test`: the test executable lives in a temporary directory")
+    if args.dump_cir:
+        raise UsageError("`--dump-cir` is not valid with `test` (use `check --dump-cir`)")
+    if args.emit_deps_path is not None:
+        raise UsageError("`--emit-deps` is not valid with `test` (use `build` or `check`)")
+    if args.target is not None:
+        raise UsageError("`--target` is not valid with `test`: the tests run on this machine")
+    if args.exact and len(args.filters) == 0:
+        raise UsageError("`--exact` needs a `--filter TEXT`")
+    if len(args.files) > 1:
+        for f in args.files:
+            if not f.endswith(".charmi"):
+                raise UsageError(f"unexpected argument `{f}` (several FILEs must all end in `.charmi`; a DIR is "
+                                 "tested alone)")
+        if args.emit_llvm_path is not None:
+            raise UsageError("`--emit-llvm=PATH` needs a single FILE")
+
+
+def parse_timeout(text: str) -> int:
+    """``--timeout SECS``: a whole number of seconds, 0 for no limit."""
+    if len(text) == 0 or len(text) > 9 or not text.isdigit() or not text.isascii():
+        raise UsageError(f"invalid --timeout `{text}` (expected a whole number of seconds, 0 for no limit)")
+    return int(text)
 
 
 def parse_main_stack(text: str) -> int:
@@ -308,6 +378,12 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         main_stack=args.main_stack,
         emit_deps_path=args.emit_deps_path,
     )
+    if args.command == "check":
+        # `check` checks the tests of the entry FILE, or of the package's
+        # modules without FILE; `build` / `run` ignore them (phase 5a, D-211).
+        opts.tests = True
+        if args.manifest is not None:
+            opts.test_scope = "package"
     diags = Diagnostics()
     for d in args.pre_diagnostics:
         diags.items.append(d)
@@ -457,10 +533,10 @@ def silence_stdout() -> None:
 
 
 def cmd_test(args: CliArgs) -> int:
-    sys.stderr.write(
-        "charmi0 test: `test` blocks arrive with std.testing in roadmap phase 5; nothing to run\n"
-    )
-    return 0
+    """``charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [build
+    flags]`` (phase 5a, decisions D-216): see ``testrun.run_tests``."""
+    from . import testrun
+    return testrun.run_tests(args, USAGE)
 
 
 def main(argv: list[str]) -> int:
@@ -473,13 +549,13 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(USAGE)
         return 0
     try:
-        if args.command == "test":
-            return cmd_test(args)
         try:
             check_search_dirs(args)
         except UsageError as exc:
             sys.stderr.write(f"error: {exc}\n\n{USAGE}")
             return 2
+        if args.command == "test":
+            return cmd_test(args)
         if len(args.files) <= 1:
             return run_command(args)
         status = 0

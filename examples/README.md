@@ -1,6 +1,6 @@
 # Charmi examples
 
-Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch + Phase 4h `dyn I` views + Phase 4i's revisions: `@embed_file` confined to the package, untaken `comptime if` branches name-resolved, P006 / P007 over what runs at run time). Each file ends with its exact output in an `// expect-output:` block.
+Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Phase 2 slices 2a–2f + Phases 2.1, 2.2 and 2.3 + Phase 3a range analysis + Phase 3b indexing and `Range` types + Phase 3c inferred error sets + Phase 3d recursion and stack bounds + Phase 4a the comptime interpreter + Phase 4b generics + Phase 4c reflection, `comptime if` / `comptime for`, `@compile_error` and `@This` + Phase 4d `@embed_file` + Phase 4e `Tokens`, `Ast(K)` and `quote` + Phase 4f macro calls, splicing and hygiene + Phase 4g interfaces with static dispatch + Phase 4h `dyn I` views + Phase 4i's revisions: `@embed_file` confined to the package, untaken `comptime if` branches name-resolved, P006 / P007 over what runs at run time + Phase 5a `test` blocks, `std.testing` and `charmi0 test`). Each file ends with its exact output in an `// expect-output:` block; a file with `test` blocks also has the exact `charmi0 test` report in an `// expect-test-output:` block.
 
 ```
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
@@ -8,7 +8,7 @@ uv run python examples/check.py                                 # check them all
 uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, with DWARF debug info
 ```
 
-`check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.
+`check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output. An example with `test` blocks is also run with `uv run charmi0 test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
 
 | File | Shows |
 | --- | --- |
@@ -35,6 +35,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `21_macros.charmi` | spec 6.4's macros: `ensure({ len <= 4096 }, { error.TooLong })` spliced as statements into a `!T` function (both `{ ... }` arguments parsed as `Ast(.Expr)`), a `Tokens` DSL taking a trailing brace argument `csv() { name \| { nested \| pair } \| \{ brace \} }` with a nested group and escaped braces (`tok.escaped`), and a `swap` whose temporary is a `std.meta.gensym("tmp")` next to the caller's own `tmp` |
 | `22_interfaces.charmi` | spec 3.5's interfaces with static dispatch: a `Shape` interface with an associated constant and a default `describe` built from the required `area` / `name` (a `Circle` with its own `describe`, which wins), a `Writer` whose default `write_all` loops over `write` -- satisfied by a writer into a fixed `[64]u8` buffer (4 bytes per call) and by a counting writer --, `greet(comptime W: Writer, ..)` instantiated for both, `Writer.write_all(&mut bw, "!")` called explicitly, and `comptime if T.satisfies(Writer)` choosing a branch per instance |
 | `23_dyn_views.charmi` | spec 3.5's `dyn I` views: a heterogeneous `[3]dyn &Shape` (a square, a rectangle and a zero-sized dot) summed in a `for` loop, spec 3.5's `log_all(w: dyn Writer, ..)` over a fixed-buffer writer -- its own `write` and the default `write_all` reached through the function table, its `BUFFERED` constant read through the view --, and `dyn Reader(s)` upcasting a `dyn Stream`; a view is two pointers and borrows what it was made from while it lives, so nothing touches the heap |
+| `24_testing.charmi` | spec 7.5's `test "name" { ... }` blocks and `std.testing`: a parser returning `!u32` tested with `expect_eq` / `expect_ok` / `expect_err`, `expect_eq` on `[]u8`, a payload-free enum, an array and a struct with its own `eq` method, `expect_some`, `?? return Err(testing.fail(".."))` for a missing value, and a linear `Ticket` consumed before the `?` that could leave the test; `charmi0 test` runs each test in its own process, while `run` / `build` ignore the tests |
 
 `rejected/` holds programs the compiler must refuse, each with the expected error in its header:
 
@@ -57,6 +58,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 | `rejected/macro_capture.charmi` | `N001`: macro hygiene -- the caller reads `sq`, a binding the macro's `quote` made, so it lives in the expansion's own context (export a name with `std.meta.ident`, or take it as an argument) |
 | `rejected/unsatisfied_interface.charmi` | `C005`: `log_to(Console, ..)` requires `Console` to satisfy `Writer`, but its `write` takes `&Console` instead of `&mut Self` and it has no `flush` -- one error at the type argument, one note per member (the defaulted `write_all` may be left out) |
 | `rejected/dyn_mut_through_shared.charmi` | `C007`: `bump` takes `self: &mut Self`, but `dyn Counter(&c)` is a view made from `&c` (a `dyn &Counter`), which calls only `&Self` methods -- make the view from `&mut c` |
+| `rejected/ignored_expectation.charmi` | `L006`: `testing.expect(n > 0)` as a statement without `?` -- an expectation's error carries a linear `Failure`, so it can never be dropped silently |
 
 `packages/` holds multi-module packages (spec 7.6), each a directory with `charmi.toml` and `src/`; `check.py` runs each one from its own directory without FILE, which builds its entry module `src/main.charmi`:
 
@@ -69,4 +71,4 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 cd examples/packages/hello_pkg && uv run --project ../../.. python -m charmi0 run
 ```
 
-Printing goes through C `printf`/`puts` until the standard library (`std.io`, `Env`) arrives in Phase 5. Multi-file programs and imports: Phase 2d, Java-style packages and absolute imports: Phase 2.1 (see `tests/run/modules_*` and `tests/run/pkg_*`).
+Printing goes through C `printf`/`puts` until `Env` and `std.io` arrive (phase 5f). Multi-file programs and imports: Phase 2d, Java-style packages and absolute imports: Phase 2.1 (see `tests/run/modules_*` and `tests/run/pkg_*`).

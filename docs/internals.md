@@ -27,11 +27,19 @@ source text
       # 4f's splice positions add "Stmts" (block contents: an ast.Block
       # without braces) and "Items" (an ast.Module), D-182
   resolve.resolve(module: ast.Module, diags, stdlib=None, search=None,
-                  entry_main=True, overlay=None) -> resolve.ModuleScope
+                  entry_main=True, overlay=None, extra=None, implicit=None) -> resolve.ModuleScope
       # the entry module's scope; loads (reads + parses) every imported module,
       # scope.graph.modules lists them all, entry first (phase 2d); search
       # defaults to search_path_for_file(module.path, [], stdlib)
-  sema.check(module: ast.Module, scope, diags, embeds=None) -> hir.HProgram   # every module of scope.graph; uses patterns.py
+      # phase 5a (D-215, D-216): extra -- files loaded as modules too
+      # (`charmi0 test` of a package or of std; N013 at the first line of a
+      # shadowed one); implicit -- module paths loaded when they exist
+      # (std.testing for the test runner)
+  sema.check(module: ast.Module, scope, diags, embeds=None, tests=None) -> hir.HProgram   # every module of scope.graph; uses patterns.py
+      # phase 5a (D-210..D-215): tests -- a sema.TestMode (the test-root
+      # modules, whether to generate the runner) or None (`build` / `run`:
+      # no test body is even name-resolved); the checked tests are
+      # HProgram.tests, the runner charmi:test_main HProgram.test_main
       # resolves every inferred error set `f.Error` (phase 3c, D-124); evaluates
       # comptime code with comptime.Evaluator over its HIR (phase 4a, D-135),
       # after checking its linearity and borrows on CIR lowered for the
@@ -81,6 +89,11 @@ source text
       # P007 for the entry point `main`; returns its stack bound (phase 3d, D-130)
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
       # then writes opts.emit_deps_path when the compile succeeded (D-166)
+      # opts.tests / test_runner / test_scope / test_files: which tests are
+      # checked, and `charmi0 test`'s runner (phase 5a, D-211, D-216)
+  testrun.run_tests(args, usage) -> int      # `charmi0 test` (phase 5a, D-216)
+      # select_targets -> compile_file per executable -> run_one per test
+      # (fd 3 the verdict pipe, D-215) -> the report
 ```
 
 A *program* is the entry file plus every module its imports reach (spec
@@ -185,6 +198,15 @@ emitted. The **line** of the primary span is part of the test contract
 | T034 | sema (`BodyChecker.topic_ref`, `report_topic_capture`) | the `_` used as a value (also a callee, a field base, a capture `fn \|_\|`) outside the right-hand side of a pipeline (D-133) |
 | T035 | sema (`BodyChecker.topic_ref`, `report_topic_capture`) | the `_` inside a closure body in a pipeline's right-hand side, or the capture `fn \|_\|` there, with a secondary label at that pipeline's `\|>` (D-133) |
 | T025 | sema | the `break` / `continue` inside a `defer` body that would leave a block with a pending nested `defer`, with a secondary label at that `defer` (D-082) |
+| S008 (`test` items, phase 5a) | parser (`Parser.parse_test_decl`; `parse_stmt` for a test in a body) | the `pub` / `pub(package)` before a test, each attribute before it, the name literal (raw, empty, a control character), the `test` inside a body (D-210) |
+| N002 (tests, phase 5a) | resolve (`define_module_names`) | the name literal of the second of two tests of one module named alike, with a label at the first (D-210) |
+| N013 (`tests/`, phase 5a) | resolve (`resolve(extra=..)`) | line 1 of a `tests/` file of `charmi0 test`'s package whose module path an own root also has (it is not compiled; D-216) |
+| T001 (test tails, phase 5a) | sema (`BodyChecker.test_value`) | a test's tail that is neither `void` nor coerces to the test's `!void` result (a `u32`, a `?u32`) -- for a tail block, `if`/`else` or `match`, the branch's value (D-219) --, with a help naming `?` and `Ok({})` (D-211) |
+| T013 (no `main`, review 5a) | driver (`report_no_main`, before codegen) | `build` / `run` (an output executable) of an entry module without `main`: the module's first `test "name"` (help: `charmi0 test FILE`), else offset 0 of the file (D-219) |
+| T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
+| N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmi0 test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
+| C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
+| N004 (phase 5a members) | sema (`Checker.reflect`, `eval_type_inner` for `T.child`) | the member name of `T.child` / `T.MIN` / `T.MAX` / `T.BITS` / `T.signed` on a type it does not apply to, with a help naming what it applies to (D-214) |
 | T030 | sema (`Checker.add_set_variant`, while resolving) | the contribution (`?`, the widened value, `error.Name`) that brings a second variant of one name with another payload into an inferred error set, with a note naming the first (D-124) |
 | T031 | sema (`Checker.ensure_error_set` / `report_t031`) | the use that needs the variants of an inferred error set while the body of its function (or of one it takes errors from) is being checked: the call, the type expression, the parameter, the pattern's `match`, the `error.Name` / `.Name` / variant pattern (`BodyChecker.set_unknown`); once per set and body (`Checker.t031_reported`), notes naming the chain of sets and of early body checks, secondary labels at each link (D-124, D-126) |
 | L007 (widening) | sema (`BodyChecker.widen_error`) | the `?` / the widened value / the returned call when a linear enum of another module (not `pub destructure`) is widened into an inferred error set (D-124) |
@@ -354,6 +376,13 @@ interface (at the `dyn` when nothing follows on its line) and `dyn &mut`.
 `can_start_expr` / `starts_type` accept `dyn` (`[3]dyn &I`, `?dyn I`).
 The dump prints `(dyn & Shape)` / `(dyn-convert Writer (&mut f))`.
 
+Phase 5a (D-210): `test "name" { ... }` is `Parser.parse_test_decl`
+(after the visibility and attributes `parse_item` read): `ast.TestDecl`
+(`name` decoded, `name_span` the literal, `doc`), never `pub` and without
+attributes -- S008 for `pub` / `pub(package)`, each attribute, a raw,
+empty or control-character name, without aborting the item; a test in a
+body stays `parse_stmt`'s S008.
+
 Phase 2.1 (D-102..D-104): `package a.b` is parsed only as the first item
 (`Module.package`, `package_span`, `package_seg_spans`; elsewhere S008);
 `Parser.parse_visibility` reads `pub` / `pub(package)` before items, struct
@@ -470,6 +499,9 @@ resolve can reject them with a helpful N009.
   is the defining `ModuleScope`).  Only the entry module's `main` is
   checked as `main`, and only if `graph.entry_main` (D-107); a
   single-item import binding `main` in the entry module is T013 (D-109).
+  An executable built from an entry module without `main` is T013 too,
+  reported by the driver (`report_no_main`, D-219); `check` and `test`
+  accept such a module.
 * Type expressions are evaluated by a small type evaluator: primitive names
   (all integer widths, `f32`/`f64`; `comptime_int` / `comptime_float`
   only where comptime code may hold them, phase 4a, D-137),
@@ -1254,6 +1286,41 @@ resolve can reject them with a helpful N009.
   `Checker.view_uses` (`HProgram.view_uses`: each conversion with its
   concrete type and what it borrows, each member used through a view with
   its signature).
+* Phase 5a (`test` blocks; D-210..D-215).  **Which tests**: `sema.check(..,
+  tests=TestMode(roots, runner))`; `Checker.test_root_order` sorts the
+  roots by module path (`test_module_label`), and `collect_tests` (step 3,
+  after the module fns) makes one `resolve.FnSymbol` per `ast.TestDecl`
+  of a root -- `test_decl` the item, `test_symbol` the link name
+  `charmi:test:<module>:<k>`, `decl` a synthesized `ast.FnDecl` named
+  `test "adds"` (`test_display`) returning `!void` with the test's body --
+  appended to `fn_order`, so `declare_fn_in_module` (which takes the
+  link name and sets `HFunction.test_name`), `check_fn_body` and the
+  inferred-set machinery treat it like any function; its set is `test
+  "adds".Error`.  Without `tests` no symbol is made and
+  `check_unread_groups` skips the bodies (`test_items`): `build` / `run`
+  never look inside a test.  **The body**: `BodyChecker.check_fn_body`
+  checks a test's block with `check_block(.., test_result=ret)`, whose tail
+  goes through `test_tail` / `test_value` (no / `void` tail:
+  `HMakeEnum(Ok, {})` after it; a tail coercing to the result: returned;
+  else T001; a block, an `if` with `else` or a `match` tail passes the
+  result on, `check_if` / `check_else` / `check_match(.., test_result=..)`,
+  so each branch is a test tail of its own, D-219).  **After the
+  bodies**: `check_test_sets` reports T036 for a resolved set holding a
+  linear payload other than std.testing's `TestFailed(Failure)`
+  (`testing_module` finds std.testing by module path or by the standard
+  library's real path, `failure_type` its `Failure`); `build_test_runner`
+  (runner mode only) lists `HProgram.tests` (`hir.HTest`) and builds
+  `charmi:test_main(index: u32) i32` (`TEST_MAIN_SYMBOL`) as HIR: a
+  `match index` with one arm per test -- a by-value `HMatch` of the test's
+  call over `Ok` and every variant of its set (`test_case`; `TestFailed`
+  binds a `$failure` local handed to `runner_fail`, the others call
+  `runner_error` with the variant's name, `runner_call`) -- and a last
+  arm giving 2; it is appended to `functions` and set as
+  `HProgram.test_main`.  **Reflection** (D-214): `Checker.reflect` answers
+  `child` (`CT.VType` of `reflect.child_type`), `MIN` / `MAX` / `BITS`
+  (`comptime_int`, `reflect.int_member`) and `signed` (`bool`), N004 where
+  `reflect.applies` says so; `eval_type_inner` / `type_path` take `T.child`
+  as a type; a constrained parameter has only `reflect.SPEC_MEMBERS`.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
@@ -1827,8 +1894,10 @@ function or method the program declares: lowering sets it for no generic
 instance, member of a constructed type or closure, which are reached
 through their callers) and every function a `pub` constant's value holds
 (`Program.pub_const_fns`, lowered from `HProgram.pub_const_fns`, which
-sema collects from the frozen values, `sema.const_fns`; D-209); 5a's test
-entries and phase 6's thread entries join it.  `mark_reachable(prog, roots)` sets `Function.reachable` /
+sema collects from the frozen values, `sema.const_fns`; D-209); phase
+5a's test entries -- every checked test (`Function.test_name`) and the
+runner `Program.test_main` -- are roots too (D-211, D-212, D-215), and
+phase 6's thread entries will join it.  `mark_reachable(prog, roots)` sets `Function.reachable` /
 `VTable.reachable` to the closure of the roots: a reachable function
 reaches every `Call.func`, every function a `Const` in it holds (an
 address taken counts as reachable without a visible call; frozen static
@@ -1924,6 +1993,14 @@ the same way.
   error, exit status `START_FAILED` (71).  With `-g` both get an artificial
   `DISubprogram` (`DebugInfo.startup_subprogram`).  The driver links with
   `-pthread`.
+* The test start-up (phase 5a, D-215; `StartupGen(.., tests)` when
+  `Program.test_main` is set): the C `@main(i32, ptr)` takes exactly one
+  decimal argument below `Program.test_count` (`parse_test_index`; else a
+  usage line on standard error and status `TEST_USAGE`, 2), stores it in
+  the context's fourth slot, and the thread calls the internal, `noinline`
+  `@"charmi:test_main"(i32 index)` instead of the Charmi `main` (which is
+  then an ordinary internal function nothing calls).  P007's entry is
+  `charmi:test_main` (`driver.program_entry`).
 * Integer `add`/`sub`/`mul` and negation get `nsw` (signed) / `nuw`
   (unsigned) exactly when the range analysis proved them
   (`cir.Assign.proven`), else they are plain; a shift amount is brought to
@@ -2068,8 +2145,31 @@ the same way.
 python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
 python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
-python -m charmi0 test ...                                   # phase 5 (std.testing); until then prints a notice
+python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags but -o]   # phase 5a (D-216, D-219)
 ```
+
+`test` (`charmi0/testrun.py`; `__main__.cmd_test`, `check_test_args`):
+`select_targets` turns the arguments into executables (`testrun.Target`:
+a FILE; the package around the working directory, or a DIR with
+`charmi.toml` -- every file of its own roots and of `tests/`, the entry its
+entry module if any, `package_target`; the standard library's directory,
+`std_target`); `test_target` compiles each with `driver.Options(tests=True,
+test_runner=True, test_scope=..., test_files=...)` into a temporary
+directory (compile errors: status 1, no test runs), filters
+`HProgram.tests` (`selected`: `--filter` substrings of `module: name`,
+`--exact` equality with the name or `module: name`), runs each selected
+test in its own process (`run_one`: argument the index, fd 3 a pipe moved
+there in the child, stdout / stderr captured; `verdict_of` reads the
+record: `ok`, `fail <description>`, `error NAME`; a signal or an exit
+without a record fails; a process still running after `--timeout SECS`,
+default `__main__.DEFAULT_TEST_TIMEOUT` = 60, 0 for none, is killed and
+fails, D-219) and prints the report (`test <module>: "<name>"
+... ok|FAILED`, the failures' descriptions and captured output, `test
+result: ...`; `write_failures`, `write_summary`).  Exit status 0 when every
+selected test passed, 1 for a failure or compile errors, 2 for usage /
+internal errors.  `check` sets `Options.tests` (the entry FILE's tests, or
+without FILE those of the package's loaded own-root modules); `build` /
+`run` do not.
 
 FILE is the entry module of a program; the modules it imports are found
 on its search path (spec 7.6; D-100): the source roots of the package
@@ -2203,6 +2303,28 @@ parallel, prints a summary, and exits non-zero on any failure. Options:
 `--variants "-O2;-Os;-g"` to build every run test once per set of extra
 build flags, each of which must print the expected output (D-098).
 `./ci.sh` runs everything (`uv run python tests/run_tests.py --unit`, then
-the run tests again at `-O2`, `-Os`, `-g`, `-O2 -g`, `-Os -g`, then
-`examples/check.py`, which builds each example at `-O0`, `-O2`, `-Os`,
-`-g` and `-O2 -g`).
+the run and test-block tests again at `-O2`, `-Os`, `-g`, `-O2 -g`, `-Os
+-g`, then `uv run charmi0 test std` and `uv run charmi0 test std -O2 -g`,
+then `examples/check.py`, which builds each example at `-O0`, `-O2`, `-Os`,
+`-g` and `-O2 -g`, and runs `charmi0 test` on each example with `test`
+blocks at those levels, which must exit 0 and print its `// expect-test-output:`
+block).
+
+Phase 5a (D-217):
+
+* `tests/test/**/*.charmi` (and package directories under `tests/test`,
+  directives in `src/main.charmi`) -- `test` blocks: run with `charmi0
+  test FILE --error-format=short` (a package: `charmi0 test` in its
+  directory, with `--stdlib std` when it has one) and matched on `//
+  expect-output:` (exactly the report on stdout) and `// expect-exit:`
+  (default 0); `// expect-error:` / `// expect-warning:` lines with `// <-`
+  markers are matched against the diagnostics (a compile error means exit
+  1 and an empty report).  `--variants` builds them at each set of flags.
+  Examples: `tests/test/mixed.charmi` (every failure description),
+  `tests/test/pkg_tests/` (a package with a `tests/` root and N013),
+  `tests/test/early_exit.charmi` (`exit` and a signal).
+* The std test policy: every module under `std/` has `test` blocks
+  covering its `pub` functions, error paths included
+  (`tests/unit/test_std_tests.py`); `./ci.sh` runs `charmi0 test std`.
+* `tests/unit/test_trap_audit.py` also audits the test executables of the
+  `tests/test` corpus and of `charmi0 test std`.

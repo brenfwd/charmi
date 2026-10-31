@@ -142,10 +142,16 @@ class ExternBlock(Item):
 
 @dataclass(eq=False)
 class TestDecl(Item):
-    """``test "name" { ... }`` (phase 5)."""
+    """``test "name" { ... }`` (phase 5a, spec 7.5; decisions D-037,
+    D-210): a module-level item only, never ``pub`` and without
+    attributes (the parser reports S008 and keeps neither).  ``name`` is
+    the decoded literal, ``name_span`` the literal's span; ``doc`` the
+    ``///`` comment before it.  It defines no name (it cannot be called or
+    imported); sema checks it as a parameterless ``!void`` function."""
 
     name: str
     body: "Block"
+    name_span: Span | None = None
 
 
 @dataclass(eq=False)

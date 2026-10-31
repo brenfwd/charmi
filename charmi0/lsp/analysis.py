@@ -221,7 +221,10 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
             # directory (D-169).
             session.unsaved.add(a.path)
         a.embeds = session
-        a.hprog = sema.check(a.module, a.scope, diags, session)
+        # The document's `test` blocks are checked, as by `charmi0 check FILE`
+        # (phase 5a, decisions D-211); the runner is `charmi0 test`'s only.
+        mode = sema.TestMode([a.scope], False)
+        a.hprog = sema.check(a.module, a.scope, diags, session, mode)
     elif stage == "lower":
         from .. import lower
         a.program = lower.lower_program(a.hprog, diags)

@@ -1,7 +1,7 @@
 // Snippets expand (with their default placeholder values) to code the real
 // compiler accepts: `charmi0 check` must report nothing for snippets of
 // implemented features, and no syntax error (S0xx) for snippets of features
-// that later phases implement (enum, match, for, defer, test blocks).
+// that later phases implement (enum, match, for, defer).
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -79,7 +79,12 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   // Phase 4e: a macro function (comptime-only), called from a constant.
   Quote: { wrap: (s) => `${s}\n\nconst N: usize = twice(quote { x }).len()\n${MAIN}`, full: true },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
-  Test: { wrap: (s) => s + MAIN, full: false },
+  // Phase 5a: test blocks are checked by `charmi0 check` (decisions D-211).
+  Test: { wrap: (s) => s + MAIN, full: true },
+  "Expect eq": {
+    wrap: (s) => `import std.testing\n\ntest "eq" {\n    let expected: u32 = 1\n    let actual: u32 = 1\n    ${s}\n}\n${MAIN}`,
+    full: true,
+  },
 };
 
 describe("snippets", () => {

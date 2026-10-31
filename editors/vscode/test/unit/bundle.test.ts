@@ -75,7 +75,12 @@ describe("bundled client with a fake server", () => {
   test("activate: registers commands, starts the server, receives diagnostics", async () => {
     resetState(fakeSettings, [fakeDocument(docPath, "fn main() i32 { 0 }\n"), fakeDocument(path.join(tmp, "x.py"), "", "python")]);
     await ext.activate(context);
-    expect([...state.commands.keys()].sort()).toEqual(["charmi.restartServer", "charmi.showServerOutput"]);
+    expect([...state.commands.keys()].sort()).toEqual([
+      "charmi.restartServer",
+      "charmi.runTest",
+      "charmi.runTests",
+      "charmi.showServerOutput",
+    ]);
     await waitFor("diagnostics", () => state.diagnostics.size > 0);
     const diags = state.diagnostics.get(fakeDocument(docPath, "").uri.toString())!;
     expect(diags.length).toBe(1);
@@ -84,6 +89,15 @@ describe("bundled client with a fake server", () => {
     expect(methods().slice(0, 3)).toEqual(["initialize", "initialized", "textDocument/didOpen"]);
     expect(count("textDocument/didOpen")).toBe(1); // the python document is not sent
     expect(state.output.some((l) => l.includes("starting: ") && l.includes("fake-server.ts"))).toBe(true);
+  });
+
+  test("the test lenses' commands run `charmi0 test` in one terminal (phase 5a)", async () => {
+    await state.commands.get("charmi.runTest")!("/w/a.charmi", "adds two");
+    await state.commands.get("charmi.runTests")!("/w/a.charmi");
+    expect(state.terminals).toBe(1);
+    expect(state.terminalText!.length).toBe(2);
+    expect(state.terminalText![0]).toMatch(/charmi0 test \/w\/a\.charmi --filter 'adds two' --exact$/);
+    expect(state.terminalText![1]).toMatch(/charmi0 test \/w\/a\.charmi$/);
   });
 
   test("charmi.restartServer stops the old server and starts a new one", async () => {

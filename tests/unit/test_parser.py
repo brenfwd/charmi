@@ -251,6 +251,45 @@ class Items(unittest.TestCase):
         # `test` stays an ordinary identifier elsewhere
         self.assertEqual(item(self, "fn test(test: i32) i32 { test }"), "(fn test (params (test i32)) i32 (block (tail test)))")
 
+    def test_test_items_phase_5a(self):
+        """`test "name" { ... }` (phase 5a, decisions D-210): docs attach;
+        visibility, attributes, an empty or raw or control-character name and
+        a test inside a body are S008, and the test is still parsed."""
+        mod = parse_ok(self, '/// Adds two numbers.\n/// Twice.\ntest "a \\"b\\"" {}\n')
+        t = mod.items[0]
+        self.assertIsInstance(t, ast.TestDecl)
+        self.assertEqual(t.name, 'a "b"')
+        self.assertEqual(t.doc, "Adds two numbers.\nTwice.")
+        self.assertIsNotNone(t.name_span)
+        self.assertEqual(t.name_span.col, 6)
+        cases = [
+            ('pub test "x" {}', [("S008", 1)]),
+            ('pub(package) test "x" {}', [("S008", 1)]),
+            ('@inline test "x" {}', [("S008", 1)]),
+            ('@link("z") @inline test "x" {}', [("S008", 1), ("S008", 1)]),
+            ('test "" {}', [("S008", 1)]),
+            ('test "a\\tb" {}', [("S008", 1)]),
+            ('test "a\\x7fb" {}', [("S008", 1)]),
+            ('test \\\\raw\n{}', [("S008", 1)]),
+            ('fn f() void {\n    test "inner" {}\n}', [("S008", 2)]),
+        ]
+        for text, want in cases:
+            mod, diags = parse_text(text)
+            self.assertEqual(codes(diags), want, text)
+        # Recovery after a bad name: the test and the items after it parse.
+        mod, diags = parse_text('test "" { let x = 1 }\nfn g() u32 { 2 }\npub test "p" {}\nconst K = 3\n')
+        self.assertEqual(codes(diags), [("S008", 1), ("S008", 3)])
+        self.assertEqual([type(i).__name__ for i in mod.items], ["TestDecl", "FnDecl", "TestDecl", "ConstDecl"])
+        self.assertFalse(mod.items[2].is_pub)
+        self.assertEqual(mod.items[2].attrs, [])
+        # A test inside a type body or a block is S008 too.
+        for text in ('const S = struct {\n    x: u32,\n    test "in a type" {}\n}',
+                     'const E = enum {\n    A,\n    test "in an enum" {}\n}',
+                     'const I = interface {\n    test "in an interface" {}\n}',
+                     'fn f() void {\n    {\n        test "in a block" {}\n    }\n}'):
+            _, diags = parse_text(text)
+            self.assertIn("S008", [c for c, _ in codes(diags)], text)
+
     def test_attributes(self):
         mod = parse_ok(
             self,

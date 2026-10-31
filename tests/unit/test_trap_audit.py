@@ -13,8 +13,11 @@ files with an ``// expect-`` directive, and package directories) and every
 example (``examples/*.charmi``, ``examples/packages/*``), then audits the
 IR codegen produced and the module after LLVM's ``-O0`` and ``-O2``
 pipelines (codegen's IR does not depend on the level; only ``-Os`` and
-``-g`` change it).  ``AuditRuleTests`` checks the audit itself on
-hand-written IR.
+``-g`` change it).  Phase 5a (decisions D-217) adds the test executables:
+every ``tests/test`` program that compiles (single files and packages) and
+the ``charmi0 test std`` program, built in test mode (the generated runner
+``charmi:test_main`` and its start-up included).  ``AuditRuleTests``
+checks the audit itself on hand-written IR.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ import llvmlite.binding as llvm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from charmi0 import codegen, driver, project  # noqa: E402
+from charmi0 import codegen, driver, project, testrun  # noqa: E402
 from charmi0.diagnostics import Diagnostics  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -175,6 +178,59 @@ def unoptimized_ir(directory: str, entry: str | None) -> tuple[str | None, str]:
     return res.ir_text, ""
 
 
+def test_mode_targets() -> list[tuple[str, testrun.Target, str | None]]:
+    """(label, target, --stdlib) of every test executable: the ``tests/test``
+    programs that compile (no ``// expect-error``) and the standard
+    library's (phase 5a)."""
+    out: list[tuple[str, testrun.Target, str | None]] = []
+    test_dir = os.path.join(ROOT, "tests", "test")
+    for dirpath, dirnames, filenames in os.walk(test_dir):
+        dirnames.sort()
+        if "charmi.toml" in filenames:
+            dirnames[:] = []
+            main = os.path.join(dirpath, "src", "main.charmi")
+            if os.path.isfile(main):
+                with open(main, encoding="utf-8") as f:
+                    if "// expect-error" in f.read():
+                        continue
+            t = testrun.package_target(os.path.join(dirpath, "charmi.toml"), AuditArgs(), Diagnostics())
+            if t is not None:
+                out.append((os.path.relpath(dirpath, ROOT), t, None))
+            continue
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            if not name.endswith(".charmi") or not has_directive(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                if "// expect-error" in f.read():
+                    continue
+            out.append((os.path.relpath(path, ROOT), testrun.Target(path, "file"), None))
+    std = project.default_stdlib()
+    out.append(("charmi0 test std", testrun.std_target(std), None))
+    return out
+
+
+class AuditArgs:
+    """The command-line fields ``testrun.package_target`` reads."""
+
+    def __init__(self) -> None:
+        self.search_paths: list[str] = []
+        self.stdlib: str | None = None
+
+
+def test_mode_ir(t: testrun.Target) -> tuple[str | None, str]:
+    """Codegen's IR of the test executable of ``t``."""
+    if t.empty:
+        return None, "no module"
+    diags = Diagnostics()
+    opts = driver.Options(opt_level=0, manifest=t.manifest, entry_main=t.entry_main, tests=True, test_runner=True,
+                          test_scope=t.scope, test_files=t.files)
+    res = driver.compile_file(t.path, opts, diags)
+    if res.ir_text is None or diags.has_errors:
+        return None, diags.render("short")
+    return res.ir_text, ""
+
+
 def optimized_ir(ir_text: str, level: int) -> tuple[object, str]:
     copts = codegen.Options(level)
     tm = codegen.create_target_machine(copts)
@@ -263,6 +319,26 @@ class TrapAuditTests(unittest.TestCase):
             if ir is None:
                 problems.append(f"{label}: does not compile\n{err}")
                 continue
+            problems.extend(audit_ir_text(ir, f"{label} (codegen)"))
+            for level in (0, 2):
+                mod, text = optimized_ir(ir, level)
+                problems.extend(audit_module(mod, text, f"{label} -O{level}"))
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_every_test_executable(self):
+        """Phase 5a: the test executables (runner and start-up included)."""
+        targets = test_mode_targets()
+        self.assertGreater(len(targets), 5)
+        problems: list[str] = []
+        for label, t, _stdlib in targets:
+            if t.empty:
+                continue
+            ir, err = test_mode_ir(t)
+            if ir is None:
+                problems.append(f"{label}: does not compile in test mode\n{err}")
+                continue
+            if '@"charmi:test_main"' not in ir:
+                problems.append(f"{label}: no test runner in the test executable")
             problems.extend(audit_ir_text(ir, f"{label} (codegen)"))
             for level in (0, 2):
                 mod, text = optimized_ir(ir, level)

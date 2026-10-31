@@ -939,13 +939,7 @@ class Parser:
             item.pub_package = pub_package
             return item
         if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
-            self.advance()
-            name_tok = self.advance()
-            body = self.parse_block()
-            return ast.TestDecl(
-                span=self.span_from(start), is_pub=is_pub, attrs=attrs, doc=doc,
-                name=bytes_to_str(name_tok.value), body=body,
-            )
+            return self.parse_test_decl(start, pub_tok, is_pub, pub_package, attrs, doc)
         if self.at("comptime") and tok_is(self.peek(1), "{"):
             self.advance()
             body = self.parse_block(False, True, -1)
@@ -968,6 +962,43 @@ class Parser:
             self.fail(f"`{t.text}` is not allowed at module level; expected an item", "S008")
         self.fail_expected("an item (`fn`, `const`, `import`, `extern`, `test`, `comptime`)")
         return None  # not reached
+
+    def parse_test_decl(self, start: int, pub_tok: Token, is_pub: bool, pub_package: bool,
+                        attrs: list[ast.Attribute], doc: str | None) -> ast.TestDecl:
+        """``test "name" { ... }`` (phase 5a, spec 7.5; decisions D-037,
+        D-210): a module-level item only.  It takes no visibility and no
+        attributes, and its name is one single-line string literal (escapes
+        allowed, not the ``\\\\`` raw form), non-empty, without control
+        characters; each violation is S008 and the test is still parsed."""
+        if is_pub or pub_package:
+            vis = "pub(package)" if pub_package else "pub"
+            self.report("S008", f"a `test` block cannot be `{vis}`", self.span_from(pub_tok.span.start),
+                        label="tests are never visible outside their module")
+        for a in attrs:
+            self.report("S008", f"a `test` block takes no attributes (`@{a.name}`)", a.span,
+                        label="not allowed on a test")
+        self.advance()  # `test`
+        name_tok = self.advance()
+        data = bytes_value(name_tok.value)
+        name = bytes_to_str(name_tok.value)
+        if name_tok.is_raw:
+            self.report("S008", "a test name must be a single-line string literal, not a `\\\\` raw string",
+                        name_tok.span, label="raw string")
+        elif len(data) == 0 and name_tok.span.end - name_tok.span.start <= 2:
+            # Only a literal written `""`: one whose escapes were all
+            # rejected (S003, e.g. `"\xff"`) is not reported again.
+            self.report("S008", "a test name must not be empty", name_tok.span, label="empty name")
+        else:
+            for b in data:
+                if b < 0x20 or b == 0x7f:
+                    self.report("S008", "a test name must not contain control characters (`\\n`, `\\t`, ...)",
+                                name_tok.span, label="control character in the name")
+                    break
+        body = self.parse_block()
+        return ast.TestDecl(
+            span=self.span_from(start), is_pub=False, attrs=[], doc=doc,
+            name=name, body=body, name_span=name_tok.span,
+        )
 
     def parse_visible_item(self, start: int, is_pub: bool, attrs: list[ast.Attribute],
                            doc: str | None) -> ast.Item | None:
@@ -2287,6 +2318,8 @@ class Parser:
                       help="make the interface itself `pub` (`pub const Writer = interface { ... }`; spec 3.5, "
                            "decisions D-191)")
         t = self.cur()
+        if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
+            self.fail("`test` blocks are only allowed at module level", "S008")  # D-210
         if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
             decls.append(self.parse_interface_fn(mstart, doc))
         elif self.at("const"):
@@ -2393,6 +2426,8 @@ class Parser:
                 attrs = self.parse_attributes()
                 is_pub, pub_package = self.parse_visibility()
                 t = self.cur()
+                if t.kind == "ident" and t.text == "test" and self.peek(1).kind == "str":
+                    self.fail("`test` blocks are only allowed at module level", "S008")  # D-210
                 if self.at("fn") or (self.at("unsafe") and tok_is(self.peek(1), "fn")):
                     mfn = self.parse_fn_decl(mstart, is_pub, attrs, doc, False, None)
                     mfn.pub_package = pub_package
