@@ -143,6 +143,7 @@ emitted. The **line** of the primary span is part of the test contract
 | N012 | sema | each use of a name two on-demand imports supply, with labels at both candidates (D-105) |
 | N013 (warning) | resolve | the import that resolved the shadowed module (the `.*` import for a package import), once per module path (D-106) |
 | D004 | project (driver) / resolve | the line of the offending `charmi.toml` key, or the line a TOML syntax error names (D-101) |
+| D005 | driver (after resolve) | no span: `std.sys` is in the module graph and the target OS (`--target`, else the host) is not Linux (phase 5b, D-222) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
 | N001 / N005 / N006 / N007 / N012 / N014 / T016 (untaken branches; phase 4i) | sema (`UntakenResolver`, `Checker.resolve_untaken`, reported by `emit_untaken_errors` when sema ends) | the name as written in an untaken `comptime if` branch (or a `comptime for` body with no iteration), once per (code, place) of the program (`diag_place`: the span and, in expanded code, the token's origin), without instance or iteration notes; never where a checked branch reported any error at the same place; no N001 after a statement that may be a macro call, or in a block whose macro call failed to expand (D-208, D-209) |
 | N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
@@ -1325,6 +1326,25 @@ resolve can reject them with a helpful N009.
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
 
+### Mutable slices and run-time intrinsics (phase 5b, D-220, D-222)
+
+* `[]mut T` is `types.SliceType(elem, mut=True)`: affine (`contains_mut_ref`).
+  `coerce` makes `&mut [N]T -> []mut T` (an `HMakeSlice` over a mutable
+  reborrow) and `[]mut T -> []T` (`HCoerce(kind="slice_shared")`);
+  `shared_reborrow` keeps a `[]mut` place usable as an argument.
+  `place_mutability` allows `s[i] = v` through a `[]mut T` reached uniquely
+  (`unique_reason`); `slice_elem_on_path` looks through it.  `check_slice` of
+  a `[]mut T` gives a `[]mut T`; `slice_field` gives `.ptr: *mut T`;
+  `get_mut` / `slice_mut` go through `check_get`, which leaves a `[]mut`
+  place unmoved (lowering reborrows it).  `for x in s` coerces to `[]T`.
+* `RUNTIME_INTRINSICS` (sema.py) lists the std intrinsics callable at run
+  time.  `declare_runtime_intrinsic` checks the declaration's shape (its
+  `unsafe` and parameter names) and gives it `ANY_VALUE` parameters;
+  `check_runtime_intrinsic` checks each call against the fixed signature
+  (U001 for the unsafe ones) and makes an `hir.HIntrinsicCall(name, args,
+  type_arg)`.  Their symbols are not lowered (`check` skips them when it
+  collects the program's functions).
+
 ## Macros (phase 4f: raw arguments, splicing, hygiene; decisions D-180..D-189)
 
 * **Raw arguments** (`sema.BodyChecker.check_raw_group`): an
@@ -1643,6 +1663,17 @@ resolve can reject them with a helpful N009.
   `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
   protocol that every lowered function is run through.
 
+### Run-time intrinsics and slice reborrows (phase 5b, D-220, D-222)
+
+* `HIntrinsicCall` lowers its arguments like call arguments (`lower_args`)
+  and emits one `cir.Intrinsic(name, ty, args, type_arg)` into a temporary;
+  `mem.from_raw_parts[_mut]` emit a `cir.MakeSlice` instead.
+* A `[]mut T` place used as a reborrow (an argument for a slice parameter,
+  the base of an element access, a subslice, `get` / `slice` / `get_mut` /
+  `slice_mut`: `is_reborrow_arg`, `slice_operand`, `slice_base_tys`) is
+  `Ref(*s)` typed as a slice -- mutable when the use is.  `slice_shared`
+  is `Ref(*s)` typed `[]T`.
+
 ## CIR checkers
 
 Phase 4h (D-202, D-203): views need almost nothing new.  linearity.py:
@@ -1943,6 +1974,38 @@ showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
 count of those left out, the last `PATH_TAIL_STEPS`); P006 caps its cycle
 the same way.
 
+### Phase 5b in the checkers (D-220, D-222, D-229)
+
+* `cir.projected_type` of `ProjDeref` on a slice is its element type, so a
+  loan `Ref(*s)` on a slice place conflicts with any later use of `s`
+  (linearity, borrow and ranges see it as a borrow of `s`); the range
+  analysis copies `s`'s facts (its `len`) into the reborrow.
+* `cir.Intrinsic`: linearity uses its operands (moves consume, so
+  `mem.leak` consumes its operand); the borrow checker checks them as
+  reads / moves and gives the result no loans; the range analysis treats it
+  as an opaque value.
+* Borrow `call_stores` uses `writable_pointees` (D-229): memory behind only
+  shared references / views is no store target.
+* Sealed views (D-232): `types.ViewLayout.accepts_refs` (set by
+  `sema.view_layout`) is False when no view-callable method takes a
+  reference-holding parameter or returns a reference / a pointer to
+  reference-holding memory (`types.exposes_ref_memory`).  For such a `dyn`
+  (`dyn &RawAllocator`) `borrow.sealed_view` holds: `writable_pointees`,
+  `ref_pointees(store=True)` / `can_point_into(store=True)` (store targets)
+  and `_reaches` (raw / `&mut` reach) do not look behind it.
+* Std owners (D-233): `types.StructType.owner` is set by sema for a
+  `linear struct` in a std module declaring `OWNS_POINTEE` (`Box(T)`);
+  `borrow.owned_field` makes each raw pointer field count as its pointee
+  stored inline in `ref_pointees`, `writable_pointees`, `has_component`
+  and `_reaches`.
+* The single-parameter view rule (D-231) ignores linear by-value
+  parameters (`collect_returned`).
+* Ranges (review fix): `FunctionRanges.reborrowed` maps a temporary
+  assigned `&mut *s` of a slice to `s`, and `length_of` reads `s.len` for
+  it, so `s[a..s.len]` of a `[]mut` is proven like a `[]T`'s.
+* `types.MAX_OBJECT_SIZE` is 2^61 - 1 (D-234): LLVM counts type sizes in
+  bits in 64 bits.
+
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
 * What is emitted (phase 4i, D-207): `generate` takes
@@ -2139,6 +2202,15 @@ the same way.
   forward-declaration guard of pointees, and sizes / offsets beyond 64 bits
   are left out (D-099).
 
+### Intrinsics (phase 5b, D-222)
+
+`FnCodegen.intrinsic` emits a `cir.Intrinsic` per name: `mem.leak` /
+`mem.uninit` no code; `mem.copy` `llvm.memcpy(dst, src, n * T.size)`;
+`mem.set` `llvm.memset`; `heap.process_state` stores the address of the
+module's `.charmi.process_state` global (`PROCESS_STATE_SIZE` = 1024 bytes,
+zero-initialized, internal, aligned to 16).  A slice reborrow `Ref(*s)` is a
+copy of the slice (`view_of_deref`).
+
 ## Driver and CLI
 
 ```
@@ -2224,6 +2296,35 @@ another, each under a `==> FILE <==` line on stdout (decisions D-046).
 Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage /
 internal errors. Linking: `cc` (clang preferred: use `$CC`, else `clang` if on
 PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
+
+### D005 (phase 5b)
+
+After `resolve`, `driver.check_std_target` reports D005 when the module
+graph holds `std.sys` and `target_os_supported(--target or host triple)` is
+false (Linux only until Phase 6).
+
+## Standard library (phase 5b, D-222)
+
+* **Layout.** `std/` is a source root (`project.make_search_path` appends
+  `SourceRoot(stdlib, ["std"], "std")`; default `<repo>/std` from
+  `project.default_stdlib`, else `--stdlib DIR`).  Modules: `std.meta`
+  (4e), `std.testing` (5a), `std.mem` (helpers, `Deinit` / `disposable` /
+  `dispose`, `RawAllocator`, `Allocator`, `Box(T)`), `std.heap` (`page()`,
+  `Arena`, `FixedBuffer`, `Gpa`, the process Gpa) and `std.sys` (Linux
+  `mmap` / `munmap` / `getpagesize`, all `pub(package)`).
+* **Intrinsics.** Std-only body-less `@intrinsic("name")` declarations:
+  the comptime ones of 4e (`meta.*`, `HMeta`) and the run-time ones of
+  `sema.RUNTIME_INTRINSICS` (`HIntrinsicCall` -> `cir.Intrinsic` -> codegen
+  above).
+* **Rules** (tests/unit/test_std.py): a `// SAFETY:` comment before every
+  `unsafe { }` / `unsafe fn` (three lines, or the comment block directly
+  above); no `abort` / `exit` / `_exit` / `@recursive` outside
+  std/sys.charmi's `extern` block; no module-level `var`; every module has
+  `test` blocks (tests/unit/test_std_tests.py), run by `charmi0 test std`.
+* **Allocators** call their backing inside `unsafe { }` (a view call is a
+  callee of every `alloc_bytes`, D-224 (f)); the depth bound is 15 layers.
+  `Allocator.of` is `unsafe` (D-230); std's own depth-0 allocators use the
+  `pub(package)` `Allocator.trusted`.
 
 ## Tests
 

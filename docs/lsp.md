@@ -275,6 +275,11 @@ charmi0/lsp/
 uv run python -m unittest discover -s tests/lsp -t .
 ```
 
+* `tests/lsp/test_features.py` `StdHeapTest` (phase 5b): hover shows
+  `[]mut u8` and std.heap's / std.mem's signatures with their `///` docs,
+  definition jumps into `std/heap.charmi` (`heap.page`, `Arena.init`).
+  Completion after `mem.` / `heap.` is not covered yet.
+
 * `tests/lsp/test_protocol.py` — base protocol against the server as a
   subprocess: capabilities, framing with partial reads and several messages per
   write, byte-counted `Content-Length` with multi-byte text, invalid JSON,

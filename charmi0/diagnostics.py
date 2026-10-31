@@ -288,6 +288,7 @@ ERROR_CODES: dict[str, str] = {
     "D002": "linker or LLVM failure",
     "D003": "program exceeds a compiler implementation limit (nesting too deep, value too large to track)",
     "D004": "invalid `charmi.toml`",
+    "D005": "the standard library does not support this target yet",
     "I001": "internal compiler error",
 }
 

@@ -336,8 +336,8 @@ class SliceType(Type):
 
     In memory ``{ ptr, i64 }`` (spec 8.3); CIR addresses the two halves as
     ``ProjField(0)`` (``.ptr``, type ``*T``) and ``ProjField(1)`` (``.len``,
-    ``usize``).  ``[]mut T`` (``mut=True``) is not accepted by sema yet
-    (phase 2f, decisions D-058)."""
+    ``usize``).  ``[]mut T`` (``mut=True``, phase 5b) is a mutable borrow:
+    affine like ``&mut T``, its ``.ptr`` is ``*mut T``; same layout."""
 
     elem: Type
     mut: bool = False
@@ -524,6 +524,11 @@ class ViewLayout:
         self.methods: list[str] = []
         self.consts: list[tuple[str, "Type"]] = []
         self.embeds = 0
+        # True if a method callable through a view takes a parameter that
+        # holds a reference, or returns a pointer to memory that can hold
+        # one (``exposes_ref_memory``): only then can code holding a view
+        # store a reference into the memory behind it (decisions D-232).
+        self.accepts_refs = False
 
     def const_field(self, k: int) -> int:
         """The field index of constant slot ``k``."""
@@ -934,6 +939,11 @@ class StructType(Type):
     # Phase 4f (decisions D-185): the hygiene context of the expansion
     # that wrote the type (``ast.StructType.hygiene``), 0 for the user's.
     hygiene: int = 0
+    # Phase 5b (decisions D-233): a std owner (``Box(T)``) -- each raw
+    # pointer field owns exactly one block of its pointee type that no
+    # other live value reaches, so the borrow checker treats the pointee as
+    # if it were stored inline.
+    owner: bool = False
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -1341,6 +1351,8 @@ def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
         return t.mut
     if isinstance(t, DynType):
         return t.mut  # a view made from `&mut x` is affine (phase 4h, D-200)
+    if isinstance(t, SliceType):
+        return t.mut  # `[]mut T` is affine like `&mut T` (phase 5b)
     if isinstance(t, StructType):
         if t.uid in visiting:
             return False
@@ -1361,6 +1373,48 @@ def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
 def contains_ref(t: Type) -> bool:
     """True if a value of ``t`` holds a reference (``&T``/``&mut T``/slice)."""
     return _contains_ref(t, set())
+
+
+def exposes_ref_memory(t: Type) -> bool:
+    """True if a value of ``t`` holds a pointer (reference, slice, raw
+    pointer or view) to memory that can hold a reference: a callee given
+    such a value could store a reference there.  A ``dyn`` view counts
+    always (conservatively).  ``*mut u8`` does not (phase 5b, decisions
+    D-232)."""
+    return _exposes_ref_memory(t, set())
+
+
+def _exposes_ref_memory(t: Type, visiting: set[int]) -> bool:
+    if isinstance(t, DynType):
+        return True
+    if isinstance(t, (RefType, RawPtrType)):
+        return contains_ref(t.pointee) or _exposes_ref_memory(t.pointee, visiting)
+    if isinstance(t, SliceType):
+        return contains_ref(t.elem) or _exposes_ref_memory(t.elem, visiting)
+    if isinstance(t, StructType):
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        for f in t.fields:
+            if _exposes_ref_memory(f.ty, visiting):
+                return True
+        return False
+    if isinstance(t, EnumType):
+        if t.uid in visiting:
+            return False
+        visiting.add(t.uid)
+        for v in t.variants:
+            if v.payload is not None and _exposes_ref_memory(v.payload, visiting):
+                return True
+        return False
+    if isinstance(t, TupleType):
+        for e in t.elems:
+            if _exposes_ref_memory(e, visiting):
+                return True
+        return False
+    if isinstance(t, ArrayType):
+        return _exposes_ref_memory(t.elem, visiting)
+    return False
 
 
 def is_view(t: Type) -> bool:
@@ -1451,7 +1505,9 @@ MAX_TRACKED_ARRAY_LEN = 256
 # No value may be larger than `isize.MAX` bytes (like Rust and C's PTRDIFF_MAX):
 # offsets inside it must fit in a signed pointer-sized integer, and LLVM's
 # allocas and GEPs need that.  Sema rejects bigger types with T021 (D-066).
-MAX_OBJECT_SIZE = (1 << 63) - 1
+# LLVM also counts a type's size in bits in 64 bits, so the bound is
+# 2^61 - 1 bytes: `?[1 << 61]u8` aborted LLVM (phase 5b review, D-234).
+MAX_OBJECT_SIZE = (1 << 61) - 1
 
 
 def is_zero_sized(t: Type) -> bool:

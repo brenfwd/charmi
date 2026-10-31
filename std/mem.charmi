@@ -1,0 +1,690 @@
+// std.mem: memory helpers, allocation interfaces and the owning pointer
+// `Box(T)` (spec 5.4, 7.5; phase 5b, decisions D-221..D-227).
+//
+// Every function here is total or returns an error value: nothing traps,
+// aborts or exits.  Allocation failure is always `AllocError.OutOfMemory`.
+// Comptime arguments are explicit (D-151): `mem.copy(u8, dst, src)`,
+// `mem.leak(T, x)`.
+
+import std.testing
+
+/// `copy` of a source longer than its destination.
+pub const MemError = enum { TooShort }
+
+/// The result of `compare`.
+pub const Order = enum { Less, Equal, Greater }
+
+/// The one allocation failure (spec 5.4).
+pub const AllocError = enum { OutOfMemory }
+
+// -- compiler hooks (phase 5b, decisions D-222) ----------------------------
+
+/// Consumes `x` without running anything: the value is never destroyed
+/// (spec 4.8).  `unsafe`, because the resources a linear value owns are
+/// then never released.
+@intrinsic("mem.leak")
+// SAFETY: an intrinsic; callers uphold the contract documented above
+pub unsafe fn leak(comptime T: type, x: T) void
+
+/// An uninitialized `T` (spec 5.7): reading it before writing it is
+/// undefined behaviour.
+@intrinsic("mem.uninit")
+// SAFETY: an intrinsic; callers uphold the contract documented above
+pub unsafe fn uninit(comptime T: type) T
+
+// `n` elements from `src` to `dst` (`llvm.memcpy`; never overlapping).
+@intrinsic("mem.copy")
+// SAFETY: an intrinsic; callers uphold the contract documented above
+unsafe fn copy_raw(comptime T: type, dst: *mut T, src: *T, n: usize) void
+
+// `n` bytes at `dst` set to `v` (`llvm.memset`).
+@intrinsic("mem.set")
+// SAFETY: an intrinsic; callers uphold the contract documented above
+unsafe fn set_raw(dst: *mut u8, v: u8, n: usize) void
+
+// -- slices ------------------------------------------------------------------
+
+/// Copies `src` into the prefix of `dst`; `TooShort`, with nothing
+/// written, when `dst` is shorter than `src`.
+pub fn copy(comptime T: type, dst: []mut T, src: []T) MemError!void {
+    comptime assert_free(T)
+    if dst.len < src.len { return Err(MemError.TooShort) }
+    // SAFETY: `dst` holds at least `src.len` elements, and a `[]mut T`
+    // never overlaps a `[]T` in safe code (the borrow checker forbids it).
+    unsafe { copy_raw(T, dst.ptr, src.ptr, src.len) }
+    Ok({})
+}
+
+/// Sets every element of `dst` to `v`.
+pub fn set(comptime T: type, dst: []mut T, v: T) void {
+    comptime assert_free(T)
+    comptime if T.linear {
+        let _ = dst  // C010 above
+    } else if T.size == 1 and is_kind(T, "Int") {
+        // SAFETY: `dst` holds `dst.len` one-byte elements.
+        unsafe { set_raw(@bit_cast(*mut u8, dst.ptr), @bit_cast(u8, v), dst.len) }
+    } else {
+        for i in 0..dst.len { dst[i] = v }
+    }
+}
+
+/// True when `a` and `b` have the same length and equal elements.
+pub fn eql(comptime T: type, a: []T, b: []T) bool {
+    comptime assert_free(T)
+    if a.len != b.len { return false }
+    // (Only for a free `T`: a linear one is C010 above, and nothing below
+    // is checked for it.)
+    comptime if not T.linear {
+        for i in 0..a.len {
+            let x = a[i]
+            let y = b.get(i) ?? return false
+            if not (x == *y) { return false }
+        }
+    }
+    true
+}
+
+/// Lexicographic order of two slices of numbers.
+pub fn compare(comptime T: type, a: []T, b: []T) Order {
+    comptime assert_free(T)
+    comptime if not T.kind_of.is_numeric() { @compile_error("compare: T must be a numeric type") }
+    comptime if T.kind_of.is_numeric() {
+        var i: usize = 0
+        while i < a.len and i < b.len {
+            let x = a[i]
+            let y = b[i]
+            if x < y { return Order.Less }
+            if x > y { return Order.Greater }
+            i += 1
+        }
+    }
+    if a.len < b.len { return Order.Less }
+    if a.len > b.len { return Order.Greater }
+    Order.Equal
+}
+
+/// The index of the first element of `s` equal to `x`.
+pub fn index_of(comptime T: type, s: []T, x: T) ?usize {
+    comptime assert_free(T)
+    comptime if not T.linear {
+        for i in 0..s.len {
+            if s[i] == x { return Some(i) }
+        }
+    }
+    None
+}
+
+/// True when `s` begins with `part`.
+pub fn starts_with(comptime T: type, s: []T, part: []T) bool {
+    comptime assert_free(T)
+    let head = s.slice(0, part.len) ?? return false
+    eql(T, head, part)
+}
+
+/// True when `s` ends with `part`.
+pub fn ends_with(comptime T: type, s: []T, part: []T) bool {
+    comptime assert_free(T)
+    if part.len > s.len { return false }
+    let tail = s.slice(s.len - part.len, s.len) ?? return false
+    eql(T, tail, part)
+}
+
+/// The bytes of `x` in memory order, for a `T` without padding (C011
+/// otherwise: padding bytes have no defined value).  A struct's fields
+/// must be visible here (`pub`): std checks them by reflection.
+pub fn to_bytes(comptime T: type, x: T) [T.size]u8 {
+    comptime assert_free(T)
+    comptime if not padding_free(T) { @compile_error("to_bytes: T must be a bool, integer, float, void, or an array, tuple or struct of them without padding (and with pub fields)") }
+    var out: [T.size]u8 = [0u8] ** T.size
+    let v = x
+    // SAFETY: `T` has no padding, so all `T.size` bytes of `v` are
+    // defined; `out` has room for them and does not overlap `v`.
+    unsafe { copy_raw(u8, out.ptr, @bit_cast(*u8, &v as *T), T.size) }
+    out
+}
+
+// True when the kind of `T` is the `TypeKind` named `name`.
+fn is_kind(comptime T: type, comptime name: []u8) bool {
+    eql(u8, kind_name(T.kind_of), name)
+}
+
+fn kind_name(k: TypeKind) []u8 {
+    match k {
+        TypeKind.Bool => "Bool",
+        TypeKind.Int => "Int",
+        TypeKind.Float => "Float",
+        TypeKind.Array => "Array",
+        TypeKind.Struct => "Struct",
+        TypeKind.Tuple => "Tuple",
+        TypeKind.Void => "Void",
+        _ => "",
+    }
+}
+
+// False for the comptime-only kinds (`type`, `comptime_int`, ...), which
+// have no size or address.
+fn run_time_type(comptime T: type) bool {
+    match T.kind_of {
+        TypeKind.Type => false,
+        TypeKind.ComptimeInt => false,
+        TypeKind.ComptimeFloat => false,
+        _ => true,
+    }
+}
+
+// True when the fields of the struct or tuple `T` (or the primitive `T`)
+// cover all of its bytes.
+fn padding_free(comptime T: type) bool {
+    comptime if is_kind(T, "Struct") or is_kind(T, "Tuple") {
+        // The fields do not overlap, so they cover every byte exactly when
+        // their sizes add up to the struct's (whatever order the layout
+        // chose: `T.fields` gives each one's `offset`).
+        var covered: usize = 0
+        comptime for f in T.fields {
+            if not padding_free(f.ty) { return false }
+            covered = covered + f.ty.size
+        }
+        return covered == T.size
+    }
+    comptime if is_kind(T, "Array") { return padding_free(T.child) }
+    is_kind(T, "Int") or is_kind(T, "Float") or is_kind(T, "Bool") or is_kind(T, "Void")
+}
+
+/// Exchanges the values behind `a` and `b` (any `T`, linear ones too).
+pub fn swap(comptime T: type, a: &mut T, b: &mut T) void {
+    // SAFETY: `t` holds `*a` until `*b` moves in; every value is moved
+    // exactly once, so nothing is duplicated or lost.
+    unsafe {
+        let pa = a as *mut T
+        let pb = b as *mut T
+        let t = pa.read()
+        pa.write(pb.read())
+        pb.write(t)
+    }
+}
+
+/// Stores `v` behind `dst` and returns the old value.
+pub fn replace(comptime T: type, dst: &mut T, v: T) T {
+    // SAFETY: the old value is moved out before `v` moves in.
+    unsafe {
+        let p = dst as *mut T
+        let old = p.read()
+        p.write(v)
+        old
+    }
+}
+
+/// A slice of `n` elements at `p`.  The caller guarantees that `p` points
+/// to `n` initialized `T`s that live, unchanged, while the slice is used.
+@intrinsic("mem.from_raw_parts")
+// SAFETY: an intrinsic; callers uphold the contract documented above
+pub unsafe fn from_raw_parts(comptime T: type, p: *T, n: usize) []T
+
+/// A mutable slice of `n` elements at `p`; the caller also guarantees that
+/// nothing else reaches them while the slice lives.
+@intrinsic("mem.from_raw_parts_mut")
+// SAFETY: an intrinsic; callers uphold the contract documented above
+pub unsafe fn from_raw_parts_mut(comptime T: type, p: *mut T, n: usize) []mut T
+
+// -- pointers and alignment --------------------------------------------------
+
+/// An aligned, non-null pointer that is never dereferenced: the address of
+/// zero `T`s (what spec 6.3 calls `null_ptr(T)`).
+pub fn dangling(comptime T: type) *mut T {
+    // SAFETY: the pointer is only compared and offset by zero, never read.
+    unsafe { @bit_cast(*mut T, T.align) }
+}
+
+/// True for 1, 2, 4, ...
+pub fn is_power_of_two(x: usize) bool {
+    x != 0 and (x & (x -% 1)) == 0
+}
+
+/// True when `addr` is a multiple of the power of two `align`.
+pub fn is_aligned(addr: usize, align: usize) bool {
+    is_power_of_two(align) and (addr & (align -% 1)) == 0
+}
+
+/// `addr` rounded up to a multiple of `align`; None for a `align` that is
+/// no power of two, or on overflow.
+pub fn align_forward(addr: usize, align: usize) ?usize {
+    if not is_power_of_two(align) { return None }
+    let up = addr.checked_add(align -% 1) ?? return None
+    Some(up & ~(align -% 1))
+}
+
+/// `addr` rounded down to a multiple of `align`; None for a `align` that
+/// is no power of two.
+pub fn align_backward(addr: usize, align: usize) ?usize {
+    if not is_power_of_two(align) { return None }
+    Some(addr & ~(align -% 1))
+}
+
+// -- disposal (user decision 2026-10-30, decisions D-223) ---------------------
+
+/// What a linear type declares to be destroyable by a std owner: `deinit`
+/// plus `pub const DISPOSABLE = true`.
+pub const Deinit = interface {
+    fn deinit(self: Self) void
+}
+
+/// True for a free `T`, and for a linear `T` that satisfies `Deinit` and
+/// declares `DISPOSABLE = true`.  Comptime only.
+pub fn disposable(comptime T: type) bool {
+    comptime if not T.linear { return true }
+    comptime if T.satisfies(Deinit) and T.has("DISPOSABLE") { return T.DISPOSABLE }
+    false
+}
+
+/// Destroys `x`: `x.deinit()` for a disposable linear `T`, nothing for a
+/// free one; C011 for any other `T`.
+pub fn dispose(comptime T: type, x: T) void {
+    comptime if not disposable(T) {
+        @compile_error("dispose: T is not disposable; declare deinit(self: Self) void and pub const DISPOSABLE = true (std.mem.Deinit)")
+    }
+    comptime if T.linear { x.deinit() } else { let _ = x }
+}
+
+// -- allocators (spec 5.4, decisions D-224) ----------------------------------
+
+/// What an allocator implements.  Viewing one as an `Allocator` is
+/// `unsafe` (`Allocator.of`): its blocks are trusted.  `alloc_bytes` is
+/// safe to call: a bad alignment,
+/// a size above `isize.MAX` or an overflow is `OutOfMemory`.  The default
+/// `resize_bytes` cannot resize in place.
+pub const RawAllocator = interface {
+    fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8
+    // SAFETY: `p` is a live block of this allocator of the size given (RawAllocator's contract)
+    unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void
+    unsafe fn resize_bytes(self: &Self, p: *mut u8, old_size: usize, new_size: usize, align: usize) bool {
+        false
+    }
+}
+
+// The deepest chain of allocators over allocators (decisions D-224 (f)).
+const MAX_DEPTH: u16 = 15
+
+/// A free, copyable view of a `RawAllocator`: the erased reference and its
+/// function table (spec 5.4's "function pointers plus a context pointer").
+/// It borrows the allocator it views.
+pub const Allocator = struct {
+    raw: dyn &RawAllocator,
+    depth: u16, // not u8: a `[]u8` an allocator holds cannot point into it (D-233)
+
+    /// The allocator `r` views, at depth 0.  Unsafe (decisions D-230):
+    /// `Allocator`, `Box` and std.heap write through what `alloc_bytes`
+    /// returns, so the caller vouches for `r`.  std's own allocators hand
+    /// out views with `page()` / `x.allocator()` instead.
+    // SAFETY: every `Ok(p)` of `r.alloc_bytes(size, align)` is a block of at least `size` bytes aligned to `align` that nothing else uses until `free_bytes`; and `r` is no std.heap layer (re-viewing one resets the depth bound of D-224 (f)), or the caller bounds the chain itself
+    pub unsafe fn of(r: dyn &RawAllocator) Allocator { Allocator { raw: r, depth: 0 } }
+
+    // `of` for std's own depth-0 allocators (page, FixedBuffer), whose
+    // blocks meet the contract above.
+    pub(package) fn trusted(r: dyn &RawAllocator) Allocator { Allocator { raw: r, depth: 0 } }
+
+    // An allocator layered over one of depth `d - 1` (Arena, Gpa).
+    pub(package) fn layered(r: dyn &RawAllocator, d: u16) Allocator { Allocator { raw: r, depth: d } }
+
+    // The depth of a layer over this allocator, or None past `MAX_DEPTH`.
+    pub(package) fn next_depth(self: Allocator) ?u16 {
+        if self.depth >= MAX_DEPTH { return None }
+        Some(self.depth + 1)
+    }
+
+    // `alloc_bytes` of the viewed allocator (for allocators layered over
+    // this one: std.heap's Arena and Gpa).
+    pub(package) fn bytes(self: Allocator, size: usize, align: usize) AllocError!*mut u8 {
+        self.raw.alloc_bytes(size, align)
+    }
+
+    // `free_bytes` of the viewed allocator.
+    // SAFETY: `p` is a live block of this allocator of the size given (RawAllocator's contract)
+    pub(package) unsafe fn free_bytes(self: Allocator, p: *mut u8, size: usize, align: usize) void {
+        // SAFETY: the caller's guarantee: `p` is a live block of `size`
+        // bytes from `bytes(size, align)` of this allocator.
+        unsafe { self.raw.free_bytes(p, size, align) }
+    }
+
+    // `resize_bytes` of the viewed allocator.
+    // SAFETY: `p` is a live block of this allocator of the size given (RawAllocator's contract)
+    pub(package) unsafe fn resize_bytes(self: Allocator, p: *mut u8, old: usize, new: usize, align: usize) bool {
+        // SAFETY: the caller's guarantee (see `free_bytes`).
+        unsafe { self.raw.resize_bytes(p, old, new, align) }
+    }
+
+    /// Room for `n` uninitialized `T`s.  Zero bytes return `dangling(T)`
+    /// without calling the allocator.
+    pub fn alloc(self: Allocator, comptime T: type, n: usize) AllocError!*mut T {
+        let bytes = n.checked_mul(T.size) ?? return Err(AllocError.OutOfMemory)
+        if bytes == 0 { return Ok(dangling(T)) }
+        let p = self.raw.alloc_bytes(bytes, T.align)?
+        // SAFETY: the block holds `bytes` bytes aligned for `T`.
+        Ok(unsafe { @bit_cast(*mut T, p) })
+    }
+
+    /// Room for one uninitialized `T`.
+    pub fn create(self: Allocator, comptime T: type) AllocError!*mut T {
+        self.alloc(T, 1)
+    }
+
+    /// Frees `n` `T`s at `p`.  `p` came from `alloc(T, n)` of this
+    /// allocator and is not used again.
+    // SAFETY: `p` came from this allocator for `n` `T`s and is not used again
+    pub unsafe fn free(self: Allocator, comptime T: type, p: *mut T, n: usize) void {
+        let bytes = n.checked_mul(T.size) ?? return
+        if bytes == 0 { return }
+        // SAFETY: the caller's guarantee (see above).
+        unsafe { self.raw.free_bytes(@bit_cast(*mut u8, p), bytes, T.align) }
+    }
+
+    /// Frees the `T` at `p` (from `create(T)`).
+    // SAFETY: `p` came from this allocator for `n` `T`s and is not used again
+    pub unsafe fn destroy(self: Allocator, comptime T: type, p: *mut T) void {
+        // SAFETY: the caller's guarantee (see `free`).
+        unsafe { self.free(T, p, 1) }
+    }
+
+    /// Grows or shrinks the block of `n` `T`s at `p` to `new_n` in place;
+    /// false (nothing changed) when it cannot.
+    // SAFETY: `p` came from this allocator for `n` `T`s and is not used again
+    pub unsafe fn resize(self: Allocator, comptime T: type, p: *mut T, n: usize, new_n: usize) bool {
+        let old = n.checked_mul(T.size) ?? return false
+        let new = new_n.checked_mul(T.size) ?? return false
+        if old == new { return true }
+        if old == 0 or new == 0 { return false }
+        // SAFETY: the caller's guarantee (see `free`).
+        unsafe { self.raw.resize_bytes(@bit_cast(*mut u8, p), old, new, T.align) }
+    }
+
+    /// The block of `n` `T`s at `p` with room for `new_n`: resized in
+    /// place, or moved (`min(n, new_n)` elements copied) and the old block
+    /// freed.  On `Err` the old block is untouched.
+    // SAFETY: `p` came from this allocator for `n` `T`s and is not used again
+    pub unsafe fn realloc(self: Allocator, comptime T: type, p: *mut T, n: usize, new_n: usize)
+            AllocError!*mut T {
+        // SAFETY: the caller's guarantee (see `free`).
+        if unsafe { self.resize(T, p, n, new_n) } { return Ok(p) }
+        let q = self.alloc(T, new_n)?
+        var keep = n
+        if new_n < keep { keep = new_n }
+        // SAFETY: both blocks hold at least `keep` `T`s and do not overlap.
+        unsafe {
+            copy_raw(T, q, p, keep)
+            self.free(T, p, n)
+        }
+        Ok(q)
+    }
+}
+
+// -- Box(T) (spec 3, decisions D-225) ------------------------------------------
+
+/// The owning pointer: one `T` in a block of the allocator it was made
+/// with, which it keeps (`b.alloc`, read-only).  Linear: released by
+/// `deinit()` or `unbox()` exactly once.
+pub fn Box(comptime T: type) type {
+    comptime if not run_time_type(T) {
+        @compile_error("Box(T): T must be a run-time type, not a comptime-only one such as `type` or `comptime_int`")
+    }
+    return linear struct {
+        ptr: *mut T,
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        // `ptr` owns its block alone: the borrow checker sees the `T` as
+        // if it were inline (decisions D-233).
+        const OWNS_POINTEE: bool = true
+
+        /// A disposable box of `T` is itself disposable.
+        pub const DISPOSABLE: bool = disposable(T)
+
+        /// Boxes `x`; on failure `x` is destroyed (`mem.dispose`), so `T`
+        /// must be disposable (C011 otherwise: use `try_new`).
+        pub fn new(alloc: Allocator, x: T) AllocError!Self {
+            comptime if not disposable(T) {
+                @compile_error("Box(T).new() cannot destroy a T it fails to store; use try_new(), which hands it back")
+            }
+            match alloc.create(T) {
+                Ok(p) => {
+                    // SAFETY: `p` is a fresh block for one `T`.
+                    unsafe { p.write(x) }
+                    Ok(Self { ptr: p, alloc: alloc })
+                },
+                Err(e) => {
+                    dispose(T, x)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Boxes `x`; on failure `x` comes back with the error (spec 4.7).
+        pub fn try_new(alloc: Allocator, x: T) (AllocError, T)!Self {
+            match alloc.create(T) {
+                Ok(p) => {
+                    // SAFETY: `p` is a fresh block for one `T`.
+                    unsafe { p.write(x) }
+                    Ok(Self { ptr: p, alloc: alloc })
+                },
+                Err(e) => Err((e, x)),
+            }
+        }
+
+        /// The boxed value.
+        pub fn get(self: &Self) &T {
+            // SAFETY: the block holds a `T` for as long as the box lives.
+            unsafe { &*self.ptr }
+        }
+
+        /// The boxed value, mutably.
+        pub fn get_mut(self: &mut Self) &mut T {
+            // SAFETY: the block holds a `T`, reached only through this box.
+            unsafe { &mut *self.ptr }
+        }
+
+        /// Moves the value out and frees the block.
+        pub fn unbox(self: Self) T {
+            let Self { ptr, alloc } = self
+            // SAFETY: the block holds a `T`, read once; then it is freed
+            // through the allocator it came from.
+            unsafe {
+                let x = ptr.read()
+                alloc.destroy(T, ptr)
+                x
+            }
+        }
+
+        /// Destroys the value (`mem.dispose`) and frees the block.
+        pub fn deinit(self: Self) void {
+            comptime if not disposable(T) {
+                @compile_error("Box(T).deinit() would discard a linear value that is not disposable; use unbox()")
+            }
+            dispose(T, self.unbox())
+        }
+
+        /// The pointer and allocator; the caller then owns the block.
+        // SAFETY: the caller then owns the block and the value in it
+        pub unsafe fn into_raw(self: Self) (*mut T, Allocator) {
+            let Self { ptr, alloc } = self
+            (ptr, alloc)
+        }
+
+        /// A box of the `T` at `p`, which came from `alloc.create(T)`.
+        // SAFETY: `p` holds a `T` in a block from `alloc.create(T)`, owned by no one else
+        pub unsafe fn from_raw(p: *mut T, alloc: Allocator) Self {
+            Self { ptr: p, alloc: alloc }
+        }
+    }
+}
+
+// -- tests --------------------------------------------------------------------
+
+const Ticket = linear struct {
+    id: u32,
+    fn new(id: u32) Ticket { Ticket { id: id } }
+    fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+const Disposable = linear struct {
+    id: u32,
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void { let Disposable { id: _ } = self }
+}
+
+const NoFlag = linear struct {
+    id: u32,
+    pub fn deinit(self: Self) void { let NoFlag { id: _ } = self }
+}
+
+const FlagFalse = linear struct {
+    id: u32,
+    pub const DISPOSABLE: bool = false
+    pub fn deinit(self: Self) void { let FlagFalse { id: _ } = self }
+}
+
+const Pair = struct { a: u32, b: u32 }
+
+fn order_name(o: Order) u8 {
+    match o { Order.Less => b'<', Order.Equal => b'=', Order.Greater => b'>' }
+}
+
+// A stateless allocator over a fixed static arena of 256 bytes is not
+// needed: these tests use one that always fails.
+const Refuse = struct {
+    n: u8,
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 { Err(AllocError.OutOfMemory) }
+    // SAFETY: freeing nothing is always sound
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {}
+}
+const REFUSE = Refuse { n: 0 }
+
+test "copy" {
+    var a: [4]u8 = [0, 0, 0, 0]
+    copy(u8, &mut a, "ab")?
+    testing.expect_eq([]u8, "ab\x00\x00", &a)?
+    testing.expect(copy(u8, &mut a, "abcde").is_err())?
+    testing.expect_eq([]u8, "ab\x00\x00", &a)?
+}
+
+test "set" {
+    var a: [3]u8 = [0, 0, 0]
+    set(u8, &mut a, 7)
+    testing.expect_eq([]u8, "\x07\x07\x07", &a)?
+    var w: [2]u32 = [0, 0]
+    set(u32, &mut w, 9)
+    testing.expect(w[0] == 9 and w[1] == 9)?
+}
+
+test "eql and compare" {
+    testing.expect(eql(u8, "", ""))?
+    testing.expect(eql(u8, "ab", "ab"))?
+    testing.expect(not eql(u8, "ab", "abc"))?
+    testing.expect(order_name(compare(u8, "", "")) == b'=')?
+    testing.expect(order_name(compare(u8, "ab", "abc")) == b'<')?
+    testing.expect(order_name(compare(u8, "b", "abc")) == b'>')?
+}
+
+test "index_of, starts_with, ends_with" {
+    testing.expect((index_of(u8, "abc", b'b') ?? 9) == 1)?
+    testing.expect(index_of(u8, "abc", b'z').is_none())?
+    testing.expect(starts_with(u8, "abc", "ab"))?
+    testing.expect(not starts_with(u8, "a", "ab"))?
+    testing.expect(ends_with(u8, "abc", "bc"))?
+    testing.expect(not ends_with(u8, "abc", "abcd"))?
+}
+
+test "to_bytes" {
+    let b = to_bytes(u32, 0x04030201)
+    testing.expect_eq([]u8, "\x01\x02\x03\x04", &b)?
+    let p = to_bytes(Pair, Pair { a: 1, b: 2 })
+    testing.expect(p.len == 8 and p[0] == 1 and p[4] == 2)?
+    let t = to_bytes((u8, u8), (1, 2))
+    testing.expect(t[0] == 1 and t[1] == 2)?
+    testing.expect(to_bytes(void, {}).len == 0)?
+}
+
+test "swap and replace on linear values" {
+    var a = Ticket.new(1)
+    var b = Ticket.new(2)
+    swap(Ticket, &mut a, &mut b)
+    let old = replace(Ticket, &mut a, Ticket.new(3))
+    let x = old.redeem()
+    let y = a.redeem()
+    let z = b.redeem()
+    testing.expect(x == 2 and y == 3 and z == 1)?
+}
+
+test "alignment helpers" {
+    testing.expect(is_power_of_two(8) and not is_power_of_two(0) and not is_power_of_two(6))?
+    testing.expect(is_aligned(16, 8) and not is_aligned(12, 8) and not is_aligned(8, 3))?
+    testing.expect((align_forward(9, 8) ?? 0) == 16)?
+    testing.expect(align_forward(usize.MAX, 8).is_none())?
+    testing.expect(align_forward(9, 6).is_none())?
+    testing.expect((align_backward(15, 8) ?? 0) == 8)?
+    testing.expect(align_backward(15, 0).is_none())?
+    let d = dangling(u64)
+    // SAFETY: reading a pointer's bits is defined
+    testing.expect(unsafe { @bit_cast(usize, d) } == 8)?
+}
+
+test "disposable" {
+    testing.expect(comptime { disposable(u32) })?
+    testing.expect(comptime { disposable(Disposable) })?
+    testing.expect(comptime { not disposable(NoFlag) })?
+    testing.expect(comptime { not disposable(FlagFalse) })?
+    testing.expect(comptime { not disposable(Ticket) })?
+    testing.expect(comptime { disposable(Box(u32)) })?
+    testing.expect(comptime { not disposable(Box(Ticket)) })?
+    testing.expect(comptime { disposable(Box(Box(u32))) })?
+    dispose(u32, 5)
+    dispose(Disposable, Disposable { id: 1 })
+}
+
+test "allocator: zero-sized and refused requests" {
+    let a = Allocator.trusted(dyn RawAllocator(&REFUSE))
+    let z = a.alloc(u32, 0)?
+    // SAFETY: reading a pointer's bits is defined
+    testing.expect(unsafe { @bit_cast(usize, z) } == 4)?
+    testing.expect(a.alloc(u32, 1).is_err())?
+    testing.expect(a.alloc(u64, usize.MAX).is_err())?
+    let b = Box(void).new(a, {})?
+    b.deinit()
+}
+
+test "Box.try_new hands the value back" {
+    let a = Allocator.trusted(dyn RawAllocator(&REFUSE))
+    match Box(Ticket).try_new(a, Ticket.new(9)) {
+        Ok(b) => {
+            let t = b.unbox()
+            let n = t.redeem()
+            testing.expect(n == 9)?
+        },
+        Err((_, t)) => {
+            let n = t.redeem()
+            testing.expect(n == 9)?
+        },
+    }
+    match Box(u32).new(a, 1) {
+        Ok(b) => { b.deinit() return Err(testing.fail("a refusing allocator boxed a value")) },
+        Err(_) => {},
+    }
+}
+
+test "raw slices" {
+    let a: [3]u8 = [1, 2, 3]
+    // SAFETY: `a` holds 3 initialized bytes and outlives `s`
+    let s = unsafe { from_raw_parts(u8, a.ptr, 2) }
+    testing.expect_eq([]u8, "\x01\x02", s)?
+    var b: [2]u8 = [0, 0]
+    // SAFETY: `b` holds 2 bytes, reached only through `m` while it lives
+    let m = unsafe { from_raw_parts_mut(u8, b.ptr, 2) }
+    m[1] = 5
+    testing.expect(b[1] == 5)?
+}
+
+test "leak" {
+    // SAFETY: leaking a test ticket releases nothing it owns
+    unsafe { leak(Ticket, Ticket.new(4)) }
+}

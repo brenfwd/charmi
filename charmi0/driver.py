@@ -215,6 +215,49 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
     return diags.error_count() == before
 
 
+def target_os_supported(triple: str) -> bool:
+    """True when std's OS layer (std/sys.charmi) supports the target triple:
+    Linux only in Phase 5 (decisions D-222); macOS and Windows arrive with
+    Phase 6's cross-platform item."""
+    parts = triple.split("-")
+    i = 1
+    while i < len(parts):
+        if parts[i] == "linux":
+            return True
+        i += 1
+    return False
+
+
+def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> None:
+    """D005 (phase 5b): `std.sys` is in the module graph and the OS of the
+    `--target` (or host) triple is not Linux."""
+    graph = module_graph_of(scope)
+    if graph is None:
+        return
+    found = False
+    for ms in graph.modules:
+        if ms.display_name == "std.sys":
+            found = True
+    if not found:
+        return
+    t = triple
+    if t is None or t == "":
+        t = codegen.host_triple()
+    if target_os_supported(t):
+        return
+    diags.error("D005", f"the standard library does not support the target `{t}` yet", None,
+                notes=["std's operating-system layer (std.sys, used by std.heap and std.mem's allocators) "
+                       "supports Linux only; macOS and Windows arrive with Phase 6 (decisions D-222)"])
+
+
+def module_graph_of(scope: object) -> object:
+    """The module graph of the resolved entry module, or None."""
+    from . import resolve
+    if not isinstance(scope, resolve.ModuleScope):
+        return None
+    return scope.graph
+
+
 def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None:
     if stage == "project":
         from . import project
@@ -241,6 +284,7 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             implicit.append(["std", "testing"])  # runs the tests (phase 5a, D-215)
         res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main,
                                     extra=opts.test_files, implicit=implicit)
+        check_std_target(res.scope, opts.target_triple, diags)
     elif stage == "sema":
         from . import embed
         from . import sema

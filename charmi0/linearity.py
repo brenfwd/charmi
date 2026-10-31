@@ -828,6 +828,9 @@ class _FnChecker:
             self.use_borrow(st, rv.place, span, "used")  # reads the view's table
         elif isinstance(rv, cir.Upcast):
             self.use_operand(st, rv.operand, span)
+        elif isinstance(rv, cir.Intrinsic):
+            for a in rv.args:
+                self.use_operand(st, a, span)  # `mem.leak` consumes its operand (phase 5b)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 

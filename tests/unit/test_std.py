@@ -1,0 +1,192 @@
+"""Rules for every file of the standard library (phase 5b, decisions D-222)
+and checks of std.mem / std.heap that need the compiler as a whole:
+
+* each `unsafe { }` block and `unsafe fn` has a `// SAFETY:` comment in the
+  three lines before it, or in the comment block directly above it (spec
+  7.1);
+* no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
+  `extern` declarations (and Phase 5f's std/process.charmi wrappers);
+* no mutable global state: no module-level `var`;
+* D005 for a non-Linux `--target` with std.sys in the module graph;
+* the mmap constants are the same in the IR for x86-64 and aarch64 Linux;
+* `import std.heap` keeps `charmi0 check` of a hello world fast;
+* `--emit-llvm` of a std.heap program is byte-identical under two hash seeds.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from charmi0 import project
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+UNSAFE = re.compile(r"\bunsafe\s*(\{|fn\b)")
+FORBIDDEN = re.compile(r"\b(abort|exit|_exit)\s*\(|@recursive")
+
+HEAP_PROGRAM = """import std.heap
+import std.mem
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+fn work(a: mem.Allocator) mem.AllocError!u32 {
+    let b = mem.Box(u32).new(a, 7)?
+    let v = *b.get()
+    b.deinit()
+    Ok(v)
+}
+pub fn main() void {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    let r = work(gpa.allocator())
+    match r { Ok(v) => { unsafe { let _ = printf("%u\\n".ptr, v) } }, Err(_) => {} }
+    match gpa.deinit() { Ok(_) => {}, Err(_) => {} }
+}
+"""
+
+
+def std_files() -> list[str]:
+    return project.module_files_under(project.default_stdlib())
+
+
+def code_part(line: str) -> str:
+    """The line without its `//` comment (std has no `//` inside strings
+    on lines that matter here)."""
+    k = line.find("//")
+    if k < 0:
+        return line
+    return line[:k]
+
+
+def has_safety_comment(lines: list[str], i: int) -> bool:
+    if "SAFETY:" in lines[i]:
+        return True
+    k = i - 1
+    while k >= 0 and k >= i - 3:
+        if "SAFETY:" in lines[k]:
+            return True
+        k -= 1
+    # The comment block directly above.
+    k = i - 1
+    while k >= 0 and lines[k].strip().startswith("//"):
+        if "SAFETY:" in lines[k]:
+            return True
+        k -= 1
+    return False
+
+
+def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=REPO, capture_output=True, text=True,
+                          env=env, timeout=600)
+
+
+class StdRulesTests(unittest.TestCase):
+    def test_safety_comments(self):
+        missing: list[str] = []
+        for path in std_files():
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            i = 0
+            while i < len(lines):
+                if UNSAFE.search(code_part(lines[i])) and not has_safety_comment(lines, i):
+                    missing.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
+                i += 1
+        self.assertEqual(missing, [], "`unsafe` without a `// SAFETY:` comment (spec 7.1)")
+
+    def test_no_process_ending_or_recursion(self):
+        found: list[str] = []
+        for path in std_files():
+            base = os.path.basename(path)
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            in_extern = False
+            i = 0
+            while i < len(lines):
+                code = code_part(lines[i])
+                if code.strip().startswith("extern"):
+                    in_extern = True
+                if in_extern and code.strip() == "}":
+                    in_extern = False
+                allowed = in_extern and base == "sys.charmi"
+                if FORBIDDEN.search(code) and not allowed and base != "process.charmi":
+                    found.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
+                i += 1
+        self.assertEqual(found, [])
+
+    def test_no_mutable_globals(self):
+        found: list[str] = []
+        for path in std_files():
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            i = 0
+            while i < len(lines):
+                if lines[i].startswith("var ") or lines[i].startswith("pub var "):
+                    found.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
+                i += 1
+        self.assertEqual(found, [])
+
+
+class StdCompileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.src = os.path.join(self.tmp.name, "heap_prog.charmi")
+        with open(self.src, "w", encoding="utf-8") as f:
+            f.write(HEAP_PROGRAM)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_d005_for_darwin(self):
+        r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "-o", os.path.join(self.tmp.name, "x")])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("error[D005]", r.stderr)
+
+    def test_same_constants_on_aarch64(self):
+        ll = []
+        for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            out = os.path.join(self.tmp.name, triple + ".ll")
+            r = charmi0(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
+                         os.path.join(self.tmp.name, triple)])
+            self.assertTrue(os.path.exists(out), r.stderr)
+            with open(out, encoding="utf-8") as f:
+                text = f.read()
+            calls = re.findall(r"call [^\n]*@mmap\([^\n]*", text)
+            self.assertTrue(len(calls) > 0)
+            ll.append(re.sub(r"%[\w.\"]+", "%v", calls[0]))
+        self.assertEqual(ll[0], ll[1])
+
+    def test_import_budget(self):
+        hello = os.path.join(self.tmp.name, "hello.charmi")
+        with open(hello, "w", encoding="utf-8") as f:
+            f.write("pub fn main() void {}\n")
+        heap = os.path.join(self.tmp.name, "hello_heap.charmi")
+        with open(heap, "w", encoding="utf-8") as f:
+            f.write("import std.heap\npub fn main() void {}\n")
+        t0 = time.monotonic()
+        r0 = charmi0(["check", hello])
+        t1 = time.monotonic()
+        r1 = charmi0(["check", heap])
+        t2 = time.monotonic()
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertLess((t2 - t1) - (t1 - t0), 1.0)
+
+    def test_deterministic_ir(self):
+        texts = []
+        for seed in ("1", "2"):
+            out = os.path.join(self.tmp.name, "seed" + seed + ".ll")
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = seed
+            r = charmi0(["build", self.src, "--emit-llvm=" + out, "-o", os.path.join(self.tmp.name, "s" + seed)],
+                        env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out, encoding="utf-8") as f:
+                texts.append(f.read())
+        self.assertEqual(texts[0], texts[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -54,6 +54,7 @@ function defaultFiles(): string[] {
   const files: string[] = [];
   walk(SPEC_OUT_DIR, files);
   walk(path.join(REPO, "tests"), files);
+  walk(path.join(REPO, "std"), files); // phase 5b: the standard library too
   for (const f of fs.readdirSync(path.join(ROOT, "test", "grammar"))) {
     if (f.endsWith(".charmi")) files.push(path.join(ROOT, "test", "grammar", f));
   }

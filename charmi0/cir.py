@@ -26,8 +26,10 @@ Model (MIR-like):
   ``MakeSlice``, and from phase 2b ``MakeEnum``, ``Discriminant``,
   ``IndexRef`` (``&xs[i]`` after a bounds test) and ``OverflowOp``
   (``(wrapped, overflowed)``), and from phase 2c ``TakeElem`` (element
-  ``i`` of an array by value, in a ``for`` loop).  Calls are ``Call``
-  instructions.
+  ``i`` of an array by value, in a ``for`` loop), and from phase 5b
+  ``Intrinsic`` (a run-time std intrinsic).  Calls are ``Call``
+  instructions.  Phase 5b: ``Ref(*s)`` of a slice place ``s`` (its
+  ``ProjDeref`` names the elements) reborrows the slice.
 * **Instructions** are ``Assign``, ``Call``, ``StorageLive``, ``StorageDead``,
   ``Discard``, ``Destructure``, and from phase 2c ``IterEnd``.
 * **Terminators**: ``Goto``, ``Branch``, ``Return``, ``Unreachable``.
@@ -580,6 +582,21 @@ class Upcast:
 
 
 @dataclass(frozen=True)
+class Intrinsic:
+    """A run-time std intrinsic (phase 5b, ``hir.HIntrinsicCall``):
+    ``name`` the operation, ``args`` its operands (moved or copied like call
+    arguments: "mem.leak" consumes its one operand and emits no code),
+    ``type_arg`` the explicit type (``T`` of ``mem.copy`` / ``mem.leak`` /
+    ``mem.uninit``), ``ty`` the result.  No loans: every result is a raw
+    pointer, ``void`` or an undefined value made in ``unsafe`` code."""
+
+    name: str
+    ty: Type
+    args: tuple[Operand, ...]
+    type_arg: "Type | None" = None
+
+
+@dataclass(frozen=True)
 class ViewSlot:
     """What a call through a view calls (``Call.slot``, phase 4h): method
     slot ``slot`` of the table of the view ``Call.args[0]``, the member
@@ -597,7 +614,7 @@ class ViewSlot:
 
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
           | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp | TakeElem
-          | EnterRecursion | MakeView | ViewConst | Upcast)
+          | EnterRecursion | MakeView | ViewConst | Upcast | Intrinsic)
 
 
 # ---------------------------------------------------------------------------
@@ -956,6 +973,10 @@ def projected_type(ty: Type, p: Projection) -> Type:
             return ty.pointee
         if isinstance(ty, T.DynType):
             return T.ErasedType(ty.iface)
+        if isinstance(ty, T.SliceType):
+            # The elements a slice points to: ``Ref(*s)`` reborrows the
+            # slice ``s`` (a ``[]mut T`` argument or subslice, phase 5b).
+            return ty.elem
         raise TypeError(f"deref of non-pointer type {ty}")
     if isinstance(p, ProjIndex):
         if isinstance(ty, T.ArrayType):
@@ -1140,6 +1161,12 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         return f"make_view {fmt_operand(fn, rv.ref)}, {table} : {rv.ty}"
     if isinstance(rv, ViewConst):
         return f"view_const {fmt_place(fn, rv.place)}.<{rv.name} #{rv.index}> : {rv.ty}"
+    if isinstance(rv, Intrinsic):
+        ops = ", ".join(fmt_operand(fn, a) for a in rv.args)
+        targ = ""
+        if rv.type_arg is not None:
+            targ = f"<{rv.type_arg}>"
+        return f"intrinsic {rv.name}{targ}({ops}) : {rv.ty}"
     if isinstance(rv, Upcast):
         path = ", ".join(str(k) for k in rv.path)
         return f"upcast {fmt_operand(fn, rv.operand)} via [{path}] : {rv.ty}"

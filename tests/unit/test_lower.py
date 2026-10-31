@@ -277,6 +277,8 @@ def _operands_of_rvalue(rv) -> list:
         return [rv.ref]
     if isinstance(rv, cir.Upcast):
         return [rv.operand]
+    if isinstance(rv, cir.Intrinsic):
+        return list(rv.args)  # phase 5b
     if isinstance(rv, (cir.Ref, cir.RawAddr, cir.Discriminant, cir.EnterRecursion, cir.ViewConst)):
         return []
     raise AssertionError(f"Verifier: unknown rvalue {rv!r}")

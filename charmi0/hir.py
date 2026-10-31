@@ -802,6 +802,25 @@ class HMeta(HExpr):
 
 
 @dataclass(eq=False)
+class HIntrinsicCall(HExpr):
+    """A run-time call of a std ``@intrinsic`` (phase 5b): ``name`` is one of
+    ``sema.RUNTIME_INTRINSICS`` -- "mem.leak" (``args[0]`` consumed, no
+    code), "mem.uninit" (an undefined ``ty``), "mem.copy" (``dst: *mut T,
+    src: *T, n: usize``: ``llvm.memcpy`` of ``n * type_arg.size`` bytes),
+    "mem.set" (``dst: *mut u8, v: u8, n: usize``: ``llvm.memset``),
+    "mem.from_raw_parts" / "mem.from_raw_parts_mut" (``p, n``: a slice,
+    lowered to a ``cir.MakeSlice``) and
+    "heap.process_state" (the address of a zero-initialized private
+    global).  ``type_arg`` is the explicit element / value type (``T``),
+    None when there is none.  Lowered to ``cir.Intrinsic``; the interpreter
+    has no meaning for them (C008)."""
+
+    name: str
+    args: list[HExpr]
+    type_arg: "T.Type | None" = None
+
+
+@dataclass(eq=False)
 class HMetaValue(HExpr):
     """A frozen code value (a ``Tokens``, ``Token``, ``Group``, ``Span`` or
     ``Ast(K)``; a ``macros`` object) used in comptime code -- a constant or
@@ -1059,7 +1078,8 @@ class HCoerce(HExpr):
      ``Range`` types of one ``T`` -- the value is unchanged; ``checked``
      when it may leave the target's bounds, P008 on CIR), "view_shared"
      (phase 4h, D-200: ``dyn I`` -> ``dyn &I``, a shared reborrow of a view
-     place, like ``&mut T -> &T``)}.
+     place, like ``&mut T -> &T``), "slice_shared" (phase 5b: ``[]mut T``
+     -> ``[]T``, a shared reborrow of a place)}.
     ``&[N]T -> []T`` is an ``HMakeSlice`` and ``T -> ?T`` an ``HMakeEnum``,
     not HCoerces."""
 

@@ -1462,3 +1462,95 @@ class DynViewDiagnosticsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HEAP = """\
+import std.heap
+import std.mem
+
+fn fill(s: []mut u8) void { if s.len > 0 { s[0] = 1 } }
+
+fn work(a: mem.Allocator) mem.AllocError!u32 {
+    let b = mem.Box(u32).new(a, 7)?
+    let v = *b.get()
+    b.deinit()
+    Ok(v)
+}
+
+pub fn main() void {
+    var ar = match heap.Arena.init(heap.page()) { Ok(x) => x, Err(_) => return }
+    let _ = work(ar.allocator())
+    ar.deinit()
+}
+"""
+
+
+class StdHeapTest(unittest.TestCase):
+    """Hover, definition and completion into std.mem / std.heap (phase 5b)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("heap_prog.charmi")
+        cls.diags = cls.c.open(cls.uri, HEAP)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def at(self, needle: str, delta: int = 0) -> dict:
+        line, ch = find(HEAP, needle, 0, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        return hover_text(self.c.request("textDocument/hover", self.at(needle, delta)))
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_mut_slice_and_std_items(self):
+        self.assertIn("[]mut u8", self.hover("s[0]"))
+        self.assertIn("Box(u32)", self.hover("b.get", 0))
+        self.assertIn("pub fn page() std.mem.Allocator", self.hover("page()", 0))
+        self.assertIn("The page allocator", self.hover("page()", 0))
+
+    def test_definition_into_std(self):
+        r = self.c.request("textDocument/definition", self.at("page()", 0))
+        self.assertEqual(len(r), 1, r)
+        self.assertTrue(urllib.parse.unquote(r[0]["uri"]).endswith("std/heap.charmi"), r)
+        r = self.c.request("textDocument/definition", self.at("init(heap", 0))
+        self.assertEqual(len(r), 1, r)
+        self.assertTrue(urllib.parse.unquote(r[0]["uri"]).endswith("std/heap.charmi"), r)
+
+    def completion_at(self, text: str, needle: str, delta: int) -> dict:
+        self.c.change(self.uri, self.version_bump(), [{"text": text}])
+        line, ch = find(text, needle, 0, delta)
+        r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+        items = r["items"] if isinstance(r, dict) else r
+        return {i["label"]: i for i in items}
+
+    _version = [10]
+
+    def version_bump(self) -> int:
+        self._version[0] += 1
+        return self._version[0]
+
+    def test_completion_after_mem_and_heap(self):
+        try:
+            text = HEAP.replace("    ar.deinit()\n", "    mem.\n    ar.deinit()\n")
+            items = self.completion_at(text, "    mem.\n", 8)
+            for name in ["Box", "Allocator", "RawAllocator", "Deinit", "swap", "replace", "copy", "dangling"]:
+                self.assertIn(name, items)
+            self.assertNotIn("padding_free", items)  # private
+            text = HEAP.replace("    ar.deinit()\n", "    heap.\n    ar.deinit()\n")
+            items = self.completion_at(text, "    heap.\n", 9)
+            for name in ["page", "Arena", "Gpa", "FixedBuffer", "GpaStats"]:
+                self.assertIn(name, items)
+        finally:
+            self.c.change(self.uri, self.version_bump(), [{"text": HEAP}])
+
+    def test_hover_std_targets(self):
+        self.assertIn("std.mem.AllocError!std.mem.Box(u32)", self.hover("new(a, 7)", 0))
+        self.assertIn("Allocator", self.hover("mem.Allocator)", 4))

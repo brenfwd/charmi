@@ -100,6 +100,11 @@ class CodegenError(Exception):
     """An LLVM-level failure: invalid IR, unknown target, emission error."""
 
 
+# The size of ``heap.process_state``'s global (phase 5b): room for std's
+# process Gpa state (std/heap.charmi checks it fits, `ProcessState`).
+PROCESS_STATE_SIZE = 1024
+
+
 class CodegenInternalError(Exception):
     """The CIR handed to codegen breaks a codegen precondition (a compiler bug)."""
 
@@ -600,6 +605,29 @@ class ModuleGen:
         else:
             self.memmove_fn = llfn
         return llfn
+
+    def memset_intrinsic(self) -> ir.Function:
+        """``llvm.memset.p0.i64`` (phase 5b's "mem.set")."""
+        fn = self.intrinsics.get("llvm.memset.p0.i64")
+        if fn is not None:
+            return fn
+        fnty = ir.FunctionType(ir.VoidType(), [self.ptr_type, ir.IntType(8), ir.IntType(64), ir.IntType(1)])
+        fn = ir.Function(self.module, fnty, name="llvm.memset.p0.i64")
+        self.intrinsics["llvm.memset.p0.i64"] = fn
+        return fn
+
+    def process_state_global(self) -> ir.Value:
+        """The zero-initialized private global behind ``heap.process_state``
+        (phase 5b): ``PROCESS_STATE_SIZE`` bytes aligned to 16, one per
+        program, holding std's process-lifetime allocator state."""
+        gv = self.module.globals.get(".charmi.process_state")
+        if gv is None:
+            arr = ir.ArrayType(ir.IntType(8), PROCESS_STATE_SIZE)
+            gv = ir.GlobalVariable(self.module, arr, name=".charmi.process_state")
+            gv.linkage = "internal"
+            gv.align = 16
+            gv.initializer = ir.Constant(arr, None)
+        return gv
 
     def ret_type(self, ret: T.Type, is_main: bool) -> ir.Type:
         if is_novalue(ret):
@@ -1666,6 +1694,40 @@ class FunctionGen:
             return self.enter_recursion(rv)
         raise CodegenInternalError(f"unknown rvalue {rv!r}")
 
+    # --- run-time std intrinsics (phase 5b) ---------------------------------
+
+    def intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
+        """A std ``@intrinsic`` (``cir.Intrinsic``): "mem.leak" and
+        "mem.uninit" emit no code (the destination keeps whatever its slot
+        holds: an undefined value made in ``unsafe`` code); "mem.copy" is
+        ``llvm.memcpy`` of ``n * T.size`` bytes (never ``memmove``: a
+        ``[]mut T`` and a ``[]T`` cannot overlap in safe code); "mem.set" is
+        ``llvm.memset``; "heap.process_state" stores the address of the
+        module's zero-initialized private state global."""
+        name = rv.name
+        if name == "mem.leak" or name == "mem.uninit":
+            return
+        if name == "mem.copy":
+            if rv.type_arg is None or len(rv.args) != 3:
+                raise CodegenInternalError("mem.copy without its element type")
+            dst = self.operand(rv.args[0])
+            src = self.operand(rv.args[1])
+            n = self.operand(rv.args[2])
+            size = T.size_of(rv.type_arg)
+            nbytes = self.builder.mul(n, ir.Constant(I64, size))
+            self.builder.call(self.m.mem_intrinsic("memcpy"), [dst, src, nbytes, ir.Constant(ir.IntType(1), 0)])
+            return
+        if name == "mem.set":
+            dst = self.operand(rv.args[0])
+            v = self.operand(rv.args[1])
+            n = self.operand(rv.args[2])
+            self.builder.call(self.m.memset_intrinsic(), [dst, v, n, ir.Constant(ir.IntType(1), 0)])
+            return
+        if name == "heap.process_state":
+            self.builder.store(self.m.process_state_global(), self.place_address(dest))
+            return
+        raise CodegenInternalError(f"unknown intrinsic {name}")
+
     # --- views (phase 4h, decisions D-202) --------------------------------
 
     def view_of_deref(self, place: cir.Place) -> cir.Place | None:
@@ -1674,8 +1736,9 @@ class FunctionGen:
         if len(place.proj) == 0 or not isinstance(place.proj[len(place.proj) - 1], cir.ProjDeref):
             return None
         base = cir.Place(place.local, place.proj[:len(place.proj) - 1])
-        if isinstance(self.fn.place_type(base), T.DynType):
-            return base
+        bt = self.fn.place_type(base)
+        if isinstance(bt, T.DynType) or isinstance(bt, T.SliceType):
+            return base  # a view, or a slice reborrowed (phase 5b)
         return None
 
     def make_view(self, rv: cir.MakeView) -> ir.Value:
@@ -1971,6 +2034,8 @@ class FunctionGen:
             return v
         if isinstance(src, T.DynType) and isinstance(dst, T.DynType):
             return v  # `dyn I` -> `dyn &I`: the same view (phase 4h)
+        if isinstance(src, T.SliceType) and isinstance(dst, T.SliceType):
+            return v  # `[]mut T` -> `[]T`: the same fat pointer (phase 5b)
         if src_ptr and isinstance(dst, T.IntType):
             return b.ptrtoint(v, ir.IntType(dst.bits))
         if src_int and dst_ptr:
@@ -2012,6 +2077,9 @@ class FunctionGen:
                 return
             if isinstance(rv, cir.TakeElem):
                 self.take_elem(rv, inst.dest, inst.proven)
+                return
+            if isinstance(rv, cir.Intrinsic):
+                self.intrinsic(rv, inst.dest)
                 return
             dest_ty = self.fn.place_type(inst.dest)
             if is_indirect(dest_ty):

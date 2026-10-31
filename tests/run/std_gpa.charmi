@@ -1,0 +1,153 @@
+// `std.heap.Gpa` (phase 5b, decisions D-228): every size class and a large
+// block, alignments 1 to 8192, `realloc` across classes, `deinit` returning
+// Ok, `Leaked` with exact counts after a raw block is leaked, a double free
+// counted in `bad_frees`, and a seeded 100,000-operation alloc / free /
+// realloc stress test checked against a shadow table with payload
+// checksums.
+// expect-output:
+// sizes: ok
+// aligns: ok
+// realloc: 42
+// deinit: ok
+// leaked: 1 100
+// bad frees: 1
+// stress: ok live 0
+
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+fn addr(p: *mut u8) usize { unsafe { @bit_cast(usize, p) } }
+
+fn sizes(a: mem.Allocator) mem.AllocError!bool {
+    var size: usize = 1
+    while size <= 16384 {
+        let p = a.alloc(u8, size)?
+        unsafe {
+            p.write(7)
+            a.free(u8, p, size)
+        }
+        size = size *% 2
+    }
+    Ok(true)
+}
+
+fn realloc(a: mem.Allocator) mem.AllocError!u8 {
+    let p = a.alloc(u8, 10)?
+    unsafe { p.write(42) }
+    let q = unsafe { a.realloc(u8, p, 10, 100) }?
+    let r = unsafe { a.realloc(u8, q, 100, 3000) }?
+    let v = unsafe { r.read() }
+    unsafe { a.free(u8, r, 3000) }
+    Ok(v)
+}
+
+const N: usize = 256
+
+// xorshift64
+fn next(s: &mut u64) u64 {
+    var x = *s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *s = x
+    x
+}
+
+fn stress(a: mem.Allocator) mem.AllocError!bool {
+    var ptrs: [256]usize = [0usize] ** 256
+    var lens: [256]usize = [0usize] ** 256
+    var seed: u64 = 0x9e3779b97f4a7c15
+    var op: u32 = 0
+    var good = true
+    while op < 100000 {
+        let r = next(&mut seed)
+        let k = (r % 256).truncate(usize)
+        let len = ((r >> 8) % 3000).truncate(usize) +% 1
+        let tag = ((r >> 20) & 255).truncate(u8)
+        if k < N {
+            if ptrs[k] == 0 {
+                let p = a.alloc(u8, len)?
+                unsafe {
+                    p.write(tag)
+                    p.add(len -% 1).write(tag)
+                }
+                ptrs[k] = addr(p)
+                lens[k] = len
+            } else if (r >> 40) & 1 == 0 {
+                let p = unsafe { @bit_cast(*mut u8, ptrs[k]) }
+                let old = lens[k]
+                let first = unsafe { p.read() }
+                let last = unsafe { p.add(old -% 1).read() }
+                if first != last { good = false }
+                unsafe { a.free(u8, p, old) }
+                ptrs[k] = 0
+            } else {
+                let p = unsafe { @bit_cast(*mut u8, ptrs[k]) }
+                let old = lens[k]
+                let first = unsafe { p.read() }
+                let q = unsafe { a.realloc(u8, p, old, len) }?
+                if unsafe { q.read() } != first { good = false }
+                unsafe { q.add(len -% 1).write(first) }
+                ptrs[k] = addr(q)
+                lens[k] = len
+            }
+        }
+        op += 1
+    }
+    for k in 0..N {
+        if ptrs[k] != 0 {
+            unsafe { a.free(u8, @bit_cast(*mut u8, ptrs[k]), lens[k]) }
+        }
+    }
+    Ok(good)
+}
+
+pub fn main() void {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    let s = match sizes(gpa.allocator()) { Ok(b) => b, Err(_) => false }
+    unsafe { printf("sizes: %s\n".ptr, if s { "ok".ptr } else { "failed".ptr }) }
+    var aligned = true
+    var al: usize = 1
+    while al <= 8192 {
+        match gpa.alloc_bytes(24, al) {
+            Ok(p) => {
+                if addr(p) & (al -% 1) != 0 { aligned = false }
+                unsafe { gpa.free_bytes(p, 24, al) }
+            },
+            Err(_) => { aligned = false },
+        }
+        al = al *% 2
+    }
+    unsafe { printf("aligns: %s\n".ptr, if aligned { "ok".ptr } else { "failed".ptr }) }
+    match realloc(gpa.allocator()) { Ok(v) => { unsafe { printf("realloc: %u\n".ptr, v as u32) } }, Err(_) => {} }
+    match gpa.deinit() {
+        Ok(_) => { unsafe { printf("deinit: ok\n".ptr) } },
+        Err(_) => { unsafe { printf("deinit: leaked\n".ptr) } },
+    }
+
+    var g2 = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    let leaked = g2.alloc_bytes(100, 8)
+    let dbl = g2.alloc_bytes(40, 8)
+    match dbl {
+        Ok(p) => { unsafe {
+            g2.free_bytes(p, 40, 8)
+            g2.free_bytes(p, 40, 8)
+        } },
+        Err(_) => {},
+    }
+    let bad = g2.stats().bad_frees
+    match g2.deinit() {
+        Ok(_) => { unsafe { printf("leaked: none\n".ptr) } },
+        Err(heap.GpaError.Leaked(l)) => { unsafe { printf("leaked: %zu %zu\n".ptr, l.allocations, l.bytes) } },
+    }
+    let _ = leaked.is_ok()
+    unsafe { printf("bad frees: %zu\n".ptr, bad) }
+
+    var g3 = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    let ok = match stress(g3.allocator()) { Ok(b) => b, Err(_) => false }
+    let live = g3.stats().live_allocations
+    let _ = g3.deinit().is_ok()
+    unsafe { printf("stress: %s live %zu\n".ptr, if ok { "ok".ptr } else { "failed".ptr }, live) }
+}

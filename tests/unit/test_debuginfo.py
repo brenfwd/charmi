@@ -249,7 +249,7 @@ extern "c" {
 const N = struct { f: fn(N) i32, v: i32 }
 const E = enum { A(i32), F(fn(E) i32) }
 const H = [2305843009213693952]u8
-const Big = struct { pad: [2305843009213693951]u8, tail: u8, x: i32 }
+const Big = struct { pad: [2305843009213693930]u8, tail: u8, x: i32 }
 
 fn get_v(n: N) i32 { n.v }
 fn eval(e: E) i32 { match e { .A(v) => v, .F(_) => 0 } }
@@ -312,7 +312,7 @@ class DebugInfoReviewTests(unittest.TestCase):
 
     def test_recursive_fn_types_huge_types_and_unreachable(self):
         # A struct / enum named by value in its own `fn` field (forward
-        # declaration), types beyond 2^61 bytes (sizes left out), and the
+        # declaration), a type of 2^61 bytes behind a reference (sizes left out; D-234 makes bigger values T021), and the
         # `unreachable` after `exit` (it has a `!dbg` too).
         for level in (0, 2, "s"):
             res = self.compile_src(SHAPES, level, link=True)

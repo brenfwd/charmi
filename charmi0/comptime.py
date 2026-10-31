@@ -678,6 +678,7 @@ class Evaluator:
             hir.HQuote: self.ev_quote,
             hir.HMeta: self.ev_meta,
             hir.HMetaValue: self.ev_meta_value,
+            hir.HIntrinsicCall: self.ev_intrinsic_call,
         }
         # The operations of `hir.HMeta` (phase 4e, decisions D-173, D-176).
         self.meta_table: dict = {
@@ -1977,6 +1978,8 @@ class Evaluator:
         if self.flow != FLOW_NONE:
             return VOID
         kind = e.kind
+        if kind == "slice_shared":
+            return v  # `[]mut T` -> `[]T` (phase 5b)
         if kind == "mut_to_shared":
             if isinstance(v, VRef):
                 return VRef(v.obj, v.path, False)
@@ -2512,6 +2515,12 @@ class Evaluator:
         aty = T.ArrayType(elem, len(values))
         obj = static_object(aty, VAgg(aty, values))
         return VSlice(obj, (), 0, len(values))
+
+    def ev_intrinsic_call(self, e: hir.HIntrinsicCall) -> object:
+        """A run-time std intrinsic (phase 5b, decisions D-222) has no
+        meaning at compile time: C008."""
+        return self.fail("C008", f"`{e.name}` is a run-time operation; it cannot be evaluated at compile time",
+                         e.span, "not evaluable at compile time")
 
     def ev_meta_value(self, e: hir.HMetaValue) -> object:
         return e.value

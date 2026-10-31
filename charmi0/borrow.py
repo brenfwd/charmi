@@ -184,7 +184,28 @@ def frame_ref_source(v: cir.Rvalue) -> int:
     return -2
 
 
-def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = False) -> None:
+def owned_field(st: T.StructType, fty: T.Type) -> T.Type:
+    """The type a field of ``st`` counts as: for a std owner (``Box(T)``,
+    decisions D-233) a raw pointer field counts as its pointee stored
+    inline -- the block is the owner's alone -- otherwise the field type."""
+    if st.owner and isinstance(fty, T.RawPtrType):
+        return fty.pointee
+    return fty
+
+
+def sealed_view(ty: T.DynType) -> bool:
+    """True if code holding the view ``ty`` cannot store a reference into
+    the memory behind it: none of its interface's view-callable methods
+    takes a reference or returns a pointer to reference-holding memory
+    (``ViewLayout.accepts_refs``), so the erased value is reachable only
+    through methods that cannot receive one (phase 5b, decisions D-232: an
+    ``Allocator``'s ``dyn &RawAllocator``)."""
+    lay = ty.iface.view_layout
+    return lay is not None and not lay.accepts_refs
+
+
+def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = False,
+                 store: bool = False) -> None:
     """Pointee types of every reference reachable in a value of type ``ty``
     (with ``raw``, of every raw pointer too: the call-store model treats
     memory owned through a ``*mut P`` as memory of type ``P``, D-099).
@@ -197,14 +218,17 @@ def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = 
     &S{k-1}, b: &S{k-1} }``; decisions D-099)."""
     if isinstance(ty, T.RefType) or (raw and isinstance(ty, T.RawPtrType)):
         out.append(ty.pointee)
-        ref_pointees(ty.pointee, out, visiting, raw)
+        ref_pointees(ty.pointee, out, visiting, raw, store)
     elif isinstance(ty, T.DynType):
         # A view points to a value of one of the types that have a table
         # for its interface (the program is closed after sema: phase 4h,
-        # decisions D-203), its erased pointee.
+        # decisions D-203), its erased pointee.  As a store target
+        # (``store``) a sealed view reaches nothing (D-232).
+        if store and sealed_view(ty):
+            return
         et = T.ErasedType(ty.iface)
         out.append(et)
-        ref_pointees(et, out, visiting, raw)
+        ref_pointees(et, out, visiting, raw, store)
     elif isinstance(ty, T.ErasedType):
         # The references inside a value of each of those types (each
         # interface once: a type with a table may hold a view of it).
@@ -212,28 +236,83 @@ def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = 
             return
         visiting.add(ty.iface.uid)
         for ct in ty.iface.view_types:
-            ref_pointees(ct, out, visiting, raw)
+            ref_pointees(ct, out, visiting, raw, store)
     elif isinstance(ty, T.SliceType):
         out.append(ty.elem)
-        ref_pointees(ty.elem, out, visiting, raw)
+        ref_pointees(ty.elem, out, visiting, raw, store)
     elif isinstance(ty, T.StructType):
         if ty.uid in visiting:
             return
         visiting.add(ty.uid)
         for f in ty.fields:
-            ref_pointees(f.ty, out, visiting, raw)
+            ref_pointees(owned_field(ty, f.ty), out, visiting, raw, store)
     elif isinstance(ty, T.TupleType):
         for e in ty.elems:
-            ref_pointees(e, out, visiting, raw)
+            ref_pointees(e, out, visiting, raw, store)
     elif isinstance(ty, T.ArrayType):
-        ref_pointees(ty.elem, out, visiting, raw)
+        ref_pointees(ty.elem, out, visiting, raw, store)
     elif isinstance(ty, T.EnumType):
         if ty.uid in visiting:
             return
         visiting.add(ty.uid)
         for v in ty.variants:
             if v.payload is not None:
-                ref_pointees(v.payload, out, visiting, raw)
+                ref_pointees(v.payload, out, visiting, raw, store)
+
+
+def writable_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], writable: bool) -> None:
+    """``ref_pointees`` (with ``raw``) restricted to memory a callee can
+    write (phase 5b): a pointee is listed only when the pointer to it is a
+    ``&mut``, ``[]mut``, mutable view or raw pointer (memory behind a shared
+    reference cannot be written, even when the reference itself sits in
+    writable memory); a shared reference, slice or view is followed to find
+    such a pointer deeper, without listing what it points to.  ``writable``
+    (whether the memory being walked is writable) only keys ``visiting``."""
+    if isinstance(ty, T.RefType) or isinstance(ty, T.RawPtrType):
+        w = isinstance(ty, T.RawPtrType) or ty.mut
+        if w:
+            out.append(ty.pointee)
+        writable_pointees(ty.pointee, out, visiting, w)
+    elif isinstance(ty, T.DynType):
+        if sealed_view(ty):
+            return  # its memory cannot receive a store (D-232)
+        et = T.ErasedType(ty.iface)
+        w = ty.mut
+        if w:
+            out.append(et)
+        writable_pointees(et, out, visiting, w)
+    elif isinstance(ty, T.ErasedType):
+        key = ty.iface.uid * 2 + (1 if writable else 0)
+        if -key - 1 in visiting:
+            return
+        visiting.add(-key - 1)
+        for ct in ty.iface.view_types:
+            writable_pointees(ct, out, visiting, writable)
+    elif isinstance(ty, T.SliceType):
+        w = ty.mut
+        if w:
+            out.append(ty.elem)
+        writable_pointees(ty.elem, out, visiting, w)
+    elif isinstance(ty, T.StructType):
+        key = ty.uid * 2 + (1 if writable else 0)
+        if key in visiting:
+            return
+        visiting.add(key)
+        for f in ty.fields:
+            writable_pointees(owned_field(ty, f.ty), out, visiting, writable)
+    elif isinstance(ty, T.TupleType):
+        for e in ty.elems:
+            writable_pointees(e, out, visiting, writable)
+    elif isinstance(ty, T.ArrayType):
+        writable_pointees(ty.elem, out, visiting, writable)
+    elif isinstance(ty, T.EnumType):
+        key = ty.uid * 2 + (1 if writable else 0)
+        if key in visiting:
+            return
+        visiting.add(key)
+        for v in ty.variants:
+            if v.payload is not None:
+                writable_pointees(v.payload, out, visiting, writable)
 
 
 def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
@@ -260,7 +339,7 @@ def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
             return False
         visiting.add(container.uid)
         for f in container.fields:
-            if has_component(f.ty, ty, visiting):
+            if has_component(owned_field(container, f.ty), ty, visiting):
                 return True
         return False
     if isinstance(container, T.TupleType):
@@ -281,14 +360,14 @@ def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
     return False
 
 
-def can_point_into(holder: T.Type, place_ty: T.Type, raw: bool = False) -> bool:
+def can_point_into(holder: T.Type, place_ty: T.Type, raw: bool = False, store: bool = False) -> bool:
     """True if a value of type ``holder`` can contain a reference to (a part
     of) a place of type ``place_ty``, so it may depend on a loan on that
     place: some pointee type reachable in ``holder`` (with ``raw``, through
     raw pointers too) is ``place_ty``, a component of it (`&mut a.x`
     depends on the loan on `a`), or contains it."""
     pointees: list[T.Type] = []
-    ref_pointees(holder, pointees, set(), raw)
+    ref_pointees(holder, pointees, set(), raw, store)
     for pt in pointees:
         if has_component(place_ty, pt, set()) or has_component(pt, place_ty, set()):
             return True
@@ -333,6 +412,8 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
         # types with a table for its interface (decisions D-203).
         if ty.mut and not raw:
             return True
+        if sealed_view(ty):
+            return False  # only methods that yield no reference reach it (D-232)
         return _reaches(T.ErasedType(ty.iface), raw, visiting)
     if isinstance(ty, T.ErasedType):
         if ty.iface.uid in visiting:
@@ -343,13 +424,15 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
                 return True
         return False
     if isinstance(ty, T.SliceType):
+        if ty.mut and not raw:
+            return True  # a `[]mut T` is a `&mut` to its elements (phase 5b)
         return _reaches(ty.elem, raw, visiting)
     if isinstance(ty, T.StructType):
         if ty.uid in visiting:
             return False
         visiting.add(ty.uid)
         for f in ty.fields:
-            if _reaches(f.ty, raw, visiting):
+            if _reaches(owned_field(ty, f.ty), raw, visiting):
                 return True
         return False
     if isinstance(ty, T.EnumType):
@@ -697,6 +780,8 @@ class _FnChecker:
             return self.ptr_loans(h, rv.ref)
         if isinstance(rv, cir.Upcast):
             return self.ptr_loans(h, rv.operand)
+        if isinstance(rv, cir.Intrinsic):
+            return set()  # a raw pointer, `void` or an `unsafe` undefined value (phase 5b)
         if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp,
                            cir.EnterRecursion, cir.ViewConst)):
             return set()
@@ -865,8 +950,13 @@ class _FnChecker:
             aty = self.fn.operand_type(a)
             if not T.contains_mut_ref(aty) and not self.reaches_raw(aty):
                 continue
+            # Only memory reached through a `&mut`, a `[]mut`, a mutable
+            # view or a raw pointer can be written (phase 5b): memory behind
+            # a shared reference alone cannot (no interior mutability), so
+            # an `Allocator` view argument does not make its allocator's
+            # inline fields a store target.
             reachable: list[T.Type] = []
-            ref_pointees(aty, reachable, set(), True)
+            writable_pointees(aty, reachable, set(), False)
             writable = False
             for ht in reachable:
                 if T.contains_ref(ht):
@@ -876,7 +966,7 @@ class _FnChecker:
             # The types of memory outside the function the argument may reach.
             holders: list[T.Type] = []
             if isinstance(aty, T.RefType) and len(a.place.proj) == 0 and a.place.local in self.local_ref:
-                ref_pointees(aty.pointee, holders, set(), True)
+                writable_pointees(aty.pointee, holders, set(), aty.mut)
             else:
                 holders = reachable
             stored: list[int] = []
@@ -893,16 +983,37 @@ class _FnChecker:
                     continue
                 target = self.loans[tl].place
                 tty = self.fn.place_type(target)
+                # A place borrowed only shared cannot be written itself (no
+                # interior mutability): only memory it owns through a raw
+                # pointer or reaches through a `&mut` can receive a store
+                # (phase 5b; e.g. the Gpa an Arena's `Allocator` views).
+                shared_only = not self.loans[tl].mut
+                inner: list[T.Type] = []
+                if shared_only:
+                    writable_pointees(tty, inner, set(), False)
                 for sl in stored:
                     if sl == tl:
                         continue
                     if self.is_ext(sl):
-                        if T.contains_ref(tty) or self.holds_raw_ref_memory(tty):
+                        if shared_only:
+                            if self.any_contains_ref(inner):
+                                self.add_hold(h, target.local, sl)
+                        elif T.contains_ref(tty) or self.holds_raw_ref_memory(tty):
                             self.add_hold(h, target.local, sl)
-                    elif can_point_into(tty, self.fn.place_type(self.loans[sl].place), True):
+                    elif shared_only:
+                        if self.any_can_point(inner, self.loans[sl].place):
+                            self.add_hold(h, target.local, sl)
+                    elif can_point_into(tty, self.fn.place_type(self.loans[sl].place), True, True):
                         self.add_hold(h, target.local, sl)
             for sl in stored:
                 self.add_hold(h, a.place.local, sl)
+
+    def any_contains_ref(self, tys: list[T.Type]) -> bool:
+        """True if memory of one of ``tys`` can hold a reference."""
+        for t in tys:
+            if T.contains_ref(t):
+                return True
+        return False
 
     def holds_raw_ref_memory(self, ty: T.Type) -> bool:
         """True if a place of type ``ty`` owns, through a raw pointer,
@@ -934,7 +1045,7 @@ class _FnChecker:
         reference to (a part of) ``place`` (through raw pointers too)."""
         pty = self.fn.place_type(place)
         for ht in holders:
-            if can_point_into(ht, pty, True):
+            if can_point_into(ht, pty, True, True):
                 return True
         return False
 
@@ -993,6 +1104,9 @@ class _FnChecker:
             uses.append(rv.place.local)
         elif isinstance(rv, cir.Upcast):
             self.operand_use(rv.operand, uses)
+        elif isinstance(rv, cir.Intrinsic):
+            for a in rv.args:
+                self.operand_use(a, uses)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -1369,6 +1483,9 @@ class _FnChecker:
             self.check_access(rv.place, READ, live_loans, span, reserved)
         elif isinstance(rv, cir.Upcast):
             self.check_operand(rv.operand, live_loans, span, reserved)
+        elif isinstance(rv, cir.Intrinsic):
+            for a in rv.args:
+                self.check_operand(a, live_loans, span, reserved)
         else:
             raise TypeError(f"unknown rvalue {rv!r}")
 
@@ -1509,6 +1626,12 @@ class _FnChecker:
         acc: list[int] = []
         for r in returns:
             for pid in r[3]:
+                # A linear by-value parameter (a `Box(T)` moved in) hands
+                # its loans over with the value: they are not borrows *from*
+                # a parameter, and the caller-side model carries them either
+                # way (decisions D-231).
+                if T.is_linear(self.fn.locals[pid].ty):
+                    continue
                 if pid not in acc:
                     acc.append(pid)
                     self.view_param_at[pid] = r[2]

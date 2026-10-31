@@ -220,6 +220,8 @@ def rvalue_operands(rv: cir.Rvalue) -> list[cir.Operand]:
         return [rv.ref]
     if isinstance(rv, cir.Upcast):
         return [rv.operand]
+    if isinstance(rv, cir.Intrinsic):
+        return list(rv.args)
     return []  # Ref, RawAddr, Discriminant, EnterRecursion, ViewConst: places only
 
 

@@ -639,9 +639,42 @@ class FunctionLowerer:
         """``&p`` / ``&mut p`` into a temporary of type ``ty``; for ``p`` the
         erased pointee ``*w`` of a view ``w`` it is the reborrow of the view,
         a view of type ``ty`` (phase 4h, decisions D-202)."""
-        if ty is None or not (isinstance(ty, T.RefType) or isinstance(ty, T.DynType)):
+        if ty is None or not (isinstance(ty, T.RefType) or isinstance(ty, T.DynType)
+                              or isinstance(ty, T.SliceType)):
             ty = T.RefType(self.fn.place_type(p), mut)
         return self.rvalue_to_temp(cir.Ref(p, mut, two_phase and mut), ty, span)
+
+    def slice_base_tys(self, base: hir.HExpr, result: T.Type, n_usize: int) -> list[T.Type] | None:
+        """``lower_args`` parameter types for a slice ``base`` followed by
+        ``n_usize`` indices: a ``[]mut T`` place base is reborrowed (as a
+        ``[]mut T`` when ``result`` -- the subslice, ``?[]mut T`` or
+        ``?&mut T`` -- is mutable, else as a ``[]T``; phase 5b).  None
+        otherwise (no reborrows)."""
+        bt = base.ty
+        if not (isinstance(bt, T.SliceType) and bt.mut and hir.is_place(base)):
+            return None
+        rt = result
+        if T.is_option(rt):
+            inner = T.variant_payload(rt, T.SOME_VARIANT)
+            if inner is not None:
+                rt = inner
+        mut = (isinstance(rt, T.SliceType) and rt.mut) or (isinstance(rt, T.RefType) and rt.mut)
+        out: list[T.Type] = [T.SliceType(bt.elem, mut)]
+        i = 0
+        while i < n_usize:
+            out.append(T.USIZE)
+            i += 1
+        return out
+
+    def slice_operand(self, e: hir.HExpr, mut: bool) -> cir.Operand:
+        """The slice ``e`` as the base of an element access, a subslice or a
+        built-in method: a ``[]mut T`` place is reborrowed (``Ref(*s)``,
+        mutably for ``mut``, as a ``[]T`` otherwise), so it is not moved
+        (phase 5b); any other slice is its operand."""
+        if hir.is_place(e) and isinstance(e.ty, T.SliceType) and e.ty.mut:
+            p = self.lower_place(e, mut)
+            return self.ref_into_temp(p.deref(), mut, T.SliceType(e.ty.elem, mut), e.span)
+        return self.lower_operand(e)
 
     def discard_if_value(self, op: cir.Operand, span: Span | None) -> None:
         if _no_value(self.fn.operand_type(op)):
@@ -834,15 +867,15 @@ class FunctionLowerer:
             site = cir.BoundsSite(e.index.span, _span_text(e.base.span, "the array" if isinstance(
                 bt, T.ArrayType) else "the slice"))
         if isinstance(bt, T.SliceType):
-            if mut:
+            if mut and not bt.mut:
                 raise LowerError("mutable access to a slice element")
-            base_op = self.lower_operand(e.base)
+            base_op = self.slice_operand(e.base, mut)
             if isinstance(self.fn.operand_type(base_op), T.NeverType):
                 return cir.Place(self.new_temp(T.RefType(e.ty, False), None)).deref()
             if not _is_pure(e.index):
                 base_op = self.stabilize(base_op, e.base.span)
             idx = self.lower_operand(e.index)
-            ref_ty = T.RefType(e.ty, False)
+            ref_ty = T.RefType(e.ty, mut)
             r = self.new_temp(ref_ty, e.span)
             self.emit(cir.Assign(cir.Place(r), cir.IndexRef(ref_ty, base_op, idx, site), e.span))
             return cir.Place(r).deref()
@@ -988,6 +1021,8 @@ class FunctionLowerer:
             return self.lower_view_const(e)
         if isinstance(e, hir.HUpcast):
             return self.lower_upcast(e)
+        if isinstance(e, hir.HIntrinsicCall):
+            return self.lower_intrinsic(e)
         if isinstance(e, hir.HComptimeBuiltin):
             return self.lower_comptime_builtin(e)
         if isinstance(e, hir.HTypeValue) or isinstance(e, hir.HTypeExpr):
@@ -1256,6 +1291,9 @@ class FunctionLowerer:
             return False
         if isinstance(e.ty, T.DynType):
             return e.ty.mut and isinstance(param_ty, T.DynType) and param_ty.mut
+        if isinstance(e.ty, T.SliceType):
+            # A `[]mut T` place is reborrowed like a `&mut` (phase 5b).
+            return e.ty.mut and (param_ty is None or isinstance(param_ty, T.SliceType))
         if not isinstance(e.ty, T.RefType) or not e.ty.mut:
             return False
         if param_ty is None:
@@ -1290,8 +1328,13 @@ class FunctionLowerer:
                 if i < len(param_tys):
                     pty = param_tys[i]
                 if self.is_reborrow_arg(e, pty):
-                    p = self.lower_place(e, True)
-                    ops.append(self.ref_into_temp(p.deref(), True, e.ty, e.span, receiver and i == 0))
+                    rmut = True
+                    rty = e.ty
+                    if isinstance(e.ty, T.SliceType) and isinstance(pty, T.SliceType) and not pty.mut:
+                        rmut = False  # a `[]mut T` base read as a `[]T` (phase 5b)
+                        rty = pty
+                    p = self.lower_place(e, rmut)
+                    ops.append(self.ref_into_temp(p.deref(), rmut, rty, e.span, receiver and i == 0 and rmut))
                     i += 1
                     continue
             if isinstance(e, hir.HAddrOf):
@@ -1392,6 +1435,15 @@ class FunctionLowerer:
                     return self.dead_operand(e.ty)
                 p = cir.Place(self.operand_to_temp_local(op, e.expr.span))
             return self.ref_into_temp(p.deref(), False, e.ty, e.span)
+        if e.kind == "slice_shared":
+            # `[]mut T` -> `[]T` (phase 5b): a shared reborrow `&*s` of a
+            # place, so it stays usable; a value is reinterpreted.
+            if hir.is_place(e.expr):
+                return self.ref_into_temp(self.lower_place(e.expr).deref(), False, e.ty, e.span)
+            op = self.lower_operand(e.expr)
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+            return self.rvalue_to_temp(cir.Cast(op, e.expr.ty, e.ty), e.ty, e.span)
         if e.kind == "view_shared":
             # `dyn I` -> `dyn &I` (phase 4h, D-200): a shared reborrow `&*w`
             # of a view place, so it stays usable; a value is reinterpreted.
@@ -1595,6 +1647,28 @@ class FunctionLowerer:
                 return self.dead_operand(e.ty)
             p = cir.Place(self.operand_to_temp_local(op, e.view.span))
         return self.rvalue_to_temp(cir.ViewConst(p, e.index, e.ty, e.name), e.ty, e.span)
+
+    def lower_intrinsic(self, e: hir.HIntrinsicCall) -> cir.Operand:
+        """A run-time std intrinsic (phase 5b): its arguments left to right
+        (moved like call arguments), then one ``cir.Intrinsic`` into a
+        temporary of its result type (a ``void`` one for "mem.leak",
+        "mem.copy" and "mem.set")."""
+        pending = Pending()
+        ops = self.lower_args(e.args, None, [], True, pending)
+        for op in ops:
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                self.finish_pending(pending, e.span)
+                return self.dead_operand(e.ty)
+        if e.name == "mem.from_raw_parts" or e.name == "mem.from_raw_parts_mut":
+            # A slice of a raw pointer and a length: no code of its own.
+            out = self.rvalue_to_temp(cir.MakeSlice(e.ty, ops[0], cir.Const(0, T.USIZE), ops[1]), e.ty, e.span)
+            self.finish_pending(pending, e.span)
+            return out
+        out = self.rvalue_to_temp(cir.Intrinsic(e.name, e.ty, tuple(ops), e.type_arg), e.ty, e.span)
+        self.finish_pending(pending, e.span)
+        if _no_value(e.ty):
+            return cir.Const(None, e.ty)
+        return out
 
     def lower_upcast(self, e: hir.HUpcast) -> cir.Operand:
         dt = e.view.ty
@@ -1958,7 +2032,7 @@ class FunctionLowerer:
     def lower_index_get(self, e: hir.HIndexGet) -> cir.Operand:
         """``xs.get(i)``: ``if i < len { Some(&xs[i]) } else { None }``."""
         pending = Pending()
-        ops = self.lower_args([e.base, e.index], None, [], False, pending)
+        ops = self.lower_args([e.base, e.index], self.slice_base_tys(e.base, e.ty, 1), [], False, pending)
         base = self.stabilize(ops[0], e.base.span)
         idx = self.stabilize(ops[1], e.index.span)
         self.finish_pending(pending, e.span)
@@ -1993,7 +2067,7 @@ class FunctionLowerer:
         """``xs.slice(a, b)``: ``if a > b or b > len { None } else {
         Some(xs[a..b]) }`` (the slice holds the loans of ``xs``)."""
         pending = Pending()
-        ops = self.lower_args([e.base, e.lo, e.hi], None, [], False, pending)
+        ops = self.lower_args([e.base, e.lo, e.hi], self.slice_base_tys(e.base, e.ty, 2), [], False, pending)
         base = self.stabilize(ops[0], e.base.span)
         lo = self.stabilize(ops[1], e.lo.span)
         hi = self.stabilize(ops[2], e.hi.span)
@@ -2020,6 +2094,28 @@ class FunctionLowerer:
 
         return self.option_result(e.ty, bad, sub_slice, e.span)
 
+    def reborrowed_slice(self, p: cir.Place) -> cir.Place:
+        """The slice a `[]mut` base temp reborrows (``%t = borrow_mut
+        (*%s)``, just emitted in this block), else ``p``: its ``len`` is the
+        one the bounds of ``s[a..b]`` mention, so P005 sees the same length
+        as for a ``[]T`` base (phase 5b review)."""
+        if len(p.proj) != 0:
+            return p
+        insts = self.b.current.insts
+        i = len(insts) - 1
+        while i >= 0:
+            inst = insts[i]
+            if isinstance(inst, cir.Assign) and inst.dest.local == p.local:
+                rv = inst.value
+                if len(inst.dest.proj) == 0 and isinstance(rv, cir.Ref) and len(rv.place.proj) > 0 \
+                        and isinstance(rv.place.proj[-1], cir.ProjDeref):
+                    src = cir.Place(rv.place.local, rv.place.proj[:-1])
+                    if isinstance(self.fn.place_type(src), T.SliceType):
+                        return src
+                return p
+            i -= 1
+        return p
+
     def lower_subslice(self, e: hir.HSubslice) -> cir.Operand:
         """``xs[a..b]`` with bounds to prove (decisions D-119): the base (a
         borrow of the array, or the slice), then the bounds, left to right;
@@ -2034,7 +2130,7 @@ class FunctionLowerer:
             exprs.append(e.lo)
         if e.hi is not None:
             exprs.append(e.hi)
-        ops = self.lower_args(exprs, None, [], False, pending)
+        ops = self.lower_args(exprs, self.slice_base_tys(e.base, e.ty, len(exprs) - 1), [], False, pending)
         for op in ops:
             if isinstance(self.fn.operand_type(op), T.NeverType):
                 self.finish_pending(pending, e.span)
@@ -2049,7 +2145,7 @@ class FunctionLowerer:
         if isinstance(bty, T.RefType) and isinstance(bty.pointee, T.ArrayType):
             length: cir.Operand = cir.Const(bty.pointee.length, T.USIZE)
         elif isinstance(bty, T.SliceType) and not isinstance(base, cir.Const):
-            length = cir.Copy(base.place.field(1, "len"))
+            length = cir.Copy(self.reborrowed_slice(base.place).field(1, "len"))
         else:
             raise LowerError(f"slicing {bty}")
         end = length

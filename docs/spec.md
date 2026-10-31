@@ -148,7 +148,7 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 - **Arrays:** `[N]T`, length a comptime `usize`. Kind follows `T`.
 - **Slices:** `[]T` is a fat pointer (ptr, len) to borrowed data; always free (it is a borrow).
 - **References:** `&T` (shared, free, copyable) and `&mut T` (exclusive, free but not copyable: moved like an affine value, released at end of its scope). See section 4.
-- **Owning pointer:** `Box(T)` from std, linear (it owns memory). Freed by `box.free(alloc)` or consumed by `box.unbox(alloc)`.
+- **Owning pointer:** `Box(T)` from std, linear; it keeps the allocator it was made with. `Box(T).new(alloc, x)` returns `AllocError!Box(T)` for a disposable T (a value it cannot store is destroyed through its own deinit); `Box(T).try_new(alloc, x)` returns `(AllocError, T)!Box(T)` for every T. Freed by `box.deinit()` or consumed by `box.unbox()`; neither takes an allocator.
 - **Raw pointers:** `*T`, `*mut T`, `?*T` (nullable). Free. Dereference only in `unsafe`.
 - **Optionals:** `?T` is sugar for std `Option(T)` = `enum { Some(T), None }`.
 - **Results:** `E!T` is sugar for `Result(T, E)` = `enum { Ok(T), Err(E) }`. `!T` infers the error set (section 5.1).
@@ -295,7 +295,7 @@ fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
 
 ### 4.8 Leaks
 
-Leaking is permitted only through `unsafe { std.mem.leak(x) }`. There is no `Rc` in std v1; shared ownership uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. Process abort (section 5.6) is the only exception.
+Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. There is no `Rc` in std v1; shared ownership uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.
 
 ## 5. No panics in safe code
 
@@ -330,7 +330,7 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 
 ### 5.4 Allocation
 
-All allocation goes through an explicit `Allocator` value (a free struct of function pointers plus a context pointer). Every allocating function returns `AllocError!T`. There is no global allocator; `std.heap.page`, `std.heap.Arena`, `std.heap.Gpa` (general purpose) are provided.
+All allocation goes through an explicit `Allocator` value (a free view of a `RawAllocator`: function pointers plus a context pointer). There is no global allocator; `std.heap.page()`, `std.heap.Arena`, `std.heap.Gpa` (general purpose) and `std.heap.FixedBuffer` are provided. Std types that allocate take their `Allocator` when created, keep it in a read-only `pub alloc` field, and allocate, grow and free only through it. A method that takes ownership of a value comes in two forms: the plain one (`push`, `insert`, `Box.new`), which returns `AllocError`, exists only for disposable values (4.8) and destroys a value it cannot store, and the `try_` one, which hands the value back as `(AllocError, T)!R` (4.7) and works for every T. Allocation failure never ends the process: it is `AllocError.OutOfMemory`, which `?` propagates, and when it reaches `main`'s `Err` the start-up prints `error: OutOfMemory` and exits 1. Every allocating function returns `AllocError`, a hand-back error, or an error enum with an `OutOfMemory` variant.
 
 ### 5.5 Stack depth
 
@@ -532,7 +532,7 @@ extern "c" {
 
 | Module | Contents |
 | --- | --- |
-| `std.mem` | `Allocator`, `copy`, `set`, `eql`, `Box(T)`, `leak` (unsafe), `swap`, `replace` (returns old value) |
+| `std.mem` | `Allocator`, `copy`, `set`, `eql`, `Box(T)`, `leak` (unsafe), `swap`, `replace` (returns old value), `Deinit`, `disposable`, `dispose` |
 | `std.heap` | page allocator, `Arena`, `Gpa`, `FixedBuffer` |
 | `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs) |
 | `std.str` | UTF-8 `String` (linear, owns buffer), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T` |
@@ -955,7 +955,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 
 ### Phase 5: Standard library, part 1
 
-- [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`.
+- [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`, `std.mem.Deinit` / `disposable` / `dispose`.
 - [ ] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values).
 - [ ] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
 - [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.

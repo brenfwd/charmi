@@ -131,7 +131,7 @@ class HirValidator:
                 if st.elems[h.index] != h.ty or h.name != str(h.index):
                     self.bad("HField tuple index/type mismatch")
             elif isinstance(st, T.SliceType):
-                want = T.RawPtrType(st.elem, False) if h.index == 0 else T.USIZE
+                want = T.RawPtrType(st.elem, st.mut) if h.index == 0 else T.USIZE  # `[]mut T`: `*mut T` (5b)
                 if h.ty != want or h.name != ("ptr" if h.index == 0 else "len"):
                     self.bad("HField slice half mismatch")
             else:
@@ -796,7 +796,7 @@ class TypeEvalTests(SemaTestCase):
     def test_unsupported_types_t015(self):
         self.expect("""
             fn a(x: f64, y: []u8, z: [4]u8, w: (i32, i32), v: ?*u8) void {}
-            fn b(x: []mut u8) void {}        // <- T015
+            fn b(x: []mut u8) void {}
             fn d(x: ?i32) void {}
             fn g(x: extern "c" fn(i32) i32) void {}     // <- T015
             fn h(x: struct { a: i32 }) void {}   // <- T015

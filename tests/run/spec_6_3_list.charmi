@@ -1,9 +1,10 @@
 // Spec 6.3: the `List(T)` type constructor (phase 4b; decisions D-146,
 // D-148, D-152; phase 4c, D-160).  The list is the spec's, with `const Self
 // = @This()` and both `comptime if T.linear { @compile_error(..) }` guards
-// verbatim; its Phase 5 parts are stand-ins: the `Allocator` free struct
-// over `malloc` / `free` (generic `alloc` / `free` taking the element type,
-// sized with `T.size`), `AllocError`, `null_ptr(T)`, `grow`, `pop` to get
+// verbatim; since phase 5b it allocates through std.mem's `Allocator`
+// (`std.heap.page()`, and a refusing `RawAllocator` of its own), with the
+// spellings of decisions D-224: `std.mem.dangling(T)` for `null_ptr(T)` and
+// `unsafe { alloc.free(T, items, cap) }`; `grow`, `pop` to get
 // elements back (`p.read()`), and the `drain(f)` and `free_empty(alloc)`
 // that the guard messages name (test-local: `drain` hands every element to
 // `f`).  `p.write(x)` / `p.read()` are the raw-pointer methods of decisions
@@ -26,10 +27,11 @@
 // drained 2
 // drained 1
 
+import std.heap
+import std.mem
+
 extern "c" {
     fn printf(fmt: *u8, ...) i32
-    fn malloc(n: usize) ?*mut u8
-    fn free(p: *mut u8) void
 }
 
 const Ticket = linear struct {
@@ -41,28 +43,16 @@ const Ticket = linear struct {
     }
 }
 
-const AllocError = enum { OutOfMemory }
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
 
-fn null_ptr(comptime T: type) *mut T {
-    unsafe { @bit_cast(*mut T, 0usize) }
+// An allocator that refuses every request.
+const Refuse = struct {
+    n: u8,
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 { Err(AllocError.OutOfMemory) }
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {}
 }
-
-const Allocator = struct {
-    limit: usize,
-
-    pub fn alloc(self: Allocator, comptime T: type, n: usize) AllocError!*mut T {
-        if n > self.limit { return Err(AllocError.OutOfMemory) }
-        let bytes = n.checked_mul(T.size) ?? return Err(AllocError.OutOfMemory)
-        match unsafe { malloc(bytes) } {
-            Some(p) => Ok(unsafe { @bit_cast(*mut T, p) }),
-            None => Err(AllocError.OutOfMemory),
-        }
-    }
-
-    pub fn free(self: Allocator, comptime T: type, p: *mut T, n: usize) void {
-        if n > 0 { unsafe { free(@bit_cast(*mut u8, p)) } }
-    }
-}
+const REFUSE = Refuse { n: 0 }
 
 pub fn List(comptime T: type) type {
     return linear struct {
@@ -72,7 +62,7 @@ pub fn List(comptime T: type) type {
 
         const Self = @This()
 
-        pub fn init() Self { Self { items: null_ptr(T), len: 0, cap: 0 } }
+        pub fn init() Self { Self { items: mem.dangling(T), len: 0, cap: 0 } }
 
         pub fn push(self: &mut Self, alloc: Allocator, x: T) (AllocError, T)!void {
             if self.len == self.cap {
@@ -105,7 +95,8 @@ pub fn List(comptime T: type) type {
                 @compile_error("deinit() requires an empty list for linear T; use drain() then free_empty()")
             }
             let Self { items, len: _, cap } = self
-            alloc.free(T, items, cap)
+            // SAFETY: `items` holds `cap` cells from `alloc` (decisions D-224 (c)).
+            unsafe { alloc.free(T, items, cap) }
         }
 
         pub fn drain(self: &mut Self, f: fn(T) void) void {
@@ -119,7 +110,8 @@ pub fn List(comptime T: type) type {
 
         pub fn free_empty(self: Self, alloc: Allocator) void {
             let Self { items, len: _, cap } = self
-            alloc.free(T, items, cap)
+            // SAFETY: as in `deinit`.
+            unsafe { alloc.free(T, items, cap) }
         }
 
         fn grow(self: &mut Self, alloc: Allocator) AllocError!void {
@@ -131,7 +123,8 @@ pub fn List(comptime T: type) type {
                 unsafe { fresh.add(i).write(self.items.add(i).read()) }
                 i = i +% 1
             }
-            alloc.free(T, self.items, self.cap)
+            // SAFETY: the old cells came from `alloc`, and were moved out.
+            unsafe { alloc.free(T, self.items, self.cap) }
             self.items = fresh
             self.cap = new_cap
             Ok({})
@@ -155,7 +148,7 @@ fn redeem_all(list: &mut List(Ticket)) u32 {
 }
 
 pub fn main() i32 {
-    let alloc = Allocator { limit: 16 }
+    let alloc = heap.page()
     var bytes = List(u8).init()
     var k: u8 = 0
     while k < 10 {
@@ -182,7 +175,7 @@ pub fn main() i32 {
     unsafe { printf("tickets: %d %d\n".ptr, first.redeem(), b) }
 
     // An allocator that refuses: the ticket comes back in the error.
-    let none = Allocator { limit: 0 }
+    let none = unsafe { Allocator.of(dyn mem.RawAllocator(&REFUSE)) }
     var refused = List(Ticket).init()
     let back = match refused.push(none, Ticket.new(99)) {
         Ok(_) => 0,

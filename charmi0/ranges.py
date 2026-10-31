@@ -652,6 +652,9 @@ def rvalue_uses(rv: cir.Rvalue, out: list[int]) -> None:
         out.append(rv.place.local)
     elif isinstance(rv, cir.Upcast):
         out.append(operand_local(rv.operand))
+    elif isinstance(rv, cir.Intrinsic):
+        for a in rv.args:
+            out.append(operand_local(a))
 
 
 def inst_uses_defs(inst: cir.Inst, uses: list[int]) -> int:
@@ -696,6 +699,9 @@ def rvalue_places(rv: cir.Rvalue, out: list[cir.Place]) -> None:
         ops.append(rv.ref)
     elif isinstance(rv, cir.Upcast):
         ops.append(rv.operand)
+    elif isinstance(rv, cir.Intrinsic):
+        for a in rv.args:
+            ops.append(a)
     elif isinstance(rv, (cir.BinOp, cir.OverflowOp)):
         ops.append(rv.lhs)
         ops.append(rv.rhs)
@@ -815,6 +821,23 @@ class FunctionRanges:
         # A temporary holding a `&mut` borrow -> the places it borrows.
         self.ref_origin: dict[int, list[cir.Place]] = {}
         self.reported: set[tuple[str, Span]] = set()
+        # A temporary assigned `&mut *s` of a slice `s` -> `s` (a `[]mut`
+        # base of `s[a..b]` reborrowed once: same length; phase 5b review).
+        self.reborrowed: dict[int, cir.Place] = {}
+        for b in fn.blocks:
+            for inst in b.insts:
+                if not isinstance(inst, cir.Assign) or len(inst.dest.proj) != 0:
+                    continue
+                if fn.locals[inst.dest.local].kind != "temp":
+                    continue
+                rv = inst.value
+                if isinstance(rv, cir.Ref) and len(rv.place.proj) > 0 and isinstance(rv.place.proj[-1], cir.ProjDeref):
+                    src = cir.Place(rv.place.local, rv.place.proj[:-1])
+                    if isinstance(fn.place_type(src), T.SliceType):
+                        if inst.dest.local in self.reborrowed:
+                            self.reborrowed[inst.dest.local] = cir.Place(-1)
+                        else:
+                            self.reborrowed[inst.dest.local] = src
         self.cur_block: cir.BasicBlock | None = None  # the block of the check pass (D-161)
         self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         self.checking = False
@@ -2136,6 +2159,15 @@ class FunctionRanges:
             if k is not None and k[0] != dest.local:
                 lk = (k[0], k[1] + (SLICE_LEN_CODE,))
                 self.link_same(st, (dest.local, dkey + (SLICE_LEN_CODE,)), st.same.get(lk, lk))
+        elif (isinstance(rv, cir.Ref) and isinstance(dty, T.SliceType) and len(rv.place.proj) > 0
+              and isinstance(rv.place.proj[len(rv.place.proj) - 1], cir.ProjDeref)):
+            # A reborrow `&*s` of a slice `s` (phase 5b): the same `len`.
+            base = cir.Place(rv.place.local, rv.place.proj[:len(rv.place.proj) - 1])
+            if isinstance(self.fn.place_type(base), T.SliceType):
+                k = self.tracked(cir.Copy(base))
+                if k is not None and k[0] != dest.local:
+                    lk = (k[0], k[1] + (SLICE_LEN_CODE,))
+                    self.link_same(st, (dest.local, dkey + (SLICE_LEN_CODE,)), st.same.get(lk, lk))
         elif isinstance(rv, cir.Cast) and same_value_cast(rv):
             self.link(st, rv.operand, dest.local, dkey)  # `T` <-> `Range(T, ..)` (D-120)
         elif isinstance(rv, cir.MakeStruct) or (isinstance(rv, cir.MakeAggregate) and
@@ -2196,6 +2228,13 @@ class FunctionRanges:
         computes; checks the obligation of an arithmetic op."""
         rv = inst.value
         dest = inst.dest
+        if (isinstance(rv, cir.Ref) and len(rv.place.proj) > 0
+                and isinstance(rv.place.proj[len(rv.place.proj) - 1], cir.ProjDeref)):
+            base = cir.Place(rv.place.local, rv.place.proj[:len(rv.place.proj) - 1])
+            if isinstance(self.fn.place_type(base), T.SliceType):
+                # A reborrow `&*s` of a slice (phase 5b): `s`'s facts (its `len`).
+                self.copy_facts(st, cir.Copy(base), (), dest, dkey, facts, preds)
+                return
         if isinstance(rv, cir.Use):
             op = rv.operand
             iv = self.operand_iv(st, op)
@@ -2425,7 +2464,12 @@ class FunctionRanges:
         if isinstance(pty, T.RefType) and isinstance(pty.pointee, T.ArrayType):
             return cir.Const(pty.pointee.length, T.USIZE)
         if isinstance(pty, T.SliceType) and not isinstance(ptr, cir.Const):
-            return cir.Copy(ptr.place.field(1, "len"))
+            place = ptr.place
+            if len(place.proj) == 0:
+                src = self.reborrowed.get(place.local)
+                if src is not None and src.local >= 0:
+                    place = src
+            return cir.Copy(place.field(1, "len"))
         return None
 
     def check_index(self, st: State, inst: cir.Assign, rv: cir.IndexRef) -> None:

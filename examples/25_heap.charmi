@@ -1,0 +1,126 @@
+// std.heap and std.mem (spec 5.4, phase 5b): a general-purpose allocator
+// over the page allocator, boxes of a free value (`new`, with `?` in a
+// worker), a box of a box freed with one `deinit()`, a linear ticket (`try_new`, unboxed and redeemed), an arena
+// reused for per-iteration scratch with `reset`, a FixedBuffer over a stack
+// array filled until a refused `try_new` hands the ticket back, bytes
+// copied into a mutable slice with `std.mem.copy`, and a Gpa that reports
+// no live allocations at the end.  Allocation failure is always a value.
+
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn new(id: u32) Ticket { Ticket { id: id } }
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+// `?` carries `OutOfMemory` to the caller; the box is released first.
+fn boxed_sum(a: mem.Allocator) mem.AllocError!u32 {
+    let b = mem.Box(u32).new(a, 7)?
+    let v = *b.get()
+    b.deinit()
+    Ok(v +% 1)
+}
+
+// A box of a box: one `deinit()` frees both blocks (a disposable value).
+fn nested(a: mem.Allocator) mem.AllocError!u32 {
+    let inner = mem.Box(u32).new(a, 3)?
+    let outer = mem.Box(mem.Box(u32)).new(a, inner)?
+    let v = *outer.get().get()
+    outer.deinit()
+    Ok(v)
+}
+
+fn ticket(a: mem.Allocator) u32 {
+    match mem.Box(Ticket).try_new(a, Ticket.new(41)) {
+        Ok(b) => b.unbox().redeem(),
+        Err((_, t)) => t.redeem(),      // handed back: still ours to redeem
+    }
+}
+
+// Scratch memory for one iteration: everything comes back at `reset`.
+fn scratch(ar: &heap.Arena, n: usize) mem.AllocError!usize {
+    let a = ar.allocator()
+    var i: usize = 0
+    while i < n {
+        let _ = a.alloc(u64, 8)?
+        i += 1
+    }
+    Ok(ar.used())
+}
+
+pub fn main() void {
+    var gpa = match heap.Gpa.init(heap.page()) {
+        Ok(g) => g,
+        Err(_) => {
+            unsafe { printf("error: OutOfMemory\n".ptr) }
+            return
+        },
+    }
+    match boxed_sum(gpa.allocator()) {
+        Ok(v) => { unsafe { printf("boxed: %u\n".ptr, v) } },
+        Err(_) => { unsafe { printf("boxed: OutOfMemory\n".ptr) } },
+    }
+    match nested(gpa.allocator()) {
+        Ok(v) => { unsafe { printf("nested: %u\n".ptr, v) } },
+        Err(_) => { unsafe { printf("nested: OutOfMemory\n".ptr) } },
+    }
+    unsafe { printf("ticket: %u\n".ptr, ticket(gpa.allocator())) }
+
+    match heap.Arena.init(gpa.allocator()) {
+        Ok(ar) => {
+            var arena = ar
+            var round: usize = 1
+            while round <= 3 {
+                let used = match scratch(&arena, round * 10) { Ok(u) => u, Err(_) => 0 }
+                unsafe { printf("round %zu: %zu bytes\n".ptr, round, used) }
+                arena.reset()
+                round += 1
+            }
+            arena.deinit()
+        },
+        Err(_) => {},
+    }
+
+    var buf: [64]u8 = [0u8] ** 64
+    let fb = heap.FixedBuffer.init(&mut buf)
+    let fa = fb.allocator()
+    var cells: u32 = 0
+    loop {                                 // fill it: raw cells need no release
+        match fa.alloc(u8, 1) { Ok(_) => { cells += 1 }, Err(_) => break }
+        if cells >= 1000 { break }
+    }
+    let back = match mem.Box(Ticket).try_new(fa, Ticket.new(5)) {
+        Ok(b) => b.unbox().redeem() +% 100,
+        Err((_, t)) => t.redeem(),
+    }
+    unsafe { printf("fixed buffer full: ticket %u came back\n".ptr, back) }
+
+    var out: [8]u8 = [b'.'] ** 8
+    match mem.copy(u8, &mut out, "heap") {
+        Ok(_) => { unsafe { printf("copied: %.8s\n".ptr, out.ptr) } },
+        Err(_) => {},
+    }
+
+    match gpa.deinit() {
+        Ok(_) => { unsafe { printf("live allocations: 0\n".ptr) } },
+        Err(heap.GpaError.Leaked(l)) => { unsafe { printf("live allocations: %zu\n".ptr, l.allocations) } },
+    }
+}
+
+// expect-output:
+// boxed: 8
+// nested: 3
+// ticket: 41
+// round 1: 640 bytes
+// round 2: 1280 bytes
+// round 3: 1920 bytes
+// fixed buffer full: ticket 5 came back
+// copied: heap....
+// live allocations: 0
