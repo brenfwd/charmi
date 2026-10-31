@@ -40,6 +40,11 @@ export CHARMI_UNIT_JOBS CHARMI_LSP_JOBS CHARMI_EXAMPLES_JOBS
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/charmi-ci.XXXXXX") || exit 2
 trap 'rm -rf "$logs"' EXIT
+# The stages' temporary files go below the logs too, so that none stays
+# behind when a stage is interrupted before it cleans up.
+mkdir "$logs/tmp" || exit 2
+TMPDIR=$logs/tmp
+export TMPDIR
 
 # On Ctrl-C or TERM, stop every stage and everything it started.  (The
 # stages ignore SIGINT: a non-interactive shell's background jobs do.)
