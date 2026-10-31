@@ -19,3 +19,9 @@ a runaway command is killed alone (exit 137) and can be reported as a finding.
 Also: never generate stress inputs larger than needed to show a scaling problem (start
 small — 100, 1,000 — and extrapolate), and always put a `timeout` on commands that run
 compiled test binaries, which may loop forever.
+
+A command killed for memory (by its scope's cap or by the `charmi-rss-guard` service, which
+kills any charmi process above 8 GiB and logs to `~/.local/state/charmi-rss-guard.log`) ends
+without printing its summary. So never wait for a summary line with an open-ended
+`until grep ...; do sleep N; done`: give every wait loop a timeout, and treat a missing summary
+as a crash to investigate (check that log), not as "still running".
