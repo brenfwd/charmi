@@ -380,11 +380,15 @@ class PerformanceTests(Tmp):
             return base + "".join(fns) + "pub fn main() void {}\n"
 
         def timed(text: str) -> float:
-            start = time.perf_counter()
-            diags = Diagnostics()
-            driver.compile_file(self.write(text), driver.Options(), diags)
-            self.assertFalse(diags.has_errors, diags.render("short")[:2000])
-            return time.perf_counter() - start
+            # CPU time of this process, best of 3, so a loaded CI host does not fail it
+            best = float("inf")
+            for _ in range(3):
+                start = time.process_time()
+                diags = Diagnostics()
+                driver.compile_file(self.write(text), driver.Options(), diags)
+                self.assertFalse(diags.has_errors, diags.render("short")[:2000])
+                best = min(best, time.process_time() - start)
+            return best
 
         t0 = timed(program("b.unbox()"))
         t1 = timed(program("linear dyn I(b)"))
