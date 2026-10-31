@@ -971,6 +971,15 @@ Runs after Phase 5. Removes the owner/worker split that `?` forces today in any 
 - [ ] An unused free `E!T` in statement position is warning `W001` unless written `_ = e`, so a bare `xs.push(1)` cannot ignore `AllocError` silently.
 - [ ] Standard library and `examples/` simplified where the split existed only for `?`; run and reject tests; language-server and VS Code grammar support.
 
+### Phase 5.2: Formatter
+
+Runs after Phase 5.1, the last 5.x step (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
+
+- [ ] `charmi0 fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
+- [ ] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
+- [ ] Language server `textDocument/formatting` and range formatting, so the VS Code extension formats on demand and on save with no extra setup.
+- [ ] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmi0 fmt --check`.
+
 ### Phase 6: Systems capability
 
 - [ ] `@repr(c)`, `@export`, variadic externs, function pointers, `@link` (7.2).
@@ -984,7 +993,7 @@ Runs after Phase 5. Removes the owner/worker split that `?` forces today in any 
 ### Phase 7: Tooling
 
 - [ ] `charmi.toml` packages, path and git dependencies with lockfile.
-- [ ] Formatter (`charmi fmt`) with one canonical style.
+- Formatter (`charmi fmt`): moved to Phase 5.2.
 - [ ] `charmi audit`: lists every `unsafe` block and macro-generated `unsafe`.
 - [x] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.
 - [ ] Incremental compilation cache keyed on module hashes.
