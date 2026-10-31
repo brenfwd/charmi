@@ -192,6 +192,19 @@ class LspClient:
         self.notify("exit")
         return self.wait_exit(timeout)
 
+    def server_cpu_time(self) -> float:
+        """CPU seconds (user + system, all threads) the server process has
+        used so far, from /proc; wall-clock time where /proc is unavailable.
+        Timing assertions use differences of it, so a loaded host (or tests
+        running in parallel shards) does not fail them."""
+        try:
+            with open(f"/proc/{self.proc.pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            # fields[0] is the state (field 3); utime and stime are fields 14, 15.
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError):
+            return time.monotonic()
+
     def wait_exit(self, timeout: float = DEFAULT_TIMEOUT) -> int:
         try:
             return self.proc.wait(timeout)

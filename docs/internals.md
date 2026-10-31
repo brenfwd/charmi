@@ -2716,7 +2716,23 @@ the run and test-block tests again at `-O2`, `-Os`, `-g`, `-O2 -g`, `-Os
 then `examples/check.py`, which builds each example at `-O0`, `-O2`, `-Os`,
 `-g` and `-O2 -g`, and runs `charmi0 test` on each example with `test`
 blocks at those levels, which must exit 0 and print its `// expect-test-output:`
-block).
+block; then `tests/run_lsp.py` and the VS Code extension tests).  The
+stages are independent and run concurrently, each into its own log; ci.sh
+prints the logs in that fixed order, then a PASS/FAIL table, and exits
+with the first failing stage's status.  `--unit` and `tests/run_lsp.py`
+run each unittest module as its own process (`CHARMI_UNIT_JOBS`,
+`CHARMI_LSP_JOBS`, default min(8, CPUs/2), longest first by the measured
+`UNIT_WEIGHTS` / `LSP_WEIGHTS`, one TMPDIR each; the `SPLIT_MODULES` one
+process per class or test method) and print unittest's summary for the
+whole run; the corpus-wide tests (`TrapAuditTests.test_every_program`,
+the LSP `PipelineTest` corpus tests) check their programs in
+`CHARMI_TEST_PROCS` worker processes (`tests/procs.py`, default 4) with
+their subtests and assertions unchanged; `examples/check.py` checks
+`CHARMI_EXAMPLES_JOBS` examples at a time.
+`CHARMI_CI_JOBS` (default: the CPU count) scales all of it down.  Timing
+assertions in the unit and LSP tests measure CPU time (`time.process_time`,
+`os.times` for children, `LspClient.server_cpu_time` for the server), never
+wall-clock time, so the parallel run does not make them flaky.
 
 Phase 5a (D-217):
 

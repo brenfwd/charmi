@@ -10,6 +10,10 @@ test suites, and any probe, fuzzer or stress script — inside a memory-capped s
 systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -- <command>
 ```
 
+`./ci.sh` runs its stages and test shards in parallel; at its default parallelism on
+16 cores it peaks at about 3.3 GB (measured 2026-10-31), so 8G is enough for it too.
+Lower `CHARMI_CI_JOBS` rather than raising the cap on a smaller machine.
+
 Why: the agent session runs in a tmux systemd scope with `OOMPolicy=stop`. If the
 kernel OOM killer kills any process inside it, the whole session is stopped and every
 running agent dies. On 2026-10-31 a review probe (`charmi0` building a file with 6,000

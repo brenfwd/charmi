@@ -17,12 +17,17 @@ Usage (from the repo root):  uv run python examples/check.py
 
 A block ends at the first line that is not a `//` comment or is another
 `// expect-...:` directive.
+
+The examples are checked ``CHARMI_EXAMPLES_JOBS`` at a time (default: the
+CPU count; ``-j N`` overrides it), each example's builds in order; the
+report is printed in the same fixed order whatever the parallelism.
 """
 
 import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -124,7 +129,22 @@ def check_rejected(path):
     return None
 
 
-def main():
+def parallel_jobs(argv):
+    """-j N, else CHARMI_EXAMPLES_JOBS, else the CPU count."""
+    raw = os.environ.get("CHARMI_EXAMPLES_JOBS", "")
+    if len(argv) == 2 and argv[0] == "-j":
+        raw = argv[1]
+    elif len(argv) != 0:
+        sys.exit("usage: check.py [-j N]")
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    return n if n > 0 else (os.cpu_count() or 1)
+
+
+def main(argv=()):
+    workers = parallel_jobs(list(argv))
     jobs = []
     for name in sorted(os.listdir(HERE)):
         if name.endswith(".charmi"):
@@ -138,17 +158,19 @@ def main():
         if os.path.isfile(os.path.join(pkgs, name, "charmi.toml")):
             jobs.append((os.path.join(pkgs, name), check_package))
     failed = 0
-    for path, fn in jobs:
-        err = fn(path)
-        rel = os.path.relpath(path, ROOT)
-        if err is None:
-            print(f"PASS  {rel}")
-        else:
-            failed += 1
-            print(f"FAIL  {rel}\n{err}")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        errs = [pool.submit(fn, path) for path, fn in jobs]
+        for (path, fn), fut in zip(jobs, errs):
+            err = fut.result()
+            rel = os.path.relpath(path, ROOT)
+            if err is None:
+                print(f"PASS  {rel}", flush=True)
+            else:
+                failed += 1
+                print(f"FAIL  {rel}\n{err}", flush=True)
     print(f"\n{len(jobs) - failed} passed, {failed} failed")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

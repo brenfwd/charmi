@@ -273,7 +273,8 @@ charmi0/lsp/
 ## Tests
 
 ```
-uv run python -m unittest discover -s tests/lsp -t .
+uv run python tests/run_lsp.py      # each module in parallel (CHARMI_LSP_JOBS); what ./ci.sh runs
+uv run python -m unittest discover -s tests/lsp -t .   # the same tests in one process
 ```
 
 * `tests/lsp/test_features.py` `StdHeapTest` (phase 5b): hover shows

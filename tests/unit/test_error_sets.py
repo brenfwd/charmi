@@ -189,12 +189,12 @@ class InferenceTests(unittest.TestCase):
         old = sys.getrecursionlimit()
         sys.setrecursionlimit(driver.RECURSION_LIMIT)  # as the driver does (D-045)
         try:
-            start = time.time()
+            start = time.process_time()  # CPU time: robust on a loaded host
             diags = all_diags("\n".join(lines))
         finally:
             sys.setrecursionlimit(old)
         self.assertFalse(diags.has_errors, diags.render("short"))
-        self.assertLess(time.time() - start, 30)
+        self.assertLess(time.process_time() - start, 30)
 
     def test_linear_payloads_and_linear_enums_make_the_set_linear(self):
         prog = checked(self, """

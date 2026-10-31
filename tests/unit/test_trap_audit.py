@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from charmi0 import codegen, driver, project, testrun  # noqa: E402
 from charmi0.diagnostics import Diagnostics  # noqa: E402
+from tests.procs import each_result  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRAP_NAMES = ("llvm.trap", "llvm.debugtrap", "llvm.ubsantrap")
@@ -309,20 +310,27 @@ entry:
             self.assertTrue(any(f"`@{name}`" in p for p in problems), (name, problems))
 
 
+def audit_program(prog: tuple[str, str, str | None]) -> list[str]:
+    """The audit's problems with one program of ``run_programs`` (run in a
+    worker process, tests/procs.py)."""
+    label, directory, entry = prog
+    ir, err = unoptimized_ir(directory, entry)
+    if ir is None:
+        return [f"{label}: does not compile\n{err}"]
+    problems = audit_ir_text(ir, f"{label} (codegen)")
+    for level in (0, 2):
+        mod, text = optimized_ir(ir, level)
+        problems.extend(audit_module(mod, text, f"{label} -O{level}"))
+    return problems
+
+
 class TrapAuditTests(unittest.TestCase):
     def test_every_program(self):
         progs = run_programs()
         self.assertGreater(len(progs), 100)  # the discovery found the corpus
         problems: list[str] = []
-        for label, directory, entry in progs:
-            ir, err = unoptimized_ir(directory, entry)
-            if ir is None:
-                problems.append(f"{label}: does not compile\n{err}")
-                continue
-            problems.extend(audit_ir_text(ir, f"{label} (codegen)"))
-            for level in (0, 2):
-                mod, text = optimized_ir(ir, level)
-                problems.extend(audit_module(mod, text, f"{label} -O{level}"))
+        for _prog, get in each_result(audit_program, progs):
+            problems.extend(get())
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_every_test_executable(self):

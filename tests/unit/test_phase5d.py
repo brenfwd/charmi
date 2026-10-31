@@ -390,9 +390,9 @@ class PerformanceTests(Tmp):
                 lines.append(f"    let f = PriorityQueue({t}).init(heap.page())\n    f.deinit()")
             lines.append("}")
         lines.append("pub fn main() void {}")
-        start = time.perf_counter()
+        start = time.process_time()  # CPU time: robust on a loaded host
         self.assertEqual(self.check("\n".join(lines) + "\n"), [])
-        self.assertLess(time.perf_counter() - start, 10.0)
+        self.assertLess(time.process_time() - start, 10.0)
 
     def test_import_budget(self):
         # CPU time of this process, best of 3, so a loaded CI host does not fail it

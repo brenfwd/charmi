@@ -174,7 +174,7 @@ class StdCompileTests(unittest.TestCase):
         heap = os.path.join(self.tmp.name, "hello_heap.charmi")
         with open(heap, "w", encoding="utf-8") as f:
             f.write("import std.heap\npub fn main() void {}\n")
-        # Child CPU time, best of 3, so a loaded CI host does not fail it.
+        # Child CPU time, best of 3, so a loaded CI host or parallel test shards do not fail it.
         def cost(path: str) -> float:
             best = float("inf")
             for _ in range(3):

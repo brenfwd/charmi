@@ -16,6 +16,7 @@ from charmi0 import driver
 from charmi0.lsp import analysis, index
 from charmi0.lsp import jsonrpc as J
 from charmi0.lsp.documents import LineIndex, TextDocument, uri_to_path, path_to_uri
+from tests.procs import each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -122,6 +123,52 @@ def summary(items) -> list[tuple]:
     return sorted((d.code, d.span.start if d.span else -1, d.span.end if d.span else -1) for d in items)
 
 
+def check_and_analyze(path: str) -> tuple[list, list, list, list]:
+    """(got, want, summary got, summary want) of one corpus file: the
+    server's diagnostics and `charmi0 check`'s (run in a worker process)."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    diags = D.Diagnostics()
+    entry = analysis.is_entry_module(path)
+    driver.compile_file(path, driver.Options(check_only=True, entry_main=entry, tests=True), diags)
+    a = analysis.analyze(path, text)
+    want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
+    got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]
+    return got, want, summary(a.diagnostics), summary(diags.items)
+
+
+def index_failures(path: str) -> list[tuple]:
+    """Index one corpus file (in a worker process, tests/procs.py) and
+    return its first failing check as ("equal"|"true"|"in", assertion
+    arguments...), or nothing: the index has no errors, a module with items
+    has top-level defs, every occurrence covers exactly its def's name (or
+    `Self`; a module's def is named by its last segment, phase 2.1), and
+    the other modules of the analysis index cleanly too."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    a = analysis.analyze(path, text)
+    idx = index.build_index(a)
+    if idx.errors != []:
+        return [("equal", idx.errors, [])]
+    if a.module is not None and a.module.items and not idx.top:
+        return [("true", bool(idx.top))]
+    for o in idx.occ_list:
+        t = text[o.start:o.end]
+        names = (o.defn.name, "Self", "extern", "test")
+        if t not in names:
+            return [("in", t, names, str((o, t)))]
+    if idx.program is not None:
+        for other in idx.program.all_indexes():
+            if other.errors != []:
+                return [("equal", other.errors, [], other.path)]
+            for o in other.occ_list:
+                t = other.text[o.start:o.end]
+                names = (o.defn.name, "Self", "extern", "test")
+                if t not in names:
+                    return [("in", t, names, str((other.path, o, t)))]
+    return []
+
+
 class PipelineTest(unittest.TestCase):
     def test_same_diagnostics_as_charmi0_check(self):
         """For every corpus file, the published diagnostics are exactly those
@@ -129,44 +176,27 @@ class PipelineTest(unittest.TestCase):
         that is not its entry module is checked as a library module (its
         `main` is not the program's; phase 2.1), as the driver does with
         `entry_main=False`.  Both check the file's `test` blocks (phase 5a,
-        decisions D-211), also those of the `tests/test` corpus."""
+        decisions D-211), also those of the `tests/test` corpus.  The files
+        are checked in worker processes (tests/procs.py)."""
         files = corpus()
         self.assertTrue(files)
-        for path in files:
+        for path, get in each_result(check_and_analyze, files):
             with self.subTest(path=os.path.relpath(path, ROOT)):
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
-                diags = D.Diagnostics()
-                entry = analysis.is_entry_module(path)
-                driver.compile_file(path, driver.Options(check_only=True, entry_main=entry, tests=True), diags)
-                a = analysis.analyze(path, text)
-                want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
-                got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]
+                got, want, summary_got, summary_want = get()
                 self.assertEqual(sorted(got), sorted(want))
-                self.assertEqual(summary(a.diagnostics), summary(diags.items))
+                self.assertEqual(summary_got, summary_want)
 
     def test_index_builds_cleanly_on_corpus(self):
-        for path in corpus():
+        for path, get in each_result(index_failures, corpus()):
             with self.subTest(path=os.path.relpath(path, ROOT)):
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
-                a = analysis.analyze(path, text)
-                idx = index.build_index(a)
-                self.assertEqual(idx.errors, [])
-                if a.module is not None and a.module.items:
-                    self.assertTrue(idx.top)
-                # Every occurrence covers exactly its def's name (or `Self`);
-                # a module's def is named by its last segment (phase 2.1).
-                for o in idx.occ_list:
-                    t = text[o.start:o.end]
-                    self.assertIn(t, (o.defn.name, "Self", "extern", "test"), (o, t))
-                # The other modules of the analysis index cleanly too.
-                if idx.program is not None:
-                    for other in idx.program.all_indexes():
-                        self.assertEqual(other.errors, [], other.path)
-                        for o in other.occ_list:
-                            t = other.text[o.start:o.end]
-                            self.assertIn(t, (o.defn.name, "Self", "extern", "test"), (other.path, o, t))
+                # The first failing check of index_failures, replayed.
+                for kind, *args in get():
+                    if kind == "equal":
+                        self.assertEqual(*args)
+                    elif kind == "true":
+                        self.assertTrue(*args)
+                    else:
+                        self.assertIn(*args)
 
     def test_too_many_errors_truncates_like_driver(self):
         text = "pub fn main() i32 {\n" + "".join(f"    nope{i} +% 1\n" for i in range(80)) + "    0\n}\n"

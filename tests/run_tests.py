@@ -50,7 +50,15 @@ Test kinds:
   ``// run-env: KEY=VALUE`` lines added to its environment, and an ``//
   expect-stderr:`` block its standard error must equal exactly (stderr is
   unchecked otherwise).  Unknown ``expect-`` / ``run-`` names are TEST BUGs.
-* ``tests/unit/test_*.py``: unittest modules, run with ``--unit``.
+* ``tests/unit/test_*.py``: unittest modules, run with ``--unit``, alongside
+  the corpus (reported after it): every module is its own ``python -m
+  unittest MODULE`` process (``SPLIT_MODULES``: one per class or test
+  method) with its own TMPDIR, ``CHARMI_UNIT_JOBS`` at a time (default
+  min(8, CPUs/2)), the longest (``UNIT_WEIGHTS``) first.  One ``unit
+  tests: Ran N tests in Xs, OK`` line sums them up (``FAILED (failures=F,
+  errors=E)`` plus the failing shards' output otherwise), as one ``unittest
+  discover`` would.
+  tests/run_lsp.py runs tests/lsp the same way.
 
 Usage::
 
@@ -71,9 +79,11 @@ import difflib
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1076,22 +1086,245 @@ def compare_sets(what: str, expected: set[tuple[str, str, int]], actual: set[tup
     return msgs
 
 
-def run_unit_tests(verbose: bool) -> tuple[bool, str]:
-    argv = [sys.executable, "-m", "unittest", "discover", "-s", "tests/unit", "-t", "."]
+# ---------------------------------------------------------------------------
+# Sharded unittest runs (tests/unit here, tests/lsp via tests/run_lsp.py)
+
+# Seconds each shard took (measured 2026-10-31: 8 shards at once on a
+# 16-core host at load ~13; the corpus-wide tests marked * with their
+# tests/procs.py workers, at load ~15): shards start longest first so they
+# finish together.  The keys are shard names without the package
+# (``test_lower.CallTests``); a shard missing here (a new module) counts as
+# long and starts early -- add it with its time.
+UNIT_WEIGHTS: dict[str, float] = {
+    "test_trap_audit.TrapAuditTests.test_every_program": 33,  # *
+    "test_lower.SourceTests.test_corpus_lowers_with_invariants": 92,
+    "test_lower.SourceTests.test_spec_9_2_source": 0.3,
+    "test_lower.SourceTests.test_control_flow_source": 0.3, "test_phase5c": 43.8,
+    "test_ranges": 38.3, "test_testing": 28.1, "test_phase5d": 18.9,
+    "test_trap_audit.TrapAuditTests.test_every_test_executable": 17.8, "test_embed": 13.8,
+    "test_macros": 11.6, "test_phase4h": 11.1, "test_indexing": 11, "test_codegen": 9.9,
+    "test_sema": 8.5, "test_packages": 8.5, "test_quote": 6.3, "test_reflect": 6, "test_std": 4.8,
+    "test_callgraph": 4.8, "test_phase2b": 4.4, "test_parser": 3.9, "test_phase2c": 3.7,
+    "test_comptime": 3.3, "test_lexer": 3.2, "test_phase4b": 3.2, "test_phase2e": 2.9,
+    "test_phase4g": 2.8, "test_debuginfo": 2.6, "test_harness": 1.8, "test_phase2a": 0.8,
+    "test_modules": 0.8, "test_diagnostic_messages": 0.5, "test_phase2b_review": 0.5,
+    "test_error_sets": 0.4, "test_phase2c_review": 0.4, "test_std_tests": 0.3,
+    "test_trap_audit.AuditRuleTests": 0.2, "test_phase2_3": 0.2, "test_lower.FormatTests": 0.2,
+    "test_phase2_2": 0.2, "test_lower.OperandTests": 0.2, "test_lower.VerifierSelfTests": 0.2,
+    "test_lower.StatementTests": 0.1, "test_lower.ScopeTests": 0.1, "test_borrow": 0.1,
+    "test_linearity": 0.1, "test_lower.ProgramStructureTests": 0.1, "test_lower.Spec92Tests": 0.1,
+    "test_lower.LinearTempTests": 0.1, "test_lower.ControlFlowTests": 0.1,
+    "test_lower.CallTests": 0.1,
+}
+UNKNOWN_WEIGHT = 1000.0
+
+# Long modules (of tests/unit or tests/lsp) run as one process per TestCase
+# class, and the classes listed here as one process per test method (each
+# process repeats only the module's import and the class's setUpClass).
+SPLIT_MODULES = {"test_lower", "test_trap_audit", "test_units"}
+SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests"}
+
+# unittest's counts in a verdict line, in the order unittest prints them.
+VERDICT_KEYS = ("failures", "errors", "skipped", "expected failures", "unexpected successes")
+RAN_RE = re.compile(r"^Ran ([0-9]+) tests? in ([0-9.]+)s$")
+VERDICT_RE = re.compile(r"^(OK|FAILED)(?: \((.*)\))?$")
+
+
+def default_shard_jobs(env_var: str) -> int:
+    """Parallel unittest processes: ``env_var`` if set, else min(8, CPUs/2)."""
+    raw = os.environ.get(env_var, "").strip()
+    if raw != "":
+        try:
+            n = int(raw)
+        except ValueError:
+            n = 0
+        if n > 0:
+            return n
+    return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+
+def test_modules(test_dir: str) -> list[str]:
+    """Dotted names of the ``test*.py`` modules of ``test_dir`` (below ROOT),
+    what ``unittest discover -s test_dir -t .`` would load."""
+    pkg = os.path.relpath(test_dir, ROOT).replace(os.sep, ".")
+    names = []
+    for name in sorted(os.listdir(test_dir)):
+        if name.startswith("test") and name.endswith(".py"):
+            names.append(pkg + "." + name[:-3])
+    return names
+
+
+class ShardResult:
+    def __init__(self, module: str, ok: bool, text: str, ran: int, counts: dict[str, int],
+                 seconds: float) -> None:
+        self.module = module
+        self.ok = ok
+        self.text = text
+        self.ran = ran
+        self.counts = counts
+        self.seconds = seconds
+
+
+def parse_unittest_tail(text: str) -> tuple[int | None, dict[str, int], str]:
+    """(tests run or None, verdict counts, "OK"/"FAILED"/"") of unittest output."""
+    ran: int | None = None
+    counts: dict[str, int] = {}
+    verdict = ""
+    for line in text.split("\n"):
+        s = line.strip()
+        m = RAN_RE.match(s)
+        if m is not None:
+            ran = int(m.group(1))
+            continue
+        m = VERDICT_RE.match(s)
+        if m is not None:
+            verdict = m.group(1)
+            counts = {}
+            if m.group(2):
+                for part in m.group(2).split(","):
+                    key, _, val = part.strip().partition("=")
+                    if key in VERDICT_KEYS and val.isdigit():
+                        counts[key] = int(val)
+        elif s.startswith("NO TESTS RAN"):
+            verdict = "OK"
+    return ran, counts, verdict
+
+
+def run_test_module(module: str, verbose: bool) -> ShardResult:
+    """One ``python -m unittest NAME`` process (NAME a module, a class or a
+    test method) with its own TMPDIR (so tests of different shards never
+    share temporary files)."""
+    argv = [sys.executable, "-m", "unittest", module]
     if verbose:
         argv.append("-v")
+    tmp = tempfile.mkdtemp(prefix="charmi-shard-")
+    env = dict(os.environ)
+    env["TMPDIR"] = tmp
+    t0 = time.monotonic()
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=ROOT,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        proc = subprocess.run(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        text = proc.stdout.decode("utf-8", "replace")
+        code = proc.returncode
     except OSError as e:
-        return False, f"cannot run unittest: {e}"
-    text = proc.stdout.decode("utf-8", "replace")
-    return proc.returncode == 0, text
+        text = f"cannot run unittest: {e}"
+        code = -1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    seconds = time.monotonic() - t0
+    ran, counts, verdict = parse_unittest_tail(text)
+    # Exit 5 is unittest's "no tests ran": not a failure for one module of
+    # a discovery that runs others.
+    ok = (code == 0 or (code == 5 and ran == 0)) and ran is not None and verdict == "OK"
+    if not ok and verdict != "FAILED":
+        # Crashed before unittest's summary (a signal, an interpreter error):
+        # count it as one error so the totals say FAILED.
+        counts = dict(counts)
+        counts["errors"] = counts.get("errors", 0) + 1
+    return ShardResult(module, ok, text, ran or 0, counts, seconds)
+
+
+LIST_TESTS = """\
+import sys, unittest
+def ids(suite):
+    for t in suite:
+        if isinstance(t, unittest.TestSuite):
+            yield from ids(t)
+        else:
+            yield t.id()
+for i in ids(unittest.defaultTestLoader.loadTestsFromName(sys.argv[1])):
+    print(i)
+"""
+
+
+def split_module(module: str) -> list[str]:
+    """The shards of a module in SPLIT_MODULES: its TestCase classes, the
+    methods of those in SPLIT_CLASSES; the module itself if listing fails
+    (so its import error is reported by running it)."""
+    try:
+        proc = subprocess.run([sys.executable, "-c", LIST_TESTS, module], cwd=ROOT,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except OSError:
+        return [module]
+    ids = proc.stdout.split()
+    if proc.returncode != 0 or len(ids) == 0 or any(not i.startswith(module + ".") for i in ids):
+        return [module]
+    shards: list[str] = []
+    for i in ids:
+        cls = i[len(module) + 1:].split(".")[0]
+        name = i if cls in SPLIT_CLASSES else module + "." + cls
+        if name not in shards:
+            shards.append(name)
+    return shards
+
+
+def run_sharded(test_dir: str, jobs: int, verbose: bool,
+                weights: dict[str, float] | None = None) -> tuple[bool, list[ShardResult], float]:
+    """Every test module of ``test_dir`` as its own unittest process (split
+    further for SPLIT_MODULES), ``jobs`` at a time, longest (by ``weights``,
+    seconds per shard) first.  Returns (all passed, results in module order,
+    wall seconds)."""
+    t0 = time.monotonic()
+    shards: list[str] = []
+    modules = test_modules(test_dir)
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        lists = [pool.submit(split_module, m) if m.rsplit(".", 1)[-1] in SPLIT_MODULES else None
+                 for m in modules]
+        for m, fut in zip(modules, lists):
+            shards.extend([m] if fut is None else fut.result())
+    pkg = os.path.relpath(test_dir, ROOT).replace(os.sep, ".") + "."
+    w = weights or {}
+
+    def weight(name: str) -> float:
+        return w.get(name[len(pkg):], UNKNOWN_WEIGHT)
+
+    order = sorted(shards, key=lambda n: -weight(n))
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futures = {n: pool.submit(run_test_module, n, verbose) for n in order}
+        results = [futures[n].result() for n in shards]
+    wall = time.monotonic() - t0
+    return all(r.ok for r in results), results, wall
+
+
+def shard_summary(results: list[ShardResult], wall: float) -> tuple[str, str]:
+    """unittest's own two summary lines for the whole sharded run:
+    ("Ran N tests in Xs", "OK" / "OK (skipped=K)" / "FAILED (failures=F, ...)")."""
+    run = sum(r.ran for r in results)
+    totals: dict[str, int] = {}
+    for r in results:
+        for k, v in r.counts.items():
+            totals[k] = totals.get(k, 0) + v
+    ok = all(r.ok for r in results)
+    infos = [f"{k}={totals[k]}" for k in VERDICT_KEYS if totals.get(k, 0) > 0]
+    if ok and run == 0:
+        verdict = "NO TESTS RAN"
+    else:
+        verdict = "OK" if ok else "FAILED"
+        if len(infos) > 0:
+            verdict += " (" + ", ".join(infos) + ")"
+    ran = f"Ran {run} test{'s' if run != 1 else ''} in {wall:.3f}s"
+    return ran, verdict
+
+
+def shard_output(results: list[ShardResult], verbose: bool) -> str:
+    """The output of the failing modules (of every module with ``verbose``),
+    each under a ``== MODULE ==`` header."""
+    parts = []
+    for r in results:
+        if verbose or not r.ok:
+            parts.append(f"== {r.module} ({r.seconds:.1f}s) ==\n{r.text.rstrip()}")
+    return "\n".join(parts)
+
+
+def run_unit_tests(verbose: bool, jobs: int | None = None) -> tuple[bool, str]:
+    """tests/unit in parallel shards (CHARMI_UNIT_JOBS, default min(8,
+    CPUs/2)); the text is the failing modules' output followed by unittest's
+    summary lines for the whole run, so ``unit_summary`` reads it."""
+    n = jobs if jobs is not None and jobs > 0 else default_shard_jobs("CHARMI_UNIT_JOBS")
+    ok, results, wall = run_sharded(os.path.join(TESTS_DIR, "unit"), n, verbose, UNIT_WEIGHTS)
+    ran, verdict = shard_summary(results, wall)
+    out = shard_output(results, verbose)
+    return ok, (out + "\n" if out != "" else "") + ran + "\n\n" + verdict + "\n"
 
 
 def unit_summary(text: str) -> str:
@@ -1159,6 +1392,14 @@ def main(argv: list[str]) -> int:
     cases = select(discover(TESTS_DIR), args.filters)
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
 
+    # The unit tests run alongside the corpus (their line is printed after
+    # it): they are separate processes, CHARMI_UNIT_JOBS of them at a time.
+    unit_pool: ThreadPoolExecutor | None = None
+    unit_future = None
+    if args.unit and not opts.lint_only:
+        unit_pool = ThreadPoolExecutor(max_workers=1)
+        unit_future = unit_pool.submit(run_unit_tests, opts.verbose)
+
     results: list[Result] = []
     if len(cases) > 0:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -1174,8 +1415,9 @@ def main(argv: list[str]) -> int:
     ok = failed == 0 and bugs == 0
 
     unit_text = ""
-    if args.unit and not opts.lint_only:
-        unit_ok, unit_out = run_unit_tests(opts.verbose)
+    if unit_future is not None and unit_pool is not None:
+        unit_ok, unit_out = unit_future.result()
+        unit_pool.shutdown()
         status = PASS if unit_ok else FAIL
         print(f"{status:8} unit tests: {unit_summary(unit_out)}", flush=True)
         if not unit_ok or opts.verbose:

@@ -537,9 +537,9 @@ class RawGroupTests(unittest.TestCase):
         body = "a + (b, c) [1] { x } " * 50000  # about 1 MB
         text = "f({ " + body + " })"
         self.assertGreater(len(text), 1000000)
-        t0 = time.monotonic()
+        t0 = time.process_time()  # CPU time: robust on a loaded host
         toks, diags = lex_text(text)
-        dt = time.monotonic() - t0
+        dt = time.process_time() - t0
         self.assertEqual(codes(diags), [])
         self.assertEqual(toks[2].kind, "group")
         self.assertLess(dt, 20.0)
