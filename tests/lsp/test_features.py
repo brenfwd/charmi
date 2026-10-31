@@ -368,7 +368,7 @@ class FeatureTest(unittest.TestCase):
             items = self.completion_at(text, "Ticket.\n", 7)
             # The associated fns, then the reflection members (phase 4c, D-154).
             self.assertEqual(sorted(items), sorted(["new", "redeem", "linear", "view", "size", "align", "name",
-                                                    "kind_of", "fields", "variants", "decls", "has"]))
+                                                    "kind_of", "fields", "variants", "decls", "has", "copyable"]))
             self.assertLess(items["new"]["sortText"], items["size"]["sortText"])
             text = PROGRAM.replace("self.x +% self.y", "self.x +% self.")
             items = self.completion_at(text, "self.x +% self.", len("self.x +% self."))
@@ -972,7 +972,7 @@ class ReflectionFeatureTest(unittest.TestCase):
             prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
             # An integer type also has phase 5a's members (D-214), not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
-                                    "decls", "has", "MIN", "MAX", "BITS", "signed"])
+                                    "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable"])
         finally:
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 

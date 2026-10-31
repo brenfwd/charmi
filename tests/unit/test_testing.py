@@ -354,6 +354,12 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"==> {a} <==\ntest a: \"a\" ... ok", proc.stdout)
         self.assertIn(f"==> {b} <==\ntest b: \"b\" ... FAILED", proc.stdout)
 
+    def test_std_file_by_path(self):
+        """A std file given by path keeps its owner markers (D-233, D-246)."""
+        proc = run_cli(["test", os.path.join(ROOT, "std", "collections.charmi")])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("test result: ok.", proc.stdout)
+
     def test_package_order(self):
         """A package is one executable: modules by path, tests in source
         order; `tests/` is searched after `src`."""

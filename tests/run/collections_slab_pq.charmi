@@ -1,0 +1,186 @@
+// std.collections.Slab and PriorityQueue (phase 5d, decisions D-241,
+// D-243): Slab keys, a stale key after `remove` and slot reuse, `get_mut`,
+// iteration in slot order, `try_insert` handing a ticket back; a min-heap
+// over integers, over an `Ordered` struct and over a max-first wrapper,
+// `peek`, a drain smallest first, and allocation failure leaving both
+// containers usable.
+// expect-output:
+// slab: len 3 a 10 b 20 c 30
+// stale: none reused 40 contains false true
+// slab iter: 1:11 2:40
+// slab fixed: back 5 len 0
+// pq: peek 1 pops 1 2 3 5 8 9
+// ordered: 3 7 10
+// max: 9 4 1
+// pq fixed: back 6, push OutOfMemory, len 0
+// pq drain: 1 2 3
+// gpa: ok
+
+import std.collections.Slab
+import std.collections.PriorityQueue
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+// An allocator over a Gpa that refuses its `fail_at`-th call (counting
+// from 1; 0 never fails) and counts every call.
+const Counts = struct { calls: u32, fail_at: u32 }
+const Failing = struct {
+    counts: *mut Counts,
+    inner: &heap.Gpa,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        let n = unsafe { (*self.counts).calls } +% 1
+        unsafe { (*self.counts).calls = n }
+        if n == unsafe { (*self.counts).fail_at } { return Err(AllocError.OutOfMemory) }
+        self.inner.alloc_bytes(size, align)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe { self.inner.free_bytes(p, size, align) }
+    }
+}
+
+fn err_name(e: AllocError) *u8 {
+    match e { AllocError.OutOfMemory => "OutOfMemory".ptr }
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+// A deadline, ordered by `at`.
+const Timer = struct {
+    at: u32,
+    pub fn less(self: &Self, other: &Self) bool { self.at < other.at }
+}
+
+// Max first: a wrapper whose `less` is inverted.
+const Max = struct {
+    v: u32,
+    pub fn less(self: &Self, other: &Self) bool { self.v > other.v }
+}
+
+fn slab(s: &mut Slab(u32)) AllocError!void {
+    let a = s.insert(10)?
+    let b = s.insert(20)?
+    let c = s.insert(30)?
+    unsafe { printf("slab: len %zu a %u b %u c %u\n".ptr, s.len(), *(s.get(a) ?? &0), *(s.get(b) ?? &0), *(s.get(c) ?? &0)) }
+    let _ = s.remove(b)
+    let d = s.insert(40)?
+    let stale = if s.get(b).is_none() { "none".ptr } else { "some".ptr }
+    unsafe { printf("stale: %s reused %u contains %s %s\n".ptr, stale, *(s.get(d) ?? &0), if s.contains(b) { "true".ptr } else { "false".ptr }, if s.contains(d) { "true".ptr } else { "false".ptr }) }
+    let _ = s.remove(c)
+    match s.get_mut(a) { Some(r) => { *r = 11 }, None => {} }
+    unsafe { printf("slab iter:".ptr) }
+    for kv in s.iter() {
+        let (k, v) = kv
+        unsafe { printf(" %u:%u".ptr, k.index +% 1, *v) }
+    }
+    unsafe { printf("\n".ptr) }
+    Ok({})
+}
+
+fn slab_fixed() void {
+    var none: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut none)
+    var s = Slab(Ticket).init(fb.allocator())
+    let back = match s.try_insert(Ticket { id: 5 }) {
+        Ok(k) => match s.remove(k) { Some(t) => t.redeem(), None => 0 },
+        Err((_, t)) => t.redeem(),
+    }
+    unsafe { printf("slab fixed: back %u len %zu\n".ptr, back, s.len()) }
+    let e = for kt in s.drain() {
+        let (_, t) = kt
+        let _ = t.redeem()
+    }
+    e.free_empty()
+}
+
+fn pq(q: &mut PriorityQueue(u32)) AllocError!void {
+    let xs: [6]u32 = [5, 3, 9, 1, 8, 2]
+    for x in xs { q.push(x)? }
+    unsafe { printf("pq: peek %u pops".ptr, *(q.peek() ?? &0)) }
+    loop {
+        match q.pop() {
+            Some(x) => unsafe { printf(" %u".ptr, x) },
+            None => break,
+        }
+    }
+    unsafe { printf("\n".ptr) }
+    Ok({})
+}
+
+fn ordered(q: &mut PriorityQueue(Timer), m: &mut PriorityQueue(Max)) AllocError!void {
+    q.push(Timer { at: 10 })?
+    q.push(Timer { at: 3 })?
+    q.push(Timer { at: 7 })?
+    unsafe { printf("ordered:".ptr) }
+    while q.len() > 0 {
+        let t = q.pop() ?? Timer { at: 0 }
+        unsafe { printf(" %u".ptr, t.at) }
+    }
+    unsafe { printf("\n".ptr) }
+    m.push(Max { v: 1 })?
+    m.push(Max { v: 9 })?
+    m.push(Max { v: 4 })?
+    unsafe { printf("max:".ptr) }
+    while not m.is_empty() {
+        let t = m.pop() ?? Max { v: 0 }
+        unsafe { printf(" %u".ptr, t.v) }
+    }
+    unsafe { printf("\n".ptr) }
+    Ok({})
+}
+
+fn pq_fixed() void {
+    var none: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut none)
+    var q = PriorityQueue(u32).init(fb.allocator())
+    let back = match q.try_push(6) { Ok(_) => 0, Err((_, x)) => x }
+    let e = match q.push(6) { Ok(_) => "ok".ptr, Err(_) => "OutOfMemory".ptr }
+    unsafe { printf("pq fixed: back %u, push %s, len %zu\n".ptr, back, e, q.len()) }
+    q.deinit()
+}
+
+fn pq_drain(a: Allocator) void {
+    var q = PriorityQueue(u32).init(a)
+    match q.push(3) { Ok(_) => {}, Err(_) => {} }
+    match q.push(1) { Ok(_) => {}, Err(_) => {} }
+    match q.push(2) { Ok(_) => {}, Err(_) => {} }
+    unsafe { printf("pq drain:".ptr) }
+    let e = for x in q.drain() { unsafe { printf(" %u".ptr, x) } }
+    unsafe { printf("\n".ptr) }
+    e.free_empty()
+}
+
+pub fn main() i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    var s = Slab(u32).init(gpa.allocator())
+    match slab(&mut s) { Ok(_) => {}, Err(_) => {} }
+    s.deinit()
+    slab_fixed()
+    var q = PriorityQueue(u32).init(gpa.allocator())
+    match pq(&mut q) { Ok(_) => {}, Err(_) => {} }
+    q.deinit()
+    var t = PriorityQueue(Timer).init(gpa.allocator())
+    var m = PriorityQueue(Max).init(gpa.allocator())
+    match ordered(&mut t, &mut m) { Ok(_) => {}, Err(_) => {} }
+    t.deinit()
+    m.deinit()
+    pq_fixed()
+    pq_drain(gpa.allocator())
+    match gpa.deinit() {
+        Ok(_) => unsafe { printf("gpa: ok\n".ptr) },
+        Err(_) => unsafe { printf("gpa: leaked\n".ptr) },
+    }
+    0
+}

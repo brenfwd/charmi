@@ -1870,12 +1870,14 @@ def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None =
     for name in RF.MEMBERS:
         if name in hidden:
             continue
-        if which == "type" and name not in RF.SPEC_MEMBERS and (of_type is None
+        if name == "copyable":
+            pass  # every type has it (phase 5d, decisions D-241 (l))
+        elif which == "type" and name not in RF.SPEC_MEMBERS and (of_type is None
                                                                or RF.applies(name, of_type) != ""):
             continue
-        if which == "spec" and name not in RF.SPEC_MEMBERS:
+        elif which == "spec" and name not in RF.SPEC_MEMBERS:
             continue
-        if which == "int" and name not in RF.SPEC_MEMBERS and name not in RF.INT_MEMBERS:
+        elif which == "int" and name not in RF.SPEC_MEMBERS and name not in RF.INT_MEMBERS:
             continue
         label = name
         detail = RF.MEMBER_TYPES[name]
@@ -1883,7 +1885,9 @@ def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None =
             detail = "has(name: []u8) bool"
         doc = RF.MEMBER_DOCS.get(name, "")
         where = "type reflection (spec 3.2)"
-        if name not in RF.SPEC_MEMBERS:
+        if name == "copyable":
+            where = "type reflection (phase 5d, decisions D-241)"
+        elif name not in RF.SPEC_MEMBERS:
             where = "type reflection (phase 5a, decisions D-214)"
         if doc != "":
             doc = doc + " -- " + where

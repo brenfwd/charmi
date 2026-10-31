@@ -1377,6 +1377,24 @@ resolve can reject them with a helpful N009.
   Box(T).from_raw(p, alloc) }.unbox().member(args)`), listed in
   `HProgram.functions`.  `HProgram.ldyn_uses` / `iface_uses` are for tools.
 
+### Phase 5d: `for` over iterators and drains (D-244), `T.copyable`
+
+* `BodyChecker.check_for_each` tries `check_for_protocol` (via
+  `for_protocol_kind`) before T001: a type (or `&mut` place, reborrowed)
+  with `next(self: &mut Self) ?X` is `HFor` kind `"iter"`; a by-value type
+  whose `next(self: Self)` returns an enum `Item(X, Self)` / `Done(D)` is
+  kind `"drain"` with `ty` `D`.  The iterable goes into `HFor.hidden` (a
+  `var` named `FOR_HIDDEN`, unspellable), and `HFor.step` is the HIR
+  `match` on `hidden.next()` (checked from a synthesized `ast.Call`) whose
+  first arm binds the loop pattern and runs the body (drain: `hidden =
+  rest` first) and whose second arm breaks (drain: with the `Done`
+  payload).  `HFor.body` is an empty block.  `check_break` reports L001
+  for a value-less `break` out of a drain `for`.  The comptime interpreter
+  refuses both kinds (C001).
+* `T.copyable` (`reflect.MEMBERS`): `types.is_copyable`; `false` for any
+  linear type, an opaque linear pre-check `T` included, "unknown" for other
+  opaque types.
+
 ## Macros (phase 4f: raw arguments, splicing, hygiene; decisions D-180..D-189)
 
 * **Raw arguments** (`sema.BodyChecker.check_raw_group`): an
@@ -1717,6 +1735,16 @@ resolve can reject them with a helpful N009.
   edge from a consuming call to every reachable table's entry in that
   slot, and a reachable table reaches its entries.
 
+### `for` protocols (phase 5d, D-244)
+
+* `lower_for_protocol`: a hidden scope holds `HFor.hidden` (bound from the
+  iterable; its CIR local is named "the iterator" / "the drain", the drain
+  with a `note` naming `pop` / `remove` and `drain_each`); the header block
+  (`loop_span`, the `continue` target) lowers `HFor.step`, then jumps back.
+  `break` / `return` / `?` exit the hidden scope (L001 for a live drain);
+  the drain's `Done` arm breaks with the loop's value into the result
+  temporary.
+
 ## CIR checkers
 
 Phase 4h (D-202, D-203): views need almost nothing new.  linearity.py:
@@ -1749,7 +1777,10 @@ nodes: assigning a strict part needs the node `Live` (L002) and changes no
 status (L005 for a linear part); moving a strict part of one holding
 linear values is D003 (D-064).
 `Destructure` reports the live linear parts it would drop grouped by the
-`_` that left them (`wild_spans`), else at its own span.
+`_` that left them (`wild_spans`), else at its own span; with
+`drain_item` (a drain `for`'s hidden `Item(x, rest)`, from
+`HPatTuple.drain_item`) a `_` loop variable is reported as the drained
+element (D-246).
 Join of differing states: L004 at loop headers (back edge disagrees with
 entry), L003 elsewhere (at `merge_span`); after reporting, the joined state is
 an error-suppressing `Conflict`. `Moved` and `Uninit` join silently. A Move of
@@ -1856,6 +1887,9 @@ point into, and those on a place reaching a `&mut` (a reborrow through it)
 or a raw pointer (memory it owns, `cell.get()`).  The same filter applies
 to a reference copied out of memory behind a reference (`copy (*hr).r`,
 `operand_loans`): it holds the loans stored there, not the container's.
+A sealed view's pointees stop at its erased pointee; a kept loan on a place
+that may hold an allocator object also keeps that place's local's loans
+(transitively, D-246).
 The type walks (`ref_pointees`, `has_component`, `reaches_mut_ref`,
 `reaches_raw_ptr`) never empty their `visiting` set, so they are linear on
 type DAGs, and the filter's queries are memoized per function.  At a
@@ -2380,6 +2414,30 @@ false (Linux only until Phase 6).
   callee of every `alloc_bytes`, D-224 (f)); the depth bound is 15 layers.
   `Allocator.of` is `unsafe` (D-230); std's own depth-0 allocators use the
   `pub(package)` `Allocator.trusted`.
+
+* **Containers** (phase 5d, D-241..D-243): `std.collections` (List,
+  Deque, Slab, PriorityQueue, Map, Set).  Each `X(T)` constructor returns a
+  `linear struct` with private fields, the read-only `pub alloc:
+  Allocator` stored at `init(alloc)` / `with_capacity(alloc, n)` (no other
+  method takes one), `pub const DISPOSABLE = mem.disposable(T)` and D-233's
+  `OWNS_POINTEE`; storage is the `pub(package)` `Buf(T)` (`ptr`, `cap`;
+  `resize` / `free` take the allocator), shared with 5e's `String`.
+  Ownership pairs: a plain form guarded by `comptime if not
+  mem.disposable(T) { @compile_error(..) }` that disposes what it cannot
+  store, and a `try_` form handing it back.  `clear` / `truncate` /
+  `deinit` are guarded likewise and dispose what they discard (deep
+  deinit); other linear elements leave through `drain()` -> `Drain.next` ->
+  `Step.Item` / `Step.Done(Empty)` -> `Empty.free_empty()` (made by the
+  private `DrainOf` / `StepOf` / `EmptyOf`; each container has a private
+  `drain_take(at)` and `release()`).  Sorting (`sort`, `sort_by`: merge
+  sort with scratch from `alloc`; `sort_unstable[_by]`: heapsort) and
+  PriorityQueue order by `Ordered.less` or `<` (`orderable`,
+  `less_than`); Map / Set hash with `hash_key` / `keys_equal` (`Hashable`
+  or the built-in key kinds).  Copy-only methods are guarded on
+  `T.copyable`.
+* **Hashing** (phase 5d, D-242): `std.hash.fxhash` (`std/hash/fxhash.charmi`):
+  `FxHasher` (`init`, `update`, `update_u64`, `finish`) and `fxhash`, the
+  first file of 5g's `std.hash`.
 
 ## Tests
 

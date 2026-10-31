@@ -2453,6 +2453,11 @@ class Evaluator:
             self.flow_value = VOID
             return VOID
         assert e.iterable is not None
+        if e.kind == "iter" or e.kind == "drain":
+            # Phase 5d (decisions D-244): iterator protocols run only at run
+            # time (their `next` calls are ordinary method calls).
+            return self.fail("C001", "a `for` over an iterator or a drain cannot run in comptime code", e.kw_span,
+                             help="loop with `while` and call `next()` yourself (decisions D-244)")
         it = self.eval(e.iterable)
         if self.flow != FLOW_NONE:
             return VOID

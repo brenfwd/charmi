@@ -975,7 +975,7 @@ class _FnChecker:
                            label="value discarded here", help=help)
         elif isinstance(inst, cir.Destructure):
             self.check_destructure_contract(inst)
-            self.destructure(st, inst.place, span, inst.wild_spans)
+            self.destructure(st, inst.place, span, inst.wild_spans, inst.drain_item)
         elif isinstance(inst, cir.IterEnd):
             # Every element was taken by the loop (D-080).
             if len(inst.place.proj) != 0:
@@ -1015,7 +1015,7 @@ class _FnChecker:
                              f"`{pt}` is not copyable")
 
     def destructure(self, st: FnState, place: cir.Place, span: Span | None,
-                    wild_spans: dict[int, Span]) -> None:
+                    wild_spans: dict[int, Span], drain_item: bool = False) -> None:
         path, through_deref = place_path(place)
         ti = self.index_of.get(place.local, -1)
         ty = self.fn.place_type(place)
@@ -1072,11 +1072,21 @@ class _FnChecker:
                 at = span
                 if groups[gi] >= 0:
                     at = wild_spans[groups[gi]]
-                self.report_discarded_fields(tr, group_live[gi], at)
+                self.report_discarded_fields(tr, group_live[gi], at, drain_item and groups[gi] == 0)
                 gi += 1
         self.mark_moved(st, ti, tr.subtree(eff), span)
 
-    def report_discarded_fields(self, tr: Tracked, live: list[int], span: Span | None) -> None:
+    def report_discarded_fields(self, tr: Tracked, live: list[int], span: Span | None,
+                                loop_var: bool = False) -> None:
+        if loop_var:
+            # `for _ in d` over linear elements: the `_` is the loop
+            # variable, the tuple is the hidden `Item(x, rest)` (D-246).
+            ety = tr.nodes[0].shown_ty
+            if isinstance(ety, T.TupleType) and len(ety.elems) > 0:
+                ety = ety.elems[0]
+            self.error("L006", None, span, "the drained element of type `" + str(ety) + "` is linear and is discarded by `_`",
+                       label="discarded here", help="bind it to a name and consume it in the loop body")
+            return
         names: list[str] = []
         for k in live:
             nm = "of type `" + str(tr.nodes[k].shown_ty) + "`"

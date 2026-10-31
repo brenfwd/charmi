@@ -1,25 +1,29 @@
 // Spec 6.3: the `List(T)` type constructor (phase 4b; decisions D-146,
-// D-148, D-152; phase 4c, D-160).  The list is the spec's, with `const Self
-// = @This()` and both `comptime if T.linear { @compile_error(..) }` guards
-// verbatim; since phase 5b it allocates through std.mem's `Allocator`
-// (`std.heap.page()`, and a refusing `RawAllocator` of its own), with the
-// spellings of decisions D-224: `std.mem.dangling(T)` for `null_ptr(T)` and
-// `unsafe { alloc.free(T, items, cap) }`; `grow`, `pop` to get
-// elements back (`p.read()`), and the `drain(f)` and `free_empty(alloc)`
-// that the guard messages name (test-local: `drain` hands every element to
-// `f`).  `p.write(x)` / `p.read()` are the raw-pointer methods of decisions
-// D-150 (the spec's `self.items.add(self.len).write(x)` verbatim).
+// D-148, D-152; phase 4c, D-160), as amended by phase 5d (decisions
+// D-241): the allocator is stored at `init(alloc)` in the read-only `pub
+// alloc` field, `try_push` hands `x` back, the plain `push` exists only for
+// a disposable `T`, and `clear` / `deinit` are guarded on `not
+// mem.disposable(T)` with the amended messages.  It allocates through
+// std.mem's `Allocator` (`std.heap.page()`, and a refusing `RawAllocator`
+// of its own), with the spellings of decisions D-224: `std.mem.dangling(T)`
+// for `null_ptr(T)` and `unsafe { alloc.free(T, items, cap) }`; `grow`,
+// `pop` to get elements back (`p.read()`), and a test-local consuming
+// `drain(f)` (still last first: it hands every element to `f`) that ends
+// in an `Empty` marker whose `free_empty()` takes no allocator.
 // `self.len += 1` is `self.len = self.len +% 1`: the intraprocedural range
-// analysis cannot see `len < cap` across `grow` (spec 5.2; interprocedural
-// summaries are Phase 10).  `List` is `pub`, so its `pub` methods pass the
-// linear pre-check with `T` linear -- `clear` and `deinit` thanks to their
-// guards (spec 6.2).  It holds `u8` and `Ticket` elements; a list of
-// tickets is pushed, drained and freed (calling `clear` or `deinit` on it
-// is C011: tests/reject/c011_list_clear.charmi, c011_list_deinit.charmi),
-// and a failed push hands the ticket back in `Err((e, x))`.
+// analysis cannot see `len < cap` across `grow` (spec 5.2).  `List` is
+// `pub`, so its `pub` methods pass the linear pre-check with `T` linear --
+// `push`, `clear` and `deinit` thanks to their guards (spec 6.2).  It holds
+// `u8`, `u32` and `Ticket` elements; a worker pushes a `u32` with
+// `push(x)?`; tickets are added with `try_push`, drained and freed
+// (calling `clear`, `deinit` or `push` on them is C011:
+// tests/reject/c011_list_clear.charmi, c011_list_deinit.charmi,
+// c011_list_push.charmi), and a failed `try_push` hands the ticket back in
+// `Err((e, x))`.
 // expect-output:
 // bytes: 10 cap 16
 // sum: 45
+// worker: 2
 // tickets: 7 8
 // refused: 99
 // popped: 3 then none
@@ -54,19 +58,38 @@ const Refuse = struct {
 }
 const REFUSE = Refuse { n: 0 }
 
+// The marker a drain ends with: the empty block and its allocator.
+pub fn Empty(comptime T: type) type {
+    return linear struct {
+        items: *mut T,
+        cap: usize,
+        alloc: Allocator,
+
+        const Self = @This()
+
+        pub fn free_empty(self: Self) void {
+            let Self { items, cap, alloc } = self
+            // SAFETY: `items` holds `cap` cells from `alloc`, all moved out.
+            unsafe { alloc.free(T, items, cap) }
+        }
+    }
+}
+
 pub fn List(comptime T: type) type {
     return linear struct {
         items: *mut T,
         len: usize,
         cap: usize,
+        pub alloc: Allocator,
 
         const Self = @This()
+        pub const DISPOSABLE = mem.disposable(T)
 
-        pub fn init() Self { Self { items: mem.dangling(T), len: 0, cap: 0 } }
+        pub fn init(alloc: Allocator) Self { Self { items: mem.dangling(T), len: 0, cap: 0, alloc: alloc } }
 
-        pub fn push(self: &mut Self, alloc: Allocator, x: T) (AllocError, T)!void {
+        pub fn try_push(self: &mut Self, x: T) (AllocError, T)!void {
             if self.len == self.cap {
-                match self.grow(alloc) {
+                match self.grow() {
                     Ok(_) => {},
                     Err(e) => return Err((e, x)),
                 }
@@ -74,6 +97,19 @@ pub fn List(comptime T: type) type {
             unsafe { self.items.add(self.len).write(x) }
             self.len = self.len +% 1
             Ok({})
+        }
+
+        pub fn push(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("push() cannot destroy a T it fails to store; use try_push(), which hands it back")
+            }
+            match self.try_push(x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
         }
 
         pub fn pop(self: &mut Self) ?T {
@@ -84,47 +120,53 @@ pub fn List(comptime T: type) type {
         }
 
         pub fn clear(self: &mut Self) void {
-            comptime if T.linear {
-                @compile_error("clear() would discard linear elements; use drain()")
+            comptime if not mem.disposable(T) {
+                @compile_error("clear() would discard linear elements; pop() them or drain() the list")
             }
-            self.len = 0
+            while self.len > 0 {
+                self.len = self.len -% 1
+                mem.dispose(T, unsafe { self.items.add(self.len).read() })
+            }
         }
 
-        pub fn deinit(self: Self, alloc: Allocator) void {
-            comptime if T.linear {
-                @compile_error("deinit() requires an empty list for linear T; use drain() then free_empty()")
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the list, then free_empty() the marker it ends with")
             }
-            let Self { items, len: _, cap } = self
+            var i: usize = 0
+            while i < self.len {
+                mem.dispose(T, unsafe { self.items.add(i).read() })
+                i = i +% 1
+            }
+            let Self { items, len: _, cap, alloc } = self
             // SAFETY: `items` holds `cap` cells from `alloc` (decisions D-224 (c)).
             unsafe { alloc.free(T, items, cap) }
         }
 
-        pub fn drain(self: &mut Self, f: fn(T) void) void {
+        pub fn drain(self: Self, f: fn(T) void) Empty(T) {
+            var me = self
             loop {
-                let n = self.len
+                let n = me.len
                 if n == 0 { break }
-                self.len = n - 1
-                f(unsafe { self.items.add(n - 1).read() })
+                me.len = n - 1
+                f(unsafe { me.items.add(n - 1).read() })
             }
+            let Self { items, len: _, cap, alloc } = me
+            Empty(T) { items: items, cap: cap, alloc: alloc }
         }
 
-        pub fn free_empty(self: Self, alloc: Allocator) void {
-            let Self { items, len: _, cap } = self
-            // SAFETY: as in `deinit`.
-            unsafe { alloc.free(T, items, cap) }
-        }
-
-        fn grow(self: &mut Self, alloc: Allocator) AllocError!void {
+        fn grow(self: &mut Self) AllocError!void {
             var new_cap: usize = 4
             if self.cap > 0 { new_cap = self.cap.checked_mul(2) ?? return Err(AllocError.OutOfMemory) }
-            let fresh = alloc.alloc(T, new_cap)?
+            let a = self.alloc
+            let fresh = a.alloc(T, new_cap)?
             var i: usize = 0
             while i < self.len {
                 unsafe { fresh.add(i).write(self.items.add(i).read()) }
                 i = i +% 1
             }
-            // SAFETY: the old cells came from `alloc`, and were moved out.
-            unsafe { alloc.free(T, self.items, self.cap) }
+            // SAFETY: the old cells came from `self.alloc`, and were moved out.
+            unsafe { a.free(T, self.items, self.cap) }
             self.items = fresh
             self.cap = new_cap
             Ok({})
@@ -147,12 +189,23 @@ fn redeem_all(list: &mut List(Ticket)) u32 {
     total
 }
 
+fn keep(list: &mut List(Ticket), t: Ticket) void {
+    match list.try_push(t) { Ok(_) => {}, Err((_, back)) => { let _ = back.redeem() } }
+}
+
+// A worker: `push(x)?` of a free `u32` (the list's owner releases it).
+fn worker(xs: &mut List(u32)) AllocError!usize {
+    xs.push(1)?
+    xs.push(2)?
+    Ok(xs.len)
+}
+
 pub fn main() i32 {
     let alloc = heap.page()
-    var bytes = List(u8).init()
+    var bytes = List(u8).init(alloc)
     var k: u8 = 0
     while k < 10 {
-        match bytes.push(alloc, k) { Ok(_) => {}, Err(_) => {} }
+        match bytes.push(k) { Ok(_) => {}, Err(_) => {} }
         k += 1
     }
     var sum: u32 = 0
@@ -164,11 +217,16 @@ pub fn main() i32 {
     unsafe { printf("bytes: %d cap %d\n".ptr, bytes.len.truncate(i32), bytes.cap.truncate(i32)) }
     unsafe { printf("sum: %d\n".ptr, sum) }
     bytes.clear()
-    bytes.deinit(alloc)
+    bytes.deinit()
 
-    var tickets = List(Ticket).init()
-    match tickets.push(alloc, Ticket.new(7)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
-    match tickets.push(alloc, Ticket.new(8)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+    var words = List(u32).init(alloc)
+    let n = match worker(&mut words) { Ok(n) => n, Err(_) => 0 }
+    unsafe { printf("worker: %d\n".ptr, n.truncate(i32)) }
+    words.deinit()
+
+    var tickets = List(Ticket).init(alloc)
+    keep(&mut tickets, Ticket.new(7))
+    keep(&mut tickets, Ticket.new(8))
     let second = tickets.pop() ?? Ticket.new(0)
     let first = tickets.pop() ?? Ticket.new(0)
     let b = second.redeem()
@@ -176,28 +234,27 @@ pub fn main() i32 {
 
     // An allocator that refuses: the ticket comes back in the error.
     let none = unsafe { Allocator.of(dyn mem.RawAllocator(&REFUSE)) }
-    var refused = List(Ticket).init()
-    let back = match refused.push(none, Ticket.new(99)) {
+    var refused = List(Ticket).init(none)
+    let back = match refused.try_push(Ticket.new(99)) {
         Ok(_) => 0,
         Err((_, t)) => t.redeem(),
     }
     unsafe { printf("refused: %d\n".ptr, back) }
-    match refused.push(alloc, Ticket.new(1)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
-    match refused.push(alloc, Ticket.new(2)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
-    let n = redeem_all(&mut refused)
-    let empty = refused.pop()
+    keep(&mut tickets, Ticket.new(1))
+    keep(&mut tickets, Ticket.new(2))
+    let total = redeem_all(&mut tickets)
+    let empty = tickets.pop()
     let rest = match empty { Some(t) => t.redeem(), None => 0 }
-    unsafe { printf("popped: %d then %s\n".ptr, n, if rest == 0 { "none".ptr } else { "some".ptr }) }
-    refused.free_empty(alloc)
-    tickets.free_empty(alloc)
+    unsafe { printf("popped: %d then %s\n".ptr, total, if rest == 0 { "none".ptr } else { "some".ptr }) }
+    refused.drain(print_ticket).free_empty()
+    tickets.drain(print_ticket).free_empty()
 
-    var drained = List(Ticket).init()
+    var drained = List(Ticket).init(alloc)
     var id: u32 = 1
     while id <= 3 {
-        match drained.push(alloc, Ticket.new(id)) { Ok(_) => {}, Err((_, t)) => { _ = t.redeem() } }
+        keep(&mut drained, Ticket.new(id))
         id += 1
     }
-    drained.drain(print_ticket)
-    drained.free_empty(alloc)
+    drained.drain(print_ticket).free_empty()
     0
 }

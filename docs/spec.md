@@ -376,20 +376,24 @@ A parameter constrained by an interface (`comptime W: Writer`, 3.5) is checked i
 
 ### 6.3 Example
 
+Every container stores the allocator it was made with (user decision 2026-10-30): `init(alloc)` keeps it in the read-only `pub alloc` field, and no other method takes one. The plain `push` exists only for disposable elements (`std.mem.disposable`, 4.8) and destroys an element it cannot store; `try_push` hands it back for every `T`. A list of linear elements that are not disposable is released through `drain()`, whose last step yields an `Empty` marker that `free_empty()` frees (decisions D-241).
+
 ```
 pub fn List(comptime T: type) type {
     return linear struct {          // owns heap memory, so always linear
         items: *mut T,
         len: usize,
         cap: usize,
+        pub alloc: Allocator,       // stored at init; read-only outside std
 
         const Self = @This()
+        pub const DISPOSABLE = mem.disposable(T)   // a list of disposable elements is disposable
 
-        pub fn init() Self { Self { items: null_ptr(T), len: 0, cap: 0 } }
+        pub fn init(alloc: Allocator) Self { Self { items: null_ptr(T), len: 0, cap: 0, alloc: alloc } }
 
-        pub fn push(self: &mut Self, alloc: Allocator, x: T) (AllocError, T)!void {
+        pub fn try_push(self: &mut Self, x: T) (AllocError, T)!void {
             if self.len == self.cap {
-                match self.grow(alloc) {
+                match self.grow() {                 // grows through self.alloc
                     Ok(_) => {},
                     Err(e) => return Err((e, x)),   // give x back: it may be linear
                 }
@@ -399,18 +403,39 @@ pub fn List(comptime T: type) type {
             Ok({})
         }
 
-        pub fn clear(self: &mut Self) void {
-            comptime if T.linear {
-                @compile_error("clear() would discard linear elements; use drain()")
+        pub fn push(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("push() cannot destroy a T it fails to store; use try_push(), which hands it back")
             }
-            self.len = 0
+            match self.try_push(x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)          // destroyed by the callee, never dropped (4.8)
+                    Err(e)
+                },
+            }
         }
 
-        pub fn deinit(self: Self, alloc: Allocator) void {
-            comptime if T.linear {
-                @compile_error("deinit() requires an empty list for linear T; use drain() then free_empty()")
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("clear() would discard linear elements; pop() them or drain() the list")
             }
-            let Self { items, len: _, cap } = self
+            while self.len > 0 {
+                self.len -= 1
+                mem.dispose(T, unsafe { self.items.add(self.len).read() })
+            }
+        }
+
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the list, then free_empty() the marker it ends with")
+            }
+            var i: usize = 0
+            while i < self.len {
+                mem.dispose(T, unsafe { self.items.add(i).read() })   // front to back
+                i += 1
+            }
+            let Self { items, len: _, cap, alloc } = self
             alloc.free(items, cap)
         }
     }
@@ -523,7 +548,7 @@ extern "c" {
 ### 7.4 Concurrency
 
 - A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type).
-- `std.thread.spawn(alloc, stack_size, f: linear closure) !JoinHandle(R)`: `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
+- `std.thread.spawn(alloc, stack_size, f: linear closure) (SpawnError, F)!JoinHandle(R)`: a failed spawn hands the linear closure back (4.7); `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
 - `std.thread.scope(fn |&mut s| ...)`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed.
 - `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
 - No async/await in v1. Servers use an event loop or thread-per-connection.
@@ -534,7 +559,7 @@ extern "c" {
 | --- | --- |
 | `std.mem` | `Allocator`, `copy`, `set`, `eql`, `Box(T)`, `leak` (unsafe), `swap`, `replace` (returns old value), `Deinit`, `disposable`, `dispose` |
 | `std.heap` | page allocator, `Arena`, `Gpa`, `FixedBuffer` |
-| `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs) |
+| `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs); plain / `try_` ownership pairs (`push` / `try_push`), `deinit` of disposable elements, `drain` for the rest, `sort` / `sort_unstable` / `sort_by`, `from_slice`, `Map.entry` |
 | `std.str` | UTF-8 `String` (linear, owns buffer), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T` |
 | `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
 | `std.fs` | `File` (linear; `close(self) !void`), directories, paths |
@@ -611,19 +636,18 @@ The bootstrap compiler `charmi0` (Python 3.12 + `llvmlite`) and the self-hosted 
 ### 8.2 CIR sketch
 
 ```
-fn @push(%self: &mut List_u8, %alloc: Allocator, %x: u8) -> Result_void_tuple {
+fn @push(%self: &mut List_u8, %x: u8) -> Result_void_AllocError {
 bb0:
     %1 = load_field %self.len         : usize [0, isize.MAX]
     %2 = load_field %self.cap         : usize
     %3 = cmp eq %1, %2
     br %3, bb1, bb3
 bb1:
-    %4 = call @grow(%self, %alloc)
+    %4 = call @grow(%self)            // the allocator is read from %self
     switch_tag %4 { Ok => bb3, Err(%e) => bb2 }
 bb2:
-    %5 = make_tuple (move %e, move %x)
-    %6 = make_enum Result.Err(move %5)
-    return move %6
+    %5 = make_enum Result.Err(move %e)  // a free u8 needs no disposal
+    return move %5
 bb3:
     ...
 }
@@ -766,29 +790,52 @@ comptime { std.meta.assert(P.linear) }
 
 ### 9.5 TCP echo server (threads)
 
+`main` owns the `Env`; `serve` owns the listener and the handles and releases them on every path; the worker `accept_loop` only borrows them, so it may use `?` (4.7; Phase 5.1's `errdefer` removes the split). A `JoinHandle` is not disposable, so it is stored with `try_push` and released by draining (decisions D-241).
+
 ```
 import std.net
 import std.thread
+import std.collections.List
 
 pub fn main(env: Env) !void {
-    let alloc = env.allocator()
+    let r = serve(&env)
+    env.finish()
+    r
+}
+
+fn serve(env: &Env) !void {
     var listener = net.TcpListener.bind(env.net(), "0.0.0.0:7777")?
-    var handles = List(thread.JoinHandle(void)).init()
+    var handles = List(thread.JoinHandle(void)).init(env.allocator())
+    let r = accept_loop(&mut listener, &mut handles)
+    let empty = for h in handles.drain() { h.join() }
+    empty.free_empty()
+    listener.close()
+    r
+}
+
+fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHandle(void))) !void {
     loop {
         match listener.accept() {
             Ok(stream) => {
-                let h = thread.spawn(alloc, 256 * 1024, fn |stream| () void {
-                    echo(stream)
-                })?
-                handles.push(alloc, h).map_err(fn |e, h| ...)?   // see 4.7
+                let h = match thread.spawn(handles.alloc, 256 * 1024, fn |stream| () void { echo(stream) }) {
+                    Ok(h) => h,
+                    Err((e, f)) => {               // the closure comes back (4.7)
+                        f()                        // serve this one on this thread
+                        return Err(e)
+                    },
+                }
+                match handles.try_push(h) {
+                    Ok(_) => {},
+                    Err((e, h)) => {               // the handle comes back
+                        h.join()
+                        return Err(e)
+                    },
+                }
             },
             Err(e) => break,
         }
     }
-    for h in handles.drain() { h.join() }
-    handles.free_empty(alloc)
-    listener.close()
-    env.finish()
+    Ok({})
 }
 
 fn echo(stream: net.TcpStream) void {
@@ -956,7 +1003,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 ### Phase 5: Standard library, part 1
 
 - [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`, `std.mem.Deinit` / `disposable` / `dispose`.
-- [ ] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values).
+- [x] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values), plain / `try_` ownership pairs, `deinit` of disposable elements, sort, `Map.entry`.
 - [ ] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
 - [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
 - [x] `std.testing` with `test` blocks and `charmi0 test`.
@@ -986,7 +1033,7 @@ Runs after Phase 5.1, the last 5.x step (moved here from Phase 7, user decision 
 - [ ] `charmi bindgen` via libclang (can be written in Python first).
 - [ ] `std.net`: TCP/UDP, DNS, non-blocking sockets.
 - [ ] `std.event`: epoll (Linux) and kqueue (macOS).
-- [ ] `std.thread` (spawn with stack size, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
+- [ ] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
 - [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, RSA via OpenSSL FFI, secure random), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
 

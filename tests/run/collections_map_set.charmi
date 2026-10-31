@@ -1,0 +1,240 @@
+// std.collections.Map and Set (phase 5d, decisions D-242): insert,
+// overwrite, lookups, `entry`, remove, `[]u8` and array keys, a
+// `Hashable` struct whose keys all share one hash, 100,000 insert / remove
+// cycles keeping the capacity bounded, growth, `try_insert` handing a
+// ticket value back on a refusing allocator, plain `insert` disposing a
+// `Box(u32)` value it cannot store, iteration, and Set.
+// expect-output:
+// map: len 3 get 20 none old 20 now 21
+// entry: 2 1
+// remove: 1 10 len 2 contains false
+// keys: 3 2 none
+// collide: 50 each 7 removed 25 left 25
+// cycles: cap 8 len 1
+// grow: 1000 sum 499500 cap 2048
+// values: sum 1001
+// try: back 9 len 0
+// boxes: live 0
+// set: true false 2 removed 4 len 1
+// gpa: ok
+
+import std.collections
+import std.collections.Map
+import std.collections.Set
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+// An allocator over a Gpa that refuses its `fail_at`-th call (counting
+// from 1; 0 never fails) and counts every call.
+const Counts = struct { calls: u32, fail_at: u32 }
+const Failing = struct {
+    counts: *mut Counts,
+    inner: &heap.Gpa,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        let n = unsafe { (*self.counts).calls } +% 1
+        unsafe { (*self.counts).calls = n }
+        if n == unsafe { (*self.counts).fail_at } { return Err(AllocError.OutOfMemory) }
+        self.inner.alloc_bytes(size, align)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe { self.inner.free_bytes(p, size, align) }
+    }
+}
+
+fn err_name(e: AllocError) *u8 {
+    match e { AllocError.OutOfMemory => "OutOfMemory".ptr }
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+// Every key hashes alike: probing must still tell them apart.
+const Clash = struct {
+    n: u32,
+    pub fn hash(self: &Self) u64 { 42 }
+    pub fn eql(self: &Self, other: &Self) bool { self.n == other.n }
+}
+
+fn basics(m: &mut Map(u32, u32)) AllocError!void {
+    let _ = m.insert(1, 10)?
+    let _ = m.insert(2, 20)?
+    let _ = m.insert(3, 30)?
+    let g = *(m.get(&2) ?? &0)
+    let n = if m.get(&9).is_none() { "none".ptr } else { "some".ptr }
+    let old = m.insert(2, 21)? ?? 0
+    let now = *(m.get(&2) ?? &0)
+    unsafe { printf("map: len %zu get %u %s old %u now %u\n".ptr, m.len(), g, n, old, now) }
+    let c = m.entry(7, 0)?
+    *c = *c +% 1
+    let d = m.entry(7, 0)?
+    *d = *d +% 1
+    let e = m.entry(8, 0)?
+    *e = *e +% 1
+    unsafe { printf("entry: %u %u\n".ptr, *(m.get(&7) ?? &0), *(m.get(&8) ?? &0)) }
+    let _ = m.remove(&7)
+    let _ = m.remove(&8)
+    let (k, v) = m.remove(&1) ?? (0, 0)
+    unsafe { printf("remove: %u %u len %zu contains %s\n".ptr, k, v, m.len(), if m.contains(&1) { "true".ptr } else { "false".ptr }) }
+    Ok({})
+}
+
+fn keys(a: Allocator) AllocError!void {
+    var m = Map([]u8, u32).init(a)
+    var arr = Map([2]u8, u32).init(a)
+    let r = keys_worker(&mut m, &mut arr)
+    m.deinit()
+    arr.deinit()
+    r
+}
+
+// Phase 5.1 errdefer: `keys` above owns the maps.
+fn keys_worker(m: &mut Map([]u8, u32), arr: &mut Map([2]u8, u32)) AllocError!void {
+    let _ = m.insert("abc", 3)?
+    let _ = m.insert("ab", 2)?
+    let k: [2]u8 = [1, 2]
+    let _ = arr.insert(k, 7)?
+    let k3: []u8 = "abc"
+    let k2: []u8 = "ab"
+    let k1: []u8 = "a"
+    let x = *(m.get(&k3) ?? &0)
+    let y = *(m.get(&k2) ?? &0)
+    let z = if m.get(&k1).is_none() { "none".ptr } else { "some".ptr }
+    let w = *(arr.get(&k) ?? &0)
+    unsafe { printf("keys: %u %u %s\n".ptr, x, y, z) }
+    let _ = w
+    Ok({})
+}
+
+fn collide(m: &mut Map(Clash, u32)) AllocError!void {
+    var i: u32 = 0
+    while i < 50 {
+        let _ = m.insert(Clash { n: i }, 7)?
+        i += 1
+    }
+    var each: u32 = 7
+    var j: u32 = 0
+    while j < 50 {
+        if *(m.get(&Clash { n: j }) ?? &0) != 7 { each = 0 }
+        j += 1
+    }
+    var removed: u32 = 0
+    var r: u32 = 0
+    while r < 50 {
+        if m.remove(&Clash { n: r }).is_some() { removed = removed +% 1 }
+        r += 2
+    }
+    unsafe { printf("collide: %zu each %u removed %u left %zu\n".ptr, 50usize, each, removed, m.len()) }
+    Ok({})
+}
+
+fn cycles(m: &mut Map(u64, u64)) AllocError!void {
+    let _ = m.insert(0, 0)?
+    var i: u64 = 1
+    while i <= 100000 {
+        let _ = m.insert(i, i)?
+        let _ = m.remove(&i)
+        i += 1
+    }
+    unsafe { printf("cycles: cap %zu len %zu\n".ptr, m.capacity(), m.len()) }
+    Ok({})
+}
+
+fn grow(m: &mut Map(u32, u32)) AllocError!void {
+    var i: u32 = 0
+    while i < 1000 {
+        let _ = m.insert(i, i)?
+        i += 1
+    }
+    var sum: u32 = 0
+    for kv in m.iter() {
+        let (k, v) = kv
+        if *k == *v { sum = sum +% *v }
+    }
+    unsafe { printf("grow: %zu sum %u cap %zu\n".ptr, m.len(), sum, m.capacity()) }
+    for v in m.values_mut() { *v = 1 }
+    var s2: u32 = 0
+    for v in m.values() { s2 = s2 +% *v }
+    for k in m.keys() { if *k == 999 { s2 = s2 +% 1 } }
+    unsafe { printf("values: sum %u\n".ptr, s2) }
+    Ok({})
+}
+
+fn tries() void {
+    var none: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut none)
+    var m = Map(u32, Ticket).init(fb.allocator())
+    let back = match m.try_insert(1, Ticket { id: 9 }) {
+        Ok(Some((_, old))) => old.redeem(),
+        Ok(None) => 0,
+        Err((_, _, t)) => t.redeem(),
+    }
+    unsafe { printf("try: back %u len %zu\n".ptr, back, m.len()) }
+    let e = for kv in m.drain() {
+        let (_, t) = kv
+        let _ = t.redeem()
+    }
+    e.free_empty()
+}
+
+fn boxes(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 2 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    let before = g.stats().live_allocations
+    var m = Map(u32, mem.Box(u32)).init(a)
+    match mem.Box(u32).new(a, 5) {
+        Ok(bx) => { match m.insert(1, bx) { Ok(Some(old)) => old.deinit(), Ok(None) => {}, Err(_) => {} } },
+        Err(_) => {},
+    }
+    unsafe { printf("boxes: live %zu\n".ptr, g.stats().live_allocations -% before) }
+    m.deinit()
+}
+
+fn sets(s: &mut Set(u32)) AllocError!void {
+    let a = s.insert(4)?
+    let b = s.insert(4)?
+    let _ = s.insert(5)?
+    let n = s.len()
+    let r = s.remove(&4) ?? 0
+    unsafe { printf("set: %s %s %zu removed %u len %zu\n".ptr, if a { "true".ptr } else { "false".ptr }, if b { "true".ptr } else { "false".ptr }, n, r, s.len()) }
+    Ok({})
+}
+
+pub fn main() i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    var m = Map(u32, u32).init(gpa.allocator())
+    match basics(&mut m) { Ok(_) => {}, Err(_) => {} }
+    m.deinit()
+    match keys(gpa.allocator()) { Ok(_) => {}, Err(_) => {} }
+    var c = Map(Clash, u32).init(gpa.allocator())
+    match collide(&mut c) { Ok(_) => {}, Err(_) => {} }
+    c.deinit()
+    var cy = Map(u64, u64).init(gpa.allocator())
+    match cycles(&mut cy) { Ok(_) => {}, Err(_) => {} }
+    cy.deinit()
+    var gm = Map(u32, u32).init(gpa.allocator())
+    match grow(&mut gm) { Ok(_) => {}, Err(_) => {} }
+    gm.deinit()
+    tries()
+    boxes(&gpa)
+    var s = Set(u32).init(gpa.allocator())
+    match sets(&mut s) { Ok(_) => {}, Err(_) => {} }
+    s.deinit()
+    match gpa.deinit() {
+        Ok(_) => unsafe { printf("gpa: ok\n".ptr) },
+        Err(_) => unsafe { printf("gpa: leaked\n".ptr) },
+    }
+    0
+}

@@ -193,6 +193,12 @@ def owned_field(st: T.StructType, fty: T.Type) -> T.Type:
     return fty
 
 
+def sealed_iface(iface) -> bool:
+    """``sealed_view`` for an interface (decisions D-232, D-246)."""
+    lay = iface.view_layout
+    return lay is not None and not lay.accepts_refs
+
+
 def sealed_view(ty: T.DynType) -> bool:
     """True if code holding the view ``ty`` cannot store a reference into
     the memory behind it: none of its interface's view-callable methods
@@ -687,19 +693,23 @@ class _FnChecker:
         if op.place.has_deref and len(held) > 0 and not self.reaches_raw(ty):
             # (A value reaching a raw pointer may own memory of any type,
             # and with it any loan stored there: it keeps them all.)
-            return self.value_loans(held, self.pointees(ty))
+            return self.value_loans(h, held, self.pointees(ty))
         return held
 
     # -- the result filter (decisions D-097, D-099) ---------------------------
 
     def pointees(self, ty: T.Type) -> list[T.Type]:
         """The distinct pointee types of the references reachable in a
-        value of type ``ty`` (``ref_pointees``), memoized."""
+        value of type ``ty`` (``ref_pointees``), memoized.  A sealed view
+        (an ``Allocator``'s ``dyn &RawAllocator``) stops at its erased
+        pointee: the references inside the allocator object are reached
+        through the loans its place holds instead (``value_loans``,
+        decisions D-246)."""
         found = self.pointee_memo.get(ty)
         if found is not None:
             return found
         walked: list[T.Type] = []
-        ref_pointees(ty, walked, set())
+        ref_pointees(ty, walked, set(), False, True)
         out: list[T.Type] = []
         for pt in walked:
             if pt not in out:
@@ -741,12 +751,23 @@ class _FnChecker:
         self.owns_memo[ty] = r
         return r
 
-    def value_loans(self, loans: set[int], res: list[T.Type]) -> set[int]:
+    def value_loans(self, h: dict[int, set[int]], loans: set[int], res: list[T.Type],
+                    seen: set[int] | None = None) -> set[int]:
         """The loans among ``loans`` a value whose references point to the
         types ``res`` may depend on (decisions D-097, D-099): the EXTERNAL
         ones, those on a place a reference in the value could point into
         (``compatible``), and those on a place that may own what the value
-        points to (``may_own``)."""
+        points to (``may_own``).
+
+        A sealed view in the value points to an allocator object; the
+        references inside that object are not in ``res`` (``pointees``).
+        They point only into memory the object borrowed when it was built,
+        so a kept loan on a place that may hold such an object (its type
+        has the view's erased pointee as a part) also keeps the loans that
+        place's local holds which a value of the place's type may depend on,
+        transitively (``seen``: loans already expanded; decisions D-246): a list built
+        with `fb.allocator()` keeps `fb`'s buffer borrowed, but a `List(u8)`
+        popped from a `List(List(u8))` does not borrow the outer list."""
         out: set[int] = set()
         for lid in sorted(loans):
             if self.is_ext(lid):
@@ -760,7 +781,29 @@ class _FnChecker:
                 if self.compatible(pt, pty):
                     out.add(lid)
                     break
+        if seen is None:
+            seen = set()
+        for lid in sorted(out):
+            if self.is_ext(lid) or lid in seen:
+                continue
+            place = self.loans[lid].place
+            pty = self.fn.place_type(place)
+            if not self.holds_allocator_object(res, pty):
+                continue
+            seen.add(lid)
+            # The object's own references: the loans its local holds that
+            # a value of the loaned place's type may depend on.
+            for inner in self.value_loans(h, self.held(h, place.local), self.pointees(pty), seen):
+                out.add(inner)
         return out
+
+    def holds_allocator_object(self, res: list[T.Type], pty: T.Type) -> bool:
+        """True if one of ``res`` is the erased pointee of a sealed view
+        and memory of type ``pty`` may hold such a pointee (D-246)."""
+        for pt in res:
+            if isinstance(pt, T.ErasedType) and sealed_iface(pt.iface) and self.compatible(pt, pty):
+                return True
+        return False
 
     def rvalue_loans(self, h: dict[int, set[int]], rv: cir.Rvalue, new_loan: int) -> set[int]:
         if isinstance(rv, cir.Use):
@@ -937,7 +980,7 @@ class _FnChecker:
                         break
                 if not related:
                     continue
-            for lid in self.value_loans(self.operand_loans(h, a), res):
+            for lid in self.value_loans(h, self.operand_loans(h, a), res):
                 out.add(lid)
         return out
 
@@ -1023,9 +1066,9 @@ class _FnChecker:
                         continue
                     if self.is_ext(sl):
                         if shared_only:
-                            if self.any_contains_ref(inner):
+                            if self.any_contains_ref(inner) and self.ext_reachable(inner, sl):
                                 self.add_hold(h, target.local, sl)
-                        elif T.contains_ref(tty) or self.holds_raw_ref_memory(tty):
+                        elif (T.contains_ref(tty) or self.holds_raw_ref_memory(tty)) and self.ext_reachable([tty], sl):
                             self.add_hold(h, target.local, sl)
                     elif shared_only:
                         if self.any_can_point(inner, self.loans[sl].place):
@@ -1038,6 +1081,31 @@ class _FnChecker:
                         self.add_hold(h, target.local, sl)
             for sl in stored:
                 self.add_hold(h, a.place.local, sl)
+
+    def ext_reachable(self, holders: list[T.Type], sl: int) -> bool:
+        """True if memory of one of the ``holders`` types could hold a
+        reference into the outside memory of the EXTERNAL loan ``sl``
+        (phase 5d, decisions D-245): a pointee type reachable in a holder
+        (as a store target: a sealed view stops at its erased pointee) must
+        be, or be part of, a type of that memory -- the pointees of the
+        loan's parameter type.  Memory owned through a raw pointer (a Box,
+        a `linear dyn`) may be pointed into by any reference (D-240)."""
+        pid = self.loans[sl].param
+        if pid < 0:
+            return True
+        mem_tys: list[T.Type] = []
+        ref_pointees(self.fn.locals[pid].ty, mem_tys, set(), True)
+        for m in mem_tys:
+            if self.reaches_raw(m) or isinstance(m, T.ErasedType):
+                return True
+        pts: list[T.Type] = []
+        for ht in holders:
+            ref_pointees(ht, pts, set(), True, True)
+        for pt in pts:
+            for m in mem_tys:
+                if has_component(m, pt, set()):
+                    return True
+        return False
 
     def any_contains_ref(self, tys: list[T.Type]) -> bool:
         """True if memory of one of ``tys`` can hold a reference."""
@@ -1075,6 +1143,19 @@ class _FnChecker:
         """True if memory of one of the ``holders`` types could contain a
         reference to (a part of) ``place`` (through raw pointers too)."""
         pty = self.fn.place_type(place)
+        if not place.has_deref and place.local >= 0:
+            # A place inside a local (phase 5d, decisions D-245): a pointer
+            # reaches it only if the pointee type is part of the local's
+            # type -- a `&PageAllocator` cannot point into a `u8` local.
+            root = self.fn.locals[place.local].ty
+            for ht in holders:
+                pts: list[T.Type] = []
+                ref_pointees(ht, pts, set(), True, True)
+                for pt in pts:
+                    if has_component(root, pt, set()):
+                        if can_point_into(ht, pty, True, True):
+                            return True
+            return False
         for ht in holders:
             if can_point_into(ht, pty, True, True):
                 return True

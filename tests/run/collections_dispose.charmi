@@ -1,0 +1,163 @@
+// Deep `deinit` and disposable elements (phase 5d, decisions D-241 (c),
+// (p)): `Map(u32, List(Box(u32)))` (3 table blocks, 2 lists, 4 boxes) and
+// `List(List(u8))` released with one
+// `deinit()` each, the Gpa back at zero live allocations; `Map.entry` on
+// present and absent keys; a worker's `xs.push(Box(u32).new(xs.alloc,
+// w)?)?`, and the same nesting on a local list with the results matched
+// (`?` there is L001, D-071); `chunks` returning copies of the lines of a
+// text as a `List(List(u8))`, written as an owner and a worker.
+// expect-output:
+// deep: live 9 then 0
+// lists: 3 live 4 then 0
+// entry: 3 1
+// worker: 2 local 1
+// chunks: 3 [ab] [cde] [] live 0
+// gpa: ok
+
+import std.collections.List
+import std.collections.Map
+import std.heap
+import std.mem
+import std.mem.Box
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+fn fill(m: &mut Map(u32, List(Box(u32)))) AllocError!void {
+    var k: u32 = 0
+    while k < 2 {
+        let e = m.entry(k, List(Box(u32)).init(m.alloc))?
+        add_box(e, k)?
+        add_box(e, k +% 10)?
+        k += 1
+    }
+    Ok({})
+}
+
+// Phase 5.1 errdefer: the box is made and stored in one worker.
+fn add_box(xs: &mut List(Box(u32)), w: u32) AllocError!void {
+    xs.push(Box(u32).new(xs.alloc, w)?)?
+    Ok({})
+}
+
+fn deep(g: &heap.Gpa) void {
+    var m = Map(u32, List(Box(u32))).init(g.allocator())
+    match fill(&mut m) { Ok(_) => {}, Err(_) => {} }
+    let live = g.stats().live_allocations
+    m.deinit()
+    unsafe { printf("deep: live %zu then %zu\n".ptr, live, g.stats().live_allocations) }
+}
+
+fn lists(g: &heap.Gpa) void {
+    let a = g.allocator()
+    var ll = List(List(u8)).init(a)
+    var k: u8 = 0
+    while k < 3 {
+        var inner = List(u8).init(a)
+        match inner.push(k) { Ok(_) => {}, Err(_) => {} }
+        match ll.push(inner) { Ok(_) => {}, Err(_) => {} }
+        k += 1
+    }
+    let n = ll.len()
+    let live = g.stats().live_allocations
+    ll.deinit()
+    unsafe { printf("lists: %zu live %zu then %zu\n".ptr, n, live, g.stats().live_allocations) }
+}
+
+fn entry(m: &mut Map(u32, u32)) AllocError!void {
+    let a = m.entry(1, 0)?
+    *a = *a +% 1
+    let b = m.entry(1, 0)?
+    *b = *b +% 2
+    let c = m.entry(2, 0)?
+    *c = *c +% 1
+    unsafe { printf("entry: %u %u\n".ptr, *(m.get(&1) ?? &0), *(m.get(&2) ?? &0)) }
+    Ok({})
+}
+
+fn local(g: &heap.Gpa) void {
+    var xs = List(Box(u32)).init(g.allocator())
+    match add_box(&mut xs, 1) { Ok(_) => {}, Err(_) => {} }
+    match add_box(&mut xs, 2) { Ok(_) => {}, Err(_) => {} }
+    let w = xs.len()
+    match Box(u32).new(xs.alloc, 3) {
+        Ok(bx) => { match xs.push(bx) { Ok(_) => {}, Err(_) => {} } },
+        Err(_) => {},
+    }
+    let l = xs.len() -% w
+    unsafe { printf("worker: %zu local %zu\n".ptr, w, l) }
+    xs.deinit()
+}
+
+// The lines of `text`, copied.
+fn chunks(text: []u8, a: Allocator) AllocError!List(List(u8)) {
+    var out = List(List(u8)).init(a)
+    match chunks_into(&mut out, text) {
+        Ok(_) => Ok(out),
+        Err(e) => {
+            out.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Phase 5.1 errdefer: `chunks` owns `out`; this worker uses `?`.
+fn chunks_into(out: &mut List(List(u8)), text: []u8) AllocError!void {
+    var line = List(u8).init(out.alloc)
+    var i: usize = 0
+    while i < text.len {
+        let c = text[i]
+        if c == b'\n' {
+            let done = mem.replace(List(u8), &mut line, List(u8).init(out.alloc))
+            match out.push(done) {
+                Ok(_) => {},
+                Err(e) => {
+                    line.deinit()
+                    return Err(e)
+                },
+            }
+        } else {
+            match line.push(c) {
+                Ok(_) => {},
+                Err(e) => {
+                    line.deinit()
+                    return Err(e)
+                },
+            }
+        }
+        i += 1
+    }
+    line.deinit()
+    Ok({})
+}
+
+fn show(g: &heap.Gpa) AllocError!void {
+    let cs = chunks("ab\ncde\n\n", g.allocator())?
+    unsafe { printf("chunks: %zu".ptr, cs.len()) }
+    for c in cs.iter() {
+        unsafe { printf(" [".ptr) }
+        for b in c.as_slice() { unsafe { printf("%c".ptr, b as u32) } }
+        unsafe { printf("]".ptr) }
+    }
+    cs.deinit()
+    unsafe { printf(" live %zu\n".ptr, g.stats().live_allocations) }
+    Ok({})
+}
+
+pub fn main() i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    deep(&gpa)
+    lists(&gpa)
+    var m = Map(u32, u32).init(gpa.allocator())
+    match entry(&mut m) { Ok(_) => {}, Err(_) => {} }
+    m.deinit()
+    local(&gpa)
+    match show(&gpa) { Ok(_) => {}, Err(_) => {} }
+    match gpa.deinit() {
+        Ok(_) => unsafe { printf("gpa: ok\n".ptr) },
+        Err(_) => unsafe { printf("gpa: leaked\n".ptr) },
+    }
+    0
+}

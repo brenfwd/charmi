@@ -1283,6 +1283,20 @@ class HFor(HExpr):
       wrapped by sema in an explicit reborrow ``HAddrOf(HDeref(r), mut)``).
     * ``"tokens"`` (phase 4e, comptime code only): ``iterable`` is a
       ``Tokens`` value, ``elem`` the built-in ``TokenTree``.
+    * ``"iter"`` (phase 5d, decisions D-244): ``iterable`` is an iterator
+      value, or a reborrowed ``&mut it``, whose type declares ``next(self:
+      &mut Self) ?X`` (``elem`` = ``X``).  It is held in ``hidden`` (a
+      ``var``); ``step`` is the ``match hidden.next() { Some(pattern) =>
+      body, None => break }`` sema built, which lowering runs as the body of
+      an endless loop (``continue`` goes back to the ``next()`` call).
+      ``body`` is an empty block (the real one is inside ``step``).
+    * ``"drain"`` (phase 5d, D-244): ``iterable`` is a by-value iterator
+      whose ``next(self: Self)`` returns a two-variant enum ``Item(X,
+      Self)`` / ``Done(D)``; ``step`` is ``match hidden.next() {
+      Item((pattern, rest)) => { hidden = rest; body }, Done(d) => break d
+      }``, and the loop's value (``ty``) is ``D``: every other ``for`` is
+      void.  A ``break`` / ``return`` / ``?`` in the body leaves ``hidden``
+      live (L001).
 
     ``pattern`` matches each element; ``mode`` is its binding mode:
     ``"value"`` (copies or moves of the element), ``"ref"`` / ``"mut"``
@@ -1306,6 +1320,8 @@ class HFor(HExpr):
     body: HBlock
     kw_span: Span
     var_ty: "Type | None" = None
+    hidden: "HLocal | None" = None  # "iter" / "drain": the iterator's local
+    step: "HExpr | None" = None  # "iter" / "drain": one round (see above)
 
 
 @dataclass(eq=False)
@@ -1451,9 +1467,13 @@ class HPatWild(HPattern):
 @dataclass(eq=False)
 class HPatTuple(HPattern):
     """Destructures a tuple: ``elems[i]`` is the pattern for element i (same
-    arity as ``ty``).  Consumes the value (decisions D-059)."""
+    arity as ``ty``).  Consumes the value (decisions D-059).
+    ``drain_item``: the ``(element, rest)`` payload of a drain ``for``'s
+    ``Item`` (phase 5d, D-244), whose element pattern is the loop's own
+    (L006 names the loop variable, decisions D-246)."""
 
     elems: list[HPattern]
+    drain_item: bool = False
 
 
 @dataclass(eq=False)

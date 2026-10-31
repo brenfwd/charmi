@@ -45,7 +45,7 @@ from . import types as T
 # (decisions D-214) adds ``child`` (the element, target or base type) and
 # the integer members ``MIN``, ``MAX``, ``BITS`` and ``signed``.
 MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kind_of", "fields", "variants", "decls",
-                            "has", "child", "MIN", "MAX", "BITS", "signed")
+                            "has", "child", "MIN", "MAX", "BITS", "signed", "copyable")
 
 # The members spec 3.2 lists: what a parameter constrained by an interface
 # has besides the interface's members (spec 3.5 "Constraints"; the phase 5a
@@ -64,6 +64,7 @@ MEMBER_TYPES: dict[str, str] = {
     "linear": "bool", "view": "bool", "size": "usize", "align": "usize", "name": "[]u8",
     "kind_of": "TypeKind", "fields": "[]Field", "variants": "[]Variant", "decls": "[]Decl", "has": "fn([]u8) bool",
     "child": "type", "MIN": "comptime_int", "MAX": "comptime_int", "BITS": "comptime_int", "signed": "bool",
+    "copyable": "bool",
 }
 
 # One line per member for hovers and completion (phase 5a adds the docs of
@@ -85,6 +86,7 @@ MEMBER_DOCS: dict[str, str] = {
     "MAX": "the largest value of an integer type (`hi - 1` of a `Range`)",
     "BITS": "the width of an integer type in bits",
     "signed": "whether an integer type is signed",
+    "copyable": "whether a by-value use copies the value: free and holding no `&mut` (phase 5d)",
 }
 
 

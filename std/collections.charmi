@@ -1,0 +1,2448 @@
+// std.collections: List, Deque, Slab, PriorityQueue, Map and Set (spec
+// 6.3, 7.5; phase 5d, decisions D-241..D-244).
+//
+// Conventions (decisions D-241):
+// * Each container is a `pub fn X(comptime T: type) type` returning a
+//   `linear struct` that owns heap memory.  It stores the allocator it was
+//   made with in the read-only `pub alloc` field (`init(alloc)` allocates
+//   nothing, `with_capacity(alloc, n)` once); no other method takes one.
+// * Allocation failure is always `AllocError.OutOfMemory` (or
+//   `CollectionError.OutOfMemory`) and leaves the container unchanged.
+// * Every method that takes ownership of an element has a plain form for a
+//   disposable element type (5b's `mem.disposable`), which destroys an
+//   element it cannot store, and a `try_` form that hands it back.
+// * `clear` / `truncate` / `deinit` dispose the elements they discard, so
+//   they exist only for disposable elements (C011 otherwise).  A container
+//   of other linear elements is released with `drain()`: its `Drain` hands
+//   out every element, then the `Empty` marker, whose `free_empty()` frees
+//   the storage.
+// * No recursion, no traps: every index is checked or proven, every
+//   counter that cannot overflow says why next to its `+%`.
+
+import std.mem
+import std.heap
+import std.testing
+import std.hash.fxhash
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const OOM = mem.AllocError.OutOfMemory
+
+// The largest block any allocator hands out (`isize.MAX` bytes).
+const ISIZE_MAX: usize = 9223372036854775807
+
+/// The errors of the methods that take a position (`insert`): a refused
+/// allocator (like `AllocError`), or a position past the end.
+pub const CollectionError = enum { OutOfMemory, OutOfRange }
+
+// -- comptime helpers ------------------------------------------------------------
+
+fn is(comptime T: type, comptime k: TypeKind) bool {
+    (T.kind_of as usize) == (k as usize)
+}
+
+// False for a type that exists only at compile time (`type`,
+// `comptime_int`, `comptime_float`, the code kinds, and arrays and tuples
+// of them): no collection can store it (decisions D-246).  A struct's
+// fields are not walked: a private one is not visible here, and a
+// recursive owner (`Node { kids: List(Node) }`) is still being defined.
+fn run_time_elem(comptime T: type) bool {
+    comptime if is(T, TypeKind.Type) or is(T, TypeKind.ComptimeInt) or is(T, TypeKind.ComptimeFloat)
+            or is(T, TypeKind.Code) {
+        return false
+    }
+    comptime if is(T, TypeKind.Tuple) {
+        comptime for f in T.fields {
+            if not run_time_elem(f.ty) { return false }
+        }
+    }
+    comptime if is(T, TypeKind.Array) { return run_time_elem(T.child) }
+    true
+}
+
+fn elem_message(comptime T: type) []u8 {
+    named("`", T, "` exists only at compile time: a collection's element type must be a run-time type")
+}
+
+// `a`, then `T.name`, then `b`: a message naming a type.
+fn named(comptime a: []u8, comptime T: type, comptime b: []u8) []u8 {
+    comptime {
+        let name = T.name
+        let n = a.len +% name.len +% b.len
+        let buf = @comptime_alloc(u8, n)
+        var k: usize = 0
+        for x in a {
+            unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
+            k = k +% 1
+        }
+        for x in name {
+            unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
+            k = k +% 1
+        }
+        for x in b {
+            unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
+            k = k +% 1
+        }
+        @comptime_slice(buf, n)
+    }
+}
+
+// -- the storage core (decisions D-241 (q)) ---------------------------------------
+
+// The next capacity of a growing container that needs `need` slots: 4,
+// then doubling (always a power of two).  None past `usize`.
+fn grown(cap: usize, need: usize) ?usize {
+    var c = cap
+    if c < 4 { c = 4 }
+    while c < need { c = c.checked_mul(2) ?? return None }
+    Some(c)
+}
+
+/// A block of `cap` slots of `T` without an allocator: the owner keeps the
+/// allocator and passes it to `resize` / `free`.  Linear, because a copy
+/// would alias the block untracked (decisions D-099).  Shared with 5e's
+/// `String`.
+pub(package) fn Buf(comptime T: type) type {
+    return linear struct {
+        ptr: *mut T,
+        cap: usize,
+
+        const Self = @This()
+        // The pointer owns its block alone (decisions D-233).
+        const OWNS_POINTEE: bool = true
+
+        /// No block.  A zero-sized `T` has room for `usize.MAX` elements
+        /// and never allocates.
+        pub(package) fn empty() Self {
+            var cap: usize = 0
+            if T.size == 0 { cap = usize.MAX }
+            Self { ptr: mem.dangling(T), cap: cap }
+        }
+
+        /// True when a block of `n` slots stays within `isize.MAX` bytes.
+        pub(package) fn fits(n: usize) bool {
+            let bytes = n.checked_mul(T.size) ?? return false
+            bytes <= ISIZE_MAX
+        }
+
+        /// A block of `n` slots (none for zero).
+        pub(package) fn with_cap(alloc: Allocator, n: usize) AllocError!Self {
+            if T.size == 0 or n == 0 { return Ok(Self.empty()) }
+            if not Self.fits(n) { return Err(OOM) }
+            let p = alloc.alloc(T, n)?
+            Ok(Self { ptr: p, cap: n })
+        }
+
+        /// Moves the first `len` slots (`len <= cap`, `len <= new_cap`)
+        /// into a block of `new_cap` slots.  On `Err` nothing changed.
+        pub(package) fn resize(self: &mut Self, alloc: Allocator, len: usize, new_cap: usize) AllocError!void {
+            if T.size == 0 { return Ok({}) }
+            if not Self.fits(new_cap) { return Err(OOM) }
+            if new_cap < len { return Err(OOM) }
+            // SAFETY: `ptr` holds `cap` slots of this allocator (or none);
+            // `realloc` moves the first `min(cap, new_cap)` of them, which
+            // include the `len` live ones, and frees the old block.
+            let p = unsafe { alloc.realloc(T, self.ptr, self.cap, new_cap) }?
+            self.ptr = p
+            self.cap = new_cap
+            Ok({})
+        }
+
+        /// The address of slot `i` (never dereferenced here).
+        pub(package) fn at(self: &Self, i: usize) *mut T {
+            // SAFETY: the owner passes `i <= cap`; offsetting within (or
+            // one past) the block is defined.
+            unsafe { self.ptr.add(i) }
+        }
+
+        /// Frees the block; its slots hold no live element.
+        pub(package) fn free(self: Self, alloc: Allocator) void {
+            let Self { ptr, cap } = self
+            // SAFETY: `ptr` holds `cap` slots from `alloc` (none for a
+            // zero-sized `T`, where `free` does nothing); the owner moved
+            // every element out.
+            unsafe { alloc.free(T, ptr, cap) }
+        }
+    }
+}
+
+// -- draining (decisions D-241 (c)) -------------------------------------------------
+
+/// What a drain of the container `C` yields: the next element with the
+/// rest of the drain, or the `Empty` marker once every element is out.
+fn StepOf(comptime C: type, comptime X: type) type {
+    return pub destructure linear enum { Item(X, DrainOf(C, X)), Done(EmptyOf(C)) }
+}
+
+/// A consuming drain of the container `C`: it owns the storage, the
+/// remaining elements and the allocator.  `next(self)` hands back the
+/// next element and the rest of the drain, then the `Empty` marker.
+fn DrainOf(comptime C: type, comptime X: type) type {
+    return linear struct {
+        c: C,
+        at: usize,
+
+        const Self = @This()
+
+        /// The next element and the rest, or `Done` with the marker.
+        pub fn next(self: Self) StepOf(C, X) {
+            let Self { c, at } = self
+            var c2 = c
+            match c2.drain_take(at) {
+                Some(xa) => {
+                    let (x, at2) = xa
+                    StepOf(C, X).Item(x, Self { c: c2, at: at2 })
+                },
+                None => StepOf(C, X).Done(EmptyOf(C) { c: c2 }),
+            }
+        }
+    }
+}
+
+/// The marker a drain ends with: an emptied container, whose storage
+/// `free_empty()` frees.  Only a finished drain makes one.
+fn EmptyOf(comptime C: type) type {
+    return linear struct {
+        c: C,
+
+        const Self = @This()
+
+        /// Frees the storage of the drained container.  Cannot fail.
+        pub fn free_empty(self: Self) void {
+            let Self { c } = self
+            c.release()
+        }
+    }
+}
+
+// -- ordering (decisions D-243) -------------------------------------------------------
+
+/// How `PriorityQueue` and `List.sort` order a `T`: `a.less(b)` is a
+/// strict weak order ("`a` comes before `b`").  Integers, `bool` and
+/// `Range` types are ordered by `<` without it; floats are not ordered
+/// (NaN breaks a strict weak order): sort them with `sort_by`.
+pub const Ordered = interface {
+    fn less(self: &Self, other: &Self) bool
+}
+
+/// True when `T` has an order: `Ordered`, an integer, `bool` or a `Range`.
+pub fn orderable(comptime T: type) bool {
+    comptime if T.satisfies(Ordered) { return true }
+    is(T, .Int) or is(T, .Range) or is(T, .Bool)
+}
+
+/// `a` before `b` in `T`'s order (`orderable(T)`).
+pub fn less_than(comptime T: type, a: &T, b: &T) bool {
+    comptime if T.satisfies(Ordered) {
+        a.less(b)
+    } else if is(T, .Bool) {
+        not *a and *b
+    } else if is(T, .Int) or is(T, .Range) {
+        *a < *b
+    } else {
+        false
+    }
+}
+
+// -- hashing (decisions D-242) ---------------------------------------------------------
+
+/// What a struct, enum or tuple key declares: a hash and an equality that
+/// agree (`a.eql(b)` implies `a.hash() == b.hash()`).
+pub const Hashable = interface {
+    fn hash(self: &Self) u64
+    fn eql(self: &Self, other: &Self) bool
+}
+
+// The key kind of `K`: 1 integer or `Range`, 2 bool, 3 `[]u8`, 4 `[N]K2`
+// of a key kind, 5 `Hashable`, 0 none.
+fn key_kind(comptime K: type) comptime_int {
+    comptime if K.satisfies(Hashable) { return 5 }
+    comptime if is(K, .Int) or is(K, .Range) { return 1 }
+    comptime if is(K, .Bool) { return 2 }
+    comptime if is(K, .Slice) {
+        comptime if is(K.child, .Int) {
+            comptime if K.child.BITS == 8 and not K.child.signed { return 3 }
+        }
+        return 0
+    }
+    comptime if is(K, .Array) {
+        comptime if key_kind(K.child) == 0 { return 0 }
+        return 4
+    }
+    0
+}
+
+/// True when `K` can be a `Map` key or a `Set` element.
+pub fn hashable(comptime K: type) bool {
+    key_kind(K) != 0
+}
+
+// MurmurHash3's 64-bit finalizer.
+fn fmix64(x: u64) u64 {
+    var h = x
+    h = h ^ h.shr_wrapping(33)
+    h = h *% 0xff51afd7ed558ccd
+    h = h ^ h.shr_wrapping(33)
+    h = h *% 0xc4ceb9fe1a85ec53
+    h ^ h.shr_wrapping(33)
+}
+
+// Feeds the built-in key `k` to `h`.
+fn feed(comptime K: type, h: &mut fxhash.FxHasher, k: &K) void {
+    comptime if key_kind(K) == 5 {
+        h.update_u64(k.hash())
+    } else if key_kind(K) == 1 {
+        comptime if K.signed {
+            let w = (*k as i128).truncate(u64)
+            h.update_u64(w)
+            comptime if K.BITS > 64 { h.update_u64(((*k as i128) >> 64).truncate(u64)) }
+        } else {
+            let w = (*k as u128).truncate(u64)
+            h.update_u64(w)
+            comptime if K.BITS > 64 { h.update_u64(((*k as u128) >> 64).truncate(u64)) }
+        }
+    } else if key_kind(K) == 2 {
+        h.update_u64(if *k { 1 } else { 0 })
+    } else if key_kind(K) == 3 {
+        h.update(*k)
+        h.update_u64(k.len as u64)
+    } else if key_kind(K) == 4 {
+        for i in 0..k.len { feed(K.child, h, &k[i]) }
+    }
+}
+
+/// The hash `Map` and `Set` use for `k`: a `Hashable` key's own `hash()`,
+/// or FxHash of a built-in key (integers, `bool`, `Range`, `[]u8`,
+/// arrays of keys), finished with MurmurHash3's `fmix64`.  Deterministic
+/// and unseeded: not DoS-resistant.  5g keeps these values.
+pub fn hash_key(comptime K: type, k: &K) u64 {
+    comptime if not hashable(K) { @compile_error(comptime { key_message(K) }) }
+    var h = fxhash.FxHasher.init()
+    feed(K, &mut h, k)
+    fmix64(h.finish())
+}
+
+/// The key equality `Map` and `Set` use.
+pub fn keys_equal(comptime K: type, a: &K, b: &K) bool {
+    comptime if not hashable(K) {
+        @compile_error(comptime { key_message(K) })
+    } else if key_kind(K) == 5 {
+        a.eql(b)
+    } else if key_kind(K) == 1 or key_kind(K) == 2 {
+        *a == *b
+    } else if key_kind(K) == 3 {
+        mem.eql(u8, *a, *b)
+    } else if key_kind(K) == 4 {
+        for i in 0..a.len {
+            if not keys_equal(K.child, &a[i], &b[i]) { return false }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn key_message(comptime K: type) []u8 {
+    named("`", K, "` cannot be a map key: declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` (std.collections.Hashable)")
+}
+
+// -- List(T) (spec 6.3) -----------------------------------------------------------------
+
+/// A growable array.  Linear: it owns its block, and frees it through the
+/// allocator stored at `init` (`xs.alloc`, read-only).
+pub fn List(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return linear struct {
+        buf: Buf(T),
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        /// A list of disposable elements is disposable itself.
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        /// A borrowing iterator (`?&T`, front to back).
+        pub const Iter = ListIter(T)
+        /// A mutably borrowing iterator (`?&mut T`).
+        pub const IterMut = ListIterMut(T)
+        /// The consuming drain (front to back), its step and its end.
+        pub const Drain = DrainOf(List(T), T)
+        pub const Step = StepOf(List(T), T)
+        pub const Empty = EmptyOf(List(T))
+
+        /// An empty list over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self { buf: Buf(T).empty(), len: 0, alloc: alloc }
+        }
+
+        /// An empty list with room for `n` elements (one allocation).
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            let b = Buf(T).with_cap(alloc, n)?
+            Ok(Self { buf: b, len: 0, alloc: alloc })
+        }
+
+        /// A list holding copies of `xs` (one allocation).
+        pub fn from_slice(alloc: Allocator, xs: []T) AllocError!Self {
+            comptime if not T.copyable {
+                @compile_error("from_slice() copies its elements; T must be copyable (T.copyable)")
+            } else {
+                let b = Buf(T).with_cap(alloc, xs.len)?
+                for i in 0..xs.len {
+                    // SAFETY: `i < xs.len <= cap`.
+                    unsafe { b.at(i).write(xs[i]) }
+                }
+                Ok(Self { buf: b, len: xs.len, alloc: alloc })
+            }
+        }
+
+        /// The number of elements.
+        pub fn len(self: &Self) usize { self.len }
+        /// The number of slots allocated.
+        pub fn capacity(self: &Self) usize { self.buf.cap }
+        /// True when there is no element.
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        /// Room for `n` more elements; on `Err` nothing changed.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            if need <= self.buf.cap { return Ok({}) }
+            let c = grown(self.buf.cap, need) ?? return Err(OOM)
+            let a = self.alloc
+            self.buf.resize(a, self.len, c)
+        }
+
+        /// Appends `x`; on failure `x` comes back with the error.
+        pub fn try_push(self: &mut Self, x: T) (AllocError, T)!void {
+            match self.reserve(1) {
+                Ok(_) => {},
+                Err(e) => return Err((e, x)),
+            }
+            // SAFETY: `len < cap` after `reserve(1)`.
+            unsafe { self.buf.at(self.len).write(x) }
+            self.len = self.len +% 1  // len < cap (decisions D-152)
+            Ok({})
+        }
+
+        /// Appends `x`; on failure `x` is destroyed (`mem.dispose`).
+        pub fn push(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("push() cannot destroy a T it fails to store; use try_push(), which hands it back")
+            }
+            match self.try_push(x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Removes and returns the last element.
+        pub fn pop(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            self.len = n - 1
+            // SAFETY: slot `n - 1` holds an element, now moved out.
+            Some(unsafe { self.buf.at(n - 1).read() })
+        }
+
+        /// The element at `i`.
+        pub fn get(self: &Self, i: usize) ?&T {
+            if i >= self.len { return None }
+            // SAFETY: `i < len`: slot `i` holds an element.
+            Some(unsafe { &*self.buf.at(i) })
+        }
+
+        /// The element at `i`, mutably.
+        pub fn get_mut(self: &mut Self, i: usize) ?&mut T {
+            if i >= self.len { return None }
+            // SAFETY: `i < len`, reached only through this `&mut`.
+            Some(unsafe { &mut *self.buf.at(i) })
+        }
+
+        /// The first element.
+        pub fn first(self: &Self) ?&T { self.get(0) }
+
+        /// The last element.
+        pub fn last(self: &Self) ?&T {
+            if self.len == 0 { return None }
+            self.get(self.len - 1)
+        }
+
+        /// The element at `i`, unchecked.
+        // SAFETY: `i < self.len()`
+        pub unsafe fn get_unchecked(self: &Self, i: usize) &T {
+            // SAFETY: the caller's guarantee: slot `i` holds an element.
+            unsafe { &*self.buf.at(i) }
+        }
+
+        /// The elements as a slice.
+        pub fn as_slice(self: &Self) []T {
+            // SAFETY: the first `len` slots hold elements, unchanged while
+            // the slice borrows the list.
+            unsafe { mem.from_raw_parts(T, self.buf.ptr as *T, self.len) }
+        }
+
+        /// The elements as a writable slice.
+        pub fn as_mut_slice(self: &mut Self) []mut T {
+            // SAFETY: as `as_slice`; the slice borrows the list mutably.
+            unsafe { mem.from_raw_parts_mut(T, self.buf.ptr, self.len) }
+        }
+
+        /// Inserts `x` at `i` (`i <= len`), shifting the rest right; on
+        /// failure `x` comes back with the error.
+        pub fn try_insert(self: &mut Self, i: usize, x: T) (CollectionError, T)!void {
+            if i > self.len { return Err((CollectionError.OutOfRange, x)) }
+            match self.reserve(1) {
+                Ok(_) => {},
+                Err(_) => return Err((CollectionError.OutOfMemory, x)),
+            }
+            var j = self.len
+            while j > i {
+                // SAFETY: `i < j <= len < cap`: slot `j - 1` holds an
+                // element, moved to the free slot `j`.
+                unsafe { self.buf.at(j).write(self.buf.at(j - 1).read()) }
+                j = j - 1
+            }
+            // SAFETY: slot `i` was moved out above (or is `len`).
+            unsafe { self.buf.at(i).write(x) }
+            self.len = self.len +% 1  // len < cap
+            Ok({})
+        }
+
+        /// Inserts `x` at `i`; on failure `x` is destroyed.
+        pub fn insert(self: &mut Self, i: usize, x: T) CollectionError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("insert() cannot destroy a T it fails to store; use try_insert(), which hands it back")
+            }
+            match self.try_insert(i, x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Removes and returns the element at `i`, keeping the order.
+        pub fn remove(self: &mut Self, i: usize) ?T {
+            let n = self.len
+            if i >= n { return None }
+            // SAFETY: `i < len`: slot `i` holds an element.
+            let x = unsafe { self.buf.at(i).read() }
+            let last = n - 1
+            var j = i
+            while j < last {
+                // SAFETY: `j + 1 < len`: moves slot `j + 1` into the
+                // emptied slot `j`.
+                unsafe { self.buf.at(j).write(self.buf.at(j + 1).read()) }
+                j = j + 1
+            }
+            self.len = last
+            Some(x)
+        }
+
+        /// Removes and returns the element at `i`; the last one takes its
+        /// place.
+        pub fn swap_remove(self: &mut Self, i: usize) ?T {
+            let n = self.len
+            if i >= n { return None }
+            let last = n - 1
+            // SAFETY: `i <= last < len`: both slots hold elements; the last
+            // one moves into slot `i` after its element moved out.
+            let x = unsafe { self.buf.at(i).read() }
+            if i != last {
+                // SAFETY: as above.
+                unsafe { self.buf.at(i).write(self.buf.at(last).read()) }
+            }
+            self.len = last
+            Some(x)
+        }
+
+        /// Stores `x` at `i` and gives `Ok(old)`; `Err(x)` when `i` is out
+        /// of range.
+        pub fn replace(self: &mut Self, i: usize, x: T) T!T {
+            match self.get_mut(i) {
+                Some(slot) => Ok(mem.replace(T, slot, x)),
+                None => Err(x),
+            }
+        }
+
+        /// Exchanges the elements at `i` and `j`; false when either is out
+        /// of range.
+        pub fn swap(self: &mut Self, i: usize, j: usize) bool {
+            if i >= self.len or j >= self.len { return false }
+            if i != j {
+                // SAFETY: both slots hold elements; distinct slots do not
+                // overlap.
+                unsafe { mem.swap(T, &mut *self.buf.at(i), &mut *self.buf.at(j)) }
+            }
+            true
+        }
+
+        /// Removes every element (disposing each).
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("clear() would discard linear elements; pop() them or drain() the list")
+            }
+            self.truncate(0)
+        }
+
+        /// Keeps the first `n` elements, disposing the rest (last first).
+        pub fn truncate(self: &mut Self, n: usize) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("truncate() would discard linear elements; pop() them or drain() the list")
+            }
+            while self.len > n {
+                match self.pop() {
+                    Some(x) => mem.dispose(T, x),
+                    None => return,
+                }
+            }
+        }
+
+        /// Disposes every element (front to back), then frees the block.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the list, then free_empty() the marker it ends with")
+            }
+            var me = self
+            comptime if T.linear {
+                for i in 0..me.len {
+                    // SAFETY: `i < len`: each element is moved out once.
+                    mem.dispose(T, unsafe { me.buf.at(i).read() })
+                }
+            }
+            me.len = 0
+            me.release()
+        }
+
+        // Frees the block of a list whose elements were all moved out.
+        fn release(self: Self) void {
+            let Self { buf, len: _, alloc } = self
+            buf.free(alloc)
+        }
+
+        // The drain step: the element at `*at` (front to back).
+        fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let i = at
+            if i >= self.len {
+                self.len = 0
+                return None
+            }
+            // SAFETY: `i < len`: slot `i` holds an element, moved out once
+            // (the drain never revisits it).
+            Some((unsafe { self.buf.at(i).read() }, i + 1))
+        }
+
+        /// Consumes the list: every element, front to back, then the
+        /// `Empty` marker.
+        pub fn drain(self: Self) DrainOf(List(T), T) {
+            DrainOf(List(T), T) { c: self, at: 0 }
+        }
+
+        /// Hands every element to `f` (front to back) and returns the
+        /// marker.
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(List(T)) {
+            const S = StepOf(List(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        // `T`'s own order as a comparator (`sort`, `sort_unstable`).
+        fn by_order(a: &T, b: &T) bool { less_than(T, a, b) }
+
+        /// Sorts stably by `T`'s order (`Ordered.less`, or `<` for
+        /// integers, `bool` and `Range`s): a merge sort whose scratch block
+        /// of `len` elements comes from `alloc`.  On `Err` nothing moved.
+        pub fn sort(self: &mut Self) AllocError!void {
+            comptime if not orderable(T) {
+                @compile_error("sort() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_by(); floats are not ordered (NaN)")
+            } else {
+                self.sort_by(Self.by_order)
+            }
+        }
+
+        /// Sorts stably by `less` (a merge sort; scratch as `sort`).
+        pub fn sort_by(self: &mut Self, less: fn(&T, &T) bool) AllocError!void {
+            let n = self.len
+            if n < 2 or T.size == 0 { return Ok({}) }
+            let scratch = Buf(T).with_cap(self.alloc, n)?
+            merge_sort(T, self.buf.ptr, scratch.ptr, n, less)
+            scratch.free(self.alloc)
+            Ok({})
+        }
+
+        /// Sorts by `T`'s order without allocating (heapsort; not stable).
+        pub fn sort_unstable(self: &mut Self) void {
+            comptime if not orderable(T) {
+                @compile_error("sort_unstable() needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool), or use sort_unstable_by(); floats are not ordered (NaN)")
+            } else {
+                self.sort_unstable_by(Self.by_order)
+            }
+        }
+
+        /// Sorts by `less` without allocating (heapsort; not stable).
+        pub fn sort_unstable_by(self: &mut Self, less: fn(&T, &T) bool) void {
+            if T.size == 0 { return }
+            heap_sort(T, self.buf.ptr, self.len, less)
+        }
+
+        /// Borrows the elements, front to back.
+        pub fn iter(self: &Self) ListIter(T) { ListIter(T) { list: self, i: 0 } }
+
+        /// Borrows the elements mutably, front to back.
+        pub fn iter_mut(self: &mut Self) ListIterMut(T) { ListIterMut(T) { list: self, i: 0 } }
+
+        /// Appends copies of `xs` (one growth at most).
+        pub fn extend_from_slice(self: &mut Self, xs: []T) AllocError!void {
+            comptime if not T.copyable {
+                @compile_error("extend_from_slice() copies its elements; T must be copyable (T.copyable)")
+            } else {
+                self.reserve(xs.len)?
+                for i in 0..xs.len {
+                    // SAFETY: `len + i < cap` after `reserve(xs.len)`.
+                    unsafe { self.buf.at(self.len +% i).write(xs[i]) }
+                }
+                self.len = self.len +% xs.len  // <= cap after reserve
+                Ok({})
+            }
+        }
+
+        /// A copy of the list, from the same allocator.
+        pub fn clone(self: &Self) AllocError!Self {
+            comptime if not T.copyable {
+                @compile_error("clone() copies its elements; T must be copyable (T.copyable)")
+            } else {
+                Self.from_slice(self.alloc, self.as_slice())
+            }
+        }
+    }
+}
+
+/// `List(T).Iter`: borrows the list.
+fn ListIter(comptime T: type) type {
+    return struct {
+        list: &List(T),
+        i: usize,
+
+        /// The next element.
+        pub fn next(self: &mut Self) ?&T {
+            let i = self.i
+            if i >= self.list.len { return None }
+            self.i = i + 1
+            // SAFETY: `i < len`: slot `i` holds an element, alive while the
+            // list stays borrowed.
+            Some(unsafe { &*self.list.buf.at(i) })
+        }
+    }
+}
+
+/// `List(T).IterMut`: borrows the list mutably.
+fn ListIterMut(comptime T: type) type {
+    return struct {
+        list: &mut List(T),
+        i: usize,
+
+        /// The next element, mutably (each slot handed out once).
+        pub fn next(self: &mut Self) ?&mut T {
+            let i = self.i
+            if i >= self.list.len { return None }
+            self.i = i + 1
+            // SAFETY: `i < len`; each slot is handed out once, so the
+            // references never alias.
+            Some(unsafe { &mut *self.list.buf.at(i) })
+        }
+    }
+}
+
+test "list basics" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var xs = List(u32).init(gpa.allocator())
+    let r = list_basics(&mut xs)
+    xs.deinit()
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn list_basics(xs: &mut List(u32)) !void {
+    testing.expect(xs.capacity() == 0 and xs.is_empty())?
+    for i in 0..10 { xs.push(i as u32)? }
+    testing.expect(xs.len() == 10 and xs.capacity() == 16)?
+    testing.expect(*(xs.get(3) ?? return Err(testing.fail("get"))) == 3)?
+    testing.expect(xs.get(10).is_none())?
+    testing.expect((xs.pop() ?? 0) == 9)?
+    match xs.try_insert(0, 100) { Ok(_) => {}, Err(_) => return Err(testing.fail("insert")) }
+    testing.expect(*(xs.first() ?? return Err(testing.fail("first"))) == 100)?
+    testing.expect((xs.remove(0) ?? 0) == 100)?
+    testing.expect((xs.swap_remove(0) ?? 9) == 0)?
+    testing.expect(*(xs.first() ?? return Err(testing.fail("first"))) == 8)?
+    testing.expect(match xs.replace(1, 7) { Ok(o) => o == 1, Err(_) => false })?
+    testing.expect(xs.swap(0, 1) and not xs.swap(0, 99))?
+    xs.truncate(3)
+    testing.expect(xs.len() == 3)?
+    let more: [2]u32 = [5, 6]
+    xs.extend_from_slice(&more)?
+    testing.expect(xs.as_slice().len == 5)?
+    xs.sort()?
+    testing.expect(*(xs.first() ?? return Err(testing.fail("sort"))) == 2 and *(xs.last() ?? return Err(testing.fail("sort"))) == 8)?
+    xs.sort_unstable()
+    xs.clear()
+    testing.expect(xs.is_empty())?
+    Ok({})
+}
+
+// -- sorting (decisions D-243) ---------------------------------------------------------
+
+// Merges the sorted runs `src[lo..mid)` and `src[mid..hi)` into
+// `dst[lo..hi)`, taking from the left run on ties (stable).
+// SAFETY: `src` holds elements in `[lo, hi)`, `dst` has free slots there,
+// and the blocks do not overlap.
+unsafe fn merge(comptime T: type, src: *mut T, dst: *mut T, lo: usize, mid: usize, hi: usize,
+                less: fn(&T, &T) bool) void {
+    var i = lo
+    var j = mid
+    var k = lo
+    while k < hi {
+        var left = i < mid
+        if left and j < hi {
+            // SAFETY: `i < mid` and `j < hi` hold elements of `src`.
+            left = not less(unsafe { &*src.add(j) }, unsafe { &*src.add(i) })
+        }
+        if left {
+            // SAFETY: element `i` moves once into the free slot `k`.
+            unsafe { dst.add(k).write(src.add(i).read()) }
+            i = i +% 1  // i < mid
+        } else {
+            // SAFETY: as above, for `j`.
+            unsafe { dst.add(k).write(src.add(j).read()) }
+            j = j +% 1  // j < hi
+        }
+        k = k +% 1  // k < hi
+    }
+}
+
+// A bottom-up merge sort of the `n` elements at `p`, through the `n` free
+// slots at `tmp`; ends with the elements back at `p`.  Every element is
+// moved, never copied or dropped, whatever `less` answers.
+fn merge_sort(comptime T: type, p: *mut T, tmp: *mut T, n: usize, less: fn(&T, &T) bool) void {
+    var src = p
+    var dst = tmp
+    var in_tmp = false
+    var width: usize = 1
+    while width < n {
+        var lo: usize = 0
+        while lo < n {
+            var mid = lo.saturating_add(width)
+            if mid > n { mid = n }
+            var hi = mid.saturating_add(width)
+            if hi > n { hi = n }
+            // SAFETY: `src` holds all `n` elements, `dst` none; the runs
+            // lie in `[0, n)`.
+            unsafe { merge(T, src, dst, lo, mid, hi, less) }
+            lo = hi
+        }
+        let t = src
+        src = dst
+        dst = t
+        in_tmp = not in_tmp
+        width = width.saturating_mul(2)
+    }
+    if in_tmp {
+        for i in 0..n {
+            // SAFETY: the elements are all in `tmp`; each moves back once.
+            unsafe { p.add(i).write(tmp.add(i).read()) }
+        }
+    }
+}
+
+// Exchanges the elements in slots `i` and `j` at `p`.
+// SAFETY: `i` and `j` hold elements.
+unsafe fn exchange(comptime T: type, p: *mut T, i: usize, j: usize) void {
+    if i != j {
+        // SAFETY: distinct slots holding elements.
+        unsafe { mem.swap(T, &mut *p.add(i), &mut *p.add(j)) }
+    }
+}
+
+// Restores the max-heap below `root` in the `end` elements at `p`.
+// SAFETY: `p` holds `end` elements.
+unsafe fn sift_down(comptime T: type, p: *mut T, root: usize, end: usize, less: fn(&T, &T) bool) void {
+    var r = root
+    loop {
+        let l2 = r.checked_mul(2) ?? return
+        let l = l2.checked_add(1) ?? return
+        if l >= end { return }
+        var c = l
+        let rr = l +% 1  // l < end
+        // SAFETY: `l, rr < end`.
+        if rr < end and less(unsafe { &*p.add(l) }, unsafe { &*p.add(rr) }) { c = rr }
+        // SAFETY: `r < c < end`.
+        if not less(unsafe { &*p.add(r) }, unsafe { &*p.add(c) }) { return }
+        // SAFETY: `r, c < end`.
+        unsafe { exchange(T, p, r, c) }
+        r = c
+    }
+}
+
+// Heapsort of the `n` elements at `p`: a permutation whatever `less` says.
+fn heap_sort(comptime T: type, p: *mut T, n: usize, less: fn(&T, &T) bool) void {
+    if n < 2 { return }
+    var start = n / 2
+    while start > 0 {
+        start = start - 1
+        // SAFETY: `p` holds `n` elements.
+        unsafe { sift_down(T, p, start, n, less) }
+    }
+    var end = n
+    while end > 1 {
+        end = end - 1
+        // SAFETY: `0 < end < n`; then the heap shrinks to `end`.
+        unsafe {
+            exchange(T, p, 0, end)
+            sift_down(T, p, 0, end, less)
+        }
+    }
+}
+
+// -- Deque(T) -----------------------------------------------------------------------
+
+/// A double-ended queue: a ring buffer whose capacity is a power of two.
+pub fn Deque(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return linear struct {
+        buf: Buf(T),
+        head: usize,
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Iter = DequeIter(T)
+        pub const IterMut = DequeIterMut(T)
+        pub const Drain = DrainOf(Deque(T), T)
+        pub const Step = StepOf(Deque(T), T)
+        pub const Empty = EmptyOf(Deque(T))
+
+        /// An empty deque over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self { buf: Buf(T).empty(), head: 0, len: 0, alloc: alloc }
+        }
+
+        /// An empty deque with room for `n` elements (rounded up to a
+        /// power of two; one allocation).
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            var c: usize = 0
+            if n > 0 { c = grown(0, n) ?? return Err(OOM) }
+            let b = Buf(T).with_cap(alloc, c)?
+            Ok(Self { buf: b, head: 0, len: 0, alloc: alloc })
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { self.buf.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        // The slot of logical index `i` (`cap` is a power of two, or
+        // `usize.MAX` for a zero-sized `T`, whose slots all coincide).
+        fn slot(self: &Self, i: usize) usize {
+            if T.size == 0 { return 0 }
+            (self.head +% i) & (self.buf.cap -% 1)
+        }
+
+        /// Room for `n` more elements; on `Err` nothing changed.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            if need <= self.buf.cap { return Ok({}) }
+            let c = grown(self.buf.cap, need) ?? return Err(OOM)
+            let fresh = Buf(T).with_cap(self.alloc, c)?
+            for i in 0..self.len {
+                // SAFETY: logical slot `i < len` holds an element; it moves
+                // to slot `i < len < c` of the fresh block.
+                unsafe { fresh.at(i).write(self.buf.at(self.slot(i)).read()) }
+            }
+            let old = mem.replace(Buf(T), &mut self.buf, fresh)
+            old.free(self.alloc)
+            self.head = 0
+            Ok({})
+        }
+
+        /// Appends `x` at the back; on failure `x` comes back.
+        pub fn try_push_back(self: &mut Self, x: T) (AllocError, T)!void {
+            match self.reserve(1) {
+                Ok(_) => {},
+                Err(e) => return Err((e, x)),
+            }
+            let s = self.slot(self.len)
+            // SAFETY: `len < cap`: slot `s` is free.
+            unsafe { self.buf.at(s).write(x) }
+            self.len = self.len +% 1  // len < cap
+            Ok({})
+        }
+
+        /// Prepends `x` at the front; on failure `x` comes back.
+        pub fn try_push_front(self: &mut Self, x: T) (AllocError, T)!void {
+            match self.reserve(1) {
+                Ok(_) => {},
+                Err(e) => return Err((e, x)),
+            }
+            if T.size != 0 { self.head = (self.head +% self.buf.cap -% 1) & (self.buf.cap -% 1) }
+            let s = self.slot(0)
+            // SAFETY: `len < cap`: the slot before the old front is free.
+            unsafe { self.buf.at(s).write(x) }
+            self.len = self.len +% 1  // len < cap
+            Ok({})
+        }
+
+        /// Appends `x` at the back; on failure `x` is destroyed.
+        pub fn push_back(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Deque.push_back() cannot destroy a T it fails to store; use try_push_back(), which hands it back")
+            }
+            match self.try_push_back(x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Prepends `x` at the front; on failure `x` is destroyed.
+        pub fn push_front(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Deque.push_front() cannot destroy a T it fails to store; use try_push_front(), which hands it back")
+            }
+            match self.try_push_front(x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Removes and returns the front element.
+        pub fn pop_front(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            let s = self.slot(0)
+            self.head = self.slot(1)
+            self.len = n - 1
+            // SAFETY: slot `s` held the front element, now moved out.
+            Some(unsafe { self.buf.at(s).read() })
+        }
+
+        /// Removes and returns the back element.
+        pub fn pop_back(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            let s = self.slot(n - 1)
+            self.len = n - 1
+            // SAFETY: slot `s` held the back element, now moved out.
+            Some(unsafe { self.buf.at(s).read() })
+        }
+
+        /// The element `i` places from the front.
+        pub fn get(self: &Self, i: usize) ?&T {
+            if i >= self.len { return None }
+            // SAFETY: `i < len`: the slot holds an element.
+            Some(unsafe { &*self.buf.at(self.slot(i)) })
+        }
+
+        /// The element `i` places from the front, mutably.
+        pub fn get_mut(self: &mut Self, i: usize) ?&mut T {
+            if i >= self.len { return None }
+            let s = self.slot(i)
+            // SAFETY: `i < len`, reached only through this `&mut`.
+            Some(unsafe { &mut *self.buf.at(s) })
+        }
+
+        pub fn front(self: &Self) ?&T { self.get(0) }
+        pub fn front_mut(self: &mut Self) ?&mut T { self.get_mut(0) }
+
+        pub fn back(self: &Self) ?&T {
+            if self.len == 0 { return None }
+            self.get(self.len - 1)
+        }
+
+        pub fn back_mut(self: &mut Self) ?&mut T {
+            let n = self.len
+            if n == 0 { return None }
+            self.get_mut(n - 1)
+        }
+
+        /// Removes every element (disposing each, front to back).
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Deque.clear() would discard linear elements; pop_front() them or drain() the deque")
+            }
+            loop {
+                match self.pop_front() {
+                    Some(x) => mem.dispose(T, x),
+                    None => return,
+                }
+            }
+        }
+
+        /// Disposes every element, then frees the block.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Deque.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the deque, then free_empty() the marker it ends with")
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        fn release(self: Self) void {
+            let Self { buf, head: _, len: _, alloc } = self
+            buf.free(alloc)
+        }
+
+        fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let x = self.pop_front() ?? return None
+            Some((x, at))
+        }
+
+        /// Consumes the deque: every element front to back, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Deque(T), T) {
+            DrainOf(Deque(T), T) { c: self, at: 0 }
+        }
+
+        /// Hands every element to `f` (front to back).
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(Deque(T)) {
+            const S = StepOf(Deque(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        pub fn iter(self: &Self) DequeIter(T) { DequeIter(T) { q: self, i: 0 } }
+        pub fn iter_mut(self: &mut Self) DequeIterMut(T) { DequeIterMut(T) { q: self, i: 0 } }
+    }
+}
+
+fn DequeIter(comptime T: type) type {
+    return struct {
+        q: &Deque(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&T {
+            let i = self.i
+            if i >= self.q.len { return None }
+            self.i = i + 1
+            // SAFETY: logical index `i < len` holds an element.
+            Some(unsafe { &*self.q.buf.at(self.q.slot(i)) })
+        }
+    }
+}
+
+fn DequeIterMut(comptime T: type) type {
+    return struct {
+        q: &mut Deque(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&mut T {
+            let i = self.i
+            if i >= self.q.len { return None }
+            self.i = i + 1
+            let s = self.q.slot(i)
+            // SAFETY: logical index `i < len`; each slot is handed out once.
+            Some(unsafe { &mut *self.q.buf.at(s) })
+        }
+    }
+}
+
+// -- Slab(T) ------------------------------------------------------------------------
+
+// `links[i]` of an occupied slot, of a retired one, and the end of the
+// free list.
+const OCCUPIED: u32 = 0xFFFFFFFF
+const RETIRED: u32 = 0xFFFFFFFE
+const FREE_END: u32 = 0xFFFFFFFD
+// The most slots a Slab holds (the link values above are reserved).
+const MAX_SLOTS: usize = 0xFFFFFFFD
+
+/// `Slab(T).Key`: a slot index and the generation it was handed out at.
+fn SlabKey(comptime T: type) type {
+    return struct {
+        pub index: u32,
+        pub gen: u32,
+    }
+}
+
+/// Stable keys for values (spec 7.5: "replaces `Rc` graphs").  A removed
+/// slot is reused with a new generation, so a stale key finds `None`.
+pub fn Slab(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return linear struct {
+        vals: Buf(T),
+        gens: Buf(u32),
+        links: Buf(u32),
+        slots: usize,
+        cap: usize,
+        free: u32,
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Key = SlabKey(T)
+        pub const Iter = SlabIter(T)
+        pub const IterMut = SlabIterMut(T)
+        pub const Drain = DrainOf(Slab(T), (SlabKey(T), T))
+        pub const Step = StepOf(Slab(T), (SlabKey(T), T))
+        pub const Empty = EmptyOf(Slab(T))
+
+        /// An empty slab over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self { vals: Buf(T).empty(), gens: Buf(u32).empty(), links: Buf(u32).empty(), slots: 0, cap: 0,
+                   free: FREE_END, len: 0, alloc: alloc }
+        }
+
+        /// An empty slab with room for `n` values.
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            var s = Self.init(alloc)
+            match s.reserve(n) {
+                Ok(_) => Ok(s),
+                Err(e) => {
+                    s.release()
+                    Err(e)
+                },
+            }
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { self.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        /// Room for `n` more values without growing.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.slots.checked_add(n) ?? return Err(OOM)
+            if need <= self.cap { return Ok({}) }
+            if need > MAX_SLOTS { return Err(OOM) }
+            var c = grown(self.cap, need) ?? return Err(OOM)
+            if c > MAX_SLOTS { c = MAX_SLOTS }
+            let a = self.alloc
+            let k = self.slots
+            // Each block grows on its own; `cap` moves only once all three
+            // did (a block left larger on `Err` is harmless).
+            if self.vals.cap < c { self.vals.resize(a, k, c)? }
+            if self.gens.cap < c { self.gens.resize(a, k, c)? }
+            if self.links.cap < c { self.links.resize(a, k, c)? }
+            self.cap = c
+            Ok({})
+        }
+
+        fn gen(self: &Self, i: usize) u32 {
+            // SAFETY: `i < slots`: the slot's generation is initialized.
+            unsafe { *self.gens.at(i) }
+        }
+
+        fn link(self: &Self, i: usize) u32 {
+            // SAFETY: `i < slots`: the slot's link is initialized.
+            unsafe { *self.links.at(i) }
+        }
+
+        fn set_link(self: &mut Self, i: usize, v: u32) void {
+            // SAFETY: `i < slots <= cap`.
+            unsafe { self.links.at(i).write(v) }
+        }
+
+        // The slot of `k`, when it is occupied at `k.gen`.
+        fn find(self: &Self, k: SlabKey(T)) ?usize {
+            let i = k.index as usize
+            if i >= self.slots { return None }
+            if self.link(i) != OCCUPIED or self.gen(i) != k.gen { return None }
+            Some(i)
+        }
+
+        /// Stores `x` and returns its key; on failure `x` comes back.
+        pub fn try_insert(self: &mut Self, x: T) (AllocError, T)!SlabKey(T) {
+            var i: usize = 0
+            if self.free != FREE_END {
+                i = self.free as usize
+                self.free = self.link(i)
+            } else {
+                match self.reserve(1) {
+                    Ok(_) => {},
+                    Err(e) => return Err((e, x)),
+                }
+                i = self.slots
+                // SAFETY: `slots < cap` after `reserve(1)`.
+                unsafe { self.gens.at(i).write(0) }
+                self.slots = i +% 1  // < cap <= MAX_SLOTS
+            }
+            self.set_link(i, OCCUPIED)
+            // SAFETY: slot `i` is free (from the free list, or fresh).
+            unsafe { self.vals.at(i).write(x) }
+            self.len = self.len +% 1  // len <= slots
+            Ok(SlabKey(T) { index: i.truncate(u32), gen: self.gen(i) })  // i < MAX_SLOTS
+        }
+
+        /// Stores `x` and returns its key; on failure `x` is destroyed.
+        pub fn insert(self: &mut Self, x: T) AllocError!SlabKey(T) {
+            comptime if not mem.disposable(T) {
+                @compile_error("Slab.insert() cannot destroy a T it fails to store; use try_insert(), which hands it back")
+            }
+            match self.try_insert(x) {
+                Ok(k) => Ok(k),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// The value under `k`.
+        pub fn get(self: &Self, k: SlabKey(T)) ?&T {
+            let i = self.find(k) ?? return None
+            // SAFETY: slot `i` is occupied.
+            Some(unsafe { &*self.vals.at(i) })
+        }
+
+        /// The value under `k`, mutably.
+        pub fn get_mut(self: &mut Self, k: SlabKey(T)) ?&mut T {
+            let i = self.find(k) ?? return None
+            // SAFETY: slot `i` is occupied, reached only through this `&mut`.
+            Some(unsafe { &mut *self.vals.at(i) })
+        }
+
+        /// True when `k` names a value.
+        pub fn contains(self: &Self, k: SlabKey(T)) bool { self.find(k).is_some() }
+
+        // Frees slot `i` (its value moved out): a new generation, or
+        // retirement when the generation would wrap.
+        fn vacate(self: &mut Self, i: usize) void {
+            let g = self.gen(i)
+            if g == u32.MAX {
+                self.set_link(i, RETIRED)
+            } else {
+                // SAFETY: `i < slots`.
+                unsafe { self.gens.at(i).write(g + 1) }
+                self.set_link(i, self.free)
+                self.free = i.truncate(u32)  // i < MAX_SLOTS
+            }
+            self.len = self.len -% 1  // the slot was occupied: len >= 1
+        }
+
+        /// Removes and returns the value under `k`.
+        pub fn remove(self: &mut Self, k: SlabKey(T)) ?T {
+            let i = self.find(k) ?? return None
+            // SAFETY: slot `i` is occupied; its value moves out once.
+            let x = unsafe { self.vals.at(i).read() }
+            self.vacate(i)
+            Some(x)
+        }
+
+        /// Removes every value (disposing each); keys stay stale.
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Slab.clear() would discard linear elements; remove() them or drain() the slab")
+            }
+            for i in 0..self.slots {
+                if self.link(i) == OCCUPIED {
+                    // SAFETY: slot `i` is occupied.
+                    mem.dispose(T, unsafe { self.vals.at(i).read() })
+                    self.vacate(i)
+                }
+            }
+        }
+
+        /// Disposes every value, then frees the blocks.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Slab.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the slab, then free_empty() the marker it ends with")
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        fn release(self: Self) void {
+            let Self { vals, gens, links, slots: _, cap: _, free: _, len: _, alloc } = self
+            vals.free(alloc)
+            gens.free(alloc)
+            links.free(alloc)
+        }
+
+        fn drain_take(self: &mut Self, at: usize) ?((SlabKey(T), T), usize) {
+            var i = at
+            while i < self.slots {
+                if self.link(i) == OCCUPIED {
+                    let k = SlabKey(T) { index: i.truncate(u32), gen: self.gen(i) }
+                    // SAFETY: slot `i` is occupied; its value moves out once.
+                    let x = unsafe { self.vals.at(i).read() }
+                    self.vacate(i)
+                    return Some(((k, x), i +% 1))  // i < slots
+                }
+                i = i +% 1  // i < slots
+            }
+            None
+        }
+
+        /// Consumes the slab: every `(key, value)` in slot order, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Slab(T), (SlabKey(T), T)) {
+            DrainOf(Slab(T), (SlabKey(T), T)) { c: self, at: 0 }
+        }
+
+        /// Hands every value to `f` (slot order).
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(Slab(T)) {
+            const S = StepOf(Slab(T), (SlabKey(T), T))
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(kx, rest) => {
+                        let (_, x) = kx
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        pub fn iter(self: &Self) SlabIter(T) { SlabIter(T) { s: self, i: 0 } }
+        pub fn iter_mut(self: &mut Self) SlabIterMut(T) { SlabIterMut(T) { s: self, i: 0 } }
+    }
+}
+
+fn SlabIter(comptime T: type) type {
+    return struct {
+        s: &Slab(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(SlabKey(T), &T) {
+            var i = self.i
+            while i < self.s.slots {
+                if self.s.link(i) == OCCUPIED {
+                    self.i = i +% 1  // i < slots
+                    let k = SlabKey(T) { index: i.truncate(u32), gen: self.s.gen(i) }
+                    // SAFETY: slot `i` is occupied.
+                    return Some((k, unsafe { &*self.s.vals.at(i) }))
+                }
+                i = i +% 1  // i < slots
+            }
+            self.i = i
+            None
+        }
+    }
+}
+
+fn SlabIterMut(comptime T: type) type {
+    return struct {
+        s: &mut Slab(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(SlabKey(T), &mut T) {
+            var i = self.i
+            while i < self.s.slots {
+                if self.s.link(i) == OCCUPIED {
+                    self.i = i +% 1  // i < slots
+                    let k = SlabKey(T) { index: i.truncate(u32), gen: self.s.gen(i) }
+                    // SAFETY: slot `i` is occupied; each slot is handed out once.
+                    return Some((k, unsafe { &mut *self.s.vals.at(i) }))
+                }
+                i = i +% 1  // i < slots
+            }
+            self.i = i
+            None
+        }
+    }
+}
+
+// -- PriorityQueue(T) -------------------------------------------------------------
+
+/// A binary min-heap: `pop` returns the smallest element first, in the
+/// order of `Ordered.less` (or `<` for integers, `bool` and `Range`s).
+pub fn PriorityQueue(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    comptime if not orderable(T) {
+        @compile_error("PriorityQueue(T) needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool); floats are not ordered (NaN)")
+    }
+    return linear struct {
+        buf: Buf(T),
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Iter = HeapIter(T)
+        pub const Drain = DrainOf(PriorityQueue(T), T)
+        pub const Step = StepOf(PriorityQueue(T), T)
+        pub const Empty = EmptyOf(PriorityQueue(T))
+
+        pub fn init(alloc: Allocator) Self { Self { buf: Buf(T).empty(), len: 0, alloc: alloc } }
+
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            let b = Buf(T).with_cap(alloc, n)?
+            Ok(Self { buf: b, len: 0, alloc: alloc })
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { self.buf.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            if need <= self.buf.cap { return Ok({}) }
+            let c = grown(self.buf.cap, need) ?? return Err(OOM)
+            let a = self.alloc
+            self.buf.resize(a, self.len, c)
+        }
+
+        // True when slot `i` comes before slot `j` (both hold elements).
+        fn before(self: &Self, i: usize, j: usize) bool {
+            // SAFETY: the caller passes `i, j < len`.
+            unsafe { less_than(T, &*self.buf.at(i), &*self.buf.at(j)) }
+        }
+
+        fn exchange(self: &mut Self, i: usize, j: usize) void {
+            if i == j { return }
+            // SAFETY: the caller passes distinct `i, j < len`.
+            unsafe { mem.swap(T, &mut *self.buf.at(i), &mut *self.buf.at(j)) }
+        }
+
+        /// Adds `x`; on failure `x` comes back.
+        pub fn try_push(self: &mut Self, x: T) (AllocError, T)!void {
+            match self.reserve(1) {
+                Ok(_) => {},
+                Err(e) => return Err((e, x)),
+            }
+            var i = self.len
+            // SAFETY: `len < cap` after `reserve(1)`.
+            unsafe { self.buf.at(i).write(x) }
+            self.len = i +% 1  // len < cap
+            // Sift up: at most log2(len) rounds.
+            while i > 0 {
+                let parent = (i - 1) / 2
+                if not self.before(i, parent) { break }
+                self.exchange(i, parent)
+                i = parent
+            }
+            Ok({})
+        }
+
+        /// Adds `x`; on failure `x` is destroyed.
+        pub fn push(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error("PriorityQueue.push() cannot destroy a T it fails to store; use try_push(), which hands it back")
+            }
+            match self.try_push(x) {
+                Ok(_) => Ok({}),
+                Err((e, back)) => {
+                    mem.dispose(T, back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// The smallest element.
+        pub fn peek(self: &Self) ?&T {
+            if self.len == 0 { return None }
+            // SAFETY: slot 0 holds the smallest element.
+            Some(unsafe { &*self.buf.at(0) })
+        }
+
+        /// Removes and returns the smallest element.
+        pub fn pop(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            let last = n - 1
+            self.exchange(0, last)
+            // SAFETY: slot `last` holds an element, now moved out.
+            let x = unsafe { self.buf.at(last).read() }
+            self.len = last
+            // Sift down: at most log2(len) rounds.
+            var i: usize = 0
+            loop {
+                let l = i.checked_mul(2) ?? break
+                let left = l.checked_add(1) ?? break
+                if left >= last { break }
+                var c = left
+                let right = left +% 1  // left < last
+                if right < last and self.before(right, left) { c = right }
+                if not self.before(c, i) { break }
+                self.exchange(i, c)
+                i = c
+            }
+            Some(x)
+        }
+
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("PriorityQueue.clear() would discard linear elements; pop() them or drain() the queue")
+            }
+            loop {
+                let n = self.len
+                if n == 0 { return }
+                self.len = n - 1
+                // SAFETY: slot `n - 1` holds an element, now moved out.
+                mem.dispose(T, unsafe { self.buf.at(n - 1).read() })
+            }
+        }
+
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("PriorityQueue.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the queue, then free_empty() the marker it ends with")
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        fn release(self: Self) void {
+            let Self { buf, len: _, alloc } = self
+            buf.free(alloc)
+        }
+
+        fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let x = self.pop() ?? return None
+            Some((x, at))
+        }
+
+        /// Consumes the queue: every element smallest first, then `Empty`.
+        pub fn drain(self: Self) DrainOf(PriorityQueue(T), T) {
+            DrainOf(PriorityQueue(T), T) { c: self, at: 0 }
+        }
+
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(PriorityQueue(T)) {
+            const S = StepOf(PriorityQueue(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Borrows the elements in heap order (not sorted).
+        pub fn iter(self: &Self) HeapIter(T) { HeapIter(T) { q: self, i: 0 } }
+    }
+}
+
+fn HeapIter(comptime T: type) type {
+    return struct {
+        q: &PriorityQueue(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&T {
+            let i = self.i
+            if i >= self.q.len { return None }
+            self.i = i + 1
+            // SAFETY: `i < len`: slot `i` holds an element.
+            Some(unsafe { &*self.q.buf.at(i) })
+        }
+    }
+}
+
+// -- Map(K, V) and Set(T): a Swiss table (decisions D-242) -------------------------------
+
+// Control bytes: a full slot holds the 7-bit tag H2 (0..0x7f).
+const CTRL_EMPTY: u8 = 0x80
+const CTRL_DELETED: u8 = 0xfe
+const LSB: u64 = 0x0101010101010101
+const MSB: u64 = 0x8080808080808080
+// A group of 8 control bytes, all empty.
+const GROUP_EMPTY: u64 = 0x8080808080808080
+
+// The high bit of every byte of `w` equal to `b` (a false positive can
+// only follow a true match; keys are compared anyway).
+fn match_byte(w: u64, b: u8) u64 {
+    let x = w ^ (LSB *% (b as u64))
+    (x -% LSB) & ~x & MSB
+}
+
+// The high bit of every empty byte (0x80: bit 7 set, bit 6 clear).
+fn match_empty(w: u64) u64 { w & ~(w.shl_wrapping(1)) & MSB }
+
+// The high bit of every empty or deleted byte.
+fn match_free(w: u64) u64 { w & MSB }
+
+// The index (0..8) of the lowest byte whose high bit is set in `m != 0`.
+fn lowest(m: u64) usize {
+    var k: usize = 0
+    while k < 8 {
+        if m.shr_wrapping((k *% 8 +% 7).truncate(u32)) & 1 != 0 { return k }
+        k = k +% 1
+    }
+    0
+}
+
+/// A hash map (Swiss table: one control byte per slot, 8-slot groups,
+/// power-of-two capacity, at most 7/8 full counting tombstones).  `K` is
+/// `Hashable`, an integer, `bool`, a `Range`, `[]u8` or an array of keys.
+/// Iteration order is unspecified but deterministic.
+pub fn Map(comptime K: type, comptime V: type) type {
+    comptime if not hashable(K) { @compile_error(comptime { key_message(K) }) }
+    comptime if not run_time_elem(V) { @compile_error(comptime { elem_message(V) }) }
+    return linear struct {
+        ctrl: Buf(u64),
+        keys: Buf(K),
+        vals: Buf(V),
+        cap: usize,
+        len: usize,
+        tombs: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(K) and mem.disposable(V)
+        pub const Iter = MapIter(K, V)
+        pub const IterMut = MapIterMut(K, V)
+        pub const Keys = MapKeys(K, V)
+        pub const Values = MapValues(K, V)
+        pub const ValuesMut = MapValuesMut(K, V)
+        pub const Drain = DrainOf(Map(K, V), (K, V))
+        pub const Step = StepOf(Map(K, V), (K, V))
+        pub const Empty = EmptyOf(Map(K, V))
+
+        /// An empty map over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self { ctrl: Buf(u64).empty(), keys: Buf(K).empty(), vals: Buf(V).empty(), cap: 0, len: 0, tombs: 0,
+                   alloc: alloc }
+        }
+
+        /// An empty map with room for `n` entries.
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            var m = Self.init(alloc)
+            match m.reserve(n) {
+                Ok(_) => Ok(m),
+                Err(e) => {
+                    m.release()
+                    Err(e)
+                },
+            }
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        /// The number of slots (entries fit up to 7/8 of it).
+        pub fn capacity(self: &Self) usize { self.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        fn group(self: &Self, g: usize) u64 {
+            // SAFETY: the caller passes `g < cap / 8`.
+            unsafe { *self.ctrl.at(g) }
+        }
+
+        fn ctrl_of(self: &Self, i: usize) u8 {
+            let w = self.group(i >> 3)
+            w.shr_wrapping(((i & 7) *% 8).truncate(u32)).truncate(u8)
+        }
+
+        fn set_ctrl(self: &mut Self, i: usize, b: u8) void {
+            let sh = ((i & 7) *% 8).truncate(u32)
+            let ff: u64 = 0xff
+            let p = self.ctrl.at(i >> 3)
+            // SAFETY: `i < cap`: group `i / 8` exists.
+            unsafe {
+                let w = *p
+                p.write((w & ~(ff.shl_wrapping(sh))) | (b as u64).shl_wrapping(sh))
+            }
+        }
+
+        fn full(self: &Self, i: usize) bool { self.ctrl_of(i) < 0x80 }
+
+        // The slot holding `k` (hash `h`).
+        fn find(self: &Self, k: &K, h: u64) ?usize {
+            if self.cap == 0 { return None }
+            let groups = self.cap >> 3
+            let mask = groups -% 1  // groups >= 1
+            let tag = (h & 0x7f).truncate(u8)
+            var g = h.shr_wrapping(7).truncate(usize) & mask
+            var stride: usize = 0
+            while stride < groups {
+                let w = self.group(g)
+                var m = match_byte(w, tag)
+                while m != 0 {
+                    let i = (g *% 8) +% lowest(m)  // < cap
+                    // SAFETY: a matching control byte marks a full slot.
+                    if self.ctrl_of(i) == tag and keys_equal(K, unsafe { &*self.keys.at(i) }, k) { return Some(i) }
+                    m = m & (m -% 1)
+                }
+                if match_empty(w) != 0 { return None }
+                stride = stride +% 1  // < groups
+                g = (g +% stride) & mask
+            }
+            None
+        }
+
+        // A free slot for hash `h` (one exists: the load stays below 1).
+        fn free_slot(self: &Self, h: u64) usize {
+            let groups = self.cap >> 3
+            let mask = groups -% 1
+            var g = h.shr_wrapping(7).truncate(usize) & mask
+            var stride: usize = 0
+            while stride < groups {
+                let m = match_free(self.group(g))
+                if m != 0 { return (g *% 8) +% lowest(m) }
+                stride = stride +% 1
+                g = (g +% stride) & mask
+            }
+            0
+        }
+
+        // Moves every entry into a fresh table of `new_cap` slots (a power
+        // of two, at least 8).  On `Err` nothing changed.
+        fn rebuild(self: &mut Self, new_cap: usize) AllocError!void {
+            let a = self.alloc
+            let groups = new_cap >> 3
+            var ctrl = Buf(u64).with_cap(a, groups)?
+            let keys = match Buf(K).with_cap(a, new_cap) {
+                Ok(b) => b,
+                Err(e) => {
+                    ctrl.free(a)
+                    return Err(e)
+                },
+            }
+            let vals = match Buf(V).with_cap(a, new_cap) {
+                Ok(b) => b,
+                Err(e) => {
+                    ctrl.free(a)
+                    keys.free(a)
+                    return Err(e)
+                },
+            }
+            for g in 0..groups {
+                // SAFETY: `g < groups`, the new control block's length.
+                unsafe { ctrl.at(g).write(GROUP_EMPTY) }
+            }
+            var fresh = Self { ctrl: ctrl, keys: keys, vals: vals, cap: new_cap, len: 0, tombs: 0, alloc: a }
+            for i in 0..self.cap {
+                if self.full(i) {
+                    // SAFETY: slot `i` is full; key and value move once.
+                    let k = unsafe { self.keys.at(i).read() }
+                    let v = unsafe { self.vals.at(i).read() }
+                    let h = hash_key(K, &k)
+                    let j = fresh.free_slot(h)
+                    fresh.set_ctrl(j, (h & 0x7f).truncate(u8))
+                    // SAFETY: slot `j` of the fresh table is free.
+                    unsafe {
+                        fresh.keys.at(j).write(k)
+                        fresh.vals.at(j).write(v)
+                    }
+                    fresh.len = fresh.len +% 1  // <= old len
+                }
+            }
+            let old = mem.replace(Self, self, fresh)
+            old.release()
+            Ok({})
+        }
+
+        // The slot count for `n` entries at 7/8 load: a power of two >= 8.
+        fn slots_for(n: usize) ?usize {
+            var c: usize = 8
+            while c / 8 * 7 < n {
+                c = c.checked_mul(2) ?? return None
+            }
+            Some(c)
+        }
+
+        /// Room for `n` more entries without rehashing.  A table full of
+        /// tombstones is rebuilt at the same size.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            if n == 0 { return Ok({}) }
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            let used = self.len.checked_add(self.tombs) ?? return Err(OOM)
+            let used_after = used.checked_add(n) ?? return Err(OOM)
+            if used_after <= self.cap / 8 * 7 { return Ok({}) }
+            var target = Self.slots_for(need) ?? return Err(OOM)
+            if target <= self.cap {
+                // Tombstones filled it: the same size only while at most
+                // half the load is live, else the next size, so a rebuild
+                // frees room for many inserts (decisions D-242).
+                target = self.cap
+                if need > self.cap / 8 * 7 / 2 { target = self.cap.checked_mul(2) ?? return Err(OOM) }
+            }
+            if not Buf(K).fits(target) or not Buf(V).fits(target) { return Err(OOM) }
+            self.rebuild(target)
+        }
+
+        // Stores the absent key `k` (hash `h`) with `v`; the slot index.
+        fn insert_new(self: &mut Self, h: u64, k: K, v: V) (AllocError, K, V)!usize {
+            // A tombstone first in the probe sequence is reused without
+            // growing: the count of used slots stays the same.
+            if self.cap == 0 or self.ctrl_of(self.free_slot(h)) != CTRL_DELETED {
+                match self.reserve(1) {
+                    Ok(_) => {},
+                    Err(e) => return Err((e, k, v)),
+                }
+            }
+            let i = self.free_slot(h)
+            if self.ctrl_of(i) == CTRL_DELETED { self.tombs = self.tombs -% 1 }  // a tombstone counted
+            self.set_ctrl(i, (h & 0x7f).truncate(u8))
+            // SAFETY: slot `i` is free.
+            unsafe {
+                self.keys.at(i).write(k)
+                self.vals.at(i).write(v)
+            }
+            self.len = self.len +% 1  // < cap
+            Ok(i)
+        }
+
+        /// The value under `k`.
+        pub fn get(self: &Self, k: &K) ?&V {
+            let i = self.find(k, hash_key(K, k)) ?? return None
+            // SAFETY: slot `i` is full.
+            Some(unsafe { &*self.vals.at(i) })
+        }
+
+        /// The value under `k`, mutably.
+        pub fn get_mut(self: &mut Self, k: &K) ?&mut V {
+            let i = self.find(k, hash_key(K, k)) ?? return None
+            // SAFETY: slot `i` is full, reached only through this `&mut`.
+            Some(unsafe { &mut *self.vals.at(i) })
+        }
+
+        /// True when `k` has a value.
+        pub fn contains(self: &Self, k: &K) bool { self.find(k, hash_key(K, k)).is_some() }
+
+        /// Stores `v` under `k`.  A key already present keeps the stored
+        /// key, and `(k, old value)` come back in `Ok(Some(..))`; on
+        /// failure `k` and `v` come back with the error.
+        pub fn try_insert(self: &mut Self, k: K, v: V) (AllocError, K, V)!?(K, V) {
+            let h = hash_key(K, &k)
+            match self.find(&k, h) {
+                Some(i) => {
+                    // SAFETY: slot `i` is full.
+                    let old = mem.replace(V, unsafe { &mut *self.vals.at(i) }, v)
+                    return Ok(Some((k, old)))
+                },
+                None => {},
+            }
+            match self.insert_new(h, k, v) {
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Stores `v` under `k` and returns the old value; a key already
+        /// present keeps the stored key and `k` is disposed; on failure
+        /// `k` and `v` are disposed.
+        pub fn insert(self: &mut Self, k: K, v: V) AllocError!?V {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error("Map.insert() cannot destroy a key or value it fails to store; use try_insert(), which hands them back")
+            }
+            match self.try_insert(k, v) {
+                Ok(Some(kv)) => {
+                    let (k2, old) = kv
+                    mem.dispose(K, k2)
+                    Ok(Some(old))
+                },
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    let (err, k2, v2) = e
+                    mem.dispose(K, k2)
+                    mem.dispose(V, v2)
+                    Err(err)
+                },
+            }
+        }
+
+        /// The value under `k`, inserting `default` when `k` is absent
+        /// (`k` and `default` are disposed when it is present, or on
+        /// failure).
+        pub fn entry(self: &mut Self, k: K, default: V) AllocError!&mut V {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error("Map.entry() cannot destroy a key or value it does not store; use get_mut() and try_insert()")
+            }
+            let h = hash_key(K, &k)
+            var slot: usize = 0
+            match self.find(&k, h) {
+                Some(i) => {
+                    mem.dispose(K, k)
+                    mem.dispose(V, default)
+                    slot = i
+                },
+                None => {
+                    match self.insert_new(h, k, default) {
+                        Ok(i) => { slot = i },
+                        Err(e) => {
+                            let (err, k2, v2) = e
+                            mem.dispose(K, k2)
+                            mem.dispose(V, v2)
+                            return Err(err)
+                        },
+                    }
+                },
+            }
+            // SAFETY: slot `slot` is full, reached only through this `&mut`.
+            Ok(unsafe { &mut *self.vals.at(slot) })
+        }
+
+        // Empties slot `i` (its key and value moved out).
+        fn vacate(self: &mut Self, i: usize) void {
+            self.set_ctrl(i, CTRL_DELETED)
+            self.tombs = self.tombs +% 1  // tombs + len <= cap
+            self.len = self.len -% 1  // the slot was full
+        }
+
+        /// Removes and returns the entry under `k`.
+        pub fn remove(self: &mut Self, k: &K) ?(K, V) {
+            let i = self.find(k, hash_key(K, k)) ?? return None
+            // SAFETY: slot `i` is full; key and value move out once.
+            let out = unsafe { (self.keys.at(i).read(), self.vals.at(i).read()) }
+            self.vacate(i)
+            if self.len == 0 { self.reset_ctrl() }
+            Some(out)
+        }
+
+        // Marks every slot empty (no entry is left).
+        fn reset_ctrl(self: &mut Self) void {
+            for g in 0..(self.cap >> 3) {
+                // SAFETY: `g < cap / 8`.
+                unsafe { self.ctrl.at(g).write(GROUP_EMPTY) }
+            }
+            self.tombs = 0
+        }
+
+        /// Removes every entry (disposing each key and value).
+        pub fn clear(self: &mut Self) void {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error("Map.clear() would discard linear keys or values; remove() them or drain() the map")
+            }
+            for i in 0..self.cap {
+                if self.full(i) {
+                    // SAFETY: slot `i` is full; key and value move out once.
+                    mem.dispose(K, unsafe { self.keys.at(i).read() })
+                    mem.dispose(V, unsafe { self.vals.at(i).read() })
+                }
+            }
+            self.len = 0
+            self.reset_ctrl()
+        }
+
+        /// Disposes every key and value, then frees the table.
+        pub fn deinit(self: Self) void {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error("Map.deinit() would discard linear keys or values; give them deinit(self: Self) void and DISPOSABLE = true, or drain() the map, then free_empty() the marker it ends with")
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        fn release(self: Self) void {
+            let Self { ctrl, keys, vals, cap: _, len: _, tombs: _, alloc } = self
+            ctrl.free(alloc)
+            keys.free(alloc)
+            vals.free(alloc)
+        }
+
+        fn drain_take(self: &mut Self, at: usize) ?((K, V), usize) {
+            var i = at
+            while i < self.cap {
+                if self.full(i) {
+                    // SAFETY: slot `i` is full; key and value move out once.
+                    let out = unsafe { (self.keys.at(i).read(), self.vals.at(i).read()) }
+                    self.vacate(i)
+                    return Some((out, i +% 1))  // i < cap
+                }
+                i = i +% 1  // i < cap
+            }
+            None
+        }
+
+        /// Consumes the map: every `(key, value)` in slot order, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Map(K, V), (K, V)) {
+            DrainOf(Map(K, V), (K, V)) { c: self, at: 0 }
+        }
+
+        pub fn drain_each(self: Self, f: fn((K, V)) void) EmptyOf(Map(K, V)) {
+            const S = StepOf(Map(K, V), (K, V))
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Borrows every entry.
+        pub fn iter(self: &Self) MapIter(K, V) { MapIter(K, V) { m: self, i: 0 } }
+        /// Borrows every entry, the values mutably.
+        pub fn iter_mut(self: &mut Self) MapIterMut(K, V) { MapIterMut(K, V) { m: self, i: 0 } }
+        /// Borrows every key.
+        pub fn keys(self: &Self) MapKeys(K, V) { MapKeys(K, V) { m: self, i: 0 } }
+        /// Borrows every value.
+        pub fn values(self: &Self) MapValues(K, V) { MapValues(K, V) { m: self, i: 0 } }
+        /// Borrows every value mutably.
+        pub fn values_mut(self: &mut Self) MapValuesMut(K, V) { MapValuesMut(K, V) { m: self, i: 0 } }
+
+        // The next full slot at or after `from`.
+        fn next_full(self: &Self, from: usize) ?usize {
+            var i = from
+            while i < self.cap {
+                if self.full(i) { return Some(i) }
+                i = i +% 1  // i < cap
+            }
+            None
+        }
+    }
+}
+
+fn MapIter(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(&K, &V) {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full.
+            Some(unsafe { (&*self.m.keys.at(s), &*self.m.vals.at(s)) })
+        }
+    }
+}
+
+fn MapIterMut(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &mut Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(&K, &mut V) {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full; each slot is handed out once.
+            Some(unsafe { (&*self.m.keys.at(s), &mut *self.m.vals.at(s)) })
+        }
+    }
+}
+
+fn MapKeys(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&K {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full.
+            Some(unsafe { &*self.m.keys.at(s) })
+        }
+    }
+}
+
+fn MapValues(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&V {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full.
+            Some(unsafe { &*self.m.vals.at(s) })
+        }
+    }
+}
+
+fn MapValuesMut(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &mut Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&mut V {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full; each slot is handed out once.
+            Some(unsafe { &mut *self.m.vals.at(s) })
+        }
+    }
+}
+
+/// A hash set: a `Map(T, void)`.
+pub fn Set(comptime T: type) type {
+    comptime if not hashable(T) { @compile_error(comptime { key_message(T) }) }
+    return linear struct {
+        m: Map(T, void),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Iter = MapKeys(T, void)
+        pub const Drain = DrainOf(Set(T), T)
+        pub const Step = StepOf(Set(T), T)
+        pub const Empty = EmptyOf(Set(T))
+
+        pub fn init(alloc: Allocator) Self { Self { m: Map(T, void).init(alloc), alloc: alloc } }
+
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            let m = Map(T, void).with_capacity(alloc, n)?
+            Ok(Self { m: m, alloc: alloc })
+        }
+
+        pub fn len(self: &Self) usize { self.m.len }
+        pub fn capacity(self: &Self) usize { self.m.cap }
+        pub fn is_empty(self: &Self) bool { self.m.len == 0 }
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void { self.m.reserve(n) }
+        pub fn contains(self: &Self, x: &T) bool { self.m.contains(x) }
+
+        /// Adds `x`; an element already present hands `x` back in
+        /// `Ok(Some(x))`, a failure with the error.
+        pub fn try_insert(self: &mut Self, x: T) (AllocError, T)!?T {
+            match self.m.try_insert(x, {}) {
+                Ok(Some(kv)) => {
+                    let (k, _) = kv
+                    Ok(Some(k))
+                },
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    let (err, k, _) = e
+                    Err((err, k))
+                },
+            }
+        }
+
+        /// Adds `x`: true when it was new; false (with `x` disposed) when
+        /// it was present; on failure `x` is disposed.
+        pub fn insert(self: &mut Self, x: T) AllocError!bool {
+            comptime if not mem.disposable(T) {
+                @compile_error("Set.insert() cannot destroy a T it does not store; use try_insert(), which hands it back")
+            }
+            match self.try_insert(x) {
+                Ok(Some(back)) => {
+                    mem.dispose(T, back)
+                    Ok(false)
+                },
+                Ok(None) => Ok(true),
+                Err(e) => {
+                    let (err, back) = e
+                    mem.dispose(T, back)
+                    Err(err)
+                },
+            }
+        }
+
+        /// Removes and returns the element equal to `x`.
+        pub fn remove(self: &mut Self, x: &T) ?T {
+            let kv = self.m.remove(x) ?? return None
+            let (k, _) = kv
+            Some(k)
+        }
+
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Set.clear() would discard linear elements; remove() them or drain() the set")
+            }
+            self.m.clear()
+        }
+
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Set.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the set, then free_empty() the marker it ends with")
+            }
+            let Self { m, alloc: _ } = self
+            m.deinit()
+        }
+
+        fn release(self: Self) void {
+            let Self { m, alloc: _ } = self
+            m.release()
+        }
+
+        fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let kva = self.m.drain_take(at) ?? return None
+            let (kv, next) = kva
+            let (k, _) = kv
+            Some((k, next))
+        }
+
+        /// Consumes the set: every element in slot order, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Set(T), T) { DrainOf(Set(T), T) { c: self, at: 0 } }
+
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(Set(T)) {
+            const S = StepOf(Set(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Borrows every element.
+        pub fn iter(self: &Self) MapKeys(T, void) { self.m.keys() }
+    }
+}
+
+test "deque ring and growth" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var q = Deque(u32).init(gpa.allocator())
+    let r = deque_worker(&mut q)
+    q.deinit()
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn deque_worker(q: &mut Deque(u32)) !void {
+    for i in 0..6 { q.push_back(i as u32)? }
+    testing.expect((q.pop_front() ?? 9) == 0)?
+    q.push_front(7)?
+    testing.expect(q.len() == 6 and q.capacity() == 8)?
+    testing.expect(*(q.front() ?? &0) == 7 and *(q.back() ?? &0) == 5)?
+    testing.expect((q.pop_back() ?? 0) == 5 and q.get(9).is_none())?
+    Ok({})
+}
+
+test "slab keys and generation retirement" {
+    var s = Slab(u32).init(heap.page())
+    let r = slab_worker(&mut s)
+    s.deinit()
+    r?
+}
+
+fn slab_worker(s: &mut Slab(u32)) !void {
+    let a = s.insert(1)?
+    testing.expect(*(s.get(a) ?? &0) == 1)?
+    // Force the slot to its last generation: removing it retires the slot.
+    // SAFETY: slot 0 exists (`a` names it).
+    unsafe { s.gens.at(0).write(u32.MAX) }
+    let k = SlabKey(u32) { index: 0, gen: u32.MAX }
+    testing.expect((s.remove(k) ?? 0) == 1 and s.len() == 0)?
+    let b = s.insert(2)?
+    testing.expect(b.index == 1 and not s.contains(k) and not s.contains(a))?
+    let _ = s.remove(b)
+    let c = s.insert(3)?
+    testing.expect(c.index == 1 and c.gen == 1 and s.get(b).is_none())?
+    Ok({})
+}
+
+test "priority queue order" {
+    var q = PriorityQueue(i32).init(heap.page())
+    let r = pq_worker(&mut q)
+    q.deinit()
+    r?
+}
+
+fn pq_worker(q: &mut PriorityQueue(i32)) !void {
+    let xs: [7]i32 = [4, -1, 9, 0, 4, 2, -5]
+    for x in xs { q.push(x)? }
+    testing.expect(*(q.peek() ?? &0) == -5)?
+    var last: i32 = -100
+    while q.len() > 0 {
+        let x = q.pop() ?? 0
+        testing.expect(x >= last)?
+        last = x
+    }
+    Ok({})
+}
+
+test "map and set" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var m = Map(u64, u64).init(gpa.allocator())
+    var st = Set(u8).init(gpa.allocator())
+    let r = map_worker(&mut m, &mut st)
+    m.deinit()
+    st.deinit()
+    match r {
+        Ok(_) => testing.expect_no_leaks(gpa),
+        Err(e) => {
+            let _ = gpa.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn map_worker(m: &mut Map(u64, u64), st: &mut Set(u8)) !void {
+    for i in 0..100 { let _ = m.insert(i as u64, (i as u64) *% 3)? }
+    testing.expect(m.len() == 100 and *(m.get(&42) ?? &0) == 126)?
+    for i in 0..50 { let _ = m.remove(&(i as u64)) }
+    testing.expect(m.len() == 50 and not m.contains(&3) and m.contains(&99))?
+    let e = m.entry(500, 1)?
+    *e = *e +% 1
+    testing.expect(*(m.get(&500) ?? &0) == 2)?
+    testing.expect(st.insert(1)? and not st.insert(1)?)?
+    testing.expect((st.remove(&1) ?? 0) == 1 and st.is_empty())?
+    Ok({})
+}
+
+test "hash_key known answers" {
+    let k: u32 = 7
+    testing.expect(hash_key(u32, &k) == fmix64(0x3a694c0211ee4a13))?
+    let w: []u8 = "abc"
+    let v: []u8 = "abc"
+    testing.expect(hash_key([]u8, &w) == hash_key([]u8, &v) and keys_equal([]u8, &w, &v))?
+    let a: [2]u8 = [1, 2]
+    let b: [2]u8 = [1, 3]
+    testing.expect(not keys_equal([2]u8, &a, &b))?
+    testing.expect(comptime { hashable(u64) and hashable([]u8) and not hashable(f64) and not hashable(*u8) })?
+    testing.expect(comptime { orderable(u8) and orderable(bool) and not orderable(f32) })?
+}
+
+test "drain hands every element out, then frees" {
+    var gpa = heap.Gpa.init(heap.page())?
+    var xs = List(u32).init(gpa.allocator())
+    let pushed = drain_fill(&mut xs)
+    var sum: u32 = 0
+    let e = for x in xs.drain() { sum = sum +% x }
+    e.free_empty()
+    let empty = List(u32).init(gpa.allocator())
+    let none = for _ in empty.drain() { sum = sum +% 1000 }
+    none.free_empty()
+    match pushed {
+        Ok(_) => {},
+        Err(e) => {
+            let _ = gpa.deinit()
+            return Err(e)
+        },
+    }
+    if sum != 6 {
+        let _ = gpa.deinit()
+        return Err(testing.fail("drained sum"))
+    }
+    testing.expect_no_leaks(gpa)
+}
+
+fn drain_fill(xs: &mut List(u32)) !void {
+    xs.push(1)?
+    xs.push(2)?
+    xs.push(3)?
+    Ok({})
+}

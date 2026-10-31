@@ -732,12 +732,15 @@ class Discard:
 class Destructure:
     """``variant`` >= 0 for an enum place: the variant it holds.
     ``wild_spans`` maps a field index of ``place`` to the ``_`` sub-pattern
-    that leaves it (where L006 for a linear part under it is reported)."""
+    that leaves it (where L006 for a linear part under it is reported).
+    ``drain_item``: a drain ``for``'s ``(element, rest)`` (``_`` is the loop
+    variable, decisions D-246)."""
 
     place: Place
     span: Span | None = None
     variant: int = -1
     wild_spans: dict[int, Span] = field(default_factory=dict)
+    drain_item: bool = False
 
 
 @dataclass(eq=False)

@@ -1,0 +1,151 @@
+// std.collections.Deque (phase 5d, decisions D-241): pushes and pops at
+// both ends across a wrap-around and a growth (capacity stays a power of
+// two), indexed access, `iter_mut`, `try_push_front` handing a ticket back
+// on an exhausted FixedBuffer, a growth failing at the allocator's k-th
+// call with the deque unchanged, plain `push_back` disposing a `Box(u32)`
+// it cannot store, and a drain front to back.
+// expect-output:
+// ring: 3 2 1 10 11 12 len 6 cap 8
+// pops: 3 12 len 4
+// get: 2 10 none
+// mut: 4 22
+// fixed: back 7
+// kth: len 4 cap 4 front 0 back 3, then len 5 cap 8
+// boxes: live 0
+// drain: 1 2 3 empty
+// gpa: ok
+
+import std.collections.Deque
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+// An allocator over a Gpa that refuses its `fail_at`-th call (counting
+// from 1; 0 never fails) and counts every call.
+const Counts = struct { calls: u32, fail_at: u32 }
+const Failing = struct {
+    counts: *mut Counts,
+    inner: &heap.Gpa,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        let n = unsafe { (*self.counts).calls } +% 1
+        unsafe { (*self.counts).calls = n }
+        if n == unsafe { (*self.counts).fail_at } { return Err(AllocError.OutOfMemory) }
+        self.inner.alloc_bytes(size, align)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe { self.inner.free_bytes(p, size, align) }
+    }
+}
+
+fn err_name(e: AllocError) *u8 {
+    match e { AllocError.OutOfMemory => "OutOfMemory".ptr }
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+fn ring(q: &mut Deque(u32)) AllocError!void {
+    q.push_back(10)?
+    q.push_back(11)?
+    q.push_front(1)?
+    q.push_front(2)?
+    q.push_back(12)?
+    q.push_front(3)?
+    for x in q.iter() { unsafe { printf("%s%u".ptr, if *x == 3 { "ring: ".ptr } else { " ".ptr }, *x) } }
+    unsafe { printf(" len %zu cap %zu\n".ptr, q.len(), q.capacity()) }
+    let a = q.pop_front() ?? 0
+    let z = q.pop_back() ?? 0
+    unsafe { printf("pops: %u %u len %zu\n".ptr, a, z, q.len()) }
+    let g0 = *(q.get(0) ?? &0)
+    let g2 = *(q.get(2) ?? &0)
+    let g9 = if q.get(9).is_none() { "none".ptr } else { "some".ptr }
+    unsafe { printf("get: %u %u %s\n".ptr, g0, g2, g9) }
+    for x in q.iter_mut() { *x = *x *% 2 }
+    let f = *(q.front() ?? &0)
+    let bk = *(q.back() ?? &0)
+    unsafe { printf("mut: %u %u\n".ptr, f, bk) }
+    Ok({})
+}
+
+fn fixed() void {
+    var none: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut none)
+    var q = Deque(Ticket).init(fb.allocator())
+    let back = match q.try_push_front(Ticket { id: 7 }) { Ok(_) => 0, Err((_, t)) => t.redeem() }
+    unsafe { printf("fixed: back %u\n".ptr, back) }
+    let e = for t in q.drain() { let _ = t.redeem() }
+    e.free_empty()
+}
+
+fn kth(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 2 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    var q = Deque(u64).init(a)
+    var k: u64 = 0
+    while k < 4 {
+        match q.push_back(k) { Ok(_) => {}, Err(_) => {} }
+        k += 1
+    }
+    match q.push_front(9) { Ok(_) => {}, Err(_) => {} }
+    let fr = *(q.front() ?? &99)
+    let bk = *(q.back() ?? &99)
+    unsafe { printf("kth: len %zu cap %zu front %u back %u".ptr, q.len(), q.capacity(), fr, bk) }
+    match q.push_front(9) { Ok(_) => {}, Err(_) => {} }
+    unsafe { printf(", then len %zu cap %zu\n".ptr, q.len(), q.capacity()) }
+    q.deinit()
+}
+
+fn boxes(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 2 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    let before = g.stats().live_allocations
+    var q = Deque(mem.Box(u32)).init(a)
+    match mem.Box(u32).new(a, 5) {
+        Ok(bx) => { match q.push_back(bx) { Ok(_) => {}, Err(_) => {} } },
+        Err(_) => {},
+    }
+    unsafe { printf("boxes: live %zu\n".ptr, g.stats().live_allocations -% before) }
+    q.deinit()
+}
+
+fn show(x: u32) void {}
+
+fn drained(a: Allocator) void {
+    var q = Deque(u32).init(a)
+    match q.push_back(2) { Ok(_) => {}, Err(_) => {} }
+    match q.push_back(3) { Ok(_) => {}, Err(_) => {} }
+    match q.push_front(1) { Ok(_) => {}, Err(_) => {} }
+    unsafe { printf("drain:".ptr) }
+    let e = for x in q.drain() { unsafe { printf(" %u".ptr, x) } }
+    unsafe { printf(" empty\n".ptr) }
+    e.free_empty()
+}
+
+pub fn main() i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    var q = match Deque(u32).with_capacity(gpa.allocator(), 3) { Ok(x) => x, Err(_) => Deque(u32).init(gpa.allocator()) }
+    match ring(&mut q) { Ok(_) => {}, Err(_) => {} }
+    q.deinit()
+    fixed()
+    kth(&gpa)
+    boxes(&gpa)
+    drained(gpa.allocator())
+    match gpa.deinit() {
+        Ok(_) => unsafe { printf("gpa: ok\n".ptr) },
+        Err(_) => unsafe { printf("gpa: leaked\n".ptr) },
+    }
+    0
+}

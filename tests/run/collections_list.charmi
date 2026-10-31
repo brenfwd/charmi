@@ -1,0 +1,260 @@
+// std.collections.List (phase 5d, decisions D-241): the basic API, the
+// plain / `try_` ownership pairs, out-of-range access, allocation failure
+// at the first allocation and at a growth (a tiny FixedBuffer, and an
+// allocator that fails its k-th call), `with_capacity(usize.MAX)` without
+// calling the allocator, 1,000,000 pushes onto a `List(void)`, and the Gpa
+// back at zero live allocations.
+// expect-output:
+// basic: len 10 cap 16 first 0 last 9 sum 45
+// edit: 100 0 9 1 true false 7
+// slices: 5 28
+// range: none none err err none
+// clone: 3 1 3 cap 3
+// from_slice: 4 cap 4
+// fixed: first OutOfMemory len 0, push ok 3, growth OutOfMemory len 4 cap 4
+// try_push: back 7 len 0
+// kth: calls 1, growth fails at call 2: len 4 cap 4, next ok len 5
+// boxes: refused live 0, try back 11
+// huge: OutOfMemory calls 0
+// void: 1000000 cap 18446744073709551615 calls 0
+// gpa: ok
+
+import std.collections.List
+import std.collections.CollectionError
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+// An allocator over a Gpa that refuses its `fail_at`-th call (counting
+// from 1; 0 never fails) and counts every call.
+const Counts = struct { calls: u32, fail_at: u32 }
+const Failing = struct {
+    counts: *mut Counts,
+    inner: &heap.Gpa,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        let n = unsafe { (*self.counts).calls } +% 1
+        unsafe { (*self.counts).calls = n }
+        if n == unsafe { (*self.counts).fail_at } { return Err(AllocError.OutOfMemory) }
+        self.inner.alloc_bytes(size, align)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe { self.inner.free_bytes(p, size, align) }
+    }
+}
+
+fn err_name(e: AllocError) *u8 {
+    match e { AllocError.OutOfMemory => "OutOfMemory".ptr }
+}
+
+fn b(x: bool) *u8 { if x { "true".ptr } else { "false".ptr } }
+
+fn basic(xs: &mut List(u32)) AllocError!void {
+    for i in 0..10 { xs.push(i as u32)? }
+    var sum: u32 = 0
+    for x in xs.iter() { sum = sum +% *x }
+    let first = *(xs.first() ?? &99)
+    let last = *(xs.last() ?? &99)
+    unsafe { printf("basic: len %zu cap %zu first %u last %u sum %u\n".ptr, xs.len(), xs.capacity(), first, last, sum) }
+    Ok({})
+}
+
+fn edit(xs: &mut List(u32)) void {
+    match xs.insert(0, 100) { Ok(_) => {}, Err(_) => {} }
+    let a = xs.remove(0) ?? 0
+    let c = xs.swap_remove(0) ?? 99
+    let d = *(xs.first() ?? &99)
+    let old = match xs.replace(1, 7) { Ok(o) => o, Err(_) => 99 }
+    let s1 = xs.swap(0, 1)
+    let s2 = xs.swap(0, 99)
+    let f = *(xs.first() ?? &99)
+    unsafe { printf("edit: %u %u %u %u %s %s %u\n".ptr, a, c, d, old, b(s1), b(s2), f) }
+}
+
+fn slices(xs: &mut List(u32)) void {
+    xs.truncate(5)
+    let m = xs.as_mut_slice()
+    if m.len > 0 { m[0] = 10 }
+    var sum: u32 = 0
+    for x in xs.as_slice() { sum = sum +% x }
+    unsafe { printf("slices: %zu %u\n".ptr, xs.len(), sum) }
+}
+
+fn range(xs: &mut List(u32)) void {
+    let g = if xs.get(5).is_none() { "none".ptr } else { "some".ptr }
+    let r = if xs.remove(5).is_none() { "none".ptr } else { "some".ptr }
+    let i = match xs.insert(9, 1) { Ok(_) => "ok".ptr, Err(CollectionError.OutOfRange) => "err".ptr, Err(_) => "oom".ptr }
+    let p = match xs.replace(5, 1) { Ok(_) => "ok".ptr, Err(_) => "err".ptr }
+    let m = if xs.get_mut(5).is_none() { "none".ptr } else { "some".ptr }
+    unsafe { printf("range: %s %s %s %s %s\n".ptr, g, r, i, p, m) }
+}
+
+fn cloning(a: Allocator) AllocError!void {
+    var xs = List(u32).init(a)
+    let r = clone_worker(&mut xs)
+    xs.deinit()
+    r
+}
+
+// Phase 5.1 errdefer: the owner above releases `xs`; this worker uses `?`.
+fn clone_worker(xs: &mut List(u32)) AllocError!void {
+    let src: [3]u32 = [3, 2, 1]
+    xs.extend_from_slice(&src)?
+    let c = xs.clone()?
+    // The clone borrows only the allocator, not `xs` (decisions D-241 (b)).
+    match xs.push(4) { Ok(_) => {}, Err(_) => {} }
+    let n = c.len()
+    let second = *(c.get(2) ?? &0)
+    let first = *(c.first() ?? &0)
+    let cap = c.capacity()
+    c.deinit()
+    unsafe { printf("clone: %zu %u %u cap %zu\n".ptr, n, second, first, cap) }
+    Ok({})
+}
+
+// A function may return a list made from its allocator parameter: the
+// list is a view of the allocator (the single-parameter view rule).
+fn make(alloc: Allocator) List(u8) {
+    List(u8).init(alloc)
+}
+
+fn from_slice(a: Allocator) AllocError!void {
+    let src: [4]u32 = [1, 2, 3, 4]
+    let xs = List(u32).from_slice(a, &src)?
+    unsafe { printf("from_slice: %zu cap %zu\n".ptr, xs.len(), xs.capacity()) }
+    xs.deinit()
+    make(a).deinit()
+    Ok({})
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+fn fixed() void {
+    var none: [8]u8 = [0u8] ** 8
+    var fb0 = heap.FixedBuffer.init(&mut none)
+    var xs = List(u32).init(fb0.allocator())
+    let e0 = match xs.push(1) { Ok(_) => "ok".ptr, Err(e) => err_name(e) }
+    let l0 = xs.len()
+    xs.deinit()
+    var room: [40]u8 = [0u8] ** 40
+    var fb = heap.FixedBuffer.init(&mut room)
+    var ys = List(u32).init(fb.allocator())
+    var pushed: u32 = 0
+    var k: u32 = 0
+    while k < 4 {
+        match ys.push(k) { Ok(_) => { pushed = pushed +% 1 }, Err(_) => {} }
+        k += 1
+    }
+    let e1 = match ys.push(9) { Ok(_) => "ok".ptr, Err(e) => err_name(e) }
+    unsafe { printf("fixed: first %s len %zu, push ok %u, growth %s len %zu cap %zu\n".ptr, e0, l0, pushed -% 1, e1, ys.len(), ys.capacity()) }
+    ys.deinit()
+    var t = List(Ticket).init(fb0.allocator())
+    let back = match t.try_push(Ticket { id: 7 }) { Ok(_) => 0, Err((_, x)) => x.redeem() }
+    unsafe { printf("try_push: back %u len %zu\n".ptr, back, t.len()) }
+    let e = for x in t.drain() { let _ = x.redeem() }
+    e.free_empty()
+}
+
+fn kth(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 2 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    var xs = List(u64).init(a)
+    var k: u64 = 0
+    while k < 4 {
+        match xs.push(k) { Ok(_) => {}, Err(_) => {} }
+        k += 1
+    }
+    let grows = counts.calls
+    match xs.push(4) { Ok(_) => {}, Err(_) => {} }
+    let failed = counts.calls
+    let l = xs.len()
+    let c = xs.capacity()
+    match xs.push(4) { Ok(_) => {}, Err(_) => {} }
+    unsafe { printf("kth: calls %u, growth fails at call %u: len %zu cap %zu, next ok len %zu\n".ptr, grows, failed, l, c, xs.len()) }
+    xs.deinit()
+}
+
+fn boxes(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 2 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    var xs = List(mem.Box(u32)).init(a)
+    match mem.Box(u32).new(a, 5) {
+        Ok(bx) => { match xs.push(bx) { Ok(_) => {}, Err(_) => {} } },
+        Err(_) => {},
+    }
+    let live = g.stats().live_allocations
+    var ts = List(mem.Box(u32)).init(a)
+    var back: u32 = 0
+    counts.fail_at = 4
+    match mem.Box(u32).new(a, 11) {
+        Ok(bx) => {
+            match ts.try_push(bx) {
+                Ok(_) => {},
+                Err((_, x)) => { back = x.unbox() },
+            }
+        },
+        Err(_) => {},
+    }
+    unsafe { printf("boxes: refused live %zu, try back %u\n".ptr, live, back) }
+    xs.deinit()
+    ts.deinit()
+}
+
+fn huge(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 0 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    match List(u64).with_capacity(a, usize.MAX) {
+        Ok(xs) => xs.deinit(),
+        Err(e) => unsafe { printf("huge: %s calls %u\n".ptr, err_name(e), counts.calls) },
+    }
+}
+
+fn voids(g: &heap.Gpa) void {
+    var counts = Counts { calls: 0, fail_at: 0 }
+    let f = Failing { counts: &mut counts as *mut Counts, inner: g }
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&f)) }
+    var xs = List(void).init(a)
+    var k: u32 = 0
+    while k < 1000000 {
+        match xs.push({}) { Ok(_) => {}, Err(_) => {} }
+        k += 1
+    }
+    unsafe { printf("void: %zu cap %zu calls %u\n".ptr, xs.len(), xs.capacity(), counts.calls) }
+    xs.deinit()
+}
+
+pub fn main() i32 {
+    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    var xs = List(u32).init(gpa.allocator())
+    match basic(&mut xs) { Ok(_) => {}, Err(_) => {} }
+    edit(&mut xs)
+    slices(&mut xs)
+    range(&mut xs)
+    xs.deinit()
+    match cloning(gpa.allocator()) { Ok(_) => {}, Err(_) => {} }
+    match from_slice(gpa.allocator()) { Ok(_) => {}, Err(_) => {} }
+    fixed()
+    kth(&gpa)
+    boxes(&gpa)
+    huge(&gpa)
+    voids(&gpa)
+    match gpa.deinit() {
+        Ok(_) => unsafe { printf("gpa: ok\n".ptr) },
+        Err(_) => unsafe { printf("gpa: leaked\n".ptr) },
+    }
+    0
+}

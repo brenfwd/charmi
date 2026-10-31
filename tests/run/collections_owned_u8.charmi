@@ -1,0 +1,153 @@
+// Containers of owners with `u8` elements (phase 5d, decisions D-246): a
+// value taken out of a container, or cloned from one, borrows only the
+// allocator, not the source container -- also when the elements hold
+// `u8` bytes, the same type as a FixedBuffer's buffer.  Map(u32,
+// List(u8)) and Deque(List(u8)) compile (Phase 9's packet queues), a map
+// at its 7/8 load boundary reuses a tombstone instead of rebuilding
+// (D-242), and Map.drain_each hands every entry out.
+// expect-output:
+// deque: popped 2, left 0
+// list: popped 3, left 1
+// map: len 2, removed 2, len 1
+// clone: xs 4 c 3, arr 2, made 2
+// churn: 0 allocations, len 112 cap 128
+// fb: reinsert ok 1
+// drain_each: 1 -> 2
+// gpa: ok
+
+import std.collections.*
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+fn bytes(a: mem.Allocator, n: u8) List(u8) {
+    var xs = List(u8).init(a)
+    var i: u8 = 0
+    while i < n {
+        let _ = xs.push(i)
+        i += 1
+    }
+    xs
+}
+
+fn put(m: &mut Map(u32, List(u8)), k: u32, v: List(u8)) void {
+    match m.insert(k, v) {
+        Ok(Some(old)) => old.deinit(),
+        Ok(None) => {},
+        Err(_) => {},
+    }
+}
+
+fn show(kv: (u32, u32)) void {
+    let (k, v) = kv
+    unsafe { printf("drain_each: %u -> %u\n".ptr, k, v) }
+}
+
+pub fn main() i32 {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+    let a = gpa.allocator()
+
+    var q = Deque(List(u8)).init(a)
+    let _ = q.push_back(bytes(a, 2))
+    match q.pop_front() {
+        Some(p) => {
+            let n = q.len()
+            unsafe { printf("deque: popped %zu, left %zu\n".ptr, p.len(), n) }
+            p.deinit()
+        },
+        None => {},
+    }
+    q.deinit()
+
+    var outer = List(List(u8)).init(a)
+    let _ = outer.push(bytes(a, 1))
+    let _ = outer.push(bytes(a, 3))
+    match outer.pop() {
+        Some(x) => {
+            let n = outer.len()
+            unsafe { printf("list: popped %zu, left %zu\n".ptr, x.len(), n) }
+            x.deinit()
+        },
+        None => {},
+    }
+    outer.deinit()
+
+    var m = Map(u32, List(u8)).init(a)
+    let _ = m.reserve(4)
+    put(&mut m, 1, bytes(a, 1))
+    put(&mut m, 2, bytes(a, 2))
+    let l1 = m.len()
+    match m.remove(&2) {
+        Some(kv) => {
+            let (_, v) = kv
+            unsafe { printf("map: len %zu, removed %zu, len %zu\n".ptr, l1, v.len(), m.len()) }
+            v.deinit()
+        },
+        None => {},
+    }
+    m.deinit()
+
+    var xs = bytes(a, 3)
+    var c = match xs.clone() { Ok(l) => l, Err(_) => List(u8).init(a) }
+    let _ = xs.push(9)
+    var ys = List([2]u8).init(a)
+    let _ = ys.push([1, 2])
+    var d = match ys.clone() { Ok(l) => l, Err(_) => List([2]u8).init(a) }
+    let _ = ys.push([3, 4])
+    var made = bytes(a, 2)
+    var e = match made.clone() { Ok(l) => l, Err(_) => List(u8).init(a) }
+    let _ = made.push(1)
+    unsafe { printf("clone: xs %zu c %zu, arr %zu, made %zu\n".ptr, xs.len(), c.len(), ys.len(), e.len()) }
+    xs.deinit()
+    c.deinit()
+    ys.deinit()
+    d.deinit()
+    made.deinit()
+    e.deinit()
+
+    var big = Map(u32, u32).init(a)
+    var i: u32 = 0
+    while i < 112 {
+        let _ = big.insert(i, i)
+        i += 1
+    }
+    let before = gpa.stats().total_allocations
+    var r: u32 = 0
+    while r < 1000 {
+        let k = r % 112
+        let _ = big.remove(&k)
+        let _ = big.insert(k, k)
+        r += 1
+    }
+    let after = gpa.stats().total_allocations
+    unsafe { printf("churn: %zu allocations, len %zu cap %zu\n".ptr, after -% before, big.len(), big.capacity()) }
+    big.deinit()
+
+    // A map filled until the FixedBuffer refuses: removing a key and
+    // inserting it again reuses its tombstone.
+    var room: [4096]u8 = [0] ** 4096
+    var fb = heap.FixedBuffer.init(&mut room)
+    var fm = Map(u32, u32).init(fb.allocator())
+    var j: u32 = 0
+    var full = false
+    while not full {
+        match fm.insert(j, j) { Ok(_) => { j = j +% 1 }, Err(_) => { full = true } }
+    }
+    let _ = fm.remove(&0)
+    var ok: u32 = 0
+    match fm.insert(0, 0) { Ok(_) => { ok = 1 }, Err(_) => {} }
+    unsafe { printf("fb: reinsert ok %u\n".ptr, ok) }
+    fm.deinit()
+
+    var dm = Map(u32, u32).init(a)
+    let _ = dm.insert(1, 2)
+    let em = dm.drain_each(show)
+    em.free_empty()
+
+    match gpa.deinit() {
+        Ok(_) => unsafe { printf("gpa: ok\n".ptr) },
+        Err(_) => unsafe { printf("gpa: leak\n".ptr) },
+    }
+    0
+}

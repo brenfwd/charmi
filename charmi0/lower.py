@@ -1845,7 +1845,8 @@ class FunctionLowerer:
                     self.bind_pattern(fp, place.field(i, names[i]), mode, False, access)
                 i += 1
             if mode == "value" and not (T.is_copyable(ty) and _has_variant_proj(place)):
-                self.emit(cir.Destructure(place, span, -1, wild_spans))
+                drain_item = isinstance(pat, hir.HPatTuple) and pat.drain_item
+                self.emit(cir.Destructure(place, span, -1, wild_spans, drain_item))
             return
         if isinstance(pat, hir.HPatVariant):
             k = pat.variant
@@ -2525,6 +2526,8 @@ class FunctionLowerer:
         holder with ``IterEnd`` only on the normal exit; ``break`` /
         ``return`` / ``?`` reach the holder's StorageDead while it is live
         (L001 for linear elements)."""
+        if e.kind == "iter" or e.kind == "drain":
+            return self.lower_for_protocol(e)
         kw = e.kw_span
         self.scopes.append([])
         outer = len(self.scopes) - 1
@@ -2619,6 +2622,50 @@ class FunctionLowerer:
         self.goto(exit_block, kw)
         self.b.switch_to(exit_block)
         return cir.Const(None, T.VOID)
+
+    def lower_for_protocol(self, e: hir.HFor) -> cir.Operand:
+        """An ``"iter"`` / ``"drain"`` `for` (phase 5d, decisions D-244):
+        the iterable is evaluated once into the hidden local (in a hidden
+        scope around the loop); the header runs ``e.step`` -- the `match`
+        on ``next()`` sema built, whose last arm breaks out (with the drain's
+        `Done` value) -- and loops back.  ``continue`` goes to the header,
+        ``break`` / ``return`` / ``?`` leave the hidden scope, so a drain
+        left early is L001 there."""
+        kw = e.kw_span
+        if e.iterable is None or e.hidden is None or e.step is None:
+            raise LowerError("protocol `for` without its parts")
+        self.scopes.append([])
+        outer = len(self.scopes) - 1
+        op = self.lower_operand(e.iterable)
+        if isinstance(self.fn.operand_type(op), T.NeverType):
+            self.scopes.pop()
+            return cir.Const(None, T.NEVER)
+        self.bind_local(e.hidden, cir.Use(op), e.iterable.span, e.iterable.span)
+        loc = self.fn.locals[self.local_map[e.hidden]]
+        if e.kind == "drain":
+            loc.name = "the drain"
+            loc.note = ("a drain `for` takes every element: leaving it early (`break`, `return`, `?`) keeps the "
+                        "rest of the drain alive; to keep some elements, take them with `pop()` / `remove()` "
+                        "instead, or hand each one to a function with `drain_each(f)` (decisions D-244)")
+        else:
+            loc.name = "the iterator"
+        result: int | None = None
+        if not _no_value(e.ty):
+            result = self.new_temp(e.ty, e.span)
+        header = self.b.new_block()
+        header.loop_span = kw
+        exit_block = self.b.new_block()
+        exit_block.merge_span = kw
+        self.goto(header, kw)
+        self.b.switch_to(header)
+        self.loops.append(LoopContext(e, header, exit_block, result, outer, outer + 1))
+        v = self.lower_operand(e.step)
+        self.discard_if_value(v, e.body.end_span)
+        self.goto(header, kw)
+        self.loops.pop()
+        self.b.switch_to(exit_block)
+        self.scopes.pop()
+        return self.result_operand(e.ty, result)
 
     def name_referent(self, local: int) -> None:
         """Give the hidden reference of a view or `&mut` loop the name of

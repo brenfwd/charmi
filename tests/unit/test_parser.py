@@ -1153,11 +1153,6 @@ def adjust_spec_block(section: str, code: str) -> tuple[str, list[str]]:
             end += 1
         code = "\n".join(lines[:start] + lines[end + 1 :])
         notes.append("skipped `const Handshake = packet { ... }` (raw brace-group DSL body, phase 4)")
-    if section == "9.5":
-        # `fn |e, h| ...` uses `...` as prose for an elided closure body.
-        assert code.count("fn |e, h| ...") == 1
-        code = code.replace("fn |e, h| ...", "fn |e, h| () AllocError { e }")
-        notes.append("replaced elided closure `fn |e, h| ...` with `fn |e, h| () AllocError { e }`")
     return code, notes
 
 
@@ -1208,13 +1203,13 @@ class SpecExamples(unittest.TestCase):
         assert isinstance(ret, ast.Return) and isinstance(ret.value, ast.StructType)
         st = ret.value
         self.assertTrue(st.is_linear)
-        self.assertEqual([f.name for f in st.fields], ["items", "len", "cap"])
+        self.assertEqual([f.name for f in st.fields], ["items", "len", "cap", "alloc"])
         self.assertEqual(sexp(st.fields[0].ty), "(*mut T)")
         self.assertEqual(
             [d.name for d in st.decls if isinstance(d, (ast.FnDecl, ast.ConstDecl))],
-            ["Self", "init", "push", "clear", "deinit"],
+            ["Self", "DISPOSABLE", "init", "try_push", "push", "clear", "deinit"],
         )
-        push = st.decls[2]
+        push = st.decls[3]
         assert isinstance(push, ast.FnDecl)
         self.assertEqual(sexp(push.ret), "(errunion (tuple AllocError T) void)")
         # 9.4: comptime item at module level
