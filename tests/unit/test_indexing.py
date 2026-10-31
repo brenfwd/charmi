@@ -613,6 +613,8 @@ class PerformanceTests(unittest.TestCase):
         # so its cost no longer grows with every borrow the function made
         # (it took over 200 s before); the range analysis keeps its phase-3a
         # cost per block (D-118) with the relational facts added (D-121).
+        # About 0.5 s and 2.3 s alone; 10 s, since CPU time too grows when
+        # ./ci.sh's parallel stages share the cores (5.2 s measured).
         text = indexing_function(5000)
         cprog, diags = analyze(self, text)
         self.assertFalse(diags.has_errors, diags.render("short"))
@@ -621,8 +623,8 @@ class PerformanceTests(unittest.TestCase):
         t1 = time.process_time()
         ranges.check_program(cprog, Diagnostics())
         t2 = time.process_time()
-        self.assertLess(t1 - t0, 5.0)
-        self.assertLess(t2 - t1, 5.0)
+        self.assertLess(t1 - t0, 10.0)
+        self.assertLess(t2 - t1, 10.0)
 
 
 if __name__ == "__main__":
