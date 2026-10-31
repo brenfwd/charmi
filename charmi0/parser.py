@@ -1804,6 +1804,13 @@ class Parser:
         if self.at("&"):
             amp = self.advance()
             shared = True
+            if linear:
+                # Phase 5c (decisions D-235): an owning value has no shared form.
+                self.diags.error("S001", "`linear dyn` has no shared form: `linear dyn &I` is not a type",
+                                 Span(self.src, start, amp.span.end), label="`&` after `linear dyn`",
+                                 help="a `linear dyn I` owns its box; borrow it instead -- `&ld`, or the view "
+                                      "`dyn &I(&ld)` -- or write `dyn &I` for a shared view (decisions D-235)")
+                raise ParseError()
         t = self.cur()
         iface: ast.Expr
         if t.kind == "ident":
@@ -1844,7 +1851,13 @@ class Parser:
                              Span(self.src, amp.span.start, whole.end), label="`&` before the interface",
                              help=f"borrow the argument instead: `dyn {text}(&x)` makes the view of `&x`, whose type "
                                   f"is `dyn &{text}` (decisions D-200)")
-        if len(args) != 1:
+        if len(args) != 1 and linear:
+            what = "no argument" if len(args) == 0 else f"{len(args)} arguments"
+            self.diags.error("S001", f"`linear dyn` conversion takes exactly one argument, found {what}",
+                             Span(self.src, open_tok.span.start, whole.end), label="expected one argument",
+                             help="write `linear dyn I(b)` for a `std.mem.Box(T)` `b`: the box keeps its own "
+                                  "allocator, which frees it when a consuming method runs (decisions D-236)")
+        elif len(args) != 1:
             what = "no argument" if len(args) == 0 else f"{len(args)} arguments"
             self.diags.error("S001", f"`dyn` conversion takes exactly one argument, found {what}",
                              Span(self.src, open_tok.span.start, whole.end), label="expected one argument",

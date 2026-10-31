@@ -1859,7 +1859,7 @@ class LinearPlaceTests(SemaTestCase):
 class UnsupportedTests(SemaTestCase):
     def test_later_phase_constructs_t015(self):
         self.expect("""
-            import std.io                                // <- N009
+            import std.net                               // <- N009
             const E = enum { A, B }
             fn f(x: i32) void {
                 let a = match x { _ => 1 }

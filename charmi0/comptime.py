@@ -670,6 +670,8 @@ class Evaluator:
             hir.HDynCall: self.ev_dyn_call,
             hir.HOpaque: self.ev_opaque,
             hir.HMakeView: self.ev_view,
+            hir.HMakeLinearDyn: self.ev_view,
+            hir.HLinearDynView: self.ev_view,
             hir.HCallView: self.ev_view,
             hir.HViewConst: self.ev_view,
             hir.HUpcast: self.ev_view,
@@ -3762,6 +3764,11 @@ def type_key_into(out: list[str], t: T.Type, keys: TypeKeys) -> None:
         return
     if isinstance(t, T.RangeType):
         out.append("Range(" + t.base.name + "," + str(t.lo) + "," + str(t.hi) + ")")
+        return
+    if isinstance(t, T.LinearDynType):
+        out.append("ldyn(")  # phase 5c (decisions D-235)
+        type_key_into(out, t.iface, keys)
+        out.append(")")
         return
     if isinstance(t, T.DynType):
         out.append("dyn(" if t.mut else "dyn&(")  # phase 4h (decisions D-200)

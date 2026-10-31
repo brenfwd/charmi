@@ -1155,3 +1155,64 @@ class DynViewReviewTest(unittest.TestCase):
         self.assertNotIn("free", m)
         r = self.hover("dyn Bump(&c)", 1)
         self.assertIn("free and copyable like `&T`", r)
+
+
+LINEAR_DYN = """\
+import std.heap
+import std.io
+import std.mem
+
+const Task = interface {
+    fn id(self: &Self) u32
+    fn close(self: Self) u32
+}
+
+const Job = struct {
+    n: u32,
+    pub fn id(self: &Job) u32 { self.n }
+    pub fn close(self: Job) u32 { self.n }
+}
+
+fn run(t: linear dyn Task) u32 {
+    let k = t.id()
+    k +% t.close()
+}
+
+pub fn main() void {
+    match mem.Box(Job).new(heap.page(), Job { n: 1 }) {
+        Ok(b) => { let _ = run(linear dyn Task(b)) },
+        Err(_) => {},
+    }
+}
+"""
+
+
+class LinearDynTest(unittest.TestCase):
+    """Phase 5c (decisions D-235..D-238): names inside `linear dyn I` types
+    and conversions are indexed; sema's conversions and consuming calls are
+    linked for hovers."""
+
+    def setUp(self):
+        self.a = analysis.analyze("ld.charmi", LINEAR_DYN)
+        self.idx = index.build_index(self.a)
+
+    def test_names_inside_linear_dyn_are_references(self):
+        self.assertEqual(self.idx.errors, [])
+        t = self.idx.module_scope["Task"]
+        for needle in ("Task) u32", "Task(b)"):
+            o = self.idx.occurrence_at(LINEAR_DYN.index(needle))
+            assert o is not None, needle
+            self.assertIs(o.defn, t, needle)
+        o2 = self.idx.occurrence_at(LINEAR_DYN.index("b)) },"))
+        assert o2 is not None
+        self.assertEqual(o2.defn.name, "b")
+
+    def test_uses_are_recorded(self):
+        conv = LINEAR_DYN.index("linear dyn Task(b)")
+        found = [k for k in self.idx.ldyn_uses if k[0] == conv]
+        self.assertEqual(len(found), 1)
+        call = LINEAR_DYN.index("close()")
+        self.assertEqual(self.idx.ldyn_uses[(call, call + 5)][2], "close")
+        t = [d for d in self.idx.locals if d.name == "t"]
+        self.assertEqual(len(t), 1)
+        self.assertEqual(self.idx.view_of(t[0]), "linear")

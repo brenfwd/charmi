@@ -365,6 +365,14 @@ class HProgram:
     # sema checked -- (the span, the view type, the erased concrete type or
     # None for an upcast / a call, the member's signature text or "").
     view_uses: list[tuple[Span, Type, Type | None, str]] = field(default_factory=list)
+    # Phase 5c (decisions D-235..D-238), for tools: each `linear dyn`
+    # conversion (span, the `linear dyn` type, the erased `Box(T)`, "") and
+    # consuming call (the member's name span, the type, None, the member).
+    ldyn_uses: list[tuple[Span, Type, Type | None, str]] = field(default_factory=list)
+    # For tools (phase 5c): each use of an interface member sema resolved
+    # (the name, the ``types.InterfaceType``, the member's name), so the
+    # language server links a member of another module's interface.
+    iface_uses: list[tuple[Span, object, str]] = field(default_factory=list)
     # Phase 4i (decisions D-208), for tools: each name sema resolved in an
     # untaken `comptime if` branch (or a `comptime for` body with no
     # iteration), which has no HIR -- (its span, what it names: a
@@ -1123,6 +1131,12 @@ class HVTable:
     const_names: list[str] = field(default_factory=list)
     embeds: list["HVTable"] = field(default_factory=list)
     complete: bool = False
+    # Phase 5c (decisions D-237): the consuming entries of a type some
+    # `linear dyn I(b)` converts, one per `ViewLayout.consumers` member
+    # (generated functions), appended after the embedded-table pointers.
+    consumers: list["HFunction"] = field(default_factory=list)
+    consumer_names: list[str] = field(default_factory=list)
+    has_consumers: bool = False
 
 
 @dataclass(eq=False)
@@ -1135,6 +1149,22 @@ class HMakeView(HExpr):
 
     ref: HExpr
     table: HVTable | None
+
+
+@dataclass(eq=False)
+class HMakeLinearDyn(HMakeView):
+    """``linear dyn I(b)`` (spec 3.5; phase 5c, decisions D-235..D-237):
+    the ``types.LinearDynType`` ``ty`` made by moving the ``std.mem.Box(T)``
+    value ``ref`` (not a reference here) and pairing its words with
+    ``table``, ``T``'s table for ``I`` with its consuming slots."""
+
+
+@dataclass(eq=False)
+class HLinearDynView(HMakeView):
+    """The view ``ty`` (``dyn I`` / ``dyn &I``) of the value a ``linear
+    dyn I`` owns, made from the reference ``ref`` to it (``&ld`` /
+    ``&mut ld``; phase 5c): its data pointer and its own table pointer
+    (``table`` is None).  It borrows ``ld`` like any view of ``&ld``."""
 
 
 @dataclass(eq=False)
@@ -1156,6 +1186,10 @@ class HCallView(HExpr):
     mut: bool
     params: list[Type] = field(default_factory=list)
     is_unsafe: bool = False
+    # Phase 5c (decisions D-237): a consuming call through a `linear dyn`
+    # (``view`` is the moved ``linear dyn`` value, ``slot`` its consuming
+    # slot, ``ViewLayout.consumers`` order).
+    consumes: bool = False
 
 
 @dataclass(eq=False)

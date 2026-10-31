@@ -232,6 +232,10 @@ class Index:
         # name) -> (the view type, the erased concrete type or None, what it
         # borrows / the member's signature).
         self.view_uses: dict[tuple[int, int], tuple[object, object, str]] = {}
+        # Phase 5c (decisions D-235..D-238): `linear dyn` conversions and
+        # consuming calls, by span: (the type, the erased `Box(T)` or None,
+        # the consumed member or "").
+        self.ldyn_uses: dict[tuple[int, int], tuple[object, object, str]] = {}
         # With HIR (phase 4i, ``hir.HProgram.untaken_uses``, decisions
         # D-208): the spans of the names sema resolved in untaken `comptime
         # if` branches (and `comptime for` bodies with no iteration), which
@@ -593,14 +597,20 @@ class Index:
             ht = ht.pointee
         if isinstance(ht, T.DynType):
             return "mut" if ht.mut else "shared"
+        if isinstance(ht, T.LinearDynType):
+            return "linear"  # phase 5c: every member, the consuming ones marked
         te = d.type_expr
         while isinstance(te, A.Paren) or (isinstance(te, A.Unary) and te.op in ("&", "&mut")):
             te = te.inner if isinstance(te, A.Paren) else te.operand
         if isinstance(te, A.DynType):
+            if te.linear:
+                return "linear"
             return "shared" if te.shared else "mut"
         ie = d.init_expr
         while isinstance(ie, A.Paren):
             ie = ie.inner
+        if isinstance(ie, A.DynConvert) and ie.linear:
+            return "linear"
         if isinstance(ie, A.DynConvert):
             arg = ie.arg
             if isinstance(arg, A.Unary) and arg.op == "&":
@@ -1750,6 +1760,25 @@ class HirLinker:
             vspan, vty, concrete, text = entry
             if self.own(vspan) and (vspan.start, vspan.end) not in self.idx.view_uses:
                 self.idx.view_uses[(vspan.start, vspan.end)] = (vty, concrete, text)
+        for entry in list(getattr(self.hprog, "iface_uses", []) or []):
+            # A member of another module's interface used here (`w.write_all`
+            # through a `dyn io.Writer`; phase 5c): linked to its declaration.
+            uspan, uit, uname = entry
+            if not self.own(uspan) or (uspan.start, uspan.end, "name") in self.idx.occ:
+                continue
+            um = uit.member(uname) if isinstance(uit, T.InterfaceType) else None
+            udecl = getattr(um, "decl", None)
+            ustart = getattr(udecl, "name_span", None)
+            if ustart is None or self.own(ustart):
+                continue
+            ukind = "method" if isinstance(udecl, A.FnDecl) else "assoc_const"
+            ud = self.idx.external(ukind, uname, ustart)
+            if ud is not None:
+                self.idx.add_occ(uspan.start, uspan.end, ud, False, "name", "hir")
+        for entry in list(getattr(self.hprog, "ldyn_uses", []) or []):
+            lspan, lty, boxed, member = entry
+            if self.own(lspan) and (lspan.start, lspan.end) not in self.idx.ldyn_uses:
+                self.idx.ldyn_uses[(lspan.start, lspan.end)] = (lty, boxed, member)
         for entry in list(getattr(self.hprog, "member_uses", []) or []):
             # `Box(u8).K`: the constant of the constructor's `struct`
             # (decisions D-153).

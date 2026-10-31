@@ -17,7 +17,9 @@ language of this repository:
   capture lists, `linear struct`/`enum`/`union`, `interface`
   (`storage.type.interface`, phase 4g), `dyn` views (`storage.modifier.dyn`,
   phase 4h: `dyn Writer`, `dyn &Shape` with the `&` as the borrow operator,
-  `dyn Writer(&mut f)`, `linear dyn I`), `comptime`, `unsafe`,
+  `dyn Writer(&mut f)`, `linear dyn I` -- phase 5c: also in every type
+  position, `t: linear dyn Task`, `[2]linear dyn Task`, `?linear dyn Task`,
+  a result type), `comptime`, `unsafe`,
   `quote` splices (spec §6.4: `$x` and path splices `$f.name` / `$p.0`
   scoped `keyword.operator.splice` + `variable.other.splice`, a repetition's
   `$(` and closing `)*` both `keyword.operator.splice`, `$$` an escape;
@@ -204,7 +206,8 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   file per token class (comments, keywords, numbers, strings, operators,
   types, functions, builtins, comptime/unsafe/quote, raw brace groups
   (`macros.charmi`), packages and imports, interfaces (`interfaces.charmi`),
-  `dyn` views (`dyn.charmi`), invalid tokens).
+  `dyn` views (`dyn.charmi`), `linear dyn` types (`linear-dyn.charmi`),
+  invalid tokens).
 * `test/grammar/spec/` holds every Charmi code block of `docs/spec.md`
   (extracted by `bun run spec-examples`; the EBNF, CIR sketch and directory
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.

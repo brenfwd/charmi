@@ -958,6 +958,9 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     if ref is not None:
         md = topic_hover(idx, ref)
         return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(ref[0], ref[1])}
+    lconv = ldyn_conversion_at(idx, offset)
+    if lconv is not None:
+        return {"contents": {"kind": "markdown", "value": lconv[2]}, "range": li.range_of(lconv[0], lconv[1])}
     conv = view_conversion_at(idx, offset)
     if conv is not None:
         return {"contents": {"kind": "markdown", "value": conv[2]}, "range": li.range_of(conv[0], conv[1])}
@@ -994,6 +997,11 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
             if (o.start, o.end) in idx.untaken_spans:
                 # Name-resolved but not type-checked (phase 4i, D-208).
                 notes = ["untaken `comptime if` branch: not type-checked"] + notes
+            lu = idx.ldyn_uses.get((o.start, o.end))
+            if lu is not None and lu[2] != "":
+                # A consuming call through a `linear dyn` (phase 5c, D-238).
+                notes = ["consumes `" + receiver_text(idx, o.start) + "`: unboxes through the function table of `"
+                         + str(lu[0]) + "`"] + notes
             vu = idx.view_uses.get((o.start, o.end))
             if vu is not None:
                 # A member used through a view (phase 4h, decisions D-204).
@@ -1044,6 +1052,45 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
                 ts = " / ".join(type_str(t) or str(t) for t in per[:MAX_SHOWN_ITERATIONS])
             md = hover_markdown(ts, notes, None)
             return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(s, e)}
+    return None
+
+
+def receiver_text(idx: Index, name_start: int) -> str:
+    """The identifier before the ``.`` that precedes ``name_start`` (``t``
+    of ``t.close()``), else "the value"."""
+    j = name_start - 1
+    while j >= 0 and idx.text[j] in " \t":
+        j -= 1
+    if j < 0 or idx.text[j] != ".":
+        return "the value"
+    j -= 1
+    end = j + 1
+    while j >= 0 and (idx.text[j].isalnum() or idx.text[j] == "_"):
+        j -= 1
+    if end - (j + 1) <= 0:
+        return "the value"
+    return idx.text[j + 1:end]
+
+
+def ldyn_conversion_at(idx: Index, offset: int) -> tuple[int, int, str] | None:
+    """On the `linear` keyword of a `linear dyn I(b)` sema checked (phase
+    5c): the type, the erased `Box(T)` and the members that consume it."""
+    for key in idx.ldyn_uses:
+        lty, boxed, member = idx.ldyn_uses[key]
+        s, e = key
+        if member != "" or not (s <= offset <= s + 6) or not idx.text.startswith("linear", s):
+            continue
+        notes: list[str] = []
+        if boxed is not None:
+            notes.append("owns the erased `" + str(boxed) + "`")
+        it = getattr(lty, "iface", None)
+        lay = getattr(it, "view_layout", None)
+        cons = list(getattr(lay, "consumers", []) or [])
+        if len(cons) > 0:
+            notes.append("consumed exactly once by " + ", ".join("`" + c + "`" for c in cons)
+                         + ", which unbox it through the function table")
+        notes.append("linear value: must be consumed exactly once (spec 3.5)")
+        return (s, s + 6, hover_markdown(str(lty), notes, None))
     return None
 
 
@@ -1703,6 +1750,18 @@ def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict
         # Embedded members too (phase 4g); after `Writer.` only its methods
         # (`Writer.write_all(&mut f, ..)`; v1 has no `I.CONST`).
         members = idx.all_members(d)
+        if t.view == "linear" and not t.is_type:
+            # A `linear dyn` (phase 5c, decisions D-238): every member; the
+            # consuming ones are marked.
+            for m in members:
+                if isinstance(m.node, A.ConstDecl):
+                    items.append(completion_item(idx, m, CK_CONSTANT, "1"))
+                elif m.kind == "method" or m.kind == "assoc_fn":
+                    it = completion_item(idx, m, CK_METHOD, "0")
+                    if consuming_member(m):
+                        it["detail"] = str(it.get("detail", "")) + "  (consumes the linear dyn)"
+                    items.append(it)
+            return items
         if t.view != "" and not t.is_type:
             # Through a view (phase 4h): the methods it can call and the
             # constants it can read (decisions D-201).
@@ -1745,6 +1804,15 @@ def member_items(idx: Index, t: Target, iface_itself: bool = False) -> list[dict
                 hidden.add(m.name)
         items.extend(reflect_items(hidden, "spec"))
     return items
+
+
+def consuming_member(m: Def) -> bool:
+    """The interface method ``m`` takes ``self: Self`` (phase 5c)."""
+    node = m.node
+    if not isinstance(node, A.FnDecl) or len(node.params) == 0 or node.params[0].name != "self":
+        return False
+    rt = unparen(node.params[0].ty)
+    return not (isinstance(rt, A.Unary) and (rt.op == "&" or rt.op == "&mut"))
 
 
 def view_member_kind(m: Def, shared: bool) -> str:

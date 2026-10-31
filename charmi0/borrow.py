@@ -219,15 +219,27 @@ def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = 
     if isinstance(ty, T.RefType) or (raw and isinstance(ty, T.RawPtrType)):
         out.append(ty.pointee)
         ref_pointees(ty.pointee, out, visiting, raw, store)
+    elif isinstance(ty, T.LinearDynType):
+        # An owned erased box (phase 5c, D-240): a raw data pointer to a
+        # value of one of the types with a table for its interface, plus
+        # the box's `Allocator` view.
+        if raw:
+            et = T.ErasedType(ty.iface)
+            out.append(et)
+            ref_pointees(et, out, visiting, raw, store)
+        if ty.alloc is not None:
+            ref_pointees(ty.alloc, out, visiting, raw, store)
     elif isinstance(ty, T.DynType):
         # A view points to a value of one of the types that have a table
         # for its interface (the program is closed after sema: phase 4h,
         # decisions D-203), its erased pointee.  As a store target
         # (``store``) a sealed view reaches nothing (D-232).
-        if store and sealed_view(ty):
-            return
         et = T.ErasedType(ty.iface)
         out.append(et)
+        if store and sealed_view(ty):
+            # The view itself may be overwritten to point elsewhere, but
+            # the memory behind it receives no store (D-240 refines D-232).
+            return
         ref_pointees(et, out, visiting, raw, store)
     elif isinstance(ty, T.ErasedType):
         # The references inside a value of each of those types (each
@@ -273,6 +285,12 @@ def writable_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], writabl
         if w:
             out.append(ty.pointee)
         writable_pointees(ty.pointee, out, visiting, w)
+    elif isinstance(ty, T.LinearDynType):
+        et = T.ErasedType(ty.iface)
+        out.append(et)  # its owned box, through a raw pointer (D-240)
+        writable_pointees(et, out, visiting, True)
+        if ty.alloc is not None:
+            writable_pointees(ty.alloc, out, visiting, writable)
     elif isinstance(ty, T.DynType):
         if sealed_view(ty):
             return  # its memory cannot receive a store (D-232)
@@ -403,6 +421,11 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
     """``reaches_raw_ptr`` (``raw``) or ``reaches_mut_ref``."""
     if isinstance(ty, T.RawPtrType):
         return raw
+    if isinstance(ty, T.LinearDynType):
+        # It owns its erased box through a raw data pointer and holds the
+        # box's `Allocator` view: like 5b's Box(T) it may own memory of any
+        # type and keeps every loan it was built from (decisions D-240).
+        return raw or _reaches(T.ErasedType(ty.iface), raw, visiting)
     if isinstance(ty, T.RefType):
         if ty.mut and not raw:
             return True
@@ -971,7 +994,11 @@ class _FnChecker:
                 holders = reachable
             stored: list[int] = []
             for lid in sorted(arg_loans):
-                if self.is_ext(lid) or can_point_into(aty, self.fn.place_type(self.loans[lid].place), True):
+                lty = self.fn.place_type(self.loans[lid].place)
+                # A place that owns memory through a raw pointer (a Box, a
+                # `linear dyn`) may be pointed into by a reference of any
+                # type (D-099, D-240).
+                if self.is_ext(lid) or can_point_into(aty, lty, True) or self.reaches_raw(lty):
                     stored.append(lid)
             if len(stored) == 0:
                 continue
@@ -1004,6 +1031,10 @@ class _FnChecker:
                         if self.any_can_point(inner, self.loans[sl].place):
                             self.add_hold(h, target.local, sl)
                     elif can_point_into(tty, self.fn.place_type(self.loans[sl].place), True, True):
+                        self.add_hold(h, target.local, sl)
+                    elif T.contains_ref(tty) and self.reaches_raw(self.fn.place_type(self.loans[sl].place)):
+                        # A reference of any type may point into memory the
+                        # loaned place owns through a raw pointer (D-240).
                         self.add_hold(h, target.local, sl)
             for sl in stored:
                 self.add_hold(h, a.place.local, sl)

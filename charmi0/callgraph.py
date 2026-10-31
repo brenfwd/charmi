@@ -311,6 +311,8 @@ def reach_table(vt: cir.VTable, tables: dict[cir.VTable, bool], work: list[cir.F
         tables[t] = True
         for m in t.methods:
             work.append(m)
+        for m in t.consumers:
+            work.append(m)  # consuming entries (phase 5c, D-237)
         for c in t.consts:
             f = function_const(c)
             if f is not None:
@@ -421,6 +423,15 @@ def build(prog: cir.Program) -> CallGraph:
                     sl = inst.slot
                     member = f"{sl.iface}.{sl.name}"
                     for vt in prog.vtables:
+                        if sl.consumes:
+                            # A consuming call through a `linear dyn` (phase
+                            # 5c, D-237): that slot of every table a
+                            # reachable conversion makes.
+                            if vt.reachable and vt.iface is sl.iface and sl.slot < len(vt.consumers):
+                                targets.append((vt.consumers[sl.slot],
+                                                CallSite(inst.span, True, None, None, inst.in_unsafe, member,
+                                                         str(vt.concrete))))
+                            continue
                         if vt.reachable and vt.iface is sl.iface and sl.slot < len(vt.methods):
                             targets.append((vt.methods[sl.slot], CallSite(inst.span, True, None, None, inst.in_unsafe,
                                                                          member, str(vt.concrete))))

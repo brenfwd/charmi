@@ -171,6 +171,7 @@ emitted. The **line** of the primary span is part of the test contract
 | C005 (phase 4g) | sema (`Checker.require_satisfies` from `check_template_call` and `BodyChecker.check_iface_call`; `Checker.add_member` / `check_own_member` while an interface is built) | the comptime type argument (`File` in `greet(File, &mut f)`, also a constrained type constructor's, and the inner call of an instance, with its instance note), the `I.m(x)` receiver; one note per member missing or different, in member-table order, labels "required here" at the interface member and "declared here" at the type's member (or its declaration).  At the interface: the later conflicting member (its name, or the embedding entry that brings it) with a label "first declared here" at the earlier one; the method without a receiver, the `comptime` parameter, the constant without a type (D-192, D-193, D-195) |
 | C005 (`dyn` conversions, phase 4h) | sema (`BodyChecker.make_view` through `Checker.require_satisfies`; `check_upcast`) | the whole `dyn I(&x)` conversion, with one note per member missing or different as for a constraint; an upcast to an interface the view's does not embed: the whole `dyn J(v)`, note "`I` does not embed `J`" (D-201) |
 | C007 (phase 4h) | sema (`BodyChecker.report_c007`, from `check_view_call` and `check_view_const`; reasons from `Checker.view_layout`) | the method or constant name used through a view (`take` in `v.take()`): a `self: Self` method through any view, a `&mut Self` method through a `dyn &I` (also a parameter, after an upcast), a method mentioning `Self` outside its receiver, a constant of a comptime-only or `Self`-dependent type; a label at the member's receiver declaration (a constant's name) and a help (D-201) |
+| C007 (phase 5c) | sema (`Checker.ldyn_has_consumer`, from `dyn_iface` for every `linear dyn I` type and conversion, once per span; `BodyChecker.check_ldyn_call`) | the `linear dyn I` type or conversion of an interface with no `self: Self` member a `linear dyn` can call; a member mentioning `Self` outside its receiver called through a `linear dyn` (the `(E, Self)!T` idiom is unavailable); a consuming member through a view made from one is the 4h case (D-235, D-238) |
 | T001 / T006 / N005 / C008 / T015 (views, phase 4h) | sema (`BodyChecker.report_dyn_arg`, `view_mismatch_help` in `coerce`, `make_view`, `view_operand`, `Checker.dyn_iface`, `check_dyn_convert`, `check_view_call`, `check_view_const`) | T001: the argument of `dyn I(..)` that is no reference (also a reference to a view, a raw pointer, a `?&T`), or the value where a view is expected (`&mut f` for `dyn Writer`, a `dyn &I` for a `dyn I`), with a help; T006: the `&mut` place reached through a shared reference that a conversion, a view argument or a `&mut Self` call through a view would reborrow (`(&w).write(x)`: the receiver); N005: the `X` of `dyn X` that is no interface; C008: the conversion / call / constant read in comptime code; T015: `linear dyn` (D-201) |
 | C006 (phase 4g) | sema (`Checker.report_c006`, from the definition check of a constrained generic, a constrained type constructor's member or a default method: `BodyChecker.constrained_method_call`, `constrained_assoc_call`, `constrained_assoc_value`, `constrained_misuse`, `closed_mismatch`, `Checker.param_assoc_type`; `default_const_value`) | the member name (`flush` in `w.flush()`, `MAX` in `W.MAX`, a field's name), the operator token, the struct literal's type, the pattern, the `as`, the index, the `?` / `??`, the `*`, the callee, the iterable; the value used as another type (a condition, an argument, `let y: u32 = x`); a `Self` in a default constant's value; label "not a member of `Writer`" (or "`S.Item` has no members", "a method, used as a value"), once per span (D-196, D-197, D-199) |
 | C010 (phase 4b) | comptime.py (`Evaluator.ev_builtin`, when the `HComptimeBuiltin` "assert_free" that `BodyChecker.check_assert_free` makes is evaluated) | `HComptimeBuiltin.at`: the instantiating call's type argument (`FnSymbol.arg_spans`; for a member of a constructed type the constructor call's, `Checker.made_arg_spans`), else the argument of `assert_free`, with a label "required free by this `assert_free`" and the instance note (D-149, D-153) |
@@ -1345,6 +1346,37 @@ resolve can reject them with a helpful N009.
   type_arg)`.  Their symbols are not lowered (`check` skips them when it
   collects the program's functions).
 
+### Phase 5c: `linear dyn I` (D-235..D-238)
+
+* `types.LinearDynType(iface, alloc)`: compared by interface only;
+  `alloc` is std.mem's `Allocator` struct, which every type walk treats
+  the value as (it carries the erased box's allocator loans; `is_view`,
+  `contains_ref`, `exposes_ref_memory` are true; always linear).  Layout
+  `{ data, alloc, vtable }`.  `TypeKind.LinearDyn`.
+* The `Box` lang item: `Checker.std_mem()` (std.mem in the program, else
+  N009 through `ldyn_alloc`), `Checker.box_elem(t)` (`T` of a
+  `Box(T)` made in std.mem), `Checker.ldyn_alloc(span)` (std.mem's
+  `Allocator`), `Checker.hides_ref(t)` (the boxed-`T` reference rule:
+  `Allocator`, `Box(U)` and `linear dyn` fields are allowed, D-240).
+* Borrow checker (D-240): `reaches_raw_ptr`, `ref_pointees` and
+  `writable_pointees` treat a `LinearDynType` as a raw pointer to
+  `{erased I}` plus its `Allocator`, so call results and call stores keep
+  the loans it was built from, like `Box(T)`.
+* `Checker.view_layout` also lists the consuming members
+  (`ViewInfo.consumers`, `ViewLayout.consumers`; `ViewMember.cslot`;
+  reason "consuming_self" for one mentioning `Self` elsewhere);
+  `ldyn_has_consumer` reports C007.
+* `BodyChecker.check_linear_convert` -> `hir.HMakeLinearDyn` (a subclass
+  of `HMakeView` whose `ref` is the moved box); `ldyn_view_convert` ->
+  `hir.HLinearDynView` (+ `HUpcast`) for `dyn J(&ld)`;
+  `check_ldyn_call`: a consuming member -> `HCallView(consumes=True,
+  slot=cslot)`, others -> `check_view_call` on an `HLinearDynView` of the
+  auto-borrowed receiver; constants likewise through `check_view_const`.
+* `Checker.ldyn_table` fills `HVTable.consumers` with one generated entry
+  per consuming member (`Checker.ldyn_entry`: HIR `unsafe {
+  Box(T).from_raw(p, alloc) }.unbox().member(args)`), listed in
+  `HProgram.functions`.  `HProgram.ldyn_uses` / `iface_uses` are for tools.
+
 ## Macros (phase 4f: raw arguments, splicing, hygiene; decisions D-180..D-189)
 
 * **Raw arguments** (`sema.BodyChecker.check_raw_group`): an
@@ -1673,6 +1705,17 @@ resolve can reject them with a helpful N009.
   `slice_mut`: `is_reborrow_arg`, `slice_operand`, `slice_base_tys`) is
   `Ref(*s)` typed as a slice -- mutable when the use is.  `slice_shared`
   is `Ref(*s)` typed `[]T`.
+
+### `linear dyn` (phase 5c, D-237)
+
+* `HMakeLinearDyn` -> `cir.MakeLinearDyn(box, table, ty)`;
+  `HLinearDynView` -> `cir.LinearDynView(&ld, None, ty)` (both subclasses
+  of `cir.MakeView`, so the checkers need no new case).  A consuming
+  `HCallView` moves its receiver (`lower_args`) and emits a view `Call`
+  whose `ViewSlot.consumes` is set.  `lower.Context.vtable` copies
+  `HVTable.consumers` into `cir.VTable.consumers`.  The call graph adds an
+  edge from a consuming call to every reachable table's entry in that
+  slot, and a reachable table reaches its entries.
 
 ## CIR checkers
 
@@ -2210,6 +2253,18 @@ the same way.
 module's `.charmi.process_state` global (`PROCESS_STATE_SIZE` = 1024 bytes,
 zero-initialized, internal, aligned to 16).  A slice reborrow `Ref(*s)` is a
 copy of the slice (`view_of_deref`).
+
+### `linear dyn` (phase 5c, D-237)
+
+* `mem_type(LinearDynType)` is `{ ptr, Allocator, ptr }`.
+  `make_view` builds it from a `MakeLinearDyn` (the box's `ptr` / `alloc`
+  fields by their LLVM indices, then the table) and reads `{ data, vtable
+  }` through the reference of a `LinearDynView`.  A table with consuming
+  entries is `ldyn_table_type(iface)`: 4h's `vtable_type` plus one `ptr`
+  per consumer.  `consumer_callee` loads slot `consumer_field(k)` typed
+  `charmi_fn_type((*mut u8, Allocator, params..), ret)`; `view_call` then
+  passes the data pointer and the allocator (by pointer when it is
+  indirect).  DWARF: a struct with `data`, `alloc` and `vtable`.
 
 ## Driver and CLI
 

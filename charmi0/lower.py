@@ -142,6 +142,13 @@ class ProgramContext:
             t.const_names.append(n)
         for sub in ht.embeds:
             t.embeds.append(self.vtable(sub))
+        for hc in ht.consumers:
+            fc = self.functions.get(hc)
+            if fc is None:
+                raise LowerError(f"function table {ht.name} names {hc.name}, which is not in the program")
+            t.consumers.append(fc)
+        for n in ht.consumer_names:
+            t.consumer_names.append(n)
         self.vtable_list.append(t)
         return t
 
@@ -1588,6 +1595,11 @@ class FunctionLowerer:
         if isinstance(self.fn.operand_type(ref), T.NeverType):
             return self.dead_operand(e.ty)
         table: cir.VTable | None = None
+        if isinstance(e, hir.HLinearDynView):
+            # A view of what a `linear dyn` owns: its own table (phase 5c).
+            vop = self.rvalue_to_temp(cir.LinearDynView(ref, None, e.ty), e.ty, e.span)
+            self.finish_pending(pending, e.span)
+            return vop
         if e.table is not None and e.table.complete:
             table = self.ctx.vtable(e.table)
         elif not self.ctx.check_only and not self.hf.precheck and not self.ctx.errors_reported:
@@ -1595,7 +1607,10 @@ class FunctionLowerer:
             # (a default method's C003 or folded P-code, which do not stop
             # lowering: the checkers run, nothing is compiled; D-044, D-148).
             raise LowerError("a view without a function table in compiled code")
-        op = self.rvalue_to_temp(cir.MakeView(ref, table, e.ty), e.ty, e.span)
+        rv: cir.MakeView = cir.MakeView(ref, table, e.ty)
+        if isinstance(e, hir.HMakeLinearDyn):
+            rv = cir.MakeLinearDyn(ref, table, e.ty)  # moves the box (phase 5c)
+        op = self.rvalue_to_temp(rv, e.ty, e.span)
         self.finish_pending(pending, e.span)
         return op
 
@@ -1617,7 +1632,12 @@ class FunctionLowerer:
         as a two-phase receiver), then the arguments, then the ``Call`` with
         the method slot."""
         pending = Pending()
-        recv = self.view_value(e.view, e.mut, e.args, pending, True)
+        if e.consumes:
+            # A consuming call moves the `linear dyn` (phase 5c, D-237).
+            ops0 = self.lower_args([e.view], [e.view.ty], e.args, True, pending)
+            recv = ops0[0]
+        else:
+            recv = self.view_value(e.view, e.mut, e.args, pending, True)
         if isinstance(self.fn.operand_type(recv), T.NeverType):
             return self.dead_operand(e.ty)
         rest = self.lower_args(e.args, list(e.params), [], True, pending)
@@ -1625,7 +1645,7 @@ class FunctionLowerer:
         dest: cir.Place | None = None
         if not _no_value(ret):
             dest = cir.Place(self.new_temp(ret, e.span))
-        slot = cir.ViewSlot(e.iface, e.name, e.slot, tuple(e.params), ret, e.mut)
+        slot = cir.ViewSlot(e.iface, e.name, e.slot, tuple(e.params), ret, e.mut, e.consumes)
         ops = [recv] + rest
         self.emit(cir.Call(dest, None, ops, e.span, None, self.unsafe_depth > 0, slot))
         self.finish_pending(pending, e.span)

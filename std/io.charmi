@@ -1,0 +1,250 @@
+// std.io: the byte-stream interfaces (spec 3.5, 7.5; phase 5c, decisions
+// D-239).  Definitions only: the concrete readers and writers, buffered
+// I/O and the OS handles arrive with phase 5f.  Every default is
+// panic-free: lengths go through `.slice(a, b) ??`, and a reader or
+// writer that reports more bytes than it was given, or a writer that makes
+// no progress, gives `Err(IoError.Short)`.
+
+import std.testing
+
+/// What an I/O operation can fail with.  Free: `Os` carries the errno.
+pub const IoError = enum {
+    /// A reader or writer reported more bytes than it was given, or a
+    /// writer accepted nothing of a non-empty buffer.
+    Short,
+    /// The stream ended before the buffer was full.
+    EndOfStream,
+    /// A non-blocking stream has nothing ready.
+    WouldBlock,
+    /// A signal interrupted the call; it may be retried.
+    Interrupted,
+    /// The other end is closed.
+    BrokenPipe,
+    /// Any other operating-system error, by its errno.
+    Os(i32),
+}
+
+/// A source of bytes.
+pub const Reader = interface {
+    /// Reads at most `buf.len` bytes into `buf`; `Ok(0)` is the end of the
+    /// stream (for a non-empty `buf`).
+    fn read(self: &mut Self, buf: []mut u8) IoError!usize
+
+    /// Fills `buf` completely: an `Ok(0)` before it is full is
+    /// `Err(IoError.EndOfStream)`.
+    fn read_exact(self: &mut Self, buf: []mut u8) IoError!void {
+        var done: usize = 0
+        while done < buf.len {
+            let rest = buf.slice_mut(done, buf.len) ?? return Err(IoError.Short)
+            let n = self.read(rest)?
+            if n == 0 {
+                return Err(IoError.EndOfStream)
+            }
+            if n > rest.len {
+                return Err(IoError.Short)
+            }
+            done = done + n
+        }
+        Ok({})
+    }
+
+    /// Reads one byte (`Err(IoError.EndOfStream)` at the end).
+    fn read_u8(self: &mut Self) IoError!u8 {
+        var one: [1]u8 = [0]
+        self.read_exact(&mut one)?
+        Ok(one[0])
+    }
+}
+
+/// A sink of bytes.
+pub const Writer = interface {
+    /// True for a writer that buffers (and so needs `flush`).
+    const BUFFERED: bool = false
+
+    /// Writes at most `buf.len` bytes of `buf`; returns how many.
+    fn write(self: &mut Self, buf: []u8) IoError!usize
+
+    /// Writes out what the writer buffers.
+    fn flush(self: &mut Self) IoError!void
+
+    /// Writes all of `buf`.  A writer that accepts nothing of a non-empty
+    /// rest, or reports more than it was given, is `Err(IoError.Short)`.
+    fn write_all(self: &mut Self, buf: []u8) IoError!void {
+        var rest = buf
+        while rest.len > 0 {
+            let n = self.write(rest)?
+            if n == 0 {
+                return Err(IoError.Short)
+            }
+            rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
+        }
+        Ok({})
+    }
+
+    /// Writes one byte.
+    fn write_u8(self: &mut Self, b: u8) IoError!void {
+        let one: [1]u8 = [b]
+        self.write_all(&one)
+    }
+
+    /// Writes the bytes of `s` (spec 9.1's `out.print`, the same as
+    /// `write_all`).
+    fn print(self: &mut Self, s: []u8) IoError!void {
+        self.write_all(s)
+    }
+}
+
+/// Both a reader and a writer.
+pub const Stream = interface { Reader, Writer }
+
+/// A resource released once by `close`.
+pub const Closer = interface {
+    /// Releases the resource.
+    fn close(self: Self) IoError!void
+}
+
+/// A reader that is closed when done: what a boxed linear input handle is
+/// erased to (`linear dyn io.ReadCloser`).
+pub const ReadCloser = interface { Reader, Closer }
+
+/// A writer that is closed when done (`linear dyn io.WriteCloser`).
+pub const WriteCloser = interface { Writer, Closer }
+
+// -- tests --------------------------------------------------------------------
+
+// Reads from `data`, at most `step` bytes per call; `extra` bytes more
+// than asked are reported once when `lie` (a broken reader).
+const Bytes = struct {
+    data: [8]u8,
+    len: usize,
+    pos: usize,
+    step: usize,
+    lie: bool,
+
+    fn of(s: []u8, step: usize) Bytes {
+        var b = Bytes { data: [0u8] ** 8, len: 0, pos: 0, step: step, lie: false }
+        for c in s {
+            let k = b.len
+            if k < 8 {
+                b.data[k] = c
+                b.len = k + 1
+            }
+        }
+        b
+    }
+
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
+        if self.lie {
+            return Ok(buf.len + 1)
+        }
+        var n: usize = 0
+        while n < self.step and self.pos < self.len {
+            let c = match self.data.get(self.pos) { Some(p) => *p, None => break }
+            match buf.get_mut(n) { Some(d) => { *d = c }, None => break }
+            n = n + 1
+            self.pos = self.pos + 1
+        }
+        Ok(n)
+    }
+}
+
+// Collects up to 8 bytes, at most `step` per call; `mode` 1 accepts
+// nothing, 2 reports one byte more than given, 3 fails with `Os(5)`.
+const Sink = struct {
+    data: [8]u8,
+    len: usize,
+    step: usize,
+    mode: u8,
+    flushes: u32,
+
+    fn new(step: usize, mode: u8) Sink { Sink { data: [0u8] ** 8, len: 0, step: step, mode: mode, flushes: 0 } }
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        if self.mode == 1 {
+            return Ok(0)
+        }
+        if self.mode == 2 {
+            return Ok(buf.len + 1)
+        }
+        if self.mode == 3 {
+            return Err(IoError.Os(5))
+        }
+        var n: usize = 0
+        while n < self.step {
+            let c = match buf.get(n) { Some(p) => *p, None => break }
+            let k = self.len
+            if k >= 8 {
+                break
+            }
+            self.data[k] = c
+            self.len = k + 1
+            n = n + 1
+        }
+        Ok(n)
+    }
+
+    pub fn flush(self: &mut Self) IoError!void {
+        self.flushes = self.flushes +% 1
+        Ok({})
+    }
+}
+
+fn is_short(r: IoError!void) bool {
+    match r { Err(IoError.Short) => true, _ => false }
+}
+
+fn is_end(r: IoError!void) bool {
+    match r { Err(IoError.EndOfStream) => true, _ => false }
+}
+
+test "read_exact and read_u8" {
+    var r = Bytes.of("abcde", 2)
+    var buf: [3]u8 = [0, 0, 0]
+    Reader.read_exact(&mut r, &mut buf)?
+    testing.expect_eq([]u8, "abc", &buf)?
+    let d = Reader.read_u8(&mut r)?
+    testing.expect(d == b'd')?
+    var two: [2]u8 = [0, 0]
+    testing.expect(is_end(Reader.read_exact(&mut r, &mut two)))?
+    testing.expect(match Reader.read_u8(&mut r) { Err(IoError.EndOfStream) => true, _ => false })?
+}
+
+test "a reader reporting too much is Short" {
+    var r = Bytes.of("ab", 2)
+    r.lie = true
+    var buf: [2]u8 = [0, 0]
+    testing.expect(is_short(Reader.read_exact(&mut r, &mut buf)))?
+}
+
+test "write_all, write_u8 and print" {
+    var w = Sink.new(2, 0)
+    Writer.write_all(&mut w, "abc")?
+    Writer.write_u8(&mut w, b'd')?
+    Writer.print(&mut w, "e")?
+    let got = testing.expect_some([]u8, w.data.slice(0, w.len))?
+    testing.expect_eq([]u8, "abcde", got)?
+}
+
+test "a writer making no progress or reporting too much is Short" {
+    var none = Sink.new(2, 1)
+    testing.expect(is_short(Writer.write_all(&mut none, "ab")))?
+    var over = Sink.new(2, 2)
+    testing.expect(is_short(Writer.write_all(&mut over, "ab")))?
+    var ok = Sink.new(2, 1)
+    testing.expect(Writer.write_all(&mut ok, "").is_ok())?
+}
+
+test "other errors propagate unchanged" {
+    var w = Sink.new(2, 3)
+    let r = Writer.write_all(&mut w, "ab")
+    testing.expect(match r { Err(IoError.Os(5)) => true, _ => false })?
+}
+
+test "views" {
+    var w = Sink.new(8, 0)
+    let v = dyn Writer(&mut w)
+    v.write_all("hi")?
+    v.flush()?
+    testing.expect(not v.BUFFERED)?
+    testing.expect(w.flushes == 1 and w.len == 2)?
+}

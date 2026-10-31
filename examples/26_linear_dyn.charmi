@@ -1,0 +1,151 @@
+// `linear dyn I` (spec 3.5, phase 5c): boxes of different job types erased
+// to one interface and kept in an array -- one holds a linear `Ticket`,
+// one is zero-sized, one uses the interface's default consuming method --
+// each consumed exactly once by a `for` loop; and a boxed in-memory writer
+// erased to `linear dyn io.WriteCloser`, written through `write_all`, lent
+// to spec 3.5's `log_all` as a `dyn io.Writer` view, then closed.  Every box
+// is freed by the consuming call, through the allocator it came from: the
+// Gpa reports no live allocations at the end.
+
+import std.heap
+import std.io
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Job = interface {
+    fn name(self: &Self) []u8
+    fn run(self: Self) u32
+    fn run_twice(self: Self) u32 { self.run() *% 2 }   // a default consuming method
+}
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+// Holds a linear ticket: the job is linear too, so it is boxed with
+// `try_new`, which hands the job back if the allocation fails.
+const Redeem = linear struct {
+    t: Ticket,
+    pub fn name(self: &Redeem) []u8 { "redeem" }
+    pub fn run(self: Redeem) u32 {
+        let Redeem { t } = self
+        t.redeem()
+    }
+}
+
+const Ping = struct {      // zero-sized: its box allocates nothing
+    pub fn name(self: &Ping) []u8 { "ping" }
+    pub fn run(self: Ping) u32 { 1 }
+}
+
+const Count = struct {
+    n: u32,
+    pub fn name(self: &Count) []u8 { "count" }
+    pub fn run(self: Count) u32 { self.n }
+    pub fn run_twice(self: Count) u32 { self.n +% self.n }
+}
+
+fn jobs(a: mem.Allocator) ?[3]linear dyn Job {
+    let r = match mem.Box(Redeem).try_new(a, Redeem { t: Ticket { id: 40 } }) {
+        Ok(b) => b,
+        Err((_, job)) => {
+            let _ = job.run()
+            return None
+        },
+    }
+    let p = match mem.Box(Ping).new(a, Ping {}) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = r.unbox().run()
+            return None
+        },
+    }
+    let c = match mem.Box(Count).new(a, Count { n: 5 }) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = r.unbox().run()
+            p.deinit()
+            return None
+        },
+    }
+    Some([linear dyn Job(r), linear dyn Job(p), linear dyn Job(c)])
+}
+
+// An in-memory writer that must be closed.
+const Memo = linear struct {
+    buf: [32]u8,
+    len: usize,
+    pub fn write(self: &mut Memo, b: []u8) io.IoError!usize {
+        var n: usize = 0
+        for c in b {
+            let k = self.len
+            if k >= 32 { break }
+            self.buf[k] = c
+            self.len = k + 1
+            n = n +% 1
+        }
+        Ok(n)
+    }
+    pub fn flush(self: &mut Memo) io.IoError!void { Ok({}) }
+    pub fn close(self: Memo) io.IoError!void {
+        let Memo { buf, len } = self
+        let text = buf.slice(0, len) ?? return Err(io.IoError.Short)
+        unsafe { printf("closed after: %.*s\n".ptr, len.truncate(i32), text.ptr) }
+        Ok({})
+    }
+}
+
+// Spec 3.5's `log_all`: works with any writer through a view.
+fn log_all(w: dyn io.Writer, lines: [][]u8) io.IoError!void {
+    for l in lines { w.write_all(l)? }
+    w.flush()
+}
+
+fn memo(a: mem.Allocator) io.IoError!void {
+    let b = match mem.Box(Memo).try_new(a, Memo { buf: [0u8] ** 32, len: 0 }) {
+        Ok(b) => b,
+        Err((_, m)) => return m.close(),
+    }
+    var out = linear dyn io.WriteCloser(b)
+    let lines: [2][]u8 = ["b ", "c"]
+    let wrote = match out.write_all("a ") {
+        Ok(_) => log_all(dyn io.Writer(&mut out), &lines),
+        Err(e) => Err(e),
+    }
+    out.close()?      // consumed on every path, error or not
+    wrote
+}
+
+pub fn main() void {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    match jobs(gpa.allocator()) {
+        Some(all) => {
+            var k: u32 = 0
+            for j in all {
+                let n = j.name()   // borrows `j`: used up before `j` is consumed
+                unsafe { printf("%.*s: ".ptr, n.len.truncate(i32), n.ptr) }
+                let r = if k == 1 { j.run() } else { j.run_twice() }
+                unsafe { printf("%u\n".ptr, r) }
+                k = k +% 1
+            }
+        },
+        None => { unsafe { printf("out of memory\n".ptr) } },
+    }
+    match memo(gpa.allocator()) { Ok(_) => {}, Err(_) => { unsafe { printf("io error\n".ptr) } } }
+    match gpa.deinit() {
+        Ok(_) => { unsafe { printf("live allocations: 0\n".ptr) } },
+        Err(heap.GpaError.Leaked(l)) => { unsafe { printf("live allocations: %zu\n".ptr, l.allocations) } },
+    }
+}
+
+// expect-output:
+// redeem: 80
+// ping: 1
+// count: 10
+// closed after: a b c
+// live allocations: 0

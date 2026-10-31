@@ -129,10 +129,10 @@ def int_member(member: str, t: T.Type) -> object:
 
 # The variants of the built-in enum ``TypeKind``, in order (decisions D-154):
 # one per ``types.py`` class.  4e adds ``Code`` (``Tokens``, ``Token``,
-# ``Group``, ``Span``, ``Ast(K)``; D-170), 4g ``Interface``, 4h ``Dyn``.
+# ``Group``, ``Span``, ``Ast(K)``; D-170), 4g ``Interface``, 4h ``Dyn``, 5c ``LinearDyn``.
 TYPE_KIND_NAMES: tuple[str, ...] = ("Bool", "Int", "Float", "Void", "Never", "Type", "ComptimeInt", "ComptimeFloat",
                                     "Range", "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union",
-                                    "Fn", "Code", "Interface", "Dyn")
+                                    "Fn", "Code", "Interface", "Dyn", "LinearDyn")
 
 # ``kind.is_numeric()`` (spec 9.4) is true for these kinds.
 NUMERIC_KINDS: tuple[str, ...] = ("Int", "Float", "ComptimeInt", "ComptimeFloat", "Range")
@@ -186,6 +186,8 @@ def kind_name(t: T.Type) -> str:
         return "Code"  # the comptime-only code types of macros (phase 4e, D-170)
     if isinstance(t, T.InterfaceType):
         return "Interface"  # phase 4g (spec 3.5, decisions D-191)
+    if isinstance(t, T.LinearDynType):
+        return "LinearDyn"  # a `linear dyn I` (phase 5c, decisions D-235)
     if isinstance(t, T.DynType):
         return "Dyn"  # a `dyn I` view (phase 4h, decisions D-200)
     # `types.ErasedType` (a view's erased pointee in CIR) is no type of a value.

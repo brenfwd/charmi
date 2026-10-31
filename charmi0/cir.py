@@ -541,6 +541,11 @@ class VTable:
     consts: list["Const"] = field(default_factory=list)
     const_names: list[str] = field(default_factory=list)
     embeds: list["VTable"] = field(default_factory=list)
+    # Phase 5c (decisions D-237): the consuming entries of a type some
+    # `linear dyn I(b)` converts, one per ``ViewLayout.consumers`` slot,
+    # appended after the embedded-table pointers (empty: no such slots).
+    consumers: list["Function"] = field(default_factory=list)
+    consumer_names: list[str] = field(default_factory=list)
     # Phase 4i (decisions D-207): False when no conversion in code reachable
     # at run time makes or upcasts to this table (codegen skips it).
     reachable: bool = True
@@ -556,6 +561,22 @@ class MakeView:
     ref: Operand
     table: VTable | None
     ty: Type
+
+
+@dataclass(frozen=True)
+class MakeLinearDyn(MakeView):
+    """``linear dyn I(b)`` (phase 5c, decisions D-237): the
+    ``types.LinearDynType`` ``ty`` ``{ data, alloc, &table }`` made from
+    the ``std.mem.Box(T)`` operand ``ref`` (moved; not a reference) and
+    ``table`` (with its consuming slots).  Every checker treats it as the
+    ``MakeView`` it is: it consumes the box and holds the box's loans."""
+
+
+@dataclass(frozen=True)
+class LinearDynView(MakeView):
+    """The view ``ty`` ``{ data, vtable }`` of the value the ``linear dyn``
+    behind the reference operand ``ref`` owns (phase 5c): both words read
+    through ``ref``; ``table`` is None.  Its loans are those of ``ref``."""
 
 
 @dataclass(frozen=True)
@@ -610,6 +631,10 @@ class ViewSlot:
     params: tuple[Type, ...]
     ret: Type
     mut: bool
+    # Phase 5c (decisions D-237): consuming slot ``slot`` of a `linear dyn`
+    # (``Call.args[0]``, moved), called with the box's data pointer and
+    # allocator before ``args[1:]``.
+    consumes: bool = False
 
 
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
@@ -1154,6 +1179,13 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         return f"take_elem {fmt_place(fn, rv.place)}[{fmt_operand(fn, rv.index)}]"
     if isinstance(rv, EnterRecursion):
         return f"enter_recursion (max_depth {rv.max_depth})"
+    if isinstance(rv, MakeLinearDyn):
+        ltable = "<no table>"
+        if rv.table is not None:
+            ltable = "@" + rv.table.name
+        return f"make_linear_dyn {fmt_operand(fn, rv.ref)}, {ltable} : {rv.ty}"
+    if isinstance(rv, LinearDynView):
+        return f"linear_dyn_view {fmt_operand(fn, rv.ref)} : {rv.ty}"
     if isinstance(rv, MakeView):
         table = "<no table>"
         if rv.table is not None:
@@ -1187,6 +1219,8 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
             callee = "@" + inst.func.name
         elif inst.callee is not None:
             callee = "indirect " + fmt_operand(fn, inst.callee)
+        elif inst.slot is not None and inst.slot.consumes:
+            callee = f"consume <{inst.slot.iface}.{inst.slot.name} #{inst.slot.slot}>"  # phase 5c
         elif inst.slot is not None:
             callee = f"view <{inst.slot.iface}.{inst.slot.name} #{inst.slot.slot}>"
         else:
@@ -1263,6 +1297,11 @@ def format_vtable(t: VTable) -> str:
     i = 0
     while i < len(t.embeds):
         lines.append(f"    embed #{i} {t.embeds[i].iface} = @{t.embeds[i].name}")
+        i += 1
+    i = 0
+    while i < len(t.consumers):
+        # A consuming slot of a `linear dyn` (phase 5c, D-237).
+        lines.append(f"    consume #{i} {t.consumer_names[i]} = @{t.consumers[i].symbol}")
         i += 1
     lines.append("}")
     return "\n".join(lines)

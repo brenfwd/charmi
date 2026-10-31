@@ -1,0 +1,198 @@
+// std.io's interfaces (phase 5c, decisions D-239): in-memory types that
+// satisfy `io.Reader`, `io.Writer`, `io.Stream` and `io.ReadCloser`;
+// spec 3.5's `greet` (static) and `log_all` (a view); `read_exact` hitting
+// `EndOfStream`; `read_u8`; `write_all` on a writer that accepts nothing
+// and on one that reports too much (both `Short`); `BUFFERED` default and
+// overridden; `IoError.Os(errno)` matched; a boxed writer erased to
+// `linear dyn io.WriteCloser`, written, lent to `log_all`, then closed.
+// expect-output:
+// greet: hi
+// log: abc
+// exact: 99 99 0 end
+// u8: 99
+// zero: short
+// over: short
+// buffered: 0 1
+// os: 5
+// stream: xy
+// closer: 99
+// ldyn: hi|ab|
+// flushes 2 closed
+// live 0
+
+import std.heap
+import std.io
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Mem = struct {
+    buf: [16]u8,
+    len: usize,
+    flushes: u32,
+    pub fn new() Mem { Mem { buf: [0u8] ** 16, len: 0, flushes: 0 } }
+    pub fn write(self: &mut Mem, b: []u8) io.IoError!usize {
+        var n: usize = 0
+        for c in b {
+            let k = self.len
+            if k >= 16 { break }
+            self.buf[k] = c
+            self.len = k + 1
+            n = n +% 1
+        }
+        Ok(n)
+    }
+    pub fn flush(self: &mut Mem) io.IoError!void {
+        self.flushes = self.flushes +% 1
+        Ok({})
+    }
+    pub fn read(self: &mut Mem, out: []mut u8) io.IoError!usize {
+        var n: usize = 0
+        while n < self.len {
+            match out.get_mut(n) { Some(d) => { *d = self.buf[n % 16] }, None => break }
+            n = n +% 1
+        }
+        self.len = 0
+        Ok(n)
+    }
+    pub fn show(self: &Mem, what: *u8) void {
+        var i: usize = 0
+        unsafe { printf("%s: ".ptr, what) }
+        while i < self.len and i < 16 {
+            unsafe { printf("%c".ptr, self.buf[i] as i32) }
+            i = i +% 1
+        }
+        unsafe { printf("\n".ptr) }
+    }
+}
+
+const Buffered = struct {
+    m: Mem,
+    pub const BUFFERED: bool = true
+    pub fn write(self: &mut Buffered, b: []u8) io.IoError!usize { self.m.write(b) }
+    pub fn flush(self: &mut Buffered) io.IoError!void { self.m.flush() }
+}
+
+const Bad = struct {
+    mode: u8,
+    pub fn write(self: &mut Bad, b: []u8) io.IoError!usize {
+        if self.mode == 0 { return Ok(0) }
+        if self.mode == 1 { return Ok(b.len + 1) }
+        Err(io.IoError.Os(5))
+    }
+    pub fn flush(self: &mut Bad) io.IoError!void { Ok({}) }
+}
+
+const Two = struct {
+    left: u8,
+    pub fn read(self: &mut Two, out: []mut u8) io.IoError!usize {
+        if self.left == 0 { return Ok(0) }
+        match out.get_mut(0) { Some(d) => { *d = 99 }, None => return Ok(0) }
+        self.left -= 1
+        Ok(1)
+    }
+    pub fn close(self: Two) io.IoError!void { Ok({}) }
+}
+
+// A boxed linear writer, erased to `linear dyn io.WriteCloser`.
+const Log = linear struct {
+    m: Mem,
+    pub fn write(self: &mut Log, b: []u8) io.IoError!usize {
+        let n = self.m.write(b)?
+        let _ = self.m.write("|")?
+        Ok(n)
+    }
+    pub fn flush(self: &mut Log) io.IoError!void { self.m.flush() }
+    pub fn close(self: Log) io.IoError!void {
+        let Log { m } = self
+        m.show("ldyn".ptr)
+        unsafe { printf("flushes %u closed\n".ptr, m.flushes) }
+        Ok({})
+    }
+}
+
+fn greet(comptime W: io.Writer, w: &mut W) io.IoError!void {
+    w.write_all("hi")?
+    w.flush()
+}
+
+fn log_all(w: dyn io.Writer, lines: [][]u8) io.IoError!void {
+    for l in lines { w.write_all(l)? }
+    w.flush()
+}
+
+fn short(r: io.IoError!void) *u8 {
+    match r { Err(io.IoError.Short) => "short".ptr, _ => "other".ptr }
+}
+
+fn is_buffered(comptime W: io.Writer) u8 { if W.BUFFERED { 1 } else { 0 } }
+
+fn run() io.IoError!void {
+    var g = Mem.new()
+    greet(Mem, &mut g)?
+    g.show("greet".ptr)
+    var l = Mem.new()
+    let lines: [2][]u8 = ["ab", "c"]
+    log_all(dyn io.Writer(&mut l), &lines)?
+    l.show("log".ptr)
+    var r = Two { left: 2 }
+    var two: [3]u8 = [0, 0, 0]
+    let end: []u8 = match io.Reader.read_exact(&mut r, &mut two) { Err(io.IoError.EndOfStream) => "end", _ => "?" }
+    unsafe { printf("exact: %u %u %u %s\n".ptr, two[0] as u32, two[1] as u32, two[2] as u32, end.ptr) }
+    var r2 = Two { left: 1 }
+    unsafe { printf("u8: %u\n".ptr, io.Reader.read_u8(&mut r2)? as u32) }
+    var z = Bad { mode: 0 }
+    unsafe { printf("zero: %s\n".ptr, short(io.Writer.write_all(&mut z, "x"))) }
+    var o = Bad { mode: 1 }
+    unsafe { printf("over: %s\n".ptr, short(io.Writer.write_all(&mut o, "x"))) }
+    unsafe { printf("buffered: %u %u\n".ptr, is_buffered(Mem) as u32, is_buffered(Buffered) as u32) }
+    var e = Bad { mode: 2 }
+    match io.Writer.write_all(&mut e, "x") {
+        Err(io.IoError.Os(n)) => { unsafe { printf("os: %d\n".ptr, n) } },
+        _ => {},
+    }
+    var s = Mem.new()
+    let sv = dyn io.Stream(&mut s)
+    sv.write_all("xy")?
+    var back: [2]u8 = [0, 0]
+    sv.read_exact(&mut back)?
+    unsafe { printf("stream: %c%c\n".ptr, back[0] as i32, back[1] as i32) }
+    var rc = Two { left: 1 }
+    let rcv = dyn io.ReadCloser(&mut rc)
+    let q = rcv.read_u8()?
+    unsafe { printf("closer: %u\n".ptr, q as u32) }
+    rc.close()
+}
+
+fn erased(a: mem.Allocator) io.IoError!void {
+    let b = match mem.Box(Log).try_new(a, Log { m: Mem.new() }) {
+        Ok(b) => b,
+        Err((_, lg)) => return lg.close(),
+    }
+    var ld = linear dyn io.WriteCloser(b)
+    let lines: [1][]u8 = ["ab"]
+    match ld.write_all("hi") {
+        Ok(_) => {},
+        Err(e) => {
+            ld.close()?
+            return Err(e)
+        },
+    }
+    match log_all(dyn io.Writer(&mut ld), &lines) {
+        Ok(_) => {},
+        Err(e) => {
+            ld.close()?
+            return Err(e)
+        },
+    }
+    match ld.flush() { Ok(_) => {}, Err(_) => {} }
+    ld.close()
+}
+
+pub fn main() void {
+    match run() { Ok(_) => {}, Err(_) => { unsafe { printf("io error\n".ptr) } } }
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    match erased(gpa.allocator()) { Ok(_) => {}, Err(_) => { unsafe { printf("io error\n".ptr) } } }
+    unsafe { printf("live %zu\n".ptr, gpa.stats().live_allocations) }
+    match gpa.deinit() { Ok(_) => {}, Err(_) => { unsafe { printf("leaked\n".ptr) } } }
+}

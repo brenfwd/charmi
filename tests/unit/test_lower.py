@@ -357,8 +357,12 @@ class Verifier:
                 self.use_operand(st, op)
             if inst.func is None and inst.slot is not None:
                 # A call through a view (phase 4h, D-202): its view is `args[0]`.
+                # A consuming call's is the moved `linear dyn` (phase 5c).
+                want: type = T.DynType
+                if inst.slot.consumes:
+                    want = T.LinearDynType
                 if inst.callee is not None or len(inst.args) == 0 or not isinstance(
-                        self.fn.operand_type(inst.args[0]), T.DynType):
+                        self.fn.operand_type(inst.args[0]), want):
                     self.fail("view call without a view")
             elif inst.func is None:
                 # An indirect call (D-090) through a `fn` value.

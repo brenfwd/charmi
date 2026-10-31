@@ -1,0 +1,138 @@
+// `linear dyn I` (spec 3.5; phase 5c, decisions D-235..D-238): boxes of a
+// free, a linear, a zero-sized and a 4 KiB type erased to one interface;
+// `&Self` / `&mut Self` calls and an associated constant before the
+// consuming call; a type's own consuming method winning over a default; a
+// default consuming method; consumption in every `match` arm and after a
+// `?`.  The Gpa's live count shows each box freed by its entry.
+// expect-output:
+// free: id 1 kind 3 run 11
+// linear: id 2 kind 9 run 42
+// zero: id 0 kind 3 run 5
+// big: id 4096 kind 3 run 4096
+// finish default: 111
+// finish own: 7
+// match: 1 2 3
+// after ?: 20
+// live 0
+// gpa: ok
+
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Task = interface {
+    const KIND: u32 = 3
+    fn id(self: &Self) u32
+    fn bump(self: &mut Self) void
+    fn run(self: Self) u32
+    fn finish(self: Self) u32 { self.run() +% 100 }
+}
+
+const Free = struct {
+    n: u32,
+    pub fn id(self: &Free) u32 { 1 }
+    pub fn bump(self: &mut Free) void { self.n = self.n +% 1 }
+    pub fn run(self: Free) u32 { self.n }
+}
+
+const Ticket = linear struct {
+    v: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { v } = self
+        v
+    }
+}
+
+const Owned = linear struct {
+    t: Ticket,
+    pub const KIND: u32 = 9
+    pub fn id(self: &Owned) u32 { 2 }
+    pub fn bump(self: &mut Owned) void { self.t.v = self.t.v +% 2 }
+    pub fn run(self: Owned) u32 {
+        let Owned { t } = self
+        t.redeem()
+    }
+    pub fn finish(self: Owned) u32 {
+        let Owned { t } = self
+        t.redeem()
+    }
+}
+
+const Zero = struct {
+    pub fn id(self: &Zero) u32 { 0 }
+    pub fn bump(self: &mut Zero) void {}
+    pub fn run(self: Zero) u32 { 5 }
+}
+
+const Big = struct {
+    bytes: [4096]u8,
+    pub fn id(self: &Big) u32 { 4096 }
+    pub fn bump(self: &mut Big) void { self.bytes[4095] = 1 }
+    pub fn run(self: Big) u32 { 4095 +% (self.bytes[4095] as u32) }
+}
+
+fn show(what: *u8, ld: linear dyn Task) void {
+    var t = ld
+    t.bump()
+    let i = t.id()
+    let k = t.KIND
+    let r = t.run()
+    unsafe { printf("%s: id %u kind %u run %u\n".ptr, what, i, k, r) }
+}
+
+fn boxed(a: mem.Allocator, n: u32) mem.AllocError!linear dyn Task {
+    let b = mem.Box(Free).new(a, Free { n: n })?
+    Ok(linear dyn Task(b))
+}
+
+fn after_q(a: mem.Allocator) mem.AllocError!u32 {
+    let ld = boxed(a, 20)?
+    Ok(ld.run())
+}
+
+fn pick(a: mem.Allocator, k: u8) u32 {
+    match boxed(a, k as u32) {
+        Ok(ld) => match k {
+            1 => ld.run(),
+            2 => ld.run(),
+            _ => ld.run(),
+        },
+        Err(_) => 0,
+    }
+}
+
+fn live(g: &heap.Gpa) usize { g.stats().live_allocations }
+
+pub fn main() void {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    let a = gpa.allocator()
+    match mem.Box(Free).new(a, Free { n: 10 }) { Ok(b) => show("free".ptr, linear dyn Task(b)), Err(_) => {} }
+    match mem.Box(Owned).try_new(a, Owned { t: Ticket { v: 40 } }) {
+        Ok(b) => show("linear".ptr, linear dyn Task(b)),
+        Err((_, o)) => { let _ = o.run() },
+    }
+    match mem.Box(Zero).new(a, Zero {}) { Ok(b) => show("zero".ptr, linear dyn Task(b)), Err(_) => {} }
+    match mem.Box(Big).new(a, Big { bytes: [0u8] ** 4096 }) { Ok(b) => show("big".ptr, linear dyn Task(b)), Err(_) => {} }
+    match mem.Box(Free).new(a, Free { n: 11 }) {
+        Ok(b) => {
+            let ld = linear dyn Task(b)
+            unsafe { printf("finish default: %u\n".ptr, ld.finish()) }
+        },
+        Err(_) => {},
+    }
+    match mem.Box(Owned).try_new(a, Owned { t: Ticket { v: 7 } }) {
+        Ok(b) => {
+            let ld = linear dyn Task(b)
+            unsafe { printf("finish own: %u\n".ptr, ld.finish()) }
+        },
+        Err((_, o)) => { let _ = o.run() },
+    }
+    unsafe { printf("match: %u %u %u\n".ptr, pick(a, 1), pick(a, 2), pick(a, 3)) }
+    match after_q(a) { Ok(v) => { unsafe { printf("after ?: %u\n".ptr, v) } }, Err(_) => {} }
+    unsafe { printf("live %zu\n".ptr, live(&gpa)) }
+    match gpa.deinit() {
+        Ok(_) => { unsafe { printf("gpa: ok\n".ptr) } },
+        Err(_) => { unsafe { printf("gpa: leaked\n".ptr) } },
+    }
+}

@@ -961,7 +961,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
 - [x] `std.testing` with `test` blocks and `charmi0 test`.
 - [ ] `std.math`, `std.hash` (SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5).
-- [ ] `linear dyn I` (3.5) owning a `Box(T)`, consumed exactly once through one of the interface's `self: Self` methods; `std.io` `Reader`/`Writer` and `Allocator` expressed as interfaces.
+- [x] `linear dyn I` (3.5) owning a `Box(T)`, consumed exactly once through one of the interface's `self: Self` methods; `std.io` `Reader`/`Writer` and `Allocator` expressed as interfaces.
 
 ### Phase 5.1: Linear-aware `errdefer`
 

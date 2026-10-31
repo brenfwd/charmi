@@ -1554,3 +1554,132 @@ class StdHeapTest(unittest.TestCase):
     def test_hover_std_targets(self):
         self.assertIn("std.mem.AllocError!std.mem.Box(u32)", self.hover("new(a, 7)", 0))
         self.assertIn("Allocator", self.hover("mem.Allocator)", 4))
+
+
+LINEAR_DYN = """\
+import std.heap
+import std.io
+import std.mem
+
+const Task = interface {
+    const K: u32 = 1
+    fn id(self: &Self) u32
+    fn close(self: Self) u32
+}
+
+const Job = struct {
+    n: u32,
+    pub fn id(self: &Job) u32 { self.n }
+    pub fn close(self: Job) u32 { self.n }
+}
+
+const Sink = struct {
+    pub fn write(self: &mut Sink, b: []u8) io.IoError!usize { Ok(b.len) }
+    pub fn flush(self: &mut Sink) io.IoError!void { Ok({}) }
+}
+
+fn run(t: linear dyn Task) u32 {
+    let k = t.id()
+    k +% t.close()
+}
+
+fn out(w: dyn io.Writer) io.IoError!void {
+    w.write_all("x")
+}
+
+pub fn main() void {
+    match mem.Box(Job).new(heap.page(), Job { n: 1 }) {
+        Ok(b) => { let _ = run(linear dyn Task(b)) },
+        Err(_) => {},
+    }
+    var s = Sink {}
+    let _ = out(dyn io.Writer(&mut s))
+}
+"""
+
+LINEAR_DYN_BAD = """\
+import std.mem
+
+const Show = interface {
+    fn show(self: &Self) u32
+}
+
+fn f(x: linear dyn Show) void {}
+
+const Task = interface {
+    fn close(self: Self) void
+}
+
+fn g(t: linear dyn Task) void {}
+
+pub fn main() void {}
+"""
+
+
+class LinearDynFeatureTest(unittest.TestCase):
+    """Phase 5c (decisions D-235..D-239): hover on a conversion and on a
+    consuming call, completion of a `linear dyn`'s members, std.io's docs
+    and definitions, a published C007 and L001."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("ldyn.charmi")
+        cls.diags = cls.c.open(cls.uri, LINEAR_DYN)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def at(self, needle: str, delta: int = 0) -> dict:
+        line, ch = find(LINEAR_DYN, needle, 0, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        return hover_text(self.c.request("textDocument/hover", self.at(needle, delta)))
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_on_a_conversion(self):
+        h = self.hover("linear dyn Task(b)", 1)
+        self.assertIn("linear dyn Task", h)
+        self.assertIn("owns the erased `std.mem.Box(Job)`", h)
+        self.assertIn("consumed exactly once by `close`", h)
+
+    def test_hover_on_a_consuming_call(self):
+        h = self.hover("close()")
+        self.assertIn("consumes `t`: unboxes through the function table", h)
+
+    def test_completion_lists_every_member(self):
+        r = self.c.request("textDocument/completion", self.at("id()"))
+        items = {i["label"]: i for i in r["items"]}
+        self.assertEqual(sorted(items), ["K", "close", "id"])
+        self.assertIn("consumes", items["close"].get("detail", ""))
+        self.assertNotIn("consumes", items["id"].get("detail", ""))
+
+    def test_std_io_docs_and_definition(self):
+        h = self.hover("write_all(\"x\")")
+        self.assertIn("Writes all of `buf`", h)
+        r = self.c.request("textDocument/definition", self.at("write_all(\"x\")"))
+        self.assertTrue(r)
+        loc = r[0] if isinstance(r, list) else r
+        self.assertTrue(loc["uri"].endswith("/std/io.charmi"), loc["uri"])
+
+
+class LinearDynDiagnosticsTest(unittest.TestCase):
+    def test_c007_and_l001_are_published(self):
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("bad_ldyn.charmi")
+            diags = c.open(uri, LINEAR_DYN_BAD)
+            self.assertEqual([d["code"] for d in diags], ["C007"])
+            self.assertIn("could never be consumed", diags[0]["message"])
+            uri2 = uri_for("bad_ldyn2.charmi")
+            diags2 = c.open(uri2, LINEAR_DYN_BAD.replace("fn f(x: linear dyn Show) void {}\n", ""))
+            self.assertEqual([d["code"] for d in diags2], ["L001"])
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)

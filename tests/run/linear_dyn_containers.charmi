@@ -1,0 +1,138 @@
+// `linear dyn I` in containers (phase 5c, decisions D-235..D-238): an
+// array consumed by `for`, a struct field, `?linear dyn I`, a linear
+// closure that owns one and is called once, one returned from a function,
+// a generic `Holder(linear dyn Job)`, `std.mem.leak` in `unsafe`, and a
+// `[2]linear dyn mem.Deinit` over boxes of two disposable linear types.
+// expect-output:
+// 1 2 3
+// field: 4
+// option: 5
+// none
+// closure: 6
+// holder: 7
+// deinit a
+// deinit b
+// leaked live 1
+// gpa: leaked
+
+import std.heap
+import std.mem
+
+extern "c" { fn printf(fmt: *u8, ...) i32 }
+
+const Job = interface {
+    fn done(self: Self) u32
+}
+
+const Step = struct {
+    n: u32,
+    pub fn done(self: Step) u32 { self.n }
+}
+
+fn job(a: mem.Allocator, n: u32) ?linear dyn Job {
+    match mem.Box(Step).new(a, Step { n: n }) {
+        Ok(b) => Some(linear dyn Job(b)),
+        Err(_) => None,
+    }
+}
+
+const Pair = linear struct {
+    first: linear dyn Job,
+    tag: u32,
+}
+
+fn Holder(comptime T: type) type {
+    return linear struct {
+        item: T,
+        const Self = @This()
+        pub fn take(self: Self) T {
+            let Self { item } = self
+            item
+        }
+    }
+}
+
+const A = linear struct {
+    x: u8,
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: A) void {
+        let A { x } = self
+        unsafe { printf("deinit a\n".ptr) }
+    }
+}
+
+const B = linear struct {
+    y: u16,
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: B) void {
+        let B { y } = self
+        unsafe { printf("deinit b\n".ptr) }
+    }
+}
+
+fn live(g: &heap.Gpa) usize { g.stats().live_allocations }
+
+pub fn main() void {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    let a = gpa.allocator()
+    match (job(a, 1), job(a, 2), job(a, 3)) {
+        (Some(x), Some(y), Some(z)) => {
+            let arr: [3]linear dyn Job = [x, y, z]
+            for j in arr {
+                let v = j.done()
+                unsafe { printf(if v == 3 { "%u\n".ptr } else { "%u ".ptr }, v) }
+            }
+        },
+        (p, q, r) => {
+            match p { Some(j) => { let _ = j.done() }, None => {} }
+            match q { Some(j) => { let _ = j.done() }, None => {} }
+            match r { Some(j) => { let _ = j.done() }, None => {} }
+        },
+    }
+    match job(a, 4) {
+        Some(j) => {
+            let p = Pair { first: j, tag: 0 }
+            let Pair { first, tag } = p
+            unsafe { printf("field: %u\n".ptr, first.done() +% tag) }
+        },
+        None => {},
+    }
+    let o = job(a, 5)
+    match o { Some(j) => { unsafe { printf("option: %u\n".ptr, j.done()) } }, None => {} }
+    let none: ?linear dyn Job = None
+    match none { Some(j) => { let _ = j.done() }, None => { unsafe { printf("none\n".ptr) } } }
+    match job(a, 6) {
+        Some(j) => {
+            let c = fn |j| () u32 { j.done() }
+            unsafe { printf("closure: %u\n".ptr, c()) }
+        },
+        None => {},
+    }
+    match job(a, 7) {
+        Some(j) => {
+            let h = Holder(linear dyn Job) { item: j }
+            unsafe { printf("holder: %u\n".ptr, h.take().done()) }
+        },
+        None => {},
+    }
+    match (mem.Box(A).new(a, A { x: 1 }), mem.Box(B).new(a, B { y: 2 })) {
+        (Ok(ba), Ok(bb)) => {
+            let ds: [2]linear dyn mem.Deinit = [linear dyn mem.Deinit(ba), linear dyn mem.Deinit(bb)]
+            for d in ds { d.deinit() }
+        },
+        (ra, rb) => {
+            match ra { Ok(b) => b.deinit(), Err(_) => {} }
+            match rb { Ok(b) => b.deinit(), Err(_) => {} }
+        },
+    }
+    match job(a, 8) {
+        // SAFETY: the job holds nothing but its block, which stays allocated
+        Some(j) => { unsafe { mem.leak(linear dyn Job, j) } },
+        None => {},
+    }
+    unsafe { printf("leaked live %zu\n".ptr, live(&gpa)) }
+    match gpa.deinit() {
+        Ok(_) => { unsafe { printf("gpa: ok\n".ptr) } },
+        Err(_) => { unsafe { printf("gpa: leaked\n".ptr) } },
+    }
+}

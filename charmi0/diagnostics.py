@@ -267,7 +267,9 @@ ERROR_CODES: dict[str, str] = {
     # 4h (decisions D-201): C007, a member not usable through a `dyn` view.
     "C005": "type does not satisfy an interface, or an interface declares conflicting members",
     "C006": "constrained generic body uses a member its interface does not declare",
-    "C007": "member cannot be used through a `dyn` view",
+    # 5c (decisions D-235, D-238): also a `linear dyn` of an interface with
+    # no consuming member, and a member mentioning `Self` through one.
+    "C007": "member cannot be used through a `dyn` view or `linear dyn`",
     # Phase 4 (docs/checklists/phase4a-comptime-eval.md): C008 / C009 are
     # 4a's (decisions D-139), C010 4b's `assert_free` (D-149), C011 4c's
     # `@compile_error`.

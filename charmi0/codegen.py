@@ -476,6 +476,12 @@ class ModuleGen:
         if isinstance(ty, T.DynType):
             # A view: the erased reference and its table (phase 4h, D-202).
             return ir.LiteralStructType([self.ptr_type, self.ptr_type])
+        if isinstance(ty, T.LinearDynType):
+            # The erased box's data pointer and allocator, then the table
+            # (phase 5c, decisions D-237).
+            if ty.alloc is None:
+                raise CodegenInternalError(f"`{ty}` without its allocator type")
+            return ir.LiteralStructType([self.ptr_type, self.mem_type(ty.alloc), self.ptr_type])
         raise CodegenInternalError(f"type has no runtime representation: {ty}")
 
     def vtable_type(self, it: T.InterfaceType) -> ir.LiteralStructType:
@@ -496,6 +502,19 @@ class ModuleGen:
             k += 1
         return ir.LiteralStructType(parts)
 
+    def ldyn_table_type(self, it: T.InterfaceType) -> ir.LiteralStructType:
+        """A table of ``it`` with its consuming slots (phase 5c, D-237):
+        ``vtable_type(it)`` followed by one ``ptr`` per consumer."""
+        lay = it.view_layout
+        if lay is None:
+            raise CodegenInternalError(f"the interface `{it}` has no table layout")
+        parts: list[ir.Type] = []
+        for el in self.vtable_type(it).elements:
+            parts.append(el)
+        for _c in lay.consumers:
+            parts.append(self.ptr_type)
+        return ir.LiteralStructType(parts)
+
     def declare_vtables(self) -> None:
         """Every function table of the program, in ``Program.vtables`` order
         (sema's creation order, so the module is the same for every compile
@@ -510,7 +529,10 @@ class ModuleGen:
                 k += 1
             used.add(name)
             assert isinstance(vt.iface, T.InterfaceType)
-            gv = ir.GlobalVariable(self.module, self.vtable_type(vt.iface), name=name)
+            gty = self.vtable_type(vt.iface)
+            if len(vt.consumers) > 0:
+                gty = self.ldyn_table_type(vt.iface)
+            gv = ir.GlobalVariable(self.module, gty, name=name)
             gv.linkage = "private"
             gv.unnamed_addr = True
             gv.global_constant = True
@@ -525,6 +547,8 @@ class ModuleGen:
                 vals.append(self.const_value(c))
             for sub in vt.embeds:
                 vals.append(ir.values.FormattedConstant(self.ptr_type, self.vtable_globals[sub].get_reference()))
+            for cf in vt.consumers:
+                vals.append(ir.values.FormattedConstant(self.ptr_type, self.callee(cf).get_reference()))
             gv.initializer = ir.Constant(gv.value_type, vals)
 
     def vtable_ref(self, vt: cir.VTable) -> ir.Value:
@@ -1742,6 +1766,38 @@ class FunctionGen:
         return None
 
     def make_view(self, rv: cir.MakeView) -> ir.Value:
+        if isinstance(rv, cir.LinearDynView):
+            # `{ data, vtable }` read through the reference to the `linear
+            # dyn` (phase 5c, D-237).
+            ldt = self.fn.operand_type(rv.ref)
+            if not isinstance(ldt, T.RefType) or not isinstance(ldt.pointee, T.LinearDynType):
+                raise CodegenInternalError(f"linear_dyn_view of {ldt}")
+            ldty = self.m.mem_type(ldt.pointee)
+            base = self.operand(rv.ref)
+            d_addr = self.builder.gep(base, [ir.Constant(I32, 0), ir.Constant(I32, 0)], inbounds=True,
+                                      source_etype=ldty)
+            t_addr = self.builder.gep(base, [ir.Constant(I32, 0), ir.Constant(I32, 2)], inbounds=True,
+                                      source_etype=ldty)
+            vty = self.m.mem_type(rv.ty)
+            v0 = self.builder.insert_value(ir.Constant(vty, None), self.builder.load(d_addr, typ=self.m.ptr_type), 0)
+            return self.builder.insert_value(v0, self.builder.load(t_addr, typ=self.m.ptr_type), 1)
+        if isinstance(rv, cir.MakeLinearDyn):
+            # The box's two words, then the table (phase 5c, D-237).
+            if rv.table is None:
+                raise CodegenInternalError("a `linear dyn` without a function table")
+            bt = self.fn.operand_type(rv.ref)
+            if not isinstance(bt, T.StructType):
+                raise CodegenInternalError(f"make_linear_dyn of {bt}")
+            lay = self.m.struct_layout(bt)
+            pi = bt.field_index("ptr")
+            ai = bt.field_index("alloc")
+            if pi is None or ai is None:
+                raise CodegenInternalError(f"make_linear_dyn of {bt}: no `ptr` / `alloc` field")
+            box = self.operand(rv.ref)
+            lty = self.m.mem_type(rv.ty)
+            w = self.builder.insert_value(ir.Constant(lty, None), self.builder.extract_value(box, lay.llvm_index[pi]), 0)
+            w = self.builder.insert_value(w, self.builder.extract_value(box, lay.llvm_index[ai]), 1)
+            return self.builder.insert_value(w, self.m.vtable_ref(rv.table), 2)
         if rv.table is None:
             raise CodegenInternalError("a view without a function table")
         llty = self.m.mem_type(rv.ty)
@@ -1791,6 +1847,27 @@ class FunctionGen:
         table = self.builder.extract_value(view, 1)
         addr = self.table_slot(table, it, sl.slot)
         params: list[T.Type] = [T.RefType(T.ErasedType(it), sl.mut)]
+        for p in sl.params:
+            params.append(p)
+        fnty = self.m.charmi_fn_type(params, sl.ret, False)
+        return self.builder.load(addr, typ=ir.PointerType(fnty))
+
+    def consumer_callee(self, inst: cir.Call, ld: ir.Value) -> ir.Value:
+        """The entry in consuming slot ``slot`` of the table of the `linear
+        dyn` ``ld`` (phase 5c, D-237), typed ``(p: *mut u8, alloc:
+        Allocator, params..) ret``."""
+        sl = inst.slot
+        assert sl is not None
+        it = sl.iface
+        ldt = self.fn.operand_type(inst.args[0])
+        if not isinstance(it, T.InterfaceType) or it.view_layout is None or not isinstance(ldt, T.LinearDynType):
+            raise CodegenInternalError("a consuming call without a `linear dyn`")
+        assert ldt.alloc is not None
+        table = self.builder.extract_value(ld, 2)
+        field = it.view_layout.consumer_field(sl.slot)
+        addr = self.builder.gep(table, [ir.Constant(I32, 0), ir.Constant(I32, field)], inbounds=True,
+                                source_etype=self.m.ldyn_table_type(it))
+        params: list[T.Type] = [T.RawPtrType(T.U8, True), ldt.alloc]
         for p in sl.params:
             params.append(p)
         fnty = self.m.charmi_fn_type(params, sl.ret, False)
@@ -2198,15 +2275,31 @@ class FunctionGen:
         if len(inst.args) != len(sl.params) + 1:
             raise CodegenInternalError(f"view call of `{sl.name}` with {len(inst.args)} arguments")
         view = self.operand(inst.args[0])
-        llfn = self.view_callee(inst, view)
         ret = sl.ret
         args: list[ir.Value] = []
         sret = is_indirect(ret)
         sret_slot: ir.Value | None = None
+        if sl.consumes:
+            llfn = self.consumer_callee(inst, view)
+        else:
+            llfn = self.view_callee(inst, view)
         if sret:
             sret_slot = self.entry_alloca(ret, "ret")
             args.append(self.opaque(sret_slot))
-        args.append(self.builder.extract_value(view, 0))
+        if sl.consumes:
+            # The entry takes the box's words (phase 5c, D-237).
+            ldt = self.fn.operand_type(inst.args[0])
+            assert isinstance(ldt, T.LinearDynType) and ldt.alloc is not None
+            args.append(self.builder.extract_value(view, 0))
+            av = self.builder.extract_value(view, 1)
+            if is_indirect(ldt.alloc):
+                slot_a = self.entry_alloca(ldt.alloc, "alloc")
+                self.builder.store(av, slot_a)
+                args.append(self.opaque(slot_a))
+            elif not is_novalue(ldt.alloc):
+                args.append(av)
+        else:
+            args.append(self.builder.extract_value(view, 0))
         i = 0
         while i < len(sl.params):
             pt = sl.params[i]

@@ -529,6 +529,15 @@ class ViewLayout:
         # one (``exposes_ref_memory``): only then can code holding a view
         # store a reference into the memory behind it (decisions D-232).
         self.accepts_refs = False
+        # Phase 5c (decisions D-235): the members a ``linear dyn I`` calls
+        # by value (``self: Self``, no other ``Self``), in member-table
+        # order.  Their slots follow the embedded-table pointers, and only
+        # the tables of types some ``linear dyn I(b)`` converts have them.
+        self.consumers: list[str] = []
+
+    def consumer_field(self, k: int) -> int:
+        """The field index of consuming slot ``k`` (phase 5c)."""
+        return len(self.methods) + len(self.consts) + self.embeds + k
 
     def const_field(self, k: int) -> int:
         """The field index of constant slot ``k``."""
@@ -567,6 +576,32 @@ class DynType(Type):
 
 
 @dataclass(frozen=True, eq=True)
+class LinearDynType(Type):
+    """A ``linear dyn I`` (spec 3.5 "`linear dyn I`"; phase 5c, decisions
+    D-235..D-238): an owned, erased ``std.mem.Box(T)`` of some type ``T``
+    satisfying ``iface`` that holds no reference, plus a pointer to ``T``'s
+    function table for ``iface`` (with its consuming slots).  Always
+    linear, never copyable; compared by interface identity only.  It holds
+    the box's ``Allocator`` (``alloc``, std.mem's struct, not compared), so
+    every type walk treats it like that struct: it carries the loans of the
+    allocator the box came from, as ``Box(T)`` does.  Laid out as the
+    literal struct ``{ data: ptr, alloc: Allocator, vtable: ptr }``."""
+
+    iface: "InterfaceType"
+    alloc: "Type | None" = field(default=None, compare=False, hash=False)
+
+    def __str__(self) -> str:
+        name = str(self.iface)
+        if "(" in name or " " in name:
+            name = "(" + name + ")"
+        return "linear dyn " + name
+
+
+def is_linear_dyn(t: "Type | None") -> bool:
+    return isinstance(t, LinearDynType)
+
+
+@dataclass(frozen=True, eq=True)
 class ErasedType(Type):
     """The erased pointee of a view of the interface ``iface`` (phase 4h,
     decisions D-202, D-203): the type of the CIR place ``*w`` for a view
@@ -594,6 +629,8 @@ def contains_dyn(t: "Type") -> bool:
 def _contains_dyn(t: "Type", visiting: set[int]) -> bool:
     if isinstance(t, DynType):
         return True
+    if isinstance(t, LinearDynType):
+        return True  # its allocator's `dyn &RawAllocator` (phase 5c)
     if isinstance(t, StructType):
         if t.uid in visiting:
             return False
@@ -822,6 +859,8 @@ def _contains_param(t: Type, visiting: set[int]) -> bool:
         return any(_contains_param(p, visiting) for p in t.params) or _contains_param(t.ret, visiting)
     if isinstance(t, DynType):
         return t.iface.precheck_only  # a view of an interface a pre-check made (phase 4h)
+    if isinstance(t, LinearDynType):
+        return t.iface.precheck_only
     if isinstance(t, StructType):
         if t.precheck_only:
             return True
@@ -1303,6 +1342,8 @@ def is_linear(t: Type) -> bool:
 
 
 def _is_linear(t: Type, visiting: set[int]) -> bool:
+    if isinstance(t, LinearDynType):
+        return True  # phase 5c: it owns a box
     if isinstance(t, StructType):
         if t.declared_linear:
             return True
@@ -1387,6 +1428,8 @@ def exposes_ref_memory(t: Type) -> bool:
 def _exposes_ref_memory(t: Type, visiting: set[int]) -> bool:
     if isinstance(t, DynType):
         return True
+    if isinstance(t, LinearDynType):
+        return True  # its allocator's view (phase 5c)
     if isinstance(t, (RefType, RawPtrType)):
         return contains_ref(t.pointee) or _exposes_ref_memory(t.pointee, visiting)
     if isinstance(t, SliceType):
@@ -1425,6 +1468,8 @@ def is_view(t: Type) -> bool:
     I`` view is one too (spec 3.5 "Borrowing"; phase 4h, decisions D-200)."""
     if isinstance(t, DynType):
         return True
+    if isinstance(t, LinearDynType):
+        return True  # it holds its box's allocator, as `Box(T)` does (phase 5c)
     if isinstance(t, StructType):
         return t.closure is None and contains_ref(t)
     if isinstance(t, EnumType):
@@ -1440,6 +1485,8 @@ def contains_view(t: Type) -> bool:
 
 def _contains_view(t: Type, visiting: set[int]) -> bool:
     if isinstance(t, DynType):
+        return True
+    if isinstance(t, LinearDynType):
         return True
     if isinstance(t, RefType):
         return _contains_view(t.pointee, visiting)
@@ -1469,6 +1516,8 @@ def _contains_view(t: Type, visiting: set[int]) -> bool:
 def _contains_ref(t: Type, visiting: set[int]) -> bool:
     if isinstance(t, (RefType, SliceType, DynType)):
         return True
+    if isinstance(t, LinearDynType):
+        return True  # its allocator's view (phase 5c)
     if isinstance(t, ErasedType):
         # A view's erased pointee: one of the types with a table for its
         # interface (phase 4h, D-203).
@@ -1587,6 +1636,12 @@ def layout_of(t: Type) -> SizeAlign:
         return SizeAlign(2 * (POINTER_BITS // 8), POINTER_BITS // 8)
     if isinstance(t, (VoidType, NeverType)):
         return SizeAlign(0, 1)
+    if isinstance(t, LinearDynType):
+        # `{ data, alloc, vtable }` (phase 5c, decisions D-237).
+        if t.alloc is None:
+            return NO_LAYOUT
+        ptr = SizeAlign(POINTER_BITS // 8, POINTER_BITS // 8)
+        return _record_layout([ptr, layout_of(t.alloc), ptr])
     if isinstance(t, StructType):
         info = struct_layout_info(t)
         return SizeAlign(info.size, info.align)

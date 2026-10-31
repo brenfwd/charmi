@@ -406,6 +406,11 @@ class DebugInfo:
             vnames = ["data", "vtable"]
             vtypes: list[T.Type] = [T.RawPtrType(T.VOID, ty.mut), T.RawPtrType(T.VOID, False)]
             return self.record(str(ty), ty, vnames, vtypes, [0, 1])
+        if isinstance(ty, T.LinearDynType) and ty.alloc is not None:
+            # The erased box's words and the table (phase 5c, D-237).
+            lnames = ["data", "alloc", "vtable"]
+            ltypes: list[T.Type] = [T.RawPtrType(T.VOID, True), ty.alloc, T.RawPtrType(T.VOID, False)]
+            return self.record(str(ty), ty, lnames, ltypes, [0, 1, 2])
         if isinstance(ty, T.ArrayType):
             sub_range = self.node("DISubrange", {"count": ty.length})
             arr: dict[str, object] = {
