@@ -802,7 +802,7 @@ class PhaseTimeTests(unittest.TestCase):
 
     @performance
     def test_checker_budget(self) -> None:
-        # Best of 5 (CPU time; a loaded host with SMT siblings busy runs
+        # Best of 5 (CPU time; under ci.sh's own parallel load, with SMT siblings busy, it runs
         # about 1.5x slower), scaled up when an empty program is slow (a
         # loaded host slows both alike), as in phases 5c / 5d.
         best = float("inf")
@@ -816,7 +816,7 @@ class PhaseTimeTests(unittest.TestCase):
             after = os.times()
             plain = min(plain, (after.children_user + after.children_system)
                         - (before.children_user + before.children_system))
-        budget = 1.25 * CHECKERS_AFTER * max(1.0, plain / 0.35)
+        budget = 1.6 * CHECKERS_AFTER * max(1.0, plain / 0.35)
         self.assertLess(best, budget, f"checkers {best:.2f} s, empty program {plain:.2f} s")
 
 
