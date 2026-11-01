@@ -281,11 +281,12 @@ def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = 
     elif isinstance(ty, T.LinearDynType):
         # An owned erased box (phase 5c, D-240): a raw data pointer to a
         # value of one of the types with a table for its interface, plus
-        # the box's `Allocator` view.
+        # the box's `Allocator` view.  Like a std owner's field (D-233,
+        # ``owned_field``) the box counts as the erased value stored inline:
+        # its references are walked, the box itself is no pointee (else a
+        # `List(linear dyn I)` could point into itself; D-281).
         if raw:
-            et = T.ErasedType(ty.iface)
-            out.append(et)
-            ref_pointees(et, out, visiting, raw, store)
+            ref_pointees(T.ErasedType(ty.iface), out, visiting, raw, store)
         if ty.alloc is not None:
             ref_pointees(ty.alloc, out, visiting, raw, store)
     elif isinstance(ty, T.DynType):
@@ -411,7 +412,14 @@ def has_component(container: T.Type, ty: T.Type, visiting: set[int]) -> bool:
             if has_component(container, ct, visiting):
                 return True
         return False
+    if isinstance(container, T.LinearDynType):
+        # An owner like Box(T) (D-233): its box counts as the erased value
+        # stored inline, so a reference into the box (`&u32` into a `Step`
+        # behind a `linear dyn Job`) keeps the holder borrowed (D-279, D-281).
+        return has_component(T.ErasedType(container.iface), ty, visiting)
     if isinstance(container, T.StructType):
+        if container.sealed_fields:
+            return False  # nothing points into its fields (D-279)
         if container.uid in visiting:
             return False
         visiting.add(container.uid)
@@ -482,9 +490,11 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
         return raw
     if isinstance(ty, T.LinearDynType):
         # It owns its erased box through a raw data pointer and holds the
-        # box's `Allocator` view: like 5b's Box(T) it may own memory of any
-        # type and keeps every loan it was built from (decisions D-240).
-        return raw or _reaches(T.ErasedType(ty.iface), raw, visiting)
+        # box's `Allocator` view.  Like a std owner (D-233) the pointer
+        # counts as the erased value stored inline, so it reaches what the
+        # types with a table for the interface reach (decisions D-240,
+        # D-279); ``has_component`` and ``ref_pointees`` agree (D-281).
+        return _reaches(T.ErasedType(ty.iface), raw, visiting)
     if isinstance(ty, T.RefType):
         if ty.mut and not raw:
             return True
@@ -514,7 +524,8 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
             return False
         visiting.add(ty.uid)
         for f in ty.fields:
-            if _reaches(owned_field(ty, f.ty), raw, visiting):
+            inner = owned_field(ty, f.ty)
+            if _reaches(inner, raw, visiting):
                 return True
         return False
     if isinstance(ty, T.EnumType):
@@ -2114,6 +2125,94 @@ def check_function(fn: cir.Function, diags: Diagnostics) -> None:
     _FnChecker(fn, diags).run()
 
 
+def in_std_file(span: Span | None) -> bool:
+    """True if ``span`` is in a file of the standard library."""
+    return span is not None and span.file.value_path.startswith("<std>")
+
+
+def reference_keeper(ty: T.Type, seen: set[int]) -> str:
+    """The first user (non-std) struct reachable from a value of type ``ty``
+    (through references, slices, views and fields) with a field that holds a
+    reference, as "`Keep` keeps a reference in its field `last` (`[]u8`)";
+    "" if there is none.  ``seen`` holds the struct / enum / interface uids
+    already explored, so a self-referential type is walked once."""
+    if isinstance(ty, (T.RefType, T.RawPtrType)):
+        return reference_keeper(ty.pointee, seen)
+    if isinstance(ty, T.SliceType):
+        return reference_keeper(ty.elem, seen)
+    if isinstance(ty, T.ArrayType):
+        return reference_keeper(ty.elem, seen)
+    if isinstance(ty, T.TupleType):
+        for e in ty.elems:
+            found = reference_keeper(e, seen)
+            if found != "":
+                return found
+        return ""
+    if isinstance(ty, (T.DynType, T.LinearDynType)):
+        return reference_keeper(T.ErasedType(ty.iface), seen)
+    if isinstance(ty, T.ErasedType):
+        if -ty.iface.uid - 1 in seen:
+            return ""
+        seen.add(-ty.iface.uid - 1)
+        for ct in ty.iface.view_types:
+            found = reference_keeper(ct, seen)
+            if found != "":
+                return found
+        return ""
+    if isinstance(ty, T.StructType):
+        if ty.uid in seen:
+            return ""
+        seen.add(ty.uid)
+        if not in_std_file(ty.span) and not ty.closure:
+            for f in ty.fields:
+                if T.contains_ref(f.ty):
+                    return f"`{ty}` keeps a reference in its field `{f.name}` (`{f.ty}`)"
+        for f in ty.fields:
+            found = reference_keeper(f.ty, seen)
+            if found != "":
+                return found
+        return ""
+    if isinstance(ty, T.EnumType):
+        if ty.uid in seen:
+            return ""
+        seen.add(ty.uid)
+        for v in ty.variants:
+            if v.payload is not None:
+                found = reference_keeper(v.payload, seen)
+                if found != "":
+                    return found
+    return ""
+
+
+def note_stored_reference(fn: cir.Function, diags: Diagnostics, first: int) -> None:
+    """A borrow error found in a std function instance (B001 / B003 / B004)
+    may be caused by a user type the instance is made for: a `Writer` whose
+    `write` keeps its `buf` in a field is called by std with a stack buffer
+    (phase 5h, decisions D-279).  The error gets a note naming that type and
+    field, from the types of the function's parameters."""
+    if not in_std_file(fn.span) or len(fn.instance_notes) == 0:
+        return
+    note = ""
+    looked = False
+    i = first
+    while i < len(diags.items):
+        d = diags.items[i]
+        i += 1
+        if d.severity != "error" or d.code not in ("B001", "B003", "B004"):
+            continue
+        if not looked:
+            looked = True
+            seen: set[int] = set()
+            for pid in fn.params:
+                found = reference_keeper(fn.locals[pid].ty, seen)
+                if found != "":
+                    note = (found + ": a reference this call lends to it can outlive the call, so std's use "
+                            "of the type is rejected here (decisions D-047, D-279)")
+                    break
+        if note != "":
+            d.notes.append(note)
+
+
 def check_program(prog: cir.Program, diags: Diagnostics) -> None:
     # The pre-check functions of `pub` generics first (spec 6.2, decisions
     # D-148): each L-code is one C003 at the definition, anything else is
@@ -2131,5 +2230,6 @@ def check_program(prog: cir.Program, diags: Diagnostics) -> None:
     for fn in prog.functions:
         first = len(diags.items)
         check_function(fn, diags)
+        note_stored_reference(fn, diags, first)
         if len(fn.instance_notes) > 0:
             note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

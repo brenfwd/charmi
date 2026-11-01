@@ -971,7 +971,9 @@ resolve can reject them with a helpful N009.
   region evaluated by `finish_comptime`; only the taken branch is checked
   and returned (an `HBlock`; a false condition without `else` an empty
   `void` block); in the pre-check an unknown condition checks both branches
-  into an `HIf` on an `HOpaque` (`check_unknown_if`, `ct_unknown`).
+  into an `HIf` on an `HOpaque` (`check_unknown_if`, `ct_unknown`); a call of
+  a generic with the pre-check's opaque `T` (`comptime if mem.disposable(T)`)
+  is unknown too (`calls_precheck_instance`, D-279).
   **Untaken branches** (phase 4i, D-208): `check_comptime_if` hands the
   untaken branch to `BodyChecker.resolve_untaken` -- also, in the
   pre-check, both branches of an unknown condition, and a `comptime for`
@@ -1989,7 +1991,17 @@ to a reference copied out of memory behind a reference (`copy (*hr).r`,
 `operand_loans`): it holds the loans stored there, not the container's.
 A sealed view's pointees stop at its erased pointee; a kept loan on a place
 that may hold an allocator object also keeps that place's local's loans
-(transitively, D-246).
+(transitively, D-246).  Final owner rules (D-233, D-279): a std owner's raw
+pointer field counts as its pointee stored inline (`owned_field`), the
+pointer of a `linear dyn I` as the erased value of `I` stored inline
+(`_reaches`, `ref_pointees` and `has_component` agree, D-281: a reference into
+the box -- the erased value or any part of it, `&u32` into a `Step` -- keeps a
+loan on the `linear dyn` place or on any holder of it, while the box is no
+pointee of its own, so a drained element keeps nothing), and a std struct declaring `SEALED_FIELDS` (`Allocator`) has no
+components but itself in `has_component` -- which is why `Allocator.depth` can
+be a `u8`.  A B001 / B003 / B004 inside a std function instance gets the
+`note_stored_reference` note naming a user type and field that keep a
+reference (its walk keeps a visited set keyed by type uid).
 The type walks (`ref_pointees`, `has_component`, `reaches_mut_ref`,
 `reaches_raw_ptr`) never empty their `visiting` set, so they are linear on
 type DAGs, and the filter's queries are memoized per function.  At a
@@ -2613,6 +2625,11 @@ a non-Linux build.
   `test` blocks (tests/unit/test_std_tests.py), run by `charmi0 test std`.
 * **Allocators** call their backing inside `unsafe { }` (a view call is a
   callee of every `alloc_bytes`, D-224 (f)); the depth bound is 15 layers.
+  Stack bound of a chain (D-280): the call cycle counts once
+  (`unchecked_depths`), so 14 activations of a layer's deepest chain
+  (`Allocator.bytes` + `Arena.alloc_bytes`, or + `Gpa.alloc_bytes` +
+  `gpa_alloc`: 288 B at -O0, 56 B at -O2) are unchecked and stay under
+  4 KiB (tests/unit/test_phase5h.py).
   `Allocator.of` is `unsafe` (D-230); std's own depth-0 allocators use the
   `pub(package)` `Allocator.trusted`.
 

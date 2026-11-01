@@ -1,0 +1,111 @@
+// A `Box(u8)` next to an `Allocator` (phase 5h, decisions D-279): the
+// allocator's `depth: u8` field is no longer a place a `[]u8` / `*u8`
+// could point into, so none of this is a false B001.  A `List(Box(u8))` is
+// drained while a `dyn &RawAllocator` view of a user allocator lives, and a
+// box is handed back through a `(AllocError, Box(u8))!void` error under
+// `defer`.
+// expect-output:
+// sum: 60 count 3
+// refused: 7 hits 4
+// view: allocs 5 frees 5
+// gpa: ok
+
+import std.heap
+import std.mem
+import std.io
+import std.collections.List
+import std.str.fmt
+
+const Counts = struct { allocs: u32, frees: u32 }
+
+const Counting = struct {
+    counts: *mut Counts,
+    inner: mem.Allocator,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) mem.AllocError!*mut u8 {
+        unsafe { (*self.counts).allocs = (*self.counts).allocs +% 1 }
+        let p = unsafe { self.inner.alloc(u8, size) }?
+        Ok(p)
+    }
+
+    pub unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        unsafe {
+            (*self.counts).frees = (*self.counts).frees +% 1
+            self.inner.free(u8, p, size)
+        }
+    }
+}
+
+// Boxes `v` from `a` and pushes it; a full list hands the box back.
+fn stash(l: &mut List(mem.Box(u8)), b: mem.Box(u8), hits: &mut u32) (mem.AllocError, mem.Box(u8))!void {
+    defer { *hits = *hits +% 1 }
+    l.try_push(b)
+}
+
+fn drain_sum(l: List(mem.Box(u8))) (u32, u32) {
+    var sum: u32 = 0
+    var count: u32 = 0
+    let e = for b in l.drain() {
+        sum = sum +% (*b.get() as u32)
+        count = count +% 1
+        b.deinit()
+    }
+    e.free_empty()
+    (sum, count)
+}
+
+fn run_all(w: dyn io.Writer) void {
+    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+    var counts = Counts { allocs: 0, frees: 0 }
+    let c = Counting { counts: &mut counts as *mut Counts, inner: heap.page() }
+    let rv = dyn mem.RawAllocator(&c)            // a view that lives across the drain
+    // SAFETY: `Counting` hands out page blocks unchanged
+    let boxes = unsafe { mem.Allocator.of(rv) }
+    var hits: u32 = 0
+    var l = List(mem.Box(u8)).init(gpa.allocator())
+    var i: u8 = 1
+    while i <= 3 {
+        match mem.Box(u8).new(boxes, i * 10) {
+            Ok(b) => match stash(&mut l, b, &mut hits) {
+                Ok(_) => {},
+                Err((_, b2)) => { b2.deinit() },
+            },
+            Err(_) => {},
+        }
+        i += 1
+    }
+    let (sum, count) = drain_sum(l)
+    let _ = fmt("sum: {} count {}\n", .{sum, count}).write_to(w)
+
+    // A list too small for one element: the box comes back through the error.
+    var small: [16]u8 = [0u8] ** 16
+    let fb = heap.FixedBuffer.init(&mut small)
+    var l2 = List(mem.Box(u8)).init(fb.allocator())
+    var back: u8 = 0
+    match mem.Box(u8).new(boxes, 7) {
+        Ok(b) => match stash(&mut l2, b, &mut hits) {
+            Ok(_) => {},
+            Err((_, b2)) => { back = *b2.get()
+ b2.deinit() },
+        },
+        Err(_) => {},
+    }
+    let e2 = for b in l2.drain() { b.deinit() }
+    e2.free_empty()
+    let _ = fmt("refused: {} hits {}\n", .{back, hits}).write_to(w)
+    // The view is still usable after the drains.
+    let ok = rv.alloc_bytes(8, 8)
+    match ok { Ok(p) => { unsafe { rv.free_bytes(p, 8, 8) } }, Err(_) => {} }
+    let _ = fmt("view: allocs {} frees {}\n", .{counts.allocs, counts.frees}).write_to(w)
+    match gpa.deinit() {
+        Ok(_) => { let _ = w.print("gpa: ok\n") },
+        Err(_) => { let _ = w.print("gpa: leaked\n") },
+    }
+}
+
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    run_all(dyn io.Writer(&mut stdout))
+    env.finish()
+    Ok({})
+}

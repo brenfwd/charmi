@@ -1560,6 +1560,102 @@ class StdHeapTest(unittest.TestCase):
         self.assertIn("Allocator", self.hover("mem.Allocator)", 4))
 
 
+HEAP_DOCS = """\
+import std.heap
+import std.mem
+import std.mem.Deinit
+
+fn needs(comptime T: type) bool {
+    T.satisfies(mem.Deinit)
+}
+
+fn grab(n: usize) mem.AllocError!u32 {
+    let a: mem.Allocator = heap.page()
+    let p = a.alloc(u32, 4)?
+    let q = mem.Allocator.alloc(a, u32, n)?
+    unsafe { a.free(u32, p, 4) }
+    unsafe { a.free(u32, q, n) }
+    Ok(1)
+}
+
+pub fn main() void {
+    let _ = needs(u32)
+    let _ = grab(2)
+}
+"""
+
+
+class StdDocsHoverTest(unittest.TestCase):
+    """Hover and definition on `mem.Deinit` and `Allocator.alloc` (phase 5h,
+    closing 5b's tooling item)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("heap_docs.charmi")
+        cls.diags = cls.c.open(cls.uri, HEAP_DOCS)
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.c.shutdown_and_exit()
+        assert code == 0, code
+
+    def at(self, needle: str, delta: int = 0) -> dict:
+        line, ch = find(HEAP_DOCS, needle, 0, delta)
+        return self.c.pos(self.uri, line, ch)
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        return hover_text(self.c.request("textDocument/hover", self.at(needle, delta)))
+
+    def definition_line(self, needle: str, delta: int, file_suffix: str, decl: str) -> None:
+        r = self.c.request("textDocument/definition", self.at(needle, delta))
+        self.assertEqual(len(r), 1, r)
+        self.assertTrue(urllib.parse.unquote(r[0]["uri"]).endswith(file_suffix), r)
+        path = urllib.parse.unquote(r[0]["uri"])[len("file://"):]
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        want = [i for i, ln in enumerate(lines) if decl in ln]
+        self.assertEqual(len(want) > 0, True, decl)
+        self.assertIn(r[0]["range"]["start"]["line"], want, (r, decl))
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_deinit_in_satisfies(self):
+        h = self.hover("mem.Deinit)", 4)
+        self.assertIn("Deinit", h)
+        self.assertIn("fn deinit(self: Self) void", h)
+        self.assertIn("What a linear type declares to be destroyable", h)
+
+    def test_hover_deinit_at_import(self):
+        h = self.hover("import std.mem.Deinit", len("import std.mem."))
+        self.assertIn("Deinit", h)
+        self.assertIn("fn deinit(self: Self) void", h)
+        self.assertIn("What a linear type declares to be destroyable", h)
+
+    def test_hover_allocator_alloc_on_local(self):
+        h = self.hover("a.alloc(u32, 4)", 2)
+        self.assertIn("comptime T: type", h)
+        self.assertIn("alloc", h)
+        self.assertIn("Room for `n` uninitialized `T`s", h)
+
+    def test_hover_allocator_alloc_qualified(self):
+        h = self.hover("mem.Allocator.alloc(", len("mem.Allocator."))
+        self.assertIn("comptime T: type", h)
+        self.assertIn("Room for `n` uninitialized `T`s", h)
+
+    def test_definition_deinit(self):
+        self.definition_line("mem.Deinit)", 4, "std/mem.charmi", "pub const Deinit = interface")
+        self.definition_line("import std.mem.Deinit", len("import std.mem."), "std/mem.charmi",
+                             "pub const Deinit = interface")
+
+    def test_definition_alloc(self):
+        decl = "pub fn alloc(self: Allocator, comptime T: type, n: usize)"
+        self.definition_line("a.alloc(u32, 4)", 2, "std/mem.charmi", decl)
+        self.definition_line("mem.Allocator.alloc(", len("mem.Allocator."), "std/mem.charmi", decl)
+
+
 LINEAR_DYN = """\
 import std.heap
 import std.io

@@ -1005,7 +1005,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 
 ### Phase 5: Standard library, part 1
 
-- [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`, `std.mem.Deinit` / `disposable` / `dispose`.
+- [x] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`, `std.mem.Deinit` / `disposable` / `dispose`.
 - [x] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values), plain / `try_` ownership pairs, `deinit` of disposable elements, sort, `Map.entry`.
 - [x] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
 - [x] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.

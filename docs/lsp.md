@@ -281,7 +281,14 @@ uv run python -m unittest discover -s tests/lsp -t .   # the same tests in one p
 * `tests/lsp/test_features.py` `StdHeapTest` (phase 5b): hover shows
   `[]mut u8` and std.heap's / std.mem's signatures with their `///` docs,
   definition jumps into `std/heap.charmi` (`heap.page`, `Arena.init`).
-  Completion after `mem.` / `heap.` is not covered yet.
+  Completion after `mem.` / `heap.` lists only `pub` items (`test_completion_after_mem_and_heap`).
+* `StdDocsHoverTest` (phase 5h): hover and definition on `mem.Deinit` (at
+  `T.satisfies(mem.Deinit)` in a user generic, and at `Deinit` after
+  `import std.mem.Deinit`) show `fn deinit(self: Self) void` with the `///`
+  text; on `Allocator.alloc` (`a.alloc(u32, 4)` on a local `a: mem.Allocator`
+  and `mem.Allocator.alloc`) they show the signature with `comptime T: type`
+  and the `///` text.  Definition lands on the declaration's line in
+  `std/mem.charmi` (found by searching the file).
 
 * `tests/lsp/test_env.py` (phase 5f): no diagnostics for `pub fn main(env:
   Env) !void` and Env / Allocator tests; hover and definition of `Env`

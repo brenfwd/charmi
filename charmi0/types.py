@@ -991,6 +991,11 @@ class StructType(Type):
     # other live value reaches, so the borrow checker treats the pointee as
     # if it were stored inline.
     owner: bool = False
+    # Phase 5h (decisions D-279): a std struct declaring `SEALED_FIELDS` --
+    # no reference can point into its fields (only std code could make one
+    # and it does not), so for ``borrow.has_component`` the struct has no
+    # components but itself (std.mem's `Allocator.depth`).
+    sealed_fields: bool = False
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
