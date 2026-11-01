@@ -59,10 +59,15 @@ Test kinds:
   errors=E)`` plus the failing shards' output otherwise), as one ``unittest
   discover`` would.
   tests/run_lsp.py runs tests/lsp the same way.
+* ``--perf`` runs only tests/unit's performance-marked tests
+  (``tests/procs.py``'s ``performance``; no corpus), one process per module
+  and one at a time, so nothing competes for the CPU they time.  ./ci.sh
+  runs its unit stage with ``CHARMI_PERF=skip`` (which skips them) and then
+  ``--perf`` as its serial performance stage, after every parallel stage.
 
 Usage::
 
-    uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--lint] [--variants FLAGS;FLAGS...]
+    uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--perf] [--lint] [--variants FLAGS;FLAGS...]
 
 ``--lint`` only parses and cross-checks the test headers (no compiler needed).
 ``--variants`` builds every run test once per semicolon-separated set of
@@ -1330,11 +1335,11 @@ def parse_unittest_tail(text: str) -> tuple[int | None, dict[str, int], str]:
     return ran, counts, verdict
 
 
-def run_test_module(module: str, verbose: bool) -> ShardResult:
+def run_test_module(module: str, verbose: bool, names: list[str] | None = None) -> ShardResult:
     """One ``python -m unittest NAME`` process (NAME a module, a class or a
-    test method) with its own TMPDIR (so tests of different shards never
-    share temporary files)."""
-    argv = [sys.executable, "-m", "unittest", module]
+    test method; ``names`` instead, when given, several of them) with its own
+    TMPDIR (so tests of different shards never share temporary files)."""
+    argv = [sys.executable, "-m", "unittest"] + (names if names is not None else [module])
     if verbose:
         argv.append("-v")
     tmp = tempfile.mkdtemp(prefix="charmi-shard-")
@@ -1467,6 +1472,50 @@ def run_unit_tests(verbose: bool, jobs: int | None = None) -> tuple[bool, str]:
     return ok, (out + "\n" if out != "" else "") + ran + "\n\n" + verdict + "\n"
 
 
+LIST_PERF_TESTS = """\
+import sys, unittest
+from tests.procs import performance_ids
+for i in performance_ids(unittest.defaultTestLoader.discover(sys.argv[1], top_level_dir=".")):
+    print(i)
+"""
+
+
+def run_perf_tests(verbose: bool) -> int:
+    """``--perf``: only the performance-marked tests of tests/unit
+    (tests/procs.py ``performance``), one process per module, one process at
+    a time, so nothing else competes for the CPU they time (./ci.sh's
+    serial performance stage).  Prints each module's line and unittest's
+    summary for the whole run; 0 if every test passed."""
+    # Neither tier switch may skip the very tests this mode exists to run
+    # (a CHARMI_QUICK=1 left in the shell would turn every one into a skip).
+    os.environ.pop("CHARMI_PERF", None)
+    os.environ.pop("CHARMI_QUICK", None)
+    t0 = time.monotonic()
+    proc = subprocess.run([sys.executable, "-c", LIST_PERF_TESTS, os.path.join(TESTS_DIR, "unit")],
+                          cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    ids = proc.stdout.split()
+    if proc.returncode != 0 or len(ids) == 0:
+        print(f"{FAIL:8} performance tests: cannot list them (exit {proc.returncode})")
+        for line in clip(proc.stdout + proc.stderr, 200).split("\n"):
+            print("    " + line)
+        return 1
+    groups: dict[str, list[str]] = {}
+    for i in ids:
+        groups.setdefault(i.split(".")[2], []).append(i)  # tests.unit.MODULE.Class.method
+    results: list[ShardResult] = []
+    for module, names in groups.items():
+        r = run_test_module(module, verbose, names)
+        results.append(r)
+        print(f"{PASS if r.ok else FAIL:8} {module}: {r.ran} performance test{'s' if r.ran != 1 else ''}"
+              f" ({r.seconds:.1f}s)", flush=True)
+        if not r.ok or verbose:
+            for line in clip(r.text, 200).split("\n"):
+                print("    " + line)
+    ran, verdict = shard_summary(results, time.monotonic() - t0)
+    print(f"\nperformance tests: {ran}, {verdict}")
+    return 0 if all(r.ok for r in results) else 1
+
+
 def unit_summary(text: str) -> str:
     """The `Ran N tests` line plus the OK/FAILED line of unittest output."""
     ran = ""
@@ -1501,6 +1550,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("-v", "--verbose", action="store_true", help="show details for passing tests too")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel jobs (default: CPU count)")
     ap.add_argument("--unit", action="store_true", help="also run tests/unit (python -m unittest)")
+    ap.add_argument("--perf", action="store_true",
+                    help="only run tests/unit's performance-marked tests, one process at a time "
+                         "(no corpus; ./ci.sh's serial performance stage)")
     ap.add_argument("--lint", action="store_true",
                     help="only check test headers and markers; do not run the compiler")
     ap.add_argument("--compiler", default="",
@@ -1530,6 +1582,8 @@ def parse_flag_sets(text: str) -> list[list[str]]:
 
 def main(argv: list[str]) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.perf:
+        return run_perf_tests(args.verbose)
     opts = Options()
     if args.compiler != "":
         opts.compiler = shlex.split(args.compiler)

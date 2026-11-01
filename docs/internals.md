@@ -3045,16 +3045,23 @@ test` on each example with `test` blocks at those levels, which must exit
 0 and print its `// expect-test-output:` block; then `tests/run_lsp.py` and
 the VS Code extension tests).  The stages are independent and run
 concurrently, each into its own log; ci.sh prints the logs in that fixed
-order, then a PASS/FAIL table, and exits with the first failing stage's
-status.  `./ci.sh --quick` (the inner loop, about a minute) runs the
-corpus at `-O0`, tests/unit with `CHARMI_QUICK=1` -- which skips the tests
-marked `@corpus_wide` or `@performance` (`tests/procs.py`) -- and `charmi0
-test std`, and says that it is the quick tier.  `--unit` and
-`tests/run_lsp.py` run each unittest module as its own process
-(`CHARMI_UNIT_JOBS`, `CHARMI_LSP_JOBS`, default min(8, CPUs/2), longest
-first by the measured `UNIT_WEIGHTS` / `LSP_WEIGHTS`, one TMPDIR each; the
-`SPLIT_MODULES` one process per class or test method) and print
-unittest's summary for the whole run; the corpus-wide tests
+order.  Its unit tests run with `CHARMI_PERF=skip`, which skips the tests
+marked `@performance` (`tests/procs.py`: they time the compiler, and
+contention with the other stages made them fail spuriously); once every
+parallel stage has finished, a last, serial stage, `performance` (`uv run
+python tests/run_tests.py --perf`: only the performance-marked tests of
+tests/unit, found by their `charmi_tier` attribute, one process per module
+and one at a time), runs them alone.  ci.sh then prints a PASS/FAIL table
+(one row per stage, the performance stage included) and exits with the
+first failing stage's status.  `./ci.sh --quick` (the inner loop, about
+a minute) runs the corpus at `-O0`, tests/unit with `CHARMI_QUICK=1` --
+which skips the tests marked `@corpus_wide` or `@performance`
+(`tests/procs.py`) -- and `charmi0 test std`, and says that it is the
+quick tier.  `--unit` and `tests/run_lsp.py` run each unittest module as
+its own process (`CHARMI_UNIT_JOBS`, `CHARMI_LSP_JOBS`, default min(8,
+CPUs/2), longest first by the measured `UNIT_WEIGHTS` / `LSP_WEIGHTS`,
+one TMPDIR each; the `SPLIT_MODULES` one process per class or test
+method) and print unittest's summary for the whole run; the corpus-wide tests
 (`TrapAuditTests`, `test_lower`'s corpus test, `test_variants`, the LSP
 `PipelineCorpusTest`, whose two tests share one analysis per file) check
 their programs in `CHARMI_TEST_PROCS` worker processes (`tests/procs.py`,

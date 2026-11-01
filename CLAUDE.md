@@ -23,7 +23,13 @@ Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide
 performance tests, std at -O0; about a minute) or targeted tests
 (`tests/run_tests.py -k NAME`, `python -m unittest tests.unit.test_x`). Full `./ci.sh`
 before every commit: it adds the -O2/-Os/-g variants, the corpus-wide and performance
-tests, std at -O2 -g, the examples and the tooling tests.
+tests, std at -O2 -g, the examples and the tooling tests. The performance tests
+(`@performance`, CPU-time budgets) do not run in the parallel unit stage
+(`CHARMI_PERF=skip` skips them there): after every parallel stage has finished, ci.sh
+runs them alone in a serial `performance` stage (`tests/run_tests.py --perf`, one process
+at a time, about 75 s), which has its own row in the summary table. Run that stage alone
+with `uv run python tests/run_tests.py --perf`. Do not widen a budget because it failed
+under load; check it with `--perf` on an idle machine first.
 
 Why: the agent session runs in a tmux systemd scope with `OOMPolicy=stop`. If the
 kernel OOM killer kills any process inside it, the whole session is stopped and every

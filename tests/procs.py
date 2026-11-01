@@ -18,6 +18,14 @@ a plain loop would.
 ``corpus_wide`` and ``performance`` mark the tests that only the full tier
 runs: ``./ci.sh --quick`` sets ``CHARMI_QUICK=1``, which skips them (each
 skip names the tier); every other run, ``./ci.sh`` included, runs them.
+
+The performance tests time the compiler, so the full ``./ci.sh`` keeps them
+out of its parallel stages, where CPU contention makes them fail spuriously:
+its unit stage runs with ``CHARMI_PERF=skip``, which skips them (with a
+reason), and after every parallel stage has finished a serial
+``performance`` stage runs ``tests/run_tests.py --perf``, which runs only
+the performance-marked tests (found by their ``charmi_tier`` attribute,
+``performance_ids``), one process at a time.
 """
 
 from __future__ import annotations
@@ -39,12 +47,43 @@ def quick_tier() -> bool:
     return os.environ.get("CHARMI_QUICK", "") == "1"
 
 
+def perf_skipped() -> bool:
+    """True under ``CHARMI_PERF=skip`` (./ci.sh's parallel unit stage)."""
+    return os.environ.get("CHARMI_PERF", "") == "skip"
+
+
 def full_tier(kind: str) -> Callable[[T], T]:
-    """A decorator (test method or class): skipped by the quick tier."""
+    """A decorator (test method or class): skipped by the quick tier, and a
+    performance test also under ``CHARMI_PERF=skip``."""
     def mark(obj: T) -> T:
         setattr(obj, "charmi_tier", kind)
-        return unittest.skipIf(quick_tier(), f"{kind} test: full tier only (./ci.sh, not --quick)")(obj)
+        obj = unittest.skipIf(quick_tier(), f"{kind} test: full tier only (./ci.sh, not --quick)")(obj)
+        if kind == "performance":
+            obj = unittest.skipIf(perf_skipped(),
+                                  "performance test: CHARMI_PERF=skip (./ci.sh runs it in its serial "
+                                  "performance stage)")(obj)
+        return obj
     return mark
+
+
+def tier_of(test: unittest.TestCase) -> str | None:
+    """The ``full_tier`` kind of a loaded test: its method's, else its class's."""
+    method = getattr(type(test), test._testMethodName, None)
+    kind = getattr(method, "charmi_tier", None)
+    if kind is None:
+        kind = getattr(type(test), "charmi_tier", None)
+    return kind if isinstance(kind, str) else None
+
+
+def performance_ids(suite: unittest.TestSuite) -> list[str]:
+    """The ids of the performance-marked tests of a loaded suite, in order."""
+    out: list[str] = []
+    for t in suite:
+        if isinstance(t, unittest.TestSuite):
+            out.extend(performance_ids(t))
+        elif isinstance(t, unittest.TestCase) and tier_of(t) == "performance":
+            out.append(t.id())
+    return out
 
 
 # A test over the whole corpus (every program, or every file).

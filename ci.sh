@@ -6,7 +6,8 @@
 #                      every run/test case again at -O2, -Os, -g, -O2 -g and
 #                      -Os -g, tests/unit, the standard library's tests at
 #                      -O0 and at -O2 -g, the examples, then the tooling
-#                      tests (language server, VS Code extension).
+#                      tests (language server, VS Code extension); after
+#                      all of those, the serial performance stage.
 #   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
 #                      the corpus at -O0, tests/unit without the corpus-wide
 #                      and performance tests (tests/procs.py's `corpus_wide`
@@ -32,6 +33,15 @@
 # then a PASS/FAIL table.  The exit status is that of the first failing stage
 # in that order (0 if every stage passed); every stage runs even if an
 # earlier one fails.
+#
+# The performance tests (tests/procs.py's `performance`: CPU-time budgets
+# and scaling bounds) are not run by the parallel tests/unit shards, where
+# contention with the other stages made them fail spuriously: the full
+# tier's unit stage runs with CHARMI_PERF=skip, and once every parallel
+# stage has finished (and its log is printed), the last stage, "performance"
+# (tests/run_tests.py --perf), runs only those tests, one process at a time,
+# alone on the machine (about 75 s).  It is in the table and the exit status
+# like any other stage.  The quick tier skips them (CHARMI_QUICK=1).
 #
 # CHARMI_CI_JOBS (default: the CPU count) scales the parallelism: the corpus
 # (with its variants) gets CHARMI_CI_JOBS compiler jobs (-j; a -j in the
@@ -149,7 +159,7 @@ else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
     # (decisions D-098); from the same front end as that build.
-    start corpus "corpus + variants + unit" \
+    start corpus "corpus + variants + unit" env CHARMI_PERF=skip \
         uv run python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     start std "std -O0" uv run charmi0 test std
@@ -172,15 +182,26 @@ else
 fi
 
 status=0
-for name in $stages; do
-    eval "wait \$pid_$name"
-    rc=$(cat "$logs/$name.rc" 2>/dev/null || echo 2)
-    echo "==== ci.sh: $(cat "$logs/$name.label") ($(cat "$logs/$name.secs" 2>/dev/null || echo ?) s, exit $rc) ===="
-    cat "$logs/$name.log"
+# report NAME: wait for stage NAME, print its header and log, note its status.
+report() {
+    eval "wait \$pid_$1"
+    rc=$(cat "$logs/$1.rc" 2>/dev/null || echo 2)
+    echo "==== ci.sh: $(cat "$logs/$1.label") ($(cat "$logs/$1.secs" 2>/dev/null || echo ?) s, exit $rc) ===="
+    cat "$logs/$1.log"
     if [ "$rc" -ne 0 ] && [ "$status" -eq 0 ]; then
         status=$rc
     fi
+}
+for name in $stages; do
+    report "$name"
 done
+
+if [ -z "$quick" ]; then
+    # Serial, after everything above: nothing else competes for the CPU
+    # the performance tests time.
+    start performance "performance (serial)" uv run python tests/run_tests.py --perf
+    report performance
+fi
 
 echo
 echo "ci.sh stage                result  seconds"
