@@ -147,13 +147,20 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([(d.code, d.span.line) for d in bad.items], [("C005", 6)], bad.render("short"))
 
 
+def squash(s: str) -> str:
+    """``s`` without whitespace and without a comma before a ``)``."""
+    return "".join(s.split()).replace(",)", ")")
+
+
 class StdAdoptionTests(unittest.TestCase):
     def test_declared_list(self):
         for path, needles in STD_DECLARED.items():
             with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
                 text = fh.read()
             for needle in needles:
-                self.assertIn(needle, text, path)
+                # Layout-insensitive: `charmi0 fmt` breaks a long list one
+                # entry per line with a trailing comma.
+                self.assertIn(squash(needle), squash(text), path)
         # Nothing else in std declares one (the list is the record).
         found: list[str] = []
         for base, _dirs, files in os.walk(os.path.join(ROOT, "std")):

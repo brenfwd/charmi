@@ -451,9 +451,44 @@ def nest_groups(src: SourceFile, flat: list[Token]) -> list[Token]:
     return out
 
 
+class Trivia:
+    """One ``//`` or ``///`` comment of a file lexed in trivia mode (phase
+    5.2, the formatter; decisions D-296): ``kind`` "line" or "doc"
+    (``///`` but not ``////``), ``text`` the exact source text from the
+    first ``/`` to the end of its line (without the newline), ``span`` its
+    span, ``own_line``: only blanks precede it on its line, and
+    ``blank_lines_before``: the number of empty lines between it and the
+    previous token or comment."""
+
+    def __init__(self, kind: str, text: str, span: Span, own_line: bool, blank_lines_before: int):
+        self.kind = kind
+        self.text = text
+        self.span = span
+        self.own_line = own_line
+        self.blank_lines_before = blank_lines_before
+
+    def __repr__(self) -> str:
+        return f"Trivia({self.kind}, {self.text!r}, {self.span.line}:{self.span.col})"
+
+
+class TriviaSink:
+    """What ``lex(src, diags, trivia=sink)`` keeps beyond the tokens (phase
+    5.2, decisions D-296): every comment in source order (also those inside
+    raw groups and ``quote`` bodies), and for each token's start offset the
+    number of newlines between it and the previous token or comment."""
+
+    def __init__(self) -> None:
+        self.comments: list[Trivia] = []
+        self.newlines: dict[int, int] = {}
+
+
 class Lexer:
-    def __init__(self, src: SourceFile, diags: Diagnostics):
+    def __init__(self, src: SourceFile, diags: Diagnostics, trivia: TriviaSink | None = None):
         self.src = src
+        # Phase 5.2 (decisions D-296): only the top-level ``lex`` fills a
+        # sink; ``relex_group``, ``nest_groups`` and macro lexing never do.
+        self.trivia = trivia
+        self.nl_count = 0
         self.text = src.text
         self.n = len(src.text)
         self.i = 0
@@ -502,6 +537,9 @@ class Lexer:
 
     def push(self, kind: str, start: int, end: int, value: object) -> Token:
         tok = Token(kind, self.text[start:end], Span(self.src, start, end), value, self.nl_before)
+        if self.trivia is not None:
+            self.trivia.newlines[start] = self.nl_count
+            self.nl_count = 0
         if len(self.doc_lines) > 0:
             tok.doc = "\n".join(self.doc_lines)
             self.doc_lines = []
@@ -587,6 +625,7 @@ class Lexer:
             c = text[i]
             if c == "\n":
                 self.nl_before = True
+                self.nl_count += 1
                 i += 1
             elif c == " " or c == "\t" or c == "\r":
                 i = BLANKS_RE.match(text, i).end()
@@ -594,6 +633,8 @@ class Lexer:
                 end = text.find("\n", i)
                 if end < 0:
                     end = n
+                if self.trivia is not None:
+                    self.record_comment(i, end)
                 if text.startswith("///", i) and not text.startswith("////", i):
                     line = text[i + 3 : end]
                     if line.endswith("\r"):
@@ -605,6 +646,23 @@ class Lexer:
             else:
                 break
         self.i = i
+
+    def record_comment(self, start: int, end: int) -> None:
+        """Trivia mode (phase 5.2): keep the comment ``text[start:end]``."""
+        text = self.text
+        kind = "line"
+        if text.startswith("///", start) and not text.startswith("////", start):
+            kind = "doc"
+        stop = end
+        if stop > start and text[stop - 1] == "\r":
+            stop -= 1
+        own = self.line_start(start)
+        blanks = 0
+        if self.nl_count > 1:
+            blanks = self.nl_count - 1
+        assert self.trivia is not None
+        self.trivia.comments.append(Trivia(kind, text[start:stop], Span(self.src, start, stop), own, blanks))
+        self.nl_count = 0
 
     def lex_token(self) -> None:
         text = self.text
@@ -945,9 +1003,11 @@ class Lexer:
         tok.is_byte = is_byte
 
 
-def lex(src: SourceFile, diags: Diagnostics) -> list[Token]:
-    """Tokenize ``src``; the result always ends with an ``eof`` token."""
-    return Lexer(src, diags).run()
+def lex(src: SourceFile, diags: Diagnostics, trivia: TriviaSink | None = None) -> list[Token]:
+    """Tokenize ``src``; the result always ends with an ``eof`` token.  With
+    ``trivia`` (the formatter, phase 5.2; decisions D-296) the comments and
+    the newline counts are kept in it too; the tokens are the same."""
+    return Lexer(src, diags, trivia).run()
 
 
 def relex_group(src: SourceFile, g: Token) -> list[Token] | None:

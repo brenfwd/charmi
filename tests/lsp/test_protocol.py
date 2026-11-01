@@ -44,9 +44,12 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("struct", legend["tokenTypes"])
         self.assertIn("linear", legend["tokenModifiers"])
         self.assertTrue(caps["semanticTokensProvider"]["full"])
+        # Formatting (phase 5.2, decisions D-313), but no on-type formatting.
+        self.assertTrue(caps["documentFormattingProvider"])
+        self.assertTrue(caps["documentRangeFormattingProvider"])
         # Nothing that is not implemented is advertised.
-        for key in ("signatureHelpProvider", "codeActionProvider",
-                    "documentFormattingProvider", "workspaceSymbolProvider", "inlayHintProvider"):
+        for key in ("signatureHelpProvider", "codeActionProvider", "documentOnTypeFormattingProvider",
+                    "workspaceSymbolProvider", "inlayHintProvider"):
             self.assertNotIn(key, caps)
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 

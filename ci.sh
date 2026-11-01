@@ -165,6 +165,11 @@ else
     start std "std -O0" uv run charmi0 test std
     start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
     start examples "examples" uv run python examples/check.py
+    # The canonical layout (phase 5.2, decisions D-311, D-316): std, the
+    # examples, the test corpus and the formatter's goldens are fixed
+    # points.  Explicit trees only, so scratch directories (tests/review/,
+    # tests/out/) are never walked.
+    start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt
 fi
 
 if [ -n "$quick" ]; then

@@ -2707,3 +2707,209 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
         prev_line = line
         prev_char = char
     return {"data": data}
+
+
+# ---------------------------------------------------------------------------
+# Formatting (phase 5.2, decisions D-313): `textDocument/formatting` and
+# `textDocument/rangeFormatting` over `fmt.format_source`.
+
+
+def line_segments(text: str) -> list[tuple[str, bool]]:
+    """The lines of ``text`` as (content, ends with a line break), split
+    like the LSP's own positions (``documents._NEWLINE``: ``\\r\\n``,
+    ``\\r``, ``\\n``), never ``str.splitlines``."""
+    idx = LineIndex(text)
+    out: list[tuple[str, bool]] = []
+    n = idx.line_count
+    k = 0
+    while k < n:
+        out.append((text[idx.line_starts[k]:idx.line_ends[k]], k < n - 1))
+        k += 1
+    return out
+
+
+def line_edits(old: str, new: str) -> list[dict]:
+    """Minimal whole-line ``TextEdit`` s turning ``old`` (any line endings)
+    into ``new`` (LF): difflib's hunks, in document order, positions in
+    UTF-16 through ``LineIndex``.  Lines that differ only in their line
+    ending are equal (an editor keeps a document's line endings)."""
+    import difflib
+
+    a = line_segments(old)
+    b = line_segments(new)
+    idx = LineIndex(old)
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    edits: list[dict] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        start = len(old)
+        if i1 < idx.line_count:
+            start = idx.line_starts[i1]
+        end = len(old)
+        if i2 < idx.line_count:
+            end = idx.line_starts[i2]
+        parts: list[str] = []
+        j = j1
+        while j < j2:
+            parts.append(b[j][0])
+            if b[j][1]:
+                parts.append("\n")
+            j += 1
+        edits.append({"range": idx.range_of(start, end), "newText": "".join(parts)})
+    return edits
+
+
+class FormatOutcome:
+    """``edits`` (None: nothing can be done, ``message`` says why)."""
+
+    def __init__(self, edits: list[dict] | None, message: str = ""):
+        self.edits = edits
+        self.message = message
+
+
+def format_document(text: str, path: str) -> FormatOutcome:
+    """The edits that format the whole document ``text`` (the editor's
+    current text, never the file on disk)."""
+    from .. import fmt
+
+    r = fmt.format_source(text, path)
+    if r.status == fmt.SKIPPED:
+        return FormatOutcome([])
+    if r.status != fmt.OK:
+        return FormatOutcome(None, format_refusal(r))
+    norm, _cr = fmt.normalize(text)
+    if r.text == norm:
+        return FormatOutcome([])
+    return FormatOutcome(line_edits(text, r.text))
+
+
+def format_refusal(r: object) -> str:
+    from .. import fmt
+
+    assert isinstance(r, fmt.FormatResult)
+    if r.status == fmt.SYNTAX:
+        return "not formatted: the document has syntax errors"
+    if r.status == fmt.LONE_CR:
+        return "not formatted: the document contains a carriage return that does not end a line"
+    msg = ""
+    if len(r.diags.items) > 0:
+        msg = r.diags.items[0].message
+    return "not formatted: " + msg
+
+
+def format_range(text: str, path: str, lo: int, hi: int) -> FormatOutcome:
+    """The edits that format the top-level items touching ``[lo, hi)``
+    (grown to whole items, and to a whole import run when it touches one);
+    the result must parse equivalent to the document, else None."""
+    from .. import fmt, parser
+    from ..diagnostics import Diagnostics, SourceFile
+    from ..fmt import equiv
+    from ..lexer import TriviaSink, lex
+
+    r = fmt.format_source(text, path)
+    if r.status == fmt.SKIPPED:
+        return FormatOutcome([])
+    if r.status != fmt.OK:
+        return FormatOutcome(None, format_refusal(r))
+    norm, _cr = fmt.normalize(text)
+    # Offsets of the request are in `text`; `norm` drops a BOM and `\r`s.
+    lo = norm_offset(text, lo)
+    hi = norm_offset(text, hi)
+    d = Diagnostics()
+    module = parser.parse(SourceFile(path, norm), d)
+    items = module.items
+    first = -1
+    last = -1
+    k = 0
+    while k < len(items):
+        it = items[k]
+        if it.span.end >= lo and it.span.start <= hi:
+            if first < 0:
+                first = k
+            last = k
+        k += 1
+    if first < 0:
+        return FormatOutcome([])
+    while first > 0 and isinstance(items[first], A.ImportDecl) and isinstance(items[first - 1], A.ImportDecl):
+        first -= 1
+    while last + 1 < len(items) and isinstance(items[last], A.ImportDecl) and \
+            isinstance(items[last + 1], A.ImportDecl):
+        last += 1
+    src_lo = line_start_of(norm, items[first].span.start)
+    # The own-line comments directly above the first item belong to it.
+    while src_lo > 0:
+        prev = line_start_of(norm, src_lo - 1)
+        ln = norm[prev:src_lo - 1].strip(" \t")
+        if ln.startswith("//"):
+            src_lo = prev
+        else:
+            break
+    src_hi = line_end_of(norm, items[last].span.end)
+    # Where those tokens and comments went in the output.
+    sink = TriviaSink()
+    toks = lex(SourceFile(path, norm), Diagnostics(), sink)
+    offs: list[int] = []
+    for t in toks:
+        if src_lo <= t.span.start < src_hi and t.kind != "eof":
+            offs.append(t.span.start)
+            if t.kind == "group":
+                offs.append(t.span.end - 1)
+    for c in sink.comments:
+        if src_lo <= c.span.start < src_hi:
+            offs.append(c.span.start)
+    out_lo = len(r.text)
+    out_hi = 0
+    for o in offs:
+        m = r.offset_map.get(o)
+        if m is None:
+            continue
+        if m < out_lo:
+            out_lo = m
+        if m > out_hi:
+            out_hi = m
+    if out_lo > out_hi:
+        return FormatOutcome(None, "not formatted: the range could not be placed")
+    out_lo = line_start_of(r.text, out_lo)
+    out_hi = line_end_of(r.text, out_hi)
+    new_text = norm[:src_lo] + r.text[out_lo:out_hi] + norm[src_hi:]
+    d2 = Diagnostics()
+    module2 = parser.parse(SourceFile(path, new_text), d2)
+    if d2.error_count() > 0 or not equiv.equivalent(module, module2)[0]:
+        return FormatOutcome(None, "not formatted: the range does not format on its own")
+    s1 = TriviaSink()
+    lex(SourceFile(path, norm), Diagnostics(), s1)
+    s2 = TriviaSink()
+    lex(SourceFile(path, new_text), Diagnostics(), s2)
+    c1 = sorted([c.text.rstrip(" \t") for c in s1.comments])
+    c2 = sorted([c.text.rstrip(" \t") for c in s2.comments])
+    if c1 != c2:
+        return FormatOutcome(None, "not formatted: the range does not format on its own")
+    if new_text == norm:
+        return FormatOutcome([])
+    return FormatOutcome(line_edits(text, new_text))
+
+
+def norm_offset(text: str, off: int) -> int:
+    """``off`` in ``text`` as an offset in ``fmt.normalize(text)``."""
+    k = off
+    if text.startswith("﻿") and off > 0:
+        k -= 1
+    k -= text.count("\r\n", 0, off)
+    if k < 0:
+        k = 0
+    return k
+
+
+def line_start_of(text: str, off: int) -> int:
+    if off > len(text):
+        off = len(text)
+    return text.rfind("\n", 0, off) + 1
+
+
+def line_end_of(text: str, off: int) -> int:
+    """The offset just past the line break of the line holding ``off``."""
+    k = text.find("\n", off)
+    if k < 0:
+        return len(text)
+    return k + 1

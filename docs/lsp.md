@@ -52,6 +52,8 @@ Options:
 | Phase 5f (`Env`, decisions D-255, D-262) | `Env` resolves to std.env's `Env` like the other soft built-in names (hover shows the linear struct with its doc comment, definition jumps into std/env.charmi); `pub fn main(env: Env) !void` and `test "x" (env: Env)` / `test "y" (alloc: Allocator)` report no error; a test's parameters are locals of its body (hover, definition, rename); completion after a value whose type another module declares lists that type's visible fields and associated items from its HIR type (`env.` → `stdout`, `fs`, `allocator`, `caps`, `finish`, ...; `caps.` → the `Caps` fields; `features.foreign_member_items`), also for a parameter of a function whose body failed to check |
 | Phase 5g (`std.math`, `std.hash`, decisions D-267..D-269, D-273) | completion after `f32.` / `f64.` lists `INF`, `NAN`, `EPSILON`, `MAX`, `MIN_POSITIVE` (typed as the receiver, not `MIN` / `BITS` / `signed`) and the associated functions `try_from(x)` and `round_from(x)`; after an integer type `try_from(x)` (and the 5a members); after a value of integer or float type (`x.`, a local or parameter) the built-in methods with their signatures (`bit_cast(U) U`, and for integers `truncate`, `checked_*`, `saturating_*`, `shl_wrapping`, `shr_wrapping`, `min`, `max`, `clamp`); hover on a float member shows its type and value (`f64.EPSILON`, `f64 = 2.220446049250313e-16`) as a `readonly` `property` semantic token, and hover on `bit_cast`, `truncate`, `checked_*`, `try_from`, `round_from` after a `.` shows the signature and a line of documentation (`features.NUMERIC_METHODS`, `NUMERIC_STATICS`); std.math and std.hash items show their `///` docs (`math.isqrt`, `float.sqrt`, `sha256.Sha256.update`), definition opens std/math.charmi and std/hash/sha256.charmi, completion after `import std.` lists `math` and `hash` and after `import std.hash.` its seven modules (`hasher` since 5.1c), and opening any std/math or std/hash file publishes no diagnostics (tests/lsp/test_math_hash.py) |
 | Phase 5.1 (`errdefer`, decisions D-290) | `errdefer` is a keyword completion (from `lexer.KEYWORDS`; `features.FALLBACK_KEYWORDS` too) with no semantic token of its own (keywords are the grammar's); its call is indexed like any code (`A.ErrDefer` in the statement walk: hover, definition, references inside it); hover on the keyword says when it runs (the error exits of its block after it, with the `defer`s, innermost first; skipped by the normal end, `break` and `continue`) and names the linear values its call names (`Index.errdefers`, from `HErrDefer.named`), or that it names none and runs at every error exit; `HErrDefer` is in `BLOCK_LIKE`, so its type is no hover noise (tests/lsp/test_errdefer.py) |
+| `textDocument/formatting` | phase 5.2 (decisions D-313): the document's *current* text (never the file on disk) formatted by `fmt.format_source` -- the one style of `charmi0 fmt`, so `FormattingOptions` (`tabSize`, `insertSpaces`) are ignored -- without running or waiting for an analysis; minimal whole-line `TextEdit`s (difflib's hunks, in document order, UTF-16 positions through `LineIndex`), lines split like the server's positions (`documents._NEWLINE`), and a line that differs only in its line ending is unchanged, so a CRLF document keeps its line endings (`[]` when only they differ); `[]` for an unchanged document or one with `// fmt: ignore-file`; `null` (and one `window/logMessage`, never an error response) for a document with syntax errors, a lone `\r` or an I001, so format on save stays silent |
+| `textDocument/rangeFormatting` | the top-level items the range touches (grown to whole items, and to the whole import run when it touches one, with the comments directly above the first) replaced by their formatted text; the result must parse equivalent to the document with the same comments, else `null`; `[]` when the range touches no item |
 | `$/cancelRequest` | a request that is still queued is answered with `RequestCancelled` (-32800) |
 | `shutdown` / `exit` | exit status 0 after `shutdown`, 1 without it (or on stdin EOF) |
 
@@ -90,8 +92,27 @@ charmi0/lsp/
   documents.py  open documents, UTF-16 position <-> code point offset (LineIndex)
   analysis.py   runs the compiler stages on in-memory text
   index.py      symbol index: definitions, occurrences, scopes, expression types
-  features.py   hover, definition, references, rename, symbols, completion, semantic tokens
+  features.py   hover, definition, references, rename, symbols, completion, semantic tokens,
+                formatting (format_document, format_range, line_edits)
 ```
+
+* **Formatting (phase 5.2, decisions D-313).** `on_formatting` /
+  `on_range_formatting` read the open document's text from the document
+  store and call `features.format_document` / `format_range`, which run
+  `fmt.format_source` (syntax only: lexer and parser, never resolve or
+  sema) -- they never call `refresh`, so no analysis runs or is waited for
+  (`Server.analysis_runs` counts the analyses, a test hook).  The edits are
+  `difflib.SequenceMatcher` hunks over the lines of the document and of the
+  output, each line a (content, ends with a line break) pair split with
+  `documents._NEWLINE`; a hunk replaces whole lines, so a cursor or marker
+  outside it survives, and VS Code gives the inserted `\n`s the document's
+  own line endings.  Range formatting formats the whole document, finds
+  where the touched items' tokens and comments went through
+  `FormatResult.offset_map`, splices those whole lines into the document,
+  and checks that the result parses `equiv.equivalent` with the same
+  comments -- a subset of difflib's hunks over the whole file is not safe
+  (it can match identical lines such as `}` or a sorted import that are
+  different tokens).
 
 * **std AST cache (phase 5i, decisions D-286).** The analyses resolve
   imports through the compiler's `resolve.load_module`, so the std modules
@@ -444,6 +465,17 @@ uv run python -m unittest discover -s tests/lsp -t .   # the same tests in one p
   unreadable (C004, as `charmi0 check`) and an `untitled:` document
   (C004, not the server's working directory; `EmbedCacheTest`, D-169).
 
+* `tests/lsp/test_formatting.py` (phase 5.2): the formatting capabilities
+  are advertised (no on-type formatting); applying the edits gives exactly
+  `charmi0 fmt`'s output for every `examples/` file; edits are minimal (a
+  one-line change in a 40-function file is one edit on that line) and
+  ordered; a CRLF document (`[]` when only line endings differ), astral
+  characters above an edit, range formatting that touches nothing outside
+  its grown range and keeps every import of a run exactly once, `null` with
+  a log line for syntax errors and a lone `\r`, a `didChange` then
+  `formatting` (the new text), cancellation, ignored `FormattingOptions`, and
+  `Server.analysis_runs` unchanged by formatting (the request never analyzes).
+
 `tests/lsp/lsp_client.py` is the small LSP client the tests use; it is also a
 handy way to poke the server by hand.
 
@@ -468,6 +500,13 @@ handy way to poke the server by hand.
   tokens, not code: names in it are not references, so renaming a name that
   occurs in one is refused.  An item generated under a macro-made name is a
   document symbol at the call and cannot be renamed.
+
+* Formatting (phase 5.2, decisions D-313): there is no on-type formatting
+  (reformatting a statement as its `}` is typed surprises, and
+  language-configuration.json already indents); `FormattingOptions` are
+  ignored (one style, no options); range formatting works on whole
+  top-level items, so formatting a selection inside a function formats the
+  whole function.
 
 ## VS Code extension
 

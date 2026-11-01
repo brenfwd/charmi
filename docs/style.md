@@ -1,0 +1,365 @@
+# Charmi style
+
+This is the one canonical layout of Charmi source, the layout `charmi0 fmt`
+writes (spec 11 Phase 5.2; the rules and their reasons are recorded in
+`docs/decisions.md`, D-296..D-318). There are no options and no
+configuration files: every Charmi file in the one style is easier to read,
+review and diff than a dozen house styles, and nobody has to agree on
+settings. The formatter is syntax only (lexer and parser): it never changes
+what a program means, keeps every comment, and refuses a file that does not
+parse.
+
+The examples below are checked by `tests/unit/test_fmt.py`: each block marked
+"before" formats to the block that follows it, and every other block is
+already formatted.
+
+## Running it
+
+```
+charmi0 fmt FILE...           # format in place (an unchanged file is not touched)
+charmi0 fmt DIR               # every .charmi file below DIR
+charmi0 fmt                   # the package around the current directory: [source] roots and tests/
+charmi0 fmt -                 # stdin to stdout
+charmi0 fmt --check DIR       # write nothing; print a diff per file that would change; exit 1 if any
+```
+
+`--error-format=human|short` renders the syntax errors of a file that does not
+parse; such a file is reported and left untouched. Exit status: 0 formatted,
+1 `--check` found unformatted files or a file does not parse, 2 usage, I/O or
+internal errors. Editors: the language server answers
+`textDocument/formatting` and `rangeFormatting`, and the VS Code extension
+formats on save by default (`editors/vscode/README.md`).
+
+A file whose first line, or last non-empty line, is exactly
+`// fmt: ignore-file` is left alone (for tests whose layout is their
+subject). There is no per-statement escape: it would fragment the one style.
+
+## Indentation, lines and blank lines
+
+Four spaces per level, no tabs and no column alignment. Lines are at most 100
+code points wide. Files are UTF-8 with LF line endings, no byte order mark,
+no trailing whitespace and exactly one final newline. Every statement is on
+its own line. Runs of blank lines collapse to one; blank lines right after
+`{` and right before `}` are removed; a blank line is never added, and
+nothing is reordered except imports.
+
+```charmi before
+fn total(xs: []u32) u32 {
+
+	var t: u32 = 0  let n = xs.len
+
+
+	for x in xs { t = t +% x }
+  t
+
+}
+```
+
+```charmi
+fn total(xs: []u32) u32 {
+    var t: u32 = 0
+    let n = xs.len
+
+    for x in xs { t = t +% x }
+    t
+}
+```
+
+## Braces and one-line bodies
+
+A `{` stays on the line of its head (`fn`, `if`, `while`, `for`, `match`,
+`struct`, `enum`, `comptime`, `unsafe`, ...), and `} else {` is one line. A
+block stays on one line only when the source had no line break right after
+its `{`, it holds at most one statement, has no comment and fits; otherwise
+it is expanded. An `if` / `else` chain is laid out as one unit: all on one
+line, or every block expanded. An empty block is `{}`.
+
+```charmi before
+fn pick(c: bool) u8
+{
+    if c { 1 } else
+    {
+        2
+    }
+}
+fn ok() bool { true }
+fn either(c: bool) u8 { if c { 1 } else { 2 } }
+```
+
+```charmi
+fn pick(c: bool) u8 {
+    if c {
+        1
+    } else {
+        2
+    }
+}
+fn ok() bool { true }
+fn either(c: bool) u8 { if c { 1 } else { 2 } }
+```
+
+Struct literals, `match` bodies and field-only `struct` / `enum` / `union`
+bodies are comma lists: on one line when they fit, one member per line
+otherwise -- and expanded when the source has a line break after the `{`. A
+type body with a method or a comment, and an interface with more than one
+member, are always expanded; interface members are one per line without
+commas.
+
+```charmi before
+const Color = enum {Red,Green,Blue}
+const Point = struct {
+    x: i32, y: i32 }
+const Shape = interface { fn area(self: &Self) u32, fn name(self: &Self) []u8 }
+```
+
+```charmi
+const Color = enum { Red, Green, Blue }
+const Point = struct {
+    x: i32,
+    y: i32,
+}
+const Shape = interface {
+    fn area(self: &Self) u32
+    fn name(self: &Self) []u8
+}
+```
+
+## Spacing
+
+Binary operators take one space on each side, except `..`, which takes none
+(`0..n`). Prefix operators stick to their operand (`-x`, `*p`, `&x`, `~x`,
+`?T`, `!T`); keywords take a space (`not x`, `try x`, `&mut x`, `*mut T`,
+`[]mut T`). There are no spaces inside `( )` and `[ ]`, one space inside the
+braces of a one-line struct literal or block, one after `,` and `:`, and none
+in `f(x)`, `[N]T`, `E!T`, `t.0.1` or an import path (`import ./a/b`).
+
+```charmi before
+fn f( a : u32,b:u32 ) u32 {
+    let r = 0 .. a
+    let p = Point{ x : 1, y : - 2 }
+    let q = & mut  r
+    a+%b
+}
+```
+
+```charmi
+fn f(a: u32, b: u32) u32 {
+    let r = 0..a
+    let p = Point { x: 1, y: -2 }
+    let q = &mut r
+    a +% b
+}
+```
+
+## Breaking long lines
+
+Every comma list -- arguments, parameters, array literals, tuples, struct
+literal fields, `match` bodies, patterns -- fits on one line, or breaks to
+one element per line at +4 with its closing bracket on its own line. A
+broken list ends with a trailing comma; a one-line list has none. A function
+signature breaks its parameters and keeps `) Ret {` on the closing line.
+
+```charmi before
+pub fn resize(self: &mut Self, alloc: Allocator, old_len: usize, new_cap: usize, zeroed: bool) bool {
+    copy_bytes(self.data_pointer, new_data_pointer, old_len_in_bytes, new_capacity_in_bytes, true,)
+}
+```
+
+```charmi
+pub fn resize(
+    self: &mut Self,
+    alloc: Allocator,
+    old_len: usize,
+    new_cap: usize,
+    zeroed: bool,
+) bool {
+    copy_bytes(self.data_pointer, new_data_pointer, old_len_in_bytes, new_capacity_in_bytes, true)
+}
+```
+
+The trailing comma has exceptions where it would change the code or is not
+allowed: a one-element tuple keeps its comma on one line too (`(a,)`,
+`A(u8,)`), no comma is ever added after a single enum payload, variant
+pattern or parenthesized expression (`A(u8,)` would be a tuple), and none
+follows an `extern` variadic `...`, a struct pattern's `..` or a `\\` raw
+string line. A struct literal (`P { x: 1 }`, `Wrap(u8) { v: 10 }`) keeps
+its source trailing comma in both layouts -- one written stays, none is
+added -- because the same braces may be a `comptime Tokens` macro's
+argument (`ntoks { a: 1, }`), which counts the comma: write the comma in a
+broken literal.
+
+A closure, block, struct or array literal, or raw brace group as the last
+argument keeps its opening bracket on the call's line when the other
+arguments fit there (the last-argument hug):
+
+```charmi before
+fn f() void {
+    st.write(GpaState { free: [0usize] ** 8, slabs: 0, live: 0, live_allocations: 0, live_bytes: 0, })
+}
+```
+
+```charmi
+fn f() void {
+    st.write(GpaState {
+        free: [0usize] ** 8,
+        slabs: 0,
+        live: 0,
+        live_allocations: 0,
+        live_bytes: 0,
+    })
+}
+```
+
+## Operators, pipelines and method chains
+
+A long binary expression breaks *after* each operator, continuing at +4:
+spec 2's newline rule (D-002) makes `-`, `*`, `**` and `&` at the start of a
+line begin a new statement, so a break before them would change the program.
+`|>` and `??` are the exception: they break *before* the operator (a leading
+`|>` / `??` continues the expression, D-133 / D-111), every stage on its own
+line once the chain breaks. A chain that fits stays on one line.
+
+```charmi before
+fn f() void {
+    let total = first_value_with_a_long_name + second_value_with_a_long_name + third_value_long_name_x
+    let avg = Report.open() |> _.add(first) |> _.add(second) |> _.add(third) |> _.add(fourth) |> _.close()
+    let a = "42" |> score(_) |> show("42".ptr, _)
+}
+```
+
+```charmi
+fn f() void {
+    let total = first_value_with_a_long_name +
+        second_value_with_a_long_name +
+        third_value_long_name_x
+    let avg = Report.open()
+        |> _.add(first)
+        |> _.add(second)
+        |> _.add(third)
+        |> _.add(fourth)
+        |> _.close()
+    let a = "42" |> score(_) |> show("42".ptr, _)
+}
+```
+
+A method chain with two or more calls breaks before each `.name(`, all or
+nothing; field accesses and tuple indexes stay on their receiver (`t.0.1`,
+`a.b.c.method()`).
+
+```charmi before
+fn f() void {
+    let x = builder.first_method(argument_one).second_method(argument_two).third_method(argument_three)
+}
+```
+
+```charmi
+fn f() void {
+    let x = builder
+        .first_method(argument_one)
+        .second_method(argument_two)
+        .third_method(argument_three)
+}
+```
+
+The right-hand side of `=` breaks inside its own groups first; a break right
+after `=` is the last resort, for an atom such as a long string. A `return`
+or `break` operand always starts on the keyword's line. A long `if` /
+`while` / `match` / `for` head breaks inside its condition and keeps `{` at
+the end of its last line. Parentheses are never added or removed, and
+literals keep their spelling (`3_000_000`, `0xFF`, `b' '`).
+
+## Comments
+
+Every comment is kept byte for byte (trailing blanks dropped) and never
+re-wrapped. An own-line comment stays on its own line above the code it
+precedes, at that code's indentation. A trailing comment stays after its
+code on the same line, at its column when that is at least two spaces past
+the code and within the line width, else two spaces after it; it does not
+count toward the width. A trailing comment before an operator that starts
+the next line stays on its operand's line: after the operator (`y +  // c`,
+an or-pattern's `1 |  // c`), or before a `|>` / `??` break or a method
+chain's `.name` (`q  // c` / `.inc()`). A comment inside a list breaks the list. `///` docs
+stay directly above their item, field, variant or method; `// SAFETY:` stays
+above its `unsafe`.
+
+```charmi before
+fn f(a: u8, // the first
+    b: u8) void {
+    g(a)                 // aligned comments keep their column
+    h(b) // a close one gets two spaces
+}
+```
+
+```charmi
+fn f(
+    a: u8,  // the first
+    b: u8,
+) void {
+    g(a)                 // aligned comments keep their column
+    h(b)  // a close one gets two spaces
+}
+```
+
+## Verbatim regions
+
+Raw brace-group arguments of macros (`csv() { .. }`, `f({ .. })`, a
+paren-less `name { .. }` that is no struct literal) and `quote { .. }` bodies
+are printed byte for byte, inner layout and comments included: the formatter
+cannot know how a macro reads them. A struct literal is ordinary code and is
+formatted, also after a call (`Wrap(u8) { v: 10 }`). The lines of a `\\` raw
+string are re-indented before each `\\`, their content unchanged.
+
+## Imports
+
+Each run of consecutive imports (no blank line or other item between them)
+is sorted by path, segment by segment in ASCII order, with a glob `*` after
+its siblings and relative imports (`../` before `./`) after the absolute
+ones; `pub` does not count, aliases stay. An import's own comments, `///`
+docs and attributes move with it. Runs are never merged or split, and a run
+in which two imports bind the same name keeps its order. Sorting is safe: a
+module's meaning never depends on its import order (spec 7.6's conflict
+rules, N011 / N012).
+
+```charmi before
+import std.io
+import std.collections.List
+import greet.*
+import greet.french as fr
+pub import greet.english
+```
+
+```charmi
+pub import greet.english
+import greet.french as fr
+import greet.*
+import std.collections.List
+import std.io
+```
+
+## Attributes and items
+
+Item attributes go one per line above their item (`@recursive(max_depth =
+16)`); attributes of a type expression stay inline (`@repr(c) struct {`).
+`package a.b` is the first line.
+
+```charmi before
+@inline @recursive(max_depth=16) fn walk(n: u32) u32 { n }
+const U = @repr(c) union { a: u32, b: f32 }
+```
+
+```charmi
+@inline
+@recursive(max_depth = 16)
+fn walk(n: u32) u32 { n }
+const U = @repr(c) union { a: u32, b: f32 }
+```
+
+## Why there are no options
+
+Options turn one style into many, and every project then argues about them
+and diffs become noisy across codebases; `gofmt` showed the value of one
+fixed style. The only author-controlled bits are the ones the formatter
+cannot decide well from the code alone and that are read only from the
+source (so formatting is idempotent): blank lines between statements,
+whether a one-statement block or a struct literal starts with a line break,
+and where own-line comments are.

@@ -6,6 +6,7 @@ Small, complete programs that compile with today's `charmi0` (Checkpoint 1 + Pha
 uv run python -m charmi0 run examples/03_linear_handle.charmi   # build + run one
 uv run python examples/check.py                                 # check them all (also part of ./ci.sh)
 uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, with DWARF debug info
+uv run charmi0 fmt --check examples                             # the canonical layout (docs/style.md)
 ```
 
 `check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output. An example with `test` blocks is also run with `uv run charmi0 test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.

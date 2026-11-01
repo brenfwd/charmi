@@ -1,7 +1,10 @@
 // A minimal stdio LSP server for the extension smoke test (bundle.test.ts).
 // Logs every received method name, one per line, to $FAKE_LSP_LOG; answers
 // initialize/shutdown; publishes one diagnostic for every opened document
-// (or, with $FAKE_LSP_CRASH_ON_OPEN set, exits with status 1 instead). With
+// (or, with $FAKE_LSP_CRASH_ON_OPEN set, exits with status 1 instead);
+// advertises document formatting, logs `client-formatting yes|no` (whether
+// the client advertised it) and answers `textDocument/formatting` with one
+// edit replacing line 0 by `formatted\n` (phase 5.2). With
 // $FAKE_LSP_HANG set it never answers anything (a server stuck in startup),
 // and logs `pid <n>` when it starts.
 import * as fs from "node:fs";
@@ -27,10 +30,14 @@ function handle(msg: { id?: number | string; method?: string; params?: any }): v
   if (hang) return;
   switch (msg.method) {
     case "initialize":
+      fs.appendFileSync(
+        logFile,
+        `client-formatting ${msg.params?.capabilities?.textDocument?.formatting !== undefined ? "yes" : "no"}\n`,
+      );
       send({
         id: msg.id,
         result: {
-          capabilities: { textDocumentSync: 1 },
+          capabilities: { textDocumentSync: 1, documentFormattingProvider: true, documentRangeFormattingProvider: true },
           serverInfo: { name: "fake-charmi-lsp", version: "0" },
         },
       });
@@ -51,6 +58,12 @@ function handle(msg: { id?: number | string; method?: string; params?: any }): v
             },
           ],
         },
+      });
+      return;
+    case "textDocument/formatting":
+      send({
+        id: msg.id,
+        result: [{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: "formatted\n" }],
       });
       return;
     case "shutdown":

@@ -135,6 +135,9 @@ class Server:
         self.broad_trees: set[str] = set()  # watched through `DIR/**` (D-169)
         self.patterns: set[str] = set()  # glob patterns registered
         self.registrations = 0
+        # Phase 5.2 (decisions D-313): the analyses started (a test hook:
+        # formatting never runs or waits for one).
+        self.analysis_runs = 0
         self.handlers = {
             "initialize": self.on_initialize,
             "shutdown": self.on_shutdown,
@@ -149,6 +152,8 @@ class Server:
             "textDocument/prepareRename": self.on_prepare_rename,
             "textDocument/rename": self.on_rename,
             "textDocument/semanticTokens/full": self.on_semantic_tokens,
+            "textDocument/formatting": self.on_formatting,
+            "textDocument/rangeFormatting": self.on_range_formatting,
         }
         self.notification_handlers = {
             "initialized": self.on_initialized,
@@ -618,6 +623,7 @@ class Server:
         if st.analysis is not None and st.analyzed_text == st.doc.text:
             return st
         doc = st.doc
+        self.analysis_runs += 1
         try:
             a = AN.analyze(doc.path, doc.text, doc.version, self.overlay_for(uri), self.embed_cache)
         except Exception as exc:  # analyze() guards every stage; this is a last resort
@@ -816,6 +822,40 @@ class Server:
             raise J.JsonRpcError(J.REQUEST_FAILED, str(exc)) from None
 
 
+    # -- formatting (phase 5.2, decisions D-313) ---------------------------------
+
+    def open_doc(self, params: dict) -> TextDocument:
+        """The open document of a request, without analyzing it."""
+        uri = _obj(params.get("textDocument")).get("uri")
+        if not isinstance(uri, str):
+            raise J.JsonRpcError(J.INVALID_PARAMS, "missing textDocument.uri")
+        doc = self.docs.get(uri)
+        if doc is None:
+            raise J.JsonRpcError(J.INVALID_PARAMS, f"document is not open: {uri}")
+        return doc
+
+    def on_formatting(self, params: dict):
+        """The current text formatted: minimal whole-line edits, ``[]`` when
+        nothing changes, ``null`` (and a log line) when the document cannot
+        be formatted.  ``FormattingOptions`` are ignored: there is one
+        style."""
+        doc = self.open_doc(params)
+        out = F.format_document(doc.text, doc.path)
+        if out.edits is None:
+            self.log(f"{doc.uri}: {out.message}", 3)
+        return out.edits
+
+    def on_range_formatting(self, params: dict):
+        doc = self.open_doc(params)
+        rng = _obj(params.get("range"))
+        lo = doc.offset_at(rng.get("start"))
+        hi = doc.offset_at(rng.get("end"))
+        out = F.format_range(doc.text, doc.path, lo, hi)
+        if out.edits is None:
+            self.log(f"{doc.uri}: {out.message}", 3)
+        return out.edits
+
+
 def capabilities() -> dict:
     """Only what is implemented."""
     return {
@@ -835,6 +875,8 @@ def capabilities() -> dict:
         "renameProvider": {"prepareProvider": True},
         "codeLensProvider": {"resolveProvider": False},
         "semanticTokensProvider": {"legend": F.semantic_legend(), "full": True, "range": False},
+        "documentFormattingProvider": True,
+        "documentRangeFormattingProvider": True,
     }
 
 

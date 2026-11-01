@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./vscode-mock";
+import { CancellationTokenSource, createVscodeMock, EventEmitter, fakeDocument, type MockState } from "./vscode-mock";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
 const REPO = path.resolve(ROOT, "..", "..");
@@ -86,9 +86,29 @@ describe("bundled client with a fake server", () => {
     expect(diags.length).toBe(1);
     expect(diags[0].message).toBe("fake diagnostic");
     expect(diags[0].range.start.character).toBe(3);
-    expect(methods().slice(0, 3)).toEqual(["initialize", "initialized", "textDocument/didOpen"]);
+    expect(methods().filter((m) => !m.startsWith("client-")).slice(0, 3)).toEqual([
+      "initialize",
+      "initialized",
+      "textDocument/didOpen",
+    ]);
     expect(count("textDocument/didOpen")).toBe(1); // the python document is not sent
     expect(state.output.some((l) => l.includes("starting: ") && l.includes("fake-server.ts"))).toBe(true);
+  });
+
+  test("formatting is advertised and forwarded to the server (phase 5.2)", async () => {
+    expect(methods()).toContain("client-formatting yes");
+    await waitFor("format provider", () => (state.formatProviders ?? []).length > 0);
+    const provider = state.formatProviders![state.formatProviders!.length - 1];
+    const src = new CancellationTokenSource();
+    const edits = await provider.provideDocumentFormattingEdits(
+      fakeDocument(docPath, "fn main() i32 { 0 }\n"),
+      { tabSize: 4, insertSpaces: true },
+      src.token,
+    );
+    expect(count("textDocument/formatting")).toBe(1);
+    expect(edits.length).toBe(1);
+    expect(edits[0].args[1]).toBe("formatted\n");
+    expect((state.rangeFormatProviders ?? []).length).toBeGreaterThan(0);
   });
 
   test("the test lenses' commands run `charmi0 test` in one terminal (phase 5a)", async () => {

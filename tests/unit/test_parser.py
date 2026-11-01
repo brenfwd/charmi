@@ -957,6 +957,13 @@ class NewlineRules(unittest.TestCase):
 
 
 class ErrorRecovery(unittest.TestCase):
+    def test_no_duplicate_error_at_one_span(self):
+        # An operator at the end of the file: the recovery resumed at the
+        # token it failed on and reported the same S001 twice (5.2 review).
+        for tail in ("+", "+  // c"):
+            _, diags = parse_text("fn f(x: i32, b: i32) i32 {\n    x + // c\n        " + tail)
+            self.assertEqual(sorted(codes(diags)), [("S001", 3), ("S005", 1)], diags.render("short"))
+
     def test_s001_span_is_offending_token(self):
         mod, diags = parse_text("fn add(a: i32 b: i32) i32 {\n  a +% b\n}\nfn ok() {}")
         self.assertEqual(codes(diags), [("S001", 1)])

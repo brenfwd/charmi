@@ -37,6 +37,18 @@ describe("package.json", () => {
       "uv run --project ${workspaceFolder} charmi0 test",
     );
     expect(pkg.activationEvents).toContain("onLanguage:charmi");
+    // Phase 5.2 (decisions D-314): the server formats; VS Code's own "Format
+    // Document" / "Format Selection" and format-on-save use it with no setup.
+    expect(pkg.contributes.configurationDefaults).toEqual({
+      "[charmi]": {
+        "editor.defaultFormatter": "charmi.charmi",
+        "editor.formatOnSave": true,
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true,
+      },
+    });
+    expect(`${pkg.publisher}.${pkg.name}`).toBe("charmi.charmi");
+    expect(pkg.description).toContain("formatting");
     expect(pkg.contributes.semanticTokenModifiers.map((m: any) => m.id)).toEqual(["linear"]);
   });
 

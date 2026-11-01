@@ -799,11 +799,12 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 ```
 charmi/
   charmi0/            # Python bootstrap compiler
-    __main__.py       # CLI: charmi0 build|run|test|check file.charmi (build|run --leak-check)
+    __main__.py       # CLI: charmi0 build|run|test|check|fmt file.charmi (build|run --leak-check)
     lexer.py  parser.py  ast.py  resolve.py
     sema.py  types.py  comptime.py  macros.py
     cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
     codegen.py  driver.py  diagnostics.py
+    fmt/              # the formatter, charmi0 fmt (syntax only: lexer + parser)
   std/                # standard library in Charmi
   rt/                 # tiny C shim only if needed (entry point, syscalls), later replaced
   tests/
@@ -1162,10 +1163,10 @@ Runs after Phase 5.1 and 5.1b (`W001`) and before Phase 5.2, whose formatter lay
 
 Runs after Phase 5.1 and 5.1c, the last 5.x step before 5.3 (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
 
-- [ ] `charmi0 fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
-- [ ] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
-- [ ] Language server `textDocument/formatting` and range formatting, so the VS Code extension formats on demand and on save with no extra setup.
-- [ ] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmi0 fmt --check`.
+- [x] `charmi0 fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
+- [x] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
+- [x] Language server `textDocument/formatting` and range formatting, so the VS Code extension formats on demand and on save with no extra setup.
+- [x] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmi0 fmt --check`.
 
 ### Phase 5.3: Vectors and SIMD
 

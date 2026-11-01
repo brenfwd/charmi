@@ -241,6 +241,9 @@ export interface MockState {
   configChanged: EventEmitter<{ affectsConfiguration(s: string): boolean }>;
   /** number of FileSystemWatchers created */
   watchers?: number;
+  /** formatting providers registered through `languages` (phase 5.2) */
+  formatProviders?: any[];
+  rangeFormatProviders?: any[];
   /** text sent to terminals created with `window.createTerminal` (phase 5a's test lenses) */
   terminalText?: string[];
   /** number of terminals created */
@@ -351,6 +354,14 @@ export function createVscodeMock(state: MockState): any {
       has: (uri: Uri) => state.diagnostics.has(uri.toString()),
       dispose: () => {},
     }),
+    registerDocumentFormattingEditProvider: (_selector: unknown, provider: any) => {
+      (state.formatProviders = state.formatProviders ?? []).push(provider);
+      return new Disposable(() => {});
+    },
+    registerDocumentRangeFormattingEditProvider: (_selector: unknown, provider: any) => {
+      (state.rangeFormatProviders = state.rangeFormatProviders ?? []).push(provider);
+      return new Disposable(() => {});
+    },
     createLanguageStatusItem: (id: string, selector: unknown) => ({
       id,
       selector,

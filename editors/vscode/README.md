@@ -74,6 +74,9 @@ language of this repository:
   complete `MIN`, `MAX`, `BITS`, `signed` and `child`, and each test gets a
   **Run test** code lens (the first one also **Run all tests**), which runs
   `charmi0 test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
+* **Formatting** (phase 5.2): *Format Document*, *Format Selection* and
+  format on save (on by default) through the language server, in
+  `charmi0 fmt`'s style -- see *Formatting* below.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
   indentation rules, `///` continuation on Enter, word selection that keeps
   `@builtin` names and suffixed literals whole.
@@ -160,6 +163,29 @@ Examples:
   "rules": { "*.linear:charmi": { "underline": true } }
 }
 ```
+
+## Formatting
+
+The language server formats Charmi in the one canonical style of
+`charmi0 fmt` (docs/style.md; phase 5.2): VS Code's own **Format Document**
+and **Format Selection** (which formats the whole top-level items the
+selection touches) use it, and the extension turns **format on save** on
+for Charmi files by default, together with 4-space indentation:
+
+```json
+"[charmi]": {
+  "editor.defaultFormatter": "charmi.charmi",
+  "editor.formatOnSave": true,
+  "editor.tabSize": 4,
+  "editor.insertSpaces": true
+}
+```
+
+To turn format on save off, set `"[charmi]": { "editor.formatOnSave": false }`
+in your settings. There are no style options (the formatter has none, and the
+editor's tab size and spaces settings are ignored by it). A file with syntax
+errors is not formatted (its diagnostics already show why), and a file with
+`// fmt: ignore-file` as its first or last line is left alone.
 
 ## Commands
 

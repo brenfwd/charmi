@@ -1,4 +1,4 @@
-"""Command-line interface: ``python -m charmi0 build|run|check|test``.
+"""Command-line interface: ``python -m charmi0 build|run|check|test|fmt``.
 
 ::
 
@@ -6,6 +6,12 @@
     python -m charmi0 run [FILE...] [build flags] [-- program args]
     python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags]
+    python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...
+
+``fmt`` (phase 5.2, decisions D-309; ``fmt/cli.py``) formats Charmi source
+in the one canonical style (docs/style.md).  It is dispatched before the
+build flags are parsed, and this module imports ``driver`` and ``cir`` (and
+so llvmlite) only inside the commands that compile, so ``fmt`` starts fast.
 
 ``test`` (phase 5a, decisions D-216; ``testrun.py``) builds the `test`
 blocks of FILE (or of the package around the current directory, or of a
@@ -57,8 +63,6 @@ import sys
 import tempfile
 import traceback
 
-from . import cir
-from . import driver
 from . import phases
 from .diagnostics import Diagnostics
 
@@ -120,10 +124,17 @@ commands:
       Exit status 0 when every selected test passed, 1 for a failure or
       compile errors
 
+  fmt [--check] [--error-format=human|short] [FILE|DIR|-]...
+      format FILE in place, every .charmi file below DIR, stdin (-) to
+      stdout, or (without a path) the package around the current
+      directory, in the one canonical style (docs/style.md); --check writes
+      nothing, prints a diff per file that would change and exits 1 if any
+      would; `// fmt: ignore-file` as a file's first or last line skips it
+
 exit status: 0 success, 1 compile errors, 2 usage or internal errors
 """
 
-COMMANDS = ("build", "run", "check", "test")
+COMMANDS = ("build", "run", "check", "test", "fmt")
 
 
 # `charmi0 test`'s default per-test time limit in seconds (D-216).
@@ -448,6 +459,7 @@ def print_diagnostics(diags: Diagnostics, fmt: str) -> None:
 
 def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
                  check_only: bool) -> tuple[driver.Result, Diagnostics]:
+    from . import cir, driver  # lazily: `fmt` imports neither llvmlite nor codegen (decisions D-309)
     opts = driver.Options(
         opt_level=args.opt_level,
         target_triple=args.target,
@@ -516,6 +528,7 @@ def cmd_build(args: CliArgs) -> int:
 def build_front(args: CliArgs) -> driver.FrontEnd:
     """The front end ``build`` runs for ``args`` (``driver.compile_front``),
     shared by the `--variants` sets."""
+    from . import driver
     assert args.file is not None
     opts = driver.Options(target_triple=args.target, stdlib=args.stdlib, search_paths=args.search_paths,
                           manifest=args.manifest, main_stack=args.main_stack)
@@ -532,6 +545,7 @@ def cmd_build_variants(args: CliArgs) -> int:
     ``build [FILE] FLAGS -o DIR/K/<stem>`` prints and exits with.  The exit
     status is the first nonzero one of the sets (0 if every set built)."""
     assert args.variants is not None and args.file is not None
+    from . import driver
     from .testrun import Captured, variant_dirs, write_variant_result
     directory = variant_dirs(args)
     stem = output_stem(args)
@@ -572,6 +586,7 @@ def cmd_run(args: CliArgs) -> int:
         exe = res.exe_path
         if os.path.dirname(exe) == "":
             exe = os.path.join(".", exe)
+        from . import driver
         return driver.run_executable(exe, args.program_args)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -673,6 +688,10 @@ def main(argv: list[str]) -> int:
 
 
 def main_inner(argv: list[str]) -> int:
+    if len(argv) > 0 and argv[0] == "fmt":
+        # Before `parse_args`, which parses build flags (decisions D-309).
+        from .fmt import cli as fmt_cli
+        return fmt_cli.main(argv[1:])
     try:
         args = parse_args(argv)
     except UsageError as exc:

@@ -1240,7 +1240,7 @@ UNIT_WEIGHTS: dict[str, float] = {
     "test_lower.SourceTests.test_corpus_lowers_with_invariants": 22,  # *
     "test_variants.CodegenUnchangedTests": 53, "test_variants.VariantsCliTests": 8,  # *
     "test_forkserver.ForkServerTests": 10, "test_forkserver.EnvMainRunTests": 50,  # 63 s at load ~50
-    "test_fmt": 80, "test_std_str": 30,  # 2026-11-01, one module alone at load ~20
+    "test_std_fmt": 80, "test_std_str": 30,  # 2026-11-01, one module alone at load ~20
     "test_phase5f": 30,  # 2026-11-01, 39 s alone at load ~41
     "test_lower.SourceTests.test_spec_9_2_source": 0.3,
     "test_lower.SourceTests.test_control_flow_source": 0.3, "test_phase5c": 43.8,

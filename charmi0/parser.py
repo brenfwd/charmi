@@ -381,6 +381,11 @@ class Parser:
         # The paren-less calls made of struct-literal-shaped groups that are
         # no struct literal (``report_struct_fallbacks``, D-190).
         self.parenless: list[ast.Call] = []
+        # The last error `fail` reported (code, message, start, end): a
+        # recovery that resumes at the token it failed on does not report
+        # the same error at the same span twice.
+        self.last_fail: tuple[str, str, int, int] | None = None
+        self.last_fail_file: object = None
         self.pos = 0
         self.diags = diags
         self.prev_end = 0
@@ -704,7 +709,11 @@ class Parser:
             if t.kind == "eof":
                 self.fail_eof(message)
             span = t.span
-        self.diags.error(code, message, span, label=label, help=help)
+        key = (code, message, span.start, span.end)
+        if key != self.last_fail or span.file is not self.last_fail_file:
+            self.last_fail = key
+            self.last_fail_file = span.file
+            self.diags.error(code, message, span, label=label, help=help)
         raise ParseError()
 
     def fail_expected(self, what: str) -> None:
