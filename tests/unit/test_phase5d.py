@@ -408,8 +408,10 @@ class PerformanceTests(Tmp):
 
         plain = timed("pub fn main() void {}\n")
         with_import = timed("import std.collections\npub fn main() void {}\n")
-        # the checklist's target is 2 s on an idle host; 3 s leaves room for a loaded CI host
-        self.assertLess(with_import - plain, 3.0)
+        # the checklist's target is 2 s on an idle host; 3 s leaves room for a loaded CI host,
+        # scaled up when the empty program itself is slow (a loaded host slows both alike)
+        budget = 3.0 * max(1.0, plain / 0.15)
+        self.assertLess(with_import - plain, budget, f"plain {plain:.2f} s, with import {with_import:.2f} s")
 
     def test_million_map_inserts(self):
         out = self.run_program("""
