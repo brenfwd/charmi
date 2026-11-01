@@ -1,0 +1,126 @@
+// std.hash streaming (phase 5g, decisions D-273): any split of the input gives
+// the same digest (every split point of 200 bytes), the block-boundary
+// lengths 0, 55, 56, 63, 64, 65, 119, 120, 127 and 128 in one piece and byte
+// by byte, copies of one hasher finished independently, `finish` leaving the
+// hasher usable, and streaming through `io.Writer`; for every hasher.
+// expect-output:
+// failures: 0
+import std.io
+import std.math
+import std.str.fmt
+
+const Tally = struct { n: u32, first: u32 }
+
+fn ck(t: &mut Tally, id: u32, c: bool) void {
+    if not c {
+        if t.n == 0 { t.first = id }
+        t.n = t.n +% 1
+    }
+}
+
+fn some_eq(comptime T: type, x: ?T, want: T) bool {
+    let v = x ?? return false
+    v == want
+}
+import std.hash
+import std.mem
+
+fn same(comptime R: type, a: R, b: R) bool {
+    let x = mem.to_bytes(R, a)
+    let y = mem.to_bytes(R, b)
+    mem.eql(u8, &x, &y)
+}
+
+// Every split point of a 200-byte input; the listed lengths in one piece and
+// byte by byte; copies finished independently; a prefix digest that leaves
+// the hasher usable; streaming through `io.Writer`; empty updates.
+fn stream(comptime H: type, comptime R: type, init: H, t: &mut Tally, base: u32, data: &[200]u8, splits: bool) void {
+    var whole = init
+    whole.update(data)
+    let want = whole.finish()
+    var bad: u32 = 0
+    for split in 0usize..201usize {
+        var h = init
+        h.update(data[0..split])
+        h.update(data[split..200])
+        if not same(R, h.finish(), want) { bad = bad +% 1 }
+    }
+    ck(t, base, bad == 0 or not splits)
+    let lens: [10]usize = [0, 55, 56, 63, 64, 65, 119, 120, 127, 128]
+    var bad2: u32 = 0
+    for n in lens {
+        if n > 128 { continue }
+        var a = init
+        a.update(data[0..n])
+        var b = init
+        for i in 0usize..n { b.update(data[i..i + 1]) }
+        if not same(R, a.finish(), b.finish()) { bad2 = bad2 +% 1 }
+        var c = init
+        c.update(data[0..0])
+        c.update(data[0..n])
+        c.update(data[n..n])
+        if not same(R, a.finish(), c.finish()) { bad2 = bad2 +% 1 }
+    }
+    ck(t, base +% 1, bad2 == 0 or not splits)
+    // copies finished independently, and finish() leaves the hasher usable
+    var h1 = init
+    h1.update(data[0..70])
+    var h2 = h1
+    let p1 = h1.finish()
+    let p1b = h1.finish()
+    h1.update(data[70..200])
+    h2.update(data[70..100])
+    let f1 = h1.finish()
+    let f2 = h2.finish()
+    var fresh = init
+    fresh.update(data[0..70])
+    var fresh2 = init
+    fresh2.update(data[0..100])
+    ck(t, base +% 2, same(R, p1, p1b) and same(R, p1, fresh.finish()) and (not splits or (same(R, f1, want) and same(R, f2, fresh2.finish()))))
+    // through io.Writer
+    var w = init
+    let wr = io.Writer.write_all(&mut w, data)
+    ck(t, base +% 3, wr.is_ok() and same(R, w.finish(), want))
+    var e = init
+    let n0 = io.Writer.write(&mut e, data[0..0])
+    ck(t, base +% 4, n0.is_ok() and same(R, e.finish(), init.finish()))
+}
+
+fn body(t: &mut Tally) void {
+    var data: [200]u8 = [0u8] ** 200
+    for i in 0usize..200usize { data[i] = (i *% 7 +% 3).truncate(u8) }
+    stream(hash.Sha256, [32]u8, hash.Sha256.init(), t, 10, &data, true)
+    stream(hash.Sha1, [20]u8, hash.Sha1.init(), t, 20, &data, true)
+    stream(hash.Md5, [16]u8, hash.Md5.init(), t, 30, &data, true)
+    stream(hash.Crc32, u32, hash.Crc32.init(), t, 40, &data, true)
+    stream(hash.SipHash24, u64, hash.SipHash24.init(1, 2), t, 50, &data, true)
+    stream(hash.SipHash13, u64, hash.SipHash13.init(0xdeadbeef, 0xcafe), t, 60, &data, true)
+    // FxHasher (5d) folds the tail of each update at once, as rustc-hash's
+    // `write` does: update boundaries are part of its hash (D-273).
+    stream(hash.FxHasher, u64, hash.FxHasher.init(), t, 70, &data, false)
+    // one-shot functions agree with the hashers
+    var s = hash.Sha256.init()
+    s.update(&data)
+    ck(t, 80, same([32]u8, s.finish(), hash.sha256.digest(&data)))
+    ck(t, 81, hash.crc32.crc32(&data) == hash.crc32.crc32_update(hash.crc32.crc32(data[0..77]), data[77..200]))
+    // longer than one block of every size: lengths up to 300 against hashlib live in the unit tests
+    ck(t, 82, hash.Sha256.DIGEST_LEN == 32 and hash.Sha256.BLOCK_LEN == 64 and hash.Sha1.DIGEST_LEN == 20)
+    ck(t, 83, hash.Md5.DIGEST_LEN == 16 and hash.Md5.BLOCK_LEN == 64 and hash.Crc32.DIGEST_LEN == 4)
+    ck(t, 84, hash.SipHash24.DIGEST_LEN == 8 and hash.FxHasher.DIGEST_LEN == 8)
+    // plain data: no linear handle, hashers are copyable
+    ck(t, 85, comptime { not hash.Sha256.linear and not hash.SipHash13.linear and not hash.Crc32.linear })
+    ck(t, 86, comptime { not hash.Md5.linear and not hash.Sha1.linear and not hash.FxHasher.linear })
+    ck(t, 87, comptime { hash.Sha256.copyable and hash.SipHash24.copyable })
+}
+
+pub fn main(env: Env) !void {
+    var t = Tally { n: 0, first: 0 }
+    body(&mut t)
+    var o = env.stdout()
+    let r = fmt("failures: {}\n", .{t.n}).write_to(dyn io.Writer(&mut o))
+    var r2: io.IoError!void = Ok({})
+    if t.n != 0 { r2 = fmt("first failing check: {}\n", .{t.first}).write_to(dyn io.Writer(&mut o)) }
+    env.finish()
+    if r.is_err() { return r }
+    r2
+}

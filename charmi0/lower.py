@@ -446,6 +446,14 @@ def op_site(e: hir.HBinary) -> cir.OpSite | None:
     return cir.OpSite(span, text, e.help)
 
 
+def _float_bound(v: int, fty: T.Type) -> float:
+    """The exclusive upper bound ``v`` (a power of two) as a constant of the
+    float type ``fty``: infinity when an f32 cannot hold it."""
+    if isinstance(fty, T.FloatType) and fty.bits == 32 and v >= 2 ** 128:
+        return float("inf")
+    return float(v)
+
+
 def _int_type(t: T.Type) -> T.IntType:
     if not isinstance(t, T.IntType):
         raise LowerError(f"expected an integer type, found {t}")
@@ -986,6 +994,8 @@ class FunctionLowerer:
             return self.lower_subslice(e)
         if isinstance(e, hir.HIntConvert):
             return self.lower_int_convert(e)
+        if isinstance(e, hir.HNumConvert):
+            return self.lower_num_convert(e)
         if isinstance(e, hir.HCheckedArith):
             return self.lower_checked(e)
         if isinstance(e, hir.HIntOp):
@@ -2248,6 +2258,98 @@ class FunctionLowerer:
             return self.rvalue_to_temp(cir.Cast(x, src, dst), dst, e.span)
 
         return self.option_result(e.ty, bad, payload_value, e.span)
+
+    def lower_num_convert(self, e: hir.HNumConvert) -> cir.Operand:
+        """``U.try_from(x)`` / ``F.round_from(x)`` over floats (phase 5g,
+        decisions D-269).  ``round_from`` is a CIR ``Cast`` (``sitofp`` /
+        ``uitofp`` / ``fptrunc`` / ``fpext``).  ``try_from`` is explicit
+        control flow: the range tests come first (they fail for NaN), the
+        ``fptosi`` / ``fptoui`` only in the branch where the value is in
+        range, so LLVM never sees a poison conversion; the value is exact
+        if converting back gives the original."""
+        x = self.stabilize(self.lower_operand(e.expr), e.expr.span)
+        if isinstance(self.fn.operand_type(x), T.NeverType):
+            return self.dead_operand(e.ty)
+        src = self.fn.operand_type(x)
+        sp = e.span
+        if isinstance(src, T.RangeType):
+            src = src.base
+        if e.kind == "round_from":
+            assert isinstance(e.ty, T.FloatType)
+            if src == e.ty:
+                return x
+            return self.rvalue_to_temp(cir.Cast(x, src, e.ty), e.ty, sp)
+        payload = T.variant_payload(e.ty, T.SOME_VARIANT)
+        if payload is None:
+            raise LowerError(f"`try_from` result type {e.ty}")
+        dst = payload
+        if isinstance(src, T.FloatType) and isinstance(dst, T.FloatType):
+            if dst.bits >= src.bits:
+                v = self.rvalue_to_temp(cir.Cast(x, src, dst), dst, sp) if dst != src else x
+                return self.rvalue_to_temp(cir.MakeEnum(e.ty, T.SOME_VARIANT, v), e.ty, sp)
+            g = self.rvalue_to_temp(cir.Cast(x, src, dst), dst, sp)
+            back = self.rvalue_to_temp(cir.Cast(g, dst, src), src, sp)
+            same = self.rvalue_to_temp(cir.BinOp("eq", back, x, src), T.BOOL, sp)
+            nan = self.rvalue_to_temp(cir.BinOp("ne", x, x, src), T.BOOL, sp)
+            ok = self.rvalue_to_temp(cir.BinOp("or", same, nan, T.BOOL), T.BOOL, sp)
+            bad = self.rvalue_to_temp(cir.UnOp("not", ok, T.BOOL), T.BOOL, sp)
+            return self.option_result(e.ty, bad, lambda: g, sp)
+        if isinstance(src, T.FloatType):
+            assert isinstance(dst, T.IntType)
+            lo_c = cir.Const(float(dst.min), src)
+            hi_c = cir.Const(_float_bound(2 ** dst.bits if not dst.signed else 2 ** (dst.bits - 1), src), src)
+            ge = self.rvalue_to_temp(cir.BinOp("ge", x, lo_c, src), T.BOOL, sp)
+            lt = self.rvalue_to_temp(cir.BinOp("lt", x, hi_c, src), T.BOOL, sp)
+            in_range = self.rvalue_to_temp(cir.BinOp("and", ge, lt, T.BOOL), T.BOOL, sp)
+            result = self.new_temp(e.ty, sp)
+            range_bb = self.b.new_block()
+            some_bb = self.b.new_block()
+            none_bb = self.b.new_block()
+            join = self.b.new_block()
+            join.merge_span = sp
+            self.b.terminate(cir.Branch(in_range, range_bb, none_bb, sp))
+            self.b.switch_to(range_bb)
+            i = self.rvalue_to_temp(cir.Cast(x, src, dst), dst, sp)
+            back = self.rvalue_to_temp(cir.Cast(i, dst, src), src, sp)
+            same = self.rvalue_to_temp(cir.BinOp("eq", back, x, src), T.BOOL, sp)
+            self.b.terminate(cir.Branch(same, some_bb, none_bb, sp))
+            self.b.switch_to(some_bb)
+            self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(e.ty, T.SOME_VARIANT, i), sp))
+            self.goto(join, sp)
+            self.b.switch_to(none_bb)
+            self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(e.ty, T.NONE_VARIANT, None), sp))
+            self.goto(join, sp)
+            self.b.switch_to(join)
+            return cir.Copy(cir.Place(result))
+        # An integer into a float: exact unless the rounded value differs.
+        sint = T.int_base(src)
+        assert sint is not None and isinstance(dst, T.FloatType)
+        mant = 24 if dst.bits == 32 else 53
+        f = self.rvalue_to_temp(cir.Cast(x, src, dst), dst, sp)
+        if sint.bits <= mant:
+            return self.rvalue_to_temp(cir.MakeEnum(e.ty, T.SOME_VARIANT, f), e.ty, sp)
+        top = 2 ** sint.bits if not sint.signed else 2 ** (sint.bits - 1)
+        hi_c = cir.Const(_float_bound(top, dst), dst)
+        in_range = self.rvalue_to_temp(cir.BinOp("lt", f, hi_c, dst), T.BOOL, sp)
+        result = self.new_temp(e.ty, sp)
+        range_bb = self.b.new_block()
+        some_bb = self.b.new_block()
+        none_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = sp
+        self.b.terminate(cir.Branch(in_range, range_bb, none_bb, sp))
+        self.b.switch_to(range_bb)
+        back = self.rvalue_to_temp(cir.Cast(f, dst, src), src, sp)
+        same = self.rvalue_to_temp(cir.BinOp("eq", back, x, src), T.BOOL, sp)
+        self.b.terminate(cir.Branch(same, some_bb, none_bb, sp))
+        self.b.switch_to(some_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(e.ty, T.SOME_VARIANT, f), sp))
+        self.goto(join, sp)
+        self.b.switch_to(none_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.MakeEnum(e.ty, T.NONE_VARIANT, None), sp))
+        self.goto(join, sp)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
 
     def lower_checked(self, e: hir.HCheckedArith) -> cir.Operand:
         pending = Pending()

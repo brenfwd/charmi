@@ -966,6 +966,22 @@ class HIntConvert(HExpr):
 
 
 @dataclass(eq=False)
+class HNumConvert(HExpr):
+    """The numeric conversions of phase 5g (decisions D-269): ``U.try_from(x)``
+    (``kind`` "try_from", ``ty`` ``?U``) for ``x`` and ``U`` any pair of
+    integer / float types where one of them is a float: ``None`` unless the
+    value is exactly representable (NaN, infinities, out-of-range and
+    non-integral floats give ``None`` for an integer ``U``; a float ``U``
+    refuses a value its mantissa cannot hold; NaN and the infinities convert
+    between floats); and ``F.round_from(x)`` (``kind`` "round_from", ``ty``
+    ``F``): IEEE round to nearest, ties to even, overflow to infinity.
+    Integer-to-integer ``try_from`` stays ``HIntConvert``."""
+
+    kind: str
+    expr: HExpr
+
+
+@dataclass(eq=False)
 class HCheckedArith(HExpr):
     """``a.checked_add(b)`` and ``checked_sub/mul/div/rem``: ``op`` in
     {"add", "sub", "mul", "div", "rem"}; ``ty`` is ``?T`` with ``T`` the
@@ -1595,7 +1611,7 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return [e.base, e.index]
     if isinstance(e, HSliceGet):
         return [e.base, e.lo, e.hi]
-    if isinstance(e, HIntConvert):
+    if isinstance(e, HIntConvert) or isinstance(e, HNumConvert):
         return [e.expr]
     if isinstance(e, HCheckedArith):
         return [e.lhs, e.rhs]

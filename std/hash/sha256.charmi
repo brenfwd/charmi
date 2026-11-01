@@ -1,0 +1,212 @@
+// std.hash.sha256: SHA-256 (FIPS 180-4; RFC 6234), phase 5g.
+//
+// Streaming: `init()`, `update(data)` (any split of the input gives the
+// same digest), `finish()` (a copy is padded, so the hasher is neither
+// consumed nor changed).  Pure safe Charmi: it evaluates at comptime
+// (`const H = sha256.digest("abc")`).  The message length is counted in a
+// `u64` with `+%`, so the encoded bit length is the length mod 2^64
+// (FIPS 180-4 limits inputs to < 2^64 bits; there is no error result for
+// an input nobody can supply).
+
+import std.io
+import std.testing
+import std.math
+
+const K: [64]u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+/// The SHA-256 state: free plain data (copyable), no heap, no handle.
+pub const Sha256 = struct {
+    h: [8]u32,
+    buf: [64]u8,
+    buf_len: Range(usize, 0, 64),
+    total: u64,
+
+    /// The digest length in bytes.
+    pub const DIGEST_LEN: usize = 32
+    /// The block length in bytes.
+    pub const BLOCK_LEN: usize = 64
+
+    /// A fresh hasher.
+    pub fn init() Sha256 {
+        Sha256 {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buf: [0u8] ** 64,
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    // Appends one byte to the block buffer, compressing a full block.
+    fn push(self: &mut Self, b: u8) void {
+        self.buf[self.buf_len] = b
+        let n = self.buf_len + 1
+        if n == 64 {
+            compress(&mut self.h, &self.buf)
+            self.buf_len = 0
+        } else {
+            self.buf_len = n
+        }
+    }
+
+    /// Hashes `data` in.  An empty slice is a no-op; any split of the
+    /// input gives the same digest.
+    pub fn update(self: &mut Self, data: []u8) void {
+        self.total = self.total +% (data.len as u64)
+        var rest = data
+        while rest.len > 0 and self.buf_len != 0 {
+            self.push(rest[0])
+            rest = rest[1..rest.len]
+        }
+        while rest.len >= 64 {
+            for i in 0usize..64usize { self.buf[i] = rest[i] }
+            compress(&mut self.h, &self.buf)
+            rest = rest[64..rest.len]
+        }
+        for b in rest { self.push(b) }
+    }
+
+    /// The digest of everything hashed so far; the hasher is unchanged.
+    pub fn finish(self: &Self) [32]u8 {
+        var t = *self
+        let bits = self.total.shl_wrapping(3)
+        t.push(0x80)
+        while t.buf_len != 56 { t.push(0) }
+        var k: u32 = 8
+        while k > 0 {
+            k -= 1
+            t.push((bits.shr_wrapping(k * 8) & 0xFF).truncate(u8))
+        }
+        var out: [32]u8 = [0u8] ** 32
+        for i in 0usize..8usize {
+            let w = t.h[i]
+            for j in 0usize..4usize {
+                out[i * 4 + j] = w.shr_wrapping((24 - (j as u32) * 8)).truncate(u8)
+            }
+        }
+        out
+    }
+
+    /// `write` hashes `buf` and returns its length.
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        self.update(buf)
+        Ok(buf.len)
+    }
+
+    /// `flush` does nothing.
+    pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+}
+
+fn compress(h: &mut [8]u32, blk: &[64]u8) void {
+    var w: [64]u32 = [0u32] ** 64
+    for i in 0usize..16usize {
+        w[i] = (blk[i * 4] as u32).shl_wrapping(24) | (blk[i * 4 + 1] as u32).shl_wrapping(16)
+            | (blk[i * 4 + 2] as u32).shl_wrapping(8) | (blk[i * 4 + 3] as u32)
+    }
+    for i in 16usize..64usize {
+        let x = w[i - 15]
+        let y = w[i - 2]
+        let s0 = math.rotr(u32, x, 7) ^ math.rotr(u32, x, 18) ^ (x >> 3)
+        let s1 = math.rotr(u32, y, 17) ^ math.rotr(u32, y, 19) ^ (y >> 10)
+        w[i] = w[i - 16] +% s0 +% w[i - 7] +% s1
+    }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    for i in 0usize..64usize {
+        let s1 = math.rotr(u32, e, 6) ^ math.rotr(u32, e, 11) ^ math.rotr(u32, e, 25)
+        let ch = (e & f) ^ (~e & g)
+        let t1 = hh +% s1 +% ch +% K[i] +% w[i]
+        let s0 = math.rotr(u32, a, 2) ^ math.rotr(u32, a, 13) ^ math.rotr(u32, a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = s0 +% maj
+        hh = g
+        g = f
+        f = e
+        e = d +% t1
+        d = c
+        c = b
+        b = a
+        a = t1 +% t2
+    }
+    h[0] = h[0] +% a
+    h[1] = h[1] +% b
+    h[2] = h[2] +% c
+    h[3] = h[3] +% d
+    h[4] = h[4] +% e
+    h[5] = h[5] +% f
+    h[6] = h[6] +% g
+    h[7] = h[7] +% hh
+}
+
+/// The SHA-256 digest of `data`.
+pub fn digest(data: []u8) [32]u8 {
+    var s = Sha256.init()
+    s.update(data)
+    s.finish()
+}
+
+// -- known answers: FIPS 180-4 / RFC examples, short-message entries --
+
+fn hex_is(d: []u8, want: []u8) bool {
+    if want.len != d.len * 2 { return false }
+    var i: usize = 0
+    while i < d.len {
+        let b = d[i]
+        let hi = *(want.get(i *% 2) ?? return false)
+        let lo = *(want.get(i *% 2 +% 1) ?? return false)
+        if hi != "0123456789abcdef"[(b >> 4) as usize] { return false }
+        if lo != "0123456789abcdef"[(b & 15) as usize] { return false }
+        i += 1
+    }
+    true
+}
+
+fn kat(msg: []u8, want: []u8) testing.TestError!void {
+    let d = digest(msg)
+    testing.expect(hex_is(&d, want))?
+    Ok({})
+}
+
+test "sha256 known answers" {
+    kat("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")?
+    kat("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")?
+    kat("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")?
+    kat("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")?
+    kat("The quick brown fox jumps over the lazy dog", "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592")?
+    kat("6", "e7f6c011776e8db7cd330b54174fd76f7d0216b612387a5ffcfb81e6f0919683")?
+    {
+        let m: [1]u8 = [211]
+        kat(&m, "28969cdfa74a12c82f3bad960b0b000aca2ac329deea5c2328ebc6f2ba9802c1")?
+    }
+    kat("W8", "b0e1b004d766f6613a5e8e6baba5d23bdde56c45da2efe4ddba95747be98f28d")?
+    {
+        let m: [4]u8 = [201, 140, 142, 85]
+        kat(&m, "7abc22c0ae5af26ce93dbb94433a0e0b2e119d014f8e7f65bd56c61ccccd9504")?
+    }
+    {
+        let m: [3]u8 = [131, 144, 207]
+        kat(&m, "3b2caddc0997e95dd9d6ab3a08a19d97fe6d514c2ba1d136c1dc45a29f464b99")?
+    }
+    {
+        let m: [18]u8 = [227, 215, 37, 112, 220, 221, 120, 124, 227, 136, 122, 178, 205, 104, 70, 82, 223, 58]
+        kat(&m, "938d6787cce08878cc82ada1d4a795e4896cac7d151ffcfffd9b311d24cb7b51")?
+    }
+    var blk: [1000]u8 = [97u8] ** 1000
+    var h = Sha256.init()
+    for _ in 0u32..1000u32 { h.update(&blk) }
+    testing.expect(hex_is(&h.finish(), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"))?
+}

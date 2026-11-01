@@ -78,6 +78,7 @@ import sys
 
 from . import hir
 from . import macros as MC
+from . import mathfold as MF
 from . import types as T
 from . import lexer as LX
 from .diagnostics import Diagnostics, Label, Span
@@ -218,10 +219,70 @@ def quiet_nan(v: float) -> float:
     return f64_from_bits(f64_bits(v) | (1 << 51))
 
 
+MF_INT_NAMES: tuple[str, ...] = ("math.count_ones", "math.leading_zeros", "math.trailing_zeros", "math.byte_swap",
+                                 "math.reverse_bits")
+MF_FLOAT_NAMES: tuple[str, ...] = ("float.sqrt", "float.floor", "float.ceil", "float.trunc", "float.round",
+                                   "float.round_even", "float.abs", "float.copysign", "float.minimum",
+                                   "float.maximum", "float.fma")
+
+
 def round_float(v: float, ty: T.Type) -> float:
     if isinstance(ty, T.FloatType) and ty.bits == 32:
         return round_f32(v)
     return v
+
+
+def int_to_float(v: int, ty: T.Type) -> float:
+    """``F.round_from(v)`` for an integer ``v`` (phase 5g, decisions D-269):
+    the float nearest to ``v``, ties to even, rounded once (an f32 never
+    goes through f64); infinity on overflow."""
+    neg = v < 0
+    m = -v if neg else v
+    n = m.bit_length()
+    if isinstance(ty, T.FloatType) and ty.bits == 32 and n > 24:
+        shift = n - 24
+        q = m >> shift
+        rem = m & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1) == 1):
+            q += 1
+        m = q << shift
+    try:
+        f = float(m)
+    except OverflowError:
+        f = math.inf
+    if neg:
+        f = -f
+    return round_float(f, ty)
+
+
+def num_try_from(v: object, src: T.Type, dst: T.Type) -> object:
+    """``U.try_from(x)`` over numeric types where one is a float (phase 5g,
+    decisions D-269): the converted value, or None unless ``v`` is exactly
+    representable.  The same decisions as the lowered range and integrality
+    tests of the compiled code."""
+    if isinstance(dst, T.FloatType):
+        if isinstance(src, T.FloatType):
+            assert isinstance(v, float)
+            if dst.bits >= src.bits or math.isnan(v) or math.isinf(v):
+                return v
+            g = round_f32(v)
+            if math.isinf(g) or g != v:
+                return None
+            return g
+        assert isinstance(v, int)
+        f = int_to_float(v, dst)
+        if math.isinf(f) or int(f) != v:
+            return None
+        return f
+    base = T.int_base(dst)
+    assert isinstance(v, float) and base is not None
+    if math.isnan(v) or math.isinf(v) or v != math.floor(v):
+        return None
+    i = int(v)
+    if not base.contains(i):
+        return None
+    return i
 
 
 def fold_float(op: str, a: float, b: float) -> float:
@@ -1957,6 +2018,26 @@ class Evaluator:
             return VEnum(opt, T.SOME_VARIANT, v)
         return VEnum(opt, T.NONE_VARIANT, None)
 
+    def ev_num_convert(self, e: hir.HNumConvert) -> object:
+        """``U.try_from(x)`` / ``F.round_from(x)`` over floats (phase 5g,
+        decisions D-269), bit for bit like the compiled code."""
+        v = self.eval(e.expr)
+        if self.flow != FLOW_NONE:
+            return VOID
+        src = e.expr.ty
+        if e.kind == "round_from":
+            if isinstance(v, float):
+                return round_float(v, e.ty)
+            assert isinstance(v, int)
+            return int_to_float(v, e.ty)
+        opt = e.ty
+        assert isinstance(opt, T.EnumType)
+        dst = opt.args[0]
+        r = num_try_from(v, T.int_base(src) if T.int_base(src) is not None else src, dst)
+        if r is None:
+            return VEnum(opt, T.NONE_VARIANT, None)
+        return VEnum(opt, T.SOME_VARIANT, r)
+
     def ev_checked_arith(self, e: hir.HCheckedArith) -> object:
         a = self.eval(e.lhs)
         if self.flow != FLOW_NONE:
@@ -2439,7 +2520,22 @@ class Evaluator:
 
     def ev_intrinsic_call(self, e: hir.HIntrinsicCall) -> object:
         """A run-time std intrinsic (phase 5b, decisions D-222) has no
-        meaning at compile time: C008."""
+        meaning at compile time: C008 -- except the math intrinsics of
+        phase 5g (D-270), which are exact (charmi0/mathfold.py)."""
+        if e.name in MF_INT_NAMES or e.name in MF_FLOAT_NAMES:
+            vals: list = []
+            for a in e.args:
+                v = self.eval(a)
+                if self.flow != FLOW_NONE:
+                    return VOID
+                vals.append(v)
+            if e.name in MF_INT_NAMES:
+                ity = e.type_arg
+                assert isinstance(ity, T.IntType) and isinstance(vals[0], int)
+                return MF.fold_int(e.name, vals[0], ity.bits, ity.signed)
+            fty = e.ty
+            assert isinstance(fty, T.FloatType)
+            return MF.fold_float(e.name, vals, fty.bits)
         return self.fail("C008", f"`{e.name}` is a run-time operation; it cannot be evaluated at compile time",
                          e.span, "not evaluable at compile time")
 
@@ -3142,6 +3238,7 @@ EXPR_TABLE: dict = {
     hir.HIndexGet: Evaluator.ev_index_get,
     hir.HSliceGet: Evaluator.ev_slice_get,
     hir.HIntConvert: Evaluator.ev_int_convert,
+    hir.HNumConvert: Evaluator.ev_num_convert,
     hir.HCheckedArith: Evaluator.ev_checked_arith,
     hir.HIntOp: Evaluator.ev_int_op,
     hir.HCall: Evaluator.ev_call,

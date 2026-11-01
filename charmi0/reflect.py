@@ -45,7 +45,8 @@ from . import types as T
 # (decisions D-214) adds ``child`` (the element, target or base type) and
 # the integer members ``MIN``, ``MAX``, ``BITS`` and ``signed``.
 MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kind_of", "fields", "variants", "decls",
-                            "has", "child", "MIN", "MAX", "BITS", "signed", "copyable")
+                            "has", "child", "MIN", "MAX", "BITS", "signed", "copyable", "INF", "NAN", "EPSILON",
+                            "MIN_POSITIVE")
 
 # The members spec 3.2 lists: what a parameter constrained by an interface
 # has besides the interface's members (spec 3.5 "Constraints"; the phase 5a
@@ -59,12 +60,17 @@ SPEC_MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kin
 # integer type and of a `Range(T, lo, hi)`.
 INT_MEMBERS: tuple[str, ...] = ("MIN", "MAX", "BITS", "signed")
 
+# The members whose answer is about a float type (phase 5g, decisions
+# D-267): of `f32` and `f64` only (`MAX` is shared with the integers).
+FLOAT_MEMBERS: tuple[str, ...] = ("INF", "NAN", "EPSILON", "MAX", "MIN_POSITIVE")
+FLOAT_ONLY_MEMBERS: tuple[str, ...] = ("INF", "NAN", "EPSILON", "MIN_POSITIVE")
+
 # What each member gives (hovers, completion, messages).
 MEMBER_TYPES: dict[str, str] = {
     "linear": "bool", "view": "bool", "size": "usize", "align": "usize", "name": "[]u8",
     "kind_of": "TypeKind", "fields": "[]Field", "variants": "[]Variant", "decls": "[]Decl", "has": "fn([]u8) bool",
     "child": "type", "MIN": "comptime_int", "MAX": "comptime_int", "BITS": "comptime_int", "signed": "bool",
-    "copyable": "bool",
+    "copyable": "bool", "INF": "float", "NAN": "float", "EPSILON": "float", "MIN_POSITIVE": "float",
 }
 
 # One line per member for hovers and completion (phase 5a adds the docs of
@@ -87,6 +93,10 @@ MEMBER_DOCS: dict[str, str] = {
     "BITS": "the width of an integer type in bits",
     "signed": "whether an integer type is signed",
     "copyable": "whether a by-value use copies the value: free and holding no `&mut` (phase 5d)",
+    "INF": "positive infinity of a float type (phase 5g)",
+    "NAN": "a quiet NaN of a float type (phase 5g)",
+    "EPSILON": "the gap between 1.0 and the next float of a float type (phase 5g)",
+    "MIN_POSITIVE": "the smallest positive normal value of a float type (phase 5g)",
 }
 
 
@@ -100,6 +110,26 @@ def child_type(t: T.Type) -> T.Type | None:
         return t.pointee
     if isinstance(t, T.RangeType):
         return t.base
+    return None
+
+
+def float_member(member: str, t: T.Type) -> float | None:
+    """``f32.INF`` / ``NAN`` / ``EPSILON`` / ``MAX`` / ``MIN_POSITIVE`` as a
+    Python float (an f32 value is exactly representable); None for any
+    other type or member (phase 5g, decisions D-267)."""
+    if not isinstance(t, T.FloatType):
+        return None
+    f32 = t.bits == 32
+    if member == "INF":
+        return float("inf")
+    if member == "NAN":
+        return float("nan")
+    if member == "EPSILON":
+        return 2.0 ** -23 if f32 else 2.0 ** -52
+    if member == "MAX":
+        return (2.0 - 2.0 ** -23) * 2.0 ** 127 if f32 else 1.7976931348623157e308
+    if member == "MIN_POSITIVE":
+        return 2.0 ** -126 if f32 else 2.0 ** -1022
     return None
 
 
@@ -581,11 +611,17 @@ def applies(member: str, t: T.Type) -> str:
             return ""
         return (f"`child` is the element of an array or slice, the target of a reference or raw pointer, or the "
                 f"integer type of a `Range`; `{t}` is {article_kind(t)}")
+    if member in FLOAT_ONLY_MEMBERS:
+        if isinstance(t, T.FloatType):
+            return ""
+        return f"`{member}` applies to `f32` and `f64`; `{t}` is {article_kind(t)}"
     if member in INT_MEMBERS:
         if isinstance(t, T.IntType) or isinstance(t, T.RangeType):
             return ""
+        if isinstance(t, T.FloatType) and member == "MAX":
+            return ""
         if isinstance(t, T.FloatType):
-            return f"`{member}` applies to integer types; the float constants of `{t}` arrive with std.math"
+            return f"`{member}` applies to integer types; a float type has `INF`, `NAN`, `EPSILON`, `MAX` and `MIN_POSITIVE`"
         return f"`{member}` applies to integer types and `Range` types; `{t}` is {article_kind(t)}"
     if member == "fields":
         if isinstance(t, T.StructType) or isinstance(t, T.TupleType):

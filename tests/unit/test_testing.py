@@ -196,7 +196,13 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual((reflect.int_member("MIN", r), reflect.int_member("MAX", r), reflect.int_member("BITS", r),
                           reflect.int_member("signed", r)), (3, 9, 8, False))
         self.assertIsNone(reflect.int_member("MAX", T.BOOL))
-        self.assertIn("std.math", reflect.applies("BITS", T.F64))
+        # Phase 5g (D-267): a float type has its own constants.
+        self.assertIn("MIN_POSITIVE", reflect.applies("BITS", T.F64))
+        self.assertEqual(reflect.applies("MAX", T.F64), "")
+        self.assertEqual(reflect.applies("INF", T.F32), "")
+        self.assertIn("f32", reflect.applies("INF", T.I32))
+        self.assertEqual(reflect.float_member("EPSILON", T.F32), 2.0 ** -23)
+        self.assertIsNone(reflect.float_member("INF", T.U8))
         for m in ("child", "MIN", "MAX", "BITS", "signed"):
             self.assertIn(m, reflect.MEMBERS)
             self.assertIn(m, reflect.MEMBER_TYPES)

@@ -153,9 +153,11 @@ def corpus() -> list[bytes]:
 
 class StdStrSource(unittest.TestCase):
     def test_no_extern_printf_or_unsafe(self) -> None:
-        # The only `unsafe` blocks: the float bit casts of std.str.num and
-        # std.str.parse, and std.str.format's writes into comptime-only
-        # `@comptime_alloc` cells (decisions D-251, D-252, D-253).
+        # The only `unsafe` blocks: std.str.format's writes into
+        # comptime-only `@comptime_alloc` cells (decisions D-252, D-253).
+        # The float bit casts of num / parse are the safe `x.bit_cast(U)`
+        # (phase 5g, D-268): std/str has no `@bit_cast` and no `unsafe`
+        # outside format.charmi.
         for rel in STR_FILES:
             with open(os.path.join(ROOT, rel)) as fh:
                 lines = fh.read().splitlines()
@@ -165,8 +167,6 @@ class StdStrSource(unittest.TestCase):
                     self.assertNotIn(word, code, "%s:%d uses `%s`" % (rel, n + 1, word))
                 if "unsafe" in code:
                     ok = False
-                    if rel in ("std/str/num.charmi", "std/str/parse.charmi") and "@bit_cast(" in code:
-                        ok = True
                     if rel == "std/str/format.charmi" and (".add(" in code and "unsafe { *" in code):
                         ok = True
                     self.assertTrue(ok, "%s:%d uses `unsafe`: %s" % (rel, n + 1, line.strip()))

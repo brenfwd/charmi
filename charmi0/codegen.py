@@ -626,6 +626,14 @@ class ModuleGen:
             return index
         raise CodegenInternalError(f"field projection on {ty}")
 
+    def llvm_intrinsic(self, name: str, ret: ir.Type, params: list) -> ir.Function:
+        """The declaration of an LLVM intrinsic ``name`` (once per module)."""
+        fn = self.intrinsics.get(name)
+        if fn is None:
+            fn = ir.Function(self.module, ir.FunctionType(ret, params), name=name)
+            self.intrinsics[name] = fn
+        return fn
+
     def mem_intrinsic(self, name: str) -> ir.Function:
         """``llvm.memcpy`` / ``llvm.memmove`` on opaque pointers, i64 size."""
         if name == "memcpy" and self.memcpy_fn is not None:
@@ -1782,7 +1790,56 @@ class FunctionGen:
         if name == "heap.process_state":
             self.builder.store(self.m.process_state_global(), self.place_address(dest))
             return
+        if name.startswith("math.") or name.startswith("float."):
+            self.math_intrinsic(rv, dest)
+            return
         raise CodegenInternalError(f"unknown intrinsic {name}")
+
+    def math_intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
+        """The math intrinsics of phase 5g (decisions D-270): the LLVM
+        intrinsic of the same name at the operand's width, with no fast-math
+        flags.  ``ctlz`` / ``cttz`` are defined for 0 (is-zero-poison
+        false); the counts are widened or narrowed to the `u32` result."""
+        b = self.builder
+        name = rv.name
+        args = [self.operand(a) for a in rv.args]
+        out: ir.Value
+        if name.startswith("math."):
+            ity = rv.type_arg
+            assert isinstance(ity, T.IntType)
+            it = ir.IntType(ity.bits)
+            x = args[0]
+            if name == "math.byte_swap" and ity.bits == 8:
+                out = x
+            elif name == "math.byte_swap":
+                out = b.call(self.m.llvm_intrinsic(f"llvm.bswap.i{ity.bits}", it, [it]), [x])
+            elif name == "math.reverse_bits":
+                out = b.call(self.m.llvm_intrinsic(f"llvm.bitreverse.i{ity.bits}", it, [it]), [x])
+            else:
+                short = name[len("math."):]
+                llvm = {"count_ones": "ctpop", "leading_zeros": "ctlz", "trailing_zeros": "cttz"}[short]
+                params = [it]
+                call_args = [x]
+                if llvm != "ctpop":
+                    params = [it, ir.IntType(1)]
+                    call_args = [x, ir.Constant(ir.IntType(1), 0)]
+                cnt = b.call(self.m.llvm_intrinsic(f"llvm.{llvm}.i{ity.bits}", it, params), call_args)
+                if ity.bits > 32:
+                    out = b.trunc(cnt, ir.IntType(32))
+                elif ity.bits < 32:
+                    out = b.zext(cnt, ir.IntType(32))
+                else:
+                    out = cnt
+        else:
+            fty = rv.ty
+            assert isinstance(fty, T.FloatType)
+            ft = self.m.mem_type(fty)
+            suffix = "f32" if fty.bits == 32 else "f64"
+            llvm = {"sqrt": "sqrt", "floor": "floor", "ceil": "ceil", "trunc": "trunc", "round": "round",
+                    "round_even": "roundeven", "abs": "fabs", "copysign": "copysign", "minimum": "minimum",
+                    "maximum": "maximum", "fma": "fma"}[name[len("float."):]]
+            out = b.call(self.m.llvm_intrinsic(f"llvm.{llvm}.{suffix}", ft, [ft] * len(args)), args)
+        b.store(out, self.place_address(dest))
 
     # --- views (phase 4h, decisions D-202) --------------------------------
 
@@ -2149,6 +2206,12 @@ class FunctionGen:
             return b.ptrtoint(v, ir.IntType(dst.bits))
         if src_int and dst_ptr:
             return b.inttoptr(v, self.m.ptr_type)
+        if isinstance(src, T.FloatType) and isinstance(dst, T.IntType):
+            # Only lowered after the range tests of `try_from` (phase 5g,
+            # decisions D-269): the value is in range, so never poison.
+            if dst.signed:
+                return b.fptosi(v, ir.IntType(dst.bits))
+            return b.fptoui(v, ir.IntType(dst.bits))
         if src_int and isinstance(dst, T.FloatType):
             if is_signed(src):
                 return b.sitofp(v, self.m.mem_type(dst))

@@ -120,3 +120,24 @@ allocator):
 | `std::process::exit(3)` | `process.exit(3)` |
 | `std::env::args()` | `env.args()` |
 | `Command::new("sh").arg("-c").output()` | `env.spawner().spawn(a, &Command.new(&argv))?`, then `wait()` |
+
+## Math and hashing (phase 5g)
+
+`import std.math` gives total integer helpers (`math.checked_pow(u8, 2, 8)` is
+`None`, `math.isqrt(u64, x)`, `math.gcd`, `math.div_floor`, `math.rotl`,
+`math.to_be_bytes`, `math.load_le`, ...); every generic takes its type
+explicitly, and a wrong type is a compile-time error that names the right
+function.  `math.clamp(T, x, lo, hi)` returns a `Range`, so the result can
+index a table of `hi + 1` entries without a test.  The float functions are in
+`std.math.float` (`float.sqrt`, `float.floor`, ... are IEEE-exact and also
+work in a `const`; `float.sin` and the other transcendentals call libm and
+do not).  `x.bit_cast(u64)`, `i32.try_from(float.floor(x))` and
+`f32.round_from(n)` convert between numbers without `unsafe`.
+
+`import std.hash` gives SHA-256, SHA-1, MD5, CRC-32, SipHash and FxHash with
+one shape: `var h = hash.Sha256.init()`, `h.update(bytes)` any number of
+times, `h.finish()` (which does not consume `h`), or the one-shot
+`hash.sha256.digest(bytes)`.  Every hasher is also an `io.Writer`, so it can
+be the target of a copy loop, and `hash.to_hex(32, &digest)` prints a digest.
+They are plain data (no allocator, nothing to close) and evaluate at compile
+time.  SHA-1 and MD5 are for protocol compatibility only.

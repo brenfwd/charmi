@@ -1,0 +1,192 @@
+// std.hash.siphash: SipHash-c-d (Aumasson and Bernstein, 2012), phase 5g.
+//
+// `SipHash(c, d)` has 64-bit output, little-endian words and a final word
+// carrying `len mod 256`.  `SipHash24` is the reference variant and
+// `SipHash13` the faster one (the choice of Rust's std maps).  Keys always
+// come from the caller: there is no hidden global randomness (random keys
+// arrive with Phase 6's std.crypto).  Pure safe Charmi; evaluates at
+// comptime.
+
+import std.io
+import std.math
+import std.testing
+
+/// SipHash with `C` compression and `D` finalization rounds: free plain
+/// data (copyable), no heap, no handle.
+pub fn SipHash(comptime C: u32, comptime D: u32) type {
+    return struct {
+        v0: u64,
+        v1: u64,
+        v2: u64,
+        v3: u64,
+        tail: u64,
+        ntail: Range(u32, 0, 8),
+        total: u64,
+
+        const Self = @This()
+
+        /// The digest length in bytes.
+        pub const DIGEST_LEN: usize = 8
+
+        /// A hasher keyed with the two 64-bit halves `k0` and `k1`.
+        pub fn init(k0: u64, k1: u64) Self {
+            Self {
+                v0: k0 ^ 0x736f6d6570736575,
+                v1: k1 ^ 0x646f72616e646f6d,
+                v2: k0 ^ 0x6c7967656e657261,
+                v3: k1 ^ 0x7465646279746573,
+                tail: 0,
+                ntail: 0,
+                total: 0,
+            }
+        }
+
+        /// A hasher keyed with 16 bytes (little-endian `k0`, `k1`).
+        pub fn init_key(key: &[16]u8) Self {
+            var k0: u64 = 0
+            var k1: u64 = 0
+            for i in 0usize..8usize {
+                k0 = k0 | (key[i] as u64).shl_wrapping((i as u32) * 8)
+                k1 = k1 | (key[i + 8] as u64).shl_wrapping((i as u32) * 8)
+            }
+            Self.init(k0, k1)
+        }
+
+        fn rounds(self: &mut Self, n: u32) void {
+            var i: u32 = 0
+            while i < n {
+                self.v0 = self.v0 +% self.v1
+                self.v1 = math.rotl(u64, self.v1, 13)
+                self.v1 = self.v1 ^ self.v0
+                self.v0 = math.rotl(u64, self.v0, 32)
+                self.v2 = self.v2 +% self.v3
+                self.v3 = math.rotl(u64, self.v3, 16)
+                self.v3 = self.v3 ^ self.v2
+                self.v0 = self.v0 +% self.v3
+                self.v3 = math.rotl(u64, self.v3, 21)
+                self.v3 = self.v3 ^ self.v0
+                self.v2 = self.v2 +% self.v1
+                self.v1 = math.rotl(u64, self.v1, 17)
+                self.v1 = self.v1 ^ self.v2
+                self.v2 = math.rotl(u64, self.v2, 32)
+                i += 1
+            }
+        }
+
+        fn word(self: &mut Self, m: u64) void {
+            self.v3 = self.v3 ^ m
+            self.rounds(C)
+            self.v0 = self.v0 ^ m
+        }
+
+        fn push(self: &mut Self, b: u8) void {
+            self.tail = self.tail | (b as u64).shl_wrapping(self.ntail * 8)
+            let n = self.ntail + 1
+            if n == 8 {
+                let m = self.tail
+                self.tail = 0
+                self.ntail = 0
+                self.word(m)
+            } else {
+                self.ntail = n
+            }
+        }
+
+        /// Hashes `data` in.  An empty slice is a no-op; any split of the
+        /// input gives the same hash.
+        pub fn update(self: &mut Self, data: []u8) void {
+            self.total = self.total +% (data.len as u64)
+            var rest = data
+            while rest.len > 0 and self.ntail != 0 {
+                self.push(rest[0])
+                rest = rest[1..rest.len]
+            }
+            while rest.len >= 8 {
+                var m: u64 = 0
+                for i in 0usize..8usize { m = m | (rest[i] as u64).shl_wrapping((i as u32) * 8) }
+                self.word(m)
+                rest = rest[8..rest.len]
+            }
+            for b in rest { self.push(b) }
+        }
+
+        /// Hashes a `u64` as its 8 little-endian bytes.
+        pub fn update_u64(self: &mut Self, x: u64) void {
+            self.update(math.to_le_bytes(u64, x)[0..8])
+        }
+
+        /// The 64-bit hash of everything hashed so far; the hasher is
+        /// unchanged.
+        pub fn finish(self: &Self) u64 {
+            var t = *self
+            let b = self.total.shl_wrapping(56) | self.tail
+            t.v3 = t.v3 ^ b
+            t.rounds(C)
+            t.v0 = t.v0 ^ b
+            t.v2 = t.v2 ^ 0xff
+            t.rounds(D)
+            t.v0 ^ t.v1 ^ t.v2 ^ t.v3
+        }
+
+        /// `write` hashes `buf` and returns its length.
+        pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+            self.update(buf)
+            Ok(buf.len)
+        }
+
+        /// `flush` does nothing.
+        pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+    }
+}
+
+/// SipHash-2-4, the reference variant.
+pub const SipHash24 = SipHash(2, 4)
+/// SipHash-1-3, the faster variant.
+pub const SipHash13 = SipHash(1, 3)
+
+/// The SipHash-2-4 of `data` under the 16-byte `key`.
+pub fn siphash24(key: &[16]u8, data: []u8) u64 {
+    var h = SipHash24.init_key(key)
+    h.update(data)
+    h.finish()
+}
+
+/// The SipHash-1-3 of `data` under the 16-byte `key`.
+pub fn siphash13(key: &[16]u8, data: []u8) u64 {
+    var h = SipHash13.init_key(key)
+    h.update(data)
+    h.finish()
+}
+
+// The 64 outputs of the reference implementation's vectors.h (key 00..0f,
+// messages 00, 00 01, ... up to 63 bytes), as little-endian words.
+const VECTORS: [64]u64 = [
+    0x726fdb47dd0e0e31, 0x74f839c593dc67fd, 0x0d6c8009d9a94f5a, 0x85676696d7fb7e2d, 0xcf2794e0277187b7, 0x18765564cd99a68d, 0xcbc9466e58fee3ce, 0xab0200f58b01d137,
+    0x93f5f5799a932462, 0x9e0082df0ba9e4b0, 0x7a5dbbc594ddb9f3, 0xf4b32f46226bada7, 0x751e8fbc860ee5fb, 0x14ea5627c0843d90, 0xf723ca908e7af2ee, 0xa129ca6149be45e5,
+    0x3f2acc7f57c29bdb, 0x699ae9f52cbe4794, 0x4bc1b3f0968dd39c, 0xbb6dc91da77961bd, 0xbed65cf21aa2ee98, 0xd0f2cbb02e3b67c7, 0x93536795e3a33e88, 0xa80c038ccd5ccec8,
+    0xb8ad50c6f649af94, 0xbce192de8a85b8ea, 0x17d835b85bbb15f3, 0x2f2e6163076bcfad, 0xde4daaaca71dc9a5, 0xa6a2506687956571, 0xad87a3535c49ef28, 0x32d892fad841c342,
+    0x7127512f72f27cce, 0xa7f32346f95978e3, 0x12e0b01abb051238, 0x15e034d40fa197ae, 0x314dffbe0815a3b4, 0x027990f029623981, 0xcadcd4e59ef40c4d, 0x9abfd8766a33735c,
+    0x0e3ea96b5304a7d0, 0xad0c42d6fc585992, 0x187306c89bc215a9, 0xd4a60abcf3792b95, 0xf935451de4f21df2, 0xa9538f0419755787, 0xdb9acddff56ca510, 0xd06c98cd5c0975eb,
+    0xe612a3cb9ecba951, 0xc766e62cfcadaf96, 0xee64435a9752fe72, 0xa192d576b245165a, 0x0a8787bf8ecb74b2, 0x81b3e73d20b49b6f, 0x7fa8220ba3b2ecea, 0x245731c13ca42499,
+    0xb78dbfaf3a8d83bd, 0xea1ad565322a1a0b, 0x60e61c23a3795013, 0x6606d7e446282b93, 0x6ca4ecb15c5f91e1, 0x9f626da15c9625f3, 0xe51b38608ef25f57, 0x958a324ceb064572,
+]
+
+test "siphash vectors.h" {
+    let key: [16]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    var msg: [64]u8 = [0u8] ** 64
+    for i in 0usize..64usize { msg[i] = i as u8 }
+    for n in 0usize..64usize {
+        let m = msg[0..n]
+        testing.expect(siphash24(&key, m) == VECTORS[n])?
+    }
+}
+
+test "siphash paper vector" {
+    let key: [16]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let msg: [15]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    testing.expect(siphash24(&key, &msg) == 0xa129ca6149be45e5)?
+    var h = SipHash24.init(0x0706050403020100, 0x0f0e0d0c0b0a0908)
+    h.update(msg[0..5])
+    h.update(msg[5..15])
+    testing.expect(h.finish() == 0xa129ca6149be45e5)?
+}

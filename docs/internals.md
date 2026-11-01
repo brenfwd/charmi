@@ -1359,6 +1359,42 @@ resolve can reject them with a helpful N009.
   type_arg)`.  Their symbols are not lowered (`check` skips them when it
   collects the program's functions).
 
+### Phase 5g: numeric members, conversions and math intrinsics (D-267..D-271)
+
+* **Reflection members.**  `reflect.MEMBERS` gained `INF`, `NAN`, `EPSILON`
+  and `MIN_POSITIVE` (`FLOAT_ONLY_MEMBERS`); `MAX` is shared with the
+  integers (`FLOAT_MEMBERS` lists the five).  `reflect.float_member` gives
+  the Python float, `applies` says N004 for any other type (and names the
+  float constants for an integer's `MIN` ...).  `Checker.reflect` answers a
+  float member with a *typed* value (`Reflected("ok", float, t)`, so
+  `f32.EPSILON` is an `f32`); the three consumers (`static_hir`,
+  `reflect_dynamic`, the language server) need no change.  `member_type`
+  says `f64` for the dynamic path.
+* **`x.bit_cast(U)`** is `BodyChecker.check_bit_cast_method`, dispatched
+  from `check_method_call` before the pointer / meta methods (a user method
+  of the same name wins): it makes the same `hir.HBitCast` as `@bit_cast`
+  (so lowering, the interpreter and codegen are shared) after restricting
+  both sides to integer / float types of one size (T012 otherwise; a
+  `Range` receiver is checked against the *undecayed* receiver type).
+* **`U.try_from(x)` / `F.round_from(x)`** are `BodyChecker.check_try_from`
+  (called from `check_assoc_call` for an integer, float or `bool` type and
+  for any `round_from`): integer to integer stays `hir.HIntConvert`; every
+  pair with a float is `hir.HNumConvert(kind="try_from" | "round_from")`
+  (T001 for the wrong target); a constant integer argument is folded in sema
+  (`comptime.num_try_from` / `int_to_float`).
+* **Math intrinsics.**  `sema.MATH_INT_INTRINSICS` / `MATH_FLOAT_INTRINSICS`
+  are in `RUNTIME_INTRINSICS` (and `INTRINSICS`): `math.count_ones`,
+  `leading_zeros`, `trailing_zeros` (u32), `byte_swap`, `reverse_bits`
+  (`comptime T: type, x: T`, `T` an integer type) and `float.sqrt`, `floor`,
+  `ceil`, `trunc`, `round`, `round_even`, `abs`, `copysign`, `minimum`,
+  `maximum`, `fma`.  The float ones are declared with real types
+  (`pub fn sqrt(x: f64) f64`, `sqrt_f32(x: f32) f32`): `declare_runtime_intrinsic`
+  reads them into the `HFunction` (a parameter or result that is not one
+  float type is T001) and `check_runtime_intrinsic` checks the arguments
+  against them.  They stay `hir.HIntrinsicCall`; unlike the 5b ones the
+  interpreter evaluates them (`comptime.ev_intrinsic_call` ->
+  `charmi0/mathfold.py`).
+
 ### Phase 5c: `linear dyn I` (D-235..D-238)
 
 * `types.LinearDynType(iface, alloc)`: compared by interface only;
@@ -1772,6 +1808,21 @@ resolve can reject them with a helpful N009.
   `slice_mut`: `is_reborrow_arg`, `slice_operand`, `slice_base_tys`) is
   `Ref(*s)` typed as a slice -- mutable when the use is.  `slice_shared`
   is `Ref(*s)` typed `[]T`.
+
+### Numeric conversions (phase 5g, D-269)
+
+* `HNumConvert` "round_from" is one `cir.Cast` (`sitofp` / `uitofp` /
+  `fptrunc` / `fpext`).  "try_from" is explicit control flow
+  (`lower_num_convert`): float to integer tests `x >= MIN` and `x < 2^bits`
+  (exclusive upper bound, a power of two, exact in the float; `inf` for an
+  `f32` that cannot hold it), converts with a `Cast` (codegen `fptosi` /
+  `fptoui`, only in the in-range branch) and compares `sitofp` of the result
+  with `x`; an integer into a float skips the tests when the integer has at
+  most 24 / 53 bits, otherwise converts, tests the rounded value against the
+  bound and converts back; `f64` to `f32` compares `fpext(fptrunc x)` with
+  `x` (NaN passes).  The range analysis has no fact for a float-to-integer
+  `Cast`, so the result has its type's bounds.
+* `x.bit_cast(U)` lowers as `@bit_cast` (`cir.BitCast`).
 
 ### `linear dyn` (phase 5c, D-237)
 
@@ -2361,6 +2412,19 @@ module's `.charmi.process_state` global (`PROCESS_STATE_SIZE` = 1024 bytes,
 zero-initialized, internal, aligned to 16).  A slice reborrow `Ref(*s)` is a
 copy of the slice (`view_of_deref`).
 
+### Math intrinsics (phase 5g, D-270)
+
+`FnCodegen.math_intrinsic` emits the LLVM intrinsic named after the
+operation at the operand's width (`ModuleGen.llvm_intrinsic` declares it
+once): `math.count_ones` `llvm.ctpop.iN`, `leading_zeros` / `trailing_zeros`
+`llvm.ctlz.iN` / `llvm.cttz.iN` with `i1 false` (defined for 0), `byte_swap`
+`llvm.bswap.iN` (the identity for 8 bits), `reverse_bits`
+`llvm.bitreverse.iN`; the counts are widened or truncated to the `u32`
+result.  `float.*` map to `llvm.sqrt`, `floor`, `ceil`, `trunc`, `round`,
+`roundeven`, `fabs`, `copysign`, `minimum`, `maximum`, `fma` at `.f32` /
+`.f64`, with no fast-math flags.  `cast` also emits `fptosi` / `fptoui` for
+a float-to-integer `Cast` (only lowered after a range test).
+
 ### `linear dyn` (phase 5c, D-237)
 
 * `mem_type(LinearDynType)` is `{ ptr, Allocator, ptr }`.
@@ -2576,6 +2640,26 @@ a non-Linux build.
   `FxHasher` (`init`, `update`, `update_u64`, `finish`) and `fxhash`, the
   first file of 5g's `std.hash`.
 
+### std.math and std.hash (phase 5g, D-267..D-277)
+
+* `std/math.charmi` (integer helpers, `Unsigned` / `Signed`, `min` / `max` /
+  `clamp`, rotations, counts, byte swaps, byte order, the float constants),
+  `std/math/float.charmi` (`pub import`ed by `std.math`: the `float.*`
+  intrinsic wrappers, classification, the libm wrappers, the constants) and
+  the package-private `std/math/libm.charmi` (`@link("m")` and the `extern
+  "c"` block).  `std/hash.charmi` re-exports `std/hash/{fxhash, siphash,
+  crc32, sha1, sha256, md5}.charmi` with type aliases and defines `Hasher`
+  and `to_hex`.  All of std.hash is pure safe Charmi (grep-tested); only the
+  libm wrappers contain `unsafe`, each with a `// SAFETY:` comment.
+* Compile-time costs: the first use of `std.math` / `std.hash` adds under 3 s
+  to `check`; the CRC table is built once (a constant global); a `const`
+  digest runs in the interpreter (about 1 s for 1 KiB).
+* Run-time `@intrinsic` call path: declaration in std (`@intrinsic("name")`
+  on a body-less `fn`) -> `declare_runtime_intrinsic` -> a call becomes
+  `HIntrinsicCall` -> `cir.Intrinsic` -> `FnCodegen.intrinsic` (5b) or
+  `math_intrinsic` (5g); at comptime the interpreter evaluates the math names
+  (`comptime.MF_INT_NAMES`, `MF_FLOAT_NAMES`) and raises C008 for the others.
+
 ### std.str (phase 5e, D-247)
 
 * `std/str.charmi` (`std.str`: `Str`, `String`, `StrBuf(N)`, `CharError`,
@@ -2586,12 +2670,12 @@ a non-Linux build.
 * The UTF-8 invariant: `Str.b` and `String.bytes` are private, and every
   path that sets them validates (`from_utf8`, `from_list`, `lit` at
   compile time) or appends whole encoded scalars / other `Str`s.
-* No P-obligations and no `extern`; `unsafe` only for the float bit casts
-  and fmt's comptime cell writes: every byte is read through `.get(i) ??`
+* No P-obligations and no `extern`; `unsafe` only for fmt's comptime cell
+  writes (the float bit casts are the safe `x.bit_cast(U)`, D-268): every byte is read through `.get(i) ??`
   / `.slice(a, b) ??`, divisors are proven nonzero by an explicit range
   test, wrapping operators carry a comment proving their bound, and
   `String` grows through `List(u8)`'s API (tests/unit/test_std_str.py
-  greps for `extern`, `printf` and `unsafe`).
+  greps for `extern`, `printf`, `@bit_cast` and `unsafe`).
 * `Map` / `Set` borrowed-key methods live in std/collections (`find_str`
   is the probe loop comparing with `String.eql_str`), guarded by
   `K != str.String` (C011); `Map.take_slot` moves an entry out of a found

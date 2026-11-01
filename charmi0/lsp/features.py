@@ -848,6 +848,8 @@ def reflect_hover(uses: list[tuple[object, str, str]]) -> str:
     `comptime for` iterations), each distinct answer."""
     first_ty, member, text = uses[0]
     rtype = RF.MEMBER_TYPES.get(member, "")
+    if member in RF.FLOAT_ONLY_MEMBERS or (member == "MAX" and isinstance(first_ty, T.FloatType)):
+        rtype = type_str(first_ty) or str(first_ty)  # `f64.INF` is an `f64` (phase 5g, D-267)
     shown: list[str] = []
     for (ty, _m, value) in uses:
         line = f"`{type_str(ty) or ty}.{member}`"
@@ -1022,6 +1024,79 @@ def macro_hover(m: tuple[int, int, str, str], idx: "Index | None" = None) -> str
     return head + "expands to:\n\n```charmi\n" + text + "\n```"
 
 
+# The built-in methods of integer and float values, and the associated
+# functions of the numeric types (phase 5g, decisions D-268, D-269): name ->
+# (signature, one-line doc, receiver kinds "int" / "float").
+NUMERIC_METHODS: dict[str, tuple[str, str, str]] = {
+    "bit_cast": ("bit_cast(U) U", "the bits of an integer or float read as an integer or float `U` of the same "
+                                  "size; safe, every bit pattern is valid (spec 9.6, D-268)", "int float"),
+    "truncate": ("truncate(U) U", "wraps modulo 2^bits(U) (spec 5.2)", "int"),
+    "checked_add": ("checked_add(b) ?T", "None on overflow (spec 5.2)", "int"),
+    "checked_sub": ("checked_sub(b) ?T", "None on overflow (spec 5.2)", "int"),
+    "checked_mul": ("checked_mul(b) ?T", "None on overflow (spec 5.2)", "int"),
+    "checked_div": ("checked_div(b) ?T", "None for 0 and for MIN / -1 (spec 5.2)", "int"),
+    "checked_rem": ("checked_rem(b) ?T", "None for 0 and for MIN % -1 (spec 5.2)", "int"),
+    "saturating_add": ("saturating_add(b) T", "clamps at the type's bounds (D-116)", "int"),
+    "saturating_sub": ("saturating_sub(b) T", "clamps at the type's bounds (D-116)", "int"),
+    "saturating_mul": ("saturating_mul(b) T", "clamps at the type's bounds (D-116)", "int"),
+    "shl_wrapping": ("shl_wrapping(n) T", "shifts by `n` masked to the bit width (D-116)", "int"),
+    "shr_wrapping": ("shr_wrapping(n) T", "shifts by `n` masked to the bit width (D-116)", "int"),
+    "min": ("min(b) T", "the smaller operand (D-116)", "int"),
+    "max": ("max(b) T", "the larger operand (D-116)", "int"),
+    "clamp": ("clamp(lo, hi) T", "limited to [lo, hi] (D-116)", "int"),
+}
+NUMERIC_STATICS: dict[str, tuple[str, str, str]] = {
+    "try_from": ("try_from(x) ?U", "`x` as a `U`, None unless exactly representable; integers and floats (5.2, D-269)",
+                 "int float"),
+    "round_from": ("round_from(x) F", "an integer or float rounded to the nearest `F` (ties to even, overflow to "
+                                      "infinity); never fails (D-269)", "float"),
+}
+
+
+def numeric_method_items(ty: T.Type) -> list[dict]:
+    """Method completion for an integer or float value (phase 5g)."""
+    kind = "int" if isinstance(ty, T.IntType) else "float"
+    out: list[dict] = []
+    for name, (sig, doc, kinds) in NUMERIC_METHODS.items():
+        if kind in kinds.split(" "):
+            out.append({"label": name, "kind": CK_METHOD, "detail": sig, "documentation": doc,
+                        "sortText": "1" + name})
+    return out
+
+
+def numeric_static_items(ty: T.Type) -> list[dict]:
+    """`u8.try_from(x)`, `f64.round_from(x)`: the associated functions of a
+    numeric type (phase 5g)."""
+    kind = "int" if isinstance(ty, T.IntType) else "float"
+    out: list[dict] = []
+    for name, (sig, doc, kinds) in NUMERIC_STATICS.items():
+        if kind in kinds.split(" "):
+            out.append({"label": name, "kind": CK_FUNCTION, "detail": f"{ty}.{sig}", "documentation": doc,
+                        "sortText": "1" + name})
+    return out
+
+
+def numeric_method_hover(idx: Index, offset: int) -> tuple[int, int, str] | None:
+    """Hover on `bit_cast` in `x.bit_cast(u32)`, on `try_from` in
+    `i32.try_from(f)` and on `round_from`: the signature and one line."""
+    w = word_at(idx.text, offset)
+    if w is None:
+        return None
+    name = idx.text[w[0]:w[1]]
+    k = w[0] - 1
+    while k >= 0 and idx.text[k] in " \t":
+        k -= 1
+    if k < 0 or idx.text[k] != ".":
+        return None
+    if name in NUMERIC_STATICS:
+        sig, doc, _kinds = NUMERIC_STATICS[name]
+        return (w[0], w[1], hover_markdown(sig, [doc], None))
+    if name in NUMERIC_METHODS:
+        sig, doc, _kinds = NUMERIC_METHODS[name]
+        return (w[0], w[1], hover_markdown(sig, [doc], None))
+    return None
+
+
 def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     mc = idx.macro_at(offset)
     if mc is not None:
@@ -1062,6 +1137,10 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     if conv is not None:
         return {"contents": {"kind": "markdown", "value": conv[2]}, "range": li.range_of(conv[0], conv[1])}
     o = idx.occurrence_at(offset)
+    if o is None:
+        nm = numeric_method_hover(idx, offset)
+        if nm is not None:
+            return {"contents": {"kind": "markdown", "value": nm[2]}, "range": li.range_of(nm[0], nm[1])}
     if o is not None:
         hidx, d = follow(idx, o.defn)
         inst = idx.instance_calls.get((o.start, o.end))
@@ -1960,7 +2039,8 @@ def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None =
     associated item or variant hides.  ``which``: "all" (a type the editor
     cannot know: a type parameter), "spec" (spec 3.2's: a struct, enum or
     a non-integer primitive), "int" (those and phase 5a's `MIN` / `MAX` /
-    `BITS` / `signed`: an integer type), "type" (spec 3.2's and those of
+    `BITS` / `signed`: an integer type), "float" (those and phase 5g's `INF` /
+    `NAN` / `EPSILON` / `MAX` / `MIN_POSITIVE`: `f32`, `f64`), "type" (spec 3.2's and those of
     phase 5a that apply to ``of_type``, ``reflect.applies``: a constant
     naming a `Range`, an array, ...)."""
     items: list[dict] = []
@@ -1976,8 +2056,12 @@ def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None =
             continue
         elif which == "int" and name not in RF.SPEC_MEMBERS and name not in RF.INT_MEMBERS:
             continue
+        elif which == "float" and name not in RF.SPEC_MEMBERS and name not in RF.FLOAT_MEMBERS:
+            continue
         label = name
         detail = RF.MEMBER_TYPES[name]
+        if which == "float" and name in RF.FLOAT_MEMBERS:
+            detail = "f32 or f64"  # the type of the receiver (phase 5g, D-267)
         if name == "has":
             detail = "has(name: []u8) bool"
         doc = RF.MEMBER_DOCS.get(name, "")
@@ -2169,6 +2253,8 @@ def foreign_member_items(idx: Index, name: str, offset: int) -> list[dict] | Non
     while isinstance(ty, T.RefType) and n < 16:
         ty = ty.pointee
         n += 1
+    if isinstance(ty, (T.IntType, T.FloatType)):
+        return numeric_method_items(ty)  # `x.bit_cast(u32)`, `x.truncate(u8)` (phase 5g)
     if not isinstance(ty, (T.StructType, T.EnumType)):
         return None
     here = idx.scope if isinstance(idx.scope, R.ModuleScope) else None
@@ -2250,10 +2336,16 @@ def completion(idx: Index, offset: int) -> dict:
             which = "spec"
             if isinstance(primitives().get(segs[0].name), T.IntType):
                 which = "int"  # `u32.MAX` (phase 5a, D-214)
+            elif isinstance(primitives().get(segs[0].name), T.FloatType):
+                which = "float"  # `f64.INF` (phase 5g, D-267)
         if target is not None and target.tdef is None and target.is_type and target.type_value is not None:
             return {"isIncomplete": False, "items": reflect_items(set(), "type", target.type_value)}
         if target is not None and target.tdef is None and target.is_type:
-            return {"isIncomplete": False, "items": reflect_items(set(), which)}
+            extra: list[dict] = []
+            prim = primitives().get(segs[0].name) if len(segs) == 1 and not segs[0].call else None
+            if isinstance(prim, (T.IntType, T.FloatType)):
+                extra = numeric_static_items(prim)  # `i32.try_from(x)`, `f64.round_from(x)` (phase 5g)
+            return {"isIncomplete": False, "items": reflect_items(set(), which) + extra}
         if target is None or target.tdef is None:
             # A value whose type another module declares (`env.`, `caps.`;
             # phase 5f): the members the HIR type lists, as visible here.

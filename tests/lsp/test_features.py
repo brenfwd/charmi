@@ -972,7 +972,7 @@ class ReflectionFeatureTest(unittest.TestCase):
             prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
             # An integer type also has phase 5a's members (D-214), not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
-                                    "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable"])
+                                    "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable", "try_from"])
         finally:
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 
