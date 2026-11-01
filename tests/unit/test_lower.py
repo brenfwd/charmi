@@ -22,6 +22,7 @@ import unittest
 from charmi0 import cir, hir, lower
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile, Span
+from tests.procs import corpus_wide, each_result
 
 # ---------------------------------------------------------------------------
 # Fake source and spans: line N, column C.
@@ -1670,14 +1671,17 @@ pub fn main() i32 {
         names = [f.name for f in prog.functions]
         self.assertIn("pick", names)
 
+    @corpus_wide
     def test_corpus_lowers_with_invariants(self):
         """Every run/reject corpus program that passes sema lowers to CIR that
-        satisfies the protocol invariants (``Verifier``)."""
+        satisfies the protocol invariants (``Verifier``).  The programs are
+        lowered and verified in worker processes (tests/procs.py,
+        ``lower_corpus_file``); a failure is raised here, in the program's
+        subTest."""
         import os
         fe = _front_end()
         if fe is None:
             self.skipTest("parser/sema not available")
-        parser, resolve, sema = fe
         root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         paths = []
         for sub in ("run", "reject"):
@@ -1689,28 +1693,55 @@ pub fn main() i32 {
                     if name.endswith(".charmi"):
                         paths.append(os.path.join(dirpath, name))
         lowered = 0
-        for path in sorted(paths):
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-            diags = Diagnostics()
-            src = SourceFile(path, text)
-            module = parser.parse(src, diags)
-            if diags.has_errors:
-                continue
-            scope = resolve.resolve(module, diags)
-            hprog = sema.check(module, scope, diags)
-            if diags.has_errors:
+        for path, get in each_result(lower_corpus_file, sorted(paths)):
+            stage, exc = get()
+            if stage == "front":
+                assert exc is not None
+                raise exc  # parse/resolve/sema raised: outside any subTest, as in a plain loop
+            if stage == "skip":
                 continue
             with self.subTest(path=os.path.relpath(path, root)):
-                prog = lower.lower_program(hprog, diags)
-                self.assertFalse(diags.has_errors)
-                for f in prog.functions:
-                    Verifier(self, f).run()
-                cir.format_program(prog)
+                if exc is not None:
+                    raise exc
                 lowered += 1
         if len(paths) > 0:
             self.assertGreater(lowered, 0)
 
+
+def lower_corpus_file(path: str) -> tuple[str, BaseException | None]:
+    """One program of ``test_corpus_lowers_with_invariants`` (in a worker
+    process): ("skip", None) if it does not pass parse/sema, ("front", exc)
+    if they raised, else ("lowered", exc): lowered, checked by the
+    ``Verifier`` and formatted, exc what that raised (None: it passed).
+    The assertions are those of a ``unittest.TestCase``, so their messages
+    are the test's own."""
+    fe = _front_end()
+    assert fe is not None
+    parser, resolve, sema = fe
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        diags = Diagnostics()
+        src = SourceFile(path, text)
+        module = parser.parse(src, diags)
+        if diags.has_errors:
+            return "skip", None
+        scope = resolve.resolve(module, diags)
+        hprog = sema.check(module, scope, diags)
+        if diags.has_errors:
+            return "skip", None
+    except Exception as exc:
+        return "front", exc
+    tc = unittest.TestCase()
+    try:
+        prog = lower.lower_program(hprog, diags)
+        tc.assertFalse(diags.has_errors)
+        for f in prog.functions:
+            Verifier(tc, f).run()
+        cir.format_program(prog)
+    except Exception as exc:
+        return "lowered", exc
+    return "lowered", None
 
 if __name__ == "__main__":
     unittest.main()

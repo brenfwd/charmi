@@ -18,6 +18,7 @@ import unittest
 from charmi0 import ast, comptime, driver, parser, reflect
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUN_TESTS = ["linear_dyn_basic.charmi", "linear_dyn_containers.charmi", "linear_dyn_views.charmi",
@@ -342,6 +343,12 @@ pub fn main() void {}
         self.assertEqual(self.check(text), ["L001"])
 
 
+# The baseline program's check + codegen CPU time on the reference machine
+# (16 cores): 3.4-5.6 s measured at load ~35 (2026-11-01), so about 3 s idle.
+BASE_SECONDS = 3.0
+
+
+@performance
 class PerformanceTests(Tmp):
     def test_many_conversions(self):
         # 100 types, one 10-member interface with 2 consuming members, 1,000
@@ -379,20 +386,32 @@ class PerformanceTests(Tmp):
                 t2 += 1
             return base + "".join(fns) + "pub fn main() void {}\n"
 
-        def timed(text: str) -> float:
-            # CPU time of this process, best of 3, so a loaded CI host does not fail it
-            best = float("inf")
-            for _ in range(3):
-                start = time.process_time()
-                diags = Diagnostics()
-                driver.compile_file(self.write(text), driver.Options(), diags)
-                self.assertFalse(diags.has_errors, diags.render("short")[:2000])
-                best = min(best, time.process_time() - start)
-            return best
+        def once(path: str) -> float:
+            # CPU time of this process for one check + codegen of ``path``.
+            start = time.process_time()
+            diags = Diagnostics()
+            driver.compile_file(path, driver.Options(), diags)
+            used = time.process_time() - start
+            self.assertFalse(diags.has_errors, diags.render("short")[:2000])
+            return used
 
-        t0 = timed(program("b.unbox()"))
-        t1 = timed(program("linear dyn I(b)"))
-        self.assertLess(t1 - t0, 2.0, f"{t0:.2f}s -> {t1:.2f}s")
+        paths = [self.write(program("b.unbox()"), "base.charmi"), self.write(program("linear dyn I(b)"), "dyn.charmi")]
+        once(paths[0])  # warm-up (imports, the std modules' first parse): not counted
+        # Three (baseline, conversions) pairs, each measured back to back so
+        # both see the same load (CPU time still grows with it: cache and
+        # memory contention); the pair with the best ratio counts.
+        best = None
+        for _ in range(3):
+            t0 = once(paths[0])
+            t1 = once(paths[1])
+            if best is None or (t1 - t0) / t0 < (best[1] - best[0]) / best[0]:
+                best = (t0, t1)
+        t0, t1 = best
+        # 2 s on the reference machine, where the baseline takes BASE_SECONDS
+        # when it is idle; a slower or loaded host (a bigger baseline) gets
+        # the same bound relative to its speed.
+        budget = 2.0 * max(1.0, t0 / BASE_SECONDS)
+        self.assertLess(t1 - t0, budget, f"{t0:.2f}s -> {t1:.2f}s (budget {budget:.2f}s)")
 
 
 if __name__ == "__main__":

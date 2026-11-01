@@ -17,6 +17,7 @@ from charmi0 import diagnostics as D
 from charmi0 import driver, hir, parser, resolve, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, Label, SourceFile, Span
+from tests.procs import performance  # noqa: E402
 
 
 def front(text: str) -> tuple[sema.Checker, hir.HProgram, Diagnostics]:
@@ -235,6 +236,7 @@ class MemoTests(unittest.TestCase):
         self.assertEqual(len(c.memo), 1)
         self.assertLess(elapsed, 20.0)
 
+    @performance
     def test_a_thousand_instances_check_in_five_seconds(self):
         calls = " +% ".join(f"pick(u32, {i}, 1)" for i in range(1000))
         text = ("fn pick(comptime T: type, comptime k: u32, x: T) T { x +% k }\n"

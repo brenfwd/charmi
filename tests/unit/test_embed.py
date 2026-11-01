@@ -23,6 +23,14 @@ import unittest
 from charmi0 import driver, embed, hir, lower, parser, resolve, sema
 from charmi0.diagnostics import Diagnostics, SourceFile
 
+
+def cpu_time() -> float:
+    """CPU seconds of this process and its finished children (a linker):
+    timing assertions measure it, not wall-clock time, so a loaded host or
+    tests running in parallel shards do not fail them."""
+    t = os.times()
+    return t.user + t.system + t.children_user + t.children_system
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -1052,9 +1060,9 @@ class OutputTests(EmbedCase):
         for d in ("small", "big", "small", "big"):
             opts = driver.Options(emit_llvm_path=self.path(d + ".ll"))
             diags = Diagnostics()
-            t0 = time.monotonic()
+            t0 = cpu_time()
             res = driver.compile_file(self.path(d + "/main.charmi"), opts, diags)
-            times.append(time.monotonic() - t0)
+            times.append(cpu_time() - t0)
             self.assertTrue(res.ok, diags.render("short"))
         extra = min(times[1], times[3]) - min(times[0], times[2])
         self.assertLess(extra, 1.0, f"a 1 MiB embedded file added {extra:.2f} s")
@@ -1082,9 +1090,9 @@ class OutputTests(EmbedCase):
             const X = many(DATA)
             pub fn main() i32 { X.truncate(i32) }
             """)
-        t0 = time.monotonic()
+        t0 = cpu_time()
         res, diags = self.check()
-        elapsed = time.monotonic() - t0
+        elapsed = cpu_time() - t0
         self.assertEqual(self.errors(diags), [])
         # 2,000 calls on the 1 MiB slice: copying it even once per call would
         # exceed the comptime memory bound or take minutes.

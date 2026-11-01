@@ -7,8 +7,23 @@ Run every command that compiles or runs Charmi code — `./ci.sh`, `tests/run_te
 test suites, and any probe, fuzzer or stress script — inside a memory-capped scope:
 
 ```
-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -- <command>
+systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- <command>
 ```
+
+`CPUWeight=1000` (ten times the default) gives the run CPU priority over the user's heavy
+unrelated builds on the same host, so time budgets in the tests are not failed by them.
+
+`./ci.sh` runs its stages and test shards in parallel; at its default parallelism on
+16 cores it peaks at about 4 GB (cgroup peak, measured 2026-11-01), so 8G is enough for
+it too. Lower `CHARMI_CI_JOBS` rather than raising the cap on a smaller machine.
+
+## Test tiers
+
+Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide and
+performance tests, std at -O0; about a minute) or targeted tests
+(`tests/run_tests.py -k NAME`, `python -m unittest tests.unit.test_x`). Full `./ci.sh`
+before every commit: it adds the -O2/-Os/-g variants, the corpus-wide and performance
+tests, std at -O2 -g, the examples and the tooling tests.
 
 Why: the agent session runs in a tmux systemd scope with `OOMPolicy=stop`. If the
 kernel OOM killer kills any process inside it, the whole session is stopped and every

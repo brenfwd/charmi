@@ -13,7 +13,12 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-DEFAULT_TIMEOUT = 20.0
+# How long a wait for a response or notification may take before the test
+# fails: generous, since ./ci.sh runs the lsp shards alongside the corpus and
+# a std-heavy analysis (5f's test_env imports std.env, io, fs, process) took
+# over 20 s at load ~70.  Only a hang reaches it; a test that expects no
+# message passes its own short timeout.
+DEFAULT_TIMEOUT = 120.0
 
 
 def uri_for(name: str) -> str:
@@ -191,6 +196,19 @@ class LspClient:
         self.request("shutdown")
         self.notify("exit")
         return self.wait_exit(timeout)
+
+    def server_cpu_time(self) -> float:
+        """CPU seconds (user + system, all threads) the server process has
+        used so far, from /proc; wall-clock time where /proc is unavailable.
+        Timing assertions use differences of it, so a loaded host (or tests
+        running in parallel shards) does not fail them."""
+        try:
+            with open(f"/proc/{self.proc.pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            # fields[0] is the state (field 3); utime and stime are fields 14, 15.
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError):
+            return time.monotonic()
 
     def wait_exit(self, timeout: float = DEFAULT_TIMEOUT) -> int:
         try:

@@ -45,6 +45,7 @@ errors.
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import signal
@@ -207,6 +208,10 @@ def run_tests(args: "CliArgs", usage: str) -> int:
     if err != "":
         sys.stderr.write(f"error: {err}\n\n{usage}")
         return 2
+    if len(targets) == 1 and args.variants is not None:
+        # Printed with each set's own output, as a test run of its own would.
+        pre = diags.render(args.error_format) if diags.items else ""
+        return test_target_variants(args, targets[0], pre)
     if diags.items:
         print_diagnostics(diags, args.error_format)
     if len(targets) == 0:
@@ -224,6 +229,52 @@ def run_tests(args: "CliArgs", usage: str) -> int:
         if status == 0:
             status = st
     return status
+
+
+class Captured:
+    """``sys.stdout`` and ``sys.stderr`` replaced by string buffers while
+    the ``with`` block runs (each `--variants` result is printed as if by a
+    compile of its own)."""
+
+    def __init__(self, out: str = "", err: str = ""):
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+        self.out.write(out)
+        self.err.write(err)
+
+    def __enter__(self) -> "Captured":
+        sys.stdout.flush()
+        sys.stderr.flush()
+        self.saved = (sys.stdout, sys.stderr)
+        sys.stdout = self.out
+        sys.stderr = self.err
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        sys.stdout, sys.stderr = self.saved
+
+
+def write_variant_result(directory: str, k: int, cap: Captured, status: int) -> None:
+    """``DIR/K.stdout``, ``DIR/K.stderr``, then ``DIR/K.status`` (the exit
+    status a compile with only those flags gives; written last, by rename,
+    so a reader that sees it sees the outputs complete)."""
+    base = os.path.join(directory, str(k))
+    with open(base + ".stdout", "w", encoding="utf-8") as f:
+        f.write(cap.out.getvalue())
+    with open(base + ".stderr", "w", encoding="utf-8") as f:
+        f.write(cap.err.getvalue())
+    with open(base + ".status.tmp", "w", encoding="utf-8") as f:
+        f.write(f"{status}\n")
+    os.replace(base + ".status.tmp", base + ".status")
+
+
+def variant_dirs(args: "CliArgs") -> str:
+    """Create ``-o DIR`` and ``DIR/K`` per `--variants` set."""
+    assert args.output is not None and args.variants is not None
+    os.makedirs(args.output, exist_ok=True)
+    for k in range(len(args.variants)):
+        os.makedirs(os.path.join(args.output, str(k)), exist_ok=True)
+    return args.output
 
 
 def selected(module: str, name: str, filters: list[str], exact: bool) -> bool:
@@ -245,7 +296,6 @@ def selected(module: str, name: str, filters: list[str], exact: bool) -> bool:
 def test_target(args: "CliArgs", t: Target) -> int:
     """Build ``t``'s test executable, run its selected tests and print the
     report; the exit status."""
-    from . import sema
     if t.empty:
         write_report([], [], 0)
         return 0
@@ -257,46 +307,90 @@ def test_target(args: "CliArgs", t: Target) -> int:
             emit_path = args.emit_llvm_path
             if emit_path is None:
                 emit_path = file_stem(t.path) + ".ll"
-        opts = driver.Options(
-            opt_level=args.opt_level, emit_llvm_path=emit_path, output=exe, stdlib=args.stdlib,
-            debug=args.debug, search_paths=args.search_paths, manifest=t.manifest, entry_main=t.entry_main,
-            main_stack=args.main_stack, tests=True, test_runner=True, test_scope=t.scope, test_files=t.files,
-        )
+        opts = test_options(args, t, exe, emit_path)
         diags = Diagnostics()
         res = driver.compile_file(t.path, opts, diags)
-        print_diagnostics(diags, args.error_format)
-        status = exit_status(diags)
-        if status != 0:
-            return status
-        if not res.ok or res.exe_path is None or res.hprog is None:
-            return 2
-        lines: list[tuple[str, TestResult | None]] = []
-        failures: list[tuple[str, TestResult]] = []
-        filtered = 0
-        k = 0
-        tests = res.hprog.tests
-        while k < len(tests):
-            ht = tests[k]
-            label = ht.module + ": " + sema.test_display(ht.name)[len("test "):]
-            if not selected(ht.module, ht.name, args.filters, args.exact):
-                filtered += 1
-                k += 1
-                continue
-            r = run_one(res.exe_path, k, args.timeout)
-            lines.append((label, r))
-            sys.stdout.write(f"test {label} ... {'ok' if r.passed else 'FAILED'}\n")
-            sys.stdout.flush()
-            if not r.passed:
-                failures.append((label, r))
-            k += 1
-        write_failures(failures)
-        passed = len(lines) - len(failures)
-        write_summary(len(lines) > 0, passed, len(failures), filtered)
-        if len(failures) > 0:
-            return 1
-        return 0
+        return run_built(args, res, diags)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str | None) -> driver.Options:
+    return driver.Options(
+        opt_level=args.opt_level, emit_llvm_path=emit_path, output=output, stdlib=args.stdlib,
+        debug=args.debug, search_paths=args.search_paths, manifest=t.manifest, entry_main=t.entry_main,
+        main_stack=args.main_stack, tests=True, test_runner=True, test_scope=t.scope, test_files=t.files,
+    )
+
+
+def test_target_variants(args: "CliArgs", t: Target, pre_stderr: str = "") -> int:
+    """``test FILE|DIR --variants "FLAGS;..." -o DIR``: the front end once,
+    then per flag set K the test executable and its run, with
+    ``DIR/K.stdout`` / ``.stderr`` / ``.status`` exactly what ``test
+    FILE|DIR FLAGS`` prints and exits with (``write_variant_result``); the
+    exit status is the first nonzero one."""
+    assert args.variants is not None
+    directory = variant_dirs(args)
+    status = 0
+    front = None
+    front_cap = Captured("", pre_stderr)
+    if not t.empty:
+        with Captured("", pre_stderr) as front_cap:
+            front = driver.compile_front(t.path, test_options(args, t, None, None), Diagnostics())
+    for k, v in enumerate(args.variants):
+        tmpdir = tempfile.mkdtemp(prefix="charmi0-test-")
+        try:
+            with Captured(front_cap.out.getvalue(), front_cap.err.getvalue()) as cap:
+                if front is None:
+                    write_report([], [], 0)
+                    st = 0
+                else:
+                    exe = os.path.join(tmpdir, "tests")
+                    res, diags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, exe))
+                    st = run_built(args, res, diags)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        write_variant_result(directory, k, cap, st)
+        if status == 0:
+            status = st
+    return status
+
+
+def run_built(args: "CliArgs", res: driver.Result, diags: Diagnostics) -> int:
+    """After the build of a test executable: its diagnostics, then (if it
+    built) each selected test's run and the report; the exit status."""
+    from . import sema
+    print_diagnostics(diags, args.error_format)
+    status = exit_status(diags)
+    if status != 0:
+        return status
+    if not res.ok or res.exe_path is None or res.hprog is None:
+        return 2
+    lines: list[tuple[str, TestResult | None]] = []
+    failures: list[tuple[str, TestResult]] = []
+    filtered = 0
+    k = 0
+    tests = res.hprog.tests
+    while k < len(tests):
+        ht = tests[k]
+        label = ht.module + ": " + sema.test_display(ht.name)[len("test "):]
+        if not selected(ht.module, ht.name, args.filters, args.exact):
+            filtered += 1
+            k += 1
+            continue
+        r = run_one(res.exe_path, k, args.timeout)
+        lines.append((label, r))
+        sys.stdout.write(f"test {label} ... {'ok' if r.passed else 'FAILED'}\n")
+        sys.stdout.flush()
+        if not r.passed:
+            failures.append((label, r))
+        k += 1
+    write_failures(failures)
+    passed = len(lines) - len(failures)
+    write_summary(len(lines) > 0, passed, len(failures), filtered)
+    if len(failures) > 0:
+        return 1
+    return 0
 
 
 def write_report(lines: list, failures: list, filtered: int) -> None:

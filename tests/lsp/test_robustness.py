@@ -312,11 +312,11 @@ class LongLineTest(unittest.TestCase):
     def test_line_index_is_not_quadratic_in_line_length(self):
         text = "x" * 400000 + "😀" + "y" * 400000
         li = LineIndex(text)
-        t0 = time.monotonic()
+        t0 = time.process_time()  # CPU time: robust on a loaded host
         for off in range(0, len(text), 40):
             p = li.position_at(off)
             self.assertEqual(li.offset_at(p["line"], p["character"]), off)
-        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertLess(time.process_time() - t0, 2.0)
 
     def test_one_line_program_over_json_rpc(self):
         """134 KB on one line (Charmi is newline-insensitive): symbols,
@@ -332,9 +332,9 @@ class LongLineTest(unittest.TestCase):
                                    ("textDocument/documentHighlight", k),
                                    ("textDocument/references", {**k, "context": {"includeDeclaration": True}}),
                                    ("textDocument/rename", {**k, "newName": "KK"})):
-                t0 = time.monotonic()
+                t0 = c.server_cpu_time()
                 r = c.request(method, params, timeout=60)
-                self.assertLess(time.monotonic() - t0, 3.0, method)
+                self.assertLess(c.server_cpu_time() - t0, 3.0, method)
                 self.assertTrue(r, method)
             self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
@@ -348,9 +348,9 @@ class RenameScalingTest(unittest.TestCase):
         a = analysis.analyze("big.charmi", text)
         idx = index.build_index(a)
         li = LineIndex(text)
-        t0 = time.monotonic()
+        t0 = time.process_time()  # CPU time: robust on a loaded host
         edits = features.rename(idx, li, "file:///big.charmi", text.index("K"), "KK")["changes"]
-        self.assertLess(time.monotonic() - t0, 2.0)  # was 6.4 s (quadratic)
+        self.assertLess(time.process_time() - t0, 2.0)  # was 6.4 s (quadratic)
         self.assertEqual(len(edits["file:///big.charmi"]), 12001)
 
 
@@ -382,9 +382,9 @@ class DeepNestingTest(unittest.TestCase):
         try:
             c.initialize()
             uri = uri_for("deep.charmi")
-            t0 = time.monotonic()
+            t0 = c.server_cpu_time()
             diags = c.open(uri, "pub fn main() i32 { 0 }\n")
-            self.assertLess(time.monotonic() - t0, 10.0)
+            self.assertLess(c.server_cpu_time() - t0, 10.0)
             self.assertEqual([d["code"] for d in diags], ["D003"])
             self.assertLess(len(diags[0]["message"]), 10000)
             c.drain(0.3)
@@ -425,7 +425,7 @@ pub fn main() i32 { f(u8, 1).truncate(i32) }
         self.c.open(uri, self.FULL[:start])
         version = 1
         cut = start
-        t0 = time.monotonic()
+        t0 = self.c.server_cpu_time()
         while cut <= end:
             version += 1
             text = self.FULL[:cut] + "\n}\npub fn main() i32 { f(u8, 1).truncate(i32) }\n"
@@ -437,7 +437,7 @@ pub fn main() i32 { f(u8, 1).truncate(i32) }
         self.c.change(uri, version, [{"text": self.FULL}])
         diags = self.c.diagnostics_for(uri, version)
         self.assertEqual(sorted(d["code"] for d in diags), ["N001", "N001"], diags)
-        self.assertLess(time.monotonic() - t0, 120.0)
+        self.assertLess(self.c.server_cpu_time() - t0, 120.0)
         line, ch = find(self.FULL, "missing")
         self.assertIsNone(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
         self.assert_alive()

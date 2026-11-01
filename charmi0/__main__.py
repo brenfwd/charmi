@@ -38,7 +38,13 @@ decisions D-131).  ``--emit-deps PATH`` (``build`` and ``check``, one FILE)
 writes a Make-style dependency file ``TARGET: DEP...`` once the compile
 succeeded: the target is the executable (``check``: the entry FILE), the
 dependencies every module file read, the ``charmi.toml`` and every file
-``@embed_file`` embedded (phase 4d, decisions D-166).  Several FILEs (e.g. ``run tests/run/*.charmi``,
+``@embed_file`` embedded (phase 4d, decisions D-166).  ``--variants
+"FLAGS;FLAGS..." -o DIR`` (``build``, ``test``; one FILE or the package)
+runs the front end once and the back end once per flag set K, writing
+``DIR/K.stdout``, ``DIR/K.stderr``, ``DIR/K.status`` (and for ``build``
+the executable ``DIR/K/<stem>``): what the command with only those flags
+prints and exits with (``driver.compile_front`` / ``compile_variant``;
+tests/run_tests.py and examples/check.py build their variants so).  Several FILEs (e.g. ``run tests/run/*.charmi``,
 spec 10) are handled one after another, each under a ``==> FILE <==`` header
 on stdout; the exit status is that of the first file that failed (D-046).
 """
@@ -93,6 +99,12 @@ commands:
 
   several FILEs are processed in order (each under a `==> FILE <==` header);
   -o, --emit-llvm=PATH and --emit-deps need a single FILE
+
+  build [FILE] --variants "FLAGS;FLAGS..." -o DIR   (also `test [FILE|DIR] --variants ... -o DIR`)
+      one front end, then a back end per flag set K (each of -O0|-O2|-Os
+      and -g|-g0; an empty set is the default build): DIR/K/<stem> (build)
+      and DIR/K.stdout, DIR/K.stderr, DIR/K.status -- exactly what the
+      command with only set K's flags prints and exits with
 
   test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]]
              [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
@@ -154,6 +166,45 @@ class CliArgs:
         # `--timeout SECS` (review 5a, decisions D-216): a test still running
         # after it is killed and FAILED; 0 means no limit.
         self.timeout = DEFAULT_TEST_TIMEOUT
+        # `--variants "FLAGS;FLAGS..."` (build, test): one front end, one back
+        # end per flag set (`VariantFlags`), results below the `-o DIR`.
+        self.variants: list[VariantFlags] | None = None
+
+
+class VariantFlags:
+    """One flag set of `--variants`: its text (e.g. ``-O2 -g``) and the
+    `opt_level` and `debug` it gives."""
+
+    def __init__(self, text: str, opt_level: object, debug: bool):
+        self.text = text
+        self.opt_level = opt_level
+        self.debug = debug
+
+
+def parse_variants(text: str) -> list[VariantFlags]:
+    """``--variants "-O0;-O2;-Os -g"``: semicolon-separated flag sets, each
+    of ``-O0|-O2|-Os`` (at most one) and ``-g|-g0``; an empty set is the
+    default build (``-O0``, no DWARF)."""
+    out: list[VariantFlags] = []
+    for part in text.split(";"):
+        words = part.split()
+        opt: object = 0
+        debug = False
+        seen_opt = False
+        for w in words:
+            if w == "-O0" or w == "-O2" or w == "-Os":
+                if seen_opt:
+                    raise UsageError(f"more than one optimization level in the `--variants` set `{part.strip()}`")
+                seen_opt = True
+                opt = 0 if w == "-O0" else (2 if w == "-O2" else "s")
+            elif w == "-g":
+                debug = True
+            elif w == "-g0":
+                debug = False
+            else:
+                raise UsageError(f"`{w}` is not valid in `--variants` (only -O0, -O2, -Os, -g and -g0)")
+        out.append(VariantFlags(" ".join(words), opt, debug))
+    return out
 
 
 def take_value(argv: list[str], i: int, flag: str) -> str:
@@ -225,6 +276,14 @@ def parse_args(argv: list[str]) -> CliArgs:
             i += 1
         elif a.startswith("--error-format="):
             args.error_format = a[len("--error-format="):]
+        elif (args.command == "build" or args.command == "test") and (a == "--variants"
+                                                                        or a.startswith("--variants=")):
+            if a == "--variants":
+                text = take_value(argv, i, a)
+                i += 1
+            else:
+                text = a[len("--variants="):]
+            args.variants = parse_variants(text)
         elif a == "--dump-cir":
             args.dump_cir = True
         elif a == "--main-stack" or a.startswith("--main-stack="):
@@ -281,6 +340,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`--emit-deps` needs a path")
         if args.command == "run":
             raise UsageError("`--emit-deps` is not valid with `run` (use `build` or `check`)")
+    if args.variants is not None:
+        check_variants_args(args)
     if args.command == "test":
         check_test_args(args)
     elif len(args.files) > 1:
@@ -307,11 +368,25 @@ def parse_args(argv: list[str]) -> CliArgs:
     return args
 
 
+def check_variants_args(args: CliArgs) -> None:
+    """``--variants`` (build, test): ``-o DIR`` names the results directory,
+    one FILE (or the package without FILE); the flags each set gives are
+    not given outside it."""
+    if args.output is None:
+        raise UsageError("`--variants` needs `-o DIR` (the directory of the results)")
+    if len(args.files) > 1:
+        raise UsageError("`--variants` needs a single FILE")
+    if args.emit_llvm or args.emit_deps_path is not None or args.dump_cir:
+        raise UsageError("`--variants` cannot be combined with `--emit-llvm`, `--emit-deps` or `--dump-cir`")
+    if args.opt_level != 0 or args.debug:
+        raise UsageError("give -O / -g inside the `--variants` sets, not next to them")
+
+
 def check_test_args(args: CliArgs) -> None:
     """The flags `test` takes (phase 5a, decisions D-216): the build flags
     but `-o` (the executable lives in a temporary directory), `--dump-cir`,
     `--emit-deps` and `--target` (it runs here)."""
-    if args.output is not None:
+    if args.output is not None and args.variants is None:
         raise UsageError("`-o` is not valid with `test`: the test executable lives in a temporary directory")
     if args.dump_cir:
         raise UsageError("`--dump-cir` is not valid with `test` (use `check --dump-cir`)")
@@ -437,6 +512,45 @@ def cmd_build(args: CliArgs) -> int:
     return status
 
 
+def build_front(args: CliArgs) -> driver.FrontEnd:
+    """The front end ``build`` runs for ``args`` (``driver.compile_front``),
+    shared by the `--variants` sets."""
+    assert args.file is not None
+    opts = driver.Options(target_triple=args.target, stdlib=args.stdlib, search_paths=args.search_paths,
+                          manifest=args.manifest, main_stack=args.main_stack)
+    diags = Diagnostics()
+    for d in args.pre_diagnostics:
+        diags.items.append(d)
+    return driver.compile_front(args.file, opts, diags)
+
+
+def cmd_build_variants(args: CliArgs) -> int:
+    """``build [FILE] --variants "FLAGS;..." -o DIR``: the front end once,
+    then for each flag set K the back end, the executable ``DIR/K/<stem>``
+    and ``DIR/K.stdout`` / ``.stderr`` / ``.status``: exactly what
+    ``build [FILE] FLAGS -o DIR/K/<stem>`` prints and exits with.  The exit
+    status is the first nonzero one of the sets (0 if every set built)."""
+    assert args.variants is not None and args.file is not None
+    from .testrun import Captured, variant_dirs, write_variant_result
+    directory = variant_dirs(args)
+    stem = output_stem(args)
+    with Captured() as front_cap:
+        front = build_front(args)
+    status = 0
+    for k, v in enumerate(args.variants):
+        with Captured(front_cap.out.getvalue(), front_cap.err.getvalue()) as cap:
+            out = os.path.join(directory, str(k), stem)
+            res, vdiags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, out))
+            print_diagnostics(vdiags, args.error_format)
+        st = exit_status(vdiags)
+        if st == 0 and not res.ok:
+            st = 2
+        write_variant_result(directory, k, cap, st)
+        if status == 0:
+            status = st
+    return status
+
+
 def cmd_run(args: CliArgs) -> int:
     emit_path = None
     if args.emit_llvm:
@@ -517,6 +631,8 @@ def run_command(args: CliArgs) -> int:
         status = find_package_entry(args)
         if status != 0:
             return status
+    if args.command == "build" and args.variants is not None:
+        return cmd_build_variants(args)
     if args.command == "build":
         return cmd_build(args)
     if args.command == "run":

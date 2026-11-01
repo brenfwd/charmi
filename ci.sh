@@ -1,29 +1,185 @@
 #!/bin/sh
-# Full charmi0 test suite: tests/run + tests/reject + tests/test corpus,
-# tests/unit and the standard library's tests.
-# Extra arguments go to tests/run_tests.py (e.g. ./ci.sh -k reject/ -v).
-set -e
-cd "$(dirname "$0")"
-uv run python tests/run_tests.py --unit "$@"
-# Every run test again at -O2 and -Os and with DWARF (-g): each build must
-# print exactly what the default -O0 build prints (decisions D-098).
-uv run python tests/run_tests.py -k run/ -k test/ --variants="-O2;-Os;-g;-O2 -g;-Os -g" "$@"
-# The standard library's own `test` blocks (phase 5a, decisions D-217).
-uv run charmi0 test std
-uv run charmi0 test std -O2 -g
-uv run python examples/check.py
-
-# Tooling (docs/lsp.md): the language server tests, then the VS Code extension
-# tests (grammar scope assertions and snapshots, grammar/lexer cross-check,
-# type check, bundle, client tests) when Bun is installed.
+# The charmi0 test suite, in two tiers:
+#
+#   ./ci.sh            the FULL tier -- run it before every commit: the
+#                      tests/run + tests/reject + tests/test corpus at -O0,
+#                      every run/test case again at -O2, -Os, -g, -O2 -g and
+#                      -Os -g, tests/unit, the standard library's tests at
+#                      -O0 and at -O2 -g, the examples, then the tooling
+#                      tests (language server, VS Code extension).
+#   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
+#                      the corpus at -O0, tests/unit without the corpus-wide
+#                      and performance tests (tests/procs.py's `corpus_wide`
+#                      and `performance`, skipped under CHARMI_QUICK=1), and
+#                      std's tests at -O0.  No variants, examples or tooling.
+#                      It says so at its start and in its last line.
+#
+# Extra arguments go to tests/run_tests.py (e.g. ./ci.sh -k reject/ -v,
+# ./ci.sh --quick -k run/).
+#
+# The corpus and its variants share one stage: each run/test case is
+# compiled once with every flag set (`charmi0 build|test --variants`: one
+# front end, a back end per set; tests/unit/test_variants.py checks that
+# the back end leaves the front end's output unchanged), and the variants
+# are reported as their own list with their own count after the corpus
+# (tests/run_tests.py --also-variants).  The compiles are forked from a
+# server process that already imported charmi0 and llvmlite
+# (tests/forkserver.py), so each compile still runs in its own process.
+#
+# The stages are independent, so they run concurrently, each with its output
+# in its own log; the logs are printed whole, one stage after another in the
+# fixed order below (each as soon as it and the stages before it are done),
+# then a PASS/FAIL table.  The exit status is that of the first failing stage
+# in that order (0 if every stage passed); every stage runs even if an
+# earlier one fails.
+#
+# CHARMI_CI_JOBS (default: the CPU count) scales the parallelism: the corpus
+# (with its variants) gets CHARMI_CI_JOBS compiler jobs (-j; a -j in the
+# extra arguments wins), the tests/unit shards (which run alongside the
+# corpus) and the tests/lsp shards CHARMI_CI_JOBS/2 processes each, at most
+# 8 (CHARMI_UNIT_JOBS, CHARMI_LSP_JOBS), and examples/check.py
+# CHARMI_CI_JOBS/4 (CHARMI_EXAMPLES_JOBS), unless those are set; the
+# corpus-wide unit tests use CHARMI_TEST_PROCS workers each (tests/procs.py,
+# default 4).  CHARMI_CI_JOBS=1 runs one stage at a time, one job each (set
+# CHARMI_TEST_PROCS=1 too for a fully serial run).  At the default on 16
+# cores the full tier peaks at about 3 GB of memory (cgroup peak, measured
+# 2026-11-01), well inside CLAUDE.md's 8 GB cap.
+#
+# Tooling (docs/lsp.md): the language server tests, and the VS Code
+# extension tests (grammar scope assertions and snapshots, grammar/lexer
+# cross-check, type check, bundle, client tests) when Bun is installed.
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
-if [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
-    echo "ci.sh: CHARMI_CI_SKIP_TOOLING is set; skipping the tooling tests" >&2
-    exit 0
+cd "$(dirname "$0")" || exit 2
+
+quick=""
+if [ "${1:-}" = "--quick" ]; then
+    quick=1
+    shift
 fi
-uv run python -m unittest discover -s tests/lsp -t .
-if command -v bun >/dev/null 2>&1; then
-    (cd editors/vscode && bun install --frozen-lockfile && bun run test)
+if [ -n "$quick" ]; then
+    echo "ci.sh: QUICK TIER (--quick): corpus at -O0, tests/unit without the corpus-wide and performance tests," \
+        "std at -O0; run the full ./ci.sh before every commit"
+    CHARMI_QUICK=1
+    export CHARMI_QUICK
+fi
+
+jobs=${CHARMI_CI_JOBS:-$(nproc 2>/dev/null || echo 4)}
+case $jobs in
+    ''|*[!0-9]*|0) echo "ci.sh: CHARMI_CI_JOBS must be a positive integer" >&2; exit 2 ;;
+esac
+half=$((jobs / 2)); [ "$half" -ge 1 ] || half=1
+shards=$half; [ "$shards" -le 8 ] || shards=8
+quarter=$((jobs / 4)); [ "$quarter" -ge 1 ] || quarter=1
+: "${CHARMI_UNIT_JOBS:=$shards}" "${CHARMI_LSP_JOBS:=$shards}" "${CHARMI_EXAMPLES_JOBS:=$quarter}"
+export CHARMI_UNIT_JOBS CHARMI_LSP_JOBS CHARMI_EXAMPLES_JOBS
+
+logs=$(mktemp -d "${TMPDIR:-/tmp}/charmi-ci.XXXXXX") || exit 2
+trap 'rm -rf "$logs"' EXIT
+# The stages' temporary files go below the logs too, so that none stays
+# behind when a stage is interrupted before it cleans up.
+mkdir "$logs/tmp" || exit 2
+TMPDIR=$logs/tmp
+export TMPDIR
+
+# On Ctrl-C or TERM, stop every stage and everything it started.  (The
+# stages ignore SIGINT: a non-interactive shell's background jobs do.)
+# When ci.sh leads its process group (run from an interactive shell) that
+# is the whole group; otherwise the group is the caller's too, so ci.sh
+# signals only its own descendants, frozen first so none starts more.
+descendants() {
+    for c in $(pgrep -P "$1" 2>/dev/null); do
+        echo "$c"
+        descendants "$c"
+    done
+}
+stop_all() {
+    trap '' INT TERM
+    if [ "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" = "$$" ]; then
+        kill -TERM 0 2>/dev/null
+    else
+        tree=$(descendants $$)
+        if [ -n "$tree" ]; then
+            kill -STOP $tree 2>/dev/null
+            kill -TERM $tree 2>/dev/null
+            kill -CONT $tree 2>/dev/null
+        fi
+    fi
+    exit "$1"
+}
+trap 'stop_all 130' INT
+trap 'stop_all 143' TERM
+
+# Create or update the environment once, before stages run `uv run` at once.
+uv run python -c "" || exit 2
+
+stages=""
+# start NAME LABEL COMMAND...: run COMMAND in the background into NAME's log
+# (one stage at a time when CHARMI_CI_JOBS=1).
+start() {
+    name=$1 label=$2
+    shift 2
+    stages="$stages $name"
+    echo "$label" > "$logs/$name.label"
+    (
+        t0=$(date +%s)
+        "$@" > "$logs/$name.log" 2>&1
+        echo $? > "$logs/$name.rc"
+        echo $(($(date +%s) - t0)) > "$logs/$name.secs"
+    ) &
+    eval "pid_$name=$!"
+    if [ "$jobs" -eq 1 ]; then
+        wait $!
+    fi
+}
+
+if [ -n "$quick" ]; then
+    start corpus "corpus + unit (quick)" uv run python tests/run_tests.py --unit -j "$jobs" "$@"
+    start std "std -O0" uv run charmi0 test std
 else
-    echo "ci.sh: bun not found; skipping the VS Code extension tests" >&2
+    # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
+    # each build must print exactly what the default -O0 build prints
+    # (decisions D-098); from the same front end as that build.
+    start corpus "corpus + variants + unit" \
+        uv run python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
+    # The standard library's own `test` blocks (phase 5a, decisions D-217).
+    start std "std -O0" uv run charmi0 test std
+    start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
+    start examples "examples" uv run python examples/check.py
 fi
+
+if [ -n "$quick" ]; then
+    :
+elif [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
+    echo "ci.sh: CHARMI_CI_SKIP_TOOLING is set; skipping the tooling tests" >&2
+else
+    start lsp "lsp" uv run python tests/run_lsp.py
+    if command -v bun >/dev/null 2>&1; then
+        start vscode "vscode" sh -c 'cd editors/vscode && bun install --frozen-lockfile && bun run test'
+    else
+        echo "ci.sh: bun not found; skipping the VS Code extension tests" >&2
+    fi
+fi
+
+status=0
+for name in $stages; do
+    eval "wait \$pid_$name"
+    rc=$(cat "$logs/$name.rc" 2>/dev/null || echo 2)
+    echo "==== ci.sh: $(cat "$logs/$name.label") ($(cat "$logs/$name.secs" 2>/dev/null || echo ?) s, exit $rc) ===="
+    cat "$logs/$name.log"
+    if [ "$rc" -ne 0 ] && [ "$status" -eq 0 ]; then
+        status=$rc
+    fi
+done
+
+echo
+echo "ci.sh stage                result  seconds"
+for name in $stages; do
+    rc=$(cat "$logs/$name.rc" 2>/dev/null || echo 2)
+    if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
+    printf '  %-24s %-7s %s\n' "$(cat "$logs/$name.label")" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
+done
+if [ -n "$quick" ]; then
+    echo "ci.sh: that was the QUICK tier; the full ./ci.sh (variants, corpus-wide and performance tests, examples," \
+        "tooling) runs before every commit"
+fi
+exit "$status"

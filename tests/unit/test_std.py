@@ -23,6 +23,7 @@ import tempfile
 import unittest
 
 from charmi0 import project
+from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -167,6 +168,7 @@ class StdCompileTests(unittest.TestCase):
             ll.append(re.sub(r"%[\w.\"]+", "%v", calls[0]))
         self.assertEqual(ll[0], ll[1])
 
+    @performance
     def test_import_budget(self):
         hello = os.path.join(self.tmp.name, "hello.charmi")
         with open(hello, "w", encoding="utf-8") as f:
@@ -174,7 +176,7 @@ class StdCompileTests(unittest.TestCase):
         heap = os.path.join(self.tmp.name, "hello_heap.charmi")
         with open(heap, "w", encoding="utf-8") as f:
             f.write("import std.heap\npub fn main() void {}\n")
-        # Child CPU time, best of 3, so a loaded CI host does not fail it.
+        # Child CPU time, best of 3, so a loaded CI host or parallel test shards do not fail it.
         def cost(path: str) -> float:
             best = float("inf")
             for _ in range(3):

@@ -436,24 +436,32 @@ else:
     base = ""
 with open(path) as f:
     lines = f.read().split("\\n")
-if cmd == "build":
-    out = sys.argv[sys.argv.index("-o") + 1]
+def build_one(flags, out):
+    """One build with ``flags``: (exit status, what it prints on stderr).
+    `// fake-stdout-if: FLAG TEXT` prints TEXT only when FLAG is given,
+    `// fake-compile-error-if: FLAG` fails only then."""
     printed = []
     status = 0
+    err = ""
     for line in lines:
         if line.startswith("// fake-stdout: "):
             printed.append(line[len("// fake-stdout: "):])
+        if line.startswith("// fake-stdout-if: "):
+            flag, _, text = line[len("// fake-stdout-if: "):].partition(" ")
+            if flag in flags:
+                printed.append(text)
         if line.startswith("// fake-exit: "):
             status = int(line[len("// fake-exit: "):])
         if line.startswith("// fake-hang"):
             printed.append("HANG")
-        if line.startswith("// fake-compile-error"):
-            sys.stderr.write(path + ":1:1: error[S001]: fake\\n")
-            sys.exit(1)
+        if line.startswith("// fake-compile-error") and (
+                not line.startswith("// fake-compile-error-if: ")
+                or line[len("// fake-compile-error-if: "):].strip() in flags):
+            return 1, err + path + ":1:1: error[S001]: fake\\n"
         if line.startswith("// fake-warn: "):
             parts = line[len("// fake-warn: "):].split()
             where = path if len(parts) < 3 else os.path.join(base, parts[2])
-            sys.stderr.write(where + ":" + parts[0] + ":1: warning[" + parts[1] + "]: fake\\n")
+            err += where + ":" + parts[0] + ":1: warning[" + parts[1] + "]: fake\\n"
     with open(out, "w") as f:
         f.write("#!" + sys.executable + "\\n")
         f.write("import sys\\n")
@@ -465,7 +473,28 @@ if cmd == "build":
                 f.write("print(" + repr(p) + ", flush=True)\\n")
         f.write("sys.exit(" + str(status) + ")\\n")
     os.chmod(out, 0o755)
-    sys.exit(0)
+    return 0, err
+
+
+if cmd == "build" and "--variants" in sys.argv:
+    # `build FILE --variants "A;B" -o DIR` (charmi0's --variants): DIR/K/a,
+    # DIR/K.stdout, DIR/K.stderr, DIR/K.status.
+    sets = sys.argv[sys.argv.index("--variants") + 1].split(";")
+    out_dir = sys.argv[sys.argv.index("-o") + 1]
+    worst = 0
+    for k, text in enumerate(sets):
+        os.makedirs(os.path.join(out_dir, str(k)), exist_ok=True)
+        st, err = build_one(text.split(), os.path.join(out_dir, str(k), "a"))
+        for name, data in (("stdout", ""), ("stderr", err), ("status", str(st) + "\\n")):
+            with open(os.path.join(out_dir, str(k) + "." + name), "w") as f:
+                f.write(data)
+        worst = worst or st
+    sys.exit(worst)
+if cmd == "build":
+    out = sys.argv[sys.argv.index("-o") + 1]
+    st, err = build_one(sys.argv, out)
+    sys.stderr.write(err)
+    sys.exit(st)
 if cmd == "check":
     n = 0
     for line in lines:
@@ -679,6 +708,48 @@ class FakeCompilerTests(unittest.TestCase):
         })
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
+
+    def test_shared_front_end_variants(self):
+        """``--variants`` with several flag sets: one ``build --variants``
+        compile, each set judged as if built alone; the first failing set
+        is the result, named by its flags."""
+        self.opts.variants = [[], ["-O2"], ["-Os"]]
+        c = self.case("run", "v.charmi", "// expect-output:\n// hi\n\n// fake-stdout: hi\n// fake-stdout-if: -Os extra\n")
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.FAIL)
+        self.assertIn("with build flags `-Os`", r.detail)
+        self.assertIn("+extra", r.detail)
+        self.opts.share_front_end = False
+        r2 = rt.run_case(c, self.opts)
+        self.assertEqual(r2.status, rt.FAIL)
+        self.assertIn("with build flags `-Os`", r2.detail)
+
+    def test_shared_front_end_compile_error_of_one_set(self):
+        self.opts.variants = [[], ["-O2"]]
+        c = self.case("run", "e.charmi", "// expect-output:\n// hi\n\n// fake-stdout: hi\n"
+                                         "// fake-compile-error-if: -O2\n")
+        r = rt.run_case(c, self.opts)
+        self.assertEqual(r.status, rt.FAIL)
+        self.assertIn("with build flags `-O2`", r.detail)
+        self.assertIn("compile failed", r.detail)
+        self.assertIn("error[S001]", r.detail)
+        self.assertIn("$ ", r.detail)
+        self.assertIn(" -O2", r.detail)
+
+    def test_also_variants_is_a_second_result(self):
+        """``--also-variants``: the default build's result, and one more over
+        the extra sets from the same compile."""
+        self.opts.also_variants = [["-O2"], ["-g"]]
+        c = self.case("run", "a.charmi", "// expect-output:\n// hi\n\n// fake-stdout: hi\n// fake-stdout-if: -g dbg\n")
+        main, more = rt.run_case_also(c, self.opts)
+        self.assertEqual(main.status, rt.PASS, main.detail)
+        self.assertIsNotNone(more)
+        self.assertEqual(more.status, rt.FAIL)
+        self.assertIn("with build flags `-g`", more.detail)
+        rej = self.case("reject", "r.charmi", "// expect-error: L001 at line 3\n// fake-diag: 3 L001\nx // <- L001\n")
+        main, more = rt.run_case_also(rej, self.opts)
+        self.assertEqual(main.status, rt.PASS, main.detail)
+        self.assertIsNone(more)
 
     def test_lint_only_skips_compiler(self):
         self.opts.compiler = ["/nonexistent/compiler"]

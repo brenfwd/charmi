@@ -20,6 +20,7 @@ from charmi0 import ast, borrow, callgraph, cir, codegen, driver, hir, lower, pa
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
 from charmi0.lexer import KEYWORDS, lex
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SPEC = os.path.join(ROOT, "docs", "spec.md")
@@ -692,6 +693,7 @@ def many_conversions(n_types: int, n_methods: int, per_type: int, convert: bool)
     return "\n".join(out) + "\n"
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     def check_and_codegen(self, path: str) -> float:
         best = float("inf")
