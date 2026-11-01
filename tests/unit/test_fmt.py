@@ -25,6 +25,7 @@ import unittest
 
 from charmi0 import driver
 from charmi0.diagnostics import Diagnostics
+from tests.procs import performance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -190,6 +191,7 @@ class BoundTests(unittest.TestCase):
                                 '    n.truncate(i32)\n}\n' % (fs, args))
         self.assertEqual(errors(diags), [], diags.render("short"))
 
+    @performance
     def test_many_calls_in_one_function(self) -> None:
         # The checklist's bound (decisions D-253): 1,000 calls, each with its
         # own format string, in one function, checked by `charmi0 check`

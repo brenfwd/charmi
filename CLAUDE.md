@@ -7,8 +7,11 @@ Run every command that compiles or runs Charmi code — `./ci.sh`, `tests/run_te
 test suites, and any probe, fuzzer or stress script — inside a memory-capped scope:
 
 ```
-systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -- <command>
+systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1000 -- <command>
 ```
+
+`CPUWeight=1000` (ten times the default) gives the run CPU priority over the user's heavy
+unrelated builds on the same host, so time budgets in the tests are not failed by them.
 
 `./ci.sh` runs its stages and test shards in parallel; at its default parallelism on
 16 cores it peaks at about 4 GB (cgroup peak, measured 2026-11-01), so 8G is enough for
