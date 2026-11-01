@@ -105,7 +105,9 @@ def audit_module(mod, text: str, where: str) -> list[str]:
                     ops = list(ins.operands)
                     if len(ops) > 0 and ops[len(ops) - 1].name in TRAP_NAMES:
                         problems.append(f"{where}: `@{fn.name}` calls `@{ops[len(ops) - 1].name}`")
-                if ins.opcode == "unreachable":
+                if ins.opcode == "unreachable" and HINT_TAG in str(ins):
+                    pass  # `std.hint.unreachable()`: what `unsafe` code promised (phase 5.3, D-326)
+                elif ins.opcode == "unreachable":
                     dead = bi > 0 and not any(t == b for t in targets)
                     if not dead and (prev is None or not is_noreturn_call(prev, groups, noreturn_fns)):
                         after = "at the start of its block" if prev is None else f"after `{str(prev).strip()}`"
@@ -113,6 +115,31 @@ def audit_module(mod, text: str, where: str) -> list[str]:
                 prev = ins
             bi += 1
     return problems
+
+
+# The metadata codegen tags `std.hint.unreachable()`'s `unreachable` with
+# (phase 5.3, decisions D-326).
+HINT_TAG = "!charmi.hint"
+
+
+def uses_unsafe_hints(directory: str, entry: str | None) -> bool:
+    """The program calls `std.hint.assume` / `std.hint.unreachable`, whose
+    promises LLVM may turn into `unreachable` anywhere: the optimized audit
+    skips it (spec 8.3; std and the corpus use neither)."""
+    paths: list[str] = []
+    if entry is not None:
+        paths.append(entry)
+    else:
+        for dirpath, _dirs, files in os.walk(directory):
+            for name in files:
+                if name.endswith(".charmi"):
+                    paths.append(os.path.join(dirpath, name))
+    for p in paths:
+        with open(p, encoding="utf-8") as f:
+            text = f.read()
+        if "hint.assume" in text or "hint.unreachable" in text:
+            return True
+    return False
 
 
 def audit_ir_text(text: str, where: str) -> list[str]:
@@ -309,6 +336,35 @@ entry:
             problems = audit_ir_text(ir, "t")
             self.assertTrue(any(f"`@{name}`" in p for p in problems), (name, problems))
 
+    def test_hint_unreachable_is_tagged_and_allowed(self):
+        """Phase 5.3 (D-326): at -O0 codegen tags the `unreachable` of
+        `std.hint.unreachable()`; the audit allows that one and still
+        reports an untagged one."""
+        src = ("import std.hint\n"
+               "fn f(x: i32) i32 {\n"
+               "    if x == 7 {\n"
+               "        // SAFETY: the test never passes 7\n"
+               "        unsafe { hint.unreachable() }\n"
+               "    }\n"
+               "    x\n"
+               "}\n"
+               "pub fn main() i32 { f(1) -% 1 }\n")
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "hint.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            ir, err = unoptimized_ir(d, path)
+            self.assertIsNotNone(ir, err)
+            assert ir is not None
+            self.assertIn(HINT_TAG, ir)
+            self.assertTrue(uses_unsafe_hints(d, path))
+            self.assertEqual(audit_ir_text(ir, "t"), [])
+            untagged = ir.replace(", " + HINT_TAG + " !", " ; was tagged !")
+            problems = audit_ir_text(untagged, "t")
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("reachable `unreachable`", problems[0])
+
 
 def audit_program(prog: tuple[str, str, str | None]) -> list[str]:
     """The audit's problems with one program of ``run_programs`` (run in a
@@ -318,6 +374,8 @@ def audit_program(prog: tuple[str, str, str | None]) -> list[str]:
     if ir is None:
         return [f"{label}: does not compile\n{err}"]
     problems = audit_ir_text(ir, f"{label} (codegen)")
+    if uses_unsafe_hints(directory, entry):
+        return problems  # only codegen's own IR is audited (spec 8.3)
     for level in (0, 2):
         mod, text = optimized_ir(ir, level)
         problems.extend(audit_module(mod, text, f"{label} -O{level}"))

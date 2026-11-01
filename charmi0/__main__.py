@@ -2,7 +2,7 @@
 
 ::
 
-    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 run [FILE...] [build flags] [-- program args]
     python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags]
@@ -71,9 +71,12 @@ usage: python -m charmi0 <command> FILE [options]
 
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
-             [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short]
-             [--dump-cir] [--stdlib DIR] [-I DIR]...
+             [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
+             [--leak-check] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
       compile FILE (and the modules it imports) to a native executable
+      (--cpu NAME: `generic` (default), `native` or a CPU such as
+      `x86-64-v3`; --target-features +a,-b adds or removes CPU features;
+      both are what std.target and std.arch see, spec 3.6)
       (default: ./<stem>); -g adds DWARF debug information (off by default
       at every optimization level; -g0 turns it off); --main-stack SIZE
       (e.g. 8M, 512K, 65536) is the main thread's stack the stack bound
@@ -112,7 +115,8 @@ commands:
       command with only set K's flags prints and exits with
 
   test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]]
-             [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+             [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE] [--error-format=human|short]
+             [--stdlib DIR] [-I DIR]...
       build the `test` blocks into one executable (in a temporary directory)
       and run each test in its own process: FILE tests that module; no
       argument, or a DIR with charmi.toml, tests the package (its source
@@ -157,6 +161,10 @@ class CliArgs:
         self.emit_llvm_path: str | None = None
         self.emit_deps_path: str | None = None  # --emit-deps PATH (phase 4d, decisions D-166)
         self.target: str | None = None
+        # --cpu NAME / --target-features +a,-b (phase 5.3, spec 3.6, 8.3).
+        self.cpu: str | None = None
+        self.target_features: str | None = None
+        self.target_info: object = None  # targets.TargetInfo, resolved once the flags are read
         self.error_format = "human"
         self.dump_cir = False
         self.stdlib: str | None = None  # --stdlib DIR (None: resolve.default_stdlib)
@@ -283,6 +291,16 @@ def parse_args(argv: list[str]) -> CliArgs:
             i += 1
         elif a.startswith("--target="):
             args.target = a[len("--target="):]
+        elif a == "--cpu":
+            args.cpu = take_value(argv, i, a)
+            i += 1
+        elif a.startswith("--cpu="):
+            args.cpu = a[len("--cpu="):]
+        elif a == "--target-features":
+            args.target_features = take_value(argv, i, a)
+            i += 1
+        elif a.startswith("--target-features="):
+            args.target_features = a[len("--target-features="):]
         elif a == "--error-format":
             args.error_format = take_value(argv, i, a)
             i += 1
@@ -342,6 +360,9 @@ def parse_args(argv: list[str]) -> CliArgs:
         raise UsageError(f"invalid --error-format `{args.error_format}` (expected human or short)")
     if args.target is not None and not args.target:
         raise UsageError("`--target` needs a triple")
+    if args.cpu is not None and not args.cpu:
+        raise UsageError("`--cpu` needs a CPU name (`generic`, `native`, `x86-64-v3`, ...)")
+    resolve_target_args(args)
     if args.stdlib is not None and not args.stdlib:
         raise UsageError("`--stdlib` needs a directory")
     for d in args.search_paths:
@@ -392,6 +413,19 @@ def check_variants_args(args: CliArgs) -> None:
         raise UsageError("`--variants` cannot be combined with `--emit-llvm`, `--emit-deps` or `--dump-cir`")
     if args.opt_level != 0 or args.debug:
         raise UsageError("give -O / -g inside the `--variants` sets, not next to them")
+
+
+def resolve_target_args(args: CliArgs) -> None:
+    """The build target of ``--target`` / ``--cpu`` / ``--target-features``,
+    resolved once (phase 5.3, decisions D-324); a bad name is a usage
+    error."""
+    from . import targets
+    if args.cpu is None and args.target_features is None and args.target is None:
+        return  # the default target, resolved by the driver
+    try:
+        args.target_info = targets.resolve_target(args.target, args.cpu, args.target_features)
+    except targets.TargetError as exc:
+        raise UsageError(str(exc))
 
 
 def check_test_args(args: CliArgs) -> None:
@@ -473,6 +507,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         main_stack=args.main_stack,
         emit_deps_path=args.emit_deps_path,
     )
+    opts.target_info = args.target_info
     opts.leak_check = args.leak_check
     if args.command == "check":
         # `check` checks the tests of the entry FILE, or of the package's
@@ -532,6 +567,7 @@ def build_front(args: CliArgs) -> driver.FrontEnd:
     assert args.file is not None
     opts = driver.Options(target_triple=args.target, stdlib=args.stdlib, search_paths=args.search_paths,
                           manifest=args.manifest, main_stack=args.main_stack)
+    opts.target_info = args.target_info
     diags = Diagnostics()
     for d in args.pre_diagnostics:
         diags.items.append(d)

@@ -331,6 +331,60 @@ class ArrayType(Type):
 
 
 @dataclass(frozen=True, eq=True)
+class VectorType(Type):
+    """``Vector(N, T)`` (spec 3.6; phase 5.3, decisions D-319): ``lanes``
+    (a power of two from 2 to 64) lanes of ``elem`` -- an integer type of 8
+    to 64 bits, ``f32``, ``f64`` or ``bool`` (a *mask*) -- at most 512 bits
+    in all.  Structural (``Vector(4, f32)`` is one type everywhere), free,
+    copyable, never a view and a leaf for every type walk (a lane is a
+    scalar).  Laid out target-independently (``layout_of``): a numeric
+    vector's size and alignment are both ``lanes * elem.size``; a mask is
+    bit-packed (``<N x i1>``) in ``ceil(lanes / 8)`` bytes, also its
+    alignment.  Codegen lowers it to LLVM's ``<N x T>``."""
+
+    lanes: int
+    elem: Type
+
+    def is_mask(self) -> bool:
+        return isinstance(self.elem, BoolType)
+
+    def __str__(self) -> str:
+        return f"Vector({self.lanes}, {self.elem})"
+
+
+def is_vector(t: "Type | None") -> bool:
+    return isinstance(t, VectorType)
+
+
+def vector_shape_error(lanes: int, elem: "Type") -> str:
+    """Why ``Vector(lanes, elem)`` is not a vector type ("" when it is one):
+    the rule of spec 3.6 it breaks, for T040's message."""
+    if isinstance(elem, RangeType):
+        return f"a `Range` lane type is not allowed: use its base type `{elem.base}`"
+    if isinstance(elem, IntType):
+        if elem.bits > 64:
+            return f"`{elem}` lanes are not allowed: integer lanes have 8 to 64 bits"
+    elif not isinstance(elem, (FloatType, BoolType)):
+        return f"`{elem}` is not a lane type: lanes are integers of 8 to 64 bits, `f32`, `f64` or `bool`"
+    if lanes < 2 or lanes > 64 or (lanes & (lanes - 1)) != 0:
+        return f"{lanes} lanes are not allowed: the lane count is a power of two from 2 to 64"
+    bits = 1
+    if isinstance(elem, IntType) or isinstance(elem, FloatType):
+        bits = elem.bits
+    if lanes * bits > 512:
+        return f"`Vector({lanes}, {elem})` has {lanes * bits} bits: a vector holds at most 512 bits"
+    return ""
+
+
+def lane_bits(t: "VectorType") -> int:
+    """The width of one lane in bits (1 for a mask)."""
+    e = t.elem
+    if isinstance(e, IntType) or isinstance(e, FloatType):
+        return e.bits
+    return 1
+
+
+@dataclass(frozen=True, eq=True)
 class SliceType(Type):
     """``[]T``: fat pointer (ptr, len) to borrowed data; always free.
 
@@ -1792,6 +1846,15 @@ def layout_of(t: Type) -> SizeAlign:
         return SizeAlign(2 * (POINTER_BITS // 8), POINTER_BITS // 8)
     if isinstance(t, (VoidType, NeverType)):
         return SizeAlign(0, 1)
+    if isinstance(t, VectorType):
+        # Spec 3.6 (decisions D-319): the same on every target; a mask is
+        # bit-packed.  Matches LLVM's `<N x T>` / `<N x i1>` ABI size and
+        # alignment on both supported triples (test_simd.LayoutTests).
+        if t.is_mask():
+            n = (t.lanes + 7) // 8
+            return SizeAlign(n, n)
+        n = t.lanes * (lane_bits(t) // 8)
+        return SizeAlign(n, n)
     if isinstance(t, LinearDynType):
         # `{ data, alloc, vtable }` (phase 5c, decisions D-237).
         if t.alloc is None:

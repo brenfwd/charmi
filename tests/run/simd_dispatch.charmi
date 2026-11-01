@@ -1,0 +1,177 @@
+// Target-specific code (spec 3.6; phase 5.3, decisions D-324..D-327): the
+// spec's dispatched `sum` (a `@target_features("avx2")` function whose
+// generic instance `sum_lanes(8, ..)` gets AVX2 too, called after
+// `arch.cpu_has`), `count_byte`, the x86 / AArch64 intrinsics under `match
+// target.arch`, CRC-32C and CRC-32 by instruction against the bitwise
+// definition, and `std.hint`.  The output is the same on every target and
+// CPU: only which branch runs differs.
+// expect-output:
+// sum: 190 190 0 -2147483648
+// count: 6 0 33
+// crc: true true
+// shuffle: true
+// hints: 3 true
+import std.arch
+import std.hint
+import std.io
+import std.str.fmt
+import std.target
+
+/// The wrapping sum of `xs`, N lanes at a time.
+fn sum_lanes(comptime N: usize, xs: []i32) i32 {
+    const V = Vector(N, i32)
+    var acc = V.splat(0)
+    var at: usize = 0
+    loop {
+        let v = V.load(xs, at) ?? break
+        acc = acc +% v
+        at = at +% N
+    }
+    var total = acc.reduce_add_wrapping()
+    while at < xs.len {
+        total = total +% xs[at]
+        at = at +% 1
+    }
+    total
+}
+
+@target_features("avx2")
+fn sum_avx2(xs: []i32) i32 { sum_lanes(8, xs) }
+
+pub fn sum(xs: []i32) i32 {
+    comptime if target.has_feature("avx2") { return sum_lanes(8, xs) }
+    if arch.cpu_has("avx2") {
+        // SAFETY: the CPU reported AVX2, so every instruction of sum_avx2 exists
+        return unsafe { sum_avx2(xs) }
+    }
+    sum_lanes(4, xs)
+}
+
+fn count_byte(xs: []u8, b: u8) usize {
+    const V = Vector(16, u8)
+    let needle = V.splat(b)
+    var n: usize = 0
+    var at: usize = 0
+    loop {
+        let v = V.load(xs, at) ?? break
+        n = n +% ((v == needle).count() as usize)
+        at = at +% 16
+    }
+    while at < xs.len {
+        if xs[at] == b { n = n +% 1 }
+        at = at +% 1
+    }
+    n
+}
+
+// The bitwise CRC (reflected, no inversion) the instructions compute.
+fn crc_bits(crc: u32, data: []u8, poly: u32) u32 {
+    var c = crc
+    for b in data {
+        c = c ^ (b as u32)
+        var k: u32 = 0
+        while k < 8 {
+            if c & 1 == 1 { c = c.shr_wrapping(1) ^ poly } else { c = c.shr_wrapping(1) }
+            k = k +% 1
+        }
+    }
+    c
+}
+
+@target_features("crc32")
+fn crc32c_x86(data: []u8) u32 {
+    var c: u32 = 0xFFFFFFFF
+    for b in data { c = arch.x86.crc32c_u8(c, b) }
+    ~c
+}
+
+@target_features("crc")
+fn crc32_arm(data: []u8) u32 {
+    var c: u32 = 0xFFFFFFFF
+    for b in data { c = arch.aarch64.crc32b(c, b) }
+    ~c
+}
+
+// The CRC of `data` by instruction where the CPU has one, else bitwise:
+// CRC-32C on x86-64, CRC-32 on AArch64.
+fn crc_hw(data: []u8) (u32, u32) {
+    match target.arch {
+        .X86_64 => {
+            let want = ~crc_bits(0xFFFFFFFF, data, 0x82F63B78)
+            if arch.cpu_has("crc32") {
+                // SAFETY: the CPU reported the CRC32 instruction
+                return (unsafe { crc32c_x86(data) }, want)
+            }
+            (want, want)
+        },
+        .Aarch64 => {
+            let want = ~crc_bits(0xFFFFFFFF, data, 0xEDB88320)
+            if arch.cpu_has("crc") {
+                // SAFETY: the CPU reported the CRC instructions
+                return (unsafe { crc32_arm(data) }, want)
+            }
+            (want, want)
+        },
+    }
+}
+
+@target_features("ssse3")
+fn shuffle_x86(a: Vector(16, u8), i: Vector(16, u8)) Vector(16, u8) { arch.x86.pshufb(a, i) }
+
+@target_features("neon")
+fn shuffle_arm(a: Vector(16, u8), i: Vector(16, u8)) Vector(16, u8) { arch.aarch64.tbl1(a, i) }
+
+// A byte shuffle by instruction (indices below 16), the same on both.
+fn shuffle(a: Vector(16, u8), i: Vector(16, u8)) Vector(16, u8) {
+    match target.arch {
+        .X86_64 => {
+            if arch.cpu_has("ssse3") {
+                // SAFETY: the CPU reported SSSE3
+                return unsafe { shuffle_x86(a, i) }
+            }
+            a.swizzle([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
+        },
+        .Aarch64 => shuffle_arm(a, i),  // NEON is the AArch64 baseline
+    }
+}
+
+pub fn main(env: Env) !void {
+    let out = env.stdout()
+    var o = out
+    let r = run(dyn io.Writer(&mut o))
+    env.finish()
+    r
+}
+
+fn run(w: dyn io.Writer) io.IoError!void {
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    let empty = xs.slice(0, 0) ?? return Ok({})
+    let big = [2147483647, 1, 0, 0, 0, 0, 0, 0]
+    const S = sum_lanes(8, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+    fmt("sum: {} {} {} {}\n", sum(&xs), S, sum(empty), sum(&big)).write_to(w)?
+    let text = "hello, world, hello again, and so on and on"
+    let zeros = [0u8] ** 33
+    fmt(
+        "count: {} {} {}\n",
+        count_byte(text, b'o'),
+        count_byte(text, b'!'),
+        count_byte(&zeros, 0),
+    ).write_to(w)?
+    let (hw, want) = crc_hw("123456789")
+    let (hw2, want2) = crc_hw(text)
+    fmt("crc: {} {}\n", hw == want, hw2 == want2).write_to(w)?
+    const V = Vector(16, u8)
+    let a = V.from_array([10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+    let rev = V.from_array([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
+    fmt(
+        "shuffle: {}\n",
+        (shuffle(a, rev) ==
+            a.swizzle([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])).all(),
+    ).write_to(w)?
+    var hits: u32 = 0
+    for x in xs {
+        if hint.likely(x > 0) and hint.unlikely(x > 17) { hits = hits +% 1 }
+        hint.prefetch(i32, &xs, 30, false, 3)
+    }
+    fmt("hints: {} {}\n", hits +% 1, hint.likely(true)).write_to(w)
+}

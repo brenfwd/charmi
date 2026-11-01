@@ -654,7 +654,7 @@ def rvalue_uses(rv: cir.Rvalue, out: list[int]) -> None:
         out.append(rv.place.local)
     elif isinstance(rv, cir.Upcast):
         out.append(operand_local(rv.operand))
-    elif isinstance(rv, cir.Intrinsic):
+    elif isinstance(rv, (cir.Intrinsic, cir.VectorOp)):
         for a in rv.args:
             out.append(operand_local(a))
 
@@ -701,7 +701,7 @@ def rvalue_places(rv: cir.Rvalue, out: list[cir.Place]) -> None:
         ops.append(rv.ref)
     elif isinstance(rv, cir.Upcast):
         ops.append(rv.operand)
-    elif isinstance(rv, cir.Intrinsic):
+    elif isinstance(rv, (cir.Intrinsic, cir.VectorOp)):
         for a in rv.args:
             ops.append(a)
     elif isinstance(rv, (cir.BinOp, cir.OverflowOp)):
@@ -2389,6 +2389,9 @@ class FunctionRanges:
         if isinstance(rv, cir.IndexRef):
             self.check_index(st, inst, rv)
             return
+        if isinstance(rv, cir.VectorOp):
+            self.check_vector_op(st, inst, rv)
+            return  # vectors have no intervals; a lane read has its type's bounds (phase 5.3)
         if isinstance(rv, cir.OverflowOp):
             self.eval_overflow(st, rv, dest, dkey, facts, preds)
             return
@@ -2581,6 +2584,43 @@ class FunctionRanges:
         self.set_proven(inst, ok)
         if not ok and rv.site is not None:
             self.report_p005_index(st, rv, length, iv)
+
+    def check_vector_op(self, st: State, inst: cir.Assign, rv: cir.VectorOp) -> None:
+        """A vector lane index written in the source (``v[i]``, ``v[i] = x``)
+        proven in ``[0, N)`` (P005), a scalar vector shift amount in ``[0,
+        T.BITS)`` (P004); spec 3.6, decisions D-320.  No other vector
+        operation has an obligation, and none gives an interval."""
+        if not self.checking or rv.site is None:
+            return
+        vt = self.fn.operand_type(rv.args[0])
+        if not isinstance(vt, T.VectorType):
+            return
+        iv = self.operand_iv(st, rv.args[1])
+        if rv.op == "shl" or rv.op == "shr":
+            bits = T.lane_bits(vt)
+            ok = iv is not None and (is_empty(iv) or (iv[0] >= 0 and iv[1] < bits))
+            self.set_proven(inst, ok)
+            site = rv.site
+            if ok or not isinstance(site, cir.OpSite):
+                return
+            name = "shl" if rv.op == "shl" else "shr"
+            b = iv if iv is not None else (0, 0)
+            help = (f"`{vt}` lanes shift by 0 to {bits - 1}: test the amount first, or use `{name}_wrapping`, "
+                    "which masks each amount (spec 3.6)")
+            note = f"range analysis: the shift amount lies in {fmt_iv(b) if iv is not None else '(unknown)'}"
+            self.report("P004", site, f"vector shift amount is not proven less than the lane width of `{vt}` "
+                        f"({bits})", "may shift out of range", help, [note])
+            return
+        ok2 = iv is not None and (is_empty(iv) or (iv[0] >= 0 and iv[1] < vt.lanes))
+        self.set_proven(inst, ok2)
+        bsite = rv.site
+        if ok2 or not isinstance(bsite, cir.BoundsSite):
+            return
+        note2 = (f"range analysis: the lane index lies in {fmt_iv(iv) if iv is not None else '(unknown)'}, and "
+                 f"`{vt}` has {vt.lanes} lanes")
+        self.report_at("P005", bsite.span, f"lane index of `{vt}` is not proven in range", "may be out of range",
+                       f"test the index first (`if i < {vt.lanes} {{ v[i] }}`), give it the type `V.Index`, or use "
+                       "`v.get(i)`, which returns a `?T` (spec 3.6)", [note2])
 
     def check_slice(self, st: State, inst: cir.Assign, rv: cir.MakeSlice) -> None:
         """``MakeSlice``: with a site (``xs[a..b]``), ``0 <= a <= b <= len``

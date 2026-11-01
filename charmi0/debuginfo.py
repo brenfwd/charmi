@@ -411,6 +411,25 @@ class DebugInfo:
             lnames = ["data", "alloc", "vtable"]
             ltypes: list[T.Type] = [T.RawPtrType(T.VOID, True), ty.alloc, T.RawPtrType(T.VOID, False)]
             return self.record(str(ty), ty, lnames, ltypes, [0, 1, 2])
+        if isinstance(ty, T.VectorType):
+            # `Vector(N, T)` (phase 5.3): an array type flagged as a vector,
+            # as clang describes `__attribute__((vector_size))` types.  A
+            # mask's lanes are bit-packed in memory, which a DWARF vector of
+            # `bool` cannot describe (LLVM asserts that the lanes fill the
+            # size), so a mask is an unsigned integer of its bytes, lane 0 in
+            # bit 0 (decisions D-329).
+            if isinstance(ty.elem, T.BoolType):
+                return self.basic(str(ty), T.size_of(ty) * 8, self.tok_unsigned)
+            vrange = self.node("DISubrange", {"count": ty.lanes})
+            vec: dict[str, object] = {
+                "tag": self.tok_array,
+                "baseType": self.type_node(ty.elem),
+                "align": T.align_of(ty) * 8,
+                "flags": ir.DIToken("DIFlagVector"),
+                "elements": self.tuple([vrange]),
+            }
+            set_size(vec, T.size_of(ty))
+            return self.node("DICompositeType", vec)
         if isinstance(ty, T.ArrayType):
             sub_range = self.node("DISubrange", {"count": ty.length})
             arr: dict[str, object] = {

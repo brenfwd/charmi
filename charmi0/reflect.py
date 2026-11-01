@@ -46,7 +46,7 @@ from . import types as T
 # the integer members ``MIN``, ``MAX``, ``BITS`` and ``signed``.
 MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kind_of", "fields", "variants", "decls",
                             "has", "child", "MIN", "MAX", "BITS", "signed", "copyable", "INF", "NAN", "EPSILON",
-                            "MIN_POSITIVE")
+                            "MIN_POSITIVE", "lanes")
 
 # The members spec 3.2 lists: what a parameter constrained by an interface
 # has besides the interface's members (spec 3.5 "Constraints"; the phase 5a
@@ -65,12 +65,17 @@ INT_MEMBERS: tuple[str, ...] = ("MIN", "MAX", "BITS", "signed")
 FLOAT_MEMBERS: tuple[str, ...] = ("INF", "NAN", "EPSILON", "MAX", "MIN_POSITIVE")
 FLOAT_ONLY_MEMBERS: tuple[str, ...] = ("INF", "NAN", "EPSILON", "MIN_POSITIVE")
 
+# The members whose answer is about a vector type (phase 5.3, spec 3.6):
+# ``T.lanes`` (``T.child`` is the lane type).
+VECTOR_MEMBERS: tuple[str, ...] = ("lanes",)
+
 # What each member gives (hovers, completion, messages).
 MEMBER_TYPES: dict[str, str] = {
     "linear": "bool", "view": "bool", "size": "usize", "align": "usize", "name": "[]u8",
     "kind_of": "TypeKind", "fields": "[]Field", "variants": "[]Variant", "decls": "[]Decl", "has": "fn([]u8) bool",
     "child": "type", "MIN": "comptime_int", "MAX": "comptime_int", "BITS": "comptime_int", "signed": "bool",
     "copyable": "bool", "INF": "float", "NAN": "float", "EPSILON": "float", "MIN_POSITIVE": "float",
+    "lanes": "usize",
 }
 
 # One line per member for hovers and completion (phase 5a adds the docs of
@@ -87,7 +92,7 @@ MEMBER_DOCS: dict[str, str] = {
     "decls": "the associated functions and constants",
     "has": "whether `T.name` or `x.name` resolves",
     "child": "the element of an array or slice, the target of a reference or raw pointer, the integer type of "
-             "a `Range`",
+             "a `Range`, the lane type of a vector",
     "MIN": "the smallest value of an integer type (`lo` of a `Range`)",
     "MAX": "the largest value of an integer type (`hi - 1` of a `Range`)",
     "BITS": "the width of an integer type in bits",
@@ -97,6 +102,7 @@ MEMBER_DOCS: dict[str, str] = {
     "NAN": "a quiet NaN of a float type (phase 5g)",
     "EPSILON": "the gap between 1.0 and the next float of a float type (phase 5g)",
     "MIN_POSITIVE": "the smallest positive normal value of a float type (phase 5g)",
+    "lanes": "the number of lanes of a `Vector(N, T)` (phase 5.3)",
 }
 
 
@@ -110,6 +116,8 @@ def child_type(t: T.Type) -> T.Type | None:
         return t.pointee
     if isinstance(t, T.RangeType):
         return t.base
+    if isinstance(t, T.VectorType):
+        return t.elem
     return None
 
 
@@ -164,13 +172,18 @@ def int_member(member: str, t: T.Type) -> object:
 # ``Group``, ``Span``, ``Ast(K)``; D-170), 4g ``Interface``, 4h ``Dyn``, 5c ``LinearDyn``.
 TYPE_KIND_NAMES: tuple[str, ...] = ("Bool", "Int", "Float", "Void", "Never", "Type", "ComptimeInt", "ComptimeFloat",
                                     "Range", "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union",
-                                    "Fn", "Code", "Interface", "Dyn", "LinearDyn")
+                                    "Fn", "Code", "Interface", "Dyn", "LinearDyn", "Vector")
 
 # ``kind.is_numeric()`` (spec 9.4) is true for these kinds.
 NUMERIC_KINDS: tuple[str, ...] = ("Int", "Float", "ComptimeInt", "ComptimeFloat", "Range")
 
 # The soft built-in type names of reflection.
-BUILTIN_TYPE_NAMES: tuple[str, ...] = ("TypeKind", "Field", "Variant", "Decl")
+BUILTIN_TYPE_NAMES: tuple[str, ...] = ("TypeKind", "Field", "Variant", "Decl", "TargetArch", "TargetOs")
+
+# The variants of the soft built-in enums of std.target (phase 5.3, spec
+# 3.6): ``targets.ARCH_VARIANTS`` / ``OS_VARIANTS``.
+TARGET_ARCH_NAMES: tuple[str, ...] = ("X86_64", "Aarch64")
+TARGET_OS_NAMES: tuple[str, ...] = ("Linux", "Macos", "Windows")
 
 # A function instance unrolls at most this many `comptime for` iterations in
 # all (D003 beyond; decisions D-156).
@@ -222,6 +235,8 @@ def kind_name(t: T.Type) -> str:
         return "LinearDyn"  # a `linear dyn I` (phase 5c, decisions D-235)
     if isinstance(t, T.DynType):
         return "Dyn"  # a `dyn I` view (phase 4h, decisions D-200)
+    if isinstance(t, T.VectorType):
+        return "Vector"  # `Vector(N, T)` (phase 5.3, spec 3.6); not numeric
     # `types.ErasedType` (a view's erased pointee in CIR) is no type of a value.
     return ""
 
@@ -257,6 +272,10 @@ class Builtins:
                                                   ("tag", T.USIZE)])
         self.decl = builtin_struct("Decl", [("name", name_ty), ("is_fn", T.BOOL), ("is_method", T.BOOL)])
         self.structural: dict[tuple, object] = {}
+        # std.target's `TargetArch` / `TargetOs` (phase 5.3): free enums
+        # with no `==` (D-078), tested with `match`.
+        self.target_arch = builtin_enum("TargetArch", TARGET_ARCH_NAMES)
+        self.target_os = builtin_enum("TargetOs", TARGET_OS_NAMES)
 
     def by_name(self, name: str) -> T.Type | None:
         if name == "TypeKind":
@@ -267,7 +286,19 @@ class Builtins:
             return self.variant
         if name == "Decl":
             return self.decl
+        if name == "TargetArch":
+            return self.target_arch
+        if name == "TargetOs":
+            return self.target_os
         return None
+
+
+def builtin_enum(name: str, variants: tuple[str, ...]) -> T.EnumType:
+    et = T.EnumType(name=name, tag_type=T.U8, exported=True, package_exported=True)
+    for vname in variants:
+        et.variants.append(T.EnumVariant(vname, None, None))
+    et.kind_complete = True
+    return et
 
 
 def builtin_struct(name: str, fields: list[tuple[str, T.Type]]) -> T.StructType:
@@ -505,6 +536,32 @@ OPTION_MEMBERS: tuple[str, ...] = ("is_some", "is_none", "map")
 RESULT_MEMBERS: tuple[str, ...] = ("is_ok", "is_err", "map", "map_err")
 POINTER_MEMBERS: tuple[str, ...] = ("add", "sub", "read", "write")
 SEQUENCE_MEMBERS: tuple[str, ...] = ("len", "ptr", "get", "slice")
+# Phase 5.3 (spec 3.6, decisions D-319): the built-in members of every vector
+# type (``V.splat``, ...) and of its values (``v.to_array()``, ...); the
+# lane-type-specific methods are listed by ``vector_value_members``.
+VECTOR_TYPE_MEMBERS: tuple[str, ...] = ("splat", "from_array", "load", "load_unchecked", "try_from", "Index")
+VECTOR_VALUE_MEMBERS: tuple[str, ...] = ("to_array", "get", "shuffle", "swizzle", "store", "store_unchecked",
+                                         "bit_cast")
+VECTOR_INT_MEMBERS: tuple[str, ...] = ("checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem",
+                                       "saturating_add", "saturating_sub", "saturating_mul", "shl_wrapping",
+                                       "shr_wrapping", "min", "max", "clamp", "count_ones", "leading_zeros",
+                                       "trailing_zeros", "byte_swap", "reverse_bits", "reduce_add_wrapping",
+                                       "reduce_mul_wrapping", "reduce_min", "reduce_max", "reduce_and", "reduce_or",
+                                       "reduce_xor", "truncate")
+VECTOR_FLOAT_MEMBERS: tuple[str, ...] = ("sqrt", "floor", "ceil", "trunc", "round", "round_even", "abs", "copysign",
+                                         "minimum", "maximum", "fma", "reduce_add", "reduce_mul", "reduce_minimum",
+                                         "reduce_maximum")
+VECTOR_MASK_MEMBERS: tuple[str, ...] = ("select", "all", "any", "count", "to_bits", "reduce_and", "reduce_or",
+                                        "reduce_xor")
+
+
+def vector_value_members(t: T.VectorType) -> tuple[str, ...]:
+    """The value methods of the vector type ``t`` (spec 3.6)."""
+    if isinstance(t.elem, T.IntType):
+        return VECTOR_VALUE_MEMBERS + VECTOR_INT_MEMBERS
+    if isinstance(t.elem, T.FloatType):
+        return VECTOR_VALUE_MEMBERS + VECTOR_FLOAT_MEMBERS
+    return VECTOR_VALUE_MEMBERS + VECTOR_MASK_MEMBERS
 
 
 def builtin_member_names(b: Builtins, t: T.Type) -> list[str]:
@@ -533,6 +590,9 @@ def builtin_member_names(b: Builtins, t: T.Type) -> list[str]:
         out.append("Index")  # `xs.Index` / `[N]T.Index` (decisions D-122)
     if isinstance(t, T.StructType) and t.closure is not None:
         out.append("call")
+    if isinstance(t, T.VectorType):
+        out.extend(VECTOR_TYPE_MEMBERS)
+        out.extend(vector_value_members(t))
     return out
 
 
@@ -609,8 +669,12 @@ def applies(member: str, t: T.Type) -> str:
     if member == "child":
         if child_type(t) is not None:
             return ""
-        return (f"`child` is the element of an array or slice, the target of a reference or raw pointer, or the "
-                f"integer type of a `Range`; `{t}` is {article_kind(t)}")
+        return (f"`child` is the element of an array or slice, the target of a reference or raw pointer, the "
+                f"integer type of a `Range` or the lane type of a vector; `{t}` is {article_kind(t)}")
+    if member == "lanes":
+        if isinstance(t, T.VectorType):
+            return ""
+        return f"`lanes` applies to vector types `Vector(N, T)`; `{t}` is {article_kind(t)}"
     if member in FLOAT_ONLY_MEMBERS:
         if isinstance(t, T.FloatType):
             return ""
@@ -655,7 +719,7 @@ def article_kind(t: T.Type) -> str:
              "Never": "`never`", "Type": "`type`", "ComptimeInt": "`comptime_int`",
              "ComptimeFloat": "`comptime_float`", "Range": "a `Range` type", "Pointer": "a raw pointer type",
              "Ref": "a reference type", "Slice": "a slice type", "Array": "an array type (it has `.len`)",
-             "Fn": "a function type"}
+             "Fn": "a function type", "Vector": "a vector type"}
     found = words.get(k)
     if found is None:
         return "a type"

@@ -1,0 +1,157 @@
+// Phase 5.3 review (spec 3.6; decisions D-329): a vector wider than 16 bytes
+// (or a mask of more than 16 lanes), alone or in a struct, crosses a call
+// through memory, so plain code and a `@target_features` function agree on
+// its lanes (one ymm register with AVX, two xmm halves without); the same
+// for a generic instance made from an AVX2 body and for a plain function it
+// calls.  `?Vector(8, f32)` keeps its payload 32-aligned (an array of two
+// read by AVX2 code); the float methods link libm themselves (no std.math
+// import); `try_from` f64 -> f32 keeps NaN as the scalar form does; a
+// repeated index array `[0] ** 4` is a constant shuffle; a closure written in
+// an AVX2 body and made at compile time is plain code; a `dyn` view of a type
+// with an AVX2 method is made in `unsafe` after `cpu_has`.  Every line is the
+// same whichever branch `cpu_has` takes.
+// expect-output:
+// twice: [2, 4, 6, 8, 10, 12, 14, 16]
+// struct: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0] 7
+// make: [9.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+// mask: 32 31
+// generic: 36
+// options: 16.0 0.0
+// libm: [2.0, 3.0, -3.0, 1.0] [2.0, 2.0, -2.0, 0.0] [1.0, 2.0, -3.0, 0.0] [2.0, 3.0, -2.0, 1.0] [1.0, 2.0, -2.0, 0.0] [7.0, 7.0, 7.0, 7.0]
+// try_from: Some(Vector(2, f32).from_array([NaN, NaN])) None None
+// swizzle: [5, 5, 5, 5] [6, 2, 6, 2]
+// closure: 3
+// dyn: 9
+import std.arch
+import std.io
+import std.str.fmt
+
+const V8 = Vector(8, i32)
+const F8 = Vector(8, f32)
+const S = struct { pub v: F8, pub k: u8 }
+
+@target_features("avx2")
+fn twice(v: V8) V8 { v +% v }
+
+fn twice_plain(v: V8) V8 { v +% v }
+
+@target_features("avx")
+fn scale(s: S) S { S { v: s.v * F8.splat(2.0), k: s.k } }
+
+@target_features("avx")
+fn make(x: f32) F8 { F8.from_array([x, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) }
+
+// A plain function an AVX2 body calls with a 32-lane mask.
+fn count32(m: Vector(32, bool)) u32 { m.count() }
+
+@target_features("avx2")
+fn eq_count(a: Vector(32, u8), b: Vector(32, u8)) u32 { count32(a == b) }
+
+fn lanes_sum(comptime N: usize, v: Vector(N, i32)) i32 { v.reduce_add_wrapping() }
+
+@target_features("avx2")
+fn generic_from_avx2(v: V8) i32 { lanes_sum(8, v) }  // the instance `lanes_sum(8).tf.avx2`
+
+@target_features("avx2")
+fn options(x: f32) (f32, f32) {
+    var arr: [2]?F8 = [None, Some(F8.splat(x))]
+    arr[0] = Some(F8.splat(0.0))
+    let a = arr[1] ?? F8.splat(-1.0)
+    let b = arr[0] ?? F8.splat(-1.0)
+    (a.reduce_add(), b.reduce_add())
+}
+
+fn libm(a: Vector(4, f32)) [6]Vector(4, f32) {
+    let three = Vector(4, f32).splat(3.0)
+    [
+        a.round(),
+        a.round_even(),
+        a.floor(),
+        a.ceil(),
+        a.trunc(),
+        a.fma(Vector(4, f32).splat(0.0), three) + Vector(4, f32).splat(4.0),
+    ]
+}
+
+@target_features("avx2")
+fn make_inc() fn(u32) u32 {
+    fn || (x: u32) u32 { x +% 1 }
+}
+
+const INC = make_inc()
+
+const Shape = interface {
+    fn area(self: &Self) u32
+}
+
+const Sq = struct {
+    pub side: u32,
+    @target_features("avx2")
+    pub fn area(self: &Sq) u32 { self.side *% self.side }
+}
+
+fn via_dyn(s: dyn &Shape) u32 { s.area() }
+
+fn go(env: &Env, w: dyn io.Writer) !void {
+    let n = env.args().len().truncate(i32)  // 1
+    let r = V8.from_array([1, 2, 3, 4, 5, 6, 7, 8]) *% V8.splat(n)
+    var t = V8.splat(0)
+    var s = S { v: F8.splat(1.0), k: 7 }
+    var m = F8.splat(0.0)
+    var counts: (u32, u32) = (0, 0)
+    var g: i32 = 0
+    var opts: (f32, f32) = (0.0, 0.0)
+    var area: u32 = 0
+    let q = Sq { side: 3 }
+    let a32 = Vector(32, u8).splat(4)
+    var b32 = a32
+    b32[5] = 0
+    if arch.cpu_has("avx2") {
+        // SAFETY: the CPU reported AVX2 (which implies AVX)
+        unsafe {
+            t = twice(r)
+            s = scale(s)
+            m = make(9.0)
+            counts = (eq_count(a32, a32), eq_count(a32, b32))
+            g = generic_from_avx2(r)
+            opts = options(2.0)
+            area = via_dyn(dyn Shape(&q))
+        }
+    } else {
+        t = twice_plain(r)
+        s = S { v: s.v * F8.splat(2.0), k: s.k }
+        m = F8.from_array([9.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+        counts = ((a32 == a32).count(), (a32 == b32).count())
+        g = lanes_sum(8, r)
+        opts = (16.0, 0.0)
+        area = 9
+    }
+    fmt("twice: {}\n", t).write_to(w)?
+    fmt("struct: {} {}\n", s.v, s.k).write_to(w)?
+    fmt("make: {}\n", m).write_to(w)?
+    fmt("mask: {} {}\n", counts.0, counts.1).write_to(w)?
+    fmt("generic: {}\n", g).write_to(w)?
+    fmt("options: {} {}\n", opts.0, opts.1).write_to(w)?
+    let l = libm(Vector(4, f32).from_array([1.5, 2.5, -2.5, 0.5]))
+    fmt("libm: {} {} {} {} {} {}\n", l[0], l[1], l[2], l[3], l[4], l[5]).write_to(w)?
+    const NAN: f64 = 0.0 / 0.0
+    let nan2 = Vector(2, f64).splat(NAN)
+    let tf = Vector(2, f32).try_from(nan2)
+    let ti = Vector(2, i32).try_from(nan2)
+    let tr = Vector(2, f32).try_from(Vector(2, f64).splat(0.1))  // rounds: None
+    fmt("try_from: {:?} {:?} {:?}\n", tf, ti, tr).write_to(w)?
+    let x4 = Vector(4, i32).from_array([5, 6, 7, 8])
+    let y4 = Vector(4, i32).from_array([1, 2, 3, 4])
+    fmt("swizzle: {} {}\n", x4.swizzle([0] ** 4), x4.shuffle(y4, [1, 5] ** 2)).write_to(w)?
+    fmt("closure: {}\n", INC(2)).write_to(w)?
+    fmt("dyn: {}\n", area).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    let out = env.stdout()
+    var o = out
+    let r = go(&env, dyn io.Writer(&mut o))
+    env.finish()
+    r
+}

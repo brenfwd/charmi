@@ -79,6 +79,7 @@ import sys
 from . import hir
 from . import macros as MC
 from . import mathfold as MF
+from . import simdfold as SF
 from . import types as T
 from . import lexer as LX
 from .diagnostics import Diagnostics, Label, Span
@@ -219,6 +220,15 @@ def quiet_nan(v: float) -> float:
     return f64_from_bits(f64_bits(v) | (1 << 51))
 
 
+# The std.arch / std.hint intrinsics the interpreter evaluates (phase 5.3,
+# D-326; `arch.cpu_has` is run-time only: C008), and the bytes each CRC
+# instruction folds.
+CT_ARCH_NAMES: tuple[str, ...] = ("hint.likely", "hint.unlikely", "hint.assume", "hint.unreachable",
+                                  "hint.prefetch_at", "x86.pshufb", "aarch64.tbl1", "x86.crc32c_u8",
+                                  "x86.crc32c_u16", "x86.crc32c_u32", "x86.crc32c_u64", "aarch64.crc32b",
+                                  "aarch64.crc32h", "aarch64.crc32w", "aarch64.crc32x")
+CT_CRC_BYTES: dict[str, int] = {"x86.crc32c_u8": 1, "x86.crc32c_u16": 2, "x86.crc32c_u32": 4, "x86.crc32c_u64": 8,
+                                "aarch64.crc32b": 1, "aarch64.crc32h": 2, "aarch64.crc32w": 4, "aarch64.crc32x": 8}
 MF_INT_NAMES: tuple[str, ...] = ("math.count_ones", "math.leading_zeros", "math.trailing_zeros", "math.byte_swap",
                                  "math.reverse_bits")
 MF_FLOAT_NAMES: tuple[str, ...] = ("float.sqrt", "float.floor", "float.ceil", "float.trunc", "float.round",
@@ -355,6 +365,20 @@ class VEnum(Value):
 
     def __repr__(self) -> str:
         return f"<enum {self.ty}.{self.variant} {self.payload!r}>"
+
+
+class VVector(Value):
+    """A ``Vector(N, T)`` value (spec 3.6; phase 5.3, decisions D-323):
+    ``ty`` the vector type, ``lanes`` a tuple of lane values (ints, floats
+    rounded to the lane type, bools).  Immutable: operations make new ones
+    (``charmi0/simdfold.py``), so copies share it."""
+
+    def __init__(self, ty: T.Type, lanes: tuple):
+        self.ty = ty
+        self.lanes = lanes
+
+    def __repr__(self) -> str:
+        return f"<vector {self.ty} {self.lanes!r}>"
 
 
 class VFn(Value):
@@ -884,6 +908,8 @@ class Evaluator:
             n = 0
             for el in ty.elems:
                 n += self.cells_of(el)
+        elif isinstance(ty, T.VectorType):
+            n = ty.lanes  # one cell per lane (phase 5.3)
         elif isinstance(ty, T.EnumType):
             best = 0
             for v in ty.variants:
@@ -2548,8 +2574,240 @@ class Evaluator:
             fty = e.ty
             assert isinstance(fty, T.FloatType)
             return MF.fold_float(e.name, vals, fty.bits)
+        if e.name in CT_ARCH_NAMES:
+            return self.ev_arch_intrinsic(e)
         return self.fail("C008", f"`{e.name}` is a run-time operation; it cannot be evaluated at compile time",
                          e.span, "not evaluable at compile time")
+
+    def ev_arch_intrinsic(self, e: hir.HIntrinsicCall) -> object:
+        """std.arch's instructions and std.hint at compile time (phase 5.3,
+        D-326): the instructions lane by lane (``simdfold.py``); a false
+        ``assume`` or a reached ``unreachable`` is C009 (spec 3.6)."""
+        vals: list = []
+        for a in e.args:
+            v = self.eval(a)
+            if self.flow != FLOW_NONE:
+                return VOID
+            vals.append(v)
+        name = e.name
+        if name == "hint.likely" or name == "hint.unlikely":
+            return vals[0]
+        if name == "hint.prefetch_at":
+            return VOID
+        if name == "hint.assume":
+            if vals[0] is True:
+                return VOID
+            return self.safety("`hint.assume` was given `false` at compile time", e.span, "assumption is false",
+                               help="a false assumption is undefined behavior at run time (spec 3.6)")
+        if name == "hint.unreachable":
+            return self.safety("`hint.unreachable` was reached at compile time", e.span, "reached",
+                               help="reaching it is undefined behavior at run time (spec 3.6)")
+        if name == "x86.pshufb" or name == "aarch64.tbl1":
+            a0 = vals[0]
+            b0 = vals[1]
+            assert isinstance(a0, VVector) and isinstance(b0, VVector)
+            if name == "x86.pshufb":
+                return VVector(e.ty, tuple(SF.pshufb(list(a0.lanes), list(b0.lanes))))
+            return VVector(e.ty, tuple(SF.tbl1(list(a0.lanes), list(b0.lanes))))
+        crc = vals[0]
+        x = vals[1]
+        assert isinstance(crc, int) and isinstance(x, int)
+        nbytes = CT_CRC_BYTES[name]
+        poly = SF.CRC32C_POLY if name.startswith("x86.") else SF.CRC32_POLY
+        return SF.crc_step(crc, x, nbytes, poly)
+
+    def ev_vector_op(self, e: hir.HVectorOp) -> object:
+        """A vector operation at compile time, lane by lane with the scalar
+        rules (spec 3.6; phase 5.3, decisions D-323; ``simdfold.py``).  A lane
+        index out of range is C009 (as an array index is); the unchecked
+        memory operations are evaluated like their checked forms after the
+        test, which unsafe code upheld."""
+        if e.op == "const":
+            assert isinstance(e.extra, VVector)
+            return e.extra
+        vals: list = []
+        for a in e.args:
+            v = self.eval(a)
+            if self.flow != FLOW_NONE:
+                return VOID
+            vals.append(v)
+        op = e.op
+        ty = e.ty
+        if op == "splat":
+            assert isinstance(ty, T.VectorType)
+            lanes0: list = []
+            k = 0
+            while k < ty.lanes:
+                lanes0.append(vals[0])
+                k += 1
+            return VVector(ty, tuple(lanes0))
+        if op == "from_array":
+            arr = vals[0]
+            assert isinstance(arr, VAgg)
+            return VVector(ty, tuple(arr.elems))
+        if op == "load" or op == "load_unchecked":
+            return self.vector_load(e, vals[0], vals[1])
+        if op == "store" or op == "store_unchecked":
+            return self.vector_store(e, vals[0], vals[1], vals[2])
+        v0 = vals[0]
+        assert isinstance(v0, VVector)
+        vt = v0.ty
+        assert isinstance(vt, T.VectorType)
+        elem = vt.elem
+        lanes = list(v0.lanes)
+        if op == "to_array":
+            return VAgg(ty, lanes)
+        if op == "extract" or op == "insert" or op == "get":
+            i = vals[1]
+            assert isinstance(i, int)
+            if op == "get":
+                if 0 <= i < vt.lanes:
+                    return VEnum(ty, T.SOME_VARIANT, lanes[i])
+                return VEnum(ty, T.NONE_VARIANT, None)
+            if not self.index_ok(i, vt.lanes, vt, e.site if e.site is not None else e.span):
+                return VOID
+            if op == "extract":
+                return lanes[i]
+            lanes[i] = vals[2]
+            return VVector(vt, tuple(lanes))
+        if op == "shl" or op == "shr":
+            amt = vals[1]
+            assert isinstance(amt, int) and isinstance(elem, T.IntType)
+            if amt < 0 or amt >= elem.bits:
+                return self.safety(f"shift amount {amt} is out of range for `{vt}` lanes", e.site, "invalid shift",
+                                   help="vector lanes shift by 0 to T.BITS - 1 (spec 3.6)")
+            amts: list = []
+            for _x in lanes:
+                amts.append(amt)
+            out = SF.lane_op(op, [lanes, amts], elem)
+            return VVector(vt, tuple(out or []))
+        others: list[list] = [lanes]
+        k2 = 1
+        while k2 < len(vals):
+            vk = vals[k2]
+            if isinstance(vk, VVector):
+                others.append(list(vk.lanes))
+            k2 += 1
+        if op in SF.CMP_NAMES:
+            out2 = SF.lane_op(op, others, elem)
+            return VVector(ty, tuple(out2 or []))
+        if op in ("checked_add", "checked_sub", "checked_mul"):
+            assert isinstance(elem, T.IntType)
+            if SF.overflows(op, others[0], others[1], elem):
+                return VEnum(ty, T.NONE_VARIANT, None)
+            stem = op[len("checked_"):]
+            out3 = SF.lane_op(stem + "_wrap", others, elem)
+            return VEnum(ty, T.SOME_VARIANT, VVector(vt, tuple(out3 or [])))
+        if op == "checked_div" or op == "checked_rem":
+            assert isinstance(elem, T.IntType)
+            if not SF.div_ok(others[0], others[1], elem):
+                return VEnum(ty, T.NONE_VARIANT, None)
+            out4 = SF.lane_op(op[len("checked_"):], others, elem)
+            return VEnum(ty, T.SOME_VARIANT, VVector(vt, tuple(out4 or [])))
+        if op == "select":
+            a = vals[1]
+            b = vals[2]
+            assert isinstance(a, VVector) and isinstance(b, VVector)
+            sel: list = []
+            k3 = 0
+            while k3 < len(lanes):
+                sel.append(a.lanes[k3] if lanes[k3] else b.lanes[k3])
+                k3 += 1
+            return VVector(ty, tuple(sel))
+        if op == "all":
+            return all(lanes)
+        if op == "any":
+            return any(lanes)
+        if op == "count":
+            n = 0
+            for x in lanes:
+                if x:
+                    n += 1
+            return n
+        if op == "to_bits":
+            return SF.to_bits(lanes)
+        if op == "shuffle" or op == "swizzle":
+            idx = e.extra
+            assert isinstance(idx, tuple)
+            second = others[1] if op == "shuffle" else lanes
+            return VVector(ty, tuple(SF.shuffle(lanes, second, idx)))
+        if op.startswith("reduce_"):
+            return SF.reduce(op, lanes, elem)
+        if op == "widen" or op == "truncate":
+            assert isinstance(ty, T.VectorType)
+            conv: list = []
+            for x in lanes:
+                if op == "widen":
+                    conv.append(SF.widen(x, elem, ty.elem))
+                else:
+                    dl = ty.elem
+                    assert isinstance(dl, T.IntType)
+                    conv.append(SF.truncate(x, dl))
+            return VVector(ty, tuple(conv))
+        if op == "try_from":
+            dst = T.variant_payload(ty, T.SOME_VARIANT)
+            assert isinstance(dst, T.VectorType)
+            conv2: list = []
+            for x in lanes:
+                r = SF.try_lane(x, elem, dst.elem)
+                if r is None:
+                    return VEnum(ty, T.NONE_VARIANT, None)
+                conv2.append(r)
+            return VEnum(ty, T.SOME_VARIANT, VVector(dst, tuple(conv2)))
+        if op == "bit_cast":
+            data = value_bytes(v0, vt)
+            return bytes_value(data, 0, ty)
+        out5 = SF.lane_op(op, others, elem)
+        if out5 is None:
+            return self.fail("C008", f"the vector operation `{op}` cannot be evaluated at compile time", e.span,
+                             "not evaluable at compile time")
+        return VVector(ty, tuple(out5))
+
+    def vector_load(self, e: hir.HVectorOp, xs: object, at: object) -> object:
+        assert isinstance(xs, VSlice) and isinstance(at, int)
+        vt = e.ty
+        if e.op == "load":
+            vt = T.variant_payload(e.ty, T.SOME_VARIANT)
+        assert isinstance(vt, T.VectorType)
+        if at + vt.lanes > xs.length:
+            if e.op == "load":
+                return VEnum(e.ty, T.NONE_VARIANT, None)
+            return self.safety(f"`load_unchecked` of {vt.lanes} lanes at {at} is out of bounds for a slice of "
+                               f"length {xs.length}", e.span, "out of bounds")
+        if not self.check_alive(xs.obj, e.span):
+            return VOID
+        lanes: list = []
+        k = 0
+        while k < vt.lanes:
+            x = self.read(xs.obj, xs.path + (xs.start + at + k,), e.span)
+            if self.flow != FLOW_NONE:
+                return VOID
+            lanes.append(x)
+            k += 1
+        v = VVector(vt, tuple(lanes))
+        if e.op == "load":
+            return VEnum(e.ty, T.SOME_VARIANT, v)
+        return v
+
+    def vector_store(self, e: hir.HVectorOp, v: object, xs: object, at: object) -> object:
+        assert isinstance(v, VVector) and isinstance(xs, VSlice) and isinstance(at, int)
+        n = len(v.lanes)
+        if at + n > xs.length:
+            if e.op == "store":
+                return False
+            return self.safety(f"`store_unchecked` of {n} lanes at {at} is out of bounds for a slice of length "
+                               f"{xs.length}", e.span, "out of bounds")
+        if not self.check_alive(xs.obj, e.span):
+            return VOID
+        k = 0
+        while k < n:
+            self.write(xs.obj, xs.path + (xs.start + at + k,), v.lanes[k], e.span)
+            if self.flow != FLOW_NONE:
+                return VOID
+            k += 1
+        if e.op == "store":
+            return True
+        return VOID
 
     def ev_meta_value(self, e: hir.HMetaValue) -> object:
         return e.value
@@ -3288,6 +3546,7 @@ EXPR_TABLE: dict = {
     hir.HMeta: Evaluator.ev_meta,
     hir.HMetaValue: Evaluator.ev_meta_value,
     hir.HIntrinsicCall: Evaluator.ev_intrinsic_call,
+    hir.HVectorOp: Evaluator.ev_vector_op,
 }
 
 META_TABLE: dict = {
@@ -3351,6 +3610,15 @@ def value_bytes(v: object, ty: T.Type) -> bytes:
         for x in v.elems:
             out.extend(value_bytes(x, ty.elem))
         return bytes(out)
+    if isinstance(ty, T.VectorType):
+        assert isinstance(v, VVector)
+        if ty.is_mask():
+            # Bit-packed (spec 3.6): lane k is bit k.
+            return SF.to_bits(list(v.lanes)).to_bytes(T.size_of(ty), "little")
+        out2 = bytearray()
+        for x in v.lanes:
+            out2.extend(value_bytes(x, ty.elem))
+        return bytes(out2)
     return b""
 
 
@@ -3376,6 +3644,21 @@ def bytes_value(data: bytes, offset: int, ty: T.Type) -> object:
             elems.append(bytes_value(data, offset + k * size, ty.elem))
             k += 1
         return VAgg(ty, elems)
+    if isinstance(ty, T.VectorType):
+        lanes: list = []
+        if ty.is_mask():
+            bits = int.from_bytes(data[offset:offset + T.size_of(ty)], "little")
+            k2 = 0
+            while k2 < ty.lanes:
+                lanes.append(((bits >> k2) & 1) == 1)
+                k2 += 1
+            return VVector(ty, tuple(lanes))
+        esize = T.lane_bits(ty) // 8
+        k3 = 0
+        while k3 < ty.lanes:
+            lanes.append(bytes_value(data, offset + k3 * esize, ty.elem))
+            k3 += 1
+        return VVector(ty, tuple(lanes))
     return VOID
 
 
@@ -3601,6 +3884,58 @@ def reaches_fn(v: object, only_behind_refs: bool) -> bool:
     return False
 
 
+def foreign_fn_in(v: object, ty: T.Type) -> object:
+    """The first function in the frozen value ``v`` of ``ty`` (a function
+    value in its aggregates and enum payloads, or the call of a closure type
+    in ``ty``) that is never emitted for this target (``foreign_target``,
+    D-325), else None (decisions D-329).  Iterative; each struct type and
+    static object walked once."""
+    seen: dict[int, bool] = {}
+    seen_enums: dict[int, bool] = {}
+    work: list = [v]
+    while len(work) > 0:
+        x = work.pop()
+        if isinstance(x, VFn):
+            if is_foreign_fn(x.func):
+                return x.func
+        elif isinstance(x, VAgg):
+            for el in x.elems:
+                if isinstance(el, Value):
+                    work.append(el)
+        elif isinstance(x, VEnum):
+            if isinstance(x.payload, Value):
+                work.append(x.payload)
+    tys: list[T.Type] = [ty]
+    while len(tys) > 0:
+        t = tys.pop()
+        if isinstance(t, T.StructType):
+            if t.uid in seen:
+                continue
+            seen[t.uid] = True
+            if t.closure is not None and t.closure.call is not None and is_foreign_fn(t.closure.call):
+                return t.closure.call
+            for f in t.fields:
+                tys.append(f.ty)
+        elif isinstance(t, T.TupleType):
+            for e in t.elems:
+                tys.append(e)
+        elif isinstance(t, T.ArrayType):
+            tys.append(t.elem)
+        elif isinstance(t, T.EnumType):
+            if id(t) in seen_enums:
+                continue
+            seen_enums[id(t)] = True
+            for var in t.variants:
+                if var.payload is not None:
+                    tys.append(var.payload)
+    return None
+
+
+def is_foreign_fn(func: object) -> bool:
+    """``func`` (an ``hir.HFunction``) is never emitted for this target."""
+    return isinstance(func, hir.HFunction) and func.foreign_target
+
+
 def has_fn_value(v: object) -> bool:
     """A frozen value holding a function value, directly or in the static
     data it refers to (static data cannot hold one yet: decisions D-140)."""
@@ -3652,6 +3987,9 @@ def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
         return hir.HFloatLit(ty, span, v)
     if isinstance(ty, T.BoolType):
         return hir.HBoolLit(ty, span, bool(v))
+    if isinstance(ty, T.VectorType):
+        assert isinstance(v, VVector)
+        return hir.HVectorOp(ty, span, "const", [], v, None)  # a vector constant (phase 5.3)
     if isinstance(ty, T.VoidType):
         return hir.HVoidLit(ty, span)
     if isinstance(ty, T.RawPtrType):
@@ -3809,6 +4147,10 @@ def write_image(buf: bytearray, relocs: list, off: int, v: object, ty: T.Type) -
         return
     if isinstance(ty, T.RawPtrType):
         return  # null (a frozen raw pointer is never anything else)
+    if isinstance(ty, T.VectorType):
+        data = value_bytes(v, ty)  # numeric lanes in order; a mask bit-packed (phase 5.3)
+        buf[off:off + len(data)] = data
+        return
     if isinstance(ty, T.ArrayType):
         assert isinstance(v, VAgg)
         stride = T.size_of(ty.elem)
@@ -4036,6 +4378,17 @@ def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int], ke
     if isinstance(ty, T.BoolType):
         out.append("true" if v else "false")
         return
+    if isinstance(ty, T.VectorType):
+        assert isinstance(v, VVector)
+        out.append("<")
+        first = True
+        for x in v.lanes:
+            if not first:
+                out.append(",")
+            first = False
+            canon_into(out, x, ty.elem, seen, keys)
+        out.append(">")
+        return
     if isinstance(ty, T.VoidType):
         out.append("{}")
         return
@@ -4187,6 +4540,14 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
         if v:
             return "true"
         return "false"
+    if isinstance(ty, T.VectorType) and isinstance(v, VVector):
+        lane_texts: list[str] = []
+        for x in v.lanes:
+            if len(lane_texts) == limit:
+                lane_texts.append("...")
+                break
+            lane_texts.append(disp(x, ty.elem, limit, budget, on_path))
+        return f"{ty}.from_array([" + ", ".join(lane_texts) + "])"
     if isinstance(ty, T.VoidType):
         return "{}"
     if isinstance(ty, T.RawPtrType):

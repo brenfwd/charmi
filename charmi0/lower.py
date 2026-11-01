@@ -87,6 +87,7 @@ is ``Function.callable_once`` and a place receiver of it is moved by the
 from __future__ import annotations
 
 from . import cir
+from . import comptime as CT
 from . import hir
 from . import types as T
 from .diagnostics import Diagnostics, Span
@@ -253,6 +254,8 @@ def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
     owner = hf.owner
     constructed = isinstance(owner, (T.StructType, T.EnumType)) and owner.constructed
     b.fn.is_pub = hf.is_pub and hf.instance_text == "" and hf.closure_of is None and not constructed
+    b.fn.target_features = list(hf.target_features)  # phase 5.3 (D-325)
+    b.fn.foreign_target = hf.foreign_target
     info = T.closure_info(hf.closure_of)
     if info is not None and info.self_kind == "value":
         b.fn.callable_once = True  # a linear closure's call (D-092)
@@ -286,6 +289,12 @@ def lower_for_checks(hf: hir.HFunction, frozen_result: bool) -> cir.Function:
 
 # ---------------------------------------------------------------------------
 # Helpers on HIR
+
+
+# The vector operations lowered as a test around an unchecked operation
+# (``Lowerer.vector_checked``, phase 5.3).
+VECTOR_CHECKED_OPS: tuple[str, ...] = ("checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem",
+                                       "try_from", "get", "load", "store")
 
 
 def _no_value(ty: T.Type) -> bool:
@@ -1135,6 +1144,8 @@ class FunctionLowerer:
             return self.lower_upcast(e)
         if isinstance(e, hir.HIntrinsicCall):
             return self.lower_intrinsic(e)
+        if isinstance(e, hir.HVectorOp):
+            return self.lower_vector(e)
         if isinstance(e, hir.HComptimeBuiltin):
             return self.lower_comptime_builtin(e)
         if isinstance(e, hir.HTypeValue) or isinstance(e, hir.HTypeExpr):
@@ -1784,6 +1795,12 @@ class FunctionLowerer:
             if isinstance(self.fn.operand_type(op), T.NeverType):
                 self.finish_pending(pending, e.span)
                 return self.dead_operand(e.ty)
+        if e.name == "hint.unreachable":
+            # `std.hint.unreachable()` (phase 5.3, D-326): the path ends.
+            self.finish_pending(pending, e.span)
+            self.b.terminate(cir.Unreachable(e.span, False, True))
+            self.start_dead_block()
+            return self.dead_operand(e.ty)
         if e.name == "mem.from_raw_parts" or e.name == "mem.from_raw_parts_mut":
             # A slice of a raw pointer and a length: no code of its own.
             out = self.rvalue_to_temp(cir.MakeSlice(e.ty, ops[0], cir.Const(0, T.USIZE), ops[1]), e.ty, e.span)
@@ -1794,6 +1811,138 @@ class FunctionLowerer:
         if _no_value(e.ty):
             return cir.Const(None, e.ty)
         return out
+
+    def lower_vector(self, e: hir.HVectorOp) -> cir.Operand:
+        """A vector operation (spec 3.6; phase 5.3, decisions D-319): its
+        operands left to right, then one ``cir.VectorOp``; the operations
+        with a ``?V`` / ``bool`` result are explicit control flow around an
+        unchecked one (``vector_checked``).  A lane index or shift amount
+        written in the source carries its obligation (``site``)."""
+        if e.op == "const":
+            assert isinstance(e.extra, CT.VVector)
+            return cir.Const(tuple(e.extra.lanes), e.ty, e.span)
+        pending = Pending()
+        ptys: list[T.Type] | None = None
+        if e.op == "load" or e.op == "load_unchecked":
+            ptys = [e.args[0].ty, T.USIZE]
+        elif e.op == "store" or e.op == "store_unchecked":
+            ptys = [e.args[0].ty, e.args[1].ty, T.USIZE]
+        raw = self.lower_args(e.args, ptys, [], True, pending)
+        ops: list[cir.Operand] = []
+        i = 0
+        while i < len(raw):
+            ops.append(self.stabilize(raw[i], e.args[i].span))
+            i += 1
+        self.finish_pending(pending, e.span)
+        for op in ops:
+            if isinstance(self.fn.operand_type(op), T.NeverType):
+                return self.dead_operand(e.ty)
+        site: cir.BoundsSite | cir.OpSite | None = None
+        if e.site is not None:
+            if e.op == "shl" or e.op == "shr":
+                site = cir.OpSite(e.site, "<<" if e.op == "shl" else ">>")
+            else:
+                site = cir.BoundsSite(e.site, "a vector lane")
+        if e.op in VECTOR_CHECKED_OPS:
+            return self.vector_checked(e, ops)
+        out = self.rvalue_to_temp(cir.VectorOp(e.op, e.ty, tuple(ops), e.extra, site), e.ty, e.span)
+        if _no_value(e.ty):
+            return cir.Const(None, e.ty)
+        return out
+
+    def vector_checked(self, e: hir.HVectorOp, ops: list[cir.Operand]) -> cir.Operand:
+        """The vector operations with a ``?V`` (``checked_*``, ``try_from``,
+        ``load``, ``get``) or ``bool`` (``store``) result: a test, then the
+        unchecked operation only where it is defined (D-319)."""
+        sp = e.span
+        op = e.op
+        if op == "checked_add" or op == "checked_sub" or op == "checked_mul":
+            stem = op[len("checked_"):]
+            vt = self.fn.operand_type(ops[0])
+            ovf = self.rvalue_to_temp(cir.VectorOp("overflows_" + stem, T.BOOL, (ops[0], ops[1])), T.BOOL, sp)
+
+            def wrapped() -> cir.Operand:
+                return self.rvalue_to_temp(cir.VectorOp(stem + "_wrap", vt, (ops[0], ops[1])), vt, sp)
+
+            return self.option_result(e.ty, ovf, wrapped, sp)
+        if op == "checked_div" or op == "checked_rem":
+            vt2 = self.fn.operand_type(ops[0])
+            ok = self.rvalue_to_temp(cir.VectorOp("div_ok", T.BOOL, (ops[0], ops[1])), T.BOOL, sp)
+            bad = self.rvalue_to_temp(cir.UnOp("not", ok, T.BOOL), T.BOOL, sp)
+            name = op[len("checked_"):]
+
+            def quotient() -> cir.Operand:
+                return self.rvalue_to_temp(cir.VectorOp(name, vt2, (ops[0], ops[1])), vt2, sp)
+
+            return self.option_result(e.ty, bad, quotient, sp)
+        if op == "try_from":
+            dst = T.variant_payload(e.ty, T.SOME_VARIANT)
+            assert isinstance(dst, T.VectorType)
+            ok2 = self.rvalue_to_temp(cir.VectorOp("convert_ok", T.BOOL, (ops[0],), dst.elem), T.BOOL, sp)
+            bad2 = self.rvalue_to_temp(cir.UnOp("not", ok2, T.BOOL), T.BOOL, sp)
+
+            def converted() -> cir.Operand:
+                return self.rvalue_to_temp(cir.VectorOp("convert", dst, (ops[0],)), dst, sp)
+
+            return self.option_result(e.ty, bad2, converted, sp)
+        if op == "get":
+            vt3 = self.fn.operand_type(ops[0])
+            assert isinstance(vt3, T.VectorType)
+            bad3 = self.rvalue_to_temp(cir.BinOp("ge", ops[1], cir.Const(vt3.lanes, T.USIZE), T.USIZE), T.BOOL, sp)
+            elem = vt3.elem
+
+            def lane() -> cir.Operand:
+                return self.rvalue_to_temp(cir.VectorOp("extract", elem, (ops[0], ops[1])), elem, sp)
+
+            return self.option_result(e.ty, bad3, lane, sp)
+        # `V.load(xs, at)` / `v.store(xs, at)`: in bounds iff `N <= len` and
+        # `at <= len - N`, a test that cannot overflow (spec 3.6).
+        vt4: T.Type = e.ty
+        sl = ops[0]
+        at = ops[1]
+        if op == "store":
+            vt4 = self.fn.operand_type(ops[0])
+            sl = ops[1]
+            at = ops[2]
+        assert isinstance(vt4, (T.VectorType, T.EnumType))
+        lanes = 0
+        if isinstance(vt4, T.VectorType):
+            lanes = vt4.lanes
+        else:
+            pl = T.variant_payload(vt4, T.SOME_VARIANT)
+            assert isinstance(pl, T.VectorType)
+            lanes = pl.lanes
+        sl_local = self.operand_to_temp_local(sl, sp)
+        length = cir.Copy(cir.Place(sl_local).field(1, "len"))
+        short = self.rvalue_to_temp(cir.BinOp("lt", length, cir.Const(lanes, T.USIZE), T.USIZE), T.BOOL, sp)
+        room = self.rvalue_to_temp(cir.BinOp("sub", length, cir.Const(lanes, T.USIZE), T.USIZE), T.USIZE, sp)
+        past = self.rvalue_to_temp(cir.BinOp("gt", at, room, T.USIZE), T.BOOL, sp)
+        bad4 = self.rvalue_to_temp(cir.BinOp("or", short, past, T.BOOL), T.BOOL, sp)
+        slice_op = self.use_place(cir.Place(sl_local))
+        if op == "load":
+            pv = T.variant_payload(e.ty, T.SOME_VARIANT)
+            assert isinstance(pv, T.VectorType)
+
+            def loaded() -> cir.Operand:
+                return self.rvalue_to_temp(cir.VectorOp("load_unchecked", pv, (slice_op, at)), pv, sp)
+
+            return self.option_result(e.ty, bad4, loaded, sp)
+        result = self.new_temp(T.BOOL, sp)
+        ok_bb = self.b.new_block()
+        bad_bb = self.b.new_block()
+        join = self.b.new_block()
+        join.merge_span = sp
+        self.b.terminate(cir.Branch(bad4, bad_bb, ok_bb, sp))
+        self.b.switch_to(ok_bb)
+        self.emit(cir.Assign(cir.Place(self.new_temp(T.VOID, sp)),
+                             cir.VectorOp("store_unchecked", T.VOID, (ops[0], slice_op, at)), sp))
+        self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Const(1, T.BOOL)), sp))
+        self.goto(join, sp)
+        self.b.switch_to(bad_bb)
+        self.emit(cir.Assign(cir.Place(result), cir.Use(cir.Const(0, T.BOOL)), sp))
+        self.goto(join, sp)
+        self.b.switch_to(join)
+        return cir.Copy(cir.Place(result))
 
     def lower_upcast(self, e: hir.HUpcast) -> cir.Operand:
         dt = e.view.ty
@@ -2628,6 +2777,12 @@ class FunctionLowerer:
         return cir.Const(None, T.VOID)
 
     def lower_if(self, e: hir.HIf) -> cir.Operand:
+        if e.dead_then:
+            # `if arch.cpu_has(<another architecture's feature>)`: the
+            # constant `false`, so only the `else` side exists (D-325).
+            if e.else_ is None:
+                return cir.Const(None, T.VOID)
+            return self.lower_operand(e.else_)
         cond = self.lower_operand(e.cond)
         result: int | None = None
         if not _no_value(e.ty):

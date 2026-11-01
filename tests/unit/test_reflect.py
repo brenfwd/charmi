@@ -97,6 +97,7 @@ def sample_types() -> dict[type, tuple[T.Type, str]]:
         T.InterfaceType: (T.InterfaceType(name="Writer"), "Interface"),
         T.DynType: (T.DynType(T.InterfaceType(name="Writer"), True), "Dyn"),
         T.LinearDynType: (T.LinearDynType(T.InterfaceType(name="Task")), "LinearDyn"),
+        T.VectorType: (T.VectorType(4, T.F32), "Vector"),
         T.ErasedType: (T.ErasedType(T.InterfaceType(name="Writer")), ""),
     }
 
@@ -125,7 +126,7 @@ class TypeKindTests(unittest.TestCase):
         self.assertEqual(list(reflect.TYPE_KIND_NAMES),
                          ["Bool", "Int", "Float", "Void", "Never", "Type", "ComptimeInt", "ComptimeFloat", "Range",
                           "Pointer", "Ref", "Slice", "Array", "Tuple", "Struct", "Enum", "Union", "Fn", "Code",
-                          "Interface", "Dyn", "LinearDyn"])
+                          "Interface", "Dyn", "LinearDyn", "Vector"])
 
     def test_is_numeric(self):
         numeric = []

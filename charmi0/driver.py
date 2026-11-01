@@ -100,7 +100,7 @@ class Options:
                  search_paths: list[str] | None = None, manifest: object = None, entry_main: bool = True,
                  main_stack: int | None = None, emit_deps_path: str | None = None, embed_cache: object = None,
                  tests: bool = False, test_runner: bool = False, test_scope: str = "file",
-                 test_files: list[str] | None = None):
+                 test_files: list[str] | None = None, target_info: object = None):
         self.opt_level = opt_level
         self.debug = debug
         self.target_triple = target_triple
@@ -121,10 +121,25 @@ class Options:
         # `--leak-check` (phase 5f, D-255): None takes `[build] leak_check`
         # of charmi.toml (off without it).
         self.leak_check: bool | None = None
+        # The build target (phase 5.3, decisions D-324): a
+        # `targets.TargetInfo` resolved from `--target` / `--cpu` /
+        # `--target-features` once, before resolve; None: the default
+        # (`target_of`), resolved when sema starts.
+        self.target_info = target_info
+
+    def target(self) -> "targets.TargetInfo":
+        """The resolved build target (the default one -- host triple or
+        ``target_triple``, generic CPU -- when none was given)."""
+        from . import targets
+        if self.target_info is None:
+            self.target_info = targets.resolve_target(self.target_triple, None, None)
+        assert isinstance(self.target_info, targets.TargetInfo)
+        return self.target_info
 
     def codegen_options(self, main_stack: int = DEFAULT_MAIN_STACK) -> "codegen.Options":
         from . import codegen  # imported by the build paths only (phase 5i, D-285)
-        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack)
+        return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack,
+                               self.target())
 
 
 class Result:
@@ -144,6 +159,7 @@ class Result:
         self.embeds: object = None  # embed.EmbedSession of sema (phase 4d): every file `@embed_file` asked for
         self.program: cir.Program | None = None
         self.ir_text: str | None = None
+        self.needs_libm = False  # the IR uses an intrinsic LLVM may expand into libm calls (D-329)
         self.object_code: bytes | None = None
         self.exe_path: str | None = None
         self.callgraph: object = None  # callgraph.CallGraph (P006 checked)
@@ -311,7 +327,14 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         mode = None
         if opts.tests:
             mode = sema.TestMode(test_roots(res.scope, opts.test_scope), opts.test_runner)
-        res.hprog = sema.check(res.module, res.scope, diags, res.embeds, mode, choose_leak_check(res, opts))
+        from . import targets
+        try:
+            tinfo = opts.target()
+        except targets.TargetError as exc:
+            diags.error("D002", f"unsupported target: {exc}", None)
+            return
+        res.hprog = sema.check(res.module, res.scope, diags, res.embeds, mode, choose_leak_check(res, opts),
+                               tinfo)
     elif stage == "lower":
         from . import lower
         res.program = lower.lower_program(res.hprog, diags)
@@ -333,6 +356,7 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         cg = opts.codegen_options(res.main_stack)
         phases.begin("cg_irbuild")
         res.ir_text = codegen.generate(res.program, cg)
+        res.needs_libm = needs_libm(res.ir_text)
         phases.end()
         raw: dict[str, int] = {}
         phases.begin("cg_emit")
@@ -349,7 +373,10 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             res.stack_bound = callgraph.check_stack_bounds(g, res.frame_sizes, entry, res.main_stack,
                                                            res.main_stack_how, diags)
     elif stage == "link":
-        if link(res.object_code, opts.output, res.program.link_libs, opts.target_triple, diags):
+        libs = list(res.program.link_libs)
+        if "m" not in libs and res.needs_libm:
+            libs.append("m")
+        if link(res.object_code, opts.output, libs, opts.target_triple, diags):
             res.exe_path = opts.output
     else:
         raise ValueError(f"unknown stage {stage!r}")
@@ -590,6 +617,7 @@ def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
     res = copy.copy(front.res)
     res.ok = False
     res.ir_text = None
+    res.needs_libm = False
     res.object_code = None
     res.exe_path = None
     res.frame_sizes = {}
@@ -780,6 +808,22 @@ def linker_command() -> list[str]:
     if shutil.which("clang") is not None:
         return ["clang"]
     return ["cc"]
+
+
+# LLVM intrinsics that the backend may expand into libm calls (`roundf`,
+# `fmaf`, `floor`, ...) when the CPU has no instruction for them: a float
+# vector method needs no import (spec 3.6), so the driver links libm itself
+# when the program uses one (decisions D-329).
+LIBM_INTRINSICS = ("floor", "ceil", "trunc", "round", "roundeven", "fma", "rint", "nearbyint")
+
+
+def needs_libm(ir_text: str) -> bool:
+    """llvmlite spells the declarations `@"llvm.round.v4f32"`, LLVM's printer
+    `@llvm.round.v4f32`."""
+    for name in LIBM_INTRINSICS:
+        if "@\"llvm." + name + "." in ir_text or "@llvm." + name + "." in ir_text:
+            return True
+    return False
 
 
 def link(object_code: bytes, output: str, libs: list[str], triple: str | None,

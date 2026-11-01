@@ -272,6 +272,13 @@ class HFunction:
     # name as written (``adds``; "" for every other function), ``name`` the
     # display name ``test "adds"``, ``symbol`` ``charmi:test:<module>:<k>``.
     test_name: str = ""
+    # Phase 5.3 (spec 3.6, decisions D-325): the features the function is
+    # compiled with on top of the build's (its `@target_features`, or the
+    # caller's a generic instance inherited; closed under implication),
+    # and ``foreign_target``: one of them belongs to another architecture,
+    # so the function is checked but never emitted.
+    target_features: list[str] = field(default_factory=list)
+    foreign_target: bool = False
 
     def __repr__(self) -> str:
         return f"<fn {self.name}>"
@@ -836,6 +843,28 @@ class HIntrinsicCall(HExpr):
 
 
 @dataclass(eq=False)
+class HVectorOp(HExpr):
+    """A ``Vector(N, T)`` operation (spec 3.6; phase 5.3, decisions D-319):
+    every lane-wise operator, method, conversion, lane read / write and
+    memory access of a vector is one of these, ``op`` naming it (the table
+    ``sema.VECTOR_OPS``; ``docs/internals.md`` "Vectors").  ``args`` are
+    evaluated left to right; ``extra`` holds what is fixed at compile time:
+    the ``tuple[int, ...]`` lane indices of "shuffle" / "swizzle", the
+    frozen ``comptime.VVector`` of "const".  ``site`` is where a no-panic
+    obligation was written: the index of "extract" / "insert" (P005, the
+    lane count is the length) and the operator of "shl" / "shr" (P004 on
+    the scalar amount); None for every other operation.  Lowered to
+    ``cir.VectorOp`` (the ``?V`` / ``bool`` results through explicit
+    control flow); the interpreter evaluates every op but none of the
+    unchecked memory ones (``charmi0/simdfold.py``)."""
+
+    op: str
+    args: list[HExpr]
+    extra: object = None
+    site: "Span | None" = None
+
+
+@dataclass(eq=False)
 class HMetaValue(HExpr):
     """A frozen code value (a ``Tokens``, ``Token``, ``Group``, ``Span`` or
     ``Ast(K)``; a ``macros`` object) used in comptime code -- a constant or
@@ -1267,6 +1296,11 @@ class HIf(HExpr):
     then: HBlock
     else_: "HBlock | HIf | None"
     if_span: Span
+    # Phase 5.3 (decisions D-325): the condition is a `std.arch.cpu_has` of
+    # another architecture's feature, the constant `false`: only the `else`
+    # side is lowered (the `then` side was checked, and may call that
+    # architecture's `@target_features` functions).
+    dead_then: bool = False
 
 
 @dataclass(eq=False)
@@ -1643,6 +1677,8 @@ def expr_children(e: HExpr) -> list[HExpr]:
         return [e.expr]
     if isinstance(e, HCheckedArith):
         return [e.lhs, e.rhs]
+    if isinstance(e, HVectorOp) or isinstance(e, HIntrinsicCall):
+        return list(e.args)
     if isinstance(e, HIntOp):
         return list(e.args)
     if isinstance(e, HComptimeBuiltin):

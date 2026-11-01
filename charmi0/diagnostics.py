@@ -237,6 +237,17 @@ ERROR_CODES: dict[str, str] = {
     "T037": "a test takes no parameter, `env: Env`, `alloc: Allocator` or both",
     "T038": "misplaced or malformed `errdefer`",
     "T039": "misplaced or malformed `@satisfies`",
+    # Phase 5.3 (spec 3.6; decisions D-320): vectors and target features.
+    "T040": "invalid vector shape or lane type",
+    "T041": "a vector mask used as a condition",
+    "T042": "`not` / `and` / `or` applied to a vector mask",
+    "T043": "`for` or `match` over a vector",
+    "T044": "vector shuffle index out of range or not known at compile time",
+    "T045": "call needs a target feature the caller is not compiled with",
+    "T046": "unknown target feature name",
+    "T047": "misplaced or malformed `@target_features`",
+    "T048": "a vector lane has no address",
+    "T049": "a vector in an `extern \"c\"` signature or a `@repr(c)` struct",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

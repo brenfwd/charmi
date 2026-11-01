@@ -35,7 +35,11 @@ source text
       # (`charmi0 test` of a package or of std; N013 at the first line of a
       # shadowed one); implicit -- module paths loaded when they exist
       # (std.testing for the test runner)
-  sema.check(module: ast.Module, scope, diags, embeds=None, tests=None) -> hir.HProgram   # every module of scope.graph; uses patterns.py
+  sema.check(module: ast.Module, scope, diags, embeds=None, tests=None, leak_check=False,
+             target=None) -> hir.HProgram   # every module of scope.graph; uses patterns.py
+      # phase 5.3 (D-324): target -- the build's targets.TargetInfo (None:
+      # targets.default_target(), the host triple and generic CPU, as the
+      # language server uses), read by std.target, @target_features, cpu_has
       # phase 5a (D-210..D-215): tests -- a sema.TestMode (the test-root
       # modules, whether to generate the runner) or None (`build` / `run`:
       # no test body is even name-resolved); the checked tests are
@@ -217,6 +221,11 @@ emitted. The **line** of the primary span is part of the test contract
 | T013 (no `main`, review 5a) | driver (`report_no_main`, before codegen) | `build` / `run` (an output executable) of an entry module without `main`: the module's first `test "name"` (help: `charmi0 test FILE`), else offset 0 of the file (D-219) |
 | T013 (`main` forms, phase 5f) | sema (`Checker.check_main`; `build_env_start` for an inferred set) | `main`'s name: one note per problem -- `&Env` / `&mut Env`, two parameters, a program's own `Env`, `i32` with an `Env`, a result other than `void` / `!void` / `E!void`, `unsafe`, not `pub` -- and a help naming `pub fn main() i32`, `pub fn main() void`, `pub fn main(env: Env) !void`; an error variant of `main` with a linear payload (also once an inferred set is resolved, D-255) |
 | T037 (phase 5f) | sema (`Checker.check_test_params`, after the sets) | the parameter list of a test that takes anything but none, `env: Env`, `alloc: Allocator` or both (D-262) |
+| T040 (phase 5.3) | sema (`eval_vector_type`, `types.vector_shape_error`) | the `Vector(..)` call: the rule it breaks in the message and help (D-320) |
+| T041 / T042 / T043 (phase 5.3) | sema (`cond_value`; `check_for`, `check_match`) | the mask condition / the `not` `and` `or` operator / the `for` or `match` head, help `.all()` `.any()`, `~ & \|`, `to_array()` (D-320) |
+| T044 (phase 5.3) | sema (`check_vector_method`: `shuffle` / `swizzle`) | the offending index (or the non-constant index array), the lane count in the message (D-320) |
+| T045 / T046 / T047 (phase 5.3) | sema (`callee_features_ok`, `table_features_ok`, `foreign_value_ok`, `Checker.fn_target_features`, `unknown_feature`, `target_features_attr_ok`, `check_attrs`, `check_main`) | the call, fn value, `dyn` conversion or use of a comptime value / the feature-name string / the attribute (D-320, D-325, D-329) |
+| T048 / T049 (phase 5.3) | sema (`check_borrow`; `check_ffi_type`) | the `&v[i]` / the vector type in the extern signature (D-320) |
 | T038 (phase 5.1) | sema (`BodyChecker.check_errdefer`, `errdefer_exit_error`) | the operand of an `errdefer` that is not a call; the `?` / `try` / `return` / `break` / `continue` that would leave its call (label at the `errdefer`); the `errdefer` keyword in a `defer` body, another errdefer's call, a `comptime` block, or a function returning neither `E!T` nor `?T` (D-290) |
 | L006 (`errdefer`) | sema (`check_errdefer`) | the call of an `errdefer` whose result is linear, once (not per copy), label at the `errdefer` (D-290) |
 | T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
@@ -1422,6 +1431,49 @@ resolve can reject them with a helpful N009.
   interpreter evaluates them (`comptime.ev_intrinsic_call` ->
   `charmi0/mathfold.py`).
 
+### Phase 5.3: vectors and target features (D-319..D-328)
+
+* **Types.**  `types.VectorType(lanes, elem)` (frozen, structural; `is_vector`,
+  `vector_shape_error(n, elem)` -> the T040 rule text or "", `lane_bits`) with
+  an explicit `layout_of` rule (numeric N·size, masks ceil(N/8)).
+  `sema.is_vector_ctor` recognizes `Vector(N, T)` where no user declaration
+  shadows it, `eval_vector_type` evaluates it in type and comptime-value
+  positions.  reflect.py: `T.lanes` (`VECTOR_MEMBERS`), `TypeKind.Vector`
+  (last, not numeric), the value-member tables (`vector_value_members`).
+* **Expressions.**  Every vector operation is one `hir.HVectorOp(ty, span, op,
+  args, extra, site)` (`BodyChecker.vec_op`): operators from `binary_op`
+  (`vector_binary`, `vector_shift`, `vec_mismatch`), `check_unary`, lane reads
+  from `check_index` (`check_vector_index`, site = the index span for P005),
+  lane writes from `check_assign` (`check_lane_assign`), methods from
+  `check_method_call` (`check_vector_method`; arity table `VEC_METHOD_ARGS`),
+  associated functions from `check_assoc_call` (`check_vector_assoc`), `as`
+  from `check_cast_value` (`vector_cast`; the scalar path is
+  `check_scalar_cast`).  Conditions (`cond_value`) give T041 / T042, `for` /
+  `match` T043, `&v[i]` T048 (`check_borrow`), FFI types T049
+  (`check_ffi_type`).  A constant vector is `HVectorOp("const", extra=lanes)`.
+* **Target features.**  `Checker.target` is the build's `TargetInfo`.
+  `fn_target_features(sym)` validates `@target_features` once (T046 / T047;
+  `FnSymbol.tf_names`, `tf_foreign`); `fn_extra_features` is what codegen
+  adds.  `BodyChecker.features` is the set the body is compiled with,
+  `callee_features_ok` the call rule (U001 / T045; a fn value always needs
+  `unsafe`, D-329), `table_features_ok` the same for the methods a `dyn` /
+  `linear dyn` conversion puts in a function table, `Checker.foreign_value_ok`
+  (from `value_hir`) T045 for a comptime value holding a function never
+  emitted (`comptime.foreign_fn_in`), `inherit_features` the set a generic
+  instance made here inherits (closures do not: they are fn values, D-329;
+  `check_main` refuses the attribute on `main`, T047)
+  (`FnSymbol.inherited_features`; `instantiate(.., features)` keys and
+  suffixes the instance `.tf.<minimal set>`).  `dead_foreign` counts the
+  enclosing untaken target regions (an `if` whose condition is a
+  `foreign_false` `cpu_has`, a `match target.arch` arm not taken; such an
+  `if` gets `HIf.dead_then`).  `check_fn_body` sets
+  `HFunction.target_features` / `foreign_target`.
+* **Typed intrinsics** (`TYPED_INTRINSICS`: std.target, std.arch, std.hint):
+  declared with real types (`declare_typed_intrinsic`), checked by
+  `check_typed_intrinsic`; target facts fold to literals / `HMakeEnum` of
+  the built-in `TargetArch` / `TargetOs`; a run-time `cpu_has` is
+  `HIntrinsicCall("arch.cpu_has", [feature index])`.
+
 ### Phase 5c: `linear dyn I` (D-235..D-238)
 
 * `types.LinearDynType(iface, alloc)`: compared by interface only;
@@ -1872,6 +1924,19 @@ resolve can reject them with a helpful N009.
   `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
   protocol that every lowered function is run through.
 
+### Vectors (phase 5.3, D-319)
+
+`lower_vector` turns an `HVectorOp` into `cir.VectorOp(op, ty, args, extra,
+site)` (an `Rvalue` beside `Intrinsic`; the checkers treat both alike).  The
+ops in `VECTOR_CHECKED_OPS` are lowered as control flow by
+`vector_checked`: `load` / `store` test `at + N <= len` without overflow,
+`checked_*` branch on `overflows_<op>` / `div_ok` / `convert_ok` and build
+the `?V` (`option_result`), `get` tests the index.  A lane write is
+`place = insert(place, i, x)`.  An `HIf` with `dead_then` lowers only its
+`else`; `hint.unreachable` is `cir.Unreachable(span, False, hint=True)`.
+`Function.target_features` / `foreign_target` are copied from the
+`HFunction`.
+
 ### Run-time intrinsics and slice reborrows (phase 5b, D-220, D-222)
 
 * `HIntrinsicCall` lowers its arguments like call arguments (`lower_args`)
@@ -2258,6 +2323,14 @@ showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
 count of those left out, the last `PATH_TAIL_STEPS`); P006 caps its cycle
 the same way.
 
+### Vectors in the checkers (phase 5.3, D-319, D-326)
+
+linearity, borrow and callgraph treat `cir.VectorOp` as `cir.Intrinsic`
+(operands are reads).  ranges.py gives vector values no interval and checks
+two obligations in `check_vector_op`: P005 for a lane index (`BoundsSite`)
+and P004 for a scalar shift amount (`OpSite`).  linearity's terminator check
+accepts an `Unreachable` with `hint` (the `unsafe` `hint.unreachable`).
+
 ### Phase 5f in the borrow checker (D-264)
 
 `BorrowChecker.call_stores` stores a loan of a place that owns raw memory
@@ -2561,7 +2634,9 @@ answer.  Only top-level answers are stored: an inner False may be partial
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
   (default host; only little-endian targets with 64-bit pointers, else
   D002, decisions D-052, D-144), `emit_llvm_path`, `debug` (`-g`),
-  `main_stack` (bytes, D-129, D-131).
+  `main_stack` (bytes, D-129, D-131), `target` (phase 5.3, D-324: the
+  build's `targets.TargetInfo`; `create_target_machine` passes its
+  `llvm_cpu` / `llvm_features`; None is the generic CPU).
 * Float constants: a NaN is written as the hex of the double that holds it
   (`ir.FormattedConstant`), so an f32 signalling NaN (its payload at the
   top of the double's mantissa, `comptime.f32_from_bits`) keeps its bits
@@ -2605,6 +2680,42 @@ result.  `float.*` map to `llvm.sqrt`, `floor`, `ceil`, `trunc`, `round`,
 `roundeven`, `fabs`, `copysign`, `minimum`, `maximum`, `fma` at `.f32` /
 `.f64`, with no fast-math flags.  `cast` also emits `fptosi` / `fptoui` for
 a float-to-integer `Cast` (only lowered after a range test).
+
+### Vectors and target features (phase 5.3, D-319, D-325..D-327)
+
+* `mem_type(VectorType)` is `ir.VectorType` (`<N x i1>` for masks).
+  `FnCodegen.vector_op` emits every `VectorOp`: lane-wise instructions,
+  `vec_reduction` (`llvm.vector.reduce.*`; float add / mul start at `-0.0` /
+  `1.0`, no `reassoc`), `vec_saturating_mul`, `vec_convert` /
+  `vec_convert_ok`, `shufflevector` with constant masks, loads and stores
+  through `vec_elem_ptr` / `byte_gep` with the element's alignment.  The
+  lifted math uses `VEC_FLOAT_INTRINSICS` / `vector_suffix` (`.v4f32`).
+  `vector_constant` writes a `Const` whose value is a lane tuple.
+* `FeatureAttributes` (a subclass of the frame-size attributes) adds
+  `"target-features"="+a,+b,..."` (`targets.fn_features_attr`) to a function
+  with `target_features`; `emitted_program` skips `foreign_target` functions
+  (a function-table slot for one is null: sema allows such a table only in
+  code that is not lowered, D-329).
+* `by_pointer(ty)` (D-329): a parameter or result holding a vector wider
+  than 16 bytes (a mask of more than 16 lanes), directly or in a struct /
+  tuple / array field (`holds_wide_vector`), crosses a Charmi call through a
+  pointer like a large aggregate (`arg_address` spills a first-class value),
+  because its register convention depends on the CPU features.  An enum's
+  payload unit past `i128` is `<k x i64>` (LLVM aligns it to its size, as
+  `layout_of` does).  With `-g` a mask is an unsigned integer of its bytes.
+* The driver links libm (`needs_libm`) when the IR declares an intrinsic
+  LLVM may expand into libm calls (`llvm.round.*`, `llvm.fma.*`, ...).
+* `arch_intrinsic` emits std.arch's intrinsics (`llvm.x86.ssse3.pshuf.b.128`,
+  `llvm.x86.sse42.crc32.*`, `llvm.aarch64.neon.tbl1`, `llvm.aarch64.crc32*`).
+* `cpu_has`: `cpu_features_global` (`.charmi.cpu_features`, an `i64`),
+  `cpu_detect` (`charmi:cpu_detect`: x86 `cpuid` / `xgetbv` as `ir.InlineAsm`
+  mapped by `X86_CPUID_BITS`, AArch64 `getauxval(AT_HWCAP)` by
+  `AARCH64_HWCAP`), called from the start-up's `main` or registered with
+  `add_constructor` (`llvm.global_ctors`) in a library build.  `init_llvm`
+  calls `initialize_native_asmparser` (only the host's parser exists).
+* `hint.unreachable` is a `LocatedUnreachable` with `!charmi.hint` metadata
+  (the trap audit's tag).  debuginfo.py: a vector is `DW_TAG_array_type` with
+  `DIFlagVector`.
 
 ### `linear dyn` (phase 5c, D-237)
 
@@ -2742,6 +2853,19 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   writes `leak N B` instead of `ok` when the process allocator has live
   blocks after a passing test; `testrun.verdict_of` reports `leaked N
   allocations (B bytes)`.
+
+### The build target (phase 5.3, D-324)
+
+charmi0/targets.py: `FEATURES` / `IMPLIES` / `CPUS` per architecture,
+`resolve_target(triple, cpu, features) -> TargetInfo` (`TargetError` on a bad
+name), `closure`, `minimal`, `implied_by`, `known_anywhere`, `arch_knows`,
+`feature_index` (a feature's bit for `cpu_has`), `fn_features_attr`,
+`native_cpu` (the only LLVM use).  `__main__.resolve_target_args` reads
+`--target` / `--cpu` / `--target-features` (usage error, exit 2);
+`driver.Options(target_info=)` carries the result and `Options.target()`
+resolves the default lazily; the sema stage reports a `TargetError` as D002
+and passes it to `sema.check`; `codegen_options` passes it to
+`codegen.Options.target`.  testrun.py passes it through to the test build.
 
 ### D005 (phase 5b)
 
@@ -2890,6 +3014,19 @@ a non-Linux build.
   `HIntrinsicCall` -> `cir.Intrinsic` -> `FnCodegen.intrinsic` (5b) or
   `math_intrinsic` (5g); at comptime the interpreter evaluates the math names
   (`comptime.MF_INT_NAMES`, `MF_FLOAT_NAMES`) and raises C008 for the others.
+
+### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
+
+std/target.charmi (`arch`, `os`, `cpu`, `has_feature`, ...), std/arch.charmi
+(`cpu_has`; `pub import`s `arch.x86` and `arch.aarch64`, whose intrinsics
+carry `@target_features`), std/hint.charmi and std/simd.charmi.  The
+intrinsics are sema `TYPED_INTRINSICS`; their compile-time folds live in
+comptime.py (`ev_arch_intrinsic`) over simdfold.py.  The comptime
+interpreter's vectors: `comptime.VVector(ty, lanes)` (immutable; `ev_vector_op`,
+`vector_load` / `vector_store`; images in `value_bytes` / `bytes_value`
+with bit-packed masks) and charmi0/simdfold.py (`lane_op`, `reduce`,
+`shuffle`, `overflows`, `div_ok`, `try_lane`, `pshufb`, `tbl1`,
+`crc_step`), which reuses mathfold.py's scalar rules.
 
 ### std.str (phase 5e, D-247)
 

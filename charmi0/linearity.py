@@ -218,7 +218,7 @@ def check_terminators(fn: cir.Function, order: list[cir.BasicBlock]) -> None:
         if b.term is None:
             raise ValueError(f"CIR contract violation: reachable block bb{b.id} of {fn.name} has no terminator")
         if isinstance(b.term, cir.Unreachable):
-            ok = b.term.compile_error  # a `@compile_error` in check-only CIR (D-161)
+            ok = b.term.compile_error or b.term.hint  # a `@compile_error` in check-only CIR (D-161), D-326
             if len(b.insts) > 0:
                 last = b.insts[len(b.insts) - 1]
                 if isinstance(last, cir.Call) and isinstance(cir.call_ret(fn, last), T.NeverType):
@@ -997,7 +997,7 @@ class _FnChecker:
             self.use_borrow(st, rv.place, span, "used")  # reads the view's table
         elif isinstance(rv, cir.Upcast):
             self.use_operand(st, rv.operand, span)
-        elif isinstance(rv, cir.Intrinsic):
+        elif isinstance(rv, (cir.Intrinsic, cir.VectorOp)):
             for a in rv.args:
                 self.use_operand(st, a, span)  # `mem.leak` consumes its operand (phase 5b)
         else:

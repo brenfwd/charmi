@@ -37,7 +37,7 @@ Lowering rules (checkpoint 1):
   field, Charmi functions take them as a pointer to the caller's operand
   (the callee copies it into its own slot) and return them through a
   leading ``sret`` pointer argument;
-* enums (decisions D-067) are the literal struct ``{ iTAG, [n x iUNIT] }``
+* enums (decisions D-067) are the literal struct ``{ iTAG, [n x iUNIT] }`` (``<k x i64>`` units past i128)
   of ``types.enum_layout`` (payloads are stored into the payload area at
   its alignment), except niche enums (``?&T``, and ``?*T``): one pointer,
   null = ``None``.  ``MakeEnum`` stores the tag and payload into the
@@ -91,6 +91,7 @@ from llvmlite.ir.values import FunctionAttributes
 
 from . import cir
 from . import comptime as CT
+from . import targets
 from . import types as T
 from .debuginfo import DebugInfo, Subprogram
 from .diagnostics import CodegenError, Span
@@ -192,12 +193,15 @@ class Options:
 
     def __init__(self, opt_level: object = 0, target_triple: str | None = None,
                  emit_llvm_path: str | None = None, debug: bool = False,
-                 main_stack: int = DEFAULT_MAIN_STACK):
+                 main_stack: int = DEFAULT_MAIN_STACK, target: object = None):
         self.opt_level = opt_level
         self.target_triple = target_triple
         self.emit_llvm_path = emit_llvm_path
         self.debug = debug
         self.main_stack = main_stack
+        # The build's `targets.TargetInfo` (phase 5.3, D-324): the target
+        # machine's CPU and features; None: the generic CPU.
+        self.target = target
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +215,10 @@ def init_llvm(all_targets: bool) -> None:
     if not _llvm_state["native"]:
         llvm.initialize_native_target()
         llvm.initialize_native_asmprinter()
+        # The x86 `cpuid` / `xgetbv` of `std.arch.cpu_has` are inline
+        # assembly (phase 5.3, D-327): only the host's parser exists in
+        # llvmlite, so they build for x86-64 on an x86-64 host only.
+        llvm.initialize_native_asmparser()
         # The x86 call-frame optimization sets up stack arguments with
         # `push`es, which are not part of the frame LLVM reports: without it
         # every call's outgoing arguments live in the caller's reserved
@@ -276,10 +284,17 @@ def create_target_machine(opts: Options) -> "llvm.TargetMachine":
         target = llvm.Target.from_triple(triple)
     except RuntimeError as exc:
         raise CodegenError(f"unknown target triple `{triple}`: {exc}")
-    # Generic CPU (no host-specific features): binaries run on any machine of
-    # the target architecture and output does not depend on the build host.
+    # Generic CPU by default (no host-specific features): binaries run on any
+    # machine of the target architecture and output does not depend on the
+    # build host; `--cpu` / `--target-features` change it (phase 5.3, D-324).
+    cpu = ""
+    features = ""
+    ti = opts.target
+    if isinstance(ti, targets.TargetInfo):
+        cpu = ti.llvm_cpu
+        features = ti.llvm_features
     tm = target.create_target_machine(
-        cpu="", features="", opt=speed_level(opts.opt_level), reloc="pic", codemodel="default"
+        cpu=cpu, features=features, opt=speed_level(opts.opt_level), reloc="pic", codemodel="default"
     )
     # `usize`/`isize` are 64 bits (types.POINTER_BITS); a target with other
     # pointers would silently get a wrong `usize` and C ABI (decisions D-052).
@@ -338,11 +353,81 @@ def is_novalue(ty: T.Type) -> bool:
 INDIRECT_BYTES = 64
 
 
+def vector_suffix(vt: T.Type) -> str:
+    """The overload suffix of an LLVM vector intrinsic: ``v4i32``,
+    ``v8f32``, ``v16i1``."""
+    assert isinstance(vt, T.VectorType)
+    e = vt.elem
+    if isinstance(e, T.FloatType):
+        return f"v{vt.lanes}f{e.bits}"
+    return f"v{vt.lanes}i{T.lane_bits(vt)}"
+
+
+def int_resize(b: ir.IRBuilder, v: ir.Value, src_bits: int, dst_bits: int) -> ir.Value:
+    """An unsigned integer of ``src_bits`` widened or narrowed to
+    ``dst_bits``."""
+    if dst_bits > src_bits:
+        return b.zext(v, ir.IntType(dst_bits))
+    if dst_bits < src_bits:
+        return b.trunc(v, ir.IntType(dst_bits))
+    return v
+
+
+# The float vector methods that are one LLVM intrinsic (spec 3.6, D-270).
+VEC_FLOAT_INTRINSICS: dict[str, str] = {
+    "sqrt": "sqrt", "floor": "floor", "ceil": "ceil", "trunc": "trunc", "round": "round",
+    "round_even": "roundeven", "abs": "fabs", "copysign": "copysign", "minimum": "minimum", "maximum": "maximum",
+    "fma": "fma",
+}
+
+
 def is_indirect(ty: T.Type) -> bool:
     """True for an array, struct, tuple or enum larger than ``INDIRECT_BYTES``."""
     if not isinstance(ty, (T.ArrayType, T.StructType, T.TupleType, T.EnumType)):
         return False
     return T.size_of(ty) > INDIRECT_BYTES
+
+
+def holds_wide_vector(ty: T.Type, seen: set[int]) -> bool:
+    """True if a value of ``ty`` holds, directly or in a struct, tuple or
+    array field, an LLVM vector wider than 16 bytes (a mask of more than 16
+    lanes, which LLVM widens to a byte per lane).  Enum payloads are integer
+    units and pointers hold no value, so neither counts.  ``seen`` holds the
+    struct uids already walked."""
+    if isinstance(ty, T.VectorType):
+        if isinstance(ty.elem, T.BoolType):
+            return ty.lanes > 16
+        return T.size_of(ty) > 16
+    if isinstance(ty, T.ArrayType):
+        if ty.length == 0:
+            return False
+        return holds_wide_vector(ty.elem, seen)
+    if isinstance(ty, T.TupleType):
+        for e in ty.elems:
+            if holds_wide_vector(e, seen):
+                return True
+        return False
+    if isinstance(ty, T.StructType):
+        if ty.uid in seen:
+            return False
+        seen.add(ty.uid)
+        for f in ty.fields:
+            if holds_wide_vector(f.ty, seen):
+                return True
+        return False
+    return False
+
+
+def by_pointer(ty: T.Type) -> bool:
+    """True if a Charmi function takes a parameter (or returns a result) of
+    ``ty`` through a pointer: a large aggregate (D-065), or a value holding a
+    vector wider than 16 bytes, whose register convention depends on the
+    CPU features (`<8 x i32>` is one ymm register with AVX, two xmm halves
+    without), so a caller and a `@target_features` callee would disagree
+    (decisions D-329)."""
+    if is_indirect(ty):
+        return True
+    return holds_wide_vector(ty, set())
 
 
 def int_bits(ty: T.Type) -> int:
@@ -500,6 +585,9 @@ class ModuleGen:
             return ir.LiteralStructType([self.ptr_type, ir.IntType(T.POINTER_BITS)])
         if isinstance(ty, T.EnumType):
             return self.enum_type(ty)
+        if isinstance(ty, T.VectorType):
+            # `<N x T>`, a mask `<N x i1>` (spec 3.6, 8.3).
+            return ir.VectorType(self.mem_type(ty.elem), ty.lanes)
         if isinstance(ty, T.DynType):
             # A view: the erased reference and its table (phase 4h, D-202).
             return ir.LiteralStructType([self.ptr_type, self.ptr_type])
@@ -569,6 +657,12 @@ class ModuleGen:
             gv = self.vtable_globals[vt]
             vals: list[ir.Value] = []
             for f in vt.methods:
+                if f.foreign_target:
+                    # Never emitted; sema allows the table only in code that
+                    # is not lowered either (an `if cpu_has(..)` of the other
+                    # architecture, D-329), so the slot is never called.
+                    vals.append(ir.Constant(self.ptr_type, None))
+                    continue
                 vals.append(ir.values.FormattedConstant(self.ptr_type, self.callee(f).get_reference()))
             for c in vt.consts:
                 vals.append(self.const_value(c))
@@ -594,7 +688,13 @@ class ModuleGen:
         tag = ir.IntType(lay.tag.bits)
         if lay.units == 0:
             return ir.LiteralStructType([tag])
-        return ir.LiteralStructType([tag, ir.ArrayType(ir.IntType(lay.unit_bits), lay.units)])
+        unit: ir.Type = ir.IntType(lay.unit_bits)
+        if lay.unit_bits > 128:
+            # A payload aligned past 16 bytes (a wide vector, phase 5.3): LLVM
+            # aligns an integer wider than i128 to 16 only, but a vector of
+            # i64 to its size, as `types.layout_of` does (decisions D-329).
+            unit = ir.VectorType(ir.IntType(64), lay.unit_bits // 64)
+        return ir.LiteralStructType([tag, ir.ArrayType(unit, lay.units)])
 
     def overflow_intrinsic(self, op: str, ty: T.IntType) -> ir.Function:
         """``llvm.{s,u}{add,sub,mul}.with.overflow.iN``: ``{ iN, i1 }``."""
@@ -643,6 +743,24 @@ class ModuleGen:
             return index
         raise CodegenInternalError(f"field projection on {ty}")
 
+    def vector_constant(self, vt: T.VectorType, lanes: tuple) -> ir.Constant:
+        """A constant ``<N x T>`` (a NaN lane keeps its bits, as a scalar
+        float constant does)."""
+        elem = vt.elem
+        vals: list = []
+        for x in lanes:
+            if isinstance(elem, T.FloatType):
+                fx = float(x)
+                if fx != fx:
+                    vals.append(ir.FormattedConstant(self.mem_type(elem), "0x%016X" % CT.f64_bits(fx)))
+                else:
+                    vals.append(ir.Constant(self.mem_type(elem), fx))
+            elif isinstance(elem, T.IntType):
+                vals.append(ir.Constant(self.mem_type(elem), normalize_int(int(x), elem.bits)))
+            else:
+                vals.append(ir.Constant(ir.IntType(1), 1 if x else 0))
+        return ir.Constant(ir.VectorType(self.mem_type(elem), vt.lanes), vals)
+
     def llvm_intrinsic(self, name: str, ret: ir.Type, params: list) -> ir.Function:
         """The declaration of an LLVM intrinsic ``name`` (once per module)."""
         fn = self.intrinsics.get(name)
@@ -674,6 +792,17 @@ class ModuleGen:
         fn = ir.Function(self.module, fnty, name="llvm.memset.p0.i64")
         self.intrinsics["llvm.memset.p0.i64"] = fn
         return fn
+
+    def cpu_features_global(self) -> ir.Value:
+        """The private global behind ``std.arch.cpu_has`` (phase 5.3, D-327):
+        bit k is feature k of ``targets.FEATURES[arch]``; the start-up
+        (``cpu_detect``) fills it before any thread runs."""
+        gv = self.module.globals.get(".charmi.cpu_features")
+        if gv is None:
+            gv = ir.GlobalVariable(self.module, I64, name=".charmi.cpu_features")
+            gv.linkage = "internal"
+            gv.initializer = ir.Constant(I64, 0)
+        return gv
 
     def process_state_global(self) -> ir.Value:
         """The zero-initialized private global behind ``heap.process_state``
@@ -747,11 +876,11 @@ class ModuleGen:
         large parameters by pointer; void/never parameters dropped).  An
         indirect call through a `fn` value uses the same type (D-090)."""
         params: list[ir.Type] = []
-        sret = is_indirect(ret)
+        sret = by_pointer(ret)
         if sret:
             params.append(self.ptr_type)  # where the result goes (D-065)
         for ty in param_types:
-            if is_indirect(ty):
+            if by_pointer(ty):
                 params.append(self.ptr_type)
             elif not is_novalue(ty):
                 params.append(self.mem_type(ty))
@@ -763,13 +892,19 @@ class ModuleGen:
     def declare_function(self, fn: cir.Function) -> ir.Function:
         is_main = fn.symbol == "main"
         param_types: list[T.Type] = []
-        sret = is_indirect(fn.ret)
+        sret = by_pointer(fn.ret)
         for lid in fn.params:
             param_types.append(fn.locals[lid].ty)
         fnty = self.charmi_fn_type(param_types, fn.ret, is_main)
         llfn = ir.Function(self.module, fnty, name=llvm_symbol(fn))
         # LLVM reports the frame it lays out for the function (D-130).
         llfn.attributes = FrameSizeAttributes()
+        if len(fn.target_features) > 0:
+            # Compiled with extra CPU features (phase 5.3, spec 8.3, D-325).
+            ti = self.opts.target
+            if not isinstance(ti, targets.TargetInfo):
+                ti = targets.default_target()
+            llfn.attributes = FeatureAttributes(targets.fn_features_attr(ti, fn.target_features))
         if is_main or fn is self.prog.test_main:
             # Called once by the start-up (D-132), never inlined into it: its
             # frame is the first of the stack bound (also the test runner's,
@@ -994,10 +1129,136 @@ class ModuleGen:
             # ordinary function nothing calls.
             StartupGen(self, self.functions[tm], tm, self.prog.test_count).run()
             return str(self.module)
+        started = False
         for fn in self.prog.functions:
             if fn.symbol == "main":
                 StartupGen(self, self.functions[fn], fn).run()
+                started = True
+        if not started and self.module.globals.get(".charmi.cpu_features") is not None:
+            # A library build: a constructor fills the CPU features (D-327).
+            self.add_constructor(self.cpu_detect())
         return str(self.module)
+
+    def add_constructor(self, fn: ir.Function) -> None:
+        """``fn`` in ``llvm.global_ctors`` (runs before `main`)."""
+        entry = ir.LiteralStructType([I32, self.ptr_type, self.ptr_type])
+        arr = ir.ArrayType(entry, 1)
+        gv = ir.GlobalVariable(self.module, arr, name="llvm.global_ctors")
+        gv.linkage = "appending"
+        ref = ir.values.FormattedConstant(self.ptr_type, fn.get_reference())
+        gv.initializer = ir.Constant(arr, [ir.Constant.literal_struct([ir.Constant(I32, 65535), ref,
+                                                                         ir.Constant(self.ptr_type, None)])])
+
+    def cpu_detect(self) -> ir.Function:
+        """``charmi:cpu_detect`` (phase 5.3, D-327): fills
+        ``.charmi.cpu_features`` once, before any thread exists -- on
+        x86-64 from ``cpuid`` (and ``xgetbv`` for the AVX state the OS
+        saves), on Linux AArch64 from ``getauxval(AT_HWCAP)``, elsewhere
+        the architecture's baseline."""
+        existing = self.module.globals.get("charmi:cpu_detect")
+        if isinstance(existing, ir.Function):
+            return existing
+        fn = ir.Function(self.module, ir.FunctionType(ir.VoidType(), []), name="charmi:cpu_detect")
+        fn.attributes = FrameSizeAttributes()  # its frame is reported like any other (P007)
+        fn.linkage = "internal"
+        fn.attributes.add("nounwind")
+        fn.attributes.add("noinline")
+        b = ir.IRBuilder(fn.append_basic_block("entry"))
+        ti = self.opts.target
+        if not isinstance(ti, targets.TargetInfo):
+            ti = targets.default_target()
+        bits: ir.Value = ir.Constant(I64, 0)
+        if ti.arch == "x86_64":
+            bits = self.x86_features(fn, b)
+        elif ti.os == "linux":
+            hw = b.call(self.c_function("getauxval", I64, [I64]), [ir.Constant(I64, 16)])  # AT_HWCAP
+            for fname, hbit in AARCH64_HWCAP:
+                k = targets.feature_index("aarch64", fname)
+                on = b.and_(b.lshr(hw, ir.Constant(I64, hbit)), ir.Constant(I64, 1))
+                bits = b.or_(bits, b.shl(on, ir.Constant(I64, k)))
+        else:
+            base = 0
+            for fname in targets.CPUS[ti.arch]["generic"]:
+                base |= 1 << targets.feature_index(ti.arch, fname)
+            bits = ir.Constant(I64, base)
+        b.store(bits, self.cpu_features_global())
+        b.ret_void()
+        return fn
+
+    def c_function(self, name: str, ret: ir.Type, params: list[ir.Type]) -> ir.Function:
+        existing = self.module.globals.get(name)
+        if isinstance(existing, ir.Function):
+            return existing
+        f = ir.Function(self.module, ir.FunctionType(ret, params), name=name)
+        f.attributes.add("nounwind")
+        return f
+
+    def x86_features(self, fn: ir.Function, b: ir.IRBuilder) -> ir.Value:
+        """The feature bits of this x86-64 CPU: `cpuid` leaves 1, 7 and
+        0x80000001 (each only when the CPU has it), the AVX and AVX-512
+        features only when `xgetbv` says the OS saves their registers."""
+        regs = ir.LiteralStructType([I32, I32, I32, I32])
+        cpuid = ir.InlineAsm(ir.FunctionType(regs, [I32, I32]), "cpuid", "={ax},={bx},={cx},={dx},{ax},{cx}",
+                             side_effect=True)
+        xgetbv = ir.InlineAsm(ir.FunctionType(ir.LiteralStructType([I32, I32]), [I32]), "xgetbv",
+                              "={ax},={dx},{cx}", side_effect=True)
+        zero = ir.Constant(I32, 0)
+        r0 = b.call(cpuid, [zero, zero])
+        max_leaf = b.extract_value(r0, 0)
+        r1 = b.call(cpuid, [ir.Constant(I32, 1), zero])
+        ecx1 = b.zext(b.extract_value(r1, 2), I64)
+        edx1 = b.zext(b.extract_value(r1, 3), I64)
+        # Leaf 7 only when the CPU has it (an absent leaf returns the
+        # highest one's data).
+        slot7 = b.alloca(I64, name="ebx7")
+        b.store(ir.Constant(I64, 0), slot7)
+        has7 = fn.append_basic_block("leaf7")
+        after7 = fn.append_basic_block("after7")
+        b.cbranch(b.icmp_unsigned(">=", max_leaf, ir.Constant(I32, 7)), has7, after7)
+        b.position_at_end(has7)
+        r7 = b.call(cpuid, [ir.Constant(I32, 7), zero])
+        b.store(b.zext(b.extract_value(r7, 1), I64), slot7)
+        b.branch(after7)
+        b.position_at_end(after7)
+        ebx7 = b.load(slot7, typ=I64)
+        rx0 = b.call(cpuid, [ir.Constant(I32, 0x80000000), zero])
+        slotx = b.alloca(I64, name="ecx81")
+        b.store(ir.Constant(I64, 0), slotx)
+        hasx = fn.append_basic_block("leaf81")
+        afterx = fn.append_basic_block("after81")
+        b.cbranch(b.icmp_unsigned(">=", b.extract_value(rx0, 0), ir.Constant(I32, 0x80000001)), hasx, afterx)
+        b.position_at_end(hasx)
+        rx = b.call(cpuid, [ir.Constant(I32, 0x80000001), zero])
+        b.store(b.zext(b.extract_value(rx, 2), I64), slotx)
+        b.branch(afterx)
+        b.position_at_end(afterx)
+        ecx81 = b.load(slotx, typ=I64)
+        # The OS saves the AVX (XMM|YMM) and AVX-512 (opmask, ZMM) state.
+        slotos = b.alloca(I64, name="xcr0")
+        b.store(ir.Constant(I64, 0), slotos)
+        hasos = fn.append_basic_block("osxsave")
+        afteros = fn.append_basic_block("after_osxsave")
+        osx = b.and_(b.lshr(ecx1, ir.Constant(I64, 27)), ir.Constant(I64, 1))
+        b.cbranch(b.icmp_unsigned("!=", osx, ir.Constant(I64, 0)), hasos, afteros)
+        b.position_at_end(hasos)
+        xr = b.call(xgetbv, [zero])
+        b.store(b.zext(b.extract_value(xr, 0), I64), slotos)
+        b.branch(afteros)
+        b.position_at_end(afteros)
+        xcr0 = b.load(slotos, typ=I64)
+        avx_os = b.zext(b.icmp_unsigned("==", b.and_(xcr0, ir.Constant(I64, 6)), ir.Constant(I64, 6)), I64)
+        avx512_os = b.zext(b.icmp_unsigned("==", b.and_(xcr0, ir.Constant(I64, 0xE6)), ir.Constant(I64, 0xE6)), I64)
+        regs_by_name = {"ecx1": ecx1, "edx1": edx1, "ebx7": ebx7, "ecx81": ecx81}
+        bits: ir.Value = ir.Constant(I64, 0)
+        for fname, reg, rbit, gate in X86_CPUID_BITS:
+            on = b.and_(b.lshr(regs_by_name[reg], ir.Constant(I64, rbit)), ir.Constant(I64, 1))
+            if gate == "avx":
+                on = b.and_(on, avx_os)
+            elif gate == "avx512":
+                on = b.and_(on, avx512_os)
+            k = targets.feature_index("x86_64", fname)
+            bits = b.or_(bits, b.shl(on, ir.Constant(I64, k)))
+        return bits
 
 
 class FrameSizeAttributes(FunctionAttributes):
@@ -1012,6 +1273,42 @@ class FrameSizeAttributes(FunctionAttributes):
         attrs = super()._to_list(ret_type)
         attrs.append('"warn-stack-size"="0"')
         return attrs
+
+
+class FeatureAttributes(FrameSizeAttributes):
+    """``FrameSizeAttributes`` plus ``"target-features"="+a,+b,..."``: a
+    function compiled with more CPU features than the build (a
+    `@target_features` function and the generic instances it makes; phase
+    5.3, spec 8.3, decisions D-325).  Only defined Charmi functions get one;
+    the start-up's functions keep the shared class."""
+
+    def __init__(self, features: str) -> None:
+        super().__init__()
+        self.features = features
+
+    def _to_list(self, ret_type: ir.Type) -> list[str]:
+        attrs = super()._to_list(ret_type)
+        attrs.append('"target-features"="' + self.features + '"')
+        return attrs
+
+
+# Where `cpu_detect` reads each x86-64 feature (phase 5.3, D-327): (feature,
+# register, bit, OS state it needs: "" / "avx" / "avx512").
+X86_CPUID_BITS: tuple[tuple[str, str, int, str], ...] = (
+    ("sse", "edx1", 25, ""), ("sse2", "edx1", 26, ""), ("sse3", "ecx1", 0, ""), ("pclmul", "ecx1", 1, ""),
+    ("ssse3", "ecx1", 9, ""), ("fma", "ecx1", 12, "avx"), ("cx16", "ecx1", 13, ""), ("sse4.1", "ecx1", 19, ""),
+    ("sse4.2", "ecx1", 20, ""), ("crc32", "ecx1", 20, ""), ("movbe", "ecx1", 22, ""), ("popcnt", "ecx1", 23, ""),
+    ("aes", "ecx1", 25, ""), ("xsave", "ecx1", 26, ""), ("avx", "ecx1", 28, "avx"), ("f16c", "ecx1", 29, "avx"),
+    ("bmi", "ebx7", 3, ""), ("avx2", "ebx7", 5, "avx"), ("bmi2", "ebx7", 8, ""), ("avx512f", "ebx7", 16, "avx512"),
+    ("avx512dq", "ebx7", 17, "avx512"), ("avx512cd", "ebx7", 28, "avx512"), ("sha", "ebx7", 29, ""),
+    ("avx512bw", "ebx7", 30, "avx512"), ("avx512vl", "ebx7", 31, "avx512"), ("sahf", "ecx81", 0, ""),
+    ("lzcnt", "ecx81", 5, ""),
+)
+# Linux AArch64 `AT_HWCAP` bits (phase 5.3, D-327).
+AARCH64_HWCAP: tuple[tuple[str, int], ...] = (
+    ("fp-armv8", 0), ("neon", 1), ("aes", 3), ("sha2", 6), ("crc", 7), ("lse", 8), ("fullfp16", 10), ("rdm", 12),
+    ("sha3", 17), ("dotprod", 20),
+)
 
 
 # SIGPIPE on Linux (x86-64 and aarch64), ignored by an `Env` program's start-up (D-255).
@@ -1250,6 +1547,10 @@ class StartupGen:
         fn.attributes = FrameSizeAttributes()
         fn.attributes.add("nounwind")
         b = self.builder(fn)
+        if m.module.globals.get(".charmi.cpu_features") is not None:
+            # `std.arch.cpu_has`: the CPU's features, read before any
+            # thread exists (phase 5.3, D-327).
+            b.call(m.cpu_detect(), [])
         attr = b.bitcast(b.alloca(self.attr_ty, name="attr"), self.ptr)
         tid = b.alloca(I64, name="thread")
         ctx = b.alloca(self.ctx_ty, name="ctx")
@@ -1361,7 +1662,7 @@ class FunctionGen:
         self.allocas: list[ir.Value] = []
         self.blocks: dict[int, ir.Block] = {}
         self.builder = ir.IRBuilder()
-        self.sret = is_indirect(fn.ret)
+        self.sret = by_pointer(fn.ret)
         self.entry: ir.Block | None = None
         # The function's DISubprogram with -g (decisions D-098), else None.
         self.sub: Subprogram | None = None
@@ -1397,7 +1698,7 @@ class FunctionGen:
             loc = fn.locals[lid]
             if is_novalue(loc.ty):
                 continue
-            if is_indirect(loc.ty):
+            if by_pointer(loc.ty):
                 # The caller passed a pointer to its operand: copy it (D-065).
                 self.copy_memory(self.allocas[lid], self.llfn.args[k], loc.ty, False)
             else:
@@ -1608,6 +1909,9 @@ class FunctionGen:
 
     def load_place(self, place: cir.Place) -> ir.Value:
         ty = self.fn.place_type(place)
+        if isinstance(ty, T.VectorType):
+            # Its slot or field is aligned to the vector (spec 3.6).
+            return self.builder.load(self.place_address(place), typ=self.m.mem_type(ty), align=T.align_of(ty))
         v = self.builder.load(self.place_address(place), typ=self.m.mem_type(ty))
         if isinstance(ty, T.RangeType) and not ty.is_full():
             # A `Range` value lies in its bounds: every one was made by a
@@ -1641,6 +1945,17 @@ class FunctionGen:
         fn = self.m.mem_intrinsic("memmove" if may_overlap else "memcpy")
         self.builder.call(fn, [self.opaque(dest), self.opaque(src), ir.Constant(ir.IntType(64), size),
                                ir.Constant(ir.IntType(1), 0)])
+
+    def arg_address(self, op: cir.Operand) -> ir.Value:
+        """Address of an argument passed by pointer (``by_pointer``): a large
+        aggregate's place, or a scratch copy of a first-class value holding a
+        wide vector (D-329); the callee copies it into its own slot."""
+        ty = self.fn.operand_type(op)
+        if is_indirect(ty):
+            return self.operand_address(op)
+        slot = self.entry_alloca(ty, "arg")
+        self.builder.store(self.operand(op), self.typed_ptr(slot, self.m.mem_type(ty)))
+        return slot
 
     def operand_address(self, op: cir.Operand) -> ir.Value:
         """Address of a place operand of a large aggregate type (D-065)."""
@@ -1705,6 +2020,8 @@ class FunctionGen:
             return self.m.string_global(v)
         if isinstance(v, CT.MemObject):
             return self.m.const_value(c)
+        if isinstance(ty, T.VectorType) and isinstance(v, tuple):
+            return self.m.vector_constant(ty, v)  # phase 5.3
         if isinstance(ty, T.BoolType):
             if v:
                 return ir.Constant(ir.IntType(1), 1)
@@ -1818,7 +2135,69 @@ class FunctionGen:
         if name.startswith("math.") or name.startswith("float."):
             self.math_intrinsic(rv, dest)
             return
+        if (name.startswith("hint.") or name.startswith("x86.") or name.startswith("aarch64.")
+                or name == "arch.cpu_has"):
+            self.arch_intrinsic(rv, dest)
+            return
         raise CodegenInternalError(f"unknown intrinsic {name}")
+
+    def arch_intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
+        """std.hint, std.arch.cpu_has and the std.arch instructions (phase
+        5.3, spec 3.6, decisions D-326): ``llvm.expect`` / ``llvm.assume``
+        / ``llvm.prefetch``, a bit of the CPU feature set the start-up
+        filled, the target's own intrinsics (``llvm.x86.ssse3.pshuf.b.128``,
+        ``llvm.x86.sse42.crc32.*``, ``llvm.aarch64.neon.tbl1``,
+        ``llvm.aarch64.crc32*``)."""
+        b = self.builder
+        name = rv.name
+        args = [self.operand(a) for a in rv.args]
+        i1 = ir.IntType(1)
+        out: ir.Value | None = None
+        if name == "hint.likely" or name == "hint.unlikely":
+            fn = self.m.llvm_intrinsic("llvm.expect.i1", i1, [i1, i1])
+            out = b.call(fn, [args[0], ir.Constant(i1, 1 if name == "hint.likely" else 0)])
+        elif name == "hint.assume":
+            b.call(self.m.llvm_intrinsic("llvm.assume", ir.VoidType(), [i1]), [args[0]])
+            return
+        elif name == "hint.prefetch_at":
+            p = self.byte_gep(args[0], args[1], ir.IntType(8))
+            wr = rv.args[2]
+            loc = rv.args[3]
+            assert isinstance(wr, cir.Const) and isinstance(loc, cir.Const)
+            fn2 = self.m.llvm_intrinsic("llvm.prefetch.p0", ir.VoidType(), [self.m.ptr_type, I32, I32, I32])
+            b.call(fn2, [self.opaque(p), ir.Constant(I32, 1 if wr.value else 0), ir.Constant(I32, int(loc.value)),
+                         ir.Constant(I32, 1)])
+            return
+        elif name == "arch.cpu_has":
+            bits = b.load(self.m.cpu_features_global(), typ=I64)
+            k = rv.args[0]
+            assert isinstance(k, cir.Const) and isinstance(k.value, int)
+            out = b.trunc(b.lshr(bits, ir.Constant(I64, k.value)), i1)
+        elif name == "x86.pshufb" or name == "aarch64.tbl1":
+            v16 = ir.VectorType(ir.IntType(8), 16)
+            iname = "llvm.x86.ssse3.pshuf.b.128" if name == "x86.pshufb" else "llvm.aarch64.neon.tbl1.v16i8"
+            out = b.call(self.m.llvm_intrinsic(iname, v16, [v16, v16]), args)
+        elif name.startswith("x86.crc32c_"):
+            width = {"x86.crc32c_u8": 8, "x86.crc32c_u16": 16, "x86.crc32c_u32": 32, "x86.crc32c_u64": 64}[name]
+            if width == 64:
+                fn3 = self.m.llvm_intrinsic("llvm.x86.sse42.crc32.64.64", I64, [I64, I64])
+            else:
+                fn3 = self.m.llvm_intrinsic(f"llvm.x86.sse42.crc32.32.{width}", I32, [I32, ir.IntType(width)])
+            out = b.call(fn3, args)
+        elif name.startswith("aarch64.crc32"):
+            suffix = name[len("aarch64.crc32"):]
+            if suffix == "x":
+                fn4 = self.m.llvm_intrinsic("llvm.aarch64.crc32x", I32, [I32, I64])
+                out = b.call(fn4, args)
+            else:
+                fn5 = self.m.llvm_intrinsic("llvm.aarch64.crc32" + suffix, I32, [I32, I32])
+                x = args[1]
+                if x.type.width < 32:
+                    x = b.zext(x, I32)
+                out = b.call(fn5, [args[0], x])
+        if out is None:
+            raise CodegenInternalError(f"unknown intrinsic {name}")
+        b.store(out, self.place_address(dest))
 
     def math_intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
         """The math intrinsics of phase 5g (decisions D-270): the LLVM
@@ -1865,6 +2244,411 @@ class FunctionGen:
                     "maximum": "maximum", "fma": "fma"}[name[len("float."):]]
             out = b.call(self.m.llvm_intrinsic(f"llvm.{llvm}.{suffix}", ft, [ft] * len(args)), args)
         b.store(out, self.place_address(dest))
+
+    # --- vectors (spec 3.6, 8.3; phase 5.3, decisions D-319) -----------------
+
+    def vec_llty(self, ty: T.Type) -> ir.Type:
+        return self.m.mem_type(ty)
+
+    def vec_splat(self, x: ir.Value, vt: T.VectorType) -> ir.Value:
+        """Every lane ``x``: an ``insertelement`` into zeroes and a
+        ``shufflevector`` with an all-zero mask (no lane is ever undefined)."""
+        b = self.builder
+        vty = self.vec_llty(vt)
+        v = b.insert_element(ir.Constant(vty, None), x, ir.Constant(I32, 0))
+        return b.shuffle_vector(v, ir.Constant(vty, None), ir.Constant(ir.VectorType(I32, vt.lanes), [0] * vt.lanes))
+
+    def vec_intrinsic(self, name: str, vt: T.Type, args: list[ir.Value], ret: ir.Type | None = None) -> ir.Value:
+        """``llvm.<name>.<suffix>`` over the vector type ``vt`` (``v4i32``)."""
+        assert isinstance(vt, T.VectorType)
+        vty = self.vec_llty(vt)
+        params: list[ir.Type] = []
+        for a in args:
+            params.append(a.type)
+        rty = vty if ret is None else ret
+        return self.builder.call(self.m.llvm_intrinsic(f"llvm.{name}.{vector_suffix(vt)}", rty, params), args)
+
+    def vec_reduce(self, name: str, vt: T.VectorType, v: ir.Value) -> ir.Value:
+        lty = self.m.mem_type(vt.elem)
+        return self.builder.call(self.m.llvm_intrinsic(f"llvm.vector.reduce.{name}.{vector_suffix(vt)}", lty,
+                                                       [v.type]), [v])
+
+    def vec_all(self, m: ir.Value, lanes: int) -> ir.Value:
+        mt = T.VectorType(lanes, T.BOOL)
+        return self.vec_reduce("and", mt, m)
+
+    def vec_cmp(self, op: str, vt: T.VectorType, a: ir.Value, b2: ir.Value) -> ir.Value:
+        b = self.builder
+        sym = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}[op]
+        elem = vt.elem
+        if isinstance(elem, T.FloatType):
+            if op == "ne":
+                return b.fcmp_unordered("!=", a, b2)
+            return b.fcmp_ordered(sym, a, b2)
+        if isinstance(elem, T.IntType) and elem.signed:
+            return b.icmp_signed(sym, a, b2)
+        return b.icmp_unsigned(sym, a, b2)
+
+    def vec_select_cmp(self, op: str, vt: T.VectorType, a: ir.Value, b2: ir.Value) -> ir.Value:
+        """``min`` (op "le") / ``max`` ("ge") lane by lane, as the scalar
+        `select`s (D-116)."""
+        return self.builder.select(self.vec_cmp(op, vt, a, b2), a, b2)
+
+    def vec_const_int(self, vt: T.VectorType, v: int) -> ir.Value:
+        elem = vt.elem
+        assert isinstance(elem, T.IntType)
+        return ir.Constant(self.vec_llty(vt), [normalize_int(v, elem.bits)] * vt.lanes)
+
+    def vec_elem_ptr(self, slice_v: ir.Value, at: ir.Value, elem: T.Type) -> ir.Value:
+        b = self.builder
+        base = b.extract_value(slice_v, 0)
+        return self.byte_gep(base, at, self.m.mem_type(elem))
+
+    def byte_gep(self, base: ir.Value, idx: ir.Value, ety: ir.Type) -> ir.Value:
+        """``base + idx`` elements of ``ety`` (no ``inbounds``)."""
+        b = self.builder
+        if base.type.is_opaque:
+            return b.gep(base, [idx], inbounds=False, source_etype=ety)
+        return b.gep(self.typed_ptr(base, ety), [idx], inbounds=False)
+
+    def vector_op(self, rv: cir.VectorOp, dest: cir.Place) -> None:
+        """One ``cir.VectorOp``: LLVM vector instructions and the matching
+        ``llvm.*`` vector intrinsics, never a fast-math flag (spec 8.3);
+        loads and stores of vector memory carry the element alignment
+        (``load_unchecked`` / ``store_unchecked``) or the vector's (its own
+        slot)."""
+        b = self.builder
+        op = rv.op
+        if op == "to_array":
+            self.vec_to_array(rv, dest)
+            return
+        if op == "store_unchecked":
+            self.vec_store(rv)
+            return
+        if op == "from_array":
+            out = self.vec_from_array(rv)
+        else:
+            out = self.vec_value(rv)
+        dty = self.fn.place_type(dest)
+        ptr = self.typed_ptr(self.place_address(dest), self.m.mem_type(dty))
+        if isinstance(dty, T.VectorType):
+            b.store(out, ptr, align=T.align_of(dty))
+        else:
+            b.store(out, ptr)
+
+    def vec_to_array(self, rv: cir.VectorOp, dest: cir.Place) -> None:
+        b = self.builder
+        v = self.operand(rv.args[0])
+        vt = self.fn.operand_type(rv.args[0])
+        assert isinstance(vt, T.VectorType)
+        aty = self.m.mem_type(T.ArrayType(vt.elem, vt.lanes))
+        base = self.typed_ptr(self.place_address(dest), aty)
+        k = 0
+        while k < vt.lanes:
+            x = b.extract_element(v, ir.Constant(I32, k))
+            b.store(x, b.gep(base, [ir.Constant(I32, 0), ir.Constant(I32, k)], inbounds=True))
+            k += 1
+
+    def vec_from_array(self, rv: cir.VectorOp) -> ir.Value:
+        b = self.builder
+        vt = rv.ty
+        assert isinstance(vt, T.VectorType)
+        a = rv.args[0]
+        aty = self.m.mem_type(T.ArrayType(vt.elem, vt.lanes))
+        out: ir.Value = ir.Constant(self.vec_llty(vt), None)
+        if isinstance(a, cir.Const) or not is_indirect(self.fn.operand_type(a)):
+            arr = self.operand(a)
+            k = 0
+            while k < vt.lanes:
+                out = b.insert_element(out, b.extract_value(arr, k), ir.Constant(I32, k))
+                k += 1
+            return out
+        base = self.typed_ptr(self.operand_address(a), aty)
+        k2 = 0
+        while k2 < vt.lanes:
+            x = b.load(b.gep(base, [ir.Constant(I32, 0), ir.Constant(I32, k2)], inbounds=True),
+                       typ=self.m.mem_type(vt.elem))
+            out = b.insert_element(out, x, ir.Constant(I32, k2))
+            k2 += 1
+        return out
+
+    def vec_store(self, rv: cir.VectorOp) -> None:
+        """``v.store_unchecked(xs, at)``: ``N`` elements from element ``at``
+        of the slice, at the element alignment (a mask lane by lane: a
+        `[]bool` holds one byte per element)."""
+        b = self.builder
+        v = self.operand(rv.args[0])
+        vt = self.fn.operand_type(rv.args[0])
+        assert isinstance(vt, T.VectorType)
+        p = self.vec_elem_ptr(self.operand(rv.args[1]), self.operand(rv.args[2]), vt.elem)
+        if vt.is_mask():
+            k = 0
+            while k < vt.lanes:
+                b.store(b.extract_element(v, ir.Constant(I32, k)), self.byte_gep(p, ir.Constant(I64, k), ir.IntType(1)))
+                k += 1
+            return
+        b.store(v, self.typed_ptr(p, self.vec_llty(vt)), align=T.align_of(vt.elem))
+
+    def vec_value(self, rv: cir.VectorOp) -> ir.Value:
+        b = self.builder
+        op = rv.op
+        args = [self.operand(a) for a in rv.args]
+        t0 = self.fn.operand_type(rv.args[0]) if len(rv.args) > 0 else rv.ty
+        if op == "load_unchecked":
+            vt = rv.ty
+            assert isinstance(vt, T.VectorType)
+            p = self.vec_elem_ptr(args[0], args[1], vt.elem)
+            if vt.is_mask():
+                out: ir.Value = ir.Constant(self.vec_llty(vt), None)
+                k = 0
+                while k < vt.lanes:
+                    x = b.load(self.byte_gep(p, ir.Constant(I64, k), ir.IntType(1)), typ=ir.IntType(1))
+                    out = b.insert_element(out, x, ir.Constant(I32, k))
+                    k += 1
+                return out
+            return b.load(self.typed_ptr(p, self.vec_llty(vt)), typ=self.vec_llty(vt), align=T.align_of(vt.elem))
+        if op == "splat":
+            vt2 = rv.ty
+            assert isinstance(vt2, T.VectorType)
+            return self.vec_splat(args[0], vt2)
+        assert isinstance(t0, T.VectorType)
+        vt = t0
+        elem = vt.elem
+        signed = isinstance(elem, T.IntType) and elem.signed
+        isf = isinstance(elem, T.FloatType)
+        if op == "extract":
+            return b.extract_element(args[0], args[1])
+        if op == "insert":
+            return b.insert_element(args[0], args[2], args[1])
+        if op in ("eq", "ne", "lt", "le", "gt", "ge"):
+            return self.vec_cmp(op, vt, args[0], args[1])
+        if op == "add" or op == "add_wrap":
+            return b.fadd(args[0], args[1]) if isf else b.add(args[0], args[1])
+        if op == "sub" or op == "sub_wrap":
+            return b.fsub(args[0], args[1]) if isf else b.sub(args[0], args[1])
+        if op == "mul" or op == "mul_wrap":
+            return b.fmul(args[0], args[1]) if isf else b.mul(args[0], args[1])
+        if op == "div":
+            if isf:
+                return b.fdiv(args[0], args[1])
+            return b.sdiv(args[0], args[1]) if signed else b.udiv(args[0], args[1])
+        if op == "rem":
+            return b.srem(args[0], args[1]) if signed else b.urem(args[0], args[1])
+        if op == "and":
+            return b.and_(args[0], args[1])
+        if op == "or":
+            return b.or_(args[0], args[1])
+        if op == "xor":
+            return b.xor(args[0], args[1])
+        if op == "neg":
+            return b.fneg(args[0])
+        if op == "bitnot":
+            ones = ir.Constant(self.vec_llty(vt), [1 if vt.is_mask() else -1] * vt.lanes)
+            if isinstance(elem, T.IntType):
+                ones = self.vec_const_int(vt, -1)
+            return b.xor(args[0], ones)
+        if op == "shl" or op == "shr":
+            bits = T.lane_bits(vt)
+            amt = args[1]
+            aw = amt.type.width
+            lt = ir.IntType(bits)
+            if aw > bits:
+                amt = b.trunc(amt, lt)
+            elif aw < bits:
+                amt = b.zext(amt, lt)
+            s = self.vec_splat(amt, vt)
+            if op == "shl":
+                return b.shl(args[0], s)
+            return b.ashr(args[0], s) if signed else b.lshr(args[0], s)
+        if op == "shl_wrapping" or op == "shr_wrapping":
+            m = b.and_(args[1], self.vec_const_int(vt, T.lane_bits(vt) - 1))
+            if op == "shl_wrapping":
+                return b.shl(args[0], m)
+            return b.ashr(args[0], m) if signed else b.lshr(args[0], m)
+        if op == "min":
+            return self.vec_select_cmp("le", vt, args[0], args[1])
+        if op == "max":
+            return self.vec_select_cmp("ge", vt, args[0], args[1])
+        if op == "clamp":
+            low = self.vec_select_cmp("ge", vt, args[0], args[1])
+            return self.vec_select_cmp("le", vt, low, args[2])
+        if op in ("saturating_add", "saturating_sub"):
+            kind = "add" if op == "saturating_add" else "sub"
+            return self.vec_intrinsic(("s" if signed else "u") + kind + ".sat", vt, [args[0], args[1]])
+        if op == "saturating_mul":
+            return self.vec_saturating_mul(vt, args[0], args[1])
+        if op in ("overflows_add", "overflows_sub", "overflows_mul"):
+            kind2 = op[len("overflows_"):]
+            pair = ir.LiteralStructType([self.vec_llty(vt), ir.VectorType(ir.IntType(1), vt.lanes)])
+            r = self.vec_intrinsic(("s" if signed else "u") + kind2 + ".with.overflow", vt, [args[0], args[1]], pair)
+            flags = b.extract_value(r, 1)
+            return self.vec_reduce("or", T.VectorType(vt.lanes, T.BOOL), flags)
+        if op == "div_ok":
+            nz = b.icmp_unsigned("!=", args[1], self.vec_const_int(vt, 0))
+            if signed:
+                assert isinstance(elem, T.IntType)
+                not_min = b.icmp_signed("!=", args[0], self.vec_const_int(vt, elem.min))
+                not_m1 = b.icmp_signed("!=", args[1], self.vec_const_int(vt, -1))
+                nz = b.and_(nz, b.or_(not_min, not_m1))
+            return self.vec_all(nz, vt.lanes)
+        if op in ("count_ones", "leading_zeros", "trailing_zeros", "byte_swap", "reverse_bits"):
+            if op == "byte_swap":
+                if T.lane_bits(vt) == 8:
+                    return args[0]
+                return self.vec_intrinsic("bswap", vt, [args[0]])
+            if op == "reverse_bits":
+                return self.vec_intrinsic("bitreverse", vt, [args[0]])
+            if op == "count_ones":
+                return self.vec_intrinsic("ctpop", vt, [args[0]])
+            name = "ctlz" if op == "leading_zeros" else "cttz"
+            return self.vec_intrinsic(name, vt, [args[0], ir.Constant(ir.IntType(1), 0)])
+        if op in VEC_FLOAT_INTRINSICS:
+            return self.vec_intrinsic(VEC_FLOAT_INTRINSICS[op], vt, args)
+        if op == "select":
+            return b.select(args[0], args[1], args[2])
+        if op == "all":
+            return self.vec_reduce("and", vt, args[0])
+        if op == "any":
+            return self.vec_reduce("or", vt, args[0])
+        if op == "count" or op == "to_bits":
+            bits_v = b.bitcast(args[0], ir.IntType(vt.lanes))
+            if op == "count":
+                c = b.call(self.m.llvm_intrinsic(f"llvm.ctpop.i{vt.lanes}", ir.IntType(vt.lanes),
+                                                 [ir.IntType(vt.lanes)]), [bits_v])
+                return int_resize(b, c, vt.lanes, 32)
+            rbits = self.m.mem_type(rv.ty).width
+            return int_resize(b, bits_v, vt.lanes, rbits)
+        if op == "shuffle" or op == "swizzle":
+            idx = rv.extra
+            assert isinstance(idx, tuple)
+            other = args[1] if op == "shuffle" else args[0]
+            return b.shuffle_vector(args[0], other, ir.Constant(ir.VectorType(I32, len(idx)), list(idx)))
+        if op.startswith("reduce_"):
+            return self.vec_reduction(op, vt, args[0])
+        if op == "widen" or op == "truncate" or op == "convert":
+            dst = rv.ty
+            assert isinstance(dst, T.VectorType)
+            return self.vec_convert(vt, dst, args[0])
+        if op == "bit_cast":
+            return b.bitcast(args[0], self.m.mem_type(rv.ty))
+        if op == "convert_ok":
+            dl = rv.extra
+            assert isinstance(dl, T.Type)
+            return self.vec_convert_ok(vt, dl, args[0])
+        raise CodegenInternalError(f"unknown vector operation {op}")
+
+    def vec_reduction(self, op: str, vt: T.VectorType, v: ir.Value) -> ir.Value:
+        """``llvm.vector.reduce.*``; the float sum and product are the
+        ordered (sequential) forms starting at ``-0.0`` / ``1.0``: no
+        ``reassoc`` flag, so the result is deterministic (spec 3.6)."""
+        elem = vt.elem
+        b = self.builder
+        if isinstance(elem, T.FloatType):
+            fty = self.m.mem_type(elem)
+            suffix = vector_suffix(vt)
+            if op == "reduce_add" or op == "reduce_mul":
+                name = "fadd" if op == "reduce_add" else "fmul"
+                start = ir.Constant(fty, -0.0 if op == "reduce_add" else 1.0)
+                return b.call(self.m.llvm_intrinsic(f"llvm.vector.reduce.{name}.{suffix}", fty, [fty, v.type]),
+                              [start, v])
+            name2 = "fminimum" if op == "reduce_minimum" else "fmaximum"
+            return b.call(self.m.llvm_intrinsic(f"llvm.vector.reduce.{name2}.{suffix}", fty, [v.type]), [v])
+        signed = isinstance(elem, T.IntType) and elem.signed
+        names = {"reduce_add_wrapping": "add", "reduce_mul_wrapping": "mul", "reduce_and": "and",
+                 "reduce_or": "or", "reduce_xor": "xor", "reduce_min": "smin" if signed else "umin",
+                 "reduce_max": "smax" if signed else "umax"}
+        return self.vec_reduce(names[op], vt, v)
+
+    def vec_saturating_mul(self, vt: T.VectorType, a: ir.Value, b2: ir.Value) -> ir.Value:
+        """Widen each lane to twice its width, multiply, clamp, narrow."""
+        b = self.builder
+        elem = vt.elem
+        assert isinstance(elem, T.IntType)
+        bits = elem.bits
+        wide = ir.VectorType(ir.IntType(2 * bits), vt.lanes)
+        if elem.signed:
+            wa = b.sext(a, wide)
+            wb = b.sext(b2, wide)
+        else:
+            wa = b.zext(a, wide)
+            wb = b.zext(b2, wide)
+        p = b.mul(wa, wb)
+        hi = ir.Constant(wide, [elem.max] * vt.lanes)
+        lo = ir.Constant(wide, [normalize_int(elem.min, 2 * bits)] * vt.lanes)
+        if elem.signed:
+            p = b.select(b.icmp_signed(">", p, hi), hi, p)
+            p = b.select(b.icmp_signed("<", p, lo), lo, p)
+        else:
+            p = b.select(b.icmp_unsigned(">", p, hi), hi, p)
+        return b.trunc(p, self.vec_llty(vt))
+
+    def vec_convert(self, src: T.VectorType, dst: T.VectorType, v: ir.Value) -> ir.Value:
+        """A lane-wise numeric conversion: integer resize by the source's
+        signedness (widening, ``truncate``), int <-> float, float resize; the
+        float-to-integer one only runs on lanes ``convert_ok`` accepted."""
+        b = self.builder
+        a = src.elem
+        d = dst.elem
+        dty = self.vec_llty(dst)
+        if isinstance(a, T.IntType) and isinstance(d, T.IntType):
+            if d.bits < a.bits:
+                return b.trunc(v, dty)
+            if d.bits > a.bits:
+                return b.sext(v, dty) if a.signed else b.zext(v, dty)
+            return v
+        if isinstance(a, T.IntType) and isinstance(d, T.FloatType):
+            return b.sitofp(v, dty) if a.signed else b.uitofp(v, dty)
+        if isinstance(a, T.FloatType) and isinstance(d, T.IntType):
+            return b.fptosi(v, dty) if d.signed else b.fptoui(v, dty)
+        assert isinstance(a, T.FloatType) and isinstance(d, T.FloatType)
+        if d.bits < a.bits:
+            return b.fptrunc(v, dty)
+        if d.bits > a.bits:
+            return b.fpext(v, dty)
+        return v
+
+    def vec_convert_ok(self, src: T.VectorType, d: T.Type, v: ir.Value) -> ir.Value:
+        """Every lane of ``v`` converts to the lane type ``d`` exactly (not
+        out of range; a NaN only into integers): the vector ``try_from`` test
+        (D-322, D-329)."""
+        b = self.builder
+        a = src.elem
+        n = src.lanes
+        dst = T.VectorType(n, d)
+        if isinstance(a, T.IntType) and isinstance(d, T.IntType):
+            ok: ir.Value = ir.Constant(ir.VectorType(ir.IntType(1), n), [1] * n)
+            if d.min > a.min:
+                lo = self.vec_const_int(src, d.min)
+                ok = b.and_(ok, b.icmp_signed(">=", v, lo) if a.signed else b.icmp_unsigned(">=", v, lo))
+            if d.max < a.max:
+                hi = self.vec_const_int(src, d.max)
+                ok = b.and_(ok, b.icmp_signed("<=", v, hi) if a.signed else b.icmp_unsigned("<=", v, hi))
+            return self.vec_all(ok, n)
+        sty = self.vec_llty(src)
+        if isinstance(a, T.FloatType) and isinstance(d, T.IntType):
+            lo_f = float(d.min)
+            hi_f = float(1 << (d.bits - 1)) if d.signed else float(1 << d.bits)
+            inr = b.and_(b.fcmp_ordered(">=", v, ir.Constant(sty, [lo_f] * n)),
+                         b.fcmp_ordered("<", v, ir.Constant(sty, [hi_f] * n)))
+            guarded = b.select(inr, v, ir.Constant(sty, None))
+            c = self.vec_convert(src, dst, guarded)
+            back = self.vec_convert(dst, src, c)
+            return self.vec_all(b.and_(inr, b.fcmp_ordered("==", back, v)), n)
+        if isinstance(a, T.IntType) and isinstance(d, T.FloatType):
+            c2 = self.vec_convert(src, dst, v)
+            cty = self.vec_llty(dst)
+            lo2 = float(a.min)
+            hi2 = float(1 << (a.bits - 1)) if a.signed else float(1 << a.bits)
+            inr2 = b.and_(b.fcmp_ordered(">=", c2, ir.Constant(cty, [lo2] * n)),
+                          b.fcmp_ordered("<", c2, ir.Constant(cty, [hi2] * n)))
+            guarded2 = b.select(inr2, c2, ir.Constant(cty, None))
+            back2 = self.vec_convert(dst, src, guarded2)
+            return self.vec_all(b.and_(inr2, b.icmp_unsigned("==", back2, v)), n)
+        c3 = self.vec_convert(src, dst, v)
+        back3 = self.vec_convert(dst, src, c3)
+        # Float to float: a NaN lane converts (unordered), as scalar
+        # `try_from` (D-269, D-329).
+        return self.vec_all(b.fcmp_unordered("==", back3, v), n)
 
     # --- views (phase 4h, decisions D-202) --------------------------------
 
@@ -2278,6 +3062,9 @@ class FunctionGen:
             if isinstance(rv, cir.Intrinsic):
                 self.intrinsic(rv, inst.dest)
                 return
+            if isinstance(rv, cir.VectorOp):
+                self.vector_op(rv, inst.dest)  # phase 5.3
+                return
             dest_ty = self.fn.place_type(inst.dest)
             if is_indirect(dest_ty):
                 if isinstance(rv, cir.Use):
@@ -2347,7 +3134,7 @@ class FunctionGen:
         if len(inst.args) < len(param_types) or (len(inst.args) > len(param_types) and not variadic):
             raise CodegenInternalError(f"call to `{llfn.name}` with {len(inst.args)} arguments")
         args: list[ir.Value] = []
-        sret = charmi and is_indirect(ret)
+        sret = charmi and by_pointer(ret)
         sret_slot: ir.Value | None = None
         sret_direct = False
         if sret:
@@ -2369,8 +3156,8 @@ class FunctionGen:
             if i < len(param_types):
                 if is_novalue(param_types[i]):
                     continue
-                if charmi and is_indirect(param_types[i]):
-                    args.append(self.opaque(self.operand_address(op)))
+                if charmi and by_pointer(param_types[i]):
+                    args.append(self.opaque(self.arg_address(op)))
                     continue
                 args.append(self.operand(op))
             else:
@@ -2398,7 +3185,7 @@ class FunctionGen:
         view = self.operand(inst.args[0])
         ret = sl.ret
         args: list[ir.Value] = []
-        sret = is_indirect(ret)
+        sret = by_pointer(ret)
         sret_slot: ir.Value | None = None
         if sl.consumes:
             llfn = self.consumer_callee(inst, view)
@@ -2428,8 +3215,8 @@ class FunctionGen:
             i += 1
             if is_novalue(pt):
                 continue
-            if is_indirect(pt):
-                args.append(self.opaque(self.operand_address(op)))
+            if by_pointer(pt):
+                args.append(self.opaque(self.arg_address(op)))
                 continue
             args.append(self.operand(op))
         attrs: tuple[str, ...] = ()
@@ -2479,6 +3266,13 @@ class FunctionGen:
             # `unreachable` is undefined behaviour if executed, so it is only
             # emitted where the CIR contract guarantees it: after a call to a
             # never-returning function in the same block.
+            if t.hint:
+                # `std.hint.unreachable()` (phase 5.3, D-326): what unsafe
+                # code promised; tagged for the trap audit.
+                ins = LocatedUnreachable(b.block)
+                b._set_terminator(ins)
+                ins.set_metadata("charmi.hint", self.m.module.add_metadata([]))
+                return
             if not block_calls_never(self.fn, block):
                 raise CodegenInternalError(
                     f"bb{block.id} of `{self.fn.name}` ends in `unreachable` without a never-returning call"
@@ -2509,7 +3303,11 @@ class FunctionGen:
         if t.value is None:
             raise CodegenInternalError(f"`return` without a value in `{self.fn.name}`")
         if self.sret:
-            self.copy_memory(self.llfn.args[0], self.operand_address(t.value), ret, True)
+            if is_indirect(ret):
+                self.copy_memory(self.llfn.args[0], self.operand_address(t.value), ret, True)
+            else:
+                # A wide vector result (D-329) is a first-class value.
+                self.builder.store(self.operand(t.value), self.typed_ptr(self.llfn.args[0], self.m.mem_type(ret)))
             b.ret_void()
             return
         b.ret(self.operand(t.value))
@@ -2545,7 +3343,9 @@ def emitted_program(prog: cir.Program) -> cir.Program:
     calls.  The other CIR checkers still checked every function."""
     functions: list[cir.Function] = []
     for fn in prog.functions:
-        if fn.reachable:
+        # A `@target_features` function of another architecture is checked
+        # but never emitted (phase 5.3, D-325).
+        if fn.reachable and not fn.foreign_target:
             functions.append(fn)
     vtables: list[cir.VTable] = []
     for vt in prog.vtables:

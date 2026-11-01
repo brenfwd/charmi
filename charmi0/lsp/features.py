@@ -1078,6 +1078,133 @@ NUMERIC_STATICS: dict[str, tuple[str, str, str]] = {
 }
 
 
+# The built-in members of `Vector(N, T)` (phase 5.3, spec 3.6, decisions
+# D-319): name -> (signature, one-line doc).  `V` is the vector type, `T` its
+# lane type, `M` the mask `Vector(N, bool)`; which names a value has is
+# reflect.py's `vector_value_members` (by lane type).
+VECTOR_MEMBER_DOCS: dict[str, tuple[str, str]] = {
+    "splat": ("V.splat(x: T) V", "every lane `x`"),
+    "from_array": ("V.from_array(a: [N]T) V", "the lanes of an array"),
+    "load": ("V.load(xs: []T, at: usize) ?V", "`xs[at..at + N]`, or None past the end of `xs`"),
+    "load_unchecked": ("V.load_unchecked(xs: []T, at: usize) V", "unsafe: `at + N <= xs.len` is the caller's proof"),
+    "try_from": ("V.try_from(v: Vector(N, U)) ?V", "every lane converted exactly, else None (a NaN lane is None)"),
+    "Index": ("V.Index", "`Range(usize, 0, N - 1)`: a lane index that needs no proof"),
+    "to_array": ("to_array() [N]T", "the lanes as an array"),
+    "get": ("get(i: usize) ?T", "lane `i`, or None when `i >= N`"),
+    "shuffle": ("shuffle(b: V, idx: [M]u32) Vector(M, T)", "lanes of `self` (indices below N) and `b` (N to "
+                                                              "2N - 1); the indices are constants"),
+    "swizzle": ("swizzle(idx: [M]u32) Vector(M, T)", "lanes of `self` picked by constant indices"),
+    "store": ("store(xs: []mut T, at: usize) bool", "writes the lanes to `xs[at..at + N]`; false (nothing written) "
+                                                    "past the end"),
+    "store_unchecked": ("store_unchecked(xs: []mut T, at: usize) void", "unsafe: `at + N <= xs.len` is the caller's "
+                                                                        "proof"),
+    "bit_cast": ("bit_cast(U) U", "the same bits as another vector or scalar of the same size"),
+    "truncate": ("truncate(U) Vector(N, U)", "each lane wrapped to a narrower integer type"),
+    "checked_add": ("checked_add(b: V) ?V", "None when some lane overflows"),
+    "checked_sub": ("checked_sub(b: V) ?V", "None when some lane overflows"),
+    "checked_mul": ("checked_mul(b: V) ?V", "None when some lane overflows"),
+    "checked_div": ("checked_div(b: V) ?V", "None when some lane divides by 0 or is MIN / -1"),
+    "checked_rem": ("checked_rem(b: V) ?V", "None when some lane divides by 0 or is MIN % -1"),
+    "saturating_add": ("saturating_add(b: V) V", "lane-wise, clamped at the lane type's bounds"),
+    "saturating_sub": ("saturating_sub(b: V) V", "lane-wise, clamped at the lane type's bounds"),
+    "saturating_mul": ("saturating_mul(b: V) V", "lane-wise, clamped at the lane type's bounds"),
+    "shl_wrapping": ("shl_wrapping(n: V) V", "lane-wise shift by `n` masked to the lane width"),
+    "shr_wrapping": ("shr_wrapping(n: V) V", "lane-wise shift by `n` masked to the lane width"),
+    "min": ("min(b: V) V", "the lane-wise smaller"),
+    "max": ("max(b: V) V", "the lane-wise larger"),
+    "clamp": ("clamp(lo: V, hi: V) V", "each lane limited to [lo, hi]"),
+    "count_ones": ("count_ones() V", "set bits per lane"),
+    "leading_zeros": ("leading_zeros() V", "leading zero bits per lane"),
+    "trailing_zeros": ("trailing_zeros() V", "trailing zero bits per lane"),
+    "byte_swap": ("byte_swap() V", "bytes of each lane reversed"),
+    "reverse_bits": ("reverse_bits() V", "bits of each lane reversed"),
+    "reduce_add_wrapping": ("reduce_add_wrapping() T", "the wrapping sum of the lanes"),
+    "reduce_mul_wrapping": ("reduce_mul_wrapping() T", "the wrapping product of the lanes"),
+    "reduce_min": ("reduce_min() T", "the smallest lane"),
+    "reduce_max": ("reduce_max() T", "the largest lane"),
+    "reduce_and": ("reduce_and() T", "the lanes AND-ed"),
+    "reduce_or": ("reduce_or() T", "the lanes OR-ed"),
+    "reduce_xor": ("reduce_xor() T", "the lanes XOR-ed"),
+    "sqrt": ("sqrt() V", "IEEE square root per lane"),
+    "floor": ("floor() V", "per lane"),
+    "ceil": ("ceil() V", "per lane"),
+    "trunc": ("trunc() V", "per lane"),
+    "round": ("round() V", "per lane, ties away from zero"),
+    "round_even": ("round_even() V", "per lane, ties to even"),
+    "abs": ("abs() V", "per lane"),
+    "copysign": ("copysign(b: V) V", "the magnitude of `self` with the sign of `b`, per lane"),
+    "minimum": ("minimum(b: V) V", "IEEE 754-2019 minimum per lane (a NaN wins, -0.0 < 0.0)"),
+    "maximum": ("maximum(b: V) V", "IEEE 754-2019 maximum per lane"),
+    "fma": ("fma(b: V, c: V) V", "`self * b + c` rounded once, per lane"),
+    "reduce_add": ("reduce_add() T", "the lanes added in order from -0.0 (no reassociation)"),
+    "reduce_mul": ("reduce_mul() T", "the lanes multiplied in order"),
+    "reduce_minimum": ("reduce_minimum() T", "the IEEE minimum of the lanes"),
+    "reduce_maximum": ("reduce_maximum() T", "the IEEE maximum of the lanes"),
+    "select": ("select(a: Vector(N, T), b: Vector(N, T)) Vector(N, T)", "lane k of `a` where this mask is true, "
+                                                                          "else of `b`"),
+    "all": ("all() bool", "every lane is true"),
+    "any": ("any() bool", "some lane is true"),
+    "count": ("count() Range(u32, 0, N + 1)", "how many lanes are true"),
+    "to_bits": ("to_bits() uN", "lane k is bit k (an unsigned integer of at least N bits)"),
+}
+
+
+def vector_of(t: object) -> T.VectorType | None:
+    """The vector type of ``t`` (through references and an Option), if any."""
+    n = 0
+    while isinstance(t, T.RefType) and n < 16:
+        t = t.pointee
+        n += 1
+    if isinstance(t, T.EnumType) and T.is_option(t):
+        for v in t.variants:
+            if v.payload is not None:
+                t = v.payload
+    if isinstance(t, T.VectorType):
+        return t
+    return None
+
+
+def vector_method_items(ty: T.VectorType) -> list[dict]:
+    """Method completion for a vector value (phase 5.3)."""
+    out: list[dict] = []
+    for name in RF.vector_value_members(ty):
+        sig, doc = VECTOR_MEMBER_DOCS.get(name, (name + "()", ""))
+        out.append({"label": name, "kind": CK_METHOD, "detail": sig, "documentation": doc, "sortText": "1" + name})
+    return out
+
+
+def vector_member_hover(idx: Index, offset: int) -> tuple[int, int, str] | None:
+    """Hover on a vector member: `reduce_add` in `v.reduce_add()` (the
+    receiver's type says it is a vector) and `splat` in `V.splat(x)` (the
+    call makes a vector): the signature, the vector type and one line."""
+    w = word_at(idx.text, offset)
+    if w is None:
+        return None
+    name = idx.text[w[0]:w[1]]
+    if name not in VECTOR_MEMBER_DOCS:
+        return None
+    k = w[0] - 1
+    while k >= 0 and idx.text[k] in " \t":
+        k -= 1
+    if k < 1 or idx.text[k] != ".":
+        return None
+    vt: T.VectorType | None = None
+    if name in RF.VECTOR_TYPE_MEMBERS:
+        made = idx.type_at(w[0])
+        if made is not None:
+            vt = vector_of(made[2])
+    if vt is None:
+        recv = idx.type_at(k - 1)
+        if recv is not None and recv[1] <= k:
+            vt = vector_of(recv[2])
+        if vt is not None and name not in RF.vector_value_members(vt) and name not in RF.VECTOR_TYPE_MEMBERS:
+            return None
+    if vt is None:
+        return None
+    sig, doc = VECTOR_MEMBER_DOCS[name]
+    return (w[0], w[1], hover_markdown(sig, [doc + " (spec 3.6)", "member of `" + str(vt) + "`"], None))
+
+
 def numeric_method_items(ty: T.Type) -> list[dict]:
     """Method completion for an integer or float value (phase 5g)."""
     kind = "int" if isinstance(ty, T.IntType) else "float"
@@ -1160,6 +1287,9 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
         return {"contents": {"kind": "markdown", "value": conv[2]}, "range": li.range_of(conv[0], conv[1])}
     o = idx.occurrence_at(offset)
     if o is None:
+        vm = vector_member_hover(idx, offset)
+        if vm is not None:
+            return {"contents": {"kind": "markdown", "value": vm[2]}, "range": li.range_of(vm[0], vm[1])}
         nm = numeric_method_hover(idx, offset)
         if nm is not None:
             return {"contents": {"kind": "markdown", "value": nm[2]}, "range": li.range_of(nm[0], nm[1])}
@@ -1223,6 +1353,14 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
             else:
                 note = PRIMITIVE_DOCS.get(word, "primitive type")
             md = hover_markdown(word, ["primitive type: " + note + " (free)"], None)
+            return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(w[0], w[1])}
+        if word == "Vector" and not in_comment_or_string(idx.text, offset):
+            # The built-in type constructor (phase 5.3, spec 3.6), named where
+            # no declaration of the name exists (a user `Vector` shadows it).
+            md = hover_markdown("fn Vector(comptime N: usize, comptime T: type) type",
+                                ["built-in type constructor: `N` lanes of an integer, float or `bool` type `T` "
+                                 "(N a power of two, at most 512 bits; `bool` lanes make a mask) (spec 3.6)",
+                                 "lane-wise operators, comparisons give masks, `v[i]` reads a lane"], None)
             return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(w[0], w[1])}
         if word in META_DOCS and not in_comment_or_string(idx.text, offset):
             # A soft built-in type of macros, named where no declaration of
@@ -2297,6 +2435,8 @@ def foreign_member_items(idx: Index, name: str, offset: int) -> list[dict] | Non
         n += 1
     if isinstance(ty, (T.IntType, T.FloatType)):
         return numeric_method_items(ty)  # `x.bit_cast(u32)`, `x.truncate(u8)` (phase 5g)
+    if isinstance(ty, T.VectorType):
+        return vector_method_items(ty)  # `v.reduce_add()`, `m.any()` (phase 5.3)
     if not isinstance(ty, (T.StructType, T.EnumType)):
         return None
     here = idx.scope if isinstance(idx.scope, R.ModuleScope) else None

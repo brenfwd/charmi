@@ -272,7 +272,8 @@ class Const:
     a ``Function`` (``ty`` a ``FnType``: the function's address, phase 2e,
     decisions D-090), a frozen ``comptime.MemObject`` (``ty`` ``&T`` or
     ``[]T``: read-only static data computed at compile time, from
-    ``hir.HStatic``; phase 4a, decisions D-140).  ``span``: for a function's address, where it is
+    ``hir.HStatic``; phase 4a, decisions D-140), a tuple of lane values
+    (``ty`` a ``VectorType``: a constant vector, phase 5.3).  ``span``: for a function's address, where it is
     taken (the function's name or the closure literal; phase 3d, P006's
     notes); it takes no part in equality."""
 
@@ -626,6 +627,30 @@ class Intrinsic:
 
 
 @dataclass(frozen=True)
+class VectorOp:
+    """A vector operation (spec 3.6; phase 5.3, ``hir.HVectorOp``): ``op``
+    names it (the lane-wise operators and methods, "splat", "from_array",
+    "to_array", "extract" / "insert" -- lane ``args[1]`` --, "shuffle" with
+    the lane indices in ``extra``, the reductions, "widen" / "truncate" /
+    "bit_cast" / "convert", "load_unchecked" / "store_unchecked" on a slice,
+    and the tests lowering's control flow branches on: "overflows_add" /
+    "overflows_sub" / "overflows_mul" and "div_ok" (a ``bool``),
+    "convert_ok" (``bool``: every lane of ``args[0]`` converts to the lane
+    type of ``extra``)), ``ty`` its result, ``args`` its operands (copied:
+    vectors are free).  ``site`` is the obligation of a lane index
+    ("extract" / "insert": P005 against ``N``) or of a scalar shift amount
+    ("shl" / "shr": P004), discharged by the range analysis; None for every
+    other op.  No loans: a slice operand is read or written for the
+    operation only."""
+
+    op: str
+    ty: Type
+    args: tuple[Operand, ...]
+    extra: object = None
+    site: "BoundsSite | OpSite | None" = None
+
+
+@dataclass(frozen=True)
 class ViewSlot:
     """What a call through a view calls (``Call.slot``, phase 4h): method
     slot ``slot`` of the table of the view ``Call.args[0]``, the member
@@ -647,7 +672,7 @@ class ViewSlot:
 
 Rvalue = (Use | Ref | RawAddr | BinOp | UnOp | Cast | BitCast | MakeStruct | MakeAggregate
           | RepeatArray | MakeSlice | MakeEnum | Discriminant | IndexRef | OverflowOp | TakeElem
-          | EnterRecursion | MakeView | ViewConst | Upcast | Intrinsic)
+          | EnterRecursion | MakeView | ViewConst | Upcast | Intrinsic | VectorOp)
 
 
 # ---------------------------------------------------------------------------
@@ -850,6 +875,10 @@ class Unreachable:
 
     span: Span | None = None
     compile_error: bool = False
+    # Phase 5.3 (spec 3.6, decisions D-326): `std.hint.unreachable()`, which
+    # `unsafe` code promises is never reached; codegen emits a plain
+    # `unreachable` tagged `!charmi.hint` (the trap audit allows it).
+    hint: bool = False
 
 
 Terminator = Goto | Branch | Return | Unreachable
@@ -924,6 +953,11 @@ class Function:
     # other CIR checkers still check it); True until the call graph ran.
     is_pub: bool = False
     reachable: bool = True
+    # Phase 5.3 (decisions D-325): ``hir.HFunction.target_features`` (codegen
+    # gives the function a `"target-features"` attribute with the build's
+    # features plus these) and ``foreign_target`` (checked, never emitted).
+    target_features: list[str] = field(default_factory=list)
+    foreign_target: bool = False
     # The call function of a linear closure (phase 2e, decisions D-092): its
     # first parameter is the closure by value, so each call consumes the
     # closure; the linearity checker reports a call of a consumed closure
@@ -1178,6 +1212,8 @@ def fmt_const(op: Const) -> str:
         return "const {}"
     if isinstance(v, (bool, int, float)):
         return f"const {v}: {op.ty}"
+    if isinstance(v, tuple):
+        return "const <" + ", ".join(str(x) for x in v) + f">: {op.ty}"  # a vector (phase 5.3)
     return f"const static: {op.ty}"  # a `comptime.MemObject` (phase 4a, D-140)
 
 
@@ -1251,6 +1287,17 @@ def fmt_rvalue(fn: Function, rv: Rvalue) -> str:
         if rv.type_arg is not None:
             targ = f"<{rv.type_arg}>"
         return f"intrinsic {rv.name}{targ}({ops}) : {rv.ty}"
+    if isinstance(rv, VectorOp):
+        vops = ", ".join(fmt_operand(fn, a) for a in rv.args)
+        ext = ""
+        if isinstance(rv.extra, tuple):
+            ext = " [" + ", ".join(str(k) for k in rv.extra) + "]"
+        elif isinstance(rv.extra, Type):
+            ext = f" <{rv.extra}>"
+        chk = ""
+        if rv.site is not None:
+            chk = " (checked)"
+        return f"vector {rv.op}({vops}){ext}{chk} : {rv.ty}"
     if isinstance(rv, Upcast):
         path = ", ".join(str(k) for k in rv.path)
         return f"upcast {fmt_operand(fn, rv.operand)} via [{path}] : {rv.ty}"

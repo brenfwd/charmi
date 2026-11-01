@@ -214,6 +214,13 @@ class FnSymbol(Symbol):
         # Phase 4b: an instance as types and error sets name it, with its
         # arguments only (``max(i32)``: ``max(i32).Error``, D-147).
         self.short_text = ""
+        # Phase 5.3 (decisions D-325): the names of its `@target_features`
+        # (None until sema read them), whether one belongs to another
+        # architecture, and the extra features a generic instance inherited
+        # from the `@target_features` function that instantiated it.
+        self.tf_names: list[str] | None = None
+        self.tf_foreign = False
+        self.inherited_features: tuple[str, ...] = ()
         # Phase 4b (decisions D-146, D-147, D-148, D-149): ``env`` -- the
         # comptime environment of an associated fn of a constructed type
         # (the constructor's bindings), the parent scope of its signature and

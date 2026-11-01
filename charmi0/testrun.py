@@ -320,6 +320,7 @@ def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str 
         opt_level=args.opt_level, emit_llvm_path=emit_path, output=output, stdlib=args.stdlib,
         debug=args.debug, search_paths=args.search_paths, manifest=t.manifest, entry_main=t.entry_main,
         main_stack=args.main_stack, tests=True, test_runner=True, test_scope=t.scope, test_files=t.files,
+        target_info=args.target_info,
     )
 
 

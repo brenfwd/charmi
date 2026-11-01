@@ -938,7 +938,7 @@ class _FnChecker:
             return self.ptr_loans(h, rv.ref)
         if isinstance(rv, cir.Upcast):
             return self.ptr_loans(h, rv.operand)
-        if isinstance(rv, cir.Intrinsic):
+        if isinstance(rv, (cir.Intrinsic, cir.VectorOp)):
             return set()  # a raw pointer, `void` or an `unsafe` undefined value (phase 5b)
         if isinstance(rv, (cir.BinOp, cir.UnOp, cir.RawAddr, cir.BitCast, cir.Discriminant, cir.OverflowOp,
                            cir.EnterRecursion, cir.ViewConst)):
@@ -1430,7 +1430,7 @@ class _FnChecker:
             uses.append(rv.place.local)
         elif isinstance(rv, cir.Upcast):
             self.operand_use(rv.operand, uses)
-        elif isinstance(rv, cir.Intrinsic):
+        elif isinstance(rv, (cir.Intrinsic, cir.VectorOp)):
             for a in rv.args:
                 self.operand_use(a, uses)
         else:
@@ -1844,7 +1844,7 @@ class _FnChecker:
             self.check_access(rv.place, READ, live_loans, span, reserved)
         elif isinstance(rv, cir.Upcast):
             self.check_operand(rv.operand, live_loans, span, reserved)
-        elif isinstance(rv, cir.Intrinsic):
+        elif isinstance(rv, (cir.Intrinsic, cir.VectorOp)):
             for a in rv.args:
                 self.check_operand(a, live_loans, span, reserved)
         else:
