@@ -1234,15 +1234,16 @@ UNIT_WEIGHTS: dict[str, float] = {
     "test_trap_audit.TrapAuditTests.test_every_program": 33,  # *
     "test_lower.SourceTests.test_corpus_lowers_with_invariants": 22,  # *
     "test_variants.CodegenUnchangedTests": 53, "test_variants.VariantsCliTests": 8,  # *
-    "test_forkserver": 10,
+    "test_forkserver.ForkServerTests": 10, "test_forkserver.EnvMainRunTests": 50,  # 63 s at load ~50
     "test_fmt": 80, "test_std_str": 30,  # 2026-11-01, one module alone at load ~20
+    "test_phase5f": 30,  # 2026-11-01, 39 s alone at load ~41
     "test_lower.SourceTests.test_spec_9_2_source": 0.3,
     "test_lower.SourceTests.test_control_flow_source": 0.3, "test_phase5c": 43.8,
     "test_ranges": 38.3, "test_testing": 28.1, "test_phase5d": 18.9,
     "test_trap_audit.TrapAuditTests.test_every_test_executable": 8,  # *
     "test_embed": 13.8,
     "test_macros": 11.6, "test_phase4h": 11.1, "test_indexing": 11, "test_codegen": 9.9,
-    "test_sema": 8.5, "test_packages": 8.5, "test_quote": 6.3, "test_reflect": 6, "test_std": 4.8,
+    "test_sema": 8.5, "test_packages": 8.5, "test_quote": 6.3, "test_reflect": 6, "test_std": 6,
     "test_callgraph": 4.8, "test_phase2b": 4.4, "test_parser": 3.9, "test_phase2c": 3.7,
     "test_comptime": 3.3, "test_lexer": 3.2, "test_phase4b": 3.2, "test_phase2e": 2.9,
     "test_phase4g": 2.8, "test_debuginfo": 2.6, "test_harness": 1.8, "test_phase2a": 0.8,
@@ -1260,7 +1261,7 @@ UNKNOWN_WEIGHT = 1000.0
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
 # class, and the classes listed here as one process per test method (each
 # process repeats only the module's import and the class's setUpClass).
-SPLIT_MODULES = {"test_lower", "test_trap_audit", "test_units", "test_variants"}
+SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests"}
 
 # unittest's counts in a verdict line, in the order unittest prints them.

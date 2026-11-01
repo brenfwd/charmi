@@ -13,7 +13,12 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-DEFAULT_TIMEOUT = 20.0
+# How long a wait for a response or notification may take before the test
+# fails: generous, since ./ci.sh runs the lsp shards alongside the corpus and
+# a std-heavy analysis (5f's test_env imports std.env, io, fs, process) took
+# over 20 s at load ~70.  Only a hang reaches it; a test that expects no
+# message passes its own short timeout.
+DEFAULT_TIMEOUT = 120.0
 
 
 def uri_for(name: str) -> str:

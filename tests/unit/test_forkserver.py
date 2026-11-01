@@ -136,5 +136,78 @@ class ForkServerTests(unittest.TestCase):
             server.close()
 
 
+class EnvMainRunTests(unittest.TestCase):
+    """Phase 5f's run directives (D-263) through every compile path: an
+    `main(env: Env)` program built by a forked compile, by a ``python -m
+    charmi0`` process (``--no-fork``) and by one compile per flag set
+    (``--no-shared-front-end``) gets the same arguments, environment and
+    standard input -- and prints and exits the same -- as when ``charmi0
+    run FILE -- ARGS`` runs it."""
+
+    NAMES = ("run/env_main.charmi", "run/io_stdio.charmi", "run/pkg_env/")
+
+    def cases(self) -> list:
+        found = [c for c in rt.discover(rt.TESTS_DIR) if c.name in self.NAMES]
+        self.assertEqual(sorted(c.name for c in found), sorted(self.NAMES))
+        return found
+
+    def runs(self, case, server, share: bool) -> list:
+        """Every program run of ``case`` (at -O0, and with a shared front
+        end -O2 -g too): its arguments after the executable, stdin, the
+        variables it adds to COMPILER_ENV, status, stdout, stderr."""
+        opts = rt.Options()
+        opts.also_variants = [["-O2", "-g"]] if share else [["-O0"]]
+        opts.share_front_end = share
+        tmp = None
+        if server is not None:
+            tmp = tempfile.mkdtemp(prefix="charmi-envmain-")
+            self.addCleanup(shutil.rmtree, tmp, True)
+            opts.server = server
+            opts.server_tmp = tmp
+        record: list = []
+        real = rt.run_process
+
+        def spy(argv, timeout, cwd, stdin=None, env=None):
+            res = real(argv, timeout, cwd, stdin, env)
+            if argv[:len(opts.compiler)] != opts.compiler:  # the program, not a compile
+                added = sorted((k, v) for k, v in (env or rt.COMPILER_ENV).items() if rt.COMPILER_ENV.get(k) != v)
+                record.append((argv[1:], stdin, added, res.returncode, res.stdout, res.stderr))
+            return res
+
+        rt.run_process = spy
+        try:
+            main, more = rt.run_case_also(case, opts)
+        finally:
+            rt.run_process = real
+        self.assertEqual((main.status, more.status), (rt.PASS, rt.PASS), main.detail + "\n" + more.detail)
+        return record
+
+    def test_same_program_runs_on_every_path(self):
+        cases = self.cases()
+        server = None
+        if forkserver.available():
+            server = forkserver.CompileServer(rt.COMPILER_ENV)
+            self.addCleanup(server.close)
+        for case in cases:
+            with self.subTest(case=case.name):
+                plain = self.runs(case, None, True)  # --no-fork
+                self.assertEqual(len(plain), 2)
+                self.assertEqual(plain[0], plain[1])  # -O0 and -O2 -g alike
+                # --no-fork --no-shared-front-end (-O0 twice: keeps it short)
+                self.assertEqual(self.runs(case, None, False), plain[:1] * 2)
+                if server is not None:
+                    self.assertEqual(self.runs(case, server, True), plain)  # the fork server
+                if case.name == "run/env_main.charmi":
+                    exp = rt.parse_expectations(rt.read_source(case.path))
+                    self.assertEqual((plain[0][0], plain[0][1]), (exp.run_args, exp.stdin))
+                    self.assertEqual(plain[0][2], sorted(exp.run_env))
+                    # What `charmi0 run FILE -- ARGS` gives the program.
+                    env = dict(rt.COMPILER_ENV)
+                    env.update(exp.run_env)
+                    cli = rt.run_process([sys.executable, "-m", "charmi0", "run", case.path, "--"] + exp.run_args,
+                                         300, case.cwd, exp.stdin, env)
+                    self.assertEqual((cli.returncode, cli.stdout, cli.stderr), tuple(plain[0][3:]))
+
+
 if __name__ == "__main__":
     unittest.main()
