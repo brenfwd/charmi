@@ -529,6 +529,14 @@ class ViewLayout:
         # one (``exposes_ref_memory``): only then can code holding a view
         # store a reference into the memory behind it (decisions D-232).
         self.accepts_refs = False
+        # Phase 5f (decisions D-265): the parameter types that make
+        # ``accepts_refs`` true, in slot order (repeats kept), and whether a
+        # return type does: a store through the view must pass a reference
+        # in one of these parameters, so the memory behind the view
+        # receives a loan only if it can hold a reference of one of their
+        # pointee types (``ref_returns`` makes every store possible).
+        self.ref_params: list["Type"] = []
+        self.ref_returns = False
         # Phase 5c (decisions D-235): the members a ``linear dyn I`` calls
         # by value (``self: Self``, no other ``Self``), in member-table
         # order.  Their slots follow the embedded-table pointers, and only

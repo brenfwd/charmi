@@ -945,7 +945,9 @@ class AstIndexer:
                 # sema checks it as a function (phase 5a, D-211): HirLinker
                 # links that function's type and body to this def.
                 self.idx.fn_by_span[(item.span.start, item.span.end)] = d
-            self.pending.append(("body", item.body, Scope(None, owner), d, owner))
+            scope = Scope(None, owner)
+            self.pending.append(("test_params", item, scope, owner))  # phase 5f (D-262)
+            self.pending.append(("body", item.body, scope, d, owner))
         elif isinstance(item, A.ComptimeItem):
             self.pending.append(("body", item.body, Scope(None, owner), None, owner))
         elif isinstance(item, A.Node):
@@ -1216,6 +1218,21 @@ class AstIndexer:
             for v in getattr(val, "variants", []) or []:
                 self.walk_expr(getattr(v, "payload", None), scope)
             self.walk_expr(getattr(val, "tag_ty", None), scope)
+        elif kind == "test_params":
+            # `test "x" (env: Env, alloc: Allocator)` (phase 5f, D-262): the
+            # parameters are locals of the body, as for a function.
+            item, scope, owner = job[1], job[2], job[3]
+            for p in item.params:
+                self.walk_expr(p.ty, scope)
+                if p.name == "_":
+                    continue
+                pd = self.mk("param", p.name, p.name_span, p, None, p.span)
+                if pd is not None:
+                    pd.type_expr = p.ty
+                    pd.owner = owner
+                    pd.visible_from = item.body.span.start
+                    pd.visible_to = item.body.span.end
+                    scope.define(p.name, pd)
         elif kind == "body":
             body, scope, d, owner = job[1], job[2], job[3], job[4]
             if isinstance(body, A.Node) and self.own(body.span):
@@ -1283,6 +1300,16 @@ class AstIndexer:
             cands = R.lookup_unqualified(self.scope, name)
             if len(cands) == 1:
                 return self.symbol_def(cands[0])
+            if name == "Env" and len(cands) == 0:
+                # The soft built-in `Env`: std.env's (phase 5f, D-255).
+                graph = getattr(self.scope, "graph", None)
+                ems = None
+                if graph is not None:
+                    ems = graph.by_module_path.get(R.ENV_MODULE)
+                if ems is not None:
+                    esym = ems.lookup("Env")
+                    if esym is not None:
+                        return self.symbol_def(esym)
         return None
 
     # -- expressions ------------------------------------------------------------

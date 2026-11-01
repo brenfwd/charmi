@@ -1193,7 +1193,7 @@ const Writer = interface {
     fn flush(self: &mut Self) void
 }
 const Console = struct {
-    pub fn write(self: &Console, b: u8) u32 { 1 }
+    pub fn write(self: Console, b: u8) u32 { 1 }
 }
 fn use_it(comptime W: Writer, w: &mut W) void {}
 pub fn main() i32 {
@@ -1315,7 +1315,7 @@ class InterfaceDiagnosticsTest(unittest.TestCase):
             d = diags[0]
             self.assertIn("`Console` does not satisfy the interface `Writer`", d["message"])
             self.assertIn("missing method `fn flush(self: &mut Self) void`", d["message"])
-            self.assertIn("`write` takes `self: &Console`", d["message"])
+            self.assertIn("`write` takes `self: Console`", d["message"])
             labels = [ri["message"] for ri in d.get("relatedInformation", [])]
             self.assertIn("required here", labels)
             self.assertIn("declared here", labels)

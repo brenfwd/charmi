@@ -5,6 +5,11 @@
 // writer that reports more bytes than it was given, or a writer that makes
 // no progress, gives `Err(IoError.Short)`.
 
+import std.sys
+import std.os
+import std.mem
+import std.heap
+import std.collections.List
 import std.testing
 
 /// What an I/O operation can fail with.  Free: `Os` carries the errno.
@@ -22,6 +27,50 @@ pub const IoError = enum {
     BrokenPipe,
     /// Any other operating-system error, by its errno.
     Os(i32),
+
+    /// The portable kind of this error (phase 5f, D-256): errno numbers
+    /// differ per OS, so match `e.kind()` against `ErrorKind.NotFound`
+    /// rather than `IoError.Os(2)`.
+    pub fn kind(self: IoError) ErrorKind {
+        match self {
+            IoError.Short => ErrorKind.Short,
+            IoError.EndOfStream => ErrorKind.EndOfStream,
+            IoError.WouldBlock => ErrorKind.WouldBlock,
+            IoError.Interrupted => ErrorKind.Interrupted,
+            IoError.BrokenPipe => ErrorKind.BrokenPipe,
+            IoError.Os(e) => os.errno_kind(e),
+        }
+    }
+}
+
+/// What kind of failure an `IoError` is, the same on every OS (phase 5f,
+/// D-256; `IoError.kind`).
+pub const ErrorKind = enum {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    IsDirectory,
+    NotDirectory,
+    DirectoryNotEmpty,
+    NameTooLong,
+    InvalidInput,
+    NoSpace,
+    TooManyOpenFiles,
+    ReadOnlyFilesystem,
+    Busy,
+    CrossDevice,
+    OutOfMemory,
+    BrokenPipe,
+    WouldBlock,
+    EndOfStream,
+    Short,
+    Interrupted,
+    Other,
+
+    /// True if `self` is `k` (enums have no `==`, D-067).
+    pub fn is(self: ErrorKind, k: ErrorKind) bool { (self as usize) == (k as usize) }
+
+    pub fn eq(self: &Self, other: &Self) bool { (*self as usize) == (*other as usize) }
 }
 
 /// A source of bytes.
@@ -109,6 +158,237 @@ pub const ReadCloser = interface { Reader, Closer }
 
 /// A writer that is closed when done (`linear dyn io.WriteCloser`).
 pub const WriteCloser = interface { Writer, Closer }
+
+// -- the standard streams (phase 5f, D-257) ------------------------------------
+
+/// Env's private token for one of the process's standard streams (fds
+/// 0-2, which belong to the process: no `close`).  Only std.env makes
+/// them, and the `Stdin` / `Stdout` / `Stderr` views lend them.
+pub const StdioToken = pub(package) destructure linear struct {
+    fd: i32,
+}
+
+/// A token for the standard stream `fd` (std.env's `from_os`).
+pub(package) fn make_stdio(fd: i32) StdioToken { StdioToken { fd: fd } }
+
+/// Consumes a stdio token (`env.finish()`); the fd stays open.
+pub(package) fn retire_stdio(t: StdioToken) void {
+    let StdioToken { fd: _ } = t
+}
+
+/// The views of a stdio token (std.env's accessors).
+pub(package) fn stdin_of(t: &StdioToken) Stdin { Stdin { tok: t } }
+pub(package) fn stdout_of(t: &StdioToken) Stdout { Stdout { tok: t } }
+pub(package) fn stderr_of(t: &StdioToken) Stderr { Stderr { tok: t } }
+
+/// Standard input: a free view of `env` (`env.stdin()`), unbuffered.
+pub const Stdin = struct {
+    tok: &StdioToken,
+
+    /// Reads at most `buf.len` bytes; 0 only at the end of the input or
+    /// for an empty `buf`.
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { os.read_fd(self.tok.fd, buf) }
+}
+
+/// Standard output: a free view of `env` (`env.stdout()`), unbuffered:
+/// each `write` is one `write(2)` loop.
+pub const Stdout = struct {
+    tok: &StdioToken,
+
+    /// Writes at least one byte of a non-empty `buf` (zero progress is
+    /// `Err(IoError.Short)`).
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize { os.write_fd(self.tok.fd, buf) }
+
+    /// Nothing to do: the stream is unbuffered.
+    pub fn flush(self: &mut Self) IoError!void { Ok({}) }
+
+    /// Writes all of `buf` (callable on a `let`: spec 9.1's `out.print`).
+    pub fn write_all(self: &Self, buf: []u8) IoError!void { os.write_all_fd(self.tok.fd, buf) }
+
+    /// Writes the bytes of `s`.
+    pub fn print(self: &Self, s: []u8) IoError!void { os.write_all_fd(self.tok.fd, s) }
+}
+
+/// Standard error: like `Stdout`, on fd 2.
+pub const Stderr = struct {
+    tok: &StdioToken,
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize { os.write_fd(self.tok.fd, buf) }
+
+    pub fn flush(self: &mut Self) IoError!void { Ok({}) }
+
+    pub fn write_all(self: &Self, buf: []u8) IoError!void { os.write_all_fd(self.tok.fd, buf) }
+
+    pub fn print(self: &Self, s: []u8) IoError!void { os.write_all_fd(self.tok.fd, s) }
+}
+
+// -- buffered I/O (phase 5f, D-257) ----------------------------------------------
+
+/// A writer that gathers writes into an inline `[N]u8` and passes them to
+/// `inner` in chunks.  Linear: unflushed output cannot be dropped
+/// silently; `close` flushes and consumes it, even when the flush fails.
+pub fn BufWriter(comptime W: Writer, comptime N: usize) type {
+    comptime if N == 0 {
+        @compile_error("BufWriter needs a buffer of at least one byte")
+    }
+    return linear struct {
+        inner: &mut W,
+        buf: [N]u8,
+        len: usize,
+
+        pub const BUFFERED: bool = true
+
+        pub fn init(inner: &mut W) Self { Self { inner: inner, buf: [0u8] ** N, len: 0 } }
+
+        /// Bytes waiting in the buffer.
+        pub fn buffered(self: &Self) usize { self.len }
+
+        /// Takes all of `buf` (passing full chunks to `inner`); a write of
+        /// `N` bytes or more into an empty buffer goes straight through.
+        pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+            if buf.len == 0 { return Ok(0) }
+            if self.len == 0 and buf.len >= N {
+                self.inner.write_all(buf)?
+                return Ok(buf.len)
+            }
+            var rest = buf
+            while rest.len > 0 {
+                let room = N -% self.len
+                let take = rest.len.min(room)
+                let whole: []mut u8 = &mut self.buf
+                let dst = whole.slice_mut(self.len, self.len +% take) ?? return Err(IoError.Short)
+                let src = rest.slice(0, take) ?? return Err(IoError.Short)
+                match mem.copy(u8, dst, src) { Ok(_) => {}, Err(_) => return Err(IoError.Short) }
+                self.len = self.len +% take
+                rest = rest.slice(take, rest.len) ?? return Err(IoError.Short)
+                if self.len >= N {
+                    self.flush_buffer()?
+                }
+            }
+            Ok(buf.len)
+        }
+
+        fn flush_buffer(self: &mut Self) IoError!void {
+            if self.len == 0 { return Ok({}) }
+            let n = self.len
+            self.len = 0
+            let data = self.buf.slice(0, n) ?? return Err(IoError.Short)
+            self.inner.write_all(data)
+        }
+
+        /// Passes the buffered bytes to `inner`, then flushes it.
+        pub fn flush(self: &mut Self) IoError!void {
+            self.flush_buffer()?
+            self.inner.flush()
+        }
+
+        /// Flushes and consumes the writer; the buffer is gone even when
+        /// the flush fails.
+        pub fn close(self: Self) IoError!void {
+            var me = self
+            let r = me.flush()
+            let Self { inner: _, buf: _, len: _ } = me
+            r
+        }
+    }
+}
+
+/// A reader that reads `inner` in chunks of up to `N` bytes.  An affine
+/// view of `inner`: dropping it loses only buffered input.
+pub fn BufReader(comptime R: Reader, comptime N: usize) type {
+    comptime if N == 0 {
+        @compile_error("BufReader needs a buffer of at least one byte")
+    }
+    return struct {
+        inner: &mut R,
+        buf: [N]u8,
+        pos: usize,
+        len: usize,
+
+        pub fn init(inner: &mut R) Self { Self { inner: inner, buf: [0u8] ** N, pos: 0, len: 0 } }
+
+        // Refills an empty buffer; false at the end of the input.
+        fn fill(self: &mut Self) IoError!bool {
+            if self.pos < self.len { return Ok(true) }
+            self.pos = 0
+            self.len = 0
+            let n = self.inner.read(&mut self.buf)?
+            if n > N { return Err(IoError.Short) }
+            self.len = n
+            Ok(n > 0)
+        }
+
+        /// Reads at most `out.len` bytes; 0 at the end of the input.
+        pub fn read(self: &mut Self, out: []mut u8) IoError!usize {
+            if out.len == 0 { return Ok(0) }
+            if self.pos >= self.len and out.len >= N {
+                let n = self.inner.read(out)?
+                if n > out.len { return Err(IoError.Short) }
+                return Ok(n)
+            }
+            if not self.fill()? { return Ok(0) }
+            let avail = self.buf.slice(self.pos, self.len) ?? return Err(IoError.Short)
+            let take = avail.len.min(out.len)
+            let src = avail.slice(0, take) ?? return Err(IoError.Short)
+            let dst = out.slice_mut(0, take) ?? return Err(IoError.Short)
+            match mem.copy(u8, dst, src) { Ok(_) => {}, Err(_) => return Err(IoError.Short) }
+            self.pos = self.pos +% take
+            Ok(take)
+        }
+
+        /// Appends bytes to `out` up to and including `delim` (or to the
+        /// end of the input) and returns how many; 0 at the end.  `out`
+        /// grows through the allocator it stores.
+        pub fn read_until(self: &mut Self, delim: u8, out: &mut List(u8)) !usize {
+            var total: usize = 0
+            loop {
+                if not self.fill()? { return Ok(total) }
+                let avail = self.buf.slice(self.pos, self.len) ?? return Err(IoError.Short)
+                match mem.index_of(u8, avail, delim) {
+                    Some(i) => {
+                        let part = avail.slice(0, i +% 1) ?? return Err(IoError.Short)
+                        out.extend_from_slice(part)?
+                        self.pos = self.pos +% part.len
+                        return Ok(total +% part.len)
+                    },
+                    None => {
+                        out.extend_from_slice(avail)?
+                        self.pos = self.len
+                        total = total +% avail.len
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Copies `r` to `w` through `buf` until the end of `r`; returns the bytes
+/// copied.  An empty `buf` is `Os(EINVAL)`.
+pub fn copy(comptime R: Reader, comptime W: Writer, r: &mut R, w: &mut W, buf: []mut u8) IoError!u64 {
+    if buf.len == 0 { return Err(IoError.Os(sys.EINVAL)) }
+    var total: u64 = 0
+    loop {
+        let n = r.read(buf)?
+        if n == 0 { return Ok(total) }
+        let data = buf.slice(0, n) ?? return Err(IoError.Short)
+        w.write_all(data)?
+        total = total.saturating_add(n as u64)
+    }
+}
+
+/// Appends the rest of `r` to `out` (growing it through its stored
+/// allocator); returns the bytes read.
+pub fn read_to_end(comptime R: Reader, r: &mut R, out: &mut List(u8)) !usize {
+    var chunk: [4096]u8 = [0u8] ** 4096
+    var total: usize = 0
+    loop {
+        let n = r.read(&mut chunk)?
+        if n == 0 { return Ok(total) }
+        let data = chunk.slice(0, n) ?? return Err(IoError.Short)
+        out.extend_from_slice(data)?
+        total = total +% n
+    }
+}
 
 // -- tests --------------------------------------------------------------------
 
@@ -247,4 +527,50 @@ test "views" {
     v.flush()?
     testing.expect(not v.BUFFERED)?
     testing.expect(w.flushes == 1 and w.len == 2)?
+}
+
+test "BufWriter: chunked writes, flush and close" {
+    var w = Sink.new(8, 0)
+    var b = BufWriter(Sink, 3).init(&mut w)
+    let r1 = b.write("ab")
+    let r2 = b.write("cde")
+    let pending = b.buffered()
+    let r3 = b.close()
+    testing.expect(r1.is_ok() and r2.is_ok() and r3.is_ok())?
+    testing.expect(pending == 2)?
+    let got = testing.expect_some([]u8, w.data.slice(0, w.len))?
+    testing.expect_eq([]u8, "abcde", got)?
+    testing.expect(w.flushes == 1)?
+}
+
+test "BufReader: read, read_until, read_to_end and copy" {
+    var src = Bytes.of("ab\ncd", 2)
+    var r = BufReader(Bytes, 4).init(&mut src)
+    var line = List(u8).init(heap.page())
+    let n = r.read_until(b'\n', &mut line)
+    let ok = match n { Ok(k) => k == 3, Err(_) => false }
+    let same = mem.eql(u8, line.as_slice(), "ab\n")
+    line.deinit()
+    testing.expect(ok and same)?
+    var one: [1]u8 = [0]
+    let k = r.read(&mut one)?
+    testing.expect(k == 1 and one[0] == b'c')?
+    var rest = List(u8).init(heap.page())
+    let m = read_to_end(BufReader(Bytes, 4), &mut r, &mut rest)
+    let all = match m { Ok(k) => k == 1, Err(_) => false }
+    let d = mem.eql(u8, rest.as_slice(), "d")
+    rest.deinit()
+    testing.expect(all and d)?
+    var from = Bytes.of("hello", 2)
+    var to = Sink.new(8, 0)
+    var buf: [3]u8 = [0, 0, 0]
+    let c = copy(Bytes, Sink, &mut from, &mut to, &mut buf)?
+    testing.expect(c == 5 and to.len == 5)?
+}
+
+test "IoError kinds" {
+    testing.expect(IoError.Os(2).kind().is(ErrorKind.NotFound))?
+    testing.expect(IoError.BrokenPipe.kind().is(ErrorKind.BrokenPipe))?
+    testing.expect(IoError.Short.kind().is(ErrorKind.Short))?
+    testing.expect(IoError.Os(0 - 7).kind().is(ErrorKind.Other))?
 }

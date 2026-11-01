@@ -396,6 +396,12 @@ def verdict_of(status: int, record: bytes, out: bytes, err: bytes) -> TestResult
         return TestResult(False, text[len("fail "):], out, err)
     if text.startswith("error "):
         return TestResult(False, text, out, err)  # `error BadDigit`: an error no expectation made
+    if text.startswith("leak "):
+        # The test returned `Ok` with blocks of the process allocator still
+        # live (phase 5f, D-262): `leak N B`.
+        parts = text.split(" ")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            return TestResult(False, f"leaked {parts[1]} allocations ({parts[2]} bytes)", out, err)
     if text == "":
         return TestResult(False, f"exited with status {status} before reporting a verdict", out, err)
     return TestResult(False, f"unreadable verdict {text!r} (exit status {status})", out, err)

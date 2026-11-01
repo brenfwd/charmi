@@ -116,6 +116,9 @@ class Options:
         self.test_runner = test_runner
         self.test_scope = test_scope
         self.test_files: list[str] = list(test_files or [])
+        # `--leak-check` (phase 5f, D-255): None takes `[build] leak_check`
+        # of charmi.toml (off without it).
+        self.leak_check: bool | None = None
 
     def codegen_options(self, main_stack: int = codegen.DEFAULT_MAIN_STACK) -> codegen.Options:
         return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack)
@@ -296,7 +299,7 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         mode = None
         if opts.tests:
             mode = sema.TestMode(test_roots(res.scope, opts.test_scope), opts.test_runner)
-        res.hprog = sema.check(res.module, res.scope, diags, res.embeds, mode)
+        res.hprog = sema.check(res.module, res.scope, diags, res.embeds, mode, choose_leak_check(res, opts))
     elif stage == "lower":
         from . import lower
         res.program = lower.lower_program(res.hprog, diags)
@@ -333,6 +336,19 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             res.exe_path = opts.output
     else:
         raise ValueError(f"unknown stage {stage!r}")
+
+
+def choose_leak_check(res: Result, opts: Options) -> bool:
+    """`--leak-check` (phase 5f, D-255): the flag, else ``[build]
+    leak_check`` of the program's charmi.toml, else off."""
+    if opts.leak_check is not None:
+        return opts.leak_check
+    manifest = None
+    if res.search is not None:
+        manifest = manifest_of(res.search)
+    if manifest is not None and manifest.leak_check is not None:
+        return manifest.leak_check
+    return False
 
 
 def choose_main_stack(res: Result, opts: Options) -> None:

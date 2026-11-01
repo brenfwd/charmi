@@ -227,6 +227,7 @@ ERROR_CODES: dict[str, str] = {
     "T034": "`_` used as a value outside the right-hand side of a pipeline",
     "T035": "`_` inside a closure in the right-hand side of a pipeline",
     "T036": "a test's error carries a linear value",
+    "T037": "a test takes no parameter, `env: Env`, `alloc: Allocator` or both",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations

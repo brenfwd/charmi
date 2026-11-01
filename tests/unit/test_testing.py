@@ -106,7 +106,8 @@ class SemaTests(unittest.TestCase):
         self.assertIsNotNone(tm)
         self.assertEqual(tm.symbol, sema.TEST_MAIN_SYMBOL)
         self.assertIn(tm, prog.functions)
-        self.assertEqual([p.ty for p in tm.params], [T.U32])
+        # The index, then argc / argv / envp for tests that take an `Env` (D-262).
+        self.assertEqual([p.ty for p in tm.params], [T.U32, T.I32, T.USIZE, T.USIZE])
         self.assertEqual(tm.ret, T.I32)
         # One arm per test and one for an index past them; each test's arm
         # matches Ok and every variant of its set.

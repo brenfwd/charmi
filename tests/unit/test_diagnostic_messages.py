@@ -579,7 +579,7 @@ fn greet(comptime W: Writer, w: &mut W) void {}
         d = self.only(self.WRITER + """
 const File = struct {
     pub const MAX: u32 = 1
-    pub fn write(self: &File, buf: []u8) IoError!usize { Ok(0) }
+    pub fn write(self: File, buf: []u8) IoError!usize { Ok(0) }
     pub fn write_all(self: &mut File, buf: []u8) void {}
 }
 pub fn main() i32 {
@@ -593,7 +593,7 @@ pub fn main() i32 {
         # One note per member, in member-table order.
         self.assertEqual(d.notes, [
             "`File.MAX` has type `u32`, `Writer` requires `const MAX: usize`",
-            "`write` takes `self: &File`, `Writer` requires `self: &mut Self`",
+            "`write` takes `self: File`, `Writer` requires `self: &mut Self`",
             "missing method `fn flush(self: &mut Self) IoError!void`",
             "`File.write_all` returns `void`, `Writer` requires `IoError!void` "
             "(`fn write_all(self: &mut Self, buf: []u8) IoError!void`)",

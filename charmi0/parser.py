@@ -994,10 +994,15 @@ class Parser:
                     self.report("S008", "a test name must not contain control characters (`\\n`, `\\t`, ...)",
                                 name_tok.span, label="control character in the name")
                     break
+        params: list[ast.Param] = []
+        if self.at("("):
+            # `test "x" (env: Env, alloc: Allocator) { ... }` (phase 5f,
+            # D-262): which forms are allowed is sema's T037.
+            params, _variadic = self.parse_params(False)
         body = self.parse_block()
         return ast.TestDecl(
             span=self.span_from(start), is_pub=False, attrs=[], doc=doc,
-            name=name, body=body, name_span=name_tok.span,
+            name=name, body=body, name_span=name_tok.span, params=params,
         )
 
     def parse_visible_item(self, start: int, is_pub: bool, attrs: list[ast.Attribute],
@@ -2724,12 +2729,20 @@ def bytes_to_str(v: object) -> str:
 # Entry point
 
 
+# The soft built-in name of std.env's capability bundle (phase 5f, D-255).
+ENV_NAME = "Env"
+
+
 def parse(src: SourceFile, diags: Diagnostics) -> ast.Module:
     """Lex and parse ``src`` into an ``ast.Module`` (errors go to ``diags``)."""
     before = diags.error_count()
     tokens = lex(src, diags)
     p = Parser(src, tokens, diags)
     module = p.parse_module()
+    for t in tokens:
+        if t.kind == "ident" and t.text == ENV_NAME:
+            module.names_env = True  # resolve loads std.env (phase 5f, D-255)
+            break
     if diags.error_count() > before:
         p.report_struct_fallbacks(module)
     return module

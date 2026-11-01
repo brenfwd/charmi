@@ -1,0 +1,271 @@
+// std.os: the `IoError`-reporting layer over std.sys (phase 5f, decisions
+// D-256).  Every item is `pub(package)`: std.io, std.fs, std.process and
+// std.env reach the OS through it, user code gets N007.  Linux only, like
+// std.sys (D005 elsewhere).
+//
+// Rules: every call retries on EINTR except `close`, whose fd Linux releases
+// whatever it returns, so std never returns `IoError.Interrupted`; every
+// count a call returns is range-checked before use (`n <= buf.len` after
+// `read(2)`); paths are `[]u8` copied with a NUL into a `[4096]u8` on the
+// caller's stack (`with_cpath`), with no allocation.  `err` maps an errno
+// to an `IoError` -- EPIPE is `BrokenPipe`, EAGAIN `WouldBlock`, every
+// other errno `Os(errno)` -- and `errno_kind` to the portable `ErrorKind`
+// (both tables are Linux's; macOS gets its own in Phase 6).
+
+import std.sys
+import std.io.IoError
+import std.io.ErrorKind
+import std.mem
+import std.testing
+
+/// The `IoError` of an errno (D-256): EPIPE is `BrokenPipe`, EAGAIN
+/// `WouldBlock`, every other errno `Os(errno)`; none is left unmapped.
+pub(package) fn err(e: i32) IoError {
+    if e == sys.EPIPE { return IoError.BrokenPipe }
+    if e == sys.EAGAIN { return IoError.WouldBlock }
+    IoError.Os(e)
+}
+
+/// The `IoError` of the current errno.
+pub(package) fn last_err() IoError { err(sys.errno()) }
+
+/// The portable kind of an errno (Linux's table, D-256).
+pub(package) fn errno_kind(e: i32) ErrorKind {
+    if e == sys.ENOENT { return ErrorKind.NotFound }
+    if e == sys.EACCES or e == sys.EPERM { return ErrorKind.PermissionDenied }
+    if e == sys.EEXIST { return ErrorKind.AlreadyExists }
+    if e == sys.EISDIR { return ErrorKind.IsDirectory }
+    if e == sys.ENOTDIR { return ErrorKind.NotDirectory }
+    if e == sys.ENOTEMPTY { return ErrorKind.DirectoryNotEmpty }
+    if e == sys.ENAMETOOLONG { return ErrorKind.NameTooLong }
+    if e == sys.EINVAL { return ErrorKind.InvalidInput }
+    if e == sys.ENOSPC or e == sys.EDQUOT { return ErrorKind.NoSpace }
+    if e == sys.EMFILE or e == sys.ENFILE { return ErrorKind.TooManyOpenFiles }
+    if e == sys.EROFS { return ErrorKind.ReadOnlyFilesystem }
+    if e == sys.EBUSY or e == sys.ETXTBSY { return ErrorKind.Busy }
+    if e == sys.EXDEV { return ErrorKind.CrossDevice }
+    if e == sys.ENOMEM { return ErrorKind.OutOfMemory }
+    if e == sys.EPIPE { return ErrorKind.BrokenPipe }
+    if e == sys.EAGAIN { return ErrorKind.WouldBlock }
+    if e == sys.EINTR { return ErrorKind.Interrupted }
+    ErrorKind.Other
+}
+
+/// Copies `path` and a NUL into `buf` (a `[PATH_MAX]u8` the caller keeps
+/// on its stack) and returns the C string's address (D-256): a path of
+/// `PATH_MAX` bytes or more is `Os(ENAMETOOLONG)`, an interior NUL
+/// `Os(EINVAL)`; nothing is allocated.
+pub(package) fn with_cpath(path: []u8, buf: []mut u8) IoError!*u8 {
+    if path.len >= sys.PATH_MAX or path.len >= buf.len {
+        return Err(IoError.Os(sys.ENAMETOOLONG))
+    }
+    if mem.index_of(u8, path, 0).is_some() {
+        return Err(IoError.Os(sys.EINVAL))
+    }
+    let dst = buf.slice_mut(0, path.len) ?? return Err(IoError.Os(sys.ENAMETOOLONG))
+    match mem.copy(u8, dst, path) { Ok(_) => {}, Err(_) => return Err(IoError.Os(sys.ENAMETOOLONG)) }
+    match buf.get_mut(path.len) {
+        Some(p) => { *p = 0 },
+        None => return Err(IoError.Os(sys.ENAMETOOLONG)),
+    }
+    Ok(buf.ptr as *u8)
+}
+
+/// `read(2)` into `buf`, retried on EINTR; the count is at most `buf.len`.
+pub(package) fn read_fd(fd: i32, buf: []mut u8) IoError!usize {
+    if buf.len == 0 { return Ok(0) }
+    loop {
+        // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
+        let n = unsafe { sys.read(fd, buf.ptr, buf.len) }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        let k = usize.try_from(n) ?? return Err(IoError.Short)
+        if k > buf.len { return Err(IoError.Short) }
+        return Ok(k)
+    }
+}
+
+/// `write(2)` of `buf`, retried on EINTR: a non-empty `buf` gives at least
+/// one byte, a zero-progress write is `Err(IoError.Short)`.
+pub(package) fn write_fd(fd: i32, buf: []u8) IoError!usize {
+    if buf.len == 0 { return Ok(0) }
+    loop {
+        // SAFETY: `buf.ptr` points to `buf.len` readable bytes.
+        let n = unsafe { sys.write(fd, buf.ptr, buf.len) }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        let k = usize.try_from(n) ?? return Err(IoError.Short)
+        if k == 0 or k > buf.len { return Err(IoError.Short) }
+        return Ok(k)
+    }
+}
+
+/// Writes all of `buf` to `fd`.
+pub(package) fn write_all_fd(fd: i32, buf: []u8) IoError!void {
+    var rest = buf
+    while rest.len > 0 {
+        let n = write_fd(fd, rest)?
+        rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
+    }
+    Ok({})
+}
+
+/// `pread(2)` at `off`, retried on EINTR.
+pub(package) fn pread_fd(fd: i32, buf: []mut u8, off: u64) IoError!usize {
+    if buf.len == 0 { return Ok(0) }
+    let o = i64.try_from(off) ?? return Err(IoError.Os(sys.EINVAL))
+    loop {
+        // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
+        let n = unsafe { sys.pread(fd, buf.ptr, buf.len, o) }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        let k = usize.try_from(n) ?? return Err(IoError.Short)
+        if k > buf.len { return Err(IoError.Short) }
+        return Ok(k)
+    }
+}
+
+/// `pwrite(2)` at `off`, retried on EINTR; zero progress is `Short`.
+pub(package) fn pwrite_fd(fd: i32, buf: []u8, off: u64) IoError!usize {
+    if buf.len == 0 { return Ok(0) }
+    let o = i64.try_from(off) ?? return Err(IoError.Os(sys.EINVAL))
+    loop {
+        // SAFETY: `buf.ptr` points to `buf.len` readable bytes.
+        let n = unsafe { sys.pwrite(fd, buf.ptr, buf.len, o) }
+        if n < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        let k = usize.try_from(n) ?? return Err(IoError.Short)
+        if k == 0 or k > buf.len { return Err(IoError.Short) }
+        return Ok(k)
+    }
+}
+
+/// `open(2)` with `O_CLOEXEC` added, retried on EINTR.
+pub(package) fn open_path(path: []u8, flags: i32, mode: u32) IoError!i32 {
+    var cbuf: [4096]u8 = [0u8] ** 4096
+    let p = with_cpath(path, &mut cbuf)?
+    loop {
+        // SAFETY: `p` is the NUL-terminated copy of `path` in `cbuf`.
+        let fd = unsafe { sys.open(p, flags | sys.O_CLOEXEC, mode) }
+        if fd < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        return Ok(fd)
+    }
+}
+
+/// `close(2)`: never retried (Linux releases the fd whatever it returns).
+pub(package) fn close_fd(fd: i32) IoError!void {
+    // SAFETY: closing a descriptor the caller owns and no longer uses.
+    let r = unsafe { sys.close(fd) }
+    if r < 0 {
+        let e = sys.errno()
+        if e == sys.EINTR { return Ok({}) }
+        return Err(err(e))
+    }
+    Ok({})
+}
+
+/// A path call `f(path)` returning 0 or -1, retried on EINTR: `kind` 0
+/// `rmdir`, 1 `unlink`, 2 `mkdir` (mode 0o777 before umask).
+pub(package) fn path_call(kind: u8, path: []u8) IoError!void {
+    var cbuf: [4096]u8 = [0u8] ** 4096
+    let p = with_cpath(path, &mut cbuf)?
+    loop {
+        var r: i32 = 0
+        // SAFETY: `p` is the NUL-terminated copy of `path` in `cbuf`.
+        unsafe {
+            if kind == 0 { r = sys.rmdir(p) } else if kind == 1 { r = sys.unlink(p) } else { r = sys.mkdir(p, 511) }
+        }
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        return Ok({})
+    }
+}
+
+/// `rename(2)`, retried on EINTR.
+pub(package) fn rename_path(from: []u8, to: []u8) IoError!void {
+    var a: [4096]u8 = [0u8] ** 4096
+    var b: [4096]u8 = [0u8] ** 4096
+    let pa = with_cpath(from, &mut a)?
+    let pb = with_cpath(to, &mut b)?
+    loop {
+        // SAFETY: both are NUL-terminated copies in `a` and `b`.
+        let r = unsafe { sys.rename(pa, pb) }
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        return Ok({})
+    }
+}
+
+/// `statx` of `path` (or of `fd` when `path` is empty and `fd >= 0`) into
+/// `out`, a zeroed `[STATX_SIZE]u8`.
+pub(package) fn statx_into(fd: i32, path: []u8, out: []mut u8) IoError!void {
+    if out.len < sys.STATX_SIZE { return Err(IoError.Os(sys.EINVAL)) }
+    var cbuf: [4096]u8 = [0u8] ** 4096
+    let p = with_cpath(path, &mut cbuf)?
+    var dirfd = sys.AT_FDCWD
+    var flags: i32 = 0
+    if fd >= 0 {
+        dirfd = fd
+        flags = sys.AT_EMPTY_PATH
+    }
+    loop {
+        // SAFETY: `p` is a NUL-terminated path and `out` holds the 256
+        // bytes of a `struct statx`.
+        let r = unsafe { sys.statx(dirfd, p, flags, sys.STATX_BASIC_STATS, out.ptr) }
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(err(e))
+        }
+        return Ok({})
+    }
+}
+
+test "err maps every errno" {
+    testing.expect(match err(sys.EPIPE) { IoError.BrokenPipe => true, _ => false })?
+    testing.expect(match err(sys.EAGAIN) { IoError.WouldBlock => true, _ => false })?
+    testing.expect(match err(sys.ENOENT) { IoError.Os(2) => true, _ => false })?
+    testing.expect(match err(9999) { IoError.Os(9999) => true, _ => false })?
+}
+
+test "errno kinds" {
+    testing.expect(errno_kind(sys.ENOENT).is(ErrorKind.NotFound))?
+    testing.expect(errno_kind(sys.EACCES).is(ErrorKind.PermissionDenied))?
+    testing.expect(errno_kind(sys.EXDEV).is(ErrorKind.CrossDevice))?
+    testing.expect(errno_kind(sys.ENOSPC).is(ErrorKind.NoSpace))?
+    testing.expect(errno_kind(12345).is(ErrorKind.Other))?
+}
+
+test "with_cpath: NUL-terminated, too long, interior NUL" {
+    var buf: [4096]u8 = [1u8] ** 4096
+    let _ = with_cpath("ab", &mut buf)?
+    testing.expect(buf[0] == b'a' and buf[1] == b'b' and buf[2] == 0)?
+    testing.expect(match with_cpath("a\x00b", &mut buf) { Err(IoError.Os(22)) => true, _ => false })?
+    let long: [4096]u8 = [b'x'] ** 4096
+    testing.expect(match with_cpath(&long, &mut buf) { Err(IoError.Os(36)) => true, _ => false })?
+    let fits = long.slice(0, 4095) ?? return Err(testing.fail("slice"))
+    testing.expect(with_cpath(fits, &mut buf).is_ok())?
+}
+

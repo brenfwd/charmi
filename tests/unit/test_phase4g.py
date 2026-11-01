@@ -111,7 +111,9 @@ class SatisfiesTests(unittest.TestCase):
         const Empty = interface {}
         const Shown = interface { fn show(self: &Self) u8 { 1 } }
         const File = struct { pub fn write(self: &mut File, b: u8) u32 { 1 } }
-        const Other = struct { pub fn write(self: &Other, b: u8) u32 { 1 } }
+        const Other = struct { pub fn write(self: Other, b: u8) u32 { 1 } }
+        // A `&Self` method satisfies a `&mut Self` member (D-257).
+        const Shared = struct { pub fn write(self: &Shared, b: u8) u32 { 1 } }
         pub fn main() i32 { 0 }
         """
 
@@ -130,6 +132,7 @@ class SatisfiesTests(unittest.TestCase):
         self.assertEqual([m.member.name for m in mism], ["write"])
         self.assertEqual(c.satisfies(o, w), mism)
         self.assertEqual(c.satisfy_hits, hits + 2)
+        self.assertEqual(c.satisfies(named_type(c, "Shared"), w), [])
 
     def test_non_nominal_types(self):
         c, _, diags = front(self.TEXT)

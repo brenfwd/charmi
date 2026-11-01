@@ -1,0 +1,129 @@
+// Spec 3.5's static and `dyn` parts verbatim against std's real `File`
+// (phase 5f, D-258) and 5c's `Reader`, `Writer`, `Stream` and `IoError`:
+// `greet(File, &mut f)?` instantiates the constrained `greet`, `log_all(dyn
+// Writer(&mut f), &lines)?` goes through the function table, `File`
+// satisfies `Stream` (`comptime if`), and a `Box(File)` erases to `linear
+// dyn io.WriteCloser`.  The file is written under /tmp and read back.
+// expect-output:
+// greet and log_all wrote 11 bytes
+// hi
+// one
+// two
+// File satisfies Stream: true
+// boxed: 4 bytes, closed
+import std.io
+import std.io.IoError
+import std.io.Reader
+import std.io.Writer
+import std.io.Stream
+import std.fs
+import std.fs.File
+import std.mem
+import std.mem.Box
+import std.process
+import std.str.fmt
+import std.str.Str
+import std.str.StrBuf
+
+// A scratch path under /tmp unique to this process.
+fn scratch(buf: &mut StrBuf(80), stem: []u8) []u8 {
+    let _ = fmt("/tmp/{}-{}", .{text(stem), process.id()}).write_to(dyn io.Writer(buf))
+    buf.as_str().bytes()
+}
+
+fn text(b: []u8) Str {
+    match Str.from_utf8(b) { Ok(s) => s, Err(_) => Str.empty() }
+}
+
+fn greet(comptime W: Writer, w: &mut W) IoError!void {   // static: W is any type satisfying Writer
+    w.write_all("hi\n")?
+    w.flush()
+}
+
+fn log_all(w: dyn Writer, lines: [][]u8) IoError!void {  // dynamic: an erased view
+    for l in lines { w.write_all(l)? }
+    w.flush()
+}
+
+// Spec 3.5's calls, in a worker (the owner closes `f` on every path).
+fn write_it(f: &mut File) IoError!void {
+    let lines: [2][]u8 = ["one\n", "two\n"]
+    greet(File, f)?
+    log_all(dyn Writer(f), &lines)?                     // borrows f while the view lives
+    Ok({})
+}
+
+fn open_write(fs: &fs.Fs, path: []u8) IoError!void {
+    var f = File.create(fs, path)?
+    let r = write_it(&mut f)
+    let c = f.close()
+    r?
+    c
+}
+
+fn read_back(fs: &fs.Fs, path: []u8, buf: []mut u8) IoError!usize {
+    var f = File.open(fs, path)?
+    var n: usize = 0
+    var r: IoError!void = Ok({})
+    loop {
+        let rest = buf.slice_mut(n, buf.len) ?? break
+        if rest.len == 0 { break }
+        match f.read(rest) {
+            Ok(0) => break,
+            Ok(k) => { n = n +% k },
+            Err(e) => {
+                r = Err(e)
+                break
+            },
+        }
+    }
+    let c = f.close()
+    r?
+    c?
+    Ok(n)
+}
+
+fn stream_check(comptime T: type) bool {
+    comptime if T.satisfies(Stream) { true } else { false }
+}
+
+fn boxed(env: &Env, path: []u8) !usize {
+    let f = File.create(env.fs(), path)?
+    let b = match Box(File).try_new(env.allocator(), f) {
+        Ok(b) => b,
+        Err((e, f)) => {
+            f.close()?
+            return Err(e)
+        },
+    }
+    var w = linear dyn io.WriteCloser(b)
+    let r = w.write_all("box\n")
+    w.close()?
+    r?
+    let m = env.fs().stat(path)?
+    Ok(m.size().truncate(usize))
+}
+
+fn run(env: &Env) !void {
+    var pb = StrBuf(80).new()
+    let path = scratch(&mut pb, "charmi-spec-3-5.txt")
+    let fs = env.fs()
+    open_write(fs, path)?
+    var buf: [64]u8 = [0u8] ** 64
+    let n = read_back(fs, path, &mut buf)?
+    var o = env.stdout()
+    let w = dyn Writer(&mut o)
+    fmt("greet and log_all wrote {} bytes\n", .{n}).write_to(w)?
+    w.write_all(buf.slice(0, n) ?? "")?
+    fmt("File satisfies Stream: {}\n", .{stream_check(File)}).write_to(w)?
+    let k = boxed(env, path)?
+    fmt("boxed: {} bytes, closed\n", .{k}).write_to(w)?
+    fs.remove_file(path)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}

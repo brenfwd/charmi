@@ -1,0 +1,217 @@
+// std.process children (phase 5f, decisions D-259): `Exited(0)`,
+// `Exited(7)`, `Signaled(9)` after `kill`; a piped stdin / stdout round trip
+// through `cat`; `try_wait` while the child runs (it hands the `Child` back)
+// and then `wait`; pipes not taken are closed by `wait` (a child writing
+// to one later dies of SIGPIPE, reset to its default in the child); a missing program
+// is kind `NotFound`; `Command.env` and `cwd`.  Every `Child` is waited for
+// and every pipe end closed by its owner.
+// expect-output:
+// true: Exited(0) success true
+// exit 7: Exited(7) success false
+// killed: Signaled(9)
+// cat said: round trip
+// try_wait: still running
+// then wait: Exited(0)
+// untaken pipes: Signaled(13)
+// missing program: NotFound
+// empty argv: InvalidInput
+// env and cwd: CHARMI_X=42 in /
+import std.io
+import std.io.IoError
+import std.io.ErrorKind
+import std.process
+import std.process.Command
+import std.process.Stdio
+import std.process.ExitStatus
+import std.process.Waited
+import std.str.Str
+import std.str.fmt
+import std.mem.Allocator
+
+fn status_text(st: ExitStatus, w: dyn io.Writer) IoError!void {
+    match st {
+        ExitStatus.Exited(c) => fmt("Exited({})", .{c}).write_to(w),
+        ExitStatus.Signaled(s) => fmt("Signaled({})", .{s}).write_to(w),
+    }
+}
+
+fn simple(env: &Env, a: Allocator, argv: [][]u8, label: []u8, w: dyn io.Writer) !void {
+    let c = env.spawner().spawn(a, &Command.new(argv))?
+    let st = c.wait()?
+    w.print(label)?
+    status_text(st, w)?
+    fmt(" success {}\n", .{st.success()}).write_to(w)?
+    Ok({})
+}
+
+fn killed(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+    let argv: [2][]u8 = ["sleep", "30"]
+    var c = env.spawner().spawn(a, &Command.new(&argv))?
+    let k = c.kill()
+    let st = c.wait()?
+    k?
+    w.print("killed: ")?
+    status_text(st, w)?
+    w.print("\n")?
+    Ok({})
+}
+
+// Writes to `cat`'s stdin, closes it, then reads its stdout to the end.
+fn round_trip(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+    let argv: [1][]u8 = ["cat"]
+    var cmd = Command.new(&argv)
+    cmd.stdin = Stdio.Pipe
+    cmd.stdout = Stdio.Pipe
+    var c = env.spawner().spawn(a, &cmd)?
+    let sent = match c.take_stdin() {
+        Some(p) => feed(p),
+        None => Ok({}),
+    }
+    var buf: [32]u8 = [0u8] ** 32
+    let got = match c.take_stdout() {
+        Some(p) => drain(p, &mut buf),
+        None => Ok(0),
+    }
+    let st = c.wait()
+    sent?
+    let n = got?
+    let _ = st?
+    let text = match Str.from_utf8(buf.slice(0, n) ?? "") { Ok(s) => s, Err(_) => Str.empty() }
+    fmt("cat said: {}", .{text}).write_to(w)?
+    Ok({})
+}
+
+fn feed(p: process.ChildStdin) IoError!void {
+    var pipe = p
+    let r = pipe.write_all("round trip\n")
+    let c = pipe.close()
+    r?
+    c
+}
+
+fn drain(p: process.ChildStdout, buf: []mut u8) IoError!usize {
+    var pipe = p
+    var n: usize = 0
+    var r: IoError!void = Ok({})
+    loop {
+        let rest = buf.slice_mut(n, buf.len) ?? break
+        if rest.len == 0 { break }
+        match pipe.read(rest) {
+            Ok(0) => break,
+            Ok(k) => { n = n +% k },
+            Err(e) => {
+                r = Err(e)
+                break
+            },
+        }
+    }
+    let c = pipe.close()
+    r?
+    c?
+    Ok(n)
+}
+
+fn polled(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+    let argv: [2][]u8 = ["sleep", "0.3"]
+    let c = env.spawner().spawn(a, &Command.new(&argv))?
+    match c.try_wait()? {
+        Waited.Running(child) => {
+            let st = child.wait()?             // the child first: then `?` may leave
+            w.print("try_wait: still running\n")?
+            w.print("then wait: ")?
+            status_text(st, w)?
+            w.print("\n")?
+        },
+        Waited.Exited(st) => {
+            w.print("try_wait: exited already: ")?
+            status_text(st, w)?
+            w.print("\n")?
+        },
+    }
+    Ok({})
+}
+
+fn untaken(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+    // `wait` closes the read ends at once, so the later `echo` writes to a
+    // closed pipe: SIGPIPE, which the child has at its default action.
+    let argv: [3][]u8 = ["sh", "-c", "sleep 0.2; echo ignored"]
+    var cmd = Command.new(&argv)
+    cmd.stdin = Stdio.Pipe
+    cmd.stdout = Stdio.Pipe
+    cmd.stderr = Stdio.Pipe
+    let c = env.spawner().spawn(a, &cmd)?
+    let st = c.wait()?          // closes all three ends
+    w.print("untaken pipes: ")?
+    status_text(st, w)?
+    w.print("\n")?
+    Ok({})
+}
+
+fn missing(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+    let argv: [1][]u8 = ["/nonexistent/charmi-no-such-program"]
+    match env.spawner().spawn(a, &Command.new(&argv)) {
+        Ok(c) => {
+            let _ = c.wait()?
+            w.print("missing program ran?\n")?
+        },
+        Err(e) => {
+            let k: []u8 = match e { error.Os(c) => if IoError.Os(c).kind().is(ErrorKind.NotFound) { "NotFound" } else { "?" }, _ => "?" }
+            fmt("missing program: {}\n", .{k}).write_to(w)?
+        },
+    }
+    let none: [0][]u8 = []
+    match env.spawner().spawn(a, &Command.new(&none)) {
+        Ok(c) => {
+            let _ = c.wait()?
+            w.print("empty argv ran?\n")?
+        },
+        Err(e) => {
+            let k: []u8 = match e { error.Os(c) => if IoError.Os(c).kind().is(ErrorKind.InvalidInput) { "InvalidInput" } else { "?" }, _ => "?" }
+            fmt("empty argv: {}\n", .{k}).write_to(w)?
+        },
+    }
+    Ok({})
+}
+
+fn env_and_cwd(env: &Env, a: Allocator, w: dyn io.Writer) !void {
+    let argv: [3][]u8 = ["/bin/sh", "-c", "printf 'CHARMI_X=%s in %s' \"$CHARMI_X\" \"$(pwd)\""]
+    let vars: [2][]u8 = ["CHARMI_X=42", "PATH=/usr/bin:/bin"]
+    var cmd = Command.new(&argv)
+    cmd.env = Some(&vars)
+    cmd.cwd = Some("/")
+    cmd.stdout = Stdio.Pipe
+    var c = env.spawner().spawn(a, &cmd)?
+    var buf: [64]u8 = [0u8] ** 64
+    let got = match c.take_stdout() {
+        Some(p) => drain(p, &mut buf),
+        None => Ok(0),
+    }
+    let st = c.wait()
+    let n = got?
+    let _ = st?
+    let text = match Str.from_utf8(buf.slice(0, n) ?? "") { Ok(s) => s, Err(_) => Str.empty() }
+    fmt("env and cwd: {}\n", .{text}).write_to(w)?
+    Ok({})
+}
+
+fn run(env: &Env) !void {
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let a = env.allocator()
+    let t: [1][]u8 = ["true"]
+    simple(env, a, &t, "true: ", w)?
+    let seven: [3][]u8 = ["sh", "-c", "exit 7"]
+    simple(env, a, &seven, "exit 7: ", w)?
+    killed(env, a, w)?
+    round_trip(env, a, w)?
+    polled(env, a, w)?
+    untaken(env, a, w)?
+    missing(env, a, w)?
+    env_and_cwd(env, a, w)
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}

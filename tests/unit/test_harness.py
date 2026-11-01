@@ -26,6 +26,76 @@ def write(path: str, text: str) -> None:
         f.write(text)
 
 
+class RunDirectiveTests(unittest.TestCase):
+    """Phase 5f (decisions D-263): `// run-args:`, `// run-stdin:`,
+    `// run-env:` and `// expect-stderr:`."""
+
+    def test_all_four(self):
+        exp = rt.parse_expectations(
+            "// run-args: a  b\tc\n"
+            "// run-env: K=V=W\n"
+            "// run-env: EMPTY=\n"
+            "// run-stdin:\n// line 1\n//\n// line 3\n"
+            "// expect-stderr:\n// error: Bad\n"
+            "// expect-output:\n// ok\n"
+            "// expect-exit: 1\n"
+        )
+        self.assertEqual(exp.problems, [])
+        self.assertEqual(exp.run_args, ["a", "b", "c"])
+        self.assertEqual(exp.run_env, [("K", "V=W"), ("EMPTY", "")])
+        self.assertEqual(exp.stdin, "line 1\n\nline 3\n")
+        self.assertEqual(exp.stderr, "error: Bad\n")
+        self.assertEqual(exp.output, "ok\n")
+        self.assertEqual(exp.exit_code, 1)
+        self.assertTrue(exp.has_run_directives())
+        self.assertTrue(rt.has_directives(exp))
+
+    def test_defaults(self):
+        exp = rt.parse_expectations("// expect-output:\n// x\n")
+        self.assertIsNone(exp.stdin)
+        self.assertIsNone(exp.stderr)
+        self.assertEqual(exp.run_args, [])
+        self.assertFalse(exp.has_run_directives())
+
+    def test_empty_blocks(self):
+        exp = rt.parse_expectations("// run-stdin:\n// expect-stderr:\nfn f() {}\n")
+        self.assertEqual(exp.stdin, "")
+        self.assertEqual(exp.stderr, "")
+
+    def test_problems(self):
+        exp = rt.parse_expectations(
+            "// run-env: NOEQUALS\n// run-env: =x\n// run-stdin: inline\n"
+            "// expect-stderr:\n// a\n// expect-stderr:\n// b\n// run-args: x\n// run-args: y\n// run-frob: 1\n"
+        )
+        self.assertEqual(len(exp.problems), 6, exp.problems)
+        self.assertIn("unknown directive `run-frob`", exp.problems[-1])
+
+    def test_reject_test_cannot_have_run_directives(self):
+        exp = rt.parse_expectations("// run-args: a\n// expect-error: L001 at line 3\nx // <- L001\n")
+        problems = rt.lint_expectations("reject", exp, 3)
+        self.assertTrue(any("run-*" in p for p in problems), problems)
+
+    def test_run_test_needs_arguments(self):
+        exp = rt.parse_expectations("// run-args:\n// expect-exit: 0\n")
+        problems = rt.lint_expectations("run", exp, 2)
+        self.assertTrue(any("without arguments" in p for p in problems), problems)
+
+    def test_program_gets_args_env_and_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "prog.py")
+            write(script, "import os, sys\n"
+                          "sys.stdout.write(' '.join(sys.argv[1:]) + '|' + os.environ.get('CHARMI_T', '') + '|'"
+                          " + sys.stdin.read())\n"
+                          "sys.stderr.write('err\\n')\n")
+            env = dict(rt.COMPILER_ENV)
+            env["CHARMI_T"] = "v"
+            res = rt.run_process([sys.executable, script, "a", "b"], 30, tmp, "in\n", env)
+            self.assertEqual(res.stdout, "a b|v|in\n")
+            self.assertEqual(res.stderr, "err\n")
+            res = rt.run_process([sys.executable, script], 30, tmp)  # stdin is /dev/null
+            self.assertEqual(res.stdout, "||")
+
+
 class ParseOutputTests(unittest.TestCase):
     def test_basic_block(self):
         exp = rt.parse_expectations(
@@ -113,8 +183,9 @@ class ParseDirectiveTests(unittest.TestCase):
             self.assertEqual(len(exp.problems), 1, bad)
 
     def test_unknown_directive(self):
-        exp = rt.parse_expectations("// expect-stderr: boom\n")
+        exp = rt.parse_expectations("// expect-stdout: boom\n")
         self.assertEqual(len(exp.problems), 1)
+        self.assertIn("unknown directive `expect-stdout`", exp.problems[0])
 
     def test_directive_must_start_the_line(self):
         exp = rt.parse_expectations("let x = 1 // expect-error: L001 at line 1\n")

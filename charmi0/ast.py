@@ -147,11 +147,14 @@ class TestDecl(Item):
     attributes (the parser reports S008 and keeps neither).  ``name`` is
     the decoded literal, ``name_span`` the literal's span; ``doc`` the
     ``///`` comment before it.  It defines no name (it cannot be called or
-    imported); sema checks it as a parameterless ``!void`` function."""
+    imported); sema checks it as a ``!void`` function.  ``params``
+    (phase 5f, D-262): ``test "x" (env: Env, alloc: Allocator) { ... }``
+    -- none, an `Env`, an `Allocator` or both (T037 otherwise)."""
 
     name: str
     body: "Block"
     name_span: Span | None = None
+    params: list["Param"] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -186,6 +189,9 @@ class Module(Node):
     package: list[str] | None = None
     package_span: Span | None = None
     package_seg_spans: list[Span] = field(default_factory=list)
+    # An identifier token ``Env`` appears in the file (phase 5f, D-255):
+    # resolve then loads std.env, which supplies the soft built-in ``Env``.
+    names_env: bool = False
 
 
 # ---------------------------------------------------------------------------

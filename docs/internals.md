@@ -172,7 +172,7 @@ emitted. The **line** of the primary span is part of the test contract
 | C002 (phase 4a; type size 4b, D-153) | sema (comptime.py `Evaluator.tick` / `charge` / `reserve` / `hold` / `call_function` / `eval` / `ev_type_op`; `Checker.instantiate`, `bounded_type`, `type_too_large`) | the loop keyword or call that exceeded the eval quota, the read or `[x] ** n` whose copying work exceeded it, the call nesting deeper than 1,000 frames, the expression nesting deeper than `MAX_EVAL_DEPTH` levels, the expression exceeding the memory bound (also a literal bigger than it, or a temporary held while its siblings are evaluated), with the frame labels; the call that would make the 129th nested instantiation, with notes naming the chain (D-141, D-142, D-144); the type expression, comptime type argument or type built at compile time with more than `types.MAX_TYPE_PARTS` parts (D-153) |
 | C008 (phase 4a) | sema (`BodyChecker.report_runtime_value`, `runtime_type`, `runtime_value_hir`, `const_to_expr`, `check_comptime_builtin`, `topic_ref`, the parameters in `declare_fn_in_module`; comptime.py for a pointer `@bit_cast`) | the run-time local / parameter / capture / `_` read in comptime code (labels at its declaration and at the comptime parameter; a comptime argument that comptime code computes: "not known when this call is checked"), an earlier run-time parameter in a signature's type, the comptime-only type in a run-time position (also an inferred `let` / `var` type), the run-time call / `comptime` block / constant use whose value holds a comptime-only type, the allocator builtin in run-time code, the `@bit_cast` (D-139, D-144) |
 | C003 (phase 4b) | sema (`Checker.precheck_body`: L007 / L009 / L010 / L011 found in a pre-check function) and linearity / borrow (`check_program` on `cir.Program.prechecks`, before the functions), both through `diagnostics.precheck_errors` | the span of the L-code it replaces, with that error's labels plus "pre-checked with `T` linear" at the fn name, a note naming the rule, a help naming `comptime assert_free(T)`; every other diagnostic the pre-check reports (`Diagnostic.precheck`) is dropped, those of real work it causes stay (D-148, D-153) -- except in a full definition check of a constrained generic, which keeps them as real errors and drops only its artefacts (`Diagnostic.artefact`, D-199) |
-| C005 (phase 4g) | sema (`Checker.require_satisfies` from `check_template_call` and `BodyChecker.check_iface_call`; `Checker.add_member` / `check_own_member` while an interface is built) | the comptime type argument (`File` in `greet(File, &mut f)`, also a constrained type constructor's, and the inner call of an instance, with its instance note), the `I.m(x)` receiver; one note per member missing or different, in member-table order, labels "required here" at the interface member and "declared here" at the type's member (or its declaration).  At the interface: the later conflicting member (its name, or the embedding entry that brings it) with a label "first declared here" at the earlier one; the method without a receiver, the `comptime` parameter, the constant without a type (D-192, D-193, D-195) |
+| C005 (phase 4g) | sema (`Checker.require_satisfies` from `check_template_call` and `BodyChecker.check_iface_call`; `Checker.add_member` / `check_own_member` while an interface is built) | the comptime type argument (`File` in `greet(File, &mut f)`, also a constrained type constructor's, and the inner call of an instance, with its instance note), the `I.m(x)` receiver; one note per member missing or different, in member-table order, labels "required here" at the interface member and "declared here" at the type's member (or its declaration).  At the interface: the later conflicting member (its name, or the embedding entry that brings it) with a label "first declared here" at the earlier one; the method without a receiver, the `comptime` parameter, the constant without a type (D-192, D-193, D-195).  A `&Self` method satisfies a `&mut Self` member (`member_mismatch`, D-257) |
 | C005 (`dyn` conversions, phase 4h) | sema (`BodyChecker.make_view` through `Checker.require_satisfies`; `check_upcast`) | the whole `dyn I(&x)` conversion, with one note per member missing or different as for a constraint; an upcast to an interface the view's does not embed: the whole `dyn J(v)`, note "`I` does not embed `J`" (D-201) |
 | C007 (phase 4h) | sema (`BodyChecker.report_c007`, from `check_view_call` and `check_view_const`; reasons from `Checker.view_layout`) | the method or constant name used through a view (`take` in `v.take()`): a `self: Self` method through any view, a `&mut Self` method through a `dyn &I` (also a parameter, after an upcast), a method mentioning `Self` outside its receiver, a constant of a comptime-only or `Self`-dependent type; a label at the member's receiver declaration (a constant's name) and a help (D-201) |
 | C007 (phase 5c) | sema (`Checker.ldyn_has_consumer`, from `dyn_iface` for every `linear dyn I` type and conversion, once per span; `BodyChecker.check_ldyn_call`) | the `linear dyn I` type or conversion of an interface with no `self: Self` member a `linear dyn` can call; a member mentioning `Self` outside its receiver called through a `linear dyn` (the `(E, Self)!T` idiom is unavailable); a consuming member through a view made from one is the 4h case (D-235, D-238) |
@@ -210,6 +210,8 @@ emitted. The **line** of the primary span is part of the test contract
 | N013 (`tests/`, phase 5a) | resolve (`resolve(extra=..)`) | line 1 of a `tests/` file of `charmi0 test`'s package whose module path an own root also has (it is not compiled; D-216) |
 | T001 (test tails, phase 5a) | sema (`BodyChecker.test_value`) | a test's tail that is neither `void` nor coerces to the test's `!void` result (a `u32`, a `?u32`) -- for a tail block, `if`/`else` or `match`, the branch's value (D-219) --, with a help naming `?` and `Ok({})` (D-211) |
 | T013 (no `main`, review 5a) | driver (`report_no_main`, before codegen) | `build` / `run` (an output executable) of an entry module without `main`: the module's first `test "name"` (help: `charmi0 test FILE`), else offset 0 of the file (D-219) |
+| T013 (`main` forms, phase 5f) | sema (`Checker.check_main`; `build_env_start` for an inferred set) | `main`'s name: one note per problem -- `&Env` / `&mut Env`, two parameters, a program's own `Env`, `i32` with an `Env`, a result other than `void` / `!void` / `E!void`, `unsafe`, not `pub` -- and a help naming `pub fn main() i32`, `pub fn main() void`, `pub fn main(env: Env) !void`; an error variant of `main` with a linear payload (also once an inferred set is resolved, D-255) |
+| T037 (phase 5f) | sema (`Checker.check_test_params`, after the sets) | the parameter list of a test that takes anything but none, `env: Env`, `alloc: Allocator` or both (D-262) |
 | T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
 | N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmi0 test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
 | C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
@@ -2098,6 +2100,30 @@ showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
 count of those left out, the last `PATH_TAIL_STEPS`); P006 caps its cycle
 the same way.
 
+### Phase 5f in the borrow checker (D-264)
+
+`BorrowChecker.call_stores` stores a loan of a place that owns raw memory
+into a reference-holding target only when an argument carrying the loan
+reaches raw memory itself or the target can point into a type reachable
+through such an argument (`carriers_may_point`).
+
+D-265: a target held through a `dyn I` argument receives a store only if
+`borrow.view_may_store` -- the target's type can hold a reference to a type
+reachable in a parameter of one of I's view-callable methods
+(`types.ViewLayout.ref_params`, recorded by `sema.view_layout` with
+`ref_returns` for a method returning reference-holding memory).  So
+`worker(&gpa, w)` with `w = dyn io.Writer(&mut stdout)` leaves `gpa`
+unborrowed.  The "target can point into the stored place" test of a
+mutable target uses `any_can_point` (D-245's place-inside-a-local rule).
+
+D-266: for a `dyn I` argument the same filter applies to outside memory
+(EXTERNAL targets: the holder types are narrowed by `view_may_store`), and
+the stored loans are narrowed by `borrow.view_may_receive` -- a loan is
+stored behind the view only if one of `ref_params` can point into its place
+(or the place owns raw memory, or the loan is the view's own referent).  So
+`work(&mut f, w)` with `w: dyn io.Writer` leaves `f: File` unborrowed even
+when some Writer implementer holds a `&mut File`.
+
 ### Phase 5b in the checkers (D-220, D-222, D-229)
 
 * `cir.projected_type` of `ProjDeref` on a slice is its element type, so a
@@ -2350,7 +2376,7 @@ copy of the slice (`view_of_deref`).
 ## Driver and CLI
 
 ```
-python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
 python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
 python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags but -o]   # phase 5a (D-216, D-219)
@@ -2433,6 +2459,38 @@ Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage /
 internal errors. Linking: `cc` (clang preferred: use `$CC`, else `clang` if on
 PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
 
+### `main(env: Env)`, the start-up and the leak checks (phase 5f, D-255, D-262)
+
+* **`main` forms.** D-016's `pub fn main() i32` / `void` keep their
+  start-up (the user's `main` has link name `main`).  `pub fn main(env:
+  Env) R` (`R` = `void`, `!void`, `E!void`) is an ordinary function:
+  `Checker.build_env_start` generates HIR `charmi:env_start(argc: i32,
+  argv: usize, envp: usize) i32` with link name `main` that calls std.env's
+  private `from_os` and the user's `main`, then `start_ok(leak_check)` or,
+  per `Err` variant, `start_err("Variant")` (`error: Variant` on fd 2, exit
+  1 through `_exit`).  `Env` is a soft built-in name: the parser sets
+  `ast.Module.names_env` when a file has the identifier, and resolve loads
+  `std.env` (`ENV_MODULE`).
+* **C start-up.** `StartupGen.gen_main` is `i32 @main(i32, ptr, ptr)` for
+  every program; the context is `[8 x i64]` (slots 4-6: argc, argv, envp)
+  and `gen_start` passes them to a start-up that takes them
+  (`StartupGen.takes_os`: an `Env` program's `main`, or a test runner).
+  Those programs ignore SIGPIPE (`signal(13, SIG_IGN)`) before the thread
+  is created.
+* **`--leak-check`** (`CliArgs.leak_check`, `driver.Options.leak_check`,
+  `driver.choose_leak_check`: the flag, else `[build] leak_check` of
+  charmi.toml via `project.read_build_table`) is passed to
+  `sema.check(..., leak_check)`, which bakes it into the `start_ok` call:
+  after `Ok` the process allocator must have no live allocation, else
+  `error: N allocations (B bytes) still live at exit` and status 1.
+* **Tests.** `test "t" (env: Env, alloc: Allocator)`: `charmi:test_main`
+  takes `(index, argc, argv, envp)`; `Checker.test_args` builds `from_os(..)`
+  for an `Env` parameter and `heap.process()` for an `Allocator`
+  (`test_param_kinds`; T037 otherwise).  std.testing's `runner_pass`
+  writes `leak N B` instead of `ok` when the process allocator has live
+  blocks after a passing test; `testrun.verdict_of` reports `leaked N
+  allocations (B bytes)`.
+
 ### D005 (phase 5b)
 
 After `resolve`, `driver.check_std_target` reports D005 when the module
@@ -2447,7 +2505,39 @@ false (Linux only until Phase 6).
   (4e), `std.testing` (5a), `std.mem` (helpers, `Deinit` / `disposable` /
   `dispose`, `RawAllocator`, `Allocator`, `Box(T)`), `std.heap` (`page()`,
   `Arena`, `FixedBuffer`, `Gpa`, the process Gpa) and `std.sys` (Linux
-  `mmap` / `munmap` / `getpagesize`, all `pub(package)`).
+  `mmap` / `munmap` / `getpagesize`, all `pub(package)`).  Phase 5f
+  (D-255..D-260) adds `std.env` (`Env`, `Caps`, the start-up's `from_os`
+  / `start_ok` / `start_err`), `std.io`'s concrete streams (`StdioToken`,
+  `Stdin` / `Stdout` / `Stderr`, `BufWriter`, `BufReader`, `copy`,
+  `read_to_end`, `ErrorKind`), `std.fs` (`Fs`, `File`, `Dir`, `DirEntry`,
+  `Metadata`, `OpenOptions`, `SeekFrom`) with `std.fs.path`, `std.process`
+  (`exit`, `abort`, `id`, `Args`, `Vars`, `Command`, `Spawner`, `Child`
+  and its pipe ends, `Waited`, `ExitStatus`), `std.time` (`Duration`,
+  `Instant`, `SystemTime`, `Clock`), and the private OS layer: `std.sys`
+  (libc declarations, Linux constants, `exit_now`) and `std.os` (the
+  `IoError`-reporting wrappers, kept out of std.sys so that std.heap does
+  not import std.io).
+* **Owner and worker.** `?` works only in a function that merely borrows
+  its linear values (D-071), so code that holds handles or containers
+  splits into an owner, which creates and releases them, and a worker,
+  which borrows them and uses `?`; `main` is `let r = run(&env)`,
+  `env.finish()`, `r`.  Phase 5.1's `errdefer` removes the split.  The
+  user-facing guide is docs/std.md.
+
+### std on Linux and macOS (phase 5f, D-256)
+
+std.sys and std.os assume Linux (x86-64 and aarch64 share every constant
+and layout used: the generic `O_*` values, asm-generic errno numbers,
+`struct statx`, glibc's `struct dirent`; `O_DIRECTORY`, `O_NOFOLLOW` and
+`struct stat` are avoided).  The macOS port (Phase 6) must change: errno
+via `__error()`; the `O_*` values and errno numbers above 34, so
+`os.err` / `os.errno_kind` are per OS; `stat` / `st_mtimespec` instead of
+`statx`; the `dirent` name offset and `d_namlen`; `pipe` + `fcntl` instead
+of `pipe2` (spawns serialized); `nanosleep` instead of `clock_nanosleep`;
+`posix_spawn_file_actions_addchdir_np` needs 10.15; D-132's
+`pthread_getattr_np`; `F_FULLFSYNC` for `sync`; `SO_NOSIGPIPE` for
+sockets.  Until Phase 6's `@target_os()` splits std.sys per OS, D005 stops
+a non-Linux build.
 * **Intrinsics.** Std-only body-less `@intrinsic("name")` declarations:
   the comptime ones of 4e (`meta.*`, `HMeta`) and the run-time ones of
   `sema.RUNTIME_INTRINSICS` (`HIntrinsicCall` -> `cir.Intrinsic` -> codegen
@@ -2555,6 +2645,10 @@ false (Linux only until Phase 6).
   the `// expect-exit:` above; decisions D-032), each with the leading `// `
   (or `//` for empty lines) removed, joined with `\n`, plus a final newline.
   A file with no `expect-output` block expects empty stdout.
+  Phase 5f (D-263) adds `// run-args: a b c` (the program's arguments),
+  a `// run-stdin:` block (its standard input; /dev/null without one),
+  repeatable `// run-env: KEY=VALUE` lines and an `// expect-stderr:`
+  block (matched exactly when present).
 * `tests/reject/**/*.charmi` -- must fail to compile with exactly the listed
   errors (set equality on (file, code, line); the file is the test itself
   unless `in FILE` is given, see multi-file tests below):

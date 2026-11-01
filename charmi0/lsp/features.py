@@ -2143,6 +2143,69 @@ def module_items(target: object, path: str, viewer: object) -> list[tuple[str, i
     return out
 
 
+def foreign_member_items(idx: Index, name: str, offset: int) -> list[dict] | None:
+    """The fields and associated items of the struct / enum type of the
+    local ``name`` when another module declares that type (phase 5f, D-255:
+    `env.` lists `Env`'s accessors, `caps.` the fields of `Caps`): from the
+    HIR type, those visible from this module; None when the local's type is
+    unknown or no struct / enum."""
+    d = None
+    for loc in idx.visible_locals(offset):
+        if loc.name == name:
+            d = loc
+            break
+    if d is None:
+        return None
+    ty = d.hir_type
+    if ty is None and d.kind == "param":
+        # A body that failed to check links no locals: the parameter's type
+        # from the function's signature.
+        r = idx.fn_at(offset)
+        hfn = getattr(r.fn, "hfunc", None) if r is not None and r.fn is not None else None
+        for p in getattr(hfn, "params", []) or []:
+            if p.name == name:
+                ty = p.ty
+    n = 0
+    while isinstance(ty, T.RefType) and n < 16:
+        ty = ty.pointee
+        n += 1
+    if not isinstance(ty, (T.StructType, T.EnumType)):
+        return None
+    here = idx.scope if isinstance(idx.scope, R.ModuleScope) else None
+    same = ty.module is here
+    items: list[dict] = []
+    seen: set[str] = set()
+    if isinstance(ty, T.StructType):
+        for f in ty.fields:
+            if not same and not f.is_pub:
+                continue
+            seen.add(f.name)
+            items.append({"label": f.name, "kind": CK_FIELD, "detail": str(f.ty), "sortText": "0" + f.name})
+    for mname in sorted(ty.assoc):
+        sym = ty.assoc[mname]
+        if mname in seen or not isinstance(sym, R.Symbol) or not R.visible_from(sym, here):
+            continue
+        seen.add(mname)
+        kind = CK_CONSTANT
+        detail = ""
+        if isinstance(sym, R.FnSymbol):
+            kind = CK_METHOD if sym.self_kind is not None else CK_FUNCTION
+            hfn = sym.hfn
+            if hfn is not None:
+                ps: list[str] = []
+                for p in hfn.params:
+                    ps.append(f"{p.name}: {p.ty}")
+                detail = "(" + ", ".join(ps) + ") " + str(hfn.ret)
+        item = {"label": mname, "kind": kind, "sortText": "1" + mname}
+        if detail != "":
+            item["detail"] = detail
+        doc = getattr(sym.decl, "doc", None)
+        if isinstance(doc, str) and doc != "":
+            item["documentation"] = {"kind": "markdown", "value": doc}
+        items.append(item)
+    return items
+
+
 def completion(idx: Index, offset: int) -> dict:
     text = idx.text
     if in_comment_or_string(text, offset):
@@ -2192,8 +2255,19 @@ def completion(idx: Index, offset: int) -> dict:
         if target is not None and target.tdef is None and target.is_type:
             return {"isIncomplete": False, "items": reflect_items(set(), which)}
         if target is None or target.tdef is None:
+            # A value whose type another module declares (`env.`, `caps.`;
+            # phase 5f): the members the HIR type lists, as visible here.
+            if len(segs) == 1 and not segs[0].call:
+                ext = foreign_member_items(idx, segs[0].name, offset)
+                if ext is not None:
+                    return {"isIncomplete": False, "items": ext}
             return {"isIncomplete": False, "items": []}
-        return {"isIncomplete": False, "items": member_items(idx, target, target.iface_itself and len(segs) == 1)}
+        mi = member_items(idx, target, target.iface_itself and len(segs) == 1)
+        if len(mi) == 0 and len(segs) == 1 and not segs[0].call and not target.is_type:
+            ext = foreign_member_items(idx, segs[0].name, offset)  # an external def has no members here
+            if ext is not None:
+                return {"isIncomplete": False, "items": ext}
+        return {"isIncomplete": False, "items": mi}
     if prefix_start > 0 and text[prefix_start - 1] == "@":
         return {"isIncomplete": False, "items": builtin_items()}
     items: list[dict] = []

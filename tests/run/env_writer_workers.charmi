@@ -1,0 +1,142 @@
+// Workers that take `dyn io.Writer` over `env.stdout()` next to borrowed
+// owners (phase 5f, decisions D-265): the owner stays free once the call
+// returns, so `gpa.deinit()`, `arena.reset()` and `list.deinit()` follow.
+// Combined with a generic worker using `?`, a macro-made print, a `defer`
+// that prints on every exit, a linear ticket handed back by `try_push`,
+// an untaken `comptime if` branch, a `Range` value, a method worker, and a
+// `test` block that gets its writer the same way (`charmi0 test` on this
+// file passes it; the run harness runs `main`).
+// expect-output:
+// fill u8: 3 items
+// said: 7
+// fill u32: 3 items
+// leaving count
+// count: 3 (range 4)
+// ticket 9 came back
+// arena used 16, then 0
+// method: 2 items
+// gpa live: 0
+
+import std.collections.List
+import std.heap
+import std.io
+import std.mem
+import std.str.fmt
+
+const AllocError = mem.AllocError
+
+const Ticket = linear struct {
+    id: u32,
+    pub fn redeem(self: Ticket) u32 {
+        let Ticket { id } = self
+        id
+    }
+}
+
+fn say(comptime w: Ast(.Expr), comptime v: Ast(.Expr)) Tokens {
+    quote { let _ = fmt("said: {}\n", .{$v}).write_to($w) }
+}
+
+fn fill(comptime T: type, xs: &mut List(T), w: dyn io.Writer, a: T, b: T, c: T) AllocError!void {
+    xs.push(a)?
+    xs.push(b)?
+    xs.push(c)?
+    let _ = fmt("fill {}: {} items\n", .{T.name, xs.len()}).write_to(w)
+    Ok({})
+}
+
+fn count(g: &heap.Gpa, w: dyn io.Writer, n: Range(u8, 0, 10)) AllocError!usize {
+    defer { let _ = w.print("leaving count\n") }
+    var xs = List(u32).init(g.allocator())
+    match fill(u32, &mut xs, w, 1, 2, 3) {
+        Ok(_) => {},
+        Err(e) => {
+            xs.deinit()
+            return Err(e)
+        },
+    }
+    let k = xs.len()
+    xs.deinit()
+    comptime if false {
+        // Untaken: not type-checked (a `&heap.Gpa` is no `&heap.Arena`).
+        let _ = use_arena(g, w)
+    }
+    let _ = n
+    Ok(k)
+}
+
+fn hand_back(a: mem.Allocator, w: dyn io.Writer) void {
+    var none: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut none)
+    var ts = List(Ticket).init(fb.allocator())
+    match ts.try_push(Ticket { id: 9 }) {
+        Ok(_) => {},
+        Err((_, t)) => { let _ = fmt("ticket {} came back\n", .{t.redeem()}).write_to(w) },
+    }
+    let _ = a
+    let e = for t in ts.drain() { let _ = t.redeem() }
+    e.free_empty()
+}
+
+const Shelf = struct {
+    pub fn stock(self: &Self, xs: &mut List(u8), w: dyn io.Writer) AllocError!void {
+        xs.push(1)?
+        xs.push(2)?
+        let _ = fmt("method: {} items\n", .{xs.len()}).write_to(w)
+        Ok({})
+    }
+}
+
+fn arena_part(w: dyn io.Writer) void {
+    var ar = match heap.Arena.init(heap.page()) { Ok(x) => x, Err(_) => return }
+    let used = match use_arena(&ar, w) { Ok(u) => u, Err(_) => 0 }
+    ar.reset()                       // free again: `w` cannot hold the arena
+    let _ = fmt("arena used {}, then {}\n", .{used, ar.used()}).write_to(w)
+    ar.deinit()
+}
+
+fn use_arena(ar: &heap.Arena, w: dyn io.Writer) AllocError!usize {
+    let _ = ar.allocator().alloc(u8, 16)?
+    let _ = w
+    Ok(ar.used())
+}
+
+fn run(w: dyn io.Writer) AllocError!void {
+    var gpa = heap.Gpa.init(heap.page())?
+    var bytes = List(u8).init(gpa.allocator())
+    let r = fill(u8, &mut bytes, w, 1, 2, 3)
+    bytes.deinit()
+    if r.is_err() { let _ = w.print("fill: OutOfMemory\n") }
+    say({ w }, { 3 + 4 })
+    let n: Range(u8, 0, 10) = 4
+    match count(&gpa, w, n) {
+        Ok(k) => { let _ = fmt("count: {} (range {})\n", .{k, n}).write_to(w) },
+        Err(_) => { let _ = w.print("count: OutOfMemory\n") },
+    }
+    hand_back(gpa.allocator(), w)
+    arena_part(w)
+    var shelf = List(u8).init(gpa.allocator())
+    let s = Shelf {}.stock(&mut shelf, w)
+    shelf.deinit()
+    if s.is_err() { let _ = w.print("method: OutOfMemory\n") }
+    let live = gpa.stats().live_allocations
+    match gpa.deinit() {
+        Ok(_) => { let _ = fmt("gpa live: {}\n", .{live}).write_to(w) },
+        Err(_) => { let _ = w.print("gpa: leaked\n") },
+    }
+    Ok({})
+}
+
+test "a worker prints through the test's env" (env: Env) {
+    var out = env.stdout()
+    let r = run(dyn io.Writer(&mut out))
+    env.finish()
+    r?
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

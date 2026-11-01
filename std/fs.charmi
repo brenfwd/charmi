@@ -1,0 +1,455 @@
+// std.fs: files and directories (spec 7.3, 7.5, 3.5; phase 5f, decisions
+// D-258).  Path operations need the `Fs` capability, which only
+// `env.fs()` lends; `Fs` is the whole filesystem with the OS's path
+// resolution, so relative paths are relative to the working directory (a
+// directory-rooted capability is later work).  `File` and `Dir` are linear
+// handles: every one is closed exactly once, and `close` releases the
+// descriptor even when it reports an error.  Paths are bytes (`[]u8`).
+// There is no `exists()`: `stat` the path and test `e.kind()` for
+// `NotFound`, which avoids a check-then-use race.
+
+import std.sys
+import std.os
+import std.io
+import std.io.IoError
+import std.io.ErrorKind
+import std.mem
+import std.mem.Allocator
+import std.time
+import std.collections.List
+import std.str
+import std.str.Str
+import std.str.String
+import std.testing
+
+/// The filesystem capability (spec 7.3): lent by `env.fs()`.
+pub const Fs = pub(package) destructure linear struct {
+    unused: u8,
+
+    /// The metadata of `path` (following symlinks).
+    pub fn stat(self: &Self, path: []u8) IoError!Metadata {
+        var sb: [256]u8 = [0u8] ** 256
+        os.statx_into(0 - 1, path, &mut sb)?
+        Ok(metadata_of(&sb))
+    }
+
+    /// Makes the directory `path` (mode 0o777 before the umask).
+    pub fn create_dir(self: &Self, path: []u8) IoError!void { os.path_call(2, path) }
+
+    /// Removes the empty directory `path`.
+    pub fn remove_dir(self: &Self, path: []u8) IoError!void { os.path_call(0, path) }
+
+    /// Removes the file `path`.
+    pub fn remove_file(self: &Self, path: []u8) IoError!void { os.path_call(1, path) }
+
+    /// Renames `from` to `to` (replacing a file `to`).
+    pub fn rename(self: &Self, from: []u8, to: []u8) IoError!void { os.rename_path(from, to) }
+
+    /// The bytes of the file `path` in a new list that stores `alloc`.
+    pub fn read_file(self: &Self, path: []u8, alloc: Allocator) !List(u8) {
+        var f = File.open(self, path)?
+        var out = List(u8).init(alloc)
+        let r = f.read_to_end(&mut out)
+        // Phase 5.1 errdefer: the close and the deinit below run on every path.
+        let c = f.close()
+        match r {
+            Ok(_) => {},
+            Err(e) => {
+                out.deinit()
+                return Err(e)
+            },
+        }
+        match c {
+            Ok(_) => {},
+            Err(e) => {
+                out.deinit()
+                return Err(e)
+            },
+        }
+        Ok(out)
+    }
+
+    /// Appends the bytes of the file `path` to `out` (through its stored
+    /// allocator) and returns how many.
+    pub fn read_into(self: &Self, path: []u8, out: &mut List(u8)) !usize {
+        var f = File.open(self, path)?
+        let r = f.read_to_end(out)
+        // Phase 5.1 errdefer: the close below runs on every path.
+        let c = f.close()
+        let n = r?
+        c?
+        Ok(n)
+    }
+
+    /// Appends the text of the file `path` to `out` after checking that it
+    /// is UTF-8 (Rust's `fs::read_to_string`); returns the bytes appended.
+    /// On any error, I/O or `Utf8Error`, `out` is unchanged.
+    pub fn read_to_string(self: &Self, path: []u8, out: &mut String) !usize {
+        var tmp = List(u8).init(out.alloc)
+        let r = self.read_into(path, &mut tmp)
+        match r {
+            Ok(_) => {},
+            Err(e) => {
+                tmp.deinit()
+                return Err(e)
+            },
+        }
+        let n = tmp.len()
+        let s = match Str.from_utf8(tmp.as_slice()) {
+            Ok(s) => s,
+            Err(e) => {
+                tmp.deinit()
+                return Err(e)
+            },
+        }
+        let pushed = out.push_str(s)
+        tmp.deinit()
+        pushed?
+        Ok(n)
+    }
+
+    /// Writes `data` to the file `path`, creating or truncating it.
+    pub fn write_file(self: &Self, path: []u8, data: []u8) IoError!void {
+        var f = File.create(self, path)?
+        let r = f.write_all(data)
+        // Phase 5.1 errdefer: the close below runs on every path.
+        let c = f.close()
+        r?
+        c
+    }
+}
+
+/// The one filesystem token (std.env's `from_os` makes it).
+pub(package) fn make_fs() Fs { Fs { unused: 0 } }
+
+/// Consumes the filesystem token (`env.finish()`).
+pub(package) fn retire_fs(t: Fs) void {
+    let Fs { unused: _ } = t
+}
+
+/// What a path names.
+pub const FileKind = enum {
+    File,
+    Dir,
+    Symlink,
+    Other,
+
+    /// True if `self` is `k`.
+    pub fn is(self: FileKind, k: FileKind) bool { (self as usize) == (k as usize) }
+}
+
+/// A file's metadata, from `statx`.
+pub const Metadata = struct {
+    size: u64,
+    mode: u32,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+
+    /// The size in bytes.
+    pub fn size(self: &Self) u64 { self.size }
+
+    pub fn kind(self: &Self) FileKind {
+        let t = self.mode & sys.S_IFMT
+        if t == sys.S_IFREG { return FileKind.File }
+        if t == sys.S_IFDIR { return FileKind.Dir }
+        if t == sys.S_IFLNK { return FileKind.Symlink }
+        FileKind.Other
+    }
+
+    /// The permission bits (`0o7777` at most).
+    pub fn mode(self: &Self) u32 { self.mode & 4095 }
+
+    /// The time of the last modification.
+    pub fn modified(self: &Self) time.SystemTime {
+        time.SystemTime.from_parts(self.mtime_secs, self.mtime_nanos) ?? time.UNIX_EPOCH
+    }
+}
+
+fn metadata_of(sb: []u8) Metadata {
+    let mode = sys.get_u32(sb, sys.STX_MODE) & 65535
+    let secs = sys.get_u64(sb, sys.STX_MTIME)
+    Metadata {
+        size: sys.get_u64(sb, sys.STX_SIZE),
+        mode: mode,
+        // SAFETY: reinterpreting the bits of a `u64` as an `i64` is defined.
+        mtime_secs: unsafe { @bit_cast(i64, secs) },
+        mtime_nanos: sys.get_u32(sb, sys.STX_MTIME +% 8),
+    }
+}
+
+/// How `File.open_with` opens a file.  `new()` asks for nothing: set the
+/// fields wanted.  An impossible combination (no access, `truncate`,
+/// `create` or `create_new` without `write` / `append`) is an error of
+/// kind `InvalidInput` before any system call.
+pub const OpenOptions = struct {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub create: bool,
+    pub create_new: bool,
+    pub truncate: bool,
+    pub mode: u32,
+
+    pub fn new() OpenOptions {
+        OpenOptions { read: false, write: false, append: false, create: false, create_new: false,
+                      truncate: false, mode: 438 }
+    }
+
+    // The `open(2)` flags, or `Os(EINVAL)`.
+    fn flags(self: &Self) IoError!i32 {
+        let writes = self.write or self.append
+        if not self.read and not writes { return Err(IoError.Os(sys.EINVAL)) }
+        if not writes and (self.truncate or self.create or self.create_new) {
+            return Err(IoError.Os(sys.EINVAL))
+        }
+        var f = sys.O_RDONLY
+        if self.read and writes { f = sys.O_RDWR } else if writes { f = sys.O_WRONLY }
+        if self.append { f = f | sys.O_APPEND }
+        if self.truncate { f = f | sys.O_TRUNC }
+        if self.create_new {
+            f = f | sys.O_CREAT | sys.O_EXCL
+        } else if self.create {
+            f = f | sys.O_CREAT
+        }
+        Ok(f)
+    }
+}
+
+/// Where `File.seek` moves to.
+pub const SeekFrom = enum {
+    Start(u64),
+    Current(i64),
+    End(i64),
+}
+
+/// An open file: a linear handle that satisfies `io.Reader`, `io.Writer`,
+/// `io.Stream`, `io.Closer`, `io.ReadCloser` and `io.WriteCloser`.
+pub const File = linear struct {
+    fd: i32,
+
+    /// Opens `path` for reading.
+    pub fn open(fs: &Fs, path: []u8) IoError!File {
+        Ok(File { fd: os.open_path(path, sys.O_RDONLY, 0)? })
+    }
+
+    /// Opens `path` for writing, creating it (mode 0o666 before the
+    /// umask) or truncating it.
+    pub fn create(fs: &Fs, path: []u8) IoError!File {
+        Ok(File { fd: os.open_path(path, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 438)? })
+    }
+
+    /// Opens `path` as `opts` say.
+    pub fn open_with(fs: &Fs, path: []u8, opts: OpenOptions) IoError!File {
+        let f = opts.flags()?
+        Ok(File { fd: os.open_path(path, f, opts.mode)? })
+    }
+
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { os.read_fd(self.fd, buf) }
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize { os.write_fd(self.fd, buf) }
+
+    /// Nothing to do: a `File` is unbuffered (`sync` reaches the disk).
+    pub fn flush(self: &mut Self) IoError!void { Ok({}) }
+
+    /// Writes all of `buf`.
+    pub fn write_all(self: &mut Self, buf: []u8) IoError!void { os.write_all_fd(self.fd, buf) }
+
+    /// Writes the bytes of `s`.
+    pub fn print(self: &mut Self, s: []u8) IoError!void { os.write_all_fd(self.fd, s) }
+
+    /// Waits until the file's data and metadata are on the disk (`fsync`).
+    pub fn sync(self: &mut Self) IoError!void {
+        loop {
+            // SAFETY: `fd` is this handle's open descriptor.
+            let r = unsafe { sys.fsync(self.fd) }
+            if r < 0 {
+                let e = sys.errno()
+                if e == sys.EINTR { continue }
+                return Err(os.err(e))
+            }
+            return Ok({})
+        }
+    }
+
+    /// Moves the file offset; returns the new offset.  An offset above
+    /// `i64.MAX` or a negative result is of kind `InvalidInput`.
+    pub fn seek(self: &mut Self, pos: SeekFrom) IoError!u64 {
+        var off: i64 = 0
+        var whence = sys.SEEK_SET
+        match pos {
+            SeekFrom.Start(n) => { off = i64.try_from(n) ?? return Err(IoError.Os(sys.EINVAL)) },
+            SeekFrom.Current(n) => {
+                off = n
+                whence = sys.SEEK_CUR
+            },
+            SeekFrom.End(n) => {
+                off = n
+                whence = sys.SEEK_END
+            },
+        }
+        // SAFETY: `fd` is this handle's open descriptor.
+        let r = unsafe { sys.lseek(self.fd, off, whence) }
+        if r < 0 { return Err(os.last_err()) }
+        let u = u64.try_from(r) ?? return Err(IoError.Os(sys.EINVAL))
+        Ok(u)
+    }
+
+    /// Reads at offset `off` without moving the file offset (`pread`).
+    pub fn read_at(self: &Self, buf: []mut u8, off: u64) IoError!usize { os.pread_fd(self.fd, buf, off) }
+
+    /// Writes at offset `off` without moving the file offset (`pwrite`).
+    pub fn write_at(self: &Self, buf: []u8, off: u64) IoError!usize { os.pwrite_fd(self.fd, buf, off) }
+
+    /// Truncates or extends the file to `n` bytes.
+    pub fn set_len(self: &mut Self, n: u64) IoError!void {
+        let len = i64.try_from(n) ?? return Err(IoError.Os(sys.EINVAL))
+        loop {
+            // SAFETY: `fd` is this handle's open descriptor.
+            let r = unsafe { sys.ftruncate(self.fd, len) }
+            if r < 0 {
+                let e = sys.errno()
+                if e == sys.EINTR { continue }
+                return Err(os.err(e))
+            }
+            return Ok({})
+        }
+    }
+
+    /// The file's metadata.
+    pub fn stat(self: &Self) IoError!Metadata {
+        var sb: [256]u8 = [0u8] ** 256
+        os.statx_into(self.fd, "", &mut sb)?
+        Ok(metadata_of(&sb))
+    }
+
+    /// Appends the rest of the file to `out` (through its stored
+    /// allocator); returns the bytes read.
+    pub fn read_to_end(self: &mut Self, out: &mut List(u8)) !usize {
+        var chunk: [4096]u8 = [0u8] ** 4096
+        var total: usize = 0
+        loop {
+            let n = os.read_fd(self.fd, &mut chunk)?
+            if n == 0 { return Ok(total) }
+            let data = chunk.slice(0, n) ?? return Err(IoError.Short)
+            out.extend_from_slice(data)?
+            total = total +% n
+        }
+    }
+
+    /// Closes the file (spec 7.5's `close(self) !void`); the descriptor is
+    /// released even when this reports an error.
+    pub fn close(self: Self) IoError!void {
+        let File { fd } = self
+        os.close_fd(fd)
+    }
+}
+
+/// An open directory: a linear handle listing its entries.
+pub const Dir = linear struct {
+    handle: *mut u8,
+
+    /// Opens the directory `path`.
+    pub fn open(fs: &Fs, path: []u8) IoError!Dir {
+        var cbuf: [4096]u8 = [0u8] ** 4096
+        let p = os.with_cpath(path, &mut cbuf)?
+        loop {
+            // SAFETY: `p` is the NUL-terminated copy of `path` in `cbuf`.
+            let d = unsafe { sys.opendir(p) }
+            match d {
+                Some(h) => return Ok(Dir { handle: h }),
+                None => {
+                    let e = sys.errno()
+                    if e == sys.EINTR { continue }
+                    return Err(os.err(e))
+                },
+            }
+        }
+    }
+
+    /// The next entry (never `.` or `..`), or None at the end.  The entry
+    /// is a view of the `Dir`: it lives until the next call.
+    pub fn next(self: &mut Self) IoError!?DirEntry {
+        loop {
+            sys.set_errno(0)
+            // SAFETY: `handle` is this handle's open `DIR *`.
+            let ent = unsafe { sys.readdir(self.handle) }
+            let p = match ent {
+                Some(p) => p,
+                None => {
+                    let e = sys.errno()
+                    if e == 0 { return Ok(None) }
+                    return Err(os.err(e))
+                },
+            }
+            // SAFETY: reading a pointer's bits is defined.
+            let a = unsafe { @bit_cast(usize, p) }
+            // SAFETY: `p` is the `struct dirent` readdir returned; it is
+            // valid until the next readdir or closedir on this handle, which
+            // need `&mut self`, so the entry (a view of `self`) cannot see it
+            // change.  `d_name` is NUL-terminated and `d_type` one byte.
+            let name = unsafe { sys.c_bytes(@bit_cast(*u8, a +% sys.DIRENT_NAME)) }
+            // SAFETY: as above.
+            let t = unsafe { @bit_cast(*u8, a +% sys.DIRENT_TYPE).read() }
+            if mem.eql(u8, name, ".") or mem.eql(u8, name, "..") { continue }
+            var k = FileKind.Other
+            if t == sys.DT_REG { k = FileKind.File } else if t == sys.DT_DIR { k = FileKind.Dir }
+            else if t == sys.DT_LNK { k = FileKind.Symlink }
+            return Ok(Some(DirEntry { name: name, kind: k }))
+        }
+    }
+
+    /// Closes the directory; the handle is released even on an error.
+    pub fn close(self: Self) IoError!void {
+        let Dir { handle } = self
+        // SAFETY: `handle` is an open `DIR *`, closed once here.
+        let r = unsafe { sys.closedir(handle) }
+        if r < 0 { return Err(os.last_err()) }
+        Ok({})
+    }
+}
+
+/// An entry of a `Dir` listing: a view of the `Dir`.
+pub const DirEntry = struct {
+    name: []u8,
+    kind: FileKind,
+
+    /// The entry's name (bytes, no directory part).
+    pub fn name(self: &Self) []u8 { self.name }
+
+    /// What the entry is (`Other` when the filesystem does not say).
+    pub fn kind(self: &Self) FileKind { self.kind }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "OpenOptions: impossible combinations are InvalidInput" {
+    var o = OpenOptions.new()
+    testing.expect(match o.flags() { Err(e) => e.kind().is(ErrorKind.InvalidInput), Ok(_) => false })?
+    o.read = true
+    o.truncate = true
+    testing.expect(match o.flags() { Err(e) => e.kind().is(ErrorKind.InvalidInput), Ok(_) => false })?
+    o.write = true
+    testing.expect(o.flags().is_ok())?
+}
+
+test "a missing file is NotFound" {
+    let fs = make_fs()
+    let r = File.open(&fs, "/nonexistent/charmi-std-test")
+    let missing = match r {
+        Ok(f) => {
+            let _ = f.close()
+            false
+        },
+        Err(e) => e.kind().is(ErrorKind.NotFound),
+    }
+    retire_fs(fs)
+    testing.expect(missing)?
+}
+
+test "metadata of /" {
+    let fs = make_fs()
+    let r = fs.stat("/")
+    retire_fs(fs)
+    let m = match r { Ok(m) => m, Err(_) => return Err(testing.fail("stat /")) }
+    testing.expect(m.kind().is(FileKind.Dir))?
+}

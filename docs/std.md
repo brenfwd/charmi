@@ -1,0 +1,122 @@
+# The Charmi standard library: a user's guide (phase 5f)
+
+The language is specified in docs/spec.md; this guide shows how the
+standard library's I/O modules fit together.  Decisions D-255..D-264 in
+docs/decisions.md give the details.
+
+## The `Env` capability
+
+A program that does I/O starts at
+
+```
+pub fn main(env: Env) !void
+```
+
+`Env` is a linear bundle of capabilities (spec 7.3), made once per process
+by the start-up.  It is a built-in name: no import is needed.  Its
+accessors all take `&Self`, so their results live side by side:
+
+| Accessor | Gives |
+| --- | --- |
+| `env.stdin()` / `stdout()` / `stderr()` | `io.Stdin` / `io.Stdout` / `io.Stderr`, unbuffered views (`print`, `write_all`, `read`) |
+| `env.fs()` | `&fs.Fs`: open files (`File.open(env.fs(), path)`), directories, `stat`, `read_to_string`, ... |
+| `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
+| `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)` |
+| `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
+| `env.allocator()` | the process allocator, a `mem.Allocator` |
+| `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released) |
+| `env.caps()` | a `Caps` struct holding every capability, for one helper argument |
+| `env.finish()` | consumes the `Env`; no I/O |
+
+Each view borrows `env`, so `env.finish()` while one is still used is
+L008 -- also a container that stores `env.allocator()`.  `main` returning
+`Err(e)` prints `error: <variant>` on standard error and exits 1;
+`std.process.exit(code)` ends the process at once with another status.
+`charmi0 build --leak-check` (or `[build] leak_check = true` in
+charmi.toml) makes the program fail at exit when allocations are still
+live.
+
+## Owners and workers
+
+`?` works only in a function that merely borrows its linear values
+(D-071): leaving early while a `File` or a `List` is live would leak it
+(L001).  So code splits into an *owner*, which creates and releases the
+handles and containers, and a *worker*, which borrows them and uses `?`:
+
+```
+pub fn main(env: Env) !void {      // owner of the Env
+    let r = run(&env)              // the worker borrows it
+    env.finish()
+    r
+}
+
+fn run(env: &Env) !void {
+    var lines = List(String).init(env.allocator())   // owner of the list
+    let r = read_lines(env, &mut lines)              // a worker with `?`
+    lines.deinit()
+    r
+}
+
+fn write_notes(fs: &fs.Fs, path: []u8) IoError!void {
+    var f = File.create(fs, path)?                  // owner of the File
+    let r = f.write_all("notes\n")                 // `?` here would leak `f`
+    let c = f.close()                              // closed on every path
+    r?
+    c
+}
+```
+
+Phase 5.1's linear-aware `errdefer` removes the split.
+
+## Modules
+
+* `std.io`: `Reader`, `Writer`, `Stream`, `Closer`, `ReadCloser`,
+  `WriteCloser`; `IoError` and `ErrorKind` (`e.kind().is(ErrorKind.NotFound)`
+  works on every OS); `BufWriter(W, N)` (linear: `close` flushes),
+  `BufReader(R, N)` with `read_until`; `io.copy`, `io.read_to_end`.
+* `std.fs`: `File` (linear; `close(self) IoError!void`), `OpenOptions`,
+  `SeekFrom`, `Dir` / `DirEntry`, `Metadata`, `FileKind`; `Fs` methods
+  `stat`, `create_dir`, `remove_dir`, `remove_file`, `rename`, `read_file`,
+  `read_into`, `read_to_string`, `write_file`.  `std.fs.path`: `basename`,
+  `dirname`, `extension`, `join`.
+* `std.process`: `exit`, `abort` (unsafe), `id`, `Args`, `Vars`, `Command`
+  (`argv`, `env`, `cwd`, `Stdio` per stream), `Child` (linear: `wait`,
+  `try_wait`, `kill`, piped ends `take_stdin` / `take_stdout` /
+  `take_stderr`), `ExitStatus`.
+* `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
+  `SystemTime`, `UNIX_EPOCH`, `Clock`.
+
+## Tests
+
+A `test` may take the process's capabilities:
+
+```
+test "reads a file" (env: Env) { ... env.finish() ... }
+test "allocates" (alloc: Allocator) { ... }
+test "both" (env: Env, alloc: Allocator) { ... }
+```
+
+Each test runs in its own process with a fresh `Env`; a test that returns
+`Ok` with allocations still live fails with `leaked N allocations (B
+bytes)`.
+
+## From Rust
+
+With `a` = `env.allocator()` or `other.alloc` (a container's stored
+allocator):
+
+| Rust | Charmi |
+| --- | --- |
+| `Vec::new()` | `List(T).init(a)` |
+| `vec![1, 2, 3]` | `List(u32).from_slice(a, &[1, 2, 3])?` |
+| `v.push(x)` | `v.push(x)?` |
+| `String::from(s)` | `String.from(a, s)?` |
+| `drop(v)` | `v.deinit()` |
+| `*m.entry(w).or_insert(0) += 1` | `let n = m.entry_str(w, 0)?` then `*n = (*n).saturating_add(1)` |
+| `v.sort_unstable()` | `v.sort_unstable()` |
+| `Box::new(x)` | `Box(T).new(a, x)?` |
+| `fs::read_to_string(p)?` | `env.fs().read_to_string(p, &mut s)?` |
+| `println!("{}", x)` | `fmt("{}\n", .{x}).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
+| `std::process::exit(3)` | `process.exit(3)` |
+| `std::env::args()` | `env.args()` |
+| `Command::new("sh").arg("-c").output()` | `env.spawner().spawn(a, &Command.new(&argv))?`, then `wait()` |

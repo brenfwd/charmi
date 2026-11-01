@@ -89,6 +89,10 @@ SOFT_BUILTIN_NAMES: set[str] = {"Tokens", "Ast", "AstKind", "Token", "Group", "T
                                 "BinaryNode", "FieldNode"}
 
 
+# std.env, the module of the soft built-in name ``Env`` (phase 5f, D-255).
+ENV_MODULE = "std.env"
+
+
 def is_builtin_name(name: str) -> bool:
     """A built-in type name (``u8``, ``void``), built-in variant (``None``,
     ``Ok``) or soft built-in type of macros (``Tokens``, ``Span``): names an
@@ -1497,6 +1501,12 @@ def resolve(module: ast.Module, diags: Diagnostics, stdlib: str | None = None,
     i = 0
     while i < len(graph.modules):
         ms = graph.modules[i]
+        if ms.module.names_env and ENV_MODULE not in graph.by_module_path:
+            # `Env` is a soft built-in name for std.env's `Env` (phase 5f,
+            # D-255): the module is loaded on first mention (the
+            # standard library's own modules, and a std without
+            # env.charmi -- N009 at the use -- load nothing).
+            find_module(graph, ["std", "env"], None, diags)
         check_package_decl(ms, diags)
         mplans: list[ImportPlan] = []
         for item in ms.module.items:

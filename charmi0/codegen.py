@@ -989,6 +989,10 @@ class FrameSizeAttributes(FunctionAttributes):
         return attrs
 
 
+# SIGPIPE on Linux (x86-64 and aarch64), ignored by an `Env` program's start-up (D-255).
+SIGPIPE = 13
+
+
 class StartupGen:
     """The program's C entry point (decisions D-132).  The C `main` creates
     a thread whose stack holds the main thread's stack (``Options.
@@ -1025,7 +1029,14 @@ class StartupGen:
         self.entry = entry
         self.tests = tests
         self.ptr = m.ptr_type
-        self.ctx_ty = ir.ArrayType(I64, 4)
+        # Slots 4-6 (phase 5f, D-255): argc, argv and envp of the C `main`,
+        # passed on to a start-up that takes them (an `Env` program's
+        # generated `main`, or a test runner).
+        self.ctx_ty = ir.ArrayType(I64, 8)
+        n = len(charmi_main.args)
+        if tests >= 0:
+            n -= 1
+        self.takes_os = n == 3
         self.attr_ty = ir.ArrayType(I64, ATTR_WORDS)
 
     def run(self) -> None:
@@ -1108,11 +1119,14 @@ class StartupGen:
         if m.has_recursive:
             # sp >= need > main_stack: no wrap-around.
             b.store(b.sub(sp, ir.Constant(I64, m.opts.main_stack)), m.stack_limit())
+        args: list[ir.Value] = []
         if self.tests >= 0:
-            index = b.trunc(b.load(self.slot(b, ctx, 3), typ=I64), I32, name="index")
-            r = b.call(self.charmi_main, [index])
-        else:
-            r = b.call(self.charmi_main, [])
+            args.append(b.trunc(b.load(self.slot(b, ctx, 3), typ=I64), I32, name="index"))
+        if self.takes_os:
+            args.append(b.trunc(b.load(self.slot(b, ctx, 4), typ=I64), I32, name="argc"))
+            args.append(b.load(self.slot(b, ctx, 5), typ=I64))
+            args.append(b.load(self.slot(b, ctx, 6), typ=I64))
+        r = b.call(self.charmi_main, args)
         b.store(b.sext(r, I64), self.slot(b, ctx, 2))
         b.store(ir.Constant(I64, 0), self.slot(b, ctx, 1))
         b.ret(null)
@@ -1197,10 +1211,9 @@ class StartupGen:
 
     def gen_main(self, start: ir.Function) -> None:
         m = self.m
-        if self.tests >= 0:
-            fn = ir.Function(m.module, ir.FunctionType(I32, [I32, self.ptr]), name="main")
-        else:
-            fn = ir.Function(m.module, ir.FunctionType(I32, []), name="main")
+        # `main(argc, argv, envp)` (phase 5f, D-255): argv / envp reach a
+        # start-up that builds an `Env`.
+        fn = ir.Function(m.module, ir.FunctionType(I32, [I32, self.ptr, self.ptr]), name="main")
         fn.attributes = FrameSizeAttributes()
         fn.attributes.add("nounwind")
         b = self.builder(fn)
@@ -1210,6 +1223,15 @@ class StartupGen:
         size = b.alloca(I64, name="size")
         tries = b.alloca(I32, name="tries")
         b.store(ir.Constant(I64, 0), self.slot(b, ctx, 3))
+        b.store(b.sext(fn.args[0], I64), self.slot(b, ctx, 4))
+        b.store(b.ptrtoint(fn.args[1], I64), self.slot(b, ctx, 5))
+        b.store(b.ptrtoint(fn.args[2], I64), self.slot(b, ctx, 6))
+        if self.takes_os or self.tests >= 0:
+            # A write to a closed pipe is `IoError.BrokenPipe`, never a
+            # signal death (D-255): SIGPIPE is ignored before any thread
+            # exists (a D-016 program keeps the default).
+            sig = self.c_fn(b, "signal", self.ptr, [I32, self.ptr])
+            b.call(sig, [ir.Constant(I32, SIGPIPE), ir.Constant(I64, 1).inttoptr(self.ptr)])
         if self.tests >= 0:
             self.parse_test_index(fn, b, ctx)
         b.store(ir.Constant(I64, thread_stack_size(m.opts.main_stack)), size)

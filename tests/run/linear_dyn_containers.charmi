@@ -2,7 +2,9 @@
 // array consumed by `for`, a struct field, `?linear dyn I`, a linear
 // closure that owns one and is called once, one returned from a function,
 // a generic `Holder(linear dyn Job)`, `std.mem.leak` in `unsafe`, and a
-// `[2]linear dyn mem.Deinit` over boxes of two disposable linear types.
+// `[2]linear dyn mem.Deinit` over boxes of two disposable linear types
+// (each owns a box its `deinit` frees, so the Gpa's live count shows both
+// ran; phase 5f moved the output to `env.stdout()`).
 // expect-output:
 // 1 2 3
 // field: 4
@@ -10,15 +12,14 @@
 // none
 // closure: 6
 // holder: 7
-// deinit a
-// deinit b
+// deinit a and b: live 4 then 0
 // leaked live 1
 // gpa: leaked
 
 import std.heap
 import std.mem
-
-extern "c" { fn printf(fmt: *u8, ...) i32 }
+import std.io
+import std.str.fmt
 
 const Job = interface {
     fn done(self: Self) u32
@@ -53,26 +54,36 @@ fn Holder(comptime T: type) type {
 }
 
 const A = linear struct {
-    x: u8,
+    x: mem.Box(u8),
     pub const DISPOSABLE: bool = true
     pub fn deinit(self: A) void {
         let A { x } = self
-        unsafe { printf("deinit a\n".ptr) }
+        x.deinit()
     }
 }
 
 const B = linear struct {
-    y: u16,
+    y: mem.Box(u16),
     pub const DISPOSABLE: bool = true
     pub fn deinit(self: B) void {
         let B { y } = self
-        unsafe { printf("deinit b\n".ptr) }
+        y.deinit()
     }
 }
 
 fn live(g: &heap.Gpa) usize { g.stats().live_allocations }
 
-pub fn main() void {
+fn boxed_a(a: mem.Allocator) ?mem.Box(A) {
+    let x = match mem.Box(u8).new(a, 1) { Ok(b) => b, Err(_) => return None }
+    match mem.Box(A).new(a, A { x: x }) { Ok(b) => Some(b), Err(_) => None }
+}
+
+fn boxed_b(a: mem.Allocator) ?mem.Box(B) {
+    let y = match mem.Box(u16).new(a, 2) { Ok(b) => b, Err(_) => return None }
+    match mem.Box(B).new(a, B { y: y }) { Ok(b) => Some(b), Err(_) => None }
+}
+
+fn run_all(w: dyn io.Writer) void {
     var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
     let a = gpa.allocator()
     match (job(a, 1), job(a, 2), job(a, 3)) {
@@ -80,7 +91,8 @@ pub fn main() void {
             let arr: [3]linear dyn Job = [x, y, z]
             for j in arr {
                 let v = j.done()
-                unsafe { printf(if v == 3 { "%u\n".ptr } else { "%u ".ptr }, v) }
+                let end: []u8 = if v == 3 { "\n" } else { " " }
+                let _ = fmt("{}{}", .{v, end}).write_to(w)
             }
         },
         (p, q, r) => {
@@ -93,36 +105,41 @@ pub fn main() void {
         Some(j) => {
             let p = Pair { first: j, tag: 0 }
             let Pair { first, tag } = p
-            unsafe { printf("field: %u\n".ptr, first.done() +% tag) }
+            let _ = fmt("field: {}\n", .{first.done() +% tag}).write_to(w)
         },
         None => {},
     }
     let o = job(a, 5)
-    match o { Some(j) => { unsafe { printf("option: %u\n".ptr, j.done()) } }, None => {} }
+    match o { Some(j) => { let _ = fmt("option: {}\n", .{j.done()}).write_to(w) }, None => {} }
     let none: ?linear dyn Job = None
-    match none { Some(j) => { let _ = j.done() }, None => { unsafe { printf("none\n".ptr) } } }
+    match none { Some(j) => { let _ = j.done() }, None => { let _ = w.print("none\n") } }
     match job(a, 6) {
         Some(j) => {
             let c = fn |j| () u32 { j.done() }
-            unsafe { printf("closure: %u\n".ptr, c()) }
+            let _ = fmt("closure: {}\n", .{c()}).write_to(w)
         },
         None => {},
     }
     match job(a, 7) {
         Some(j) => {
             let h = Holder(linear dyn Job) { item: j }
-            unsafe { printf("holder: %u\n".ptr, h.take().done()) }
+            let _ = fmt("holder: {}\n", .{h.take().done()}).write_to(w)
         },
         None => {},
     }
-    match (mem.Box(A).new(a, A { x: 1 }), mem.Box(B).new(a, B { y: 2 })) {
-        (Ok(ba), Ok(bb)) => {
+    // Each of A and B owns a box its `deinit` frees: the live count shows
+    // that both ran (a `linear dyn` cannot hold `env.stdout()` to print).
+    let before = live(&gpa)
+    match (boxed_a(a), boxed_b(a)) {
+        (Some(ba), Some(bb)) => {
+            let made = live(&gpa) -% before
             let ds: [2]linear dyn mem.Deinit = [linear dyn mem.Deinit(ba), linear dyn mem.Deinit(bb)]
             for d in ds { d.deinit() }
+            let _ = fmt("deinit a and b: live {} then {}\n", .{made, live(&gpa) -% before}).write_to(w)
         },
         (ra, rb) => {
-            match ra { Ok(b) => b.deinit(), Err(_) => {} }
-            match rb { Ok(b) => b.deinit(), Err(_) => {} }
+            match ra { Some(b) => b.deinit(), None => {} }
+            match rb { Some(b) => b.deinit(), None => {} }
         },
     }
     match job(a, 8) {
@@ -130,9 +147,17 @@ pub fn main() void {
         Some(j) => { unsafe { mem.leak(linear dyn Job, j) } },
         None => {},
     }
-    unsafe { printf("leaked live %zu\n".ptr, live(&gpa)) }
+    let _ = fmt("leaked live {}\n", .{live(&gpa)}).write_to(w)
     match gpa.deinit() {
-        Ok(_) => { unsafe { printf("gpa: ok\n".ptr) } },
-        Err(_) => { unsafe { printf("gpa: leaked\n".ptr) } },
+        Ok(_) => { let _ = w.print("gpa: ok\n") },
+        Err(_) => { let _ = w.print("gpa: leaked\n") },
     }
+}
+
+// `main` owns the `Env` and lends `env.stdout()` to `run_all` (phase 5f, D-265).
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    run_all(dyn io.Writer(&mut stdout))
+    env.finish()
+    Ok({})
 }

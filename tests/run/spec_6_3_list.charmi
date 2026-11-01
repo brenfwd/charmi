@@ -8,8 +8,10 @@
 // of its own), with the spellings of decisions D-224: `std.mem.dangling(T)`
 // for `null_ptr(T)` and `unsafe { alloc.free(T, items, cap) }`; `grow`,
 // `pop` to get elements back (`p.read()`), and a test-local consuming
-// `drain(f)` (still last first: it hands every element to `f`) that ends
-// in an `Empty` marker whose `free_empty()` takes no allocator.
+// `drain(out, f)` (still last first: it hands every element to `f`, with
+// the writer `out` the elements are printed to, since a `fn` value cannot
+// capture `env.stdout()`) that ends in an `Empty` marker whose
+// `free_empty()` takes no allocator.
 // `self.len += 1` is `self.len = self.len +% 1`: the intraprocedural range
 // analysis cannot see `len < cap` across `grow` (spec 5.2).  `List` is
 // `pub`, so its `pub` methods pass the linear pre-check with `T` linear --
@@ -33,10 +35,8 @@
 
 import std.heap
 import std.mem
-
-extern "c" {
-    fn printf(fmt: *u8, ...) i32
-}
+import std.io
+import std.str.fmt
 
 const Ticket = linear struct {
     id: u32,
@@ -143,13 +143,13 @@ pub fn List(comptime T: type) type {
             unsafe { alloc.free(T, items, cap) }
         }
 
-        pub fn drain(self: Self, f: fn(T) void) Empty(T) {
+        pub fn drain(self: Self, out: dyn io.Writer, f: fn(T, dyn io.Writer) void) Empty(T) {
             var me = self
             loop {
                 let n = me.len
                 if n == 0 { break }
                 me.len = n - 1
-                f(unsafe { me.items.add(n - 1).read() })
+                f(unsafe { me.items.add(n - 1).read() }, out)
             }
             let Self { items, len: _, cap, alloc } = me
             Empty(T) { items: items, cap: cap, alloc: alloc }
@@ -174,8 +174,8 @@ pub fn List(comptime T: type) type {
     }
 }
 
-fn print_ticket(t: Ticket) void {
-    unsafe { printf("drained %d\n".ptr, t.redeem()) }
+fn print_ticket(t: Ticket, w: dyn io.Writer) void {
+    let _ = fmt("drained {}\n", .{t.redeem()}).write_to(w)
 }
 
 fn redeem_all(list: &mut List(Ticket)) u32 {
@@ -200,7 +200,7 @@ fn worker(xs: &mut List(u32)) AllocError!usize {
     Ok(xs.len)
 }
 
-pub fn main() i32 {
+fn run_all(w: dyn io.Writer) i32 {
     let alloc = heap.page()
     var bytes = List(u8).init(alloc)
     var k: u8 = 0
@@ -214,14 +214,14 @@ pub fn main() i32 {
         unsafe { sum = sum +% (*bytes.items.add(i) as u32) }
         i = i +% 1
     }
-    unsafe { printf("bytes: %d cap %d\n".ptr, bytes.len.truncate(i32), bytes.cap.truncate(i32)) }
-    unsafe { printf("sum: %d\n".ptr, sum) }
+    let _ = fmt("bytes: {} cap {}\n", .{bytes.len.truncate(i32), bytes.cap.truncate(i32)}).write_to(w)
+    let _ = fmt("sum: {}\n", .{sum}).write_to(w)
     bytes.clear()
     bytes.deinit()
 
     var words = List(u32).init(alloc)
     let n = match worker(&mut words) { Ok(n) => n, Err(_) => 0 }
-    unsafe { printf("worker: %d\n".ptr, n.truncate(i32)) }
+    let _ = fmt("worker: {}\n", .{n.truncate(i32)}).write_to(w)
     words.deinit()
 
     var tickets = List(Ticket).init(alloc)
@@ -230,7 +230,7 @@ pub fn main() i32 {
     let second = tickets.pop() ?? Ticket.new(0)
     let first = tickets.pop() ?? Ticket.new(0)
     let b = second.redeem()
-    unsafe { printf("tickets: %d %d\n".ptr, first.redeem(), b) }
+    let _ = fmt("tickets: {} {}\n", .{first.redeem(), b}).write_to(w)
 
     // An allocator that refuses: the ticket comes back in the error.
     let none = unsafe { Allocator.of(dyn mem.RawAllocator(&REFUSE)) }
@@ -239,15 +239,16 @@ pub fn main() i32 {
         Ok(_) => 0,
         Err((_, t)) => t.redeem(),
     }
-    unsafe { printf("refused: %d\n".ptr, back) }
+    let _ = fmt("refused: {}\n", .{back}).write_to(w)
     keep(&mut tickets, Ticket.new(1))
     keep(&mut tickets, Ticket.new(2))
     let total = redeem_all(&mut tickets)
     let empty = tickets.pop()
     let rest = match empty { Some(t) => t.redeem(), None => 0 }
-    unsafe { printf("popped: %d then %s\n".ptr, total, if rest == 0 { "none".ptr } else { "some".ptr }) }
-    refused.drain(print_ticket).free_empty()
-    tickets.drain(print_ticket).free_empty()
+    let pick1: []u8 = if rest == 0 { "none" } else { "some" }
+    let _ = fmt("popped: {} then {}\n", .{total, pick1}).write_to(w)
+    refused.drain(w, print_ticket).free_empty()
+    tickets.drain(w, print_ticket).free_empty()
 
     var drained = List(Ticket).init(alloc)
     var id: u32 = 1
@@ -255,6 +256,14 @@ pub fn main() i32 {
         keep(&mut drained, Ticket.new(id))
         id += 1
     }
-    drained.drain(print_ticket).free_empty()
+    drained.drain(w, print_ticket).free_empty()
     0
+}
+
+// `main` owns the `Env` and lends `env.stdout()` to `run_all` (phase 5f, D-265).
+pub fn main(env: Env) !void {
+    var stdout = env.stdout()
+    let _ = run_all(dyn io.Writer(&mut stdout))
+    env.finish()
+    Ok({})
 }

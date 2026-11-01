@@ -60,14 +60,17 @@ usage: python -m charmi0 <command> FILE [options]
 
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
-             [--target TRIPLE] [--main-stack SIZE] [--error-format=human|short] [--dump-cir]
-             [--stdlib DIR] [-I DIR]...
+             [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short]
+             [--dump-cir] [--stdlib DIR] [-I DIR]...
       compile FILE (and the modules it imports) to a native executable
       (default: ./<stem>); -g adds DWARF debug information (off by default
       at every optimization level; -g0 turns it off); --main-stack SIZE
       (e.g. 8M, 512K, 65536) is the main thread's stack the stack bound
       (P007) is checked against (default: charmi.toml's [package]
-      main-stack, else 8M)
+      main-stack, else 8M); --leak-check (also `[build] leak_check = true`
+      in charmi.toml) makes a `main(env: Env)` program check, once `main`
+      returned `Ok`, that the process allocator has no live allocation
+      (else `error: N allocations (B bytes) still live at exit`, status 1)
   run [FILE...] [build options] [-- program args]
       build to a temporary directory and run it; exits with its status
   check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
@@ -141,6 +144,8 @@ class CliArgs:
         self.pre_diagnostics: list = []
         self.program_args: list[str] = []
         self.main_stack: int | None = None  # --main-stack SIZE (decisions D-131)
+        # --leak-check (phase 5f, D-255): None takes `[build] leak_check`.
+        self.leak_check: bool | None = None
         self.help = False
         # `test` (phase 5a, decisions D-216): `--filter TEXT` (repeatable)
         # and `--exact`.
@@ -229,6 +234,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             else:
                 text = a[len("--main-stack="):]
             args.main_stack = parse_main_stack(text)
+        elif a == "--leak-check":
+            args.leak_check = True
         elif a == "--stdlib":
             args.stdlib = take_value(argv, i, a)
             i += 1
@@ -378,6 +385,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         main_stack=args.main_stack,
         emit_deps_path=args.emit_deps_path,
     )
+    opts.leak_check = args.leak_check
     if args.command == "check":
         # `check` checks the tests of the entry FILE, or of the package's
         # modules without FILE; `build` / `run` ignore them (phase 5a, D-211).

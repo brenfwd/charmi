@@ -219,7 +219,7 @@ log_all(dyn Writer(&mut f), &lines)?                // borrows f while the view 
 - **Default methods** have bodies that may use only the interface's own members. They are checked once, at the interface's definition, like a constrained generic body (6.2).
 - **Embedding** a listed interface adds all of its members. A name declared twice with different signatures is an error at the interface (`C005`).
 
-**Satisfaction.** `T` satisfies `I` when, for every member of `I` (embedded ones included), `T` declares an associated function or constant with that name whose signature is equal after replacing `Self` by `T`, receiver kind included; members with defaults may be absent. A type's own method always wins over a default. Missing or mismatched members are `C005`, reported where satisfaction is required (the constraint's call site or the `dyn` conversion) with one note per member. Reflection adds `T.satisfies(I): bool` for `comptime if`.
+**Satisfaction.** `T` satisfies `I` when, for every member of `I` (embedded ones included), `T` declares an associated function or constant with that name whose signature is equal after replacing `Self` by `T`, receiver kind included, except that a `&Self` method also satisfies a `&mut Self` member (decisions D-257); members with defaults may be absent. A type's own method always wins over a default. Missing or mismatched members are `C005`, reported where satisfaction is required (the constraint's call site or the `dyn` conversion) with one note per member. Reflection adds `T.satisfies(I): bool` for `comptime if`.
 
 **Constraints.** `comptime T: I` accepts any type satisfying `I`. Inside the body, `T` has exactly the members of `I` (plus type reflection, 3.2), so the body is type-checked at the definition (6.2). To require several interfaces, declare one that embeds them. Default methods are called like methods on a constrained `T`, through `dyn`, or explicitly as `I.method(x)`; a plain call on a concrete type only sees that type's own methods.
 
@@ -341,7 +341,7 @@ All allocation goes through an explicit `Allocator` value (a free view of a `Raw
 
 ### 5.6 Unrecoverable conditions
 
-In safe code the only process-ending operation is `std.process.exit(code)` (returns `never`). Inside `unsafe`, `std.process.abort()` exists. Hardware faults, OOM-kill, and signals are outside the language's guarantees.
+In safe code the only process-ending operation is `std.process.exit(code)` (returns `never`). `std.process.exit` runs no atexit handlers and flushes nothing (it is `_exit` / exit_group), so it is safe from any thread (decisions D-259). Inside `unsafe`, `std.process.abort()` exists. Hardware faults, OOM-kill, and signals are outside the language's guarantees.
 
 ### 5.7 Other UB sources ruled out
 
@@ -543,7 +543,7 @@ extern "c" {
 - One file = one module. `import std.net` resolves to `<stdlib>/net.charmi` or `<stdlib>/net/mod.charmi`. `import ./util` resolves relative to the current file.
 - Only `pub` items are visible outside a module. A linear type's fields are private by default; `pub` fields can be read by borrow from outside, but destructuring still requires the defining module (or `pub destructure` on the type).
 - A package is a directory with `charmi.toml` (name, version, dependencies by path or git URL+hash). Package manager is Roadmap phase 7.
-- `main` is `pub fn main(env: Env) !void` where `Env` is a **linear** capability bundle (allocator, stdin/stdout/stderr handles, args, environment, clock, filesystem root, network). Programs get I/O authority only by threading pieces of `Env`; `env.finish()` consumes it. This makes resource handling explicit and testable.
+- `main` is `pub fn main(env: Env) !void` where `Env` is a **linear** capability bundle (allocator, stdin/stdout/stderr handles, args, environment, clock, filesystem root, network). Programs get I/O authority only by threading pieces of `Env`; `env.finish()` consumes it. This makes resource handling explicit and testable. The stdio accessors `stdin()` / `stdout()` / `stderr()` take `&Self` and return free views, so they never conflict with each other or with the other accessors; `env.allocator()` still borrows `env`, so `env.finish()` while anything made from it is alive is `L008` (decisions D-255).
 
 ### 7.4 Concurrency
 
@@ -562,7 +562,7 @@ extern "c" {
 | `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs); plain / `try_` ownership pairs (`push` / `try_push`), `deinit` of disposable elements, `drain` for the rest, `sort` / `sort_unstable` / `sort_by`, `from_slice`, `Map.entry` |
 | `std.str` | UTF-8 `String` (linear, owns buffer; stores its allocator at creation: `String.from(alloc, s)?`, `String.lit(alloc, "..")?`, released by `deinit()`), `Str` (a validated UTF-8 view), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T`; `Map(String, V)` looks up borrowed keys with `get_str` / `get_str_mut` / `entry_str` (decisions D-247) |
 | `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
-| `std.fs` | `File` (linear; `close(self) !void`), directories, paths |
+| `std.fs` | `File` (linear; `close(self) !void`), directories, paths, `Fs.read_to_string(path, &mut s)` / `read_into(path, &mut list)` appending to a container through its stored allocator |
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
 | `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
 | `std.thread`, `std.sync` | as in 7.4 |
@@ -573,7 +573,7 @@ extern "c" {
 | `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
-| `std.testing` | `test "name" { ... }` blocks (top-level item), `expect_eq` returning errors (tests are `!void`) |
+| `std.testing` | `test "name" { ... }` blocks (top-level item), `test "t" (env: Env)` / `test "t" (alloc: Allocator)`, `expect_eq` returning errors (tests are `!void`), an automatic per-test leak check |
 | `std.llvm` | (Roadmap phase 8) bindings to the LLVM-C API for the self-hosted compiler |
 
 ### 7.6 Packages, directories and imports
@@ -616,6 +616,8 @@ hello/
 **Cycles.** Import cycles between modules are allowed: names resolve lazily. Only cycles in constant evaluation are errors (`T018`).
 
 **Entry point.** `charmi0 build` inside a package builds module `main` (`src/main.charmi`) unless `charmi.toml` sets `main = "app.cli"`. `charmi0 build FILE` still works and uses the source roots of the package enclosing `FILE`.
+
+**Leak check.** `charmi0 build|run --leak-check`, or `[build] leak_check = true` in `charmi.toml` (the flag wins): after `main` returns `Ok` the start-up checks that the process allocator has zero live allocations, otherwise it prints `error: N allocations (B bytes) still live at exit` and exits 1; `process.exit` skips the check (decisions D-255).
 
 ## 8. Compiler architecture and LLVM lowering
 
@@ -673,7 +675,7 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 ```
 charmi/
   charmi0/            # Python bootstrap compiler
-    __main__.py       # CLI: charmi0 build|run|test|check file.charmi
+    __main__.py       # CLI: charmi0 build|run|test|check file.charmi (build|run --leak-check)
     lexer.py  parser.py  ast.py  resolve.py
     sema.py  types.py  comptime.py  macros.py
     cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
@@ -711,9 +713,10 @@ These are normative: each must compile (or be rejected, where marked) once its f
 import std.io
 
 pub fn main(env: Env) !void {
-    let out = env.stdout()            // &mut Writer borrowed from env
-    out.print("Hello, Charmi!\n")?
+    let out = env.stdout()            // io.Stdout view of env
+    let r = out.print("Hello, Charmi!\n")
     env.finish()                      // consumes the linear Env
+    r
 }
 ```
 
@@ -1005,8 +1008,8 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 - [ ] `std.mem`, `std.heap` (page, Arena, Gpa, FixedBuffer), `Box(T)`, `std.mem.Deinit` / `disposable` / `dispose`.
 - [x] `std.collections`: `List`, `Map`, `Set`, `Deque`, `Slab`, `PriorityQueue`, with linear-aware APIs (`drain`, `remove` returning values), plain / `try_` ownership pairs, `deinit` of disposable elements, sort, `Map.entry`.
 - [x] `std.str`: `String`, UTF-8 validation, comptime-checked `fmt`.
-- [ ] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
-- [x] `std.testing` with `test` blocks and `charmi0 test`.
+- [x] `Env` capability (7.3), `std.io`, `std.fs`, `std.process`, `std.time`.
+- [x] `std.testing` with `test` blocks and `charmi0 test`; tests check for leaks automatically.
 - [ ] `std.math`, `std.hash` (SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5).
 - [x] `linear dyn I` (3.5) owning a `Box(T)`, consumed exactly once through one of the interface's `self: Self` methods; `std.io` `Reader`/`Writer` and `Allocator` expressed as interfaces.
 
@@ -1064,7 +1067,7 @@ A vanilla-compatible server for one protocol version (pick the latest stable Jav
 - [ ] Multiple concurrent players, block break/place broadcast, entity tracking for players.
 - [ ] World persistence (Anvil region format) using `std.fs` and `std.compress`.
 - [ ] Tick loop at 20 TPS on its own thread; network I/O via `std.event` or thread-per-connection.
-- [ ] 50 simulated bots connected for one hour with no crashes, no leaks (allocator reports zero live allocations at shutdown), and every `Connection` disconnected explicitly.
+- [ ] 50 simulated bots connected for one hour with no crashes, no leaks (built with `--leak-check`), and every `Connection` disconnected explicitly.
 - [ ] Write-up of where linearity and no-panic rules helped or hurt, fed back into `docs/decisions.md`.
 
 ### Phase 10: Polish (ongoing)

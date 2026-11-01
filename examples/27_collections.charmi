@@ -9,13 +9,13 @@
 // (`serve`) borrows them and may use `?` (D-071).  Containers of disposable
 // elements are released with one `deinit()`; the slab of linear `Conn`s is
 // drained -- each connection closed exactly once -- and its `Empty` marker
-// freed.
+// freed.  Output goes to `env.stdout()` through 5e's `fmt`.
 
 import std.collections.*
 import std.heap
 import std.mem
-
-extern "c" { fn printf(fmt: *u8, ...) i32 }
+import std.io
+import std.str.fmt
 
 /// A connection: linear, it must be closed exactly once.
 const Conn = linear struct {
@@ -23,7 +23,6 @@ const Conn = linear struct {
     pub fn open(id: u32) Conn { Conn { id: id } }
     pub fn close(self: Conn) u32 {
         let Conn { id } = self
-        unsafe { printf("closed %u\n".ptr, id) }
         id
     }
 }
@@ -35,8 +34,8 @@ fn by_kind(a: &Event, b: &Event) bool { a.kind < b.kind }
 fn close_conn(c: Conn) void { let _ = c.close() }
 
 // Phase 5.1 errdefer: `main` owns every container; this worker uses `?`.
-fn serve(conns: &mut Slab(Conn), ids: &mut Map(u32, Slab(Conn).Key), events: &mut Deque(Event),
-         timers: &mut PriorityQueue(u64), log: &mut List(u8)) mem.AllocError!void {
+fn serve(w: dyn io.Writer, conns: &mut Slab(Conn), ids: &mut Map(u32, Slab(Conn).Key), events: &mut Deque(Event),
+         timers: &mut PriorityQueue(u64), log: &mut List(u8)) !void {
     var id: u32 = 1
     while id <= 3 {
         match conns.try_insert(Conn.open(id)) {
@@ -56,17 +55,19 @@ fn serve(conns: &mut Slab(Conn), ids: &mut Map(u32, Slab(Conn).Key), events: &mu
     // Count the events of each kind.
     var counts = Map(u8, u32).init(events.alloc)
     let r = count(&mut counts, events)
-    unsafe { printf("kind 0: %u, kind 1: %u\n".ptr, *(counts.get(&0) ?? &0), *(counts.get(&1) ?? &0)) }
+    let shown = fmt("kind 0: {}, kind 1: {}\n", .{*(counts.get(&0) ?? &0), *(counts.get(&1) ?? &0)}).write_to(w)
     counts.deinit()
     r?
+    shown?
 
     // Close connection 2 early: its key comes out of the map, its token
     // out of the slab.
     let (_, k2) = ids.remove(&2) ?? return Ok({})
-    match conns.remove(k2) { Some(c) => close_conn(c), None => {} }
-    unsafe { printf("stale key: %s\n".ptr, if conns.get(k2).is_none() { "none".ptr } else { "some".ptr }) }
+    match conns.remove(k2) { Some(c) => fmt("closed {}\n", .{c.close()}).write_to(w)?, None => {} }
+    let stale: []u8 = if conns.get(k2).is_none() { "none" } else { "some" }
+    fmt("stale key: {}\n", .{stale}).write_to(w)?
 
-    unsafe { printf("next timer: %llu\n".ptr, *(timers.peek() ?? &0)) }
+    fmt("next timer: {}\n", .{*(timers.peek() ?? &0)}).write_to(w)?
     Ok({})
 }
 
@@ -85,23 +86,31 @@ fn count(counts: &mut Map(u8, u32), events: &Deque(Event)) mem.AllocError!void {
     Ok({})
 }
 
-pub fn main() i32 {
-    let gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return 1 }
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let gpa = match heap.Gpa.init(heap.page()) {
+        Ok(g) => g,
+        Err(e) => {
+            env.finish()
+            return Err(e)
+        },
+    }
     let a = gpa.allocator()
     var conns = Slab(Conn).init(a)
     var ids = Map(u32, Slab(Conn).Key).init(a)
     var events = Deque(Event).init(a)
     var timers = PriorityQueue(u64).init(a)
     var log = match List(u8).with_capacity(a, 16) { Ok(l) => l, Err(_) => List(u8).init(a) }
-    let r = serve(&mut conns, &mut ids, &mut events, &mut timers, &mut log)
-    if r.is_err() { unsafe { printf("serve: out of memory\n".ptr) } }
+    let r = serve(w, &mut conns, &mut ids, &mut events, &mut timers, &mut log)
+    if r.is_err() { let _ = w.print("serve: out of memory\n") }
 
     // Sorting: the remaining ids with `sort_unstable`, the events by kind
     // with the stable `sort_by` (events of one kind keep their order).
     let seed: [2]u32 = [3, 1]
     var order = match List(u32).from_slice(a, &seed) { Ok(l) => l, Err(_) => List(u32).init(a) }
     order.sort_unstable()
-    unsafe { printf("ids: %u %u\n".ptr, *(order.get(0) ?? &0), *(order.get(1) ?? &0)) }
+    let _ = fmt("ids: {} {}\n", .{*(order.get(0) ?? &0), *(order.get(1) ?? &0)}).write_to(w)
     order.deinit()
     var evs = List(Event).init(a)
     loop {
@@ -111,9 +120,9 @@ pub fn main() i32 {
         }
     }
     match evs.sort_by(by_kind) { Ok(_) => {}, Err(_) => {} }
-    unsafe { printf("events:".ptr) }
-    for e in evs.iter() { unsafe { printf(" %u/%u".ptr, e.conn, e.kind as u32) } }
-    unsafe { printf("\n".ptr) }
+    let _ = w.print("events:")
+    for e in evs.iter() { let _ = fmt(" {}/{}", .{e.conn, e.kind}).write_to(w) }
+    let _ = w.print("\n")
     evs.deinit()
 
     // A tiny fixed buffer: storing a `Conn` fails and hands it back.
@@ -122,14 +131,17 @@ pub fn main() i32 {
     var tiny = List(Conn).init(fb.allocator())
     match tiny.try_push(Conn.open(9)) {
         Ok(_) => {},
-        Err((_, c)) => { unsafe { printf("refused: conn %u came back\n".ptr, c.close()) } },
+        Err((_, c)) => {
+            let id = c.close()
+            let _ = fmt("closed {}\nrefused: conn {} came back\n", .{id, id}).write_to(w)
+        },
     }
     tiny.drain_each(close_conn).free_empty()
     // A worker's plain `push(x)?` of a `u32` there propagates the error.
     var words = List(u32).init(fb.allocator())
     match fill(&mut words) {
         Ok(_) => {},
-        Err(mem.AllocError.OutOfMemory) => unsafe { printf("worker: OutOfMemory\n".ptr) },
+        Err(mem.AllocError.OutOfMemory) => { let _ = w.print("worker: OutOfMemory\n") },
     }
     words.deinit()
 
@@ -139,18 +151,17 @@ pub fn main() i32 {
     events.deinit()
     var ticks: u32 = 0
     for _ in timers.drain() { ticks = ticks +% 1 } |> _.free_empty()
-    unsafe { printf("timers fired: %u, log %zu bytes\n".ptr, ticks, log.len()) }
+    let _ = fmt("timers fired: {}, log {} bytes\n", .{ticks, log.len()}).write_to(w)
     log.deinit()
     let empty = for c in conns.drain() {
         let (_, conn) = c
-        let _ = conn.close()
+        let _ = fmt("closed {}\n", .{conn.close()}).write_to(w)
     }
     empty.free_empty()
-    match gpa.deinit() {
-        Ok(_) => unsafe { printf("live allocations: 0\n".ptr) },
-        Err(_) => unsafe { printf("leaked\n".ptr) },
-    }
-    0
+    let done: []u8 = match gpa.deinit() { Ok(_) => "live allocations: 0\n", Err(_) => "leaked\n" }
+    let _ = env.stdout().print(done)
+    env.finish()
+    Ok({})
 }
 
 // expect-output:

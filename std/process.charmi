@@ -1,0 +1,608 @@
+// std.process: the process itself, its arguments and environment, and
+// child processes (spec 5.6, 7.1, 7.3, 7.4, 7.5; phase 5f, decisions
+// D-259).  `exit` ends every thread at once (exit_group): no atexit
+// handlers run and nothing is flushed, so it is safe from any thread, and
+// live handles are neither flushed nor closed (spec 4.8's exception).
+// Arguments and variables are views of the OS's own argv / envp arrays,
+// lent by `env.args()` / `env.vars()`.  Spawning needs the `Spawner`
+// capability (`env.spawner()`), because it executes files; a `Child` is
+// linear, so safe code has no detached children (spec 7.4): every child is
+// waited for, and its pipe ends are closed.
+
+import std.sys
+import std.os
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+/// Ends the process with status `code`, at once, from any thread (spec
+/// 5.6).  Unfinished `BufWriter`s and live handles are neither flushed
+/// nor closed; `--leak-check` does not run.  A `u8`, because a wider
+/// status would wrap (`exit(256)` would report success).
+pub fn exit(code: u8) never { sys.exit_now(code) }
+
+/// Ends the process abnormally (SIGABRT) (spec 7.1): `unsafe`, because it
+/// skips every cleanup a caller may rely on.  Nothing in std calls it.
+// SAFETY: the caller accepts that no handle is closed and no output flushed.
+pub unsafe fn abort() never {
+    // SAFETY: the caller's guarantee (see above).
+    unsafe { sys.abort() }
+}
+
+/// This process's id.
+pub fn id() u32 {
+    // SAFETY: getpid() has no preconditions and cannot fail.
+    let p = unsafe { sys.getpid() }
+    u32.try_from(p) ?? 0
+}
+
+// -- arguments and variables ------------------------------------------------------
+
+/// The OS's argv / envp arrays, as std.env's `from_os` received them (a
+/// snapshot: nothing in safe code changes them).
+pub const OsInfo = pub(package) destructure linear struct {
+    argc: usize,
+    argv: usize,
+    envp: usize,
+    // Never read: a `u8` part lets the borrow checker treat the bytes an
+    // `Args` / `Vars` hands out (`[]u8`) as pointing into the `OsInfo`, so
+    // they keep `env` borrowed like the views they come from (D-266).
+    pin: u8,
+}
+
+/// The snapshot of `argc` / `argv` / `envp` (addresses of the C arrays).
+pub(package) fn make_os(argc: usize, argv: usize, envp: usize) OsInfo {
+    OsInfo { argc: argc, argv: argv, envp: envp, pin: 0 }
+}
+
+pub(package) fn retire_os(o: OsInfo) void {
+    let OsInfo { argc: _, argv: _, envp: _, pin: _ } = o
+}
+
+// The string at slot `i` of the NULL-terminated C array at `base`, if the
+// slot is in range and not NULL.
+fn c_slot(base: usize, i: usize, bound: usize) ?[]u8 {
+    if base == 0 or i >= bound { return None }
+    let off = i.checked_mul(8)?
+    let at = base.checked_add(off)?
+    // SAFETY: `base` is the OS's argv or envp array, which holds at least
+    // `bound` readable slots (argc for argv; envp is scanned up to its
+    // NULL), and the strings live until the process ends.
+    let p = unsafe { sys.load_word(at) }
+    if p == 0 { return None }
+    // SAFETY: as above: a NUL-terminated string the OS keeps alive.
+    Some(unsafe { sys.c_bytes(@bit_cast(*u8, p)) })
+}
+
+/// The program's arguments, a view of `env` (`env.args()`): bytes, not
+/// checked as UTF-8; index 0 is the program path.
+pub const Args = struct {
+    os: &OsInfo,
+    pos: usize,
+
+    pub fn len(self: &Self) usize { self.os.argc }
+
+    pub fn get(self: &Self, i: usize) ?[]u8 { c_slot(self.os.argv, i, self.os.argc) }
+
+    /// The next argument (from index 0).
+    pub fn next(self: &mut Self) ?[]u8 {
+        let a = c_slot(self.os.argv, self.pos, self.os.argc)?
+        self.pos = self.pos +% 1
+        Some(a)
+    }
+}
+
+pub(package) fn args_of(os: &OsInfo) Args { Args { os: os, pos: 0 } }
+
+/// The environment variables as the process started with them, a view of
+/// `env` (`env.vars()`).  There is no `setenv`: a child gets changed
+/// variables through `Command.env`.
+pub const Vars = struct {
+    os: &OsInfo,
+    pos: usize,
+
+    /// The value of `name`; None if unset, or when `name` holds `=` or NUL.
+    pub fn get(self: &Self, name: []u8) ?[]u8 {
+        if name.len == 0 or mem.index_of(u8, name, b'=').is_some() or mem.index_of(u8, name, 0).is_some() {
+            return None
+        }
+        var i: usize = 0
+        loop {
+            let e = c_slot(self.os.envp, i, usize.MAX)?
+            i = i +% 1
+            let (k, v) = split_var(e)
+            if mem.eql(u8, k, name) { return Some(v) }
+        }
+    }
+
+    /// The next `(name, value)` pair.
+    pub fn next(self: &mut Self) ?([]u8, []u8) {
+        let e = c_slot(self.os.envp, self.pos, usize.MAX)?
+        self.pos = self.pos +% 1
+        Some(split_var(e))
+    }
+}
+
+pub(package) fn vars_of(os: &OsInfo) Vars { Vars { os: os, pos: 0 } }
+
+// `KEY=VALUE` as (KEY, VALUE); an entry without `=` is (entry, "").
+fn split_var(e: []u8) ([]u8, []u8) {
+    match mem.index_of(u8, e, b'=') {
+        Some(i) => (e.slice(0, i) ?? e, e.slice(i +% 1, e.len) ?? ""),
+        None => (e, ""),
+    }
+}
+
+// -- spawning ---------------------------------------------------------------------
+
+/// What a child's standard stream is connected to.
+pub const Stdio = enum {
+    /// The parent's own stream.
+    Inherit,
+    /// /dev/null.
+    Null,
+    /// A pipe; the parent end is taken with `take_stdin` / `take_stdout` /
+    /// `take_stderr`.
+    Pipe,
+}
+
+/// A program to run: a free view of its argument and variable slices.
+pub const Command = struct {
+    /// The program (looked up in PATH unless it holds a `/`) and its
+    /// arguments; must not be empty.
+    pub argv: [][]u8,
+    /// `KEY=VALUE` entries; None passes the parent's start-up variables.
+    pub env: ?[][]u8,
+    /// The child's working directory; None keeps the parent's.
+    pub cwd: ?[]u8,
+    pub stdin: Stdio,
+    pub stdout: Stdio,
+    pub stderr: Stdio,
+
+    pub fn new(argv: [][]u8) Command {
+        Command { argv: argv, env: None, cwd: None, stdin: Stdio.Inherit, stdout: Stdio.Inherit,
+                  stderr: Stdio.Inherit }
+    }
+}
+
+/// The spawning capability (`env.spawner()`).
+pub const Spawner = pub(package) destructure linear struct {
+    envp: usize,
+
+    /// Starts `cmd` (`posix_spawnp`).  The NUL-terminated argv / envp
+    /// arrays are allocated through `alloc` and freed before this returns,
+    /// on every path.  An empty `argv` (or a NUL inside a string) is of
+    /// kind `InvalidInput`, a missing program `NotFound`.  The child
+    /// starts with SIGPIPE at its default action, and every pipe is made
+    /// with `O_CLOEXEC`.
+    pub fn spawn(self: &Self, alloc: Allocator, cmd: &Command) !Child {
+        if cmd.argv.len == 0 { return Err(IoError.Os(sys.EINVAL)) }
+        let nargs = cmd.argv.len
+        var nenv: usize = 0
+        var bytes = strings_size(cmd.argv) ?? return Err(IoError.Os(sys.EINVAL))
+        match cmd.env {
+            Some(es) => {
+                nenv = es.len
+                let more = strings_size(es) ?? return Err(IoError.Os(sys.EINVAL))
+                bytes = bytes.checked_add(more) ?? return Err(IoError.Os(sys.EINVAL))
+            },
+            None => {},
+        }
+        let slots = nargs.checked_add(nenv) ?? return Err(IoError.Os(sys.EINVAL))
+        let slots2 = slots.checked_add(2) ?? return Err(IoError.Os(sys.EINVAL))
+        let bwords = bytes.checked_add(7) ?? return Err(IoError.Os(sys.EINVAL))
+        let words = slots2.checked_add(bwords / 8) ?? return Err(IoError.Os(sys.EINVAL))
+        let block = alloc.alloc(usize, words)?
+        // SAFETY: reading a pointer's bits is defined.
+        let base = unsafe { @bit_cast(usize, block) }
+        let argv_at = base
+        let envp_at = base +% (nargs +% 1) *% 8
+        let text_at = base +% slots2 *% 8
+        // SAFETY: the block holds `slots2` pointer slots followed by
+        // `bytes` bytes of text (rounded up to whole words).
+        var next = unsafe { lay_out(cmd.argv, argv_at, text_at) }
+        var envp = self.envp
+        match cmd.env {
+            Some(es) => {
+                // SAFETY: as above.
+                next = unsafe { lay_out(es, envp_at, next) }
+                envp = envp_at
+            },
+            None => {},
+        }
+        let pipes = make_pipes(cmd)
+        let r = match pipes {
+            Ok(p) => start(cmd, &p, argv_at, envp),
+            Err(e) => Err(e),
+        }
+        // SAFETY: `block` came from `alloc.alloc(usize, words)` and is not
+        // used again (posix_spawnp has copied argv / envp into the child).
+        unsafe { alloc.free(usize, block, words) }
+        let p = match pipes { Ok(p) => p, Err(e) => return Err(e) }
+        // The child's ends belong to the child now.
+        close_quietly(p.in_child)
+        close_quietly(p.out_child)
+        close_quietly(p.err_child)
+        let pid = match r {
+            Ok(pid) => pid,
+            Err(e) => {
+                close_quietly(p.in_parent)
+                close_quietly(p.out_parent)
+                close_quietly(p.err_parent)
+                return Err(e)
+            },
+        }
+        let cin: ?ChildStdin = if p.in_parent >= 0 { Some(ChildStdin { fd: p.in_parent }) } else { None }
+        let cout: ?ChildStdout = if p.out_parent >= 0 { Some(ChildStdout { fd: p.out_parent }) } else { None }
+        let cerr: ?ChildStderr = if p.err_parent >= 0 { Some(ChildStderr { fd: p.err_parent }) } else { None }
+        Ok(Child { pid: pid, stdin: cin, stdout: cout, stderr: cerr })
+    }
+}
+
+pub(package) fn make_spawner(envp: usize) Spawner { Spawner { envp: envp } }
+
+pub(package) fn retire_spawner(s: Spawner) void {
+    let Spawner { envp: _ } = s
+}
+
+// The bytes `strs` need as C strings (each plus a NUL); None when one
+// holds a NUL or the sum overflows.
+fn strings_size(strs: [][]u8) ?usize {
+    var n: usize = 0
+    for s in strs {
+        if mem.index_of(u8, s, 0).is_some() { return None }
+        let one = s.len.checked_add(1)?
+        n = n.checked_add(one)?
+    }
+    Some(n)
+}
+
+// Copies each of `strs` with a NUL to `text`, stores their addresses in
+// the slots at `slots` and a NULL after them; returns the address after
+// the text.
+// SAFETY: `slots` has room for `strs.len + 1` pointers and `text` for
+// every string with its NUL, inside one block the caller owns.
+unsafe fn lay_out(strs: [][]u8, slots: usize, text: usize) usize {
+    var at = text
+    var k: usize = 0
+    for s in strs {
+        // SAFETY: the caller's guarantee: `s.len + 1` bytes at `at` are ours.
+        unsafe {
+            let dst = mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, at), s.len)
+            let _ = mem.copy(u8, dst, s)
+            @bit_cast(*mut u8, at +% s.len).write(0)
+            @bit_cast(*mut usize, slots +% k *% 8).write(at)
+        }
+        at = at +% s.len +% 1
+        k = k +% 1
+    }
+    // SAFETY: the slot after the last string's is ours too.
+    unsafe { @bit_cast(*mut usize, slots +% k *% 8).write(0) }
+    at
+}
+
+// The pipes of a spawn: each fd is -1 when that stream is not piped.
+const Pipes = struct {
+    in_parent: i32,
+    in_child: i32,
+    out_parent: i32,
+    out_child: i32,
+    err_parent: i32,
+    err_child: i32,
+}
+
+fn close_quietly(fd: i32) void {
+    if fd >= 0 {
+        let _ = os.close_fd(fd)
+    }
+}
+
+// A pipe as (read end, write end), both close-on-exec.
+fn pipe() IoError!(i32, i32) {
+    var fds: [2]i32 = [0 - 1, 0 - 1]
+    // SAFETY: `fds` is a writable `int[2]`.
+    let r = unsafe { sys.pipe2(@bit_cast(*mut i32, &mut fds as *mut [2]i32), sys.O_CLOEXEC) }
+    if r < 0 { return Err(os.last_err()) }
+    Ok((fds[0], fds[1]))
+}
+
+fn make_pipes(cmd: &Command) IoError!Pipes {
+    var p = Pipes { in_parent: 0 - 1, in_child: 0 - 1, out_parent: 0 - 1, out_child: 0 - 1,
+                    err_parent: 0 - 1, err_child: 0 - 1 }
+    if is_pipe(cmd.stdin) {
+        let (r, w) = pipe()?
+        p.in_child = r
+        p.in_parent = w
+    }
+    if is_pipe(cmd.stdout) {
+        match pipe() {
+            Ok((r, w)) => {
+                p.out_parent = r
+                p.out_child = w
+            },
+            Err(e) => {
+                close_all(&p)
+                return Err(e)
+            },
+        }
+    }
+    if is_pipe(cmd.stderr) {
+        match pipe() {
+            Ok((r, w)) => {
+                p.err_parent = r
+                p.err_child = w
+            },
+            Err(e) => {
+                close_all(&p)
+                return Err(e)
+            },
+        }
+    }
+    Ok(p)
+}
+
+fn close_all(p: &Pipes) void {
+    close_quietly(p.in_parent)
+    close_quietly(p.in_child)
+    close_quietly(p.out_parent)
+    close_quietly(p.out_child)
+    close_quietly(p.err_parent)
+    close_quietly(p.err_child)
+}
+
+fn is_pipe(s: Stdio) bool { match s { Stdio.Pipe => true, _ => false } }
+
+fn is_null(s: Stdio) bool { match s { Stdio.Null => true, _ => false } }
+
+// The file actions for child fd `fd`: a dup2 of a pipe end, /dev/null, or
+// nothing (inherit).
+// SAFETY: `fa` is an initialized `posix_spawn_file_actions_t`.
+unsafe fn redirect(fa: *mut u8, s: Stdio, child_end: i32, fd: i32, null_flags: i32) i32 {
+    if child_end >= 0 {
+        // SAFETY: the caller's guarantee.
+        return unsafe { sys.posix_spawn_file_actions_adddup2(fa, child_end, fd) }
+    }
+    if is_null(s) {
+        // SAFETY: the caller's guarantee; the path is a NUL-terminated literal.
+        return unsafe { sys.posix_spawn_file_actions_addopen(fa, fd, "/dev/null\x00".ptr, null_flags, 0) }
+    }
+    0
+}
+
+// posix_spawnp with the file actions and attributes of `cmd`; the pid.
+fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize) IoError!i32 {
+    var fa: [16]u64 = [0u64] ** 16
+    var attr: [64]u64 = [0u64] ** 64
+    var sigs: [16]u64 = [0u64] ** 16
+    var cwd_buf: [4096]u8 = [0u8] ** 4096
+    var cwd: usize = 0
+    match cmd.cwd {
+        Some(d) => {
+            let c = os.with_cpath(d, &mut cwd_buf)?
+            // SAFETY: reading a pointer's bits is defined.
+            cwd = unsafe { @bit_cast(usize, c) }
+        },
+        None => {},
+    }
+    // SAFETY: reinterpreting a pointer's type is defined; the uses below
+    // stay inside each buffer.
+    let fap = unsafe { @bit_cast(*mut u8, &mut fa as *mut [16]u64) }
+    // SAFETY: as above.
+    let ap = unsafe { @bit_cast(*mut u8, &mut attr as *mut [64]u64) }
+    // SAFETY: as above.
+    let sp = unsafe { @bit_cast(*mut u8, &mut sigs as *mut [16]u64) }
+    var pid: i32 = 0
+    var rc: i32 = 0
+    // SAFETY: `fa` (128 bytes), `attr` (512 bytes) and `sigs` (128 bytes)
+    // are larger than glibc's `posix_spawn_file_actions_t` (80),
+    // `posix_spawnattr_t` (336) and `sigset_t` (128) and 8-aligned; each is
+    // initialized before use and destroyed below; `argv` / `envp` are
+    // NULL-terminated arrays of C strings that live until we return.
+    unsafe {
+        rc = sys.posix_spawn_file_actions_init(fap)
+        if rc == 0 {
+            rc = sys.posix_spawnattr_init(ap)
+            if rc == 0 {
+                let _ = sys.sigemptyset(sp)
+                let _ = sys.sigaddset(sp, sys.SIGPIPE)
+                rc = sys.posix_spawnattr_setsigdefault(ap, sp)
+                if rc == 0 { rc = sys.posix_spawnattr_setflags(ap, sys.POSIX_SPAWN_SETSIGDEF) }
+                if rc == 0 { rc = redirect(fap, cmd.stdin, p.in_child, 0, sys.O_RDONLY) }
+                if rc == 0 { rc = redirect(fap, cmd.stdout, p.out_child, 1, sys.O_WRONLY) }
+                if rc == 0 { rc = redirect(fap, cmd.stderr, p.err_child, 2, sys.O_WRONLY) }
+                if rc == 0 and cwd != 0 {
+                    rc = sys.posix_spawn_file_actions_addchdir_np(fap, @bit_cast(*u8, cwd))
+                }
+                if rc == 0 {
+                    let file = @bit_cast(*usize, argv).read()
+                    rc = sys.posix_spawnp(&mut pid as *mut i32, @bit_cast(*u8, file), fap, ap,
+                                          @bit_cast(*u8, argv), @bit_cast(*u8, envp))
+                }
+                let _ = sys.posix_spawnattr_destroy(ap)
+            }
+            let _ = sys.posix_spawn_file_actions_destroy(fap)
+        }
+    }
+    if rc != 0 { return Err(os.err(rc)) }
+    Ok(pid)
+}
+
+// -- children -------------------------------------------------------------------
+
+/// How a child ended.
+pub const ExitStatus = enum {
+    /// It exited with this status.
+    Exited(u8),
+    /// A signal ended it.
+    Signaled(i32),
+
+    /// True for `Exited(0)`.
+    pub fn success(self: &Self) bool {
+        match *self { ExitStatus.Exited(c) => c == 0, ExitStatus.Signaled(_) => false }
+    }
+}
+
+fn status_of(st: i32) ExitStatus {
+    let sig = st & 127
+    if sig == 0 {
+        return ExitStatus.Exited(((st >> 8) & 255).truncate(u8))
+    }
+    ExitStatus.Signaled(sig)
+}
+
+/// A running child process.  Linear: it must be waited for (`wait`, or
+/// `try_wait` until it has exited), which also closes every pipe end not
+/// taken.  The pid cannot be reused while the unreaped `Child` lives, so
+/// `kill` never hits another process.
+pub const Child = linear struct {
+    pid: i32,
+    stdin: ?ChildStdin,
+    stdout: ?ChildStdout,
+    stderr: ?ChildStderr,
+
+    pub fn pid(self: &Self) u32 { u32.try_from(self.pid) ?? 0 }
+
+    /// The parent end of the child's piped stdin (once).
+    pub fn take_stdin(self: &mut Self) ?ChildStdin { mem.replace(?ChildStdin, &mut self.stdin, None) }
+
+    pub fn take_stdout(self: &mut Self) ?ChildStdout { mem.replace(?ChildStdout, &mut self.stdout, None) }
+
+    pub fn take_stderr(self: &mut Self) ?ChildStderr { mem.replace(?ChildStderr, &mut self.stderr, None) }
+
+    /// Sends SIGKILL.
+    pub fn kill(self: &mut Self) IoError!void {
+        // SAFETY: the pid is our unreaped child's, so it names no other process.
+        let r = unsafe { sys.kill(self.pid, sys.SIGKILL) }
+        if r < 0 { return Err(os.last_err()) }
+        Ok({})
+    }
+
+    /// Closes the pipe ends not taken, then waits for the child to exit.
+    /// On `Err` (after EINTR retries, `waitpid` fails only with ECHILD /
+    /// EINVAL, impossible for an unreaped child std spawned) the pipe ends
+    /// are closed and the `Child` is consumed: the error carries no child.
+    pub fn wait(self: Self) IoError!ExitStatus {
+        let Child { pid, stdin, stdout, stderr } = self
+        close_ends(stdin, stdout, stderr)
+        wait_pid(pid, 0)
+    }
+
+    /// The exit status if the child has exited, else the child back
+    /// (spec 4.7).  On `Err` the pipe ends are closed and the child is
+    /// consumed, as for `wait`.
+    pub fn try_wait(self: Self) IoError!Waited {
+        let Child { pid, stdin, stdout, stderr } = self
+        var st: i32 = 0
+        loop {
+            // SAFETY: `st` is a writable int; the pid is our child's.
+            let r = unsafe { sys.waitpid(pid, &mut st as *mut i32, sys.WNOHANG) }
+            if r == 0 {
+                return Ok(Waited.Running(Child { pid: pid, stdin: stdin, stdout: stdout, stderr: stderr }))
+            }
+            if r < 0 {
+                let e = sys.errno()
+                if e == sys.EINTR { continue }
+                close_ends(stdin, stdout, stderr)
+                return Err(os.err(e))
+            }
+            close_ends(stdin, stdout, stderr)
+            return Ok(Waited.Exited(status_of(st)))
+        }
+    }
+}
+
+fn close_ends(i: ?ChildStdin, o: ?ChildStdout, e: ?ChildStderr) void {
+    match i { Some(p) => { let _ = p.close() }, None => {} }
+    match o { Some(p) => { let _ = p.close() }, None => {} }
+    match e { Some(p) => { let _ = p.close() }, None => {} }
+}
+
+fn wait_pid(pid: i32, flags: i32) IoError!ExitStatus {
+    var st: i32 = 0
+    loop {
+        // SAFETY: `st` is a writable int; the pid is our child's.
+        let r = unsafe { sys.waitpid(pid, &mut st as *mut i32, flags) }
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(os.err(e))
+        }
+        return Ok(status_of(st))
+    }
+}
+
+/// `Child.try_wait`'s result: linear, because `Running` holds the child;
+/// `pub destructure`, so the caller matches it by value.
+pub const Waited = pub destructure linear enum {
+    Exited(ExitStatus),
+    Running(Child),
+}
+
+/// The parent's end of a child's piped stdin: a linear writer.
+pub const ChildStdin = linear struct {
+    fd: i32,
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize { os.write_fd(self.fd, buf) }
+
+    pub fn flush(self: &mut Self) IoError!void { Ok({}) }
+
+    pub fn write_all(self: &mut Self, buf: []u8) IoError!void { os.write_all_fd(self.fd, buf) }
+
+    /// Closes the pipe (the child then reads end of input).
+    pub fn close(self: Self) IoError!void {
+        let ChildStdin { fd } = self
+        os.close_fd(fd)
+    }
+}
+
+/// The parent's end of a child's piped stdout: a linear reader.
+pub const ChildStdout = linear struct {
+    fd: i32,
+
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { os.read_fd(self.fd, buf) }
+
+    pub fn close(self: Self) IoError!void {
+        let ChildStdout { fd } = self
+        os.close_fd(fd)
+    }
+}
+
+/// The parent's end of a child's piped stderr: a linear reader.
+pub const ChildStderr = linear struct {
+    fd: i32,
+
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { os.read_fd(self.fd, buf) }
+
+    pub fn close(self: Self) IoError!void {
+        let ChildStderr { fd } = self
+        os.close_fd(fd)
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "exit statuses" {
+    testing.expect(status_of(0).success())?
+    testing.expect(match status_of(7 << 8) { ExitStatus.Exited(7) => true, _ => false })?
+    testing.expect(match status_of(9) { ExitStatus.Signaled(9) => true, _ => false })?
+    testing.expect(not status_of(9).success())?
+}
+
+test "split_var and strings_size" {
+    let (k, v) = split_var("A=b=c")
+    testing.expect_eq([]u8, "A", k)?
+    testing.expect_eq([]u8, "b=c", v)?
+    let (k2, v2) = split_var("plain")
+    testing.expect_eq([]u8, "plain", k2)?
+    testing.expect_eq([]u8, "", v2)?
+    let strs: [2][]u8 = ["ab", "c"]
+    testing.expect((strings_size(&strs) ?? 0) == 5)?
+    let bad: [1][]u8 = ["a\x00"]
+    testing.expect(strings_size(&bad).is_none())?
+}
+
+test "id is positive" {
+    testing.expect(id() > 0)?
+}

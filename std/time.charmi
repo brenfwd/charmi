@@ -1,0 +1,277 @@
+// std.time: durations, instants and the wall clock (spec 7.3, 7.5; phase
+// 5f, decisions D-260).  `Duration`, `Instant` and `SystemTime` are free
+// values; reading a clock or sleeping needs the `Clock` capability, which
+// only `env.clock()` lends.  Arithmetic is checked (`?Duration`) or
+// saturating, never `+` (spec 5.2), and nothing here fails at run time:
+// with a valid clock id and an in-range `timespec`, `clock_gettime` and
+// `clock_nanosleep` fail only with EINTR, which is retried.
+
+import std.sys
+import std.testing
+
+/// Nanoseconds below one second.
+pub const Nanos = Range(u32, 0, 1000000000)
+
+const NANOS_PER_SEC: u64 = 1000000000
+
+/// A span of time: whole seconds and the nanoseconds beyond them.
+pub const Duration = struct {
+    secs: u64,
+    nanos: Nanos,
+
+    /// The empty duration.
+    pub const ZERO: Duration = Duration { secs: 0, nanos: 0 }
+    /// The longest duration.
+    pub const MAX: Duration = Duration { secs: 18446744073709551615, nanos: 999999999 }
+
+    pub fn from_secs(s: u64) Duration { Duration { secs: s, nanos: 0 } }
+
+    pub fn from_millis(ms: u64) Duration {
+        let rest = (ms % 1000).truncate(u32)
+        Duration { secs: ms / 1000, nanos: rest * 1000000 }
+    }
+
+    pub fn from_micros(us: u64) Duration {
+        let rest = (us % 1000000).truncate(u32)
+        Duration { secs: us / 1000000, nanos: rest * 1000 }
+    }
+
+    pub fn from_nanos(ns: u64) Duration {
+        let rest = (ns % NANOS_PER_SEC).truncate(u32)
+        Duration { secs: ns / NANOS_PER_SEC, nanos: rest }
+    }
+
+    /// The whole seconds.
+    pub fn secs(self: &Self) u64 { self.secs }
+
+    /// The nanoseconds beyond the whole seconds.
+    pub fn subsec_nanos(self: &Self) u32 { self.nanos }
+
+    pub fn as_nanos(self: &Self) u128 {
+        (self.secs as u128) *% 1000000000 +% (self.nanos as u128)
+    }
+
+    pub fn as_millis(self: &Self) u128 {
+        (self.secs as u128) *% 1000 +% ((self.nanos / 1000000) as u128)
+    }
+
+    pub fn is_zero(self: &Self) bool { self.secs == 0 and self.nanos == 0 }
+
+    pub fn lt(self: &Self, other: &Duration) bool {
+        self.secs < other.secs or (self.secs == other.secs and self.nanos < other.nanos)
+    }
+
+    pub fn eq(self: &Self, other: &Duration) bool { self.secs == other.secs and self.nanos == other.nanos }
+
+    pub fn checked_add(self: &Self, other: Duration) ?Duration {
+        let s = self.secs.checked_add(other.secs)?
+        let n = self.nanos + other.nanos
+        if n >= 1000000000 {
+            let s2 = s.checked_add(1)?
+            return Some(Duration { secs: s2, nanos: n - 1000000000 })
+        }
+        Some(Duration { secs: s, nanos: n })
+    }
+
+    pub fn checked_sub(self: &Self, other: Duration) ?Duration {
+        var s = self.secs.checked_sub(other.secs)?
+        var n: u32 = self.nanos
+        if n < other.nanos {
+            s = s.checked_sub(1)?
+            n = n + 1000000000
+        }
+        let left = n - other.nanos
+        if left < 1000000000 {
+            return Some(Duration { secs: s, nanos: left })
+        }
+        None
+    }
+
+    pub fn checked_mul(self: &Self, k: u32) ?Duration {
+        let total = self.as_nanos().checked_mul(k as u128)?
+        let s = u64.try_from(total / 1000000000)?
+        let rest = (total % 1000000000).truncate(u32)
+        Some(Duration { secs: s, nanos: rest })
+    }
+
+    pub fn saturating_add(self: &Self, other: Duration) Duration { self.checked_add(other) ?? Duration.MAX }
+
+    pub fn saturating_sub(self: &Self, other: Duration) Duration { self.checked_sub(other) ?? Duration.ZERO }
+}
+
+/// A reading of the monotonic clock (CLOCK_MONOTONIC), in nanoseconds.
+pub const Instant = struct {
+    ns: u64,
+
+    /// The time from `earlier` to `self`; None if `earlier` is later.
+    pub fn since(self: &Self, earlier: Instant) ?Duration {
+        let d = self.ns.checked_sub(earlier.ns)?
+        Some(Duration.from_nanos(d))
+    }
+
+    pub fn saturating_since(self: &Self, earlier: Instant) Duration { self.since(earlier) ?? Duration.ZERO }
+
+    pub fn checked_add(self: &Self, d: Duration) ?Instant {
+        let total = (self.ns as u128).checked_add(d.as_nanos())?
+        Some(Instant { ns: u64.try_from(total)? })
+    }
+}
+
+/// A reading of the wall clock (CLOCK_REALTIME): seconds since the Unix
+/// epoch (negative before 1970) and nanoseconds beyond them.
+pub const SystemTime = struct {
+    secs: i64,
+    nanos: Nanos,
+
+    /// The time since 1970-01-01T00:00:00Z; None before it.
+    pub fn since_epoch(self: &Self) ?Duration {
+        let s = u64.try_from(self.secs)?
+        Some(Duration { secs: s, nanos: self.nanos })
+    }
+
+    pub fn checked_add(self: &Self, d: Duration) ?SystemTime {
+        let ds = i64.try_from(d.secs)?
+        var s = self.secs.checked_add(ds)?
+        let n = self.nanos + d.nanos
+        if n >= 1000000000 {
+            s = s.checked_add(1)?
+            return Some(SystemTime { secs: s, nanos: n - 1000000000 })
+        }
+        Some(SystemTime { secs: s, nanos: n })
+    }
+
+    /// Seconds and nanoseconds as given (`nanos` must be below 10^9).
+    pub fn from_parts(secs: i64, nanos: u32) ?SystemTime {
+        if nanos < 1000000000 {
+            return Some(SystemTime { secs: secs, nanos: nanos })
+        }
+        None
+    }
+}
+
+/// 1970-01-01T00:00:00Z.
+pub const UNIX_EPOCH: SystemTime = SystemTime { secs: 0, nanos: 0 }
+
+// A `timespec` field's nanoseconds as a `Nanos` (0 if out of range).
+fn nanos_of(ns: i64) Nanos {
+    if ns >= 0 and ns < 1000000000 {
+        let u = ns.truncate(u32)
+        if u < 1000000000 { return u }
+    }
+    0
+}
+
+/// The clock capability (spec 7.3): lent by `env.clock()`.
+pub const Clock = pub(package) destructure linear struct {
+    unused: u8,
+
+    /// Now, on the monotonic clock.
+    pub fn now(self: &Self) Instant {
+        let (s, n) = sys.clock_now(sys.CLOCK_MONOTONIC)
+        let su = u64.try_from(s) ?? 0
+        let nu = u64.try_from(n) ?? 0
+        Instant { ns: su.saturating_mul(NANOS_PER_SEC).saturating_add(nu) }
+    }
+
+    /// Now, on the wall clock.
+    pub fn wall(self: &Self) SystemTime {
+        let (s, n) = sys.clock_now(sys.CLOCK_REALTIME)
+        SystemTime { secs: s, nanos: nanos_of(n) }
+    }
+
+    /// Sleeps for `d` (at once for zero; a duration beyond `time_t`
+    /// saturates; resumes with the remaining time after a signal).
+    pub fn sleep(self: &Self, d: Duration) void {
+        if d.is_zero() { return }
+        var req: [2]i64 = [i64.try_from(d.secs) ?? i64.MAX, d.nanos as i64]
+        var rem: [2]i64 = [0, 0]
+        loop {
+            // SAFETY: `req` and `rem` are `struct timespec`s; `req` is in
+            // range (nanoseconds below 10^9, seconds non-negative).
+            let r = unsafe {
+                sys.clock_nanosleep(sys.CLOCK_MONOTONIC, 0, @bit_cast(*i64, &req as *[2]i64),
+                                    @bit_cast(*mut i64, &mut rem as *mut [2]i64))
+            }
+            if r != sys.EINTR { return }
+            req = rem
+        }
+    }
+
+    /// Sleeps until the monotonic clock reaches `t` (at once if it has).
+    pub fn sleep_until(self: &Self, t: Instant) void {
+        let su = t.ns / NANOS_PER_SEC
+        let nu = t.ns % NANOS_PER_SEC
+        let req: [2]i64 = [i64.try_from(su) ?? i64.MAX, i64.try_from(nu) ?? 0]
+        var rem: [2]i64 = [0, 0]
+        loop {
+            // SAFETY: as in `sleep`; an absolute deadline ignores `rem`.
+            let r = unsafe {
+                sys.clock_nanosleep(sys.CLOCK_MONOTONIC, sys.TIMER_ABSTIME, @bit_cast(*i64, &req as *[2]i64),
+                                    @bit_cast(*mut i64, &mut rem as *mut [2]i64))
+            }
+            if r != sys.EINTR { return }
+        }
+    }
+}
+
+/// The one clock token (std.env's `from_os` makes it).
+pub(package) fn make_clock() Clock { Clock { unused: 0 } }
+
+/// Consumes the clock token (`env.finish()`).
+pub(package) fn retire_clock(c: Clock) void {
+    let Clock { unused: _ } = c
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "Duration constructors and accessors" {
+    let d = Duration.from_millis(1500)
+    testing.expect(d.secs() == 1 and d.subsec_nanos() == 500000000)?
+    testing.expect(d.as_millis() == 1500)?
+    let u = Duration.from_micros(2000001)
+    testing.expect(u.secs() == 2 and u.subsec_nanos() == 1000)?
+    let n = Duration.from_nanos(3000000007)
+    testing.expect(n.secs() == 3 and n.subsec_nanos() == 7 and n.as_nanos() == 3000000007)?
+    testing.expect(Duration.ZERO.is_zero() and not d.is_zero())?
+    let big = Duration.from_millis(18446744073709551615)
+    testing.expect(big.secs() == 18446744073709551)?
+}
+
+test "Duration arithmetic: carries, overflow and saturation" {
+    let a = Duration.from_millis(700)
+    let b = Duration.from_millis(600)
+    let s = a.checked_add(b) ?? return Err(testing.fail("add"))
+    testing.expect(s.secs() == 1 and s.subsec_nanos() == 300000000)?
+    let back = s.checked_sub(b) ?? return Err(testing.fail("sub"))
+    testing.expect(back.eq(&a))?
+    testing.expect(a.checked_sub(b).is_some() and b.checked_sub(a).is_none())?
+    testing.expect(Duration.MAX.checked_add(Duration.from_nanos(1)).is_none())?
+    testing.expect(Duration.MAX.saturating_add(a).eq(&Duration.MAX))?
+    testing.expect(b.saturating_sub(a).is_zero())?
+    let m = a.checked_mul(3) ?? return Err(testing.fail("mul"))
+    testing.expect(m.as_millis() == 2100)?
+    testing.expect(Duration.MAX.checked_mul(2).is_none())?
+    testing.expect(b.lt(&a) and not a.lt(&b) and not a.lt(&a))?
+}
+
+test "Instant and SystemTime" {
+    let i = Instant { ns: 5000000000 }
+    let j = Instant { ns: 7500000000 }
+    let d = j.since(i) ?? return Err(testing.fail("since"))
+    testing.expect(d.as_millis() == 2500)?
+    testing.expect(i.since(j).is_none() and i.saturating_since(j).is_zero())?
+    let k = i.checked_add(Duration.from_secs(1)) ?? return Err(testing.fail("add"))
+    testing.expect(k.ns == 6000000000)?
+    testing.expect(i.checked_add(Duration.MAX).is_none())?
+    let before = SystemTime.from_parts(0 - 1, 0) ?? return Err(testing.fail("parts"))
+    testing.expect(before.since_epoch().is_none())?
+    let e = UNIX_EPOCH.since_epoch() ?? return Err(testing.fail("epoch"))
+    testing.expect(e.is_zero())?
+    let later = UNIX_EPOCH.checked_add(Duration.from_millis(1500)) ?? return Err(testing.fail("wall add"))
+    testing.expect(later.secs == 1 and later.nanos == 500000000)?
+    testing.expect(SystemTime.from_parts(0, 1000000000).is_none())?
+}
+
+test "nanos_of clamps out-of-range fields" {
+    testing.expect(nanos_of(5) == 5 and nanos_of(0 - 1) == 0 and nanos_of(1000000000) == 0)?
+}

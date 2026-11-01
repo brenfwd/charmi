@@ -514,7 +514,7 @@ class EndToEndTests(CodegenTestCase):
         m.ret(None)
         prog = cir.Program([noop.fn, m.fn], [], [])
         text = codegen.generate(prog, codegen.Options())
-        self.assertIn('define i32 @"main"()', text)
+        self.assertIn('define i32 @"main"(i32 %".1", ptr %".2", ptr %".3")', text)  # argc, argv, envp (D-255)
         self.assertIn('define internal void @"charmi.noop"(i32 %"arg.n.1")', text)
         self.assertEqual(self.build_and_run(prog).returncode, 0)
         del v, n
@@ -613,7 +613,7 @@ class IRShapeTests(CodegenTestCase):
             ll = os.path.join(self.tmp, f"fib{level}.ll")
             with open(ll, encoding="utf-8") as f:
                 text = f.read()
-            self.assertIn("define i32 @main()", text)
+            self.assertIn("define i32 @main(i32 %.1, ptr %.2, ptr %.3)", text)
             self.assertIn("target triple", text)
             self.assertTrue(llvm_printed_attrs_ok(text), text)
             self.assertNotIn("mustprogress", text)
@@ -628,7 +628,7 @@ class IRShapeTests(CodegenTestCase):
     def test_linkage_and_symbols(self):
         prog = struct_program()[0]
         text = codegen.generate(prog, codegen.Options())
-        self.assertRegex(text, r'define i32 @"main"\(\)')
+        self.assertRegex(text, r'define i32 @"main"\(i32 %"\.1", ptr %"\.2", ptr %"\.3"\)')
         self.assertIn('define internal %"struct.Point.', text)
         self.assertIn('@"charmi.Point.new"(i64 %"arg.x.0", i32 %"arg.y.1")', text)
         self.assertIn('define internal void @"charmi.Point.bump"(ptr %"arg.self.0")', text)

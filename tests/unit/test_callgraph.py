@@ -758,7 +758,7 @@ class CodegenTests(unittest.TestCase):
         self.assertNotIn("stack_limit", text)
         # The start-up is there all the same (D-132).
         self.assertIn('define internal ptr @"charmi:start"(ptr', text)
-        self.assertIn('define i32 @"main"()', text)
+        self.assertIn('define i32 @"main"(i32 %".1", ptr %".2", ptr %".3")', text)  # argc, argv, envp (D-255)
         self.assertIn('define internal i32 @"charmi:main"()', text)
 
 

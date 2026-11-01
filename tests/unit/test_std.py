@@ -105,15 +105,25 @@ class StdRulesTests(unittest.TestCase):
             i = 0
             while i < len(lines):
                 code = code_part(lines[i])
-                if code.strip().startswith("extern"):
+                stripped = code.strip()
+                if stripped.startswith("extern") or stripped.startswith("pub(package) extern"):
                     in_extern = True
-                if in_extern and code.strip() == "}":
+                if in_extern and stripped == "}":
                     in_extern = False
-                allowed = in_extern and base == "sys.charmi"
+                # The one sanctioned process end (phase 5f, D-256): std.sys's
+                # `exit_now`, a call of `_exit` (exit_group), never libc `exit`.
+                allowed = (in_extern and base == "sys.charmi") or (base == "sys.charmi" and "unsafe { _exit(" in code)
                 if FORBIDDEN.search(code) and not allowed and base != "process.charmi":
                     found.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
                 i += 1
         self.assertEqual(found, [])
+
+    def test_sys_binds_exit_group_not_libc_exit(self):
+        # Phase 5f (D-256): std.sys declares `_exit` and never libc `exit`.
+        with open(os.path.join(REPO, "std", "sys.charmi"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertRegex(text, r"\bfn _exit\(status: i32\) never")
+        self.assertIsNone(re.search(r"\bfn exit\(", text))
 
     def test_no_mutable_globals(self):
         found: list[str] = []

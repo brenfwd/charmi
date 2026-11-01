@@ -43,6 +43,13 @@ Test kinds:
   expect-output:`` block exactly and the exit status ``// expect-exit:``
   (default 0); warnings are matched as for run tests.  ``--variants``
   applies to them too.
+* Run-test directives of phase 5f (decisions D-263, following D-032's
+  block rules): ``// run-args: a b c`` (split on whitespace, the program's
+  arguments), a ``// run-stdin:`` comment block fed to its standard input
+  (without one, stdin is /dev/null, so no test can hang), repeatable
+  ``// run-env: KEY=VALUE`` lines added to its environment, and an ``//
+  expect-stderr:`` block its standard error must equal exactly (stderr is
+  unchecked otherwise).  Unknown ``expect-`` / ``run-`` names are TEST BUGs.
 * ``tests/unit/test_*.py``: unittest modules, run with ``--unit``.
 
 Usage::
@@ -90,14 +97,15 @@ BACKEND_CODES = ("P007",)
 # ---------------------------------------------------------------------------
 # Header parsing
 
-# A directive is a whole-line comment `// expect-<name>: <rest>`.
-DIRECTIVE_RE = re.compile(r"^\s*//\s*expect-([a-z]+)\s*:(.*)$")
+# A directive is a whole-line comment `// expect-<name>: <rest>` or (phase
+# 5f, D-263) `// run-<name>: <rest>`: how the run test's program is run.
+DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run)-[a-z]+)\s*:(.*)$")
 EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
-KNOWN_DIRECTIVES = ("output", "exit", "error", "warning")
+KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env")
 
 # Package tests (decisions D-088, D-108).
 MANIFEST_NAME = "charmi.toml"
@@ -128,6 +136,17 @@ class Expectations:
         self.other_warnings: list[tuple[str, str, int]] = []
         self.markers: list[tuple[str, int]] = []  # `// <- CODE` (code, line)
         self.problems: list[str] = []  # malformed headers (test bugs)
+        # Phase 5f (D-263): how a run test's program runs and what its
+        # standard error must be.  ``stderr`` None: unchecked; ``stdin``
+        # None: /dev/null.
+        self.stderr: str | None = None
+        self.stdin: str | None = None
+        self.run_args: list[str] = []
+        self.has_run_args = False
+        self.run_env: list[tuple[str, str]] = []
+
+    def has_run_directives(self) -> bool:
+        return self.stderr is not None or self.stdin is not None or self.has_run_args or len(self.run_env) > 0
 
 
 def is_comment_line(line: str) -> bool:
@@ -159,19 +178,15 @@ def parse_expectations(text: str) -> Expectations:
             find_markers(line, lineno, exp)
             i += 1
             continue
-        name = m.group(1)
+        full = m.group(1)
         rest = m.group(2)
-        if name == "output":
+        name = full[len("expect-"):] if full.startswith("expect-") else full
+        if name == "output" or name == "stderr" or name == "run-stdin":
             if rest.strip() != "":
                 exp.problems.append(
-                    f"line {lineno}: `// expect-output:` must be alone on its line"
+                    f"line {lineno}: `// {full}:` must be alone on its line"
                 )
-            if exp.output is not None:
-                exp.problems.append(
-                    f"line {lineno}: second `// expect-output:` block "
-                    f"(first at line {exp.output_line})"
-                )
-            out_lines: list[str] = []
+            block_lines: list[str] = []
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
@@ -179,15 +194,47 @@ def parse_expectations(text: str) -> Expectations:
                     break
                 if DIRECTIVE_RE.match(nxt) is not None:
                     break
-                out_lines.append(strip_output_comment(nxt))
+                block_lines.append(strip_output_comment(nxt))
                 j += 1
-            if exp.output is None:
-                exp.output_line = lineno
-                if len(out_lines) == 0:
-                    exp.output = ""
+            text = ""
+            if len(block_lines) > 0:
+                text = "\n".join(block_lines) + "\n"
+            if name == "output":
+                if exp.output is not None:
+                    exp.problems.append(
+                        f"line {lineno}: second `// expect-output:` block "
+                        f"(first at line {exp.output_line})"
+                    )
                 else:
-                    exp.output = "\n".join(out_lines) + "\n"
+                    exp.output_line = lineno
+                    exp.output = text
+            elif name == "stderr":
+                if exp.stderr is not None:
+                    exp.problems.append(f"line {lineno}: second `// expect-stderr:` block")
+                else:
+                    exp.stderr = text
+            else:
+                if exp.stdin is not None:
+                    exp.problems.append(f"line {lineno}: second `// run-stdin:` block")
+                else:
+                    exp.stdin = text
             i = j
+            continue
+        if name == "run-args":
+            if exp.has_run_args:
+                exp.problems.append(f"line {lineno}: duplicate `// run-args:`")
+            exp.has_run_args = True
+            exp.run_args = rest.split()
+            i += 1
+            continue
+        if name == "run-env":
+            kv = rest.strip()
+            eq = kv.find("=")
+            if eq <= 0 or " " in kv[:eq]:
+                exp.problems.append(f"line {lineno}: malformed `// run-env: KEY=VALUE`")
+            else:
+                exp.run_env.append((kv[:eq], kv[eq + 1:]))
+            i += 1
             continue
         if name == "exit":
             em = EXPECT_EXIT_RE.match(rest)
@@ -226,7 +273,7 @@ def parse_expectations(text: str) -> Expectations:
                 else:
                     here.append(pair)
         else:
-            exp.problems.append(f"line {lineno}: unknown directive `expect-{name}`")
+            exp.problems.append(f"line {lineno}: unknown directive `{full}`")
         i += 1
     return exp
 
@@ -334,6 +381,8 @@ def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]
     if kind == "run":
         if len(expected) > 0:
             problems.append("run test has `// expect-error:` lines")
+        if exp.has_run_args and len(exp.run_args) == 0:
+            problems.append("`// run-args:` without arguments")
         for f, code, line in sorted(warned - marked, key=triple_key):
             problems.append(f"expect-warning {describe_error(f, code, line, entry)} has no `// <- {code}` marker "
                             f"on line {line}{in_file(f, entry)}")
@@ -342,6 +391,8 @@ def lint_errors(kind: str, exp: Expectations, expected: set[tuple[str, str, int]
         return problems
     expected = expected | warned
     # reject
+    if exp.has_run_directives():
+        problems.append("reject test has `// run-*:` or `// expect-stderr:` directives")
     if exp.output is not None:
         problems.append("reject test has an `// expect-output:` block")
     if exp.has_exit:
@@ -626,7 +677,7 @@ def is_test_file(path: str) -> bool:
 
 def has_directives(exp: Expectations) -> bool:
     return (exp.output is not None or exp.has_exit or len(exp.errors) > 0 or len(exp.other_errors) > 0
-            or len(exp.problems) > 0)
+            or len(exp.problems) > 0 or exp.has_run_directives())
 
 
 def discover(tests_dir: str = TESTS_DIR) -> list[TestCase]:
@@ -724,18 +775,32 @@ def compiler_env() -> dict[str, str]:
 COMPILER_ENV = compiler_env()
 
 
-def run_process(argv: list[str], timeout: float, cwd: str) -> ProcResult:
+def run_process(argv: list[str], timeout: float, cwd: str, stdin: str | None = None,
+                env: dict[str, str] | None = None) -> ProcResult:
+    """Run ``argv``; ``stdin`` is fed to it (None: /dev/null, so nothing
+    can wait for input), ``env`` replaces the environment (D-263)."""
     res = ProcResult()
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=cwd,
-            env=COMPILER_ENV,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-        )
+        if stdin is None:
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=env if env is not None else COMPILER_ENV,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+        else:
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=env if env is not None else COMPILER_ENV,
+                input=stdin.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
     except subprocess.TimeoutExpired as e:
         res.timed_out = True
         if e.stdout:
@@ -909,7 +974,12 @@ def run_run_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[s
         if warned != spec.warnings:
             return Result(case, FAIL, "\n".join(compare_sets("warnings", spec.warnings, warned, case.entry)
                                                 + [f"$ {cmd}", clip(comp.stderr)]))
-        prog = run_process([exe], opts.run_timeout, tmp)
+        penv: dict[str, str] | None = None
+        if len(exp.run_env) > 0:
+            penv = dict(COMPILER_ENV)
+            for k, v in exp.run_env:
+                penv[k] = v
+        prog = run_process([exe] + exp.run_args, opts.run_timeout, tmp, exp.stdin, penv)
         if prog.start_error != "":
             return Result(case, FAIL, prog.start_error)
         if prog.timed_out:
@@ -923,8 +993,10 @@ def run_run_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[s
             msgs.append("stdout differs:\n" + clip(output_diff(expected_out, prog.stdout)))
         if prog.returncode != exp.exit_code:
             msgs.append(f"expected exit status {exp.exit_code}, got {prog.describe()}")
+        if exp.stderr is not None and prog.stderr != exp.stderr:
+            msgs.append("stderr differs:\n" + clip(output_diff(exp.stderr, prog.stderr)))
         if len(msgs) > 0:
-            if prog.stderr.strip() != "":
+            if prog.stderr.strip() != "" and exp.stderr is None:
                 msgs.append("program stderr:\n" + clip(prog.stderr))
             return Result(case, FAIL, "\n".join(msgs))
         detail = f"$ {cmd}\n{prog.describe()}"

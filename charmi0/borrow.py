@@ -210,6 +210,59 @@ def sealed_view(ty: T.DynType) -> bool:
     return lay is not None and not lay.accepts_refs
 
 
+def view_may_store(ty: T.DynType, holder: T.Type) -> bool:
+    """True if code holding the view ``ty`` could store a reference into
+    memory of type ``holder`` behind it (phase 5f, decisions D-265): the
+    erased value is reachable only through the interface's view-callable
+    methods, so a reference reaches it only as an argument of one of them
+    (``ViewLayout.ref_params``); ``holder`` must be able to hold a
+    reference to a type reachable in such an argument.  A method returning
+    a pointer to reference-holding memory, an argument reaching raw memory
+    or an erased view, and an unknown layout answer True."""
+    lay = ty.iface.view_layout
+    if lay is None or lay.ref_returns:
+        return True
+    held: list[T.Type] = []
+    ref_pointees(holder, held, set(), True, True)
+    if len(held) == 0:
+        return False
+    for pt in lay.ref_params:
+        if reaches_raw_ptr(pt):
+            return True
+        reach: list[T.Type] = []
+        ref_pointees(pt, reach, set(), True)
+        for r in reach:
+            if isinstance(r, T.ErasedType):
+                return True
+        if types_overlap(held, reach):
+            return True
+    return False
+
+
+def view_may_receive(ty: T.DynType, place_ty: T.Type) -> bool:
+    """True if a reference into a place of type ``place_ty`` could be
+    handed to the erased value behind the view ``ty`` (phase 5f fixer,
+    decisions D-266): only as an argument of one of the interface's
+    view-callable methods (``ViewLayout.ref_params``), so one of their
+    parameter types must be able to point into it.  A method returning a
+    pointer to reference-holding memory, a parameter reaching a raw
+    pointer or an erased view, and an unknown layout answer True."""
+    lay = ty.iface.view_layout
+    if lay is None or lay.ref_returns:
+        return True
+    for pt in lay.ref_params:
+        if reaches_raw_ptr(pt):
+            return True
+        reach: list[T.Type] = []
+        ref_pointees(pt, reach, set(), True)
+        for r in reach:
+            if isinstance(r, T.ErasedType):
+                return True
+        if can_point_into(pt, place_ty, True, True):
+            return True
+    return False
+
+
 def ref_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], raw: bool = False,
                  store: bool = False) -> None:
     """Pointee types of every reference reachable in a value of type ``ty``
@@ -1045,14 +1098,52 @@ class _FnChecker:
                     stored.append(lid)
             if len(stored) == 0:
                 continue
+            if isinstance(aty, T.DynType):
+                # Behind a `dyn I` view only I's methods reach the erased
+                # memory, so only a holder type that can keep a reference
+                # passed to one of them can receive a store -- for outside
+                # memory too (phase 5f fixer, D-266): a `&mut File` beside
+                # a `dyn io.Writer` cannot land in a `Wrap { f: &mut File }`
+                # behind it, since Writer's methods take only `[]u8`.
+                kept: list[T.Type] = []
+                for ht in holders:
+                    if view_may_store(aty, ht):
+                        kept.append(ht)
+                holders = kept
+                # ...and only a loan on memory that a reference passed to
+                # one of them can point into is stored: a `[]u8` cannot
+                # point into a `u32` (memory owned through a raw pointer
+                # may hold anything, D-240).
+                passed: list[int] = []
+                for sl in stored:
+                    if self.is_ext(sl):
+                        passed.append(sl)
+                        continue
+                    lty = self.fn.place_type(self.loans[sl].place)
+                    if self.reaches_raw(lty) or view_may_receive(aty, lty):
+                        passed.append(sl)
+                own = self.held(h, a.place.local)
+                for sl in stored:
+                    if sl in own and sl not in passed:
+                        passed.append(sl)  # the view's own referent
+                stored = passed
             for tl in sorted(self.held(h, a.place.local)):
                 if self.is_ext(tl):
                     for sl in stored:
-                        if self.is_ext(sl) or self.any_can_point(holders, self.loans[sl].place):
+                        if self.is_ext(sl):
+                            if isinstance(aty, T.DynType) and len(holders) == 0:
+                                continue
+                            self.add_hold(h, SINK, sl)
+                        elif self.any_can_point(holders, self.loans[sl].place):
                             self.add_hold(h, SINK, sl)
                     continue
                 target = self.loans[tl].place
                 tty = self.fn.place_type(target)
+                if isinstance(aty, T.DynType) and not view_may_store(aty, tty):
+                    # Behind a `dyn I` view the callee reaches the memory
+                    # only through I's methods, and none of them takes a
+                    # reference this memory could hold (D-265).
+                    continue
                 # A place borrowed only shared cannot be written itself (no
                 # interior mutability): only memory it owns through a raw
                 # pointer or reaches through a `&mut` can receive a store
@@ -1073,14 +1164,45 @@ class _FnChecker:
                     elif shared_only:
                         if self.any_can_point(inner, self.loans[sl].place):
                             self.add_hold(h, target.local, sl)
-                    elif can_point_into(tty, self.fn.place_type(self.loans[sl].place), True, True):
+                    elif self.any_can_point([tty], self.loans[sl].place):
+                        # As for a shared target: a pointer reaches a place
+                        # inside a local only if its pointee type is part
+                        # of the local's type (D-245, D-265) -- a
+                        # `Stdout`'s `&StdioToken` cannot point into an
+                        # `i32` local.
                         self.add_hold(h, target.local, sl)
-                    elif T.contains_ref(tty) and self.reaches_raw(self.fn.place_type(self.loans[sl].place)):
+                    elif (T.contains_ref(tty) and self.reaches_raw(self.fn.place_type(self.loans[sl].place))
+                          and self.carriers_may_point(h, inst, sl, tty)):
                         # A reference of any type may point into memory the
-                        # loaned place owns through a raw pointer (D-240).
+                        # loaned place owns through a raw pointer (D-240) --
+                        # unless every argument carrying the loan reaches
+                        # only memory of types `tty` cannot point to (a
+                        # `[]u8` borrowed from a `linear dyn` cannot become
+                        # a `Stdout`'s `&StdioToken`; D-264).
                         self.add_hold(h, target.local, sl)
             for sl in stored:
                 self.add_hold(h, a.place.local, sl)
+
+    def carriers_may_point(self, h: dict[int, set[int]], inst: cir.Call, sl: int, tty: T.Type) -> bool:
+        """True if a reference derived from an argument of ``inst`` that
+        carries loan ``sl`` could be stored into memory of type ``tty``
+        (phase 5f, D-264): some carrier reaches raw-owned memory (any type
+        may live there), or ``tty`` can point into a type reachable through
+        a carrier (as ``can_point_into``)."""
+        for a in inst.args:
+            if isinstance(a, cir.Const):
+                continue
+            if sl not in self.operand_loans(h, a):
+                continue
+            aty = self.fn.operand_type(a)
+            if self.reaches_raw(aty):
+                return True
+            reach: list[T.Type] = []
+            ref_pointees(aty, reach, set(), True)
+            for pt in reach:
+                if can_point_into(tty, pt, True, True):
+                    return True
+        return False
 
     def ext_reachable(self, holders: list[T.Type], sl: int) -> bool:
         """True if memory of one of the ``holders`` types could hold a

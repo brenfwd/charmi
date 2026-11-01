@@ -5,13 +5,13 @@
 // erased to `linear dyn io.WriteCloser`, written through `write_all`, lent
 // to spec 3.5's `log_all` as a `dyn io.Writer` view, then closed.  Every box
 // is freed by the consuming call, through the allocator it came from: the
-// Gpa reports no live allocations at the end.
+// Gpa reports no live allocations at the end.  Output goes to
+// `env.stdout()` through 5e's `fmt` (phase 5f).
 
 import std.heap
 import std.io
 import std.mem
-
-extern "c" { fn printf(fmt: *u8, ...) i32 }
+import std.str.fmt
 
 const Job = interface {
     fn name(self: &Self) []u8
@@ -80,6 +80,7 @@ fn jobs(a: mem.Allocator) ?[3]linear dyn Job {
 const Memo = linear struct {
     buf: [32]u8,
     len: usize,
+
     pub fn write(self: &mut Memo, b: []u8) io.IoError!usize {
         var n: usize = 0
         for c in b {
@@ -93,11 +94,17 @@ const Memo = linear struct {
     }
     pub fn flush(self: &mut Memo) io.IoError!void { Ok({}) }
     pub fn close(self: Memo) io.IoError!void {
-        let Memo { buf, len } = self
-        let text = buf.slice(0, len) ?? return Err(io.IoError.Short)
-        unsafe { printf("closed after: %.*s\n".ptr, len.truncate(i32), text.ptr) }
+        let Memo { buf: _, len: _ } = self
         Ok({})
     }
+    pub fn text(self: &Memo) []u8 { self.buf.slice(0, self.len) ?? "" }
+}
+
+// `io.WriteCloser` plus a look at what was written: a boxed `Memo` is
+// erased to `linear dyn Notes`, which upcasts to a `dyn io.Writer` view.
+const Notes = interface {
+    io.WriteCloser
+    fn text(self: &Self) []u8
 }
 
 // Spec 3.5's `log_all`: works with any writer through a view.
@@ -106,41 +113,54 @@ fn log_all(w: dyn io.Writer, lines: [][]u8) io.IoError!void {
     w.flush()
 }
 
-fn memo(a: mem.Allocator) io.IoError!void {
+fn memo(a: mem.Allocator, o: dyn io.Writer) io.IoError!void {
     let b = match mem.Box(Memo).try_new(a, Memo { buf: [0u8] ** 32, len: 0 }) {
         Ok(b) => b,
         Err((_, m)) => return m.close(),
     }
-    var out = linear dyn io.WriteCloser(b)
+    var out = linear dyn Notes(b)
     let lines: [2][]u8 = ["b ", "c"]
     let wrote = match out.write_all("a ") {
         Ok(_) => log_all(dyn io.Writer(&mut out), &lines),
         Err(e) => Err(e),
     }
+    let shown = fmt("closed after: {}\n", .{out.text()}).write_to(o)
     out.close()?      // consumed on every path, error or not
-    wrote
+    wrote?
+    shown
 }
 
-pub fn main() void {
-    var gpa = match heap.Gpa.init(heap.page()) { Ok(g) => g, Err(_) => return }
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    var gpa = match heap.Gpa.init(heap.page()) {
+        Ok(g) => g,
+        Err(e) => {
+            env.finish()
+            return Err(e)
+        },
+    }
     match jobs(gpa.allocator()) {
         Some(all) => {
             var k: u32 = 0
             for j in all {
                 let n = j.name()   // borrows `j`: used up before `j` is consumed
-                unsafe { printf("%.*s: ".ptr, n.len.truncate(i32), n.ptr) }
+                let _ = fmt("{}: ", .{n}).write_to(w)
                 let r = if k == 1 { j.run() } else { j.run_twice() }
-                unsafe { printf("%u\n".ptr, r) }
+                let _ = fmt("{}\n", .{r}).write_to(w)
                 k = k +% 1
             }
         },
-        None => { unsafe { printf("out of memory\n".ptr) } },
+        None => { let _ = w.print("out of memory\n") },
     }
-    match memo(gpa.allocator()) { Ok(_) => {}, Err(_) => { unsafe { printf("io error\n".ptr) } } }
-    match gpa.deinit() {
-        Ok(_) => { unsafe { printf("live allocations: 0\n".ptr) } },
-        Err(heap.GpaError.Leaked(l)) => { unsafe { printf("live allocations: %zu\n".ptr, l.allocations) } },
+    match memo(gpa.allocator(), w) { Ok(_) => {}, Err(_) => { let _ = w.print("io error\n") } }
+    let live = match gpa.deinit() {
+        Ok(_) => 0,
+        Err(heap.GpaError.Leaked(l)) => l.allocations,
     }
+    let _ = fmt("live allocations: {}\n", .{live}).write_to(dyn io.Writer(&mut env.stdout()))
+    env.finish()
+    Ok({})
 }
 
 // expect-output:

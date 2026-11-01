@@ -55,7 +55,7 @@ def check_tests(path, text):
     if want is None:
         return "has `test` blocks but no `// expect-test-output:` block"
     for flags in VARIANTS:
-        proc = subprocess.run(COMPILER + ["test", path] + flags, cwd=ROOT, capture_output=True, text=True,
+        proc = subprocess.run(COMPILER + ["test", path] + flags, cwd=ROOT, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                               timeout=300)
         label = " ".join(flags) if flags else "-O0"
         if proc.returncode != 0:
@@ -78,7 +78,7 @@ def check_run(path):
         if err is not None:
             return err
     for flags in VARIANTS:
-        proc = subprocess.run(COMPILER + ["run", path] + flags, cwd=ROOT, capture_output=True, text=True,
+        proc = subprocess.run(COMPILER + ["run", path] + flags, cwd=ROOT, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                               timeout=300)
         label = " ".join(flags) if flags else "-O0"
         if proc.returncode != 0:
@@ -99,7 +99,7 @@ def package_env():
 def check_package(pkg_dir):
     want = expected_output(open(os.path.join(pkg_dir, "src", "main.charmi")).read())
     for flags in VARIANTS:
-        proc = subprocess.run(COMPILER + ["run"] + flags, cwd=pkg_dir, env=package_env(), capture_output=True,
+        proc = subprocess.run(COMPILER + ["run"] + flags, cwd=pkg_dir, env=package_env(), capture_output=True, stdin=subprocess.DEVNULL,
                               text=True, timeout=300)
         label = " ".join(flags) if flags else "-O0"
         if proc.returncode != 0:

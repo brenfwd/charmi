@@ -1,0 +1,156 @@
+// std.fs.path: byte-string path helpers (phase 5f, decisions D-258).
+// They slice their argument and allocate nothing, except `join`, whose
+// new `String` stores the allocator it is given.  Separators are `/`.
+
+import std.mem
+import std.mem.Allocator
+import std.str.Str
+import std.str.String
+import std.heap
+import std.testing
+
+// `p` without its trailing slashes (a lone "/" stays).
+fn trim_end_slashes(p: []u8) []u8 {
+    var n = p.len
+    while n > 1 {
+        let c = match p.get(n -% 1) { Some(c) => *c, None => break }
+        if c != b'/' { break }
+        n = n -% 1
+    }
+    p.slice(0, n) ?? p
+}
+
+// The index of the last `/` in `p`, if any.
+fn last_slash(p: []u8) ?usize {
+    var i = p.len
+    while i > 0 {
+        i = i -% 1
+        let c = match p.get(i) { Some(c) => *c, None => return None }
+        if c == b'/' { return Some(i) }
+    }
+    None
+}
+
+/// The last component of `p` ("c" for "a/b/c" and "a/b/c/"; "/" for "/").
+pub fn basename(p: []u8) []u8 {
+    let t = trim_end_slashes(p)
+    if mem.eql(u8, t, "/") { return t }
+    match last_slash(t) {
+        Some(i) => t.slice(i +% 1, t.len) ?? t,
+        None => t,
+    }
+}
+
+/// Everything before the last component ("a/b" for "a/b/c", "/" for "/a");
+/// None for a path with no directory part ("c", "", "/").
+pub fn dirname(p: []u8) ?[]u8 {
+    let t = trim_end_slashes(p)
+    if mem.eql(u8, t, "/") { return None }
+    let i = last_slash(t)?
+    if i == 0 { return Some(t.slice(0, 1) ?? t) }
+    let d = t.slice(0, i) ?? return None
+    Some(trim_end_slashes(d))
+}
+
+/// The extension of the last component without its dot ("gz" for
+/// "a.tar.gz"); None without one, or for a name that starts with its only
+/// dot (".bashrc").
+pub fn extension(p: []u8) ?[]u8 {
+    let b = basename(p)
+    var i = b.len
+    while i > 0 {
+        i = i -% 1
+        let c = match b.get(i) { Some(c) => *c, None => return None }
+        if c == b'.' {
+            if i == 0 { return None }
+            return b.slice(i +% 1, b.len)
+        }
+    }
+    None
+}
+
+/// `a` and `b` joined by one `/` (just `b` when it is absolute or `a` is
+/// empty), in a new `String` that stores `alloc`.  Both must be UTF-8.
+pub fn join(alloc: Allocator, a: []u8, b: []u8) !String {
+    let sa = Str.from_utf8(a)?
+    let sb = Str.from_utf8(b)?
+    var out = String.new(alloc)
+    let starts_abs = match b.get(0) { Some(c) => *c == b'/', None => false }
+    if a.len == 0 or starts_abs {
+        match out.push_str(sb) {
+            Ok(_) => return Ok(out),
+            Err(e) => {
+                out.deinit()
+                return Err(e)
+            },
+        }
+    }
+    let r1 = out.push_str(sa)
+    let ends = match a.get(a.len -% 1) { Some(c) => *c == b'/', None => false }
+    var r2 = r1
+    if r1.is_ok() and not ends {
+        r2 = out.push_str(Str.lit("/"))
+    }
+    var r3 = r2
+    if r2.is_ok() {
+        r3 = out.push_str(sb)
+    }
+    match r3 {
+        Ok(_) => Ok(out),
+        Err(e) => {
+            out.deinit()
+            Err(e)
+        },
+    }
+}
+
+test "basename" {
+    testing.expect_eq([]u8, "c", basename("a/b/c"))?
+    testing.expect_eq([]u8, "c", basename("a/b/c/"))?
+    testing.expect_eq([]u8, "c", basename("c"))?
+    testing.expect_eq([]u8, "/", basename("/"))?
+    testing.expect_eq([]u8, "", basename(""))?
+}
+
+test "dirname" {
+    testing.expect_eq([]u8, "a/b", testing.expect_some([]u8, dirname("a/b/c"))?)?
+    testing.expect_eq([]u8, "/", testing.expect_some([]u8, dirname("/a"))?)?
+    testing.expect_eq([]u8, "a", testing.expect_some([]u8, dirname("a//b"))?)?
+    testing.expect(dirname("c").is_none() and dirname("/").is_none() and dirname("").is_none())?
+}
+
+test "extension" {
+    testing.expect_eq([]u8, "gz", testing.expect_some([]u8, extension("x/a.tar.gz"))?)?
+    testing.expect(extension(".bashrc").is_none() and extension("Makefile").is_none())?
+    testing.expect_eq([]u8, "", testing.expect_some([]u8, extension("a."))?)?
+}
+
+// True if `r` is a string equal to `want`; the string is released.
+fn joined(r: join.Error!String, want: []u8) bool {
+    match r {
+        Ok(s) => {
+            let same = mem.eql(u8, s.as_bytes(), want)
+            s.deinit()
+            same
+        },
+        Err(_) => false,
+    }
+}
+
+test "join" {
+    let a = heap.page()
+    testing.expect(joined(join(a, "dir", "f.txt"), "dir/f.txt"))?
+    testing.expect(joined(join(a, "dir/", "f.txt"), "dir/f.txt"))?
+    testing.expect(joined(join(a, "dir", "/abs"), "/abs"))?
+    testing.expect(joined(join(a, "", "rel"), "rel"))?
+    let bad: [1]u8 = [255]
+    let r = join(a, &bad, "x")
+    let failed = match r {
+        Ok(s) => {
+            s.deinit()
+            false
+        },
+        Err(_) => true,
+    }
+    testing.expect(failed)?
+}

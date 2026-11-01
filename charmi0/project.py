@@ -91,6 +91,8 @@ class Manifest:
       ``[source] path`` (default empty), both relative to ``dir``;
     * ``main_stack``: ``[package] main-stack`` in bytes, the main thread's
       stack bound (None: not given; ``--main-stack`` wins; D-131);
+    * ``leak_check``: ``[build] leak_check`` (None: not given;
+      ``--leak-check`` wins; phase 5f, D-255);
     * ``source``: the file's text, for spans.
     """
 
@@ -105,6 +107,7 @@ class Manifest:
         self.roots: list[str] = list(DEFAULT_ROOTS)
         self.path_entries: list[str] = []
         self.main_stack: int | None = None
+        self.leak_check: bool | None = None
 
 
 # The largest stack size `--main-stack` / `[package] main-stack` accept.
@@ -249,7 +252,9 @@ def read_manifest(path: str, diags: Diagnostics) -> Manifest | None:
             read_package_table(m, value, diags)
         elif key == "source" and isinstance(value, dict):
             read_source_table(m, value, diags)
-        elif key == "package" or key == "source":
+        elif key == "build" and isinstance(value, dict):
+            read_build_table(m, value, diags)
+        elif key == "package" or key == "source" or key == "build":
             diags.error("D004", f"`{key}` in `{path}` must be a table (`[{key}]`)",
                         key_span(src, "", key), label="not a table")
         else:
@@ -333,6 +338,21 @@ def read_package_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
             m.main_stack = size
         else:
             diags.note(f"`package.{key}` in `{m.path}` is ignored", key_span(m.source, "package", key))
+
+
+def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
+    """``[build]`` (phase 5f, D-255): ``leak_check = true|false``."""
+    for key in table:
+        value = table[key]
+        if key == "leak_check":
+            if not isinstance(value, bool):
+                diags.error("D004", f"`build.leak_check` in `{m.path}` must be `true` or `false`",
+                            key_span(m.source, "build", key), label="not a boolean",
+                            help="write `leak_check = true` (decisions D-255)")
+                continue
+            m.leak_check = value
+        else:
+            diags.note(f"`build.{key}` in `{m.path}` is ignored", key_span(m.source, "build", key))
 
 
 def read_source_table(m: Manifest, table: dict, diags: Diagnostics) -> None:

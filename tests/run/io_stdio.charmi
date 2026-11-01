@@ -1,0 +1,153 @@
+// std.io's concrete readers and writers (phase 5f, decisions D-257): stdin
+// read line by line through a `BufReader(Stdin, 4)` with `read_until`
+// until the end; a `BufWriter(Counter, 8)` over a counting writer passes
+// 50 bytes in at most ceil(50 / 8) + 1 inner writes and is closed (linear:
+// the flush cannot be forgotten); `io.copy` from a byte reader into
+// stdout; a `dyn Writer` over `Stdout`; and a `Box(File)` erased to
+// `linear dyn io.WriteCloser`, closed through the table.
+// run-stdin:
+// first line
+// second
+// no newline at the end
+// expect-output:
+// line 1: 11 bytes
+// line 2: 7 bytes
+// line 3: 22 bytes
+// end of input after 3 lines
+// 50 bytes in 7 inner writes (at most 8), 1 flush
+// copied by io.copy
+// 18 bytes copied
+// through a dyn Writer
+// boxed file: 7 bytes
+import std.io
+import std.io.IoError
+import std.io.Writer
+import std.fs.File
+import std.mem
+import std.mem.Box
+import std.collections.List
+import std.str.fmt
+import std.str.StrBuf
+import std.process
+
+// Counts the calls of its `write` (and keeps no bytes).
+const Counter = struct {
+    writes: u32,
+    bytes: usize,
+    flushes: u32,
+
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        self.writes = self.writes +% 1
+        self.bytes = self.bytes +% buf.len
+        Ok(buf.len)
+    }
+
+    pub fn flush(self: &mut Self) IoError!void {
+        self.flushes = self.flushes +% 1
+        Ok({})
+    }
+}
+
+// Reads from bytes it holds inline, 5 per call.  (A reader holding a `[]u8`
+// field could store the `buf` it is given there, as far as the borrow
+// checker knows, so `io.copy` would see its buffer still borrowed in the
+// next iteration: B001.)
+const Bytes = struct {
+    data: [18]u8,
+    pos: usize,
+
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
+        let all: []u8 = &self.data
+        let rest = all.slice(self.pos, all.len) ?? return Ok(0)
+        let n = rest.len.min(buf.len).min(5)
+        let src = rest.slice(0, n) ?? return Ok(0)
+        let dst = buf.slice_mut(0, n) ?? return Ok(0)
+        match mem.copy(u8, dst, src) { Ok(_) => {}, Err(_) => return Err(IoError.Short) }
+        self.pos = self.pos +% n
+        Ok(n)
+    }
+}
+
+fn lines(env: &Env, w: dyn Writer) !void {
+    var input = env.stdin()
+    var r = io.BufReader(io.Stdin, 4).init(&mut input)
+    var line = List(u8).init(env.allocator())
+    let res = each(&mut r, &mut line, w)
+    line.deinit()
+    let n = res?
+    fmt("end of input after {} lines\n", .{n}).write_to(w)?
+    Ok({})
+}
+
+fn each(r: &mut io.BufReader(io.Stdin, 4), line: &mut List(u8), w: dyn Writer) !u32 {
+    var k: u32 = 0
+    loop {
+        line.clear()
+        let n = r.read_until(b'\n', line)?
+        if n == 0 { return Ok(k) }
+        k = k +% 1
+        fmt("line {}: {} bytes\n", .{k, n}).write_to(w)?
+    }
+}
+
+fn buffered(w: dyn Writer) IoError!void {
+    var c = Counter { writes: 0, bytes: 0, flushes: 0 }
+    var bw = io.BufWriter(Counter, 8).init(&mut c)
+    var r: IoError!void = Ok({})
+    var i: u32 = 0
+    while i < 10 and r.is_ok() {
+        r = Writer.write_all(&mut bw, "abcde")       // 10 x 5 = 50 bytes
+        i += 1
+    }
+    let closed = bw.close()
+    r?
+    closed?
+    fmt("{} bytes in {} inner writes (at most {}), {} flush\n", .{c.bytes, c.writes, 50 / 8 + 2, c.flushes})
+        .write_to(w)
+}
+
+fn copied(env: &Env) IoError!void {
+    var src = Bytes { data: *"copied by io.copy\n", pos: 0 }
+    var out = env.stdout()
+    var buf: [3]u8 = [0u8] ** 3
+    let n = io.copy(Bytes, io.Stdout, &mut src, &mut out, &mut buf)?
+    fmt("{} bytes copied\n", .{n}).write_to(dyn Writer(&mut out))
+}
+
+fn boxed(env: &Env, w: dyn Writer) !void {
+    var pb = StrBuf(80).new()
+    let _ = fmt("/tmp/charmi-io-stdio-box-{}.txt", .{process.id()}).write_to(dyn Writer(&mut pb))
+    let path = pb.as_str().bytes()
+    let f = File.create(env.fs(), path)?
+    let b = match Box(File).try_new(env.allocator(), f) {
+        Ok(b) => b,
+        Err((e, f)) => {
+            f.close()?
+            return Err(e)
+        },
+    }
+    var wc = linear dyn io.WriteCloser(b)
+    let r = wc.write_all("closed\n")
+    wc.close()?
+    r?
+    let size = env.fs().stat(path)?.size()
+    env.fs().remove_file(path)?
+    fmt("boxed file: {} bytes\n", .{size}).write_to(w)?
+    Ok({})
+}
+
+fn run(env: &Env) !void {
+    var o = env.stdout()
+    let w = dyn Writer(&mut o)
+    lines(env, w)?
+    buffered(w)?
+    copied(env)?
+    w.write_all("through a dyn Writer\n")?
+    boxed(env, w)
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}
