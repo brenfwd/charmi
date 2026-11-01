@@ -302,13 +302,14 @@ ERROR_CODES: dict[str, str] = {
     "D003": "program exceeds a compiler implementation limit (nesting too deep, value too large to track)",
     "D004": "invalid `charmi.toml`",
     "D005": "the standard library does not support this target yet",
+    "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }
 
 # Codes reported as warnings (``Diagnostics.warning``); every other code is
 # an error.  Warnings never fail a build and do not count towards MAX_ERRORS
 # (decisions D-106).
-WARNING_CODES: set[str] = {"N013", "M005"}
+WARNING_CODES: set[str] = {"N013", "M005", "W001"}
 
 MAX_ERRORS = 50
 
@@ -398,6 +399,7 @@ class Diagnostics:
             severity="warning",
         )
         d.precheck = self.precheck_depth > 0
+        link_expansion(d)
         self.items.append(d)
         return d
 

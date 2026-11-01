@@ -422,6 +422,7 @@ Safe code cannot panic, trap, or invoke undefined behavior. Every operation that
 - `expr?` propagates `Err` to the caller, converting via an inferred-set widening. `try expr` is an alias.
 - `opt ?? alt` unwraps an `Option`. With `opt: ?T` it is the payload when `opt` is `Some`; only otherwise is `alt` evaluated, and `alt` must be a `T`, a `?T` (the result is then a `?T`, so `a ?? b ?? c` chains), or diverge (`?? return Err(e)`, `?? break`, `?? continue`). Because `alt` is evaluated lazily it never creates a linear value that would have to be dropped, which is why there is no eager `unwrap_or(v)`; `opt` is moved if `T` is linear. `??` applies to `?T` only: on `E!T` it is a type error, since it would discard the error (errors may carry linear payloads, 4.7). `??` is a single token, so applying `?` twice is written `(x?)?`.
 - Errors are values, so they may carry linear payloads (section 4.7).
+- **Unused results (`W001`).** A free `E!T` value in statement position is warning `W001` ("this `E!T` is never used"; help: handle it with `?` or `match`, or discard it with `_ = e`), so a bare `xs.push(1)` cannot lose its `AllocError` silently. It is reported at the value: for a statement-position `if`, `match` or block whose branches end in `E!T` values, at each such tail, not at the whole statement. Written `_ = e` or `let _ = e`, handled with `?` or `match`, it is silent; so is a `?T` (no error is lost), a linear `E!T` (that is `L006`, 4.2, and never also `W001`), and the call of an `errdefer` (its result is discarded by design, 4.6). The code a macro made is reported where it expands (6.4). Each span is reported once, however many instances of a generic function, unrollings of a comptime `for` or exits of a `defer` body check it; an untaken `comptime if` branch reports nothing. A warning never fails a build.
 
 ### 5.2 Integer arithmetic
 
@@ -817,6 +818,8 @@ charmi/
 
 Errors have a code, a primary span, optional secondary spans with labels, and a help line. Format like `rustc`: file:line:col, source excerpt with carets. Linearity errors name the value, where it was created, and the path on which it escapes. The test harness matches on error code and line.
 
+Warnings have a code too and render as `warning[CODE]`; they never fail a build and do not count towards the error limit. The warning codes are `N013` (a module shadowed by an earlier source root, 7.6), `M005` (a macro call with a brace argument used as a value in comptime code, 6.4) and `W001` (an unused `E!T` in statement position, 5.1).
+
 ### 8.6 Bootstrapping plan
 
 1. `charmi0` compiles the full language and std.
@@ -1143,7 +1146,7 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 Runs after Phase 5. Removes the owner/worker split that `?` forces today in any function owning a live linear value (4.7).
 
 - [x] `errdefer <call>`: an explicit call that runs only on the error exits of its scope (`?`, `return Err(..)`), counted by the linearity checker as the consumption of the values it names on those paths; normal exits still consume them explicitly. Rules for moves out of the named values, loops, nesting with `defer` (`L010`), hand-back errors (`try_push`) and inferred error sets, with codes recorded in `docs/decisions.md`.
-- [ ] An unused free `E!T` in statement position is warning `W001` unless written `_ = e`, so a bare `xs.push(1)` cannot ignore `AllocError` silently.
+- [x] An unused free `E!T` in statement position is warning `W001` unless written `_ = e`, so a bare `xs.push(1)` cannot ignore `AllocError` silently.
 - [x] Standard library and `examples/` simplified where the split existed only for `?`; run and reject tests; language-server and VS Code grammar support.
 
 ### Phase 5.1c: `@satisfies` and variadic `fmt`
