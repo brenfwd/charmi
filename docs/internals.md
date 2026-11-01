@@ -2710,24 +2710,53 @@ parallel, prints a summary, and exits non-zero on any failure. Options:
 `-k SUBSTR` to filter, `-v` for details, `--unit` to also run unit tests,
 `--variants "-O2;-Os;-g"` to build every run test once per set of extra
 build flags, each of which must print the expected output (D-098).
-`./ci.sh` runs everything (`uv run python tests/run_tests.py --unit`, then
-the run and test-block tests again at `-O2`, `-Os`, `-g`, `-O2 -g`, `-Os
--g`, then `uv run charmi0 test std` and `uv run charmi0 test std -O2 -g`,
-then `examples/check.py`, which builds each example at `-O0`, `-O2`, `-Os`,
-`-g` and `-O2 -g`, and runs `charmi0 test` on each example with `test`
-blocks at those levels, which must exit 0 and print its `// expect-test-output:`
-block; then `tests/run_lsp.py` and the VS Code extension tests).  The
-stages are independent and run concurrently, each into its own log; ci.sh
-prints the logs in that fixed order, then a PASS/FAIL table, and exits
-with the first failing stage's status.  `--unit` and `tests/run_lsp.py`
-run each unittest module as its own process (`CHARMI_UNIT_JOBS`,
-`CHARMI_LSP_JOBS`, default min(8, CPUs/2), longest first by the measured
-`UNIT_WEIGHTS` / `LSP_WEIGHTS`, one TMPDIR each; the `SPLIT_MODULES` one
-process per class or test method) and print unittest's summary for the
-whole run; the corpus-wide tests (`TrapAuditTests.test_every_program`,
-the LSP `PipelineTest` corpus tests) check their programs in
-`CHARMI_TEST_PROCS` worker processes (`tests/procs.py`, default 4) with
-their subtests and assertions unchanged; `examples/check.py` checks
+`--also-variants "-O2;-Os;-g"` to build every run/test case with those
+flag sets too, from the front end of its default build, reported as a
+second list with its own count (what a separate `-k run/ -k test/
+--variants` run reports).  With several flag sets a case is compiled once:
+`charmi0 build|test FILE --variants "FLAGS;FLAGS..." -o DIR` runs the
+front end (parse through the CIR checkers, `driver.compile_front`) once
+and the back end per set (`driver.compile_variant`: codegen, stack check,
+link, on copies of the result and the diagnostics), writing `DIR/K.stdout`,
+`DIR/K.stderr`, `DIR/K.status` (last, by rename) and the executable
+`DIR/K/<stem>`: exactly what a compile with only set K's flags prints and
+exits with; `tests/unit/test_variants.py` checks over the corpus that the
+back end leaves the CIR, HIR and call graph unchanged at every set (only
+the layout memos of `types`, recomputed and compared, may be filled in)
+and that each set's output equals its own compile's
+(`--no-shared-front-end` compiles every set separately).  The compiles are
+forked from a server process that imported charmi0 and llvmlite once
+(`tests/forkserver.py`; `examples/check.py` uses it too): each child runs
+`charmi0.__main__.main(argv)` as `python -m charmi0 ARGV` would, in its
+own process group, with its own working directory, `/dev/null` as input
+and its output in files, and is killed with its process group at the
+compile timeout (with several flag sets: the timeout times their number).
+Without `os.fork`, with `--no-fork`, `--compiler CMD` or
+`CHARMI_NO_FORKSERVER=1`, every compile is a `python -m charmi0` process.
+`./ci.sh` (the full tier, before every commit) runs everything (`uv run
+python tests/run_tests.py --unit --also-variants "-O2;-Os;-g;-O2 -g;-Os
+-g"`: the corpus, the run and test-block tests at those flag sets, and
+tests/unit; then `uv run charmi0 test std` and `uv run charmi0 test std -O2
+-g`, then `examples/check.py`, which builds each example at `-O0`, `-O2`,
+`-Os`, `-g` and `-O2 -g` (one front end per example), and runs `charmi0
+test` on each example with `test` blocks at those levels, which must exit
+0 and print its `// expect-test-output:` block; then `tests/run_lsp.py` and
+the VS Code extension tests).  The stages are independent and run
+concurrently, each into its own log; ci.sh prints the logs in that fixed
+order, then a PASS/FAIL table, and exits with the first failing stage's
+status.  `./ci.sh --quick` (the inner loop, about a minute) runs the
+corpus at `-O0`, tests/unit with `CHARMI_QUICK=1` -- which skips the tests
+marked `@corpus_wide` or `@performance` (`tests/procs.py`) -- and `charmi0
+test std`, and says that it is the quick tier.  `--unit` and
+`tests/run_lsp.py` run each unittest module as its own process
+(`CHARMI_UNIT_JOBS`, `CHARMI_LSP_JOBS`, default min(8, CPUs/2), longest
+first by the measured `UNIT_WEIGHTS` / `LSP_WEIGHTS`, one TMPDIR each; the
+`SPLIT_MODULES` one process per class or test method) and print
+unittest's summary for the whole run; the corpus-wide tests
+(`TrapAuditTests`, `test_lower`'s corpus test, `test_variants`, the LSP
+`PipelineCorpusTest`, whose two tests share one analysis per file) check
+their programs in `CHARMI_TEST_PROCS` worker processes (`tests/procs.py`,
+default 4) with their subtests and assertions unchanged; `examples/check.py` checks
 `CHARMI_EXAMPLES_JOBS` examples at a time.
 `CHARMI_CI_JOBS` (default: the CPU count) scales all of it down.  Timing
 assertions in the unit and LSP tests measure CPU time (`time.process_time`,

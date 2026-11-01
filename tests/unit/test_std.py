@@ -23,6 +23,7 @@ import tempfile
 import unittest
 
 from charmi0 import project
+from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -167,6 +168,7 @@ class StdCompileTests(unittest.TestCase):
             ll.append(re.sub(r"%[\w.\"]+", "%v", calls[0]))
         self.assertEqual(ll[0], ll[1])
 
+    @performance
     def test_import_budget(self):
         hello = os.path.join(self.tmp.name, "hello.charmi")
         with open(hello, "w", encoding="utf-8") as f:

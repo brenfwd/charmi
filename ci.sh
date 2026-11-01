@@ -1,7 +1,30 @@
 #!/bin/sh
-# Full charmi0 test suite: tests/run + tests/reject + tests/test corpus,
-# tests/unit and the standard library's tests, then the tooling tests.
-# Extra arguments go to tests/run_tests.py (e.g. ./ci.sh -k reject/ -v).
+# The charmi0 test suite, in two tiers:
+#
+#   ./ci.sh            the FULL tier -- run it before every commit: the
+#                      tests/run + tests/reject + tests/test corpus at -O0,
+#                      every run/test case again at -O2, -Os, -g, -O2 -g and
+#                      -Os -g, tests/unit, the standard library's tests at
+#                      -O0 and at -O2 -g, the examples, then the tooling
+#                      tests (language server, VS Code extension).
+#   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
+#                      the corpus at -O0, tests/unit without the corpus-wide
+#                      and performance tests (tests/procs.py's `corpus_wide`
+#                      and `performance`, skipped under CHARMI_QUICK=1), and
+#                      std's tests at -O0.  No variants, examples or tooling.
+#                      It says so at its start and in its last line.
+#
+# Extra arguments go to tests/run_tests.py (e.g. ./ci.sh -k reject/ -v,
+# ./ci.sh --quick -k run/).
+#
+# The corpus and its variants share one stage: each run/test case is
+# compiled once with every flag set (`charmi0 build|test --variants`: one
+# front end, a back end per set; tests/unit/test_variants.py checks that
+# the back end leaves the front end's output unchanged), and the variants
+# are reported as their own list with their own count after the corpus
+# (tests/run_tests.py --also-variants).  The compiles are forked from a
+# server process that already imported charmi0 and llvmlite
+# (tests/forkserver.py), so each compile still runs in its own process.
 #
 # The stages are independent, so they run concurrently, each with its output
 # in its own log; the logs are printed whole, one stage after another in the
@@ -11,22 +34,34 @@
 # earlier one fails.
 #
 # CHARMI_CI_JOBS (default: the CPU count) scales the parallelism: the corpus
-# and the variant runs get CHARMI_CI_JOBS/2 compiler jobs each (-j; a -j in
-# the extra arguments wins), the tests/unit shards (which run alongside the
+# (with its variants) gets CHARMI_CI_JOBS compiler jobs (-j; a -j in the
+# extra arguments wins), the tests/unit shards (which run alongside the
 # corpus) and the tests/lsp shards CHARMI_CI_JOBS/2 processes each, at most
 # 8 (CHARMI_UNIT_JOBS, CHARMI_LSP_JOBS), and examples/check.py
 # CHARMI_CI_JOBS/4 (CHARMI_EXAMPLES_JOBS), unless those are set; the
 # corpus-wide unit tests use CHARMI_TEST_PROCS workers each (tests/procs.py,
 # default 4).  CHARMI_CI_JOBS=1 runs one stage at a time, one job each (set
 # CHARMI_TEST_PROCS=1 too for a fully serial run).  At the default on 16
-# cores the whole run peaks at about 3.3 GB of memory (measured 2026-10-31,
-# against 1 GB for the old serial ci.sh), well inside CLAUDE.md's 8 GB cap.
+# cores the full tier peaks at about 3 GB of memory (cgroup peak, measured
+# 2026-11-01), well inside CLAUDE.md's 8 GB cap.
 #
 # Tooling (docs/lsp.md): the language server tests, and the VS Code
 # extension tests (grammar scope assertions and snapshots, grammar/lexer
 # cross-check, type check, bundle, client tests) when Bun is installed.
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
+
+quick=""
+if [ "${1:-}" = "--quick" ]; then
+    quick=1
+    shift
+fi
+if [ -n "$quick" ]; then
+    echo "ci.sh: QUICK TIER (--quick): corpus at -O0, tests/unit without the corpus-wide and performance tests," \
+        "std at -O0; run the full ./ci.sh before every commit"
+    CHARMI_QUICK=1
+    export CHARMI_QUICK
+fi
 
 jobs=${CHARMI_CI_JOBS:-$(nproc 2>/dev/null || echo 4)}
 case $jobs in
@@ -97,17 +132,24 @@ start() {
     fi
 }
 
-start corpus "corpus + unit" uv run python tests/run_tests.py --unit -j "$half" "$@"
-# Every run test again at -O2 and -Os and with DWARF (-g): each build must
-# print exactly what the default -O0 build prints (decisions D-098).
-start variants "run variants" \
-    uv run python tests/run_tests.py -k run/ -k test/ --variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$half" "$@"
-# The standard library's own `test` blocks (phase 5a, decisions D-217).
-start std "std -O0" uv run charmi0 test std
-start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
-start examples "examples" uv run python examples/check.py
+if [ -n "$quick" ]; then
+    start corpus "corpus + unit (quick)" uv run python tests/run_tests.py --unit -j "$jobs" "$@"
+    start std "std -O0" uv run charmi0 test std
+else
+    # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
+    # each build must print exactly what the default -O0 build prints
+    # (decisions D-098); from the same front end as that build.
+    start corpus "corpus + variants + unit" \
+        uv run python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
+    # The standard library's own `test` blocks (phase 5a, decisions D-217).
+    start std "std -O0" uv run charmi0 test std
+    start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
+    start examples "examples" uv run python examples/check.py
+fi
 
-if [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
+if [ -n "$quick" ]; then
+    :
+elif [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
     echo "ci.sh: CHARMI_CI_SKIP_TOOLING is set; skipping the tooling tests" >&2
 else
     start lsp "lsp" uv run python tests/run_lsp.py
@@ -130,10 +172,14 @@ for name in $stages; do
 done
 
 echo
-echo "ci.sh stage          result  seconds"
+echo "ci.sh stage                result  seconds"
 for name in $stages; do
     rc=$(cat "$logs/$name.rc" 2>/dev/null || echo 2)
     if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
-    printf '  %-18s %-7s %s\n' "$(cat "$logs/$name.label")" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
+    printf '  %-24s %-7s %s\n' "$(cat "$logs/$name.label")" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
 done
+if [ -n "$quick" ]; then
+    echo "ci.sh: that was the QUICK tier; the full ./ci.sh (variants, corpus-wide and performance tests, examples," \
+        "tooling) runs before every commit"
+fi
 exit "$status"

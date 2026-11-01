@@ -20,6 +20,7 @@ from charmi0 import cir, codegen, hir, lower, parser, reflect, resolve, sema
 from charmi0 import comptime as CT
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -474,6 +475,7 @@ class DeterminismTests(unittest.TestCase):
             self.assertNotIn("#", "".join(line for line in ir0.splitlines() if "Field" in line))
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     """A `comptime for` over a 1,000-field struct with a 3-statement body,
     instantiated 10 times, checks in under 5 s (decisions D-156; CPU time

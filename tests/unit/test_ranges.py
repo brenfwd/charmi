@@ -27,6 +27,7 @@ from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
 
 from tests.unit.test_phase2b import fn_named
+from tests.procs import performance  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -1053,6 +1054,7 @@ def nested_function(depth: int, lines: int) -> str:
 PERF_LIMIT = 10.0
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     def test_a_5000_line_function_checks_quickly(self):
         # CPU time of this process (robust against a loaded machine).  The

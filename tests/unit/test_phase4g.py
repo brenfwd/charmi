@@ -16,6 +16,7 @@ import unittest
 from charmi0 import hir, parser, resolve, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -281,6 +282,7 @@ class DefinitionCheckTests(unittest.TestCase):
         self.assertTrue(c.opaque_proves(need.self_param, need, has))
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     def test_50_interfaces_50_types_20_members(self):
         # 50 interfaces x 50 types, tables of up to 20 members through

@@ -45,6 +45,7 @@ that needs them, so ``codegen``/``link`` can be used (and tested) without them.
 
 from __future__ import annotations
 
+import copy
 import gc
 import os
 import shlex
@@ -497,6 +498,102 @@ def tune_collector() -> None:
     """Collect less often while compiling (``GC_THRESHOLD``); only the
     Python bootstrap has a collector to tune."""
     gc.set_threshold(GC_THRESHOLD, 50, 100)
+
+
+# ---------------------------------------------------------------------------
+# One front end, several back ends (``charmi0 build --variants``)
+#
+# Nothing before codegen reads the build flags (``opt_level``, ``debug``,
+# ``output``, ``emit_llvm_path``), and codegen, the stack check and the
+# linker only read the CIR (tests/unit/test_variants.py checks that the
+# program is unchanged by codegen at every flag set), so the program can
+# be checked once and generated once per flag set.  Each variant gets its
+# own copies of the ``Result`` and of the diagnostics, so what it reports
+# (and its exit status) is exactly what a compile with only its flags gives.
+
+
+class Variant:
+    """The build flags of one back end: ``opt_level``, ``debug``, the
+    executable ``output`` (None: stop after the object file) and
+    ``emit_llvm_path``."""
+
+    def __init__(self, opt_level: object = 0, debug: bool = False, output: str | None = None,
+                 emit_llvm_path: str | None = None):
+        self.opt_level = opt_level
+        self.debug = debug
+        self.output = output
+        self.emit_llvm_path = emit_llvm_path
+
+
+class FrontEnd:
+    """What ``compile_front`` produced: the ``Result`` and ``Diagnostics``
+    so far, ``opts``, and ``ok`` (the CIR checkers passed: the back end
+    runs)."""
+
+    def __init__(self, res: Result, opts: Options, diags: Diagnostics, ok: bool):
+        self.res = res
+        self.opts = opts
+        self.diags = diags
+        self.ok = ok
+
+
+def compile_front(path: str, opts: Options, diags: Diagnostics) -> FrontEnd:
+    """The stages of ``compile_file`` up to and including the CIR checkers
+    (``opts.check_only`` is ignored); ``compile_variant`` adds a back end."""
+    front_opts = copy.copy(opts)
+    front_opts.check_only = True
+    old_limit = sys.getrecursionlimit()
+    if old_limit < RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
+    old_gc = gc.get_threshold()
+    tune_collector()
+    try:
+        res = compile_file_stages(path, front_opts, diags)
+    finally:
+        sys.setrecursionlimit(old_limit)
+        gc.set_threshold(old_gc[0], old_gc[1], old_gc[2])
+    ok = res.ok
+    res.ok = False
+    return FrontEnd(res, opts, diags, ok)
+
+
+def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
+    """``compile_file(path, opts with v's flags)`` given its front end:
+    the back end (codegen, stack, link) on a copy of the front end's result
+    and diagnostics.  The front end is left as it was, for the next
+    variant."""
+    opts = copy.copy(front.opts)
+    opts.check_only = False
+    opts.opt_level = v.opt_level
+    opts.debug = v.debug
+    opts.output = v.output
+    opts.emit_llvm_path = v.emit_llvm_path
+    diags = copy.copy(front.diags)
+    diags.items = list(front.diags.items)
+    diags.instance_seen = dict(front.diags.instance_seen)
+    res = copy.copy(front.res)
+    res.ok = False
+    res.ir_text = None
+    res.object_code = None
+    res.exe_path = None
+    res.frame_sizes = {}
+    res.main_stack = codegen.DEFAULT_MAIN_STACK
+    res.main_stack_how = "of the main thread's default stack"
+    res.stack_bound = 0
+    if not front.ok:
+        return res, diags
+    old_limit = sys.getrecursionlimit()
+    if old_limit < RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
+    old_gc = gc.get_threshold()
+    tune_collector()
+    try:
+        finish_backend(res, opts, diags)
+    finally:
+        sys.setrecursionlimit(old_limit)
+        gc.set_threshold(old_gc[0], old_gc[1], old_gc[2])
+    write_depfile(res, opts, diags)
+    return res, diags
 
 
 def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:

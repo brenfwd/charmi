@@ -6,6 +6,7 @@ import unittest
 
 from charmi0.diagnostics import Diagnostics, SourceFile, TooManyErrors
 from charmi0.lexer import KEYWORDS, Token, lex, relex_group
+from tests.procs import performance  # noqa: E402
 
 
 def lex_text(text: str) -> tuple[list[Token], Diagnostics]:
@@ -532,6 +533,7 @@ class RawGroupTests(unittest.TestCase):
         self.assertEqual(g.kind, "group")
         self.assertEqual(sum(1 for t in g.value if t.text == "{"), n)  # plain braces inside, counted
 
+    @performance
     def test_megabyte_group_lexes_in_linear_time(self):
         import time
         body = "a + (b, c) [1] { x } " * 50000  # about 1 MB

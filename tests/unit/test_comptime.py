@@ -19,6 +19,7 @@ from charmi0 import comptime as CT
 from charmi0 import driver, hir, parser, resolve, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile, Span
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -471,6 +472,7 @@ fn use() usize { zeros(3).len +% zeros(7).len +% NAMES[1].len +% (PS[1].x as usi
         self.assertEqual(ir0, ir1)
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     """Bounds recorded in decisions D-141 (CPU time of this process, the
     fastest of up to three runs, robust on a loaded machine)."""

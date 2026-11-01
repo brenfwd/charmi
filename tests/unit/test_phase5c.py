@@ -18,6 +18,7 @@ import unittest
 from charmi0 import ast, comptime, driver, parser, reflect
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUN_TESTS = ["linear_dyn_basic.charmi", "linear_dyn_containers.charmi", "linear_dyn_views.charmi",
@@ -342,6 +343,7 @@ pub fn main() void {}
         self.assertEqual(self.check(text), ["L001"])
 
 
+@performance
 class PerformanceTests(Tmp):
     def test_many_conversions(self):
         # 100 types, one 10-member interface with 2 consuming members, 1,000

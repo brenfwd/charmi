@@ -735,12 +735,22 @@ def select(cases: list[TestCase], filters: list[str]) -> list[TestCase]:
 class Options:
     def __init__(self) -> None:
         self.compiler: list[str] = [sys.executable, "-m", "charmi0"]
+        # Forked compiles (tests/forkserver.py) when ``compiler`` is the
+        # default; None: a ``compiler`` process per compile.
+        self.server: object = None
+        self.server_tmp = ""  # where the forked compiles' output files go
         self.compile_timeout = DEFAULT_COMPILE_TIMEOUT
         self.run_timeout = DEFAULT_RUN_TIMEOUT
         self.verbose = False
         self.lint_only = False
         # Extra `build` flags per build of a run test (``--variants``).
         self.variants: list[list[str]] = [[]]
+        # ``--also-variants``: flag sets each run/test case is also built
+        # with, from the same front end as its default build, reported as a
+        # second list of results (what a ``--variants`` run of them prints).
+        self.also_variants: list[list[str]] = []
+        # ``--no-shared-front-end``: a compile per flag set, as before.
+        self.share_front_end = True
 
 
 class Result:
@@ -783,6 +793,21 @@ def compiler_env() -> dict[str, str]:
 
 
 COMPILER_ENV = compiler_env()
+
+
+def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str) -> ProcResult:
+    """``opts.compiler ARGS`` in ``cwd``: forked from the compile server
+    when there is one (the same output and exit status), else a process."""
+    if opts.server is None:
+        return run_process(opts.compiler + args, timeout, cwd)
+    out = opts.server.run(args, cwd, timeout, opts.server_tmp)  # type: ignore[attr-defined]
+    res = ProcResult()
+    res.returncode = out.returncode
+    res.timed_out = out.timed_out
+    res.start_error = out.start_error
+    res.stdout = out.stdout
+    res.stderr = out.stderr
+    return res
 
 
 def run_process(argv: list[str], timeout: float, cwd: str, stdin: str | None = None,
@@ -888,46 +913,161 @@ def load_case(case: TestCase) -> CaseSpec:
 
 
 def run_case(case: TestCase, opts: Options) -> Result:
+    return run_case_also(case, opts)[0]
+
+
+def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
+    """The result of ``case``, and for a run/test case with
+    ``opts.also_variants`` its result over those flag sets (else None)."""
+    also = (case.kind == "run" or case.kind == "test") and len(opts.also_variants) > 0
     if case.path == "":
-        return Result(case, TEST_BUG, f"cannot read the {MANIFEST_NAME} of this package test")
+        r = Result(case, TEST_BUG, f"cannot read the {MANIFEST_NAME} of this package test")
+        return r, (r if also else None)
     if case.multi and not os.path.isfile(case.path):
-        return Result(case, TEST_BUG, f"the entry module {case.entry} of this package test does not exist")
+        r = Result(case, TEST_BUG, f"the entry module {case.entry} of this package test does not exist")
+        return r, (r if also else None)
     try:
         spec = load_case(case)
     except OSError as e:
-        return Result(case, TEST_BUG, f"cannot read test file: {e}")
+        r = Result(case, TEST_BUG, f"cannot read test file: {e}")
+        return r, (r if also else None)
     if len(spec.problems) > 0:
-        return Result(case, TEST_BUG, "\n".join(spec.problems))
+        r = Result(case, TEST_BUG, "\n".join(spec.problems))
+        return r, (r if also else None)
     if opts.lint_only:
-        return Result(case, PASS, "headers ok")
+        r = Result(case, PASS, "headers ok")
+        return r, (r if also else None)
     if case.kind == "run" or case.kind == "test":
-        return run_run_test(case, spec, opts)
-    return run_reject_test(case, spec, opts)
+        if not also:
+            return run_run_test(case, spec, opts, opts.variants), None
+        sets = opts.variants + opts.also_variants
+        n = len(opts.variants)
+        with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
+            builds = compile_variants(case, opts, sets, tmp)
+            main = judge_variants(case, spec, opts, opts.variants, builds[:n])
+            more = judge_variants(case, spec, opts, opts.also_variants, builds[n:])
+        return main, more
+    return run_reject_test(case, spec, opts), None
 
 
-def run_run_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
-    """Build and run ``case`` once per build variant; the first failure is
-    the result."""
+def run_run_test(case: TestCase, spec: CaseSpec, opts: Options, sets: list[list[str]]) -> Result:
+    """Build and run ``case`` once per flag set of ``sets``; the first
+    failure is the result."""
+    with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
+        return judge_variants(case, spec, opts, sets, compile_variants(case, opts, sets, tmp))
+
+
+def judge_variants(case: TestCase, spec: CaseSpec, opts: Options, sets: list[list[str]],
+                   builds: list["Build"]) -> Result:
     details: list[str] = []
-    for flags in opts.variants:
-        r = run_run_variant(case, spec, opts, flags)
+    for flags, b in zip(sets, builds):
+        r = judge_variant(case, spec, opts, flags, b)
         if r.status != PASS:
-            if len(opts.variants) > 1:
+            if len(sets) > 1:
                 r.detail = "with build flags `" + " ".join(flags) + "`:\n" + r.detail
             return r
         details.append(r.detail)
     return Result(case, PASS, "\n".join(details))
 
 
-def run_test_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str]) -> Result:
+class Build:
+    """One flag set's compile of a run/test case: the command line it
+    stands for (``cmd``), what the compiler printed and exited with
+    (``comp``), and for ``build`` the executable it was asked to write and
+    the directory the program runs in."""
+
+    def __init__(self, cmd: str, comp: ProcResult, exe: str, run_dir: str) -> None:
+        self.cmd = cmd
+        self.comp = comp
+        self.exe = exe
+        self.run_dir = run_dir
+
+
+def variant_argv(case: TestCase, opts: Options, flags: list[str], exe: str) -> list[str]:
+    """The compiler arguments of one flag set's compile (without
+    ``opts.compiler``): ``build ... -o EXE`` for a run test, ``test ...``
+    for a `tests/test` case."""
+    if case.kind == "test":
+        return ["test"] + case.target() + ["--error-format=short"] + flags + case.compiler_flags()
+    return ["build"] + case.target() + ["-o", exe, "--error-format=short"] + flags + case.compiler_flags()
+
+
+def compile_timeout(case: TestCase, opts: Options) -> float:
+    """Seconds one flag set's compile may take (``charmi0 test`` runs the
+    tests too)."""
+    if case.kind == "test":
+        return opts.compile_timeout + opts.run_timeout
+    return opts.compile_timeout
+
+
+def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str) -> list[Build]:
+    """Compile ``case`` once per flag set into ``tmp``.  With several sets
+    the front end runs once (``charmi0 build|test --variants``): every
+    set's output and exit status are what its own compile prints and exits
+    with, which ``judge_variant`` checks as before."""
+    builds: list[Build] = []
+    if len(sets) == 1 or not opts.share_front_end:
+        for k, flags in enumerate(sets):
+            d = tmp if len(sets) == 1 else os.path.join(tmp, str(k))
+            os.makedirs(d, exist_ok=True)
+            exe = os.path.join(d, "a.out")
+            args = variant_argv(case, opts, flags, exe)
+            comp = run_compiler(opts, args, compile_timeout(case, opts), case.cwd)
+            builds.append(Build(command_line(opts.compiler + args), comp, exe, d))
+        return builds
+    vdir = os.path.join(tmp, "variants")
+    args = [case.kind if case.kind == "test" else "build"] + case.target() + ["--error-format=short", "--variants",
+                                                                              ";".join(" ".join(f) for f in sets),
+                                                                              "-o", vdir] + case.compiler_flags()
+    whole = run_compiler(opts, args, compile_timeout(case, opts) * len(sets), case.cwd)
+    for k, flags in enumerate(sets):
+        base = os.path.join(vdir, str(k))
+        exe = os.path.join(base, "a.out")
+        try:
+            for name in os.listdir(base):
+                exe = os.path.join(base, name)
+        except OSError:
+            pass
+        cmd = command_line(opts.compiler + variant_argv(case, opts, flags, os.path.join(base, "a.out")))
+        comp = ProcResult()
+        status = read_file(base + ".status")
+        if status is not None and status.strip().lstrip("-").isdigit():
+            comp.returncode = int(status.strip())
+            comp.stdout = read_file(base + ".stdout") or ""
+            comp.stderr = read_file(base + ".stderr") or ""
+        elif whole.timed_out:
+            comp.timed_out = True
+        else:
+            # Stopped before this set (a usage error, an unreadable
+            # charmi.toml, a crash): what the compiler printed, as a compile
+            # with only this set's flags would have.
+            comp = whole
+        builds.append(Build(cmd, comp, exe, base))
+    return builds
+
+
+def read_file(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def judge_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str], b: Build) -> Result:
+    if case.kind == "test":
+        return judge_test_variant(case, spec, opts, b)
+    return judge_run_variant(case, spec, opts, b)
+
+
+def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -> Result:
     """A `tests/test` case (phase 5a, D-217): ``charmi0 test`` prints the
     report the case expects and exits with its status."""
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
-    argv = opts.compiler + ["test"] + case.target() + ["--error-format=short"] + flags + case.compiler_flags()
-    cmd = command_line(argv)
-    timeout = opts.compile_timeout + opts.run_timeout
-    comp = run_process(argv, timeout, case.cwd)
+    cmd = b.cmd
+    timeout = compile_timeout(case, opts)
+    comp = b.comp
     if comp.timed_out:
         return Result(case, FAIL, f"`charmi0 test` timed out after {timeout:g}s\n$ {cmd}\nstdout so far:\n"
                       + clip(comp.stdout))
@@ -955,64 +1095,59 @@ def run_test_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[
     return Result(case, PASS, f"$ {cmd}\n{comp.describe()}")
 
 
-def run_run_variant(case: TestCase, spec: CaseSpec, opts: Options, flags: list[str]) -> Result:
-    if case.kind == "test":
-        return run_test_variant(case, spec, opts, flags)
+def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -> Result:
     exp = spec.exp
     expected_out = exp.output if exp.output is not None else ""
-    with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-        exe = os.path.join(tmp, "a.out")
-        argv = (opts.compiler + ["build"] + case.target() + ["-o", exe, "--error-format=short"] + flags
-                + case.compiler_flags())
-        cmd = command_line(argv)
-        comp = run_process(argv, opts.compile_timeout, case.cwd)
-        if comp.timed_out:
-            return Result(case, FAIL, f"compiler timed out after {opts.compile_timeout:g}s\n$ {cmd}")
-        if comp.start_error != "" or comp.returncode != 0 or not os.path.isfile(exe):
-            what = "compile failed"
-            if looks_like_crash(comp.stderr):
-                what = "compiler crashed"
-            elif is_internal_error(comp.stderr):
-                what = "internal compiler error (I001)"
-            elif comp.returncode == 0:
-                what = "compiler reported success but wrote no executable"
-            detail = f"{what} ({comp.describe()})\n$ {cmd}"
-            if (comp.stderr + comp.stdout).strip() != "":
-                detail = detail + "\n" + clip(comp.stderr + comp.stdout)
-            return Result(case, FAIL, detail)
-        warned = error_triples(parse_short_diagnostics(comp.stderr), case.root, case.cwd, "warning")
-        if warned != spec.warnings:
-            return Result(case, FAIL, "\n".join(compare_sets("warnings", spec.warnings, warned, case.entry)
-                                                + [f"$ {cmd}", clip(comp.stderr)]))
-        penv: dict[str, str] | None = None
-        if len(exp.run_env) > 0:
-            penv = dict(COMPILER_ENV)
-            for k, v in exp.run_env:
-                penv[k] = v
-        prog = run_process([exe] + exp.run_args, opts.run_timeout, tmp, exp.stdin, penv)
-        if prog.start_error != "":
-            return Result(case, FAIL, prog.start_error)
-        if prog.timed_out:
-            return Result(
-                case,
-                FAIL,
-                f"program timed out after {opts.run_timeout:g}s\nstdout so far:\n{clip(prog.stdout)}",
-            )
-        msgs: list[str] = []
-        if prog.stdout != expected_out:
-            msgs.append("stdout differs:\n" + clip(output_diff(expected_out, prog.stdout)))
-        if prog.returncode != exp.exit_code:
-            msgs.append(f"expected exit status {exp.exit_code}, got {prog.describe()}")
-        if exp.stderr is not None and prog.stderr != exp.stderr:
-            msgs.append("stderr differs:\n" + clip(output_diff(exp.stderr, prog.stderr)))
-        if len(msgs) > 0:
-            if prog.stderr.strip() != "" and exp.stderr is None:
-                msgs.append("program stderr:\n" + clip(prog.stderr))
-            return Result(case, FAIL, "\n".join(msgs))
-        detail = f"$ {cmd}\n{prog.describe()}"
-        if opts.verbose and prog.stdout != "":
-            detail = detail + "\nstdout:\n" + clip(prog.stdout)
-        return Result(case, PASS, detail)
+    exe = b.exe
+    cmd = b.cmd
+    comp = b.comp
+    if comp.timed_out:
+        return Result(case, FAIL, f"compiler timed out after {opts.compile_timeout:g}s\n$ {cmd}")
+    if comp.start_error != "" or comp.returncode != 0 or not os.path.isfile(exe):
+        what = "compile failed"
+        if looks_like_crash(comp.stderr):
+            what = "compiler crashed"
+        elif is_internal_error(comp.stderr):
+            what = "internal compiler error (I001)"
+        elif comp.returncode == 0:
+            what = "compiler reported success but wrote no executable"
+        detail = f"{what} ({comp.describe()})\n$ {cmd}"
+        if (comp.stderr + comp.stdout).strip() != "":
+            detail = detail + "\n" + clip(comp.stderr + comp.stdout)
+        return Result(case, FAIL, detail)
+    warned = error_triples(parse_short_diagnostics(comp.stderr), case.root, case.cwd, "warning")
+    if warned != spec.warnings:
+        return Result(case, FAIL, "\n".join(compare_sets("warnings", spec.warnings, warned, case.entry)
+                                            + [f"$ {cmd}", clip(comp.stderr)]))
+    penv: dict[str, str] | None = None
+    if len(exp.run_env) > 0:
+        penv = dict(COMPILER_ENV)
+        for k, v in exp.run_env:
+            penv[k] = v
+    prog = run_process([exe] + exp.run_args, opts.run_timeout, b.run_dir, exp.stdin, penv)
+    if prog.start_error != "":
+        return Result(case, FAIL, prog.start_error)
+    if prog.timed_out:
+        return Result(
+            case,
+            FAIL,
+            f"program timed out after {opts.run_timeout:g}s\nstdout so far:\n{clip(prog.stdout)}",
+        )
+    msgs: list[str] = []
+    if prog.stdout != expected_out:
+        msgs.append("stdout differs:\n" + clip(output_diff(expected_out, prog.stdout)))
+    if prog.returncode != exp.exit_code:
+        msgs.append(f"expected exit status {exp.exit_code}, got {prog.describe()}")
+    if exp.stderr is not None and prog.stderr != exp.stderr:
+        msgs.append("stderr differs:\n" + clip(output_diff(exp.stderr, prog.stderr)))
+    if len(msgs) > 0:
+        if prog.stderr.strip() != "" and exp.stderr is None:
+            msgs.append("program stderr:\n" + clip(prog.stderr))
+        return Result(case, FAIL, "\n".join(msgs))
+    detail = f"$ {cmd}\n{prog.describe()}"
+    if opts.verbose and prog.stdout != "":
+        detail = detail + "\nstdout:\n" + clip(prog.stdout)
+    return Result(case, PASS, detail)
 
 
 def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
@@ -1035,7 +1170,7 @@ def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
 
 def run_reject_argv(case: TestCase, spec: CaseSpec, opts: Options, argv: list[str]) -> Result:
     cmd = command_line(argv)
-    comp = run_process(argv, opts.compile_timeout, case.cwd)
+    comp = run_compiler(opts, argv[len(opts.compiler):], opts.compile_timeout, case.cwd)
     if comp.timed_out:
         return Result(case, FAIL, f"compiler timed out after {opts.compile_timeout:g}s\n$ {cmd}")
     if comp.start_error != "":
@@ -1097,11 +1232,13 @@ def compare_sets(what: str, expected: set[tuple[str, str, int]], actual: set[tup
 # long and starts early -- add it with its time.
 UNIT_WEIGHTS: dict[str, float] = {
     "test_trap_audit.TrapAuditTests.test_every_program": 33,  # *
-    "test_lower.SourceTests.test_corpus_lowers_with_invariants": 92,
+    "test_lower.SourceTests.test_corpus_lowers_with_invariants": 22,  # *
+    "test_variants.CodegenUnchangedTests": 53, "test_variants.VariantsCliTests": 8,  # *
+    "test_forkserver": 10,
     "test_lower.SourceTests.test_spec_9_2_source": 0.3,
     "test_lower.SourceTests.test_control_flow_source": 0.3, "test_phase5c": 43.8,
     "test_ranges": 38.3, "test_testing": 28.1, "test_phase5d": 18.9,
-    "test_trap_audit.TrapAuditTests.test_every_test_executable": 17.8, "test_embed": 13.8,
+    "test_trap_audit.TrapAuditTests.test_every_test_executable": 8,  # * "test_embed": 13.8,
     "test_macros": 11.6, "test_phase4h": 11.1, "test_indexing": 11, "test_codegen": 9.9,
     "test_sema": 8.5, "test_packages": 8.5, "test_quote": 6.3, "test_reflect": 6, "test_std": 4.8,
     "test_callgraph": 4.8, "test_phase2b": 4.4, "test_parser": 3.9, "test_phase2c": 3.7,
@@ -1121,7 +1258,7 @@ UNKNOWN_WEIGHT = 1000.0
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
 # class, and the classes listed here as one process per test method (each
 # process repeats only the module's import and the class's setUpClass).
-SPLIT_MODULES = {"test_lower", "test_trap_audit", "test_units"}
+SPLIT_MODULES = {"test_lower", "test_trap_audit", "test_units", "test_variants"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests"}
 
 # unittest's counts in a verdict line, in the order unittest prints them.
@@ -1372,7 +1509,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--variants", default="", metavar="FLAGS;FLAGS...",
                     help="build every run test once per semicolon-separated set of extra build "
                          "flags (e.g. '-O0;-O2;-Os;-O0 -g'); each must print the expected output")
+    ap.add_argument("--also-variants", default="", metavar="FLAGS;FLAGS...",
+                    help="also build every run/test case with each of these flag sets, from the front end of "
+                         "its default build, and report them as a second list (what a separate "
+                         "`-k run/ -k test/ --variants FLAGS` run reports)")
+    ap.add_argument("--no-shared-front-end", action="store_true",
+                    help="compile every flag set of a test separately (no `charmi0 --variants`)")
+    ap.add_argument("--no-fork", action="store_true",
+                    help="start a compiler process per compile instead of forking it from a compile server "
+                         "(also CHARMI_NO_FORKSERVER=1)")
     return ap
+
+
+def parse_flag_sets(text: str) -> list[list[str]]:
+    return [shlex.split(part) for part in text.split(";")]
 
 
 def main(argv: list[str]) -> int:
@@ -1385,12 +1535,33 @@ def main(argv: list[str]) -> int:
     opts.verbose = args.verbose
     opts.lint_only = args.lint
     if args.variants.strip() != "":
-        opts.variants = []
-        for part in args.variants.split(";"):
-            opts.variants.append(shlex.split(part))
+        opts.variants = parse_flag_sets(args.variants)
+    if args.also_variants.strip() != "":
+        opts.also_variants = parse_flag_sets(args.also_variants)
+    opts.share_front_end = not args.no_shared_front_end
 
     cases = select(discover(TESTS_DIR), args.filters)
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
+    server_tmp = None
+    if args.compiler == "" and not opts.lint_only and not args.no_fork and len(cases) > 0:
+        try:
+            import forkserver
+        except ImportError:
+            from tests import forkserver
+        if forkserver.available():
+            server_tmp = tempfile.TemporaryDirectory(prefix="charmi-compiles-")
+            opts.server_tmp = server_tmp.name
+            opts.server = forkserver.CompileServer(COMPILER_ENV)
+    try:
+        return run_main(args, opts, cases, jobs)
+    finally:
+        if opts.server is not None:
+            opts.server.close()  # type: ignore[attr-defined]
+        if server_tmp is not None:
+            server_tmp.cleanup()
+
+
+def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], jobs: int) -> int:
 
     # The unit tests run alongside the corpus (their line is printed after
     # it): they are separate processes, CHARMI_UNIT_JOBS of them at a time.
@@ -1401,18 +1572,32 @@ def main(argv: list[str]) -> int:
         unit_future = unit_pool.submit(run_unit_tests, opts.verbose)
 
     results: list[Result] = []
+    also: list[Result] = []
     if len(cases) > 0:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = [pool.submit(run_case, c, opts) for c in cases]
+            futures = [pool.submit(run_case_also, c, opts) for c in cases]
             for fut in futures:
-                r = fut.result()
+                r, more = fut.result()
                 results.append(r)
+                if more is not None:
+                    also.append(more)
                 print_result(r, opts.verbose)
+    also_ok = True
+    if len(opts.also_variants) > 0:
+        # The second list: every run/test case over the extra flag sets.
+        print(f"\n== the run/test cases built with {'; '.join(' '.join(f) for f in opts.also_variants)} ==")
+        for r in also:
+            print_result(r, opts.verbose)
+        a_passed = sum(1 for r in also if r.status == PASS)
+        a_failed = sum(1 for r in also if r.status == FAIL)
+        a_bugs = sum(1 for r in also if r.status == TEST_BUG)
+        also_ok = a_failed == 0 and a_bugs == 0
+        print(f"\nvariants: {a_passed} passed, {a_failed} failed, {a_bugs} test bugs (of {len(also)} tests)\n")
 
     passed = sum(1 for r in results if r.status == PASS)
     failed = sum(1 for r in results if r.status == FAIL)
     bugs = sum(1 for r in results if r.status == TEST_BUG)
-    ok = failed == 0 and bugs == 0
+    ok = failed == 0 and bugs == 0 and also_ok
 
     unit_text = ""
     if unit_future is not None and unit_pool is not None:

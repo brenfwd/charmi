@@ -17,6 +17,7 @@ import unittest
 from charmi0 import cir, driver, hir, reflect
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -374,6 +375,7 @@ class HashTests(Tmp):
         self.assertEqual(out[1], f"{f1} {f2} {hash_key_u32(7)}")
 
 
+@performance
 class PerformanceTests(Tmp):
     def test_many_instances(self):
         types = ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "[2]u8",

@@ -16,7 +16,7 @@ from charmi0 import driver
 from charmi0.lsp import analysis, index
 from charmi0.lsp import jsonrpc as J
 from charmi0.lsp.documents import LineIndex, TextDocument, uri_to_path, path_to_uri
-from tests.procs import each_result
+from tests.procs import corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -123,30 +123,36 @@ def summary(items) -> list[tuple]:
     return sorted((d.code, d.span.start if d.span else -1, d.span.end if d.span else -1) for d in items)
 
 
-def check_and_analyze(path: str) -> tuple[list, list, list, list]:
+def check_and_analyze(path: str, a: object = None) -> tuple[list, list, list, list]:
     """(got, want, summary got, summary want) of one corpus file: the
-    server's diagnostics and `charmi0 check`'s (run in a worker process)."""
+    server's diagnostics (of the analysis ``a``, None: a new one) and
+    `charmi0 check`'s."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
     diags = D.Diagnostics()
     entry = analysis.is_entry_module(path)
     driver.compile_file(path, driver.Options(check_only=True, entry_main=entry, tests=True), diags)
-    a = analysis.analyze(path, text)
+    if a is None:
+        a = analysis.analyze(path, text)
+    assert isinstance(a, analysis.Analysis)
     want = [(d.code, d.span.line if d.span else 0) for d in diags.items]
     got = [(d.code, d.span.line if d.span else 0) for d in a.diagnostics]
     return got, want, summary(a.diagnostics), summary(diags.items)
 
 
-def index_failures(path: str) -> list[tuple]:
+def index_failures(path: str, a: object = None) -> list[tuple]:
     """Index one corpus file (in a worker process, tests/procs.py) and
     return its first failing check as ("equal"|"true"|"in", assertion
     arguments...), or nothing: the index has no errors, a module with items
     has top-level defs, every occurrence covers exactly its def's name (or
     `Self`; a module's def is named by its last segment, phase 2.1), and
-    the other modules of the analysis index cleanly too."""
+    the other modules of the analysis index cleanly too.  ``a``: the
+    analysis to index (None: a new one)."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    a = analysis.analyze(path, text)
+    if a is None:
+        a = analysis.analyze(path, text)
+    assert isinstance(a, analysis.Analysis)
     idx = index.build_index(a)
     if idx.errors != []:
         return [("equal", idx.errors, [])]
@@ -169,7 +175,51 @@ def index_failures(path: str) -> list[tuple]:
     return []
 
 
-class PipelineTest(unittest.TestCase):
+def corpus_file_results(path: str) -> tuple[object, object]:
+    """Both corpus tests' part of one corpus file, from ONE analysis of it
+    (in a worker process, tests/procs.py): (``check_and_analyze``'s result,
+    ``index_failures``'s result), each the exception it raised instead if
+    it raised.  The diagnostics are read before the index is built."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        a = analysis.analyze(path, text)
+    except Exception as exc:
+        return exc, exc
+    results: list[object] = []
+    for part in (check_and_analyze, index_failures):
+        try:
+            results.append(part(path, a))
+        except Exception as exc:
+            results.append(exc)
+    return results[0], results[1]
+
+
+_CORPUS_RESULTS: list[tuple[str, tuple[object, object]]] = []
+
+
+def corpus_results() -> list[tuple[str, tuple[object, object]]]:
+    """(path, ``corpus_file_results``) of every corpus file, computed once
+    per process for the two tests of ``PipelineCorpusTest``."""
+    if len(_CORPUS_RESULTS) == 0:
+        for path, get in each_result(corpus_file_results, corpus()):
+            _CORPUS_RESULTS.append((path, get()))
+    return _CORPUS_RESULTS
+
+
+def result_of(r: object) -> object:
+    """A part of ``corpus_file_results``: the value, or raise what it raised."""
+    if isinstance(r, BaseException):
+        raise r
+    return r
+
+
+@corpus_wide
+class PipelineCorpusTest(unittest.TestCase):
+    """The two corpus-wide pipeline tests: one analysis per corpus file
+    serves both (``corpus_results``), so they run in one process (one
+    shard of tests/run_lsp.py)."""
+
     def test_same_diagnostics_as_charmi0_check(self):
         """For every corpus file, the published diagnostics are exactly those
         of `charmi0 check` (same codes and spans).  A module of a package
@@ -180,17 +230,17 @@ class PipelineTest(unittest.TestCase):
         are checked in worker processes (tests/procs.py)."""
         files = corpus()
         self.assertTrue(files)
-        for path, get in each_result(check_and_analyze, files):
+        for path, (diag_part, _index_part) in corpus_results():
             with self.subTest(path=os.path.relpath(path, ROOT)):
-                got, want, summary_got, summary_want = get()
+                got, want, summary_got, summary_want = result_of(diag_part)  # type: ignore[misc]
                 self.assertEqual(sorted(got), sorted(want))
                 self.assertEqual(summary_got, summary_want)
 
     def test_index_builds_cleanly_on_corpus(self):
-        for path, get in each_result(index_failures, corpus()):
+        for path, (_diag_part, index_part) in corpus_results():
             with self.subTest(path=os.path.relpath(path, ROOT)):
                 # The first failing check of index_failures, replayed.
-                for kind, *args in get():
+                for kind, *args in result_of(index_part):  # type: ignore[attr-defined]
                     if kind == "equal":
                         self.assertEqual(*args)
                     elif kind == "true":
@@ -198,6 +248,8 @@ class PipelineTest(unittest.TestCase):
                     else:
                         self.assertIn(*args)
 
+
+class PipelineTest(unittest.TestCase):
     def test_too_many_errors_truncates_like_driver(self):
         text = "pub fn main() i32 {\n" + "".join(f"    nope{i} +% 1\n" for i in range(80)) + "    0\n}\n"
         a = analysis.analyze("many.charmi", text)

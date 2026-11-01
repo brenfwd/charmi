@@ -19,6 +19,7 @@ import unittest
 from charmi0 import hir, macros, parser, resolve, sema
 from charmi0.diagnostics import Diagnostics, SourceFile
 from charmi0.lexer import lex
+from tests.procs import performance  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -383,6 +384,7 @@ class DeterminismTests(unittest.TestCase):
         self.assertEqual(ir0, ir1, "macro_packet")
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     """Bounds recorded in decisions D-186 (CPU time, the fastest of up to
     three runs, robust on a loaded machine)."""

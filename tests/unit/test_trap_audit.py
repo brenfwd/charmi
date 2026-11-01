@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from charmi0 import codegen, driver, project, testrun  # noqa: E402
 from charmi0.diagnostics import Diagnostics  # noqa: E402
-from tests.procs import each_result  # noqa: E402
+from tests.procs import corpus_wide, each_result  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRAP_NAMES = ("llvm.trap", "llvm.debugtrap", "llvm.ubsantrap")
@@ -324,6 +324,26 @@ def audit_program(prog: tuple[str, str, str | None]) -> list[str]:
     return problems
 
 
+def audit_test_executable(item: tuple[str, testrun.Target, str | None]) -> list[str]:
+    """The audit's problems with one test executable of
+    ``test_mode_targets`` (in a worker process, tests/procs.py)."""
+    label, t, _stdlib = item
+    if t.empty:
+        return []
+    ir, err = test_mode_ir(t)
+    if ir is None:
+        return [f"{label}: does not compile in test mode\n{err}"]
+    problems: list[str] = []
+    if '@"charmi:test_main"' not in ir:
+        problems.append(f"{label}: no test runner in the test executable")
+    problems.extend(audit_ir_text(ir, f"{label} (codegen)"))
+    for level in (0, 2):
+        mod, text = optimized_ir(ir, level)
+        problems.extend(audit_module(mod, text, f"{label} -O{level}"))
+    return problems
+
+
+@corpus_wide
 class TrapAuditTests(unittest.TestCase):
     def test_every_program(self):
         progs = run_programs()
@@ -338,19 +358,8 @@ class TrapAuditTests(unittest.TestCase):
         targets = test_mode_targets()
         self.assertGreater(len(targets), 5)
         problems: list[str] = []
-        for label, t, _stdlib in targets:
-            if t.empty:
-                continue
-            ir, err = test_mode_ir(t)
-            if ir is None:
-                problems.append(f"{label}: does not compile in test mode\n{err}")
-                continue
-            if '@"charmi:test_main"' not in ir:
-                problems.append(f"{label}: no test runner in the test executable")
-            problems.extend(audit_ir_text(ir, f"{label} (codegen)"))
-            for level in (0, 2):
-                mod, text = optimized_ir(ir, level)
-                problems.extend(audit_module(mod, text, f"{label} -O{level}"))
+        for _item, get in each_result(audit_test_executable, targets):
+            problems.extend(get())
         self.assertEqual(problems, [], "\n".join(problems))
 
 

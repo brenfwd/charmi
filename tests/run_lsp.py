@@ -30,8 +30,8 @@ import run_tests as rt
 # Seconds each shard took (measured 2026-10-31 like rt.UNIT_WEIGHTS, which
 # explains the keys); a shard missing here counts as long and starts early.
 LSP_WEIGHTS: dict[str, float] = {
-    "test_units.PipelineTest.test_same_diagnostics_as_charmi0_check": 54,  # * (rt.UNIT_WEIGHTS)
-    "test_units.PipelineTest.test_index_builds_cleanly_on_corpus": 29,  # *
+    # Both corpus tests, from one analysis per file (test_units.corpus_results).
+    "test_units.PipelineCorpusTest": 60,  # * (rt.UNIT_WEIGHTS)
     "test_macros": 44.9,
     "test_robustness": 17.6, "test_features": 11.5, "test_units.QuoteIndexTest": 4.6,
     "test_testing": 3.9, "test_packages": 3.6, "test_protocol": 3.3, "test_comptime": 2.9,

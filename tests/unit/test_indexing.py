@@ -27,6 +27,7 @@ import unittest
 from charmi0 import borrow, cir, codegen, linearity, lower, parser, ranges, resolve, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
+from tests.procs import performance  # noqa: E402
 
 
 def analyze(tc: unittest.TestCase, text: str) -> tuple[cir.Program, Diagnostics]:
@@ -605,6 +606,7 @@ def indexing_function(lines: int) -> str:
     return "\n".join(out) + "\n"
 
 
+@performance
 class PerformanceTests(unittest.TestCase):
     def test_a_5000_line_indexing_function(self):
         # CPU time of this process (robust against a loaded machine), per

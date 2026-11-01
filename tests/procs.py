@@ -14,6 +14,10 @@ assertions in the test process, in the same order::
 picklable.  ``CHARMI_TEST_PROCS`` sets the number of workers (default
 min(4, CPUs)); 1 runs ``fn`` in the test process itself, lazily, exactly as
 a plain loop would.
+
+``corpus_wide`` and ``performance`` mark the tests that only the full tier
+runs: ``./ci.sh --quick`` sets ``CHARMI_QUICK=1``, which skips them (each
+skip names the tier); every other run, ``./ci.sh`` included, runs them.
 """
 
 from __future__ import annotations
@@ -21,12 +25,32 @@ from __future__ import annotations
 import functools
 import multiprocessing
 import os
+import unittest
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from typing import TypeVar
 
 T = TypeVar("T")
 R = TypeVar("R")
+
+
+def quick_tier() -> bool:
+    """True under ``./ci.sh --quick`` (``CHARMI_QUICK=1``)."""
+    return os.environ.get("CHARMI_QUICK", "") == "1"
+
+
+def full_tier(kind: str) -> Callable[[T], T]:
+    """A decorator (test method or class): skipped by the quick tier."""
+    def mark(obj: T) -> T:
+        setattr(obj, "charmi_tier", kind)
+        return unittest.skipIf(quick_tier(), f"{kind} test: full tier only (./ci.sh, not --quick)")(obj)
+    return mark
+
+
+# A test over the whole corpus (every program, or every file).
+corpus_wide = full_tier("corpus-wide")
+# A test that measures time (a budget or a scaling bound).
+performance = full_tier("performance")
 
 
 def workers() -> int:
