@@ -201,6 +201,9 @@ class FnSymbol(Symbol):
         # and ``link_suffix`` the deterministic part of its link name.
         self.sig_state = SIG_UNDECLARED
         self.body_errors = False
+        # Phase 5.1c: an M006 in its variadic parameter was reported, so its
+        # calls report nothing more (decisions D-292).
+        self.rest_error = False
         self.comptime_only = False
         self.is_template = False
         self.template: "FnSymbol | None" = None

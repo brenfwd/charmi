@@ -67,7 +67,7 @@ from . import ast
 from . import parser
 from . import types as T
 from .diagnostics import Diagnostic, Diagnostics, ExpansionLink, SourceFile, Span, TooManyErrors
-from .lexer import LexError, Token
+from .lexer import LexError, Token, nest_groups
 
 # The variants of the built-in enums, in order (decisions D-171).
 TOKEN_KIND_NAMES: tuple[str, ...] = ("Ident", "Keyword", "Int", "Float", "Str", "Char", "Punct", "Builtin")
@@ -858,13 +858,17 @@ class ParseFailure:
 def parse_tokens(t: MTokens, kind: str, fallback: Span, end: Span | None = None) -> "MAst | ParseFailure":
     """``t.parse(K)``: exactly one ``kind`` from all of ``t``'s tokens.
     ``end``: where an unexpected end is reported (a raw group's ``}``,
-    decisions D-181), else just after the last token."""
+    decisions D-181), else just after the last token.  Raw brace groups are
+    found again (``lexer.nest_groups``) as for a macro's result
+    (``parse_code``), so a macro call with a trailing ``{ .. }`` argument
+    parses as it does in a file (decisions D-295)."""
     frag = build_fragment(t)
     diags = Diagnostics()
     node: ast.Node | None = None
     assert frag.src is not None
+    toks = nest_groups(frag.src, frag.toks)
     try:
-        node = parser.parse_fragment(frag.src, frag.toks, kind, diags)
+        node = parser.parse_fragment(frag.src, toks, kind, diags)
     except TooManyErrors:
         node = None
     if node is None or len(diags.items) > 0:
@@ -975,9 +979,6 @@ def child_nodes(n: ast.Node) -> list[tuple[str, ast.Node]]:
         for fi in n.fields:
             out.append(("Expr", fi.value))
     elif isinstance(n, ast.ArrayLit) or isinstance(n, ast.Tuple):
-        for x in n.elems:
-            out.append(("Expr", x))
-    elif isinstance(n, ast.DotName) and n.elems is not None:
         for x in n.elems:
             out.append(("Expr", x))
     elif isinstance(n, ast.Paren):
@@ -1568,7 +1569,6 @@ def parse_code(t: MTokens, kind: str, fallback: Span) -> "tuple[ast.Node, Fragme
     with brace arguments work; a failure is the first diagnostic."""
     frag = build_fragment(t)
     assert frag.src is not None
-    from .lexer import nest_groups
     toks = nest_groups(frag.src, frag.toks)
     diags = Diagnostics()
     node: ast.Node | None = None
@@ -1753,7 +1753,17 @@ class Remapper:
             n.name_span = self.span(n.name_span)
         elif isinstance(n, ast.Capture):
             n.hygiene = self.hyg_at(n.span.end - 1)
-        elif isinstance(n, ast.Call) or isinstance(n, ast.StructLit):
+        elif isinstance(n, ast.Call):
+            n.expansion = self.exp.id
+            if n.span.file is self.frag.src:
+                # Each argument's slots, for a variadic code parameter
+                # (phase 5.1c, decisions D-292), before the spans are real.
+                arg_slots: list[tuple[int, int]] = []
+                for a in n.args:
+                    arg_slots.append(self.frag.slots(a))
+                n.code_frag = self.frag
+                n.arg_slots = arg_slots
+        elif isinstance(n, ast.StructLit):
             n.expansion = self.exp.id
         elif isinstance(n, ast.StructType) or isinstance(n, ast.EnumType) or isinstance(n, ast.InterfaceType):
             n.hygiene = self.hyg_at(n.span.start)
@@ -1843,11 +1853,6 @@ def ast_kids(n: ast.Node) -> list:
         out.append(n.expr)
         return out
     if isinstance(n, ast.DotName):
-        if n.elems is not None:
-            for x in n.elems:
-                out.append(x)
-        if n.raw is not None:
-            out.append(n.raw)  # a raw `.{ ... }` (D-248)
         return out
     if isinstance(n, ast.Field):
         out.append(n.base)

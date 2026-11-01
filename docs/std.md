@@ -94,6 +94,19 @@ borrowed them and used `?`; that still works.
 * `std.time`: `Duration` (checked or saturating arithmetic), `Instant`,
   `SystemTime`, `UNIX_EPOCH`, `Clock`.
 
+Which interfaces a std type satisfies is declared on the type with
+`@satisfies(..)` (spec 3.5; phase 5.1c, decisions D-294) and checked when
+std is compiled: `io.Stdin` / `BufReader(R, N)` are `io.Reader`s,
+`io.Stdout` / `io.Stderr` `io.Writer`s, `BufWriter(W, N)` an `io.Writer`,
+`io.Closer` and `io.WriteCloser`; `fs.File` all six io interfaces;
+`process.ChildStdin` a `Writer` / `Closer` / `WriteCloser`, `ChildStdout`
+and `ChildStderr` a `Reader` / `Closer` / `ReadCloser`; every hasher an
+`io.Writer` (`FxHasher` and `SipHash(C, D)` also a `hash.Hasher`); the
+allocators `mem.RawAllocator`s; `str.Str` / `String` a `Format`,
+`Hashable` and `Ordered` (`String` also `mem.Deinit`), `StrBuf(N)` a
+`Format` and an `io.Writer`.  Formatting is the variadic macro
+`fmt("{} ({} bytes)", name, n)` (D-293).
+
 ## Tests
 
 A `test` may take the process's capabilities:
@@ -124,7 +137,7 @@ allocator):
 | `v.sort_unstable()` | `v.sort_unstable()` |
 | `Box::new(x)` | `Box(T).new(a, x)?` |
 | `fs::read_to_string(p)?` | `env.fs().read_to_string(p, &mut s)?` |
-| `println!("{}", x)` | `fmt("{}\n", .{x}).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
+| `println!("{}", x)` | `fmt("{}\n", x).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
 | `std::process::exit(3)` | `process.exit(3)` |
 | `std::env::args()` | `env.args()` |
 | `Command::new("sh").arg("-c").output()` | `env.spawner().spawn(a, &Command.new(&argv))?`, then `wait()` |

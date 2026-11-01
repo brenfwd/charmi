@@ -565,7 +565,7 @@ fn more(s: &mut String) !void {
     let same = t.eq(s)
     t.deinit()
     if not same { return Ok({}) }
-    fmt("{} {:>8.3} {:?} {:x} {:e}", .{"abc", 2.5, Point { x: 1, y: 0.5 }, 255, 1.5e300}).append_to(s)?
+    fmt("{} {:>8.3} {:?} {:x} {:e}", "abc", 2.5, Point { x: 1, y: 0.5 }, 255, 1.5e300).append_to(s)?
     let _ = s.pop()
     let _ = s.truncate(1)
     Ok({})
@@ -587,7 +587,7 @@ pub fn main() i32 {
     n = n +% v.char_count() +% v.utf16_len() +% (utf8.validate("ok").is_ok()) as usize
     for c in v.chars() { n = n +% (c as usize) % 3 }
     var sb = StrBuf(32).new()
-    let _ = fmt("{}|{:^6}", .{n, "x"}).write_to(dyn io.Writer(&mut sb))
+    let _ = fmt("{}|{:^6}", n, "x").write_to(dyn io.Writer(&mut sb))
     n = n +% sb.as_str().len()
     // A FixedBuffer (no OS call, whose `extern` stack would be the default
     // budget of D-130's unknown callee).

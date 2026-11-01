@@ -25,7 +25,7 @@
 | `x as u8` (truncating) | `as` widens only (T012); `x.truncate(u8)`; `u8.try_from(x)` gives `?u8` |
 | `wrapping_add` | `a +% b` (also `-%`, `*%`) |
 | `fn f<T>(x: T)` | `fn f(comptime T: type, x: T)`, called `f(u32, 3)`; no inference (T002) |
-| `println!` | `fmt("{}\n", .{a}).write_to(dyn io.Writer(&mut out))?` |
+| `println!` | `fmt("{}\n", a).write_to(dyn io.Writer(&mut out))?` |
 | `macro_rules!` | comptime fn over `Tokens`/`Ast(K)` with `quote { $x }` |
 | `'a'` is a `char` | `'a'` is a `u32`; `b'a'` is a `u8` |
 | `undefined`, labels, `anytype`, `if let`, `..=` | none |
@@ -90,7 +90,7 @@ pub fn main() i32 {
     var i: i32 = 0
     let found = loop { if i == 7 { break i }  i = i +% 1 }  // only `loop` breaks with a value
     let k = match found { 0 => 10, 1 | 2 | 3 => 20, _ => 30 }
-    let t = .{x, py}  // tuple literal
+    let t = (x, py)  // tuple literal
     let n = 5u32 |> area(.Rect(_, 2))  // pipeline
     t.0 +% t.1 +% count +% k +% (i32.try_from(n) ?? 0)  // exit 47
 }
@@ -101,7 +101,7 @@ pub fn main() i32 {
 - Primitives: `bool i8..i128 u8..u128 isize usize f32 f64 void never type comptime_int comptime_float`. `Range(T, lo, hi)` holds values in `[lo, hi)` and coerces to `T`.
 - Structs/enums are nominal, bound with `const`. An anonymous `struct{}` in a type position is T015 (a type fn may return `struct {..}`). Fields first, comma-separated, then `const` and `fn`; `Self` is implicit. **Every field is private outside its module unless `pub`** (N008; the spec says this only for linear types). No field defaults, no `..base`.
 - **`==`/`!=` exist only for ints (and Ranges), floats, bool and tuples of those.** Structs, enums (incl. `TypeKind`/`ErrorKind`), arrays, slices and strings have none (T007). Compare slices with `std.mem.eql(u8, a, b)`, payload-free enums with `(a as u8) == (b as u8)` or `match`, structs with a hand-written `eq`.
-- Tuples `(A, B)`, `(A,)`; literal `.{a, b}`; fields `.0`. Arrays `[N]T`, `[0] ** N` (`[0u8; 16]` is S001).
+- Tuples `(A, B)`, `(A,)`; literals `(a, b)`, `(a,)` (`.{a, b}` is S001); fields `.0`. Arrays `[N]T`, `[0] ** N` (`[0u8; 16]` is S001).
 - Slices: `[]T` is shared and free, from `&[N]T`, `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs[..]`. `[]mut T` is affine, from `&mut arr`. `arr[a..b]` is shared even when `arr` is a `var`.
 - References `&T`/`&mut T` are never null. Raw `*T`, `*mut T`, `?*T` (value `null`) are dereferenced or `.add`ed only in `unsafe`. Function types: `fn(i32) i32`.
 - `?T`/`E!T` methods: `is_some is_none is_ok is_err map map_err`. No `ok`, no `unwrap`. `union`, `@repr`, `@export` are T015.
@@ -151,10 +151,10 @@ pub fn main(env: Env) !void {
     var o = env.stdout()
     let w = dyn io.Writer(&mut o)
     let q = Pair(u8, bool) { a: 1, b: true }.swap()
-    fmt("{} {} {}\n", .{max(u32, 3, 9), q.a, q.b}).write_to(w)?
-    fmt("{} {} {} {}\n", .{count_fields(Rec), SQ, Rec.size, zeros(3).len}).write_to(w)?
-    fmt("{} {} {} {}\n", .{u8.MAX, i16.MIN, u64.BITS, Rec.has("id")}).write_to(w)?
-    fmt("{} {}\n", .{Rec.name, comptime { @type_of(q).name }}).write_to(w)?
+    fmt("{} {} {}\n", max(u32, 3, 9), q.a, q.b).write_to(w)?
+    fmt("{} {} {} {}\n", count_fields(Rec), SQ, Rec.size, zeros(3).len).write_to(w)?
+    fmt("{} {} {} {}\n", u8.MAX, i16.MIN, u64.BITS, Rec.has("id")).write_to(w)?
+    fmt("{} {}\n", Rec.name, comptime { @type_of(q).name }).write_to(w)?
     env.finish()
     Ok({})
 }
@@ -169,6 +169,7 @@ Rec Pair(bool, u8)
 
 **Macros.** A comptime fn whose params or result are `Tokens` or `Ast(K)`, `K` one of `.Expr .Stmt .Block .Item .Type .Pattern`.
 - **Arguments.** A `{..}` argument is a raw token group: a `Tokens` param gets it unparsed, an `Ast(K)` param parsed (M001 if that fails).
+- **Variadic.** The last param may be `comptime args: ..Ast(.Expr)` or `..Tokens`: the remaining arguments as code (never evaluated by the call), a slice; repeat with `$( $args, )*`, forward with `let s = meta.lit(f)` then `quote { fmt($s, $( $args, )*) }`. Misdeclared (not last, not comptime, other type, no code result) or called with a trailing `{..}` group: M006.
   - Call forms `m({..})` and `m() {..}` always work. Paren-less `m {..}` works only when the contents look like a struct literal (`{ a }`, `{ a: T, .. }`); otherwise it is S001, S008 or T015, so write `m() {..}`.
   - The call expands to fit its position: expression, statements (spliced in, no new scope), items, type, or `const X = m() {..}`. Expansion depth ≤ 128 (M003).
 - **Quoting.** `quote {..}` exists only at comptime. `$x` splices `Tokens`, `Token`, `Group` or `Ast`; **ints, bools and strings need `meta.lit(v)`**; types cannot be spliced (M004). `$( .. )*` repeats, separator written inside; `$$` is a literal `$`. Tokens are never pasted together.
@@ -233,6 +234,7 @@ pub fn main() i32 {
 
 **Interfaces**: `const I = interface { const K: T = d, fn m(self: &Self) R, fn d(self: &Self) R {..}, OtherI }` (members separated by `,` or newlines).
 - **Satisfaction is structural; no `impl`.** Each member must match once `Self` is substituted, receiver kind included; a `&Self` method also satisfies a `&mut Self` member. Members with defaults may be omitted. A failure is C005 at the requiring site, one note per member.
+- **Declared satisfaction**: `const S = @satisfies(I, J) struct {..}` (also `@satisfies(I) const S = struct {..}`, an `enum`, a type fn's `return @satisfies(Sink(T)) struct {..}`) checks at the definition (C005 at the attribute, reported once; later uses stay silent but fail). Name the type, not `Self` (N001); elsewhere / no argument / an interface twice is T039.
 - **Static dispatch**: `fn f(comptime T: I, x: &T)`. The body may use only `I`'s members (C006), checked at its definition. For several interfaces declare one that embeds them.
 - **Default methods are not callable on a concrete type**: `q.twice()` is N004; write `I.twice(&q)`.
 - **`dyn` views.** `dyn I(&mut x)` is a `dyn I` (affine; `&` and `&mut` methods). `dyn I(&x)` is a `dyn &I` (free; `&` methods only). Upcasts are explicit (`dyn Shape(b)`). Passing `&mut x` where a `dyn` is expected is T001.
@@ -249,7 +251,7 @@ const Shape = interface {
 const Grow = interface { fn grow(self: &mut Self) void }
 const Both = interface { Shape, Grow }  // embedding
 
-const Sq = struct {  // no `impl`: satisfaction is structural
+const Sq = @satisfies(Both) struct {  // no `impl`: structural; `@satisfies` checks it here
     s: u32,
     pub const SIDES: u32 = 4
     pub fn area(self: &Self) u32 { self.s *% self.s }
@@ -495,7 +497,7 @@ pub fn main() i32 {
   - `Map`: `insert(k, v) AllocError!?V`, `get(&k) ?&V`, `entry(k, d) AllocError!&mut V`, `remove(&k) ?(K, V)`, `try_insert(k, v) (AllocError, K, V)!?(K, V)`. `String` keys use `get_str`/`entry_str(Str)`. With `[]u8` keys bind the key first: `let k: []u8 = "a"` then `get(&k)` (`&"a"` is T001).
   - Map/Set keys: ints, bool, Range, `[]u8`, arrays of keys, or `Hashable{hash, eql}`. Ordering (sort, PriorityQueue): ints, bool, Range, or `Ordered{less}` (`Str`/`String` have it). Floats are not ordered (use `sort_by`).
 - **str**: `Str` is a free UTF-8 view: `Str.lit`, `Str.from_utf8 !`, `split(u32)`, `split_once`, `trim`, `find ?usize`, `chars`, `lines`, `eq`. `String` is linear and disposable: `from(alloc, Str)`, `push_str`, `push_char(u32)?`, `as_str`, `as_bytes`, `clone`, `deinit`. `StrBuf(N)` is a fixed-size `Writer`. Parsing returns options: `parse_int(s, radix) ?i64`, `parse_uint`, `parse_t(T, s, r)`, `parse_f64`.
-- **fmt** (`import std.str.fmt`): `fmt(comptime f, .{args})` is a macro checked at compile time (misuse: `C011 fmt: ..`). Returns a lazy value with `.write_to(dyn io.Writer) IoError!void`, `.len()`, `.to_string(alloc)`, `.append_to(&mut String)`. Pass linear arguments as `&s`.
+- **fmt** (`import std.str.fmt`): `fmt(comptime f, args..)` (`fmt("{} {}", a, b)`) is a macro checked at compile time (misuse: `C011 fmt: ..`). Returns a lazy value with `.write_to(dyn io.Writer) IoError!void`, `.len()`, `.to_string(alloc)`, `.append_to(&mut String)`. Pass linear arguments as `&s`.
   - Specs: `{} {:?} {:[[fill]align][+][0][width][.prec][x|X|b|o|e|c|?]}` and `{{ }}`; no positional arguments, no `#`. `{:>6}` → `     r`, `{:08.3}` → `0003.142`, `{:x}` → `ff`.
   - A user type supports `{}` with `fn format(self: &Self, w: dyn io.Writer) io.IoError!void`.
 - **math** (explicit `T`, never traps): `checked_pow`, `isqrt`, `gcd`, `abs ?T`, `div_floor ?T`, `count_ones`, `rotl`, `to_le_bytes`; `clamp(T, x, comptime lo, comptime hi)` returns a Range. `math.float`: `sqrt floor is_nan pow sin ..`.
@@ -512,8 +514,8 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     out.print("hello\n")?
     let w = dyn io.Writer(&mut out)
-    fmt("{} + {} = {}\n", .{2, 3, 2 + 3}).write_to(w)?
-    fmt("argc = {}\n", .{env.args().len()}).write_to(w)?
+    fmt("{} + {} = {}\n", 2, 3, 2 + 3).write_to(w)?
+    fmt("argc = {}\n", env.args().len()).write_to(w)?
     env.finish()
     Ok({})
 }
@@ -638,7 +640,7 @@ const MSG = @embed_file("../data/msg.txt")
 pub fn main(env: Env) !void {
     var o = env.stdout()
     let p = Point.new(2, 3)
-    let r = fmt("{} {} {}\n", .{p.sum(), u.answer(), MSG.len}).write_to(dyn io.Writer(&mut o))
+    let r = fmt("{} {} {}\n", p.sum(), u.answer(), MSG.len).write_to(dyn io.Writer(&mut o))
     env.finish()
     r
 }
@@ -703,7 +705,6 @@ test "list" (alloc: Allocator) {
 - A bare `E!T` statement is W001 (a warning). Write `?` or `_ = e`.
 
 ## 12. Not yet implemented (do not use; absent std modules are N009)
-- **5.1c**: `@satisfies(I, ..)`, variadic macro params (`..Ast(.Expr)` is S001), variadic `fmt("..", a, b)` without `.{..}` (today `.{..}` is required).
 - `add_unchecked` (T015), slice `get_unchecked` (N004), `std.hint`.
 - **5.2** formatter. **5.3** `Vector(N, T)`, SIMD, `std.simd`, `std.arch`, `std.target`, `--cpu`.
 - **Phase 6**: C interop (`@repr(c)`, `@export`, structs across the C ABI, untagged `union`, bindgen, `--link-arg`; FFI today is `extern "c" {..}` only); `std.net`, `std.thread`, `std.sync`, `Send`/`Sync`, `std.fiber`, `std.event`, compress, crypto, json; Windows. **macOS is partial**: anything using `std.sys` (allocators, `Env`, fs) is D005 until 6h.

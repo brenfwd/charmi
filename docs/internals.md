@@ -182,7 +182,10 @@ emitted. The **line** of the primary span is part of the test contract
 | instance notes (phase 4b) | sema (`Checker.note_instance`, members of constructed types in `check_fn_body` and `eval_const`, a constructor's evaluation in `memo_finish`) and the CIR checkers (`HFunction.instance_notes`, copied to an instance's closures), through `diagnostics.note_instance_errors` | an error found in an instance stays at the generic body's span and gets "in the instance `max(T = Ticket)`, first instantiated at FILE:LINE:COL", innermost first, at most 8, then "... in more instances"; the same (code, span, message) of another instance is dropped and counted ("also reported for N more instances") (D-150, D-153) |
 | M004 (phase 4e) | sema (`BodyChecker.quote_splice` / `report_bad_splice`, `quote_repeat`, `check_intrinsic_call`) and comptime.py (`Evaluator.emit_repeat`, `meta_lit`, `meta_ast_binary`, `meta_ast_field`) | the `$x` splice of a value that is not code (an integer, bool, string, `type`, struct, a slice outside `$( ... )*`), the `$(` of a repetition naming no slice or -- when evaluated -- over slices of different lengths (a note with both lengths, frame labels as for C009), the `std.meta.lit(..)` / `std.meta.ast.binary(..)` / `std.meta.ast.field(..)` call whose value has no literal / whose operator is not a binary one / whose name token is no identifier or decimal tuple index (D-172, D-173, D-176, D-179) |
 | W001 (phase 5.1b, warning) | sema (`BodyChecker.warn_unused_result`, called where a value is discarded as a bare statement: `check_stmt`'s `ast.ExprStmt`, `check_block`'s void-expected tail and `check_arm_body`'s void arm; not `check_assign`, so `_ = e` is silent) | a free `E!T` (`T.is_result`, not `?T`, not linear -- that stays L006) discarded in statement position, at the value; there is no tail walk: an `if` / `match` / block statement is checked with a `void` expectation, so each branch tail is discarded by the branch's own block or arm and warns there (D-291).  Reported once per (code, span) through `Checker.reported_once`, so generic instances, comptime `for` unrollings and a `defer` body's per-exit copies (checked once in sema) do not repeat it; skipped inside an `errdefer`'s call; macro-made code gets `link_expansion` (a label at the origin and the expansion note) like errors |
-| M005 (phase 5e, warning) | sema (`BodyChecker.warn_unexpanded_macro`, from `check_method_call`) | in comptime code, a method call on a call of a function returning code written with a brace argument (`fmt("{}", .{12}).len()` in a `const` initializer is `Tokens.len`; once per call site; D-254) |
+| M005 (phase 5e, warning) | sema (`BodyChecker.warn_unexpanded_macro`, from `check_method_call`) | in comptime code, a method call on a call of a function returning code written with a brace argument or passing arguments to a variadic code parameter (`fmt("{}", 12).len()` in a `const` initializer is `Tokens.len`; once per call site; D-254, D-292) |
+| M006 (phase 5.1c) | sema (`Checker.check_rest_params` from `declare_fn_in_module`, once per declaration; `BodyChecker.rest_call_ok` from `check_template_call`, `comptime_only_call`, `finish_fn_call`) | the variadic parameter that is not the last, the second of two, not `comptime`, of an element type other than `Ast(.Expr)` / `Tokens`, or in a function returning no code; the trailing brace argument of a call of a macro with one; after a declaration's M006 (`FnSymbol.rest_error`) its calls report nothing (D-292) |
+| T039 (phase 5.1c) | sema (`Checker.satisfies_attr_form` from `check_attrs`; `check_declared_satisfies`) | a `@satisfies` on anything but a `struct` / `enum` type expression (a `fn`, an `interface`, a `const` of anything else, module attributes), with no argument, a keyword argument (at its value), or an interface listed twice (the second, with a label at the first); a `union` reports only its T015 (D-294) |
+| C005 (`@satisfies`, phase 5.1c) | sema (`Checker.check_declared_satisfies`, through `report_unsatisfied`; queued by `queue_satisfies`, drained by `drain_satisfies` / `satisfies_first`) | the attribute's argument naming the interface, label "`@satisfies` declares `T` satisfies `I`", notes and labels as for a constraint, plus a mismatch for a member less visible than both the type and the interface (`visibility_mismatches`); an instance's gets its instance note and a label at the outermost call that made it.  The failed pair (`Checker.declared_failed`) makes later `require_satisfies` calls fail silently.  N005 (no interface) and N001 (`Self` / `@This()`, `self_in_satisfies`) at the argument (D-294) |
 | T001 (intrinsics, phase 4e) | sema (`Checker.intrinsic_attr`, `check_intrinsic_sig`) | an unknown intrinsic name; the name of a declaration whose signature differs from the operation's (`INTRINSIC_SIGS`; its calls then report nothing, D-173, D-179) |
 | T006 (`push`, phase 4e) | sema (`BodyChecker.check_meta_method`, `check_borrow`; `code_readonly_reason`) | the receiver of `push` that is no mutable place -- a constant, a comptime parameter, a read-only field such as `g.tokens`, a temporary -- and `&mut` of a constant code value or a read-only field (D-173, D-179) |
 | T015 (splicing, phase 4e / 4f) | sema (`Checker.report_splice_later`: `comptime_only_call`, `check_intrinsic_call`) | the run-time call of a macro through method-call syntax, which is not spliced (D-182); `@intrinsic` outside the standard library: the attribute (D-173); a generated `import` (D-183) |
@@ -1444,11 +1447,9 @@ resolve can reject them with a helpful N009.
   Box(T).from_raw(p, alloc) }.unbox().member(args)`), listed in
   `HProgram.functions`.  `HProgram.ldyn_uses` / `iface_uses` are for tools.
 
-### Phase 5e: `.{...}` and `@type_of` (D-248, D-249)
+### Phase 5e: `@type_of` (D-249; 5e's `.{...}`, D-248, was removed in 5.1c, D-293)
 
-* `BodyChecker.check_expr` reads an `ast.DotName` with `elems` as the
-  tuple literal `ast.Tuple(elems)` (`.{}` is `HVoidLit`); `sema.UNSUPPORTED_EXPRS`
-  is empty now.
+* `sema.UNSUPPORTED_EXPRS` is empty.
 * `@type_of(e)` (`KNOWN_BUILTINS`): `BodyChecker.unevaluated_type` checks
   `e` with `ct_floor` cleared (so run-time locals may be named inside a
   comptime argument) and returns only its type; the HIR is discarded, so
@@ -1457,15 +1458,6 @@ resolve can reject them with a helpful N009.
   run-time code; in a type expression `Checker.eval_type_inner` calls
   `type_of_type`, which needs `Checker.type_of_body`, set by
   `BodyChecker.eval_type` while it lends its scope.
-* Raw `.{ ... }` (D-248): `lexer.GroupMarker.candidate` opens a raw group
-  for the `{` of a `.{` directly after a call's `(` or `,`; the parser
-  (`Parser.raw_dot_tuple`) parses the elements silently and keeps the
-  group in `ast.DotName.raw` (`bad` when the element parse failed, its
-  diagnostics in `raw.errors`); `macros.ast_kids` walks `raw`, so the
-  remapper gives a group in an expansion its `trees`.  `check_expr` hands
-  `raw` to `check_raw_group` for a `Tokens` / `Ast(K)` expected type, else
-  reports `raw.errors` and checks the tuple; `check_unread_groups` reports
-  a `bad` group no code checked.
 * `@field(x, name)`, `@tag_of(r)`, `@payload_of(r, i)` (D-250):
   `check_field_builtin` evaluates `name` (`comptime_bytes`) and checks a
   fresh `ast.Field`; `check_variant_builtin` builds a by-reference
@@ -1473,12 +1465,53 @@ resolve can reject them with a helpful N009.
   binding `&payload` into `Some`, `_` into `None`), so lowering and the
   checkers see ordinary matches.
 * For tools, `Checker.type_uses` -> `HProgram.type_uses`: (span, type,
-  "tuple" / "type_of") of each `.{..}` and `@type_of(e)`; the language
-  server shows them on hover, and a macro-made `@type_of(args)` (fmt's)
-  gives a `fmt` call's argument types.
+  "type_of") of each `@type_of(e)`; the language server shows them on
+  hover, and a macro-made `@type_of(args)` (fmt's) gives a `fmt` call's
+  argument types.
 * Link names (D-252): `resolve.link_safe` / `comptime.link_spelling`
   write control characters of an instance's arguments as `\xNN`, so every
   LLVM symbol is one line in LLVM's frame-size report (P007).
+
+### Phase 5.1c: `@satisfies` and variadic macro parameters (D-292..D-294)
+
+* `ast.Param.rest` (`comptime args: ..T`, `ty` the element type);
+  `resolve.FnSymbol.rest_error` after an M006 (`Checker.check_rest_params`).
+  A template's variadic parameter is bound in `check_template_call`, a macro
+  function's is its last HIR parameter (`[]Ast(.Expr)` / `[]Tokens`,
+  `check_rest_args`); both build the value with `BodyChecker.rest_value`:
+  each remaining argument's code from `Checker.arg_code` -- the original
+  trees of an expansion's call (`ast.Call.code_frag` / `arg_slots`, set by
+  `macros.Remapper.node`) or the file's tokens lexed again
+  (`Checker.file_tokens`, `sema.tokens_within`) read with `macros.raw_trees`
+  in the caller's context --, parsed with `macros.parse_tokens` for
+  `Ast(.Expr)`, frozen into a static `VSlice` (`HMetaValue`).
+  `mark_groups_read` marks the raw groups inside as read (D-190).
+* `@satisfies`: `Parser.parse_const_decl` moves the item form onto a
+  `struct` / `enum` / `union` value's `attrs`; `check_attrs(.., type_expr)`
+  checks the form (`satisfies_attr_form`, T039); `create_struct` /
+  `create_enum` queue each well-formed attribute (`queue_satisfies`:
+  type, attribute, module, environment, outermost instantiating call),
+  skipping pre-check-only types; `drain_satisfies` runs the queue after
+  step 3's signatures, after each outermost `run_comptime` (`ct_runs`) and
+  after the bodies; `satisfies_first` runs a type's pending checks before
+  `require_satisfies` answers for it.  `check_declared_satisfies` evaluates
+  each argument with `eval_constraint_type` in the type's environment and
+  module, checks `satisfies(t, I, module)` plus `visibility_mismatches`,
+  reports through `report_unsatisfied` (C005) and records
+  `declared_failed`; it runs as real work (`begin_real`), never as a
+  generic pre-check's, and records each (type, interface) listing in
+  `satisfies_listed` (a second listing, in any attribute, is T039; D-295).
+  `macros.parse_tokens` nests raw groups again (`lexer.nest_groups`) like
+  `parse_code`, so a trailing-group macro call parses as one `Expr`
+  argument; `check_unread_groups` reads a variadic parameter's unread
+  group as its parameter does (`sweep_param`).
+  `UntakenResolver.type_body` resolves the arguments of
+  an untaken branch's type.  The language server walks the arguments
+  (`Indexer.walk_attrs`, also for a type function's result) and lists them
+  on a type's hover (`features.satisfies_names`).
+* `borrow_free_comptime` accepts `hir.HQuoteRepeat` over copyable element
+  locals and `hir.HIf`, so `fmt`'s instance per call stays on the fast path
+  (D-293).
 
 ### Phase 5d: `for` over iterators and drains (D-244), `T.copyable`
 
@@ -2830,9 +2863,9 @@ a non-Linux build.
   `std/math/float.charmi` (`pub import`ed by `std.math`: the `float.*`
   intrinsic wrappers, classification, the libm wrappers, the constants) and
   the package-private `std/math/libm.charmi` (`@link("m")` and the `extern
-  "c"` block).  `std/hash.charmi` re-exports `std/hash/{fxhash, siphash,
-  crc32, sha1, sha256, md5}.charmi` with type aliases and defines `Hasher`
-  and `to_hex`.  All of std.hash is pure safe Charmi (grep-tested); only the
+  "c"` block).  `std/hash.charmi` re-exports `std/hash/{hasher, fxhash, siphash,
+  crc32, sha1, sha256, md5}.charmi` with type aliases (`Hasher` lives in
+  `std/hash/hasher.charmi` since 5.1c, D-294) and defines `to_hex`.  All of std.hash is pure safe Charmi (grep-tested); only the
   libm wrappers contain `unsafe`, each with a `// SAFETY:` comment.
 * Compile-time costs: the first use of `std.math` / `std.hash` adds under 3 s
   to `check`; the CRC table is built once (a constant global); a `const`
@@ -2869,10 +2902,12 @@ a non-Linux build.
   `round_shortest`) formats, and `std/str/parse.charmi`'s `parse_bits` /
   `float_bits` parse with it; the only run-time `unsafe` of std/str are the
   float bit casts there.  std.testing renders floats with `std.str.num`.
-* `fmt` (D-252, D-253): the macro (std/str.charmi; two statements, as it
-  is instantiated per call) quotes `{ let args = .{ $args }  comptime if
-  not format.check(F, @type_of(args)) { @compile_error(format.why(..)) }
-  format.Formatted(F, @type_of(args)).new(args) }`.
+* `fmt` (D-252, D-253, D-293): the macro (std/str.charmi; `comptime args:
+  ..Ast(.Expr)`, three statements, as it is instantiated per call) quotes
+  `{ let args = TUP  comptime if not format.check(F, @type_of(args)) {
+  @compile_error(format.why(..)) }  format.Formatted(F,
+  @type_of(args)).new(args) }`, TUP `( $( $args, )* )` or `{}` for no
+  argument.
   `std/str/format.charmi` holds `parsed(f)` (no template: one pass,
   `parse_into`, memoized per string because its result holds a `type`;
   the layout `[]Slot`, the text pieces, the placeholder columns and the

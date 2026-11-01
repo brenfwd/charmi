@@ -2472,30 +2472,8 @@ if __name__ == "__main__":
 
 
 class AnonTupleTypeOfTests(SemaTestCase):
-    """Phase 5e (decisions D-248, D-249): `.{...}` and `@type_of`."""
-
-    def test_anon_tuple_is_a_tuple_literal(self):
-        prog = self.ok("""
-            fn f() u32 {
-                let t = .{1u8, 2u32}
-                let one = .{3u16}
-                let v = .{}
-                let _ = v
-                let p: (u8, u32) = .{4, 5}
-                t.1 + p.1 + (one.0 as u32)
-            }
-        """)
-        f = self.fn(prog, "f")
-        self.assertIsInstance(self.let_init(f, "t").ty, T.TupleType)
-        self.assertEqual(self.let_init(f, "v").ty, T.VOID)
-
-    def test_anon_tuple_mismatch(self):
-        self.expect("""
-            fn f() void {
-                let x: u32 = .{1, 2}    // <- T001
-                let _ = x
-            }
-        """)
+    """Phase 5e (decisions D-249): `@type_of` (5e's `.{...}` was removed in
+    phase 5.1c, D-293)."""
 
     def test_type_of_in_type_positions(self):
         prog = self.ok("""
@@ -2504,7 +2482,7 @@ class AnonTupleTypeOfTests(SemaTestCase):
                 let a: u16 = 1
                 let b: @type_of(a) = 2
                 let _ = b
-                size(@type_of(.{a, a}))
+                size(@type_of((a, a)))
             }
         """)
         f = self.fn(prog, "f")

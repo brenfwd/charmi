@@ -285,6 +285,9 @@ def fn_signature(idx: Index, d: Def) -> str:
         if ty is None:
             ty = node_text(idx, p.ty, 60) or "?"
         pre = "comptime " if getattr(p, "is_comptime", False) else ""
+        if getattr(p, "rest", False):
+            # A variadic macro parameter (phase 5.1c, D-292): as written.
+            ty = ".." + (node_text(idx, p.ty, 60) or "?")
         parts.append(f"{pre}{p.name}: {ty}")
         i += 1
     if getattr(fn, "is_variadic", False):
@@ -474,6 +477,24 @@ def test_notes(d: Def) -> list[str]:
     return notes
 
 
+def satisfies_names(idx: Index, node: object) -> list[str]:
+    """The interfaces a ``struct`` / ``enum`` type expression declares with
+    ``@satisfies(..)``, as written (phase 5.1c, decisions D-294)."""
+    out: list[str] = []
+    for a in getattr(node, "attrs", []) or []:
+        if getattr(a, "name", "") != "satisfies":
+            continue
+        for x in getattr(a, "args", []) or []:
+            sp = getattr(x, "span", None)
+            src = getattr(sp, "file", None)
+            if sp is None or src is None:
+                continue
+            text = squash(src.text[sp.start:sp.end], 60)  # its own file's text (std's too)
+            if text:
+                out.append(text)
+    return out
+
+
 def def_notes(idx: Index, d: Def) -> list[str]:
     notes: list[str] = []
     k = d.kind
@@ -508,6 +529,10 @@ def def_notes(idx: Index, d: Def) -> list[str]:
                          "consumed exactly once")
         else:
             notes.append("kind: **free** — values may be copied and discarded implicitly")
+        declared_ifaces = satisfies_names(idx, unparen(getattr(d.node, "value", None)))
+        if declared_ifaces:
+            # `@satisfies(..)` (phase 5.1c, decisions D-294).
+            notes.append("satisfies (declared): " + ", ".join(f"`{n}`" for n in declared_ifaces))
         fns = [m.name for m in d.children if m.kind in ("method", "assoc_fn")]
         if fns:
             notes.append("associated fns: " + ", ".join(f"`{n}`" for n in fns))
@@ -930,7 +955,7 @@ def builtin_hover(idx: Index, node: A.BuiltinCall) -> str | None:
     return None
 
 
-FMT_SIGNATURE = "pub fn fmt(comptime f: []u8, comptime args: Tokens) Tokens"
+FMT_SIGNATURE = "pub fn fmt(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens"
 
 
 def unescape_charmi(lit: str) -> str:
@@ -1101,12 +1126,6 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     mc = idx.macro_at(offset)
     if mc is not None:
         return {"contents": {"kind": "markdown", "value": macro_hover(mc, idx)}, "range": li.range_of(mc[0], mc[1])}
-    tup = idx.tuple_at(offset)
-    if tup is not None:
-        # `.{a, b}` (phase 5e, D-248): the tuple type it is.
-        md = hover_markdown(type_str(tup[2]) or str(tup[2]), ["anonymous tuple `.{..}`: the tuple literal `(a, b,)`"],
-                            None)
-        return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(tup[0], tup[1])}
     bnode = idx.builtin_at(offset)
     if bnode is not None:
         bmd = builtin_hover(idx, bnode)

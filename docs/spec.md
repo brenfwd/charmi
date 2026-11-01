@@ -1153,10 +1153,10 @@ Runs after Phase 5. Removes the owner/worker split that `?` forces today in any 
 
 Runs after Phase 5.1 and 5.1b (`W001`) and before Phase 5.2, whose formatter lays out the new attribute and the variadic calls, and 5.3 (user decisions 2026-11-01).
 
-- [ ] `@satisfies(I1, I2, ..)` on a `struct` or `enum` type expression (3.5): checked once at the definition, or once per instance of a type function with interface arguments that may use its comptime parameters; `C005` at the attribute with one note per member, reported once; satisfaction stays structural. Codes recorded in `docs/decisions.md`.
-- [ ] Every std type documented as satisfying an interface declares it with `@satisfies`; an example and reject tests; language-server hover and diagnostics and VS Code grammar support.
-- [ ] Variadic macro parameters `comptime args: ..Ast(.Expr)` / `..Tokens` (6.4), and `fmt` written with one: `fmt("the child said: {} ({} bytes)", Str.from_utf8(said)?, said.len)`, with its expansion, checks and output unchanged.
-- [ ] The anonymous tuple syntax `.{...}` is removed: a parse error with a help naming `(a, b)` and the variadic call, and every use in `std/`, `examples/`, `tests/`, `editors/` and the docs rewritten.
+- [x] `@satisfies(I1, I2, ..)` on a `struct` or `enum` type expression (3.5): checked once at the definition, or once per instance of a type function with interface arguments that may use its comptime parameters; `C005` at the attribute with one note per member, reported once; satisfaction stays structural. Codes recorded in `docs/decisions.md`.
+- [x] Every std type documented as satisfying an interface declares it with `@satisfies`; an example and reject tests; language-server hover and diagnostics and VS Code grammar support.
+- [x] Variadic macro parameters `comptime args: ..Ast(.Expr)` / `..Tokens` (6.4), and `fmt` written with one: `fmt("the child said: {} ({} bytes)", Str.from_utf8(said)?, said.len)`, with its expansion, checks and output unchanged.
+- [x] The anonymous tuple syntax `.{...}` is removed: a parse error with a help naming `(a, b)` and the variadic call, and every use in `std/`, `examples/`, `tests/`, `editors/` and the docs rewritten.
 
 ### Phase 5.2: Formatter
 

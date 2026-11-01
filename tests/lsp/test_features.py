@@ -1785,16 +1785,16 @@ class LinearDynDiagnosticsTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
 
 
-# Phase 5e (decisions D-248, D-249, D-252): hover on `.{..}`, `@type_of(e)`
-# and a `fmt(..)` call; fmt's C011 is published at the call with the
+# Phase 5e (decisions D-249, D-252, D-293): hover on `@type_of(e)` and a
+# `fmt(..)` call (variadic since phase 5.1c); fmt's C011 is published at the call with the
 # expansion label as related information.
 STR_PROGRAM = """\
 import std.str.fmt
 
 fn width(x: i32, ok: bool) usize {
-    let t = .{x, ok}
+    let t = (x, ok)
     let n: @type_of(t.0) = 3
-    fmt("{} and {:>5}", .{x, ok}).len() +% n.truncate(usize)
+    fmt("{} and {:>5}", x, ok).len() +% n.truncate(usize)
 }
 
 pub fn main() i32 {
@@ -1807,7 +1807,7 @@ STR_BAD = """\
 import std.str.fmt
 
 pub fn main() i32 {
-    let n = fmt("{:x}", .{2.5}).len()
+    let n = fmt("{:x}", 2.5).len()
     n.truncate(i32)
 }
 """
@@ -1833,18 +1833,13 @@ class StrFmtFeatureTest(unittest.TestCase):
     def test_no_diagnostics(self):
         self.assertEqual(self.diags, [])
 
-    def test_hover_on_an_anonymous_tuple(self):
-        h = self.hover(".{x, ok}")
-        self.assertIn("(i32, bool)", h)
-        self.assertIn("anonymous tuple", h)
-
     def test_hover_on_type_of(self):
         h = self.hover("@type_of", delta=1)
         self.assertIn("type i32", h)
 
     def test_hover_on_a_fmt_call(self):
         h = self.hover("fmt(\"{}", delta=1)
-        self.assertIn("pub fn fmt(comptime f: []u8, comptime args: Tokens) Tokens", h)
+        self.assertIn("pub fn fmt(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens", h)
         self.assertIn("placeholder 1 `{}`: `i32`", h)
         self.assertIn("placeholder 2 `{:>5}`: `bool`", h)
         self.assertIn("expands to:", h)

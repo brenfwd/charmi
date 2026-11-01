@@ -1113,6 +1113,12 @@ class Parser:
             is_comptime = True
         name_tok = self.expect_ident("parameter name")
         self.expect(":")
+        rest = False
+        if self.at(".."):
+            # `comptime args: ..Ast(.Expr)`: a macro's variadic parameter
+            # (spec 6.4; phase 5.1c, decisions D-292).
+            self.advance()
+            rest = True
         ty = self.parse_type()
         return ast.Param(
             span=self.span_from(start),
@@ -1120,6 +1126,7 @@ class Parser:
             name_span=name_tok.span,
             ty=ty,
             is_comptime=is_comptime,
+            rest=rest,
         )
 
     def parse_type(self) -> ast.Expr:
@@ -1134,6 +1141,19 @@ class Parser:
             ty = self.parse_type()
         self.expect("=")
         value = self.parse_expr(0, False)
+        if isinstance(value, (ast.StructType, ast.EnumType, ast.UnionType)):
+            # `@satisfies(I) const S = struct { .. }`: the attribute belongs
+            # to the type expression (spec 3.5; phase 5.1c, decisions D-294).
+            kept: list[ast.Attribute] = []
+            moved: list[ast.Attribute] = []
+            for a in attrs:
+                if a.name == "satisfies":
+                    moved.append(a)
+                else:
+                    kept.append(a)
+            if len(moved) > 0:
+                attrs = kept
+                value.attrs = moved + value.attrs
         return ast.ConstDecl(
             span=self.span_from(start),
             is_pub=is_pub,
@@ -1899,63 +1919,21 @@ class Parser:
         self.nl_sensitive = saved
         return ast.Paren(span=self.span_from(start), inner=first, invisible=open_tok.invisible)
 
-    def dot_tuple_elems(self) -> list[ast.Expr]:
-        """The elements of ``.{ ... }`` from its ``{`` to its ``}``."""
-        self.advance()
-        saved = self.nl_sensitive
-        self.nl_sensitive = False
-        elems: list[ast.Expr] = []
-        while not self.at("}"):
-            elems.append(self.parse_expr(0, False))
-            if not self.accept(","):
-                break
-        self.expect_close("}", "`,` or `}`")
-        self.nl_sensitive = saved
-        return elems
-
-    def raw_dot_tuple(self, start: int) -> ast.Expr:
-        """A ``.{ ... }`` lexed as a raw group (a whole call argument; phase
-        5e, decisions D-248): its silent parse as tuple elements, and the
-        group, which a ``comptime Tokens`` parameter takes instead."""
-        i = self.pos
-        saved = self.silent_begin()
-        elems: list[ast.Expr] = []
-        bad = False
-        try:
-            elems = self.dot_tuple_elems()
-        except ParseError:
-            bad = True
-        errs = self.silent_end(saved)
-        if has_syntax_error(errs):
-            bad = True
-        if bad:
-            elems = []
-        raw = self.make_raw_group(i, None, errs)
-        self.skip_group(i)
-        return ast.DotName(span=self.span_from(start), ident=None, elems=elems, raw=raw, bad=bad)
-
     def parse_dot_name(self) -> ast.Expr:
         dot = self.advance()
         start = dot.span.start
-        if self.at("{") and self.at_group():
-            return self.raw_dot_tuple(start)
         if self.at("{"):
-            self.advance()
-            saved = self.nl_sensitive
-            self.nl_sensitive = False
-            elems: list[ast.Expr] = []
-            while not self.at("}"):
-                elems.append(self.parse_expr(0, False))
-                if not self.accept(","):
-                    break
-            self.expect_close("}", "`,` or `}`")
-            self.nl_sensitive = saved
-            return ast.DotName(span=self.span_from(start), ident=None, elems=elems)
+            # Phase 5e's anonymous tuples were removed (phase 5.1c,
+            # decisions D-293): S001, recovered from like any syntax error.
+            self.fail("anonymous tuples `.{..}` were removed", "S001", Span(self.src, start, self.cur().span.end),
+                      label="`.{` is no longer an expression",
+                      help="write `(a, b)` / `(a,)` / `{}`, or pass the arguments to `fmt` directly: "
+                           "`fmt(\"{} {}\", a, b)` (decisions D-293)")
         n = self.cur()
         if n.kind == "ident" or n.kind == "kw":
             self.advance()
             return ast.DotName(span=self.span_from(start), ident=n.text)
-        self.fail_expected("a name or `{` after `.`")
+        self.fail_expected("a name after `.`")
         raise ParseError()  # not reached
 
     def attrs_before_type_ahead(self) -> bool:
@@ -2932,9 +2910,12 @@ def to_tree(node: object, spans: bool) -> object:
             t.append(to_tree(node.body, spans))
         return t
     if isinstance(node, ast.Param):
+        ty_tree = to_tree(node.ty, spans)
+        if node.rest:
+            ty_tree = ["..", ty_tree]  # a variadic macro parameter (phase 5.1c)
         if node.is_comptime:
-            return [head("comptime", node, spans), node.name, to_tree(node.ty, spans)]
-        return [head(node.name, node, spans), to_tree(node.ty, spans)]
+            return [head("comptime", node, spans), node.name, ty_tree]
+        return [head(node.name, node, spans), ty_tree]
     if isinstance(node, ast.ConstDecl):
         t = [head("const", node, spans), node.name]
         t.extend(item_flags(node))
@@ -3042,12 +3023,7 @@ def to_tree(node: object, spans: bool) -> object:
     if isinstance(node, ast.Name):
         return head(node.ident, node, spans)
     if isinstance(node, ast.DotName):
-        if node.elems is None:
-            return head("." + str(node.ident), node, spans)
-        t = [head(".{}", node, spans)]
-        for e in node.elems:
-            t.append(to_tree(e, spans))
-        return t
+        return head("." + str(node.ident), node, spans)
     if isinstance(node, ast.Field):
         return [head(".", node, spans), to_tree(node.base, spans), node.name]
     if isinstance(node, ast.Index):

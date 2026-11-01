@@ -2,7 +2,7 @@
 D-268, D-269, D-273), end to end over JSON-RPC: hover shows the `///` docs of
 `math.isqrt`, `float.sqrt` and `sha256.Sha256.update`; definition opens
 std/math.charmi and std/hash/sha256.charmi; completion after `import std.`
-lists `math` and `hash`, after `import std.hash.` the six modules; the
+lists `math` and `hash`, after `import std.hash.` the seven modules (`hasher` since 5.1c); the
 float constants `f64.INF` ... complete and hover as read-only properties;
 `bit_cast`, `round_from` and `try_from` complete and hover with their
 signatures; opening a std file publishes no diagnostics."""
@@ -107,7 +107,7 @@ class MathHashFeatureTest(unittest.TestCase):
         self.assertIn("hash", labels)
         items = self.complete("import std.hash\n", "import std.hash.\n", "import std.hash.", 20)
         labels = sorted(i["label"] for i in items if i["label"] != "*")
-        for m in ("crc32", "fxhash", "md5", "sha1", "sha256", "siphash"):
+        for m in ("crc32", "fxhash", "hasher", "md5", "sha1", "sha256", "siphash"):
             self.assertIn(m, labels)
 
     def test_float_constants(self):

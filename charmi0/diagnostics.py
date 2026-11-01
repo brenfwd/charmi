@@ -236,6 +236,7 @@ ERROR_CODES: dict[str, str] = {
     "T036": "a test's error carries a linear value",
     "T037": "a test takes no parameter, `env: Env`, `alloc: Allocator` or both",
     "T038": "misplaced or malformed `errdefer`",
+    "T039": "misplaced or malformed `@satisfies`",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations
@@ -296,6 +297,7 @@ ERROR_CODES: dict[str, str] = {
     # `std.meta.lit` of a value with no literal.
     "M004": "invalid `quote` splice",
     "M005": "a macro call with a brace argument used as a value in comptime code (it is not expanded there)",
+    "M006": "invalid variadic macro parameter or call",
     # Driver
     "D001": "cannot read input file",
     "D002": "linker or LLVM failure",

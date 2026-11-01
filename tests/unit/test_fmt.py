@@ -1,8 +1,8 @@
 """Phase 5e: std.str's comptime-checked `fmt` (decisions D-248, D-252, D-253).
 
-* The expansion text of `fmt("{} {}", .{a, b,})` (each argument evaluated
-  once into a hygienic tuple `.{a, b,}`), and of a call with no arguments
-  (`.{}`, i.e. `{}`).
+* The expansion text of `fmt("{} {}", a, b,)` (each argument evaluated
+  once into a hygienic tuple `(a, b,)`), and of a call with no arguments
+  (`{}`); decisions D-293.
 * Every misuse is C011 at the caller's `fmt(...)` call -- line and column
   of the call, a `fmt:` message naming the placeholder, its column and the
   argument type -- with a label at std.str's expansion.
@@ -57,17 +57,17 @@ class ExpansionTests(unittest.TestCase):
 pub fn main() i32 {
     let a = 1
     let b = true
-    let n = fmt("{} {}", .{a, b,}).len() +% fmt("x", .{}).len()
+    let n = fmt("{} {}", a, b,).len() +% fmt("x").len()
     n.truncate(i32)
 }
 """)
         self.assertEqual(errors(diags), [], diags.render("short"))
         uses = [(e[0].line, e[0].col, e[3]) for e in res.hprog.expansions]
         self.assertEqual(uses, [
-            (5, 13, '{ let args = . { a , b , } comptime if not format . check ( "{} {}" , @type_of ( args ) ) '
+            (5, 13, '{ let args = ( a , b , ) comptime if not format . check ( "{} {}" , @type_of ( args ) ) '
                     '{ @compile_error ( format . why ( "{} {}" , @type_of ( args ) ) ) } '
                     'format . Formatted ( "{} {}" , @type_of ( args ) ) . new ( args ) }'),
-            (5, 45, '{ let args = . { } comptime if not format . check ( "x" , @type_of ( args ) ) '
+            (5, 42, '{ let args = { } comptime if not format . check ( "x" , @type_of ( args ) ) '
                     '{ @compile_error ( format . why ( "x" , @type_of ( args ) ) ) } '
                     'format . Formatted ( "x" , @type_of ( args ) ) . new ( args ) }'),
         ])
@@ -75,7 +75,7 @@ pub fn main() i32 {
     def test_memoized_per_string_and_types(self) -> None:
         res, diags = check_text("""import std.str.fmt
 pub fn main() i32 {
-    let n = fmt("{} {}", .{1, true}).len() +% fmt("{} {}", .{2, false}).len() +% fmt("{}", .{3}).len()
+    let n = fmt("{} {}", 1, true).len() +% fmt("{} {}", 2, false).len() +% fmt("{}", 3).len()
     n.truncate(i32)
 }
 """)
@@ -87,19 +87,19 @@ pub fn main() i32 {
 
 class MessageTests(unittest.TestCase):
     CASES = [
-        ('fmt("a {", .{1})', "fmt: column 3 of the format string: unclosed `{` (write `{{` for a literal brace)"),
-        ('fmt("a } b", .{})', "fmt: column 3 of the format string: stray `}` (write `}}` for a literal brace)"),
-        ('fmt("{} {}", .{1})', "fmt: the format string has 2 placeholder(s) but 1 argument(s) were given"),
-        ('fmt("ab {:x}", .{1.5})',
+        ('fmt("a {", 1)', "fmt: column 3 of the format string: unclosed `{` (write `{{` for a literal brace)"),
+        ('fmt("a } b")', "fmt: column 3 of the format string: stray `}` (write `}}` for a literal brace)"),
+        ('fmt("{} {}", 1)', "fmt: the format string has 2 placeholder(s) but 1 argument(s) were given"),
+        ('fmt("ab {:x}", 1.5)',
          "fmt: placeholder 1 (column 4) with an argument of type `f64`: `x`, `X`, `b` and `o` apply only to "
          "integers"),
-        ('fmt("{} {:.2}", .{1, 3})',
+        ('fmt("{} {:.2}", 1, 3)',
          "fmt: placeholder 2 (column 4) with an argument of type `i32`: a precision `.N` and `e` apply only to "
          "floats"),
-        ('fmt("{:c}", .{true})',
+        ('fmt("{:c}", true)',
          "fmt: placeholder 1 (column 1) with an argument of type `bool`: `c` applies only to integers (a char's "
          "code point)"),
-        ('fmt("{:300}", .{1})', "fmt: column 1 of the format string: width over 255"),
+        ('fmt("{:300}", 1)', "fmt: column 1 of the format string: width over 255"),
     ]
 
     def test_c011_at_the_call(self) -> None:
@@ -118,7 +118,7 @@ import std.str.String
 import std.heap
 pub fn main() i32 {
     let s = String.new(heap.page())
-    let n = fmt("{}", .{s}).len()
+    let n = fmt("{}", s).len()
     n.truncate(i32)
 }
 """)
@@ -133,7 +133,7 @@ class ReviewFixTests(unittest.TestCase):
 
     def test_instance_name_escapes_control_characters(self) -> None:
         res, diags = check_text('import std.str.fmt\npub fn main() i32 {\n'
-                                '    let n = fmt("a\\0\\t{}\\n\\\\", .{1}).len()\n    n.truncate(i32)\n}\n')
+                                '    let n = fmt("a\\0\\t{}\\n\\\\", 1).len()\n    n.truncate(i32)\n}\n')
         self.assertEqual(errors(diags), [], diags.render("short"))
         names = set(str(t) for t in res.hprog.constructed if "format.Formatted(" in str(t))
         self.assertEqual(names, {'std.str.format.Formatted("a\\0\\t{}\\n\\\\", (i32,))'})
@@ -145,9 +145,9 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(errors(diags), [], diags.render("short"))
 
     def test_m005_in_comptime_code_only(self) -> None:
-        res, diags = check_text('import std.str.fmt\nconst L = fmt("{}", .{12}).len()\n'
-                                'fn f(comptime t: Tokens) usize { fmt("{}", .{1}).len() }\n'
-                                'pub fn main() i32 {\n    let n = fmt("{}", .{12}).len() +% L +% f({ a })\n'
+        res, diags = check_text('import std.str.fmt\nconst L = fmt("{}", 12).len()\n'
+                                'fn f(comptime t: Tokens) usize { fmt("{}", 1).len() }\n'
+                                'pub fn main() i32 {\n    let n = fmt("{}", 12).len() +% L +% f({ a })\n'
                                 '    n.truncate(i32)\n}\n')
         self.assertEqual(errors(diags), [], diags.render("short"))
         warns = [(d.code, d.span.line) for d in diags.items if d.severity == "warning"]
@@ -187,7 +187,7 @@ class BoundTests(unittest.TestCase):
         fs = fs[:fs.rfind("{}") + 2]
         n = fs.count("{}")
         args = ", ".join(["1"] * n)
-        res, diags = check_text('import std.str.fmt\npub fn main() i32 {\n    let n = fmt("%s", .{%s}).len()\n'
+        res, diags = check_text('import std.str.fmt\npub fn main() i32 {\n    let n = fmt("%s", %s).len()\n'
                                 '    n.truncate(i32)\n}\n' % (fs, args))
         self.assertEqual(errors(diags), [], diags.render("short"))
 
@@ -200,7 +200,7 @@ class BoundTests(unittest.TestCase):
         def body(count: int) -> str:
             lines = ["import std.str.fmt", "fn f(x: i32, y: u8) usize {", "    var n: usize = 0"]
             for i in range(count):
-                lines.append('    n = n +%% fmt("v%d {} {:>4}", .{x, y}).len()' % i)
+                lines.append('    n = n +%% fmt("v%d {} {:>4}", x, y).len()' % i)
             lines += ["    n", "}", "pub fn main() i32 {", "    let _ = f(1, 2)", "    0", "}"]
             return "\n".join(lines) + "\n"
         tmp = tempfile.mkdtemp(prefix="charmi-fmt-")

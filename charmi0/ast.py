@@ -79,6 +79,10 @@ class Param(Node):
     ty: "Expr"
     is_comptime: bool = False
     hygiene: int = 0  # phase 4f: the context of a macro-made name (decisions D-185)
+    # Phase 5.1c (spec 6.4 "Variadic parameters"): written ``name: ..T``, a
+    # macro's variadic parameter taking the remaining call arguments as code
+    # (``ty`` is the element type ``T`` as written, without the ``..``).
+    rest: bool = False
 
 
 @dataclass(eq=False)
@@ -249,19 +253,10 @@ class Name(Expr):
 
 @dataclass(eq=False)
 class DotName(Expr):
-    """Leading-dot enum literal / anonymous tuple: ``.Expr`` in ``Ast(.Expr)``,
-    or ``.{a, b}`` (``elems`` set) in ``fmt("{}", .{a, b})``."""
+    """Leading-dot enum literal: ``.Expr`` in ``Ast(.Expr)``, ``.Some(x)``.
+    (5e's anonymous tuple ``.{a, b}`` was removed in phase 5.1c, D-293.)"""
 
     ident: str | None
-    elems: list["Expr"] | None = None
-    # Phase 5e (decisions D-248): a ``.{ ... }`` that is a whole call
-    # argument was lexed as a raw group, kept here so a ``comptime Tokens``
-    # / ``comptime Ast(K)`` parameter can take its tokens (spec 6.4's
-    # table); ``elems`` is its silent parse as tuple elements, whose
-    # diagnostics are ``raw.errors``, reported only when sema takes the
-    # tuple reading.  ``bad``: that parse failed (``elems`` is then empty).
-    raw: "RawGroup | None" = None
-    bad: bool = False
 
 
 @dataclass(eq=False)
@@ -343,6 +338,14 @@ class Call(Expr):
     # Phase 4f: the id of the macro expansion this call was spliced from (0:
     # written by the user), which decides its expansion depth (M003).
     expansion: int = 0
+    # Phase 5.1c (decisions D-292): for a call in a macro's expansion, the
+    # ``macros.Fragment`` it was parsed from and each argument's slot range
+    # ``(lo, hi)`` in it (``macros.Remapper``), so a variadic code parameter
+    # receives the argument's original token trees (spans and hygiene
+    # contexts); None for a call the user wrote, whose arguments are read
+    # again from its file's tokens (``sema.Checker.arg_code``).
+    code_frag: object = None
+    arg_slots: "list[tuple[int, int]] | None" = None
 
 
 @dataclass(eq=False)

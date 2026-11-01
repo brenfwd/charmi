@@ -255,8 +255,8 @@ class GroupMarker:
     * the first token after a call's ``(`` -- a ``(`` directly after an
       identifier, ``)``, ``]``, ``?`` or ``@builtin`` (on the same line where
       newlines matter), but not ``fn NAME(`` -- or after a ``,`` directly
-      inside such a ``(``, or the ``{`` of a ``.{`` in those places (an
-      anonymous tuple argument, phase 5e, D-248);
+      inside such a ``(`` (the ``.{`` of 5e's anonymous tuples was removed
+      in phase 5.1c, decisions D-293);
     * on the same line directly after the ``)`` of a call (a trailing
       group, ``html() { ... }``).
 
@@ -297,13 +297,6 @@ class GroupMarker:
         if p is None:
             return False
         if p.kind == "punct" and (p.text == "(" or p.text == ","):
-            return d > 0 and self.frames[d - 1].kind == "(" and self.frames[d - 1].call
-        q = self.prev2
-        if (p.kind == "punct" and p.text == "." and q is not None and q.kind == "punct"
-                and (q.text == "(" or q.text == ",")):
-            # `.{ ... }`, an anonymous tuple as a whole call argument (phase
-            # 5e, decisions D-248): raw, so a `comptime Tokens` parameter
-            # can take it (`fmt("{}", .{x})`).
             return d > 0 and self.frames[d - 1].kind == "(" and self.frames[d - 1].call
         if tok.nl_before and self.sensitive():
             return False

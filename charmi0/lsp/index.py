@@ -255,8 +255,9 @@ class Index:
         # start, end, the macro's signature, the expansion's text) -- and the
         # raw `{ ... }` arguments read as `Tokens`.
         self.macro_calls: list[tuple[int, int, str, str]] = []
-        # Phase 5e (D-248, D-249): the type of each `.{..}` tuple and each
-        # `@type_of(e)` sema checked, by span -> (type, "tuple" / "type_of").
+        # Phase 5e (D-249): the type of each `@type_of(e)` sema checked, by
+        # span -> (type, "type_of").  (5e's `.{..}` tuples were removed in
+        # phase 5.1c, D-293.)
         self.tuple_types: dict[tuple[int, int], tuple[object, str]] = {}
         self.macro_types: dict[int, list[object]] = {}
         self.raw_token_args: list[tuple[int, int]] = []
@@ -439,18 +440,6 @@ class Index:
             if k >= 0:
                 return (a, b)
         return None
-
-    def tuple_at(self, offset: int) -> tuple[int, int, object] | None:
-        """The innermost `.{..}` tuple whose `.{` or `}` is under
-        ``offset`` (phase 5e): its range and type."""
-        best: tuple[int, int, object] | None = None
-        for (s, e), (ty, what) in self.tuple_types.items():
-            if what != "tuple":
-                continue
-            if s <= offset <= s + 1 or e - 1 <= offset < e:
-                if best is None or s > best[0]:
-                    best = (s, e, ty)
-        return best
 
     def builtin_at(self, offset: int) -> A.BuiltinCall | None:
         """The innermost ``@name(...)`` call whose ``@name`` is under
@@ -1467,6 +1456,7 @@ class AstIndexer:
             # `List(u8).push(..)` and `self.len` resolve; its body sees the
             # constructor's parameters (`T`).
             tdef = self.anon_type_def(e)
+            self.walk_attrs(e, scope)  # `@satisfies(Sink(T))` (phase 5.1c, D-294)
             inner = Scope(scope, tdef if tdef is not None else scope.owner)
             for f in getattr(e, "fields", []) or []:
                 self.walk_expr(getattr(f, "ty", None), inner)

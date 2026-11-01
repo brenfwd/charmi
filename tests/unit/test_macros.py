@@ -122,26 +122,33 @@ pub fn main() i32 { f(1) }
         self.assertEqual(len(d.secondary), 1)
         self.assertIn("parsed as `Expr` for parameter `cond` of `ensure`", d.secondary[0].message)
 
-    def test_dot_tuple_for_a_tokens_parameter(self):
-        # phase 5e (D-248): a `.{..}` argument is the token tree for a
-        # `comptime Tokens` parameter, an ordinary tuple otherwise; its
-        # syntax errors are reported only for the tuple reading
+    def test_dot_tuple_is_removed(self):
+        # phase 5.1c (D-293): `.{..}` is S001 wherever it is written, once
         _, _, diags = front("""
-fn count(comptime t: Tokens) Tokens { let n = std.meta.lit(t.len()) quote { $n } }
-import std.meta
 fn pair(t: (i32, i32)) i32 { t.0 }
+pub fn main() i32 { pair(.{1, 2}) }
+""")
+        self.assertEqual([d.code for d in diags.items][:1], ["S001"], diags.render("short"))
+        self.assertIn("anonymous tuples `.{..}` were removed", diags.items[0].message)
+
+    def test_variadic_arguments_are_code(self):
+        # phase 5.1c (D-292): each argument of a `..Ast(.Expr)` / `..Tokens`
+        # parameter is the code written, never evaluated by the call (a
+        # run-time local is fine); a tuple is one argument, a `{ .. }` one
+        # block; the count is the slice's length
+        _, _, diags = front("""
+import std.meta
+fn count(comptime xs: ..Tokens) Tokens { let n = meta.lit(xs.len) quote { $n } }
+fn sum(comptime xs: ..Ast(.Expr)) Tokens { quote { 0 $( + $xs )* } }
 pub fn main() i32 {
-    let a = count(.{x + , ,})
-    let b = pair(.{1, 2})
-    a.truncate(i32) +% b
+    let y = 4
+    let a = count(x + 1, (1, 2), { z + })
+    let b = sum(1, y, 2 * y,)
+    let c = count()
+    a.truncate(i32) +% b +% c.truncate(i32)
 }
 """)
         self.assertEqual(diags.items, [], diags.render("short"))
-        _, _, diags2 = front("""
-fn pair(t: (i32, i32)) i32 { t.0 }
-pub fn main() i32 { pair(.{1 +, 2}) }
-""")
-        self.assertEqual([d.code for d in diags2.items], ["S001"], diags2.render("short"))
 
     def test_block_reading_for_ordinary_parameters(self):
         _, _, diags = front("""

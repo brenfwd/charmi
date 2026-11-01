@@ -361,9 +361,8 @@ class HProgram:
     # edits inside).
     expansions: list[tuple[Span, Span, str, str]] = field(default_factory=list)
     raw_token_args: list[Span] = field(default_factory=list)
-    # Phase 5e (decisions D-248, D-249): for tools, the type of each
-    # anonymous tuple `.{..}` ("tuple") and each `@type_of(e)` ("type_of")
-    # sema checked, by the expression's span.
+    # Phase 5e (decisions D-249): for tools, the type of each `@type_of(e)`
+    # ("type_of") sema checked, by the expression's span.
     type_uses: list[tuple[Span, Type, str]] = field(default_factory=list)
     # Phase 4h (decisions D-202): the function tables of the `dyn I`
     # conversions, one per (concrete type, interface), in creation order

@@ -893,11 +893,9 @@ class ControlFlow(unittest.TestCase):
         self.assertEqual(E("@This()"), "(@This)")
         self.assertEqual(E("@compile_error(\"no\")"), "(@compile_error b'no')")
         self.assertEqual(E("@set_eval_quota(10, a = 1)"), "(@set_eval_quota 10 (= a 1))")
-        self.assertEqual(E(".{a, b}"), "(.{} a b)")
-        self.assertEqual(E(".{}"), "(.{})")
         self.assertEqual(E(".Expr"), ".Expr")
         self.assertEqual(E("Ast(.Expr)"), "(call Ast .Expr)")
-        self.assertEqual(E("fmt(\"{} {}\", .{a, b})"), "(call fmt b'{} {}' (.{} a b))")
+        self.assertEqual(E("fmt(\"{} {}\", a, b,)"), "(call fmt b'{} {}' a b)")
         self.assertEqual(E(".Some(1)"), "(call .Some 1)")
         bc = expr("@bit_cast(x)")
         assert isinstance(bc, ast.BuiltinCall)
@@ -1066,7 +1064,7 @@ class Spans(unittest.TestCase):
             "-x", "&mut x", "*mut T", "x as u8", "f()?", "xs[1..2]", "T { a: 1 }", "(a, b)", "(a)",
             "[1, 2]", "[4]u8", "[]u8", "?T", "E!T", "!T", "fn(i32) i32", "if a { b } else { c }",
             "while a {}", "for x in y {}", "loop {}", "return 1", "break", "match a { _ => 1 }",
-            "fn |x| () {}", "quote { a }", "@This()", ".{a}", ".A", "struct { a: u8 }", "enum { A }",
+            "fn |x| () {}", "quote { a }", "@This()", "(a,)", ".A", "struct { a: u8 }", "enum { A }",
             "union { a: u8 }", "unsafe { a }", "comptime { a }", "a.b", "f(x)", "a + b * c",
         ]
         for text in cases:
@@ -1291,28 +1289,33 @@ class RawGroupParseTests(unittest.TestCase):
         self.assertEqual(codes(diags), [("S006", 1)])  # ordinary tokens: rule 6 is for argument groups
         self.assertEqual(body(self, "make { 1 }"), "(block make (tail (block (tail 1))))")
 
-    def test_dot_tuple_arguments_keep_their_group(self):
-        # phase 5e (D-248): `.{a, b}` as a whole argument is a tuple reading
-        # plus the raw group a `comptime Tokens` parameter takes
-        e = expr("f(.{a, b + 1,})")
-        assert isinstance(e, ast.Call)
-        d = e.args[0]
-        assert isinstance(d, ast.DotName) and d.elems is not None and d.raw is not None
-        self.assertEqual([sexp(x) for x in d.elems], ["a", "(+ b 1)"])
-        self.assertFalse(d.bad)
-        self.assertEqual([t.text for t in d.raw.tokens], ["a", ",", "b", "+", "1", ","])
-        # a tuple reading that does not parse keeps its errors silently
-        e2 = expr("f(.{a +})")
-        assert isinstance(e2, ast.Call)
-        d2 = e2.args[0]
-        assert isinstance(d2, ast.DotName) and d2.raw is not None
-        self.assertTrue(d2.bad)
-        self.assertEqual(d2.elems, [])
-        self.assertTrue(len(d2.raw.errors) > 0)
-        # outside an argument position it is an ordinary tuple
-        e3 = expr("(.{a})")
-        assert isinstance(e3, ast.Paren) and isinstance(e3.inner, ast.DotName)
-        self.assertIsNone(e3.inner.raw)
+    def test_dot_tuple_is_removed(self):
+        # phase 5.1c (D-293): `.{..}` is S001 with the help naming `(a, b)`
+        # and the variadic call; `..{` (a range bound) is unaffected
+        for text in ("fn f() { let t = .{a, b} }", "fn f() { g(.{a}) }", "fn f() { g(x, .{}) }"):
+            _, diags = parse_text(text)
+            self.assertEqual([c for c, _ in codes(diags)], ["S001"], text)
+            d = diags.items[0]
+            self.assertIn("anonymous tuples `.{..}` were removed", d.message)
+            self.assertIn("`(a, b)`", d.help or "")
+            self.assertIn("`fmt`", d.help or "")
+        _, diags = parse_text("fn f() { for i in 0..{ 3 } { g(i) } }")
+        self.assertEqual(codes(diags), [])
+
+    def test_variadic_param(self):
+        # phase 5.1c (D-292): `comptime args: ..Ast(.Expr)` / `..Tokens`
+        mod = parse_ok(self, "fn m(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens { quote { } }\n"
+                             "fn n(comptime t: ..Tokens) Tokens { quote { } }")
+        fn = mod.items[0]
+        assert isinstance(fn, ast.FnDecl)
+        self.assertEqual([p.rest for p in fn.params], [False, True])
+        self.assertEqual(sexp(fn.params[1]), "(comptime args (.. (call Ast .Expr)))")
+        fn2 = mod.items[1]
+        assert isinstance(fn2, ast.FnDecl)
+        self.assertEqual(sexp(fn2.params[0]), "(comptime t (.. Tokens))")
+        # trailing commas after the last fixed argument and after the rest
+        self.assertEqual(sexp(expr('fmt("x",)')), "(call fmt b'x')")
+        self.assertEqual(sexp(expr('fmt("{}", a,)')), "(call fmt b'{}' a)")
 
     def test_block_parse_is_kept_for_the_block_reading(self):
         e = expr("f({ let y = 1\n y })")
