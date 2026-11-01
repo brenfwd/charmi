@@ -54,6 +54,7 @@ from __future__ import annotations
 import os
 
 from . import ast
+from . import phases
 from . import project as P
 from .diagnostics import Diagnostics, Label, SourceFile, Span
 from . import types as T
@@ -1028,6 +1029,30 @@ def warn_shadowed(graph: ModuleGraph, module_path: str, found: list[tuple[P.Sour
         i += 1
 
 
+def parse_std_module(src: SourceFile, diags: Diagnostics) -> tuple[SourceFile, ast.Module]:
+    """Parse the std module ``src``, through the std AST cache (phase 5i,
+    decisions D-286, ``astcache``): a cached parse is a fresh copy of the
+    module and of its ``SourceFile`` (which its spans point to, returned
+    in place of ``src``); a parse without diagnostics is cached."""
+    from . import astcache
+    from . import parser
+
+    phases.begin("parse_std")
+    try:
+        got = astcache.load(src)
+        if got is not None:
+            phases.count("std_cache_hits", 1)
+            return got
+        phases.count("std_parses", 1)
+        before = len(diags.items)
+        module = parser.parse(src, diags)
+        if len(diags.items) == before:
+            astcache.store(src, module)
+        return src, module
+    finally:
+        phases.end()
+
+
 def load_module(graph: ModuleGraph, root: P.SourceRoot, path: str, segs: list[str], span: Span | None,
                 diags: Diagnostics) -> ModuleScope | None:
     """The scope of module ``segs`` (file ``path`` in ``root``), reading
@@ -1043,12 +1068,23 @@ def load_module(graph: ModuleGraph, root: P.SourceRoot, path: str, segs: list[st
     src = read_module_source(graph, path, span, diags)
     if src is None:
         return None
-    ms = ModuleScope(parser.parse(src, diags))
-    ms.real_path = real
     # One file has one module path whichever import reaches it: its path
     # under the first root that contains it (overlapping roots such as
     # `src` and `src/net`; D-109), as for the entry file.
     loc = graph.search.locate(path)
+    in_std = root.kind == "std"
+    if loc is not None:
+        in_std = loc[0].kind == "std"
+    if in_std:
+        src, module = parse_std_module(src, diags)
+    else:
+        phases.begin("parse_user")
+        try:
+            module = parser.parse(src, diags)
+        finally:
+            phases.end()
+    ms = ModuleScope(module)
+    ms.real_path = real
     if loc is not None:
         root = loc[0]
         segs = loc[1]

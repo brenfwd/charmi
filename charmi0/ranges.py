@@ -102,6 +102,8 @@ from __future__ import annotations
 import heapq
 
 from . import cir
+from . import phases
+from .linearity import RoundQueue, dataflow_check_enabled
 from . import types as T
 from .diagnostics import Diagnostics, Span, iteration_notes, note_instance_errors
 
@@ -779,6 +781,48 @@ def liveness(blocks: list[cir.BasicBlock]) -> dict[int, int]:
     live_in: dict[int, int] = {}
     for b in blocks:
         live_in[b.id] = gen[b.id]
+    # A worklist in reverse RPO (successors mostly first) that queues a
+    # block's predecessors when its live-in set changes (phase 5i, D-283).
+    n = len(blocks)
+    index: dict[int, int] = {}
+    k = 0
+    while k < n:
+        index[blocks[n - 1 - k].id] = k
+        k += 1
+    preds: dict[int, list[int]] = {}
+    for b in blocks:
+        preds[b.id] = []
+    for b in blocks:
+        for s in b.successors:
+            if s.id in preds:
+                preds[s.id].append(index[b.id])
+    q = RoundQueue(n)
+    limit = MAX_LIVENESS_ROUNDS * n
+    while not q.empty():
+        if q.visits >= limit:
+            raise RuntimeError("range liveness analysis did not converge")
+        b = blocks[n - 1 - q.pop()]
+        out = 0
+        for s in b.successors:
+            out |= live_in.get(s.id, 0)
+        new = gen[b.id] | (out & ~kill[b.id])
+        if new != live_in[b.id]:
+            live_in[b.id] = new
+            for j in preds[b.id]:
+                q.push(j)
+    phases.count("ranges_live_visits", q.visits)
+    phases.count("ranges_live_blocks", n)
+    if dataflow_check_enabled() and liveness_sweep(blocks, gen, kill) != live_in:
+        raise AssertionError("range liveness worklist and sweep disagree")
+    return live_in
+
+
+def liveness_sweep(blocks: list[cir.BasicBlock], gen: dict[int, int], kill: dict[int, int]) -> dict[int, int]:
+    """The round-robin sweep ``liveness`` replaced, kept for
+    ``CHARMI0_DATAFLOW_CHECK`` (phase 5i)."""
+    live_in: dict[int, int] = {}
+    for b in blocks:
+        live_in[b.id] = gen[b.id]
     order = list(reversed(blocks))  # successors (mostly) first
     changed = True
     while changed:
@@ -792,6 +836,10 @@ def liveness(blocks: list[cir.BasicBlock]) -> dict[int, int]:
                 live_in[b.id] = new
                 changed = True
     return live_in
+
+
+# Safety net of the liveness worklist (the lattice has finite height).
+MAX_LIVENESS_ROUNDS = 10000
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +890,15 @@ class FunctionRanges:
         self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         self.checking = False
         self.flows = 0  # blocks transferred before the check pass (the work)
+        # The check results of each block's latest transfer (phase 5i,
+        # decisions D-288): ``("proven", inst, value)`` and the arguments of
+        # ``report`` / ``report_at``, applied in reverse postorder after the
+        # fixpoint (``apply_checks``), and the entry state that transfer
+        # started from (``checked_from``).  ``buf`` is the list of the
+        # transfer in progress (None outside one: applied at once).
+        self.pending: dict[int, list[tuple]] = {}
+        self.checked_from: dict[int, State] = {}
+        self.buf: list[tuple] | None = None
         # local -> the pred keys whose pred (in some state) has that local as
         # its key's or one of its facts' local: so killing or pruning a local
         # visits the preds that may mention it, not every live pred (D-118).
@@ -1220,6 +1277,11 @@ class FunctionRanges:
         # other loop's states are its least fixpoint already (D-118).
         self.need_narrow: set[int] = set()
         self.jumped = False
+        # Every transfer of the fixpoint checks the obligations, into the
+        # block's ``pending`` list: a block's last transfer starts from its
+        # final entry state, so its list is what a separate check pass from
+        # that state would do (D-288).
+        self.checking = True
         while True:
             nxt = len(rpo)
             if len(self.heap) > 0:
@@ -1243,15 +1305,42 @@ class FunctionRanges:
                 for h in self.containing[b.id]:
                     if h not in dirty:
                         dirty.append(h)
-        # Check: every block once, from its final entry state.
-        self.checking = True
+        # Check: every block once, from its final entry state -- the
+        # results its last transfer recorded (that transfer started from
+        # that very state; else it is transferred again here).
+        rechecks = 0
         for b in rpo:
             st = self.in_states[b.id]
             if st is not None:
                 self.cur_block = b  # its `iterations` name `comptime for` iterations (D-161)
-                self.transfer(b, st.copy())
+                if self.checked_from.get(b.id) is not st:
+                    buf: list[tuple] = []
+                    self.buf = buf
+                    self.transfer(b, st.copy())
+                    self.buf = None
+                    self.pending[b.id] = buf
+                    rechecks += 1
+                self.apply_checks(self.pending[b.id])
         self.cur_block = None
         self.checking = False
+        phases.count("ranges_rechecks", rechecks)
+
+    def apply_checks(self, items: list[tuple]) -> None:
+        """Apply what a block's transfer recorded (``pending``), in order."""
+        for it in items:
+            if it[0] == "proven":
+                it[1].proven = it[2]
+            elif it[0] == "report":
+                self.report(it[1], it[2], it[3], it[4], it[5], it[6])
+            else:
+                self.report_at(it[1], it[2], it[3], it[4], it[5], it[6])
+
+    def set_proven(self, inst: cir.Assign, ok: bool) -> None:
+        """``inst.proven = ok``, recorded while a transfer is in progress."""
+        if self.buf is not None:
+            self.buf.append(("proven", inst, ok))
+        else:
+            inst.proven = ok
 
     def find_loops(self, latches: dict[int, list[cir.BasicBlock]]) -> None:
         """The natural loop of every header: the blocks that reach one of
@@ -1356,7 +1445,12 @@ class FunctionRanges:
                 # Joins near this state's anchor would cost as much as far
                 # ones: start a new anchor (its edges still join near).
                 work.rebase()
+            buf: list[tuple] = []
+            self.buf = buf
             outs = self.merge_edges(self.transfer(b, work))
+            self.buf = None
+            self.pending[b.id] = buf
+            self.checked_from[b.id] = st
         inside: set[int] = set()
         if loop >= 0:
             inside = self.member_set[loop]
@@ -2302,8 +2396,8 @@ class FunctionRanges:
             if self.checking:
                 aty = self.fn.place_type(rv.place)
                 iv = self.operand_iv(st, rv.index)
-                inst.proven = (isinstance(aty, T.ArrayType) and iv is not None
-                               and (is_empty(iv) or (iv[0] >= 0 and iv[1] < aty.length)))
+                self.set_proven(inst, isinstance(aty, T.ArrayType) and iv is not None
+                                and (is_empty(iv) or (iv[0] >= 0 and iv[1] < aty.length)))
             self.eval_take_elem(st, rv, facts)
             return
         # Ref, RawAddr, RepeatArray, BitCast, MakeView, Upcast: no integer
@@ -2484,7 +2578,7 @@ class FunctionRanges:
         iv = self.operand_iv(st, rv.index)
         if length is not None and iv is not None:
             ok = (is_empty(iv) or iv[0] >= 0) and self.proves_le(st, rv.index, length, 1)
-        inst.proven = ok
+        self.set_proven(inst, ok)
         if not ok and rv.site is not None:
             self.report_p005_index(st, rv, length, iv)
 
@@ -2496,17 +2590,17 @@ class FunctionRanges:
             return
         length = self.length_of(rv.ptr)
         if length is None:
-            inst.proven = False
+            self.set_proven(inst, False)
             return
         sv = self.operand_iv(st, rv.start)
         nonneg = sv is not None and (is_empty(sv) or sv[0] >= 0)
         if rv.site is None or rv.end is None:
-            inst.proven = nonneg and self.proves_le(st, rv.start, length, 0)
+            self.set_proven(inst, nonneg and self.proves_le(st, rv.start, length, 0))
             return
         first = nonneg and self.proves_le(st, rv.start, rv.end, 0)
         second = self.proves_le(st, rv.end, length, 0)
-        inst.proven = first and second
-        if not inst.proven:
+        self.set_proven(inst, first and second)
+        if not (first and second):
             self.report_p005_slice(st, rv, length, first, second)
 
     def eval_take_elem(self, st: State, rv: cir.TakeElem, facts: list) -> None:
@@ -2586,7 +2680,7 @@ class FunctionRanges:
         exact = neg_iv(a)
         ok = subset_iv(exact, tb)
         if self.checking:
-            inst.proven = ok
+            self.set_proven(inst, ok)
             if not ok and rv.site is not None:
                 self.report("P001", rv.site, "negation is not proven free of overflow", "may overflow",
                             "write `0 -% x` (wrapping), or test the operand first (decisions D-114)",
@@ -2645,7 +2739,7 @@ class FunctionRanges:
                     self.shift_rel_facts(st, rv, dest, dkey, facts)
                 return
             if self.checking:
-                inst.proven = ok
+                self.set_proven(inst, ok)
                 if not ok and rv.site is not None:
                     self.report_p001(rv, a, b, exact, tb)
             facts.append(((), self.after_obligation(exact, tb, ok)))
@@ -2659,7 +2753,7 @@ class FunctionRanges:
             bits = ty.bits
             ok = b[0] >= 0 and b[1] < bits
             if self.checking:
-                inst.proven = ok
+                self.set_proven(inst, ok)
                 if not ok and rv.site is not None:
                     self.report_p004(rv, b, bits)
             if not ok:
@@ -2909,6 +3003,9 @@ class FunctionRanges:
 
     def report(self, code: str, site: cir.OpSite, message: str, label: str, help: str,
                notes: list[str]) -> None:
+        if self.buf is not None:
+            self.buf.append(("report", code, site, message, label, help, notes))
+            return
         key = (code, site.span)
         if key in self.reported:
             return  # one source operation lowered several times (a `defer` body)
@@ -2919,6 +3016,9 @@ class FunctionRanges:
                          notes=notes + self.unrolled_notes(code, site.span, message))
 
     def report_at(self, code: str, span: Span, message: str, label: str, help: str, notes: list[str]) -> None:
+        if self.buf is not None:
+            self.buf.append(("report_at", code, span, message, label, help, notes))
+            return
         key = (code, span)
         if key in self.reported:
             return

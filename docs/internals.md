@@ -287,6 +287,18 @@ Report each (code, local, span) at most once.
   so is `|>` (phase 2.3, D-133; closure capture bars are unaffected).
   `interface` (4g, D-191) and `dyn` (4h, D-200) are reserved keywords.
 
+Phase 5i (D-285): `lex_token` tries identifiers first (`IDENT_START_CHARS`,
+the rest matched by the compiled `IDENT_REST_RE` at a position), then the
+punctuation that can start with the character (`PUNCT_BY_FIRST`, longest
+first, the order PUNCT3 / PUNCT2 / PUNCT1 gave), then numbers, strings,
+chars, `@` and `\\`; blanks are skipped with `BLANKS_RE`.  `Token` is a
+slotted dataclass (no attribute outside its fields can be set).
+`SourceFile` finds its line starts with `str.find`.  GroupMarker, D-037's
+raw-string lines and `nl_before` are unchanged; tests/unit/test_phase5i.py
+compared every token stream of the repository with the old lexer's while
+the slice was open; the old lexer was then deleted and its streams for the
+edge texts kept as digests (`LexerTests`).
+
 ## Parser
 
 Recursive descent for items/statements, Pratt for expressions, precedence per
@@ -2219,6 +2231,80 @@ when some Writer implementer holds a `&mut File`.
 * `types.MAX_OBJECT_SIZE` is 2^61 - 1 (D-234): LLVM counts type sizes in
   bits in 64 bits.
 
+### Phase 5i: worklists, one copy per visit, kind caches (D-283, D-284)
+
+The dataflow fixpoints run over a worklist, `linearity.RoundQueue`: a heap
+of (round, position) pairs over the blocks' positions in the visiting
+order (reverse postorder forward, its reverse backward), each position
+queued at most once.  It starts with every block in round 0; when a
+block's out-state (`linearity`, borrow's may-hold) or live-in set (both
+`liveness` functions) changes, its successors (forward) or predecessors
+(backward) are queued -- in the current round if the visit has not
+reached them yet, else in the next.  So the queue makes exactly the visits
+of the old round-robin sweep that can change a state, in the sweep's order:
+the states, and the join errors linearity reports while iterating (L003 /
+L004, `always=True`), are the sweep's by construction.  The guard is
+`MAX_ROUNDS * blocks` visits.  `CHARMI0_DATAFLOW_CHECK=1` also runs the old
+sweeps (`_FnChecker.sweep` on a checker with scratch diagnostics,
+`borrow.may_hold_sweep` / `liveness_sweep`, `ranges.liveness_sweep`) and
+raises if any result differs (moved-at spans included).  The reporting
+passes of linearity and borrow are unchanged (one transfer per block in
+RPO); ranges.py's own priority worklist (`WIDEN_DELAY`, narrowing) is
+untouched (its check pass is folded into it, below).  Visits per
+block on the profile sample: linearity 2.18 -> 1.15, borrow may-hold
+2.08 -> 1.05, borrow liveness 2.37 -> 1.15, range liveness 2.15 -> 1.10.
+Loops still cost a second visit of what their back edges change (eight
+nested loops: about one more visit per enclosing loop whose state
+changes, D-283).
+
+`linearity._FnChecker.transfer_block` transfers the state it is given in
+place: every caller passes a fresh one from `block_in` (`join` copies
+for one edge, builds a new state for several, `init.copy()` for none), so
+one `FnState.copy` is made per visit.  The copy is copy-on-write (D-288):
+it shares the per-local rows (`status[ti]`, `moved_at[ti]`), `owned[ti]`
+says whether a row is the state's own, and `own(ti)` copies a shared row
+before the first write -- the only writers are `set_conflict`, `reset`,
+`set_nodes` and `mark_moved`, which also skip writes that change nothing.
+`join` keeps a row shared when every incoming state brings that very row
+and none is in conflict.  `Tracked`'s path queries are memoized per path
+(their lists are shared and read only).
+
+Borrow (D-288): liveness uses each block's composed `(gen, kill)`
+(`block_gen_kill`) and the instructions' memoized uses / defs
+(`block_ud`, also read by the check pass).  The type queries (`pointees`,
+`compatible`, `reaches_raw`, `may_own`, `holds_raw_ref_memory`,
+`writable_of`, `raw_pointees_of`, `point_into`, `has_part`, `view_stores`,
+`view_receives`) are memoized in one `TypeMemos` shared by every function
+of a `check_program`: they depend on types only, and types are final after
+sema.
+
+Ranges (D-288): `FunctionRanges.run` has no separate check pass any more.
+Every transfer of the worklist runs with `checking` on and records, in the
+block's `pending` list, the `Assign.proven` values (`set_proven`) and the
+`report` / `report_at` calls it would make, replacing what the block's
+previous transfer recorded, with the entry state it started from
+(`checked_from`).  After the worklist the blocks are walked in reverse
+postorder and each list is applied in order (`apply_checks`: the
+`reported` dedup and D-161's iteration notes run there, as before).  A
+block's last transfer starts from its final entry state, so this is what a
+check pass would do; a block whose final state is another object is
+transferred again (`ranges_rechecks`, 0 on the corpus).  The worklist itself
+(`WIDEN_DELAY`, narrowing) is unchanged.
+
+`types.is_linear` / `contains_ref` / `contains_mut_ref` answer leaves
+(primitives, references, slices, views, pointers) without a walk and cache
+a struct's or enum's answer in its `kind_cache` ("linear", "ref",
+"mut_ref") when the query saw only final things.  `kind_complete` marks a
+nominal whose fields are final: sema sets it when `create_struct` /
+`create_enum` finish (the type left `defining`; never on a
+`precheck_only` type), `make_option` / `make_result` at once; error sets,
+closure structs and types made by reflection or macros stay unmarked.  A
+walk that reaches an unmarked nominal, a `ParamType` (its `linear` is per
+pre-check) or an `ErasedType` (its view types grow) is *tainted* and
+stores nothing; a marked nominal reached inside a walk returns its cached
+answer.  Only top-level answers are stored: an inner False may be partial
+(cut off by `visiting`).
+
 ## Codegen (CIR -> LLVM IR via llvmlite)
 
 * What is emitted (phase 4i, D-207): `generate` takes
@@ -2572,6 +2658,43 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
 After `resolve`, `driver.check_std_target` reports D005 when the module
 graph holds `std.sys` and `target_os_supported(--target or host triple)` is
 false (Linux only until Phase 6).
+
+### Phase times and the std AST cache (phase 5i, D-282, D-286)
+
+`CHARMI0_PHASE_TIMES=<file>` (`charmi0/phases.py`; read once, by
+`__main__.main`, never otherwise): every stage's `time.process_time()` is
+accumulated exclusively (`phases.begin` / `end`; a nested stage pauses
+its parent) and `main` appends one JSON line per command, `{"argv",
+"stages", "counters"}`.  Stages: `imports` (CPU before the command line is
+parsed), `parse_user` (the entry file and user modules), `parse_std`,
+`stage_<name>` (`driver.run_stage`), `cg_irbuild` / `cg_emit`.  Counters:
+`std_parses`, `std_cache_hits`, `<checker>_visits` / `_blocks` for
+`linearity`, `borrow`, `borrow_live`, `ranges_live` (fixpoint visits, not
+the reporting pass), and `ranges_rechecks` (D-288).  tests/perf/profile.py runs tests/perf/sample.txt
+with it (best of 3 per stage); tests/perf/snapshot.py records every
+program's `check` output and every run test's `--emit-llvm` sha256 under
+two hash seeds, the equivalence oracle of a performance change.
+
+The std AST cache (`charmi0/astcache.py`): `resolve.parse_std_module`
+parses a module of the `std` root through it -- `astcache.load(src)`
+unpickles a fresh `(SourceFile, ast.Module)` pair (the module's spans point
+to that file, which replaces `src`: `load_module` then sets its
+`value_path`, D-179), else the module is parsed and, if the parse reported
+nothing, stored.  Entries live in `$XDG_CACHE_HOME/charmi0/std-ast/`
+(default `~/.cache`), named by sha256(format, sha256 of `charmi0/*.py`,
+`sys.version`, the file's path and text); written to a temporary file and
+`os.replace`d; one that cannot be read, unpickled or does not hold the same
+path and text is ignored (parsed again, rewritten).  `CHARMI0_NO_CACHE=1`
+turns it off.  Only parser output is cached, never resolved or checked
+modules.  ./ci.sh points `XDG_CACHE_HOME` at its own temporary directory
+(`UV_CACHE_DIR` keeps uv's cache; the VS Code stage gets the caller's), and
+every unit-test process at one of its own (tests/unit/__init__.py).
+
+The driver imports `codegen` (and llvmlite) only in the build paths
+(`do_stage("codegen")`, `Options.codegen_options`): `check`, the reject
+path and the language server never load LLVM.  `CodegenError` lives in
+diagnostics.py, the default main stack is `callgraph.DEFAULT_MAIN_STACK`,
+and D005's host check asks LLVM for its triple only off Linux.
 
 ## Standard library (phase 5b, D-222)
 

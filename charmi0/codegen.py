@@ -93,11 +93,12 @@ from . import cir
 from . import comptime as CT
 from . import types as T
 from .debuginfo import DebugInfo, Subprogram
-from .diagnostics import Span
+from .diagnostics import CodegenError, Span
 
 
-class CodegenError(Exception):
-    """An LLVM-level failure: invalid IR, unknown target, emission error."""
+# ``CodegenError`` (an LLVM-level failure: invalid IR, unknown target,
+# emission error) lives in diagnostics.py so that the driver can catch it
+# without importing this module (phase 5i, D-285).
 
 
 # The size of ``heap.process_state``'s global (phase 5b): room for std's

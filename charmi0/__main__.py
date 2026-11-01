@@ -59,6 +59,7 @@ import traceback
 
 from . import cir
 from . import driver
+from . import phases
 from .diagnostics import Diagnostics
 
 USAGE = """\
@@ -664,6 +665,14 @@ def cmd_test(args: CliArgs) -> int:
 
 
 def main(argv: list[str]) -> int:
+    phases.init(argv)  # CHARMI0_PHASE_TIMES (phase 5i, D-282)
+    try:
+        return main_inner(argv)
+    finally:
+        phases.flush()
+
+
+def main_inner(argv: list[str]) -> int:
     try:
         args = parse_args(argv)
     except UsageError as exc:

@@ -49,9 +49,10 @@ class SourceFile:
         # by ``resolve.load_module``), so no install path reaches a binary.
         self.value_path = path
         self.line_starts = [0]
-        for i, ch in enumerate(text):
-            if ch == "\n":
-                self.line_starts.append(i + 1)
+        i = text.find("\n")
+        while i >= 0:
+            self.line_starts.append(i + 1)
+            i = text.find("\n", i + 1)
 
     def line_col(self, offset: int) -> tuple[int, int]:
         """1-based (line, col) of a character offset."""
@@ -89,6 +90,12 @@ class ExpansionLink:
 
     def __repr__(self) -> str:
         return f"<expansion of {self.macro}>"
+
+
+class CodegenError(Exception):
+    """An LLVM-level failure: invalid IR, unknown target, emission error
+    (raised by ``codegen``; defined here so that the driver can catch it
+    without importing codegen and llvmlite, phase 5i, decisions D-285)."""
 
 
 @dataclass(frozen=True)

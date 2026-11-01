@@ -996,6 +996,13 @@ class StructType(Type):
     # and it does not), so for ``borrow.has_component`` the struct has no
     # components but itself (std.mem's `Allocator.depth`).
     sealed_fields: bool = False
+    # Phase 5i (decisions D-284): ``kind_complete`` is set by sema once the
+    # fields are final (the type left ``defining``; never on a
+    # ``precheck_only`` type); then ``is_linear`` / ``contains_ref`` /
+    # ``contains_mut_ref`` cache their answers in ``kind_cache`` ("linear",
+    # "ref", "mut_ref").
+    kind_complete: bool = False
+    kind_cache: dict = field(default_factory=dict)
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -1132,6 +1139,10 @@ class EnumType(Type):
     # Phase 4f (decisions D-185): the hygiene context of the expansion
     # that wrote the type (``ast.StructType.hygiene``), 0 for the user's.
     hygiene: int = 0
+    # Phase 5i (decisions D-284): as for StructType; also set on the
+    # built-in Option / Result instances, whose variants are final at once.
+    kind_complete: bool = False
+    kind_cache: dict = field(default_factory=dict)
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):
@@ -1254,6 +1265,7 @@ def make_option(payload: Type) -> EnumType:
     et = EnumType(name=option_name(payload), builtin="Option", args=(payload,), tag_type=U8)
     et.variants = [EnumVariant("Some", payload), EnumVariant("None", None)]
     et.niche = isinstance(payload, RefType)
+    et.kind_complete = True  # its variants are final (D-284)
     return et
 
 
@@ -1261,6 +1273,7 @@ def make_result(ok: Type, err: Type) -> EnumType:
     """A new ``Result(ok, err)`` instance (``err!ok``)."""
     et = EnumType(name=result_name(ok, err), builtin="Result", args=(ok, err), tag_type=U8)
     et.variants = [EnumVariant("Ok", ok), EnumVariant("Err", err)]
+    et.kind_complete = True  # its variants are final (D-284)
     return et
 
 
@@ -1350,32 +1363,79 @@ def is_linear(t: Type) -> bool:
     type already explored by this query and is never emptied: one reached
     again -- through a pointer cycle, or a second time in a struct whose
     fields share a type -- adds nothing, because a True anywhere ends the
-    whole query.  So each query is linear in the number of types."""
-    return _is_linear(t, set())
+    whole query.  So each query is linear in the number of types.
+
+    The answer for a struct or enum is cached (``kind_cache``, phase 5i,
+    decisions D-284) when the query saw only final things: ``taint`` is set
+    by anything that may still change -- a nominal not ``kind_complete``
+    (being defined, an error set, a type made by comptime code, a
+    ``precheck_only`` type), a ``ParamType`` (``linear`` is per pre-check)
+    or an ``ErasedType`` (its view types grow).  A nominal reached inside
+    a query uses its cached answer, which is exact (only a top-level answer
+    is ever stored: an inner False may be partial, cut off by ``visiting``)."""
+    if not isinstance(t, (StructType, EnumType, TupleType, ArrayType)):
+        # A leaf, answered here without a walk (phase 5i).
+        if isinstance(t, LinearDynType):
+            return True
+        if isinstance(t, ParamType):
+            return t.linear
+        return False
+    nominal = isinstance(t, (StructType, EnumType)) and t.kind_complete
+    if nominal:
+        hit = t.kind_cache.get("linear")
+        if hit is not None:
+            return hit
+    taint = [False]
+    r = _is_linear(t, set(), taint)
+    if nominal and not taint[0]:
+        t.kind_cache["linear"] = r
+    return r
 
 
-def _is_linear(t: Type, visiting: set[int]) -> bool:
+def _is_linear(t: Type, visiting: set[int], taint: list[bool]) -> bool:
     if isinstance(t, LinearDynType):
         return True  # phase 5c: it owns a box
     if isinstance(t, StructType):
         if t.declared_linear:
             return True
+        if t.kind_complete:
+            hit = t.kind_cache.get("linear")
+            if hit is not None:
+                return hit
+        else:
+            taint[0] = True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        return any(_is_linear(f.ty, visiting) for f in t.fields)
+        for f in t.fields:
+            if _is_linear(f.ty, visiting, taint):
+                return True
+        return False
     if isinstance(t, EnumType):
         if t.declared_linear:
             return True
+        if t.kind_complete:
+            hit = t.kind_cache.get("linear")
+            if hit is not None:
+                return hit
+        else:
+            taint[0] = True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        return any(v.payload is not None and _is_linear(v.payload, visiting) for v in t.variants)
+        for v in t.variants:
+            if v.payload is not None and _is_linear(v.payload, visiting, taint):
+                return True
+        return False
     if isinstance(t, TupleType):
-        return any(_is_linear(e, visiting) for e in t.elems)
+        for e in t.elems:
+            if _is_linear(e, visiting, taint):
+                return True
+        return False
     if isinstance(t, ArrayType):
-        return t.length > 0 and _is_linear(t.elem, visiting)
+        return t.length > 0 and _is_linear(t.elem, visiting, taint)
     if isinstance(t, ParamType):
+        taint[0] = True
         return t.linear  # the pre-check's opaque `T` (decisions D-148)
     # Primitives, references, raw pointers, slices, fn types: free.
     return False
@@ -1401,10 +1461,26 @@ def is_affine(t: Type) -> bool:
 
 
 def contains_mut_ref(t: Type) -> bool:
-    return _contains_mut_ref(t, set())
+    """True if a value of ``t`` holds a ``&mut`` (a ``[]mut`` slice, a view
+    made from ``&mut``); cached as for ``is_linear`` (D-284)."""
+    if not isinstance(t, (StructType, EnumType, TupleType, ArrayType)):
+        # A leaf, answered here without a walk (phase 5i).
+        if isinstance(t, (RefType, DynType, SliceType)):
+            return t.mut
+        return False
+    nominal = isinstance(t, (StructType, EnumType)) and t.kind_complete
+    if nominal:
+        hit = t.kind_cache.get("mut_ref")
+        if hit is not None:
+            return hit
+    taint = [False]
+    r = _contains_mut_ref(t, set(), taint)
+    if nominal and not taint[0]:
+        t.kind_cache["mut_ref"] = r
+    return r
 
 
-def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
+def _contains_mut_ref(t: Type, visiting: set[int], taint: list[bool]) -> bool:
     if isinstance(t, RefType):
         return t.mut
     if isinstance(t, DynType):
@@ -1412,25 +1488,61 @@ def _contains_mut_ref(t: Type, visiting: set[int]) -> bool:
     if isinstance(t, SliceType):
         return t.mut  # `[]mut T` is affine like `&mut T` (phase 5b)
     if isinstance(t, StructType):
+        if t.kind_complete:
+            hit = t.kind_cache.get("mut_ref")
+            if hit is not None:
+                return hit
+        else:
+            taint[0] = True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        return any(_contains_mut_ref(f.ty, visiting) for f in t.fields)
+        for f in t.fields:
+            if _contains_mut_ref(f.ty, visiting, taint):
+                return True
+        return False
     if isinstance(t, EnumType):
+        if t.kind_complete:
+            hit = t.kind_cache.get("mut_ref")
+            if hit is not None:
+                return hit
+        else:
+            taint[0] = True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        return any(v.payload is not None and _contains_mut_ref(v.payload, visiting) for v in t.variants)
+        for v in t.variants:
+            if v.payload is not None and _contains_mut_ref(v.payload, visiting, taint):
+                return True
+        return False
     if isinstance(t, TupleType):
-        return any(_contains_mut_ref(e, visiting) for e in t.elems)
+        for e in t.elems:
+            if _contains_mut_ref(e, visiting, taint):
+                return True
+        return False
     if isinstance(t, ArrayType):
-        return _contains_mut_ref(t.elem, visiting)
+        return _contains_mut_ref(t.elem, visiting, taint)
+    if isinstance(t, ParamType):
+        taint[0] = True
     return False
 
 
 def contains_ref(t: Type) -> bool:
-    """True if a value of ``t`` holds a reference (``&T``/``&mut T``/slice)."""
-    return _contains_ref(t, set())
+    """True if a value of ``t`` holds a reference (``&T``/``&mut T``/slice);
+    cached as for ``is_linear`` (D-284)."""
+    if not isinstance(t, (StructType, EnumType, TupleType, ArrayType, ErasedType)):
+        # A leaf, answered here without a walk (phase 5i).
+        return isinstance(t, (RefType, SliceType, DynType, LinearDynType))
+    nominal = isinstance(t, (StructType, EnumType)) and t.kind_complete
+    if nominal:
+        hit = t.kind_cache.get("ref")
+        if hit is not None:
+            return hit
+    taint = [False]
+    r = _contains_ref(t, set(), taint)
+    if nominal and not taint[0]:
+        t.kind_cache["ref"] = r
+    return r
 
 
 def exposes_ref_memory(t: Type) -> bool:
@@ -1530,32 +1642,59 @@ def _contains_view(t: Type, visiting: set[int]) -> bool:
     return False
 
 
-def _contains_ref(t: Type, visiting: set[int]) -> bool:
+def _contains_ref(t: Type, visiting: set[int], taint: list[bool]) -> bool:
     if isinstance(t, (RefType, SliceType, DynType)):
         return True
     if isinstance(t, LinearDynType):
         return True  # its allocator's view (phase 5c)
     if isinstance(t, ErasedType):
         # A view's erased pointee: one of the types with a table for its
-        # interface (phase 4h, D-203).
+        # interface (phase 4h, D-203).  That list grows: never cached.
+        taint[0] = True
         if t.iface.uid in visiting:
             return False
         visiting.add(t.iface.uid)
-        return any(_contains_ref(vt, visiting) for vt in t.iface.view_types)
+        for vt in t.iface.view_types:
+            if _contains_ref(vt, visiting, taint):
+                return True
+        return False
     if isinstance(t, StructType):
+        if t.kind_complete:
+            hit = t.kind_cache.get("ref")
+            if hit is not None:
+                return hit
+        else:
+            taint[0] = True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        return any(_contains_ref(f.ty, visiting) for f in t.fields)
+        for f in t.fields:
+            if _contains_ref(f.ty, visiting, taint):
+                return True
+        return False
     if isinstance(t, EnumType):
+        if t.kind_complete:
+            hit = t.kind_cache.get("ref")
+            if hit is not None:
+                return hit
+        else:
+            taint[0] = True
         if t.uid in visiting:
             return False
         visiting.add(t.uid)
-        return any(v.payload is not None and _contains_ref(v.payload, visiting) for v in t.variants)
+        for v in t.variants:
+            if v.payload is not None and _contains_ref(v.payload, visiting, taint):
+                return True
+        return False
     if isinstance(t, TupleType):
-        return any(_contains_ref(e, visiting) for e in t.elems)
+        for e in t.elems:
+            if _contains_ref(e, visiting, taint):
+                return True
+        return False
     if isinstance(t, ArrayType):
-        return _contains_ref(t.elem, visiting)
+        return _contains_ref(t.elem, visiting, taint)
+    if isinstance(t, ParamType):
+        taint[0] = True
     return False
 
 

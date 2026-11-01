@@ -87,7 +87,12 @@ that differ join to ``MOVED`` (``Moved`` + ``Uninit``, D-018, and maybe-moved
 affine/free parts, which then may not be used).  Only reachable predecessors
 take part (``Function.predecessors`` ignores unreachable blocks).
 
-The dataflow runs to a fixpoint (round-robin in reverse postorder).  Join
+The dataflow runs to a fixpoint over a worklist (``RoundQueue``, phase 5i,
+decisions D-283): blocks are visited in reverse postorder, round after
+round, but only the blocks whose predecessors' out-states changed since
+their last visit -- exactly the visits of a round-robin sweep that can
+change anything, in the same order, so the states (and the join errors
+reported on the way) are the sweep's.  Join
 disagreements are reported as soon as they are seen during the iteration:
 the transfer functions are monotone, so a disagreement never disappears in
 later rounds except by being masked by a ``conflict`` -- possibly its own,
@@ -98,7 +103,11 @@ states.  Each (code, local, span) is reported at most once.
 
 from __future__ import annotations
 
+import heapq
+import os
+
 from . import cir
+from . import phases
 from . import types as T
 from .diagnostics import Diagnostics, Label, Span, iteration_notes, note_instance_errors, precheck_errors
 
@@ -119,6 +128,58 @@ MAX_ROUNDS = 10000
 
 # ---------------------------------------------------------------------------
 # CFG helpers (shared with borrow.py)
+
+
+def dataflow_check_enabled() -> bool:
+    """``CHARMI0_DATAFLOW_CHECK=1``: the checkers also run the old
+    round-robin sweeps and assert the same results (phase 5i, D-283)."""
+    return os.environ.get("CHARMI0_DATAFLOW_CHECK", "") == "1"
+
+
+class RoundQueue:
+    """The worklist of a dataflow fixpoint over ``n`` blocks numbered by
+    their position in the visiting order (reverse postorder for a forward
+    problem, its reverse for a backward one; phase 5i, decisions D-283).
+
+    Entries are (round, position) pairs on a heap, each position queued at
+    most once (``queued``, the on-heap set).  ``push(k)`` queues position
+    ``k`` in the current round if the visit at ``pos`` has not reached it
+    yet, else in the next round -- where a round-robin sweep would visit it
+    next.  So the queue visits, in the sweep's order, exactly the blocks
+    whose inputs changed since their last visit: every visit it skips
+    would recompute an unchanged state.  ``visits`` counts the pops."""
+
+    def __init__(self, n: int):
+        self.heap: list[tuple[int, int]] = []
+        self.queued: list[bool] = []
+        k = 0
+        while k < n:
+            self.queued.append(True)
+            self.heap.append((0, k))  # sorted, so already a heap
+            k += 1
+        self.round = 0
+        self.pos = -1
+        self.visits = 0
+
+    def empty(self) -> bool:
+        return len(self.heap) == 0
+
+    def pop(self) -> int:
+        r, k = heapq.heappop(self.heap)
+        self.round = r
+        self.pos = k
+        self.queued[k] = False
+        self.visits += 1
+        return k
+
+    def push(self, k: int) -> None:
+        if self.queued[k]:
+            return
+        self.queued[k] = True
+        if k > self.pos:
+            heapq.heappush(self.heap, (self.round, k))
+        else:
+            heapq.heappush(self.heap, (self.round + 1, k))
 
 
 def reverse_postorder(fn: cir.Function) -> list[cir.BasicBlock]:
@@ -370,12 +431,24 @@ class Tracked:
         root = local.name if self.named else "_"
         self.nodes: list[Node] = []
         build_nodes(local.ty, (), root, self.nodes, 0)
+        # The path queries below, memoized per path (phase 5i, D-288): the
+        # lists they return are shared, and callers only read them.
+        self.at_memo: dict[tuple[int, ...], int] = {}
+        self.sub_memo: dict[tuple[int, ...], list[int]] = {}
+        self.anc_memo: dict[tuple[int, ...], list[int]] = {}
+        self.over_memo: dict[tuple[int, ...], list[int]] = {}
 
     def node_at(self, path: tuple[int, ...]) -> int:
+        found = self.at_memo.get(path)
+        if found is not None:
+            return found
+        r = -1
         for k, n in enumerate(self.nodes):
             if n.path == path:
-                return k
-        return -1
+                r = k
+                break
+        self.at_memo[path] = r
+        return r
 
     def effective_path(self, path: tuple[int, ...]) -> tuple[int, ...]:
         """Longest prefix of ``path`` that is a node (projections past a leaf
@@ -386,24 +459,36 @@ class Tracked:
         return p
 
     def subtree(self, path: tuple[int, ...]) -> list[int]:
+        found = self.sub_memo.get(path)
+        if found is not None:
+            return found
         out: list[int] = []
         for k, n in enumerate(self.nodes):
             if is_prefix(path, n.path):
                 out.append(k)
+        self.sub_memo[path] = out
         return out
 
     def strict_ancestors(self, path: tuple[int, ...]) -> list[int]:
+        found = self.anc_memo.get(path)
+        if found is not None:
+            return found
         out: list[int] = []
         for k, n in enumerate(self.nodes):
             if len(n.path) < len(path) and is_prefix(n.path, path):
                 out.append(k)
+        self.anc_memo[path] = out
         return out
 
     def overlapping(self, path: tuple[int, ...]) -> list[int]:
+        found = self.over_memo.get(path)
+        if found is not None:
+            return found
         out: list[int] = []
         for k, n in enumerate(self.nodes):
             if is_prefix(path, n.path) or is_prefix(n.path, path):
                 out.append(k)
+        self.over_memo[path] = out
         return out
 
 
@@ -469,15 +554,32 @@ class FnState:
         self.status = status
         self.conflict = conflict
         self.moved_at = moved_at
+        # Copy-on-write rows (phase 5i, decisions D-288): ``owned[ti]`` is
+        # True when this state's ``status[ti]`` / ``moved_at[ti]`` lists are
+        # its own; a row shared with another state is copied by ``own``
+        # before its first write.
+        self.owned: list[bool] = []
+        for _s in status:
+            self.owned.append(True)
 
     def copy(self) -> "FnState":
-        status: list[list[int]] = []
-        for s in self.status:
-            status.append(list(s))
-        moved_at: list[list[Span | None]] = []
-        for m in self.moved_at:
-            moved_at.append(list(m))
-        return FnState(status, list(self.conflict), moved_at)
+        """A state equal to this one that shares its rows until either one
+        writes a row (``own``)."""
+        out = FnState(list(self.status), list(self.conflict), list(self.moved_at))
+        k = 0
+        n = len(self.owned)
+        while k < n:
+            self.owned[k] = False
+            out.owned[k] = False
+            k += 1
+        return out
+
+    def own(self, ti: int) -> None:
+        """Make row ``ti`` this state's own before writing it."""
+        if not self.owned[ti]:
+            self.status[ti] = list(self.status[ti])
+            self.moved_at[ti] = list(self.moved_at[ti])
+            self.owned[ti] = True
 
     def equals(self, other: "FnState") -> bool:
         return self.status == other.status and self.conflict == other.conflict
@@ -555,6 +657,7 @@ class _FnChecker:
         return FnState(status, conflict, moved_at)
 
     def set_conflict(self, st: FnState, ti: int) -> None:
+        st.own(ti)
         st.conflict[ti] = True
         row = st.status[ti]
         k = 0
@@ -563,6 +666,15 @@ class _FnChecker:
             k += 1
 
     def reset(self, st: FnState, ti: int, value: int) -> None:
+        if not st.conflict[ti] and not st.owned[ti]:
+            row = st.status[ti]
+            mrow = st.moved_at[ti]
+            k = 0
+            while k < len(row) and row[k] == value and mrow[k] is None:
+                k += 1
+            if k == len(row):
+                return  # already so: the row stays shared
+        st.own(ti)
         st.conflict[ti] = False
         row = st.status[ti]
         mrow = st.moved_at[ti]
@@ -575,6 +687,17 @@ class _FnChecker:
     def set_nodes(self, st: FnState, ti: int, nodes: list[int], value: int) -> None:
         row = st.status[ti]
         mrow = st.moved_at[ti]
+        if not st.owned[ti]:
+            same = True
+            for k in nodes:
+                if row[k] != value or mrow[k] is not None:
+                    same = False
+                    break
+            if same:
+                return  # already so: the row stays shared
+            st.own(ti)
+            row = st.status[ti]
+            mrow = st.moved_at[ti]
         for k in nodes:
             row[k] = value
             mrow[k] = None
@@ -583,6 +706,17 @@ class _FnChecker:
         """``nodes`` were consumed by the use at ``span``."""
         row = st.status[ti]
         mrow = st.moved_at[ti]
+        if not st.owned[ti]:
+            same = True
+            for k in nodes:
+                if row[k] != MOVED or mrow[k] is not span:
+                    same = False
+                    break
+            if same:
+                return  # already so: the row stays shared
+            st.own(ti)
+            row = st.status[ti]
+            mrow = st.moved_at[ti]
         for k in nodes:
             row[k] = MOVED
             mrow[k] = span
@@ -905,7 +1039,7 @@ class _FnChecker:
         holds a value, is overwritten (L005 if it is linear; decisions D-064)."""
         row = st.status[tr.index]
         k_eff = tr.node_at(eff)
-        chain = tr.strict_ancestors(eff)
+        chain = list(tr.strict_ancestors(eff))  # (memoized: not changed in place)
         chain.append(k_eff)
         for k in chain:
             if row[k] != LIVE:
@@ -1187,9 +1321,10 @@ class _FnChecker:
             return
         raise TypeError(f"unknown terminator {t!r}")
 
-    def transfer_block(self, block: cir.BasicBlock, st_in: FnState) -> FnState:
+    def transfer_block(self, block: cir.BasicBlock, st: FnState) -> FnState:
+        """Transfer ``block`` on ``st`` in place (the caller owns it: a
+        fresh state from ``block_in``, phase 5i) and return it."""
         self.cur_block = block  # its `iterations` name `comptime for` iterations (D-156, D-161)
-        st = st_in.copy()
         for inst in block.insts:
             self.transfer_inst(st, inst)
         self.transfer_term(st, block)
@@ -1212,6 +1347,14 @@ class _FnChecker:
             if any_conflict:
                 self.set_conflict(out, ti)
                 continue
+            row0 = incoming[0].status[ti]
+            mrow0 = incoming[0].moved_at[ti]
+            shared = True
+            for s in incoming:
+                if s.status[ti] is not row0 or s.moved_at[ti] is not mrow0:
+                    shared = False
+            if shared:
+                continue  # every edge brings this very row: `out` keeps it (shared)
             disagree = -1
             merged: list[int] = []
             merged_at: list[Span | None] = []
@@ -1249,6 +1392,7 @@ class _FnChecker:
             else:
                 out.status[ti] = merged
                 out.moved_at[ti] = merged_at
+                out.owned[ti] = True
                 out.conflict[ti] = False
         return out
 
@@ -1296,7 +1440,7 @@ class _FnChecker:
 
     # -- driver ---------------------------------------------------------------------
 
-    def run(self) -> None:
+    def run(self, check: bool = False) -> None:
         fn = self.fn
         order = reverse_postorder(fn)
         check_terminators(fn, order)
@@ -1307,29 +1451,79 @@ class _FnChecker:
             i += 1
         preds = fn.predecessors()
         init = self.initial_state()
-        outs: dict[int, FnState] = {}
-
         self.report = False
-        rounds = 0
-        changed = True
-        while changed:
-            changed = False
-            rounds += 1
-            if rounds > MAX_ROUNDS:
-                raise RuntimeError(f"linearity dataflow did not converge for {fn.name}")
-            for b in order:
-                st_in = self.block_in(b, init, preds, outs, rpo_index)
-                st_out = self.transfer_block(b, st_in)
-                old = outs.get(b.id)
-                if old is None or not old.equals(st_out):
-                    outs[b.id] = st_out
-                    changed = True
+        outs = self.fixpoint(order, rpo_index, preds, init)
+        if check:
+            self.check_against_sweep(outs)
 
         self.report = True
         for b in order:
             self.cur_block = b  # a join error (L003) is the join block's (D-161)
             st_in = self.block_in(b, init, preds, outs, rpo_index)
             self.transfer_block(b, st_in)
+
+    def fixpoint(self, order: list[cir.BasicBlock], rpo_index: dict[int, int],
+                 preds: dict[int, list[cir.BasicBlock]], init: FnState) -> dict[int, FnState]:
+        """The out-state of every block (worklist, ``RoundQueue``)."""
+        outs: dict[int, FnState] = {}
+        q = RoundQueue(len(order))
+        limit = MAX_ROUNDS * len(order)
+        while not q.empty():
+            if q.visits >= limit:
+                raise RuntimeError(f"linearity dataflow did not converge for {self.fn.name}")
+            b = order[q.pop()]
+            st_out = self.transfer_block(b, self.block_in(b, init, preds, outs, rpo_index))
+            old = outs.get(b.id)
+            if old is None or not old.equals(st_out):
+                outs[b.id] = st_out
+                for s in b.successors:
+                    q.push(rpo_index[s.id])
+        phases.count("linearity_visits", q.visits)
+        phases.count("linearity_blocks", len(order))
+        return outs
+
+    def sweep(self, order: list[cir.BasicBlock], rpo_index: dict[int, int],
+              preds: dict[int, list[cir.BasicBlock]], init: FnState) -> dict[int, FnState]:
+        """The round-robin fixpoint ``fixpoint`` replaced (phase 5i), kept
+        for ``CHARMI0_DATAFLOW_CHECK``."""
+        outs: dict[int, FnState] = {}
+        rounds = 0
+        changed = True
+        while changed:
+            changed = False
+            rounds += 1
+            if rounds > MAX_ROUNDS:
+                raise RuntimeError(f"linearity dataflow did not converge for {self.fn.name}")
+            for b in order:
+                st_out = self.transfer_block(b, self.block_in(b, init, preds, outs, rpo_index))
+                old = outs.get(b.id)
+                if old is None or not old.equals(st_out):
+                    outs[b.id] = st_out
+                    changed = True
+        return outs
+
+    def check_against_sweep(self, outs: dict[int, FnState]) -> None:
+        """``CHARMI0_DATAFLOW_CHECK``: the sweep, on a checker of its own
+        reporting to scratch diagnostics, reaches the same states (moved-at
+        spans included)."""
+        scratch = Diagnostics()
+        scratch.limit_suspended = 1
+        other = _FnChecker(self.fn, scratch)
+        order = reverse_postorder(self.fn)
+        rpo_index: dict[int, int] = {}
+        i = 0
+        for b in order:
+            rpo_index[b.id] = i
+            i += 1
+        want = other.sweep(order, rpo_index, self.fn.predecessors(), other.initial_state())
+        same = len(want) == len(outs)
+        for bid in want:
+            got = outs.get(bid)
+            w = want[bid]
+            if got is None or got.status != w.status or got.conflict != w.conflict or got.moved_at != w.moved_at:
+                same = False
+        if not same:
+            raise AssertionError(f"linearity worklist and sweep disagree for {self.fn.name}")
 
     def block_in(self, b: cir.BasicBlock, init: FnState, preds: dict[int, list[cir.BasicBlock]],
                  outs: dict[int, FnState], rpo_index: dict[int, int]) -> FnState:
@@ -1351,26 +1545,27 @@ class _FnChecker:
         return self.join(b, incoming, back)
 
 
-def check_function(fn: cir.Function, diags: Diagnostics) -> None:
-    _FnChecker(fn, diags).run()
+def check_function(fn: cir.Function, diags: Diagnostics, check: bool = False) -> None:
+    _FnChecker(fn, diags).run(check)
 
 
 def check_program(prog: cir.Program, diags: Diagnostics) -> None:
     # The pre-check functions of `pub` generics first (spec 6.2, decisions
     # D-148): each L-code is one C003 at the definition, anything else is
     # dropped; the errors of their instances cannot hide them.
+    check = dataflow_check_enabled()
     for fn in prog.prechecks:
         first = len(diags.items)
         diags.limit_suspended += 1
         diags.precheck_depth += 1
         try:
-            check_function(fn, diags)
+            check_function(fn, diags, check)
         finally:
             diags.precheck_depth -= 1
             precheck_errors(diags, first, fn.name, fn.name_span, fn.precheck_params)
             diags.resume_limit()
     for fn in prog.functions:
         first = len(diags.items)
-        check_function(fn, diags)
+        check_function(fn, diags, check)
         if len(fn.instance_notes) > 0:
             note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

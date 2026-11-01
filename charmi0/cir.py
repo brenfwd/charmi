@@ -233,7 +233,10 @@ class Place:
 
     @property
     def has_deref(self) -> bool:
-        return any(isinstance(p, ProjDeref) for p in self.proj)
+        for p in self.proj:
+            if isinstance(p, ProjDeref):
+                return True
+        return False
 
     def is_prefix_of(self, other: "Place") -> bool:
         return self.local == other.local and other.proj[: len(self.proj)] == self.proj

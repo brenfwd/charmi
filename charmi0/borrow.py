@@ -113,9 +113,10 @@ per-iteration reborrow of a ``&mut`` ``for`` loop the hidden reference's
 from __future__ import annotations
 
 from . import cir
+from . import phases
 from . import types as T
 from .diagnostics import Diagnostics, Label, Span, iteration_notes, note_instance_errors, precheck_errors
-from .linearity import check_terminators, fallback_span, place_name, reverse_postorder
+from .linearity import RoundQueue, dataflow_check_enabled, check_terminators, fallback_span, place_name, reverse_postorder
 
 READ = "read"
 MOVE = "move"
@@ -560,10 +561,36 @@ def behind_deref(outer: cir.Place, inner: cir.Place) -> bool:
     return False
 
 
+class TypeMemos:
+    """The memoized type queries of the checker, shared by every function of
+    one ``check_program`` (phase 5i, decisions D-288): each answer depends
+    on its types only, and no type changes after sema (the program is
+    closed, D-203; a ``ParamType`` is never walked into)."""
+
+    def __init__(self) -> None:
+        self.pointee: dict[T.Type, list[T.Type]] = {}
+        self.owns: dict[T.Type, bool] = {}
+        self.raw: dict[T.Type, bool] = {}
+        self.compat: dict[tuple[T.Type, T.Type], bool] = {}
+        self.raw_ref: dict[T.Type, bool] = {}
+        self.writable: dict[tuple[T.Type, bool], list[T.Type]] = {}
+        self.raw_pointees: dict[tuple[T.Type, bool], list[T.Type]] = {}
+        self.point_into: dict[tuple[T.Type, T.Type, bool, bool], bool] = {}
+        self.view_store: dict[tuple[T.Type, T.Type], bool] = {}
+        self.view_receive: dict[tuple[T.Type, T.Type], bool] = {}
+        self.part: dict[tuple[T.Type, T.Type], bool] = {}
+
+
 class _FnChecker:
-    def __init__(self, fn: cir.Function, diags: Diagnostics):
+    def __init__(self, fn: cir.Function, diags: Diagnostics, memos: TypeMemos | None = None):
         self.fn = fn
+        if memos is None:
+            memos = TypeMemos()
+        self.memos = memos
         self.diags = diags
+        self.check = False  # also run the old sweeps and compare (CHARMI0_DATAFLOW_CHECK, phase 5i)
+        self.ud_memo: dict[int, list[tuple[list[int], list[int]]]] = {}  # block id -> uses / defs (phase 5i)
+        self.gk_memo: dict[int, tuple[set[int], set[int]]] = {}  # block id -> liveness gen / kill (phase 5i)
         self.loans: list[Loan] = []
         self.loan_at: dict[tuple[int, int], int] = {}  # (block id, inst index) -> loan id
         # Reference locals that always point into this frame, never outside
@@ -598,12 +625,13 @@ class _FnChecker:
         self.view_report_block = -1
         self.view_params: list[int] = []
         self.view_param_at: dict[int, Span | None] = {}
-        # Memoized type queries of the result filter (``value_loans``).
-        self.pointee_memo: dict[T.Type, list[T.Type]] = {}
-        self.owns_memo: dict[T.Type, bool] = {}
-        self.raw_memo: dict[T.Type, bool] = {}
-        self.compat_memo: dict[tuple[T.Type, T.Type], bool] = {}
-        self.raw_ref_memo: dict[T.Type, bool] = {}
+        # Memoized type queries of the result filter (``value_loans``),
+        # shared by the functions of the program (``TypeMemos``).
+        self.pointee_memo = memos.pointee
+        self.owns_memo = memos.owns
+        self.raw_memo = memos.raw
+        self.compat_memo = memos.compat
+        self.raw_ref_memo = memos.raw_ref
 
     # -- loans ----------------------------------------------------------------
 
@@ -936,7 +964,7 @@ class _FnChecker:
             targets: list[int] = []
             for lid in sorted(self.held(h, dest.local)):
                 loan = self.loans[lid]
-                if self.is_ext(lid) or has_component(self.fn.place_type(loan.place), written, set()):
+                if self.is_ext(lid) or self.has_part(self.fn.place_type(loan.place), written):
                     targets.append(loan.place.local)
             for t in targets:
                 for l in new:
@@ -1085,8 +1113,7 @@ class _FnChecker:
             # a shared reference alone cannot (no interior mutability), so
             # an `Allocator` view argument does not make its allocator's
             # inline fields a store target.
-            reachable: list[T.Type] = []
-            writable_pointees(aty, reachable, set(), False)
+            reachable = self.writable_of(aty, False)
             writable = False
             for ht in reachable:
                 if T.contains_ref(ht):
@@ -1094,18 +1121,16 @@ class _FnChecker:
             if not writable:
                 continue  # no reachable memory can hold a reference
             # The types of memory outside the function the argument may reach.
-            holders: list[T.Type] = []
+            holders: list[T.Type] = reachable
             if isinstance(aty, T.RefType) and len(a.place.proj) == 0 and a.place.local in self.local_ref:
-                writable_pointees(aty.pointee, holders, set(), aty.mut)
-            else:
-                holders = reachable
+                holders = self.writable_of(aty.pointee, aty.mut)
             stored: list[int] = []
             for lid in sorted(arg_loans):
                 lty = self.fn.place_type(self.loans[lid].place)
                 # A place that owns memory through a raw pointer (a Box, a
                 # `linear dyn`) may be pointed into by a reference of any
                 # type (D-099, D-240).
-                if self.is_ext(lid) or can_point_into(aty, lty, True) or self.reaches_raw(lty):
+                if self.is_ext(lid) or self.point_into(aty, lty, True, False) or self.reaches_raw(lty):
                     stored.append(lid)
             if len(stored) == 0:
                 continue
@@ -1118,7 +1143,7 @@ class _FnChecker:
                 # behind it, since Writer's methods take only `[]u8`.
                 kept: list[T.Type] = []
                 for ht in holders:
-                    if view_may_store(aty, ht):
+                    if self.view_stores(aty, ht):
                         kept.append(ht)
                 holders = kept
                 # ...and only a loan on memory that a reference passed to
@@ -1131,7 +1156,7 @@ class _FnChecker:
                         passed.append(sl)
                         continue
                     lty = self.fn.place_type(self.loans[sl].place)
-                    if self.reaches_raw(lty) or view_may_receive(aty, lty):
+                    if self.reaches_raw(lty) or self.view_receives(aty, lty):
                         passed.append(sl)
                 own = self.held(h, a.place.local)
                 for sl in stored:
@@ -1150,7 +1175,7 @@ class _FnChecker:
                     continue
                 target = self.loans[tl].place
                 tty = self.fn.place_type(target)
-                if isinstance(aty, T.DynType) and not view_may_store(aty, tty):
+                if isinstance(aty, T.DynType) and not self.view_stores(aty, tty):
                     # Behind a `dyn I` view the callee reaches the memory
                     # only through I's methods, and none of them takes a
                     # reference this memory could hold (D-265).
@@ -1162,7 +1187,7 @@ class _FnChecker:
                 shared_only = not self.loans[tl].mut
                 inner: list[T.Type] = []
                 if shared_only:
-                    writable_pointees(tty, inner, set(), False)
+                    inner = self.writable_of(tty, False)
                 for sl in stored:
                     if sl == tl:
                         continue
@@ -1208,10 +1233,8 @@ class _FnChecker:
             aty = self.fn.operand_type(a)
             if self.reaches_raw(aty):
                 return True
-            reach: list[T.Type] = []
-            ref_pointees(aty, reach, set(), True)
-            for pt in reach:
-                if can_point_into(tty, pt, True, True):
+            for pt in self.raw_pointees_of(aty, False):
+                if self.point_into(tty, pt, True, True):
                     return True
         return False
 
@@ -1226,19 +1249,27 @@ class _FnChecker:
         pid = self.loans[sl].param
         if pid < 0:
             return True
-        mem_tys: list[T.Type] = []
-        ref_pointees(self.fn.locals[pid].ty, mem_tys, set(), True)
+        mem_tys = self.raw_pointees_of(self.fn.locals[pid].ty, False)
         for m in mem_tys:
             if self.reaches_raw(m) or isinstance(m, T.ErasedType):
                 return True
-        pts: list[T.Type] = []
         for ht in holders:
-            ref_pointees(ht, pts, set(), True, True)
-        for pt in pts:
-            for m in mem_tys:
-                if has_component(m, pt, set()):
-                    return True
+            for pt in self.raw_pointees_of(ht, True):
+                for m in mem_tys:
+                    if self.has_part(m, pt):
+                        return True
         return False
+
+    def has_part(self, container: T.Type, ty: T.Type) -> bool:
+        """``has_component(container, ty, set())``, memoized (``compat``
+        holds both directions; this is one)."""
+        key = (container, ty)
+        found = self.memos.part.get(key)
+        if found is not None:
+            return found
+        r = has_component(container, ty, set())
+        self.memos.part[key] = r
+        return r
 
     def any_contains_ref(self, tys: list[T.Type]) -> bool:
         """True if memory of one of ``tys`` can hold a reference."""
@@ -1256,13 +1287,64 @@ class _FnChecker:
             return found
         r = False
         if self.reaches_raw(ty):
-            pts: list[T.Type] = []
-            ref_pointees(ty, pts, set(), True)
-            for pt in pts:
+            for pt in self.raw_pointees_of(ty, False):
                 if T.contains_ref(pt):
                     r = True
                     break
         self.raw_ref_memo[ty] = r
+        return r
+
+    def writable_of(self, ty: T.Type, writable: bool) -> list[T.Type]:
+        """``writable_pointees(ty, out, set(), writable)``, memoized (the list
+        is shared: callers only read it)."""
+        key = (ty, writable)
+        found = self.memos.writable.get(key)
+        if found is not None:
+            return found
+        out: list[T.Type] = []
+        writable_pointees(ty, out, set(), writable)
+        self.memos.writable[key] = out
+        return out
+
+    def raw_pointees_of(self, ty: T.Type, store: bool) -> list[T.Type]:
+        """``ref_pointees(ty, out, set(), True, store)``, memoized (read only)."""
+        key = (ty, store)
+        found = self.memos.raw_pointees.get(key)
+        if found is not None:
+            return found
+        out: list[T.Type] = []
+        ref_pointees(ty, out, set(), True, store)
+        self.memos.raw_pointees[key] = out
+        return out
+
+    def point_into(self, holder: T.Type, place_ty: T.Type, raw: bool, store: bool) -> bool:
+        """``can_point_into``, memoized."""
+        key = (holder, place_ty, raw, store)
+        found = self.memos.point_into.get(key)
+        if found is not None:
+            return found
+        r = can_point_into(holder, place_ty, raw, store)
+        self.memos.point_into[key] = r
+        return r
+
+    def view_stores(self, ty: T.DynType, holder: T.Type) -> bool:
+        """``view_may_store``, memoized."""
+        key = (ty, holder)
+        found = self.memos.view_store.get(key)
+        if found is not None:
+            return found
+        r = view_may_store(ty, holder)
+        self.memos.view_store[key] = r
+        return r
+
+    def view_receives(self, ty: T.DynType, place_ty: T.Type) -> bool:
+        """``view_may_receive``, memoized."""
+        key = (ty, place_ty)
+        found = self.memos.view_receive.get(key)
+        if found is not None:
+            return found
+        r = view_may_receive(ty, place_ty)
+        self.memos.view_receive[key] = r
         return r
 
     def carries_loans(self, ty: T.Type) -> bool:
@@ -1282,15 +1364,13 @@ class _FnChecker:
             # type -- a `&PageAllocator` cannot point into a `u8` local.
             root = self.fn.locals[place.local].ty
             for ht in holders:
-                pts: list[T.Type] = []
-                ref_pointees(ht, pts, set(), True, True)
-                for pt in pts:
-                    if has_component(root, pt, set()):
-                        if can_point_into(ht, pty, True, True):
+                for pt in self.raw_pointees_of(ht, True):
+                    if self.has_part(root, pt):
+                        if self.point_into(ht, pty, True, True):
                             return True
             return False
         for ht in holders:
-            if can_point_into(ht, pty, True, True):
+            if self.point_into(ht, pty, True, True):
                 return True
         return False
 
@@ -1400,17 +1480,50 @@ class _FnChecker:
         out = set(live)
         for d in defs:
             out.discard(d)
-        for u in uses:
-            out.add(u)
+        out.update(uses)
         return out
 
-    def block_live_in(self, b: cir.BasicBlock, live_out: set[int]) -> set[int]:
-        live = self.step_back(live_out, self.term_uses(b.term), [])
-        i = len(b.insts) - 1
+    def block_ud(self, b: cir.BasicBlock) -> list[tuple[list[int], list[int]]]:
+        """``inst_uses_defs`` of each instruction of ``b``, memoized (phase
+        5i): the liveness fixpoint and the check pass both need them."""
+        found = self.ud_memo.get(b.id)
+        if found is not None:
+            return found
+        out: list[tuple[list[int], list[int]]] = []
+        for inst in b.insts:
+            out.append(self.inst_uses_defs(inst))
+        self.ud_memo[b.id] = out
+        return out
+
+    def block_gen_kill(self, b: cir.BasicBlock) -> tuple[set[int], set[int]]:
+        """The block's liveness transfer as one step ``(live - kill) | gen``
+        (phase 5i): the instructions' steps, from the terminator back to the
+        first instruction, composed -- ``kill`` grows by each one's defs,
+        ``gen`` loses them and gains its uses -- memoized."""
+        found = self.gk_memo.get(b.id)
+        if found is not None:
+            return found
+        gen: set[int] = set()
+        for u in self.term_uses(b.term):
+            gen.add(u)
+        kill: set[int] = set()
+        ud = self.block_ud(b)
+        i = len(ud) - 1
         while i >= 0:
-            uses, defs = self.inst_uses_defs(b.insts[i])
-            live = self.step_back(live, uses, defs)
+            uses, defs = ud[i]
+            for d in defs:
+                kill.add(d)
+                gen.discard(d)
+            for u in uses:
+                gen.add(u)
             i -= 1
+        self.gk_memo[b.id] = (gen, kill)
+        return (gen, kill)
+
+    def block_live_in(self, b: cir.BasicBlock, live_out: set[int]) -> set[int]:
+        gen, kill = self.block_gen_kill(b)
+        live = live_out - kill
+        live |= gen
         return live
 
     def inst_liveness(self, b: cir.BasicBlock, live_out: set[int]) -> tuple[list[set[int]], list[set[int]], set[int]]:
@@ -1425,10 +1538,11 @@ class _FnChecker:
             i += 1
         term_before = self.step_back(live_out, self.term_uses(b.term), [])
         live = term_before
+        ud = self.block_ud(b)
         i = n - 1
         while i >= 0:
             after[i] = live
-            uses, defs = self.inst_uses_defs(b.insts[i])
+            uses, defs = ud[i]
             live = self.step_back(live, uses, defs)
             before[i] = live
             i -= 1
@@ -2011,7 +2125,7 @@ class _FnChecker:
         check_terminators(fn, order)
         self.collect_loans(order)
         preds = fn.predecessors()
-        live_in = self.liveness(order)
+        live_in = self.liveness(order, preds)
         # A block's entry state keeps only the holders live there (and SINK):
         # what a dead local holds is never read again before it is redefined
         # (liveness counts every read, and a store through a reference reads
@@ -2020,23 +2134,13 @@ class _FnChecker:
         # index borrows its array, D-119).
         self.live_in = live_in
 
-        # Forward may-hold fixpoint.
-        outs: dict[int, dict[int, set[int]]] = {}
-        rounds = 0
-        changed = True
-        while changed:
-            changed = False
-            rounds += 1
-            if rounds > MAX_ROUNDS:
-                raise RuntimeError(f"borrow may-hold analysis did not converge for {fn.name}")
-            for b in order:
-                h = self.holds_in(b, preds, outs)
-                for i, inst in enumerate(b.insts):
-                    self.transfer_holds(h, b.id, i, inst)
-                old = outs.get(b.id)
-                if old is None or old != h:
-                    outs[b.id] = h
-                    changed = True
+        # Forward may-hold fixpoint (a worklist, phase 5i, D-283).
+        outs = self.may_hold(order, preds)
+        if self.check:
+            want_live = self.liveness_sweep(order)
+            want_outs = self.may_hold_sweep(order, preds)
+            if want_live != live_in or want_outs != outs:
+                raise AssertionError(f"borrow worklists and sweeps disagree for {fn.name}")
 
         # Check pass.
         self.order = order
@@ -2056,8 +2160,91 @@ class _FnChecker:
             self.cur_loan = -1
             self.check_term(h, b, term_before)
 
-    def liveness(self, order: list[cir.BasicBlock]) -> dict[int, set[int]]:
-        """Backward liveness fixpoint: the locals live at each block's entry."""
+    def may_hold(self, order: list[cir.BasicBlock],
+                 preds: dict[int, list[cir.BasicBlock]]) -> dict[int, dict[int, set[int]]]:
+        """The forward may-hold fixpoint: each block's out-state, over a
+        worklist in reverse postorder (``linearity.RoundQueue``)."""
+        index: dict[int, int] = {}
+        k = 0
+        for b in order:
+            index[b.id] = k
+            k += 1
+        outs: dict[int, dict[int, set[int]]] = {}
+        q = RoundQueue(len(order))
+        limit = MAX_ROUNDS * len(order)
+        while not q.empty():
+            if q.visits >= limit:
+                raise RuntimeError(f"borrow may-hold analysis did not converge for {self.fn.name}")
+            b = order[q.pop()]
+            h = self.holds_in(b, preds, outs)
+            for i, inst in enumerate(b.insts):
+                self.transfer_holds(h, b.id, i, inst)
+            old = outs.get(b.id)
+            if old is None or old != h:
+                outs[b.id] = h
+                for s in b.successors:
+                    q.push(index[s.id])
+        phases.count("borrow_visits", q.visits)
+        phases.count("borrow_blocks", len(order))
+        return outs
+
+    def may_hold_sweep(self, order: list[cir.BasicBlock],
+                       preds: dict[int, list[cir.BasicBlock]]) -> dict[int, dict[int, set[int]]]:
+        """The round-robin sweep ``may_hold`` replaced, kept for
+        ``CHARMI0_DATAFLOW_CHECK`` (phase 5i)."""
+        outs: dict[int, dict[int, set[int]]] = {}
+        rounds = 0
+        changed = True
+        while changed:
+            changed = False
+            rounds += 1
+            if rounds > MAX_ROUNDS:
+                raise RuntimeError(f"borrow may-hold analysis did not converge for {self.fn.name}")
+            for b in order:
+                h = self.holds_in(b, preds, outs)
+                for i, inst in enumerate(b.insts):
+                    self.transfer_holds(h, b.id, i, inst)
+                old = outs.get(b.id)
+                if old is None or old != h:
+                    outs[b.id] = h
+                    changed = True
+        return outs
+
+    def liveness(self, order: list[cir.BasicBlock], preds: dict[int, list[cir.BasicBlock]]) -> dict[int, set[int]]:
+        """Backward liveness fixpoint: the locals live at each block's
+        entry, over a worklist in reverse RPO that queues a block's
+        predecessors when its live-in set changes (phase 5i, D-283)."""
+        fn = self.fn
+        live_in: dict[int, set[int]] = {}
+        for b in order:
+            live_in[b.id] = set()
+        n = len(order)
+        index: dict[int, int] = {}  # position in reverse RPO
+        k = 0
+        while k < n:
+            index[order[n - 1 - k].id] = k
+            k += 1
+        q = RoundQueue(n)
+        limit = MAX_ROUNDS * n
+        while not q.empty():
+            if q.visits >= limit:
+                raise RuntimeError(f"borrow liveness analysis did not converge for {fn.name}")
+            b = order[n - 1 - q.pop()]
+            lo = self.block_live_out(b, live_in)
+            li = self.block_live_in(b, lo)
+            if li != live_in[b.id]:
+                live_in[b.id] = li
+                for p in preds[b.id]:
+                    j = index.get(p.id)
+                    if j is not None:
+                        q.push(j)
+        phases.count("borrow_live_visits", q.visits)
+        phases.count("borrow_live_blocks", n)
+        return live_in
+
+    def liveness_sweep(self, order: list[cir.BasicBlock]) -> dict[int, set[int]]:
+        """The round-robin sweep ``liveness`` replaced, kept for
+        ``CHARMI0_DATAFLOW_CHECK`` (phase 5i)."""
         fn = self.fn
         live_in: dict[int, set[int]] = {}
         for b in order:
@@ -2111,8 +2298,7 @@ class _FnChecker:
         for s in b.successors:
             li = live_in.get(s.id)
             if li is not None:
-                for l in li:
-                    out.add(l)
+                out |= li
         return out
 
 
@@ -2121,8 +2307,11 @@ def return_order(r: tuple[int, int, Span | None, list[int]]) -> tuple[int, int]:
     return (r[0], r[1])
 
 
-def check_function(fn: cir.Function, diags: Diagnostics) -> None:
-    _FnChecker(fn, diags).run()
+def check_function(fn: cir.Function, diags: Diagnostics, check: bool = False,
+                   memos: TypeMemos | None = None) -> None:
+    c = _FnChecker(fn, diags, memos)
+    c.check = check  # CHARMI0_DATAFLOW_CHECK (phase 5i)
+    c.run()
 
 
 def in_std_file(span: Span | None) -> bool:
@@ -2217,19 +2406,21 @@ def check_program(prog: cir.Program, diags: Diagnostics) -> None:
     # The pre-check functions of `pub` generics first (spec 6.2, decisions
     # D-148): each L-code is one C003 at the definition, anything else is
     # dropped; the errors of their instances cannot hide them.
+    check = dataflow_check_enabled()
+    memos = TypeMemos()  # shared by every function (phase 5i, D-288)
     for fn in prog.prechecks:
         first = len(diags.items)
         diags.limit_suspended += 1
         diags.precheck_depth += 1
         try:
-            check_function(fn, diags)
+            check_function(fn, diags, check, memos)
         finally:
             diags.precheck_depth -= 1
             precheck_errors(diags, first, fn.name, fn.name_span, fn.precheck_params)
             diags.resume_limit()
     for fn in prog.functions:
         first = len(diags.items)
-        check_function(fn, diags)
+        check_function(fn, diags, check, memos)
         note_stored_reference(fn, diags, first)
         if len(fn.instance_notes) > 0:
             note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

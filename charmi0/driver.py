@@ -56,8 +56,9 @@ import tempfile
 import traceback
 
 from . import cir
-from . import codegen
-from .diagnostics import CompileError, Diagnostics, SourceFile, Span, TooManyErrors
+from . import phases
+from .callgraph import DEFAULT_MAIN_STACK
+from .diagnostics import CodegenError, CompileError, Diagnostics, SourceFile, Span, TooManyErrors
 
 
 class Options:
@@ -121,7 +122,8 @@ class Options:
         # of charmi.toml (off without it).
         self.leak_check: bool | None = None
 
-    def codegen_options(self, main_stack: int = codegen.DEFAULT_MAIN_STACK) -> codegen.Options:
+    def codegen_options(self, main_stack: int = DEFAULT_MAIN_STACK) -> "codegen.Options":
+        from . import codegen  # imported by the build paths only (phase 5i, D-285)
         return codegen.Options(self.opt_level, self.target_triple, self.emit_llvm_path, self.debug, main_stack)
 
 
@@ -149,7 +151,7 @@ class Result:
         # bytes, D-130, D-132), the main thread's stack and where it comes from,
         # and the bound computed for `main` (P007).
         self.frame_sizes: dict[str, int] = {}
-        self.main_stack = codegen.DEFAULT_MAIN_STACK
+        self.main_stack = DEFAULT_MAIN_STACK
         self.main_stack_how = "of the main thread's default stack"
         self.stack_bound = 0
 
@@ -186,6 +188,10 @@ def report_driver_error(diags: Diagnostics, code: str, message: str,
 def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> bool:
     """Run one stage; True iff it finished without reporting errors."""
     before = diags.error_count()
+    if stage == "parse":
+        phases.begin("parse_user")
+    else:
+        phases.begin("stage_" + stage)
     try:
         do_stage(stage, res, opts, diags)
     except TooManyErrors:
@@ -196,7 +202,7 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
             report_internal_error(diags, stage, res.path, RuntimeError("CompileError without a diagnostic"),
                                   traceback.format_exc())
         return False
-    except codegen.CodegenError as exc:
+    except CodegenError as exc:
         if not report_driver_error(diags, "D002", f"LLVM failure: {exc}"):
             res.aborted = True
         return False
@@ -217,6 +223,8 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
         if diags.error_count() >= 50:
             res.aborted = True
         return False
+    finally:
+        phases.end()
     return diags.error_count() == before
 
 
@@ -247,6 +255,9 @@ def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> N
         return
     t = triple
     if t is None or t == "":
+        if sys.platform.startswith("linux"):
+            return  # LLVM's host triple is a Linux one: no need to load LLVM (D-285)
+        from . import codegen
         t = codegen.host_triple()
     if target_os_supported(t):
         return
@@ -317,11 +328,16 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         from . import callgraph
         res.callgraph = callgraph.check_program(res.program, diags)
     elif stage == "codegen":
+        from . import codegen
         choose_main_stack(res, opts)
         cg = opts.codegen_options(res.main_stack)
+        phases.begin("cg_irbuild")
         res.ir_text = codegen.generate(res.program, cg)
+        phases.end()
         raw: dict[str, int] = {}
+        phases.begin("cg_emit")
         res.object_code = codegen.emit_object(res.ir_text, cg, raw)
+        phases.end()
         res.frame_sizes = codegen.charmi_frames(raw)  # by CIR symbol (D-132)
     elif stage == "stack":
         from . import callgraph
@@ -366,7 +382,7 @@ def choose_main_stack(res: Result, opts: Options) -> None:
         res.main_stack = manifest.main_stack
         res.main_stack_how = f"of `[package] main-stack` in `{manifest.path}`"
         return
-    res.main_stack = codegen.DEFAULT_MAIN_STACK
+    res.main_stack = DEFAULT_MAIN_STACK
     res.main_stack_how = "of the main thread's default stack (`--main-stack SIZE` changes it)"
 
 
@@ -577,7 +593,7 @@ def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
     res.object_code = None
     res.exe_path = None
     res.frame_sizes = {}
-    res.main_stack = codegen.DEFAULT_MAIN_STACK
+    res.main_stack = DEFAULT_MAIN_STACK
     res.main_stack_how = "of the main thread's default stack"
     res.stack_bound = 0
     if not front.ok:

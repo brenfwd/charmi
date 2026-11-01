@@ -55,6 +55,7 @@ name without ``@`` for builtin tokens.
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 
@@ -84,6 +85,30 @@ PUNCT2: list[str] = [
 ]
 PUNCT1: str = "+-*/%=<>&|^~!?(){}[],:;.$"
 
+# Phase 5i (decisions D-285): the punctuation that can start with each
+# character, longest first (``lex_token`` tries them in this order, as it
+# tried PUNCT3, PUNCT2 then PUNCT1), and compiled patterns matched at a
+# position: the rest of an identifier, blanks.
+PUNCT_BY_FIRST: dict[str, list[str]] = {}
+
+
+def build_punct_table() -> None:
+    for p in PUNCT3 + PUNCT2:
+        if p[0] not in PUNCT_BY_FIRST:
+            PUNCT_BY_FIRST[p[0]] = []
+        PUNCT_BY_FIRST[p[0]].append(p)
+    for c in PUNCT1:
+        if c not in PUNCT_BY_FIRST:
+            PUNCT_BY_FIRST[c] = []
+        PUNCT_BY_FIRST[c].append(c)
+
+
+build_punct_table()
+IDENT_START_CHARS: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+DIGIT_CHARS: frozenset[str] = frozenset("0123456789")
+IDENT_REST_RE = re.compile(r"[A-Za-z0-9_]*")
+BLANKS_RE = re.compile(r"[ \t\r]*")
+
 SIMPLE_ESCAPES: dict[str, int] = {
     "n": 10,
     "t": 9,
@@ -112,7 +137,7 @@ class LexError:
         return f"<LexError {self.code} {self.message!r}>"
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class Token:
     kind: str
     text: str
@@ -483,22 +508,14 @@ class Lexer:
         return ""
 
     def push(self, kind: str, start: int, end: int, value: object) -> Token:
-        doc = None
-        if self.doc_lines:
-            doc = "\n".join(self.doc_lines)
-        tok = Token(
-            kind=kind,
-            text=self.text[start:end],
-            span=self.span(start, end),
-            value=value,
-            nl_before=self.nl_before,
-            doc=doc,
-        )
+        tok = Token(kind, self.text[start:end], Span(self.src, start, end), value, self.nl_before)
+        if len(self.doc_lines) > 0:
+            tok.doc = "\n".join(self.doc_lines)
+            self.doc_lines = []
         if len(self.pending) > 0:
             tok.deferred = self.pending
             self.pending = []
         self.nl_before = False
-        self.doc_lines = []
         self.emit(tok)
         return tok
 
@@ -571,39 +588,40 @@ class Lexer:
 
     def skip_trivia(self) -> None:
         text = self.text
-        while self.i < self.n:
-            c = text[self.i]
+        n = self.n
+        i = self.i
+        while i < n:
+            c = text[i]
             if c == "\n":
                 self.nl_before = True
-                self.i += 1
+                i += 1
             elif c == " " or c == "\t" or c == "\r":
-                self.i += 1
-            elif c == "/" and self.char_at(self.i + 1) == "/":
-                end = text.find("\n", self.i)
+                i = BLANKS_RE.match(text, i).end()
+            elif c == "/" and i + 1 < n and text[i + 1] == "/":
+                end = text.find("\n", i)
                 if end < 0:
-                    end = self.n
-                if text.startswith("///", self.i) and not text.startswith("////", self.i):
-                    line = text[self.i + 3 : end]
+                    end = n
+                if text.startswith("///", i) and not text.startswith("////", i):
+                    line = text[i + 3 : end]
                     if line.endswith("\r"):
                         line = line[: len(line) - 1]
                     if line.startswith(" "):
                         line = line[1:]
                     self.doc_lines.append(line)
-                self.i = end
+                i = end
             else:
                 break
+        self.i = i
 
     def lex_token(self) -> None:
         text = self.text
         start = self.i
         c = text[start]
-        if is_ident_start(c):
+        if c in IDENT_START_CHARS:
             if c == "b" and self.char_at(start + 1) == "'":
                 self.lex_char(start, True)
                 return
-            j = start + 1
-            while j < self.n and is_ident_char(text[j]):
-                j += 1
+            j = IDENT_REST_RE.match(text, start + 1).end()
             word = text[start:j]
             self.i = j
             if word in KEYWORDS:
@@ -611,7 +629,14 @@ class Lexer:
             else:
                 self.push("ident", start, j, None)
             return
-        if is_digit(c):
+        cands = PUNCT_BY_FIRST.get(c)
+        if cands is not None:
+            for p in cands:
+                if len(p) == 1 or text.startswith(p, start):
+                    self.i = start + len(p)
+                    self.push("punct", start, self.i, None)
+                    return
+        if c in DIGIT_CHARS:
             self.lex_number()
             return
         if c == '"':
@@ -657,20 +682,6 @@ class Lexer:
                 return
             self.i = start + 1
             self.error("S006", "unexpected `\\`", start, start + 1)
-            return
-        for p in PUNCT3:
-            if text.startswith(p, start):
-                self.i = start + len(p)
-                self.push("punct", start, self.i, None)
-                return
-        for p in PUNCT2:
-            if text.startswith(p, start):
-                self.i = start + len(p)
-                self.push("punct", start, self.i, None)
-                return
-        if PUNCT1.find(c) >= 0:
-            self.i = start + 1
-            self.push("punct", start, self.i, None)
             return
         if len(self.gframes) > 0:
             # Rule 6: a one-character `Token.Punct` a DSL may use (D-180).

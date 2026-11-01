@@ -173,9 +173,11 @@ class ParserTests(unittest.TestCase):
 
 
     def test_spec_3_5_line_parses(self):
-        # docs/spec.md 3.5 (`write_all`): the only `??` in the spec's examples.
+        # docs/spec.md 3.5 (`write_all`): its `??` line (3.6's vector examples
+        # have `?? break` lines too, parsed by the spec example tests).
         with open(SPEC, "r", encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f.read().split("\n") if " ?? " in ln and ln.startswith("    ")]
+            lines = [ln.strip() for ln in f.read().split("\n")
+                     if " ?? " in ln and ln.startswith("    ") and "rest.slice" in ln]
         self.assertEqual(lines, ["rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)"])
         diags = Diagnostics()
         mod = parse(SourceFile("t.charmi", "fn f() {\n" + lines[0] + "\n}\n"), diags)

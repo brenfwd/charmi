@@ -112,6 +112,16 @@ trap 'stop_all 143' TERM
 # Create or update the environment once, before stages run `uv run` at once.
 uv run python -c "" || exit 2
 
+# charmi0's std AST cache (phase 5i, decisions D-286) lives below
+# $XDG_CACHE_HOME: this run gets an empty one of its own, shared by its
+# stages and removed with the logs.  uv keeps its own cache, and the
+# VS Code stage (Bun) runs with the caller's XDG_CACHE_HOME.
+UV_CACHE_DIR=${UV_CACHE_DIR:-$(uv cache dir)}
+export UV_CACHE_DIR
+caller_xdg_cache=${XDG_CACHE_HOME-}
+XDG_CACHE_HOME=$logs/cache
+export XDG_CACHE_HOME
+
 stages=""
 # start NAME LABEL COMMAND...: run COMMAND in the background into NAME's log
 # (one stage at a time when CHARMI_CI_JOBS=1).
@@ -154,7 +164,8 @@ elif [ -n "${CHARMI_CI_SKIP_TOOLING:-}" ]; then
 else
     start lsp "lsp" uv run python tests/run_lsp.py
     if command -v bun >/dev/null 2>&1; then
-        start vscode "vscode" sh -c 'cd editors/vscode && bun install --frozen-lockfile && bun run test'
+        start vscode "vscode" env XDG_CACHE_HOME="$caller_xdg_cache" \
+            sh -c '[ -n "$XDG_CACHE_HOME" ] || unset XDG_CACHE_HOME; cd editors/vscode && bun install --frozen-lockfile && bun run test'
     else
         echo "ci.sh: bun not found; skipping the VS Code extension tests" >&2
     fi

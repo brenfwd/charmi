@@ -92,6 +92,13 @@ charmi0/lsp/
   features.py   hover, definition, references, rename, symbols, completion, semantic tokens
 ```
 
+* **std AST cache (phase 5i, decisions D-286).** The analyses resolve
+  imports through the compiler's `resolve.load_module`, so the std modules
+  they import are parsed through the std AST cache (`charmi0/astcache.py`,
+  `$XDG_CACHE_HOME/charmi0/std-ast/`, off with `CHARMI0_NO_CACHE=1`): each
+  analysis unpickles a fresh copy, never one another analysis has seen, and
+  an open std document is keyed by its overlay text, so an edited buffer
+  never reads a stale entry.
 * **Threads.** A reader thread decodes frames from stdin into a queue (and
   records `$/cancelRequest` ids at once); the main thread handles messages in
   order and runs analyses. Only the main thread runs the compiler. Protocol
