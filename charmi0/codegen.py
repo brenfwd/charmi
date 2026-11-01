@@ -224,9 +224,25 @@ def init_llvm(all_targets: bool) -> None:
         _llvm_state["all"] = True
 
 
+# The minimum macOS version of a host-built darwin program (phase 6h will
+# record the full rule; LLVM's host triple carries the running OS version,
+# newer than the SDK clang links against, so ld warns).
+MACOS_MIN = "11.0"
+
+
+def is_darwin(triple: str) -> bool:
+    return "-apple-" in triple or "darwin" in triple
+
+
 def host_triple() -> str:
     init_llvm(False)
-    return llvm.get_default_triple()
+    t = llvm.get_default_triple()
+    if is_darwin(t):
+        arch = t.split("-")[0]
+        if arch == "aarch64":
+            arch = "arm64"
+        return arch + "-apple-macosx" + MACOS_MIN + ".0"
+    return t
 
 
 def target_triple(opts: Options) -> str:
@@ -1093,22 +1109,30 @@ class StartupGen:
         size_slot = b.alloca(I64, name="stack.size")
         sp = b.ptrtoint(b.call(m.stacksave(), []), I64, name="sp")
         me = b.call(self.c_fn(b, "pthread_self", I64, []), [])
-        rc = b.call(self.c_fn(b, "pthread_getattr_np", I32, [I64, self.ptr]), [me, b.bitcast(attr, self.ptr)])
-        got = fn.append_basic_block("got_attr")
         unknown = fn.append_basic_block("unknown")
-        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), got, unknown)
+        measured = fn.append_basic_block("measured")
         null = ir.Constant(self.ptr, None)
+        if is_darwin(target_triple(m.opts)):
+            # macOS has no `pthread_getattr_np`: the stack's top address and
+            # size come from `pthread_get_stackaddr_np` / `_stacksize_np`.
+            top = b.ptrtoint(b.call(self.c_fn(b, "pthread_get_stackaddr_np", self.ptr, [I64]), [me]), I64)
+            size = b.call(self.c_fn(b, "pthread_get_stacksize_np", I64, [I64]), [me])
+            b.store(b.inttoptr(b.sub(top, size), self.ptr), lo_slot)
+            known = b.and_(b.icmp_unsigned("!=", top, ir.Constant(I64, 0)), b.icmp_unsigned("<=", size, top))
+            b.cbranch(known, measured, unknown)
+        else:
+            rc = b.call(self.c_fn(b, "pthread_getattr_np", I32, [I64, self.ptr]), [me, b.bitcast(attr, self.ptr)])
+            got = fn.append_basic_block("got_attr")
+            b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), got, unknown)
+            b.position_at_end(got)
+            rc2 = b.call(self.c_fn(b, "pthread_attr_getstack", I32, [self.ptr, self.ptr, self.ptr]),
+                         [b.bitcast(attr, self.ptr), b.bitcast(lo_slot, self.ptr), b.bitcast(size_slot, self.ptr)])
+            b.call(self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr]), [b.bitcast(attr, self.ptr)])
+            b.cbranch(b.icmp_signed("==", rc2, ir.Constant(I32, 0)), measured, unknown)
 
         b.position_at_end(unknown)
         b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
         b.ret(null)
-
-        b.position_at_end(got)
-        rc2 = b.call(self.c_fn(b, "pthread_attr_getstack", I32, [self.ptr, self.ptr, self.ptr]),
-                     [b.bitcast(attr, self.ptr), b.bitcast(lo_slot, self.ptr), b.bitcast(size_slot, self.ptr)])
-        b.call(self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr]), [b.bitcast(attr, self.ptr)])
-        measured = fn.append_basic_block("measured")
-        b.cbranch(b.icmp_signed("==", rc2, ir.Constant(I32, 0)), measured, unknown)
 
         b.position_at_end(measured)
         lo = b.ptrtoint(b.load(lo_slot, typ=self.ptr), I64, name="lo")
