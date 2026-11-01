@@ -91,6 +91,7 @@ NODE_KIND_NAMES: tuple[str, ...] = (
     "WildPat", "BindPat", "LitPat", "EnumPat", "StructPat", "TuplePat", "OrPat",
     "InterfaceType",  # phase 4g, appended so the earlier indices stay the same
     "DynType", "DynConvert",  # phase 4h, likewise
+    "ErrDefer",  # phase 5.1, likewise
 )
 
 # The soft built-in type names of macros (decisions D-170): a user
@@ -1069,6 +1070,8 @@ def child_nodes(n: ast.Node) -> list[tuple[str, ast.Node]]:
         out.append(("Expr", n.expr))
     elif isinstance(n, ast.Defer):
         out.append(("Block", n.body))
+    elif isinstance(n, ast.ErrDefer):
+        out.append(("Expr", n.call))
     elif isinstance(n, ast.ConstStmt):
         out.append(("Item", n.decl))
     elif isinstance(n, ast.FnDecl):
@@ -2021,6 +2024,9 @@ def ast_kids(n: ast.Node) -> list:
         return out
     if isinstance(n, ast.Defer):
         out.append(n.body)
+        return out
+    if isinstance(n, ast.ErrDefer):
+        out.append(n.call)
         return out
     if isinstance(n, ast.ConstStmt):
         out.append(n.decl)

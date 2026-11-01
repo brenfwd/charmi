@@ -114,7 +114,7 @@ NEWLINE_BREAKING_OPS: list[str] = ["-", "*", "**", "&"]
 ITEM_KEYWORDS: list[str] = ["fn", "pub", "const", "import", "package", "extern", "unsafe", "comptime"]
 
 STATEMENT_KEYWORDS: list[str] = [
-    "let", "var", "defer", "return", "break", "continue", "if", "while",
+    "let", "var", "defer", "errdefer", "return", "break", "continue", "if", "while",
     "for", "loop", "match",
 ]
 
@@ -1284,6 +1284,12 @@ class Parser:
                 self.fail_expected("`{` after `defer`")
             body = self.parse_block()
             return ast.Defer(span=self.span_from(start), body=body)
+        if self.at("errdefer"):
+            # `errdefer <call>` (phase 5.1, decisions D-290): one expression;
+            # sema checks that it is a call (T038).
+            self.advance()
+            call = self.parse_expr(0, False)
+            return ast.ErrDefer(span=self.span_from(start), call=call)
         if self.at("pub") or self.at("import") or self.at("extern") or self.at("package"):
             self.fail(f"`{t.text}` is only allowed at module level", "S008")
         if self.at("fn") and self.peek(1).kind == "ident":
@@ -2975,6 +2981,8 @@ def to_tree(node: object, spans: bool) -> object:
         return to_tree(node.expr, spans)
     if isinstance(node, ast.Defer):
         return [head("defer", node, spans), to_tree(node.body, spans)]
+    if isinstance(node, ast.ErrDefer):
+        return [head("errdefer", node, spans), to_tree(node.call, spans)]
     if isinstance(node, ast.ConstStmt):
         return to_tree(node.decl, spans)
     # -- patterns --

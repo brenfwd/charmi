@@ -1,0 +1,98 @@
+// `errdefer` (spec 4.6; phase 5.1, decisions D-290): a call that runs only
+// on the error exits of its scope -- a `?` that propagates, `return
+// Err(..)` -- so a function that owns linear handles may use `?` without
+// an owner/worker split.
+//
+// `load` opens a file and reads it into a `List(u8)` it returns: `errdefer
+// out.deinit()` and `errdefer f.close()` release both on an error in the
+// middle (in reverse order of declaration: the list is freed, then the
+// file closed); `f.close()?` consumes the file on the normal path, which
+// disarms its errdefer -- if that close fails, only the list is freed.
+// Loading a directory fails in the middle of reading and shows the
+// cleanup.  `keep` stores a `Box` with `try_push`: when the list is full,
+// `try_push(b)?` hands the box back inside the error, which also disarms
+// `errdefer b.deinit()` -- the caller gets the box and decides.  Output
+// goes to `env.stdout()` through `fmt`; the scratch file is removed and the
+// Gpa reports no live allocations.
+
+import std.io
+import std.fs
+import std.fs.File
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.mem.AllocError
+import std.mem.Box
+import std.process
+import std.collections.List
+import std.str.fmt
+
+// Reads the whole file `path` into a new list.
+fn load(fs: &fs.Fs, path: []u8, a: Allocator) !List(u8) {
+    var f = File.open(fs, path)?
+    errdefer f.close()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    _ = f.read_to_end(&mut out)?          // error: out.deinit(), then f.close()
+    f.close()?                            // consumes f: its errdefer is disarmed
+    Ok(out)
+}
+
+// Stores `b` in `xs`, or hands it back with the error.
+fn keep(xs: &mut List(Box(u32)), b: Box(u32)) (AllocError, Box(u32))!usize {
+    errdefer b.deinit()                   // disarmed: `b` is moved either way
+    xs.try_push(b)?
+    Ok(xs.len())
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let gpa = heap.Gpa.init(heap.page())?
+    errdefer gpa.deinit()
+    let a = gpa.allocator()
+    let fs = env.fs()
+
+    let path = fmt("/tmp/charmi-31-{}.txt", .{process.id()}).to_string(a)?
+    errdefer path.deinit()
+    fs.write_file(path.as_bytes(), "one\ntwo\nthree\n")?
+    let text = load(fs, path.as_bytes(), a)?
+    let n = text.len()
+    text.deinit()
+    fmt("loaded {} bytes\n", .{n}).write_to(w)?
+    match load(fs, "/", a) {
+        Ok(l) => {
+            l.deinit()
+            w.print("loaded the directory?\n")?
+        },
+        Err(_) => w.print("loading a directory failed; the file was closed and the list freed\n")?,
+    }
+    fs.remove_file(path.as_bytes())?
+    path.deinit()
+
+    var room: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut room)
+    var boxes = List(Box(u32)).init(fb.allocator())
+    errdefer boxes.deinit()
+    match keep(&mut boxes, Box(u32).new(a, 7)?) {
+        Ok(n) => fmt("stored: {} boxes\n", .{n}).write_to(w)?,
+        Err((_, b)) => {
+            errdefer b.deinit()
+            fmt("the list is full: box {} came back\n", .{*b.get()}).write_to(w)?
+            b.deinit()
+        },
+    }
+    boxes.deinit()
+
+    let done: []u8 = match gpa.deinit() { Ok(_) => "live allocations: 0\n", Err(_) => "leaked\n" }
+    w.print(done)?
+    env.finish()
+    Ok({})
+}
+
+// expect-output:
+// loaded 14 bytes
+// loading a directory failed; the file was closed and the list freed
+// the list is full: box 7 came back
+// live allocations: 0

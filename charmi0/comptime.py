@@ -591,7 +591,8 @@ class Frame:
         self.call_span = call_span
         self.locals: dict = {}
         self.objects: list[MemObject] = []
-        self.defers: list[hir.HBlock] = []
+        # `defer` bodies and `errdefer` statements (phase 5.1, D-290).
+        self.defers: list[hir.HBlock | hir.HErrDefer] = []
         # The memoized call this frame runs (a function returning `type`;
         # phase 4b, decisions D-146), else None.
         self.memo: "MemoEntry | None" = None
@@ -639,7 +640,7 @@ class MemoEntry:
 # (``Evaluator.exec_stmt``, ``match_pat`` / ``bind_value``); every expression
 # class is a key of ``Evaluator.expr_table``.  Anything else is C008, never
 # an internal error (tests/unit/test_comptime.py enumerates `hir`).
-EVALUATED_STMTS = (hir.HLet, hir.HAssign, hir.HExprStmt, hir.HDefer)
+EVALUATED_STMTS = (hir.HLet, hir.HAssign, hir.HExprStmt, hir.HDefer, hir.HErrDefer)
 EVALUATED_PATTERNS = (hir.HPatBind, hir.HPatLit, hir.HPatVariant, hir.HPatWild, hir.HPatTuple, hir.HPatStruct)
 
 # The comptime-only builtins (``hir.HComptimeBuiltin.name``), D-138.
@@ -674,6 +675,7 @@ class Evaluator:
         self.flow = FLOW_NONE
         self.flow_target: object = None
         self.flow_value: object = VOID
+        self.flow_error = False  # FLOW_RETURN at an error exit (D-290)
         self.strings: dict[bytes, MemObject] = {}
         self.linear_memo: dict[T.Type, bool] = {}
         self.cells_memo: dict[T.Type, int] = {}
@@ -2151,15 +2153,22 @@ class Evaluator:
             body = frame.defers.pop()
             if self.flow == FLOW_ABORT:
                 continue
+            if isinstance(body, hir.HErrDefer) and (self.flow != FLOW_RETURN or not self.flow_error):
+                continue  # an `errdefer` runs only at an error exit (D-290)
             saved_flow = self.flow
             saved_target = self.flow_target
             saved_value = self.flow_value
+            saved_error = self.flow_error
             self.flow = FLOW_NONE
-            self.ev_block(body)
+            if isinstance(body, hir.HErrDefer):
+                self.eval(body.call)
+            else:
+                self.ev_block(body)
             if self.flow != FLOW_ABORT:
                 self.flow = saved_flow
                 self.flow_target = saved_target
                 self.flow_value = saved_value
+                self.flow_error = saved_error
 
     def leave(self, base_o: int, base_d: int) -> None:
         """End a scope that is not a block (a `match` arm, a loop iteration)."""
@@ -2188,6 +2197,9 @@ class Evaluator:
             return
         if isinstance(st, hir.HDefer):
             self.frame.defers.append(st.body)
+            return
+        if isinstance(st, hir.HErrDefer):
+            self.frame.defers.append(st)
             return
         self.fail("C008", "this statement cannot be evaluated at compile time", st.span, "not evaluable")
 
@@ -3054,6 +3066,7 @@ class Evaluator:
                 return VOID
         self.flow = FLOW_RETURN
         self.flow_value = v
+        self.flow_error = e.error_exit  # runs the pending `errdefer`s (D-290)
         return VOID
 
     # -- the comptime allocator and @set_eval_quota (decisions D-138, D-141) ---

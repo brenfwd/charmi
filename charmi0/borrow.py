@@ -1021,7 +1021,8 @@ class _FnChecker:
         elif isinstance(inst, (cir.StorageLive, cir.StorageDead)):
             self.set_holds(h, inst.local, set())
             self.kill_deref_loans(h, inst.local)
-        elif isinstance(inst, (cir.Discard, cir.Destructure, cir.IterEnd, cir.Forget)):
+        elif isinstance(inst, (cir.Discard, cir.Destructure, cir.IterEnd, cir.Forget, cir.ErrDeferBegin,
+                               cir.ErrDeferEnd)):
             pass
         else:
             raise TypeError(f"unknown instruction {inst!r}")
@@ -1461,7 +1462,8 @@ class _FnChecker:
             self.operand_use(inst.operand, uses)
         elif isinstance(inst, cir.Destructure):
             uses.append(inst.place.local)
-        elif isinstance(inst, cir.IterEnd) or isinstance(inst, cir.Forget):
+        elif (isinstance(inst, cir.IterEnd) or isinstance(inst, cir.Forget) or isinstance(inst, cir.ErrDeferBegin)
+              or isinstance(inst, cir.ErrDeferEnd)):
             pass  # no access: the elements were all taken (D-080); a pre-check's forget (D-148)
         else:
             raise TypeError(f"unknown instruction {inst!r}")

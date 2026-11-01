@@ -176,6 +176,11 @@ class Local:
     # D-133): an ordinary user local named `_`; L001 explains that the
     # right-hand side must consume it.
     topic: bool = False
+    # The named holder ``lower.hold_in_scope`` moves a user local into while
+    # a call or literal it is an operand of is still being built (D-049):
+    # an error exit there leaves before the call, and an `errdefer` naming
+    # the local does not cover the holder, so L001 says so (D-290).
+    held: bool = False
 
     def display(self) -> str:
         if self.name and self.kind != "temp":
@@ -723,12 +728,19 @@ class StorageLive:
 class StorageDead:
     local: int
     span: Span | None = None
+    # Phase 5.1: at an error exit (``hir.HReturn.error_exit``), where the
+    # L001 help suggests an `errdefer` (decisions D-290).
+    error_exit: bool = False
 
 
 @dataclass(eq=False)
 class Discard:
     operand: Operand
     span: Span | None = None
+    # Phase 5.1: the result of an `errdefer` call; a linear one was
+    # reported by sema (L006), so the linearity checker consumes it
+    # silently instead of reporting it again in every copy (D-290).
+    errdefer: bool = False
 
 
 @dataclass(eq=False)
@@ -771,7 +783,41 @@ class Forget:
     span: Span | None = None
 
 
-Inst = Assign | Call | StorageLive | StorageDead | Discard | Destructure | IterEnd | Forget
+@dataclass(eq=False)
+class ErrDeferBegin:
+    """Phase 5.1 (decisions D-290): the start of one copy of an `errdefer`
+    call, lowered at one error exit.  It is the last instruction of its
+    block, whose terminator is a ``Goto`` to ``region``; the copy's blocks
+    are ``region`` and the blocks created after it up to (not including)
+    ``after``, the block the copy's ``ErrDeferEnd`` block jumps to.
+    ``places`` are the linear places the call moves (``HErrDefer.named``).
+    ``id`` numbers the copies of a function.  The linearity checker
+    (which runs first) decides each copy from the states of ``places``:
+    all live, it runs; all consumed, it is *disarmed* -- deleted: its
+    begin block jumps to ``after`` and its blocks are emptied
+    (``Unreachable``); a mix is L012.  It then removes every marker, so
+    the later checkers and codegen never see one (they accept them as
+    no-ops all the same).  ``span``: the `errdefer` keyword;
+    ``exit_span``: the error exit."""
+
+    id: int
+    places: list[Place]
+    span: Span | None = None
+    exit_span: Span | None = None
+    region: "BasicBlock | None" = None
+    after: "BasicBlock | None" = None
+
+
+@dataclass(eq=False)
+class ErrDeferEnd:
+    """The end of the copy ``id`` of an `errdefer` call (``ErrDeferBegin``)."""
+
+    id: int
+    span: Span | None = None
+
+
+Inst = (Assign | Call | StorageLive | StorageDead | Discard | Destructure | IterEnd | Forget
+        | ErrDeferBegin | ErrDeferEnd)
 
 
 @dataclass(eq=False)
@@ -1250,6 +1296,11 @@ def fmt_inst(fn: Function, inst: Inst) -> str:
         return f"iter_end {fmt_place(fn, inst.place)}"
     if isinstance(inst, Forget):
         return f"forget {fmt_place(fn, inst.place)}"
+    if isinstance(inst, ErrDeferBegin):
+        names = ", ".join(fmt_place(fn, p) for p in inst.places)
+        return f"errdefer_begin #{inst.id} ({names})"
+    if isinstance(inst, ErrDeferEnd):
+        return f"errdefer_end #{inst.id}"
     raise TypeError(inst)
 
 

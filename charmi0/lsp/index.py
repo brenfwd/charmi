@@ -237,6 +237,9 @@ class Index:
         # consuming calls, by span: (the type, the erased `Box(T)` or None,
         # the consumed member or "").
         self.ldyn_uses: dict[tuple[int, int], tuple[object, object, str]] = {}
+        # With HIR (phase 5.1, decisions D-290): each `errdefer` keyword ->
+        # the source texts of the linear values its call names.
+        self.errdefers: dict[tuple[int, int], list[str]] = {}
         # With HIR (phase 4i, ``hir.HProgram.untaken_uses``, decisions
         # D-208): the spans of the names sema resolved in untaken `comptime
         # if` branches (and `comptime for` bodies with no iteration), which
@@ -1594,6 +1597,8 @@ class AstIndexer:
             self.walk_expr(s.expr, scope)
         elif isinstance(s, A.Defer):
             self.walk_expr(s.body, scope)
+        elif isinstance(s, A.ErrDefer):
+            self.walk_expr(s.call, scope)
         else:
             self.walk_generic(s, scope)
 
@@ -1715,7 +1720,8 @@ _FUNC_CLASSES = tuple(c for c in (getattr(H, "HFunction", None), getattr(H, "HEx
 
 # Control-flow expressions whose type is noise when hovering a keyword or
 # whitespace somewhere inside them.
-BLOCK_LIKE = ("HBlock", "HIf", "HWhile", "HLoop", "HMatch", "HFor", "HMatchArm", "HDefer", "HUnrolled")
+BLOCK_LIKE = ("HBlock", "HIf", "HWhile", "HLoop", "HMatch", "HFor", "HMatchArm", "HDefer", "HUnrolled",
+              "HErrDefer")
 
 
 def is_hir_node(v: object) -> bool:
@@ -2130,6 +2136,23 @@ class HirLinker:
             self.visit_struct_pat(node, span)
         elif cls == "HUnrolled":
             self.visit_unrolled(node)
+        elif cls == "HErrDefer":
+            self.visit_errdefer(node)
+
+    def visit_errdefer(self, node: object) -> None:
+        """An ``HErrDefer`` (phase 5.1, D-290): its keyword and the values
+        its call names, for the hover on `errdefer`."""
+        kw = getattr(node, "kw_span", None)
+        if not self.own(kw):
+            return
+        names: list[str] = []
+        for n in list(getattr(node, "named", []) or []):
+            nspan = getattr(n, "span", None)
+            if isinstance(nspan, Span) and self.own(nspan):
+                t = self.idx.text[nspan.start:nspan.end]
+                if t not in names:
+                    names.append(t)
+        self.idx.errdefers[(kw.start, kw.end)] = names
 
     def visit_unrolled(self, node: object) -> None:
         """An unrolled `comptime for` (phase 4c, decisions D-156): its body

@@ -235,6 +235,7 @@ ERROR_CODES: dict[str, str] = {
     "T035": "`_` inside a closure in the right-hand side of a pipeline",
     "T036": "a test's error carries a linear value",
     "T037": "a test takes no parameter, `env: Env`, `alloc: Allocator` or both",
+    "T038": "misplaced or malformed `errdefer`",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations
@@ -258,6 +259,7 @@ ERROR_CODES: dict[str, str] = {
     "L009": "linear capture by non-linear closure / linear closure called twice",
     "L010": "`defer` block mentions a linear value",
     "L011": "cannot move a linear value out of this place",
+    "L012": "`errdefer` names a value consumed on only some paths to this error exit",
     # Borrows
     "B001": "use while mutably borrowed",
     "B002": "move, assignment, or mutable borrow while borrowed",
@@ -471,8 +473,8 @@ MORE_INSTANCES_PREFIX = "also reported for "
 
 # The codes the generic pre-check turns into C003 (spec 6.2): every
 # linearity rule, from sema (L007, L009, L010, L011) and from the CIR
-# checkers (L001-L008, L009).
-LINEARITY_CODES = ("L001", "L002", "L003", "L004", "L005", "L006", "L007", "L008", "L009", "L010", "L011")
+# checkers (L001-L008, L009, L012).
+LINEARITY_CODES = ("L001", "L002", "L003", "L004", "L005", "L006", "L007", "L008", "L009", "L010", "L011", "L012")
 
 
 def instance_note_count(d: Diagnostic) -> int:

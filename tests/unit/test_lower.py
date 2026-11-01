@@ -405,6 +405,14 @@ class Verifier:
             if loc.kind != "user" or len(p.proj) != 0:
                 self.fail(f"iter_end of {cir.fmt_place(self.fn, p)} ({loc.kind})")
             self.check_base(st, p, "iter_end")
+        elif isinstance(inst, cir.ErrDeferBegin):
+            # Phase 5.1 (D-290): ends its block, which jumps to the copy.
+            for p in inst.places:
+                self.check_base(st, p, "errdefer name")
+            if inst.region is None or inst.after is None or inst.region.id >= inst.after.id:
+                self.fail(f"errdefer_begin #{inst.id} without its blocks")
+        elif isinstance(inst, cir.ErrDeferEnd):
+            pass
         else:
             self.fail(f"unknown instruction {inst!r}")
 

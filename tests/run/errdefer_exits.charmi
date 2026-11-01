@@ -1,0 +1,305 @@
+// Phase 5.1 `errdefer` (spec 4.6, decisions D-290): which exits run it and
+// in what order.  Errdefers run at the error exits after their declaration
+// -- a `?` / `try` that propagates, `return Err(..)`, `x ?? return
+// Err(e)`, `return None` in a `?T` function -- together with the `defer`s,
+// innermost scope first and in reverse order of declaration; `Ok`, a
+// normal end, `break` and `continue` skip them.  A copy whose named
+// values were consumed already (`r.close()?`) is disarmed.  Loops: an
+// errdefer in a body belongs to that iteration; a `?` in the body runs it,
+// also for a value declared outside the loop.  An inferred-set function
+// (`!T`) has the same exits.  Nested blocks with defers, an `if` branch,
+// a closure; a tail `Err(..)` is a normal exit.
+// expect-output:
+// q ok: drop 2 drop 1 | ok
+// q err: drop 2 drop 1 | err
+// try err: drop 1 | err
+// return err: d2 drop 2 drop 1 | err
+// coalesce err: drop 7 | err
+// none: drop 5 | none
+// disarm: close 3 | err
+// disarm mid: close 4 | err
+// loop break: it 0 close 10 it 1 close 11 end | ok
+// loop continue: it 0 close 10 it 1 close 11 it 2 close 12 end | ok
+// loop q: it 0 drop 11 it 1 drop 11 drop 10 | err
+// nested: inner inner-defer drop 21 outer-defer drop 20 | err
+// nested ok: close 21 inner-defer close 20 outer-defer | ok
+// inferred: drop 30 | err
+// no names: logged | err
+// return value: keep | err
+// closure: drop 40 | err
+// if branch: drop 50 | err
+// tail err: close 60 tail | err
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+const E = enum { Bad, Worse }
+
+const Res = linear struct {
+    id: u32,
+    pub fn make(id: u32) Res { Res { id: id } }
+    pub fn drop(self: Self) void {
+        let Res { id } = self
+        unsafe { printf(" drop %u".ptr, id) }
+    }
+    pub fn close(self: Self) E!void {
+        let Res { id } = self
+        unsafe { printf(" close %u".ptr, id) }
+        if id == 4 { return Err(E.Worse) }
+        Ok({})
+    }
+}
+
+fn say(s: *u8) void { unsafe { printf(s) } }
+
+fn step(fail: bool) E!u32 {
+    if fail { return Err(E.Bad) }
+    Ok(1)
+}
+
+fn opt(some: bool) ?u32 {
+    if some { Some(1) } else { None }
+}
+
+fn q(fail: bool) E!void {
+    let a = Res.make(1)
+    errdefer a.drop()
+    let b = Res.make(2)
+    errdefer b.drop()
+    _ = step(fail)?
+    b.drop()
+    a.drop()
+    Ok({})
+}
+
+fn with_try() E!void {
+    let a = Res.make(1)
+    errdefer a.drop()
+    _ = try step(true)
+    a.drop()
+    Ok({})
+}
+
+fn ret_err() E!void {
+    let a = Res.make(1)
+    errdefer a.drop()
+    {
+        let b = Res.make(2)
+        errdefer b.drop()
+        defer { say(" d2".ptr) }
+        if true { return Err(E.Worse) }
+        b.drop()
+    }
+    a.drop()
+    Ok({})
+}
+
+fn coalesce() E!void {
+    let a = Res.make(7)
+    errdefer a.drop()
+    let v = opt(false) ?? return Err(E.Bad)
+    a.drop()
+    _ = v
+    Ok({})
+}
+
+fn none_exit() ?u32 {
+    let a = Res.make(5)
+    errdefer a.drop()
+    let v = opt(false)?
+    a.drop()
+    Some(v)
+}
+
+fn disarm() E!void {
+    let r = Res.make(3)
+    errdefer r.drop()
+    r.close()?
+    _ = step(true)?
+    Ok({})
+}
+
+fn disarm_mid() E!void {
+    let r = Res.make(4)
+    errdefer r.drop()
+    r.close()?                     // fails: r was consumed, so no drop
+    Ok({})
+}
+
+fn loop_break() E!void {
+    var i: u32 = 0
+    loop {
+        let t = Res.make(10 + i)
+        errdefer t.drop()
+        unsafe { printf(" it %u".ptr, i) }
+        t.close()?
+        if i == 1 { break }
+        i += 1
+    }
+    say(" end".ptr)
+    Ok({})
+}
+
+fn loop_continue() E!void {
+    var i: u32 = 0
+    while i < 3 {
+        let t = Res.make(10 + i)
+        errdefer t.drop()
+        unsafe { printf(" it %u".ptr, i) }
+        i += 1
+        t.close()?
+        continue
+    }
+    say(" end".ptr)
+    Ok({})
+}
+
+fn loop_q() E!void {
+    let outer = Res.make(10)
+    errdefer outer.drop()
+    var i: u32 = 0
+    while i < 3 {
+        let t = Res.make(11)
+        errdefer t.drop()
+        unsafe { printf(" it %u".ptr, i) }
+        _ = step(i == 1)?
+        t.drop()
+        i += 1
+    }
+    outer.drop()
+    Ok({})
+}
+
+fn nested(fail: bool) E!void {
+    let a = Res.make(20)
+    errdefer a.drop()
+    defer { say(" outer-defer".ptr) }
+    {
+        let b = Res.make(21)
+        errdefer b.drop()
+        defer { say(" inner-defer".ptr) }
+        if fail {
+            say(" inner".ptr)
+            _ = step(true)?
+        }
+        b.close()?
+    }
+    a.close()?
+    Ok({})
+}
+
+fn inferred() !void {
+    let a = Res.make(30)
+    errdefer a.drop()
+    _ = step(true)?
+    a.drop()
+    Ok({})
+}
+
+fn log() void { say(" logged".ptr) }
+
+fn no_names() E!void {
+    errdefer log()
+    _ = step(true)?
+    Ok({})
+}
+
+// `return r` of a result whose variant is unknown is a normal exit.
+fn return_value() E!void {
+    errdefer log()
+    let r = step(true)
+    say(" keep".ptr)
+    return r_void(r)
+}
+
+fn r_void(r: E!u32) E!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(e) => Err(e),
+    }
+}
+
+fn closure() E!void {
+    let r = Res.make(40)
+    let f = fn |r| (fail: bool) E!void {
+        errdefer r.drop()
+        _ = step(fail)?
+        r.drop()
+        Ok({})
+    }
+    f(true)
+}
+
+// An errdefer in an `if` branch belongs to that branch's block.
+fn in_branch(b: bool) E!void {
+    if b {
+        let r = Res.make(50)
+        errdefer r.drop()
+        _ = step(true)?
+        r.drop()
+    } else {
+        say(" else".ptr)
+    }
+    Ok({})
+}
+
+// A tail `Err(..)` (not a `return`) is a normal exit: the errdefer does not
+// run, so the value must be consumed explicitly first (D-290).
+fn tail_err() E!void {
+    let r = Res.make(60)
+    errdefer r.drop()
+    r.close()?
+    say(" tail".ptr)
+    Err(E.Bad)
+}
+
+fn label(s: *u8) void { unsafe { printf("%s:".ptr, s) } }
+
+fn end(r: E!void) void {
+    match r {
+        Ok(_) => say(" | ok\n".ptr),
+        Err(_) => say(" | err\n".ptr),
+    }
+}
+
+pub fn main() void {
+    label("q ok".ptr)
+    end(q(false))
+    label("q err".ptr)
+    end(q(true))
+    label("try err".ptr)
+    end(with_try())
+    label("return err".ptr)
+    end(ret_err())
+    label("coalesce err".ptr)
+    end(coalesce())
+    label("none".ptr)
+    match none_exit() { Some(_) => say(" | some\n".ptr), None => say(" | none\n".ptr) }
+    label("disarm".ptr)
+    end(disarm())
+    label("disarm mid".ptr)
+    end(disarm_mid())
+    label("loop break".ptr)
+    end(loop_break())
+    label("loop continue".ptr)
+    end(loop_continue())
+    label("loop q".ptr)
+    end(loop_q())
+    label("nested".ptr)
+    end(nested(true))
+    label("nested ok".ptr)
+    end(nested(false))
+    label("inferred".ptr)
+    match inferred() { Ok(_) => say(" | ok\n".ptr), Err(_) => say(" | err\n".ptr) }
+    label("no names".ptr)
+    end(no_names())
+    label("return value".ptr)
+    end(return_value())
+    label("closure".ptr)
+    end(closure())
+    label("if branch".ptr)
+    end(in_branch(true))
+    label("tail err".ptr)
+    end(tail_err())
+}

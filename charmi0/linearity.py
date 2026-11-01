@@ -561,11 +561,15 @@ class FnState:
         self.owned: list[bool] = []
         for _s in status:
             self.owned.append(True)
+        # Phase 5.1 (decisions D-290): the id of the disarmed `errdefer`
+        # copy whose instructions are being skipped (-1: none).
+        self.skipping = -1
 
     def copy(self) -> "FnState":
         """A state equal to this one that shares its rows until either one
         writes a row (``own``)."""
         out = FnState(list(self.status), list(self.conflict), list(self.moved_at))
+        out.skipping = self.skipping
         k = 0
         n = len(self.owned)
         while k < n:
@@ -582,7 +586,8 @@ class FnState:
             self.owned[ti] = True
 
     def equals(self, other: "FnState") -> bool:
-        return self.status == other.status and self.conflict == other.conflict
+        return (self.status == other.status and self.conflict == other.conflict
+                and self.skipping == other.skipping)
 
 
 # ---------------------------------------------------------------------------
@@ -625,6 +630,21 @@ class _FnChecker:
         self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         self.tracked: list[Tracked] = []
         self.index_of: dict[int, int] = {}
+        # Phase 5.1 (decisions D-290): the decision for each `errdefer`
+        # copy (``ErrDeferBegin.id``) in the reporting pass.
+        self.errdefer_runs: dict[int, bool] = {}
+        # The error exit each block of an `errdefer` copy is lowered at
+        # (block id -> exit span): an error inside a copy labels its exit,
+        # since the copy's code is written before the exit (D-290).
+        self.copy_exit: dict[int, Span] = {}
+        for b in fn.blocks:
+            for inst in b.insts:
+                if (isinstance(inst, cir.ErrDeferBegin) and inst.region is not None and inst.after is not None
+                        and inst.exit_span is not None):
+                    k = inst.region.id
+                    while k < inst.after.id:
+                        self.copy_exit[k] = inst.exit_span
+                        k += 1
         # The left operands of this fn's pipelines (the spans of their
         # hidden locals `_`, D-133): a value moved there was moved into a
         # pipeline, which L002 explains (D-134).
@@ -798,6 +818,10 @@ class _FnChecker:
                 secondary.append(Label(tr.local.span, "temporary created here"))
         if extra is not None:
             secondary.append(extra)
+        if self.cur_block is not None:
+            exit_span = self.copy_exit.get(self.cur_block.id)
+            if exit_span is not None and exit_span != span:
+                secondary.append(Label(exit_span, "the `errdefer` runs at this error exit"))
         self.diags.error(code, message, span, label=label, secondary=secondary, notes=notes, help=help)
 
     # -- operand / place uses -------------------------------------------------
@@ -1100,7 +1124,7 @@ class _FnChecker:
                 if not st.conflict[ti]:
                     live = self.live_obligations(st, ti, tr.subtree(()))
                     if len(live) > 0:
-                        self.report_unconsumed(tr, live, span, "goes out of scope here")
+                        self.report_unconsumed(tr, live, span, "goes out of scope here", inst.error_exit)
                 self.reset(st, ti, UNINIT)
         elif isinstance(inst, cir.Discard):
             op = inst.operand
@@ -1110,7 +1134,7 @@ class _FnChecker:
             path, through_deref = place_path(op.place)
             ti = self.index_of.get(op.place.local, -1)
             usable = self.use_operand(st, op, span)
-            if usable and T.is_linear(ty) and not through_deref:
+            if usable and T.is_linear(ty) and not through_deref and not inst.errdefer:
                 tr = self.tracked[ti]
                 k = tr.node_at(tr.effective_path(path))
                 help = "linear values must be consumed: pass, return, or destructure " + self.name_of(tr, k)
@@ -1139,8 +1163,157 @@ class _FnChecker:
             ti = self.index_of.get(inst.place.local, -1)
             if ti >= 0:
                 self.set_conflict(st, ti)
+        elif isinstance(inst, cir.ErrDeferBegin):
+            self.errdefer_begin(st, inst)
+        elif isinstance(inst, cir.ErrDeferEnd):
+            pass  # the end of a copy that runs
         else:
             raise TypeError(f"unknown instruction {inst!r}")
+
+    # -- `errdefer` copies (phase 5.1, decisions D-290) ----------------------------
+
+    def errdefer_begin(self, st: FnState, inst: cir.ErrDeferBegin) -> None:
+        """Decide one copy of an `errdefer` call from the states of the
+        places it names: all live (or none named), it runs and consumes
+        them; all consumed (``MOVED`` / ``UNINIT``: moved normally, or into
+        a hand-back error), it is disarmed and skipped; a mix -- some named
+        places live and some not, or one partly moved -- is L012, and the
+        copy is skipped with the named locals in conflict (no follow-up
+        errors).  A named local already in conflict (L003 / L004 reported)
+        skips the copy silently."""
+        any_live = False
+        any_dead = False
+        conflict = False
+        mixed: list[tuple[int, int]] = []  # (tracked index, node) of a part consumed in a mix
+        live_names: list[str] = []
+        dead_names: list[str] = []
+        partial: list[str] = []  # named places consumed in part
+        for p in inst.places:
+            ti = self.index_of.get(p.local, -1)
+            if ti < 0:
+                continue
+            if st.conflict[ti]:
+                conflict = True
+                continue
+            tr = self.tracked[ti]
+            path, through = place_path(p)
+            if through:
+                continue
+            eff = tr.effective_path(path)
+            row = st.status[ti]
+            anc_live = True
+            for k in tr.strict_ancestors(eff):
+                if row[k] != LIVE:
+                    anc_live = False
+            n_live = 0
+            n_dead = 0
+            dead_node = -1
+            for k in tr.subtree(eff):
+                if not tr.nodes[k].obligation:
+                    continue
+                if row[k] == LIVE and anc_live:
+                    n_live += 1
+                else:
+                    n_dead += 1
+                    if dead_node < 0:
+                        dead_node = k
+            name = "`" + tr.nodes[tr.node_at(eff)].display + "`"
+            if n_live > 0 and n_dead == 0:
+                any_live = True
+                live_names.append(name)
+            elif n_live == 0:
+                any_dead = True
+                dead_names.append(name)
+                if dead_node >= 0:
+                    mixed.append((ti, dead_node))
+            else:
+                any_live = True
+                any_dead = True
+                partial.append(name)
+                mixed.append((ti, dead_node))
+        runs = not conflict and not any_dead
+        if any_live and any_dead and not conflict:
+            self.report_errdefer_mix(st, inst, live_names, dead_names, partial, mixed)
+        if (any_live and any_dead) or conflict:
+            for p in inst.places:
+                ti = self.index_of.get(p.local, -1)
+                if ti >= 0:
+                    self.set_conflict(st, ti)
+        if self.report:
+            self.errdefer_runs[inst.id] = runs
+        if not runs:
+            st.skipping = inst.id
+
+    def report_errdefer_mix(self, st: FnState, inst: cir.ErrDeferBegin, live_names: list[str],
+                            dead_names: list[str], partial: list[str], mixed: list[tuple[int, int]]) -> None:
+        """L012 at the error exit: the copy can neither run (a named value
+        is consumed already) nor be skipped (another is still live)."""
+        if len(dead_names) > 0:
+            msg = "`errdefer` names " + ", ".join(dead_names) + ", consumed before this error exit"
+            rest = live_names + partial
+            if len(rest) == 1:
+                msg = msg + ", and " + rest[0] + ", which is not"
+            elif len(rest) > 1:
+                msg = msg + ", and " + ", ".join(rest) + ", which are not"
+        elif len(partial) == 1 and len(live_names) == 0:
+            msg = "`errdefer` names " + partial[0] + ", which is consumed only in part before this error exit"
+        else:
+            msg = ("`errdefer` names " + ", ".join(partial) + ", consumed only in part before this error exit, "
+                   "and " + ", ".join(live_names) + ", which is not")
+        tr: Tracked | None = None
+        extra: Label | None = None
+        if len(mixed) > 0:
+            tr = self.tracked[mixed[0][0]]
+            extra = self.consumed_label(tr, st, mixed[0][1])
+        labels: list[Label] = []
+        if inst.span is not None:
+            labels.append(Label(inst.span, "in this `errdefer`"))
+        if extra is not None:
+            labels.append(extra)
+        if not self.report:
+            return
+        span = inst.exit_span
+        which = -1  # one error per (errdefer, exit)
+        if inst.span is not None:
+            which = -2 - inst.span.start
+        key = ("L012", which, span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        self.diags.error("L012", msg, span, label="error exit here", secondary=labels,
+                         help="an `errdefer` runs or is skipped as a whole: consume the remaining values "
+                              "explicitly before this exit, or give each value its own `errdefer` "
+                              "(decisions D-290)")
+
+    def finish_errdefers(self) -> None:
+        """Delete the disarmed copies and drop every marker (decisions
+        D-290), so the later checkers and codegen see plain code.  A copy
+        never reached (dead code) is deleted too."""
+        fn = self.fn
+        for b in fn.blocks:
+            has = False
+            for inst in b.insts:
+                if isinstance(inst, cir.ErrDeferBegin) or isinstance(inst, cir.ErrDeferEnd):
+                    has = True
+            if not has:
+                continue
+            kept: list[cir.Inst] = []
+            for inst in b.insts:
+                if isinstance(inst, cir.ErrDeferBegin):
+                    runs = self.errdefer_runs.get(inst.id, False)
+                    if not runs and inst.region is not None and inst.after is not None:
+                        b.term = cir.Goto(inst.after, inst.span)
+                        k = inst.region.id
+                        while k < inst.after.id:
+                            dead = fn.blocks[k]
+                            dead.insts = []
+                            dead.term = cir.Unreachable(None)
+                            k += 1
+                    continue
+                if isinstance(inst, cir.ErrDeferEnd):
+                    continue
+                kept.append(inst)
+            b.insts = kept
 
     def check_destructure_contract(self, inst: cir.Destructure) -> None:
         """An enum is destructured only as a variant whose payload is
@@ -1249,7 +1422,8 @@ class _FnChecker:
                    help="bind the linear field" + plural + " to a name and consume "
                         + ("them" if len(names) > 1 else "it"))
 
-    def report_unconsumed(self, tr: Tracked, live: list[int], span: Span | None, where: str) -> None:
+    def report_unconsumed(self, tr: Tracked, live: list[int], span: Span | None, where: str,
+                          error_exit: bool = False) -> None:
         notes: list[str] = []
         help: str | None = ("consume " + self.name_of(tr, 0)
                             + " (pass it by value, return it, or destructure it) before this point")
@@ -1257,6 +1431,22 @@ class _FnChecker:
             # A `String`, a `List`, a `Box` (phase 5e, decisions D-252).
             help = ("release " + self.name_of(tr, 0) + " with `" + tr.nodes[0].display + ".deinit()` (or "
                     "consume it otherwise: pass it by value, return it, or destructure it) before this point")
+        if error_exit and tr.named and not tr.nodes[0].in_closure and not tr.local.topic:
+            # An error exit (`?`, `return Err(..)`, phase 5.1, D-290).
+            cleanup = "`errdefer <a call consuming " + tr.nodes[0].display + ">`"
+            if disposable(tr.nodes[0].ty):
+                cleanup = "`errdefer " + tr.nodes[0].display + ".deinit()`"
+            help = (help + "; to release it only when the function returns an error, write " + cleanup
+                    + " after it is created (decisions D-290)")
+            if tr.local.held:
+                # `take(a, step()?)`: `a` was moved into the pending call's
+                # operand before the `?` left; an errdefer naming `a` sees it
+                # consumed (disarmed), so this holder is what leaks.
+                nm = tr.nodes[0].display
+                help = ("`" + nm + "` was already moved into an operand of a call or literal that is still being "
+                        "built when this exit leaves, so an `errdefer` naming `" + nm + "` does not release it; "
+                        "evaluate the operand that can fail first (`let v = <operand>?`), then pass `" + nm
+                        + "` (decisions D-290)")
         if tr.nodes[0].in_closure:
             help = ("call " + self.name_of(tr, 0) + " before this point: a linear closure is consumed by "
                     "its call (decisions D-092)")
@@ -1326,8 +1516,14 @@ class _FnChecker:
         fresh state from ``block_in``, phase 5i) and return it."""
         self.cur_block = block  # its `iterations` name `comptime for` iterations (D-156, D-161)
         for inst in block.insts:
+            if st.skipping >= 0:
+                # A disarmed `errdefer` copy (D-290): skipped to its end.
+                if isinstance(inst, cir.ErrDeferEnd) and inst.id == st.skipping:
+                    st.skipping = -1
+                continue
             self.transfer_inst(st, inst)
-        self.transfer_term(st, block)
+        if st.skipping < 0:
+            self.transfer_term(st, block)
         return st
 
     # -- joins --------------------------------------------------------------------
@@ -1338,6 +1534,9 @@ class _FnChecker:
         if len(incoming) == 1:
             return incoming[0].copy()
         out = incoming[0].copy()
+        for s0 in incoming:
+            if s0.skipping != out.skipping:
+                out.skipping = -1  # transiently, while a copy's decision settles
         for tr in self.tracked:
             ti = tr.index
             any_conflict = False
@@ -1461,6 +1660,7 @@ class _FnChecker:
             self.cur_block = b  # a join error (L003) is the join block's (D-161)
             st_in = self.block_in(b, init, preds, outs, rpo_index)
             self.transfer_block(b, st_in)
+        self.finish_errdefers()
 
     def fixpoint(self, order: list[cir.BasicBlock], rpo_index: dict[int, int],
                  preds: dict[int, list[cir.BasicBlock]], init: FnState) -> dict[int, FnState]:

@@ -1,0 +1,121 @@
+// Phase 5.1 `errdefer` (decisions D-290) over the standard library: a
+// `Box` and a `List` released by errdefers on the error path and
+// explicitly on the normal one, `xs.push(b)?` disarming `errdefer
+// b.deinit()`; `xs.try_push(b)?` moving the box into the
+// hand-back error, which disarms `errdefer b.deinit()` (the caller gets the
+// box back); a returned `Err((e, b))`; a `String` built with `?` under
+// `errdefer s.deinit()`; `fs.read_file` of a directory, which fails in the
+// middle of reading (its errdefers close the file and free the list); and
+// the Gpa back at zero live allocations.
+// expect-output:
+// stored: 2 items
+// refused: box 9 came back, list released
+// returned: box 8 came back
+// string: hello, world
+// string full: OutOfMemory
+// read_file /: failed
+// live allocations: 0
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Box
+import std.mem.AllocError
+import std.io
+import std.str
+import std.str.Str
+import std.str.String
+import std.str.fmt
+
+fn store(a: mem.Allocator, w: dyn io.Writer) !void {
+    var xs = List(Box(u32)).init(a)
+    errdefer xs.deinit()
+    let b = Box(u32).new(a, 1)?
+    errdefer b.deinit()
+    xs.push(b)?                        // consumes `b` (disposed if it cannot be stored)
+    xs.push(Box(u32).new(a, 2)?)?
+    fmt("stored: {} items\n", .{xs.len()}).write_to(w)?
+    xs.deinit()
+    Ok({})
+}
+
+// The hand-back error type: the box comes back to the caller.
+fn refuse(b: Box(u32), room: mem.Allocator) (AllocError, Box(u32))!void {
+    errdefer b.deinit()                // disarmed below: `b` is in the error
+    var xs = List(Box(u32)).init(room)
+    errdefer xs.deinit()
+    xs.try_push(b)?                    // fails: the box is too big for the room left
+    xs.deinit()
+    Ok({})
+}
+
+fn returned(a: mem.Allocator) (AllocError, Box(u32))!void {
+    let b = match Box(u32).new(a, 8) {
+        Ok(b) => b,
+        Err(_) => return Ok({}),
+    }
+    errdefer b.deinit()                // disarmed: `b` is moved into the error
+    return Err((AllocError.OutOfMemory, b))
+}
+
+fn greet(a: mem.Allocator) !String {
+    var s = String.from(a, Str.lit("hello"))?
+    errdefer s.deinit()
+    s.push_str(Str.lit(", "))?
+    s.push_str(Str.lit("world"))?
+    Ok(s)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let gpa = heap.Gpa.init(heap.page())?
+    errdefer gpa.deinit()
+    let a = gpa.allocator()
+    store(a, w)?
+    var room: [8]u8 = [0u8] ** 8
+    var fb = heap.FixedBuffer.init(&mut room)
+    match refuse(Box(u32).new(a, 9)?, fb.allocator()) {
+        Ok(_) => w.print("refused: stored\n")?,
+        Err((_, b)) => {
+            errdefer b.deinit()        // an errdefer in a match arm
+            fmt("refused: box {} came back, list released\n", .{*b.get()}).write_to(w)?
+            b.deinit()
+        },
+    }
+    match returned(a) {
+        Ok(_) => w.print("returned: nothing\n")?,
+        Err((_, b)) => {
+            errdefer b.deinit()
+            fmt("returned: box {} came back\n", .{*b.get()}).write_to(w)?
+            b.deinit()
+        },
+    }
+    let s = greet(a)?
+    errdefer s.deinit()
+    fmt("string: {}\n", .{s.as_str()}).write_to(w)?
+    s.deinit()
+    var small: [16]u8 = [0u8] ** 16
+    var fb2 = heap.FixedBuffer.init(&mut small)
+    match greet(fb2.allocator()) {
+        Ok(s2) => {
+            errdefer s2.deinit()
+            w.print("string full: fits\n")?
+            s2.deinit()
+        },
+        Err(_) => w.print("string full: OutOfMemory\n")?,
+    }
+    match env.fs().read_file("/", a) {
+        Ok(l) => {
+            errdefer l.deinit()
+            w.print("read_file /: read\n")?
+            l.deinit()
+        },
+        Err(_) => w.print("read_file /: failed\n")?,
+    }
+    let done: []u8 = match gpa.deinit() { Ok(_) => "live allocations: 0\n", Err(_) => "leaked\n" }
+    w.print(done)?
+    env.finish()
+    Ok({})
+}

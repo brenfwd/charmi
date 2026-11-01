@@ -466,6 +466,11 @@ class HirValidator:
             self.expr(s.body)
             if not isinstance(s.body.ty, (T.VoidType, T.NeverType)):
                 self.bad(f"defer body of type {s.body.ty}")
+        elif isinstance(s, hir.HErrDefer):
+            self.expr(s.call)
+            for n in s.named:
+                if not hir.is_place(n) or not T.is_linear(n.ty):
+                    self.bad("errdefer names a non-place or a free value")
         else:
             self.bad(f"unknown stmt {s!r}")
 

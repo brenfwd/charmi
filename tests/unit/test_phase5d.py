@@ -253,17 +253,11 @@ fn fold(h: u64, x: u64) u64 { (h ^ x) *% 1099511628211 }
 
 fn run(a: mem.Allocator) mem.AllocError!void {
     var xs = List(u64).init(a)
+    errdefer xs.deinit()
     var ys = List(u64).init(a)
+    errdefer ys.deinit()
     var ps = List(Pair).init(a)
-    let r = fill_and_sort(&mut xs, &mut ys, &mut ps)
-    xs.deinit()
-    ys.deinit()
-    ps.deinit()
-    r
-}
-
-// Phase 5.1 errdefer: `run` owns the lists.
-fn fill_and_sort(xs: &mut List(u64), ys: &mut List(u64), ps: &mut List(Pair)) mem.AllocError!void {
+    errdefer ps.deinit()
     var s: u64 = 12345
     var i: u32 = 0
     while i < 100000 {
@@ -283,6 +277,9 @@ fn fill_and_sort(xs: &mut List(u64), ys: &mut List(u64), ps: &mut List(Pair)) me
     var h3: u64 = 14695981039346656037
     for p in ps.iter() { h3 = fold(fold(h3, p.key as u64), p.tag as u64) }
     unsafe { printf("%llu %llu %llu\\n".ptr, h1, h2, h3) }
+    xs.deinit()
+    ys.deinit()
+    ps.deinit()
     Ok({})
 }
 

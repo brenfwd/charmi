@@ -2270,7 +2270,8 @@ class FunctionGen:
         if isinstance(inst, cir.Call):
             self.call(inst)
             return
-        if isinstance(inst, (cir.StorageLive, cir.StorageDead, cir.Discard, cir.Destructure, cir.IterEnd)):
+        if isinstance(inst, (cir.StorageLive, cir.StorageDead, cir.Discard, cir.Destructure, cir.IterEnd,
+                             cir.ErrDeferBegin, cir.ErrDeferEnd)):
             # Scope and consumption markers for the checkers; no code.
             return
         raise CodegenInternalError(f"unknown instruction {inst!r}")

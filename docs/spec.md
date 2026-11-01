@@ -43,7 +43,7 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 - **Float literals:** `1.5`, `2e10`, suffix `f32`/`f64`.
 - **String literals:** `"..."` with escapes `\n \t \\ \" \0 \x7f \u{1F600}`; type `&[u8]` (static, UTF-8). Multiline raw: lines prefixed by `\\`.
 - **Char literals:** `'a'`, type `u32` (Unicode scalar). Byte: `b'a'`, type `u8`.
-- **Keywords:** `fn struct enum union type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear and or not true false null defer try as`.
+- **Keywords:** `fn struct enum union type const let var mut if else while for in loop break continue return match comptime pub import package extern unsafe linear and or not true false null defer errdefer try as`.
 
 ### Grammar (EBNF, abridged)
 
@@ -59,13 +59,14 @@ extern_block= "extern" STRING "{" { extern_fn } "}" ;
 extern_fn   = "fn" IDENT "(" [ params ] ")" [ expr ] ;
 
 block       = "{" { stmt } [ expr ] "}" ;
-stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt
+stmt        = let_stmt | var_stmt | assign | expr_stmt | defer_stmt | errdefer_stmt
             | while_stmt | for_stmt | loop_stmt | "break" [ expr ] | "continue"
             | "return" [ expr ] ;
 let_stmt    = "let" pattern [ ":" expr ] "=" expr ;
 var_stmt    = "var" IDENT [ ":" expr ] "=" expr ;
 assign      = place ( "=" | "+=" | "-=" | "*=" | "&=" | "|=" | "^=" ) expr ;
 defer_stmt  = "defer" block ;            (* free values only; see 4.6 *)
+errdefer_stmt = "errdefer" postfix ;     (* one call, run on error exits only; see 4.6 *)
 
 expr        = if_expr | match_expr | block | binary ;
 if_expr     = "if" expr block [ "else" ( if_expr | block ) ] ;
@@ -348,6 +349,7 @@ The compiler never inserts destruction. A linear value must, on every control-fl
 | `L008` | Consumed while borrowed. |
 | `L009` | Linear value captured by a non-linear closure, or a linear closure called twice. |
 | `L010` | `defer` block mentions a linear value. |
+| `L012` | `errdefer` names values of which some are consumed before an error exit and some are not (4.6). |
 
 ### 4.3 Checking algorithm
 
@@ -368,9 +370,23 @@ Free values may be copied, ignored, and overwritten. Copying is bitwise. A struc
 
 `defer { ... }` runs its block at scope exit on every path, including `return`, `break`, and `?`. It may only mention free values. This keeps defer out of linearity checking while still covering things like unlocking via raw handles or logging.
 
+`errdefer <call>` (one call or method call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. Errdefers and defers run together, innermost scope first and in reverse order of declaration. The linear values the call moves (a `self: Self` receiver, a by-value argument) are its *named* values; at each error exit, if they are all still live the call consumes them, and if they were all consumed already (`f.close()?`, or moved into a hand-back error by `xs.try_push(v)?`) the call is skipped. A mix is `L012`. So an owner may use `?`:
+
+```
+fn read_file(fs: &Fs, path: []u8, alloc: Allocator) !List(u8) {
+    var f = File.open(fs, path)?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    errdefer f.close()
+    _ = f.read_to_end(&mut out)?   // error: f.close(), then out.deinit()
+    f.close()?                     // consumes f: only out.deinit() runs on this error
+    Ok(out)
+}
+```
+
 ### 4.7 Linearity and errors
 
-A function that returns early with an error while holding linear values must consume them first or return them inside the error type. The `?` operator is checked like a `return`. Idiom:
+A function that returns early with an error while holding linear values must consume them first, return them inside the error type, or release them with an `errdefer` (4.6). The `?` operator is checked like a `return`. Idiom:
 
 ```
 fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
@@ -886,7 +902,7 @@ comptime { std.meta.assert(P.linear) }
 
 ### 9.5 TCP echo server (threads)
 
-`main` owns the `Env`; `serve` owns the listener and the handles and releases them on every path; the worker `accept_loop` only borrows them, so it may use `?` (4.7; Phase 5.1's `errdefer` removes the split). A `JoinHandle` is not disposable, so it is stored with `try_push` and released by draining (decisions D-241).
+`main` owns the `Env` and `serve` the listener and the handles. Each value gets an `errdefer` right after it is made, which releases it on the error exits of its function (`?`, `return Err(..)`; 4.6, 4.7); the normal exit releases it explicitly, which disarms the `errdefer`. A `JoinHandle` is not disposable, so it is stored with `try_push`, whose failure hands it back, and released by draining (decisions D-241).
 
 ```
 import std.net
@@ -894,22 +910,22 @@ import std.thread
 import std.collections.List
 
 pub fn main(env: Env) !void {
-    let r = serve(&env)
+    errdefer env.finish()
+    serve(&env)?
     env.finish()
-    r
+    Ok({})
+}
+
+fn join_all(handles: List(thread.JoinHandle(void))) void {
+    let empty = for h in handles.drain() { h.join() }
+    empty.free_empty()
 }
 
 fn serve(env: &Env) !void {
     var listener = net.TcpListener.bind(env.net(), "0.0.0.0:7777")?
+    errdefer listener.close()
     var handles = List(thread.JoinHandle(void)).init(env.allocator())
-    let r = accept_loop(&mut listener, &mut handles)
-    let empty = for h in handles.drain() { h.join() }
-    empty.free_empty()
-    listener.close()
-    r
-}
-
-fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHandle(void))) !void {
+    errdefer join_all(handles)
     loop {
         match listener.accept() {
             Ok(stream) => {
@@ -917,7 +933,7 @@ fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHan
                     Ok(h) => h,
                     Err((e, f)) => {               // the closure comes back (4.7)
                         f()                        // serve this one on this thread
-                        return Err(e)
+                        return Err(e)              // an error exit: the errdefers run
                     },
                 }
                 match handles.try_push(h) {
@@ -928,9 +944,11 @@ fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHan
                     },
                 }
             },
-            Err(e) => break,
+            Err(_) => break,
         }
     }
+    join_all(handles)                          // disarms `errdefer join_all(handles)`
+    listener.close()
     Ok({})
 }
 
@@ -1022,7 +1040,7 @@ Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program
 
 ## 11. Roadmap after Checkpoint 1
 
-Phases run in order; each ends with its tests green. Phase 6 is the "real-world capability" bar (sockets, threads, files, compression, crypto, C interop); phase 8 is self-hosting.
+Phases run in order; each ends with its tests green. Phase 6 is the "real-world capability" bar (sockets, threads, files, compression, crypto, C interop), and Phase 6.1 tests it with an example application; phase 8 is self-hosting.
 
 ### Phase 2: Full core language
 
@@ -1110,9 +1128,9 @@ Runs after Phase 3 and adds the Hack-style pipeline of section 2 (Pipelines).
 
 Runs after Phase 5. Removes the owner/worker split that `?` forces today in any function owning a live linear value (4.7).
 
-- [ ] `errdefer <call>`: an explicit call that runs only on the error exits of its scope (`?`, `return Err(..)`), counted by the linearity checker as the consumption of the values it names on those paths; normal exits still consume them explicitly. Rules for moves out of the named values, loops, nesting with `defer` (`L010`), hand-back errors (`try_push`) and inferred error sets, with codes recorded in `docs/decisions.md`.
+- [x] `errdefer <call>`: an explicit call that runs only on the error exits of its scope (`?`, `return Err(..)`), counted by the linearity checker as the consumption of the values it names on those paths; normal exits still consume them explicitly. Rules for moves out of the named values, loops, nesting with `defer` (`L010`), hand-back errors (`try_push`) and inferred error sets, with codes recorded in `docs/decisions.md`.
 - [ ] An unused free `E!T` in statement position is warning `W001` unless written `_ = e`, so a bare `xs.push(1)` cannot ignore `AllocError` silently.
-- [ ] Standard library and `examples/` simplified where the split existed only for `?`; run and reject tests; language-server and VS Code grammar support.
+- [x] Standard library and `examples/` simplified where the split existed only for `?`; run and reject tests; language-server and VS Code grammar support.
 
 ### Phase 5.2: Formatter
 
@@ -1145,6 +1163,20 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
 
+### Phase 6.1: Example application — Minecraft server
+
+Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that day the same server was dropped from Phase 9 as a benchmark). It tests the language rather than the compiler: a long-running, networked, threaded and stateful program shows whether linear types, no panics and error values are pleasant to write at application scale before self-hosting freezes the design, and its write-up feeds design changes back. It is an example application, not a benchmark. A vanilla Java Edition client of one pinned release (1.21.1, protocol 767) can join and play on a flat world, but features stop once the language is exercised. The code lives in `examples/minecraft/`, a `charmi.toml` package (7.6) using only std, with no `extern` of its own; until std has TLS, online mode runs `curl` from `PATH` for the session-server check. Three slices: 6.1a covers the protocol, status and login (items 1–3); 6.1b covers configuration, play, the world, multiplayer and the tick thread (items 4–6); 6.1c covers persistence, bots, the load and soak tests and the write-up (items 7–9).
+
+- [ ] Protocol layer: VarInt / VarLong (9.6), strings, UUIDs, block positions, NBT (network and file forms) encode and decode, packet framing, the compression threshold (`std.compress` zlib) and AES-128-CFB8 encryption (`std.crypto`). Packet encode, and decode where a generated struct literal is feasible (else hand-written per packet), are generated at compile time from plain struct definitions (`T.fields`, 6.3, 6.4), with `Range` types for bounded fields. Packet IDs sit in one table module and every other version-specific number (data version, block-state, item and entity-type IDs, registry names) in one version module, both mirrored in `docs/minecraft-protocol.md`, so a version bump touches those two files.
+- [ ] Handshake, status (server list ping with MOTD and player count, via `std.json`) and login: offline mode first (UUID v3 from `md5("OfflinePlayer:" + name)`), then online mode behind a flag (RSA-1024 key exchange, the server hash from `std.hash.sha1`, session-server check over HTTPS).
+- [ ] An independent protocol test client (Python standard library only, under `tests/minecraft/`, checked against a vendored extract of minecraft-data) drives status, login, compression, encryption and malformed input in CI; a malformed packet disconnects only its own connection.
+- [ ] Configuration and play states: registry data through the Known Packs mechanism, join game, chunk data for a flat world (paletted containers, heightmaps), keep-alive, player position and rotation, and chat.
+- [ ] Several concurrent players, block break and place broadcast, and entity tracking for players.
+- [ ] Tick loop at 20 TPS on its own thread, network I/O on a `std.event` loop thread, and `std.sync.Channel` between them; a console `stop` command (or end of input) kicks every player and exits cleanly.
+- [ ] World persistence in the Anvil region format, using `std.fs` and `std.compress`; `stop` saves the world first, and a restarted server serves the saved blocks.
+- [ ] Charmi bots for load: in CI, 10 bots for 20 s at `-O2` with `--leak-check`; by a manual script, 50 bots for one hour. Neither may crash or leak, and every `Connection` is disconnected explicitly.
+- [ ] Write-up `docs/minecraft-writeup.md`: where linearity and the no-panic rules helped or hurt, with code excerpts and line counts. Each pain point becomes a `docs/backlog.md` entry or a proposed spec change, which the write-up proposes but does not apply.
+
 ### Phase 7: Tooling
 
 - [ ] `charmi.toml` packages, path and git dependencies with lockfile.
@@ -1164,7 +1196,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 
 ### Phase 9: (removed)
 
-Removed on 2026-11-01: the Minecraft server benchmark that was planned here is cancelled as unnecessary. The number is kept so references to Phase 10 stay valid.
+Moved on 2026-11-01: the Minecraft server that was planned here as a benchmark was first cancelled, then brought back the same day as an example application in Phase 6.1. The number is kept so references to Phase 10 stay valid.
 
 ### Phase 10: Polish (ongoing)
 

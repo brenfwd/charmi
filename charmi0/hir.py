@@ -35,6 +35,10 @@ explicit; lowering never has to consult the AST or re-derive types:
   ranges, arrays by value, slices / ``&[N]T`` / ``&mut [N]T`` through the
   reference, ``xs.enumerate()``); ``defer { ... }`` is the statement
   ``HDefer``, whose body lowering runs at every exit of the enclosing block;
+* phase 5.1 (decisions D-290): ``errdefer <call>`` is the statement
+  ``HErrDefer`` (the call and the linear places it ``named``), lowered at
+  the error exits of the enclosing block only -- the ``HReturn``s with
+  ``error_exit`` set;
 * phase 2e (decisions D-090..D-095): a function used as a value is an
   ``HFnRef``, a call through a ``fn`` value ``HCallIndirect``.  A closure
   literal is closure-converted by sema: its value is an ``HStructLit`` of
@@ -1379,6 +1383,10 @@ class HContinue(HExpr):
 @dataclass(eq=False)
 class HReturn(HExpr):
     value: HExpr | None
+    # Phase 5.1 (decisions D-290): an error exit, which runs the pending
+    # `errdefer`s -- the failure arm of a `?` / `try`, `return Err(..)`,
+    # `return None` in a `?T` function.
+    error_exit: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1447,25 @@ class HDefer(HStmt):
     defer."""
 
     body: HBlock
+
+
+@dataclass(eq=False)
+class HErrDefer(HStmt):
+    """``errdefer <call>`` (phase 5.1, decisions D-290): ``call`` (its value
+    discarded; sema reports a linear one, L006) runs at the *error exits*
+    of the enclosing block that come after this statement -- an
+    ``HReturn`` with ``error_exit`` set -- in reverse order of declaration
+    together with the block's ``defer`` bodies; its normal end, ``break``
+    and ``continue`` skip it.  ``named``: the linear places the call
+    moves (a ``self: Self`` receiver, a by-value argument), each a local
+    or a field path of one, in evaluation order; the linearity checker
+    disarms a copy whose named places were all consumed already (L012 for
+    a mix).  Sema guarantees no ``return`` / ``?`` / ``break`` /
+    ``continue`` leaves ``call`` (T038)."""
+
+    call: HExpr
+    named: list[HExpr]
+    kw_span: Span
 
 
 # ---------------------------------------------------------------------------
@@ -1528,6 +1555,8 @@ def stmt_children(s: HStmt) -> list[HExpr]:
         return [s.expr]
     if isinstance(s, HDefer):
         return [s.body]
+    if isinstance(s, HErrDefer):
+        return [s.call]
     raise TypeError(f"unknown HIR statement {s!r}")
 
 

@@ -785,6 +785,14 @@ class Defer(Stmt):
 
 
 @dataclass(eq=False)
+class ErrDefer(Stmt):
+    """``errdefer <call>`` (phase 5.1, decisions D-290): ``call`` runs only
+    at the error exits of the enclosing block after this statement."""
+
+    call: Expr
+
+
+@dataclass(eq=False)
 class ConstStmt(Stmt):
     """A ``const`` declaration inside a block (allowed for convenience)."""
 

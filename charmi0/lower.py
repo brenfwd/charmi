@@ -484,10 +484,14 @@ class ScopeEntry:
     ``StorageDead`` is due at every exit of the scope, or a ``defer`` whose
     body runs there (``local`` is -1; decisions D-081)."""
 
-    def __init__(self, local: int, defer: hir.HDefer | None, unsafe_depth: int = 0):
+    def __init__(self, local: int, defer: hir.HDefer | None, unsafe_depth: int = 0,
+                 errdefer: hir.HErrDefer | None = None):
         self.local = local
         self.defer = defer
         self.unsafe_depth = unsafe_depth  # of a defer: the `unsafe` blocks around it
+        # An `errdefer` (phase 5.1, decisions D-290; ``local`` is -1 and
+        # ``defer`` None): its call runs at the error exits of the scope.
+        self.errdefer = errdefer
 
 
 class Pending:
@@ -516,6 +520,15 @@ class FunctionLowerer:
         # there get `Call.in_unsafe` (a recursion through them is allowed,
         # spec 7.1; decisions D-127).
         self.unsafe_depth = 0
+        # The `errdefer` copies lowered so far (``cir.ErrDeferBegin.id``),
+        # and the temporaries and holders each errdefer's copies share
+        # (``pooled_local``): the pool of the copy being lowered, the next
+        # position in it, and whether this copy still follows it.
+        self.errdefer_copies = 0
+        self.errdefer_pools: dict[hir.HErrDefer, list[int]] = {}
+        self.local_pool: list[int] | None = None
+        self.pool_pos = 0
+        self.pool_reuse = False
 
     # -- entry point -----------------------------------------------------------
 
@@ -588,7 +601,40 @@ class FunctionLowerer:
         self.b.emit(inst)
 
     def new_temp(self, ty: T.Type, span: Span | None) -> int:
-        return self.b.new_local(ty, "temp", span=span).id
+        lid = self.pooled_local(ty, "temp", None)
+        if lid >= 0:
+            return lid
+        lid = self.b.new_local(ty, "temp", span=span).id
+        self.pool_append(lid)
+        return lid
+
+    def pooled_local(self, ty: T.Type, kind: str, name: str | None) -> int:
+        """Inside a copy of an `errdefer` call (phase 5.1, decisions D-290):
+        the local the earlier copies of the same errdefer made at this
+        point, reused -- the copies lie on disjoint paths (each ends in a
+        `return`), and lowering one is deterministic, so every copy asks
+        for the same temporaries in the same order.  Without the reuse the
+        tracked locals of the linearity checker would grow as errdefers x
+        exits.  -1: make a new one (no copy is being lowered, the pool is
+        used up, or this copy asked for something else)."""
+        pool = self.local_pool
+        if pool is None or not self.pool_reuse:
+            return -1
+        if self.pool_pos >= len(pool):
+            return -1
+        lid = pool[self.pool_pos]
+        loc = self.fn.locals[lid]
+        if loc.kind != kind or loc.name != name or not (loc.ty == ty):
+            self.pool_reuse = False  # diverged: fresh locals from here on
+            return -1
+        self.pool_pos += 1
+        return lid
+
+    def pool_append(self, lid: int) -> None:
+        pool = self.local_pool
+        if pool is not None and self.pool_reuse and self.pool_pos == len(pool):
+            pool.append(lid)
+            self.pool_pos += 1
 
     def use_place(self, p: cir.Place) -> cir.Operand:
         """By-value use of a place: Copy iff its type is copyable."""
@@ -717,7 +763,12 @@ class FunctionLowerer:
         ty = self.fn.operand_type(op)
         if decl_span is None:
             decl_span = span
-        h = self.b.new_local(ty, "user", name=name, span=decl_span).id
+        h = self.pooled_local(ty, "user", name)
+        if h < 0:
+            hl = self.b.new_local(ty, "user", name=name, span=decl_span)
+            hl.held = name is not None
+            h = hl.id
+            self.pool_append(h)
         self.emit(cir.StorageLive(h, span))
         self.emit(cir.Assign(cir.Place(h), cir.Use(op), span))
         self.scopes[-1].append(ScopeEntry(h, None))
@@ -746,7 +797,7 @@ class FunctionLowerer:
             scope = self.scopes[i]
             j = len(scope) - 1
             while j >= 0:
-                if scope[j].defer is None and scope[j].local == lid:
+                if scope[j].defer is None and scope[j].errdefer is None and scope[j].local == lid:
                     del scope[j]
                     return
                 j -= 1
@@ -789,19 +840,29 @@ class FunctionLowerer:
             raise LowerError(f"local {hl.name} used before its declaration in {self.hf.name}")
         return self.local_map[hl]
 
-    def exit_scopes(self, depth: int, span: Span | None) -> None:
+    def exit_scopes(self, depth: int, span: Span | None, error_exit: bool = False) -> None:
         """Leave scopes[depth:], innermost first; within a scope in reverse
         order of declaration: StorageDead for each local, and the body of
         each ``defer`` (D-081), so a deferred block runs while every local
         declared before it is still live.  The deferred code is lowered
-        afresh at every exit (spec 8.1 step 5: explicit edges)."""
+        afresh at every exit (spec 8.1 step 5: explicit edges).  At an
+        ``error_exit`` (phase 5.1, decisions D-290) the `errdefer` calls
+        run there too, in the same order, each copy between an
+        ``ErrDeferBegin`` and an ``ErrDeferEnd``; every other exit skips
+        them."""
         i = len(self.scopes) - 1
         while i >= depth:
             scope = self.scopes[i]
             j = len(scope) - 1
             while j >= 0:
                 ent = scope[j]
-                if ent.defer is not None:
+                if ent.errdefer is not None:
+                    if error_exit:
+                        saved = self.unsafe_depth
+                        self.unsafe_depth = ent.unsafe_depth
+                        self.lower_errdeferred(ent.errdefer, span)
+                        self.unsafe_depth = saved
+                elif ent.defer is not None:
                     saved = self.unsafe_depth
                     self.unsafe_depth = ent.unsafe_depth
                     self.lower_deferred(ent.defer)
@@ -812,7 +873,7 @@ class FunctionLowerer:
                         # evaluation: its locals live until the result is
                         # frozen (decisions D-140, D-144).
                         self.fn.frozen_locals.add(ent.local)
-                    self.emit(cir.StorageDead(ent.local, span))
+                    self.emit(cir.StorageDead(ent.local, span, error_exit))
                 j -= 1
             i -= 1
 
@@ -822,6 +883,40 @@ class FunctionLowerer:
         diverges through a never-returning call)."""
         v = self.lower_block(d.body)
         self.discard_if_value(v, d.body.end_span)
+
+    def lower_errdeferred(self, d: hir.HErrDefer, exit_span: Span | None) -> None:
+        """One copy of an `errdefer` call, at an error exit (decisions
+        D-290): ``ErrDeferBegin`` ends the current block, the call is
+        lowered in fresh blocks (sema guarantees nothing jumps out of it,
+        T038), and ``ErrDeferEnd`` jumps to a fresh block where the exit
+        continues.  The linearity checker runs or deletes the copy."""
+        places: list[cir.Place] = []
+        for n in d.named:
+            places.append(self.lower_place(n))
+        begin = cir.ErrDeferBegin(self.errdefer_copies, places, d.kw_span, exit_span)
+        self.errdefer_copies += 1
+        self.emit(begin)
+        region = self.b.new_block()
+        self.goto(region, d.kw_span)
+        self.b.switch_to(region)
+        pool = self.errdefer_pools.get(d)
+        if pool is None:
+            pool = []
+            self.errdefer_pools[d] = pool
+        saved = (self.local_pool, self.pool_pos, self.pool_reuse)
+        self.local_pool = pool
+        self.pool_pos = 0
+        self.pool_reuse = True
+        op = self.lower_operand(d.call)
+        if not _no_value(self.fn.operand_type(op)):
+            self.emit(cir.Discard(op, d.call.span, True))
+        self.local_pool, self.pool_pos, self.pool_reuse = saved
+        self.emit(cir.ErrDeferEnd(begin.id, d.kw_span))
+        after = self.b.new_block()
+        self.goto(after, d.kw_span)
+        self.b.switch_to(after)
+        begin.region = region
+        begin.after = after
 
     def find_loop(self, target: hir.HExpr) -> LoopContext:
         i = len(self.loops) - 1
@@ -1744,6 +1839,9 @@ class FunctionLowerer:
             # Runs at every later exit of this scope (D-081), lowered as if
             # where it was written (inside the `unsafe` blocks it is in).
             self.scopes[-1].append(ScopeEntry(-1, s, self.unsafe_depth))
+        elif isinstance(s, hir.HErrDefer):
+            # Runs at every later error exit of this scope (D-290).
+            self.scopes[-1].append(ScopeEntry(-1, None, self.unsafe_depth, s))
         else:
             raise LowerError(f"unknown HIR statement {type(s).__name__}")
 
@@ -2924,7 +3022,7 @@ class FunctionLowerer:
                 self.discard_if_value(v, e.value.span)
             else:
                 value = self.stabilize(v, e.value.span)
-        self.exit_scopes(0, e.span)
+        self.exit_scopes(0, e.span, e.error_exit)
         self.b.terminate(cir.Return(value, e.span))
         self.start_dead_block()
         return cir.Const(None, T.NEVER)

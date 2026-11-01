@@ -45,7 +45,7 @@ HL_TEXT, HL_READ, HL_WRITE = 1, 2, 3
 FALLBACK_KEYWORDS = (
     "fn struct enum union type const let var mut if else while for in loop break continue "
     "return match comptime pub import package extern unsafe linear and or not true false null defer "
-    "try as quote"
+    "errdefer try as quote"
 ).split()
 
 PRIMITIVE_DOCS = {
@@ -1130,6 +1130,9 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     if ref is not None:
         md = topic_hover(idx, ref)
         return {"contents": {"kind": "markdown", "value": md}, "range": li.range_of(ref[0], ref[1])}
+    ed = errdefer_at(idx, offset)
+    if ed is not None:
+        return {"contents": {"kind": "markdown", "value": ed[2]}, "range": li.range_of(ed[0], ed[1])}
     lconv = ldyn_conversion_at(idx, offset)
     if lconv is not None:
         return {"contents": {"kind": "markdown", "value": lconv[2]}, "range": li.range_of(lconv[0], lconv[1])}
@@ -1246,6 +1249,26 @@ def receiver_text(idx: Index, name_start: int) -> str:
     if end - (j + 1) <= 0:
         return "the value"
     return idx.text[j + 1:end]
+
+
+def errdefer_at(idx: Index, offset: int) -> tuple[int, int, str] | None:
+    """On an `errdefer` keyword sema checked (phase 5.1, decisions D-290):
+    when its call runs and the linear values it names."""
+    for key in idx.errdefers:
+        s, e = key
+        if not (s <= offset <= e):
+            continue
+        names = idx.errdefers[key]
+        notes = ["runs at the error exits of its block after this point (a `?` / `try` that propagates, "
+                 "`return Err(..)`, `return None`), innermost scope first, in reverse order with the "
+                 "`defer`s; the block's normal end, `break` and `continue` skip it"]
+        if len(names) > 0:
+            notes.append("names " + ", ".join("`" + n + "`" for n in names) + ": consumed by the call at an "
+                         "error exit where they are live, skipped where they were consumed already")
+        else:
+            notes.append("names no linear value: runs at every error exit")
+        return (s, e, hover_markdown("errdefer", notes, None))
+    return None
 
 
 def ldyn_conversion_at(idx: Index, offset: int) -> tuple[int, int, str] | None:

@@ -1,0 +1,186 @@
+// Phase 5.1 `errdefer` (decisions D-290) combined with earlier features: a
+// `pub(package)` cleanup fn of another module; a generic `fn` over
+// `comptime T: type` (one copy per instance); a comptime-evaluated fn
+// whose errdefer runs at compile time; macros (`quote { errdefer
+// $x.done() }` spliced as statements, and a macro expanding to an
+// errdefer with a `$`-spliced call); a `linear dyn` value consumed through
+// a `self: Self` method; an errdefer borrowing `&mut n` (names nothing,
+// always runs); an untaken `comptime if` branch holding a bad errdefer
+// (nothing reported); and the copy's arithmetic proven per copy (P001).
+// expect-output:
+// modules: release 1 | err
+// generic u8: release 2 | err
+// generic bool: done 7 | ok 7
+// comptime: 7 0
+// macro stmts: done 3 | err
+// macro expr: release 4 | err
+// dyn: job done 5 | err
+// borrow: count 1
+// untaken: done 6 | ok
+// ranges: n 3 | err
+// ranges ok: n 11 | err
+
+import res
+import res.Res
+import res.E
+import std.meta
+import std.heap
+import std.mem
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+}
+
+fn say(s: *u8) void { unsafe { printf(s) } }
+
+fn end(r: E!void) void {
+    match r {
+        Ok(_) => say(" | ok\n".ptr),
+        Err(_) => say(" | err\n".ptr),
+    }
+}
+
+fn modules() E!void {
+    let r = Res.make(1)
+    errdefer res.release(r)
+    _ = res.step(true)?
+    r.done()
+    Ok({})
+}
+
+fn generic(comptime T: type, v: T, id: u32, fail: bool) E!T {
+    let r = Res.make(id)
+    errdefer res.release(r)
+    _ = res.step(fail)?
+    r.done()
+    Ok(v)
+}
+
+fn set(cell: &mut u32, v: u32) void { *cell = v }
+
+fn ct(cell: &mut u32, fail: bool) ?u32 {
+    errdefer set(cell, 7)
+    if fail { return None }
+    Some(1)
+}
+
+const FAILED: u32 = comptime {
+    var c: u32 = 0
+    let _ = ct(&mut c, true)
+    c
+}
+const PASSED: u32 = comptime {
+    var c: u32 = 0
+    let _ = ct(&mut c, false)
+    c
+}
+
+fn guard(comptime x: Ast(.Expr)) Tokens {
+    quote { errdefer ($x).done() }
+}
+
+fn guard_with(comptime f: Ast(.Expr), comptime x: Ast(.Expr)) Tokens {
+    quote { errdefer $f($x) }
+}
+
+fn macro_stmts() E!void {
+    let r = Res.make(3)
+    guard({ r })
+    _ = res.step(true)?
+    r.done()
+    Ok({})
+}
+
+fn macro_expr() E!void {
+    let r = Res.make(4)
+    guard_with({ res.release }, { r })
+    _ = res.step(true)?
+    r.done()
+    Ok({})
+}
+
+const Job = interface {
+    fn run(self: Self) void
+}
+
+const Work = linear struct {
+    r: Res,
+    pub fn run(self: Work) void {
+        let Work { r } = self
+        say(" job".ptr)
+        r.done()
+    }
+}
+
+fn dyn_job() !void {
+    var room: [64]u8 = [0u8] ** 64
+    var fb = heap.FixedBuffer.init(&mut room)
+    let b = match mem.Box(Work).try_new(fb.allocator(), Work { r: Res.make(5) }) {
+        Ok(b) => b,
+        Err((e, w)) => {
+            w.run()
+            return Err(e)
+        },
+    }
+    let j = linear dyn Job(b)
+    errdefer j.run()
+    _ = res.step(true)?
+    j.run()
+    Ok({})
+}
+
+fn bump(n: &mut u32) void { *n = *n +% 1 }
+
+fn borrow(fail: bool, n: &mut u32) E!void {
+    errdefer bump(n)
+    _ = res.step(fail)?
+    Ok({})
+}
+
+fn untaken() E!void {
+    let r = Res.make(6)
+    comptime if false {
+        errdefer res.release(1 + "a")
+    }
+    errdefer r.done()
+    r.done()
+    Ok({})
+}
+
+fn note(n: u8) void { unsafe { printf(" n %u".ptr, n as u32) } }
+
+fn ranges(k: u8, fail: bool) E!void {
+    let n = k.min(10)
+    errdefer note(n + 1)               // n <= 10 at every exit: proven
+    if fail { _ = res.step(true)? }
+    return Err(E.Bad)
+}
+
+pub fn main() void {
+    say("modules:".ptr)
+    end(modules())
+    say("generic u8:".ptr)
+    match generic(u8, 1, 2, true) { Ok(_) => say(" | ok\n".ptr), Err(_) => say(" | err\n".ptr) }
+    say("generic bool:".ptr)
+    match generic(bool, true, 7, false) {
+        Ok(_) => say(" | ok 7\n".ptr),
+        Err(_) => say(" | err\n".ptr),
+    }
+    unsafe { printf("comptime: %u %u\n".ptr, FAILED, PASSED) }
+    say("macro stmts:".ptr)
+    end(macro_stmts())
+    say("macro expr:".ptr)
+    end(macro_expr())
+    say("dyn:".ptr)
+    match dyn_job() { Ok(_) => say(" | ok\n".ptr), Err(_) => say(" | err\n".ptr) }
+    var n: u32 = 0
+    let _ = borrow(true, &mut n)
+    let _ = borrow(false, &mut n)
+    unsafe { printf("borrow: count %u\n".ptr, n) }
+    say("untaken:".ptr)
+    end(untaken())
+    say("ranges:".ptr)
+    end(ranges(2, true))
+    say("ranges ok:".ptr)
+    end(ranges(200, false))
+}

@@ -212,6 +212,8 @@ emitted. The **line** of the primary span is part of the test contract
 | T013 (no `main`, review 5a) | driver (`report_no_main`, before codegen) | `build` / `run` (an output executable) of an entry module without `main`: the module's first `test "name"` (help: `charmi0 test FILE`), else offset 0 of the file (D-219) |
 | T013 (`main` forms, phase 5f) | sema (`Checker.check_main`; `build_env_start` for an inferred set) | `main`'s name: one note per problem -- `&Env` / `&mut Env`, two parameters, a program's own `Env`, `i32` with an `Env`, a result other than `void` / `!void` / `E!void`, `unsafe`, not `pub` -- and a help naming `pub fn main() i32`, `pub fn main() void`, `pub fn main(env: Env) !void`; an error variant of `main` with a linear payload (also once an inferred set is resolved, D-255) |
 | T037 (phase 5f) | sema (`Checker.check_test_params`, after the sets) | the parameter list of a test that takes anything but none, `env: Env`, `alloc: Allocator` or both (D-262) |
+| T038 (phase 5.1) | sema (`BodyChecker.check_errdefer`, `errdefer_exit_error`) | the operand of an `errdefer` that is not a call; the `?` / `try` / `return` / `break` / `continue` that would leave its call (label at the `errdefer`); the `errdefer` keyword in a `defer` body, another errdefer's call, a `comptime` block, or a function returning neither `E!T` nor `?T` (D-290) |
+| L006 (`errdefer`) | sema (`check_errdefer`) | the call of an `errdefer` whose result is linear, once (not per copy), label at the `errdefer` (D-290) |
 | T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
 | N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmi0 test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
 | C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
@@ -223,6 +225,7 @@ emitted. The **line** of the primary span is part of the test contract
 | T015 (`f.Error`) | sema (`Checker.error_set_nameable`) | the `f.Error` path in a struct field, enum payload, module / associated constant (annotation or value) or extern declaration, once per span (D-124, D-126) |
 | L001 | linearity | the `StorageDead` span: the closing `}` of the scope the local was declared in (normal scope end), or the `return`/`break`/`continue` expression that exits the scope early; for `?` / `try` the `?` / `try` token (D-071); for a match-arm binding the end of the arm; for a pipeline's topic `_` the `\|>` token (D-133) |
 | L002 | linearity | the use after the move (a consumed `match` scrutinee: the scrutinee, D-068); in an unrolled `comptime for`, with the iteration notes every CIR error there gets (`cir.BasicBlock.iterations`, D-156, D-161) |
+| L012 (phase 5.1) | linearity (`_FnChecker.errdefer_begin`) | the error exit (`?`, the `return`) where an `errdefer` names a consumed and a live value, or one consumed in part; labels at the `errdefer` keyword and the move; once per exit; the named locals are then in conflict (D-290) |
 | L009 (called twice) | linearity | the call of a linear closure that was already consumed (`Function.callable_once`), with a label at the consuming use (D-092) |
 | L003 | linearity | the `merge_span` of the join block = the `if`/`match` keyword, or the `and`/`or`/`??` operator, or the loop keyword for disagreeing `break`s |
 | L004 | linearity | the `loop_span` of the loop header = the `while`/`loop`/`for` keyword |
@@ -1773,6 +1776,21 @@ resolve can reject them with a helpful N009.
   T025 that a nested defer inside a deferred block is only lowered at the
   normal end of its block, so the copies cost at most (exits x pending
   defers) source-sized blocks, never exponential in the nesting (D-082).
+* Phase 5.1 (D-290): an `HErrDefer` appends a `ScopeEntry` with
+  `errdefer` set.  `exit_scopes(depth, span, error_exit)` lowers it only
+  at an error exit (`lower_return` passes `HReturn.error_exit`, which sema
+  sets on D-071's `?` / `try` returns, `return Err(..)` and `return None`
+  of a `?T` function), in the same backwards walk as the defers
+  (`lower_errdeferred`): `ErrDeferBegin(id, places)` (the `named` places
+  lowered) ends the current block with a `Goto` to a fresh block, the
+  call is lowered there (its value discarded with `Discard(errdefer=True)`),
+  and `ErrDeferEnd(id)` jumps to a fresh block where the exit goes on;
+  `begin.region` / `begin.after` delimit the copy's blocks.  Every copy of
+  one errdefer reuses the temporaries and scoped holders the first copy
+  made (`errdefer_pools`, `pooled_local`): the copies are on disjoint
+  paths and ask for the same locals in the same order, so the locals grow
+  with the errdefers, not with the copies.  The `StorageDead`s of an error
+  exit carry `error_exit` (the L001 help suggests `errdefer`).
 * Phase 2e (D-090, D-092): `HFnRef` is `Const(<cir.Function>, FnType)`;
   `HCallIndirect` evaluates the callee then the arguments (`lower_args`,
   so a callee place is copied into a temporary first) into a `Call` with
@@ -1860,6 +1878,29 @@ resolve can reject them with a helpful N009.
   temporary.
 
 ## CIR checkers
+
+Phase 5.1 (D-290): linearity.py runs first and owns the `errdefer`
+markers.  At `ErrDeferBegin` (`errdefer_begin`) it reads the states of the
+copy's `places`: every obligation node `LIVE` (or no place) -- the copy
+runs; none -- it is disarmed (`FnState.skipping` = its id, part of the
+lattice: the instructions and terminators up to its `ErrDeferEnd` are
+skipped; a join of differing `skipping` values drops it, transiently);
+a mix or a partly moved place -- L012 at `exit_span`, the named locals put
+in conflict, the copy skipped.  The reporting pass records each copy's
+decision (`errdefer_runs`); `finish_errdefers` then deletes the disarmed
+copies (begin block `Goto(after)`, region blocks emptied to
+`Unreachable`) and removes every marker.  borrow.py, ranges.py, the call
+graph and codegen therefore see plain code; they treat the markers as
+no-ops anyway, and `cir.fmt_inst` prints them (`errdefer_begin #k (..)`,
+`errdefer_end #k`) for `--dump-cir`, which prints the program after the
+checkers.  A `Discard` with `errdefer` set (an errdefer call's result) is
+never L006 here: sema reported a linear one.  A diagnostic reported in a
+copy's blocks (`copy_exit`: block id -> `exit_span`) gets a secondary
+label "the `errdefer` runs at this error exit".  `cir.Local.held` marks
+the named holder `lower.hold_in_scope` moves a user local into while a
+call or literal it is an operand of is still built (`take(a, step()?)`);
+L001 at an error exit for such a holder explains that an `errdefer`
+naming the local does not cover it.
 
 Phase 4h (D-202, D-203): views need almost nothing new.  linearity.py:
 a mutable view is affine (`contains_mut_ref`), so a moved one used again
@@ -2716,11 +2757,12 @@ and D005's host check asks LLVM for its triple only off Linux.
   (libc declarations, Linux constants, `exit_now`) and `std.os` (the
   `IoError`-reporting wrappers, kept out of std.sys so that std.heap does
   not import std.io).
-* **Owner and worker.** `?` works only in a function that merely borrows
-  its linear values (D-071), so code that holds handles or containers
-  splits into an owner, which creates and releases them, and a worker,
-  which borrows them and uses `?`; `main` is `let r = run(&env)`,
-  `env.finish()`, `r`.  Phase 5.1's `errdefer` removes the split.  The
+* **Owners and `?`.** Phase 5f split code that holds handles or
+  containers into an owner, which created and released them, and a
+  worker, which borrowed them and used `?` (D-071).  Phase 5.1's
+  `errdefer` (D-290) removed those splits from std and the examples: an
+  owner declares `errdefer v.release()` after making `v` and uses `?`;
+  `main` is `errdefer env.finish()`, `run(&env)?`, `env.finish()`.  The
   user-facing guide is docs/std.md.
 
 ### std on Linux and macOS (phase 5f, D-256)
