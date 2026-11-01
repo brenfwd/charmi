@@ -154,6 +154,7 @@ Every type has a **kind**: `free` (may be copied and discarded implicitly) or `l
 - **Results:** `E!T` is sugar for `Result(T, E)` = `enum { Ok(T), Err(E) }`. `!T` infers the error set (section 5.1).
 - **Function types:** `fn(i32, i32) i32`. Function values are free. Closures: see 3.3.
 - **Tuples:** `(A, B, C)` anonymous structs with fields `.0 .1 .2`.
+- **Vectors:** `Vector(N, T)`, N lanes of an integer, float or `bool` type for SIMD (3.6). Free.
 
 ### 3.1 Methods
 
@@ -161,7 +162,7 @@ Functions declared inside a struct/enum body are associated functions. If the fi
 
 ### 3.2 Type reflection (comptime only)
 
-For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u8`, `T.kind_of: TypeKind` (enum: Int, Float, Struct, Enum, ...), `T.fields: []Field` for structs, `T.variants: []Variant` for enums, `T.decls` for associated functions and constants, `T.has(name): bool`.
+For `T: type`: `T.linear: bool`, `T.size: usize`, `T.align: usize`, `T.name: []u8`, `T.kind_of: TypeKind` (enum: Int, Float, Struct, Enum, ...), `T.fields: []Field` for structs, `T.variants: []Variant` for enums, `T.decls` for associated functions and constants, `T.has(name): bool`; `T.lanes: usize` for vectors (3.6).
 
 ### 3.3 Closures
 
@@ -233,6 +234,93 @@ log_all(dyn Writer(&mut f), &lines)?                // borrows f while the view 
 **`linear dyn I`.** `linear dyn I(b)` takes ownership of a `Box(T)` (Phase 5) and erases it. The result is linear: it must be consumed exactly once by calling one of `I`'s `self: Self` methods through it, so an interface used this way must declare at least one (`C007` otherwise). The table's entry for that method unboxes the value, and the compiler never drops it implicitly.
 
 **Errors.** `C005`: a type does not satisfy an interface, or an interface declares conflicting members. `C006`: a constrained generic body uses a member its interface does not declare. `C007`: a method that cannot be called through a `dyn`/`linear dyn` (a consuming method on a plain `dyn`, a `&mut` method through a view made from `&x`), or a `linear dyn` of an interface with no consuming method.
+
+### 3.6 Vectors (SIMD)
+
+`Vector(N, T)` is a built-in comptime type constructor, like `Range`: N lanes of `T` operated on together, lowered to LLVM's `<N x T>` and kept in SIMD registers where the target has them (8.3). `T` is an integer type of 8 to 64 bits (`usize` and `isize` included), `f32`, `f64` or `bool`; `N` is a comptime `usize`, a power of two from 2 to 64, and the vector holds at most 512 bits, so no vector is aligned to more than 64 bytes. Any other shape is a type error that names the rule: a `Range` lane type (use its base type), `i128`, a struct or a linear type. Vectors are free, are never views, and are equal by structure (`Vector(4, f32)` is one type everywhere). A `Vector(N, bool)` is a **mask**. The layout is the same on every target: a numeric vector's size and alignment are both `N * T.size`, and a mask is stored bit-packed as `<N x i1>` (as a scalar `bool` is `i1`), with size and alignment `ceil(N / 8)` bytes. Reflection (3.2) reports `T.kind_of` as `TypeKind.Vector`, `T.child` (the lane type) and `T.lanes`; `kind_of.is_numeric()` is false, so a numeric generic such as `math.max` rejects a vector with its usual error. Until Phase 6a defines their C ABI, vectors are refused in `extern "c"` signatures and in `@repr(c)` structs. There are no vector atomics.
+
+**Making and reading vectors.** `V.splat(x)` repeats one value, `V.from_array(a: [N]T)` and `v.to_array()` convert from and to arrays, and `v[i]` reads a lane. The lane index must be proven to lie in `[0, N)` (`P005`, as for arrays; an index of type `V.Index` is proven, as `xs.Index` is in 5.3), and `v.get(i)` returns `?T` instead. `v[i] = x` replaces one lane of any mutable place: a `var`, a field (`s.v[i] = x`) or a target reached through `&mut` (`r.*[i] = x`). A lane has no address, so `&v[i]` is an error.
+
+**Operators.** They work lane by lane, and both operands have the same vector type. A scalar operand is written `V.splat(x)` (the exception is the shift amount, below).
+
+| Lanes | Allowed | Not allowed |
+| --- | --- | --- |
+| integers | `+%` `-%` `*%`, `&` `\|` `^` `~`, comparisons; `<<` / `>>` by a scalar amount proven to lie in `[0, T.BITS)` (`P004`, as in 5.2); `/` and `%` by a comptime-constant divisor vector with no zero lane and, for signed lanes, no `-1` lane | `+ - *` and unary `-` are `P001`: no range analysis runs on lanes, so they cannot be proven safe (5.2). The help names `+%`, `saturating_add` and `checked_add` (for `-v`: `V.splat(0) -% v`). Any other `/ %` is `P002`, whose help names `checked_div` / `checked_rem` |
+| floats | `+ - * /`, unary `-`, comparisons (IEEE 754, as for scalars) | `%`, as for scalar floats |
+| masks | `&` `\|` `^` `~`, `==` `!=` | ordering comparisons; `not`, `and` and `or` are type errors whose help names `~`, `&` and `\|` |
+
+Comparisons return a mask, so `a == b` has type `Vector(N, bool)`. A mask used as a condition (`if a == b`, `while m`) is a type error whose help names `.all()` and `.any()`. `for x in v` and `match v` are type errors whose help names `v.to_array()` and `comptime for`.
+
+**Methods** (all of them also run at compile time):
+
+- **Checked and saturating arithmetic.** `checked_add`, `checked_sub` and `checked_mul` return `?V`: `None` when any lane overflows. They lower to the vector forms of LLVM's `*.with.overflow` intrinsics, with the per-lane flags combined by `llvm.vector.reduce.or`. `saturating_add` and `saturating_sub` lower to `llvm.[su]{add,sub}.sat`, and `saturating_mul` widens the lanes, multiplies and clamps. `checked_div` and `checked_rem` return `None` when a lane divides by zero or computes `MIN / -1`. `shl_wrapping` and `shr_wrapping` take a vector of shift amounts and mask each one, as the scalar versions do.
+- **Lifted from std.math.** These apply lane by lane. Integer lanes have `min`, `max`, `clamp`, `count_ones`, `leading_zeros`, `trailing_zeros`, `byte_swap` and `reverse_bits`; the three counts return `Vector(N, T)`, because a lane cannot be a `Range`. Float lanes have the exact float operations of `std.math.float`: `sqrt`, `floor`, `ceil`, `trunc`, `round`, `round_even`, `abs`, `copysign`, `minimum`, `maximum` and `fma`. The libm functions (`sin`, `exp`, and the rest) are not lifted. These are methods (`v.sqrt()`), unlike std.math's free functions (`float.sqrt(x)`, decisions D-271), so they need no import.
+- **Masks.** `m.select(a, b)` takes each lane from `a` where the mask is set and from `b` elsewhere. `m.all()` and `m.any()` test the lanes, `m.count()` counts the set lanes and returns `Range(u32, 0, N + 1)`, like `math.count_ones`, and `m.to_bits()` returns the mask as the smallest unsigned integer of at least N bits.
+- **Rearranging lanes.** `a.shuffle(b, comptime idx: [M]u32)` returns a `Vector(M, T)`, where M follows the same shape rule. An index below N picks a lane of `a`, and an index from N to 2N - 1 picks a lane of `b`. An index out of range, or one not known at compile time, is a compile error, and no lane is ever left undefined. `a.swizzle(comptime idx)` is the one-operand form.
+- **Reductions.** For integers: `reduce_add_wrapping`, `reduce_mul_wrapping`, `reduce_min` and `reduce_max`. For floats: `reduce_add` and `reduce_mul`, which add or multiply in lane order with no reassociation, so the result is deterministic, and `reduce_minimum` and `reduce_maximum`, which follow IEEE 754-2019 as `float.minimum` does. For integers and masks: `reduce_and`, `reduce_or` and `reduce_xor`. They lower to `llvm.vector.reduce.*`.
+- **Conversions.** `v as Vector(N, U)` widens each lane under the scalar `as` rules (lossless only). `v.truncate(U)` wraps each lane. `v.bit_cast(W)` reinterprets the bits as a type `W` of the same size that is an integer, a float or a numeric vector with no `Range` lanes, so every bit pattern is valid (unlike the unsafe `@bit_cast`, 7.1). `Vector(N, U).try_from(v)` returns `?Vector(N, U)` and is `None` when any lane is out of range or NaN.
+
+**Memory.** `V.load(xs: []T, at: usize)` returns `?V`: `None` unless `at + N <= xs.len`, a test that cannot overflow. `v.store(xs: []mut T, at: usize)` returns `bool`; `false` means it wrote nothing. Both use the element alignment, so no alignment is ever assumed. Inside `unsafe`, `V.load_unchecked` and `v.store_unchecked` skip the test (7.1).
+
+**Comptime.** Every vector operation evaluates at compile time, lane by lane, using the scalar rules: an `f32` lane is rounded as an `f32`, and the float functions are exact (decisions D-270). A `const` vector is therefore identical to the same computation at run time, at every optimization level and on every target, except for the payload and sign of a NaN, which D-270 leaves unspecified. The only run-time-only operation is CPU feature detection, `std.arch.cpu_has` (`C008` at compile time). Calling a `@target_features` function at compile time needs no `unsafe`.
+
+**Target-specific code.** `std.target` describes the build target at compile time. `target.arch` and `target.os` are the soft built-in enums `TargetArch { X86_64, Aarch64 }` and `TargetOs { Linux, Macos, Windows }`, the same values Phase 6h's `@target_arch()` / `@target_os()` return; like every enum they have no `==` (decisions D-078) and are tested with `match`, which folds at compile time. `target.cpu` is the CPU name, and `target.has_feature(comptime name)` tests a feature, counting implied ones (`avx2` implies `avx`, `sse4.2`, `ssse3`, ...). A feature name that no supported architecture knows is a compile error. A name that only another architecture knows is not: `has_feature` is `false` for it and `std.arch.cpu_has(comptime name)` is the constant `false`. The target CPU and its features come from `--target`, `--cpu NAME` and `--target-features +a,-b` (8.3). They are resolved once, before checking starts, so the type checker, the comptime interpreter and LLVM always agree.
+
+`std.arch.x86` and `std.arch.aarch64` declare target intrinsics such as `pshufb` and `crc32c` for x86-64, and `tbl1` and `crc32` for AArch64. Each declaration names the features it needs with `@target_features`, and calling it from code compiled without those features is a compile error. On a function with a body, generic or not, `@target_features("avx2")` compiles that function with extra features (LLVM's `"target-features"` attribute); it is not allowed on `extern` functions, other `@intrinsic` declarations or closures. A generic function instantiated from such a body gets its own instance with the same features, so the AVX2 `sum_lanes(8, ..)` below uses AVX2 even at `-O0`. Running an instruction the CPU lacks faults, so calling a `@target_features` function from code without the features requires `unsafe`, after a run-time check with `cpu_has`. Turning one into a fn value requires `unsafe` too, and a call through that value is then an ordinary call. Code under `comptime if target.has_feature(..)` needs no check, because the whole build already assumes the feature. A `@target_features` function that names another architecture's feature is type-checked but not emitted. An `if` whose condition is such a constant-`false` `cpu_has` emits only its `else` side, and a call to that function anywhere else is the missing-feature error, so the example below builds, and gives the same answer, for both architectures. Referring to an intrinsic of another architecture is an error only in a `comptime if` branch that is taken.
+
+```
+import std.target
+import std.arch
+
+/// The wrapping sum of `xs`, N lanes at a time.
+fn sum_lanes(comptime N: usize, xs: []i32) i32 {
+    const V = Vector(N, i32)
+    var acc = V.splat(0)
+    var at: usize = 0
+    loop {
+        let v = V.load(xs, at) ?? break
+        acc = acc +% v
+        at = at +% N
+    }
+    var total = acc.reduce_add_wrapping()
+    while at < xs.len {
+        total = total +% xs[at]          // `at < xs.len` proves the index (5.3)
+        at = at +% 1
+    }
+    total
+}
+
+@target_features("avx2")
+fn sum_avx2(xs: []i32) i32 { sum_lanes(8, xs) }
+
+pub fn sum(xs: []i32) i32 {
+    comptime if target.has_feature("avx2") { return sum_lanes(8, xs) }
+    if arch.cpu_has("avx2") {
+        // SAFETY: the CPU reported AVX2, so every instruction of sum_avx2 exists
+        return unsafe { sum_avx2(xs) }
+    }
+    sum_lanes(4, xs)
+}
+
+fn count_byte(xs: []u8, b: u8) usize {
+    const V = Vector(16, u8)
+    let needle = V.splat(b)
+    var n: usize = 0
+    var at: usize = 0
+    loop {
+        let v = V.load(xs, at) ?? break
+        n = n +% ((v == needle).count() as usize)   // a mask, counted
+        at = at +% 16
+    }
+    while at < xs.len {
+        if xs[at] == b { n = n +% 1 }
+        at = at +% 1
+    }
+    n
+}
+```
+
+**Optimizer hints** (`std.hint`). `hint.likely(c)` and `hint.unlikely(c)` return `c` and mark how the branch usually goes (`llvm.expect`). `hint.prefetch(comptime T: type, xs: []T, at: usize, comptime write: bool, comptime locality: Range(u32, 0, 4))` says that element `at` of `xs` will be used soon; it is safe, and `at` may lie past the end, because a prefetch never faults. Two hints are `unsafe`, because a wrong one is undefined behavior: `hint.assume(c)` (`llvm.assume`) and `hint.unreachable()`, which returns `never` and lowers to LLVM's `unreachable`. When either is evaluated at compile time, a false assumption or a reached `unreachable` is `C009`.
 
 ## 4. Linearity and borrowing
 
@@ -517,7 +605,7 @@ const Handshake = packet {
 
 ### 7.1 unsafe
 
-`unsafe { ... }` blocks and `unsafe fn` permit: raw pointer dereference and arithmetic, calling `extern` and `unsafe` functions, reading untagged unions, `std.mem.leak`, `std.mem.uninit`, `std.process.abort`, `@bit_cast`, unchecked arithmetic/indexing (`a.add_unchecked(b)`, `xs.get_unchecked(i)`), and recursion without `@recursive`. Linearity and borrow rules still apply inside `unsafe`; only the listed operations are unlocked. A safe function containing `unsafe` blocks is responsible for upholding the no-panic and no-UB guarantees; std code doing so carries a `// SAFETY:` comment explaining why.
+`unsafe { ... }` blocks and `unsafe fn` permit: raw pointer dereference and arithmetic, calling `extern` and `unsafe` functions, reading untagged unions, `std.mem.leak`, `std.mem.uninit`, `std.process.abort`, `@bit_cast`, unchecked arithmetic/indexing (`a.add_unchecked(b)`, `xs.get_unchecked(i)`, `V.load_unchecked` / `v.store_unchecked`), `std.hint.assume` and `std.hint.unreachable`, calling a `@target_features` function from code compiled without those features or turning one into a fn value (3.6), and recursion without `@recursive`. Linearity and borrow rules still apply inside `unsafe`; only the listed operations are unlocked. A safe function containing `unsafe` blocks is responsible for upholding the no-panic and no-UB guarantees; std code doing so carries a `// SAFETY:` comment explaining why.
 
 ### 7.2 FFI and linking
 
@@ -569,6 +657,10 @@ extern "c" {
 | `std.time` | monotonic and wall clock, sleep |
 | `std.math` | checked/wrapping/saturating ops, `min`/`max`/`clamp` with range-preserving signatures, floats |
 | `std.hash` | SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5 |
+| `std.simd` | helpers over `Vector(N, T)` (3.6), each written with vectors and a scalar tail: `sum_wrapping` (integers) and `sum` (floats, in order), `min` / `max` (`?T`, `None` for an empty slice), `find`, `count`, and `eql` over slices |
+| `std.arch` | `cpu_has(comptime feature)` run-time CPU detection, read once at start-up (`cpuid` on x86-64, `getauxval` on Linux AArch64; macOS AArch64 in Phase 6h); `std.arch.x86` and `std.arch.aarch64` target intrinsics (`pshufb`, `crc32c`, `tbl1`, `crc32`, ...), each requiring its target feature (3.6) |
+| `std.target` | the build target at compile time: `arch` (`TargetArch`), `os` (`TargetOs`), `cpu`, `has_feature(name)` (3.6); Phase 6h extends it |
+| `std.hint` | `likely`, `unlikely`, `prefetch`; `assume` and `unreachable` (unsafe) (3.6) |
 | `std.crypto` | AES-128-CFB8, RSA-1024 decrypt (via FFI to OpenSSL acceptable in v1), secure random |
 | `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
 | `std.json` | parse/serialize via comptime reflection |
@@ -668,7 +760,8 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 - Shifts emitted with the amount masked unless proven in range.
 - `@recursive` functions get a prologue comparing the stack pointer to a thread-local limit, returning `error.StackExhausted`.
 - Debug info (DWARF) from checkpoint 2 onward: `DICompileUnit`, line tables, local variables.
-- Target triple from host by default; `--target` flag. Optimization levels `-O0` (default during development), `-O2`, `-Os`.
+- Target triple from host by default; `--target` flag. The target CPU is generic by default, so a binary runs on every machine of its architecture. `--cpu NAME` (`generic`, `native`, or an LLVM CPU name such as `x86-64-v3`) and `--target-features +a,-b` change it, and the result is visible to `std.target` (3.6). `native` is resolved to a concrete CPU and feature list when the build starts, so its output depends on the build host, unlike the default. Optimization levels `-O0` (default during development), `-O2`, `-Os`.
+- `Vector(N, T)` is `<N x T>` (masks `<N x i1>`). Lane operations are LLVM vector instructions, and the vector methods (3.6) are the matching `llvm.*` vector intrinsics; no fast-math flags are ever set. A `@target_features` function, and every generic instance made from it, carries a `"target-features"` attribute holding the build's features plus its own. `std.hint.unreachable` lowers to a plain `unreachable`. std does not use `assume` or `unreachable`, the trap audit of optimized code skips programs that do, and at `-O0` the audit checks that every other `unreachable` follows a call that never returns.
 
 ### 8.4 charmi0 repository layout
 
@@ -1023,12 +1116,24 @@ Runs after Phase 5. Removes the owner/worker split that `?` forces today in any 
 
 ### Phase 5.2: Formatter
 
-Runs after Phase 5.1, the last 5.x step (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
+Runs after Phase 5.1, the last 5.x step before 5.3 (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
 
 - [ ] `charmi0 fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
 - [ ] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
 - [ ] Language server `textDocument/formatting` and range formatting, so the VS Code extension formats on demand and on save with no extra setup.
 - [ ] `std/`, `examples/` and `tests/` formatted; `./ci.sh` runs `charmi0 fmt --check`.
+
+### Phase 5.3: Vectors and SIMD
+
+Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written once std's Phase 5 shape is settled and is formatted from the start. It comes before Phase 6, so 6e / 6f (zlib, crypto) and the Phase 9 server can use vectors and `crc32c`. It adds no syntax.
+
+- [ ] `Vector(N, T)` (3.6): a built-in type constructor with the lane and shape rules, a target-independent layout (bit-packed masks), reflection (`TypeKind.Vector`, `T.child`, `T.lanes`), lane reads `v[i]` under `P005`, `get`, lane writes, and no lane addresses; codes recorded in `docs/decisions.md`.
+- [ ] Lane-wise operators: wrapping, bitwise, shift and comparison operators on integer lanes, IEEE arithmetic on floats, masks as `Vector(N, bool)`. Plain `+ - *` and unary `-` on integer lanes are `P001`, whose help names `+%`, `saturating_*` or `checked_*`; `/ %` only by a comptime divisor vector.
+- [ ] Methods: `splat`, `from_array` / `to_array`, `select`, `all` / `any` / `count` / `to_bits`, `shuffle` / `swizzle` with comptime-checked indices, `checked_*` (overflow flags OR-reduced into `?V`), `saturating_*`, the `std.math` and `std.math.float` operations lifted per lane, the `llvm.vector.reduce.*` reductions, and conversions; bounds-checked `load` / `store` on slices, with `unsafe` unchecked forms.
+- [ ] Comptime: the interpreter evaluates every vector operation lane by lane, identically to run time except for NaN payload and sign (D-270); tests run the same code at comptime and at run time and compare the results.
+- [ ] `std.target` (`TargetArch` / `TargetOs`, later extended by 6h), `--cpu` and `--target-features`, resolved once for checking, comptime and LLVM; `@target_features` functions and their generic instances; `std.arch.cpu_has`; `std.arch.x86` / `std.arch.aarch64` intrinsics that require their feature; `unsafe` calls into code with more features than the caller.
+- [ ] `std.hint`: `likely` / `unlikely`, `prefetch`, and the `unsafe` `assume` and `unreachable`; std uses neither `assume` nor `unreachable`, and the trap audit skips optimized programs that do.
+- [ ] `std.simd` slice helpers, tests at every optimization level, aarch64 runs under `qemu-aarch64`, checks that `-O2` IR contains vector instructions, an example, and language-server support.
 
 ### Phase 6: Systems capability
 
