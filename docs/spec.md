@@ -14,7 +14,7 @@ Charmi is a compiled systems language with **linear types**, **types as comptime
 - **Comptime generics:** types are values of type `type`. Generic code is ordinary functions with `comptime` parameters, evaluated and monomorphized at compile time.
 - **No panics in safe code:** every runtime failure is a value (`Result`, `Option`) or is statically ruled out. There is no unwinding, ever.
 - **Native performance:** LLVM backend, no garbage collector, no runtime beyond a thin libc layer.
-- **Real-world capability:** sockets, threads, files, compression, and C interop sufficient to write, for example, a Minecraft server.
+- **Real-world capability:** sockets, threads, files, compression, and C interop sufficient to write, for example, a networked server with persistent storage.
 
 ### Non-goals (v1)
 
@@ -661,7 +661,7 @@ extern "c" {
 | `std.arch` | `cpu_has(comptime feature)` run-time CPU detection, read once at start-up (`cpuid` on x86-64, `getauxval` on Linux AArch64; macOS AArch64 in Phase 6h); `std.arch.x86` and `std.arch.aarch64` target intrinsics (`pshufb`, `crc32c`, `tbl1`, `crc32`, ...), each requiring its target feature (3.6) |
 | `std.target` | the build target at compile time: `arch` (`TargetArch`), `os` (`TargetOs`), `cpu`, `has_feature(name)` (3.6); Phase 6h extends it |
 | `std.hint` | `likely`, `unlikely`, `prefetch`; `assume` and `unreachable` (unsafe) (3.6) |
-| `std.crypto` | AES-128-CFB8, RSA-1024 decrypt (via FFI to OpenSSL acceptable in v1), secure random |
+| `std.crypto` | AES-128-CFB8, AES-256-GCM (AEAD), RSA-1024 PKCS#1 v1.5 (via FFI to OpenSSL acceptable in v1), secure random, constant-time comparison |
 | `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
@@ -949,7 +949,7 @@ fn echo(stream: net.TcpStream) void {
 }
 ```
 
-### 9.6 Minecraft protocol fragment (target for Roadmap phase 9)
+### 9.6 Binary protocol fragment
 
 ```
 // VarInt decoding without panics: bounded loop, checked shifts
@@ -1022,7 +1022,7 @@ Checkpoint 1 is done when `charmi0 run tests/run/*.charmi` compiles each program
 
 ## 11. Roadmap after Checkpoint 1
 
-Phases run in order; each ends with its tests green. Phase 9 is the "could write a Minecraft server" bar; phase 8 is self-hosting.
+Phases run in order; each ends with its tests green. Phase 6 is the "real-world capability" bar (sockets, threads, files, compression, crypto, C interop); phase 8 is self-hosting.
 
 ### Phase 2: Full core language
 
@@ -1125,7 +1125,7 @@ Runs after Phase 5.1, the last 5.x step before 5.3 (moved here from Phase 7, use
 
 ### Phase 5.3: Vectors and SIMD
 
-Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written once std's Phase 5 shape is settled and is formatted from the start. It comes before Phase 6, so 6e / 6f (zlib, crypto) and the Phase 9 server can use vectors and `crc32c`. It adds no syntax.
+Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written once std's Phase 5 shape is settled and is formatted from the start. It comes before Phase 6, so 6e / 6f (zlib, crypto) can use vectors and `crc32c`. It adds no syntax.
 
 - [ ] `Vector(N, T)` (3.6): a built-in type constructor with the lane and shape rules, a target-independent layout (bit-packed masks), reflection (`TypeKind.Vector`, `T.child`, `T.lanes`), lane reads `v[i]` under `P005`, `get`, lane writes, and no lane addresses; codes recorded in `docs/decisions.md`.
 - [ ] Lane-wise operators: wrapping, bitwise, shift and comparison operators on integer lanes, IEEE arithmetic on floats, masks as `Vector(N, bool)`. Plain `+ - *` and unary `-` on integer lanes are `P001`, whose help names `+%`, `saturating_*` or `checked_*`; `/ %` only by a comptime divisor vector.
@@ -1142,7 +1142,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [ ] `std.net`: TCP/UDP, DNS, non-blocking sockets.
 - [ ] `std.event`: epoll (Linux) and kqueue (macOS).
 - [ ] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
-- [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, RSA via OpenSSL FFI, secure random), `std.json`.
+- [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
 
 ### Phase 7: Tooling
@@ -1162,18 +1162,9 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [ ] Stage 1/2/3 bootstrap; `charmc2` and `charmc3` bit-identical (8.6).
 - [ ] Freeze `charmi0`; document the bootstrap path in `docs/bootstrap.md`.
 
-### Phase 9: Minecraft server benchmark
+### Phase 9: (removed)
 
-A vanilla-compatible server for one protocol version (pick the latest stable Java Edition release at the time and pin it), written in Charmi with only std plus FFI to OpenSSL/zlib if those were not written natively.
-
-- [ ] Protocol layer: VarInt/VarLong, strings, positions, NBT encode/decode, packet framing, compression threshold, AES-CFB8 encryption.
-- [ ] Handshake, status (server list ping with MOTD and player count), and login (offline mode first, then online-mode auth over HTTPS to the session server).
-- [ ] Configuration and play states: registry data, join game, chunk data for a flat or generated world, keep-alive, player position, chat.
-- [ ] Multiple concurrent players, block break/place broadcast, entity tracking for players.
-- [ ] World persistence (Anvil region format) using `std.fs` and `std.compress`.
-- [ ] Tick loop at 20 TPS on its own thread; network I/O via `std.event` or thread-per-connection.
-- [ ] 50 simulated bots connected for one hour with no crashes, no leaks (built with `--leak-check`), and every `Connection` disconnected explicitly.
-- [ ] Write-up of where linearity and no-panic rules helped or hurt, fed back into `docs/decisions.md`.
+Removed on 2026-11-01: the Minecraft server benchmark that was planned here is cancelled as unnecessary. The number is kept so references to Phase 10 stay valid.
 
 ### Phase 10: Polish (ongoing)
 
