@@ -54,7 +54,7 @@ import_decl = "import" IDENT { "." IDENT } ( "." "*" | [ "as" IDENT ] ) ;
 const_decl  = "const" IDENT [ ":" expr ] "=" expr ;
 fn_decl     = [ "unsafe" ] "fn" IDENT "(" [ params ] ")" [ expr ] block ;
 params      = param { "," param } [ "," ] ;
-param       = [ "comptime" ] IDENT ":" expr ;
+param       = [ "comptime" ] IDENT ":" [ ".." ] expr ;      (* ".." : a macro's variadic parameter, 6.4 *)
 extern_block= "extern" STRING "{" { extern_fn } "}" ;
 extern_fn   = "fn" IDENT "(" [ params ] ")" [ expr ] ;
 
@@ -223,6 +223,16 @@ log_all(dyn Writer(&mut f), &lines)?                // borrows f while the view 
 
 **Satisfaction.** `T` satisfies `I` when, for every member of `I` (embedded ones included), `T` declares an associated function or constant with that name whose signature is equal after replacing `Self` by `T`, receiver kind included, except that a `&Self` method also satisfies a `&mut Self` member (decisions D-257); members with defaults may be absent. A type's own method always wins over a default. Missing or mismatched members are `C005`, reported where satisfaction is required (the constraint's call site or the `dyn` conversion) with one note per member. Reflection adds `T.satisfies(I): bool` for `comptime if`.
 
+**Declared satisfaction.** `@satisfies(I1, I2, ..)` at the start of a `struct` or `enum` type expression, like `@repr` (ahead of any `pub destructure` and `linear`: `const File = @satisfies(io.Reader, io.Closer) linear struct { .. }`, or in a type function `return @satisfies(Format) struct { .. }`; also, as with `@repr`, before a `const` whose value is directly such a type expression: `@satisfies(I) const S = struct { .. }`) declares that the type satisfies each listed interface and checks it at compile time. It never changes satisfaction, which stays structural: a type without the attribute satisfies the same interfaces, and `T.satisfies(I)`, constraints and `dyn` behave the same. The arguments are comptime expressions evaluated in the type expression's scope once the module's declarations are known, so a type may name itself, a later interface or one in a module that imports its own (so in a type function they may use its comptime parameters: `@satisfies(Sink(T))`), each an interface (`N005` otherwise, as for `T.satisfies`); `Self` and `@This()` do not name the type there. The check runs once per type, after the signatures of its associated functions and constants are known and before any function body is checked; for a type returned by a type function it runs once per instance, when the instance is made. Missing or mismatched members are `C005` at the attribute's argument, with the same notes per member as at a use site, and a declared member must be visible wherever both the type and the interface are (a private method does not satisfy a `pub` interface on a `pub` type). An interface whose members all have defaults is satisfied unless the type declares one of them differently. That one error is the only one: later uses of the type where that interface is required report nothing more, though they still fail and `T.satisfies(I)` stays `false`. Any order of attributes is equivalent (`@repr(c) @satisfies(I) struct`). Elsewhere (on an `fn`, an `interface`, or a `const` whose value is not a `struct` or `enum` type expression), with no argument, or listing an interface twice, the attribute is `T039`; on a `union` it is part of the union's `T015` until unions exist.
+
+```
+const Console = @satisfies(Writer) struct {      // C005 here if a member were missing
+    fd: i32,
+    fn write(self: &mut Self, buf: []u8) IoError!usize { .. }
+    fn flush(self: &mut Self) IoError!void { Ok({}) }
+}                                                  // write_all comes from the default
+```
+
 **Constraints.** `comptime T: I` accepts any type satisfying `I`. Inside the body, `T` has exactly the members of `I` (plus type reflection, 3.2), so the body is type-checked at the definition (6.2). To require several interfaces, declare one that embeds them. Default methods are called like methods on a constrained `T`, through `dyn`, or explicitly as `I.method(x)`; a plain call on a concrete type only sees that type's own methods.
 
 **`dyn I`.** `dyn I(&x)` and `dyn I(&mut x)` convert a reference to a type satisfying `I` into a `dyn I`: a free view type holding the erased reference and a pointer to a static function table. Associated constants are stored in the table and can be read through the view.
@@ -234,7 +244,7 @@ log_all(dyn Writer(&mut f), &lines)?                // borrows f while the view 
 
 **`linear dyn I`.** `linear dyn I(b)` takes ownership of a `Box(T)` (Phase 5) and erases it. The result is linear: it must be consumed exactly once by calling one of `I`'s `self: Self` methods through it, so an interface used this way must declare at least one (`C007` otherwise). The table's entry for that method unboxes the value, and the compiler never drops it implicitly.
 
-**Errors.** `C005`: a type does not satisfy an interface, or an interface declares conflicting members. `C006`: a constrained generic body uses a member its interface does not declare. `C007`: a method that cannot be called through a `dyn`/`linear dyn` (a consuming method on a plain `dyn`, a `&mut` method through a view made from `&x`), or a `linear dyn` of an interface with no consuming method.
+**Errors.** `C005`: a type does not satisfy an interface (at the requiring site, or at its own `@satisfies`), or an interface declares conflicting members. `T039`: a misplaced or malformed `@satisfies`. `C006`: a constrained generic body uses a member its interface does not declare. `C007`: a method that cannot be called through a `dyn`/`linear dyn` (a consuming method on a plain `dyn`, a `&mut` method through a view made from `&x`), or a `linear dyn` of an interface with no consuming method.
 
 ### 3.6 Vectors (SIMD)
 
@@ -440,7 +450,7 @@ All allocation goes through an explicit `Allocator` value (a free view of a `Raw
 
 - Safe code may not be recursive. The compiler builds the call graph after monomorphization and rejects cycles that do not pass through an `unsafe` function or block (7.1) or an explicitly annotated `@recursive(max_depth = N)` function (`P006`). The call graph holds the functions reachable from the run-time roots (`main`, `@export` functions, test entry points and thread entries; for a library without `main`, every `pub` function); a function only called at compile time is outside it, is not emitted, and its recursion is bounded by the comptime call depth (`C002`, 6.1). `@recursive` functions are compiled with a stack-check prologue that returns `error.StackExhausted` instead of overflowing, so they must return `!T`.
 - Calls through function pointers are treated as calling every function whose address is taken with that signature in code reachable at run time.
-- After LLVM codegen, the compiler reads each function's frame size (LLVM's stack-size section) and computes the max stack depth of each thread entry point. Thread spawn takes a stack size; if the computed bound exceeds it, compile error `P007`. Main thread default: 8 MiB.
+- After LLVM codegen, the compiler reads each function's frame size (LLVM's stack-size section) and computes the max stack depth of each thread entry point. Thread and fiber spawn take a stack size; if the computed bound exceeds it, compile error `P007`. Main thread default: 8 MiB.
 - External (C) functions are assumed to use at most a declared `stack_hint` (default 64 KiB).
 
 ### 5.6 Unrecoverable conditions
@@ -566,6 +576,8 @@ Comptime functions can take and return code. There is no separate macro language
 
 So `f({ a + b })` with a normal parameter is still an ordinary block argument; only comptime `Tokens`/`Ast` parameters capture it raw. A trailing brace argument may also follow the closing paren: `html() { <div>...</div> }` is sugar for `html({ <div>...</div> })`.
 
+**Variadic parameters.** A macro's last parameter may be written `comptime args: ..Ast(.Expr)` or `comptime args: ..Tokens`. It takes all of the remaining call arguments, zero or more, and in the body `args` is a comptime slice (`[]Ast(.Expr)` or `[]Tokens`) with one element per argument, in order. Each argument is passed as code, never evaluated by the call: an ordinary argument as the expression it is written as (so a run-time value is fine), and a bare `{ ... }` argument as that block expression. A tuple `(a, b)` is one argument. The macro repeats over them with `$( ... )*` and can forward them to another variadic macro: `let s = meta.lit(f)` then `quote { fmt($s, $( $args, )*) }` (a `[]u8` is a value, not code, so it is spliced as a literal). A trailing `,` in a call, as that repetition leaves, is accepted, also after the last fixed argument (`fmt("x",)`). The parameter must be the last one, comptime, of one of those two types, in a function returning `Tokens` or `Ast(K)`, and the call may not have a trailing brace argument (`M006` otherwise).
+
 **Brace matching and escaping (lexer rules):**
 
 1. The lexer tracks a depth counter starting at 1 after the opening `{`. Each unescaped `{` increments, each unescaped `}` decrements; the group ends when depth returns to 0. Nested balanced pairs `{ { } }` therefore need no escaping.
@@ -656,6 +668,7 @@ extern "c" {
 - `std.thread.scope(fn |&mut s| ...)`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed.
 - `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
 - No async/await in v1. Servers use an event loop or thread-per-connection.
+- `std.fiber` adds stackful fibers on `std.event` instead, with no new syntax and no coloured functions. A `fiber.Scheduler` (made from an allocator and a `&time.Clock`) runs its fibers on one OS thread. A handler is plain blocking code (`conn.read(&mut buf)?`, `errdefer conn.close()`); when a `fiber.Conn` operation would block, the fiber parks on the scheduler's poller. `sched.spawn(F, stack_size, f) (SpawnError, F)!JoinHandle(R)` works like `std.thread`'s: a failed spawn hands the closure back (4.7), the stack size is checked by `P007` (5.5), and the linear `JoinHandle` must be joined. The closure may borrow, as in a scope: the handle is a view of its loans and of the scheduler, and needs no `Send` or `Sync`, because fibers switch only at I/O waits, `yield_now`, `sleep` and `join`. Cancellation is never implicit. A blocking `std.sync` or `std.thread` call in a fiber blocks its whole thread. Fibers do not exist at compile time (`C008`).
 
 ### 7.5 Standard library (v1 scope)
 
@@ -664,12 +677,13 @@ extern "c" {
 | `std.mem` | `Allocator`, `copy`, `set`, `eql`, `Box(T)`, `leak` (unsafe), `swap`, `replace` (returns old value), `Deinit`, `disposable`, `dispose` |
 | `std.heap` | page allocator, `Arena`, `Gpa`, `FixedBuffer` |
 | `std.collections` | `List(T)`, `Map(K, V)` (Swiss table), `Set(T)`, `Deque(T)`, `PriorityQueue(T)`, `Slab(T)` (stable indices; replaces `Rc` graphs); plain / `try_` ownership pairs (`push` / `try_push`), `deinit` of disposable elements, `drain` for the rest, `sort` / `sort_unstable` / `sort_by`, `from_slice`, `Map.entry` |
-| `std.str` | UTF-8 `String` (linear, owns buffer; stores its allocator at creation: `String.from(alloc, s)?`, `String.lit(alloc, "..")?`, released by `deinit()`), `Str` (a validated UTF-8 view), `StrBuf`, formatting (`fmt("{} {}", .{a, b})` via comptime parsing of the format string), parse ints/floats returning `?T`; `Map(String, V)` looks up borrowed keys with `get_str` / `get_str_mut` / `entry_str` (decisions D-247) |
+| `std.str` | UTF-8 `String` (linear, owns buffer; stores its allocator at creation: `String.from(alloc, s)?`, `String.lit(alloc, "..")?`, released by `deinit()`), `Str` (a validated UTF-8 view), `StrBuf`, formatting (`fmt("{} ({} bytes)", name, n)`, a macro with a variadic parameter (6.4), via comptime parsing of the format string), parse ints/floats returning `?T`; `Map(String, V)` looks up borrowed keys with `get_str` / `get_str_mut` / `entry_str` (decisions D-247) |
 | `std.io` | `Reader`/`Writer` interfaces (comptime duck-typed structs with `read`/`write`), buffered I/O |
 | `std.fs` | `File` (linear; `close(self) !void`), directories, paths, `Fs.read_to_string(path, &mut s)` / `read_into(path, &mut list)` appending to a container through its stored allocator |
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
 | `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
 | `std.thread`, `std.sync` | as in 7.4 |
+| `std.fiber` | stackful fibers on `std.event` (7.4): `Scheduler` (one thread), `spawn` with stack size, linear `JoinHandle`, `yield_now`, `sleep`, blocking-style `Conn` / `Listener` over `std.net`, `Inbox(T)` for cross-thread messages |
 | `std.time` | monotonic and wall clock, sleep |
 | `std.math` | checked/wrapping/saturating ops, `min`/`max`/`clamp` with range-preserving signatures, floats |
 | `std.hash` | SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5 |
@@ -1132,9 +1146,18 @@ Runs after Phase 5. Removes the owner/worker split that `?` forces today in any 
 - [ ] An unused free `E!T` in statement position is warning `W001` unless written `_ = e`, so a bare `xs.push(1)` cannot ignore `AllocError` silently.
 - [x] Standard library and `examples/` simplified where the split existed only for `?`; run and reject tests; language-server and VS Code grammar support.
 
+### Phase 5.1c: `@satisfies` and variadic `fmt`
+
+Runs after Phase 5.1 and 5.1b (`W001`) and before Phase 5.2, whose formatter lays out the new attribute and the variadic calls, and 5.3 (user decisions 2026-11-01).
+
+- [ ] `@satisfies(I1, I2, ..)` on a `struct` or `enum` type expression (3.5): checked once at the definition, or once per instance of a type function with interface arguments that may use its comptime parameters; `C005` at the attribute with one note per member, reported once; satisfaction stays structural. Codes recorded in `docs/decisions.md`.
+- [ ] Every std type documented as satisfying an interface declares it with `@satisfies`; an example and reject tests; language-server hover and diagnostics and VS Code grammar support.
+- [ ] Variadic macro parameters `comptime args: ..Ast(.Expr)` / `..Tokens` (6.4), and `fmt` written with one: `fmt("the child said: {} ({} bytes)", Str.from_utf8(said)?, said.len)`, with its expansion, checks and output unchanged.
+- [ ] The anonymous tuple syntax `.{...}` is removed: a parse error with a help naming `(a, b)` and the variadic call, and every use in `std/`, `examples/`, `tests/`, `editors/` and the docs rewritten.
+
 ### Phase 5.2: Formatter
 
-Runs after Phase 5.1, the last 5.x step before 5.3 (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
+Runs after Phase 5.1 and 5.1c, the last 5.x step before 5.3 (moved here from Phase 7, user decision 2026-10-31), so the standard library and `examples/` are formatted once their Phase 5 shape has settled.
 
 - [ ] `charmi0 fmt [FILE|DIR...]` (`--check`, stdin to stdout): one canonical, opinionated style with no configuration, in the manner of `rustfmt` and `gofmt`; the rules (indentation, line width, breaking and alignment, blank lines, trailing commas, imports) are recorded in `docs/decisions.md`.
 - [ ] Every comment and doc comment is kept, raw brace-group macro arguments (6.4) are left byte for byte, output is idempotent, and the parse tree is unchanged (checked by a round-trip test over every `.charmi` file in the repository); a file that does not parse is reported and left untouched.
@@ -1162,6 +1185,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [ ] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
 - [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
+- [ ] `std.fiber` (7.4): stackful fibers on `std.event` with a context-switch intrinsic for x86-64 and aarch64 (Linux, macOS), `spawn` with a P007-checked stack size and guard page, spawn hands the closure back on failure, closures may borrow through a linear `JoinHandle`, blocking-style `Conn` / `Listener`, cross-thread `Inbox(T)`; no async/await. Checklist: docs/checklists/phase6i-fiber.md.
 
 ### Phase 6.1: Example application — Minecraft server
 
@@ -1172,7 +1196,7 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 - [ ] An independent protocol test client (Python standard library only, under `tests/minecraft/`, checked against a vendored extract of minecraft-data) drives status, login, compression, encryption and malformed input in CI; a malformed packet disconnects only its own connection.
 - [ ] Configuration and play states: registry data through the Known Packs mechanism, join game, chunk data for a flat world (paletted containers, heightmaps), keep-alive, player position and rotation, and chat.
 - [ ] Several concurrent players, block break and place broadcast, and entity tracking for players.
-- [ ] Tick loop at 20 TPS on its own thread, network I/O on a `std.event` loop thread, and `std.sync.Channel` between them; a console `stop` command (or end of input) kicks every player and exits cleanly.
+- [ ] Tick loop at 20 TPS on its own thread, network I/O on a thread running a `std.fiber` scheduler with one fiber per connection (plain blocking-style code with `errdefer`; user decision 2026-11-01), and `std.sync.Channel` / `fiber.Inbox` between them; a console `stop` command (or end of input) kicks every player, joins every fiber and exits cleanly.
 - [ ] World persistence in the Anvil region format, using `std.fs` and `std.compress`; `stop` saves the world first, and a restarted server serves the saved blocks.
 - [ ] Charmi bots for load: in CI, 10 bots for 20 s at `-O2` with `--leak-check`; by a manual script, 50 bots for one hour. Neither may crash or leak, and every `Connection` is disconnected explicitly.
 - [ ] Write-up `docs/minecraft-writeup.md`: where linearity and the no-panic rules helped or hurt, with code excerpts and line counts. Each pain point becomes a `docs/backlog.md` entry or a proposed spec change, which the write-up proposes but does not apply.
