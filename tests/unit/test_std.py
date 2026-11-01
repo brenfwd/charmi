@@ -187,7 +187,10 @@ class StdCompileTests(unittest.TestCase):
                 used = (after.children_user - before.children_user) + (after.children_system - before.children_system)
                 best = min(best, used)
             return best
-        self.assertLess(cost(heap) - cost(hello), 1.0)
+        base = cost(hello)
+        # 1 s on an idle host, scaled up when the empty program itself is slow (load slows both alike)
+        budget = 1.0 * max(1.0, base / 0.3)
+        self.assertLess(cost(heap) - base, budget, f"hello {base:.2f} s")
 
     def test_deterministic_ir(self):
         texts = []
