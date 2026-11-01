@@ -164,6 +164,9 @@ class CodegenUnchangedTests(unittest.TestCase):
                 continue
             before, after, memos = got
             with self.subTest(case=os.path.relpath(item[1], ROOT)):
+                # Every flag set got its back end (none was dropped).
+                self.assertEqual([flags for flags, _b, _d in after],
+                                 [" ".join(s.split()) for s in FLAG_SETS.split(";")])
                 for flags, built, digest in after:
                     self.assertTrue(built, f"`{flags}`: the back end failed")
                     self.assertEqual(digest, before, f"the back end at `{flags}` changed the CIR/HIR")

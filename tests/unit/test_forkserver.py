@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -96,6 +98,38 @@ class ForkServerTests(unittest.TestCase):
             self.assertTrue(f.timed_out)
             self.assertLess(time.monotonic() - t0, 60)
             # The test executable (a grandchild) went with it.
+            ps = subprocess.run(["pgrep", "-f", own_tmp], capture_output=True, text=True)
+            self.assertEqual(ps.stdout.strip(), "")
+        finally:
+            server.close()
+
+    def test_stopped_server_takes_its_compiles_with_it(self):
+        # The children lead process groups of their own, so ./ci.sh's
+        # `kill -TERM 0` reaches only the server: it must kill them.
+        hang = self.write("hang2.charmi", "import std.testing\n\ntest \"spins\" {\n    var i: u32 = 0\n"
+                                          "    while true { i = i +% 1 }\n}\n")
+        own_tmp = os.path.join(self.tmp, "t2")
+        os.mkdir(own_tmp)
+        env = dict(rt.COMPILER_ENV)
+        env["TMPDIR"] = own_tmp
+        server = forkserver.CompileServer(env)
+        try:
+            got: list[forkserver.Outcome] = []
+            th = threading.Thread(target=lambda: got.append(
+                server.run(["test", hang, "--timeout", "0"], ROOT, 120, self.tmp)))
+            th.start()
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:  # until the test executable runs
+                ps = subprocess.run(["pgrep", "-f", own_tmp], capture_output=True, text=True)
+                if ps.stdout.strip() != "":
+                    break
+                time.sleep(0.2)
+            self.assertNotEqual(ps.stdout.strip(), "", "the test executable never started")
+            server.proc.send_signal(signal.SIGTERM)
+            th.join(60)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(got[0].start_error, "the compile server stopped")
+            time.sleep(0.5)
             ps = subprocess.run(["pgrep", "-f", own_tmp], capture_output=True, text=True)
             self.assertEqual(ps.stdout.strip(), "")
         finally:

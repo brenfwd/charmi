@@ -1238,7 +1238,8 @@ UNIT_WEIGHTS: dict[str, float] = {
     "test_lower.SourceTests.test_spec_9_2_source": 0.3,
     "test_lower.SourceTests.test_control_flow_source": 0.3, "test_phase5c": 43.8,
     "test_ranges": 38.3, "test_testing": 28.1, "test_phase5d": 18.9,
-    "test_trap_audit.TrapAuditTests.test_every_test_executable": 8,  # * "test_embed": 13.8,
+    "test_trap_audit.TrapAuditTests.test_every_test_executable": 8,  # *
+    "test_embed": 13.8,
     "test_macros": 11.6, "test_phase4h": 11.1, "test_indexing": 11, "test_codegen": 9.9,
     "test_sema": 8.5, "test_packages": 8.5, "test_quote": 6.3, "test_reflect": 6, "test_std": 4.8,
     "test_callgraph": 4.8, "test_phase2b": 4.4, "test_parser": 3.9, "test_phase2c": 3.7,

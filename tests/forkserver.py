@@ -11,7 +11,11 @@ when it exits), with the working directory asked for, standard input
 ``/dev/null`` and standard output and error in files -- and exits with
 main's status.  ``CompileServer.run`` waits for it with a timeout, after
 which the child's whole process group (the linker, the test executables
-of ``charmi0 test``) is killed.
+of ``charmi0 test``) is killed.  The children's groups are the server's
+to stop: on SIGTERM, SIGHUP or SIGINT (unless it started with SIGINT
+ignored, as ./ci.sh's stages do) the server kills every running child's
+group and exits, and when the client goes away (end of its input) it kills
+them too.
 
 The children are forked from the server's main thread, the only thread it
 has.  ``available()`` is False where ``os.fork`` does not exist; the
@@ -59,6 +63,12 @@ def preload() -> None:
     codegen.init_llvm(False)
 
 
+# The dispositions the server started with (what a ``python -m charmi0``
+# started in its place would have), restored in each child.
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+inherited: dict[int, object] = {}
+
+
 def child(req: dict, close_fds: list[int]) -> None:
     """In the forked child: become ``python -m charmi0 ARGV`` and exit."""
     status = 1
@@ -70,8 +80,9 @@ def child(req: dict, close_fds: list[int]) -> None:
                 pass
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        for sig, how in inherited.items():
+            signal.signal(sig, how)  # type: ignore[arg-type]
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)  # as the interpreter sets it at start-up
         os.setpgid(0, 0)
         devnull = os.open(os.devnull, os.O_RDONLY)
@@ -133,6 +144,23 @@ def serve() -> int:
     close_in_child = [proto_in, proto_out, wake_r, wake_w]
     children: dict[int, int] = {}  # pid -> request id
     pids: dict[int, int] = {}  # request id -> pid
+
+    # Each child leads its own process group, so a signal to the client's
+    # group (Ctrl-C, ./ci.sh's `kill -TERM 0`) does not reach it: the
+    # server takes the children's groups with it when it is stopped.
+    def stop(sig: int, _frame: object) -> None:
+        for pid in list(children):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        os._exit(128 + sig)
+
+    for sig in STOP_SIGNALS:
+        how = signal.getsignal(sig)
+        inherited[sig] = how
+        if how != signal.SIG_IGN:
+            signal.signal(sig, stop)
     buf = b""
     eof = False
 
@@ -191,6 +219,9 @@ def serve() -> int:
                         except OSError:
                             pass
                     continue
+                # No stop signal between the fork and the child's entry in
+                # ``children`` (``stop`` would miss it).
+                signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 pid = os.fork()
                 if pid == 0:
                     child(req, close_in_child)
@@ -200,6 +231,7 @@ def serve() -> int:
                     pass
                 children[pid] = req["id"]
                 pids[req["id"]] = pid
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
                 send({"id": req["id"], "pid": pid})
         reap()
     return 0
