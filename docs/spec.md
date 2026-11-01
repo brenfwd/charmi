@@ -1230,4 +1230,6 @@ Moved on 2026-11-01: the Minecraft server that was planned here as a benchmark w
 - [ ] Better range analysis (interprocedural summaries for small functions).
 - [ ] Async/await designed around linear futures, if event loops prove too painful.
 - [ ] Windows target, WebAssembly target.
+- [ ] Getting-started documentation for people (user request 2026-11-01): short, simple pages that assume Rust knowledge — install and first program, the ideas that differ from Rust (linear types, no panics and range proofs, comptime instead of traits and macros, errors and `errdefer`), a tour of std, packages and tests — each with runnable examples checked by CI.
+- [ ] Revise `docs/llm.md` (the dense reference for LLMs, first written 2026-11-01 after slice 5.1b) to the language as it then stands: every code block compiles with the current compiler, and features listed as not yet implemented are moved into the body.
 - [ ] Language reference and tutorial.
