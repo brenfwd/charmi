@@ -1,0 +1,130 @@
+// std.compress (spec 7.5; phase 6e), printed through `dyn io.Writer(&mut
+// out)` over `env.stdout()` with `fmt`:
+//
+// * a buffer compressed with zlib at levels 1, 6 and 9 and decompressed
+//   again, its sizes and its Adler-32 (also computed at compile time);
+// * a gzip file of the same buffer, decoded back;
+// * a zlib file embedded with `@embed_file`, inflated at run time;
+// * a decompression `limit`: a stream that would produce more than the
+//   caller allows is `LimitExceeded`, a value, so a zip bomb costs no more
+//   memory than the limit;
+// * a streaming `Inflater` fed a few bytes at a time.
+//
+// std.compress is pure, safe Charmi: no `unsafe`, no C library.  Every
+// encoder, decoder and list stores the allocator it was made with and is
+// released explicitly; `errdefer` releases them on the error paths.
+//
+// expect-output:
+// input: 975 bytes, adler32 0ea75181 (at compile time: 0ea75181)
+// zlib level 1: 81 bytes
+// zlib level 6: 80 bytes
+// zlib level 9: 80 bytes
+// round trip: 975 bytes, same: true
+// gzip: 92 bytes -> 975 bytes
+// embedded notes.zz: 102 bytes -> 118 bytes
+//   A linear value is consumed exactly once.
+// with a limit of 100 bytes: LimitExceeded
+// streamed 4 bytes at a time: 975 bytes in 20 feeds
+// live allocations: 0
+
+import std.collections.List
+import std.compress.adler32
+import std.compress.gzip
+import std.compress.inflate
+import std.compress.zlib
+import std.io
+import std.mem
+import std.str.fmt
+
+const NOTES = @embed_file("compress_data/notes.zz")
+const LINE = "No panics in safe code: every failure is a value, never a crash. "
+
+// The Adler-32 of the whole input, computed while the program compiles.
+fn sum_of_input() u32 {
+    var c = adler32.Adler32.init()
+    for _ in 0u32..15u32 { c.update(LINE) }
+    c.finish()
+}
+
+const INPUT_SUM = sum_of_input()
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    run(env.allocator(), w)?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}
+
+fn run(a: mem.Allocator, w: dyn io.Writer) !void {
+    var data = List(u8).init(a)
+    errdefer data.deinit()
+    for _ in 0u32..15u32 { data.extend_from_slice(LINE)? }
+    let text = data.as_slice()
+    fmt("input: {} bytes, adler32 {:08x}", text.len, adler32.adler32(text)).write_to(w)?
+    fmt(" (at compile time: {:08x})\n", INPUT_SUM).write_to(w)?
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    let levels: [3]u8 = [1, 6, 9]
+    for lv in levels {
+        z.clear()
+        zlib.compress(a, text, lv % 10, &mut z)?
+        fmt("zlib level {}: {} bytes\n", lv, z.len()).write_to(w)?
+    }
+    var back = List(u8).init(a)
+    errdefer back.deinit()
+    zlib.decompress(z.as_slice(), &mut back, text.len)?
+    fmt(
+        "round trip: {} bytes, same: {}\n",
+        back.len(),
+        mem.eql(u8, back.as_slice(), text),
+    ).write_to(w)?
+    z.clear()
+    back.clear()
+    gzip.compress(a, text, 6, &mut z)?
+    gzip.decompress(z.as_slice(), &mut back, text.len)?
+    fmt("gzip: {} bytes -> {} bytes\n", z.len(), back.len()).write_to(w)?
+    back.clear()
+    zlib.decompress(NOTES, &mut back, 4096)?
+    fmt("embedded notes.zz: {} bytes -> {} bytes\n", NOTES.len, back.len()).write_to(w)?
+    let first = back.as_slice().slice(0, 40) ?? ""
+    fmt("  {}\n", first).write_to(w)?
+    back.clear()
+    match zlib.decompress(NOTES, &mut back, 100) {
+        Ok(_) => w.print("with a limit of 100 bytes: no error?\n")?,
+        Err(inflate.InflateError.LimitExceeded) => w.print(
+            "with a limit of 100 bytes: LimitExceeded\n",
+        )?,
+        Err(e) => return Err(e),
+    }
+    z.clear()
+    back.clear()
+    zlib.compress(a, text, 6, &mut z)?
+    let feeds = stream(a, z.as_slice(), &mut back)?
+    fmt("streamed 4 bytes at a time: {} bytes in {} feeds\n", back.len(), feeds).write_to(w)?
+    back.deinit()
+    z.deinit()
+    data.deinit()
+    Ok({})
+}
+
+// Feeds `z` to a zlib `Inflater` 4 bytes at a time, as data arriving from
+// a socket would; returns the number of `feed` calls.
+fn stream(a: mem.Allocator, z: []u8, out: &mut List(u8)) !usize {
+    var d = inflate.Inflater.init_format(a, inflate.Format.Zlib)?
+    errdefer d.deinit()
+    var rest = z
+    var feeds: usize = 0
+    loop {
+        let n = rest.len.min(4)
+        let piece = rest.slice(0, n) ?? break
+        let p = d.feed(piece, out, 1 << 20)?
+        feeds = feeds +% 1
+        rest = rest.slice(p.consumed, rest.len) ?? break
+        if p.is_done() or rest.len == 0 { break }
+    }
+    d.deinit()
+    Ok(feeds)
+}

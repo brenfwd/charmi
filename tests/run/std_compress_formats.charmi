@@ -1,0 +1,307 @@
+// std.compress.zlib and std.compress.gzip (phase 6e, decisions
+// D-361..D-366): zlib's header per level (as zlib writes it) and the header
+// errors (CM, CINFO, FCHECK, a preset dictionary, trailing data), the
+// Adler-32 trailer; a gzip member with FEXTRA, FNAME, FCOMMENT and FHCRC
+// (made by Python), a wrong header CRC, reserved flags, wrong CRC-32 and
+// ISIZE, two members with zero padding, trailing garbage, truncation;
+// `ZlibReader` over a borrowed `File` and over a test-local reader, used
+// through `dyn io.Reader`; `ZlibWriter` into a `File` with a sync flush.
+// expect-output:
+// zlib headers: 7801 7801 785e 785e 785e 785e 789c 78da 78da 78da
+// zlib: abc
+// CM 7: BadHeader
+// CINFO 8: BadHeader
+// FCHECK: BadHeader
+// FDICT: BadHeader
+// trailing data: BadHeader
+// Adler-32: ChecksumMismatch
+// empty: Truncated
+// gzip header: 1f8b 08 00 00000000 02 ff
+// gzip with every field: hello
+// header CRC: ChecksumMismatch
+// reserved flag: BadHeader
+// CRC-32: ChecksumMismatch
+// ISIZE: ChecksumMismatch
+// two members and padding: hellohello
+// trailing garbage: BadHeader
+// truncated: Truncated
+// ZlibWriter into a file: 5000 bytes in, flushed, closed
+// ZlibReader over the file: 5000 bytes, same
+// ZlibReader over a test reader through dyn io.Reader: 26 bytes
+// live allocations: 0
+import std.collections.List
+import std.compress.deflate
+import std.compress.gzip
+import std.compress.inflate
+import std.compress.zlib
+import std.fs.File
+import std.io
+import std.mem
+import std.process
+import std.str.fmt
+
+const InflateError = inflate.InflateError
+
+fn name(e: InflateError) []u8 {
+    match e {
+        InflateError.Truncated => "Truncated",
+        InflateError.BadBlockType => "BadBlockType",
+        InflateError.BadStoredLength => "BadStoredLength",
+        InflateError.BadCodeLengths => "BadCodeLengths",
+        InflateError.BadSymbol => "BadSymbol",
+        InflateError.BadDistance => "BadDistance",
+        InflateError.BadHeader => "BadHeader",
+        InflateError.ChecksumMismatch => "ChecksumMismatch",
+        InflateError.LimitExceeded => "LimitExceeded",
+        InflateError.OutOfMemory => "OutOfMemory",
+    }
+}
+
+fn hex(w: dyn io.Writer, d: []u8) !void {
+    for b in d { fmt("{:02x}", b).write_to(w)? }
+    Ok({})
+}
+
+fn show(w: dyn io.Writer, label: []u8, r: InflateError!void, out: &List(u8)) !void {
+    w.print(label)?
+    match r {
+        Ok(_) => {
+            w.print(out.as_slice())?
+            w.print("\n")?
+        },
+        Err(e) => fmt("{}\n", name(e)).write_to(w)?,
+    }
+    Ok({})
+}
+
+const ABC: [11]u8 = [0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27]
+const FIELDS: [54]u8 = [
+    0x1f,
+    0x8b,
+    0x08,
+    0x1e,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x03,
+    0x06,
+    0x00,
+    0x41,
+    0x42,
+    0x02,
+    0x00,
+    0x78,
+    0x79,
+    0x6e,
+    0x61,
+    0x6d,
+    0x65,
+    0x2e,
+    0x74,
+    0x78,
+    0x74,
+    0x00,
+    0x61,
+    0x20,
+    0x63,
+    0x6f,
+    0x6d,
+    0x6d,
+    0x65,
+    0x6e,
+    0x74,
+    0x00,
+    0xfd,
+    0x5b,
+    0xcb,
+    0x48,
+    0xcd,
+    0xc9,
+    0xc9,
+    0x07,
+    0x00,
+    0x86,
+    0xa6,
+    0x10,
+    0x36,
+    0x05,
+    0x00,
+    0x00,
+    0x00,
+]
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    zlib_cases(env.allocator(), w)?
+    gzip_cases(env.allocator(), w)?
+    files(&env, w)?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}
+
+fn zlib_cases(a: mem.Allocator, w: dyn io.Writer) !void {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    w.print("zlib headers:")?
+    for lv in 0u8..10u8 {
+        z.clear()
+        zlib.compress(a, "x", lv % 10, &mut z)?
+        w.print(" ")?
+        hex(w, z.as_slice().slice(0, 2) ?? "")?
+    }
+    w.print("\n")?
+    show(w, "zlib: ", zlib.decompress(&ABC, &mut out, 10), &out)?
+    var cm = ABC
+    cm[0] = 0x77
+    show(w, "CM 7: ", zlib.decompress(&cm, &mut out, 10), &out)?
+    var cinfo = ABC
+    cinfo[0] = 0x88
+    cinfo[1] = 0x1c  // 0x881c is a multiple of 31
+    show(w, "CINFO 8: ", zlib.decompress(&cinfo, &mut out, 10), &out)?
+    var check = ABC
+    check[1] = 0x9d
+    show(w, "FCHECK: ", zlib.decompress(&check, &mut out, 10), &out)?
+    var dict = ABC
+    dict[1] = 0xbb  // FDICT, 0x78bb is a multiple of 31
+    show(w, "FDICT: ", zlib.decompress(&dict, &mut out, 10), &out)?
+    var more: [12]u8 = [0u8] ** 12
+    for i in 0usize..11usize { more[i] = ABC[i] }
+    show(w, "trailing data: ", zlib.decompress(&more, &mut out, 10), &out)?
+    var sum = ABC
+    sum[10] = 0x26
+    show(w, "Adler-32: ", zlib.decompress(&sum, &mut out, 10), &out)?
+    show(w, "empty: ", zlib.decompress("", &mut out, 10), &out)?
+    out.deinit()
+    z.deinit()
+    Ok({})
+}
+
+fn gzip_cases(a: mem.Allocator, w: dyn io.Writer) !void {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    gzip.compress(a, "hello", 9, &mut z)?
+    let h = z.as_slice()
+    w.print("gzip header: ")?
+    hex(w, h.slice(0, 2) ?? "")?
+    w.print(" ")?
+    hex(w, h.slice(2, 3) ?? "")?
+    w.print(" ")?
+    hex(w, h.slice(3, 4) ?? "")?
+    w.print(" ")?
+    hex(w, h.slice(4, 8) ?? "")?
+    w.print(" ")?
+    hex(w, h.slice(8, 9) ?? "")?
+    w.print(" ")?
+    hex(w, h.slice(9, 10) ?? "")?
+    w.print("\n")?
+    show(w, "gzip with every field: ", gzip.decompress(&FIELDS, &mut out, 100), &out)?
+    out.clear()
+    var hcrc = FIELDS
+    hcrc[37] = 0xfe
+    show(w, "header CRC: ", gzip.decompress(&hcrc, &mut out, 100), &out)?
+    var flag = FIELDS
+    flag[3] = 0x3e
+    show(w, "reserved flag: ", gzip.decompress(&flag, &mut out, 100), &out)?
+    var crc = FIELDS
+    crc[46] = 0x87
+    show(w, "CRC-32: ", gzip.decompress(&crc, &mut out, 100), &out)?
+    var size = FIELDS
+    size[50] = 6
+    show(w, "ISIZE: ", gzip.decompress(&size, &mut out, 100), &out)?
+    var two = List(u8).init(a)
+    errdefer two.deinit()
+    two.extend_from_slice(&FIELDS)?
+    two.extend_from_slice(z.as_slice())?
+    let pad: [4]u8 = [0, 0, 0, 0]
+    two.extend_from_slice(&pad)?
+    show(w, "two members and padding: ", gzip.decompress(two.as_slice(), &mut out, 100), &out)?
+    out.clear()
+    two.extend_from_slice("xx")?
+    show(w, "trailing garbage: ", gzip.decompress(two.as_slice(), &mut out, 100), &out)?
+    show(w, "truncated: ", gzip.decompress(FIELDS[0..30], &mut out, 100), &out)?
+    two.deinit()
+    out.deinit()
+    z.deinit()
+    Ok({})
+}
+
+// A reader over an inline copy of its data (it keeps no reference: std's
+// generic Reader code may use it, decisions D-279).
+const Letters = @satisfies(io.Reader) struct {
+    data: [64]u8,
+    len: usize,
+    pos: usize,
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        var n: usize = 0
+        while n < buf.len and n < 5 and self.pos < self.len and self.pos < 64 {
+            buf[n] = self.data[self.pos]
+            n = n + 1
+            self.pos = self.pos + 1
+        }
+        Ok(n)
+    }
+}
+
+fn files(env: &Env, w: dyn io.Writer) !void {
+    let a = env.allocator()
+    let fs = env.fs()
+    let path = fmt("/tmp/charmi-compress-{}.zz", process.id()).to_string(a)?
+    errdefer path.deinit()
+    var data = List(u8).init(a)
+    errdefer data.deinit()
+    for i in 0u32..5000u32 { data.push(97 +% (i % 7).truncate(u8) +% (i / 1000).truncate(u8))? }
+    // write it compressed, with a sync flush in the middle
+    var f = File.create(fs, path.as_bytes())?
+    errdefer f.close()
+    let d = deflate.Deflater.init(a, 6)?
+    var zw = zlib.ZlibWriter.init(dyn io.Writer(&mut f), d)
+    errdefer zw.deinit()
+    zw.write_all(data.as_slice().slice(0, 2000) ?? "")?
+    zw.flush()?
+    zw.write_all(data.as_slice().slice(2000, 5000) ?? "")?
+    zw.close()?
+    f.close()?
+    fmt("ZlibWriter into a file: {} bytes in, flushed, closed\n", data.len()).write_to(w)?
+    // read it back through a ZlibReader over the borrowed File
+    var g = File.open(fs, path.as_bytes())?
+    errdefer g.close()
+    var back = List(u8).init(a)
+    errdefer back.deinit()
+    var zr = zlib.ZlibReader.init(dyn io.Reader(&mut g), zlib.decoder(a)?)
+    errdefer zr.deinit()
+    let n = io.read_to_end(zlib.ZlibReader, &mut zr, &mut back)?
+    zr.deinit()
+    g.close()?
+    fs.remove_file(path.as_bytes())?
+    let same = mem.eql(u8, back.as_slice(), data.as_slice())
+    fmt("ZlibReader over the file: {} bytes, {}\n", n, if same { "same" } else { "diff" }).write_to(
+        w,
+    )?
+    // a reader of our own, which the ZlibReader uses through `dyn io.Reader`
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    zlib.compress(a, "abcdefghijklmnopqrstuvwxyz", 1, &mut z)?
+    var src = Letters { data: [0u8] ** 64, len: z.len().min(64), pos: 0 }
+    for i in 0usize..z.len().min(64) { src.data[i] = *(z.get(i) ?? break) }
+    var zr2 = zlib.ZlibReader.init(dyn io.Reader(&mut src), zlib.decoder(a)?)
+    errdefer zr2.deinit()
+    back.clear()
+    let total = io.read_to_end(zlib.ZlibReader, &mut zr2, &mut back)?
+    zr2.deinit()
+    fmt("ZlibReader over a test reader through dyn io.Reader: {} bytes\n", total).write_to(w)?
+    z.deinit()
+    back.deinit()
+    data.deinit()
+    path.deinit()
+    Ok({})
+}

@@ -1,0 +1,1086 @@
+// std.compress.deflate: the DEFLATE encoder (RFC 1951), streaming (phase
+// 6e, decisions D-361..D-367).
+//
+// Pure safe Charmi: no `extern`, no `unsafe`, no recursion.  zlib's design
+// (D-364): a 64 KiB window slid by 32 KiB, hash chains over 3-byte strings
+// (15-bit hash, `head` and `prev` tables), greedy matching at levels 1-3
+// and lazy matching at 4-9 with zlib's per-level chain limits, level 0
+// stored blocks.  A block ends after 16,384 symbols or before the window
+// slides (so it spans at most 64 KiB of input, still in the window) and is
+// sent stored, with the fixed codes or with dynamic codes, whichever is
+// smallest by computed size.  Code lengths are limited to 15 (7 for the
+// code-length code) by miniz's heuristic over Moffat's in-place Huffman
+// construction.  The output is valid DEFLATE that zlib inflates; it need
+// not equal zlib's bytes, and it is the same on every target and at every
+// optimization level (spec 8.6).
+
+import std.collections.List
+import std.compress.inflate
+import std.heap
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const OOM = mem.AllocError.OutOfMemory
+
+const WSIZE: usize = 32768
+const WMASK: usize = 32767
+// The window holds two halves of WSIZE.
+const WIN: usize = 65536
+const WIN_MASK: usize = 65535
+const HASH_MASK: usize = 32767
+const MIN_MATCH: usize = 3
+const MAX_MATCH: usize = 258
+// Bytes of lookahead kept while more input may come (zlib's MIN_LOOKAHEAD).
+const MIN_LOOKAHEAD: usize = 262
+// The farthest match distance (zlib's MAX_DIST).
+const MAX_DIST: usize = 32506
+// A 3-byte match farther than this is not worth it (zlib's TOO_FAR).
+const TOO_FAR: usize = 4096
+// Symbols per block (zlib's lit_bufsize at memLevel 8).
+const SYM_CAP: usize = 16384
+// The staging buffer for output bytes.
+const OBUF: usize = 16384
+
+// zlib's configuration table: good_length, max_lazy, nice_length,
+// max_chain per level (deflate.c).
+const GOOD: [10]u16 = [0, 4, 4, 4, 4, 8, 8, 8, 32, 32]
+const LAZY: [10]u16 = [0, 4, 5, 6, 4, 16, 16, 32, 128, 258]
+const NICE: [10]u16 = [0, 8, 16, 32, 16, 32, 128, 128, 258, 258]
+const CHAIN: [10]u16 = [0, 4, 8, 32, 16, 32, 128, 256, 1024, 4096]
+
+// -- comptime tables --------------------------------------------------------------
+
+// The length code (0..28) of each match length - 3.
+fn make_len_code() [256]u8 {
+    var t: [256]u8 = [0u8] ** 256
+    for c in 0usize..29usize {
+        let base = (inflate.LEN_BASE[c] as usize) -% 3
+        let n = 1usize.shl_wrapping(inflate.LEN_EXTRA[c] as u32)
+        for k in 0usize..n {
+            let at = (base +% k) & 255
+            t[at] = c.truncate(u8)
+        }
+    }
+    // 258 (= 255 + 3) has its own code
+    t[255] = 28
+    t
+}
+
+// zlib's dist_code: the distance code of d - 1 for d - 1 < 256, and of
+// 256 + ((d - 1) >> 7) beyond.
+fn make_dist_code() [512]u8 {
+    var t: [512]u8 = [0u8] ** 512
+    for c in 0usize..30usize {
+        let base = (inflate.DIST_BASE[c] as usize) -% 1
+        let n = 1usize.shl_wrapping(inflate.DIST_EXTRA[c] as u32)
+        for k in 0usize..n {
+            let d = base +% k
+            if d < 256 {
+                t[d] = c.truncate(u8)
+            } else {
+                let at = (256 +% (d >> 7)) & 511
+                t[at] = c.truncate(u8)
+            }
+        }
+    }
+    t
+}
+
+const LEN_CODE: [256]u8 = make_len_code()
+const DIST_CODE: [512]u8 = make_dist_code()
+
+fn dist_code(d1: usize) usize {
+    if d1 < 256 { return DIST_CODE[d1] as usize }
+    DIST_CODE[(256 +% (d1 >> 7)) & 511] as usize
+}
+
+// A code: its lengths and its codes, bit-reversed for LSB-first output.
+const Tree = struct {
+    len: [288]u8,
+    code: [288]u16,
+}
+
+fn empty_tree() Tree { Tree { len: [0u8] ** 288, code: [0u16] ** 288 } }
+
+fn reverse(code: u32, len: u32) u32 {
+    var c = code
+    var r: u32 = 0
+    for _ in 0u32..len {
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+    }
+    r
+}
+
+// The canonical codes of the first `n` lengths (RFC 1951 3.2.2).
+fn assign_codes(t: &mut Tree, n: usize) void {
+    var count: [16]u16 = [0u16] ** 16
+    for i in 0usize..n.min(288) {
+        count[(t.len[i] & 15) as usize] = count[(t.len[i] & 15) as usize] +% 1
+    }
+    count[0] = 0
+    var next: [16]u32 = [0u32] ** 16
+    var code: u32 = 0
+    for bits in 1usize..16usize {
+        code = (code +% (count[bits - 1] as u32)) << 1
+        next[bits] = code
+    }
+    for i in 0usize..n.min(288) {
+        let l = (t.len[i] & 15) as usize
+        if l != 0 {
+            t.code[i] = reverse(next[l], l.truncate(u32)).truncate(u16)
+            next[l] = next[l] +% 1
+        }
+    }
+}
+
+fn make_fixed_tree() Tree {
+    var t = empty_tree()
+    for i in 0usize..288usize {
+        var l: u8 = 8
+        if i >= 144 and i < 256 { l = 9 }
+        if i >= 256 and i < 280 { l = 7 }
+        t.len[i] = l
+    }
+    assign_codes(&mut t, 288)
+    t
+}
+
+fn make_fixed_dist() Tree {
+    var t = empty_tree()
+    for i in 0usize..30usize { t.len[i] = 5 }
+    assign_codes(&mut t, 30)
+    t
+}
+
+const FIXED_LIT: Tree = make_fixed_tree()
+const FIXED_DIST: Tree = make_fixed_dist()
+const CL_ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// -- Huffman lengths -------------------------------------------------------------
+
+// Code lengths (at most `max_bits`) for the first `n` (<= 288) frequencies
+// of `freq` into `t.len`: Moffat and Katajainen's in-place minimum-
+// redundancy construction over the used symbols sorted by frequency, then
+// miniz's length limiting.  At least two symbols get a length (RFC 1951
+// decoders need a distance code, and zlib forces two).
+fn build_lengths(t: &mut Tree, freq: &[288]u32, n: usize, max_bits: u32) void {
+    let n2 = n.min(288)
+    for i in 0usize..288usize { t.len[i] = 0 }
+    var syms: [288]u16 = [0u16] ** 288
+    var key: [288]u32 = [0u32] ** 288
+    var used: usize = 0
+    for i in 0usize..n2 {
+        if freq[i] != 0 and used < 288 {
+            syms[used] = i.truncate(u16)
+            key[used] = freq[i]
+            used = used + 1
+        }
+    }
+    // force two symbols (with weight 1, so they sort first)
+    if used == 0 {
+        syms[0] = 0
+        key[0] = 1
+        syms[1] = 1
+        key[1] = 1
+        used = 2
+    } else if used == 1 {
+        var other: u16 = 0
+        if syms[0] == 0 { other = 1 }
+        syms[1] = other
+        key[1] = 1
+        used = 2
+    }
+    // insertion sort by (frequency, symbol)
+    for i in 1usize..used.min(288) {
+        let ks = key[i]
+        let ss = syms[i]
+        var j = i
+        while j > 0 {
+            let k = key[(j - 1) % 288]
+            if k < ks or (k == ks and syms[(j - 1) % 288] < ss) { break }
+            key[j % 288] = k
+            syms[j % 288] = syms[(j - 1) % 288]
+            j = j - 1
+        }
+        key[j % 288] = ks
+        syms[j % 288] = ss
+    }
+    moffat(&mut key, used)
+    // count the lengths, clamped to max_bits
+    let mb = (max_bits as usize).clamp(1, 15)
+    var num: [16]u32 = [0u32] ** 16
+    for i in 0usize..used.min(288) {
+        let d = (key[i] as usize).min(mb) & 15
+        num[d] = num[d] +% 1
+    }
+    // miniz's tdefl_huffman_enforce_max_code_size: the Kraft sum of the
+    // clamped lengths (in units of 2^-mb) brought back to exactly 2^mb.
+    // Each pass lowers it by one, so this ends after fewer than `used`
+    // passes (the sum is at most `used` 2^mb).
+    var total: u64 = 0
+    for i in 1usize..16usize {
+        if i <= mb { total = total +% (num[i] as u64).shl_wrapping((mb -% i).truncate(u32)) }
+    }
+    let full = 1u64.shl_wrapping(mb.truncate(u32))
+    while total > full {
+        num[mb & 15] = num[mb & 15] -% 1
+        var i = mb -% 1
+        while i >= 1 and i < 16 {
+            if num[i] != 0 {
+                num[i] = num[i] -% 1
+                num[(i + 1) & 15] = num[(i + 1) & 15] +% 2
+                break
+            }
+            i = i -% 1
+        }
+        total = total -% 1
+    }
+    // the least frequent symbols get the longest codes
+    var at: usize = 0
+    var bits = mb
+    while bits >= 1 and bits < 16 {
+        var k = num[bits]
+        while k > 0 {
+            if at < used and at < 288 {
+                let sym = (syms[at] as usize) % 288
+                t.len[sym] = bits.truncate(u8)
+            }
+            at = at +% 1
+            k = k -% 1
+        }
+        bits = bits -% 1
+    }
+}
+
+// Moffat and Katajainen's in-place minimum-redundancy code (as miniz's
+// tdefl_calculate_minimum_redundancy): `a` holds the `n` (2..288) weights in
+// ascending order and receives the code lengths, in the same order.  The
+// indices it follows are always below `n` (root < next < n - 1, leaf < n,
+// parents above their children); `% 288` only shows them in range.
+fn moffat(a: &mut [288]u32, n: usize) void {
+    if n < 2 or n > 288 { return }
+    a[0] = a[0] +% a[1]
+    var root: usize = 0
+    var leaf: usize = 2
+    for next in 1usize..(n - 1) {
+        if leaf >= n or a[root % 288] < a[leaf % 288] {
+            a[next] = a[root % 288]
+            a[root % 288] = next.truncate(u32)
+            root = root +% 1
+        } else {
+            a[next] = a[leaf % 288]
+            leaf = leaf +% 1
+        }
+        if leaf >= n or (root < next and a[root % 288] < a[leaf % 288]) {
+            a[next] = a[next] +% a[root % 288]
+            a[root % 288] = next.truncate(u32)
+            root = root +% 1
+        } else {
+            a[next] = a[next] +% a[leaf % 288]
+            leaf = leaf +% 1
+        }
+    }
+    a[n - 2] = 0
+    var k = n - 2
+    while k > 0 {
+        k = k - 1
+        a[k] = a[(a[k] as usize) % 288] +% 1
+    }
+    // depths to lengths: `r` and `nx` are root + 1 and next + 1
+    var avbl: usize = 1
+    var used: usize = 0
+    var dpth: u32 = 0
+    var r: usize = n - 1
+    var nx: usize = n
+    while avbl > 0 and dpth <= 288 {
+        while r > 0 and a[(r - 1) % 288] == dpth {
+            used = used +% 1
+            r = r - 1
+        }
+        while avbl > used and nx > 0 {
+            nx = nx - 1
+            a[nx % 288] = dpth
+            avbl = avbl - 1
+        }
+        avbl = used *% 2
+        dpth = dpth +% 1
+        used = 0
+    }
+}
+
+// -- the encoder state ------------------------------------------------------------
+
+const DState = struct {
+    win: [65536]u8,
+    head: [32768]u16,
+    prev: [32768]u16,
+    // The block's symbols: a literal (dist 0) or a match (length - 3, dist).
+    sym_lit: [16384]u8,
+    sym_dist: [16384]u16,
+    sym_n: usize,
+    lit_freq: [288]u32,
+    dist_freq: [288]u32,
+    // Window positions: the next byte to encode, the bytes after it, the
+    // first byte of the current block and the bytes the block covers.
+    strstart: usize,
+    lookahead: usize,
+    block_start: usize,
+    block_bytes: usize,
+    // Lazy matching.
+    match_len: usize,
+    match_start: usize,
+    prev_len: usize,
+    prev_match: usize,
+    match_available: bool,
+    level: usize,
+    // Output: staging bytes and the bit buffer.
+    obuf: [16384]u8,
+    olen: usize,
+    bits: u64,
+    cnt: u32,
+    oom: bool,
+    // Work trees.
+    lt: Tree,
+    dt: Tree,
+    ct: Tree,
+}
+
+fn fresh(level: usize) DState {
+    DState {
+        win: [0u8] ** 65536,
+        head: [0u16] ** 32768,
+        prev: [0u16] ** 32768,
+        sym_lit: [0u8] ** 16384,
+        sym_dist: [0u16] ** 16384,
+        sym_n: 0,
+        lit_freq: [0u32] ** 288,
+        dist_freq: [0u32] ** 288,
+        strstart: 0,
+        lookahead: 0,
+        block_start: 0,
+        block_bytes: 0,
+        match_len: MIN_MATCH - 1,
+        match_start: 0,
+        prev_len: MIN_MATCH - 1,
+        prev_match: 0,
+        match_available: false,
+        level: level,
+        obuf: [0u8] ** 16384,
+        olen: 0,
+        bits: 0,
+        cnt: 0,
+        oom: false,
+        lt: empty_tree(),
+        dt: empty_tree(),
+        ct: empty_tree(),
+    }
+}
+
+// -- output -----------------------------------------------------------------------
+
+fn flush_obuf(st: &mut DState, out: &mut List(u8)) void {
+    if st.olen == 0 { return }
+    let n = st.olen.min(OBUF)
+    let data = st.obuf.slice(0, n) ?? return
+    match out.extend_from_slice(data) {
+        Ok(_) => {},
+        Err(_) => { st.oom = true },
+    }
+    st.olen = 0
+}
+
+fn put_byte(st: &mut DState, out: &mut List(u8), b: u8) void {
+    if st.olen >= OBUF { flush_obuf(st, out) }
+    let i = st.olen
+    if i < OBUF {
+        st.obuf[i] = b
+        st.olen = i + 1
+    }
+}
+
+// Sends the low `n` (<= 32) bits of `v`, LSB first.
+fn put_bits(st: &mut DState, out: &mut List(u8), v: u32, n: u32) void {
+    st.bits = st.bits | (v as u64).shl_wrapping(st.cnt)
+    st.cnt = st.cnt +% n
+    while st.cnt >= 8 {
+        let a0 = (st.bits & 255).truncate(u8)
+        put_byte(st, out, a0)
+        st.bits = st.bits >> 8
+        st.cnt = st.cnt -% 8
+    }
+}
+
+// Pads the bits to a byte boundary.
+fn align_bits(st: &mut DState, out: &mut List(u8)) void {
+    if st.cnt > 0 {
+        let a0 = (st.bits & 255).truncate(u8)
+        put_byte(st, out, a0)
+    }
+    st.bits = 0
+    st.cnt = 0
+}
+
+// -- blocks -----------------------------------------------------------------------
+
+fn tally_lit(st: &mut DState, b: u8) void {
+    let i = st.sym_n
+    if i < SYM_CAP {
+        st.sym_lit[i] = b
+        st.sym_dist[i] = 0
+        st.sym_n = i + 1
+    }
+    st.lit_freq[b as usize] = st.lit_freq[b as usize] +% 1
+    st.block_bytes = st.block_bytes +% 1
+}
+
+// A match of `len` (3..258) at distance `dist` (1..32768).
+fn tally_match(st: &mut DState, dist: usize, len: usize) void {
+    let l3 = (len -% MIN_MATCH) & 255
+    let i = st.sym_n
+    if i < SYM_CAP {
+        st.sym_lit[i] = l3.truncate(u8)
+        st.sym_dist[i] = dist.truncate(u16)
+        st.sym_n = i + 1
+    }
+    let lc = (LEN_CODE[l3] as usize) +% 257
+    if lc < 288 { st.lit_freq[lc] = st.lit_freq[lc] +% 1 }
+    let dc = dist_code(dist -% 1)
+    if dc < 288 { st.dist_freq[dc] = st.dist_freq[dc] +% 1 }
+    st.block_bytes = st.block_bytes +% len
+}
+
+fn block_full(st: &DState) bool { st.sym_n >= SYM_CAP }
+
+// The bits of the block's symbols under `lt` / `dt` (extra bits included).
+fn coded_bits(st: &DState, lt: &Tree, dt: &Tree) u64 {
+    var b: u64 = 0
+    for i in 0usize..256usize { b = b +% (st.lit_freq[i] as u64) *% (lt.len[i] as u64) }
+    b = b +% (lt.len[256] as u64)
+    for c in 0usize..29usize {
+        let f = st.lit_freq[257 + c] as u64
+        b = b +% f *% ((lt.len[257 + c] as u64) +% (inflate.LEN_EXTRA[c] as u64))
+    }
+    for c in 0usize..30usize {
+        let f = st.dist_freq[c] as u64
+        b = b +% f *% ((dt.len[c] as u64) +% (inflate.DIST_EXTRA[c] as u64))
+    }
+    b
+}
+
+// The code-length symbols of the dynamic header: (symbol, extra value)
+// pairs of the run-length encoded lit/len and distance lengths.
+const ClRun = struct {
+    sym: [320]u8,
+    extra: [320]u8,
+    n: usize,
+}
+
+fn cl_push(r: &mut ClRun, sym: u8, extra: u8) void {
+    let i = r.n
+    if i < 320 {
+        r.sym[i] = sym
+        r.extra[i] = extra
+        r.n = i + 1
+    }
+}
+
+fn cl_runs(lens: &[320]u8, total: usize) ClRun {
+    var r = ClRun { sym: [0u8] ** 320, extra: [0u8] ** 320, n: 0 }
+    var i: usize = 0
+    let t = total.min(320)
+    while i < t {
+        let v = lens[i]
+        var run: usize = 1
+        while i +% run < t and lens[(i +% run) % 320] == v and run < 138 { run = run +% 1 }
+        if v == 0 and run >= 3 {
+            if run <= 10 {
+                cl_push(&mut r, 17, (run -% 3).truncate(u8))
+            } else {
+                cl_push(&mut r, 18, (run -% 11).truncate(u8))
+            }
+            i = i +% run
+        } else {
+            cl_push(&mut r, v, 0)
+            i = i +% 1
+            var left = run -% 1
+            if v != 0 {
+                while left >= 3 {
+                    let k = left.min(6)
+                    cl_push(&mut r, 16, (k -% 3).truncate(u8))
+                    left = left -% k
+                    i = i +% k
+                }
+            }
+            while left > 0 {
+                cl_push(&mut r, v, 0)
+                left = left -% 1
+                i = i +% 1
+            }
+        }
+    }
+    r
+}
+
+fn cl_extra_bits(sym: u8) u32 {
+    if sym == 16 { return 2 }
+    if sym == 17 { return 3 }
+    if sym == 18 { return 7 }
+    0
+}
+
+fn send_symbols(st: &mut DState, out: &mut List(u8), lt: &Tree, dt: &Tree) void {
+    let n = st.sym_n.min(SYM_CAP)
+    for i in 0usize..n {
+        let d = st.sym_dist[i] as usize
+        let l = st.sym_lit[i] as usize
+        if d == 0 {
+            put_bits(st, out, lt.code[l] as u32, lt.len[l] as u32)
+        } else {
+            let lc = LEN_CODE[l] as usize
+            if lc < 29 {
+                put_bits(st, out, lt.code[257 + lc] as u32, lt.len[257 + lc] as u32)
+                let ex = inflate.LEN_EXTRA[lc] as u32
+                if ex > 0 {
+                    put_bits(
+                        st,
+                        out,
+                        (l -% ((inflate.LEN_BASE[lc] as usize) -% 3)).truncate(u32),
+                        ex,
+                    )
+                }
+            }
+            let d1 = d -% 1
+            let dc = dist_code(d1)
+            if dc < 30 {
+                put_bits(st, out, dt.code[dc] as u32, dt.len[dc] as u32)
+                let dex = inflate.DIST_EXTRA[dc] as u32
+                if dex > 0 {
+                    put_bits(
+                        st,
+                        out,
+                        (d1 -% ((inflate.DIST_BASE[dc] as usize) -% 1)).truncate(u32),
+                        dex,
+                    )
+                }
+            }
+        }
+    }
+    put_bits(st, out, lt.code[256] as u32, lt.len[256] as u32)
+}
+
+// Sends `len` bytes of the window from `start` as stored blocks.
+fn send_stored(st: &mut DState, out: &mut List(u8), start: usize, len: usize, last: bool) void {
+    var at = start
+    var left = len
+    loop {
+        let n = left.min(65535)
+        let fin = last and n == left
+        var h: u32 = 0
+        if fin { h = 1 }
+        put_bits(st, out, h, 3)
+        align_bits(st, out)
+        let n16 = n.truncate(u32) & 0xFFFF
+        put_bits(st, out, n16 | ((n16 ^ 0xFFFF) << 16), 32)
+        for k in 0usize..n {
+            let a0 = st.win[(at +% k) & WIN_MASK]
+            put_byte(st, out, a0)
+        }
+        at = at +% n
+        left = left -% n
+        if left == 0 { break }
+    }
+}
+
+// Ends the current block, choosing stored, fixed or dynamic codes by size.
+fn end_block(st: &mut DState, out: &mut List(u8), last: bool) void {
+    st.lit_freq[256] = 1
+    let start = st.block_start
+    let bytes = st.block_bytes
+    // stored: header, padding (at most 7 bits) and 4 length bytes per block
+    let chunks = (bytes / 65535) +% 1
+    let stored_bits = (bytes as u64) *% 8 +% (chunks as u64) *% 42
+    var choice: u8 = 0
+    var best = stored_bits
+    if st.level == 0 {
+        choice = 0
+    } else {
+        let fixed_bits = 3 +% coded_bits(st, &FIXED_LIT, &FIXED_DIST)
+        if fixed_bits < best {
+            best = fixed_bits
+            choice = 1
+        }
+        var lt = empty_tree()
+        var dt = empty_tree()
+        build_lengths(&mut lt, &st.lit_freq, 286, 15)
+        build_lengths(&mut dt, &st.dist_freq, 30, 15)
+        assign_codes(&mut lt, 286)
+        assign_codes(&mut dt, 30)
+        var nlit: usize = 286
+        while nlit > 257 and lt.len[(nlit - 1) % 288] == 0 { nlit = nlit - 1 }
+        var ndist: usize = 30
+        while ndist > 1 and dt.len[(ndist - 1) % 288] == 0 { ndist = ndist - 1 }
+        var lens: [320]u8 = [0u8] ** 320
+        for i in 0usize..nlit.min(286) { lens[i] = lt.len[i] }
+        for i in 0usize..ndist.min(30) { lens[(nlit +% i) % 320] = dt.len[i] }
+        let runs = cl_runs(&lens, nlit +% ndist)
+        var cfreq: [288]u32 = [0u32] ** 288
+        for i in 0usize..runs.n.min(320) {
+            let s = runs.sym[i] as usize
+            if s < 19 { cfreq[s] = cfreq[s] +% 1 }
+        }
+        var ct = empty_tree()
+        build_lengths(&mut ct, &cfreq, 19, 7)
+        assign_codes(&mut ct, 19)
+        var ncl: usize = 19
+        while ncl > 4 and ct.len[(CL_ORDER[(ncl - 1) % 19] as usize) % 288] == 0 { ncl = ncl - 1 }
+        var dyn_bits: u64 = 3 +% 14 +% 3 *% (ncl as u64)
+        for i in 0usize..runs.n.min(320) {
+            let s = runs.sym[i]
+            dyn_bits = dyn_bits +% (ct.len[s as usize] as u64) +% (cl_extra_bits(s) as u64)
+        }
+        dyn_bits = dyn_bits +% coded_bits(st, &lt, &dt)
+        if dyn_bits < best {
+            choice = 2
+            st.lt = lt
+            st.dt = dt
+            st.ct = ct
+            var h: u32 = 4
+            if last { h = 5 }
+            put_bits(st, out, h, 3)
+            put_bits(st, out, (nlit -% 257).truncate(u32), 5)
+            put_bits(st, out, (ndist -% 1).truncate(u32), 5)
+            put_bits(st, out, (ncl -% 4).truncate(u32), 4)
+            for i in 0usize..ncl.min(19) {
+                put_bits(st, out, ct.len[(CL_ORDER[i] as usize) % 288] as u32, 3)
+            }
+            for i in 0usize..runs.n.min(320) {
+                let s = runs.sym[i] as usize
+                put_bits(st, out, ct.code[s] as u32, ct.len[s] as u32)
+                let eb = cl_extra_bits(runs.sym[i])
+                if eb > 0 { put_bits(st, out, runs.extra[i] as u32, eb) }
+            }
+            send_symbols(st, out, &lt, &dt)
+        }
+    }
+    if choice == 0 {
+        send_stored(st, out, start, bytes, last)
+    } else if choice == 1 {
+        var h: u32 = 2
+        if last { h = 3 }
+        put_bits(st, out, h, 3)
+        send_symbols(st, out, &FIXED_LIT, &FIXED_DIST)
+    }
+    st.block_start = start +% bytes
+    st.block_bytes = 0
+    st.sym_n = 0
+    for i in 0usize..288usize {
+        st.lit_freq[i] = 0
+        st.dist_freq[i] = 0
+    }
+    flush_obuf(st, out)
+}
+
+// -- matching ---------------------------------------------------------------------
+
+fn hash_at(st: &DState, p: usize) usize {
+    let a = st.win[p & WIN_MASK] as usize
+    let b = st.win[(p +% 1) & WIN_MASK] as usize
+    let c = st.win[(p +% 2) & WIN_MASK] as usize
+    ((a << 10) ^ (b << 5) ^ c) & HASH_MASK
+}
+
+// Inserts the string at `p` (3 bytes available) and returns the previous
+// head of its chain (0: none; position 0 is never matched, as in zlib).
+fn insert(st: &mut DState, p: usize) usize {
+    let h = hash_at(st, p)
+    let old = st.head[h & HASH_MASK]
+    st.prev[p & WMASK] = old
+    st.head[h & HASH_MASK] = (p & WIN_MASK).truncate(u16)
+    old as usize
+}
+
+// zlib's longest_match: the longest match at `strstart` along the chain
+// from `cur`, longer than `st.prev_len`; sets `match_start`.
+fn longest_match(st: &mut DState, cur0: usize) usize {
+    let s = st.strstart
+    var chain = CHAIN[st.level % 10] as usize
+    let good = GOOD[st.level % 10] as usize
+    var nice = NICE[st.level % 10] as usize
+    if st.prev_len >= good { chain = chain >> 2 }
+    let look = st.lookahead
+    if nice > look { nice = look }
+    let max_len = look.min(MAX_MATCH)
+    var limit: usize = 0
+    if s > MAX_DIST { limit = s - MAX_DIST }
+    var best = st.prev_len
+    var cur = cur0
+    loop {
+        // cur < s always: chains hold earlier positions only
+        let m = cur
+        let ok = st.win[(m +% best) & WIN_MASK] == st.win[(s +% best) & WIN_MASK] and
+            st.win[(m +% best -% 1) & WIN_MASK] == st.win[(s +% best -% 1) & WIN_MASK] and
+            st.win[m & WIN_MASK] == st.win[s & WIN_MASK] and
+            st.win[(m +% 1) & WIN_MASK] == st.win[(s +% 1) & WIN_MASK]
+        if ok {
+            var len: usize = 2
+            while len < max_len and st.win[(m +% len) & WIN_MASK] == st.win[(s +% len) & WIN_MASK] {
+                len = len +% 1
+            }
+            if len > best {
+                st.match_start = m
+                best = len
+                if len >= nice { break }
+            }
+        }
+        cur = st.prev[cur & WMASK] as usize
+        if cur <= limit or cur >= s { break }
+        chain = chain -% 1
+        if chain == 0 { break }
+    }
+    best.min(look)
+}
+
+// Slides the window down by WSIZE (the current block is already sent).
+fn slide(st: &mut DState) void {
+    for i in 0usize..WSIZE {
+        st.win[i] = st.win[(i +% WSIZE) & WIN_MASK]
+    }
+    for i in 0usize..32768usize {
+        let h = st.head[i] as usize
+        if h >= WSIZE { st.head[i] = (h -% WSIZE).truncate(u16) } else { st.head[i] = 0 }
+        let p = st.prev[i] as usize
+        if p >= WSIZE { st.prev[i] = (p -% WSIZE).truncate(u16) } else { st.prev[i] = 0 }
+    }
+    st.strstart = st.strstart -% WSIZE
+    st.block_start = st.block_start -% WSIZE
+    st.match_start = st.match_start -% WSIZE
+    st.prev_match = st.prev_match -% WSIZE
+}
+
+// Encodes the window's lookahead: down to MIN_LOOKAHEAD bytes, or all of
+// it when `flushing`.  Ends blocks as they fill.
+fn compress_window(st: &mut DState, out: &mut List(u8), flushing: bool) void {
+    var keep = MIN_LOOKAHEAD
+    if flushing { keep = 0 }
+    if st.level == 0 {
+        let take = st.lookahead -% st.lookahead.min(keep)
+        st.strstart = st.strstart +% take
+        st.lookahead = st.lookahead -% take
+        st.block_bytes = st.block_bytes +% take
+        return
+    }
+    if st.level <= 3 {
+        fast(st, out, keep)
+    } else {
+        lazy(st, out, keep, flushing)
+    }
+}
+
+// Greedy matching (zlib's deflate_fast), levels 1-3.
+fn fast(st: &mut DState, out: &mut List(u8), keep: usize) void {
+    let max_insert = LAZY[st.level % 10] as usize
+    while st.lookahead > keep {
+        var head: usize = 0
+        if st.lookahead >= MIN_MATCH {
+            let a0 = st.strstart
+            head = insert(st, a0)
+        }
+        var mlen: usize = 0
+        if head != 0 and st.strstart -% head <= MAX_DIST {
+            st.prev_len = MIN_MATCH - 1
+            mlen = longest_match(st, head)
+        }
+        if mlen >= MIN_MATCH {
+            let a0 = st.strstart -% st.match_start
+            tally_match(st, a0, mlen)
+            st.lookahead = st.lookahead -% mlen
+            if mlen <= max_insert and st.lookahead >= MIN_MATCH {
+                var k = mlen -% 1
+                while k > 0 {
+                    st.strstart = st.strstart +% 1
+                    let a0 = st.strstart
+                    let _ = insert(st, a0)
+                    k = k -% 1
+                }
+                st.strstart = st.strstart +% 1
+            } else {
+                st.strstart = st.strstart +% mlen
+            }
+        } else {
+            let a0 = st.win[st.strstart & WIN_MASK]
+            tally_lit(st, a0)
+            st.lookahead = st.lookahead -% 1
+            st.strstart = st.strstart +% 1
+        }
+        if block_full(st) { end_block(st, out, false) }
+    }
+}
+
+// Lazy matching (zlib's deflate_slow), levels 4-9.
+fn lazy(st: &mut DState, out: &mut List(u8), keep: usize, flushing: bool) void {
+    let max_lazy = LAZY[st.level % 10] as usize
+    while st.lookahead > keep {
+        var head: usize = 0
+        if st.lookahead >= MIN_MATCH {
+            let a0 = st.strstart
+            head = insert(st, a0)
+        }
+        st.prev_len = st.match_len
+        st.prev_match = st.match_start
+        st.match_len = MIN_MATCH - 1
+        if head != 0 and st.prev_len < max_lazy and st.strstart -% head <= MAX_DIST {
+            let m = longest_match(st, head)
+            st.match_len = m
+            if m == MIN_MATCH and st.strstart -% st.match_start > TOO_FAR {
+                st.match_len = MIN_MATCH - 1
+            }
+        }
+        if st.prev_len >= MIN_MATCH and st.match_len <= st.prev_len {
+            let max_insert = st.strstart +% st.lookahead -% MIN_MATCH
+            let a0 = st.strstart -% 1 -% st.prev_match
+            let a1 = st.prev_len
+            tally_match(st, a0, a1)
+            st.lookahead = st.lookahead -% (st.prev_len -% 1)
+            var k = st.prev_len -% 2
+            while k > 0 {
+                st.strstart = st.strstart +% 1
+                if st.strstart <= max_insert {
+                    let a0 = st.strstart
+                    let _ = insert(st, a0)
+                }
+                k = k -% 1
+            }
+            st.match_available = false
+            st.match_len = MIN_MATCH - 1
+            st.strstart = st.strstart +% 1
+            if block_full(st) { end_block(st, out, false) }
+        } else if st.match_available {
+            let a0 = st.win[(st.strstart -% 1) & WIN_MASK]
+            tally_lit(st, a0)
+            st.strstart = st.strstart +% 1
+            st.lookahead = st.lookahead -% 1
+            if block_full(st) { end_block(st, out, false) }
+        } else {
+            st.match_available = true
+            st.strstart = st.strstart +% 1
+            st.lookahead = st.lookahead -% 1
+        }
+    }
+    if flushing and st.match_available {
+        let a0 = st.win[(st.strstart -% 1) & WIN_MASK]
+        tally_lit(st, a0)
+        st.match_available = false
+        if block_full(st) { end_block(st, out, false) }
+    }
+}
+
+// An upper bound of the bytes encoding `n` more input bytes can emit.
+fn bound(n: usize) ?usize {
+    let blocks = (n / 8192).checked_add(4) ?? return None
+    let extra = blocks.checked_mul(6) ?? return None
+    let a = n.checked_add(extra) ?? return None
+    a.checked_add(64)
+}
+
+// Room in `out` for everything `n` more input bytes and the buffered ones
+// can emit, so the encoding itself never fails.
+fn reserve_for(st: &DState, out: &mut List(u8), n: usize) AllocError!void {
+    let need = held(st).checked_add(n) ?? return Err(OOM)
+    let room = bound(need) ?? return Err(OOM)
+    out.reserve(room)
+}
+
+// The input still held in the window (not yet in a sent block).
+fn held(st: &DState) usize {
+    (st.strstart -% st.block_start) +% st.lookahead
+}
+
+fn absorb(st: &mut DState, out: &mut List(u8), input: []u8) void {
+    var rest = input
+    while rest.len > 0 {
+        var end = st.strstart +% st.lookahead
+        if end >= WIN {
+            // the window is full: send the block, then slide
+            // (a pending lazy literal stays pending: the block ends before it)
+            compress_window(st, out, false)
+            end_block(st, out, false)
+            slide(st)
+            end = st.strstart +% st.lookahead
+        }
+        let room = WIN -% end.min(WIN)
+        let n = room.min(rest.len)
+        let chunk = rest.slice(0, n) ?? return
+        for k in 0usize..chunk.len {
+            st.win[(end +% k) & WIN_MASK] = chunk[k]
+        }
+        st.lookahead = st.lookahead +% n
+        rest = rest.slice(n, rest.len) ?? return
+        compress_window(st, out, false)
+    }
+}
+
+// -- the encoder ------------------------------------------------------------------
+
+/// A streaming DEFLATE encoder.  Linear: it owns its allocation (the
+/// 64 KiB window, the hash head and chain tables and the block buffer,
+/// about 260 KiB) from the allocator it was made with (`c.alloc`,
+/// read-only), released by `finish` or `deinit`.
+pub const Deflater = linear struct {
+    st: mem.Box(DState),
+    /// The allocator the encoder's memory came from.
+    pub alloc: Allocator,
+
+    /// `deinit` releases a `Deflater`, so a container may dispose of it.
+    pub const DISPOSABLE = true
+
+    /// An encoder at `level`: 0 stores, 1-3 match greedily, 4-9 lazily
+    /// (6 is zlib's default).
+    pub fn init(alloc: Allocator, level: Range(u8, 0, 10)) AllocError!Deflater {
+        let b = mem.Box(DState).new(alloc, fresh(level as usize))?
+        Ok(Deflater { st: b, alloc: alloc })
+    }
+
+    /// Encodes `input`, appending finished blocks to `out` (grown through
+    /// the allocator it stores); up to 64 KiB of input may stay buffered
+    /// until a later `write`, `flush` or `finish`.  The input is taken in
+    /// pieces of 32 KiB, each after reserving room for all the output it
+    /// can cause, so `out` grows with the output, not the input.  On `Err`
+    /// a part of `input` may have been taken, so the stream cannot go on:
+    /// later calls fail too, and the encoder is released with `deinit`
+    /// (decisions D-364).
+    pub fn write(self: &mut Self, input: []u8, out: &mut List(u8)) AllocError!void {
+        let st = self.st.get_mut()
+        if st.oom { return Err(OOM) }
+        var rest = input
+        while rest.len > 0 {
+            let n = rest.len.min(WSIZE)
+            let piece = rest.slice(0, n) ?? return Err(OOM)
+            match reserve_for(st, out, n) {
+                Ok(_) => {},
+                Err(e) => {
+                    st.oom = true
+                    return Err(e)
+                },
+            }
+            absorb(st, out, piece)
+            if st.oom { return Err(OOM) }
+            rest = rest.slice(n, rest.len) ?? return Err(OOM)
+        }
+        Ok({})
+    }
+
+    /// Encodes everything buffered and ends with an empty stored block
+    /// (zlib's sync flush), so a reader can decode all input so far.
+    /// On `Err` nothing changed.
+    pub fn flush(self: &mut Self, out: &mut List(u8)) AllocError!void {
+        let st = self.st.get_mut()
+        if st.oom { return Err(OOM) }
+        reserve_for(st, out, 0)?
+        compress_window(st, out, true)
+        end_block(st, out, false)
+        put_bits(st, out, 0, 3)
+        align_bits(st, out)
+        put_bits(st, out, 0xFFFF0000, 32)
+        flush_obuf(st, out)
+        if st.oom { return Err(OOM) }
+        Ok({})
+    }
+
+    /// Encodes everything buffered as the final block and releases the
+    /// encoder.  On `Err` (`out` cannot grow) the encoder comes back
+    /// unchanged with the error (spec 4.7).
+    pub fn finish(self: Self, out: &mut List(u8)) (AllocError, Self)!void {
+        var me = self
+        let st = me.st.get_mut()
+        if st.oom { return Err((OOM, me)) }
+        match reserve_for(st, out, 0) {
+            Ok(_) => {},
+            Err(e) => return Err((e, me)),
+        }
+        compress_window(st, out, true)
+        end_block(st, out, true)
+        align_bits(st, out)
+        flush_obuf(st, out)
+        // the room was reserved, so this does not happen; if it did, the
+        // encoder comes back (its output is incomplete)
+        if st.oom { return Err((OOM, me)) }
+        me.deinit()
+        Ok({})
+    }
+
+    /// The level the encoder was made with (0-9).
+    pub fn level(self: &Self) usize { self.st.get().level }
+
+    /// Releases the encoder's memory (its buffered input is lost).
+    pub fn deinit(self: Self) void {
+        let Deflater { st, alloc: _ } = self
+        st.deinit()
+    }
+}
+
+/// Encodes `data` as one raw DEFLATE stream at `level`, appending it to
+/// `out`; the encoder's state comes from `alloc`.
+pub fn compress(
+    alloc: Allocator,
+    data: []u8,
+    level: Range(u8, 0, 10),
+    out: &mut List(u8),
+) AllocError!void {
+    var d = Deflater.init(alloc, level)?
+    match d.write(data, out) {
+        Ok(_) => {},
+        Err(e) => {
+            d.deinit()
+            return Err(e)
+        },
+    }
+    match d.finish(out) {
+        Ok(_) => Ok({}),
+        Err((e, back)) => {
+            back.deinit()
+            Err(e)
+        },
+    }
+}
+
+// -- tests ------------------------------------------------------------------------
+
+fn round_trip(alloc: Allocator, data: []u8, level: Range(u8, 0, 10)) bool {
+    var z = List(u8).init(alloc)
+    var back = List(u8).init(alloc)
+    let ok = match compress(alloc, data, level, &mut z) {
+        Ok(_) => match inflate.decompress(z.as_slice(), &mut back, data.len) {
+            Ok(n) => n == z.len() and mem.eql(u8, back.as_slice(), data),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+    z.deinit()
+    back.deinit()
+    ok
+}
+
+test "deflate tables" {
+    testing.expect(
+        LEN_CODE[0] == 0 and LEN_CODE[8] == 8 and LEN_CODE[254] == 27 and LEN_CODE[255] == 28,
+    )?
+    testing.expect(
+        dist_code(0) == 0 and dist_code(4) == 4 and dist_code(32767) == 29 and dist_code(256) == 16,
+    )?
+    testing.expect(FIXED_LIT.len[0] == 8 and FIXED_LIT.len[144] == 9 and FIXED_LIT.len[256] == 7)?
+    // the fixed code of literal 0 is 00110000, sent LSB first
+    testing.expect(FIXED_LIT.code[0] == 0x0C)?
+}
+
+test "deflate round trips" (alloc: Allocator) {
+    let text = "Linear values are consumed exactly once. Linear values are consumed exactly once!"
+    var all_ok = true
+    for lv in 0u8..10u8 {
+        let level: Range(u8, 0, 10) = lv % 10
+        all_ok = all_ok and round_trip(alloc, text, level) and round_trip(alloc, "", level)
+    }
+    testing.expect(all_ok)?
+}

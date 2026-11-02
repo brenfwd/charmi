@@ -1,0 +1,122 @@
+// std.compress.adler32: the Adler-32 checksum of zlib streams (RFC 1950
+// section 8.2; phase 6e, decisions D-361..D-367).
+//
+// The streaming shape of 5g's hashers (`init`, `update`, `finish(&Self)`,
+// `DIGEST_LEN`, `io.Writer`), a one-shot `adler32(data)` and zlib's running
+// `adler32_update(a, data)`.  The modulo is deferred over chunks of NMAX =
+// 5552 bytes, the most for which the sums cannot exceed 2^32 - 1; the `min`
+// in the inner loop never clips (its bound is the largest value the sum can
+// reach in a chunk), it only lets the range analysis prove each `+` (spec
+// 5.2).  Pure safe Charmi: it evaluates at compile time.
+
+import std.io
+import std.testing
+
+// The largest prime below 2^16.
+const BASE: u64 = 65521
+// The longest run of bytes for which `b` stays below 2^32 (zlib's NMAX):
+// 255 n (n + 1) / 2 + (n + 1) (BASE - 1) <= 2^32 - 1.
+const NMAX: usize = 5552
+// The largest values `a` and `b` reach within one chunk of NMAX bytes:
+// a <= BASE - 1 + 255 NMAX and b <= the bound above.
+const A_MAX: u64 = 1481280
+const B_MAX: u64 = 4294690200
+
+/// The running Adler-32 state: free plain data (copyable), no heap.
+pub const Adler32 = @satisfies(io.Writer) struct {
+    state: u32,
+
+    /// The checksum length in bytes.
+    pub const DIGEST_LEN: usize = 4
+
+    /// A fresh checksum (of the empty input, 1).
+    pub fn init() Adler32 { Adler32 { state: 1 } }
+
+    /// Folds `data` in.  Any split of the input gives the same checksum.
+    /// A state whose halves are not below 65521 (not one `update` makes) is
+    /// first reduced modulo 65521, as zlib does, so even an empty slice
+    /// changes it; for any other state an empty slice is a no-op.
+    pub fn update(self: &mut Self, data: []u8) void {
+        var a: u64 = ((self.state & 0xFFFF) as u64) % BASE
+        var b: u64 = ((self.state >> 16) as u64) % BASE
+        var rest = data
+        while rest.len > 0 {
+            let n = rest.len.min(NMAX)
+            let chunk = rest.slice(0, n) ?? return
+            // a, b < BASE here (reduced above and after each chunk), so
+            // neither bound below is ever reached.
+            var sa = a.min(BASE - 1)
+            var sb = b.min(BASE - 1)
+            for x in chunk {
+                sa = (sa + (x as u64)).min(A_MAX)
+                sb = (sb + sa).min(B_MAX)
+            }
+            a = sa % BASE
+            b = sb % BASE
+            rest = rest.slice(n, rest.len) ?? return
+        }
+        self.state = ((b << 16) | a).truncate(u32)
+    }
+
+    /// The Adler-32 of everything folded in so far; the state is unchanged.
+    pub fn finish(self: &Self) u32 { self.state }
+
+    /// `write` folds `buf` in and returns its length.
+    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
+        self.update(buf)
+        Ok(buf.len)
+    }
+
+    /// `flush` does nothing.
+    pub fn flush(self: &mut Self) io.IoError!void { Ok({}) }
+}
+
+/// The Adler-32 of `data`.
+pub fn adler32(data: []u8) u32 {
+    adler32_update(1, data)
+}
+
+/// zlib-style running checksum: `adler32_update(adler32(a), b) ==
+/// adler32(a ++ b)`, and `adler32_update(1, x) == adler32(x)`.
+pub fn adler32_update(adler: u32, data: []u8) u32 {
+    var c = Adler32 { state: adler }
+    c.update(data)
+    c.finish()
+}
+
+const WIKIPEDIA = adler32("Wikipedia")
+
+test "adler32 known answers" {
+    testing.expect(adler32("") == 1)?
+    testing.expect(adler32("Wikipedia") == 0x11E60398)?
+    testing.expect(WIKIPEDIA == 0x11E60398)?
+    testing.expect(adler32("a") == 0x00620062)?
+    testing.expect(adler32("abc") == 0x024d0127)?
+    var c = Adler32.init()
+    c.update("Wiki")
+    c.update("")
+    c.update("pedia")
+    testing.expect(c.finish() == 0x11E60398)?
+    testing.expect(adler32_update(adler32("Wiki"), "pedia") == 0x11E60398)?
+    // non-canonical starting states reduce as zlib's do:
+    // zlib.adler32(b"abc", 0xFFF1FFF1), (b"abc", 0xFFFFFFFF), (b"", 0xFFFFFFFF)
+    testing.expect(adler32_update(0xFFF1FFF1, "abc") == 0x024a0126)?
+    testing.expect(adler32_update(0xFFFFFFFF, "abc") == 0x02820134)?
+    testing.expect(adler32_update(0xFFFFFFFF, "") == 0x000e000e)?
+}
+
+test "adler32 across the NMAX chunk edge" {
+    // 6000 bytes of 0xff: the deferred modulo runs at 5552 and at the end.
+    var big: [6000]u8 = [0xffu8] ** 6000
+    let whole = adler32(&big)
+    var c = Adler32.init()
+    for i in 0usize..6000usize {
+        let one = big.slice(i, i +% 1) ?? return Err(testing.fail("slice"))
+        c.update(one)
+    }
+    testing.expect(c.finish() == whole)?
+    // zlib.adler32(b"\xff" * 6000)
+    testing.expect(whole == 0xa49759ea)?
+    big[0] = 0
+    testing.expect(adler32(&big) != whole)?
+}

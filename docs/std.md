@@ -271,3 +271,57 @@ The locks sleep on Linux futexes (std.sys's `futex_wait` / `futex_wake`);
 the process allocator behind `env.allocator()` is guarded by a lock, so
 every thread may allocate from it.  See examples/37_threads.charmi and
 examples/38_sync_channel.charmi.
+
+## Compression (phase 6e)
+
+`std.compress` reads and writes DEFLATE data in the zlib and gzip formats
+(decisions D-361..D-367).  It is written in safe Charmi -- no C library --
+so decoding hostile input cannot crash, and the bytes are the same on every
+platform.
+
+```
+import std.compress.zlib
+import std.compress.inflate
+
+var z = List(u8).init(alloc)
+errdefer z.deinit()
+zlib.compress(alloc, data, 6, &mut z)?            // level 0..9: a Range(u8, 0, 10)
+var back = List(u8).init(alloc)
+errdefer back.deinit()
+zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes out
+```
+
+* `zlib`, `gzip` and the raw `deflate` / `inflate` modules each have a
+  one-shot `compress(alloc, data, level, out)` / `decompress(data, out,
+  limit)` that appends to a `List(u8)`.  On an error `out` is left as it
+  was.  `gzip.decompress` decodes every member of a file.
+* `limit` is the most output the data may produce; more is
+  `InflateError.LimitExceeded`.  Pass a message's declared length, so a
+  "zip bomb" cannot make you allocate more than that.
+* Every failure is an `InflateError` value: `Truncated`, `BadBlockType`,
+  `BadStoredLength`, `BadCodeLengths`, `BadSymbol`, `BadDistance`,
+  `BadHeader`, `ChecksumMismatch`, `LimitExceeded`, `OutOfMemory`.
+* For data that arrives in pieces, `inflate.Inflater.init_format(alloc,
+  inflate.Format.Zlib)?` and `d.feed(piece, &mut out, limit)?` give a `Progress` (bytes
+  consumed, `Done` or `NeedInput`); `deflate.Deflater.init(alloc, level)?`
+  has `write`, `flush` (everything so far becomes decodable) and `finish`,
+  which hands the encoder back if `out` cannot grow.  Both are linear:
+  release them with `deinit()` (an `errdefer d.deinit()` covers `?`).
+* `zlib.ZlibReader.init(dyn io.Reader(&mut file), zlib.decoder(alloc)?)`
+  is an `io.Reader` of the decompressed data and `zlib.ZlibWriter.init(dyn
+  io.Writer(&mut file), deflate.Deflater.init(alloc, 6)?)` an `io.Writer`
+  that compresses (`close()` ends the stream).  Their errors are
+  `IoError`s: a cut-off stream is `EndOfStream`, corrupt data `Os(EINVAL)`,
+  and an error is final.  The reader reads `inner` to its end: a zlib
+  stream must end there (more bytes are `Os(EINVAL)`), a gzip decoder
+  (`inflate.Inflater.init_format(alloc, inflate.Format.Gzip)?`) reads every
+  member, and a raw decoder stops at the stream's end (D-367).
+  Read a `ZlibReader` with `io.read_to_end(zlib.ZlibReader, &mut r, &mut
+  out)` rather than through a `dyn io.Reader`, which the recursion check
+  refuses (P006).
+* `adler32.adler32(data)` (and the streaming `Adler32`) is zlib's
+  checksum; gzip's CRC-32 is `std.hash.crc32`.  Both run at compile time
+  too.
+
+See examples/39_compress.charmi.
+

@@ -1,0 +1,199 @@
+// std.compress.zlib's ZlibReader at the ends of its input (phase 6e review,
+// decisions D-363, D-365, D-367): a decoding error is final and drops the
+// output of the failing step (a bad Adler-32 never hands out its bytes as
+// `Ok`, also when earlier reads returned data); a gzip decoder reads every
+// member and skips zero padding, as gzip.decompress does; a zlib stream
+// with bytes after it is an error, as zlib.decompress's `BadHeader`; a raw
+// stream ends at its last block; a truncated stream is `EndOfStream`, also
+// final.  Also through the generic `io.read_to_end` instance.
+// expect-output:
+// bad Adler-32: 0 bytes, then err 22, err 22, err 22
+// bad Adler-32, 3000 bytes in 7-byte reads: 2832 bytes, then err 22, err 22, err 22
+// gzip two members: 26 bytes, then eof, eof, eof
+// gzip two members + padding: 26 bytes, then eof, eof, eof
+// gzip padding then garbage: 26 bytes, then err 22, err 22, err 22
+// gzip members by read_to_end: 26 "first member;second member"
+// zlib + garbage: 5 bytes, then err 22, err 22, err 22
+// zlib + garbage by read_to_end: Err
+// zlib exact: 5 bytes, then eof, eof, eof
+// raw + tail: 5 bytes, then eof, eof, eof
+// truncated zlib: 11 bytes, then EndOfStream, EndOfStream, EndOfStream
+// adler32_update of non-canonical states: 024a0126 02820134 000e000e (comptime 02820134)
+// live allocations: 0
+
+import std.collections.List
+import std.compress.adler32
+import std.compress.deflate
+import std.compress.gzip
+import std.compress.inflate
+import std.compress.zlib
+import std.io
+import std.mem
+import std.str.fmt
+
+// A reader over an inline copy of up to 600 bytes, `step` bytes per call
+// (it keeps no reference, decisions D-366).
+const Src = @satisfies(io.Reader) struct {
+    data: [600]u8,
+    len: usize,
+    pos: usize,
+    step: usize,
+
+    pub fn of(src: []u8, step: usize) Src {
+        var r = Src { data: [0u8] ** 600, len: src.len.min(600), pos: 0, step: step }
+        for i in 0usize..r.len.min(600) {
+            if i < src.len { r.data[i] = src[i] }
+        }
+        r
+    }
+
+    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
+        var n: usize = 0
+        while n < buf.len and n < self.step and self.pos < self.len and self.pos < 600 {
+            buf[n] = self.data[self.pos]
+            n = n + 1
+            self.pos = self.pos + 1
+        }
+        Ok(n)
+    }
+}
+
+fn result(w: dyn io.Writer, r: io.IoError!usize) !void {
+    match r {
+        Ok(0) => w.print("eof")?,
+        Ok(n) => fmt("ok {}", n).write_to(w)?,
+        Err(io.IoError.EndOfStream) => w.print("EndOfStream")?,
+        Err(io.IoError.Os(e)) => fmt("err {}", e).write_to(w)?,
+        Err(_) => w.print("err")?,
+    }
+    Ok({})
+}
+
+// Reads 100 bytes at a time until the first `Ok(0)` or `Err`, then prints
+// the bytes read and that result and the next two.
+fn trace(src: Src, inf: inflate.Inflater, w: dyn io.Writer, label: []u8) !void {
+    var s = src
+    var r = zlib.ZlibReader.init(dyn io.Reader(&mut s), inf)
+    errdefer r.deinit()
+    var buf: [100]u8 = [0u8] ** 100
+    var got: usize = 0
+    var last: io.IoError!usize = Ok(0)
+    for _ in 0usize..1000usize {
+        last = r.read(&mut buf)
+        match last {
+            Ok(0) => break,
+            Ok(n) => { got = got +% n },
+            Err(_) => break,
+        }
+    }
+    fmt("{}: {} bytes, then ", label, got).write_to(w)?
+    result(w, last)?
+    w.print(", ")?
+    result(w, r.read(&mut buf))?
+    w.print(", ")?
+    result(w, r.read(&mut buf))?
+    w.print("\n")?
+    r.deinit()
+    Ok({})
+}
+
+// zlib.adler32(b"abc", 0xFFFFFFFF), reduced modulo 65521 first as zlib does
+const ODD = adler32.adler32_update(0xFFFFFFFF, "abc")
+
+fn gz(a: mem.Allocator) !inflate.Inflater {
+    Ok(inflate.Inflater.init_format(a, inflate.Format.Gzip)?)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let a = env.allocator()
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+
+    // a flipped Adler-32: nothing decoded is handed out after the error
+    zlib.compress(a, "hello, world", 6, &mut z)?
+    var bad = Src.of(z.as_slice(), 64)
+    let last = bad.len -% 1
+    if last < 600 { bad.data[last] = bad.data[last] ^ 1 }
+    trace(bad, zlib.decoder(a)?, w, "bad Adler-32")?
+
+    // the same with output already returned before the trailer arrives
+    var big = List(u8).init(a)
+    errdefer big.deinit()
+    for i in 0usize..3000usize { big.push((i % 251).truncate(u8))? }
+    z.clear()
+    zlib.compress(a, big.as_slice(), 6, &mut z)?
+    big.deinit()
+    var bad2 = Src.of(z.as_slice(), 7)
+    let last2 = bad2.len -% 1
+    if last2 < 600 { bad2.data[last2] = bad2.data[last2] ^ 1 }
+    trace(bad2, zlib.decoder(a)?, w, "bad Adler-32, 3000 bytes in 7-byte reads")?
+
+    // two gzip members, with and without zero padding, then garbage
+    z.clear()
+    gzip.compress(a, "first member;", 6, &mut z)?
+    gzip.compress(a, "second member", 6, &mut z)?
+    trace(Src.of(z.as_slice(), 600), gz(a)?, w, "gzip two members")?
+    let zeros: [4]u8 = [0, 0, 0, 0]
+    z.extend_from_slice(&zeros)?
+    trace(Src.of(z.as_slice(), 3), gz(a)?, w, "gzip two members + padding")?
+    z.push(0x1f)?
+    trace(Src.of(z.as_slice(), 600), gz(a)?, w, "gzip padding then garbage")?
+    z.truncate(z.len() -% 5)
+    var gs = Src.of(z.as_slice(), 5)
+    var gr = zlib.ZlibReader.init(dyn io.Reader(&mut gs), gz(a)?)
+    errdefer gr.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    let n = io.read_to_end(zlib.ZlibReader, &mut gr, &mut out)?
+    gr.deinit()
+    fmt("gzip members by read_to_end: {} \"{}\"\n", n, out.as_slice()).write_to(w)?
+
+    // zlib wants exactly one stream
+    z.clear()
+    zlib.compress(a, "hello", 6, &mut z)?
+    let exact = Src.of(z.as_slice(), 600)
+    z.extend_from_slice("GARBAGE")?
+    trace(Src.of(z.as_slice(), 600), zlib.decoder(a)?, w, "zlib + garbage")?
+    var ts = Src.of(z.as_slice(), 600)
+    var tr = zlib.ZlibReader.init(dyn io.Reader(&mut ts), zlib.decoder(a)?)
+    errdefer tr.deinit()
+    out.clear()
+    let rt = io.read_to_end(zlib.ZlibReader, &mut tr, &mut out)
+    tr.deinit()
+    w.print(
+        if rt.is_ok() {
+            "zlib + garbage by read_to_end: Ok\n"
+        } else {
+            "zlib + garbage by read_to_end: Err\n"
+        },
+    )?
+    out.deinit()
+    trace(exact, zlib.decoder(a)?, w, "zlib exact")?
+
+    // a raw stream ends at its last block; what follows is not read as data
+    z.clear()
+    deflate.compress(a, "hello", 6, &mut z)?
+    z.extend_from_slice("tail")?
+    trace(Src.of(z.as_slice(), 600), inflate.Inflater.init(a)?, w, "raw + tail")?
+
+    // a truncated stream
+    z.clear()
+    zlib.compress(a, "hello, world", 6, &mut z)?
+    let short = z.as_slice().slice(0, z.len() -% 6) ?? ""
+    trace(Src.of(short, 600), zlib.decoder(a)?, w, "truncated zlib")?
+
+    z.deinit()
+    fmt(
+        "adler32_update of non-canonical states: {:08x} {:08x} {:08x} (comptime {:08x})\n",
+        adler32.adler32_update(0xFFF1FFF1, "abc"),
+        adler32.adler32_update(0xFFFFFFFF, "abc"),
+        adler32.adler32_update(0xFFFFFFFF, ""),
+        ODD,
+    ).write_to(w)?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}

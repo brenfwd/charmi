@@ -2,7 +2,9 @@
 definition, hover and references across the modules of a package,
 completion of module paths and item names after ``import``, diagnostics
 of modules that are not the entry module, and open documents seen by the
-documents that import them (overlay)."""
+documents that import them (overlay).  Phase 6e: std.compress's docs on
+hover, completion of its five modules after ``import std.compress.`` and
+no diagnostics for its files (``CompressFeatureTest``)."""
 
 from __future__ import annotations
 
@@ -13,7 +15,9 @@ import textwrap
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import LspClient, find
+from tests.lsp.lsp_client import LspClient, find, uri_for
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 FILES = {
     "charmi.toml": '[package]\nname = "lspdemo"\n',
@@ -447,6 +451,84 @@ class EmbedGlobTest(unittest.TestCase):
         self.assertEqual(watchers, [{"globPattern": self.tmp + "/**"},
                                     {"globPattern": os.path.join(self.tmp, "plain.txt")}])
         self.assertEqual(c.shutdown_and_exit(), 0)
+
+
+COMPRESS_PROGRAM = """\
+import std.collections.List
+import std.compress.zlib
+import std.heap
+
+pub fn main() i32 {
+    var out = List(u8).init(heap.page())
+    let r = zlib.decompress("", &mut out, 10)
+    out.deinit()
+    match r {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+"""
+
+
+def hover_text(result) -> str:
+    if result is None:
+        return ""
+    contents = result["contents"]
+    if isinstance(contents, dict):
+        return contents.get("value", "")
+    return str(contents)
+
+
+class CompressFeatureTest(unittest.TestCase):
+    """Phase 6e (decisions D-361..D-366): hover on `zlib.decompress` shows its
+    `///` docs, completion after `import std.compress.` lists the five
+    modules, and opening any std/compress file publishes no diagnostics."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("compress_demo.charmi")
+        cls.diags = cls.c.open(cls.uri, COMPRESS_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_shows_docs(self):
+        line, ch = find(COMPRESS_PROGRAM, "zlib.decompress", 0, 6)
+        h = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+        self.assertIn("decompress", h)
+        self.assertIn("Decodes the zlib stream", h)
+        line, ch = find(COMPRESS_PROGRAM, "zlib.decompress", 0, 6)
+        r = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
+        self.assertEqual(len(r), 1, r)
+        self.assertTrue(r[0]["uri"].endswith("/std/compress/zlib.charmi"), r)
+
+    def test_completion_lists_the_five_modules(self):
+        text = COMPRESS_PROGRAM.replace("import std.compress.zlib\n", "import std.compress.\n")
+        self.c.change(self.uri, 10, [{"text": text}])
+        self.c.diagnostics_for(self.uri, 10)
+        try:
+            line, ch = find(text, "import std.compress.", 0, len("import std.compress."))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            labels = sorted(i["label"] for i in r["items"] if i["label"] != "*")
+            for m in ("adler32", "deflate", "gzip", "inflate", "zlib"):
+                self.assertIn(m, labels)
+        finally:
+            self.c.change(self.uri, 11, [{"text": COMPRESS_PROGRAM}])
+            self.c.diagnostics_for(self.uri, 11)
+
+    def test_opening_std_compress_files(self):
+        for rel in ("std/compress.charmi", "std/compress/inflate.charmi", "std/compress/deflate.charmi",
+                    "std/compress/zlib.charmi", "std/compress/gzip.charmi", "std/compress/adler32.charmi"):
+            path = os.path.join(ROOT, rel)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(self.c.open("file://" + path, text), [], rel)
 
 
 if __name__ == "__main__":

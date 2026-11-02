@@ -1,0 +1,1152 @@
+// std.compress.inflate: the DEFLATE decoder (RFC 1951), streaming, with
+// the zlib (RFC 1950) and gzip (RFC 1952) containers (phase 6e, decisions
+// D-361..D-367).
+//
+// Pure safe Charmi: no `extern`, no `unsafe`, no recursion.  The decoder is
+// a state machine over a 64-bit bit buffer; each step either consumes input
+// or produces output, and every step is atomic (it pulls the bytes it needs
+// first and changes nothing when they are not there yet), so any split of
+// the input gives the same output.  Huffman codes are decoded through a
+// 1024-entry table of the codes up to 10 bits and, for longer codes,
+// RFC 1951's canonical counts (at most 15 steps).  Output goes through a
+// 32 KiB window (the distance limit) in the decoder's allocation and is
+// appended to the caller's `List(u8)`.
+
+import std.collections.List
+import std.compress.adler32
+import std.hash.crc32
+import std.heap
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+/// What decoding can fail with (decisions D-363).  The raw decoder never
+/// gives `BadHeader` or `ChecksumMismatch`; the zlib and gzip containers
+/// do.  An error is final: later `feed` calls return it again.
+pub const InflateError = enum {
+    /// The input ended inside the stream (one-shot decoders only).
+    Truncated,
+    /// A block of the reserved type 3.
+    BadBlockType,
+    /// A stored block whose length and its complement disagree.
+    BadStoredLength,
+    /// A dynamic block's code lengths do not form a valid code.
+    BadCodeLengths,
+    /// A literal/length code that is not in the block's code.
+    BadSymbol,
+    /// A distance code that is invalid or reaches before the output.
+    BadDistance,
+    /// A zlib or gzip header that is malformed or unsupported, or data
+    /// after the end of a zlib stream.
+    BadHeader,
+    /// The Adler-32, CRC-32, ISIZE or header CRC does not match.
+    ChecksumMismatch,
+    /// The stream would produce more than `limit` bytes.
+    LimitExceeded,
+    /// The output list could not grow.
+    OutOfMemory,
+}
+
+/// Where a `feed` stopped.
+pub const Status = enum {
+    /// The stream (or, for gzip, one member) is complete.
+    Done,
+    /// All the input was consumed; the stream continues.
+    NeedInput,
+}
+
+/// What one `feed` did: the input bytes it consumed and where it stopped.
+pub const Progress = struct {
+    /// Bytes of the input consumed (all of them unless `Done`).
+    pub consumed: usize,
+    /// `Done` or `NeedInput`.
+    pub status: Status,
+
+    /// True when the stream (or gzip member) is complete.
+    pub fn is_done(self: &Self) bool {
+        match self.status {
+            Status.Done => true,
+            Status.NeedInput => false,
+        }
+    }
+}
+
+/// The container around the DEFLATE data.
+pub const Format = enum {
+    /// Bare RFC 1951 data.
+    Raw,
+    /// RFC 1950: a 2-byte header and an Adler-32 trailer.
+    Zlib,
+    /// RFC 1952: a header, a CRC-32 and length trailer; members may follow
+    /// one another.
+    Gzip,
+}
+
+// -- tables ---------------------------------------------------------------------
+
+const WSIZE: usize = 32768
+const WMASK: usize = 32767
+const FAST_BITS: u32 = 10
+const FAST_SIZE: usize = 1024
+const FAST_MASK: u64 = 1023
+// `decode` results that are not a symbol.
+const NEED: u32 = 0xFFFFFFFF
+const BAD: u32 = 0xFFFFFFFE
+
+// The base length and extra bits of length codes 257..285, and the base
+// distance and extra bits of distance codes 0..29 (RFC 1951 3.2.5), built
+// at compile time.
+fn make_len_base() [29]u16 {
+    var t: [29]u16 = [0u16] ** 29
+    var base: u16 = 3
+    for i in 0usize..28usize {
+        t[i] = base
+        base = base +% 1u16.shl_wrapping(len_extra_of(i))
+    }
+    t[28] = 258
+    t
+}
+
+fn len_extra_of(i: usize) u32 {
+    if i < 8 or i >= 28 { return 0 }
+    ((i - 4) / 4).truncate(u32) & 7
+}
+
+fn make_len_extra() [29]u8 {
+    var t: [29]u8 = [0u8] ** 29
+    for i in 0usize..29usize { t[i] = len_extra_of(i).truncate(u8) }
+    t
+}
+
+fn dist_extra_of(i: usize) u32 {
+    if i < 4 { return 0 }
+    ((i - 2) / 2).truncate(u32) & 15
+}
+
+fn make_dist_base() [30]u16 {
+    var t: [30]u16 = [0u16] ** 30
+    var base: u32 = 1
+    for i in 0usize..30usize {
+        t[i] = base.truncate(u16)
+        base = base +% 1u32.shl_wrapping(dist_extra_of(i))
+    }
+    t
+}
+
+fn make_dist_extra() [30]u8 {
+    var t: [30]u8 = [0u8] ** 30
+    for i in 0usize..30usize { t[i] = dist_extra_of(i).truncate(u8) }
+    t
+}
+
+/// Base lengths of length codes 257..285 (RFC 1951 3.2.5).
+pub const LEN_BASE: [29]u16 = make_len_base()
+/// Extra bits of length codes 257..285.
+pub const LEN_EXTRA: [29]u8 = make_len_extra()
+/// Base distances of distance codes 0..29.
+pub const DIST_BASE: [30]u16 = make_dist_base()
+/// Extra bits of distance codes 0..29.
+pub const DIST_EXTRA: [30]u8 = make_dist_extra()
+
+// The order of the code-length code lengths (RFC 1951 3.2.7).
+const CL_ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// A canonical Huffman code: `fast` maps the next 10 bits to `sym | len << 9`
+// for codes up to 10 bits (0: a longer code, or none); `count` and `sym`
+// (symbols in code order) decode the rest (RFC 1951 3.2.2).
+const Huff = struct {
+    fast: [1024]u16,
+    count: [16]u16,
+    sym: [288]u16,
+}
+
+fn empty_huff() Huff {
+    Huff { fast: [0u16] ** 1024, count: [0u16] ** 16, sym: [0u16] ** 288 }
+}
+
+// The first `len` bits of `code`, reversed (codes are sent MSB first).
+fn reverse(code: u32, len: u32) u32 {
+    var c = code
+    var r: u32 = 0
+    for _ in 0u32..len {
+        r = (r << 1) | (c & 1)
+        c = c >> 1
+    }
+    r
+}
+
+// Builds the code of `lens` (at most 288 symbols, lengths 0..15).  Returns
+// 0 for a complete code (or one with no symbol), > 0 for an incomplete one
+// and < 0 for an over-subscribed one.
+fn build(h: &mut Huff, lens: []u8) i32 {
+    for i in 0usize..16usize { h.count[i] = 0 }
+    for l in lens {
+        let k = (l & 15) as usize
+        h.count[k] = h.count[k] +% 1  // at most 288 symbols
+    }
+    for k in 0usize..FAST_SIZE { h.fast[k] = 0 }
+    if (h.count[0] as usize) == lens.len { return 0 }
+    // `left` stays in [0, 2^15]: it doubles 15 times from 1 and drops by
+    // the count of each length, and a negative value returns at once.
+    var left: i32 = 1
+    for len in 1usize..16usize {
+        left = (left *% 2) -% (h.count[len] as i32)
+        if left < 0 { return left }
+    }
+    var offs: [16]u16 = [0u16] ** 16
+    for len in 1usize..15usize { offs[len + 1] = offs[len] +% h.count[len] }
+    for i in 0usize..lens.len {
+        let l = (lens[i] & 15) as usize
+        if l != 0 {
+            let o = offs[l] as usize
+            if o < 288 { h.sym[o] = i.truncate(u16) }
+            offs[l] = offs[l] +% 1
+        }
+    }
+    var code: u32 = 0
+    var index: usize = 0
+    for len in 1u32..16u32 {
+        let c = h.count[len as usize]
+        for _ in 0u16..c {
+            if len <= FAST_BITS and index < 288 {
+                let entry = h.sym[index] | (len << 9).truncate(u16)
+                var k = reverse(code, len) as usize
+                let step = 1usize << len
+                while k < FAST_SIZE {
+                    h.fast[k] = entry
+                    k = k +% step
+                }
+            }
+            code = code +% 1
+            index = index +% 1
+        }
+        code = code << 1
+    }
+    left
+}
+
+// Decodes one symbol from the low `cnt` bits of `bits`: `sym | len << 16`,
+// `NEED` when more bits are needed, `BAD` when no code matches.
+fn decode(h: &Huff, bits: u64, cnt: u32) u32 {
+    let e = h.fast[(bits & FAST_MASK) as usize] as u32
+    if e != 0 {
+        let len = e >> 9
+        if len <= cnt { return (len << 16) | (e & 511) }
+        return NEED
+    }
+    if cnt < FAST_BITS { return NEED }
+    var b = bits
+    var code: u32 = 0
+    var first: u32 = 0
+    var index: u32 = 0
+    for len in 1u32..16u32 {
+        if len > cnt { return NEED }
+        code = code | (b & 1).truncate(u32)
+        b = b >> 1
+        let count = h.count[len as usize] as u32
+        // code >= first always holds for a canonical code
+        if code -% first < count {
+            let i = (index +% (code -% first)) as usize
+            if i < 288 { return (len << 16) | (h.sym[i] as u32) }
+            return BAD
+        }
+        index = index +% count
+        first = (first +% count) << 1
+        code = code << 1
+    }
+    BAD
+}
+
+fn make_fixed_lit() Huff {
+    var lens: [288]u8 = [8u8] ** 288
+    for i in 144usize..256usize { lens[i] = 9 }
+    for i in 256usize..280usize { lens[i] = 7 }
+    var h = empty_huff()
+    let _ = build(&mut h, &lens)
+    h
+}
+
+// All 32 five-bit codes, so the reserved distance codes 30 and 31 decode
+// (to `BadDistance`) as in zlib.
+fn make_fixed_dist() Huff {
+    let lens: [32]u8 = [5u8] ** 32
+    var h = empty_huff()
+    let _ = build(&mut h, &lens)
+    h
+}
+
+// The fixed codes of block type 1 (RFC 1951 3.2.6), built at compile time.
+const FIXED_LIT: Huff = make_fixed_lit()
+const FIXED_DIST: Huff = make_fixed_dist()
+
+// -- the decoder state ----------------------------------------------------------
+
+// Modes of the state machine.
+const M_HEADER: u8 = 0
+const M_BLOCK: u8 = 1
+const M_STORED_LEN: u8 = 2
+const M_STORED: u8 = 3
+const M_DYN_COUNTS: u8 = 4
+const M_DYN_CLENS: u8 = 5
+const M_DYN_LENS: u8 = 6
+const M_CODES: u8 = 7
+const M_TRAILER: u8 = 8
+const M_DONE: u8 = 9
+
+// gzip header sub-steps (`hstep`).
+const G_FIXED: u8 = 0
+const G_XLEN: u8 = 1
+const G_EXTRA: u8 = 2
+const G_NAME: u8 = 3
+const G_COMMENT: u8 = 4
+const G_HCRC: u8 = 5
+// `hstep` once the trailer's bytes are being read.
+const T_TRAILER: u8 = 6
+
+// Error codes kept in `err` (0: none), one per `InflateError` variant.
+const E_TRUNCATED: u8 = 1
+const E_BLOCK_TYPE: u8 = 2
+const E_STORED_LEN: u8 = 3
+const E_CODE_LENGTHS: u8 = 4
+const E_SYMBOL: u8 = 5
+const E_DISTANCE: u8 = 6
+const E_HEADER: u8 = 7
+const E_CHECKSUM: u8 = 8
+const E_LIMIT: u8 = 9
+const E_OOM: u8 = 10
+
+// Formats as numbers.
+const F_RAW: u8 = 0
+const F_ZLIB: u8 = 1
+const F_GZIP: u8 = 2
+
+// What `run` stopped for.
+const R_DONE: u8 = 0
+const R_NEED: u8 = 1
+const R_FULL: u8 = 2
+const R_ERR: u8 = 3
+const R_ROOM: u8 = 4
+
+// Everything the decoder keeps, in one allocation.
+const State = struct {
+    win: [32768]u8,
+    // Bytes produced in this member and bytes appended to the output; the
+    // window holds the unflushed `produced - flushed` (at most WSIZE).
+    produced: usize,
+    flushed: usize,
+    // Bytes produced by the whole stream, for `limit`.
+    total: usize,
+    bits: u64,
+    cnt: u32,
+    mode: u8,
+    format: u8,
+    err: u8,
+    last: bool,
+    lit: Huff,
+    dist: Huff,
+    // Dynamic block header.
+    nlen: usize,
+    ndist: usize,
+    ncl: usize,
+    idx: usize,
+    lens: [320]u8,
+    // Stored block bytes left.
+    stored_left: usize,
+    // Container: header / trailer step, bytes read in it, gzip flags,
+    // extra-field bytes left, the header CRC and the data checksum.
+    hstep: u8,
+    hcount: usize,
+    hbuf: [10]u8,
+    flags: u8,
+    xleft: usize,
+    hcrc: u32,
+    check: u32,
+}
+
+fn format_code(f: Format) u8 {
+    match f {
+        Format.Raw => F_RAW,
+        Format.Zlib => F_ZLIB,
+        Format.Gzip => F_GZIP,
+    }
+}
+
+fn fresh_state(format: u8) State {
+    var mode = M_HEADER
+    if format == F_RAW { mode = M_BLOCK }
+    var check: u32 = 0
+    if format == F_ZLIB { check = 1 }
+    State {
+        win: [0u8] ** 32768,
+        produced: 0,
+        flushed: 0,
+        total: 0,
+        bits: 0,
+        cnt: 0,
+        mode: mode,
+        format: format,
+        err: 0,
+        last: false,
+        lit: empty_huff(),
+        dist: empty_huff(),
+        nlen: 0,
+        ndist: 0,
+        ncl: 0,
+        idx: 0,
+        lens: [0u8] ** 320,
+        stored_left: 0,
+        hstep: G_FIXED,
+        hcount: 0,
+        hbuf: [0u8] ** 10,
+        flags: 0,
+        xleft: 0,
+        hcrc: 0,
+        check: check,
+    }
+}
+
+// Starts the next gzip member (the window history does not carry over).
+fn next_member(st: &mut State) void {
+    st.produced = 0
+    st.flushed = 0
+    st.bits = 0
+    st.cnt = 0
+    st.mode = M_HEADER
+    st.last = false
+    st.hstep = G_FIXED
+    st.hcount = 0
+    st.flags = 0
+    st.xleft = 0
+    st.hcrc = 0
+    st.check = 0
+}
+
+fn error_of(code: u8) InflateError {
+    if code == E_TRUNCATED { return InflateError.Truncated }
+    if code == E_BLOCK_TYPE { return InflateError.BadBlockType }
+    if code == E_STORED_LEN { return InflateError.BadStoredLength }
+    if code == E_CODE_LENGTHS { return InflateError.BadCodeLengths }
+    if code == E_SYMBOL { return InflateError.BadSymbol }
+    if code == E_DISTANCE { return InflateError.BadDistance }
+    if code == E_HEADER { return InflateError.BadHeader }
+    if code == E_CHECKSUM { return InflateError.ChecksumMismatch }
+    if code == E_LIMIT { return InflateError.LimitExceeded }
+    InflateError.OutOfMemory
+}
+
+// -- bits -----------------------------------------------------------------------
+
+// Moves one input byte into the bit buffer; false when the input is used up.
+// Callers keep fewer than 56 bits buffered when they pull.
+fn pull(st: &mut State, data: []u8, pos: &mut usize) bool {
+    let p = *pos
+    if p < data.len {
+        st.bits = st.bits | (data[p] as u64).shl_wrapping(st.cnt)
+        st.cnt = st.cnt +% 8
+        *pos = p + 1
+        return true
+    }
+    false
+}
+
+// At least `n` bits buffered (pulling input); false when the input ends.
+fn need(st: &mut State, data: []u8, pos: &mut usize, n: u32) bool {
+    while st.cnt < n {
+        if not pull(st, data, pos) { return false }
+    }
+    true
+}
+
+// The low `n` (< 64) bits of `x`.
+fn low(x: u64, n: u32) u64 {
+    x & (1u64.shl_wrapping(n) -% 1)
+}
+
+// Drops `n` buffered bits (`n <= cnt`).
+fn drop_bits(st: &mut State, n: u32) void {
+    st.bits = st.bits.shr_wrapping(n)
+    st.cnt = st.cnt -% n
+}
+
+// Decodes a symbol of `h` (in `st.lit` or `st.dist`, chosen by `which`)
+// from the bits after the first `skip`, pulling input as needed: the symbol
+// with its length in bits 16.., or `NEED` / `BAD`.
+fn peek_symbol(st: &mut State, data: []u8, pos: &mut usize, which: u8, skip: u32) u32 {
+    loop {
+        let avail = st.cnt -% skip
+        let b = st.bits.shr_wrapping(skip)
+        var r: u32 = BAD
+        if which == 0 {
+            r = decode(&st.lit, b, avail)
+        } else {
+            r = decode(&st.dist, b, avail)
+        }
+        if r != NEED { return r }
+        if not pull(st, data, pos) { return NEED }
+    }
+}
+
+// One input byte through the bit buffer (headers and trailers), or -1.
+fn next_byte(st: &mut State, data: []u8, pos: &mut usize) i32 {
+    if not need(st, data, pos, 8) { return -1 }
+    let v = (st.bits & 255).truncate(i32)
+    drop_bits(st, 8)
+    v
+}
+
+// -- output ---------------------------------------------------------------------
+
+// Appends the unflushed window bytes to `out`, folding them into the
+// checksum; false (with `err` set) when `out` cannot grow.
+fn flush(st: &mut State, out: &mut List(u8)) bool {
+    while st.flushed != st.produced {
+        let start = st.flushed & WMASK
+        let pending = st.produced -% st.flushed
+        let n = pending.min(WSIZE - start)
+        let seg = st.win.slice(start, start +% n) ?? return false
+        match out.extend_from_slice(seg) {
+            Ok(_) => {},
+            Err(_) => {
+                st.err = E_OOM
+                return false
+            },
+        }
+        var c = st.check
+        if st.format == F_ZLIB {
+            c = adler32.adler32_update(c, seg)
+        } else if st.format == F_GZIP {
+            c = crc32.crc32_update(c, seg)
+        }
+        st.check = c
+        st.flushed = st.flushed +% n
+    }
+    true
+}
+
+// Room for one more step (a match is at most 258 bytes) in the window.
+fn make_room(st: &mut State, out: &mut List(u8)) bool {
+    if st.produced -% st.flushed > WSIZE - 258 { return flush(st, out) }
+    true
+}
+
+fn put(st: &mut State, b: u8) void {
+    st.win[st.produced & WMASK] = b
+    st.produced = st.produced +% 1
+    st.total = st.total +% 1
+}
+
+// -- the steps ------------------------------------------------------------------
+
+// Decodes one literal, end of block or length/distance pair, atomically.
+// R_DONE: the block ended; R_NEED: more input; R_FULL: a symbol was
+// decoded; R_ERR: `err` is set.
+fn code_step(st: &mut State, data: []u8, pos: &mut usize, limit: usize) u8 {
+    let r = peek_symbol(st, data, pos, 0, 0)
+    if r == NEED { return R_NEED }
+    if r == BAD {
+        st.err = E_SYMBOL
+        return R_ERR
+    }
+    let sym = r & 0xFFFF
+    let l1 = (r >> 16) & 15
+    if sym < 256 {
+        if st.total >= limit {
+            st.err = E_LIMIT
+            return R_ERR
+        }
+        drop_bits(st, l1)
+        put(st, sym.truncate(u8))
+        return R_FULL
+    }
+    if sym == 256 {
+        drop_bits(st, l1)
+        return R_DONE
+    }
+    let li = (sym -% 257) as usize
+    if li >= 29 {
+        st.err = E_SYMBOL
+        return R_ERR
+    }
+    let ex = (LEN_EXTRA[li] as u32) & 7
+    if not need(st, data, pos, l1 +% ex) { return R_NEED }
+    let length = (LEN_BASE[li] as usize) +% (low(st.bits.shr_wrapping(l1), ex) as usize)
+    let skip = l1 +% ex
+    let d = peek_symbol(st, data, pos, 1, skip)
+    if d == NEED { return R_NEED }
+    let dsym = (d & 0xFFFF) as usize
+    if d == BAD or dsym >= 30 {
+        st.err = E_DISTANCE
+        return R_ERR
+    }
+    let l2 = (d >> 16) & 15
+    let dex = (DIST_EXTRA[dsym] as u32) & 15
+    let used = skip +% l2 +% dex
+    if not need(st, data, pos, used) { return R_NEED }
+    let dist = (DIST_BASE[dsym] as usize) +% (low(st.bits.shr_wrapping(skip +% l2), dex) as usize)
+    if dist > st.produced {
+        st.err = E_DISTANCE
+        return R_ERR
+    }
+    let room = limit -% st.total  // total <= limit
+    if length > room {
+        st.err = E_LIMIT
+        return R_ERR
+    }
+    drop_bits(st, used)
+    copy_match(st, length, dist)
+    R_FULL
+}
+
+// Copies `length` (<= 258) bytes from `dist` (1..32768) back.
+fn copy_match(st: &mut State, length: usize, dist: usize) void {
+    var p = st.produced
+    for _ in 0usize..length {
+        st.win[p & WMASK] = st.win[(p -% dist) & WMASK]
+        p = p +% 1
+    }
+    st.produced = p
+    st.total = st.total +% length
+}
+
+// The block header (3 bits).
+fn block_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    if not need(st, data, pos, 3) { return R_NEED }
+    let h = st.bits & 7
+    drop_bits(st, 3)
+    st.last = (h & 1) == 1
+    let kind = h >> 1
+    if kind == 0 {
+        st.mode = M_STORED_LEN
+    } else if kind == 1 {
+        st.lit = FIXED_LIT
+        st.dist = FIXED_DIST
+        st.mode = M_CODES
+    } else if kind == 2 {
+        st.mode = M_DYN_COUNTS
+    } else {
+        st.err = E_BLOCK_TYPE
+        return R_ERR
+    }
+    R_FULL
+}
+
+fn stored_len_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    // to a byte boundary (idempotent: a resumed step has whole bytes)
+    let pad = st.cnt & 7
+    drop_bits(st, pad)
+    if not need(st, data, pos, 32) { return R_NEED }
+    let len = st.bits & 0xFFFF
+    let nlen = (st.bits >> 16) & 0xFFFF
+    drop_bits(st, 32)
+    if len != (nlen ^ 0xFFFF) {
+        st.err = E_STORED_LEN
+        return R_ERR
+    }
+    st.stored_left = len as usize
+    st.mode = M_STORED
+    R_FULL
+}
+
+// Copies stored bytes (the bit buffer is empty at a byte boundary).
+// R_NEED_ROOM asks the caller to flush the window.
+fn stored_step(st: &mut State, data: []u8, pos: &mut usize, limit: usize, stop: usize) u8 {
+    while st.stored_left > 0 {
+        if st.total >= stop { return R_FULL }
+        let p = *pos
+        if p >= data.len { return R_NEED }
+        if st.total >= limit {
+            st.err = E_LIMIT
+            return R_ERR
+        }
+        if st.produced -% st.flushed >= WSIZE { return R_ROOM }
+        put(st, data[p])
+        *pos = p + 1
+        st.stored_left = st.stored_left -% 1
+    }
+    st.mode = M_BLOCK
+    if st.last { st.mode = M_TRAILER }
+    R_FULL
+}
+
+fn dyn_counts_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    if not need(st, data, pos, 14) { return R_NEED }
+    let b = st.bits
+    drop_bits(st, 14)
+    st.nlen = ((b & 31) as usize) + 257
+    st.ndist = (((b >> 5) & 31) as usize) + 1
+    st.ncl = (((b >> 10) & 15) as usize) + 4
+    if st.nlen > 286 or st.ndist > 30 {
+        st.err = E_CODE_LENGTHS
+        return R_ERR
+    }
+    for i in 0usize..320usize { st.lens[i] = 0 }
+    st.idx = 0
+    st.mode = M_DYN_CLENS
+    R_FULL
+}
+
+fn dyn_clens_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    while st.idx < st.ncl {
+        if not need(st, data, pos, 3) { return R_NEED }
+        let v = (st.bits & 7).truncate(u8)
+        drop_bits(st, 3)
+        if st.idx < 19 {
+            let at = (CL_ORDER[st.idx] as usize) & 31
+            if at < 320 { st.lens[at] = v }
+        }
+        st.idx = st.idx +% 1
+    }
+    let cl = st.lens.slice(0, 19) ?? return R_ERR
+    var h = empty_huff()
+    if build(&mut h, cl) != 0 {
+        st.err = E_CODE_LENGTHS
+        return R_ERR
+    }
+    // the code-length code is kept in `dist` while the lengths are read
+    st.dist = h
+    for i in 0usize..19usize { st.lens[i] = 0 }
+    st.idx = 0
+    st.mode = M_DYN_LENS
+    R_FULL
+}
+
+fn dyn_lens_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    let total = st.nlen +% st.ndist
+    while st.idx < total {
+        let r = peek_symbol(st, data, pos, 1, 0)
+        if r == NEED { return R_NEED }
+        if r == BAD {
+            st.err = E_CODE_LENGTHS
+            return R_ERR
+        }
+        let sym = r & 0xFFFF
+        let l = (r >> 16) & 15
+        if sym < 16 {
+            drop_bits(st, l)
+            if st.idx < 320 { st.lens[st.idx] = sym.truncate(u8) }
+            st.idx = st.idx +% 1
+        } else {
+            var ex: u32 = 7
+            var base: usize = 11
+            var v: u8 = 0
+            if sym == 16 {
+                ex = 2
+                base = 3
+                if st.idx == 0 {
+                    st.err = E_CODE_LENGTHS
+                    return R_ERR
+                }
+                let prev = st.idx -% 1
+                if prev < 320 { v = st.lens[prev] }
+            } else if sym == 17 {
+                ex = 3
+                base = 3
+            }
+            if not need(st, data, pos, l +% ex) { return R_NEED }
+            let rep = base +% (low(st.bits.shr_wrapping(l), ex) as usize)
+            drop_bits(st, l +% ex)
+            if rep > total -% st.idx {
+                st.err = E_CODE_LENGTHS
+                return R_ERR
+            }
+            for _ in 0usize..rep {
+                if st.idx < 320 { st.lens[st.idx] = v }
+                st.idx = st.idx +% 1
+            }
+        }
+    }
+    // the end-of-block code must exist
+    if st.lens[256] == 0 {
+        st.err = E_CODE_LENGTHS
+        return R_ERR
+    }
+    let nlen = st.nlen
+    let ll = st.lens.slice(0, nlen) ?? return R_ERR
+    var h = empty_huff()
+    let e1 = build(&mut h, ll)
+    // an incomplete code is allowed only as a single code of length 1
+    if e1 < 0 or (e1 > 0 and nlen != (h.count[0] as usize) +% (h.count[1] as usize)) {
+        st.err = E_CODE_LENGTHS
+        return R_ERR
+    }
+    st.lit = h
+    let dl = st.lens.slice(nlen, total) ?? return R_ERR
+    var hd = empty_huff()
+    let e2 = build(&mut hd, dl)
+    if e2 < 0 or (e2 > 0 and st.ndist != (hd.count[0] as usize) +% (hd.count[1] as usize)) {
+        st.err = E_CODE_LENGTHS
+        return R_ERR
+    }
+    st.dist = hd
+    st.mode = M_CODES
+    R_FULL
+}
+
+// Byte `i` of a gzip header may be `v`: ID1, ID2, CM 8, no reserved flag.
+fn gzip_byte_ok(i: usize, v: u8) bool {
+    if i == 0 { return v == 0x1f }
+    if i == 1 { return v == 0x8b }
+    if i == 2 { return v == 8 }
+    if i == 3 { return (v & 0xE0) == 0 }
+    true
+}
+
+// The zlib or gzip header, one byte at a time.
+fn header_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    if st.format == F_ZLIB {
+        while st.hcount < 2 {
+            let b = next_byte(st, data, pos)
+            if b < 0 { return R_NEED }
+            if st.hcount < 10 { st.hbuf[st.hcount] = (b & 255).truncate(u8) }
+            st.hcount = st.hcount +% 1
+        }
+        let cmf = st.hbuf[0] as u32
+        let flg = st.hbuf[1] as u32
+        if (cmf & 15) != 8 or (cmf >> 4) > 7 or ((cmf << 8) | flg) % 31 != 0 or (flg & 0x20) != 0 {
+            st.err = E_HEADER
+            return R_ERR
+        }
+        st.mode = M_BLOCK
+        return R_FULL
+    }
+    loop {
+        if st.hstep == G_FIXED {
+            if st.hcount >= 10 {
+                if st.hbuf[0] != 0x1f or
+                    st.hbuf[1] != 0x8b or
+                    st.hbuf[2] != 8 or
+                    (st.hbuf[3] & 0xE0) != 0 {
+                    st.err = E_HEADER
+                    return R_ERR
+                }
+                st.flags = st.hbuf[3]
+                st.hcount = 0
+                st.hstep = G_XLEN
+                continue
+            }
+        } else if st.hstep == G_XLEN {
+            if (st.flags & 4) == 0 or st.hcount >= 2 {
+                st.xleft = (st.hbuf[0] as usize) | ((st.hbuf[1] as usize) << 8)
+                if (st.flags & 4) == 0 { st.xleft = 0 }
+                st.hcount = 0
+                st.hstep = G_EXTRA
+                continue
+            }
+        } else if st.hstep == G_EXTRA {
+            if st.xleft == 0 {
+                st.hstep = G_NAME
+                continue
+            }
+        } else if st.hstep == G_NAME {
+            if (st.flags & 8) == 0 {
+                st.hstep = G_COMMENT
+                continue
+            }
+        } else if st.hstep == G_COMMENT {
+            if (st.flags & 16) == 0 {
+                st.hstep = G_HCRC
+                st.hcount = 0
+                continue
+            }
+        } else {
+            if (st.flags & 2) == 0 or st.hcount >= 2 {
+                if (st.flags & 2) != 0 {
+                    let want = (st.hbuf[0] as u32) | ((st.hbuf[1] as u32) << 8)
+                    if want != (st.hcrc & 0xFFFF) {
+                        st.err = E_CHECKSUM
+                        return R_ERR
+                    }
+                }
+                st.mode = M_BLOCK
+                return R_FULL
+            }
+        }
+        // one more header byte for the current sub-step
+        let b = next_byte(st, data, pos)
+        if b < 0 { return R_NEED }
+        let v = (b & 255).truncate(u8)
+        if st.hstep != G_HCRC {
+            let one: [1]u8 = [v]
+            st.hcrc = crc32.crc32_update(st.hcrc, &one)
+        }
+        if st.hstep == G_FIXED or st.hstep == G_XLEN or st.hstep == G_HCRC {
+            // the identification bytes are checked as they arrive, so data
+            // that is no gzip member fails at once, not as `Truncated`
+            if st.hstep == G_FIXED and not gzip_byte_ok(st.hcount, v) {
+                st.err = E_HEADER
+                return R_ERR
+            }
+            if st.hcount < 10 { st.hbuf[st.hcount] = v }
+            st.hcount = st.hcount +% 1
+        } else if st.hstep == G_EXTRA {
+            st.xleft = st.xleft -% 1
+        } else if st.hstep == G_NAME {
+            if v == 0 { st.hstep = G_COMMENT }
+        } else if v == 0 {
+            st.hstep = G_HCRC
+            st.hcount = 0
+        }
+    }
+}
+
+// The zlib or gzip trailer, after the output is flushed (so `check` is
+// final).
+fn trailer_step(st: &mut State, data: []u8, pos: &mut usize) u8 {
+    if st.format == F_RAW {
+        // the rest of the last byte is padding
+        let pad = st.cnt & 7
+        drop_bits(st, pad)
+        st.mode = M_DONE
+        return R_DONE
+    }
+    var want: usize = 4
+    if st.format == F_GZIP { want = 8 }
+    if st.hstep != T_TRAILER {
+        let pad = st.cnt & 7
+        drop_bits(st, pad)
+        st.hstep = T_TRAILER
+        st.hcount = 0
+    }
+    while st.hcount < want {
+        let b = next_byte(st, data, pos)
+        if b < 0 { return R_NEED }
+        if st.hcount < 10 { st.hbuf[st.hcount] = (b & 255).truncate(u8) }
+        st.hcount = st.hcount +% 1
+    }
+    let h = st.hbuf
+    if st.format == F_ZLIB {
+        let a = ((h[0] as u32) << 24) | ((h[1] as u32) << 16) | ((h[2] as u32) << 8) | (h[3] as u32)
+        if a != st.check {
+            st.err = E_CHECKSUM
+            return R_ERR
+        }
+    } else {
+        let c = (h[0] as u32) | ((h[1] as u32) << 8) | ((h[2] as u32) << 16) | ((h[3] as u32) << 24)
+        let n = (h[4] as u32) | ((h[5] as u32) << 8) | ((h[6] as u32) << 16) | ((h[7] as u32) << 24)
+        if c != st.check or n != st.produced.truncate(u32) {
+            st.err = E_CHECKSUM
+            return R_ERR
+        }
+    }
+    st.mode = M_DONE
+    R_DONE
+}
+
+// Runs the state machine over `data` from `*pos`.  `stop` ends the call
+// early once `total` reaches it (ZlibReader's bounded output; `feed`
+// passes usize.MAX).  The window is flushed to `out` before it returns.
+fn run(
+    st: &mut State,
+    data: []u8,
+    pos: &mut usize,
+    out: &mut List(u8),
+    limit: usize,
+    stop: usize,
+) u8 {
+    if st.err != 0 { return R_ERR }
+    if st.mode == M_DONE and st.format == F_GZIP and *pos < data.len {
+        next_member(st)
+    }
+    loop {
+        var r = R_FULL
+        let m = st.mode
+        if m == M_DONE {
+            r = R_DONE
+        } else if st.total >= stop {
+            if flush(st, out) { return R_FULL }
+            return R_ERR
+        } else if m == M_HEADER {
+            r = header_step(st, data, pos)
+        } else if m == M_BLOCK {
+            r = block_step(st, data, pos)
+        } else if m == M_STORED_LEN {
+            r = stored_len_step(st, data, pos)
+        } else if m == M_STORED {
+            r = stored_step(st, data, pos, limit, stop)
+            if r == R_ROOM {
+                if not flush(st, out) { return R_ERR }
+                r = R_FULL
+            }
+        } else if m == M_DYN_COUNTS {
+            r = dyn_counts_step(st, data, pos)
+        } else if m == M_DYN_CLENS {
+            r = dyn_clens_step(st, data, pos)
+        } else if m == M_DYN_LENS {
+            r = dyn_lens_step(st, data, pos)
+        } else if m == M_CODES {
+            if not make_room(st, out) { return R_ERR }
+            r = code_step(st, data, pos, limit)
+            if r == R_DONE {
+                st.mode = M_BLOCK
+                if st.last { st.mode = M_TRAILER }
+                r = R_FULL
+            }
+        } else {
+            if not flush(st, out) { return R_ERR }
+            r = trailer_step(st, data, pos)
+        }
+        if r == R_ERR { return R_ERR }
+        if r != R_FULL {
+            if not flush(st, out) { return R_ERR }
+            return r
+        }
+    }
+}
+
+// -- the decoder ----------------------------------------------------------------
+
+/// A streaming DEFLATE decoder.  Linear: it owns its allocation (the
+/// 32 KiB window and the decode tables, about 44 KiB) from the allocator
+/// it was made with (`d.alloc`, read-only), released by `deinit`.
+pub const Inflater = linear struct {
+    st: mem.Box(State),
+    /// The allocator the decoder's memory came from.
+    pub alloc: Allocator,
+
+    /// `deinit` releases an `Inflater`, so a container may dispose of it.
+    pub const DISPOSABLE = true
+
+    /// A decoder of raw DEFLATE data, allocating its state from `alloc`.
+    pub fn init(alloc: Allocator) AllocError!Inflater {
+        Inflater.init_format(alloc, Format.Raw)
+    }
+
+    /// A decoder of `format` data (raw, zlib or gzip).
+    pub fn init_format(alloc: Allocator, format: Format) AllocError!Inflater {
+        let b = mem.Box(State).new(alloc, fresh_state(format_code(format)))?
+        Ok(Inflater { st: b, alloc: alloc })
+    }
+
+    /// Decodes as much of `input` as it can, appending the output to `out`
+    /// (grown through the allocator it stores).  `limit` caps the total
+    /// output of the stream since `init`: producing byte `limit + 1` is
+    /// `LimitExceeded`, so a protocol decoder passes the message's declared
+    /// length and a zip bomb costs no more memory than that.  Any split of
+    /// the input gives the same output.  `Done` may leave input unconsumed
+    /// (what follows the stream); in gzip format, feeding more input after
+    /// `Done` decodes the next member.
+    pub fn feed(
+        self: &mut Self,
+        input: []u8,
+        out: &mut List(u8),
+        limit: usize,
+    ) InflateError!Progress {
+        self.feed_until(input, out, limit, usize.MAX)
+    }
+
+    // `feed` that also stops once the stream's total output reaches `stop`
+    // (std.compress.zlib's `ZlibReader`, whose output stays bounded): then
+    // `NeedInput` with input left over.
+    pub(package) fn feed_until(
+        self: &mut Self,
+        input: []u8,
+        out: &mut List(u8),
+        limit: usize,
+        stop: usize,
+    ) InflateError!Progress {
+        let st = self.st.get_mut()
+        var pos: usize = 0
+        let r = run(st, input, &mut pos, out, limit, stop)
+        if r == R_ERR { return Err(error_of(st.err)) }
+        if r == R_DONE { return Ok(Progress { consumed: pos, status: Status.Done }) }
+        Ok(Progress { consumed: pos, status: Status.NeedInput })
+    }
+
+    /// Total bytes the stream has produced.
+    pub fn total_out(self: &Self) usize { self.st.get().total }
+
+    /// The format the decoder reads.
+    pub fn format(self: &Self) Format {
+        let f = self.st.get().format
+        if f == F_ZLIB { return Format.Zlib }
+        if f == F_GZIP { return Format.Gzip }
+        Format.Raw
+    }
+
+    /// Releases the decoder's memory.
+    pub fn deinit(self: Self) void {
+        let Inflater { st, alloc: _ } = self
+        st.deinit()
+    }
+}
+
+/// Decodes the raw DEFLATE stream at the start of `data`, appending at
+/// most `limit` bytes to `out`; returns the bytes of `data` it used (what
+/// follows the stream is left alone).  The decoder's state comes from
+/// `out.alloc`.  Input that ends inside the stream is `Truncated`; on `Err`
+/// `out` is as it was.
+pub fn decompress(data: []u8, out: &mut List(u8), limit: usize) InflateError!usize {
+    decompress_format(Format.Raw, data, out, limit)
+}
+
+// One stream (or gzip member) of `format` at the start of `data`.
+pub(package) fn decompress_format(
+    format: Format,
+    data: []u8,
+    out: &mut List(u8),
+    limit: usize,
+) InflateError!usize {
+    let start = out.len()
+    var d = match Inflater.init_format(out.alloc, format) {
+        Ok(x) => x,
+        Err(_) => return Err(InflateError.OutOfMemory),
+    }
+    let r = d.feed(data, out, limit)
+    d.deinit()
+    match r {
+        Ok(p) => {
+            if p.is_done() { return Ok(p.consumed) }
+            out.truncate(start)
+            Err(InflateError.Truncated)
+        },
+        Err(e) => {
+            out.truncate(start)
+            Err(e)
+        },
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+fn unpack(data: []u8, out: &mut List(u8), limit: usize) InflateError!usize {
+    decompress(data, out, limit)
+}
+
+fn same(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+test "inflate tables" {
+    testing.expect(
+        LEN_BASE[0] == 3 and LEN_BASE[8] == 11 and LEN_BASE[27] == 227 and LEN_BASE[28] == 258,
+    )?
+    testing.expect(LEN_EXTRA[8] == 1 and LEN_EXTRA[27] == 5 and LEN_EXTRA[28] == 0)?
+    testing.expect(DIST_BASE[0] == 1 and DIST_BASE[4] == 5 and DIST_BASE[29] == 24577)?
+    testing.expect(DIST_EXTRA[3] == 0 and DIST_EXTRA[4] == 1 and DIST_EXTRA[29] == 13)?
+    // 0 (8 bits, code 00110000) decodes from its reversed bits 00001100
+    testing.expect(decode(&FIXED_LIT, 0x0C, 8) == ((8u32 << 16) | 0))?
+    testing.expect(decode(&FIXED_LIT, 0x0C, 7) == NEED)?
+}
+
+test "inflate stored, fixed and errors" (alloc: Allocator) {
+    var out = List(u8).init(alloc)
+    // a final stored block "hi"
+    let stored: [7]u8 = [1, 2, 0, 0xfd, 0xff, 104, 105]
+    let n = unpack(&stored, &mut out, 100)
+    let ok = match n { Ok(k) => k == 7, Err(_) => false }
+    let text_ok = same(out.as_slice(), "hi")
+    // zlib.compress(b"abc")[2:-4]: a fixed block
+    out.clear()
+    let fixed: [5]u8 = [0x4b, 0x4c, 0x4a, 0x06, 0x00]
+    let f = unpack(&fixed, &mut out, 100)
+    let fixed_ok = match f { Ok(_) => same(out.as_slice(), "abc"), Err(_) => false }
+    let bad_type: [1]u8 = [7]
+    let b = unpack(&bad_type, &mut out, 100)
+    let lim = unpack(&fixed, &mut out, 2)
+    let short = unpack(stored[0..4], &mut out, 100)
+    out.deinit()
+    testing.expect(ok and text_ok and fixed_ok)?
+    testing.expect(match b { Err(InflateError.BadBlockType) => true, _ => false })?
+    testing.expect(match lim { Err(InflateError.LimitExceeded) => true, _ => false })?
+    testing.expect(match short { Err(InflateError.Truncated) => true, _ => false })?
+}

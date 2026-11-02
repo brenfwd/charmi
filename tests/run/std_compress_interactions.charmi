@@ -1,0 +1,271 @@
+// std.compress with earlier features (phase 6e, decisions D-361..D-366):
+// * comptime: a `const` Adler-32 of a literal, std's comptime-built length
+//   and distance tables read in a comptime table of this program;
+// * `@embed_file` of a committed `.zz` fixture, inflated at run time;
+// * linearity: an `Inflater` / `Deflater` consumed exactly once on every
+//   path -- block tail, `if` / `else`, `match` arm --, under `errdefer`
+//   (spec 4.6), `finish` handing the encoder back on `OutOfMemory`
+//   (spec 4.7) and finishing it into a bigger list;
+// * a generic instance per format, a macro-made call, an untaken
+//   `comptime if` naming `gzip`;
+// * modules: `import std.compress.*` beside `import std.compress.zlib`
+//   and the umbrella `std.compress`;
+// * ranges: a `Range(u8, 0, 10)` level computed with `% 10`.
+// expect-output:
+// comptime adler32("Charmi") = 07bd0255, run time equal: true
+// comptime length codes: 3 -> 257, 10 -> 264, 11 -> 265, 258 -> 285
+// embedded fixture: 82 bytes -> 1300 bytes, adler32 5148ccb0
+// decoded by tail, if, match: 1300 1300 1300
+// finish handed the encoder back: OutOfMemory; then finished: 7 bytes
+// generic: raw 1300, zlib 1300, gzip 1300
+// macro-made: 1300
+// levels 0..9 round trip: true
+// live allocations: 0
+import std.collections.List
+import std.compress
+import std.compress.zlib
+import std.compress.*
+import std.heap
+import std.io
+import std.mem
+import std.meta
+import std.str.fmt
+
+const FIXTURE = @embed_file("compress_data/charmi.zz")
+const SUM = adler32.adler32("Charmi")
+const LIMIT: usize = 1 << 20
+
+// The length code of each match length 3..258, from std's comptime tables.
+fn length_codes() [259]u16 {
+    var t: [259]u16 = [0u16] ** 259
+    for c in 0usize..29usize {
+        let base = inflate.LEN_BASE[c] as usize
+        let n = 1usize.shl_wrapping(inflate.LEN_EXTRA[c] as u32)
+        for k in 0usize..n {
+            let len = base +% k
+            if len < 259 { t[len] = (257 +% c).truncate(u16) }
+        }
+    }
+    t
+}
+
+const CODES: [259]u16 = length_codes()
+
+fn hex32(w: dyn io.Writer, x: u32) !void {
+    fmt("{:08x}", x).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    run(env.allocator(), w)?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}
+
+fn run(a: mem.Allocator, w: dyn io.Writer) !void {
+    w.print("comptime adler32(\"Charmi\") = ")?
+    hex32(w, SUM)?
+    fmt(", run time equal: {}\n", SUM == adler32.adler32("Charmi")).write_to(w)?
+    fmt(
+        "comptime length codes: 3 -> {}, 10 -> {}, 11 -> {}, 258 -> {}\n",
+        CODES[3],
+        CODES[10],
+        CODES[11],
+        CODES[258],
+    ).write_to(w)?
+    var text = List(u8).init(a)
+    errdefer text.deinit()
+    zlib.decompress(FIXTURE, &mut text, LIMIT)?
+    fmt("embedded fixture: {} bytes -> {} bytes, adler32 ", FIXTURE.len, text.len()).write_to(w)?
+    hex32(w, adler32.adler32(text.as_slice()))?
+    w.print("\n")?
+    linear_paths(a, text.as_slice(), w)?
+    hand_back(a, w)?
+    generic_and_macro(a, text.as_slice(), w)?
+    levels(a, text.as_slice(), w)?
+    text.deinit()
+    Ok({})
+}
+
+// The decoder is released on every path: as a block's tail value, in each
+// branch of an `if`, in each arm of a `match`, and by `errdefer` when `?`
+// leaves early.
+fn decode_tail(a: mem.Allocator, z: []u8) !List(u8) {
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    var d = compress.Inflater.init_format(a, inflate.Format.Zlib)?
+    errdefer d.deinit()
+    let p = d.feed(z, &mut out, LIMIT)?
+    let done = {
+        let ok = p.is_done()
+        d.deinit()
+        ok
+    }
+    if not done { return Err(error.Short) }
+    Ok(out)
+}
+
+fn decode_if(a: mem.Allocator, z: []u8, out: &mut List(u8)) !void {
+    var d = compress.Inflater.init_format(a, inflate.Format.Zlib)?
+    errdefer d.deinit()
+    let p = d.feed(z, out, LIMIT)?
+    if p.is_done() {
+        d.deinit()
+    } else {
+        d.deinit()
+        return Err(error.Short)
+    }
+    Ok({})
+}
+
+fn decode_match(a: mem.Allocator, z: []u8, out: &mut List(u8)) !void {
+    var d = compress.Inflater.init_format(a, inflate.Format.Zlib)?
+    match d.feed(z, out, LIMIT) {
+        Ok(p) => {
+            d.deinit()
+            if not p.is_done() { return Err(error.Short) }
+        },
+        Err(e) => {
+            d.deinit()
+            return Err(e)
+        },
+    }
+    Ok({})
+}
+
+fn linear_paths(a: mem.Allocator, text: []u8, w: dyn io.Writer) !void {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    zlib.compress(a, text, 6, &mut z)?
+    let one = decode_tail(a, z.as_slice())?
+    let n1 = one.len()
+    one.deinit()
+    var two = List(u8).init(a)
+    errdefer two.deinit()
+    decode_if(a, z.as_slice(), &mut two)?
+    var three = List(u8).init(a)
+    errdefer three.deinit()
+    decode_match(a, z.as_slice(), &mut three)?
+    // a truncated stream: `?` leaves through the errdefers
+    let cut = z.as_slice().slice(0, 10) ?? ""
+    let bad = decode_tail(a, cut)
+    match bad {
+        Ok(l) => l.deinit(),
+        Err(_) => {},
+    }
+    fmt("decoded by tail, if, match: {} {} {}\n", n1, two.len(), three.len()).write_to(w)?
+    three.deinit()
+    two.deinit()
+    z.deinit()
+    Ok({})
+}
+
+// `finish` into a list that cannot grow hands the encoder back; it is then
+// finished into a list that can.
+fn hand_back(a: mem.Allocator, w: dyn io.Writer) !void {
+    var room: [16]u8 = [0u8] ** 16
+    let fb = heap.FixedBuffer.init(&mut room)
+    var small = List(u8).init(fb.allocator())
+    errdefer small.deinit()
+    var big = List(u8).init(a)
+    errdefer big.deinit()
+    var d = compress.Deflater.init(a, 6)?
+    errdefer d.deinit()
+    d.write("abcabcabc", &mut big)?
+    match d.finish(&mut small) {
+        Ok(_) => w.print("finish did not fail\n")?,
+        Err((e, back)) => {
+            errdefer back.deinit()
+            let label = match e { mem.AllocError.OutOfMemory => "OutOfMemory" }
+            fmt("finish handed the encoder back: {}", label).write_to(w)?
+            match back.finish(&mut big) {
+                Ok(_) => {},
+                Err((e2, again)) => {
+                    again.deinit()
+                    return Err(e2)
+                },
+            }
+        },
+    }
+    small.deinit()
+    fmt("; then finished: {} bytes\n", big.len()).write_to(w)?
+    big.deinit()
+    Ok({})
+}
+
+// One instance per format; `comptime if` picks the container, and the
+// gzip branch is untaken in the other instances.
+fn round(comptime F: inflate.Format, a: mem.Allocator, text: []u8) !usize {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    comptime if (F as usize) == (inflate.Format.Gzip as usize) {
+        gzip.compress(a, text, 6, &mut z)?
+        gzip.decompress(z.as_slice(), &mut out, LIMIT)?
+    } else if (F as usize) == (inflate.Format.Zlib as usize) {
+        zlib.compress(a, text, 6, &mut z)?
+        zlib.decompress(z.as_slice(), &mut out, LIMIT)?
+    } else {
+        deflate.compress(a, text, 6, &mut z)?
+        let _ = inflate.decompress(z.as_slice(), &mut out, LIMIT)?
+    }
+    let n = out.len()
+    out.deinit()
+    z.deinit()
+    Ok(n)
+}
+
+// A macro that packs and unpacks with zlib, spliced as statements.
+fn packed_len(comptime a: Ast(.Expr), comptime text: Ast(.Expr), comptime n: Ast(.Expr)) Tokens {
+    quote {
+        var mz = List(u8).init($a)
+        errdefer mz.deinit()
+        var mo = List(u8).init($a)
+        errdefer mo.deinit()
+        zlib.compress($a, $text, 9, &mut mz)?
+        zlib.decompress(mz.as_slice(), &mut mo, LIMIT)?
+        $n = mo.len()
+        mo.deinit()
+        mz.deinit()
+    }
+}
+
+fn generic_and_macro(a: mem.Allocator, text: []u8, w: dyn io.Writer) !void {
+    comptime if false {
+        // untaken: only name-resolved
+        gzip.decompress(text, &mut List(u8).init(a), 0)?
+    }
+    let r = round(inflate.Format.Raw, a, text)?
+    let z = round(inflate.Format.Zlib, a, text)?
+    let g = round(inflate.Format.Gzip, a, text)?
+    fmt("generic: raw {}, zlib {}, gzip {}\n", r, z, g).write_to(w)?
+    var n: usize = 0
+    packed_len({ a }, { text }, { n })
+    fmt("macro-made: {}\n", n).write_to(w)?
+    Ok({})
+}
+
+fn levels(a: mem.Allocator, text: []u8, w: dyn io.Writer) !void {
+    var ok = true
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    for i in 0u32..10u32 {
+        let level: Range(u8, 0, 10) = (i % 10).truncate(u8) % 10
+        z.clear()
+        out.clear()
+        deflate.compress(a, text, level, &mut z)?
+        let _ = inflate.decompress(z.as_slice(), &mut out, text.len)?
+        ok = ok and mem.eql(u8, out.as_slice(), text)
+    }
+    fmt("levels 0..9 round trip: {}\n", ok).write_to(w)?
+    out.deinit()
+    z.deinit()
+    Ok({})
+}

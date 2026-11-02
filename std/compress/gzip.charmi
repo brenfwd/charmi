@@ -1,0 +1,176 @@
+// std.compress.gzip: the gzip container (RFC 1952) over DEFLATE (phase 6e,
+// decisions D-361..D-367).
+//
+// A member is a 10-byte header (ID 1f 8b, CM 8, flags, MTIME, XFL, OS),
+// the optional FEXTRA / FNAME / FCOMMENT fields and FHCRC (skipped, the
+// header CRC checked), the DEFLATE data, then the CRC-32 (std.hash.crc32's)
+// and the length mod 2^32 of the member's data, little-endian.
+// `decompress` decodes every member of its input in turn, as gunzip does.
+// `compress` writes MTIME 0 and OS 255 (unknown), as Python's gzip module
+// does, so the output depends only on the data and the level (spec 8.6).
+// Pure safe Charmi.
+
+import std.collections.List
+import std.compress.deflate
+import std.compress.inflate
+import std.hash.crc32
+import std.heap
+import std.mem
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+const InflateError = inflate.InflateError
+
+fn le32(x: u32) [4]u8 {
+    [x.truncate(u8), (x >> 8).truncate(u8), (x >> 16).truncate(u8), (x >> 24).truncate(u8)]
+}
+
+/// Appends a one-member gzip file of `data` at `level` to `out`; the
+/// encoder's state comes from `alloc`.  On `Err` `out` is as it was.
+pub fn compress(
+    alloc: Allocator,
+    data: []u8,
+    level: Range(u8, 0, 10),
+    out: &mut List(u8),
+) AllocError!void {
+    let start = out.len()
+    match compress_body(alloc, data, level, out) {
+        Ok(_) => Ok({}),
+        Err(e) => {
+            out.truncate(start)
+            Err(e)
+        },
+    }
+}
+
+fn compress_body(
+    alloc: Allocator,
+    data: []u8,
+    level: Range(u8, 0, 10),
+    out: &mut List(u8),
+) AllocError!void {
+    // XFL: 2 for the slowest level, 4 for the fastest (RFC 1952)
+    var xfl: u8 = 0
+    if level == 9 { xfl = 2 }
+    if level == 1 { xfl = 4 }
+    let h: [10]u8 = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 255]
+    out.extend_from_slice(&h)?
+    deflate.compress(alloc, data, level, out)?
+    let c = le32(crc32.crc32(data))
+    out.extend_from_slice(&c)?
+    let n = le32(data.len.truncate(u32))
+    out.extend_from_slice(&n)
+}
+
+/// Decodes every gzip member of `data`, appending at most `limit` bytes in
+/// all to `out`; the decoder's state comes from `out.alloc`.  Trailing
+/// zero bytes (padding) are ignored, as gunzip does; anything else after a
+/// member must be another member (`BadHeader` otherwise).  Empty input is
+/// `Truncated`.  On `Err` `out` is as it was.
+pub fn decompress(data: []u8, out: &mut List(u8), limit: usize) InflateError!void {
+    let start = out.len()
+    var d = match inflate.Inflater.init_format(out.alloc, inflate.Format.Gzip) {
+        Ok(x) => x,
+        Err(_) => return Err(InflateError.OutOfMemory),
+    }
+    let r = members(&mut d, data, out, limit)
+    d.deinit()
+    match r {
+        Ok(_) => Ok({}),
+        Err(e) => {
+            out.truncate(start)
+            Err(e)
+        },
+    }
+}
+
+fn all_zero(xs: []u8) bool {
+    for b in xs {
+        if b != 0 { return false }
+    }
+    true
+}
+
+fn members(
+    d: &mut inflate.Inflater,
+    data: []u8,
+    out: &mut List(u8),
+    limit: usize,
+) InflateError!void {
+    var rest = data
+    var first = true
+    // each pass decodes one member and consumes at least its 18 bytes
+    loop {
+        if not first and all_zero(rest) { return Ok({}) }
+        first = false
+        let p = d.feed(rest, out, limit)?
+        if not p.is_done() { return Err(InflateError.Truncated) }
+        if p.consumed == 0 { return Err(InflateError.Truncated) }
+        rest = rest.slice(p.consumed, rest.len) ?? return Err(InflateError.Truncated)
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "gzip known file and members" (alloc: Allocator) {
+    // gzip.compress(b"abc", mtime=0)
+    let known: [23]u8 = [
+        0x1f,
+        0x8b,
+        0x08,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x02,
+        0xff,
+        0x4b,
+        0x4c,
+        0x4a,
+        0x06,
+        0x00,
+        0xc2,
+        0x41,
+        0x24,
+        0x35,
+        0x03,
+        0x00,
+        0x00,
+        0x00,
+    ]
+    var out = List(u8).init(alloc)
+    let a = decompress(&known, &mut out, 100)
+    let one = a.is_ok() and mem.eql(u8, out.as_slice(), "abc")
+    // two members and padding
+    var two: [50]u8 = [0u8] ** 50
+    for i in 0usize..23usize {
+        two[i] = known[i]
+        two[23 + i] = known[i]
+    }
+    out.clear()
+    let b = decompress(&two, &mut out, 100)
+    let both = b.is_ok() and mem.eql(u8, out.as_slice(), "abcabc")
+    // a wrong ISIZE
+    var bad = known
+    bad[19] = 4
+    out.clear()
+    let c = decompress(&bad, &mut out, 100)
+    let none = out.len() == 0
+    out.deinit()
+    testing.expect(one and both and none)?
+    testing.expect(match c { Err(InflateError.ChecksumMismatch) => true, _ => false })?
+}
+
+test "gzip round trip" (alloc: Allocator) {
+    var z = List(u8).init(alloc)
+    var back = List(u8).init(alloc)
+    let r = compress(alloc, "gzip gzip gzip gzip", 9, &mut z)
+    let ok = r.is_ok() and z.len() > 18
+    let d = decompress(z.as_slice(), &mut back, 1000)
+    let same = d.is_ok() and mem.eql(u8, back.as_slice(), "gzip gzip gzip gzip")
+    z.deinit()
+    back.deinit()
+    testing.expect(ok and same)?
+}

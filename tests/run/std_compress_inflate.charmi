@@ -1,0 +1,415 @@
+// std.compress.inflate (phase 6e, decisions D-361..D-363): hand-built raw
+// DEFLATE blocks -- stored, fixed (literals and a match), dynamic (zlib's
+// encoding of 100 bytes of text), a stored block followed by a fixed one,
+// 10,000 empty stored blocks -- and every `InflateError`, each from the
+// smallest input that shows it; the edge sizes 0, 1, 255, 256, 258, 32,768,
+// 32,769, 65,535 and 65,536 (one-shot and one byte at a time), a match at
+// distance exactly 32,768, and a `limit` of 0 and of exactly the output
+// length.  The vectors were checked against Python's zlib.
+// expect-output:
+// stored: hi
+// fixed: abcabc
+// dynamic: 100 bytes, crc32 ok
+// two blocks: hi!
+// 10000 empty stored blocks: x
+// Truncated
+// BadBlockType
+// BadStoredLength
+// BadCodeLengths (HLIT 287)
+// BadCodeLengths (over-subscribed)
+// BadCodeLengths (no end of block)
+// BadSymbol
+// BadDistance (before the output)
+// BadDistance (code 30)
+// BadHeader (zlib CM 7)
+// ChecksumMismatch (zlib)
+// LimitExceeded
+// OutOfMemory (state)
+// OutOfMemory (output)
+// sizes: 0 1 255 256 258 32768 32769 65535 65536 ok
+// distance 32768: ok
+// limit 0 of empty: ok; limit 0 of 1 byte: LimitExceeded; exact limit: ok
+// errors are final: BadBlockType again
+// live allocations: 0
+import std.collections.List
+import std.compress.deflate
+import std.compress.inflate
+import std.compress.zlib
+import std.hash.crc32
+import std.heap
+import std.io
+import std.mem
+import std.str.fmt
+
+const InflateError = inflate.InflateError
+
+fn name(e: InflateError) []u8 {
+    match e {
+        InflateError.Truncated => "Truncated",
+        InflateError.BadBlockType => "BadBlockType",
+        InflateError.BadStoredLength => "BadStoredLength",
+        InflateError.BadCodeLengths => "BadCodeLengths",
+        InflateError.BadSymbol => "BadSymbol",
+        InflateError.BadDistance => "BadDistance",
+        InflateError.BadHeader => "BadHeader",
+        InflateError.ChecksumMismatch => "ChecksumMismatch",
+        InflateError.LimitExceeded => "LimitExceeded",
+        InflateError.OutOfMemory => "OutOfMemory",
+    }
+}
+
+// The 100 bytes zlib encodes as DYNAMIC (level 9, raw).
+const TEXT =
+    "The compiler never inserts destruction. A linear value must, on every control-flow path, be consumed"
+const DYNAMIC: [85]u8 = [
+    0x15,
+    0xcc,
+    0xd1,
+    0x0d,
+    0x80,
+    0x30,
+    0x08,
+    0x45,
+    0xd1,
+    0x55,
+    0xde,
+    0x00,
+    0xd5,
+    0x1d,
+    0xdc,
+    0xc1,
+    0x05,
+    0xaa,
+    0x62,
+    0x6c,
+    0x42,
+    0xa1,
+    0x01,
+    0x5a,
+    0xe3,
+    0xf6,
+    0xea,
+    0xcf,
+    0xfd,
+    0xbb,
+    0x67,
+    0xbd,
+    0x08,
+    0xbb,
+    0xd6,
+    0x56,
+    0x98,
+    0x0c,
+    0x42,
+    0xe3,
+    0x6b,
+    0x11,
+    0x27,
+    0x0b,
+    0xc7,
+    0x41,
+    0x1e,
+    0xd6,
+    0xf7,
+    0x28,
+    0x2a,
+    0x33,
+    0x16,
+    0x70,
+    0x11,
+    0xca,
+    0x86,
+    0x91,
+    0xb9,
+    0x13,
+    0x6a,
+    0xf7,
+    0x48,
+    0x50,
+    0xc1,
+    0x7f,
+    0x3c,
+    0x9f,
+    0x20,
+    0x61,
+    0xca,
+    0xd3,
+    0xc9,
+    0x7a,
+    0xa3,
+    0xe5,
+    0xb8,
+    0x12,
+    0xb6,
+    0xdf,
+    0x15,
+    0xef,
+    0x95,
+    0x8e,
+    0x17,
+]
+const NO_EOB: [42]u8 = [
+    0x05,
+    0xc0,
+    0x01,
+    0x04,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x90,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+]
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    run(env.allocator(), dyn io.Writer(&mut o))?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(
+        dyn io.Writer(&mut o),
+    )?
+    env.finish()
+    Ok({})
+}
+
+fn run(a: mem.Allocator, w: dyn io.Writer) !void {
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    blocks(&mut out, w)?
+    errors(a, &mut out, w)?
+    sizes(a, &mut out, w)?
+    out.deinit()
+    Ok({})
+}
+
+fn blocks(out: &mut List(u8), w: dyn io.Writer) !void {
+    let stored: [7]u8 = [0x01, 0x02, 0x00, 0xfd, 0xff, 0x68, 0x69]
+    let _ = inflate.decompress(&stored, out, 100)?
+    fmt("stored: {}\n", out.as_slice()).write_to(w)?
+    out.clear()
+    let fixed: [6]u8 = [0x4b, 0x4c, 0x4a, 0x06, 0x22, 0x00]
+    let _ = inflate.decompress(&fixed, out, 100)?
+    fmt("fixed: {}\n", out.as_slice()).write_to(w)?
+    out.clear()
+    let n = inflate.decompress(&DYNAMIC, out, 1000)?
+    let same = n == 85 and
+        mem.eql(u8, out.as_slice(), TEXT) and
+        crc32.crc32(out.as_slice()) == crc32.crc32(TEXT)
+    fmt("dynamic: {} bytes, crc32 {}\n", out.len(), verdict(same)).write_to(w)?
+    out.clear()
+    let two: [10]u8 = [0x00, 0x02, 0x00, 0xfd, 0xff, 0x68, 0x69, 0x53, 0x04, 0x00]
+    let _ = inflate.decompress(&two, out, 100)?
+    fmt("two blocks: {}\n", out.as_slice()).write_to(w)?
+    out.clear()
+    var many = List(u8).init(out.alloc)
+    errdefer many.deinit()
+    let empty: [5]u8 = [0x00, 0x00, 0x00, 0xff, 0xff]
+    for _ in 0u32..10000u32 { many.extend_from_slice(&empty)? }
+    let last: [6]u8 = [0x01, 0x01, 0x00, 0xfe, 0xff, 0x78]
+    many.extend_from_slice(&last)?
+    let _ = inflate.decompress(many.as_slice(), out, 1)?
+    many.deinit()
+    fmt("10000 empty stored blocks: {}\n", out.as_slice()).write_to(w)?
+    out.clear()
+    Ok({})
+}
+
+fn verdict(ok: bool) []u8 {
+    if ok { return "ok" }
+    "WRONG"
+}
+
+fn show(r: InflateError!usize, note: []u8, w: dyn io.Writer) !void {
+    match r {
+        Ok(_) => fmt("unexpected success{}\n", note).write_to(w)?,
+        Err(e) => fmt("{}{}\n", name(e), note).write_to(w)?,
+    }
+    Ok({})
+}
+
+fn show_z(r: InflateError!void, note: []u8, w: dyn io.Writer) !void {
+    match r {
+        Ok(_) => fmt("unexpected success{}\n", note).write_to(w)?,
+        Err(e) => fmt("{}{}\n", name(e), note).write_to(w)?,
+    }
+    Ok({})
+}
+
+fn errors(a: mem.Allocator, out: &mut List(u8), w: dyn io.Writer) !void {
+    let stored: [7]u8 = [0x01, 0x02, 0x00, 0xfd, 0xff, 0x68, 0x69]
+    show(inflate.decompress(stored[0..6], out, 100), "", w)?
+    let bad_type: [1]u8 = [0x07]
+    show(inflate.decompress(&bad_type, out, 100), "", w)?
+    let bad_len: [7]u8 = [0x01, 0x02, 0x00, 0x00, 0x00, 0x68, 0x69]
+    show(inflate.decompress(&bad_len, out, 100), "", w)?
+    let hlit: [7]u8 = [0xf5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    show(inflate.decompress(&hlit, out, 100), " (HLIT 287)", w)?
+    let over: [12]u8 = [0x05, 0xe0, 0x93, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x00, 0x00, 0x00]
+    show(inflate.decompress(&over, out, 100), " (over-subscribed)", w)?
+    show(inflate.decompress(&NO_EOB, out, 100), " (no end of block)", w)?
+    let bad_sym: [3]u8 = [0x4b, 0x1c, 0x03]
+    show(inflate.decompress(&bad_sym, out, 100), "", w)?
+    let far: [3]u8 = [0x03, 0x02, 0x00]
+    show(inflate.decompress(&far, out, 100), " (before the output)", w)?
+    let d30: [4]u8 = [0x4b, 0x04, 0x3e, 0x00]
+    show(inflate.decompress(&d30, out, 100), " (code 30)", w)?
+    // zlib.compress(b"abc") with CM 7, then with its Adler-32 changed
+    let cm7: [11]u8 = [0x77, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27]
+    show_z(zlib.decompress(&cm7, out, 100), " (zlib CM 7)", w)?
+    let sum: [11]u8 = [0x78, 0x9c, 0x4b, 0x4c, 0x4a, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x28]
+    show_z(zlib.decompress(&sum, out, 100), " (zlib)", w)?
+    let fixed: [6]u8 = [0x4b, 0x4c, 0x4a, 0x06, 0x22, 0x00]
+    show(inflate.decompress(&fixed, out, 5), "", w)?
+    // a FixedBuffer too small for the decoder's state, then one too small
+    // for the output
+    var tiny: [256]u8 = [0u8] ** 256
+    let fb = heap.FixedBuffer.init(&mut tiny)
+    var small = List(u8).init(fb.allocator())
+    let rs = inflate.decompress(&fixed, &mut small, 100)
+    small.deinit()
+    show(rs, " (state)", w)?
+    var mid = List(u8).init(a)
+    errdefer mid.deinit()
+    let aaa: [16384]u8 = [0x41u8] ** 16384
+    deflate.compress(a, &aaa, 9, &mut mid)?
+    var room: [45056]u8 = [0u8] ** 45056
+    let fb2 = heap.FixedBuffer.init(&mut room)
+    var tight = List(u8).init(fb2.allocator())
+    let rt = inflate.decompress(mid.as_slice(), &mut tight, 20000)
+    tight.deinit()
+    show(rt, " (output)", w)?
+    mid.deinit()
+    if out.len() != 0 { w.print("an error left output behind\n")? }
+    Ok({})
+}
+
+// Bytes 0..n of a pattern with matches and literals.
+fn pattern(out: &mut List(u8), n: usize) mem.AllocError!void {
+    var s: u32 = 12345
+    for i in 0usize..n {
+        s = s *% 1103515245 +% 12345
+        var b = (s >> 16).truncate(u8)
+        if (i / 300) % 2 == 0 { b = b & 3 }
+        out.push(b)?
+    }
+    Ok({})
+}
+
+fn sizes(a: mem.Allocator, out: &mut List(u8), w: dyn io.Writer) !void {
+    let ns: [9]usize = [0, 1, 255, 256, 258, 32768, 32769, 65535, 65536]
+    var src = List(u8).init(a)
+    errdefer src.deinit()
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var good = true
+    w.print("sizes:")?
+    for n in ns {
+        for lv in 0u8..3u8 {
+            let level: Range(u8, 0, 10) = (lv * 4) % 10
+            src.clear()
+            z.clear()
+            out.clear()
+            pattern(&mut src, n)?
+            deflate.compress(a, src.as_slice(), level, &mut z)?
+            let used = inflate.decompress(z.as_slice(), out, n)?
+            good = good and used == z.len() and mem.eql(u8, out.as_slice(), src.as_slice())
+            // one byte at a time
+            out.clear()
+            var d = inflate.Inflater.init(a)?
+            errdefer d.deinit()
+            var done = false
+            for i in 0usize..z.len() {
+                let one = z.as_slice().slice(i, i +% 1) ?? break
+                let p = d.feed(one, out, n)?
+                done = p.is_done()
+            }
+            d.deinit()
+            good = good and done and mem.eql(u8, out.as_slice(), src.as_slice())
+        }
+        fmt(" {}", n).write_to(w)?
+    }
+    fmt(" {}\n", verdict(good)).write_to(w)?
+    // a match at distance exactly 32,768: a stored block of 32,768 bytes,
+    // then a fixed block copying 258 bytes from the start
+    src.clear()
+    z.clear()
+    out.clear()
+    pattern(&mut src, 32768)?
+    let h: [5]u8 = [0x00, 0x00, 0x80, 0xff, 0x7f]
+    z.extend_from_slice(&h)?
+    z.extend_from_slice(src.as_slice())?
+    // BFINAL 1, BTYPE 01, length code 285 (8 bits 11000101), distance code
+    // 29 (11101) with 13 extra bits 8191, end of block (0000000)
+    let tail: [5]u8 = [0x1b, 0xbd, 0xff, 0x1f, 0x00]
+    z.extend_from_slice(&tail)?
+    let _ = inflate.decompress(z.as_slice(), out, 40000)?
+    let first = src.as_slice().slice(0, 258) ?? ""
+    let copy = out.as_slice().slice(32768, 33026) ?? "x"
+    let far_ok = out.len() == 33026 and mem.eql(u8, first, copy)
+    fmt("distance 32768: {}\n", verdict(far_ok)).write_to(w)?
+    // limits
+    out.clear()
+    z.clear()
+    deflate.compress(a, "", 6, &mut z)?
+    let e0 = inflate.decompress(z.as_slice(), out, 0).is_ok()
+    z.clear()
+    deflate.compress(a, "x", 6, &mut z)?
+    let e1 = inflate.decompress(z.as_slice(), out, 0)
+    z.clear()
+    deflate.compress(a, TEXT, 6, &mut z)?
+    let exact = inflate.decompress(z.as_slice(), out, TEXT.len).is_ok()
+    w.print("limit 0 of empty: ")?
+    w.print(verdict(e0))?
+    w.print("; limit 0 of 1 byte: ")?
+    match e1 {
+        Ok(_) => w.print("WRONG")?,
+        Err(e) => w.print(name(e))?,
+    }
+    fmt("; exact limit: {}\n", verdict(exact)).write_to(w)?
+    // an error is final
+    var d = inflate.Inflater.init(a)?
+    errdefer d.deinit()
+    let bad_type: [1]u8 = [0x07]
+    let _ = d.feed(&bad_type, out, 10)
+    let again = d.feed(&[0x03u8, 0x00], out, 10)
+    d.deinit()
+    match again {
+        Ok(_) => w.print("errors are final: WRONG\n")?,
+        Err(e) => fmt("errors are final: {} again\n", name(e)).write_to(w)?,
+    }
+    z.deinit()
+    src.deinit()
+    Ok({})
+}

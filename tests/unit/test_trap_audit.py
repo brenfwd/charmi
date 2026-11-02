@@ -76,6 +76,46 @@ def is_noreturn_call(ins, groups: set[str], noreturn_fns: set[str]) -> bool:
     return False
 
 
+SWITCH = re.compile(r"\s*switch i\d+ \S+, label (%\S+) \[(.*)\]\s*$", re.S)
+CASE = re.compile(r"i\d+ (-?\d+), label (%\S+)")
+MASKED = re.compile(r"= and i\d+ \S+, (\d+)\s*$")
+
+
+def covered_switch_default(blocks, b) -> bool:
+    """True when block ``b`` is only ``unreachable`` and every branch to it
+    is the default of a ``switch`` on ``and X, M`` whose cases are exactly
+    0..M: LLVM's covered switch (SimplifyCFG's ``default.unreachable``),
+    provably dead, since the masked value has no other value (phase 6e,
+    decisions D-366)."""
+    if len(list(b.instructions)) != 1:
+        return False
+    names = ("%" + b.name, '%"' + b.name + '"')
+    found = False
+    for blk in blocks:
+        for ins in blk.instructions:
+            if ins.opcode not in TERMINATORS:
+                continue
+            text = str(ins)
+            if not any(re.search(re.escape(n) + r"(?![\w.\-\"])", text) for n in names):
+                continue
+            m = SWITCH.match(text) if ins.opcode == "switch" else None
+            if m is None or m.group(1) not in names:
+                return False
+            values = set()
+            for v, dest in CASE.findall(m.group(2)):
+                if dest in names:
+                    return False
+                values.add(int(v))
+            ops = list(ins.operands)
+            masked = MASKED.search(str(ops[0])) if len(ops) > 0 else None
+            if masked is None:
+                return False
+            if values != set(range(int(masked.group(1)) + 1)):
+                return False
+            found = True
+    return found
+
+
 def audit_module(mod, text: str, where: str) -> list[str]:
     """The trap-audit problems of the parsed module ``mod`` (``text`` is
     its IR text, for attribute groups)."""
@@ -112,6 +152,8 @@ def audit_module(mod, text: str, where: str) -> list[str]:
                     pass  # `std.hint.unreachable()`: what `unsafe` code promised (phase 5.3, D-326)
                 elif ins.opcode == "unreachable":
                     dead = bi > 0 and not any(t == b for t in targets)
+                    if not dead and prev is None and covered_switch_default(blocks, b):
+                        dead = True
                     if not dead and (prev is None or not is_noreturn_call(prev, groups, noreturn_fns)):
                         after = "at the start of its block" if prev is None else f"after `{str(prev).strip()}`"
                         problems.append(f"{where}: `@{fn.name}` has a reachable `unreachable` {after}")
@@ -380,6 +422,34 @@ b:
         self.assertEqual(len(problems), 2, problems)
         self.assertIn("after `call void @puts(ptr null)`", problems[0])
         self.assertIn("at the start of its block", problems[1])
+
+    def test_covered_switch_default_is_allowed(self):
+        """Phase 6e (D-366): LLVM turns an exhaustive test of `x & 3` into a
+        switch whose default is `unreachable`; that block is dead.  An
+        uncovered switch (a case missing, or no mask) is still reported."""
+        ir = self.BASE + """
+define i32 @f(i64 %x) nounwind {
+entry:
+  %k = and i64 %x, 3
+  switch i64 %k, label %default.unreachable [
+    i64 0, label %a
+    i64 1, label %a
+    i64 2, label %b
+    i64 3, label %b
+  ]
+a:
+  ret i32 0
+b:
+  ret i32 1
+default.unreachable:
+  unreachable
+}
+"""
+        self.assertEqual(audit_ir_text(ir, "t"), [])
+        missing = ir.replace("    i64 3, label %b\n", "")
+        self.assertEqual(len(audit_ir_text(missing, "t")), 1)
+        unmasked = ir.replace("%k = and i64 %x, 3", "%k = add i64 %x, 3")
+        self.assertEqual(len(audit_ir_text(unmasked, "t")), 1)
 
     def test_traps_are_reported(self):
         for name in TRAP_NAMES:

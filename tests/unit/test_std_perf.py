@@ -15,6 +15,16 @@ three runs, against generous limits, so a loaded CI host does not fail them
   SHA-256 and MD5 digests of a 1 KiB string evaluate under the default
   quota in under 2 s.
 * 10,000,000 ``isqrt(u64, ..)`` calls run in under 1 s at ``-O2``.
+
+Phase 6e (std.compress, decisions D-361..D-366; ``Compress``, marked
+``@performance`` so ./ci.sh runs it in its serial stage): at ``-O2``, inflate
+of 16 MiB of zlib-level-6 word text >= 80 MB/s of output, deflate of it at
+level 1 >= 30 MB/s and at level 6 >= 10 MB/s of input (measured 2026-11-02:
+about 205, 118 and 29 MB/s); the level-6 size of the corpus (docs/spec.md,
+docs/internals.md, std/collections.charmi, std/str/format.charmi) within 5%
+of Python's ``zlib.compress(level=6)`` (measured: 171,618 vs 171,344 bytes, +0.2%); ``import
+std.compress`` adds under 2 s of CPU to ``check`` of hello; the inflater's
+match-copy loop calls nothing.
 """
 
 from __future__ import annotations
@@ -27,10 +37,16 @@ import tempfile
 import time
 import unittest
 
-from charmi0 import codegen, driver
-from charmi0.diagnostics import Diagnostics
+import random
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from charmi0 import codegen, driver  # noqa: E402
+from charmi0.diagnostics import Diagnostics  # noqa: E402
+from tests.procs import performance  # noqa: E402
 
 # MB/s floors (expected speed is several times higher).
 FLOORS = {"crc32": 150, "md5": 150, "sha1": 100, "sha256": 60, "sip24": 300, "fx": 500}
@@ -281,6 +297,145 @@ pub fn main() i32 { (A[0] ^ B[0]).truncate(i32) as i32 }
         # The default eval quota is not exceeded (no C002: check() is clean)
         # and the two digests take under 2 s on top of loading std.hash.
         self.assertLess(timed(text) - plain, 2.0)
+
+
+COMPRESS = """
+import std.collections.List
+import std.compress.deflate
+import std.compress.zlib
+import std.heap
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+    fn clock() i64
+}
+const Z = @embed_file("text.zz")
+const CORPUS = @embed_file("corpus.txt")
+pub fn main() i32 {
+    var text = List(u8).init(heap.page())
+    var z = List(u8).init(heap.page())
+    let t0 = unsafe { clock() }
+    let r = zlib.decompress(Z, &mut text, 1 << 26)
+    let t1 = unsafe { clock() }
+    let r1 = deflate.compress(heap.page(), text.as_slice(), 1, &mut z)
+    let t2 = unsafe { clock() }
+    let n1 = z.len()
+    z.clear()
+    let r6 = deflate.compress(heap.page(), text.as_slice(), 6, &mut z)
+    let t3 = unsafe { clock() }
+    let n6 = z.len()
+    z.clear()
+    let rc = zlib.compress(heap.page(), CORPUS, 6, &mut z)
+    let ok = r.is_ok() and r1.is_ok() and r6.is_ok() and rc.is_ok()
+    unsafe { printf("%lld %lld %lld %llu %llu %llu %llu %d\\n".ptr, t1 -% t0, t2 -% t1, t3 -% t2, text.len() as u64, n1 as u64, n6 as u64, z.len() as u64, ok as i32) }
+    text.deinit()
+    z.deinit()
+    0
+}
+"""
+
+CORPUS_FILES = ["docs/spec.md", "docs/internals.md", "std/collections.charmi", "std/str/format.charmi"]
+
+
+def word_text(n: int) -> bytes:
+    with open(os.path.join(ROOT, "docs", "spec.md"), "rb") as fh:
+        words = fh.read().split()
+    rng = random.Random(6005)
+    out = bytearray()
+    while len(out) < n:
+        out += rng.choice(words) + (b"\n" if rng.random() < 0.08 else b" ")
+    return bytes(out[:n])
+
+
+@performance
+class Compress(Tmp):
+    def test_throughput_and_ratio(self) -> None:
+        mib16 = 16 << 20
+        text = word_text(mib16)
+        with open(os.path.join(self.tmp, "text.zz"), "wb") as fh:
+            fh.write(zlib.compress(text, 6))
+        corpus = b""
+        for f in CORPUS_FILES:
+            with open(os.path.join(ROOT, f), "rb") as fh:
+                corpus += fh.read()
+        with open(os.path.join(self.tmp, "corpus.txt"), "wb") as fh:
+            fh.write(corpus)
+        exe = self.build(COMPRESS)
+        best = [float("inf")] * 3
+        sizes: list[int] = []
+        for _ in range(3):
+            p = subprocess.run([exe], capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            f = p.stdout.split()
+            self.assertEqual(f[7], "1", p.stdout)
+            self.assertEqual(int(f[3]), mib16)
+            for i in range(3):
+                best[i] = min(best[i], max(int(f[i]), 1) / 1_000_000)
+            sizes = [int(f[4]), int(f[5]), int(f[6])]
+        mb = mib16 / 1e6
+        self.assertGreaterEqual(mb / best[0], 80, "inflate: %.0f MB/s" % (mb / best[0]))
+        self.assertGreaterEqual(mb / best[1], 30, "deflate level 1: %.0f MB/s" % (mb / best[1]))
+        self.assertGreaterEqual(mb / best[2], 10, "deflate level 6: %.0f MB/s" % (mb / best[2]))
+        # valid and close to zlib in size
+        self.assertLess(sizes[0], len(zlib.compress(text, 1)) * 1.05)
+        self.assertLess(sizes[1], len(zlib.compress(text, 6)) * 1.05)
+        theirs = len(zlib.compress(corpus, 6))
+        self.assertLess(sizes[2], theirs * 1.05, "corpus at level 6: %d vs zlib %d" % (sizes[2], theirs))
+
+    def test_import_budget(self) -> None:
+        def timed(text: str) -> float:
+            best = float("inf")
+            for _ in range(5):
+                start = time.process_time()
+                self.assertEqual(self.check(text), [])
+                best = min(best, time.process_time() - start)
+            return best
+
+        plain = timed("pub fn main() void {}\n")
+        with_import = timed("import std.compress\npub fn main() void {}\n")
+        self.assertLess(with_import - plain, 2.0)
+
+    def test_match_copy_calls_nothing(self) -> None:
+        src = """
+import std.collections.List
+import std.compress.inflate
+import std.heap
+pub fn main() i32 {
+    var out = List(u8).init(heap.page())
+    let r = inflate.decompress("\\x4b\\x4c\\x4a\\x06\\x22\\x00", &mut out, 100)
+    out.deinit()
+    match r { Ok(_) => 0, Err(_) => 1 }
+}
+"""
+        path = self.write(src)
+        ll = os.path.join(self.tmp, "pre.ll")
+        r = subprocess.run([sys.executable, "-m", "charmi0", "build", path, "-O2", "--emit-llvm=" + ll, "-o",
+                            os.path.join(self.tmp, "p")], cwd=ROOT, capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(ll) as fh:
+            text = fh.read()
+
+        def body(ir: str, name: str) -> str | None:
+            i = ir.find("define")
+            while i >= 0:
+                end = ir.find("\n}", i)
+                head = ir[i:ir.find("\n", i)]
+                if name in head:
+                    return ir[i:end]
+                i = ir.find("\ndefine", end)
+                if i >= 0:
+                    i += 1
+            return None
+
+        pre = body(text, "inflate.copy_match")
+        self.assertIsNotNone(pre, "no copy_match in the emitted IR")
+        assert pre is not None
+        self.assertNotIn(" call ", pre)
+        tm = codegen.create_target_machine(codegen.Options(opt_level=2))
+        mod = codegen.parse_and_verify(text)
+        codegen.optimize(mod, tm, 2)
+        post = body(str(mod), "inflate.copy_match")
+        if post is not None:  # inlined into its caller otherwise
+            self.assertNotIn(" call ", post)
 
 
 if __name__ == "__main__":

@@ -3270,6 +3270,67 @@ a non-Linux build.
   own returns hold no loan (B004).  `collections.drain_take_raw` lets a
   drain hand out such elements without keeping the container borrowed.
 
+### std.compress (phase 6e, D-361..D-367)
+
+Pure, safe Charmi (no `extern`, no `unsafe`; a grep test): std/compress.charmi
+(module `std.compress`, `pub import`s and aliases) over
+std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
+(P006 is never needed) and every index is masked (`& WMASK`, `& WIN_MASK`,
+`% 288`) or tested, so no proof needs `unsafe`.
+
+* **Inflate state.** `Inflater` holds a `mem.Box(State)`: the 32 KiB window
+  `win`, `produced` / `flushed` (bytes of this member made and appended to
+  `out`; the window holds the `produced - flushed <= WSIZE` unflushed ones),
+  `total` (the stream's output, for `limit`), the bit buffer `bits` / `cnt`
+  (LSB first), the current block's codes `lit` / `dist` (a `Huff`: a
+  1024-entry `fast` table of `sym | len << 9` for codes up to 10 bits, and
+  RFC 1951's `count` / `sym` for the canonical walk of longer ones), the
+  dynamic header's `lens`, the container's header / trailer bytes and the
+  running Adler-32 or CRC-32 `check` (folded in as the window is flushed),
+  and the sticky `err`.
+* **The state machine** (`run`): modes `HEADER` (zlib's 2 bytes; gzip's
+  sub-steps `FIXED`, `XLEN`, `EXTRA`, `NAME`, `COMMENT`, `HCRC`), `BLOCK`
+  (3 bits), `STORED_LEN` (align, 4 bytes), `STORED` (bytes straight from the
+  input), `DYN_COUNTS` (14 bits), `DYN_CLENS` (3 bits each), `DYN_LENS`
+  (code-length symbols with their repeats), `CODES` (`code_step`: one
+  literal, end of block, or length + distance pair), `TRAILER` (after the
+  window is flushed, so `check` is final) and `DONE`.  Each step is atomic:
+  it pulls input bytes into the bit buffer until it has the bits it needs
+  (`need`, `peek_symbol`) and changes nothing else when the input runs out,
+  so the next `feed` repeats it; each completed step consumes input or
+  produces output, so `run` terminates.  Pulling only on demand keeps fewer
+  than 8 bits buffered at every step boundary, so `Done` reports the exact
+  bytes used.  Before a `CODES` step the window keeps room for a 258-byte
+  match (`make_room` flushes); the match copy is a byte loop with masked
+  indices and no call (tests/unit/test_std_perf.py checks the IR).  `stop`
+  (only `ZlibReader`, through `feed_until`) ends a call once `total`
+  reaches it.  The fixed codes and the length / distance tables are built
+  at compile time by the same `build` (comptime `const`s).
+* **Deflate state.** `Deflater` holds a `mem.Box(DState)`: the 64 KiB window
+  (`strstart`, `lookahead`), `head` / `prev` hash chains (`u16`, 0 = none),
+  the block's symbol buffer (`sym_lit`, `sym_dist`, 16,384 entries) and
+  frequencies, `block_start` / `block_bytes` (the input the block covers,
+  for a stored block), the lazy-match state, a 16 KiB output stage `obuf`
+  with the bit buffer, and three work trees.  `absorb` copies input into
+  the window and runs `fast` (levels 1-3) or `lazy` (4-9) down to 262 bytes
+  of lookahead (all of it when flushing); a full window ends the block and
+  `slide`s by 32 KiB.  `end_block` computes the stored, fixed and dynamic
+  sizes (`build_lengths`: Moffat's in-place construction, then miniz's
+  length limit; `cl_runs` for the code-length RLE) and sends the smallest.
+  Room for all the output a call can cause is reserved in `out` first
+  (`reserve_for`), so the bit writer never fails.
+* **Containers.** zlib and gzip framing live in the inflater's `HEADER` /
+  `TRAILER` modes (so `ZlibReader` streams them) and in
+  `zlib.compress` / `gzip.compress` around `deflate.compress`.
+  `zlib.ZlibReader` feeds 4 KiB input chunks to its `Inflater` with
+  `feed_until` and serves `read` from a pending `List(u8)`; after `Done`
+  it checks what follows by the decoder's `format()` (zlib: nothing; gzip:
+  more members or zero padding; raw: stop), and a decoding error clears
+  `pending` and is kept in `failed` for every later `read` (D-367);
+  `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
+  writer after each call.  The constructors take the `Inflater` /
+  `Deflater` by value (B004's single-parameter rule, D-366).
+
 ### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
 
 std/target.charmi (`arch`, `os`, `cpu`, `has_feature`, ...), std/arch.charmi

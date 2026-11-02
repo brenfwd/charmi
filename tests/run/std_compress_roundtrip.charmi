@@ -1,0 +1,194 @@
+// std.compress round trips (phase 6e, decisions D-361..D-364): at every
+// level, a 300-byte input encodes to the same bytes however its writes are
+// split (every split point), and its encoding decodes to the input however
+// the input to `feed` is split (every split point); a 100,000-byte input
+// (the window slides) written in 1,000-byte pieces equals the one-shot
+// encoding; a sync `flush` lets a decoder produce everything written so
+// far, and the stream then continues.
+// expect-output:
+// level 0: ok
+// level 1: ok
+// level 2: ok
+// level 3: ok
+// level 4: ok
+// level 5: ok
+// level 6: ok
+// level 7: ok
+// level 8: ok
+// level 9: ok
+// sync flush: 11 bytes before the flush, 22 in all
+// live allocations: 0
+import std.collections.List
+import std.compress.deflate
+import std.compress.inflate
+import std.io
+import std.mem
+import std.str.fmt
+
+fn verdict(ok: bool) []u8 {
+    if ok { return "ok" }
+    "no"
+}
+
+fn pattern(out: &mut List(u8), n: usize, seed: u32) mem.AllocError!void {
+    var s = seed
+    for i in 0usize..n {
+        s = s *% 1103515245 +% 12345
+        var b = (s >> 16).truncate(u8)
+        if (i / 50) % 3 != 0 { b = 97 +% (b & 3) }
+        out.push(b)?
+    }
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let a = env.allocator()
+    var src = List(u8).init(a)
+    errdefer src.deinit()
+    var big = List(u8).init(a)
+    errdefer big.deinit()
+    pattern(&mut src, 300, 7)?
+    pattern(&mut big, 100000, 9)?
+    for lv in 0u8..10u8 {
+        let level: Range(u8, 0, 10) = lv % 10
+        let ok = level_ok(a, src.as_slice(), big.as_slice(), level)?
+        fmt("level {}: {}\n", lv, verdict(ok)).write_to(w)?
+    }
+    sync_flush(a, w)?
+    big.deinit()
+    src.deinit()
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}
+
+// Writes `data` split at `k` (and finishes) into `out`.
+fn split_write(
+    a: mem.Allocator,
+    data: []u8,
+    k: usize,
+    level: Range(u8, 0, 10),
+    out: &mut List(u8),
+) mem.AllocError!void {
+    var d = deflate.Deflater.init(a, level)?
+    errdefer d.deinit()
+    let x = data.slice(0, k) ?? ""
+    let y = data.slice(k, data.len) ?? ""
+    d.write(x, out)?
+    d.write(y, out)?
+    match d.finish(out) {
+        Ok(_) => Ok({}),
+        Err((e, back)) => {
+            back.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Decodes `z` fed in two pieces split at `j`.
+fn split_feed(a: mem.Allocator, z: []u8, j: usize, out: &mut List(u8)) inflate.InflateError!bool {
+    var d = match inflate.Inflater.init(a) {
+        Ok(x) => x,
+        Err(_) => return Err(inflate.InflateError.OutOfMemory),
+    }
+    errdefer d.deinit()
+    let x = z.slice(0, j) ?? ""
+    let y = z.slice(j, z.len) ?? ""
+    let p = d.feed(x, out, 1000000)?
+    var done = p.is_done()
+    if not done {
+        let q = d.feed(y, out, 1000000)?
+        done = q.is_done() and q.consumed == y.len
+    }
+    d.deinit()
+    Ok(done)
+}
+
+fn level_ok(a: mem.Allocator, src: []u8, big: []u8, level: Range(u8, 0, 10)) !bool {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var z2 = List(u8).init(a)
+    errdefer z2.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    var ok = true
+    deflate.compress(a, src, level, &mut z)?
+    for k in 0usize..(src.len + 1) {
+        z2.clear()
+        split_write(a, src, k, level, &mut z2)?
+        ok = ok and mem.eql(u8, z.as_slice(), z2.as_slice())
+    }
+    for j in 0usize..(z.len() +% 1) {
+        out.clear()
+        let done = split_feed(a, z.as_slice(), j, &mut out)?
+        ok = ok and done and mem.eql(u8, out.as_slice(), src)
+    }
+    // the big input, in pieces and at once
+    z.clear()
+    z2.clear()
+    deflate.compress(a, big, level, &mut z)?
+    var d = deflate.Deflater.init(a, level)?
+    errdefer d.deinit()
+    var rest = big
+    while rest.len > 0 {
+        let n = rest.len.min(1000)
+        let part = rest.slice(0, n) ?? break
+        d.write(part, &mut z2)?
+        rest = rest.slice(n, rest.len) ?? break
+    }
+    match d.finish(&mut z2) {
+        Ok(_) => {},
+        Err((e, back)) => {
+            back.deinit()
+            return Err(e)
+        },
+    }
+    ok = ok and mem.eql(u8, z.as_slice(), z2.as_slice())
+    out.clear()
+    let _ = inflate.decompress(z.as_slice(), &mut out, big.len)?
+    ok = ok and mem.eql(u8, out.as_slice(), big)
+    out.deinit()
+    z2.deinit()
+    z.deinit()
+    Ok(ok)
+}
+
+fn sync_flush(a: mem.Allocator, w: dyn io.Writer) !void {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    var out = List(u8).init(a)
+    errdefer out.deinit()
+    var d = deflate.Deflater.init(a, 6)?
+    errdefer d.deinit()
+    d.write("hello, sync", &mut z)?
+    d.flush(&mut z)?
+    let cut = z.len()
+    d.write(" and after", &mut z)?
+    d.write("!", &mut z)?
+    match d.finish(&mut z) {
+        Ok(_) => {},
+        Err((e, back)) => {
+            back.deinit()
+            return Err(e)
+        },
+    }
+    var r = inflate.Inflater.init(a)?
+    errdefer r.deinit()
+    let first = z.as_slice().slice(0, cut) ?? ""
+    let p = r.feed(first, &mut out, 100)?
+    let before = out.len()
+    let rest = z.as_slice().slice(cut, z.len()) ?? ""
+    let q = r.feed(rest, &mut out, 100)?
+    r.deinit()
+    let ok = not p.is_done() and
+        q.is_done() and
+        mem.eql(u8, out.as_slice(), "hello, sync and after!")
+    fmt("sync flush: {} bytes before the flush, {} in all", before, out.len()).write_to(w)?
+    w.print(if ok { "\n" } else { "!\n" })?
+    out.deinit()
+    z.deinit()
+    Ok({})
+}
