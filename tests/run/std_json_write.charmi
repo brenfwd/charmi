@@ -1,0 +1,194 @@
+// std.json streaming writer (phase 6g, decisions D-378): the pretty golden
+// output onto stdout through a `dyn io.Writer`, the escapes of every
+// control byte, `u64.MAX` and `i128.MIN` as exact digits, floats that read
+// back as the same bits, and every `Misuse` / `NonFinite` / `TooDeep`
+// path as a value.
+// expect-output:
+// {
+//   "name": "ping",
+//   "n": [
+//     18446744073709551615,
+//     -170141183460469231731687303715884105728,
+//     0.1
+//   ],
+//   "ok": true,
+//   "empty": [],
+//   "nested": {
+//     "x": null
+//   }
+// }
+// escapes: ok
+// floats: ok
+// misuse: 17 of 17
+// live allocations: 0
+import std.collections.List
+import std.io
+import std.json
+import std.json.write
+import std.mem
+import std.str.fmt
+
+fn doc_into(w: &mut json.Writer) json.WriteError!void {
+    w.begin_object()?
+    w.key("name")?
+    w.string("ping")?
+    w.key("n")?
+    w.begin_array()?
+    w.int(u64, u64.MAX)?
+    w.int(i128, i128.MIN)?
+    w.float(0.1)?
+    w.end_array()?
+    w.key("ok")?
+    w.bool_value(true)?
+    w.key("empty")?
+    w.begin_array()?
+    w.end_array()?
+    w.key("nested")?
+    w.begin_object()?
+    w.key("x")?
+    w.null_value()?
+    w.end_object()?
+    w.end_object()?
+    w.finish()
+}
+
+fn escapes_ok(alloc: mem.Allocator) bool {
+    var lw = write.ListWriter.init(alloc)
+    let wrote = escapes_into(&mut lw)
+    let out = lw.into_list()
+    let want =
+        "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\""
+    let ok = wrote and mem.eql(u8, out.as_slice(), want)
+    out.deinit()
+    ok
+}
+
+// Every control byte 0..31 as one string: the short forms, `\u00XX` for the rest.
+fn escapes_into(lw: &mut write.ListWriter) bool {
+    var all: [32]u8 = [0u8] ** 32
+    let view: []mut u8 = &mut all
+    var i: usize = 0
+    while i < 32 {
+        let slot = view.get_mut(i) ?? return false
+        *slot = i.truncate(u8)
+        i = i +% 1
+    }
+    var w = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    let bytes: []u8 = &all
+    w.string(bytes).is_ok()
+}
+
+// Writes `x`, parses it, compares the bits.
+fn float_round_trips(alloc: mem.Allocator, x: f64) bool {
+    var lw = write.ListWriter.init(alloc)
+    let wrote = float_into(&mut lw, x)
+    let out = lw.into_list()
+    var ok = false
+    if wrote {
+        match json.parse(alloc, out.as_slice(), json.ParseOptions.default()) {
+            Ok(doc) => {
+                ok = (doc.root().as_f64() ?? 0.5).bit_cast(u64) == x.bit_cast(u64)
+                doc.deinit()
+            },
+            Err(_) => {},
+        }
+    }
+    out.deinit()
+    ok
+}
+
+fn float_into(lw: &mut write.ListWriter, x: f64) bool {
+    var w = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    w.float(x).is_ok() and w.finish().is_ok()
+}
+
+fn code(r: json.WriteError!void) u8 {
+    match r {
+        Ok(_) => 0,
+        Err(.Io(_)) => 1,
+        Err(.Misuse) => 2,
+        Err(.NonFinite) => 3,
+        Err(.TooDeep) => 4,
+    }
+}
+
+// How many of the misuse paths are values of the right kind.
+fn misuse_checks(lw: &mut write.ListWriter) usize {
+    var n: usize = 0
+    var a = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    if code(a.end_object()) == 2 { n = n +% 1 }
+    if code(a.end_array()) == 2 { n = n +% 1 }
+    if code(a.key("k")) == 2 { n = n +% 1 }
+    if code(a.finish()) == 2 { n = n +% 1 }
+    if code(a.begin_array()) == 0 and code(a.end_object()) == 2 { n = n +% 1 }
+    if code(a.key("k")) == 2 { n = n +% 1 }
+    if code(a.finish()) == 2 { n = n +% 1 }
+    if code(a.end_array()) == 0 and code(a.finish()) == 0 { n = n +% 1 }
+    if code(a.null_value()) == 2 { n = n +% 1 }
+    var b = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    if code(b.begin_object()) == 0 and code(b.null_value()) == 2 { n = n +% 1 }
+    if code(b.begin_object()) == 2 { n = n +% 1 }
+    if code(b.key("a")) == 0 and code(b.key("b")) == 2 { n = n +% 1 }
+    if code(b.end_object()) == 2 { n = n +% 1 }
+    if code(b.float(0.0 / 0.0)) == 3 and code(b.float(1.0 / 0.0)) == 3 { n = n +% 1 }
+    let bad: [2]u8 = [195, 40]
+    if code(b.string(&bad)) == 2 and code(b.key(&bad)) == 2 { n = n +% 1 }
+    if code(b.raw_number("0x1")) == 2 and
+        code(b.raw_number("1e")) == 2 and
+        code(b.raw_number(".5")) == 2 {
+        n = n +% 1
+    }
+    var c = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    var i: usize = 0
+    var deep: u8 = 0
+    while i < 130 {
+        let r = code(c.begin_array())
+        if r != 0 {
+            deep = r
+            break
+        }
+        i = i +% 1
+    }
+    if deep == 4 and i == 128 { n = n +% 1 }
+    n
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let a = env.allocator()
+    var w = json.Writer.init(dyn io.Writer(&mut o), json.Pretty { indent: 2 })
+    doc_into(&mut w)?
+    o.print("\n")?
+    let e = escapes_ok(a)
+    let mut_floats = [
+        0.1,
+        1e21,
+        1e-7,
+        5e-324,
+        1.7976931348623157e308,
+        123456789.125,
+        0.30000000000000004,
+        1e22,
+        4.35,
+        2.2250738585072014e-308,
+    ]
+    var f = true
+    for x in mut_floats { f = f and float_round_trips(a, x) }
+    f = f and float_round_trips(a, 0.0 - 0.0)
+    var mlw = write.ListWriter.init(a)
+    let n = misuse_checks(&mut mlw)
+    mlw.deinit()
+    var s: []u8 = "FAILED"
+    if e { s = "ok" }
+    fmt("escapes: {}\n", s).write_to(dyn io.Writer(&mut o))?
+    s = "FAILED"
+    if f { s = "ok" }
+    fmt("floats: {}\n", s).write_to(dyn io.Writer(&mut o))?
+    fmt("misuse: {} of 17\n", n).write_to(dyn io.Writer(&mut o))?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(
+        dyn io.Writer(&mut o),
+    )?
+    env.finish()
+    Ok({})
+}

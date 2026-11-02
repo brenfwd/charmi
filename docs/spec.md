@@ -1192,7 +1192,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [x] `std.net`: TCP/UDP, DNS, non-blocking sockets.
 - [ ] `std.event`: epoll (Linux) and kqueue (macOS). The epoll backend landed with `std.net` in 6c; this stays unticked until 6h adds kqueue.
 - [x] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
-- [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
+- [x] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
 - [ ] `std.fiber` (7.4): stackful fibers on `std.event` with a context-switch intrinsic for x86-64 and aarch64 (Linux, macOS), `spawn` with a P007-checked stack size and guard page, spawn hands the closure back on failure, closures may borrow through a linear `JoinHandle`, blocking-style `Conn` / `Listener`, cross-thread `Inbox(T)`; no async/await. Checklist: docs/checklists/phase6i-fiber.md.
 

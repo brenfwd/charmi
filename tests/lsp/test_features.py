@@ -2494,3 +2494,88 @@ class CryptoFeatureTest(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             self.assertEqual(self.c.open("file://" + path, text), [], rel)
+
+
+JSON_PROGRAM = """\
+import std.json
+import std.heap
+
+const Job = struct { pub id: u32, pub next: *u8 }
+
+fn first(doc: &json.Document) bool {
+    let v = doc.root().get("a")
+    v.is_some()
+}
+
+fn dump(j: &Job, w: &mut json.Writer) json.WriteError!void {
+    json.encode(Job, j, w)
+}
+
+pub fn main() i32 { 0 }
+"""
+
+
+class JsonFeatureTest(unittest.TestCase):
+    """Phase 6g (decisions D-376..D-381): hover on `json.encode` and
+    `JsonRef.get` shows their `///` docs, the C011 of a type with a pointer
+    field names the field path in its related information, completion after
+    `import std.json.` and `json.`, and opening each std/json file publishes
+    nothing."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("json_demo.charmi")
+        cls.diags = cls.c.open(cls.uri, JSON_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(JSON_PROGRAM, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def complete(self, old: str, new: str, at: str, version: int) -> list[str]:
+        text = JSON_PROGRAM.replace(old, new)
+        self.c.change(self.uri, version, [{"text": text}])
+        self.c.diagnostics_for(self.uri, version)
+        try:
+            line, ch = find(text, at, 0, len(at))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            return [i["label"] for i in r["items"]]
+        finally:
+            self.c.change(self.uri, version + 1, [{"text": JSON_PROGRAM}])
+            self.c.diagnostics_for(self.uri, version + 1)
+
+    def test_c011_names_the_field_path(self):
+        self.assertEqual([d["code"] for d in self.diags], ["C011"])
+        d = self.diags[0]
+        self.assertIn("Job.next", d["message"])
+        msgs = [r["message"] for r in d["relatedInformation"]]
+        self.assertTrue(any("`Job.next`" in m and "no JSON form" in m for m in msgs), msgs)
+        self.assertTrue(any("instance" in m for m in msgs), msgs)
+
+    def test_hover(self):
+        h = self.hover("json.encode", 6)
+        self.assertIn("fn std.json.encode(comptime T: type", h)
+        self.assertIn("by reflection over `T`", h)
+        h = self.hover('.get("a")', 2)
+        self.assertIn("fn get(self: std.json.JsonRef, key: []u8) ?std.json.JsonRef", h)
+        self.assertIn("first member of an object", h)
+
+    def test_completion(self):
+        labels = self.complete("import std.heap\n", "import std.json.\n", "import std.json.", 10)
+        for m in ("write", "derive"):
+            self.assertIn(m, labels)
+        labels = self.complete("    v.is_some()\n", "    json.\n", "    json.", 20)
+        for name in ("parse", "Document", "JsonRef", "Writer", "encode", "decode", "ParseOptions", "write"):
+            self.assertIn(name, labels)
+
+    def test_opening_std_json_files(self):
+        for rel in ("std/json.charmi", "std/json/write.charmi", "std/json/derive.charmi"):
+            path = os.path.join(ROOT, rel)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(self.c.open("file://" + path, text), [], rel)

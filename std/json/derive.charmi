@@ -1,0 +1,996 @@
+// std.json.derive: reflection-derived JSON encoding and decoding (phase 6g, decisions
+// D-376..D-381; spec 3.2, 6.1).
+//
+// `encode(T, &x, &mut w)` writes any supported `T` onto a `json.Writer`,
+// generated per type by `comptime if` / `comptime for` over reflection
+// (`T.kind_of`, `T.fields`, `T.variants`, `@field`, `@tag_of`,
+// `@payload_of`):
+//
+// * `bool`; integers and `Range`s (exact digits, `u128` / `i128` too);
+//   `f32` / `f64` (shortest digits; NaN and infinities are `NonFinite`).
+// * `[]u8`, `Str`, `String`: strings.  Other slices, arrays, tuples and
+//   `List(T)`: arrays.
+// * `?T`: `null` or the value.
+// * A struct: an object of its visible fields in declaration order (a
+//   private field of a type from another module is not listed by
+//   reflection, so it is skipped).
+// * A payload-free enum variant: its name as a string; a variant with a
+//   payload: `{"Variant": payload}`, a tuple payload (`Rect(u32, u32)`) as
+//   an array.
+// * `Map(String, V)` and `Map(Str, V)`: an object.
+// * Any struct or enum with a method `to_json(self: &Self, w: &mut
+//   json.Writer) WriteError!void` is written by it.
+//
+// Anything else (pointers, closures, `dyn`, unions, results, ...) is
+// `@compile_error` (C011) naming the type and the field path.  A type that
+// reaches itself is C011 too ("recursive type: use json.Document"): the
+// generator keeps the names of the types on the current path.
+
+import std.collections.List
+import std.io
+import std.json
+import std.json.write
+import std.mem
+import std.meta
+import std.str
+import std.str.Str
+import std.str.String
+import std.str.parse as sparse
+import std.testing
+
+const Writer = write.Writer
+const WriteError = write.WriteError
+
+/// Writes `*x` as JSON onto `w`; see the module doc for the mapping.
+pub fn encode(comptime T: type, x: &T, w: &mut Writer) WriteError!void {
+    encode_at(T, x, w, T.name, "")
+}
+
+fn is(comptime T: type, comptime k: TypeKind) bool {
+    (T.kind_of as usize) == (k as usize)
+}
+
+fn same(comptime A: type, comptime B: type) bool { comptime { A == B } }
+
+fn eq(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        let x = a.get(i) ?? return false
+        let y = b.get(i) ?? return false
+        if *x != *y { return false }
+        i = i +% 1
+    }
+    true
+}
+
+fn prefixed(n: []u8, p: []u8) bool {
+    let head = n.slice(0, p.len) ?? return false
+    eq(head, p)
+}
+
+// `h` contains `n`.
+fn has_part(h: []u8, n: []u8) bool {
+    var i: usize = 0
+    while i +% n.len <= h.len {
+        let part = h.slice(i, i +% n.len) ?? return false
+        if eq(part, n) { return true }
+        i = i +% 1
+    }
+    false
+}
+
+// `a` then `b` in comptime memory (comptime-only; the `comptime_int` keeps
+// the result out of run-time code, D-137).
+fn cat(a: []u8, b: []u8) ([]u8, comptime_int) {
+    let n = a.len +% b.len
+    let buf = @comptime_alloc(u8, n)
+    var k: usize = 0
+    for x in a {
+        unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each cell written once
+        k = k +% 1
+    }
+    for x in b {
+        unsafe { *buf.add(k) = x }  // SAFETY: as above
+        k = k +% 1
+    }
+    (@comptime_slice(buf, n), 0)
+}
+
+// The visited-type set is a byte string of entries, each a two-byte length
+// (big endian) and the type's name, so no name (it may hold any byte, e.g.
+// `Tag("q|I|q")`) can be confused with a neighbour or a part of another.
+// `seen` with `name` added (comptime-only, like `cat`).
+fn seen_add(seen: []u8, name: []u8) ([]u8, comptime_int) {
+    let hdr = @comptime_alloc(u8, 2)
+    unsafe { *hdr.add(0) = (name.len >> 8).truncate(u8) }  // SAFETY: two cells
+    unsafe { *hdr.add(1) = name.len.truncate(u8) }  // SAFETY: two cells
+    (cat(seen, cat(@comptime_slice(hdr, 2), name).0).0, 0)
+}
+
+// `name` is an entry of `seen`.
+fn seen_has(seen: []u8, name: []u8) bool {
+    var i: usize = 0
+    while i +% 2 <= seen.len {
+        let hi = *(seen.get(i) ?? return false) as usize
+        let lo = *(seen.get(i +% 1) ?? return false) as usize
+        let l = hi * 256 +% lo
+        let entry = seen.slice(i +% 2, i +% 2 +% l) ?? return false
+        if eq(entry, name) { return true }
+        i = i +% 2 +% l
+    }
+    false
+}
+
+fn is_bytes(comptime T: type) bool {
+    comptime if is(T, .Slice) { return same(T.child, u8) }
+    false
+}
+
+fn is_option(comptime T: type) bool {
+    comptime if is(T, .Enum) { return prefixed(T.name, "?") }
+    false
+}
+
+// `std.collections.List(..)` / `Map(..)` instances are known by their
+// names: only std.collections can declare types so named.
+fn is_list(comptime T: type) bool {
+    comptime if is(T, .Struct) { return prefixed(T.name, "std.collections.List(") }
+    false
+}
+
+fn is_text_map(comptime T: type) bool {
+    comptime if is(T, .Struct) {
+        return prefixed(T.name, "std.collections.Map(std.str.String,") or
+            prefixed(T.name, "std.collections.Map(std.str.Str,")
+    }
+    false
+}
+
+fn is_text(comptime T: type) bool {
+    comptime if same(T, Str) or same(T, String) { return true }
+    false
+}
+
+fn unsupported(comptime T: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("json.encode: cannot encode `", T.name).0
+        m = cat(m, "` at `").0
+        m = cat(m, path).0
+        cat(
+            m,
+            "`: pointers, closures, dyn, unions and results have no JSON form; give the type a `to_json` method",
+        ).0
+    }
+}
+
+fn recursive(comptime T: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("json.encode: recursive type `", T.name).0
+        m = cat(m, "` at `").0
+        m = cat(m, path).0
+        cat(m, "`: use json.Document").0
+    }
+}
+
+fn encode_at(
+    comptime T: type,
+    x: &T,
+    w: &mut Writer,
+    comptime path: []u8,
+    comptime seen: []u8,
+) WriteError!void {
+    comptime if is(T, .Ref) {
+        encode_at(T.child, *x, w, path, seen)
+    } else if is(T, .Bool) {
+        w.bool_value(*x)
+    } else if is(T, .Int) or is(T, .Range) {
+        w.int(T, *x)
+    } else if is(T, .Float) {
+        comptime if T.size == 4 { w.float32(*x) } else { w.float(*x as f64) }
+    } else if is_bytes(T) {
+        w.string(*x)
+    } else if is_text(T) {
+        w.string(x.as_str().bytes())
+    } else if is(T, .Slice) or is(T, .Array) {
+        write_seq(T.child, seq_of(T, x), w, comptime { cat(path, "[]").0 }, seen)
+    } else if is_list(T) {
+        let items = x.as_slice()
+        write_seq(
+            comptime { @type_of(items).child },
+            items,
+            w,
+            comptime { cat(path, "[]").0 },
+            seen,
+        )
+    } else if is(T, .Tuple) {
+        w.begin_array()?
+        comptime for f in T.fields {
+            encode_at(
+                f.ty,
+                &@field(*x, f.name),
+                w,
+                comptime { cat(cat(path, ".").0, f.name).0 },
+                seen,
+            )?
+        }
+        w.end_array()
+    } else if is_text_map(T) {
+        write_map(T, x, w, path, seen)
+    } else if is(T, .Struct) or is(T, .Enum) {
+        comptime if seen_has(seen, T.name) {
+            @compile_error(recursive(T, path))
+        } else if T.has("to_json") {
+            comptime if not same(@type_of(T.to_json), fn(&T, &mut Writer) WriteError!void) {
+                @compile_error(bad_to_json(T, path))
+            }
+            x.to_json(w)
+        } else {
+            encode_user(T, x, w, path, comptime { seen_add(seen, T.name).0 })
+        }
+    } else {
+        @compile_error(unsupported(T, path))
+    }
+}
+
+// A struct, an option or an enum (no override).
+fn encode_user(
+    comptime T: type,
+    x: &T,
+    w: &mut Writer,
+    comptime path: []u8,
+    comptime seen: []u8,
+) WriteError!void {
+    comptime if is(T, .Struct) {
+        w.begin_object()?
+        comptime for f in T.fields {
+            w.key(f.name)?
+            encode_at(
+                f.ty,
+                &@field(*x, f.name),
+                w,
+                comptime { cat(cat(path, ".").0, f.name).0 },
+                seen,
+            )?
+        }
+        w.end_object()
+    } else if is_option(T) {
+        let p = @payload_of(x, 0) ?? return w.null_value()
+        encode_at(T.variants[0].payload, p, w, path, seen)
+    } else if has_part(T.name, "!") {
+        @compile_error(unsupported(T, path))
+    } else {
+        let tag = @tag_of(x)
+        comptime for v in T.variants {
+            if tag == v.tag {
+                comptime if v.has_payload {
+                    w.begin_object()?
+                    w.key(v.name)?
+                    let p = @payload_of(x, v.tag) ?? return Err(WriteError.Misuse)
+                    comptime if is(v.payload, .Tuple) {
+                        w.begin_array()?
+                        comptime for f in v.payload.fields {
+                            encode_at(
+                                f.ty,
+                                &@field(*p, f.name),
+                                w,
+                                comptime { cat(cat(path, ".").0, v.name).0 },
+                                seen,
+                            )?
+                        }
+                        w.end_array()?
+                    } else {
+                        encode_at(
+                            v.payload,
+                            p,
+                            w,
+                            comptime { cat(cat(path, ".").0, v.name).0 },
+                            seen,
+                        )?
+                    }
+                    w.end_object()?
+                } else {
+                    w.string(v.name)?
+                }
+            }
+        }
+        Ok({})
+    }
+}
+
+// The elements of an array or slice type as a slice.
+fn seq_of(comptime T: type, x: &T) []T.child {
+    comptime if is(T, .Array) {
+        let b: []T.child = x
+        b
+    } else {
+        *x
+    }
+}
+
+fn write_seq(
+    comptime E: type,
+    xs: []E,
+    w: &mut Writer,
+    comptime path: []u8,
+    comptime seen: []u8,
+) WriteError!void {
+    w.begin_array()?
+    var i: usize = 0
+    while i < xs.len {
+        let e = xs.get(i) ?? break
+        encode_at(E, e, w, path, seen)?
+        i = i +% 1
+    }
+    w.end_array()
+}
+
+fn write_map(
+    comptime T: type,
+    x: &T,
+    w: &mut Writer,
+    comptime path: []u8,
+    comptime seen: []u8,
+) WriteError!void {
+    w.begin_object()?
+    var it = x.iter()
+    loop {
+        let (k, v) = it.next() ?? break
+        w.key(k.as_str().bytes())?
+        encode_at(comptime { @type_of(*v) }, v, w, comptime { cat(path, "{}").0 }, seen)?
+    }
+    w.end_object()
+}
+
+// -- decoding ----------------------------------------------------------------------------
+//
+// `json.decode(T, alloc, v)` is a macro (decisions D-379): it expands at the
+// call to `derive.run(T, Dec { alloc: alloc, root: v })`.  A std function
+// cannot return an owner built from two reference parameters (B004, D-099),
+// so the allocator and the value travel as ONE parameter, `Dec`; every
+// method below has `self: &Dec` as its only reference parameter and names
+// nodes by `NodeId` (plain data).  The struct, tuple and enum bodies are
+// generated by the macros `gen_struct`, `gen_tuple` and `gen_enum`: each
+// decodes the fields into locals, releases the ones already made on an
+// error (`errdefer mem.dispose`), then builds the value.
+
+/// What decoding can fail with; the payload is the node concerned (the
+/// object for `MissingField`, the second key for `DuplicateField`).
+pub const DecodeError = enum {
+    MissingField(json.NodeId),
+    DuplicateField(json.NodeId),
+    OutOfRange(json.NodeId),
+    WrongKind(json.NodeId),
+    OutOfMemory,
+}
+
+/// A `JsonRef` reduced to plain data (the document's address and the node),
+/// so that a decoded value, which owns copies of everything it holds, does
+/// not look like it borrows from the document (and the document's own
+/// borrows) at the call (decisions D-379).  Made by `erase`, used only by
+/// `run`, which is `unsafe`.
+pub const Root = struct {
+    pub addr: usize,
+    pub id: json.NodeId,
+}
+
+/// `v` as plain data; see `Root`.
+pub fn erase(v: json.JsonRef) Root {
+    let p = v.document() as *json.Document
+    // SAFETY: reading a pointer's bits is defined; `run` is the only reader.
+    let a = unsafe { @bit_cast(usize, p) }
+    Root { addr: a, id: v.node_id() }
+}
+
+/// The allocator a decoded value is made from and the value to decode.
+pub const Dec = struct {
+    pub alloc: mem.Allocator,
+    pub root: Root,
+
+    fn ref(self: &Self, id: json.NodeId) json.JsonRef {
+        // SAFETY: `run` (unsafe) requires the document of `root` to be alive
+        // and unchanged for the whole call; this reference does not escape
+        // it, and the decoded value copies what it keeps.
+        let doc = unsafe { &*(@bit_cast(*json.Document, self.root.addr)) }
+        match doc.ref_at(id) {
+            Some(r) => r,
+            None => doc.root(),
+        }
+    }
+
+    // The `k`th element of the array `id`.
+    fn nth(self: &Self, id: json.NodeId, k: usize) DecodeError!json.NodeId {
+        let r = self.ref(id)
+        match r.kind() {
+            .Array => {},
+            _ => return Err(DecodeError.WrongKind(id)),
+        }
+        if r.len() != k +% 1 and false { return Err(DecodeError.WrongKind(id)) }
+        let e = r.at(k) ?? return Err(DecodeError.WrongKind(id))
+        Ok(e.node_id())
+    }
+
+    // The array `id` has exactly `n` elements.
+    fn expect_len(self: &Self, id: json.NodeId, n: usize) DecodeError!void {
+        let r = self.ref(id)
+        match r.kind() {
+            .Array => {},
+            _ => return Err(DecodeError.WrongKind(id)),
+        }
+        if r.len() != n { return Err(DecodeError.WrongKind(id)) }
+        Ok({})
+    }
+
+    // The value of member `name` of the object `obj`: unique, or missing
+    // (`None` for a `?P` field).
+    fn field(
+        self: &Self,
+        comptime F: type,
+        obj: json.NodeId,
+        comptime name: []u8,
+        comptime path: []u8,
+        comptime seen: []u8,
+    ) DecodeError!F {
+        let o = self.ref(obj)
+        var it = o.entries()
+        var found: ?json.NodeId = None
+        loop {
+            let (k, vr) = it.next_bytes() ?? break
+            if eq(k, name) {
+                if found.is_some() { return Err(DecodeError.DuplicateField(vr.node_id())) }
+                found = Some(vr.node_id())
+            }
+        }
+        match found {
+            Some(fid) => self.at(F, fid, path, seen, true),
+            None => missing(F, obj),
+        }
+    }
+
+    fn int(self: &Self, comptime T: type, id: json.NodeId) DecodeError!T {
+        let r = self.ref(id)
+        match r.as_int(T) {
+            Some(x) => Ok(x),
+            None => {
+                let t = r.as_number_text() ?? return Err(DecodeError.WrongKind(id))
+                if has_part(t, ".") or has_part(t, "e") or has_part(t, "E") {
+                    return Err(DecodeError.WrongKind(id))
+                }
+                Err(DecodeError.OutOfRange(id))
+            },
+        }
+    }
+
+    fn float(self: &Self, comptime T: type, id: json.NodeId) DecodeError!T {
+        let r = self.ref(id)
+        let t = r.as_number_text() ?? return Err(DecodeError.WrongKind(id))
+        comptime if T.size == 4 {
+            Ok(sparse.parse_f32(t) ?? return Err(DecodeError.WrongKind(id)))
+        } else {
+            Ok(sparse.parse_f64(t) ?? return Err(DecodeError.WrongKind(id)))
+        }
+    }
+
+    fn string(self: &Self, id: json.NodeId) DecodeError!String {
+        let r = self.ref(id)
+        let s = r.as_str() ?? return Err(DecodeError.WrongKind(id))
+        var out = String.new(self.alloc)
+        match out.push_str(s) {
+            Ok(_) => Ok(out),
+            Err(_) => {
+                out.deinit()
+                Err(DecodeError.OutOfMemory)
+            },
+        }
+    }
+
+    fn list(
+        self: &Self,
+        comptime T: type,
+        comptime E: type,
+        id: json.NodeId,
+        comptime path: []u8,
+        comptime seen: []u8,
+    ) DecodeError!T {
+        let r = self.ref(id)
+        match r.kind() {
+            .Array => {},
+            _ => return Err(DecodeError.WrongKind(id)),
+        }
+        var out = T.init(self.alloc)
+        errdefer out.deinit()
+        var it = r.items()
+        loop {
+            let item = it.next() ?? break
+            let x = self.at(E, item.node_id(), comptime { cat(path, "[]").0 }, seen, true)?
+            match out.try_push(x) {
+                Ok(_) => {},
+                Err((_, back)) => {
+                    drop(E, back)
+                    return Err(DecodeError.OutOfMemory)
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    fn map(
+        self: &Self,
+        comptime T: type,
+        comptime V: type,
+        id: json.NodeId,
+        comptime path: []u8,
+        comptime seen: []u8,
+    ) DecodeError!T {
+        let r = self.ref(id)
+        match r.kind() {
+            .Object => {},
+            _ => return Err(DecodeError.WrongKind(id)),
+        }
+        var out = T.init(self.alloc)
+        errdefer out.deinit()
+        var it = r.entries()
+        loop {
+            let (k, vr) = it.next() ?? break
+            var key = String.new(self.alloc)
+            match key.push_str(k) {
+                Ok(_) => {},
+                Err(_) => {
+                    key.deinit()
+                    return Err(DecodeError.OutOfMemory)
+                },
+            }
+            let x = match self.at(V, vr.node_id(), comptime { cat(path, "{}").0 }, seen, true) {
+                Ok(x) => x,
+                Err(e) => {
+                    key.deinit()
+                    return Err(e)
+                },
+            }
+            match out.try_insert(key, x) {
+                Ok(prev) => {
+                    match prev {
+                        Some((k0, v0)) => {
+                            k0.deinit()
+                            drop(V, v0)
+                            return Err(DecodeError.DuplicateField(vr.node_id()))
+                        },
+                        None => {},
+                    }
+                },
+                Err((_, k1, v1)) => {
+                    k1.deinit()
+                    drop(V, v1)
+                    return Err(DecodeError.OutOfMemory)
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    fn option(
+        self: &Self,
+        comptime T: type,
+        id: json.NodeId,
+        comptime path: []u8,
+        comptime seen: []u8,
+    ) DecodeError!T {
+        let r = self.ref(id)
+        if r.is_null() { return Ok(None) }
+        let x = self.at(T.variants[0].payload, id, path, seen, false)?
+        Ok(Some(x))
+    }
+
+    // Decodes the node `id` as a `T`.  `owned`: the value is a component
+    // of one being built, so it must be disposable (an error later
+    // releases it).
+    fn at(
+        self: &Self,
+        comptime T: type,
+        id: json.NodeId,
+        comptime path: []u8,
+        comptime seen: []u8,
+        comptime owned: bool,
+    ) DecodeError!T {
+        comptime if owned and not disposable(T) {
+            @compile_error(not_disposable(T, path))
+        } else if is(T, .Bool) {
+            match self.ref(id).as_bool() {
+                Some(b) => Ok(b),
+                None => Err(DecodeError.WrongKind(id)),
+            }
+        } else if is(T, .Int) {
+            self.int(T, id)
+        } else if is(T, .Float) {
+            self.float(T, id)
+        } else if same(T, String) {
+            self.string(id)
+        } else if is_list(T) {
+            self.list(T, comptime { @type_of(T.as_slice).result.child }, id, path, seen)
+        } else if is_string_map(T) {
+            self.map(
+                T,
+                comptime { @type_of(T.get).result.variants[0].payload.child },
+                id,
+                path,
+                seen,
+            )
+        } else if is(T, .Tuple) {
+            gen_tuple(T)
+        } else if is(T, .Struct) or is(T, .Enum) {
+            comptime if seen_has(seen, T.name) {
+                @compile_error(recursive(T, path))
+            } else if is_option(T) {
+                self.option(T, id, path, comptime { seen_add(seen, T.name).0 })
+            } else if is(T, .Struct) {
+                comptime if no_decoder(T) { @compile_error(cannot_decode(T, path)) }
+                gen_struct(T)
+            } else if has_part(T.name, "!") {
+                @compile_error(cannot_decode(T, path))
+            } else {
+                gen_enum(T)
+            }
+        } else {
+            @compile_error(cannot_decode(T, path))
+        }
+    }
+}
+
+/// Decodes `d.root` as a `T` (the expansion of `json.decode`).  Unsafe: the
+/// document `d.root` was erased from must be alive during the call.
+pub unsafe fn run(comptime T: type, d: Dec) DecodeError!T {  // SAFETY: stated in the doc comment: the document is alive
+    d.at(T, d.root.id, T.name, "", false)
+}
+
+/// Destroys a decoded component: `deinit` for a disposable linear type, and
+/// for `?P` the payload's (`mem.dispose` knows no options).
+pub fn drop(comptime T: type, x: T) void {
+    comptime if is_option(T) {
+        match x {
+            Some(p) => drop(T.variants[0].payload, p),
+            None => {},
+        }
+    } else if disposable(T) {
+        mem.dispose(T, x)
+    } else {
+        // Not disposable: `at` has already reported C011 for this component
+        // (the build fails), so this only keeps that one error the only one.
+        unsafe { mem.leak(T, x) }  // SAFETY: unreachable in a program that compiles
+    }
+}
+
+// `mem.disposable`, and an option of a disposable type.
+fn disposable(comptime T: type) bool {
+    comptime if is_option(T) { return disposable(T.variants[0].payload) }
+    mem.disposable(T)
+}
+
+// What `at` does for a value that is not there: `None` for `?P`.
+fn missing(comptime F: type, obj: json.NodeId) DecodeError!F {
+    comptime if is_option(F) { Ok(None) } else { Err(DecodeError.MissingField(obj)) }
+}
+
+fn is_string_map(comptime T: type) bool {
+    comptime if is(T, .Struct) { return prefixed(T.name, "std.collections.Map(std.str.String,") }
+    false
+}
+
+// A struct json cannot build: with no fields only its own module can write
+// the literal (N008), and a std type (`Str`, ..) has private fields.
+fn no_decoder(comptime T: type) bool {
+    comptime {
+        T.fields.len == 0 or (prefixed(T.name, "std.") and not prefixed(T.name, "std.json."))
+    }
+}
+
+fn bad_to_json(comptime T: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("json.encode: `", T.name).0
+        m = cat(m, "` at `").0
+        m = cat(m, path).0
+        cat(
+            m,
+            "` has a `to_json` of the wrong type: it must be `fn to_json(self: &Self, w: &mut json.Writer) WriteError!void`",
+        ).0
+    }
+}
+
+fn not_disposable(comptime T: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("json.decode: `", T.name).0
+        m = cat(m, "` at `").0
+        m = cat(m, path).0
+        if is(T, .Tuple) {
+            cat(
+                m,
+                "` is a tuple with a linear component and a tuple cannot be disposable: use a struct with `pub const DISPOSABLE = true`",
+            ).0
+        } else {
+            cat(
+                m,
+                "` is linear and not disposable; declare `pub const DISPOSABLE = true` and `deinit` (std.mem.Deinit)",
+            ).0
+        }
+    }
+}
+
+fn cannot_decode(comptime T: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("json.decode: cannot decode `", T.name).0
+        m = cat(m, "` at `").0
+        m = cat(m, path).0
+        cat(
+            m,
+            "`: only bool, integers, floats, String, List, Map(String, V), ?T, tuples, structs and enums have a decoder",
+        ).0
+    }
+}
+
+// The code that builds a struct (or tuple) from its fields: each field
+// into a fresh local, released by an `errdefer` while later fields can
+// still fail, then one literal.  `is_struct` picks `T { f: g }` or `(g, ..)`.
+fn gen_fields(comptime T: type, comptime is_struct: bool) Tokens {
+    let TT = meta.ident("T")
+    let SELF = meta.ident("self")
+    let ID = meta.ident("id")
+    let PATH = meta.ident("path")
+    let SEEN = meta.ident("seen")
+    let NEWSEEN = quote { comptime { seen_add($SEEN, ($TT).name).0 } }
+    var lets = quote {}
+    var inits = quote {}
+    var k: usize = 0
+    comptime for f in T.fields {
+        let g = meta.gensym("g")
+        let ki = meta.lit(k)
+        let name = meta.lit(f.name)
+        comptime if is_struct {
+            let fname = meta.ident(f.name)
+            lets = lets.concat(quote {
+                let $g = ($SELF).field(($TT).fields[$ki].ty, $ID, $name, comptime { cat(cat($PATH, ".").0, $name).0 }, $NEWSEEN)?
+                errdefer drop(($TT).fields[$ki].ty, $g)
+            })
+            inits = inits.concat(quote { $fname: $g, })
+        } else {
+            lets = lets.concat(quote {
+                let $g = ($SELF).at(($TT).fields[$ki].ty, ($SELF).nth($ID, $ki)?, comptime { cat(cat($PATH, ".").0, $name).0 }, $NEWSEEN, true)?
+                errdefer drop(($TT).fields[$ki].ty, $g)
+            })
+            inits = inits.concat(quote { $g, })
+        }
+        k += 1
+    }
+    if is_struct {
+        quote {
+            {
+                match ($SELF).ref($ID).kind() {
+                    .Object => {},
+                    _ => return Err(DecodeError.WrongKind($ID)),
+                }
+                $lets
+                Ok($TT { $inits })
+            }
+        }
+    } else {
+        let n = meta.lit(k)
+        quote {
+            {
+                ($SELF).expect_len($ID, $n)?
+                $lets
+                Ok(( $inits ))
+            }
+        }
+    }
+}
+
+fn gen_struct(comptime T: type) Tokens { gen_fields(T, true) }
+
+fn gen_tuple(comptime T: type) Tokens { gen_fields(T, false) }
+
+// The code that builds an enum value: a string names a payload-free
+// variant, a one-member object `{"Variant": payload}` a variant with one.
+fn gen_enum(comptime T: type) Tokens {
+    let TT = meta.ident("T")
+    let SELF = meta.ident("self")
+    let ID = meta.ident("id")
+    let PATH = meta.ident("path")
+    let SEEN = meta.ident("seen")
+    let NEWSEEN = quote { comptime { seen_add($SEEN, ($TT).name).0 } }
+    var unit = quote {}
+    var carried = quote {}
+    var k: usize = 0
+    comptime for v in T.variants {
+        let ki = meta.lit(k)
+        let name = meta.lit(v.name)
+        let vname = meta.ident(v.name)
+        comptime if v.has_payload {
+            var pat = quote {}
+            var args = quote {}
+            comptime if is(v.payload, .Tuple) {
+                comptime for f in v.payload.fields {
+                    let a = meta.gensym("a")
+                    pat = pat.concat(quote { $a, })
+                    args = args.concat(quote { $a, })
+                }
+                carried = carried.concat(quote {
+                    if eq(key, $name) {
+                        let p = ($SELF).at(($TT).variants[$ki].payload, pid, comptime { cat(cat($PATH, ".").0, $name).0 }, $NEWSEEN, true)?
+                        let ( $pat ) = p
+                        return Ok(($TT).$vname($args))
+                    }
+                })
+            } else {
+                carried = carried.concat(quote {
+                    if eq(key, $name) {
+                        let p = ($SELF).at(($TT).variants[$ki].payload, pid, comptime { cat(cat($PATH, ".").0, $name).0 }, $NEWSEEN, true)?
+                        return Ok(($TT).$vname(p))
+                    }
+                })
+            }
+        } else {
+            unit = unit.concat(quote {
+                if eq(s, $name) { return Ok(($TT).$vname) }
+            })
+        }
+        k += 1
+    }
+    quote {
+        {
+            let r = ($SELF).ref($ID)
+            match r.kind() {
+                .String => {
+                    let s = r.as_bytes() ?? return Err(DecodeError.WrongKind($ID))
+                    $unit
+                    Err(DecodeError.WrongKind($ID))
+                },
+                .Object => {
+                    if r.len() != 1 { return Err(DecodeError.WrongKind($ID)) }
+                    var it = r.entries()
+                    let (key, pv) = it.next_bytes() ?? return Err(DecodeError.WrongKind($ID))
+                    let pid = pv.node_id()
+                    $carried
+                    Err(DecodeError.WrongKind($ID))
+                },
+                _ => Err(DecodeError.WrongKind($ID)),
+            }
+        }
+    }
+}
+
+// -- tests ---------------------------------------------------------------------------
+
+const TestColor = enum { Red, Green }
+const TestShape = enum { Dot, Circle(u32), Rect(u32, u32) }
+const TestInner = struct { pub a: u8, pub b: ?u16 }
+
+const TestRec = struct {
+    pub id: u32,
+    pub name: String,
+    pub tags: List(String),
+    pub inner: TestInner,
+    pub color: TestColor,
+    pub shape: TestShape,
+    pub x: f64,
+
+    pub const DISPOSABLE: bool = true
+
+    /// Frees the fields.
+    pub fn deinit(self: Self) void {
+        let TestRec { id: _, name, tags, inner: _, color: _, shape: _, x: _ } = self
+        name.deinit()
+        tags.deinit()
+    }
+}
+
+const TestPrivate = struct {
+    pub shown: u8,
+    hidden: u8,
+
+    /// A value with a private field.
+    pub fn make() TestPrivate { TestPrivate { shown: 1, hidden: 2 } }
+}
+
+fn encode_lw(comptime T: type, x: &T, lw: &mut write.ListWriter) bool {
+    var w = Writer.init(dyn io.Writer(lw), write.Pretty.compact())
+    encode(T, x, &mut w).is_ok() and w.finish().is_ok()
+}
+
+// The JSON of `*x` (empty when encoding failed).
+fn text_of(comptime T: type, alloc: mem.Allocator, x: &T) List(u8) {
+    var lw = write.ListWriter.init(alloc)
+    let _ = encode_lw(T, x, &mut lw)
+    lw.into_list()
+}
+
+// Decodes `src` as a `T`, encodes it again: that text, or the error name.
+fn again(comptime T: type, alloc: mem.Allocator, src: []u8) List(u8) {
+    var lw = write.ListWriter.init(alloc)
+    match json.parse(alloc, src, json.ParseOptions.default()) {
+        Err(_) => {
+            let _ = lw.write("parse")
+        },
+        Ok(doc) => {
+            // SAFETY: `doc` is alive until the `deinit` below.
+            match unsafe { run(T, Dec { alloc: alloc, root: erase(doc.root()) }) } {
+                Ok(x) => {
+                    let _ = encode_lw(T, &x, &mut lw)
+                    mem.dispose(T, x)
+                },
+                Err(e) => {
+                    let _ = lw.write(error_name(e))
+                },
+            }
+            doc.deinit()
+        },
+    }
+    lw.into_list()
+}
+
+fn error_name(e: DecodeError) []u8 {
+    let s: []u8 = match e {
+        .MissingField(_) => "MissingField",
+        .DuplicateField(_) => "DuplicateField",
+        .OutOfRange(_) => "OutOfRange",
+        .WrongKind(_) => "WrongKind",
+        .OutOfMemory => "OutOfMemory",
+    }
+    s
+}
+
+fn gives(alloc: mem.Allocator, comptime T: type, src: []u8, want: []u8) bool {
+    let out = again(T, alloc, src)
+    let ok = mem.eql(u8, out.as_slice(), want)
+    out.deinit()
+    ok
+}
+
+test "encode the supported kinds" (alloc: mem.Allocator) {
+    let i = TestInner { a: 1, b: None }
+    let t1 = text_of(TestInner, alloc, &i)
+    let sh = TestShape.Rect(2, 3)
+    let t2 = text_of(TestShape, alloc, &sh)
+    let c = TestColor.Green
+    let t3 = text_of(TestColor, alloc, &c)
+    let xs: [3]u8 = [1, 2, 3]
+    let t4 = text_of([3]u8, alloc, &xs)
+    let pr = TestPrivate.make()
+    let t5 = text_of(TestPrivate, alloc, &pr)
+    let ok = mem.eql(u8, t1.as_slice(), "{\"a\":1,\"b\":null}") and
+        mem.eql(u8, t2.as_slice(), "{\"Rect\":[2,3]}") and
+        mem.eql(u8, t3.as_slice(), "\"Green\"") and
+        mem.eql(u8, t4.as_slice(), "[1,2,3]") and
+        mem.eql(u8, t5.as_slice(), "{\"shown\":1,\"hidden\":2}")
+    t1.deinit()
+    t2.deinit()
+    t3.deinit()
+    t4.deinit()
+    t5.deinit()
+    testing.expect(ok)?
+}
+
+test "decode round trips and reports errors" (alloc: mem.Allocator) {
+    let full =
+        "{\"id\":7,\"name\":\"n\",\"tags\":[\"a\",\"b\"],\"inner\":{\"a\":1,\"b\":2},\"color\":\"Red\",\"shape\":{\"Circle\":5},\"x\":2.5}"
+    var ok = gives(alloc, TestRec, full, full)
+    ok = ok and gives(alloc, TestInner, "{\"a\":1,\"zzz\":0}", "{\"a\":1,\"b\":null}")
+    ok = ok and gives(alloc, TestInner, "{\"b\":1}", "MissingField")
+    ok = ok and gives(alloc, TestInner, "{\"a\":1,\"a\":2}", "DuplicateField")
+    ok = ok and gives(alloc, TestInner, "{\"a\":300}", "OutOfRange")
+    ok = ok and gives(alloc, TestInner, "{\"a\":-1}", "OutOfRange")
+    ok = ok and gives(alloc, TestInner, "{\"a\":1.5}", "WrongKind")
+    ok = ok and gives(alloc, TestInner, "[1]", "WrongKind")
+    ok = ok and gives(alloc, TestShape, "\"Dot\"", "\"Dot\"")
+    ok = ok and gives(alloc, TestShape, "{\"Rect\":[1,2]}", "{\"Rect\":[1,2]}")
+    ok = ok and gives(alloc, TestShape, "{\"Rect\":[1]}", "WrongKind")
+    ok = ok and gives(alloc, TestShape, "{\"Dot\":1}", "WrongKind")
+    ok = ok and gives(alloc, TestShape, "{\"Circle\":1,\"Dot\":2}", "WrongKind")
+    ok = ok and gives(alloc, TestColor, "\"Blue\"", "WrongKind")
+    testing.expect(ok)?
+}
+
+test "a failed decode releases what it made" (alloc: mem.Allocator) {
+    // `name` and `tags` are built before `inner` fails; the leak check of the test
+    // runner reports anything left.
+    let bad =
+        "{\"id\":7,\"name\":\"n\",\"tags\":[\"a\",\"b\"],\"inner\":{\"a\":\"x\"},\"color\":\"Red\",\"shape\":\"Dot\",\"x\":1}"
+    testing.expect(gives(alloc, TestRec, bad, "WrongKind"))?
+}

@@ -379,3 +379,39 @@ g.deinit()
   `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values:
   `OutOfMemory`, `InvalidLength` (an output of the wrong size: nothing is
   written), `InvalidKey`, `DecryptFailed`, `AuthFailed`, `Backend(code)`.
+
+## JSON (phase 6g)
+
+`std.json` (decisions D-376..D-381) is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
+encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once and keeps it
+in a read-only `pub alloc` field; every failure is a value.
+
+```
+import std.json
+
+let doc = json.parse(alloc, text, json.ParseOptions.default())?   // ParseError!Document
+errdefer doc.deinit()
+let name = doc.root().get("name") ?? return Err(error.NoName)      // ?JsonRef, borrows doc
+let n = (doc.root().get("count") ?? return Err(error.NoCount)).as_u64() ?? 0
+doc.deinit()                                                       // after the last JsonRef
+```
+
+* **Reading.** `JsonRef`: `kind`, `as_bool`, `as_i64` / `as_u64` / `as_int(T)` (an integer literal only: `1.0` is
+  `None`; a number keeps its text, so `u64.MAX` and 128-bit integers survive), `as_f64`, `as_number_text`, `as_str`,
+  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `items()`, `entries()`.  A `JsonRef` borrows its
+  `Document`: `doc.deinit()` while one is used later is `L008`.
+* **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
+  surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
+  `line_col(text)`).  `ParseOptions { max_depth: 128, max_nodes: 1 << 24 }`.  The parser is a loop (nesting costs
+  heap, not stack): 10,000 nested brackets with a larger `max_depth` is fine.
+* **Writing.** `json.Writer.init(dyn io.Writer(&mut out), json.Pretty { indent: 2 })` onto stdout, a `File`, a hasher,
+  `StrBuf(N)` or `json.write.ListWriter`; `begin_object`, `key`, `end_object`, `begin_array`, `end_array`,
+  `null_value`, `bool_value`, `int(T, x)`, `float(x)`, `string(s)`, `raw_number(s)`, `finish()`.  Calling them in an
+  order that is not one JSON value is `WriteError.Misuse`, never a panic.  `json.write.stringify(&doc, &mut w)` writes
+  a parsed document.
+* **Derived.** `json.encode(T, &x, &mut w)` (structs as objects of their public fields, `?T`, enums, `List`, `Map(String,
+  V)`, strings, numbers; a `to_json` method overrides; pointers and recursive types are `C011`, naming the field
+  path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
+  kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
+  Types of unbounded depth are modelled with `Document` itself.
+

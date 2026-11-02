@@ -1,0 +1,274 @@
+// std.json reflection-derived encoding and decoding (phase 6g, decisions
+// D-376..D-381): every supported kind round-trips through `json.encode`
+// and `json.decode`; a type's own `to_json` overrides the derivation;
+// missing, unknown and duplicate keys, out-of-range integers and wrong
+// kinds are values; a decode that fails after a `String` field was made
+// leaks nothing.
+// expect-output:
+// encode: ok
+// {"id":7,"name":"n\"x","tags":["a","b"],"inner":{"a":1,"b":null},"color":"Green","shape":{"Rect":[2,3]},"opt":9,"pair":[9,-4],"big":340282366920938463463374607431768211455,"f":0.1,"g":2.5,"flag":true,"attrs":{"k":5}}
+// round trip: ok
+// override: {"t":"T-5"}
+// unknown keys ignored: ok
+// missing optional: ok
+// missing: MissingField
+// duplicate: DuplicateField
+// out of range: OutOfRange
+// fraction for an integer: WrongKind
+// wrong kind: WrongKind
+// bad variant: WrongKind
+// unit variant: ok
+// payload variant: ok
+// failure after String leaks nothing: ok
+// failure in a list leaks nothing: ok
+// pretty: ok
+// live allocations: 0
+import std.collections.List
+import std.collections.Map
+import std.io
+import std.json
+import std.json.write.ListWriter
+import std.mem
+import std.str.Str
+import std.str.String
+import std.str.fmt
+
+const Color = enum { Red, Green }
+const Shape = enum { Circle(u32), Rect(u32, u32), Dot }
+const Inner = struct { pub a: u8, pub b: ?u16 }
+
+const Rec = linear struct {
+    pub id: u32,
+    pub name: String,
+    pub tags: List(String),
+    pub inner: Inner,
+    pub color: Color,
+    pub shape: Shape,
+    pub opt: ?u8,
+    pub pair: (u8, i64),
+    pub big: u128,
+    pub f: f32,
+    pub g: f64,
+    pub flag: bool,
+    pub attrs: Map(String, u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Rec {
+            id: _,
+            name,
+            tags,
+            inner: _,
+            color: _,
+            shape: _,
+            opt: _,
+            pair: _,
+            big: _,
+            f: _,
+            g: _,
+            flag: _,
+            attrs,
+        } = self
+        name.deinit()
+        tags.deinit()
+        attrs.deinit()
+    }
+}
+
+const Ticket = struct {
+    pub n: u8,
+
+    pub fn to_json(self: &Self, w: &mut json.Writer) json.WriteError!void {
+        w.begin_object()?
+        w.key("t")?
+        w.string("T-5")?
+        w.end_object()
+    }
+}
+
+const SAMPLE: []u8 =
+    "{\"id\":7,\"name\":\"n\\\"x\",\"tags\":[\"a\",\"b\"],\"inner\":{\"a\":1,\"b\":null},\"color\":\"Green\",\"shape\":{\"Rect\":[2,3]},\"opt\":9,\"pair\":[9,-4],\"big\":340282366920938463463374607431768211455,\"f\":0.1,\"g\":2.5,\"flag\":true,\"attrs\":{\"k\":5}}"
+
+fn encode_lw(comptime T: type, x: &T, lw: &mut ListWriter, pretty: json.Pretty) u8 {
+    var w = json.Writer.init(dyn io.Writer(lw), pretty)
+    match json.encode(T, x, &mut w) {
+        Ok(_) => {},
+        Err(_) => return 1,
+    }
+    match w.finish() {
+        Ok(_) => 0,
+        Err(_) => 2,
+    }
+}
+
+// Appends the JSON of `*x` to `out`.
+fn encode_into(comptime T: type, x: &T, out: &mut List(u8), pretty: json.Pretty) u8 {
+    var lw = ListWriter.init(out.alloc)
+    let c = encode_lw(T, x, &mut lw, pretty)
+    let l = lw.into_list()
+    let ok = out.extend_from_slice(l.as_slice()).is_ok()
+    l.deinit()
+    if c == 0 and not ok { return 3 }
+    c
+}
+
+fn code_of(e: json.DecodeError) u8 {
+    match e {
+        .MissingField(_) => 10,
+        .DuplicateField(_) => 11,
+        .OutOfRange(_) => 12,
+        .WrongKind(_) => 13,
+        .OutOfMemory => 14,
+    }
+}
+
+fn name_of(code: u8) []u8 {
+    let r: []u8 = match code {
+        0 => "ok",
+        1 => "parse",
+        2 => "encode",
+        10 => "MissingField",
+        11 => "DuplicateField",
+        12 => "OutOfRange",
+        13 => "WrongKind",
+        14 => "OutOfMemory",
+        _ => "differs",
+    }
+    r
+}
+
+// Decodes `text` as a `T` and encodes it again into `out`; 0 or an error code.
+fn again(comptime T: type, alloc: mem.Allocator, text: []u8, out: &mut List(u8)) u8 {
+    match json.parse(alloc, text, json.ParseOptions.default()) {
+        Err(_) => 1,
+        Ok(doc) => {
+            let r: u8 = match json.decode(T, alloc, doc.root()) {
+                Ok(x) => {
+                    let c = encode_into(T, &x, out, json.Pretty.compact())
+                    mem.dispose(T, x)
+                    if c == 0 { 0u8 } else { 2u8 }
+                },
+                Err(e) => code_of(e),
+            }
+            doc.deinit()
+            r
+        },
+    }
+}
+
+fn say(o: &io.Stdout, label: []u8, s: []u8) io.IoError!void {
+    o.print(label)?
+    o.print(": ")?
+    o.print(s)?
+    o.print("\n")
+}
+
+fn verdict(ok: bool) []u8 {
+    let s: []u8 = if ok { "ok" } else { "FAILED" }
+    s
+}
+
+// Compares the re-encoding of `text` as `T` with `want` (0 when equal).
+fn same_after(comptime T: type, alloc: mem.Allocator, text: []u8, want: []u8) []u8 {
+    var out = List(u8).init(alloc)
+    var r = again(T, alloc, text, &mut out)
+    if r == 0 and not mem.eql(u8, out.as_slice(), want) { r = 99 }
+    out.deinit()
+    name_of(r)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let a = env.allocator()
+
+    // encode a value built by hand, then decode the text it gave
+    var tags = List(String).init(a)
+    errdefer tags.deinit()
+    var t1 = String.from(a, Str.lit("a"))?
+    errdefer t1.deinit()
+    tags.push(t1)?
+    var t2 = String.from(a, Str.lit("b"))?
+    errdefer t2.deinit()
+    tags.push(t2)?
+    var attrs = Map(String, u8).init(a)
+    errdefer attrs.deinit()
+    var k = String.from(a, Str.lit("k"))?
+    errdefer k.deinit()
+    _ = attrs.insert(k, 5)?
+    let name = String.from(a, Str.lit("n\"x"))?
+    let rec = Rec {
+        id: 7,
+        name: name,
+        tags: tags,
+        inner: Inner { a: 1, b: None },
+        color: Color.Green,
+        shape: Shape.Rect(2, 3),
+        opt: Some(9),
+        pair: (9, 0 - 4),
+        big: u128.MAX,
+        f: 0.1,
+        g: 2.5,
+        flag: true,
+        attrs: attrs,
+    }
+    var enc = List(u8).init(a)
+    errdefer enc.deinit()
+    let code = encode_into(Rec, &rec, &mut enc, json.Pretty.compact())
+    rec.deinit()
+    say(&o, "encode", verdict(code == 0))?
+    enc.push(10)?
+    o.print(enc.as_slice())?
+    enc.deinit()
+
+    say(&o, "round trip", same_after(Rec, a, SAMPLE, SAMPLE))?
+
+    var o2 = List(u8).init(a)
+    errdefer o2.deinit()
+    let tk = Ticket { n: 1 }
+    let c2 = encode_into(Ticket, &tk, &mut o2, json.Pretty.compact())
+    o2.push(10)?
+    o.print("override: ")?
+    o.print(o2.as_slice())?
+    o2.deinit()
+    if c2 != 0 { o.print("override failed\n")? }
+
+    say(
+        &o,
+        "unknown keys ignored",
+        same_after(Inner, a, "{\"zzz\":[1,2],\"a\":3,\"b\":4,\"y\":null}", "{\"a\":3,\"b\":4}"),
+    )?
+    say(&o, "missing optional", same_after(Inner, a, "{\"a\":3}", "{\"a\":3,\"b\":null}"))?
+    say(&o, "missing", same_after(Inner, a, "{\"b\":3}", ""))?
+    say(&o, "duplicate", same_after(Inner, a, "{\"a\":3,\"a\":4}", ""))?
+    say(&o, "out of range", same_after(Inner, a, "{\"a\":256}", ""))?
+    say(&o, "fraction for an integer", same_after(Inner, a, "{\"a\":1.5}", ""))?
+    say(&o, "wrong kind", same_after(Inner, a, "[1]", ""))?
+    say(&o, "bad variant", same_after(Shape, a, "\"Hexagon\"", ""))?
+    say(&o, "unit variant", same_after(Shape, a, "\"Dot\"", "\"Dot\""))?
+    say(&o, "payload variant", same_after(Shape, a, "{\"Circle\":5}", "{\"Circle\":5}"))?
+
+    // a failure after the String field `name` (and the list `tags`) was made
+    let bad =
+        "{\"id\":1,\"name\":\"abc\",\"tags\":[\"x\",\"y\",3],\"inner\":{\"a\":1},\"color\":\"Red\",\"shape\":\"Dot\",\"opt\":null,\"pair\":[1,2],\"big\":1,\"f\":1,\"g\":1,\"flag\":false,\"attrs\":{}}"
+    let r1 = same_after(Rec, a, bad, "")
+    say(&o, "failure after String leaks nothing", verdict(mem.eql(u8, r1, "WrongKind")))?
+    let bad2 =
+        "{\"id\":1,\"name\":\"abc\",\"tags\":[],\"inner\":{\"a\":1},\"color\":\"Red\",\"shape\":\"Dot\",\"opt\":null,\"pair\":[1,2],\"big\":1,\"f\":1,\"g\":1,\"flag\":false,\"attrs\":{\"a\":1,\"b\":300}}"
+    let r2 = same_after(Rec, a, bad2, "")
+    say(&o, "failure in a list leaks nothing", verdict(mem.eql(u8, r2, "OutOfRange")))?
+
+    var pretty = List(u8).init(a)
+    errdefer pretty.deinit()
+    let inner = Inner { a: 1, b: Some(2) }
+    _ = encode_into(Inner, &inner, &mut pretty, json.Pretty { indent: 2 })
+    say(&o, "pretty", verdict(mem.eql(u8, pretty.as_slice(), "{\n  \"a\": 1,\n  \"b\": 2\n}")))?
+    pretty.deinit()
+
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(
+        dyn io.Writer(&mut o),
+    )?
+    env.finish()
+    Ok({})
+}

@@ -55,6 +55,8 @@ STD_DECLARED = {
     "std/compress/zlib.charmi": ["ZlibReader = @satisfies(io.Reader) linear struct",
                                  "ZlibWriter = @satisfies(io.Writer, io.Closer, io.WriteCloser) linear struct",
                                  "BytesReader = @satisfies(io.Reader)", "ArrayWriter = @satisfies(io.Writer)"],
+    "std/json.charmi": ["Document = @satisfies(mem.Deinit) linear struct"],
+    "std/json/write.charmi": ["ListWriter = @satisfies(io.Writer) linear struct"],
     "std/heap.charmi": ["PageAllocator = @satisfies(mem.RawAllocator)", "Arena = @satisfies(mem.RawAllocator)",
                         "FixedBuffer = @satisfies(mem.RawAllocator)", "Gpa = @satisfies(mem.RawAllocator)",
                         "ProcessGpa = @satisfies(mem.RawAllocator)"],

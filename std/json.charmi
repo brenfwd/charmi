@@ -1,0 +1,911 @@
+// std.json: the flat document model and the one-pass parser (RFC 8259;
+// phase 6g, decisions D-376..D-381).
+//
+// A `Document` owns a flat preorder array of `Node`s and one byte buffer
+// holding every unescaped string and every number's source text.  There is
+// no recursive type anywhere (std may not recurse, D-222): a container
+// node is followed by its children, `next` is the index just past its
+// subtree, an object's members are a string node (the key) followed by the
+// value's subtree.  The parser is iterative: an explicit stack of open
+// containers, so the nesting depth is a number (`max_depth`), not a stack
+// frame.  Pure safe Charmi; every byte is read through `.get(i)`.
+
+import std.collections.List
+import std.heap
+pub import std.json.derive
+pub import std.json.write
+import std.mem
+import std.meta
+import std.str.Str
+import std.str.parse as sparse
+import std.str.utf8
+import std.testing
+
+const Allocator = mem.Allocator
+const AllocError = mem.AllocError
+
+/// What decoding can fail with; see `std.json.derive`.
+pub const DecodeError = derive.DecodeError
+
+/// The streaming writer; see `std.json.write`.
+pub const Writer = write.Writer
+/// What writing can fail with.
+pub const WriteError = write.WriteError
+/// Output layout.
+pub const Pretty = write.Pretty
+
+/// What a JSON value is.
+pub const NodeKind = enum { Null, False, True, Number, String, Array, Object }
+
+/// One value of the flat model: free plain data.  `start..end` is a
+/// `Number`'s source text or a `String`'s unescaped bytes in the document's
+/// buffer; `count` is a container's number of elements (an object's number
+/// of members); `next` is the index of the node after this node's subtree.
+pub const Node = struct {
+    pub kind: NodeKind,
+    pub start: usize,
+    pub end: usize,
+    pub count: usize,
+    pub next: usize,
+}
+
+/// A node of one `Document` (opaque; `index()` is its position).
+pub const NodeId = struct {
+    i: usize,
+
+    /// The id of the node at position `i`.
+    pub fn of(i: usize) NodeId { NodeId { i: i } }
+
+    /// The node's position in the document's preorder array.
+    pub fn index(self: NodeId) usize { self.i }
+}
+
+/// What parsing can fail with; the payload is the byte offset of the problem
+/// (`offset()`), `UnexpectedEnd` carries the input length.
+pub const ParseError = enum {
+    UnexpectedEnd(usize),
+    UnexpectedByte(usize),
+    InvalidNumber(usize),
+    InvalidEscape(usize),
+    InvalidUtf8(usize),
+    LoneSurrogate(usize),
+    ControlChar(usize),
+    TooDeep(usize),
+    TooManyNodes(usize),
+    TrailingData(usize),
+    OutOfMemory,
+
+    /// The byte offset of the problem; None for `OutOfMemory`.
+    pub fn offset(self: &Self) ?usize {
+        match self {
+            .UnexpectedEnd(o) => Some(*o),
+            .UnexpectedByte(o) => Some(*o),
+            .InvalidNumber(o) => Some(*o),
+            .InvalidEscape(o) => Some(*o),
+            .InvalidUtf8(o) => Some(*o),
+            .LoneSurrogate(o) => Some(*o),
+            .ControlChar(o) => Some(*o),
+            .TooDeep(o) => Some(*o),
+            .TooManyNodes(o) => Some(*o),
+            .TrailingData(o) => Some(*o),
+            .OutOfMemory => None,
+        }
+    }
+
+    /// The 1-based (line, column) of `offset()` in `text`, the text the
+    /// parse was given; the column counts code points.  None for
+    /// `OutOfMemory` or an offset past the end of `text`.
+    pub fn line_col(self: &Self, text: []u8) ?(usize, usize) {
+        let off = self.offset() ?? return None
+        if off > text.len { return None }
+        var line: usize = 1
+        var col: usize = 1
+        var i: usize = 0
+        while i < off {
+            let b = *(text.get(i) ?? return None)
+            if b == 10 {
+                line = line +% 1
+                col = 1
+            } else if not utf8.is_continuation(b) {
+                col = col +% 1
+            }
+            i = i +% 1
+        }
+        Some((line, col))
+    }
+}
+
+/// Limits for `parse`.
+pub const ParseOptions = struct {
+    /// The deepest nesting of arrays and objects accepted (a 129th open
+    /// bracket is `TooDeep`).
+    pub max_depth: usize,
+    /// The most values (keys included) in a document.
+    pub max_nodes: usize,
+
+    /// 128 levels and 2^24 nodes.
+    pub fn default() ParseOptions {
+        ParseOptions { max_depth: 128, max_nodes: 16777216 }
+    }
+}
+
+/// A parsed JSON document: owns its nodes and bytes.
+pub const Document = @satisfies(mem.Deinit) linear struct {
+    pub alloc: Allocator,
+    nodes: List(Node),
+    bytes: List(u8),
+
+    const OWNS_POINTEE: bool = true
+
+    /// Frees everything at once (`mem.Deinit`).
+    pub const DISPOSABLE: bool = true
+
+    /// Frees the document; every `JsonRef` of it must be dead.
+    pub fn deinit(self: Self) void {
+        let Document { alloc: _, nodes, bytes } = self
+        nodes.deinit()
+        bytes.deinit()
+    }
+
+    /// The root value.
+    pub fn root(self: &Self) JsonRef { JsonRef { doc: self, id: 0 } }
+
+    /// The number of nodes (keys count).
+    pub fn node_count(self: &Self) usize { self.nodes.len() }
+
+    /// The node at `id` (None for a position outside the document).
+    pub fn node(self: &Self, id: NodeId) ?Node {
+        let n = self.nodes.get(id.i) ?? return None
+        Some(*n)
+    }
+
+    /// The bytes of `n`'s text (a number's source, a string's contents).
+    pub fn text_of(self: &Self, n: Node) []u8 {
+        let all = self.bytes.as_slice()
+        all.slice(n.start, n.end) ?? ""
+    }
+
+    /// The value at `id` (None outside the document).
+    pub fn ref_at(self: &Self, id: NodeId) ?JsonRef {
+        if id.i >= self.nodes.len() { return None }
+        Some(JsonRef { doc: self, id: id.i })
+    }
+
+    pub(package) fn from_parts(alloc: Allocator, nodes: List(Node), bytes: List(u8)) Document {
+        Document { alloc: alloc, nodes: nodes, bytes: bytes }
+    }
+}
+
+/// A borrowed view of one value of a `Document`.
+pub const JsonRef = struct {
+    doc: &Document,
+    id: usize,
+
+    fn node(self: JsonRef) Node {
+        match self.doc.nodes.get(self.id) {
+            Some(n) => *n,
+            None => Node { kind: NodeKind.Null, start: 0, end: 0, count: 0, next: 0 },
+        }
+    }
+
+    /// The document this value belongs to.
+    pub fn document(self: JsonRef) &Document { self.doc }
+
+    /// The value's id (for error messages and `Document.ref_at`).
+    pub fn node_id(self: JsonRef) NodeId { NodeId { i: self.id } }
+
+    /// What kind of value this is.
+    pub fn kind(self: JsonRef) NodeKind { self.node().kind }
+
+    /// True for `null`.
+    pub fn is_null(self: JsonRef) bool { (self.node().kind as u8) == (NodeKind.Null as u8) }
+
+    /// `Some` for `true` / `false`.
+    pub fn as_bool(self: JsonRef) ?bool {
+        match self.node().kind {
+            .True => Some(true),
+            .False => Some(false),
+            _ => None,
+        }
+    }
+
+    /// A number's source text (exactly as written).
+    pub fn as_number_text(self: JsonRef) ?[]u8 {
+        let n = self.node()
+        match n.kind {
+            .Number => Some(self.doc.text_of(n)),
+            _ => None,
+        }
+    }
+
+    /// An integer literal as `i64`; None for another kind, a number with a
+    /// fraction or exponent (`1.0`, `1e3`) or one out of range.
+    pub fn as_i64(self: JsonRef) ?i64 { self.as_int(i64) }
+
+    /// An integer literal as `u64` (None for a negative one; `-0` is 0).
+    pub fn as_u64(self: JsonRef) ?u64 { self.as_int(u64) }
+
+    /// An integer literal as any integer type.
+    pub fn as_int(self: JsonRef, comptime T: type) ?T {
+        let t = self.as_number_text() ?? return None
+        // `-0` is the integer 0 for every type (unsigned ones included).
+        if t.len == 2 and t[0] == 45 and t[1] == 48 { return sparse.parse(T, "0", 10) }
+        sparse.parse(T, t, 10)
+    }
+
+    /// The number as the nearest `f64` (5e's correctly rounded parse).
+    pub fn as_f64(self: JsonRef) ?f64 {
+        let t = self.as_number_text() ?? return None
+        sparse.parse_f64(t)
+    }
+
+    /// A string's contents (valid UTF-8, escapes decoded).
+    pub fn as_str(self: JsonRef) ?Str {
+        let n = self.node()
+        match n.kind {
+            .String => {
+                match Str.from_utf8(self.doc.text_of(n)) {
+                    Ok(s) => Some(s),
+                    Err(_) => None,
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// A string's contents as bytes.
+    pub fn as_bytes(self: JsonRef) ?[]u8 {
+        let n = self.node()
+        match n.kind {
+            .String => Some(self.doc.text_of(n)),
+            _ => None,
+        }
+    }
+
+    /// An array's or object's number of elements (members); 0 otherwise.
+    pub fn len(self: JsonRef) usize {
+        let n = self.node()
+        match n.kind {
+            .Array => n.count,
+            .Object => n.count,
+            _ => 0,
+        }
+    }
+
+    /// The `i`th element of an array (walks the siblings: O(i)).
+    pub fn at(self: JsonRef, i: usize) ?JsonRef {
+        let n = self.node()
+        match n.kind {
+            .Array => {},
+            _ => return None,
+        }
+        if i >= n.count { return None }
+        var cur = self.id +% 1
+        var k: usize = 0
+        while k < i {
+            let nn = self.doc.nodes.get(cur) ?? return None
+            cur = nn.next
+            k = k +% 1
+        }
+        Some(JsonRef { doc: self.doc, id: cur })
+    }
+
+    /// The value of the first member of an object named `key`.
+    pub fn get(self: JsonRef, key: []u8) ?JsonRef {
+        var it = self.entries()
+        loop {
+            let (k, v) = it.next_bytes() ?? return None
+            if mem.eql(u8, k, key) { return Some(v) }
+        }
+    }
+
+    /// The elements of an array in order (empty for another kind).
+    pub fn items(self: JsonRef) Items {
+        let n = self.node()
+        match n.kind {
+            .Array => Items { doc: self.doc, cur: self.id +% 1, left: n.count },
+            _ => Items { doc: self.doc, cur: 0, left: 0 },
+        }
+    }
+
+    /// The members of an object in order, duplicates included (empty for
+    /// another kind).
+    pub fn entries(self: JsonRef) Entries {
+        let n = self.node()
+        match n.kind {
+            .Object => Entries { doc: self.doc, cur: self.id +% 1, left: n.count },
+            _ => Entries { doc: self.doc, cur: 0, left: 0 },
+        }
+    }
+}
+
+/// The elements of an array.
+pub const Items = struct {
+    doc: &Document,
+    cur: usize,
+    left: usize,
+
+    /// The next element.
+    pub fn next(self: &mut Self) ?JsonRef {
+        if self.left == 0 { return None }
+        let n = self.doc.nodes.get(self.cur) ?? return None
+        let r = JsonRef { doc: self.doc, id: self.cur }
+        self.cur = n.next
+        self.left = self.left -% 1
+        Some(r)
+    }
+}
+
+/// The members of an object.
+pub const Entries = struct {
+    doc: &Document,
+    cur: usize,
+    left: usize,
+
+    /// The next member's key and value.
+    pub fn next(self: &mut Self) ?(Str, JsonRef) {
+        let (k, v) = self.next_bytes() ?? return None
+        match Str.from_utf8(k) {
+            Ok(s) => Some((s, v)),
+            Err(_) => None,
+        }
+    }
+
+    /// As `next`, with the key as bytes.
+    pub fn next_bytes(self: &mut Self) ?([]u8, JsonRef) {
+        if self.left == 0 { return None }
+        let kn = self.doc.nodes.get(self.cur) ?? return None
+        let vi = self.cur +% 1
+        let vn = self.doc.nodes.get(vi) ?? return None
+        let key = self.doc.text_of(*kn)
+        let r = JsonRef { doc: self.doc, id: vi }
+        self.cur = vn.next
+        self.left = self.left -% 1
+        Some((key, r))
+    }
+}
+
+// -- the parser -----------------------------------------------------------------------
+
+// An open container: its node and whether it is an object.
+const Frame = struct { node: usize, obj: bool }
+
+const Parser = linear struct {
+    pos: usize,
+    // where the value being read began (the offset of `TooManyNodes`)
+    tok: usize,
+    opts: ParseOptions,
+    nodes: List(Node),
+    bytes: List(u8),
+    stack: List(Frame),
+
+    fn finish(self: Self, alloc: Allocator) Document {
+        let Parser { pos: _, tok: _, opts: _, nodes, bytes, stack } = self
+        stack.deinit()
+        Document.from_parts(alloc, nodes, bytes)
+    }
+
+    fn discard(self: Self) void {
+        let Parser { pos: _, tok: _, opts: _, nodes, bytes, stack } = self
+        stack.deinit()
+        nodes.deinit()
+        bytes.deinit()
+    }
+
+    fn peek(self: &Self, t: []u8) ?u8 {
+        let b = t.get(self.pos) ?? return None
+        Some(*b)
+    }
+
+    fn byte_at(self: &Self, t: []u8, i: usize) ?u8 {
+        let b = t.get(i) ?? return None
+        Some(*b)
+    }
+
+    fn end(self: &Self, t: []u8) ParseError { ParseError.UnexpectedEnd(t.len) }
+
+    fn skip_ws(self: &mut Self, t: []u8) void {
+        loop {
+            let b = self.peek(t) ?? return
+            if b == 32 or b == 10 or b == 13 or b == 9 {
+                self.pos = self.pos +% 1
+            } else {
+                return
+            }
+        }
+    }
+
+    fn put(self: &mut Self, b: []u8) ParseError!void {
+        match self.bytes.extend_from_slice(b) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(ParseError.OutOfMemory),
+        }
+    }
+
+    // Adds a node; its `next` is the following index (a container's is
+    // set when it closes).
+    fn add(self: &mut Self, kind: NodeKind, start: usize, end: usize) ParseError!usize {
+        let idx = self.nodes.len()
+        if idx >= self.opts.max_nodes { return Err(ParseError.TooManyNodes(self.tok)) }
+        let n = Node { kind: kind, start: start, end: end, count: 0, next: idx +% 1 }
+        match self.nodes.push(n) {
+            Ok(_) => Ok(idx),
+            Err(_) => Err(ParseError.OutOfMemory),
+        }
+    }
+
+    // The container at the top of the stack counts one more element.
+    fn bump(self: &mut Self) void {
+        let f = self.stack.last() ?? return
+        let i = f.node
+        let n = self.nodes.get_mut(i) ?? return
+        n.count = n.count +% 1
+    }
+
+    fn open(self: &mut Self, obj: bool) ParseError!void {
+        if self.stack.len() >= self.opts.max_depth { return Err(ParseError.TooDeep(self.pos)) }
+        var kind = NodeKind.Array
+        if obj { kind = NodeKind.Object }
+        let idx = self.add(kind, 0, 0)?
+        match self.stack.push(Frame { node: idx, obj: obj }) {
+            Ok(_) => {},
+            Err(_) => return Err(ParseError.OutOfMemory),
+        }
+        self.pos = self.pos +% 1
+        Ok({})
+    }
+
+    fn close(self: &mut Self) void {
+        let f = self.stack.pop() ?? return
+        let done = self.nodes.len()
+        let n = self.nodes.get_mut(f.node) ?? return
+        n.next = done
+        self.pos = self.pos +% 1
+    }
+
+    fn literal(self: &mut Self, t: []u8, word: []u8, kind: NodeKind) ParseError!void {
+        var k: usize = 0
+        while k < word.len {
+            let want = *(word.get(k) ?? return Ok({}))
+            let got = self.byte_at(t, self.pos +% k) ?? return Err(self.end(t))
+            if got != want { return Err(ParseError.UnexpectedByte(self.pos +% k)) }
+            k = k +% 1
+        }
+        let _ = self.add(kind, 0, 0)?
+        self.pos = self.pos +% word.len
+        Ok({})
+    }
+
+    fn is_digit(b: u8) bool { b >= 48 and b <= 57 }
+
+    fn digits(self: &mut Self, t: []u8) void {
+        loop {
+            let b = self.peek(t) ?? return
+            if b >= 48 and b <= 57 { self.pos = self.pos +% 1 } else { return }
+        }
+    }
+
+    // At least one digit is due: the end of the input, or another byte,
+    // is an error.
+    fn need_digit(self: &Self, t: []u8) ParseError!void {
+        let b = self.peek(t) ?? return Err(self.end(t))
+        if b >= 48 and b <= 57 { return Ok({}) }
+        Err(ParseError.InvalidNumber(self.pos))
+    }
+
+    fn number(self: &mut Self, t: []u8) ParseError!void {
+        let start = self.pos
+        if (self.peek(t) ?? 0) == 45 {
+            self.pos = self.pos +% 1
+        }
+        self.need_digit(t)?
+        let first = self.peek(t) ?? 0
+        self.pos = self.pos +% 1
+        if first != 48 {
+            self.digits(t)
+        } else {
+            let b = self.peek(t) ?? 0
+            if b >= 48 and b <= 57 { return Err(ParseError.InvalidNumber(self.pos)) }
+        }
+        if (self.peek(t) ?? 0) == 46 {
+            self.pos = self.pos +% 1
+            self.need_digit(t)?
+            self.digits(t)
+        }
+        let e = self.peek(t) ?? 0
+        if e == 101 or e == 69 {
+            self.pos = self.pos +% 1
+            let s = self.peek(t) ?? 0
+            if s == 43 or s == 45 { self.pos = self.pos +% 1 }
+            self.need_digit(t)?
+            self.digits(t)
+        }
+        let text = t.slice(start, self.pos) ?? return Err(ParseError.UnexpectedByte(start))
+        let at = self.bytes.len()
+        self.put(text)?
+        let _ = self.add(NodeKind.Number, at, self.bytes.len())?
+        Ok({})
+    }
+
+    // Four hex digits at `i`.
+    fn hex4(self: &Self, t: []u8, i: usize, bs: usize) ParseError!u32 {
+        var v: u32 = 0
+        var k: usize = 0
+        while k < 4 {
+            let b = self.byte_at(t, i +% k) ?? return Err(self.end(t))
+            let d = sparse.digit_value(b as u32, 16) ?? return Err(ParseError.InvalidEscape(bs))
+            v = (v << 4) | d
+            k = k +% 1
+        }
+        Ok(v)
+    }
+
+    // A `\` at `self.pos`: decodes the escape into the byte buffer.
+    fn escape(self: &mut Self, t: []u8) ParseError!void {
+        let bs = self.pos
+        let c = self.byte_at(t, bs +% 1) ?? return Err(self.end(t))
+        var out: u8 = 0
+        if c == 34 {
+            out = 34
+        } else if c == 92 {
+            out = 92
+        } else if c == 47 {
+            out = 47
+        } else if c == 98 {
+            out = 8
+        } else if c == 102 {
+            out = 12
+        } else if c == 110 {
+            out = 10
+        } else if c == 114 {
+            out = 13
+        } else if c == 116 {
+            out = 9
+        } else if c != 117 {
+            return Err(ParseError.InvalidEscape(bs))
+        }
+        if c != 117 {
+            let one: [1]u8 = [out]
+            self.put(&one)?
+            self.pos = bs +% 2
+            return Ok({})
+        }
+        var cp = self.hex4(t, bs +% 2, bs)?
+        var used: usize = 6
+        if cp >= 0xD800 and cp <= 0xDBFF {
+            // A high surrogate needs `\uDC00..\uDFFF` right after it.
+            let b0 = self.byte_at(t, bs +% 6) ?? return Err(self.end(t))
+            if b0 != 92 { return Err(ParseError.LoneSurrogate(bs)) }
+            let b1 = self.byte_at(t, bs +% 7) ?? return Err(self.end(t))
+            if b1 != 117 { return Err(ParseError.LoneSurrogate(bs)) }
+            let lo = self.hex4(t, bs +% 8, bs +% 6)?
+            if lo < 0xDC00 or lo > 0xDFFF { return Err(ParseError.LoneSurrogate(bs)) }
+            cp = 0x10000 +% ((cp -% 0xD800) << 10) +% (lo -% 0xDC00)
+            used = 12
+        } else if cp >= 0xDC00 and cp <= 0xDFFF {
+            return Err(ParseError.LoneSurrogate(bs))
+        }
+        var buf: [4]u8 = [0, 0, 0, 0]
+        let enc = utf8.encode(cp, &mut buf) ?? return Err(ParseError.InvalidEscape(bs))
+        self.put(enc)?
+        self.pos = bs +% used
+        Ok({})
+    }
+
+    // A string literal at `self.pos` (the opening quote) as a String node.
+    fn string(self: &mut Self, t: []u8) ParseError!void {
+        self.pos = self.pos +% 1
+        let at = self.bytes.len()
+        loop {
+            let run = self.pos
+            // The run of ordinary bytes: valid UTF-8, no `"`, `\` or control byte.
+            loop {
+                let b = self.peek(t) ?? break
+                if b == 34 or b == 92 or b < 32 { break }
+                if b < 128 {
+                    self.pos = self.pos +% 1
+                } else {
+                    let (_, n) = utf8.decode(t, self.pos)
+                        ?? return Err(ParseError.InvalidUtf8(self.pos))
+                    self.pos = self.pos +% n
+                }
+            }
+            if self.pos > run {
+                let part = t.slice(run, self.pos) ?? return Err(ParseError.UnexpectedByte(run))
+                self.put(part)?
+            }
+            let b = self.peek(t) ?? return Err(self.end(t))
+            if b == 34 {
+                self.pos = self.pos +% 1
+                break
+            }
+            if b == 92 {
+                self.escape(t)?
+            } else {
+                return Err(ParseError.ControlChar(self.pos))
+            }
+        }
+        let _ = self.add(NodeKind.String, at, self.bytes.len())?
+        Ok({})
+    }
+
+    // An object member's key and the colon, at `self.pos`.
+    fn key(self: &mut Self, t: []u8) ParseError!void {
+        let b = self.peek(t) ?? return Err(self.end(t))
+        if b != 34 { return Err(ParseError.UnexpectedByte(self.pos)) }
+        self.tok = self.pos
+        self.string(t)?
+        self.skip_ws(t)
+        let c = self.peek(t) ?? return Err(self.end(t))
+        if c != 58 { return Err(ParseError.UnexpectedByte(self.pos)) }
+        self.pos = self.pos +% 1
+        Ok({})
+    }
+
+    fn run(self: &mut Self, t: []u8) ParseError!void {
+        var want_value = true
+        loop {
+            self.skip_ws(t)
+            if want_value {
+                let c = self.peek(t) ?? return Err(self.end(t))
+                self.tok = self.pos
+                if c == 123 {
+                    self.open(true)?
+                    self.skip_ws(t)
+                    let d = self.peek(t) ?? return Err(self.end(t))
+                    if d == 125 {
+                        self.close()
+                        want_value = false
+                    } else {
+                        self.bump()
+                        self.key(t)?
+                    }
+                } else if c == 91 {
+                    self.open(false)?
+                    self.skip_ws(t)
+                    let d = self.peek(t) ?? return Err(self.end(t))
+                    if d == 93 {
+                        self.close()
+                        want_value = false
+                    } else {
+                        self.bump()
+                    }
+                } else if c == 34 {
+                    self.string(t)?
+                    want_value = false
+                } else if c == 116 {
+                    self.literal(t, "true", NodeKind.True)?
+                    want_value = false
+                } else if c == 102 {
+                    self.literal(t, "false", NodeKind.False)?
+                    want_value = false
+                } else if c == 110 {
+                    self.literal(t, "null", NodeKind.Null)?
+                    want_value = false
+                } else if c == 45 or (c >= 48 and c <= 57) {
+                    self.number(t)?
+                    want_value = false
+                } else {
+                    return Err(ParseError.UnexpectedByte(self.pos))
+                }
+            } else {
+                let top = self.stack.last()
+                match top {
+                    None => {
+                        if self.pos < t.len {
+                            return Err(ParseError.TrailingData(self.pos))
+                        }
+                        return Ok({})
+                    },
+                    Some(f) => {
+                        let obj = f.obj
+                        let c = self.peek(t) ?? return Err(self.end(t))
+                        if c == 44 {
+                            self.pos = self.pos +% 1
+                            self.bump()
+                            if obj {
+                                self.skip_ws(t)
+                                self.key(t)?
+                            }
+                            want_value = true
+                        } else if (obj and c == 125) or ((not obj) and c == 93) {
+                            self.close()
+                        } else {
+                            return Err(ParseError.UnexpectedByte(self.pos))
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Parses `text` (one JSON value, RFC 8259, UTF-8) in one pass with no
+/// recursion; every allocation comes from `alloc`.  See `ParseError` for the
+/// strict choices.
+pub fn parse(alloc: Allocator, text: []u8, opts: ParseOptions) ParseError!Document {
+    var p = Parser {
+        pos: 0,
+        tok: 0,
+        opts: opts,
+        nodes: List(Node).init(alloc),
+        bytes: List(u8).init(alloc),
+        stack: List(Frame).init(alloc),
+    }
+    match p.run(text) {
+        Ok(_) => Ok(p.finish(alloc)),
+        Err(e) => {
+            p.discard()
+            Err(e)
+        },
+    }
+}
+
+/// Writes `*x` as JSON onto `w` by reflection over `T` (booleans, numbers,
+/// strings, arrays, `List`, `?T`, structs as objects, enums, `Map(String,
+/// V)`); a type with `to_json(self: &Self, w: &mut Writer)` writes itself.
+/// Unsupported types are C011 at the call, naming the field path.
+pub fn encode(comptime T: type, x: &T, w: &mut Writer) WriteError!void {
+    derive.encode(T, x, w)
+}
+
+/// Decodes `v` as a `T` by reflection: `json.decode(Ticket, alloc, doc.root())`
+/// is a `DecodeError!Ticket` whose strings and lists come from `alloc`.
+/// A macro (the call site builds the one `Dec` parameter, decisions D-379).
+pub fn decode(comptime args: ..Ast(.Expr)) Tokens {
+    comptime if args.len != 3 {
+        @compile_error("json.decode(T, alloc, v) takes three arguments")
+    }
+    let t = args[0]
+    let alloc = args[1]
+    let v = args[2]
+    quote {
+        {
+            let alloc1 = $alloc
+            let root1 = derive.erase($v)
+            // SAFETY: the document `root1` was made from is alive: it is
+            // borrowed by the argument, and nothing runs between.
+            unsafe { derive.run($t, derive.Dec { alloc: alloc1, root: root1 }) }
+        }
+    }
+}
+
+// The offset `text` fails at (usize.MAX for a success).
+fn fail_at(alloc: Allocator, text: []u8) usize {
+    match parse(alloc, text, ParseOptions.default()) {
+        Ok(d) => {
+            d.deinit()
+            usize.MAX
+        },
+        Err(e) => e.offset() ?? usize.MAX - 1,
+    }
+}
+
+fn some_eq(comptime T: type, o: ?T, v: T) bool {
+    match o {
+        Some(x) => x == v,
+        None => false,
+    }
+}
+
+fn read_ok(doc: &Document) bool {
+    let root = doc.root()
+    var ok = root.len() == 4 and (root.kind() as u8) == (NodeKind.Object as u8)
+    let a = root.get("a") ?? return false
+    ok = ok and a.len() == 3
+    ok = ok and some_eq(i64, (a.at(0) ?? return false).as_i64(), 1)
+    ok = ok and some_eq(f64, (a.at(1) ?? return false).as_f64(), -2500.0)
+    ok = ok and (a.at(1) ?? return false).as_i64().is_none()
+    let s = (a.at(2) ?? return false).as_bytes() ?? return false
+    ok = ok and mem.eql(u8, s, "x\u{e9}\n")
+    ok = ok and (root.get("b") ?? return false).is_null()
+    ok = ok and some_eq(bool, (root.get("c") ?? return false).as_bool(), true)
+    ok = ok and root.get("zzz").is_none()
+    // duplicate keys are kept in order; `get` is the first
+    ok = ok and (root.get("a") ?? return false).len() == 3
+    var n: usize = 0
+    var es = root.entries()
+    loop {
+        let (_, _) = es.next_bytes() ?? break
+        n = n +% 1
+    }
+    ok and n == 4
+}
+
+test "parse and read" (alloc: Allocator) {
+    let doc = testing.expect_ok(
+        Document,
+        ParseError,
+        parse(
+            alloc,
+            " {\"a\": [1, -2.5e3, \"x\\u00e9\\n\"], \"b\": null, \"c\": true, \"a\": 0} ",
+            ParseOptions.default(),
+        ),
+    )?
+    let ok = read_ok(&doc)
+    doc.deinit()
+    testing.expect(ok)?
+}
+
+fn big_ok(doc: &Document) bool {
+    let r = doc.root()
+    var ok = some_eq(u64, (r.at(0) ?? return false).as_u64(), 18446744073709551615)
+    ok = ok and (r.at(0) ?? return false).as_i64().is_none()
+    ok = ok and some_eq(i64, (r.at(1) ?? return false).as_i64(), 0 - 9223372036854775807 - 1)
+    ok = ok and some_eq(u128, (r.at(2) ?? return false).as_int(u128), u128.MAX)
+    ok and mem.eql(u8, (r.at(3) ?? return false).as_number_text() ?? "", "1e400")
+}
+
+test "big numbers keep their text" (alloc: Allocator) {
+    let doc = testing.expect_ok(
+        Document,
+        ParseError,
+        parse(
+            alloc,
+            "[18446744073709551615, -9223372036854775808, 340282366920938463463374607431768211455, 1e400]",
+            ParseOptions.default(),
+        ),
+    )?
+    let ok = big_ok(&doc)
+    doc.deinit()
+    testing.expect(ok)?
+}
+
+test "strict errors carry offsets" (alloc: Allocator) {
+    var ok = fail_at(alloc, "") == 0
+    ok = ok and fail_at(alloc, "[1,]") == 3
+    ok = ok and fail_at(alloc, "{\"a\":1,}") == 7
+    ok = ok and fail_at(alloc, "[01]") == 2
+    ok = ok and fail_at(alloc, "[1.]") == 3
+    ok = ok and fail_at(alloc, "[+1]") == 1
+    ok = ok and fail_at(alloc, "[NaN]") == 1
+    ok = ok and fail_at(alloc, "{'a':1}") == 1
+    ok = ok and fail_at(alloc, "[1] x") == 4
+    ok = ok and fail_at(alloc, "\"\\x\"") == 1
+    ok = ok and fail_at(alloc, "\"\\ud800\"") == 1
+    ok = ok and fail_at(alloc, "\"a\nb\"") == 2
+    let bad: [3]u8 = [34, 255, 34]
+    ok = ok and fail_at(alloc, &bad) == 1
+    ok = ok and fail_at(alloc, "\u{feff}[]") == 0
+    ok = ok and fail_at(alloc, "[1, 2") == 5
+    ok = ok and fail_at(alloc, "// c\n[]") == 0
+    testing.expect(ok)?
+}
+
+fn deep_fails_at(alloc: Allocator, n: usize) usize {
+    var deep = List(u8).init(alloc)
+    var i: usize = 0
+    while i < n {
+        if deep.push(91).is_err() { break }
+        i = i +% 1
+    }
+    let r = fail_at(alloc, deep.as_slice())
+    deep.deinit()
+    r
+}
+
+test "surrogate pairs and depth" (alloc: Allocator) {
+    let doc = testing.expect_ok(
+        Document,
+        ParseError,
+        parse(alloc, "\"\\ud83d\\ude00\"", ParseOptions.default()),
+    )?
+    let same = mem.eql(u8, doc.root().as_bytes() ?? "", "\u{1F600}")
+    doc.deinit()
+    // 128 open brackets are accepted (then the input ends), the 129th is TooDeep
+    testing.expect(same and deep_fails_at(alloc, 128) == 128 and deep_fails_at(alloc, 129) == 128)?
+}
+
+test "line and column" (alloc: Allocator) {
+    let text = "{\n  \"a\": tru\n}"
+    match parse(alloc, text, ParseOptions.default()) {
+        Ok(d) => {
+            d.deinit()
+            Err(testing.fail("parsed"))
+        },
+        Err(e) => {
+            let (l, c) = e.line_col(text) ?? return Err(testing.fail("no position"))
+            testing.expect(l == 2 and c == 11)
+        },
+    }
+}

@@ -4686,6 +4686,13 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
             return "[...]"
         on_path[key] = True
         arr = peek_quiet(v.obj, v.path)
+        if isinstance(ty.elem, T.IntType) and ty.elem.bits == 8 and not ty.elem.signed and isinstance(arr, VAgg):
+            # A byte string built at compile time (`cat(a, b)`) shows as text,
+            # like a literal does (`path = "R.idx"`).
+            raw = arr.elems[v.start:v.start + v.length]
+            if len(raw) == v.length and all(isinstance(b, int) and 0 <= b < 256 for b in raw):
+                del on_path[key]
+                return quoted_text(bytes(raw).decode("utf-8", errors="replace"))
         items: list[str] = []
         k = v.start
         while k < v.start + v.length:

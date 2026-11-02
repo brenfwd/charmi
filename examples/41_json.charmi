@@ -1,0 +1,258 @@
+// std.json (spec 7.5; phase 6g): RFC 8259 JSON as a flat document you read
+// by reference, a streaming writer, and reflection-derived encoding and
+// decoding.
+//
+// * `json.parse` reads a Minecraft-style status ping into a `Document` (one
+//   pass, no recursion, nesting bounded by `max_depth`); `JsonRef` views
+//   read it (`get`, `at`, `as_i64`, `as_str`) and `doc.deinit()` frees it
+//   -- a `JsonRef` borrows the document, so freeing it early is a
+//   compile-time `L008`.
+// * `json.encode(Ping, &ping, &mut w)` writes a struct with a `?String`
+//   (`None` is `null`), an enum (`Away(5)` is `{"Away":5}`) and a
+//   `List(String)` by reflection over the type; the writer's `Pretty`
+//   option indents it.
+// * `json.decode(Ping, alloc, doc.root())` builds the struct back (strings
+//   and lists from `alloc`); a missing key, an out-of-range integer or a
+//   wrong kind is a `DecodeError` value, and a failure half way frees what
+//   was already made.
+// * A `ParseError` carries the byte offset; `line_col` turns it into a
+//   position.
+//
+// Every failure is a value: no panic, and the leak check at the end shows
+// that everything was freed.
+//
+// expect-output:
+// server: 1.20 (protocol 763), 2 of 20 players: Ada, Bo
+// {
+//   "id": 7,
+//   "status": {
+//     "Away": 5
+//   },
+//   "motd": null,
+//   "players": [
+//     "Ada",
+//     "Bo"
+//   ]
+// }
+// decoded: id 7, away 5, motd none, 2 players, first Ada
+// missing key: MissingField
+// out of range: OutOfRange
+// bad text at line 3, column 5: UnexpectedByte
+// live allocations: 0
+
+import std.collections.List
+import std.io
+import std.json
+import std.json.write.ListWriter
+import std.mem
+import std.str.Str
+import std.str.String
+import std.str.fmt
+
+const Status = enum { Online, Away(u32), Offline }
+
+const Ping = struct {
+    pub id: u32,
+    pub status: Status,
+    pub motd: ?String,
+    pub players: List(String),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Ping { id: _, status: _, motd, players } = self
+        match motd {
+            Some(m) => m.deinit(),
+            None => {},
+        }
+        players.deinit()
+    }
+}
+
+const STATUS_PING: []u8 =
+    "{\"version\": {\"name\": \"1.20\", \"protocol\": 763}, \"players\": {\"online\": 2, \"max\": 20, \"sample\": [{\"name\": \"Ada\"}, {\"name\": \"Bo\"}]}, \"description\": \"A Charmi server\"}"
+
+// Reads the sample names of a status ping into one line.
+fn describe(doc: &json.Document, line: &mut String) bool {
+    let root = doc.root()
+    let version = root.get("version") ?? return false
+    let name = (version.get("name") ?? return false).as_str() ?? return false
+    let protocol = (version.get("protocol") ?? return false).as_i64() ?? return false
+    let players = root.get("players") ?? return false
+    let online = (players.get("online") ?? return false).as_i64() ?? return false
+    let max = (players.get("max") ?? return false).as_i64() ?? return false
+    let ok = fmt("{} (protocol {}), {} of {} players: ", name, protocol, online, max)
+        .append_to(line)
+        .is_ok()
+    var first = true
+    var sample = (players.get("sample") ?? return false).items()
+    loop {
+        let p = sample.next() ?? break
+        let n = (p.get("name") ?? return false).as_str() ?? return false
+        if not first and line.push_str(Str.lit(", ")).is_err() { return false }
+        first = false
+        if line.push_str(n).is_err() { return false }
+    }
+    ok
+}
+
+fn show_ping(o: &io.Stdout, a: mem.Allocator) io.IoError!void {
+    match json.parse(a, STATUS_PING, json.ParseOptions.default()) {
+        Err(_) => o.print("parse failed\n"),
+        Ok(doc) => {
+            var line = String.new(a)
+            let ok = describe(&doc, &mut line)
+            doc.deinit()
+            let r = print_line(o, "server: ", ok, &line)
+            line.deinit()
+            r
+        },
+    }
+}
+
+fn print_line(o: &io.Stdout, label: []u8, ok: bool, line: &String) io.IoError!void {
+    o.print(label)?
+    if ok { o.print(line.as_bytes())? } else { o.print("(unreadable)")? }
+    o.print("\n")
+}
+
+// Writes `*p` pretty-printed into `lw`.
+fn encode_ping(p: &Ping, lw: &mut ListWriter) bool {
+    var w = json.Writer.init(dyn io.Writer(lw), json.Pretty { indent: 2 })
+    json.encode(Ping, p, &mut w).is_ok() and w.finish().is_ok()
+}
+
+fn make_ping(a: mem.Allocator) mem.AllocError!Ping {
+    var players = List(String).init(a)
+    errdefer players.deinit()
+    var ada = String.new(a)
+    errdefer ada.deinit()
+    ada.push_str(Str.lit("Ada"))?
+    players.push(ada)?
+    var bo = String.new(a)
+    errdefer bo.deinit()
+    bo.push_str(Str.lit("Bo"))?
+    players.push(bo)?
+    Ok(Ping { id: 7, status: Status.Away(5), motd: None, players: players })
+}
+
+fn error_name(e: json.DecodeError) []u8 {
+    let s: []u8 = match e {
+        .MissingField(_) => "MissingField",
+        .DuplicateField(_) => "DuplicateField",
+        .OutOfRange(_) => "OutOfRange",
+        .WrongKind(_) => "WrongKind",
+        .OutOfMemory => "OutOfMemory",
+    }
+    s
+}
+
+// Decodes `text` as a `Ping`: a summary line, or the error's name.
+fn decode_line(a: mem.Allocator, text: []u8, line: &mut String) bool {
+    match json.parse(a, text, json.ParseOptions.default()) {
+        Err(_) => false,
+        Ok(doc) => {
+            let ok = match json.decode(Ping, a, doc.root()) {
+                Ok(p) => {
+                    var away: u32 = 0
+                    match p.status {
+                        .Away(n) => { away = n },
+                        _ => {},
+                    }
+                    let first = p.players.get(0)
+                    var who: []u8 = "nobody"
+                    match first {
+                        Some(s) => { who = s.as_bytes() },
+                        None => {},
+                    }
+                    var motd: []u8 = "none"
+                    if p.motd.is_some() { motd = "some" }
+                    let r = fmt(
+                        "id {}, away {}, motd {}, {} players, first {}",
+                        p.id,
+                        away,
+                        motd,
+                        p.players.len(),
+                        who,
+                    )
+                        .append_to(line)
+                        .is_ok()
+                    p.deinit()
+                    r
+                },
+                Err(e) => {
+                    match Str.from_utf8(error_name(e)) {
+                        Ok(n) => line.push_str(n).is_ok(),
+                        Err(_) => false,
+                    }
+                },
+            }
+            doc.deinit()
+            ok
+        },
+    }
+}
+
+fn show_decode(o: &io.Stdout, a: mem.Allocator, label: []u8, text: []u8) io.IoError!void {
+    var line = String.new(a)
+    let ok = decode_line(a, text, &mut line)
+    let r = print_line(o, label, ok, &line)
+    line.deinit()
+    r
+}
+
+fn parse_error(o: &io.Stdout, a: mem.Allocator) io.IoError!void {
+    let bad = "{\n  \"a\": [1, 2,\n  3,]\n}"
+    match json.parse(a, bad, json.ParseOptions.default()) {
+        Ok(doc) => {
+            doc.deinit()
+            o.print("bad text parsed?\n")
+        },
+        Err(e) => {
+            let (l, c) = e.line_col(bad) ?? (0, 0)
+            var name: []u8 = "other"
+            match e {
+                .UnexpectedByte(_) => { name = "UnexpectedByte" },
+                _ => {},
+            }
+            var line = String.new(a)
+            let ok = fmt("{}, column {}: {}", l, c, name).append_to(&mut line).is_ok()
+            let r = print_line(o, "bad text at line ", ok, &line)
+            line.deinit()
+            r
+        },
+    }
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let a = env.allocator()
+    show_ping(&o, a)?
+
+    var p = make_ping(a)?
+    errdefer p.deinit()
+    var lw = ListWriter.init(a)
+    let encoded = encode_ping(&p, &mut lw)
+    p.deinit()
+    var text = lw.into_list()
+    errdefer text.deinit()
+    if encoded { o.print(text.as_slice())? }
+    o.print("\n")?
+    show_decode(&o, a, "decoded: ", text.as_slice())?
+    text.deinit()
+
+    show_decode(&o, a, "missing key: ", "{\"id\": 1, \"status\": \"Online\", \"motd\": \"hi\"}")?
+    show_decode(
+        &o,
+        a,
+        "out of range: ",
+        "{\"id\": 4294967296, \"status\": \"Online\", \"motd\": null, \"players\": []}",
+    )?
+    parse_error(&o, a)?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(
+        dyn io.Writer(&mut o),
+    )?
+    env.finish()
+    Ok({})
+}

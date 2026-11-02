@@ -2758,6 +2758,11 @@ def to_lsp_diagnostic(d: object, own_path: str, own_file: object, li: LineIndex,
             prefix = f"{path}:{span.line}:{span.col}: "
             related.append({"location": {"uri": path_to_uri(path), "range": oli.range_of(span.start, span.end)},
                             "message": str(getattr(d, "label", "") or getattr(d, "message", ""))})
+            if str(getattr(d, "code", "")) == "C011" and str(getattr(d, "message", "")):
+                # A `@compile_error` in another module (std.json's derive names the type and the field path,
+                # decisions D-381): its text is a related message too, not only the generic label.
+                related.append({"location": {"uri": path_to_uri(path), "range": oli.range_of(span.start, span.end)},
+                                "message": str(getattr(d, "message", ""))})
             # Anchored at its first label in this document -- for a comptime
             # error in another module, the evaluation site (phase 4a) --
             # rather than at the top of the file.

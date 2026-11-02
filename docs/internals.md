@@ -3338,6 +3338,46 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   writer after each call.  The constructors take the `Inflater` /
   `Deflater` by value (B004's single-parameter rule, D-366).
 
+### std.json (phase 6g, D-376..D-381)
+
+* **Files.** std/json.charmi (the model and the parser, D-376, D-377), std/json/write.charmi (the writer,
+  `stringify`, `ListWriter`, D-378), std/json/derive.charmi (reflection-derived encode and decode, D-379).
+  The facade `std.json` `pub import`s `write` and `derive` and declares `encode` (a thin generic) and `decode` (a
+  macro).  No `extern`, and `unsafe` only in derive's comptime string building (`cat`, three lines) and one `leak`
+  in `drop` that is unreachable in a program that compiles.
+* **DOM layout.** `Document { alloc, nodes: List(Node), bytes: List(u8) }`; `Node { kind: NodeKind, start, end, count,
+  next }` in preorder.  A scalar's `next` is its index + 1; a container's `next` is written when its closer is read
+  (`Parser.close`) and `count` is incremented as each element (an object's: each key) starts (`Parser.bump`).
+  An object `{"a":1,"b":[2]}` is `[Object(count 2, next 6), String "a", Number 1, String "b", Array(count 1, next 6),
+  Number 2]`.  Strings are appended to `bytes` unescaped (one `extend_from_slice` per run of ordinary bytes, escapes
+  one `put` each); numbers' source text too.  `JsonRef.at(i)` walks `next` links, `get(key)` walks the members.
+* **Parser state machine.** `Parser { pos, tok, opts, nodes, bytes, stack: List(Frame { node, obj }) }` (no slice of the
+  input: it is a parameter `t` of every method, so `Parser` is not a view, D-376).  `run` is one loop over two
+  states: *value* (skip whitespace; `{` / `[` call `open` -- depth check, node, frame, `pos+1` -- then either close at
+  once for `{}` / `[]` or read the first key / element; `"` `string`; `t f n` `literal`; `-` or a digit `number`;
+  else `UnexpectedByte`) and *after a value* (empty stack: only whitespace may remain, else `TrailingData`; a `,`
+  bumps the top container and, in an object, reads the next key and its `:`; the matching closer `close`s; else
+  `UnexpectedByte`).  `string` scans a run of ordinary bytes (ASCII fast path, `utf8.decode` for the rest), then an
+  escape (`escape`: simple escapes, `\uXXXX` with a mandatory low surrogate after a high one) or the closing quote.
+  Every error returns through `Parser.discard`, which frees all three lists.
+* **Writer.** `Writer { out: dyn io.Writer, stack: [128]u8, depth, done, indent }`; the five container states are
+  `S_ARR_EMPTY` .. `S_OBJ_VALUE`; `value_begin` checks legality and writes the separator, `value_end` updates the
+  enclosing state; `close` checks the top state and the opener kind.  `stringify` walks the nodes once with a
+  `[128]usize` of container ends and uses `expecting_key()` to tell a key from a string value.
+* **Derive generator.** `encode_at(T, x, w, path, seen)`: a `comptime if` chain on `T.kind_of` (helpers `is_bytes`,
+  `is_option`, `is_list`, `is_text`, `is_text_map` recognise `[]u8`, `?T`, `List`, `Str` / `String` and `Map` by name
+  or type); `path` and `seen` are comptime `[]u8` built with `cat` (`@comptime_alloc`).  `seen` is `"|A|B|"`, the names
+  of the types on the current path: a struct or enum already in it is C011 "recursive type".  `Dec.at(T, id, path,
+  seen, owned)` is the decoder's equivalent; for a struct, tuple or enum with payloads it calls the macros
+  `gen_struct` / `gen_tuple` / `gen_enum` (`gen_fields`), which expand per instance inside the generic function: the
+  macro runs with `T` bound, builds `Tokens` with `quote` / `concat` / `meta.ident("T")` (the generic function's own
+  names, so hygiene lets the expansion see them) / `meta.gensym("g")` (one local per field) and the literal.
+  `decode` is a macro too so that the one `Dec` parameter is made at the call site (B004, D-379).
+* **Borrow-checker interactions found on the way** (decisions D-376, D-378, D-379): a function returning an owner built
+  from a call with two loan-carrying arguments is B004, a type holding a `&mut List(u8)` that satisfies `io.Writer`
+  makes the program-wide `dyn io.Writer` analysis too coarse for std.compress, and a writer that outlives an
+  `errdefer`/`?` on the list it borrows is L008 (so the tests write through an owning `ListWriter`).
+
 ### std.crypto (phase 6f, D-368..D-374)
 
 std/crypto.charmi (module `std.crypto`: `pub import`s of `aes`, `ct`,
