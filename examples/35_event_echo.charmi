@@ -1,0 +1,205 @@
+// An epoll echo server (spec 7.4, 7.5's `std.net` and `std.event`; phase
+// 6c): one thread, one `Poller`.  The listener (non-blocking, on
+// 127.0.0.1 with a port the OS picks) and every accepted connection are
+// registered with a token; `poll` says which are ready, level-triggered,
+// and each ready connection is read until `WouldBlock` and echoed.  The
+// connections live in a `Slab(Conn)` whose key is the token, so a
+// connection is found in O(1) and removed when its peer closes.  The
+// clients are on the same thread: each connects, writes a line and,
+// after a turn of the loop, reads its echo.  Every handle is linear --
+// the compiler makes every path close it -- and `main` owns the `Env`
+// under `errdefer env.finish()`, so the code uses `?` throughout.
+
+import std.collections.List
+import std.collections.Slab
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.io
+import std.io.IoError
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.StrBuf
+import std.str.fmt
+import std.time.Duration
+
+// The listener's token: no slab key is all ones.
+const LISTENER: u64 = u64.MAX
+
+const Key = Slab(Conn).Key
+
+// A slab key as a poller token and back: the generation in the high half.
+fn token_of(k: Key) u64 { ((k.gen as u64) << 32) | (k.index as u64) }
+
+fn key_of(t: u64) Key {
+    Key { index: (t & 0xffffffff).truncate(u32), gen: (t >> 32).truncate(u32) }
+}
+
+const Conn = linear struct {
+    s: TcpStream,
+
+    fn close(self: Self) void {
+        let Conn { s } = self
+        s.close()
+    }
+}
+
+const Server = linear struct {
+    listener: TcpListener,
+    poller: Poller,
+    conns: Slab(Conn),
+    echoed: usize,
+    closed: usize,
+
+    fn close(self: Self) void {
+        let Server { listener, poller, conns, echoed: _, closed: _ } = self
+        let empty = for (_, c) in conns.drain() { c.close() }
+        empty.free_empty()
+        poller.close()
+        listener.close()
+    }
+
+    // One turn of the loop: waits up to a second, then serves what is ready.
+    fn turn(self: &mut Self) !void {
+        var evs = Events(32).new()
+        let _ = self.poller.poll(32, &mut evs, Some(Duration.from_secs(1)))?
+        for e in evs.iter() {
+            if e.token == LISTENER {
+                self.accept_all()?
+            } else {
+                self.serve(e.token)?
+            }
+        }
+        Ok({})
+    }
+
+    fn accept_all(self: &mut Self) !void {
+        loop {
+            match self.listener.accept() {
+                Ok(s) => {
+                    var s = s
+                    errdefer s.close()
+                    s.set_nonblocking(true)?
+                    let key = match self.conns.try_insert(Conn { s: s }) {
+                        Ok(k) => k,
+                        Err((e, c)) => {
+                            c.close()
+                            return Err(e)
+                        },
+                    }
+                    let c = self.conns.get(key) ?? return Ok({})
+                    self.poller.register(TcpStream, &c.s, token_of(key), Interest.READABLE)?
+                },
+                Err(IoError.WouldBlock) => return Ok({}),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn serve(self: &mut Self, token: u64) !void {
+        let key = key_of(token)
+        var buf: [256]u8 = [0u8] ** 256
+        loop {
+            let c = self.conns.get_mut(key) ?? return Ok({})
+            match c.s.read(&mut buf) {
+                Ok(0) => {
+                    // The peer closed: forget the connection.
+                    let gone = self.conns.remove(key) ?? return Ok({})
+                    gone.close()
+                    self.closed = self.closed +% 1
+                    return Ok({})
+                },
+                Ok(n) => {
+                    let part = buf.slice(0, n) ?? return Ok({})
+                    c.s.write_all(part)?
+                    self.echoed = self.echoed +% n
+                },
+                Err(IoError.WouldBlock) => return Ok({}),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn close_all(cs: List(TcpStream)) void {
+    let empty = for s in cs.drain() { s.close() }
+    empty.free_empty()
+}
+
+fn clients(env: &Env, w: dyn io.Writer, server: &mut Server, addr: SocketAddr) !void {
+    let names: [3][]u8 = ["ada", "grace", "barbara"]
+    var cs = List(TcpStream).init(env.allocator())
+    errdefer close_all(cs)
+    for name in &names {
+        var s = TcpStream.connect(env.net(), addr)?
+        errdefer s.close()
+        var line = StrBuf(64).new()
+        fmt("hello, {}\n", name).write_to(dyn io.Writer(&mut line))?
+        s.write_all(line.as_str().bytes())?
+        match cs.try_push(s) {
+            Ok(_) => {},
+            Err((e, s)) => {
+                s.close()
+                return Err(e)
+            },
+        }
+    }
+    // Accept, then echo (a few turns: the data may come in pieces).
+    var turns: usize = 0
+    while server.echoed < 39 and turns < 50 {
+        server.turn()?
+        turns += 1
+    }
+    for s in cs.iter_mut() {
+        var buf: [64]u8 = [0u8] ** 64
+        let n = s.read(&mut buf)?
+        w.print("echo: ")?
+        w.write_all(buf.slice(0, n) ?? "")?
+    }
+    close_all(cs)
+    turns = 0
+    while server.closed < 3 and turns < 50 {
+        server.turn()?
+        turns += 1
+    }
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    var listener = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    errdefer listener.close()
+    listener.set_nonblocking(true)?
+    let addr = listener.local_addr()?
+    var poller = Poller.init()?
+    errdefer poller.close()
+    poller.register(TcpListener, &listener, LISTENER, Interest.READABLE)?
+    var server = Server {
+        listener: listener,
+        poller: poller,
+        conns: Slab(Conn).init(env.allocator()),
+        echoed: 0,
+        closed: 0,
+    }
+    errdefer server.close()
+    clients(env, w, &mut server, addr)?
+    fmt("server: {} bytes echoed, {} connections closed\n", server.echoed, server.closed).write_to(
+        w,
+    )?
+    server.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    run(&env, dyn io.Writer(&mut out))?
+    env.finish()
+    Ok({})
+}
+
+// expect-output:
+// echo: hello, ada
+// echo: hello, grace
+// echo: hello, barbara
+// server: 39 bytes echoed, 3 connections closed

@@ -1,0 +1,87 @@
+// UDP and name lookup (spec 7.5's `std.net`; phase 6c).  `net.resolve`
+// looks `localhost` up through the C library (`getaddrinfo`; no outside
+// network is needed) into a `List(SocketAddr)` that stores the allocator
+// it was given; the addresses print in canonical form (`127.0.0.1:9`,
+// `[::1]:9`).  Then a tiny request / reply over UDP: a "server" socket and
+// a "client" socket on 127.0.0.1, `send_to` / `recv_from` with the sender's
+// address, a reply to exactly that address, and a receive timeout that
+// expires as `WouldBlock` when nothing comes.  Address literals parse at
+// compile time too (`const SERVER`).  Both sockets are linear and closed
+// on every path.
+
+import std.io
+import std.io.IoError
+import std.net
+import std.net.SocketAddr
+import std.net.UdpSocket
+import std.str.fmt
+import std.time.Duration
+
+const SERVER: ?SocketAddr = SocketAddr.parse("127.0.0.1:0")
+
+fn lookup(env: &Env, w: dyn io.Writer) !void {
+    let addrs = net.resolve(env.net(), env.allocator(), "localhost", 9)?
+    errdefer addrs.deinit()
+    var v4 = false
+    for a in addrs.iter() {
+        if a.is_ipv4() { v4 = true }
+    }
+    fmt("localhost has an IPv4 address: {}\n", v4).write_to(w)?
+    addrs.deinit()
+    let lit = net.resolve(env.net(), env.allocator(), "::1", 9)?
+    errdefer lit.deinit()
+    for a in lit.iter() { fmt("::1 resolves to {}\n", *a).write_to(w)? }
+    lit.deinit()
+    Ok({})
+}
+
+fn ping(server: &mut UdpSocket, client: &mut UdpSocket, w: dyn io.Writer) IoError!void {
+    let to = server.local_addr()?
+    let _ = client.send_to("ping 1", to)?
+    var buf: [32]u8 = [0u8] ** 32
+    let (n, from) = server.recv_from(&mut buf)?
+    w.print("server got: ")?
+    w.write_all(buf.slice(0, n) ?? "")?
+    let me = client.local_addr()?
+    fmt(" (from the client: {})\n", from.eq(&me)).write_to(w)?
+    let _ = server.send_to("pong 1", from)?
+    let (m, _) = client.recv_from(&mut buf)?
+    w.print("client got: ")?
+    w.write_all(buf.slice(0, m) ?? "")?
+    w.print("\n")?
+    client.set_timeout(Some(Duration.from_millis(30)))?
+    match client.recv_from(&mut buf) {
+        Ok(_) => w.print("an unexpected datagram\n")?,
+        Err(IoError.WouldBlock) => w.print("nothing more: the timeout expired (WouldBlock)\n")?,
+        Err(e) => return Err(e),
+    }
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    lookup(env, w)?
+    let at = SERVER ?? return Err(IoError.Os(22))
+    var server = UdpSocket.bind(env.net(), at)?
+    errdefer server.close()
+    var client = UdpSocket.bind(env.net(), at)?
+    errdefer client.close()
+    ping(&mut server, &mut client, w)?
+    client.close()
+    server.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    run(&env, dyn io.Writer(&mut out))?
+    env.finish()
+    Ok({})
+}
+
+// expect-output:
+// localhost has an IPv4 address: true
+// ::1 resolves to [::1]:9
+// server got: ping 1 (from the client: true)
+// client got: pong 1
+// nothing more: the timeout expired (WouldBlock)

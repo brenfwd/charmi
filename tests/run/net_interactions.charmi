@@ -1,0 +1,183 @@
+// std.net with earlier features (phase 6c, decisions D-343..D-347): the
+// owner / worker split of spec 9.5 (the owner holds the stream with an
+// `errdefer s.close()`, the worker only borrows it and uses `?`); a stream
+// as `dyn io.Writer` under `fmt` and as `comptime W: io.Writer`; a
+// macro-made write; a stream chosen in an `if` / `else`, made in a `match`
+// arm and as a block tail; the 4.7 hand-back (`(IoError, TcpStream)!..`);
+// a generic instance with a comptime buffer size; a listener that outlives
+// the `&Net` it was made with -- it is closed after `env.finish()`, since
+// a socket holds no loan of `Net`.
+// expect-output:
+// worker: sent 2 lines
+// peer got: "one\ntwo\n"
+// fmt via dyn: "n=42 addr=127.0.0.1"
+// generic writer: "hi\n"
+// macro: "mac"
+// hand-back: refused, stream returned and closed
+// read_n(4): "abcd"
+// branches: 3 streams, all closed
+// listener closed after env.finish()
+import std.io
+import std.io.IoError
+import std.net
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+
+extern "c" {
+    fn write(fd: i32, buf: *u8, n: usize) isize
+}
+
+fn worker(s: &mut TcpStream) IoError!usize {
+    s.write_all("one\n")?
+    s.write_all("two\n")?
+    Ok(2)
+}
+
+fn owner(n: &net.Net, addr: SocketAddr) IoError!usize {
+    var s = TcpStream.connect(n, addr)?
+    errdefer s.close()
+    let k = worker(&mut s)?
+    s.close()
+    Ok(k)
+}
+
+fn greet(comptime W: io.Writer, w: &mut W) IoError!void {
+    w.write_all("hi\n")?
+    w.flush()
+}
+
+fn send(comptime s: Ast(.Expr), comptime msg: Ast(.Expr)) Tokens {
+    quote { ($s).write_all($msg)? }
+}
+
+// The 4.7 idiom: on failure the stream comes back with the error.
+fn send_or_back(s: TcpStream, data: []u8, refuse: bool) (IoError, TcpStream)!TcpStream {
+    var t = s
+    if refuse { return Err((IoError.BrokenPipe, t)) }
+    match t.write_all(data) {
+        Ok(_) => Ok(t),
+        Err(e) => Err((e, t)),
+    }
+}
+
+fn read_n(comptime N: usize, s: &mut TcpStream, w: dyn io.Writer) IoError!void {
+    var buf: [N]u8 = [0u8] ** N
+    io.Reader.read_exact(s, &mut buf)?
+    w.write_all(&buf)
+}
+
+// Reads what the accepted peer got, quoted.
+fn drain_peer(l: &mut TcpListener, w: dyn io.Writer, label: []u8, want: usize) IoError!void {
+    var p = l.accept()?
+    errdefer p.close()
+    var buf: [64]u8 = [0u8] ** 64
+    var got: usize = 0
+    while got < want and got < buf.len {
+        let all: []mut u8 = &mut buf
+        let rest = all.slice_mut(got, all.len) ?? return Err(IoError.Short)
+        let k = p.read(rest)?
+        if k == 0 { break }
+        got = got +% k
+    }
+    p.close()
+    w.print(label)?
+    w.print("\"")?
+    let part = buf.slice(0, got) ?? return Err(IoError.Short)
+    for b in part {
+        if b == b'\n' { w.print("\\n")? } else { w.write_all(&[b])? }
+    }
+    w.print("\"\n")
+}
+
+fn branch(n: &net.Net, addr: SocketAddr, k: u32) IoError!TcpStream {
+    let s = if k == 0 {
+        TcpStream.connect(n, addr)?
+    } else {
+        match k {
+            1 => TcpStream.connect(n, addr)?,
+            _ => {
+                let t = TcpStream.connect(n, addr)?
+                t
+            },
+        }
+    }
+    Ok(s)
+}
+
+fn run(n: &net.Net, w: dyn io.Writer, l: &mut TcpListener) IoError!void {
+    let addr = l.local_addr()?
+    let k = owner(n, addr)?
+    fmt("worker: sent {} lines\n", k).write_to(w)?
+    drain_peer(l, w, "peer got: ", 8)?
+
+    var s = TcpStream.connect(n, addr)?
+    errdefer s.close()
+    fmt("n={} addr={}", 42, net.LOCALHOST_V4).write_to(dyn io.Writer(&mut s))?
+    s.close()
+    drain_peer(l, w, "fmt via dyn: ", 19)?
+
+    var g = TcpStream.connect(n, addr)?
+    errdefer g.close()
+    greet(TcpStream, &mut g)?
+    g.close()
+    drain_peer(l, w, "generic writer: ", 3)?
+
+    var m = TcpStream.connect(n, addr)?
+    errdefer m.close()
+    send({ m }, { "mac" })
+    m.close()
+    drain_peer(l, w, "macro: ", 3)?
+
+    let h = TcpStream.connect(n, addr)?
+    match send_or_back(h, "x", true) {
+        Ok(t) => t.close(),
+        Err((_, t)) => {
+            t.close()
+            w.print("hand-back: refused, stream returned and closed\n")?
+        },
+    }
+    var q = l.accept()?
+    q.close()
+
+    var r = TcpStream.connect(n, addr)?
+    errdefer r.close()
+    var peer = l.accept()?
+    errdefer peer.close()
+    peer.write_all("abcdef")?
+    w.print("read_n(4): \"")?
+    read_n(4, &mut r, w)?
+    w.print("\"\n")?
+    peer.close()
+    r.close()
+
+    var closed: u32 = 0
+    var i: u32 = 0
+    while i < 3 {
+        let b = branch(n, addr, i)?
+        b.close()
+        var a = l.accept()?
+        a.close()
+        closed = closed +% 1
+        i += 1
+    }
+    fmt("branches: {} streams, all closed\n", closed).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    var l = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    errdefer l.close()
+    run(env.net(), w, &mut l)?
+    env.finish()
+    // The listener holds no loan of `Net`: it outlives `env`.
+    l.close()
+    let fin = "listener closed after env.finish()\n"
+    // SAFETY: fd 1 stays open until the process exits; `fin` is readable.
+    unsafe { let _ = write(1, fin.ptr, fin.len) }
+    Ok({})
+}

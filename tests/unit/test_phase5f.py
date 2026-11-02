@@ -73,6 +73,12 @@ fn kind_name(k: ErrorKind) []u8 {
         ErrorKind.EndOfStream => "EndOfStream",
         ErrorKind.Short => "Short",
         ErrorKind.Interrupted => "Interrupted",
+        ErrorKind.ConnectionRefused => "ConnectionRefused",
+        ErrorKind.ConnectionReset => "ConnectionReset",
+        ErrorKind.AddrInUse => "AddrInUse",
+        ErrorKind.AddrNotAvailable => "AddrNotAvailable",
+        ErrorKind.NotConnected => "NotConnected",
+        ErrorKind.TimedOut => "TimedOut",
         ErrorKind.Other => "Other",
     }
 }

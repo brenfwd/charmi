@@ -1185,8 +1185,8 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 
 - [x] `@repr(c)`, `@export`, variadic externs, function pointers, `@link` (7.2).
 - [x] `charmi bindgen` via libclang (can be written in Python first).
-- [ ] `std.net`: TCP/UDP, DNS, non-blocking sockets.
-- [ ] `std.event`: epoll (Linux) and kqueue (macOS).
+- [x] `std.net`: TCP/UDP, DNS, non-blocking sockets.
+- [ ] `std.event`: epoll (Linux) and kqueue (macOS). The epoll backend landed with `std.net` in 6c; this stays unticked until 6h adds kqueue.
 - [ ] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
 - [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.

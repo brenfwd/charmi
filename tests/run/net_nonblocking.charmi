@@ -1,0 +1,147 @@
+// Non-blocking sockets (phase 6c, decisions D-347): `accept` and `read`
+// with nothing ready are `Err(WouldBlock)`; `connect_nonblocking` returns
+// at once and, once the poller says the stream is writable, `take_error`
+// reports whether the connection was made (refused for a closed port);
+// `write_some` reports a partial write when the socket buffer fills and
+// `WouldBlock` only when it took nothing.  `set_nonblocking(false)` makes
+// the stream block again.
+// expect-output:
+// accept: WouldBlock
+// connect_nonblocking: writable, take_error None
+// read: WouldBlock
+// write_some: filled the buffer, then WouldBlock
+// peer read everything back: true
+// closed port: ConnectionRefused
+// blocking again: read 3 bytes
+import std.event
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.io
+import std.io.ErrorKind
+import std.io.IoError
+import std.net
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.net.TcpStream
+import std.time.Duration
+
+fn would_block(r: IoError!usize) bool {
+    match r {
+        Err(IoError.WouldBlock) => true,
+        _ => false,
+    }
+}
+
+// Waits (at most 2 s) for `token` to be writable.
+fn wait_writable(p: &mut Poller, token: u64) IoError!bool {
+    var evs = Events(4).new()
+    var i: usize = 0
+    while i < 20 {
+        let _ = p.poll(4, &mut evs, Some(Duration.from_millis(100)))?
+        for e in evs.iter() {
+            if e.token == token and (e.writable or e.error) { return Ok(true) }
+        }
+        i += 1
+    }
+    Ok(false)
+}
+
+fn run(n: &net.Net, w: dyn io.Writer) IoError!void {
+    var l = TcpListener.bind(n, "127.0.0.1:0")?
+    errdefer l.close()
+    l.set_nonblocking(true)?
+    match l.accept() {
+        Ok(s) => s.close(),
+        Err(IoError.WouldBlock) => w.print("accept: WouldBlock\n")?,
+        Err(e) => return Err(e),
+    }
+    let addr = l.local_addr()?
+    var p = Poller.init()?
+    errdefer p.close()
+
+    var c = TcpStream.connect_nonblocking(n, addr)?
+    errdefer c.close()
+    p.register(TcpStream, &c, 1, Interest.WRITABLE)?
+    let ready = wait_writable(&mut p, 1)?
+    let err = c.take_error()?
+    if ready and err.is_none() { w.print("connect_nonblocking: writable, take_error None\n")? }
+
+    // Accept it (poll until the listener is readable).
+    p.register(TcpListener, &l, 2, Interest.READABLE)?
+    var evs = Events(4).new()
+    let _ = p.poll(4, &mut evs, Some(Duration.from_millis(2000)))?
+    var s = l.accept()?
+    errdefer s.close()
+
+    var buf: [64]u8 = [0u8] ** 64
+    if would_block(c.read(&mut buf)) { w.print("read: WouldBlock\n")? }
+
+    // Fill the send buffer: `s` does not read yet.
+    let chunk: [65536]u8 = [b'x'] ** 65536
+    var total: usize = 0
+    var partial = false
+    var rounds: usize = 0
+    loop {
+        if rounds > 1000 { break }
+        rounds += 1
+        match c.write_some(&chunk) {
+            Ok(k) => {
+                total = total +% k
+                if k < chunk.len { partial = true }
+            },
+            Err(IoError.WouldBlock) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if partial and total > 0 { w.print("write_some: filled the buffer, then WouldBlock\n")? }
+
+    // The peer drains it all.
+    var got: usize = 0
+    var big: [65536]u8 = [0u8] ** 65536
+    s.set_timeout(Some(Duration.from_millis(2000)))?
+    while got < total {
+        let k = s.read(&mut big)?
+        if k == 0 { break }
+        got = got +% k
+    }
+    if got == total { w.print("peer read everything back: true\n")? }
+
+    // A port nobody listens on: bind, note the port, close, connect.
+    let gone = TcpListener.bind(n, "127.0.0.1:0")?
+    let dead = gone.local_addr()
+    gone.close()
+    let dead = dead?
+    var r = TcpStream.connect_nonblocking(n, dead)?
+    errdefer r.close()
+    p.register(TcpStream, &r, 3, Interest.WRITABLE)?
+    let _ = wait_writable(&mut p, 3)?
+    match r.take_error()? {
+        Some(e) => {
+            if e.kind().is(ErrorKind.ConnectionRefused) {
+                w.print("closed port: ConnectionRefused\n")?
+            }
+        },
+        None => w.print("closed port: connected?\n")?,
+    }
+    r.close()
+
+    c.set_nonblocking(false)?
+    s.write_all("abc")?
+    var three: [3]u8 = [0u8] ** 3
+    io.Reader.read_exact(&mut c, &mut three)?
+    w.print("blocking again: read 3 bytes\n")?
+    s.close()
+    c.close()
+    p.close()
+    l.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    run(env.net(), dyn io.Writer(&mut out))?
+    env.finish()
+    Ok({})
+}

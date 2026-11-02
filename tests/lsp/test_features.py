@@ -2148,3 +2148,110 @@ class BindgenFeatureTest(unittest.TestCase):
         h = self.hover(self.suri, self.structs, "const wire", 6)
         self.assertIn("C `struct wire`", h)
         self.assertIn("C layout (packed): size 7, align 1", h)
+
+
+NET_PROGRAM = """\
+import std.event
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.io.IoError
+import std.net
+import std.net.TcpListener
+import std.net.TcpStream
+
+fn serve(n: &net.Net) IoError!void {
+    var l = TcpListener.bind(n, "127.0.0.1:0")?
+    errdefer l.close()
+    var p = Poller.init()?
+    errdefer p.close()
+    p.register(TcpListener, &l, 1, Interest.READABLE)?
+    var evs = Events(8).new()
+    let k = p.poll(8, &mut evs, None)?
+    let a = net.SocketAddr.parse("127.0.0.1:80")
+    p.close()
+    l.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let n = env.net()
+    serve(n)?
+    env.finish()
+    Ok({})
+}
+"""
+
+
+class NetEventFeatureTest(unittest.TestCase):
+    """Phase 6c (decisions D-343, D-347): `env.net()`, std.net and std.event
+    in the editor -- no diagnostics, hover with the `///` docs and the types,
+    completion after `env.`, `net.` and `event.`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("net_event.charmi")
+        cls.diags = cls.c.open(cls.uri, NET_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(NET_PROGRAM, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def complete(self, old: str, new: str, at: str, version: int) -> list[str]:
+        text = NET_PROGRAM.replace(old, new)
+        self.c.change(self.uri, version, [{"text": text}])
+        self.c.diagnostics_for(self.uri, version)
+        try:
+            line, ch = find(text, at, 0, len(at))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            return [i["label"] for i in r["items"]]
+        finally:
+            self.c.change(self.uri, version + 1, [{"text": NET_PROGRAM}])
+            self.c.diagnostics_for(self.uri, version + 1)
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_env_net(self):
+        h = self.hover("env.net()", 5)
+        self.assertIn("pub fn net(self: &std.env.Env) &std.netcap.Net", h)
+        self.assertIn("network capability", h)
+        self.assertIn("&std.netcap.Net", self.hover("let n = env", 4))
+
+    def test_hover_net_items(self):
+        h = self.hover("TcpListener.bind(", 13)
+        self.assertIn("fn bind(net: &std.netcap.Net, addr: []u8)", h)
+        self.assertIn("no name lookup", h)
+        h = self.hover("SocketAddr.parse(", 12)
+        self.assertIn("fn parse(s: []u8) ?std.net.SocketAddr", h)
+        self.assertIn("linear", self.hover("var l = TcpListener", 4))
+
+    def test_hover_event_items(self):
+        h = self.hover("p.register(", 3)
+        self.assertIn("comptime S: type = std.net.TcpListener, src: &std.net.TcpListener, token: u64", h)
+        self.assertIn("keeps no loan", h)
+        h = self.hover("p.poll(", 3)
+        self.assertIn("rounded up to whole milliseconds", h)
+        self.assertIn("Events(8)", self.hover("var evs", 4))
+
+    def test_completion_env_net_event(self):
+        labels = self.complete("    let n = env.net()\n", "    let n = env.\n", "let n = env.", 10)
+        self.assertIn("net", labels)
+        self.assertIn("fs", labels)
+        labels = self.complete('    let a = net.SocketAddr.parse("127.0.0.1:80")\n', "    let a = net.\n",
+                               "let a = net.", 20)
+        for name in ("TcpListener", "TcpStream", "UdpSocket", "SocketAddr", "resolve", "LOCALHOST_V4"):
+            self.assertIn(name, labels)
+        self.assertNotIn("make_net", labels)
+        labels = self.complete('    let a = net.SocketAddr.parse("127.0.0.1:80")\n', "    let a = event.\n",
+                               "let a = event.", 30)
+        for name in ("Poller", "Events", "Interest", "Waker", "Source"):
+            self.assertIn(name, labels)
+        self.assertNotIn("backend_wait", labels)

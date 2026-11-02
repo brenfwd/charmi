@@ -1,0 +1,143 @@
+// Robustness of std.net / std.event (phase 6c): 1,000 serial loopback
+// connections (each connect, accept, one byte each way, close) and a
+// `Poller` with 200 registered connections (400 sockets, below the 1,024
+// soft limit), every one made ready and seen; no descriptor leaks (the
+// entries of /proc/self/fd are the same before and after).  The time
+// bound (< 5 s) is tests/unit/test_phase6c.py's.
+// expect-output:
+// serial: 1000 connections
+// poller: 200 registered, 200 seen ready
+// fds before == after: true
+import std.collections.List
+import std.event
+import std.event.Events
+import std.event.Interest
+import std.event.Poller
+import std.fs
+import std.fs.Dir
+import std.io
+import std.io.IoError
+import std.net
+import std.net.SocketAddr
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+import std.time.Duration
+
+fn fd_count(f: &fs.Fs) IoError!usize {
+    var d = Dir.open(f, "/proc/self/fd")?
+    errdefer d.close()
+    var n: usize = 0
+    loop {
+        match d.next()? {
+            Some(_) => { n = n +% 1 },
+            None => break,
+        }
+    }
+    d.close()?
+    Ok(n)
+}
+
+fn serial(n: &net.Net, l: &mut TcpListener, addr: SocketAddr) IoError!usize {
+    var done: usize = 0
+    var one: [1]u8 = [0u8]
+    while done < 1000 {
+        var c = TcpStream.connect(n, addr)?
+        errdefer c.close()
+        var s = l.accept()?
+        errdefer s.close()
+        c.write_all("a")?
+        io.Reader.read_exact(&mut s, &mut one)?
+        s.write_all("b")?
+        io.Reader.read_exact(&mut c, &mut one)?
+        s.close()
+        c.close()
+        done = done +% 1
+    }
+    Ok(done)
+}
+
+fn close_all(xs: List(TcpStream)) void {
+    let empty = for s in xs.drain() { s.close() }
+    empty.free_empty()
+}
+
+fn many(env: &Env, l: &mut TcpListener, addr: SocketAddr) !usize {
+    var p = Poller.init()?
+    errdefer p.close()
+    var clients = List(TcpStream).init(env.allocator())
+    errdefer close_all(clients)
+    var servers = List(TcpStream).init(env.allocator())
+    errdefer close_all(servers)
+    var i: u64 = 0
+    while i < 200 {
+        let c = TcpStream.connect(env.net(), addr)?
+        match clients.try_push(c) {
+            Ok(_) => {},
+            Err((e, c)) => {
+                c.close()
+                return Err(e)
+            },
+        }
+        let s = l.accept()?
+        let reg = p.register(TcpStream, &s, i, Interest.READABLE)
+        match servers.try_push(s) {
+            Ok(_) => {},
+            Err((e, s)) => {
+                s.close()
+                return Err(e)
+            },
+        }
+        reg?
+        i += 1
+    }
+    for c in clients.iter_mut() { c.write_all("x")? }
+    // Level-triggered and unread: every connection is ready in each poll,
+    // so one poll of 256 slots sees all 200.
+    var evs = Events(256).new()
+    var seen: [200]bool = [false] ** 200
+    var rounds: usize = 0
+    var count: usize = 0
+    while count < 200 and rounds < 50 {
+        let _ = p.poll(256, &mut evs, Some(Duration.from_millis(200)))?
+        for e in evs.iter() {
+            let k = usize.try_from(e.token) ?? continue
+            match seen.get(k) {
+                Some(b) => {
+                    if not *b { count = count +% 1 }
+                },
+                None => {},
+            }
+            let all: []mut bool = &mut seen
+            match all.get_mut(k) { Some(b) => { *b = true }, None => {} }
+        }
+        rounds += 1
+    }
+    close_all(servers)
+    close_all(clients)
+    p.close()
+    Ok(count)
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let before = fd_count(env.fs())?
+    var l = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    errdefer l.close()
+    let addr = l.local_addr()?
+    let k = serial(env.net(), &mut l, addr)?
+    fmt("serial: {} connections\n", k).write_to(w)?
+    let seen = many(env, &mut l, addr)?
+    fmt("poller: 200 registered, {} seen ready\n", seen).write_to(w)?
+    l.close()
+    let after = fd_count(env.fs())?
+    fmt("fds before == after: {}\n", before == after).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    run(&env, dyn io.Writer(&mut out))?
+    env.finish()
+    Ok({})
+}

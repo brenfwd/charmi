@@ -3159,6 +3159,39 @@ a non-Linux build.
   `math_intrinsic` (5g); at comptime the interpreter evaluates the math names
   (`comptime.MF_INT_NAMES`, `MF_FLOAT_NAMES`) and raises C008 for the others.
 
+### std.net and std.event (phase 6c, D-343..D-348)
+
+* `std/netcap.charmi` (module `std.netcap`): the `Net` capability token
+  alone, with its `pub(package)` `make_net` / `retire_net` (std.env's,
+  like `fs.Fs`).  std.env imports this module, not std.net, so a program
+  that takes `Env` but never imports std.net or std.event does not
+  type-check them (D-349); diagnostics and hovers name the type
+  `std.netcap.Net`.
+* `std/net.charmi` (module `std.net`): the alias `Net = netcap.Net`, the address types and their
+  parser (`Cursor`) and printer (`Text`, a 64-byte buffer), then the "OS
+  layer" -- the `@repr(c)` `SockaddrIn` / `SockaddrIn6` (port and address
+  as big-endian byte arrays), `to_c` / `from_c`, `open_socket`,
+  `send_flags`, the `setsockopt` / `fcntl` / `connect` / `recv` / `send`
+  helpers -- then `TcpListener`, `TcpStream`, `UdpSocket` (each `linear
+  struct { fd: i32 }`) and `resolve` over the `@repr(c)` `AddrInfo`.
+  Nothing allocates except `resolve`'s list, which stores the caller's
+  allocator.  The address code is safe Charmi and runs in the comptime
+  interpreter.
+* `std/event.charmi` (module `std.event`): `Interest`, `Token`, `Source`,
+  `Event`, `Events(N)` (a `[N]EpollEvent` and a length), `Poller`, `Waker`,
+  then the backend (`backend_init` / `backend_ctl` / `backend_wait`,
+  `waker_init` / `waker_wake` / `waker_reset`).  `EpollEvent` is chosen per
+  architecture by `epoll_event_type()` (`@repr(c, packed)` on x86-64,
+  `@repr(c)` on aarch64).
+* Per-OS constants: std.sys holds Linux's (socket families and flags,
+  `SOL_SOCKET` options, `MSG_NOSIGNAL`, `F_GETFL` / `F_SETFL` /
+  `O_NONBLOCK`, glibc's `EAI_*`, `EPOLL*`, `EFD_*`, the network errnos);
+  all are the same on x86-64 and aarch64 Linux.  std.net and std.event read
+  them only in their OS-layer / backend functions (the D-348 seam,
+  checked by tests/unit/test_phase6c.py), which is what Phase 6h replaces
+  for macOS (`sin_len`, `SO_NOSIGPIPE`, kqueue).  `env.net()` adds the
+  `net_tok` field to `Env` and `net` to `Caps`.
+
 ### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
 
 std/target.charmi (`arch`, `os`, `cpu`, `has_feature`, ...), std/arch.charmi

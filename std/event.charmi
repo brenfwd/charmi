@@ -1,0 +1,357 @@
+// std.event: a readiness-based event loop (spec 7.4, 7.5; phase 6c,
+// decisions D-347, D-348).  A `Poller` watches any `Source` -- a
+// `net.TcpListener`, `net.TcpStream` or `net.UdpSocket` -- and a `Waker`,
+// and `poll` reports which are ready, by the `Token` each was registered
+// with.  Readiness is level-triggered
+// (edge mode is not in v1): a handle stays ready until it is read or
+// written down to `WouldBlock`.  Events are hints: the poller holds no
+// loan of a registered handle (so `&mut stream` stays usable), and a
+// handle closed while registered is removed by the kernel, so a stale
+// token never causes undefined behaviour -- at worst one spurious event.
+// No async: callbacks and fibers build on this (std.fiber, Phase 6i).
+//
+// The backend (Linux epoll and eventfd) sits behind the private
+// `backend_*` / `waker_*` functions at the end, so Phase 6h adds kqueue
+// without changing a `pub` signature (D-348).
+
+import std.io.IoError
+import std.os
+import std.sys
+import std.target
+import std.testing
+import std.time.Duration
+
+/// What a handle is watched for.
+pub const Interest = struct {
+    bits: u32,
+
+    /// Ready to read (or to accept, for a listener; also the end of the
+    /// stream).
+    pub const READABLE: Interest = Interest { bits: 1 }
+    /// Ready to write (or a non-blocking connect finished).
+    pub const WRITABLE: Interest = Interest { bits: 2 }
+    /// Both.
+    pub const BOTH: Interest = Interest { bits: 3 }
+
+    /// The union of `self` and `other`.
+    pub fn add(self: Interest, other: Interest) Interest {
+        Interest { bits: self.bits | other.bits }
+    }
+
+    pub fn is_readable(self: &Self) bool { self.bits & 1 != 0 }
+
+    pub fn is_writable(self: &Self) bool { self.bits & 2 != 0 }
+}
+
+/// The caller's name for a registered handle, handed back in its events.
+pub const Token = u64
+
+/// What `Poller.register` watches: every std handle has a descriptor.
+pub const Source = interface {
+    fn raw_fd(self: &Self) i32
+}
+
+/// One readiness event.
+pub const Event = struct {
+    /// The token the handle was registered with.
+    pub token: Token,
+    /// Readable (data, a pending connection, or the end of the stream).
+    pub readable: bool,
+    /// Writable.
+    pub writable: bool,
+    /// The peer hung up (both directions, or the read side, closed).
+    pub hup: bool,
+    /// The handle has a pending error (`take_error` reads it).
+    pub error: bool,
+}
+
+// `struct epoll_event`: packed on x86-64 (12 bytes), naturally aligned on
+// aarch64 (16 bytes).
+const PackedEpollEvent = @repr(c, packed) struct { events: u32, data: u64 }
+const PlainEpollEvent = @repr(c) struct { events: u32, data: u64 }
+
+fn epoll_event_type() type {
+    comptime if target.is_x86_64() { return PackedEpollEvent }
+    PlainEpollEvent
+}
+
+const EpollEvent = epoll_event_type()
+
+fn empty_event() EpollEvent { EpollEvent { events: 0, data: 0 } }
+
+/// A buffer of `N` events that `Poller.poll` fills: free, fixed-size, no
+/// allocation.
+pub fn Events(comptime N: usize) type {
+    comptime if N == 0 {
+        @compile_error("Events needs room for at least one event")
+    }
+    comptime if N > 1048576 {
+        @compile_error("Events holds at most 1048576 events")
+    }
+    return struct {
+        raw: [N]EpollEvent,
+        len: usize,
+
+        /// An empty buffer.
+        pub fn new() Self { Self { raw: [empty_event()] ** N, len: 0 } }
+
+        /// How many events the last `poll` delivered.
+        pub fn len(self: &Self) usize { self.len }
+
+        /// True when the last `poll` delivered none.
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        /// The room in the buffer, `N`.
+        pub fn capacity(self: &Self) usize { N }
+
+        /// Event `i` of the last `poll` (None at `len()` and beyond).
+        pub fn get(self: &Self, i: usize) ?Event {
+            if i >= self.len { return None }
+            let r = match self.raw.get(i) { Some(p) => *p, None => return None }
+            Some(event_of(r.events, r.data))
+        }
+
+        /// The events of the last `poll`, in order.
+        pub fn iter(self: &Self) EventIter(N) { EventIter(N) { evs: self, i: 0 } }
+    }
+}
+
+/// The iterator of `Events(N).iter()`.
+pub fn EventIter(comptime N: usize) type {
+    return struct {
+        evs: &Events(N),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?Event {
+            let e = self.evs.get(self.i) ?? return None
+            self.i = self.i +% 1
+            Some(e)
+        }
+    }
+}
+
+fn event_of(bits: u32, data: u64) Event {
+    Event {
+        token: data,
+        readable: bits & (sys.EPOLLIN | sys.EPOLLPRI | sys.EPOLLRDHUP) != 0,
+        writable: bits & sys.EPOLLOUT != 0,
+        hup: bits & (sys.EPOLLHUP | sys.EPOLLRDHUP) != 0,
+        error: bits & sys.EPOLLERR != 0,
+    }
+}
+
+/// The event loop's poller: a linear handle that owns its kernel object
+/// (an epoll descriptor).  It needs no capability: it grants no access to
+/// anything outside the process (D-347).
+pub const Poller = linear struct {
+    fd: i32,
+
+    /// A new poller.
+    pub fn init() IoError!Poller { Ok(Poller { fd: backend_init()? }) }
+
+    /// Watches `src` for `interest`; its events carry `token`.  The poller
+    /// keeps no loan of `src`.  Registering a handle twice is
+    /// `Err(IoError.Os(EEXIST))`.
+    pub fn register(
+        self: &mut Self,
+        comptime S: Source,
+        src: &S,
+        token: Token,
+        interest: Interest,
+    ) IoError!void {
+        backend_ctl(self.fd, sys.EPOLL_CTL_ADD, src.raw_fd(), token, interest)
+    }
+
+    /// Changes the token and interest of a registered `src`.
+    pub fn reregister(
+        self: &mut Self,
+        comptime S: Source,
+        src: &S,
+        token: Token,
+        interest: Interest,
+    ) IoError!void {
+        backend_ctl(self.fd, sys.EPOLL_CTL_MOD, src.raw_fd(), token, interest)
+    }
+
+    /// Stops watching `src` (closing it also does).
+    pub fn deregister(self: &mut Self, comptime S: Source, src: &S) IoError!void {
+        backend_ctl(self.fd, sys.EPOLL_CTL_DEL, src.raw_fd(), 0, Interest { bits: 0 })
+    }
+
+    /// Waits until a watched handle is ready or `timeout` passes (None:
+    /// forever; it is rounded up to whole milliseconds) and fills `events`;
+    /// returns how many it holds.  A signal ends the wait with `Ok(0)`.
+    pub fn poll(
+        self: &mut Self,
+        comptime N: usize,
+        events: &mut Events(N),
+        timeout: ?Duration,
+    ) IoError!usize {
+        events.len = 0
+        let max = i32.try_from(N) ?? i32.MAX
+        // SAFETY: `buf` is the address of `events.raw`, room for `N` (at
+        // least `max`) events, written only by `backend_wait`.
+        let n = unsafe {
+            let buf = @bit_cast(*mut u8, &mut events.raw as *mut [N]EpollEvent)
+            backend_wait(self.fd, buf, max, timeout_ms(timeout))
+        }?
+        events.len = n.min(N)
+        Ok(events.len)
+    }
+
+    /// Closes the poller.
+    pub fn close(self: Self) void {
+        let Poller { fd } = self
+        let _ = os.close_fd(fd)
+    }
+}
+
+/// Wakes a `poll` from another thread (or from a signal-free part of this
+/// one): a linear handle registered on a poller, readable once `wake`
+/// was called and until `reset`.
+pub const Waker = linear struct {
+    fd: i32,
+
+    /// A waker whose wake-ups `poller` reports with `token`.
+    pub fn init(poller: &mut Poller, token: Token) IoError!Waker {
+        let fd = waker_init()?
+        match backend_ctl(poller.fd, sys.EPOLL_CTL_ADD, fd, token, Interest.READABLE) {
+            Ok(_) => Ok(Waker { fd: fd }),
+            Err(e) => {
+                let _ = os.close_fd(fd)
+                Err(e)
+            },
+        }
+    }
+
+    /// Makes the waker's token ready (until `reset`).  Takes `&Self`, so a
+    /// shared view of the waker can wake from another thread.
+    pub fn wake(self: &Self) IoError!void { waker_wake(self.fd) }
+
+    /// Clears the wake-ups seen so far (call it when the token comes up,
+    /// or level triggering reports it again).
+    pub fn reset(self: &mut Self) IoError!void { waker_reset(self.fd) }
+
+    /// Closes the waker (the poller forgets it).
+    pub fn close(self: Self) void {
+        let Waker { fd } = self
+        let _ = os.close_fd(fd)
+    }
+}
+
+// The timeout in milliseconds, rounded up: -1 for None, at most i32.MAX.
+fn timeout_ms(t: ?Duration) i32 {
+    match t {
+        None => 0 - 1,
+        Some(d) => {
+            let ms = d.as_nanos().saturating_add(999999) / 1000000
+            let m = u64.try_from(ms) ?? u64.MAX
+            let k = m.min(2147483647)
+            i32.try_from(k) ?? i32.MAX
+        },
+    }
+}
+
+// -- the backend (D-348: Linux epoll; 6h adds kqueue beside it) -----------------
+
+fn backend_init() IoError!i32 {
+    // SAFETY: `epoll_create1` takes no pointers.
+    let fd = unsafe { sys.epoll_create1(sys.EPOLL_CLOEXEC) }
+    if fd < 0 { return Err(os.last_err()) }
+    Ok(fd)
+}
+
+fn backend_ctl(epfd: i32, op: i32, fd: i32, token: Token, interest: Interest) IoError!void {
+    var bits: u32 = sys.EPOLLRDHUP
+    if interest.is_readable() { bits = bits | sys.EPOLLIN }
+    if interest.is_writable() { bits = bits | sys.EPOLLOUT }
+    var ev = EpollEvent { events: bits, data: token }
+    loop {
+        // SAFETY: `ev` is a readable and writable `struct epoll_event`.
+        let r = unsafe {
+            sys.epoll_ctl(epfd, op, fd, @bit_cast(*mut u8, &mut ev as *mut EpollEvent))
+        }
+        if r == 0 { return Ok({}) }
+        let e = sys.errno()
+        if e != sys.EINTR { return Err(os.err(e)) }
+    }
+}
+
+// `epoll_wait` into `max` events at `evs`; EINTR is `Ok(0)`.
+// SAFETY: `evs` points to writable room for `max` `struct epoll_event`s.
+unsafe fn backend_wait(epfd: i32, evs: *mut u8, max: i32, ms: i32) IoError!usize {
+    // SAFETY: the caller's guarantee (see above).
+    let r = unsafe { sys.epoll_wait(epfd, evs, max, ms) }
+    if r < 0 {
+        let e = sys.errno()
+        if e == sys.EINTR { return Ok(0) }
+        return Err(os.err(e))
+    }
+    Ok(usize.try_from(r) ?? 0)
+}
+
+fn waker_init() IoError!i32 {
+    // SAFETY: `eventfd` takes no pointers.
+    let fd = unsafe { sys.eventfd(0, sys.EFD_CLOEXEC | sys.EFD_NONBLOCK) }
+    if fd < 0 { return Err(os.last_err()) }
+    Ok(fd)
+}
+
+fn waker_wake(fd: i32) IoError!void {
+    let one: [8]u8 = [1, 0, 0, 0, 0, 0, 0, 0]
+    match os.write_fd(fd, &one) {
+        Ok(_) => Ok({}),
+        // The counter is saturated: the waker is already ready.
+        Err(IoError.WouldBlock) => Ok({}),
+        Err(e) => Err(e),
+    }
+}
+
+fn waker_reset(fd: i32) IoError!void {
+    var buf: [8]u8 = [0u8] ** 8
+    match os.read_fd(fd, &mut buf) {
+        Ok(_) => Ok({}),
+        Err(IoError.WouldBlock) => Ok({}),
+        Err(e) => Err(e),
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "epoll_event has the kernel's layout" {
+    if target.is_x86_64() {
+        testing.expect(EpollEvent.size == 12)?
+    } else {
+        testing.expect(EpollEvent.size == 16)?
+    }
+}
+
+test "a waker wakes a poll" {
+    var p = Poller.init()?
+    errdefer p.close()
+    var w = Waker.init(&mut p, 7)?
+    errdefer w.close()
+    var evs = Events(4).new()
+    let none = p.poll(4, &mut evs, Some(Duration.ZERO))?
+    w.wake()?
+    w.wake()?
+    let n = p.poll(4, &mut evs, Some(Duration.from_millis(1000)))?
+    let e = evs.get(0) ?? return Err(testing.fail("no event"))
+    w.reset()?
+    let after = p.poll(4, &mut evs, Some(Duration.ZERO))?
+    w.close()
+    p.close()
+    testing.expect(none == 0 and n == 1 and e.token == 7 and e.readable and after == 0)?
+}
+
+test "timeouts round up to milliseconds" {
+    testing.expect(timeout_ms(None) == 0 - 1)?
+    testing.expect(timeout_ms(Some(Duration.ZERO)) == 0)?
+    testing.expect(timeout_ms(Some(Duration.from_nanos(1))) == 1)?
+    testing.expect(timeout_ms(Some(Duration.MAX)) == i32.MAX)?
+}
+
+test "Events(N) out of range is None" {
+    let evs = Events(2).new()
+    testing.expect(evs.get(0).is_none() and evs.get(5).is_none() and evs.capacity() == 2)?
+}
