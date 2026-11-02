@@ -1,0 +1,156 @@
+// Robustness of std.thread / std.sync (phase 6d): 64 scoped threads each
+// doing 10,000 `fetch_add`s on one `Atomic(u64)`; a 100-thread fan-in into
+// one `Channel(u32)` of capacity 8 (every value arrives once); 32 threads
+// contending on one `Mutex(u64)`; scopes nested 5 deep, each level running
+// 2 threads.  The time bound (< 10 s) is tests/unit/test_phase6d.py's.
+// expect-output:
+// atomic: 640000
+// fan-in: 100 senders, 1000 values, sum 499500
+// mutex: 32000
+// nested: 63 threads
+import std.collections.List
+import std.io
+import std.str.fmt
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Mutex
+import std.thread
+
+const STACK: usize = 64 * 1024
+
+fn join_all(hs: List(thread.ScopedHandle(void))) void {
+    let e = for h in hs.drain() { h.join() }
+    e.free_empty()
+}
+
+fn atomic(env: &Env) !u64 {
+    let n = Atomic(u64).init(0)
+    errdefer n.deinit()
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+    var i: u32 = 0
+    while i < 64 {
+        match s.spawn(STACK, fn |&n| () void {
+            var k: u32 = 0
+            while k < 10000 {
+                let _ = n.fetch_add(1, .Relaxed)
+                k += 1
+            }
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => h2.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        i += 1
+    }
+    join_all(hs)
+    s.close()
+    Ok(n.into_inner())
+}
+
+fn fan_in(env: &Env) !(u32, u32) {
+    var ch = Channel(u32).init(env.allocator(), 8)?
+    errdefer ch.deinit()
+    var rx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    errdefer rx.close()
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+    var t: u32 = 0
+    while t < 100 {
+        let tx = ch.sender()
+        match s.spawn(STACK, fn |tx, t| () void {
+            var k: u32 = 0
+            while k < 10 {
+                let _ = tx.send(t *% 10 +% k)
+                k += 1
+            }
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => h2.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        t += 1
+    }
+    var got: u32 = 0
+    var sum: u32 = 0
+    while got < 1000 {
+        match rx.recv() {
+            Ok(v) => {
+                got += 1
+                sum = sum +% v
+            },
+            Err(_) => break,
+        }
+    }
+    join_all(hs)
+    s.close()
+    rx.close()
+    ch.deinit()
+    Ok((got, sum))
+}
+
+fn mutex(env: &Env) u64 {
+    let m = Mutex(u64).init(0)
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+    var i: u32 = 0
+    while i < 32 {
+        match s.spawn(STACK, fn |&m| () void {
+            var k: u32 = 0
+            while k < 1000 {
+                var g = m.lock()
+                let p = g.get_mut()
+                *p = *p +% 1
+                g.unlock()
+                k += 1
+            }
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => h2.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        i += 1
+    }
+    join_all(hs)
+    s.close()
+    m.into_inner()
+}
+
+fn nest(comptime D: u32, env: &Env, c: &Atomic(u32)) void {
+    let _ = c.fetch_add(1, .SeqCst)
+    comptime if D > 0 {
+        var s = thread.Scope.init(env.allocator())
+        let a = s.spawn(STACK, fn |env, c| () void { nest(D - 1, env, c) })
+        let b = s.spawn(STACK, fn |env, c| () void { nest(D - 1, env, c) })
+        match a { Ok(h) => h.join(), Err((_, f)) => f() }
+        match b { Ok(h) => h.join(), Err((_, f)) => f() }
+        s.close()
+    }
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    fmt("atomic: {}\n", atomic(env)?).write_to(w)?
+    let (got, sum) = fan_in(env)?
+    fmt("fan-in: 100 senders, {} values, sum {}\n", got, sum).write_to(w)?
+    fmt("mutex: {}\n", mutex(env)).write_to(w)?
+    let c = Atomic(u32).init(0)
+    nest(5, env, &c)
+    fmt("nested: {} threads\n", c.into_inner()).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

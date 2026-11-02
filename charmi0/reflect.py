@@ -46,7 +46,7 @@ from . import types as T
 # the integer members ``MIN``, ``MAX``, ``BITS`` and ``signed``.
 MEMBERS: tuple[str, ...] = ("linear", "view", "size", "align", "name", "kind_of", "fields", "variants", "decls",
                             "has", "child", "MIN", "MAX", "BITS", "signed", "copyable", "INF", "NAN", "EPSILON",
-                            "MIN_POSITIVE", "lanes")
+                            "MIN_POSITIVE", "lanes", "send", "sync", "result")
 
 # The members spec 3.2 lists: what a parameter constrained by an interface
 # has besides the interface's members (spec 3.5 "Constraints"; the phase 5a
@@ -75,7 +75,7 @@ MEMBER_TYPES: dict[str, str] = {
     "kind_of": "TypeKind", "fields": "[]Field", "variants": "[]Variant", "decls": "[]Decl", "has": "fn([]u8) bool",
     "child": "type", "MIN": "comptime_int", "MAX": "comptime_int", "BITS": "comptime_int", "signed": "bool",
     "copyable": "bool", "INF": "float", "NAN": "float", "EPSILON": "float", "MIN_POSITIVE": "float",
-    "lanes": "usize",
+    "lanes": "usize", "send": "bool", "sync": "bool", "result": "type",
 }
 
 # One line per member for hovers and completion (phase 5a adds the docs of
@@ -103,7 +103,23 @@ MEMBER_DOCS: dict[str, str] = {
     "EPSILON": "the gap between 1.0 and the next float of a float type (phase 5g)",
     "MIN_POSITIVE": "the smallest positive normal value of a float type (phase 5g)",
     "lanes": "the number of lanes of a `Vector(N, T)` (phase 5.3)",
+    "send": "whether values may move to another thread: no raw pointer, `dyn` view or `@not_send` part; `&T` "
+            "needs `T.sync` (spec 7.4, phase 6d)",
+    "sync": "whether `&T` may be shared between threads: free with no interior mutability, or a std sync type "
+            "(spec 7.4, phase 6d)",
+    "result": "the return type of a closure or `fn` type (phase 6d)",
 }
+
+
+def result_type(t: T.Type) -> T.Type | None:
+    """``T.result`` (phase 6d, decisions D-352): the return type of a
+    closure literal's type or of a ``fn`` type; None for any other type."""
+    info = T.closure_info(t)
+    if info is not None:
+        return info.ret
+    if isinstance(t, T.FnType):
+        return t.ret
+    return None
 
 
 def child_type(t: T.Type) -> T.Type | None:
@@ -673,6 +689,10 @@ def applies(member: str, t: T.Type) -> str:
             return ""
         return (f"`child` is the element of an array or slice, the target of a reference or raw pointer, the "
                 f"integer type of a `Range` or the lane type of a vector; `{t}` is {article_kind(t)}")
+    if member == "result":
+        if result_type(t) is not None:
+            return ""
+        return f"`result` is the return type of a closure or `fn` type; `{t}` is {article_kind(t)}"
     if member == "lanes":
         if isinstance(t, T.VectorType):
             return ""

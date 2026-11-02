@@ -1,0 +1,265 @@
+// `thread.spawn` (spec 7.4, 9.5; phase 6d, decisions D-351..D-355): the
+// closure's type is left out for a closure literal (D-351), passed
+// explicitly for a closure in a local; a linear closure; a failed spawn
+// (an allocator too small for the packet) hands the closure back unrun and
+// it runs inline (spec 4.7); handles in a `List` with `try_push` and
+// `drain` (spec 9.5's shape); a thread that allocates from `heap.page()`
+// and one that makes its own `Gpa` (D-355); a generic worker and a
+// macro-made spawn; a 6c socket moved into a thread; `@recursive` depth
+// counted per thread; the spawn in an `if` / `else`, a `match` arm and a
+// block tail.
+// expect-output:
+// plain: 42
+// explicit F: 7
+// linear: ticket 5
+// refused: OutOfMemory, ran inline: 9
+// list: 0 + 10 + 20 + 30 = 60
+// page alloc in thread: 6
+// own gpa in thread: 3 live after, leak-free
+// generic: 21 and 4
+// macro: 11
+// socket: peer read "ping"
+// recursion: 1000 on each of 2 threads
+// branches: 1 2 3
+// parallelism >= 1: true
+import std.collections.List
+import std.heap
+import std.io
+import std.io.IoError
+import std.mem
+import std.net
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+import std.thread
+
+const Ticket = linear struct { id: u32 }
+
+fn redeem(t: Ticket) u32 {
+    let Ticket { id } = t
+    id
+}
+
+fn run_back(comptime F: type, r: (thread.SpawnError, F)!thread.JoinHandle(u32)) u32 {
+    match r {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+}
+
+fn twice(comptime T: type, x: T) T!T {
+    match thread.spawn(heap.page(), 64 * 1024, fn |x| () T { x +% x }) {
+        Ok(h) => Ok(h.join()),
+        Err((_, f)) => Err(f()),
+    }
+}
+
+fn start(comptime body: Ast(.Expr)) Tokens {
+    quote {
+        match thread.spawn(heap.page(), 64 * 1024, fn || () u32 { $body }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+    }
+}
+
+@recursive(max_depth = 2000)
+fn depth(n: u32) !u32 {
+    if n == 0 { return Ok(0) }
+    let d = depth(n - 1)?
+    Ok(d +% 1)
+}
+
+fn join_all(hs: List(thread.JoinHandle(u32))) u32 {
+    var sum: u32 = 0
+    let e = for h in hs.drain() { sum = sum +% h.join() }
+    e.free_empty()
+    sum
+}
+
+fn list_of(alloc: mem.Allocator) !u32 {
+    var hs = List(thread.JoinHandle(u32)).init(alloc)
+    errdefer join_all(hs)
+    var i: u32 = 0
+    while i < 4 {
+        let h = match thread.spawn(hs.alloc, 64 * 1024, fn |i| () u32 { i *% 10 }) {
+            Ok(h) => h,
+            Err((e, f)) => {
+                let _ = f()
+                return Err(e)
+            },
+        }
+        match hs.try_push(h) {
+            Ok(_) => {},
+            Err((e, back)) => {
+                let _ = back.join()
+                return Err(e)
+            },
+        }
+        i += 1
+    }
+    Ok(join_all(hs))
+}
+
+fn socket_thread(n: &net.Net, w: dyn io.Writer) IoError!void {
+    var l = TcpListener.bind(n, "127.0.0.1:0")?
+    errdefer l.close()
+    let c = TcpStream.connect(n, l.local_addr()?)?
+    // The stream is `Send`: it moves into the thread, which closes it.
+    let h = match thread.spawn(heap.page(), 64 * 1024, fn |c| () bool {
+        var s = c
+        let ok = s.write_all("ping").is_ok()
+        s.close()
+        ok
+    }) {
+        Ok(h) => h,
+        Err((_, f)) => {
+            let _ = f()
+            return Err(IoError.Short)
+        },
+    }
+    errdefer h.join()
+    var p = l.accept()?
+    errdefer p.close()
+    var buf: [4]u8 = [0u8] ** 4
+    io.Reader.read_exact(&mut p, &mut buf)?
+    let sent = h.join()
+    p.close()
+    l.close()
+    if sent { fmt("socket: peer read \"{}\"\n", &buf).write_to(w)? }
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let n: u32 = 20
+    let a = match thread.spawn(heap.page(), 64 * 1024, fn |n| () u32 { n +% 22 }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("plain: {}\n", a).write_to(w)?
+
+    let c = fn || () u32 { 7 }
+    let b = run_back(@type_of(c), thread.spawn(@type_of(c), heap.page(), 64 * 1024, c))
+    fmt("explicit F: {}\n", b).write_to(w)?
+
+    let t = Ticket { id: 5 }
+    let lin = match thread.spawn(heap.page(), 64 * 1024, fn |t| () u32 { redeem(t) }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("linear: ticket {}\n", lin).write_to(w)?
+
+    // An allocator too small for the packet: the spawn fails and hands the
+    // closure back, which runs on this thread (spec 4.7).
+    var small: [8]u8 = [0u8] ** 8
+    let fb = heap.FixedBuffer.init(&mut small)
+    let k: u32 = 9
+    match thread.spawn(fb.allocator(), 64 * 1024, fn |k| () u32 { k }) {
+        Ok(h) => fmt("unexpected: {}\n", h.join()).write_to(w)?,
+        Err((e, f)) => {
+            let why: []u8 = match e {
+                .OutOfMemory => "OutOfMemory",
+                .Os(_) => "Os",
+            }
+            fmt("refused: {}, ran inline: {}\n", why, f()).write_to(w)?
+        },
+    }
+
+    fmt("list: 0 + 10 + 20 + 30 = {}\n", list_of(env.allocator())?).write_to(w)?
+
+    let pa = match thread.spawn(heap.page(), 64 * 1024, fn || () usize {
+        var xs = List(u32).init(heap.page())
+        let _ = xs.push(1)
+        let _ = xs.push(2)
+        let _ = xs.push(3)
+        var s: usize = 0
+        for x in xs.iter() { s = s +% (*x as usize) }
+        xs.deinit()
+        s
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("page alloc in thread: {}\n", pa).write_to(w)?
+
+    let g = match thread.spawn(heap.page(), 64 * 1024, fn || () usize {
+        var gpa = match heap.Gpa.init(heap.page()) {
+            Ok(g) => g,
+            Err(_) => return 0,
+        }
+        var xs = List(u64).init(gpa.allocator())
+        let _ = xs.push(1)
+        let _ = xs.push(2)
+        let _ = xs.push(3)
+        let live = gpa.stats().live_allocations +% xs.len() -% 1
+        xs.deinit()
+        match gpa.deinit() {
+            Ok(_) => live,
+            Err(_) => 0,
+        }
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("own gpa in thread: {} live after, leak-free\n", g).write_to(w)?
+
+    let g1 = match twice(u32, 10) { Ok(v) => v +% 1, Err(v) => v }
+    let g2 = match twice(u8, 2) { Ok(v) => v, Err(v) => v }
+    fmt("generic: {} and {}\n", g1, g2).write_to(w)?
+
+    let m = start({ 5 +% 6 })
+    fmt("macro: {}\n", m).write_to(w)?
+
+    socket_thread(env.net(), w)?
+
+    let r1 = match thread.spawn(heap.page(), 512 * 1024, fn || () u32 {
+        match depth(1000) { Ok(d) => d, Err(_) => 0 }
+    }) {
+        Ok(h) => h,
+        Err((_, f)) => return Err(error.NoThread),
+    }
+    let r2 = match thread.spawn(heap.page(), 512 * 1024, fn || () u32 {
+        match depth(1000) { Ok(d) => d, Err(_) => 0 }
+    }) {
+        Ok(h) => h,
+        Err((_, f)) => {
+            let _ = f()
+            let _ = r1.join()
+            return Err(error.NoThread)
+        },
+    }
+    let d1 = r1.join()
+    let d2 = r2.join()
+    if d1 == d2 { fmt("recursion: {} on each of 2 threads\n", d1).write_to(w)? }
+
+    let pick: u32 = 2
+    let x1 = if pick > 1 {
+        match thread.spawn(heap.page(), 64 * 1024, fn || () u32 { 1 }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+    } else {
+        0
+    }
+    let x2 = match pick {
+        2 => match thread.spawn(heap.page(), 64 * 1024, fn || () u32 { 2 }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        },
+        _ => 0,
+    }
+    let x3 = {
+        let h = thread.spawn(heap.page(), 64 * 1024, fn || () u32 { 3 })
+        match h { Ok(h) => h.join(), Err((_, f)) => f() }
+    }
+    fmt("branches: {} {} {}\n", x1, x2, x3).write_to(w)?
+    fmt("parallelism >= 1: {}\n", thread.available_parallelism() >= 1).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

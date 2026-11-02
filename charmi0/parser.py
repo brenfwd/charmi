@@ -1169,7 +1169,7 @@ class Parser:
             kept: list[ast.Attribute] = []
             moved: list[ast.Attribute] = []
             for a in attrs:
-                if a.name == "satisfies" or a.name == "repr" or a.name == "not_send":
+                if a.name in ("satisfies", "repr", "not_send", "send", "sync"):
                     moved.append(a)
                 else:
                     kept.append(a)

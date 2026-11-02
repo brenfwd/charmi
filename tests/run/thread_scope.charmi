@@ -1,0 +1,230 @@
+// Scoped threads (spec 7.4; phase 6d, decisions D-353): a scoped closure
+// borrows from the stack -- `&x` of a `Sync` value, `&mut x` of a `Send`
+// one, a `Mutex(List(u32))` shared by several threads, an `RwLock` read by
+// two -- and the handle keeps those borrows alive until `join`; a thread
+// borrows `&env` (`Env` is `Sync`) through a parameter; scopes nest 5 deep
+// through a generic (one instance per depth); `Channel(T)` fan-in with a
+// sender per thread, sealed after the joins, drained to `Closed`.
+// expect-output:
+// shared: 3 threads read 41, sum 123
+// exclusive: counter 7
+// mutex: 4 threads pushed, len 4, sum 6
+// rwlock: readers saw 5 and 5, writer made 6
+// env: a scoped thread printed this
+// nested: depth 5, 6 increments
+// channel: got 30 values, sum 435, then Closed
+import std.collections.List
+import std.io
+import std.str.fmt
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.RwLock
+import std.thread
+
+const STACK: usize = 64 * 1024
+
+fn shared(env: &Env, w: dyn io.Writer) !void {
+    let x: u32 = 41
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(u32)).init(env.allocator())
+    var i: u32 = 0
+    while i < 3 {
+        match s.spawn(STACK, fn |&x| () u32 { x }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => { let _ = h2.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+        i += 1
+    }
+    var sum: u32 = 0
+    let e = for h in hs.drain() { sum = sum +% h.join() }
+    e.free_empty()
+    s.close()
+    fmt("shared: 3 threads read {}, sum {}\n", x, sum).write_to(w)?
+    Ok({})
+}
+
+fn exclusive(env: &Env, w: dyn io.Writer) !void {
+    var counter: u32 = 5
+    var s = thread.Scope.init(env.allocator())
+    match s.spawn(STACK, fn |&mut counter| () void { counter = counter +% 2 }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    fmt("exclusive: counter {}\n", counter).write_to(w)?
+    Ok({})
+}
+
+fn mutex(env: &Env, w: dyn io.Writer) !void {
+    let m = Mutex(List(u32)).init(List(u32).init(env.allocator()))
+    errdefer m.deinit()
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+    var i: u32 = 0
+    while i < 4 {
+        match s.spawn(STACK, fn |&m, i| () void {
+            var g = m.lock()
+            let _ = g.get_mut().push(i)
+            g.unlock()
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => h2.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        i += 1
+    }
+    let e = for h in hs.drain() { h.join() }
+    e.free_empty()
+    s.close()
+    var xs = m.into_inner()
+    var sum: u32 = 0
+    for v in xs.iter() { sum = sum +% *v }
+    let n = xs.len()
+    xs.deinit()
+    fmt("mutex: 4 threads pushed, len {}, sum {}\n", n, sum).write_to(w)?
+    Ok({})
+}
+
+fn rwlock(env: &Env, w: dyn io.Writer) !void {
+    let l = RwLock(u32).init(5)
+    errdefer l.deinit()
+    var s = thread.Scope.init(env.allocator())
+    let r1 = match s.spawn(STACK, fn |&l| () u32 {
+        let g = l.read()
+        let v = *g.get()
+        g.unlock()
+        v
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    let r2 = match s.spawn(STACK, fn |&l| () u32 {
+        let g = l.read()
+        let v = *g.get()
+        g.unlock()
+        v
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    match s.spawn(STACK, fn |&l| () void {
+        var g = l.write()
+        *g.get_mut() = 6
+        g.unlock()
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    s.close()
+    fmt("rwlock: readers saw {} and {}, writer made {}\n", r1, r2, l.into_inner()).write_to(w)?
+    Ok({})
+}
+
+fn with_env(env: &Env) void {
+    var s = thread.Scope.init(env.allocator())
+    match s.spawn(STACK, fn |env| () void {
+        var out = env.stdout()
+        let _ = out.write_all("env: a scoped thread printed this\n")
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    s.close()
+}
+
+fn nest(comptime D: u32, env: &Env, c: &Atomic(u32)) void {
+    let _ = c.fetch_add(1, .SeqCst)
+    comptime if D > 0 {
+        var s = thread.Scope.init(env.allocator())
+        match s.spawn(STACK, fn |env, c| () void { nest(D - 1, env, c) }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+        s.close()
+    }
+}
+
+fn channel(env: &Env, w: dyn io.Writer) !void {
+    var ch = Channel(u32).init(env.allocator(), 4)?
+    errdefer ch.deinit()
+    var rx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    errdefer rx.close()
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+    var t: u32 = 0
+    while t < 3 {
+        let tx = ch.sender()
+        match s.spawn(STACK, fn |tx, t| () void {
+            var k: u32 = 0
+            while k < 10 {
+                let _ = tx.send(t *% 10 +% k)
+                k += 1
+            }
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => h2.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        t += 1
+    }
+    // Receive on this thread while the senders run (the channel holds 4).
+    var got: u32 = 0
+    var sum: u32 = 0
+    while got < 30 {
+        match rx.recv() {
+            Ok(v) => {
+                got += 1
+                sum = sum +% v
+            },
+            Err(_) => break,
+        }
+    }
+    let e = for h in hs.drain() { h.join() }
+    e.free_empty()
+    s.close()
+    ch.seal()
+    let last: []u8 = match rx.recv() {
+        Ok(_) => "a value",
+        Err(err) => match err {
+            .Closed => "Closed",
+            _ => "other",
+        },
+    }
+    rx.close()
+    ch.deinit()
+    fmt("channel: got {} values, sum {}, then {}\n", got, sum, last).write_to(w)?
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    shared(env, w)?
+    exclusive(env, w)?
+    mutex(env, w)?
+    rwlock(env, w)?
+    with_env(env)
+    let c = Atomic(u32).init(0)
+    nest(5, env, &c)
+    fmt("nested: depth 5, {} increments\n", c.into_inner()).write_to(w)?
+    channel(env, w)
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

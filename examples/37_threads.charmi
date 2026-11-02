@@ -1,0 +1,88 @@
+// Threads (spec 7.4's `std.thread`; phase 6d).  A scoped thread may borrow
+// from the stack: four of them each sum a quarter of one array through a
+// `&[]u32` view and add it to a shared `Atomic(u64)`; the `Scope` is linear,
+// so it must be closed, and every `ScopedHandle` holds its borrows until it
+// is joined.  A plain `thread.spawn` takes only `Send` values (here a moved
+// `u64`), runs on its own stack (the size is checked against the closure's
+// deepest call, P007) and gives back its result through `join`.  A spawn
+// that fails hands the closure back unrun, so it runs on this thread.
+
+import std.collections.List
+import std.heap
+import std.io
+import std.str.fmt
+import std.sync.Atomic
+import std.thread
+
+const STACK: usize = 64 * 1024
+
+fn sum(xs: []u32) u64 {
+    var s: u64 = 0
+    for x in xs { s = s +% (x as u64) }
+    s
+}
+
+fn join_all(hs: List(thread.ScopedHandle(void))) u32 {
+    var n: u32 = 0
+    let e = for h in hs.drain() {
+        h.join()
+        n = n +% 1
+    }
+    e.free_empty()
+    n
+}
+
+// The four threads run at once: their handles wait in a `List` until all
+// are started, then every one is joined before the scope closes.
+fn quarters(env: &Env, data: []u32, total: &Atomic(u64)) u32 {
+    var s = thread.Scope.init(env.allocator())
+    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
+    var q: usize = 0
+    while q < 4 {
+        let part = data.slice(q * 25, q * 25 + 25) ?? break
+        match s.spawn(STACK, fn |part, total| () void {
+            let _ = total.fetch_add(sum(part), .Relaxed)
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => h2.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        q += 1
+    }
+    let n = join_all(hs)
+    s.close()
+    n
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    var data: [100]u32 = [0u32] ** 100
+    var i: usize = 0
+    while i < 100 {
+        data[i] = i.truncate(u32) +% 1
+        i += 1
+    }
+    let total = Atomic(u64).init(0)
+    let n = quarters(env, &data, &total)
+    fmt("{} scoped threads summed 1..100: {}\n", n, total.into_inner()).write_to(w)?
+
+    let seed: u64 = 10
+    let sq = match thread.spawn(heap.page(), STACK, fn |seed| () u64 { seed *% seed }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("a spawned thread squared {}: {}\n", seed, sq).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}
+
+// expect-output:
+// 4 scoped threads summed 1..100: 5050
+// a spawned thread squared 10: 100

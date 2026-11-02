@@ -1,0 +1,370 @@
+// std.thread: OS threads (spec 7.4, 7.5, 5.5; phase 6d, decisions
+// D-351..D-353).  `spawn` starts a thread running a closure and returns a
+// linear `JoinHandle`, which must be `join()`ed -- there are no detached
+// threads in safe code.  A spawn that fails hands the closure back unrun
+// (spec 4.7, 9.5).  A `Scope`'s threads may borrow from the stack that
+// made them, because each `ScopedHandle` is a linear view of the closure's
+// loans: what a scoped thread borrows cannot be moved or mutated until it
+// is joined.
+//
+// The compiler checks the closure at the call (`@thread_spawn`, C011 with
+// the reason): it takes no parameters, every capture is `Send` (spec 7.4),
+// a plain `spawn` holds no loan (the borrow checker sees what the captures
+// borrow: a container from `heap.page()` borrows nothing), and its result is
+// `Send`, holds no reference and is not `never` (D-360).  `stack_size` is
+// `comptime` because P007 checks each spawn site's closure call tree, plus
+// the trampoline and the `run` frame holding the closure, against it (spec
+// 5.5).  The thread starts in one C trampoline (`@thread_start`, which sets
+// the thread's `@recursive` stack limit from its real stack, D-336) that
+// calls the packet's `run` through a function pointer.
+
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.sys
+import std.testing
+
+/// Why a thread could not be started.  The closure always comes back.
+pub const SpawnError = enum {
+    /// The packet holding the closure and its result could not be allocated.
+    OutOfMemory,
+    /// `pthread_create` failed with this errno (`Os(11)`, EAGAIN: no
+    /// resources for another thread).
+    Os(i32),
+}
+
+// A thread's stack is the size asked for plus what D-132 gives the main
+// thread on top: the `@recursive` reserve and room for the C library's
+// thread descriptor and thread-local storage.
+const STACK_RESERVE: usize = 65536
+const THREAD_SLACK: usize = 65536
+
+// What the trampoline is handed -- the packet's run function and the
+// packet -- and what `join` frees it with.  A handle points to it: a raw
+// pointer to memory holding an `Allocator`, so the borrow checker gives the
+// handle every loan of the spawn's arguments (decisions D-099, D-353), while
+// the handle itself is no view type.
+const Start = struct {
+    run: fn(*mut u8) void,
+    packet: *mut u8,
+    alloc: Allocator,
+    size: usize,
+    align: usize,
+}
+
+// The shared block of one thread: its start record, the closure until the
+// thread takes it, then the result until `join` takes it.
+fn Packet(comptime F: type) type {
+    return linear struct {
+        start: Start,
+        f: F,
+        result: F.result,
+
+        const Self = @This()
+
+        // The closure of a packet no thread ran; its result slot was never
+        // written.
+        // SAFETY: no thread runs this packet
+        unsafe fn unrun(self: Self) F {
+            let Self { start: _, f, result } = self
+            // SAFETY: the slot holds no value (it was never written).
+            unsafe { mem.leak(F.result, result) }
+            f
+        }
+
+        // The thread's body: take the closure, call it, store the result.
+        fn run(raw: *mut u8) void {
+            // SAFETY: `raw` is this packet (see `start`), whose closure was
+            // written by `spawn` and is read exactly once, here.
+            var f = unsafe { (&mut (*@bit_cast(*mut Self, raw)).f as *mut F).read() }
+            let r = f()
+            // SAFETY: the result slot is written exactly once, here, and
+            // read by `join` after `pthread_join` (which orders it).
+            unsafe { (&mut (*@bit_cast(*mut Self, raw)).result as *mut F.result).write(r) }
+        }
+    }
+}
+
+// The trampoline every thread starts in.
+@thread_start
+extern "c" fn thread_main(arg: ?*mut u8) ?*mut u8 {
+    match arg {
+        Some(p) => {
+            // SAFETY: `arg` is the `Start` record `launch` passed.
+            let st = unsafe { @bit_cast(*mut Start, p).read() }
+            let run = st.run
+            run(st.packet)
+        },
+        None => {},
+    }
+    None
+}
+
+// The stack to ask for: `stack_size` plus the reserves, rounded up to
+// pages, at least the system's minimum.
+fn stack_bytes(stack_size: usize) usize {
+    let page = sys.page_size()
+    let want = stack_size.saturating_add(STACK_RESERVE + THREAD_SLACK)
+    if page == 0 { return want }
+    var n = want.saturating_add(page -% 1) / page *% page
+    // SAFETY: sysconf has no preconditions.
+    let min = unsafe { sys.sysconf(sys.SC_THREAD_STACK_MIN) }
+    if min > 0 {
+        let m = usize.try_from(min) ?? 16384
+        if n < m { n = m }
+    }
+    n
+}
+
+// Starts a thread running `run(packet)` with the `Start` at `start`;
+// the thread id, or the errno.
+// SAFETY: `start` points to a `Start` that stays valid until the thread ends
+unsafe fn launch(start: *mut Start, stack_size: usize) i32!u64 {
+    var attr: [8]u64 = [0] ** 8
+    // SAFETY: `attr` is a writable `pthread_attr_t` (at most 64 bytes).
+    let ap = unsafe { @bit_cast(*mut u8, &mut attr as *mut [8]u64) }
+    // SAFETY: as above.
+    let rc0 = unsafe { sys.pthread_attr_init(ap) }
+    if rc0 != 0 { return Err(rc0) }
+    // SAFETY: an initialized attribute object; sizes are page multiples.
+    unsafe {
+        let _ = sys.pthread_attr_setstacksize(ap, stack_bytes(stack_size))
+        let _ = sys.pthread_attr_setguardsize(ap, sys.page_size())
+    }
+    var tid: u64 = 0
+    // SAFETY: `thread_main` takes the `Start` the caller keeps valid.
+    let rc = unsafe {
+        sys.pthread_create(&mut tid as *mut u64, ap, thread_main, @bit_cast(*mut u8, start))
+    }
+    // SAFETY: the attribute object is no longer needed.
+    unsafe { let _ = sys.pthread_attr_destroy(ap) }
+    if rc != 0 { return Err(rc) }
+    Ok(tid)
+}
+
+/// Starts a thread running `f` on a stack of `stack_size` bytes (checked by
+/// P007 against the deepest path of `f`).  `F` is the closure's type and is
+/// left out when `f` is a closure literal: `thread.spawn(alloc, 64 * 1024,
+/// fn |x| () u32 { .. })`.  `f` takes no parameters, holds no loan and is
+/// `Send`; its result is `Send` and holds no reference (D-360).  `alloc`
+/// holds the closure and the result slot; the handle frees them in `join`,
+/// on this thread.  On failure `f` comes back unrun with the error.
+@thread_spawn
+pub fn spawn(comptime F: type, alloc: Allocator, comptime stack_size: usize, f: F) (
+    SpawnError,
+    F,
+)!JoinHandle(F.result) {
+    // The compiler checked `f` at the call (C011 with the reason); this
+    // guard also keeps the generic pre-check, where `F` is opaque and not
+    // `Send`, out of the body (D-159).
+    comptime if not F.send { @compile_error("thread.spawn needs a Send closure") }
+    let p0 = match alloc.create(Packet(F)) {
+        Ok(p) => p,
+        Err(_) => return Err((SpawnError.OutOfMemory, f)),
+    }
+    // SAFETY: `p0` is a fresh block of `alloc` for one packet.
+    let addr = unsafe { fill_packet(F, p0, alloc, f) }
+    // SAFETY: `addr` is the packet just made.
+    match unsafe { start_packet(F, addr, stack_size) } {
+        // SAFETY: as above; the start record and result slot of the packet.
+        Ok(tid) => unsafe {
+            let p = packet_at(F, addr)
+            Ok(JoinHandle(F.result) {
+                tid: tid,
+                start: &mut (*p).start as *mut Start,
+                result: @bit_cast(usize, &mut (*p).result as *mut F.result)
+            })
+        },
+        // SAFETY: the thread did not start.
+        Err(rc) => Err((SpawnError.Os(rc), unsafe { reclaim(F, addr) })),
+    }
+}
+
+// The packet at `addr` -- an address, so the pointers made from it hold no
+// loan: the spawn functions return values that borrow nothing of their own,
+// and the caller's borrow checker gives the whole result every loan of the
+// spawn's arguments, because it reaches raw memory holding an `Allocator`
+// (D-099).  So a handle is never less borrowed than `f` and the allocator,
+// and the single-parameter view rule holds inside std (D-353).
+// SAFETY: `addr` is a packet `spawn` wrote
+unsafe fn packet_at(comptime F: type, addr: usize) *mut Packet(F) {
+    // SAFETY: the caller's guarantee.
+    unsafe { @bit_cast(*mut Packet(F), addr) }
+}
+
+// Moves `f` into the fresh packet `p` of `alloc`; the packet's address.
+// SAFETY: `p` is a fresh block of `alloc` for one packet
+unsafe fn fill_packet(comptime F: type, p: *mut Packet(F), alloc: Allocator, f: F) usize {
+    // SAFETY: the caller's guarantee; the result slot is written by the
+    // thread before `join` reads it.
+    unsafe {
+        let st = Start {
+            run: Packet(F).run,
+            packet: @bit_cast(*mut u8, p),
+            alloc: alloc,
+            size: Packet(F).size,
+            align: Packet(F).align
+        }
+        p.write(Packet(F) { start: st, f: f, result: mem.uninit(F.result) })
+        @bit_cast(usize, p)
+    }
+}
+
+// Starts the thread of the packet at `addr`: its id, or the errno.
+// SAFETY: `addr` is a packet `new_packet` made, not started yet
+unsafe fn start_packet(comptime F: type, addr: usize, comptime stack_size: usize) i32!u64 {
+    // SAFETY: the caller's guarantee; the start record lives in the packet
+    // until `join` frees it.
+    unsafe { launch(&mut (*packet_at(F, addr)).start as *mut Start, stack_size) }
+}
+
+// The closure of the packet at `addr`, which no thread ran; frees it.
+// SAFETY: `addr` is a packet `new_packet` made whose thread did not start
+unsafe fn reclaim(comptime F: type, addr: usize) F {
+    // SAFETY: the caller's guarantee: the closure is still in the packet,
+    // its result slot was never written, and the block is freed through the
+    // allocator it came from.
+    unsafe {
+        let p = packet_at(F, addr)
+        let st = (&mut (*p).start as *mut Start).read()
+        let g = p.read().unrun()
+        st.alloc.free_bytes(st.packet, st.size, st.align)
+        g
+    }
+}
+
+/// A running thread whose result is an `R`.  Linear: it must be joined.
+/// Not `Send`: it is joined (and its packet freed) on the thread that
+/// started it.  It keeps the spawn's allocator borrowed.
+pub fn JoinHandle(comptime R: type) type {
+    return linear struct {
+        tid: u64,
+        start: *mut Start,
+        // The result slot's address: an address, not a pointer, so a
+        // handle is no `*mut R` the borrow checker would follow into
+        // containers of handles (the slot holds no reference, D-360).
+        result: usize,
+
+        const Self = @This()
+
+        /// Waits for the thread to end and returns its result.
+        pub fn join(self: Self) R {
+            let Self { tid, start, result } = self
+            // SAFETY: `tid` is a joinable thread this handle alone owns;
+            // after it ends, the result slot holds its result, read once
+            // before `finish` frees the packet.
+            unsafe {
+                let _ = sys.pthread_join(tid, null)
+                let r = @bit_cast(*mut R, result).read()
+                let st = start.read()
+                st.alloc.free_bytes(st.packet, st.size, st.align)
+                r
+            }
+        }
+    }
+}
+
+/// The number of threads that may run in parallel (online CPUs), at least 1.
+pub fn available_parallelism() usize {
+    // SAFETY: sysconf has no preconditions.
+    let n = unsafe { sys.sysconf(sys.SC_NPROCESSORS_ONLN) }
+    if n < 1 { return 1 }
+    usize.try_from(n) ?? 1
+}
+
+/// Lets another thread run.
+pub fn yield_now() void { sys.yield_now() }
+
+// -- scoped threads ----------------------------------------------------------------
+
+/// A region whose threads may borrow from the stack that made it (spec
+/// 7.4).  `var s = thread.Scope.init(alloc)`, `s.spawn(stack_size, f)`, then
+/// `h.join()` for each handle and `s.close()`.  A scoped thread's closure
+/// may hold loans, but only of owners other threads may use (`&x` needs `x`
+/// `Sync`, `&mut x` needs it `Send`; C011 otherwise).  Each `ScopedHandle`
+/// is a linear view of those loans and of the scope: the borrowed data
+/// cannot be moved or mutated while the thread runs, and `s.close()` while a
+/// handle lives is L008 -- sound without a destructor, because safe code
+/// cannot leak a linear handle (decisions D-353).
+pub const Scope = linear struct {
+    pub alloc: Allocator,
+
+    /// A scope whose threads' packets come from `alloc`.
+    pub fn init(alloc: Allocator) Scope { Scope { alloc: alloc } }
+
+    /// Starts a thread running `f` (as `spawn`, but `f` may borrow).  The
+    /// handle keeps the scope and everything `f` borrows borrowed.
+    @thread_spawn(scoped)
+    pub fn spawn(self: &Self, comptime F: type, comptime stack_size: usize, f: F) (
+        SpawnError,
+        F,
+    )!ScopedHandle(F.result) {
+        // As in `thread.spawn`.
+        comptime if not F.send { @compile_error("Scope.spawn needs a Send closure") }
+        let p0 = match self.alloc.create(Packet(F)) {
+            Ok(p) => p,
+            Err(_) => return Err((SpawnError.OutOfMemory, f)),
+        }
+        // SAFETY: `p0` is a fresh block of the scope's allocator.
+        let addr = unsafe { fill_packet(F, p0, self.alloc, f) }
+        // SAFETY: as in `thread.spawn`.
+        match unsafe { start_packet(F, addr, stack_size) } {
+            // SAFETY: as in `thread.spawn`.
+            Ok(tid) => unsafe {
+                let p = packet_at(F, addr)
+                Ok(ScopedHandle(F.result) {
+                    tid: tid,
+                    start: &mut (*p).start as *mut Start,
+                    result: @bit_cast(usize, &mut (*p).result as *mut F.result)
+                })
+            },
+            // SAFETY: the thread did not start.
+            Err(rc) => Err((SpawnError.Os(rc), unsafe { reclaim(F, addr) })),
+        }
+    }
+
+    /// Ends the scope.  Every handle has been joined: each borrows the scope.
+    pub fn close(self: Self) void {
+        let Scope { alloc: _ } = self
+    }
+}
+
+/// A scoped thread whose result is an `R`: a linear view of the closure's
+/// loans and of its `Scope`, joined by `join()`.
+pub fn ScopedHandle(comptime R: type) type {
+    return linear struct {
+        tid: u64,
+        start: *mut Start,
+        // The result slot's address: an address, not a pointer, so a
+        // handle is no `*mut R` the borrow checker would follow into
+        // containers of handles (the slot holds no reference, D-360).
+        result: usize,
+
+        const Self = @This()
+
+        /// Waits for the thread to end and returns its result.
+        pub fn join(self: Self) R {
+            let Self { tid, start, result } = self
+            // SAFETY: as in `JoinHandle.join`.
+            unsafe {
+                let _ = sys.pthread_join(tid, null)
+                let r = @bit_cast(*mut R, result).read()
+                let st = start.read()
+                st.alloc.free_bytes(st.packet, st.size, st.align)
+                r
+            }
+        }
+    }
+}
+
+// -- tests -------------------------------------------------------------------------
+
+test "spawn and join" {
+    let n: u32 = 20
+    match spawn(heap.page(), 64 * 1024, fn |n| () u32 { n +% 22 }) {
+        Ok(h) => testing.expect(h.join() == 42)?,
+        Err((_, f)) => testing.expect(f() == 42)?,
+    }
+    testing.expect(available_parallelism() >= 1)?
+    yield_now()
+}

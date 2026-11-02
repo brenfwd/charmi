@@ -666,7 +666,7 @@ extern "c" {
 
 - A type is `Send` (comptime property `T.send`) unless it contains raw pointers or is declared `@not_send`. References `&T` are `Send` if `T` is `Sync` (`T.sync`: free and with no interior mutability, or a std sync type).
 - `std.thread.spawn(alloc, stack_size, f: linear closure) (SpawnError, F)!JoinHandle(R)`: a failed spawn hands the linear closure back (4.7); `JoinHandle` is linear and must be `join()`ed (which returns `R`) — no detached threads in safe code.
-- `std.thread.scope(fn |&mut s| ...)`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed.
+- `var s = std.thread.Scope.init(alloc)`, then `s.spawn(stack_size, f)` and `s.close()`: scoped threads may borrow from the enclosing stack; sound because the scope handle is linear and must be closed, and each `ScopedHandle` (joined like a `JoinHandle`) keeps the closure's borrows alive until it is joined (decisions D-353).
 - `Mutex(T)`, `RwLock(T)`, `Atomic(T)`, `Channel(T)` (MPSC; `Sender` free-cloneable, `Receiver` linear), `std.event` (epoll/kqueue/IOCP wrapper) for non-blocking I/O.
 - No async/await in v1. Servers use an event loop or thread-per-connection.
 - `std.fiber` adds stackful fibers on `std.event` instead, with no new syntax and no coloured functions. A `fiber.Scheduler` (made from an allocator and a `&time.Clock`) runs its fibers on one OS thread. A handler is plain blocking code (`conn.read(&mut buf)?`, `errdefer conn.close()`); when a `fiber.Conn` operation would block, the fiber parks on the scheduler's poller. `sched.spawn(F, stack_size, f) (SpawnError, F)!JoinHandle(R)` works like `std.thread`'s: a failed spawn hands the closure back (4.7), the stack size is checked by `P007` (5.5), and the linear `JoinHandle` must be joined. The closure may borrow, as in a scope: the handle is a view of its loans and of the scheduler, and needs no `Send` or `Sync`, because fibers switch only at I/O waits, `yield_now`, `sleep` and `join`. Cancellation is never implicit. A blocking `std.sync` or `std.thread` call in a fiber blocks its whole thread. Fibers do not exist at compile time (`C008`).
@@ -1187,7 +1187,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [x] `charmi bindgen` via libclang (can be written in Python first).
 - [x] `std.net`: TCP/UDP, DNS, non-blocking sockets.
 - [ ] `std.event`: epoll (Linux) and kqueue (macOS). The epoll backend landed with `std.net` in 6c; this stays unticked until 6h adds kqueue.
-- [ ] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
+- [x] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
 - [ ] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [ ] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional.
 - [ ] `std.fiber` (7.4): stackful fibers on `std.event` with a context-switch intrinsic for x86-64 and aarch64 (Linux, macOS), `spawn` with a P007-checked stack size and guard page, spawn hands the closure back on failure, closures may borrow through a linear `JoinHandle`, blocking-style `Conn` / `Listener`, cross-thread `Inbox(T)`; no async/await. Checklist: docs/checklists/phase6i-fiber.md.

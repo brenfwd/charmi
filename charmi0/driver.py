@@ -379,9 +379,14 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
                                                            res.main_stack_how, diags)
         # Each function C calls, against what a C caller leaves (phase 6a, D-336).
         for fn in g.functions:
-            if fn.c_abi:
+            if fn.c_abi and not fn.thread_start:
                 callgraph.check_stack_bounds(g, res.frame_sizes, fn, callgraph.FOREIGN_STACK,
                                              "a C caller must leave", diags, True)
+            # Each thread std.thread starts, against its `stack_size` (phase 6d, D-353).
+            for size, site in fn.thread_entries:
+                if fn.reachable:
+                    callgraph.check_stack_bounds(g, res.frame_sizes, fn, size, "given to `spawn`", diags,
+                                                 False, site)
     elif stage == "link":
         libs = list(res.program.link_libs)
         if "m" not in libs and res.needs_libm:

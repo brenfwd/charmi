@@ -1086,6 +1086,13 @@ class StructType(Type):
     # "ref", "mut_ref").
     kind_complete: bool = False
     kind_cache: dict = field(default_factory=dict)
+    # Phase 6d (spec 7.4, decisions D-350): ``@not_send`` on the type
+    # expression (neither `Send` nor `Sync`), and the std-only overrides
+    # ``@send(cond)`` / ``@sync(cond)``: "" (none), "true", "false", or
+    # "pending" while sema has not evaluated the condition yet.
+    not_send: bool = False
+    send_attr: str = ""
+    sync_attr: str = ""
 
     def field_index(self, name: str) -> int | None:
         for i, f in enumerate(self.fields):
@@ -1226,6 +1233,10 @@ class EnumType(Type):
     # built-in Option / Result instances, whose variants are final at once.
     kind_complete: bool = False
     kind_cache: dict = field(default_factory=dict)
+    # Phase 6d (decisions D-350): as for StructType.
+    not_send: bool = False
+    send_attr: str = ""
+    sync_attr: str = ""
 
     def variant_index(self, name: str) -> int | None:
         for i, v in enumerate(self.variants):
@@ -1610,6 +1621,155 @@ def _contains_mut_ref(t: Type, visiting: set[int], taint: list[bool]) -> bool:
     if isinstance(t, ParamType):
         taint[0] = True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Send and Sync (phase 6d, spec 7.4, decisions D-350)
+
+
+def is_send(t: Type) -> bool:
+    """``T.send`` (spec 7.4): values of ``t`` may move to another thread.
+    A type is `Send` unless it holds a raw pointer (``?*T`` included), a
+    ``dyn`` view, an opaque type parameter or a ``@not_send`` type; ``&T``
+    and ``[]T`` are `Send` iff ``T`` is `Sync`, ``&mut T`` and ``[]mut T``
+    iff ``T`` is `Send`.  A std ``@send(cond)`` decides for its type.  The
+    walk has a visited set: a nominal type reached again (or still being
+    defined) counts as `Send`; answers are cached like ``is_linear``."""
+    return send_sync_problem(t, "send") == ""
+
+
+def is_sync(t: Type) -> bool:
+    """``T.sync`` (spec 7.4): ``&T`` may be shared between threads.  A
+    type is `Sync` when it is free and holds no interior mutability -- no
+    raw pointer, no ``dyn`` view, no ``@not_send`` part, every reference's
+    target `Sync` -- or when a std ``@sync(cond)`` says so (the std sync
+    types, ``Env``, ``Allocator``).  A linear type is `Sync` only by such
+    an attribute."""
+    return send_sync_problem(t, "sync") == ""
+
+
+def send_sync_problem(t: Type, query: str, taint_out: "list[bool] | None" = None, strict: bool = False) -> str:
+    """Why ``t`` is not `Send` (``query`` "send") or not `Sync` ("sync"):
+    "" when it is, else a short phrase naming the first part that is not
+    (for C011's messages).  Cached per nominal type and query when the
+    walk saw only final types (``kind_cache``, D-284).  ``taint_out[0]``
+    is set when the answer rested on a type still being defined or on a
+    pending ``@send`` / ``@sync``, and ``taint_out[1]`` (if present) when
+    on a pending one (D-359)."""
+    if strict:
+        return _send_sync(t, query, set(), [False], 0, True)
+    nominal = isinstance(t, (StructType, EnumType)) and t.kind_complete
+    if nominal:
+        assert isinstance(t, (StructType, EnumType))
+        hit = t.kind_cache.get(query)
+        if hit is not None:
+            return hit
+    taint = [False, False]
+    r = _send_sync(t, query, set(), taint, 0)
+    if nominal and not taint[0]:
+        assert isinstance(t, (StructType, EnumType))
+        t.kind_cache[query] = r
+    if taint_out is not None and taint[0]:
+        taint_out[0] = True
+    if taint_out is not None and len(taint_out) > 1 and taint[1]:
+        taint_out[1] = True
+    return r
+
+
+# Deeper type nesting than this is answered conservatively ("not Send").
+MAX_SEND_DEPTH = 512
+
+
+def _send_sync(t: Type, query: str, visiting: set[int], taint: list[bool], depth: int, strict: bool = False) -> str:
+    """``strict`` (the borrow checker, for memory reached through a
+    parameter, D-353): an ``@send`` / ``@sync`` override of a view type is
+    not trusted -- the loans it holds are not visible there -- so its parts
+    are walked instead."""
+    if depth > MAX_SEND_DEPTH:
+        return f"`{t}` is nested too deeply to be checked"
+    if isinstance(t, RawPtrType):
+        return f"the raw pointer `{t}`"
+    if isinstance(t, (DynType, LinearDynType, ErasedType)):
+        return f"the view `{t}`"
+    if isinstance(t, ParamType):
+        taint[0] = True
+        return f"the opaque type parameter `{t}`"
+    if isinstance(t, RefType):
+        inner = "sync"
+        if t.mut and query == "send":
+            inner = "send"
+        why = _send_sync(t.pointee, inner, visiting, taint, depth + 1, strict)
+        if why != "":
+            return f"`{t}`, whose target is not {_query_word(inner)} ({why})"
+        return ""
+    if isinstance(t, SliceType):
+        inner = "sync"
+        if t.mut and query == "send":
+            inner = "send"
+        why = _send_sync(t.elem, inner, visiting, taint, depth + 1, strict)
+        if why != "":
+            return f"`{t}`, whose elements are not {_query_word(inner)} ({why})"
+        return ""
+    if isinstance(t, ArrayType):
+        return _send_sync(t.elem, query, visiting, taint, depth + 1, strict)
+    if isinstance(t, TupleType):
+        for e in t.elems:
+            why = _send_sync(e, query, visiting, taint, depth + 1, strict)
+            if why != "":
+                return why
+        return ""
+    if isinstance(t, (StructType, EnumType)):
+        if t.not_send:
+            return f"`{t}`, which is `@not_send`"
+        attr = t.send_attr
+        if query == "sync":
+            attr = t.sync_attr
+        if attr == "true" and strict and contains_ref(t):
+            attr = ""
+        if attr == "true":
+            return ""
+        if attr == "false":
+            return f"`{t}`, which is not {_query_word(query)}"
+        if attr == "pending":
+            taint[0] = True
+            if len(taint) > 1:
+                taint[1] = True  # rests on a pending condition (D-359)
+            return ""  # in progress counts as `Send` (sema resolves it)
+        if t.kind_complete and not strict:
+            hit = t.kind_cache.get(query)
+            if hit is not None:
+                return hit
+        elif not t.kind_complete:
+            taint[0] = True
+        key = t.uid * 2
+        if query == "sync":
+            key += 1
+        if key in visiting:
+            return ""  # a type in progress counts as `Send` / `Sync`
+        visiting.add(key)
+        if query == "sync" and is_linear(t):
+            return f"`{t}`, which is linear (only free types and the std sync types are `Sync`)"
+        if isinstance(t, StructType):
+            for f in t.fields:
+                why = _send_sync(f.ty, query, visiting, taint, depth + 1, strict)
+                if why != "":
+                    return why
+            return ""
+        for v in t.variants:
+            if v.payload is not None:
+                why = _send_sync(v.payload, query, visiting, taint, depth + 1, strict)
+                if why != "":
+                    return why
+        return ""
+    # Primitives, ranges, vectors, `fn` types, comptime-only types: plain
+    # values with no shared state.
+    return ""
+
+
+def _query_word(query: str) -> str:
+    if query == "send":
+        return "`Send`"
+    return "`Sync`"
 
 
 def contains_ref(t: Type) -> bool:

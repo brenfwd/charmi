@@ -366,9 +366,11 @@ class FeatureTest(unittest.TestCase):
             self.assertEqual(sorted(items), ["id", "redeem"])
             text = PROGRAM.replace("    t.redeem() +% s\n", "    Ticket.\n    t.redeem() +% s\n")
             items = self.completion_at(text, "Ticket.\n", 7)
-            # The associated fns, then the reflection members (phase 4c, D-154).
+            # The associated fns, then the reflection members (phase 4c, D-154;
+            # `send` / `sync` phase 6d, D-350).
             self.assertEqual(sorted(items), sorted(["new", "redeem", "linear", "view", "size", "align", "name",
-                                                    "kind_of", "fields", "variants", "decls", "has", "copyable"]))
+                                                    "kind_of", "fields", "variants", "decls", "has", "copyable",
+                                                    "send", "sync"]))
             self.assertLess(items["new"]["sortText"], items["size"]["sortText"])
             text = PROGRAM.replace("self.x +% self.y", "self.x +% self.")
             items = self.completion_at(text, "self.x +% self.", len("self.x +% self."))
@@ -972,7 +974,8 @@ class ReflectionFeatureTest(unittest.TestCase):
             prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
             # An integer type also has phase 5a's members (D-214), not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
-                                    "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable", "try_from"])
+                                    "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable", "send", "sync",
+                                    "try_from"])
         finally:
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 
@@ -2255,3 +2258,122 @@ class NetEventFeatureTest(unittest.TestCase):
         for name in ("Poller", "Events", "Interest", "Waker", "Source"):
             self.assertIn(name, labels)
         self.assertNotIn("backend_wait", labels)
+
+
+THREAD_PROGRAM = """\
+import std.heap
+import std.sync
+import std.sync.Atomic
+import std.sync.Mutex
+import std.thread
+
+const Raw = struct { p: *u8 }
+
+fn ask(comptime T: type) bool {
+    comptime if T.send { return true }
+    false
+}
+
+pub fn main(env: Env) !void {
+    let c = Atomic(u32).init(0)
+    let m = Mutex(u32).init(1)
+    let k: u32 = 2
+    let r = match thread.spawn(heap.page(), 65536, fn |k| () u32 { k }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    let s1 = Raw.send
+    let s2 = u32.sync
+    let f = fn || () u8 { 1 }
+    comptime if @type_of(f).result == u8 { sync.fence(.SeqCst) }
+    let _ = c.fetch_add(r, .SeqCst)
+    c.deinit()
+    m.deinit()
+    let _ = ask(u8)
+    env.finish()
+    Ok({})
+}
+"""
+
+
+class ThreadSyncFeatureTest(unittest.TestCase):
+    """Phase 6d (decisions D-350..D-358): `T.send`, `T.sync`, `T.result`,
+    std.thread and std.sync in the editor -- no diagnostics, hover with the
+    docs and the reflected values, completion after `thread.` / `sync.` and
+    after a type's `.`, and the new members as read-only properties."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("thread_sync.charmi")
+        cls.diags = cls.c.open(cls.uri, THREAD_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(THREAD_PROGRAM, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def complete(self, old: str, new: str, at: str, version: int) -> list[str]:
+        text = THREAD_PROGRAM.replace(old, new)
+        self.c.change(self.uri, version, [{"text": text}])
+        self.c.diagnostics_for(self.uri, version)
+        try:
+            line, ch = find(text, at, 0, len(at))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            return [i["label"] for i in r["items"]]
+        finally:
+            self.c.change(self.uri, version + 1, [{"text": THREAD_PROGRAM}])
+            self.c.diagnostics_for(self.uri, version + 1)
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_reflection(self):
+        self.assertIn("false", self.hover("Raw.send", 5))
+        self.assertIn("true", self.hover("u32.sync", 5))
+        self.assertIn("u8", self.hover(".result ==", 2))
+
+    def test_hover_thread_and_sync(self):
+        h = self.hover("thread.spawn(", 8)
+        self.assertIn("fn std.thread.spawn(comptime F: type = {closure@", h)
+        self.assertIn("JoinHandle(u32)", h)
+        self.assertIn("comes back unrun", h)
+        h = self.hover("Atomic(u32)", 1)
+        self.assertIn("Atomic", h)
+        h = self.hover("sync.fence(", 6)
+        self.assertIn("fn std.sync.fence(", h)
+        self.assertIn("orders nothing", h)
+
+    def test_completion(self):
+        labels = self.complete("    let r = match thread.spawn(", "    let r = match thread.\n    let r0 = match thread.spawn(",
+                               "let r = match thread.", 10)
+        for name in ("spawn", "Scope", "JoinHandle", "ScopedHandle", "SpawnError", "available_parallelism",
+                     "yield_now"):
+            self.assertIn(name, labels)
+        self.assertNotIn("thread_main", labels)
+        labels = self.complete("    let s2 = u32.sync\n", "    let s2 = sync.\n", "let s2 = sync.", 20)
+        for name in ("Mutex", "RwLock", "Atomic", "Channel", "Ordering", "fence"):
+            self.assertIn(name, labels)
+        labels = self.complete("    let s2 = u32.sync\n", "    let s2 = Raw.\n", "let s2 = Raw.", 30)
+        self.assertIn("send", labels)
+        self.assertIn("sync", labels)
+
+    def test_semantic_tokens(self):
+        data = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+        types = ["namespace", "type", "struct", "enum", "parameter", "variable", "property",
+                 "enumMember", "function", "method", "operator", "typeParameter"]
+        lines = THREAD_PROGRAM.split("\n")
+        found = set()
+        line = ch = 0
+        for i in range(0, len(data), 5):
+            dl, dc, n, t, m = data[i:i + 5]
+            line += dl
+            ch = ch + dc if dl == 0 else dc
+            word = lines[line][ch:ch + n]
+            if word in ("send", "sync", "result") and types[t] == "property":
+                found.add(word)
+        self.assertEqual(found, {"send", "sync", "result"})

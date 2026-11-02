@@ -17,6 +17,7 @@
 // std.heap, which needs only the pages, does not import std.io.
 
 import std.mem
+import std.target
 import std.testing
 
 // Every extern here is a thin C library wrapper: `@stack_hint(16384)` covers
@@ -157,6 +158,205 @@ pub(package) extern "c" {
     fn poll(fds: *mut u8, n: u64, timeout: i32) i32
     @stack_hint(16384)
     fn eventfd(initval: u32, flags: i32) i32
+    // Threads and futexes (phase 6d, decisions D-353, D-356).  A
+    // `pthread_attr_t` is passed as a byte pointer to 64 bytes.
+    @stack_hint(16384)
+    fn pthread_create(
+        tid: *mut u64,
+        attr: *u8,
+        start: extern "c" fn(?*mut u8) ?*mut u8,
+        arg: ?*mut u8,
+    ) i32
+    @stack_hint(16384)
+    fn pthread_join(tid: u64, ret: ?*mut u8) i32
+    @stack_hint(16384)
+    fn pthread_attr_init(attr: *mut u8) i32
+    @stack_hint(16384)
+    fn pthread_attr_destroy(attr: *mut u8) i32
+    @stack_hint(16384)
+    fn pthread_attr_setstacksize(attr: *mut u8, size: usize) i32
+    @stack_hint(16384)
+    fn pthread_attr_setguardsize(attr: *mut u8, size: usize) i32
+    @stack_hint(16384)
+    fn sysconf(name: i32) i64
+    @stack_hint(16384)
+    fn sched_yield() i32
+    @stack_hint(16384)
+    fn syscall(n: i64, ...) i64
+}
+
+// -- atomics and futexes (phase 6d, decisions D-354, D-356) ---------------------
+
+// The compiler's atomic operations on the `T` at `p` (an integer of up to 64
+// bits, `bool` or a raw pointer); `order` / `fail` are orderings 0 Relaxed,
+// 1 Acquire, 2 Release, 3 AcqRel, 4 SeqCst, valid for the operation (std.sync
+// checks them).  They lower to LLVM `load atomic`, `store atomic`,
+// `atomicrmw`, `cmpxchg` and `fence`.
+// SAFETY: `p` is a valid, aligned `T` that every thread accesses atomically
+@intrinsic("atomic.load")
+pub(package) unsafe fn atomic_load(comptime T: type, p: *mut T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.store")
+pub(package) unsafe fn atomic_store(comptime T: type, p: *mut T, v: T, comptime order: u8) void
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.swap")
+pub(package) unsafe fn atomic_swap(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// The value before; it was replaced by `new` iff it equals `expected`.
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.cmpxchg")
+pub(package) unsafe fn atomic_cmpxchg(
+    comptime T: type,
+    p: *mut T,
+    expected: T,
+    new: T,
+    comptime order: u8,
+    comptime fail: u8,
+) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.cmpxchg_weak")
+pub(package) unsafe fn atomic_cmpxchg_weak(
+    comptime T: type,
+    p: *mut T,
+    expected: T,
+    new: T,
+    comptime order: u8,
+    comptime fail: u8,
+) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.add")
+pub(package) unsafe fn atomic_add(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.sub")
+pub(package) unsafe fn atomic_sub(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.and")
+pub(package) unsafe fn atomic_and(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.or")
+pub(package) unsafe fn atomic_or(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.xor")
+pub(package) unsafe fn atomic_xor(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.max")
+pub(package) unsafe fn atomic_max(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+// SAFETY: as for `atomic_load`
+@intrinsic("atomic.min")
+pub(package) unsafe fn atomic_min(comptime T: type, p: *mut T, v: T, comptime order: u8) T
+@intrinsic("atomic.fence")
+pub(package) fn atomic_fence(comptime order: u8) void
+
+pub(package) const RELAXED: u8 = 0
+pub(package) const ACQUIRE: u8 = 1
+pub(package) const RELEASE: u8 = 2
+pub(package) const SEQ_CST: u8 = 4
+
+pub(package) const FUTEX_WAIT_PRIVATE: i64 = 128
+pub(package) const FUTEX_WAKE_PRIVATE: i64 = 129
+pub(package) const SC_NPROCESSORS_ONLN: i32 = 84
+pub(package) const SC_THREAD_STACK_MIN: i32 = 75
+pub(package) const ETIMEDOUT_FUTEX: i64 = 110
+
+// The futex system call number (x86-64 202, aarch64 98).
+fn sys_futex() i64 {
+    if target.is_x86_64() { return 202 }
+    98
+}
+
+// The one wait / wake pair every blocking std.sync type and std.heap's
+// process lock use (decisions D-356): the macOS port (Phase 6h) replaces
+// these two bodies with `os_sync_wait_on_address` /
+// `os_sync_wake_by_address_any`, without touching the types.
+
+/// Sleeps while the `u32` at `w` holds `expected`, for at most `timeout_ns`
+/// nanoseconds when it is not negative; false when the time ran out.  A
+/// spurious wake-up returns true: callers re-check their condition.
+// SAFETY: `w` is a valid, aligned `u32` other threads change atomically
+pub(package) unsafe fn futex_wait(w: *mut u32, expected: u32, timeout_ns: i64) bool {
+    var ts: [2]i64 = [0, 0]
+    var tp: usize = 0
+    if timeout_ns >= 0 {
+        ts[0] = timeout_ns / 1000000000
+        ts[1] = timeout_ns % 1000000000
+        // SAFETY: reading a pointer's bits is defined
+        tp = unsafe { @bit_cast(usize, &mut ts as *mut [2]i64) }
+    }
+    // SAFETY: FUTEX_WAIT reads `*w` and `ts` only; both are valid.
+    let r = unsafe {
+        syscall(
+            sys_futex(),
+            @bit_cast(usize, w),
+            FUTEX_WAIT_PRIVATE,
+            expected as i64,
+            tp,
+            0usize,
+            0i64,
+        )
+    }
+    if r < 0 and errno() == 110 { return false }
+    true
+}
+
+/// Wakes at most `n` threads waiting on the `u32` at `w`.
+// SAFETY: `w` is a valid, aligned `u32`
+pub(package) unsafe fn futex_wake(w: *mut u32, n: i32) void {
+    // SAFETY: FUTEX_WAKE only looks at the address.
+    unsafe {
+        let _ = syscall(
+            sys_futex(),
+            @bit_cast(usize, w),
+            FUTEX_WAKE_PRIVATE,
+            n as i64,
+            0usize,
+            0usize,
+            0i64,
+        )
+    }
+}
+
+/// Gives the processor to another thread (`sched_yield`).
+pub(package) fn yield_now() void {
+    // SAFETY: sched_yield has no preconditions.
+    unsafe { let _ = sched_yield() }
+}
+
+/// Locks the futex word `w` (0 free, 1 locked, 2 locked with waiters).
+// SAFETY: `w` is a valid lock word used only through `lock_word` / `unlock_word`
+pub(package) unsafe fn lock_word(w: *mut u32) void {
+    // SAFETY: the caller's guarantee: `w` is a lock word.
+    unsafe {
+        var c = atomic_cmpxchg(u32, w, 0, 1, ACQUIRE, RELAXED)
+        if c == 0 { return }
+        var spins: u32 = 0
+        while spins < 100 {
+            if atomic_load(u32, w, RELAXED) == 0 {
+                c = atomic_cmpxchg(u32, w, 0, 1, ACQUIRE, RELAXED)
+                if c == 0 { return }
+            }
+            spins += 1
+        }
+        if c != 2 { c = atomic_swap(u32, w, 2, ACQUIRE) }
+        while c != 0 {
+            let _ = futex_wait(w, 2, 0 - 1)
+            c = atomic_swap(u32, w, 2, ACQUIRE)
+        }
+    }
+}
+
+/// Tries to lock the futex word `w` without waiting.
+// SAFETY: as for `lock_word`
+pub(package) unsafe fn try_lock_word(w: *mut u32) bool {
+    // SAFETY: the caller's guarantee.
+    unsafe { atomic_cmpxchg(u32, w, 0, 1, ACQUIRE, RELAXED) == 0 }
+}
+
+/// Unlocks the futex word `w`, waking one waiter if there is one.
+// SAFETY: as for `lock_word`; the calling thread holds the lock
+pub(package) unsafe fn unlock_word(w: *mut u32) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        if atomic_swap(u32, w, 0, RELEASE) == 2 { futex_wake(w, 1) }
+    }
 }
 
 pub(package) const PROT_READ: i32 = 1

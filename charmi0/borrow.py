@@ -631,6 +631,9 @@ class _FnChecker:
         # local id -> loans on places *through* that local (reborrows of its referent)
         self.deref_loans: dict[int, list[int]] = {}
         self.reported: set[tuple[str, int, Span | None]] = set()
+        # Phase 6d (D-353): the locals a refused scoped-thread closure
+        # borrows; later errors about their loans are not reported.
+        self.thread_refused: set[int] = set()
         self.cur_block: cir.BasicBlock | None = None  # the block of the check pass (D-161)
         self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         # parameter local id -> its EXTERNAL pseudo-loan (decisions D-097)
@@ -1608,11 +1611,110 @@ class _FnChecker:
                          help=f"copy it out first (`let v = s.{f.name}`) and borrow the copy, then write it back; "
                               f"`@repr(c, packed)` places `{f.ty}` at any address (decisions D-331)")
 
+    def check_thread_loans(self, h: dict[int, set[int]], inst: cir.Call, span: Span | None) -> None:
+        """A scoped thread's closure (``Scope.spawn``, phase 6d, decisions
+        D-353) may hold loans only of owners other threads may use too: a
+        shared loan needs a `Sync` owner, a mutable one a `Send` owner
+        (spec 7.4).  The loans are what the closure value may hold, so a
+        borrow of a container also brings the loans the container holds (an
+        `Arena`'s allocator).  Memory reached through a parameter (an
+        EXTERNAL loan) is checked by the parameter's type with the std
+        overrides of view types not trusted, since its own loans are not
+        visible here.  C011 at the call, once."""
+        for a in inst.args:
+            if isinstance(a, cir.Const):
+                continue
+            aty = self.fn.operand_type(a)
+            if T.closure_info(aty) is None:
+                continue
+            for lid in sorted(self.operand_loans(h, a)):
+                loan = self.loans[lid]
+                why = ""
+                what = ""
+                if loan.external:
+                    if loan.param < 0:
+                        continue
+                    ploc = self.fn.locals[loan.param]
+                    pty = ploc.ty
+                    why = T.send_sync_problem(pty, "send", None, True)
+                    pname = ploc.name if ploc.name is not None else "a parameter"
+                    what = f"the parameter `{pname}`"
+                else:
+                    pty = self.fn.place_type(loan.place)
+                    query = "sync"
+                    if loan.mut:
+                        query = "send"
+                    why = T.send_sync_problem(pty, query)
+                    what = "`" + place_name(self.fn, loan.place) + "`"
+                if why == "":
+                    continue
+                kind = "a mutable borrow" if loan.mut else "a borrow"
+                if loan.external:
+                    kind = "a loan of memory reached through"
+                    what = what[len("the "):]
+                for lid2 in self.operand_loans(h, a):
+                    other = self.loans[lid2]
+                    if not other.external:
+                        self.thread_refused.add(other.place.local)
+                sep = " " if loan.external else " of "
+                self.error("C011", -3, span, f"a scoped thread cannot hold {kind}{sep}{what}: it holds {why}",
+                           "the thread's closure borrows it", loan, "borrowed here", notes=[],
+                           help="a scoped thread may share `Sync` data (`&x`) and take `Send` data (`&mut x`); "
+                                "an allocator view borrows its owner, so a closure using an `Arena` or a `Gpa` "
+                                "of this thread is refused -- allocate in the thread from `heap.page()` or an "
+                                "`env.allocator()` (spec 7.4, decisions D-353)")
+                return
+
+    def check_spawn_loans(self, h: dict[int, set[int]], inst: cir.Call, span: Span | None) -> None:
+        """A plain thread's closure (``thread.spawn``, phase 6d, decisions
+        D-353, D-360) may hold no loan at all: the thread may outlive
+        anything it borrows.  The loans are what the closure value may hold,
+        so a container made from ``heap.page()`` (which borrows nothing,
+        D-355) may move in, while one made from ``env.allocator()`` or an
+        ``Arena`` may not; a value reached through a parameter (an EXTERNAL
+        loan) is refused, since what it borrows is not visible here.  C011
+        at the call, once."""
+        for a in inst.args:
+            if isinstance(a, cir.Const):
+                continue
+            aty = self.fn.operand_type(a)
+            if T.closure_info(aty) is None:
+                continue
+            held = sorted(self.operand_loans(h, a))
+            if len(held) == 0:
+                continue
+            loan = self.loans[held[0]]
+            for lid in held:
+                if not self.loans[lid].external:
+                    loan = self.loans[lid]  # name a local owner first
+                    break
+            if loan.external:
+                what = "memory reached through a parameter"
+                if loan.param >= 0:
+                    ploc = self.fn.locals[loan.param]
+                    if ploc.name is not None:
+                        what = "memory reached through the parameter `" + str(ploc.name) + "`"
+            else:
+                what = "`" + place_name(self.fn, loan.place) + "`"
+            for lid in held:
+                other = self.loans[lid]
+                if not other.external:
+                    self.thread_refused.add(other.place.local)
+            self.error("C011", -3, span, "`thread.spawn` cannot take a closure holding a loan: it borrows " + what,
+                       "the thread's closure borrows it", loan, "borrowed here", notes=[],
+                       help="the thread may outlive what it borrows; move values that borrow nothing into it "
+                            "(a container made from `heap.page()`, decisions D-355), allocate in the thread, or "
+                            "start it in a `thread.Scope`, whose threads may borrow `Sync` data (spec 7.4, "
+                            "decisions D-353, D-360)")
+            return
+
     def error(self, code: str, local: int, span: Span | None, message: str, label: str,
               loan: Loan | None, loan_label: str, notes: list[str] | None = None,
               help: str | None = None) -> None:
         if span is None:
             span = fallback_span(self.fn, None)
+        if loan is not None and code != "C011" and loan.place.local in self.thread_refused:
+            return  # a consequence of a refused scoped-thread loan (C011 there; D-353): no cascade
         key = (code, local, span)
         if key in self.reported:
             return
@@ -1945,6 +2047,10 @@ class _FnChecker:
                 if inst.callee is not None:
                     self.check_operand(inst.callee, loans_in, span, reserved_in)
                 self.check_activation(h, inst, before)
+                if isinstance(inst.func, cir.Function) and inst.func.thread_spawn == "scoped":
+                    self.check_thread_loans(h, inst, span)
+                elif isinstance(inst.func, cir.Function) and inst.func.thread_spawn == "thread":
+                    self.check_spawn_loans(h, inst, span)
             dest = inst.dest
             if dest is not None:
                 skip = -1

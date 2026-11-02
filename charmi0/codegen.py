@@ -2443,11 +2443,90 @@ class FunctionGen:
         if name.startswith("math.") or name.startswith("float."):
             self.math_intrinsic(rv, dest)
             return
+        if name.startswith("atomic."):
+            self.atomic_intrinsic(rv, dest)
+            return
         if (name.startswith("hint.") or name.startswith("x86.") or name.startswith("aarch64.")
                 or name == "arch.cpu_has"):
             self.arch_intrinsic(rv, dest)
             return
         raise CodegenInternalError(f"unknown intrinsic {name}")
+
+    def atomic_intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
+        """std.sync's atomics (phase 6d, decisions D-354): ``load atomic``,
+        ``store atomic``, ``atomicrmw`` (xchg, add, sub, and, or, xor,
+        max / min -- umax / umin for unsigned and pointer-free unsigned
+        types), ``cmpxchg`` (a weak exchange is emitted strong, which never
+        fails spuriously) and ``fence``, at the value's own size and
+        alignment.  A `bool` is accessed as its byte (LLVM has no atomic
+        `i1`).  The ordering is the constant last operand(s)."""
+        b = self.builder
+        name = rv.name
+        orders = ("monotonic", "acquire", "release", "acq_rel", "seq_cst")
+        if name == "atomic.fence":
+            k = self.const_int(rv.args[0])
+            if k == 0:
+                return  # a relaxed fence orders nothing (LLVM rejects it)
+            b.fence(orders[k])
+            return
+        ty = rv.type_arg
+        assert ty is not None
+        is_bool = isinstance(ty, T.BoolType)
+        llty: ir.Type = self.m.mem_type(ty)
+        if is_bool:
+            llty = ir.IntType(8)
+        size = T.size_of(ty)
+        ptr = self.operand(rv.args[0])
+
+        def widen(v: ir.Value) -> ir.Value:
+            if is_bool:
+                return b.zext(v, ir.IntType(8))
+            return v
+
+        def narrow(v: ir.Value) -> ir.Value:
+            if is_bool:
+                return b.icmp_unsigned("!=", v, ir.Constant(ir.IntType(8), 0))
+            return v
+
+        out: ir.Value | None = None
+        if name == "atomic.load":
+            k = self.const_int(rv.args[1])
+            out = narrow(b.load_atomic(ptr, orders[k], size, typ=llty))
+        elif name == "atomic.store":
+            v = widen(self.operand(rv.args[1]))
+            k = self.const_int(rv.args[2])
+            # (llvmlite's `store_atomic` wants a typed pointer; the
+            # instruction itself takes an opaque one.)
+            st = ir.instructions.StoreAtomicInstr(b.block, v, ptr, orders[k], size)
+            b._insert(st)
+            return
+        elif name == "atomic.cmpxchg" or name == "atomic.cmpxchg_weak":
+            want = widen(self.operand(rv.args[1]))
+            new = widen(self.operand(rv.args[2]))
+            k = self.const_int(rv.args[3])
+            f = self.const_int(rv.args[4])
+            pair = b.cmpxchg(ptr, want, new, orders[k], orders[f])
+            out = narrow(b.extract_value(pair, 0))
+        else:
+            v = widen(self.operand(rv.args[1]))
+            k = self.const_int(rv.args[2])
+            op = name[len("atomic."):]
+            signed = isinstance(ty, T.IntType) and ty.signed
+            if op == "swap":
+                op = "xchg"
+            elif op == "max" and not signed:
+                op = "umax"
+            elif op == "min" and not signed:
+                op = "umin"
+            out = narrow(b.atomic_rmw(op, ptr, v, orders[k]))
+        if out is not None:
+            b.store(out, self.place_address(dest))
+
+    def const_int(self, op: cir.Operand) -> int:
+        """The value of a constant integer operand (an atomic ordering)."""
+        if not isinstance(op, cir.Const) or not isinstance(op.value, int):
+            raise CodegenInternalError(f"expected a constant operand, found {op!r}")
+        return op.value
 
     def arch_intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
         """std.hint, std.arch.cpu_has and the std.arch instructions (phase

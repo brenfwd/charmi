@@ -1,0 +1,134 @@
+// Spec 9.5's threaded echo server, run (phase 6d, decisions D-353): its
+// `join_all` and `echo` and its accept loop (`accept_loop`, the `loop` of
+// spec 9.5's `serve` as written) are spec 9.5's text, except one line: D-257
+// keeps `buf[0..n]` after `read` for Phase 10's summaries, so it is
+// `buf.slice(0, n) ?? break` (spec 9.5 keeps its text; no unsound "result <=
+// `buf.len`" fact is added), in `charmi0 fmt`'s layout (the spawn's
+// closure body goes on its own line).  This `serve` binds port 0 and sets a 500 ms
+// timeout on the listener (6c's `set_timeout`), starts three scoped client
+// threads that each send a line and read the echo, and runs the accept loop
+// on this thread: once the clients are done, `accept` times out and the
+// loop breaks.  (`charmi0 check` also passes on spec 9.5's text verbatim
+// with that one line: tests/unit/test_phase6d.py.)
+// expect-output:
+// client 0: echoed "hello 0"
+// client 1: echoed "hello 1"
+// client 2: echoed "hello 2"
+// server: accept timed out, every echo thread joined
+import std.collections.List
+import std.io
+import std.io.IoError
+import std.net
+import std.net.SocketAddr
+import std.str.fmt
+import std.thread
+import std.time.Duration
+
+fn join_all(handles: List(thread.JoinHandle(void))) void {
+    let empty = for h in handles.drain() { h.join() }
+    empty.free_empty()
+}
+
+fn accept_loop(listener: &mut net.TcpListener, handles: &mut List(thread.JoinHandle(void))) !void {
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let h = match thread.spawn(handles.alloc, 256 * 1024, fn |stream| () void {
+                    echo(stream)
+                }) {
+                    Ok(h) => h,
+                    Err((e, f)) => {               // the closure comes back (4.7)
+                        f()                        // serve this one on this thread
+                        return Err(e)              // an error exit: the errdefers run
+                    },
+                }
+                match handles.try_push(h) {
+                    Ok(_) => {},
+                    Err((e, h)) => {               // the handle comes back
+                        h.join()
+                        return Err(e)
+                    },
+                }
+            },
+            Err(_) => break,
+        }
+    }
+    Ok({})
+}
+
+fn echo(stream: net.TcpStream) void {
+    var buf: [4096]u8 = [0] ** 4096
+    var s = stream
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {                         // n: Range(usize, 1, 4097)
+                if s.write_all(buf.slice(0, n) ?? break).is_err() { break }
+            },
+        }
+    }
+    s.close()                                  // TcpStream is linear: must close
+}
+
+// One client: connect, send "hello K", read the echo back.
+fn client(n: &net.Net, addr: SocketAddr, k: u8) IoError![7]u8 {
+    var c = net.TcpStream.connect(n, addr)?
+    errdefer c.close()
+    let msg: [7]u8 = [b'h', b'e', b'l', b'l', b'o', b' ', b'0' +% k]
+    c.write_all(&msg)?
+    var got: [7]u8 = [0u8] ** 7
+    io.Reader.read_exact(&mut c, &mut got)?
+    c.close()
+    Ok(got)
+}
+
+fn serve(env: &Env, w: dyn io.Writer) !void {
+    var listener = net.TcpListener.bind(env.net(), "127.0.0.1:0")?
+    errdefer listener.close()
+    listener.set_timeout(Some(Duration.from_millis(500)))?
+    let addr = listener.local_addr()?
+    var handles = List(thread.JoinHandle(void)).init(env.allocator())
+    errdefer join_all(handles)
+    var s = thread.Scope.init(env.allocator())
+    var clients = List(thread.ScopedHandle(IoError![7]u8)).init(env.allocator())
+    var k: u8 = 0
+    while k < 3 {
+        match s.spawn(64 * 1024, fn |env, addr, k| () IoError![7]u8 {
+            client(env.net(), addr, k)
+        }) {
+            Ok(h) => match clients.try_push(h) {
+                Ok(_) => {},
+                Err((_, h2)) => { let _ = h2.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+        k += 1
+    }
+    let looped = accept_loop(&mut listener, &mut handles)
+    var lines = List(IoError![7]u8).init(env.allocator())
+    errdefer lines.deinit()
+    let e = for h in clients.drain() { let _ = lines.push(h.join()) }
+    e.free_empty()
+    s.close()
+    join_all(handles)                          // disarms `errdefer join_all(handles)`
+    listener.close()
+    var i: u32 = 0
+    for r in lines.iter() {
+        match *r {
+            Ok(got) => fmt("client {}: echoed \"{}\"\n", i, &got).write_to(w)?,
+            Err(_) => fmt("client {}: failed\n", i).write_to(w)?,
+        }
+        i = i +% 1
+    }
+    lines.deinit()
+    looped?
+    w.print("server: accept timed out, every echo thread joined\n")?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = serve(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

@@ -2273,8 +2273,10 @@ def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None =
     for name in RF.MEMBERS:
         if name in hidden:
             continue
-        if name == "copyable":
-            pass  # every type has it (phase 5d, decisions D-241 (l))
+        if name == "copyable" or name == "send" or name == "sync":
+            pass  # every type has them (phase 5d, D-241 (l); phase 6d, D-350)
+        elif name == "result" and of_type is not None and RF.applies(name, of_type) != "":
+            continue  # closures and `fn` types only (D-352)
         elif which == "type" and name not in RF.SPEC_MEMBERS and (of_type is None
                                                                or RF.applies(name, of_type) != ""):
             continue
@@ -2294,6 +2296,8 @@ def reflect_items(hidden: set[str], which: str = "all", of_type: T.Type | None =
         where = "type reflection (spec 3.2)"
         if name == "copyable":
             where = "type reflection (phase 5d, decisions D-241)"
+        elif name == "send" or name == "sync" or name == "result":
+            where = "type reflection (phase 6d, decisions D-350, D-352)"
         elif name not in RF.SPEC_MEMBERS:
             where = "type reflection (phase 5a, decisions D-214)"
         if doc != "":

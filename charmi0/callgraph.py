@@ -30,8 +30,8 @@ component of it, at the call that closes the cycle through its first
 function (program order), with notes listing the cycle.
 
 **P007** (``check_stack_bounds``, after LLVM codegen): the deepest stack of
-an entry point (``main``; thread entries in phase 6) must fit its thread's
-stack (the main thread: ``--main-stack``, default 8 MiB).  Each function's
+an entry point (``main``, or a spawned thread's closure, D-353) must fit
+its thread's stack (the main thread: ``--main-stack``, default 8 MiB).  Each function's
 frame is what LLVM reports for the code it emitted (``codegen.emit_object``,
 D-130) plus ``FRAME_OVERHEAD``; an extern uses its ``@stack_hint(N)`` or
 ``DEFAULT_EXTERN_STACK``; ``LEAF_RESERVE`` is added once.  The bound of a
@@ -288,7 +288,8 @@ def run_time_roots(prog: cir.Program) -> list[cir.Function]:
     `check`, `test` and the language server check tests) and the test
     runner ``Program.test_main``, which calls them -- a user `main` stays
     a root in a test executable, so `test` reports the same P006 as
-    `check`.  Phase 6's thread entries will join this list.  ``charmi0
+    `check`.  Phase 6d adds the call function of every closure a spawn
+    starts (``Function.thread_entries``, decisions D-353).  ``charmi0
     check``, ``charmi0 build`` and the language server all take their roots
     from here, so for one entry they report the same P006."""
     has_main = False
@@ -299,6 +300,8 @@ def run_time_roots(prog: cir.Program) -> list[cir.Function]:
     for fn in prog.functions:
         if fn.symbol == "main" or fn.is_export or fn.test_name != "" or fn is prog.test_main:
             out.append(fn)
+        elif len(fn.thread_entries) > 0:
+            out.append(fn)  # a thread's closure (phase 6d, D-353)
         elif not has_main and fn.is_pub:
             out.append(fn)
     if not has_main:
@@ -1020,7 +1023,7 @@ def c_entry_extra(g: CallGraph, table: list[int]) -> int:
     entries: list[int] = []
     i = 0
     while i < len(g.functions):
-        if g.functions[i].c_abi:
+        if g.functions[i].c_abi and not g.functions[i].thread_start:
             entries.append(i)
         i += 1
     if len(entries) == 0:
@@ -1033,13 +1036,47 @@ def c_entry_extra(g: CallGraph, table: list[int]) -> int:
     return best + C_ENTRY_FRAME
 
 
+# A thread started by std.thread runs its closure below the trampoline and
+# the packet's run function (phase 6d, decisions D-353): their frames.
+THREAD_ENTRY_FRAME = 1024
+
+
+def is_packet_run(fn: cir.Function) -> bool:
+    """std.thread's ``Packet(F).run``, which holds a thread's closure and
+    its result in its frame while it calls the closure (D-353)."""
+    return fn.name.startswith("std.thread.Packet(") and fn.name.endswith(".run")
+
+
+def thread_body_frames(g: CallGraph, table: list[int], entry: int) -> int:
+    """The frames below a thread's closure ``g.functions[entry]`` on its
+    thread (phase 6d, decisions D-353): the largest trampoline frame
+    (``thread_start``) plus the largest ``Packet(F).run`` frame calling the
+    closure -- ``run`` keeps the closure and its result there, so a large
+    capture or result needs its stack.  Optimized code may inline ``run``
+    into the trampoline; both are counted, so the sum is an upper bound."""
+    tramp = 0
+    run = 0
+    i = 0
+    while i < len(g.functions):
+        fn = g.functions[i]
+        if fn.thread_start and table[i] > tramp:
+            tramp = table[i]
+        if is_packet_run(fn) and table[i] > run and entry in g.callees(i):
+            run = table[i]
+        i += 1
+    return tramp + run
+
+
 def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function, limit: int,
-                       limit_how: str, diags: Diagnostics, c_entry: bool = False) -> int:
+                       limit_how: str, diags: Diagnostics, c_entry: bool = False,
+                       thread_site: Span | None = None) -> int:
     """P007 for the entry point ``entry``: its deepest stack (``frames``:
     the frame sizes LLVM reported, by symbol) must be at most ``limit``
     bytes (``limit_how`` says where the limit comes from).  ``c_entry``:
     ``entry`` is called from C (an `@export` / `extern "c" fn`, D-336), and
-    ``limit`` is what its C caller must leave.  Returns the bound."""
+    ``limit`` is what its C caller must leave.  ``thread_site``: ``entry``
+    is a thread's closure started there with a stack of ``limit`` bytes
+    (phase 6d, D-353).  Returns the bound."""
     table = frame_table(g, frames)
     extra = 0
     if not c_entry:
@@ -1049,6 +1086,8 @@ def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function
     total = sb.bounds[i].total + LEAF_RESERVE
     if c_entry:
         total += C_ENTRY_FRAME
+    if thread_site is not None:
+        total += THREAD_ENTRY_FRAME + thread_body_frames(g, table, i)
     if total <= limit:
         return total
     # One step per component on the deepest path: its notes and the label
@@ -1104,6 +1143,19 @@ def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function
         lab = step_labels[k]
         if lab is not None:
             secondary.append(lab)
+    if thread_site is not None:
+        body = thread_body_frames(g, table, i)
+        notes.append(f"plus {fmt_bytes(THREAD_ENTRY_FRAME + body)} for the thread's entry (its trampoline and "
+                     f"the frame holding the closure and its result) and "
+                     f"{fmt_bytes(LEAF_RESERVE)} for the red zone and C library helpers: {fmt_bytes(total)} in "
+                     f"all, more than the {fmt_bytes(limit)} {limit_how}")
+        diags.error("P007", f"the stack of this thread may need {fmt_bytes(total)}, more than the "
+                    f"{fmt_bytes(limit)} it is given", thread_site, label="the thread's closure starts here",
+                    secondary=secondary, notes=notes,
+                    help="give the thread a larger `stack_size` (it is `comptime`, so the bound is checked "
+                         "here), make the deepest path shallower, or keep large buffers in memory from an "
+                         "allocator (spec 5.5, decisions D-353)")
+        return total
     notes.append(f"plus {fmt_bytes(LEAF_RESERVE)} for the red zone and C library helpers: "
                  f"{fmt_bytes(total)} in all, more than the {fmt_bytes(limit)} {limit_how}")
     span = entry.name_span

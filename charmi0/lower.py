@@ -250,6 +250,9 @@ def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
     b.fn.c_abi = hf.c_abi  # called from C (phase 6a, D-333, D-335)
     b.fn.c_symbol = hf.c_symbol
     b.fn.test_name = hf.test_name  # a test: a run-time root (phase 5a, D-211)
+    b.fn.thread_spawn = hf.thread_spawn  # phase 6d (D-353)
+    b.fn.thread_start = hf.thread_start
+    b.fn.thread_entries = list(hf.thread_entries)
     # A run-time root of a library (phase 4i, D-207): a `pub` function the
     # program declares; generic instances and members of constructed types
     # are reached through their callers.

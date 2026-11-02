@@ -233,6 +233,9 @@ emitted. The **line** of the primary span is part of the test contract
 | T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
 | N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmi0 test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
 | C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
+| C011 (spawn closures, phase 6d) | sema (`BodyChecker.check_spawn_closure`, at a `@thread_spawn` function's call); borrow.py (`check_spawn_loans` at a `@thread_spawn` call, `check_thread_loans` at a `@thread_spawn(scoped)` call) | the closure argument with the capture and the part that is not `Send` (or the parameter count, a non-closure `F`, a result that is not `Send`, holds a reference or is `never`); a plain spawn's call with the borrowed place (`check_spawn_loans`, D-360); the scoped spawn's call with the borrowed place and why its type is not `Sync` / `Send`, the borrow as secondary label; later L008 / B003 about the refused locals are not reported (D-350, D-353) |
+| T015 (`@send` / `@sync` / `@not_send` / `@thread_spawn` / `@thread_start`, phase 6d) | sema (`check_attrs`, `send_attr_form`, `thread_attrs`) | the attribute: outside std, misplaced, or malformed (D-350, D-353) |
+| P007 (threads, phase 6d) | driver (stage "stack", `callgraph.check_stack_bounds(.., thread_site=)`) | the closure passed to a spawn, the deepest path in notes, against its `comptime stack_size` (D-353) |
 | N004 (phase 5a members) | sema (`Checker.reflect`, `eval_type_inner` for `T.child`) | the member name of `T.child` / `T.MIN` / `T.MAX` / `T.BITS` / `T.signed` on a type it does not apply to, with a help naming what it applies to (D-214) |
 | T030 | sema (`Checker.add_set_variant`, while resolving) | the contribution (`?`, the widened value, `error.Name`) that brings a second variant of one name with another payload into an inferred error set, with a note naming the first (D-124) |
 | T031 | sema (`Checker.ensure_error_set` / `report_t031`) | the use that needs the variants of an inferred error set while the body of its function (or of one it takes errors from) is being checked: the call, the type expression, the parameter, the pattern's `match`, the `error.Name` / `.Name` / variant pattern (`BodyChecker.set_unknown`); once per set and body (`Checker.t031_reported`), notes naming the chain of sets and of early body checks, secondary labels at each link (D-124, D-126) |
@@ -3191,6 +3194,81 @@ a non-Linux build.
   checked by tests/unit/test_phase6c.py), which is what Phase 6h replaces
   for macOS (`sin_len`, `SO_NOSIGPIPE`, kqueue).  `env.net()` adds the
   `net_tok` field to `Env` and `net` to `Caps`.
+
+### std.thread, std.sync and `Send` / `Sync` (phase 6d, D-350..D-360)
+
+* **Send / Sync** (`types.is_send` / `is_sync`, `send_sync_problem` for the
+  reason): a walk over the parts with a visited set keyed by (uid, query)
+  -- a nominal reached again or still being defined counts as `Send` --
+  cached per nominal in `kind_cache` ("send" / "sync") when untainted
+  (D-284's rule), depth-limited by `MAX_SEND_DEPTH`.  Raw pointers, `dyn`
+  views and `ParamType`s are neither; `&T` / `[]T` ask `T.sync`, `&mut T`
+  / `[]mut T` ask `T.send`; a linear type is `Sync` only by an override.
+  `StructType` / `EnumType` carry `not_send` and the std overrides
+  `send_attr` / `sync_attr` ("" / "true" / "false" / "pending").  Sema
+  (`send_sync_attrs`) queues each `@send(cond)` / `@sync(cond)` when the
+  type's fields are final; `resolve_pending_send` evaluates them (with
+  `send_cond_depth` set, so `T.sync` is the reflection even when `T` has
+  a method `sync`) in passes until nothing changes: a "no" or an
+  untainted "yes" is final (the conditions are monotone); then, with no
+  type being defined (or before sema returns the HIR), the rest all said
+  "yes" assuming one another and become "yes" -- the greatest fixpoint
+  (D-359), so the CIR checkers never see "pending".  `send_problem`
+  answers "no" for a query outside a condition that still rests on a
+  pending one (`taint_out[1]`).  `strict` (the borrow
+  checker, through parameters) does not trust an override on a type that
+  holds a reference.  Reflection: `T.send`, `T.sync`, `T.result`
+  (`reflect.result_type`; a type in type position, like `T.child`).
+* **Spawn checks**: `check_template_call` binds a left-out `comptime F:
+  type` to a closure literal's type (`closure_type_args`, D-351); for a std
+  function marked `@thread_spawn[(scoped)]` (`spawn_attr`),
+  `check_spawn_closure` reports C011 at the closure (no parameters, `Send`
+  captures, a `Send` result holding no reference and not `never`, D-360)
+  and appends
+  `(stack_size, closure span)` to the closure's call
+  `HFunction.thread_entries` -> `cir.Function.thread_entries`.
+  `HFunction.thread_spawn` / `cir.Function.thread_spawn` mark the spawn
+  functions themselves; for "thread" the borrow checker's
+  `check_spawn_loans` refuses a closure argument holding any loan (C011
+  at the call naming the borrowed place, D-360: a container from
+  `heap.page()` holds none); for "scoped" its
+  `check_thread_loans` checks the owner of every loan the closure argument
+  holds (`Sync` for a shared loan, `Send` for a mutable one; an EXTERNAL
+  loan by its parameter's type, strict) and silences later errors on the
+  refused locals (`thread_refused`).
+* **The trampoline and P007**: std.thread's one `@thread_start extern "c"
+  fn thread_main` is a C entry (D-336: it sets the thread's `@recursive`
+  limit via `charmi:foreign_limit`) that calls `Start.run(packet)` through
+  a `fn` pointer.  `thread_start` exempts it from the driver's 64 KiB
+  C-caller check and from `callgraph.c_entry_extra`.  The driver checks
+  each `thread_entries` pair with `check_stack_bounds(.., thread_site=..)`:
+  the closure's deepest path + `THREAD_ENTRY_FRAME` + `LEAF_RESERVE` +
+  `thread_body_frames` (the trampoline's frame and that of the
+  `Packet(F).run` calling the closure, which holds the closure and its
+  result, D-360) must fit `stack_size`; closures with entries are
+  run-time roots.
+* **Atomics**: `atomic.*` run-time intrinsics (`RUNTIME_INTRINSICS`, comptime
+  `order` / `fail` operands checked by `comptime_u8` into `HIntLit`s, so the
+  CIR operands are `Const`s) -> `codegen.atomic_intrinsic`: `load atomic`,
+  a hand-made `StoreAtomicInstr` (llvmlite's builder wants typed
+  pointers), `atomicrmw` (xchg / add / sub / and / or / xor / max / min /
+  umax / umin), `cmpxchg` (old value extracted; weak emitted strong),
+  `fence` (none for Relaxed); `bool` through its byte.  The interpreter
+  (`Evaluator.ev_atomic`) performs them on the cell a `VPtr` reaches.
+* **The futex layer** (std.sys): `futex_wait` / `futex_wake` over
+  `syscall(SYS_futex, FUTEX_*_PRIVATE)` (202 on x86-64, 98 on aarch64), the
+  only futex users (tests/unit/test_phase6d.py), and the three-state lock
+  word `lock_word` / `try_lock_word` / `unlock_word` used by `Mutex`,
+  `Channel` and the process Gpa's lock (byte 1016 of `heap.process_state`).
+  Phase 6h replaces the two bodies for macOS (D-356).
+* **Handles**: a `JoinHandle(R)` / `ScopedHandle(R)` is `{ tid, start: *mut
+  Start, result: usize }` (the slot's address, D-360); `Start` (in the packet) holds the `run`
+  pointer, the packet address, the `Allocator`, size and alignment.
+  Because the handle reaches raw memory holding a reference, the borrow
+  checker gives a spawn's result every loan of its arguments (D-099); the
+  spawn functions launder the packet address through a `usize` so their
+  own returns hold no loan (B004).  `collections.drain_take_raw` lets a
+  drain hand out such elements without keeping the container borrowed.
 
 ### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
 

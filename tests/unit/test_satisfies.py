@@ -55,7 +55,8 @@ STD_DECLARED = {
                         "FixedBuffer = @satisfies(mem.RawAllocator)", "Gpa = @satisfies(mem.RawAllocator)",
                         "ProcessGpa = @satisfies(mem.RawAllocator)"],
     "std/str.charmi": ["Str = @satisfies(Format, collections.Hashable, collections.Ordered)",
-                       "String = @satisfies(Format, collections.Hashable, collections.Ordered, mem.Deinit)",
+                       "String = @send(true) @sync(true) "
+                       "@satisfies(Format, collections.Hashable, collections.Ordered, mem.Deinit)",
                        "return @satisfies(Format, io.Writer) struct"],
     "std/str/format.charmi": ["Counter = @satisfies(io.Writer)", "StringSink = @satisfies(Appender)",
                               "FmtSink = @satisfies(io.Writer)", "return @satisfies(Format) struct"],

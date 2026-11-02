@@ -1,0 +1,84 @@
+// Phase 6d: `test` blocks start threads -- a plain spawn, a scope over the
+// test's `env` (a `test "t" (env: Env)`, D-262), a channel and a mutex --
+// and the per-test leak check sees every packet freed (the process
+// allocator is thread-safe, D-355).  (A channel made from an `alloc: Allocator`
+// parameter could not be shared: what that allocator borrows is not visible
+// there, D-353.)
+// expect-output:
+// test thread_tests: "spawn in a test" ... ok
+// test thread_tests: "scope over the test's env" ... ok
+// test thread_tests: "channel and mutex" ... ok
+//
+// test result: ok. 3 passed; 0 failed; 0 filtered out
+
+import std.heap
+import std.sync.Channel
+import std.sync.Mutex
+import std.testing
+import std.thread
+
+test "spawn in a test" {
+    let k: u32 = 4
+    match thread.spawn(heap.page(), 64 * 1024, fn |k| () u32 { k *% k }) {
+        Ok(h) => testing.expect(h.join() == 16)?,
+        Err((_, f)) => testing.expect(f() == 16)?,
+    }
+}
+
+test "scope over the test's env" (env: Env) {
+    errdefer env.finish()
+    let total = {
+        var s = thread.Scope.init(env.allocator())
+        let n = match s.spawn(64 * 1024, fn |&env| () usize { env.args().len() }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+        s.close()
+        n
+    }
+    env.finish()
+    testing.expect(total >= 1)?
+}
+
+test "channel and mutex" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var ch = Channel(u32).init(alloc, 2)?
+    errdefer ch.deinit()
+    let m = Mutex(u32).init(0)
+    errdefer m.deinit()
+    var s = thread.Scope.init(alloc)
+    let tx = ch.sender()
+    let h = s.spawn(64 * 1024, fn |tx, &m| () void {
+        var i: u32 = 0
+        while i < 5 {
+            let _ = tx.send(i)
+            var g = m.lock()
+            let p = g.get_mut()
+            *p = *p +% 1
+            g.unlock()
+            i += 1
+        }
+        tx.seal()
+    })
+    var sum: u32 = 0
+    match ch.receiver() {
+        Some(rx0) => {
+            var rx = rx0
+            loop {
+                match rx.recv() {
+                    Ok(v) => { sum = sum +% v },
+                    Err(_) => break,
+                }
+            }
+            rx.close()
+        },
+        None => {},
+    }
+    match h { Ok(h2) => h2.join(), Err((_, f)) => f() }
+    s.close()
+    ch.deinit()
+    let count = m.into_inner()
+    env.finish()
+    testing.expect(sum == 10 and count == 5)?
+}

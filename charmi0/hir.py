@@ -277,6 +277,18 @@ class HFunction:
     # name as written (``adds``; "" for every other function), ``name`` the
     # display name ``test "adds"``, ``symbol`` ``charmi:test:<module>:<k>``.
     test_name: str = ""
+    # Phase 6d (spec 7.4, 5.5; decisions D-353): ``thread_spawn`` -- a std
+    # spawn function marked ``@thread_spawn`` ("thread") or
+    # ``@thread_spawn(scoped)`` ("scoped"): sema checks the closure passed
+    # to it, and for "scoped" the borrow checker the owners of its loans;
+    # ``thread_start`` -- std.thread's ``@thread_start`` C trampoline (not
+    # checked against a C caller's stack: each thread is checked from its
+    # closure); ``thread_entries`` -- on the call function of a closure
+    # passed to a spawn: the (stack size, spawn call) pairs P007 checks its
+    # stack against.
+    thread_spawn: str = ""
+    thread_start: bool = False
+    thread_entries: list = field(default_factory=list)
     # Phase 5.3 (spec 3.6, decisions D-325): the features the function is
     # compiled with on top of the build's (its `@target_features`, or the
     # caller's a generic instance inherited; closed under implication),

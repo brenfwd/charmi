@@ -1,0 +1,140 @@
+// std.sync's locks and atomics on one thread and with errors (spec 7.4,
+// 4.6, 4.7; phase 6d, decisions D-354, D-357, D-358): a guard is linear, so
+// it is released on error exits with `errdefer g.unlock()` (a `defer` names
+// only free values, L010) and explicitly on the normal path; `?` with the
+// lock held; `try_lock` while held; `Mutex.with`; a mutex of a linear
+// value taken back with `into_inner`; `deinit` of a disposable one; a
+// generic over the guarded type; atomics of every width the ops take, as
+// a generic instance too; `compare_exchange` loops.
+// expect-output:
+// bump: 1 2 3, then refused at 3
+// try_lock while held: None
+// with: 10
+// linear inside: ticket 8
+// generic: u8 5, u64 5
+// atomics: u8 255 -> 0, i64 -7, bool flipped, cas loop 16
+// fence: done
+import std.io
+import std.str.fmt
+import std.sync
+import std.sync.Atomic
+import std.sync.Mutex
+import std.sync.Ordering
+
+const Ticket = linear struct { id: u32 }
+
+const Full = enum { Limit }
+
+fn check(v: u32) Full!u32 {
+    if v >= 3 { return Err(Full.Limit) }
+    Ok(v + 1)
+}
+
+// `?` while the lock is held: the `errdefer` releases it on the error exit.
+fn bump(m: &Mutex(u32)) Full!u32 {
+    var g = m.lock()
+    errdefer g.unlock()
+    let p = g.get_mut()
+    let v = check(*p)?
+    *p = v
+    g.unlock()
+    Ok(v)
+}
+
+fn add_ten(x: &mut u32) u32 {
+    *x = *x +% 10
+    *x
+}
+
+fn guarded(comptime T: type, x: T) T {
+    let m = Mutex(T).init(x)
+    var g = m.lock()
+    let p = g.get_mut()
+    *p = *p +% 1
+    g.unlock()
+    m.into_inner()
+}
+
+fn cas_double(comptime T: type, a: &Atomic(T)) void {
+    var cur = a.load(.Relaxed)
+    loop {
+        match a.compare_exchange_weak(cur, cur *% 2, .AcqRel) {
+            Ok(_) => break,
+            Err(now) => { cur = now },
+        }
+    }
+}
+
+fn run(w: dyn io.Writer) !void {
+    let m = Mutex(u32).init(0)
+    errdefer m.deinit()
+    let a = bump(&m)?
+    let b = bump(&m)?
+    let c = bump(&m)?
+    let refused = match bump(&m) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+    let g = m.lock()
+    let held: []u8 = match m.try_lock() {
+        Some(g2) => {
+            g2.unlock()
+            "Some"
+        },
+        None => "None",
+    }
+    let at = *g.get()
+    g.unlock()
+    if refused { fmt("bump: {} {} {}, then refused at {}\n", a, b, c, at).write_to(w)? }
+    fmt("try_lock while held: {}\n", held).write_to(w)?
+    let m2 = Mutex(u32).init(0)
+    let ten = m2.with(u32, add_ten)
+    m2.deinit()
+    m.deinit()
+    fmt("with: {}\n", ten).write_to(w)?
+
+    let lm = Mutex(Ticket).init(Ticket { id: 7 })
+    var lg = lm.lock()
+    lg.get_mut().id = 8
+    lg.unlock()
+    let Ticket { id } = lm.into_inner()
+    fmt("linear inside: ticket {}\n", id).write_to(w)?
+
+    fmt("generic: u8 {}, u64 {}\n", guarded(u8, 4), guarded(u64, 4)).write_to(w)?
+
+    let a8 = Atomic(u8).init(255)
+    let before = a8.fetch_add(1, .SeqCst)
+    let after = a8.into_inner()
+    let ai = Atomic(i64).init(0 - 3)
+    let _ = ai.fetch_sub(4, .Relaxed)
+    let iv = ai.into_inner()
+    let ab = Atomic(bool).init(true)
+    let _ = ab.fetch_xor(true, .SeqCst)
+    let flipped: []u8 = if ab.into_inner() { "kept" } else { "flipped" }
+    let a16 = Atomic(u16).init(1)
+    cas_double(u16, &a16)
+    cas_double(u16, &a16)
+    cas_double(u16, &a16)
+    cas_double(u16, &a16)
+    let cas = a16.into_inner()
+    fmt(
+        "atomics: u8 {} -> {}, i64 {}, bool {}, cas loop {}\n",
+        before,
+        after,
+        iv,
+        flipped,
+        cas,
+    ).write_to(w)?
+    sync.fence(.Acquire)
+    sync.fence(.Release)
+    sync.fence(.SeqCst)
+    w.print("fence: done\n")?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

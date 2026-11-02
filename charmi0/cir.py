@@ -1003,6 +1003,10 @@ class Function:
     # every other function): a run-time root wherever tests are checked
     # (``callgraph.run_time_roots``).
     test_name: str = ""
+    # Phase 6d (decisions D-353): as ``hir.HFunction``'s fields.
+    thread_spawn: str = ""
+    thread_start: bool = False
+    thread_entries: list = field(default_factory=list)
 
     @property
     def entry(self) -> BasicBlock:

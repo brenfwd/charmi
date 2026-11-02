@@ -1,0 +1,1106 @@
+// std.sync: shared state between threads (spec 7.4, 7.5; phase 6d,
+// decisions D-354..D-358).  `Mutex(T)` and `RwLock(T)` guard a value,
+// `Atomic(T)` is a lock-free integer, `bool` or raw pointer, and
+// `Channel(T)` is a bounded multi-producer, single-consumer queue.  Every
+// type here is a linear owner (a copy of a locked mutex would mean nothing)
+// and `Sync` when its contents may be shared, so a `thread.Scope` lets
+// several threads borrow one.  Nothing here panics or poisons: std has no
+// panics, so a lock is never left held by a dying thread.
+//
+// The blocking types sleep on Linux futex words through std.sys's one
+// private `futex_wait` / `futex_wake` pair (D-356); Phase 6h gives macOS its
+// own pair there without changing a type here.  The values a lock guards
+// are reached through `&Self`: std writes them through raw pointers while
+// it holds the lock, and the compiler emits no `noalias` / `readonly` for
+// references (D-357), so that is defined.
+
+import std.collections.Deque
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.sys
+import std.testing
+import std.time.Duration
+
+// -- orderings and fences ---------------------------------------------------------
+
+/// The memory ordering of an atomic operation (C11's, without `consume`).
+pub const Ordering = enum { Relaxed, Acquire, Release, AcqRel, SeqCst }
+
+// The code the compiler's atomics take for `o` (D-354).
+fn code(o: Ordering) u8 {
+    match o {
+        .Relaxed => 0,
+        .Acquire => 1,
+        .Release => 2,
+        .AcqRel => 3,
+        .SeqCst => 4,
+    }
+}
+
+// The failure ordering of a compare-exchange whose success ordering is `o`:
+// no release part (D-354).
+fn fail_order(o: Ordering) Ordering {
+    match o {
+        .Release => .Relaxed,
+        .AcqRel => .Acquire,
+        _ => o,
+    }
+}
+
+/// A memory fence: `Acquire`, `Release`, `AcqRel` or `SeqCst` (a
+/// `Relaxed` fence orders nothing and is a compile error).
+pub fn fence(comptime order: Ordering) void {
+    comptime if order_is(order, .Relaxed) {
+        @compile_error("fence(.Relaxed) orders nothing; use Acquire, Release, AcqRel or SeqCst")
+    }
+    sys.atomic_fence(code(order))
+}
+
+// `o` is `p` (enums have no `==`).
+fn order_is(o: Ordering, p: Ordering) bool { (o as usize) == (p as usize) }
+
+// `T`'s kind is `k`.
+fn kind(comptime T: type, comptime k: TypeKind) bool {
+    (T.kind_of as usize) == (k as usize)
+}
+
+// -- Atomic(T) ----------------------------------------------------------------------
+
+// Whether `Atomic(T)` exists for `T` (D-354): an integer of up to 64 bits,
+// `bool` or a raw pointer (not `?*T`).
+fn atomic_ok(comptime T: type) bool {
+    comptime if kind(T, .Int) {
+        return T.BITS <= 64
+    }
+    comptime if kind(T, .Bool) { return true }
+    comptime if kind(T, .Pointer) {
+        comptime if T == *T.child or T == *mut T.child { return true }
+        return false
+    }
+    false
+}
+
+/// A `T` -- an integer of up to 64 bits, `bool` or a raw pointer -- read
+/// and written atomically.  Linear (a plain copy would race), with
+/// `into_inner` and `deinit`; `Send` and `Sync` for every such `T`.  Every
+/// operation takes its `comptime` `Ordering`; one that is invalid for the
+/// operation (a `Release` load, an `Acquire` store) is a compile error.
+/// `fetch_add` / `fetch_sub` wrap around (two's complement).
+pub fn Atomic(comptime T: type) type {
+    comptime if not atomic_ok(T) {
+        @compile_error(
+            "Atomic(T) takes an integer of up to 64 bits, bool or a raw pointer (*T, *mut T)",
+        )
+    }
+    return @send(true) @sync(true) linear struct {
+        v: T,
+
+        const Self = @This()
+
+        /// An atomic holds a plain value: it is disposable (4.8).
+        pub const DISPOSABLE: bool = true
+
+        /// An atomic holding `x`.
+        pub fn init(x: T) Self { Self { v: x } }
+
+        /// The value, consuming the atomic.
+        pub fn into_inner(self: Self) T {
+            let Self { v } = self
+            v
+        }
+
+        /// Releases the atomic (it owns nothing).
+        pub fn deinit(self: Self) void {
+            let Self { v: _ } = self
+        }
+
+        fn cell(self: &Self) *mut T {
+            // SAFETY: the cell is this atomic's own `T`, which every thread
+            // reaches only through these atomic operations.
+            unsafe { @bit_cast(*mut T, &self.v as *T) }
+        }
+
+        /// The value (`Relaxed`, `Acquire` or `SeqCst`).
+        pub fn load(self: &Self, comptime order: Ordering) T {
+            comptime if order_is(order, .Release) or order_is(order, .AcqRel) {
+                @compile_error("an atomic load cannot be Release or AcqRel")
+            }
+            // SAFETY: `cell` is valid and aligned (see `cell`).
+            unsafe { sys.atomic_load(T, self.cell(), code(order)) }
+        }
+
+        /// Stores `x` (`Relaxed`, `Release` or `SeqCst`).
+        pub fn store(self: &Self, x: T, comptime order: Ordering) void {
+            comptime if order_is(order, .Acquire) or order_is(order, .AcqRel) {
+                @compile_error("an atomic store cannot be Acquire or AcqRel")
+            }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_store(T, self.cell(), x, code(order)) }
+        }
+
+        /// Stores `x` and returns the value before.
+        pub fn swap(self: &Self, x: T, comptime order: Ordering) T {
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_swap(T, self.cell(), x, code(order)) }
+        }
+
+        /// Stores `new` if the value is `current`: `Ok(current)` then,
+        /// else `Err(the value)`.  The failure ordering is `order` without
+        /// its release part.
+        pub fn compare_exchange(self: &Self, current: T, new: T, comptime order: Ordering) T!T {
+            // SAFETY: as in `load`.
+            let old = unsafe {
+                sys.atomic_cmpxchg(
+                    T,
+                    self.cell(),
+                    current,
+                    new,
+                    code(order),
+                    code(fail_order(order)),
+                )
+            }
+            if old == current { return Ok(old) }
+            Err(old)
+        }
+
+        /// `compare_exchange` that may fail spuriously (for retry loops; in
+        /// charmi0 it never does, D-354).
+        pub fn compare_exchange_weak(
+            self: &Self,
+            current: T,
+            new: T,
+            comptime order: Ordering,
+        ) T!T {
+            // SAFETY: as in `load`.
+            let old = unsafe {
+                sys.atomic_cmpxchg_weak(
+                    T,
+                    self.cell(),
+                    current,
+                    new,
+                    code(order),
+                    code(fail_order(order)),
+                )
+            }
+            if old == current { return Ok(old) }
+            Err(old)
+        }
+
+        /// Adds `x` (wrapping) and returns the value before.  Integers only.
+        pub fn fetch_add(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if not kind(T, .Int) { @compile_error("fetch_add needs an integer Atomic") }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_add(T, self.cell(), x, code(order)) }
+        }
+
+        /// Subtracts `x` (wrapping) and returns the value before.
+        pub fn fetch_sub(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if not kind(T, .Int) { @compile_error("fetch_sub needs an integer Atomic") }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_sub(T, self.cell(), x, code(order)) }
+        }
+
+        /// Bitwise and with `x`; the value before.  Integers and `bool`.
+        pub fn fetch_and(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if kind(T, .Pointer) {
+                @compile_error("fetch_and needs an integer or bool Atomic")
+            }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_and(T, self.cell(), x, code(order)) }
+        }
+
+        /// Bitwise or with `x`; the value before.
+        pub fn fetch_or(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if kind(T, .Pointer) {
+                @compile_error("fetch_or needs an integer or bool Atomic")
+            }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_or(T, self.cell(), x, code(order)) }
+        }
+
+        /// Bitwise exclusive or with `x`; the value before.
+        pub fn fetch_xor(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if kind(T, .Pointer) {
+                @compile_error("fetch_xor needs an integer or bool Atomic")
+            }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_xor(T, self.cell(), x, code(order)) }
+        }
+
+        /// The larger of the value and `x` (by `T`'s signedness); the
+        /// value before.  Integers only.
+        pub fn fetch_max(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if not kind(T, .Int) { @compile_error("fetch_max needs an integer Atomic") }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_max(T, self.cell(), x, code(order)) }
+        }
+
+        /// The smaller of the value and `x`; the value before.
+        pub fn fetch_min(self: &Self, x: T, comptime order: Ordering) T {
+            comptime if not kind(T, .Int) { @compile_error("fetch_min needs an integer Atomic") }
+            // SAFETY: as in `load`.
+            unsafe { sys.atomic_min(T, self.cell(), x, code(order)) }
+        }
+    }
+}
+
+// -- Mutex(T) -------------------------------------------------------------------------
+
+/// A `T` behind a lock.  A linear owner, movable (the lock is one futex
+/// word; no init call); `init(x)`, `into_inner(self)`, and `deinit()` for a
+/// disposable `T`.  `lock()` waits for the lock and returns a guard,
+/// `try_lock()` does not wait.  `Sync` iff `T` is `Send`: one thread at a
+/// time reaches the `T`.  No poisoning: std has no panics.
+pub fn Mutex(comptime T: type) type {
+    return @send(T.send) @sync(T.send) linear struct {
+        state: u32,
+        value: T,
+
+        const Self = @This()
+
+        /// A mutex of a disposable `T` is disposable.
+        pub const DISPOSABLE: bool = mem.disposable(T)
+
+        /// An unlocked mutex holding `x`.
+        pub fn init(x: T) Self { Self { state: 0, value: x } }
+
+        /// The value, consuming the mutex.  No guard can be alive: a guard
+        /// borrows the mutex.
+        pub fn into_inner(self: Self) T {
+            let Self { state: _, value } = self
+            value
+        }
+
+        /// Destroys the value (`mem.dispose`).
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Mutex(T).deinit() would discard a linear T; use into_inner()")
+            }
+            mem.dispose(T, self.into_inner())
+        }
+
+        fn word(self: &Self) *mut u32 {
+            // SAFETY: the lock word of this mutex, used only atomically.
+            unsafe { @bit_cast(*mut u32, &self.state as *u32) }
+        }
+
+        fn cell(self: &Self) *mut T {
+            // SAFETY: the value, written only through a guard holding the lock.
+            unsafe { @bit_cast(*mut T, &self.value as *T) }
+        }
+
+        /// Waits until the lock is free and takes it.  Release it with
+        /// `g.unlock()` (`defer g.unlock()` is not possible: a guard is
+        /// linear; write the unlock on every path, or use `with`).
+        pub fn lock(self: &Self) MutexGuard(T) {
+            // SAFETY: `word` is this mutex's lock word.
+            unsafe { sys.lock_word(self.word()) }
+            MutexGuard(T) { m: self, v: self.cell() }
+        }
+
+        /// The lock if it is free now, else `None`.
+        pub fn try_lock(self: &Self) ?MutexGuard(T) {
+            // SAFETY: `word` is this mutex's lock word.
+            if unsafe { sys.try_lock_word(self.word()) } {
+                return Some(MutexGuard(T) { m: self, v: self.cell() })
+            }
+            None
+        }
+
+        /// Runs `f` on the value with the lock held, and returns its result.
+        /// `R` may not hold a reference: it would outlive the lock (D-357).
+        pub fn with(self: &Self, comptime R: type, f: fn(&mut T) R) R {
+            comptime if R.view or kind(R, .Ref) or kind(R, .Slice) {
+                @compile_error("Mutex(T).with: a result holding a reference would outlive the lock")
+            }
+            var g = self.lock()
+            let r = f(g.get_mut())
+            g.unlock()
+            r
+        }
+    }
+}
+
+/// The lock of a `Mutex(T)`: a linear view of the mutex, released by
+/// `unlock(self)`.  `get` / `get_mut` reach the value while it lives.
+pub fn MutexGuard(comptime T: type) type {
+    return linear struct {
+        m: &Mutex(T),
+        // The value, reached only through `get` / `get_mut`.  A raw pointer
+        // on purpose: a reference derived from the guard then borrows the
+        // guard itself (D-099's `may_own`), so it cannot outlive `unlock`
+        // and two `get_mut` results cannot coexist (D-357).
+        v: *mut T,
+
+        const Self = @This()
+
+        /// The guarded value; the result borrows the guard.
+        pub fn get(self: &Self) &T {
+            // SAFETY: `v` points to the value of `m`, which the guard
+            // borrows; the guard holds the lock until `unlock`.
+            unsafe { &*self.v }
+        }
+
+        /// The guarded value, mutably: this guard holds the lock.
+        pub fn get_mut(self: &mut Self) &mut T {
+            // SAFETY: the guard holds the lock, so no other thread reaches
+            // the value until `unlock`, and the result borrows the guard.
+            unsafe { &mut *self.v }
+        }
+
+        /// Releases the lock.
+        pub fn unlock(self: Self) void {
+            let Self { m, v: _ } = self
+            // SAFETY: this guard holds the lock of `m`.
+            unsafe { sys.unlock_word(m.word()) }
+        }
+    }
+}
+
+// -- RwLock(T) -----------------------------------------------------------------------
+
+// The state word of an `RwLock` (D-358): the number of readers in the low
+// 30 bits, a writer holding the lock, and writers waiting (new readers wait
+// then: writer-preferring).
+const READERS: u32 = 0x3fffffff
+const WRITER: u32 = 0x40000000
+const WAITING: u32 = 0x80000000
+
+/// A `T` many threads may read at once, or one may write.  Writer-
+/// preferring: while a writer waits, new readers wait too.  A linear owner
+/// like `Mutex`; `read()` / `write()` return guards released by `unlock()`.
+/// `Sync` iff `T` is `Send` and `Sync`.
+pub fn RwLock(comptime T: type) type {
+    return @send(T.send) @sync(T.send and T.sync) linear struct {
+        state: u32,
+        value: T,
+
+        const Self = @This()
+
+        /// An `RwLock` of a disposable `T` is disposable.
+        pub const DISPOSABLE: bool = mem.disposable(T)
+
+        /// An unlocked lock holding `x`.
+        pub fn init(x: T) Self { Self { state: 0, value: x } }
+
+        /// The value, consuming the lock.
+        pub fn into_inner(self: Self) T {
+            let Self { state: _, value } = self
+            value
+        }
+
+        /// Destroys the value (`mem.dispose`).
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("RwLock(T).deinit() would discard a linear T; use into_inner()")
+            }
+            mem.dispose(T, self.into_inner())
+        }
+
+        fn word(self: &Self) *mut u32 {
+            // SAFETY: the state word of this lock, used only atomically.
+            unsafe { @bit_cast(*mut u32, &self.state as *u32) }
+        }
+
+        fn cell(self: &Self) *mut T {
+            // SAFETY: the value, written only through a write guard.
+            unsafe { @bit_cast(*mut T, &self.value as *T) }
+        }
+
+        /// Waits until no writer holds or waits for the lock, then reads.
+        pub fn read(self: &Self) ReadGuard(T) {
+            let w = self.word()
+            loop {
+                // SAFETY: `w` is this lock's state word.
+                let s = unsafe { sys.atomic_load(u32, w, sys.ACQUIRE) }
+                if s & (WRITER | WAITING) == 0 and s & READERS < READERS - 1 {
+                    // SAFETY: as above.
+                    if unsafe { sys.atomic_cmpxchg(u32, w, s, s +% 1, sys.ACQUIRE, sys.RELAXED) } ==
+                        s {
+                        return ReadGuard(T) { l: self, v: self.cell() }
+                    }
+                } else if s & READERS >= READERS - 1 {
+                    sys.yield_now()
+                } else {
+                    // SAFETY: as above.
+                    let _ = unsafe { sys.futex_wait(w, s, 0 - 1) }
+                }
+            }
+        }
+
+        /// Waits until no thread reads or writes, then writes.
+        pub fn write(self: &Self) WriteGuard(T) {
+            let w = self.word()
+            loop {
+                // SAFETY: `w` is this lock's state word.
+                let s = unsafe { sys.atomic_load(u32, w, sys.ACQUIRE) }
+                if s & (READERS | WRITER) == 0 {
+                    // SAFETY: as above.
+                    if unsafe {
+                        sys.atomic_cmpxchg(u32, w, s, s | WRITER, sys.ACQUIRE, sys.RELAXED)
+                    } ==
+                        s {
+                        return WriteGuard(T) { l: self, v: self.cell() }
+                    }
+                } else if s & WAITING == 0 {
+                    // SAFETY: as above.
+                    let _ = unsafe {
+                        sys.atomic_cmpxchg(u32, w, s, s | WAITING, sys.RELAXED, sys.RELAXED)
+                    }
+                } else {
+                    // SAFETY: as above.
+                    let _ = unsafe { sys.futex_wait(w, s, 0 - 1) }
+                }
+            }
+        }
+
+        /// A read guard if no writer holds or waits for the lock now.
+        pub fn try_read(self: &Self) ?ReadGuard(T) {
+            let w = self.word()
+            // SAFETY: `w` is this lock's state word.
+            let s = unsafe { sys.atomic_load(u32, w, sys.ACQUIRE) }
+            if s & (WRITER | WAITING) != 0 or s & READERS >= READERS - 1 { return None }
+            // SAFETY: as above.
+            if unsafe { sys.atomic_cmpxchg(u32, w, s, s +% 1, sys.ACQUIRE, sys.RELAXED) } == s {
+                return Some(ReadGuard(T) { l: self, v: self.cell() })
+            }
+            None
+        }
+
+        /// A write guard if no thread holds the lock now.
+        pub fn try_write(self: &Self) ?WriteGuard(T) {
+            let w = self.word()
+            // SAFETY: `w` is this lock's state word.
+            let s = unsafe { sys.atomic_load(u32, w, sys.ACQUIRE) }
+            if s & (READERS | WRITER) != 0 { return None }
+            // SAFETY: as above.
+            if unsafe { sys.atomic_cmpxchg(u32, w, s, s | WRITER, sys.ACQUIRE, sys.RELAXED) } == s {
+                return Some(WriteGuard(T) { l: self, v: self.cell() })
+            }
+            None
+        }
+    }
+}
+
+/// A shared lock of an `RwLock(T)`: a linear view, released by `unlock`.
+pub fn ReadGuard(comptime T: type) type {
+    return linear struct {
+        l: &RwLock(T),
+        // The value; a raw pointer so references from the guard borrow
+        // the guard (as in `MutexGuard`, D-357).
+        v: *mut T,
+
+        const Self = @This()
+
+        /// The value; the result borrows the guard.
+        pub fn get(self: &Self) &T {
+            // SAFETY: `v` points to the value of `l`, which the guard
+            // borrows; the guard holds its lock until `unlock`.
+            unsafe { &*self.v }
+        }
+
+        /// Releases the read lock; the last reader wakes the waiting writers.
+        pub fn unlock(self: Self) void {
+            let Self { l, v: _ } = self
+            let w = l.word()
+            // SAFETY: this guard holds one read lock of `l`.
+            unsafe {
+                let s = sys.atomic_sub(u32, w, 1, sys.RELEASE)
+                if (s -% 1) & READERS == 0 and s & WAITING != 0 { sys.futex_wake(w, 2147483647) }
+            }
+        }
+    }
+}
+
+/// The exclusive lock of an `RwLock(T)`: a linear view, released by `unlock`.
+pub fn WriteGuard(comptime T: type) type {
+    return linear struct {
+        l: &RwLock(T),
+        // The value; a raw pointer so references from the guard borrow
+        // the guard (as in `MutexGuard`, D-357).
+        v: *mut T,
+
+        const Self = @This()
+
+        /// The value; the result borrows the guard.
+        pub fn get(self: &Self) &T {
+            // SAFETY: `v` points to the value of `l`, which the guard
+            // borrows; the guard holds its lock until `unlock`.
+            unsafe { &*self.v }
+        }
+
+        /// The value, mutably: this guard holds the lock alone.
+        pub fn get_mut(self: &mut Self) &mut T {
+            // SAFETY: the write lock excludes every other thread until
+            // `unlock`; the result borrows the guard.
+            unsafe { &mut *self.v }
+        }
+
+        /// Releases the write lock and wakes every waiting thread.
+        pub fn unlock(self: Self) void {
+            let Self { l, v: _ } = self
+            let w = l.word()
+            // SAFETY: this guard holds the write lock of `l`.
+            unsafe {
+                let _ = sys.atomic_swap(u32, w, 0, sys.RELEASE)
+                sys.futex_wake(w, 2147483647)
+            }
+        }
+    }
+}
+
+// -- Channel(T) -----------------------------------------------------------------------
+
+/// Why a send failed; the value comes back with it (4.7).
+pub const SendError = enum {
+    /// The channel was sealed or its receiver closed.
+    Closed,
+    /// The channel is full (`try_send`).
+    Full,
+    /// The time ran out (`send_timeout`).
+    Timeout,
+}
+
+/// Why a receive failed.
+pub const RecvError = enum {
+    /// The channel was sealed and is empty: no value will come.
+    Closed,
+    /// The channel is empty now (`try_recv`).
+    Empty,
+    /// The time ran out (`recv_timeout`).
+    Timeout,
+}
+
+// Nanoseconds of `d`, saturated to `i64.MAX`.
+fn nanos_of(d: Duration) i64 {
+    let n = d.as_nanos()
+    if n > 9223372036854775807 { return 9223372036854775807 }
+    n.truncate(i64)
+}
+
+// The monotonic clock in nanoseconds.
+fn now_ns() i64 {
+    let (s, ns) = sys.clock_now(sys.CLOCK_MONOTONIC)
+    s.saturating_mul(1000000000).saturating_add(ns)
+}
+
+/// A bounded multi-producer, single-consumer queue of up to `cap` values.
+/// A linear owner storing its allocator in `pub alloc` (allocated once, at
+/// `init`).  `sender()` hands out free, copyable `Sender` views (any number,
+/// on any thread); `receiver()` the one linear `Receiver` (later calls give
+/// `None`).  A `Sender` and the `Receiver` borrow the channel, so threads
+/// sharing it run in a `thread.Scope` (or the channel is boxed).
+/// `seal()` (on a sender or the channel) ends sending: the receiver gets the
+/// values left, then `Closed`; `Receiver.close()` ends receiving: every send
+/// hands its value back with `Closed`.  `deinit()` disposes the values left
+/// (disposable `T`), else `drain()` hands them out.  `Send` / `Sync` iff `T`
+/// is `Send`.
+pub fn Channel(comptime T: type) type {
+    return @send(T.send) @sync(T.send) linear struct {
+        lock: u32,
+        // Bumped (under the lock) when a value arrives or sending ends, and
+        // when room appears or receiving ends: the futex words waiters
+        // sleep on.
+        items_seq: u32,
+        space_seq: u32,
+        sealed: bool,
+        closed: bool,
+        taken: bool,
+        cap: usize,
+        q: Deque(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        /// A channel of disposable values is disposable.
+        pub const DISPOSABLE: bool = mem.disposable(T)
+
+        /// A channel of room for `cap` values (at least 1), allocated now.
+        pub fn init(alloc: Allocator, cap: usize) AllocError!Self {
+            var n = cap
+            if n == 0 { n = 1 }
+            let q = Deque(T).with_capacity(alloc, n)?
+            Ok(Self {
+                lock: 0,
+                items_seq: 0,
+                space_seq: 0,
+                sealed: false,
+                closed: false,
+                taken: false,
+                cap: n,
+                q: q,
+                alloc: alloc
+            })
+        }
+
+        /// A sender (free and copyable).
+        pub fn sender(self: &Self) Sender(T) { Sender(T) { ch: self } }
+
+        /// The receiver, the first time; `None` after.
+        pub fn receiver(self: &Self) ?Receiver(T) {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            let first = not st.taken
+            st.taken = true
+            self.leave()
+            if first { return Some(Receiver(T) { ch: self }) }
+            None
+        }
+
+        /// Ends sending: later sends hand their value back with `Closed`;
+        /// the receiver gets the values left, then `Closed`.
+        pub fn seal(self: &Self) void {
+            self.enter()
+            // SAFETY: under the lock.
+            unsafe {
+                let st = self.state()
+                st.sealed = true
+                st.items_seq = st.items_seq +% 1
+            }
+            self.leave()
+            // SAFETY: the channel's own futex word.
+            unsafe { sys.futex_wake(self.word_items(), 2147483647) }
+        }
+
+        /// The number of values waiting now.
+        pub fn len(self: &Self) usize {
+            self.enter()
+            // SAFETY: under the lock.
+            let n = unsafe { self.state() }.q.len()
+            self.leave()
+            n
+        }
+
+        /// Destroys the values left and frees the storage.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Channel(T).deinit() would discard linear values; drain() the channel",
+                )
+            }
+            let Self {
+                lock: _,
+                items_seq: _,
+                space_seq: _,
+                sealed: _,
+                closed: _,
+                taken: _,
+                cap: _,
+                q,
+                alloc: _,
+            } = self
+            q.deinit()
+        }
+
+        /// The values left, front to back, as a `Deque(T)` drain.
+        pub fn drain(self: Self) Deque(T).Drain {
+            let Self {
+                lock: _,
+                items_seq: _,
+                space_seq: _,
+                sealed: _,
+                closed: _,
+                taken: _,
+                cap: _,
+                q,
+                alloc: _,
+            } = self
+            q.drain()
+        }
+
+        // The mutable state; only under the lock.
+        // SAFETY: the caller holds the lock (or owns the channel)
+        unsafe fn state(self: &Self) &mut Self {
+            // SAFETY: the caller's guarantee: no other thread touches the
+            // fields until it unlocks.
+            unsafe { &mut *@bit_cast(*mut Self, self as *Self) }
+        }
+
+        fn word_lock(self: &Self) *mut u32 {
+            // SAFETY: the lock word, used only atomically.
+            unsafe { @bit_cast(*mut u32, &self.lock as *u32) }
+        }
+
+        fn word_items(self: &Self) *mut u32 {
+            // SAFETY: a futex word, read atomically by the kernel.
+            unsafe { @bit_cast(*mut u32, &self.items_seq as *u32) }
+        }
+
+        fn word_space(self: &Self) *mut u32 {
+            // SAFETY: as for `word_items`.
+            unsafe { @bit_cast(*mut u32, &self.space_seq as *u32) }
+        }
+
+        fn enter(self: &Self) void {
+            // SAFETY: the channel's lock word.
+            unsafe { sys.lock_word(self.word_lock()) }
+        }
+
+        fn leave(self: &Self) void {
+            // SAFETY: the calling thread holds the lock.
+            unsafe { sys.unlock_word(self.word_lock()) }
+        }
+
+        // One attempt to send `x`: Ok, or the value back with why it failed
+        // and the room sequence number to wait on when it was full.
+        fn attempt(self: &Self, x: T) (SendError, T, u32)!void {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            if st.sealed or st.closed {
+                self.leave()
+                return Err((SendError.Closed, x, 0))
+            }
+            if st.q.len() >= st.cap {
+                let seq = st.space_seq
+                self.leave()
+                return Err((SendError.Full, x, seq))
+            }
+            match st.q.try_push_back(x) {
+                Ok(_) => {},
+                Err((_, back)) => {
+                    // Impossible: `init` reserved `cap` values.
+                    self.leave()
+                    return Err((SendError.Full, back, 0))
+                },
+            }
+            st.items_seq = st.items_seq +% 1
+            self.leave()
+            // SAFETY: the channel's own futex word.
+            unsafe { sys.futex_wake(self.word_items(), 1) }
+            Ok({})
+        }
+
+        // Sends, waiting for room until `deadline` (nanoseconds of the
+        // monotonic clock; negative: no deadline).
+        fn send_until(self: &Self, x: T, deadline: i64) (SendError, T)!void {
+            var v = x
+            loop {
+                match self.attempt(v) {
+                    Ok(_) => return Ok({}),
+                    Err((e, back, seq)) => {
+                        match e {
+                            .Full => {},
+                            _ => return Err((e, back)),
+                        }
+                        var wait: i64 = 0 - 1
+                        if deadline >= 0 {
+                            wait = deadline.saturating_sub(now_ns())
+                            if wait <= 0 { return Err((SendError.Timeout, back)) }
+                        }
+                        // SAFETY: the channel's own futex word.
+                        let _ = unsafe { sys.futex_wait(self.word_space(), seq, wait) }
+                        v = back
+                    },
+                }
+            }
+        }
+
+        // One attempt to receive: the value, or why not and the arrival
+        // sequence number to wait on.
+        fn take(self: &Self) (RecvError, u32)!T {
+            self.enter()
+            // SAFETY: under the lock.
+            let st = unsafe { self.state() }
+            match st.q.pop_front() {
+                Some(x) => {
+                    st.space_seq = st.space_seq +% 1
+                    self.leave()
+                    // SAFETY: the channel's own futex word.
+                    unsafe { sys.futex_wake(self.word_space(), 1) }
+                    return Ok(x)
+                },
+                None => {},
+            }
+            let sealed = st.sealed
+            let seq = st.items_seq
+            self.leave()
+            if sealed { return Err((RecvError.Closed, seq)) }
+            Err((RecvError.Empty, seq))
+        }
+
+        fn recv_until(self: &Self, deadline: i64) RecvError!T {
+            loop {
+                match self.take() {
+                    Ok(x) => return Ok(x),
+                    Err((e, seq)) => {
+                        match e {
+                            .Empty => {},
+                            _ => return Err(e),
+                        }
+                        var wait: i64 = 0 - 1
+                        if deadline >= 0 {
+                            wait = deadline.saturating_sub(now_ns())
+                            if wait <= 0 { return Err(RecvError.Timeout) }
+                        }
+                        // SAFETY: the channel's own futex word.
+                        let _ = unsafe { sys.futex_wait(self.word_items(), seq, wait) }
+                    },
+                }
+            }
+        }
+
+        fn close_receiving(self: &Self) void {
+            self.enter()
+            // SAFETY: under the lock.
+            unsafe {
+                let st = self.state()
+                st.closed = true
+                st.space_seq = st.space_seq +% 1
+            }
+            self.leave()
+            // SAFETY: the channel's own futex word.
+            unsafe { sys.futex_wake(self.word_space(), 2147483647) }
+        }
+    }
+}
+
+/// A sending end of a `Channel(T)`: a free, copyable view.
+pub fn Sender(comptime T: type) type {
+    return struct {
+        ch: &Channel(T),
+
+        const Self = @This()
+
+        /// Sends `x`, waiting while the channel is full; `x` comes back
+        /// with `Closed` once the channel is sealed or its receiver closed.
+        pub fn send(self: &Self, x: T) (SendError, T)!void { self.ch.send_until(x, 0 - 1) }
+
+        /// Sends `x` if there is room now (`Full` otherwise).
+        pub fn try_send(self: &Self, x: T) (SendError, T)!void {
+            match self.ch.attempt(x) {
+                Ok(_) => Ok({}),
+                Err((e, back, _)) => Err((e, back)),
+            }
+        }
+
+        /// Sends `x`, waiting at most `d` for room (`Timeout` then).
+        pub fn send_timeout(self: &Self, x: T, d: Duration) (SendError, T)!void {
+            self.ch.send_until(x, now_ns().saturating_add(nanos_of(d)))
+        }
+
+        /// Ends sending (as `Channel.seal`).
+        pub fn seal(self: &Self) void { self.ch.seal() }
+    }
+}
+
+/// The receiving end of a `Channel(T)`: linear, one per channel.
+pub fn Receiver(comptime T: type) type {
+    return linear struct {
+        ch: &Channel(T),
+
+        const Self = @This()
+
+        /// The next value, waiting for one; `Closed` once the channel is
+        /// sealed and empty.
+        pub fn recv(self: &mut Self) RecvError!T { self.ch.recv_until(0 - 1) }
+
+        /// The next value if one is waiting (`Empty` otherwise).
+        pub fn try_recv(self: &mut Self) RecvError!T {
+            match self.ch.take() {
+                Ok(x) => Ok(x),
+                Err((e, _)) => Err(e),
+            }
+        }
+
+        /// The next value, waiting at most `d` (`Timeout` then).
+        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T {
+            self.ch.recv_until(now_ns().saturating_add(nanos_of(d)))
+        }
+
+        /// Ends sending (as `Channel.seal`).
+        pub fn seal(self: &Self) void { self.ch.seal() }
+
+        /// Ends receiving: every later send hands its value back.
+        pub fn close(self: Self) void {
+            let Self { ch } = self
+            ch.close_receiving()
+        }
+    }
+}
+
+// -- tests ------------------------------------------------------------------------------
+
+test "atomic integers" {
+    let a = Atomic(u32).init(5)
+    errdefer a.deinit()
+    testing.expect(a.fetch_add(3, .SeqCst) == 5)?
+    testing.expect(a.load(.Acquire) == 8)?
+    testing.expect(a.fetch_sub(10, .Relaxed) == 8)?
+    testing.expect(a.load(.Relaxed) == 4294967294)?  // wrapped
+    a.store(7, .Release)
+    testing.expect(a.swap(9, .AcqRel) == 7)?
+    match a.compare_exchange(9, 1, .SeqCst) {
+        Ok(v) => testing.expect(v == 9)?,
+        Err(_) => return Err(testing.fail("compare_exchange")),
+    }
+    match a.compare_exchange(9, 2, .SeqCst) {
+        Ok(_) => return Err(testing.fail("compare_exchange")),
+        Err(v) => testing.expect(v == 1)?,
+    }
+    testing.expect(a.fetch_or(6, .SeqCst) == 1)?
+    testing.expect(a.fetch_and(3, .SeqCst) == 7)?
+    testing.expect(a.fetch_xor(1, .SeqCst) == 3)?
+    testing.expect(a.fetch_max(10, .SeqCst) == 2)?
+    testing.expect(a.fetch_min(4, .SeqCst) == 10)?
+    testing.expect(a.into_inner() == 4)?
+    let s = Atomic(i8).init(0 - 3)
+    errdefer s.deinit()
+    testing.expect(s.fetch_max(0 - 5, .SeqCst) == 0 - 3)?
+    testing.expect(s.fetch_min(0 - 5, .SeqCst) == 0 - 3)?
+    testing.expect(s.into_inner() == 0 - 5)?
+    fence(.SeqCst)
+}
+
+test "atomic bool and pointer" {
+    let b = Atomic(bool).init(false)
+    errdefer b.deinit()
+    testing.expect(not b.swap(true, .SeqCst))?
+    testing.expect(b.fetch_xor(true, .SeqCst))?
+    testing.expect(not b.load(.SeqCst))?
+    b.deinit()
+    var x: u32 = 1
+    var y: u32 = 2
+    // SAFETY: reading the addresses of two locals.
+    let px = unsafe { &mut x as *mut u32 }
+    // SAFETY: as above.
+    let py = unsafe { &mut y as *mut u32 }
+    let p = Atomic(*mut u32).init(px)
+    errdefer p.deinit()
+    testing.expect(p.compare_exchange(px, py, .SeqCst).is_ok())?
+    testing.expect(p.load(.SeqCst) == py)?
+    let _ = p.into_inner()
+}
+
+test "mutex and rwlock on one thread" {
+    let m = Mutex(u32).init(1)
+    errdefer m.deinit()
+    var g = m.lock()
+    let p = g.get_mut()
+    *p = *p +% 1
+    match m.try_lock() {
+        Some(g2) => {
+            g2.unlock()
+            g.unlock()
+            return Err(testing.fail("locked twice"))
+        },
+        None => {},
+    }
+    g.unlock()
+    match m.try_lock() {
+        Some(g2) => g2.unlock(),
+        None => return Err(testing.fail("try_lock")),
+    }
+    testing.expect(m.into_inner() == 2)?
+    let l = RwLock(u32).init(3)
+    errdefer l.deinit()
+    let r1 = l.read()
+    errdefer r1.unlock()
+    let r2 = l.read()
+    errdefer r2.unlock()
+    testing.expect(*r1.get() +% *r2.get() == 6)?
+    match l.try_write() {
+        Some(w0) => {
+            w0.unlock()
+            r1.unlock()
+            r2.unlock()
+            return Err(testing.fail("write while read"))
+        },
+        None => {},
+    }
+    r1.unlock()
+    r2.unlock()
+    var w = l.write()
+    *w.get_mut() = 4
+    match l.try_read() {
+        Some(r3) => {
+            r3.unlock()
+            w.unlock()
+            return Err(testing.fail("read while written"))
+        },
+        None => {},
+    }
+    w.unlock()
+    testing.expect(l.into_inner() == 4)?
+}
+
+fn recv_error(r: RecvError!u32) u32 {
+    match r {
+        Ok(_) => 9,
+        Err(e) => match e {
+            .Closed => 0,
+            .Empty => 1,
+            .Timeout => 2,
+        },
+    }
+}
+
+fn send_error(r: (SendError, u32)!void) u32 {
+    match r {
+        Ok(_) => 9,
+        Err((e, _)) => match e {
+            .Closed => 0,
+            .Full => 1,
+            .Timeout => 2,
+        },
+    }
+}
+
+test "channel on one thread" {
+    var ch = Channel(u32).init(heap.page(), 2)?
+    errdefer ch.deinit()
+    let tx = ch.sender()
+    testing.expect(send_error(tx.send(1)) == 9)?
+    testing.expect(send_error(tx.try_send(2)) == 9)?
+    match tx.try_send(3) {
+        Ok(_) => {},
+        Err((e, v)) => testing.expect(send_error(Err((e, v))) == 1 and v == 3)?,
+    }
+    var rx = match ch.receiver() {
+        Some(r) => r,
+        None => {
+            ch.deinit()
+            return Err(testing.fail("receiver"))
+        },
+    }
+    errdefer rx.close()
+    match ch.receiver() {
+        Some(r2) => r2.close(),
+        None => {},
+    }
+    testing.expect(recv_error(rx.recv()) == 9)?
+    testing.expect(recv_error(rx.try_recv()) == 9)?
+    testing.expect(recv_error(rx.try_recv()) == 1)?
+    testing.expect(recv_error(rx.recv_timeout(Duration.from_millis(1))) == 2)?
+    testing.expect(send_error(tx.send(4)) == 9)?
+    tx.seal()
+    testing.expect(send_error(tx.send(5)) == 0)?
+    testing.expect(recv_error(rx.recv()) == 9)?
+    testing.expect(recv_error(rx.recv()) == 0)?
+    rx.close()
+    ch.deinit()
+}
+
+// The compiler's atomics at compile time: exact, single-threaded (D-354).
+fn ct_atomics() u32 {
+    var x: u32 = 5
+    let p = &mut x as *mut u32
+    // SAFETY: `p` is the address of the local `x`, used by one thread.
+    unsafe {
+        let a = sys.atomic_add(u32, p, 3, sys.SEQ_CST)
+        let b = sys.atomic_swap(u32, p, 10, sys.SEQ_CST)
+        let c = sys.atomic_cmpxchg(u32, p, 10, 1, sys.SEQ_CST, sys.RELAXED)
+        let d = sys.atomic_sub(u32, p, 2, sys.RELAXED)
+        sys.atomic_fence(sys.SEQ_CST)
+        a *% 1000000 +% b *% 10000 +% c *% 100 +% d *% 10 +% sys.atomic_load(u32, p, sys.ACQUIRE)
+    }
+}
+
+test "atomics at compile time" {
+    const V = ct_atomics()
+    // Old values 5, 8, 10, 1; then 1 - 2 wraps to 4294967295 (the sum wraps too).
+    testing.expect(V == 5081009)?
+}

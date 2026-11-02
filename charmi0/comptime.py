@@ -674,6 +674,18 @@ COMPTIME_BUILTINS = ("comptime_alloc", "comptime_free", "comptime_slice", "set_e
 STACK_EXHAUSTED = "StackExhausted"
 
 
+
+def ct_equal(a: object, b: object) -> bool:
+    """Equality of two scalar comptime values (an integer, a `bool`, a raw
+    pointer) for a compare-exchange (phase 6d)."""
+    if isinstance(a, VPtr) and isinstance(b, VPtr):
+        return a.obj is b.obj and a.path == b.path and a.index == b.index
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    return False
+
 class Evaluator:
     """One top-level evaluation (spec 6.1): its quota, memory bound and
     frames.  ``host`` is sema's ``Checker``, which provides function bodies
@@ -2592,8 +2604,74 @@ class Evaluator:
             return MF.fold_float(e.name, vals, fty.bits)
         if e.name in CT_ARCH_NAMES:
             return self.ev_arch_intrinsic(e)
+        if e.name.startswith("atomic."):
+            return self.ev_atomic(e)
         return self.fail("C008", f"`{e.name}` is a run-time operation; it cannot be evaluated at compile time",
                          e.span, "not evaluable at compile time")
+
+    def ev_atomic(self, e: hir.HIntrinsicCall) -> object:
+        """std.sync's atomics at compile time (phase 6d, decisions D-354):
+        exact and single-threaded -- a read-modify-write of the cell the
+        pointer reaches (C009 for a bad pointer, as for `p.read()`); the
+        ordering means nothing here, and a fence does nothing."""
+        vals: list = []
+        for a in e.args:
+            v = self.eval(a)
+            if self.flow != FLOW_NONE:
+                return VOID
+            vals.append(v)
+        if e.name == "atomic.fence":
+            return VOID
+        p = vals[0]
+        if not isinstance(p, VPtr):
+            return self.fail("C008", "this atomic operation needs a pointer known at compile time", e.span,
+                             "not evaluable at compile time")
+        loc = self.ptr_place(p, e.span)
+        if loc is None:
+            return VOID
+        old = self.read(loc[0], loc[1], e.span)
+        if self.flow != FLOW_NONE or old is None:
+            return VOID
+        op = e.name[len("atomic."):]
+        if op == "load":
+            return old
+        if op == "store":
+            self.write(loc[0], loc[1], vals[1], e.span)
+            return VOID
+        if op == "cmpxchg" or op == "cmpxchg_weak":
+            if ct_equal(old, vals[1]):
+                self.write(loc[0], loc[1], vals[2], e.span)
+            return old
+        new: object = vals[1]
+        ty = e.type_arg
+        if isinstance(ty, T.IntType) and isinstance(old, int) and isinstance(vals[1], int):
+            x = old
+            y = vals[1]
+            r = y
+            if op == "add":
+                r = x + y
+            elif op == "sub":
+                r = x - y
+            elif op == "and":
+                r = x & y
+            elif op == "or":
+                r = x | y
+            elif op == "xor":
+                r = x ^ y
+            elif op == "max":
+                r = x if x > y else y
+            elif op == "min":
+                r = x if x < y else y
+            new = wrap_int(r, ty)
+        elif isinstance(old, bool) and isinstance(vals[1], bool):
+            if op == "and":
+                new = old and vals[1]
+            elif op == "or":
+                new = old or vals[1]
+            elif op == "xor":
+                new = old != vals[1]
+        self.write(loc[0], loc[1], new, e.span)
+        return old
 
     def ev_arch_intrinsic(self, e: hir.HIntrinsicCall) -> object:
         """std.arch's instructions and std.hint at compile time (phase 5.3,
