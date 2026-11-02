@@ -402,8 +402,13 @@ class BitCast:
 
 @dataclass(frozen=True)
 class MakeStruct:
+    """A struct value from its fields (declaration order).  A union value
+    (phase 6a, decisions D-332): ``union_member`` is the member written and
+    ``fields`` its one value (-1 for a struct); the other bytes are zero."""
+
     struct: StructType
     fields: tuple[Operand, ...]  # declaration order
+    union_member: int = -1
 
 
 @dataclass(frozen=True)
@@ -944,6 +949,14 @@ class Function:
     end_span: Span | None = None  # closing `}` of the body
     is_unsafe: bool = False
     is_export: bool = False  # external linkage (main, @export)
+    # Phase 6a (spec 7.2, decisions D-333, D-335): C code calls the function
+    # -- an `@export("sym")` function (``c_symbol`` "sym") or an item-level
+    # `extern "c" fn` (``c_symbol`` ""; its address is an `extern "c" fn`
+    # value).  Codegen keeps the function itself with the Charmi convention
+    # and emits a C-ABI entry for it (``codegen.CEntryGen``): `@sym`, or the
+    # internal `@"charmi:c:<symbol>"`.
+    c_abi: bool = False
+    c_symbol: str = ""
     # Phase 4i (decisions D-207): a `pub` function or method the program
     # declares -- no instance of a generic, no member of a constructed type,
     # no closure; a run-time root when the program has no `main`

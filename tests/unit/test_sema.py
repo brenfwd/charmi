@@ -803,7 +803,7 @@ class TypeEvalTests(SemaTestCase):
             fn a(x: f64, y: []u8, z: [4]u8, w: (i32, i32), v: ?*u8) void {}
             fn b(x: []mut u8) void {}
             fn d(x: ?i32) void {}
-            fn g(x: extern "c" fn(i32) i32) void {}     // <- T015
+            fn g(x: extern "c" fn(i32) i32) void {}
             fn h(x: struct { a: i32 }) void {}   // <- T015
             """)
 
@@ -1036,7 +1036,7 @@ class ExternAndSymbolTests(SemaTestCase):
         self.expect("""
             const P = struct { x: i32 }
             extern "c" {
-                fn a(p: P) void          // <- T015
+                fn a(p: P) void          // <- T001
                 fn b(r: &i32) void       // <- T001
             }
             """)
@@ -1385,7 +1385,7 @@ class CallTests(SemaTestCase):
                 unsafe { printf("%d") }        // <- T001
                 x(1)                           // <- T003
                 nothere(1)                     // <- N001
-                let e = printf                 // <- T015
+                let e: fn(*u8) i32 = printf    // <- T001
             }
             """)
 

@@ -248,6 +248,9 @@ class Index:
         self.untaken_spans: set[tuple[int, int]] = set()
         self.unrolled_types: dict[tuple[int, int], list[object]] = {}
         self.ast_builtins: dict[tuple[int, int], A.BuiltinCall] = {}
+        # Phase 6a: the attributes written here (`@repr(c)`, `@export("s")`,
+        # `@link("z")`, ...), by span, for their hover.
+        self.ast_attrs: dict[tuple[int, int], A.Attribute] = {}
         self.locals: list[Def] = []
         self.fn_ranges: list[FnRange] = []
         self.ast_calls: dict[tuple[int, int], A.Call] = {}
@@ -439,6 +442,13 @@ class Index:
             k = find_word(self.text, name, a, b, last=False)
             if k >= 0:
                 return (a, b)
+        return None
+
+    def attr_at(self, offset: int) -> A.Attribute | None:
+        """The attribute whose ``@name`` is under ``offset`` (phase 6a)."""
+        for (s, e), node in self.ast_attrs.items():
+            if s <= offset <= s + 1 + len(node.name):
+                return node
         return None
 
     def builtin_at(self, offset: int) -> A.BuiltinCall | None:
@@ -863,6 +873,8 @@ class AstIndexer:
     # -- items ----------------------------------------------------------------
 
     def run(self, module: A.Module) -> None:
+        for a in getattr(module, "attrs", []) or []:
+            self.record_attr(a)  # a module's own `@link(..)` lines (phase 6a)
         for item in module.items:
             try:
                 self.declare_item(item, None, None, True)
@@ -911,9 +923,14 @@ class AstIndexer:
             if kw < 0:
                 kw = item.span.start
             name_span = Span(item.span.file, kw, min(item.span.end, kw + 6))
-            blk = self.mk("extern_block", f'extern "{item.abi}"', name_span, item, parent, item.span)
+            blk = None
+            if self.own(item.span):
+                # A block a macro made (phase 6a) has no `extern` keyword here.
+                blk = self.mk("extern_block", f'extern "{item.abi}"', name_span, item, parent, item.span)
             if blk is not None:
                 self.idx.top.append(blk)
+            for a in item.attrs:
+                self.record_attr(a)  # `@link("z")` (phase 6a)
             for fn in item.fns:
                 self.declare_fn(fn, blk, None, True)
         elif isinstance(item, A.ImportDecl):
@@ -1235,7 +1252,12 @@ class AstIndexer:
 
     def walk_attrs(self, node: object, scope: Scope) -> None:
         for a in getattr(node, "attrs", []) or []:
+            self.record_attr(a)
             self.walk_generic(a, scope)
+
+    def record_attr(self, a: object) -> None:
+        if isinstance(a, A.Attribute) and self.own(a.span):
+            self.idx.ast_attrs[(a.span.start, a.span.end)] = a
 
     def walk_fn(self, fn: A.FnDecl, d: Def | None, owner: Def | None, outer: Scope | None) -> None:
         saved_pipes = self.pipes

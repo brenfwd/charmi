@@ -1464,6 +1464,250 @@ class DynViewDiagnosticsTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
 
 
+FFI_PROGRAM = """\
+const Point = @repr(c) struct { x: i32, y: f64 }
+
+const Wire = @repr(c, packed) struct { tag: u8, len: u32 }
+
+const Num = union { i: i64, f: f64 }
+
+const Cmp = extern "c" fn(*u8, *u8) i32
+
+@link("m")
+extern "c" {
+    fn qsort(base: *mut u8, n: usize, size: usize, cmp: extern "c" fn(*u8, *u8) i32) void
+    fn printf(fmt: *u8, ...) i32
+}
+
+extern "c" fn by_byte(a: *u8, b: *u8) i32 { 0 }
+
+@export("ffi_norm")
+pub fn norm(p: Point) f64 { p.y }
+
+pub fn main() i32 {
+    let w = Wire { tag: 1, len: 2 }
+    let n = Num { i: 3 }
+    let cmp: extern "c" fn(*u8, *u8) i32 = by_byte
+    let alias: Cmp = cmp
+    let r = unsafe { alias("a".ptr, "b".ptr) }
+    unsafe { printf("%d %d\\n".ptr, r, 2) }
+    let p = norm(Point { x: 1, y: 2.0 })
+    if w.tag == 1 and p > 1.0 { 0 } else { 1 }
+}
+"""
+
+
+def ffi_hover_text(result) -> str:
+    if result is None:
+        return ""
+    contents = result["contents"]
+    if isinstance(contents, dict):
+        return contents.get("value", "")
+    return str(contents)
+
+
+class FfiFeatureTest(unittest.TestCase):
+    """Phase 6a's FFI (decisions D-330..D-338): a program with a `@repr(c)`
+    struct, a packed struct, a union, an `@export` function, an item-level
+    `extern "c" fn` callback and C function pointer types publishes no
+    diagnostics; hover over a C-layout type names its C size, alignment and
+    field offsets; hover over `@repr`, `@export` and `@link` explains the
+    attribute; completion after `@` offers the attributes and inside
+    `@repr(` its arguments; the callback's hover and its use show
+    `extern "c" fn`; its name is a function semantic token; signature help
+    covers C functions, variadic externs and C function pointer values."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.init = cls.c.initialize()
+        cls.uri = uri_for("ffi_features.charmi")
+        cls.diags = cls.c.open(cls.uri, FFI_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(FFI_PROGRAM, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def complete(self, text: str, needle: str) -> list[str]:
+        self.c.change(self.uri, 2, [{"text": text}])
+        self.c.diagnostics_for(self.uri, 2)
+        try:
+            line, ch = find(text, needle, 0, len(needle))
+            items = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))["items"]
+            return [i["label"] for i in items]
+        finally:
+            self.c.change(self.uri, 3, [{"text": FFI_PROGRAM}])
+            self.c.diagnostics_for(self.uri, 3)
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover_repr_c_layout(self):
+        h = self.hover("Point =")
+        self.assertIn("C layout (`@repr(c)`): size 16, align 8", h)
+        self.assertIn("`x` @0, `y` @8", h)
+
+    def test_hover_packed_layout(self):
+        h = self.hover("Wire =")
+        self.assertIn("C layout (packed): size 5, align 1", h)
+        self.assertIn("`len` @1", h)
+
+    def test_hover_union_layout(self):
+        h = self.hover("Num =")
+        self.assertIn("C layout (union): size 8, align 8", h)
+        self.assertIn("`i` @0, `f` @0", h)
+
+    def test_hover_attributes(self):
+        self.assertIn("C layout for a struct or union", self.hover("@repr(c) struct", 2))
+        self.assertIn("C symbol", self.hover("@export", 2))
+        self.assertIn("-lname", self.hover("@link", 2))
+
+    def test_hover_callback_signature(self):
+        h = self.hover("fn by_byte", 4)
+        self.assertIn('extern "c" fn by_byte(a: *u8, b: *u8) i32', h)
+
+    def test_hover_c_fn_pointer_local(self):
+        self.assertIn('extern "c" fn(*u8, *u8) i32', self.hover("cmp:", 1))
+
+    def test_complete_attributes_after_at(self):
+        text = FFI_PROGRAM.replace('@export("ffi_norm")', "@ex")
+        labels = self.complete(text, "@ex")
+        self.assertIn("export", labels)
+        self.assertIn("repr", labels)
+        self.assertIn("bit_cast", labels)  # the builtins too
+
+    def test_complete_repr_arguments(self):
+        text = FFI_PROGRAM.replace("@repr(c, packed)", "@repr(c, pa")
+        labels = self.complete(text, "@repr(c, pa")
+        self.assertEqual(sorted(labels), ["c", "packed"])
+
+    def test_callback_name_is_a_function_token(self):
+        types = self.init["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
+        data = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+        line, ch = find(FFI_PROGRAM, "by_byte(a")
+        cur_line = 0
+        cur_ch = 0
+        found = None
+        i = 0
+        while i < len(data):
+            if data[i] > 0:
+                cur_line += data[i]
+                cur_ch = data[i + 1]
+            else:
+                cur_ch += data[i + 1]
+            if cur_line == line and cur_ch == ch:
+                found = types[data[i + 3]]
+            i += 5
+        self.assertEqual(found, "function")
+
+    def signature(self, needle: str, delta: int):
+        line, ch = find(FFI_PROGRAM, needle, 0, delta)
+        return self.c.request("textDocument/signatureHelp", self.c.pos(self.uri, line, ch))
+
+    def active_label(self, sh) -> str:
+        sig = sh["signatures"][sh["activeSignature"]]
+        s, e = sig["parameters"][sh["activeParameter"]]["label"]
+        return sig["label"][s:e]
+
+    def test_signature_help_export_fn(self):
+        sh = self.signature("norm(Point", 5)
+        self.assertEqual(sh["signatures"][0]["label"], "pub fn norm(p: Point) f64")
+        self.assertEqual(self.active_label(sh), "p: Point")
+
+    def test_signature_help_c_fn_pointer_through_alias(self):
+        sh = self.signature('alias("a"', 6)
+        self.assertEqual(sh["signatures"][0]["label"], 'extern "c" fn(*u8, *u8) i32')
+        self.assertEqual(self.active_label(sh), "*u8")
+        sh = self.signature('"b".ptr) }', 0)
+        self.assertEqual(sh["activeParameter"], 1)
+
+    def test_signature_help_variadic_extern(self):
+        sh = self.signature("printf(", 7)
+        self.assertEqual(sh["signatures"][0]["label"], 'extern "c" fn printf(fmt: *u8, ...) i32')
+        self.assertEqual(self.active_label(sh), "fmt: *u8")
+        # Every extra argument keeps the `...` active.
+        sh = self.signature("r, 2)", 3)
+        self.assertEqual(self.active_label(sh), "...")
+
+    def test_signature_help_item_level_callback(self):
+        text = FFI_PROGRAM.replace("let p = norm(", "let q = by_byte(\"x\".ptr, \n    let p = norm(")
+        self.c.change(self.uri, 2, [{"text": text}])
+        self.c.diagnostics_for(self.uri, 2)
+        try:
+            line, ch = find(text, '"x".ptr, ', 0, 9)
+            sh = self.c.request("textDocument/signatureHelp", self.c.pos(self.uri, line, ch))
+            self.assertEqual(sh["signatures"][0]["label"], 'extern "c" fn by_byte(a: *u8, b: *u8) i32')
+            self.assertEqual(sh["activeParameter"], 1)
+        finally:
+            self.c.change(self.uri, 3, [{"text": FFI_PROGRAM}])
+            self.c.diagnostics_for(self.uri, 3)
+
+    def test_signature_help_while_typing(self):
+        # The call does not parse yet: the function is found by its name.
+        text = FFI_PROGRAM.replace("    let p = norm(Point { x: 1, y: 2.0 })\n", "    let p = norm(\n")
+        self.c.change(self.uri, 2, [{"text": text}])
+        self.c.diagnostics_for(self.uri, 2)
+        try:
+            line, ch = find(text, "norm(\n", 0, 5)
+            sh = self.c.request("textDocument/signatureHelp", self.c.pos(self.uri, line, ch))
+            self.assertEqual(sh["signatures"][0]["label"], "pub fn norm(p: Point) f64")
+            self.assertEqual(sh["activeParameter"], 0)
+        finally:
+            self.c.change(self.uri, 3, [{"text": FFI_PROGRAM}])
+            self.c.diagnostics_for(self.uri, 3)
+
+    def test_signature_help_method_receiver(self):
+        text = FFI_PROGRAM.replace("const Point = @repr(c) struct { x: i32, y: f64 }",
+                                   "const Point = @repr(c) struct {\n    x: i32,\n    y: f64,\n\n"
+                                   "    fn scale(self: &Self, k: f64) f64 { self.y * k }\n}")
+        text = text.replace("    if w.tag", "    let s1 = p0.scale(2.0)\n    let s2 = Point.scale(&p0, 2.0)\n    if w.tag")
+        text = text.replace("    let w = Wire", "    let p0 = Point { x: 1, y: 2.0 }\n    let w = Wire")
+        self.c.change(self.uri, 2, [{"text": text}])
+        diags = self.c.diagnostics_for(self.uri, 2)
+        try:
+            self.assertEqual(diags, [])
+            line, ch = find(text, "scale(2.0", 0, 6)
+            sh = self.c.request("textDocument/signatureHelp", self.c.pos(self.uri, line, ch))
+            self.assertEqual(sh["signatures"][0]["label"], "fn scale(k: f64) f64")
+            line, ch = find(text, "scale(&p0", 0, 6)
+            sh = self.c.request("textDocument/signatureHelp", self.c.pos(self.uri, line, ch))
+            self.assertEqual(sh["signatures"][0]["label"], "fn scale(self: &Point, k: f64) f64")
+        finally:
+            self.c.change(self.uri, 3, [{"text": FFI_PROGRAM}])
+            self.c.diagnostics_for(self.uri, 3)
+
+    def test_no_signature_help_outside_calls(self):
+        self.assertIsNone(self.signature("Wire { tag", 6))  # a struct literal
+        self.assertIsNone(self.signature('"%d %d', 2))  # a string
+
+    def token_type(self, needle: str, delta: int = 0) -> str | None:
+        types = self.init["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"]
+        data = self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": self.uri}})["data"]
+        line, ch = find(FFI_PROGRAM, needle, 0, delta)
+        cur_line = 0
+        cur_ch = 0
+        i = 0
+        while i < len(data):
+            if data[i] > 0:
+                cur_line += data[i]
+                cur_ch = data[i + 1]
+            else:
+                cur_ch += data[i + 1]
+            if cur_line == line and cur_ch == ch:
+                return types[data[i + 3]]
+            i += 5
+        return None
+
+    def test_c_fn_type_semantic_tokens(self):
+        self.assertEqual(self.token_type("by_byte\n", 0), "function")  # the callback as a value
+        self.assertEqual(self.token_type("Cmp ="), "type")  # an `extern "c" fn` type alias
+        self.assertEqual(self.token_type("Cmp = cmp", 0), "type")
+
+
 if __name__ == "__main__":
     unittest.main()
 

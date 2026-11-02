@@ -451,6 +451,21 @@ class DebugInfo:
                 order.append(k)
                 k += 1
             return self.record(str(ty), ty, names2, types2, order)
+        if isinstance(ty, T.StructType) and (ty.is_union or ty.packed):
+            # Phase 6a (D-331, D-332): members at their C offsets, a union's
+            # all at 0.
+            self.in_progress.add(ty.uid)
+            members: list[ir.DIValue] = []
+            k = 0
+            while k < len(ty.fields):
+                off = T.field_offset(ty, k)
+                if off >= 0 and off * 8 <= MAX_BITS:
+                    members.append(self.member(ty.fields[k].name, ty.fields[k].ty, off))
+                k += 1
+            tag = self.tok_union if ty.is_union else self.tok_struct
+            node = self.composite(tag, ty.name, ty, members)
+            self.in_progress.discard(ty.uid)
+            return node
         if isinstance(ty, T.StructType):
             self.in_progress.add(ty.uid)
             names3: list[str] = []
@@ -464,6 +479,8 @@ class DebugInfo:
         if isinstance(ty, T.EnumType):
             if ty.niche:
                 payload = T.variant_payload(ty, T.SOME_VARIANT)
+                if isinstance(payload, T.FnType):
+                    return self.type_node(payload)  # `?extern "c" fn`: the pointer (phase 6a, D-333)
                 assert isinstance(payload, T.RefType)
                 return self.pointer(str(ty), self.pointee_node(payload.pointee))
             self.in_progress.add(ty.uid)

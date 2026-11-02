@@ -93,6 +93,7 @@ class Manifest:
       stack bound (None: not given; ``--main-stack`` wins; D-131);
     * ``leak_check``: ``[build] leak_check`` (None: not given;
       ``--leak-check`` wins; phase 5f, D-255);
+    * ``link_args``: ``[build] link_args``, linker flags (phase 6a, D-337);
     * ``source``: the file's text, for spans.
     """
 
@@ -108,6 +109,9 @@ class Manifest:
         self.path_entries: list[str] = []
         self.main_stack: int | None = None
         self.leak_check: bool | None = None
+        # ``[build] link_args``: flags for the linker after the objects
+        # (phase 6a, D-337; `--link-arg` adds more).
+        self.link_args: list[str] = []
 
 
 # The largest stack size `--main-stack` / `[package] main-stack` accept.
@@ -341,10 +345,33 @@ def read_package_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
 
 
 def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
-    """``[build]`` (phase 5f, D-255): ``leak_check = true|false``."""
+    """``[build]`` (phase 5f, D-255): ``leak_check = true|false``;
+    ``link_args = ["-L/opt/lib", ...]`` (phase 6a, D-337)."""
     for key in table:
         value = table[key]
-        if key == "leak_check":
+        if key == "link_args":
+            ok = isinstance(value, list)
+            empty = False
+            if ok:
+                for v in value:
+                    if not isinstance(v, str):
+                        ok = False
+                    elif v == "":
+                        empty = True
+            if ok and empty:
+                diags.error("D004", f"`build.link_args` in `{m.path}` holds an empty argument",
+                            key_span(m.source, "build", key), label="an empty link argument",
+                            help='each entry is one linker flag, e.g. `link_args = ["-L/opt/zlib/lib"]`; remove '
+                                 'the `""` (decisions D-337)')
+                continue
+            if not ok:
+                diags.error("D004", f"`build.link_args` in `{m.path}` must be a list of strings",
+                            key_span(m.source, "build", key), label="not a list of strings",
+                            help='write e.g. `link_args = ["-L/opt/zlib/lib"]` (decisions D-337)')
+                continue
+            for v in value:
+                m.link_args.append(v)
+        elif key == "leak_check":
             if not isinstance(value, bool):
                 diags.error("D004", f"`build.leak_check` in `{m.path}` must be `true` or `false`",
                             key_span(m.source, "build", key), label="not a boolean",

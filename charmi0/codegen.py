@@ -87,8 +87,9 @@ import tempfile
 
 import llvmlite.binding as llvm
 from llvmlite import ir
-from llvmlite.ir.values import FunctionAttributes
+from llvmlite.ir.values import ArgumentAttributes, FunctionAttributes
 
+from . import cabi
 from . import cir
 from . import comptime as CT
 from . import targets
@@ -129,6 +130,12 @@ DEFAULT_MAIN_STACK = 8 * 1024 * 1024
 # What the stack-pointer test of an `@recursive` prologue keeps free below
 # the limit for the function's callees (decisions D-129).
 STACK_RESERVE = 64 * 1024
+# The stack a C caller must leave for a Charmi function it calls -- an
+# `@export` or an item-level `extern "c" fn` (phase 6a, decisions D-336):
+# P007 checks every C entry's bound against it, and on a thread Charmi did
+# not start its entry sets the `@recursive` limit this far below its stack
+# pointer when the thread's stack cannot be measured.
+FOREIGN_STACK = 64 * 1024
 
 # The program's start-up (decisions D-132): the C `main` runs the Charmi
 # `main` (LLVM name ``MAIN_SYMBOL``) on a thread whose stack it sizes, entered
@@ -553,6 +560,13 @@ class ModuleGen:
         self.stacksave_fn: ir.Function | None = None
         # The function tables of the views (phase 4h, decisions D-202).
         self.vtable_globals: dict[cir.VTable, ir.GlobalVariable] = {}
+        # Phase 6a (decisions D-334, D-335): C signatures by their
+        # `extern "c" fn` type, and the C entries of the functions C calls.
+        self.c_sigs: dict[T.FnType, CSig] = {}
+        self.c_entries: dict[cir.Function, ir.Function] = {}
+        self.c_entry_order: list[cir.Function] = []
+        self.hfa_types: dict[str, ir.Type] = {}
+        self.foreign_limit_fn: ir.Function | None = None
 
     # --- types ------------------------------------------------------------
 
@@ -719,18 +733,28 @@ class ModuleGen:
         if index is None:  # not listed in prog.structs (hand-built CIR)
             index = len(self.struct_index) + 1
             self.struct_index[st.uid] = index
-        llty = self.context.get_identified_type(struct_type_name(st, index))
+        llty = self.context.get_identified_type(struct_type_name(st, index), st.packed)
         order = field_order(st)
         llvm_index: list[int] = []
         for _ in st.fields:
             llvm_index.append(0)
-        for pos in range(len(order)):
-            llvm_index[order[pos]] = pos
+        if not st.is_union:
+            for pos in range(len(order)):
+                llvm_index[order[pos]] = pos
         layout = StructLayout(llty, llvm_index)
         # Register before building the body so self-referential types (through
         # pointers) terminate.
         self.layouts[st.uid] = layout
         body: list[ir.Type] = []
+        if st.is_union:
+            # Phase 6a (D-332): the union's bytes as units of its alignment;
+            # every member is addressed at the union's own address.
+            size = T.size_of(st)
+            unit = T.align_of(st)
+            if size > 0:
+                body.append(ir.ArrayType(ir.IntType(unit * 8), size // unit))
+            llty.set_body(*body)
+            return layout
         for decl_index in order:
             body.append(self.mem_type(st.fields[decl_index].ty))
         llty.set_body(*body)
@@ -830,11 +854,8 @@ class ModuleGen:
         existing = self.externs.get(ext)
         if existing is not None:
             return existing
-        params: list[ir.Type] = []
-        for p in ext.params:
-            if not is_novalue(p):
-                params.append(self.mem_type(p))
-        fnty = ir.FunctionType(self.ret_type(ext.ret, False), params, var_arg=ext.variadic)
+        sig = self.c_sig(ext.params, ext.ret, ext.variadic)
+        fnty = sig.fnty
         same = self.externs_by_name.get(ext.name)
         if same is not None:
             # Sema accepts several declarations of one C function only with
@@ -849,11 +870,192 @@ class ModuleGen:
         llfn.attributes.add("nounwind")
         if isinstance(ext.ret, T.NeverType):
             llfn.attributes.add("noreturn")
-        self.add_c_abi_attrs(llfn, ext.params, ext.ret)
+        self.apply_c_attrs(llfn, sig)
         self.externs[ext] = llfn
         self.externs_by_name[ext.name] = llfn
         self.extern_decls_by_name[ext.name] = ext
         return llfn
+
+    # --- the C ABI (phase 6a, decisions D-334) -----------------------------
+
+    def c_type(self, ct: "cabi.CType") -> ir.Type:
+        if ct.kind == "int":
+            return ir.IntType(ct.bits)
+        if ct.kind == "ptr":
+            return self.ptr_type
+        if ct.kind == "float":
+            return ir.FloatType()
+        if ct.kind == "double":
+            return ir.DoubleType()
+        if ct.kind == "v2float":
+            return ir.VectorType(ir.FloatType(), 2)
+        if ct.kind == "array":
+            assert ct.elem is not None
+            return ir.ArrayType(self.c_type(ct.elem), ct.count)
+        if ct.kind == "hfa":
+            # An AArch64 HFA result: a named struct of its floats, as clang
+            # returns a struct (LLVM returns it in s0.. / d0..).
+            assert ct.elem is not None
+            name = "charmi:hfa." + ct.elem.kind + "." + str(ct.count)
+            got = self.hfa_types.get(name)
+            if got is None:
+                elem = self.c_type(ct.elem)
+                ity = self.context.get_identified_type(name)
+                elems: list[ir.Type] = []
+                for _ in range(ct.count):
+                    elems.append(elem)
+                ity.set_body(*elems)
+                got = ity
+                self.hfa_types[name] = got
+            return got
+        raise CodegenInternalError(f"no LLVM type for the C part {ct.kind}")
+
+    def c_part_type(self, a: "cabi.ArgABI", k: int, ty: T.Type) -> ir.Type:
+        part = a.parts[k]
+        if part.kind == "mem":
+            return self.mem_type(ty)
+        return self.c_type(part)
+
+    def c_sig(self, params: list[T.Type], ret: T.Type, variadic: bool) -> CSig:
+        """The C signature of a function with these fixed parameters and
+        result on the target (``cabi.classify``), memoized by its `extern
+        "c" fn` type."""
+        key = T.FnType(tuple(params), ret, variadic, True)
+        got = self.c_sigs.get(key)
+        if got is not None:
+            return got
+        abi = cabi.classify(list(params), ret, str(self.module.triple))
+        llparams: list[ir.Type] = []
+        attrs: list[list[str]] = []
+        if abi.ret.kind == "sret":
+            llparams.append(self.ptr_type)
+            attrs.append(["sret(" + str(self.mem_type(ret)) + ")", "align " + str(abi.ret.align)])
+        k = 0
+        while k < len(params):
+            a = abi.params[k]
+            p = params[k]
+            k += 1
+            if a.kind == "ignore":
+                continue
+            if a.kind == "direct":
+                llparams.append(self.c_part_type(a, 0, p))
+                raw: list[str] = []
+                if a.ext != "":
+                    raw.append(a.ext)
+                if a.alignstack > 0:
+                    raw.append("alignstack(" + str(a.alignstack) + ")")
+                attrs.append(raw)
+            elif a.kind == "pair":
+                llparams.append(self.c_part_type(a, 0, p))
+                attrs.append([])
+                llparams.append(self.c_part_type(a, 1, p))
+                attrs.append([])
+            elif a.kind == "byval":
+                llparams.append(self.ptr_type)
+                attrs.append(["byval(" + str(self.mem_type(p)) + ")", "align " + str(a.align)])
+            else:  # "ref": a pointer to the caller's copy
+                llparams.append(self.ptr_type)
+                attrs.append([])
+        r = abi.ret
+        ret_attr = ""
+        if r.kind == "ignore" or r.kind == "sret":
+            rty: ir.Type = ir.VoidType()
+        elif r.kind == "direct":
+            if r.parts[0].kind == "mem":
+                rty = self.ret_type(ret, False)
+                ret_attr = r.ext
+            else:
+                rty = self.c_type(r.parts[0])
+        else:
+            rty = ir.LiteralStructType([self.c_type(r.parts[0]), self.c_type(r.parts[1])])
+        sig = CSig(abi, ir.FunctionType(rty, llparams, var_arg=variadic), attrs, ret_attr)
+        self.c_sigs[key] = sig
+        return sig
+
+    def apply_c_attrs(self, llfn: ir.Function, sig: CSig) -> None:
+        k = 0
+        while k < len(sig.arg_attrs):
+            if len(sig.arg_attrs[k]) > 0:
+                llfn.args[k].attributes = CArgAttributes(sig.arg_attrs[k])
+            k += 1
+        if sig.ret_attr != "":
+            llfn.return_value.add_attribute(sig.ret_attr)
+
+    def c_entry(self, fn: cir.Function) -> ir.Function:
+        """The C-ABI entry of ``fn`` (an `@export` or an item-level `extern
+        "c" fn`, D-333, D-335): `@sym` with external linkage, or the
+        internal `@"charmi:c:<symbol>"` whose address is the `extern "c" fn`
+        value.  Declared here; ``CEntryGen`` writes its body."""
+        got = self.c_entries.get(fn)
+        if got is not None:
+            return got
+        params: list[T.Type] = []
+        for lid in fn.params:
+            params.append(fn.locals[lid].ty)
+        sig = self.c_sig(params, fn.ret, False)
+        name = fn.c_symbol
+        if name == "":
+            name = "charmi:c:" + fn.symbol
+        w = ir.Function(self.module, sig.fnty, name=name)
+        if fn.c_symbol == "":
+            w.linkage = "internal"
+        w.attributes.add("nounwind")
+        if isinstance(fn.ret, T.NeverType):
+            w.attributes.add("noreturn")
+        self.apply_c_attrs(w, sig)
+        self.c_entries[fn] = w
+        self.c_entry_order.append(fn)
+        return w
+
+    def foreign_limit(self) -> ir.Function:
+        """``@"charmi:foreign_limit"()`` (phase 6a, D-336): on a thread
+        Charmi did not start (the `@recursive` limit is still 0), sets the
+        limit to the lowest usable stack address plus ``STACK_RESERVE``
+        (``pthread_getattr_np`` / ``pthread_get_stackaddr_np``, as D-132's
+        start-up measures), or ``FOREIGN_STACK`` below the stack pointer
+        when the stack cannot be measured."""
+        if self.foreign_limit_fn is not None:
+            return self.foreign_limit_fn
+        fn = ir.Function(self.module, ir.FunctionType(ir.VoidType(), []), name="charmi:foreign_limit")
+        fn.linkage = "internal"
+        fn.attributes.add("nounwind")
+        fn.attributes.add("noinline")
+        self.foreign_limit_fn = fn
+        b = ir.IRBuilder(fn.append_basic_block("entry"))
+        attr_ty = ir.ArrayType(I64, ATTR_WORDS)
+        attr = b.alloca(attr_ty, name="attr")
+        lo_slot = b.alloca(self.ptr_type, name="stack.lo")
+        size_slot = b.alloca(I64, name="stack.size")
+        sp = b.ptrtoint(b.call(self.stacksave(), []), I64, name="sp")
+        me = b.call(self.c_function("pthread_self", I64, []), [])
+        unknown = fn.append_basic_block("unknown")
+        measured = fn.append_basic_block("measured")
+        if is_darwin(target_triple(self.opts)):
+            top = b.ptrtoint(b.call(self.c_function("pthread_get_stackaddr_np", self.ptr_type, [I64]), [me]), I64)
+            size = b.call(self.c_function("pthread_get_stacksize_np", I64, [I64]), [me])
+            b.store(b.inttoptr(b.sub(top, size), self.ptr_type), lo_slot)
+            known = b.and_(b.icmp_unsigned("!=", top, ir.Constant(I64, 0)), b.icmp_unsigned("<=", size, top))
+            b.cbranch(known, measured, unknown)
+        else:
+            pa = b.bitcast(attr, self.ptr_type)
+            rc = b.call(self.c_function("pthread_getattr_np", I32, [I64, self.ptr_type]), [me, pa])
+            got = fn.append_basic_block("got_attr")
+            b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), got, unknown)
+            b.position_at_end(got)
+            getstack = self.c_function("pthread_attr_getstack", I32, [self.ptr_type, self.ptr_type, self.ptr_type])
+            rc2 = b.call(getstack, [pa, b.bitcast(lo_slot, self.ptr_type), b.bitcast(size_slot, self.ptr_type)])
+            b.call(self.c_function("pthread_attr_destroy", I32, [self.ptr_type]), [pa])
+            b.cbranch(b.icmp_signed("==", rc2, ir.Constant(I32, 0)), measured, unknown)
+        b.position_at_end(unknown)
+        fallback = b.select(b.icmp_unsigned(">", sp, ir.Constant(I64, FOREIGN_STACK)),
+                            b.sub(sp, ir.Constant(I64, FOREIGN_STACK)), ir.Constant(I64, 1))
+        b.store(fallback, self.stack_limit())
+        b.ret_void()
+        b.position_at_end(measured)
+        lo = b.ptrtoint(b.load(lo_slot, typ=self.ptr_type), I64, name="lo")
+        b.store(b.add(lo, ir.Constant(I64, STACK_RESERVE)), self.stack_limit())
+        b.ret_void()
+        return fn
 
     def add_c_abi_attrs(self, llfn: ir.Function, params: list[T.Type], ret: T.Type) -> None:
         """C ABI extension attributes for integers narrower than 32 bits and
@@ -911,7 +1113,9 @@ class ModuleGen:
             # phase 5a, D-215).
             llfn.linkage = "internal"
             llfn.attributes.add("noinline")
-        elif not fn.is_export:
+        elif not fn.is_export or fn.c_abi:
+            # A function C calls keeps the Charmi convention; its C entry
+            # (``c_entry``) is the exported symbol (phase 6a, D-335).
             llfn.linkage = "internal"
         else:
             self.add_c_abi_attrs(llfn, param_types, fn.ret)
@@ -1097,7 +1301,13 @@ class ModuleGen:
         if isinstance(ty, T.RawPtrType) and (v is None or v == 0):
             return ir.Constant(self.ptr_type, None)
         if isinstance(ty, T.FnType) and isinstance(v, cir.Function):
+            if ty.c_abi:
+                return ir.values.FormattedConstant(self.ptr_type, self.c_entry(v).get_reference())
             return ir.values.FormattedConstant(self.ptr_type, self.callee(v).get_reference())
+        if isinstance(ty, T.FnType) and isinstance(v, cir.ExternFn):
+            return ir.values.FormattedConstant(self.ptr_type, self.declare_extern(v).get_reference())
+        if T.is_niche(ty) and v is None:
+            return ir.Constant(self.ptr_type, None)
         raise CodegenInternalError(f"unsupported constant {v!r}: {ty}")
 
     def callee(self, func: "cir.Function | cir.ExternFn") -> ir.Function:
@@ -1119,9 +1329,17 @@ class ModuleGen:
             self.declare_extern(ext)
         for fn in self.prog.functions:
             self.declare_function(fn)
+        for fn in self.prog.functions:
+            if fn.c_abi and fn.c_symbol != "":
+                self.c_entry(fn)  # an `@export` (phase 6a, D-335)
         self.declare_vtables()
         for fn in self.prog.functions:
             FunctionGen(self, fn, self.functions[fn]).run()
+        k = 0
+        while k < len(self.c_entry_order):
+            fn = self.c_entry_order[k]
+            CEntryGen(self, fn, self.c_entries[fn]).run()
+            k += 1
         tm = self.prog.test_main
         if tm is not None and tm in self.functions:
             # A test executable (phase 5a, D-215): the start-up runs the
@@ -1273,6 +1491,77 @@ class FrameSizeAttributes(FunctionAttributes):
         attrs = super()._to_list(ret_type)
         attrs.append('"warn-stack-size"="0"')
         return attrs
+
+
+class CArgAttributes(ArgumentAttributes):
+    """llvmlite's argument attributes plus raw ones (phase 6a, D-334):
+    ``byval(T)`` / ``sret(T)`` name their type explicitly (an opaque pointer
+    has no pointee for llvmlite to print) and ``alignstack(N)``."""
+
+    def __init__(self, raw: list[str]) -> None:
+        super().__init__()
+        self.raw: list[str] = []
+        for r in raw:
+            self.raw.append(r)
+
+    def _to_list(self, typ: ir.Type) -> list[str]:
+        out = super()._to_list(typ)
+        for r in self.raw:
+            out.append(r)
+        return out
+
+
+class CSig:
+    """The LLVM form of a C signature (``ModuleGen.c_sig``): its
+    classification, function type and the raw attributes of each LLVM
+    parameter (``arg_attrs``) and of the result."""
+
+    def __init__(self, abi: "cabi.FnABI", fnty: ir.FunctionType, arg_attrs: list[list[str]], ret_attr: str):
+        self.abi = abi
+        self.fnty = fnty
+        self.arg_attrs = arg_attrs
+        self.ret_attr = ret_attr
+
+
+class AlignBuilder(ir.IRBuilder):
+    """An IR builder that knows which pointers address a field of a
+    ``@repr(c, packed)`` struct (phase 6a, D-331): such a field may sit at
+    any address, so loads and stores through it -- and through the pointers
+    GEPs and casts derive from it -- get ``align 1`` unless the caller gives
+    one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.low: dict[int, ir.Value] = {}
+
+    def mark_low(self, v: ir.Value) -> None:
+        self.low[id(v)] = v
+
+    def is_low(self, v: ir.Value) -> bool:
+        got = self.low.get(id(v))
+        return got is not None and got is v
+
+    def load(self, ptr, name="", align=None, typ=None):  # type: ignore[override]
+        if align is None and self.is_low(ptr):
+            align = 1
+        return super().load(ptr, name=name, align=align, typ=typ)
+
+    def store(self, value, ptr, align=None):  # type: ignore[override]
+        if align is None and self.is_low(ptr):
+            align = 1
+        return super().store(value, ptr, align=align)
+
+    def gep(self, ptr, indices, inbounds=False, name="", source_etype=None):  # type: ignore[override]
+        r = super().gep(ptr, indices, inbounds=inbounds, name=name, source_etype=source_etype)
+        if self.is_low(ptr):
+            self.mark_low(r)
+        return r
+
+    def bitcast(self, value, typ, name=""):  # type: ignore[override]
+        r = super().bitcast(value, typ, name=name)
+        if self.is_low(value):
+            self.mark_low(r)
+        return r
 
 
 class FeatureAttributes(FrameSizeAttributes):
@@ -1661,7 +1950,7 @@ class FunctionGen:
         self.is_main = fn.symbol == "main"
         self.allocas: list[ir.Value] = []
         self.blocks: dict[int, ir.Block] = {}
-        self.builder = ir.IRBuilder()
+        self.builder: ir.IRBuilder = AlignBuilder()
         self.sret = by_pointer(fn.ret)
         self.entry: ir.Block | None = None
         # The function's DISubprogram with -g (decisions D-098), else None.
@@ -1751,11 +2040,19 @@ class FunctionGen:
                     raise CodegenInternalError(f"deref of non-pointer type {ty}")
                 ptr = self.builder.load(ptr, typ=self.m.ptr_type)
                 ty = ty.pointee
+            elif isinstance(p, cir.ProjField) and isinstance(ty, T.StructType) and ty.is_union:
+                # Every member of a union is at its address (phase 6a, D-332).
+                ty = cir.projected_type(ty, p)
+                ptr = self.typed_ptr(ptr, self.m.mem_type(ty))
             elif isinstance(p, cir.ProjField):
                 llty = self.m.mem_type(ty)
                 idx = self.m.field_index(ty, p.index)
                 indices = [ir.Constant(I32, 0), ir.Constant(I32, idx)]
                 ptr = self.elem_gep(ptr, llty, indices)
+                if isinstance(ty, T.StructType) and ty.packed:
+                    b = self.builder
+                    if isinstance(b, AlignBuilder):
+                        b.mark_low(ptr)  # a packed field: `align 1` accesses (D-331)
                 ty = cir.projected_type(ty, p)
             elif isinstance(p, cir.ProjIndex):
                 if not isinstance(ty, T.ArrayType):
@@ -2001,6 +2298,11 @@ class FunctionGen:
             base = self.place_address(dest)
         else:
             base = self.entry_alloca(ty, "agg")
+        if isinstance(rv, cir.MakeStruct) and rv.union_member >= 0:
+            self.union_into(base, rv)  # a large union (phase 6a, D-332)
+            if not direct:
+                self.copy_memory(self.place_address(dest), base, ty, False)
+            return
         llty = self.m.mem_type(ty)
         i = 0
         while i < len(rv.fields):
@@ -2052,7 +2354,13 @@ class FunctionGen:
             # function value is stored like any pointer (into a payload
             # slot addressed as `i8**`, a struct field, ...), and llvmlite
             # types the function itself as a typed function pointer.
-            llfn = self.m.callee(v)
+            if ty.c_abi:
+                llfn = self.m.c_entry(v)  # a C callback's C entry (phase 6a, D-333)
+            else:
+                llfn = self.m.callee(v)
+            return ir.values.FormattedConstant(self.m.ptr_type, llfn.get_reference())
+        if isinstance(ty, T.FnType) and isinstance(v, cir.ExternFn):
+            llfn = self.m.declare_extern(v)  # a C function's address (D-333)
             return ir.values.FormattedConstant(self.m.ptr_type, llfn.get_reference())
         raise CodegenInternalError(f"unsupported constant {v!r}: {ty}")
 
@@ -3033,7 +3341,21 @@ class FunctionGen:
             return v
         raise CodegenInternalError(f"unsupported cast {src} -> {dst}")
 
+    def union_into(self, dest: ir.Value, rv: cir.MakeStruct) -> None:
+        """A union value (phase 6a, D-332): zero bytes, then the member."""
+        size = T.size_of(rv.struct)
+        if size > 0:
+            self.builder.call(self.m.memset_intrinsic(), [self.opaque(dest), ir.Constant(ir.IntType(8), 0),
+                                                         ir.Constant(I64, size), ir.Constant(ir.IntType(1), 0)])
+        op = rv.fields[0]
+        if not is_novalue(self.fn.operand_type(op)):
+            self.store_operand(dest, op)
+
     def make_struct(self, rv: cir.MakeStruct) -> ir.Value:
+        if rv.union_member >= 0:
+            slot = self.entry_alloca(rv.struct, "union")
+            self.union_into(slot, rv)
+            return self.builder.load(slot, typ=self.m.mem_type(rv.struct))
         layout = self.m.struct_layout(rv.struct)
         if len(rv.fields) != len(rv.struct.fields):
             raise CodegenInternalError(f"make_struct {rv.struct.name}: wrong field count")
@@ -3114,16 +3436,25 @@ class FunctionGen:
             ft = self.fn.operand_type(inst.callee)
             if not isinstance(ft, T.FnType):
                 raise CodegenInternalError(f"indirect call through a value of type {ft}")
+            if ft.c_abi:
+                # Through a C function pointer (phase 6a, D-333, D-334).
+                sig = self.m.c_sig(list(ft.params), ft.ret, ft.variadic)
+                if isinstance(inst.callee, cir.Const) and isinstance(inst.callee.value, cir.ExternFn):
+                    target: ir.Value = self.m.declare_extern(inst.callee.value)
+                elif isinstance(inst.callee, cir.Const) and isinstance(inst.callee.value, cir.Function):
+                    target = self.m.c_entry(inst.callee.value)
+                else:
+                    target = self.builder.load(self.place_address(inst.callee.place), typ=ir.PointerType(sig.fnty))
+                self.c_call(target, sig, list(ft.params), ft.ret, inst)
+                return
             llfn = self.indirect_callee(inst.callee, ft)
             param_types = list(ft.params)
             variadic = False
             ret = ft.ret
         elif isinstance(func, cir.ExternFn):
             llfn = self.m.callee(func)
-            param_types = func.params
-            variadic = func.variadic
-            ret = func.ret
-            charmi = False
+            self.c_call(llfn, self.m.c_sig(func.params, func.ret, func.variadic), func.params, func.ret, inst)
+            return
         else:
             llfn = self.m.callee(func)
             param_types = []
@@ -3230,6 +3561,108 @@ class FunctionGen:
         if inst.dest is not None and not is_novalue(ret):
             self.builder.store(result, self.place_address(inst.dest))
 
+    # --- C calls (phase 6a, decisions D-334) -------------------------------
+
+    def bytes_slot(self, n: int, align: int) -> ir.Value:
+        """A scratch slot of ``n`` bytes in the entry block."""
+        if self.entry is None:
+            raise CodegenInternalError("no entry block")
+        eb = ir.IRBuilder(self.entry)
+        eb.position_at_start(self.entry)
+        if self.sub is not None:
+            eb.debug_metadata = self.sub.entry_loc
+        if n < 1:
+            n = 1
+        a = eb.alloca(ir.ArrayType(ir.IntType(8), n), name="c")
+        a.align = align
+        return a
+
+    def value_address(self, op: cir.Operand, ty: T.Type) -> ir.Value:
+        """The address of the bytes of ``op`` (a place's own address, or a
+        scratch copy of a constant)."""
+        if isinstance(op, cir.Const):
+            slot = self.entry_alloca(ty, "arg")
+            self.builder.store(self.operand(op), self.typed_ptr(slot, self.m.mem_type(ty)))
+            return slot
+        return self.place_address(op.place)
+
+    def c_call(self, callee: ir.Value, sig: CSig, params: list[T.Type], ret: T.Type, inst: cir.Call) -> None:
+        """A call with the C convention ``sig``: aggregates are copied into
+        the registers' types clang uses (through a scratch slot), or passed
+        by pointer to a copy; a result comes back the same way."""
+        abi = sig.abi
+        b = self.builder
+        args: list[ir.Value] = []
+        ret_slot: ir.Value | None = None
+        if abi.ret.kind == "sret":
+            ret_slot = self.bytes_slot(T.size_of(ret), max(abi.ret.align, 8))
+            args.append(self.opaque(ret_slot))
+        i = 0
+        while i < len(inst.args):
+            op = inst.args[i]
+            if i >= len(params):
+                args.append(self.variadic_arg(op))
+                i += 1
+                continue
+            p = params[i]
+            a = abi.params[i]
+            i += 1
+            if a.kind == "ignore":
+                continue
+            if a.kind == "direct" and a.parts[0].kind == "mem":
+                args.append(self.operand(op))
+                continue
+            src = self.value_address(op, p)
+            size = T.size_of(p)
+            if a.kind == "byval" or a.kind == "ref":
+                tmp = self.bytes_slot(size, max(T.align_of(p), a.align, 8))
+                self.copy_memory(tmp, src, p, False)
+                args.append(self.opaque(tmp))
+                continue
+            slot = self.bytes_slot(16, 16)
+            self.copy_memory(slot, src, p, False)
+            k = 0
+            while k < len(a.parts):
+                llty = self.m.c_type(a.parts[k])
+                args.append(b.load(self.byte_offset(slot, 8 * k, llty), typ=llty))
+                k += 1
+        attrs: tuple[str, ...] = ()
+        if isinstance(ret, T.NeverType):
+            attrs = ("noreturn",)
+        result = b.call(callee, args, attrs=attrs)
+        k = 0
+        while k < len(sig.arg_attrs) and k < len(args):
+            if len(sig.arg_attrs[k]) > 0:
+                result.arg_attributes[k] = CArgAttributes(sig.arg_attrs[k])
+            k += 1
+        dest = inst.dest
+        if dest is None or is_novalue(ret):
+            return
+        r = abi.ret
+        if r.kind == "sret":
+            assert ret_slot is not None
+            self.copy_memory(self.place_address(dest), ret_slot, ret, False)
+            return
+        if r.kind == "direct" and r.parts[0].kind == "mem":
+            b.store(result, self.place_address(dest))
+            return
+        slot = self.bytes_slot(16, 16)
+        if r.kind == "pair":
+            lo = self.m.c_type(r.parts[0])
+            hi = self.m.c_type(r.parts[1])
+            b.store(b.extract_value(result, 0), self.byte_offset(slot, 0, lo))
+            b.store(b.extract_value(result, 1), self.byte_offset(slot, 8, hi))
+        else:
+            b.store(result, self.byte_offset(slot, 0, result.type))
+        self.copy_memory(self.place_address(dest), slot, ret, False)
+
+    def byte_offset(self, base: ir.Value, off: int, llty: ir.Type) -> ir.Value:
+        """``base + off`` bytes, as a pointer to ``llty``."""
+        p = self.typed_ptr(base, ir.IntType(8))
+        if off != 0:
+            p = self.builder.gep(p, [ir.Constant(I64, off)])
+        return self.typed_ptr(p, llty)
+
     def variadic_arg(self, op: cir.Operand) -> ir.Value:
         """C default argument promotions (decisions D-009)."""
         ty = self.fn.operand_type(op)
@@ -3311,6 +3744,141 @@ class FunctionGen:
             b.ret_void()
             return
         b.ret(self.operand(t.value))
+
+
+class CEntryGen:
+    """The body of a C entry (phase 6a, decisions D-333..D-336): rebuild the
+    Charmi arguments from the C ones (``ModuleGen.c_sig``), call the
+    function with the Charmi convention, and hand the result back the C
+    way.  With `@recursive` functions in the program it first sets the
+    thread's stack limit when it is still 0 (a thread Charmi did not
+    start, ``ModuleGen.foreign_limit``)."""
+
+    def __init__(self, m: ModuleGen, fn: cir.Function, w: ir.Function):
+        self.m = m
+        self.fn = fn
+        self.w = w
+
+    def run(self) -> None:
+        m = self.m
+        fn = self.fn
+        w = self.w
+        params: list[T.Type] = []
+        for lid in fn.params:
+            params.append(fn.locals[lid].ty)
+        sig = m.c_sig(params, fn.ret, False)
+        abi = sig.abi
+        entry = w.append_basic_block("entry")
+        b = ir.IRBuilder(entry)
+        if m.dbg is not None:
+            sub = m.dbg.startup_subprogram(w, fn, w.linkage == "internal")
+            b.debug_metadata = sub.entry_loc
+        slots: list[ir.Value] = []
+        for _ in range(len(params) + 1):
+            s = b.alloca(ir.ArrayType(ir.IntType(8), 16), name="c")
+            s.align = 16
+            slots.append(s)
+        ret_tmp: ir.Value | None = None
+        if by_pointer(fn.ret) and abi.ret.kind != "sret":
+            ret_tmp = b.alloca(m.mem_type(fn.ret), name="ret")
+        if m.has_recursive:
+            limit = b.load(m.stack_limit(), typ=I64)
+            set_bb = w.append_basic_block("foreign_thread")
+            go = w.append_basic_block("call")
+            b.cbranch(b.icmp_unsigned("==", limit, ir.Constant(I64, 0)), set_bb, go)
+            b.position_at_end(set_bb)
+            b.call(m.foreign_limit(), [])
+            b.branch(go)
+            b.position_at_end(go)
+        k = 0
+        sret_ptr: ir.Value | None = None
+        if abi.ret.kind == "sret":
+            sret_ptr = w.args[0]
+            k = 1
+        args: list[ir.Value] = []
+        if by_pointer(fn.ret):
+            if sret_ptr is not None:
+                args.append(sret_ptr)
+            else:
+                assert ret_tmp is not None
+                args.append(b.bitcast(ret_tmp, m.ptr_type))
+        i = 0
+        while i < len(params):
+            p = params[i]
+            a = abi.params[i]
+            i += 1
+            if a.kind == "ignore":
+                continue
+            if a.kind == "direct" and a.parts[0].kind == "mem":
+                args.append(w.args[k])
+                k += 1
+                continue
+            if a.kind == "byval" or a.kind == "ref":
+                ptr = w.args[k]
+                k += 1
+            else:
+                slot = slots[i]
+                n = 0
+                while n < len(a.parts):
+                    llty = m.c_type(a.parts[n])
+                    b.store(w.args[k], byte_ptr(b, slot, 8 * n, llty))
+                    k += 1
+                    n += 1
+                ptr = slot
+            if by_pointer(p):
+                args.append(b.bitcast(ptr, m.ptr_type))
+            else:
+                args.append(b.load(byte_ptr(b, ptr, 0, m.mem_type(p)), typ=m.mem_type(p)))
+        result = b.call(m.functions[fn], args)
+        r = abi.ret
+        if isinstance(fn.ret, T.NeverType):
+            b.unreachable()
+            return
+        if r.kind == "ignore":
+            b.ret_void()
+            return
+        if r.kind == "sret":
+            assert sret_ptr is not None
+            if not by_pointer(fn.ret):
+                b.store(result, byte_ptr(b, sret_ptr, 0, m.mem_type(fn.ret)))
+            b.ret_void()
+            return
+        if r.kind == "direct" and r.parts[0].kind == "mem":
+            b.ret(result)
+            return
+        out = slots[0]
+        if by_pointer(fn.ret):
+            assert ret_tmp is not None
+            out = ret_tmp
+        else:
+            b.store(result, byte_ptr(b, out, 0, m.mem_type(fn.ret)))
+        if r.kind == "pair":
+            lo = m.c_type(r.parts[0])
+            hi = m.c_type(r.parts[1])
+            st_ty = ir.LiteralStructType([lo, hi])
+            v: ir.Value = ir.Constant(st_ty, None)
+            v = b.insert_value(v, b.load(byte_ptr(b, out, 0, lo), typ=lo), 0)
+            v = b.insert_value(v, b.load(byte_ptr(b, out, 8, hi), typ=hi), 1)
+            b.ret(v)
+            return
+        llty = m.c_type(r.parts[0])
+        b.ret(b.load(byte_ptr(b, out, 0, llty), typ=llty))
+
+
+def byte_ptr(b: ir.IRBuilder, base: ir.Value, off: int, llty: ir.Type) -> ir.Value:
+    """``base + off`` bytes as a pointer to ``llty`` (llvmlite types allocas)."""
+    p = base
+    if not p.type.is_opaque:
+        p = b.bitcast(p, ir.PointerType(ir.IntType(8)))
+    if off != 0:
+        p = b.gep(p, [ir.Constant(I64, off)])
+    if p.type.is_opaque:
+        return p
+    if isinstance(llty, ir.PointerType):
+        # A slot holding a pointer is addressed as `i8**` (see
+        # ``FunctionGen.typed_ptr``).
+        return b.bitcast(p, ir.PointerType(ir.PointerType(ir.IntType(8))))
+    return b.bitcast(p, ir.PointerType(llty))
 
 
 class LocatedUnreachable(ir.Unreachable):

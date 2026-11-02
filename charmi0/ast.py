@@ -626,6 +626,10 @@ class StructType(Expr):
     # whose `quote` wrote the type (0: the user's), so a macro-made `Self`
     # inside it names it.
     hygiene: int = 0
+    # Phase 6a (decisions D-332): sema's stand-in for a ``UnionType`` (its
+    # ``as_struct``): the same fields, declarations and attributes, made
+    # into a ``types.StructType`` with ``is_union``.
+    is_union: bool = False
 
 
 @dataclass(eq=False)
@@ -653,9 +657,14 @@ class EnumType(Expr):
 
 @dataclass(eq=False)
 class UnionType(Expr):
+    """``union { a: u32, b: f32 }`` (spec 3; phase 6a, decisions D-332).
+    ``as_struct``: the ``StructType`` node (``is_union`` set) sema checks it
+    as, made once on first use so that every evaluation sees one node."""
+
     fields: list[FieldDecl]
     decls: list[Item]
     attrs: list[Attribute] = field(default_factory=list)  # `@repr(c) union {...}`
+    as_struct: "StructType | None" = None
 
 
 @dataclass(eq=False)

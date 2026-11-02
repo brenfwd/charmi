@@ -221,6 +221,8 @@ def kind_name(t: T.Type) -> str:
         return "Array"
     if isinstance(t, T.TupleType):
         return "Tuple"
+    if isinstance(t, T.StructType) and t.is_union:
+        return "Union"  # an untagged union (phase 6a, D-332)
     if isinstance(t, T.StructType):
         return "Struct"  # also a closure's type (spec 3.3)
     if isinstance(t, T.EnumType):

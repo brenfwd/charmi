@@ -121,6 +121,11 @@ class Options:
         # `--leak-check` (phase 5f, D-255): None takes `[build] leak_check`
         # of charmi.toml (off without it).
         self.leak_check: bool | None = None
+        # Phase 6a (D-337, D-338): `--link-arg FLAG`s (after `[build]
+        # link_args` of charmi.toml), and `--emit-obj PATH`: write the
+        # object there instead of linking.
+        self.link_args: list[str] = []
+        self.emit_obj_path: str | None = None
         # The build target (phase 5.3, decisions D-324): a
         # `targets.TargetInfo` resolved from `--target` / `--cpu` /
         # `--target-features` once, before resolve; None: the default
@@ -366,20 +371,62 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
     elif stage == "stack":
         from . import callgraph
         entry = program_entry(res.program)
+        g = res.callgraph
+        if not isinstance(g, callgraph.CallGraph):
+            g = callgraph.build(res.program)
         if entry is not None:
-            g = res.callgraph
-            if not isinstance(g, callgraph.CallGraph):
-                g = callgraph.build(res.program)
             res.stack_bound = callgraph.check_stack_bounds(g, res.frame_sizes, entry, res.main_stack,
                                                            res.main_stack_how, diags)
+        # Each function C calls, against what a C caller leaves (phase 6a, D-336).
+        for fn in g.functions:
+            if fn.c_abi:
+                callgraph.check_stack_bounds(g, res.frame_sizes, fn, callgraph.FOREIGN_STACK,
+                                             "a C caller must leave", diags, True)
     elif stage == "link":
         libs = list(res.program.link_libs)
         if "m" not in libs and res.needs_libm:
             libs.append("m")
-        if link(res.object_code, opts.output, libs, opts.target_triple, diags):
+        if link(res.object_code, opts.output, libs, opts.target_triple, diags, link_args_of(res, opts)):
             res.exe_path = opts.output
+    elif stage == "object":
+        write_object(res.object_code, opts.emit_obj_path, diags)
     else:
         raise ValueError(f"unknown stage {stage!r}")
+
+
+def link_args_of(res: Result, opts: Options) -> list[str]:
+    """``[build] link_args`` of the program's charmi.toml, then the
+    ``--link-arg`` flags (phase 6a, D-337)."""
+    out: list[str] = []
+    manifest = None
+    if res.search is not None:
+        manifest = manifest_of(res.search)
+    if manifest is not None:
+        for a in manifest_link_args(manifest):
+            out.append(a)
+    for a in opts.link_args:
+        out.append(a)
+    return out
+
+
+def manifest_link_args(manifest: object) -> list[str]:
+    from . import project
+    if isinstance(manifest, project.Manifest):
+        return manifest.link_args
+    return []
+
+
+def write_object(object_code: bytes | None, path: str | None, diags: Diagnostics) -> None:
+    """``--emit-obj PATH`` (phase 6a, D-338): the object file, start-up
+    included only when the program has `main`; D002 if it cannot be
+    written."""
+    if object_code is None or path is None:
+        return
+    try:
+        with open(path, "wb") as f:
+            f.write(object_code)
+    except OSError as exc:
+        diags.error("D002", f"cannot write the object file `{path}`: {exc.strerror}", None)
 
 
 def choose_leak_check(res: Result, opts: Options) -> bool:
@@ -561,11 +608,13 @@ class Variant:
     ``emit_llvm_path``."""
 
     def __init__(self, opt_level: object = 0, debug: bool = False, output: str | None = None,
-                 emit_llvm_path: str | None = None):
+                 emit_llvm_path: str | None = None, link_args: list[str] | None = None):
         self.opt_level = opt_level
         self.debug = debug
         self.output = output
         self.emit_llvm_path = emit_llvm_path
+        # The set's own `--link-arg`s, after the front end's (phase 6a, D-337).
+        self.link_args: list[str] = list(link_args or [])
 
 
 class FrontEnd:
@@ -611,6 +660,7 @@ def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
     opts.debug = v.debug
     opts.output = v.output
     opts.emit_llvm_path = v.emit_llvm_path
+    opts.link_args = list(front.opts.link_args) + v.link_args
     diags = copy.copy(front.diags)
     diags.items = list(front.diags.items)
     diags.instance_seen = dict(front.diags.instance_seen)
@@ -736,6 +786,9 @@ def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
         return res
     if not run_stage("stack", res, opts, diags):
         return res
+    if opts.emit_obj_path is not None:
+        if not run_stage("object", res, opts, diags) or diags.error_count() > 0:
+            return res
     if opts.output is not None:
         if not run_stage("link", res, opts, diags):
             return res
@@ -827,9 +880,11 @@ def needs_libm(ir_text: str) -> bool:
 
 
 def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
-         diags: Diagnostics) -> bool:
-    """Link one object file into the executable ``output``.  D002 on failure,
-    with the linker's output in a note (``TooManyErrors`` propagates)."""
+         diags: Diagnostics, link_args: list[str] | None = None) -> bool:
+    """Link one object file into the executable ``output``: the object,
+    then ``link_args`` (`[build] link_args`, `--link-arg`; phase 6a, D-337),
+    then ``-l`` for each `@link` library.  D002 on failure, with the
+    linker's output in a note (``TooManyErrors`` propagates)."""
     if os.path.isdir(output):
         diags.error("D002", f"cannot write the executable `{output}`: it is a directory", None,
                     notes=["choose another output path with `-o PATH` (or another `[package] name`)"])
@@ -848,6 +903,9 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         cmd.append("-o")
         cmd.append(output)
         cmd.append("-pthread")  # the start-up runs `main` on a thread (decisions D-132)
+        if link_args is not None:
+            for a in link_args:
+                cmd.append(a)
         for lib in libs:
             cmd.append("-l" + lib)
         try:

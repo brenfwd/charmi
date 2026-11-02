@@ -100,8 +100,8 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([a.name for a in s.value.attrs], ["satisfies"])
         e = mod.items[3]
         assert isinstance(e, ast.ConstDecl) and isinstance(e.value, ast.EnumType)
-        self.assertEqual([a.name for a in e.attrs], ["repr"])  # only `@satisfies` moves
-        self.assertEqual([a.name for a in e.value.attrs], ["satisfies"])
+        self.assertEqual([a.name for a in e.attrs], [])  # `@satisfies` and `@repr` move (D-294, D-330)
+        self.assertEqual(sorted([a.name for a in e.value.attrs]), ["repr", "satisfies"])
         k = mod.items[4]
         assert isinstance(k, ast.ConstDecl)
         self.assertEqual([a.name for a in k.attrs], ["satisfies"])  # T039 in sema

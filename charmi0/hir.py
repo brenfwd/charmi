@@ -214,6 +214,11 @@ class HFunction:
     is_unsafe: bool = False
     is_pub: bool = False
     is_export: bool = False  # @export / main: external linkage
+    # Phase 6a (decisions D-333, D-335): C code calls it -- an `@export("sym")`
+    # function (``c_symbol`` "sym", also ``is_export``) or an item-level
+    # `extern "c" fn` with a body (``c_symbol`` ""); see ``cir.Function``.
+    c_abi: bool = False
+    c_symbol: str = ""
     owner: Type | None = None  # struct or enum whose body declares this fn
     locals: list[HLocal] = field(default_factory=list)  # every local incl. params
     # For the call function of a closure literal (phase 2e, decisions
@@ -494,6 +499,14 @@ class HFnRef(HExpr):
     ``unsafe fn``s and ``main`` are never values (sema rejects them)."""
 
     func: "HFunction"
+
+
+@dataclass(eq=False)
+class HExternRef(HExpr):
+    """An extern function named without a call (phase 6a, decisions D-333):
+    its address, of the ``extern "c" fn`` type ``ty``."""
+
+    ext: "HExtern"
 
 
 @dataclass(eq=False)
@@ -1270,10 +1283,15 @@ class HUpcast(HExpr):
 
 @dataclass(eq=False)
 class HStructLit(HExpr):
-    """All fields present, in declaration order: ``fields[i]`` initializes field i."""
+    """All fields present, in declaration order: ``fields[i]`` initializes field i.
+
+    A union literal (phase 6a, decisions D-332) names exactly one member:
+    ``union_member`` is its index and ``fields`` holds its one value (-1 for
+    a struct)."""
 
     struct: StructType
     fields: list[HExpr]
+    union_member: int = -1
 
 
 @dataclass(eq=False)

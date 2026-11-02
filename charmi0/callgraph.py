@@ -58,6 +58,15 @@ from .diagnostics import Diagnostics, Label, Span
 # The stack an extern function is assumed to use without `@stack_hint(N)`
 # (spec 5.5).
 DEFAULT_EXTERN_STACK = 64 * 1024
+# Phase 6a (decisions D-336): the stack a C caller must leave for a C entry
+# (an `@export` or an item-level `extern "c" fn`), which P007 checks each
+# one against (``codegen.FOREIGN_STACK``), and the frame of the entry's
+# C-ABI wrapper that converts the arguments.
+FOREIGN_STACK = 64 * 1024
+C_ENTRY_FRAME = 512
+# The callee of a call through an `extern "c" fn` pointer that may reach C
+# code (an extern's address): assumed to use ``DEFAULT_EXTERN_STACK``.
+C_POINTER = cir.ExternFn(name="(a C function pointer)", params=[], ret=T.VOID)
 # The main thread's stack bound without `--main-stack` (spec 5.5).
 DEFAULT_MAIN_STACK = 8 * 1024 * 1024
 # Added to each frame LLVM reports: the return address the call pushes
@@ -416,6 +425,9 @@ def build(prog: cir.Program) -> CallGraph:
                         for a in g.taken:
                             if a.ty == ft:
                                 targets.append((a.fn, CallSite(inst.span, True, ft, a.span, inst.in_unsafe)))
+                        if ft.c_abi:
+                            # It may hold a C function's address (D-336).
+                            targets.append((C_POINTER, CallSite(inst.span, True, ft, None, inst.in_unsafe)))
                 elif inst.slot is not None:
                     # A call through a view (phase 4h, decisions D-203): every
                     # function in that slot of every table of the interface
@@ -725,7 +737,9 @@ class StackBounds:
         return self.frames[i] + FRAME_OVERHEAD
 
 
-def compute_bounds(g: CallGraph, frames: list[int]) -> StackBounds:
+def compute_bounds(g: CallGraph, frames: list[int], extern_extra: int = 0) -> StackBounds:
+    """``extern_extra``: added to every extern call (D-336: the deepest C
+    entry, which C code may call back while the extern runs)."""
     n = len(g.functions)
     sb = StackBounds(g, frames)
     succ: list[list[int]] = []
@@ -748,7 +762,7 @@ def compute_bounds(g: CallGraph, frames: list[int]) -> StackBounds:
             for e in g.edges[v]:
                 callee = e.callee
                 if isinstance(callee, cir.ExternFn):
-                    c = extern_stack(callee)
+                    c = extern_stack(callee) + extern_extra
                 else:
                     j = g.index[callee]
                     if sb.comp_of[j] == ci:
@@ -996,15 +1010,45 @@ MAX_PATH_STEPS = 16
 PATH_TAIL_STEPS = 3
 
 
+def c_entry_extra(g: CallGraph, table: list[int]) -> int:
+    """The stack a C callback may add below an extern call (phase 6a,
+    decisions D-336): the deepest bound of the program's C entries (their
+    own extern calls counted once, without it -- a callback that C code
+    re-enters from inside itself is recursion through `unsafe` code, whose
+    depth is the programmer's) plus the entry's wrapper frame; 0 without
+    C entries."""
+    entries: list[int] = []
+    i = 0
+    while i < len(g.functions):
+        if g.functions[i].c_abi:
+            entries.append(i)
+        i += 1
+    if len(entries) == 0:
+        return 0
+    sb = compute_bounds(g, table)
+    best = 0
+    for i in entries:
+        if sb.bounds[i].total > best:
+            best = sb.bounds[i].total
+    return best + C_ENTRY_FRAME
+
+
 def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function, limit: int,
-                       limit_how: str, diags: Diagnostics) -> int:
+                       limit_how: str, diags: Diagnostics, c_entry: bool = False) -> int:
     """P007 for the entry point ``entry``: its deepest stack (``frames``:
     the frame sizes LLVM reported, by symbol) must be at most ``limit``
-    bytes (``limit_how`` says where the limit comes from).  Returns the
-    bound."""
-    sb = compute_bounds(g, frame_table(g, frames))
+    bytes (``limit_how`` says where the limit comes from).  ``c_entry``:
+    ``entry`` is called from C (an `@export` / `extern "c" fn`, D-336), and
+    ``limit`` is what its C caller must leave.  Returns the bound."""
+    table = frame_table(g, frames)
+    extra = 0
+    if not c_entry:
+        extra = c_entry_extra(g, table)
+    sb = compute_bounds(g, table, extra)
     i = g.index[entry]
     total = sb.bounds[i].total + LEAF_RESERVE
+    if c_entry:
+        total += C_ENTRY_FRAME
     if total <= limit:
         return total
     # One step per component on the deepest path: its notes and the label
@@ -1065,6 +1109,14 @@ def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function
     span = entry.name_span
     if span is None:
         span = entry.span
+    if c_entry:
+        diags.error("P007", f"the stack of the C entry `{entry.name}` may need {fmt_bytes(total)}, more than the "
+                    f"{fmt_bytes(limit)} a C caller must leave", span, label="the deepest call path starts here",
+                    secondary=secondary, notes=notes,
+                    help="C may call it on a thread Charmi did not start, with only the stack a C caller "
+                         "promises: make the deepest path shallower, or keep large buffers in memory from an "
+                         "allocator (decisions D-336)")
+        return total
     diags.error("P007", f"the stack of `{entry.name}` may need {fmt_bytes(total)}, more than the main thread's "
                 f"{fmt_bytes(limit)}", span, label="the deepest call path starts here",
                 secondary=secondary, notes=notes,

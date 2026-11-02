@@ -405,17 +405,37 @@ class FnType(Type):
     """``fn(A, B) R`` (spec 3, decisions D-090): a pointer to a Charmi
     function, free and copyable, compared structurally.  Values are made
     from free and associated functions (``HFnRef``) and from closures
-    without captures (spec 3.3); ``variadic`` is not accepted by sema yet."""
+    without captures (spec 3.3).
+
+    ``c_abi`` (phase 6a, spec 7.2, decisions D-333): ``extern "c" fn(A, B)
+    R``, a C function pointer -- free, pointer-sized, FFI-safe, distinct
+    from every Charmi ``fn`` type (the field takes part in the structural
+    equality); calling one is ``unsafe``.  Values: an extern function named
+    without a call and an item-level ``extern "c" fn f(..) R { .. }``.
+    ``variadic`` only with ``c_abi`` (``extern "c" fn(*u8, ...) i32``)."""
 
     params: tuple[Type, ...]
     ret: Type
     variadic: bool = False
+    c_abi: bool = False
 
     def __str__(self) -> str:
         ps = ", ".join(str(p) for p in self.params)
         if self.variadic:
             ps = ps + ", ..." if ps else "..."
+        if self.c_abi:
+            return f"extern \"c\" fn({ps}) {self.ret}"
         return f"fn({ps}) {self.ret}"
+
+
+def is_c_fn(t: "Type | None") -> bool:
+    """``extern "c" fn(..)``: a C function pointer (phase 6a, D-333)."""
+    return isinstance(t, FnType) and t.c_abi
+
+
+def is_c_fn_option(t: "Type | None") -> bool:
+    """``?extern "c" fn(..)``: null is ``None`` (phase 6a, D-333)."""
+    return isinstance(t, EnumType) and t.niche and is_c_fn(variant_payload(t, SOME_VARIANT))
 
 
 # ---------------------------------------------------------------------------
@@ -1009,7 +1029,16 @@ class StructType(Type):
     assoc: dict[str, object] = field(default_factory=dict)
     span: "Span | None" = None
     module: object = None
+    # Phase 6a (spec 7.2, decisions D-330, D-331): ``@repr(c)`` -- fields in
+    # declaration order at their C offsets; ``packed`` (``@repr(c,
+    # packed)``): alignment 1, no padding.  ``is_union``: an untagged
+    # ``union`` (spec 3, D-332) -- every member at offset 0, size the
+    # largest member rounded up to the largest alignment (always C layout,
+    # so ``repr_c`` is set too); writing a member is safe, reading one
+    # ``unsafe``.
     repr_c: bool = False
+    packed: bool = False
+    is_union: bool = False
     pub_destructure: bool = False
     exported: bool = False
     closure: "ClosureInfo | None" = None
@@ -1318,7 +1347,9 @@ def make_option(payload: Type) -> EnumType:
     """A new ``Option(payload)`` instance (sema memoizes them per program)."""
     et = EnumType(name=option_name(payload), builtin="Option", args=(payload,), tag_type=U8)
     et.variants = [EnumVariant("Some", payload), EnumVariant("None", None)]
-    et.niche = isinstance(payload, RefType)
+    # ``?extern "c" fn`` uses the null pointer as `None` like ``?*T``
+    # (phase 6a, D-333).
+    et.niche = isinstance(payload, RefType) or is_c_fn(payload)
     et.kind_complete = True  # its variants are final (D-284)
     return et
 
@@ -1967,6 +1998,9 @@ class StructLayoutInfo:
         self.order = order
         self.size = size
         self.align = align
+        # ``offsets[i]``: the byte offset of declaration field ``i`` (empty
+        # without a layout).
+        self.offsets: list[int] = []
 
 
 def struct_layout_info(st: StructType) -> StructLayoutInfo:
@@ -1977,6 +2011,41 @@ def struct_layout_info(st: StructType) -> StructLayoutInfo:
         fields.append(layout_of(f.ty))
     n = len(st.fields)
     order: list[int] = []
+    if st.is_union:
+        # Every member at offset 0 (phase 6a, D-332).
+        size = 0
+        best = 1
+        for fl in fields:
+            if fl.size < 0 or fl.align < 0:
+                info0 = StructLayoutInfo(list(range(n)), -1, -1)
+                return info0
+            if fl.size > size:
+                size = fl.size
+            if fl.align > best:
+                best = fl.align
+        offs: list[int] = []
+        for i in range(n):
+            order.append(i)
+            offs.append(0)
+        info = StructLayoutInfo(order, _round_up(size, best), best)
+        info.offsets = offs
+        st.layout_info = info
+        return info
+    if st.packed:
+        # `@repr(c, packed)`: declaration order, no padding, alignment 1.
+        offset = 0
+        offs = []
+        for i in range(n):
+            fl = fields[i]
+            if fl.size < 0 or fl.align < 0:
+                return StructLayoutInfo(list(range(n)), -1, -1)
+            order.append(i)
+            offs.append(offset)
+            offset += fl.size
+        info = StructLayoutInfo(order, offset, 1)
+        info.offsets = offs
+        st.layout_info = info
+        return info
     if st.repr_c:
         for i in range(n):
             order.append(i)
@@ -1995,8 +2064,37 @@ def struct_layout_info(st: StructType) -> StructLayoutInfo:
         parts.append(fields[i])
     whole = _record_layout(parts)
     info = StructLayoutInfo(order, whole.size, whole.align)
+    if whole.size >= 0:
+        offs = []
+        for i in range(n):
+            offs.append(0)
+        offset = 0
+        for i in order:
+            offset = _round_up(offset, fields[i].align)
+            offs[i] = offset
+            offset += fields[i].size
+        info.offsets = offs
     st.layout_info = info
     return info
+
+
+def field_offset(st: StructType, index: int) -> int:
+    """The byte offset of declaration field ``index`` (-1 without a
+    layout); 0 for every member of a union."""
+    info = struct_layout_info(st)
+    if index < 0 or index >= len(info.offsets):
+        return -1
+    return info.offsets[index]
+
+
+def misaligned_field(st: StructType, index: int) -> bool:
+    """A field of a ``@repr(c, packed)`` struct whose type needs an
+    alignment above 1 (phase 6a, D-331): the struct itself is only
+    1-aligned, so the field may sit at any address and no reference to it
+    may exist (codegen accesses it with ``align 1``)."""
+    if not st.packed:
+        return False
+    return align_of(st.fields[index].ty) > 1
 
 
 def struct_field_order(st: StructType) -> list[int]:
@@ -2017,8 +2115,13 @@ def _round_up(n: int, align: int) -> int:
 def is_plain_data(t: Type) -> bool:
     """Types ``@bit_cast`` accepts (decisions D-061): integers, floats, raw
     pointers, and arrays of them -- every bit pattern of the right size is
-    meaningful and there is no padding."""
+    meaningful and there is no padding.  Also C function pointers
+    ``extern "c" fn(..)`` and ``?extern "c" fn(..)`` (phase 6a review,
+    D-339): pointer-sized like ``*T``; a non-null result is the unsafe
+    caller's promise, as for a raw pointer it dereferences."""
     if isinstance(t, (IntType, FloatType, RawPtrType)):
+        return True
+    if is_c_fn(t) or is_c_fn_option(t):
         return True
     if isinstance(t, ArrayType):
         return is_plain_data(t.elem)

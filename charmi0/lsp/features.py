@@ -270,6 +270,14 @@ def is_linear_type(ty: object) -> bool:
 
 
 def fn_signature(idx: Index, d: Def) -> str:
+    head, parts, tail = fn_signature_parts(idx, d)
+    return head + ", ".join(parts) + tail
+
+
+def fn_signature_parts(idx: Index, d: Def) -> tuple[str, list[str], str]:
+    """``fn_signature`` split for signature help (phase 6a): the text up to
+    and including ``(``, one entry per parameter (``...`` last for a
+    variadic extern) and the text from ``)`` on."""
     fn = d.node
     hf = d.hfunc
     parts: list[str] = []
@@ -302,14 +310,16 @@ def fn_signature(idx: Index, d: Def) -> str:
     head = ""
     if getattr(fn, "is_pub", False):
         head += "pub "
-    if d.kind == "extern_fn":
+    if d.kind == "extern_fn" or getattr(fn, "abi", None):
+        # An extern declaration, or an item-level `extern "c" fn` callback
+        # with a body (phase 6a, D-333).
         head += f'extern "{getattr(fn, "abi", None) or "c"}" '
     if getattr(fn, "is_unsafe", False):
         head += "unsafe "
-    sig = f"{head}fn {d.name}({', '.join(parts)})"
+    tail = ")"
     if ret:
-        sig += " " + ret
-    return sig
+        tail += " " + ret
+    return f"{head}fn {d.name}(", parts, tail
 
 
 def interface_decl_text(idx: Index, d: Def, max_members: int = 24) -> str:
@@ -536,6 +546,9 @@ def def_notes(idx: Index, d: Def) -> list[str]:
         fns = [m.name for m in d.children if m.kind in ("method", "assoc_fn")]
         if fns:
             notes.append("associated fns: " + ", ".join(f"`{n}`" for n in fns))
+        cl = c_layout_note(d.ctype)
+        if cl is not None:
+            notes.append(cl)
     if k in ("field", "variant") and d.owner is not None:
         owner_kind = kind_of(idx, d.owner)
         notes.append(f"{KIND_WORDS[k]} of {owner_kind} {d.owner.kind} `{d.owner.name}`")
@@ -552,6 +565,33 @@ def def_notes(idx: Index, d: Def) -> list[str]:
         elif k == "var":
             notes.append("mutable local")
     return notes
+
+
+def c_layout_note(ct: object) -> str | None:
+    """A `@repr(c)` / packed struct's or a union's C layout (phase 6a,
+    D-330..D-332): its size, alignment and each field's offset."""
+    if not isinstance(ct, T.StructType):
+        return None
+    if not (ct.repr_c or ct.packed or ct.is_union):
+        return None
+    try:
+        info = T.struct_layout_info(ct)
+    except Exception:
+        return None
+    if info.size < 0 or len(info.offsets) != len(ct.fields):
+        return None
+    word = "union" if ct.is_union else ("packed" if ct.packed else "`@repr(c)`")
+    parts = [f"`{f.name}` @{info.offsets[k]}" for k, f in enumerate(ct.fields[:MAX_LAYOUT_FIELDS])]
+    if len(ct.fields) > MAX_LAYOUT_FIELDS:
+        parts.append(f"... {len(ct.fields) - MAX_LAYOUT_FIELDS} more")
+    line = f"C layout ({word}): size {info.size}, align {info.align}"
+    if parts:
+        line += "; offsets " + ", ".join(parts)
+    return line
+
+
+# A C-layout hover note lists at most this many field offsets (phase 6a).
+MAX_LAYOUT_FIELDS = 16
 
 
 # A generic's hover lists at most this many of its instances (phase 4b).
@@ -1253,6 +1293,12 @@ def hover(idx: Index, li: LineIndex, offset: int) -> dict | None:
     mc = idx.macro_at(offset)
     if mc is not None:
         return {"contents": {"kind": "markdown", "value": macro_hover(mc, idx)}, "range": li.range_of(mc[0], mc[1])}
+    anode = idx.attr_at(offset)
+    if anode is not None:
+        amd = attribute_hover(idx, anode)
+        if amd is not None:
+            end = anode.span.start + 1 + len(anode.name)
+            return {"contents": {"kind": "markdown", "value": amd}, "range": li.range_of(anode.span.start, end)}
     bnode = idx.builtin_at(offset)
     if bnode is not None:
         bmd = builtin_hover(idx, bnode)
@@ -2544,6 +2590,8 @@ def completion(idx: Index, offset: int) -> dict:
         return {"isIncomplete": False, "items": mi}
     if prefix_start > 0 and text[prefix_start - 1] == "@":
         return {"isIncomplete": False, "items": builtin_items()}
+    if in_repr_args(text, prefix_start):
+        return {"isIncomplete": False, "items": repr_arg_items()}
     items: list[dict] = []
     seen: set[str] = set()
     for d in sorted(idx.visible_locals(offset), key=lambda x: x.name):
@@ -2597,12 +2645,60 @@ BUILTINS: list[tuple[str, str, str]] = [
 ]
 
 
+# Item attributes (phase 6a): hover on `@name` and completion after `@`.
+ATTRIBUTES: list[tuple[str, str, str]] = [
+    ("repr", "@repr(c) / @repr(c, packed)",
+     "C layout for a struct or union type expression: fields in declaration order with C padding; "
+     "`packed` drops padding (alignment 1) and forbids references to its fields (T051) (spec 7.2, D-330, D-331)"),
+    ("export", "@export(\"symbol\") pub fn",
+     "export a `pub fn` under a C symbol with the C ABI, callable from C on any thread; FFI-safe signature "
+     "(spec 7.2, D-335)"),
+    ("link", "@link(\"name\")",
+     "link the C library `name` (`-lname`), once per program in first-seen order (spec 7.2, D-337)"),
+    ("recursive", "@recursive(max_depth = N)",
+     "allow recursion through this function: depth checked at run time, `!T` return (spec 5.5, D-128)"),
+    ("stack_hint", "@stack_hint(bytes)",
+     "the stack bytes an extern function needs, for the static stack bound (P007)"),
+    ("satisfies", "@satisfies(I, ..)", "declare that a type satisfies interfaces; checked here (D-294)"),
+    ("not_send", "@not_send", "values of this type may not cross threads"),
+    ("target_features", "@target_features(\"..\")", "CPU features this function may use (phase 5.3, D-325)"),
+]
+
+# `@repr(` arguments.
+REPR_ARGS: list[tuple[str, str]] = [
+    ("c", "C layout: declaration order, C padding and alignment"),
+    ("packed", "with `c`: no padding, alignment 1; field references are refused (T051)"),
+]
+
+
+def attribute_hover(idx: Index, node: A.Attribute) -> str | None:
+    for name, sig, doc in ATTRIBUTES:
+        if name == node.name:
+            return hover_markdown(sig, [doc], None)
+    return None
+
+
 def builtin_items() -> list[dict]:
     items: list[dict] = []
     for name, sig, doc in BUILTINS:
         items.append({"label": name, "kind": CK_FUNCTION, "detail": sig, "documentation": doc,
                       "sortText": "0" + name})
+    for name, sig, doc in ATTRIBUTES:
+        items.append({"label": name, "kind": CK_KEYWORD, "detail": sig, "documentation": doc,
+                      "sortText": "1" + name})
     return items
+
+
+def in_repr_args(text: str, at: int) -> bool:
+    """Whether ``at`` is inside the parentheses of a `@repr(` on its line."""
+    line_start = text.rfind("\n", 0, at) + 1
+    k = text.rfind("@repr(", line_start, at)
+    return k >= 0 and ")" not in text[k:at]
+
+
+def repr_arg_items() -> list[dict]:
+    return [{"label": n, "kind": CK_KEYWORD, "detail": "@repr(" + n + ")", "documentation": doc, "sortText": "0" + n}
+            for n, doc in REPR_ARGS]
 
 
 # ---------------------------------------------------------------------------
@@ -2768,6 +2864,14 @@ def is_type_param(d: Def) -> bool:
     return isinstance(ty, A.Name) and ty.ident == "type"
 
 
+def is_type_alias(d: Def) -> bool:
+    """A constant whose value is a type other than a struct, union or enum
+    declaration (those have their own kinds): a function pointer, array,
+    pointer, slice, optional or primitive type."""
+    cv = d.const_value
+    return getattr(cv, "kind", None) == "type" and getattr(cv, "type_value", None) is not None
+
+
 def semantic_legend() -> dict:
     return {"tokenTypes": list(TOKEN_TYPES), "tokenModifiers": list(TOKEN_MODIFIERS)}
 
@@ -2796,6 +2900,10 @@ def semantic_tokens(idx: Index, li: LineIndex) -> dict:
                 tname = KIND_TOKEN.get(d.kind, tname)
         if is_type_param(d):
             tname = "typeParameter"  # `comptime T: type` and its uses (phase 4b)
+        elif d.kind in ("const", "local_const") and is_type_alias(d):
+            # `const Cmp = extern "c" fn(*u8, *u8) i32`, `const B = [4]u8`:
+            # a name for a type is a `type` token (phase 6a).
+            tname = "type"
         last_key = (o.start, o.end)
         mods = 0
         if o.is_def:
@@ -3053,3 +3161,176 @@ def line_end_of(text: str, off: int) -> int:
     if k < 0:
         return len(text)
     return k + 1
+
+
+# -- signature help (phase 6a) ----------------------------------------------
+
+MAX_SIGNATURE_SCAN = 200_000  # characters scanned before the cursor
+
+
+def open_call_at(text: str, offset: int) -> tuple[int, int] | None:
+    """(offset of the ``(``, index of the argument under ``offset``) of the
+    innermost call parenthesis still open at ``offset``; ``None`` in a
+    comment or string, or when the innermost open bracket is not a ``(``
+    (a struct literal or array inside the arguments).  A plain forward scan
+    with a bracket stack: strings, character literals, ``//`` comments and
+    ``\\\\`` raw lines are skipped; a ``;`` or a ``}`` that closes nothing
+    resets it."""
+    start = 0
+    if offset > MAX_SIGNATURE_SCAN:
+        start = text.rfind("\n", 0, offset - MAX_SIGNATURE_SCAN) + 1
+    stack: list[list[object]] = []  # [bracket, offset, commas]
+    i = start
+    n = min(offset, len(text))
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i)
+            if nl < 0 or nl >= n:
+                return None
+            i = nl + 1
+            continue
+        if c == "\\" and i + 1 < n and text[i + 1] == "\\":
+            nl = text.find("\n", i)
+            if nl < 0 or nl >= n:
+                return None
+            i = nl + 1
+            continue
+        if c == '"' or (c == "'" and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+                                          and text[i - 1] != "b")):
+            q = c
+            i += 1
+            while i < n and text[i] != q and text[i] != "\n":
+                if text[i] == "\\":
+                    i += 1
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+            continue
+        if c == "(" or c == "[" or c == "{":
+            stack.append([c, i, 0])
+        elif c == ")" or c == "]" or c == "}":
+            want = "(" if c == ")" else ("[" if c == "]" else "{")
+            # Pop to the matching opener; an unmatched closer resets.
+            k = len(stack) - 1
+            while k >= 0 and stack[k][0] != want:
+                k -= 1
+            if k < 0:
+                stack = []
+            else:
+                del stack[k:]
+        elif c == "," and stack:
+            stack[-1][2] = int(stack[-1][2]) + 1
+        i += 1
+    if not stack or stack[-1][0] != "(":
+        return None
+    return int(stack[-1][1]), int(stack[-1][2])
+
+
+def signature_info(label_head: str, parts: list[str], tail: str, doc: str | None) -> dict:
+    label = label_head
+    params: list[dict] = []
+    k = 0
+    while k < len(parts):
+        if k > 0:
+            label += ", "
+        params.append({"label": [len(label), len(label) + len(parts[k])]})
+        label += parts[k]
+        k += 1
+    label += tail
+    info: dict = {"label": label, "parameters": params}
+    if doc:
+        info["documentation"] = {"kind": "markdown", "value": doc}
+    return info
+
+
+def fn_type_signature(ty: T.FnType) -> dict:
+    """A C function pointer or a Charmi ``fn`` value: its type, one
+    parameter per argument type (phase 6a, D-333)."""
+    parts = [type_str(p) or str(p) for p in ty.params]
+    if ty.variadic:
+        parts.append("...")
+    head = 'extern "c" fn(' if ty.c_abi else "fn("
+    return signature_info(head, parts, ") " + (type_str(ty.ret) or str(ty.ret)), None)
+
+
+def callee_def(idx: Index, s: int, e: int) -> Def | None:
+    o = idx.occurrence_at(s)
+    if o is not None and o.start == s and o.end == e and o.defn is not None:
+        return o.defn
+    # A stale or partial analysis (the call being typed does not parse
+    # yet): a unique function of that name declared in this file.
+    name = idx.text[s:e]
+    found: Def | None = None
+    for d in idx.defs:
+        if d.name == name and d.kind in FN_KINDS:
+            if found is not None:
+                return None
+            found = d
+    return found
+
+
+def drops_self(idx: Index, d: Def, s: int) -> bool:
+    """A method called as ``x.m(..)``: its ``self`` is the receiver, not an
+    argument; ``T.m(x, ..)`` passes it explicitly."""
+    if d.kind != "method":
+        return False
+    j = s
+    while j > 0 and idx.text[j - 1] in " \t":
+        j -= 1
+    if j == 0 or idx.text[j - 1] != ".":
+        return False
+    r = word_at(idx.text, j - 1)
+    if r is None:
+        return True  # `f().m(`, `a[0].m(`: a value
+    ro = idx.occurrence_at(r[0])
+    if ro is not None and ro.defn is not None and ro.defn.kind in TYPE_KINDS + ("const",):
+        return False
+    return True
+
+
+def signature_help(idx: Index, offset: int) -> dict | None:
+    """``textDocument/signatureHelp`` (phase 6a): the signature of the
+    function or function value called by the innermost open ``(`` before
+    the cursor, and the argument the cursor is in.  Functions show their
+    declared signature (an extern or item-level C function with its
+    ``extern "c"`` prefix, a variadic one with a trailing ``...`` that stays
+    active for every extra argument); a value of ``extern "c" fn`` or
+    ``fn`` type shows the type."""
+    text = idx.text
+    oc = open_call_at(text, offset)
+    if oc is None:
+        return None
+    paren, active = oc
+    j = paren
+    while j > 0 and text[j - 1] in " \t":
+        j -= 1
+    w = word_at(text, j - 1) if j > 0 else None
+    if w is None or w[1] != j:
+        return None
+    s, e = w
+    info: dict | None = None
+    d = callee_def(idx, s, e)
+    if d is not None:
+        hidx, td = follow(idx, d)
+        if td.kind in FN_KINDS:
+            head, parts, tail = fn_signature_parts(hidx, td)
+            if drops_self(idx, td, s) and parts and parts[0].startswith("self"):
+                parts = parts[1:]
+            info = signature_info(head, parts, tail, td.doc)
+        elif isinstance(td.hir_type, T.FnType):
+            info = fn_type_signature(td.hir_type)
+    if info is None:
+        hit = idx.type_at(s)
+        if hit is not None and hit[1] == e and isinstance(hit[2], T.FnType):
+            info = fn_type_signature(hit[2])
+    if info is None:
+        return None
+    nparams = len(info["parameters"])
+    if nparams == 0:
+        active = 0
+    elif active >= nparams and info["label"][info["parameters"][-1]["label"][0]:].startswith("..."):
+        # Past the last parameter of a variadic: its `...` stays active.
+        active = nparams - 1
+    return {"signatures": [info], "activeSignature": 0, "activeParameter": active}

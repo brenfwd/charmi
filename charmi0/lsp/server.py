@@ -149,6 +149,7 @@ class Server:
             "textDocument/documentSymbol": self.on_document_symbol,
             "textDocument/codeLens": self.on_code_lens,
             "textDocument/completion": self.on_completion,
+            "textDocument/signatureHelp": self.on_signature_help,
             "textDocument/prepareRename": self.on_prepare_rename,
             "textDocument/rename": self.on_rename,
             "textDocument/semanticTokens/full": self.on_semantic_tokens,
@@ -793,6 +794,12 @@ class Server:
             return {"isIncomplete": False, "items": []}
         return F.completion(idx, offset)
 
+    def on_signature_help(self, params: dict):
+        st, idx, offset = self.index_and_offset(params)
+        if idx is None:
+            return None
+        return F.signature_help(idx, offset)
+
     def on_prepare_rename(self, params: dict):
         st, idx, offset = self.index_and_offset(params)
         if idx is None:
@@ -872,6 +879,7 @@ def capabilities() -> dict:
         "documentHighlightProvider": True,
         "documentSymbolProvider": True,
         "completionProvider": {"triggerCharacters": ["."], "resolveProvider": False},
+        "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [")"]},
         "renameProvider": {"prepareProvider": True},
         "codeLensProvider": {"resolveProvider": False},
         "semanticTokensProvider": {"legend": F.semantic_legend(), "full": True, "range": False},

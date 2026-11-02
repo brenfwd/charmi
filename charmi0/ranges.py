@@ -442,6 +442,21 @@ def cap_facts(facts: dict | None) -> dict | None:
     return res
 
 
+
+def through_union(fn: cir.Function, place: cir.Place) -> bool:
+    """``place`` is (inside) a member of an untagged union (phase 6a,
+    decisions D-332): the range analysis tracks none, since writing one
+    member changes the others."""
+    ty = fn.locals[place.local].ty
+    for p in place.proj:
+        if isinstance(p, cir.ProjDeref):
+            if not isinstance(ty, (T.RefType, T.RawPtrType)):
+                return False
+        if isinstance(p, cir.ProjField) and isinstance(ty, T.StructType) and ty.is_union:
+            return True
+        ty = cir.projected_type(ty, p)
+    return False
+
 class Pred:
     """What a ``bool`` value implies: ``when_true`` / ``when_false`` map
     tracked places ``(local, key)`` to intervals that hold when the bool is
@@ -1191,6 +1206,8 @@ class FunctionRanges:
         proj = place.proj
         if len(proj) == 0:
             return ()
+        if through_union(self.fn, place):
+            return None  # every union member is the same memory (phase 6a, D-332)
         out: list[int] = []
         deref = False
         for p in proj:
@@ -2264,8 +2281,8 @@ class FunctionRanges:
                     self.link_same(st, (dest.local, dkey + (SLICE_LEN_CODE,)), st.same.get(lk, lk))
         elif isinstance(rv, cir.Cast) and same_value_cast(rv):
             self.link(st, rv.operand, dest.local, dkey)  # `T` <-> `Range(T, ..)` (D-120)
-        elif isinstance(rv, cir.MakeStruct) or (isinstance(rv, cir.MakeAggregate) and
-                                                isinstance(rv.ty, T.TupleType)):
+        elif (isinstance(rv, cir.MakeStruct) and rv.union_member < 0) or (isinstance(rv, cir.MakeAggregate) and
+                                                                         isinstance(rv.ty, T.TupleType)):
             # Each integer field equals the place it was copied from: so
             # `(x, y) == (a, b)` (lowered to fields of two new tuples)
             # narrows x, y, a and b.
@@ -2357,6 +2374,8 @@ class FunctionRanges:
             if iv2 is not None:
                 facts.append(((), iv2))
             return
+        if isinstance(rv, cir.MakeStruct) and rv.union_member >= 0:
+            return  # a union's members are not tracked (D-332)
         if isinstance(rv, cir.MakeStruct) or isinstance(rv, cir.MakeAggregate):
             is_array = isinstance(rv, cir.MakeAggregate) and isinstance(rv.ty, T.ArrayType)
             i = 0

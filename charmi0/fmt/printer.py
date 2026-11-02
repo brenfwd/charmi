@@ -435,6 +435,12 @@ class Fmt:
 
     def fn_decl(self, f: ast.FnDecl) -> D.Doc:
         parts: list[D.Doc] = []
+        if not f.is_extern and f.abi is not None and self.c.at("extern"):
+            # An item-level `extern "c" fn` (phase 6a, D-333).
+            parts.append(self.t("extern"))
+            parts.append(self.sp())
+            parts.append(self.c.tok_any())
+            parts.append(self.sp())
         if self.c.at("unsafe"):
             parts.append(self.t("unsafe"))
             parts.append(self.sp())

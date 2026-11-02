@@ -2,7 +2,7 @@
 
 ::
 
-    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+    python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 run [FILE...] [build flags] [-- program args]
     python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags]
@@ -71,7 +71,7 @@ usage: python -m charmi0 <command> FILE [options]
 
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
-             [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
+             [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
              [--leak-check] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
@@ -106,7 +106,14 @@ commands:
   the std directory of this repository)
 
   several FILEs are processed in order (each under a `==> FILE <==` header);
-  -o, --emit-llvm=PATH and --emit-deps need a single FILE
+  -o, --emit-llvm=PATH, --emit-deps and --emit-obj need a single FILE
+
+  --link-arg FLAG (build, run, test; repeatable; also --link-arg=FLAG):
+  passed to the C compiler that links, after the program's objects and
+  before the @link libraries (after charmi.toml's [build] link_args)
+  --emit-obj PATH (build): write the program's object file to PATH; alone
+  (without -o) no executable is linked, and a program without `main` is a
+  library for C (its @export functions, no start-up)
 
   build [FILE] --variants "FLAGS;FLAGS..." -o DIR   (also `test [FILE|DIR] --variants ... -o DIR`)
       one front end, then a back end per flag set K (each of -O0|-O2|-Os
@@ -189,16 +196,21 @@ class CliArgs:
         # `--variants "FLAGS;FLAGS..."` (build, test): one front end, one back
         # end per flag set (`VariantFlags`), results below the `-o DIR`.
         self.variants: list[VariantFlags] | None = None
+        # Phase 6a (D-337, D-338): `--link-arg FLAG` (repeatable) and
+        # `--emit-obj PATH` (build: the object, not linked).
+        self.link_args: list[str] = []
+        self.emit_obj: str | None = None
 
 
 class VariantFlags:
     """One flag set of `--variants`: its text (e.g. ``-O2 -g``) and the
     `opt_level` and `debug` it gives."""
 
-    def __init__(self, text: str, opt_level: object, debug: bool):
+    def __init__(self, text: str, opt_level: object, debug: bool, link_args: list[str] | None = None):
         self.text = text
         self.opt_level = opt_level
         self.debug = debug
+        self.link_args: list[str] = list(link_args or [])  # `--link-arg=FLAG` words (phase 6a, D-338)
 
 
 def parse_variants(text: str) -> list[VariantFlags]:
@@ -211,8 +223,11 @@ def parse_variants(text: str) -> list[VariantFlags]:
         opt: object = 0
         debug = False
         seen_opt = False
+        link_args: list[str] = []
         for w in words:
-            if w == "-O0" or w == "-O2" or w == "-Os":
+            if w.startswith("--link-arg=") and len(w) > len("--link-arg="):
+                link_args.append(w[len("--link-arg="):])  # e.g. a C helper built at this level (D-338)
+            elif w == "-O0" or w == "-O2" or w == "-Os":
                 if seen_opt:
                     raise UsageError(f"more than one optimization level in the `--variants` set `{part.strip()}`")
                 seen_opt = True
@@ -222,8 +237,9 @@ def parse_variants(text: str) -> list[VariantFlags]:
             elif w == "-g0":
                 debug = False
             else:
-                raise UsageError(f"`{w}` is not valid in `--variants` (only -O0, -O2, -Os, -g and -g0)")
-        out.append(VariantFlags(" ".join(words), opt, debug))
+                raise UsageError(f"`{w}` is not valid in `--variants` (only -O0, -O2, -Os, -g, -g0 and "
+                                 "--link-arg=FLAG)")
+        out.append(VariantFlags(" ".join(words), opt, debug, link_args))
     return out
 
 
@@ -314,6 +330,20 @@ def parse_args(argv: list[str]) -> CliArgs:
             else:
                 text = a[len("--variants="):]
             args.variants = parse_variants(text)
+        elif a == "--link-arg" or (a.startswith("--link-arg=") and len(a) > len("--link-arg=")):
+            if a == "--link-arg":
+                args.link_args.append(take_value(argv, i, a))
+                i += 1
+            else:
+                args.link_args.append(a[len("--link-arg="):])
+        elif args.command == "build" and (a == "--emit-obj" or a.startswith("--emit-obj=")):
+            if a == "--emit-obj":
+                args.emit_obj = take_value(argv, i, a)
+                i += 1
+            else:
+                args.emit_obj = a[len("--emit-obj="):]
+            if args.emit_obj == "":
+                raise UsageError("`--emit-obj` needs a path")
         elif a == "--dump-cir":
             args.dump_cir = True
         elif a == "--main-stack" or a.startswith("--main-stack="):
@@ -389,6 +419,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`--emit-llvm=PATH` needs a single FILE")
         if args.emit_deps_path is not None:
             raise UsageError("`--emit-deps` needs a single FILE")
+        if args.emit_obj is not None:
+            raise UsageError("`--emit-obj` needs a single FILE")
     if len(args.files) > 0:
         args.file = args.files[0]
     if args.command == "check":
@@ -509,6 +541,8 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     )
     opts.target_info = args.target_info
     opts.leak_check = args.leak_check
+    opts.link_args = list(args.link_args)
+    opts.emit_obj_path = args.emit_obj
     if args.command == "check":
         # `check` checks the tests of the entry FILE, or of the package's
         # modules without FILE; `build` / `run` ignore them (phase 5a, D-211).
@@ -546,6 +580,18 @@ def output_stem(args: CliArgs) -> str:
 
 def cmd_build(args: CliArgs) -> int:
     output = args.output
+    if args.emit_obj is not None and output is None:
+        # `--emit-obj PATH` alone: the object, no executable (phase 6a, D-338).
+        emit0 = None
+        if args.emit_llvm:
+            emit0 = args.emit_llvm_path
+            if emit0 is None:
+                emit0 = output_stem(args) + ".ll"  # as `build FILE --emit-llvm` writes
+        res0, diags0 = compile_with(args, None, emit0, False)
+        status0 = exit_status(diags0)
+        if status0 == 0 and not res0.ok:
+            return 2
+        return status0
     if output is None:
         output = output_stem(args)
     emit_path = None
@@ -568,6 +614,7 @@ def build_front(args: CliArgs) -> driver.FrontEnd:
     opts = driver.Options(target_triple=args.target, stdlib=args.stdlib, search_paths=args.search_paths,
                           manifest=args.manifest, main_stack=args.main_stack)
     opts.target_info = args.target_info
+    opts.link_args = list(args.link_args)
     diags = Diagnostics()
     for d in args.pre_diagnostics:
         diags.items.append(d)
@@ -591,7 +638,8 @@ def cmd_build_variants(args: CliArgs) -> int:
     for k, v in enumerate(args.variants):
         with Captured(front_cap.out.getvalue(), front_cap.err.getvalue()) as cap:
             out = os.path.join(directory, str(k), stem)
-            res, vdiags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, out))
+            res, vdiags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, out, None,
+                                                                       v.link_args))
             print_diagnostics(vdiags, args.error_format)
         st = exit_status(vdiags)
         if st == 0 and not res.ok:

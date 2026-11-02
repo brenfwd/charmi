@@ -547,6 +547,37 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
     return False
 
 
+def packed_field_on(fn: cir.Function, place: cir.Place) -> tuple[T.StructType, int] | None:
+    """The last field of a ``@repr(c, packed)`` struct whose type needs an
+    alignment above 1 that ``place`` lies in (after its last deref), or
+    None (phase 6a, D-331)."""
+    ty = fn.locals[place.local].ty
+    found: tuple[T.StructType, int] | None = None
+    for p in place.proj:
+        if isinstance(p, cir.ProjDeref):
+            found = None
+        elif isinstance(p, cir.ProjField) and isinstance(ty, T.StructType) and ty.packed:
+            if T.misaligned_field(ty, p.index):
+                found = (ty, p.index)
+        ty = cir.projected_type(ty, p)
+    return found
+
+
+def union_alias(fn: cir.Function, place: cir.Place) -> cir.Place:
+    """``place`` cut before its first member of an untagged union (phase 6a,
+    decisions D-332): every member of a union is the same memory, so for
+    the access checks ``u.a`` and ``u.b`` are both ``u``."""
+    ty = fn.locals[place.local].ty
+    k = 0
+    while k < len(place.proj):
+        p = place.proj[k]
+        if isinstance(p, cir.ProjField) and isinstance(ty, T.StructType) and ty.is_union:
+            return cir.Place(place.local, place.proj[:k])
+        ty = cir.projected_type(ty, p)
+        k += 1
+    return place
+
+
 def behind_deref(outer: cir.Place, inner: cir.Place) -> bool:
     """True if ``inner`` extends ``outer`` with a projection list that contains
     a deref, i.e. ``inner`` lives in memory reached through a pointer stored
@@ -710,6 +741,8 @@ class _FnChecker:
         for b in order:
             i = 0
             for inst in b.insts:
+                if isinstance(inst, cir.Assign) and isinstance(inst.value, (cir.Ref, cir.RawAddr)):
+                    self.check_packed_ref(inst.value.place, inst.span)  # phase 6a (D-331)
                 if isinstance(inst, cir.Assign) and isinstance(inst.value, cir.Ref):
                     two_phase = inst.value.two_phase and inst.value.mut and len(inst.dest.proj) == 0
                     origin = -1
@@ -1552,6 +1585,29 @@ class _FnChecker:
 
     # -- reporting ----------------------------------------------------------------
 
+    def check_packed_ref(self, place: cir.Place, span: Span | None) -> None:
+        """T051 (phase 6a, decisions D-331): no reference or raw address of
+        a field of a ``@repr(c, packed)`` struct whose type needs an
+        alignment above 1 -- it may sit at any address, and every `&T`
+        (and `*T`) is aligned.  Taking the address happens for `&`, `&mut`,
+        `as *T`, a method's auto-borrowed receiver, a run-time index and a
+        subslice of an array field; copying the field out is fine."""
+        hit = packed_field_on(self.fn, place)
+        if hit is None:
+            return
+        st, k = hit
+        if span is None:
+            span = fallback_span(self.fn, None)
+        key = ("T051", place.local, span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        f = st.fields[k]
+        self.diags.error("T051", f"the field `{f.name}` of the packed struct `{st}` may be misaligned, so it "
+                         "cannot be borrowed", span, label="borrows a packed field",
+                         help=f"copy it out first (`let v = s.{f.name}`) and borrow the copy, then write it back; "
+                              f"`@repr(c, packed)` places `{f.ty}` at any address (decisions D-331)")
+
     def error(self, code: str, local: int, span: Span | None, message: str, label: str,
               loan: Loan | None, loan_label: str, notes: list[str] | None = None,
               help: str | None = None) -> None:
@@ -1641,7 +1697,10 @@ class _FnChecker:
                 kind = READ
         for lid in sorted(live_loans):
             loan = self.loans[lid]
-            if loan.place.local != place.local or not loan.place.overlaps(place):
+            if loan.place.local != place.local:
+                continue
+            if not loan.place.overlaps(place) and not union_alias(self.fn, loan.place).overlaps(
+                    union_alias(self.fn, place)):
                 continue
             if reserved is not None and lid in reserved and kind != MOVE:
                 # A reserved receiver borrow only pins the place's storage:

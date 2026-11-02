@@ -300,9 +300,11 @@ class Items(unittest.TestCase):
         )
         c = mod.items[0]
         assert isinstance(c, ast.ConstDecl)
-        self.assertEqual([a.name for a in c.attrs], ["link", "repr"])
+        self.assertEqual([a.name for a in c.attrs], ["link"])
         self.assertEqual(sexp(c.attrs[0]), '(@link b\'z\')')
-        self.assertEqual(sexp(c.attrs[1]), "(@repr c)")
+        # `@repr` belongs to the type expression (D-041, phase 6a D-330).
+        assert isinstance(c.value, ast.StructType)
+        self.assertEqual(sexp(c.value.attrs[0]), "(@repr c)")
         self.assertEqual(c.span.start, 0)  # item span includes its attributes
         w = mod.items[1]
         assert isinstance(w, ast.FnDecl)
@@ -315,7 +317,8 @@ class Items(unittest.TestCase):
         self.assertTrue(e.is_pub)
         self.assertEqual(sexp(e.attrs[0]), "(@export b'charmi_entry')")
         t = mod.items[3]
-        self.assertEqual(sexp(t.attrs[0]), "(@not_send)")
+        assert isinstance(t, ast.ConstDecl) and isinstance(t.value, ast.StructType)
+        self.assertEqual(sexp(t.value.attrs[0]), "(@not_send)")
 
     def test_trailing_attributes_become_module_attrs(self):
         mod = parse_ok(self, 'extern "c" { fn f() }\n\n@link("z")            // -lz\n@link("LLVM-18")\n')

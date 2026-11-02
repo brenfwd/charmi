@@ -248,6 +248,9 @@ ERROR_CODES: dict[str, str] = {
     "T047": "misplaced or malformed `@target_features`",
     "T048": "a vector lane has no address",
     "T049": "a vector in an `extern \"c\"` signature or a `@repr(c)` struct",
+    # Phase 6a (spec 7.2; decisions D-330, D-331, D-335): FFI.
+    "T050": "misplaced or malformed `@repr` / `@export`",
+    "T051": "a reference to a field of a `@repr(c, packed)` struct",
     # Unsafe
     "U001": "operation requires an `unsafe` block or function",
     # No-panic obligations
@@ -278,7 +281,7 @@ ERROR_CODES: dict[str, str] = {
     "B003": "borrow outlives the borrowed value",
     "B004": "returned reference not derived from a parameter",
     # Comptime / macros (later phases)
-    "C001": "comptime code performs I/O, calls extern, or creates linear values",
+    "C001": "comptime code performs I/O, calls extern, or creates linear values or unions",
     "C002": "comptime evaluation quota exceeded",
     "C003": "generic linear pre-check failed",
     # Phase 4d (docs/checklists/phase4d-embed-file.md, decisions D-163,

@@ -316,12 +316,14 @@ def test_target(args: "CliArgs", t: Target) -> int:
 
 
 def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str | None) -> driver.Options:
-    return driver.Options(
+    opts = driver.Options(
         opt_level=args.opt_level, emit_llvm_path=emit_path, output=output, stdlib=args.stdlib,
         debug=args.debug, search_paths=args.search_paths, manifest=t.manifest, entry_main=t.entry_main,
         main_stack=args.main_stack, tests=True, test_runner=True, test_scope=t.scope, test_files=t.files,
         target_info=args.target_info,
     )
+    opts.link_args = list(args.link_args)  # `--link-arg` (phase 6a, D-337)
+    return opts
 
 
 def test_target_variants(args: "CliArgs", t: Target, pre_stderr: str = "") -> int:
@@ -347,7 +349,8 @@ def test_target_variants(args: "CliArgs", t: Target, pre_stderr: str = "") -> in
                     st = 0
                 else:
                     exe = os.path.join(tmpdir, "tests")
-                    res, diags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, exe))
+                    res, diags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, exe, None,
+                                                                              v.link_args))
                     st = run_built(args, res, diags)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)

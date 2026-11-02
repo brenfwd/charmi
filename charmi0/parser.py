@@ -1025,8 +1025,20 @@ class Parser:
         if self.at("import"):
             return self.parse_import(start, is_pub, attrs, doc)
         if self.at("extern"):
+            if self.peek(1).kind == "str" and tok_is(self.peek(2), "fn"):
+                return self.parse_c_fn(start, is_pub, attrs, doc)
             return self.parse_extern_block(start, is_pub, attrs, doc)
         return None
+
+    def parse_c_fn(self, start: int, is_pub: bool, attrs: list[ast.Attribute], doc: str | None) -> ast.FnDecl:
+        """``extern "c" fn name(params) R { body }`` (phase 6a, decisions
+        D-333): a Charmi function C can call, whose address is an `extern
+        "c" fn(..) R` value.  ``abi`` is set, ``is_extern`` is not."""
+        self.expect("extern")
+        abi = bytes_to_str(self.advance().value)
+        fn = self.parse_fn_decl(start, is_pub, attrs, doc, False, None)
+        fn.abi = abi
+        return fn
 
     def parse_fn_decl(
         self,
@@ -1152,11 +1164,12 @@ class Parser:
         value = self.parse_expr(0, False)
         if isinstance(value, (ast.StructType, ast.EnumType, ast.UnionType)):
             # `@satisfies(I) const S = struct { .. }`: the attribute belongs
-            # to the type expression (spec 3.5; phase 5.1c, decisions D-294).
+            # to the type expression (spec 3.5; phase 5.1c, decisions D-294),
+            # and so do `@repr(..)` and `@not_send` (D-041; phase 6a, D-330).
             kept: list[ast.Attribute] = []
             moved: list[ast.Attribute] = []
             for a in attrs:
-                if a.name == "satisfies":
+                if a.name == "satisfies" or a.name == "repr" or a.name == "not_send":
                     moved.append(a)
                 else:
                     kept.append(a)
@@ -1319,7 +1332,9 @@ class Parser:
             self.advance()
             call = self.parse_expr(0, False)
             return ast.ErrDefer(span=self.span_from(start), call=call)
-        if self.at("pub") or self.at("import") or self.at("extern") or self.at("package"):
+        c_fn_type = (self.at("extern") and self.peek(1).kind == "str" and tok_is(self.peek(2), "fn")
+                     and tok_is(self.peek(3), "("))
+        if self.at("pub") or self.at("import") or (self.at("extern") and not c_fn_type) or self.at("package"):
             self.fail(f"`{t.text}` is only allowed at module level", "S008")
         if self.at("fn") and self.peek(1).kind == "ident":
             self.fail("nested function declarations are not supported; use a closure or a module-level fn", "S008")
@@ -2907,6 +2922,8 @@ def to_tree(node: object, spans: bool) -> object:
             t.append("unsafe")
         if node.is_extern:
             t.append("extern")
+        elif node.abi is not None:
+            t.append("extern \"" + node.abi + "\"")  # an item-level `extern "c" fn` (D-333)
         t.extend(attrs_tree(node.attrs, spans))
         ps: list = ["params"]
         for p in node.params:

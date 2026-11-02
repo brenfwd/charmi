@@ -48,7 +48,9 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(caps["documentFormattingProvider"])
         self.assertTrue(caps["documentRangeFormattingProvider"])
         # Nothing that is not implemented is advertised.
-        for key in ("signatureHelpProvider", "codeActionProvider", "documentOnTypeFormattingProvider",
+        # Signature help (phase 6a), triggered by `(` and `,`.
+        self.assertEqual(caps["signatureHelpProvider"]["triggerCharacters"], ["(", ","])
+        for key in ("codeActionProvider", "documentOnTypeFormattingProvider",
                     "workspaceSymbolProvider", "inlayHintProvider"):
             self.assertNotIn(key, caps)
         self.assertEqual(self.c.shutdown_and_exit(), 0)

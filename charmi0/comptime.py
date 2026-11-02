@@ -1273,6 +1273,11 @@ class Evaluator:
     def ev_fn_ref(self, e: hir.HFnRef) -> object:
         return VFn(e.func)
 
+    def ev_extern_ref(self, e: hir.HExternRef) -> object:
+        # Its address is a link-time constant (`const G = abs`); only a call
+        # needs the C function itself (decisions D-339).
+        return VFn(e.ext)
+
     def ev_field(self, e: hir.HField) -> object:
         if hir.is_place(e):
             loc = self.place(e)
@@ -1549,6 +1554,13 @@ class Evaluator:
         return VAgg(e.ty, out)
 
     def ev_struct_lit(self, e: hir.HStructLit) -> object:
+        if e.union_member >= 0:
+            # Phase 6a (D-332): no union value exists at compile time, so no
+            # member read needs to be judged there.
+            return self.fail("C001", f"compile-time code cannot create a value of the union `{e.struct}`", e.span,
+                             "a union value", help="reading a union member is `unsafe` (spec 7.1), which compile-"
+                                                   "time code cannot check; build the union at run time "
+                                                   "(decisions D-332)")
         what = "a linear struct is created here"
         if e.struct.closure is not None:
             what = "a linear closure is created here"
@@ -1631,6 +1643,10 @@ class Evaluator:
         if args is None:
             return VOID
         assert isinstance(f, VFn)
+        if isinstance(f.func, hir.HExtern):
+            return self.fail("C001", f"compile-time code cannot call the C function `{f.func.name}`", e.span,
+                             "a C function", help="C functions exist only at run time; call it from run-time "
+                                                  "code (decisions D-333, D-339)")
         return self.call_function(f.func, args, e.span)
 
     def call_function(self, func: object, args: list, span: Span) -> object:
@@ -3491,6 +3507,7 @@ EXPR_TABLE: dict = {
     hir.HVoidLit: Evaluator.ev_void_lit,
     hir.HLocalRef: Evaluator.ev_local_ref,
     hir.HFnRef: Evaluator.ev_fn_ref,
+    hir.HExternRef: Evaluator.ev_extern_ref,
     hir.HField: Evaluator.ev_field,
     hir.HIndex: Evaluator.ev_index,
     hir.HDeref: Evaluator.ev_deref,
@@ -3996,6 +4013,8 @@ def to_hir(v: object, ty: T.Type, span: Span, consts_static: bool) -> hir.HExpr:
         return hir.HNullLit(ty, span)
     if isinstance(ty, T.FnType):
         assert isinstance(v, VFn)
+        if isinstance(v.func, hir.HExtern):
+            return hir.HExternRef(ty, span, v.func)
         return hir.HFnRef(ty, span, v.func)
     if isinstance(ty, T.RefType):
         assert isinstance(v, VRef)
@@ -4069,6 +4088,16 @@ def field_offsets(ty: T.Type) -> list[int]:
     elements of a tuple, as ``types.layout_of`` lays them out."""
     parts: list[T.Type] = []
     order: list[int] = []
+    if isinstance(ty, T.StructType) and (ty.is_union or ty.packed or ty.repr_c):
+        # C layouts (phase 6a, D-330..D-332): the offsets types.py computed.
+        out: list[int] = []
+        info = T.struct_layout_info(ty)
+        for k in range(len(ty.fields)):
+            if k < len(info.offsets):
+                out.append(info.offsets[k])
+            else:
+                out.append(0)
+        return out
     if isinstance(ty, T.StructType):
         for f in ty.fields:
             parts.append(f.ty)
@@ -4398,6 +4427,9 @@ def canon_into(out: list[str], v: object, ty: T.Type, seen: dict[tuple, int], ke
     if isinstance(ty, T.FnType):
         assert isinstance(v, VFn)
         f = v.func
+        if isinstance(f, hir.HExtern):
+            out.append("extern:" + f.name)
+            return
         assert isinstance(f, hir.HFunction)
         out.append("fn:" + f.symbol)
         return
@@ -4554,6 +4586,8 @@ def disp(v: object, ty: T.Type, limit: int, budget: list[int], on_path: dict[tup
         return "null"
     if isinstance(ty, T.FnType):
         if isinstance(v, VFn) and isinstance(v.func, hir.HFunction):
+            return v.func.name
+        if isinstance(v, VFn) and isinstance(v.func, hir.HExtern):
             return v.func.name
         return "fn"
     if isinstance(ty, T.RefType) and isinstance(v, VRef):

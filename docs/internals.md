@@ -253,6 +253,10 @@ emitted. The **line** of the primary span is part of the test contract
 | P006 (phase 3d) | callgraph (`check_recursion`) | the call that closes the cycle through the first function (program order) of a strongly connected component of the call graph without `unsafe fn`s, `@recursive` functions and calls in `unsafe` blocks, once per component; secondary labels at the cycle's other calls (and where the callee's address is taken, for a call through a `fn` value), notes listing the cycle (D-127); a call through a view: "calls `Node.visit` through a view, which may be `Walker.visit` (in the function table of `Walker`)" (phase 4h, D-203) |
 | P007 (phase 3d) | callgraph (`check_stack_bounds`, the driver's `stack` stage after codegen) | the name of the entry point (`main`), with secondary labels at the calls of the deepest path and notes giving each frame, the recursion pieces, the extern's stack, the total and the limit's source (D-130) |
 | T032 (phase 3d) | sema (`Checker.declare_recursive`, `check_recursive_results`, `recursive_attr`) | an `@recursive` function's result type (not an error union; an explicit error type without a payload-less `StackExhausted`, checked once sets are resolved), its linear parameter, a `max_depth` out of `[1, 4294967295]` (the value), a second `@recursive` (the attribute) (D-128) |
+| T050 (phase 6a) | sema (`Checker.check_attrs`, `repr_attr`, `c_entry_attrs`) | the misplaced or malformed `@repr` / `@export` attribute (an argument list other than `(c)` / `(c, packed)`, a packed union, a second `@export`, an `@export` on anything but a module-level function with a body -- on an associated function once per attribute (`report_once`), not per type-function instance); a non-C-identifier `@export` symbol: its string literal (D-330, D-331, D-335) |
+| T051 (phase 6a) | borrow (`BorrowChecker.check_packed_ref`) | the `&` / `&mut` / `as *T` / auto-borrowed receiver / run-time index / subslice of a `@repr(c, packed)` field whose type's alignment exceeds 1, once per (local, span) (D-331) |
+| T001 (FFI, phase 6a) | sema (`Checker.check_ffi_type`, `ffi_problem`, `check_c_signature`, `c_entry_attrs`, `link_attr`) | the parameter's or result's type expression of an extern, `@export` or item-level `extern "c" fn` that is not FFI-safe (the message names the struct and its field); the function name for an export that is not `pub` / is `unsafe` / is `main`, and for a generic C entry; the `@link` attribute with an invalid library name (D-330, D-333, D-335, D-337) |
+| N002 (exports, phase 6a) | sema (`Checker.check_export_names`) | the second `@export("sym")` string literal: a symbol exported twice, also declared `extern`, or `main` (secondary label at the other); any `@export` symbol `csyms.reserved_reason` names (the start-up's C functions, LLVM libcalls, C implementation names, the host C library's / libm's / `@link` libraries' symbols) (D-335, D-339) |
 | T001 / T015 (attributes) | sema (`Checker.check_attrs`, `recursive_attr`, `stack_hint_attr`) | T001: the malformed attribute (`@recursive` without exactly `max_depth = N`; `@stack_hint` without one integer constant in `[0, 2^40]`, or given twice) or its non-integer argument; T015: `@recursive` on an item without a body, `@stack_hint` on anything but an extern fn, another attribute (D-128, D-130) |
 
 Each linearity error names the value (``linear value `t` ...``) and carries a
@@ -1474,6 +1478,35 @@ resolve can reject them with a helpful N009.
   the built-in `TargetArch` / `TargetOs`; a run-time `cpu_has` is
   `HIntrinsicCall("arch.cpu_has", [feature index])`.
 
+### Phase 6a: FFI in sema (D-330..D-338)
+
+* **Types.** `types.StructType` gains `repr_c`, `packed` and `is_union`; `struct_layout_info` lays out C structs
+  in declaration order (packed: alignment 1, no padding), unions with every member at 0, and records `offsets`
+  (`types.field_offset`, `misaligned_field`).  `types.FnType.c_abi` marks `extern "c" fn(..) R` (`is_c_fn`;
+  printed with its prefix); `make_option` gives `?extern "c" fn` the null niche.
+* **Unions.** The AST keeps `UnionType`; `sema.union_struct(node)` makes (and caches on the node) an
+  `ast.StructType` stand-in with `is_union`, so every struct path (`create_struct`, `eval_type`, `compute_const`)
+  serves both.  `union_member_ok` (T020), `union_lit` (T008: exactly one member; `HStructLit.union_member`),
+  `check_field` (U001 for a read unless the field expression is `union_write_target`, set by `check_assign` for
+  `u.m = x`), `check_struct_pattern` (T016), equality (T007).
+* **Attributes.** `check_attrs` accepts `repr` only on a type expression (`repr_attr`), `export` only on a
+  function with a body; `link_attr` validates and deduplicates into `link_libs`.
+* **FFI safety.** `check_ffi_type(ty, span, is_ret)` -> bool reports through `ffi_problem(ty, as_field,
+  visiting)` (code, message, help) and `struct_ffi_problem`, memoized per struct uid in `ffi_memo` once layouts
+  are final (`layout_ready`, `kind_complete`).  Extern declarations, `@export` functions, item-level `extern "c"
+  fn`s and `eval_fn_type` for a C fn type all use it.
+* **C entries.** `c_entry_attrs(sym, hfn, d)` (from `declare_fn`): an item-level `extern "c" fn` (parsed as an
+  `FnDecl` with `abi = "c"`, `is_extern = False`) or an `@export` function sets `HFunction.c_abi`, and an export
+  `c_symbol` and `is_export`; `check_export_names` (called by `check_extern_names`) is N002, also for a symbol the
+  program already uses (charmi0/csyms.py `reserved_reason(name, link_libs, host)`: fixed lists of the start-up's
+  C functions and LLVM libcalls, C's `__x` / `_X` names, and on a Linux host the defined dynamic symbols of
+  `libc`, `libm`, `libpthread` and each `@link` library, read by a small ELF64 reader from the file
+  `cc -print-file-name=libX.so` finds, linker scripts followed; cached per process; D-339).  Naming an extern
+  function as a value is `HExternRef`; naming a C-ABI function gives a `FnType` with `c_abi`.  Calls through a C fn
+  value require `unsafe` (U001) and promote variadic arguments (D-009).
+* **Comptime.** `comptime.ev_extern_ref` gives a `VFn` holding the `HExtern` (a link-time constant, turned back into an `HExternRef` by `to_hir`); calling it at comptime (`ev_call_indirect`) and a union literal / member read are C001 (D-339); `field_offsets` reports the C
+  offsets for `repr_c` / packed / union structs.  `reflect.kind_name` gives `Union`.
+
 ### Phase 5c: `linear dyn I` (D-235..D-238)
 
 * `types.LinearDynType(iface, alloc)`: compared by interface only;
@@ -1924,6 +1957,12 @@ resolve can reject them with a helpful N009.
   `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
   protocol that every lowered function is run through.
 
+### FFI (phase 6a, D-332, D-333)
+
+`HFunction.c_abi` / `c_symbol` are copied to `cir.Function`.  `HExternRef` lowers to `Const(ExternFn)`.  A union
+literal is `cir.MakeStruct` with one operand and `union_member` (the member's index; -1 for a struct); a union
+member place is an ordinary `Field` projection (codegen bitcasts the base pointer).
+
 ### Vectors (phase 5.3, D-319)
 
 `lower_vector` turns an `HVectorOp` into `cir.VectorOp(op, ty, args, extra,
@@ -2323,6 +2362,17 @@ showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
 count of those left out, the last `PATH_TAIL_STEPS`); P006 caps its cycle
 the same way.
 
+### FFI in the checkers (phase 6a, D-331..D-336)
+
+* borrow: a place through a union member conflicts with the whole union (`union_alias`); `packed_field_on` finds
+  a packed field on a projection chain and `check_packed_ref` reports T051 where a `Ref` / raw address of it is
+  made.
+* ranges: no facts are kept for a key through a union (`through_union`); a union `MakeStruct` records nothing.
+* callgraph: a call through a C fn pointer is an edge to the synthetic `C_POINTER` extern (stack as an extern
+  without `@stack_hint`); C-ABI functions are roots; `c_entry_extra` adds the deepest C entry's bound (plus
+  `C_ENTRY_FRAME`) to every extern call outside the C entries, and the driver's stack stage checks each reachable
+  `c_abi` function against `FOREIGN_STACK` (P007).
+
 ### Vectors in the checkers (phase 5.3, D-319, D-326)
 
 linearity, borrow and callgraph treat `cir.VectorOp` as `cir.Intrinsic`
@@ -2681,6 +2731,25 @@ result.  `float.*` map to `llvm.sqrt`, `floor`, `ceil`, `trunc`, `round`,
 `.f64`, with no fast-math flags.  `cast` also emits `fptosi` / `fptoui` for
 a float-to-integer `Cast` (only lowered after a range test).
 
+### The C ABI, exports and callbacks (phase 6a, D-334..D-336)
+
+* charmi0/cabi.py: `classify(params, ret, triple) -> FnABI` over `CType` trees (built by
+  `ModuleGen.c_type` from Charmi types) with x86-64 SysV and AAPCS64 classifiers; `ArgABI.kind` is `ignore`,
+  `direct`, `pair`, `byval`, `ref` or `sret`, plus `ext` (`zeroext` / `signext`) and `alignstack`.  `FnABI.text()`
+  prints the clang-style signature tests/unit/test_cabi.py compares.
+* `ModuleGen.c_sig(params, ret, variadic) -> CSig` (memoized) gives the LLVM function type and `CArgAttributes`
+  (raw `byval(T)`, `sret(T)`, `align N`, `alignstack(8)`; `apply_c_attrs`).  Extern declarations
+  (`declare_extern`), calls to externs and through C pointers (`FunctionGen.c_call`: arguments and results coerced
+  through 16-byte scratch slots, `bytes_slot`, `value_address`) use it.
+* C entries: `ModuleGen.c_entry(fn)` declares the wrapper -- `@sym` (external) for an export, internal
+  `@"charmi:c:<name>"` for a callback -- and `CEntryGen` fills it: `charmi:foreign_limit` when the program has
+  `@recursive` functions, rebuild the Charmi arguments, call the internal Charmi function, return the C way.  A
+  C-ABI function's Charmi body is always internal.  A constant `Function` / `ExternFn` of C fn type is its C entry
+  / declaration.
+* Layout: `struct_layout` builds packed LLVM structs for `packed`, an array of alignment-sized integer units
+  (`[size/align x iN]`) for a union; `FunctionGen.builder` is an `AlignBuilder`, which gives loads and stores through a pointer
+  it marked (a packed field's address) `align 1`.  debuginfo describes packed and union members at their C offsets.
+
 ### Vectors and target features (phase 5.3, D-319, D-325..D-327)
 
 * `mem_type(VectorType)` is `ir.VectorType` (`<N x i1>` for masks).
@@ -2853,6 +2922,14 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   writes `leak N B` instead of `ok` when the process allocator has live
   blocks after a passing test; `testrun.verdict_of` reports `leaked N
   allocations (B bytes)`.
+
+### Linking and `--emit-obj` (phase 6a, D-337, D-338)
+
+`Options.link_args` (`--link-arg FLAG`, repeatable; `--link-arg=FLAG` in a `--variants` set, `Variant.link_args`)
+and `[build] link_args` (`project.read_build_table`; `driver.manifest_link_args`) are joined by `link_args_of` --
+manifest first -- and passed to `cc` after the objects and before the `-l` libraries (`HProgram.link_libs`, unique,
+first-seen order).  `Options.emit_obj_path` (`--emit-obj PATH`) adds the "object" stage (`write_object`): the
+module's object, with the start-up only when the program has `main`; given alone, no executable is linked.
 
 ### The build target (phase 5.3, D-324)
 
@@ -3200,6 +3277,10 @@ writes anything.  ci.sh then checks every tree with `fmt --check`.
   a `// run-stdin:` block (its standard input; /dev/null without one),
   repeatable `// run-env: KEY=VALUE` lines and an `// expect-stderr:`
   block (matched exactly when present).
+  Phase 6a (D-338) adds repeatable `// c-source: FILE.c` lines: the harness
+  compiles each file beside the test with `cc -c -fPIC` at the variant's `-O`
+  level (and `-g`) into the build directory and links the object through
+  `--link-arg` (`Expectations.c_sources`, `c_objects`).
 * `tests/reject/**/*.charmi` -- must fail to compile with exactly the listed
   errors (set equality on (file, code, line); the file is the test itself
   unless `in FILE` is given, see multi-file tests below):

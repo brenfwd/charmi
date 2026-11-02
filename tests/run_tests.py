@@ -114,13 +114,14 @@ BACKEND_CODES = ("P007",)
 
 # A directive is a whole-line comment `// expect-<name>: <rest>` or (phase
 # 5f, D-263) `// run-<name>: <rest>`: how the run test's program is run.
-DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run)-[a-z]+)\s*:(.*)$")
+DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run|c)-[a-z]+)\s*:(.*)$")
 EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+at\s+line\s+([0-9]+)(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
-KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env")
+KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env",
+                    "c-source")
 
 # Package tests (decisions D-088, D-108).
 MANIFEST_NAME = "charmi.toml"
@@ -159,6 +160,10 @@ class Expectations:
         self.run_args: list[str] = []
         self.has_run_args = False
         self.run_env: list[tuple[str, str]] = []
+        # Phase 6a (D-338): `// c-source: FILE.c` -- C files (relative to
+        # the test) compiled with `cc -c` at each build's -O level and
+        # linked through `--link-arg`.
+        self.c_sources: list[str] = []
 
     def has_run_directives(self) -> bool:
         return self.stderr is not None or self.stdin is not None or self.has_run_args or len(self.run_env) > 0
@@ -234,6 +239,14 @@ def parse_expectations(text: str) -> Expectations:
                 else:
                     exp.stdin = text
             i = j
+            continue
+        if name == "c-source":
+            f = rest.strip()
+            if f == "" or " " in f or not f.endswith(".c"):
+                exp.problems.append(f"line {lineno}: malformed `// c-source: FILE.c`")
+            else:
+                exp.c_sources.append(f)
+            i += 1
             continue
         if name == "run-args":
             if exp.has_run_args:
@@ -1005,11 +1018,80 @@ def compile_timeout(case: TestCase, opts: Options) -> float:
     return opts.compile_timeout
 
 
+def c_compiler() -> list[str]:
+    cc = os.environ.get("CC", "").strip()
+    if cc:
+        return cc.split()
+    if shutil.which("clang") is not None:
+        return ["clang"]
+    return ["cc"]
+
+
+def c_objects(case: TestCase, sets: list[list[str]], tmp: str) -> tuple[list[list[str]], str]:
+    """The `// c-source:` files of ``case`` (phase 6a, D-338) compiled with
+    ``cc -c`` at each flag set's -O level (-g too): per set the
+    ``--link-arg=OBJ`` words to add, and the compiler's output if a C file
+    failed to compile ("" otherwise)."""
+    try:
+        exp = parse_expectations(read_source(case.path))
+    except OSError:
+        return [[] for _ in sets], ""
+    if len(exp.c_sources) == 0:
+        return [[] for _ in sets], ""
+    base = os.path.dirname(case.path)
+    out: list[list[str]] = []
+    made: dict[str, str] = {}
+    for flags in sets:
+        level = "-O0"
+        debug = False
+        for f in flags:
+            if f in ("-O0", "-O2", "-Os"):
+                level = f
+            elif f == "-g":
+                debug = True
+            elif f == "-g0":
+                debug = False
+        words: list[str] = []
+        for k, src in enumerate(exp.c_sources):
+            key = f"{k}{level}{'-g' if debug else ''}"
+            obj = made.get(key)
+            if obj is None:
+                obj = os.path.join(tmp, f"c{key}.o")
+                cmd = c_compiler() + ["-c", "-fPIC", level, os.path.join(base, src), "-o", obj]
+                if debug:
+                    cmd.append("-g")
+                try:
+                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                          timeout=60)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    return out, f"$ {' '.join(cmd)}\n{exc}"
+                if proc.returncode != 0:
+                    return out, f"$ {' '.join(cmd)}\n{proc.stdout}"
+                made[key] = obj
+            words.append("--link-arg=" + obj)
+        out.append(words)
+    return out, ""
+
+
 def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str) -> list[Build]:
     """Compile ``case`` once per flag set into ``tmp``.  With several sets
     the front end runs once (``charmi0 build|test --variants``): every
     set's output and exit status are what its own compile prints and exits
-    with, which ``judge_variant`` checks as before."""
+    with, which ``judge_variant`` checks as before.  `// c-source:` objects
+    join each set as `--link-arg=OBJ` (phase 6a, D-338)."""
+    extra, c_error = c_objects(case, sets, tmp)
+    if c_error != "":
+        failed: list[Build] = []
+        for flags in sets:
+            comp = ProcResult()
+            comp.returncode = 2
+            comp.stderr = "the `// c-source:` helper did not compile:\n" + c_error
+            failed.append(Build("cc", comp, "", tmp))
+        return failed
+    with_c: list[list[str]] = []
+    for k, flags in enumerate(sets):
+        with_c.append(list(flags) + extra[k])
+    sets = with_c
     builds: list[Build] = []
     if len(sets) == 1 or not opts.share_front_end:
         for k, flags in enumerate(sets):

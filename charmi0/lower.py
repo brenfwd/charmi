@@ -247,6 +247,8 @@ def new_function_builder(hf: hir.HFunction) -> cir.FunctionBuilder:
     b = cir.FunctionBuilder(hf.name, hf.symbol, hf.ret, hf.span)
     b.fn.is_unsafe = hf.is_unsafe
     b.fn.is_export = hf.is_export
+    b.fn.c_abi = hf.c_abi  # called from C (phase 6a, D-333, D-335)
+    b.fn.c_symbol = hf.c_symbol
     b.fn.test_name = hf.test_name  # a test: a run-time root (phase 5a, D-211)
     # A run-time root of a library (phase 4i, D-207): a `pub` function the
     # program declares; generic instances and members of constructed types
@@ -312,7 +314,7 @@ def _is_pure(e: hir.HExpr) -> bool:
         return True
     if isinstance(e, hir.HFloatLit) or isinstance(e, hir.HNullLit):
         return True
-    if isinstance(e, hir.HFnRef) or isinstance(e, hir.HStatic):
+    if isinstance(e, hir.HFnRef) or isinstance(e, hir.HStatic) or isinstance(e, hir.HExternRef):
         return True
     if isinstance(e, hir.HLocalRef):
         return True
@@ -1132,6 +1134,9 @@ class FunctionLowerer:
             if not isinstance(target, cir.Function):
                 raise LowerError("an extern function used as a value")
             return cir.Const(target, e.ty, e.span)
+        if isinstance(e, hir.HExternRef):
+            # A C function's address (phase 6a, D-333).
+            return cir.Const(self.callee(e.ext), e.ty, e.span)
         if isinstance(e, hir.HCallIndirect):
             return self.lower_call_indirect(e)
         if isinstance(e, hir.HMakeView):
@@ -1358,7 +1363,7 @@ class FunctionLowerer:
             return cir.MakeEnum(e.ty, self.set_variant(e.ty, e.name), None)
         if isinstance(e, hir.HStructLit):
             ops = self.lower_args(e.fields, None, [], True, pending)
-            return cir.MakeStruct(e.struct, tuple(ops))
+            return cir.MakeStruct(e.struct, tuple(ops), e.union_member)
         if isinstance(e, hir.HTupleLit) or isinstance(e, hir.HArrayLit):
             ops = self.lower_args(e.elems, None, [], True, pending)
             return cir.MakeAggregate(e.ty, tuple(ops))
