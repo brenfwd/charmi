@@ -1,0 +1,131 @@
+// A failed fiber spawn hands the closure back unrun (spec 4.7, 7.4; phase
+// 6i, decisions D-392): a scheduler whose allocator is a `FixedBuffer` too
+// small for the run queue, then for a packet, refuses the spawn with
+// `OutOfMemory` and the closure -- holding a linear capture -- runs
+// inline; `Scheduler.init` from a 16-byte buffer is `OutOfMemory`; a
+// second scheduler on the thread is `Nested`; `fiber.spawn` off the
+// fibers is `NoScheduler`; a spawn in a generic function and one a macro
+// makes.
+// expect-output:
+// init from 16 bytes: OutOfMemory
+// nested: Nested
+// refused: OutOfMemory, ran inline: ticket 7
+// refused again after the queue grew: OutOfMemory, ran inline: 8
+// off the fibers: NoScheduler, ran inline: 9
+// generic: 21 and 4
+// macro: 11
+import std.fiber
+import std.fiber.InitError
+import std.fiber.Scheduler
+import std.fiber.SpawnError
+import std.heap
+import std.io
+import std.str.fmt
+
+const Ticket = linear struct { id: u32 }
+
+fn redeem(t: Ticket) u32 {
+    let Ticket { id } = t
+    id
+}
+
+fn init_name(e: InitError) []u8 {
+    match e {
+        InitError.OutOfMemory => "OutOfMemory",
+        InitError.Nested => "Nested",
+        InitError.Io(_) => "Io",
+    }
+}
+
+fn spawn_name(e: SpawnError) []u8 {
+    match e {
+        SpawnError.OutOfMemory => "OutOfMemory",
+        SpawnError.NoScheduler => "NoScheduler",
+    }
+}
+
+fn double(comptime T: type, s: &Scheduler, x: T) T {
+    match s.spawn(65536, fn |x| () T { x +% x }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+}
+
+fn spawn_ten(comptime body: Ast(.Expr)) Tokens {
+    quote {
+        match fiber.spawn(65536, fn || () u32 { $body }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+    }
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    var tiny: [16]u8 = [0u8] ** 16
+    let fb0 = heap.FixedBuffer.init(&mut tiny)
+    let e0: []u8 = match Scheduler.init(fb0.allocator(), env.clock()) {
+        Ok(s) => {
+            s.close()
+            "made"
+        },
+        Err(e) => init_name(e),
+    }
+    fmt("init from 16 bytes: {}\n", e0).write_to(w)?
+    // The state fits; the run queue (16 slots) does not.
+    var small: [512]u8 = [0u8] ** 512
+    let fb = heap.FixedBuffer.init(&mut small)
+    let s = Scheduler.init(fb.allocator(), env.clock())?
+    errdefer s.close()
+    let e1: []u8 = match Scheduler.init(env.allocator(), env.clock()) {
+        Ok(s2) => {
+            s2.close()
+            "made"
+        },
+        Err(e) => init_name(e),
+    }
+    fmt("nested: {}\n", e1).write_to(w)?
+    let t = Ticket { id: 7 }
+    match s.spawn(65536, fn |t| () u32 { redeem(t) }) {
+        Ok(h) => fmt("spawned: {}\n", h.join()).write_to(w)?,
+        Err((e, f)) => fmt("refused: {}, ran inline: ticket {}\n", spawn_name(e), f()).write_to(w)?,
+    }
+    s.close()
+    // A big enough buffer for the queues but not for a large packet.
+    var mid: [3000]u8 = [0u8] ** 3000
+    let fb2 = heap.FixedBuffer.init(&mut mid)
+    let s2 = Scheduler.init(fb2.allocator(), env.clock())?
+    errdefer s2.close()
+    let big: [4096]u8 = [8u8] ** 4096
+    match s2.spawn(65536, fn |big| () u32 { big[5] as u32 }) {
+        Ok(h) => fmt("spawned: {}\n", h.join()).write_to(w)?,
+        Err((e, f)) => fmt(
+            "refused again after the queue grew: {}, ran inline: {}\n",
+            spawn_name(e),
+            f(),
+        ).write_to(w)?,
+    }
+    s2.close()
+    match fiber.spawn(65536, fn || () u32 { 9 }) {
+        Ok(h) => fmt("spawned: {}\n", h.join()).write_to(w)?,
+        Err((e, f)) => fmt("off the fibers: {}, ran inline: {}\n", spawn_name(e), f()).write_to(w)?,
+    }
+    let s3 = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s3.close()
+    let a = double(u32, &s3, 10) +% 1
+    let b = double(u64, &s3, 2)
+    fmt("generic: {} and {}\n", a, b).write_to(w)?
+    let m = match s3.spawn(65536, fn || () u32 { spawn_ten({ 10 }) +% 1 }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    s3.close()
+    fmt("macro: {}\n", m).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

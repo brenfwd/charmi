@@ -236,6 +236,10 @@ emitted. The **line** of the primary span is part of the test contract
 | C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
 | C011 (spawn closures, phase 6d) | sema (`BodyChecker.check_spawn_closure`, at a `@thread_spawn` function's call); borrow.py (`check_spawn_loans` at a `@thread_spawn` call, `check_thread_loans` at a `@thread_spawn(scoped)` call) | the closure argument with the capture and the part that is not `Send` (or the parameter count, a non-closure `F`, a result that is not `Send`, holds a reference or is `never`); a plain spawn's call with the borrowed place (`check_spawn_loans`, D-360); the scoped spawn's call with the borrowed place and why its type is not `Sync` / `Send`, the borrow as secondary label; later L008 / B003 about the refused locals are not reported (D-350, D-353) |
 | T015 (`@send` / `@sync` / `@not_send` / `@thread_spawn` / `@thread_start`, phase 6d) | sema (`check_attrs`, `send_attr_form`, `thread_attrs`) | the attribute: outside std, misplaced, or malformed (D-350, D-353) |
+| C011 (fiber spawns, phase 6i) | sema (`check_fiber_closure`, at a `@thread_spawn(fiber, ..)` call) | the closure argument: a stack size outside [32 KiB, 1 GiB], a result holding a reference or `never` (D-392) |
+| B004 (a fiber's result, phase 6i) | borrow.py (`check_fiber_result`) | the `return` / tail of a fiber entry's call function whose value holds a loan on the closure's own captures, `(*self).f..` with no further dereference (D-394, D-400) |
+| B003 (a fiber stores a capture's borrow, phase 6i review) | borrow.py (`check_fiber_store`, after each instruction of the check pass) | the instruction after which memory outside a fiber entry's call function (SINK) holds a loan on the closure's own captures, the borrow as secondary label; once per loan (D-400) |
+| C008 (fibers at compile time, phase 6i) | comptime (`fail_fiber`) | the call that entered std.fiber, naming it, with the outer frames labelled (D-398) |
 | P007 (threads, phase 6d) | driver (stage "stack", `callgraph.check_stack_bounds(.., thread_site=)`) | the closure passed to a spawn, the deepest path in notes, against its `comptime stack_size` (D-353) |
 | N004 (phase 5a members) | sema (`Checker.reflect`, `eval_type_inner` for `T.child`) | the member name of `T.child` / `T.MIN` / `T.MAX` / `T.BITS` / `T.signed` on a type it does not apply to, with a help naming what it applies to (D-214) |
 | T030 | sema (`Checker.add_set_variant`, while resolving) | the contribution (`?`, the widened value, `error.Name`) that brings a second variant of one name with another payload into an inferred error set, with a note naming the first (D-124) |
@@ -2208,7 +2212,9 @@ the box -- the erased value or any part of it, `&u32` into a `Step` -- keeps a
 loan on the `linear dyn` place or on any holder of it, while the box is no
 pointee of its own, so a drained element keeps nothing), and a std struct declaring `SEALED_FIELDS` (`Allocator`) has no
 components but itself in `has_component` -- which is why `Allocator.depth` can
-be a `u8`.  A B001 / B003 / B004 inside a std function instance gets the
+be a `u8` -- and a raw pointer to one owns no memory a stored reference could
+point into (`reaches_open_raw`, D-400); one declaring `INTERIOR_MUT` is
+writable behind a shared reference (`interior_mut`, D-400).  A B001 / B003 / B004 inside a std function instance gets the
 `note_stored_reference` note naming a user type and field that keep a
 reference (its walk keeps a visited set keyed by type uid).
 The type walks (`ref_pointees`, `has_component`, `reaches_mut_ref`,
@@ -3330,6 +3336,79 @@ examples and std's tests for whoever has one.
   spawn functions launder the packet address through a `usize` so their
   own returns hold no loan (B004).  `collections.drain_take_raw` lets a
   drain hand out such elements without keeping the container borrowed.
+
+### std.fiber: the switch, the stacks and the loop (phase 6i, D-391..D-400)
+
+* **The switch** (the only compiler piece, D-391): run-time intrinsics
+  `fiber.switch(from, to)` (unsafe) and `fiber.tls_slot()` in
+  `sema.RUNTIME_INTRINSICS` -> `cir.Intrinsic` -> `FunctionGen.fiber_switch`
+  / `ModuleGen.fiber_slot`.  A switch site loads `charmi:stack_limit` and
+  every `charmi:depth:<sym>` (`ModuleGen.recursive_functions`, by symbol)
+  into values, calls `charmi:fiber_switch(from, to, @"charmi:fiber_entry")`
+  -- the target's machine code (`fiber_switch_code`; the listing it encodes
+  is `FIBER_SWITCH_X86_64` / `FIBER_SWITCH_AARCH64`, the saved registers
+  `FIBER_SAVED_*`) in an internal constant global in the text section,
+  called through its address -- and stores the values back.  The contexts
+  are std.fiber's `@repr(c) Context`, read by the `FIBER_CTX_*` offsets: a
+  context whose `fresh` word is set is started on its stack instead of
+  resumed (sp = its top, a zero return address / zero x29-x30, a jump to
+  `charmi:fiber_entry(ctx)`, which clears `fresh`, sets the limit, zeroes
+  the counts and calls `ctx.run(ctx.arg)`, a `never` function).
+  `charmi:fiber_slot` is one internal thread-local word.
+* **Stacks and P007** (D-393): a fiber's mapping is a guard page
+  (`sys.protect_none`), `stack_size - FIBER_RESERVE` of stack (the region
+  P007 checks; its bottom is the `@recursive` limit), and the 16 KiB
+  reserve holding the fiber's record.  `@thread_spawn(fiber, stack_size,
+  f)` (`sema.spawn_attr_form`, shared with std.thread's
+  `@thread_spawn(thread|scoped, stack_size, f)`) makes
+  `check_spawn_closure` -> `check_fiber_closure` check the closure (C011:
+  no parameters, a stack size in [32 KiB, 1 GiB], a result holding no
+  reference and not `never`) and append `(size, span, "fiber")` to the
+  closure's `thread_entries`; the driver's `stack` stage calls
+  `check_stack_bounds(.., fiber=True)`: the bound of the
+  `std.fiber.Packet(F).run` that calls the closure (`fiber_runs`) +
+  `FIBER_ENTRY_FRAME` + `LEAF_RESERVE` against `stack_size -
+  FIBER_RESERVE`.  `CallGraph.switches` marks the functions with a
+  `fiber.switch`; `StackBounds.frame` adds `FIBER_SWITCH_FRAME` to theirs
+  and the P007 path notes them (`switch_note`).  std's I/O externs carry
+  `@stack_hint(2048)` and the driver links Linux programs with `-z now`,
+  so no lazy binding runs on a fiber's stack.
+* **Borrows** (D-394): `Scheduler.state` and `JoinHandle.header` are raw
+  pointers to `Anchor { pin: &Pin }`: reference-holding memory, so the
+  results of `init` and `spawn` carry every loan of their arguments, but of
+  a type no caller reference fits, so no call stores a loan there.
+  `borrow.collect_returned` does not count a by-value closure parameter as
+  a source of the single-parameter view rule, and `check_fiber_result`
+  reports B004 when a fiber entry's call function returns a value holding
+  a loan on its captures' own storage (replayed without the receiver's
+  `StorageDead`, which would fold those loans into the receiver's
+  pseudo-loan); `check_fiber_store` reports B003 when such a loan reaches
+  SINK.  `Anchor` (and std.thread's `Start`) declare `SEALED_FIELDS`, so
+  `reaches_open_raw` skips them in D-240's target rule (D-400).
+* **Handles stored whole** (D-400): `call_stores` collects the arguments
+  whose loans their types cannot place (`opaque_args`: a value reaching a
+  raw pointer to reference-holding memory, not itself a reference) and
+  stores all of an argument's loans into a holder whose memory can contain
+  its type (`opaque_fits`; outside memory: `opaque_fits_ext`, by the
+  parameter's pointee types).  A std struct declaring `INTERIOR_MUT`
+  (`types.StructType.interior`: `sync.Channel`, `fiber.Inbox`) is writable
+  behind a `&` (`writable_pointees`, `interior_mut`), and a shared loan of
+  one is a store target when the argument reaches it that way.
+* **The loop** (std/fiber.charmi `drive`, on the stack of `run`'s caller):
+  run the fibers queued at the start of the round (`resume`: switch from
+  the loop's `main` context to the fiber's; after the switch back release
+  a finished fiber's stack to the cache), then `poll` the scheduler's
+  `Poller` (timeout 0 with fibers queued, else until the earliest timer,
+  else none), re-queue each fiber whose I/O token arrived (the token is the
+  fiber record's address, registered only while it waits) and, on the
+  waker's token 0, every fiber parked on an `Inbox`, then the expired
+  timers of the indexed heap (deadline, spawn order).  Parks
+  (`yield_now`, `sleep`, an I/O wait, `join`, `Inbox.recv`) record the
+  wait and switch to `main`; the run-queue ring and the timer heap have a
+  slot per live fiber, reserved at spawn (`reserve`).  An off-fiber `join`
+  drives until its packet's header says done; `close` drives until no
+  fiber is live.  At compile time a fiber intrinsic is C008 at the call
+  into std.fiber (`comptime.fail_fiber`, D-398).
 
 ### std.compress (phase 6e, D-361..D-367)
 

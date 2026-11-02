@@ -1,0 +1,238 @@
+// Cross-thread messages for fibers (spec 7.4; phase 6i, decisions D-396):
+// Phase 6.1's layout -- main makes the channels, a `thread.Scope` runs a
+// tick thread and a scheduler thread; the scheduler is made inside its
+// thread from `heap.page()`, and its fibers reach the `Inbox`, the
+// `Sender` and the clock as loans.  The tick thread sends to the `Inbox`
+// (each value wakes the fiber parked in `recv`) and seals it; a fiber
+// forwards every value to main's `Channel` with `fiber.send`, which parks
+// (1 ms sleeps) while the channel is full.  Then two fibers talk through a
+// loaned `Inbox` on one thread: one sends with `try_send`, the other
+// receives, and a `fiber.lock` counter shared through a `Mutex`.
+// expect-output:
+// forwarded 50 values, sum 1225, then Closed
+// main received 50, sum 1225
+// ping-pong: 20 messages, sum 190
+// lock: 4 fibers x 25 increments = 100
+import std.collections.List
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.InboxReceiver
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.str.fmt
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.RecvError
+import std.sync.Sender
+import std.thread
+import std.time.Clock
+import std.time.Duration
+
+const STACK: usize = 256 * 1024
+
+// The scheduler thread: one fiber receives from `inbox` and forwards to
+// `out` until the inbox is sealed.
+fn scheduler_thread(clock: &Clock, inbox: InboxReceiver(u32), out: Sender(u32)) (u32, u32, bool) {
+    let s = match Scheduler.init(heap.page(), clock) {
+        Ok(s) => s,
+        Err(_) => {
+            inbox.close()
+            return (0, 0, false)
+        },
+    }
+    let h = s.spawn(65536, fn |inbox, &out| () (u32, u32, bool) {
+        var rx = inbox
+        var n: u32 = 0
+        var sum: u32 = 0
+        loop {
+            match rx.recv() {
+                Ok(v) => {
+                    n = n +% 1
+                    sum = sum +% v
+                    match fiber.send(u32, &out, v) {
+                        Ok(_) => {},
+                        Err(_) => break,
+                    }
+                },
+                Err(e) => {
+                    rx.close()
+                    return (n, sum, match e { RecvError.Closed => true, _ => false })
+                },
+            }
+        }
+        rx.close()
+        (n, sum, false)
+    })
+    let r = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    out.seal()
+    s.close()
+    r
+}
+
+fn layout(env: &Env, w: dyn io.Writer) !void {
+    var inbox = Inbox(u32).init(env.allocator(), 4)?
+    errdefer inbox.deinit()
+    var ch = Channel(u32).init(env.allocator(), 2)?
+    errdefer ch.deinit()
+    var rx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    errdefer rx.close()
+    let irx = match inbox.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    errdefer irx.close()
+    let clock = env.clock()
+    var s = thread.Scope.init(env.allocator())
+    let tx = inbox.sender()
+    let ticker = s.spawn(STACK, fn |tx| () void {
+        var i: u32 = 0
+        while i < 50 {
+            let _ = tx.send(i)
+            i += 1
+        }
+        tx.seal()
+    })
+    let out = ch.sender()
+    let sched = s.spawn(STACK, fn |clock, irx, out| () (u32, u32, bool) {
+        scheduler_thread(clock, irx, out)
+    })
+    var got: u32 = 0
+    var sum: u32 = 0
+    loop {
+        match rx.recv() {
+            Ok(v) => {
+                got = got +% 1
+                sum = sum +% v
+            },
+            Err(_) => break,
+        }
+    }
+    match ticker { Ok(h) => h.join(), Err((_, f)) => f() }
+    let (n, fsum, closed) = match sched {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    rx.close()
+    ch.deinit()
+    inbox.deinit()
+    let last: []u8 = if closed { "Closed" } else { "not closed" }
+    fmt("forwarded {} values, sum {}, then {}\n", n, fsum, last).write_to(w)?
+    fmt("main received {}, sum {}\n", got, sum).write_to(w)?
+    Ok({})
+}
+
+fn ping_pong(env: &Env, w: dyn io.Writer) !void {
+    var inbox = Inbox(u32).init(env.allocator(), 2)?
+    errdefer inbox.deinit()
+    let irx = match inbox.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    errdefer irx.close()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    let tx = inbox.sender()
+    let sender = s.spawn(65536, fn |tx| () void {
+        var i: u32 = 0
+        while i < 20 {
+            loop {
+                match tx.try_send(i) {
+                    Ok(_) => break,
+                    Err(_) => fiber.yield_now(),
+                }
+            }
+            i += 1
+        }
+        tx.seal()
+    })
+    let receiver = s.spawn(65536, fn |irx| () (u32, u32) {
+        var rx = irx
+        var n: u32 = 0
+        var sum: u32 = 0
+        loop {
+            match rx.recv() {
+                Ok(v) => {
+                    n = n +% 1
+                    sum = sum +% v
+                },
+                Err(_) => break,
+            }
+        }
+        rx.close()
+        (n, sum)
+    })
+    match sender { Ok(h) => h.join(), Err((_, f)) => f() }
+    let (n, sum) = match receiver {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    inbox.deinit()
+    fmt("ping-pong: {} messages, sum {}\n", n, sum).write_to(w)?
+    Ok({})
+}
+
+fn locks(env: &Env, w: dyn io.Writer) !void {
+    let m = Mutex(u32).init(0)
+    errdefer m.deinit()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    var hs = List(fiber.JoinHandle(void)).init(env.allocator())
+    var k: u32 = 0
+    while k < 4 {
+        match s.spawn(65536, fn |&m| () void {
+            var i: u32 = 0
+            while i < 25 {
+                var g = fiber.lock(u32, &m)
+                let v = *g.get()
+                fiber.yield_now()  // parks while holding the guard: the others wait in `fiber.lock`
+                *g.get_mut() = v +% 1
+                g.unlock()
+                i += 1
+            }
+        }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => back.join(),
+            },
+            Err((_, f)) => f(),
+        }
+        k += 1
+    }
+    let e = for h in hs.drain() { h.join() }
+    e.free_empty()
+    s.close()
+    let total = m.into_inner()
+    fmt("lock: 4 fibers x 25 increments = {}\n", total).write_to(w)?
+    Ok({})
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    layout(env, w)?
+    ping_pong(env, w)?
+    locks(env, w)
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

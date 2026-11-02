@@ -108,6 +108,96 @@ from .diagnostics import CodegenError, Span
 PROCESS_STATE_SIZE = 1024
 
 
+# Phase 6i (std.fiber, decisions D-391): the context switch.  A fiber
+# context (std.fiber's `Context`, `@repr(c)`) is five words: the saved stack
+# pointer (for a fresh context: the top of its stack), `fresh` (non-zero
+# until its first entry), the `fn(*mut u8) never` the stack runs, its
+# argument, and the `@recursive` stack limit of the stack.  The offsets:
+FIBER_CTX_SP = 0
+FIBER_CTX_FRESH = 8
+FIBER_CTX_RUN = 16
+FIBER_CTX_ARG = 24
+FIBER_CTX_LIMIT = 32
+
+# The registers each switch saves on the stack it leaves and restores from
+# the one it enters: the callee-saved registers of the C ABI (everything
+# else the call clobbers anyway).  x86-64 SysV: rbx, rbp, r12-r15, and the
+# control bits of MXCSR and the x87 control word (callee-saved too).
+# AAPCS64: x19-x28, x29 (frame pointer), x30 (the return address the `ret`
+# uses), and the low 64 bits of v8-v15 (d8-d15); never x18, the platform
+# register of macOS.
+FIBER_SAVED_X86_64 = ("rbp", "rbx", "r12", "r13", "r14", "r15", "mxcsr", "x87 cw")
+FIBER_SAVED_AARCH64 = ("x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+                       "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15")
+
+# `charmi:fiber_switch(from, to, entry)` (rdi, rsi, rdx): saves the
+# registers and the stack pointer into `from`, then either resumes `to`
+# (restores its registers, returns into its switch) or, for a fresh `to`,
+# starts its stack: `rsp` = its top (16-aligned), a zero return address
+# pushed (so `rsp` = 8 mod 16, as after a call, and unwinders stop), `rbp` =
+# 0, and a jump to `entry` (`charmi:fiber_entry`) with `to` in rdi.
+FIBER_SWITCH_X86_64 = (
+    "pushq %rbp", "pushq %rbx", "pushq %r12", "pushq %r13", "pushq %r14", "pushq %r15",
+    "subq $$16, %rsp", "stmxcsr 8(%rsp)", "fnstcw (%rsp)",
+    "movq %rsp, (%rdi)",
+    "cmpq $$0, 8(%rsi)", "jne 1f",
+    "movq (%rsi), %rsp",
+    "ldmxcsr 8(%rsp)", "fldcw (%rsp)", "addq $$16, %rsp",
+    "popq %r15", "popq %r14", "popq %r13", "popq %r12", "popq %rbx", "popq %rbp",
+    "retq",
+    "1:",
+    "movq (%rsi), %rsp", "movq %rsi, %rdi", "xorl %ebp, %ebp", "pushq $$0", "jmpq *%rdx",
+)
+# The same for AArch64 (x0, x1, x2): a fresh stack starts with `sp` = its
+# top (16-aligned) and x29 = x30 = 0, which ends the frame chain.
+FIBER_SWITCH_AARCH64 = (
+    "sub sp, sp, #160",
+    "stp x19, x20, [sp, #0]", "stp x21, x22, [sp, #16]", "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]", "stp x27, x28, [sp, #64]", "stp x29, x30, [sp, #80]",
+    "stp d8, d9, [sp, #96]", "stp d10, d11, [sp, #112]", "stp d12, d13, [sp, #128]", "stp d14, d15, [sp, #144]",
+    "mov x9, sp", "str x9, [x0]",
+    "ldr x10, [x1, #8]", "cbnz x10, 1f",
+    "ldr x9, [x1]", "mov sp, x9",
+    "ldp x19, x20, [sp, #0]", "ldp x21, x22, [sp, #16]", "ldp x23, x24, [sp, #32]",
+    "ldp x25, x26, [sp, #48]", "ldp x27, x28, [sp, #64]", "ldp x29, x30, [sp, #80]",
+    "ldp d8, d9, [sp, #96]", "ldp d10, d11, [sp, #112]", "ldp d12, d13, [sp, #128]", "ldp d14, d15, [sp, #144]",
+    "add sp, sp, #160",
+    "ret",
+    "1:",
+    "ldr x9, [x1]", "mov sp, x9", "mov x0, x1", "mov x29, xzr", "mov x30, xzr", "br x2",
+)
+
+
+# The machine code of the two switches above (``$$`` is a literal ``$`` of
+# LLVM's inline-assembly syntax), as `clang -c` assembles them
+# (tests/unit/test_fiber.py checks it with the clang of the host): llvmlite
+# initializes only the host's assembly parser, so inline or module-level
+# assembly cannot build for another target (D-391).  Both are position
+# independent (relative branches; `charmi:fiber_entry` comes as the third
+# argument), so they are emitted as constant bytes in the text section.
+FIBER_SWITCH_X86_64_CODE = bytes.fromhex(
+    "555341544155415641574883ec100fae5c2408d93c2448892748837e0800751a488b260fae542408d92c244883c410415f"
+    "415e415d415c5b5dc3488b264889f731ed6a00ffe2")
+FIBER_SWITCH_AARCH64_CODE = bytes.fromhex(
+    "ff8302d1f35300a9f55b01a9f76302a9f96b03a9fb7304a9fd7b05a9e827066dea2f076dec37086dee3f096de903009109"
+    "0000f92a0440f9ea0100b5290040f93f010091f35340a9f55b41a9f76342a9f96b43a9fb7344a9fd7b45a9e827466dea2f"
+    "476dec37486dee3f496dff830291c0035fd6290040f93f010091e00301aafd031faafe031faa40001fd6")
+
+
+def fiber_switch_asm(triple: str) -> tuple[str, ...]:
+    """The switch's instructions for ``triple`` (phase 6i, D-391)."""
+    if targets.parse_triple(triple).arch == "aarch64":
+        return FIBER_SWITCH_AARCH64
+    return FIBER_SWITCH_X86_64
+
+
+def fiber_switch_code(triple: str) -> bytes:
+    """The switch's machine code for ``triple`` (D-391)."""
+    if targets.parse_triple(triple).arch == "aarch64":
+        return FIBER_SWITCH_AARCH64_CODE
+    return FIBER_SWITCH_X86_64_CODE
+
+
 class CodegenInternalError(Exception):
     """The CIR handed to codegen breaks a codegen precondition (a compiler bug)."""
 
@@ -564,6 +654,11 @@ class ModuleGen:
         self.depth_globals: dict[cir.Function, ir.GlobalVariable] = {}
         self.limit_global: ir.GlobalVariable | None = None
         self.stacksave_fn: ir.Function | None = None
+        # Phase 6i (D-391): the context switch, the entry of a fresh fiber
+        # stack and the thread-local slot std.fiber keeps its scheduler in.
+        self.fiber_switch_fn: ir.GlobalVariable | None = None
+        self.fiber_entry_fn: ir.Function | None = None
+        self.fiber_slot_global: ir.GlobalVariable | None = None
         # The function tables of the views (phase 4h, decisions D-202).
         self.vtable_globals: dict[cir.VTable, ir.GlobalVariable] = {}
         # Phase 6a (decisions D-334, D-335): C signatures by their
@@ -1169,6 +1264,74 @@ class ModuleGen:
         if self.limit_global is None:
             self.limit_global = self.thread_local_i64("charmi:stack_limit")
         return self.limit_global
+
+    def recursive_functions(self) -> list[cir.Function]:
+        """The emitted `@recursive` functions, by symbol (D-129's counts)."""
+        out: list[cir.Function] = []
+        for fn in self.prog.functions:
+            if fn.max_depth > 0:
+                out.append(fn)
+        out.sort(key=lambda f: f.symbol)
+        return out
+
+    def fiber_slot(self) -> ir.GlobalVariable:
+        """``fiber.tls_slot``'s thread-local word (phase 6i, D-391)."""
+        if self.fiber_slot_global is None:
+            self.fiber_slot_global = self.thread_local_i64("charmi:fiber_slot")
+        return self.fiber_slot_global
+
+    def fiber_switch(self) -> ir.Value:
+        """``charmi:fiber_switch(from, to, entry)``: the switch of the target
+        (``fiber_switch_asm``) as its machine code (``fiber_switch_code``),
+        a constant in the text section, called through its address; the
+        call clobbers what any call does and may read and write any memory."""
+        if self.fiber_switch_fn is None:
+            code = fiber_switch_code(str(self.module.triple))
+            arr = ir.ArrayType(ir.IntType(8), len(code))
+            gv = ir.GlobalVariable(self.module, arr, name="charmi:fiber_switch")
+            gv.linkage = "internal"
+            gv.global_constant = True
+            gv.align = 16
+            if is_darwin(target_triple(self.opts)):
+                gv.section = "__TEXT,__text,regular,pure_instructions"
+            else:
+                gv.section = ".text"
+            gv.initializer = ir.Constant(arr, bytearray(code))
+            self.fiber_switch_fn = gv
+        return self.fiber_switch_fn
+
+    def fiber_entry(self) -> ir.Function:
+        """``charmi:fiber_entry(ctx)``, where a fresh fiber stack starts
+        (``fiber_switch`` jumps to it): it marks the context started, gives
+        the stack its `@recursive` limit and zero activation counts (each
+        stack has its own, D-129), and calls the context's
+        ``fn(*mut u8) never`` with its argument."""
+        if self.fiber_entry_fn is None:
+            fnty = ir.FunctionType(ir.VoidType(), [self.ptr_type])
+            fn = ir.Function(self.module, fnty, name="charmi:fiber_entry")
+            fn.attributes = FrameSizeAttributes()
+            fn.linkage = "internal"
+            fn.attributes.add("nounwind")
+            fn.attributes.add("noinline")
+            fn.attributes.add("noreturn")
+            b = ir.IRBuilder(fn.append_basic_block("entry"))
+            ctx = fn.args[0]
+
+            def field(off: int) -> ir.Value:
+                return b.gep(ctx, [ir.Constant(I64, off)], source_etype=ir.IntType(8))
+
+            b.store(ir.Constant(I64, 0), field(FIBER_CTX_FRESH))
+            if self.has_recursive:
+                b.store(b.load(field(FIBER_CTX_LIMIT), typ=I64), self.stack_limit())
+                for rf in self.recursive_functions():
+                    b.store(ir.Constant(I64, 0), self.depth_global(rf))
+            run = b.load(field(FIBER_CTX_RUN), typ=ir.PointerType(fnty))
+            arg = b.load(field(FIBER_CTX_ARG), typ=self.ptr_type)
+            call = b.call(run, [arg])
+            call.attributes.add("noreturn")
+            b.unreachable()
+            self.fiber_entry_fn = fn
+        return self.fiber_entry_fn
 
     def stacksave(self) -> ir.Function:
         if self.stacksave_fn is None:
@@ -2455,6 +2618,32 @@ class FunctionGen:
 
     # --- run-time std intrinsics (phase 5b) ---------------------------------
 
+    def fiber_switch(self, rv: cir.Intrinsic) -> None:
+        """``fiber.switch(from, to)`` (phase 6i, D-391): the thread-local
+        state of this stack -- the `@recursive` limit and every activation
+        count -- is read into values before ``charmi:fiber_switch`` and
+        written back after it returns (when another switch resumes this
+        stack): each stack keeps its own in this frame, which P007 counts.
+        Without `@recursive` functions there is nothing to keep."""
+        b = self.builder
+        m = self.m
+        frm = self.operand(rv.args[0])
+        to = self.operand(rv.args[1])
+        globals_: list[ir.GlobalVariable] = []
+        if m.has_recursive:
+            globals_.append(m.stack_limit())
+            for rf in m.recursive_functions():
+                globals_.append(m.depth_global(rf))
+        saved: list[ir.Value] = []
+        for gv in globals_:
+            saved.append(b.load(gv, typ=I64))
+        fnty = ir.FunctionType(ir.VoidType(), [m.ptr_type, m.ptr_type, m.ptr_type])
+        b.call(b.bitcast(m.fiber_switch(), ir.PointerType(fnty)), [frm, to, m.fiber_entry()])
+        k = 0
+        while k < len(globals_):
+            b.store(saved[k], globals_[k])
+            k += 1
+
     def intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
         """A std ``@intrinsic`` (``cir.Intrinsic``): "mem.leak" and
         "mem.uninit" emit no code (the destination keeps whatever its slot
@@ -2485,6 +2674,12 @@ class FunctionGen:
             return
         if name == "heap.process_state":
             self.builder.store(self.m.process_state_global(), self.place_address(dest))
+            return
+        if name == "fiber.tls_slot":
+            self.builder.store(self.m.fiber_slot(), self.place_address(dest))
+            return
+        if name == "fiber.switch":
+            self.fiber_switch(rv)
             return
         if name == "crypto.secure_zero":
             # Phase 6f (D-370): a volatile memset, which no optimization

@@ -1,0 +1,247 @@
+// Fiber handles in containers and the loans they carry (phase 6i review,
+// decisions D-400): a `Deque(JoinHandle(R))` FIFO of pending fibers (its
+// `reserve` moves elements as bytes); an `Inbox(JoinHandle(R))` passing
+// the handles of fibers that borrow data outliving both; a parent fiber
+// returning the handle of a child whose only loan is a copied reference to
+// the spawner's data (not the parent's stack); a fiber holding `&mut` of a
+// `List` / an `Inbox` (an `Allocator` inside) with the scheduler closed
+// before the list is freed; a scoped thread's handles in a `Deque`; a
+// generic drain of a queue of handles.
+// expect-output:
+// deque 0 1 2 3 4 5 6 7 8 9 sum 45
+// inbox 7 7 7
+// child 42
+// list 1 3 inbox 0
+// scoped 3
+// generic 6
+import std.collections.Deque
+import std.collections.List
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.str.fmt
+import std.thread
+import std.thread.ScopedHandle
+
+// A queue of handles drained in order, for any result type.
+fn drain_sum(comptime R: type, q: Deque(JoinHandle(R))) R {
+    var total: R = 0
+    let empty = for h in q.drain() { total = total +% h.join() }
+    empty.free_empty()
+    total
+}
+
+fn deque(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    // Room for 2: the queue grows (wraps and reserves) as handles arrive.
+    var q = Deque(JoinHandle(u32)).with_capacity(heap.page(), 2)?
+    var first: u32 = 0
+    var i: u32 = 0
+    while i < 10 {
+        match s.spawn(65536, fn |i| () u32 {
+            fiber.yield_now()
+            i
+        }) {
+            Ok(h) => match q.try_push_back(h) {
+                Ok(_) => {},
+                Err((_, h2)) => { let _ = h2.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+        if i == 1 {
+            // Join the front one, so the ring wraps before it grows.
+            match q.pop_front() {
+                Some(h) => { first = h.join() },
+                None => {},
+            }
+        }
+        i = i +% 1
+    }
+    var sum: u32 = first
+    var trace = List(u32).init(heap.page())
+    match trace.try_push(first) { Ok(_) => {}, Err(_) => {} }
+    let empty = for h in q.drain() {
+        let v = h.join()
+        sum = sum +% v
+        match trace.try_push(v) { Ok(_) => {}, Err(_) => {} }
+    }
+    empty.free_empty()
+    s.close()
+    let _ = fmt("deque").write_to(w)
+    for v in trace.iter() { let _ = fmt(" {}", *v).write_to(w) }
+    let _ = fmt(" sum {}\n", sum).write_to(w)
+    trace.deinit()
+    Ok({})
+}
+
+fn inbox(env: &Env, w: dyn io.Writer) !void {
+    let x: u32 = 7
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    match Inbox(JoinHandle(u32)).init(heap.page(), 4) {
+        Ok(ib) => {
+            let tx = ib.sender()
+            var n: u32 = 0
+            while n < 3 {
+                match s.spawn(65536, fn |&x| () u32 { x }) {
+                    Ok(h) => match tx.try_send(h) {
+                        Ok(_) => {},
+                        Err((_, h2)) => { let _ = h2.join() },
+                    },
+                    Err((_, f)) => { let _ = f() },
+                }
+                n = n +% 1
+            }
+            let _ = fmt("inbox").write_to(w)
+            match ib.receiver() {
+                Some(r) => {
+                    var rx = r
+                    var got: u32 = 0
+                    while got < 3 {
+                        match rx.try_recv() {
+                            Ok(h) => { let _ = fmt(" {}", h.join()).write_to(w) },
+                            Err(_) => break,
+                        }
+                        got = got +% 1
+                    }
+                    rx.close()
+                },
+                None => {},
+            }
+            let _ = fmt("\n").write_to(w)
+            // The inbox goes before the scheduler: it may hold handles.
+            let left = for h in ib.drain() { let _ = h.join() }
+            left.free_empty()
+        },
+        Err(_) => {},
+    }
+    s.close()
+    Ok({})
+}
+
+fn child_outer_loan(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    let x: u32 = 42
+    let r = &x
+    let h = s.spawn(65536, fn |r| () ?JoinHandle(u32) {
+        let rr = r
+        match fiber.spawn(65536, fn |rr| () u32 { *rr }) {
+            Ok(c) => Some(c),
+            Err(_) => None,
+        }
+    })
+    let child = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            let _ = f
+            None
+        },
+    }
+    match child {
+        Some(c) => fmt("child {}\n", c.join()).write_to(w)?,
+        None => {},
+    }
+    s.close()
+    Ok({})
+}
+
+fn captured_owners(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    var xs = List(u32).init(env.allocator())
+    errdefer xs.deinit()
+    var ib = Inbox(u32).init(env.allocator(), 4)?
+    errdefer ib.deinit()
+    let a = s.spawn(65536, fn |&mut xs| () u32 {
+        match xs.try_push(3) { Ok(_) => 1, Err(_) => 0 }
+    })
+    let va = match a {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let b = s.spawn(65536, fn |&mut ib| () u32 {
+        match ib.try_recv() { Ok(v) => v, Err(_) => 0 }
+    })
+    let vb = match b {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    // The scheduler closes first; the list and the inbox are freed after.
+    s.close()
+    let first = match xs.get(0) { Some(v) => *v, None => 0 }
+    fmt("list {} {} inbox {}\n", va, first, vb).write_to(w)?
+    xs.deinit()
+    ib.deinit()
+    Ok({})
+}
+
+fn scoped(w: dyn io.Writer) !void {
+    let sc = thread.Scope.init(heap.page())
+    var q = Deque(ScopedHandle(u32)).init(heap.page())
+    var i: u32 = 0
+    while i < 3 {
+        match sc.spawn(65536, fn || () u32 { 1 }) {
+            Ok(h) => match q.try_push_back(h) {
+                Ok(_) => {},
+                Err((_, h2)) => { let _ = h2.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+        i = i +% 1
+    }
+    var n: u32 = 0
+    let empty = for h in q.drain() { n = n +% h.join() }
+    empty.free_empty()
+    sc.close()
+    fmt("scoped {}\n", n).write_to(w)?
+    Ok({})
+}
+
+fn generic(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    var q = Deque(JoinHandle(u64)).init(heap.page())
+    var i: u64 = 1
+    while i <= 3 {
+        match s.spawn(65536, fn |i| () u64 { i }) {
+            Ok(h) => match q.try_push_back(h) {
+                Ok(_) => {},
+                Err((_, h2)) => { let _ = h2.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+        i = i +% 1
+    }
+    let total = drain_sum(u64, q)
+    s.close()
+    fmt("generic {}\n", total).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let r = deque(&env, w)
+    let r2 = inbox(&env, w)
+    let r3 = child_outer_loan(&env, w)
+    let r4 = captured_owners(&env, w)
+    let r5 = scoped(w)
+    let r6 = generic(&env, w)
+    env.finish()
+    r?
+    r2?
+    r3?
+    r4?
+    r5?
+    r6
+}

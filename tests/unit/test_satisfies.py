@@ -41,6 +41,8 @@ STD_DECLARED = {
                        "SocketAddr = @satisfies(Format)", "TcpListener = @satisfies(event.Source)",
                        "TcpStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source)",
                        "UdpSocket = @satisfies(event.Source)"],
+    "std/fiber.charmi": ["Fd = @satisfies(Source)", "Conn = @satisfies(io.Reader, io.Writer, Source)",
+                         "Listener = @satisfies(Source)"],
     "std/process.charmi": ["ChildStdin = @satisfies(io.Writer, io.Closer, io.WriteCloser)",
                            "ChildStdout = @satisfies(io.Reader, io.Closer, io.ReadCloser)",
                            "ChildStderr = @satisfies(io.Reader, io.Closer, io.ReadCloser)"],

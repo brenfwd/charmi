@@ -77,6 +77,12 @@ FRAME_OVERHEAD = 16
 # may call from any function (`memcpy`, `memmove`, `__udivti3`, ...), leaves
 # with small frames.
 LEAF_RESERVE = 4096
+# Phase 6i (std.fiber, decisions D-391): what a `fiber.switch` pushes below
+# the frame of the function that switches (the callee-saved registers, 64
+# bytes on x86-64 and 160 on AArch64, and the return address), rounded up;
+# the values the switch keeps across it (the `@recursive` limit and counts
+# of the stack) are in that function's own frame, which LLVM reports.
+FIBER_SWITCH_FRAME = 256
 
 
 def fmt_bytes(n: int) -> str:
@@ -174,6 +180,11 @@ class CallGraph:
             i += 1
         self.edges: list[list[Edge]] = []
         self.taken: list[AddressTaken] = []
+        # Phase 6i (D-391): whether each function switches fibers
+        # (``fiber.switch``), whose saved registers lie below its frame.
+        self.switches: list[bool] = []
+        for fn in self.functions:
+            self.switches.append(False)
 
     def note_taken(self, fn: cir.Function, ty: T.FnType, span: Span | None) -> None:
         for a in self.taken:
@@ -398,6 +409,9 @@ def build(prog: cir.Program) -> CallGraph:
     for fn in g.functions:
         for b in ordered_blocks(fn):
             for inst in b.insts:
+                if isinstance(inst, cir.Assign) and isinstance(inst.value, cir.Intrinsic) \
+                        and inst.value.name == "fiber.switch":
+                    g.switches[g.index[fn]] = True
                 for op in inst_operands(inst):
                     f = function_const(op)
                     if f is not None and isinstance(op, cir.Const) and isinstance(op.ty, T.FnType):
@@ -737,6 +751,8 @@ class StackBounds:
         self.comp_of: list[int] = []
 
     def frame(self, i: int) -> int:
+        if self.g.switches[i]:
+            return self.frames[i] + FRAME_OVERHEAD + FIBER_SWITCH_FRAME
         return self.frames[i] + FRAME_OVERHEAD
 
 
@@ -1036,6 +1052,13 @@ def c_entry_extra(g: CallGraph, table: list[int]) -> int:
     return best + C_ENTRY_FRAME
 
 
+# Phase 6i (std.fiber, decisions D-393): a fiber's mapping is a guard page,
+# then `stack_size - FIBER_RESERVE` bytes of stack P007 checks the fiber
+# against, then the reserve (its record, at the top); and the frame of
+# `charmi:fiber_entry`, where a fresh stack starts.
+FIBER_RESERVE = 16 * 1024
+FIBER_ENTRY_FRAME = 256
+
 # A thread started by std.thread runs its closure below the trampoline and
 # the packet's run function (phase 6d, decisions D-353): their frames.
 THREAD_ENTRY_FRAME = 1024
@@ -1067,9 +1090,40 @@ def thread_body_frames(g: CallGraph, table: list[int], entry: int) -> int:
     return tramp + run
 
 
+def fiber_runs(g: CallGraph, entry: int) -> list[int]:
+    """std.fiber's ``Packet(F).run`` functions that call the fiber closure
+    ``g.functions[entry]`` (phase 6i, D-393): each holds the closure and its
+    result in its frame, runs it, and ends the fiber (its last switch)."""
+    out: list[int] = []
+    i = 0
+    while i < len(g.functions):
+        fn = g.functions[i]
+        if fn.name.startswith("std.fiber.Packet(") and fn.name.endswith(".run") and entry in g.callees(i):
+            out.append(i)
+        i += 1
+    return out
+
+
+def switch_note(g: CallGraph, sb: StackBounds, v: int) -> str:
+    """The note of a function on a P007 path that switches fibers (D-391,
+    D-393), or ""."""
+    if not g.switches[v]:
+        return ""
+    n = 0
+    for fn in g.functions:
+        if fn.max_depth > 0:
+            n += 1
+    if n == 0:
+        return (f"`{g.functions[v].name}` switches fibers: {fmt_bytes(FIBER_SWITCH_FRAME)} of saved registers "
+                "below its frame")
+    return (f"`{g.functions[v].name}` switches fibers: {fmt_bytes(FIBER_SWITCH_FRAME)} of saved registers below "
+            f"its frame, which keeps this stack's `@recursive` limit and {n} activation count"
+            f"{'' if n == 1 else 's'} (8 bytes each) across the switch")
+
+
 def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function, limit: int,
                        limit_how: str, diags: Diagnostics, c_entry: bool = False,
-                       thread_site: Span | None = None) -> int:
+                       thread_site: Span | None = None, fiber: bool = False) -> int:
     """P007 for the entry point ``entry``: its deepest stack (``frames``:
     the frame sizes LLVM reported, by symbol) must be at most ``limit``
     bytes (``limit_how`` says where the limit comes from).  ``c_entry``:
@@ -1086,9 +1140,23 @@ def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function
     total = sb.bounds[i].total + LEAF_RESERVE
     if c_entry:
         total += C_ENTRY_FRAME
-    if thread_site is not None:
+    region = limit
+    if fiber:
+        # A fiber (phase 6i, D-393): the closure runs below its packet's
+        # `run` and `charmi:fiber_entry`, in the stack less the reserve.
+        region = limit - FIBER_RESERVE
+        if region < 0:
+            region = 0
+        for r in fiber_runs(g, i):
+            if sb.bounds[r].total + LEAF_RESERVE > total:
+                total = sb.bounds[r].total + LEAF_RESERVE
+                i = r
+        total += FIBER_ENTRY_FRAME
+        if total <= region:
+            return total
+    elif thread_site is not None:
         total += THREAD_ENTRY_FRAME + thread_body_frames(g, table, i)
-    if total <= limit:
+    if not fiber and total <= limit:
         return total
     # One step per component on the deepest path: its notes and the label
     # at the call that leaves it.
@@ -1113,6 +1181,9 @@ def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function
                 notes.append(line)
         else:
             notes.append(f"`{fn.name}` ({where(fn.span)}): a frame of {fmt_bytes(sb.frame(v))}")
+        sw = switch_note(g, sb, v)
+        if sw != "":
+            notes.append(sw)
         e = bd.exit
         if e is None:
             step_labels.append(None)
@@ -1143,6 +1214,19 @@ def check_stack_bounds(g: CallGraph, frames: dict[str, int], entry: cir.Function
         lab = step_labels[k]
         if lab is not None:
             secondary.append(lab)
+    if fiber:
+        site = thread_site if thread_site is not None else entry.span
+        notes.append(f"plus {fmt_bytes(FIBER_ENTRY_FRAME)} for the fiber's entry and {fmt_bytes(LEAF_RESERVE)} "
+                     f"for the red zone and C library helpers: {fmt_bytes(total)} in all, more than the "
+                     f"{fmt_bytes(region)} a stack of {fmt_bytes(limit)} leaves below its "
+                     f"{fmt_bytes(FIBER_RESERVE)} reserve")
+        diags.error("P007", f"the stack of this fiber may need {fmt_bytes(total)}, more than the "
+                    f"{fmt_bytes(region)} its stack of {fmt_bytes(limit)} leaves", site,
+                    label="the fiber's closure starts here", secondary=secondary, notes=notes,
+                    help="give the fiber a larger `stack_size` (it is `comptime`, so the bound is checked here), "
+                         "make the deepest path shallower, or keep large buffers in memory from an allocator "
+                         "(spec 5.5, decisions D-393)")
+        return total
     if thread_site is not None:
         body = thread_body_frames(g, table, i)
         notes.append(f"plus {fmt_bytes(THREAD_ENTRY_FRAME + body)} for the thread's entry (its trampoline and "

@@ -1090,6 +1090,12 @@ class StructType(Type):
     # and it does not), so for ``borrow.has_component`` the struct has no
     # components but itself (std.mem's `Allocator.depth`).
     sealed_fields: bool = False
+    # Phase 6i review (decisions D-400): a std struct declaring
+    # `INTERIOR_MUT` (`sync.Channel(T)`, `fiber.Inbox(T)`) -- its methods
+    # store values through a shared reference to it (raw pointers made
+    # from `&Self` under its lock), so for the borrow checker memory behind
+    # a `&` of it is writable like memory behind a `&mut`.
+    interior: bool = False
     # Phase 5i (decisions D-284): ``kind_complete`` is set by sema once the
     # fields are final (the type left ``defining``; never on a
     # ``precheck_only`` type); then ``is_linear`` / ``contains_ref`` /

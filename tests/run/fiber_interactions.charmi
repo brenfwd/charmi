@@ -1,0 +1,181 @@
+// std.fiber with earlier features (spec 7.4; phase 6i, decisions D-391..
+// D-398): `Range` values and proven indexes kept across parks (no P-code:
+// the facts are the types'); a fiber polling its own `event.Poller` into
+// an `Events(N)` buffer; a handler function a macro makes, spawned per
+// item; a fiber spawned from a generic instance over a type parameter;
+// a chain of 32 fibers each joining the next; and a
+// fiber that ends the process with `process.exit` while others are
+// parked (no leak check, no unwinding: the status is the program's).
+// expect-output:
+// ranges: 0 1 2 3 4 5 6 7, table[5] = 50
+// events: 0 ready on an idle poller, then the waker's token 9
+// macro handlers: 3 + 5 + 7 = 15
+// generic: 3 bytes, 3 halves
+// a chain of 32 fibers, each joining the next: 32
+// exit from a fiber with status 0
+import std.event
+import std.event.Events
+import std.event.Poller
+import std.event.Waker
+import std.fiber
+import std.fiber.Scheduler
+import std.io
+import std.process
+import std.str.fmt
+import std.time.Duration
+
+const Small = Range(usize, 0, 8)
+
+fn ranges(s: &Scheduler, w: dyn io.Writer) !void {
+    let table: [8]u32 = [0, 10, 20, 30, 40, 50, 60, 70]
+    let h = s.spawn(65536, fn |table| () ([8]usize, u32) {
+        var seen: [8]usize = [0usize] ** 8
+        var i: usize = 0
+        while i < 8 {
+            let k: Small = i
+            fiber.yield_now()  // `k` keeps its range across the park
+            seen[k] = k
+            i += 1
+        }
+        let j: Small = 5
+        fiber.sleep(Duration.from_millis(1))
+        (seen, table[j])
+    })
+    let (seen, at5) = match h { Ok(h) => h.join(), Err((_, f)) => f() }
+    fmt(
+        "ranges: {} {} {} {} {} {} {} {}, table[5] = {}\n",
+        seen[0],
+        seen[1],
+        seen[2],
+        seen[3],
+        seen[4],
+        seen[5],
+        seen[6],
+        seen[7],
+        at5,
+    ).write_to(w)?
+    Ok({})
+}
+
+fn events(s: &Scheduler, w: dyn io.Writer) !void {
+    let h = s.spawn(65536, fn || () io.IoError!(usize, u64) {
+        var p = Poller.init()?
+        errdefer p.close()
+        let wk = Waker.init(&mut p, 9)?
+        errdefer wk.close()
+        var evs = Events(4).new()
+        let idle = p.poll(4, &mut evs, Some(Duration.ZERO))?
+        fiber.yield_now()
+        wk.wake()?
+        let n = p.poll(4, &mut evs, Some(Duration.from_millis(100)))?
+        var token: u64 = 0
+        if n > 0 {
+            match evs.get(0) {
+                Some(e) => { token = e.token },
+                None => {},
+            }
+        }
+        wk.close()
+        p.close()
+        Ok((idle, token))
+    })
+    let r = match h { Ok(h) => h.join(), Err((_, f)) => f() }
+    let (idle, token) = r?
+    fmt("events: {} ready on an idle poller, then the waker's token {}\n", idle, token).write_to(w)?
+    Ok({})
+}
+
+// A handler `name(x: u32) u32` returning `x * 2 + 1`, made by a macro.
+fn handler(comptime name: Tokens) Tokens {
+    quote {
+        fn $name(x: u32) u32 {
+            fiber.yield_now()
+            x *% 2 +% 1
+        }
+    }
+}
+
+handler { twice_plus_one }
+
+fn macros(s: &Scheduler, w: dyn io.Writer) !void {
+    var sum: u32 = 0
+    var parts: [3]u32 = [0u32] ** 3
+    var i: usize = 0
+    while i < 3 {
+        let x: u32 = i.truncate(u32) +% 1
+        let r = match s.spawn(65536, fn |x| () u32 { twice_plus_one(x) }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+        if i < 3 { parts[i] = r }
+        sum = sum +% r
+        i += 1
+    }
+    fmt("macro handlers: {} + {} + {} = {}\n", parts[0], parts[1], parts[2], sum).write_to(w)?
+    Ok({})
+}
+
+fn count(comptime T: type, s: &Scheduler, xs: [3]T) usize {
+    if T.size == 1 {
+        match s.spawn(65536, fn |xs| () usize { xs.len }) { Ok(h) => h.join(), Err((_, f)) => f() }
+    } else {
+        match s.spawn(65536, fn |xs| () usize { xs.len *% 1 }) {
+            Ok(h) => h.join(),
+            Err((_, f)) => f(),
+        }
+    }
+}
+
+// Fiber `depth` starts fiber `depth + 1` and joins it: a chain 32 deep,
+// one stack each (a refused spawn runs the next level inline, so the
+// function is `@recursive`).
+const Deep = enum { StackExhausted }
+
+@recursive(max_depth = 40)
+fn chain(depth: u32) Deep!u32 {
+    if depth >= 32 { return Ok(depth) }
+    match fiber.spawn(65536, fn |depth| () Deep!u32 { chain(depth +% 1) }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    ranges(&s, w)?
+    events(&s, w)?
+    macros(&s, w)?
+    let a = count(u8, &s, [1, 2, 3])
+    let b = count(u16, &s, [1, 2, 3])
+    fmt("generic: {} bytes, {} halves\n", a, b).write_to(w)?
+    let deep = match s.spawn(65536, fn || () Deep!u32 { chain(1) }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    let deep = match deep { Ok(d) => d, Err(_) => 0 }
+    fmt("a chain of 32 fibers, each joining the next: {}\n", deep).write_to(w)?
+    // Parked fibers, then one that ends the process.
+    let p1 = s.spawn(65536, fn || () void { fiber.sleep(Duration.from_secs(60)) })
+    let p2 = s.spawn(65536, fn |w| () void {
+        let _ = w.write_all("exit from a fiber with status 0\n")
+        process.exit(0)
+    })
+    match p2 {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    match p1 { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

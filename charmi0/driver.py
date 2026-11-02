@@ -374,11 +374,12 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             if fn.c_abi and not fn.thread_start:
                 callgraph.check_stack_bounds(g, res.frame_sizes, fn, callgraph.FOREIGN_STACK,
                                              "a C caller must leave", diags, True)
-            # Each thread std.thread starts, against its `stack_size` (phase 6d, D-353).
-            for size, site in fn.thread_entries:
+            # Each thread std.thread starts, against its `stack_size` (phase 6d,
+            # D-353), and each fiber std.fiber starts (phase 6i, D-393).
+            for size, site, kind in fn.thread_entries:
                 if fn.reachable:
                     callgraph.check_stack_bounds(g, res.frame_sizes, fn, size, "given to `spawn`", diags,
-                                                 False, site)
+                                                 False, site, kind == "fiber")
     elif stage == "link":
         libs = list(res.program.link_libs)
         if "m" not in libs and res.needs_libm:
@@ -903,6 +904,13 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         cmd.append("-o")
         cmd.append(output)
         cmd.append("-pthread")  # the start-up runs `main` on a thread (decisions D-132)
+        # Every symbol is bound at load on Linux (phase 6i, D-393): lazy
+        # binding would run the dynamic linker's resolver -- kilobytes of
+        # saved vector state -- on whatever stack makes the first call, a
+        # fiber's too, beyond the `@stack_hint`s of std's I/O calls.  (macOS
+        # gets no flag: zig's Mach-O linker refuses `-bind_at_load`, D-393.)
+        if targets.os_of_triple(triple or targets.host_triple_guess()) != "macos":
+            cmd.append("-Wl,-z,now")
         if link_args is not None:
             for a in link_args:
                 cmd.append(a)

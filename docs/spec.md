@@ -1194,7 +1194,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 - [x] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.
 - [x] `std.compress` (zlib), `std.crypto` (AES-128-CFB8, AES-256-GCM, RSA via OpenSSL FFI, secure random, constant-time comparison), `std.json`.
 - [x] Cross-platform: Linux x86-64 and aarch64, macOS aarch64. Windows is optional (not in v1). Ticked on the IR, object, link and header-probe checks of every target and aarch64 Linux runs under qemu; macOS behaviour is unverified until `tools/target_smoke.sh` runs on a Mac (decisions D-383..D-386).
-- [ ] `std.fiber` (7.4): stackful fibers on `std.event` with a context-switch intrinsic for x86-64 and aarch64 (Linux, macOS), `spawn` with a P007-checked stack size and guard page, spawn hands the closure back on failure, closures may borrow through a linear `JoinHandle`, blocking-style `Conn` / `Listener`, cross-thread `Inbox(T)`; no async/await. Checklist: docs/checklists/phase6i-fiber.md.
+- [x] `std.fiber` (7.4): stackful fibers on `std.event` with a context-switch intrinsic for x86-64 and aarch64 (Linux, macOS), `spawn` with a P007-checked stack size and guard page, spawn hands the closure back on failure, closures may borrow through a linear `JoinHandle`, blocking-style `Conn` / `Listener`, cross-thread `Inbox(T)`; no async/await. Checklist: docs/checklists/phase6i-fiber.md.
 
 ### Phase 6.1: Example application — Minecraft server
 

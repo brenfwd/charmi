@@ -1,0 +1,203 @@
+// A fiber echo server (spec 7.4; phase 6i, decisions D-391..D-396): a
+// `fiber.Listener` on 127.0.0.1 port 0, an acceptor fiber that starts one
+// handler fiber per connection with `fiber.spawn` and keeps the handles in
+// a `List(JoinHandle(usize))` (stored with `try_push`, drained), and client
+// fibers that connect with `fiber.connect` -- all on one thread, every
+// operation blocking-style.  The handler is plain code with `errdefer
+// conn.close()` and `?`; the acceptor lends shared state (`&Stats`) to its
+// fibers; a `Conn` is written through `dyn io.Writer` with `fmt` and as a
+// `comptime W: io.Writer`; the clients' `Conn`s live in a `List(Conn)`
+// drained at the end.
+// expect-output:
+// listening on 127.0.0.1 (port chosen by the OS)
+// client 0 got "hello from 0 / generic 0"
+// client 1 got "hello from 1 / generic 1"
+// client 2 got "hello from 2 / generic 2"
+// server: 3 handled, 72 bytes echoed
+import std.collections.List
+import std.fiber
+import std.fiber.Conn
+import std.fiber.JoinHandle
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.io.IoError
+import std.mem.Allocator
+import std.net
+import std.net.TcpListener
+import std.str.StrBuf
+import std.str.fmt
+import std.sync.Atomic
+
+const CLIENTS: u32 = 3
+
+const Stats = struct {
+    handled: Atomic(usize),
+    bytes: Atomic(usize),
+}
+
+// One connection: echo until the peer shuts its side down.
+fn handle(conn: Conn, stats: &Stats) IoError!usize {
+    var c = conn
+    errdefer c.close()
+    var buf: [256]u8 = [0u8] ** 256
+    var total: usize = 0
+    loop {
+        let n = c.read(&mut buf)?
+        if n == 0 { break }
+        let all: []u8 = &buf
+        c.write_all(all.slice(0, n) ?? break)?
+        total = total +% n
+    }
+    c.close()
+    let _ = stats.handled.fetch_add(1, .Relaxed)
+    let _ = stats.bytes.fetch_add(total, .Relaxed)
+    Ok(total)
+}
+
+fn join_all(hs: List(JoinHandle(IoError!usize))) void {
+    let empty = for h in hs.drain() { let _ = h.join() }
+    empty.free_empty()
+}
+
+// Accepts `n` connections, one handler fiber each.
+fn accept_n(l: &mut Listener, n: u32, stats: &Stats, env: &Env) IoError!void {
+    var hs = List(JoinHandle(IoError!usize)).init(env.allocator())
+    errdefer join_all(hs)
+    var i: u32 = 0
+    while i < n {
+        let conn = l.accept()?
+        let h = match fiber.spawn(65536, fn |conn, stats| () IoError!usize {
+            handle(conn, stats)
+        }) {
+            Ok(h) => h,
+            Err((_, f)) => {
+                let _ = f()
+                i += 1
+                continue
+            },
+        }
+        match hs.try_push(h) {
+            Ok(_) => {},
+            Err((_, back)) => { let _ = back.join() },
+        }
+        i += 1
+    }
+    join_all(hs)
+    Ok({})
+}
+
+fn greet(comptime W: io.Writer, w: &mut W, k: u32) IoError!void {
+    fmt(" / generic {}", k).write_to(dyn io.Writer(w))
+}
+
+// One client: send its greeting, shut down writing, read the echo back.
+fn client(net_cap: &net.Net, addr: net.SocketAddr, k: u32, out: &mut StrBuf(64)) !void {
+    var c = fiber.connect(net_cap, addr)?
+    errdefer c.close()
+    fmt("hello from {}", k).write_to(dyn io.Writer(&mut c))?
+    greet(Conn, &mut c, k)?
+    c.shutdown(net.Shutdown.Write)?
+    var buf: [64]u8 = [0u8] ** 64
+    var got: usize = 0
+    loop {
+        let all: []mut u8 = &mut buf
+        let rest = all.slice_mut(got, 64) ?? break
+        let n = c.read(rest)?
+        if n == 0 { break }
+        got = got +% n
+    }
+    let whole: []u8 = &buf
+    let text = whole.slice(0, got) ?? ""
+    let _ = out.write(text)
+    var keep = List(Conn).init(heap_page())
+    match keep.try_push(c) {
+        Ok(_) => {},
+        Err((_, back)) => back.close(),
+    }
+    let empty = for x in keep.drain() { x.close() }
+    empty.free_empty()
+    Ok({})
+}
+
+fn heap_page() Allocator { heap.page() }
+
+fn serve(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    errdefer l.close()
+    let addr = l.local_addr()?
+    w.write_all("listening on 127.0.0.1 (port chosen by the OS)\n")?
+    let stats = Stats { handled: Atomic(usize).init(0), bytes: Atomic(usize).init(0) }
+    var o0 = StrBuf(64).new()
+    var o1 = StrBuf(64).new()
+    var o2 = StrBuf(64).new()
+    let server = s.spawn(65536, fn |&mut l, &stats, env| () IoError!void {
+        accept_n(&mut l, CLIENTS, &stats, env)
+    })
+    let net_cap = env.net()
+    let c0 = s.spawn(65536, fn |net_cap, addr, &mut o0| () bool {
+        client(net_cap, addr, 0, &mut o0).is_ok()
+    })
+    let c1 = s.spawn(65536, fn |net_cap, addr, &mut o1| () bool {
+        client(net_cap, addr, 1, &mut o1).is_ok()
+    })
+    let c2 = s.spawn(65536, fn |net_cap, addr, &mut o2| () bool {
+        client(net_cap, addr, 2, &mut o2).is_ok()
+    })
+    let r0 = match c0 {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let r1 = match c1 {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let r2 = match c2 {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let sr = match server {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    l.close()
+    let Stats { handled, bytes } = stats
+    let nh = handled.into_inner()
+    let nb = bytes.into_inner()
+    sr?
+    if r0 { fmt("client 0 got \"{}\"\n", o0).write_to(w)? }
+    if r1 { fmt("client 1 got \"{}\"\n", o1).write_to(w)? }
+    if r2 { fmt("client 2 got \"{}\"\n", o2).write_to(w)? }
+    fmt("server: {} handled, {} bytes echoed\n", nh, nb).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = serve(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

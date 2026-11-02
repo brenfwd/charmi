@@ -1,0 +1,99 @@
+// A minimum-size (32 KiB) fiber parks and messages with std.fiber's own
+// API (phase 6i review #6, decisions D-393): `fiber.sleep`, `fiber.lock`,
+// `Mutex.lock`, `Inbox` `recv` / `try_recv` and `InboxSender.try_send` fit
+// its 16 KiB checked region (their externs carry measured stack hints).
+// Off the fibers with no scheduler on the thread, `Conn.set_timeout`
+// still limits a read: it times out with `WouldBlock` (review #4, D-395).
+// expect-output:
+// small: got 5 then empty, sent 6, counter 3
+// no scheduler: got 4, timed out true
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Inbox
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.io
+import std.io.IoError
+import std.net.TcpListener
+import std.str.fmt
+import std.sync.Mutex
+import std.time.Duration
+
+fn small(env: &Env, w: dyn io.Writer) !void {
+    let m = Mutex(u32).init(1)
+    errdefer m.deinit()
+    let ib = Inbox(u32).init(env.allocator(), 4)?
+    errdefer ib.deinit()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    let rx0 = ib.receiver() ?? return Err(error.NoReceiver)
+    let tx = ib.sender()
+    let _ = tx.try_send(5)
+    let a = s.spawn(32768, fn |&m, rx0, tx| () (u32, bool, bool) {
+        var rx = rx0
+        fiber.sleep(Duration.ZERO)
+        fiber.sleep(Duration.from_millis(1))
+        let g = fiber.lock(u32, &m)
+        g.unlock()
+        var g2 = m.lock()
+        *g2.get_mut() = 3
+        g2.unlock()
+        let got = match rx.recv() { Ok(v) => v, Err(_) => 0 }
+        let empty = match rx.try_recv() { Ok(_) => false, Err(_) => true }
+        let sent = match tx.try_send(6) { Ok(_) => true, Err(_) => false }
+        rx.close()
+        (got, empty, sent)
+    })
+    let (got, empty, sent) = match a { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    let g = m.lock()
+    let counter = *g.get()
+    g.unlock()
+    let sent_text: []u8 = if sent { "sent 6" } else { "not sent" }
+    let empty_text: []u8 = if empty { "empty" } else { "more" }
+    fmt("small: got {} then {}, {}, counter {}\n", got, empty_text, sent_text, counter).write_to(w)?
+    let left = for _ in ib.drain() {}
+    left.free_empty()
+    m.deinit()
+    Ok({})
+}
+
+fn no_scheduler(env: &Env, w: dyn io.Writer) !void {
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    errdefer l.close()
+    let addr = l.local_addr()?
+    var c = fiber.connect(env.net(), addr)?
+    errdefer c.close()
+    var srv = l.accept()?
+    errdefer srv.close()
+    c.write_all("ping")?
+    var buf: [16]u8 = [0u8] ** 16
+    let n = srv.read(&mut buf)?
+    srv.set_timeout(Some(Duration.from_millis(20)))
+    let timed_out = match srv.read(&mut buf) {
+        Err(IoError.WouldBlock) => true,
+        _ => false,
+    }
+    fmt("no scheduler: got {}, timed out {}\n", n, timed_out).write_to(w)?
+    srv.close()
+    c.close()
+    l.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let r = small(&env, w)
+    let r2 = no_scheduler(&env, w)
+    env.finish()
+    r?
+    r2
+}

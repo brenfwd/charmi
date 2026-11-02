@@ -2606,6 +2606,35 @@ class Evaluator:
             return self.ev_arch_intrinsic(e)
         if e.name.startswith("atomic."):
             return self.ev_atomic(e)
+        if e.name.startswith("fiber."):
+            return self.fail_fiber(e)
+        return self.fail("C008", f"`{e.name}` is a run-time operation; it cannot be evaluated at compile time",
+                         e.span, "not evaluable at compile time")
+
+    def fail_fiber(self, e: hir.HIntrinsicCall) -> object:
+        """C008 for std.fiber at compile time (phase 6i, D-398): fibers do not
+        exist there.  Reported at the call that entered std.fiber -- the
+        outermost frame of one of its functions -- naming that function,
+        with the frames outside it labelled as usual."""
+        k = 0
+        while k < len(self.frames):
+            fr = self.frames[k]
+            fn = fr.func
+            name = ""
+            if isinstance(fn, hir.HFunction):
+                name = fn.name
+            if fr.call_span is not None and (name.startswith("fiber.") or name.startswith("std.fiber.")):
+                inner = self.frames
+                self.frames = inner[:k]
+                shown = name
+                if shown.startswith("std."):
+                    shown = shown[4:]
+                r = self.fail("C008", f"`{shown}` is a fiber operation; fibers do not exist at compile time",
+                              fr.call_span, "not evaluable at compile time",
+                              notes=["a fiber needs a run-time stack and scheduler (spec 7.4; decisions D-398)"])
+                self.frames = inner
+                return r
+            k += 1
         return self.fail("C008", f"`{e.name}` is a run-time operation; it cannot be evaluated at compile time",
                          e.span, "not evaluable at compile time")
 

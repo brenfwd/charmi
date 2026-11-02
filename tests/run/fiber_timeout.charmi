@@ -1,0 +1,192 @@
+// `Conn` timeouts on the scheduler's clock (spec 7.4; phase 6i, decisions
+// D-395): a read with nothing to read gives `WouldBlock` once the timeout
+// passes -- 200 times in a row, with the process allocator's live count
+// unchanged (a park never allocates: the timer and run-queue slots were
+// reserved at spawn) -- while another fiber keeps running; then data
+// arrives and the read returns it; `set_timeout(None)` waits again
+// without a limit; `wait_readable` on a listener; a timeout through `?` in
+// a function with `errdefer conn.close()`.
+// expect-output:
+// 200 timeouts, all WouldBlock: true
+// the ticker ran 200+ times: true
+// live allocations unchanged: true
+// then read "late"
+// errdefer path: WouldBlock, conn closed
+// accept after wait_readable: ok
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.io
+import std.io.IoError
+import std.net
+import std.net.TcpListener
+import std.net.TcpStream
+import std.str.fmt
+import std.sync.Atomic
+import std.time.Duration
+
+fn pair(env: &Env) !(Conn, TcpStream, Listener) {
+    let tl = TcpListener.bind(env.net(), "127.0.0.1:0")?
+    var l = match Listener.from(tl) {
+        Ok(l) => l,
+        Err((e, back)) => {
+            back.close()
+            return Err(e)
+        },
+    }
+    errdefer l.close()
+    let addr = l.local_addr()?
+    let peer = TcpStream.connect(env.net(), addr)?
+    errdefer peer.close()
+    let c = l.accept()?
+    Ok((c, peer, l))
+}
+
+// Reads with a 1 ms timeout: the error comes back through `?` and the
+// `errdefer` closes the connection.
+fn read_once(conn: Conn) IoError!usize {
+    var c = conn
+    errdefer c.close()
+    c.set_timeout(Some(Duration.from_millis(1)))
+    var buf: [8]u8 = [0u8] ** 8
+    let n = c.read(&mut buf)?
+    c.close()
+    Ok(n)
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let (conn, peer, l) = pair(env)?
+    var c = conn
+    errdefer c.close()
+    var p = peer
+    errdefer p.close()
+    var lis = l
+    errdefer lis.close()
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    let ticks = Atomic(u32).init(0)
+    let stop = Atomic(bool).init(false)
+    let ticker = s.spawn(65536, fn |&ticks, &stop| () void {
+        while not stop.load(.Relaxed) {
+            let _ = ticks.fetch_add(1, .Relaxed)
+            fiber.sleep(Duration.from_micros(200))
+        }
+    })
+    let reader = s.spawn(65536, fn |&mut c, &stop, env| () (u32, bool, bool) {
+        c.set_timeout(Some(Duration.from_millis(1)))
+        var buf: [8]u8 = [0u8] ** 8
+        var n: u32 = 0
+        var all = true
+        let before = env.alloc_stats().live_bytes
+        while n < 200 {
+            match c.read(&mut buf) {
+                Err(IoError.WouldBlock) => {},
+                _ => { all = false },
+            }
+            n = n +% 1
+        }
+        let same = env.alloc_stats().live_bytes == before
+        stop.store(true, .Relaxed)
+        (n, all, same)
+    })
+    let (n, all, same) = match reader {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    match ticker { Ok(h) => h.join(), Err((_, f)) => f() }
+    let nticks = ticks.into_inner()
+    stop.deinit()
+    // Data arrives after a while: the read (no timeout now) waits for it.
+    let late = s.spawn(65536, fn |&mut c| () usize {
+        c.set_timeout(None)
+        var buf: [8]u8 = [0u8] ** 8
+        match c.read(&mut buf) {
+            Ok(k) => k,
+            Err(_) => 0,
+        }
+    })
+    let writer = s.spawn(65536, fn |&mut p| () void {
+        fiber.sleep(Duration.from_millis(5))
+        let _ = p.write_all("late")
+    })
+    match writer {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let k = match late {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let kw: []u8 = if k == 4 { "late" } else { "?" }
+    let e = s.spawn(65536, fn |c| () IoError!usize { read_once(c) })
+    let er = match e { Ok(h) => h.join(), Err((_, f)) => f() }
+    let what: []u8 = match er {
+        Err(IoError.WouldBlock) => "WouldBlock",
+        _ => "other",
+    }
+
+    // A listener: wait until a connection is pending, then accept it.
+    let addr = match lis.local_addr() {
+        Ok(a) => a,
+        Err(_) => net.SocketAddr.new_v4(net.LOCALHOST_V4, 1),
+    }
+    let acc = s.spawn(65536, fn |&mut lis| () bool {
+        match fiber.wait_readable(Listener, &lis) {
+            Ok(_) => {},
+            Err(_) => return false,
+        }
+        match lis.accept() {
+            Ok(c2) => {
+                c2.close()
+                true
+            },
+            Err(_) => false,
+        }
+    })
+    let dial = s.spawn(65536, fn |env, addr| () bool {
+        fiber.sleep(Duration.from_millis(2))
+        match fiber.connect(env.net(), addr) {
+            Ok(c3) => {
+                c3.close()
+                true
+            },
+            Err(_) => false,
+        }
+    })
+    let ok1 = match acc {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let ok2 = match dial { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    p.close()
+    lis.close()
+    let aw: []u8 = if ok1 and ok2 { "ok" } else { "failed" }
+    fmt("{} timeouts, all WouldBlock: {}\n", n, all).write_to(w)?
+    fmt("the ticker ran 200+ times: {}\n", nticks >= 200).write_to(w)?
+    fmt("live allocations unchanged: {}\n", same).write_to(w)?
+    fmt("then read \"{}\"\n", kw).write_to(w)?
+    fmt("errdefer path: {}, conn closed\n", what).write_to(w)?
+    fmt("accept after wait_readable: {}\n", aw).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

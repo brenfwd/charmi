@@ -1,0 +1,100 @@
+// Phase 6i: `test` blocks run fibers -- a scheduler over the test's `env`
+// (its state, packets and queues come from the process allocator, so the
+// per-test leak check sees every one freed), a fiber holding a linear
+// value across parks, a failing `expect` inside a fiber handed back
+// through its result -- and a `test "t" (alloc: Allocator)` over an
+// `Inbox`, which needs no scheduler off the fibers (a scheduler needs the
+// clock capability, which only `env` lends).
+// expect-output:
+// test fiber_tests: "fibers over the test's env" ... ok
+// test fiber_tests: "a linear capture across parks" ... ok
+// test fiber_tests: "an expect failing in a fiber" ... FAILED
+// test fiber_tests: "an inbox over a test allocator" ... ok
+//
+// ---- fiber_tests: "an expect failing in a fiber" ----
+// expect_eq failed: expected 1, actual 2
+//
+// test result: FAILED. 3 passed; 1 failed; 0 filtered out
+// expect-exit: 1
+
+import std.collections.List
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.mem.Allocator
+import std.testing
+import std.time.Duration
+
+test "fibers over the test's env" (env: Env) {
+    errdefer env.finish()
+    let r = {
+        let s = Scheduler.init(env.allocator(), env.clock())?
+        let a = s.spawn(65536, fn || () u32 {
+            fiber.yield_now()
+            20
+        })
+        let b = s.spawn(65536, fn || () u32 { 22 })
+        let x = match a { Ok(h) => h.join(), Err((_, f)) => f() }
+        let y = match b { Ok(h) => h.join(), Err((_, f)) => f() }
+        s.close()
+        testing.expect(x +% y == 42)
+    }
+    env.finish()
+    r?
+}
+
+fn linear_capture(env: &Env) !usize {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    errdefer s.close()
+    var xs = List(u32).init(env.allocator())
+    errdefer xs.deinit()
+    xs.push(5)?
+    let h = s.spawn(65536, fn |xs| () usize {
+        fiber.yield_now()
+        fiber.sleep(Duration.from_millis(1))
+        let n = xs.len()
+        xs.deinit()
+        n
+    })
+    let n = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    s.close()
+    Ok(n)
+}
+
+test "a linear capture across parks" (env: Env) {
+    let r = linear_capture(&env)
+    env.finish()
+    testing.expect(r? == 1)?
+}
+
+test "an expect failing in a fiber" (env: Env) {
+    errdefer env.finish()
+    let r = {
+        let s = Scheduler.init(env.allocator(), env.clock())?
+        let h = s.spawn(65536, fn || () testing.TestError!void { testing.expect_eq(u32, 1, 2) })
+        let r2 = match h { Ok(h) => h.join(), Err((_, f)) => f() }
+        s.close()
+        r2
+    }
+    env.finish()
+    r?
+}
+
+test "an inbox over a test allocator" (alloc: Allocator) {
+    var inbox = Inbox(u32).init(alloc, 2)?
+    errdefer inbox.deinit()
+    let tx = inbox.sender()
+    match tx.try_send(7) {
+        Ok(_) => {},
+        Err(_) => return Err(testing.fail("full")),
+    }
+    let got = inbox.try_recv()
+    inbox.deinit()
+    match got {
+        Ok(v) => testing.expect(v == 7)?,
+        Err(_) => return Err(testing.fail("empty")),
+    }
+}

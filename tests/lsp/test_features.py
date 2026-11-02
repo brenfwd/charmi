@@ -2579,3 +2579,90 @@ class JsonFeatureTest(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 text = f.read()
             self.assertEqual(self.c.open("file://" + path, text), [], rel)
+
+
+FIBER_PROGRAM = """\
+import std.fiber
+import std.fiber.Scheduler
+
+fn serve(env: &Env) !u32 {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    let h = s.spawn(65536, fn || () u32 {
+        fiber.yield_now()
+        7
+    })
+    let r = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    s.close()
+    Ok(r)
+}
+
+pub fn main(env: Env) !void {
+    let r = serve(&env)
+    env.finish()
+    let _ = r?
+    Ok({})
+}
+"""
+
+
+class FiberFeatureTest(unittest.TestCase):
+    """Phase 6i (decisions D-391..D-398): std.fiber in the editor -- no
+    diagnostics, hover with the docs, completion after `fiber.` and after a
+    `Scheduler` value's `.`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("fibers.charmi")
+        cls.diags = cls.c.open(cls.uri, FIBER_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(FIBER_PROGRAM, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def complete(self, old: str, new: str, at: str, version: int) -> list[str]:
+        text = FIBER_PROGRAM.replace(old, new)
+        self.c.change(self.uri, version, [{"text": text}])
+        self.c.diagnostics_for(self.uri, version)
+        try:
+            line, ch = find(text, at, 0, len(at))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            return [i["label"] for i in r["items"]]
+        finally:
+            self.c.change(self.uri, version + 1, [{"text": FIBER_PROGRAM}])
+            self.c.diagnostics_for(self.uri, version + 1)
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover(self):
+        h = self.hover("s.spawn(", 3)
+        self.assertIn("fn std.fiber.Scheduler.spawn(", h)
+        self.assertIn("JoinHandle(u32)", h)
+        self.assertIn("comes", h)
+        h = self.hover("fiber.yield_now(", 7)
+        self.assertIn("fn yield_now() void", h)
+        self.assertIn("queued fibers", h)
+        h = self.hover("Scheduler.init(", 11)
+        self.assertIn("InitError!", h)
+
+    def test_completion(self):
+        labels = self.complete("        fiber.yield_now()\n", "        fiber.\n        fiber.yield_now()\n",
+                               "        fiber.", 10)
+        for name in ("Scheduler", "JoinHandle", "Conn", "Listener", "Inbox", "InboxSender", "InboxReceiver",
+                     "SpawnError", "InitError", "spawn", "yield_now", "sleep", "wait_readable", "wait_writable",
+                     "connect", "send", "lock"):
+            self.assertIn(name, labels)
+        for hidden in ("switch", "tls_slot", "Context", "State", "drive", "park"):
+            self.assertNotIn(hidden, labels)
+        labels = self.complete("    s.close()\n", "    s.\n    s.close()\n", "    s.", 20)
+        for name in ("spawn", "run", "live", "close"):
+            self.assertIn(name, labels)

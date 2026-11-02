@@ -1,0 +1,242 @@
+// std.fiber's order (spec 7.4; phase 6i, decisions D-394): one FIFO run
+// queue -- a spawn and a yield append -- and timers by (deadline, spawn
+// order); the exact trace of spawns, yields, sleeps and joins.  `run`
+// returns when every fiber has finished; a join off the fibers drives the
+// loop until its fiber ends (the others it reached ran too); a join on a
+// fiber parks it; `fiber.spawn` from a fiber; the spawn in a block tail,
+// an if/else and a match arm; `is_finished`.
+// expect-output:
+// a1 b1 c1 a2 b2 c2 a3 b3
+// results 10 20 30
+// timers: t2 t1 t3 t4
+// join on a fiber: child 5, parent 6
+// drive: x done, y done, z queued 1
+// branches: 7 8 9
+// finished before join: true
+import std.fiber
+import std.fiber.Scheduler
+import std.io
+import std.str.StrBuf
+import std.str.fmt
+import std.sync.Mutex
+import std.time.Duration
+
+// A trace shared by the fibers of one scheduler (they never run at once).
+const Log = struct {
+    buf: Mutex((StrBuf(256), u32)),
+
+    fn put(self: &Self, s: []u8) void {
+        var g = self.buf.lock()
+        let b = g.get_mut()
+        if b.1 > 0 { let _ = b.0.write(" ") }
+        let _ = b.0.write(s)
+        b.1 = b.1 +% 1
+        g.unlock()
+    }
+
+    fn print(self: &Self, w: dyn io.Writer) io.IoError!void {
+        let g = self.buf.lock()
+        let r = fmt("{}\n", g.get().0).write_to(w)
+        g.unlock()
+        r
+    }
+}
+
+fn free_log(log: Log) void {
+    let Log { buf } = log
+    buf.deinit()
+}
+
+fn new_log() Log { Log { buf: Mutex((StrBuf(256), u32)).init((StrBuf(256).new(), 0)) } }
+
+fn three(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    let log = new_log()
+    errdefer free_log(log)
+    let a = s.spawn(65536, fn |&log| () u32 {
+        log.put("a1")
+        fiber.yield_now()
+        log.put("a2")
+        fiber.yield_now()
+        log.put("a3")
+        10
+    })
+    let b = s.spawn(65536, fn |&log| () u32 {
+        log.put("b1")
+        fiber.yield_now()
+        log.put("b2")
+        fiber.yield_now()
+        log.put("b3")
+        20
+    })
+    let c = s.spawn(65536, fn |&log| () u32 {
+        log.put("c1")
+        fiber.yield_now()
+        log.put("c2")
+        30
+    })
+    s.run()
+    let ra = match a { Ok(h) => h.join(), Err((_, f)) => f() }
+    let rb = match b { Ok(h) => h.join(), Err((_, f)) => f() }
+    let rc = match c { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    log.print(w)?
+    fmt("results {} {} {}\n", ra, rb, rc).write_to(w)?
+    free_log(log)
+    Ok({})
+}
+
+fn timers(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    let log = new_log()
+    errdefer free_log(log)
+    // t1 and t2 sleep the same 20 ms: spawn order breaks the tie, but t2
+    // starts sleeping first (t1 yields once), so its deadline is earlier.
+    let h1 = s.spawn(65536, fn |&log| () void {
+        fiber.yield_now()
+        fiber.sleep(Duration.from_millis(20))
+        log.put("t1")
+    })
+    let h2 = s.spawn(65536, fn |&log| () void {
+        fiber.sleep(Duration.from_millis(20))
+        log.put("t2")
+    })
+    let h3 = s.spawn(65536, fn |&log| () void {
+        fiber.sleep(Duration.from_millis(40))
+        log.put("t3")
+    })
+    let h4 = s.spawn(65536, fn |&log| () void {
+        fiber.sleep(Duration.from_millis(60))
+        log.put("t4")
+    })
+    match h4 { Ok(h) => h.join(), Err((_, f)) => f() }
+    match h3 { Ok(h) => h.join(), Err((_, f)) => f() }
+    match h2 { Ok(h) => h.join(), Err((_, f)) => f() }
+    match h1 { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    w.write_all("timers: ")?
+    log.print(w)?
+    free_log(log)
+    Ok({})
+}
+
+fn nested(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    let parent = s.spawn(65536, fn || () (u32, u32) {
+        let child = fiber.spawn(65536, fn || () u32 {
+            fiber.yield_now()
+            5
+        })
+        let c = match child { Ok(h) => h.join(), Err((_, f)) => f() }
+        (c, c +% 1)
+    })
+    let (c, p) = match parent { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    fmt("join on a fiber: child {}, parent {}\n", c, p).write_to(w)?
+    Ok({})
+}
+
+fn drive(env: &Env, w: dyn io.Writer) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    let x = s.spawn(65536, fn || () u32 { 1 })
+    let y = s.spawn(65536, fn || () u32 {
+        fiber.yield_now()
+        2
+    })
+    let z = s.spawn(65536, fn || () u32 {
+        fiber.yield_now()
+        fiber.yield_now()
+        fiber.yield_now()
+        3
+    })
+    // Joining `y` off the fibers runs the loop until `y` ends: `x` ran
+    // too, `z` has not finished.
+    let ry = match y { Ok(h) => h.join(), Err((_, f)) => f() }
+    let xs = match x {
+        Ok(h) => {
+            let d = h.is_finished()
+            let _ = h.join()
+            d
+        },
+        Err((_, f)) => {
+            let _ = f()
+            false
+        },
+    }
+    let zs = match z {
+        Ok(h) => {
+            let d = h.is_finished()
+            let _ = h.join()
+            d
+        },
+        Err((_, f)) => {
+            let _ = f()
+            false
+        },
+    }
+    let live = s.live()
+    s.close()
+    let xw: []u8 = if xs { "done" } else { "running" }
+    let yw: []u8 = if ry == 2 { "done" } else { "wrong" }
+    let zq: usize = if zs { 0 } else { 1 }
+    fmt("drive: x {}, y {}, z queued {}\n", xw, yw, zq +% live).write_to(w)?
+    Ok({})
+}
+
+fn pick(s: &Scheduler, k: u32) u32 {
+    let r = if k == 0 {
+        match s.spawn(65536, fn || () u32 { 7 }) { Ok(h) => h.join(), Err((_, f)) => f() }
+    } else {
+        match s.spawn(65536, fn || () u32 { 8 }) { Ok(h) => h.join(), Err((_, f)) => f() }
+    }
+    let m = match k {
+        0 => {
+            let g = s.spawn(65536, fn || () u32 { 9 })
+            match g { Ok(h) => h.join(), Err((_, f)) => f() }
+        },
+        _ => 0,
+    }
+    r +% m
+}
+
+fn tail(s: &Scheduler) ?fiber.JoinHandle(u32) {
+    match { s.spawn(65536, fn || () u32 { 1 }) } {
+        Ok(h) => Some(h),
+        Err((_, f)) => {
+            let _ = f()
+            None
+        },
+    }
+}
+
+pub fn main(env: Env) !void {
+    let r = run(&env)
+    env.finish()
+    r
+}
+
+fn run(env: &Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    three(env, w)?
+    timers(env, w)?
+    nested(env, w)?
+    drive(env, w)?
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    let a = pick(&s, 0)
+    let b = pick(&s, 1)
+    let h = tail(&s)
+    s.run()
+    var fin = false
+    match h {
+        Some(h) => {
+            fin = h.is_finished()
+            let _ = h.join()
+        },
+        None => {},
+    }
+    s.close()
+    fmt("branches: {} {} {}\n", a -% 9, b, a -% 7).write_to(w)?
+    fmt("finished before join: {}\n", fin).write_to(w)?
+    Ok({})
+}

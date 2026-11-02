@@ -1,0 +1,150 @@
+// A handle stored in a container keeps its closure's loans (phase 6i
+// review #1, decisions D-400): a handle carries its loans through a raw
+// pointer, so a call that may store it whole (`List.try_push`, a generic
+// helper) stores every loan it holds.  Returning a list holding the handle
+// of a fiber that borrows a local is B004; mutating what a queued fiber
+// borrows is B001; pushing such a handle into a `&mut` parameter's list is
+// B003 at the local's end; a parent fiber pushing a child's handle that
+// borrows one of its by-value captures into a captured `&mut` list is B003
+// (the captures live on the parent's stack); a scoped thread's handle
+// behaves the same.
+// expect-error: B004 at line 36
+// expect-error: B001 at line 53
+// expect-error: B003 at line 69
+// expect-error: B003 at line 88
+// expect-error: B003 at line 96
+// expect-error: B004 at line 121
+import std.collections.List
+import std.fiber
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+import std.heap
+import std.thread
+import std.thread.ScopedHandle
+
+fn listed(s: &Scheduler) List(JoinHandle(u64)) {
+    var hs = List(JoinHandle(u64)).init(heap.page())
+    let x: u64 = 1
+    match s.spawn(65536, fn |&x| () u64 { x }) {
+        Ok(h) => match hs.try_push(h) {
+            Ok(_) => {},
+            Err((_, h2)) => { let _ = h2.join() },
+        },
+        Err((_, f)) => { let _ = f },
+    }
+    hs
+}  // <- B004
+
+fn mutate_queued(env: &Env) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var hs = List(JoinHandle(u32)).init(env.allocator())
+    var x: u32 = 1
+    match s.spawn(65536, fn |&mut x| () u32 {
+        fiber.yield_now()
+        x = x +% 1000
+        x
+    }) {
+        Ok(c) => match hs.try_push(c) {
+            Ok(_) => {},
+            Err((_, c2)) => { let _ = c2.join() },
+        },
+        Err((_, f)) => { let _ = f },
+    }
+    x = 50  // <- B001
+    let empty = for c in hs.drain() { let _ = c.join() }
+    empty.free_empty()
+    s.close()
+    Ok({})
+}
+
+fn store_handle(hs: &mut List(JoinHandle(u32))) void {
+    let ys: [2]u32 = [5, 6]
+    match fiber.spawn(65536, fn |&ys| () u32 { ys[0] }) {
+        Ok(c) => match hs.try_push(c) {
+            Ok(_) => {},
+            Err((_, c2)) => { let _ = c2.join() },
+        },
+        Err((_, f)) => { let _ = f },
+    }
+}  // <- B003
+
+// The same store through a generic helper.
+fn push_any(comptime H: type, hs: &mut List(H), h: H) ?H {
+    match hs.try_push(h) {
+        Ok(_) => None,
+        Err((_, back)) => Some(back),
+    }
+}
+
+fn store_generic(hs: &mut List(JoinHandle(u32))) void {
+    let zs: [2]u32 = [7, 8]
+    match fiber.spawn(65536, fn |&zs| () u32 { zs[1] }) {
+        Ok(c) => match push_any(JoinHandle(u32), hs, c) {
+            Some(back) => { let _ = back.join() },
+            None => {},
+        },
+        Err((_, f)) => { let _ = f },
+    }
+}  // <- B003
+
+fn parent_stores_child(env: &Env) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var hs = List(JoinHandle(u32)).init(env.allocator())
+    let xs: [4]u32 = [11, 2, 3, 4]
+    let h = s.spawn(65536, fn |xs, &mut hs| () void {
+        match fiber.spawn(65536, fn |&xs| () u32 { xs[0] }) {
+            Ok(c) => match hs.try_push(c) {  // <- B003
+                Ok(_) => {},
+                Err((_, c2)) => { let _ = c2.join() },
+            },
+            Err((_, f)) => { let _ = f() },
+        }
+    })
+    match h { Ok(h) => h.join(), Err((_, f)) => { let _ = f } }
+    let empty = for c in hs.drain() { let _ = c.join() }
+    empty.free_empty()
+    s.close()
+    Ok({})
+}
+
+fn scoped_listed(s: &thread.Scope) List(ScopedHandle(u64)) {
+    var hs = List(ScopedHandle(u64)).init(heap.page())
+    let x: u64 = 1
+    match s.spawn(65536, fn |&x| () u64 { x }) {
+        Ok(h) => match hs.try_push(h) {
+            Ok(_) => {},
+            Err((_, h2)) => { let _ = h2.join() },
+        },
+        Err((_, f)) => { let _ = f },
+    }
+    hs
+}  // <- B004
+
+pub fn main(env: Env) !void {
+    let s = match Scheduler.init(env.allocator(), env.clock()) {
+        Ok(s) => s,
+        Err(_) => {
+            env.finish()
+            return Ok({})
+        },
+    }
+    let hs = listed(&s)
+    let e1 = for c in hs.drain() { let _ = c.join() }
+    e1.free_empty()
+    var hs2 = List(JoinHandle(u32)).init(heap.page())
+    store_handle(&mut hs2)
+    store_generic(&mut hs2)
+    let e2 = for c in hs2.drain() { let _ = c.join() }
+    e2.free_empty()
+    s.close()
+    let r1 = mutate_queued(&env)
+    let r2 = parent_stores_child(&env)
+    let sc = thread.Scope.init(heap.page())
+    let ths = scoped_listed(&sc)
+    let e3 = for c in ths.drain() { let _ = c.join() }
+    e3.free_empty()
+    sc.close()
+    env.finish()
+    r1?
+    r2
+}

@@ -273,6 +273,61 @@ the process allocator behind `env.allocator()` is guarded by a lock, so
 every thread may allocate from it.  See examples/37_threads.charmi and
 examples/38_sync_channel.charmi.
 
+## Fibers (phase 6i)
+
+`import std.fiber` runs many blocking-style tasks on one OS thread, with no
+async and no coloured functions; decisions D-391..D-400 give the details.
+
+* `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
+  per thread at a time: a second is `InitError.Nested`).
+  `s.spawn(stack_size, fn |..| () R { .. })` starts a fiber on its own
+  stack and gives `(SpawnError, F)!JoinHandle(R)` -- a failed spawn hands
+  the closure back unrun.  Unlike a thread's, the closure may borrow
+  anything (`&x`, `&mut x`, a `dyn` view), needs no `Send`, and the handle
+  keeps those borrows alive until `join`; its result holds no reference.
+  `stack_size` is a constant from 32 KiB to 1 GiB, and the closure's
+  deepest call must fit it less a 16 KiB reserve (P007).  `h.join()`
+  gives the `R`: on a fiber it parks, off the fibers it runs the scheduler
+  until that fiber ends.  `s.run()` runs every fiber to the end;
+  `s.close()` runs the rest and frees the scheduler (every handle must be
+  joined first: L008).  `fiber.spawn(stack_size, f)` starts one from a
+  fiber, on its scheduler.
+* A fiber switches only where it parks: `fiber.yield_now()`,
+  `fiber.sleep(d)` (on the scheduler's clock), `h.join()`, an I/O wait, an
+  inbox receive.  Nothing preempts it, and nothing cancels it: stop fibers
+  with a message or an `Atomic(bool)` flag, and bound I/O with timeouts.
+* `fiber.Conn.from(stream)` makes a non-blocking `net.TcpStream` that parks
+  instead of blocking: `read`, `write`, `write_all`, `flush` (an
+  `io.Reader` / `io.Writer`), `set_timeout(Some(d))` (`WouldBlock` once it
+  passes), `shutdown`, `close`.  `fiber.Listener.from(listener)` and
+  `l.accept()?` give `Conn`s; `fiber.connect(env.net(), addr)?` connects.
+  `fiber.wait_readable(S, &src)` / `wait_writable` wait on any
+  `event.Source` -- one waiting fiber per descriptor at a time.  With no
+  scheduler on the thread a `Conn`'s timeout limits each `poll(2)` (no
+  clock to read).
+* Handles may be kept in a `List`, `Deque` or `Inbox`; the container then
+  keeps everything the fibers borrow borrowed (returning it from the
+  function that owns a borrowed local is B004).  A handle taken out of a
+  container keeps the container borrowed until it is joined.  A fiber may
+  not store a borrow of its closure's own by-value captures outside it
+  (B003): they live on its stack.
+* `fiber.Inbox(T).init(alloc, cap)?` is a queue other threads send to:
+  `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`),
+  `inbox.receiver()` the one linear receiver whose `recv()` parks the
+  fiber until a value arrives.  From a fiber to a thread, send on a
+  `sync.Channel` with `fiber.send(T, &sender, x)`, which parks while it is
+  full.  `fiber.lock(T, &mutex)` takes a `Mutex` by yielding until it is
+  free.
+
+Fibers vs threads: a thread runs in parallel and needs `Send` / `Sync`
+data; a fiber runs on its scheduler's thread only, interleaved at parks,
+and may share anything by plain borrows.  A blocking call in a fiber --
+`Mutex.lock`, `Channel.recv`, a thread `join`, `Clock.sleep` -- blocks its
+whole thread, every fiber included.  Use one thread per CPU-heavy job and
+fibers for many connections; the two mix through `Inbox` and `Channel`
+(Phase 6.1's server: a tick thread and a scheduler thread under a
+`thread.Scope`).  See examples/44_fibers.charmi.
+
 ## Compression (phase 6e)
 
 `std.compress` reads and writes DEFLATE data in the zlib and gzip formats

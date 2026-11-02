@@ -194,6 +194,13 @@ def owned_field(st: T.StructType, fty: T.Type) -> T.Type:
     return fty
 
 
+def interior_mut(ty: T.Type) -> bool:
+    """True if ``ty`` is a std struct whose methods store values through a
+    shared reference to it (``INTERIOR_MUT``: `Channel(T)`, `Inbox(T)`;
+    decisions D-400): memory behind a ``&`` of it is writable."""
+    return isinstance(ty, T.StructType) and ty.interior
+
+
 def sealed_iface(iface) -> bool:
     """``sealed_view`` for an interface (decisions D-232, D-246)."""
     lay = iface.view_layout
@@ -342,7 +349,7 @@ def writable_pointees(ty: T.Type, out: list[T.Type], visiting: set[int], writabl
     such a pointer deeper, without listing what it points to.  ``writable``
     (whether the memory being walked is writable) only keys ``visiting``."""
     if isinstance(ty, T.RefType) or isinstance(ty, T.RawPtrType):
-        w = isinstance(ty, T.RawPtrType) or ty.mut
+        w = isinstance(ty, T.RawPtrType) or ty.mut or interior_mut(ty.pointee)
         if w:
             out.append(ty.pointee)
         writable_pointees(ty.pointee, out, visiting, w)
@@ -485,9 +492,20 @@ def reaches_raw_ptr(ty: T.Type) -> bool:
     return _reaches(ty, True, set())
 
 
-def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
-    """``reaches_raw_ptr`` (``raw``) or ``reaches_mut_ref``."""
+def reaches_open_raw(ty: T.Type) -> bool:
+    """``reaches_raw_ptr``, but a raw pointer to a sealed std struct (one
+    declaring ``SEALED_FIELDS``: std.fiber's ``Anchor``) does not count: no
+    reference points into its memory, so it owns no memory a stored
+    reference could point into (decisions D-400, refining D-240 / D-264)."""
+    return _reaches(ty, True, set(), True)
+
+
+def _reaches(ty: T.Type, raw: bool, visiting: set[int], open_only: bool = False) -> bool:
+    """``reaches_raw_ptr`` (``raw``) or ``reaches_mut_ref``; ``open_only``:
+    ``reaches_open_raw``."""
     if isinstance(ty, T.RawPtrType):
+        if open_only and isinstance(ty.pointee, T.StructType) and ty.pointee.sealed_fields:
+            return False
         return raw
     if isinstance(ty, T.LinearDynType):
         # It owns its erased box through a raw data pointer and holds the
@@ -495,11 +513,11 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
         # counts as the erased value stored inline, so it reaches what the
         # types with a table for the interface reach (decisions D-240,
         # D-279); ``has_component`` and ``ref_pointees`` agree (D-281).
-        return _reaches(T.ErasedType(ty.iface), raw, visiting)
+        return _reaches(T.ErasedType(ty.iface), raw, visiting, open_only)
     if isinstance(ty, T.RefType):
         if ty.mut and not raw:
             return True
-        return _reaches(ty.pointee, raw, visiting)
+        return _reaches(ty.pointee, raw, visiting, open_only)
     if isinstance(ty, T.DynType):
         # A mutable view is a `&mut`; behind it is a value of one of the
         # types with a table for its interface (decisions D-203).
@@ -507,26 +525,26 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
             return True
         if sealed_view(ty):
             return False  # only methods that yield no reference reach it (D-232)
-        return _reaches(T.ErasedType(ty.iface), raw, visiting)
+        return _reaches(T.ErasedType(ty.iface), raw, visiting, open_only)
     if isinstance(ty, T.ErasedType):
         if ty.iface.uid in visiting:
             return False
         visiting.add(ty.iface.uid)
         for ct in ty.iface.view_types:
-            if _reaches(ct, raw, visiting):
+            if _reaches(ct, raw, visiting, open_only):
                 return True
         return False
     if isinstance(ty, T.SliceType):
         if ty.mut and not raw:
             return True  # a `[]mut T` is a `&mut` to its elements (phase 5b)
-        return _reaches(ty.elem, raw, visiting)
+        return _reaches(ty.elem, raw, visiting, open_only)
     if isinstance(ty, T.StructType):
         if ty.uid in visiting:
             return False
         visiting.add(ty.uid)
         for f in ty.fields:
             inner = owned_field(ty, f.ty)
-            if _reaches(inner, raw, visiting):
+            if _reaches(inner, raw, visiting, open_only):
                 return True
         return False
     if isinstance(ty, T.EnumType):
@@ -534,16 +552,16 @@ def _reaches(ty: T.Type, raw: bool, visiting: set[int]) -> bool:
             return False
         visiting.add(ty.uid)
         for v in ty.variants:
-            if v.payload is not None and _reaches(v.payload, raw, visiting):
+            if v.payload is not None and _reaches(v.payload, raw, visiting, open_only):
                 return True
         return False
     if isinstance(ty, T.TupleType):
         for e in ty.elems:
-            if _reaches(e, raw, visiting):
+            if _reaches(e, raw, visiting, open_only):
                 return True
         return False
     if isinstance(ty, T.ArrayType):
-        return _reaches(ty.elem, raw, visiting)
+        return _reaches(ty.elem, raw, visiting, open_only)
     return False
 
 
@@ -602,6 +620,7 @@ class TypeMemos:
         self.pointee: dict[T.Type, list[T.Type]] = {}
         self.owns: dict[T.Type, bool] = {}
         self.raw: dict[T.Type, bool] = {}
+        self.open_raw: dict[T.Type, bool] = {}
         self.compat: dict[tuple[T.Type, T.Type], bool] = {}
         self.raw_ref: dict[T.Type, bool] = {}
         self.writable: dict[tuple[T.Type, bool], list[T.Type]] = {}
@@ -642,6 +661,9 @@ class _FnChecker:
         # reported as B004 there, so not again as B003 when the local dies
         # (decisions D-097).
         self.returned_bad: set[int] = set()
+        # Loans on a fiber closure's captures already reported as stored
+        # outside the fiber (``check_fiber_store``, D-400).
+        self.fiber_stored: set[int] = set()
         # The check pass's position, for diagnostics: the loan the current
         # instruction creates (-1: none), the may-hold state and the live
         # locals before it; and the fixpoint results to replay.
@@ -664,6 +686,7 @@ class _FnChecker:
         self.pointee_memo = memos.pointee
         self.owns_memo = memos.owns
         self.raw_memo = memos.raw
+        self.open_raw_memo = memos.open_raw
         self.compat_memo = memos.compat
         self.raw_ref_memo = memos.raw_ref
 
@@ -864,6 +887,15 @@ class _FnChecker:
             return found
         r = reaches_raw_ptr(ty)
         self.raw_memo[ty] = r
+        return r
+
+    def reaches_open(self, ty: T.Type) -> bool:
+        """``reaches_open_raw``, memoized."""
+        found = self.open_raw_memo.get(ty)
+        if found is not None:
+            return found
+        r = reaches_open_raw(ty)
+        self.open_raw_memo[ty] = r
         return r
 
     def may_own(self, ty: T.Type) -> bool:
@@ -1138,13 +1170,21 @@ class _FnChecker:
         through them): ``slot.put(&x)`` for ``Slot { p: *mut &i32 }`` may
         store ``&x`` into the slot's memory, so ``slot`` -- the owner of
         that memory -- then holds the loan on ``x`` (decisions D-099).  A
-        byte buffer ``*mut u8`` cannot hold a reference."""
+        byte buffer ``*mut u8`` cannot hold a reference.
+
+        A value whose loans its types cannot place -- one reaching a raw
+        pointer, which carries every loan of the call that made it (a fiber
+        or scoped-thread handle, D-099, D-394) -- may be stored whole: where
+        memory of a holder type can contain a value of its type (``List(
+        JoinHandle(R))``'s elements), every loan it holds is stored there,
+        whatever the loaned places' types (phase 6i review #1, D-400)."""
+        opaque = self.opaque_args(h, inst)
         for a in inst.args:
             if isinstance(a, cir.Const):
                 continue
             aty = self.fn.operand_type(a)
-            if not T.contains_mut_ref(aty) and not self.reaches_raw(aty):
-                continue
+            if not T.contains_mut_ref(aty) and not self.reaches_raw(aty) and len(self.writable_of(aty, False)) == 0:
+                continue  # (a `&` of an `INTERIOR_MUT` struct is writable, D-400)
             # Only memory reached through a `&mut`, a `[]mut`, a mutable
             # view or a raw pointer can be written (phase 5b): memory behind
             # a shared reference alone cannot (no interior mutability), so
@@ -1168,6 +1208,8 @@ class _FnChecker:
                 # `linear dyn`) may be pointed into by a reference of any
                 # type (D-099, D-240).
                 if self.is_ext(lid) or self.point_into(aty, lty, True, False) or self.reaches_raw(lty):
+                    stored.append(lid)
+                elif self.opaque_fits(opaque, lid, reachable):
                     stored.append(lid)
             if len(stored) == 0:
                 continue
@@ -1209,6 +1251,8 @@ class _FnChecker:
                             self.add_hold(h, SINK, sl)
                         elif self.any_can_point(holders, self.loans[sl].place):
                             self.add_hold(h, SINK, sl)
+                        elif self.opaque_fits(opaque, sl, holders) and self.opaque_fits_ext(opaque, sl, tl):
+                            self.add_hold(h, SINK, sl)
                     continue
                 target = self.loans[tl].place
                 tty = self.fn.place_type(target)
@@ -1221,7 +1265,10 @@ class _FnChecker:
                 # interior mutability): only memory it owns through a raw
                 # pointer or reaches through a `&mut` can receive a store
                 # (phase 5b; e.g. the Gpa an Arena's `Allocator` views).
-                shared_only = not self.loans[tl].mut
+                # A shared loan of an `INTERIOR_MUT` struct is written as a
+                # `&mut` one, when the argument reaches that struct through
+                # a `&` of it (a sender's channel; D-400).
+                shared_only = not self.loans[tl].mut and not (interior_mut(tty) and tty in reachable)
                 inner: list[T.Type] = []
                 if shared_only:
                     inner = self.writable_of(tty, False)
@@ -1237,6 +1284,12 @@ class _FnChecker:
                     elif shared_only:
                         if self.any_can_point(inner, self.loans[sl].place):
                             self.add_hold(h, target.local, sl)
+                        elif self.opaque_fits(opaque, sl, inner):
+                            self.add_hold(h, target.local, sl)
+                    elif self.opaque_fits(opaque, sl, [tty]):
+                        # The whole carrier may be stored in the target's
+                        # memory (a handle pushed into a local list, D-400).
+                        self.add_hold(h, target.local, sl)
                     elif self.any_can_point([tty], self.loans[sl].place):
                         # As for a shared target: a pointer reaches a place
                         # inside a local only if its pointee type is part
@@ -1244,7 +1297,7 @@ class _FnChecker:
                         # `Stdout`'s `&StdioToken` cannot point into an
                         # `i32` local.
                         self.add_hold(h, target.local, sl)
-                    elif (T.contains_ref(tty) and self.reaches_raw(self.fn.place_type(self.loans[sl].place))
+                    elif (T.contains_ref(tty) and self.reaches_open(self.fn.place_type(self.loans[sl].place))
                           and self.carriers_may_point(h, inst, sl, tty)):
                         # A reference of any type may point into memory the
                         # loaned place owns through a raw pointer (D-240) --
@@ -1255,6 +1308,52 @@ class _FnChecker:
                         self.add_hold(h, target.local, sl)
             for sl in stored:
                 self.add_hold(h, a.place.local, sl)
+
+    def opaque_args(self, h: dict[int, set[int]], inst: cir.Call) -> list[tuple[T.Type, set[int]]]:
+        """The arguments of ``inst`` whose loans their types cannot place:
+        values reaching a raw pointer to memory that can hold a reference
+        (``carries_loans`` through it, D-099), with the loans each holds."""
+        out: list[tuple[T.Type, set[int]]] = []
+        for b in inst.args:
+            if isinstance(b, cir.Const):
+                continue
+            bty = self.fn.operand_type(b)
+            if isinstance(bty, (T.RefType, T.SliceType, T.DynType)):
+                continue  # a reference is stored as a reference: typed
+            if not self.reaches_raw(bty) or not self.holds_raw_ref_memory(bty):
+                continue
+            bl = self.operand_loans(h, b)
+            if len(bl) > 0:
+                out.append((bty, bl))
+        return out
+
+    def opaque_fits(self, opaque: list[tuple[T.Type, set[int]]], lid: int, holders: list[T.Type]) -> bool:
+        """True if loan ``lid`` is held by one of the ``opaque`` arguments
+        whose type memory of one of ``holders`` can contain (D-400)."""
+        for entry in opaque:
+            if lid not in entry[1]:
+                continue
+            for ht in holders:
+                if self.has_part(ht, entry[0]):
+                    return True
+        return False
+
+    def opaque_fits_ext(self, opaque: list[tuple[T.Type, set[int]]], lid: int, ext: int) -> bool:
+        """True if loan ``lid`` is held by one of the ``opaque`` arguments
+        whose type the outside memory of the EXTERNAL loan ``ext`` can
+        contain (a part of a type its parameter points to, D-400): a handle
+        cannot land in the `Env` a scheduler borrows."""
+        pid = self.loans[ext].param
+        if pid < 0:
+            return True
+        mem_tys = self.raw_pointees_of(self.fn.locals[pid].ty, False)
+        for entry in opaque:
+            if lid not in entry[1]:
+                continue
+            for m in mem_tys:
+                if self.has_part(m, entry[0]):
+                    return True
+        return False
 
     def carriers_may_point(self, h: dict[int, set[int]], inst: cir.Call, sl: int, tty: T.Type) -> bool:
         """True if a reference derived from an argument of ``inst`` that
@@ -1268,7 +1367,7 @@ class _FnChecker:
             if sl not in self.operand_loans(h, a):
                 continue
             aty = self.fn.operand_type(a)
-            if self.reaches_raw(aty):
+            if self.reaches_open(aty):
                 return True
             for pt in self.raw_pointees_of(aty, False):
                 if self.point_into(tty, pt, True, True):
@@ -2126,6 +2225,7 @@ class _FnChecker:
         if self.fn.frozen_result:
             return  # a frozen result may borrow this frame (D-144)
         view = T.contains_view(self.fn.ret)
+        recv = self.fiber_receiver()
         returns: list[tuple[int, int, Span | None, list[int]]] = []  # (position, block id, span, params)
         for b in order:
             t = b.term
@@ -2135,11 +2235,18 @@ class _FnChecker:
                 continue
             h = self.holds_in(b, self.preds, self.outs)
             for i, inst in enumerate(b.insts):
+                if recv >= 0 and isinstance(inst, cir.StorageDead) and inst.local == recv:
+                    # The receiver's end would turn loans on the captures
+                    # into the receiver's pseudo-loan, which also stands for
+                    # what the captures point to (D-400): keep them visible.
+                    continue
                 self.transfer_holds(h, b.id, i, inst)
             held = self.operand_loans(h, t.value)
             bad = self.frame_loans(held)
             for lid in bad:
                 self.returned_bad.add(lid)
+            if len(bad) == 0:
+                self.check_fiber_result(held, t.span if t.span is not None else fallback_span(self.fn, b))
             if view and len(bad) == 0:
                 span = t.span
                 if span is None:
@@ -2156,7 +2263,13 @@ class _FnChecker:
                 # its loans over with the value: they are not borrows *from*
                 # a parameter, and the caller-side model carries them either
                 # way (decisions D-231).
-                if T.is_linear(self.fn.locals[pid].ty):
+                pty = self.fn.locals[pid].ty
+                if T.is_linear(pty):
+                    continue
+                # So does a closure passed by value (phase 6i, D-394): a
+                # spawn returns the closure, or a handle of its loans, beside
+                # a loan of its receiver.
+                if isinstance(pty, T.StructType) and pty.closure is not None:
                     continue
                 if pid not in acc:
                     acc.append(pid)
@@ -2165,6 +2278,88 @@ class _FnChecker:
                 self.view_report_block = r[1]
                 self.view_params = acc
                 return
+
+    def check_fiber_result(self, held: set[int], span: Span | None) -> None:
+        """A fiber's closure (phase 6i, D-394) runs on the fiber's stack,
+        which is reused once the fiber ends: its result may not borrow the
+        closure's own captures through the receiver (a handle of a child
+        fiber that borrows one, a view of a captured container), B004 at
+        the `return`.  A closure taking its receiver by value (a linear
+        one) owns its captures as locals, reported as frame loans already."""
+        recv = self.fiber_receiver()
+        if recv < 0 or span is None:
+            return
+        own = -1
+        for lid in sorted(held):
+            if self.capture_storage_loan(lid):
+                own = lid
+                break
+        if own < 0:
+            return  # only what the captures point to: it outlives the fiber (6i review #3)
+        key = ("B004", recv, span)
+        if key in self.reported:
+            return
+        self.reported.add(key)
+        self.diags.error("B004", "a fiber's result may not borrow its closure's captures", span,
+                         label="the returned `" + str(self.fn.ret) + "` may borrow the closure's capture `"
+                               + place_name(self.fn, self.loans[own].place) + "`",
+                         notes=["the closure and its captures live on the fiber's stack, which is reused once the "
+                                "fiber ends (spec 7.4; decisions D-394)"],
+                         help="return an owned value, or join what borrows the captures inside the fiber")
+
+    def fiber_receiver(self) -> int:
+        """The hidden receiver (``&Self``) of a fiber entry's call function
+        (phase 6i, D-394), or -1."""
+        fiber = False
+        for entry in self.fn.thread_entries:
+            if len(entry) > 2 and entry[2] == "fiber":
+                fiber = True
+        if not fiber or len(self.fn.params) == 0:
+            return -1
+        recv = self.fn.params[0]
+        if not isinstance(self.fn.locals[recv].ty, T.RefType):
+            return -1
+        return recv
+
+    def capture_storage_loan(self, lid: int) -> bool:
+        """True if loan ``lid`` is on the closure's own storage in a fiber
+        entry (D-400): a place ``(*self).f...`` reached through the receiver
+        and no other reference -- a by-value capture, which lives on the
+        fiber's stack -- not memory a captured reference points to."""
+        recv = self.fiber_receiver()
+        loan = self.loans[lid]
+        if recv < 0 or loan.external or loan.place.local != recv:
+            return False
+        proj = loan.place.proj
+        if len(proj) == 0 or not isinstance(proj[0], cir.ProjDeref):
+            return False
+        for p in proj[1:]:
+            if isinstance(p, cir.ProjDeref):
+                return False
+        return True
+
+    def check_fiber_store(self, h: dict[int, set[int]], span: Span | None) -> None:
+        """B003 (phase 6i review #1, D-400): a fiber may not store a borrow
+        of its closure's own captures in memory outside its call (a child's
+        handle pushed into a captured `&mut` list): the captures live on the
+        fiber's stack, reused once the fiber ends."""
+        sink = h.get(SINK)
+        if sink is None or span is None:
+            return
+        for lid in sorted(sink):
+            if lid in self.fiber_stored or not self.capture_storage_loan(lid):
+                continue
+            self.fiber_stored.add(lid)
+            loan = self.loans[lid]
+            what = "`" + place_name(self.fn, loan.place) + "`"
+            self.error("B003", loan.place.local, span, "a fiber may not store a borrow of its closure's captures "
+                       "outside it", "a borrow of " + what + " is stored in memory that outlives the fiber here",
+                       loan, "borrow of " + what + " created here",
+                       notes=["the closure and its captures live on the fiber's stack, which is reused once the "
+                              "fiber ends (spec 7.4; decisions D-400)"],
+                       help="capture a reference to data outside the fiber instead, or join what borrows the "
+                            "capture inside the fiber")
+            return
 
     def external_params(self, held: set[int]) -> list[int]:
         """The parameters whose EXTERNAL pseudo-loans are among ``held``."""
@@ -2314,6 +2509,7 @@ class _FnChecker:
         self.preds = preds
         self.outs = outs
         self.collect_returned(order)
+        fiber_recv = self.fiber_receiver()
         for b in order:
             self.cur_block = b  # its `iterations` name `comptime for` iterations (D-161)
             h = self.holds_in(b, preds, outs)
@@ -2324,6 +2520,8 @@ class _FnChecker:
                 self.cur_live = before[i]
                 self.check_inst(h, inst, before[i], after[i])
                 self.transfer_holds(h, b.id, i, inst)
+                if fiber_recv >= 0:
+                    self.check_fiber_store(h, inst.span)
             self.cur_loan = -1
             self.check_term(h, b, term_before)
 
