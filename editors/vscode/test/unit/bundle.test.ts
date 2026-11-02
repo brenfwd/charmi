@@ -43,6 +43,13 @@ async function waitFor(what: string, cond: () => boolean, ms = 20000): Promise<v
   }
 }
 
+// A server's "exit" event can reach the client after the connection close it
+// reacts to (the stdout pipe's EOF and the child's reaping are separate
+// events, further apart under load), so a test that stops or crashes servers
+// waits for their "server process N exited" lines before the next test resets
+// the output; otherwise they land in that test's output.
+const exitedLines = () => state.output.filter((l) => /server process \d+ exited/.test(l)).length;
+
 const methods = () => (fs.existsSync(serverLog) ? fs.readFileSync(serverLog, "utf8").split("\n").filter((l) => l) : []);
 const count = (m: string) => methods().filter((x) => x === m).length;
 
@@ -141,6 +148,7 @@ describe("bundled client with a fake server", () => {
     await ext.deactivate();
     expect(count("shutdown")).toBe(3);
     await waitFor("exit", () => count("exit") === 3, 5000);
+    await waitFor("the three servers' exits", () => exitedLines() === 3, 5000);
   });
 
   test("a missing executable is reported, not thrown", async () => {
@@ -168,6 +176,7 @@ describe("bundled client with a fake server", () => {
     expect(count("initialize")).toBe(5);
     expect(state.errors.length).toBe(1);
     expect(state.errors[0]).toContain("crashed 5 times");
+    await waitFor("the five crashed servers' exits", () => exitedLines() === 5, 5000);
   }, 30000);
 
   test("default settings outside a charmi checkout: a launch problem, and the project is left alone", async () => {
@@ -185,7 +194,8 @@ describe("bundled client with a fake server", () => {
       expect(state.errors[0]).toContain("no charmi checkout found");
       await new Promise((r) => setTimeout(r, 500));
       expect(fs.readdirSync(proj).sort()).toEqual(["main.charmi", "pyproject.toml"]); // no .venv, no uv.lock
-      expect(state.output.some((l) => l.includes("server process"))).toBe(false); // nothing was spawned
+      // Nothing was spawned (earlier tests' servers have all exited: see exitedLines).
+      expect(state.output.some((l) => l.includes("server process"))).toBe(false);
     } finally {
       state.folders = folders;
     }
