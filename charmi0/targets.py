@@ -106,23 +106,112 @@ class TargetInfo:
         return name in self.features
 
 
-def arch_of_triple(triple: str) -> str:
-    head = triple.split("-")[0]
-    if head == "x86_64" or head == "amd64":
+# The supported targets (phase 6h, decisions D-383): (arch, OS) pairs and
+# the triple each is usually spelled with.  Windows and x86-64 macOS are not
+# supported in v1; musl Linux builds but is not tested.
+SUPPORTED: tuple[tuple[str, str], ...] = (("x86_64", "linux"), ("aarch64", "linux"), ("aarch64", "macos"))
+SUPPORTED_TRIPLES: tuple[str, ...] = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
+
+# The minimum macOS version of every darwin build (D-383): LLVM's triple
+# `arm64-apple-macosx11.0.0`, the linker's `-mmacosx-version-min=11.0`.
+MACOS_MIN = "11.0"
+MACOS_MIN_MAJOR = 11
+
+
+class Triple:
+    """A target triple split into its parts (``parse_triple``): ``arch`` is
+    ``x86_64`` / ``aarch64`` or "" (unknown); ``os`` is ``linux`` /
+    ``macos`` / ``windows`` or "" (unknown); ``vendor`` / ``env`` as
+    written ("" when absent)."""
+
+    def __init__(self, text: str, arch: str, vendor: str, os: str, env: str):
+        self.text = text
+        self.arch = arch
+        self.vendor = vendor
+        self.os = os
+        self.env = env
+
+
+def arch_name(part: str) -> str:
+    if part == "x86_64" or part == "amd64" or part == "x86-64":
         return "x86_64"
-    if head == "aarch64" or head == "arm64":
+    if part == "aarch64" or part == "arm64":
         return "aarch64"
     return ""
 
 
-def os_of_triple(triple: str) -> str:
-    if "linux" in triple:
+def os_name_of(part: str) -> str:
+    """The OS a triple component names ("" for none): ``linux``,
+    ``darwin*`` / ``macos*`` / ``macosx*``, ``windows`` / ``win32`` /
+    ``mingw*``."""
+    if part == "linux":
         return "linux"
-    if "darwin" in triple or "macos" in triple or "-apple-" in triple:
+    if part.startswith("darwin") or part.startswith("macos"):
         return "macos"
-    if "windows" in triple or "mingw" in triple:
+    if part == "windows" or part == "win32" or part.startswith("mingw") or part.startswith("cygwin"):
         return "windows"
-    return "linux"
+    return ""
+
+
+def parse_triple(text: str) -> Triple:
+    """Splits ``arch-vendor-os[-env]`` (also ``arch-os[-env]``); never
+    raises: unknown parts are "" (D-383)."""
+    parts = text.strip().split("-")
+    arch = ""
+    if len(parts) > 0:
+        arch = arch_name(parts[0])
+    vendor = ""
+    os_name = ""
+    env = ""
+    k = 1
+    while k < len(parts):
+        o = os_name_of(parts[k])
+        if o != "" and os_name == "":
+            os_name = o
+            if k == 1:
+                vendor = ""
+            if k + 1 < len(parts):
+                env = "-".join(parts[k + 1:])
+            break
+        if k == 1:
+            vendor = parts[k]
+        k += 1
+    if os_name == "" and vendor == "apple" and len(parts) == 2:
+        # `arch-apple` alone means macOS; an explicit OS component it does
+        # not know (`ios`, `tvos`, `watchos`) is an unknown OS, so D005.
+        os_name = "macos"
+    return Triple(text, arch, vendor, os_name, env)
+
+
+def arch_of_triple(triple: str) -> str:
+    return parse_triple(triple).arch
+
+
+def os_of_triple(triple: str) -> str:
+    return parse_triple(triple).os
+
+
+def target_supported(triple: str) -> bool:
+    """True when ``triple`` is one of the supported (arch, OS) pairs, which
+    std's OS layer (std.sys) supports (D-383; replaces D-222's Linux-only
+    rule)."""
+    t = parse_triple(triple)
+    for a, o in SUPPORTED:
+        if t.arch == a and t.os == o:
+            return True
+    return False
+
+
+def llvm_triple(triple: str) -> str:
+    """The triple LLVM gets: a macOS one becomes
+    ``arm64-apple-macosx11.0.0`` (``x86_64-apple-macosx11.0.0``), whatever
+    version it named, so a build depends only on its flags (spec 8.6,
+    D-383); every other triple is passed as written."""
+    t = parse_triple(triple)
+    if t.os == "macos" and t.arch != "":
+        a = "arm64" if t.arch == "aarch64" else t.arch
+        return a + "-apple-macosx" + MACOS_MIN + ".0"
+    return triple
 
 
 def host_triple_guess() -> str:

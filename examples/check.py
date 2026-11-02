@@ -14,6 +14,13 @@ Usage (from the repo root):  uv run python examples/check.py
 * An example with `test` blocks (phase 5a, decisions D-216) is also run
   with `charmi0 test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
+* Every example and package is also cross-built (phase 6h, decisions
+  D-386) for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`:
+  `--emit-llvm` (its `target triple`) and an executable linked by `zig cc
+  -target ...` (its ELF / Mach-O header), against stub libraries for the C
+  libraries the host has and the targets lack (libcrypto, libz); nothing
+  cross-built is run here.  Without `zig` on PATH the cross builds are
+  skipped, and the report says so.
 
 A block ends at the first line that is not a `//` comment or is another
 `// expect-...:` directive.
@@ -34,6 +41,7 @@ where ``os.fork`` is missing or ``CHARMI_NO_FORKSERVER=1``.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -165,6 +173,88 @@ def expected_errors(text):
             for m in re.finditer(r"// expect-error: (\w+) at line (\d+)", text)}
 
 
+# The cross targets (phase 6h): the LLVM triple each `--emit-llvm` names,
+# zig's target, and the executable's first bytes and machine.
+CROSS = [
+    ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-musl -static"),
+    ("aarch64-apple-darwin", "arm64-apple-macosx11.0.0", "aarch64-macos"),
+]
+# Stub C libraries (directory per target), made once by `make_stubs`.
+STUBS = {}
+
+
+def extern_names(path):
+    names = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"^\s+fn (\w+)\(", line)
+            if m:
+                names.append(m.group(1))
+    return names
+
+
+def make_stubs(tmp):
+    """Per cross target, a directory holding a do-nothing libcrypto and
+    libz (every function std/crypto/openssl.charmi and
+    examples/bindings/zlib.charmi declare): the cross builds link, the host
+    still runs against the real libraries."""
+    zig = shutil.which("zig")
+    libs = {"crypto": extern_names(os.path.join(ROOT, "std", "crypto", "openssl.charmi")),
+            "z": extern_names(os.path.join(HERE, "bindings", "zlib.charmi"))}
+    for triple, _llvm, zt in CROSS:
+        d = os.path.join(tmp, triple)
+        os.makedirs(d, exist_ok=True)
+        zt_name = zt.split()[0]
+        for lib, names in libs.items():
+            src = os.path.join(d, lib + ".c")
+            with open(src, "w", encoding="utf-8") as f:
+                for n in names:
+                    f.write(f"void {n}(void) {{}}\n")
+            if "macos" in zt_name:
+                subprocess.run([zig, "cc", "-target", zt_name, "-shared", "-o", os.path.join(d, f"lib{lib}.dylib"),
+                                src], check=True, capture_output=True, timeout=TIMEOUT)
+            else:
+                obj = os.path.join(d, lib + ".o")
+                subprocess.run([zig, "cc", "-target", zt_name, "-c", src, "-o", obj], check=True,
+                               capture_output=True, timeout=TIMEOUT)
+                subprocess.run([zig, "ar", "rcs", os.path.join(d, f"lib{lib}.a"), obj], check=True,
+                               capture_output=True, timeout=TIMEOUT)
+        STUBS[triple] = d
+
+
+def check_cross(target_args, cwd):
+    """`charmi0 build TARGET --target T --emit-llvm=..` for each cross
+    target, linked by `zig cc`: the IR's triple and the executable's
+    header; None, or what went wrong."""
+    zig = shutil.which("zig")
+    if zig is None or len(STUBS) == 0:
+        return None
+    with tempfile.TemporaryDirectory(prefix="charmi-example-cross-") as tmp:
+        for triple, llvm_triple, zt in CROSS:
+            ll = os.path.join(tmp, triple + ".ll")
+            exe = os.path.join(tmp, triple + ".exe")
+            env = package_env()
+            env["CC"] = zig + " cc -target " + zt
+            proc = subprocess.run(COMPILER + ["build"] + target_args + ["--target", triple, "--emit-llvm=" + ll, "-o",
+                                                                       exe, "--link-arg", "-L" + STUBS[triple]],
+                                  cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                  timeout=TIMEOUT)
+            if proc.returncode != 0:
+                return f"[--target {triple}] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
+            ir = read(ll) or ""
+            if f'target triple = "{llvm_triple}"' not in ir:
+                return f"[--target {triple}] the IR does not name `{llvm_triple}`"
+            with open(exe, "rb") as f:
+                head = f.read(20)
+            if "darwin" in triple:
+                ok = head[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(head[4:8], "little") == 0x0100000C
+            else:
+                ok = head[:4] == b"\x7fELF" and int.from_bytes(head[18:20], "little") == 0xB7
+            if not ok:
+                return f"[--target {triple}] the executable is not an aarch64 {'Mach-O' if 'darwin' in triple else 'ELF'}"
+    return None
+
+
 def check_run(path):
     text = open(path).read()
     want = expected_output(text)
@@ -172,6 +262,9 @@ def check_run(path):
         err = check_tests(path, text)
         if err is not None:
             return err
+    err = check_cross([path], ROOT)
+    if err is not None:
+        return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         for flags, (comp, exe) in zip(VARIANTS, variant_results("build", [path], ROOT, tmp)):
             proc = run_like_charmi0_run(comp, exe, ROOT)
@@ -193,6 +286,9 @@ def package_env():
 
 def check_package(pkg_dir):
     want = expected_output(open(os.path.join(pkg_dir, "src", "main.charmi")).read())
+    err = check_cross([], pkg_dir)
+    if err is not None:
+        return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
         for flags, (comp, exe) in zip(VARIANTS, variant_results("build", [], pkg_dir, tmp)):
             proc = run_like_charmi0_run(comp, exe, pkg_dir, package_env())
@@ -236,6 +332,11 @@ def parallel_jobs(argv):
 def main(argv=()):
     global SERVER
     workers = parallel_jobs(list(argv))
+    stub_dir = tempfile.mkdtemp(prefix="charmi-example-stubs-")
+    if shutil.which("zig") is not None:
+        make_stubs(stub_dir)
+    else:
+        print("note: zig is not on PATH: the aarch64 cross builds are skipped", flush=True)
     if forkserver.available():
         SERVER = forkserver.CompileServer(package_env())
     try:
@@ -243,6 +344,7 @@ def main(argv=()):
     finally:
         if SERVER is not None:
             SERVER.close()
+        shutil.rmtree(stub_dir, ignore_errors=True)
 
 
 def check_all(workers):

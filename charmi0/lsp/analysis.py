@@ -151,6 +151,7 @@ class Analysis:
         self.files: object = None
         self.embeds: object = None
         self.embedded: list[str] = []
+        self.target: str | None = None  # the configured triple (None: the host's)
 
     @property
     def max_errors(self) -> int:
@@ -224,7 +225,17 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         # The document's `test` blocks are checked, as by `charmi0 check FILE`
         # (phase 5a, decisions D-211); the runner is `charmi0 test`'s only.
         mode = sema.TestMode([a.scope], False)
-        a.hprog = sema.check(a.module, a.scope, diags, session, mode)
+        from .. import targets
+        tinfo = None
+        if a.target is not None:
+            t = targets.parse_triple(a.target)
+            if t.arch != "" and t.os != "":
+                try:
+                    tinfo = targets.resolve_target(a.target, None, None)
+                except targets.TargetError:
+                    tinfo = None
+            # An unknown architecture or OS: the host's, as without the option.
+        a.hprog = sema.check(a.module, a.scope, diags, session, mode, False, tinfo)
     elif stage == "lower":
         from .. import lower
         a.program = lower.lower_program(a.hprog, diags)
@@ -317,14 +328,17 @@ def is_entry_module(path: str) -> bool:
 
 
 def analyze(path: str, text: str, version: int | None = None,
-            overlay: dict[str, str] | None = None, files: object = None) -> Analysis:
+            overlay: dict[str, str] | None = None, files: object = None, target: str | None = None) -> Analysis:
     """Analyze ``text`` as the contents of ``path`` (used for imports and
     messages; the file on disk is not read).  ``overlay``: texts of other
     files by real path (open documents), used instead of the disk.
     ``files``: an ``embed.FileCache`` for the files ``@embed_file`` reads
-    (``new_file_cache``; they are always read from disk)."""
+    (``new_file_cache``; they are always read from disk).  ``target``: the
+    triple to check for (`initializationOptions.target`, phase 6h, D-389);
+    None: the host's, as a plain `charmi0 check`."""
     t0 = time.monotonic()
     a = Analysis(path, text, version)
+    a.target = target
     if overlay is not None:
         for k in overlay:
             a.overlay[k] = overlay[k]

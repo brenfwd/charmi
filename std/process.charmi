@@ -9,12 +9,14 @@
 // linear, so safe code has no detached children (spec 7.4): every child is
 // waited for, and its pipe ends are closed.
 
+import std.heap
 import std.io
 import std.io.IoError
 import std.mem
 import std.mem.Allocator
 import std.os
 import std.sys
+import std.target
 import std.testing
 
 /// Ends the process with status `code`, at once, from any thread (spec
@@ -184,7 +186,7 @@ pub const Spawner = pub(package) destructure linear struct {
     /// on every path.  An empty `argv` (or a NUL inside a string) is of
     /// kind `InvalidInput`, a missing program `NotFound`.  The child
     /// starts with SIGPIPE at its default action, and every pipe is made
-    /// with `O_CLOEXEC`.
+    /// close-on-exec.
     pub fn spawn(self: &Self, alloc: Allocator, cmd: &Command) !Child {
         if cmd.argv.len == 0 { return Err(IoError.Os(sys.EINVAL)) }
         let nargs = cmd.argv.len
@@ -220,10 +222,23 @@ pub const Spawner = pub(package) destructure linear struct {
             },
             None => {},
         }
+        // macOS makes a close-on-exec pipe in two calls: spawns are
+        // serialized there, so no other spawn inherits a half-made pipe
+        // (D-384; the child also gets only the descriptors named below,
+        // POSIX_SPAWN_CLOEXEC_DEFAULT).
+        let serial = target.is_macos()
+        if serial {
+            // SAFETY: the spawn lock is a lock word used only here.
+            unsafe { sys.lock_word(heap.spawn_lock()) }
+        }
         let pipes = make_pipes(cmd)
         let r = match pipes {
             Ok(p) => start(cmd, &p, argv_at, envp),
             Err(e) => Err(e),
+        }
+        if serial {
+            // SAFETY: this thread took the lock above.
+            unsafe { sys.unlock_word(heap.spawn_lock()) }
         }
         // SAFETY: `block` came from `alloc.alloc(usize, words)` and is not
         // used again (posix_spawnp has copied argv / envp into the child).
@@ -323,7 +338,7 @@ fn close_quietly(fd: i32) void {
 fn pipe() IoError!(i32, i32) {
     var fds: [2]i32 = [0 - 1, 0 - 1]
     // SAFETY: `fds` is a writable `int[2]`.
-    let r = unsafe { sys.pipe2(@bit_cast(*mut i32, &mut fds as *mut [2]i32), sys.O_CLOEXEC) }
+    let r = unsafe { sys.pipe_cloexec(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) }
     if r < 0 { return Err(os.last_err()) }
     Ok((fds[0], fds[1]))
 }
@@ -383,7 +398,8 @@ fn is_pipe(s: Stdio) bool { match s { Stdio.Pipe => true, _ => false } }
 fn is_null(s: Stdio) bool { match s { Stdio.Null => true, _ => false } }
 
 // The file actions for child fd `fd`: a dup2 of a pipe end, /dev/null, or
-// nothing (inherit).
+// inherit (no action on Linux; `addinherit_np` on macOS, whose
+// POSIX_SPAWN_CLOEXEC_DEFAULT closes every descriptor no action names).
 // SAFETY: `fa` is an initialized `posix_spawn_file_actions_t`.
 unsafe fn redirect(fa: *mut u8, s: Stdio, child_end: i32, fd: i32, null_flags: i32) i32 {
     if child_end >= 0 {
@@ -396,7 +412,8 @@ unsafe fn redirect(fa: *mut u8, s: Stdio, child_end: i32, fd: i32, null_flags: i
             sys.posix_spawn_file_actions_addopen(fa, fd, "/dev/null\x00".ptr, null_flags, 0)
         }
     }
-    0
+    // SAFETY: the caller's guarantee.
+    unsafe { sys.inherit_fd(fa, fd) }
 }
 
 // posix_spawnp with the file actions and attributes of `cmd`; the pid.
@@ -425,7 +442,8 @@ fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize) IoError!i32 {
     var rc: i32 = 0
     // SAFETY: `fa` (128 bytes), `attr` (512 bytes) and `sigs` (128 bytes)
     // are larger than glibc's `posix_spawn_file_actions_t` (80),
-    // `posix_spawnattr_t` (336) and `sigset_t` (128) and 8-aligned; each is
+    // `posix_spawnattr_t` (336) and `sigset_t` (128) -- macOS's are 8, 8
+    // and 4 bytes -- and 8-aligned; each is
     // initialized before use and destroyed below; `argv` / `envp` are
     // NULL-terminated arrays of C strings that live until we return.
     unsafe {
@@ -436,7 +454,7 @@ fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize) IoError!i32 {
                 let _ = sys.sigemptyset(sp)
                 let _ = sys.sigaddset(sp, sys.SIGPIPE)
                 rc = sys.posix_spawnattr_setsigdefault(ap, sp)
-                if rc == 0 { rc = sys.posix_spawnattr_setflags(ap, sys.POSIX_SPAWN_SETSIGDEF) }
+                if rc == 0 { rc = sys.posix_spawnattr_setflags(ap, sys.spawn_flags()) }
                 if rc == 0 { rc = redirect(fap, cmd.stdin, p.in_child, 0, sys.O_RDONLY) }
                 if rc == 0 { rc = redirect(fap, cmd.stdout, p.out_child, 1, sys.O_WRONLY) }
                 if rc == 0 { rc = redirect(fap, cmd.stderr, p.err_child, 2, sys.O_WRONLY) }

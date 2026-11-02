@@ -6,7 +6,8 @@
   kind with the process still running, a closed stdout is an error value
   (never a SIGPIPE death), and descriptors and children are not leaked.
 * LeakCheckTests: `--leak-check` and `[build] leak_check` (the flag wins).
-* TargetTests: D005 for a darwin `--target` with std.fs, and the 5f
+* TargetTests: D005 for an x86-64 macOS / Windows `--target` with std.fs
+  (aarch64 macOS builds, phase 6h), and the 5f
   constants and `statx` offsets in the IR are the same for x86-64 and
   aarch64 Linux.
 * CodeTests: T037 is registered, `Env` is a soft built-in name.
@@ -432,7 +433,12 @@ class TargetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_d005_for_darwin(self):
-        for triple in ("x86_64-apple-darwin", "aarch64-apple-darwin"):
+        # Phase 6h (D-383): `aarch64-apple-darwin` builds std.fs; x86-64
+        # macOS and Windows stay D005.
+        obj = os.path.join(self.tmp.name, "x.o")
+        r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
             r = charmi0(["build", self.src, "--target", triple, "-o", os.path.join(self.tmp.name, "x")])
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("error[D005]", r.stderr)

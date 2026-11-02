@@ -4,10 +4,11 @@
   connections, a `Poller` with 200 registered connections, no descriptor
   leak) runs in under 5 s.
 * CompileTests: `Events(0)` is its `@compile_error` (C011) with a note at
-  the user's instantiation; D005 still stops a darwin `--target` with
-  std.net in the module graph (the kqueue backend is Phase 6h's); the
-  epoll calls stay behind std.event's private backend functions and the
-  `MSG_NOSIGNAL` flag behind std.net's `send_flags` (the D-348 seam).
+  the user's instantiation; D005 stops an x86-64 macOS or Windows
+  `--target` with std.net in the module graph (6h added the kqueue backend
+  for aarch64 macOS); the epoll and kqueue calls stay behind std.event's
+  private backend functions and the socket flags behind std.sys's per-OS
+  functions (the D-348 seam).
 * A `main(env: Env)` program that never imports std.net or std.event does
   not load them (std.env imports only std.netcap, D-349): checked with a
   copy of std whose net and event modules do not parse.
@@ -74,11 +75,17 @@ class CompileTests(unittest.TestCase):
         self.assertIn("ev0.charmi:3:", r.stderr)
         self.assertEqual(r.stderr.count("error["), 1)
 
-    def test_d005_for_darwin(self):
+    def test_d005_for_unsupported_targets(self):
+        # Phase 6h (D-383): aarch64 macOS builds std.net (kqueue); x86-64
+        # macOS and Windows stay D005.
         src = self.write("netprog.charmi", "import std.net\npub fn main(env: Env) void { env.finish() }\n")
-        r = charmi0(["build", src, "--target", "aarch64-apple-darwin", "-o", os.path.join(self.tmp.name, "x")])
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D005]", r.stderr)
+        obj = os.path.join(self.tmp.name, "x.o")
+        r = charmi0(["build", src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
+            r = charmi0(["build", src, "--target", triple, "--emit-obj", obj])
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("error[D005]", r.stderr)
 
     def test_env_program_does_not_load_net(self):
         lib = os.path.join(self.tmp.name, "std")
@@ -107,10 +114,17 @@ class CompileTests(unittest.TestCase):
                     if re.search(pattern, line.split("//")[0]):
                         names.add(current)
             return names
-        ev = functions_using(os.path.join(REPO, "std", "event.charmi"), r"sys\.(epoll_\w+|eventfd)\(")
-        self.assertEqual(ev, {"backend_init", "backend_ctl", "backend_wait", "waker_init"})
-        nosig = functions_using(os.path.join(REPO, "std", "net.charmi"), r"sys\.MSG_NOSIGNAL")
-        self.assertEqual(nosig, {"send_flags"})
+        ev = functions_using(os.path.join(REPO, "std", "event.charmi"), r"linux\.(epoll_\w+|eventfd)\(")
+        self.assertEqual(ev, {"epoll_init", "epoll_ctl_of", "epoll_wait_of", "eventfd_waker_init"})
+        kq = functions_using(os.path.join(REPO, "std", "event.charmi"), r"macos\.(kqueue|kevent)\(")
+        self.assertEqual(kq, {"kq_init", "kq_change", "kq_wait"})
+        nosig = functions_using(os.path.join(REPO, "std", "net.charmi"), r"MSG_NOSIGNAL|SO_NOSIGPIPE|accept4")
+        self.assertEqual(nosig, set())
+        with open(os.path.join(REPO, "std", "sys", "linux.charmi"), encoding="utf-8") as f:
+            code = [line.split("//")[0] for line in f]
+        uses = [c.strip() for c in code
+                if "MSG_NOSIGNAL" in c and "const MSG_NOSIGNAL" not in c and "testing." not in c]
+        self.assertEqual(uses, ["pub(package) fn send_flags() i32 { MSG_NOSIGNAL }"])
 
 
 if __name__ == "__main__":

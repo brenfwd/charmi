@@ -6,16 +6,18 @@
 // `close(self) void` (Linux releases the descriptor whatever `close(2)`
 // returns, D-345) or handed to C by `into_raw_fd`.  A handle holds no loan
 // of `Net`, so it may outlive the `&Net` it was made with.  Every socket is
-// opened close-on-exec and written with `MSG_NOSIGNAL` (and SIGPIPE is
+// opened close-on-exec and written with `MSG_NOSIGNAL` (macOS:
+// `SO_NOSIGPIPE`; and SIGPIPE is
 // ignored at start-up, D-255), so a closed peer is `IoError.BrokenPipe`,
 // never a signal.  Addresses (`Ipv4Addr`, `Ipv6Addr`, `SocketAddr`) are
 // free values whose parsing and printing are pure Charmi and run at
 // compile time too.
 //
 // Every OS-specific fact sits in the private "OS layer" section below (the
-// `sockaddr_*` conversion, the socket and send flags), so Phase 6h ports
-// std.net to macOS (`sin_len`, `SO_NOSIGPIPE`) without changing a `pub`
-// signature (D-348).
+// `sockaddr_*` conversion, the socket and send flags, `struct addrinfo`),
+// which calls std.sys's per-OS functions (`socket_fd`, `accept_fd`,
+// `send_flags`, `sockaddr_head`; phase 6h, D-384): on macOS `sin_len`,
+// `SO_NOSIGPIPE` and `fcntl` after `socket`, with no `pub` change (D-348).
 
 import std.collections.List
 import std.event
@@ -31,6 +33,7 @@ import std.os
 import std.str.Format
 import std.str.StrBuf
 import std.sys
+import std.target
 import std.testing
 import std.time
 import std.time.Duration
@@ -610,10 +613,12 @@ const Text = struct {
     }
 }
 
-// -- the OS layer (D-348: everything Linux-specific about sockets) --------------
+// -- the OS layer (D-348: everything OS-specific about sockets) -----------------
 
 // `struct sockaddr_in` (16 bytes): the port and address are big-endian
-// bytes, so the layout is the same on either byte order.
+// bytes, so the layout is the same on either byte order.  `family` is the
+// first two bytes: the family on Linux, `sin_len` and a one-byte family on
+// macOS (`sys.sockaddr_head`).
 const SockaddrIn = @repr(c) struct {
     family: u16,
     port: [2]u8,
@@ -642,7 +647,7 @@ fn to_c(a: &SocketAddr) (SockaddrIn6, u32) {
     match *a {
         SocketAddr.V4(v) => {
             let sin = SockaddrIn {
-                family: sys.AF_INET.truncate(u16),
+                family: sys.sockaddr_head(sys.AF_INET, sys.SOCKADDR_IN_SIZE),
                 port: math.to_be_bytes(u16, v.port),
                 addr: v.ip.octets,
                 zero: [0u8] ** 8,
@@ -653,7 +658,7 @@ fn to_c(a: &SocketAddr) (SockaddrIn6, u32) {
             (st, sys.SOCKADDR_IN_SIZE)
         },
         SocketAddr.V6(v) => {
-            st.family = sys.AF_INET6.truncate(u16)
+            st.family = sys.sockaddr_head(sys.AF_INET6, sys.SOCKADDR_IN6_SIZE)
             st.port = math.to_be_bytes(u16, v.port)
             st.addr = v.ip.octets
             st.scope_id = v.ip.scope_id
@@ -665,7 +670,7 @@ fn to_c(a: &SocketAddr) (SockaddrIn6, u32) {
 // The address the kernel wrote into `st` (`len` bytes), or None for a
 // family std does not know.
 fn from_c(st: &SockaddrIn6, len: u32) ?SocketAddr {
-    let fam = st.family as i32
+    let fam = sys.sockaddr_family(st.family)
     if fam == sys.AF_INET and len >= sys.SOCKADDR_IN_SIZE {
         // SAFETY: the kernel wrote a `sockaddr_in` (at least 16 bytes) at
         // the start of `st`, whose alignment covers it.
@@ -688,16 +693,13 @@ fn family_of(a: &SocketAddr) i32 {
     }
 }
 
-// The flags of every `send` / `sendto` (macOS: none, with `SO_NOSIGPIPE`
-// set at `open_socket` instead).
-fn send_flags() i32 { sys.MSG_NOSIGNAL }
+// The flags of every `send` / `sendto` (Linux `MSG_NOSIGNAL`; macOS none,
+// with `SO_NOSIGPIPE` set by `open_socket` instead).
+fn send_flags() i32 { sys.send_flags() }
 
-// A new close-on-exec socket.
+// A new close-on-exec socket that never raises SIGPIPE.
 fn open_socket(family: i32, kind: i32, nonblocking: bool) IoError!i32 {
-    var k = kind | sys.SOCK_CLOEXEC
-    if nonblocking { k = k | sys.SOCK_NONBLOCK }
-    // SAFETY: `socket` takes no pointers.
-    let fd = unsafe { sys.socket(family, k, 0) }
+    let fd = sys.socket_fd(family, kind, nonblocking)
     if fd < 0 { return Err(os.last_err()) }
     Ok(fd)
 }
@@ -935,11 +937,10 @@ pub const TcpListener = @satisfies(event.Source) linear struct {
             var len = sys.SOCKADDR_IN6_SIZE
             // SAFETY: `st` is a writable 28-byte buffer and `len` its size.
             let fd = unsafe {
-                sys.accept4(
+                sys.accept_fd(
                     self.fd,
                     @bit_cast(*mut u8, &mut st as *mut SockaddrIn6),
                     &mut len as *mut u32,
-                    sys.SOCK_CLOEXEC,
                 )
             }
             if fd < 0 {
@@ -1284,8 +1285,9 @@ pub const ResolveError = enum {
     Other(i32),
 }
 
-// `struct addrinfo` on 64-bit Linux (48 bytes).
-const AddrInfo = @repr(c) struct {
+// `struct addrinfo` (48 bytes): glibc puts `ai_addr` before
+// `ai_canonname`, macOS after it.
+const LinuxAddrInfo = @repr(c) struct {
     flags: i32,
     family: i32,
     socktype: i32,
@@ -1295,6 +1297,24 @@ const AddrInfo = @repr(c) struct {
     canonname: usize,
     next: usize,
 }
+
+const MacosAddrInfo = @repr(c) struct {
+    flags: i32,
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    addrlen: u32,
+    canonname: usize,
+    addr: usize,
+    next: usize,
+}
+
+fn addrinfo_type() type {
+    comptime if target.is_macos() { return MacosAddrInfo }
+    LinuxAddrInfo
+}
+
+const AddrInfo = addrinfo_type()
 
 fn gai_error(code: i32) ResolveError {
     if code == sys.EAI_NONAME or code == sys.EAI_NODATA or code == sys.EAI_ADDRFAMILY {

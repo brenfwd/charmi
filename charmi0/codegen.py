@@ -112,6 +112,21 @@ class CodegenInternalError(Exception):
     """The CIR handed to codegen breaks a codegen precondition (a compiler bug)."""
 
 
+def coerce_bytes(size: int, a: "cabi.ArgABI") -> int:
+    """The scratch slot an aggregate passes through when it is coerced to
+    the registers' types of ``a``: its own size or its parts' (an AArch64
+    HFA of four doubles is 32 bytes, phase 6h), at least 16, rounded up
+    to 16."""
+    n = max(16, size)
+    total = 0
+    k = 0
+    while a.parts is not None and k < len(a.parts):
+        total += max(8, a.parts[k].size())
+        k += 1
+    n = max(n, total)
+    return (n + 15) // 16 * 16
+
+
 def same_extern_signature(a: cir.ExternFn, b: cir.ExternFn) -> bool:
     """The same parameter and result types (raw pointers of any pointee
     agree: one LLVM `ptr`, no attribute; D-375) and variadic-ness."""
@@ -153,7 +168,7 @@ STACK_ROUND = 64 * 1024  # thread stack sizes are multiples of this (any page si
 START_TRIES = 3
 START_FAILED = 71  # the exit status when no such thread can be made (EX_OSERR)
 TEST_USAGE = 2  # a test executable run without a valid test index (phase 5a, decisions D-215)
-ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc / musl)
+ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc / musl, 64 on macOS; probed, D-388)
 
 
 def thread_stack_size(main_stack: int) -> int:
@@ -240,30 +255,20 @@ def init_llvm(all_targets: bool) -> None:
         _llvm_state["all"] = True
 
 
-# The minimum macOS version of a host-built darwin program (phase 6h will
-# record the full rule; LLVM's host triple carries the running OS version,
-# newer than the SDK clang links against, so ld warns).
-MACOS_MIN = "11.0"
-
-
 def is_darwin(triple: str) -> bool:
-    return "-apple-" in triple or "darwin" in triple
+    return targets.os_of_triple(triple) == "macos"
 
 
 def host_triple() -> str:
     init_llvm(False)
-    t = llvm.get_default_triple()
-    if is_darwin(t):
-        arch = t.split("-")[0]
-        if arch == "aarch64":
-            arch = "arm64"
-        return arch + "-apple-macosx" + MACOS_MIN + ".0"
-    return t
+    return targets.llvm_triple(llvm.get_default_triple())
 
 
 def target_triple(opts: Options) -> str:
+    """The triple LLVM gets (``targets.llvm_triple``: a macOS one carries
+    the minimum version 11.0, phase 6h, decisions D-383)."""
     if opts.target_triple:
-        return opts.target_triple
+        return targets.llvm_triple(opts.target_triple)
     return host_triple()
 
 
@@ -1372,8 +1377,9 @@ class ModuleGen:
         """``charmi:cpu_detect`` (phase 5.3, D-327): fills
         ``.charmi.cpu_features`` once, before any thread exists -- on
         x86-64 from ``cpuid`` (and ``xgetbv`` for the AVX state the OS
-        saves), on Linux AArch64 from ``getauxval(AT_HWCAP)``, elsewhere
-        the architecture's baseline."""
+        saves), on Linux AArch64 from ``getauxval(AT_HWCAP)``, on macOS
+        AArch64 from ``sysctlbyname`` (phase 6h), elsewhere the
+        architecture's baseline."""
         existing = self.module.globals.get("charmi:cpu_detect")
         if isinstance(existing, ir.Function):
             return existing
@@ -1389,6 +1395,8 @@ class ModuleGen:
         bits: ir.Value = ir.Constant(I64, 0)
         if ti.arch == "x86_64":
             bits = self.x86_features(fn, b)
+        elif ti.os == "macos":
+            bits = self.macos_arm_features(fn, b)
         elif ti.os == "linux":
             hw = b.call(self.c_function("getauxval", I64, [I64]), [ir.Constant(I64, 16)])  # AT_HWCAP
             for fname, hbit in AARCH64_HWCAP:
@@ -1403,6 +1411,32 @@ class ModuleGen:
         b.store(bits, self.cpu_features_global())
         b.ret_void()
         return fn
+
+    def macos_arm_features(self, fn: ir.Function, b: ir.IRBuilder) -> ir.Value:
+        """macOS AArch64 (phase 6h, D-388): each feature's
+        ``sysctlbyname("hw.optional...")`` integer (``MACOS_ARM_SYSCTL``);
+        a key the running macOS does not have leaves the feature off.  The
+        architecture's baseline (NEON, FP) is always on."""
+        base = 0
+        for fname in targets.CPUS["aarch64"]["generic"]:
+            base |= 1 << targets.feature_index("aarch64", fname)
+        bits: ir.Value = ir.Constant(I64, base)
+        val = b.alloca(I32, name="sysctl.val")
+        size = b.alloca(I64, name="sysctl.len")
+        sysctl = self.c_function("sysctlbyname", I32, [self.ptr_type, self.ptr_type, self.ptr_type,
+                                                       self.ptr_type, I64])
+        null = ir.Constant(self.ptr_type, None)
+        for fname, key in MACOS_ARM_SYSCTL:
+            k = targets.feature_index("aarch64", fname)
+            b.store(ir.Constant(I32, 0), val)
+            b.store(ir.Constant(I64, 4), size)
+            name = b.bitcast(self.string_global(key.encode("ascii")), self.ptr_type)
+            rc = b.call(sysctl, [name, b.bitcast(val, self.ptr_type), b.bitcast(size, self.ptr_type), null,
+                                 ir.Constant(I64, 0)])
+            on = b.and_(b.icmp_signed("==", rc, ir.Constant(I32, 0)),
+                        b.icmp_signed("!=", b.load(val), ir.Constant(I32, 0)))
+            bits = b.or_(bits, b.shl(b.zext(on, I64), ir.Constant(I64, k)))
+        return bits
 
     def c_function(self, name: str, ret: ir.Type, params: list[ir.Type]) -> ir.Function:
         existing = self.module.globals.get(name)
@@ -1595,6 +1629,16 @@ X86_CPUID_BITS: tuple[tuple[str, str, int, str], ...] = (
     ("lzcnt", "ecx81", 5, ""),
 )
 # Linux AArch64 `AT_HWCAP` bits (phase 5.3, D-327).
+# Where `cpu_detect` reads each AArch64 feature on macOS (phase 6h, D-388):
+# the `sysctlbyname` key of each feature beyond the NEON / FP baseline
+# (keys of macOS 11 where one exists, else the `FEAT_*` names of macOS 12).
+MACOS_ARM_SYSCTL: tuple[tuple[str, str], ...] = (
+    ("crc", "hw.optional.armv8_crc32"), ("aes", "hw.optional.arm.FEAT_AES"),
+    ("sha2", "hw.optional.arm.FEAT_SHA256"), ("sha3", "hw.optional.armv8_2_sha3"),
+    ("lse", "hw.optional.armv8_1_atomics"), ("dotprod", "hw.optional.arm.FEAT_DotProd"),
+    ("fullfp16", "hw.optional.neon_fp16"), ("rdm", "hw.optional.arm.FEAT_RDM"),
+)
+
 AARCH64_HWCAP: tuple[tuple[str, int], ...] = (
     ("fp-armv8", 0), ("neon", 1), ("aes", 3), ("sha2", 6), ("crc", 7), ("lse", 8), ("fullfp16", 10), ("rdm", 12),
     ("sha3", 17), ("dotprod", 20),
@@ -3709,7 +3753,7 @@ class FunctionGen:
                 self.copy_memory(tmp, src, p, False)
                 args.append(self.opaque(tmp))
                 continue
-            slot = self.bytes_slot(16, 16)
+            slot = self.bytes_slot(coerce_bytes(size, a), 16)
             self.copy_memory(slot, src, p, False)
             k = 0
             while k < len(a.parts):
@@ -3736,7 +3780,7 @@ class FunctionGen:
         if r.kind == "direct" and r.parts[0].kind == "mem":
             b.store(result, self.place_address(dest))
             return
-        slot = self.bytes_slot(16, 16)
+        slot = self.bytes_slot(coerce_bytes(T.size_of(ret), r), 16)
         if r.kind == "pair":
             lo = self.m.c_type(r.parts[0])
             hi = self.m.c_type(r.parts[1])
@@ -3864,8 +3908,12 @@ class CEntryGen:
             sub = m.dbg.startup_subprogram(w, fn, w.linkage == "internal")
             b.debug_metadata = sub.entry_loc
         slots: list[ir.Value] = []
-        for _ in range(len(params) + 1):
-            s = b.alloca(ir.ArrayType(ir.IntType(8), 16), name="c")
+        for k0 in range(len(params) + 1):
+            if k0 == 0:
+                need = coerce_bytes(T.size_of(fn.ret), abi.ret) if not is_novalue(fn.ret) else 16
+            else:
+                need = coerce_bytes(T.size_of(params[k0 - 1]), abi.params[k0 - 1])
+            s = b.alloca(ir.ArrayType(ir.IntType(8), need), name="c")
             s.align = 16
             slots.append(s)
         ret_tmp: ir.Value | None = None

@@ -97,7 +97,8 @@ source text
       # checked, and `charmi0 test`'s runner (phase 5a, D-211, D-216)
   testrun.run_tests(args, usage) -> int      # `charmi0 test` (phase 5a, D-216)
       # select_targets -> compile_file per executable -> run_one per test
-      # (fd 3 the verdict pipe, D-215) -> the report
+      # (fd 3 the verdict pipe, D-215) -> the report; `--target` is the
+      # build's triple, `--no-run` stops after the link (phase 6h, D-387)
 ```
 
 A *program* is the entry file plus every module its imports reach (spec
@@ -2747,12 +2748,16 @@ a float-to-integer `Cast` (only lowered after a range test).
 
 * charmi0/cabi.py: `classify(params, ret, triple) -> FnABI` over `CType` trees (built by
   `ModuleGen.c_type` from Charmi types) with x86-64 SysV and AAPCS64 classifiers; `ArgABI.kind` is `ignore`,
-  `direct`, `pair`, `byval`, `ref` or `sret`, plus `ext` (`zeroext` / `signext`) and `alignstack`.  `FnABI.text()`
-  prints the clang-style signature tests/unit/test_cabi.py compares.
+  `direct`, `pair`, `byval`, `ref` or `sret`, plus `ext` (`zeroext` / `signext`) and `alignstack` (an AAPCS64
+  Linux HFA argument; none on Apple arm64, whose stack arguments are packed, D-390).  `FnABI.text()`
+  prints the clang-style signature tests/unit/test_cabi.py compares.  `cabi.flat` lists an aggregate's scalars
+  with an explicit work list (no recursion: any nesting depth is fine, D-390).
 * `ModuleGen.c_sig(params, ret, variadic) -> CSig` (memoized) gives the LLVM function type and `CArgAttributes`
   (raw `byval(T)`, `sret(T)`, `align N`, `alignstack(8)`; `apply_c_attrs`).  Extern declarations
   (`declare_extern`), calls to externs and through C pointers (`FunctionGen.c_call`: arguments and results coerced
-  through 16-byte scratch slots, `bytes_slot`, `value_address`) use it.
+  through scratch slots, `bytes_slot`, `value_address`) use it.  A slot is `coerce_bytes(size, abi)` bytes: the
+  value's size or its ABI parts', at least 16, rounded to 16 (an AArch64 HFA of four `f64` needs 32; phase 6h,
+  D-386 -- the 16-byte slots lost its last members).
 * C entries: `ModuleGen.c_entry(fn)` declares the wrapper -- `@sym` (external) for an export, internal
   `@"charmi:c:<name>"` for a callback -- and `CEntryGen` fills it: `charmi:foreign_limit` when the program has
   `@recursive` functions, rebuild the Charmi arguments, call the internal Charmi function, return the C way.  A
@@ -2816,7 +2821,7 @@ a float-to-integer `Cast` (only lowered after a range test).
 python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
 python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
-python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags but -o]   # phase 5a (D-216, D-219)
+python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
 python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
 ```
 
@@ -3017,15 +3022,23 @@ name), `closure`, `minimal`, `implied_by`, `known_anywhere`, `arch_knows`,
 `native_cpu` (the only LLVM use).  `__main__.resolve_target_args` reads
 `--target` / `--cpu` / `--target-features` (usage error, exit 2);
 `driver.Options(target_info=)` carries the result and `Options.target()`
-resolves the default lazily; the sema stage reports a `TargetError` as D002
+resolves the default lazily.  Phase 6h (D-383): `parse_triple` (never raises;
+"" for an unknown arch / OS), `target_supported` over `SUPPORTED`,
+`llvm_triple` (a darwin triple becomes `arm64-apple-macosx11.0.0`, used by
+`codegen.target_triple`), `MACOS_MIN`; the linker gets
+`-mmacosx-version-min=11.0` for darwin; the sema stage reports a `TargetError` as D002
 and passes it to `sema.check`; `codegen_options` passes it to
 `codegen.Options.target`.  testrun.py passes it through to the test build.
 
 ### D005 (phase 5b)
 
 After `resolve`, `driver.check_std_target` reports D005 when the module
-graph holds `std.sys` and `target_os_supported(--target or host triple)` is
-false (Linux only until Phase 6).
+graph holds `std.sys` and `targets.target_supported(--target or host
+triple)` is false: the supported (arch, OS) pairs are `targets.SUPPORTED`
+(x86-64 and aarch64 Linux, aarch64 macOS; phase 6h, D-383).  The note names
+`targets.SUPPORTED_TRIPLES`.  `targets.parse_triple` never raises (an
+unknown arch or OS is ""); `std.target`'s `os` / `arch` of such a target is
+D005 at the use.
 
 ### Phase times and the std AST cache (phase 5i, D-282, D-286)
 
@@ -3092,20 +3105,61 @@ and D005's host check asks LLVM for its triple only off Linux.
   `main` is `errdefer env.finish()`, `run(&env)?`, `env.finish()`.  The
   user-facing guide is docs/std.md.
 
-### std on Linux and macOS (phase 5f, D-256)
+### std on Linux and macOS (phase 5f, D-256; phase 6h, D-383..D-388)
 
-std.sys and std.os assume Linux (x86-64 and aarch64 share every constant
-and layout used: the generic `O_*` values, asm-generic errno numbers,
-`struct statx`, glibc's `struct dirent`; `O_DIRECTORY`, `O_NOFOLLOW` and
-`struct stat` are avoided).  The macOS port (Phase 6) must change: errno
-via `__error()`; the `O_*` values and errno numbers above 34, so
-`os.err` / `os.errno_kind` are per OS; `stat` / `st_mtimespec` instead of
-`statx`; the `dirent` name offset and `d_namlen`; `pipe` + `fcntl` instead
-of `pipe2` (spawns serialized); `nanosleep` instead of `clock_nanosleep`;
-`posix_spawn_file_actions_addchdir_np` needs 10.15; D-132's
-`pthread_getattr_np`; `F_FULLFSYNC` for `sync`; `SO_NOSIGPIPE` for
-sockets.  Until Phase 6's `@target_os()` splits std.sys per OS, D005 stops
-a non-Linux build.
+std's OS layer is three modules: std/sys.charmi (`std.sys`, the facade every
+other std module imports), std/sys/linux.charmi (`std.sys.linux`) and
+std/sys/macos.charmi (`std.sys.macos`).  Both per-OS modules always exist and
+type-check on every host (D-208); the facade declares what the two share and
+selects the rest with `match target.os { .Macos => macos.X, .Linux =>
+linux.X, .Windows => linux.X }`, which folds, so only the taken arm is
+lowered and an extern of the other OS is never a symbol of the object.
+Windows (and x86-64 macOS) is D005 whenever std.sys is in the module graph.
+Only std.event imports the per-OS modules itself (its two backends).
+
+D-256's list, resolved:
+
+| Fact | Linux (`std.sys.linux`) | macOS (`std.sys.macos`) |
+| --- | --- | --- |
+| errno | `__errno_location()` | `__error()` |
+| `O_*`, errno above 34, `CLOCK_MONOTONIC`, `_SC_*`, socket constants, `EAI_*` | generic / asm-generic values | BSD values (probed against the SDK headers) |
+| metadata | `statx` (256 bytes; mode 28, size 40, mtime 112 / 120) | `stat` / `fstat` (144 bytes; mode 4, mtime 48 / 56, size 96) |
+| `struct dirent` | `d_type` 18, `d_name` 19 | `d_namlen` 18, `d_type` 20, `d_name` 21 |
+| close-on-exec pipe | `pipe2(O_CLOEXEC)` | `pipe` + `fcntl(FD_CLOEXEC)`, under std.process's spawn lock; spawns use `POSIX_SPAWN_CLOEXEC_DEFAULT`, so each inherited stdio fd gets `addinherit_np` (D-390) |
+| accepted socket | `accept4(SOCK_CLOEXEC)` (never inherits `O_NONBLOCK`) | `accept` + `fcntl` close-on-exec and `O_NONBLOCK` cleared (BSD copies it from the listener) |
+| sleep | `clock_nanosleep` (relative; absolute for `sleep_until`) | `nanosleep`; `sleep_until` recomputes what is left from the clock |
+| `File.sync` | `fsync` | `fcntl(F_FULLFSYNC)`, else `fsync` |
+| `posix_spawn_file_actions_addchdir_np` | glibc 2.29 | macOS 10.15 (below the minimum, 11) |
+| start-up stack | `pthread_getattr_np` | `pthread_get_stackaddr_np` / `_stacksize_np` |
+| SIGPIPE | `MSG_NOSIGNAL` on every send | `SO_NOSIGPIPE` on every socket, send flags 0 |
+| sockets | `SOCK_CLOEXEC` / `SOCK_NONBLOCK`, `accept4` | `socket` / `accept` + `fcntl`; `sin_len` before a one-byte family; `addrinfo`'s `ai_canonname` before `ai_addr` |
+| anonymous pages | `MAP_ANONYMOUS` = 32 | `MAP_ANON` = 0x1000 |
+| futex pair | `syscall(SYS_futex)` (202 / 98) | `__ulock_wait2` / `__ulock_wake` |
+| event loop | epoll + eventfd | kqueue + `EVFILT_USER` (`KEvent`, 32 bytes) |
+| OS random bytes | `getrandom` | `getentropy` (256 bytes per call) |
+| page size | 4 KiB (x86-64), up to 64 KiB (aarch64) | 16 KiB |
+| `cpu_has` (codegen) | `getauxval(AT_HWCAP)` | `sysctlbyname("hw.optional...")` |
+
+`open` is declared variadic (Apple's arm64 ABI passes variadic arguments on
+the stack).  The per-OS bodies are `pub(package)` functions of the same
+signature in both modules: `errno`, `set_errno`, `futex_wait`, `futex_wake`,
+`pipe_cloexec`, `socket_fd`, `accept_fd`, `send_flags`, `sockaddr_head`,
+`sockaddr_family`, `stat_raw`, `full_sync`, `sleep_rel`, `sleep_until`,
+`random_bytes`, `spawn_flags`.
+
+**Verification (D-386).**  Every check runs on the x86-64 Linux host:
+tests/unit/test_cross.py (IR facts, object symbols, executable headers,
+`_Static_assert` probes of every std.sys constant and hand-built layout
+against each triple's C headers via `zig cc -c`, `@repr(c)` layouts against
+C, std's tests built for macOS and run for aarch64 Linux under qemu, the
+determinism of a macOS build), the `cross` stage of ./ci.sh (every run
+program linked for aarch64 Linux and macOS with `zig cc`, the aarch64 Linux
+ones run under qemu-user), and examples/check.py's cross builds.  Cross
+links use `$CC` (`zig cc -target aarch64-macos`, `zig cc -target
+aarch64-linux-musl -static`) and stub libcrypto / libz.  macOS code has not
+run on a Mac: tools/target_smoke.sh is the native run of the corpus, the
+examples and std's tests for whoever has one.
+
 * **Intrinsics.** Std-only body-less `@intrinsic("name")` declarations:
   the comptime ones of 4e (`meta.*`, `HMeta`) and the run-time ones of
   `sema.RUNTIME_INTRINSICS` (`HIntrinsicCall` -> `cir.Intrinsic` -> codegen

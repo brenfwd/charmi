@@ -126,8 +126,8 @@ commands:
       and DIR/K.stdout, DIR/K.stderr, DIR/K.status -- exactly what the
       command with only set K's flags prints and exits with
 
-  test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]]
-             [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE] [--error-format=human|short]
+  test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [-O0|-O2|-Os] [-g|-g0]
+             [--emit-llvm[=PATH]] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE] [--error-format=human|short]
              [--stdlib DIR] [-I DIR]...
       build the `test` blocks into one executable (in a temporary directory)
       and run each test in its own process: FILE tests that module; no
@@ -135,7 +135,9 @@ commands:
       roots and its tests/ directory); the standard library's directory
       tests every std module.  --filter TEXT (repeatable) runs the tests
       whose `module: name` contains TEXT; --exact wants it equal to the
-      name or to `module: name`.  --timeout SECS (default 60, 0 for none)
+      name or to `module: name`.  --no-run builds and links the test
+      executable and runs nothing (needed with a --target this machine
+      cannot run, e.g. `test std --target aarch64-apple-darwin --no-run`).  --timeout SECS (default 60, 0 for none)
       kills a test still running after SECS seconds and reports it FAILED.
       Exit status 0 when every selected test passed, 1 for a failure or
       compile errors
@@ -200,6 +202,9 @@ class CliArgs:
         # and `--exact`.
         self.filters: list[str] = []
         self.exact = False
+        # `--no-run` (phase 6h, decisions D-387): build the test executable
+        # (for any `--target`), run nothing.
+        self.no_run = False
         # `--timeout SECS` (review 5a, decisions D-216): a test still running
         # after it is killed and FAILED; 0 means no limit.
         self.timeout = DEFAULT_TEST_TIMEOUT
@@ -313,10 +318,11 @@ def parse_args(argv: list[str]) -> CliArgs:
         elif a.startswith("--emit-deps="):
             args.emit_deps_path = a[len("--emit-deps="):]
         elif a == "--target":
-            args.target = take_value(argv, i, a)
+            # Surrounding whitespace is stripped once, here (6h review).
+            args.target = take_value(argv, i, a).strip()
             i += 1
         elif a.startswith("--target="):
-            args.target = a[len("--target="):]
+            args.target = a[len("--target="):].strip()
         elif a == "--cpu":
             args.cpu = take_value(argv, i, a)
             i += 1
@@ -384,6 +390,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.filters.append(a[len("--filter="):])
         elif args.command == "test" and a == "--exact":
             args.exact = True
+        elif args.command == "test" and a == "--no-run":
+            args.no_run = True
         elif args.command == "test" and a == "--timeout":
             args.timeout = parse_timeout(take_value(argv, i, a))
             i += 1
@@ -480,8 +488,11 @@ def check_test_args(args: CliArgs) -> None:
         raise UsageError("`--dump-cir` is not valid with `test` (use `check --dump-cir`)")
     if args.emit_deps_path is not None:
         raise UsageError("`--emit-deps` is not valid with `test` (use `build` or `check`)")
-    if args.target is not None:
-        raise UsageError("`--target` is not valid with `test`: the tests run on this machine")
+    if args.target is not None and not args.no_run and not target_runs_here(args.target):
+        raise UsageError(f"`--target {args.target}` needs `--no-run` with `test`: its tests cannot run on this "
+                         "machine (decisions D-387)")
+    if args.no_run and args.variants is not None:
+        raise UsageError("`--no-run` cannot be combined with `--variants`")
     if args.exact and len(args.filters) == 0:
         raise UsageError("`--exact` needs a `--filter TEXT`")
     if len(args.files) > 1:
@@ -491,6 +502,16 @@ def check_test_args(args: CliArgs) -> None:
                                  "tested alone)")
         if args.emit_llvm_path is not None:
             raise UsageError("`--emit-llvm=PATH` needs a single FILE")
+
+
+def target_runs_here(triple: str) -> bool:
+    """``--target`` names the build host's OS (any supported architecture:
+    an aarch64 executable runs on an x86-64 Linux host through qemu-user's
+    binfmt_misc entry), so `test` may run what it builds (D-387)."""
+    from . import targets
+    t = targets.parse_triple(triple)
+    h = targets.parse_triple(targets.host_triple_guess())
+    return t.arch != "" and t.os == h.os
 
 
 def parse_timeout(text: str) -> int:

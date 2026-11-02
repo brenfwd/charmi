@@ -252,6 +252,21 @@ class ClassifyTests(unittest.TestCase):
         s = make_struct("H", [T.F32, T.F32, T.F32])
         abi = cabi.classify([s], s, "aarch64-unknown-linux-gnu")
         self.assertEqual(abi.text(), "{ float, float, float } ([3 x float] alignstack(8))")
+        # Apple's DarwinPCS packs stack arguments: clang omits alignstack.
+        abi = cabi.classify([s], s, "aarch64-apple-darwin")
+        self.assertEqual(abi.text(), "{ float, float, float } ([3 x float])")
+
+    def test_deep_small_aggregate(self):
+        # [1][1]...[1]f32 nested 1..200 levels is one float leaf (4 bytes).
+        for depth in (1, 32, 64, 65, 70, 200):
+            t = T.F32
+            for _ in range(depth):
+                t = T.ArrayType(t, 1)
+            s = make_struct("D", [t])
+            ls = cabi.flat(s)
+            self.assertEqual(len(ls), 1)
+            for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"):
+                cabi.classify([s], s, triple)
 
     def test_large_and_deep_types_are_cheap(self):
         # A 200-field struct is MEMORY after one size lookup; 32 levels of

@@ -57,6 +57,7 @@ import traceback
 
 from . import cir
 from . import phases
+from . import targets
 from .callgraph import DEFAULT_MAIN_STACK
 from .diagnostics import CodegenError, CompileError, Diagnostics, SourceFile, Span, TooManyErrors
 
@@ -103,7 +104,8 @@ class Options:
                  test_files: list[str] | None = None, target_info: object = None):
         self.opt_level = opt_level
         self.debug = debug
-        self.target_triple = target_triple
+        # One stripped spelling reaches D005, LLVM and the linker.
+        self.target_triple = target_triple.strip() if target_triple is not None else None
         self.emit_llvm_path = emit_llvm_path
         self.output = output
         self.check_only = check_only
@@ -249,22 +251,11 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
     return diags.error_count() == before
 
 
-def target_os_supported(triple: str) -> bool:
-    """True when std's OS layer (std/sys.charmi) supports the target triple:
-    Linux only in Phase 5 (decisions D-222); macOS and Windows arrive with
-    Phase 6's cross-platform item."""
-    parts = triple.split("-")
-    i = 1
-    while i < len(parts):
-        if parts[i] == "linux":
-            return True
-        i += 1
-    return False
-
-
 def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> None:
-    """D005 (phase 5b): `std.sys` is in the module graph and the OS of the
-    `--target` (or host) triple is not Linux."""
+    """D005 (phase 5b; phase 6h, decisions D-383): `std.sys` is in the
+    module graph and the `--target` (or host) triple is not one of the
+    supported (arch, OS) pairs (``targets.target_supported``)."""
+    from . import targets
     graph = module_graph_of(scope)
     if graph is None:
         return
@@ -280,11 +271,12 @@ def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> N
             return  # LLVM's host triple is a Linux one: no need to load LLVM (D-285)
         from . import codegen
         t = codegen.host_triple()
-    if target_os_supported(t):
+    if targets.target_supported(t):
         return
-    diags.error("D005", f"the standard library does not support the target `{t}` yet", None,
-                notes=["std's operating-system layer (std.sys, used by std.heap and std.mem's allocators) "
-                       "supports Linux only; macOS and Windows arrive with Phase 6 (decisions D-222)"])
+    diags.error("D005", f"the standard library does not support the target `{t}`", None,
+                notes=["std's operating-system layer (std.sys) supports "
+                       + ", ".join("`" + x + "`" for x in targets.SUPPORTED_TRIPLES)
+                       + "; Windows and x86-64 macOS are not supported in v1 (decisions D-383)"])
 
 
 def module_graph_of(scope: object) -> object:
@@ -904,6 +896,9 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         cmd = linker_command()
         if triple and "clang" in os.path.basename(cmd[0]):
             cmd.append("--target=" + triple)
+        if triple and targets.os_of_triple(triple) == "macos":
+            # Every darwin build targets macOS 11 (phase 6h, decisions D-383).
+            cmd.append("-mmacosx-version-min=" + targets.MACOS_MIN)
         cmd.append(obj_path)
         cmd.append("-o")
         cmd.append(output)
@@ -923,11 +918,37 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
             notes = ["command: " + shlex.join(cmd)]
             if proc.stdout.strip():
                 notes.append("linker output:\n" + proc.stdout.rstrip())
+            hint = cross_link_hint(triple)
+            if hint != "":
+                notes.append(hint)
             diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes)
             return False
         return True
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def cross_link_hint(triple: str | None) -> str:
+    """The note of a failed cross link with the default linker: how to set
+    ``$CC`` for the target (D-386), or "" for a native build or a set
+    ``$CC``."""
+    if not triple or os.environ.get("CC", "").strip() != "":
+        return ""
+    t = targets.parse_triple(triple)
+    host = targets.parse_triple(targets.host_triple_guess())
+    if t.arch == host.arch and t.os == host.os:
+        return ""
+    zig = ""
+    if t.os == "macos" and t.arch == "aarch64":
+        zig = "zig cc -target aarch64-macos"
+    elif t.os == "linux" and t.arch == "aarch64":
+        zig = "zig cc -target aarch64-linux-musl -static"
+    elif t.os == "linux" and t.arch == "x86_64":
+        zig = "zig cc -target x86_64-linux-gnu"
+    if zig == "":
+        return ""
+    return ("a cross build links with the C compiler in `$CC`; for `" + triple + "` set, for example, `CC=\""
+            + zig + "\"`")
 
 
 def run_executable(exe: str, args: list[str]) -> int:

@@ -10,13 +10,20 @@
 // token never causes undefined behaviour -- at worst one spurious event.
 // No async: callbacks and fibers build on this (std.fiber, Phase 6i).
 //
-// The backend (Linux epoll and eventfd) sits behind the private
-// `backend_*` / `waker_*` functions at the end, so Phase 6h adds kqueue
-// without changing a `pub` signature (D-348).
+// The backend sits behind the private `backend_*` / `waker_*` functions at
+// the end (D-348), which pick Linux epoll + eventfd or macOS kqueue +
+// `EVFILT_USER` with `match target.os` (phase 6h, D-384), with no `pub`
+// change.  kqueue differs in three ways a portable program does not see as
+// an error: a handle that is both readable and writable is two events (one
+// per filter); registering a handle twice updates it instead of failing
+// with EEXIST; and a `Waker`'s wake-up is reported once (`EV_CLEAR`), so
+// `reset` has nothing to clear.
 
 import std.io.IoError
 import std.os
 import std.sys
+import std.sys.linux
+import std.sys.macos
 import std.target
 import std.testing
 import std.time.Duration
@@ -65,19 +72,36 @@ pub const Event = struct {
     pub error: bool,
 }
 
-// `struct epoll_event`: packed on x86-64 (12 bytes), naturally aligned on
-// aarch64 (16 bytes).
+// The kernel's event record: `struct epoll_event`, packed on x86-64 (12
+// bytes) and naturally aligned on aarch64 (16 bytes); macOS's `struct
+// kevent` (32 bytes).
 const PackedEpollEvent = @repr(c, packed) struct { events: u32, data: u64 }
 const PlainEpollEvent = @repr(c) struct { events: u32, data: u64 }
 
-fn epoll_event_type() type {
+fn raw_event_type() type {
+    comptime if target.is_macos() { return macos.KEvent }
     comptime if target.is_x86_64() { return PackedEpollEvent }
     PlainEpollEvent
 }
 
-const EpollEvent = epoll_event_type()
+const RawEvent = raw_event_type()
 
-fn empty_event() EpollEvent { EpollEvent { events: 0, data: 0 } }
+fn empty_event() RawEvent {
+    comptime if target.is_macos() {
+        return RawEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }
+    } else {
+        return RawEvent { events: 0, data: 0 }
+    }
+}
+
+// The `Event` of a kernel record.
+fn decode(r: RawEvent) Event {
+    comptime if target.is_macos() {
+        return kq_event_of(r.filter, r.flags, r.fflags, r.udata)
+    } else {
+        return event_of(r.events, r.data)
+    }
+}
 
 /// A buffer of `N` events that `Poller.poll` fills: free, fixed-size, no
 /// allocation.
@@ -89,7 +113,7 @@ pub fn Events(comptime N: usize) type {
         @compile_error("Events holds at most 1048576 events")
     }
     return struct {
-        raw: [N]EpollEvent,
+        raw: [N]RawEvent,
         len: usize,
 
         /// An empty buffer.
@@ -108,7 +132,7 @@ pub fn Events(comptime N: usize) type {
         pub fn get(self: &Self, i: usize) ?Event {
             if i >= self.len { return None }
             let r = match self.raw.get(i) { Some(p) => *p, None => return None }
-            Some(event_of(r.events, r.data))
+            Some(decode(r))
         }
 
         /// The events of the last `poll`, in order.
@@ -133,15 +157,29 @@ pub fn EventIter(comptime N: usize) type {
 fn event_of(bits: u32, data: u64) Event {
     Event {
         token: data,
-        readable: bits & (sys.EPOLLIN | sys.EPOLLPRI | sys.EPOLLRDHUP) != 0,
-        writable: bits & sys.EPOLLOUT != 0,
-        hup: bits & (sys.EPOLLHUP | sys.EPOLLRDHUP) != 0,
-        error: bits & sys.EPOLLERR != 0,
+        readable: bits & (linux.EPOLLIN | linux.EPOLLPRI | linux.EPOLLRDHUP) != 0,
+        writable: bits & linux.EPOLLOUT != 0,
+        hup: bits & (linux.EPOLLHUP | linux.EPOLLRDHUP) != 0,
+        error: bits & linux.EPOLLERR != 0,
+    }
+}
+
+// One kevent: a filter's readiness; `EV_EOF` is a hang-up (with a pending
+// error when `fflags` holds one), `EV_ERROR` an error.  A `Waker`'s
+// `EVFILT_USER` event is readable.
+fn kq_event_of(filter: i16, flags: u16, fflags: u32, udata: usize) Event {
+    let eof = flags & macos.EV_EOF != 0
+    Event {
+        token: udata as u64,
+        readable: filter == macos.EVFILT_READ or filter == macos.EVFILT_USER,
+        writable: filter == macos.EVFILT_WRITE,
+        hup: eof,
+        error: flags & macos.EV_ERROR != 0 or (eof and fflags != 0),
     }
 }
 
 /// The event loop's poller: a linear handle that owns its kernel object
-/// (an epoll descriptor).  It needs no capability: it grants no access to
+/// (an epoll descriptor, or a kqueue on macOS).  It needs no capability: it grants no access to
 /// anything outside the process (D-347).
 pub const Poller = linear struct {
     fd: i32,
@@ -151,7 +189,7 @@ pub const Poller = linear struct {
 
     /// Watches `src` for `interest`; its events carry `token`.  The poller
     /// keeps no loan of `src`.  Registering a handle twice is
-    /// `Err(IoError.Os(EEXIST))`.
+    /// `Err(IoError.Os(EEXIST))` on Linux (macOS updates it).
     pub fn register(
         self: &mut Self,
         comptime S: Source,
@@ -159,7 +197,7 @@ pub const Poller = linear struct {
         token: Token,
         interest: Interest,
     ) IoError!void {
-        backend_ctl(self.fd, sys.EPOLL_CTL_ADD, src.raw_fd(), token, interest)
+        backend_register(self.fd, src.raw_fd(), token, interest)
     }
 
     /// Changes the token and interest of a registered `src`.
@@ -170,12 +208,12 @@ pub const Poller = linear struct {
         token: Token,
         interest: Interest,
     ) IoError!void {
-        backend_ctl(self.fd, sys.EPOLL_CTL_MOD, src.raw_fd(), token, interest)
+        backend_reregister(self.fd, src.raw_fd(), token, interest)
     }
 
     /// Stops watching `src` (closing it also does).
     pub fn deregister(self: &mut Self, comptime S: Source, src: &S) IoError!void {
-        backend_ctl(self.fd, sys.EPOLL_CTL_DEL, src.raw_fd(), 0, Interest { bits: 0 })
+        backend_deregister(self.fd, src.raw_fd())
     }
 
     /// Waits until a watched handle is ready or `timeout` passes (None:
@@ -192,8 +230,8 @@ pub const Poller = linear struct {
         // SAFETY: `buf` is the address of `events.raw`, room for `N` (at
         // least `max`) events, written only by `backend_wait`.
         let n = unsafe {
-            let buf = @bit_cast(*mut u8, &mut events.raw as *mut [N]EpollEvent)
-            backend_wait(self.fd, buf, max, timeout_ms(timeout))
+            let buf = @bit_cast(*mut u8, &mut events.raw as *mut [N]RawEvent)
+            backend_wait(self.fd, buf, max, timeout)
         }?
         events.len = n.min(N)
         Ok(events.len)
@@ -209,35 +247,33 @@ pub const Poller = linear struct {
 /// Wakes a `poll` from another thread (or from a signal-free part of this
 /// one): a linear handle registered on a poller, readable once `wake`
 /// was called and until `reset`.
-// `Sync` (phase 6d): `wake(&self)` is one `write` to the eventfd, safe from
-// any thread.
+// `Sync` (phase 6d): `wake(&self)` is one `write` to the eventfd (one
+// `kevent` call on macOS), safe from any thread.  `fd` is the eventfd the
+// waker owns (Linux) or the poller's kqueue, not owned (macOS, whose user
+// event `ident` is the token).
 pub const Waker = @sync(true) linear struct {
     fd: i32,
+    ident: u64,
 
     /// A waker whose wake-ups `poller` reports with `token`.
     pub fn init(poller: &mut Poller, token: Token) IoError!Waker {
-        let fd = waker_init()?
-        match backend_ctl(poller.fd, sys.EPOLL_CTL_ADD, fd, token, Interest.READABLE) {
-            Ok(_) => Ok(Waker { fd: fd }),
-            Err(e) => {
-                let _ = os.close_fd(fd)
-                Err(e)
-            },
-        }
+        let fd = waker_init(poller.fd, token)?
+        Ok(Waker { fd: fd, ident: token })
     }
 
     /// Makes the waker's token ready (until `reset`).  Takes `&Self`, so a
     /// shared view of the waker can wake from another thread.
-    pub fn wake(self: &Self) IoError!void { waker_wake(self.fd) }
+    pub fn wake(self: &Self) IoError!void { waker_wake(self.fd, self.ident) }
 
     /// Clears the wake-ups seen so far (call it when the token comes up,
-    /// or level triggering reports it again).
+    /// or level triggering reports it again; macOS reports a wake-up once,
+    /// so there it does nothing).
     pub fn reset(self: &mut Self) IoError!void { waker_reset(self.fd) }
 
     /// Closes the waker (the poller forgets it).
     pub fn close(self: Self) void {
-        let Waker { fd } = self
-        let _ = os.close_fd(fd)
+        let Waker { fd, ident } = self
+        waker_close(fd, ident)
     }
 }
 
@@ -254,24 +290,124 @@ fn timeout_ms(t: ?Duration) i32 {
     }
 }
 
-// -- the backend (D-348: Linux epoll; 6h adds kqueue beside it) -----------------
+// -- the backend (D-348; phase 6h, D-384: Linux epoll, macOS kqueue) -------------
 
 fn backend_init() IoError!i32 {
+    match target.os {
+        .Macos => kq_init(),
+        .Linux => epoll_init(),
+        .Windows => epoll_init(),
+    }
+}
+
+fn backend_register(q: i32, fd: i32, token: Token, interest: Interest) IoError!void {
+    match target.os {
+        .Macos => kq_set(q, fd, token, interest, false),
+        .Linux => epoll_ctl_of(q, linux.EPOLL_CTL_ADD, fd, token, interest),
+        .Windows => epoll_ctl_of(q, linux.EPOLL_CTL_ADD, fd, token, interest),
+    }
+}
+
+fn backend_reregister(q: i32, fd: i32, token: Token, interest: Interest) IoError!void {
+    match target.os {
+        .Macos => kq_set(q, fd, token, interest, true),
+        .Linux => epoll_ctl_of(q, linux.EPOLL_CTL_MOD, fd, token, interest),
+        .Windows => epoll_ctl_of(q, linux.EPOLL_CTL_MOD, fd, token, interest),
+    }
+}
+
+fn backend_deregister(q: i32, fd: i32) IoError!void {
+    match target.os {
+        .Macos => kq_set(q, fd, 0, Interest { bits: 0 }, true),
+        .Linux => epoll_ctl_of(q, linux.EPOLL_CTL_DEL, fd, 0, Interest { bits: 0 }),
+        .Windows => epoll_ctl_of(q, linux.EPOLL_CTL_DEL, fd, 0, Interest { bits: 0 }),
+    }
+}
+
+// Waits into `max` kernel records at `evs`; a signal is `Ok(0)`.
+// SAFETY: `evs` points to writable room for `max` `RawEvent`s.
+unsafe fn backend_wait(q: i32, evs: *mut u8, max: i32, timeout: ?Duration) IoError!usize {
+    // SAFETY: the caller's guarantee, passed on.
+    unsafe {
+        match target.os {
+            .Macos => kq_wait(q, evs, max, timeout),
+            .Linux => epoll_wait_of(q, evs, max, timeout_ms(timeout)),
+            .Windows => epoll_wait_of(q, evs, max, timeout_ms(timeout)),
+        }
+    }
+}
+
+// The waker's descriptor: a new eventfd registered on the epoll `q`, or the
+// kqueue `q` itself with a user event `token` added to it.
+fn waker_init(q: i32, token: Token) IoError!i32 {
+    match target.os {
+        .Macos => kq_waker_init(q, token),
+        .Linux => eventfd_waker_init(q, token),
+        .Windows => eventfd_waker_init(q, token),
+    }
+}
+
+fn waker_wake(fd: i32, ident: u64) IoError!void {
+    match target.os {
+        .Macos => kq_change(
+            fd,
+            ident as usize,
+            macos.EVFILT_USER,
+            macos.EV_ADD,
+            macos.NOTE_TRIGGER,
+            ident,
+        ),
+        .Linux => eventfd_wake(fd),
+        .Windows => eventfd_wake(fd),
+    }
+}
+
+fn waker_reset(fd: i32) IoError!void {
+    match target.os {
+        .Macos => Ok({}),
+        .Linux => eventfd_reset(fd),
+        .Windows => eventfd_reset(fd),
+    }
+}
+
+fn waker_close(fd: i32, ident: u64) void {
+    match target.os {
+        .Macos => {
+            let _ = kq_change(fd, ident as usize, macos.EVFILT_USER, macos.EV_DELETE, 0, ident)
+        },
+        .Linux => {
+            let _ = os.close_fd(fd)
+        },
+        .Windows => {
+            let _ = os.close_fd(fd)
+        },
+    }
+}
+
+// -- Linux: epoll and eventfd ------------------------------------------------------
+
+fn epoll_init() IoError!i32 {
     // SAFETY: `epoll_create1` takes no pointers.
-    let fd = unsafe { sys.epoll_create1(sys.EPOLL_CLOEXEC) }
+    let fd = unsafe { linux.epoll_create1(linux.EPOLL_CLOEXEC) }
     if fd < 0 { return Err(os.last_err()) }
     Ok(fd)
 }
 
-fn backend_ctl(epfd: i32, op: i32, fd: i32, token: Token, interest: Interest) IoError!void {
-    var bits: u32 = sys.EPOLLRDHUP
-    if interest.is_readable() { bits = bits | sys.EPOLLIN }
-    if interest.is_writable() { bits = bits | sys.EPOLLOUT }
-    var ev = EpollEvent { events: bits, data: token }
+fn epoll_ctl_of(epfd: i32, op: i32, fd: i32, token: Token, interest: Interest) IoError!void {
+    var bits: u32 = linux.EPOLLRDHUP
+    if interest.is_readable() { bits = bits | linux.EPOLLIN }
+    if interest.is_writable() { bits = bits | linux.EPOLLOUT }
+    var ev = PlainEpollEvent { events: bits, data: token }
+    var pk = PackedEpollEvent { events: bits, data: token }
     loop {
-        // SAFETY: `ev` is a readable and writable `struct epoll_event`.
+        // SAFETY: `ev` / `pk` is a readable and writable `struct
+        // epoll_event` of this architecture's layout.
         let r = unsafe {
-            sys.epoll_ctl(epfd, op, fd, @bit_cast(*mut u8, &mut ev as *mut EpollEvent))
+            if target.is_x86_64() {
+                linux.epoll_ctl(epfd, op, fd, @bit_cast(*mut u8, &mut pk as *mut PackedEpollEvent))
+            } else {
+                linux.epoll_ctl(epfd, op, fd, @bit_cast(*mut u8, &mut ev as *mut PlainEpollEvent))
+            }
         }
         if r == 0 { return Ok({}) }
         let e = sys.errno()
@@ -281,9 +417,9 @@ fn backend_ctl(epfd: i32, op: i32, fd: i32, token: Token, interest: Interest) Io
 
 // `epoll_wait` into `max` events at `evs`; EINTR is `Ok(0)`.
 // SAFETY: `evs` points to writable room for `max` `struct epoll_event`s.
-unsafe fn backend_wait(epfd: i32, evs: *mut u8, max: i32, ms: i32) IoError!usize {
+unsafe fn epoll_wait_of(epfd: i32, evs: *mut u8, max: i32, ms: i32) IoError!usize {
     // SAFETY: the caller's guarantee (see above).
-    let r = unsafe { sys.epoll_wait(epfd, evs, max, ms) }
+    let r = unsafe { linux.epoll_wait(epfd, evs, max, ms) }
     if r < 0 {
         let e = sys.errno()
         if e == sys.EINTR { return Ok(0) }
@@ -292,14 +428,20 @@ unsafe fn backend_wait(epfd: i32, evs: *mut u8, max: i32, ms: i32) IoError!usize
     Ok(usize.try_from(r) ?? 0)
 }
 
-fn waker_init() IoError!i32 {
+fn eventfd_waker_init(epfd: i32, token: Token) IoError!i32 {
     // SAFETY: `eventfd` takes no pointers.
-    let fd = unsafe { sys.eventfd(0, sys.EFD_CLOEXEC | sys.EFD_NONBLOCK) }
+    let fd = unsafe { linux.eventfd(0, linux.EFD_CLOEXEC | linux.EFD_NONBLOCK) }
     if fd < 0 { return Err(os.last_err()) }
-    Ok(fd)
+    match epoll_ctl_of(epfd, linux.EPOLL_CTL_ADD, fd, token, Interest.READABLE) {
+        Ok(_) => Ok(fd),
+        Err(e) => {
+            let _ = os.close_fd(fd)
+            Err(e)
+        },
+    }
 }
 
-fn waker_wake(fd: i32) IoError!void {
+fn eventfd_wake(fd: i32) IoError!void {
     let one: [8]u8 = [1, 0, 0, 0, 0, 0, 0, 0]
     match os.write_fd(fd, &one) {
         Ok(_) => Ok({}),
@@ -309,7 +451,7 @@ fn waker_wake(fd: i32) IoError!void {
     }
 }
 
-fn waker_reset(fd: i32) IoError!void {
+fn eventfd_reset(fd: i32) IoError!void {
     var buf: [8]u8 = [0u8] ** 8
     match os.read_fd(fd, &mut buf) {
         Ok(_) => Ok({}),
@@ -318,14 +460,153 @@ fn waker_reset(fd: i32) IoError!void {
     }
 }
 
+// -- macOS: kqueue (D-348's facts) -------------------------------------------------
+
+fn kq_init() IoError!i32 {
+    // SAFETY: `kqueue` takes no pointers (its descriptor is not inherited
+    // by a child, so it needs no close-on-exec flag).
+    let fd = unsafe { macos.kqueue() }
+    if fd < 0 { return Err(os.last_err()) }
+    Ok(fd)
+}
+
+fn zero_kevent() macos.KEvent {
+    macos.KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }
+}
+
+// One change to the kqueue `kq`, with `EV_RECEIPT` so its own error comes
+// back in the result record instead of as a pending event.
+fn kq_change(kq: i32, ident: usize, filter: i16, flags: u16, fflags: u32, udata: u64) IoError!void {
+    let ch = macos.KEvent {
+        ident: ident,
+        filter: filter,
+        flags: flags | macos.EV_RECEIPT,
+        fflags: fflags,
+        data: 0,
+        udata: udata as usize,
+    }
+    var out = zero_kevent()
+    loop {
+        // SAFETY: `ch` is one readable `struct kevent`, `out` one writable.
+        let r = unsafe {
+            macos.kevent(
+                kq,
+                @bit_cast(*u8, &ch as *macos.KEvent),
+                1,
+                @bit_cast(*mut u8, &mut out as *mut macos.KEvent),
+                1,
+                None,
+            )
+        }
+        if r < 0 {
+            let e = sys.errno()
+            if e == sys.EINTR { continue }
+            return Err(os.err(e))
+        }
+        if r >= 1 and out.flags & macos.EV_ERROR != 0 and out.data != 0 {
+            return Err(os.err(i32.try_from(out.data) ?? sys.EINVAL))
+        }
+        return Ok({})
+    }
+}
+
+// Adds the filters `interest` wants and, when `delete_others`, deletes the
+// ones it does not (a filter that was not there, ENOENT, is no error).
+fn kq_set(kq: i32, fd: i32, token: Token, interest: Interest, delete_others: bool) IoError!void {
+    let ident = usize.try_from(fd) ?? return Err(IoError.Os(sys.EINVAL))
+    if interest.is_readable() {
+        kq_change(kq, ident, macos.EVFILT_READ, macos.EV_ADD, 0, token)?
+    } else if delete_others {
+        kq_delete(kq, ident, macos.EVFILT_READ)?
+    }
+    if interest.is_writable() {
+        match kq_change(kq, ident, macos.EVFILT_WRITE, macos.EV_ADD, 0, token) {
+            Ok(_) => {},
+            Err(e) => {
+                if interest.is_readable() and not delete_others {
+                    let _ = kq_delete(kq, ident, macos.EVFILT_READ)
+                }
+                return Err(e)
+            },
+        }
+    } else if delete_others {
+        kq_delete(kq, ident, macos.EVFILT_WRITE)?
+    }
+    Ok({})
+}
+
+fn kq_delete(kq: i32, ident: usize, filter: i16) IoError!void {
+    match kq_change(kq, ident, filter, macos.EV_DELETE, 0, 0) {
+        Ok(_) => Ok({}),
+        Err(IoError.Os(e)) => {
+            if e == sys.ENOENT { return Ok({}) }
+            Err(IoError.Os(e))
+        },
+        Err(e) => Err(e),
+    }
+}
+
+// `kevent` into `max` records at `evs`, waiting at most `timeout` (None:
+// forever); EINTR is `Ok(0)`.
+// SAFETY: `evs` points to writable room for `max` `struct kevent`s.
+unsafe fn kq_wait(kq: i32, evs: *mut u8, max: i32, timeout: ?Duration) IoError!usize {
+    var ts: [2]i64 = [0, 0]
+    var forever = true
+    match timeout {
+        Some(d) => {
+            forever = false
+            ts[0] = i64.try_from(d.secs()) ?? i64.MAX
+            ts[1] = d.subsec_nanos() as i64
+        },
+        None => {},
+    }
+    // SAFETY: the caller's guarantee; no changes are passed (`evs` is not
+    // read with a count of 0) and `ts` is a valid timespec.
+    let r = unsafe {
+        if forever {
+            macos.kevent(kq, evs as *u8, 0, evs, max, None)
+        } else {
+            macos.kevent(kq, evs as *u8, 0, evs, max, Some(@bit_cast(*i64, &ts as *[2]i64)))
+        }
+    }
+    if r < 0 {
+        let e = sys.errno()
+        if e == sys.EINTR { return Ok(0) }
+        return Err(os.err(e))
+    }
+    Ok(usize.try_from(r) ?? 0)
+}
+
+// The waker's user event: added with `EV_CLEAR`, so each trigger is
+// reported once; its descriptor is the kqueue's (not owned).
+fn kq_waker_init(kq: i32, token: Token) IoError!i32 {
+    let ident = usize.try_from(token) ?? return Err(IoError.Os(sys.EINVAL))
+    kq_change(kq, ident, macos.EVFILT_USER, macos.EV_ADD | macos.EV_CLEAR, 0, token)?
+    Ok(kq)
+}
+
 // -- tests ----------------------------------------------------------------------
 
-test "epoll_event has the kernel's layout" {
-    if target.is_x86_64() {
-        testing.expect(EpollEvent.size == 12)?
+test "the event record has the kernel's layout" {
+    testing.expect(PackedEpollEvent.size == 12 and PlainEpollEvent.size == 16)?
+    if target.is_macos() {
+        testing.expect(RawEvent.size == 32)?
+    } else if target.is_x86_64() {
+        testing.expect(RawEvent.size == 12)?
     } else {
-        testing.expect(EpollEvent.size == 16)?
+        testing.expect(RawEvent.size == 16)?
     }
+}
+
+test "kevent records decode per filter" {
+    let r = kq_event_of(macos.EVFILT_READ, macos.EV_EOF, 0, 9)
+    let w = kq_event_of(macos.EVFILT_WRITE, 0, 0, 3)
+    let u = kq_event_of(macos.EVFILT_USER, macos.EV_CLEAR, 0, 7)
+    testing.expect(r.readable and r.hup and not r.writable and not r.error and r.token == 9)?
+    testing.expect(w.writable and not w.readable and w.token == 3)?
+    testing.expect(u.readable and u.token == 7)?
+    let e = kq_event_of(macos.EVFILT_READ, macos.EV_EOF, 54, 1)
+    testing.expect(e.error and e.hup)?
 }
 
 test "a waker wakes a poll" {

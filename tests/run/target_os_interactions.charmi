@@ -1,0 +1,179 @@
+// Phase 6h (decisions D-383..D-385): per-OS code in user programs, with the
+// earlier features.  `comptime if` on `target.os` whose untaken side names
+// a module that exists (std.net: name-resolved, D-208) and calls an extern
+// only macOS has (`__error`: never lowered, so never linked); a macro that
+// expands per target; a generic matching on `TargetOs` at comptime; a
+// linear `File` consumed once on each OS's path, with `errdefer` on the
+// per-OS error path; a `dyn io.Writer` over the file; a failed thread spawn
+// handing its closure back inside a per-OS branch; an exhaustive `match` on
+// `ErrorKind` (the errno numbers are per OS, the kinds are not).  The same
+// file builds unchanged for `aarch64-apple-darwin` (tests/unit/test_cross.py
+// links every run test for it).
+// expect-output:
+// os linux, arch known, macos_min 0
+// macro says linux
+// generic: linux / macos / windows
+// wrote 5 bytes through dyn
+// kind NotFound
+// spawn refused, closure back: 42
+// done
+
+import std.fs.File
+import std.fs.Fs
+import std.heap
+import std.io
+import std.io.ErrorKind
+import std.io.IoError
+import std.net
+import std.target
+import std.thread
+
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+    fn __error() *mut i32
+}
+
+fn os_tokens() Tokens {
+    comptime if target.is_macos() {
+        return quote { "macos" }
+    } else {
+        return quote { "linux" }
+    }
+}
+
+fn name_of(comptime os: TargetOs) []u8 {
+    match os {
+        .Linux => "linux",
+        .Macos => "macos",
+        .Windows => "windows",
+    }
+}
+
+fn last_errno() i32 {
+    comptime if target.is_macos() {
+        // Only macOS has `__error`; on Linux this is never lowered.
+        return unsafe { __error().read() }
+    } else {
+        return 0
+    }
+}
+
+fn mac_only_names_net() u16 {
+    comptime if target.is_macos() {
+        let a = net.SocketAddr.parse("127.0.0.1:80") ?? return 0
+        return a.port()
+    } else {
+        return 0
+    }
+}
+
+fn emit(w: dyn io.Writer, s: []u8) IoError!usize {
+    w.write_all(s)?
+    Ok(s.len)
+}
+
+// The file is consumed exactly once on whichever path this target takes.
+fn write_file(fs: &Fs, path: []u8) IoError!usize {
+    var f = File.create(fs, path)?
+    errdefer f.close()
+    var n: usize = 0
+    comptime if target.is_macos() {
+        n = emit(dyn io.Writer(&mut f), "macos")?
+        f.sync()?
+        f.close()?
+    } else {
+        n = emit(dyn io.Writer(&mut f), "linux")?
+        f.close()?
+    }
+    Ok(n)
+}
+
+fn kind_name(k: ErrorKind) []u8 {
+    match k {
+        ErrorKind.NotFound => "NotFound",
+        ErrorKind.PermissionDenied => "PermissionDenied",
+        ErrorKind.AlreadyExists => "AlreadyExists",
+        ErrorKind.IsDirectory => "IsDirectory",
+        ErrorKind.NotDirectory => "NotDirectory",
+        ErrorKind.DirectoryNotEmpty => "DirectoryNotEmpty",
+        ErrorKind.NameTooLong => "NameTooLong",
+        ErrorKind.InvalidInput => "InvalidInput",
+        ErrorKind.NoSpace => "NoSpace",
+        ErrorKind.TooManyOpenFiles => "TooManyOpenFiles",
+        ErrorKind.ReadOnlyFilesystem => "ReadOnlyFilesystem",
+        ErrorKind.Busy => "Busy",
+        ErrorKind.CrossDevice => "CrossDevice",
+        ErrorKind.OutOfMemory => "OutOfMemory",
+        ErrorKind.BrokenPipe => "BrokenPipe",
+        ErrorKind.WouldBlock => "WouldBlock",
+        ErrorKind.EndOfStream => "EndOfStream",
+        ErrorKind.Short => "Short",
+        ErrorKind.Interrupted => "Interrupted",
+        ErrorKind.ConnectionRefused => "ConnectionRefused",
+        ErrorKind.ConnectionReset => "ConnectionReset",
+        ErrorKind.AddrInUse => "AddrInUse",
+        ErrorKind.AddrNotAvailable => "AddrNotAvailable",
+        ErrorKind.NotConnected => "NotConnected",
+        ErrorKind.TimedOut => "TimedOut",
+        ErrorKind.Other => "Other",
+    }
+}
+
+// An allocator too small for the thread's packet: the spawn fails and
+// hands the closure back (spec 4.7) on whichever OS's path is taken.
+fn try_spawn() u32 {
+    var small: [8]u8 = [0u8] ** 8
+    let fb = heap.FixedBuffer.init(&mut small)
+    let secret: u32 = 42
+    comptime if target.is_macos() {
+        match thread.spawn(fb.allocator(), 64 * 1024, fn |secret| () u32 { secret }) {
+            Ok(h) => { return h.join() +% 1000 },
+            Err((_, f)) => { return f() },
+        }
+    } else {
+        match thread.spawn(fb.allocator(), 64 * 1024, fn |secret| () u32 { secret }) {
+            Ok(h) => { return h.join() +% 1000 },
+            Err((_, f)) => { return f() },
+        }
+    }
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let known = match target.arch { .X86_64 => true, .Aarch64 => true }
+    unsafe {
+        printf(
+            "os %s, arch %s, macos_min %u\n".ptr,
+            name_of(target.os).ptr,
+            if known { "known".ptr } else { "?".ptr },
+            target.macos_min,
+        )
+    }
+    let said: []u8 = os_tokens()
+    unsafe { printf("macro says %.*s\n".ptr, said.len.truncate(i32), said.ptr) }
+    unsafe {
+        printf(
+            "generic: %s / %s / %s\n".ptr,
+            name_of(.Linux).ptr,
+            name_of(.Macos).ptr,
+            name_of(.Windows).ptr,
+        )
+    }
+    let _ = last_errno()
+    let _ = mac_only_names_net()
+    let n = write_file(env.fs(), "/tmp/charmi-6h-interactions.txt")?
+    unsafe { printf("wrote %zu bytes through dyn\n".ptr, n) }
+    match File.open(env.fs(), "/nonexistent/charmi-6h") {
+        Ok(f) => { f.close()? },
+        Err(e) => {
+            let k = kind_name(e.kind())
+            unsafe { printf("kind %.*s\n".ptr, k.len.truncate(i32), k.ptr) }
+        },
+    }
+    let got = try_spawn()
+    unsafe { printf("spawn refused, closure back: %u\n".ptr, got) }
+    env.fs().remove_file("/tmp/charmi-6h-interactions.txt")?
+    unsafe { printf("done\n".ptr) }
+    env.finish()
+    Ok({})
+}

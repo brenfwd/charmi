@@ -317,7 +317,8 @@ def test_target(args: "CliArgs", t: Target) -> int:
 
 def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str | None) -> driver.Options:
     opts = driver.Options(
-        opt_level=args.opt_level, emit_llvm_path=emit_path, output=output, stdlib=args.stdlib,
+        opt_level=args.opt_level, target_triple=args.target, emit_llvm_path=emit_path, output=output,
+        stdlib=args.stdlib,
         debug=args.debug, search_paths=args.search_paths, manifest=t.manifest, entry_main=t.entry_main,
         main_stack=args.main_stack, tests=True, test_runner=True, test_scope=t.scope, test_files=t.files,
         target_info=args.target_info,
@@ -370,6 +371,12 @@ def run_built(args: "CliArgs", res: driver.Result, diags: Diagnostics) -> int:
         return status
     if not res.ok or res.exe_path is None or res.hprog is None:
         return 2
+    if args.no_run:
+        # `--no-run` (phase 6h, D-387): built and linked, nothing run.
+        n = len(res.hprog.tests)
+        sys.stdout.write(f"built {n} test{'' if n == 1 else 's'} (not run: --no-run)\n")
+        sys.stdout.flush()
+        return 0
     lines: list[tuple[str, TestResult | None]] = []
     failures: list[tuple[str, TestResult]] = []
     filtered = 0

@@ -128,6 +128,9 @@ class Server:
         # client's dynamic registration of file watchers, and the embedded
         # files already watched.
         self.embed_cache = AN.new_file_cache()
+        # `initializationOptions.target` (phase 6h, decisions D-389): the
+        # triple documents are checked for; None: the host's.
+        self.target: str | None = None
         self.watch_dynamic = False
         self.watch_relative = False
         self.watched: set[str] = set()
@@ -377,6 +380,9 @@ class Server:
         if (isinstance(delay, (int, float)) and not isinstance(delay, bool)
                 and math.isfinite(delay) and delay >= 0):
             self.delay = min(float(delay), MAX_DELAY_MS) / 1000.0
+        tgt = opts.get("target")
+        if isinstance(tgt, str) and tgt.strip() != "" and len(tgt) < 200:
+            self.target = tgt.strip()
         self.trace = str(params.get("trace") or "off")
         self.client_info = _obj(params.get("clientInfo"))
         root = params.get("rootUri")
@@ -626,7 +632,7 @@ class Server:
         doc = st.doc
         self.analysis_runs += 1
         try:
-            a = AN.analyze(doc.path, doc.text, doc.version, self.overlay_for(uri), self.embed_cache)
+            a = AN.analyze(doc.path, doc.text, doc.version, self.overlay_for(uri), self.embed_cache, self.target)
         except Exception as exc:  # analyze() guards every stage; this is a last resort
             tb = traceback.format_exc(limit=-50)
             a = AN.Analysis(doc.path, doc.text, doc.version)
@@ -760,7 +766,7 @@ class Server:
         except (OSError, UnicodeDecodeError):
             return None
         try:
-            a = AN.analyze(path, text, None, self.overlay_for(""))
+            a = AN.analyze(path, text, None, self.overlay_for(""), None, self.target)
             return build_index(a)
         except Exception:
             self.log("references: cannot index " + path + ":\n" + traceback.format_exc(limit=-20), 2)

@@ -392,7 +392,7 @@ class CliTests(unittest.TestCase):
     def test_usage_errors(self):
         path = self.write("u.charmi", 'test "u" {}\n')
         for argv in (["test", path, "-o", "x"], ["test", path, "--nope"], ["test", self.tmp],
-                     ["test", path, "--exact"], ["test", path, "--target", "x86_64-linux-gnu"],
+                     ["test", path, "--exact"], ["test", path, "--target", "aarch64-apple-darwin"],
                      ["test", path, "--timeout", "x"], ["test", path, "--timeout=-1"], ["test", path, "--timeout"]):
             proc = run_cli(argv)
             self.assertEqual(proc.returncode, 2, argv)

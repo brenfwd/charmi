@@ -27,6 +27,7 @@ import tempfile
 import time
 import unittest
 
+from charmi0 import project
 from charmi0 import reflect as RF
 from charmi0 import types as T
 from tests.procs import performance  # noqa: E402
@@ -262,17 +263,17 @@ class FixerTests(unittest.TestCase):
 
 class SeamTests(unittest.TestCase):
     def test_futex_behind_one_pair(self):
+        # Phase 6h (D-384): the pair's Linux body is in std/sys/linux.charmi,
+        # its macOS body (`__ulock_*`) in std/sys/macos.charmi.
         std = os.path.join(REPO, "std")
         users = []
-        for name in sorted(os.listdir(std)):
-            if not name.endswith(".charmi"):
-                continue
-            with open(os.path.join(std, name), encoding="utf-8") as f:
+        for name in project.module_files_under(std):
+            with open(name, encoding="utf-8") as f:
                 text = f.read()
-            if "FUTEX_WAIT" in text or "FUTEX_WAKE" in text or "sys_futex()" in text:
-                users.append(name)
-        self.assertEqual(users, ["sys.charmi"])
-        with open(os.path.join(std, "sys.charmi"), encoding="utf-8") as f:
+            if "FUTEX_WAIT" in text or "FUTEX_WAKE" in text or "sys_futex()" in text or "__ulock" in text:
+                users.append(os.path.relpath(name, std))
+        self.assertEqual(sorted(users), ["sys/linux.charmi", "sys/macos.charmi"])
+        with open(os.path.join(std, "sys", "linux.charmi"), encoding="utf-8") as f:
             sys_text = f.read()
         self.assertEqual(len(re.findall(r"syscall\(\s*sys_futex\(\)", sys_text)), 2)
 

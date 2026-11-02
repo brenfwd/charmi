@@ -1,7 +1,8 @@
 // std.os: the `IoError`-reporting layer over std.sys (phase 5f, decisions
 // D-256).  Every item is `pub(package)`: std.io, std.fs, std.process and
-// std.env reach the OS through it, user code gets N007.  Linux only, like
-// std.sys (D005 elsewhere).
+// std.env reach the OS through it, user code gets N007.  It is the same on
+// Linux and macOS: what differs (errno numbers, `stat`, `getentropy`) sits
+// behind std.sys's facade (phase 6h, D-384).
 //
 // Rules: every call retries on EINTR except `close`, whose fd Linux releases
 // whatever it returns, so std never returns `IoError.Interrupted`; every
@@ -10,7 +11,8 @@
 // caller's stack (`with_cpath`), with no allocation.  `err` maps an errno
 // to an `IoError` -- EPIPE is `BrokenPipe`, EAGAIN `WouldBlock`, every
 // other errno `Os(errno)` -- and `errno_kind` to the portable `ErrorKind`
-// (both tables are Linux's; macOS gets its own in Phase 6).
+// (both tables name std.sys's per-OS errno constants, so each OS gets its
+// own numbers).
 
 import std.io.ErrorKind
 import std.io.IoError
@@ -29,7 +31,7 @@ pub(package) fn err(e: i32) IoError {
 /// The `IoError` of the current errno.
 pub(package) fn last_err() IoError { err(sys.errno()) }
 
-/// The portable kind of an errno (Linux's table, D-256).
+/// The portable kind of an errno (D-256; the numbers are the target OS's).
 pub(package) fn errno_kind(e: i32) ErrorKind {
     if e == sys.ENOENT { return ErrorKind.NotFound }
     if e == sys.EACCES or e == sys.EPERM { return ErrorKind.PermissionDenied }
@@ -125,15 +127,17 @@ pub(package) fn write_all_fd(fd: i32, buf: []u8) IoError!void {
     Ok({})
 }
 
-/// `getrandom(2)` into `buf` with flags 0 (the urandom pool, blocking
-/// until it is seeded), retried on EINTR (phase 6f, decisions D-369):
-/// a non-empty `buf` gives between 1 and `buf.len` bytes, zero progress
-/// is `Err(IoError.Short)`, a kernel without the call `Os(ENOSYS)`.
+/// OS random bytes into `buf` (Linux `getrandom(2)` with flags 0, the
+/// urandom pool, blocking until it is seeded; macOS `getentropy`, at most
+/// 256 bytes per call), retried on EINTR (phase 6f, decisions D-369; 6h,
+/// D-384): a non-empty `buf` gives between 1 and `buf.len` bytes, zero
+/// progress is `Err(IoError.Short)`, a kernel without the call
+/// `Os(ENOSYS)`.
 pub(package) fn getrandom_into(buf: []mut u8) IoError!usize {
     if buf.len == 0 { return Ok(0) }
     loop {
         // SAFETY: `buf.ptr` points to `buf.len` writable bytes.
-        let n = unsafe { sys.getrandom(buf.ptr, buf.len, 0) }
+        let n = unsafe { sys.random_bytes(buf.ptr, buf.len) }
         if n < 0 {
             let e = sys.errno()
             if e == sys.EINTR { continue }
@@ -197,7 +201,8 @@ pub(package) fn open_path(path: []u8, flags: i32, mode: u32) IoError!i32 {
     }
 }
 
-/// `close(2)`: never retried (Linux releases the fd whatever it returns).
+/// `close(2)`: never retried (Linux and macOS release the fd whatever it
+/// returns).
 pub(package) fn close_fd(fd: i32) IoError!void {
     // SAFETY: closing a descriptor the caller owns and no longer uses.
     let r = unsafe { sys.close(fd) }
@@ -253,22 +258,17 @@ pub(package) fn rename_path(from: []u8, to: []u8) IoError!void {
     }
 }
 
-/// `statx` of `path` (or of `fd` when `path` is empty and `fd >= 0`) into
-/// `out`, a zeroed `[STATX_SIZE]u8`.
-pub(package) fn statx_into(fd: i32, path: []u8, out: []mut u8) IoError!void {
-    if out.len < sys.STATX_SIZE { return Err(IoError.Os(sys.EINVAL)) }
+/// The metadata of `path` (or of `fd` when `path` is empty and `fd >= 0`)
+/// into `out`, a zeroed `[STAT_BUF_SIZE]u8` (Linux `statx`, macOS `stat` /
+/// `fstat`; std.sys's `STAT_*_AT` offsets read it).
+pub(package) fn stat_into(fd: i32, path: []u8, out: []mut u8) IoError!void {
+    if out.len < sys.STAT_BUF_SIZE { return Err(IoError.Os(sys.EINVAL)) }
     var cbuf: [4096]u8 = [0u8] ** 4096
     let p = with_cpath(path, &mut cbuf)?
-    var dirfd = sys.AT_FDCWD
-    var flags: i32 = 0
-    if fd >= 0 {
-        dirfd = fd
-        flags = sys.AT_EMPTY_PATH
-    }
     loop {
-        // SAFETY: `p` is a NUL-terminated path and `out` holds the 256
-        // bytes of a `struct statx`.
-        let r = unsafe { sys.statx(dirfd, p, flags, sys.STATX_BASIC_STATS, out.ptr) }
+        // SAFETY: `p` is a NUL-terminated path and `out` holds at least
+        // STAT_BUF_SIZE writable bytes.
+        let r = unsafe { sys.stat_raw(fd, p, out.ptr) }
         if r < 0 {
             let e = sys.errno()
             if e == sys.EINTR { continue }
@@ -282,6 +282,7 @@ test "err maps every errno" {
     testing.expect(match err(sys.EPIPE) { IoError.BrokenPipe => true, _ => false })?
     testing.expect(match err(sys.EAGAIN) { IoError.WouldBlock => true, _ => false })?
     testing.expect(match err(sys.ENOENT) { IoError.Os(2) => true, _ => false })?
+    testing.expect(match err(sys.ENOTEMPTY) { IoError.Os(e) => e == sys.ENOTEMPTY, _ => false })?
     testing.expect(match err(9999) { IoError.Os(9999) => true, _ => false })?
 }
 
@@ -303,7 +304,12 @@ test "with_cpath: NUL-terminated, too long, interior NUL" {
         match with_cpath("a\x00b", &mut buf) { Err(IoError.Os(22)) => true, _ => false },
     )?
     let long: [4096]u8 = [b'x'] ** 4096
-    testing.expect(match with_cpath(&long, &mut buf) { Err(IoError.Os(36)) => true, _ => false })?
+    testing.expect(
+        match with_cpath(&long, &mut buf) {
+            Err(IoError.Os(e)) => e == sys.ENAMETOOLONG,
+            _ => false,
+        },
+    )?
     let fits = long.slice(0, 4095) ?? return Err(testing.fail("slice"))
     testing.expect(with_cpath(fits, &mut buf).is_ok())?
 }

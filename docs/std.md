@@ -415,3 +415,40 @@ doc.deinit()                                                       // after the 
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
   Types of unbounded depth are modelled with `Document` itself.
 
+## Portability (phase 6h)
+
+std is one API on its three targets: x86-64 Linux, aarch64 Linux and aarch64
+macOS (11 or later).  `std.fs`, `std.io`, `std.process`, `std.time`, `std.net`,
+`std.event`, `std.thread`, `std.sync` and `std.crypto.random` keep every path and
+signature; what differs per OS lives in std's private OS layer (std.sys and its
+`linux` / `macos` modules) and is chosen at compile time from `--target` (else
+the host).  The differences a program can notice:
+
+* Errno numbers differ (`IoError.Os(n)` holds the OS's own number); match on
+  `e.kind()` (`ErrorKind`), which is the same everywhere.
+* `File.sync` on macOS is `F_FULLFSYNC` (data on the medium, not in the drive's
+  cache): slower and stronger than Linux's `fsync`.
+* `std.event` on macOS (kqueue) reports a handle that is both readable and
+  writable as two events, updates a handle registered twice instead of failing
+  with `EEXIST`, and reports a `Waker`'s wake-up once (`reset` has nothing to do).
+* Page sizes differ (4 KiB, up to 64 KiB, 16 KiB): thread stacks are rounded up
+  to them.
+* OpenSSL (`std.crypto.aes`, `std.crypto.rsa`) links `-lcrypto` everywhere; on a
+  Mac with Homebrew pass `--link-arg -L$(brew --prefix openssl@3)/lib` (or put it
+  in `[build] link_args`).
+
+Per-OS code of your own is `match target.os` or `comptime if target.is_macos()`
+(std.target, `is_linux` / `is_macos` / `is_windows`, `macos_min`): only the
+branch the target takes is compiled and checked, so a resource leaked on one
+OS's path is an error when building for that OS.  To build for a Mac from
+Linux, link through `zig cc`:
+
+```
+CC="zig cc -target aarch64-macos" charmi0 build app.charmi --target aarch64-apple-darwin
+CC="zig cc -target aarch64-linux-musl -static" charmi0 build app.charmi --target aarch64-unknown-linux-gnu
+charmi0 test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
+```
+
+macOS builds are checked here at the IR, object and link level and against the
+SDK's headers, but have not yet run on a Mac: `tools/target_smoke.sh` runs the
+test corpus, the examples and std's tests natively (decisions D-386).

@@ -5,9 +5,11 @@
 #                      tests/run + tests/reject + tests/test corpus at -O0,
 #                      every run/test case again at -O2, -Os, -g, -O2 -g and
 #                      -Os -g, tests/unit, the standard library's tests at
-#                      -O0 and at -O2 -g, the examples, then the tooling
-#                      tests (language server, VS Code extension); after
-#                      all of those, the serial performance stage.
+#                      -O0 and at -O2 -g, the examples, the run programs
+#                      cross-linked for aarch64 Linux / macOS (and run
+#                      under qemu-user when it is installed), then the
+#                      tooling tests (language server, VS Code extension);
+#                      after all of those, the serial performance stage.
 #   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
 #                      the corpus at -O0, tests/unit without the corpus-wide
 #                      and performance tests (tests/procs.py's `corpus_wide`
@@ -163,8 +165,13 @@ else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
     # (decisions D-098); from the same front end as that build.
-    start corpus "corpus + variants + unit" env CHARMI_PERF=skip \
+    start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip \
         uv run --group bindgen python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
+    # Phase 6h (decisions D-386): every run program linked for aarch64 Linux
+    # and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
+    # qemu-user (each part skipped, saying so, when its tool is missing).
+    start cross "cross (aarch64 Linux + macOS)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$quarter}" \
+        uv run python -m unittest tests.unit.test_cross.CorpusTests
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     start std "std -O0" uv run charmi0 test std
     start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g

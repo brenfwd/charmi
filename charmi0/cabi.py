@@ -22,7 +22,7 @@ the boundary, as clang lowers the same C signature to LLVM IR:
   callee on Linux, by the caller on Apple's arm64): a homogeneous float
   aggregate (1 to 4
   ``f32`` or 1 to 4 ``f64``, nested structs, unions and arrays included,
-  no padding) is ``[n x float]`` / ``[n x double]`` with ``alignstack(8)``
+  no padding) is ``[n x float]`` / ``[n x double]`` with ``alignstack(8)`` (none on macOS)
   (a result: a struct of n floats); any other aggregate of at most 16 bytes
   is ``i64`` / ``[2 x i64]`` (``ptr`` / ``[2 x ptr]`` when it holds only
   pointers; ``i128`` when 16-aligned), a result of at most 8 bytes the
@@ -32,7 +32,8 @@ the boundary, as clang lowers the same C signature to LLVM IR:
 The classifier walks the type's fields at their offsets (``types.
 struct_layout_info``) only up to 16 bytes, so a large aggregate costs one
 size lookup; the walk is bounded by the layout (no cycle is possible by
-value) and still asserts its depth.  Verified against clang 21 for both
+value) and uses an explicit work list, so nesting depth never reaches the
+Python stack.  Verified against clang 21 for both
 triples by tests/unit/test_cabi.py.
 """
 
@@ -45,11 +46,6 @@ NO_CLASS = 0
 INTEGER = 1
 SSE = 2
 MEMORY = 3
-
-# A deeper nesting of aggregates than any 16-byte value can have (each
-# level of a non-empty aggregate is at least a byte).
-MAX_DEPTH = 64
-
 
 class CType:
     """An LLVM type in a C signature: ``kind`` "int" (``bits``), "ptr",
@@ -229,26 +225,7 @@ class Leaf:
         self.kind = kind
 
 
-def leaves(t: T.Type, base: int, out: list[Leaf], depth: int) -> None:
-    """The scalars of ``t`` placed at ``base`` (``t`` is at most 16 bytes)."""
-    assert depth < MAX_DEPTH, "aggregate nesting deeper than its size allows"
-    if isinstance(t, T.StructType):
-        info = T.struct_layout_info(t)
-        k = 0
-        while k < len(t.fields):
-            off = 0
-            if k < len(info.offsets):
-                off = info.offsets[k]
-            leaves(t.fields[k].ty, base + off, out, depth + 1)
-            k += 1
-        return
-    if isinstance(t, T.ArrayType):
-        es = T.size_of(t.elem)
-        i = 0
-        while i < t.length:
-            leaves(t.elem, base + i * es, out, depth + 1)
-            i += 1
-        return
+def leaf_of(t: T.Type, base: int) -> Leaf:
     lay = T.layout_of(t)
     if isinstance(t, T.FloatType):
         kind = "float" if t.bits == 32 else "double"
@@ -258,12 +235,44 @@ def leaves(t: T.Type, base: int, out: list[Leaf], depth: int) -> None:
         kind = "ptr"
     else:
         kind = "int"
-    out.append(Leaf(base, lay.size, lay.align, kind))
+    return Leaf(base, lay.size, lay.align, kind)
 
 
 def flat(t: T.Type) -> list[Leaf]:
+    """The scalars of ``t`` (at most 32 bytes) in field order.  The walk
+    uses an explicit work list, so a deeply nested small aggregate
+    (``[1][1]...[1]f32``) costs its depth and never the Python stack;
+    zero-sized members hold no scalars and are skipped."""
     out: list[Leaf] = []
-    leaves(t, 0, out, 0)
+    work_ty: list[T.Type] = [t]
+    work_base: list[int] = [0]
+    while len(work_ty) > 0:
+        cur = work_ty.pop()
+        base = work_base.pop()
+        if isinstance(cur, T.StructType):
+            info = T.struct_layout_info(cur)
+            k = len(cur.fields) - 1
+            while k >= 0:
+                fty = cur.fields[k].ty
+                if T.size_of(fty) > 0:
+                    off = 0
+                    if k < len(info.offsets):
+                        off = info.offsets[k]
+                    work_ty.append(fty)
+                    work_base.append(base + off)
+                k -= 1
+            continue
+        if isinstance(cur, T.ArrayType):
+            es = T.size_of(cur.elem)
+            if es <= 0:
+                continue
+            i = cur.length - 1
+            while i >= 0:
+                work_ty.append(cur.elem)
+                work_base.append(base + i * es)
+                i -= 1
+            continue
+        out.append(leaf_of(cur, base))
     return out
 
 
@@ -483,12 +492,16 @@ def aarch64_hfa(t: T.Type) -> tuple[str, int]:
     return hfa(t, flat(t))
 
 
-def aarch64_arg(t: T.Type) -> ArgABI:
+def aarch64_arg(t: T.Type, darwin: bool) -> ArgABI:
     size = T.size_of(t)
     base, n = aarch64_hfa(t)
     if n > 0:
         a = ArgABI("direct", [CType("array", 0, n, CType(base))])
-        a.alignstack = 8
+        if not darwin:
+            # AAPCS64 rounds a stack-passed HFA's slot to 8 bytes (clang:
+            # alignstack(8)); Apple's DarwinPCS packs stack arguments to
+            # their natural alignment (clang: no alignstack).
+            a.alignstack = 8
         return a
     if size > 16:
         return ArgABI("ref", None, T.align_of(t))
@@ -517,7 +530,10 @@ def aarch64_ret(t: T.Type) -> ArgABI:
     return ArgABI("direct", [CType("int", 128)])
 
 
-def classify_aarch64(params: list[T.Type], ret: T.Type, extend: bool) -> FnABI:
+def classify_aarch64(params: list[T.Type], ret: T.Type, darwin: bool) -> FnABI:
+    """``darwin``: Apple's arm64 variant (the caller extends small
+    integers; stack arguments are packed, no ``alignstack``)."""
+    extend = darwin
     if is_novalue(ret):
         r = ArgABI("ignore")
     elif is_aggregate(ret):
@@ -527,7 +543,7 @@ def classify_aarch64(params: list[T.Type], ret: T.Type, extend: bool) -> FnABI:
     out: list[ArgABI] = []
     for p in params:
         if is_aggregate(p):
-            out.append(aarch64_arg(p))
+            out.append(aarch64_arg(p, darwin))
         else:
             out.append(scalar_arg(p, extend))
     return FnABI(out, r)
