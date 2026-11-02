@@ -11,7 +11,7 @@ import time
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import LspClient, ResponseError, find, uri_for
+from tests.lsp.lsp_client import ROOT, LspClient, ResponseError, find, uri_for
 
 PROGRAM = """\
 /// A plain 2D point.
@@ -2377,3 +2377,120 @@ class ThreadSyncFeatureTest(unittest.TestCase):
             if word in ("send", "sync", "result") and types[t] == "property":
                 found.add(word)
         self.assertEqual(found, {"send", "sync", "result"})
+
+
+CRYPTO_PROGRAM = """\
+import std.crypto
+import std.crypto.aes
+import std.crypto.ct
+
+fn wrap(r: &crypto.Random, buf: []mut u8) aes.CryptoError!bool {
+    let key: [16]u8 = [1u8] ** 16
+    var c = aes.Aes128Cfb8.encryptor(&key, &key)?
+    errdefer c.deinit()
+    var out: [4]u8 = [0u8] ** 4
+    c.update("abcd", &mut out)?
+    c.deinit()
+    let k32: [32]u8 = [2u8] ** 32
+    var g = aes.Aes256Gcm.init(&k32)?
+    errdefer g.deinit()
+    let nonce: [12]u8 = [3u8] ** 12
+    var tag: [16]u8 = [0u8] ** 16
+    var back: [4]u8 = [0u8] ** 4
+    g.seal(&nonce, "", &out, buf, &mut tag)?
+    let opened = g.open(&nonce, "", buf, &tag, &mut back)
+    g.deinit()
+    let _ = r
+    Ok(opened.is_ok() and crypto.ct.eq(&back, &out))
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let r = env.random()
+    var b: [4]u8 = [0u8] ** 4
+    let _ = wrap(r, &mut b)?
+    env.finish()
+    Ok({})
+}
+"""
+
+
+class CryptoFeatureTest(unittest.TestCase):
+    """Phase 6f (decisions D-368..D-374): hover and completion for
+    `env.random()`, `crypto.ct.eq`, `Aes128Cfb8.update` and
+    `Aes256Gcm.open`; completion after `import std.crypto.`; the
+    `crypto.secure_zero` intrinsic and std.crypto's package-private items
+    are not offered to user code; opening a std/crypto file publishes
+    nothing."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("crypto_demo.charmi")
+        cls.diags = cls.c.open(cls.uri, CRYPTO_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, needle: str, delta: int = 0) -> str:
+        line, ch = find(CRYPTO_PROGRAM, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
+
+    def complete(self, old: str, new: str, at: str, version: int) -> list[str]:
+        text = CRYPTO_PROGRAM.replace(old, new)
+        self.c.change(self.uri, version, [{"text": text}])
+        self.c.diagnostics_for(self.uri, version)
+        try:
+            line, ch = find(text, at, 0, len(at))
+            r = self.c.request("textDocument/completion", self.c.pos(self.uri, line, ch))
+            return [i["label"] for i in r["items"]]
+        finally:
+            self.c.change(self.uri, version + 1, [{"text": CRYPTO_PROGRAM}])
+            self.c.diagnostics_for(self.uri, version + 1)
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_hover(self):
+        h = self.hover("env.random()", 5)
+        self.assertIn("pub fn random(self: &std.env.Env) &std.crypto.random.Random", h)
+        self.assertIn("secure-random capability", h)
+        h = self.hover("crypto.ct.eq", 10)
+        self.assertIn("fn eq(a: []u8, b: []u8) bool", h)
+        self.assertIn("depends only on", h)
+        h = self.hover("c.update(", 2)
+        self.assertIn("fn update(self: &mut std.crypto.aes.Aes128Cfb8, input: []u8, out: []mut u8)", h)
+        self.assertIn("InvalidLength", h)
+        h = self.hover("g.open(", 2)
+        self.assertIn("fn open(", h)
+        self.assertIn("unauthenticated plaintext is never released", h)
+
+    def test_completion(self):
+        labels = self.complete("    let r = env.random()\n", "    let r = env.\n", "let r = env.", 10)
+        self.assertIn("random", labels)
+        self.assertIn("clock", labels)
+        labels = self.complete("import std.crypto.ct\n", "import std.crypto.\n", "import std.crypto.", 20)
+        for m in ("aes", "ct", "random", "rsa"):
+            self.assertIn(m, labels)
+        labels = self.complete("    let _ = r\n", "    let _ = ct.\n", "let _ = ct.", 30)
+        for name in ("eq", "select_u8", "zero"):
+            self.assertIn(name, labels)
+        self.assertNotIn("secure_zero", labels)
+        labels = self.complete("    let _ = r\n", "    let _ = crypto.\n", "let _ = crypto.", 40)
+        for name in ("Random", "Aes128Cfb8", "Aes256Gcm", "RsaPrivateKey", "CryptoError", "ct", "aes"):
+            self.assertIn(name, labels)
+        labels = self.complete("import std.crypto.ct\n", "import std.crypto.ct\nimport std.crypto.random\n"
+                               "const X = random.\n", "const X = random.", 50)
+        self.assertIn("Random", labels)
+        self.assertNotIn("make_random", labels)
+        self.assertNotIn("retire_random", labels)
+
+    def test_opening_std_crypto_files(self):
+        for rel in ("std/crypto.charmi", "std/crypto/random.charmi", "std/crypto/ct.charmi", "std/crypto/aes.charmi",
+                    "std/crypto/rsa.charmi", "std/crypto/openssl.charmi"):
+            path = os.path.join(ROOT, rel)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(self.c.open("file://" + path, text), [], rel)

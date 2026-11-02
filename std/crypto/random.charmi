@@ -1,0 +1,137 @@
+// std.crypto.random: the secure-random capability (spec 7.3, 7.5; phase
+// 6f, decisions D-369).
+//
+// `Random` is a capability token shaped like std.time's `Clock`: only the
+// start-up makes one (it lives in `Env` and `env.random()` lends it), so
+// reading randomness is authority a program threads explicitly.  Every
+// byte comes from the kernel's getrandom(2) with flags 0 (the urandom
+// pool; the call blocks until the pool is seeded once after boot, then
+// never).  There is no global state, no user-space generator and no
+// fallback: a kernel without getrandom (ENOSYS) is an `Err`, never
+// /dev/urandom or the time.  This module has no `@link` and no `unsafe`:
+// the one system call sits in std.os (`getrandom_into`), so std.env
+// importing it links nothing new.
+
+import std.io
+import std.os
+import std.sys
+import std.testing
+
+const IoError = io.IoError
+
+// The most one getrandom(2) call is asked for (the kernel caps a call at
+// 32 MiB - 1; a large `fill` loops).
+const CHUNK: usize = 1048576
+
+/// The secure-random capability (spec 7.3): lent by `env.random()`.  Each
+/// call reads fresh bytes from the operating system; nothing is cached.
+pub const Random = pub(package) destructure linear struct {
+    unused: u8,
+
+    /// Fills `buf` with random bytes (an empty `buf` reads nothing).  The
+    /// kernel is asked in chunks of at most 1 MiB, interrupted calls are
+    /// retried and each count is checked; an OS failure (`Os(ENOSYS)` on a
+    /// kernel without getrandom) is the error, with `buf` partly written.
+    pub fn fill(self: &Self, buf: []mut u8) IoError!void {
+        var done: usize = 0
+        while done < buf.len {
+            var end = buf.len
+            if end - done > CHUNK { end = done + CHUNK }
+            let rest = buf.slice_mut(done, end) ?? return Err(IoError.Short)
+            let n = os.getrandom_into(rest)?
+            // `n <= rest.len`, so `done` stays at most `buf.len`.
+            done = done +% n
+        }
+        Ok({})
+    }
+
+    /// A uniformly random `u64` (named `next_u64`: `u64` is a built-in
+    /// type name, D-369).
+    pub fn next_u64(self: &Self) IoError!u64 {
+        var b: [8]u8 = [0u8] ** 8
+        self.fill(&mut b)?
+        var v: u64 = 0
+        for x in b {
+            v = (v << 8) | (x as u64)
+        }
+        Ok(v)
+    }
+
+    /// A uniformly random integer in `[0, n)`, unbiased: draws below
+    /// `2^64 mod n` are rejected and redrawn (each draw is kept with
+    /// probability above 1/2).  `n == 0` is an empty request:
+    /// `Err(IoError.Os(EINVAL))`, std.io's rule.
+    pub fn below(self: &Self, n: u64) IoError!u64 {
+        if n == 0 { return Err(IoError.Os(sys.EINVAL)) }
+        let floor = (0 -% n) % n
+        loop {
+            let x = self.next_u64()?
+            if x >= floor { return Ok(x % n) }
+        }
+    }
+
+    /// A fresh 16-byte key for std.hash's SipHash (`init_key(&key)`).
+    pub fn siphash_key(self: &Self) IoError![16]u8 {
+        var k: [16]u8 = [0u8] ** 16
+        self.fill(&mut k)?
+        Ok(k)
+    }
+}
+
+/// The one random token (std.env's `from_os` makes it).
+pub(package) fn make_random() Random { Random { unused: 0 } }
+
+/// Consumes the random token (`env.finish()`).
+pub(package) fn retire_random(r: Random) void {
+    let Random { unused: _ } = r
+}
+
+// -- tests ----------------------------------------------------------------------
+
+test "two fills differ and an empty fill reads nothing" {
+    let r = make_random()
+    errdefer retire_random(r)
+    var a: [32]u8 = [0u8] ** 32
+    var b: [32]u8 = [0u8] ** 32
+    let fa = r.fill(&mut a)
+    let fb = r.fill(&mut b)
+    var c: [4]u8 = [7u8] ** 4
+    let whole: []mut u8 = &mut c
+    let empty = whole.slice_mut(0, 0) ?? return Err(testing.fail("slice"))
+    let fe = r.fill(empty)
+    retire_random(r)
+    testing.expect(fa.is_ok() and fb.is_ok() and fe.is_ok() and c[0] == 7)?
+    var same = true
+    for i in 0usize..32 {
+        if a[i] != b[i] { same = false }
+    }
+    testing.expect(not same)?
+}
+
+test "below: 0 is EINVAL, 1 gives 0, results stay in range" {
+    let r = make_random()
+    let z = r.below(0)
+    let one = r.below(1)
+    var ok = true
+    for _ in 0..200 {
+        match r.below(7) {
+            Ok(v) => { ok = ok and v < 7 },
+            Err(_) => { ok = false },
+        }
+    }
+    let k = r.siphash_key()
+    retire_random(r)
+    var einval = false
+    match z {
+        Err(IoError.Os(e)) => { einval = e == sys.EINVAL },
+        _ => {},
+    }
+    testing.expect(einval)?
+    var is_zero = false
+    match one {
+        Ok(v) => { is_zero = v == 0 },
+        Err(_) => {},
+    }
+    testing.expect(is_zero)?
+    testing.expect(ok and k.is_ok())?
+}

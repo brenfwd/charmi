@@ -650,6 +650,33 @@ class ReviewFixTests(ModuleTestCase):
         self.assertEqual(len(decls), 1, text)
         self.assertIn("signext", decls[0])
 
+    def test_raw_pointer_externs_of_any_pointee_agree(self):
+        # D-375: raw pointers are one C pointer whatever they point to, so a
+        # module's own opaque type may bind a function another module binds.
+        prog = self.ok({
+            "main.charmi": """\
+                import b
+                const Mine = @repr(c) struct {}
+                extern "c" { fn free(p: ?*mut Mine) void }
+                pub fn main() i32 { b.g() }
+                """,
+            "b.charmi": """\
+                const Theirs = @repr(c) struct { x: i32 }
+                extern "c" { fn free(p: *u8) void }
+                pub fn g() i32 { 0 }
+                """,
+        })
+        diags = Diagnostics()
+        cprog = lower.lower_program(prog, diags)
+        self.assertEqual(diags.items, [])
+        a = lower_extern("free", [T.RawPtrType(T.U8, True, True)], T.VOID)
+        b = lower_extern("free", [T.RawPtrType(T.I32, False)], T.VOID)
+        gen = codegen.ModuleGen(empty_cir(), codegen.Options(), "x86_64-unknown-linux-gnu", "")
+        self.assertIs(gen.declare_extern(a), gen.declare_extern(b))
+        c = lower_extern("free", [T.USIZE], T.VOID)
+        with self.assertRaises(codegen.CodegenInternalError):
+            gen.declare_extern(c)
+
     def test_codegen_rejects_differing_extern_declarations(self):
         # Sema reports T026 first; codegen treats a mismatch as a compiler bug.
         a = lower_extern("abs", [T.I8], T.I8)

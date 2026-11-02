@@ -856,9 +856,10 @@ class HIntrinsicCall(HExpr):
     src: *T, n: usize``: ``llvm.memcpy`` of ``n * type_arg.size`` bytes),
     "mem.set" (``dst: *mut u8, v: u8, n: usize``: ``llvm.memset``),
     "mem.from_raw_parts" / "mem.from_raw_parts_mut" (``p, n``: a slice,
-    lowered to a ``cir.MakeSlice``) and
+    lowered to a ``cir.MakeSlice``),
     "heap.process_state" (the address of a zero-initialized private
-    global).  ``type_arg`` is the explicit element / value type (``T``),
+    global) and "crypto.secure_zero" (``buf: []mut u8``: a volatile
+    ``llvm.memset`` of it to 0, phase 6f).  ``type_arg`` is the explicit element / value type (``T``),
     None when there is none.  Lowered to ``cir.Intrinsic``; the interpreter
     has no meaning for them (C008)."""
 

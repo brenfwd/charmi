@@ -1007,7 +1007,11 @@ const Connection = linear struct {
     compression: ?u32,
 
     pub fn disconnect(self: Connection, reason: []u8) void {
-        let Connection { stream, state: _, cipher: _, compression: _ } = self
+        let Connection { stream, state: _, cipher, compression: _ } = self
+        match cipher {                         // the cipher is linear too: free it
+            Some(c) => c.deinit(),
+            None => {},
+        }
         var s = stream
         _ = send_disconnect(&mut s, reason)     // Result is free; ignoring it is allowed
         s.close()

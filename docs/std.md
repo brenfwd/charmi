@@ -21,6 +21,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.stdin()` / `stdout()` / `stderr()` | `io.Stdin` / `io.Stdout` / `io.Stderr`, unbuffered views (`print`, `write_all`, `read`) |
 | `env.fs()` | `&fs.Fs`: open files (`File.open(env.fs(), path)`), directories, `stat`, `read_to_string`, ... |
 | `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
+| `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom; phase 6f) |
 | `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)` |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
 | `env.allocator()` | the process allocator, a `mem.Allocator` |
@@ -325,3 +326,56 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
 
 See examples/39_compress.charmi.
 
+## Cryptography (phase 6f)
+
+`std.crypto` (decisions D-368..D-374) has secure random numbers,
+constant-time helpers, AES-256-GCM for new protocols, and AES-128-CFB8
+and RSA PKCS#1 v1.5 for old protocols that require them.  AES and RSA call
+OpenSSL 3 (libcrypto), so a program importing `std.crypto.aes` or
+`std.crypto.rsa` links `-lcrypto`; `std.crypto.random` and `std.crypto.ct`
+link nothing.
+
+```
+import std.crypto.aes
+import std.crypto.ct
+
+var g = aes.Aes256Gcm.init(&key)?          // key: [32]u8
+errdefer g.deinit()
+var nonce: [12]u8 = [0u8] ** 12
+env.random().fill(&mut nonce)?             // never reuse a nonce with one key
+g.seal(&nonce, header, msg, &mut sealed, &mut tag)?   // sealed.len == msg.len
+match g.open(&nonce, header, &sealed, &tag, &mut plain) {
+    Ok(_) => {},
+    Err(aes.CryptoError.AuthFailed) => {},  // tampered: `plain` is all zeros
+    Err(e) => return Err(e),
+}
+g.deinit()
+```
+
+* **Randomness** is a capability: only `env.random()` lends a `Random`.
+  `fill(buf)` reads the kernel's getrandom (there is no fallback: a kernel
+  without it is an `IoError`), `next_u64()`, `below(n)` (unbiased; `n == 0`
+  is `Os(EINVAL)`) and `siphash_key()` for `hash.SipHash24.init_key`.
+* **`ct.eq(a, b)`** compares in time that depends only on the length --
+  use it for tags, MACs and tokens, never `==` or `mem.eql`.
+  `ct.zero(buf)` wipes secrets in a way the optimizer keeps;
+  `ct.select_u8(c, a, b)` picks without a branch.
+* **`Aes256Gcm`** (`init`, `seal`, `open`, `deinit`) is the authenticated
+  cipher to use for anything new.  `open` releases nothing unless the tag
+  matches, and wipes `out` on every error.  Choose a fresh 12-byte nonce
+  for each message (a counter, or `Random.fill`).
+* **`Aes128Cfb8`** (`encryptor` / `decryptor`, `update`,
+  `update_in_place`, `deinit`) is a stream cipher **without integrity**,
+  kept for protocols that mandate it (Minecraft).  Not for new protocols:
+  use GCM.
+* **RSA** (`RsaPrivateKey.generate(rng, bits)` with `bits` a
+  `Range(u32, 1024, 4097)`, `public_key_der`, `decrypt_pkcs1v15`;
+  `RsaPublicKey.from_der`, `encrypt_pkcs1v15`) is PKCS#1 v1.5 encryption,
+  also legacy only.  With OpenSSL >= 3.2 (required) a ciphertext with bad
+  padding decrypts to a random-looking message rather than an error, so a
+  wrong key is noticed by the protocol later.  No OAEP, signatures or PEM
+  in v1.
+* Every cipher and key is linear: release it with `deinit()`; an
+  `errdefer x.deinit()` covers `?`.  Failures are `CryptoError` values:
+  `OutOfMemory`, `InvalidLength` (an output of the wrong size: nothing is
+  written), `InvalidKey`, `DecryptFailed`, `AuthFailed`, `Backend(code)`.

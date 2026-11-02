@@ -2064,7 +2064,17 @@ def module_member_items(idx: Index, segs: list[Segment], offset: int) -> list[di
         return None
     items: list[dict] = []
     for m in midx.top:
-        if not m.is_pub or m.kind in ("test", "extern_block", "import", "module"):
+        if m.kind == "import":
+            # A `pub import` of a module re-exports it (`crypto.ct.eq`,
+            # phase 6f): offered as a module.
+            node = m.node
+            tgt = m.target
+            if (isinstance(node, A.ImportDecl) and node.is_pub and not node.star and tgt is not None
+                    and tgt.kind == "module"):
+                items.append({"label": m.name, "kind": CK_MODULE, "detail": "module (re-exported)",
+                              "sortText": "1" + m.name})
+            continue
+        if not m.is_pub or m.kind in ("test", "extern_block", "module"):
             continue
         kind = ITEM_COMPLETION_KIND.get(m.kind, CK_VARIABLE)
         items.append(completion_item(midx, m, kind, "0"))

@@ -1,0 +1,99 @@
+// std.crypto.random through `env.random()` (phase 6f, decisions D-369):
+// two `fill(32)` calls differ, `fill` of 0 bytes reads nothing, a 3 MiB
+// fill spans several getrandom calls, `below(1)` is 0, `below(0)` is
+// `Os(EINVAL)`, `below(6)` stays in range and hits every value, a chi-square
+// smoke test over 64 KiB (255 degrees of freedom; the fixed threshold 400
+// fails a good generator with probability below 1e-9), and a fresh
+// SipHash key feeds std.hash.  The `&Random` lives beside `env.stdout()`
+// and `env.clock()`.
+// expect-output:
+// two fills differ: true
+// empty fill: ok
+// 3 MiB fill: ok, nonzero tail: true
+// below(1) = 0, below(0): Os(EINVAL)
+// below(6) in range and covering: true
+// chi-square of 64 KiB below 400: true
+// siphash with a random key: ok
+// clock still readable: true
+import std.collections.List
+import std.crypto.random
+import std.hash
+import std.io
+import std.str.fmt
+
+const Random = random.Random
+const IoError = io.IoError
+
+fn chi_square_ok(rng: &Random, buf: []mut u8) IoError!bool {
+    rng.fill(buf)?
+    var counts: [256]u64 = [0u64] ** 256
+    for b in buf { counts[b as usize] = counts[b as usize] +% 1 }
+    var sum: u64 = 0
+    for c in counts {
+        let d = if c > 256 { c -% 256 } else { 256 -% c }
+        sum = sum +% d *% d
+    }
+    // chi^2 = sum / 256 < 400
+    Ok(sum < 400 * 256)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let rng = env.random()
+    let clock = env.clock()
+    let t0 = clock.now()
+
+    var a: [32]u8 = [0u8] ** 32
+    var b: [32]u8 = [0u8] ** 32
+    rng.fill(&mut a)?
+    rng.fill(&mut b)?
+    var same = true
+    for i in 0usize..32 { same = same and a[i] == b[i] }
+    fmt("two fills differ: {}\n", not same).write_to(w)?
+    var none: [0]u8 = [0u8] ** 0
+    rng.fill(&mut none)?
+    w.print("empty fill: ok\n")?
+
+    var big = List(u8).init(env.allocator())
+    errdefer big.deinit()
+    for _ in 0usize..3145728 { big.push(0)? }
+    rng.fill(big.as_mut_slice())?
+    var tail: u8 = 0
+    let s = big.as_slice()
+    for i in 3145600usize..3145728 { tail = tail | *(s.get(i) ?? return Err(error.Short)) }
+    big.deinit()
+    fmt("3 MiB fill: ok, nonzero tail: {}\n", tail != 0).write_to(w)?
+
+    let one = rng.below(1)?
+    var einval = false
+    match rng.below(0) {
+        Err(IoError.Os(e)) => { einval = e == 22 },
+        _ => {},
+    }
+    let ename: []u8 = if einval { "Os(EINVAL)" } else { "other" }
+    fmt("below(1) = {}, below(0): {}\n", one, ename).write_to(w)?
+    var seen: [6]bool = [false] ** 6
+    var in_range = true
+    for _ in 0..600 {
+        let v = rng.below(6)?
+        if v < 6 { seen[v as usize] = true } else { in_range = false }
+    }
+    var covered = true
+    for x in seen { covered = covered and x }
+    fmt("below(6) in range and covering: {}\n", in_range and covered).write_to(w)?
+
+    var chunk: [65536]u8 = [0u8] ** 65536
+    fmt("chi-square of 64 KiB below 400: {}\n", chi_square_ok(rng, &mut chunk)?).write_to(w)?
+
+    let key = rng.siphash_key()?
+    var h = hash.SipHash24.init_key(&key)
+    h.update("charmi")
+    let _ = h.finish()
+    w.print("siphash with a random key: ok\n")?
+    let t1 = clock.now()
+    fmt("clock still readable: {}\n", t1.since(t0).is_some()).write_to(w)?
+    env.finish()
+    Ok({})
+}

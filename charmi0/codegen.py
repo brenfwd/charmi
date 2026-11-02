@@ -113,12 +113,13 @@ class CodegenInternalError(Exception):
 
 
 def same_extern_signature(a: cir.ExternFn, b: cir.ExternFn) -> bool:
-    """Identical parameter types, result type and variadic-ness."""
-    if len(a.params) != len(b.params) or a.variadic != b.variadic or a.ret != b.ret:
+    """The same parameter and result types (raw pointers of any pointee
+    agree: one LLVM `ptr`, no attribute; D-375) and variadic-ness."""
+    if len(a.params) != len(b.params) or a.variadic != b.variadic or not T.same_c_abi_type(a.ret, b.ret):
         return False
     i = 0
     while i < len(a.params):
-        if a.params[i] != b.params[i]:
+        if not T.same_c_abi_type(a.params[i], b.params[i]):
             return False
         i += 1
     return True
@@ -2416,7 +2417,8 @@ class FunctionGen:
         holds: an undefined value made in ``unsafe`` code); "mem.copy" is
         ``llvm.memcpy`` of ``n * T.size`` bytes (never ``memmove``: a
         ``[]mut T`` and a ``[]T`` cannot overlap in safe code); "mem.set" is
-        ``llvm.memset``; "heap.process_state" stores the address of the
+        ``llvm.memset``; "crypto.secure_zero" a volatile ``llvm.memset`` of
+        its slice to 0; "heap.process_state" stores the address of the
         module's zero-initialized private state global."""
         name = rv.name
         if name == "mem.leak" or name == "mem.uninit":
@@ -2439,6 +2441,15 @@ class FunctionGen:
             return
         if name == "heap.process_state":
             self.builder.store(self.m.process_state_global(), self.place_address(dest))
+            return
+        if name == "crypto.secure_zero":
+            # Phase 6f (D-370): a volatile memset, which no optimization
+            # removes, even right before the memory is freed.
+            sv = self.operand(rv.args[0])
+            dst = self.builder.extract_value(sv, 0)
+            n = self.builder.extract_value(sv, 1)
+            self.builder.call(self.m.memset_intrinsic(), [dst, ir.Constant(ir.IntType(8), 0), n,
+                                                          ir.Constant(ir.IntType(1), 1)])
             return
         if name.startswith("math.") or name.startswith("float."):
             self.math_intrinsic(rv, dest)

@@ -25,6 +25,10 @@ docs/internals.md, std/collections.charmi, std/str/format.charmi) within 5%
 of Python's ``zlib.compress(level=6)`` (measured: 171,618 vs 171,344 bytes, +0.2%); ``import
 std.compress`` adds under 2 s of CPU to ``check`` of hello; the inflater's
 match-copy loop calls nothing.
+
+Phase 6f (std.crypto, decisions D-371; ``Crypto``, ``@performance``):
+AES-128-CFB8 in place over 16 MiB at ``-O2`` >= 50 MB/s (measured
+2026-11-02: about 81 MB/s; OpenSSL runs one AES block per byte in CFB8).
 """
 
 from __future__ import annotations
@@ -436,6 +440,59 @@ pub fn main() i32 {
         post = body(str(mod), "inflate.copy_match")
         if post is not None:  # inlined into its caller otherwise
             self.assertNotIn(" call ", post)
+
+
+CFB8 = """
+import std.collections.List
+import std.crypto.aes
+import std.heap
+extern "c" {
+    fn printf(fmt: *u8, ...) i32
+    fn clock() i64
+}
+pub fn main() i32 {
+    var buf = List(u8).init(heap.page())
+    var ok = true
+    for i in 0usize..16777216usize { ok = ok and buf.push(i.truncate(u8)).is_ok() }
+    let key: [16]u8 = [7u8] ** 16
+    var c = match aes.Aes128Cfb8.encryptor(&key, &key) {
+        Ok(x) => x,
+        Err(_) => {
+            buf.deinit()
+            return 1
+        },
+    }
+    let t0 = unsafe { clock() }
+    let r = c.update_in_place(buf.as_mut_slice())
+    let t1 = unsafe { clock() }
+    c.deinit()
+    var x: u8 = 0
+    match buf.as_slice().get(16777215) {
+        Some(v) => { x = *v },
+        None => {},
+    }
+    buf.deinit()
+    if r.is_err() or not ok { return 1 }
+    unsafe { printf("%lld %u\\n".ptr, t1 -% t0, x as u32) }
+    0
+}
+"""
+
+
+@performance
+class Crypto(Tmp):
+    def test_cfb8_throughput(self) -> None:
+        """Phase 6f (D-371): AES-128-CFB8 through OpenSSL at -O2 runs at 50 MB/s
+        or more (measured about 81 MB/s on the development host, 2026-11-02:
+        one AES block per byte)."""
+        exe = self.build(CFB8)
+        best = float("inf")
+        for _ in range(3):
+            p = subprocess.run([exe], capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            best = min(best, max(int(p.stdout.split()[0]), 1) / 1_000_000)
+        mb = (16 << 20) / 1e6
+        self.assertGreaterEqual(mb / best, 50, "cfb8: %.0f MB/s" % (mb / best))
 
 
 if __name__ == "__main__":

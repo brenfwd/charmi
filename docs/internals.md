@@ -529,7 +529,9 @@ resolve can reject them with a helpful N009.
   `eval_type`, `symbol_type`; a module as a type or value is N014),
   constant patterns (`check_module_const_pat`).  Visibility (D-086,
   D-104): `visible(sym)` (`resolve.visible_from`: `pub`, or
-  `pub(package)` in the same package directory), `check_assoc_visible`
+  `pub(package)` in the same package directory -- `resolve.same_package`;
+  every standard-library module is one package, `resolve.is_std_module`,
+  D-368), `check_assoc_visible`
   (associated items, methods),
   `field_visible` (N008 for field reads, patterns, struct literals with
   a private field, or a literal of a field-less struct of another
@@ -543,8 +545,9 @@ resolve can reject them with a helpful N009.
   when a `pub` or `pub(package)` one does; a `.Variant` shorthand of an
   enum of another module that the current module cannot name is N007
   (`check_variant_visible`).  Externs of
-  different modules naming one C function must have identical signatures
-  (`check_extern_names`: T026; an extern `main` is N002; D-089).  L007 (D-087,
+  different modules naming one C function must have identical signatures,
+  raw pointers of any pointee agreeing (`check_extern_names`,
+  `types.same_c_abi_type`: T026; an extern `main` is N002; D-089, D-375).  L007 (D-087,
   D-104): `BodyChecker.owns(t)` is "the current module defines `t`, or `t`
   is `pub destructure`, or `t` is `pub(package) destructure` and the
   current module is in its package" (`types.StructType/EnumType.module`
@@ -1402,7 +1405,8 @@ resolve can reject them with a helpful N009.
   `check_runtime_intrinsic` checks each call against the fixed signature
   (U001 for the unsafe ones) and makes an `hir.HIntrinsicCall(name, args,
   type_arg)`.  Their symbols are not lowered (`check` skips them when it
-  collects the program's functions).
+  collects the program's functions).  Phase 6f adds the safe
+  `crypto.secure_zero(buf: []mut u8) void` (std.crypto.ct, D-370).
 
 ### Phase 5g: numeric members, conversions and math intrinsics (D-267..D-271)
 
@@ -2682,7 +2686,8 @@ answer.  Only top-level answers are stored: an inner False may be partial
   (`charmi.<qualified name>` in the entry module, `charmi.<module>:<module>.<qualified
   name>` in another one, e.g. `@"charmi.util:util.Point.new"`, D-085).
   Externs are declared with their C name, once per name across modules
-  (sema guarantees identical signatures, T026; a mismatch here is a
+  (sema guarantees identical signatures up to raw pointers' pointees, which
+  are all one `ptr`, T026, D-375; a mismatch here is a
   `CodegenInternalError`, D-030/D-089).
 * Variadic extern calls: integer arguments narrower than 32 bits are
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
@@ -2721,7 +2726,9 @@ answer.  Only top-level answers are stored: an inner False may be partial
 `mem.set` `llvm.memset`; `heap.process_state` stores the address of the
 module's `.charmi.process_state` global (`PROCESS_STATE_SIZE` = 1024 bytes,
 zero-initialized, internal, aligned to 16).  A slice reborrow `Ref(*s)` is a
-copy of the slice (`view_of_deref`).
+copy of the slice (`view_of_deref`).  Phase 6f's `crypto.secure_zero`
+(D-370; operand a `[]mut u8` slice) is `llvm.memset(ptr, 0, len,
+isvolatile = true)`, which dead-store elimination keeps.
 
 ### Math intrinsics (phase 5g, D-270)
 
@@ -3330,6 +3337,49 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
   writer after each call.  The constructors take the `Inflater` /
   `Deflater` by value (B004's single-parameter rule, D-366).
+
+### std.crypto (phase 6f, D-368..D-374)
+
+std/crypto.charmi (module `std.crypto`: `pub import`s of `aes`, `ct`,
+`random`, `rsa` and aliases of their main types) over
+std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
+
+* **OS and library layers.** `random` calls std.os's `getrandom_into`
+  (getrandom(2) flags 0, EINTR retried, count checked) over std.sys's
+  `getrandom` extern; it has no `@link` and no `unsafe`.  `openssl` is
+  private (every item `pub(package)`): opaque `@repr(c) struct {}` types,
+  the `#define` constants, and one hand-written `@link("crypto") extern
+  "c"` block of 28 OpenSSL 3 EVP / ERR functions (parameters std passes as
+  NULL are `?*`); `take_error` reads and clears the thread's error queue,
+  `version_num` is `OpenSSL_version_num`.  The `@link` reaches the link
+  line (`-lcrypto`) only when std.crypto.aes or std.crypto.rsa is in the
+  module graph; std.env imports only std.crypto.random.  The declarations
+  are checked against the host headers by `charmi0 bindgen` in
+  tests/unit/test_std_crypto.py.
+* **Visibility.** std.crypto is a subpackage, so it reaches std.sys /
+  std.os, and std.env reaches `random.make_random` / `retire_random`,
+  through D-368's rule that all std modules are one package for
+  `pub(package)` (`resolve.same_package` / `is_std_module`; N007 / N008
+  name the package `std`).
+* **Handles.** Each cipher / key is a `linear struct` whose private field
+  is the OpenSSL object's address as a `usize` (`ctx_at` / `key_at` turn
+  it into a pointer at each `unsafe` call): a raw-pointer field would make
+  every constructor's result keep its arguments' loans (D-240, D-371).
+  Constructors `errdefer x.deinit()` once the value exists; `deinit`
+  destructures and frees (`EVP_CIPHER_CTX_free` / `EVP_PKEY_free`).
+* **AES.** `aes.stream` feeds `EVP_CipherUpdate` in calls of at most
+  2^30 bytes and requires each output count to equal its input (CFB8 and
+  GCM are stream modes; in place allowed).  GCM re-initializes per message
+  (cipher + direction, `SET_IVLEN` 12, key + nonce), feeds the AAD with a
+  NULL output, and checks the tag in `EVP_CipherFinal_ex`; `open` wipes
+  `out` with `ct.zero` on every `Err`.
+* **RSA.** Buffers crossing the ABI are fixed stack arrays (keys are
+  1024..4096 bits: 512-byte ciphertexts, a 2 KiB DER buffer) appended to
+  the caller's `List(u8)` afterwards; `from_der` checks that `d2i_PUBKEY`
+  consumed every byte, the key type and the size.
+* **ct.** `eq` ORs XORs into one accumulator (no data-dependent branch:
+  an -O2 IR check), `zero` is the `crypto.secure_zero` intrinsic
+  (`sema.RUNTIME_INTRINSICS`, codegen above).
 
 ### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
 

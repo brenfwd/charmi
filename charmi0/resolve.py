@@ -646,7 +646,25 @@ def same_package(a: ModuleScope | None, b: ModuleScope | None) -> bool:
         return False
     if a is b:
         return True
+    if is_std_module(a) and is_std_module(b):
+        # The standard library is one package for `pub(package)` (phase 6f,
+        # decisions D-368): std.crypto.random reaches std.sys / std.os, and
+        # std.env makes and retires std.crypto's `Random` token.
+        return True
     return a.package_dir != "" and a.package_dir == b.package_dir
+
+
+def is_std_module(ms: ModuleScope) -> bool:
+    """The module is a file of the standard library: its source root is
+    std's, or (reached through another root that contains the library
+    directory, as `Sema.in_stdlib` allows) its real path is under it."""
+    if ms.root is not None and ms.root.kind == "std":
+        return True
+    g = ms.graph
+    if g is None or g.search is None or g.search.stdlib is None or g.search.stdlib == "":
+        return False
+    top = os.path.realpath(g.search.stdlib)
+    return ms.real_path.startswith(top + os.sep)
 
 
 def visible_from(sym: Symbol, ms: ModuleScope | None) -> bool:
@@ -1398,7 +1416,10 @@ def report_private(sym: Symbol, target: ModuleScope, span: Span, diags: Diagnost
 
 
 def package_label(ms: ModuleScope) -> str:
-    """``net.http``, or the directory for modules directly under a root."""
+    """``net.http``, or the directory for modules directly under a root;
+    ``std`` for every standard-library module (one package, D-368)."""
+    if is_std_module(ms):
+        return "std"
     if ms.package_path != "":
         return ms.package_path
     if ms.root is not None:

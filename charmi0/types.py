@@ -352,6 +352,17 @@ class VectorType(Type):
         return f"Vector({self.lanes}, {self.elem})"
 
 
+def same_c_abi_type(a: "Type", b: "Type") -> bool:
+    """Two extern declarations' types at one position of a C function agree
+    (T026, decisions D-089, D-375): equal types, or two raw pointers of any
+    pointee, mutability and nullability -- each is one C pointer with no ABI
+    attribute, so a user's own opaque `EVP_CIPHER_CTX` may bind a function
+    std also binds with its private one."""
+    if a == b:
+        return True
+    return isinstance(a, RawPtrType) and isinstance(b, RawPtrType)
+
+
 def is_vector(t: "Type | None") -> bool:
     return isinstance(t, VectorType)
 

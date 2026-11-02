@@ -79,6 +79,43 @@ def is_noreturn_call(ins, groups: set[str], noreturn_fns: set[str]) -> bool:
 SWITCH = re.compile(r"\s*switch i\d+ \S+, label (%\S+) \[(.*)\]\s*$", re.S)
 CASE = re.compile(r"i\d+ (-?\d+), label (%\S+)")
 MASKED = re.compile(r"= and i\d+ \S+, (\d+)\s*$")
+UMIN = re.compile(r"= (?:tail )?call i\d+ @llvm\.umin\.i\d+\(i\d+ (?:noundef )?\S+, i\d+ (?:noundef )?(\d+)\)")
+PHI = re.compile(r"^\s*(%\S+) = phi i\d+ (.*)$")
+INCOMING = re.compile(r"\[ (%[^,\s]+|-?\d+), ")
+DEF = re.compile(r"^\s*(%\S+) = ")
+
+
+def value_bound(text: str, defs: dict[str, str], seen: set[str]) -> int | None:
+    """The largest value an unsigned switch condition can have, when its
+    definition (``text``) shows one: ``and X, M`` and ``llvm.umin(X, M)``
+    give M; a ``phi`` gives the largest bound of its incoming values (each
+    a constant or a value with a bound; phase 6f, D-374)."""
+    m = MASKED.search(text)
+    if m is not None:
+        return int(m.group(1))
+    m = UMIN.search(text)
+    if m is not None:
+        return int(m.group(1))
+    m = PHI.match(text)
+    if m is None or m.group(1) in seen:
+        return None
+    seen.add(m.group(1))
+    best = -1
+    for v in INCOMING.findall(m.group(2)):
+        if not v.startswith("%"):
+            k = int(v)
+            if k < 0:
+                return None
+            best = max(best, k)
+            continue
+        d = defs.get(v)
+        if d is None:
+            return None
+        sub = value_bound(d, defs, seen)
+        if sub is None:
+            return None
+        best = max(best, sub)
+    return best if best >= 0 else None
 
 
 def covered_switch_default(blocks, b) -> bool:
@@ -86,9 +123,18 @@ def covered_switch_default(blocks, b) -> bool:
     is the default of a ``switch`` on ``and X, M`` whose cases are exactly
     0..M: LLVM's covered switch (SimplifyCFG's ``default.unreachable``),
     provably dead, since the masked value has no other value (phase 6e,
-    decisions D-366)."""
+    decisions D-366).  Phase 6f (D-374): also a condition bounded by
+    ``llvm.umin(X, M)``, or a ``phi`` of such values (an enum tag LLVM
+    clamped to its last variant)."""
     if len(list(b.instructions)) != 1:
         return False
+    defs: dict[str, str] = {}
+    for blk in blocks:
+        for ins in blk.instructions:
+            t = str(ins)
+            dm = DEF.match(t)
+            if dm is not None:
+                defs[dm.group(1)] = t
     names = ("%" + b.name, '%"' + b.name + '"')
     found = False
     for blk in blocks:
@@ -107,10 +153,10 @@ def covered_switch_default(blocks, b) -> bool:
                     return False
                 values.add(int(v))
             ops = list(ins.operands)
-            masked = MASKED.search(str(ops[0])) if len(ops) > 0 else None
-            if masked is None:
+            bound = value_bound(str(ops[0]), defs, set()) if len(ops) > 0 else None
+            if bound is None:
                 return False
-            if values != set(range(int(masked.group(1)) + 1)):
+            if values != set(range(bound + 1)):
                 return False
             found = True
     return found
@@ -450,6 +496,42 @@ default.unreachable:
         self.assertEqual(len(audit_ir_text(missing, "t")), 1)
         unmasked = ir.replace("%k = and i64 %x, 3", "%k = add i64 %x, 3")
         self.assertEqual(len(audit_ir_text(unmasked, "t")), 1)
+
+    def test_covered_switch_on_clamped_phi_is_allowed(self):
+        """Phase 6f (D-374): an enum tag LLVM clamps with `llvm.umin(x, M)`
+        on each incoming path, joined by a `phi`, then switches over 0..M.
+        A path without the clamp, or a missing case, is still reported."""
+        ir = self.BASE + """
+declare i8 @llvm.umin.i8(i8, i8)
+define i32 @f(i1 %c, i8 %x, i8 %y) nounwind {
+entry:
+  br i1 %c, label %p, label %q
+p:
+  %a = call i8 @llvm.umin.i8(i8 %x, i8 2)
+  br label %j
+q:
+  %b = call i8 @llvm.umin.i8(i8 %y, i8 2)
+  br label %j
+j:
+  %k = phi i8 [ %a, %p ], [ %b, %q ]
+  switch i8 %k, label %default.unreachable [
+    i8 0, label %r0
+    i8 1, label %r1
+    i8 2, label %r1
+  ]
+r0:
+  ret i32 0
+r1:
+  ret i32 1
+default.unreachable:
+  unreachable
+}
+"""
+        self.assertEqual(audit_ir_text(ir, "t"), [])
+        missing = ir.replace("    i8 2, label %r1\n", "")
+        self.assertEqual(len(audit_ir_text(missing, "t")), 1)
+        unclamped = ir.replace("%b = call i8 @llvm.umin.i8(i8 %y, i8 2)", "%b = add i8 %y, 1")
+        self.assertEqual(len(audit_ir_text(unclamped, "t")), 1)
 
     def test_traps_are_reported(self):
         for name in TRAP_NAMES:

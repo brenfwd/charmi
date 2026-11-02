@@ -1,0 +1,200 @@
+// std.crypto.rsa (phase 6f, decisions D-373): generate, the DER public key
+// round trip, PKCS#1 v1.5 encrypt / decrypt of a 16-byte secret, and the
+// failure values: a ciphertext of the wrong length is `InvalidLength`
+// (also a 2048-bit key's ciphertext given to a 1024-bit key), one not
+// below the modulus `DecryptFailed`; under implicit rejection an all-zero
+// ciphertext gives a pseudo-random message, never the secret, and so does
+// a wrong key of the right size, unless the ciphertext read as an integer
+// is not below that key's modulus (a few runs in 100), which is
+// `DecryptFailed`; a message too long for the padding is
+// `InvalidLength`; the 162-byte DER truncated at every byte, an empty
+// blob and trailing bytes are `InvalidKey`; key sizes from a run-time
+// value proven by a test.
+// expect-output:
+// generated 1024 and 2048 bits; DER 162 and 294 bytes, starts 30 81
+// DER round trip: 1024 bits
+// secret recovered: true (ciphertext 128 bytes)
+// two encryptions differ: true
+// wrong key of the same size: Ok or DecryptFailed, never the secret: true
+// 2048-bit ciphertext to the 1024-bit key: InvalidLength
+// all-zero ciphertext: Ok, not the secret: true
+// all-0xff ciphertext: DecryptFailed
+// 118-byte message: InvalidLength; 117 bytes: ok
+// truncated DER: 162 of 162 rejected
+// empty DER: InvalidKey; trailing byte: InvalidKey
+// run-time size 1536: 1536 bits
+// live allocations: 0
+import std.collections.List
+import std.crypto.aes
+import std.crypto.ct
+import std.crypto.random
+import std.crypto.rsa
+import std.io
+import std.mem
+import std.str.fmt
+
+const CryptoError = aes.CryptoError
+const RsaPrivateKey = rsa.RsaPrivateKey
+const RsaPublicKey = rsa.RsaPublicKey
+
+fn name(r: CryptoError!void) []u8 {
+    match r {
+        Ok(_) => "Ok",
+        Err(CryptoError.InvalidLength) => "InvalidLength",
+        Err(CryptoError.InvalidKey) => "InvalidKey",
+        Err(CryptoError.DecryptFailed) => "DecryptFailed",
+        Err(_) => "another error",
+    }
+}
+
+// A wrong key of the same size: `Ok` with a pseudo-random message, or
+// `DecryptFailed` when the ciphertext is not below that key's modulus
+// (decisions D-373); both are the expected outcome.
+fn wrong_key_name(r: CryptoError!void) []u8 {
+    match r {
+        Ok(_) | Err(CryptoError.DecryptFailed) => "Ok or DecryptFailed",
+        Err(_) => name(r),
+    }
+}
+
+fn from_der_name(der: []u8) []u8 {
+    match RsaPublicKey.from_der(der) {
+        Ok(k) => {
+            k.deinit()
+            "Ok"
+        },
+        Err(CryptoError.InvalidKey) => "InvalidKey",
+        Err(_) => "another error",
+    }
+}
+
+// A key of `bits` bits for a run-time size, proven in range by the test.
+fn sized(rng: &random.Random, bits: u32) CryptoError!RsaPrivateKey {
+    if bits >= 1024 and bits < 4097 { return RsaPrivateKey.generate(rng, bits) }
+    Err(CryptoError.InvalidLength)
+}
+
+fn run(rng: &random.Random, a: mem.Allocator, w: dyn io.Writer, secret: []u8) !void {
+    let k = RsaPrivateKey.generate(rng, 1024)?
+    errdefer k.deinit()
+    let k2 = RsaPrivateKey.generate(rng, 2048)?
+    errdefer k2.deinit()
+    var der = List(u8).init(a)
+    errdefer der.deinit()
+    k.public_key_der(&mut der)?
+    var der2 = List(u8).init(a)
+    errdefer der2.deinit()
+    k2.public_key_der(&mut der2)?
+    let d = der.as_slice()
+    fmt(
+        "generated {} and {} bits; DER {} and {} bytes, starts {:02x} {:02x}\n",
+        k.bits(),
+        k2.bits(),
+        der.len(),
+        der2.len(),
+        *(d.get(0) ?? return Err(error.Empty)),
+        *(d.get(1) ?? return Err(error.Empty)),
+    ).write_to(w)?
+    let pk = RsaPublicKey.from_der(der.as_slice())?
+    errdefer pk.deinit()
+    let pk2 = RsaPublicKey.from_der(der2.as_slice())?
+    errdefer pk2.deinit()
+    fmt("DER round trip: {} bits\n", pk.bits()).write_to(w)?
+
+    var c1 = List(u8).init(a)
+    errdefer c1.deinit()
+    pk.encrypt_pkcs1v15(rng, secret, &mut c1)?
+    var c2 = List(u8).init(a)
+    errdefer c2.deinit()
+    pk.encrypt_pkcs1v15(rng, secret, &mut c2)?
+    var back = List(u8).init(a)
+    errdefer back.deinit()
+    k.decrypt_pkcs1v15(c1.as_slice(), &mut back)?
+    fmt(
+        "secret recovered: {} (ciphertext {} bytes)\n",
+        ct.eq(back.as_slice(), secret),
+        c1.len(),
+    ).write_to(w)?
+    fmt("two encryptions differ: {}\n", not ct.eq(c1.as_slice(), c2.as_slice())).write_to(w)?
+
+    // a second 1024-bit key decrypts to a pseudo-random message, or
+    // rejects a ciphertext not below its modulus
+    let other = RsaPrivateKey.generate(rng, 1024)?
+    errdefer other.deinit()
+    back.clear()
+    let r = other.decrypt_pkcs1v15(c1.as_slice(), &mut back)
+    fmt(
+        "wrong key of the same size: {}, never the secret: {}\n",
+        wrong_key_name(r),
+        not ct.eq(back.as_slice(), secret),
+    ).write_to(w)?
+    other.deinit()
+    var c3 = List(u8).init(a)
+    errdefer c3.deinit()
+    pk2.encrypt_pkcs1v15(rng, secret, &mut c3)?
+    let r2 = k.decrypt_pkcs1v15(c3.as_slice(), &mut back)
+    fmt("2048-bit ciphertext to the 1024-bit key: {}\n", name(r2)).write_to(w)?
+    var zs: [128]u8 = [0u8] ** 128
+    back.clear()
+    let r3 = k.decrypt_pkcs1v15(&zs, &mut back)
+    fmt(
+        "all-zero ciphertext: {}, not the secret: {}\n",
+        name(r3),
+        not ct.eq(back.as_slice(), secret),
+    ).write_to(w)?
+    zs = [0xffu8] ** 128
+    let r4 = k.decrypt_pkcs1v15(&zs, &mut back)
+    fmt("all-0xff ciphertext: {}\n", name(r4)).write_to(w)?
+    var long: [118]u8 = [1u8] ** 118
+    let r5 = pk.encrypt_pkcs1v15(rng, &long, &mut c3)
+    let fits = long.slice(0, 117) ?? return Err(error.Slice)
+    let r6 = pk.encrypt_pkcs1v15(rng, fits, &mut c3)
+    let fit_name: []u8 = if r6.is_ok() { "ok" } else { "failed" }
+    fmt("118-byte message: {}; 117 bytes: {}\n", name(r5), fit_name).write_to(w)?
+    long[0] = 0
+
+    var rejected: usize = 0
+    for n in 0usize..der.len() {
+        let cut = der.as_slice().slice(0, n) ?? return Err(error.Slice)
+        match RsaPublicKey.from_der(cut) {
+            Ok(x) => { x.deinit() },
+            Err(_) => { rejected = rejected +% 1 },
+        }
+    }
+    fmt("truncated DER: {} of {} rejected\n", rejected, der.len()).write_to(w)?
+    der.push(0)?
+    fmt(
+        "empty DER: {}; trailing byte: {}\n",
+        from_der_name(""),
+        from_der_name(der.as_slice()),
+    ).write_to(w)?
+
+    let k3 = sized(rng, 1024 +% 512)?
+    errdefer k3.deinit()
+    fmt("run-time size 1536: {} bits\n", k3.bits()).write_to(w)?
+    k3.deinit()
+    c3.deinit()
+    back.deinit()
+    c2.deinit()
+    c1.deinit()
+    pk2.deinit()
+    pk.deinit()
+    der2.deinit()
+    der.deinit()
+    k2.deinit()
+    k.deinit()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    var secret: [16]u8 = [0u8] ** 16
+    env.random().fill(&mut secret)?
+    secret[0] = secret[0] | 1
+    run(env.random(), env.allocator(), w, &secret)?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}

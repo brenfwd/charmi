@@ -1,0 +1,157 @@
+import std.crypto.aes
+import std.crypto.ct
+// std.crypto.aes's AES-128-CFB8 (phase 6f, decisions D-371): the NIST SP
+// 800-38A F.3.7 (encrypt) and F.3.8 (decrypt) vectors, every split point
+// of a 64-byte stream (in place and not), encrypt-then-decrypt of 0..300
+// bytes, and the length rules: a wrong `out` length is
+// `Err(InvalidLength)` with nothing written, an empty input does nothing.
+// expect-output:
+// F.3.7 encrypt: 3b79424c9c0dd436bace9e0ed4586a4f32b9
+// F.3.8 decrypt: 6bc1bee22e409f96e93d7e117393172aae2d
+// every split of 64 bytes agrees: true (65 splits)
+// in place agrees: true
+// round trips 0..300: true
+// wrong output length: InvalidLength, untouched: true
+// empty input: ok
+// live allocations: 0
+import std.io
+import std.mem
+import std.str.fmt
+
+const Aes128Cfb8 = aes.Aes128Cfb8
+const CryptoError = aes.CryptoError
+
+fn nibble(c: u8) u8 {
+    if c >= b'0' and c <= b'9' { return c - b'0' }
+    if c >= b'a' and c <= b'f' { return c - b'a' + 10 }
+    0
+}
+
+fn unhex(h: []u8, out: []mut u8) void {
+    for i in 0usize..out.len {
+        let hi = h.get(i *% 2) ?? return
+        let lo = h.get(i *% 2 +% 1) ?? return
+        out[i] = (nibble(*hi) << 4) | nibble(*lo)
+    }
+}
+
+fn hex(w: dyn io.Writer, b: []u8) !void {
+    for x in b { fmt("{:02x}", x).write_to(w)? }
+    w.print("\n")?
+    Ok({})
+}
+
+// Encrypts `msg` with a fresh cipher, `msg[0..k]` then `msg[k..]`.
+fn split_encrypt(key: &[16]u8, iv: &[16]u8, msg: []u8, k: usize, out: []mut u8) CryptoError!void {
+    var e = Aes128Cfb8.encryptor(key, iv)?
+    errdefer e.deinit()
+    let a = msg.slice(0, k) ?? return Err(CryptoError.InvalidLength)
+    let b = msg.slice(k, msg.len) ?? return Err(CryptoError.InvalidLength)
+    let oa = out.slice_mut(0, k) ?? return Err(CryptoError.InvalidLength)
+    e.update(a, oa)?
+    let ob = out.slice_mut(k, out.len) ?? return Err(CryptoError.InvalidLength)
+    e.update(b, ob)?
+    e.deinit()
+    Ok({})
+}
+
+fn round_trip(key: &[16]u8, iv: &[16]u8, msg: []u8, buf: []mut u8) CryptoError!bool {
+    var e = Aes128Cfb8.encryptor(key, iv)?
+    errdefer e.deinit()
+    e.update(msg, buf)?
+    e.deinit()
+    var d = Aes128Cfb8.decryptor(key, iv)?
+    errdefer d.deinit()
+    d.update_in_place(buf)?
+    d.deinit()
+    Ok(ct.eq(buf, msg))
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    var key: [16]u8 = [0u8] ** 16
+    unhex("2b7e151628aed2a6abf7158809cf4f3c", &mut key)
+    var iv: [16]u8 = [0u8] ** 16
+    unhex("000102030405060708090a0b0c0d0e0f", &mut iv)
+    var pt: [18]u8 = [0u8] ** 18
+    unhex("6bc1bee22e409f96e93d7e117393172aae2d", &mut pt)
+    var ctv: [18]u8 = [0u8] ** 18
+    unhex("3b79424c9c0dd436bace9e0ed4586a4f32b9", &mut ctv)
+
+    var e = Aes128Cfb8.encryptor(&key, &iv)?
+    errdefer e.deinit()
+    var got: [18]u8 = [0u8] ** 18
+    e.update(&pt, &mut got)?
+    e.deinit()
+    w.print("F.3.7 encrypt: ")?
+    hex(w, &got)?
+    var d = Aes128Cfb8.decryptor(&key, &iv)?
+    errdefer d.deinit()
+    var back: [18]u8 = [0u8] ** 18
+    d.update(&ctv, &mut back)?
+    d.deinit()
+    w.print("F.3.8 decrypt: ")?
+    hex(w, &back)?
+
+    // every split point of a 64-byte stream
+    var msg: [64]u8 = [0u8] ** 64
+    for i in 0usize..64 { msg[i] = (i *% 37 +% 11).truncate(u8) }
+    var whole: [64]u8 = [0u8] ** 64
+    split_encrypt(&key, &iv, &msg, 64, &mut whole)?
+    var agree = true
+    var splits: usize = 0
+    for k in 0usize..65 {
+        var part: [64]u8 = [0u8] ** 64
+        split_encrypt(&key, &iv, &msg, k, &mut part)?
+        agree = agree and ct.eq(&part, &whole)
+        splits = splits +% 1
+    }
+    fmt("every split of 64 bytes agrees: {} ({} splits)\n", agree, splits).write_to(w)?
+    var inplace: [64]u8 = msg
+    var e2 = Aes128Cfb8.encryptor(&key, &iv)?
+    errdefer e2.deinit()
+    let ip: []mut u8 = &mut inplace
+    let first = ip.slice_mut(0, 29) ?? return Err(error.Slice)
+    e2.update_in_place(first)?
+    let ip2: []mut u8 = &mut inplace
+    let rest = ip2.slice_mut(29, 64) ?? return Err(error.Slice)
+    e2.update_in_place(rest)?
+    e2.deinit()
+    fmt("in place agrees: {}\n", ct.eq(&inplace, &whole)).write_to(w)?
+
+    // encrypt-then-decrypt of every length 0..300
+    var big: [300]u8 = [0u8] ** 300
+    for i in 0usize..300 { big[i] = (i *% 131 +% 7).truncate(u8) }
+    var buf: [300]u8 = [0u8] ** 300
+    var all_ok = true
+    for n in 0usize..301 {
+        let m = big.slice(0, n) ?? return Err(error.Slice)
+        let bs: []mut u8 = &mut buf
+        let b = bs.slice_mut(0, n) ?? return Err(error.Slice)
+        all_ok = all_ok and round_trip(&key, &iv, m, b)?
+    }
+    fmt("round trips 0..300: {}\n", all_ok).write_to(w)?
+
+    // length rules
+    var e3 = Aes128Cfb8.encryptor(&key, &iv)?
+    errdefer e3.deinit()
+    var small: [3]u8 = [9u8] ** 3
+    let r = e3.update("four", &mut small)
+    var name: []u8 = "other"
+    match r {
+        Err(CryptoError.InvalidLength) => { name = "InvalidLength" },
+        _ => {},
+    }
+    let untouched = small[0] == 9 and small[1] == 9 and small[2] == 9
+    fmt("wrong output length: {}, untouched: {}\n", name, untouched).write_to(w)?
+    var none: [0]u8 = [0u8] ** 0
+    e3.update("", &mut none)?
+    e3.update_in_place(&mut none)?
+    e3.deinit()
+    w.print("empty input: ok\n")?
+    fmt("live allocations: {}\n", env.alloc_stats().live_allocations).write_to(w)?
+    env.finish()
+    Ok({})
+}
