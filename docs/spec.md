@@ -799,12 +799,13 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 ```
 charmi/
   charmi0/            # Python bootstrap compiler
-    __main__.py       # CLI: charmi0 build|run|test|check|fmt file.charmi (build|run --leak-check)
+    __main__.py       # CLI: charmi0 build|run|test|check|fmt file.charmi (build|run --leak-check), charmi0 bindgen header.h
     lexer.py  parser.py  ast.py  resolve.py
     sema.py  types.py  comptime.py  macros.py
     cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
     codegen.py  driver.py  diagnostics.py
     fmt/              # the formatter, charmi0 fmt (syntax only: lexer + parser)
+    bindgen/          # charmi0 bindgen: C headers to Charmi bindings through libclang
   std/                # standard library in Charmi
   rt/                 # tiny C shim only if needed (entry point, syscalls), later replaced
   tests/
@@ -1183,7 +1184,7 @@ Runs after Phase 5.2 and closes Phase 5, so the vector code in std is written on
 ### Phase 6: Systems capability
 
 - [x] `@repr(c)`, `@export`, variadic externs, function pointers, `@link` (7.2).
-- [ ] `charmi bindgen` via libclang (can be written in Python first).
+- [x] `charmi bindgen` via libclang (can be written in Python first).
 - [ ] `std.net`: TCP/UDP, DNS, non-blocking sockets.
 - [ ] `std.event`: epoll (Linux) and kqueue (macOS).
 - [ ] `std.thread` (spawn with stack size, spawn hands the closure back on failure, scoped threads, linear `JoinHandle`), `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Channel`), `Send`/`Sync` checks.

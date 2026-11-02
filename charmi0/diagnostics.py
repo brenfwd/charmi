@@ -318,6 +318,11 @@ ERROR_CODES: dict[str, str] = {
     "D003": "program exceeds a compiler implementation limit (nesting too deep, value too large to track)",
     "D004": "invalid `charmi.toml`",
     "D005": "the standard library does not support this target yet",
+    # `charmi0 bindgen` (phase 6b, decisions D-340): no loadable libclang
+    # (the message names the four ways to provide one), and a C header with
+    # errors (nothing is written).
+    "D006": "libclang is not available for `charmi0 bindgen`",
+    "D007": "the C header does not parse",
     "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }

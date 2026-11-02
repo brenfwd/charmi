@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 import llvmlite.binding as llvm
@@ -179,9 +182,58 @@ def run_programs() -> list[tuple[str, str, str | None]]:
     return out
 
 
+BINDGEN_DIRECTIVE = re.compile(r"^\s*//\s*c-bindgen\s*:(.*)$", re.MULTILINE)
+
+
+def bindgen_root(entry: str | None, tmp: str) -> tuple[list[str], str]:
+    """Phase 6b (D-341): the bindings of a file's `// c-bindgen:` lines,
+    generated below ``tmp`` as tests/run_tests.py does -- the search paths
+    to add, and bindgen's output if it failed."""
+    if entry is None:
+        return [], ""
+    with open(entry, encoding="utf-8") as f:
+        text = f.read()
+    found = BINDGEN_DIRECTIVE.findall(text)
+    if len(found) == 0:
+        return [], ""
+    base = os.path.dirname(entry)
+    for rest in found:
+        args = rest.split()
+        if not os.path.isabs(args[0]):
+            args[0] = os.path.join(base, args[0])
+        for k in range(len(args) - 1):
+            if args[k] == "-o":
+                args[k + 1] = os.path.join(tmp, args[k + 1])
+                os.makedirs(os.path.dirname(args[k + 1]), exist_ok=True)
+        p = subprocess.run([sys.executable, "-m", "charmi0", "bindgen"] + args, cwd=ROOT, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, timeout=120)
+        if p.returncode != 0:
+            return [], p.stdout
+    return [tmp], ""
+
+
+def needs_skipped_bindgen(entry: str | None) -> bool:
+    """A `// c-bindgen:` program under CHARMI_SKIP_BINDGEN=1 (D-341)."""
+    if entry is None or os.environ.get("CHARMI_SKIP_BINDGEN", "") != "1":
+        return False
+    with open(entry, encoding="utf-8") as f:
+        return BINDGEN_DIRECTIVE.search(f.read()) is not None
+
+
 def unoptimized_ir(directory: str, entry: str | None) -> tuple[str | None, str]:
     """Codegen's IR of a program (a file, or the package in ``directory``),
     or None with the diagnostics."""
+    tmp = tempfile.mkdtemp(prefix="charmi-audit-")
+    try:
+        return unoptimized_ir_in(directory, entry, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def unoptimized_ir_in(directory: str, entry: str | None, tmp: str) -> tuple[str | None, str]:
+    search, err = bindgen_root(entry, tmp)
+    if err != "":
+        return None, "charmi0 bindgen failed:\n" + err
     diags = Diagnostics()
     stdlib = None
     if os.path.isdir(os.path.join(directory, "std")):
@@ -199,7 +251,7 @@ def unoptimized_ir(directory: str, entry: str | None) -> tuple[str | None, str]:
         path, err = project.entry_module_file(sp)
         if path == "":
             return None, err
-    opts = driver.Options(opt_level=0, stdlib=stdlib, manifest=manifest)
+    opts = driver.Options(opt_level=0, stdlib=stdlib, manifest=manifest, search_paths=search)
     res = driver.compile_file(path, opts, diags)
     if res.ir_text is None or diags.has_errors:
         return None, diags.render("short")
@@ -250,13 +302,21 @@ def test_mode_ir(t: testrun.Target) -> tuple[str | None, str]:
     """Codegen's IR of the test executable of ``t``."""
     if t.empty:
         return None, "no module"
-    diags = Diagnostics()
-    opts = driver.Options(opt_level=0, manifest=t.manifest, entry_main=t.entry_main, tests=True, test_runner=True,
-                          test_scope=t.scope, test_files=t.files)
-    res = driver.compile_file(t.path, opts, diags)
-    if res.ir_text is None or diags.has_errors:
-        return None, diags.render("short")
-    return res.ir_text, ""
+    tmp = tempfile.mkdtemp(prefix="charmi-audit-")
+    try:
+        entry = t.path if t.manifest is None and t.path.endswith(".charmi") else None
+        search, err = bindgen_root(entry, tmp)
+        if err != "":
+            return None, "charmi0 bindgen failed:\n" + err
+        diags = Diagnostics()
+        opts = driver.Options(opt_level=0, manifest=t.manifest, entry_main=t.entry_main, tests=True,
+                              test_runner=True, test_scope=t.scope, test_files=t.files, search_paths=search)
+        res = driver.compile_file(t.path, opts, diags)
+        if res.ir_text is None or diags.has_errors:
+            return None, diags.render("short")
+        return res.ir_text, ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def optimized_ir(ir_text: str, level: int) -> tuple[object, str]:
@@ -370,6 +430,8 @@ def audit_program(prog: tuple[str, str, str | None]) -> list[str]:
     """The audit's problems with one program of ``run_programs`` (run in a
     worker process, tests/procs.py)."""
     label, directory, entry = prog
+    if needs_skipped_bindgen(entry):
+        return []
     ir, err = unoptimized_ir(directory, entry)
     if ir is None:
         return [f"{label}: does not compile\n{err}"]
@@ -386,7 +448,7 @@ def audit_test_executable(item: tuple[str, testrun.Target, str | None]) -> list[
     """The audit's problems with one test executable of
     ``test_mode_targets`` (in a worker process, tests/procs.py)."""
     label, t, _stdlib = item
-    if t.empty:
+    if t.empty or needs_skipped_bindgen(t.path if t.path.endswith(".charmi") else None):
         return []
     ir, err = test_mode_ir(t)
     if ir is None:

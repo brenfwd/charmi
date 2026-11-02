@@ -153,6 +153,8 @@ emitted. The **line** of the primary span is part of the test contract
 | N013 (warning) | resolve | the import that resolved the shadowed module (the `.*` import for a package import), once per module path (D-106) |
 | D004 | project (driver) / resolve | the line of the offending `charmi.toml` key, or the line a TOML syntax error names (D-101) |
 | D005 | driver (after resolve) | no span: `std.sys` is in the module graph and the target OS (`--target`, else the host) is not Linux (phase 5b, D-222) |
+| D006 | `charmi0 bindgen` (`bindgen/__init__.py`) | no span: no loadable libclang or no Python bindings; notes list the libraries tried and the four fixes (phase 6b, D-340) |
+| D007 | `charmi0 bindgen` | the location clang gives for each error of the C header (one per error; nothing is written) (phase 6b, D-340) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
 | N001 / N005 / N006 / N007 / N012 / N014 / T016 (untaken branches; phase 4i) | sema (`UntakenResolver`, `Checker.resolve_untaken`, reported by `emit_untaken_errors` when sema ends) | the name as written in an untaken `comptime if` branch (or a `comptime for` body with no iteration), once per (code, place) of the program (`diag_place`: the span and, in expanded code, the token's origin), without instance or iteration notes; never where a checked branch reported any error at the same place; no N001 after a statement that may be a macro call, or in a block whose macro call failed to expand (D-208, D-209) |
 | N008 | sema | the private field's name (`p.y`, a pattern's `y`); for a struct literal (also of a field-less struct of another module, D-089) the literal's type expression (D-086) |
@@ -2931,6 +2933,71 @@ manifest first -- and passed to `cc` after the objects and before the `-l` libra
 first-seen order).  `Options.emit_obj_path` (`--emit-obj PATH`) adds the "object" stage (`write_object`): the
 module's object, with the start-up only when the program has `main`; given alone, no executable is linked.
 
+### `charmi0 bindgen` (phase 6b, D-340, D-341)
+
+`charmi0/bindgen/` turns a C header into a Charmi module through libclang; it shares no stage with the compiler
+(it imports only `targets`, `diagnostics`, `lexer` / `resolve` for the reserved names, and `fmt`).  The command
+is dispatched in `__main__.main_inner` before `parse_args`, like `fmt`.
+
+Pipeline (`bindgen.generate`):
+
+1. **`clang_env.py`** -- `load()` imports `clang.cindex` (the `bindgen` uv group: the PyPI `libclang==18.1.1`
+   wheel; `uv sync --group bindgen` verified on the reference host, which also has `libclang-21.so.1`) and
+   chooses the library: `CHARMI_LIBCLANG`, the wheel's `clang/native/libclang.so`, `ctypes.util.find_library
+   ("clang")`, `/usr/lib/llvm-*/lib/libclang*.so*` and `/usr/lib/*/libclang-*.so.*` newest first
+   (`system_candidates`, `version_key`); once per process (`LOADED`), `EnvError` -> D006 otherwise.
+   `include_args(cross)` gives `-resource-dir` (`clang -print-resource-dir`, else `cc -E -v`) and, for a host
+   build, `cc -E -v`'s search list as `-isystem`.  `Extra` declares, with ctypes, the libclang calls the
+   bindings lack: `clang_Cursor_Evaluate` and the `clang_EvalResult_*` getters, `clang_Cursor_isFunctionInlined`,
+   `clang_Cursor_isMacroFunctionLike`, `clang_Type_getNullability` / `clang_Type_getModifiedType`
+   (`strip_attributed`), and `arg_types` / `kind_id` / `known_kind`, which read type kinds without the bindings'
+   `TypeKind.from_id` (it raises ValueError for attributed types and `_Float16`; an unknown kind is a skip, and
+   `Walker.analyze` turns any ValueError left into a skip, never I001).
+2. **`walk.py`** -- `Walker.parse()` (`-x c -std=gnu17`, `-target`, the include arguments, `--clang-arg`s;
+   `PARSE_DETAILED_PROCESSING_RECORD` for macros, `CXTranslationUnit_IncludeAttributedTypes` for `_Nonnull`);
+   errors become `ClangError`s -> D007.  `run()` walks the
+   translation unit's top-level cursors once, in order: roots (`in_scope`: HEADER's own declarations, or with
+   `--allow` a full match of the C name, the header path or its base name) are `reach`ed -- a `Decl` keyed by
+   USR (location for the rare cursor without one) put on a FIFO worklist once (`decls` is the visited map);
+   `--block` marks a decl "blocked" instead.  A function reached again (`redeclared`) takes a prototype over a
+   K&R declaration and records an `__asm__` label (`asm_label`; such a function is skipped).  `analyze` maps each worklist decl's types (`types.Mapper`), which
+   `reach`es every record, enum and typedef it names and records the uses (`Use(key, by_value)`); nothing
+   recurses over declarations, so self-referential records, cycles, chains and repeated inclusion are linear.
+   Records: fields from `Type.get_fields()` (C11 anonymous members included, named `anonN`), offsets from
+   `get_field_offsetof`, `layout_problem` recomputes Charmi's C layout (D-330/D-332) and compares it with
+   clang's size, alignment and offsets.  `propagate()` is a second worklist over the reverse use edges
+   (skipped / blocked / `value_opaque`, D-340).  `eval_macros` builds the second translation unit
+   (`__charmi_bindgen_macros.c`, unsaved, beside the header, the header through `-include`; a `sizeof` per macro
+   tells an embedded NUL) and keeps integer, float and narrow string results; `dynamic_use` (a worklist over
+   `macro_defs`, every macro of the TU) skips macros reaching `__FILE__`, `__LINE__`, `__DATE__`, ....
+   Decls are returned sorted by `order` = (file's first-include index, offset, name).
+3. **`types.py`** -- `Mapper.map(t, pos)` returns a `CType` tree ("prim", "ptr", "array", "fn", "named" by key);
+   `Skip(reason)` for what Charmi cannot express.  An attributed type is unwrapped, its outermost nullability
+   deciding the pointer under it.  Positions (`PARAM`, `RESULT`, `FIELD`, `POINTEE`, `ALIAS`,
+   `ELEM`, `CB_PARAM`, `CB_RESULT`) decide nullability; `KNOWN_TYPEDEFS` maps `size_t`, `intN_t`, ... by name.
+   The loop over one type is bounded by the C type expression (`MAX_TYPE_DEPTH`).
+4. **`emit.py`** -- `assign_names` (ordinary names, then tags, anonymous records `Parent_field`, macros;
+   `is_reserved` = keywords, built-in types and variants, `_`, `Self`, `Range`, `Vector`, `Option`, `Result`;
+   trailing `_` with a `// renamed:` comment; `charmi_ident` replaces characters a Charmi identifier cannot hold
+   by `_`; an extern needing a rename is skipped).  `Emitter.render` writes the header lines, the types and
+   constants in order (`emission_order`: source order, a typedef deferred until the records and typedefs it
+   names are written, with counts so it is linear) (each struct and union followed by its `comptime` layout
+   block of `comptime if T.size != N { @compile_error(..) }` lines), `@link`, and one extern block.  The text
+   is then formatted with `fmt.format_source`; output is written atomically (`write_atomic`) or to stdout.
+
+Mapping table and skip reasons: D-340.  Skip reasons in the output: `long double`, `_Complex`, `__int128`,
+`wchar_t`, a C type the bindings do not know (`_Float16`), an `__asm__` label, a name that is not a Charmi
+identifier (for a function), an empty struct or incomplete enum (opaque), a macro using `__FILE__` / `__LINE__` /
+..., a wide or NUL-holding string macro, non-UTF-8 tokens, a flexible / zero-length / unknown-length array, a bitfield, a field not at a byte offset, a layout
+Charmi cannot express (attribute or pragma), a packed union, a `static` or `inline` function, a global variable,
+a function-like macro, a macro that is not an integer, float or string constant, a name an extern cannot be
+renamed from, and the uses of any of these (by value for an opaque record).  Tests: tests/unit/test_bindgen.py
+(goldens in tests/bindgen for x86-64 and aarch64, each `charmi0 check`ed for its target; committed bindings
+current; CLI; robustness and @performance scaling), the `c-bindgen` run tests (bindgen_clib, bindgen_zlib,
+bindgen_pkg, bindgen_regress, tests/test/bindgen_tests), the rejects c011_bindgen_layout, n007_bindgen_not_pub,
+p005_bindgen_const_len, n001_bindgen_skipped, and tests/lsp `BindgenFeatureTest`; the review regressions are the
+golden tests/bindgen/regressions.h and `ReviewTests`.
+
 ### The build target (phase 5.3, D-324)
 
 charmi0/targets.py: `FEATURES` / `IMPLIES` / `CPUS` per architecture,
@@ -3281,6 +3348,12 @@ writes anything.  ci.sh then checks every tree with `fmt --check`.
   compiles each file beside the test with `cc -c -fPIC` at the variant's `-O`
   level (and `-g`) into the build directory and links the object through
   `--link-arg` (`Expectations.c_sources`, `c_objects`).
+  Phase 6b (D-341) adds repeatable `// c-bindgen: HEADER [FLAGS...] -o
+  MODULE.charmi` lines (run, reject and `tests/test` cases): the harness runs
+  `charmi0 bindgen` first (`bindgen_modules`; HEADER relative to the test
+  unless absolute), writes MODULE (a relative module path, `c/zlib.charmi`)
+  below a temporary root and builds with `-I ROOT`; under
+  `CHARMI_SKIP_BINDGEN=1` such a case passes as "skipped".
 * `tests/reject/**/*.charmi` -- must fail to compile with exactly the listed
   errors (set equality on (file, code, line); the file is the test itself
   unless `in FILE` is given, see multi-file tests below):

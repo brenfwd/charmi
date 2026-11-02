@@ -2101,3 +2101,50 @@ class StrFmtFeatureTest(unittest.TestCase):
             self.assertIn("`std.str.fmt` made this code", rel)
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
+
+
+class BindgenFeatureTest(unittest.TestCase):
+    """Phase 6b (decisions D-340): modules `charmi0 bindgen` generated --
+    the committed zlib bindings of examples/ and a golden with structs,
+    unions and their `comptime` layout assertions -- open with no
+    diagnostics, and hover over generated declarations shows their doc
+    comment and signature (and the C layout for a struct)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "examples", "bindings", "zlib.charmi"), encoding="utf-8") as f:
+            cls.zlib = f.read()
+        with open(os.path.join(root, "tests", "bindgen", "structs.x86_64.charmi"), encoding="utf-8") as f:
+            cls.structs = f.read()
+        cls.c = LspClient()
+        cls.init = cls.c.initialize()
+        cls.zuri = uri_for("bindgen_zlib.charmi")
+        cls.suri = uri_for("bindgen_structs.charmi")
+        cls.zdiags = cls.c.open(cls.zuri, cls.zlib)
+        cls.sdiags = cls.c.open(cls.suri, cls.structs)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.c.shutdown_and_exit()
+
+    def hover(self, uri: str, text: str, needle: str, delta: int = 0) -> str:
+        line, ch = find(text, needle, 0, delta)
+        return ffi_hover_text(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.zdiags, [])
+        self.assertEqual(self.sdiags, [])
+
+    def test_hover_generated_function(self):
+        h = self.hover(self.zuri, self.zlib, "fn crc32", 3)
+        self.assertIn('extern "c" fn crc32(crc: u64, buf: *u8, len: u32) u64', h)
+
+    def test_hover_generated_alias_and_macro(self):
+        self.assertIn("C `typedef uLong`", self.hover(self.zuri, self.zlib, "const uLong", 6))
+        self.assertIn("C `#define Z_OK`", self.hover(self.zuri, self.zlib, "const Z_OK", 6))
+
+    def test_hover_generated_struct_layout(self):
+        h = self.hover(self.suri, self.structs, "const wire", 6)
+        self.assertIn("C `struct wire`", h)
+        self.assertIn("C layout (packed): size 7, align 1", h)

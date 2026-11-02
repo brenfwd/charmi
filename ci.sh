@@ -120,7 +120,11 @@ trap 'stop_all 130' INT
 trap 'stop_all 143' TERM
 
 # Create or update the environment once, before stages run `uv run` at once.
-uv run python -c "" || exit 2
+# The corpus and unit stages run with the `bindgen` dependency group (the
+# libclang wheel `charmi0 bindgen` needs; phase 6b, decisions D-340): its
+# tests (tests/unit/test_bindgen.py, the `// c-bindgen:` run tests) are
+# skipped only when CHARMI_SKIP_BINDGEN=1 is set.
+uv run --group bindgen python -c "" || exit 2
 
 # charmi0's std AST cache (phase 5i, decisions D-286) lives below
 # $XDG_CACHE_HOME: this run gets an empty one of its own, shared by its
@@ -153,14 +157,14 @@ start() {
 }
 
 if [ -n "$quick" ]; then
-    start corpus "corpus + unit (quick)" uv run python tests/run_tests.py --unit -j "$jobs" "$@"
+    start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
     start std "std -O0" uv run charmi0 test std
 else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
     # (decisions D-098); from the same front end as that build.
     start corpus "corpus + variants + unit" env CHARMI_PERF=skip \
-        uv run python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
+        uv run --group bindgen python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     start std "std -O0" uv run charmi0 test std
     start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
@@ -204,7 +208,7 @@ done
 if [ -z "$quick" ]; then
     # Serial, after everything above: nothing else competes for the CPU
     # the performance tests time.
-    start performance "performance (serial)" uv run python tests/run_tests.py --perf
+    start performance "performance (serial)" uv run --group bindgen python tests/run_tests.py --perf
     report performance
 fi
 

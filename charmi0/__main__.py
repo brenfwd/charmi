@@ -7,6 +7,11 @@
     python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags]
     python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...
+    python -m charmi0 bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]... [--block REGEX]... [--link LIB] [--pub]
+
+``bindgen`` (phase 6b, decisions D-340; ``bindgen/``) generates Charmi
+bindings from a C header through libclang; like ``fmt`` it is dispatched
+before the build flags are parsed and imports no LLVM.
 
 ``fmt`` (phase 5.2, decisions D-309; ``fmt/cli.py``) formats Charmi source
 in the one canonical style (docs/style.md).  It is dispatched before the
@@ -142,10 +147,15 @@ commands:
       nothing, prints a diff per file that would change and exits 1 if any
       would; `// fmt: ignore-file` as a file's first or last line skips it
 
+  bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]...
+             [--block REGEX]... [--link LIB] [--pub] [--error-format=human|short]
+      generate Charmi bindings (`extern "c"` functions, `@repr(c)` types,
+      constants) from a C header through libclang (`charmi0 bindgen --help`)
+
 exit status: 0 success, 1 compile errors, 2 usage or internal errors
 """
 
-COMMANDS = ("build", "run", "check", "test", "fmt")
+COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen")
 
 
 # `charmi0 test`'s default per-test time limit in seconds (D-216).
@@ -776,6 +786,10 @@ def main_inner(argv: list[str]) -> int:
         # Before `parse_args`, which parses build flags (decisions D-309).
         from .fmt import cli as fmt_cli
         return fmt_cli.main(argv[1:])
+    if len(argv) > 0 and argv[0] == "bindgen":
+        # Its own flags (phase 6b, decisions D-340); needs no LLVM.
+        from . import bindgen
+        return bindgen.main(argv[1:])
     try:
         args = parse_args(argv)
     except UsageError as exc:

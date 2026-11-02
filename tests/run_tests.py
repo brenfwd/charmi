@@ -121,7 +121,7 @@ EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env",
-                    "c-source")
+                    "c-source", "c-bindgen")
 
 # Package tests (decisions D-088, D-108).
 MANIFEST_NAME = "charmi.toml"
@@ -164,6 +164,11 @@ class Expectations:
         # the test) compiled with `cc -c` at each build's -O level and
         # linked through `--link-arg`.
         self.c_sources: list[str] = []
+        # Phase 6b (D-340): `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`
+        # -- `charmi0 bindgen` run before the build (HEADER relative to the
+        # test unless absolute), MODULE written to a directory added with
+        # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
+        self.bindgens: list[list[str]] = []
 
     def has_run_directives(self) -> bool:
         return self.stderr is not None or self.stdin is not None or self.has_run_args or len(self.run_env) > 0
@@ -246,6 +251,20 @@ def parse_expectations(text: str) -> Expectations:
                 exp.problems.append(f"line {lineno}: malformed `// c-source: FILE.c`")
             else:
                 exp.c_sources.append(f)
+            i += 1
+            continue
+        if name == "c-bindgen":
+            words = rest.split()
+            out_at = -1
+            for k in range(len(words) - 1):
+                if words[k] == "-o":
+                    out_at = k
+            mod = words[out_at + 1] if out_at >= 0 else ""
+            if (len(words) < 3 or out_at < 1 or not mod.endswith(".charmi") or mod.startswith("/")
+                    or ".." in mod.split("/")):
+                exp.problems.append(f"line {lineno}: malformed `// c-bindgen: HEADER [FLAGS...] -o MODULE.charmi`")
+            else:
+                exp.bindgens.append(words)
             i += 1
             continue
         if name == "run-args":
@@ -955,6 +974,9 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     if opts.lint_only:
         r = Result(case, PASS, "headers ok")
         return r, (r if also else None)
+    if len(spec.exp.bindgens) > 0 and skip_bindgen():
+        r = Result(case, PASS, "skipped: CHARMI_SKIP_BINDGEN=1 (needs libclang)")
+        return r, (r if also else None)
     if case.kind == "run" or case.kind == "test":
         if not also:
             return run_run_test(case, spec, opts, opts.variants), None
@@ -1073,6 +1095,40 @@ def c_objects(case: TestCase, sets: list[list[str]], tmp: str) -> tuple[list[lis
     return out, ""
 
 
+def skip_bindgen() -> bool:
+    """CHARMI_SKIP_BINDGEN=1: tests that need libclang are skipped (and say
+    so), never silently otherwise (phase 6b, D-340)."""
+    return os.environ.get("CHARMI_SKIP_BINDGEN", "") == "1"
+
+
+def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
+    """Run the `// c-bindgen:` directives of ``case`` (phase 6b, D-340):
+    the compiler flags that find the generated modules (``-I DIR``), and
+    bindgen's output if one failed ("" otherwise)."""
+    try:
+        exp = parse_expectations(read_source(case.path))
+    except OSError:
+        return [], ""
+    if len(exp.bindgens) == 0:
+        return [], ""
+    out_dir = os.path.join(tmp, "bindgen")
+    os.makedirs(out_dir, exist_ok=True)
+    base = os.path.dirname(case.path)
+    for words in exp.bindgens:
+        args = list(words)
+        if not os.path.isabs(args[0]):
+            args[0] = os.path.join(base, args[0])
+        for k in range(len(args) - 1):
+            if args[k] == "-o":
+                args[k + 1] = os.path.join(out_dir, args[k + 1])  # a module path below the root: `c/zlib.charmi`
+                os.makedirs(os.path.dirname(args[k + 1]), exist_ok=True)
+        argv = [sys.executable, "-m", "charmi0", "bindgen"] + args
+        res = run_process(argv, 120, ROOT)
+        if res.timed_out or res.start_error != "" or res.returncode != 0:
+            return [], f"$ {command_line(argv)}\n{res.start_error}{res.stdout}{res.stderr}"
+    return ["-I", out_dir], ""
+
+
 def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str) -> list[Build]:
     """Compile ``case`` once per flag set into ``tmp``.  With several sets
     the front end runs once (``charmi0 build|test --variants``): every
@@ -1088,6 +1144,15 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             comp.stderr = "the `// c-source:` helper did not compile:\n" + c_error
             failed.append(Build("cc", comp, "", tmp))
         return failed
+    bind_flags, bind_error = bindgen_modules(case, tmp)
+    if bind_error != "":
+        failed = []
+        for flags in sets:
+            comp = ProcResult()
+            comp.returncode = 2
+            comp.stderr = "the `// c-bindgen:` bindings were not generated:\n" + bind_error
+            failed.append(Build("bindgen", comp, "", tmp))
+        return failed
     with_c: list[list[str]] = []
     for k, flags in enumerate(sets):
         with_c.append(list(flags) + extra[k])
@@ -1098,7 +1163,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
             d = tmp if len(sets) == 1 else os.path.join(tmp, str(k))
             os.makedirs(d, exist_ok=True)
             exe = os.path.join(d, "a.out")
-            args = variant_argv(case, opts, flags, exe)
+            args = variant_argv(case, opts, flags, exe) + bind_flags
             comp = run_compiler(opts, args, compile_timeout(case, opts), case.cwd)
             builds.append(Build(command_line(opts.compiler + args), comp, exe, d))
         return builds
@@ -1106,6 +1171,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
     args = [case.kind if case.kind == "test" else "build"] + case.target() + ["--error-format=short", "--variants",
                                                                               ";".join(" ".join(f) for f in sets),
                                                                               "-o", vdir] + case.compiler_flags()
+    args += bind_flags
     whole = run_compiler(opts, args, compile_timeout(case, opts) * len(sets), case.cwd)
     for k, flags in enumerate(sets):
         base = os.path.join(vdir, str(k))
@@ -1245,14 +1311,18 @@ def needs_backend(expected: set[tuple[str, str, int]]) -> bool:
 
 
 def run_reject_test(case: TestCase, spec: CaseSpec, opts: Options) -> Result:
-    if needs_backend(spec.expected):
-        with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
+        bind_flags, bind_error = bindgen_modules(case, tmp)  # phase 6b, D-340
+        if bind_error != "":
+            return Result(case, FAIL, "the `// c-bindgen:` bindings were not generated:\n" + bind_error)
+        if needs_backend(spec.expected):
             exe = os.path.join(tmp, "a.out")
             argv = (opts.compiler + ["build"] + case.target() + ["-o", exe, "--error-format=short"]
-                    + case.compiler_flags())
+                    + case.compiler_flags() + bind_flags)
             return run_reject_argv(case, spec, opts, argv)
-    argv = opts.compiler + ["check"] + case.target() + ["--error-format=short"] + case.compiler_flags()
-    return run_reject_argv(case, spec, opts, argv)
+        argv = (opts.compiler + ["check"] + case.target() + ["--error-format=short"] + case.compiler_flags()
+                + bind_flags)
+        return run_reject_argv(case, spec, opts, argv)
 
 
 def run_reject_argv(case: TestCase, spec: CaseSpec, opts: Options, argv: list[str]) -> Result:
