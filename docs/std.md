@@ -289,6 +289,8 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   deepest call must fit it less a 16 KiB reserve (P007).  `h.join()`
   gives the `R`: on a fiber it parks, off the fibers it runs the scheduler
   until that fiber ends.  `s.run()` runs every fiber to the end;
+  `s.live()` (or `fiber.live()` on the thread itself, 0 without a
+  scheduler) counts the fibers started and not finished;
   `s.close()` runs the rest and frees the scheduler (every handle must be
   joined first: L008).  `fiber.spawn(stack_size, f)` starts one from a
   fiber, on its scheduler.

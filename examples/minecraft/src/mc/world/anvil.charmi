@@ -1,0 +1,1072 @@
+// mc.world.anvil: the world on disk in the Anvil region format (spec 11
+// Phase 6.1 item 7; decisions D-420).
+//
+// * A region file `DIR/region/r.<cx >> 5>.<cz >> 5>.mca` holds 32 x 32
+//   chunks.  Its 8 KiB header: 1,024 locations (a 3-byte offset in 4 KiB
+//   sectors and a 1-byte sector count, big-endian) and 1,024 timestamps
+//   (seconds), slot `(z & 31) * 32 + (x & 31)`.  A chunk is a 4-byte length
+//   (of what follows), compression type 2 (zlib) and the zlib stream of the
+//   chunk's file-form NBT, padded to whole sectors.
+// * The NBT is vanilla's: `DataVersion`, `xPos`, `zPos`, `yPos` -4,
+//   `Status` "minecraft:full", `sections` (each `Y`, `block_states` -- a
+//   palette of `{Name, Properties}` and, for more than one entry, `data`:
+//   max(4, bits) per entry, `64 / bits` to a long, none spanning two --
+//   and `biomes`, plains) and `Heightmaps` (MOTION_BLOCKING).  No
+//   `level.dat`: the flat world needs no seed or spawn.
+// * Loading reads one slot (`read_at`); a chunk whose slot, compression,
+//   zlib stream, NBT or fields are wrong is a `ChunkError` the world logs
+//   and regenerates; it never panics.  The zlib stream is the declared
+//   length (bounded by the slot's sectors) and inflates to at most
+//   `MAX_NBT` bytes (the `limit`).
+// * Saving rewrites a region whole: the dirty chunks' fresh payloads and
+//   every other valid slot of the old file, into `r.X.Z.mca.tmp`, synced,
+//   then renamed over the old file, so a crash leaves the old region or
+//   the new one, never half of each.
+package mc.world
+
+import mc.nbt
+import mc.proto.types.ProtoError
+import mc.version
+import mc.world
+import mc.world.Chunk
+import mc.world.SectionStore
+import std.collections.List
+import std.compress.InflateError
+import std.compress.zlib
+import std.fs.File
+import std.fs.Fs
+import std.io
+import std.io.ErrorKind
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.mem.Box
+import std.str.String
+import std.str.fmt
+
+/// A sector of a region file.
+pub const SECTOR: usize = 4096
+/// The header: locations and timestamps.
+pub const HEADER: usize = 8192
+/// Chunks in a region (32 x 32).
+pub const SLOTS: usize = 1024
+/// The most sectors one chunk may take (the count is one byte).
+pub const MAX_SECTORS: usize = 255
+/// Compression type 2: zlib.
+pub const ZLIB: u8 = 2
+/// The most bytes a chunk's NBT may inflate to (a full chunk of this
+/// server's is under 200 KB).
+pub const MAX_NBT: usize = 4194304
+/// The zlib level of saved chunks (vanilla's default).
+pub const LEVEL: Range(u8, 0, 10) = 6
+
+/// The filesystem and the log the world uses (the directory is the
+/// world's own `String`: a slice here would let every `&mut World`
+/// method's slice arguments be stored in it, for the borrow checker).
+pub const Disk = struct {
+    pub fs: &Fs,
+    pub out: io.Stdout,
+}
+
+/// Why a chunk could not be read or written.
+pub const ChunkError = enum {
+    /// The slot points outside the file or its sectors are too few.
+    BadSlot,
+    /// Not compression type 2 (zlib).
+    BadCompression,
+    /// The zlib stream is bad, cut short or inflates past `MAX_NBT`.
+    Inflate,
+    /// The NBT does not parse (or has bytes after its root).
+    BadNbt,
+    /// A field is missing, has the wrong tag or is out of range.
+    BadChunk,
+    /// A block state this server does not know.
+    UnknownBlock,
+    /// The compressed chunk needs more than 255 sectors.
+    TooLarge,
+    /// Reading or writing the file failed.
+    Io,
+    OutOfMemory,
+}
+
+/// The name of a chunk error, for the log.
+pub fn error_name(e: ChunkError) []u8 {
+    match e {
+        ChunkError.BadSlot => "bad slot",
+        ChunkError.BadCompression => "not zlib",
+        ChunkError.Inflate => "bad zlib data",
+        ChunkError.BadNbt => "bad NBT",
+        ChunkError.BadChunk => "bad chunk fields",
+        ChunkError.UnknownBlock => "unknown block",
+        ChunkError.TooLarge => "too large",
+        ChunkError.Io => "I/O error",
+        ChunkError.OutOfMemory => "out of memory",
+    }
+}
+
+fn nbt_error(e: ProtoError) ChunkError {
+    match e {
+        ProtoError.OutOfMemory => ChunkError.OutOfMemory,
+        _ => ChunkError.BadNbt,
+    }
+}
+
+fn oom(r: AllocError!void) ChunkError!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(ChunkError.OutOfMemory),
+    }
+}
+
+/// The region coordinate of a chunk coordinate.
+pub fn region_of(c: i32) i32 { c >> 5 }
+
+/// The slot of chunk (x, z) in its region.
+pub fn slot_of(x: i32, z: i32) usize {
+    let lx = (x.bit_cast(u32) & 31) as usize
+    let lz = (z.bit_cast(u32) & 31) as usize
+    lz * 32 + lx
+}
+
+/// `DIR/region/r.RX.RZ.mca` (with `.tmp` after it when `tmp`) into `out`.
+pub fn region_path(dir: []u8, rx: i32, rz: i32, tmp: bool, out: &mut String) AllocError!void {
+    let suffix: []u8 = if tmp { ".tmp" } else { "" }
+    fmt("{}/region/r.{}.{}.mca{}", dir, rx, rz, suffix).append_to(out)
+}
+
+/// `DIR/region` into `out`.
+pub fn region_dir(dir: []u8, out: &mut String) AllocError!void {
+    fmt("{}/region", dir).append_to(out)
+}
+
+// -- big-endian helpers -----------------------------------------------------------
+
+fn be_at(b: []u8, at: usize, n: usize) ?u64 {
+    var v: u64 = 0
+    var i: usize = 0
+    while i < n {
+        v = (v << 8) | (*(b.get(at +% i) ?? return None) as u64)
+        i += 1
+    }
+    Some(v)
+}
+
+fn put_be32(out: &mut List(u8), at: usize, v: u32) void {
+    var i: usize = 0
+    while i < 4 {
+        let shift = (3 -% i) *% 8
+        match out.get_mut(at +% i) {
+            Some(b) => { *b = v.shr_wrapping(shift.truncate(u32)).truncate(u8) },
+            None => {},
+        }
+        i += 1
+    }
+}
+
+// -- the chunk NBT ----------------------------------------------------------------
+
+/// The bits per entry of a saved palette of `n` entries (n > 1): at least 4.
+pub fn palette_bits(n: usize) Range(u32, 4, 13) {
+    let b = version.bits_for((n -% 1).truncate(u32)) as u32
+    if b <= 4 { return 4 }
+    if b >= 12 { return 12 }
+    b
+}
+
+/// The longs of 4,096 entries of `bits` each, `64 / bits` to a long.
+pub fn data_longs(bits: Range(u32, 4, 13)) usize {
+    let per = 64 / bits
+    ((4096 + per - 1) / per) as usize
+}
+
+// The block named `name` (namespaced) with its one property, if this
+// server knows it.
+fn state_named(name: []u8, key: []u8, value: []u8, has_prop: bool) ?u16 {
+    for b in &version.BLOCKS {
+        if not mem.eql(u8, b.ident, name) { continue }
+        var want: ?version.BlockProp = None
+        for p in &version.BLOCK_PROPS {
+            if p.state == b.state { want = Some(p) }
+        }
+        match want {
+            Some(p) => {
+                if has_prop and mem.eql(u8, p.key, key) and mem.eql(u8, p.value, value) {
+                    return Some(b.state)
+                }
+                return None
+            },
+            None => {
+                if has_prop { return None }
+                return Some(b.state)
+            },
+        }
+    }
+    None
+}
+
+// The table entry of a state (None: not one this server knows).
+fn block_info(state: u16) ?version.BlockInfo {
+    for b in &version.BLOCKS {
+        if b.state == state { return Some(b) }
+    }
+    None
+}
+
+fn block_prop(state: u16) ?version.BlockProp {
+    for p in &version.BLOCK_PROPS {
+        if p.state == state { return Some(p) }
+    }
+    None
+}
+
+// Every block state of the chunk is one this server can name.
+fn all_known(c: &Chunk) bool {
+    for s in c.sections.as_slice() {
+        match s {
+            SectionStore.Uniform(v) => {
+                if block_info(*v).is_none() { return false }
+            },
+            SectionStore.Full(b) => {
+                let cells = b.get()
+                var last: u16 = version.STATE_AIR
+                for i in 0usize..4096usize {
+                    let v = cells[i]
+                    if v != last {
+                        if block_info(v).is_none() { return false }
+                        last = v
+                    }
+                }
+            },
+        }
+    }
+    true
+}
+
+fn poom(r: AllocError!void) ProtoError!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(ProtoError.OutOfMemory),
+    }
+}
+
+// One palette entry: `{Name: "minecraft:..", Properties: {k: v}}` (an
+// unknown state, which `all_known` rules out first, is air).
+fn put_entry(w: &mut nbt.Writer, state: u16) ProtoError!void {
+    let b = block_info(state) ?? version.BLOCKS[0]
+    w.begin_compound("", false)?
+    w.string("Name", b.ident, false)?
+    match block_prop(state) {
+        Some(p) => {
+            w.begin_compound("Properties", false)?
+            w.string(p.key, p.value, false)?
+            w.end_compound()?
+        },
+        None => {},
+    }
+    w.end_compound()
+}
+
+// A section's `block_states`: the palette (in order of first use) and,
+// for more than one entry, the packed indices.
+fn put_states(w: &mut nbt.Writer, s: &SectionStore, alloc: Allocator) ProtoError!void {
+    w.begin_compound("block_states", false)?
+    match s {
+        SectionStore.Uniform(v) => {
+            w.begin_list("palette", nbt.TAG_COMPOUND, false)?
+            put_entry(w, *v)?
+            w.end_list()?
+        },
+        SectionStore.Full(b) => put_full(w, b.get(), alloc)?,
+    }
+    w.end_compound()
+}
+
+fn put_full(w: &mut nbt.Writer, cells: &[4096]u16, alloc: Allocator) ProtoError!void {
+    var palette = List(u16).init(alloc)
+    errdefer palette.deinit()
+    var index: [4096]u16 = [0u16] ** 4096
+    for i in 0usize..4096usize {
+        let v = cells[i]
+        var k: usize = 0
+        var found = false
+        for p in palette.as_slice() {
+            if p == v {
+                found = true
+                break
+            }
+            k = k +% 1
+        }
+        if not found { poom(palette.push(v))? }
+        index[i] = k.truncate(u16)
+    }
+    w.begin_list("palette", nbt.TAG_COMPOUND, false)?
+    for p in palette.as_slice() { put_entry(w, p)? }
+    w.end_list()?
+    if palette.len() > 1 {
+        let bits = palette_bits(palette.len())
+        let per = 64 / bits
+        var longs = List(i64).init(alloc)
+        errdefer longs.deinit()
+        var i: usize = 0
+        while i < 4096 {
+            var word: u64 = 0
+            var j: u32 = 0
+            while j < per and i < 4096 {
+                let sh = j *% bits
+                let shift: Range(u32, 0, 64) = if sh < 64 { sh } else { 0 }
+                word = word | ((index[i] as u64) << shift)
+                i = i +% 1
+                j = j +% 1
+            }
+            poom(longs.push(word.bit_cast(i64)))?
+        }
+        w.long_array("data", longs.as_slice())?
+        longs.deinit()
+    }
+    palette.deinit()
+    Ok({})
+}
+
+/// Appends chunk (x, z) as file-form NBT to `out` (`UnknownBlock` for a
+/// state this server cannot name; on `Err` `out` is as it was).
+pub fn encode_nbt(c: &Chunk, x: i32, z: i32, out: &mut List(u8)) ChunkError!void {
+    if not all_known(c) { return Err(ChunkError.UnknownBlock) }
+    let alloc = out.alloc
+    let start = out.len()
+    match encode_into(c, x, z, out, alloc) {
+        Ok(_) => Ok({}),
+        Err(e) => {
+            out.truncate(start)
+            Err(nbt_error(e))
+        },
+    }
+}
+
+fn encode_into(c: &Chunk, x: i32, z: i32, out: &mut List(u8), alloc: Allocator) ProtoError!void {
+    var w = nbt.Writer.new(out)
+    w.begin_compound("", true)?
+    w.int("DataVersion", version.DATA_VERSION)?
+    w.int("xPos", x)?
+    w.int("zPos", z)?
+    w.int("yPos", version.MIN_SECTION)?
+    w.string("Status", version.STATUS_FULL, false)?
+    w.long("LastUpdate", 0)?
+    w.begin_list("sections", nbt.TAG_COMPOUND, false)?
+    var si: usize = 0
+    while si < c.sections.len() {
+        let s = c.sections.get(si) ?? return Err(ProtoError.OutOfRange)
+        w.begin_compound("", false)?
+        let y = (si.truncate(i32) +% version.MIN_SECTION).truncate(i8)
+        w.byte("Y", y)?
+        put_states(&mut w, s, alloc)?
+        w.begin_compound("biomes", false)?
+        w.begin_list("palette", nbt.TAG_STRING, false)?
+        w.string("", version.BIOME_PLAINS_NAME, false)?
+        w.end_list()?
+        w.end_compound()?
+        w.end_compound()?
+        si = si +% 1
+    }
+    w.end_list()?
+    let heights = world.heightmap_longs(c)
+    w.begin_compound("Heightmaps", false)?
+    w.long_array("MOTION_BLOCKING", &heights)?
+    w.end_compound()?
+    w.end_compound()?
+    w.finish()
+}
+
+/// Appends the chunk's region payload -- the zlib stream of its NBT -- to
+/// `out` (`TooLarge` past 255 sectors).
+pub fn compress_chunk(c: &Chunk, x: i32, z: i32, out: &mut List(u8)) ChunkError!void {
+    let alloc = out.alloc
+    var raw = List(u8).init(alloc)
+    errdefer raw.deinit()
+    encode_nbt(c, x, z, &mut raw)?
+    let start = out.len()
+    oom(zlib.compress(alloc, raw.as_slice(), LEVEL, out))?
+    raw.deinit()
+    if out.len() -% start +% 5 > MAX_SECTORS * SECTOR {
+        out.truncate(start)
+        return Err(ChunkError.TooLarge)
+    }
+    Ok({})
+}
+
+// -- reading the NBT --------------------------------------------------------------
+
+fn member(doc: &nbt.Document, c: usize, name: []u8, tag: u8) ChunkError!nbt.Node {
+    let i = doc.get(c, name) ?? return Err(ChunkError.BadChunk)
+    let n = doc.node(i) ?? return Err(ChunkError.BadChunk)
+    if n.tag != tag { return Err(ChunkError.BadChunk) }
+    Ok(n)
+}
+
+fn member_at(doc: &nbt.Document, c: usize, name: []u8, tag: u8) ChunkError!usize {
+    let i = doc.get(c, name) ?? return Err(ChunkError.BadChunk)
+    let n = doc.node(i) ?? return Err(ChunkError.BadChunk)
+    if n.tag != tag { return Err(ChunkError.BadChunk) }
+    Ok(i)
+}
+
+fn int_of(doc: &nbt.Document, c: usize, name: []u8) ChunkError!i32 {
+    let n = member(doc, c, name, nbt.TAG_INT)?
+    Ok(n.num.truncate(u32).bit_cast(i32))
+}
+
+// The elements of the list at `l` (indices of their nodes).
+fn elements(doc: &nbt.Document, l: usize, out: &mut List(usize)) ChunkError!void {
+    let n = doc.node(l) ?? return Err(ChunkError.BadChunk)
+    var k = l +% 1
+    var left = n.count
+    while left > 0 {
+        if k >= n.next { return Err(ChunkError.BadChunk) }
+        oom(out.push(k))?
+        let e = doc.node(k) ?? return Err(ChunkError.BadChunk)
+        if e.next <= k { return Err(ChunkError.BadChunk) }
+        k = e.next
+        left = left - 1
+    }
+    Ok({})
+}
+
+// The state of a palette entry compound at `e`.
+fn entry_state(doc: &nbt.Document, e: usize) ChunkError!u16 {
+    let name_node = member(doc, e, "Name", nbt.TAG_STRING)?
+    let full = doc.data_of(&name_node)
+    let found = match doc.get(e, "Properties") {
+        Some(pi) => {
+            let props = doc.node(pi) ?? return Err(ChunkError.BadChunk)
+            if props.tag != nbt.TAG_COMPOUND { return Err(ChunkError.BadChunk) }
+            if props.next > pi +% 2 { return Err(ChunkError.UnknownBlock) }  // more than one property
+            if props.next == pi +% 2 {
+                let p = doc.node(pi +% 1) ?? return Err(ChunkError.BadChunk)
+                if p.tag != nbt.TAG_STRING { return Err(ChunkError.UnknownBlock) }
+                state_named(full, doc.name_of(&p), doc.data_of(&p), true)
+            } else {
+                state_named(full, "", "", false)
+            }
+        },
+        None => state_named(full, "", "", false),
+    }
+    match found {
+        Some(v) => Ok(v),
+        None => Err(ChunkError.UnknownBlock),
+    }
+}
+
+// Puts the section compound at `s` into `c` at its index (Y + 4).
+fn read_section(doc: &nbt.Document, s: usize, c: &mut Chunk) ChunkError!void {
+    let alloc = c.sections.alloc
+    let yn = member(doc, s, "Y", nbt.TAG_BYTE)?
+    let y = (yn.num.truncate(u8).bit_cast(i8) as i32) -% version.MIN_SECTION
+    if y < 0 or y >= version.SECTIONS.truncate(i32) { return Err(ChunkError.BadChunk) }
+    let states = member_at(doc, s, "block_states", nbt.TAG_COMPOUND)?
+    let pl = member_at(doc, states, "palette", nbt.TAG_LIST)?
+    var entries = List(usize).init(alloc)
+    errdefer entries.deinit()
+    elements(doc, pl, &mut entries)?
+    let n = entries.len()
+    if n == 0 or n > 4096 { return Err(ChunkError.BadChunk) }
+    var palette = List(u16).init(alloc)
+    errdefer palette.deinit()
+    for e in entries.as_slice() { oom(palette.push(entry_state(doc, e)?))? }
+    entries.deinit()
+    let index = y.bit_cast(u32) as usize
+    if n == 1 {
+        let v = *(palette.get(0) ?? return Err(ChunkError.BadChunk))
+        palette.deinit()
+        c.put_section(index, SectionStore.Uniform(v))
+        return Ok({})
+    }
+    let data = member(doc, states, "data", nbt.TAG_LONG_ARRAY)?
+    let bits = palette_bits(n)
+    if data.count != data_longs(bits) { return Err(ChunkError.BadChunk) }
+    let raw = doc.data_of(&data)
+    let per = 64 / bits
+    let mask: u64 = (1u64 << bits) - 1
+    var cells: [4096]u16 = [0u16] ** 4096
+    var i: usize = 0
+    var l: usize = 0
+    while i < 4096 {
+        let word = be_at(raw, l *% 8, 8) ?? return Err(ChunkError.BadChunk)
+        var j: u32 = 0
+        while j < per and i < 4096 {
+            let sh = j *% bits
+            let shift: Range(u32, 0, 64) = if sh < 64 { sh } else { 0 }
+            let k = ((word >> shift) & mask) as usize
+            cells[i] = *(palette.get(k) ?? return Err(ChunkError.BadChunk))
+            i = i +% 1
+            j = j +% 1
+        }
+        l = l +% 1
+    }
+    palette.deinit()
+    let b = oom_box(Box([4096]u16).new(alloc, cells))?
+    c.put_section(index, SectionStore.Full(b))
+    Ok({})
+}
+
+fn oom_box(r: AllocError!Box([4096]u16)) ChunkError!Box([4096]u16) {
+    match r {
+        Ok(b) => Ok(b),
+        Err(_) => Err(ChunkError.OutOfMemory),
+    }
+}
+
+/// Fills `c` (an empty chunk) with chunk (x, z) of a parsed chunk
+/// document.
+pub fn fill_chunk(doc: &nbt.Document, x: i32, z: i32, c: &mut Chunk) ChunkError!void {
+    let alloc = c.sections.alloc
+    let root = doc.node(0) ?? return Err(ChunkError.BadChunk)
+    if root.tag != nbt.TAG_COMPOUND { return Err(ChunkError.BadChunk) }
+    if int_of(doc, 0, "DataVersion")? != version.DATA_VERSION { return Err(ChunkError.BadChunk) }
+    if int_of(doc, 0, "xPos")? != x or int_of(doc, 0, "zPos")? != z {
+        return Err(ChunkError.BadChunk)
+    }
+    let status = member(doc, 0, "Status", nbt.TAG_STRING)?
+    if not mem.eql(u8, doc.data_of(&status), version.STATUS_FULL) {
+        return Err(ChunkError.BadChunk)
+    }
+    let sl = member_at(doc, 0, "sections", nbt.TAG_LIST)?
+    var secs = List(usize).init(alloc)
+    errdefer secs.deinit()
+    elements(doc, sl, &mut secs)?
+    for s in secs.as_slice() { read_section(doc, s, c)? }
+    secs.deinit()
+    Ok({})
+}
+
+fn oom_chunk(r: AllocError!Chunk) ChunkError!Chunk {
+    match r {
+        Ok(c) => Ok(c),
+        Err(_) => Err(ChunkError.OutOfMemory),
+    }
+}
+
+/// The chunk (x, z) of its region payload (a zlib stream of NBT).
+pub fn decode_payload(payload: []u8, x: i32, z: i32, alloc: Allocator) ChunkError!Chunk {
+    var raw = List(u8).init(alloc)
+    errdefer raw.deinit()
+    match zlib.decompress(payload, &mut raw, MAX_NBT) {
+        Ok(_) => {},
+        Err(InflateError.OutOfMemory) => return Err(ChunkError.OutOfMemory),
+        Err(_) => return Err(ChunkError.Inflate),
+    }
+    let (doc, used) = match nbt.parse(alloc, raw.as_slice(), nbt.Form.File) {
+        Ok(r) => r,
+        Err(e) => return Err(nbt_error(e)),
+    }
+    errdefer doc.deinit()
+    if used != raw.len() { return Err(ChunkError.BadNbt) }
+    raw.deinit()
+    var c = oom_chunk(Chunk.empty(alloc))?
+    errdefer c.deinit()
+    fill_chunk(&doc, x, z, &mut c)?
+    doc.deinit()
+    Ok(c)
+}
+
+// -- regions in memory ------------------------------------------------------------
+
+/// Where a slot's payload is in a region's bytes (start, length), if the
+/// slot is used and valid: inside the file, after the header, within its
+/// sectors, zlib.  `Err` for a used slot that is not valid.
+pub fn slot_payload(region: []u8, slot: usize) ChunkError!?(usize, usize) {
+    let loc = be_at(region, slot *% 4, 4) ?? return Err(ChunkError.BadSlot)
+    if loc == 0 { return Ok(None) }
+    let off = (loc >> 8) as usize
+    let count = (loc & 255) as usize
+    if off < 2 or count == 0 { return Err(ChunkError.BadSlot) }
+    let at = off *% SECTOR
+    let len = be_at(region, at, 4) ?? return Err(ChunkError.BadSlot)
+    if len == 0 or len +% 4 > (count *% SECTOR) as u64 { return Err(ChunkError.BadSlot) }
+    let kind = *(region.get(at +% 4) ?? return Err(ChunkError.BadSlot))
+    if kind != ZLIB { return Err(ChunkError.BadCompression) }
+    let n = (len - 1) as usize
+    if at +% 5 +% n > region.len { return Err(ChunkError.BadSlot) }
+    Ok(Some((at +% 5, n)))
+}
+
+/// The chunk (x, z) of a whole region file in memory (None: no such
+/// chunk saved).
+pub fn chunk_of_region(region: []u8, x: i32, z: i32, alloc: Allocator) ChunkError!?Chunk {
+    let (at, n) = slot_payload(region, slot_of(x, z))? ?? return Ok(None)
+    let payload = region.slice(at, at +% n) ?? return Err(ChunkError.BadSlot)
+    Ok(Some(decode_payload(payload, x, z, alloc)?))
+}
+
+/// A chunk's new payload for a region being rebuilt.
+pub const Fresh = linear struct {
+    pub slot: usize,
+    pub data: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Fresh { slot: _, data } = self
+        data.deinit()
+    }
+}
+
+/// What rebuilding a region did.
+pub const Rebuilt = struct {
+    /// Fresh chunks written, old ones kept, old slots dropped as invalid.
+    pub written: usize,
+    pub kept: usize,
+    pub dropped: usize,
+}
+
+/// Builds a region file into `out` (empty): each `fresh` payload in its
+/// slot (stamped `now`), every other valid slot of `old` (empty: none)
+/// copied with its timestamp, the rest empty.
+pub fn build_region(
+    old: []u8,
+    fresh: &List(Fresh),
+    now: u32,
+    out: &mut List(u8),
+) ChunkError!Rebuilt {
+    var which: [1024]u16 = [0u16] ** 1024
+    var fi: usize = 0
+    for f in fresh.as_slice() {
+        if f.slot < SLOTS and fi < 65535 { which[f.slot] = (fi +% 1).truncate(u16) }
+        fi = fi +% 1
+    }
+    let zeros: [8192]u8 = [0u8] ** 8192
+    oom(out.extend_from_slice(&zeros))?
+    var r = Rebuilt { written: 0, kept: 0, dropped: 0 }
+    let old_ok = old.len >= HEADER
+    if old.len > 0 and not old_ok { r.dropped = r.dropped +% 1 }
+    var next: usize = 2
+    for slot in 0usize..1024usize {
+        var stamp: u32 = now
+        let payload: []u8 = if which[slot] != 0 {
+            let f = fresh.get((which[slot] -% 1) as usize) ?? return Err(ChunkError.BadSlot)
+            r.written = r.written +% 1
+            f.data.as_slice()
+        } else if old_ok {
+            match slot_payload(old, slot) {
+                Ok(Some((at, n))) => {
+                    stamp = (be_at(old, SECTOR +% slot *% 4, 4) ?? 0).truncate(u32)
+                    r.kept = r.kept +% 1
+                    old.slice(at, at +% n) ?? ""
+                },
+                Ok(None) => continue,
+                Err(_) => {
+                    r.dropped = r.dropped +% 1
+                    continue
+                },
+            }
+        } else {
+            continue
+        }
+        let total = payload.len +% 5
+        let sectors = (total +% SECTOR -% 1) / SECTOR
+        if sectors > MAX_SECTORS or next > 16777215 { return Err(ChunkError.TooLarge) }
+        put_be32(out, slot *% 4, (next.truncate(u32) << 8) | sectors.truncate(u32))
+        put_be32(out, SECTOR +% slot *% 4, stamp)
+        let start = out.len()
+        let head: [5]u8 = [
+            ((payload.len +% 1) >> 24).truncate(u8),
+            ((payload.len +% 1) >> 16).truncate(u8),
+            ((payload.len +% 1) >> 8).truncate(u8),
+            (payload.len +% 1).truncate(u8),
+            ZLIB,
+        ]
+        oom(out.extend_from_slice(&head))?
+        oom(out.extend_from_slice(payload))?
+        // pad to the sector
+        while out.len() -% start < sectors *% SECTOR { oom(out.push(0))? }
+        next = next +% sectors
+    }
+    Ok(r)
+}
+
+// -- files ------------------------------------------------------------------------
+
+// Fills `buf` from `f` at `off`; false if the file ends first.
+fn read_exact_at(f: &File, buf: []mut u8, off: u64) IoError!bool {
+    var got: usize = 0
+    while got < buf.len {
+        let rest = buf.slice_mut(got, buf.len) ?? return Ok(false)
+        let n = f.read_at(rest, off +% (got as u64))?
+        if n == 0 { return Ok(false) }
+        got = got +% n
+    }
+    Ok(true)
+}
+
+/// Loads chunk (x, z) from its region file: None when the file or the slot
+/// is absent.
+pub fn load(disk: &Disk, dir: []u8, x: i32, z: i32, alloc: Allocator) ChunkError!?Chunk {
+    var path = String.new(alloc)
+    errdefer path.deinit()
+    oom(region_path(dir, region_of(x), region_of(z), false, &mut path))?
+    let f = match File.open(disk.fs, path.as_bytes()) {
+        Ok(f) => f,
+        Err(e) => {
+            path.deinit()
+            if e.kind().is(ErrorKind.NotFound) { return Ok(None) }
+            return Err(ChunkError.Io)
+        },
+    }
+    path.deinit()
+    let r = load_slot(&f, x, z, alloc)
+    let _ = f.close()
+    r
+}
+
+fn ior(r: IoError!bool) ChunkError!bool {
+    match r {
+        Ok(b) => Ok(b),
+        Err(_) => Err(ChunkError.Io),
+    }
+}
+
+fn load_slot(f: &File, x: i32, z: i32, alloc: Allocator) ChunkError!?Chunk {
+    var loc: [4]u8 = [0u8] ** 4
+    let slot = slot_of(x, z)
+    if not ior(read_exact_at(f, &mut loc, (slot *% 4) as u64))? { return Err(ChunkError.BadSlot) }
+    let l = be_at(&loc, 0, 4) ?? 0
+    if l == 0 { return Ok(None) }
+    let off = (l >> 8) as usize
+    let count = (l & 255) as usize
+    if off < 2 or count == 0 { return Err(ChunkError.BadSlot) }
+    let at = (off *% SECTOR) as u64
+    var head: [5]u8 = [0u8] ** 5
+    if not ior(read_exact_at(f, &mut head, at))? { return Err(ChunkError.BadSlot) }
+    let len = be_at(&head, 0, 4) ?? 0
+    if len == 0 or len +% 4 > (count *% SECTOR) as u64 { return Err(ChunkError.BadSlot) }
+    if head[4] != ZLIB { return Err(ChunkError.BadCompression) }
+    let n = (len - 1) as usize
+    var data = List(u8).init(alloc)
+    errdefer data.deinit()
+    oom(data.reserve(n))?
+    var buf: [4096]u8 = [0u8] ** 4096
+    var got: usize = 0
+    while got < n {
+        let want = if n -% got < 4096 { n -% got } else { 4096 }
+        let whole: []mut u8 = &mut buf
+        let part = whole.slice_mut(0, want) ?? return Err(ChunkError.BadSlot)
+        if not ior(read_exact_at(f, part, at +% 5 +% (got as u64)))? {
+            return Err(ChunkError.BadSlot)
+        }
+        oom(data.extend_from_slice(part))?
+        got = got +% want
+    }
+    let c = decode_payload(data.as_slice(), x, z, alloc)?
+    data.deinit()
+    Ok(Some(c))
+}
+
+/// The old bytes of region (rx, rz) into `out`; false when the file is
+/// absent (an unreadable one is `Io`).
+pub fn read_region(disk: &Disk, dir: []u8, rx: i32, rz: i32, out: &mut List(u8)) ChunkError!bool {
+    var path = String.new(out.alloc)
+    errdefer path.deinit()
+    oom(region_path(dir, rx, rz, false, &mut path))?
+    var f = match File.open(disk.fs, path.as_bytes()) {
+        Ok(f) => f,
+        Err(e) => {
+            path.deinit()
+            if e.kind().is(ErrorKind.NotFound) { return Ok(false) }
+            return Err(ChunkError.Io)
+        },
+    }
+    path.deinit()
+    let r = f.read_to_end(out)
+    let _ = f.close()
+    match r {
+        Ok(_) => Ok(true),
+        Err(_) => Err(ChunkError.Io),
+    }
+}
+
+// Makes the directory `path` unless it exists.
+fn make_dir(fs: &Fs, path: []u8) IoError!void {
+    match fs.create_dir(path) {
+        Ok(_) => Ok({}),
+        Err(e) => {
+            if e.kind().is(ErrorKind.AlreadyExists) { return Ok({}) }
+            Err(e)
+        },
+    }
+}
+
+/// Writes region (rx, rz): `bytes` to `r.X.Z.mca.tmp`, synced, then
+/// renamed over `r.X.Z.mca` (the directories are made first).
+pub fn write_region(
+    disk: &Disk,
+    dir: []u8,
+    rx: i32,
+    rz: i32,
+    bytes: []u8,
+    alloc: Allocator,
+) ChunkError!void {
+    var rdir = String.new(alloc)
+    errdefer rdir.deinit()
+    var tmp = String.new(alloc)
+    errdefer tmp.deinit()
+    var path = String.new(alloc)
+    errdefer path.deinit()
+    oom(region_dir(dir, &mut rdir))?
+    oom(region_path(dir, rx, rz, true, &mut tmp))?
+    oom(region_path(dir, rx, rz, false, &mut path))?
+    let r = write_files(disk, dir, rdir.as_bytes(), tmp.as_bytes(), path.as_bytes(), bytes)
+    rdir.deinit()
+    tmp.deinit()
+    path.deinit()
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(ChunkError.Io),
+    }
+}
+
+fn write_files(disk: &Disk, top: []u8, dir: []u8, tmp: []u8, path: []u8, bytes: []u8) IoError!void {
+    make_dir(disk.fs, top)?
+    make_dir(disk.fs, dir)?
+    var f = File.create(disk.fs, tmp)?
+    errdefer f.close()
+    f.write_all(bytes)?
+    f.sync()?
+    f.close()?
+    disk.fs.rename(tmp, path)
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import std.testing
+
+// A chunk with a few placed blocks (stone at three heights, an oak log,
+// bricks in a fresh section).
+fn sample(alloc: Allocator) !Chunk {
+    var c = Chunk.flat(alloc)?
+    errdefer c.deinit()
+    let _ = c.set(1, -60, 2, version.STATE_STONE)?
+    let _ = c.set(5, -60, 5, version.STATE_OAK_LOG)?
+    let _ = c.set(15, 100, 15, version.STATE_BRICKS)?
+    let _ = c.set(0, -64, 0, version.STATE_AIR)?
+    Ok(c)
+}
+
+fn same_blocks(a: &Chunk, b: &Chunk) bool {
+    var y: i32 = version.MIN_Y
+    while y < version.MIN_Y + version.HEIGHT {
+        for zz in 0u32..16u32 {
+            for xx in 0u32..16u32 {
+                if a.get(xx, y, zz) != b.get(xx, y, zz) { return false }
+            }
+        }
+        y = y + 1
+    }
+    true
+}
+
+test "a chunk round-trips through its NBT and payload" (alloc: Allocator) {
+    let c = sample(alloc)?
+    errdefer c.deinit()
+    var payload = List(u8).init(alloc)
+    errdefer payload.deinit()
+    compress_chunk(&c, -3, 7, &mut payload)?
+    let back = decode_payload(payload.as_slice(), -3, 7, alloc)?
+    let same = same_blocks(&c, &back)
+    back.deinit()
+    testing.expect(same)?
+    // the wrong coordinates are a bad chunk
+    let wrong = match decode_payload(payload.as_slice(), -3, 8, alloc) {
+        Ok(x) => {
+            x.deinit()
+            false
+        },
+        Err(e) => match e {
+            ChunkError.BadChunk => true,
+            _ => false,
+        },
+    }
+    testing.expect(wrong)?
+    payload.deinit()
+    c.deinit()
+}
+
+test "palette bits and data lengths" {
+    testing.expect(palette_bits(2) == 4 and palette_bits(16) == 4 and palette_bits(17) == 5)?
+    testing.expect(palette_bits(4096) == 12)?
+    testing.expect(data_longs(4) == 256 and data_longs(5) == 342 and data_longs(12) == 820)?
+    testing.expect(slot_of(0, 0) == 0 and slot_of(31, 0) == 31 and slot_of(0, 1) == 32)?
+    testing.expect(slot_of(-1, -1) == 1023 and region_of(-1) == -1 and region_of(32) == 1)?
+}
+
+test "a region keeps old slots, replaces fresh ones and drops bad ones" (alloc: Allocator) {
+    let a = sample(alloc)?
+    errdefer a.deinit()
+    var fresh = List(Fresh).init(alloc)
+    errdefer fresh.deinit()
+    var pa = List(u8).init(alloc)
+    errdefer pa.deinit()
+    compress_chunk(&a, 0, 0, &mut pa)?
+    var pb = List(u8).init(alloc)
+    errdefer pb.deinit()
+    compress_chunk(&a, 1, 0, &mut pb)?
+    match fresh.try_push(Fresh { slot: 0, data: pa }) {
+        Ok(_) => {},
+        Err((_, back)) => {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        },
+    }
+    match fresh.try_push(Fresh { slot: 1, data: pb }) {
+        Ok(_) => {},
+        Err((_, back)) => {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        },
+    }
+    var first = List(u8).init(alloc)
+    errdefer first.deinit()
+    let r1 = build_region("", &fresh, 7, &mut first)?
+    testing.expect(r1.written == 2 and r1.kept == 0 and r1.dropped == 0)?
+    testing.expect(first.len() % SECTOR == 0)?
+    // only chunk 1 is fresh now: chunk 0 is kept with its timestamp
+    let one = fresh.swap_remove(0)
+    match one {
+        Some(f) => f.deinit(),
+        None => {},
+    }
+    var second = List(u8).init(alloc)
+    errdefer second.deinit()
+    let r2 = build_region(first.as_slice(), &fresh, 9, &mut second)?
+    testing.expect(r2.written == 1 and r2.kept == 1)?
+    testing.expect((be_at(second.as_slice(), SECTOR, 4) ?? 0) == 7)?
+    testing.expect((be_at(second.as_slice(), SECTOR + 4, 4) ?? 0) == 9)?
+    let c0 = chunk_of_region(second.as_slice(), 0, 0, alloc)?
+    let ok0 = match c0 {
+        Some(c) => {
+            let s = same_blocks(&a, &c)
+            c.deinit()
+            s
+        },
+        None => false,
+    }
+    testing.expect(ok0)?
+    let none = chunk_of_region(second.as_slice(), 5, 5, alloc)?
+    let absent = match none {
+        Some(c) => {
+            c.deinit()
+            false
+        },
+        None => true,
+    }
+    testing.expect(absent)?
+    // a slot pointing past the end is dropped on the next rebuild
+    match second.get_mut(2 * 4) {
+        Some(b) => { *b = 0x7F },
+        None => {},
+    }
+    match second.get_mut(2 * 4 + 3) {
+        Some(b) => { *b = 1 },
+        None => {},
+    }
+    var third = List(u8).init(alloc)
+    errdefer third.deinit()
+    let empty = List(Fresh).init(alloc)
+    let r3 = build_region(second.as_slice(), &empty, 11, &mut third)
+    empty.deinit()
+    let rb = r3?
+    testing.expect(rb.written == 0 and rb.kept == 2 and rb.dropped == 1)?
+    third.deinit()
+    second.deinit()
+    first.deinit()
+    fresh.deinit()
+    a.deinit()
+}
+
+test "a cut or corrupt region never panics" (alloc: Allocator) {
+    let a = sample(alloc)?
+    errdefer a.deinit()
+    var fresh = List(Fresh).init(alloc)
+    errdefer fresh.deinit()
+    var p = List(u8).init(alloc)
+    errdefer p.deinit()
+    compress_chunk(&a, 2, 3, &mut p)?
+    match fresh.try_push(Fresh { slot: slot_of(2, 3), data: p }) {
+        Ok(_) => {},
+        Err((_, back)) => {
+            back.deinit()
+            return Err(error.OutOfMemory)
+        },
+    }
+    var reg = List(u8).init(alloc)
+    errdefer reg.deinit()
+    let _ = build_region("", &fresh, 1, &mut reg)?
+    // every cut: an error or the chunk, never a crash
+    var cut: usize = 0
+    var errors: usize = 0
+    while cut < reg.len() {
+        let part = reg.as_slice().slice(0, cut) ?? ""
+        match chunk_of_region(part, 2, 3, alloc) {
+            Ok(Some(c)) => c.deinit(),
+            Ok(None) => {},
+            Err(_) => { errors = errors +% 1 },
+        }
+        cut = cut +% 997
+    }
+    testing.expect(errors > 0)?
+    // a flipped byte in the zlib stream
+    match reg.get_mut(HEADER + 40) {
+        Some(b) => { *b = *b ^ 0x55 },
+        None => {},
+    }
+    let bad = match chunk_of_region(reg.as_slice(), 2, 3, alloc) {
+        Ok(Some(c)) => {
+            c.deinit()
+            false
+        },
+        Ok(None) => false,
+        Err(_) => true,
+    }
+    testing.expect(bad)?
+    reg.deinit()
+    fresh.deinit()
+    a.deinit()
+}
+
+test "an unknown block or a missing field is refused" (alloc: Allocator) {
+    var c = Chunk.flat(alloc)?
+    errdefer c.deinit()
+    let _ = c.set(0, 0, 0, 4242)?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    let unknown = match encode_nbt(&c, 0, 0, &mut out) {
+        Ok(_) => false,
+        Err(e) => match e {
+            ChunkError.UnknownBlock => true,
+            _ => false,
+        },
+    }
+    testing.expect(unknown and out.len() == 0)?
+    // a document without `sections`
+    var w = nbt.Writer.new(&mut out)
+    w.begin_compound("", true)?
+    w.int("DataVersion", version.DATA_VERSION)?
+    w.int("xPos", 0)?
+    w.int("zPos", 0)?
+    w.string("Status", version.STATUS_FULL, false)?
+    w.end_compound()?
+    let (doc, _) = nbt.parse(alloc, out.as_slice(), nbt.Form.File)?
+    errdefer doc.deinit()
+    var e = Chunk.empty(alloc)?
+    let r = fill_chunk(&doc, 0, 0, &mut e)
+    e.deinit()
+    doc.deinit()
+    let missing = match r {
+        Ok(_) => false,
+        Err(err) => match err {
+            ChunkError.BadChunk => true,
+            _ => false,
+        },
+    }
+    testing.expect(missing)?
+    out.deinit()
+    c.deinit()
+}

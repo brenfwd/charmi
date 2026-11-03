@@ -476,6 +476,15 @@ def read_nbt(buf, pos=0):
     return _nbt_payload(buf, pos + 1, tag, 0)
 
 
+def read_nbt_file(buf, pos=0):
+    """(root name, value, position after) of a file-form NBT tag at `pos`
+    (a named root, as in region files)."""
+    tag = buf[pos]
+    name, pos = _nbt_name(buf, pos + 1)
+    value, pos = _nbt_payload(buf, pos, tag, 0)
+    return name, value, pos
+
+
 def _nbt_name(buf, pos):
     n = struct.unpack(">H", buf[pos:pos + 2])[0]
     return modified_utf8(bytes(buf[pos + 2:pos + 2 + n])), pos + 2 + n

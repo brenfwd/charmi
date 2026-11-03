@@ -1,0 +1,521 @@
+// bot.client: one bot's life (decisions D-421).
+//
+// A status ping on a connection of its own; then login (offline, as
+// `bot_<i>`), Client Information with view distance 2, configuration
+// (Known Packs answered with minecraft:core) and play: keep-alives are
+// echoed, teleports confirmed, and until the time is up the bot walks
+// randomly at 20 Hz within 32 blocks of spawn, chats every 5 s and places
+// or breaks a block every 2 s.  Blocking-style code on its own thread:
+// each step is `?` with an `errdefer c.disconnect()` holding the linear
+// `BotConn`, which `disconnect` ends on the normal path.
+package bot
+
+import bot.conn.BotConn
+import bot.conn.BotError
+import mc.auth.offline
+import mc.proto.ids
+import mc.proto.packets.configuration.ClientInformation
+import mc.proto.packets.configuration.FinishAck
+import mc.proto.packets.handshake.Intention
+import mc.proto.packets.login.LoginAcknowledged
+import mc.proto.packets.login.LoginStart
+import mc.proto.packets.play
+import mc.proto.packets.status.PingRequest
+import mc.proto.packets.status.StatusRequest
+import mc.proto.reader.Reader
+import mc.proto.types.BoundedStr
+import mc.proto.types.Fixed
+import mc.proto.types.Position
+import mc.proto.types.ProtoError
+import mc.proto.types.VarInt
+import mc.proto.writer.ListSink
+import mc.proto.writer.Sink
+import mc.version
+import std.collections.List
+import std.crypto.Random
+import std.math.float
+import std.mem.Allocator
+import std.net
+import std.str.String
+import std.str.fmt
+import std.time.Clock
+import std.time.Duration
+import std.time.Instant
+
+/// The spawn point (the server's) and how far a bot walks from it.
+pub const SPAWN_X: f64 = 8.5
+pub const SPAWN_Y: f64 = -60.0
+pub const SPAWN_Z: f64 = 8.5
+pub const RANGE: f64 = 32.0
+/// The step of each move (20 a second: 3 blocks a second at most).
+pub const STEP: f64 = 0.15
+/// The intervals of moves, chats and blocks.
+pub const MOVE_MS: u64 = 50
+pub const CHAT_MS: u64 = 5000
+pub const BLOCK_MS: u64 = 2000
+/// How long a reply may take before the bot gives up.
+pub const REPLY_MS: u64 = 10000
+
+/// What every bot is told.
+pub const Options = struct {
+    pub addr: net.SocketAddr,
+    pub seconds: u64,
+    pub view: i8,
+}
+
+/// One bot's counters.
+pub const BotStats = struct {
+    pub index: u32,
+    pub status_ok: bool,
+    pub joined: bool,
+    pub keep_alives: u64,
+    pub teleports: u64,
+    pub moves: u64,
+    pub chats_sent: u64,
+    pub chats_seen: u64,
+    pub placed: u64,
+    pub broken: u64,
+    pub acks: u64,
+    pub block_updates: u64,
+    pub chunks: u64,
+    pub packets: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    /// Why the bot stopped early (None: it ran its time and disconnected).
+    pub failure: ?BotError,
+}
+
+fn new_stats(i: u32) BotStats {
+    BotStats {
+        index: i,
+        status_ok: false,
+        joined: false,
+        keep_alives: 0,
+        teleports: 0,
+        moves: 0,
+        chats_sent: 0,
+        chats_seen: 0,
+        placed: 0,
+        broken: 0,
+        acks: 0,
+        block_updates: 0,
+        chunks: 0,
+        packets: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        failure: None,
+    }
+}
+
+/// A small PRNG (xorshift64*), seeded from the OS once per bot.
+pub const Rng = struct {
+    s: u64,
+
+    pub fn seeded(seed: u64) Rng { Rng { s: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed } } }
+
+    pub fn next(self: &mut Self) u64 {
+        var x = self.s
+        x = x ^ (x >> 12)
+        x = x ^ (x << 25)
+        x = x ^ (x >> 27)
+        self.s = x
+        x *% 0x2545F4914F6CDD1D
+    }
+
+    /// A value in [-1, 1).
+    pub fn unit(self: &mut Self) f64 {
+        let v = (self.next() >> 32).truncate(u32) as f64
+        v / 2147483648.0 - 1.0
+    }
+}
+
+/// One step of the walk from (x, z): a random step, kept within `RANGE`
+/// of spawn.
+pub fn step(x: f64, z: f64, rng: &mut Rng) (f64, f64) {
+    var nx = x + rng.unit() * STEP
+    var nz = z + rng.unit() * STEP
+    if nx > SPAWN_X + RANGE { nx = SPAWN_X + RANGE }
+    if nx < SPAWN_X - RANGE { nx = SPAWN_X - RANGE }
+    if nz > SPAWN_Z + RANGE { nz = SPAWN_Z + RANGE }
+    if nz < SPAWN_Z - RANGE { nz = SPAWN_Z - RANGE }
+    (nx, nz)
+}
+
+/// The block coordinate of a position.
+pub fn floor_i32(v: f64) i32 { i32.try_from(float.floor(v)) ?? 0 }
+
+/// Runs bot `i`: its counters (the failure, if any, inside).
+pub fn run(
+    alloc: Allocator,
+    n: &net.Net,
+    clock: &Clock,
+    rng: &Random,
+    opts: &Options,
+    i: u32,
+) BotStats {
+    var stats = new_stats(i)
+    var name = String.new(alloc)
+    match fmt("bot_{}", i).append_to(&mut name) {
+        Ok(_) => {},
+        Err(_) => {
+            name.deinit()
+            stats.failure = Some(BotError.OutOfMemory)
+            return stats
+        },
+    }
+    let seed = match rng.next_u64() {
+        Ok(v) => v,
+        Err(_) => (i as u64) +% 1,
+    }
+    var r = Rng.seeded(seed)
+    match status_ping(n, opts, clock, alloc) {
+        Ok(_) => { stats.status_ok = true },
+        Err(e) => { stats.failure = Some(e) },
+    }
+    if stats.failure.is_none() {
+        match session(n, opts, clock, name.as_bytes(), &mut r, &mut stats, alloc) {
+            Ok(_) => {},
+            Err(e) => { stats.failure = Some(e) },
+        }
+    }
+    name.deinit()
+    stats
+}
+
+// Reads packets until one with `id` (its payload in `buf`); `TimedOut`
+// after `REPLY_MS`, `Kicked` on the state's Disconnect.
+fn expect(
+    c: &mut BotConn,
+    id: i32,
+    disconnect: i32,
+    clock: &Clock,
+    buf: &mut List(u8),
+) BotError!void {
+    let deadline = clock.now().checked_add(Duration.from_millis(REPLY_MS)) ?? clock.now()
+    loop {
+        match c.poll(buf)? {
+            Some(got) => {
+                if got == id { return Ok({}) }
+                if got == disconnect { return Err(BotError.Kicked) }
+            },
+            None => {},
+        }
+        if clock.now().since(deadline).is_some() { return Err(BotError.TimedOut) }
+    }
+}
+
+fn intention(opts: &Options, next: i32) Intention {
+    Intention {
+        protocol: VarInt.of(version.PROTOCOL),
+        host: BoundedStr(255).of("localhost"),
+        port: opts.addr.port(),
+        next: VarInt.of(next),
+    }
+}
+
+// The server list ping on a connection of its own.
+fn status_ping(n: &net.Net, opts: &Options, clock: &Clock, alloc: Allocator) BotError!void {
+    var c = BotConn.connect(n, opts.addr, alloc)?
+    errdefer c.disconnect()
+    var buf = List(u8).init(alloc)
+    errdefer buf.deinit()
+    c.send_packet(Intention, &intention(opts, 1))?
+    c.send_packet(StatusRequest, &StatusRequest.new())?
+    expect(&mut c, ids.STATUS_CB_RESPONSE, -1, clock, &mut buf)?
+    c.send_packet(PingRequest, &PingRequest { payload: 6161 })?
+    expect(&mut c, ids.STATUS_CB_PONG, -1, clock, &mut buf)?
+    var r = Reader.of(buf.as_slice())
+    let echoed = r.read_i64().map_err(proto)?
+    if echoed != 6161 { return Err(BotError.Proto(ProtoError.OutOfRange)) }
+    buf.deinit()
+    c.disconnect()
+    Ok({})
+}
+
+fn proto(e: ProtoError) BotError { BotError.Proto(e) }
+
+// Login, configuration and play on one connection.
+fn session(
+    n: &net.Net,
+    opts: &Options,
+    clock: &Clock,
+    name: []u8,
+    rng: &mut Rng,
+    stats: &mut BotStats,
+    alloc: Allocator,
+) BotError!void {
+    var c = BotConn.connect(n, opts.addr, alloc)?
+    errdefer c.disconnect()
+    var buf = List(u8).init(alloc)
+    errdefer buf.deinit()
+    login(&mut c, opts, clock, name, &mut buf)?
+    configure(&mut c, opts, clock, &mut buf)?
+    stats.joined = true
+    play_loop(&mut c, opts, clock, rng, stats, name, &mut buf)?
+    stats.bytes_in = c.bytes_in
+    stats.bytes_out = c.bytes_out
+    buf.deinit()
+    c.disconnect()
+    Ok({})
+}
+
+fn login(
+    c: &mut BotConn,
+    opts: &Options,
+    clock: &Clock,
+    name: []u8,
+    buf: &mut List(u8),
+) BotError!void {
+    c.send_packet(Intention, &intention(opts, 2))?
+    c.send_packet(
+        LoginStart,
+        &LoginStart { name: BoundedStr(16).of(name), uuid: offline.offline_uuid(name) },
+    )?
+    let deadline = clock.now().checked_add(Duration.from_millis(REPLY_MS)) ?? clock.now()
+    loop {
+        match c.poll(buf)? {
+            Some(id) => {
+                if id == ids.LOGIN_CB_SET_COMPRESSION {
+                    var r = Reader.of(buf.as_slice())
+                    let t = r.read_varint().map_err(proto)?
+                    c.set_compression(if t < 0 { None } else { Some(t.bit_cast(u32)) })
+                } else if id == ids.LOGIN_CB_SUCCESS {
+                    c.send_packet(LoginAcknowledged, &LoginAcknowledged.new())?
+                    return Ok({})
+                } else if id == ids.LOGIN_CB_DISCONNECT {
+                    return Err(BotError.Kicked)
+                }
+            },
+            None => {},
+        }
+        if clock.now().since(deadline).is_some() { return Err(BotError.TimedOut) }
+    }
+}
+
+fn configure(c: &mut BotConn, opts: &Options, clock: &Clock, buf: &mut List(u8)) BotError!void {
+    c.send_packet(
+        ClientInformation,
+        &ClientInformation {
+            locale: BoundedStr(16).of("en_us"),
+            view_distance: opts.view,
+            chat_mode: VarInt.of(0),
+            chat_colors: true,
+            skin_parts: 127,
+            main_hand: VarInt.of(1),
+            text_filtering: false,
+            server_listing: true,
+        },
+    )?
+    let deadline = clock.now().checked_add(Duration.from_millis(REPLY_MS)) ?? clock.now()
+    loop {
+        match c.poll(buf)? {
+            Some(id) => {
+                if id == ids.CONFIG_CB_KNOWN_PACKS {
+                    known_packs(c, buf)?
+                } else if id == ids.CONFIG_CB_FINISH {
+                    c.send_packet(FinishAck, &FinishAck.new())?
+                    return Ok({})
+                } else if id == ids.CONFIG_CB_DISCONNECT {
+                    return Err(BotError.Kicked)
+                }
+            },
+            None => {},
+        }
+        if clock.now().since(deadline).is_some() { return Err(BotError.TimedOut) }
+    }
+}
+
+// Known Packs (serverbound): minecraft:core 1.21.1, built with the sink
+// (`KnownPacksIn` is the server's raw view of it).
+fn known_packs(c: &mut BotConn, buf: &mut List(u8)) BotError!void {
+    buf.clear()
+    var s = ListSink.of(buf)
+    Sink.put_varint(&mut s, ids.CONFIG_SB_KNOWN_PACKS).map_err(proto)?
+    Sink.put_varint(&mut s, 1).map_err(proto)?
+    Sink.put_string(&mut s, version.PACK_NAMESPACE).map_err(proto)?
+    Sink.put_string(&mut s, version.PACK_ID).map_err(proto)?
+    Sink.put_string(&mut s, version.PACK_VERSION).map_err(proto)?
+    c.send_payload(buf.as_slice())
+}
+
+fn later(t: Instant, ms: u64) Instant { t.checked_add(Duration.from_millis(ms)) ?? t }
+
+fn due(clock: &Clock, t: Instant) bool { clock.now().since(t).is_some() }
+
+// Play until `opts.seconds` passed.
+fn play_loop(
+    c: &mut BotConn,
+    opts: &Options,
+    clock: &Clock,
+    rng: &mut Rng,
+    stats: &mut BotStats,
+    name: []u8,
+    buf: &mut List(u8),
+) BotError!void {
+    let start = clock.now()
+    let end = later(start, opts.seconds.saturating_mul(1000))
+    var next_move = start
+    var next_chat = later(start, CHAT_MS)
+    var next_block = later(start, BLOCK_MS)
+    var x = SPAWN_X
+    var z = SPAWN_Z
+    var confirmed = false
+    var placed: ?Position = None
+    var seq: i32 = 0
+    while not due(clock, end) {
+        match c.poll(buf)? {
+            Some(id) => {
+                stats.packets = stats.packets +% 1
+                if id == ids.PLAY_CB_KEEP_ALIVE {
+                    var r = Reader.of(buf.as_slice())
+                    let k = r.read_i64().map_err(proto)?
+                    c.send_packet(play.KeepAliveIn, &play.KeepAliveIn { id: k })?
+                    stats.keep_alives = stats.keep_alives +% 1
+                } else if id == ids.PLAY_CB_SYNC_POSITION {
+                    var r = Reader.of(buf.as_slice())
+                    x = r.read_f64().map_err(proto)?
+                    let _ = r.read_f64().map_err(proto)?
+                    z = r.read_f64().map_err(proto)?
+                    let _ = r.read_f32().map_err(proto)?
+                    let _ = r.read_f32().map_err(proto)?
+                    let _ = r.read_i8().map_err(proto)?
+                    let t = r.read_varint().map_err(proto)?
+                    c.send_packet(play.ConfirmTeleport, &play.ConfirmTeleport { id: VarInt.of(t) })?
+                    stats.teleports = stats.teleports +% 1
+                    confirmed = true
+                } else if id == ids.PLAY_CB_DISCONNECT {
+                    return Err(BotError.Kicked)
+                } else if id == ids.PLAY_CB_CHUNK_DATA {
+                    stats.chunks = stats.chunks +% 1
+                } else if id == ids.PLAY_CB_SYSTEM_CHAT {
+                    stats.chats_seen = stats.chats_seen +% 1
+                } else if id == ids.PLAY_CB_BLOCK_UPDATE {
+                    stats.block_updates = stats.block_updates +% 1
+                } else if id == ids.PLAY_CB_ACK_BLOCK_CHANGE {
+                    stats.acks = stats.acks +% 1
+                }
+            },
+            None => {},
+        }
+        if not confirmed { continue }
+        if due(clock, next_move) {
+            let (nx, nz) = step(x, z, rng)
+            x = nx
+            z = nz
+            c.send_packet(
+                play.SetPosition,
+                &play.SetPosition { x: x, y: SPAWN_Y, z: z, on_ground: true },
+            )?
+            stats.moves = stats.moves +% 1
+            next_move = later(next_move, MOVE_MS)
+            // far behind (a stalled thread): no burst of moves
+            if due(clock, later(next_move, 10 * MOVE_MS)) {
+                next_move = later(clock.now(), MOVE_MS)
+            }
+        }
+        if due(clock, next_chat) {
+            var line = String.new(c.alloc)
+            let made = fmt("hello from {} ({})", name, stats.chats_sent +% 1).append_to(&mut line)
+            let r = match made {
+                Ok(_) => send_chat(c, line.as_bytes()),
+                Err(_) => Err(BotError.OutOfMemory),
+            }
+            line.deinit()
+            r?
+            stats.chats_sent = stats.chats_sent +% 1
+            next_chat = later(next_chat, CHAT_MS)
+        }
+        if due(clock, next_block) {
+            seq = seq +% 1
+            match placed {
+                Some(p) => {
+                    let d = play.PlayerAction {
+                        status: VarInt.of(play.DIG_STARTED),
+                        location: p,
+                        face: 1,
+                        sequence: VarInt.of(seq),
+                    }
+                    c.send_packet(play.PlayerAction, &d)?
+                    stats.broken = stats.broken +% 1
+                    placed = None
+                },
+                None => {
+                    // on top of the grass next to the bot (held: stone)
+                    let bx = floor_i32(x) +% 1
+                    let bz = floor_i32(z)
+                    let u = play.UseItemOn {
+                        hand: VarInt.of(0),
+                        location: block_pos(bx, -61, bz),
+                        face: VarInt.of(1),
+                        cursor_x: 0.5,
+                        cursor_y: 1.0,
+                        cursor_z: 0.5,
+                        inside: false,
+                        sequence: VarInt.of(seq),
+                    }
+                    c.send_packet(play.UseItemOn, &u)?
+                    stats.placed = stats.placed +% 1
+                    placed = Some(block_pos(bx, -60, bz))
+                },
+            }
+            next_block = later(next_block, BLOCK_MS)
+        }
+    }
+    Ok({})
+}
+
+fn send_chat(c: &mut BotConn, text: []u8) BotError!void {
+    let ack: [3]u8 = [0, 0, 0]
+    c.send_packet(
+        play.ChatMessage,
+        &play.ChatMessage {
+            message: BoundedStr(256).of(text),
+            timestamp: 0,
+            salt: 0,
+            signature: None,
+            offset: VarInt.of(0),
+            acknowledged: Fixed(3).of(&ack),
+        },
+    )
+}
+
+/// A block position near spawn (the walk keeps x and z small).
+pub fn block_pos(x: i32, y: i32, z: i32) Position {
+    Position {
+        x: if x >= -33554432 and x <= 33554431 { x } else { 0 },
+        y: if y >= -2048 and y <= 2047 { y } else { 0 },
+        z: if z >= -33554432 and z <= 33554431 { z } else { 0 },
+    }
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import std.testing
+
+test "the walk stays within 32 blocks of spawn" {
+    var r = Rng.seeded(42)
+    var x = SPAWN_X
+    var z = SPAWN_Z
+    var k: usize = 0
+    var far: f64 = 0.0
+    while k < 100000 {
+        let (nx, nz) = step(x, z, &mut r)
+        testing.expect(nx - x <= STEP and x - nx <= STEP)?
+        x = nx
+        z = nz
+        let d = if x > SPAWN_X { x - SPAWN_X } else { SPAWN_X - x }
+        if d > far { far = d }
+        k = k +% 1
+    }
+    testing.expect(far <= RANGE and far > 1.0)?
+}
+
+test "floor of negative positions" {
+    testing.expect(floor_i32(-0.5) == -1 and floor_i32(0.5) == 0 and floor_i32(-2.0) == -2)?
+    testing.expect(floor_i32(40.9) == 40)?
+}
+
+test "stats start at zero, with no failure" {
+    let s = new_stats(3)
+    testing.expect(s.index == 3 and s.moves == 0 and s.failure.is_none() and not s.joined)?
+}

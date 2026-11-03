@@ -232,10 +232,13 @@ else
     start std "std -O0" uv run charmi0 test std
     start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
     start examples "examples" uv run python examples/check.py
-    # Phase 6.1 (decisions D-409): examples/minecraft driven by its
+    # Phase 6.1 (decisions D-409, D-422): examples/minecraft driven by its
     # independent Python client and fuzzer (tests/minecraft); the server is
-    # built once (-O2 --leak-check, about 15 s), the tests take about 10 s.
-    start minecraft "minecraft" uv run python -m unittest discover -s tests/minecraft
+    # built once (-O2 --leak-check, about 15 s), the tests take about 55 s.
+    # The load test (10 bots for 20 s, the bots built the same way) runs
+    # beside them as a stage of its own.
+    start minecraft "minecraft" uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py'
+    start minecraft_load "minecraft load" uv run python -m unittest discover -s tests/minecraft -p test_load.py
     # The canonical layout (phase 5.2, decisions D-311, D-316): std, the
     # examples, the test corpus and the formatter's goldens are fixed
     # points.  Explicit trees only, so scratch directories (tests/review/,

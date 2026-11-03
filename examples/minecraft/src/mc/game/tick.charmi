@@ -15,10 +15,13 @@
 //   payloads are appended to it, so the thread never blocks on the net
 //   thread.  Kicks go as `ToNet.Kick`, kept and retried likewise.  A
 //   broadcast is encoded once and copied per recipient.
-// * `stop` (or the end of the console's input): every player is kicked
-//   "Server closed" and `Shutdown` is sent; then the thread drains `ToTick`
-//   until every joined connection has said `Left`, so no fiber stays parked
-//   in `fiber.send`, and closes its receiver.
+// * The world is saved every `--autosave-ticks` ticks (decisions D-420).
+// * `stop` (or the end of the console's input, or main after a fatal net
+//   error): every player is kicked "Server closed", the world is saved and
+//   `Shutdown` is sent; then the thread drains `ToTick` until every joined
+//   connection has said `Left`, so no fiber stays parked in `fiber.send`,
+//   and closes its receiver.  A closed inbox (the net thread is gone)
+//   drops the kicks and batches at once.
 package mc.game
 
 import mc.auth.session.Profile
@@ -52,14 +55,18 @@ import mc.proto.writer.ListSink
 import mc.version
 import mc.world
 import mc.world.World
+import mc.world.WorldStats
+import mc.world.anvil
 import std.collections.List
 import std.collections.Set
 import std.crypto
 import std.fiber.InboxSender
+import std.io
 import std.math.float
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.str.fmt
 import std.sync.Receiver
 import std.sync.RecvError
 import std.sync.SendError
@@ -91,6 +98,8 @@ pub const Settings = struct {
     pub view_distance: ViewDistance,
     pub keepalive_ms: u64,
     pub max_players: u32,
+    /// Ticks between autosaves (0: none; 6,000 by default, 5 minutes).
+    pub autosave_ticks: u64,
 }
 
 /// What the tick thread counted (printed at exit).
@@ -104,6 +113,8 @@ pub const Stats = struct {
     pub copies: u64,
     /// Batches handed back by a full inbox (merged into the next).
     pub handed_back: u64,
+    /// Saves that wrote something (autosaves and the one at stop).
+    pub saves: u64,
 }
 
 /// A kick waiting to be sent.
@@ -306,7 +317,8 @@ pub const Game = linear struct {
                 joined: 0,
                 broadcasts: 0,
                 copies: 0,
-                handed_back: 0
+                handed_back: 0,
+                saves: 0,
             },
             next_entity: 1,
             stopping: false,
@@ -1269,6 +1281,8 @@ pub const Game = linear struct {
         for k in kicks.as_slice() {
             match net.try_send(ToNet.Kick(k.to, k.reason)) {
                 Ok(_) => {},
+                // the net thread is gone (its fatal path): nobody to kick
+                Err((SendError.Closed, back)) => back.deinit(),
                 Err((_, back)) => {
                     back.deinit()
                     let _ = keep.push(k)
@@ -1282,6 +1296,7 @@ pub const Game = linear struct {
         let batch = mem.replace(List(Out), &mut self.out, List(Out).init(self.alloc))
         match net.try_send(ToNet.Batch(batch)) {
             Ok(_) => {},
+            Err((SendError.Closed, back)) => back.deinit(),
             Err((_, back)) => {
                 // The inbox is full: the batch comes back and this tick's
                 // payloads stay at its front (decisions D-416).
@@ -1406,9 +1421,25 @@ pub fn run(
     settings: Settings,
     rx: Receiver(ToTick),
     net: InboxSender(ToNet),
-) Stats {
+    disk: ?anvil.Disk,
+    dir: []u8,
+) (Stats, WorldStats) {
     var r = rx
     var g = Game.init(alloc, settings)
+    match disk {
+        Some(d) => {
+            match g.world.use_disk(d, dir) {
+                Ok(_) => {},
+                // the directory's name does not fit: the world stays in
+                // memory, and says so
+                Err(_) => {
+                    var w = d.out
+                    let _ = w.print("world: out of memory: the world will not be saved\n")
+                },
+            }
+        },
+        None => {},
+    }
     let step = Duration.from_millis(TICK_MS)
     var next = clock.now().checked_add(step) ?? clock.now()
     var stop = false
@@ -1435,6 +1466,9 @@ pub fn run(
         if stop { break }
         g.tick(clock, rng)
         g.flush(&net)
+        if settings.autosave_ticks > 0 and g.stats.ticks % settings.autosave_ticks == 0 {
+            save(&mut g, clock)
+        }
         // the next deadline; more than 10 ticks behind skips to now
         next = next.checked_add(step) ?? clock.now()
         let now = clock.now()
@@ -1444,6 +1478,15 @@ pub fn run(
                 if ticks > MAX_CATCH_UP {
                     g.stats.overruns = g.stats.overruns +% ticks
                     next = now.checked_add(step) ?? now
+                    match disk {
+                        Some(d) => {
+                            var w = d.out
+                            let _ = fmt("tick: {} ticks behind, skipped\n", ticks).write_to(
+                                dyn io.Writer(&mut w),
+                            )
+                        },
+                        None => {},
+                    }
                 }
             },
             None => {},
@@ -1452,8 +1495,19 @@ pub fn run(
     stop_path(&mut g, &mut r, &net, clock)
     r.close()
     let stats = g.stats
+    let ws = g.world.stats
     g.deinit()
-    stats
+    (stats, ws)
+}
+
+/// Saves the world's dirty chunks (logged when something was written).
+pub fn save(g: &mut Game, clock: &Clock) void {
+    let now = match clock.wall().since_epoch() {
+        Some(d) => d.secs().truncate(u32),
+        None => 0,
+    }
+    let r = g.world.save(now)
+    if r.chunks > 0 { g.stats.saves = g.stats.saves +% 1 }
 }
 
 // Kicks everyone, sends `Shutdown`, then drains `ToTick` until every
@@ -1467,6 +1521,9 @@ fn stop_path(g: &mut Game, r: &mut Receiver(ToTick), net: &InboxSender(ToNet), c
         if clock.now().since(deadline).is_some() { break }
         if g.kicks_pending() > 0 or g.pending() > 0 { clock.sleep(Duration.from_millis(1)) }
     }
+    // Every player is kicked, so no packet changes the world now: save it
+    // before the net thread is told to stop (decisions D-420).
+    save(g, clock)
     match net.send(ToNet.Shutdown) {
         Ok(_) => {},
         Err((_, m)) => m.deinit(),
@@ -1506,7 +1563,9 @@ fn test_profile(alloc: Allocator, name: []u8) !Profile {
     Ok(Profile { uuid: offline.offline_uuid(name), name: n, props: List(Prop).init(alloc) })
 }
 
-fn test_settings() Settings { Settings { view_distance: 2, keepalive_ms: 10000, max_players: 20 } }
+fn test_settings() Settings {
+    Settings { view_distance: 2, keepalive_ms: 10000, max_players: 20, autosave_ticks: 0 }
+}
 
 fn info(view: ViewDistance) ClientInfo { ClientInfo { view: view, skin_parts: 127, main_hand: 1 } }
 

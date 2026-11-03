@@ -206,3 +206,20 @@ the rest of the table.
   Update Entity Position (1/4096 block), with Rotation when it turned, as
   Teleport Entity past 8 blocks, and Set Head Rotation; leaving the view
   Remove Entities, leaving the server also Player Info Remove.
+
+## The world files (slice 6.1c)
+
+Not the protocol, but version-specific in the same way (decisions D-420): `--world DIR` holds
+`DIR/region/r.<cx >> 5>.<cz >> 5>.mca`, vanilla's Anvil format.
+
+* An 8 KiB header: 1,024 big-endian locations (3-byte offset in 4 KiB sectors, 1-byte sector count; 0 for an
+  absent chunk) and 1,024 timestamps (seconds since the epoch), slot `(z & 31) * 32 + (x & 31)`.
+* A chunk: a 4-byte length (of what follows), compression type 2 (zlib), the zlib stream of its file-form NBT,
+  padded to whole sectors; at most 255 sectors (no external `.mcc` files).
+* The NBT (a named root, name empty): `DataVersion` 3955 (mc.version), `xPos`, `zPos`, `yPos` -4, `Status`
+  `minecraft:full`, `LastUpdate` 0, `sections` (24 compounds: `Y` -4..19; `block_states` with `palette`, a list of
+  `{Name: "minecraft:..", Properties: {..}}`, and, for more than one entry, `data`, a long array of max(4, bits)
+  per entry, `64 / bits` entries a long, none spanning two; `biomes` with `palette` `["minecraft:plains"]`) and
+  `Heightmaps` (`MOTION_BLOCKING`, the 37 longs of 9 bits Chunk Data sends).  No `level.dat`.
+* The names and properties of the 11 states (mc.version `BLOCKS[i].ident`, `BLOCK_PROPS`): `grass_block` has
+  `snowy=false`, `oak_log` has `axis=y`, the others none.

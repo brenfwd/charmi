@@ -1,0 +1,130 @@
+"""Load: the server and 10 Charmi bots (examples/minecraft/bot) for 20 s,
+both built by _build.py at -O2 with --leak-check (slice 6.1c, decisions
+D-421, D-422).
+
+Asserts: both exit 0 with no leak line; the server's connection counters
+are equal; at most one "too slow" kick and no other kick before `stop`; no
+fiber or file descriptor left once the bots have left (the console's
+`status` line and /proc/PID/fd); at least 0.6 x the expected ticks ran
+(./ci.sh runs many jobs at once, so timing is skewed); the RSS at the end
+below twice the RSS 5 s in.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _build  # noqa: E402
+
+BOTS = 10
+SECONDS = 20
+KICKS = ("Timed out", "Invalid move player packet received", "You logged in from another location",
+         "Server closed", "The server is full!")
+
+
+def setUpModule():
+    _build.binary()
+    _build.bot_binary()
+
+
+def rss_kb(pid):
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return 0
+
+
+def fds(pid):
+    return len(os.listdir(f"/proc/{pid}/fd"))
+
+
+def status_line(s, timeout=5.0):
+    """Sends `status` and reads the console's answer from the server's
+    stdout (everything read on the way is returned too)."""
+    s.command("status")
+    seen = []
+    end = time.time() + timeout
+    while time.time() < end:
+        line = s.proc.stdout.readline()
+        if line == "":
+            break
+        seen.append(line)
+        if line.startswith("status: "):
+            return line, seen
+    raise AssertionError(f"no status line: {seen}")
+
+
+class LoadTest(unittest.TestCase):
+    def test_ten_bots_for_twenty_seconds(self):
+        with _build.Server() as s:
+            pid = s.proc.pid
+            t0 = time.time()
+            # the router answers once the net thread runs (its poller and
+            # waker are open by then)
+            first, consumed = status_line(s)
+            self.assertIn("status: fibers 2 live, connections 0 open", first)
+            base_fds = fds(pid)
+            bots = subprocess.Popen([_build.bot_binary(), "--port", str(s.port), "--bots", str(BOTS), "--seconds",
+                                     str(SECONDS)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(5)
+            rss5 = rss_kb(pid)
+            try:
+                bout, berr = bots.communicate(timeout=SECONDS + 20)
+            except subprocess.TimeoutExpired:
+                bots.kill()
+                bout, berr = bots.communicate(timeout=10)
+                self.fail(f"the bots did not finish:\n{bout}{berr}")
+            self.assertEqual(bots.returncode, 0, bout + berr)
+            self.assertEqual(berr, "", "the bots' stderr is not empty (a leak?)")
+            self.assertIn(f"bots: {BOTS} ran, 0 failed", bout)
+            lines = [ln for ln in bout.splitlines() if ln.startswith("bot_")]
+            self.assertEqual(len(lines), BOTS, bout)
+            for ln in lines:
+                m = re.search(r"moves (\d+), chats sent (\d+) seen (\d+), blocks placed (\d+) broken (\d+)", ln)
+                self.assertIsNotNone(m, ln)
+                moves, sent, seen, placed, broken = (int(g) for g in m.groups())
+                # 20 Hz for 20 s, a chat every 5 s, a block every 2 s (with
+                # ./ci.sh's load: at least 0.6 of each)
+                self.assertGreaterEqual(moves, 0.6 * 20 * SECONDS, ln)
+                self.assertGreaterEqual(sent, 2, ln)
+                self.assertGreaterEqual(seen, sent, ln)
+                self.assertGreaterEqual(placed + broken, 0.6 * SECONDS / 2, ln)
+            # once the bots have left: no connection fiber, no descriptor
+            end = time.time() + 5
+            before_status = consumed
+            while True:
+                line, seen = status_line(s)
+                before_status += seen
+                if "connections 0 open" in line or time.time() > end:
+                    break
+                time.sleep(0.2)
+            self.assertIn("status: fibers 2 live, connections 0 open, players 0 online", line)
+            self.assertEqual(fds(pid), base_fds)
+            rss_end = rss_kb(pid)
+            self.assertLess(rss_end, 2 * rss5, f"RSS {rss5} kB at 5 s, {rss_end} kB at the end")
+            lived = time.time() - t0
+            rc, out, err = s.stop()
+            out = "".join(before_status) + out
+            _build.check_clean_exit(self, (rc, out, err))
+        elapsed = time.time() - t0
+        before_stop = out.split("Stopping the server")[0]
+        slow = before_stop.count("lost connection: too slow")
+        self.assertLessEqual(slow, 1, before_stop)
+        for k in KICKS:
+            self.assertNotIn(f"lost connection: {k}", before_stop)
+        ticks = int(re.search(r"^ticks: (\d+)", out, re.M).group(1))
+        self.assertGreaterEqual(ticks, 0.6 * 20 * lived, out)
+        last = out.strip().splitlines()[-1]
+        self.assertEqual(last, f"connections: opened {2 * BOTS}, disconnected {2 * BOTS}")
+        self.assertLessEqual(elapsed, 30)
+        sys.stderr.write(f"[test_load: {elapsed:.1f} s, {ticks} ticks, RSS {rss5} kB at 5 s, {rss_end} kB at the "
+                         "end]\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

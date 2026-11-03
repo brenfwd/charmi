@@ -1,0 +1,442 @@
+// Phase 6.1c's persistence and bots in miniature (decisions D-420, D-421):
+// chunks are linear values (a boxed section) in a `Map(u64, Chunk)` with a
+// dirty flag; a save rebuilds each region holding a dirty chunk whole --
+// the fresh chunks plus the valid old slots -- into new bytes that replace
+// the old ones only when everything succeeded (the region file's `.tmp`
+// and rename).  The save holds three buffers, each with an `errdefer` and
+// `?` on every step, so a save that runs out of memory part way (a
+// `FixedBuffer`) frees them all and leaves the chunks dirty.  A corrupt
+// slot is regenerated.  Then three bots run on scoped threads that borrow
+// the `Env` and a counter; each owns a linear connection that it
+// disconnects on every path, the error path through `errdefer`.  A
+// generic encoder, a `Range` index and an untaken `comptime if` ride along.
+// expect-output:
+// placed 3 blocks in 2 regions: 3 dirty
+// save with a small buffer: std.mem.AllocError.OutOfMemory, still dirty 3, regions 0
+// saved 3 chunks in 2 regions, dirty 0
+// reloaded (1, 2): 7, (40, 0): 9, fresh (5, 5): 0
+// corrupt slot: regenerated, then saved: 1
+// bots: 3 ran, 2 disconnected after play, 1 after an error, moves 25
+import std.collections.List
+import std.collections.Map
+import std.heap
+import std.io
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.mem.Box
+import std.str.fmt
+import std.sync.Atomic
+import std.thread
+
+const Chunk = linear struct {
+    cells: Box([16]u16),
+    dirty: bool,
+
+    fn flat(alloc: Allocator) AllocError!Chunk {
+        Ok(Chunk { cells: Box([16]u16).new(alloc, [0u16] ** 16)?, dirty: false })
+    }
+
+    fn set(self: &mut Self, i: Range(usize, 0, 16), v: u16) void {
+        let c = self.cells.get_mut()
+        if c[i] != v {
+            c[i] = v
+            self.dirty = true
+        }
+    }
+
+    fn get(self: &Self, i: Range(usize, 0, 16)) u16 { self.cells.get()[i] }
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Chunk { cells, dirty: _ } = self
+        cells.deinit()
+    }
+}
+
+// The region of chunk x (8 chunks a region) and its slot.
+fn region_of(x: i32) i32 { x >> 3 }
+
+fn slot_of(x: i32) usize { (x.bit_cast(u32) & 7) as usize }
+
+fn key(x: i32, z: i32) u64 { ((x.bit_cast(u32) as u64) << 32) | (z.bit_cast(u32) as u64) }
+
+fn key_x(k: u64) i32 { (k >> 32).truncate(u32).bit_cast(i32) }
+
+fn key_z(k: u64) i32 { k.truncate(u32).bit_cast(i32) }
+
+// A generic big-endian encoder (one instance per integer type).
+fn put_be(comptime T: type, v: T, out: &mut List(u8)) AllocError!void {
+    comptime if T.size > 4 {
+        @compile_error("put_be: at most 32 bits")
+    }
+    var i: usize = T.size
+    while i > 0 {
+        i = i - 1
+        out.push(((v as i64).bit_cast(u64) >> ((i *% 8).truncate(u32) & 63)).truncate(u8))?
+    }
+    Ok({})
+}
+
+// A region: 8 slots, each a 1-byte "used" mark, the z coordinate and 16
+// cells (34 bytes a slot), so every slot's place is fixed.
+const SLOT: usize = 37
+
+fn encode_chunk(c: &Chunk, z: i32, out: &mut List(u8)) AllocError!void {
+    out.push(1)?
+    put_be(i32, z, out)?
+    for v in c.cells.get() { put_be(u16, v, out)? }
+    Ok({})
+}
+
+// The disk: region bytes by region key.
+const Disk = linear struct {
+    files: Map(u64, List(u8)),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Disk { files } = self
+        files.deinit()
+    }
+}
+
+// Rebuilds region (r, z) from the dirty chunks and the old slots; the
+// new bytes replace the old ones only at the end.
+fn save_region(
+    chunks: &mut Map(u64, Chunk),
+    disk: &mut Disk,
+    r: i32,
+    z: i32,
+    alloc: Allocator,
+) AllocError!usize {
+    var bytes = List(u8).init(alloc)
+    errdefer bytes.deinit()
+    var slot_buf = List(u8).init(alloc)
+    errdefer slot_buf.deinit()
+    var keys = List(u64).init(alloc)
+    errdefer keys.deinit()
+    var s: usize = 0
+    while s < 8 {
+        let x = r *% 8 +% s.truncate(i32)
+        slot_buf.clear()
+        match chunks.get(&key(x, z)) {
+            Some(c) => {
+                if c.dirty {
+                    encode_chunk(c, z, &mut slot_buf)?
+                    keys.push(key(x, z))?
+                }
+            },
+            None => {},
+        }
+        if slot_buf.len() == 0 {
+            // the old slot, if the old file has one
+            match disk.files.get(&key(r, z)) {
+                Some(old) => match old.as_slice().slice(s *% SLOT, s *% SLOT +% SLOT) {
+                    Some(b) => slot_buf.extend_from_slice(b)?,
+                    None => {},
+                },
+                None => {},
+            }
+        }
+        while slot_buf.len() < SLOT { slot_buf.push(0)? }
+        bytes.extend_from_slice(slot_buf.as_slice())?
+        s = s +% 1
+    }
+    // "rename": the old bytes go only now
+    match disk.files.insert(key(r, z), bytes)? {
+        Some(old) => old.deinit(),
+        None => {},
+    }
+    slot_buf.deinit()
+    for k in keys.as_slice() {
+        match chunks.get_mut(&k) {
+            Some(c) => { c.dirty = false },
+            None => {},
+        }
+    }
+    let n = keys.len()
+    keys.deinit()
+    Ok(n)
+}
+
+// Saves every region with a dirty chunk; (chunks, regions).
+fn save(chunks: &mut Map(u64, Chunk), disk: &mut Disk, alloc: Allocator) AllocError!(usize, usize) {
+    var regions = List(u64).init(alloc)
+    errdefer regions.deinit()
+    for (k, c) in chunks.iter() {
+        if not c.dirty { continue }
+        let rk = key(region_of(key_x(*k)), key_z(*k))
+        var seen = false
+        for q in regions.as_slice() {
+            if q == rk { seen = true }
+        }
+        if not seen { regions.push(rk)? }
+    }
+    var n: usize = 0
+    for rk in regions.as_slice() {
+        n = n +% save_region(chunks, disk, key_x(rk), key_z(rk), alloc)?
+    }
+    let count = regions.len()
+    regions.deinit()
+    Ok((n, count))
+}
+
+// Loads chunk (x, z) from the disk: None for an empty slot, Err for a
+// corrupt one (a bad mark or the wrong z).
+fn load(disk: &Disk, x: i32, z: i32, alloc: Allocator) ?AllocError!Chunk {
+    let file = disk.files.get(&key(region_of(x), z)) ?? return None
+    let at = slot_of(x) *% SLOT
+    let b = file.as_slice().slice(at, at +% SLOT) ?? return None
+    if *(b.get(0) ?? &0) == 0 { return None }
+    let zz = ((*(b.get(1) ?? &0) as u32) << 24) |
+        ((*(b.get(2) ?? &0) as u32) << 16) |
+        ((*(b.get(3) ?? &0) as u32) << 8) |
+        (*(b.get(4) ?? &0) as u32)
+    if *(b.get(0) ?? &0) != 1 or zz.bit_cast(i32) != z { return Some(Err(AllocError.OutOfMemory)) }
+    var cells: [16]u16 = [0u16] ** 16
+    for i in 0usize..16usize {
+        let hi = *(b.get(5 +% 2 *% i) ?? &0) as u16
+        let lo = *(b.get(6 +% 2 *% i) ?? &0) as u16
+        cells[i] = (hi << 8) | lo
+    }
+    Some(
+        match Box([16]u16).new(alloc, cells) {
+            Ok(bx) => Ok(Chunk { cells: bx, dirty: false }),
+            Err(e) => Err(e),
+        },
+    )
+}
+
+// The chunk (x, z), loaded or made; a corrupt one is regenerated dirty.
+fn ensure(
+    chunks: &mut Map(u64, Chunk),
+    disk: &Disk,
+    x: i32,
+    z: i32,
+    alloc: Allocator,
+    regen: &mut u32,
+) AllocError!void {
+    if chunks.contains(&key(x, z)) { return Ok({}) }
+    let c = match load(disk, x, z, alloc) {
+        Some(Ok(c)) => c,
+        Some(Err(_)) => {
+            *regen = *regen +% 1
+            var f = Chunk.flat(alloc)?
+            f.dirty = true
+            f
+        },
+        None => Chunk.flat(alloc)?,
+    }
+    match chunks.insert(key(x, z), c)? {
+        Some(old) => old.deinit(),
+        None => {},
+    }
+    Ok({})
+}
+
+fn place(
+    chunks: &mut Map(u64, Chunk),
+    disk: &Disk,
+    x: i32,
+    z: i32,
+    i: Range(usize, 0, 16),
+    v: u16,
+    alloc: Allocator,
+) AllocError!void {
+    var regen: u32 = 0
+    ensure(chunks, disk, x, z, alloc, &mut regen)?
+    match chunks.get_mut(&key(x, z)) {
+        Some(c) => c.set(i, v),
+        None => {},
+    }
+    Ok({})
+}
+
+fn block(chunks: &Map(u64, Chunk), x: i32, z: i32, i: Range(usize, 0, 16)) u16 {
+    match chunks.get(&key(x, z)) {
+        Some(c) => c.get(i),
+        None => 0,
+    }
+}
+
+fn dirty_count(chunks: &Map(u64, Chunk)) usize {
+    var n: usize = 0
+    for c in chunks.values() {
+        if c.dirty { n = n +% 1 }
+    }
+    n
+}
+
+// -- bots -------------------------------------------------------------------------
+
+const BotError = enum { Kicked }
+
+const BotConn = linear struct {
+    sent: List(u8),
+
+    fn connect(alloc: Allocator) BotConn { BotConn { sent: List(u8).init(alloc) } }
+
+    fn send(self: &mut Self, b: u8) AllocError!void { self.sent.push(b) }
+
+    fn disconnect(self: Self) usize {
+        let BotConn { sent } = self
+        let n = sent.len()
+        sent.deinit()
+        n
+    }
+}
+
+const BotResult = struct {
+    moves: usize,
+    after_error: bool,
+}
+
+// One bot: 10 moves, unless it is the unlucky one, which is "kicked"
+// after 5: its `errdefer` disconnects it on that error exit.
+fn play(c: &mut BotConn, unlucky: bool) BotError!void {
+    var k: u8 = 0
+    while k < 10 {
+        if unlucky and k == 5 { return Err(BotError.Kicked) }
+        match c.send(k) {
+            Ok(_) => {},
+            Err(_) => return Err(BotError.Kicked),
+        }
+        k = k + 1
+    }
+    Ok({})
+}
+
+// Disconnects `c`, counting what it sent.
+fn hang_up(c: BotConn, total: &Atomic(u64)) usize {
+    let n = c.disconnect()
+    let _ = total.fetch_add(n as u64, .AcqRel)
+    n
+}
+
+fn session(alloc: Allocator, unlucky: bool, total: &Atomic(u64)) BotError!usize {
+    var c = BotConn.connect(alloc)
+    errdefer hang_up(c, total)
+    play(&mut c, unlucky)?
+    Ok(hang_up(c, total))
+}
+
+fn bot(e: &Env, i: u32, total: &Atomic(u64)) BotResult {
+    match session(e.allocator(), i == 1, total) {
+        Ok(n) => BotResult { moves: n, after_error: false },
+        Err(_) => BotResult { moves: 0, after_error: true },
+    }
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let gpa = heap.Gpa.init(heap.page())?
+    errdefer gpa.deinit()
+    let alloc = gpa.allocator()
+    var chunks = Map(u64, Chunk).init(alloc)
+    errdefer chunks.deinit()
+    var disk = Disk { files: Map(u64, List(u8)).init(alloc) }
+    errdefer disk.deinit()
+    place(&mut chunks, &disk, 1, 2, 3, 7, alloc)?
+    place(&mut chunks, &disk, 2, 2, 4, 8, alloc)?
+    place(&mut chunks, &disk, 40, 0, 15, 9, alloc)?
+    fmt("placed 3 blocks in 2 regions: {} dirty\n", dirty_count(&chunks)).write_to(w)?
+    // a save from a buffer too small for it fails part way, freeing its
+    // buffers; the chunks stay dirty and no region is replaced (a scratch
+    // world of its own: chunks and regions made from one allocator only,
+    // or a half-done save would leave the buffer's lists in the disk)
+    var small: [1536]u8 = [0u8] ** 1536
+    let fb = heap.FixedBuffer.init(&mut small)
+    let fa = fb.allocator()
+    var sc_chunks = Map(u64, Chunk).init(fa)
+    errdefer sc_chunks.deinit()
+    var sc_disk = Disk { files: Map(u64, List(u8)).init(fa) }
+    errdefer sc_disk.deinit()
+    place(&mut sc_chunks, &sc_disk, 1, 2, 3, 7, fa)?
+    place(&mut sc_chunks, &sc_disk, 2, 2, 4, 8, fa)?
+    place(&mut sc_chunks, &sc_disk, 40, 0, 15, 9, fa)?
+    match save(&mut sc_chunks, &mut sc_disk, fa) {
+        Ok((a, b)) => fmt("save with a small buffer: done? {} {}\n", a, b).write_to(w)?,
+        Err(e) => fmt(
+            "save with a small buffer: {:?}, still dirty {}, regions {}\n",
+            e,
+            dirty_count(&sc_chunks),
+            sc_disk.files.len(),
+        ).write_to(w)?,
+    }
+    sc_chunks.deinit()
+    sc_disk.deinit()
+    let (n, r) = save(&mut chunks, &mut disk, alloc)?
+    fmt("saved {} chunks in {} regions, dirty {}\n", n, r, dirty_count(&chunks)).write_to(w)?
+    // a restart: the chunks again from the disk
+    chunks.deinit()
+    chunks = Map(u64, Chunk).init(alloc)
+    var regen: u32 = 0
+    ensure(&mut chunks, &disk, 1, 2, alloc, &mut regen)?
+    ensure(&mut chunks, &disk, 40, 0, alloc, &mut regen)?
+    ensure(&mut chunks, &disk, 5, 5, alloc, &mut regen)?
+    fmt(
+        "reloaded (1, 2): {}, (40, 0): {}, fresh (5, 5): {}\n",
+        block(&chunks, 1, 2, 3),
+        block(&chunks, 40, 0, 15),
+        block(&chunks, 5, 5, 0),
+    ).write_to(w)?
+    // corrupt the slot of (2, 2): its mark
+    match disk.files.get_mut(&key(0, 2)) {
+        Some(f) => match f.get_mut(2 * SLOT) {
+            Some(b) => { *b = 9 },
+            None => {},
+        },
+        None => {},
+    }
+    ensure(&mut chunks, &disk, 2, 2, alloc, &mut regen)?
+    let (fixed, _) = save(&mut chunks, &mut disk, alloc)?
+    let what: []u8 = if regen == 1 { "regenerated" } else { "kept" }
+    fmt("corrupt slot: {}, then saved: {}\n", what, fixed).write_to(w)?
+    chunks.deinit()
+    disk.deinit()
+    // three bots on scoped threads borrowing the Env and a counter
+    let total = Atomic(u64).init(0)
+    let e = &env
+    let t = &total
+    var sc = thread.Scope.init(env.allocator())
+    var results = List(BotResult).init(env.allocator())
+    var handles = List(thread.ScopedHandle(BotResult)).init(env.allocator())
+    var i: u32 = 0
+    while i < 3 {
+        let idx = i
+        match sc.spawn(65536, fn |e, idx, t| () BotResult { bot(e, idx, t) }) {
+            Ok(h) => match handles.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => { let _ = results.push(back.join()) },
+            },
+            Err((_, f)) => {
+                var g = f
+                let _ = results.push(g())
+            },
+        }
+        i = i +% 1
+    }
+    let empty = for h in handles.drain() { let _ = results.push(h.join()) }
+    empty.free_empty()
+    sc.close()
+    var played: usize = 0
+    var errored: usize = 0
+    for res in results.as_slice() {
+        if res.after_error { errored = errored +% 1 } else { played = played +% 1 }
+    }
+    results.deinit()
+    let moves = total.into_inner()
+    fmt(
+        "bots: 3 ran, {} disconnected after play, {} after an error, moves {}\n",
+        played,
+        errored,
+        moves,
+    ).write_to(w)?
+    gpa.deinit()?
+    env.finish()
+    Ok({})
+}

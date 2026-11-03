@@ -1,6 +1,7 @@
-// A Minecraft Java Edition 1.21.1 server (spec 11 Phase 6.1; slices 6.1a
-// and 6.1b: the protocol layer, status, login, configuration, play in a
-// flat world, multiplayer).  See README.md.
+// A Minecraft Java Edition 1.21.1 server (spec 11 Phase 6.1; slices 6.1a,
+// 6.1b and 6.1c: the protocol layer, status, login, configuration, play in
+// a flat world, multiplayer, the world in Anvil region files).  See
+// README.md; the load bots are the package in bot/.
 //
 //   cd examples/minecraft && uv run charmi0 run -O2 -- --port 25565
 //
@@ -10,17 +11,19 @@
 // own), the net thread (a `fiber.Scheduler` with an acceptor, a router and
 // one fiber per connection) and the tick thread (the world and the
 // players, 20 ticks a second).  `stop` or the end of stdin goes to the
-// tick thread, which kicks everyone and stops the net thread; every
-// connection is disconnected, every fiber and thread joined, then the
-// counters are printed last.  A fatal net error exits 1 without joining
-// the console and tick threads (the console may be blocked in `read`).
+// tick thread, which kicks everyone, saves the world and stops the net
+// thread; every connection is disconnected, every fiber and thread joined,
+// then the counters are printed last.  A fatal net error has the tick
+// thread save the world, then exits 1 without joining the console thread
+// (it may be blocked in `read`; decisions D-420).
 //
 // Options:  --port 25565 (0: any; `listening on HOST:PORT` is printed
 // first either way), --bind 0.0.0.0, --motd "A Charmi server",
 // --max-players 20, --compression-threshold 256 (-1: off),
 // --login-timeout-ms 30000, --online (RSA, AES-128-CFB8 and the session
 // server through `curl`), --session-url https://sessionserver.mojang.com,
-// --view-distance 8 (2..32), --keepalive-ms 10000.
+// --view-distance 8 (2..32), --keepalive-ms 10000, --world world (the
+// Anvil region files, decisions D-420), --autosave-ticks 6000 (0: none).
 
 import mc.auth.session
 import mc.game.tick
@@ -30,6 +33,8 @@ import mc.net.msg.ToNet
 import mc.net.msg.ToTick
 import mc.net.server
 import mc.net.server.Config
+import mc.world
+import mc.world.anvil
 import std.fiber.Inbox
 import std.fiber.InboxSender
 import std.io
@@ -56,7 +61,7 @@ const MAX_MOTD: usize = 1024
 fn usage(env: &Env, why: []u8) never {
     var e = env.stderr()
     let _ = fmt(
-        "error: {}\nusage: minecraft [--port N] [--bind ADDR] [--motd TEXT] [--max-players N] [--compression-threshold N] [--login-timeout-ms N] [--online] [--session-url URL] [--view-distance N] [--keepalive-ms N]\n",
+        "error: {}\nusage: minecraft [--port N] [--bind ADDR] [--motd TEXT] [--max-players N] [--compression-threshold N] [--login-timeout-ms N] [--online] [--session-url URL] [--view-distance N] [--keepalive-ms N] [--world DIR] [--autosave-ticks N]\n",
         why,
     ).write_to(dyn io.Writer(&mut e))
     process.exit(2)
@@ -74,6 +79,8 @@ fn parse_args(env: &Env) Config {
         session_url: session.DEFAULT_URL,
         view_distance: 8,
         keepalive_ms: 10000,
+        world: "world",
+        autosave_ticks: 6000,
     }
     var args = env.args()
     let _ = args.next()
@@ -120,6 +127,11 @@ fn parse_args(env: &Env) Config {
             let k = parse.parse_uint(v, 10) ?? usage(env, "bad --keepalive-ms")
             if k == 0 { usage(env, "bad --keepalive-ms") }
             cfg.keepalive_ms = k
+        } else if mem_eq(a, "--world") {
+            if v.len == 0 { usage(env, "bad --world") }
+            cfg.world = v
+        } else if mem_eq(a, "--autosave-ticks") {
+            cfg.autosave_ticks = parse.parse_uint(v, 10) ?? usage(env, "bad --autosave-ticks")
         } else {
             usage(env, "unknown option")
         }
@@ -137,7 +149,9 @@ fn takes_value(a: []u8) bool {
         mem_eq(a, "--login-timeout-ms") or
         mem_eq(a, "--session-url") or
         mem_eq(a, "--view-distance") or
-        mem_eq(a, "--keepalive-ms")
+        mem_eq(a, "--keepalive-ms") or
+        mem_eq(a, "--world") or
+        mem_eq(a, "--autosave-ticks")
 }
 
 fn mem_eq(a: []u8, b: []u8) bool {
@@ -289,9 +303,14 @@ pub fn main(env: Env) !void {
         view_distance: cfg.view_distance,
         keepalive_ms: cfg.keepalive_ms,
         max_players: cfg.max_players,
+        autosave_ticks: cfg.autosave_ticks,
     }
-    let tick_h = sc.spawn(TICK_STACK, fn |e, settings, trx, tx| () tick.Stats {
-        tick.run(e.allocator(), e.clock(), e.random(), settings, trx, tx)
+    let tick_h = sc.spawn(TICK_STACK, fn |e, c, settings, trx, tx| () (
+        tick.Stats,
+        world.WorldStats,
+    ) {
+        let disk = anvil.Disk { fs: e.fs(), out: e.stdout() }
+        tick.run(e.allocator(), e.clock(), e.random(), settings, trx, tx, Some(disk), c.world)
     })
     let r = match net_h {
         Ok(h) => h.join(),
@@ -310,11 +329,21 @@ pub fn main(env: Env) !void {
                 server.NetError.OutOfMemory => "out of memory",
             }
             let _ = fmt("error: {}\n", what).write_to(dyn io.Writer(&mut errout))
-            // The console thread may be blocked in `read`: not joined.
+            // The tick thread saves the world first (its stop path, with
+            // nobody left to kick, decisions D-420); the console thread
+            // may be blocked in `read`: not joined.
+            send_stop(&ttx)
+            match tick_h {
+                Ok(h) => { let _ = h.join() },
+                Err((_, f)) => {
+                    var g = f
+                    let _ = g()
+                },
+            }
             process.exit(1)
         },
     }
-    let stats = match tick_h {
+    let (stats, ws) = match tick_h {
         Ok(h) => h.join(),
         Err((_, f)) => {
             var g = f
@@ -342,6 +371,15 @@ pub fn main(env: Env) !void {
         stats.joined,
         stats.broadcasts,
         stats.copies,
+    ).write_to(dyn io.Writer(&mut out))?
+    fmt(
+        "world: chunks loaded {} (regenerated {}), saved {} in {} region writes ({} failed), saves {}\n",
+        ws.loaded,
+        ws.regenerated,
+        ws.saved,
+        ws.regions,
+        ws.failed,
+        stats.saves,
     ).write_to(dyn io.Writer(&mut out))?
     fmt("connections: opened {}, disconnected {}\n", no, nd).write_to(dyn io.Writer(&mut out))?
     env.finish()

@@ -1,5 +1,6 @@
 """The language server over examples/minecraft (slice 6.1a, decisions
-D-409): opening each of the package's modules publishes no diagnostics --
+D-409; the bots' package from 6.1c, D-421): opening each of the
+packages' modules publishes no diagnostics --
 the application's code is clean in the editor as on the command line (its
 macros, comptime codec and `test` blocks included) -- and hover on the
 codec's `encode` shows its `///` docs."""
@@ -15,6 +16,7 @@ from tests.lsp.lsp_client import LspClient, find
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, "examples", "minecraft", "src")
+BOT_SRC = os.path.join(ROOT, "examples", "minecraft", "bot", "src")
 
 
 def uri_of(path: str) -> str:
@@ -34,8 +36,12 @@ class MinecraftTest(unittest.TestCase):
 
     def test_every_module_is_clean(self):
         files = sorted(glob.glob(os.path.join(SRC, "**", "*.charmi"), recursive=True))
-        self.assertGreaterEqual(len(files), 17)
-        for path in files:
+        self.assertGreaterEqual(len(files), 18)
+        self.assertIn(os.path.join(SRC, "mc", "world", "anvil.charmi"), files)
+        # the bots' package (6.1c): its modules, with ../src on its path
+        bots = sorted(glob.glob(os.path.join(BOT_SRC, "**", "*.charmi"), recursive=True))
+        self.assertEqual(len(bots), 3)
+        for path in files + bots:
             with open(path, encoding="utf-8") as f:
                 diags = self.c.open(uri_of(path), f.read())
             self.assertEqual(diags, [], os.path.relpath(path, ROOT))

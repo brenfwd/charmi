@@ -11,12 +11,12 @@ Usage (from the repo root):  uv run python examples/check.py
   spec 7.6): each is run without FILE from its own directory (so it builds
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi.
-* APPLICATIONS (examples/minecraft, spec 11 Phase 6.1) are packages too
-  large for every variant: each is built at -O0 only (no cross builds),
-  run from its directory with its `--port 0` arguments and stdin
-  /dev/null (so it stops at once), must exit 0 with nothing on stderr and
-  print its first and last expected lines; and `charmi0 test` in its
-  directory must pass (decisions D-409).
+* APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
+  packages too large for every variant: each is built at -O0 only (no
+  cross builds), run from its directory with its arguments (`--port 0`;
+  `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with
+  nothing on stderr and print its first and last expected lines; and
+  `charmi0 test` in its directory must pass (decisions D-409, D-421).
 * An example with `test` blocks (phase 5a, decisions D-216) is also run
   with `charmi0 test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
@@ -316,6 +316,9 @@ def check_package(pkg_dir):
 # prefix, expected last line).
 APPLICATIONS = [
     ("minecraft", ["--port", "0"], "listening on 0.0.0.0:", "connections: opened 0, disconnected 0"),
+    # the bots (phase 6.1c, decisions D-421): no bot, so no server is needed
+    ("minecraft/bot", ["--bots", "0"], "bots: 0 ran",
+     "bots: 0 ran, 0 failed; moves 0, chats sent 0 seen 0, blocks placed 0 broken 0, keep-alives 0"),
 ]
 
 
@@ -323,7 +326,7 @@ def check_application(app):
     name, args, first, last = app
     pkg_dir = os.path.join(HERE, name)
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
-        exe = os.path.join(tmp, name)
+        exe = os.path.join(tmp, os.path.basename(name))
         comp = compile(["build", "-o", exe], pkg_dir, TIMEOUT, tmp)
         if comp.returncode != 0:
             return f"[build -O0] exit status {comp.returncode}\n{comp.stdout}{comp.stderr}"

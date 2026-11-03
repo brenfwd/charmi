@@ -148,9 +148,17 @@ class TablesTest(unittest.TestCase):
                 self.assertEqual(int(state), b["defaultState"], name)
             else:
                 self.assertEqual(int(state), b["defaultState"])  # axis=y
-        # the table repeats the constants with the block IDs
-        for name, bid in re.findall(r'BlockInfo \{ name: "(\w+)", id: (\d+),', text):
+        # the table repeats the constants with the block IDs, and the
+        # namespaced names the world files use (6.1c, decisions D-420)
+        infos = re.findall(r'BlockInfo \{\s*name: "(\w+)",\s*id: (\d+),\s*state: \w+,\s*ident: "([\w:]+)",?\s*\}',
+                           text)
+        self.assertEqual(len(infos), 11)
+        for name, bid, ident in infos:
             self.assertEqual(int(bid), by_name[name]["id"], name)
+            self.assertEqual(ident, "minecraft:" + name)
+        # the one property of the two states that have properties
+        props = re.findall(r'BlockProp \{ state: STATE_(\w+), key: "(\w+)", value: "(\w+)" \}', text)
+        self.assertEqual(sorted(props), [("GRASS_BLOCK", "snowy", "false"), ("OAK_LOG", "axis", "y")])
 
     def test_items_and_item_to_block(self):
         data = load("items-1.21.1.json")

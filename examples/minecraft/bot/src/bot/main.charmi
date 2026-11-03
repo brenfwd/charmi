@@ -1,0 +1,243 @@
+// Load bots for the Minecraft server (spec 11 Phase 6.1 item 8; decisions
+// D-421).
+//
+//   cd examples/minecraft/bot && uv run charmi0 run -O2 -- --port 25565 --bots 10 --seconds 20
+//
+// One process, one thread per bot in a `thread.Scope` (the server's
+// connections are fibers; the bots use the other concurrency model, so the
+// write-up can set them side by side).  Each thread borrows the `Env`
+// (`@sync(true)`) and the options; its `BotStats` come back through
+// `join`.  Every bot prints its counters at the end, then the totals;
+// the exit status is 1 when a bot failed (could not join, was kicked or
+// timed out).
+//
+// Options: --host 127.0.0.1, --port 25565, --bots 10 (0..1000; 0 only
+// prints the empty totals: examples/check.py), --seconds 20,
+// --view-distance 2.
+
+import bot.client
+import bot.client.BotStats
+import bot.client.Options
+import bot.conn.BotError
+import std.collections.List
+import std.io
+import std.net
+import std.process
+import std.str.fmt
+import std.str.parse
+import std.thread
+
+/// A bot thread's stack (P007 checks the bot's deepest path against it).
+const BOT_STACK: usize = 131072
+/// The most bots one process runs.
+const MAX_BOTS: u64 = 1000
+
+fn usage(env: &Env, why: []u8) never {
+    var e = env.stderr()
+    let _ = fmt(
+        "error: {}\nusage: bot [--host ADDR] [--port N] [--bots N] [--seconds N] [--view-distance N]\n",
+        why,
+    ).write_to(dyn io.Writer(&mut e))
+    process.exit(2)
+}
+
+fn mem_eq(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != *(b.get(i) ?? return false) { return false }
+    }
+    true
+}
+
+/// The parsed command line: the options and the number of bots.
+pub const Args = struct {
+    pub opts: Options,
+    pub bots: u32,
+}
+
+fn parse_args(env: &Env) Args {
+    var host = net.LOCALHOST_V4
+    var port: u16 = 25565
+    var bots: u32 = 10
+    var seconds: u64 = 20
+    var view: i8 = 2
+    var args = env.args()
+    let _ = args.next()
+    loop {
+        let a = args.next() ?? break
+        let v = args.next() ?? usage(env, "an option is missing its value")
+        if mem_eq(a, "--host") {
+            host = net.Ipv4Addr.parse(v) ?? usage(env, "bad --host")
+        } else if mem_eq(a, "--port") {
+            port = u16.try_from(parse.parse_uint(v, 10) ?? usage(env, "bad --port"))
+                ?? usage(env, "bad --port")
+        } else if mem_eq(a, "--bots") {
+            let n = parse.parse_uint(v, 10) ?? usage(env, "bad --bots")
+            if n > MAX_BOTS { usage(env, "--bots must be 0..1000") }
+            bots = n.truncate(u32)
+        } else if mem_eq(a, "--seconds") {
+            seconds = parse.parse_uint(v, 10) ?? usage(env, "bad --seconds")
+        } else if mem_eq(a, "--view-distance") {
+            let d = parse.parse_uint(v, 10) ?? usage(env, "bad --view-distance")
+            if d < 2 or d > 32 { usage(env, "--view-distance must be 2..32") }
+            view = d.truncate(i8)
+        } else {
+            usage(env, "unknown option")
+        }
+    }
+    Args {
+        opts: Options { addr: net.SocketAddr.new_v4(host, port), seconds: seconds, view: view },
+        bots: bots
+    }
+}
+
+/// What all the bots did together.
+pub const Totals = struct {
+    pub ran: u64,
+    pub failed: u64,
+    pub moves: u64,
+    pub chats_sent: u64,
+    pub chats_seen: u64,
+    pub placed: u64,
+    pub broken: u64,
+    pub keep_alives: u64,
+}
+
+/// Adds one bot's counters to the totals.
+pub fn add(t: &mut Totals, s: &BotStats) void {
+    t.ran = t.ran +% 1
+    if s.failure.is_some() { t.failed = t.failed +% 1 }
+    t.moves = t.moves +% s.moves
+    t.chats_sent = t.chats_sent +% s.chats_sent
+    t.chats_seen = t.chats_seen +% s.chats_seen
+    t.placed = t.placed +% s.placed
+    t.broken = t.broken +% s.broken
+    t.keep_alives = t.keep_alives +% s.keep_alives
+}
+
+fn report(out: &mut io.Stdout, s: &BotStats) io.IoError!void {
+    match &s.failure {
+        Some(e) => fmt("bot_{} failed: {} (joined {})\n", s.index, e.name(), s.joined).write_to(
+            dyn io.Writer(out),
+        ),
+        None => fmt(
+            "bot_{}: moves {}, chats sent {} seen {}, blocks placed {} broken {} (acks {}, updates {}), keep-alives {}, teleports {}, chunks {}, packets {}, bytes in {} out {}\n",
+            s.index,
+            s.moves,
+            s.chats_sent,
+            s.chats_seen,
+            s.placed,
+            s.broken,
+            s.acks,
+            s.block_updates,
+            s.keep_alives,
+            s.teleports,
+            s.chunks,
+            s.packets,
+            s.bytes_in,
+            s.bytes_out,
+        ).write_to(dyn io.Writer(out)),
+    }
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let a = parse_args(&env)
+    var out = env.stdout()
+    let e = &env
+    let o = &a.opts
+    var sc = thread.Scope.init(env.allocator())
+    var handles = List(thread.ScopedHandle(BotStats)).init(env.allocator())
+    var results = List(BotStats).init(env.allocator())
+    var i: u32 = 0
+    while i < a.bots {
+        let idx = i
+        match sc.spawn(BOT_STACK, fn |e, o, idx| () BotStats {
+            client.run(e.allocator(), e.net(), e.clock(), e.random(), o, idx)
+        }) {
+            Ok(h) => match handles.try_push(h) {
+                Ok(_) => {},
+                // no room for the handle: wait for this bot now
+                Err((_, back)) => { let _ = results.push(back.join()) },
+            },
+            // no thread: the bot runs here, after the others started
+            Err((_, f)) => {
+                var g = f
+                let _ = results.push(g())
+            },
+        }
+        i = i +% 1
+    }
+    let empty = for h in handles.drain() { let _ = results.push(h.join()) }
+    empty.free_empty()
+    sc.close()
+    var t = Totals {
+        ran: 0,
+        failed: 0,
+        moves: 0,
+        chats_sent: 0,
+        chats_seen: 0,
+        placed: 0,
+        broken: 0,
+        keep_alives: 0,
+    }
+    for s in results.as_slice() {
+        add(&mut t, &s)
+        let _ = report(&mut out, &s)
+    }
+    results.deinit()
+    fmt(
+        "bots: {} ran, {} failed; moves {}, chats sent {} seen {}, blocks placed {} broken {}, keep-alives {}\n",
+        t.ran,
+        t.failed,
+        t.moves,
+        t.chats_sent,
+        t.chats_seen,
+        t.placed,
+        t.broken,
+        t.keep_alives,
+    ).write_to(dyn io.Writer(&mut out))?
+    env.finish()
+    if t.failed > 0 { process.exit(1) }
+    Ok({})
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import std.testing
+
+test "totals add up and count failures" {
+    var t = Totals {
+        ran: 0,
+        failed: 0,
+        moves: 0,
+        chats_sent: 0,
+        chats_seen: 0,
+        placed: 0,
+        broken: 0,
+        keep_alives: 0,
+    }
+    var s = client.BotStats {
+        index: 0,
+        status_ok: true,
+        joined: true,
+        keep_alives: 1,
+        teleports: 1,
+        moves: 10,
+        chats_sent: 2,
+        chats_seen: 4,
+        placed: 3,
+        broken: 2,
+        acks: 5,
+        block_updates: 5,
+        chunks: 25,
+        packets: 100,
+        bytes_in: 1000,
+        bytes_out: 100,
+        failure: None,
+    }
+    add(&mut t, &s)
+    s.failure = Some(BotError.Kicked)
+    add(&mut t, &s)
+    testing.expect(t.ran == 2 and t.failed == 1 and t.moves == 20 and t.placed == 6)?
+}

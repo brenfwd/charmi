@@ -6,8 +6,11 @@
 //   when a block of another state is set and freed on every path (back to
 //   `Uniform(air)` when its last non-air block goes).
 // * Chunks live in a `Map(u64, Chunk)` keyed by the packed (x, z)
-//   (`chunk_key`), made on first use: bedrock at y -64, dirt at -63 and
-//   -62, a grass block at -61, biome plains everywhere.
+//   (`chunk_key`), loaded from their region file or made on first use:
+//   bedrock at y -64, dirt at -63 and -62, a grass block at -61, biome
+//   plains everywhere.  A changed chunk is dirty until `save` writes it
+//   (mc.world.anvil, decisions D-420); a corrupt saved one is logged,
+//   regenerated and dirty.
 // * `encode_chunk` writes Chunk Data and Update Light: the MOTION_BLOCKING
 //   heightmap (37 longs of 9 bits) as network NBT; per section the block
 //   count and two paletted containers -- blocks single-valued (0 bits),
@@ -28,12 +31,15 @@ import mc.proto.types.ProtoError
 import mc.proto.writer.ListSink
 import mc.proto.writer.Sink
 import mc.version
+import mc.world.anvil
 import std.collections.List
 import std.collections.Map
+import std.io
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
 import std.mem.Box
+import std.str.fmt
 
 /// Block states in a section.
 pub const SECTION_VOLUME: usize = 4096
@@ -67,9 +73,42 @@ pub fn block_index(x: Range(u32, 0, 16), y: Range(u32, 0, 16), z: Range(u32, 0, 
 
 /// A chunk column: `version.SECTIONS` sections, bottom up.
 pub const Chunk = linear struct {
-    sections: List(SectionStore),
+    pub sections: List(SectionStore),
+    /// Changed since it was made, loaded or last saved.
+    pub dirty: bool,
 
     pub const DISPOSABLE: bool = true
+
+    /// A chunk of air (what a loaded chunk's sections are put into).
+    pub fn empty(alloc: Allocator) AllocError!Chunk {
+        var secs = List(SectionStore).init(alloc)
+        errdefer secs.deinit()
+        secs.reserve(version.SECTIONS)?
+        var k: usize = 0
+        while k < version.SECTIONS {
+            match secs.try_push(SectionStore.Uniform(version.STATE_AIR)) {
+                Ok(_) => {},
+                Err((e, back)) => {
+                    back.deinit()
+                    return Err(e)
+                },
+            }
+            k = k +% 1
+        }
+        Ok(Chunk { sections: secs, dirty: false })
+    }
+
+    /// Replaces section `i` (0 at the bottom) with `s`; out of range `s`
+    /// is freed.
+    pub fn put_section(self: &mut Self, i: usize, s: SectionStore) void {
+        match self.sections.get_mut(i) {
+            Some(slot) => {
+                let old = mem.replace(SectionStore, slot, s)
+                old.deinit()
+            },
+            None => s.deinit(),
+        }
+    }
 
     /// The flat world's chunk.
     pub fn flat(alloc: Allocator) AllocError!Chunk {
@@ -99,7 +138,7 @@ pub const Chunk = linear struct {
             }
             k = k +% 1
         }
-        Ok(Chunk { sections: secs })
+        Ok(Chunk { sections: secs, dirty: false })
     }
 
     /// The state at chunk-local (x, z) and world y (air outside the world).
@@ -139,6 +178,7 @@ pub const Chunk = linear struct {
                 let b = Box([4096]u16).new(alloc, all)?
                 let old = mem.replace(SectionStore, s, SectionStore.Full(b))
                 old.deinit()
+                self.dirty = true
                 Ok(true)
             },
             None => {
@@ -159,6 +199,7 @@ pub const Chunk = linear struct {
                     let old = mem.replace(SectionStore, s, SectionStore.Uniform(version.STATE_AIR))
                     old.deinit()
                 }
+                if changed { self.dirty = true }
                 Ok(changed)
             },
         }
@@ -193,7 +234,7 @@ pub const Chunk = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Chunk { sections } = self
+        let Chunk { sections, dirty: _ } = self
         sections.deinit()
     }
 }
@@ -237,25 +278,107 @@ const FULL_LIGHT: [2048]u8 = [255u8] ** 2048
 /// The light sections, one bit each (26).
 const LIGHT_MASK: i64 = 0x3FFFFFF
 
-/// The world: the chunks made so far.
+/// What the world counted (printed at exit).
+pub const WorldStats = struct {
+    /// Chunks read from the region files, and those regenerated because
+    /// their saved data was corrupt.
+    pub loaded: u64,
+    pub regenerated: u64,
+    /// Chunks and regions written, and saves of a region that failed.
+    pub saved: u64,
+    pub regions: u64,
+    pub failed: u64,
+}
+
+/// What one save did.
+pub const SaveReport = struct {
+    pub chunks: usize,
+    pub regions: usize,
+    pub failed: usize,
+}
+
+/// The world: the chunks made or loaded so far, and where it is saved.
 pub const World = linear struct {
     chunks: Map(u64, Chunk),
     pub alloc: Allocator,
+    disk: ?anvil.Disk,
+    // The world directory (empty without a disk).
+    dir: List(u8),
+    pub stats: WorldStats,
 
     pub const DISPOSABLE: bool = true
 
+    /// A world kept in memory only.
     pub fn init(alloc: Allocator) World {
-        World { chunks: Map(u64, Chunk).init(alloc), alloc: alloc }
+        World {
+            chunks: Map(u64, Chunk).init(alloc),
+            alloc: alloc,
+            disk: None,
+            dir: List(u8).init(alloc),
+            stats: WorldStats { loaded: 0, regenerated: 0, saved: 0, regions: 0, failed: 0 },
+        }
+    }
+
+    /// Loads chunks from and saves them to the directory `dir` from now on.
+    pub fn use_disk(self: &mut Self, disk: anvil.Disk, dir: []u8) AllocError!void {
+        self.dir.clear()
+        self.dir.extend_from_slice(dir)?
+        self.disk = Some(disk)
+        Ok({})
     }
 
     /// The number of chunks made.
     pub fn len(self: &Self) usize { self.chunks.len() }
 
+    /// The number of chunks changed since they were last saved.
+    pub fn dirty(self: &Self) usize {
+        var n: usize = 0
+        for c in self.chunks.values() {
+            if c.dirty { n = n +% 1 }
+        }
+        n
+    }
+
+    // The chunk (x, z) from its region file, or a new flat one (also for a
+    // corrupt one, which is logged and marked dirty, so the next save
+    // replaces it).
+    fn make(self: &mut Self, x: i32, z: i32) AllocError!Chunk {
+        let loaded: ?Chunk = match self.disk {
+            Some(d) => match anvil.load(&d, self.dir.as_slice(), x, z, self.alloc) {
+                Ok(Some(c)) => {
+                    self.stats.loaded = self.stats.loaded +% 1
+                    Some(c)
+                },
+                Ok(None) => None,
+                Err(anvil.ChunkError.OutOfMemory) => return Err(AllocError.OutOfMemory),
+                Err(e) => {
+                    self.stats.regenerated = self.stats.regenerated +% 1
+                    var w = d.out
+                    let _ = fmt(
+                        "world: chunk {} {} in {}/region is unreadable ({}); regenerated\n",
+                        x,
+                        z,
+                        self.dir.as_slice(),
+                        anvil.error_name(e),
+                    ).write_to(dyn io.Writer(&mut w))
+                    var c = Chunk.flat(self.alloc)?
+                    c.dirty = true
+                    Some(c)
+                },
+            },
+            None => None,
+        }
+        match loaded {
+            Some(c) => Ok(c),
+            None => Chunk.flat(self.alloc),
+        }
+    }
+
     /// Makes chunk (x, z) if it does not exist yet.
     pub fn ensure(self: &mut Self, x: i32, z: i32) AllocError!void {
         let k = chunk_key(x, z)
         if self.chunks.contains(&k) { return Ok({}) }
-        let c = Chunk.flat(self.alloc)?
+        let c = self.make(x, z)?
         match self.chunks.try_insert(k, c) {
             Ok(Some((_, old))) => old.deinit(),
             Ok(None) => {},
@@ -265,6 +388,132 @@ pub const World = linear struct {
             },
         }
         Ok({})
+    }
+
+    /// Saves the dirty chunks: each region holding one is rewritten whole
+    /// (`now`: the timestamp of the chunks written).  A region that fails
+    /// is logged and its chunks stay dirty for the next save.
+    pub fn save(self: &mut Self, now: u32) SaveReport {
+        var report = SaveReport { chunks: 0, regions: 0, failed: 0 }
+        let d = match self.disk {
+            Some(d) => d,
+            None => return report,
+        }
+        var regions = List(u64).init(self.alloc)
+        for (k, c) in self.chunks.iter() {
+            if not c.dirty { continue }
+            let r = chunk_key(anvil.region_of(key_x(*k)), anvil.region_of(key_z(*k)))
+            var seen = false
+            for q in regions.as_slice() {
+                if q == r { seen = true }
+            }
+            if not seen {
+                match regions.push(r) {
+                    Ok(_) => {},
+                    Err(_) => { report.failed = report.failed +% 1 },
+                }
+            }
+        }
+        for r in regions.as_slice() {
+            match self.save_region(&d, key_x(r), key_z(r), now) {
+                Ok(n) => {
+                    report.chunks = report.chunks +% n
+                    report.regions = report.regions +% 1
+                },
+                Err(e) => {
+                    report.failed = report.failed +% 1
+                    var w = d.out
+                    let _ = fmt(
+                        "world: saving {}/region/r.{}.{}.mca failed ({})\n",
+                        self.dir.as_slice(),
+                        key_x(r),
+                        key_z(r),
+                        anvil.error_name(e),
+                    ).write_to(dyn io.Writer(&mut w))
+                },
+            }
+        }
+        regions.deinit()
+        self.stats.saved = self.stats.saved +% (report.chunks as u64)
+        self.stats.regions = self.stats.regions +% (report.regions as u64)
+        self.stats.failed = self.stats.failed +% (report.failed as u64)
+        report
+    }
+
+    // Rewrites region (rx, rz) with its dirty chunks; their number.
+    fn save_region(
+        self: &mut Self,
+        d: &anvil.Disk,
+        rx: i32,
+        rz: i32,
+        now: u32,
+    ) anvil.ChunkError!usize {
+        var fresh = List(anvil.Fresh).init(self.alloc)
+        errdefer fresh.deinit()
+        var keys = List(u64).init(self.alloc)
+        errdefer keys.deinit()
+        for (k, c) in self.chunks.iter() {
+            if not c.dirty { continue }
+            let x = key_x(*k)
+            let z = key_z(*k)
+            if anvil.region_of(x) != rx or anvil.region_of(z) != rz { continue }
+            var data = List(u8).init(self.alloc)
+            match anvil.compress_chunk(c, x, z, &mut data) {
+                Ok(_) => {},
+                Err(e) => {
+                    data.deinit()
+                    return Err(e)
+                },
+            }
+            match fresh.try_push(anvil.Fresh { slot: anvil.slot_of(x, z), data: data }) {
+                Ok(_) => {},
+                Err((_, back)) => {
+                    back.deinit()
+                    return Err(anvil.ChunkError.OutOfMemory)
+                },
+            }
+            match keys.push(*k) {
+                Ok(_) => {},
+                Err(_) => return Err(anvil.ChunkError.OutOfMemory),
+            }
+        }
+        var old = List(u8).init(self.alloc)
+        errdefer old.deinit()
+        // an unreadable old file is replaced by the chunks in memory
+        let had = match anvil.read_region(d, self.dir.as_slice(), rx, rz, &mut old) {
+            Ok(h) => h,
+            Err(anvil.ChunkError.OutOfMemory) => return Err(anvil.ChunkError.OutOfMemory),
+            Err(_) => {
+                old.clear()
+                false
+            },
+        }
+        var bytes = List(u8).init(self.alloc)
+        errdefer bytes.deinit()
+        let built = anvil.build_region(old.as_slice(), &fresh, now, &mut bytes)?
+        if had and built.dropped > 0 {
+            var w = d.out
+            let _ = fmt(
+                "world: {}/region/r.{}.{}.mca: {} unreadable chunks dropped\n",
+                self.dir.as_slice(),
+                rx,
+                rz,
+                built.dropped,
+            ).write_to(dyn io.Writer(&mut w))
+        }
+        anvil.write_region(d, self.dir.as_slice(), rx, rz, bytes.as_slice(), self.alloc)?
+        bytes.deinit()
+        old.deinit()
+        fresh.deinit()
+        for k in keys.as_slice() {
+            match self.chunks.get_mut(&k) {
+                Some(c) => { c.dirty = false },
+                None => {},
+            }
+        }
+        let n = keys.len()
+        keys.deinit()
+        Ok(n)
     }
 
     /// The state at a world position (made on first use; air outside).
@@ -305,8 +554,9 @@ pub const World = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let World { chunks, alloc: _ } = self
+        let World { chunks, alloc: _, disk: _, dir, stats: _ } = self
         chunks.deinit()
+        dir.deinit()
     }
 }
 
@@ -351,6 +601,16 @@ fn encode_with(
 /// The MOTION_BLOCKING heightmap as network NBT: 256 values of 9 bits,
 /// 7 to a long (no value spans two longs), 37 longs.
 pub fn heightmap(c: &Chunk, out: &mut List(u8)) ProtoError!void {
+    let longs = heightmap_longs(c)
+    var w = nbt.Writer.new(out)
+    w.begin_compound("", false)?
+    w.long_array("MOTION_BLOCKING", &longs)?
+    w.end_compound()?
+    w.finish()
+}
+
+/// The MOTION_BLOCKING heightmap's 37 longs (also the saved chunk's).
+pub fn heightmap_longs(c: &Chunk) [37]i64 {
     var longs: [37]i64 = [0i64] ** 37
     for zz in 0u32..16u32 {
         for xx in 0u32..16u32 {
@@ -361,11 +621,7 @@ pub fn heightmap(c: &Chunk, out: &mut List(u8)) ProtoError!void {
             if word < 37 { longs[word] = longs[word] | (h << shift).bit_cast(i64) }
         }
     }
-    var w = nbt.Writer.new(out)
-    w.begin_compound("", false)?
-    w.long_array("MOTION_BLOCKING", &longs)?
-    w.end_compound()?
-    w.finish()
+    longs
 }
 
 /// One section: its non-air block count, the block states' paletted

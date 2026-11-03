@@ -5,12 +5,14 @@ the server for a test.
 The build is the slow part (about 15 s); every test of tests/minecraft
 shares it.  Under ./ci.sh it takes a token of the job server
 (tests/jobserver.py) while it runs.  `CHARMI_MC_BINARY` points the tests
-at a binary built elsewhere.
+at a binary built elsewhere.  `bot_binary()` builds the bots
+(examples/minecraft/bot) the same way (`CHARMI_MC_BOT_BINARY`).
 """
 
 import fcntl
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,34 +26,35 @@ PKG = os.path.join(ROOT, "examples", "minecraft")
 _BINARY = None
 
 
-def _source_hash():
+BOT_PKG = os.path.join(PKG, "bot")
+_BOT_BINARY = None
+
+
+def _source_hash(pkg):
     h = hashlib.sha256()
-    for top in (os.path.join(PKG, "src"), os.path.join(ROOT, "std"), os.path.join(ROOT, "charmi0")):
+    tops = [os.path.join(PKG, "src"), os.path.join(ROOT, "std"), os.path.join(ROOT, "charmi0")]
+    if pkg != PKG:
+        tops.insert(0, os.path.join(pkg, "src"))
+    for top in tops:
         for dirpath, dirnames, filenames in os.walk(top):
             dirnames.sort()
             for name in sorted(filenames):
-                if name.endswith((".charmi", ".py")):
+                if name.endswith((".charmi", ".py", ".json")):
                     path = os.path.join(dirpath, name)
                     h.update(path[len(ROOT):].encode())
                     with open(path, "rb") as f:
                         h.update(f.read())
-    with open(os.path.join(PKG, "charmi.toml"), "rb") as f:
+    with open(os.path.join(pkg, "charmi.toml"), "rb") as f:
         h.update(f.read())
     return h.hexdigest()[:16]
 
 
-def binary():
-    """The server executable, built if needed."""
-    global _BINARY
-    if _BINARY is not None:
-        return _BINARY
-    pre = os.environ.get("CHARMI_MC_BINARY", "")
-    if pre:
-        _BINARY = pre
-        return pre
-    out_dir = os.path.join(tempfile.gettempdir(), "charmi-minecraft-" + _source_hash())
+def _build(pkg, name):
+    """Builds the package `pkg` (`-O2 --leak-check`) into a cache directory
+    keyed by its sources' hash; the executable's path."""
+    out_dir = os.path.join(tempfile.gettempdir(), f"charmi-{name}-" + _source_hash(pkg))
     os.makedirs(out_dir, exist_ok=True)
-    exe = os.path.join(out_dir, "minecraft")
+    exe = os.path.join(out_dir, name)
     with open(os.path.join(out_dir, "lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not os.path.exists(exe):
@@ -60,23 +63,51 @@ def binary():
             t0 = time.time()
             with jobserver.token():  # one job of ./ci.sh's job server (tests/jobserver.py)
                 proc = subprocess.run([sys.executable, "-m", "charmi0", "build", "-O2", "--leak-check", "-o",
-                                       exe + ".tmp"], cwd=PKG, env=env, capture_output=True, text=True, timeout=600,
+                                       exe + ".tmp"], cwd=pkg, env=env, capture_output=True, text=True, timeout=600,
                                       stdin=subprocess.DEVNULL)
             if proc.returncode != 0:
-                raise RuntimeError("building examples/minecraft failed:\n" + proc.stdout + proc.stderr)
+                raise RuntimeError(f"building {os.path.relpath(pkg, ROOT)} failed:\n" + proc.stdout + proc.stderr)
             os.replace(exe + ".tmp", exe)
-            sys.stderr.write(f"[tests/minecraft: built the server in {time.time() - t0:.1f} s]\n")
-    _BINARY = exe
+            sys.stderr.write(f"[tests/minecraft: built {name} in {time.time() - t0:.1f} s]\n")
     return exe
+
+
+def binary():
+    """The server executable, built if needed."""
+    global _BINARY
+    if _BINARY is not None:
+        return _BINARY
+    pre = os.environ.get("CHARMI_MC_BINARY", "")
+    _BINARY = pre if pre else _build(PKG, "minecraft")
+    return _BINARY
+
+
+def bot_binary():
+    """The bots' executable (examples/minecraft/bot), built if needed."""
+    global _BOT_BINARY
+    if _BOT_BINARY is not None:
+        return _BOT_BINARY
+    pre = os.environ.get("CHARMI_MC_BOT_BINARY", "")
+    _BOT_BINARY = pre if pre else _build(BOT_PKG, "minecraft-bot")
+    return _BOT_BINARY
 
 
 class Server:
     """The server on a free port: `port`; `stop()` / `eof()` end it and
-    return (exit status, stdout, stderr)."""
+    return (exit status, stdout, stderr).  Without a `--world` argument it
+    saves into a fresh temporary directory (`world`, removed with the
+    server); `preexec` runs in the child before exec (resource limits)."""
 
-    def __init__(self, *args):
-        self.proc = subprocess.Popen([binary(), "--port", "0"] + list(args), stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def __init__(self, *args, preexec=None, binary_path=None):
+        args = list(args)
+        self.own_world = None
+        if "--world" not in args:
+            self.own_world = tempfile.mkdtemp(prefix="charmi-mc-world-")
+            args += ["--world", self.own_world]
+        self.world = args[args.index("--world") + 1]
+        self.proc = subprocess.Popen([binary_path or binary(), "--port", "0"] + args, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     preexec_fn=preexec)
         line = self.proc.stdout.readline()
         if not line.startswith("listening on "):
             self.proc.kill()
@@ -116,6 +147,8 @@ class Server:
 
     def __exit__(self, *exc):
         self.kill()
+        if self.own_world is not None:
+            shutil.rmtree(self.own_world, ignore_errors=True)
 
 
 def check_clean_exit(test, result):

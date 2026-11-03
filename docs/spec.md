@@ -1206,9 +1206,9 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 - [x] Configuration and play states: registry data through the Known Packs mechanism, join game, chunk data for a flat world (paletted containers, heightmaps), keep-alive, player position and rotation, and chat.
 - [x] Several concurrent players, block break and place broadcast, and entity tracking for players.
 - [x] Tick loop at 20 TPS on its own thread, network I/O on a thread running a `std.fiber` scheduler with one fiber per connection (plain blocking-style code with `errdefer`; user decision 2026-11-01), and `std.sync.Channel` / `fiber.Inbox` between them; a console `stop` command (or end of input) kicks every player, joins every fiber and exits cleanly. Items 4-6 are slice 6.1b: docs/checklists/phase6_1b-mc-play.md, docs/minecraft-protocol.md (checked against the independent client; the user's check with a real 1.21.1 client is still to come, examples/minecraft/README.md).
-- [ ] World persistence in the Anvil region format, using `std.fs` and `std.compress`; `stop` saves the world first, and a restarted server serves the saved blocks.
-- [ ] Charmi bots for load: in CI, 10 bots for 20 s at `-O2` with `--leak-check`; by a manual script, 50 bots for one hour. Neither may crash or leak, and every `Connection` is disconnected explicitly.
-- [ ] Write-up `docs/minecraft-writeup.md`: where linearity and the no-panic rules helped or hurt, with code excerpts and line counts. Each pain point becomes a `docs/backlog.md` entry or a proposed spec change, which the write-up proposes but does not apply.
+- [x] World persistence in the Anvil region format, using `std.fs` and `std.compress`; `stop` saves the world first, and a restarted server serves the saved blocks.
+- [x] Charmi bots for load: in CI, 10 bots for 20 s at `-O2` with `--leak-check`; by a manual script, 50 bots for one hour. Neither may crash or leak, and every `Connection` is disconnected explicitly.
+- [x] Write-up `docs/minecraft-writeup.md`: where linearity and the no-panic rules helped or hurt, with code excerpts and line counts. Each pain point becomes a `docs/backlog.md` entry or a proposed spec change, which the write-up proposes but does not apply. Items 7-9 are slice 6.1c: docs/checklists/phase6_1c-mc-persist-bots.md (decisions D-420..D-423).
 
 ### Phase 7: Tooling
 
