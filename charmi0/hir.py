@@ -199,6 +199,9 @@ class MacroOrigin:
     macro: str
     def_span: Span
     call: Span
+    # The `unsafe` token's own span in the macro's `quote` (phase 7b,
+    # decisions D-430): where the audit looks for its `// SAFETY:` comment.
+    keyword: Span | None = None
 
 
 @dataclass(eq=False)
@@ -378,6 +381,9 @@ class HProgram:
     # server links their locals, field uses and expression types like the
     # others'.
     comptime_fns: list[HFunction] = field(default_factory=list)
+    # Macro-made `unsafe` blocks checked outside any function (a constant's
+    # initializer), in order of checking (phase 7b, decisions D-439).
+    const_unsafe_blocks: list["HBlock"] = field(default_factory=list)
     # Phase 4f (decisions D-180..D-189), for tools: each macro call sema
     # expanded -- (the call's span, its callee's, the macro's signature, the
     # expansion's text, pretty-printed and cut) -- and the spans of the raw
@@ -429,6 +435,14 @@ class HProgram:
     # private runner functions; None otherwise.
     tests: list[HTest] = field(default_factory=list)
     test_main: HFunction | None = None
+    # Phase 7b (decisions D-431), for `charmi0 audit`: each valid `@link`
+    # (its string literal, the library name), the std `@send(cond)` /
+    # `@sync(cond)` attributes (attribute span, "send" / "sync", the
+    # condition's source text; once per attribute) and each `@export`
+    # (its string literal, the C symbol).
+    link_uses: list[tuple[Span, str]] = field(default_factory=list)
+    send_overrides: list[tuple[Span, str, str]] = field(default_factory=list)
+    exports: list[tuple[Span, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1786,25 +1800,86 @@ def expr_children(e: HExpr) -> list[HExpr]:
 
 @dataclass(eq=False)
 class UnsafeSite:
-    """One ``unsafe`` block or ``unsafe fn``: ``kind`` "block" / "fn", its
-    span (the block, or the function's name), the function it is in, and
-    ``origin``, set when a macro's ``quote`` made the ``unsafe`` keyword."""
+    """One ``unsafe`` block or ``unsafe fn`` (``charmi0 audit``, spec 7.1):
+    ``kind`` "block" / "fn", its span (the block, or the function's name),
+    ``function`` the name of the first function instance holding it (an
+    instance's display name, ``List(u8).push``), and ``origin``, set when a
+    macro's ``quote`` made the ``unsafe`` keyword.  Phase 7b (decisions
+    D-430): one site per (span, origin) however many instances hold it --
+    ``instances`` is the number of run-time function instances (closure
+    calls included) that do, 0 for a site only the generic pre-check or a
+    comptime-only function saw; ``comptime``: only comptime-only functions
+    (macros, functions returning ``Tokens`` / ``type``) hold it."""
 
     kind: str
     span: Span
     function: str
     origin: MacroOrigin | None
+    instances: int = 0
+    comptime: bool = False
+    # How many blocks one expansion made at this span (a macro's `$( unsafe
+    # { .. } )*` repeated three times has the same span, three blocks;
+    # phase 7b, decisions D-439); 1 for anything else.
+    copies: int = 1
+
+
+def unsafe_site_key(kind: str, span: Span, origin: MacroOrigin | None) -> tuple:
+    """What makes two sightings one site: the file, the range and the
+    macro-made origin (the macro and the call it expanded at)."""
+    if origin is None:
+        return (kind, span.file.path, span.start, span.end, "", 0, 0)
+    return (kind, span.file.path, span.start, span.end, origin.macro, origin.def_span.start, origin.call.start)
 
 
 def unsafe_sites(prog: HProgram) -> list[UnsafeSite]:
-    """Every ``unsafe`` block and ``unsafe fn`` of the program's run-time
-    functions (closures included), in program order, each function's
-    blocks in source order: the input of ``charmi audit`` (spec Phase 7)."""
+    """Every ``unsafe`` block and ``unsafe fn`` of the program, once each
+    (``UnsafeSite``): first those of the run-time functions (closures
+    included) in program order, each function's blocks in source order,
+    then those only a generic's pre-check saw (``prechecks``), then those
+    only comptime-only functions hold (``comptime_fns``).  The input of
+    ``charmi0 audit`` (spec 7.1) and of the language server's lens."""
     out: list[UnsafeSite] = []
-    for fn in prog.functions:
-        if fn.is_unsafe and fn.closure_of is None:
-            sp = fn.name_span if fn.name_span is not None else fn.span
-            out.append(UnsafeSite("fn", sp, fn.name, fn.macro_origin))
-        for b in fn.unsafe_blocks:
-            out.append(UnsafeSite("block", b.span, fn.name, b.macro_origin))
+    by_key: dict[tuple, UnsafeSite] = {}
+    seen_in: dict[tuple, set[int]] = {}
+    groups: list[tuple[list[HFunction], str]] = [(prog.functions, "run"), (prog.prechecks, "pre"),
+                                                 (prog.comptime_fns, "comptime")]
+    for fns, how in groups:
+        for fn in fns:
+            found: list[tuple[str, Span, MacroOrigin | None]] = []
+            if fn.is_unsafe and fn.closure_of is None:
+                sp = fn.name_span if fn.name_span is not None else fn.span
+                found.append(("fn", sp, fn.macro_origin))
+            for b in fn.unsafe_blocks:
+                found.append(("block", b.span, b.macro_origin))
+            in_fn: dict[tuple, int] = {}
+            for kind, sp, origin in found:
+                key = unsafe_site_key(kind, sp, origin)
+                in_fn[key] = in_fn.get(key, 0) + 1
+                site = by_key.get(key)
+                if site is None:
+                    site = UnsafeSite(kind, sp, fn.name, origin, 0, how == "comptime")
+                    by_key[key] = site
+                    seen_in[key] = set()
+                    out.append(site)
+                if how != "comptime":
+                    site.comptime = False
+                if in_fn[key] > site.copies:
+                    site.copies = in_fn[key]
+                if how == "run" and id(fn) not in seen_in[key]:
+                    seen_in[key].add(id(fn))
+                    site.instances += 1
+    in_const: dict[tuple, int] = {}
+    for b in prog.const_unsafe_blocks:
+        origin = b.macro_origin
+        if origin is None:
+            continue
+        key = unsafe_site_key("block", b.span, origin)
+        in_const[key] = in_const.get(key, 0) + 1
+        site = by_key.get(key)
+        if site is None:
+            site = UnsafeSite("block", b.span, origin.macro, origin, 0, True)
+            by_key[key] = site
+            out.append(site)
+        if in_const[key] > site.copies:
+            site.copies = in_const[key]
     return out

@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   buildServerLaunch,
+  buildAuditCommand,
   buildTestCommand,
+  DEFAULT_AUDIT_COMMAND,
   DEFAULT_ARGS,
   DEFAULT_TEST_COMMAND,
   describeLaunch,
@@ -217,5 +219,21 @@ describe("buildTestCommand (phase 5a, decisions D-218)", () => {
     expect(shellQuote("plain-name_1.charmi")).toBe("plain-name_1.charmi");
     expect(shellQuote("two words")).toBe("'two words'");
     expect(shellQuote("a'b")).toBe("'a'\\''b'");
+  });
+});
+
+describe("buildAuditCommand (phase 7b, decisions D-437)", () => {
+  const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
+
+  test("the default runs the repository's charmi0 audit on the file", () => {
+    expect(DEFAULT_AUDIT_COMMAND).toBe("uv run --project ${workspaceFolder} charmi0 audit");
+    expect(buildAuditCommand(undefined, "/repo/a.charmi", ctx)).toBe("uv run --project /repo charmi0 audit /repo/a.charmi");
+    expect(buildAuditCommand(" ", "/my dir/b.charmi", ctx)).toBe("uv run --project /repo charmi0 audit '/my dir/b.charmi'");
+  });
+
+  test("the setting replaces the command and expands variables", () => {
+    expect(buildAuditCommand("${userHome}/bin/charmi0 audit --deny-unsafe", "x.charmi", ctx)).toBe(
+      "/home/u/bin/charmi0 audit --deny-unsafe x.charmi",
+    );
   });
 });

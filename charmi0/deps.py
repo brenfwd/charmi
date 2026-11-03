@@ -1011,7 +1011,7 @@ class Resolver:
                       help="a dependency is a directory with a `charmi.toml` that names it (decisions D-424)")
             return None
         before = self.diags.error_count()
-        m = P.read_manifest(mpath, self.diags)
+        m = P.read_manifest(mpath, self.diags, True)
         if m is None or self.diags.error_count() > before:
             self.graph.ok = False
             return None

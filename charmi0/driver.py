@@ -20,6 +20,8 @@ Stop rules (docs/internals.md "Pipeline and module APIs"):
 * the driver stops after any stage that reported errors, except that the
   four CIR checkers (linearity, borrow, ranges, callgraph -- P006) always
   all run once lowering succeeded;
+* ``Options.front_only`` (``charmi0 audit``, phase 7b, decisions D-432)
+  returns after sema: no lowering, no checkers, no code generation;
 * ``stack`` checks the stack bound of ``main`` (P007, spec 5.5; decisions
   D-130) from the frame sizes LLVM reported while ``codegen`` emitted the
   object, at every optimization level; no executable is linked when it
@@ -136,6 +138,9 @@ class Options:
         # `--package-cache DIR` (phase 7a, D-424): where git dependencies
         # are read from (None: `$XDG_CACHE_HOME/charmi0/pkg`).
         self.package_cache: str | None = None
+        # `charmi0 audit` (phase 7b, D-432): stop after sema succeeded (no
+        # CIR, no checkers, no code generation, no `main` required).
+        self.front_only = False
 
     def target(self) -> "targets.TargetInfo":
         """The resolved build target (the default one -- host triple or
@@ -345,8 +350,9 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         else:
             res.search = project.search_path_for_file(res.path, opts.search_paths, opts.stdlib, diags,
                                                       opts.package_cache)
-        if opts.test_runner and opts.test_scope == "package" and isinstance(res.search, project.SearchPath):
-            project.add_tests_root(res.search, diags)  # a package's `tests/` (phase 5a, D-216)
+        if ((opts.test_runner or opts.front_only) and opts.test_scope == "package"
+                and isinstance(res.search, project.SearchPath)):
+            project.add_tests_root(res.search, diags)  # a package's `tests/` (phase 5a, D-216; the audit's, 7b)
         elif opts.test_scope != "std" and isinstance(res.search, project.SearchPath):
             project.add_tests_root_for_file(res.search, res.path, diags)  # a file of `tests/` (D-429)
     elif stage == "parse":
@@ -751,6 +757,9 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
             return res
     first_sema_item = len(diags.items)
     sema_ok = run_stage("sema", res, opts, diags)
+    if opts.front_only:
+        res.ok = sema_ok and not diags.has_errors
+        return res
     if not sema_ok:
         if res.aborted or not only_obligation_errors(diags, first_sema_item):
             return res

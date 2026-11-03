@@ -10,7 +10,9 @@ Usage (from the repo root):  uv run python examples/check.py
 * examples/packages/*/ are packages (a directory with charmi.toml + src/,
   spec 7.6): each is run without FILE from its own directory (so it builds
   its entry module, src/main.charmi), at the same optimization levels, and
-  must print the `// expect-output:` block of src/main.charmi.
+  must print the `// expect-output:` block of src/main.charmi; a package with
+  an `audit.expected.txt` must also print exactly that for `charmi0 audit
+  --deny-unsafe --require-safety` run in its directory (phase 7b).
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
@@ -309,6 +311,23 @@ def check_package(pkg_dir):
                 return f"[{label}] unexpected diagnostics\n{proc.stderr}"
             if want is not None and proc.stdout != want:
                 return f"[{label}] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
+    return check_audit(pkg_dir)
+
+
+def check_audit(pkg_dir):
+    """`charmi0 audit --deny-unsafe --require-safety` in the package must
+    exit 0 and print the package's `audit.expected.txt` (phase 7b)."""
+    path = os.path.join(pkg_dir, "audit.expected.txt")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        want = f.read()
+    proc = subprocess.run(COMPILER + ["audit", "--deny-unsafe", "--require-safety"], cwd=pkg_dir, env=package_env(),
+                          capture_output=True, text=True, timeout=TIMEOUT)
+    if proc.returncode != 0 or proc.stderr != "":
+        return f"[audit] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
+    if proc.stdout != want:
+        return f"[audit] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
     return None
 
 

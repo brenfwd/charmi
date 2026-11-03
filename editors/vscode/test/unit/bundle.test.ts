@@ -83,6 +83,7 @@ describe("bundled client with a fake server", () => {
     resetState(fakeSettings, [fakeDocument(docPath, "fn main() i32 { 0 }\n"), fakeDocument(path.join(tmp, "x.py"), "", "python")]);
     await ext.activate(context);
     expect([...state.commands.keys()].sort()).toEqual([
+      "charmi.audit",
       "charmi.restartServer",
       "charmi.runTest",
       "charmi.runTests",

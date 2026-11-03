@@ -1,8 +1,9 @@
 """Phase 5e: std.str (decisions D-247..D-249).
 
 * std/str has no `extern` and no `printf`; its only `unsafe` blocks are
-  the float bit casts and std.str.format's comptime cell writes, each with
-  a `// SAFETY:` comment; every `pub` item has a `///` doc comment.
+  the float bit casts and std.str.format's comptime cell writes (their
+  `// SAFETY:` comments are checked by `charmi0 audit std`, test_std.py);
+  every `pub` item has a `///` doc comment.
 * std.str.utf8 against Python's `bytes.decode("utf-8")` and a reference
   classifier of the error kind and offset (written here from Unicode 3.9,
   table 3-7): every 1- and 2-byte input, every 3- and 4-byte input with
@@ -170,8 +171,6 @@ class StdStrSource(unittest.TestCase):
                     if rel == "std/str/format.charmi" and (".add(" in code and "unsafe { *" in code):
                         ok = True
                     self.assertTrue(ok, "%s:%d uses `unsafe`: %s" % (rel, n + 1, line.strip()))
-                    self.assertIn("SAFETY", line + (lines[n - 1] if n > 0 else "") + (lines[n - 2] if n > 1 else ""),
-                                  "%s:%d: an `unsafe` block without a `// SAFETY:` comment" % (rel, n + 1))
 
     def test_every_pub_item_has_a_doc_comment(self) -> None:
         for rel in STR_FILES:

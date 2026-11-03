@@ -1674,6 +1674,13 @@ class Remapper:
             return self.exp
         return e
 
+    def keyword_at(self, i: int) -> Span | None:
+        """The real span of the token in slot ``i`` (a keyword a ``quote``
+        wrote: its place in the macro's definition; phase 7b, D-430)."""
+        if i < 0 or i >= len(self.frag.flat):
+            return None
+        return strip_link(self.frag.flat[i].real)
+
     def made_at(self, sp: Span) -> bool:
         """The first token of ``sp`` is macro-made."""
         if sp.file is not self.frag.src or len(self.frag.flat) == 0:
@@ -1770,12 +1777,14 @@ class Remapper:
         elif isinstance(n, ast.Block):
             if n.is_unsafe and self.made_at(n.span):
                 n.macro_origin = self.exp_at(self.slots(n.span)[0])
+                n.macro_keyword = self.keyword_at(self.slots(n.span)[0])
             n.end_span = self.span(n.end_span)
         elif isinstance(n, ast.FnDecl):
             n.hygiene = self.hyg_at(n.name_span.start)
             if n.unsafe_span is not None:
                 if self.made_at(n.unsafe_span):
                     n.macro_origin = self.exp_at(self.slots(n.unsafe_span)[0])
+                    n.macro_keyword = self.keyword_at(self.slots(n.unsafe_span)[0])
                 n.unsafe_span = self.span(n.unsafe_span)
             n.name_span = self.span(n.name_span)
         elif isinstance(n, ast.ConstDecl):

@@ -330,6 +330,11 @@ ERROR_CODES: dict[str, str] = {
     # hash mismatch, git failure).
     "D008": "dependency resolution failed",
     "D009": "lockfile or package cache problem",
+    # `charmi0 audit` (phase 7b, decisions D-433): an `unsafe` site outside
+    # `[audit] allow_unsafe` under `--deny-unsafe`, and an `unsafe` site
+    # without a `// SAFETY:` comment under `--require-safety`.
+    "D010": "`unsafe` outside the allowed packages and modules",
+    "D011": "`unsafe` without a `// SAFETY:` comment",
     "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }

@@ -74,6 +74,11 @@ language of this repository:
   complete `MIN`, `MAX`, `BITS`, `signed` and `child`, and each test gets a
   **Run test** code lens (the first one also **Run all tests**), which runs
   `charmi0 test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
+* **Unsafe code lens** (phase 7b): a file with `unsafe` blocks, `unsafe fn`s
+  or macros whose expansion makes `unsafe` gets an *N unsafe (M macro-made)*
+  lens on its first line (the sites `charmi0 audit` lists), which runs
+  `charmi0 audit FILE` in a *Charmi Audit* terminal; hover on such a macro
+  call names the macro and its definition.
 * **Formatting** (phase 5.2): *Format Document*, *Format Selection* and
   format on save (on by default) through the language server, in
   `charmi0 fmt`'s style -- see *Formatting* below.
@@ -141,6 +146,7 @@ edit `.charmi` files elsewhere, point `charmi.server.args` at your checkout
 | `charmi.server.cwd` | `"${workspaceFolder}"` | its working directory |
 | `charmi.server.env` | `{}` | extra environment variables |
 | `charmi.trace.server` | `"off"` | `messages` / `verbose` log the JSON-RPC traffic to the *Charmi Language Server Trace* output |
+| `charmi.audit.command` | `"uv run --project ${workspaceFolder} charmi0 audit"` | the command line the *N unsafe* code lens types into the *Charmi Audit* terminal, followed by the file (same `${...}` variables) |
 | `charmi.test.command` | `"uv run --project ${workspaceFolder} charmi0 test"` | the command line the test code lenses type into the *Charmi Tests* terminal, followed by the file and, for one test, `--filter NAME --exact` (same `${...}` variables) |
 
 `command`, `args`, `cwd` and `env` values may use `${workspaceFolder}`,
@@ -198,6 +204,9 @@ errors is not formatted (its diagnostics already show why), and a file with
   name) and **Charmi: Run All Tests in File** (`charmi.runTests`, the file;
   without arguments the active file) — what the code lenses on `test`
   blocks run, through `charmi.test.command` (phase 5a).
+* **Charmi: Audit unsafe and FFI in File** (`charmi.audit`, the file; without
+  an argument the active file) — what the unsafe code lens runs, through
+  `charmi.audit.command` (phase 7b).
 
 If the server cannot be started (no charmi checkout for the default settings,
 uv not found, missing working directory, unresolved `${workspaceFolder}`), a

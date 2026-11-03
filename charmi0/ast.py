@@ -101,6 +101,9 @@ class FnDecl(Item):
     # from, for `charmi audit` (``hir.HFunction.macro_origin``).
     unsafe_span: Span | None = None
     macro_origin: object = None
+    # The `unsafe` keyword's own span in the macro's `quote` (phase 7b,
+    # decisions D-430): where the audit looks for its `// SAFETY:` comment.
+    macro_keyword: Span | None = None
     # Phase 4f (decisions D-185): the hygiene context of the name, set for
     # an item a macro generated; a `gensym` name keeps the item apart from
     # every other item named alike.
@@ -453,8 +456,10 @@ class Block(Expr):
     is_comptime: bool = False
     # Phase 4f (decisions D-188): an `unsafe` block whose keyword a macro's
     # `quote` made: the ``macros.Expansion`` it came from (for `charmi
-    # audit`, ``hir.HBlock.macro_origin``).
+    # audit`, ``hir.HBlock.macro_origin``), and (phase 7b, D-430) the
+    # keyword's own span in the quote.
     macro_origin: object = None
+    macro_keyword: Span | None = None
 
 
 @dataclass(eq=False)

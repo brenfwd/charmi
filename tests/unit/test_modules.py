@@ -157,14 +157,14 @@ class SearchPathTests(ModuleTestCase):
     def test_manifest_keys(self):
         m, diags = self.manifest('# comment\n[package]\nname = "app"\nversion = "1.0"\nmain = "app.cli"\n'
                                  'edition = 1\n\n[source]\nroots = ["src", "gen"]\npath = ["../v"]\n'
-                                 'cache = true\n\n[audit]\nlevel = "1"\n')
+                                 'cache = true\n\n[extras]\nlevel = "1"\n')
         assert m is not None
         self.assertEqual((m.name, m.version, m.main, m.roots, m.path_entries),
                          ("app", "1.0", "app.cli", ["src", "gen"], ["../v"]))
         self.assertEqual(m.main_span.line, 5)
         notes = [(d.severity, d.code, d.span.line if d.span else 0) for d in diags.items]
         self.assertEqual(notes, [("note", "", 6), ("note", "", 11), ("note", "", 13)])
-        self.assertIn("`audit`", diags.items[2].message)
+        self.assertIn("`extras`", diags.items[2].message)
         self.assertFalse(diags.has_errors)
         self.assertIn("charmi.toml:6:1: note: `package.edition`", diags.render("short"))
 

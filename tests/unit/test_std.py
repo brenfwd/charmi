@@ -3,7 +3,7 @@ and checks of std.mem / std.heap that need the compiler as a whole:
 
 * each `unsafe { }` block and `unsafe fn` has a `// SAFETY:` comment in the
   three lines before it, or in the comment block directly above it (spec
-  7.1);
+  7.1; checked by `charmi0 audit std`, phase 7b, decisions D-436);
 * no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
   `extern` declarations (and Phase 5f's std/process.charmi wrappers);
 * no mutable global state: no module-level `var`;
@@ -15,6 +15,7 @@ and checks of std.mem / std.heap that need the compiler as a whole:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -27,7 +28,6 @@ from tests.procs import performance  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-UNSAFE = re.compile(r"\bunsafe\s*(\{|fn\b)")
 FORBIDDEN = re.compile(r"\b(abort|exit|_exit)\s*\(|@recursive")
 
 HEAP_PROGRAM = """import std.heap
@@ -61,23 +61,6 @@ def code_part(line: str) -> str:
     return line[:k]
 
 
-def has_safety_comment(lines: list[str], i: int) -> bool:
-    if "SAFETY:" in lines[i]:
-        return True
-    k = i - 1
-    while k >= 0 and k >= i - 3:
-        if "SAFETY:" in lines[k]:
-            return True
-        k -= 1
-    # The comment block directly above.
-    k = i - 1
-    while k >= 0 and lines[k].strip().startswith("//"):
-        if "SAFETY:" in lines[k]:
-            return True
-        k -= 1
-    return False
-
-
 def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "charmi0"] + args, cwd=REPO, capture_output=True, text=True,
                           env=env, timeout=600)
@@ -85,16 +68,18 @@ def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.Co
 
 class StdRulesTests(unittest.TestCase):
     def test_safety_comments(self):
-        missing: list[str] = []
-        for path in std_files():
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().split("\n")
-            i = 0
-            while i < len(lines):
-                if UNSAFE.search(code_part(lines[i])) and not has_safety_comment(lines, i):
-                    missing.append(f"{os.path.relpath(path, REPO)}:{i + 1}")
-                i += 1
+        # Spec 7.1: std code with `unsafe` carries a `// SAFETY:` comment.  The
+        # check is `charmi0 audit std` (phase 7b, decisions D-436), which
+        # requires SAFETY for the standard library by default: the line, the
+        # three lines before it, or the comment block above; also the `unsafe`
+        # a macro's `quote` writes.
+        r = charmi0(["audit", "std", "--format=json"])
+        self.assertNotIn("I001", r.stderr)
+        doc = json.loads(r.stdout)
+        missing = [f"{os.path.relpath(v['file'], REPO)}:{v['line']}" for v in doc["violations"]]
         self.assertEqual(missing, [], "`unsafe` without a `// SAFETY:` comment (spec 7.1)")
+        self.assertEqual(r.returncode, 0)
+        self.assertGreater(len(doc["sites"]), 600)
 
     def test_no_process_ending_or_recursion(self):
         found: list[str] = []

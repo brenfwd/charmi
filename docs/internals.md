@@ -156,6 +156,8 @@ emitted. The **line** of the primary span is part of the test contract
 | D005 | driver (after resolve) | no span: `std.sys` is in the module graph and the target OS (`--target`, else the host) is not Linux (phase 5b, D-222) |
 | D008 | `deps` / `project` | the dependency's key line in the `charmi.toml` that wrote it (no name or version, a mismatched name, two sources, a cycle, a root outside the package, a name equal to a module of another root, overlapping roots), notes naming the chains (phase 7a, D-424, D-427) |
 | D009 | `deps` | the dependency's key line: no lock, a stale lock entry, not in the package cache, a hash mismatch, a git failure, a symbolic link or submodule in the tree; a malformed `charmi.lock` (its line) (phase 7a, D-425, D-426) |
+| D010 | `audit` (`charmi0 audit --deny-unsafe`) | the `unsafe` keyword of a site outside `[audit] allow_unsafe` (a macro-made one at the macro call), listed in the report's `violations`, not as a diagnostic on stderr (phase 7b, D-433, D-436) |
+| D011 | `audit` (`charmi0 audit --require-safety`, default for `std`) | the `unsafe` keyword of a site with no `// SAFETY:` comment on its line, the three before it or in the comment block above (a macro-made one: at the `unsafe` in the macro's `quote`, which the report names by the call), listed in `violations` (phase 7b, D-433, D-436) |
 | D006 | `charmi0 bindgen` (`bindgen/__init__.py`) | no span: no loadable libclang or no Python bindings; notes list the libraries tried and the four fixes (phase 6b, D-340) |
 | D007 | `charmi0 bindgen` | the location clang gives for each error of the C header (one per error; nothing is written) (phase 6b, D-340) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
@@ -2884,6 +2886,7 @@ python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a t
 python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
 python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
 python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
+python -m charmi0 audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b (D-430..D-438); see "Audit"
 ```
 
 `fmt` is dispatched by `__main__.main_inner` to `fmt.cli.main` before
@@ -3137,6 +3140,125 @@ The driver imports `codegen` (and llvmlite) only in the build paths
 path and the language server never load LLVM.  `CodegenError` lives in
 diagnostics.py, the default main stack is `callgraph.DEFAULT_MAIN_STACK`,
 and D005's host check asks LLVM for its triple only off Linux.
+
+## Audit (phase 7b, `charmi0/audit.py`; D-430..D-439)
+
+`charmi0 audit [FILE|DIR|std]` is dispatched by `__main__.main_inner` to
+`audit.main` before `parse_args` (its own flags, like `fmt`); it imports no
+LLVM (`driver` is import-light, `codegen` and `lower` are never run: a test
+runs it with `targets.native_cpu` replaced by a bomb and checks that
+`llvmlite` and `charmi0.codegen` were not imported).
+
+**Collection** (`audit.Collector`).  The program is chosen like
+`charmi0 test`'s (`testrun.select_targets`: a FILE, the package around the
+working directory or a DIR with `charmi.toml` -- own roots and `tests/` --,
+or the word `std`, which is `testrun.std_target`: `test_scope == "std"`,
+every std module loaded, `drop_file_root`), and compiled by
+`driver.compile_file` with `Options.front_only` (D-432): project, parse,
+resolve, sema, and then stop -- no lowering, no checkers, no `main` needed
+(so no T013), `tests=True` unless `--no-tests` (the `test` blocks are checked
+as `charmi0 check` does; `test_runner` is off, so `std.testing` is not loaded
+for the runner and the std counts do not depend on it; `--no-tests` also drops
+the files of `tests/` from the loaded set).  A compile error is printed as
+usual, the exit status is 1 (2 for I001) and `--format=json` still writes a
+complete document: `{"version": 1, "ok": false, "groups": [], "sites": [],
+"ffi": [], "violations": []}`.  The HIR is never cached (the std AST cache
+holds parser output only); if a later slice caches sema, its entry must carry
+`HFunction.unsafe_blocks`, `macro_origin`, `HProgram.link_uses`,
+`send_overrides` and `exports`, or the audit bypasses it.
+
+*Sites.*  `hir.unsafe_sites(prog)` walks `functions`, then `prechecks`, then
+`comptime_fns`, and merges sightings by `hir.unsafe_site_key` (kind, file,
+range, macro, macro definition, call): one `UnsafeSite` with `instances` =
+the number of run-time `HFunction`s (closure call functions included) holding
+it (0 for a site only the generic pre-check or a comptime-only function saw)
+and `comptime` (only comptime-only functions saw it).  `function` is the
+declared name: the audit walks each loaded module's AST once
+(`index_module`, iterative, each node once, `macros.child_nodes` plus a
+`RawGroup`'s parsed block) recording *scopes* (function, test, constant,
+module-level `comptime` item or `comptime` block, named by the declaration
+nesting: `Ticket.redeem`, `List.push`, `test "adds"`) and every `unsafe`
+block / `unsafe fn`; a site's function, `test` and lexical `comptime` come
+from the innermost scope at its position (a macro-made site: at its call).
+An AST `unsafe` the HIR never saw is added with `checked: false` -- an
+uninstantiated generic, an untaken `comptime if` -- except in a module-level
+`comptime` item or constant initializer, which the compiler always evaluates
+(`checked: true, comptime: true`).  Nodes with an expansion link or a
+`macro_origin` are skipped (the HIR has them).  An `unsafe` written in a
+`quote` that no expansion of this program contains is listed as an unchecked
+macro-made site at its keyword (`Template`).  Macro-made sites are listed at
+`MacroOrigin.call` (the outermost caller-written call), attributed to
+`MacroOrigin.macro` / `def_span` and to the *defining* module and group; an
+`unsafe` the caller wrote inside a macro argument keeps origin None (the
+caller's), and when `outer`'s quote passes its own `unsafe` through `inner`
+the keyword is `outer`'s (D-190).  `MacroOrigin.keyword` (set by
+`macros.keyword_at` from the expansion's token slot, new field
+`ast.Block.macro_keyword` / `FnDecl.macro_keyword`) is the `unsafe` token's
+real span in the quote.  Review fixes (D-439): a constant initializer's macro-made
+`unsafe` block, which no function holds, is in `HProgram.const_unsafe_blocks` and
+joins `unsafe_sites` (`comptime`, named after the macro); `UnsafeSite.copies` is the
+most blocks one function made at one key (a repeated `$( unsafe {..} )*`: same span);
+`const T = struct/enum/union/interface {..}` is a non-comptime scope; a bodiless interface
+`unsafe fn` is no site; each `AstSite` carries its innermost statement's start, which
+`Collector.finish_groups` tries for the SAFETY window after the keyword's own line.
+
+*FFI.*  `HProgram.externs` (link name, abi, variadic, span), the new
+`HProgram.link_uses` (each valid `@link`, from `Checker.link_attr`;
+`link_libs` is unchanged), `exports` (each `@export`) and `send_overrides`
+(each std `@send(cond)` / `@sync(cond)`, once per attribute, with the
+condition's source text); the `[build] link_args` of every package
+(`project.key_span` of the key) and `--link-arg` (`"source": "cli"`, no
+file).  An entry whose span has an `ExpansionLink` (a macro made it) gets a `macro` object and the
+module and group of the link's origin (`Collector.ffi_at`).  A module whose first line is `// generated by charmi0 bindgen` marks
+its entries `generated: "bindgen"`.  `// c-source:` (D-338) is test tooling
+and is not audited.
+
+*Groups* (`Group`): `root` (own roots, the file's directory, `tests/`),
+`path` (`[source] path`), `cli` (`-I`), `dep:NAME` (one per package of the
+build, with version, source, locked commit and hash from `PackageInfo`) and
+`std`, in that order; counts of blocks, fns, macro-made, unchecked, externs,
+links, exports, overrides, link args and missing SAFETY.  A shadowed module
+(N013) is not loaded, so not audited.  Sites and FFI entries sort by (group,
+file, line, column, kind, name); everything is built from lists and dicts in
+insertion order, so the output does not depend on `PYTHONHASHSEED`.
+
+*SAFETY* (`Comments`): the file is lexed again with a `TriviaSink` (the AST
+cache keeps no comments and the trivia is never cached); a site's `safety` is
+a `SAFETY:` comment on the keyword's line, on one of the three lines before
+it, or in the run of own-line comments directly above it (the rule of the
+text scan `tests/unit/test_std.py` used to apply).  The keyword is the
+`unsafe` token, for a macro-made site the one in the `quote`.
+
+*Policy* (`apply_policy`): `[audit] allow_unsafe` of the root's
+`charmi.toml` (`project.read_audit_table`; D004 for an unknown key or a bad
+value; default `["std"]`; a dependency's table is ignored); an entry is a
+dependency name (`std` included), a module path or `prefix.*`
+(`entry_allows`).  `--deny-unsafe`: a site whose group / module the list does
+not allow is D010; `--require-safety` (the default when the subject is `std`)
+makes a site with no SAFETY comment D011.  Both are reported in the
+document's `violations` (code, file, line, column, message, group, module,
+function) and in the human output after the table; there is no stderr
+diagnostic and `run_tests.py` has no audit cases (tests/unit/test_audit.py
+and tests/audit/ hold them).  The standard library's own sites and FFI
+entries are only counted unless `--include-std` (always listed for `audit
+std`).  Exit status 0 clean, 1 compile errors or violations, 2 usage or
+internal errors.
+
+*Output.*  JSON (`report_json`): `{"version", "ok", "groups", "sites", "ffi",
+"violations"}`; a site is `{kind, file, line, col, function, module, group,
+macro: {name, def_file, def_line, call_line} | null, safety, instances,
+checked, test, comptime}`; an FFI entry `{kind: extern | link | export |
+link_arg | send_override | sync_override, file, line, col, name, module,
+group, generated, ...}` with `abi` / `variadic` (extern), `source` (`manifest`
+or `cli`; link args) or `attribute` (overrides).  Human (`report_human`):
+`FILE:LINE:COL: unsafe block in FUNCTION` / `unsafe fn NAME` with bracketed
+notes (macro, unchecked, instances, test, comptime, no SAFETY comment), the
+FFI lines, the group table, then the violations.
+
+*Language server* (D-437): `Index.unsafe_total` / `unsafe_macro` /
+`macro_unsafe` are filled from `hir.unsafe_sites` by `HirLinker.link_unsafe`;
+`features.code_lenses` adds "N unsafe (M macro-made)" (`charmi.audit`) and
+`macro_hover` names what a macro call made unsafe.
 
 ## Standard library (phase 5b, D-222)
 
@@ -3987,6 +4109,22 @@ Phase 5a (D-217):
   (`tests/unit/test_std_tests.py`); `./ci.sh` runs `charmi0 test std`.
 * `tests/unit/test_trap_audit.py` also audits the test executables of the
   `tests/test` corpus and of `charmi0 test std`.
+
+Phase 7b (D-430..D-438): `tests/unit/test_audit.py` -- the goldens of
+`tests/audit/<case>/` (`cmd` = the command-line arguments, optional `exit`,
+`audit.json` and `audit.txt`, the case's absolute path removed;
+`CHARMI_AUDIT_REGEN=1 uv run python -m unittest tests.unit.test_audit`
+rewrites them), the site / macro / generic / target / test / embed / cache /
+dependency (path and offline git, `tests/gitrepo.py`) interactions, the
+`[audit]` D004 cases, D010 / D011 (run_tests.py drives build / check / test
+and has no audit cases), two hash seeds, a corpus-wide test (every
+`tests/run` program audits without I001 and its checked sites contain the HIR
+sites, equal to them without comptime-only and pre-check sites), and the
+performance tests (`audit std` within 1.2 x the front end of `charmi0 test
+std`; 100 and 1,000 sites, memory-capped); `tests/unit/test_std.py` checks
+std's SAFETY comments with `audit std`; `examples/packages/audit_demo` has
+`audit.expected.txt` (examples/check.py); tests/lsp/test_features.py
+`UnsafeAuditFeatureTest` covers the lens and the hover.
 
 Phase 7a (D-424..D-428): `tests/unit/test_deps.py` holds the D004 / D008 / D009
 cases (manifest, lock, resolution, views, collisions, interactions, scaling)

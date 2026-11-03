@@ -124,6 +124,10 @@ class Manifest:
         self.dependencies: list[DepSpec] = []
         self.dev_dependencies: list[DepSpec] = []
         self.unknown_tables: list[str] = []
+        # ``[audit] allow_unsafe`` (phase 7b, D-436): dependency names and
+        # module-path patterns `charmi0 audit --deny-unsafe` accepts `unsafe`
+        # in; None: not given (the default is ``["std"]``).
+        self.audit_allow: list[str] | None = None
 
 
 class DepSpec:
@@ -276,10 +280,13 @@ def toml_error_line(message: str) -> int:
     return int(digits)
 
 
-def read_manifest(path: str, diags: Diagnostics) -> Manifest | None:
+def read_manifest(path: str, diags: Diagnostics, dependency: bool = False) -> Manifest | None:
     """Read and check ``charmi.toml`` (decisions D-101).  D004 for a file
     that cannot be read or parsed (then None) and for keys of the wrong
-    type (then the default is kept); a note for every key it ignores."""
+    type (then the default is kept); a note for every key it ignores.
+    ``dependency``: the manifest of a dependency, whose ``[audit]`` table is
+    ignored whole (spec 7.6, decisions D-436, D-439): a key a later compiler
+    adds there must not break the builds of its dependents."""
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
@@ -305,7 +312,11 @@ def read_manifest(path: str, diags: Diagnostics) -> Manifest | None:
             read_build_table(m, value, diags)
         elif (key == "dependencies" or key == "dev-dependencies") and isinstance(value, dict):
             read_dependency_table(m, key, value, diags)
-        elif key == "package" or key == "source" or key == "build" or key == "dependencies" \
+        elif key == "audit" and dependency:
+            continue
+        elif key == "audit" and isinstance(value, dict):
+            read_audit_table(m, value, diags)
+        elif key == "audit" or key == "package" or key == "source" or key == "build" or key == "dependencies" \
                 or key == "dev-dependencies":
             diags.error("D004", f"`{key}` in `{path}` must be a table (`[{key}]`)",
                         key_span(src, "", key), label="not a table")
@@ -427,6 +438,53 @@ def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
             m.leak_check = value
         else:
             diags.note(f"`build.{key}` in `{m.path}` is ignored", key_span(m.source, "build", key))
+
+
+def read_audit_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
+    """``[audit]`` (phase 7b, D-436): ``allow_unsafe = ["http", "main",
+    "net.http.*"]`` -- dependency names (``std`` included) and module paths
+    (own modules unprefixed, a dependency's as ``name.module``; a trailing
+    ``.*`` takes the module and everything below it).  An unknown key, a
+    value that is not a list of non-empty strings, or an entry that is no
+    name or pattern is D004."""
+    for key in table:
+        value = table[key]
+        if key != "allow_unsafe":
+            diags.error("D004", f"`audit.{key}` in `{m.path}` is not a known key", key_span(m.source, "audit", key),
+                        label="unknown key", help="`[audit]` has one key, `allow_unsafe = [\"std\", \"util\"]` "
+                                                  "(decisions D-436)")
+            continue
+        ok = isinstance(value, list)
+        if ok:
+            for v in value:
+                if not isinstance(v, str) or v == "":
+                    ok = False
+        if not ok:
+            diags.error("D004", f"`audit.allow_unsafe` in `{m.path}` must be a list of dependency names and "
+                        "module paths", key_span(m.source, "audit", key), label="not a list of strings",
+                        help='write e.g. `allow_unsafe = ["std", "net.http.*"]` (decisions D-436)')
+            continue
+        bad = ""
+        for v in value:
+            if audit_pattern_problem(v) != "" and bad == "":
+                bad = v
+        if bad != "":
+            diags.error("D004", f"`audit.allow_unsafe` in `{m.path}` holds `{bad}`, " + audit_pattern_problem(bad),
+                        key_span(m.source, "audit", key), label="not a name or module-path pattern",
+                        help='an entry is a dependency name (`http`, `std`), a module path (`net.http.client`) '
+                             'or a pattern ending in `.*` (`net.http.*`) (decisions D-436)')
+            continue
+        m.audit_allow = list(value)
+
+
+def audit_pattern_problem(text: str) -> str:
+    """Why ``text`` is no ``allow_unsafe`` entry, or ""."""
+    body = text
+    if body.endswith(".*"):
+        body = body[:len(body) - 2]
+    if split_module_path(body) is None:
+        return "which is not a module path (identifiers separated by `.`, optionally ending in `.*`)"
+    return ""
 
 
 # A tag or branch name `[dependencies]` accepts: the characters of ordinary

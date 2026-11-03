@@ -1086,7 +1086,10 @@ def macro_hover(m: tuple[int, int, str, str], idx: "Index | None" = None) -> str
         notes = fmt_hover_notes(idx, m)
         if len(notes) > 0:
             head = head + "\n\n".join(notes) + "\n\n"
-    return head + "expands to:\n\n```charmi\n" + text + "\n```"
+    made = ""
+    if idx is not None and m[0] in idx.macro_unsafe:
+        made = "\n\n" + "\n\n".join(["This call " + n for n in idx.macro_unsafe[m[0]]])
+    return head + "expands to:\n\n```charmi\n" + text + "\n```" + made
 
 
 # The built-in methods of integer and float values, and the associated
@@ -1852,14 +1855,23 @@ def symbol_detail(idx: Index, d: Def) -> str:
 # editors/vscode/src/extension.ts registers them).
 RUN_TEST_COMMAND = "charmi.runTest"
 RUN_TESTS_COMMAND = "charmi.runTests"
+# The audit lens's command (phase 7b, decisions D-437): runs `charmi0 audit FILE`.
+AUDIT_COMMAND = "charmi.audit"
 
 
 def code_lenses(idx: Index, li: LineIndex, path: str) -> list[dict]:
     """`textDocument/codeLens` (phase 5a, decisions D-218): a "Run test"
     lens on each `test` block -- command ``charmi.runTest`` with the file
     and the test's name -- and a "Run all tests" lens (``charmi.runTests``
-    with the file) on the file's first test."""
+    with the file) on the file's first test.  Phase 7b (decisions D-437): a
+    lens "N unsafe (M macro-made)" on the file's first line when the HIR saw
+    any `unsafe` there (the count `charmi0 audit` lists); its command runs
+    the audit on the file."""
     out: list[dict] = []
+    if idx.unsafe_total > 0:
+        title = f"{idx.unsafe_total} unsafe ({idx.unsafe_macro} macro-made)"
+        out.append({"range": li.range_of(0, 0), "command": {"title": title, "command": AUDIT_COMMAND,
+                                                            "arguments": [path]}})
     first = True
     for d in idx.top:
         if d.kind != "test" or not isinstance(d.node, A.TestDecl):

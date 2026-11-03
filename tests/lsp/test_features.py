@@ -2666,3 +2666,84 @@ class FiberFeatureTest(unittest.TestCase):
         labels = self.complete("    s.close()\n", "    s.\n    s.close()\n", "    s.", 20)
         for name in ("spawn", "run", "live", "close"):
             self.assertIn(name, labels)
+
+
+UNSAFE_PROGRAM = """\
+extern "c" { fn puts(s: *u8) i32 }
+
+fn shout() Tokens {
+    // SAFETY: a literal string is NUL-terminated.
+    quote { unsafe { puts("a".ptr) } }
+}
+
+// SAFETY: puts reads a NUL-terminated string.
+unsafe fn raw() i32 { 0 }
+
+fn poke(comptime T: type, x: T) i32 {
+    // SAFETY: as above.
+    unsafe { puts("p".ptr) }
+}
+
+pub fn main() i32 {
+    let a = shout()
+    // SAFETY: as above.
+    let b = unsafe { puts("b".ptr) }
+    a +% b +% poke(u8, 1) +% poke(i32, 2) +% unsafe { raw() }
+}
+
+test "t" {
+    // SAFETY: as above.
+    let _ = unsafe { puts("t".ptr) }
+}
+"""
+
+
+class UnsafeAuditFeatureTest(unittest.TestCase):
+    """Phase 7b (decisions D-437): the "N unsafe (M macro-made)" code lens
+    and the hover of a macro call that makes an `unsafe` (the same sites
+    `charmi0 audit` lists: ``hir.unsafe_sites``)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = LspClient()
+        cls.c.initialize()
+        cls.uri = uri_for("unsafe_audit.charmi")
+        cls.diags = cls.c.open(cls.uri, UNSAFE_PROGRAM)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.c.shutdown_and_exit()
+
+    def test_no_diagnostics(self):
+        self.assertEqual(self.diags, [])
+
+    def test_lens_counts_the_sites_the_audit_lists(self):
+        lenses = self.c.request("textDocument/codeLens", {"textDocument": {"uri": self.uri}})
+        titles = [(x["command"]["title"], x["command"]["command"], x["range"]["start"]["line"]) for x in lenses]
+        # raw, poke (one site, two instances), the block in main, `unsafe { raw() }`, the macro-made one in
+        # main, the test's: six sites, one of them macro-made; beside "Run all tests" / "Run test".
+        self.assertEqual(titles[0], ("6 unsafe (1 macro-made)", "charmi.audit", 0))
+        self.assertEqual([t[1] for t in titles[1:]], ["charmi.runTests", "charmi.runTest"])
+        self.assertTrue(lenses[0]["command"]["arguments"][0].endswith("unsafe_audit.charmi"))
+
+    def test_hover_on_a_macro_that_makes_unsafe(self):
+        line, ch = find(UNSAFE_PROGRAM, "shout()\n    // SAFETY")
+        h = self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch + 2))
+        text = h["contents"]["value"]
+        self.assertIn("expands to", text)
+        self.assertIn("This call makes an `unsafe` block, attributed to the macro `shout`", text)
+        self.assertIn("unsafe_audit.charmi:3", text)
+
+    def test_no_lens_without_unsafe(self):
+        text = UNSAFE_PROGRAM.replace("unsafe { puts", "{ puts").replace("unsafe fn", "fn").replace(
+            "quote { unsafe {", "quote { {").replace("unsafe { raw() }", "{ raw() }")
+        c = LspClient()
+        try:
+            c.initialize()
+            uri = uri_for("unsafe_none.charmi")
+            c.open(uri, text)
+            lenses = c.request("textDocument/codeLens", {"textDocument": {"uri": uri}})
+            self.assertEqual([x["command"]["command"] for x in lenses], ["charmi.runTests", "charmi.runTest"])
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        finally:
+            c.close()

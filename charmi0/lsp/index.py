@@ -258,6 +258,13 @@ class Index:
         # start, end, the macro's signature, the expansion's text) -- and the
         # raw `{ ... }` arguments read as `Tokens`.
         self.macro_calls: list[tuple[int, int, str, str]] = []
+        # Phase 7b (decisions D-437): the document's `unsafe` sites the HIR
+        # saw (``hir.unsafe_sites``, as `charmi0 audit` lists them): their
+        # number, how many a macro made, and for each macro call (by the
+        # call's start offset) what its expansion made unsafe.
+        self.unsafe_total = 0
+        self.unsafe_macro = 0
+        self.macro_unsafe: dict[int, list[str]] = {}
         # Phase 5e (D-249): the type of each `@type_of(e)` sema checked, by
         # span -> (type, "type_of").  (5e's `.{..}` tuples were removed in
         # phase 5.1c, D-293.)
@@ -1782,6 +1789,7 @@ class HirLinker:
     def run(self) -> None:
         self.idx.has_hir = True
         self.link_macros()
+        self.link_unsafe()
         for f in list(getattr(self.hprog, "prechecks", []) or []) + list(getattr(self.hprog, "functions", []) or []):
             # The field types of a `struct` expression's def are those of
             # the type whose member body is linked there (the first one,
@@ -1963,6 +1971,27 @@ class HirLinker:
             m = self.idx.member_lookup(idef, name)
             if m is not None:
                 self.idx.add_occ(vspan.start, vspan.end, m, False, "name", "hir")
+
+    def link_unsafe(self) -> None:
+        """Phase 7b (decisions D-437): count this file's `unsafe` sites for
+        the code lens, and note each macro-made one at its call for the
+        macro's hover.  A macro-made site is the file's where the macro was
+        called (the audit lists it there too)."""
+        for site in H.unsafe_sites(self.hprog):
+            origin = site.origin
+            if origin is None:
+                if self.own(site.span):
+                    self.idx.unsafe_total += 1
+                continue
+            if not self.own(origin.call):
+                continue
+            self.idx.unsafe_total += site.copies
+            self.idx.unsafe_macro += site.copies
+            what = "`unsafe fn`" if site.kind == "fn" else "`unsafe` block"
+            where = origin.def_span.file.path + ":" + str(origin.def_span.line)
+            self.idx.macro_unsafe.setdefault(origin.call.start, []).append(
+                f"makes an {what}, attributed to the macro `{origin.macro}` (defined at {where}); "
+                "`charmi0 audit` lists it here")
 
     def link_macros(self) -> None:
         """Phase 4f (decisions D-189): each macro call sema expanded in this

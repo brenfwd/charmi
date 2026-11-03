@@ -30,6 +30,7 @@ import {
 } from "vscode-languageclient/node";
 import {
   buildServerLaunch,
+  buildAuditCommand,
   buildTestCommand,
   describeLaunch,
   launchProblem,
@@ -352,6 +353,30 @@ function runTests(file: unknown, name?: unknown): void {
   log(`running tests: ${cmd}`);
 }
 
+// The terminal of the "N unsafe" lens (phase 7b, decisions D-437).
+let auditTerminal: vscode.Terminal | undefined;
+
+/** `charmi.audit` (file): run `charmi0 audit FILE` in a terminal. */
+function runAudit(file: unknown): void {
+  let path = typeof file === "string" ? file : undefined;
+  if (path === undefined) {
+    const doc = vscode.window.activeTextEditor?.document;
+    if (doc === undefined || doc.uri.scheme !== "file") {
+      void vscode.window.showErrorMessage("Charmi: save the file to audit it");
+      return;
+    }
+    path = doc.uri.fsPath;
+  }
+  const setting = vscode.workspace.getConfiguration("charmi").get<string>("audit.command");
+  const cmd = buildAuditCommand(setting, path, { workspaceFolder: workspaceFolderPath(), env: process.env, home: os.homedir() });
+  if (auditTerminal === undefined || auditTerminal.exitStatus !== undefined) {
+    auditTerminal = vscode.window.createTerminal({ name: "Charmi Audit", cwd: workspaceFolderPath() });
+  }
+  auditTerminal.show(true);
+  auditTerminal.sendText(cmd);
+  log(`auditing: ${cmd}`);
+}
+
 export function restartServer(): Promise<void> {
   if (restartQueued) return queue; // coalesce: one restart that has not begun yet covers this one
   restartQueued = true;
@@ -381,6 +406,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("charmi.showServerOutput", () => output?.show(true)),
     vscode.commands.registerCommand("charmi.runTest", (file: unknown, name: unknown) => runTests(file, name)),
     vscode.commands.registerCommand("charmi.runTests", (file: unknown) => runTests(file)),
+    vscode.commands.registerCommand("charmi.audit", (file: unknown) => runAudit(file)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("charmi.server")) {
         log("charmi.server settings changed");

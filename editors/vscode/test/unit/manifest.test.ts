@@ -22,6 +22,7 @@ describe("package.json", () => {
     expect(fs.existsSync(path.join(ROOT, snip.path))).toBe(true);
     const props = Object.keys(pkg.contributes.configuration.properties).sort();
     expect(props).toEqual([
+      "charmi.audit.command",
       "charmi.server.args",
       "charmi.server.command",
       "charmi.server.cwd",
@@ -31,8 +32,9 @@ describe("package.json", () => {
       "charmi.trace.server",
     ]);
     const cmds = pkg.contributes.commands.map((c: any) => c.command).sort();
-    // The test code lenses' commands (phase 5a, decisions D-218).
-    expect(cmds).toEqual(["charmi.restartServer", "charmi.runTest", "charmi.runTests", "charmi.showServerOutput"]);
+    // The test code lenses' commands (phase 5a, decisions D-218) and the audit lens's (phase 7b, D-437).
+    expect(cmds).toEqual(["charmi.audit", "charmi.restartServer", "charmi.runTest", "charmi.runTests",
+      "charmi.showServerOutput"]);
     expect(pkg.contributes.configuration.properties["charmi.test.command"].default).toBe(
       "uv run --project ${workspaceFolder} charmi0 test",
     );

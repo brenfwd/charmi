@@ -9,6 +9,7 @@
     python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...
     python -m charmi0 fetch [--offline] [--verify] [--package-cache DIR]
     python -m charmi0 update [NAME...] [--offline] [--package-cache DIR]
+    python -m charmi0 audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...
     python -m charmi0 bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]... [--block REGEX]... [--link LIB] [--pub]
 
 ``fetch`` and ``update`` (phase 7a, decisions D-424; ``deps.py``) resolve the
@@ -17,6 +18,13 @@ dependencies of ``charmi.toml``, fill the package cache and write
 build flags are parsed.  Every other command reads the lock and the cache
 only (``--package-cache DIR`` chooses the cache) and never touches the
 network.
+
+``audit`` (phase 7b, decisions D-430..; ``audit.py``) lists every ``unsafe``
+block and ``unsafe fn`` (macro-made ones attributed to the macro's
+definition) and the FFI surface of a program, a package or the standard
+library, as text or JSON, and checks the ``[audit]`` policy; like ``fmt`` it
+runs the front end only, imports no LLVM and is dispatched before the build
+flags are parsed.
 
 ``bindgen`` (phase 6b, decisions D-340; ``bindgen/``) generates Charmi
 bindings from a C header through libclang; like ``fmt`` it is dispatched
@@ -169,6 +177,16 @@ commands:
       like fetch, but first re-resolve the `tag` / `branch` entries of
       NAME... (all of them without a NAME) to their current commits
 
+  audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety]
+        [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]... [--package-cache DIR]
+      list every `unsafe` block and `unsafe fn` (macro-made ones at the macro call, attributed to the
+      macro's definition) and the FFI surface (extern fns, @link, @export, linker arguments, std
+      @send/@sync overrides) of FILE's program, of the package around the current directory (or in DIR),
+      or of the standard library (`std`), by package; front end only.  --format=json writes one JSON
+      document; --deny-unsafe makes an `unsafe` outside `[audit] allow_unsafe` of charmi.toml (default
+      ["std"]) the error D010, --require-safety one without a `// SAFETY:` comment D011 (default for
+      `std`); `charmi0 audit --help` has the rest
+
   bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]...
              [--block REGEX]... [--link LIB] [--pub] [--error-format=human|short]
       generate Charmi bindings (`extern "c"` functions, `@repr(c)` types,
@@ -177,7 +195,7 @@ commands:
 exit status: 0 success, 1 compile errors, 2 usage or internal errors
 """
 
-COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen", "fetch", "update")
+COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen", "fetch", "update", "audit")
 
 
 # `charmi0 test`'s default per-test time limit in seconds (D-216).
@@ -843,6 +861,10 @@ def main_inner(argv: list[str]) -> int:
         # Their own flags and the network (phase 7a, decisions D-424).
         from . import deps
         return deps.main(argv[0], argv[1:])
+    if len(argv) > 0 and argv[0] == "audit":
+        # Its own flags; the front end only, no LLVM (phase 7b, decisions D-430).
+        from . import audit
+        return audit.main(argv[1:])
     if len(argv) > 0 and argv[0] == "bindgen":
         # Its own flags (phase 6b, decisions D-340); needs no LLVM.
         from . import bindgen

@@ -232,3 +232,16 @@ export function buildTestCommand(setting: string | undefined, file: string, name
   if (name !== undefined) parts.push("--filter", shellQuote(name), "--exact");
   return parts.join(" ");
 }
+
+export const DEFAULT_AUDIT_COMMAND = "uv run --project ${workspaceFolder} charmi0 audit";
+
+/**
+ * The command line the "N unsafe (M macro-made)" code lens types into a
+ * terminal (phase 7b, decisions D-437): `charmi.audit.command` (default
+ * `DEFAULT_AUDIT_COMMAND`, with its `${...}` variables expanded) followed by
+ * the file.
+ */
+export function buildAuditCommand(setting: string | undefined, file: string, ctx: VariableContext): string {
+  const base = setting !== undefined && setting.trim() !== "" ? setting : DEFAULT_AUDIT_COMMAND;
+  return [substituteVariables(base, ctx).trim(), shellQuote(file)].join(" ");
+}
