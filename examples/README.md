@@ -9,7 +9,7 @@ uv run python -m charmi0 build examples/13_views.charmi -O2 -g  # optimized, wit
 uv run charmi0 fmt --check examples                             # the canonical layout (docs/style.md)
 ```
 
-`check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With `zig` on PATH it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (IR and link only, against stub C libraries; phase 6h). An example with `test` blocks is also run with `uv run charmi0 test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
+`check.py` builds every example at `-O0`, `-O2` and `-Os` and with `-g`; each build must print the same output.  With `zig` on PATH it also cross-builds every example and package for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (IR and link only, against stub C libraries; phase 6h). `01_hello` and `44_fibers` are also built `--static` (LLVM-libc, phase 7d) and run when the cache `uv run python tools/llvm_libc_build.py` fills exists (`check.py` says so when it does not). An example with `test` blocks is also run with `uv run charmi0 test FILE` at each of those builds, which must pass every test and print its `// expect-test-output:` block.
 
 | File | Shows |
 | --- | --- |
@@ -129,3 +129,11 @@ uv run charmi0 bindgen /usr/include/zlib.h --target x86_64-linux-gnu \
 (or `CHARMI_UPDATE_GOLDENS=1 uv run python -m unittest tests.unit.test_bindgen`, which also rewrites the goldens in `tests/bindgen/`).
 
 Printing goes through C `printf`/`puts` until `Env` and `std.io` arrive (phase 5f). Multi-file programs and imports: Phase 2d, Java-style packages and absolute imports: Phase 2.1 (see `tests/run/modules_*` and `tests/run/pkg_*`).
+
+## Static executables
+
+`charmi0 build examples/01_hello.charmi --static -o hello` makes a static, non-PIE executable linked against LLVM-libc (no musl, never static glibc;
+x86-64 and AArch64 Linux; spec 8.3, docs/std.md "Static builds").  Build LLVM-libc once into the cache with `uv run python
+tools/llvm_libc_build.py` (about ten minutes, no sudo; `--llvm-libc DIR` or `[build] llvm-libc` name another install);
+`readelf -l hello` then has no `INTERP`.  Programs that need `getaddrinfo`, `dlopen` or OpenSSL (`std.crypto.aes`, `std.crypto.rsa`)
+get error D012 at compile time instead of a linker error.

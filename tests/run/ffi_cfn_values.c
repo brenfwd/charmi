@@ -4,6 +4,11 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
+
+// `fflush(stdout)`, not `fflush(NULL)`: LLVM-libc's `fflush(NULL)` crashes
+// (a static build, measured 2026-11-03, D-455).
+int32_t c_flush_stdout(void) { return fflush(stdout); }
 
 typedef int32_t (*op_t)(int32_t);
 

@@ -625,10 +625,13 @@ def cache_main(argv: list[str]) -> int:
 OPTION_KEYED = (
     "opt_level", "debug", "target_triple", "check_only", "stdlib", "search_paths", "manifest", "entry_main",
     "main_stack", "tests", "test_runner", "test_scope", "test_files", "leak_check", "target_info",
-    "package_cache", "front_only",
+    "package_cache", "front_only", "static",
 )
+# ``llvm_libc`` (phase 7d) names the directory the link reads LLVM-libc from:
+# a hit repeats the link, so it is not an input of the compile.
 OPTION_EXCLUDED = (
     "output", "emit_llvm_path", "emit_obj_path", "emit_deps_path", "embed_cache", "link_args", "use_cache",
+    "llvm_libc",
 )
 
 
@@ -638,7 +641,7 @@ def target_parts(t: object) -> list[str]:
         return ["generic target"]
     return [str(getattr(t, "triple", "")), str(getattr(t, "arch", "")), str(getattr(t, "os", "")),
             str(getattr(t, "cpu", "")), ",".join(sorted(getattr(t, "features", set()))),
-            str(getattr(t, "llvm_cpu", "")), str(getattr(t, "llvm_features", ""))]
+            str(getattr(t, "llvm_cpu", "")), str(getattr(t, "llvm_features", "")), str(getattr(t, "static", False))]
 
 
 def environment_parts() -> list[str]:
@@ -680,6 +683,7 @@ def front_parts(path: str, opts: object) -> list[str] | None:
     parts.append(deps.package_cache_dir(opts.package_cache))  # type: ignore[attr-defined]
     parts.append(repr(opts.target_triple))  # type: ignore[attr-defined]
     parts.append(repr(opts.leak_check))  # type: ignore[attr-defined]
+    parts.append(repr(opts.static))  # type: ignore[attr-defined]
     parts.append(repr(opts.main_stack))  # type: ignore[attr-defined]
     parts.append(repr((opts.tests, opts.test_runner, opts.test_scope, opts.entry_main, opts.check_only,  # type: ignore[attr-defined]
                        opts.front_only)))  # type: ignore[attr-defined]

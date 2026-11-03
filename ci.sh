@@ -9,7 +9,8 @@
 #                      cross-linked for aarch64 Linux / macOS (and run
 #                      under qemu-user when it is installed), then the
 #                      tooling tests (language server, VS Code extension),
-#                      the Minecraft server's protocol tests (tests/minecraft);
+#                      the Minecraft server's protocol tests (tests/minecraft),
+#                      the static stage (executables against LLVM-libc, below);
 #                      after all of those, the serial performance stage.
 #   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
 #                      the corpus at -O0, tests/unit without the corpus-wide
@@ -56,6 +57,19 @@
 # (tests/run_tests.py --perf), runs only those tests, one process at a time,
 # alone on the machine (about 160 s).  It is in the table and the exit status
 # like any other stage.  The quick tier skips them (CHARMI_QUICK=1).
+#
+# The static stage (phase 7d, decisions D-453; tools/ci_static.sh) builds and
+# runs `--static` executables (x86-64 natively, AArch64 under qemu) against
+# LLVM-libc.  Building LLVM-libc (tools/llvm_libc_build.py: the pinned
+# llvm-project 22.1.2 tarball, `cmake`, `ninja` and PyYAML from uv wheels,
+# the system clang, zig's lld and kernel headers) takes about 100 s for both
+# architectures at -j16 and peaks at 5.9 GB in its memory-capped scope
+# (measured 2026-11-03, D-455); it is not part of the
+# default run: with no cache in $CHARMI0_LLVM_LIBC_CACHE (default
+# ~/.cache/charmi0/llvm-libc) the stage prints why it skipped and passes;
+# CHARMI_STATIC_BUILD=1 builds it first, and CHARMI_CI=1 (CI mode) makes a
+# missing cache a failure by building it.  The test_static.py unit tests that
+# need no libc (command lists, D012, readers; a fake libc) run in the unit stage.
 #
 # CHARMI_CI_JOBS (default: the CPU count) scales the parallelism.  The full
 # tier's job server (tests/jobserver.py) holds CHARMI_CI_JOBS tokens: every
@@ -171,6 +185,14 @@ if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
     export ZIG_GLOBAL_CACHE_DIR
 fi
 
+# The LLVM-libc cache (phase 7d): the compiler and the tests look in
+# $CHARMI0_LLVM_LIBC_CACHE, which (like zig's) would otherwise be below this
+# run's private XDG_CACHE_HOME and so always empty.
+if [ -z "${CHARMI0_LLVM_LIBC_CACHE:-}" ]; then
+    CHARMI0_LLVM_LIBC_CACHE=${caller_xdg_cache:-$HOME/.cache}/charmi0/llvm-libc
+    export CHARMI0_LLVM_LIBC_CACHE
+fi
+
 # The full tier's job server (tests/jobserver.py): CHARMI_CI_JOBS tokens in
 # a named pipe that this shell keeps open.  Every corpus case, test shard,
 # corpus-wide item, cross build, example and the Minecraft server's build
@@ -220,7 +242,8 @@ else
     # the -O0 builds of the single-file run programs trap-audit their IR
     # (--trap-audit, tests/trap_audit_hook.py), which tests/unit/test_trap_audit.py's
     # test_every_program then leaves out (CHARMI_TRAP_AUDIT=corpus).
-    start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_FRONT_DIGESTS=corpus \
+    start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
+        CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
         --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
     # Phase 7c (decisions D-440): every run, reject and test case judged twice, the
@@ -233,6 +256,10 @@ else
     start cross "cross (aarch64 Linux + macOS)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$half}" \
         uv run python -m unittest tests.unit.test_cross.CorpusTests
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
+    # Phase 7d (decisions D-453): static executables against LLVM-libc; skips,
+    # saying so, until tools/llvm_libc_build.py has filled the cache.  The unit
+    # stage skips the tests that need it (CHARMI_STATIC=skip).
+    start static "static (LLVM-libc)" sh tools/ci_static.sh
     start std "std -O0" uv run charmi0 test std
     start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
     start examples "examples" uv run python examples/check.py

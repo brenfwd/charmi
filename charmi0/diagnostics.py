@@ -338,6 +338,10 @@ ERROR_CODES: dict[str, str] = {
     # without a `// SAFETY:` comment under `--require-safety`.
     "D010": "`unsafe` outside the allowed packages and modules",
     "D011": "`unsafe` without a `// SAFETY:` comment",
+    # `--static` (phase 7d, decisions D-447, D-450): no LLVM-libc for the
+    # target, a target without static executables, a C compiler that is not
+    # clang, or a function, library or std module that static builds lack.
+    "D012": "static executables are not available",
     "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }

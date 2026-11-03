@@ -156,6 +156,7 @@ class Analysis:
         self.elapsed = 0.0
         self.index = None  # index.Index, built lazily by the server
         self.entry_main = True  # the document is the program's entry module
+        self.static = False  # checked as a static build (phase 7d, D-447)
         self.overlay: dict[str, str] = {}  # real path -> text of other open documents
         # The `check` namespace's session while the CIR checkers run (phase 7c, D-446).
         self.check_cache: object = None
@@ -214,6 +215,18 @@ def _recurse_b(depth: int) -> int:
     return _recurse_a(depth + 1) + 1
 
 
+def static_build(a: "Analysis", search: object) -> bool:
+    """The document is checked as a static build (phase 7d, D-447): its
+    package's `[build] static = true`, or a configured `-llvm` target."""
+    from .. import project, targets
+    if a.target is not None and targets.is_static_triple(a.target):
+        return True
+    if not isinstance(search, project.SearchPath):
+        return False
+    manifest = search.manifest
+    return manifest is not None and manifest.static is True
+
+
 def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
     _inject_fault(stage)
     if stage == "parse":
@@ -224,6 +237,10 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         search, in_workspace = analysis_search_path(a.path, diags)
         a.entry_main = False if in_workspace else is_entry_module(a.path)
         a.scope = resolve.resolve(a.module, diags, search=search, entry_main=a.entry_main, overlay=a.overlay)
+        a.static = static_build(a, search)
+        if a.static:
+            # as `charmi0 check`: an OpenSSL module in a static build (phase 7d, D-452)
+            resolve.check_static_imports(a.scope, diags)
     elif stage == "sema":
         from .. import embed
         from .. import sema
@@ -250,6 +267,9 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
                 except targets.TargetError:
                     tinfo = None
             # An unknown architecture or OS: the host's, as without the option.
+        if a.static:
+            base = tinfo if tinfo is not None else targets.default_target()
+            tinfo = targets.make_static(base) or tinfo
         a.hprog = sema.check(a.module, a.scope, diags, session, mode, False, tinfo)
     elif stage == "lower":
         from .. import lower

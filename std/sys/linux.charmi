@@ -12,12 +12,16 @@
 // reference in the object (tests/unit/test_cross.py).  Every item is
 // `pub(package)`.
 
+import std.sys.raw
 import std.target
 import std.testing
 
+// A static build (`target.is_static()`, phase 7d, decisions D-450) links
+// LLVM-libc, which lacks `statx`, `accept4`, `eventfd`, `clock_nanosleep` and
+// `syscall`: the wrappers below call std.sys.raw's system calls instead (the
+// `comptime if` leaves the C reference out of the object), and the futex calls
+// use them in every build.
 pub(package) extern "c" {
-    @stack_hint(2048)
-    fn __errno_location() *mut i32
     @stack_hint(16384)
     fn statx(dirfd: i32, path: *u8, flags: i32, mask: u32, buf: *mut u8) i32
     @stack_hint(16384)
@@ -38,8 +42,6 @@ pub(package) extern "c" {
     fn epoll_wait(epfd: i32, evs: *mut u8, max: i32, timeout: i32) i32
     @stack_hint(16384)
     fn eventfd(initval: u32, flags: i32) i32
-    @stack_hint(2048)
-    fn syscall(n: i64, ...) i64
     // glibc >= 2.25's wrapper of getrandom(2) (phase 6f, D-369); flags 0
     // reads the urandom pool and blocks until it is seeded.
     @stack_hint(16384)
@@ -133,26 +135,13 @@ pub(package) const EFD_NONBLOCK: i32 = 2048
 pub(package) const FUTEX_WAIT_PRIVATE: i64 = 128
 pub(package) const FUTEX_WAKE_PRIVATE: i64 = 129
 
-// The futex system call number (x86-64 202, aarch64 98).
-fn sys_futex() i64 {
-    if target.is_x86_64() { return 202 }
-    98
-}
-
 // -- the Linux bodies of std.sys's per-OS functions -----------------------------
 
 /// The calling thread's `errno`.
-pub(package) fn errno() i32 {
-    // SAFETY: `__errno_location` returns the calling thread's errno slot,
-    // valid for the thread's lifetime.
-    unsafe { __errno_location().read() }
-}
+pub(package) fn errno() i32 { raw.errno() }
 
 /// Sets the calling thread's `errno`.
-pub(package) fn set_errno(v: i32) void {
-    // SAFETY: as in `errno`.
-    unsafe { __errno_location().write(v) }
-}
+pub(package) fn set_errno(v: i32) void { raw.set_errno(v) }
 
 /// `std.sys.futex_wait`: FUTEX_WAIT_PRIVATE with a relative timeout.
 // SAFETY: `w` is a valid, aligned `u32` other threads change atomically
@@ -165,19 +154,20 @@ pub(package) unsafe fn futex_wait(w: *mut u32, expected: u32, timeout_ns: i64) b
         // SAFETY: reading a pointer's bits is defined
         tp = unsafe { @bit_cast(usize, &mut ts as *mut [2]i64) }
     }
-    // SAFETY: FUTEX_WAIT reads `*w` and `ts` only; both are valid.
+    // SAFETY: FUTEX_WAIT reads `*w` and `ts` only; both are valid.  The raw
+    // result is the negated error number (std.sys.raw).
     let r = unsafe {
-        syscall(
-            sys_futex(),
+        raw.syscall6(
+            raw.nr_futex(),
             @bit_cast(usize, w),
-            FUTEX_WAIT_PRIVATE,
-            expected as i64,
+            @bit_cast(usize, FUTEX_WAIT_PRIVATE),
+            expected as usize,
             tp,
-            0usize,
-            0i64,
+            0,
+            0,
         )
     }
-    if r < 0 and errno() == ETIMEDOUT { return false }
+    if r == 0 - ETIMEDOUT as isize { return false }
     true
 }
 
@@ -186,14 +176,14 @@ pub(package) unsafe fn futex_wait(w: *mut u32, expected: u32, timeout_ns: i64) b
 pub(package) unsafe fn futex_wake(w: *mut u32, n: i32) void {
     // SAFETY: FUTEX_WAKE only looks at the address.
     unsafe {
-        let _ = syscall(
-            sys_futex(),
+        let _ = raw.syscall6(
+            raw.nr_futex(),
             @bit_cast(usize, w),
-            FUTEX_WAKE_PRIVATE,
-            n as i64,
-            0usize,
-            0usize,
-            0i64,
+            @bit_cast(usize, FUTEX_WAKE_PRIVATE),
+            @bit_cast(usize, n as isize),
+            0,
+            0,
+            0,
         )
     }
 }
@@ -216,6 +206,10 @@ pub(package) fn socket_fd(family: i32, kind: i32, nonblocking: bool) i32 {
 /// `accept4(SOCK_CLOEXEC)`.
 // SAFETY: `addr` / `len` are a writable socket-address buffer and its size
 pub(package) unsafe fn accept_fd(fd: i32, addr: *mut u8, len: *mut u32) i32 {
+    comptime if target.is_static() {
+        // SAFETY: the caller's guarantee.
+        return unsafe { raw.accept4(fd, addr, len, SOCK_CLOEXEC) }
+    }
     // SAFETY: the caller's guarantee.
     unsafe { accept4(fd, addr, len, SOCK_CLOEXEC) }
 }
@@ -239,6 +233,10 @@ pub(package) unsafe fn stat_raw(fd: i32, path: *u8, buf: *mut u8) i32 {
         dirfd = fd
         flags = AT_EMPTY_PATH
     }
+    comptime if target.is_static() {
+        // SAFETY: the caller's guarantee.
+        return unsafe { raw.statx(dirfd, path, flags, STATX_BASIC_STATS, buf) }
+    }
     // SAFETY: the caller's guarantee.
     unsafe { statx(dirfd, path, flags, STATX_BASIC_STATS, buf) }
 }
@@ -253,6 +251,10 @@ pub(package) fn full_sync(fd: i32) i32 {
 /// EINTR with the remaining time in `rem`.
 // SAFETY: `req` is a valid timespec, `rem` a writable one
 pub(package) unsafe fn sleep_rel(req: *i64, rem: *mut i64) i32 {
+    comptime if target.is_static() {
+        // SAFETY: the caller's guarantee.
+        return unsafe { raw.clock_nanosleep(CLOCK_MONOTONIC, 0, req, rem) }
+    }
     // SAFETY: the caller's guarantee.
     unsafe { clock_nanosleep(CLOCK_MONOTONIC, 0, req, rem) }
 }
@@ -266,7 +268,7 @@ pub(package) fn sleep_until(secs: i64, nanos: i64) void {
         // SAFETY: `req` is a valid timespec; an absolute deadline ignores
         // `rem`.
         let r = unsafe {
-            clock_nanosleep(
+            sleep_call(
                 CLOCK_MONOTONIC,
                 TIMER_ABSTIME,
                 @bit_cast(*i64, &req as *[2]i64),
@@ -275,6 +277,25 @@ pub(package) fn sleep_until(secs: i64, nanos: i64) void {
         }
         if r != 4 { return }
     }
+}
+
+// `clock_nanosleep` for `sleep_until`: the C library's, or std.sys.raw's in a
+// static build.
+// SAFETY: `req` is a valid timespec, `rem` a writable one
+unsafe fn sleep_call(clock: i32, flags: i32, req: *i64, rem: *mut i64) i32 {
+    comptime if target.is_static() {
+        // SAFETY: the caller's guarantee.
+        return unsafe { raw.clock_nanosleep(clock, flags, req, rem) }
+    }
+    // SAFETY: the caller's guarantee.
+    unsafe { clock_nanosleep(clock, flags, req, rem) }
+}
+
+/// An `eventfd` (std.event's waker): the descriptor, or -1 with errno.
+pub(package) fn eventfd_fd(initval: u32, flags: i32) i32 {
+    comptime if target.is_static() { return raw.eventfd(initval, flags) }
+    // SAFETY: `eventfd` takes no pointers.
+    unsafe { eventfd(initval, flags) }
 }
 
 /// Up to `n` random bytes at `buf` (`getrandom`); the count, or -1 with

@@ -114,7 +114,7 @@ class CompileTests(unittest.TestCase):
                     if re.search(pattern, line.split("//")[0]):
                         names.add(current)
             return names
-        ev = functions_using(os.path.join(REPO, "std", "event.charmi"), r"linux\.(epoll_\w+|eventfd)\(")
+        ev = functions_using(os.path.join(REPO, "std", "event.charmi"), r"linux\.(epoll_\w+|eventfd\w*)\(")
         self.assertEqual(ev, {"epoll_init", "epoll_ctl_of", "epoll_wait_of", "eventfd_waker_init"})
         kq = functions_using(os.path.join(REPO, "std", "event.charmi"), r"macos\.(kqueue|kevent)\(")
         self.assertEqual(kq, {"kq_init", "kq_change", "kq_wait"})

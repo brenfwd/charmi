@@ -723,20 +723,24 @@ def expected_output(path: str) -> str:
 
 class CrossTests(unittest.TestCase):
     def test_run_tests_match_on_aarch64(self):
-        """tests/run/simd_*.charmi print the same on AArch64 at -O2 (zig cc
-        links, qemu-aarch64 runs them; skipped when either is missing)."""
+        """tests/run/simd_*.charmi print the same on AArch64 at -O2 (built
+        `--static` against LLVM-libc, phase 7d; zig cc links, qemu-aarch64
+        runs them; skipped when either or the LLVM-libc cache is missing)."""
+        from charmi0 import staticlink
         zig = shutil.which("zig")
         qemu = shutil.which("qemu-aarch64")
         if zig is None or qemu is None:
             self.skipTest("zig or qemu-aarch64 is not installed")
+        if staticlink.find_libc("aarch64", None)[0] == "":
+            self.skipTest("no AArch64 LLVM-libc in the cache (tools/llvm_libc_build.py)")
         env = dict(os.environ)
-        env["CC"] = zig + " cc -target aarch64-linux-musl -static"
+        env["CC"] = zig + " cc -target aarch64-linux-none"
         with tempfile.TemporaryDirectory() as d:
             for name in CROSS_TESTS:
                 src = os.path.join(ROOT, "tests", "run", name + ".charmi")
                 exe = os.path.join(d, name)
                 b = subprocess.run([sys.executable, "-m", "charmi0", "build", src, "-o", exe, "-O2",
-                                    "--target", "aarch64-unknown-linux-gnu"], cwd=ROOT, env=env,
+                                    "--static", "--target", "aarch64-unknown-linux-gnu"], cwd=ROOT, env=env,
                                    capture_output=True, text=True, timeout=300)
                 with self.subTest(test=name):
                     self.assertEqual(b.returncode, 0, b.stdout + b.stderr)

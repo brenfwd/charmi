@@ -184,6 +184,30 @@ FIBER_SWITCH_AARCH64_CODE = bytes.fromhex(
     "476dec37486dee3f496dff830291c0035fd6290040f93f010091e00301aafd031faafe031faa40001fd6")
 
 
+# The raw system call (phase 7d, D-450; ``sys.syscall``): ``charmi:syscall(n,
+# a0..a5)`` as a C function.  x86-64: the call number to rax, the arguments to
+# rdi, rsi, rdx, r10, r8, r9 (the seventh C argument is on the stack), `syscall`.
+# AArch64: the number to x8, the arguments to x0-x5, `svc #0`.  The kernel
+# returns the result (or a negated errno) in rax / x0.
+SYSCALL_X86_64 = (
+    "movq %rdi, %rax", "movq %rsi, %rdi", "movq %rdx, %rsi", "movq %rcx, %rdx", "movq %r8, %r10",
+    "movq %r9, %r8", "movq 8(%rsp), %r9", "syscall", "retq",
+)
+SYSCALL_AARCH64 = (
+    "mov x8, x0", "mov x0, x1", "mov x1, x2", "mov x2, x3", "mov x3, x4", "mov x4, x5", "mov x5, x6",
+    "svc #0", "ret",
+)
+SYSCALL_X86_64_CODE = bytes.fromhex("4889f84889f74889d64889ca4d89c24d89c84c8b4c24080f05c3")
+SYSCALL_AARCH64_CODE = bytes.fromhex("e80300aae00301aae10302aae20303aae30304aae40305aae50306aa010000d4c0035fd6")
+
+
+def syscall_code(triple: str) -> bytes:
+    """The system-call stub's machine code for ``triple`` (D-450)."""
+    if targets.parse_triple(triple).arch == "aarch64":
+        return SYSCALL_AARCH64_CODE
+    return SYSCALL_X86_64_CODE
+
+
 def fiber_switch_asm(triple: str) -> tuple[str, ...]:
     """The switch's instructions for ``triple`` (phase 6i, D-391)."""
     if targets.parse_triple(triple).arch == "aarch64":
@@ -251,14 +275,17 @@ MAIN_SYMBOL = "charmi:main"
 START_SYMBOL = "charmi:start"
 # Requested on top of the main thread's stack and `STACK_RESERVE`: the C
 # library keeps the thread's descriptor and static thread-local storage in
-# the same mapping (glibc, musl).  The start-up measures what is left and
+# the same mapping (glibc, LLVM-libc).  The start-up measures what is left and
 # asks again for more when it is not enough.
 THREAD_SLACK = 64 * 1024
 STACK_ROUND = 64 * 1024  # thread stack sizes are multiples of this (any page size)
 START_TRIES = 3
 START_FAILED = 71  # the exit status when no such thread can be made (EX_OSERR)
+MAP_PRIVATE = 2  # mmap flags and protections of the static start-up (Linux, both architectures)
+MAP_ANONYMOUS_LINUX = 0x20
+PROT_READ_WRITE = 3
 TEST_USAGE = 2  # a test executable run without a valid test index (phase 5a, decisions D-215)
-ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc / musl, 64 on macOS; probed, D-388)
+ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc, 32 in LLVM-libc, 64 on macOS; probed, D-388, D-449)
 
 
 def thread_stack_size(main_stack: int) -> int:
@@ -345,6 +372,12 @@ def init_llvm(all_targets: bool) -> None:
         _llvm_state["all"] = True
 
 
+def is_static(opts: "Options") -> bool:
+    """A static build against LLVM-libc (phase 7d, decisions D-447)."""
+    t = opts.target
+    return t is not None and getattr(t, "static", False) is True
+
+
 def is_darwin(triple: str) -> bool:
     return targets.os_of_triple(triple) == "macos"
 
@@ -396,8 +429,14 @@ def create_target_machine(opts: Options) -> "llvm.TargetMachine":
     if isinstance(ti, targets.TargetInfo):
         cpu = ti.llvm_cpu
         features = ti.llvm_features
+    # A static build links a non-PIE `ET_EXEC` (decisions D-454): position-
+    # dependent code, so the thread-locals are local-exec and the object
+    # never calls the dynamic loader's `__tls_get_addr`, which LLVM-libc has
+    # not (static linking only relaxes it when the linker recognises the
+    # sequence).
+    reloc = "static" if is_static(opts) else "pic"
     tm = target.create_target_machine(
-        cpu=cpu, features=features, opt=speed_level(opts.opt_level), reloc="pic", codemodel="default"
+        cpu=cpu, features=features, opt=speed_level(opts.opt_level), reloc=reloc, codemodel="default"
     )
     # `usize`/`isize` are 64 bits (types.POINTER_BITS); a target with other
     # pointers would silently get a wrong `usize` and C ABI (decisions D-052).
@@ -657,6 +696,7 @@ class ModuleGen:
         # Phase 6i (D-391): the context switch, the entry of a fresh fiber
         # stack and the thread-local slot std.fiber keeps its scheduler in.
         self.fiber_switch_fn: ir.GlobalVariable | None = None
+        self.syscall_stub_fn: ir.GlobalVariable | None = None
         self.fiber_entry_fn: ir.Function | None = None
         self.fiber_slot_global: ir.GlobalVariable | None = None
         # The function tables of the views (phase 4h, decisions D-202).
@@ -1137,6 +1177,10 @@ class ModuleGen:
             b.store(b.inttoptr(b.sub(top, size), self.ptr_type), lo_slot)
             known = b.and_(b.icmp_unsigned("!=", top, ir.Constant(I64, 0)), b.icmp_unsigned("<=", size, top))
             b.cbranch(known, measured, unknown)
+        elif is_static(self.opts):
+            # LLVM-libc has no `pthread_getattr_np` (decisions D-449): the
+            # stack of a thread Charmi did not start cannot be measured.
+            b.branch(unknown)
         else:
             pa = b.bitcast(attr, self.ptr_type)
             rc = b.call(self.c_function("pthread_getattr_np", I32, [I64, self.ptr_type]), [me, pa])
@@ -1299,6 +1343,24 @@ class ModuleGen:
             gv.initializer = ir.Constant(arr, bytearray(code))
             self.fiber_switch_fn = gv
         return self.fiber_switch_fn
+
+    def syscall_stub(self) -> ir.Value:
+        """``charmi:syscall(n, a0, .., a5)``: the system-call stub of the
+        target (``SYSCALL_CODE``) as machine code in the text section, like
+        ``fiber_switch`` (llvmlite has only the host's assembly parser, so
+        inline ``svc #0`` could not be built on an x86-64 host).  A normal C
+        function of seven integer arguments."""
+        if self.syscall_stub_fn is None:
+            code = syscall_code(str(self.module.triple))
+            arr = ir.ArrayType(ir.IntType(8), len(code))
+            gv = ir.GlobalVariable(self.module, arr, name="charmi:syscall")
+            gv.linkage = "internal"
+            gv.global_constant = True
+            gv.align = 16
+            gv.section = ".text"
+            gv.initializer = ir.Constant(arr, bytearray(code))
+            self.syscall_stub_fn = gv
+        return self.syscall_stub_fn
 
     def fiber_entry(self) -> ir.Function:
         """``charmi:fiber_entry(ctx)``, where a fresh fiber stack starts
@@ -1832,7 +1894,7 @@ class StartupGen:
     ran, 1 too small, 2 not measurable), the Charmi `main`'s result and --
     for a test executable -- the test index.
     The C functions are those of POSIX threads plus ``pthread_getattr_np``
-    (glibc, musl); a program that declares one of them with another type
+    (glibc, LLVM-libc); a program that declares one of them with another type
     gets it called through a cast of its declaration.
 
     A test executable (phase 5a, decisions D-215; ``tests`` >= 0, the
@@ -1906,7 +1968,12 @@ class StartupGen:
         unknown = fn.append_basic_block("unknown")
         measured = fn.append_basic_block("measured")
         null = ir.Constant(self.ptr, None)
-        if is_darwin(target_triple(m.opts)):
+        if is_static(m.opts):
+            # A static build mapped this thread's stack itself (gen_main,
+            # D-449): its lowest usable address is in the context.
+            b.store(b.inttoptr(b.load(self.slot(b, ctx, 7), typ=I64), self.ptr), lo_slot)
+            b.branch(measured)
+        elif is_darwin(target_triple(m.opts)):
             # macOS has no `pthread_getattr_np`: the stack's top address and
             # size come from `pthread_get_stackaddr_np` / `_stacksize_np`.
             top = b.ptrtoint(b.call(self.c_fn(b, "pthread_get_stackaddr_np", self.ptr, [I64]), [me]), I64)
@@ -2036,6 +2103,81 @@ class StartupGen:
         b.position_at_end(good)
         b.store(b.load(val), self.slot(b, ctx, 3))
 
+    def start_failed(self, b: ir.IRBuilder) -> None:
+        """The start-up failure line on standard error and ``START_FAILED``."""
+        text = (f"charmi: cannot start the main thread: no thread with a stack of "
+                f"{thread_stack_size(self.m.opts.main_stack)} bytes\n")
+        self.write_stderr(b, self.message("charmi:start_failed", text))
+        b.ret(ir.Constant(I32, START_FAILED))
+
+    def gen_main_static(self, fn: ir.Function, b: ir.IRBuilder, attr: ir.Value, tid: ir.Value, ctx: ir.Value,
+                        start: ir.Function) -> None:
+        """The rest of the C `main` of a static build (decisions D-449).
+        LLVM-libc has no ``pthread_getattr_np``, so nothing is measured: the
+        start-up maps the stack itself -- ``mmap`` of a ``STACK_ROUND`` guard
+        (``PROT_NONE``) and the ``thread_stack_size`` bytes of stack, the
+        latter made readable and writable by ``mprotect`` -- and gives it to
+        the thread with ``pthread_attr_setstack``.  The usable stack's lowest
+        address goes to the thread in context slot 7; a stack that overflows
+        runs into the guard and is a SIGSEGV.  The thread's status is 0 (ran)
+        or the program fails with the start-up line: there is no retry."""
+        m = self.m
+        total = thread_stack_size(m.opts.main_stack)
+        fail = fn.append_basic_block("fail")
+        mapped = fn.append_basic_block("mapped")
+        protected = fn.append_basic_block("protected")
+        create = fn.append_basic_block("create")
+        b.store(ir.Constant(I64, 0), self.slot(b, ctx, 0))
+        b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
+        mmap = self.c_fn(b, "mmap", self.ptr, [self.ptr, I64, I32, I32, I32, I64])
+        base = b.call(mmap, [ir.Constant(self.ptr, None), ir.Constant(I64, STACK_ROUND + total), ir.Constant(I32, 0),
+                             ir.Constant(I32, MAP_PRIVATE | MAP_ANONYMOUS_LINUX), ir.Constant(I32, -1),
+                             ir.Constant(I64, 0)])
+        base_bits = b.ptrtoint(base, I64)
+        b.cbranch(b.icmp_signed("==", base_bits, ir.Constant(I64, -1)), fail, mapped)
+
+        b.position_at_end(mapped)
+        lo_bits = b.add(base_bits, ir.Constant(I64, STACK_ROUND))
+        lo = b.inttoptr(lo_bits, self.ptr)
+        rc = b.call(self.c_fn(b, "mprotect", I32, [self.ptr, I64, I32]),
+                    [lo, ir.Constant(I64, total), ir.Constant(I32, PROT_READ_WRITE)])
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), protected, fail)
+
+        b.position_at_end(protected)
+        b.store(lo_bits, self.slot(b, ctx, 7))
+        b.call(self.c_fn(b, "pthread_attr_init", I32, [self.ptr]), [attr])
+        destroy = self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr])
+        rc = b.call(self.c_fn(b, "pthread_attr_setstack", I32, [self.ptr, self.ptr, I64]),
+                    [attr, lo, ir.Constant(I64, total)])
+        bad_attr = fn.append_basic_block("bad_attr")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), create, bad_attr)
+
+        b.position_at_end(bad_attr)
+        b.call(destroy, [attr])
+        b.branch(fail)
+
+        b.position_at_end(create)
+        rc = b.call(self.c_fn(b, "pthread_create", I32, [self.ptr, self.ptr, self.ptr, self.ptr]),
+                    [b.bitcast(tid, self.ptr), attr, start, b.bitcast(ctx, self.ptr)])
+        b.call(destroy, [attr])
+        join = fn.append_basic_block("join")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), join, fail)
+
+        b.position_at_end(join)
+        rc = b.call(self.c_fn(b, "pthread_join", I32, [I64, self.ptr]), [b.load(tid), ir.Constant(self.ptr, None)])
+        joined = fn.append_basic_block("joined")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), joined, fail)
+
+        b.position_at_end(joined)
+        done = fn.append_basic_block("done")
+        b.cbranch(b.icmp_unsigned("==", b.load(self.slot(b, ctx, 1)), ir.Constant(I64, 0)), done, fail)
+
+        b.position_at_end(done)
+        b.ret(b.trunc(b.load(self.slot(b, ctx, 2)), I32))
+
+        b.position_at_end(fail)
+        self.start_failed(b)
+
     def gen_main(self, start: ir.Function) -> None:
         m = self.m
         # `main(argc, argv, envp)` (phase 5f, D-255): argv / envp reach a
@@ -2067,6 +2209,8 @@ class StartupGen:
             self.parse_test_index(fn, b, ctx)
         b.store(ir.Constant(I64, thread_stack_size(m.opts.main_stack)), size)
         b.store(ir.Constant(I32, 0), tries)
+        if is_static(m.opts):
+            return self.gen_main_static(fn, b, attr, tid, ctx, start)
         loop = fn.append_basic_block("try")
         b.branch(loop)
 
@@ -2644,6 +2788,20 @@ class FunctionGen:
             b.store(saved[k], globals_[k])
             k += 1
 
+    def raw_syscall(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
+        """``sys.syscall(n, a0, .., a5)`` (phase 7d, decisions D-450): one
+        Linux system call through ``charmi:syscall`` (``ModuleGen.syscall_
+        stub``), a C-callable stub of machine code, and the kernel's raw
+        result: a negative errno on failure, never libc's -1 convention.
+        The call may read and write any memory."""
+        if len(rv.args) != 7:
+            raise CodegenInternalError("sys.syscall takes the number and six arguments")
+        args = [self.operand(a) for a in rv.args]
+        m = self.m
+        fnty = ir.FunctionType(I64, [I64] * 7)
+        r = self.builder.call(self.builder.bitcast(m.syscall_stub(), ir.PointerType(fnty)), args)
+        self.builder.store(r, self.place_address(dest))
+
     def intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
         """A std ``@intrinsic`` (``cir.Intrinsic``): "mem.leak" and
         "mem.uninit" emit no code (the destination keeps whatever its slot
@@ -2680,6 +2838,9 @@ class FunctionGen:
             return
         if name == "fiber.switch":
             self.fiber_switch(rv)
+            return
+        if name == "sys.syscall":
+            self.raw_syscall(rv, dest)
             return
         if name == "crypto.secure_zero":
             # Phase 6f (D-370): a volatile memset, which no optimization

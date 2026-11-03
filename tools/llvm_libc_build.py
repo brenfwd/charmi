@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Builds LLVM-libc (full-build mode) for `charmi0 build --static` (phase 7d,
+decisions D-448; docs/checklists/phase7d-static-llvm-libc.md item 1).
+
+    uv run python tools/llvm_libc_build.py [--arch x86_64|aarch64|all]
+                                           [--jobs N] [--cache DIR] [--keep-build]
+
+The compiler never runs this, nor does any test without the cache: only
+`./ci.sh`'s `static` stage and a developer do.  It needs the network once (the
+pinned source tarball, checked against ``TARBALL_SHA256``), the system clang,
+zig (its lld links the start-up objects, and its bundled Linux UAPI headers
+are the kernel headers of both architectures), and cmake, ninja and PyYAML
+from the PyPI wheels pinned in pyproject.toml's `libcbuild` group (so run it
+with `uv run`; no apt, no sudo).  Two `runtimes` builds from the one source
+tree (D-455):
+
+    cmake -G Ninja -S llvm-project/runtimes -B BUILD/libc
+        -DLLVM_ENABLE_RUNTIMES="libc;compiler-rt" -DLLVM_LIBC_FULL_BUILD=ON
+        -DLLVM_LIBC_INCLUDE_SCUDO=ON ...        (libc, with scudo as malloc)
+    cmake -G Ninja -S llvm-project/runtimes -B BUILD/builtins
+        -DLLVM_ENABLE_RUNTIMES=compiler-rt ...  (the builtins, against the libc's headers)
+
+with no host C library header in either, and installs the result into the
+cache entry ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``::
+
+    lib/libc.a  lib/libm.a  lib/crt1.o crti.o crtn.o
+    lib/libclang_rt.builtins-<arch>.a   include/ (with the kernel headers)   VERSION   COMPLETE
+
+(``charmi0/staticlink.py`` documents the layout and finds the newest entry).
+The cache is ``$CHARMI0_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmi0/
+llvm-libc``, else ``~/.cache/charmi0/llvm-libc``.  ``--jobs`` defaults to
+``$CHARMI_CI_JOBS`` (else the CPU count); run it in CLAUDE.md's memory-capped
+scope.  Build time, peak memory and the coverage of each architecture are
+recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB); ``tools/llvm_libc_probe.py
+--archive ENTRY`` prints the coverage.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from charmi0 import staticlink  # noqa: E402  (stdlib only)
+
+LLVM_VERSION = "22.1.2"
+TARBALL_NAME = "llvm-project-" + LLVM_VERSION + ".src.tar.xz"
+TARBALL_URL = "https://github.com/llvm/llvm-project/releases/download/llvmorg-" + LLVM_VERSION + "/" + TARBALL_NAME
+TARBALL_SHA256 = "62f2f13ff25b1bb28ea507888e858212d19aafb65e8e72b4a65ee0629ec4ae0c"
+SRC_PREFIX = "llvm-project-" + LLVM_VERSION + ".src/"
+# The parts of the source tree the runtimes build reads.
+SRC_DIRS = ("libc", "compiler-rt", "runtimes", "cmake", "third-party", "llvm/cmake", "llvm/utils", "llvm/include",
+            "llvm/lib/Testing")
+SRC_FILES = ("llvm/CMakeLists.txt", "LICENSE.TXT")
+
+TRIPLE = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
+
+# The Linux kernel UAPI headers (`linux/`, `asm-generic/`, `asm/`) the libc
+# build includes after its own (`LIBC_KERNEL_HEADERS`).  The host's
+# linux-libc-dev only has the host architecture's `asm/`, so both
+# architectures take them from zig's bundled copy (zig is already a CI tool,
+# D-386): `<zig lib>/libc/include/any-linux-any` with `<arch dir>/asm` copied over it.  They
+# are also copied into the entry's `include/`, because LLVM-libc's own
+# headers (`sys/syscall.h`) include `<asm/unistd.h>` (measured 2026-11-03).
+ZIG_ASM_DIR = {"x86_64": "x86-linux-any", "aarch64": "aarch64-linux-any"}
+KERNEL_DIRS = ("linux", "asm-generic", "asm")  # then `<arch dir>/asm` over the generic `asm/`
+
+# The configuration; changing it changes the recipe hash, so a stale entry is
+# never reused.  Two `runtimes` builds from the one source tree (measured
+# 2026-11-03): first libc alone, then the compiler-rt builtins compiled
+# against that libc's installed headers (`-nostdlibinc`), so no host C
+# library header (the host has none for AArch64) reaches either archive.
+COMMON_FLAGS = (
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DLLVM_INCLUDE_TESTS=OFF",
+    "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+    "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+)
+# LLVM-libc has no allocator of its own on Linux: `malloc` and the rest come
+# from compiler-rt's scudo standalone, built in the same tree against the
+# libc's headers (libc/docs/full_host_build.rst's recipe; without it libc.a's
+# `atexit` and stdio leave `malloc` / `free` undefined, measured 2026-11-03).
+# Only scudo of the sanitizers is built.
+LIBC_FLAGS = (
+    "-DLLVM_ENABLE_RUNTIMES=libc;compiler-rt",
+    "-DLLVM_LIBC_FULL_BUILD=ON",
+    "-DLIBC_INCLUDE_BENCHMARKS=OFF",
+    "-DLLVM_LIBC_INCLUDE_SCUDO=ON",
+    "-DCOMPILER_RT_BUILD_SCUDO_STANDALONE_WITH_LLVM_LIBC=ON",
+    "-DCOMPILER_RT_SCUDO_STANDALONE_BUILD_SHARED=OFF",
+    "-DCOMPILER_RT_BUILD_SANITIZERS=ON",
+    "-DCOMPILER_RT_SANITIZERS_TO_BUILD=scudo_standalone",
+    "-DCOMPILER_RT_HAS_AUXV=ON",  # the libc has <sys/auxv.h>; the check would look at the host's headers
+    "-DCOMPILER_RT_BUILD_BUILTINS=OFF",
+    "-DCOMPILER_RT_BUILD_CRT=OFF",
+    "-DCOMPILER_RT_BUILD_XRAY=OFF",
+    "-DCOMPILER_RT_BUILD_LIBFUZZER=OFF",
+    "-DCOMPILER_RT_BUILD_PROFILE=OFF",
+    "-DCOMPILER_RT_BUILD_MEMPROF=OFF",
+    "-DCOMPILER_RT_BUILD_ORC=OFF",
+    "-DCOMPILER_RT_BUILD_CTX_PROFILE=OFF",
+    "-DCOMPILER_RT_BUILD_GWP_ASAN=OFF",
+    "-DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON",
+)
+BUILTINS_FLAGS = (
+    "-DLLVM_ENABLE_RUNTIMES=compiler-rt",
+    "-DCOMPILER_RT_BUILD_BUILTINS=ON",
+    "-DCOMPILER_RT_BUILD_CRT=OFF",
+    "-DCOMPILER_RT_BUILD_SANITIZERS=OFF",
+    "-DCOMPILER_RT_BUILD_XRAY=OFF",
+    "-DCOMPILER_RT_BUILD_LIBFUZZER=OFF",
+    "-DCOMPILER_RT_BUILD_PROFILE=OFF",
+    "-DCOMPILER_RT_BUILD_MEMPROF=OFF",
+    "-DCOMPILER_RT_BUILD_ORC=OFF",
+    "-DCOMPILER_RT_BUILD_CTX_PROFILE=OFF",
+    "-DCOMPILER_RT_BUILD_GWP_ASAN=OFF",
+    "-DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON",
+)
+CMAKE_FLAGS = COMMON_FLAGS + LIBC_FLAGS + BUILTINS_FLAGS
+# The C/C++ flags of the two builds (then `-isystem` of the kernel headers or
+# of the libc's headers): no host C library header (scudo includes the
+# libc's with -I and <linux/futex.h> from the kernel headers), and scudo
+# without memory tagging: with MTE (qemu's default `max` CPU has it) scudo
+# tags its pointers and LLVM-libc's `closedir` aborts with "corrupted chunk
+# header" (measured 2026-11-03 with a C program; fine on a CPU without MTE).
+LIBC_CFLAGS = "-nostdlibinc -DSCUDO_DISABLE_TBI"
+BUILTINS_CFLAGS = "-nostdlibinc"
+
+def zig_lib_dir() -> tuple[str, str]:
+    """(zig's lib directory, zig's version) from `zig env`."""
+    zig = shutil.which("zig")
+    if zig is None:
+        sys.exit("llvm_libc_build: zig not found; the build takes the Linux kernel headers from zig's lib directory")
+    out = subprocess.run([zig, "env"], capture_output=True, text=True, check=True).stdout
+    env = json.loads(out)
+    return str(env["lib_dir"]), str(env["version"])
+
+
+def kernel_headers(arch: str, dest: str) -> None:
+    """Copies the kernel UAPI headers for ``arch`` into ``dest``."""
+    lib, _ = zig_lib_dir()
+    base = os.path.join(lib, "libc", "include")
+    for d in KERNEL_DIRS:
+        shutil.copytree(os.path.join(base, "any-linux-any", d), os.path.join(dest, d), dirs_exist_ok=True)
+    shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), dirs_exist_ok=True)
+
+
+def recipe_hash(arch: str) -> str:
+    text = LLVM_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + "\n" + "\n".join(CMAKE_FLAGS) + "\n"
+    text += "kernel headers: zig " + zig_lib_dir()[1] + "\n" + LIBC_CFLAGS + "\n" + BUILTINS_CFLAGS + "\n"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def entry_name(arch: str) -> str:
+    return LLVM_VERSION + "-" + arch + "-" + recipe_hash(arch)
+
+
+def tool(name: str) -> str:
+    """cmake / ninja from the environment `uv run` made (the wheels), else the PATH."""
+    here = os.path.join(os.path.dirname(sys.executable), name)
+    if os.path.isfile(here):
+        return here
+    found = shutil.which(name)
+    if found is None:
+        sys.exit("llvm_libc_build: " + name + " not found; run it as `uv run python tools/llvm_libc_build.py` "
+                 "(cmake and ninja are the `libcbuild` dependency group)")
+    return found
+
+
+def sha256_of(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_source(cache: str) -> str:
+    """The directory holding the extracted source tree (downloading and
+    checking the tarball when needed)."""
+    src = os.path.join(cache, "src")
+    os.makedirs(src, exist_ok=True)
+    tarball = os.path.join(src, TARBALL_NAME)
+    root = os.path.join(src, "x", SRC_PREFIX.rstrip("/"))
+    marker = os.path.join(src, "x", ".extracted-" + TARBALL_SHA256[:12])
+    if os.path.isfile(marker):
+        return root
+    if not os.path.isfile(tarball) or sha256_of(tarball) != TARBALL_SHA256:
+        sys.stderr.write("llvm_libc_build: downloading " + TARBALL_URL + "\n")
+        part = tarball + ".part"
+        urllib.request.urlretrieve(TARBALL_URL, part)
+        if sha256_of(part) != TARBALL_SHA256:
+            os.unlink(part)
+            sys.exit("llvm_libc_build: the tarball's sha256 is not " + TARBALL_SHA256 + "; refusing to build")
+        os.replace(part, tarball)
+    out = os.path.join(src, "x")
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    wanted = tuple(SRC_PREFIX + d + "/" for d in SRC_DIRS) + tuple(SRC_PREFIX + f for f in SRC_FILES)
+    with tarfile.open(tarball, "r:xz") as tf:
+        for m in tf:
+            if any(m.name.startswith(w) or m.name == w.rstrip("/") for w in wanted):
+                tf.extract(m, out, filter="data")
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    return root
+
+
+def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
+    sys.stderr.write("+ " + " ".join(cmd) + "\n")
+    subprocess.run(cmd, env=env, check=True)
+
+
+def linker_env(build_dir: str, triple: str) -> dict[str, str]:
+    """The environment of the build: PATH starts with a directory holding
+    ``<triple>-ld``, a script that runs zig's lld, which clang picks before
+    the host's ``ld`` (the host's GNU ld links x86-64 only; the libc build
+    links ``crt1.o`` with ``-r``)."""
+    shim = os.path.join(build_dir, "bin")
+    os.makedirs(shim, exist_ok=True)
+    zig = shutil.which("zig")
+    if zig is None:
+        sys.exit("llvm_libc_build: zig not found (its lld links the start-up objects)")
+    path = os.path.join(shim, triple + "-ld")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\nexec " + zig + " ld.lld \"$@\"\n")
+    os.chmod(path, 0o755)
+    env = dict(os.environ)
+    env["PATH"] = shim + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def find_one(base: str, name: str) -> str:
+    found: list[str] = []
+    for d, _, files in os.walk(base):
+        if name in files:
+            found.append(os.path.join(d, name))
+    if len(found) == 0:
+        sys.exit("llvm_libc_build: the build produced no " + name + " below " + base)
+    found.sort(key=len)
+    return found[0]
+
+
+def find_include(base: str) -> str:
+    installed = os.path.join(base, "install", "include")
+    if os.path.isfile(os.path.join(installed, "stdio.h")):
+        return installed
+    for d, dirs, files in os.walk(base):
+        if os.path.basename(d) == "include" and "stdio.h" in files:
+            return d
+    sys.exit("llvm_libc_build: the build produced no include directory with stdio.h below " + base)
+
+
+def build(arch: str, cache: str, jobs: int, keep: bool) -> str:
+    entry = os.path.join(cache, entry_name(arch))
+    if os.path.isfile(os.path.join(entry, "COMPLETE")) and staticlink.check_dir(entry, arch) == "":
+        sys.stderr.write("llvm_libc_build: " + entry + " is complete\n")
+        return entry
+    src = fetch_source(cache)
+    build_dir = entry + ".build"
+    shutil.rmtree(build_dir, ignore_errors=True)
+    shutil.rmtree(entry, ignore_errors=True)
+    os.makedirs(build_dir)
+    triple = TRIPLE[arch]
+    kernel = os.path.join(build_dir, "kernel-headers")
+    kernel_headers(arch, kernel)
+    env = linker_env(build_dir, triple)
+    base = [tool("cmake"), "-G", "Ninja", "-S", os.path.join(src, "runtimes"),
+            "-DCMAKE_MAKE_PROGRAM=" + tool("ninja"), "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
+            "-DCMAKE_C_COMPILER_TARGET=" + triple, "-DCMAKE_CXX_COMPILER_TARGET=" + triple,
+            "-DCMAKE_ASM_COMPILER_TARGET=" + triple, "-DLLVM_DEFAULT_TARGET_TRIPLE=" + triple]
+    base += list(COMMON_FLAGS)
+    libc_build = os.path.join(build_dir, "libc")
+    libc_install = os.path.join(build_dir, "install")
+    kflags = LIBC_CFLAGS + " -isystem " + kernel
+    cmd = base + ["-B", libc_build, "-DLIBC_TARGET_TRIPLE=" + triple, "-DLIBC_KERNEL_HEADERS=" + kernel,
+                  "-DCMAKE_C_FLAGS=" + kflags, "-DCMAKE_CXX_FLAGS=" + kflags,
+                  "-DCMAKE_INSTALL_PREFIX=" + libc_install] + list(LIBC_FLAGS)
+    run(cmd, env=env)
+    # only the libc's own install targets: `install` would build all of
+    # compiler-rt's sanitizer_common, which needs host C headers
+    run([tool("ninja"), "-C", libc_build, "-j", str(jobs), "install-libc", "install-libc-headers"], env=env)
+    include = find_include(build_dir)
+    kernel_headers(arch, include)
+    rt_build = os.path.join(build_dir, "builtins")
+    cflags = BUILTINS_CFLAGS + " -isystem " + include
+    cmd = base + ["-B", rt_build, "-DCMAKE_C_FLAGS=" + cflags, "-DCMAKE_CXX_FLAGS=" + cflags,
+                  "-DCMAKE_ASM_FLAGS=" + cflags, "-DCMAKE_INSTALL_PREFIX=" + os.path.join(build_dir, "rt")]
+    cmd += list(BUILTINS_FLAGS)
+    run(cmd, env=env)
+    run([tool("ninja"), "-C", rt_build, "-j", str(jobs), "install"], env=env)
+    lib = os.path.join(entry, "lib")
+    os.makedirs(lib)
+    os.makedirs(os.path.join(entry, "include"))
+    shutil.copy2(find_one(build_dir, "libc.a"), os.path.join(lib, "libc.a"))
+    try:
+        shutil.copy2(find_one(build_dir, "libm.a"), os.path.join(lib, "libm.a"))
+    except SystemExit:
+        with open(os.path.join(lib, "libm.a"), "wb") as f:
+            f.write(b"!<arch>\n")  # an empty archive: `-lm` is satisfied, the math is in libc.a
+    for crt in ("crt1.o", "crti.o", "crtn.o"):
+        shutil.copy2(find_one(build_dir, crt), os.path.join(lib, crt))
+    shutil.copy2(find_one(build_dir, staticlink.builtins_name(arch)), os.path.join(lib, staticlink.builtins_name(arch)))
+    shutil.copytree(include, os.path.join(entry, "include"), dirs_exist_ok=True)
+    with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
+        f.write("LLVM-libc " + LLVM_VERSION + " (" + arch + ", full build, recipe " + recipe_hash(arch) + ")\n")
+    why = staticlink.check_dir(entry, arch)
+    if why != "":
+        sys.exit("llvm_libc_build: the install is incomplete: " + why)
+    with open(os.path.join(entry, "COMPLETE"), "w", encoding="utf-8") as f:
+        f.write("ok\n")
+    if not keep:
+        shutil.rmtree(build_dir, ignore_errors=True)
+    return entry
+
+
+def main(argv: list[str]) -> int:
+    arches = ["x86_64", "aarch64"]
+    jobs = int(os.environ.get("CHARMI_CI_JOBS", "") or (os.cpu_count() or 4))
+    keep = False
+    cache = staticlink.cache_root()
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--arch" and i + 1 < len(argv):
+            arches = arches if argv[i + 1] == "all" else [argv[i + 1]]
+            i += 1
+        elif a == "--jobs" and i + 1 < len(argv):
+            jobs = int(argv[i + 1])
+            i += 1
+        elif a == "--cache" and i + 1 < len(argv):
+            cache = argv[i + 1]
+            i += 1
+        elif a == "--keep-build":
+            keep = True
+        else:
+            sys.stderr.write(__doc__ or "")
+            return 2
+        i += 1
+    for arch in arches:
+        if arch not in TRIPLE:
+            sys.stderr.write("llvm_libc_build: unknown architecture " + arch + "\n")
+            return 2
+    os.makedirs(cache, exist_ok=True)
+    for arch in arches:
+        entry = build(arch, cache, jobs, keep)
+        sys.stdout.write(entry + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -13,8 +13,13 @@
 #   CHARMI_SMOKE_LINK_ARGS="--link-arg -L$(brew --prefix openssl@3)/lib" tools/target_smoke.sh
 # ).
 #
+# CHARMI_SMOKE_STATIC=1 (Linux only, phase 7d, decisions D-453) adds a fourth
+# part: the static hello (`--static`, LLVM-libc; build the cache first with
+# `uv run python tools/llvm_libc_build.py`) and std's tests built and run
+# statically (`charmi0 test std --static`).
+#
 # Usage: tools/target_smoke.sh [extra tests/run_tests.py arguments]
-# Exit status: 0 when all three parts pass, else the first failing part's.
+# Exit status: 0 when all parts pass, else the first failing part's.
 cd "$(dirname "$0")/.." || exit 2
 echo "target_smoke: $(uname -s) $(uname -m), $(uv run python -c 'from charmi0 import targets; print(targets.host_triple_guess())')"
 status=0
@@ -26,6 +31,14 @@ note $?
 # shellcheck disable=SC2086
 uv run charmi0 test std ${CHARMI_SMOKE_LINK_ARGS:-}
 note $?
+if [ "${CHARMI_SMOKE_STATIC:-}" = 1 ]; then
+    out=$(mktemp -d "${TMPDIR:-/tmp}/charmi-smoke.XXXXXX")
+    uv run charmi0 build examples/01_hello.charmi --static -o "$out/hello" && "$out/hello"
+    note $?
+    rm -rf "$out"
+    uv run charmi0 test std --static
+    note $?
+fi
 if [ $status -eq 0 ]; then
     echo "target_smoke: PASS"
 else

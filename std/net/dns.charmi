@@ -1,0 +1,509 @@
+// std.net.dns: the DNS messages of the name resolver a static build uses
+// (phase 7d, decisions D-451).  LLVM-libc has no `getaddrinfo`, and a static
+// glibc's loads name-service modules at run time, so `net.resolve` in a
+// static build resolves names itself: numeric addresses, `localhost`,
+// `/etc/hosts`, then a DNS client over UDP (std.net).  This module is the
+// pure part: building a query and reading a response, with no allocation,
+// no unsafe code and no system call, so it runs at compile time and is
+// tested with a corpus of hand-made and malformed messages.
+//
+// Limits (documented in docs/std.md "Static builds"): one question per
+// message, `A` and `AAAA` answers only (a CNAME is followed only as far as the
+// server put the target's addresses in the same answer), at most 16 addresses
+// per name, names of up to 253 bytes, messages of up to 512 bytes (no EDNS0;
+// a truncated answer returns the addresses that fit and TCP is not tried).
+
+import std.testing
+
+/// The longest message this client sends or reads (the classic UDP limit).
+pub const MAX_MESSAGE: usize = 512
+/// The most addresses kept from one response.
+pub const MAX_ANSWERS: usize = 16
+
+pub const TYPE_A: u16 = 1
+pub const TYPE_AAAA: u16 = 28
+const CLASS_IN: u16 = 1
+const TYPE_CNAME: u16 = 5
+
+/// A message under construction (`build_query`).
+pub const Message = struct {
+    bytes: [512]u8,
+    len: usize,
+    ok: bool,
+
+    pub fn new() Message { Message { bytes: [0u8] ** 512, len: 0, ok: true } }
+
+    fn put(self: &mut Self, b: u8) void {
+        if not self.ok { return }
+        let whole: []mut u8 = &mut self.bytes
+        match whole.get_mut(self.len) {
+            Some(p) => {
+                *p = b
+                self.len = self.len +% 1
+            },
+            None => { self.ok = false },
+        }
+    }
+
+    fn put16(self: &mut Self, v: u16) void {
+        self.put((v >> 8).truncate(u8))
+        self.put((v & 255).truncate(u8))
+    }
+
+    /// The message so far.
+    pub fn as_bytes(self: &Self) []u8 {
+        let whole: []u8 = &self.bytes
+        whole.slice(0, self.len) ?? whole
+    }
+}
+
+/// The addresses of a response: `count` entries, entry `k` an IPv4 address
+/// (`kinds[k] == 4`, its four octets first in `bytes[k * 16 ..]`) or an IPv6
+/// one (`kinds[k] == 6`, sixteen octets).  `truncated` is the response's TC
+/// bit: the server had more than fit in one datagram.
+pub const Answers = struct {
+    pub count: usize,
+    kinds: [16]u8,
+    bytes: [256]u8,
+    pub truncated: bool,
+
+    pub fn new() Answers {
+        Answers { count: 0, kinds: [0u8] ** 16, bytes: [0u8] ** 256, truncated: false }
+    }
+
+    /// Kind of entry `k` (0 for none).
+    pub fn kind(self: &Self, k: usize) u8 {
+        match self.kinds.get(k) {
+            Some(v) => *v,
+            None => 0,
+        }
+    }
+
+    /// Octet `j` of entry `k` (0 outside).
+    pub fn octet(self: &Self, k: usize, j: usize) u8 {
+        if k >= MAX_ANSWERS or j >= 16 { return 0 }
+        let at = k *% 16 +% j
+        match self.bytes.get(at) {
+            Some(v) => *v,
+            None => 0,
+        }
+    }
+
+    fn add(self: &mut Self, kind: u8, m: []u8, at: usize, n: usize) bool {
+        if self.count >= MAX_ANSWERS { return false }
+        let k = self.count
+        let whole: []mut u8 = &mut self.bytes
+        var j: usize = 0
+        while j < n {
+            let b = byte(m, at +% j) ?? return false
+            match whole.get_mut(k *% 16 +% j) {
+                Some(p) => { *p = b },
+                None => return false,
+            }
+            j = j +% 1
+        }
+        let ks: []mut u8 = &mut self.kinds
+        match ks.get_mut(k) {
+            Some(p) => { *p = kind },
+            None => return false,
+        }
+        self.count = k +% 1
+        true
+    }
+}
+
+/// What a response said.
+pub const Outcome = enum {
+    /// A well-formed answer to our question (possibly with no addresses).
+    Answer,
+    /// The name does not exist (NXDOMAIN).
+    NoSuchName,
+    /// The server failed or refused (SERVFAIL, REFUSED, ..): try again.
+    ServerFailure,
+    /// Not an answer to our question, or not a DNS message.
+    Malformed,
+
+    /// A number per outcome (enums have no `==`): 0 Answer, 1 NoSuchName,
+    /// 2 ServerFailure, 3 Malformed.
+    pub fn code(self: Self) u8 {
+        match self {
+            Outcome.Answer => 0,
+            Outcome.NoSuchName => 1,
+            Outcome.ServerFailure => 2,
+            Outcome.Malformed => 3,
+        }
+    }
+}
+
+fn byte(m: []u8, i: usize) ?u8 {
+    match m.get(i) {
+        Some(v) => Some(*v),
+        None => None,
+    }
+}
+
+fn be16(m: []u8, i: usize) ?u16 {
+    let hi = byte(m, i)?
+    let lo = byte(m, i +% 1)?
+    Some(((hi as u16) << 8) | (lo as u16))
+}
+
+/// Builds the query for `name` (dotted, no trailing dot required) of type
+/// `qtype` with identifier `id`, recursion desired; None for a name that
+/// cannot be encoded (empty label, label over 63 bytes, name over 253 bytes).
+pub fn build_query(id: u16, name: []u8, qtype: u16) ?Message {
+    var m = Message.new()
+    m.put16(id)
+    m.put16(256)  // RD
+    m.put16(1)  // one question
+    m.put16(0)
+    m.put16(0)
+    m.put16(0)
+    var end = name.len
+    if end > 0 and (byte(name, end -% 1) ?? 0) == 46 { end = end -% 1 }
+    if end == 0 or end > 253 { return None }
+    var label_start: usize = 0
+    var i: usize = 0
+    while i <= end {
+        let at_end = i == end
+        let dot = not at_end and (byte(name, i) ?? 0) == 46
+        if at_end or dot {
+            let n = i -% label_start
+            if n == 0 or n > 63 { return None }
+            m.put(n.truncate(u8))
+            var j = label_start
+            while j < i {
+                m.put(byte(name, j) ?? 0)
+                j = j +% 1
+            }
+            label_start = i +% 1
+        }
+        i = i +% 1
+    }
+    m.put(0)
+    m.put16(qtype)
+    m.put16(CLASS_IN)
+    if not m.ok { return None }
+    Some(m)
+}
+
+// The offset after the name at `at` (a label sequence ending in a zero byte
+// or a compression pointer), None when it runs off the message or has more
+// than 128 labels.
+fn skip_name(m: []u8, at: usize) ?usize {
+    var p = at
+    var steps: usize = 0
+    while steps < 128 {
+        let len = byte(m, p)?
+        if (len & 192) == 192 {
+            byte(m, p +% 1)?
+            return Some(p +% 2)
+        }
+        if (len & 192) != 0 { return None }
+        if len == 0 { return Some(p +% 1) }
+        p = p +% 1 +% (len as usize)
+        steps = steps +% 1
+    }
+    None
+}
+
+// ASCII lower case (DNS names compare case-insensitively, RFC 4343).
+fn lower(b: u8) u8 {
+    if b >= 65 and b <= 90 { return b +% 32 }
+    b
+}
+
+/// Reads a response to `query` (a `build_query` message) into `out`: the
+/// identifier must match, QR must be set, the opcode 0, and the question
+/// section must hold exactly one question equal to the query's (the same
+/// name, compared case-insensitively and without compression, type and
+/// class); a spoofed or stray datagram is `Malformed`.  The addresses of the
+/// query type's records (`A` for 1, `AAAA` for 28) are added to `out`, up to
+/// `MAX_ANSWERS`; other record types are skipped.
+pub fn parse_response(m: []u8, query: []u8, out: &mut Answers) Outcome {
+    if query.len < 17 { return Outcome.Malformed }
+    let id = be16(query, 0) ?? return Outcome.Malformed
+    let qtype = be16(query, query.len -% 4) ?? return Outcome.Malformed
+    let got_id = be16(m, 0) ?? return Outcome.Malformed
+    let flags = be16(m, 2) ?? return Outcome.Malformed
+    if got_id != id or (flags & 32768) == 0 or ((flags >> 11) & 15) != 0 {
+        return Outcome.Malformed
+    }
+    let qd = be16(m, 4) ?? return Outcome.Malformed
+    let an = be16(m, 6) ?? return Outcome.Malformed
+    if qd != 1 { return Outcome.Malformed }
+    let rcode = flags & 15
+    if (flags & 512) != 0 { out.truncated = true }
+    // the question: the query's name bytes, then its type and class
+    let qend = query.len -% 4
+    var p: usize = 12
+    while p < qend {
+        let want = byte(query, p) ?? return Outcome.Malformed
+        let got = byte(m, p) ?? return Outcome.Malformed
+        if lower(want) != lower(got) { return Outcome.Malformed }
+        p = p +% 1
+    }
+    let qt = be16(m, p) ?? return Outcome.Malformed
+    let qc = be16(m, p +% 2) ?? return Outcome.Malformed
+    if qt != qtype or qc != CLASS_IN { return Outcome.Malformed }
+    p = p +% 4
+    if rcode == 3 { return Outcome.NoSuchName }
+    if rcode != 0 { return Outcome.ServerFailure }
+    var k: u16 = 0
+    while k < an {
+        let after = skip_name(m, p)
+        if after.is_none() { return Outcome.Answer }  // a damaged tail: keep what was read
+        p = after ?? 0
+        let t = be16(m, p)
+        let c = be16(m, p +% 2)
+        let rdlen = be16(m, p +% 8)
+        if t.is_none() or c.is_none() or rdlen.is_none() { return Outcome.Answer }
+        let rd = (rdlen ?? 0) as usize
+        let data = p +% 10
+        if data +% rd > m.len { return Outcome.Answer }
+        if (c ?? 0) == CLASS_IN {
+            if (t ?? 0) == TYPE_A and qtype == TYPE_A and rd == 4 {
+                let _ = out.add(4, m, data, 4)
+            } else if (t ?? 0) == TYPE_AAAA and qtype == TYPE_AAAA and rd == 16 {
+                let _ = out.add(6, m, data, 16)
+            }
+        }
+        p = data +% rd
+        k = k +% 1
+    }
+    Outcome.Answer
+}
+
+// -- tests -----------------------------------------------------------------------
+
+// A response for `name` (one label "a" or the real one) with the given answers
+// built by hand: header, question, then `rrs` bytes.
+fn response(id: u16, flags: u16, an: u16, qtype: u16, rrs: []u8) Message {
+    var m = Message.new()
+    m.put16(id)
+    m.put16(flags)
+    m.put16(1)
+    m.put16(an)
+    m.put16(0)
+    m.put16(0)
+    m.put(1)
+    m.put(97)
+    m.put(0)
+    m.put16(qtype)
+    m.put16(CLASS_IN)
+    for b in rrs { m.put(b) }
+    m
+}
+
+// `parse_response` for the query (`id`, `qtype`) of the one-label name "a"
+// that `response` answers.
+fn parse_for(m: []u8, id: u16, qtype: u16, out: &mut Answers) Outcome {
+    let q = build_query(id, "a", qtype) ?? return Outcome.Malformed
+    parse_response(m, q.as_bytes(), out)
+}
+
+test "a query is the header, one question and nothing else" {
+    let q = build_query(4660, "a.example.com", TYPE_A) ?? return Err(testing.fail("query"))
+    let b = q.as_bytes()
+    testing.expect(b.len == 12 + 1 + 1 + 1 + 7 + 1 + 3 + 1 + 4)?
+    testing.expect((byte(b, 0) ?? 0) == 18 and (byte(b, 1) ?? 0) == 52)?  // id 0x1234
+    testing.expect((be16(b, 2) ?? 0) == 256 and (be16(b, 4) ?? 0) == 1)?  // RD, one question
+    testing.expect(
+        (byte(b, 12) ?? 0) == 1 and (byte(b, 13) ?? 0) == 97 and (byte(b, 14) ?? 0) == 7,
+    )?
+    testing.expect((be16(b, b.len -% 4) ?? 0) == 1 and (be16(b, b.len -% 2) ?? 0) == 1)?  // A, IN
+    testing.expect(build_query(1, "trailing.dot.", TYPE_AAAA).is_some())?
+}
+
+test "names that cannot be encoded" {
+    testing.expect(build_query(1, "", TYPE_A).is_none())?
+    testing.expect(build_query(1, ".", TYPE_A).is_none())?
+    testing.expect(build_query(1, "a..b", TYPE_A).is_none())?
+    testing.expect(build_query(1, ".a", TYPE_A).is_none())?
+    let long: [64]u8 = [b'x'] ** 64
+    testing.expect(build_query(1, &long, TYPE_A).is_none())?
+    let ok: [63]u8 = [b'x'] ** 63
+    testing.expect(build_query(1, &ok, TYPE_A).is_some())?
+}
+
+test "an A answer is read, a compression pointer skipped" {
+    // name pointer to offset 12, type A, class IN, ttl 60, rdlength 4, 192.0.2.7
+    let rr: [16]u8 = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]
+    let m = response(77, 33152, 1, TYPE_A, &rr)
+    var out = Answers.new()
+    testing.expect(parse_for(m.as_bytes(), 77, TYPE_A, &mut out).code() == Outcome.Answer.code())?
+    testing.expect(out.count == 1 and out.kind(0) == 4)?
+    testing.expect(out.octet(0, 0) == 192 and out.octet(0, 3) == 7)?
+}
+
+test "an AAAA answer and a CNAME before it" {
+    var rr: [48]u8 = [0u8] ** 48
+    // CNAME record: pointer, type 5, IN, ttl, rdlength 2, pointer
+    let cname: [14]u8 = [192, 12, 0, 5, 0, 1, 0, 0, 0, 1, 0, 2, 192, 12]
+    var i: usize = 0
+    while i < 14 {
+        rr[i] = cname[i]
+        i = i +% 1
+    }
+    let aaaa: [12]u8 = [192, 12, 0, 28, 0, 1, 0, 0, 0, 1, 0, 16]
+    i = 0
+    while i < 12 {
+        rr[14 + i] = aaaa[i]
+        i = i +% 1
+    }
+    rr[26 + 15] = 1  // ::1
+    let m = response(5, 33152, 2, TYPE_AAAA, &rr)
+    var out = Answers.new()
+    testing.expect(parse_for(m.as_bytes(), 5, TYPE_AAAA, &mut out).code() == Outcome.Answer.code())?
+    testing.expect(
+        out.count == 1 and out.kind(0) == 6 and out.octet(0, 15) == 1 and out.octet(0, 0) == 0,
+    )?
+    // an A question ignores the AAAA record
+    var out2 = Answers.new()
+    testing.expect(
+        parse_for(m.as_bytes(), 5, TYPE_AAAA, &mut out2).code() == Outcome.Answer.code(),
+    )?
+}
+
+test "NXDOMAIN, server failure, wrong id, wrong question, not a response" {
+    let none: [0]u8 = []
+    var out = Answers.new()
+    testing.expect(
+        parse_for(response(9, 33155, 0, TYPE_A, &none).as_bytes(), 9, TYPE_A, &mut out).code() ==
+            Outcome.NoSuchName.code(),
+    )?
+    testing.expect(
+        parse_for(response(9, 33154, 0, TYPE_A, &none).as_bytes(), 9, TYPE_A, &mut out).code() ==
+            Outcome.ServerFailure.code(),
+    )?
+    testing.expect(
+        parse_for(response(9, 33152, 0, TYPE_A, &none).as_bytes(), 8, TYPE_A, &mut out).code() ==
+            Outcome.Malformed.code(),
+    )?
+    testing.expect(
+        parse_for(response(9, 33152, 0, TYPE_AAAA, &none).as_bytes(), 9, TYPE_A, &mut out).code() ==
+            Outcome.Malformed.code(),
+    )?
+    testing.expect(
+        parse_for(response(9, 256, 0, TYPE_A, &none).as_bytes(), 9, TYPE_A, &mut out).code() ==
+            Outcome.Malformed.code(),
+    )?
+    testing.expect(
+        parse_for(
+            response(9, 33152 + 2048, 0, TYPE_A, &none).as_bytes(),
+            9,
+            TYPE_A,
+            &mut out,
+        ).code() ==
+            Outcome.Malformed.code(),
+    )?
+    testing.expect(out.count == 0)?
+}
+
+test "a truncated response keeps the addresses that fit" {
+    let rr: [16]u8 = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]
+    let m = response(3, 33152 + 512, 2, TYPE_A, &rr)  // says 2 answers, holds 1
+    var out = Answers.new()
+    testing.expect(parse_for(m.as_bytes(), 3, TYPE_A, &mut out).code() == Outcome.Answer.code())?
+    testing.expect(out.count == 1 and out.truncated)?
+}
+
+test "malformed messages never read outside the message" {
+    // every prefix of a good response, and the response with each byte
+    // replaced by 255 or 0, ends in an outcome and never fails a bounds check
+    let rr: [16]u8 = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]
+    let good = response(77, 33152, 1, TYPE_A, &rr)
+    let b = good.as_bytes()
+    var cut: usize = 0
+    while cut <= b.len {
+        var out = Answers.new()
+        let part = b.slice(0, cut) ?? b
+        let _ = parse_for(part, 77, TYPE_A, &mut out)
+        cut = cut +% 1
+    }
+    var pos: usize = 0
+    while pos < b.len {
+        var m2 = good
+        let whole: []mut u8 = &mut m2.bytes
+        match whole.get_mut(pos) {
+            Some(p) => { *p = 255 },
+            None => {},
+        }
+        var out = Answers.new()
+        let _ = parse_for(m2.as_bytes(), 77, TYPE_A, &mut out)
+        var m3 = good
+        let whole3: []mut u8 = &mut m3.bytes
+        match whole3.get_mut(pos) {
+            Some(p) => { *p = 0 },
+            None => {},
+        }
+        var out3 = Answers.new()
+        let _ = parse_for(m3.as_bytes(), 77, TYPE_A, &mut out3)
+        pos = pos +% 1
+    }
+    // a pointer loop is not followed
+    var loopy = Message.new()
+    loopy.put16(1)
+    loopy.put16(33152)
+    loopy.put16(1)
+    loopy.put16(0)
+    loopy.put16(0)
+    loopy.put16(0)
+    loopy.put(192)
+    loopy.put(12)
+    var out4 = Answers.new()
+    testing.expect(
+        parse_for(loopy.as_bytes(), 1, TYPE_A, &mut out4).code() == Outcome.Malformed.code(),
+    )?
+}
+
+test "at most sixteen addresses are kept" {
+    var rrs: [320]u8 = [0u8] ** 320
+    var k: usize = 0
+    while k < 20 {
+        let rr: [16]u8 = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, (k + 1).truncate(u8)]
+        var j: usize = 0
+        while j < 16 {
+            rrs[k * 16 + j] = rr[j]
+            j = j +% 1
+        }
+        k = k +% 1
+    }
+    let m = response(1, 33152, 20, TYPE_A, &rrs)
+    var out = Answers.new()
+    testing.expect(parse_for(m.as_bytes(), 1, TYPE_A, &mut out).code() == Outcome.Answer.code())?
+    testing.expect(out.count == 16 and out.octet(15, 3) == 16)?
+}
+
+test "a reply for another name is malformed; the name compares case-insensitively" {
+    let rr: [16]u8 = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]
+    var m = response(7, 33152, 1, TYPE_A, &rr)
+    let q = build_query(7, "b", TYPE_A) ?? return Err(testing.fail("query"))
+    var out = Answers.new()
+    testing.expect(
+        parse_response(m.as_bytes(), q.as_bytes(), &mut out).code() == Outcome.Malformed.code(),
+    )?
+    testing.expect(out.count == 0)?
+    let upper = build_query(7, "A", TYPE_A) ?? return Err(testing.fail("query"))
+    testing.expect(
+        parse_response(m.as_bytes(), upper.as_bytes(), &mut out).code() == Outcome.Answer.code(),
+    )?
+    testing.expect(out.count == 1)?
+    // a longer query name whose first label matches is still another name
+    let longer = build_query(7, "a.b", TYPE_A) ?? return Err(testing.fail("query"))
+    var out2 = Answers.new()
+    testing.expect(
+        parse_response(m.as_bytes(), longer.as_bytes(), &mut out2).code() ==
+            Outcome.Malformed.code(),
+    )?
+    // a compressed question never equals the query's literal name
+    let whole: []mut u8 = &mut m.bytes
+    match whole.get_mut(12) {
+        Some(b) => { *b = 192 },
+        None => {},
+    }
+    var out3 = Answers.new()
+    testing.expect(
+        parse_response(m.as_bytes(), q.as_bytes(), &mut out3).code() == Outcome.Malformed.code(),
+    )?
+}

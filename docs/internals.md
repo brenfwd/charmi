@@ -3022,6 +3022,53 @@ manifest first -- and passed to `cc` after the objects and before the `-l` libra
 first-seen order).  `Options.emit_obj_path` (`--emit-obj PATH`) adds the "object" stage (`write_object`): the
 module's object, with the start-up only when the program has `main`; given alone, no executable is linked.
 
+### Static executables (phase 7d, D-447..D-455)
+
+charmi0/staticlink.py (stdlib only) is the shared module: the LLVM-libc directory (`find_libc`: `--llvm-libc` /
+`[build] llvm-libc`, `$CHARMI0_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture; the
+layout is `lib/{libc.a,libm.a,crt1.o,crti.o,crtn.o,libclang_rt.builtins-<arch>.a}`, `include/`, `VERSION`,
+`COMPLETE`), `static_link_command`, `link_flags` (the `@link` libraries a static build maps to nothing or refuses),
+the ELF `.symtab` and `ar` readers (`elf_symbols`, `ar_members`, `archive_symbols`) and `missing_symbols`.
+`targets.TargetInfo.static` (`make_static`: the triple's environment becomes `llvm`, `target_supported` accepts `-gnu`,
+none and, on Linux, `-llvm`; `-musl` is D005 with the help "use `--static`") is set by `driver.settle_static`, which
+`compile_file`, `compile_front` and `cached_variant` call before anything reads the target: it combines `--static` /
+`--no-static`, `[build] static` (`project.Manifest.static`, `llvm_libc`) and an `-llvm` `--target`, and rewrites
+`Options.target_info` / `target_triple` (D012 for macOS and Windows).  The build-cache keys include `static`
+(`buildcache.target_parts`, `OPTION_KEYED`); `llvm_libc` reaches only the link, which a hit repeats.
+
+After `resolve`, `resolve.check_static_imports` (also run by the language server for a package with `[build] static`) reports D012 at each import of `std.crypto.openssl`'s importers (aes, rsa:
+OpenSSL is built for glibc).  The link stage resolves the libc directory (D012 "no LLVM-libc for ..." with the build
+command; D012 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), runs
+`check_static_symbols` (every undefined symbol of the object and of the `--link-arg` objects/archives
+that no `libc.a`, builtins or object defines is D012 at its `extern` declaration, with `staticlink.REPLACEMENTS`'
+help; the span comes from `Result.extern_spans`, kept in the build cache) and calls `link(.., libc_dir)`, i.e.
+`driver.static_link`: `CC [--target=T] -static -nostdlib -nostartfiles -o OUT crt1.o crti.o OBJ LINK_ARGS -LDIR/lib
+-lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o` (the archives by path: `zig cc` reads `-lc` as its own libc;
+`-static` alone gives `ET_EXEC`, D-455).  A `$CC` that is not clang is D012; a failed cross link gets
+`cross_link_hint`'s `zig cc -target <arch>-linux-none`.  `--target` with the `llvm` environment on another OS or an
+unknown architecture is D012 in `settle_static`.  `testrun.OPENSSL_FILES` (left out of `charmi0 test std --static`)
+includes the facade std/crypto.charmi.
+
+`std.target.is_static()` is the typed intrinsic `target.is_static` (`sema.TYPED_INTRINSICS`, an `HBoolLit`).  The run-time
+intrinsic `sys.syscall` (`sema.RUNTIME_INTRINSICS`, 7 `usize` arguments, an `isize` result, the raw kernel result) is a
+call of `charmi:syscall`, a constant of machine code in `.text` (`codegen.SYSCALL_*`, like the fiber switch: llvmlite has
+only the host's assembly parser); std.sys.raw (std/sys/raw.charmi) builds the C-convention wrappers on it (`statx`,
+`eventfd`, `clock_nanosleep`, the socket calls, `spawn` with `clone`/`execve`) and the futexes of every Linux build, and
+std.sys / std.sys.linux choose them with `comptime if target.is_static()` (the untaken branch references no symbol).
+The static start-up (`StartupGen.gen_main_static`): `mmap` of a `STACK_ROUND` guard plus the stack, `mprotect`, the stack
+given to `pthread_attr_setstack`, its lowest address in context slot 7; `gen_start` reads it instead of
+`pthread_getattr_np`; no retry loop; `foreign_limit` always takes the fallback.  A static object is compiled with the
+`static` relocation model (`create_target_machine`, D-454): local-exec thread-locals, no `__tls_get_addr`.
+tools/llvm_libc_probe.py `--program OBJ --entrypoints tests/data/llvm_libc_entrypoints/<arch>.txt` is the per-program
+coverage check (`test_static.ProgramCoverageTests`; compiler-rt builtins and `__llvm_libc_errno` are counted apart).  `std.net.dns` (pure: query building and
+response parsing, bounded, tested with truncated and corrupted messages) and std.net's `resolve_files` are the resolver.
+
+tools/llvm_libc_probe.py lists what static builds need (std's `extern "c"` blocks, `staticlink.STARTUP_STATIC`,
+`COMPILER_EMITTED`) and compares it with an archive or an upstream `entrypoints.txt`; tools/llvm_libc_build.py builds the
+cache (two `runtimes` builds: libc with scudo as its `malloc`, then the compiler-rt builtins against the libc's headers;
+zig's lld and kernel headers; D-455); tools/ci_static.sh is ci.sh's `static` stage; tests/unit/test_static.py (fake libc directories made with clang,
+a `$CC` script that records its arguments) and the cache-gated RealLibcTests are the tests.
+
 ### `charmi0 bindgen` (phase 6b, D-340, D-341)
 
 `charmi0/bindgen/` turns a C header into a Charmi module through libclang; it shares no stage with the compiler
@@ -3190,6 +3237,8 @@ results per function, `charmi0/checkcache.py`, D-446), `obj` and
   at the end of a `check`; the link, `--emit-obj` and `--emit-deps` come
   after and are done again on a hit), the `obj` key, the `@link` libraries,
   the packages' `link_args`, `needs_libm`, the frame sizes, the stack bound,
+  `Result.extern_spans` (each `extern "c"` function's declaring span, which a
+  static build's D012 points at on a hit too, D-455),
   the names of the `test` blocks (a `driver.CachedProgram` stands for the
   `HProgram` of `testrun.run_built`) and the `--emit-deps` list.  A compile
   with an `I001`, `D001`, `D002` or `D003` before the mark, one whose log is
@@ -3458,8 +3507,9 @@ C, std's tests built for macOS and run for aarch64 Linux under qemu, the
 determinism of a macOS build), the `cross` stage of ./ci.sh (every run
 program linked for aarch64 Linux and macOS with `zig cc`, the aarch64 Linux
 ones run under qemu-user), and examples/check.py's cross builds.  Cross
-links use `$CC` (`zig cc -target aarch64-macos`, `zig cc -target
-aarch64-linux-musl -static`) and stub libcrypto / libz.  macOS code has not
+links use `$CC` (`zig cc -target aarch64-macos`, `zig cc -target aarch64-linux-gnu.2.35`, link only: there is no
+aarch64 glibc sysroot to run against) and stub libcrypto / libz; the aarch64 Linux programs that run under qemu are
+the static ones (LLVM-libc, see "Static executables").  macOS code has not
 run on a Mac: tools/target_smoke.sh is the native run of the corpus, the
 examples and std's tests for whoever has one.
 

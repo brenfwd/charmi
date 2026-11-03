@@ -16,6 +16,7 @@ import std.mem
 import std.mem.Allocator
 import std.os
 import std.sys
+import std.sys.raw
 import std.target
 import std.testing
 
@@ -233,7 +234,7 @@ pub const Spawner = pub(package) destructure linear struct {
         }
         let pipes = make_pipes(cmd)
         let r = match pipes {
-            Ok(p) => start(cmd, &p, argv_at, envp),
+            Ok(p) => start(cmd, &p, argv_at, envp, self.envp),
             Err(e) => Err(e),
         }
         if serial {
@@ -416,8 +417,57 @@ unsafe fn redirect(fa: *mut u8, s: Stdio, child_end: i32, fd: i32, null_flags: i
     unsafe { sys.inherit_fd(fa, fd) }
 }
 
+// A static build has no `posix_spawnp` (LLVM-libc lacks it and the `posix_spawnattr_*`
+// family; decisions D-450): std.sys.raw starts the child with `clone` and
+// `execve`, reporting a failure to start through a pipe as `posix_spawnp`
+// does.  The pid.
+fn start_raw(cmd: &Command, p: &Pipes, argv: usize, envp: usize, parent_envp: usize) IoError!i32 {
+    var cwd_buf: [4096]u8 = [0u8] ** 4096
+    var cwd: usize = 0
+    match cmd.cwd {
+        Some(d) => {
+            let c = os.with_cpath(d, &mut cwd_buf)?
+            // SAFETY: reading a pointer's bits is defined.
+            cwd = unsafe { @bit_cast(usize, c) }
+        },
+        None => {},
+    }
+    var kinds: [3]i32 = [raw.KEEP, raw.KEEP, raw.KEEP]
+    var fds: [3]i32 = [0 - 1, 0 - 1, 0 - 1]
+    if p.in_child >= 0 {
+        kinds[0] = raw.DUP
+        fds[0] = p.in_child
+    } else if is_null(cmd.stdin) {
+        kinds[0] = raw.NULL
+    }
+    if p.out_child >= 0 {
+        kinds[1] = raw.DUP
+        fds[1] = p.out_child
+    } else if is_null(cmd.stdout) {
+        kinds[1] = raw.NULL
+    }
+    if p.err_child >= 0 {
+        kinds[2] = raw.DUP
+        fds[2] = p.err_child
+    } else if is_null(cmd.stderr) {
+        kinds[2] = raw.NULL
+    }
+    // SAFETY: `argv` / `envp` are NULL-terminated arrays of C strings that
+    // live until we return; `argv[0]` exists (a `Command` has a program); the
+    // descriptors of `fds` are open pipe ends where `kinds` says DUP.
+    let r = unsafe {
+        let file = @bit_cast(*usize, argv).read()
+        raw.spawn(@bit_cast(*u8, file), argv, envp, parent_envp, cwd, kinds, fds)
+    }
+    if r < 0 { return Err(os.err((0 -% r).truncate(i32))) }
+    Ok(r.truncate(i32))
+}
+
 // posix_spawnp with the file actions and attributes of `cmd`; the pid.
-fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize) IoError!i32 {
+// `parent_envp` is this process's environment, whose `PATH` the program is
+// searched on (`posix_spawnp` reads it with `getenv`).
+fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize, parent_envp: usize) IoError!i32 {
+    comptime if target.is_static() { return start_raw(cmd, p, argv, envp, parent_envp) }
     var fa: [16]u64 = [0u64] ** 16
     var attr: [64]u64 = [0u64] ** 64
     var sigs: [16]u64 = [0u64] ** 16

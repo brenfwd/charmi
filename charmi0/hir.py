@@ -872,7 +872,8 @@ class HIntrinsicCall(HExpr):
     "mem.from_raw_parts" / "mem.from_raw_parts_mut" (``p, n``: a slice,
     lowered to a ``cir.MakeSlice``),
     "heap.process_state" (the address of a zero-initialized private
-    global) and "crypto.secure_zero" (``buf: []mut u8``: a volatile
+    global) and "sys.syscall" (phase 7d, D-450: ``n, a0..a5: usize``, an ``isize`` result:
+    one Linux system call, the kernel's raw value) and "crypto.secure_zero" (``buf: []mut u8``: a volatile
     ``llvm.memset`` of it to 0, phase 6f).  ``type_arg`` is the explicit element / value type (``T``),
     None when there is none.  Lowered to ``cir.Intrinsic``; the interpreter
     has no meaning for them (C008)."""

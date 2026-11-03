@@ -4,9 +4,11 @@ D-383..D-388).
 The supported targets are x86-64 and aarch64 Linux and aarch64 macOS
 (`targets.SUPPORTED`).  Everything here runs on one x86-64 Linux machine:
 LLVM (llvmlite) emits every target, `zig cc -target ...` links them (and
-ships the glibc, musl and macOS SDK headers the probes compile against), and
-an aarch64 Linux executable runs under qemu-user (binfmt_misc or
-`qemu-aarch64`).  A test whose tool is missing is skipped with a printed
+ships the glibc and macOS SDK headers the probes compile against), and
+an aarch64 Linux executable built with `--static` (LLVM-libc, phase 7d,
+decisions D-453; there is no musl target and no aarch64 glibc sysroot here)
+runs under qemu-user (binfmt_misc or `qemu-aarch64`) once `tools/llvm_libc_build.py`
+has filled the cache.  A test whose tool is missing is skipped with a printed
 reason.  Nothing here runs macOS code: that needs a Mac
 (`tools/target_smoke.sh`, D-386).
 
@@ -68,8 +70,8 @@ from tests.run_tests import parse_expectations
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRIPLES = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
 # zig's names of each triple: the C headers / libc to compile and link with.
-ZIG_TARGET = {"x86_64-unknown-linux-gnu": "x86_64-linux-gnu", "aarch64-unknown-linux-gnu": "aarch64-linux-musl",
-              "aarch64-apple-darwin": "aarch64-macos"}
+ZIG_TARGET = {"x86_64-unknown-linux-gnu": "x86_64-linux-gnu", "aarch64-unknown-linux-gnu": "aarch64-linux-gnu.2.35",
+              "aarch64-unknown-linux-llvm": "aarch64-linux-none", "aarch64-apple-darwin": "aarch64-macos"}
 ZIG_HEADERS = {"x86_64-unknown-linux-gnu": "x86_64-linux-gnu", "aarch64-unknown-linux-gnu": "aarch64-linux-gnu",
                "aarch64-apple-darwin": "aarch64-macos"}
 OS_OF = {"x86_64-unknown-linux-gnu": "linux", "aarch64-unknown-linux-gnu": "linux", "aarch64-apple-darwin": "macos"}
@@ -97,14 +99,13 @@ def zig() -> str | None:
 
 
 def zig_cc(triple: str) -> str:
-    """The `$CC` that links for ``triple`` (aarch64 Linux statically
-    against musl: there is no aarch64 glibc sysroot here, D-386)."""
+    """The `$CC` that links for ``triple``: the aarch64 Linux `-gnu` link has
+    no glibc sysroot to run against here (D-386), so it is link-only; the
+    `-llvm` triple is the static build (LLVM-libc, which needs only clang's
+    driver and lld, here zig's)."""
     z = zig()
     assert z is not None
-    cc = z + " cc -target " + ZIG_TARGET[triple]
-    if triple == "aarch64-unknown-linux-gnu":
-        cc += " -static"
-    return cc
+    return z + " cc -target " + ZIG_TARGET[triple]
 
 
 def can_run_aarch64() -> bool:
@@ -113,8 +114,19 @@ def can_run_aarch64() -> bool:
     return shutil.which("qemu-aarch64") is not None
 
 
+def static_libc_aarch64() -> bool:
+    """LLVM-libc for AArch64 is in the cache (`tools/llvm_libc_build.py`)."""
+    from charmi0 import staticlink
+    return staticlink.find_libc("aarch64", None)[0] != ""
+
+
+def can_run_static_aarch64() -> bool:
+    return can_run_aarch64() and static_libc_aarch64()
+
+
 def run_argv(triple: str, exe: str) -> list[str]:
-    if triple == "aarch64-unknown-linux-gnu" and not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
+    if triple.startswith("aarch64") and "linux" in triple and not os.path.exists(
+            "/proc/sys/fs/binfmt_misc/qemu-aarch64"):
         q = shutil.which("qemu-aarch64")
         assert q is not None
         return [q, exe]
@@ -247,8 +259,11 @@ class TripleTests(unittest.TestCase):
         from charmi0 import driver
         old = os.environ.pop("CC", None)
         try:
-            self.assertIn('CC="zig cc -target aarch64-linux-musl -static"',
-                          driver.cross_link_hint("aarch64-unknown-linux-gnu"))
+            hint = driver.cross_link_hint("aarch64-unknown-linux-gnu")
+            self.assertIn('CC="zig cc -target aarch64-linux-gnu.2.35"', hint)
+            self.assertIn("or build static with `--static`", hint)
+            self.assertNotIn("musl", hint)
+            self.assertNotIn('CC="zig cc -target x86_64', hint)
             self.assertIn('CC="zig cc -target aarch64-macos"', driver.cross_link_hint("aarch64-apple-darwin"))
             self.assertEqual(driver.cross_link_hint(targets.host_triple_guess()), "")
             self.assertEqual(driver.cross_link_hint(None), "")
@@ -539,9 +554,14 @@ class HeaderTests(unittest.TestCase):
                     self.assertEqual(head[5], 1)  # little endian
                     machine = int.from_bytes(head[18:20], "little")
                     self.assertEqual(machine, 0x3E if t.startswith("x86_64") else 0xB7)
-                if t == "aarch64-unknown-linux-gnu" and can_run_aarch64():
-                    p = subprocess.run(run_argv(t, exe), capture_output=True, text=True, timeout=60)
-                    self.assertEqual((p.returncode, p.stdout), (0, "hello\n"))
+            if can_run_static_aarch64():
+                # the static AArch64 build (LLVM-libc) is a runnable executable
+                exe = os.path.join(tmp, "hello-static")
+                st = "aarch64-unknown-linux-llvm"
+                r = charmi0(["build", src, "--target", st, "-o", exe], {"CC": zig_cc(st)})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                p = subprocess.run(run_argv(st, exe), capture_output=True, text=True, timeout=60)
+                self.assertEqual((p.returncode, p.stdout), (0, "hello\n"))
 
 
 # -- C header probes --------------------------------------------------------------
@@ -731,6 +751,74 @@ class ProbeTests(unittest.TestCase):
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertIn("wrong", bad.stdout + bad.stderr)
 
+    def test_sys_constants_match_llvm_libc_headers(self):
+        # Phase 7d (decisions D-453): the same constants and layouts, against the
+        # headers of an LLVM-libc install (`<install>/include`, compiled with
+        # `clang --target=ARCH-unknown-linux-llvm -nostdinc -isystem`).  A macro
+        # LLVM-libc does not define is skipped (`#ifdef`), a layout std relies on
+        # in a static build is checked.  Skipped without the cache.
+        from charmi0 import staticlink
+        clang = shutil.which("clang")
+        if clang is None:
+            self.skipTest("no clang")
+        shared = module_constants(os.path.join(REPO, "std", "sys.charmi"))
+        linux = module_constants(os.path.join(REPO, "std", "sys", "linux.charmi"))
+        checked = 0
+        for arch in ("x86_64", "aarch64"):
+            libc, why = staticlink.find_libc(arch, None)
+            if libc == "":
+                print("skip: no " + arch + " LLVM-libc in the cache (" + why + ")", file=sys.stderr)
+                if os.environ.get("CHARMI_CI", "") == "1":
+                    self.fail("no " + arch + " LLVM-libc in the cache; ci.sh's static stage builds it")
+                continue
+            lines: list[str] = []
+            for name, v in shared + linux:
+                if name in NOT_C:
+                    continue
+                expr = SPECIAL["linux"].get(name) or SPECIAL["any"].get(name)
+                cname = C_NAME.get(name, name)
+                if expr is None:
+                    lines.append(f"#ifdef {cname}\n_Static_assert((long long)({cname}) == {v}, \"{name} = {v}\");\n#endif")
+                else:
+                    lines.append(f"_Static_assert({expr.format(v=v)}, \"{name} = {v}\");")
+            for fact in ("sizeof(pthread_attr_t) <= " + str(codegen.ATTR_WORDS * 8), "sizeof(pthread_t) == 8",
+                         "offsetof(struct dirent, d_type) == 18", "offsetof(struct dirent, d_name) == 19",
+                         "sizeof(struct sockaddr_in) == 16", "sizeof(struct sockaddr_in6) == 28",
+                         "offsetof(struct sockaddr_in, sin_port) == 2", "offsetof(struct sockaddr_in6, sin6_addr) == 8",
+                         "sizeof(struct timespec) == 16"):
+                lines.append(f"_Static_assert({fact}, \"{fact}\");")
+            # LLVM-libc's headers have no `struct sockaddr_in` / `sockaddr_in6`
+            # (its <netinet/in.h> holds macros only) and no `struct statx`:
+            # those are the kernel's ABI, checked against the kernel headers
+            # of the install (<linux/in.h>, <linux/in6.h>, <linux/stat.h>) in
+            # a file of their own, as the two sets of headers do not mix.
+            # `struct addrinfo` is not used by a static build (no getaddrinfo,
+            # D-451), so it is not checked (measured 2026-11-03, D-455).
+            kernel_lines = [ln for ln in lines if "sockaddr_in" in ln or "statx" in ln]
+            libc_lines = [ln for ln in lines if ln not in kernel_lines and "addrinfo" not in ln]
+            self.assertGreater(len(kernel_lines), 4)
+            heads = ["<stddef.h>", "<errno.h>", "<fcntl.h>", "<dirent.h>", "<pthread.h>", "<poll.h>", "<signal.h>",
+                     "<sys/mman.h>", "<sys/socket.h>", "<sys/stat.h>", "<sys/wait.h>", "<time.h>", "<unistd.h>",
+                     "<netinet/in.h>", "<netinet/tcp.h>"]
+            kernel_heads = ["<stddef.h>", "<linux/in.h>", "<linux/in6.h>", "<linux/stat.h>"]
+            resource = subprocess.run([clang, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, hs, ls in (("probe", heads, libc_lines), ("kernel", kernel_heads, kernel_lines)):
+                    src = os.path.join(tmp, name + ".c")
+                    with open(src, "w", encoding="utf-8") as f:
+                        for h in hs:
+                            f.write("#if __has_include(" + h + ")\n#include " + h + "\n#endif\n")
+                        f.write("\n".join(ls) + "\n")
+                    r = subprocess.run([clang, "--target=" + arch + "-unknown-linux-llvm", "-nostdinc", "-isystem",
+                                        os.path.join(libc, "include"), "-isystem", resource + "/include", "-c", src,
+                                        "-o", os.path.join(tmp, name + ".o")],
+                                       capture_output=True, text=True, timeout=300)
+                    with self.subTest(arch=arch, part=name):
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                checked += 1
+        if checked == 0:
+            self.skipTest("no LLVM-libc in the cache")
+
     def test_repr_c_layouts_match_c(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "repr.charmi")
@@ -778,23 +866,31 @@ class StdTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
 
-    def test_std_tests_run_on_aarch64_linux(self):
-        if zig() is None or not can_run_aarch64():
-            print("skip: zig or qemu-aarch64 is not installed", file=sys.stderr)
-            self.skipTest("zig or qemu-aarch64 is not installed")
-        if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
-            self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
+    def test_std_tests_build_for_aarch64_linux(self):
+        if zig() is None:
+            print("skip: zig is not installed", file=sys.stderr)
+            self.skipTest("zig is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-unknown-linux-gnu"
             stub = stub_crypto(tmp, t)
-            r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--link-arg", "-L" + stub],
+            r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=1200)
-            failed = re.findall(r"^test (\S+): .* \.\.\. FAILED$", r.stdout, re.M)
-            self.assertRegex(r.stdout, r"test result: .* (\d+) passed")
-            # Only the OpenSSL-backed tests fail (the stub libcrypto does nothing).
-            for m in failed:
-                self.assertTrue(m.startswith("std.crypto"), r.stdout[-4000:])
-            self.assertLessEqual(len(failed), 8)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
+
+    def test_std_tests_run_on_aarch64_linux_static(self):
+        # LLVM-libc, no sysroot: the AArch64 std tests run under qemu (the
+        # OpenSSL-backed modules are left out of a static build, D-452)
+        if zig() is None or not can_run_static_aarch64():
+            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc cache is missing", file=sys.stderr)
+            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc cache is missing")
+        if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
+            self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
+        t = "aarch64-unknown-linux-llvm"
+        r = charmi0(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=1800)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+        self.assertRegex(r.stdout, r"test result: ok\. (\d+) passed")
+        self.assertIn("skipping the OpenSSL-backed modules", r.stderr)
 
     def test_no_hard_coded_page_size(self):
         found: list[str] = []
@@ -970,9 +1066,16 @@ def cross_one_timed(path: str, triple: str, cc: str, run: bool) -> tuple[str, st
     tmp = tempfile.mkdtemp(prefix="charmi-cross-")
     try:
         args: list[str] = []
+        inc: list[str] = []
+        if triple.endswith("-llvm"):
+            # a static build's C sources see LLVM-libc's headers (the `-none`
+            # target of zig cc has none of its own; D-455)
+            from charmi0 import staticlink
+            libc = staticlink.find_libc(triple.split("-")[0], None)[0]
+            inc = ["-isystem", os.path.join(libc, "include")]
         for k, c in enumerate(exp.c_sources):
             obj = os.path.join(tmp, f"c{k}.o")
-            p = subprocess.run(cc.split() + ["-c", "-fPIC", os.path.join(os.path.dirname(path), c), "-o", obj],
+            p = subprocess.run(cc.split() + ["-c", "-fPIC"] + inc + [os.path.join(os.path.dirname(path), c), "-o", obj],
                                capture_output=True, text=True, timeout=300)
             if p.returncode != 0:
                 return ("build", "c-source: " + p.stdout + p.stderr)
@@ -1012,13 +1115,16 @@ class CorpusTests(unittest.TestCase):
         if zig() is None:
             print("skip: zig is not installed (the cross links need `zig cc`)", file=sys.stderr)
             self.skipTest("zig is not installed")
-        run_arm = can_run_aarch64()
+        run_arm = can_run_static_aarch64()
         if not run_arm:
-            print("skip: qemu-aarch64 is not installed: the aarch64 Linux programs are linked, not run",
-                  file=sys.stderr)
+            print("skip: qemu-aarch64 or the AArch64 LLVM-libc cache is missing: the aarch64 Linux programs are "
+                  "linked (-gnu, by zig), not run", file=sys.stderr)
         items: list[tuple[str, str, str, bool]] = []
         for path in corpus_programs():
-            items.append((path, "aarch64-unknown-linux-gnu", zig_cc("aarch64-unknown-linux-gnu"), run_arm))
+            items.append((path, "aarch64-unknown-linux-gnu", zig_cc("aarch64-unknown-linux-gnu"), False))
+            if run_arm:
+                # static (LLVM-libc), run under qemu: the same output as the dynamic x86-64 run
+                items.append((path, "aarch64-unknown-linux-llvm", zig_cc("aarch64-unknown-linux-llvm"), True))
             items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False))
         self.assertGreater(len(items), 400)
         for item, get in cross_results(items):

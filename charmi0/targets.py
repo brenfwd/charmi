@@ -90,10 +90,13 @@ class TargetInfo:
     host's); ``features``: every feature the build may use (the CPU's, the
     ``+`` ones, their implications, minus the ``-`` ones); ``llvm_cpu`` /
     ``llvm_features``: what the target machine gets ("" for the generic
-    CPU; ``+a,-b``)."""
+    CPU; ``+a,-b``); ``static``: a static executable linked against
+    LLVM-libc (``--static``, phase 7d, decisions D-447; the triple's
+    environment is ``llvm``, ``std.target.is_static()``)."""
 
     def __init__(self, triple: str, arch: str, os: str, cpu: str, features: set[str], llvm_cpu: str,
-                 llvm_features: str):
+                 llvm_features: str, static: bool = False):
+        self.static = static
         self.triple = triple
         self.arch = arch
         self.os = os
@@ -108,9 +111,15 @@ class TargetInfo:
 
 # The supported targets (phase 6h, decisions D-383): (arch, OS) pairs and
 # the triple each is usually spelled with.  Windows and x86-64 macOS are not
-# supported in v1; musl Linux builds but is not tested.
+# supported in v1.  Static executables link LLVM-libc, the only static libc
+# (phase 7d, decisions D-447): the `-llvm` environment names them; `-musl`
+# is not a target (D005: "use `--static`").
 SUPPORTED: tuple[tuple[str, str], ...] = (("x86_64", "linux"), ("aarch64", "linux"), ("aarch64", "macos"))
-SUPPORTED_TRIPLES: tuple[str, ...] = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
+SUPPORTED_TRIPLES: tuple[str, ...] = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
+                                      "x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm")
+# The environments a supported triple may carry: none (`x86_64-linux`),
+# `gnu` (dynamic glibc) and, on Linux only, `llvm` (static, LLVM-libc).
+STATIC_ENV = "llvm"
 
 # The minimum macOS version of every darwin build (D-383): LLVM's triple
 # `arm64-apple-macosx11.0.0`, the linker's `-mmacosx-version-min=11.0`.
@@ -196,10 +205,36 @@ def target_supported(triple: str) -> bool:
     std's OS layer (std.sys) supports (D-383; replaces D-222's Linux-only
     rule)."""
     t = parse_triple(triple)
+    if t.env != "" and t.env != "gnu" and not (t.env == STATIC_ENV and t.os == "linux"):
+        return False  # `-musl`, `-android`, ...: no (static builds use `--static`, D-447)
     for a, o in SUPPORTED:
         if t.arch == a and t.os == o:
             return True
     return False
+
+
+def is_static_triple(triple: str) -> bool:
+    """True when ``triple`` names the static environment (``-llvm``)."""
+    return parse_triple(triple).env == STATIC_ENV
+
+
+def static_triple(triple: str) -> str:
+    """The triple of the static build for ``triple``'s architecture
+    (``x86_64-unknown-linux-llvm``; "" when its OS or architecture has no
+    static executables: macOS, Windows, unknown)."""
+    t = parse_triple(triple)
+    if t.arch == "" or t.os != "linux":
+        return ""
+    return t.arch + "-unknown-linux-llvm"
+
+
+def make_static(t: "TargetInfo") -> "TargetInfo | None":
+    """``t`` as a static build (the triple's environment ``llvm``,
+    ``static`` set); None when the target has no static executables."""
+    triple = static_triple(t.triple)
+    if triple == "":
+        return None
+    return TargetInfo(triple, t.arch, t.os, t.cpu, set(t.features), t.llvm_cpu, t.llvm_features, True)
 
 
 def llvm_triple(triple: str) -> str:
@@ -327,7 +362,7 @@ def resolve_target(triple: str | None, cpu: str | None, feature_text: str | None
         # creates the target machine; no CPU or feature applies.
         if cpu or feature_text:
             raise TargetError(f"charmi0 supports the architectures x86_64 and aarch64, not the target `{t}`")
-        return TargetInfo(t, "", os_name, "generic", set(), "", "")
+        return TargetInfo(t, "", os_name, "generic", set(), "", "", is_static_triple(t))
     cpu_name = cpu if cpu else "generic"
     base: list[str] = []
     llvm_cpu = ""
@@ -371,7 +406,7 @@ def resolve_target(triple: str | None, cpu: str | None, feature_text: str | None
                 llvm_extra.append("-" + name)
     # LLVM gets the CPU and the explicit changes; for `generic` with no
     # changes nothing (the default machine).
-    return TargetInfo(t, arch, os_name, cpu_name, features, llvm_cpu, ",".join(llvm_extra))
+    return TargetInfo(t, arch, os_name, cpu_name, features, llvm_cpu, ",".join(llvm_extra), is_static_triple(t))
 
 
 def default_target() -> TargetInfo:

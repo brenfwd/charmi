@@ -1041,7 +1041,7 @@ class KeyTests(unittest.TestCase):
             "opt_level": 2, "debug": True, "target_triple": "aarch64-unknown-linux-gnu", "check_only": True,
             "stdlib": os.path.join(ROOT, "std") + "/", "search_paths": ["x"], "entry_main": False, "main_stack": 4096,
             "tests": True, "test_runner": True, "test_scope": "package", "test_files": ["a.charmi"],
-            "leak_check": True, "package_cache": "/tmp/somewhere", "front_only": True,
+            "leak_check": True, "package_cache": "/tmp/somewhere", "front_only": True, "static": True,
         }
         for name in buildcache.OPTION_KEYED:
             if name in ("manifest", "target_info"):

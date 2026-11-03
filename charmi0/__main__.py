@@ -103,8 +103,8 @@ usage: python -m charmi0 <command> FILE [options]
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
              [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
-             [--leak-check] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]... [--package-cache DIR]
-             [--no-cache]
+             [--leak-check] [--static|--no-static] [--llvm-libc DIR] [--error-format=human|short] [--dump-cir]
+             [--stdlib DIR] [-I DIR]... [--package-cache DIR] [--no-cache]
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
       `x86-64-v3`; --target-features +a,-b adds or removes CPU features;
@@ -150,6 +150,15 @@ commands:
   several FILEs are processed in order (each under a `==> FILE <==` header);
   -o, --emit-llvm=PATH, --emit-deps and --emit-obj need a single FILE
 
+  --static / --no-static (build, run, test; also `[build] static = true` in
+  charmi.toml; the flag wins): a static, non-PIE executable linked against
+  LLVM-libc (full-build mode), the only static libc -- never glibc, no musl
+  target.  The target becomes `<arch>-unknown-linux-llvm` (so does
+  `--target x86_64-unknown-linux-llvm`, which implies --static); x86-64 and
+  AArch64 Linux only.  --llvm-libc DIR (also `[build] llvm-libc = "DIR"`,
+  else $CHARMI0_LLVM_LIBC, else the cache `tools/llvm_libc_build.py` fills):
+  the LLVM-libc install.  A function static builds lack is error D012 at
+  compile time (spec 8.3; docs/std.md "Static builds")
   --link-arg FLAG (build, run, test; repeatable; also --link-arg=FLAG):
   passed to the C compiler that links, after the program's objects and
   before the @link libraries (after charmi.toml's [build] link_args)
@@ -258,6 +267,10 @@ class CliArgs:
         self.main_stack: int | None = None  # --main-stack SIZE (decisions D-131)
         # --leak-check (phase 5f, D-255): None takes `[build] leak_check`.
         self.leak_check: bool | None = None
+        # --static / --no-static (phase 7d, D-447): None takes `[build] static`;
+        # --llvm-libc DIR: the LLVM-libc install of a static build.
+        self.static: bool | None = None
+        self.llvm_libc: str | None = None
         self.help = False
         # `test` (phase 5a, decisions D-216): `--filter TEXT` (repeatable)
         # and `--exact`.
@@ -436,6 +449,18 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.main_stack = parse_main_stack(text)
         elif a == "--leak-check":
             args.leak_check = True
+        elif a == "--static":
+            args.static = True
+        elif a == "--no-static":
+            args.static = False
+        elif a == "--llvm-libc" or a.startswith("--llvm-libc="):
+            if a == "--llvm-libc":
+                args.llvm_libc = take_value(argv, i, a)
+                i += 1
+            else:
+                args.llvm_libc = a[len("--llvm-libc="):]
+            if args.llvm_libc == "":
+                raise UsageError("`--llvm-libc` needs a directory")
         elif a == "--package-cache":
             args.package_cache = take_value(argv, i, a)
             i += 1
@@ -481,6 +506,9 @@ def parse_args(argv: list[str]) -> CliArgs:
     if args.cpu is not None and not args.cpu:
         raise UsageError("`--cpu` needs a CPU name (`generic`, `native`, `x86-64-v3`, ...)")
     resolve_target_args(args)
+    if args.static is False and args.target is not None and targets_static(args.target):
+        raise UsageError(f"`--no-static` contradicts `--target {args.target}`: the `-llvm` environment is the "
+                         "static one")
     if args.stdlib is not None and not args.stdlib:
         raise UsageError("`--stdlib` needs a directory")
     if args.package_cache is not None and not args.package_cache:
@@ -521,6 +549,11 @@ def parse_args(argv: list[str]) -> CliArgs:
         if args.debug:
             raise UsageError("`-g` is not valid with `check`")
     return args
+
+
+def targets_static(triple: str) -> bool:
+    from . import targets
+    return targets.is_static_triple(triple)
 
 
 def check_variants_args(args: CliArgs) -> None:
@@ -645,6 +678,8 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.package_cache = args.package_cache
     opts.target_info = args.target_info
     opts.leak_check = args.leak_check
+    opts.static = args.static
+    opts.llvm_libc = args.llvm_libc
     opts.link_args = list(args.link_args)
     opts.emit_obj_path = args.emit_obj
     opts.use_cache = not args.dump_cir  # --dump-cir needs the CIR itself
@@ -720,6 +755,8 @@ def front_options(args: CliArgs) -> driver.Options:
                           manifest=args.manifest, main_stack=args.main_stack)
     opts.package_cache = args.package_cache
     opts.target_info = args.target_info
+    opts.static = args.static
+    opts.llvm_libc = args.llvm_libc
     opts.link_args = list(args.link_args)
     opts.use_cache = True
     return opts

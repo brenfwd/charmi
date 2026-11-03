@@ -495,17 +495,75 @@ the host).  The differences a program can notice:
   in `[build] link_args`).
 
 Per-OS code of your own is `match target.os` or `comptime if target.is_macos()`
-(std.target, `is_linux` / `is_macos` / `is_windows`, `macos_min`): only the
+(std.target, `is_linux` / `is_macos` / `is_windows`, `is_static`, `macos_min`): only the
 branch the target takes is compiled and checked, so a resource leaked on one
 OS's path is an error when building for that OS.  To build for a Mac from
 Linux, link through `zig cc`:
 
 ```
 CC="zig cc -target aarch64-macos" charmi0 build app.charmi --target aarch64-apple-darwin
-CC="zig cc -target aarch64-linux-musl -static" charmi0 build app.charmi --target aarch64-unknown-linux-gnu
+CC="zig cc -target aarch64-linux-gnu.2.35" charmi0 build app.charmi --target aarch64-unknown-linux-gnu
+charmi0 build app.charmi --static --target aarch64-unknown-linux-gnu   # static (LLVM-libc), below
 charmi0 test std --target aarch64-apple-darwin --no-run   # build std's tests for macOS, run nothing
 ```
 
 macOS builds are checked here at the IR, object and link level and against the
 SDK's headers, but have not yet run on a Mac: `tools/target_smoke.sh` runs the
 test corpus, the examples and std's tests natively (decisions D-386).
+
+## Static builds (phase 7d)
+
+`charmi0 build --static` (or `[build] static = true`, or `--target
+x86_64-unknown-linux-llvm`) makes a static, non-PIE executable linked against
+LLVM-libc built in full-build mode -- the only static libc charmi0 supports: there is no
+musl target and `--static` never means static glibc.  It is for x86-64 and
+AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
+builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmi0/llvm-libc`; about
+two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
+`$CHARMI0_LLVM_LIBC` name another install.  `std.target.is_static()` is a compile-time
+`bool` (`comptime if target.is_static()` folds).
+
+What works, with the same API and results as the dynamic build: files and directories
+(`statx` through raw system calls), pipes, sockets (TCP, UDP, non-blocking),
+`std.event` (epoll, `eventfd`), threads and fibers (the futexes are raw system
+calls), `std.process` (below), `std.time`, `std.math` and `std.crypto.random` /
+`std.crypto.ct` / the hashes.  What differs:
+
+* **Missing C functions are replaced inside std.** LLVM-libc lacks `statx`,
+  `accept4`, `connect`, `listen`, `shutdown`, `getsockopt`, `setsockopt`,
+  `getsockname`, `getpeername`, `eventfd`, `clock_nanosleep`, `syscall`,
+  `posix_spawnp` (with its attribute family) and, on AArch64, `send`, `recv`,
+  `sendto`, `recvfrom`, and `sinh`, `cosh`, `tanh`.  std.sys.raw implements the system calls over the
+  compiler's `sys.syscall` intrinsic (the C convention: `-1` and `errno`),
+  std.math has fdlibm's hyperbolic functions, and `Command.spawn` starts the child
+  with `clone` and `execve` (a `PATH` search in std; a failed `execve` or `chdir`
+  is still an `Err` of the spawn, reported through a close-on-exec pipe).
+* **Name resolution has no NSS.** `net.resolve` handles numeric addresses, then
+  `localhost`, then `/etc/hosts` (parsed in Charmi), then a DNS client over UDP
+  (`std.net.dns`): the `nameserver` lines of `/etc/resolv.conf` (up to three; none:
+  127.0.0.1), A and AAAA queries, at most five one-second waits, no TCP fallback (a
+  truncated answer keeps the addresses that fit), no search list, no `nsswitch.conf`, mDNS or LDAP.
+  A reply counts only when its identifier, its sender and its question (name, type,
+  class) match the query.  `net.resolve_files` / `net.resolve_servers` run the same code
+  in any build.  Where the result can differ from glibc's `getaddrinfo` (D-455): only the
+  full numeric forms are numbers (`127.1`, `1.2.3` and the other `inet_aton` short forms
+  are names, so they go to `/etc/hosts` and DNS), an IPv6 scope (`fe80::1%lo`) is not
+  accepted, `*.localhost` is not special, `localhost` lists `127.0.0.1` before `::1` (no
+  RFC 6724 sorting), and a `/etc/hosts` line is read up to 255 bytes (a name cut there is
+  dropped).
+* **`Command.spawn` searches the parent's `PATH`**, as `posix_spawnp` does (not the `PATH`
+  of `Command.env`; none: `/usr/local/bin:/usr/bin:/bin`), every element of it, with
+  execvpe's rules: a name with a `/` is not searched and its `execve` error is the
+  spawn's (`/etc/passwd/x` is ENOTDIR); a bare name over 255 bytes is ENAMETOOLONG;
+  EACCES from any element wins over ENOENT.
+* **OpenSSL is not linked.** `std.crypto.aes` and `std.crypto.rsa` need `libcrypto`, whose
+  distribution builds are for glibc; importing either in a static build is D012 at the import.
+* **Other threads' stacks are not measured.** The main thread's stack is mapped by the
+  start-up (with a guard, so an overflow is a SIGSEGV); a `@recursive` function on a thread
+  Charmi did not start limits itself 64 KiB below its entry.
+* C code linked in (`--link-arg`) sees LLVM-libc, not glibc: its headers are `<install>/include`, and
+  `fflush(NULL)` crashes there (flush the stream itself).
+* A C function the program declares that LLVM-libc lacks (`dlopen`, `getaddrinfo`) is
+  D012 at compile time, naming the declaration, not a linker error.  `@link("dl")` and
+  `@link("crypto")` are refused the same way; objects given with `--link-arg` are
+  linked as they are and their undefined symbols are checked too.

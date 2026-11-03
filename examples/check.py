@@ -193,7 +193,7 @@ def expected_errors(text):
 # The cross targets (phase 6h): the LLVM triple each `--emit-llvm` names,
 # zig's target, and the executable's first bytes and machine.
 CROSS = [
-    ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-musl -static"),
+    ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-gnu.2.35"),
     ("aarch64-apple-darwin", "arm64-apple-macosx11.0.0", "aarch64-macos"),
 ]
 # Stub C libraries (directory per target), made once by `make_stubs`.
@@ -269,6 +269,49 @@ def check_cross(target_args, cwd):
     return None
 
 
+# The examples also built `--static` (LLVM-libc, phase 7d) when the cache
+# tools/llvm_libc_build.py fills exists.
+STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi")
+
+
+def static_libc_note():
+    """None when LLVM-libc is in the cache; else why the static builds are skipped."""
+    sys.path.insert(0, ROOT)
+    from charmi0 import staticlink
+    libc, why = staticlink.find_libc("x86_64", None)
+    if libc == "":
+        return "no LLVM-libc (" + why + "; `uv run python tools/llvm_libc_build.py`)"
+    return None
+
+
+def check_static(path):
+    """`--static` build of ``path`` (one of STATIC_EXAMPLES): a real static
+    executable that prints what the dynamic one does; None, or what went wrong."""
+    if os.path.basename(path) not in STATIC_EXAMPLES:
+        return None
+    why = static_libc_note()
+    if why is not None:
+        print(f"note: {os.path.basename(path)} not built --static: {why}", flush=True)
+        return None
+    text = open(path).read()
+    want = expected_output(text)
+    with tempfile.TemporaryDirectory(prefix="charmi-example-static-") as tmp:
+        exe = os.path.join(tmp, "prog")
+        comp = compile(["build", path, "--static", "-o", exe], ROOT, TIMEOUT, tmp)
+        if comp.returncode != 0:
+            return f"[--static] exit status {comp.returncode}\n{comp.stdout}{comp.stderr}"
+        if shutil.which("readelf") is not None:
+            hdr = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
+            if "INTERP" in hdr:
+                return "[--static] the executable has a program interpreter"
+        proc = run_like_charmi0_run(comp, exe, ROOT)
+        if proc.returncode != 0:
+            return f"[--static] exit status {proc.returncode}\n{proc.stderr}"
+        if want is not None and proc.stdout != want:
+            return f"[--static] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
+    return None
+
+
 def check_run(path):
     text = open(path).read()
     want = expected_output(text)
@@ -277,6 +320,9 @@ def check_run(path):
         if err is not None:
             return err
     err = check_cross([path], ROOT)
+    if err is not None:
+        return err
+    err = check_static(path)
     if err is not None:
         return err
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:

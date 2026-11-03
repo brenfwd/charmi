@@ -15,6 +15,7 @@
 //      there is C001, spec 8.6).
 
 import std.math.libm
+import std.target
 import std.testing
 
 // -- constants ---------------------------------------------------------------
@@ -350,8 +351,82 @@ pub fn atan_f32(x: f32) f32 {
     unsafe { libm.atanf(x) }
 }
 
+// The hyperbolic functions of a static build (phase 7d, decisions D-450):
+// LLVM-libc has the `f32` ones but not `sinh`, `cosh`, `tanh`.  These are
+// fdlibm's algorithms (e_sinh.c, e_cosh.c, s_tanh.c) over `exp` and `expm1`,
+// the thresholds as floating-point comparisons; they are used in every
+// static build and tested against libm's in the dynamic one.
+const SINH_TINY: f64 = 3.725290298461914e-9  // 2^-28
+const TANH_TINY: f64 = 2.7755575615628914e-17  // 2^-55
+const HYP_SMALL: f64 = 22.0
+const HYP_LARGE: f64 = 709.782712893384  // log(DBL_MAX)
+const COSH_HALF_LN2: f64 = 0.34657359027997264
+
+// Each one calls a libm function (`expm1`) before any early return, so
+// compile-time code that calls it is C001 on every input, as `sinh` itself
+// is in a dynamic build (spec 8.6, D-271; D-455): the price is one `expm1`
+// the large-argument paths do not need.
+fn sinh_native(x: f64) f64 {
+    let ax = abs(x)
+    let t = expm1(ax)
+    if is_nan(x) or is_inf(x) { return x }
+    var h = 0.5
+    if x < 0.0 { h = -0.5 }
+    if ax < HYP_SMALL {
+        if ax < SINH_TINY { return x }
+        if ax < 1.0 { return h * (2.0 * t - t * t / (t + 1.0)) }
+        return h * (t + t / (t + 1.0))
+    }
+    if ax < HYP_LARGE { return h * exp(ax) }
+    // exp(ax) would overflow: exp(ax / 2) squared overflows exactly when
+    // the result does.
+    let w = exp(0.5 * ax)
+    h * w * w
+}
+
+fn cosh_native(x: f64) f64 {
+    let ax = abs(x)
+    let t = expm1(ax)
+    if is_nan(x) { return x }
+    if ax < COSH_HALF_LN2 {
+        let w = 1.0 + t
+        if ax < TANH_TINY { return w }
+        return 1.0 + (t * t) / (w + w)
+    }
+    if ax < HYP_SMALL {
+        let e = exp(ax)
+        return 0.5 * e + 0.5 / e
+    }
+    if ax < HYP_LARGE { return 0.5 * exp(ax) }
+    let w = exp(0.5 * ax)
+    0.5 * w * w
+}
+
+fn tanh_native(x: f64) f64 {
+    let ax = abs(x)
+    let small = expm1(-2.0 * ax)  // the |x| < 1 path's
+    if is_nan(x) { return x }
+    if is_inf(x) {
+        if x > 0.0 { return 1.0 }
+        return -1.0
+    }
+    var z = 1.0
+    if ax < HYP_SMALL {
+        if ax < TANH_TINY { return x * (1.0 + x) }
+        if ax >= 1.0 {
+            let t = expm1(2.0 * ax)
+            z = 1.0 - 2.0 / (t + 2.0)
+        } else {
+            z = -small / (small + 2.0)
+        }
+    }
+    if x >= 0.0 { return z }
+    -z
+}
+
 /// `sinh` over `f64`.
 pub fn sinh(x: f64) f64 {
+    comptime if target.is_static() { return sinh_native(x) }
     // SAFETY: libm is total on every input (NaN or infinity in gives NaN or
     // infinity out) and touches only thread-local `errno`.
     unsafe { libm.sinh(x) }
@@ -366,6 +441,7 @@ pub fn sinh_f32(x: f32) f32 {
 
 /// `cosh` over `f64`.
 pub fn cosh(x: f64) f64 {
+    comptime if target.is_static() { return cosh_native(x) }
     // SAFETY: libm is total on every input (NaN or infinity in gives NaN or
     // infinity out) and touches only thread-local `errno`.
     unsafe { libm.cosh(x) }
@@ -380,6 +456,7 @@ pub fn cosh_f32(x: f32) f32 {
 
 /// `tanh` over `f64`.
 pub fn tanh(x: f64) f64 {
+    comptime if target.is_static() { return tanh_native(x) }
     // SAFETY: libm is total on every input (NaN or infinity in gives NaN or
     // infinity out) and touches only thread-local `errno`.
     unsafe { libm.tanh(x) }
@@ -498,6 +575,65 @@ test "transcendental functions" {
     )?
     testing.expect(near(sinh(1.0), 1.1752011936438014) and near(cosh(1.0), 1.5430806348152437))?
     testing.expect(sin_f32(0.0) == 0.0 and sqrt_f32(4.0) == 2.0)?
+}
+
+// The values the C library gives, to within 4 ulp (relative 1e-15; the
+// native versions are fdlibm's, whose error is under 1 ulp).
+fn close(a: f64, b: f64) bool {
+    if is_nan(a) or is_nan(b) { return is_nan(a) and is_nan(b) }
+    if a == b { return true }
+    if is_inf(a) or is_inf(b) { return false }
+    abs(a - b) <= 1.0e-15 * abs(b)
+}
+
+test "the native hyperbolic functions agree with libm" {
+    let xs: [24]f64 = [
+        0.0,
+        -0.0,
+        1.0e-10,
+        -3.0e-9,
+        1.0e-5,
+        0.1,
+        0.3,
+        -0.34,
+        0.5,
+        -0.9999,
+        1.0,
+        -1.5,
+        2.0,
+        5.5,
+        -10.0,
+        21.9,
+        22.0,
+        30.0,
+        -100.0,
+        709.0,
+        709.8,
+        710.4,
+        711.0,
+        1000.0,
+    ]
+    // (a static build has no libm `sinh`, `cosh`, `tanh` to compare with)
+    comptime if not target.is_static() {
+        var k: usize = 0
+        while k < 24 {
+            let x = xs[k]
+            // SAFETY: libm is total on every input.
+            unsafe {
+                testing.expect(close(sinh_native(x), libm.sinh(x)))?
+                testing.expect(close(cosh_native(x), libm.cosh(x)))?
+                testing.expect(close(tanh_native(x), libm.tanh(x)))?
+            }
+            k += 1
+        }
+    }
+    testing.expect(
+        is_nan(sinh_native(f64.NAN)) and
+            is_nan(cosh_native(f64.NAN)) and
+            is_nan(tanh_native(f64.NAN)),
+    )?
+    testing.expect(sinh_native(f64.INF) == f64.INF and cosh_native(0.0 - f64.INF) == f64.INF)?
+    testing.expect(tanh_native(f64.INF) == 1.0 and tanh_native(0.0 - f64.INF) == 0.0 - 1.0)?
 }
 
 test "every constant coerces to the correctly rounded f32" {

@@ -275,7 +275,7 @@ Comparisons return a mask, so `a == b` has type `Vector(N, bool)`. A mask used a
 
 **Comptime.** Every vector operation evaluates at compile time, lane by lane, using the scalar rules: an `f32` lane is rounded as an `f32`, and the float functions are exact (decisions D-270). A `const` vector is therefore identical to the same computation at run time, at every optimization level and on every target, except for the payload and sign of a NaN, which D-270 leaves unspecified. The only run-time-only operation is CPU feature detection, `std.arch.cpu_has` (`C008` at compile time). Calling a `@target_features` function at compile time needs no `unsafe`; turning one into a fn value does, because the value can reach run-time code.
 
-**Target-specific code.** `std.target` describes the build target at compile time. `target.arch` and `target.os` are the soft built-in enums `TargetArch { X86_64, Aarch64 }` and `TargetOs { Linux, Macos, Windows }` (there are no `@target_arch()` / `@target_os()` builtins: std.target is the one query, with `is_linux()`, `is_macos()`, `is_windows()` and `macos_min`, decisions D-385); like every enum they have no `==` (decisions D-078) and are tested with `match`, which folds at compile time. `target.cpu` is the CPU name, and `target.has_feature(comptime name)` tests a feature, counting implied ones (`avx2` implies `avx`, `sse4.2`, `ssse3`, ...). A feature name that no supported architecture knows is a compile error. A name that only another architecture knows is not: `has_feature` is `false` for it and `std.arch.cpu_has(comptime name)` is the constant `false`. The target CPU and its features come from `--target`, `--cpu NAME` and `--target-features +a,-b` (8.3). They are resolved once, before checking starts, so the type checker, the comptime interpreter and LLVM always agree.
+**Target-specific code.** `std.target` describes the build target at compile time. `target.arch` and `target.os` are the soft built-in enums `TargetArch { X86_64, Aarch64 }` and `TargetOs { Linux, Macos, Windows }` (there are no `@target_arch()` / `@target_os()` builtins: std.target is the one query, with `is_linux()`, `is_macos()`, `is_windows()`, `is_static()` and `macos_min`, decisions D-385, D-447); like every enum they have no `==` (decisions D-078) and are tested with `match`, which folds at compile time. `target.cpu` is the CPU name, and `target.has_feature(comptime name)` tests a feature, counting implied ones (`avx2` implies `avx`, `sse4.2`, `ssse3`, ...). A feature name that no supported architecture knows is a compile error. A name that only another architecture knows is not: `has_feature` is `false` for it and `std.arch.cpu_has(comptime name)` is the constant `false`. The target CPU and its features come from `--target`, `--cpu NAME` and `--target-features +a,-b` (8.3). They are resolved once, before checking starts, so the type checker, the comptime interpreter and LLVM always agree.
 
 `std.arch.x86` and `std.arch.aarch64` declare target intrinsics such as `pshufb` and `crc32c` for x86-64, and `tbl1` and `crc32` for AArch64. Each declaration names the features it needs with `@target_features`, and calling it from code compiled without those features is a compile error. On a function with a body, generic or not, `@target_features("avx2")` compiles that function with extra features (LLVM's `"target-features"` attribute); it is not allowed on `extern` functions, other `@intrinsic` declarations, closures (a closure written in such a function is compiled without its features) or `main` (the start-up calls it without a check). A generic function instantiated from such a body gets its own instance with the same features, so the AVX2 `sum_lanes(8, ..)` below uses AVX2 even at `-O0`. Running an instruction the CPU lacks faults, so calling a `@target_features` function from code without the features requires `unsafe`, after a run-time check with `cpu_has`. Turning one into a fn value requires `unsafe` too, even in a function with the same features, and a call through that value is then an ordinary call; so does making a `dyn` view of a type with such a method, which puts the method in the view's function table. Code under `comptime if target.has_feature(..)` needs no check, because the whole build already assumes the feature. A `@target_features` function that names another architecture's feature is type-checked but not emitted. An `if` whose condition is such a constant-`false` `cpu_has` emits only its `else` side, and a call to that function anywhere else is the missing-feature error, so the example below builds, and gives the same answer, for both architectures. Referring to an intrinsic of another architecture is an error only in a `comptime if` branch that is taken.
 
@@ -692,7 +692,7 @@ extern "c" {
 | `std.hash` | SipHash, FxHash, CRC32, SHA-1, SHA-256, MD5 |
 | `std.simd` | helpers over `Vector(N, T)` (3.6), each written with vectors and a scalar tail: `sum_wrapping` (integers) and `sum` (floats, in order), `min` / `max` (`?T`, `None` for an empty slice), `find`, `count`, and `eql` over slices |
 | `std.arch` | `cpu_has(comptime feature)` run-time CPU detection, read once at start-up (`cpuid` on x86-64, `getauxval` on Linux AArch64, `sysctlbyname("hw.optional.*")` on macOS AArch64); `std.arch.x86` and `std.arch.aarch64` target intrinsics (`pshufb`, `crc32c`, `tbl1`, `crc32`, ...), each requiring its target feature (3.6) |
-| `std.target` | the build target at compile time: `arch` (`TargetArch`), `os` (`TargetOs`), `cpu`, `has_feature(name)` (3.6), `is_x86_64()` / `is_aarch64()`, `is_linux()` / `is_macos()` / `is_windows()`, `macos_min` |
+| `std.target` | the build target at compile time: `arch` (`TargetArch`), `os` (`TargetOs`), `cpu`, `has_feature(name)` (3.6), `is_x86_64()` / `is_aarch64()`, `is_linux()` / `is_macos()` / `is_windows()`, `is_static()` (8.3), `macos_min` |
 | `std.hint` | `likely`, `unlikely`, `prefetch`; `assume` and `unreachable` (unsafe) (3.6) |
 | `std.crypto` | AES-128-CFB8, AES-256-GCM (AEAD), RSA-1024 PKCS#1 v1.5 (via FFI to OpenSSL acceptable in v1), secure random, constant-time comparison |
 | `std.compress` | zlib inflate/deflate (pure Charmi or FFI to zlib) |
@@ -766,6 +766,8 @@ A package sees its own source roots unprefixed, its direct dependencies by name,
 
 **Leak check.** `charmi0 build|run --leak-check`, or `[build] leak_check = true` in `charmi.toml` (the flag wins): after `main` returns `Ok` the start-up checks that the process allocator has zero live allocations, otherwise it prints `error: N allocations (B bytes) still live at exit` and exits 1; `process.exit` skips the check (decisions D-255).
 
+**Static executables.** `charmi0 build|run|test --static`, or `[build] static = true` in `charmi.toml` (the flag wins; `--no-static` turns it off), links the program statically against LLVM-libc built in full-build mode (8.3). `--llvm-libc DIR` or `[build] llvm-libc = "DIR"` (relative to `charmi.toml`) names the LLVM-libc install, else `$CHARMI0_LLVM_LIBC`, else the cache `tools/llvm_libc_build.py` fills; a build setting is not an environment-variable search path in the sense above: it never changes what a compile reports, only whether the link finds its libc.
+
 ## 8. Compiler architecture and LLVM lowering
 
 The bootstrap compiler `charmi0` (Python 3.12 + `llvmlite`) and the self-hosted compiler `charmc` (Charmi, LLVM-C via FFI) share one architecture, so porting is mechanical.
@@ -818,6 +820,7 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 - `@recursive` functions get a prologue comparing the stack pointer to a thread-local limit, returning `error.StackExhausted`.
 - Debug info (DWARF) from checkpoint 2 onward: `DICompileUnit`, line tables, local variables.
 - Target triple from host by default; `--target` flag. The target CPU is generic by default, so a binary runs on every machine of its architecture. `--cpu NAME` (`generic`, `native`, or an LLVM CPU name such as `x86-64-v3`) and `--target-features +a,-b` change it, and the result is visible to `std.target` (3.6). `native` is resolved to a concrete CPU and feature list when the build starts, so its output depends on the build host, unlike the default. Optimization levels `-O0` (default during development), `-O2`, `-Os`.
+- **Static executables** (`--static`, `[build] static`, or a `--target` whose environment is `llvm`, e.g. `x86_64-unknown-linux-llvm`): a non-PIE, statically linked executable for x86-64 or AArch64 Linux, linked with `-static -nostdlib -nostartfiles` against LLVM-libc (full-build mode; `crt1.o`, `libc.a`, the compiler-rt builtins; no `-pthread`, no `-z now`: there is no dynamic loader). LLVM-libc is the only static libc: there is no musl target (`-musl` is `D005`, help "use `--static`") and `--static` never links glibc statically; macOS and Windows have no static executables (`D012`). `std.target.is_static()` is a compile-time `bool`. What differs from a dynamic build, all in std: the C functions LLVM-libc lacks are replaced by raw system calls (the `sys.syscall` intrinsic) and Charmi code; `net.resolve` handles numeric addresses, `localhost`, `/etc/hosts` and DNS over UDP, with no name-service switch; OpenSSL-backed `std.crypto.aes` / `std.crypto.rsa` are `D012` at the import; the start-up maps the main thread's stack itself and gives it to the new thread, instead of measuring it. A C function the program uses that LLVM-libc lacks is `D012` at compile time, naming its declaration. The libc comes from a pinned LLVM release (22.1.x, sha256-checked source), so a static executable's bytes depend on that cache entry's `VERSION` as well as on the flags (8.6).
 - `Vector(N, T)` is `<N x T>` (masks `<N x i1>`). Lane operations are LLVM vector instructions, and the vector methods (3.6) are the matching `llvm.*` vector intrinsics; no fast-math flags are ever set. A `@target_features` function, and every generic instance made from it, carries a `"target-features"` attribute holding the build's features plus its own. `std.hint.unreachable` lowers to a plain `unreachable`. std does not use `assume` or `unreachable`, the trap audit of optimized code skips programs that do, and at `-O0` the audit checks that every other `unreachable` follows a call that never returns.
 
 ### 8.4 charmi0 repository layout
@@ -830,11 +833,13 @@ charmi/
     sema.py  types.py  comptime.py  macros.py
     cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
     codegen.py  driver.py  diagnostics.py  project.py  deps.py
+    staticlink.py              # --static: the LLVM-libc directory, the link command, the ELF/ar readers (8.3)
     buildcache.py  inputs.py   # the build cache (8.7) and the log of the files a compile read
     checkcache.py              # the build cache's `check` namespace: the CIR checkers per function (8.7)
     fmt/              # the formatter, charmi0 fmt (syntax only: lexer + parser)
     bindgen/          # charmi0 bindgen: C headers to Charmi bindings through libclang
   std/                # standard library in Charmi
+  tools/              # llvm_libc_build.py (the LLVM-libc cache for --static), llvm_libc_probe.py, ci_static.sh, target_smoke.sh
   rt/                 # tiny C shim only if needed (entry point, syscalls), later replaced
   tests/
     run/              # *.charmi with // expect-output: blocks
@@ -858,6 +863,8 @@ Warnings have a code too and render as `warning[CODE]`; they never fail a build 
 4. **Stage 2:** `charmc1` builds `charmc` → `charmc2`.
 5. **Stage 3:** `charmc2` builds `charmc` → `charmc3`. Require `charmc2` and `charmc3` to be bit-identical (deterministic output: sorted symbol emission, no timestamps, stable hashing).
 6. Once stable, `charmi0` is frozen; new language features land in `charmc` only, and `charmi0` is kept able to build the latest release of `charmc` used as a bootstrap seed (or a checked-in older `charmc` LLVM IR / C-free bootstrap tarball replaces it).
+
+Deterministic output means a build's bytes depend only on its sources, embedded files and flags. A static executable (8.3) also contains the LLVM-libc it links, so its bytes depend on that libc's cache entry as well: its `VERSION` names the pinned LLVM release and the build recipe, and the same entry gives the same executable.
 
 ### 8.7 Build cache
 
@@ -1262,6 +1269,7 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 - [x] `charmi0 audit`: lists every `unsafe` block and macro-generated `unsafe`, and the FFI surface, by package, as text or JSON, with an `[audit]` allow list for `--deny-unsafe` and `--require-safety` (slice 7b: docs/checklists/phase7b-audit.md, decisions D-430..).
 - [x] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.
 - [x] Incremental compilation cache keyed on module hashes.
+- [x] Static executables via LLVM-libc: `--static` / `[build] static`, the only static libc (no musl target, never static glibc); std replaces the C functions LLVM-libc lacks (slice 7d: docs/checklists/phase7d-static-llvm-libc.md, decisions D-447..D-455).
 
 ### Phase 8: Self-hosting
 

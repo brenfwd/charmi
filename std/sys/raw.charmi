@@ -1,0 +1,1179 @@
+// std.sys.raw: Linux system calls without the C library (phase 7d,
+// decisions D-450).  A static build links LLVM-libc, which lacks a few
+// functions std uses (`statx`, `accept4`, `connect`, `listen`, `shutdown`,
+// `getsockopt`, `setsockopt`, `getsockname`, `getpeername`, `eventfd`,
+// `clock_nanosleep`, `syscall`, `posix_spawnp`, and on AArch64 also `send`,
+// `recv`, `sendto`, `recvfrom`).  This module implements them over the
+// compiler's `sys.syscall` intrinsic (x86-64 `syscall`, AArch64 `svc #0`)
+// with the C convention: the result, or -1 with `errno` set.  std.sys.linux
+// and std.sys select between these and the C library's with `comptime if
+// target.is_static()`, so a dynamic build references none of them; they work
+// in a dynamic build too, which is how the tests below check them against
+// the C library.
+//
+// The `errno` of the C library is also here (`errno` / `set_errno`): glibc's
+// `__errno_location`, LLVM-libc's `__llvm_libc_errno`.  Every item is
+// `pub(package)`.
+
+import std.target
+import std.testing
+
+// The kernel's own system call: the number and six arguments, the raw result
+// (a value in -4095..-1 is a negated errno).
+// SAFETY: the caller passes a valid call number and arguments
+@intrinsic("sys.syscall")
+pub(package) unsafe fn syscall6(
+    n: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) isize
+
+extern "c" {
+    @stack_hint(2048)
+    fn __errno_location() *mut i32
+    @stack_hint(2048)
+    fn __llvm_libc_errno() *mut i32
+}
+
+/// The calling thread's `errno`.
+pub(package) fn errno() i32 {
+    comptime if target.is_static() {
+        // SAFETY: returns the calling thread's errno slot, valid for the
+        // thread's lifetime.
+        return unsafe { __llvm_libc_errno().read() }
+    }
+    // SAFETY: as above.
+    unsafe { __errno_location().read() }
+}
+
+/// Sets the calling thread's `errno`.
+pub(package) fn set_errno(v: i32) void {
+    comptime if target.is_static() {
+        // SAFETY: as in `errno`.
+        unsafe { __llvm_libc_errno().write(v) }
+        return
+    }
+    // SAFETY: as in `errno`.
+    unsafe { __errno_location().write(v) }
+}
+
+// -- call numbers (x86-64, AArch64) -------------------------------------------
+
+fn nr(x86: usize, arm: usize) usize {
+    if target.is_x86_64() { return x86 }
+    arm
+}
+
+pub(package) fn nr_futex() usize { nr(202, 98) }
+fn nr_statx() usize { nr(332, 291) }
+fn nr_eventfd2() usize { nr(290, 19) }
+fn nr_clock_nanosleep() usize { nr(230, 115) }
+fn nr_connect() usize { nr(42, 203) }
+fn nr_listen() usize { nr(50, 201) }
+fn nr_accept4() usize { nr(288, 242) }
+fn nr_shutdown() usize { nr(48, 210) }
+fn nr_getsockname() usize { nr(51, 204) }
+fn nr_getpeername() usize { nr(52, 205) }
+fn nr_sendto() usize { nr(44, 206) }
+fn nr_recvfrom() usize { nr(45, 207) }
+fn nr_setsockopt() usize { nr(54, 208) }
+fn nr_getsockopt() usize { nr(55, 209) }
+fn nr_clone() usize { nr(56, 220) }
+fn nr_execve() usize { nr(59, 221) }
+fn nr_chdir() usize { nr(80, 49) }
+fn nr_dup3() usize { nr(292, 24) }
+fn nr_fcntl() usize { nr(72, 25) }
+fn nr_openat() usize { nr(257, 56) }
+fn nr_close() usize { nr(3, 57) }
+fn nr_read() usize { nr(0, 63) }
+fn nr_write() usize { nr(1, 64) }
+fn nr_exit_group() usize { nr(231, 94) }
+fn nr_rt_sigaction() usize { nr(13, 134) }
+fn nr_wait4() usize { nr(61, 260) }
+
+const SIGCHLD: usize = 17
+const SIGPIPE: usize = 13
+const AT_FDCWD_BITS: usize = 18446744073709551516  // -100
+const F_DUPFD_CLOEXEC: usize = 1030
+const ENOENT: i32 = 2
+const EINTR: i32 = 4
+const EACCES: i32 = 13
+const ENOTDIR: i32 = 20
+const ENAMETOOLONG: i32 = 36
+const E2BIG: i32 = 7
+
+fn word(x: isize) usize {
+    // SAFETY: reading a number's bits is defined.
+    unsafe { @bit_cast(usize, x) }
+}
+
+fn ptr_bits(p: *u8) usize {
+    // SAFETY: reading a pointer's bits is defined.
+    unsafe { @bit_cast(usize, p) }
+}
+
+fn mut_bits(p: *mut u8) usize {
+    // SAFETY: reading a pointer's bits is defined.
+    unsafe { @bit_cast(usize, p) }
+}
+
+fn fd_bits(fd: i32) usize { word(fd as isize) }
+
+// The C convention: a result in -4095..-1 is -1 with errno set.
+fn finish(r: isize) isize {
+    if r < 0 and r > 0 - 4096 {
+        set_errno((0 -% r).truncate(i32))
+        return 0 - 1
+    }
+    r
+}
+
+fn finish32(r: isize) i32 { finish(r).truncate(i32) }
+
+/// `statx(2)`: 0 or -1 with errno.
+// SAFETY: `path` is a NUL-terminated string, `buf` 256 writable bytes
+pub(package) unsafe fn statx(dirfd: i32, path: *u8, flags: i32, mask: u32, buf: *mut u8) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish32(
+            syscall6(
+                nr_statx(),
+                fd_bits(dirfd),
+                ptr_bits(path),
+                fd_bits(flags),
+                mask as usize,
+                mut_bits(buf),
+                0,
+            ),
+        )
+    }
+}
+
+/// `eventfd2(2)` (the C `eventfd`): the descriptor or -1 with errno.
+pub(package) fn eventfd(initval: u32, flags: i32) i32 {
+    // SAFETY: eventfd2 takes no pointers.
+    unsafe { finish32(syscall6(nr_eventfd2(), initval as usize, fd_bits(flags), 0, 0, 0, 0)) }
+}
+
+/// `clock_nanosleep(2)`: 0, or the error number itself (not -1; glibc's
+/// convention too).
+// SAFETY: `req` is a valid timespec, `rem` a writable one or null
+pub(package) unsafe fn clock_nanosleep(clock: i32, flags: i32, req: *i64, rem: *mut i64) i32 {
+    // SAFETY: the caller's guarantee.
+    let r = unsafe {
+        syscall6(
+            nr_clock_nanosleep(),
+            fd_bits(clock),
+            fd_bits(flags),
+            // SAFETY: reading a pointer's bits is defined.
+            @bit_cast(usize, req),
+            // SAFETY: as above.
+            @bit_cast(usize, rem),
+            0,
+            0,
+        )
+    }
+    if r < 0 and r > 0 - 4096 { return (0 -% r).truncate(i32) }
+    0
+}
+
+/// `connect(2)`.
+// SAFETY: `addr` points to `len` readable bytes
+pub(package) unsafe fn connect(fd: i32, addr: *u8, len: u32) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe { finish32(syscall6(nr_connect(), fd_bits(fd), ptr_bits(addr), len as usize, 0, 0, 0)) }
+}
+
+/// `listen(2)`.
+pub(package) fn listen(fd: i32, backlog: i32) i32 {
+    // SAFETY: listen takes no pointers.
+    unsafe { finish32(syscall6(nr_listen(), fd_bits(fd), fd_bits(backlog), 0, 0, 0, 0)) }
+}
+
+/// `accept4(2)`.
+// SAFETY: `addr` / `len` are a writable socket-address buffer and its size, or both null
+pub(package) unsafe fn accept4(fd: i32, addr: *mut u8, len: *mut u32, flags: i32) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish32(
+            syscall6(
+                nr_accept4(),
+                fd_bits(fd),
+                mut_bits(addr),
+                // SAFETY: reading a pointer's bits is defined.
+                @bit_cast(usize, len),
+                fd_bits(flags),
+                0,
+                0,
+            ),
+        )
+    }
+}
+
+/// `shutdown(2)`.
+pub(package) fn shutdown(fd: i32, how: i32) i32 {
+    // SAFETY: shutdown takes no pointers.
+    unsafe { finish32(syscall6(nr_shutdown(), fd_bits(fd), fd_bits(how), 0, 0, 0, 0)) }
+}
+
+/// `getsockname(2)`.
+// SAFETY: `addr` / `len` are a writable socket-address buffer and its size
+pub(package) unsafe fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish32(
+            syscall6(
+                nr_getsockname(),
+                fd_bits(fd),
+                mut_bits(addr),
+                // SAFETY: reading a pointer's bits is defined.
+                @bit_cast(usize, len),
+                0,
+                0,
+                0,
+            ),
+        )
+    }
+}
+
+/// `getpeername(2)`.
+// SAFETY: as for `getsockname`
+pub(package) unsafe fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish32(
+            syscall6(
+                nr_getpeername(),
+                fd_bits(fd),
+                mut_bits(addr),
+                // SAFETY: reading a pointer's bits is defined.
+                @bit_cast(usize, len),
+                0,
+                0,
+                0,
+            ),
+        )
+    }
+}
+
+/// `setsockopt(2)`.
+// SAFETY: `val` points to `len` readable bytes
+pub(package) unsafe fn setsockopt(fd: i32, level: i32, name: i32, val: *u8, len: u32) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish32(
+            syscall6(
+                nr_setsockopt(),
+                fd_bits(fd),
+                fd_bits(level),
+                fd_bits(name),
+                ptr_bits(val),
+                len as usize,
+                0,
+            ),
+        )
+    }
+}
+
+/// `getsockopt(2)`.
+// SAFETY: `val` / `len` are a writable buffer and its size
+pub(package) unsafe fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) i32 {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish32(
+            syscall6(
+                nr_getsockopt(),
+                fd_bits(fd),
+                fd_bits(level),
+                fd_bits(name),
+                mut_bits(val),
+                // SAFETY: reading a pointer's bits is defined.
+                @bit_cast(usize, len),
+                0,
+            ),
+        )
+    }
+}
+
+/// `sendto(2)`.
+// SAFETY: `buf` points to `n` readable bytes, `addr` to `len` (or is null with len 0)
+pub(package) unsafe fn sendto(fd: i32, buf: *u8, n: usize, flags: i32, addr: *u8, len: u32) isize {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish(
+            syscall6(
+                nr_sendto(),
+                fd_bits(fd),
+                ptr_bits(buf),
+                n,
+                fd_bits(flags),
+                ptr_bits(addr),
+                len as usize,
+            ),
+        )
+    }
+}
+
+/// `send(2)`: `sendto` without an address.
+// SAFETY: `buf` points to `n` readable bytes
+pub(package) unsafe fn send(fd: i32, buf: *u8, n: usize, flags: i32) isize {
+    // SAFETY: the caller's guarantee.
+    unsafe { finish(syscall6(nr_sendto(), fd_bits(fd), ptr_bits(buf), n, fd_bits(flags), 0, 0)) }
+}
+
+/// `recvfrom(2)`.
+// SAFETY: `buf` points to `n` writable bytes, `addr` / `len` a socket-address buffer (or both null)
+pub(package) unsafe fn recvfrom(
+    fd: i32,
+    buf: *mut u8,
+    n: usize,
+    flags: i32,
+    addr: *mut u8,
+    len: *mut u32,
+) isize {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        finish(
+            syscall6(
+                nr_recvfrom(),
+                fd_bits(fd),
+                mut_bits(buf),
+                n,
+                fd_bits(flags),
+                mut_bits(addr),
+                // SAFETY: reading a pointer's bits is defined.
+                @bit_cast(usize, len),
+            ),
+        )
+    }
+}
+
+/// `recv(2)`: `recvfrom` without an address.
+// SAFETY: `buf` points to `n` writable bytes
+pub(package) unsafe fn recv(fd: i32, buf: *mut u8, n: usize, flags: i32) isize {
+    // SAFETY: the caller's guarantee.
+    unsafe { finish(syscall6(nr_recvfrom(), fd_bits(fd), mut_bits(buf), n, fd_bits(flags), 0, 0)) }
+}
+
+// -- starting a process ---------------------------------------------------------
+
+/// How a child's standard stream is set up: left as it is, a copy of a
+/// descriptor of ours, or `/dev/null`.
+pub(package) const KEEP: i32 = 0
+pub(package) const DUP: i32 = 1
+pub(package) const NULL: i32 = 2
+
+// Room for one `PATH` candidate (directory + "/" + file + NUL); a longer
+// one is skipped like a directory without the file.
+const CAND_BYTES: usize = 8192
+// The longest file name searched on `PATH` (NAME_MAX), and the longest path.
+const NAME_MAX: usize = 255
+const PATH_MAX: usize = 4095
+const ESTALE: i32 = 116
+const ENODEV: i32 = 19
+const ETIMEDOUT: i32 = 110
+
+// SAFETY: `s` is a NUL-terminated string
+unsafe fn c_len(s: *u8) usize {
+    var n: usize = 0
+    // SAFETY: the caller's guarantee: the bytes up to the NUL are readable.
+    while unsafe { s.add(n).read() } != 0 { n = n +% 1 }
+    n
+}
+
+// Appends the NUL-terminated candidate `dir` ("dlen" bytes at `d`, empty means
+// ".") + "/" + `file`, or just `file` when `d` is 0, to `buf` at `at`;
+// the start and the new end, None when it does not fit.
+// SAFETY: `d` has `dlen` readable bytes (or is 0), `file` is a NUL-terminated
+// string, `buf` has CAND_BYTES writable bytes
+unsafe fn push_candidate(buf: *mut u8, at: usize, d: usize, dlen: usize, file: *u8) ?(
+    usize,
+    usize,
+) {
+    // SAFETY: the caller's guarantee.
+    let flen = unsafe { c_len(file) }
+    var n = at
+    if n +% dlen +% flen +% 3 > CAND_BYTES { return None }
+    // SAFETY: the sum above keeps every write inside the buffer.
+    unsafe {
+        if d != 0 {
+            if dlen == 0 {
+                buf.add(n).write(46)
+                n = n +% 1
+            } else {
+                var k: usize = 0
+                while k < dlen {
+                    buf.add(n +% k).write(@bit_cast(*u8, d +% k).read())
+                    k = k +% 1
+                }
+                n = n +% dlen
+            }
+            buf.add(n).write(47)
+            n = n +% 1
+        }
+        var j: usize = 0
+        while j < flen {
+            buf.add(n +% j).write(file.add(j).read())
+            j = j +% 1
+        }
+        n = n +% flen
+        buf.add(n).write(0)
+    }
+    Some((at, n +% 1))
+}
+
+// The value of `PATH` in the NULL-terminated `envp` array: its address and
+// length, or the default search path.
+// SAFETY: `envp` is a NULL-terminated array of C strings (or 0)
+unsafe fn path_value(envp: usize) (usize, usize) {
+    var k: usize = 0
+    while envp != 0 {
+        // SAFETY: the caller's guarantee.
+        let e = unsafe { @bit_cast(*usize, envp +% k *% 8).read() }
+        if e == 0 { break }
+        // SAFETY: a NUL-terminated string.
+        let s = unsafe { @bit_cast(*u8, e) }
+        // SAFETY: as above; the comparisons stop at the first difference, never past the NUL.
+        let is_path = unsafe {
+            s.read() == 80 and
+                s.add(1).read() == 65 and
+                s.add(2).read() == 84 and
+                s.add(3).read() == 72 and
+                s.add(4).read() == 61
+        }
+        if is_path {
+            // SAFETY: as above.
+            return (e +% 5, unsafe { c_len(s) } -% 5)
+        }
+        k = k +% 1
+    }
+    let d = "/usr/local/bin:/usr/bin:/bin\x00"
+    // SAFETY: reading a pointer's bits is defined.
+    (unsafe { @bit_cast(usize, d.ptr) }, d.len -% 1)
+}
+
+// How `file` is started: 0 and whether it is used as it is (it holds a
+// '/'), or the error number of a name that cannot be started (posix_spawnp's
+// checks: empty, a bare name over NAME_MAX bytes, a path over PATH_MAX).
+// SAFETY: `file` is a NUL-terminated string
+unsafe fn search_plan(file: *u8) (i32, bool) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let flen = c_len(file)
+        if flen == 0 { return (ENOENT, false) }
+        var i: usize = 0
+        while i < flen {
+            if file.add(i).read() == 47 {
+                if flen > PATH_MAX { return (ENAMETOOLONG, true) }
+                return (0, true)
+            }
+            i = i +% 1
+        }
+        if flen > NAME_MAX { return (ENAMETOOLONG, false) }
+    }
+    (0, false)
+}
+
+// Whether an `execve` failure moves the search on to the next `PATH`
+// element (as glibc's execvpe: the file is not there).
+fn search_goes_on(e: i32) bool {
+    e == ENOENT or e == ENOTDIR or e == ESTALE or e == ENODEV or e == ETIMEDOUT
+}
+
+// `dup3`-style: makes `new` a copy of `old` without close-on-exec; 0 or an error number.
+// SAFETY: raw system calls on descriptors
+unsafe fn dup_to(old: i32, new: i32) i32 {
+    var r: isize = 0
+    if old == new {
+        // SAFETY: fcntl(F_SETFD, 0) takes no pointers: clear close-on-exec.
+        r = unsafe { syscall6(nr_fcntl(), fd_bits(old), 2, 0, 0, 0, 0) }
+    } else {
+        // SAFETY: dup3 takes no pointers.
+        r = unsafe { syscall6(nr_dup3(), fd_bits(old), fd_bits(new), 0, 0, 0, 0) }
+    }
+    if r < 0 { return (0 -% r).truncate(i32) }
+    0
+}
+
+// The child between `clone` and `execve`: only raw system calls, no
+// allocation, no locks.  Never returns.
+// SAFETY: every pointer is valid in the child (a copy of the parent's memory)
+unsafe fn child(
+    file: *u8,
+    direct: bool,
+    pv: usize,
+    plen: usize,
+    buf: *mut u8,
+    argv: usize,
+    envp: usize,
+    cwd: usize,
+    kinds: *i32,
+    fds: *mut i32,
+    errfd: i32,
+) never {
+    var failed: i32 = 0
+    // SAFETY: the caller's guarantee for every use below.
+    unsafe {
+        // SIGPIPE back to the default (the start-up ignores it, and an ignored
+        // signal stays ignored through exec).
+        var act: [4]usize = [0, 0, 0, 0]
+        let _ = syscall6(
+            nr_rt_sigaction(),
+            SIGPIPE,
+            @bit_cast(usize, &mut act as *mut [4]usize),
+            0,
+            8,
+            0,
+            0,
+        )
+        // A source descriptor below 3 would be overwritten by an earlier
+        // target: move it up first.
+        var i: usize = 0
+        while i < 3 {
+            let src = fds.add(i).read()
+            if kinds.add(i).read() == DUP and src >= 0 and src < 3 and src != i.truncate(i32) {
+                let r = syscall6(nr_fcntl(), fd_bits(src), F_DUPFD_CLOEXEC, 3, 0, 0, 0)
+                if r < 0 {
+                    failed = (0 -% r).truncate(i32)
+                } else {
+                    fds.add(i).write(r.truncate(i32))
+                }
+            }
+            i = i +% 1
+        }
+        i = 0
+        while i < 3 and failed == 0 {
+            let kind = kinds.add(i).read()
+            var src = fds.add(i).read()
+            if kind == NULL {
+                var flags: usize = 1
+                if i == 0 { flags = 0 }
+                let fd = syscall6(
+                    nr_openat(),
+                    AT_FDCWD_BITS,
+                    @bit_cast(usize, "/dev/null\x00".ptr),
+                    flags,
+                    0,
+                    0,
+                    0,
+                )
+                if fd < 0 { failed = (0 -% fd).truncate(i32) } else { src = fd.truncate(i32) }
+            }
+            if failed == 0 and (kind == DUP or kind == NULL) {
+                failed = dup_to(src, i.truncate(i32))
+                if kind == NULL and src != i.truncate(i32) {
+                    let _ = syscall6(nr_close(), fd_bits(src), 0, 0, 0, 0, 0)
+                }
+            }
+            i = i +% 1
+        }
+        if failed == 0 and cwd != 0 {
+            let r = syscall6(nr_chdir(), cwd, 0, 0, 0, 0, 0)
+            if r < 0 { failed = (0 -% r).truncate(i32) }
+        }
+        if failed == 0 and direct {
+            let r = syscall6(nr_execve(), @bit_cast(usize, file), argv, envp, 0, 0, 0)
+            failed = (0 -% r).truncate(i32)
+        } else if failed == 0 {
+            // every element of the search path (an empty one is the current
+            // directory), one candidate at a time in `buf`
+            var seen_access = false
+            var last = ENOENT
+            var from: usize = 0
+            var j: usize = 0
+            while j <= plen and failed == 0 {
+                let at_end = j == plen
+                let is_colon = not at_end and @bit_cast(*u8, pv +% j).read() == 58
+                if at_end or is_colon {
+                    match push_candidate(buf, 0, pv +% from, j -% from, file) {
+                        Some((_, _)) => {
+                            let r = syscall6(
+                                nr_execve(),
+                                @bit_cast(usize, buf as *u8),
+                                argv,
+                                envp,
+                                0,
+                                0,
+                                0,
+                            )
+                            let e = (0 -% r).truncate(i32)
+                            if e == EACCES {
+                                seen_access = true
+                            } else if search_goes_on(e) {
+                                last = e
+                            } else {
+                                failed = e
+                            }
+                        },
+                        None => {},  // longer than any path: not there
+                    }
+                    from = j +% 1
+                }
+                j = j +% 1
+            }
+            if failed == 0 {
+                if seen_access { failed = EACCES } else { failed = last }
+            }
+        }
+        // Report the error number through the close-on-exec pipe (it closes
+        // on a successful exec, which the parent reads as end of file).
+        var out: [1]i32 = [failed]
+        let _ = syscall6(
+            nr_write(),
+            fd_bits(errfd),
+            @bit_cast(usize, &mut out as *mut [1]i32),
+            4,
+            0,
+            0,
+            0,
+        )
+        loop {
+            let _ = syscall6(nr_exit_group(), 127, 0, 0, 0, 0, 0)
+        }
+    }
+}
+
+/// Starts `file` (searched on the `PATH` of `search_envp`, the parent's
+/// environment as `posix_spawnp` searches it, unless it holds a '/') with
+/// `argv` / `envp` (NULL-terminated arrays of C strings), in directory `cwd`
+/// when it is not 0, the streams 0, 1 and 2 set up as `kinds` (`KEEP`, `DUP`
+/// of the descriptor in `fds`, `NULL`) and SIGPIPE at its default.  Returns
+/// the child's pid, or the negated error number: a failure of `chdir`, of a
+/// redirection or of every `execve` is reported by the child through a
+/// close-on-exec pipe and reaped here, so it is an error of this call, as
+/// `posix_spawnp` reports it.
+// SAFETY: `file` is a NUL-terminated string; `argv` / `envp` /
+// `search_envp` (or 0) are arrays that live until the call returns; `cwd` is
+// 0 or a NUL-terminated string; the descriptors of `fds` are open where
+// `kinds` says `DUP`
+pub(package) unsafe fn spawn(
+    file: *u8,
+    argv: usize,
+    envp: usize,
+    search_envp: usize,
+    cwd: usize,
+    kinds: [3]i32,
+    fds: [3]i32,
+) isize {
+    var cand: [8192]u8 = [0u8] ** 8192
+    var k3 = kinds
+    var f3 = fds
+    var pipe: [2]i32 = [0 - 1, 0 - 1]
+    // SAFETY: the caller's guarantee; the arrays above are this frame's.
+    unsafe {
+        let (err, direct) = search_plan(file)
+        if err != 0 { return 0 -% (err as isize) }
+        let (pv, plen) = path_value(search_envp)
+        var r = syscall6(
+            nr_pipe2(),
+            @bit_cast(usize, &mut pipe as *mut [2]i32),
+            O_CLOEXEC_BITS,
+            0,
+            0,
+            0,
+            0,
+        )
+        if r < 0 { return r }
+        // The error pipe's write end must not be one of the descriptors 0-2
+        // the child redirects.
+        if pipe[1] < 3 {
+            let moved = syscall6(nr_fcntl(), fd_bits(pipe[1]), F_DUPFD_CLOEXEC, 3, 0, 0, 0)
+            if moved < 0 {
+                let _ = syscall6(nr_close(), fd_bits(pipe[0]), 0, 0, 0, 0, 0)
+                let _ = syscall6(nr_close(), fd_bits(pipe[1]), 0, 0, 0, 0, 0)
+                return moved
+            }
+            let _ = syscall6(nr_close(), fd_bits(pipe[1]), 0, 0, 0, 0, 0)
+            pipe[1] = moved.truncate(i32)
+        }
+        let pid = syscall6(nr_clone(), SIGCHLD, 0, 0, 0, 0, 0)
+        if pid < 0 {
+            let _ = syscall6(nr_close(), fd_bits(pipe[0]), 0, 0, 0, 0, 0)
+            let _ = syscall6(nr_close(), fd_bits(pipe[1]), 0, 0, 0, 0, 0)
+            return pid
+        }
+        if pid == 0 {
+            child(
+                file,
+                direct,
+                pv,
+                plen,
+                @bit_cast(*mut u8, &mut cand as *mut [8192]u8),
+                argv,
+                envp,
+                cwd,
+                @bit_cast(*i32, &k3 as *[3]i32),
+                @bit_cast(*mut i32, &mut f3 as *mut [3]i32),
+                pipe[1],
+            )
+        }
+        let _ = syscall6(nr_close(), fd_bits(pipe[1]), 0, 0, 0, 0, 0)
+        var got: [1]i32 = [0]
+        var n_read: isize = 0
+        loop {
+            n_read = syscall6(
+                nr_read(),
+                fd_bits(pipe[0]),
+                @bit_cast(usize, &mut got as *mut [1]i32),
+                4,
+                0,
+                0,
+                0,
+            )
+            if n_read != 0 - 4 { break }  // -EINTR
+        }
+        let _ = syscall6(nr_close(), fd_bits(pipe[0]), 0, 0, 0, 0, 0)
+        if n_read == 4 {
+            // The child failed before `execve` succeeded: reap it.
+            loop {
+                r = syscall6(nr_wait4(), word(pid), 0, 0, 0, 0, 0)
+                if r != 0 - 4 { break }
+            }
+            return 0 -% (got[0] as isize)
+        }
+        pid
+    }
+}
+
+fn nr_pipe2() usize { nr(293, 59) }
+const O_CLOEXEC_BITS: usize = 524288
+
+test "errno round trip" {
+    comptime if target.is_linux() {
+        let old = errno()
+        set_errno(E2BIG)
+        let now = errno()
+        set_errno(old)
+        testing.expect(now == 7)?
+    }
+}
+
+fn byte_at(b: []u8, i: usize) u8 {
+    match b.get(i) {
+        Some(v) => *v,
+        None => 0,
+    }
+}
+
+test "a system call through the stub: getpid" {
+    comptime if target.is_linux() {
+        // x86-64 39, AArch64 172
+        // SAFETY: getpid takes no arguments.
+        let pid = unsafe { syscall6(nr(39, 172), 0, 0, 0, 0, 0, 0) }
+        testing.expect(pid > 0)?
+        // an unknown call number is -ENOSYS, as the kernel returns it
+        // SAFETY: the number is invalid; the kernel rejects it.
+        let bad = unsafe { syscall6(100000, 0, 0, 0, 0, 0, 0) }
+        testing.expect(bad == 0 - 38)?
+    }
+}
+
+test "a name is searched on PATH unless it holds a slash" {
+    // SAFETY: NUL-terminated literals.
+    unsafe {
+        let (e1, d1) = search_plan("tool\x00".ptr)
+        testing.expect(e1 == 0 and not d1)?
+        let (e2, d2) = search_plan("./tool\x00".ptr)
+        testing.expect(e2 == 0 and d2)?
+        let (e3, _) = search_plan("\x00".ptr)
+        testing.expect(e3 == ENOENT)?
+        let long: [257]u8 = [b'x'] ** 257
+        var nul = long
+        nul[256] = 0
+        let (e4, _) = search_plan(@bit_cast(*u8, &nul as *[257]u8))
+        testing.expect(e4 == ENAMETOOLONG)?
+        testing.expect(
+            search_goes_on(ENOTDIR) and not search_goes_on(EACCES) and not search_goes_on(E2BIG),
+        )?
+    }
+}
+
+test "a candidate is the directory, a slash and the name; empty is the current directory" {
+    // SAFETY: the buffer is ours and CAND_BYTES long; the literals are NUL-terminated.
+    unsafe {
+        var buf: [8192]u8 = [0u8] ** 8192
+        let d = "/a/b"
+        let got = push_candidate(
+            @bit_cast(*mut u8, &mut buf as *mut [8192]u8),
+            0,
+            @bit_cast(usize, d.ptr),
+            4,
+            "tool\x00".ptr,
+        )
+        testing.expect(
+            got.is_some() and buf[0] == 47 and buf[4] == 47 and buf[5] == 116 and buf[9] == 0,
+        )?
+        let _ = push_candidate(
+            @bit_cast(*mut u8, &mut buf as *mut [8192]u8),
+            0,
+            @bit_cast(usize, d.ptr),
+            0,
+            "tool\x00".ptr,
+        )
+        testing.expect(buf[0] == 46 and buf[1] == 47 and buf[2] == 116)?
+    }
+}
+
+// -- tests: the raw layer against the kernel (they run in a dynamic build too) ----
+
+// Waits for `pid` (wait4) and returns its status word, or -1.
+fn reap(pid: isize) i64 {
+    var st: [1]i32 = [0 - 1]
+    loop {
+        // SAFETY: `st` is a writable int; `pid` is our child.
+        let r = unsafe {
+            syscall6(nr_wait4(), word(pid), @bit_cast(usize, &mut st as *mut [1]i32), 0, 0, 0, 0)
+        }
+        if r == 0 - 4 { continue }
+        if r < 0 { return 0 - 1 }
+        return st[0] as i64
+    }
+}
+
+// Starts `sh -c SCRIPT` with the streams given and returns the exit status, or
+// the negated error number of the failed start.
+fn run_sh(script: *u8, cwd: usize, kinds: [3]i32, fds: [3]i32) i64 {
+    // SAFETY: the strings are NUL-terminated literals, the arrays end in NULL
+    // and live through the call.
+    unsafe {
+        let a0 = "sh\x00"
+        let a1 = "-c\x00"
+        let argv: [4]usize = [
+            @bit_cast(usize, a0.ptr),
+            @bit_cast(usize, a1.ptr),
+            @bit_cast(usize, script),
+            0,
+        ]
+        let envp: [1]usize = [0]
+        let pid = spawn(
+            a0.ptr,
+            @bit_cast(usize, &argv as *[4]usize),
+            @bit_cast(usize, &envp as *[1]usize),
+            @bit_cast(usize, &envp as *[1]usize),
+            cwd,
+            kinds,
+            fds,
+        )
+        if pid < 0 { return pid as i64 }
+        let st = reap(pid)
+        if st < 0 { return st }
+        return (st >> 8) & 255
+    }
+}
+
+test "spawn finds sh on the default PATH and returns its exit status" {
+    comptime if target.is_linux() {
+        let keep: [3]i32 = [KEEP, KEEP, KEEP]
+        let none: [3]i32 = [0 - 1, 0 - 1, 0 - 1]
+        testing.expect(run_sh("exit 3\x00".ptr, 0, keep, none) == 3)?
+        testing.expect(run_sh("exit 0\x00".ptr, 0, keep, none) == 0)?
+    }
+}
+
+test "spawn reports a program that does not exist, and leaves no zombie" {
+    comptime if target.is_linux() {
+        // SAFETY: the strings are NUL-terminated literals; the arrays end in NULL.
+        unsafe {
+            let name = "no-such-program-for-charmi\x00"
+            let argv: [2]usize = [@bit_cast(usize, name.ptr), 0]
+            let envp: [1]usize = [0]
+            let keep: [3]i32 = [KEEP, KEEP, KEEP]
+            let none: [3]i32 = [0 - 1, 0 - 1, 0 - 1]
+            let r = spawn(
+                name.ptr,
+                @bit_cast(usize, &argv as *[2]usize),
+                @bit_cast(usize, &envp as *[1]usize),
+                @bit_cast(usize, &envp as *[1]usize),
+                0,
+                keep,
+                none,
+            )
+            testing.expect(r == 0 - 2)?
+            // with a '/' the path is used as it is
+            let p = "/no/such/dir/prog\x00"
+            let argv2: [2]usize = [@bit_cast(usize, p.ptr), 0]
+            let r2 = spawn(
+                p.ptr,
+                @bit_cast(usize, &argv2 as *[2]usize),
+                @bit_cast(usize, &envp as *[1]usize),
+                @bit_cast(usize, &envp as *[1]usize),
+                0,
+                keep,
+                none,
+            )
+            testing.expect(r2 == 0 - 2)?
+            // a path through a file is ENOTDIR, as execve says it
+            let p3 = "/etc/passwd/x\x00"
+            let argv3: [2]usize = [@bit_cast(usize, p3.ptr), 0]
+            let r3 = spawn(
+                p3.ptr,
+                @bit_cast(usize, &argv3 as *[2]usize),
+                @bit_cast(usize, &envp as *[1]usize),
+                @bit_cast(usize, &envp as *[1]usize),
+                0,
+                keep,
+                none,
+            )
+            testing.expect(r3 == 0 - 20)?
+            // nothing is left to reap: wait4 finds no child
+            let w = syscall6(nr_wait4(), word(0 - 1), 0, 0, 0, 0, 0)
+            testing.expect(w == 0 - 10)?
+        }
+    }
+}
+
+// Runs `sh -c "exit 4"` with the child environment `PATH=/nonexistent`,
+// `sh` searched on the `PATH` of `path_env` (`PATH=...`, NUL-terminated
+// inside the slice); the exit status or the negated error number.
+fn run_sh_on(path_env: []u8) i64 {
+    if byte_at(path_env, path_env.len -% 1) != 0 or path_env.len == 0 { return 0 - 22 }
+    // SAFETY: NUL-terminated strings, NULL-terminated arrays that live
+    // through the call.
+    unsafe {
+        let a0 = "sh\x00"
+        let a1 = "-c\x00"
+        let a2 = "exit 4\x00"
+        let argv: [4]usize = [
+            @bit_cast(usize, a0.ptr),
+            @bit_cast(usize, a1.ptr),
+            @bit_cast(usize, a2.ptr),
+            0,
+        ]
+        let child_env = "PATH=/nonexistent\x00"
+        let envp: [2]usize = [@bit_cast(usize, child_env.ptr), 0]
+        let search: [2]usize = [@bit_cast(usize, path_env.ptr), 0]
+        let keep: [3]i32 = [KEEP, KEEP, KEEP]
+        let none: [3]i32 = [0 - 1, 0 - 1, 0 - 1]
+        let pid = spawn(
+            a0.ptr,
+            @bit_cast(usize, &argv as *[4]usize),
+            @bit_cast(usize, &envp as *[2]usize),
+            @bit_cast(usize, &search as *[2]usize),
+            0,
+            keep,
+            none,
+        )
+        if pid < 0 { return pid as i64 }
+        let st = reap(pid)
+        if st < 0 { return st }
+        return (st >> 8) & 255
+    }
+}
+
+// Appends `s` to `buf` at `*at` (bounded by the buffer).
+fn put_text(buf: []mut u8, at: &mut usize, s: []u8) void {
+    for b in s {
+        match buf.get_mut(*at) {
+            Some(p) => { *p = b },
+            None => return,
+        }
+        *at = *at +% 1
+    }
+}
+
+test "spawn searches the parent's PATH, of any length, not the child's" {
+    comptime if target.is_linux() {
+        // the child's own PATH (/nonexistent) does not matter
+        testing.expect(run_sh_on("PATH=/usr/bin:/bin\x00") == 4)?
+        // 70 directories before the one that has `sh`
+        var many: [2048]u8 = [0u8] ** 2048
+        var at: usize = 0
+        put_text(&mut many, &mut at, "PATH=")
+        var k: usize = 0
+        while k < 70 {
+            put_text(&mut many, &mut at, "/nonexistent-dir:")
+            k = k +% 1
+        }
+        put_text(&mut many, &mut at, "/bin")
+        testing.expect(at < 2047)?
+        testing.expect(run_sh_on(&many) == 4)?
+        // a PATH far longer than one candidate's buffer, `sh` in its first entry
+        var long: [12288]u8 = [0u8] ** 12288
+        at = 0
+        put_text(&mut long, &mut at, "PATH=/bin:")
+        while at < 12000 { put_text(&mut long, &mut at, "/x") }
+        testing.expect(run_sh_on(&long) == 4)?
+        // and a single element longer than any path is skipped, not an error
+        var huge: [12288]u8 = [0u8] ** 12288
+        at = 0
+        put_text(&mut huge, &mut at, "PATH=/")
+        while at < 9000 { put_text(&mut huge, &mut at, "x") }
+        put_text(&mut huge, &mut at, ":/bin")
+        testing.expect(run_sh_on(&huge) == 4)?
+    }
+}
+
+test "spawn changes directory and redirects standard input" {
+    comptime if target.is_linux() {
+        let keep: [3]i32 = [KEEP, KEEP, KEEP]
+        let none: [3]i32 = [0 - 1, 0 - 1, 0 - 1]
+        // SAFETY: NUL-terminated literal and raw calls on our own descriptors.
+        unsafe {
+            let root = "/\x00"
+            testing.expect(
+                run_sh("test \"$(pwd -P)\" = /\x00".ptr, @bit_cast(usize, root.ptr), keep, none) ==
+                    0,
+            )?
+            let bad = "/no/such/directory\x00"
+            testing.expect(
+                run_sh("exit 0\x00".ptr, @bit_cast(usize, bad.ptr), keep, none) == 0 - 2,
+            )?
+            // /dev/null as standard input: `read` sees end of file
+            let nul: [3]i32 = [NULL, KEEP, KEEP]
+            testing.expect(run_sh("read x && exit 5; exit 6\x00".ptr, 0, nul, none) == 6)?
+            // a pipe as standard input
+            var fds: [2]i32 = [0 - 1, 0 - 1]
+            let pr = syscall6(
+                nr_pipe2(),
+                @bit_cast(usize, &mut fds as *mut [2]i32),
+                O_CLOEXEC_BITS,
+                0,
+                0,
+                0,
+                0,
+            )
+            testing.expect(pr == 0)?
+            let line = "a\n"
+            let w = syscall6(nr_write(), fd_bits(fds[1]), @bit_cast(usize, line.ptr), 2, 0, 0, 0)
+            testing.expect(w == 2)?
+            let _ = syscall6(nr_close(), fd_bits(fds[1]), 0, 0, 0, 0, 0)
+            let dup: [3]i32 = [DUP, KEEP, KEEP]
+            let src: [3]i32 = [fds[0], 0 - 1, 0 - 1]
+            testing.expect(run_sh("read x && exit 5; exit 6\x00".ptr, 0, dup, src) == 5)?
+            let _ = syscall6(nr_close(), fd_bits(fds[0]), 0, 0, 0, 0, 0)
+        }
+    }
+}
+
+test "statx and eventfd work through raw system calls" {
+    comptime if target.is_linux() {
+        // SAFETY: NUL-terminated literals and buffers of our own.
+        unsafe {
+            var buf: [256]u8 = [0u8] ** 256
+            let rc = statx(
+                nr_at_fdcwd(),
+                "/\x00".ptr,
+                0,
+                2047,
+                @bit_cast(*mut u8, &mut buf as *mut [256]u8),
+            )
+            testing.expect(rc == 0)?
+            // st_mode of "/" is a directory: S_IFDIR 0o040000 at offset 28
+            let mode = (buf[28] as u32) | ((buf[29] as u32) << 8)
+            testing.expect((mode & 61440) == 16384)?
+            let bad = statx(
+                nr_at_fdcwd(),
+                "/no/such/file\x00".ptr,
+                0,
+                2047,
+                @bit_cast(*mut u8, &mut buf as *mut [256]u8),
+            )
+            testing.expect(bad == 0 - 1 and errno() == ENOENT)?
+            let e = eventfd(0, 524288 | 2048)
+            testing.expect(e >= 0)?
+            let _ = syscall6(nr_close(), fd_bits(e), 0, 0, 0, 0, 0)
+        }
+    }
+}
+
+fn nr_at_fdcwd() i32 { 0 - 100 }
+
+fn nr_socket() usize { nr(41, 198) }
+fn nr_bind() usize { nr(49, 200) }
+
+test "a TCP connection over loopback through the raw socket calls" {
+    comptime if target.is_linux() {
+        // SAFETY: every buffer is this frame's; the descriptors are our own.
+        unsafe {
+            let ls = syscall6(nr_socket(), 2, 1 | 524288, 0, 0, 0, 0)
+            testing.expect(ls >= 0)?
+            let lfd = ls.truncate(i32)
+            // 127.0.0.1:0
+            var sa: [16]u8 = [0u8] ** 16
+            sa[0] = 2
+            sa[4] = 127
+            sa[7] = 1
+            let sap = @bit_cast(usize, &mut sa as *mut [16]u8)
+            testing.expect(syscall6(nr_bind(), fd_bits(lfd), sap, 16, 0, 0, 0) == 0)?
+            testing.expect(listen(lfd, 4) == 0)?
+            var len: [1]u32 = [16]
+            testing.expect(
+                getsockname(
+                    lfd,
+                    @bit_cast(*mut u8, &mut sa as *mut [16]u8),
+                    @bit_cast(*mut u32, &mut len as *mut [1]u32),
+                ) ==
+                    0,
+            )?
+            testing.expect(len[0] == 16)?
+            let cs = syscall6(nr_socket(), 2, 1 | 524288, 0, 0, 0, 0)
+            let cfd = cs.truncate(i32)
+            testing.expect(cs >= 0)?
+            let one: [1]i32 = [1]
+            testing.expect(setsockopt(cfd, 6, 1, @bit_cast(*u8, &one as *[1]i32), 4) == 0)?
+            testing.expect(connect(cfd, @bit_cast(*u8, &sa as *[16]u8), 16) == 0)?
+            var peer: [16]u8 = [0u8] ** 16
+            var plen: [1]u32 = [16]
+            let afd = accept4(
+                lfd,
+                @bit_cast(*mut u8, &mut peer as *mut [16]u8),
+                @bit_cast(*mut u32, &mut plen as *mut [1]u32),
+                524288,
+            )
+            testing.expect(afd >= 0 and peer[0] == 2)?
+            testing.expect(send(cfd, "hello".ptr, 5, 16384) == 5)?
+            var got: [8]u8 = [0u8] ** 8
+            testing.expect(recv(afd, @bit_cast(*mut u8, &mut got as *mut [8]u8), 8, 0) == 5)?
+            testing.expect(got[0] == 104 and got[4] == 111)?
+            // a datagram-style call on a stream with an address of its own
+            testing.expect(
+                sendto(afd, "ab".ptr, 2, 16384, @bit_cast(*u8, &peer as *[16]u8), 0) == 2,
+            )?
+            var back: [4]u8 = [0u8] ** 4
+            testing.expect(
+                recvfrom(
+                    cfd,
+                    @bit_cast(*mut u8, &mut back as *mut [4]u8),
+                    4,
+                    0,
+                    @bit_cast(*mut u8, &mut peer as *mut [16]u8),
+                    @bit_cast(*mut u32, &mut plen as *mut [1]u32),
+                ) ==
+                    2,
+            )?
+            testing.expect(back[0] == 97 and back[1] == 98)?
+            var err: [1]i32 = [0 - 1]
+            var elen: [1]u32 = [4]
+            testing.expect(
+                getsockopt(
+                    cfd,
+                    1,
+                    4,
+                    @bit_cast(*mut u8, &mut err as *mut [1]i32),
+                    @bit_cast(*mut u32, &mut elen as *mut [1]u32),
+                ) ==
+                    0,
+            )?
+            testing.expect(err[0] == 0)?
+            testing.expect(
+                getpeername(
+                    cfd,
+                    @bit_cast(*mut u8, &mut peer as *mut [16]u8),
+                    @bit_cast(*mut u32, &mut plen as *mut [1]u32),
+                ) ==
+                    0,
+            )?
+            testing.expect(shutdown(cfd, 2) == 0)?
+            // an error comes back as -1 with errno
+            testing.expect(shutdown(0 - 1, 2) == 0 - 1 and errno() == 9)?
+            testing.expect(connect(0 - 1, @bit_cast(*u8, &sa as *[16]u8), 16) == 0 - 1)?
+            for fd in [lfd, cfd, afd] {
+                let _ = syscall6(nr_close(), fd_bits(fd), 0, 0, 0, 0, 0)
+            }
+        }
+    }
+}

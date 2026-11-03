@@ -140,6 +140,13 @@ class Options:
         # object there instead of linking.
         self.link_args: list[str] = []
         self.emit_obj_path: str | None = None
+        # `--static` / `--no-static` (phase 7d, decisions D-447): a static
+        # executable linked against LLVM-libc; None takes `[build] static`
+        # of charmi.toml (off without it).  `llvm_libc`: `--llvm-libc DIR`
+        # (None: `[build] llvm-libc`, `$CHARMI0_LLVM_LIBC`, the cache).
+        # ``settle_static`` makes the target static before anything reads it.
+        self.static: bool | None = None
+        self.llvm_libc: str | None = None
         # The build target (phase 5.3, decisions D-324): a
         # `targets.TargetInfo` resolved from `--target` / `--cpu` /
         # `--target-features` once, before resolve; None: the default
@@ -217,6 +224,10 @@ class Result:
         self.cache_hit = False  # replayed from the `build` namespace
         self.obj_key = ""  # the `obj` entry of the object (phase 7c)
         self.test_names: list[tuple[str, str]] = []
+        # The declaring span of each `extern "c"` function, by C name: what a
+        # static build's D012 points at, kept in the `build` entry so a
+        # replayed build points there too (phase 7d, D-455).
+        self.extern_spans: dict[str, object] = {}
         # The `check` namespace's session while the CIR checkers run
         # (``checkcache.Session``, D-446; None: not cached).
         self.check_cache: object = None
@@ -344,6 +355,13 @@ def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> N
         if ms.display_name == "std.sys":
             found = True
     if not found:
+        # Without std.sys any target compiles (D-383), except `-musl`: there is
+        # no musl target, with or without std (decisions D-447, D-455).
+        if triple is not None and triple != "" and targets.parse_triple(triple).env == "musl":
+            diags.error("D005", f"the target `{triple}` is not supported", None,
+                        notes=["charmi0's targets are " + ", ".join("`" + x + "`" for x in targets.SUPPORTED_TRIPLES)],
+                        help="use `--static` for a static executable (it links LLVM-libc; there is no musl "
+                             "target, decisions D-447)")
         return
     t = triple
     if t is None or t == "":
@@ -353,10 +371,13 @@ def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> N
         t = codegen.host_triple()
     if targets.target_supported(t):
         return
+    musl = targets.parse_triple(t).env == "musl"
     diags.error("D005", f"the standard library does not support the target `{t}`", None,
                 notes=["std's operating-system layer (std.sys) supports "
                        + ", ".join("`" + x + "`" for x in targets.SUPPORTED_TRIPLES)
-                       + "; Windows and x86-64 macOS are not supported in v1 (decisions D-383)"])
+                       + "; Windows and x86-64 macOS are not supported in v1 (decisions D-383)"],
+                help="use `--static` for a static executable (it links LLVM-libc; there is no musl target, "
+                     "decisions D-447)" if musl else None)
 
 
 def module_graph_of(scope: object) -> object:
@@ -365,6 +386,115 @@ def module_graph_of(scope: object) -> object:
     if not isinstance(scope, resolve.ModuleScope):
         return None
     return scope.graph
+
+
+def manifest_for(path: str, opts: Options) -> object:
+    """The ``project.Manifest`` a compile of ``path`` uses (``opts.manifest``,
+    else the charmi.toml above the file), read without reporting anything
+    (the compile's own ``project`` stage reports a bad one); None if none."""
+    from . import project
+    if opts.manifest is not None:
+        return opts.manifest
+    try:
+        found = project.find_manifest(os.path.dirname(os.path.abspath(path)))
+    except OSError:
+        return None
+    if found is None:
+        return None
+    return project.read_manifest(found, Diagnostics())
+
+
+def settle_static(path: str, opts: Options, diags: Diagnostics) -> bool:
+    """Phase 7d (decisions D-447): decides whether this is a static build
+    (``--static`` / ``--no-static``, else ``[build] static`` of charmi.toml,
+    else whether ``--target`` names the ``-llvm`` environment) and makes
+    ``opts`` say so before anything reads the target: ``opts.target_info``
+    and ``opts.target_triple`` become the static ones (``x86_64-unknown-
+    linux-llvm``) and ``opts.llvm_libc`` the directory ``[build] llvm-libc``
+    names when no flag did.  Reports D012 for a target without static
+    executables (macOS, Windows) and returns False; idempotent."""
+    from . import targets
+    manifest = None
+    if opts.static is None or opts.llvm_libc is None:
+        manifest = manifest_for(path, opts)
+    want = opts.static
+    if want is None and manifest is not None:
+        want = manifest.static  # type: ignore[attr-defined]
+    if opts.llvm_libc is None and manifest is not None:
+        opts.llvm_libc = manifest.llvm_libc  # type: ignore[attr-defined]
+    try:
+        tinfo = opts.target()
+    except targets.TargetError:
+        return True  # the sema stage reports it
+    if want is None:
+        want = tinfo.static
+    if not want and not tinfo.static:
+        return True
+    if tinfo.static and targets.static_triple(tinfo.triple) != "":
+        opts.static = True
+        return True
+    st = targets.make_static(tinfo)  # None for `-llvm` on an OS without static executables too
+    if st is None:
+        where = tinfo.os if tinfo.os != "" and tinfo.os != "linux" else "this target"
+        diags.error("D012", f"static executables are not available for the target `{tinfo.triple}`", None,
+                    notes=[f"`--static` links LLVM-libc, which exists for x86-64 and AArch64 Linux; "
+                           f"{where} has no static executables (decisions D-447)"])
+        return False
+    opts.static = True
+    opts.target_info = st
+    opts.target_triple = st.triple
+    return True
+
+
+def static_libc(res: Result, opts: Options, diags: Diagnostics) -> str:
+    """The LLVM-libc directory of a static build ("" after D012)."""
+    from . import staticlink
+    tinfo = opts.target()
+    libc, why = staticlink.find_libc(tinfo.arch, opts.llvm_libc)
+    if libc == "":
+        diags.error("D012", f"no LLVM-libc for `{tinfo.triple}`", None,
+                    notes=[why],
+                    help="build it once with `uv run python tools/llvm_libc_build.py` (about "
+                         "two minutes; it fills " + staticlink.cache_root() + "), or name a directory with "
+                         "`--llvm-libc DIR`, `[build] llvm-libc` or `$" + staticlink.LIBC_ENV + "` (decisions D-448)")
+        return libc
+    why = staticlink.check_archives(libc, tinfo.arch)
+    if why != "":
+        diags.error("D012", f"the LLVM-libc in `{libc}` cannot be used", None, notes=[why],
+                    help="rebuild it with `uv run python tools/llvm_libc_build.py` (decisions D-448, D-455)")
+        return ""
+    return libc
+
+
+def check_static_symbols(res: Result, opts: Options, libc: str, libs: list[str], link_args: list[str],
+                         diags: Diagnostics) -> bool:
+    """D012 for every function the static link would leave undefined
+    (decisions D-450): at compile time, with the declaring `extern`'s line
+    when the program is at hand, instead of a linker error."""
+    from . import staticlink
+    assert res.object_code is not None
+    tinfo = opts.target()
+    missing = staticlink.missing_symbols(res.object_code, libc, tinfo.arch, link_args, libs)
+    if len(missing) == 0:
+        return True
+    _, own_needs = staticlink.elf_symbols(res.object_code)
+    for name in missing:
+        span = res.extern_spans.get(name)
+        help_text = staticlink.REPLACEMENTS.get(name, "")
+        if help_text == "" and name.startswith("__"):
+            help_text = ("neither LLVM-libc nor compiler-rt's builtins define `" + name + "`; build without "
+                         "`--static`")
+        elif help_text == "":
+            help_text = ("LLVM-libc does not define `" + name + "`; call `std` instead, or build without `--static`")
+        notes: list[str] = []
+        if span is None:
+            if name in own_needs:
+                notes.append("the program's object refers to it")
+            else:
+                notes.append("an object or archive of the link arguments refers to it")
+        diags.error("D012", f"`{name}` is not available in static builds", span,
+                    label="not defined by LLVM-libc" if span is not None else "", help=help_text, notes=notes)
+    return False
 
 
 def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None:
@@ -399,6 +529,8 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main,
                                     extra=opts.test_files, implicit=implicit)
         check_std_target(res.scope, opts.target_triple, diags)
+        if opts.target().static:
+            resolve.check_static_imports(res.scope, diags)
     elif stage == "sema":
         from . import embed
         from . import sema
@@ -437,6 +569,9 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         choose_main_stack(res, opts)
         cg = opts.codegen_options(res.main_stack)
         res.link_libs = list(res.program.link_libs)
+        for e in res.program.externs:
+            if e.name not in res.extern_spans:
+                res.extern_spans[e.name] = e.span
         phases.begin("cg_irbuild")
         res.ir_text = codegen.generate(res.program, cg)
         res.needs_libm = needs_libm(res.ir_text)
@@ -471,7 +606,15 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         libs = list(res.link_libs)
         if "m" not in libs and res.needs_libm:
             libs.append("m")
-        if link(res.object_code, opts.output, libs, opts.target_triple, diags, link_args_of(res, opts)):
+        largs = link_args_of(res, opts)
+        libc = ""
+        if opts.target().static:
+            libc = static_libc(res, opts, diags)
+            if libc == "":
+                return
+            if not check_static_symbols(res, opts, libc, libs, largs, diags):
+                return
+        if link(res.object_code, opts.output, libs, opts.target_triple, diags, largs, libc):
             res.exe_path = opts.output
     elif stage == "ir_file":
         from . import codegen
@@ -665,6 +808,8 @@ RECURSION_TRACE_FRAMES = 25
 def compile_file(path: str, opts: Options, diags: Diagnostics) -> Result:
     """Compile ``path``: front end, CIR checks, and (unless ``check_only``)
     codegen to an object file and, if ``opts.output`` is set, linking."""
+    if not settle_static(path, opts, diags):
+        return Result(path)
     old_limit = sys.getrecursionlimit()
     if old_limit < RECURSION_LIMIT:
         sys.setrecursionlimit(RECURSION_LIMIT)
@@ -751,6 +896,8 @@ class FrontEnd:
 def compile_front(path: str, opts: Options, diags: Diagnostics) -> FrontEnd:
     """The stages of ``compile_file`` up to and including the CIR checkers
     (``opts.check_only`` is ignored); ``compile_variant`` adds a back end."""
+    if not settle_static(path, opts, diags):
+        return FrontEnd(Result(path), opts, diags, False)
     front_opts = copy.copy(opts)
     front_opts.check_only = True
     old_limit = sys.getrecursionlimit()
@@ -844,6 +991,8 @@ def cached_variant(path: str, front_opts: Options, v: "Variant", diags: Diagnost
     front_opts, ...)`` would give, from the build cache without running
     the front end (phase 7c), or None: ``diags`` holds the diagnostics the
     caller started with, which the result's come after."""
+    if not settle_static(path, front_opts, Diagnostics()):
+        return None  # the front end reports it
     opts = variant_options(front_opts, v)
     if not (opts.use_cache and buildcache.build_enabled()) or opts.embed_cache is not None or opts.front_only:
         return None
@@ -1050,7 +1199,8 @@ def valid_build_entry(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
     for name in ("inputs", "diags", "ok", "aborted", "obj_key", "link_libs", "package_link_args", "dep_files",
-                 "tests", "needs_libm", "frame_sizes", "main_stack", "main_stack_how", "stack_bound"):
+                 "tests", "needs_libm", "frame_sizes", "main_stack", "main_stack_how", "stack_bound",
+                 "extern_spans"):
         if name not in entry:
             return False
     return isinstance(entry["inputs"], list) and isinstance(entry["diags"], list)
@@ -1091,6 +1241,7 @@ def replay_build(path: str, opts: Options, diags: Diagnostics, key: str) -> Resu
     res.main_stack = entry["main_stack"]
     res.main_stack_how = entry["main_stack_how"]
     res.stack_bound = entry["stack_bound"]
+    res.extern_spans = dict(entry["extern_spans"])
     tests = entry["tests"]
     if tests is not None:
         res.hprog = CachedProgram([CachedTest(t[0], t[1]) for t in tests])
@@ -1183,6 +1334,7 @@ def store_build(session: BuildSession, opts: Options, res: Result, diags: Diagno
         "main_stack": res.main_stack,
         "main_stack_how": res.main_stack_how,
         "stack_bound": res.stack_bound,
+        "extern_spans": dict(res.extern_spans),
     }
     buildcache.store("build", session.key, entry)
 
@@ -1312,11 +1464,15 @@ def needs_libm(ir_text: str) -> bool:
 
 
 def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
-         diags: Diagnostics, link_args: list[str] | None = None) -> bool:
+         diags: Diagnostics, link_args: list[str] | None = None, libc_dir: str = "") -> bool:
     """Link one object file into the executable ``output``: the object,
     then ``link_args`` (`[build] link_args`, `--link-arg`; phase 6a, D-337),
     then ``-l`` for each `@link` library.  D002 on failure, with the
-    linker's output in a note (``TooManyErrors`` propagates)."""
+    linker's output in a note (``TooManyErrors`` propagates).  A non-empty
+    ``libc_dir`` makes it a static link against that LLVM-libc directory
+    (``staticlink.static_link_command``, phase 7d, D-448); D012 when the
+    C compiler is not clang or a `@link` library cannot be linked
+    statically."""
     if os.path.isdir(output):
         diags.error("D002", f"cannot write the executable `{output}`: it is a directory", None,
                     notes=["choose another output path with `-o PATH` (or another `[package] name`)"])
@@ -1329,6 +1485,8 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         with open(obj_path, "wb") as f:
             f.write(object_code)
         cmd = linker_command()
+        if libc_dir != "":
+            return static_link(cmd, obj_path, output, libs, triple, diags, link_args or [], libc_dir)
         if triple and "clang" in os.path.basename(cmd[0]):
             cmd.append("--target=" + triple)
         if triple and targets.os_of_triple(triple) == "macos":
@@ -1370,6 +1528,41 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], triple: str | None,
+                diags: Diagnostics, link_args: list[str], libc_dir: str) -> bool:
+    """The static link of ``link`` (phase 7d, decisions D-448)."""
+    from . import staticlink
+    t = triple if triple else targets.static_triple(targets.host_triple_guess())
+    arch = targets.arch_of_triple(t)
+    if not staticlink.is_clang(cc):
+        diags.error("D012", f"static builds need clang, but the C compiler is `{shlex.join(cc)}`", None,
+                    notes=["a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of "
+                           "LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it (decisions D-448)"])
+        return False
+    flags, refused = staticlink.link_flags(libs)
+    if len(refused) > 0:
+        for lib, why in refused:
+            diags.error("D012", f"`@link(\"{lib}\")` is not available in static builds", None,
+                        notes=[why], help="build without `--static` to link it (decisions D-452)")
+        return False
+    cmd = staticlink.static_link_command(cc, libc_dir, t, arch, obj_path, output, link_args, libs)
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except OSError as exc:
+        diags.error("D002", f"cannot run linker `{cmd[0]}`: {exc}", None, notes=["command: " + shlex.join(cmd)])
+        return False
+    if proc.returncode != 0:
+        notes = ["command: " + shlex.join(cmd)]
+        if proc.stdout.strip():
+            notes.append("linker output:\n" + proc.stdout.rstrip())
+        hint = cross_link_hint(t)
+        if hint != "":
+            notes.append(hint)
+        diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes)
+        return False
+    return True
+
+
 def cross_link_hint(triple: str | None) -> str:
     """The note of a failed cross link with the default linker: how to set
     ``$CC`` for the target (D-386), or "" for a native build or a set
@@ -1381,16 +1574,23 @@ def cross_link_hint(triple: str | None) -> str:
     if t.arch == host.arch and t.os == host.os:
         return ""
     zig = ""
+    more = ""
+    static = t.env == targets.STATIC_ENV
     if t.os == "macos" and t.arch == "aarch64":
         zig = "zig cc -target aarch64-macos"
+    elif t.os == "linux" and t.arch == "aarch64" and static:
+        zig = "zig cc -target aarch64-linux-none"  # its lld; the libc is LLVM-libc's libc.a (D-455)
     elif t.os == "linux" and t.arch == "aarch64":
-        zig = "zig cc -target aarch64-linux-musl -static"
+        zig = "zig cc -target aarch64-linux-gnu.2.35"
+        more = " (or build static with `--static`, which links LLVM-libc; decisions D-448)"
+    elif t.os == "linux" and t.arch == "x86_64" and static:
+        zig = "zig cc -target x86_64-linux-none"
     elif t.os == "linux" and t.arch == "x86_64":
         zig = "zig cc -target x86_64-linux-gnu"
     if zig == "":
         return ""
     return ("a cross build links with the C compiler in `$CC`; for `" + triple + "` set, for example, `CC=\""
-            + zig + "\"`")
+            + zig + "\"`" + more)
 
 
 def run_executable(exe: str, args: list[str]) -> int:

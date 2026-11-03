@@ -117,6 +117,14 @@ def file_stem(path: str) -> str:
     return stem
 
 
+def wants_static(args: "CliArgs") -> bool:
+    """The test executables are static builds (`--static`, or an `-llvm` target)."""
+    from . import targets
+    if args.static is True:
+        return True
+    return args.target is not None and targets.is_static_triple(args.target)
+
+
 def stdlib_dir(args: "CliArgs") -> str:
     """The standard library's directory: ``--stdlib``, else ``<repo>/std``."""
     if args.stdlib is None:
@@ -140,7 +148,7 @@ def select_targets(args: "CliArgs", diags: Diagnostics) -> tuple[list[Target], s
     if len(args.files) == 1 and os.path.isdir(args.files[0]):
         d = args.files[0]
         if os.path.realpath(d) == os.path.realpath(stdlib_dir(args)):
-            out.append(std_target(stdlib_dir(args)))
+            out.append(std_target(stdlib_dir(args), wants_static(args)))
             return out, ""
         manifest_path = os.path.join(d, project.MANIFEST_NAME)
         if os.path.isfile(manifest_path):
@@ -188,8 +196,30 @@ def package_target(manifest_path: str, args: "CliArgs", diags: Diagnostics) -> T
     return t
 
 
-def std_target(stdlib: str) -> Target:
+# The standard-library modules that need OpenSSL; a static build of the
+# library's tests leaves them out (phase 7d, decisions D-452).  The facade
+# `std.crypto` is one of them: it `pub import`s `std.crypto.aes` and
+# `std.crypto.rsa` (tests/unit/test_static.py checks that no kept module
+# imports a left-out one).
+OPENSSL_FILES = ("crypto.charmi", os.path.join("crypto", "aes.charmi"), os.path.join("crypto", "openssl.charmi"),
+                 os.path.join("crypto", "rsa.charmi"))
+
+
+def std_target(stdlib: str, static: bool = False) -> Target:
     files = project.module_files_under(stdlib)
+    if static:
+        kept: list[str] = []
+        skipped: list[str] = []
+        for f in files:
+            rel = os.path.relpath(f, stdlib)
+            if rel in OPENSSL_FILES:
+                skipped.append(rel)
+            else:
+                kept.append(f)
+        if len(skipped) > 0:
+            sys.stderr.write("static build: skipping the OpenSSL-backed modules " + ", ".join(skipped)
+                             + " (static builds do not link OpenSSL, decisions D-452)\n")
+        files = kept
     t = Target(stdlib, "std")
     t.files = files
     t.entry_main = False
@@ -324,6 +354,8 @@ def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str 
         target_info=args.target_info,
     )
     opts.link_args = list(args.link_args)  # `--link-arg` (phase 6a, D-337)
+    opts.static = args.static  # `--static` (phase 7d, D-447)
+    opts.llvm_libc = args.llvm_libc
     opts.package_cache = args.package_cache  # `--package-cache` (phase 7a, D-424)
     opts.use_cache = True  # the build cache (phase 7c, D-440)
     return opts

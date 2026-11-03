@@ -1665,3 +1665,65 @@ def bind_failed_import(ms: ModuleScope, plan: ImportPlan) -> None:
     ms.symbols[name] = isym
     ms.order.append(isym)
     ms.imports.append(isym)
+
+
+# The module a static build cannot link: it declares OpenSSL's `libcrypto`
+# (phase 7d, decisions D-452).
+OPENSSL_MODULE = "std.crypto.openssl"
+
+
+def check_static_imports(scope: ModuleScope, diags: Diagnostics) -> None:
+    """D012 for each import, outside the standard library's modules that need
+    OpenSSL themselves, of a module that needs it (``std.crypto.aes``,
+    ``std.crypto.rsa``): a distribution's ``libcrypto.a`` is built for glibc
+    and cannot be linked against LLVM-libc (decisions D-452).  Run for a static
+    build after ``resolve``, by the driver and by the language server.  The
+    closure over the standard library's imports is iterative and visits each
+    module once."""
+    graph = scope.graph
+    if graph is None:
+        return
+    by_path: dict[str, ModuleScope] = {}
+    for ms in graph.modules:
+        by_path[ms.module_path] = ms
+    bad: set[str] = set()
+    if OPENSSL_MODULE in by_path:
+        bad.add(OPENSSL_MODULE)
+    changed = True
+    while changed:
+        changed = False
+        for ms in graph.modules:
+            if ms.module_path in bad or not ms.module_path.startswith("std."):
+                continue  # a program's module that imports one is reported itself
+            for imp in ms.imports:
+                t = imp.target
+                if t is not None and t.module_path in bad:
+                    bad.add(ms.module_path)
+                    changed = True
+                    break
+    if len(bad) == 0:
+        return
+    reported: set[tuple[str, int]] = set()
+    for ms in graph.modules:
+        if ms.module_path in bad:
+            continue
+        found: list[tuple[Symbol, ModuleScope]] = []
+        for imp in ms.imports:
+            if imp.target is not None and imp.target.module_path in bad:
+                found.append((imp, imp.target))
+        for item in ms.item_imports.values():
+            if item.from_module is not None and item.from_module.module_path in bad:
+                found.append((item, item.from_module))
+        for sym, target in found:
+            span = sym.name_span
+            key = (ms.path, span.line)
+            if key in reported:
+                continue
+            reported.add(key)
+            name = target.module_path
+            diags.error("D012", f"`{name}` needs OpenSSL, which static builds do not link", span,
+                        label="not available in static builds",
+                        notes=["a distribution's `libcrypto.a` is built for glibc (it needs `dlopen`, stdio and "
+                               "locale functions LLVM-libc does not have); decisions D-452"],
+                        help="`std.crypto.random` and `std.crypto.ct` are available in static builds; build "
+                             "without `--static` to use `" + name + "`")

@@ -970,6 +970,8 @@ class PerformanceTests(TmpDir):
             main_stack = None
             link_args: list[str] = []
             package_cache = None
+            static = None
+            llvm_libc = None
 
         t = testrun.std_target(testrun.stdlib_dir(A()))
         opts = testrun.test_options(A(), t, None, None)

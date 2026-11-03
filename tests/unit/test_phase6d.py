@@ -275,7 +275,7 @@ class SeamTests(unittest.TestCase):
         self.assertEqual(sorted(users), ["sys/linux.charmi", "sys/macos.charmi"])
         with open(os.path.join(std, "sys", "linux.charmi"), encoding="utf-8") as f:
             sys_text = f.read()
-        self.assertEqual(len(re.findall(r"syscall\(\s*sys_futex\(\)", sys_text)), 2)
+        self.assertEqual(len(re.findall(r"raw\.syscall6\(\s*raw\.nr_futex\(\)", sys_text)), 2)
 
 
 class RobustTests(unittest.TestCase):
