@@ -1941,7 +1941,13 @@ class UnsupportedTests(SemaTestCase):
         blocks = []
         i = 0
         while i < len(lines):
-            if lines[i].strip() == "```":
+            if lines[i].startswith("```") and lines[i].strip() not in ("```", "```charmi"):
+                # A block in another language (```toml, spec 7.6): skipped whole.
+                j = i + 1
+                while j < len(lines) and not lines[j].startswith("```"):
+                    j += 1
+                i = j + 1
+            elif lines[i].strip() == "```":
                 j = i + 1
                 body = []
                 while j < len(lines) and not lines[j].startswith("```"):

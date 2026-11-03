@@ -2368,7 +2368,10 @@ def import_completion(idx: Index, offset: int) -> dict | None:
     if search is None:
         return {"isIncomplete": False, "items": items}
     seen: set[str] = set()
-    for _root, d in search.package_dirs(segs) if len(segs) > 0 else root_dirs(search):
+    view = None
+    if hasattr(scope, "view") and graph is not None:
+        view = scope.view()  # the document's package view (phase 7a, D-424)
+    for _root, d in search.package_dirs(segs, view) if len(segs) > 0 else root_dirs(search, view):
         try:
             entries = sorted(os.listdir(d))
         except OSError:
@@ -2391,25 +2394,39 @@ def import_completion(idx: Index, offset: int) -> dict | None:
             items.append({"label": name, "kind": CK_MODULE, "detail": f"{detail} {path}",
                           "sortText": ("0" if detail == "module" else "1") + name})
     if len(segs) == 0:
+        if view is not None:
+            for _r, prefix in view:
+                if len(prefix) > 0 and prefix[0] != "std" and ("package:" + prefix[0]) not in seen:
+                    seen.add("package:" + prefix[0])  # a dependency's name (phase 7a)
+                    items.append({"label": prefix[0], "kind": CK_MODULE, "detail": f"package {prefix[0]} (dependency)",
+                                  "sortText": "1" + prefix[0]})
         if "package:std" not in seen:
             items.append({"label": "std", "kind": CK_MODULE, "detail": "package std (standard library)",
                           "sortText": "1std"})
         return {"isIncomplete": False, "items": items}
-    files = search.module_files(segs)
+    files = search.module_files(segs, view)
     if len(files) > 0:
         target = graph.by_module_path.get(".".join(segs)) if graph is not None else None
         for name, kind, detail in module_items(target, files[0][1], scope):
             items.append({"label": name, "kind": kind, "detail": detail, "sortText": "2" + name})
         items.append({"label": "*", "kind": CK_KEYWORD, "detail": "every visible item, on demand",
                       "sortText": "3*"})
-    elif len(search.package_dirs(segs)) > 0:
+    elif len(search.package_dirs(segs, view)) > 0:
         items.append({"label": "*", "kind": CK_KEYWORD, "detail": "every module of the package, on demand",
                       "sortText": "3*"})
     return {"isIncomplete": False, "items": items}
 
 
-def root_dirs(search: object) -> list:
+def root_dirs(search: object, view: object = None) -> list:
+    """(root, directory) of the roots whose modules start at the top of an
+    import path: those of ``view`` (the document's package view) imported
+    unprefixed, else every root without a prefix."""
     out = []
+    if view is not None:
+        for r, prefix in view:
+            if prefix == [] and os.path.isdir(r.dir):
+                out.append((r, r.dir))
+        return out
     for r in getattr(search, "roots", []):
         if getattr(r, "prefix", []) == [] and os.path.isdir(r.dir):
             out.append((r, r.dir))

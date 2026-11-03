@@ -7,7 +7,16 @@
     python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
     python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [build flags]
     python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...
+    python -m charmi0 fetch [--offline] [--verify] [--package-cache DIR]
+    python -m charmi0 update [NAME...] [--offline] [--package-cache DIR]
     python -m charmi0 bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]... [--block REGEX]... [--link LIB] [--pub]
+
+``fetch`` and ``update`` (phase 7a, decisions D-424; ``deps.py``) resolve the
+dependencies of ``charmi.toml``, fill the package cache and write
+``charmi.lock``; like ``fmt`` and ``bindgen`` they are dispatched before the
+build flags are parsed.  Every other command reads the lock and the cache
+only (``--package-cache DIR`` chooses the cache) and never touches the
+network.
 
 ``bindgen`` (phase 6b, decisions D-340; ``bindgen/``) generates Charmi
 bindings from a C header through libclang; like ``fmt`` it is dispatched
@@ -77,7 +86,7 @@ usage: python -m charmi0 <command> FILE [options]
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
              [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
-             [--leak-check] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]...
+             [--leak-check] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]... [--package-cache DIR]
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
       `x86-64-v3`; --target-features +a,-b adds or removes CPU features;
@@ -149,6 +158,17 @@ commands:
       nothing, prints a diff per file that would change and exits 1 if any
       would; `// fmt: ignore-file` as a file's first or last line skips it
 
+  fetch [--offline] [--verify] [--package-cache DIR] [--error-format=human|short]
+      resolve the `[dependencies]` of the package around the current
+      directory (path and git), keeping the locked commits of unchanged
+      entries, fill the package cache (default $XDG_CACHE_HOME/charmi0/pkg)
+      and write charmi.lock; --offline uses only mirrors already cached;
+      --verify rehashes the cached packages
+
+  update [NAME...] [--offline] [--package-cache DIR] [--error-format=human|short]
+      like fetch, but first re-resolve the `tag` / `branch` entries of
+      NAME... (all of them without a NAME) to their current commits
+
   bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]...
              [--block REGEX]... [--link LIB] [--pub] [--error-format=human|short]
       generate Charmi bindings (`extern "c"` functions, `@repr(c)` types,
@@ -157,7 +177,7 @@ commands:
 exit status: 0 success, 1 compile errors, 2 usage or internal errors
 """
 
-COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen")
+COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen", "fetch", "update")
 
 
 # `charmi0 test`'s default per-test time limit in seconds (D-216).
@@ -190,6 +210,9 @@ class CliArgs:
         self.search_paths: list[str] = []  # -I DIR / --path DIR (decisions D-100)
         self.manifest: object = None  # project.Manifest of the package built without FILE
         self.package_name = ""  # its `[package] name`, for the default output name
+        # `--package-cache DIR` (phase 7a, D-424): None takes
+        # `$XDG_CACHE_HOME/charmi0/pkg`.
+        self.package_cache: str | None = None
         # Diagnostics of reading that charmi.toml (notes about ignored keys),
         # printed with the compile's own.
         self.pre_diagnostics: list = []
@@ -371,6 +394,11 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.main_stack = parse_main_stack(text)
         elif a == "--leak-check":
             args.leak_check = True
+        elif a == "--package-cache":
+            args.package_cache = take_value(argv, i, a)
+            i += 1
+        elif a.startswith("--package-cache="):
+            args.package_cache = a[len("--package-cache="):]
         elif a == "--stdlib":
             args.stdlib = take_value(argv, i, a)
             i += 1
@@ -413,6 +441,8 @@ def parse_args(argv: list[str]) -> CliArgs:
     resolve_target_args(args)
     if args.stdlib is not None and not args.stdlib:
         raise UsageError("`--stdlib` needs a directory")
+    if args.package_cache is not None and not args.package_cache:
+        raise UsageError("`--package-cache` needs a directory")
     for d in args.search_paths:
         if not d:
             raise UsageError("`-I` / `--path` needs a directory")
@@ -570,6 +600,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         main_stack=args.main_stack,
         emit_deps_path=args.emit_deps_path,
     )
+    opts.package_cache = args.package_cache
     opts.target_info = args.target_info
     opts.leak_check = args.leak_check
     opts.link_args = list(args.link_args)
@@ -644,6 +675,7 @@ def build_front(args: CliArgs) -> driver.FrontEnd:
     assert args.file is not None
     opts = driver.Options(target_triple=args.target, stdlib=args.stdlib, search_paths=args.search_paths,
                           manifest=args.manifest, main_stack=args.main_stack)
+    opts.package_cache = args.package_cache
     opts.target_info = args.target_info
     opts.link_args = list(args.link_args)
     diags = Diagnostics()
@@ -807,6 +839,10 @@ def main_inner(argv: list[str]) -> int:
         # Before `parse_args`, which parses build flags (decisions D-309).
         from .fmt import cli as fmt_cli
         return fmt_cli.main(argv[1:])
+    if len(argv) > 0 and (argv[0] == "fetch" or argv[0] == "update"):
+        # Their own flags and the network (phase 7a, decisions D-424).
+        from . import deps
+        return deps.main(argv[0], argv[1:])
     if len(argv) > 0 and argv[0] == "bindgen":
         # Its own flags (phase 6b, decisions D-340); needs no LLVM.
         from . import bindgen

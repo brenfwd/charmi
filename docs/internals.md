@@ -154,6 +154,8 @@ emitted. The **line** of the primary span is part of the test contract
 | N013 (warning) | resolve | the import that resolved the shadowed module (the `.*` import for a package import), once per module path (D-106) |
 | D004 | project (driver) / resolve | the line of the offending `charmi.toml` key, or the line a TOML syntax error names (D-101) |
 | D005 | driver (after resolve) | no span: `std.sys` is in the module graph and the target OS (`--target`, else the host) is not Linux (phase 5b, D-222) |
+| D008 | `deps` / `project` | the dependency's key line in the `charmi.toml` that wrote it (no name or version, a mismatched name, two sources, a cycle, a root outside the package, a name equal to a module of another root, overlapping roots), notes naming the chains (phase 7a, D-424, D-427) |
+| D009 | `deps` | the dependency's key line: no lock, a stale lock entry, not in the package cache, a hash mismatch, a git failure, a symbolic link or submodule in the tree; a malformed `charmi.lock` (its line) (phase 7a, D-425, D-426) |
 | D006 | `charmi0 bindgen` (`bindgen/__init__.py`) | no span: no loadable libclang or no Python bindings; notes list the libraries tried and the four fixes (phase 6b, D-340) |
 | D007 | `charmi0 bindgen` | the location clang gives for each error of the C header (one per error; nothing is written) (phase 6b, D-340) |
 | N007 | sema | the private item's name as written (`hidden` in `util.hidden()`, `m` in `x.m()`; the variant of a `.Variant` shorthand of a non-exported enum of another module, D-089), once per span (D-086) |
@@ -473,6 +475,53 @@ resolve can reject them with a helpful N009.
   main` (or a message naming the files that do not exist),
   `entry_module_help` / `entry_module_span` its N009's help and location
   in `charmi.toml`; `is_file_name` checks `[package] name` (D004, D-109).
+* **Packages and dependencies** (phase 7a, D-424..D-428; `deps.py`).
+  `read_manifest` also reads `[dependencies]` / `[dev-dependencies]`
+  into `DepSpec`s (`Manifest.dependencies`, `dev_dependencies`; D004 for
+  unknown keys, wrong types, `path`+`git`, a bad ref, URL or key).
+  `deps.Resolver` (breadth first from the root; modes "build": the lock
+  and the cache, no network; "fetch": also git) produces a `Graph` of
+  `project.PackageInfo` (name, dir, manifest, `deps`, `dev_deps`,
+  `dev_only`, `spec`, `chain`, `source`, `url`, `commit`, `hash`,
+  `subdir`, `checkout`, `roots`) and reports D008 (resolution) / D009
+  (lock, cache, git).  `project.search_path_with_deps` is
+  `make_search_path` plus the graph: `Graph.install` adds a `SourceRoot`
+  of kind `"dep"` (prefix `[name]`, `package`) per source root of each
+  package after the `-I` roots and before `std`, and
+  `deps.check_roots` reports the D008 name collisions and root
+  overlaps.  `SearchPath.view_for(package, tests)` is the list of
+  `(root, import prefix)` a module's imports search: its own package's
+  roots unprefixed, the direct dependencies' under their names (the
+  root's dev-dependencies from the `tests/` root only), then `std`;
+  `module_entries(segs, view)` / `module_files` / `package_dirs` /
+  `odd_module_paths` / `describe` take the view (None: global paths,
+  which `by_module_path` and `locate` use), `hidden_package` names the
+  package of an N009's "add `x` to `[dependencies]`" help.
+  `ModuleScope` has `package` (`PackageInfo`), `local_segs`,
+  `local_package_path` (what `check_package_decl` compares), `view()`
+  and `in_dependency()`; `segs`, `module_path`, `display_name` and
+  `link_prefix` stay global (`http.client`).  A dependency file's
+  `SourceFile.value_path` is `name/rel.charmi`.  **The lock** is
+  `charmi.lock` (`serialize_lock` / `parse_lock`, `hash_entries`):
+  `fetch_graph` (`charmi0 fetch` / `update`, `deps.main`) writes it,
+  `load_for_build` only reads it.  **The cache** (`--package-cache`,
+  default `$XDG_CACHE_HOME/charmi0/pkg`): `git/db/<sha256(url)[:16]>.git`
+  bare mirrors under `flock`, `git/src/<name>-<commit[:12]>/` read-only
+  trees with a `.charmi-pkg` marker (`url`, `commit`, `hash`) made from
+  `git ls-tree` / `cat-file` in a temporary directory and `os.replace`d;
+  git runs with a clean environment (`git_env`); a `rev` is looked up
+  among objects only (`commit_with_prefix`), tree entries are checked by
+  `unsafe_tree_path` (a top-level `.charmi-pkg` is reserved), cache
+  `OSError`s are `CacheError`, refused trees `TreeRefused` (both D009).
+  Builds rehash a cached package (`content_matches`, memoized per process
+  by `stat_signature`); `extract` replaces a copy that fails it (D-429).
+  A file of `tests/` checked alone gets the `tests` root
+  (`project.add_tests_root_for_file`).  The driver takes the
+  view at its call sites: `sema.embed_boundary` (a dependency's own
+  directory), `Sema.in_dependency` (no `pub` run-time roots),
+  `driver.mark_dependency_diagnostics` (a note on errors in a dependency
+  file, no warnings), `link_args_of`, `build_inputs`, `test_roots`
+  (never `dep`), `debuginfo.file_node` (`<dep>/name/...` directories).
 * **Resolve** builds the module graph and one scope per module (phases
   2d, 2.1; D-085, D-103, D-109): `setup_entry` gives the entry its module
   path (`locate`; else, in a package directory, that package plus its
@@ -3938,3 +3987,14 @@ Phase 5a (D-217):
   (`tests/unit/test_std_tests.py`); `./ci.sh` runs `charmi0 test std`.
 * `tests/unit/test_trap_audit.py` also audits the test executables of the
   `tests/test` corpus and of `charmi0 test std`.
+
+Phase 7a (D-424..D-428): `tests/unit/test_deps.py` holds the D004 / D008 / D009
+cases (manifest, lock, resolution, views, collisions, interactions, scaling)
+and the git tests, which build bare repositories offline with
+`tests/gitrepo.py` (`make_bare_repo`, `Repo`, `rmtree_force`: `file://` URLs,
+the clean git environment, a private cache; skipped without `git`; 7b reuses
+it); package tests below `tests/run` / `tests/reject` / `tests/test` may hold
+path dependencies in a subdirectory with their own `charmi.toml`
+(`tests/run/dep_path`, `dep_linear`, `tests/test/dep_tests`, the `n007` /
+`n008` / `n009` / `l001` `dep_*` reject packages); tests/lsp/test_packages.py's
+`DependencyPackageTest` covers the language server.

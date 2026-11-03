@@ -531,5 +531,207 @@ class CompressFeatureTest(unittest.TestCase):
             self.assertEqual(self.c.open("file://" + path, text), [], rel)
 
 
+DEP_FILES = {
+    "ws/app/charmi.toml": '''[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+util = { path = "../deps/util" }
+''',
+    "ws/app/src/main.charmi": """\
+        import util.math
+
+        pub fn main() i32 { math.dbl(4) }
+        """,
+    "ws/deps/util/charmi.toml": '''[package]
+name = "util"
+version = "1.0.0"
+''',
+    "ws/deps/util/src/math.charmi": """\
+        import helper
+
+        /// Doubles.
+        pub fn dbl(x: i32) i32 { helper.twice(x) }
+        """,
+    "ws/deps/util/src/helper.charmi": """\
+        pub fn twice(x: i32) i32 { x *% 2 }
+        """,
+    # A dev-dependency imported by a file of tests/ (D-429).
+    "devapp/charmi.toml": '''[package]
+name = "devapp"
+version = "0.1.0"
+
+[dev-dependencies]
+checks = { path = "checks" }
+''',
+    "devapp/src/main.charmi": "pub fn main() i32 { 0 }\n",
+    "devapp/tests/t1.charmi": """\
+        import checks.eq
+
+        test "t1" { eq.same(1, 1) }
+        """,
+    "devapp/checks/charmi.toml": '''[package]
+name = "checks"
+version = "1.0.0"
+''',
+    "devapp/checks/src/eq.charmi": """\
+        pub fn same(a: i32, b: i32) void { if a != b { } }
+        """,
+    # A package of the cache: no lock of its own, a git dependency.
+    "cached/gl-0123456789ab/charmi.toml": '''[package]
+name = "gl"
+version = "0.1.0"
+
+[dependencies]
+other = { git = "file:///nowhere.git", tag = "v1" }
+''',
+    "cached/gl-0123456789ab/.charmi-pkg": "charmi-pkg 1\nurl file:///x\ncommit " + "0" * 40 + "\nhash sha256:0\n",
+    "cached/gl-0123456789ab/src/g.charmi": """\
+        pub fn f() i32 { 1 }
+        """,
+    # An app with a git dependency and no lock.
+    "unlocked/charmi.toml": '''[package]
+name = "unlocked"
+version = "0.1.0"
+
+[dependencies]
+gl = { git = "file:///nowhere.git", tag = "v1" }
+''',
+    "unlocked/src/main.charmi": "pub fn main() i32 { 0 }\n",
+    # A name collision.
+    "clash/charmi.toml": '''[package]
+name = "clash"
+version = "0.1.0"
+
+[dependencies]
+util = { path = "../ws/deps/util" }
+''',
+    "clash/src/main.charmi": "pub fn main() i32 { 0 }\n",
+    "clash/src/util.charmi": "pub fn x() i32 { 0 }\n",
+}
+
+
+class DependencyPackageTest(unittest.TestCase):
+    """Phase 7a (decisions D-424): dependencies in the language server.
+    Documents are analyzed with the package's dependencies, offline and
+    read-only; D008 / D009 are published on the document; a document of a
+    path dependency is analyzed in the enclosing package's graph, in the
+    dependency's view; a package of the cache is analyzed alone with D009
+    suppressed; the manifests, the lock and the dependencies' modules are
+    watched, and a change re-checks the open documents."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-deps-"))
+        self.texts: dict[str, str] = {}
+        for rel, text in DEP_FILES.items():
+            path = os.path.join(self.tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            body = textwrap.dedent(text)
+            self.texts[rel] = body
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+        self.c = LspClient()
+        caps = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True,
+                                                        "relativePatternSupport": True}}}
+        self.c.initialize(capabilities=caps)
+
+    def tearDown(self):
+        code = self.c.shutdown_and_exit()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.assertEqual(code, 0)
+
+    def uri(self, rel: str) -> str:
+        return uri_of(os.path.join(self.tmp, rel))
+
+    def test_a_root_document_sees_its_dependencies(self):
+        uri = self.uri("ws/app/src/main.charmi")
+        text = self.texts["ws/app/src/main.charmi"]
+        self.assertEqual(self.c.open(uri, text), [])
+        line, ch = find(text, "dbl(4", 0, 1)
+        r = self.c.request("textDocument/definition", self.c.pos(uri, line, ch))
+        self.assertEqual(r[0]["uri"], self.uri("ws/deps/util/src/math.charmi"))
+        h = hover_text(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
+        self.assertIn("fn dbl(x: i32) i32", h)
+        # Completion after `import ` offers the dependency's name, not its modules.
+        self.c.change(uri, 2, [{"text": "import \nimport util.\n"}])
+        self.c.diagnostics_for(uri, 2)
+        r = self.c.request("textDocument/completion", self.c.pos(uri, 0, 7))
+        labels = [i["label"] for i in r["items"]]
+        self.assertIn("util", labels)
+        self.assertIn("std", labels)
+        self.assertNotIn("math", labels)
+        r = self.c.request("textDocument/completion", self.c.pos(uri, 1, 12))
+        labels = [i["label"] for i in r["items"]]
+        self.assertEqual(sorted(labels), ["*", "helper", "math"])
+
+    def test_a_dependency_document_is_analyzed_in_the_workspace_graph(self):
+        uri = self.uri("ws/deps/util/src/math.charmi")
+        text = self.texts["ws/deps/util/src/math.charmi"]
+        diags = self.c.open(uri, text)
+        self.assertEqual(diags, [])  # `import helper` resolves in the dependency's own view
+        # A dependency module that imports a module of the root package is an error.
+        self.c.change(uri, 2, [{"text": "import main\n" + text}])
+        diags = self.c.diagnostics_for(uri, 2)
+        self.assertEqual([d["code"] for d in diags], ["N009"])
+
+    def test_a_tests_document_sees_the_dev_dependencies(self):
+        uri = self.uri("devapp/tests/t1.charmi")
+        self.assertEqual(self.c.open(uri, self.texts["devapp/tests/t1.charmi"]), [])
+
+    def test_a_dependency_document_reports_recursion_in_its_pub_functions(self):
+        # The open document is analyzed as a library: its `pub` functions
+        # are run-time roots even in a dependency (D-429).
+        uri = self.uri("devapp/checks/src/eq.charmi")
+        text = self.texts["devapp/checks/src/eq.charmi"]
+        self.assertEqual(self.c.open(uri, text), [])
+        self.c.change(uri, 2, [{"text": text + "pub fn spin(x: i32) i32 { spin(x) }\n"}])
+        diags = self.c.diagnostics_for(uri, 2)
+        self.assertEqual([d["code"] for d in diags], ["P006"], diags)
+
+    def test_d008_and_d009_are_published_on_the_document(self):
+        uri = self.uri("clash/src/main.charmi")
+        diags = self.c.open(uri, self.texts["clash/src/main.charmi"])
+        self.assertEqual([d["code"] for d in diags], ["D008"], diags)
+        self.assertIn("util", diags[0]["message"])
+        uri = self.uri("unlocked/src/main.charmi")
+        diags = self.c.open(uri, self.texts["unlocked/src/main.charmi"])
+        self.assertEqual([d["code"] for d in diags], ["D009"], diags)
+
+    def test_a_cached_package_is_analyzed_alone_without_d009(self):
+        uri = self.uri("cached/gl-0123456789ab/src/g.charmi")
+        diags = self.c.open(uri, self.texts["cached/gl-0123456789ab/src/g.charmi"])
+        self.assertEqual(diags, [])
+
+    def test_package_files_are_watched_and_a_change_rechecks(self):
+        main = self.uri("ws/app/src/main.charmi")
+        self.assertEqual(self.c.open(main, self.texts["ws/app/src/main.charmi"]), [])
+        reg = self.c.wait_notification("client/registerCapability")
+        watchers = reg["registrations"][0]["registerOptions"]["watchers"]
+        patterns = sorted((w["globPattern"]["baseUri"], w["globPattern"]["pattern"]) for w in watchers)
+        for rel, name in (("ws/app", "charmi.toml"), ("ws/app", "charmi.lock"), ("ws/deps/util", "charmi.toml"),
+                          ("ws/deps/util/src", "math.charmi"), ("ws/deps/util/src", "helper.charmi")):
+            self.assertIn((self.uri(rel), name), patterns)
+        # Edit a dependency's module on disk and report the change: the open document is re-checked.
+        with open(os.path.join(self.tmp, "ws/deps/util/src/math.charmi"), "w", encoding="utf-8") as f:
+            f.write("import helper\n\npub fn other(x: i32) i32 { helper.twice(x) }\n")
+        self.c.notify("workspace/didChangeWatchedFiles",
+                      {"changes": [{"uri": self.uri("ws/deps/util/src/math.charmi"), "type": 2}]})
+        diags = self.c.diagnostics_for(main)
+        self.assertEqual([d["code"] for d in diags], ["N001"], diags)
+        # A change of the dependency manifest too.
+        with open(os.path.join(self.tmp, "ws/deps/util/src/math.charmi"), "w", encoding="utf-8") as f:
+            f.write(self.texts["ws/deps/util/src/math.charmi"])
+        self.c.notify("workspace/didChangeWatchedFiles",
+                      {"changes": [{"uri": self.uri("ws/deps/util/src/math.charmi"), "type": 2}]})
+        self.assertEqual(self.c.diagnostics_for(main), [])
+        with open(os.path.join(self.tmp, "ws/deps/util/charmi.toml"), "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "util"\n')
+        self.c.notify("workspace/didChangeWatchedFiles",
+                      {"changes": [{"uri": self.uri("ws/deps/util/charmi.toml"), "type": 2}]})
+        diags = self.c.diagnostics_for(main)
+        self.assertEqual([d["code"] for d in diags], ["D008"], diags)
+
+
 if __name__ == "__main__":
     unittest.main()

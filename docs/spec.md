@@ -477,7 +477,7 @@ Types are values of type `type`, and generics are functions with `comptime` para
 - `comptime if`, `comptime for` (`inline for` over a comptime slice, e.g. `T.fields`) unroll at compile time; only the taken branch is type-checked; an untaken branch is still name-resolved, so an unknown or inaccessible name in it is an error, while member access, which depends on types, and a name that a macro call earlier in its block may declare (macro calls are not expanded there) are not checked there.
 - Functions that return `type` are type constructors. Calling `List(u8)` twice yields the same type (memoization).
 - Comptime code may not perform I/O, call `extern` functions, or create linear values (`C001`). It may allocate using a comptime-only allocator; memory is discarded after compilation.
-- `@embed_file("path")` is the only way to bring file contents into a build. The compiler, not comptime code, reads the file, so C001 still holds; the call is a comptime-known constant of type `&[N]u8` (N = file size, raw bytes, no NUL) usable at runtime and in comptime code, e.g. to parse a data table. The path must be a string literal, resolved relative to the calling file's directory and confined to its package (7.6: the directory holding `charmi.toml`, so a `data/` directory beside `src/` works; the input file's directory outside a package); a missing, unreadable or escaping path is `C004`. Embedded files are build inputs: the compiler records them for dependency tracking and the incremental cache (Phase 7), and only their bytes affect the output, so builds stay deterministic (8.6).
+- `@embed_file("path")` is the only way to bring file contents into a build. The compiler, not comptime code, reads the file, so C001 still holds; the call is a comptime-known constant of type `&[N]u8` (N = file size, raw bytes, no NUL) usable at runtime and in comptime code, e.g. to parse a data table. The path must be a string literal, resolved relative to the calling file's directory and confined to its package (7.6: the directory holding `charmi.toml`, so a `data/` directory beside `src/` works; for a dependency's file the dependency's own directory, the checkout for a git one; the input file's directory outside a package); a missing, unreadable or escaping path is `C004`. Embedded files are build inputs: the compiler records them for dependency tracking and the incremental cache (Phase 7), and only their bytes affect the output, so builds stay deterministic (8.6).
 - Comptime evaluation has a branch quota (default 1,000,000 backward branches per top-level evaluation) to guarantee termination; exceeding it is `C002`, raisable with `@set_eval_quota(n)`. Comptime calls nest at most 1,000 frames deep (`C002`), which bounds the recursion of a function only called at compile time (5.5).
 - `@compile_error(msg)` fails compilation when evaluated.
 
@@ -659,7 +659,7 @@ extern "c" {
 
 - One file = one module. `import std.net` resolves to `<stdlib>/net.charmi` or `<stdlib>/net/mod.charmi`. `import ./util` resolves relative to the current file.
 - Only `pub` items are visible outside a module. A linear type's fields are private by default; `pub` fields can be read by borrow from outside, but destructuring still requires the defining module (or `pub destructure` on the type).
-- A package is a directory with `charmi.toml` (name, version, dependencies by path or git URL+hash). Package manager is Roadmap phase 7.
+- A package is a directory with `charmi.toml` (name, version, dependencies by path or git URL with a rev, tag or branch, resolved to a commit and a content hash in `charmi.lock`; 7.6).
 - `main` is `pub fn main(env: Env) !void` where `Env` is a **linear** capability bundle (allocator, stdin/stdout/stderr handles, args, environment, clock, filesystem root, network). Programs get I/O authority only by threading pieces of `Env`; `env.finish()` consumes it. This makes resource handling explicit and testable. The stdio accessors `stdin()` / `stdout()` / `stderr()` take `&Self` and return free views, so they never conflict with each other or with the other accessors; `env.allocator()` still borrows `env`, so `env.finish()` while anything made from it is alive is `L008` (decisions D-255).
 
 ### 7.4 Concurrency
@@ -703,9 +703,9 @@ extern "c" {
 
 Module paths mirror the directory tree under a source root, and every import is absolute, as in Java. One file is still one module. This section supersedes the import rules of 7.3 (relative `./` imports and `mod.charmi` are removed).
 
-**Source roots.** A package is a directory with `charmi.toml`; its source root is `src/` (configurable with `[source] roots = ["src"]`). Without a `charmi.toml` above the input file, the input file's directory is the source root. The standard library is the source root of package `std`; dependencies (Phase 7) add their roots under their package name.
+**Source roots.** A package is a directory with `charmi.toml`; its source root is `src/` (configurable with `[source] roots = ["src"]`). Without a `charmi.toml` above the input file, the input file's directory is the source root. The standard library is the source root of package `std`; dependencies add their roots under their package name (see Dependencies below).
 
-**Search path (classpath).** Besides its own roots, a package may list extra source roots in `charmi.toml` with `[source] path = ["../vendor/http/src", "../shared/src"]` (relative to `charmi.toml`), and the command line may add more with the repeatable `-I DIR` (alias `--path DIR`). Imports search, in order: the package's own roots, the `charmi.toml` path entries, the `-I` entries, dependencies (Phase 7), then `std`. The first root containing the module wins; if a later root also has a module with that path, the compiler reports warning `N013` naming both files and the shadowed one is not compiled. There is no environment-variable search path, so a build depends only on its files and flags (8.6).
+**Search path (classpath).** Besides its own roots, a package may list extra source roots in `charmi.toml` with `[source] path = ["../vendor/http/src", "../shared/src"]` (relative to `charmi.toml`), and the command line may add more with the repeatable `-I DIR` (alias `--path DIR`). Imports search, in order: the package's own roots, the `charmi.toml` path entries, the `-I` entries, the roots of the package's direct dependencies, then `std`. The first root containing the module wins; if a later root also has a module with that path, the compiler reports warning `N013` naming both files and the shadowed one is not compiled (a dependency's name never collides this way: it is `D008`, below). There is no environment-variable search path, so a build depends only on its files and flags (8.6); the one exception is the package cache of git dependencies (below), whose location `XDG_CACHE_HOME` can choose and whose content is hash-checked.
 
 **Module paths.** A module's path is its file path under the source root with `/` replaced by `.` and `.charmi` dropped: `src/net/http/client.charmi` is module `net.http.client`, in package `net.http`. A directory is a package, never a module. A file may begin with `package net.http`; if present it must name the file's directory (error `N010`). Files directly under the root have no package line.
 
@@ -737,6 +737,26 @@ hello/
 **Visibility.** Items are private to their module by default; `pub(package)` makes an item visible to every module in the same package directory (Java's default access); `pub` makes it visible everywhere. Destructuring a linear type (4.1) is allowed in its defining module, across its package with `pub(package) destructure`, and everywhere with `pub destructure`.
 
 **Cycles.** Import cycles between modules are allowed: names resolve lazily. Only cycles in constant evaluation are errors (`T018`).
+
+**Dependencies.** `charmi.toml` lists them by path or git URL; the key is the package's `[package] name` with `-` written `_`, and it is the first segment of the module paths of its modules (`import http.client`). A dependency must have `name` and `version`; `version = "1.2"` on the entry is a caret requirement on it. `[dev-dependencies]` have the same form and are visible only to modules of the package's own `tests/` root (also when such a file is built, checked or tested on its own); a name cannot be in both tables.
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+util = { path = "../util" }
+http = { git = "https://example.org/http.git", tag = "v1.2.0", version = "1.2" }
+fast = { git = "file:///srv/fast.git", rev = "9fceb02", version = "0.3" }   # or: branch = "main"
+
+[dev-dependencies]
+checks = { path = "../checks" }
+```
+
+A package sees its own source roots unprefixed, its direct dependencies by name, then `std`; imports resolve in the importing module's package, so a dependency's modules write `import client` for their own and cannot see the root package's modules or its other dependencies (`N009`, help "add `x` to `[dependencies]`"). A package name that equals a top-level module or directory of another source root seen unprefixed in the same view (the root package's roots, `[source] path` and `-I`; a dependency's own roots when it depends on that package), or a `[source] path`, `-I` or `tests/` root that overlaps a dependency's root, is `D008`, not `N013`. A build has one source per package name, breadth first from the root, a direct entry of the root overriding transitive ones; any other conflict, a cycle, a dependency with the root package's name, or a dependency with a missing or mismatched name or version is `D008`. A dependency's `pub(package)` items stay package-private, its `@embed_file` paths stay inside its own directory, its errors carry a note naming the package and its warnings are not printed; its `main`, `main-stack` and out-of-package `[source] path` are ignored, and its `[build] link_args` follow the root's.
+
+**Lock and cache.** `charmi0 fetch` resolves every git dependency to a commit, fills the package cache (`--package-cache DIR`, default `$XDG_CACHE_HOME/charmi0/pkg`; it is not the compiler cache, is never evicted and `CHARMI0_NO_CACHE` does not disable it) with a read-only copy of the commit's files (symbolic links, submodules, unsafe or over-long file names and a top-level `.charmi-pkg`, the cache's marker, are refused), and writes `charmi.lock` beside the root manifest: every package, the commit and a `sha256:` hash of the files for git ones, sorted. `fetch` keeps the locked commit of an entry whose URL and ref are unchanged; `charmi0 update [NAME...]` re-resolves `tag` and `branch` entries first; a `rev` names a commit by its hash prefix, never a branch or tag spelled like it; `--offline` uses only mirrors already cached and `--verify` rehashes the cache. `build`, `run`, `check`, `test` and the language server never use the network and never write the lock: a git dependency that is not in the lock, whose lock entry is stale, or that is not cached is `D009` ("run `charmi0 fetch`"); they also rehash the cached files, so a changed file is `D009` too, and `fetch` extracts such a copy again; path dependencies are read live. `charmi0 test` runs the root package's tests only.
 
 **Entry point.** `charmi0 build` inside a package builds module `main` (`src/main.charmi`) unless `charmi.toml` sets `main = "app.cli"`. `charmi0 build FILE` still works and uses the source roots of the package enclosing `FILE`.
 
@@ -799,11 +819,11 @@ Every operand is tagged `move`, `copy`, or `borrow`, which makes linearity check
 ```
 charmi/
   charmi0/            # Python bootstrap compiler
-    __main__.py       # CLI: charmi0 build|run|test|check|fmt file.charmi (build|run --leak-check), charmi0 bindgen header.h
+    __main__.py       # CLI: charmi0 build|run|test|check|fmt file.charmi (build|run --leak-check), charmi0 bindgen header.h, charmi0 fetch|update (dependencies)
     lexer.py  parser.py  ast.py  resolve.py
     sema.py  types.py  comptime.py  macros.py
     cir.py  lower.py  linearity.py  borrow.py  ranges.py  callgraph.py
-    codegen.py  driver.py  diagnostics.py
+    codegen.py  driver.py  diagnostics.py  project.py  deps.py
     fmt/              # the formatter, charmi0 fmt (syntax only: lexer + parser)
     bindgen/          # charmi0 bindgen: C headers to Charmi bindings through libclang
   std/                # standard library in Charmi
@@ -1212,7 +1232,7 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 
 ### Phase 7: Tooling
 
-- [ ] `charmi.toml` packages, path and git dependencies with lockfile.
+- [x] `charmi.toml` packages, path and git dependencies with lockfile.
 - Formatter (`charmi fmt`): moved to Phase 5.2.
 - [ ] `charmi audit`: lists every `unsafe` block and macro-generated `unsafe`.
 - [x] Language server (diagnostics, go-to-definition, hover types) — may wait until after self-hosting.

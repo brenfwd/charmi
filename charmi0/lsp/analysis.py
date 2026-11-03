@@ -29,6 +29,17 @@ package is analyzed like a library module (``entry_main`` False).  The
 texts of the other open documents replace their files (``overlay``), so a
 document sees its imports' unsaved edits.
 
+Dependencies (phase 7a, decisions D-424): the package's ``[dependencies]``
+are read from ``charmi.lock`` and the package cache, offline and read-only
+(``project.search_path_with_deps``); D008 / D009 are published on the
+document like any resolve error.  A document that lies in a dependency of an
+enclosing package (a path dependency in the workspace) is analyzed in that
+package's graph, in the dependency's own view and as a library module; a
+document in a package of the cache (``.charmi-pkg``) is analyzed on its own
+with D009 suppressed (its git dependencies have no lock of their own).
+``Analysis.package_files`` lists the real paths the server watches for it:
+the manifests, the lock and the dependencies' modules.
+
 Embedded files (phase 4d, ``@embed_file``, decisions D-167, D-169) are
 always read from disk, never from the overlay, so the editor shows what
 ``charmi0 check`` reports after a save; ``files`` (the server's
@@ -151,6 +162,7 @@ class Analysis:
         self.files: object = None
         self.embeds: object = None
         self.embedded: list[str] = []
+        self.package_files: list[str] = []  # manifests, lock, dependency modules (phase 7a)
         self.target: str | None = None  # the configured triple (None: the host's)
 
     @property
@@ -207,8 +219,9 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         a.module = parser.parse(a.source, diags)
     elif stage == "resolve":
         from .. import resolve
-        a.entry_main = is_entry_module(a.path)
-        a.scope = resolve.resolve(a.module, diags, entry_main=a.entry_main, overlay=a.overlay)
+        search, in_workspace = analysis_search_path(a.path, diags)
+        a.entry_main = False if in_workspace else is_entry_module(a.path)
+        a.scope = resolve.resolve(a.module, diags, search=search, entry_main=a.entry_main, overlay=a.overlay)
     elif stage == "sema":
         from .. import embed
         from .. import sema
@@ -327,6 +340,82 @@ def is_entry_module(path: str) -> bool:
     return os.path.realpath(entry) == os.path.realpath(path)
 
 
+def workspace_search(path: str, found: str | None) -> object:
+    """The search path of an enclosing package whose dependencies include
+    the package holding ``path`` (``found``: its ``charmi.toml``), or None:
+    the document is then analyzed in that package's graph, in the
+    dependency's view (phase 7a, D-424)."""
+    from .. import project
+
+    if found is None:
+        return None
+    pkg_real = os.path.realpath(os.path.dirname(found))
+    cur = os.path.dirname(os.path.dirname(os.path.abspath(found)))
+    seen = 0
+    while seen < 64:
+        seen += 1
+        up = project.find_manifest(cur)
+        if up is None:
+            return None
+        m = project.read_manifest(up, D.Diagnostics())
+        if m is not None and (len(m.dependencies) > 0 or len(m.dev_dependencies) > 0):
+            sp = project.search_path_with_deps(m, "", [], None, D.Diagnostics())
+            for p in sp.packages:
+                if os.path.realpath(p.dir) == pkg_real:
+                    return sp
+        parent = os.path.dirname(os.path.dirname(os.path.abspath(up)))
+        if parent == cur:
+            return None
+        cur = parent
+    return None
+
+
+def analysis_search_path(path: str, diags: D.Diagnostics) -> tuple[object, bool]:
+    """(search path, whether it is a workspace package's graph) for the
+    document ``path``; resolve errors of the dependencies (D008, D009) go
+    to ``diags``."""
+    from .. import deps, project
+
+    found = project.find_manifest(os.path.dirname(path))
+    ws = workspace_search(path, found)
+    if ws is not None:
+        return ws, True
+    local = D.Diagnostics()
+    sp = project.search_path_for_file(path, [], None, local)
+    project.add_tests_root_for_file(sp, path, local)  # a file of `tests/` sees the dev-dependencies (D-429)
+    cached = found is not None and os.path.isfile(os.path.join(os.path.dirname(found), deps.MARKER_NAME))
+    for item in local.items:
+        if cached and item.code == "D009":
+            continue  # a cached package has no lock of its own: standalone, git dependencies unresolved
+        diags.items.append(item)
+    return sp, False
+
+
+def package_files_of(a: Analysis) -> list[str]:
+    """The real paths of the files the analysis's package setup read: the
+    root manifest and lock, every dependency's manifest, and the modules
+    of the dependencies."""
+    out: list[str] = []
+    graph = getattr(a.scope, "graph", None)
+    search = getattr(graph, "search", None)
+    if search is None or len(search.packages) == 0:
+        return out
+    try:
+        m = search.manifest
+        if m is not None:
+            out.append(os.path.realpath(m.path))
+            out.append(os.path.realpath(os.path.join(m.dir, "charmi.lock")))
+        for pkg in search.packages:
+            if pkg.manifest is not None:
+                out.append(os.path.realpath(pkg.manifest.path))
+        for ms in graph.modules:
+            if ms.in_dependency():
+                out.append(ms.real_path)
+    except Exception:
+        return out
+    return out
+
+
 def analyze(path: str, text: str, version: int | None = None,
             overlay: dict[str, str] | None = None, files: object = None, target: str | None = None) -> Analysis:
     """Analyze ``text`` as the contents of ``path`` (used for imports and
@@ -348,6 +437,7 @@ def analyze(path: str, text: str, version: int | None = None,
             _analyze(a)
         finally:
             a.embedded = embedded_paths(a)
+            a.package_files = package_files_of(a)
     a.elapsed = time.monotonic() - t0
     return a
 

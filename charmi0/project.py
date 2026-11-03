@@ -5,15 +5,21 @@ A *package* is a directory with a ``charmi.toml``; its *source roots* are
 a ``charmi.toml`` above the input file, the input file's directory is the
 only own root.  The *search path* is, in order: the package's own roots,
 the ``[source] path`` entries of ``charmi.toml`` (relative to it), the
-``-I DIR`` / ``--path DIR`` entries of the command line, dependencies
-(phase 7), and the standard library, which is the source root of package
-``std`` (its modules have paths ``std.*``).  There is no environment
-variable search path: a build depends only on its files and flags.
+``-I DIR`` / ``--path DIR`` entries of the command line, the roots of the
+direct dependencies (phase 7a, ``deps.py``: ``[dependencies]`` entries by
+path or git URL, each a ``SourceRoot`` of kind ``"dep"`` whose modules
+start with the dependency's name), and the standard library, which is the
+source root of package ``std`` (its modules have paths ``std.*``).  Imports
+resolve in the importing module's *package view* (``SearchPath.view_for``).
+The package cache (``$XDG_CACHE_HOME/charmi0/pkg``) chooses which files
+are read, but its content is hash-checked, so a build still depends only on
+its files and flags.
 
 ``charmi.toml`` is read with the standard library's ``tomllib``; only the
 keys of decisions D-101 are understood (``[package] name``, ``version``,
-``main``; ``[source] roots``, ``path``), everything else is ignored with a
-note.  Malformed files and keys of the wrong type are ``D004``.
+``main``; ``[source] roots``, ``path``; ``[build]``; phase 7a:
+``[dependencies]`` and ``[dev-dependencies]``), everything else is ignored
+with a note.  Malformed files and keys of the wrong type are ``D004``.
 
 Paths are kept in the form diagnostics print: a manifest found by walking
 up from a relative input path is named relative to the working directory
@@ -112,6 +118,45 @@ class Manifest:
         # ``[build] link_args``: flags for the linker after the objects
         # (phase 6a, D-337; `--link-arg` adds more).
         self.link_args: list[str] = []
+        # ``[dependencies]`` / ``[dev-dependencies]`` (phase 7a, D-424), in
+        # file order; ``unknown_tables``: top-level tables nothing reads
+        # (kept as notes so 7b can add ``[audit]``).
+        self.dependencies: list[DepSpec] = []
+        self.dev_dependencies: list[DepSpec] = []
+        self.unknown_tables: list[str] = []
+
+
+class DepSpec:
+    """One ``[dependencies]`` / ``[dev-dependencies]`` entry (phase 7a, D-424):
+    ``name`` the key (the module-path prefix the dependency's modules have),
+    ``table`` its table, exactly one of ``path`` (relative to the
+    ``charmi.toml`` holding it) or ``git`` (a URL) with exactly one of
+    ``rev`` / ``tag`` / ``branch``, ``version`` an optional caret
+    requirement, ``span`` the key's line, ``manifest`` the file's path."""
+
+    def __init__(self, name: str, table: str, manifest: str, span: Span | None):
+        self.name = name
+        self.table = table
+        self.manifest = manifest
+        self.span = span
+        self.path: str | None = None
+        self.git: str | None = None
+        self.rev: str | None = None
+        self.tag: str | None = None
+        self.branch: str | None = None
+        self.version: str | None = None
+
+    def ref(self) -> tuple[str, str]:
+        """The requested git ref as (kind, value): ``("rev", "ab12...")``,
+        ``("tag", "v1")`` or ``("branch", "main")``; ``("", "")`` for a path
+        dependency."""
+        if self.rev is not None:
+            return ("rev", self.rev)
+        if self.tag is not None:
+            return ("tag", self.tag)
+        if self.branch is not None:
+            return ("branch", self.branch)
+        return ("", "")
 
 
 # The largest stack size `--main-stack` / `[package] main-stack` accept.
@@ -258,17 +303,19 @@ def read_manifest(path: str, diags: Diagnostics) -> Manifest | None:
             read_source_table(m, value, diags)
         elif key == "build" and isinstance(value, dict):
             read_build_table(m, value, diags)
-        elif key == "package" or key == "source" or key == "build":
+        elif (key == "dependencies" or key == "dev-dependencies") and isinstance(value, dict):
+            read_dependency_table(m, key, value, diags)
+        elif key == "package" or key == "source" or key == "build" or key == "dependencies" \
+                or key == "dev-dependencies":
             diags.error("D004", f"`{key}` in `{path}` must be a table (`[{key}]`)",
                         key_span(src, "", key), label="not a table")
         else:
+            m.unknown_tables.append(key)
             where = key_span(src, key, "")
             if where is None:
                 where = key_span(src, "", key)
             extra = ""
-            if key == "dependencies" or key == "dev-dependencies":
-                extra = " (dependencies arrive with the package manager in phase 7)"
-            elif key == "name" or key == "version" or key == "main":
+            if key == "name" or key == "version" or key == "main":
                 extra = f" (write it in the `[package]` table: `[package]` then `{key} = ...`)"
             elif key == "roots" or key == "path":
                 extra = f" (write it in the `[source]` table: `[source]` then `{key} = [...]`)"
@@ -382,6 +429,228 @@ def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
             diags.note(f"`build.{key}` in `{m.path}` is ignored", key_span(m.source, "build", key))
 
 
+# A tag or branch name `[dependencies]` accepts: the characters of ordinary
+# ref names, no ``..``, not starting with ``-`` or ``/`` (D-424).
+REF_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/+@#=-"
+
+
+def ref_name_problem(text: str) -> str:
+    """Why ``text`` cannot be a git tag or branch name, or ""."""
+    if text == "":
+        return "is empty"
+    for c in text:
+        if c not in REF_CHARS:
+            return f"contains `{c}`"
+    if text[0] == "-" or text[0] == "/" or text[len(text) - 1] == "/" or text[0] == ".":
+        return "starts or ends in `-`, `.` or `/`"
+    if ".." in text or "//" in text or text.endswith(".lock"):
+        return "is not a valid ref name"
+    return ""
+
+
+def url_problem(text: str) -> str:
+    """Why ``text`` cannot be a git URL, or "": it must not look like an
+    option (``--upload-pack=...``) or use a command transport (``ext::``),
+    and has no blanks or control characters (D-424)."""
+    if text == "":
+        return "is empty"
+    if text[0] == "-":
+        return "starts with `-`"
+    cut = text.find("::")
+    if cut > 0:
+        head = text[:cut]
+        helper = True
+        for c in head:
+            if not ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "+"
+                    or c == "-" or c == "."):
+                helper = False  # `http://[::1]/x.git`: an IPv6 host, not `ext::...`
+        if helper:
+            return "uses a helper transport (`ext::...`)"
+    elif cut == 0:
+        return "uses a helper transport (`::`)"
+    for c in text:
+        if ord(c) <= 32 or ord(c) == 127:
+            return "contains a blank or control character"
+    return ""
+
+
+def is_hex(text: str) -> bool:
+    if text == "":
+        return False
+    for c in text:
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")):
+            return False
+    return True
+
+
+def read_dependency_table(m: Manifest, table: str, data: dict, diags: Diagnostics) -> None:
+    """``[dependencies]`` / ``[dev-dependencies]`` (phase 7a, D-424): each
+    entry is a table (inline or ``[dependencies.NAME]``) with ``path`` or
+    ``git`` + one of ``rev`` / ``tag`` / ``branch``, and ``version``.
+    Unknown keys, wrong types, ``path`` with ``git`` and a key that is no
+    identifier (or is ``std``) are D004 at the key's line."""
+    for name in data:
+        value = data[name]
+        span = key_span(m.source, table, name)
+        sub = table + "." + name
+        if span is None:
+            span = key_span(m.source, sub, "")
+        if span is None:
+            span = key_span(m.source, "", table)
+        if not isinstance(value, dict):
+            diags.error("D004", f"`{table}.{name}` in `{m.path}` must be a table such as "
+                        f"`{name} = {{ path = \"../{name}\" }}`", span, label="not a table",
+                        help="a dependency is `{ path = \"DIR\" }` or `{ git = \"URL\", rev = \"HASH\" }` "
+                             "(spec 7.6; decisions D-424)")
+            continue
+        if not is_identifier(name) or name == "std":
+            why = "is `std`, the standard library" if name == "std" else "is not an identifier"
+            if "-" in name and is_identifier(name.replace("-", "_")):
+                why = "has a `-`"
+                hint = f"write `{name.replace('-', '_')}`: the key is the dependency's name with `-` as `_`"
+            else:
+                hint = "the key is the module path the dependency's modules start with, e.g. `http`"
+            diags.error("D004", f"the dependency key `{name}` in `{m.path}` {why}", span, label="not a package name",
+                        help=hint + " (decisions D-424)")
+            continue
+        spec = DepSpec(name, table, m.path, span)
+        ok = True
+        for key in value:
+            v = value[key]
+            kspan = key_span(m.source, sub, key)
+            if kspan is None:
+                kspan = span
+            if key == "path" or key == "git" or key == "rev" or key == "tag" or key == "branch" or key == "version":
+                if not isinstance(v, str) or v == "":
+                    diags.error("D004", f"`{table}.{name}.{key}` in `{m.path}` must be a non-empty string",
+                                kspan, label="not a string")
+                    ok = False
+                    continue
+                if key == "path":
+                    spec.path = v
+                elif key == "git":
+                    spec.git = v
+                    why2 = url_problem(v)
+                    if why2 != "":
+                        diags.error("D004", f"`{table}.{name}.git` in `{m.path}` {why2}", kspan,
+                                    label="not a usable URL", help="write e.g. `https://host/user/repo.git` "
+                                    "or `file:///dir/repo.git` (decisions D-424)")
+                        ok = False
+                elif key == "rev":
+                    if len(v) < 7 or len(v) > 40 or not is_hex(v):
+                        diags.error("D004", f"`{table}.{name}.rev` in `{m.path}` must be 7 to 40 hex digits "
+                                    f"(a commit), found `{v}`", kspan, label="not a commit",
+                                    help="use `tag = \"v1\"` or `branch = \"main\"` to name a ref "
+                                         "(decisions D-424)")
+                        ok = False
+                    else:
+                        spec.rev = v.lower()
+                elif key == "tag" or key == "branch":
+                    why2 = ref_name_problem(v)
+                    if why2 != "":
+                        diags.error("D004", f"`{table}.{name}.{key}` in `{m.path}` {why2}: `{v}`", kspan,
+                                    label=f"not a {key} name")
+                        ok = False
+                    elif key == "tag":
+                        spec.tag = v
+                    else:
+                        spec.branch = v
+                else:
+                    spec.version = v
+            else:
+                diags.error("D004", f"unknown key `{key}` in `{table}.{name}` of `{m.path}`", kspan,
+                            label="unknown dependency key",
+                            help="a dependency takes `path`, `git` with one of `rev` / `tag` / `branch`, and "
+                                 "`version` (decisions D-424)")
+                ok = False
+        if not ok:
+            continue
+        refs = 0
+        for r in (spec.rev, spec.tag, spec.branch):
+            if r is not None:
+                refs += 1
+        if spec.path is not None and spec.git is not None:
+            diags.error("D004", f"`{table}.{name}` in `{m.path}` has both `path` and `git`", span,
+                        label="two sources", help="a dependency has one source: remove one of them (decisions D-424)")
+            continue
+        if spec.path is None and spec.git is None:
+            diags.error("D004", f"`{table}.{name}` in `{m.path}` has neither `path` nor `git`", span,
+                        label="no source", help=f'write `{name} = {{ path = "../{name}" }}` (decisions D-424)')
+            continue
+        if spec.path is not None and refs > 0:
+            diags.error("D004", f"`{table}.{name}` in `{m.path}` is a path dependency with `rev`, `tag` or "
+                        "`branch`", span, label="a ref of a path", help="remove the ref, or use `git` (decisions D-424)")
+            continue
+        if spec.git is not None and refs != 1:
+            diags.error("D004", f"`{table}.{name}` in `{m.path}` must have exactly one of `rev`, `tag` and "
+                        f"`branch`, found {refs}", span, label="needs one ref",
+                        help='write e.g. `rev = "0123abc"`, `tag = "v1"` or `branch = "main"` (decisions D-424)')
+            continue
+        if spec.version is not None and parse_requirement(spec.version) is None:
+            diags.error("D004", f"`{table}.{name}.version` in `{m.path}` must be a version requirement such as "
+                        f"`\"1.2\"`, found `{spec.version}`", span, label="not a version requirement",
+                        help="digits separated by dots, optionally after `^` (decisions D-424)")
+            continue
+        if table == "dependencies":
+            m.dependencies.append(spec)
+        else:
+            m.dev_dependencies.append(spec)
+
+
+def parse_version(text: str) -> list[int] | None:
+    """``"1.2.3"`` -> [1, 2, 3] (one to three numeric components; a
+    ``-pre`` or ``+build`` suffix is dropped), else None."""
+    t = text.strip()
+    cut = len(t)
+    for i in range(len(t)):
+        if t[i] == "-" or t[i] == "+":
+            cut = i
+            break
+    t = t[:cut]
+    if t == "":
+        return None
+    out: list[int] = []
+    for part in t.split("."):
+        if part == "" or len(part) > 9:
+            return None
+        for c in part:
+            if c < "0" or c > "9":
+                return None
+        out.append(int(part))
+    if len(out) > 3:
+        return None
+    return out
+
+
+def parse_requirement(text: str) -> list[int] | None:
+    """A caret requirement ``"1.2"`` / ``"^1.2.3"`` as its components."""
+    t = text.strip()
+    if t.startswith("^"):
+        t = t[1:]
+    return parse_version(t)
+
+
+def version_matches(req: list[int], version: list[int]) -> bool:
+    """Caret semantics: at least ``req``, below the next bump of its first
+    non-zero component (``1.2`` -> ``< 2``, ``0.2`` -> ``< 0.3``, ``0.0.3``
+    -> exactly ``0.0.3``)."""
+    r = list(req)
+    while len(r) < 3:
+        r.append(0)
+    v = list(version)
+    while len(v) < 3:
+        v.append(0)
+    if v < r:
+        return False
+    pivot = len(req) - 1
+    for i in range(len(req)):
+        if req[i] != 0:
+            pivot = i
+            break
+    upper = r[:pivot] + [r[pivot] + 1] + [0] * (2 - pivot)
+    return v < upper
+
+
 def read_source_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
     for key in table:
         value = table[key]
@@ -405,36 +674,92 @@ def read_source_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
 # Source roots and the search path
 
 
+class PackageInfo:
+    """A package of the build (phase 7a, D-424): the program's own
+    (``kind`` "root"; ``manifest`` None without a ``charmi.toml``), a
+    dependency ("dep") or the standard library ("std").  ``name``: the
+    module-path prefix of a dependency's modules (its ``[package] name``
+    with ``-`` as ``_``); ``deps`` / ``dev_deps``: the packages its
+    ``[dependencies]`` / ``[dev-dependencies]`` entries name;
+    ``dev_only``: only a dev-dependency of the root reaches it; ``spec``:
+    the entry that first required it (None for the root), ``chain``: the
+    package names from the root to it; ``source`` / ``url`` / ``commit`` /
+    ``hash`` / ``subdir``: the ``charmi.lock`` fields (``source`` is
+    ``path+DIR`` or ``git+URL``); ``checkout``: the real path of the git
+    checkout it lies in ("" for a path package); ``roots``: its source
+    root directories as printed."""
+
+    def __init__(self, name: str, dir: str, manifest: "Manifest | None", kind: str):
+        self.name = name
+        self.dir = dir
+        self.real = os.path.realpath(dir) if dir != "" else ""
+        self.manifest = manifest
+        self.kind = kind
+        self.version = ""
+        self.deps: list[PackageInfo] = []
+        self.dev_deps: list[PackageInfo] = []
+        self.dev_only = False
+        self.spec: DepSpec | None = None
+        self.chain: list[str] = []
+        self.source = ""
+        self.url = ""
+        self.commit = ""
+        self.hash = ""
+        self.subdir = ""
+        self.checkout = ""
+        self.roots: list[str] = []
+
+    def label(self) -> str:
+        """``util`` / ``http 1.2.0``, for messages."""
+        if self.version != "":
+            return f"{self.name} {self.version}"
+        return self.name
+
+
 class SourceRoot:
     """One directory of the search path.  ``dir``: as printed; ``real``:
     its real path; ``prefix``: the module-path segments its modules start
-    with (``["std"]`` for the standard library, else empty); ``kind``:
-    ``"package"`` (an own root from ``charmi.toml``), ``"file"`` (the input
-    file's directory, no ``charmi.toml``), ``"path"`` (``[source] path``),
-    ``"cli"`` (``-I``), ``"std"``, ``"tests"`` (a package's ``tests/``
-    directory while `charmi0 test` tests the package, phase 5a)."""
+    with (``["std"]`` for the standard library, the dependency's name for a
+    dependency, else empty); ``kind``: ``"package"`` (an own root from
+    ``charmi.toml``), ``"file"`` (the input file's directory, no
+    ``charmi.toml``), ``"path"`` (``[source] path``), ``"cli"`` (``-I``),
+    ``"dep"`` (a dependency's source root, phase 7a), ``"std"``,
+    ``"tests"`` (a package's ``tests/`` directory while `charmi0 test`
+    tests the package, phase 5a).  ``package``: the ``PackageInfo`` it
+    belongs to (None only for roots built by hand)."""
 
-    def __init__(self, dir: str, prefix: list[str], kind: str):
+    def __init__(self, dir: str, prefix: list[str], kind: str, package: PackageInfo | None = None):
         self.dir = dir
         self.real = os.path.realpath(dir)
         self.prefix = prefix
         self.kind = kind
+        self.package = package
 
     def describe(self) -> str:
         if self.kind == "std":
             return f"`{self.dir}` (standard library, `std.*`)"
+        if self.kind == "dep" and self.package is not None:
+            return f"`{self.dir}` (package `{self.package.name}`)"
         return f"`{self.dir}`"
 
 
 class SearchPath:
     """The source roots imports search, in order (spec 7.6 "Search path").
     ``manifest`` is the package's ``charmi.toml`` (None without one);
-    ``stdlib`` the standard library directory."""
+    ``stdlib`` the standard library directory.  Phase 7a (D-424):
+    ``root_pkg`` is the program's own package, ``packages`` the
+    dependencies in graph order, ``std_pkg`` the standard library; an
+    import resolves in the importing module's *view* (``view_for``)."""
 
     def __init__(self, manifest: Manifest | None, stdlib: str):
         self.manifest = manifest
         self.stdlib = stdlib
         self.roots: list[SourceRoot] = []
+        self.root_pkg = PackageInfo("", "", None, "root")
+        self.std_pkg = PackageInfo("std", stdlib, None, "std")
+        self.packages: list[PackageInfo] = []
+        self.failed_packages: set[str] = set()  # dependencies that did not resolve (deps.Graph.failed)
+        self.views: dict[tuple[int, bool], list[tuple[SourceRoot, list[str]]]] = {}
 
     def own_roots(self) -> list[SourceRoot]:
         out: list[SourceRoot] = []
@@ -443,37 +768,90 @@ class SearchPath:
                 out.append(r)
         return out
 
-    def rest_in(self, root: SourceRoot, segs: list[str]) -> list[str] | None:
-        """``segs`` without ``root.prefix``, or None if it does not start
-        with it."""
-        if len(segs) < len(root.prefix):
+    def view_for(self, pkg: PackageInfo | None, tests: bool) -> list[tuple[SourceRoot, list[str]]]:
+        """The roots a module of package ``pkg`` imports from, each with the
+        prefix an import spells for it (phase 7a, D-424): the package's own
+        roots unprefixed, then its direct dependencies' roots under their
+        names (the root package's dev-dependencies only for a module of its
+        ``tests/`` root, ``tests``), then ``std``.  None and the standard
+        library see the root package's view (no behaviour change)."""
+        if pkg is None or pkg.kind == "std":
+            pkg = self.root_pkg
+            tests = False
+        key = (id(pkg), tests)
+        got = self.views.get(key)
+        if got is not None:
+            return got
+        visible: list[PackageInfo] = list(pkg.deps)
+        if pkg.kind == "root" and tests:
+            for d in pkg.dev_deps:
+                if d not in visible:
+                    visible.append(d)
+        out: list[tuple[SourceRoot, list[str]]] = []
+        for r in self.roots:
+            if r.kind == "std" or r.package is None or r.package is pkg:
+                out.append((r, [] if r.package is pkg and r.kind != "std" else r.prefix))
+            elif r.package in visible:
+                out.append((r, r.prefix))
+        self.views[key] = out
+        return out
+
+    def global_view(self) -> list[tuple[SourceRoot, list[str]]]:
+        """Every root under its global prefix (the module paths of the
+        whole build)."""
+        out: list[tuple[SourceRoot, list[str]]] = []
+        for r in self.roots:
+            out.append((r, r.prefix))
+        return out
+
+    def rest_in(self, root: SourceRoot, segs: list[str], prefix: list[str] | None = None) -> list[str] | None:
+        """``segs`` without ``prefix`` (default ``root.prefix``), or None if
+        it does not start with it."""
+        if prefix is None:
+            prefix = root.prefix
+        if len(segs) < len(prefix):
             return None
         i = 0
-        while i < len(root.prefix):
-            if segs[i] != root.prefix[i]:
+        while i < len(prefix):
+            if segs[i] != prefix[i]:
                 return None
             i += 1
-        return segs[len(root.prefix):]
+        return segs[len(prefix):]
 
-    def module_files(self, segs: list[str]) -> list[tuple[SourceRoot, str]]:
-        """Every ``(root, file)`` where module ``segs`` exists, in search
-        order: ``<root>/a/b.charmi`` for module ``a.b`` (a regular file)."""
-        out: list[tuple[SourceRoot, str]] = []
-        for root in self.roots:
-            rest = self.rest_in(root, segs)
+    def module_entries(self, segs: list[str],
+                       view: list[tuple[SourceRoot, list[str]]] | None = None) -> list[tuple[SourceRoot, str, list[str]]]:
+        """Every ``(root, file, global segments)`` where module ``segs``
+        (as imported from ``view``; default: the global paths) exists, in
+        search order: ``<root>/a/b.charmi`` for module ``a.b``."""
+        if view is None:
+            view = self.global_view()
+        out: list[tuple[SourceRoot, str, list[str]]] = []
+        for root, prefix in view:
+            rest = self.rest_in(root, segs, prefix)
             if rest is None or len(rest) == 0:
                 continue
             path = os.path.join(root.dir, *rest) + SOURCE_EXT
             if os.path.isfile(path):
-                out.append((root, path))
+                out.append((root, path, list(root.prefix) + rest))
         return out
 
-    def odd_module_paths(self, segs: list[str]) -> list[str]:
+    def module_files(self, segs: list[str],
+                     view: list[tuple[SourceRoot, list[str]]] | None = None) -> list[tuple[SourceRoot, str]]:
+        """Every ``(root, file)`` where module ``segs`` exists, in search
+        order: ``<root>/a/b.charmi`` for module ``a.b`` (a regular file)."""
+        out: list[tuple[SourceRoot, str]] = []
+        for root, path, _g in self.module_entries(segs, view):
+            out.append((root, path))
+        return out
+
+    def odd_module_paths(self, segs: list[str], view: list[tuple[SourceRoot, list[str]]] | None = None) -> list[str]:
         """Paths ``<root>/a/b.charmi`` that exist but are not regular files
         (a directory named ``b.charmi``), for N009's message."""
+        if view is None:
+            view = self.global_view()
         out: list[str] = []
-        for root in self.roots:
-            rest = self.rest_in(root, segs)
+        for root, prefix in view:
+            rest = self.rest_in(root, segs, prefix)
             if rest is None or len(rest) == 0:
                 continue
             path = os.path.join(root.dir, *rest) + SOURCE_EXT
@@ -481,12 +859,15 @@ class SearchPath:
                 out.append(path)
         return out
 
-    def package_dirs(self, segs: list[str]) -> list[tuple[SourceRoot, str]]:
+    def package_dirs(self, segs: list[str],
+                     view: list[tuple[SourceRoot, list[str]]] | None = None) -> list[tuple[SourceRoot, str]]:
         """Every ``(root, directory)`` of package ``segs``, in search order
         (``std`` alone is the standard library root itself)."""
+        if view is None:
+            view = self.global_view()
         out: list[tuple[SourceRoot, str]] = []
-        for root in self.roots:
-            rest = self.rest_in(root, segs)
+        for root, prefix in view:
+            rest = self.rest_in(root, segs, prefix)
             if rest is None:
                 continue
             path = root.dir
@@ -495,6 +876,47 @@ class SearchPath:
             if os.path.isdir(path):
                 out.append((root, path))
         return out
+
+    def dependency_link_args(self) -> list[str]:
+        """The ``[build] link_args`` of the dependencies in graph order (a
+        self-contained ``-L`` / ``-l`` / ``-Wl,`` flag once; D-337, D-424)."""
+        out: list[str] = []
+        for pkg in self.packages:
+            if pkg.manifest is None:
+                continue
+            for a in pkg.manifest.link_args:
+                if (a.startswith("-L") or a.startswith("-l") or a.startswith("-Wl,")) and a in out:
+                    continue
+                out.append(a)
+        return out
+
+    def package_of_file(self, path: str) -> PackageInfo | None:
+        """The dependency whose directory holds the file ``path`` (as
+        printed; the innermost one), or None."""
+        norm = os.path.normpath(path)
+        best: PackageInfo | None = None
+        for p in self.packages:
+            d = os.path.normpath(p.dir if p.dir != "" else ".")
+            if norm.startswith(d + os.sep):
+                if best is None or len(os.path.normpath(best.dir)) < len(d):
+                    best = p
+        return best
+
+    def hidden_package(self, segs: list[str], pkg: PackageInfo | None, tests: bool) -> PackageInfo | None:
+        """The package of the build named ``segs[0]`` that the view of
+        ``pkg`` does not see (a transitive dependency, or a dev-dependency
+        outside ``tests/``), for N009's help; None if there is none."""
+        if len(segs) == 0:
+            return None
+        view = self.view_for(pkg, tests)
+        for p in self.packages:
+            if p.name != segs[0]:
+                continue
+            for r, _prefix in view:
+                if r.package is p:
+                    return None
+            return p
+        return None
 
     def locate(self, path: str) -> tuple[SourceRoot, list[str]] | None:
         """The first root containing the file ``path`` and its module path
@@ -570,11 +992,15 @@ class SearchPath:
                     return f"its path under the source root `{root.dir}` has `{p}`, which is not an identifier"
         return ""
 
-    def describe(self) -> str:
+    def describe(self, view: list[tuple[SourceRoot, list[str]]] | None = None) -> str:
         """The roots, for messages: ``` `src`, `vendor` and `std` ```."""
         names: list[str] = []
-        for r in self.roots:
-            names.append(r.describe())
+        if view is None:
+            for r in self.roots:
+                names.append(r.describe())
+        else:
+            for r, _prefix in view:
+                names.append(r.describe())
         if len(names) == 0:
             return "(no source roots)"
         if len(names) == 1:
@@ -589,26 +1015,54 @@ def default_stdlib() -> str:
 
 
 def make_search_path(manifest: Manifest | None, entry_dir: str, cli_paths: list[str],
-                     stdlib: str | None) -> SearchPath:
+                     stdlib: str | None, graph: object = None) -> SearchPath:
     """The search path of a program: the package's roots and ``[source]
     path`` entries (both relative to ``charmi.toml``) when there is a
     manifest, else ``entry_dir``; then ``cli_paths`` (``-I``), then the
-    standard library (decisions D-100)."""
+    roots of the dependencies of ``graph`` (a ``deps.Graph``, phase 7a),
+    then the standard library (decisions D-100, D-424)."""
     if stdlib is None:
         stdlib = default_stdlib()
     sp = SearchPath(manifest, stdlib)
+    root_pkg = sp.root_pkg
     if manifest is not None:
+        root_pkg.dir = manifest.dir
+        root_pkg.real = os.path.realpath(manifest.dir if manifest.dir != "" else ".")
+        root_pkg.manifest = manifest
+        if manifest.name is not None:
+            root_pkg.name = manifest.name
+        if manifest.version is not None:
+            root_pkg.version = manifest.version
         for r in manifest.roots:
-            sp.roots.append(SourceRoot(os.path.normpath(os.path.join(manifest.dir, r)), [], "package"))
+            sp.roots.append(SourceRoot(os.path.normpath(os.path.join(manifest.dir, r)), [], "package", root_pkg))
         for p in manifest.path_entries:
-            sp.roots.append(SourceRoot(os.path.normpath(os.path.join(manifest.dir, p)), [], "path"))
+            sp.roots.append(SourceRoot(os.path.normpath(os.path.join(manifest.dir, p)), [], "path", root_pkg))
     else:
         if entry_dir == "":
             entry_dir = "."
-        sp.roots.append(SourceRoot(entry_dir, [], "file"))
+        sp.roots.append(SourceRoot(entry_dir, [], "file", root_pkg))
     for p in cli_paths:
-        sp.roots.append(SourceRoot(os.path.normpath(p), [], "cli"))
-    sp.roots.append(SourceRoot(stdlib, ["std"], "std"))
+        sp.roots.append(SourceRoot(os.path.normpath(p), [], "cli", root_pkg))
+    if graph is not None:
+        graph.install(sp)  # type: ignore[attr-defined]
+    sp.roots.append(SourceRoot(stdlib, ["std"], "std", sp.std_pkg))
+    return sp
+
+
+def search_path_with_deps(manifest: Manifest | None, entry_dir: str, cli_paths: list[str], stdlib: str | None,
+                          diags: Diagnostics, package_cache: str | None = None) -> SearchPath:
+    """``make_search_path`` with the dependencies of ``manifest``, read
+    from its ``charmi.lock`` and the package cache without touching the
+    network (D009 for a git dependency that is stale or not cached, D008
+    for a dependency that cannot be resolved; phase 7a, D-424)."""
+    graph = None
+    if manifest is not None and (len(manifest.dependencies) > 0 or len(manifest.dev_dependencies) > 0):
+        from . import deps
+        graph = deps.load_for_build(manifest, diags, package_cache)
+    sp = make_search_path(manifest, entry_dir, cli_paths, stdlib, graph)
+    if graph is not None:
+        from . import deps
+        deps.check_roots(sp, diags)
     return sp
 
 
@@ -619,7 +1073,7 @@ def make_search_path(manifest: Manifest | None, entry_dir: str, cli_paths: list[
 TESTS_DIR = "tests"
 
 
-def add_tests_root(sp: SearchPath) -> SourceRoot | None:
+def add_tests_root(sp: SearchPath, diags: Diagnostics | None = None) -> SourceRoot | None:
     """Add the package's ``tests/`` directory (if it exists) as a source
     root of kind ``"tests"`` after the own roots and ``[source] path``
     entries; returns it (None without a package or the directory)."""
@@ -632,12 +1086,31 @@ def add_tests_root(sp: SearchPath) -> SourceRoot | None:
     for r in sp.roots:
         if r.kind == "tests" or r.real == os.path.realpath(d):
             return None
-    root = SourceRoot(d, [], "tests")
+    root = SourceRoot(d, [], "tests", sp.root_pkg)
     k = 0
     while k < len(sp.roots) and (sp.roots[k].kind == "package" or sp.roots[k].kind == "path"):
         k += 1
     sp.roots.insert(k, root)
+    sp.views = {}
+    if diags is not None and len(sp.packages) > 0:
+        from . import deps
+        deps.check_roots(sp, diags)
     return root
+
+
+def add_tests_root_for_file(sp: SearchPath, path: str, diags: Diagnostics | None = None) -> SourceRoot | None:
+    """``add_tests_root`` when the file ``path`` is below the package's
+    ``tests/`` directory: a test file built, checked or tested on its own
+    (or open in the language server) is a module of the ``tests/`` root
+    and sees the ``[dev-dependencies]`` (decisions D-429)."""
+    m = sp.manifest
+    if m is None:
+        return None
+    d = os.path.realpath(os.path.join(m.dir, TESTS_DIR))
+    real = os.path.realpath(path)
+    if not real.startswith(d + os.sep):
+        return None
+    return add_tests_root(sp, diags)
 
 
 def drop_file_root(sp: SearchPath) -> None:
@@ -648,6 +1121,7 @@ def drop_file_root(sp: SearchPath) -> None:
         if r.kind != "file":
             roots.append(r)
     sp.roots = roots
+    sp.views = {}
 
 
 def module_files_under(d: str) -> list[str]:
@@ -674,7 +1148,7 @@ def module_files_under(d: str) -> list[str]:
 
 
 def search_path_for_file(path: str, cli_paths: list[str], stdlib: str | None,
-                         diags: Diagnostics) -> SearchPath:
+                         diags: Diagnostics, package_cache: str | None = None) -> SearchPath:
     """The search path of a program whose entry is the file ``path``: the
     ``charmi.toml`` found by walking up from its directory, if any
     (``charmi0 build FILE`` uses the enclosing package's roots)."""
@@ -683,7 +1157,7 @@ def search_path_for_file(path: str, cli_paths: list[str], stdlib: str | None,
     manifest: Manifest | None = None
     if found is not None:
         manifest = read_manifest(found, diags)
-    return make_search_path(manifest, d, cli_paths, stdlib)
+    return search_path_with_deps(manifest, d, cli_paths, stdlib, diags, package_cache)
 
 
 def entry_module_file(sp: SearchPath) -> tuple[str, str]:

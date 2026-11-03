@@ -323,6 +323,13 @@ ERROR_CODES: dict[str, str] = {
     # errors (nothing is written).
     "D006": "libclang is not available for `charmi0 bindgen`",
     "D007": "the C header does not parse",
+    # Packages (phase 7a, decisions D-424): a dependency that cannot be
+    # resolved (no name or version, two sources for one name, a cycle, a
+    # name that equals a module of another root, overlapping roots) and a
+    # lockfile or package-cache problem (stale or missing lock, not cached,
+    # hash mismatch, git failure).
+    "D008": "dependency resolution failed",
+    "D009": "lockfile or package cache problem",
     "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }

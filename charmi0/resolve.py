@@ -454,7 +454,12 @@ class ModuleScope:
       (``"net.http"``, "" directly under a root); ``package_dir``: the real
       path of the file's directory, which decides ``pub(package)``
       (D-104); ``root``: its ``project.SourceRoot`` (None for an entry file
-      outside every root).
+      outside every root).  Phase 7a (D-424): ``package``: the
+      ``project.PackageInfo`` it belongs to (None: the root package, or an
+      entry file outside every root); ``local_segs`` / ``local_package_path``:
+      the module path in its own package (``client`` for ``http.client`` in
+      package ``http``; ``segs`` is the global path), which ``package a.b``
+      lines and the module's own imports use.
     * ``display_name``: prefix of the module's qualified names in messages
       and type names (``net.http.client.Request``); "" for the entry module
       (decisions D-085).  ``link_prefix``: prefix of its functions' link
@@ -478,6 +483,9 @@ class ModuleScope:
         self.package_path = ""
         self.package_dir = ""
         self.root: P.SourceRoot | None = None
+        self.package: P.PackageInfo | None = None
+        self.local_segs: list[str] = []
+        self.local_package_path = ""
         self.display_name = ""
         self.link_prefix = ""
         self.index = 0
@@ -529,6 +537,31 @@ class ModuleScope:
         self.package_path = ".".join(pkg)
         self.package_dir = os.path.dirname(os.path.realpath(self.path))
         self.root = root
+        local = segs
+        self.package = None
+        if root is not None:
+            self.package = root.package
+            if root.kind == "dep" and len(segs) >= len(root.prefix):
+                local = segs[len(root.prefix):]
+        self.local_segs = local
+        lpkg: list[str] = []
+        j = 0
+        while j + 1 < len(local):
+            lpkg.append(local[j])
+            j += 1
+        self.local_package_path = ".".join(lpkg)
+
+    def view(self) -> list[tuple[P.SourceRoot, list[str]]]:
+        """The roots this module's imports search, with the prefix each is
+        imported under (``SearchPath.view_for``, D-424)."""
+        assert self.graph is not None
+        tests = self.root is not None and self.root.kind == "tests"
+        return self.graph.search.view_for(self.package, tests)
+
+    def in_dependency(self) -> bool:
+        """The module is a file of a dependency package (not the root
+        package, not the standard library)."""
+        return self.root is not None and self.root.kind == "dep"
 
 
 class ModuleGraph:
@@ -989,7 +1022,7 @@ def check_package_decl(ms: ModuleScope, diags: Diagnostics) -> None:
         return
     span = ms.module.package_span
     written = ".".join(pkg)
-    if written == ms.package_path and ms.root is not None:
+    if written == ms.local_package_path and ms.root is not None:
         return
     if ms.root is None:
         reason = ""
@@ -1006,15 +1039,15 @@ def check_package_decl(ms: ModuleScope, diags: Diagnostics) -> None:
                     help="remove the `package` line: only files under a source root belong to a package "
                          "(spec 7.6; decisions D-102)")
         return
-    if ms.package_path == "":
+    if ms.local_package_path == "":
         diags.error("N010", f"`package {written}` does not match the directory of `{ms.path}`: it is directly "
                     f"under the source root `{ms.root.dir}`", span, label="wrong package",
                     help="remove the `package` line: files directly under a source root have no package "
                          "(spec 7.6; decisions D-102)")
         return
     diags.error("N010", f"`package {written}` does not match the directory of `{ms.path}`: it is in package "
-                f"`{ms.package_path}`", span, label="wrong package",
-                help=f"write `package {ms.package_path}`, or move the file to the directory of package "
+                f"`{ms.local_package_path}`", span, label="wrong package",
+                help=f"write `package {ms.local_package_path}`, or move the file to the directory of package "
                      f"`{written}` (spec 7.6; decisions D-102)")
 
 
@@ -1120,6 +1153,10 @@ def load_module(graph: ModuleGraph, root: P.SourceRoot, path: str, segs: list[st
         # Code values show a standard-library file by its place in the
         # library, not where it is installed (phase 4e, decisions D-179).
         src.value_path = "<std>/" + "/".join(segs[1:]) + P.SOURCE_EXT
+    elif root.kind == "dep" and root.package is not None:
+        # ... and a dependency's by its place in the package, so the package
+        # cache's path reaches no code value or binary (phase 7a, D-424).
+        src.value_path = root.package.name + "/" + "/".join(segs[1:]) + P.SOURCE_EXT
     ms.set_module_path(segs, root)
     graph.add(ms)  # its display name is chosen once every module is loaded
     return ms
@@ -1175,18 +1212,41 @@ def relative_help(decl: ast.ImportDecl, importer: ModuleScope, search: P.SearchP
     return f"write `import {path_text(loc[1])}{alias}`: imports are absolute module paths (spec 7.6; decisions D-103)"
 
 
-def not_found_error(decl: ast.ImportDecl, segs: list[str], search: P.SearchPath, diags: Diagnostics) -> None:
+def view_of(importer: ModuleScope | None) -> list[tuple[P.SourceRoot, list[str]]] | None:
+    """The importing module's package view, or None (the global paths) for
+    an import made by no module (the implicit ones)."""
+    if importer is None or importer.graph is None:
+        return None
+    return importer.view()
+
+
+def not_found_error(decl: ast.ImportDecl, segs: list[str], search: P.SearchPath, diags: Diagnostics,
+                    importer: ModuleScope | None = None) -> None:
     text = path_text(segs)
-    odd = search.odd_module_paths(segs)
+    view = view_of(importer)
+    if len(segs) > 0 and segs[0] in search.failed_packages and importer is not None:
+        return  # the dependency itself failed (D004, D008, D009): reported once, not at every import
+    odd = search.odd_module_paths(segs, view)
     if len(odd) > 0:
         diags.error("N009", f"cannot find module `{text}`: `{odd[0]}` is not a regular file", decl.span,
                     label="not a module file",
                     help="a module is a file `name.charmi`; a directory is a package (decisions D-103)")
         return
-    diags.error("N009", f"cannot find module `{text}` on the search path ({search.describe()})", decl.span,
-                label="module not found",
-                help=f"module `{text}` is the file `{'/'.join(segs)}.charmi` under a source root "
-                     "(spec 7.6; decisions D-100)")
+    help = f"module `{text}` is the file `{'/'.join(segs)}.charmi` under a source root (spec 7.6; decisions D-100)"
+    if importer is not None:
+        hidden = search.hidden_package(segs, importer.package, importer.root is not None
+                                       and importer.root.kind == "tests")
+        if hidden is not None:
+            where = "the root `charmi.toml`" if importer.package is None or importer.package.kind != "dep" \
+                else f"the `charmi.toml` of `{importer.package.name}`"
+            if hidden.dev_only and (importer.package is None or importer.package.kind != "dep"):
+                help = (f"`{hidden.name}` is a `[dev-dependencies]` entry, visible only to modules of the "
+                        f"`tests/` root (decisions D-424)")
+            else:
+                help = (f"add `{hidden.name}` to `[dependencies]` in {where}: a package sees its own direct "
+                        f"dependencies only (decisions D-424)")
+    diags.error("N009", f"cannot find module `{text}` on the search path ({search.describe(view)})", decl.span,
+                label="module not found", help=help)
 
 
 def package_error(decl: ast.ImportDecl, segs: list[str], dirs: list[tuple[P.SourceRoot, str]],
@@ -1204,20 +1264,25 @@ def package_error(decl: ast.ImportDecl, segs: list[str], dirs: list[tuple[P.Sour
                 label="a package", help=help)
 
 
-def find_module(graph: ModuleGraph, segs: list[str], span: Span,
-                diags: Diagnostics) -> tuple[bool, ModuleScope | None]:
-    """(exists, scope) of module ``segs``: the first root that has it wins
-    (N013 for the others); scope is None if the file cannot be read."""
-    found = graph.search.module_files(segs)
-    if len(found) == 0:
+def find_module(graph: ModuleGraph, segs: list[str], span: Span | None, diags: Diagnostics,
+                importer: ModuleScope | None = None) -> tuple[bool, ModuleScope | None]:
+    """(exists, scope) of module ``segs`` as ``importer`` imports it (its
+    package view; default the global paths): the first root that has it
+    wins (N013 for the others); scope is None if the file cannot be read."""
+    entries = graph.search.module_entries(segs, view_of(importer))
+    if len(entries) == 0:
         return False, None
-    warn_shadowed(graph, path_text(segs), found, span, diags)
+    found: list[tuple[P.SourceRoot, str]] = []
+    for e in entries:
+        found.append((e[0], e[1]))
+    gsegs = entries[0][2]
+    warn_shadowed(graph, path_text(gsegs), found, span, diags)
     root, path = found[0]
-    return True, load_module(graph, root, path, segs, span, diags)
+    return True, load_module(graph, root, path, gsegs, span, diags)
 
 
 def package_modules(graph: ModuleGraph, segs: list[str], dirs: list[tuple[P.SourceRoot, str]], span: Span,
-                    diags: Diagnostics) -> list[tuple[str, ModuleScope]]:
+                    diags: Diagnostics, importer: ModuleScope | None = None) -> list[tuple[str, ModuleScope]]:
     """Every module of package ``segs`` (``import a.b.*``), by short name,
     sorted by name: each ``*.charmi`` file directly in one of its
     directories, the first root winning (D-103)."""
@@ -1240,7 +1305,7 @@ def package_modules(graph: ModuleGraph, segs: list[str], dirs: list[tuple[P.Sour
     for name in names:
         msegs = list(segs)
         msegs.append(name)
-        exists, ms = find_module(graph, msegs, span, diags)
+        exists, ms = find_module(graph, msegs, span, diags, importer)
         if exists and ms is not None:
             out.append((name, ms))
     return out
@@ -1251,6 +1316,7 @@ def plan_import(graph: ModuleGraph, importer: ModuleScope, decl: ast.ImportDecl,
     """Resolve an import's path to a module, an item of a module, or a
     package (loading the modules it names), reporting N009 / T015."""
     search = graph.search
+    view = view_of(importer)
     if decl.relative:
         diags.error("N009", f"relative imports were removed: `import {import_text(decl)}`", decl.span,
                     label="relative import", help=relative_help(decl, importer, search))
@@ -1260,23 +1326,23 @@ def plan_import(graph: ModuleGraph, importer: ModuleScope, decl: ast.ImportDecl,
         return ImportPlan(decl, "")
     exported = decl.is_pub or decl.pub_package
     if decl.star:
-        exists, ms = find_module(graph, segs, decl.span, diags)
+        exists, ms = find_module(graph, segs, decl.span, diags, importer)
         if exists:
             plan = ImportPlan(decl, "star-module")
             plan.target = ms
         else:
-            dirs = search.package_dirs(segs)
+            dirs = search.package_dirs(segs, view)
             if len(dirs) == 0:
-                not_found_error(decl, segs, search, diags)
+                not_found_error(decl, segs, search, diags, importer)
                 return ImportPlan(decl, "")
             plan = ImportPlan(decl, "star-package")
-            plan.modules = package_modules(graph, segs, dirs, decl.span, diags)
+            plan.modules = package_modules(graph, segs, dirs, decl.span, diags, importer)
         if exported:
             diags.error("T015", f"an on-demand import cannot be `pub`: `import {import_text(decl)}`", decl.span,
                         label="re-exports names",
                         help="only a module import (`pub import a.b`) can be re-exported (decisions D-103)")
         return plan
-    exists, ms = find_module(graph, segs, decl.span, diags)
+    exists, ms = find_module(graph, segs, decl.span, diags, importer)
     if exists:
         plan = ImportPlan(decl, "module")
         plan.target = ms
@@ -1287,7 +1353,7 @@ def plan_import(graph: ModuleGraph, importer: ModuleScope, decl: ast.ImportDecl,
         while i + 1 < len(segs):
             prefix.append(segs[i])
             i += 1
-        pexists, pms = find_module(graph, prefix, decl.span, diags)
+        pexists, pms = find_module(graph, prefix, decl.span, diags, importer)
         if pexists:
             plan = ImportPlan(decl, "item")
             plan.target = pms
@@ -1297,11 +1363,11 @@ def plan_import(graph: ModuleGraph, importer: ModuleScope, decl: ast.ImportDecl,
                             help="only a module import (`pub import a.b`) can be re-exported; import the item "
                                  "where it is used (decisions D-103)")
             return plan
-    dirs = search.package_dirs(segs)
+    dirs = search.package_dirs(segs, view)
     if len(dirs) > 0:
         package_error(decl, segs, dirs, diags)
         return ImportPlan(decl, "")
-    not_found_error(decl, segs, search, diags)
+    not_found_error(decl, segs, search, diags, importer)
     return ImportPlan(decl, "")
 
 

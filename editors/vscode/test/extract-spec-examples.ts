@@ -6,7 +6,7 @@
 // The files are the inputs of the snapshot test (`bun run test:snap`, which
 // keeps a reviewed .snap next to each) and of test/crosscheck.ts. Blocks that
 // are not Charmi source are skipped: the EBNF grammar (spec 2), the CIR sketch
-// (8.2) and the repository layout tree (8.4).
+// (8.2), the repository layout tree (8.4) and blocks in another language (```toml, 7.6).
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -45,6 +45,13 @@ export function extractSpecBlocks(specText: string = fs.readFileSync(SPEC, "utf8
     const h = /^#{2,4}\s+(.*)$/.exec(lines[i]);
     if (h) {
       heading = h[1].trim();
+      continue;
+    }
+    if (/^```\s*[A-Za-z]/.test(lines[i]) && !/^```\s*charmi\s*$/.test(lines[i])) {
+      // A block in another language (```toml): skip it whole, so its closing fence is not read as an opening one.
+      let k = i + 1;
+      while (k < lines.length && !/^```\s*$/.test(lines[k])) k++;
+      i = k;
       continue;
     }
     if (!/^```\s*(charmi)?\s*$/.test(lines[i])) continue;

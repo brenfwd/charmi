@@ -133,6 +133,9 @@ class Options:
         # `--target-features` once, before resolve; None: the default
         # (`target_of`), resolved when sema starts.
         self.target_info = target_info
+        # `--package-cache DIR` (phase 7a, D-424): where git dependencies
+        # are read from (None: `$XDG_CACHE_HOME/charmi0/pkg`).
+        self.package_cache: str | None = None
 
     def target(self) -> "targets.TargetInfo":
         """The resolved build target (the default one -- host triple or
@@ -177,6 +180,9 @@ class Result:
         self.main_stack = DEFAULT_MAIN_STACK
         self.main_stack_how = "of the main thread's default stack"
         self.stack_bound = 0
+        # How many of the diagnostics ``mark_dependency_diagnostics`` has
+        # looked at (phase 7a).
+        self.marked = 0
 
 
 # ---------------------------------------------------------------------------
@@ -248,7 +254,44 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
         return False
     finally:
         phases.end()
+        mark_dependency_diagnostics(res, diags)
     return diags.error_count() == before
+
+
+def mark_dependency_diagnostics(res: Result, diags: Diagnostics) -> None:
+    """Diagnostics at a file of a dependency package (phase 7a, D-424): an
+    error gets a note naming the package (the code is not the user's own),
+    a warning is dropped (N013, W001: the dependency's author's concern).
+    Looks only at the diagnostics reported since the last call."""
+    from . import project
+    start = res.marked
+    res.marked = len(diags.items)
+    sp = res.search
+    if not isinstance(sp, project.SearchPath) or len(sp.packages) == 0 or start >= len(diags.items):
+        return
+    kept = diags.items[:start]
+    for d in diags.items[start:]:
+        pkg = None
+        if d.span is not None:
+            pkg = sp.package_of_file(d.span.file.path)
+        if pkg is None:
+            kept.append(d)
+        elif d.severity == "warning":
+            continue
+        else:
+            if d.severity == "error":
+                d.notes.append(f"in the dependency package `{pkg.label()}` ({dependency_source(pkg)})")
+            kept.append(d)
+    diags.items[:] = kept
+    res.marked = len(diags.items)
+
+
+def dependency_source(pkg: object) -> str:
+    from . import project
+    assert isinstance(pkg, project.PackageInfo)
+    if pkg.url != "":
+        return f"git {pkg.url} at {pkg.commit[:12]}"
+    return f"path {pkg.dir}"
 
 
 def check_std_target(scope: object, triple: str | None, diags: Diagnostics) -> None:
@@ -297,12 +340,15 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             project.drop_file_root(res.search)
         elif opts.manifest is not None:
             assert isinstance(opts.manifest, project.Manifest)
-            res.search = project.make_search_path(opts.manifest, os.path.dirname(res.path), opts.search_paths,
-                                                  opts.stdlib)
+            res.search = project.search_path_with_deps(opts.manifest, os.path.dirname(res.path), opts.search_paths,
+                                                       opts.stdlib, diags, opts.package_cache)
         else:
-            res.search = project.search_path_for_file(res.path, opts.search_paths, opts.stdlib, diags)
+            res.search = project.search_path_for_file(res.path, opts.search_paths, opts.stdlib, diags,
+                                                      opts.package_cache)
         if opts.test_runner and opts.test_scope == "package" and isinstance(res.search, project.SearchPath):
-            project.add_tests_root(res.search)  # a package's `tests/` (phase 5a, D-216)
+            project.add_tests_root(res.search, diags)  # a package's `tests/` (phase 5a, D-216)
+        elif opts.test_scope != "std" and isinstance(res.search, project.SearchPath):
+            project.add_tests_root_for_file(res.search, res.path, diags)  # a file of `tests/` (D-429)
     elif stage == "parse":
         from . import parser
         res.module = parser.parse(res.source, diags)
@@ -394,13 +440,18 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
 
 def link_args_of(res: Result, opts: Options) -> list[str]:
     """``[build] link_args`` of the program's charmi.toml, then the
-    ``--link-arg`` flags (phase 6a, D-337)."""
+    ``--link-arg`` flags (phase 6a, D-337).  The dependencies' ``[build]
+    link_args`` come after the root's, in graph order (phase 7a, D-424)."""
+    from . import project
     out: list[str] = []
     manifest = None
     if res.search is not None:
         manifest = manifest_of(res.search)
     if manifest is not None:
         for a in manifest_link_args(manifest):
+            out.append(a)
+    if isinstance(res.search, project.SearchPath):
+        for a in res.search.dependency_link_args():
             out.append(a)
     for a in opts.link_args:
         out.append(a)
@@ -803,6 +854,7 @@ def build_inputs(res: Result) -> list[str]:
     (the standard library's too), the package's ``charmi.toml`` and every
     file ``@embed_file`` embedded; sorted, without duplicates."""
     from . import hir
+    from . import project
     from . import resolve
     deps: list[str] = []
     if isinstance(res.scope, resolve.ModuleScope) and res.scope.graph is not None:
@@ -813,6 +865,13 @@ def build_inputs(res: Result) -> list[str]:
     manifest = manifest_of(res.search)
     if manifest is not None:
         deps.append(manifest.path)
+        lock = os.path.join(manifest.dir, "charmi.lock")
+        if os.path.isfile(lock):
+            deps.append(lock)
+    if isinstance(res.search, project.SearchPath):
+        for pkg in res.search.packages:
+            if pkg.manifest is not None:
+                deps.append(pkg.manifest.path)
     if isinstance(res.hprog, hir.HProgram):
         for entry in res.hprog.embedded_files:
             deps.append(entry[0])

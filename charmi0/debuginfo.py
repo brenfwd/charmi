@@ -159,9 +159,16 @@ class DebugInfo:
         if node is not None:
             return node
         full = os.path.abspath(path) if src is not None else path
+        directory = os.path.dirname(full)
+        if src is not None and src.value_path != src.path and not src.value_path.startswith("<std>"):
+            # A dependency's file is named by its place in its package
+            # (`util/math.charmi`), like `-fdebug-prefix-map`: the package
+            # cache's path stays out of the debug information (phase 7a,
+            # decisions D-424).
+            directory = "<dep>/" + os.path.dirname(src.value_path)
         node = self.node("DIFile", {
             "filename": os.path.basename(full),
-            "directory": os.path.dirname(full),
+            "directory": directory,
         })
         self.files[key] = node
         return node

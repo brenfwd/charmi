@@ -324,6 +324,7 @@ def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str 
         target_info=args.target_info,
     )
     opts.link_args = list(args.link_args)  # `--link-arg` (phase 6a, D-337)
+    opts.package_cache = args.package_cache  # `--package-cache` (phase 7a, D-424)
     return opts
 
 

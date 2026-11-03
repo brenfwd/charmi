@@ -103,7 +103,7 @@ class DocState:
         a = self.analysis
         if a is None:
             return False
-        return real_path in a.embedded
+        return real_path in a.embedded or real_path in a.package_files
 
 
 class Server:
@@ -563,7 +563,7 @@ class Server:
         if not self.watch_dynamic or not self.initialized or self.shutdown_requested:
             return
         new: list[str] = []
-        for p in a.embedded:
+        for p in a.embedded + a.package_files:
             if p not in self.watched and p not in new:
                 new.append(p)
         if len(new) == 0:
