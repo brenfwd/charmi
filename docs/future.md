@@ -1,0 +1,42 @@
+# Future features
+
+Ideas the project intends to pursue eventually but has not scheduled. They are not on the roadmap (spec §11) and not
+in docs/backlog.md (which holds deferred findings and small agreed work). An entry moves to the roadmap only when the
+user schedules it; until then it records the design direction and the reasons, so later work does not close it off.
+
+## Native plugins
+
+Loading Charmi code at run time from a shared object built by Charmi (user 2026-11-03: "nice to have in the future").
+
+- **Charmi plugins only, not arbitrary system libraries.** A plugin is a `.so` / `.dylib` built by charmi0/charmc
+  without a libc of its own; it resolves its imports against the host program. Loading glibc-linked libraries into a
+  static (LLVM-libc) program is out of scope: two C libraries in one process disagree on `malloc`, `errno` and thread-local
+  storage, and threads made by one have no TLS block for the other.
+- **A small loader written in Charmi** (map the `PT_LOAD` segments, apply the x86-64 / aarch64 relative, `GLOB_DAT` and
+  `JUMP_SLOT` relocations, resolve symbols against the host's exports; no TLS in plugins). It works in static and
+  dynamic builds alike. Dynamic builds may instead use the system `dlopen` for the same plugins.
+- **Checked at load time.** The host compares the plugin's library metadata (below) with what it expects (exported
+  function types, linearity, `Send`/`Sync`, compiler hash, target) before calling anything, so an ABI mismatch is an
+  error value, not a crash on the first call. A load is a linear handle; unloading consumes it.
+- **Trust.** A plugin's summaries (stack bounds, panic-freedom, borrow effects) are claims the host cannot re-derive:
+  loading one is `unsafe`, and `charmi0 audit` lists plugin loads.
+- Considered and not chosen: third-party loaders that bridge to the system `ld.so` from a static binary (for example
+  detour, Cosmopolitan's `cosmo_dlopen`), FreeBSD's `rtld-elf` or bionic's linker (each is tied to its own libc), static
+  glibc's `dlopen` (needs the exact glibc at run time; static glibc is rejected, D-448).
+
+## Library metadata for prebuilt libraries (`.charmi.meta`)
+
+Prerequisite for plugins, and for prebuilt or closed-source packages. Today every build sees the whole program from
+source (packages are source, 7a; 7c caches the work), which several guarantees rely on.
+
+- **Standard containers.** Machine code stays in ordinary `.o` / `.a` / `.so` (and Mach-O); a `.charmi.meta` section
+  (or sidecar file) carries what a whole-program build would otherwise read from source:
+  - the public interface: types, functions, interfaces, linearity, `Send`/`Sync`, `@satisfies`;
+  - generic, comptime and macro bodies as serialized syntax trees, so users can instantiate them;
+  - per-function summaries: P007 stack bound, P006 may-recurse, trap and panic obligations, borrow and linear effects
+    on arguments;
+  - audit data: `unsafe` sites with their `// SAFETY:` text, externs, `@link` libraries;
+  - identity: compiler hash, target and features, a hash of the source it was built from.
+- **Exact compiler version only at first** (like Rust's rlib metadata); a stable format is a separate, later decision.
+- **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmi0 audit` as unverified surface.
+- Best written after Phase 8: charmc is where these structures are serialized.
