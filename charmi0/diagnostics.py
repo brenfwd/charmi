@@ -48,6 +48,9 @@ class SourceFile:
         # ``<std>/meta/ast.charmi`` for a file of the standard library (set
         # by ``resolve.load_module``), so no install path reaches a binary.
         self.value_path = path
+        # An editor buffer that is not the file on disk (the language
+        # server's overlay): the build cache reads but never writes it.
+        self.volatile = False
         self.line_starts = [0]
         i = text.find("\n")
         while i >= 0:
@@ -368,6 +371,10 @@ class Diagnostics:
         self.instance_seen: dict[tuple, list] = {}
         self.precheck_depth = 0
         self.artefact_depth = 0
+        # The build cache's ``check`` namespace (phase 7c, D-446): while a
+        # list, every ``error`` / ``warning`` / ``note`` call is appended
+        # to it as made (``checkcache.replay`` makes them again on a hit).
+        self.recording: list | None = None
 
     def error(
         self,
@@ -383,6 +390,9 @@ class Diagnostics:
             raise ValueError(f"unregistered error code {code!r}; add it to ERROR_CODES")
         if code in WARNING_CODES:
             raise ValueError(f"{code} is a warning code; report it with Diagnostics.warning")
+        if self.recording is not None:
+            self.recording.append(("error", code, message, span, label, list(secondary or []), list(notes or []),
+                                   help))
         d = Diagnostic(
             code=code,
             message=message,
@@ -421,6 +431,9 @@ class Diagnostics:
         ``warning[CODE]``, never fails a build (decisions D-106)."""
         if code not in WARNING_CODES:
             raise ValueError(f"{code!r} is not a registered warning code; add it to WARNING_CODES")
+        if self.recording is not None:
+            self.recording.append(("warning", code, message, span, label, list(secondary or []),
+                                   list(notes or []), help))
         d = Diagnostic(
             code=code,
             message=message,
@@ -439,6 +452,8 @@ class Diagnostics:
     def note(self, message: str, span: Span | None, help: str | None = None) -> Diagnostic:
         """An informational note without a code (``note: ...``), e.g. an
         ignored ``charmi.toml`` key (decisions D-101)."""
+        if self.recording is not None:
+            self.recording.append(("note", "", message, span, "", [], [], help))
         d = Diagnostic(code="", message=message, span=span, help=help, severity="note")
         self.items.append(d)
         return d

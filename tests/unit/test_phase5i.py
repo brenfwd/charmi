@@ -20,7 +20,7 @@ import threading
 import time
 import unittest
 
-from charmi0 import astcache, borrow, cir, driver, lexer, linearity, parser, phases, ranges, sema
+from charmi0 import borrow, buildcache, cir, driver, lexer, linearity, parser, phases, ranges, sema
 from charmi0 import types as T
 from charmi0.diagnostics import Diagnostics, SourceFile
 from tests.procs import corpus_wide, each_result, performance
@@ -617,16 +617,25 @@ def lexer_field(x: object, name: str) -> object:
 class AstCacheTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="charmi-5i-cache-")
-        self.saved = dict(astcache.STATE)
-        astcache.STATE.clear()
-        astcache.STATE["enabled"] = True
-        astcache.STATE["dir"] = os.path.join(self.tmp, "std-ast")
+        self.saved = dict(buildcache.STATE)
+        buildcache.STATE.clear()
+        buildcache.STATE["enabled"] = True
+        buildcache.STATE["root"] = os.path.join(self.tmp, "charmi0")
 
     def tearDown(self) -> None:
         import shutil
-        astcache.STATE.clear()
-        astcache.STATE.update(self.saved)
+        buildcache.STATE.clear()
+        buildcache.STATE.update(self.saved)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def store(self, src: SourceFile, mod: object) -> None:
+        buildcache.store("ast", buildcache.ast_key(src), (src, mod))
+
+    def load(self, src: SourceFile) -> tuple[SourceFile, object] | None:
+        got = buildcache.load_quiet("ast", buildcache.ast_key(src))
+        if got is None or not buildcache.valid_ast(got, src):
+            return None
+        return got  # type: ignore[return-value]
 
     def parse(self, path: str, text: str | None = None) -> tuple[SourceFile, object]:
         if text is None:
@@ -638,9 +647,9 @@ class AstCacheTests(unittest.TestCase):
     def test_round_trip_is_a_fresh_identical_copy(self) -> None:
         path = os.path.join(ROOT, "std", "collections.charmi")
         src, mod = self.parse(path)
-        astcache.store(src, mod)
-        a = astcache.load(SourceFile(path, src.text))
-        b = astcache.load(SourceFile(path, src.text))
+        self.store(src, mod)
+        a = self.load(SourceFile(path, src.text))
+        b = self.load(SourceFile(path, src.text))
         self.assertIsNotNone(a)
         self.assertIsNotNone(b)
         fa, ma = a
@@ -657,30 +666,30 @@ class AstCacheTests(unittest.TestCase):
     def test_edited_std_copy_is_not_served_stale(self) -> None:
         path = os.path.join(ROOT, "std", "math.charmi")
         src, mod = self.parse(path)
-        astcache.store(src, mod)
+        self.store(src, mod)
         edited = src.text + "\npub const EXTRA = 1\n"
-        self.assertIsNone(astcache.load(SourceFile(path, edited)))
-        self.assertIsNone(astcache.load(SourceFile(path + "x", src.text)))  # another path
-        self.assertIsNotNone(astcache.load(SourceFile(path, src.text)))
+        self.assertIsNone(self.load(SourceFile(path, edited)))
+        self.assertIsNone(self.load(SourceFile(path + "x", src.text)))  # another path
+        self.assertIsNotNone(self.load(SourceFile(path, src.text)))
 
     def test_changed_compiler_hash_misses(self) -> None:
         path = os.path.join(ROOT, "std", "math.charmi")
         src, mod = self.parse(path)
-        astcache.store(src, mod)
-        astcache.STATE["compiler"] = "0" * 64
-        self.assertIsNone(astcache.load(SourceFile(path, src.text)))
+        self.store(src, mod)
+        buildcache.STATE["compiler"] = "0" * 64
+        self.assertIsNone(self.load(SourceFile(path, src.text)))
 
     def test_truncated_entry_is_reparsed_and_rewritten(self) -> None:
         path = os.path.join(ROOT, "std", "math.charmi")
         src, mod = self.parse(path)
-        astcache.store(src, mod)
-        entry = astcache.entry_path(src)
+        self.store(src, mod)
+        entry = buildcache.entry_path("ast", buildcache.ast_key(src))
         with open(entry, "rb") as f:
             data = f.read()
         for bad in (data[: len(data) // 2], b"", b"not a pickle", pickle.dumps(("x", "y"))):
             with open(entry, "wb") as f:
                 f.write(bad)
-            self.assertIsNone(astcache.load(SourceFile(path, src.text)))
+            self.assertIsNone(self.load(SourceFile(path, src.text)))
         # The compiler parses again and writes a whole entry.
         out = os.path.join(self.tmp, "m.charmi")
         with open(out, "w", encoding="utf-8") as f:
@@ -699,7 +708,7 @@ class AstCacheTests(unittest.TestCase):
         def write() -> None:
             try:
                 for _ in range(5):
-                    astcache.store(src, mod)
+                    self.store(src, mod)
             except BaseException as e:  # noqa: BLE001
                 errors.append(e)
 
@@ -709,8 +718,10 @@ class AstCacheTests(unittest.TestCase):
         for t in ts:
             t.join()
         self.assertEqual(errors, [])
-        self.assertIsNotNone(astcache.load(SourceFile(path, src.text)))
-        left = [n for n in os.listdir(astcache.cache_dir()) if n.startswith(".tmp-")]
+        self.assertIsNotNone(self.load(SourceFile(path, src.text)))
+        left = []
+        for dirpath, _dirs, names in os.walk(buildcache.ns_dir("ast")):
+            left += [n for n in names if n.startswith(".tmp-")]
         self.assertEqual(left, [])
 
     def test_cold_and_warm_compiles_report_the_same(self) -> None:
@@ -729,7 +740,7 @@ class AstCacheTests(unittest.TestCase):
         self.assertEqual(outs[0][1:], outs[2][1:])
         self.assertEqual(outs[3][1:], outs[4][1:])
         self.assertEqual(outs[3][1:], outs[5][1:])
-        self.assertTrue(len(os.listdir(os.path.join(self.tmp, "charmi0", "std-ast"))) > 0)
+        self.assertTrue(len(os.listdir(os.path.join(self.tmp, "charmi0", "ast"))) > 0)
 
     def test_no_cache_writes_nothing(self) -> None:
         env = dict(os.environ)

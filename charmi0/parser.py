@@ -368,6 +368,7 @@ def has_syntax_error(errs: list) -> bool:
 class Parser:
     def __init__(self, src: SourceFile, tokens: list[Token], diags: Diagnostics):
         self.src = src
+        self.raw_groups: list[ast.RawGroup] = []  # every ast.RawGroup made (ast.Module.item_groups)
         flat, group_end, group_tok, deferred, unterminated = flatten_groups(tokens, src)
         self.tokens = flat
         # Raw brace groups (phase 4f, D-180): the flat index of each group's
@@ -523,8 +524,10 @@ class Parser:
 
     def make_raw_group(self, i: int, block: ast.Block | None, errors: list) -> ast.RawGroup:
         g = self.group_tok[i]
-        return ast.RawGroup(span=g.span, tokens=tok_list(g), open_tok=g.open_tok, close_tok=g.close_tok,
-                            block=block, errors=errors)
+        raw = ast.RawGroup(span=g.span, tokens=tok_list(g), open_tok=g.open_tok, close_tok=g.close_tok,
+                           block=block, errors=errors)
+        self.raw_groups.append(raw)
+        return raw
 
     def take_raw_group(self) -> ast.RawGroup:
         """The raw group at the current ``{``, with its silent parse as an
@@ -646,6 +649,7 @@ class Parser:
             end_off = close_tok.span.end
         raw = ast.RawGroup(span=Span(self.src, open_tok.span.start, end_off), tokens=inner, open_tok=open_tok,
                            close_tok=close_tok)
+        self.raw_groups.append(raw)
         return raw, close
 
     def parse_parenless(self, e: ast.Expr) -> ast.Expr:
@@ -822,6 +826,7 @@ class Parser:
 
     def parse_module(self) -> ast.Module:
         items: list[ast.Item] = []
+        item_groups: list[list[ast.RawGroup]] = []
         package: list[str] | None = None
         package_span: Span | None = None
         package_segs: list[Span] = []
@@ -835,10 +840,12 @@ class Parser:
         while not self.at_eof():
             start_pos = self.pos
             mark = len(self.open_stack)
+            before = len(self.raw_groups)
             try:
                 item = self.parse_item()
                 if item is not None:
                     items.append(item)
+                    item_groups.append(self.raw_groups[before:])
             except ParseError:
                 self.recover(start_pos, mark, "item")
         return ast.Module(
@@ -849,6 +856,7 @@ class Parser:
             package=package,
             package_span=package_span,
             package_seg_spans=package_segs,
+            item_groups=item_groups,
         )
 
     def misplaced_package(self, message: str) -> None:

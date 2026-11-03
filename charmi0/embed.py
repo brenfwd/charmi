@@ -50,8 +50,11 @@ and sema reports them at the path literal.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
+
+from . import inputs
 
 # The largest file charmi0 embeds (an implementation limit, D003; D-164).
 EMBED_LIMIT = 16 * 1024 * 1024
@@ -85,7 +88,7 @@ def nested_manifest(where: str, pkg: str) -> bool:
     review, decisions D-206)."""
     cur = where
     while cur != pkg and inside(cur, pkg):
-        if os.path.isfile(os.path.join(cur, MANIFEST_NAME)):
+        if inputs.isfile(os.path.join(cur, MANIFEST_NAME)):
             return True
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -282,7 +285,7 @@ def resolve_path(raw: bytes, module_path: str, module_real: str, boundary: Bound
         res.note = (f"`{show(text)}` from `{show(res.from_dir)}` is `{show(res.printed)}`, outside "
                     f"{boundary.what()}; `..` may not leave it (decisions D-163, D-206)")
         return res
-    res.real = os.path.realpath(res.lexical)
+    res.real = inputs.realpath(res.lexical)
     if not boundary.contains(res.real):
         res.problem = (f"the `@embed_file` path `{show(text)}` leads outside {boundary.what()} "
                        "through a symbolic link")
@@ -312,9 +315,9 @@ def failure_message(res: Resolved, rd: EmbedRead) -> str:
     """The message of a failed read for the call that resolved to
     ``res``: ``cannot embed `PRINTED`: WHAT``."""
     what = rd.what
-    if rd.missing and os.path.islink(res.lexical):
+    if rd.missing and inputs.islink(res.lexical):
         try:
-            target = os.readlink(res.lexical)
+            target = inputs.readlink(res.lexical)
         except OSError:
             target = "?"
         what = f"it is a symbolic link to `{show(target)}`, which does not exist"
@@ -457,6 +460,13 @@ def read_file(real: str, limit: int, cache: FileCache | None) -> EmbedRead:
     return EmbedRead(True, data, "", "", "")
 
 
+def embed_read_answer(rd: EmbedRead) -> str:
+    """``inputs.embed_answer``'s string for a read result."""
+    if rd.ok:
+        return hashlib.sha256(rd.data).hexdigest()
+    return "!" + rd.code + ":" + rd.what
+
+
 class EmbedSession:
     """The embedded files of one compilation (D-165): each real path is
     read at most once, and every later request gets the same result.
@@ -479,6 +489,9 @@ class EmbedSession:
         self.attempted.append(res.real)
         got = read_file(res.real, self.limit, self.cache)
         self.results[res.real] = got
+        if inputs.LOG is not None:
+            # The build cache's input log (phase 7c): what this read gave.
+            inputs.LOG.note("embed", str(self.limit) + "\0" + res.real, embed_read_answer(got))
         return got
 
     def note_attempt(self, real: str) -> None:

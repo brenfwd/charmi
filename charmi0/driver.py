@@ -56,12 +56,19 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import zlib
 
-from . import cir
+from . import buildcache
+from . import inputs
 from . import phases
 from . import targets
-from .callgraph import DEFAULT_MAIN_STACK
 from .diagnostics import CodegenError, CompileError, Diagnostics, SourceFile, Span, TooManyErrors
+
+# The main thread's stack when nothing says otherwise (callgraph.DEFAULT_MAIN_STACK,
+# codegen.DEFAULT_MAIN_STACK; tests/unit/test_incremental.py checks they agree).  The
+# driver does not import those modules at load: a replayed build (phase 7c) needs
+# neither the CIR classes nor LLVM.
+DEFAULT_MAIN_STACK = 8 * 1024 * 1024
 
 
 class Options:
@@ -85,6 +92,9 @@ class Options:
     is ``output``, or the entry file when there is none (``check``).
     ``embed_cache``: an ``embed.FileCache`` the files ``@embed_file`` reads
     are looked up in (the language server's; None: none).
+    ``use_cache``: this compile may be served by, and stored in, the ``build``
+    namespace of the build cache (phase 7c, D-440; spec 8.7); the command-line
+    drivers set it.
 
     Phase 5a (spec 7.5, 8.4; decisions D-211, D-215, D-216): ``tests`` --
     the `test` blocks of the test-root modules are checked (`check`,
@@ -141,6 +151,12 @@ class Options:
         # `charmi0 audit` (phase 7b, D-432): stop after sema succeeded (no
         # CIR, no checkers, no code generation, no `main` required).
         self.front_only = False
+        # The `build` namespace of the build cache (phase 7c, D-440): the
+        # command-line drivers set it (`--no-cache` and `--dump-cir` do not);
+        # code that calls the driver and reads the stages' results (the
+        # unit tests, the audit) gets the default, no whole-compile hits.
+        # The `ast` and `obj` namespaces do not depend on it.
+        self.use_cache = False
 
     def target(self) -> "targets.TargetInfo":
         """The resolved build target (the default one -- host triple or
@@ -188,6 +204,22 @@ class Result:
         # How many of the diagnostics ``mark_dependency_diagnostics`` has
         # looked at (phase 7a).
         self.marked = 0
+        # The build cache (phase 7c): the `@link` libraries of the program,
+        # the link arguments its packages' charmi.toml files give, the files
+        # `--emit-deps` lists (None: computed from the stages' results), and
+        # how many diagnostics there were once the stack check had passed
+        # (what a cached build keeps; the link and the output files come
+        # after).
+        self.link_libs: list[str] = []
+        self.package_link_args: list[str] = []
+        self.dep_files: list[str] | None = None
+        self.cache_mark = -1
+        self.cache_hit = False  # replayed from the `build` namespace
+        self.obj_key = ""  # the `obj` entry of the object (phase 7c)
+        self.test_names: list[tuple[str, str]] = []
+        # The `check` namespace's session while the CIR checkers run
+        # (``checkcache.Session``, D-446; None: not cached).
+        self.check_cache: object = None
 
 
 # ---------------------------------------------------------------------------
@@ -356,8 +388,9 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         elif opts.test_scope != "std" and isinstance(res.search, project.SearchPath):
             project.add_tests_root_for_file(res.search, res.path, diags)  # a file of `tests/` (D-429)
     elif stage == "parse":
-        from . import parser
-        res.module = parser.parse(res.source, diags)
+        from . import buildcache
+        assert res.source is not None
+        res.source, res.module = buildcache.parse_cached(res.source, diags, False)
     elif stage == "resolve":
         from . import resolve
         implicit: list[list[str]] = []
@@ -389,13 +422,13 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         res.program = lower.lower_program(res.hprog, diags)
     elif stage == "linearity":
         from . import linearity
-        linearity.check_program(res.program, diags)
+        linearity.check_program(res.program, diags, res.check_cache)
     elif stage == "borrow":
         from . import borrow
-        borrow.check_program(res.program, diags)
+        borrow.check_program(res.program, diags, res.check_cache)
     elif stage == "ranges":
         from . import ranges
-        ranges.check_program(res.program, diags)
+        ranges.check_program(res.program, diags, res.check_cache)
     elif stage == "callgraph":
         from . import callgraph
         res.callgraph = callgraph.check_program(res.program, diags)
@@ -403,14 +436,16 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         from . import codegen
         choose_main_stack(res, opts)
         cg = opts.codegen_options(res.main_stack)
+        res.link_libs = list(res.program.link_libs)
         phases.begin("cg_irbuild")
         res.ir_text = codegen.generate(res.program, cg)
         res.needs_libm = needs_libm(res.ir_text)
         phases.end()
-        raw: dict[str, int] = {}
         phases.begin("cg_emit")
-        res.object_code = codegen.emit_object(res.ir_text, cg, raw)
-        phases.end()
+        try:
+            res.object_code, raw, res.obj_key = object_for(res.ir_text, cg)
+        finally:
+            phases.end()
         res.frame_sizes = codegen.charmi_frames(raw)  # by CIR symbol (D-132)
     elif stage == "stack":
         from . import callgraph
@@ -433,11 +468,15 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
                     callgraph.check_stack_bounds(g, res.frame_sizes, fn, size, "given to `spawn`", diags,
                                                  False, site, kind == "fiber")
     elif stage == "link":
-        libs = list(res.program.link_libs)
+        libs = list(res.link_libs)
         if "m" not in libs and res.needs_libm:
             libs.append("m")
         if link(res.object_code, opts.output, libs, opts.target_triple, diags, link_args_of(res, opts)):
             res.exe_path = opts.output
+    elif stage == "ir_file":
+        from . import codegen
+        assert res.ir_text is not None
+        codegen.write_ir_file(res.ir_text, opts.codegen_options(res.main_stack))
     elif stage == "object":
         write_object(res.object_code, opts.emit_obj_path, diags)
     else:
@@ -448,7 +487,20 @@ def link_args_of(res: Result, opts: Options) -> list[str]:
     """``[build] link_args`` of the program's charmi.toml, then the
     ``--link-arg`` flags (phase 6a, D-337).  The dependencies' ``[build]
     link_args`` come after the root's, in graph order (phase 7a, D-424)."""
+    out: list[str] = []
+    for a in package_link_args_of(res):
+        out.append(a)
+    for a in opts.link_args:
+        out.append(a)
+    return out
+
+
+def package_link_args_of(res: Result) -> list[str]:
+    """The link arguments charmi.toml files give: the root's, then the
+    dependencies' (a cached build keeps them in ``res.package_link_args``)."""
     from . import project
+    if res.cache_hit:
+        return list(res.package_link_args)
     out: list[str] = []
     manifest = None
     if res.search is not None:
@@ -459,8 +511,6 @@ def link_args_of(res: Result, opts: Options) -> list[str]:
     if isinstance(res.search, project.SearchPath):
         for a in res.search.dependency_link_args():
             out.append(a)
-    for a in opts.link_args:
-        out.append(a)
     return out
 
 
@@ -597,8 +647,7 @@ def test_roots(scope: object, how: str) -> list:
 
 def read_source(path: str, diags: Diagnostics) -> SourceFile | None:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+        text = inputs.read_text(path)
     except (OSError, UnicodeDecodeError) as exc:
         report_driver_error(diags, "D001", f"cannot read input file `{path}`: {exc}")
         return None
@@ -621,11 +670,21 @@ def compile_file(path: str, opts: Options, diags: Diagnostics) -> Result:
         sys.setrecursionlimit(RECURSION_LIMIT)
     old_gc = gc.get_threshold()
     tune_collector()
+    session = begin_build(path, opts, diags)
     try:
+        if session is not None:
+            hit = replay_build(path, opts, diags, session.key)
+            if hit is not None:
+                write_depfile(hit, opts, diags)
+                return hit
+            session.start_log()
         res = compile_file_stages(path, opts, diags)
     finally:
+        inputs.stop()
         sys.setrecursionlimit(old_limit)
         gc.set_threshold(old_gc[0], old_gc[1], old_gc[2])
+    if session is not None:
+        store_build(session, opts, res, diags)
     write_depfile(res, opts, diags)
     return res
 
@@ -682,6 +741,11 @@ class FrontEnd:
         self.opts = opts
         self.diags = diags
         self.ok = ok
+        # The build cache (phase 7c): the front end's input log (None: no
+        # `build` entries for its variants) and how many diagnostics the
+        # caller had put into ``diags`` before it ran.
+        self.log: inputs.Log | None = None
+        self.start = 0
 
 
 def compile_front(path: str, opts: Options, diags: Diagnostics) -> FrontEnd:
@@ -694,14 +758,22 @@ def compile_front(path: str, opts: Options, diags: Diagnostics) -> FrontEnd:
         sys.setrecursionlimit(RECURSION_LIMIT)
     old_gc = gc.get_threshold()
     tune_collector()
+    log: inputs.Log | None = None
+    start = len(diags.items)
+    if opts.use_cache and buildcache.build_enabled() and opts.embed_cache is None:
+        log = inputs.start()
     try:
         res = compile_file_stages(path, front_opts, diags)
     finally:
+        inputs.stop()
         sys.setrecursionlimit(old_limit)
         gc.set_threshold(old_gc[0], old_gc[1], old_gc[2])
     ok = res.ok
     res.ok = False
-    return FrontEnd(res, opts, diags, ok)
+    front = FrontEnd(res, opts, diags, ok)
+    front.log = log
+    front.start = start
+    return front
 
 
 def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
@@ -709,13 +781,7 @@ def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
     the back end (codegen, stack, link) on a copy of the front end's result
     and diagnostics.  The front end is left as it was, for the next
     variant."""
-    opts = copy.copy(front.opts)
-    opts.check_only = False
-    opts.opt_level = v.opt_level
-    opts.debug = v.debug
-    opts.output = v.output
-    opts.emit_llvm_path = v.emit_llvm_path
-    opts.link_args = list(front.opts.link_args) + v.link_args
+    opts = variant_options(front.opts, v)
     diags = copy.copy(front.diags)
     diags.items = list(front.diags.items)
     diags.instance_seen = dict(front.diags.instance_seen)
@@ -729,7 +795,18 @@ def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
     res.main_stack = DEFAULT_MAIN_STACK
     res.main_stack_how = "of the main thread's default stack"
     res.stack_bound = 0
+    res.cache_mark = -1
+    res.obj_key = ""
+    res.link_libs = []
+    res.dep_files = None
+    session = None
+    if front.log is not None:
+        session = begin_build(front.res.path, opts, None)
     if not front.ok:
+        if session is not None:
+            session.log = front.log
+            session.start = front.start
+            store_build(session, opts, res, diags)
         return res, diags
     old_limit = sys.getrecursionlimit()
     if old_limit < RECURSION_LIMIT:
@@ -741,6 +818,47 @@ def compile_variant(front: FrontEnd, v: Variant) -> tuple[Result, Diagnostics]:
     finally:
         sys.setrecursionlimit(old_limit)
         gc.set_threshold(old_gc[0], old_gc[1], old_gc[2])
+    if session is not None:
+        session.log = front.log
+        session.start = front.start
+        store_build(session, opts, res, diags)
+    write_depfile(res, opts, diags)
+    return res, diags
+
+
+def variant_options(front: Options, v: "Variant") -> Options:
+    """The options of the compile that ``v``'s flags give on top of the front
+    end's (``compile_variant``)."""
+    opts = copy.copy(front)
+    opts.check_only = False
+    opts.opt_level = v.opt_level
+    opts.debug = v.debug
+    opts.output = v.output
+    opts.emit_llvm_path = v.emit_llvm_path
+    opts.link_args = list(front.link_args) + v.link_args
+    return opts
+
+
+def cached_variant(path: str, front_opts: Options, v: "Variant", diags: Diagnostics) -> tuple[Result, Diagnostics] | None:
+    """The result of ``compile_variant`` for the front end ``compile_front(path,
+    front_opts, ...)`` would give, from the build cache without running
+    the front end (phase 7c), or None: ``diags`` holds the diagnostics the
+    caller started with, which the result's come after."""
+    opts = variant_options(front_opts, v)
+    if not (opts.use_cache and buildcache.build_enabled()) or opts.embed_cache is not None or opts.front_only:
+        return None
+    key = buildcache.build_key(path, opts)
+    if key is None:
+        return None
+    old_limit = sys.getrecursionlimit()
+    if old_limit < RECURSION_LIMIT:
+        sys.setrecursionlimit(RECURSION_LIMIT)
+    try:
+        res = replay_build(path, opts, diags, key)
+    finally:
+        sys.setrecursionlimit(old_limit)
+    if res is None:
+        return None
     write_depfile(res, opts, diags)
     return res, diags
 
@@ -816,21 +934,33 @@ def check_and_finish(res: Result, opts: Options, diags: Diagnostics,
     obligation errors (D-044): the checkers still run, nothing is generated."""
     # The CIR checkers always run once lowering succeeded; no code is
     # generated for a program any of them rejected.  The range analysis
-    # also marks the proven operations codegen relies on (D-117).
-    lin_ok = run_stage("linearity", res, opts, diags)
-    if res.aborted:
-        return res
-    borrow_ok = run_stage("borrow", res, opts, diags)
-    if res.aborted:
-        return res
-    ranges_ok = run_stage("ranges", res, opts, diags)
-    if res.aborted:
-        return res
+    # also marks the proven operations codegen relies on (D-117).  Their
+    # results per function come from the build cache's `check` namespace
+    # when it has them (phase 7c, D-446).
+    from . import checkcache
+    res.check_cache = checkcache.session_for(res.path, opts)
+    try:
+        lin_ok = run_stage("linearity", res, opts, diags)
+        if res.aborted:
+            return res
+        borrow_ok = run_stage("borrow", res, opts, diags)
+        if res.aborted:
+            return res
+        ranges_ok = run_stage("ranges", res, opts, diags)
+        if res.aborted:
+            return res
+    finally:
+        if res.check_cache is not None:
+            phases.begin("check_store")
+            res.check_cache.finish()
+            phases.end()
+            res.check_cache = None
     calls_ok = run_stage("callgraph", res, opts, diags)
     if not (front_ok and lin_ok and borrow_ok and ranges_ok and calls_ok):
         return res
     if opts.check_only:
         res.ok = True
+        res.cache_mark = len(diags.items)
         return res
     return finish_backend(res, opts, diags)
 
@@ -844,6 +974,7 @@ def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
         return res
     if not run_stage("stack", res, opts, diags):
         return res
+    res.cache_mark = len(diags.items)  # what the build cache keeps ends here (phase 7c)
     if opts.emit_obj_path is not None:
         if not run_stage("object", res, opts, diags) or diags.error_count() > 0:
             return res
@@ -852,6 +983,239 @@ def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
             return res
     res.ok = True
     return res
+
+
+# ---------------------------------------------------------------------------
+# The build cache (phase 7c, decisions D-440..; docs/internals.md "Build
+# cache", spec 8.7)
+#
+# Two namespaces are used here.  ``obj``: the object LLVM makes from an IR
+# text (``object_for``), whatever front end produced the text.  ``build``: a
+# whole compile -- what it reported and what the back end needs to finish --
+# valid while the input log of the compile (inputs.py) replays unchanged.
+
+
+class CachedTest:
+    """A test of a cached build: the two names the runner prints."""
+
+    def __init__(self, name: str, module: str):
+        self.name = name
+        self.module = module
+
+
+class CachedProgram:
+    """What ``charmi0 test`` needs of a cached build's ``HProgram``."""
+
+    def __init__(self, tests: list[CachedTest]):
+        self.tests = tests
+
+
+# Diagnostics that make a compile uncacheable: an internal error, a file
+# that could not be read, an LLVM failure, the recursion limit.
+UNCACHEABLE_CODES = ("I001", "D001", "D002", "D003")
+
+
+class BuildSession:
+    """One compile that may store a ``build`` entry: its key, the number of
+    diagnostics the caller had before it, and the input log."""
+
+    def __init__(self, key: str, start: int):
+        self.key = key
+        self.start = start
+        self.log: inputs.Log | None = None
+
+    def start_log(self) -> None:
+        self.log = inputs.start()
+
+
+def begin_build(path: str, opts: Options, diags: Diagnostics | None) -> BuildSession | None:
+    """A session for compiling ``path`` with ``opts`` if the compile uses the
+    ``build`` namespace, else None."""
+    if not opts.use_cache or not buildcache.build_enabled() or opts.embed_cache is not None or opts.front_only:
+        return None
+    key = buildcache.build_key(path, opts)
+    if key is None:
+        return None
+    start = 0
+    if diags is not None:
+        start = len(diags.items)
+    return BuildSession(key, start)
+
+
+def wants_object(opts: Options) -> bool:
+    return opts.output is not None or opts.emit_obj_path is not None or opts.emit_llvm_path is not None
+
+
+def valid_build_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    for name in ("inputs", "diags", "ok", "aborted", "obj_key", "link_libs", "package_link_args", "dep_files",
+                 "tests", "needs_libm", "frame_sizes", "main_stack", "main_stack_how", "stack_bound"):
+        if name not in entry:
+            return False
+    return isinstance(entry["inputs"], list) and isinstance(entry["diags"], list)
+
+
+def replay_build(path: str, opts: Options, diags: Diagnostics, key: str) -> Result | None:
+    """The result of compiling ``path`` from the ``build`` entry ``key``, if
+    it is there and every input of its log is unchanged (the diagnostics
+    are appended to ``diags``; the executable, ``--emit-obj`` and
+    ``--emit-llvm`` files are written as a compile writes them), else
+    None."""
+    entry = buildcache.load_quiet("build", key)
+    if not valid_build_entry(entry):
+        phases.count("build_misses", 1)
+        return None
+    assert isinstance(entry, dict)
+    if not inputs.replay(entry["inputs"]):
+        phases.count("build_misses", 1)
+        return None
+    obj: dict | None = None
+    if entry["ok"] and not opts.check_only and wants_object(opts):
+        obj = load_object(entry["obj_key"])
+        if obj is None:
+            phases.count("build_misses", 1)
+            return None
+    phases.count("build_hits", 1)
+    res = Result(path)
+    res.cache_hit = True
+    for d in entry["diags"]:
+        diags.items.append(d)
+    res.marked = len(diags.items)
+    res.aborted = entry["aborted"] is True
+    res.link_libs = list(entry["link_libs"])
+    res.package_link_args = list(entry["package_link_args"])
+    res.dep_files = entry["dep_files"]
+    res.needs_libm = entry["needs_libm"] is True
+    res.frame_sizes = dict(entry["frame_sizes"])
+    res.main_stack = entry["main_stack"]
+    res.main_stack_how = entry["main_stack_how"]
+    res.stack_bound = entry["stack_bound"]
+    tests = entry["tests"]
+    if tests is not None:
+        res.hprog = CachedProgram([CachedTest(t[0], t[1]) for t in tests])
+    if not entry["ok"]:
+        return res
+    if opts.check_only:
+        res.ok = True
+        return res
+    if obj is not None:
+        res.object_code = zlib.decompress(obj["object"])
+        res.ir_text = zlib.decompress(obj["ir"]).decode("utf-8")
+        for text in obj["leftover"]:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        if opts.emit_llvm_path is not None:
+            if not run_stage("ir_file", res, opts, diags):
+                return res
+    if opts.emit_obj_path is not None:
+        if not run_stage("object", res, opts, diags) or diags.error_count() > 0:
+            return res
+    if opts.output is not None:
+        if not run_stage("link", res, opts, diags):
+            return res
+    res.ok = True
+    return res
+
+
+def load_object(key: object) -> dict | None:
+    """The ``obj`` entry ``key``, or None."""
+    if not isinstance(key, str) or key == "":
+        return None
+    got = buildcache.load_quiet("obj", key)
+    if not isinstance(got, dict):
+        return None
+    for name in ("object", "ir", "frames", "leftover"):
+        if name not in got:
+            return None
+    return got
+
+
+def store_build(session: BuildSession, opts: Options, res: Result, diags: Diagnostics) -> None:
+    """Store the ``build`` entry of the compile that just ended, if it ended
+    where the cache can replay it: every stage it started finished (no
+    internal error, unreadable file, LLVM failure, ``KeyboardInterrupt``),
+    and its input log is stable."""
+    log = session.log
+    if log is None or not log.usable():
+        return
+    ok = res.cache_mark >= 0
+    mark = res.cache_mark if ok else len(diags.items)
+    kept = diags.items[session.start:mark]
+    has_error = False
+    for d in kept:
+        if d.code in UNCACHEABLE_CODES:
+            return
+        if d.severity == "error":
+            has_error = True
+    if not ok and not has_error:
+        return
+    obj_key = ""
+    if ok and not opts.check_only:
+        if res.obj_key == "" or res.object_code is None:
+            return
+        obj_key = res.obj_key
+    tests: list[tuple[str, str]] | None = None
+    dep_files: list[str] | None = None
+    if ok:
+        from . import hir
+        if isinstance(res.hprog, hir.HProgram) and opts.tests:
+            tests = []
+            for t in res.hprog.tests:
+                tests.append((t.name, t.module))
+        inputs.resume(log)  # the lock's presence is an input of the list
+        try:
+            dep_files = build_inputs(res)
+        finally:
+            inputs.stop()
+    entry = {
+        "inputs": log.items(),
+        "diags": kept,
+        "ok": ok,
+        "aborted": res.aborted,
+        "obj_key": obj_key,
+        "link_libs": list(res.link_libs),
+        "package_link_args": package_link_args_of(res) if ok else [],
+        "dep_files": dep_files,
+        "tests": tests,
+        "needs_libm": res.needs_libm,
+        "frame_sizes": dict(res.frame_sizes),
+        "main_stack": res.main_stack,
+        "main_stack_how": res.main_stack_how,
+        "stack_bound": res.stack_bound,
+    }
+    buildcache.store("build", session.key, entry)
+
+
+def object_for(ir_text: str, cg: "codegen.Options") -> tuple[bytes, dict[str, int], str]:
+    """The object file for the IR text ``ir_text`` and LLVM's frame sizes
+    (by LLVM name) and the ``obj`` key ("" without the cache), from the
+    ``obj`` namespace when it is there; writes ``cg.emit_llvm_path``
+    either way."""
+    from . import codegen
+    key = ""
+    if buildcache.enabled() and buildcache.namespace_enabled("obj"):
+        key = buildcache.obj_key(ir_text, cg)
+        got = load_object(key)
+        if got is None:
+            phases.count("obj_misses", 1)
+        else:
+            phases.count("obj_hits", 1)
+            codegen.write_ir_file(ir_text, cg)
+            for text in got["leftover"]:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            return zlib.decompress(got["object"]), dict(got["frames"]), key
+    raw: dict[str, int] = {}
+    leftover: list[str] = []
+    obj = codegen.emit_object(ir_text, cg, raw, leftover)
+    for text in leftover:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    if key != "":
+        buildcache.store("obj", key, {"object": zlib.compress(obj, 1), "frames": raw, "leftover": leftover,
+                                      "ir": zlib.compress(ir_text.encode("utf-8"), 1)})
+    return obj, raw, key
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +1229,8 @@ def build_inputs(res: Result) -> list[str]:
     from . import hir
     from . import project
     from . import resolve
+    if res.dep_files is not None:
+        return list(res.dep_files)
     deps: list[str] = []
     if isinstance(res.scope, resolve.ModuleScope) and res.scope.graph is not None:
         for ms in res.scope.graph.modules:
@@ -875,7 +1241,7 @@ def build_inputs(res: Result) -> list[str]:
     if manifest is not None:
         deps.append(manifest.path)
         lock = os.path.join(manifest.dir, "charmi.lock")
-        if os.path.isfile(lock):
+        if inputs.isfile(lock):
             deps.append(lock)
     if isinstance(res.search, project.SearchPath):
         for pkg in res.search.packages:

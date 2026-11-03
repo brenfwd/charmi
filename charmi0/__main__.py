@@ -9,6 +9,7 @@
     python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...
     python -m charmi0 fetch [--offline] [--verify] [--package-cache DIR]
     python -m charmi0 update [NAME...] [--offline] [--package-cache DIR]
+    python -m charmi0 cache dir|stats|clean
     python -m charmi0 audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...
     python -m charmi0 bindgen HEADER [-o OUT.charmi] [--target TRIPLE] [--clang-arg ARG]... [--allow REGEX]... [--block REGEX]... [--link LIB] [--pub]
 
@@ -18,6 +19,13 @@ dependencies of ``charmi.toml``, fill the package cache and write
 build flags are parsed.  Every other command reads the lock and the cache
 only (``--package-cache DIR`` chooses the cache) and never touches the
 network.
+
+``cache`` (phase 7c, decisions D-440; ``buildcache.py``) prints the build
+cache's directory, its size per namespace, or removes it (never the package
+cache); like ``fmt`` it is dispatched before the build flags are parsed and
+imports no LLVM.  Every other command uses the cache unless ``--no-cache`` (or
+``CHARMI0_NO_CACHE=1``) is given: it only ever makes a compile faster, never
+changes what it reports (spec 8.7).
 
 ``audit`` (phase 7b, decisions D-430..; ``audit.py``) lists every ``unsafe``
 block and ``unsafe fn`` (macro-made ones attributed to the macro's
@@ -85,6 +93,7 @@ import sys
 import tempfile
 import traceback
 
+from . import buildcache
 from . import phases
 from .diagnostics import Diagnostics
 
@@ -95,6 +104,7 @@ commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
              [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
              [--leak-check] [--error-format=human|short] [--dump-cir] [--stdlib DIR] [-I DIR]... [--package-cache DIR]
+             [--no-cache]
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
       `x86-64-v3`; --target-features +a,-b adds or removes CPU features;
@@ -111,6 +121,16 @@ commands:
       build to a temporary directory and run it; exits with its status
   check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
       front end and CIR checks only (no code generation)
+
+  --no-cache (build, run, check, test): neither read nor write the build cache
+  ($XDG_CACHE_HOME/charmi0; also CHARMI0_NO_CACHE=1).  The cache holds parsed
+  files, objects and whole compiles, each valid only while every file the
+  compile read is unchanged; it never changes what a compile reports or
+  builds (spec 8.7).  CHARMI0_CACHE_MAX=SIZE (default 1G, 0 for none) limits it.
+
+  cache dir|stats|clean
+      print the cache directory; list its entries and bytes per namespace;
+      remove it (the package cache of `fetch` stays)
 
   --emit-deps PATH (build, check): once the compile succeeded, write a
   Make-style dependency file `TARGET: DEP...` to PATH -- the target is the
@@ -195,7 +215,7 @@ commands:
 exit status: 0 success, 1 compile errors, 2 usage or internal errors
 """
 
-COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen", "fetch", "update", "audit")
+COMMANDS = ("build", "run", "check", "test", "fmt", "bindgen", "fetch", "update", "audit", "cache")
 
 
 # `charmi0 test`'s default per-test time limit in seconds (D-216).
@@ -256,6 +276,8 @@ class CliArgs:
         # `--emit-obj PATH` (build: the object, not linked).
         self.link_args: list[str] = []
         self.emit_obj: str | None = None
+        # `--no-cache` (phase 7c, D-440): the build cache is neither read nor written.
+        self.no_cache = False
 
 
 class VariantFlags:
@@ -401,6 +423,8 @@ def parse_args(argv: list[str]) -> CliArgs:
                 args.emit_obj = a[len("--emit-obj="):]
             if args.emit_obj == "":
                 raise UsageError("`--emit-obj` needs a path")
+        elif a == "--no-cache":
+            args.no_cache = True
         elif a == "--dump-cir":
             args.dump_cir = True
         elif a == "--main-stack" or a.startswith("--main-stack="):
@@ -604,7 +628,7 @@ def print_diagnostics(diags: Diagnostics, fmt: str) -> None:
 
 def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
                  check_only: bool) -> tuple[driver.Result, Diagnostics]:
-    from . import cir, driver  # lazily: `fmt` imports neither llvmlite nor codegen (decisions D-309)
+    from . import driver  # lazily: `fmt` imports neither llvmlite nor codegen (decisions D-309)
     opts = driver.Options(
         opt_level=args.opt_level,
         target_triple=args.target,
@@ -623,6 +647,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.leak_check = args.leak_check
     opts.link_args = list(args.link_args)
     opts.emit_obj_path = args.emit_obj
+    opts.use_cache = not args.dump_cir  # --dump-cir needs the CIR itself
     if args.command == "check":
         # `check` checks the tests of the entry FILE, or of the package's
         # modules without FILE; `build` / `run` ignore them (phase 5a, D-211).
@@ -635,6 +660,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     assert args.file is not None
     res = driver.compile_file(args.file, opts, diags)
     if args.dump_cir and res.program is not None:
+        from . import cir
         sys.stdout.write(cir.format_program(res.program))
         sys.stdout.flush()
     print_diagnostics(diags, args.error_format)
@@ -686,20 +712,32 @@ def cmd_build(args: CliArgs) -> int:
     return status
 
 
-def build_front(args: CliArgs) -> driver.FrontEnd:
-    """The front end ``build`` runs for ``args`` (``driver.compile_front``),
-    shared by the `--variants` sets."""
+def front_options(args: CliArgs) -> driver.Options:
+    """The options of the front end ``build`` runs for ``args``, shared by the
+    `--variants` sets."""
     from . import driver
-    assert args.file is not None
     opts = driver.Options(target_triple=args.target, stdlib=args.stdlib, search_paths=args.search_paths,
                           manifest=args.manifest, main_stack=args.main_stack)
     opts.package_cache = args.package_cache
     opts.target_info = args.target_info
     opts.link_args = list(args.link_args)
+    opts.use_cache = True
+    return opts
+
+
+def pre_diagnostics(args: CliArgs) -> Diagnostics:
+    """The diagnostics reading ``charmi.toml`` gave (printed with the compile's)."""
     diags = Diagnostics()
     for d in args.pre_diagnostics:
         diags.items.append(d)
-    return driver.compile_front(args.file, opts, diags)
+    return diags
+
+
+def build_front(args: CliArgs) -> driver.FrontEnd:
+    """The front end ``build`` runs for ``args`` (``driver.compile_front``)."""
+    from . import driver
+    assert args.file is not None
+    return driver.compile_front(args.file, front_options(args), pre_diagnostics(args))
 
 
 def cmd_build_variants(args: CliArgs) -> int:
@@ -713,14 +751,20 @@ def cmd_build_variants(args: CliArgs) -> int:
     from .testrun import Captured, variant_dirs, write_variant_result
     directory = variant_dirs(args)
     stem = output_stem(args)
-    with Captured() as front_cap:
-        front = build_front(args)
+    front = None
+    fopts = front_options(args)
     status = 0
     for k, v in enumerate(args.variants):
-        with Captured(front_cap.out.getvalue(), front_cap.err.getvalue()) as cap:
+        with Captured() as cap:
             out = os.path.join(directory, str(k), stem)
-            res, vdiags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, out, None,
-                                                                       v.link_args))
+            variant = driver.Variant(v.opt_level, v.debug, out, None, v.link_args)
+            # A variant the build cache holds needs no front end (phase 7c).
+            got = driver.cached_variant(args.file, fopts, variant, pre_diagnostics(args))
+            if got is None:
+                if front is None:
+                    front = build_front(args)
+                got = driver.compile_variant(front, variant)
+            res, vdiags = got
             print_diagnostics(vdiags, args.error_format)
         st = exit_status(vdiags)
         if st == 0 and not res.ok:
@@ -849,10 +893,14 @@ def main(argv: list[str]) -> int:
     try:
         return main_inner(argv)
     finally:
+        buildcache.maybe_evict()  # the size limit (phase 7c, D-440)
         phases.flush()
 
 
 def main_inner(argv: list[str]) -> int:
+    if len(argv) > 0 and argv[0] == "cache":
+        # `cache dir|stats|clean` (phase 7c, decisions D-440); no LLVM, no build flags.
+        return buildcache.cache_main(argv[1:])
     if len(argv) > 0 and argv[0] == "fmt":
         # Before `parse_args`, which parses build flags (decisions D-309).
         from .fmt import cli as fmt_cli
@@ -877,6 +925,8 @@ def main_inner(argv: list[str]) -> int:
     if args.help:
         sys.stdout.write(USAGE)
         return 0
+    if args.no_cache:
+        buildcache.disable()
     try:
         try:
             check_search_dirs(args)

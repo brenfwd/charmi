@@ -151,7 +151,7 @@ trap 'stop_all 143' TERM
 # skipped only when CHARMI_SKIP_BINDGEN=1 is set.
 uv run --group bindgen python -c "" || exit 2
 
-# charmi0's std AST cache (phase 5i, decisions D-286) lives below
+# charmi0's build cache (phase 7c, decisions D-286, D-440) lives below
 # $XDG_CACHE_HOME: this run gets an empty one of its own, shared by its
 # stages and removed with the logs.  uv keeps its own cache, and the
 # VS Code stage (Bun) runs with the caller's XDG_CACHE_HOME.
@@ -223,6 +223,10 @@ else
     start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
         --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
+    # Phase 7c (decisions D-440): every run, reject and test case judged twice, the
+    # second build from the build cache (spec 8.7), at -O0 (plus one run case with
+    # -g): a hit must report exactly what a miss reports.
+    start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py --cache-twice -j "$jobs"
     # Phase 6h (decisions D-386): every run program linked for aarch64 Linux
     # and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
     # qemu-user (each part skipped, saying so, when its tool is missing).

@@ -674,7 +674,7 @@ class CacheTests(TmpDir):
         cold = cli(args, env=env)
         warm = cli(args, env=env)
         none = cli(args, env={"XDG_CACHE_HOME": xdg, "CHARMI0_NO_CACHE": "1"})
-        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmi0", "std-ast")))
+        self.assertTrue(os.path.isdir(os.path.join(xdg, "charmi0", "ast")))
         self.assertEqual((cold.returncode, warm.returncode, none.returncode), (0, 0, 0))
         self.assertEqual(cold.stdout, warm.stdout)
         self.assertEqual(cold.stdout, none.stdout)

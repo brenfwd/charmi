@@ -61,7 +61,7 @@ def preload() -> None:
     lazily) and initialize LLVM's native target, as every compile does."""
     import llvmlite.binding  # noqa: F401
     import charmi0.__main__  # noqa: F401
-    from charmi0 import (borrow, callgraph, cir, codegen, comptime, debuginfo, diagnostics,  # noqa: F401
+    from charmi0 import (borrow, callgraph, checkcache, cir, codegen, comptime, debuginfo, diagnostics,  # noqa: F401
                          driver, embed, hir, lexer, linearity, lower, macros, parser, project,
                          ranges, reflect, resolve, sema, testrun, types)
     codegen.init_llvm(False)

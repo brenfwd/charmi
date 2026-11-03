@@ -1,7 +1,7 @@
 """charmi0's unit tests.
 
-Every unit-test process gets an empty std AST cache of its own (phase 5i,
-decisions D-286): ``XDG_CACHE_HOME`` points at a temporary directory,
+Every unit-test process gets an empty build cache of its own (phase 5i,
+decisions D-286, D-440): ``XDG_CACHE_HOME`` points at a temporary directory,
 removed at exit, so no test reads (or writes) the user's cache.  The
 compiler processes the tests start inherit it.
 """

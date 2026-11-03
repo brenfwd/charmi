@@ -199,6 +199,11 @@ class Module(Node):
     # An identifier token ``Env`` appears in the file (phase 5f, D-255):
     # resolve then loads std.env, which supplies the soft built-in ``Env``.
     names_env: bool = False
+    # Per item of ``items``, every ``ast.RawGroup`` (a brace argument or a
+    # struct literal's raw group) its parse made; None when not known (a
+    # fragment).  Sema's ``check_unread_groups`` skips the walk of an item
+    # whose groups were all read (phase 7c: it was a tenth of a rebuild).
+    item_groups: "list[list[RawGroup]] | None" = None
 
 
 # ---------------------------------------------------------------------------

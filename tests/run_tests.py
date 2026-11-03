@@ -78,9 +78,17 @@ Test kinds:
 
 Usage::
 
-    uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--perf] [--lint] [--variants FLAGS;FLAGS...]
+    uv run python tests/run_tests.py [-k SUBSTR] [-v] [-j N] [--unit] [--perf] [--lint] [--variants FLAGS;FLAGS...] [--cache-twice]
 
 ``--lint`` only parses and cross-checks the test headers (no compiler needed).
+``--cache-twice`` (phase 7c, D-440, D-446) judges every run, reject and test case
+three times at -O0: the second time served by the build cache (spec 8.7), the
+third with ``CHARMI0_CACHE_ONLY=ast,check,obj`` (the front end runs, the CIR
+checkers' results come from the ``check`` namespace); the results must be the
+same, so that the directives -- ``// expect-error: CODE at line N``,
+``// <- CODE``, ``// expect-output:`` -- hold on a hit exactly as on a miss; one
+run case (the first, by name) is also built with ``-g`` each time.  Under
+./ci.sh's shared ``XDG_CACHE_HOME`` it checks first build = second build.
 ``--variants`` builds every run test once per semicolon-separated set of
 extra ``build`` flags (``"-O0;-O2;-Os;-O0 -g;-O2 -g"``); each build must
 print exactly the expected output, i.e. what the default ``-O0`` build
@@ -91,6 +99,7 @@ Exit status: 0 if everything passed, 1 otherwise, 2 on usage errors.
 from __future__ import annotations
 
 import argparse
+import copy
 import difflib
 import json
 import os
@@ -811,6 +820,15 @@ class Options:
         # ``--trap-audit``: the -O0 IR of the run programs
         # ``trap_audit_hook.corpus_audits`` names is trap-audited.
         self.trap_audit = False
+        # ``--cache-twice`` (phase 7c, D-440): every run/reject/test case is
+        # judged twice, the second time from the build cache; the two results
+        # must be the same.  ``cache_twice_debug`` names the one run case
+        # that is also built with ``-g`` both times.
+        self.cache_twice = False
+        self.cache_twice_debug = ""
+        # Variables added to each compiler run's environment (``--cache-twice``'s
+        # third build: ``CHARMI0_CACHE_ONLY=ast,check,obj``).
+        self.compiler_env: dict[str, str] = {}
 
 
 class Result:
@@ -861,13 +879,18 @@ def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str,
     when there is one (the same output and exit status), else a process.
     With ``hooks`` (the default compiler only), the compile process first
     installs them (tests/corpus_hooks.py)."""
+    env = None
+    if len(opts.compiler_env) > 0:
+        env = dict(COMPILER_ENV)
+        env.update(opts.compiler_env)
     if opts.server is None:
         if hooks is not None:
             return run_process([sys.executable, os.path.join(TESTS_DIR, "corpus_hooks.py"), json.dumps(hooks)] + args,
-                               timeout, cwd)
-        return run_process(opts.compiler + args, timeout, cwd)
+                               timeout, cwd, env=env)
+        return run_process(opts.compiler + args, timeout, cwd, env=env)
     t0 = time.monotonic()
-    out = opts.server.run(args, cwd, timeout, opts.server_tmp, hooks)  # type: ignore[attr-defined]
+    extra = opts.compiler_env if len(opts.compiler_env) > 0 else None
+    out = opts.server.run(args, cwd, timeout, opts.server_tmp, hooks, extra)  # type: ignore[attr-defined]
     times = os.environ.get("CHARMI_SHARD_TIMES", "")
     if times != "":
         with open(times, "a", encoding="utf-8") as f:
@@ -989,7 +1012,43 @@ def run_case(case: TestCase, opts: Options) -> Result:
 
 def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
     """The result of ``case``, and for a run/test case with
-    ``opts.also_variants`` its result over those flag sets (else None)."""
+    ``opts.also_variants`` its result over those flag sets (else None).
+    With ``--cache-twice`` the case is judged three times and the results must
+    agree: the second build is served by the build cache, the third takes the
+    CIR checkers' results from its ``check`` namespace, so everything the
+    test's directives check (``expect-error``, ``// <-``, ``expect-output``)
+    must hold on a hit exactly as on a miss."""
+    if not opts.cache_twice:
+        return run_case_once(case, opts)
+    if case.name == opts.cache_twice_debug:
+        opts = copy.copy(opts)
+        opts.variants = opts.variants + [["-g"]]  # one case also with DWARF (D-440)
+    first, first_more = run_case_once(case, opts)
+    second, second_more = run_case_once(case, opts)
+    # The third build runs the front end again with the `build` namespace off:
+    # the CIR checkers' results come from the `check` namespace (D-446).
+    third_opts = copy.copy(opts)
+    third_opts.compiler_env = dict(opts.compiler_env)
+    third_opts.compiler_env["CHARMI0_CACHE_ONLY"] = "ast,check,obj"
+    third, third_more = run_case_once(case, third_opts)
+    for a, b, what in ((first, second, "second build"), (first_more, second_more, "second build (variants)"),
+                       (first, third, "third build (checkers from `check`)"),
+                       (first_more, third_more, "third build (variants, checkers from `check`)")):
+        if a is None or b is None:
+            continue
+        if a.status != b.status or same_tmp(a.detail) != same_tmp(b.detail):
+            detail = (f"the {what} (from the build cache) differs from the first:\n"
+                      f"first: {a.status}\n{a.detail}\nlater: {b.status}\n{b.detail}")
+            return Result(case, FAIL, detail), first_more
+    return first, first_more
+
+
+def same_tmp(text: str) -> str:
+    """``text`` with the name of each build's temporary directory made the same."""
+    return re.sub(r"charmi-test-[A-Za-z0-9_]+", "charmi-test-DIR", text)
+
+
+def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
     also = (case.kind == "run" or case.kind == "test") and len(opts.also_variants) > 0
     if case.path == "":
         r = Result(case, TEST_BUG, f"cannot read the {MANIFEST_NAME} of this package test")
@@ -1500,6 +1559,9 @@ UNIT_WEIGHTS: dict[str, float] = {
     "test_fmt_roundtrip": 317, "test_phase5_1b.SweepTests.test_examples_have_no_w001": 220,
     "test_trap_audit.TrapAuditTests.test_every_program": 153, "test_phase5i.WorklistTests": 125,
     "test_trap_audit.TrapAuditTests.test_every_test_executable": 122, "test_forkserver.EnvMainRunTests": 66,
+    "test_incremental.InvalidationTests": 40, "test_incremental.InteractionTests": 40,
+    "test_incremental.StoreTests": 15, "test_incremental.FuzzTests": 45, "test_incremental.WarmTests": 8,
+    "test_incremental.CheckCacheTests": 40, "test_incremental.CheckCacheBuildTests": 12,
     "test_cross.StdTests": 62, "test_satisfies.StdAdoptionTests": 58, "test_std_perf": 52,
     "test_cross.IrTests": 50, "test_phase5i.AstCacheTests": 46, "test_testing": 39,
     "test_cross.InteractionTests": 39, "test_std_crypto.Differential": 38, "test_phase5f": 35,
@@ -1551,7 +1613,7 @@ UNKNOWN_WEIGHT = 1000.0
 SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
                  "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
                  "test_macros", "test_math_hash", "test_packages", "test_std_fmt", "test_std_crypto",
-                 "test_phase5h", "test_fiber"}
+                 "test_phase5h", "test_fiber", "test_incremental"}
 SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
 
 # Corpus-wide shards run as N shards each (``name#K/N``), shard K with
@@ -1822,6 +1884,9 @@ def run_perf_tests(verbose: bool) -> int:
     # (a CHARMI_QUICK=1 left in the shell would turn every one into a skip).
     os.environ.pop("CHARMI_PERF", None)
     os.environ.pop("CHARMI_QUICK", None)
+    # The budgets time the compiler, not a replay of a compile from the build
+    # cache (D-440): only the parsed files (as when they were calibrated, D-287).
+    os.environ["CHARMI0_CACHE_ONLY"] = "ast"
     t0 = time.monotonic()
     proc = subprocess.run([sys.executable, "-c", LIST_PERF_TESTS, os.path.join(TESTS_DIR, "unit")],
                           cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -1910,6 +1975,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="with --also-variants: also trap-audit the -O0 IR of the single-file run programs "
                          "(tests/trap_audit_hook.py; what tests/unit/test_trap_audit.py's test_every_program checks "
                          "for them, which CHARMI_TRAP_AUDIT=corpus then leaves out)")
+    ap.add_argument("--cache-twice", action="store_true",
+                    help="judge every case three times (the second build from the build cache, the third with the "
+                         "checkers' results from its `check` namespace, phase 7c) and fail if the results differ; "
+                         "at -O0, plus one run case also built with -g")
     ap.add_argument("--no-fork", action="store_true",
                     help="start a compiler process per compile instead of forking it from a compile server "
                          "(also CHARMI_NO_FORKSERVER=1)")
@@ -1962,6 +2031,12 @@ def main(argv: list[str]) -> int:
         os.environ.pop("CHARMI_TRAP_AUDIT", None)
 
     cases = select(discover(TESTS_DIR), args.filters)
+    if args.cache_twice:
+        opts.cache_twice = True
+        for c in cases:
+            if c.kind == "run" and not c.multi:
+                opts.cache_twice_debug = c.name
+                break
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
     server_tmp = None
     if args.compiler == "" and not opts.lint_only and not args.no_fork and len(cases) > 0:

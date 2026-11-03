@@ -861,13 +861,41 @@ MAX_LIVENESS_ROUNDS = 10000
 # The checker
 
 
-def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+def check_cached(fn: cir.Function, diags: Diagnostics, cache: object) -> None:
+    """``FunctionRanges(fn, diags).run()`` through the build cache's
+    ``check`` namespace (``checkcache.Session``; None: always checked).  An
+    entry is the reports and which ``Assign``s end ``proven``."""
+    from . import checkcache
+    if not isinstance(cache, checkcache.Session):
+        FunctionRanges(fn, diags).run()
+        return
+    key = cache.fingerprint("ranges", fn)
+    hit = None
+    if key is not None:
+        hit = cache.lookup(key)
+        if hit is not None and checkcache.proven_fits(fn, hit[1]) and not checkcache.verify_enabled():
+            checkcache.replay(diags, hit[0])
+            checkcache.set_proven(fn, hit[1])
+            return
+    records = checkcache.begin(diags)
+    try:
+        FunctionRanges(fn, diags).run()
+    finally:
+        checkcache.end(diags)
+    proven = checkcache.proven_of(fn)
+    if hit is not None and checkcache.verify_enabled():
+        checkcache.verify("ranges", fn, hit, records, proven)
+    if key is not None:
+        cache.add(key, records, proven)
+
+
+def check_program(prog: cir.Program, diags: Diagnostics, cache: object = None) -> None:
     # Range obligations hold per instance (phase 4b, decisions D-150); the
     # pre-check functions of `pub` generics (``prog.prechecks``) are not
     # range-checked (spec 6.2: the pre-check is about linearity only).
     for fn in prog.functions:
         first = len(diags.items)
-        FunctionRanges(fn, diags).run()
+        check_cached(fn, diags, cache)
         if len(fn.instance_notes) > 0:
             note_instance_errors(diags, first, fn.instance_notes)
 

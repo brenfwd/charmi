@@ -657,7 +657,7 @@ test "sum" {
 In the package directory, `charmi0 run` prints `5 42 3` (`data/msg.txt` = `hi\n`), and `charmi0 test` passes `geo.point: "new"` and `point_test: "sum"`.
 
 ## 10. CLI, tests, diagnostics
-- **`uv run charmi0 build FILE`** `[-o OUT] [-O0|-O2|-Os] [-g|-g0] [--target T] [--main-stack SIZE] [--leak-check] (live allocations at exit: exit 1) [--emit-llvm] [--emit-deps PATH] [--stdlib DIR] [-I DIR] [--error-format=short] [--variants]`. Default `-O0`; no `-O1`/`-O3`. Without FILE every command uses the nearest `charmi.toml`.
+- **`uv run charmi0 build FILE`** `[-o OUT] [-O0|-O2|-Os] [-g|-g0] [--target T] [--main-stack SIZE] [--leak-check] (live allocations at exit: exit 1) [--emit-llvm] [--emit-deps PATH] [--stdlib DIR] [-I DIR] [--error-format=short] [--variants] [--no-cache]`. Default `-O0`; no `-O1`/`-O3`. Without FILE every command uses the nearest `charmi.toml`. A build cache (`$XDG_CACHE_HOME/charmi0`: parsed files, the CIR checkers' results per function, objects, whole compiles, each valid only while what it was made from is unchanged) makes a repeated build near-instant and never changes what a compile reports; `--no-cache` or `CHARMI0_NO_CACHE=1` turns it off, `charmi0 cache dir|stats|clean` manages it, `CHARMI0_CACHE_MAX=SIZE` limits it (default 1G).
 - `run FILE [-- args]` exits with the program's status. `check FILE` does everything except codegen and P007. `test FILE|DIR [--filter S] [--exact] [--timeout SECS]` (default 60) runs each test in its own process, with a leak check.
 - **Exit codes:** 0 ok, 1 errors, 2 usage. At most 50 errors shown; warnings never fail. Short format: `file:line:col: error[CODE]: msg`.
 - **Stages:** S, then sema (N/T/C/M), then L/B/P only if sema passed. Fixing errors can reveal new ones.

@@ -4402,11 +4402,14 @@ def emit_in_child(tm: "llvm.TargetMachine", mod: "llvm.ModuleRef", err_fd: int, 
         return EMIT_FAILED + 1
 
 
-def emit_object(ir_text: str, opts: Options, frames: dict[str, int] | None = None) -> bytes:
+def emit_object(ir_text: str, opts: Options, frames: dict[str, int] | None = None,
+                leftover: list[str] | None = None) -> bytes:
     """Verify ``ir_text``, write it to ``opts.emit_llvm_path`` if set,
     optimize, and return an object file for the target triple.  The frame
     size of every function LLVM laid out a non-empty frame for goes into
-    ``frames`` (symbol -> bytes; decisions D-130)."""
+    ``frames`` (symbol -> bytes; decisions D-130).  Anything else LLVM
+    printed while emitting goes to ``leftover`` (the build cache keeps it
+    with the object, phase 7c) or, without one, to standard error."""
     tm = create_target_machine(opts)
     # A fresh LLVM context per object: in the global one, a struct type named
     # like one an earlier compile of this process parsed would be renamed,
@@ -4415,21 +4418,42 @@ def emit_object(ir_text: str, opts: Options, frames: dict[str, int] | None = Non
     context = llvm.create_context()
     mod = parse_and_verify(ir_text, context)
     try:
-        return emit_parsed(mod, tm, opts, frames)
+        return emit_parsed(mod, tm, opts, frames, leftover)
     finally:
         mod.close()  # before its context goes away
 
 
-def emit_parsed(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opts: Options,
-                frames: dict[str, int] | None) -> bytes:
-    mod.triple = tm.triple
-    mod.data_layout = str(tm.target_data)
+def write_ir_file(ir_text: str, opts: Options) -> None:
+    """What ``emit_object`` writes to ``opts.emit_llvm_path`` (the verified,
+    unoptimized module), without making an object: the build cache's
+    hit (phase 7c)."""
+    if not opts.emit_llvm_path:
+        return
+    tm = create_target_machine(opts)
+    context = llvm.create_context()
+    mod = parse_and_verify(ir_text, context)
+    try:
+        mod.triple = tm.triple
+        mod.data_layout = str(tm.target_data)
+        write_module_text(mod, opts)
+    finally:
+        mod.close()
+
+
+def write_module_text(mod: "llvm.ModuleRef", opts: Options) -> None:
     if opts.emit_llvm_path:
         try:
             with open(opts.emit_llvm_path, "w", encoding="utf-8") as f:
                 f.write(str(mod))
         except OSError as exc:
             raise CodegenError(f"cannot write `{opts.emit_llvm_path}`: {exc}")
+
+
+def emit_parsed(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opts: Options,
+                frames: dict[str, int] | None, leftover: list[str] | None = None) -> bytes:
+    mod.triple = tm.triple
+    mod.data_layout = str(tm.target_data)
+    write_module_text(mod, opts)
     optimize(mod, tm, opts.opt_level, opts.debug)
     try:
         mod.verify()
@@ -4439,8 +4463,11 @@ def emit_parsed(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opts: Options,
     obj, text = emit_capturing_stderr(tm, mod)
     rest = parse_frame_sizes(text, sizes)
     if rest != "":
-        sys.stderr.write(rest)  # anything else LLVM printed
-        sys.stderr.flush()
+        if leftover is not None:
+            leftover.append(rest)
+        else:
+            sys.stderr.write(rest)  # anything else LLVM printed
+            sys.stderr.flush()
     if frames is not None:
         for name in sizes:
             frames[name] = sizes[name]

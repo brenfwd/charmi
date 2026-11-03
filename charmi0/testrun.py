@@ -325,6 +325,7 @@ def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str 
     )
     opts.link_args = list(args.link_args)  # `--link-arg` (phase 6a, D-337)
     opts.package_cache = args.package_cache  # `--package-cache` (phase 7a, D-424)
+    opts.use_cache = True  # the build cache (phase 7c, D-440)
     return opts
 
 
@@ -338,21 +339,24 @@ def test_target_variants(args: "CliArgs", t: Target, pre_stderr: str = "") -> in
     directory = variant_dirs(args)
     status = 0
     front = None
-    front_cap = Captured("", pre_stderr)
-    if not t.empty:
-        with Captured("", pre_stderr) as front_cap:
-            front = driver.compile_front(t.path, test_options(args, t, None, None), Diagnostics())
+    fopts = test_options(args, t, None, None)
     for k, v in enumerate(args.variants):
         tmpdir = tempfile.mkdtemp(prefix="charmi0-test-")
         try:
-            with Captured(front_cap.out.getvalue(), front_cap.err.getvalue()) as cap:
-                if front is None:
+            with Captured("", pre_stderr) as cap:
+                if t.empty:
                     write_report([], [], 0)
                     st = 0
                 else:
                     exe = os.path.join(tmpdir, "tests")
-                    res, diags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, exe, None,
-                                                                              v.link_args))
+                    variant = driver.Variant(v.opt_level, v.debug, exe, None, v.link_args)
+                    # A variant the build cache holds needs no front end (phase 7c).
+                    got = driver.cached_variant(t.path, fopts, variant, Diagnostics())
+                    if got is None:
+                        if front is None:
+                            front = driver.compile_front(t.path, fopts, Diagnostics())
+                        got = driver.compile_variant(front, variant)
+                    res, diags = got
                     st = run_built(args, res, diags)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)

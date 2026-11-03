@@ -1289,31 +1289,7 @@ class _FnChecker:
         """Delete the disarmed copies and drop every marker (decisions
         D-290), so the later checkers and codegen see plain code.  A copy
         never reached (dead code) is deleted too."""
-        fn = self.fn
-        for b in fn.blocks:
-            has = False
-            for inst in b.insts:
-                if isinstance(inst, cir.ErrDeferBegin) or isinstance(inst, cir.ErrDeferEnd):
-                    has = True
-            if not has:
-                continue
-            kept: list[cir.Inst] = []
-            for inst in b.insts:
-                if isinstance(inst, cir.ErrDeferBegin):
-                    runs = self.errdefer_runs.get(inst.id, False)
-                    if not runs and inst.region is not None and inst.after is not None:
-                        b.term = cir.Goto(inst.after, inst.span)
-                        k = inst.region.id
-                        while k < inst.after.id:
-                            dead = fn.blocks[k]
-                            dead.insts = []
-                            dead.term = cir.Unreachable(None)
-                            k += 1
-                    continue
-                if isinstance(inst, cir.ErrDeferEnd):
-                    continue
-                kept.append(inst)
-            b.insts = kept
+        finish_errdefers(self.fn, self.errdefer_runs)
 
     def check_destructure_contract(self, inst: cir.Destructure) -> None:
         """An enum is destructured only as a variant whose payload is
@@ -1745,11 +1721,79 @@ class _FnChecker:
         return self.join(b, incoming, back)
 
 
-def check_function(fn: cir.Function, diags: Diagnostics, check: bool = False) -> None:
-    _FnChecker(fn, diags).run(check)
+def finish_errdefers(fn: cir.Function, runs: dict[int, bool]) -> None:
+    """``_FnChecker.finish_errdefers`` given which `errdefer` markers run
+    (``runs``, by ``ErrDeferBegin.id``): also how a ``check`` cache hit
+    makes the same change (phase 7c, D-446)."""
+    for b in fn.blocks:
+        has = False
+        for inst in b.insts:
+            if isinstance(inst, cir.ErrDeferBegin) or isinstance(inst, cir.ErrDeferEnd):
+                has = True
+        if not has:
+            continue
+        kept: list[cir.Inst] = []
+        for inst in b.insts:
+            if isinstance(inst, cir.ErrDeferBegin):
+                runs_here = runs.get(inst.id, False)
+                if not runs_here and inst.region is not None and inst.after is not None:
+                    b.term = cir.Goto(inst.after, inst.span)
+                    k = inst.region.id
+                    while k < inst.after.id:
+                        dead = fn.blocks[k]
+                        dead.insts = []
+                        dead.term = cir.Unreachable(None)
+                        k += 1
+                continue
+            if isinstance(inst, cir.ErrDeferEnd):
+                continue
+            kept.append(inst)
+        b.insts = kept
 
 
-def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+def check_function(fn: cir.Function, diags: Diagnostics, check: bool = False) -> list[int]:
+    """Check ``fn``; the ids of the `errdefer` markers that run (what
+    ``finish_errdefers`` needs to make the checker's change again)."""
+    c = _FnChecker(fn, diags)
+    c.run(check)
+    out: list[int] = []
+    for k, v in c.errdefer_runs.items():
+        if v:
+            out.append(k)
+    out.sort()
+    return out
+
+
+def check_cached(fn: cir.Function, diags: Diagnostics, check: bool, cache: object) -> None:
+    """``check_function`` through the build cache's ``check`` namespace
+    (``checkcache.Session``; None: always checked)."""
+    from . import checkcache
+    if not isinstance(cache, checkcache.Session):
+        check_function(fn, diags, check)
+        return
+    key = cache.fingerprint("linearity", fn)
+    hit = None
+    if key is not None:
+        hit = cache.lookup(key)
+        if hit is not None and checkcache.int_list(hit[1]) and not checkcache.verify_enabled():
+            runs: dict[int, bool] = {}
+            for k in hit[1]:
+                runs[k] = True
+            checkcache.replay(diags, hit[0])
+            finish_errdefers(fn, runs)
+            return
+    records = checkcache.begin(diags)
+    try:
+        ran = check_function(fn, diags, check)
+    finally:
+        checkcache.end(diags)
+    if hit is not None and checkcache.verify_enabled():
+        checkcache.verify("linearity", fn, hit, records, ran)
+    if key is not None:
+        cache.add(key, records, ran)
+
+
+def check_program(prog: cir.Program, diags: Diagnostics, cache: object = None) -> None:
     # The pre-check functions of `pub` generics first (spec 6.2, decisions
     # D-148): each L-code is one C003 at the definition, anything else is
     # dropped; the errors of their instances cannot hide them.
@@ -1759,13 +1803,13 @@ def check_program(prog: cir.Program, diags: Diagnostics) -> None:
         diags.limit_suspended += 1
         diags.precheck_depth += 1
         try:
-            check_function(fn, diags, check)
+            check_cached(fn, diags, check, cache)
         finally:
             diags.precheck_depth -= 1
             precheck_errors(diags, first, fn.name, fn.name_span, fn.precheck_params)
             diags.resume_limit()
     for fn in prog.functions:
         first = len(diags.items)
-        check_function(fn, diags, check)
+        check_cached(fn, diags, check, cache)
         if len(fn.instance_notes) > 0:
             note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

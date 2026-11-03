@@ -1709,7 +1709,10 @@ resolve can reject them with a helpful N009.
   branches, uninstantiated generics, unused comptime fns): the callee is
   looked up by name only (`sweep_callee`), and a block / struct-literal
   reading reports its kept errors, an `Ast(.K)` one its M001; a callee
-  that depends on a comptime parameter is left alone.  When the file has
+  that depends on a comptime parameter is left alone.  It walks only the
+  items with a group sema did not read: the parser lists, per item, the
+  groups its parse made (`ast.Module.item_groups`, None for a fragment:
+  walk every item; phase 7c, it was a tenth of a rebuild).  When the file has
   syntax errors (sema does not run), `parser.parse` reports the
   struct-literal errors of a paren-less `P { .. }` of a `const` the file
   declares (`Parser.report_struct_fallbacks`).  A token of a group keeps
@@ -2881,13 +2884,20 @@ a float-to-integer `Cast` (only lowered after a range test).
 ## Driver and CLI
 
 ```
-python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
+python -m charmi0 build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: phase 7c (D-440..), build/run/check/test
 python -m charmi0 run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 python -m charmi0 check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
 python -m charmi0 test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
 python -m charmi0 fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
 python -m charmi0 audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b (D-430..D-438); see "Audit"
+python -m charmi0 cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
 ```
+
+`cache` is dispatched like `fmt`, before `parse_args`, to
+`buildcache.cache_main`; exit status 2 for a missing, unknown or extra
+argument.  `--no-cache` (parsed with the build flags; `CHARMI0_NO_CACHE=1`
+does the same) makes the process neither read nor write the cache
+(`buildcache.disable`).
 
 `fmt` is dispatched by `__main__.main_inner` to `fmt.cli.main` before
 `parse_args` (it takes no build flags); `__main__` imports `driver` and
@@ -3104,7 +3114,7 @@ triple)` is false: the supported (arch, OS) pairs are `targets.SUPPORTED`
 unknown arch or OS is ""); `std.target`'s `os` / `arch` of such a target is
 D005 at the use.
 
-### Phase times and the std AST cache (phase 5i, D-282, D-286)
+### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
 `CHARMI0_PHASE_TIMES=<file>` (`charmi0/phases.py`; read once, by
 `__main__.main`, never otherwise): every stage's `time.process_time()` is
@@ -3120,20 +3130,130 @@ with it (best of 3 per stage); tests/perf/snapshot.py records every
 program's `check` output and every run test's `--emit-llvm` sha256 under
 two hash seeds, the equivalence oracle of a performance change.
 
-The std AST cache (`charmi0/astcache.py`): `resolve.parse_std_module`
-parses a module of the `std` root through it -- `astcache.load(src)`
-unpickles a fresh `(SourceFile, ast.Module)` pair (the module's spans point
-to that file, which replaces `src`: `load_module` then sets its
-`value_path`, D-179), else the module is parsed and, if the parse reported
-nothing, stored.  Entries live in `$XDG_CACHE_HOME/charmi0/std-ast/`
-(default `~/.cache`), named by sha256(format, sha256 of `charmi0/*.py`,
-`sys.version`, the file's path and text); written to a temporary file and
-`os.replace`d; one that cannot be read, unpickled or does not hold the same
-path and text is ignored (parsed again, rewritten).  `CHARMI0_NO_CACHE=1`
-turns it off.  Only parser output is cached, never resolved or checked
-modules.  ./ci.sh points `XDG_CACHE_HOME` at its own temporary directory
-(`UV_CACHE_DIR` keeps uv's cache; the VS Code stage gets the caller's), and
-every unit-test process at one of its own (tests/unit/__init__.py).
+**Build cache.**  The std AST cache of phase 5i (D-286) became the build cache of phase 7c
+(D-440..; spec 8.7): `charmi0/astcache.py` is gone, `charmi0/buildcache.py`
+(the store, the keys, the size limit, `charmi0 cache`) and
+`charmi0/inputs.py` (the log of what a compile read) replace it.  Four
+namespaces below `$XDG_CACHE_HOME/charmi0/` (default `~/.cache/charmi0/`,
+a relative `XDG_CACHE_HOME` ignored): `ast`, `check` (the CIR checkers'
+results per function, `charmi0/checkcache.py`, D-446), `obj` and
+`build`; `pkg/` is the package cache (deps.py), never touched.  A
+`std-ast/` of phase 5i is ignored (`cache clean` removes it).
+
+* **Store** (`buildcache.load` / `store`).  An entry is
+  `<ns>/<key[:2]>/<key>.pickle`, the pickle of `(FORMATS[ns], key,
+  payload)`; `key_of(ns, parts)` is the sha256 of the namespace, its format
+  number, `compiler_hash()` (sha256 of `charmi0/*.py`), `sys.version` and
+  the parts.  A load returns a fresh copy or None (unreadable, not that
+  triple, other format or key: silent); hits refresh the file's mtime when it
+  is over an hour old.  Writes: `mkstemp` in the entry's directory, then
+  `os.replace`.  Directories are mode 0700; the root is used only when this
+  user owns it (`usable`: an own directory with wider permissions is made
+  0700, another user's is not used; a root that is a symlink is never
+  chmod'ed and is used only when its target is not group- or
+  other-writable).  Counters (`phases.count`):
+  `<ns>_hits`, `<ns>_misses` (`build_*` at the lookup; `ast_*` per file).
+* **Limit** (`limit`, `evict`, `maybe_evict`).  1 GiB (`CHARMI0_CACHE_MAX`);
+  `main` calls `maybe_evict` last: when the process stored an entry and the
+  `.scanned` stamp is over `CHARMI0_CACHE_SCAN` (30) seconds old, `evict`
+  removes the oldest entries (mtime, then path) of the four namespaces down
+  to 75% under a non-blocking `flock` of `.lock`.
+* **`ast`** (`buildcache.parse_cached`, called by `resolve.load_module` for
+  every module and by the driver's parse stage for the entry file): key =
+  path as given and text; payload `(SourceFile, ast.Module)`, stored only
+  when the parse reported nothing and the source is not `volatile` (the
+  language server's overlay text that differs from the file on disk,
+  `resolve.read_module_source`).  A hit replaces the `SourceFile`; its
+  `value_path` (D-179) is set by `load_module` afterwards, as for a parse.
+* **`obj`** (`driver.object_for`, in the codegen stage): key = the IR text's
+  sha256 and what LLVM's output depends on (llvmlite's version and library,
+  `opt_level`, `debug`, the triple, the `TargetInfo`'s CPU and features);
+  payload = the object (zlib), LLVM's frame sizes, anything else it printed
+  (`codegen.emit_object(..., leftover=)`, replayed on standard error) and
+  the IR text (zlib; a `build` hit with `--emit-llvm` writes the file from it,
+  `codegen.write_ir_file`).
+* **`build`** (`driver.begin_build` / `replay_build` / `store_build`;
+  `compile_file`, `cached_variant` and `compile_front` / `compile_variant`
+  use them when `Options.use_cache`, which the command-line drivers set and
+  `--dump-cir` clears; the unit tests that read the stages' results get the
+  default False).  `buildcache.build_key(path, opts)` is `front_parts`
+  (compiler hash, Python, llvmlite, the resolved `TargetInfo`, `--stdlib`
+  as given and its realpath, the `-I` roots, a CLI-read manifest's text,
+  the package-cache directory, `--target`, `--leak-check`, `--main-stack`,
+  the test flags, `entry_main`, `check_only`, `front_only`, the entry path
+  as given and its realpath, the working directory, `$CC`,
+  `CHARMI0_DATAFLOW_CHECK`, the platform) plus `opt_level`, `debug` and
+  whether there is an output (T013).  `OPTION_KEYED` / `OPTION_EXCLUDED`
+  classify every `driver.Options` attribute (a unit test fails for one in
+  neither).  The payload: the input log (`inputs.Log.items()`), the
+  diagnostics up to `Result.cache_mark` (set once the stack check passed, or
+  at the end of a `check`; the link, `--emit-obj` and `--emit-deps` come
+  after and are done again on a hit), the `obj` key, the `@link` libraries,
+  the packages' `link_args`, `needs_libm`, the frame sizes, the stack bound,
+  the names of the `test` blocks (a `driver.CachedProgram` stands for the
+  `HProgram` of `testrun.run_built`) and the `--emit-deps` list.  A compile
+  with an `I001`, `D001`, `D002` or `D003` before the mark, one whose log is
+  `unstable` (a question answered two ways) or `tainted` (it ran git), or
+  one that ended without errors and without reaching the mark, is not
+  stored.  A variant (`--variants`) has an entry of its own, with the front
+  end's log: `cached_variant` looks each up before any front end runs.
+* **`check`** (`charmi0/checkcache.py`, D-446; `driver.check_and_finish`
+  makes a `checkcache.Session` when `Options.use_cache`, the namespace is on
+  (`buildcache.check_enabled`: not under `--no-cache`, a `CHARMI0_CACHE_ONLY`
+  without it or the corpus hooks), `CHARMI0_DATAFLOW_CHECK` is unset and
+  there is no `embed_cache` (the language server); `linearity` / `borrow` /
+  `ranges.check_program(prog, diags, cache)` take it and check each
+  function through their `check_cached`).  One *pack* per compile: the
+  entry `check/<key>` with `key = key_of("check", front_parts(...))` holds a
+  dict fingerprint -> entry, read at the first lookup and written at the end
+  of the checkers (when it made an entry) with the entries the compile used
+  or made and the old pack's unused entries, kept for `KEEP_WRITES` (8)
+  writes so that a reverted edit hits again.  The
+  fingerprint of a function for a checker is the sha256 of the checker's
+  name and `Session.body_digest(fn)`: a pickle (`Fingerprint`, protocol 4,
+  `dispatch_table` = `ReduceTable`) of `function_shadow(fn)` -- every field,
+  the blocks listed with their `BasicBlock`s cut to `("bb", id)` -- then the
+  shadows of the functions (`callee_shadow`: no body, no spans) and nominal
+  types (`nominal_shadow`: the fields of `SHADOWED`; `NOT_READ` gives each
+  left-out field's reason) it reached, numbered in first-reach order.
+  `ALLOWED` classes (CIR, structural types, comptime static data, `sema.ErrorType`) are
+  pickled whole; a `Span` is `(path, value_path, start, end, text,
+  expansion)`, any other `SourceFile` its path and text hash; any other
+  class makes the function uncacheable (`check_uncacheable`).  Linearity
+  computes the digest; borrow and ranges reuse it when linearity left the
+  function unchanged (no `errdefer` markers).  An entry is `(records,
+  extra)`: `records` the `Diagnostics.error` / `warning` / `note` calls of
+  the check (`Diagnostics.recording`), pickled with each `SourceFile` as its
+  path and rebound to this compile's file of that path on a hit
+  (`RecordUnpickler`), replayed through the same calls (`replay`);
+  `extra` linearity's running `errdefer` markers (`finish_errdefers(fn,
+  runs)`), nothing for borrow, ranges' `proven` positions (`proven_of`,
+  `set_proven`).  A check that raised stores nothing.  Counters
+  `check_hits` / `check_misses` / `check_uncacheable`.
+  `CHARMI0_CHECK_VERIFY=1` (tests) checks on a hit anyway and fails (I001)
+  when the entry differs; tests/unit/test_incremental.py's `CheckCacheTests`
+  classify every field of each cut class, perturb every shadowed field and
+  compare warm with cold on a corpus slice; `--cache-twice` builds each case
+  a third time with `CHARMI0_CACHE_ONLY=ast,check,obj`.
+* **The input log** (`inputs.py`).  `project`, `resolve`, `embed`, `sema`
+  and the build side of `deps` ask the file system through
+  `inputs.isfile` / `isdir` / `exists` / `islink` / `realpath` /
+  `listdir` / `readlink` / `read_text`; `EmbedSession.read` records
+  `embed` (what reading the embedded file gave: the sha256 or the C004 /
+  D003 failure), `deps.content_matches` records `tree`, `csyms.library_symbols`
+  records `csyms` (a digest of the symbols the C compiler's library has).
+  Outside a recording they are the plain calls.  `inputs.replay(items)`
+  asks every question again.
+* **Corpus hooks.**  tests/corpus_hooks.py sets `STATE["no_build"]` so that
+  the front-end digests and the trap audit see real compiles.
+
+Phase times (`phases.py`) also count `ast_hits` ... as above; `std_parses` /
+`std_cache_hits` still count the std files.  ./ci.sh points `XDG_CACHE_HOME`
+at its own temporary directory (`UV_CACHE_DIR` keeps uv's cache; the VS Code
+stage gets the caller's) and runs the corpus once more with `tests/run_tests.py
+--cache-twice` (each case three times: the third with the `build` namespace
+off, so the checkers' results come from `check`); every unit-test process gets a cache of its own
+(tests/unit/__init__.py).
 
 The driver imports `codegen` (and llvmlite) only in the build paths
 (`do_stage("codegen")`, `Options.codegen_options`): `check`, the reject
@@ -3162,7 +3282,7 @@ for the runner and the std counts do not depend on it; `--no-tests` also drops
 the files of `tests/` from the loaded set).  A compile error is printed as
 usual, the exit status is 1 (2 for I001) and `--format=json` still writes a
 complete document: `{"version": 1, "ok": false, "groups": [], "sites": [],
-"ffi": [], "violations": []}`.  The HIR is never cached (the std AST cache
+"ffi": [], "violations": []}`.  The HIR is never cached (the AST cache
 holds parser output only); if a later slice caches sema, its entry must carry
 `HFunction.unsafe_blocks`, `macro_origin`, `HProgram.link_uses`,
 `send_overrides` and `exports`, or the audit bypasses it.

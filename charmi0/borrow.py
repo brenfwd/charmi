@@ -2943,7 +2943,33 @@ def note_stored_reference(fn: cir.Function, diags: Diagnostics, first: int) -> N
             d.notes.append(note)
 
 
-def check_program(prog: cir.Program, diags: Diagnostics) -> None:
+def check_cached(fn: cir.Function, diags: Diagnostics, check: bool, memos: TypeMemos, cache: object) -> None:
+    """``check_function`` through the build cache's ``check`` namespace
+    (``checkcache.Session``; None: always checked).  The borrow checker
+    changes nothing in the CIR: an entry is its reports."""
+    from . import checkcache
+    if not isinstance(cache, checkcache.Session):
+        check_function(fn, diags, check, memos)
+        return
+    key = cache.fingerprint("borrow", fn)
+    hit = None
+    if key is not None:
+        hit = cache.lookup(key)
+        if hit is not None and hit[1] is None and not checkcache.verify_enabled():
+            checkcache.replay(diags, hit[0])
+            return
+    records = checkcache.begin(diags)
+    try:
+        check_function(fn, diags, check, memos)
+    finally:
+        checkcache.end(diags)
+    if hit is not None and checkcache.verify_enabled():
+        checkcache.verify("borrow", fn, hit, records, None)
+    if key is not None:
+        cache.add(key, records, None)
+
+
+def check_program(prog: cir.Program, diags: Diagnostics, cache: object = None) -> None:
     # The pre-check functions of `pub` generics first (spec 6.2, decisions
     # D-148): each L-code is one C003 at the definition, anything else is
     # dropped; the errors of their instances cannot hide them.
@@ -2954,14 +2980,14 @@ def check_program(prog: cir.Program, diags: Diagnostics) -> None:
         diags.limit_suspended += 1
         diags.precheck_depth += 1
         try:
-            check_function(fn, diags, check, memos)
+            check_cached(fn, diags, check, memos, cache)
         finally:
             diags.precheck_depth -= 1
             precheck_errors(diags, first, fn.name, fn.name_span, fn.precheck_params)
             diags.resume_limit()
     for fn in prog.functions:
         first = len(diags.items)
-        check_function(fn, diags, check, memos)
+        check_cached(fn, diags, check, memos, cache)
         note_stored_reference(fn, diags, first)
         if len(fn.instance_notes) > 0:
             note_instance_errors(diags, first, fn.instance_notes)  # phase 4b (D-150)

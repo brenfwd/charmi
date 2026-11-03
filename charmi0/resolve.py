@@ -54,7 +54,8 @@ from __future__ import annotations
 import os
 
 from . import ast
-from . import phases
+from . import buildcache
+from . import inputs
 from . import project as P
 from .diagnostics import Diagnostics, Label, SourceFile, Span
 from . import types as T
@@ -535,7 +536,7 @@ class ModuleScope:
             pkg.append(segs[i])
             i += 1
         self.package_path = ".".join(pkg)
-        self.package_dir = os.path.dirname(os.path.realpath(self.path))
+        self.package_dir = os.path.dirname(inputs.realpath(self.path))
         self.root = root
         local = segs
         self.package = None
@@ -606,7 +607,7 @@ class ModuleGraph:
         found = self.search.module_files(ms.segs)
         if len(found) == 0:
             return True  # e.g. a language-server document not yet saved
-        return os.path.realpath(found[0][1]) == ms.real_path
+        return inputs.realpath(found[0][1]) == ms.real_path
 
 
 def hkey(name: str, hygiene: int) -> str:
@@ -696,7 +697,7 @@ def is_std_module(ms: ModuleScope) -> bool:
     g = ms.graph
     if g is None or g.search is None or g.search.stdlib is None or g.search.stdlib == "":
         return False
-    top = os.path.realpath(g.search.stdlib)
+    top = inputs.realpath(g.search.stdlib)
     return ms.real_path.startswith(top + os.sep)
 
 
@@ -990,16 +991,27 @@ def read_module_source(graph: ModuleGraph, path: str, span: Span | None,
                        diags: Diagnostics) -> SourceFile | None:
     """Read a module file (or its overlay text); D001 at ``span`` if it
     cannot be read."""
-    real = os.path.realpath(path)
+    real = inputs.realpath(path)
     if real in graph.overlay:
-        return SourceFile(path, graph.overlay[real])
+        src = SourceFile(path, graph.overlay[real])
+        src.volatile = overlay_differs(path, src.text)  # an unsaved buffer is never cached (phase 7c)
+        return src
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+        text = inputs.read_text(path)
     except (OSError, UnicodeDecodeError) as exc:
         diags.error("D001", f"cannot read module file `{path}`: {exc}", span, label="imported here")
         return None
     return SourceFile(path, text)
+
+
+def overlay_differs(path: str, text: str) -> bool:
+    """The overlay ``text`` of ``path`` (an open editor buffer) is not what
+    the file holds on disk."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read() != text
+    except (OSError, UnicodeDecodeError):
+        return True
 
 
 def file_start_span(graph: ModuleGraph, path: str) -> Span | None:
@@ -1058,14 +1070,14 @@ def warn_shadowed(graph: ModuleGraph, module_path: str, found: list[tuple[P.Sour
     if len(found) < 2 or module_path in graph.shadow_reported:
         return
     first_root, first_path = found[0]
-    first_real = os.path.realpath(first_path)
+    first_real = inputs.realpath(first_path)
     entry_real = ""
     if len(graph.modules) > 0:
         entry_real = graph.modules[0].real_path
     i = 1
     while i < len(found):
         root, path = found[i]
-        real = os.path.realpath(path)
+        real = inputs.realpath(path)
         if real != first_real:
             graph.shadow_reported.add(module_path)
             order = (f"the first source root containing a module wins: {first_root.describe()} comes before "
@@ -1090,40 +1102,14 @@ def warn_shadowed(graph: ModuleGraph, module_path: str, found: list[tuple[P.Sour
         i += 1
 
 
-def parse_std_module(src: SourceFile, diags: Diagnostics) -> tuple[SourceFile, ast.Module]:
-    """Parse the std module ``src``, through the std AST cache (phase 5i,
-    decisions D-286, ``astcache``): a cached parse is a fresh copy of the
-    module and of its ``SourceFile`` (which its spans point to, returned
-    in place of ``src``); a parse without diagnostics is cached."""
-    from . import astcache
-    from . import parser
-
-    phases.begin("parse_std")
-    try:
-        got = astcache.load(src)
-        if got is not None:
-            phases.count("std_cache_hits", 1)
-            return got
-        phases.count("std_parses", 1)
-        before = len(diags.items)
-        module = parser.parse(src, diags)
-        if len(diags.items) == before:
-            astcache.store(src, module)
-        return src, module
-    finally:
-        phases.end()
-
-
 def load_module(graph: ModuleGraph, root: P.SourceRoot, path: str, segs: list[str], span: Span | None,
                 diags: Diagnostics) -> ModuleScope | None:
     """The scope of module ``segs`` (file ``path`` in ``root``), reading
     and parsing it the first time (None if it cannot be read)."""
-    from . import parser  # imported files are parsed here (spec 8.1 step 3)
-
     key = ".".join(segs)
     if key in graph.by_module_path:
         return graph.by_module_path[key]
-    real = os.path.realpath(path)
+    real = inputs.realpath(path)
     if real in graph.by_real_path:
         return graph.by_real_path[real]  # one file reached through overlapping roots
     src = read_module_source(graph, path, span, diags)
@@ -1136,14 +1122,7 @@ def load_module(graph: ModuleGraph, root: P.SourceRoot, path: str, segs: list[st
     in_std = root.kind == "std"
     if loc is not None:
         in_std = loc[0].kind == "std"
-    if in_std:
-        src, module = parse_std_module(src, diags)
-    else:
-        phases.begin("parse_user")
-        try:
-            module = parser.parse(src, diags)
-        finally:
-            phases.end()
+    src, module = buildcache.parse_cached(src, diags, in_std)  # the `ast` namespace (phase 7c)
     ms = ModuleScope(module)
     ms.real_path = real
     if loc is not None:
@@ -1195,7 +1174,7 @@ def relative_help(decl: ast.ImportDecl, importer: ModuleScope, search: P.SearchP
     alias = ""
     if decl.alias is not None:
         alias = " as " + decl.alias
-    if not os.path.isfile(flat) and os.path.isfile(nested):
+    if not inputs.isfile(flat) and inputs.isfile(nested):
         loc = search.locate(nested)
         if loc is not None:
             segs = loc[1][:len(loc[1]) - 1]
@@ -1257,7 +1236,7 @@ def package_error(decl: ast.ImportDecl, segs: list[str], dirs: list[tuple[P.Sour
     nested = os.path.join(d, "mod" + P.SOURCE_EXT)
     help = (f"import one of its modules (`import {text}.name`) or all of them (`import {text}.*`) "
             "(decisions D-103)")
-    if os.path.isfile(nested):
+    if inputs.isfile(nested):
         help = (f"`mod.charmi` no longer names its directory: move `{nested}` to `{d}{P.SOURCE_EXT}` to make "
                 f"it module `{text}` (spec 7.6; decisions D-103)")
     diags.error("N009", f"`{text}` is a package (the directory `{d}`), not a module", decl.span,
@@ -1289,7 +1268,7 @@ def package_modules(graph: ModuleGraph, segs: list[str], dirs: list[tuple[P.Sour
     names: list[str] = []
     for root, d in dirs:
         try:
-            entries = sorted(os.listdir(d))
+            entries = sorted(inputs.listdir(d))
         except OSError:
             continue
         for fn in entries:
@@ -1298,7 +1277,7 @@ def package_modules(graph: ModuleGraph, segs: list[str], dirs: list[tuple[P.Sour
             stem = fn[:len(fn) - len(P.SOURCE_EXT)]
             if not P.is_identifier(stem) or stem in names:
                 continue
-            if os.path.isfile(os.path.join(d, fn)):
+            if inputs.isfile(os.path.join(d, fn)):
                 names.append(stem)
     names.sort()
     out: list[tuple[str, ModuleScope]] = []
@@ -1564,7 +1543,7 @@ def standalone_graph(scope: ModuleScope) -> ModuleGraph:
 def setup_entry(entry: ModuleScope, search: P.SearchPath) -> None:
     """The entry module's path: where it lies under a root, else its stem
     (a file outside every root, D-100)."""
-    entry.real_path = os.path.realpath(entry.path)
+    entry.real_path = inputs.realpath(entry.path)
     loc = search.locate(entry.path)
     if loc is not None:
         entry.set_module_path(loc[1], loc[0])
@@ -1612,7 +1591,7 @@ def resolve(module: ast.Module, diags: Diagnostics, stdlib: str | None = None,
     graph.add(entry)
     if extra is not None:
         for path in extra:
-            if os.path.realpath(path) in graph.by_real_path:
+            if inputs.realpath(path) in graph.by_real_path:
                 continue
             loc = search.locate(path)
             if loc is None:
@@ -1620,7 +1599,7 @@ def resolve(module: ast.Module, diags: Diagnostics, stdlib: str | None = None,
             found = search.module_files(loc[1])
             if len(found) == 0:
                 continue
-            if os.path.realpath(found[0][1]) != os.path.realpath(path):
+            if inputs.realpath(found[0][1]) != inputs.realpath(path):
                 # This file is shadowed by an earlier root's (`tests/util`
                 # by `src/util`): N013 at its first line, and it is not
                 # compiled (spec 7.6; D-106, D-216).

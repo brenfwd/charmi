@@ -33,6 +33,7 @@ from __future__ import annotations
 import os
 import tomllib
 
+from . import inputs
 from .diagnostics import Diagnostics, SourceFile, Span
 from .lexer import KEYWORDS
 
@@ -209,7 +210,7 @@ def find_manifest(start_dir: str) -> str | None:
     cur = os.path.abspath(start_dir)
     while True:
         cand = os.path.join(cur, MANIFEST_NAME)
-        if os.path.isfile(cand):
+        if inputs.isfile(cand):
             if os.path.isabs(start_dir):
                 return cand
             rel = os.path.relpath(cand)
@@ -288,8 +289,7 @@ def read_manifest(path: str, diags: Diagnostics, dependency: bool = False) -> Ma
     ignored whole (spec 7.6, decisions D-436, D-439): a key a later compiler
     adds there must not break the builds of its dependents."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+        text = inputs.read_text(path)
     except (OSError, UnicodeDecodeError) as exc:
         diags.error("D004", f"cannot read `{path}`: {exc}", None)
         return None
@@ -750,7 +750,7 @@ class PackageInfo:
     def __init__(self, name: str, dir: str, manifest: "Manifest | None", kind: str):
         self.name = name
         self.dir = dir
-        self.real = os.path.realpath(dir) if dir != "" else ""
+        self.real = inputs.realpath(dir) if dir != "" else ""
         self.manifest = manifest
         self.kind = kind
         self.version = ""
@@ -788,7 +788,7 @@ class SourceRoot:
 
     def __init__(self, dir: str, prefix: list[str], kind: str, package: PackageInfo | None = None):
         self.dir = dir
-        self.real = os.path.realpath(dir)
+        self.real = inputs.realpath(dir)
         self.prefix = prefix
         self.kind = kind
         self.package = package
@@ -889,7 +889,7 @@ class SearchPath:
             if rest is None or len(rest) == 0:
                 continue
             path = os.path.join(root.dir, *rest) + SOURCE_EXT
-            if os.path.isfile(path):
+            if inputs.isfile(path):
                 out.append((root, path, list(root.prefix) + rest))
         return out
 
@@ -913,7 +913,7 @@ class SearchPath:
             if rest is None or len(rest) == 0:
                 continue
             path = os.path.join(root.dir, *rest) + SOURCE_EXT
-            if os.path.exists(path) and not os.path.isfile(path):
+            if inputs.exists(path) and not inputs.isfile(path):
                 out.append(path)
         return out
 
@@ -931,7 +931,7 @@ class SearchPath:
             path = root.dir
             if len(rest) > 0:
                 path = os.path.join(root.dir, *rest)
-            if os.path.isdir(path):
+            if inputs.isdir(path):
                 out.append((root, path))
         return out
 
@@ -980,7 +980,7 @@ class SearchPath:
         """The first root containing the file ``path`` and its module path
         there (``src/net/http/client.charmi`` -> ``net.http.client``), or
         None if it is under no root (or not named like a module)."""
-        real = os.path.realpath(path)
+        real = inputs.realpath(path)
         if not real.endswith(SOURCE_EXT):
             return None
         for root in self.roots:
@@ -1008,7 +1008,7 @@ class SearchPath:
         the package it is there (``src/net`` -> ``net``), or None.  For an
         entry file named unlike a module (``src/net/my-test.charmi``): it
         is in that package, but has no module path (D-109)."""
-        real = os.path.realpath(d)
+        real = inputs.realpath(d)
         for root in self.roots:
             base = root.real
             parts: list[str] = []
@@ -1035,7 +1035,7 @@ class SearchPath:
     def no_module_path_reason(self, path: str) -> str:
         """Why the file ``path`` under a root has no module path, for
         messages (`` `match` is a keyword``), or "" if it is under no root."""
-        real = os.path.realpath(path)
+        real = inputs.realpath(path)
         for root in self.roots:
             base = root.real
             if not real.startswith(base + os.sep):
@@ -1085,7 +1085,7 @@ def make_search_path(manifest: Manifest | None, entry_dir: str, cli_paths: list[
     root_pkg = sp.root_pkg
     if manifest is not None:
         root_pkg.dir = manifest.dir
-        root_pkg.real = os.path.realpath(manifest.dir if manifest.dir != "" else ".")
+        root_pkg.real = inputs.realpath(manifest.dir if manifest.dir != "" else ".")
         root_pkg.manifest = manifest
         if manifest.name is not None:
             root_pkg.name = manifest.name
@@ -1139,10 +1139,10 @@ def add_tests_root(sp: SearchPath, diags: Diagnostics | None = None) -> SourceRo
     if m is None:
         return None
     d = os.path.normpath(os.path.join(m.dir, TESTS_DIR))
-    if not os.path.isdir(d):
+    if not inputs.isdir(d):
         return None
     for r in sp.roots:
-        if r.kind == "tests" or r.real == os.path.realpath(d):
+        if r.kind == "tests" or r.real == inputs.realpath(d):
             return None
     root = SourceRoot(d, [], "tests", sp.root_pkg)
     k = 0
@@ -1164,8 +1164,8 @@ def add_tests_root_for_file(sp: SearchPath, path: str, diags: Diagnostics | None
     m = sp.manifest
     if m is None:
         return None
-    d = os.path.realpath(os.path.join(m.dir, TESTS_DIR))
-    real = os.path.realpath(path)
+    d = inputs.realpath(os.path.join(m.dir, TESTS_DIR))
+    real = inputs.realpath(path)
     if not real.startswith(d + os.sep):
         return None
     return add_tests_root(sp, diags)
@@ -1188,16 +1188,16 @@ def module_files_under(d: str) -> list[str]:
     `charmi0 test` loads from a source root (D-216)."""
     out: list[str] = []
     try:
-        names = sorted(os.listdir(d))
+        names = sorted(inputs.listdir(d))
     except OSError:
         return out
     subdirs: list[str] = []
     for n in names:
         full = os.path.join(d, n)
-        if os.path.isdir(full):
+        if inputs.isdir(full):
             if not n.startswith("."):
                 subdirs.append(full)
-        elif n.endswith(SOURCE_EXT) and os.path.isfile(full):
+        elif n.endswith(SOURCE_EXT) and inputs.isfile(full):
             out.append(full)
     for sd in subdirs:
         for f in module_files_under(sd):
@@ -1232,11 +1232,11 @@ def entry_module_file(sp: SearchPath) -> tuple[str, str]:
     dirs: list[str] = []
     for root in sp.own_roots():
         path = os.path.join(root.dir, *segs) + SOURCE_EXT
-        if os.path.isfile(path):
+        if inputs.isfile(path):
             return path, ""
         tried.append("`" + path + "`")
         d = os.path.join(root.dir, *segs)
-        if os.path.isdir(d):
+        if inputs.isdir(d):
             dirs.append("`" + d + "`")
     what = ""
     if len(tried) == 1:

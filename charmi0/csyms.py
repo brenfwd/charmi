@@ -35,6 +35,8 @@ import shutil
 import struct
 import subprocess
 
+from . import inputs
+
 RUNTIME_SYMBOLS = (
     "getauxval", "pthread_attr_destroy", "pthread_attr_getstack", "pthread_attr_init",
     "pthread_attr_setstacksize", "pthread_create", "pthread_getattr_np", "pthread_get_stackaddr_np",
@@ -54,6 +56,7 @@ LIBCALL_SYMBOLS = (
 BASE_LIBS = ("c", "m", "pthread")
 
 _lib_cache: dict[str, set[str]] = {}
+_lib_digest: dict[str, str] = {}
 _file_cache: dict[str, set[str]] = {}
 
 
@@ -93,12 +96,15 @@ def library_symbols(lib: str) -> set[str]:
     or an empty set when it cannot be found or read."""
     got = _lib_cache.get(lib)
     if got is not None:
+        inputs.note("csyms", lib, _lib_digest[lib])  # the build cache's input log (phase 7c)
         return got
     out: set[str] = set()
     path = find_library(lib)
     if path != "":
         out = file_symbols(path, 0)
     _lib_cache[lib] = out
+    _lib_digest[lib] = inputs.symbols_digest(out)
+    inputs.note("csyms", lib, _lib_digest[lib])
     return out
 
 

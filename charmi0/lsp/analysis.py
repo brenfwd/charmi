@@ -157,6 +157,8 @@ class Analysis:
         self.index = None  # index.Index, built lazily by the server
         self.entry_main = True  # the document is the program's entry module
         self.overlay: dict[str, str] = {}  # real path -> text of other open documents
+        # The `check` namespace's session while the CIR checkers run (phase 7c, D-446).
+        self.check_cache: object = None
         # Phase 4d: the server's embed.FileCache (None: none), sema's
         # embed.EmbedSession, and the real paths `@embed_file` asked for.
         self.files: object = None
@@ -254,13 +256,13 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         a.program = lower.lower_program(a.hprog, diags)
     elif stage == "linearity":
         from .. import linearity
-        linearity.check_program(a.program, diags)
+        linearity.check_program(a.program, diags, a.check_cache)
     elif stage == "borrow":
         from .. import borrow
-        borrow.check_program(a.program, diags)
+        borrow.check_program(a.program, diags, a.check_cache)
     elif stage == "ranges":
         from .. import ranges
-        ranges.check_program(a.program, diags)
+        ranges.check_program(a.program, diags, a.check_cache)
     elif stage == "callgraph":
         from .. import callgraph
         callgraph.check_program(a.program, diags)
@@ -493,14 +495,45 @@ def _analyze(a: Analysis) -> None:
             a.diagnostics = _truncate(diags.items)  # the driver aborts here
             return
     if run_stage("lower", a, diags) and a.program is not None:
-        run_stage("linearity", a, diags)
-        if diags.error_count() < HARD_ERROR_CAP:
-            run_stage("borrow", a, diags)
-        if diags.error_count() < HARD_ERROR_CAP:
-            run_stage("ranges", a, diags)
+        open_check_cache(a)
+        try:
+            run_stage("linearity", a, diags)
+            if diags.error_count() < HARD_ERROR_CAP:
+                run_stage("borrow", a, diags)
+            if diags.error_count() < HARD_ERROR_CAP:
+                run_stage("ranges", a, diags)
+        finally:
+            close_check_cache(a)
         if diags.error_count() < HARD_ERROR_CAP:
             run_stage("callgraph", a, diags)
     a.diagnostics = _truncate(diags.items)
+
+
+def open_check_cache(a: Analysis) -> None:
+    """The build cache's `check` namespace for the CIR checkers (phase 7c,
+    D-446): entries are read for any buffer text, and stored only for
+    functions that reach no unsaved buffer (the document itself counts as
+    one when its text is not the file's)."""
+    a.check_cache = None
+    try:
+        from .. import checkcache
+        from .. import resolve
+        a.check_cache = checkcache.lsp_session(a.path, a.target)
+        if a.check_cache is not None:
+            a.source.volatile = is_unsaved_path(a.path) or resolve.overlay_differs(a.path, a.text)
+    except Exception:
+        a.check_cache = None
+
+
+def close_check_cache(a: Analysis) -> None:
+    s = a.check_cache
+    a.check_cache = None
+    if s is None:
+        return
+    try:
+        s.finish()  # type: ignore[attr-defined]
+    except Exception:
+        pass
 
 
 def _published(items: list[D.Diagnostic], upto: int) -> list[D.Diagnostic]:

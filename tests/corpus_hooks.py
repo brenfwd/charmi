@@ -25,6 +25,10 @@ def install(hooks: dict) -> None:
     for p in (HERE, ROOT):
         if p not in sys.path:
             sys.path.insert(0, p)
+    # The hooks look at the front end's own results and the back ends' IR,
+    # so no variant may come from the build cache (phase 7c, D-440).
+    from charmi0 import buildcache
+    buildcache.STATE["no_build"] = True
     if hooks.get("front_digests"):
         import front_digest
         front_digest.install(hooks["front_digests"])

@@ -39,6 +39,7 @@ import subprocess
 import tempfile
 import tomllib
 
+from . import inputs
 from . import project as P
 from .diagnostics import Diagnostics, SourceFile, Span
 
@@ -96,6 +97,7 @@ def git_env() -> dict[str, str]:
 def run_git(args: list[str], cwd: str | None = None, timeout: int = GIT_TIMEOUT) -> bytes:
     """Run ``git ARGS`` and return its standard output; GitError with the
     command's error text on failure."""
+    inputs.taint()  # a compile that runs git cannot be replayed (phase 7c)
     cmd = ["git", "-c", "gc.auto=0", "-c", "core.autocrlf=false"] + args
     try:
         proc = subprocess.run(cmd, cwd=cwd, env=git_env(), stdin=subprocess.DEVNULL, capture_output=True,
@@ -424,6 +426,14 @@ def content_matches(d: str, expected: str) -> bool:
     (spec 7.6: the cache's content is hash-checked; D-429).  Memoized by
     the directory's stat signature."""
     real = os.path.realpath(d)
+    ok = content_matches_now(real, expected)
+    if inputs.LOG is not None:
+        # The build cache's input log (phase 7c): the checkout still hashes to its lock hash.
+        inputs.LOG.note("tree", real + "\0" + expected, inputs.bool_answer(ok))
+    return ok
+
+
+def content_matches_now(real: str, expected: str) -> bool:
     try:
         sig = stat_signature(real)
         got = hashed_dirs.get(real)
@@ -444,8 +454,7 @@ def read_marker(d: str) -> dict[str, str] | None:
     """The fields of ``d/.charmi-pkg`` (``url``, ``commit``, ``hash``), or
     None when the marker is missing or unreadable."""
     try:
-        with open(os.path.join(d, MARKER_NAME), "r", encoding="utf-8") as f:
-            text = f.read()
+        text = inputs.read_text(os.path.join(d, MARKER_NAME))
     except (OSError, UnicodeDecodeError):
         return None
     lines = text.split("\n")
@@ -685,8 +694,7 @@ def read_lock(path: str, diags: Diagnostics) -> Lock | None:
     after D009 if it is unreadable or malformed (``lock_failed`` tells
     which)."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
+        text = inputs.read_text(path)
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as exc:
@@ -793,7 +801,7 @@ class Resolver:
         self.graph = Graph(manifest)
         self.fetched: set[str] = set()
         self.cache_failed = False
-        self.root_real = os.path.realpath(manifest.dir if manifest.dir != "" else ".")
+        self.root_real = inputs.realpath(manifest.dir if manifest.dir != "" else ".")
 
     # -- reporting ---------------------------------------------------------
 
@@ -913,7 +921,7 @@ class Resolver:
             d = self.path_dir(req)
             if d is None:
                 return None
-            return os.path.realpath(d) == existing.real
+            return inputs.realpath(d) == existing.real
         assert spec.git is not None
         if existing.url != spec.git or existing.subdir != "":
             return False
@@ -965,9 +973,9 @@ class Resolver:
             base = req.requester.dir
         # Relative to the manifest's real directory, however it was reached
         # (spec 2.1's real paths; D-429).
-        d = os.path.normpath(os.path.join(os.path.realpath(base if base != "" else "."), spec.path))
+        d = os.path.normpath(os.path.join(inputs.realpath(base if base != "" else "."), spec.path))
         if req.requester is not None and req.requester.checkout != "":
-            real = os.path.realpath(d)
+            real = inputs.realpath(d)
             co = req.requester.checkout
             if real != co and not real.startswith(co + os.sep):
                 self.fail("D008", f"the path dependency `{spec.name}` of the git package "
@@ -997,15 +1005,15 @@ class Resolver:
                 url = req.requester.url
                 commit = req.requester.commit
                 hash = req.requester.hash
-                subdir = os.path.relpath(os.path.realpath(d), checkout).replace(os.sep, "/")
+                subdir = os.path.relpath(inputs.realpath(d), checkout).replace(os.sep, "/")
         else:
             got = self.git_package(spec)
             if got is None:
                 return None
             pkg_dir, url, commit, hash, lock_entry = got
-            checkout = os.path.realpath(pkg_dir)
+            checkout = inputs.realpath(pkg_dir)
         mpath = os.path.join(pkg_dir, P.MANIFEST_NAME)
-        if not os.path.isfile(mpath):
+        if not inputs.isfile(mpath):
             self.fail("D008", f"the dependency `{spec.name}` has no `{P.MANIFEST_NAME}` in `{pkg_dir}`", spec.span,
                       label="not a package", notes=[f"required by {chain_text(req.chain, spec.name)}"],
                       help="a dependency is a directory with a `charmi.toml` that names it (decisions D-424)")
@@ -1054,7 +1062,7 @@ class Resolver:
             pkg.source = "path+" + relative_source(self.manifest.dir, pkg_dir)
         if spec.version is not None and not self.check_version(spec, pkg):
             return None
-        if os.path.realpath(pkg_dir) == self.root_real:
+        if inputs.realpath(pkg_dir) == self.root_real:
             self.fail("D008", f"the dependency `{spec.name}` is the root package itself", spec.span,
                       label="a cycle", notes=[where], help="remove the entry (decisions D-424)")
             return None
@@ -1073,11 +1081,11 @@ class Resolver:
         """The package's source roots (``[source] roots``, and those
         ``[source] path`` entries that lie inside it) must be inside its
         directory; other ``path`` entries are ignored."""
-        real = os.path.realpath(pkg.dir)
+        real = inputs.realpath(pkg.dir)
         ok = True
         for r in m.roots:
             d = os.path.normpath(os.path.join(m.dir, r))
-            rr = os.path.realpath(d)
+            rr = inputs.realpath(d)
             if rr != real and not rr.startswith(real + os.sep):
                 self.fail("D008", f"the source root `{r}` of the dependency `{pkg.name}` is outside the package",
                           req.spec.span, label="root outside the package", notes=[f"it is `{d}`"],
@@ -1087,7 +1095,7 @@ class Resolver:
                 pkg.roots.append(d)
         for r in m.path_entries:
             d = os.path.normpath(os.path.join(m.dir, r))
-            rr = os.path.realpath(d)
+            rr = inputs.realpath(d)
             if (rr == real or rr.startswith(real + os.sep)) and d not in pkg.roots:
                 pkg.roots.append(d)
         return ok
@@ -1095,7 +1103,7 @@ class Resolver:
     def note_ignored(self, m: P.Manifest) -> None:
         """A dependency's entry-point and out-of-package settings are
         ignored, with a note (D-424)."""
-        real = os.path.realpath(m.dir)
+        real = inputs.realpath(m.dir)
         if m.main_span is not None:
             self.diags.note(f"`package.main` in `{m.path}` is ignored: a dependency has no entry point", m.main_span)
         if m.main_stack is not None:
@@ -1103,7 +1111,7 @@ class Resolver:
             self.diags.note(f"`package.main-stack` in `{m.path}` is ignored: only the root package sets the "
                             "stack", span)
         for r in m.path_entries:
-            rr = os.path.realpath(os.path.normpath(os.path.join(m.dir, r)))
+            rr = inputs.realpath(os.path.normpath(os.path.join(m.dir, r)))
             if rr != real and not rr.startswith(real + os.sep):
                 self.diags.note(f"`source.path` entry `{r}` in `{m.path}` leaves the package and is ignored",
                                 P.key_span(m.source, "source", "path"))
@@ -1240,7 +1248,7 @@ class Resolver:
         """A mirror of ``url`` that holds ``commit``: the existing one if it
         does, else (unless offline) a fresh fetch."""
         mirror = mirror_path(self.cache, url)
-        if os.path.isfile(os.path.join(mirror, "HEAD")) and has_commit(mirror, commit):
+        if inputs.isfile(os.path.join(mirror, "HEAD")) and has_commit(mirror, commit):
             return mirror
         mirror = self.mirror_for(url)
         if not has_commit(mirror, commit):
@@ -1321,7 +1329,7 @@ def relative_source(root_dir: str, pkg_dir: str) -> str:
     """``../util``: ``pkg_dir`` relative to the root manifest's directory,
     with ``/`` separators."""
     base = root_dir if root_dir != "" else "."
-    rel = os.path.relpath(os.path.abspath(pkg_dir), os.path.realpath(base))
+    rel = os.path.relpath(os.path.abspath(pkg_dir), inputs.realpath(base))
     return rel.replace(os.sep, "/")
 
 
@@ -1399,7 +1407,7 @@ def fetch_graph(manifest: P.Manifest, diags: Diagnostics, package_cache: str | N
     if g.ok and diags.error_count() == 0:
         path = os.path.join(manifest.dir, LOCK_NAME)
         lock = lock_of(g)
-        if len(lock.packages) > 0 or os.path.exists(path):
+        if len(lock.packages) > 0 or inputs.exists(path):
             try:
                 write_lock(path, lock)
             except OSError as exc:
@@ -1418,16 +1426,16 @@ def top_level_names(root: P.SourceRoot) -> set[str]:
     identifier."""
     out: set[str] = set()
     try:
-        names = os.listdir(root.dir)
+        names = inputs.listdir(root.dir)
     except OSError:
         return out
     for n in names:
         full = os.path.join(root.dir, n)
         if n.endswith(P.SOURCE_EXT):
             stem = n[:len(n) - len(P.SOURCE_EXT)]
-            if P.is_identifier(stem) and os.path.isfile(full):
+            if P.is_identifier(stem) and inputs.isfile(full):
                 out.add(stem)
-        elif P.is_identifier(n) and os.path.isdir(full):
+        elif P.is_identifier(n) and inputs.isdir(full):
             out.add(n)
     return out
 
@@ -1454,7 +1462,7 @@ def check_roots(sp: P.SearchPath, diags: Diagnostics) -> None:
         mine: list[tuple[str, str]] = []
         for d in pkg.roots:
             if d not in real_of:
-                real_of[d] = os.path.realpath(d)
+                real_of[d] = inputs.realpath(d)
             mine.append((d, real_of[d]))
         for r in sp.roots:
             if r.kind == "std" or r.package is pkg:

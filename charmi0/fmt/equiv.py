@@ -10,7 +10,7 @@ is compared by default:
   (``span``, ``name_span``, ``end_span``, ``op_span``, ...);
 * ``IGNORED_FIELDS``: the hygiene contexts and expansion links (always 0 /
   None in a parse of user code), the parser's derived data (``RawGroup``
-  parse results and diagnostics), and ``Field.line_start``, a layout flag
+  parse results and diagnostics, ``Module.item_groups``), and ``Field.line_start``, a layout flag
   that only words a diagnostic's help (D-067): a method chain broken before
   ``.name(`` sets it.
 
@@ -44,6 +44,8 @@ IGNORED_FIELDS: dict[str, tuple[str, ...]] = {
     "Call": ("code_frag", "arg_slots"),
     "MacroItem": ("expanded",),
     "Field": ("line_start",),
+    # The parser's index of the raw groups per item (phase 7c): the groups themselves are compared where they are.
+    "Module": ("item_groups",),
     "QuoteGroup": ("open_tok", "close_tok"),
 }
 

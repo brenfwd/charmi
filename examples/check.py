@@ -12,7 +12,9 @@ Usage (from the repo root):  uv run python examples/check.py
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi; a package with
   an `audit.expected.txt` must also print exactly that for `charmi0 audit
-  --deny-unsafe --require-safety` run in its directory (phase 7b).
+  --deny-unsafe --require-safety` run in its directory (phase 7b), and a
+  package with a `test.expected.txt` must print exactly that for `charmi0
+  test` run in its directory (phase 7c).
 * APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
@@ -311,7 +313,27 @@ def check_package(pkg_dir):
                 return f"[{label}] unexpected diagnostics\n{proc.stderr}"
             if want is not None and proc.stdout != want:
                 return f"[{label}] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
+    err = check_package_tests(pkg_dir)
+    if err is not None:
+        return err
     return check_audit(pkg_dir)
+
+
+def check_package_tests(pkg_dir):
+    """`charmi0 test` in a package with a `test.expected.txt` must exit 0 and
+    print exactly that (phase 7c's examples/packages/incremental)."""
+    path = os.path.join(pkg_dir, "test.expected.txt")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        want = f.read()
+    proc = subprocess.run(COMPILER + ["test"], cwd=pkg_dir, env=package_env(), capture_output=True, text=True,
+                          timeout=TIMEOUT)
+    if proc.returncode != 0 or proc.stderr != "":
+        return f"[test] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
+    if proc.stdout != want:
+        return f"[test] output differs\n--- expected\n{want}--- actual\n{proc.stdout}"
+    return None
 
 
 def check_audit(pkg_dir):
