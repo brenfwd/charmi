@@ -34,7 +34,7 @@ LSP_WEIGHTS: dict[str, float] = {
     "test_packages.CompressFeatureTest": 41, "test_math_hash.MathHashFeatureTest": 37,
     "test_features.NetEventFeatureTest": 30, "test_math_hash.StdFilesPublishNothingTest": 29,
     "test_features.JsonFeatureTest": 26, "test_features.ThreadSyncFeatureTest": 26,
-    "test_features.FiberFeatureTest": 24, "test_env": 20, "test_minecraft": 35, "test_robustness": 20,
+    "test_features.FiberFeatureTest": 24, "test_env": 20, "test_minecraft": 60, "test_robustness": 20,
     "test_targets": 16,
     "test_testing": 8.8, "test_units.QuoteIndexTest": 8.4, "test_w001": 6.3, "test_units.LinearDynTest": 5.6,
     "test_features.StrFmtFeatureTest": 4.7, "test_simd.SimdFeatureTest": 4.6, "test_features.DiagnosticsTest": 4.4,

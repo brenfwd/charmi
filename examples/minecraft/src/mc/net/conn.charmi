@@ -22,9 +22,12 @@
 package mc.net
 
 import mc.nbt
+import mc.net.msg.ConnId
+import mc.net.msg.KickTable
 import mc.proto.codec
 import mc.proto.packets.configuration.ConfigDisconnect
 import mc.proto.packets.login.LoginDisconnect
+import mc.proto.packets.play.PlayDisconnect
 import mc.proto.reader.Reader
 import mc.proto.types.BoundedStr
 import mc.proto.types.NbtBytes
@@ -45,6 +48,7 @@ import std.json
 import std.json.write.ListWriter
 import std.mem
 import std.sync.Atomic
+import std.sync.Mutex
 import std.time.Clock
 import std.time.Duration
 import std.time.Instant
@@ -76,6 +80,8 @@ pub const ConnError = enum {
     TimedOut,
     /// A pre-1.7 server list ping (`0xFE`): closed without a reply.
     Legacy,
+    /// The tick thread kicked the connection (its queue holds the reason).
+    Kicked,
 
     /// A short name (logs, disconnect reasons).
     pub fn name(self: &Self) []u8 {
@@ -88,6 +94,7 @@ pub const ConnError = enum {
             ConnError.Stopped => "Server closed",
             ConnError.TimedOut => "Took too long to log in",
             ConnError.Legacy => "legacy ping",
+            ConnError.Kicked => "kicked",
         }
         s
     }
@@ -128,17 +135,38 @@ fn oom(r: mem.AllocError!void) ConnError!void {
     }
 }
 
+/// A playing connection's entry in the kick table (mc.net.msg), which the
+/// router marks when it kicks the connection.
+pub const KickSlot = struct {
+    pub table: &Mutex(KickTable),
+    pub id: ConnId,
+}
+
 /// What a fiber checks when a read or write has waited `POLL_MS`.
 pub const Wait = struct {
     pub stop: &Atomic(bool),
     pub clock: &Clock,
     /// The end of the login (None once it is over).
     pub deadline: ?Instant,
+    /// In play: a kick also ends a wait (a write stalled on a client that
+    /// stopped reading, "too slow").  The table holds no allocations, so a
+    /// value returned beside a `&Wait` cannot borrow from it.
+    pub kick: ?KickSlot,
 }
 
-/// `Err(Stopped)` once the server stops, `Err(TimedOut)` past the deadline.
+/// `Err(Stopped)` once the server stops, `Err(TimedOut)` past the deadline,
+/// `Err(Kicked)` once the router kicked the connection.
 pub fn check(w: &Wait) ConnError!void {
     if w.stop.load(.Acquire) { return Err(ConnError.Stopped) }
+    match &w.kick {
+        Some(k) => {
+            var g = fiber.lock(KickTable, k.table)
+            let marked = g.get().marked(k.id)
+            g.unlock()
+            if marked { return Err(ConnError.Kicked) }
+        },
+        None => {},
+    }
     match w.deadline {
         Some(d) => {
             let now = w.clock.now()
@@ -177,6 +205,8 @@ pub const Connection = linear struct {
     pub alloc: mem.Allocator,
     /// True once `bytes_seen` > 0 (legacy-ping detection).
     seen: bool,
+    /// A write failed part way through a frame.
+    broken: bool,
 
     /// A connection in the handshake state.  Its buffers come from
     /// `alloc`; on `Err` the socket is closed (`errdefer` releases what was
@@ -205,6 +235,7 @@ pub const Connection = linear struct {
             rbuf: rbuf,
             alloc: alloc,
             seen: false,
+            broken: false,
         })
     }
 
@@ -243,14 +274,20 @@ pub const Connection = linear struct {
     pub fn encrypted(self: &Self) bool { self.enc.is_some() }
 
     // Reads once (at most `READ_CHUNK` bytes, waiting at most `POLL_MS`),
-    // decrypting what arrived into `inbound`.
-    fn fill(self: &mut Self, w: &Wait) ConnError!void {
+    // decrypting what arrived into `inbound`; false when nothing came.
+    fn fill(self: &mut Self, w: &Wait) ConnError!bool {
         let buf = self.rbuf.as_mut_slice()
         let n = match self.conn.read(buf) {
             Ok(0) => return Err(ConnError.Closed),
             Ok(n) => n,
-            Err(IoError.WouldBlock) => return check(w),
-            Err(IoError.Interrupted) => return check(w),
+            Err(IoError.WouldBlock) => {
+                check(w)?
+                return Ok(false)
+            },
+            Err(IoError.Interrupted) => {
+                check(w)?
+                return Ok(false)
+            },
             Err(e) => return Err(ConnError.Io(e)),
         }
         let got = buf.slice_mut(0, n) ?? return Err(ConnError.Io(IoError.Short))
@@ -274,7 +311,8 @@ pub const Connection = linear struct {
             self.in_pos = 0
         }
         oom(self.inbound.extend_from_slice(got))?
-        check(w)
+        check(w)?
+        Ok(true)
     }
 
     // The next complete frame in `inbound`: its body's range, or None.
@@ -304,25 +342,45 @@ pub const Connection = linear struct {
     /// between them.
     pub fn read_packet(self: &mut Self, w: &Wait, out: &mut List(u8)) ConnError!i32 {
         loop {
-            match self.frame()? {
-                Some((a, b)) => {
-                    out.clear()
-                    self.unpack(a, b, out)?
-                    self.in_pos = b
-                    if self.in_pos == self.inbound.len() {
-                        self.inbound.clear()
-                        self.in_pos = 0
-                    } else if self.in_pos > READ_CHUNK {
-                        self.compact()?
-                    }
-                    var r = Reader.of(out.as_slice())
-                    let id = r.read_varint().map_err(proto)?
-                    let skip = r.position()
-                    remove_front(out, skip)
-                    return Ok(id)
-                },
-                None => self.fill(w)?,
+            match self.next_framed(out)? {
+                Some(id) => return Ok(id),
+                None => { let _ = self.fill(w)? },
             }
+        }
+    }
+
+    /// As `read_packet`, but waits at most one `POLL_MS`: None when no
+    /// complete packet arrived (the play loop then drains its queue).
+    pub fn poll_packet(self: &mut Self, w: &Wait, out: &mut List(u8)) ConnError!?i32 {
+        match self.next_framed(out)? {
+            Some(id) => return Ok(Some(id)),
+            None => {},
+        }
+        if not self.fill(w)? { return Ok(None) }
+        self.next_framed(out)
+    }
+
+    // The next complete packet already in `inbound`: its ID, the payload
+    // into `out`.
+    fn next_framed(self: &mut Self, out: &mut List(u8)) ConnError!?i32 {
+        match self.frame()? {
+            Some((a, b)) => {
+                out.clear()
+                self.unpack(a, b, out)?
+                self.in_pos = b
+                if self.in_pos == self.inbound.len() {
+                    self.inbound.clear()
+                    self.in_pos = 0
+                } else if self.in_pos > READ_CHUNK {
+                    self.compact()?
+                }
+                var r = Reader.of(out.as_slice())
+                let id = r.read_varint().map_err(proto)?
+                let skip = r.position()
+                remove_front(out, skip)
+                Ok(Some(id))
+            },
+            None => Ok(None),
         }
     }
 
@@ -369,6 +427,14 @@ pub const Connection = linear struct {
         self.send_built(w)
     }
 
+    /// Sends an encoded payload (packet ID and fields, as the tick thread
+    /// makes them): framed, compressed, encrypted like `send_packet`.
+    pub fn send_payload(self: &mut Self, payload: []u8, w: &Wait) ConnError!void {
+        self.packet.clear()
+        oom(self.packet.extend_from_slice(payload))?
+        self.send_built(w)
+    }
+
     // Frames, compresses, encrypts and writes `self.packet`.
     fn send_built(self: &mut Self, w: &Wait) ConnError!void {
         self.outbound.clear()
@@ -407,14 +473,22 @@ pub const Connection = linear struct {
     }
 
     // Writes `outbound`, waiting `POLL_MS` at a time and checking `w`.
+    // A frame cut short leaves the stream unframed: `broken` stops
+    // `disconnect` from sending anything after it.
     fn write_out(self: &mut Self, w: &Wait) ConnError!void {
         var done: usize = 0
-        while done < self.outbound.len() {
-            let rest = self.outbound.as_slice().slice(done, self.outbound.len())
+        let r = self.write_from(&mut done, w)
+        if r.is_err() and done > 0 { self.broken = true }
+        r
+    }
+
+    fn write_from(self: &mut Self, done: &mut usize, w: &Wait) ConnError!void {
+        while *done < self.outbound.len() {
+            let rest = self.outbound.as_slice().slice(*done, self.outbound.len())
                 ?? return Err(ConnError.Io(IoError.Short))
             match self.conn.write(rest) {
                 Ok(0) => return Err(ConnError.Io(IoError.Short)),
-                Ok(k) => { done = done +% k },
+                Ok(k) => { *done = *done +% k },
                 Err(IoError.WouldBlock) => check(w)?,
                 Err(IoError.Interrupted) => check(w)?,
                 Err(e) => return Err(ConnError.Io(e)),
@@ -430,13 +504,15 @@ pub const Connection = linear struct {
     pub fn disconnect(self: Self, reason: []u8, counters: Counters, clock: &Clock) void {
         var c = self
         let stop = Atomic(bool).init(true)
-        let w = Wait { stop: &stop, clock: clock, deadline: None }
-        match c.state {
-            ProtoState.Login => { let _ = c.send_login_disconnect(reason, &w) },
-            ProtoState.Configuration | ProtoState.Play => {
-                let _ = c.send_nbt_disconnect(reason, &w)
-            },
-            _ => {},
+        let w = Wait { stop: &stop, clock: clock, deadline: None, kick: None }
+        if not c.broken {
+            match c.state {
+                ProtoState.Login => { let _ = c.send_login_disconnect(reason, &w) },
+                ProtoState.Configuration | ProtoState.Play => {
+                    let _ = c.send_nbt_disconnect(reason, &w)
+                },
+                _ => {},
+            }
         }
         stop.deinit()
         c.free()
@@ -460,12 +536,21 @@ pub const Connection = linear struct {
 
     fn send_nbt_disconnect(self: &mut Self, reason: []u8, w: &Wait) ConnError!void {
         var b = List(u8).init(self.alloc)
+        let play = (self.state as usize) == (ProtoState.Play as usize)
         let r = match nbt.text_component(reason, &mut b) {
-            Ok(_) => self.send_packet(
-                ConfigDisconnect,
-                &ConfigDisconnect { reason: NbtBytes { bytes: b.as_slice() } },
-                w,
-            ),
+            Ok(_) => if play {
+                self.send_packet(
+                    PlayDisconnect,
+                    &PlayDisconnect { reason: NbtBytes { bytes: b.as_slice() } },
+                    w,
+                )
+            } else {
+                self.send_packet(
+                    ConfigDisconnect,
+                    &ConfigDisconnect { reason: NbtBytes { bytes: b.as_slice() } },
+                    w,
+                )
+            },
             Err(e) => Err(ConnError.Proto(e)),
         }
         b.deinit()
@@ -488,6 +573,7 @@ pub const Connection = linear struct {
             rbuf,
             alloc: _,
             seen: _,
+            broken: _,
         } = self
         match enc {
             Some(e) => e.deinit(),
@@ -759,7 +845,7 @@ fn stub_server(
     mark(t, 97)
     var conn = Connection.init(c, alloc)?
     let stop = Atomic(bool).init(false)
-    let w = Wait { stop: &stop, clock: clock, deadline: None }
+    let w = Wait { stop: &stop, clock: clock, deadline: None, kick: None }
     var buf = List(u8).init(alloc)
     let r = conn.read_packet(&w, &mut buf)
     buf.deinit()

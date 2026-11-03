@@ -1,8 +1,9 @@
 """Offline checks of examples/minecraft's version data against the vendored
 minecraft-data extract (tests/minecraft/data): every packet ID in
 mc/proto/ids.charmi and every row of docs/minecraft-protocol.md's packet
-table, the protocol version in mc/version.charmi, and the rule that version
-numbers live in those two files only.
+table, the protocol version, block states, items, entity types and
+registries in mc/version.charmi and mc/data/registries.json, and the rule
+that version numbers and names live in those files only.
 """
 
 import json
@@ -24,6 +25,7 @@ def load(name):
 
 
 PROTO = load("protocol-1.21.1.json")
+REGISTRIES = os.path.join(SRC, "mc", "data", "registries.json")
 
 
 def table(state, direction):
@@ -82,15 +84,124 @@ class IdsTest(unittest.TestCase):
             doc = f.read()
         with open(IDS, encoding="utf-8") as f:
             ids = f.read()
-        rows = re.findall(r"^\| (handshaking|status|login|configuration) \| (toServer|toClient) \| (0x[0-9A-F]+) \| "
+        rows = re.findall(r"^\| (handshaking|status|login|configuration|play) \| (toServer|toClient) \| (0x[0-9A-F]+) \| "
                           r"(\w+) \| [^|]* \| [^|]* \|([^|]*)\|$", doc, re.MULTILINE)
-        self.assertGreaterEqual(len(rows), 16)
+        self.assertGreaterEqual(len(rows), 60)
+        named = {(st, d, n) for st, d, _, n, _ in rows}
+        for line in ids.splitlines():
+            m = re.match(r"pub const \w+: i32 = 0x[0-9A-F]+\s+// (configuration|play) (toServer|toClient) (\w+)", line)
+            if m and m.group(3) not in SKIPPED:
+                self.assertIn(m.groups(), named, f"{m.groups()} has no row in docs/minecraft-protocol.md")
         for state, direction, hexid, name, md_fields in rows:
             self.assertEqual(table(state, direction).get(name), int(hexid, 16), f"{state} {direction} {name}")
             self.assertRegex(ids, rf"= {hexid}\s+// {state} {direction} {name}\n", f"{name} not in ids.charmi")
             want = fields(state, direction, name)
             got = [x.strip() for x in md_fields.split(",") if x.strip()]
             self.assertEqual(got, want, f"fields of {state} {direction} {name}")
+
+
+# The serverbound play packets skipped by length (listed in a sentence of the
+# doc, not in the table).
+SKIPPED = set()
+
+
+def _skipped():
+    with open(os.path.join(SRC, "mc", "proto", "packets", "play.charmi"), encoding="utf-8") as f:
+        text = f.read()
+    block = text[text.index("pub const SKIP"):]
+    block = block[:block.index("]\n")]
+    consts = re.findall(r"ids\.(\w+)", block)
+    with open(IDS, encoding="utf-8") as f:
+        ids = f.read()
+    for c in consts:
+        m = re.search(rf"pub const {c}: i32 = 0x[0-9A-F]+\s+// play toServer (\w+)", ids)
+        SKIPPED.add(m.group(1))
+    return consts
+
+
+SKIP_CONSTS = _skipped()
+
+
+class TablesTest(unittest.TestCase):
+    def version_text(self):
+        with open(VERSION, encoding="utf-8") as f:
+            return f.read()
+
+    def test_block_states(self):
+        data = load("blocks-1.21.1.json")
+        by_name = {b["name"]: b for b in data["blocks"]}
+        last = max(data["blocks"], key=lambda b: b["maxStateId"])
+        text = self.version_text()
+        self.assertIn(f"pub const STATE_COUNT: u32 = {last['maxStateId'] + 1}\n", text)
+        self.assertEqual(last["maxStateId"] + 1, 26684)
+        rows = re.findall(r"pub const STATE_\w+: u16 = (\d+)  // block (\w+) id (\d+) state (\d+)", text)
+        self.assertGreaterEqual(len(rows), 11)
+        for value, name, bid, state in rows:
+            b = by_name[name]
+            self.assertEqual(int(bid), b["id"], name)
+            self.assertEqual(int(value), int(state), name)
+            self.assertTrue(b["minStateId"] <= int(state) <= b["maxStateId"], name)
+            if name == "grass_block":
+                # snowy=false is the second of its two states
+                self.assertEqual(int(state), b["minStateId"] + 1)
+            elif name != "oak_log":
+                self.assertEqual(int(state), b["defaultState"], name)
+            else:
+                self.assertEqual(int(state), b["defaultState"])  # axis=y
+        # the table repeats the constants with the block IDs
+        for name, bid in re.findall(r'BlockInfo \{ name: "(\w+)", id: (\d+),', text):
+            self.assertEqual(int(bid), by_name[name]["id"], name)
+
+    def test_items_and_item_to_block(self):
+        data = load("items-1.21.1.json")
+        by_name = {i["name"]: i for i in data["items"]}
+        text = self.version_text()
+        self.assertIn(f"pub const ITEM_COUNT: usize = {data['count']}\n", text)
+        rows = re.findall(r"pub const ITEM_(\w+): i32 = (\d+)  // item (\w+) id (\d+)", text)
+        self.assertGreaterEqual(len(rows), 10)
+        states = dict(re.findall(r"pub const (STATE_\w+): u16 = \d+  // block (\w+)", text))
+        for const, value, name, iid in rows:
+            self.assertEqual(int(value), by_name[name]["id"], name)
+            self.assertEqual(int(iid), by_name[name]["id"], name)
+            # an item places the block of its name
+            self.assertIn(f"ItemInfo {{ name: \"{name}\", id: ITEM_{const}, block: STATE_{const} }}", text)
+            self.assertEqual(states[f"STATE_{const}"], name)
+
+    def test_entity_types(self):
+        data = load("entities-1.21.1.json")
+        player = [e for e in data["entities"] if e["name"] == "player"][0]
+        self.assertIn(f"pub const ENTITY_PLAYER: i32 = {player['id']}  // entity player id {player['id']}\n",
+                      self.version_text())
+
+    def test_registries(self):
+        want = load("registries-1.21.1.json")["registries"]
+        with open(REGISTRIES, encoding="utf-8") as f:
+            got = json.load(f)
+        got.pop("_source")
+        self.assertEqual(list(got), [r["id"] for r in want])
+        for r in want:
+            self.assertEqual(got[r["id"]], r["entries"], r["id"])
+        sizes = {r["id"].split(":")[1]: len(r["entries"]) for r in want}
+        self.assertEqual(sizes, {"worldgen/biome": 64, "chat_type": 7, "trim_pattern": 18, "trim_material": 10,
+                                 "wolf_variant": 9, "painting_variant": 50, "dimension_type": 4, "damage_type": 47,
+                                 "banner_pattern": 43, "enchantment": 42, "jukebox_song": 19})
+        biomes = [r for r in want if r["id"] == "minecraft:worldgen/biome"][0]["entries"]
+        self.assertEqual(biomes.index("minecraft:plains"), 39)
+        dims = [r for r in want if r["id"] == "minecraft:dimension_type"][0]["entries"]
+        self.assertEqual(dims.index("minecraft:overworld"), 0)
+
+    def test_skip_lists_every_unhandled_serverbound_play_packet(self):
+        handled = set()
+        with open(os.path.join(SRC, "mc", "proto", "packets", "play.charmi"), encoding="utf-8") as f:
+            text = f.read()
+        for c in re.findall(r"pub const ID: i32 = ids\.(PLAY_SB_\w+)", text):
+            handled.add(c)
+        with open(IDS, encoding="utf-8") as f:
+            ids = f.read()
+        every = set(re.findall(r"pub const (PLAY_SB_\w+): i32", ids))
+        self.assertEqual(handled | set(SKIP_CONSTS), every)
+        self.assertEqual(handled & set(SKIP_CONSTS), set())
+        self.assertEqual(len(every), len(table("play", "toServer")))
 
 
 class VersionNumbersTest(unittest.TestCase):
@@ -103,7 +214,29 @@ class VersionNumbersTest(unittest.TestCase):
                     if rel != os.path.join("mc", "proto", "ids.charmi"):
                         self.assertNotRegex(line, r"pub const ID: i32 = [-0-9]", f"{rel}:{i}: an ID outside ids.charmi")
                     if rel != os.path.join("mc", "version.charmi"):
-                        self.assertNotRegex(line, r"\b(767|3955)\b", f"{rel}:{i}: a version number outside version.charmi")
+                        self.assertNotRegex(line, r"\b(767|3955|26684|1333)\b",
+                                            f"{rel}:{i}: a version number outside version.charmi")
+                        self.assertNotRegex(line, r"pub const (STATE|ITEM|ENTITY)_\w+: \w+ = \d",
+                                            f"{rel}:{i}: a block, item or entity ID outside version.charmi")
+
+    def test_names_live_in_version_charmi(self):
+        # registry, pack and feature names (string literals) only in
+        # version.charmi and data/registries.json
+        for dirpath, _, filenames in os.walk(SRC):
+            for name in filenames:
+                if not name.endswith(".charmi"):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, SRC)
+                if rel == os.path.join("mc", "version.charmi"):
+                    continue
+                with open(path, encoding="utf-8") as f:
+                    for i, line in enumerate(f, 1):
+                        if line.startswith("// -- tests"):
+                            break  # test blocks may name what they check
+                        code = line.split("//")[0]
+                        self.assertNotRegex(code, r'"minecraft:(worldgen|dimension_type|core|vanilla|overworld|plains)',
+                                            f"{rel}:{i}: a registry or pack name outside version.charmi")
 
 
 if __name__ == "__main__":

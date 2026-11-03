@@ -2204,7 +2204,13 @@ to a reference copied out of memory behind a reference (`copy (*hr).r`,
 `operand_loans`): it holds the loans stored there, not the container's.
 A sealed view's pointees stop at its erased pointee; a kept loan on a place
 that may hold an allocator object also keeps that place's local's loans
-(transitively, D-246).  Final owner rules (D-233, D-279): a std owner's raw
+(transitively, D-246).  The overlap tests (`compatible`, `can_point_into`,
+`types_overlap`) match a pointee that is part of the memory, or one that
+encloses it (`encloses`) -- except an allocator object, the erased pointee
+of a sealed view, which encloses nothing: a view of one is made only from a
+reference to the whole object, so a `[]u8` is never an `Allocator`'s
+source and a `List(u8)` copied from it borrows only the allocator (D-419).
+Final owner rules (D-233, D-279): a std owner's raw
 pointer field counts as its pointee stored inline (`owned_field`), the
 pointer of a `linear dyn I` as the erased value of `I` stored inline
 (`_reaches`, `ref_pointees` and `has_component` agree, D-281: a reference into

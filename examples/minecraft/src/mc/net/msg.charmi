@@ -1,0 +1,405 @@
+// mc.net.msg: the messages between the threads and the per-connection
+// output queues (decisions D-415).
+//
+// * `ToTick` (fibers and the console -> the tick thread, a 6d
+//   `sync.Channel`, capacity 4,096): a fiber sends with `fiber.send` on a
+//   lent `Sender`, so a full channel parks only that fiber.
+// * `ToNet` (the console and the tick thread -> the router fiber, a 6i
+//   `fiber.Inbox`, capacity 4,096): the tick thread sends at most one
+//   `Batch` per tick with `try_send`; a full inbox hands it back and it is
+//   merged into the next one.
+// * `Queues`: one `OutQueue` per playing connection in a `Slab`, keyed by
+//   its `ConnId` (a stale key finds `None`), behind a `Mutex` the net
+//   thread lends its fibers, taken with `fiber.lock` and never held across
+//   a park.
+//
+// Everything crossing a thread is owned (`List(u8)`, `String`), allocated
+// from the process allocator (thread-safe), never a view of a fiber's
+// buffers (spec 4.4; 6.1a's rule, D-402).
+package mc.net
+
+import mc.auth.session.Profile
+import mc.version
+import std.collections.List
+import std.collections.Slab
+import std.str.String
+
+/// The most bytes queued for one connection (its queue plus the frames
+/// being written) before it is kicked "too slow".
+pub const QUEUE_LIMIT: usize = 4194304
+
+/// The playing connections at most (the kick table's size).
+pub const KICK_SLOTS: usize = 1024
+
+/// Which connections the router kicked, for a fiber stalled in a write:
+/// per queue index the generation of the kicked key plus one (0: none).
+/// Plain data, so a `&Mutex(KickTable)` in `conn.Wait` lets no value
+/// borrow from it.
+pub const KickTable = struct {
+    gens: [1024]u32,
+
+    pub fn new() KickTable { KickTable { gens: [0u32] ** 1024 } }
+
+    /// Marks `id` kicked.
+    pub fn mark(self: &mut Self, id: ConnId) void {
+        let i = id.index as usize
+        if i < 1024 { self.gens[i] = id.gen +% 1 }
+    }
+
+    /// `id` was marked (a later key of the same index was not).
+    pub fn marked(self: &Self, id: ConnId) bool {
+        let i = id.index as usize
+        if i >= 1024 { return false }
+        self.gens[i] == id.gen +% 1
+    }
+}
+
+/// The capacity of the `ToTick` channel and the `ToNet` inbox.
+pub const CHANNEL_CAP: usize = 4096
+
+/// Why a connection ended normally, or why it is kicked (a free enum, so
+/// that a handler's result borrows nothing; `text` gives the reason).
+pub const Reason = enum {
+    /// Status answered, nothing to say.
+    Done,
+    Transfer,
+    OutdatedClient,
+    OutdatedServer,
+    BadName,
+    Full,
+    BadToken,
+    BadSecret,
+    CryptoFailed,
+    Unverified,
+    /// The client's Known Packs lacked `minecraft:core`.
+    NoCorePack,
+    /// The server stops.
+    Closed,
+    /// No keep-alive reply in time.
+    KeepAlive,
+    /// The connection's output passed `QUEUE_LIMIT`.
+    TooSlow,
+    /// A second login of the same name.
+    Duplicate,
+    /// A NaN or infinite coordinate.
+    BadMove,
+    /// The client left (no message is sent).
+    Left,
+
+    /// The disconnect message.
+    pub fn text(self: Reason) []u8 {
+        let s: []u8 = match self {
+            Reason.Done => "",
+            Reason.Transfer => "Transfers are not accepted",
+            Reason.OutdatedClient => version.OUTDATED_CLIENT,
+            Reason.OutdatedServer => version.OUTDATED_SERVER,
+            Reason.BadName => "Invalid username",
+            Reason.Full => "The server is full!",
+            Reason.BadToken => "Invalid verify token",
+            Reason.BadSecret => "Invalid shared secret",
+            Reason.CryptoFailed => "Encryption failed",
+            Reason.Unverified => "Failed to verify username!",
+            Reason.NoCorePack => "The client does not know the minecraft:core data pack",
+            Reason.Closed => "Server closed",
+            Reason.KeepAlive => "Timed out",
+            Reason.TooSlow => "too slow",
+            Reason.Duplicate => "You logged in from another location",
+            Reason.BadMove => "Invalid move player packet received",
+            Reason.Left => "",
+        }
+        s
+    }
+}
+
+/// One connection's output: encoded payloads (packet ID and fields) the
+/// tick thread made, which the connection's fiber frames, compresses,
+/// encrypts and writes; and the kick waiting for it.
+pub const OutQueue = pub destructure linear struct {
+    pub packets: List(List(u8)),
+    /// The bytes in `packets`.
+    pub bytes: usize,
+    /// The bytes the fiber took and has not written yet.
+    pub writing: usize,
+    pub kick: ?Reason,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn new(alloc: mem.Allocator) OutQueue {
+        OutQueue { packets: List(List(u8)).init(alloc), bytes: 0, writing: 0, kick: None }
+    }
+
+    /// Frees the queued payloads (a kicked connection's).
+    pub fn clear(self: &mut Self) void {
+        self.packets.clear()
+        self.bytes = 0
+    }
+
+    /// Appends a payload (freed if the queue is kicked or cannot grow).
+    /// Past `QUEUE_LIMIT` (with the bytes being written) the queue is
+    /// kicked "too slow" and emptied: true then.
+    pub fn append(self: &mut Self, bytes: List(u8)) bool {
+        if self.kick.is_some() {
+            bytes.deinit()
+            return false
+        }
+        let n = bytes.len()
+        match self.packets.try_push(bytes) {
+            Ok(_) => { self.bytes = self.bytes.saturating_add(n) },
+            Err((_, back)) => back.deinit(),
+        }
+        if self.bytes.saturating_add(self.writing) > QUEUE_LIMIT {
+            self.kick = Some(Reason.TooSlow)
+            self.clear()
+            return true
+        }
+        false
+    }
+
+    /// Marks the queue kicked (the first reason stays) and empties it.
+    pub fn set_kick(self: &mut Self, reason: Reason) void {
+        if self.kick.is_none() { self.kick = Some(reason) }
+        self.clear()
+    }
+
+    /// The fiber copied the first `k` payloads out (under the lock, byte by
+    /// byte: a value moved out from under the guard would keep it
+    /// borrowed): they are freed and count as `writing` until `written`.
+    pub fn taken(self: &mut Self, k: usize) void {
+        let alloc = self.packets.alloc
+        var rest = List(List(u8)).init(alloc)
+        var moved: usize = 0
+        var i: usize = 0
+        let old = mem.replace(List(List(u8)), &mut self.packets, List(List(u8)).init(alloc))
+        let empty = for p in old.drain() {
+            if i < k {
+                moved = moved.saturating_add(p.len())
+                p.deinit()
+            } else {
+                match rest.try_push(p) {
+                    Ok(_) => {},
+                    Err((_, back)) => back.deinit(),
+                }
+            }
+            i = i +% 1
+        }
+        empty.free_empty()
+        let none = mem.replace(List(List(u8)), &mut self.packets, rest)
+        none.deinit()
+        self.writing = moved
+        self.bytes = self.bytes.saturating_sub(moved)
+    }
+
+    /// The fiber wrote what it took.
+    pub fn written(self: &mut Self) void { self.writing = 0 }
+
+    pub fn deinit(self: Self) void {
+        let OutQueue { packets, bytes: _, writing: _, kick: _ } = self
+        packets.deinit()
+    }
+}
+
+/// The output queues of the playing connections.
+pub const Queues = Slab(OutQueue)
+
+/// A playing connection: its queue's key.
+pub const ConnId = Slab(OutQueue).Key
+
+/// The same connection (index and generation).
+pub fn same_conn(a: ConnId, b: ConnId) bool { a.index == b.index and a.gen == b.gen }
+
+/// The view distance, 2..32 chunks.
+pub const ViewDistance = Range(u8, 2, 33)
+
+/// A client's view distance clamped into 2..32 (Client Information's
+/// `i8`; vanilla clamps too).
+pub fn clamp_view(v: i8) ViewDistance {
+    if v < 2 { return 2 }
+    if v > 32 { return 32 }
+    let u = v.bit_cast(u8)
+    if u >= 2 and u <= 32 { return u }
+    2
+}
+
+/// Client Information, as the tick thread needs it.
+pub const ClientInfo = struct {
+    pub view: ViewDistance,
+    pub skin_parts: u8,
+    pub main_hand: i32,
+}
+
+/// A movement packet: the position and / or the rotation.
+pub const Move = struct {
+    pub has_pos: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub has_look: bool,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+/// Player Action, decoded.
+pub const Dig = struct {
+    pub status: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub sequence: i32,
+}
+
+/// Use Item On, decoded.
+pub const Place = struct {
+    pub hand: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub face: i32,
+    pub sequence: i32,
+}
+
+/// A play packet the tick thread acts on, owned (copied out of the
+/// fiber's payload buffer).
+pub const PlayIn = pub destructure enum {
+    TeleportConfirm(i32),
+    KeepAlive(i64),
+    Move(Move),
+    /// A chat message's text (UTF-8, at most 256 characters).
+    Chat(List(u8)),
+    /// A chat command (answered "Unknown command").
+    Command,
+    Dig(Dig),
+    Place(Place),
+    HeldSlot(i16),
+    Info(ClientInfo),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            PlayIn.Chat(t) => t.deinit(),
+            PlayIn.TeleportConfirm(_) => {},
+            PlayIn.KeepAlive(_) => {},
+            PlayIn.Move(_) => {},
+            PlayIn.Command => {},
+            PlayIn.Dig(_) => {},
+            PlayIn.Place(_) => {},
+            PlayIn.HeldSlot(_) => {},
+            PlayIn.Info(_) => {},
+        }
+    }
+}
+
+/// Messages to the tick thread.
+pub const ToTick = pub destructure enum {
+    /// A connection finished configuration: its profile and settings.
+    Joined(ConnId, Profile, ClientInfo),
+    Packet(ConnId, PlayIn),
+    /// A joined connection ended (its queue is gone).
+    Left(ConnId),
+    /// `stop` or the end of the console's input.
+    Stop,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            ToTick.Joined(_, p, _) => p.deinit(),
+            ToTick.Packet(_, m) => m.deinit(),
+            ToTick.Left(_) => {},
+            ToTick.Stop => {},
+        }
+    }
+}
+
+/// One payload for one connection.
+pub const Out = pub destructure linear struct {
+    pub to: ConnId,
+    pub bytes: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Out { to: _, bytes } = self
+        bytes.deinit()
+    }
+}
+
+/// Messages to the net thread (the router fiber).  Lines are copied into
+/// `String`s: data crossing threads is owned, never a view (D-402).
+pub const ToNet = pub destructure enum {
+    /// A console line (without its newline).
+    Line(String),
+    /// A fatal error on the net thread (from its own fibers).
+    Fatal,
+    /// One tick's output: payloads to append to the connections' queues.
+    Batch(List(Out)),
+    /// End a connection with this reason.
+    Kick(ConnId, Reason),
+    /// The tick thread has kicked everyone: stop the net thread.
+    Shutdown,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            ToNet.Line(s) => s.deinit(),
+            ToNet.Fatal => {},
+            ToNet.Batch(b) => b.deinit(),
+            ToNet.Kick(_, _) => {},
+            ToNet.Shutdown => {},
+        }
+    }
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import std.mem
+import std.testing
+
+test "what crosses threads is Send (T.send)" {
+    testing.expect(ToTick.send and PlayIn.send and ToNet.send and Out.send)?
+    testing.expect(ConnId.send and not ToTick.sync)?
+    testing.expect(ToTick.linear and ToNet.linear and not ConnId.linear)?
+}
+
+test "the view distance is clamped into 2..32" {
+    testing.expect(clamp_view(-5) == 2 and clamp_view(0) == 2 and clamp_view(2) == 2)?
+    testing.expect(clamp_view(12) == 12 and clamp_view(32) == 32 and clamp_view(127) == 32)?
+}
+
+test "a stale key finds None and its payload is freed" (alloc: mem.Allocator) {
+    var qs = Queues.init(alloc)
+    errdefer qs.deinit()
+    let k = qs.insert(OutQueue.new(alloc))?
+    match qs.remove(k) {
+        Some(q) => q.deinit(),
+        None => {},
+    }
+    let k2 = qs.insert(OutQueue.new(alloc))?
+    // the slot is reused with a new generation
+    testing.expect(k2.index == k.index and not same_conn(k, k2))?
+    var payload = List(u8).init(alloc)
+    errdefer payload.deinit()
+    payload.push(1)?
+    let found = match qs.get_mut(k) {
+        Some(q) => {
+            match q.packets.try_push(payload) {
+                Ok(_) => {},
+                Err((_, back)) => back.deinit(),
+            }
+            true
+        },
+        None => {
+            payload.deinit()
+            false
+        },
+    }
+    testing.expect(not found)?
+    qs.deinit()
+}
+
+test "reason texts" {
+    testing.expect_eq([]u8, "too slow", Reason.TooSlow.text())?
+    testing.expect_eq([]u8, "Server closed", Reason.Closed.text())?
+}

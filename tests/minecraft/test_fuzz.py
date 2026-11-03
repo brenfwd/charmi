@@ -1,5 +1,8 @@
 """Malformed input against the Minecraft server: 2,000 seeded cases, each at
-most 4 KiB, at most 50 at a time.  A malformed packet must disconnect only
+most 4 KiB, at most 50 at a time, from openings that stop in the handshake,
+status, login, configuration and play states (6.1b: Client Information,
+Known Packs, the acknowledgement, then play packets, valid or with random
+IDs and payloads).  A malformed packet must disconnect only
 its own connection: after every batch a status ping still works, and at the
 end `stop` exits 0 with equal counters and no leak (the binary is built with
 --leak-check).  Then 200 idle connections must all be dropped by
@@ -37,6 +40,33 @@ def handshake(next_state=1, host="localhost", protocol=767):
                  varint(protocol) + string(host) + struct.pack(">H", 25565) + varint(next_state))
 
 
+def cframe(packet_id, payload=b""):
+    """A frame after Set Compression (threshold 256): data length 0."""
+    body = b"\x00" + varint(packet_id) + payload
+    assert len(body) < 256
+    return varint(len(body)) + body
+
+
+def config_opening(name="Fuzzer"):
+    """Login, then the configuration state up to its acknowledgement."""
+    c = lambda n, p=b"": cframe(pid("configuration", "toServer", n), p)  # noqa: E731
+    start = frame(pid("login", "toServer", "login_start"), string(name) + mcclient.offline_uuid(name))
+    return (handshake(2) + start + cframe(pid("login", "toServer", "login_acknowledged"))
+            + c("settings", mcclient.client_information(2)) + c("custom_payload", string("minecraft:brand") + string("x"))
+            + c("select_known_packs", mcclient.known_packs([("minecraft", "core", "1.21.1")])) + c("finish_configuration"))
+
+
+def play_packets():
+    p = lambda n, b=b"": cframe(pid("play", "toServer", n), b)  # noqa: E731
+    return (p("teleport_confirm", varint(1)) + p("position", struct.pack(">ddd?", 9.5, -60.0, 8.5, True))
+            + p("look", struct.pack(">ff?", 90.0, 10.0, True)) + p("chat_message", string("hi") + bytes(17) + varint(0) + bytes(3))
+            + p("chat_command", string("help")) + p("held_item_slot", struct.pack(">h", 3))
+            + p("block_dig", varint(0) + mcclient.position(8, -61, 8) + b"\x01" + varint(1))
+            + p("block_place", varint(0) + mcclient.position(8, -61, 8) + varint(1) + struct.pack(">fff?", 0.5, 1, 0.5, False)
+                + varint(2))
+            + p("keep_alive", struct.pack(">q", 5)) + p("arm_animation", varint(0)))
+
+
 def valid_sequences():
     """Well-formed client openings, which the mutations start from."""
     ping = frame(pid("status", "toServer", "ping"), struct.pack(">q", 7))
@@ -47,6 +77,8 @@ def valid_sequences():
         handshake(1) + ping,
         handshake(2) + start,
         handshake(2) + start + frame(pid("login", "toServer", "login_acknowledged")),
+        config_opening(),
+        config_opening() + play_packets(),
     ]
 
 
@@ -88,11 +120,22 @@ def make_case(rng, kind, seqs):
         return bytes(rng.randrange(256) for _ in range(rng.randrange(1, 200)))
     if kind == "zero_frame":
         return b"\x00" + base
+    if kind in ("config_random", "play_random"):
+        # a packet of a random ID with a random payload in configuration
+        # (before the acknowledgement) or in play
+        opening = config_opening(f"F{rng.randrange(10000)}")
+        if kind == "config_random":
+            opening = opening[:-len(cframe(pid("configuration", "toServer", "finish_configuration")))]
+        out = opening
+        for _ in range(rng.randrange(1, 4)):
+            payload = bytes(rng.randrange(256) for _ in range(rng.randrange(0, 60)))
+            out += cframe(rng.randrange(0, 0x3C), payload)
+        return out
     raise AssertionError(kind)
 
 
 KINDS = ["truncate", "flip", "splice", "varint6", "over_cap", "no_uuid", "next_state", "bad_utf8", "legacy", "random",
-         "zero_frame"]
+         "zero_frame", "config_random", "play_random", "play_random"]
 
 
 def run_case(port, data, half_open):

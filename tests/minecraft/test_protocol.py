@@ -88,7 +88,7 @@ class OfflineLoginTest(unittest.TestCase):
             self.assertEqual(r.properties, [])
             self.assertIs(r.strict, True)
             self.assertEqual(r.compression, expect_compression)
-            self.assertEqual(r.config_disconnect, "configuration: 6.1b")
+            self.assertEqual(r.first_config, "feature_flags")
             _build.check_clean_exit(self, s.stop())
 
     def test_threshold_256(self):
@@ -203,7 +203,7 @@ class OnlineLoginTest(unittest.TestCase):
             self.assertEqual(r.name, "Notch")
             self.assertEqual(r.properties, [("textures", "dGV4dHVyZXM=", "c2ln")])
             self.assertEqual(r.compression, 256)
-            self.assertEqual(r.config_disconnect, "configuration: 6.1b")
+            self.assertEqual(r.first_config, "feature_flags")
             path, name, sid = self.fake.queries[-1]
             self.assertEqual((path, name), ("/session/minecraft/hasJoined", "Notch"))
             self.assertEqual(sid, self.fake.joined["Notch"])

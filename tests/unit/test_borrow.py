@@ -1190,3 +1190,30 @@ class ViewReturnRule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllocatorObjectOverlap(unittest.TestCase):
+    """D-419: the erased pointee of a sealed view (an allocator object) is
+    never taken to enclose memory it holds a part of: a `[]u8` cannot become
+    an `Allocator`, though an allocator struct holds a `u8`."""
+
+    def iface(self, sealed: bool) -> T.InterfaceType:
+        page = struct("Page", False, [("depth", T.U8)])
+        it = T.InterfaceType("Raw")
+        it.view_layout = T.ViewLayout()
+        it.view_layout.accepts_refs = not sealed
+        it.view_types.append(page)
+        return it
+
+    def test_sealed_erased_pointee_encloses_nothing(self):
+        sealed = T.ErasedType(self.iface(True))
+        self.assertFalse(borrow.encloses(sealed, T.U8))
+        self.assertFalse(borrow.types_overlap([sealed], [T.U8]))
+        # A reference to the object still points into memory that holds it.
+        holder = struct("Holder", False, [("p", sealed.iface.view_types[0])])
+        self.assertTrue(borrow.types_overlap([sealed], [holder]))
+
+    def test_open_erased_pointee_still_encloses(self):
+        opened = T.ErasedType(self.iface(False))
+        self.assertTrue(borrow.encloses(opened, T.U8))
+        self.assertTrue(borrow.types_overlap([opened], [T.U8]))

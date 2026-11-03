@@ -7,17 +7,27 @@
 //   back: the acceptor marks the connection's number as rejected and runs
 //   the closure itself, whose first act is then `disconnect("Server
 //   full")`.
-// * The router fiber receives `ToNet` messages from the console thread
-//   (`fiber.Inbox`): `stop` or the end of the input sets the stop flag and
-//   wakes the acceptor by connecting to the listener once.  Every other
-//   fiber sees the flag at its next park (reads wait at most 50 ms) and
-//   disconnects with "Server closed".
+// * The router fiber receives `ToNet` messages (`fiber.Inbox`): console
+//   lines; the tick thread's `Batch`es, whose payloads it appends to each
+//   connection's queue in the `Slab` of queues (a stale key finds `None`
+//   and the payload is freed; a queue and the frames being written past
+//   4 MiB are kicked "too slow"); its `Kick`s; and `Shutdown` (the tick
+//   thread stops), which sets the stop flag and wakes the acceptor by
+//   connecting to the listener once.  Every other fiber sees the flag at
+//   its next park (reads wait at most 50 ms) and disconnects with "Server
+//   closed".
 // * A connection fiber owns its `Connection` across every park and ends it
 //   with `disconnect` on every path: handshake, then status (the JSON from
 //   std.json's reflection, then Pong) or login (offline, or online with
 //   the RSA exchange, AES-128-CFB8 and the session server), Set
-//   Compression, Login Success, Login Acknowledged.  Configuration and
-//   play are 6.1b: the configuration state disconnects at once.
+//   Compression, Login Success, Login Acknowledged; then configuration
+//   (Feature Flags, Known Packs, the registries, Finish Configuration) and
+//   play: the fiber puts its queue in the slab, sends `Joined` to the tick
+//   thread, then decodes each play packet into an owned `PlayIn` sent with
+//   `fiber.send` (a full channel parks only this fiber) and, after each
+//   packet and each 50 ms read timeout, writes what its queue holds (6i
+//   cannot wait on a socket and an inbox at once, decisions D-415).  On
+//   leaving it removes its queue, then sends `Left`.
 package mc.net
 
 import mc.auth.offline
@@ -25,20 +35,45 @@ import mc.auth.online
 import mc.auth.online.AuthError
 import mc.auth.online.ServerKey
 import mc.auth.session
+import mc.auth.session.Profile
+import mc.auth.session.Prop
 import mc.auth.session.SessionError
 import mc.net.conn
 import mc.net.conn.ConnError
 import mc.net.conn.Connection
 import mc.net.conn.Counters
+import mc.net.conn.KickSlot
 import mc.net.conn.Wait
+import mc.net.msg
+import mc.net.msg.ClientInfo
+import mc.net.msg.ConnId
+import mc.net.msg.Dig
+import mc.net.msg.KickTable
+import mc.net.msg.Move
+import mc.net.msg.Out
+import mc.net.msg.OutQueue
+import mc.net.msg.Place
+import mc.net.msg.PlayIn
+import mc.net.msg.Queues
+import mc.net.msg.Reason
+import mc.net.msg.ToNet
+import mc.net.msg.ToTick
+import mc.net.msg.ViewDistance
 import mc.proto.codec
+import mc.proto.packets.configuration
+import mc.proto.packets.configuration.ConfigIn
+import mc.proto.packets.configuration.KnownPack
+import mc.proto.packets.configuration.RegistryEntry
 import mc.proto.packets.handshake.HandshakeIn
 import mc.proto.packets.login
 import mc.proto.packets.login.LoginIn
+import mc.proto.packets.play
+import mc.proto.packets.play.PlayRead
 import mc.proto.packets.status
 import mc.proto.packets.status.StatusIn
 import mc.proto.reader.Reader
 import mc.proto.types.BoundedStr
+import mc.proto.types.Identifier
 import mc.proto.types.Prefixed
 import mc.proto.types.ProtoError
 import mc.proto.types.ProtoState
@@ -66,6 +101,7 @@ import std.str.String
 import std.str.fmt
 import std.sync.Atomic
 import std.sync.Mutex
+import std.sync.Sender
 import std.time.Clock
 import std.time.Duration
 
@@ -84,27 +120,6 @@ pub const ROUTER_STACK: usize = 65536
 /// The most players a status sample lists (vanilla's 12).
 pub const SAMPLE_MAX: usize = 12
 
-/// Messages to the net thread (the router fiber).  Lines are copied into
-/// `String`s: data crossing threads is owned, never a view (D-402).
-pub const ToNet = enum {
-    /// A console line (without its newline).
-    Line(String),
-    /// The console's input ended.
-    Eof,
-    /// A fatal error on the net thread (from its own fibers).
-    Fatal,
-
-    pub const DISPOSABLE: bool = true
-
-    pub fn deinit(self: Self) void {
-        match self {
-            ToNet.Line(s) => s.deinit(),
-            ToNet.Eof => {},
-            ToNet.Fatal => {},
-        }
-    }
-}
-
 /// The server's settings (from the command line).
 pub const Config = struct {
     pub port: u16,
@@ -116,6 +131,12 @@ pub const Config = struct {
     pub login_timeout_ms: u64,
     pub online: bool,
     pub session_url: []u8,
+    /// The server's view distance (`--view-distance`, 8); a player gets the
+    /// smaller of it and its client's.
+    pub view_distance: ViewDistance,
+    /// The keep-alive interval (`--keepalive-ms`, 10 s; no reply in three
+    /// is a kick).
+    pub keepalive_ms: u64,
 }
 
 /// The names (and dashed UUIDs) of the players logged in, for the status
@@ -173,10 +194,18 @@ pub const Ctx = struct {
     pub key: ?&ServerKey,
     pub rng: &crypto.Random,
     pub spawner: &Spawner,
+    /// The server's log (`NAME lost connection: REASON`).
+    pub out: io.Stdout,
     pub roster: &Mutex(Roster),
     /// The number of the connection whose spawn failed (run by the
     /// acceptor to be disconnected).
     pub rejected: &Atomic(u64),
+    /// The playing connections' output queues.
+    pub queues: &Mutex(Queues),
+    /// Which of them the router kicked.
+    pub kicks: &Mutex(KickTable),
+    /// The tick thread's channel.
+    pub tick: Sender(ToTick),
 }
 
 /// What ended the net thread badly.
@@ -204,6 +233,7 @@ pub fn run(
     stop: &Atomic(bool),
     counters: Counters,
     online: &Atomic(u32),
+    tick: Sender(ToTick),
 ) NetError!void {
     let alloc = env.allocator()
     var l = match Listener.from(listener) {
@@ -245,6 +275,8 @@ pub fn run(
     }
     let roster = Mutex(Roster).init(Roster.new())
     let rejected = Atomic(u64).init(0)
+    let queues = Mutex(Queues).init(Queues.init(alloc))
+    let kicks = Mutex(KickTable).init(KickTable.new())
     let ctx = Ctx {
         cfg: cfg,
         stop: stop,
@@ -255,8 +287,12 @@ pub fn run(
         key: key_ref(&key),
         rng: env.random(),
         spawner: env.spawner(),
+        out: env.stdout(),
         roster: &roster,
         rejected: &rejected,
+        queues: &queues,
+        kicks: &kicks,
+        tick: tick,
     }
     let net_cap = env.net()
     let acceptor = s.spawn(ACCEPT_STACK, fn |&mut l, ctx, tx| () NetError!void {
@@ -283,6 +319,8 @@ pub fn run(
     l.close()
     roster.deinit()
     rejected.deinit()
+    queues.into_inner().deinit()
+    kicks.deinit()
     drop_key(key)
     ra?
     if fatal { return Err(NetError.Init) }
@@ -321,22 +359,22 @@ fn wake_addr(a: &net.SocketAddr) net.SocketAddr {
 
 // -- the router ----------------------------------------------------------------
 
-/// The console's commands.
-pub const Command = enum { Stop, List, Help }
+/// The console's commands the router answers (`stop` is the console
+/// thread's: it goes to the tick thread).
+pub const Command = enum { List, Help }
 
 /// The command table: a `Map(String, Command)` looked up with `get_str`
 /// (no `String` is made per line; decisions D-247).
 pub fn command_table(alloc: mem.Allocator) mem.AllocError!Map(String, Command) {
     var m = Map(String, Command).init(alloc)
     errdefer m.deinit()
-    let _ = m.insert(String.lit(alloc, "stop")?, Command.Stop)?
     let _ = m.insert(String.lit(alloc, "list")?, Command.List)?
     let _ = m.insert(String.lit(alloc, "help")?, Command.Help)?
     Ok(m)
 }
 
-// Receives console lines until `stop`, the end of the input or a fatal
-// error; then stops the server.  True for a fatal error.
+// Receives console lines, batches and kicks until `Shutdown` or a fatal
+// error; then stops the net thread.  True for a fatal error.
 fn route(
     rx: InboxReceiver(ToNet),
     ctx: Ctx,
@@ -354,11 +392,12 @@ fn route(
     loop {
         match r.recv() {
             Ok(ToNet.Line(line)) => {
-                let stop_now = command(line.as_bytes(), &table, ctx, &out)
+                command(line.as_bytes(), &table, ctx, &out)
                 line.deinit()
-                if stop_now { break }
             },
-            Ok(ToNet.Eof) => break,
+            Ok(ToNet.Batch(b)) => deliver(b, ctx.queues, ctx.kicks),
+            Ok(ToNet.Kick(id, reason)) => kick(id, reason, ctx.queues, ctx.kicks),
+            Ok(ToNet.Shutdown) => break,
             Ok(ToNet.Fatal) => {
                 fatal = true
                 break
@@ -377,10 +416,53 @@ fn route(
     fatal
 }
 
-// Runs one console command; true for `stop`.
-fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) bool {
+// Appends each payload of a batch to its connection's queue; a payload for
+// a connection that left (a stale key) or was kicked is freed.  A queue
+// whose bytes and the frames being written pass `QUEUE_LIMIT` is kicked
+// "too slow" and emptied (decisions D-415).
+fn deliver(b: List(Out), queues: &Mutex(Queues), kicks: &Mutex(KickTable)) void {
+    var g = fiber.lock(Queues, queues)
+    let empty = for o in b.drain() {
+        let Out { to, bytes } = o
+        let too_slow = match g.get_mut().get_mut(to) {
+            Some(q) => q.append(bytes),
+            None => {
+                bytes.deinit()
+                false
+            },
+        }
+        if too_slow { mark_kicked(kicks, to) }
+    }
+    empty.free_empty()
+    g.unlock()
+}
+
+// Marks `id` in the kick table (a fiber stalled in a write sees it).
+fn mark_kicked(kicks: &Mutex(KickTable), id: ConnId) void {
+    var g = fiber.lock(KickTable, kicks)
+    g.get_mut().mark(id)
+    g.unlock()
+}
+
+// Marks the connection's queue kicked (its fiber sees it at its next
+// drain or wait); a stale key is ignored.
+fn kick(id: ConnId, reason: Reason, queues: &Mutex(Queues), kicks: &Mutex(KickTable)) void {
+    var g = fiber.lock(Queues, queues)
+    let found = match g.get_mut().get_mut(id) {
+        Some(q) => {
+            q.set_kick(reason)
+            true
+        },
+        None => false,
+    }
+    g.unlock()
+    if found { mark_kicked(kicks, id) }
+}
+
+// Runs one console command.
+fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) void {
     let cmd = trim(line)
-    if cmd.len == 0 { return false }
+    if cmd.len == 0 { return }
     let name = match Str.from_utf8(cmd) {
         Ok(s) => s,
         Err(_) => Str.lit("?"),
@@ -390,10 +472,6 @@ fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) 
         None => None,
     }
     match found {
-        Some(Command.Stop) => {
-            let _ = out.print("Stopping the server\n")
-            true
-        },
         Some(Command.List) => {
             var w = *out
             let _ = fmt(
@@ -401,16 +479,9 @@ fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) 
                 ctx.online.load(.Acquire),
                 ctx.cfg.max_players,
             ).write_to(dyn io.Writer(&mut w))
-            false
         },
-        Some(Command.Help) => {
-            let _ = out.print("Commands: list, stop, help\n")
-            false
-        },
-        None => {
-            let _ = out.print("Unknown command (try `help`)\n")
-            false
-        },
+        Some(Command.Help) => { let _ = out.print("Commands: list, stop, help\n") },
+        None => { let _ = out.print("Unknown command (try `help`)\n") },
     }
 }
 
@@ -504,42 +575,6 @@ fn accept_loop(l: &mut Listener, ctx: Ctx, tx: InboxSender(ToNet)) NetError!void
 
 // -- one connection ------------------------------------------------------------
 
-/// Why a connection ended normally (a free enum, so that a handler's result
-/// borrows nothing; `text` gives the disconnect reason).
-pub const Reason = enum {
-    /// Status answered, nothing to say.
-    Done,
-    Transfer,
-    OutdatedClient,
-    OutdatedServer,
-    BadName,
-    Full,
-    BadToken,
-    BadSecret,
-    CryptoFailed,
-    Unverified,
-    /// Login finished: configuration is slice 6.1b.
-    Configuration,
-
-    /// The disconnect message.
-    pub fn text(self: Reason) []u8 {
-        let s: []u8 = match self {
-            Reason.Done => "",
-            Reason.Transfer => "Transfers are not accepted",
-            Reason.OutdatedClient => version.OUTDATED_CLIENT,
-            Reason.OutdatedServer => version.OUTDATED_SERVER,
-            Reason.BadName => "Invalid username",
-            Reason.Full => "The server is full!",
-            Reason.BadToken => "Invalid verify token",
-            Reason.BadSecret => "Invalid shared secret",
-            Reason.CryptoFailed => "Encryption failed",
-            Reason.Unverified => "Failed to verify username!",
-            Reason.Configuration => "configuration: 6.1b",
-        }
-        s
-    }
-}
-
 // What a logged-in connection holds for the counters.
 const Seat = struct {
     online: bool,
@@ -577,7 +612,7 @@ fn serve(c: fiber.Conn, ctx: Ctx, id: u64) void {
 // The handshake, then status or login.  The reason to disconnect with.
 fn handle(c: &mut Connection, ctx: Ctx, id: u64, seat: &mut Seat) ConnError!Reason {
     let deadline = ctx.clock.now().checked_add(Duration.from_millis(ctx.cfg.login_timeout_ms))
-    let w = Wait { stop: ctx.stop, clock: ctx.clock, deadline: deadline }
+    let w = Wait { stop: ctx.stop, clock: ctx.clock, deadline: deadline, kick: None }
     var buf = List(u8).init(ctx.alloc)
     let r = handshake(c, ctx, id, seat, &w, &mut buf)
     buf.deinit()
@@ -764,7 +799,16 @@ fn login_state(
     match ctx.key {
         None => {
             let uuid = offline.offline_uuid(player)
-            finish_login(c, ctx, id, seat, w, buf, &uuid, player, None)
+            let bytes = copy_bytes(ctx.alloc, player)?
+            let pname = match String.from_list(bytes) {
+                Ok(s) => s,
+                Err((_, back)) => {
+                    back.deinit()
+                    return Ok(Reason.BadName)
+                },
+            }
+            let profile = Profile { uuid: uuid, name: pname, props: List(Prop).init(ctx.alloc) }
+            finish_login(c, ctx, id, seat, w, buf, profile)
         },
         Some(key) => online_login(c, ctx, id, seat, w, buf, key, player),
     }
@@ -824,22 +868,12 @@ fn online_login(
         Err(SessionError.OutOfMemory) => return Err(ConnError.Proto(ProtoError.OutOfMemory)),
         Err(_) => return Ok(Reason.Unverified),
     }
-    let r = finish_login(
-        c,
-        ctx,
-        id,
-        seat,
-        w,
-        buf,
-        &profile.uuid,
-        profile.name.as_bytes(),
-        Some(&profile),
-    )
-    profile.deinit()
-    r
+    finish_login(c, ctx, id, seat, w, buf, profile)
 }
 
-// Set Compression, Login Success, then the wait for Login Acknowledged.
+// Login (Set Compression, Login Success, Login Acknowledged), then
+// configuration and play; `profile` (the offline or the verified one) is
+// handed to the tick thread with `Joined`, or freed.
 fn finish_login(
     c: &mut Connection,
     ctx: Ctx,
@@ -847,10 +881,36 @@ fn finish_login(
     seat: &mut Seat,
     w: &Wait,
     buf: &mut List(u8),
-    uuid: &Uuid,
-    player: []u8,
-    profile: ?&session.Profile,
+    profile: Profile,
 ) ConnError!Reason {
+    let r = login_success(c, ctx, id, seat, w, buf, &profile)
+    let ready = match r {
+        Ok(_) => configure(c, ctx, w, buf),
+        Err(e) => Err(e),
+    }
+    match ready {
+        Ok(Configured.Ready(info)) => play_state(c, ctx, buf, profile, info),
+        Ok(Configured.Refused(reason)) => {
+            profile.deinit()
+            Ok(reason)
+        },
+        Err(e) => {
+            profile.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Set Compression, Login Success, then the wait for Login Acknowledged.
+fn login_success(
+    c: &mut Connection,
+    ctx: Ctx,
+    id: u64,
+    seat: &mut Seat,
+    w: &Wait,
+    buf: &mut List(u8),
+    profile: &Profile,
+) ConnError!void {
     // The profile's properties as packet fields, viewing its strings.
     var props: [16]login.Property = [
         login.Property {
@@ -861,27 +921,22 @@ fn finish_login(
     ] **
         16
     var n: usize = 0
-    match profile {
-        Some(pr) => {
-            var i: usize = 0
-            while i < pr.props.len() {
-                let p = pr.props.get(i) ?? break
-                i += 1
-                if n < 16 {
-                    let sig: ?BoundedStr(1024) = match &p.signature {
-                        Some(s) => Some(BoundedStr(1024).of(s.as_bytes())),
-                        None => None,
-                    }
-                    props[n] = login.Property {
-                        name: BoundedStr(64).of(p.name.as_bytes()),
-                        value: BoundedStr(32767).of(p.value.as_bytes()),
-                        signature: sig,
-                    }
-                    n += 1
-                }
+    var i: usize = 0
+    while i < profile.props.len() {
+        let p = profile.props.get(i) ?? break
+        i += 1
+        if n < 16 {
+            let sig: ?BoundedStr(1024) = match &p.signature {
+                Some(s) => Some(BoundedStr(1024).of(s.as_bytes())),
+                None => None,
             }
-        },
-        None => {},
+            props[n] = login.Property {
+                name: BoundedStr(64).of(p.name.as_bytes()),
+                value: BoundedStr(32767).of(p.value.as_bytes()),
+                signature: sig,
+            }
+            n += 1
+        }
     }
     let all: []login.Property = &props
     match ctx.cfg.threshold {
@@ -896,8 +951,9 @@ fn finish_login(
         },
         None => {},
     }
+    let player = profile.name.as_bytes()
     let ok = login.LoginSuccess {
-        uuid: *uuid,
+        uuid: profile.uuid,
         name: BoundedStr(16).of(player),
         properties: Prefixed(login.Property, 16).of(all.slice(0, n) ?? all),
         strict_error_handling: true,
@@ -913,7 +969,7 @@ fn finish_login(
             len = len + 1
         }
     }
-    let u = *uuid
+    let u = profile.uuid
     var g = fiber.lock(Roster, ctx.roster)
     g.get_mut().add(id, copy, len, u)
     g.unlock()
@@ -923,7 +979,410 @@ fn finish_login(
         _ => return Err(ConnError.Proto(ProtoError.OutOfRange)),
     }
     c.set_state(ProtoState.Configuration)
-    Ok(Reason.Configuration)
+    Ok({})
+}
+
+// -- configuration -------------------------------------------------------------
+
+/// How configuration ended: ready to play with these settings, or refused.
+pub const Configured = enum {
+    Ready(ClientInfo),
+    Refused(Reason),
+}
+
+// The client's defaults until its Client Information arrives.
+fn default_info() ClientInfo { ClientInfo { view: 8, skin_parts: 127, main_hand: 1 } }
+
+fn info_of(ci: &configuration.ClientInformation) ClientInfo {
+    ClientInfo {
+        view: msg.clamp_view(ci.view_distance),
+        skin_parts: ci.skin_parts,
+        main_hand: ci.main_hand.v,
+    }
+}
+
+fn config_in(pid: i32, buf: &List(u8)) ConnError!ConfigIn {
+    codec.dispatch(ConfigIn, pid, Reader.of(buf.as_slice())).map_err(conn.proto)
+}
+
+// True if the serverbound Known Packs `packs` (the payload) list
+// `minecraft:core` (any version: the client then has the registries'
+// data, decisions D-412).
+fn has_core(packs: []u8) ConnError!bool {
+    var r = Reader.of(packs)
+    let n = r.read_len(64, ProtoError.TooLarge).map_err(conn.proto)?
+    var found = false
+    var k: usize = 0
+    while k < n {
+        let ns = r.read_string(32767).map_err(conn.proto)?
+        let pid = r.read_string(32767).map_err(conn.proto)?
+        let _ = r.read_string(32767).map_err(conn.proto)?
+        if mem_eq(ns, version.PACK_NAMESPACE) and mem_eq(pid, version.PACK_ID) { found = true }
+        k = k +% 1
+    }
+    r.finish().map_err(conn.proto)?
+    Ok(found)
+}
+
+fn mem_eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+// Feature Flags, Known Packs, the client's Known Packs, one Registry Data
+// per registry (entries without data), Finish Configuration and its
+// acknowledgement.  Client Information, plugin messages (the brand),
+// keep-alives and pongs may come at any point (decisions D-412).
+fn configure(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) ConnError!Configured {
+    let flags: [1]Identifier = [Identifier.of(version.FEATURE_VANILLA)]
+    c.send_packet(
+        configuration.FeatureFlags,
+        &configuration.FeatureFlags { features: Prefixed(Identifier, 64).of(&flags) },
+        w,
+    )?
+    let packs: [1]KnownPack = [
+        KnownPack {
+            namespace: BoundedStr(32767).of(version.PACK_NAMESPACE),
+            id: BoundedStr(32767).of(version.PACK_ID),
+            version: BoundedStr(32767).of(version.PACK_VERSION),
+        }
+    ]
+    c.send_packet(
+        configuration.KnownPacksOut,
+        &configuration.KnownPacksOut { packs: Prefixed(KnownPack, 64).of(&packs) },
+        w,
+    )?
+    var info = default_info()
+    loop {
+        let pid = c.read_packet(w, buf)?
+        match config_in(pid, buf)? {
+            ConfigIn.Information(ci) => { info = info_of(&ci) },
+            ConfigIn.KnownPacks(kp) => {
+                if not has_core(kp.packs.bytes)? {
+                    return Ok(Configured.Refused(Reason.NoCorePack))
+                }
+                break
+            },
+            ConfigIn.Finished(_) => return Err(ConnError.Proto(ProtoError.OutOfRange)),
+            ConfigIn.Plugin(_) => {},
+            ConfigIn.KeepAlive(_) => {},
+            ConfigIn.Pong(_) => {},
+            ConfigIn.Skipped(_) => {},
+        }
+    }
+    send_registries(c, w)?
+    c.send_packet(configuration.FinishConfiguration, &configuration.FinishConfiguration.new(), w)?
+    loop {
+        let pid = c.read_packet(w, buf)?
+        match config_in(pid, buf)? {
+            ConfigIn.Information(ci) => { info = info_of(&ci) },
+            ConfigIn.Finished(_) => break,
+            ConfigIn.KnownPacks(_) => {},
+            ConfigIn.Plugin(_) => {},
+            ConfigIn.KeepAlive(_) => {},
+            ConfigIn.Pong(_) => {},
+            ConfigIn.Skipped(_) => {},
+        }
+    }
+    c.set_state(ProtoState.Play)
+    let _ = ctx
+    Ok(Configured.Ready(info))
+}
+
+// One Registry Data per registry of mc.version (the comptime table from
+// data/registries.json), every entry without data.
+fn send_registries(c: &mut Connection, w: &Wait) ConnError!void {
+    for g in &version.REGISTRIES {
+        var es: [64]RegistryEntry = [
+            RegistryEntry { id: Identifier.of("minecraft:none"), data: None }
+        ] **
+            64
+        var k: usize = 0
+        while k < g.count and k < 64 {
+            let name = version.ENTRIES.get(g.first +% k) ?? break
+            es[k] = RegistryEntry { id: Identifier.of(*name), data: None }
+            k = k +% 1
+        }
+        let all: []RegistryEntry = &es
+        let rd = configuration.RegistryData {
+            registry: Identifier.of(g.id),
+            entries: Prefixed(RegistryEntry, 4096).of(all.slice(0, k) ?? all),
+        }
+        c.send_packet(configuration.RegistryData, &rd, w)?
+    }
+    Ok({})
+}
+
+// -- play ------------------------------------------------------------------------
+
+// The play state: the queue, `Joined`, the loop, then the queue removed
+// and `Left` (decisions D-415).
+fn play_state(
+    c: &mut Connection,
+    ctx: Ctx,
+    buf: &mut List(u8),
+    profile: Profile,
+    info: ClientInfo,
+) ConnError!Reason {
+    // the name for the log, copied before the profile goes to the tick thread
+    var name: [16]u8 = [0u8] ** 16
+    var nlen: usize = 0
+    for b in profile.name.as_bytes() {
+        if nlen < 16 {
+            name[nlen] = b
+            nlen = nlen +% 1
+        }
+    }
+    var g = fiber.lock(Queues, ctx.queues)
+    let made: ?ConnId = match g.get_mut().try_insert(OutQueue.new(ctx.alloc)) {
+        Ok(k) => Some(k),
+        Err((_, back)) => {
+            back.deinit()
+            None
+        },
+    }
+    g.unlock()
+    let key = match made {
+        Some(k) => k,
+        None => {
+            profile.deinit()
+            return Err(ConnError.Proto(ProtoError.OutOfMemory))
+        },
+    }
+    if (key.index as usize) >= msg.KICK_SLOTS {
+        profile.deinit()
+        let _ = drop_queue(ctx, key)
+        return Ok(Reason.Full)
+    }
+    match fiber.send(ToTick, &ctx.tick, ToTick.Joined(key, profile, info)) {
+        Ok(_) => {},
+        Err((_, back)) => {
+            back.deinit()
+            drop_queue(ctx, key)
+            return Ok(Reason.Closed)
+        },
+    }
+    let w = Wait {
+        stop: ctx.stop,
+        clock: ctx.clock,
+        deadline: None,
+        kick: Some(KickSlot { table: ctx.kicks, id: key }),
+    }
+    var stash = List(u8).init(ctx.alloc)
+    let r = play_loop(c, ctx, key, &w, buf, &mut stash)
+    stash.deinit()
+    // The queue goes first: a later batch entry for `key` finds `None`.
+    let kicked = drop_queue(ctx, key)
+    match fiber.send(ToTick, &ctx.tick, ToTick.Left(key)) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    let res: ConnError!Reason = match r {
+        Ok(reason) => Ok(reason),
+        Err(ConnError.Kicked) => Ok(kicked ?? Reason.Closed),
+        Err(e) => Err(e),
+    }
+    let why: []u8 = match &res {
+        Ok(reason) => reason.text(),
+        Err(e) => e.name(),
+    }
+    let nm: []u8 = &name
+    var o = ctx.out
+    let _ = fmt("{} lost connection: {}\n", nm.slice(0, nlen) ?? "", why).write_to(
+        dyn io.Writer(&mut o),
+    )
+    res
+}
+
+// Removes the queue of `key` (freeing what it holds); its kick reason.
+fn drop_queue(ctx: Ctx, key: ConnId) ?Reason {
+    var g = fiber.lock(Queues, ctx.queues)
+    let k: ?Reason = match g.get_mut().remove(key) {
+        Some(x) => {
+            let k = x.kick
+            x.deinit()
+            k
+        },
+        None => None,
+    }
+    g.unlock()
+    k
+}
+
+// Reads play packets (waiting at most 50 ms each time) and sends them to
+// the tick thread; after each, writes what the queue holds.
+fn play_loop(
+    c: &mut Connection,
+    ctx: Ctx,
+    key: ConnId,
+    w: &Wait,
+    buf: &mut List(u8),
+    stash: &mut List(u8),
+) ConnError!Reason {
+    loop {
+        match c.poll_packet(w, buf)? {
+            Some(pid) => match decode_play(pid, Reader {
+                data: buf.as_slice(),
+                pos: 0,
+                alloc: ctx.alloc
+            })? {
+                Some(m) => match fiber.send(ToTick, &ctx.tick, ToTick.Packet(key, m)) {
+                    Ok(_) => {},
+                    Err((_, back)) => {
+                        back.deinit()
+                        return Ok(Reason.Closed)
+                    },
+                },
+                None => {},
+            },
+            None => {},
+        }
+        match drain(c, ctx, key, w, stash)? {
+            Some(r) => return Ok(r),
+            None => {},
+        }
+    }
+}
+
+// Writes the queued payloads (copied out under the lock into `stash`);
+// the kick reason when the queue holds one.
+fn drain(
+    c: &mut Connection,
+    ctx: Ctx,
+    key: ConnId,
+    w: &Wait,
+    stash: &mut List(u8),
+) ConnError!?Reason {
+    stash.clear()
+    var g = fiber.lock(Queues, ctx.queues)
+    var copied: usize = 0
+    let kick: ?Reason = match g.get().get(key) {
+        Some(q) => {
+            let k = q.kick
+            if k.is_none() {
+                for p in q.packets.as_slice() {
+                    let n = p.len()
+                    let len: [4]u8 = [
+                        (n >> 24).truncate(u8),
+                        (n >> 16).truncate(u8),
+                        (n >> 8).truncate(u8),
+                        n.truncate(u8),
+                    ]
+                    // a copy of `u8`s keeps no loan on the guard (D-419)
+                    if stash.reserve(n +% 4).is_err() { break }
+                    let _ = stash.extend_from_slice(&len)
+                    let _ = stash.extend_from_slice(p.as_slice())
+                    copied = copied +% 1
+                }
+            }
+            k
+        },
+        None => Some(Reason.Closed),
+    }
+    if copied > 0 {
+        match g.get_mut().get_mut(key) {
+            Some(q) => q.taken(copied),
+            None => {},
+        }
+    }
+    g.unlock()
+    match kick {
+        Some(r) => return Ok(Some(r)),
+        None => {},
+    }
+    if stash.len() == 0 { return Ok(None) }
+    let res = send_stash(c, stash.as_slice(), w)
+    var g2 = fiber.lock(Queues, ctx.queues)
+    match g2.get_mut().get_mut(key) {
+        Some(q) => q.written(),
+        None => {},
+    }
+    g2.unlock()
+    res?
+    Ok(None)
+}
+
+// Sends each payload of `stash` (a 4-byte length, then the bytes).
+fn send_stash(c: &mut Connection, stash: []u8, w: &Wait) ConnError!void {
+    var r = Reader.of(stash)
+    while r.remaining() > 0 {
+        let n = r.read_u32().map_err(conn.proto)?
+        let p = r.read_bytes(n as usize).map_err(conn.proto)?
+        c.send_payload(p, w)?
+    }
+    Ok({})
+}
+
+// An owned copy of `s`: it borrows only `alloc` (decisions D-419), so it
+// may cross to the tick thread (D-415).
+fn copy_bytes(alloc: mem.Allocator, s: []u8) ConnError!List(u8) {
+    match List(u8).from_slice(alloc, s) {
+        Ok(l) => Ok(l),
+        Err(_) => Err(ConnError.Proto(ProtoError.OutOfMemory)),
+    }
+}
+
+// A play packet as an owned message for the tick thread (None: nothing for
+// it, a skipped packet).
+fn decode_play(pid: i32, rd: Reader) ConnError!?PlayIn {
+    let alloc = rd.alloc
+    let p = codec.dispatch(PlayRead, pid, rd).map_err(conn.proto)?
+    let m: PlayIn = match p {
+        PlayRead.ConfirmTeleport(t) => PlayIn.TeleportConfirm(t.id.v),
+        PlayRead.KeepAlive(k) => PlayIn.KeepAlive(k.id),
+        PlayRead.Position(m) => PlayIn.Move(Move {
+            has_pos: true,
+            x: m.x,
+            y: m.y,
+            z: m.z,
+            has_look: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: m.on_ground,
+        }),
+        PlayRead.PositionRotation(m) => PlayIn.Move(Move {
+            has_pos: true,
+            x: m.x,
+            y: m.y,
+            z: m.z,
+            has_look: true,
+            yaw: m.yaw,
+            pitch: m.pitch,
+            on_ground: m.on_ground,
+        }),
+        PlayRead.Rotation(m) => PlayIn.Move(Move {
+            has_pos: false,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            has_look: true,
+            yaw: m.yaw,
+            pitch: m.pitch,
+            on_ground: m.on_ground,
+        }),
+        PlayRead.Chat(m) => PlayIn.Chat(copy_bytes(alloc, m.message.s)?),
+        PlayRead.Command(_) => PlayIn.Command,
+        PlayRead.Information(ci) => PlayIn.Info(ClientInfo {
+            view: msg.clamp_view(ci.view_distance),
+            skin_parts: ci.skin_parts,
+            main_hand: ci.main_hand.v,
+        }),
+        PlayRead.Action(a) => PlayIn.Dig(Dig {
+            status: a.status.v,
+            x: a.location.x,
+            y: a.location.y,
+            z: a.location.z,
+            sequence: a.sequence.v,
+        }),
+        PlayRead.HeldItem(h) => PlayIn.HeldSlot(h.slot),
+        PlayRead.UseItemOn(u) => PlayIn.Place(Place {
+            hand: u.hand.v,
+            x: u.location.x,
+            y: u.location.y,
+            z: u.location.z,
+            face: u.face.v,
+            sequence: u.sequence.v,
+        }),
+        PlayRead.Skipped(_) => return Ok(None),
+    }
+    Ok(Some(m))
 }
 
 // -- tests ---------------------------------------------------------------------
@@ -941,7 +1400,7 @@ test "the command table (Map(String, ..) and get_str)" (alloc: mem.Allocator) {
         },
         None => false,
     }
-    let none = m.get_str(Str.lit("op")).is_none()
+    let none = m.get_str(Str.lit("op")).is_none() and m.get_str(Str.lit("stop")).is_none()
     m.deinit()
     testing.expect(ok and none)?
 }
@@ -972,7 +1431,7 @@ test "Reason texts and an untaken comptime if naming rsa" {
         // never compiled: name-resolved only (D-208)
         let _ = rsa.RsaPublicKey.from_der("")
     }
-    testing.expect_eq([]u8, "configuration: 6.1b", Reason.Configuration.text())?
+    testing.expect_eq([]u8, "Transfers are not accepted", Reason.Transfer.text())?
     testing.expect_eq([]u8, "", Reason.Done.text())?
 }
 
@@ -993,4 +1452,204 @@ test "the roster keeps at most 12 names" {
     used = 0
     for u in r.used { if u { used = used +% 1 } }
     testing.expect_eq(usize, 11, used)?
+}
+
+test "Known Packs: minecraft:core is needed, any version" {
+    // 1 pack: minecraft core 1.21
+    let p: [21]u8 = [
+        1,
+        9,
+        109,
+        105,
+        110,
+        101,
+        99,
+        114,
+        97,
+        102,
+        116,
+        4,
+        99,
+        111,
+        114,
+        101,
+        4,
+        49,
+        46,
+        50,
+        49,
+    ]
+    testing.expect(has_core(&p)?)?
+    let q: [20]u8 = [
+        1,
+        9,
+        109,
+        105,
+        110,
+        101,
+        99,
+        114,
+        97,
+        102,
+        116,
+        3,
+        99,
+        111,
+        114,
+        4,
+        49,
+        46,
+        50,
+        49,
+    ]
+    testing.expect(not has_core(&q)?)?
+    let none: [1]u8 = [0]
+    testing.expect(not has_core(&none)?)?
+    let cut: []u8 = &p
+    testing.expect(has_core(cut.slice(0, 18) ?? cut).is_err())?
+}
+
+// A connection fiber's play queue: inserted into the shared slab, filled by
+// the router's batches (a stale key frees its bytes), kicked, removed.
+fn queue_fiber(
+    queues: &Mutex(Queues),
+    kicks: &Mutex(KickTable),
+    alloc: mem.Allocator,
+    me: u32,
+    keys: &Mutex([4]ConnId),
+) (bool, usize) {
+    var g = fiber.lock(Queues, queues)
+    let made: ?ConnId = match g.get_mut().try_insert(OutQueue.new(alloc)) {
+        Ok(k) => Some(k),
+        Err((_, back)) => {
+            back.deinit()
+            None
+        },
+    }
+    g.unlock()
+    let key = made ?? return (false, 0)
+    var kg = fiber.lock([4]ConnId, keys)
+    if me < 4 { kg.get_mut()[me as usize] = key }
+    kg.unlock()
+    // the others run meanwhile (the router delivers, then kicks fiber 1)
+    var waited: u32 = 0
+    var kicked = false
+    while waited < 50 and not kicked {
+        fiber.sleep(Duration.from_millis(2))
+        var t = fiber.lock(KickTable, kicks)
+        kicked = t.get().marked(key)
+        t.unlock()
+        waited += 1
+    }
+    var stash = List(u8).init(alloc)
+    var g2 = fiber.lock(Queues, queues)
+    var n: usize = 0
+    match g2.get().get(key) {
+        Some(q) => { n = q.packets.len() },
+        None => {},
+    }
+    // freed on leaving (Left) and on kick alike
+    match g2.get_mut().remove(key) {
+        Some(q) => q.deinit(),
+        None => {},
+    }
+    g2.unlock()
+    stash.deinit()
+    (kicked, n)
+}
+
+fn batch_of(alloc: mem.Allocator, to: ConnId, k: usize) List(Out) {
+    var b = List(Out).init(alloc)
+    var i: usize = 0
+    while i < k {
+        var bytes = List(u8).init(alloc)
+        let _ = bytes.push(1)
+        match b.try_push(Out { to: to, bytes: bytes }) {
+            Ok(_) => {},
+            Err((_, back)) => back.deinit(),
+        }
+        i += 1
+    }
+    b
+}
+
+test "the queue mutex lent to every fiber: batches, a stale key, a kick" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    let queues = Mutex(Queues).init(Queues.init(alloc))
+    errdefer queues.deinit()
+    let kicks = Mutex(KickTable).init(KickTable.new())
+    errdefer kicks.deinit()
+    let keys = Mutex([4]ConnId).init([ConnId { index: 0, gen: 0 }] ** 4)
+    errdefer keys.deinit()
+    let s = Scheduler.init(alloc, env.clock())?
+    let a = s.spawn(65536, fn |&queues, &kicks, alloc, &keys| () (bool, usize) {
+        queue_fiber(&queues, &kicks, alloc, 0, &keys)
+    })
+    let b = s.spawn(65536, fn |&queues, &kicks, alloc, &keys| () (bool, usize) {
+        queue_fiber(&queues, &kicks, alloc, 1, &keys)
+    })
+    let router = s.spawn(65536, fn |&queues, &kicks, alloc, &keys| () void {
+        fiber.sleep(Duration.from_millis(10))
+        var kg = fiber.lock([4]ConnId, &keys)
+        let k0 = kg.get()[0]
+        let k1 = kg.get()[1]
+        kg.unlock()
+        deliver(batch_of(alloc, k0, 3), &queues, &kicks)
+        deliver(batch_of(alloc, k1, 2), &queues, &kicks)
+        // a stale key (an older generation of slot 0) finds None
+        deliver(batch_of(alloc, ConnId { index: k0.index, gen: k0.gen +% 9 }, 4), &queues, &kicks)
+        kick(k1, Reason.TooSlow, &queues, &kicks)
+    })
+    match router { Ok(h) => h.join(), Err((_, f)) => f() }
+    let (ka, na) = match a {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let (kb, nb) = match b {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    let left = queues.into_inner()
+    let empty = left.len() == 0
+    left.deinit()
+    kicks.deinit()
+    keys.deinit()
+    env.finish()
+    testing.expect(not ka and na == 3)?
+    // the kick emptied the kicked queue
+    testing.expect(kb and nb == 0)?
+    testing.expect(empty)?
+}
+
+test "a queue past 4 MiB is kicked too slow and emptied" (alloc: mem.Allocator) {
+    var q = OutQueue.new(alloc)
+    errdefer q.deinit()
+    var big = List(u8).init(alloc)
+    errdefer big.deinit()
+    big.reserve(msg.QUEUE_LIMIT)?
+    var i: usize = 0
+    while i < msg.QUEUE_LIMIT {
+        big.push(0)?
+        i += 1
+    }
+    testing.expect(not q.append(big))?
+    var one = List(u8).init(alloc)
+    errdefer one.deinit()
+    one.push(0)?
+    testing.expect(q.append(one))?
+    testing.expect(q.packets.len() == 0 and q.bytes == 0)?
+    // later payloads of a kicked queue are freed at once
+    var two = List(u8).init(alloc)
+    errdefer two.deinit()
+    two.push(0)?
+    testing.expect(not q.append(two))?
+    q.deinit()
 }

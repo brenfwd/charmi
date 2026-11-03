@@ -1,0 +1,230 @@
+// An owned copy of a `[]u8` borrows nothing from its source (phase 6.1b
+// review, decisions D-419): a `List(u8)` holds `u8`s inline (an owner,
+// D-233) and an `Allocator`, whose view points to an allocator object that
+// is never made from a reference into other memory -- although a
+// `PageAllocator` holds a `u8`.  So
+// * a helper returning `List(u8).from_slice(alloc, text)` borrows only
+//   `alloc` (no B004), in each form: match arm tail, if/else, `?` with an
+//   early return, a generic instance and a comptime-chosen branch;
+// * `stash.extend_from_slice(g.get().as_slice())` from a `MutexGuard` (and
+//   from a user linear view over a raw pointer, MutexGuard's shape) keeps
+//   no loan on the guard, so `g.unlock()` while `stash` lives is fine
+//   (no L008), also for the server's `Mutex(Slab(Q))` shape and in a
+//   `test` block.
+// expect-output:
+// copy 2
+// copy_if 2 0
+// copy_try 2
+// copy_of 3 2
+// copy_ct 2
+// guard 3
+// view 3
+// slab 6
+import std.collections.List
+import std.collections.Slab
+import std.heap
+import std.io
+import std.mem
+import std.str.fmt
+import std.sync.Mutex
+import std.testing
+
+fn copy(alloc: mem.Allocator, text: []u8) List(u8) {
+    match List(u8).from_slice(alloc, text) {
+        Ok(l) => l,
+        Err(_) => List(u8).init(alloc),
+    }
+}
+
+fn copy_if(alloc: mem.Allocator, text: []u8, keep: bool) List(u8) {
+    if keep {
+        match List(u8).from_slice(alloc, text) {
+            Ok(l) => l,
+            Err(_) => List(u8).init(alloc),
+        }
+    } else {
+        List(u8).init(alloc)
+    }
+}
+
+fn copy_try(alloc: mem.Allocator, text: []u8) mem.AllocError!List(u8) {
+    if text.len == 0 {
+        return Ok(List(u8).init(alloc))
+    }
+    let l = List(u8).from_slice(alloc, text)?
+    Ok(l)
+}
+
+fn copy_of(comptime T: type, alloc: mem.Allocator, xs: []T) List(T) {
+    match List(T).from_slice(alloc, xs) {
+        Ok(l) => l,
+        Err(_) => List(T).init(alloc),
+    }
+}
+
+fn copy_ct(comptime direct: bool, alloc: mem.Allocator, text: []u8) List(u8) {
+    comptime if direct {
+        copy(alloc, text)
+    } else {
+        var l = List(u8).init(alloc)
+        let _ = l.extend_from_slice(text)
+        l
+    }
+}
+
+fn from_guard(m: &Mutex(List(u8)), stash: &mut List(u8)) usize {
+    var g = m.lock()
+    let _ = stash.extend_from_slice(g.get().as_slice())
+    g.unlock()
+    stash.len()
+}
+
+const G = linear struct {
+    r: u32,
+    v: *mut List(u8),
+    pub fn get(self: &Self) &List(u8) { unsafe { &*self.v } }
+    pub fn done(self: Self) void { let G { r: _, v: _ } = self }
+}
+
+fn from_view(src: &mut List(u8), dst: &mut List(u8)) usize {
+    let g = G { r: 0, v: src as *mut List(u8) }
+    let _ = dst.extend_from_slice(g.get().as_slice())
+    g.done()
+    dst.len()
+}
+
+const Q = linear struct {
+    packets: List(List(u8)),
+    pub const DISPOSABLE: bool = true
+    pub fn deinit(self: Self) void {
+        let Q { packets } = self
+        packets.deinit()
+    }
+}
+
+fn from_slab(m: &Mutex(Slab(Q)), key: Slab(Q).Key, stash: &mut List(u8)) usize {
+    var g = m.lock()
+    match g.get().get(key) {
+        Some(q) => {
+            for p in q.packets.as_slice() {
+                let _ = stash.extend_from_slice(p.as_slice())
+            }
+        },
+        None => {},
+    }
+    g.unlock()
+    stash.len()
+}
+
+fn bytes(alloc: mem.Allocator, n: u8) List(u8) {
+    var l = List(u8).init(alloc)
+    var i: u8 = 0
+    while i < n {
+        let _ = l.push(i)
+        i = i +% 1
+    }
+    l
+}
+
+fn say(env: &Env, label: []u8, n: usize) void {
+    var so = env.stdout()
+    let _ = fmt("{} {}\n", label, n).write_to(dyn io.Writer(&mut so))
+}
+
+test "a copy outlives its source" {
+    var gpa = heap.Gpa.init(heap.page())?
+    let alloc = gpa.allocator()
+    var src = bytes(alloc, 4)
+    let c = copy(alloc, src.as_slice())
+    src.deinit()
+    let m = Mutex(List(u8)).init(bytes(alloc, 2))
+    var stash = List(u8).init(alloc)
+    let n = from_guard(&m, &mut stash)
+    let inner = m.into_inner()
+    inner.deinit()
+    let ok = c.len() == 4 and n == 2
+    stash.deinit()
+    c.deinit()
+    if not ok {
+        let _ = gpa.deinit()
+        return testing.expect(false)
+    }
+    testing.expect_no_leaks(gpa)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let alloc = env.allocator()
+
+    var src = bytes(alloc, 2)
+    let a = copy(alloc, src.as_slice())
+    let b = copy_if(alloc, src.as_slice(), true)
+    let b0 = copy_if(alloc, src.as_slice(), false)
+    let t = match copy_try(alloc, src.as_slice()) {
+        Ok(l) => l,
+        Err(_) => List(u8).init(alloc),
+    }
+    let d = copy_ct(false, alloc, src.as_slice())
+    let d1 = copy_ct(true, alloc, src.as_slice())
+    src.deinit()
+    say(&env, "copy", a.len())
+    var so0 = env.stdout()
+    let _ = fmt("copy_if {} {}\n", b.len(), b0.len()).write_to(dyn io.Writer(&mut so0))
+    say(&env, "copy_try", t.len())
+    a.deinit()
+    b.deinit()
+    b0.deinit()
+    t.deinit()
+
+    var wide = List(u32).init(alloc)
+    let _ = wide.push(7)
+    let _ = wide.push(8)
+    let _ = wide.push(9)
+    let w = copy_of(u32, alloc, wide.as_slice())
+    wide.deinit()
+    var narrow = bytes(alloc, 2)
+    let nc = copy_of(u8, alloc, narrow.as_slice())
+    narrow.deinit()
+    var so = env.stdout()
+    let _ = fmt("copy_of {} {}\n", w.len(), nc.len()).write_to(dyn io.Writer(&mut so))
+    w.deinit()
+    nc.deinit()
+    say(&env, "copy_ct", d.len() +% d1.len() -% 2)
+    d.deinit()
+    d1.deinit()
+
+    let m = Mutex(List(u8)).init(bytes(alloc, 3))
+    var stash = List(u8).init(alloc)
+    say(&env, "guard", from_guard(&m, &mut stash))
+    stash.deinit()
+    let inner = m.into_inner()
+    inner.deinit()
+
+    var vsrc = bytes(alloc, 3)
+    var vdst = List(u8).init(alloc)
+    say(&env, "view", from_view(&mut vsrc, &mut vdst))
+    vsrc.deinit()
+    vdst.deinit()
+
+    var ps = List(List(u8)).init(alloc)
+    let _ = ps.push(bytes(alloc, 3))
+    let _ = ps.push(bytes(alloc, 3))
+    var s = Slab(Q).init(alloc)
+    let key = match s.try_insert(Q { packets: ps }) {
+        Ok(k) => k,
+        Err((_, q)) => {
+            q.deinit()
+            s.deinit()
+            env.finish()
+            return Ok({})
+        },
+    }
+    let sm = Mutex(Slab(Q)).init(s)
+    var sstash = List(u8).init(alloc)
+    say(&env, "slab", from_slab(&sm, key, &mut sstash))
+    sstash.deinit()
+    let sinner = sm.into_inner()
+    sinner.deinit()
+    env.finish()
+    Ok({})
+}

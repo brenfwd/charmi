@@ -1,0 +1,623 @@
+// mc.world: the flat world and its chunks (decisions D-414).
+//
+// * A chunk is 24 sections of 16 x 16 x 16 block states (y -64 .. 319).  A
+//   section is a linear `SectionStore`: `Uniform(state)` for a section of
+//   one state (all air above the ground) or `Full(Box([4096]u16))`, made
+//   when a block of another state is set and freed on every path (back to
+//   `Uniform(air)` when its last non-air block goes).
+// * Chunks live in a `Map(u64, Chunk)` keyed by the packed (x, z)
+//   (`chunk_key`), made on first use: bedrock at y -64, dirt at -63 and
+//   -62, a grass block at -61, biome plains everywhere.
+// * `encode_chunk` writes Chunk Data and Update Light: the MOTION_BLOCKING
+//   heightmap (37 longs of 9 bits) as network NBT; per section the block
+//   count and two paletted containers -- blocks single-valued (0 bits),
+//   indirect (4 .. 8 bits) or direct (15 bits), entries never spanning
+//   longs; biomes single-valued -- no block entities; full sky light in
+//   all 26 light sections and no block light.  About 53 KB per chunk
+//   before compression, nearly all of it the light arrays.
+package mc
+
+import mc.nbt
+import mc.proto.codec
+import mc.proto.packets.play.ChunkData
+import mc.proto.packets.play.LightArray
+import mc.proto.packets.play.NoBlockEntity
+import mc.proto.types.NbtBytes
+import mc.proto.types.Prefixed
+import mc.proto.types.ProtoError
+import mc.proto.writer.ListSink
+import mc.proto.writer.Sink
+import mc.version
+import std.collections.List
+import std.collections.Map
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.mem.Box
+
+/// Block states in a section.
+pub const SECTION_VOLUME: usize = 4096
+
+/// A section's block states.
+pub const SectionStore = linear enum {
+    /// Every block has this state.
+    Uniform(u16),
+    /// One state per block, index `(y * 16 + z) * 16 + x`.
+    Full(Box([4096]u16)),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            SectionStore.Uniform(_) => {},
+            SectionStore.Full(b) => b.deinit(),
+        }
+    }
+}
+
+/// The index of a block in its section (all three coordinates 0..15).
+pub fn block_index(x: Range(u32, 0, 16), y: Range(u32, 0, 16), z: Range(u32, 0, 16)) Range(
+    usize,
+    0,
+    4096,
+) {
+    let i = (y as usize) * 256 + (z as usize) * 16 + (x as usize)
+    i
+}
+
+/// A chunk column: `version.SECTIONS` sections, bottom up.
+pub const Chunk = linear struct {
+    sections: List(SectionStore),
+
+    pub const DISPOSABLE: bool = true
+
+    /// The flat world's chunk.
+    pub fn flat(alloc: Allocator) AllocError!Chunk {
+        var secs = List(SectionStore).init(alloc)
+        errdefer secs.deinit()
+        secs.reserve(version.SECTIONS)?
+        var ground: [4096]u16 = [0u16] ** 4096
+        for i in 0usize..256usize { ground[i] = version.STATE_BEDROCK }
+        for i in 256usize..768usize { ground[i] = version.STATE_DIRT }
+        for i in 768usize..1024usize { ground[i] = version.STATE_GRASS_BLOCK }
+        let b = Box([4096]u16).new(alloc, ground)?
+        match secs.try_push(SectionStore.Full(b)) {
+            Ok(_) => {},
+            Err((e, back)) => {
+                back.deinit()
+                return Err(e)
+            },
+        }
+        var k: usize = 1
+        while k < version.SECTIONS {
+            match secs.try_push(SectionStore.Uniform(version.STATE_AIR)) {
+                Ok(_) => {},
+                Err((e, back)) => {
+                    back.deinit()
+                    return Err(e)
+                },
+            }
+            k = k +% 1
+        }
+        Ok(Chunk { sections: secs })
+    }
+
+    /// The state at chunk-local (x, z) and world y (air outside the world).
+    pub fn get(self: &Self, x: Range(u32, 0, 16), y: i32, z: Range(u32, 0, 16)) u16 {
+        let (si, ly) = section_of(y) ?? return version.STATE_AIR
+        let s = self.sections.get(si) ?? return version.STATE_AIR
+        match s {
+            SectionStore.Uniform(v) => *v,
+            SectionStore.Full(b) => b.get()[block_index(x, ly, z)],
+        }
+    }
+
+    /// Sets the state at chunk-local (x, z) and world y; true if it
+    /// changed.  A uniform section becomes a full one (`OutOfMemory` leaves
+    /// the chunk as it was); a full section left with no non-air block
+    /// becomes uniform air again.
+    pub fn set(
+        self: &mut Self,
+        x: Range(u32, 0, 16),
+        y: i32,
+        z: Range(u32, 0, 16),
+        state: u16,
+    ) AllocError!bool {
+        let (si, ly) = section_of(y) ?? return Ok(false)
+        let i = block_index(x, ly, z)
+        let alloc = self.sections.alloc
+        let s = self.sections.get_mut(si) ?? return Ok(false)
+        let uniform: ?u16 = match s {
+            SectionStore.Uniform(v) => Some(*v),
+            SectionStore.Full(_) => None,
+        }
+        match uniform {
+            Some(v) => {
+                if v == state { return Ok(false) }
+                var all: [4096]u16 = [v] ** 4096
+                all[i] = state
+                let b = Box([4096]u16).new(alloc, all)?
+                let old = mem.replace(SectionStore, s, SectionStore.Full(b))
+                old.deinit()
+                Ok(true)
+            },
+            None => {
+                var changed = false
+                var empty = false
+                match s {
+                    SectionStore.Full(b) => {
+                        let cells = b.get_mut()
+                        if cells[i] != state {
+                            cells[i] = state
+                            changed = true
+                        }
+                        if changed and state == version.STATE_AIR { empty = all_air(b.get()) }
+                    },
+                    SectionStore.Uniform(_) => {},
+                }
+                if empty {
+                    let old = mem.replace(SectionStore, s, SectionStore.Uniform(version.STATE_AIR))
+                    old.deinit()
+                }
+                Ok(changed)
+            },
+        }
+    }
+
+    /// The top non-air block of the column (x, z) as a heightmap value:
+    /// its y - `MIN_Y` + 1 (0 for an empty column).
+    pub fn height(self: &Self, x: Range(u32, 0, 16), z: Range(u32, 0, 16)) u32 {
+        var si = self.sections.len()
+        while si > 0 {
+            si = si - 1
+            let base = si.truncate(u32) *% 16
+            let s = self.sections.get(si) ?? continue
+            match s {
+                SectionStore.Uniform(v) => {
+                    if *v != version.STATE_AIR { return base +% 16 }
+                },
+                SectionStore.Full(b) => {
+                    let cells = b.get()
+                    var ly: u32 = 16
+                    while ly > 0 {
+                        ly = ly - 1
+                        let y16: Range(u32, 0, 16) = if ly < 16 { ly } else { 0 }
+                        if cells[block_index(x, y16, z)] != version.STATE_AIR {
+                            return base +% ly +% 1
+                        }
+                    }
+                },
+            }
+        }
+        0
+    }
+
+    pub fn deinit(self: Self) void {
+        let Chunk { sections } = self
+        sections.deinit()
+    }
+}
+
+// The section and section-local y of world y (None outside the world).
+fn section_of(y: i32) ?(usize, Range(u32, 0, 16)) {
+    if y < version.MIN_Y or y >= version.MIN_Y + version.HEIGHT { return None }
+    let rel = (y - version.MIN_Y).bit_cast(u32)
+    let s = (rel >> 4) as usize
+    let ly: Range(u32, 0, 16) = rel & 15
+    Some((s, ly))
+}
+
+fn all_air(cells: &[4096]u16) bool {
+    for v in cells {
+        if v != version.STATE_AIR { return false }
+    }
+    true
+}
+
+/// The key of chunk (x, z) in the world's map.
+pub fn chunk_key(x: i32, z: i32) u64 { ((x.bit_cast(u32) as u64) << 32) | (z.bit_cast(u32) as u64) }
+
+/// The chunk x of a key.
+pub fn key_x(k: u64) i32 { (k >> 32).truncate(u32).bit_cast(i32) }
+
+/// The chunk z of a key.
+pub fn key_z(k: u64) i32 { k.truncate(u32).bit_cast(i32) }
+
+/// The chunk coordinate of a block coordinate.
+pub fn chunk_of(v: i32) i32 { v >> 4 }
+
+/// The chunk-local coordinate (0..15) of a block coordinate.
+pub fn local_of(v: i32) Range(u32, 0, 16) {
+    let l: Range(u32, 0, 16) = v.bit_cast(u32) & 15
+    l
+}
+
+/// A sky light section: every value 15.
+const FULL_LIGHT: [2048]u8 = [255u8] ** 2048
+/// The light sections, one bit each (26).
+const LIGHT_MASK: i64 = 0x3FFFFFF
+
+/// The world: the chunks made so far.
+pub const World = linear struct {
+    chunks: Map(u64, Chunk),
+    pub alloc: Allocator,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn init(alloc: Allocator) World {
+        World { chunks: Map(u64, Chunk).init(alloc), alloc: alloc }
+    }
+
+    /// The number of chunks made.
+    pub fn len(self: &Self) usize { self.chunks.len() }
+
+    /// Makes chunk (x, z) if it does not exist yet.
+    pub fn ensure(self: &mut Self, x: i32, z: i32) AllocError!void {
+        let k = chunk_key(x, z)
+        if self.chunks.contains(&k) { return Ok({}) }
+        let c = Chunk.flat(self.alloc)?
+        match self.chunks.try_insert(k, c) {
+            Ok(Some((_, old))) => old.deinit(),
+            Ok(None) => {},
+            Err((e, _, back)) => {
+                back.deinit()
+                return Err(e)
+            },
+        }
+        Ok({})
+    }
+
+    /// The state at a world position (made on first use; air outside).
+    pub fn get_block(self: &mut Self, x: i32, y: i32, z: i32) AllocError!u16 {
+        self.ensure(chunk_of(x), chunk_of(z))?
+        let k = chunk_key(chunk_of(x), chunk_of(z))
+        match self.chunks.get(&k) {
+            Some(c) => Ok(c.get(local_of(x), y, local_of(z))),
+            None => Ok(version.STATE_AIR),
+        }
+    }
+
+    /// Sets the state at a world position; true if it changed.
+    pub fn set_block(self: &mut Self, x: i32, y: i32, z: i32, state: u16) AllocError!bool {
+        self.ensure(chunk_of(x), chunk_of(z))?
+        let k = chunk_key(chunk_of(x), chunk_of(z))
+        match self.chunks.get_mut(&k) {
+            Some(c) => c.set(local_of(x), y, local_of(z), state),
+            None => Ok(false),
+        }
+    }
+
+    /// Appends the payload (ID and fields) of Chunk Data and Update Light
+    /// for chunk (x, z) to `out`.
+    pub fn encode_chunk(self: &mut Self, x: i32, z: i32, out: &mut List(u8)) ProtoError!void {
+        match self.ensure(x, z) {
+            Ok(_) => {},
+            Err(_) => return Err(ProtoError.OutOfMemory),
+        }
+        let k = chunk_key(x, z)
+        let c = self.chunks.get(&k) ?? return Err(ProtoError.OutOfMemory)
+        var heights = List(u8).init(self.alloc)
+        var data = List(u8).init(self.alloc)
+        let r = encode_with(c, x, z, &mut heights, &mut data, out)
+        heights.deinit()
+        data.deinit()
+        r
+    }
+
+    pub fn deinit(self: Self) void {
+        let World { chunks, alloc: _ } = self
+        chunks.deinit()
+    }
+}
+
+fn encode_with(
+    c: &Chunk,
+    x: i32,
+    z: i32,
+    heights: &mut List(u8),
+    data: &mut List(u8),
+    out: &mut List(u8),
+) ProtoError!void {
+    heightmap(c, heights)?
+    var ds = ListSink.of(data)
+    var si: usize = 0
+    while si < c.sections.len() {
+        let s = c.sections.get(si) ?? return Err(ProtoError.OutOfRange)
+        put_section(s, &mut ds)?
+        si = si +% 1
+    }
+    let lights: [26]LightArray = [LightArray { data: Prefixed(u8, 2048).of(&FULL_LIGHT) }] ** 26
+    let mask: [1]i64 = [LIGHT_MASK]
+    let none: [0]i64 = []
+    let no_light: [0]LightArray = []
+    let no_entity: [0]NoBlockEntity = []
+    let p = ChunkData {
+        x: x,
+        z: z,
+        heightmaps: NbtBytes { bytes: heights.as_slice() },
+        data: Prefixed(u8, 2097151).of(data.as_slice()),
+        block_entities: Prefixed(NoBlockEntity, 0).of(&no_entity),
+        sky_mask: Prefixed(i64, 1).of(&mask),
+        block_mask: Prefixed(i64, 1).of(&none),
+        empty_sky_mask: Prefixed(i64, 1).of(&none),
+        empty_block_mask: Prefixed(i64, 1).of(&mask),
+        sky_light: Prefixed(LightArray, 26).of(&lights),
+        block_light: Prefixed(LightArray, 26).of(&no_light),
+    }
+    var s = ListSink.of(out)
+    codec.encode_packet(ChunkData, &p, ListSink, &mut s)
+}
+
+/// The MOTION_BLOCKING heightmap as network NBT: 256 values of 9 bits,
+/// 7 to a long (no value spans two longs), 37 longs.
+pub fn heightmap(c: &Chunk, out: &mut List(u8)) ProtoError!void {
+    var longs: [37]i64 = [0i64] ** 37
+    for zz in 0u32..16u32 {
+        for xx in 0u32..16u32 {
+            let h = (c.height(xx, zz) & 511) as u64
+            let i = (zz as usize) * 16 + (xx as usize)
+            let word = i / 7
+            let shift: Range(u32, 0, 64) = ((i % 7) * 9).truncate(u32)
+            if word < 37 { longs[word] = longs[word] | (h << shift).bit_cast(i64) }
+        }
+    }
+    var w = nbt.Writer.new(out)
+    w.begin_compound("", false)?
+    w.long_array("MOTION_BLOCKING", &longs)?
+    w.end_compound()?
+    w.finish()
+}
+
+/// One section: its non-air block count, the block states' paletted
+/// container and the biomes' (single-valued plains).
+pub fn put_section(s: &SectionStore, w: &mut ListSink) ProtoError!void {
+    match s {
+        SectionStore.Uniform(v) => {
+            let count: i16 = if *v == version.STATE_AIR { 0 } else { 4096 }
+            Sink.put_i16(w, count)?
+            put_single(w, *v as i32)?
+        },
+        SectionStore.Full(b) => put_full(b.get(), w)?,
+    }
+    put_single(w, version.BIOME_PLAINS)
+}
+
+// A single-valued paletted container: 0 bits, the value, no data.
+fn put_single(w: &mut ListSink, v: i32) ProtoError!void {
+    Sink.put_u8(w, 0)?
+    Sink.put_varint(w, v)?
+    Sink.put_varint(w, 0)
+}
+
+// The block count and the indirect (at most 256 states) or direct
+// container of a full section.
+fn put_full(cells: &[4096]u16, w: &mut ListSink) ProtoError!void {
+    var palette: [256]u16 = [0u16] ** 256
+    var n: usize = 0
+    var direct = false
+    var index: [4096]u8 = [0u8] ** 4096
+    var count: i16 = 0
+    for i in 0usize..4096usize {
+        let v = cells[i]
+        if v != version.STATE_AIR and count < 4096 { count = count + 1 }
+        if direct { continue }
+        var found = false
+        var k: usize = 0
+        while k < n and k < 256 {
+            if palette[k] == v {
+                index[i] = k.truncate(u8)
+                found = true
+                break
+            }
+            k = k +% 1
+        }
+        if not found {
+            if n < 256 {
+                palette[n] = v
+                index[i] = n.truncate(u8)
+                n = n +% 1
+            } else {
+                direct = true
+            }
+        }
+    }
+    Sink.put_i16(w, count)?
+    let bits: u8 = if direct {
+        version.DIRECT_BITS
+    } else {
+        let b = version.bits_for((n -% 1).truncate(u32))
+        if b < 4 { 4 } else { b }
+    }
+    Sink.put_u8(w, bits)?
+    if not direct {
+        Sink.put_len(w, n)?
+        var k: usize = 0
+        while k < n and k < 256 {
+            Sink.put_varint(w, palette[k] as i32)?
+            k = k +% 1
+        }
+    }
+    put_packed(cells, &index, direct, bits, w)
+}
+
+/// The data array of a container of `bits` per entry: `64 / bits` entries
+/// to a long, low bits first, none spanning two longs.
+fn put_packed(
+    cells: &[4096]u16,
+    index: &[4096]u8,
+    direct: bool,
+    bits: u8,
+    w: &mut ListSink,
+) ProtoError!void {
+    let b: Range(u32, 1, 16) = if bits >= 1 and bits <= 15 { bits as u32 } else { 15 }
+    let per = 64 / b
+    let longs = (4096 + per - 1) / per
+    Sink.put_len(w, longs as usize)?
+    var i: usize = 0
+    var l: u32 = 0
+    while l < longs {
+        var word: u64 = 0
+        var j: u32 = 0
+        while j < per {
+            if i < 4096 {
+                let v: u64 = if direct { cells[i] as u64 } else { index[i] as u64 }
+                let sh = j *% b
+                let shift: Range(u32, 0, 64) = if sh < 64 { sh } else { 0 }
+                word = word | (v << shift)
+            }
+            i = i +% 1
+            j = j +% 1
+        }
+        Sink.put_u64(w, word)?
+        l = l +% 1
+    }
+    Ok({})
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import mc.proto.reader.Reader
+import std.testing
+
+test "the flat chunk's layers and a set block" (alloc: Allocator) {
+    var c = Chunk.flat(alloc)?
+    errdefer c.deinit()
+    testing.expect_eq(u16, version.STATE_BEDROCK, c.get(3, -64, 4))?
+    testing.expect_eq(u16, version.STATE_DIRT, c.get(3, -62, 4))?
+    testing.expect_eq(u16, version.STATE_GRASS_BLOCK, c.get(3, -61, 4))?
+    testing.expect_eq(u16, version.STATE_AIR, c.get(3, -60, 4))?
+    testing.expect_eq(u16, version.STATE_AIR, c.get(3, 400, 4))?
+    testing.expect_eq(u32, 4, c.height(0, 0))?
+    // a block in a uniform section makes it full; removing it makes it uniform again
+    testing.expect(c.set(1, 100, 2, version.STATE_STONE)?)?
+    testing.expect(not c.set(1, 100, 2, version.STATE_STONE)?)?
+    testing.expect_eq(u16, version.STATE_STONE, c.get(1, 100, 2))?
+    testing.expect_eq(u32, 165, c.height(1, 2))?
+    testing.expect(c.set(1, 100, 2, version.STATE_AIR)?)?
+    let uniform = match c.sections.get(10) {
+        Some(s) => match s {
+            SectionStore.Uniform(_) => true,
+            SectionStore.Full(_) => false,
+        },
+        None => false,
+    }
+    testing.expect(uniform)?
+    testing.expect(not c.set(0, -65, 0, version.STATE_STONE)?)?
+    c.deinit()
+}
+
+test "chunk keys pack negative coordinates" {
+    let k = chunk_key(-3, 7)
+    testing.expect(key_x(k) == -3 and key_z(k) == 7)?
+    testing.expect(
+        chunk_of(-1) == -1 and chunk_of(-16) == -1 and chunk_of(-17) == -2 and chunk_of(15) == 0,
+    )?
+    testing.expect(local_of(-1) == 15 and local_of(16) == 0)?
+}
+
+// Reads one paletted container of blocks; (bits, palette length, longs).
+fn read_container(r: &mut Reader) ProtoError!(u8, usize, usize) {
+    let bits = r.read_u8()?
+    var pal: usize = 0
+    if bits == 0 {
+        let _ = r.read_varint()?
+        pal = 1
+    } else if bits <= 8 {
+        pal = r.read_len(256, ProtoError.TooLarge)?
+        var k: usize = 0
+        while k < pal {
+            let _ = r.read_varint()?
+            k = k +% 1
+        }
+    }
+    let longs = r.read_len(4096, ProtoError.TooLarge)?
+    let _ = r.read_bytes(longs *% 8)?
+    Ok((bits, pal, longs))
+}
+
+test "a chunk's sections: indirect at 4 bits, single-valued, direct at 15" (alloc: Allocator) {
+    var world = World.init(alloc)
+    errdefer world.deinit()
+    // 300 different states in section 23 make it direct
+    var i: i32 = 0
+    while i < 300 {
+        let st = (i +% 1).truncate(u16)
+        let _ = world.set_block(i % 16, 300 + i / 256, (i / 16) % 16, st)?
+        i += 1
+    }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    world.encode_chunk(0, 0, &mut out)?
+    var r = Reader.of(out.as_slice())
+    let id = r.read_varint()?
+    testing.expect_eq(i32, ChunkData.ID, id)?
+    testing.expect(r.read_i32()? == 0 and r.read_i32()? == 0)?
+    let (doc, used) = nbt.parse(
+        alloc,
+        out.as_slice().slice(r.position(), out.len()) ?? "",
+        nbt.Form.Network,
+    )?
+    doc.deinit()
+    let _ = r.read_bytes(used)?
+    let n = r.read_len(2097151, ProtoError.TooLarge)?
+    var sec = Reader.of(r.read_bytes(n)?)
+    let c0 = sec.read_i16()?
+    let (b0, p0, l0) = read_container(&mut sec)?
+    testing.expect(c0 == 1024 and b0 == 4 and p0 == 4 and l0 == 256)?
+    let _ = read_container(&mut sec)?
+    var k: usize = 1
+    var direct_seen = false
+    while k < 24 {
+        let cnt = sec.read_i16()?
+        let (bits, _, longs) = read_container(&mut sec)?
+        if k == 22 {
+            testing.expect(cnt == 300 and bits == 15 and longs == 1024)?
+            direct_seen = true
+        } else {
+            testing.expect(cnt == 0 and bits == 0 and longs == 0)?
+        }
+        let (bb, _, _) = read_container(&mut sec)?
+        testing.expect(bb == 0)?
+        k = k +% 1
+    }
+    sec.finish()?
+    testing.expect(direct_seen)?
+    out.deinit()
+    world.deinit()
+}
+
+test "the heightmap holds 37 longs" (alloc: Allocator) {
+    let c = Chunk.flat(alloc)?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    let r = heightmap(&c, &mut out)
+    c.deinit()
+    r?
+    // compound, end of name 0 0, long array tag, name, count 37
+    let (doc, used) = nbt.parse(alloc, out.as_slice(), nbt.Form.Network)?
+    let whole = used == out.len()
+    let found = match doc.get(0, "MOTION_BLOCKING") {
+        Some(i) => match doc.node(i) {
+            Some(n) => n.count == 37,
+            None => false,
+        },
+        None => false,
+    }
+    doc.deinit()
+    testing.expect(whole and found)?
+    // the first long: 7 values of 4 (y -61 + 64 + 1... = 4)
+    let b = out.as_slice()
+    var first: u64 = 0
+    var j: usize = 0
+    let start = b.len -% 1 -% 37 *% 8
+    while j < 8 {
+        first = (first << 8) | (*(b.get(start +% j) ?? &0) as u64)
+        j += 1
+    }
+    testing.expect_eq(
+        u64,
+        4 | (4 << 9) | (4 << 18) | (4 << 27) | (4 << 36) | (4 << 45) | (4 << 54),
+        first,
+    )?
+    out.deinit()
+}

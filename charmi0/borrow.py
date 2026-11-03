@@ -463,9 +463,24 @@ def can_point_into(holder: T.Type, place_ty: T.Type, raw: bool = False, store: b
     pointees: list[T.Type] = []
     ref_pointees(holder, pointees, set(), raw, store)
     for pt in pointees:
-        if has_component(place_ty, pt, set()) or has_component(pt, place_ty, set()):
+        if has_component(place_ty, pt, set()) or encloses(pt, place_ty):
             return True
     return False
+
+
+def encloses(pointee: T.Type, memory: T.Type) -> bool:
+    """True if a reference to ``pointee`` may point to an object that
+    contains memory of type ``memory`` (the reverse direction of the
+    overlap tests: `&a` against a loan on `a.x`).  An allocator object --
+    the erased pointee of a sealed view (an ``Allocator``'s ``dyn
+    &RawAllocator``, D-232) -- never does: a view of one is made only from a
+    reference to the whole object (``x.allocator()``), never from a
+    reference into its parts, so a `[]u8` cannot become an ``Allocator``
+    even though a ``PageAllocator`` holds a ``u8`` (phase 6.1b review,
+    decisions D-419)."""
+    if isinstance(pointee, T.ErasedType) and sealed_iface(pointee.iface):
+        return False
+    return has_component(pointee, memory, set())
 
 
 def types_overlap(pointees: list[T.Type], memory: list[T.Type]) -> bool:
@@ -474,7 +489,7 @@ def types_overlap(pointees: list[T.Type], memory: list[T.Type]) -> bool:
     round (as ``can_point_into``)."""
     for pt in pointees:
         for mt in memory:
-            if has_component(mt, pt, set()) or has_component(pt, mt, set()):
+            if has_component(mt, pt, set()) or encloses(pt, mt):
                 return True
     return False
 
@@ -883,7 +898,7 @@ class _FnChecker:
         found = self.compat_memo.get(key)
         if found is not None:
             return found
-        r = has_component(memory, pointee, set()) or has_component(pointee, memory, set())
+        r = has_component(memory, pointee, set()) or encloses(pointee, memory)
         self.compat_memo[key] = r
         return r
 

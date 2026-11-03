@@ -1,28 +1,35 @@
-// A Minecraft Java Edition 1.21.1 server (spec 11 Phase 6.1; slice 6.1a:
-// the protocol layer, the server list ping and login).  See README.md.
+// A Minecraft Java Edition 1.21.1 server (spec 11 Phase 6.1; slices 6.1a
+// and 6.1b: the protocol layer, status, login, configuration, play in a
+// flat world, multiplayer).  See README.md.
 //
 //   cd examples/minecraft && uv run charmi0 run -O2 -- --port 25565
 //
-// Threads (decisions D-401): `main` binds the listener, then a
-// `thread.Scope` runs the console thread (reads stdin line by line; epoll
-// rejects a file stdin, so it gets a thread of its own) and the net thread
-// (a `fiber.Scheduler` with an acceptor, a router and one fiber per
-// connection).  `stop` or the end of stdin stops the server: every
+// Threads (decisions D-401, D-415): `main` binds the listener and makes the
+// channels, then a `thread.Scope` runs the console thread (reads stdin
+// line by line; epoll rejects a file stdin, so it gets a thread of its
+// own), the net thread (a `fiber.Scheduler` with an acceptor, a router and
+// one fiber per connection) and the tick thread (the world and the
+// players, 20 ticks a second).  `stop` or the end of stdin goes to the
+// tick thread, which kicks everyone and stops the net thread; every
 // connection is disconnected, every fiber and thread joined, then the
 // counters are printed last.  A fatal net error exits 1 without joining
-// the console thread, which may be blocked in `read`.
+// the console and tick threads (the console may be blocked in `read`).
 //
 // Options:  --port 25565 (0: any; `listening on HOST:PORT` is printed
 // first either way), --bind 0.0.0.0, --motd "A Charmi server",
 // --max-players 20, --compression-threshold 256 (-1: off),
 // --login-timeout-ms 30000, --online (RSA, AES-128-CFB8 and the session
-// server through `curl`), --session-url https://sessionserver.mojang.com.
+// server through `curl`), --session-url https://sessionserver.mojang.com,
+// --view-distance 8 (2..32), --keepalive-ms 10000.
 
 import mc.auth.session
+import mc.game.tick
 import mc.net.conn.Counters
+import mc.net.msg
+import mc.net.msg.ToNet
+import mc.net.msg.ToTick
 import mc.net.server
 import mc.net.server.Config
-import mc.net.server.ToNet
 import std.fiber.Inbox
 import std.fiber.InboxSender
 import std.io
@@ -34,11 +41,14 @@ import std.str.String
 import std.str.fmt
 import std.str.parse
 import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Sender
 import std.thread
 
 const CONSOLE_STACK: usize = 65536
 const NET_STACK: usize = 262144
-const INBOX_CAP: usize = 64
+/// The tick thread's stack (it builds 8 KiB sections on it).
+const TICK_STACK: usize = 1048576
 // The longest `--motd`: escaped as `\u00XX` (6 bytes each) it still leaves
 // the status JSON far below 32,767 characters.
 const MAX_MOTD: usize = 1024
@@ -46,7 +56,7 @@ const MAX_MOTD: usize = 1024
 fn usage(env: &Env, why: []u8) never {
     var e = env.stderr()
     let _ = fmt(
-        "error: {}\nusage: minecraft [--port N] [--bind ADDR] [--motd TEXT] [--max-players N] [--compression-threshold N] [--login-timeout-ms N] [--online] [--session-url URL]\n",
+        "error: {}\nusage: minecraft [--port N] [--bind ADDR] [--motd TEXT] [--max-players N] [--compression-threshold N] [--login-timeout-ms N] [--online] [--session-url URL] [--view-distance N] [--keepalive-ms N]\n",
         why,
     ).write_to(dyn io.Writer(&mut e))
     process.exit(2)
@@ -62,6 +72,8 @@ fn parse_args(env: &Env) Config {
         login_timeout_ms: 30000,
         online: false,
         session_url: session.DEFAULT_URL,
+        view_distance: 8,
+        keepalive_ms: 10000,
     }
     var args = env.args()
     let _ = args.next()
@@ -99,6 +111,15 @@ fn parse_args(env: &Env) Config {
             cfg.login_timeout_ms = parse.parse_uint(v, 10) ?? usage(env, "bad --login-timeout-ms")
         } else if mem_eq(a, "--session-url") {
             cfg.session_url = v
+        } else if mem_eq(a, "--view-distance") {
+            let d = parse.parse_uint(v, 10) ?? usage(env, "bad --view-distance")
+            if d < 2 or d > 32 { usage(env, "--view-distance must be 2..32") }
+            let b = u8.try_from(d) ?? usage(env, "bad --view-distance")
+            cfg.view_distance = if b >= 2 and b <= 32 { b } else { 8 }
+        } else if mem_eq(a, "--keepalive-ms") {
+            let k = parse.parse_uint(v, 10) ?? usage(env, "bad --keepalive-ms")
+            if k == 0 { usage(env, "bad --keepalive-ms") }
+            cfg.keepalive_ms = k
         } else {
             usage(env, "unknown option")
         }
@@ -114,7 +135,9 @@ fn takes_value(a: []u8) bool {
         mem_eq(a, "--max-players") or
         mem_eq(a, "--compression-threshold") or
         mem_eq(a, "--login-timeout-ms") or
-        mem_eq(a, "--session-url")
+        mem_eq(a, "--session-url") or
+        mem_eq(a, "--view-distance") or
+        mem_eq(a, "--keepalive-ms")
 }
 
 fn mem_eq(a: []u8, b: []u8) bool {
@@ -126,8 +149,8 @@ fn mem_eq(a: []u8, b: []u8) bool {
 }
 
 // The console: each line to the net thread; `stop` and the end of the
-// input end it.
-fn console(env: &Env, tx: InboxSender(ToNet)) void {
+// input go to the tick thread as `Stop` and end it.
+fn console(env: &Env, tx: InboxSender(ToNet), tick: Sender(ToTick)) void {
     var input = env.stdin()
     var line = String.new(env.allocator())
     var buf: [512]u8 = [0u8] ** 512
@@ -147,22 +170,39 @@ fn console(env: &Env, tx: InboxSender(ToNet)) void {
                 continue
             }
             let is_stop = mem_eq(trim(line.as_bytes()), "stop")
+            if is_stop {
+                let out = env.stdout()
+                let _ = out.print("Stopping the server\n")
+                line.deinit()
+                send_stop(&tick)
+                return
+            }
             let next = String.new(env.allocator())
             let full = mem.replace(String, &mut line, next)
             match tx.send(ToNet.Line(full)) {
                 Ok(_) => {},
                 Err((_, m)) => m.deinit(),
             }
-            if is_stop {
-                line.deinit()
-                return
-            }
         }
     }
     line.deinit()
-    match tx.send(ToNet.Eof) {
+    send_stop(&tick)
+}
+
+fn send_stop(tick: &Sender(ToTick)) void {
+    match tick.send(ToTick.Stop) {
         Ok(_) => {},
         Err((_, m)) => m.deinit(),
+    }
+}
+
+// What crosses to the net thread must be `Send` (decisions D-415).
+comptime {
+    comptime if not ToNet.send {
+        @compile_error("main: ToNet must be Send: it crosses to the net thread")
+    }
+    comptime if not ToTick.send {
+        @compile_error("main: ToTick must be Send: it crosses to the tick thread")
     }
 }
 
@@ -188,7 +228,7 @@ pub fn main(env: Env) !void {
         Ok(a) => { let _ = fmt("listening on {}\n", a).write_to(dyn io.Writer(&mut out)) },
         Err(_) => {},
     }
-    var inbox = match Inbox(ToNet).init(env.allocator(), INBOX_CAP) {
+    var inbox = match Inbox(ToNet).init(env.allocator(), msg.CHANNEL_CAP) {
         Ok(i) => i,
         Err(e) => {
             listener.close()
@@ -196,9 +236,25 @@ pub fn main(env: Env) !void {
         },
     }
     errdefer inbox.deinit()
+    var ticks = match Channel(ToTick).init(env.allocator(), msg.CHANNEL_CAP) {
+        Ok(c) => c,
+        Err(e) => {
+            listener.close()
+            return Err(e)
+        },
+    }
+    errdefer ticks.deinit()
     let rx = match inbox.receiver() {
         Some(r) => r,
         None => {
+            listener.close()
+            return Err(error.NoReceiver)
+        },
+    }
+    let trx = match ticks.receiver() {
+        Some(r) => r,
+        None => {
+            rx.close()
             listener.close()
             return Err(error.NoReceiver)
         },
@@ -210,8 +266,9 @@ pub fn main(env: Env) !void {
     let counters = Counters { opened: &opened, disconnected: &disconnected }
     var sc = thread.Scope.init(env.allocator())
     let tx = inbox.sender()
+    let ttx = ticks.sender()
     let e = &env
-    let console_h = sc.spawn(CONSOLE_STACK, fn |e, tx| () void { console(e, tx) })
+    let console_h = sc.spawn(CONSOLE_STACK, fn |e, tx, ttx| () void { console(e, tx, ttx) })
     let c = &cfg
     let st = &stop
     let on = &online
@@ -224,8 +281,17 @@ pub fn main(env: Env) !void {
         st,
         counters,
         on,
+        ttx,
     | () server.NetError!void {
-        server.run(e, c, listener, rx, tx, st, counters, on)
+        server.run(e, c, listener, rx, tx, st, counters, on, ttx)
+    })
+    let settings = tick.Settings {
+        view_distance: cfg.view_distance,
+        keepalive_ms: cfg.keepalive_ms,
+        max_players: cfg.max_players,
+    }
+    let tick_h = sc.spawn(TICK_STACK, fn |e, settings, trx, tx| () tick.Stats {
+        tick.run(e.allocator(), e.clock(), e.random(), settings, trx, tx)
     })
     let r = match net_h {
         Ok(h) => h.join(),
@@ -248,16 +314,35 @@ pub fn main(env: Env) !void {
             process.exit(1)
         },
     }
+    let stats = match tick_h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
     match console_h {
         Ok(h) => h.join(),
         Err(_) => {},
     }
     sc.close()
     inbox.deinit()
+    // Messages still queued (a fiber's `Left` after the tick thread
+    // stopped) are dropped with their payloads.
+    ticks.deinit()
     stop.deinit()
     online.deinit()
     let no = opened.into_inner()
     let nd = disconnected.into_inner()
+    fmt(
+        "ticks: {} (overruns {}, batches handed back {}), players joined {}, broadcasts {} ({} copies)\n",
+        stats.ticks,
+        stats.overruns,
+        stats.handed_back,
+        stats.joined,
+        stats.broadcasts,
+        stats.copies,
+    ).write_to(dyn io.Writer(&mut out))?
     fmt("connections: opened {}, disconnected {}\n", no, nd).write_to(dyn io.Writer(&mut out))?
     env.finish()
     Ok({})

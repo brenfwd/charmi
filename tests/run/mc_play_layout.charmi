@@ -1,0 +1,448 @@
+// Phase 6.1b's message layout in miniature (decisions D-415, D-416): main
+// makes a bounded `Channel` of linear messages (`ToTick`, owned `List(u8)`
+// payloads) and an `Inbox` for the net thread; a `thread.Scope` runs a slow
+// tick thread (`recv_timeout`) and a net thread whose fibers send with
+// `fiber.send` -- a full channel parks only the sending fiber while
+// another keeps running -- and whose router appends the tick thread's
+// batches to per-connection queues in a `Slab` behind a `Mutex` (a stale
+// key finds `None` and frees its bytes).  The tick thread sends each batch
+// with `try_send`; a full inbox hands it back and it is merged into the
+// next one.  At shutdown the messages still queued are drained, so every
+// linear payload is consumed on every path.  A generic sender and an
+// untaken `comptime if` ride along.
+// expect-output:
+// tick: 40 packets, 4000 bytes, 1 joined, 1 left, stop
+// fiber parked in fiber.send while another ran: true
+// router: 2 batches, 2 delivered, 1 stale, batches merged: true
+// after Stop: 3 sent, 3 consumed (handed back or drained)
+import std.collections.List
+import std.collections.Slab
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.InboxReceiver
+import std.fiber.InboxSender
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.mem
+import std.str.fmt
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.Receiver
+import std.sync.RecvError
+import std.sync.Sender
+import std.thread
+import std.time.Clock
+import std.time.Duration
+
+const STACK: usize = 256 * 1024
+
+const Queue = linear struct {
+    packets: List(List(u8)),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Queue { packets } = self
+        packets.deinit()
+    }
+}
+
+const ConnId = Slab(Queue).Key
+
+const ToTick = enum {
+    Joined(ConnId),
+    Packet(ConnId, List(u8)),
+    Left(ConnId),
+    Stop,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            ToTick.Packet(_, b) => b.deinit(),
+            ToTick.Joined(_) => {},
+            ToTick.Left(_) => {},
+            ToTick.Stop => {},
+        }
+    }
+}
+
+const Out = linear struct {
+    to: ConnId,
+    bytes: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Out { to: _, bytes } = self
+        bytes.deinit()
+    }
+}
+
+const ToNet = enum {
+    Batch(List(Out)),
+    Shutdown,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            ToNet.Batch(b) => b.deinit(),
+            ToNet.Shutdown => {},
+        }
+    }
+}
+
+// A generic owned payload of `n` bytes of `v`.
+fn payload(comptime T: type, alloc: mem.Allocator, n: usize, v: T) List(T) {
+    var b = List(T).init(alloc)
+    var i: usize = 0
+    while i < n {
+        if b.push(v).is_err() { break }
+        i += 1
+    }
+    b
+}
+
+const TickResult = struct {
+    packets: u32,
+    bytes: usize,
+    joined: u32,
+    left: u32,
+    stopped: bool,
+    merged: bool,
+}
+
+// The tick thread: slow (a 5 ms pause per message, so the channel fills),
+// it answers the first `Joined` with two batches -- the second one while
+// the inbox (capacity 1) is still full, so it is handed back and merged.
+fn tick(
+    clock: &Clock,
+    rx: Receiver(ToTick),
+    net: InboxSender(ToNet),
+    alloc: mem.Allocator,
+) TickResult {
+    var r = rx
+    var res = TickResult { packets: 0, bytes: 0, joined: 0, left: 0, stopped: false, merged: false }
+    var pending = List(Out).init(alloc)
+    var waited: u32 = 0
+    loop {
+        // a batch handed back is retried before each receive (the server's
+        // tick retries it each tick)
+        if pending.len() > 0 {
+            let b = mem.replace(List(Out), &mut pending, List(Out).init(alloc))
+            match net.try_send(ToNet.Batch(b)) {
+                Ok(_) => {},
+                Err((_, back)) => match back {
+                    ToNet.Batch(l) => {
+                        let none = mem.replace(List(Out), &mut pending, l)
+                        none.deinit()
+                    },
+                    other => other.deinit(),
+                },
+            }
+        }
+        match r.recv_timeout(Duration.from_millis(10)) {
+            Ok(ToTick.Joined(id)) => {
+                res.joined = res.joined +% 1
+                let _ = pending.push(Out { to: id, bytes: payload(u8, alloc, 10, 1) })
+                let stale = ConnId { index: id.index, gen: id.gen +% 7 }
+                let _ = pending.push(Out { to: stale, bytes: payload(u8, alloc, 10, 2) })
+                // first batch: fits
+                let b = mem.replace(List(Out), &mut pending, List(Out).init(alloc))
+                match net.try_send(ToNet.Batch(b)) {
+                    Ok(_) => {},
+                    Err((_, back)) => back.deinit(),
+                }
+                // second batch: the inbox is still full: handed back
+                let _ = pending.push(Out { to: id, bytes: payload(u8, alloc, 10, 3) })
+                let b2 = mem.replace(List(Out), &mut pending, List(Out).init(alloc))
+                match net.try_send(ToNet.Batch(b2)) {
+                    Ok(_) => {},
+                    Err((_, back)) => match back {
+                        ToNet.Batch(l) => {
+                            res.merged = true
+                            let none = mem.replace(List(Out), &mut pending, l)
+                            none.deinit()
+                        },
+                        other => other.deinit(),
+                    },
+                }
+            },
+            Ok(ToTick.Packet(_, b)) => {
+                res.packets = res.packets +% 1
+                res.bytes = res.bytes +% b.len()
+                b.deinit()
+                clock.sleep(Duration.from_millis(1))
+            },
+            Ok(ToTick.Left(_)) => { res.left = res.left +% 1 },
+            Ok(ToTick.Stop) => {
+                res.stopped = true
+                break
+            },
+            Err(RecvError.Timeout) => {
+                waited = waited +% 1
+                if waited > 500 { break }
+            },
+            Err(_) => break,
+        }
+    }
+    // the handed-back batch, retried until it fits; then Shutdown
+    loop {
+        if pending.len() == 0 { break }
+        let b = mem.replace(List(Out), &mut pending, List(Out).init(alloc))
+        match net.try_send(ToNet.Batch(b)) {
+            Ok(_) => {},
+            Err((_, back)) => match back {
+                ToNet.Batch(l) => {
+                    let none = mem.replace(List(Out), &mut pending, l)
+                    none.deinit()
+                    clock.sleep(Duration.from_millis(2))
+                },
+                other => other.deinit(),
+            },
+        }
+    }
+    pending.deinit()
+    match net.send(ToNet.Shutdown) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    r.close()
+    res
+}
+
+const RouterResult = struct {
+    batches: u32,
+    delivered: u32,
+    stale: u32,
+}
+
+fn route(rx: InboxReceiver(ToNet), queues: &Mutex(Slab(Queue))) RouterResult {
+    var r = rx
+    var res = RouterResult { batches: 0, delivered: 0, stale: 0 }
+    // late to read: the tick thread's second batch finds the inbox full
+    fiber.sleep(Duration.from_millis(100))
+    loop {
+        match r.recv() {
+            Ok(ToNet.Batch(b)) => {
+                res.batches = res.batches +% 1
+                var g = fiber.lock(Slab(Queue), queues)
+                let empty = for o in b.drain() {
+                    let Out { to, bytes } = o
+                    match g.get_mut().get_mut(to) {
+                        Some(q) => {
+                            res.delivered = res.delivered +% 1
+                            match q.packets.try_push(bytes) {
+                                Ok(_) => {},
+                                Err((_, back)) => back.deinit(),
+                            }
+                        },
+                        None => {
+                            res.stale = res.stale +% 1
+                            bytes.deinit()
+                        },
+                    }
+                }
+                empty.free_empty()
+                g.unlock()
+                // the second batch has arrived: the connection may leave
+                if res.batches == 2 { break }
+            },
+            Ok(ToNet.Shutdown) => break,
+            Err(_) => break,
+        }
+    }
+    r.close()
+    res
+}
+
+// The connection fiber: its queue in the slab, `Joined`, 40 packets (the
+// channel holds 2: it parks in `fiber.send`), then the queue is removed
+// and `Left` sent.
+fn connection(
+    tick: &Sender(ToTick),
+    queues: &Mutex(Slab(Queue)),
+    parked: &Atomic(bool),
+    alloc: mem.Allocator,
+) void {
+    var g = fiber.lock(Slab(Queue), queues)
+    let made: ?ConnId = match g
+        .get_mut()
+        .try_insert(Queue { packets: List(List(u8)).init(alloc) }) {
+        Ok(k) => Some(k),
+        Err((_, back)) => {
+            back.deinit()
+            None
+        },
+    }
+    g.unlock()
+    let id = made ?? return
+    match fiber.send(ToTick, tick, ToTick.Joined(id)) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    var i: u32 = 0
+    while i < 40 {
+        parked.store(true, .Release)
+        match fiber.send(ToTick, tick, ToTick.Packet(id, payload(u8, alloc, 100, 7))) {
+            Ok(_) => {},
+            Err((_, back)) => back.deinit(),
+        }
+        parked.store(false, .Release)
+        i += 1
+    }
+    // wait for the router to have both batches before leaving
+    fiber.sleep(Duration.from_millis(300))
+    var g2 = fiber.lock(Slab(Queue), queues)
+    match g2.get_mut().remove(id) {
+        Some(q) => q.deinit(),
+        None => {},
+    }
+    g2.unlock()
+    match fiber.send(ToTick, tick, ToTick.Left(id)) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+}
+
+fn net_thread(clock: &Clock, rx: InboxReceiver(ToNet), tick: Sender(ToTick), alloc: mem.Allocator) (
+    RouterResult,
+    bool,
+    u32,
+) {
+    let s = match Scheduler.init(heap.page(), clock) {
+        Ok(s) => s,
+        Err(_) => {
+            rx.close()
+            return (RouterResult { batches: 0, delivered: 0, stale: 0 }, false, 0)
+        },
+    }
+    let queues = Mutex(Slab(Queue)).init(Slab(Queue).init(alloc))
+    let parked = Atomic(bool).init(false)
+    let saw = Atomic(bool).init(false)
+    let conn = s.spawn(65536, fn |&tick, &queues, &parked, alloc| () void {
+        connection(&tick, &queues, &parked, alloc)
+    })
+    // another fiber keeps running while the connection is parked
+    let other = s.spawn(65536, fn |&parked, &saw| () void {
+        var k: u32 = 0
+        while k < 200 {
+            if parked.load(.Acquire) { saw.store(true, .Release) }
+            fiber.sleep(Duration.from_millis(1))
+            k += 1
+        }
+    })
+    let router = s.spawn(65536, fn |rx, &queues| () RouterResult { route(rx, &queues) })
+    match conn { Ok(h) => h.join(), Err((_, f)) => f() }
+    match other { Ok(h) => h.join(), Err((_, f)) => f() }
+    let rr = match router {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    // Stop, then three late packets: each is either handed back (full or
+    // closed) or left in the channel for main to drain
+    match tick.send(ToTick.Stop) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    var back_n: u32 = 0
+    var k: u32 = 0
+    while k < 3 {
+        match tick.try_send(ToTick.Packet(ConnId { index: k, gen: 0 }, payload(u8, alloc, 4, 9))) {
+            Ok(_) => {},
+            Err((_, back)) => {
+                back_n = back_n +% 1
+                back.deinit()
+            },
+        }
+        k += 1
+    }
+    s.close()
+    queues.into_inner().deinit()
+    parked.deinit()
+    (rr, saw.into_inner(), back_n)
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var inbox = Inbox(ToNet).init(alloc, 1)?
+    errdefer inbox.deinit()
+    var ch = Channel(ToTick).init(alloc, 2)?
+    errdefer ch.deinit()
+    let trx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    let irx = match inbox.receiver() {
+        Some(r) => r,
+        None => {
+            trx.close()
+            return Err(error.NoReceiver)
+        },
+    }
+    var sc = thread.Scope.init(alloc)
+    let ntx = inbox.sender()
+    let ttx = ch.sender()
+    let e = &env
+    let t = sc.spawn(STACK, fn |e, trx, ntx| () TickResult {
+        tick(e.clock(), trx, ntx, e.allocator())
+    })
+    let n = sc.spawn(STACK, fn |e, irx, ttx| () (RouterResult, bool, u32) {
+        net_thread(e.clock(), irx, ttx, e.allocator())
+    })
+    let (rr, saw, back_n) = match n {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let tr = match t {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    sc.close()
+    // what is left in the channel is disposed with it (as the server's
+    // main does); the inbox may still hold the Shutdown
+    let drained = ch.len().truncate(u32)
+    ch.deinit()
+    inbox.deinit()
+    comptime if STACK < 1024 {
+        // never compiled: name-resolved only (D-208)
+        let _ = payload(u64, alloc, 1, 0)
+    }
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let stop: []u8 = if tr.stopped { "stop" } else { "no stop" }
+    fmt(
+        "tick: {} packets, {} bytes, {} joined, {} left, {}\n",
+        tr.packets,
+        tr.bytes,
+        tr.joined,
+        tr.left,
+        stop,
+    ).write_to(w)?
+    fmt("fiber parked in fiber.send while another ran: {}\n", saw).write_to(w)?
+    fmt(
+        "router: {} batches, {} delivered, {} stale, batches merged: {}\n",
+        rr.batches,
+        rr.delivered,
+        rr.stale,
+        tr.merged,
+    ).write_to(w)?
+    fmt("after Stop: 3 sent, {} consumed (handed back or drained)\n", back_n +% drained).write_to(
+        w,
+    )?
+    env.finish()
+    Ok({})
+}

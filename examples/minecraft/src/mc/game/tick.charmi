@@ -1,0 +1,1802 @@
+// mc.game.tick: the tick thread -- the world, the players and the game
+// rules (decisions D-416, D-417).
+//
+// * The thread owns the `World` and the players.  It receives `ToTick`
+//   messages with `recv_timeout` until the next tick's deadline: a fixed
+//   50 ms step on the monotonic clock; behind by more than 10 ticks it
+//   skips to now and counts the skipped ones as overruns.
+// * Each tick it handles keep-alives (every `--keepalive-ms`, 10 s by
+//   default, with a random ID; no reply in three intervals is a kick),
+//   streams at most 16 chunks per player (inside Chunk Batch Start /
+//   Finished), and moves the player entities: deltas to the players who
+//   see them, Spawn / Remove Entities as they enter and leave a view.
+// * Its output is one `ToNet.Batch` per tick of encoded payloads, sent
+//   with `try_send`: a full inbox hands it back and the next tick's
+//   payloads are appended to it, so the thread never blocks on the net
+//   thread.  Kicks go as `ToNet.Kick`, kept and retried likewise.  A
+//   broadcast is encoded once and copied per recipient.
+// * `stop` (or the end of the console's input): every player is kicked
+//   "Server closed" and `Shutdown` is sent; then the thread drains `ToTick`
+//   until every joined connection has said `Left`, so no fiber stays parked
+//   in `fiber.send`, and closes its receiver.
+package mc.game
+
+import mc.auth.session.Profile
+import mc.nbt
+import mc.net.msg.ClientInfo
+import mc.net.msg.ConnId
+import mc.net.msg.Dig
+import mc.net.msg.Move
+import mc.net.msg.Out
+import mc.net.msg.Place
+import mc.net.msg.PlayIn
+import mc.net.msg.Reason
+import mc.net.msg.ToNet
+import mc.net.msg.ToTick
+import mc.net.msg.ViewDistance
+import mc.net.msg.same_conn
+import mc.proto.codec
+import mc.proto.packets.login.Property
+import mc.proto.packets.play
+import mc.proto.types.Angle
+import mc.proto.types.BoundedStr
+import mc.proto.types.Identifier
+import mc.proto.types.NbtBytes
+import mc.proto.types.Position
+import mc.proto.types.Prefixed
+import mc.proto.types.ProtoError
+import mc.proto.types.Slot
+import mc.proto.types.Uuid
+import mc.proto.types.VarInt
+import mc.proto.writer.ListSink
+import mc.version
+import mc.world
+import mc.world.World
+import std.collections.List
+import std.collections.Set
+import std.crypto
+import std.fiber.InboxSender
+import std.math.float
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.sync.Receiver
+import std.sync.RecvError
+import std.sync.SendError
+import std.time.Clock
+import std.time.Duration
+import std.time.Instant
+
+/// The tick length.
+pub const TICK_MS: u64 = 50
+/// The most ticks run back to back to catch up.
+pub const MAX_CATCH_UP: u64 = 10
+/// The most chunks sent to one player in one tick.
+pub const CHUNKS_PER_TICK: usize = 16
+/// The farthest a block may be dug or placed from the player's eyes.
+pub const REACH: f64 = 6.0
+/// A move longer than this teleports the player back.
+pub const MAX_MOVE: f64 = 100.0
+/// An entity move longer than this (in any axis) is a Teleport Entity.
+pub const DELTA_LIMIT: f64 = 8.0
+/// How long the stop path waits for the fibers' `Left` messages.
+pub const STOP_WAIT_MS: u64 = 10000
+/// The spawn point: on the grass of the flat world.
+pub const SPAWN_X: f64 = 8.5
+pub const SPAWN_Y: f64 = -60.0
+pub const SPAWN_Z: f64 = 8.5
+
+/// What the tick thread is configured with.
+pub const Settings = struct {
+    pub view_distance: ViewDistance,
+    pub keepalive_ms: u64,
+    pub max_players: u32,
+}
+
+/// What the tick thread counted (printed at exit).
+pub const Stats = struct {
+    pub ticks: u64,
+    /// Ticks skipped because the thread fell more than 10 behind.
+    pub overruns: u64,
+    pub joined: u64,
+    /// Payloads encoded once for several players, and the copies made.
+    pub broadcasts: u64,
+    pub copies: u64,
+    /// Batches handed back by a full inbox (merged into the next).
+    pub handed_back: u64,
+}
+
+/// A kick waiting to be sent.
+const Kick = struct {
+    to: ConnId,
+    reason: Reason,
+}
+
+/// A player in the world.
+pub const Player = linear struct {
+    pub id: ConnId,
+    pub entity: i32,
+    pub profile: Profile,
+    pub view: ViewDistance,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    // The position and angles last sent to the players who see this one
+    // (1/4096 block; 1/256 turn).
+    sent_x: i64,
+    sent_y: i64,
+    sent_z: i64,
+    sent_yaw: u8,
+    sent_pitch: u8,
+    pub center_x: i32,
+    pub center_z: i32,
+    // The chunks the client has, and the entities it was sent.
+    loaded: Set(u64),
+    visible: List(i32),
+    // The pending teleport (moves are ignored until it is confirmed).
+    teleport: ?i32,
+    next_teleport: i32,
+    // The keep-alive waiting for its echo, and when the last one went.
+    keep_alive: ?i64,
+    keep_alive_at: Instant,
+    pub held: Range(u8, 0, 9),
+    /// Confirmed its first teleport: in the world, visible to others.
+    pub ready: bool,
+    /// Kicked: waiting for its `Left`.
+    pub kicked: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Player {
+            id: _,
+            entity: _,
+            profile,
+            view: _,
+            x: _,
+            y: _,
+            z: _,
+            yaw: _,
+            pitch: _,
+            on_ground: _,
+            sent_x: _,
+            sent_y: _,
+            sent_z: _,
+            sent_yaw: _,
+            sent_pitch: _,
+            center_x: _,
+            center_z: _,
+            loaded,
+            visible,
+            teleport: _,
+            next_teleport: _,
+            keep_alive: _,
+            keep_alive_at: _,
+            held: _,
+            ready: _,
+            kicked: _,
+        } = self
+        profile.deinit()
+        loaded.deinit()
+        visible.deinit()
+    }
+
+    /// Sees the entity `e`.
+    pub fn sees(self: &Self, e: i32) bool {
+        for v in self.visible.as_slice() {
+            if v == e { return true }
+        }
+        false
+    }
+
+    fn forget(self: &mut Self, e: i32) void {
+        var i: usize = 0
+        while i < self.visible.len() {
+            if *(self.visible.get(i) ?? return) == e {
+                let _ = self.visible.swap_remove(i)
+                return
+            }
+            i = i +% 1
+        }
+    }
+}
+
+/// A block coordinate of a position (floor; 0 for a non-finite one).
+pub fn block_of(v: f64) i32 { i32.try_from(float.floor(v)) ?? 0 }
+
+/// A coordinate in 1/4096 block (the unit of entity deltas).
+pub fn fixed(v: f64) i64 { i64.try_from(float.floor(v * 4096.0)) ?? 0 }
+
+/// An angle in degrees as 1/256 of a turn.
+pub fn angle(deg: f32) u8 {
+    let t = i64.try_from(float.floor((deg as f64) * 256.0 / 360.0)) ?? 0
+    t.truncate(u8)
+}
+
+fn finite(m: &Move) bool {
+    float.is_finite(m.x) and
+        float.is_finite(m.y) and
+        float.is_finite(m.z) and
+        float.is_finite_f32(m.yaw) and
+        float.is_finite_f32(m.pitch)
+}
+
+/// The chunk distance (the larger of the axes).
+pub fn chunk_distance(ax: i32, az: i32, bx: i32, bz: i32) u64 {
+    let dx = abs64((ax as i64) - (bx as i64))
+    let dz = abs64((az as i64) - (bz as i64))
+    if dx > dz { dx } else { dz }
+}
+
+/// |v| (as u64: the magnitude of `i64.MIN` fits).
+pub fn abs64(v: i64) u64 {
+    if v >= 0 { return v.bit_cast(u64) }
+    0 -% v.bit_cast(u64)
+}
+
+/// A block position (a coordinate out of the packed range becomes 0;
+/// the callers check the world's bounds first).
+pub fn position(x: i32, y: i32, z: i32) Position {
+    Position {
+        x: if x >= -33554432 and x <= 33554431 { x } else { 0 },
+        y: if y >= -2048 and y <= 2047 { y } else { 0 },
+        z: if z >= -33554432 and z <= 33554431 { z } else { 0 },
+    }
+}
+
+/// Encodes the packet `*p` (ID and fields) into a new list.
+pub fn encode(comptime P: type, p: &P, alloc: Allocator) ProtoError!List(u8) {
+    var b = List(u8).init(alloc)
+    var s = ListSink.of(&mut b)
+    match codec.encode_packet(P, p, ListSink, &mut s) {
+        Ok(_) => Ok(b),
+        Err(e) => {
+            b.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// A System Chat Message with the text component `text`.
+pub fn chat_packet(text: []u8, alloc: Allocator) ProtoError!List(u8) {
+    var t = List(u8).init(alloc)
+    let r = match nbt.text_component(text, &mut t) {
+        Ok(_) => encode(
+            play.SystemChat,
+            &play.SystemChat {
+                content: NbtBytes { bytes: t.as_slice() },
+                overlay: false,
+            },
+            alloc,
+        ),
+        Err(e) => Err(e),
+    }
+    t.deinit()
+    r
+}
+
+/// The game: the world, the players and the batch being built.
+pub const Game = linear struct {
+    pub world: World,
+    pub players: List(Player),
+    out: List(Out),
+    kicks: List(Kick),
+    pub alloc: Allocator,
+    pub settings: Settings,
+    pub stats: Stats,
+    next_entity: i32,
+    stopping: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn init(alloc: Allocator, settings: Settings) Game {
+        Game {
+            world: World.init(alloc),
+            players: List(Player).init(alloc),
+            out: List(Out).init(alloc),
+            kicks: List(Kick).init(alloc),
+            alloc: alloc,
+            settings: settings,
+            stats: Stats {
+                ticks: 0,
+                overruns: 0,
+                joined: 0,
+                broadcasts: 0,
+                copies: 0,
+                handed_back: 0
+            },
+            next_entity: 1,
+            stopping: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Game {
+            world,
+            players,
+            out,
+            kicks,
+            alloc: _,
+            settings: _,
+            stats: _,
+            next_entity: _,
+            stopping: _,
+        } = self
+        world.deinit()
+        players.deinit()
+        out.deinit()
+        kicks.deinit()
+    }
+
+    /// The number of players (kicked ones included until they leave).
+    pub fn len(self: &Self) usize { self.players.len() }
+
+    /// The payloads waiting to be sent.
+    pub fn pending(self: &Self) usize { self.out.len() }
+
+    fn find(self: &Self, id: ConnId) ?usize {
+        var i: usize = 0
+        while i < self.players.len() {
+            let p = self.players.get(i) ?? return None
+            if same_conn(p.id, id) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    // Queues `bytes` for `to` (dropped when the batch cannot grow: the
+    // connection then misses a packet; out of memory is not a panic).
+    fn push(self: &mut Self, to: ConnId, bytes: List(u8)) void {
+        match self.out.try_push(Out { to: to, bytes: bytes }) {
+            Ok(_) => {},
+            Err((_, back)) => back.deinit(),
+        }
+    }
+
+    /// Encodes `*p` for one player.
+    pub fn emit(self: &mut Self, to: ConnId, comptime P: type, p: &P) void {
+        match encode(P, p, self.alloc) {
+            Ok(b) => self.push(to, b),
+            Err(_) => {},
+        }
+    }
+
+    // A copy of `bytes` for `to`.
+    fn copy_to(self: &mut Self, to: ConnId, bytes: &List(u8)) void {
+        match List(u8).from_slice(self.alloc, bytes.as_slice()) {
+            Ok(c) => {
+                self.stats.copies = self.stats.copies +% 1
+                self.push(to, c)
+            },
+            Err(_) => {},
+        }
+    }
+
+    // Copies `bytes` to every ready player (but `except`) that sees the
+    // entity `entity` (any entity: -1).
+    fn to_viewers(self: &mut Self, bytes: &List(u8), entity: i32, except: i32) void {
+        self.stats.broadcasts = self.stats.broadcasts +% 1
+        var targets = List(ConnId).init(self.alloc)
+        for p in self.players.as_slice() {
+            if not p.ready or p.kicked or p.entity == except { continue }
+            if entity >= 0 and not p.sees(entity) { continue }
+            match targets.push(p.id) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        }
+        for t in targets.as_slice() { self.copy_to(t, bytes) }
+        targets.deinit()
+    }
+
+    /// Kicks the player `id` (the fiber disconnects it and says `Left`).
+    pub fn kick(self: &mut Self, id: ConnId, reason: Reason) void {
+        match self.find(id) {
+            Some(i) => match self.players.get_mut(i) {
+                Some(p) => { p.kicked = true },
+                None => {},
+            },
+            None => {},
+        }
+        let _ = self.kicks.push(Kick { to: id, reason: reason })
+    }
+
+    // -- messages ------------------------------------------------------------
+
+    /// Handles one message; true for `Stop`.
+    pub fn handle(self: &mut Self, m: ToTick, clock: &Clock) bool {
+        match m {
+            ToTick.Joined(id, profile, info) => {
+                self.join(id, profile, info, clock)
+                false
+            },
+            ToTick.Packet(id, p) => {
+                self.packet(id, p, clock)
+                false
+            },
+            ToTick.Left(id) => {
+                self.leave(id)
+                false
+            },
+            ToTick.Stop => true,
+        }
+    }
+
+    fn join(self: &mut Self, id: ConnId, profile: Profile, info: ClientInfo, clock: &Clock) void {
+        if self.stopping {
+            profile.deinit()
+            let _ = self.kicks.push(Kick { to: id, reason: Reason.Closed })
+            return
+        }
+        // A second login of a name kicks the older one (vanilla): it is
+        // removed now, so its entity and tab entry go before the new one's.
+        var dup: ?ConnId = None
+        for p in self.players.as_slice() {
+            if not p.kicked and mem.eql(u8, &p.profile.uuid.bytes, &profile.uuid.bytes) {
+                dup = Some(p.id)
+            }
+        }
+        match dup {
+            Some(old) => {
+                self.remove_player(old)
+                let _ = self.kicks.push(Kick { to: old, reason: Reason.Duplicate })
+            },
+            None => {},
+        }
+        let view: ViewDistance = if info.view < self.settings.view_distance {
+            info.view
+        } else {
+            self.settings.view_distance
+        }
+        let entity = self.next_entity
+        self.next_entity = self.next_entity +% 1
+        let p = Player {
+            id: id,
+            entity: entity,
+            profile: profile,
+            view: view,
+            x: SPAWN_X,
+            y: SPAWN_Y,
+            z: SPAWN_Z,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+            sent_x: fixed(SPAWN_X),
+            sent_y: fixed(SPAWN_Y),
+            sent_z: fixed(SPAWN_Z),
+            sent_yaw: 0,
+            sent_pitch: 0,
+            center_x: world.chunk_of(block_of(SPAWN_X)),
+            center_z: world.chunk_of(block_of(SPAWN_Z)),
+            loaded: Set(u64).init(self.alloc),
+            visible: List(i32).init(self.alloc),
+            teleport: Some(1),
+            next_teleport: 2,
+            keep_alive: None,
+            keep_alive_at: clock.now(),
+            held: 0,
+            ready: false,
+            kicked: false,
+        }
+        match self.players.try_push(p) {
+            Ok(_) => {},
+            Err((_, back)) => {
+                let k = back.id
+                back.deinit()
+                let _ = self.kicks.push(Kick { to: k, reason: Reason.Closed })
+                return
+            },
+        }
+        self.stats.joined = self.stats.joined +% 1
+        self.send_login(id, entity, view)
+    }
+
+    // Login (play), Game Event 13, Set Center Chunk, the first chunks,
+    // Set Default Spawn Position and Synchronize Player Position.
+    fn send_login(self: &mut Self, id: ConnId, entity: i32, view: ViewDistance) void {
+        let worlds: [1]Identifier = [Identifier.of(version.WORLD_NAME)]
+        let login = play.LoginPlay {
+            entity_id: entity,
+            hardcore: false,
+            worlds: Prefixed(Identifier, 16).of(&worlds),
+            max_players: VarInt.of(i32.try_from(self.settings.max_players) ?? i32.MAX),
+            view_distance: VarInt.of(view as i32),
+            simulation_distance: VarInt.of(view as i32),
+            reduced_debug_info: false,
+            respawn_screen: true,
+            limited_crafting: false,
+            dimension_type: VarInt.of(version.DIMENSION_OVERWORLD),
+            dimension_name: Identifier.of(version.WORLD_NAME),
+            hashed_seed: 0,
+            game_mode: 1,
+            previous_game_mode: -1,
+            debug: false,
+            flat: true,
+            death: None,
+            portal_cooldown: VarInt.of(0),
+            enforces_secure_chat: false,
+        }
+        self.emit(id, play.LoginPlay, &login)
+        self.emit(id, play.GameEvent, &play.GameEvent { event: play.GAME_EVENT_CHUNKS, value: 0.0 })
+        let cx = world.chunk_of(block_of(SPAWN_X))
+        let cz = world.chunk_of(block_of(SPAWN_Z))
+        self.emit(
+            id,
+            play.SetCenterChunk,
+            &play.SetCenterChunk { x: VarInt.of(cx), z: VarInt.of(cz) },
+        )
+        match self.find(id) {
+            Some(i) => self.stream(i),
+            None => {},
+        }
+        let spawn = play.SpawnPosition {
+            location: position(block_of(SPAWN_X), block_of(SPAWN_Y), block_of(SPAWN_Z)),
+            angle: 0.0,
+        }
+        self.emit(id, play.SpawnPosition, &spawn)
+        let sync = play.SyncPosition {
+            x: SPAWN_X,
+            y: SPAWN_Y,
+            z: SPAWN_Z,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            teleport_id: VarInt.of(1),
+        }
+        self.emit(id, play.SyncPosition, &sync)
+    }
+
+    // After the first Confirm Teleportation: the tab list (every player to
+    // the new one, the new one to everyone) and the hotbar.
+    fn enter(self: &mut Self, i: usize) void {
+        let (id, entity) = match self.players.get_mut(i) {
+            Some(p) => {
+                p.ready = true
+                (p.id, p.entity)
+            },
+            None => return,
+        }
+        // every ready player to the new one (itself included)
+        var others = List(i32).init(self.alloc)
+        for q in self.players.as_slice() {
+            if q.ready and not q.kicked { let _ = others.push(q.entity) }
+        }
+        for e in others.as_slice() {
+            match self.info_update(e) {
+                Some(b) => self.push(id, b),
+                None => {},
+            }
+        }
+        others.deinit()
+        match self.info_update(entity) {
+            Some(one) => {
+                self.to_viewers(&one, -1, entity)
+                one.deinit()
+            },
+            None => {},
+        }
+        var slots: [46]Slot = [Slot.empty()] ** 46
+        for k in 0usize..9usize { slots[36 + k] = Slot.of(version.HOTBAR[k], 64) }
+        let content = play.SetContainerContent {
+            window: 0,
+            state: VarInt.of(0),
+            slots: Prefixed(Slot, 64).of(&slots),
+            carried: Slot.empty(),
+        }
+        self.emit(id, play.SetContainerContent, &content)
+    }
+
+    // Player Info Update for the player with entity `e` (one entry: its
+    // name, game mode, listed, latency and the profile's properties).
+    fn info_update(self: &Self, e: i32) ?List(u8) {
+        for p in self.players.as_slice() {
+            if p.entity != e { continue }
+            var props: [16]Property = [
+                Property {
+                    name: BoundedStr(64).of(""),
+                    value: BoundedStr(32767).of(""),
+                    signature: None
+                }
+            ] **
+                16
+            var n: usize = 0
+            for pr in p.profile.props.as_slice() {
+                if n >= 16 { break }
+                let sig: ?BoundedStr(1024) = match &pr.signature {
+                    Some(s) => Some(BoundedStr(1024).of(s.as_bytes())),
+                    None => None,
+                }
+                props[n] = Property {
+                    name: BoundedStr(64).of(pr.name.as_bytes()),
+                    value: BoundedStr(32767).of(pr.value.as_bytes()),
+                    signature: sig,
+                }
+                n = n +% 1
+            }
+            let all: []Property = &props
+            let entry: [1]play.PlayerEntry = [
+                play.PlayerEntry {
+                    uuid: p.profile.uuid,
+                    name: BoundedStr(16).of(p.profile.name.as_bytes()),
+                    properties: Prefixed(Property, 16).of(all.slice(0, n) ?? all),
+                    game_mode: VarInt.of(1),
+                    listed: true,
+                    latency: VarInt.of(0),
+                }
+            ]
+            let pkt = play.PlayerInfoUpdate {
+                actions: play.INFO_ACTIONS,
+                players: Prefixed(play.PlayerEntry, 1024).of(&entry),
+            }
+            return match encode(play.PlayerInfoUpdate, &pkt, self.alloc) {
+                Ok(b) => Some(b),
+                Err(_) => None,
+            }
+        }
+        None
+    }
+
+    // A connection left: its entity and tab entry go from everyone.
+    fn leave(self: &mut Self, id: ConnId) void { self.remove_player(id) }
+
+    fn remove_player(self: &mut Self, id: ConnId) void {
+        let i = self.find(id) ?? return
+        let p = self.players.swap_remove(i) ?? return
+        let entity = p.entity
+        let uuid = p.profile.uuid
+        let was_ready = p.ready
+        p.deinit()
+        if not was_ready { return }
+        let ids: [1]VarInt = [VarInt.of(entity)]
+        match encode(
+            play.RemoveEntities,
+            &play.RemoveEntities {
+                entities: Prefixed(VarInt, 1024).of(&ids),
+            },
+            self.alloc,
+        ) {
+            Ok(b) => {
+                self.to_viewers(&b, entity, -1)
+                b.deinit()
+            },
+            Err(_) => {},
+        }
+        let us: [1]Uuid = [uuid]
+        match encode(
+            play.PlayerInfoRemove,
+            &play.PlayerInfoRemove {
+                players: Prefixed(Uuid, 1024).of(&us),
+            },
+            self.alloc,
+        ) {
+            Ok(b) => {
+                self.to_viewers(&b, -1, -1)
+                b.deinit()
+            },
+            Err(_) => {},
+        }
+        var k: usize = 0
+        while k < self.players.len() {
+            match self.players.get_mut(k) {
+                Some(q) => q.forget(entity),
+                None => {},
+            }
+            k = k +% 1
+        }
+    }
+
+    fn packet(self: &mut Self, id: ConnId, m: PlayIn, clock: &Clock) void {
+        let i = match self.find(id) {
+            Some(i) => i,
+            None => {
+                m.deinit()
+                return
+            },
+        }
+        let kicked = match self.players.get(i) {
+            Some(p) => p.kicked,
+            None => true,
+        }
+        if kicked {
+            m.deinit()
+            return
+        }
+        match m {
+            PlayIn.TeleportConfirm(t) => self.confirm(i, t),
+            PlayIn.KeepAlive(k) => match self.players.get_mut(i) {
+                Some(p) => match p.keep_alive {
+                    Some(want) => {
+                        if want == k {
+                            p.keep_alive = None
+                        }
+                    },
+                    None => {},
+                },
+                None => {},
+            },
+            PlayIn.Move(mv) => self.moved(i, &mv),
+            PlayIn.Chat(text) => {
+                self.chat(i, text.as_slice())
+                text.deinit()
+            },
+            PlayIn.Command => match chat_packet("Unknown command", self.alloc) {
+                Ok(b) => self.push(id, b),
+                Err(_) => {},
+            },
+            PlayIn.Dig(d) => self.dig(i, &d),
+            PlayIn.Place(pl) => self.place(i, &pl),
+            PlayIn.HeldSlot(s) => {
+                // 0..8; anything else is ignored (decisions D-417)
+                if s >= 0 and s <= 8 {
+                    let slot: Range(u8, 0, 9) = match u8.try_from(s) {
+                        Some(v) => if v <= 8 { v } else { 0 },
+                        None => 0,
+                    }
+                    match self.players.get_mut(i) {
+                        Some(p) => { p.held = slot },
+                        None => {},
+                    }
+                }
+            },
+            PlayIn.Info(info) => {
+                let cap = self.settings.view_distance
+                match self.players.get_mut(i) {
+                    Some(p) => {
+                        p.view = if info.view < cap { info.view } else { cap }
+                    },
+                    None => {},
+                }
+                self.recenter(i)
+            },
+        }
+        let _ = clock
+    }
+
+    fn confirm(self: &mut Self, i: usize, t: i32) void {
+        var first = false
+        match self.players.get_mut(i) {
+            Some(p) => match p.teleport {
+                Some(want) => {
+                    if want == t {
+                        p.teleport = None
+                        first = not p.ready
+                    }
+                },
+                None => {},
+            },
+            None => {},
+        }
+        if first { self.enter(i) }
+    }
+
+    fn moved(self: &mut Self, i: usize, m: &Move) void {
+        let (id, pending, px, py, pz) = match self.players.get(i) {
+            Some(p) => (p.id, p.teleport.is_some(), p.x, p.y, p.z),
+            None => return,
+        }
+        if not finite(m) {
+            self.kick(id, Reason.BadMove)
+            return
+        }
+        if pending { return }
+        if m.has_pos {
+            let dx = m.x - px
+            let dy = m.y - py
+            let dz = m.z - pz
+            if dx * dx + dy * dy + dz * dz > MAX_MOVE * MAX_MOVE {
+                self.teleport_back(i)
+                return
+            }
+        }
+        match self.players.get_mut(i) {
+            Some(p) => {
+                if m.has_pos {
+                    p.x = m.x
+                    p.y = m.y
+                    p.z = m.z
+                }
+                if m.has_look {
+                    p.yaw = m.yaw
+                    p.pitch = m.pitch
+                }
+                p.on_ground = m.on_ground
+            },
+            None => return,
+        }
+        self.recenter(i)
+    }
+
+    // A move over 100 blocks: Synchronize Player Position to where the
+    // player was (decisions D-417).
+    fn teleport_back(self: &mut Self, i: usize) void {
+        let (id, sync) = match self.players.get_mut(i) {
+            Some(p) => {
+                let t = p.next_teleport
+                p.next_teleport = p.next_teleport +% 1
+                p.teleport = Some(t)
+                (
+                    p.id,
+                    play.SyncPosition {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                        yaw: p.yaw,
+                        pitch: p.pitch,
+                        flags: 0,
+                        teleport_id: VarInt.of(t),
+                    },
+                )
+            },
+            None => return,
+        }
+        self.emit(id, play.SyncPosition, &sync)
+    }
+
+    // A new center chunk (or view distance): Set Center Chunk and Unload
+    // Chunk for what left the view.  The new chunks follow in `stream`.
+    fn recenter(self: &mut Self, i: usize) void {
+        var unload = List(u64).init(self.alloc)
+        let (id, moved, cx, cz) = match self.players.get_mut(i) {
+            Some(p) => {
+                let cx = world.chunk_of(block_of(p.x))
+                let cz = world.chunk_of(block_of(p.z))
+                let moved = cx != p.center_x or cz != p.center_z
+                p.center_x = cx
+                p.center_z = cz
+                for k in p.loaded.iter() {
+                    if chunk_distance(world.key_x(*k), world.key_z(*k), cx, cz) > (p.view as u64) {
+                        let _ = unload.push(*k)
+                    }
+                }
+                for k in unload.as_slice() { let _ = p.loaded.remove(&k) }
+                (p.id, moved, cx, cz)
+            },
+            None => {
+                unload.deinit()
+                return
+            },
+        }
+        if moved {
+            self.emit(
+                id,
+                play.SetCenterChunk,
+                &play.SetCenterChunk { x: VarInt.of(cx), z: VarInt.of(cz) },
+            )
+        }
+        for k in unload.as_slice() {
+            self.emit(
+                id,
+                play.UnloadChunk,
+                &play.UnloadChunk { z: world.key_z(k), x: world.key_x(k) },
+            )
+        }
+        unload.deinit()
+    }
+
+    // Up to `CHUNKS_PER_TICK` chunks of the view the client lacks, nearest
+    // first (rings around the center), in one chunk batch.
+    fn stream(self: &mut Self, i: usize) void {
+        var want = List(u64).init(self.alloc)
+        let id = match self.players.get(i) {
+            Some(p) => {
+                let v = p.view as i32
+                var d: i32 = 0
+                while d <= v and want.len() < CHUNKS_PER_TICK {
+                    var dx = 0 - d
+                    while dx <= d and want.len() < CHUNKS_PER_TICK {
+                        var dz = 0 - d
+                        while dz <= d and want.len() < CHUNKS_PER_TICK {
+                            let ring = dx == 0 - d or dx == d or dz == 0 - d or dz == d
+                            if ring {
+                                let k = world.chunk_key(p.center_x +% dx, p.center_z +% dz)
+                                if not p.loaded.contains(&k) { let _ = want.push(k) }
+                            }
+                            dz = dz +% 1
+                        }
+                        dx = dx +% 1
+                    }
+                    d = d +% 1
+                }
+                p.id
+            },
+            None => {
+                want.deinit()
+                return
+            },
+        }
+        if want.len() == 0 {
+            want.deinit()
+            return
+        }
+        self.emit(id, play.ChunkBatchStart, &play.ChunkBatchStart.new())
+        var sent: i32 = 0
+        for k in want.as_slice() {
+            var b = List(u8).init(self.alloc)
+            match self.world.encode_chunk(world.key_x(k), world.key_z(k), &mut b) {
+                Ok(_) => {
+                    self.push(id, b)
+                    sent = sent +% 1
+                    match self.players.get_mut(i) {
+                        Some(p) => { let _ = p.loaded.insert(k) },
+                        None => {},
+                    }
+                },
+                Err(_) => b.deinit(),
+            }
+        }
+        want.deinit()
+        self.emit(id, play.ChunkBatchFinished, &play.ChunkBatchFinished { size: VarInt.of(sent) })
+    }
+
+    fn chat(self: &mut Self, i: usize, text: []u8) void {
+        var line = List(u8).init(self.alloc)
+        let ok = match self.players.get(i) {
+            Some(p) => line.push(60).is_ok() and
+                line.extend_from_slice(p.profile.name.as_bytes()).is_ok() and
+                line.extend_from_slice("> ").is_ok() and
+                line.extend_from_slice(text).is_ok(),
+            None => false,
+        }
+        if ok {
+            match chat_packet(line.as_slice(), self.alloc) {
+                Ok(b) => {
+                    self.to_viewers(&b, -1, -1)
+                    b.deinit()
+                },
+                Err(_) => {},
+            }
+        }
+        line.deinit()
+    }
+
+    // Within reach of the player's eyes (1.62 above the feet), to the
+    // block's center.
+    fn reach(self: &Self, i: usize, x: i32, y: i32, z: i32) bool {
+        let p = self.players.get(i) ?? return false
+        let dx = (x as f64) + 0.5 - p.x
+        let dy = (y as f64) + 0.5 - (p.y + 1.62)
+        let dz = (z as f64) + 0.5 - p.z
+        dx * dx + dy * dy + dz * dz <= REACH * REACH
+    }
+
+    fn ack(self: &mut Self, i: usize, sequence: i32) void {
+        let id = match self.players.get(i) {
+            Some(p) => p.id,
+            None => return,
+        }
+        self.emit(id, play.AckBlockChange, &play.AckBlockChange { sequence: VarInt.of(sequence) })
+    }
+
+    // A Block Update to every ready player that has the chunk.
+    fn block_changed(self: &mut Self, x: i32, y: i32, z: i32, state: u16) void {
+        let pos = position(x, y, z)
+        let b = match encode(
+            play.BlockUpdate,
+            &play.BlockUpdate {
+                location: pos,
+                state: VarInt.of(state as i32),
+            },
+            self.alloc,
+        ) {
+            Ok(b) => b,
+            Err(_) => return,
+        }
+        self.stats.broadcasts = self.stats.broadcasts +% 1
+        let k = world.chunk_key(world.chunk_of(x), world.chunk_of(z))
+        var targets = List(ConnId).init(self.alloc)
+        for p in self.players.as_slice() {
+            if p.ready and not p.kicked and p.loaded.contains(&k) { let _ = targets.push(p.id) }
+        }
+        for t in targets.as_slice() { self.copy_to(t, &b) }
+        targets.deinit()
+        b.deinit()
+    }
+
+    fn in_world(y: i32) bool { y >= version.MIN_Y and y < version.MIN_Y + version.HEIGHT }
+
+    fn dig(self: &mut Self, i: usize, d: &Dig) void {
+        if d.status == play.DIG_STARTED and Game.in_world(d.y) and self.reach(i, d.x, d.y, d.z) {
+            match self.world.set_block(d.x, d.y, d.z, version.STATE_AIR) {
+                Ok(true) => self.block_changed(d.x, d.y, d.z, version.STATE_AIR),
+                _ => {},
+            }
+        }
+        self.ack(i, d.sequence)
+    }
+
+    fn place(self: &mut Self, i: usize, pl: &Place) void {
+        let held = match self.players.get(i) {
+            Some(p) => p.held,
+            None => return,
+        }
+        let item = version.HOTBAR[held as usize]
+        let (ox, oy, oz) = match pl.face {
+            0 => (0, -1, 0),
+            1 => (0, 1, 0),
+            2 => (0, 0, -1),
+            3 => (0, 0, 1),
+            4 => (-1, 0, 0),
+            5 => (1, 0, 0),
+            _ => (0, 0, 0),
+        }
+        let tx = pl.x +% ox
+        let ty = pl.y +% oy
+        let tz = pl.z +% oz
+        if pl.hand == 0 and
+            pl.face >= 0 and
+            pl.face <= 5 and
+            Game.in_world(ty) and
+            self.reach(i, tx, ty, tz) {
+            match version.block_of_item(item) {
+                Some(state) => {
+                    let free = match self.world.get_block(tx, ty, tz) {
+                        Ok(s) => s == version.STATE_AIR,
+                        Err(_) => false,
+                    }
+                    if free {
+                        match self.world.set_block(tx, ty, tz, state) {
+                            Ok(true) => self.block_changed(tx, ty, tz, state),
+                            _ => {},
+                        }
+                    }
+                },
+                None => {},
+            }
+        }
+        self.ack(i, pl.sequence)
+    }
+
+    // -- the tick -------------------------------------------------------------
+
+    /// One tick: keep-alives, chunks, entity movement and visibility.
+    pub fn tick(self: &mut Self, clock: &Clock, rng: &crypto.Random) void {
+        self.stats.ticks = self.stats.ticks +% 1
+        let now = clock.now()
+        let every = Duration.from_millis(self.settings.keepalive_ms)
+        let limit = Duration.from_millis(self.settings.keepalive_ms.saturating_mul(3))
+        var i: usize = 0
+        while i < self.players.len() {
+            self.keep_alive(i, now, &every, &limit, rng)
+            let ok = match self.players.get(i) {
+                Some(p) => not p.kicked,
+                None => false,
+            }
+            if ok { self.stream(i) }
+            i = i +% 1
+        }
+        self.movement()
+        self.visibility()
+    }
+
+    fn keep_alive(
+        self: &mut Self,
+        i: usize,
+        now: Instant,
+        every: &Duration,
+        limit: &Duration,
+        rng: &crypto.Random,
+    ) void {
+        let (id, waiting, since, kicked) = match self.players.get(i) {
+            Some(p) => (
+                p.id,
+                p.keep_alive.is_some(),
+                now.saturating_since(p.keep_alive_at),
+                p.kicked,
+            ),
+            None => return,
+        }
+        if kicked { return }
+        if waiting {
+            if limit.lt(&since) { self.kick(id, Reason.KeepAlive) }
+            return
+        }
+        if since.lt(every) { return }
+        let ka = match rng.next_u64() {
+            Ok(v) => v.bit_cast(i64),
+            Err(_) => self.stats.ticks.bit_cast(i64),
+        }
+        match self.players.get_mut(i) {
+            Some(p) => {
+                p.keep_alive = Some(ka)
+                p.keep_alive_at = now
+            },
+            None => return,
+        }
+        self.emit(id, play.KeepAliveOut, &play.KeepAliveOut { id: ka })
+    }
+
+    // The moves since the last tick, encoded once per moving player and
+    // copied to the players who see it.
+    fn movement(self: &mut Self) void {
+        var i: usize = 0
+        while i < self.players.len() {
+            let step = match self.players.get_mut(i) {
+                Some(p) => if p.ready and not p.kicked {
+                    move_packets(p, self.alloc)
+                } else {
+                    None
+                },
+                None => None,
+            }
+            match step {
+                Some((entity, a, b)) => {
+                    match a {
+                        Some(x) => {
+                            self.to_viewers(&x, entity, entity)
+                            x.deinit()
+                        },
+                        None => {},
+                    }
+                    match b {
+                        Some(x) => {
+                            self.to_viewers(&x, entity, entity)
+                            x.deinit()
+                        },
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+            i = i +% 1
+        }
+    }
+
+    // Spawn the players a viewer should now see (Player Info Update first,
+    // else the client does not render them), remove the ones it should no
+    // longer see.
+    fn visibility(self: &mut Self) void {
+        var v: usize = 0
+        while v < self.players.len() {
+            self.visibility_of(v)
+            v = v +% 1
+        }
+    }
+
+    fn visibility_of(self: &mut Self, v: usize) void {
+        var show = List(i32).init(self.alloc)
+        var hide = List(i32).init(self.alloc)
+        let viewer = match self.players.get(v) {
+            Some(me) => {
+                if me.ready and not me.kicked {
+                    for o in self.players.as_slice() {
+                        if o.entity == me.entity { continue }
+                        let near = o.ready and
+                            not o.kicked and
+                            chunk_distance(
+                                world.chunk_of(block_of(o.x)),
+                                world.chunk_of(block_of(o.z)),
+                                me.center_x,
+                                me.center_z,
+                            ) <=
+                                (me.view as u64)
+                        let seen = me.sees(o.entity)
+                        if near and not seen { let _ = show.push(o.entity) }
+                        if seen and not near { let _ = hide.push(o.entity) }
+                    }
+                    for e in me.visible.as_slice() {
+                        var alive = false
+                        for o in self.players.as_slice() {
+                            if o.entity == e and o.ready and not o.kicked { alive = true }
+                        }
+                        if not alive { let _ = hide.push(e) }
+                    }
+                }
+                Some(me.id)
+            },
+            None => None,
+        }
+        let id = match viewer {
+            Some(id) => id,
+            None => {
+                show.deinit()
+                hide.deinit()
+                return
+            },
+        }
+        for e in show.as_slice() {
+            match self.info_update(e) {
+                Some(b) => self.push(id, b),
+                None => {},
+            }
+            match self.spawn_packet(e) {
+                Some(b) => self.push(id, b),
+                None => {},
+            }
+            match self.players.get_mut(v) {
+                Some(me) => { let _ = me.visible.push(e) },
+                None => {},
+            }
+        }
+        if hide.len() > 0 {
+            var ids = List(VarInt).init(self.alloc)
+            for e in hide.as_slice() {
+                let _ = ids.push(VarInt.of(e))
+                match self.players.get_mut(v) {
+                    Some(me) => me.forget(e),
+                    None => {},
+                }
+            }
+            self.emit(
+                id,
+                play.RemoveEntities,
+                &play.RemoveEntities {
+                    entities: Prefixed(VarInt, 1024).of(ids.as_slice()),
+                },
+            )
+            ids.deinit()
+        }
+        show.deinit()
+        hide.deinit()
+    }
+
+    // Spawn Entity for the player with entity `e`.
+    fn spawn_packet(self: &Self, e: i32) ?List(u8) {
+        for o in self.players.as_slice() {
+            if o.entity != e { continue }
+            let s = play.SpawnEntity {
+                id: VarInt.of(e),
+                uuid: o.profile.uuid,
+                kind: VarInt.of(version.ENTITY_PLAYER),
+                x: o.x,
+                y: o.y,
+                z: o.z,
+                pitch: Angle { v: angle(o.pitch) },
+                yaw: Angle { v: angle(o.yaw) },
+                head_yaw: Angle { v: angle(o.yaw) },
+                data: VarInt.of(0),
+                vx: 0,
+                vy: 0,
+                vz: 0,
+            }
+            return match encode(play.SpawnEntity, &s, self.alloc) {
+                Ok(b) => Some(b),
+                Err(_) => None,
+            }
+        }
+        None
+    }
+
+    // -- output -----------------------------------------------------------------
+
+    /// Sends the pending kicks and the batch (`try_send`; whatever does not
+    /// fit stays for the next tick).
+    pub fn flush(self: &mut Self, net: &InboxSender(ToNet)) void {
+        var keep = List(Kick).init(self.alloc)
+        let kicks = mem.replace(List(Kick), &mut self.kicks, List(Kick).init(self.alloc))
+        for k in kicks.as_slice() {
+            match net.try_send(ToNet.Kick(k.to, k.reason)) {
+                Ok(_) => {},
+                Err((_, back)) => {
+                    back.deinit()
+                    let _ = keep.push(k)
+                },
+            }
+        }
+        kicks.deinit()
+        let rest = mem.replace(List(Kick), &mut self.kicks, keep)
+        rest.deinit()
+        if self.out.len() == 0 { return }
+        let batch = mem.replace(List(Out), &mut self.out, List(Out).init(self.alloc))
+        match net.try_send(ToNet.Batch(batch)) {
+            Ok(_) => {},
+            Err((_, back)) => {
+                // The inbox is full: the batch comes back and this tick's
+                // payloads stay at its front (decisions D-416).
+                self.stats.handed_back = self.stats.handed_back +% 1
+                match back {
+                    ToNet.Batch(b) => {
+                        let newer = mem.replace(List(Out), &mut self.out, b)
+                        let empty = for o in newer.drain() {
+                            let Out { to, bytes } = o
+                            self.push(to, bytes)
+                        }
+                        empty.free_empty()
+                    },
+                    other => other.deinit(),
+                }
+            },
+        }
+    }
+
+    /// The stop path's first half: kick every player "Server closed".
+    pub fn kick_all(self: &mut Self) void {
+        self.stopping = true
+        var ids = List(ConnId).init(self.alloc)
+        for p in self.players.as_slice() {
+            if not p.kicked { let _ = ids.push(p.id) }
+        }
+        for id in ids.as_slice() { self.kick(id, Reason.Closed) }
+        ids.deinit()
+    }
+
+    /// Kicks queued but not sent yet.
+    pub fn kicks_pending(self: &Self) usize { self.kicks.len() }
+}
+
+// The move packets of `p` since the last broadcast (position and / or
+// rotation, or a teleport past 8 blocks; and the head rotation), its
+// entity; None when it did not move.
+fn move_packets(p: &mut Player, alloc: Allocator) ?(i32, ?List(u8), ?List(u8)) {
+    let fx = fixed(p.x)
+    let fy = fixed(p.y)
+    let fz = fixed(p.z)
+    let yaw = angle(p.yaw)
+    let pitch = angle(p.pitch)
+    let moved = fx != p.sent_x or fy != p.sent_y or fz != p.sent_z
+    let turned = yaw != p.sent_yaw or pitch != p.sent_pitch
+    if not moved and not turned { return None }
+    let dx = fx -% p.sent_x
+    let dy = fy -% p.sent_y
+    let dz = fz -% p.sent_z
+    let lim = fixed(DELTA_LIMIT)
+    let far = abs64(dx) >= abs64(lim) or abs64(dy) >= abs64(lim) or abs64(dz) >= abs64(lim)
+    let id = VarInt.of(p.entity)
+    let first: ?List(u8) = if far {
+        let t = play.TeleportEntity {
+            id: id,
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            yaw: Angle { v: yaw },
+            pitch: Angle { v: pitch },
+            on_ground: p.on_ground,
+        }
+        match encode(play.TeleportEntity, &t, alloc) {
+            Ok(b) => Some(b),
+            Err(_) => None,
+        }
+    } else if turned {
+        let t = play.EntityPositionRotation {
+            id: id,
+            dx: (i16.try_from(dx) ?? 0),
+            dy: (i16.try_from(dy) ?? 0),
+            dz: (i16.try_from(dz) ?? 0),
+            yaw: Angle { v: yaw },
+            pitch: Angle { v: pitch },
+            on_ground: p.on_ground,
+        }
+        match encode(play.EntityPositionRotation, &t, alloc) {
+            Ok(b) => Some(b),
+            Err(_) => None,
+        }
+    } else {
+        let t = play.EntityPosition {
+            id: id,
+            dx: (i16.try_from(dx) ?? 0),
+            dy: (i16.try_from(dy) ?? 0),
+            dz: (i16.try_from(dz) ?? 0),
+            on_ground: p.on_ground,
+        }
+        match encode(play.EntityPosition, &t, alloc) {
+            Ok(b) => Some(b),
+            Err(_) => None,
+        }
+    }
+    let head: ?List(u8) = if yaw != p.sent_yaw {
+        match encode(
+            play.HeadRotation,
+            &play.HeadRotation { id: id, yaw: Angle { v: yaw } },
+            alloc,
+        ) {
+            Ok(b) => Some(b),
+            Err(_) => None,
+        }
+    } else {
+        None
+    }
+    p.sent_x = fx
+    p.sent_y = fy
+    p.sent_z = fz
+    p.sent_yaw = yaw
+    p.sent_pitch = pitch
+    Some((p.entity, first, head))
+}
+
+// -- the thread -------------------------------------------------------------------
+
+/// Runs the tick thread until `Stop`; then the stop path (see the module
+/// doc).  Returns the counters.
+pub fn run(
+    alloc: Allocator,
+    clock: &Clock,
+    rng: &crypto.Random,
+    settings: Settings,
+    rx: Receiver(ToTick),
+    net: InboxSender(ToNet),
+) Stats {
+    var r = rx
+    var g = Game.init(alloc, settings)
+    let step = Duration.from_millis(TICK_MS)
+    var next = clock.now().checked_add(step) ?? clock.now()
+    var stop = false
+    while not stop {
+        // messages until the deadline
+        loop {
+            let now = clock.now()
+            let wait = next.since(now) ?? break
+            match r.recv_timeout(wait) {
+                Ok(m) => {
+                    if g.handle(m, clock) {
+                        stop = true
+                        break
+                    }
+                },
+                Err(RecvError.Timeout) => break,
+                Err(RecvError.Empty) => break,
+                Err(RecvError.Closed) => {
+                    stop = true
+                    break
+                },
+            }
+        }
+        if stop { break }
+        g.tick(clock, rng)
+        g.flush(&net)
+        // the next deadline; more than 10 ticks behind skips to now
+        next = next.checked_add(step) ?? clock.now()
+        let now = clock.now()
+        match now.since(next) {
+            Some(behind) => {
+                let ticks = (behind.as_millis() / (TICK_MS as u128)).truncate(u64)
+                if ticks > MAX_CATCH_UP {
+                    g.stats.overruns = g.stats.overruns +% ticks
+                    next = now.checked_add(step) ?? now
+                }
+            },
+            None => {},
+        }
+    }
+    stop_path(&mut g, &mut r, &net, clock)
+    r.close()
+    let stats = g.stats
+    g.deinit()
+    stats
+}
+
+// Kicks everyone, sends `Shutdown`, then drains `ToTick` until every
+// joined connection has left (or `STOP_WAIT_MS` passed).
+fn stop_path(g: &mut Game, r: &mut Receiver(ToTick), net: &InboxSender(ToNet), clock: &Clock) void {
+    g.kick_all()
+    let deadline = clock.now().checked_add(Duration.from_millis(STOP_WAIT_MS)) ?? clock.now()
+    // the kicks and the last batch, retried until they fit
+    while g.kicks_pending() > 0 or g.pending() > 0 {
+        g.flush(net)
+        if clock.now().since(deadline).is_some() { break }
+        if g.kicks_pending() > 0 or g.pending() > 0 { clock.sleep(Duration.from_millis(1)) }
+    }
+    match net.send(ToNet.Shutdown) {
+        Ok(_) => {},
+        Err((_, m)) => m.deinit(),
+    }
+    while g.len() > 0 {
+        let now = clock.now()
+        if now.since(deadline).is_some() { break }
+        match r.recv_timeout(Duration.from_millis(TICK_MS)) {
+            Ok(m) => { let _ = g.handle(m, clock) },
+            Err(RecvError.Closed) => break,
+            Err(_) => {},
+        }
+        // a late Joined is kicked at once
+        if g.kicks_pending() > 0 {
+            let leftovers = mem.replace(List(Kick), &mut g.kicks, List(Kick).init(g.alloc))
+            leftovers.deinit()
+        }
+    }
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import mc.auth.offline
+import mc.auth.session.Prop
+import mc.net.msg.CHANNEL_CAP
+import mc.proto.ids
+import mc.proto.reader.Reader
+import std.fiber.Inbox
+import std.str.Str
+import std.str.String
+import std.testing
+
+fn test_profile(alloc: Allocator, name: []u8) !Profile {
+    var n = String.new(alloc)
+    errdefer n.deinit()
+    n.push_str(Str.from_utf8(name)?)?
+    Ok(Profile { uuid: offline.offline_uuid(name), name: n, props: List(Prop).init(alloc) })
+}
+
+fn test_settings() Settings { Settings { view_distance: 2, keepalive_ms: 10000, max_players: 20 } }
+
+fn info(view: ViewDistance) ClientInfo { ClientInfo { view: view, skin_parts: 127, main_hand: 1 } }
+
+// The packet IDs of the payloads queued for `to`, in order, then clears
+// the batch.
+fn sent_to(g: &mut Game, to: ConnId, out: &mut List(i32)) void {
+    out.clear()
+    for o in g.out.as_slice() {
+        if not same_conn(o.to, to) { continue }
+        var r = Reader.of(o.bytes.as_slice())
+        match r.read_varint() {
+            Ok(id) => { let _ = out.push(id) },
+            Err(_) => {},
+        }
+    }
+}
+
+fn count(xs: &List(i32), id: i32) usize {
+    var n: usize = 0
+    for x in xs.as_slice() {
+        if x == id { n = n +% 1 }
+    }
+    n
+}
+
+fn index_of(xs: &List(i32), id: i32) usize {
+    var i: usize = 0
+    for x in xs.as_slice() {
+        if x == id { return i }
+        i = i +% 1
+    }
+    i
+}
+
+fn joined(g: &mut Game, name: []u8, index: u32, clock: &Clock) !ConnId {
+    let id = ConnId { index: index, gen: 1 }
+    let p = test_profile(g.alloc, name)?
+    let _ = g.handle(ToTick.Joined(id, p, info(8)), clock)
+    let _ = g.handle(ToTick.Packet(id, PlayIn.TeleportConfirm(1)), clock)
+    Ok(id)
+}
+
+fn clear_out(g: &mut Game) void {
+    let old = mem.replace(List(Out), &mut g.out, List(Out).init(g.alloc))
+    old.deinit()
+}
+
+test "a join's packets in order, then the tab list and the hotbar" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var g = Game.init(alloc, test_settings())
+    errdefer g.deinit()
+    var got = List(i32).init(alloc)
+    errdefer got.deinit()
+    let id = ConnId { index: 0, gen: 1 }
+    let _ = g.handle(ToTick.Joined(id, test_profile(alloc, "Alice")?, info(12)), env.clock())
+    sent_to(&mut g, id, &mut got)
+    testing.expect_eq(i32, ids.PLAY_CB_LOGIN, *(got.get(0) ?? &0))?
+    testing.expect_eq(i32, ids.PLAY_CB_GAME_EVENT, *(got.get(1) ?? &0))?
+    testing.expect_eq(i32, ids.PLAY_CB_SET_CENTER_CHUNK, *(got.get(2) ?? &0))?
+    testing.expect_eq(i32, ids.PLAY_CB_CHUNK_BATCH_START, *(got.get(3) ?? &0))?
+    // the view is the smaller distance (2: 25 chunks), at most 16 a tick
+    testing.expect_eq(usize, CHUNKS_PER_TICK, count(&got, ids.PLAY_CB_CHUNK_DATA))?
+    testing.expect(
+        index_of(&got, ids.PLAY_CB_SPAWN_POSITION) < index_of(&got, ids.PLAY_CB_SYNC_POSITION),
+    )?
+    testing.expect_eq(usize, 0, count(&got, ids.PLAY_CB_PLAYER_INFO_UPDATE))?
+    clear_out(&mut g)
+    // the next tick streams the other 9
+    g.tick(env.clock(), env.random())
+    sent_to(&mut g, id, &mut got)
+    testing.expect_eq(usize, 9, count(&got, ids.PLAY_CB_CHUNK_DATA))?
+    clear_out(&mut g)
+    // a wrong teleport ID is ignored; the right one enters the world
+    let _ = g.handle(ToTick.Packet(id, PlayIn.TeleportConfirm(5)), env.clock())
+    sent_to(&mut g, id, &mut got)
+    testing.expect_eq(usize, 0, got.len())?
+    let _ = g.handle(ToTick.Packet(id, PlayIn.TeleportConfirm(1)), env.clock())
+    sent_to(&mut g, id, &mut got)
+    testing.expect_eq(usize, 2, got.len())?
+    testing.expect_eq(i32, ids.PLAY_CB_PLAYER_INFO_UPDATE, *(got.get(0) ?? &0))?
+    testing.expect_eq(i32, ids.PLAY_CB_SET_CONTAINER_CONTENT, *(got.get(1) ?? &0))?
+    let _ = g.handle(ToTick.Left(id), env.clock())
+    testing.expect_eq(usize, 0, g.len())?
+    got.deinit()
+    g.deinit()
+    env.finish()
+}
+
+test "a broadcast is encoded once and copied per recipient" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var g = Game.init(alloc, test_settings())
+    errdefer g.deinit()
+    let a = joined(&mut g, "Ann", 0, env.clock())?
+    let _ = joined(&mut g, "Bob", 1, env.clock())?
+    let _ = joined(&mut g, "Cid", 2, env.clock())?
+    clear_out(&mut g)
+    let b0 = g.stats.broadcasts
+    let c0 = g.stats.copies
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    text.extend_from_slice("hi")?
+    let _ = g.handle(ToTick.Packet(a, PlayIn.Chat(text)), env.clock())
+    testing.expect_eq(u64, b0 +% 1, g.stats.broadcasts)?
+    testing.expect_eq(u64, c0 +% 3, g.stats.copies)?
+    testing.expect_eq(usize, 3, g.pending())?
+    // a command is answered to its sender only
+    let _ = g.handle(ToTick.Packet(a, PlayIn.Command), env.clock())
+    testing.expect_eq(usize, 4, g.pending())?
+    g.deinit()
+    env.finish()
+}
+
+test "moves: a delta, a teleport past 8 blocks, NaN kicks, 100 blocks teleports back" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var g = Game.init(alloc, test_settings())
+    errdefer g.deinit()
+    var got = List(i32).init(alloc)
+    errdefer got.deinit()
+    let a = joined(&mut g, "Ann", 0, env.clock())?
+    let b = joined(&mut g, "Bob", 1, env.clock())?
+    g.tick(env.clock(), env.random())
+    clear_out(&mut g)
+    let step = Move {
+        has_pos: true,
+        x: 9.5,
+        y: -60.0,
+        z: 8.5,
+        has_look: false,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: true
+    }
+    let _ = g.handle(ToTick.Packet(b, PlayIn.Move(step)), env.clock())
+    g.tick(env.clock(), env.random())
+    sent_to(&mut g, a, &mut got)
+    testing.expect_eq(usize, 1, count(&got, ids.PLAY_CB_ENTITY_POSITION))?
+    clear_out(&mut g)
+    let far = Move {
+        has_pos: true,
+        x: 29.5,
+        y: -60.0,
+        z: 8.5,
+        has_look: true,
+        yaw: 90.0,
+        pitch: 0.0,
+        on_ground: true
+    }
+    let _ = g.handle(ToTick.Packet(b, PlayIn.Move(far)), env.clock())
+    g.tick(env.clock(), env.random())
+    sent_to(&mut g, a, &mut got)
+    testing.expect_eq(usize, 1, count(&got, ids.PLAY_CB_TELEPORT_ENTITY))?
+    testing.expect_eq(usize, 1, count(&got, ids.PLAY_CB_HEAD_ROTATION))?
+    clear_out(&mut g)
+    // over 100 blocks: Synchronize Player Position back, moves ignored until confirmed
+    let jump = Move {
+        has_pos: true,
+        x: 500.0,
+        y: -60.0,
+        z: 8.5,
+        has_look: false,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: true
+    }
+    let _ = g.handle(ToTick.Packet(b, PlayIn.Move(jump)), env.clock())
+    sent_to(&mut g, b, &mut got)
+    testing.expect_eq(usize, 1, count(&got, ids.PLAY_CB_SYNC_POSITION))?
+    // NaN: kicked
+    let bad = Move {
+        has_pos: true,
+        x: 0.0 / 0.0,
+        y: -60.0,
+        z: 8.5,
+        has_look: false,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: true
+    }
+    let _ = g.handle(ToTick.Packet(b, PlayIn.Move(bad)), env.clock())
+    testing.expect_eq(usize, 1, g.kicks_pending())?
+    let _ = g.handle(ToTick.Left(b), env.clock())
+    let _ = g.handle(ToTick.Left(a), env.clock())
+    got.deinit()
+    g.deinit()
+    env.finish()
+}
+
+test "keep-alives: sent each interval, a kick after three" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var s = test_settings()
+    s.keepalive_ms = 1
+    var g = Game.init(alloc, s)
+    errdefer g.deinit()
+    var got = List(i32).init(alloc)
+    errdefer got.deinit()
+    let a = joined(&mut g, "Ann", 0, env.clock())?
+    clear_out(&mut g)
+    env.clock().sleep(Duration.from_millis(2))
+    g.tick(env.clock(), env.random())
+    sent_to(&mut g, a, &mut got)
+    testing.expect_eq(usize, 1, count(&got, ids.PLAY_CB_KEEP_ALIVE))?
+    testing.expect_eq(usize, 0, g.kicks_pending())?
+    env.clock().sleep(Duration.from_millis(5))
+    g.tick(env.clock(), env.random())
+    testing.expect_eq(usize, 1, g.kicks_pending())?
+    got.deinit()
+    g.deinit()
+    env.finish()
+}
+
+test "a full inbox hands the batch back: merged, never lost; drained at shutdown" (
+    alloc: Allocator,
+) {
+    var ib = Inbox(ToNet).init(alloc, 1)?
+    errdefer ib.deinit()
+    let tx = ib.sender()
+    var g = Game.init(alloc, test_settings())
+    errdefer g.deinit()
+    // the inbox is full
+    match tx.try_send(ToNet.Shutdown) {
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    let to = ConnId { index: 3, gen: 1 }
+    g.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 1 })
+    g.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 2 })
+    g.flush(&tx)
+    testing.expect_eq(u64, 1, g.stats.handed_back)?
+    testing.expect_eq(usize, 2, g.pending())?
+    // the next tick's payloads join the batch
+    g.emit(to, play.KeepAliveOut, &play.KeepAliveOut { id: 3 })
+    g.kick(to, Reason.KeepAlive)
+    g.flush(&tx)
+    testing.expect_eq(usize, 3, g.pending())?
+    testing.expect_eq(usize, 1, g.kicks_pending())?
+    // room again: the merged batch goes, in order, then the kick waits in
+    // the inbox with it at shutdown and is disposed with the inbox
+    var rx = ib.receiver() ?? return Err(error.NoReceiver)
+    errdefer rx.close()
+    match rx.try_recv() {
+        Ok(m) => m.deinit(),
+        Err(_) => {},
+    }
+    g.flush(&tx)
+    testing.expect_eq(usize, 0, g.kicks_pending())?
+    testing.expect_eq(usize, 3, g.pending())?
+    match rx.try_recv() {
+        Ok(m) => m.deinit(),
+        Err(_) => {},
+    }
+    g.flush(&tx)
+    testing.expect_eq(usize, 0, g.pending())?
+    testing.expect_eq(usize, 1, ib.len())?
+    rx.close()
+    g.deinit()
+    ib.deinit()
+}
+
+test "a second login of a name removes the first at once" (env: Env) {
+    errdefer env.finish()
+    let alloc = env.allocator()
+    var g = Game.init(alloc, test_settings())
+    errdefer g.deinit()
+    let a = joined(&mut g, "Twin", 0, env.clock())?
+    let b = joined(&mut g, "Twin", 1, env.clock())?
+    testing.expect_eq(usize, 1, g.len())?
+    testing.expect_eq(usize, 1, g.kicks_pending())?
+    // the first one's Left finds nothing; the second stays
+    let _ = g.handle(ToTick.Left(a), env.clock())
+    testing.expect_eq(usize, 1, g.len())?
+    let _ = g.handle(ToTick.Left(b), env.clock())
+    testing.expect_eq(usize, 0, g.len())?
+    g.deinit()
+    env.finish()
+}
+
+// Compile-time values of the game rules and tables (a comptime-made
+// constant through the same functions as at run time).
+const SPAWN_CHUNK: i32 = world.chunk_of(block_of(SPAWN_X))
+const PLACED_BY_DIRT: u16 = version.ITEM_TO_BLOCK[28]
+
+test "comptime game constants" {
+    testing.expect_eq(i32, 0, SPAWN_CHUNK)?
+    testing.expect_eq(u16, version.STATE_DIRT, PLACED_BY_DIRT)?
+    testing.expect_eq(u8, 64, angle(90.0))?
+    testing.expect_eq(u8, 192, angle(-90.0))?
+    testing.expect_eq(u64, 3, chunk_distance(-1, 2, 2, 0))?
+    let _ = CHANNEL_CAP
+}

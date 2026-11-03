@@ -1,6 +1,13 @@
 // mc.version: every version-specific number except the packet IDs (those
 // are in mc.proto.ids), so a version bump touches this file and ids.charmi
 // (docs/minecraft-protocol.md mirrors both).
+//
+// From 6.1b also the data the configuration and play states need, as
+// comptime `const` tables: the registries' entry names (`@embed_file` of
+// data/registries.json, parsed while compiling), the block states, items,
+// the item-to-block table and the entity types this server uses (decisions
+// D-411).  Each table line names its minecraft-data source in a comment,
+// which tests/minecraft/test_data.py checks against the vendored extract.
 package mc
 
 /// The release this server speaks.
@@ -18,3 +25,352 @@ pub const OUTDATED_SERVER: []u8 = "Outdated server! I'm still on 1.21.1"
 
 /// The NBT nesting limit vanilla enforces (and so does mc.nbt).
 pub const NBT_MAX_DEPTH: usize = 512
+
+// -- the configuration state ----------------------------------------------------
+
+/// The data pack both sides know (Known Packs): `minecraft:core` 1.21.1.
+pub const PACK_NAMESPACE: []u8 = "minecraft"
+pub const PACK_ID: []u8 = "core"
+pub const PACK_VERSION: []u8 = "1.21.1"
+
+/// The one feature flag (Feature Flags).
+pub const FEATURE_VANILLA: []u8 = "minecraft:vanilla"
+
+// -- registries (data/registries.json, parsed at compile time) ------------------
+
+const REGISTRY_JSON = @embed_file("data/registries.json")
+
+/// One registry: its identifier and its entries, `ENTRIES[first ..
+/// first + count]`, in the order sent (an entry's index is its network
+/// ID: `plains` is biome 39).
+pub const Registry = struct {
+    pub id: []u8,
+    pub first: usize,
+    pub count: usize,
+}
+
+// The index of the closing quote of the string whose contents start at
+// `s` (`d.len` if it is not closed).  Names hold no escapes.
+fn string_end(d: []u8, s: usize) usize {
+    var i = s
+    while i < d.len {
+        if *(d.get(i) ?? return d.len) == 34 { return i }
+        i = i +% 1
+    }
+    d.len
+}
+
+// (registries, entries) of the document: each `[` opens a registry, each
+// string inside it is an entry.
+fn count_registries(d: []u8) (usize, usize) {
+    var regs: usize = 0
+    var entries: usize = 0
+    var in_array = false
+    var i: usize = 0
+    while i < d.len {
+        let c = *(d.get(i) ?? return (regs, entries))
+        if c == 34 {
+            if in_array { entries = entries +% 1 }
+            i = string_end(d, i +% 1) +% 1
+            continue
+        }
+        if c == 91 {
+            in_array = true
+            regs = regs +% 1
+        }
+        if c == 93 { in_array = false }
+        i = i +% 1
+    }
+    (regs, entries)
+}
+
+const REGISTRY_COUNTS = count_registries(REGISTRY_JSON)
+/// The registries sent (one Registry Data each).
+pub const REGISTRY_COUNT: usize = REGISTRY_COUNTS.0
+/// Their entries, all together.
+pub const ENTRY_COUNT: usize = REGISTRY_COUNTS.1
+
+const ParsedRegistries = struct {
+    regs: [REGISTRY_COUNT]Registry,
+    entries: [ENTRY_COUNT][]u8,
+}
+
+// The registries and entries, as slices of the embedded bytes.  A string
+// outside an array is a key; a key followed by a string (`_source`) is
+// skipped, one followed by `[` names the registry.
+fn parse_registries(d: []u8) ParsedRegistries {
+    var out = ParsedRegistries {
+        regs: [Registry { id: "", first: 0, count: 0 }] ** REGISTRY_COUNT,
+        entries: [""] ** ENTRY_COUNT,
+    }
+    var key: []u8 = ""
+    var have_key = false
+    var in_array = false
+    var r: usize = 0
+    var n: usize = 0
+    var i: usize = 0
+    while i < d.len {
+        let c = *(d.get(i) ?? return out)
+        if c == 34 {
+            let e = string_end(d, i +% 1)
+            let s = d.slice(i +% 1, e) ?? ""
+            if in_array {
+                if n < ENTRY_COUNT { out.entries[n] = s }
+                n = n +% 1
+                if r > 0 and r <= REGISTRY_COUNT {
+                    out.regs[r - 1].count = out.regs[r - 1].count +% 1
+                }
+            } else if have_key {
+                have_key = false
+            } else {
+                key = s
+                have_key = true
+            }
+            i = e +% 1
+            continue
+        }
+        if c == 91 {
+            in_array = true
+            if r < REGISTRY_COUNT { out.regs[r] = Registry { id: key, first: n, count: 0 } }
+            r = r +% 1
+            have_key = false
+        }
+        if c == 93 { in_array = false }
+        i = i +% 1
+    }
+    out
+}
+
+const PARSED_REGISTRIES = parse_registries(REGISTRY_JSON)
+/// The registries, in the order sent.
+pub const REGISTRIES: [REGISTRY_COUNT]Registry = PARSED_REGISTRIES.regs
+/// Every registry's entry names.
+pub const ENTRIES: [ENTRY_COUNT][]u8 = PARSED_REGISTRIES.entries
+
+fn same(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        if *(a.get(i) ?? return false) != *(b.get(i) ?? return false) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+/// The network ID of `name` in the registry `reg` (its index there), or
+/// -1.  Used at compile time for the constants below.
+pub fn registry_index(reg: []u8, name: []u8) i32 {
+    for g in &REGISTRIES {
+        if same(g.id, reg) {
+            var k: usize = 0
+            while k < g.count {
+                let e = ENTRIES.get(g.first +% k) ?? return -1
+                if same(*e, name) { return i32.try_from(k) ?? -1 }
+                k = k +% 1
+            }
+        }
+    }
+    -1
+}
+
+/// The number of entries of the registry `reg` (0 if it is not sent).
+pub fn registry_size(reg: []u8) usize {
+    for g in &REGISTRIES {
+        if same(g.id, reg) { return g.count }
+    }
+    0
+}
+
+/// The flat world's biome and the dimension type of the one world.
+pub const BIOME_PLAINS: i32 = registry_index("minecraft:worldgen/biome", "minecraft:plains")
+pub const DIMENSION_OVERWORLD: i32 = registry_index(
+    "minecraft:dimension_type",
+    "minecraft:overworld",
+)
+
+// The checklist's counts (minecraft-data's dimensionCodec): a wrong or
+// truncated registries.json fails the build.
+comptime {
+    comptime if REGISTRY_COUNT != 11 or ENTRY_COUNT != 313 {
+        @compile_error("mc.version: data/registries.json must hold 11 registries with 313 entries")
+    }
+    comptime if registry_size("minecraft:worldgen/biome") != 64 or
+        registry_size("minecraft:damage_type") != 47 or
+        registry_size("minecraft:painting_variant") != 50 {
+        @compile_error("mc.version: a registry of data/registries.json has the wrong size")
+    }
+    comptime if BIOME_PLAINS != 39 or DIMENSION_OVERWORLD != 0 {
+        @compile_error("mc.version: plains must be biome 39 and overworld dimension type 0")
+    }
+}
+
+// -- the world ------------------------------------------------------------------
+
+/// The overworld's lowest block y and its height (24 sections of 16).
+pub const MIN_Y: i32 = -64
+pub const HEIGHT: i32 = 384
+pub const SECTIONS: usize = 24
+/// Light sections: one below and one above the world.
+pub const LIGHT_SECTIONS: usize = 26
+/// The world's name in Login (play).
+pub const WORLD_NAME: []u8 = "minecraft:overworld"
+
+// -- block states (minecraft-data data/pc/1.21.1/blocks.json) -------------------
+
+/// Every block state of 1.21.1 (`maxStateId` + 1 of the last block).
+pub const STATE_COUNT: u32 = 26684
+
+/// The bits per entry of the direct palette: the bits of `STATE_COUNT - 1`.
+pub const DIRECT_BITS: u8 = bits_for(STATE_COUNT -% 1)
+
+/// The bits needed for the values 0 ..= v.
+pub fn bits_for(v: u32) u8 {
+    var b: u8 = 0
+    var x = v
+    while x > 0 and b < 32 {
+        b = b + 1
+        x = x >> 1
+    }
+    b
+}
+
+/// A block this server places, with its default state.
+pub const BlockInfo = struct {
+    pub name: []u8,
+    /// minecraft-data's block `id`.
+    pub id: u16,
+    /// Its default state (the one placed).
+    pub state: u16,
+}
+
+pub const STATE_AIR: u16 = 0  // block air id 0 state 0
+pub const STATE_STONE: u16 = 1  // block stone id 1 state 1
+pub const STATE_GRASS_BLOCK: u16 = 9  // block grass_block id 8 state 9 (snowy=false; snowy=true is 8)
+pub const STATE_DIRT: u16 = 10  // block dirt id 9 state 10
+pub const STATE_COBBLESTONE: u16 = 14  // block cobblestone id 12 state 14
+pub const STATE_OAK_PLANKS: u16 = 15  // block oak_planks id 13 state 15
+pub const STATE_BEDROCK: u16 = 79  // block bedrock id 31 state 79
+pub const STATE_SAND: u16 = 112  // block sand id 34 state 112
+pub const STATE_OAK_LOG: u16 = 131  // block oak_log id 46 state 131 (axis=y)
+pub const STATE_GLASS: u16 = 519  // block glass id 94 state 519
+pub const STATE_BRICKS: u16 = 2093  // block bricks id 165 state 2093
+
+/// The blocks above, as a table.
+pub const BLOCKS: [11]BlockInfo = [
+    BlockInfo { name: "air", id: 0, state: STATE_AIR },
+    BlockInfo { name: "stone", id: 1, state: STATE_STONE },
+    BlockInfo { name: "grass_block", id: 8, state: STATE_GRASS_BLOCK },
+    BlockInfo { name: "dirt", id: 9, state: STATE_DIRT },
+    BlockInfo { name: "cobblestone", id: 12, state: STATE_COBBLESTONE },
+    BlockInfo { name: "oak_planks", id: 13, state: STATE_OAK_PLANKS },
+    BlockInfo { name: "bedrock", id: 31, state: STATE_BEDROCK },
+    BlockInfo { name: "sand", id: 34, state: STATE_SAND },
+    BlockInfo { name: "oak_log", id: 46, state: STATE_OAK_LOG },
+    BlockInfo { name: "glass", id: 94, state: STATE_GLASS },
+    BlockInfo { name: "bricks", id: 165, state: STATE_BRICKS },
+]
+
+// -- items (minecraft-data data/pc/1.21.1/items.json) ---------------------------
+
+/// Item IDs are below this (1,333 items).
+pub const ITEM_COUNT: usize = 1333
+
+/// An item that places a block.
+pub const ItemInfo = struct {
+    pub name: []u8,
+    pub id: i32,
+    /// The block state it places.
+    pub block: u16,
+}
+
+pub const ITEM_STONE: i32 = 1  // item stone id 1
+pub const ITEM_GRASS_BLOCK: i32 = 27  // item grass_block id 27
+pub const ITEM_DIRT: i32 = 28  // item dirt id 28
+pub const ITEM_COBBLESTONE: i32 = 35  // item cobblestone id 35
+pub const ITEM_OAK_PLANKS: i32 = 36  // item oak_planks id 36
+pub const ITEM_BEDROCK: i32 = 56  // item bedrock id 56
+pub const ITEM_SAND: i32 = 57  // item sand id 57
+pub const ITEM_OAK_LOG: i32 = 132  // item oak_log id 132
+pub const ITEM_GLASS: i32 = 188  // item glass id 188
+pub const ITEM_BRICKS: i32 = 285  // item bricks id 285
+
+pub const ITEMS: [10]ItemInfo = [
+    ItemInfo { name: "stone", id: ITEM_STONE, block: STATE_STONE },
+    ItemInfo { name: "grass_block", id: ITEM_GRASS_BLOCK, block: STATE_GRASS_BLOCK },
+    ItemInfo { name: "dirt", id: ITEM_DIRT, block: STATE_DIRT },
+    ItemInfo { name: "cobblestone", id: ITEM_COBBLESTONE, block: STATE_COBBLESTONE },
+    ItemInfo { name: "oak_planks", id: ITEM_OAK_PLANKS, block: STATE_OAK_PLANKS },
+    ItemInfo { name: "bedrock", id: ITEM_BEDROCK, block: STATE_BEDROCK },
+    ItemInfo { name: "sand", id: ITEM_SAND, block: STATE_SAND },
+    ItemInfo { name: "oak_log", id: ITEM_OAK_LOG, block: STATE_OAK_LOG },
+    ItemInfo { name: "glass", id: ITEM_GLASS, block: STATE_GLASS },
+    ItemInfo { name: "bricks", id: ITEM_BRICKS, block: STATE_BRICKS },
+]
+
+// The block state each item ID places (0, air: none), built while
+// compiling from `ITEMS`.
+fn item_table() [1333]u16 {
+    var t: [1333]u16 = [0u16] ** 1333
+    for it in &ITEMS {
+        let i = usize.try_from(it.id) ?? continue
+        if i < 1333 { t[i] = it.block }
+    }
+    t
+}
+
+/// Item ID -> the block state it places (0: none).
+pub const ITEM_TO_BLOCK: [1333]u16 = item_table()
+
+/// The block state the item `id` places, if it places one.
+pub fn block_of_item(id: i32) ?u16 {
+    let i = usize.try_from(id) ?? return None
+    let s = *(ITEM_TO_BLOCK.get(i) ?? return None)
+    if s == STATE_AIR { return None }
+    Some(s)
+}
+
+/// The hotbar every player gets (Set Container Content, slots 36..44).
+pub const HOTBAR: [9]i32 = [
+    ITEM_STONE,
+    ITEM_GRASS_BLOCK,
+    ITEM_DIRT,
+    ITEM_COBBLESTONE,
+    ITEM_OAK_PLANKS,
+    ITEM_SAND,
+    ITEM_OAK_LOG,
+    ITEM_GLASS,
+    ITEM_BRICKS,
+]
+
+comptime {
+    comptime if DIRECT_BITS != 15 { @compile_error("mc.version: the direct palette has 15 bits") }
+    comptime if ITEM_TO_BLOCK[28] != STATE_DIRT or ITEM_TO_BLOCK[0] != STATE_AIR {
+        @compile_error("mc.version: the item-to-block table is wrong")
+    }
+}
+
+// -- entity types (minecraft-data data/pc/1.20.5/entities.json, 1.21.1's) ------
+
+pub const ENTITY_PLAYER: i32 = 128  // entity player id 128
+
+// -- tests ---------------------------------------------------------------------
+
+import std.testing
+
+test "registry lookups, the item table, the palette bits" {
+    testing.expect_eq(i32, 39, registry_index("minecraft:worldgen/biome", "minecraft:plains"))?
+    testing.expect_eq(i32, -1, registry_index("minecraft:worldgen/biome", "minecraft:nowhere"))?
+    testing.expect_eq(i32, -1, registry_index("minecraft:nothing", "minecraft:plains"))?
+    testing.expect_eq(usize, 7, registry_size("minecraft:chat_type"))?
+    testing.expect_eq(usize, 313, ENTRY_COUNT)?
+    testing.expect_eq(u16, STATE_BRICKS, block_of_item(ITEM_BRICKS) ?? 0)?
+    testing.expect(
+        block_of_item(0).is_none() and
+            block_of_item(-1).is_none() and
+            block_of_item(5000).is_none(),
+    )?
+    testing.expect(
+        bits_for(0) == 0 and bits_for(1) == 1 and bits_for(255) == 8 and bits_for(256) == 9,
+    )?
+    for i in HOTBAR { testing.expect(block_of_item(i).is_some())? }
+}
