@@ -196,8 +196,9 @@ def owned_field(st: T.StructType, fty: T.Type) -> T.Type:
 
 def interior_mut(ty: T.Type) -> bool:
     """True if ``ty`` is a std struct whose methods store values through a
-    shared reference to it (``INTERIOR_MUT``: `Channel(T)`, `Inbox(T)`;
-    decisions D-400): memory behind a ``&`` of it is writable."""
+    shared reference to it (``INTERIOR_MUT``: `Channel(T)`, `Inbox(T)`,
+    `Mutex(T)`, `RwLock(T)`; decisions D-400, D-410): memory behind a ``&``
+    of it is writable."""
     return isinstance(ty, T.StructType) and ty.interior
 
 
@@ -653,6 +654,12 @@ class _FnChecker:
         # Phase 6d (D-353): the locals a refused scoped-thread closure
         # borrows; later errors about their loans are not reported.
         self.thread_refused: set[int] = set()
+        # Phase 6.1a fixer (D-410): the loans a scoped thread's closure holds
+        # (``collect_thread_loans``); while one is live, its owner may not
+        # receive a loan a scoped thread could not hold.
+        self.thread_loans: set[int] = set()
+        # loan -> (source position, span, block, message, owner) of its first refused inflow
+        self.inflow_found: dict[int, tuple[int, Span | None, cir.BasicBlock | None, str, int]] = {}
         self.cur_block: cir.BasicBlock | None = None  # the block of the check pass (D-161)
         self.unrolled_seen: set[tuple] = set()  # errors of unrolled iterations, once each (D-161)
         # parameter local id -> its EXTERNAL pseudo-loan (decisions D-097)
@@ -1213,6 +1220,13 @@ class _FnChecker:
                     stored.append(lid)
             if len(stored) == 0:
                 continue
+            own_path = self.held(h, a.place.local)
+            others: set[int] = set()
+            for b2 in inst.args:
+                if b2 is a or isinstance(b2, cir.Const):
+                    continue
+                for l2 in self.operand_loans(h, b2):
+                    others.add(l2)
             if isinstance(aty, T.DynType):
                 # Behind a `dyn I` view only I's methods reach the erased
                 # memory, so only a holder type that can keep a reference
@@ -1267,13 +1281,24 @@ class _FnChecker:
                 # (phase 5b; e.g. the Gpa an Arena's `Allocator` views).
                 # A shared loan of an `INTERIOR_MUT` struct is written as a
                 # `&mut` one, when the argument reaches that struct through
-                # a `&` of it (a sender's channel; D-400).
-                shared_only = not self.loans[tl].mut and not (interior_mut(tty) and tty in reachable)
+                # a `&` of it (a sender's channel; D-400), or reaches memory
+                # inside it (a `Mutex`'s value through its guard's `get_mut`,
+                # D-410).
+                shared_only = not self.loans[tl].mut and not (interior_mut(tty) and self.reaches_inside(tty, reachable))
+                # Written through a shared loan, an `INTERIOR_MUT` struct
+                # receives what the other arguments bring, not the loans of
+                # the path this argument took to it (`&mut g` of a guard,
+                # `&tx` of a sender): std's methods on it store only `T`
+                # values passed in, and no `T` can hold a reference to its
+                # own guard or sender (D-410).
+                via_part = not self.loans[tl].mut and not shared_only
                 inner: list[T.Type] = []
                 if shared_only:
                     inner = self.writable_of(tty, False)
                 for sl in stored:
                     if sl == tl:
+                        continue
+                    if via_part and sl in own_path and sl not in others:
                         continue
                     if self.is_ext(sl):
                         if shared_only:
@@ -1394,6 +1419,14 @@ class _FnChecker:
                 for m in mem_tys:
                     if self.has_part(m, pt):
                         return True
+        return False
+
+    def reaches_inside(self, holder: T.Type, reachable: list[T.Type]) -> bool:
+        """True if a writable memory type an argument reaches is ``holder``
+        or a part of it (D-400, D-410)."""
+        for rt in reachable:
+            if rt == holder or self.has_part(holder, rt):
+                return True
         return False
 
     def has_part(self, container: T.Type, ty: T.Type) -> bool:
@@ -1763,6 +1796,122 @@ class _FnChecker:
                                 "of this thread is refused -- allocate in the thread from `heap.page()` or an "
                                 "`env.allocator()` (spec 7.4, decisions D-353)")
                 return
+
+    def collect_thread_loans(self, order: list[cir.BasicBlock], preds: dict[int, list[cir.BasicBlock]],
+                             outs: dict[int, dict[int, set[int]]]) -> None:
+        """The loans on this frame's places that a scoped thread's closure
+        holds at its ``Scope.spawn`` (phase 6.1a fixer, D-410): a replay of
+        the may-hold states, only in a function that starts scoped threads."""
+        spawns = False
+        for b in order:
+            for inst in b.insts:
+                if (isinstance(inst, cir.Call) and isinstance(inst.func, cir.Function)
+                        and inst.func.thread_spawn == "scoped"):
+                    spawns = True
+        if not spawns:
+            return
+        for b in order:
+            h = self.holds_in(b, preds, outs)
+            for i, inst in enumerate(b.insts):
+                if (isinstance(inst, cir.Call) and isinstance(inst.func, cir.Function)
+                        and inst.func.thread_spawn == "scoped"):
+                    for a in inst.args:
+                        if isinstance(a, cir.Const):
+                            continue
+                        if T.closure_info(self.fn.operand_type(a)) is None:
+                            continue
+                        for lid in self.operand_loans(h, a):
+                            if not self.loans[lid].external:
+                                self.thread_loans.add(lid)
+                self.transfer_holds(h, b.id, i, inst)
+
+    def thread_shared(self, h: dict[int, set[int]], live: set[int]) -> list[int]:
+        """The locals a running scoped thread borrows before a call: a live
+        value -- its handle -- holds the closure's loan of them (D-410)."""
+        out: list[int] = []
+        for lid in sorted(self.loans_of(h, live, -1)):
+            if lid not in self.thread_loans:
+                continue
+            owner = self.loans[lid].place.local
+            if owner not in out:
+                out.append(owner)
+        return out
+
+    def check_thread_inflow(self, h: dict[int, set[int]], shared: list[int], block_id: int, idx: int,
+                            inst: cir.Inst, blk: cir.BasicBlock) -> None:
+        """A call may store a value into memory a running scoped thread
+        borrows -- a `Channel` through its `Sender`, a `Mutex`'s value
+        through its guard (interior mutability, D-400): the other thread
+        may then take it, so its loans must be ones a scoped thread could
+        hold (``check_thread_loans``): a shared loan of a `Sync` owner, a
+        mutable one of a `Send` owner, memory reached through a parameter
+        whose type is `Send` (phase 6.1a review #1, D-410).  What the call
+        stores is replayed on a copy of the state with the owners emptied
+        (in a loop an owner already holds what an earlier iteration
+        stored).  Called before the instruction's transfer (a call, or an
+        assignment through a guard's `get_mut()`).  C011 there, once per
+        loan."""
+        if len(shared) == 0:
+            return
+        span = inst.span
+        probe: dict[int, set[int]] = {}
+        for k in h:
+            probe[k] = set(h[k])
+        for owner in shared:
+            self.set_holds(probe, owner, set())
+        self.transfer_holds(probe, block_id, idx, inst)
+        for owner in shared:
+            for lid in sorted(self.held(probe, owner)):
+                loan = self.loans[lid]
+                why = ""
+                if loan.external:
+                    if loan.param < 0:
+                        continue
+                    ploc = self.fn.locals[loan.param]
+                    why = T.send_sync_problem(ploc.ty, "send", None, True)
+                    pname = ploc.name if ploc.name is not None else "a parameter"
+                    what = f"memory reached through `{pname}`"
+                else:
+                    if loan.place.local == owner:
+                        continue
+                    query = "sync"
+                    if loan.mut:
+                        query = "send"
+                    why = T.send_sync_problem(self.fn.place_type(loan.place), query)
+                    what = "a borrow of `" + place_name(self.fn, loan.place) + "`"
+                    if loan.mut:
+                        what = "a mutable borrow of `" + place_name(self.fn, loan.place) + "`"
+                if why == "":
+                    continue
+                oname = self.fn.locals[owner].name
+                otext = "`" + oname + "`" if oname is not None else "a value"
+                msg = (f"a value stored into {otext}, which a running scoped thread borrows, cannot hold "
+                       f"{what}: it holds {why}")
+                # The conservative call model also lets later calls on the
+                # sender (`tx.seal()`) "store" the loan the sender now
+                # holds: keep the first in source order (``report_inflows``).
+                pos = 1 << 62
+                if span is not None:
+                    pos = span.start
+                prev = self.inflow_found.get(lid)
+                if prev is None or pos < prev[0]:
+                    self.inflow_found[lid] = (pos, span, blk, msg, owner)
+
+    def report_inflows(self) -> None:
+        """Reports ``check_thread_inflow``'s findings, one per loan at its
+        first instruction in source order (D-410)."""
+        for lid in sorted(self.inflow_found):
+            pos, span, blk, msg, owner = self.inflow_found[lid]
+            self.cur_block = blk
+            self.error("C011", -3, span, msg, "the value may reach the other thread here", self.loans[lid],
+                       "borrowed here", notes=[],
+                       help="the other thread may take the value (a `Channel`'s message, a `Mutex`'s "
+                            "contents) and use what it borrows at the same time as this thread; make it "
+                            "from `heap.page()` or an `env.allocator()`, not an `Arena`, a `FixedBuffer` "
+                            "or a `Gpa` of this thread (spec 7.4, decisions D-353, D-410)")
+            self.thread_refused.add(owner)
+            self.thread_refused.add(self.loans[lid].place.local)
+        self.cur_block = None
 
     def check_spawn_loans(self, h: dict[int, set[int]], inst: cir.Call, span: Span | None) -> None:
         """A plain thread's closure (``thread.spawn``, phase 6d, decisions
@@ -2510,6 +2659,18 @@ class _FnChecker:
         self.outs = outs
         self.collect_returned(order)
         fiber_recv = self.fiber_receiver()
+        self.collect_thread_loans(order, preds, outs)
+        if len(self.thread_loans) > 0:
+            # Stores into memory a running scoped thread borrows (D-410),
+            # reported first so that their consequences on the owner are not.
+            for b in order:
+                h = self.holds_in(b, preds, outs)
+                before, after, term_before = self.inst_liveness(b, self.block_live_out(b, live_in))
+                for i, inst in enumerate(b.insts):
+                    if isinstance(inst, (cir.Call, cir.Assign)):
+                        self.check_thread_inflow(h, self.thread_shared(h, before[i]), b.id, i, inst, b)
+                    self.transfer_holds(h, b.id, i, inst)
+            self.report_inflows()
         for b in order:
             self.cur_block = b  # its `iterations` name `comptime for` iterations (D-161)
             h = self.holds_in(b, preds, outs)

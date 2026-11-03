@@ -540,8 +540,42 @@ pub fn Box(comptime T: type) type {
                 @compile_error(
                     "Box(T).deinit() would discard a linear value that is not disposable; use unbox()",
                 )
+            } else if not T.linear {
+                let Self { ptr, alloc } = self
+                // A free `T` is not moved out first: nothing to destroy, and
+                // a large one would cost its size in stack (D-408).
+                // SAFETY: the block holds a free `T` (no destructor) and is
+                // freed through the allocator it came from.
+                unsafe { alloc.destroy(T, ptr) }
+            } else {
+                dispose(T, self.unbox())
             }
-            dispose(T, self.unbox())
+        }
+
+        /// A box of a `T` whose every byte is zero, made in place: no `T`
+        /// is built on the stack, so a large plain-data state (std.compress's
+        /// encoder and decoder, hundreds of KiB) fits a small fiber stack
+        /// (decisions D-408).  `T` must be plain data -- booleans, integers,
+        /// floats, and arrays and structs of those, for which zero bytes are
+        /// a valid value -- else C011.
+        pub(package) fn new_zeroed(alloc: Allocator) AllocError!Self {
+            comptime if not zero_is_valid(T) {
+                @compile_error(
+                    "Box(T).new_zeroed(): T must be plain data (bool, integers, floats, arrays and structs of them)",
+                )
+            }
+            let p = alloc.create(T)?
+            // SAFETY: `p` is a fresh block of `T.size` bytes, each written
+            // once; zero bytes are a valid `T` (checked above).
+            unsafe {
+                let b = @bit_cast(*mut u8, p)
+                var i: usize = 0
+                while i < T.size {
+                    *b.add(i) = 0
+                    i = i +% 1
+                }
+            }
+            Ok(Self { ptr: p, alloc: alloc })
         }
 
         /// The pointer and allocator; the caller then owns the block.
@@ -558,6 +592,27 @@ pub fn Box(comptime T: type) type {
         }
     }
 }
+
+// All-zero bytes are a valid `T`: booleans, plain integers (not a `Range`
+// that excludes 0), floats, and arrays and free structs of those (D-408).
+fn zero_is_valid(comptime T: type) bool {
+    comptime if T.linear or T.view {
+        return false
+    } else if kind_is(T, .Bool) or kind_is(T, .Int) or kind_is(T, .Float) {
+        return true
+    } else if kind_is(T, .Array) {
+        return zero_is_valid(T.child)
+    } else if kind_is(T, .Struct) {
+        var ok = true
+        comptime for f in T.fields {
+            ok = ok and zero_is_valid(f.ty)
+        }
+        return ok
+    }
+    false
+}
+
+fn kind_is(comptime T: type, comptime k: TypeKind) bool { (T.kind_of as usize) == (k as usize) }
 
 // -- tests --------------------------------------------------------------------
 
@@ -735,4 +790,10 @@ test "raw slices" {
 test "leak" {
     // SAFETY: leaking a test ticket releases nothing it owns
     unsafe { leak(Ticket, Ticket.new(4)) }
+}
+
+test "zero bytes are valid only for plain data" {
+    testing.expect(zero_is_valid(u64) and zero_is_valid([4]bool) and zero_is_valid(f32))?
+    testing.expect(not zero_is_valid(Range(u8, 1, 5)))?
+    testing.expect(not zero_is_valid(?u8) and not zero_is_valid([]u8) and not zero_is_valid(*u8))?
 }

@@ -1,0 +1,143 @@
+// A child's stdout pipe is an `event.Source` (phase 6.1a review #2,
+// decisions D-410): `fiber.wait_readable_timeout` on it gives `WouldBlock`
+// before the child writes, off the fibers (poll(2)) and on a fiber (the
+// scheduler's clock) while a second fiber keeps running; then the fiber
+// reads more than a pipe buffer (200,000 bytes from `head -c`) as it
+// arrives, so the child never blocks in `write`; the child is waited for on
+// every path.
+// expect-output:
+// off the fibers: WouldBlock
+// on a fiber: WouldBlock, then 200000 bytes, Exited(0)
+// the other fiber ticked: true
+import std.collections.List
+import std.fiber
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.io.IoError
+import std.process
+import std.process.ChildStdout
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.str.fmt
+import std.sync.Atomic
+import std.time.Duration
+
+fn off_fibers(env: &Env) []u8 {
+    let argv: [2][]u8 = ["sleep", "1"]
+    var cmd = Command.new(&argv)
+    cmd.stdout = Stdio.Pipe
+    var c = match env.spawner().spawn(heap.page(), &cmd) {
+        Ok(c) => c,
+        Err(_) => return "no child",
+    }
+    let what: []u8 = match c.take_stdout() {
+        Some(p) => {
+            let r = fiber.wait_readable_timeout(ChildStdout, &p, Duration.from_millis(20))
+            let _ = p.close()
+            match r {
+                Err(IoError.WouldBlock) => "WouldBlock",
+                Ok(_) => "readable",
+                Err(_) => "error",
+            }
+        },
+        None => "no pipe",
+    }
+    let _ = c.kill()
+    let _ = c.wait()
+    what
+}
+
+// Waits once with a short timeout, then reads everything as it comes.
+fn read_child(env: &Env) (bool, usize, i64) {
+    let argv: [3][]u8 = ["sh", "-c", "sleep 0.2; head -c 200000 /dev/zero"]
+    var cmd = Command.new(&argv)
+    cmd.stdout = Stdio.Pipe
+    var c = match env.spawner().spawn(heap.page(), &cmd) {
+        Ok(c) => c,
+        Err(_) => return (false, 0, 0 - 1),
+    }
+    var first = false
+    var total: usize = 0
+    match c.take_stdout() {
+        Some(p) => {
+            var pipe = p
+            match fiber.wait_readable_timeout(ChildStdout, &pipe, Duration.from_millis(20)) {
+                Err(IoError.WouldBlock) => { first = true },
+                _ => {},
+            }
+            var buf: [4096]u8 = [0u8] ** 4096
+            loop {
+                match fiber.wait_readable_timeout(ChildStdout, &pipe, Duration.from_millis(50)) {
+                    Ok(_) => {},
+                    Err(IoError.WouldBlock) => continue,
+                    Err(_) => break,
+                }
+                let n = match pipe.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(IoError.Interrupted) => continue,
+                    Err(_) => break,
+                }
+                if n == 0 { break }
+                total = total +% n
+            }
+            let _ = pipe.close()
+        },
+        None => {},
+    }
+    let code = match c.wait() {
+        Ok(ExitStatus.Exited(k)) => k as i64,
+        _ => 0 - 1,
+    }
+    (first, total, code)
+}
+
+fn on_fibers(env: &Env) ?((bool, usize, i64), bool) {
+    let s = match Scheduler.init(heap.page(), env.clock()) {
+        Ok(s) => s,
+        Err(_) => return None,
+    }
+    let ticks = Atomic(u32).init(0)
+    let done = Atomic(bool).init(false)
+    let t = s.spawn(65536, fn |&ticks, &done| () void {
+        while not done.load(.Acquire) {
+            let _ = ticks.fetch_add(1, .Relaxed)
+            fiber.sleep(Duration.from_millis(5))
+        }
+    })
+    let r = s.spawn(131072, fn |env, &done| () (bool, usize, i64) {
+        let x = read_child(env)
+        done.store(true, .Release)
+        x
+    })
+    let res = match r { Ok(h) => h.join(), Err((_, f)) => f() }
+    match t { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    let n = ticks.into_inner()
+    done.deinit()
+    Some((res, n >= 3))
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let w = dyn io.Writer(&mut out)
+    let off = off_fibers(&env)
+    let on = on_fibers(&env)
+    let r = report(off, on, w)
+    env.finish()
+    r
+}
+
+fn report(off: []u8, on: ?((bool, usize, i64), bool), w: dyn io.Writer) !void {
+    fmt("off the fibers: {}\n", off).write_to(w)?
+    match on {
+        Some(((first, total, code), ticked)) => {
+            let fw: []u8 = if first { "WouldBlock" } else { "readable at once" }
+            fmt("on a fiber: {}, then {} bytes, Exited({})\n", fw, total, code).write_to(w)?
+            fmt("the other fiber ticked: {}\n", ticked).write_to(w)?
+        },
+        None => w.print("no scheduler\n")?,
+    }
+    Ok({})
+}

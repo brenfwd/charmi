@@ -234,7 +234,7 @@ emitted. The **line** of the primary span is part of the test contract
 | T036 (phase 5a) | sema (`Checker.check_test_sets`, once the sets are resolved) | the test's name literal, when its resolved error set has a variant with a linear payload other than std.testing's `TestFailed(Failure)` (also from a nested `!T` helper), with a secondary label and a note at the contribution that brought it (`set_contribution`) and a help to consume the value first (D-212) |
 | N009 (phase 5a) | sema (`Checker.build_test_runner`) | the first test's name, when `charmi0 test` finds no std.testing (or no runner function in it, or one whose signature differs from std/testing.charmi's, D-219) (D-215) |
 | C011 / C010 (std.testing, phase 5a) | sema / comptime.py | `expect_eq` of a type without equality: std/testing.charmi's `@compile_error` (`expect_eq: `<T>` has no equality: ...`), with the instance note naming the call; `expect_ok` with a linear `E` / `expect_err` with a linear `T`: their guards; a linear `T` for `expect_eq`: C010 at the type argument (its `comptime assert_free(T)`) (D-213, D-214) |
-| C011 (spawn closures, phase 6d) | sema (`BodyChecker.check_spawn_closure`, at a `@thread_spawn` function's call); borrow.py (`check_spawn_loans` at a `@thread_spawn` call, `check_thread_loans` at a `@thread_spawn(scoped)` call) | the closure argument with the capture and the part that is not `Send` (or the parameter count, a non-closure `F`, a result that is not `Send`, holds a reference or is `never`); a plain spawn's call with the borrowed place (`check_spawn_loans`, D-360); the scoped spawn's call with the borrowed place and why its type is not `Sync` / `Send`, the borrow as secondary label; later L008 / B003 about the refused locals are not reported (D-350, D-353) |
+| C011 (spawn closures, phase 6d) | sema (`BodyChecker.check_spawn_closure`, at a `@thread_spawn` function's call); borrow.py (`check_spawn_loans` at a `@thread_spawn` call, `check_thread_loans` at a `@thread_spawn(scoped)` call) | the closure argument with the capture and the part that is not `Send` (or the parameter count, a non-closure `F`, a result that is not `Send`, holds a reference or is `never`); a plain spawn's call with the borrowed place (`check_spawn_loans`, D-360); the scoped spawn's call with the borrowed place and why its type is not `Sync` / `Send`, the borrow as secondary label; borrow.py `check_thread_inflow` (D-410): the first instruction storing a loan a scoped closure could not hold into memory a running scoped thread borrows, the borrow as secondary label; later L008 / B003 about the refused locals are not reported (D-350, D-353) |
 | T015 (`@send` / `@sync` / `@not_send` / `@thread_spawn` / `@thread_start`, phase 6d) | sema (`check_attrs`, `send_attr_form`, `thread_attrs`) | the attribute: outside std, misplaced, or malformed (D-350, D-353) |
 | C011 (fiber spawns, phase 6i) | sema (`check_fiber_closure`, at a `@thread_spawn(fiber, ..)` call) | the closure argument: a stack size outside [32 KiB, 1 GiB], a result holding a reference or `never` (D-392) |
 | B004 (a fiber's result, phase 6i) | borrow.py (`check_fiber_result`) | the `return` / tail of a fiber entry's call function whose value holds a loan on the closure's own captures, `(*self).f..` with no further dereference (D-394, D-400) |
@@ -3302,7 +3302,12 @@ examples and std's tests for whoever has one.
   `check_thread_loans` checks the owner of every loan the closure argument
   holds (`Sync` for a shared loan, `Send` for a mutable one; an EXTERNAL
   loan by its parameter's type, strict) and silences later errors on the
-  refused locals (`thread_refused`).
+  refused locals (`thread_refused`).  The loans a scoped closure holds are
+  collected before the check pass (`collect_thread_loans`); while a live
+  value holds one, a call or assignment storing a loan into its owner
+  (`check_thread_inflow`, replayed on a copy of the state with the owners
+  emptied) must store only loans a scoped closure could hold, else C011 at
+  the first such instruction per loan (`report_inflows`, D-410).
 * **The trampoline and P007**: std.thread's one `@thread_start extern "c"
   fn thread_main` is a C entry (D-336: it sets the thread's `@recursive`
   limit via `charmi:foreign_limit`) that calls `Start.run(packet)` through
@@ -3391,9 +3396,12 @@ examples and std's tests for whoever has one.
   stores all of an argument's loans into a holder whose memory can contain
   its type (`opaque_fits`; outside memory: `opaque_fits_ext`, by the
   parameter's pointee types).  A std struct declaring `INTERIOR_MUT`
-  (`types.StructType.interior`: `sync.Channel`, `fiber.Inbox`) is writable
-  behind a `&` (`writable_pointees`, `interior_mut`), and a shared loan of
-  one is a store target when the argument reaches it that way.
+  (`types.StructType.interior`: `sync.Channel`, `sync.Mutex`,
+  `sync.RwLock`, `fiber.Inbox`) is writable behind a `&`
+  (`writable_pointees`, `interior_mut`), and a shared loan of one is a
+  store target when the argument reaches it, or memory inside it
+  (`reaches_inside`: a guard's value), that way; such a target receives
+  the other arguments' loans, not those of the argument's own path (D-410).
 * **The loop** (std/fiber.charmi `drive`, on the stack of `run`'s caller):
   run the fibers queued at the start of the round (`resume`: switch from
   the loop's `main` context to the fiber's; after the switch back release
@@ -3459,6 +3467,16 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   length limit; `cl_runs` for the code-length RLE) and sends the smallest.
   Room for all the output a call can cause is reserved in `out` first
   (`reserve_for`), so the bit writer never fails.
+* **Made in place (slice 6.1a, D-408).**  Both states are boxed with
+  `mem.Box(T).new_zeroed(alloc)` (`pub(package)`; C011 unless `T` is plain
+  data -- booleans, integers, floats, arrays and structs of them -- so zero
+  bytes are a valid `T`, and std.compress stays free of `unsafe`), then the few non-zero fields
+  are set (`fresh` / `fresh_state` stay as the reference the tests compare
+  with).  `Box.deinit` of a free `T` frees the block without moving the
+  value out (`unbox`).  So neither the 340 KiB encoder nor the 38 KiB
+  decoder is ever a stack value, and a 64 KiB fiber can compress
+  (P007 bounded `zlib.compress` at about 1 MiB before;
+  tests/run/compress_in_fiber.charmi).
 * **Containers.** zlib and gzip framing live in the inflater's `HEADER` /
   `TRAILER` modes (so `ZlibReader` streams them) and in
   `zlib.compress` / `gzip.compress` around `deflate.compress`.

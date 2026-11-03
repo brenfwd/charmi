@@ -1,0 +1,137 @@
+// What may be stored into memory a running scoped thread borrows (phase
+// 6.1a review #1, decisions D-410): a `List` from `heap.page()` (borrows
+// nothing) or from `env.allocator()` (borrows `env`, which is `Sync`) sent
+// through a `Channel`, also through a generic helper and in a loop; a
+// `Mutex`'s value replaced through its guard by a page list, with an untaken
+// `comptime if` branch naming a `FixedBuffer`; a `FixedBuffer` list used
+// only on this thread beside them.
+// expect-output:
+// channel: 4 lists, 8 bytes
+// mutex: thread saw 1, main put 3
+// local: 2
+import std.collections.List
+import std.heap
+import std.heap.FixedBuffer
+import std.io
+import std.mem
+import std.str.fmt
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.Receiver
+import std.sync.Sender
+import std.thread
+
+const USE_FB: bool = false
+
+fn consume(crx: Receiver(List(u8))) usize {
+    var rx = crx
+    var n: usize = 0
+    loop {
+        match rx.recv() {
+            Ok(v) => {
+                var l = v
+                let _ = l.push(1)
+                let _ = l.push(2)
+                n = n +% l.len()
+                l.deinit()
+            },
+            Err(_) => break,
+        }
+    }
+    rx.close()
+    n
+}
+
+fn forward(comptime T: type, tx: &Sender(T), v: T) void {
+    match tx.send(v) {
+        Ok(_) => {},
+        Err((_, back)) => mem.dispose(T, back),
+    }
+}
+
+fn channel(env: &Env, w: dyn io.Writer) !void {
+    var ch = Channel(List(u8)).init(heap.page(), 8)?
+    errdefer ch.deinit()
+    let crx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |crx| () usize { consume(crx) })
+    let tx = ch.sender()
+    var k: usize = 0
+    while k < 2 {
+        match tx.send(List(u8).init(heap.page())) {
+            Ok(_) => {},
+            Err((_, back)) => back.deinit(),
+        }
+        k += 1
+    }
+    forward(List(u8), &tx, List(u8).init(env.allocator()))
+    forward(List(u8), &tx, List(u8).init(heap.page()))
+    tx.seal()
+    let n = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    ch.deinit()
+    fmt("channel: 4 lists, {} bytes\n", n).write_to(w)?
+    Ok({})
+}
+
+fn mutex(w: dyn io.Writer) !void {
+    var mem_: [4096]u8 = [0u8] ** 4096
+    let fb = FixedBuffer.init(&mut mem_)
+    var local = List(u8).init(fb.allocator())
+    let m = Mutex(List(u8)).init(List(u8).init(heap.page()))
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |&m| () usize {
+        let g = m.lock()
+        let n = g.get().len()
+        g.unlock()
+        if n <= 3 { 1 } else { 0 }
+    })
+    let _ = local.push(1)
+    var g = m.lock()
+    let fresh = comptime if USE_FB {
+        List(u8).init(fb.allocator())
+    } else {
+        List(u8).init(heap.page())
+    }
+    let old = mem.replace(List(u8), g.get_mut(), fresh)
+    old.deinit()
+    let _ = g.get_mut().push(1)
+    let _ = g.get_mut().push(2)
+    let _ = g.get_mut().push(3)
+    g.unlock()
+    let seen = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g2 = f
+            g2()
+        },
+    }
+    s.close()
+    let l = m.into_inner()
+    let n = l.len()
+    l.deinit()
+    let _ = local.push(2)
+    let nl = local.len()
+    local.deinit()
+    fmt("mutex: thread saw {}, main put {}\n", seen, n).write_to(w)?
+    fmt("local: {}\n", nl).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r1 = channel(&env, dyn io.Writer(&mut out))
+    let r2 = mutex(dyn io.Writer(&mut out))
+    env.finish()
+    r1?
+    r2
+}

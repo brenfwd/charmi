@@ -1,0 +1,358 @@
+// mc.auth.session: the online-mode session-server check (decisions D-407).
+//
+// Until std has TLS (spec 11 Phase 6.1), the connection's fiber runs
+//
+//   curl -sS --max-time 10 -w '\n%{http_code}' \
+//     '{session-url}/session/minecraft/hasJoined?username=NAME&serverId=HASH'
+//
+// from PATH through `env.spawner()` with its stdout piped.  The fiber
+// reads the output as it arrives (`ChildStdout` is an `event.Source`:
+// `fiber.wait_readable_timeout`, 50 ms at a time, checking the stop flag
+// and the login deadline), then reaps the child with `try_wait` and
+// `fiber.sleep(10 ms)` (other fibers run meanwhile).  The linear `Child` is
+// waited for on every path; when the server stops, or the login deadline
+// passes, mid-check the child is killed first.  `--max-time` bounds the
+// wait.  A
+// 200 response's JSON gives the profile (`id`, `name`, `properties` with
+// their signatures); anything else is `Failed`.
+package mc.auth
+
+import mc.auth.offline
+import mc.net.conn
+import mc.net.conn.Wait
+import mc.proto.types.Uuid
+import std.collections.List
+import std.fiber
+import std.io
+import std.io.IoError
+import std.json
+import std.mem
+import std.process
+import std.process.Command
+import std.process.Spawner
+import std.process.Stdio
+import std.process.Waited
+import std.str.Str
+import std.str.String
+import std.testing
+import std.time.Duration
+
+/// The default session server.
+pub const DEFAULT_URL: []u8 = "https://sessionserver.mojang.com"
+
+/// Why the check failed.
+pub const SessionError = enum {
+    /// `curl` could not be started (not on PATH?).
+    Spawn,
+    Io(IoError),
+    /// Not a 200 with a well-formed profile.
+    Failed,
+    /// The server is stopping.
+    Stopped,
+    /// The login's deadline (`--login-timeout-ms`) passed.
+    TimedOut,
+    OutOfMemory,
+}
+
+/// A signed profile property.
+pub const Prop = linear struct {
+    pub name: String,
+    pub value: String,
+    pub signature: ?String,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Prop { name, value, signature } = self
+        name.deinit()
+        value.deinit()
+        match signature {
+            Some(s) => s.deinit(),
+            None => {},
+        }
+    }
+}
+
+/// The verified profile.
+pub const Profile = linear struct {
+    pub uuid: Uuid,
+    pub name: String,
+    pub props: List(Prop),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Profile { uuid: _, name, props } = self
+        name.deinit()
+        props.deinit()
+    }
+}
+
+fn oom(r: mem.AllocError!void) SessionError!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(SessionError.OutOfMemory),
+    }
+}
+
+/// The query URL for `name` and the server hash `hash` (both need no
+/// escaping: `[A-Za-z0-9_]` and `[-0-9a-f]`).
+pub fn query_url(base: []u8, name: []u8, hash: []u8, out: &mut List(u8)) mem.AllocError!void {
+    out.extend_from_slice(base)?
+    out.extend_from_slice("/session/minecraft/hasJoined?username=")?
+    out.extend_from_slice(name)?
+    out.extend_from_slice("&serverId=")?
+    out.extend_from_slice(hash)
+}
+
+/// Asks the session server whether `name` joined with `hash`.
+pub fn has_joined(
+    sp: &Spawner,
+    alloc: mem.Allocator,
+    base: []u8,
+    name: []u8,
+    hash: []u8,
+    w: &Wait,
+) SessionError!Profile {
+    var url = List(u8).init(alloc)
+    errdefer url.deinit()
+    oom(query_url(base, name, hash, &mut url))?
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    run_curl(sp, alloc, url.as_slice(), &mut out, w)?
+    url.deinit()
+    let p = parse_reply(alloc, out.as_slice())?
+    out.deinit()
+    Ok(p)
+}
+
+// Runs curl, its whole stdout into `out`.  The fiber reads the pipe as
+// output arrives (`fiber.wait_readable_timeout`, 50 ms at a time, checking
+// the stop flag and the login deadline in between), so a reply bigger than
+// the pipe's buffer never leaves curl blocked in `write` past
+// `--max-time` (6.1a review #2, D-410); at the end of its output the child
+// is reaped by `try_wait` and `fiber.sleep(10 ms)`.
+fn run_curl(
+    sp: &Spawner,
+    alloc: mem.Allocator,
+    url: []u8,
+    out: &mut List(u8),
+    w: &Wait,
+) SessionError!void {
+    let argv: [7][]u8 = ["curl", "-sS", "--max-time", "10", "-w", "\n%{http_code}", url]
+    var cmd = Command.new(&argv)
+    cmd.stdin = Stdio.Null
+    cmd.stdout = Stdio.Pipe
+    cmd.stderr = Stdio.Null
+    var child = match sp.spawn(alloc, &cmd) {
+        Ok(c) => c,
+        Err(_) => return Err(SessionError.Spawn),
+    }
+    let stdout = child.take_stdout()
+    var pipe = match stdout {
+        Some(p) => p,
+        None => {
+            let _ = child.wait()
+            return Err(SessionError.Spawn)
+        },
+    }
+    let r = read_output(&mut pipe, out, w)
+    let _ = pipe.close()
+    match r {
+        Ok(_) => {},
+        Err(e) => {
+            let _ = child.kill()
+            let _ = child.wait()
+            return Err(e)
+        },
+    }
+    // The output has ended: wait for the exit, letting the other fibers run.
+    loop {
+        match child.try_wait() {
+            Ok(Waited.Exited(_)) => break,
+            Ok(Waited.Running(c)) => {
+                child = c
+                match conn.check(w) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        let _ = child.kill()
+                        let _ = child.wait()
+                        return Err(why_stopped(e))
+                    },
+                }
+                fiber.sleep(Duration.from_millis(10))
+            },
+            Err(e) => return Err(SessionError.Io(e)),
+        }
+    }
+    Ok({})
+}
+
+// The session error of a failed `conn.check`: the server stopping, or the
+// login's deadline.
+fn why_stopped(e: conn.ConnError) SessionError {
+    match e {
+        conn.ConnError.TimedOut => SessionError.TimedOut,
+        _ => SessionError.Stopped,
+    }
+}
+
+// Reads the pipe to its end (at most 1 MiB), waking every 50 ms for the
+// stop flag and the deadline.
+fn read_output(pipe: &mut process.ChildStdout, out: &mut List(u8), w: &Wait) SessionError!void {
+    var buf: [4096]u8 = [0u8] ** 4096
+    loop {
+        match conn.check(w) {
+            Ok(_) => {},
+            Err(e) => return Err(why_stopped(e)),
+        }
+        match fiber.wait_readable_timeout(process.ChildStdout, pipe, Duration.from_millis(50)) {
+            Ok(_) => {},
+            Err(IoError.WouldBlock) => continue,
+            Err(IoError.Interrupted) => continue,
+            Err(e) => return Err(SessionError.Io(e)),
+        }
+        let n = match pipe.read(&mut buf) {
+            Ok(n) => n,
+            Err(IoError.Interrupted) => continue,
+            Err(IoError.WouldBlock) => continue,
+            Err(e) => return Err(SessionError.Io(e)),
+        }
+        if n == 0 { break }
+        let all: []u8 = &buf
+        oom(out.extend_from_slice(all.slice(0, n) ?? all))?
+        if out.len() > 1048576 { return Err(SessionError.Failed) }
+    }
+    Ok({})
+}
+
+/// The profile in curl's output: the body, a newline, the HTTP status.
+/// (The profile is filled through `&mut` from the parsed document: a
+/// function returning an owner built from a borrowed source would keep the
+/// source's loans, D-099, decisions D-407.)
+pub fn parse_reply(alloc: mem.Allocator, text: []u8) SessionError!Profile {
+    var cut = text.len
+    var i = text.len
+    while i > 0 {
+        i -= 1
+        if *(text.get(i) ?? &0) == 10 {
+            cut = i
+            break
+        }
+    }
+    let code = text.slice(cut +% 1, text.len) ?? return Err(SessionError.Failed)
+    if not mem.eql(u8, code, "200") { return Err(SessionError.Failed) }
+    let body = text.slice(0, cut) ?? return Err(SessionError.Failed)
+    let doc = match json.parse(alloc, body, json.ParseOptions.default()) {
+        Ok(d) => d,
+        Err(_) => return Err(SessionError.Failed),
+    }
+    var p = Profile { uuid: Uuid.zero(), name: String.new(alloc), props: List(Prop).init(alloc) }
+    let r = profile_of(&doc, &mut p)
+    doc.deinit()
+    match r {
+        Ok(_) => Ok(p),
+        Err(e) => {
+            p.deinit()
+            Err(e)
+        },
+    }
+}
+
+// Appends the JSON string `v` to `out`.
+fn fill(v: ?json.JsonRef, out: &mut String) SessionError!void {
+    let s = (v ?? return Err(SessionError.Failed)).as_str() ?? return Err(SessionError.Failed)
+    match out.push_str(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(SessionError.OutOfMemory),
+    }
+}
+
+fn profile_of(doc: &json.Document, p: &mut Profile) SessionError!void {
+    let root = doc.root()
+    let id = (root.get("id") ?? return Err(SessionError.Failed)).as_bytes()
+        ?? return Err(SessionError.Failed)
+    p.uuid = Uuid.parse_hex(id) ?? return Err(SessionError.Failed)
+    fill(root.get("name"), &mut p.name)?
+    if not offline.valid_name(p.name.as_bytes()) { return Err(SessionError.Failed) }
+    let alloc = p.name.alloc
+    let arr = root.get("properties") ?? return Ok({})
+    var it = arr.items()
+    loop {
+        let item = it.next() ?? break
+        if p.props.len() >= 16 { return Err(SessionError.Failed) }
+        var pn = String.new(alloc)
+        errdefer pn.deinit()
+        fill(item.get("name"), &mut pn)?
+        var pv = String.new(alloc)
+        errdefer pv.deinit()
+        fill(item.get("value"), &mut pv)?
+        let sig: ?String = match item.get("signature") {
+            Some(s) => {
+                var ps = String.new(alloc)
+                match fill(Some(s), &mut ps) {
+                    Ok(_) => Some(ps),
+                    Err(e) => {
+                        ps.deinit()
+                        return Err(e)
+                    },
+                }
+            },
+            None => None,
+        }
+        match p.props.try_push(Prop { name: pn, value: pv, signature: sig }) {
+            Ok(_) => {},
+            Err((_, back)) => {
+                back.deinit()
+                return Err(SessionError.OutOfMemory)
+            },
+        }
+    }
+    Ok({})
+}
+
+test "a session reply" (alloc: mem.Allocator) {
+    let text =
+        "{\"id\":\"069a79f444e94726a5befca90e38aaf5\",\"name\":\"Notch\",\"properties\":[{\"name\":\"textures\",\"value\":\"abc\",\"signature\":\"sig\"}]}\n200"
+    let p = parse_reply(alloc, text)?
+    errdefer p.deinit()
+    testing.expect_eq([]u8, "Notch", p.name.as_bytes())?
+    testing.expect_eq(usize, 1, p.props.len())?
+    var h: [32]u8 = [0u8] ** 32
+    p.uuid.hex(&mut h)
+    testing.expect_eq([]u8, "069a79f444e94726a5befca90e38aaf5", &h)?
+    p.deinit()
+    testing.expect(
+        match parse_reply(alloc, "\n204") {
+            Err(SessionError.Failed) => true,
+            Ok(q) => {
+                q.deinit()
+                false
+            },
+            Err(_) => false,
+        },
+    )?
+    testing.expect(
+        match parse_reply(alloc, "{\"id\":\"x\"}\n200") {
+            Err(SessionError.Failed) => true,
+            Ok(q) => {
+                q.deinit()
+                false
+            },
+            Err(_) => false,
+        },
+    )?
+    testing.expect(
+        match parse_reply(
+            alloc,
+            "{\"id\":\"069a79f444e94726a5befca90e38aaf5\",\"name\":\"No-tch\"}\n200",
+        ) {
+            Err(SessionError.Failed) => true,
+            Ok(q) => {
+                q.deinit()
+                false
+            },
+            Err(_) => false,
+        },
+    )?
+}

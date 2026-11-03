@@ -1,0 +1,192 @@
+// mc.proto.writer: writing wire values into a byte sink.
+//
+// `Sink` is an interface with one required method, `put`, and every wire
+// primitive as a default method; `ListSink` appends to a borrowed
+// `List(u8)` (run time) and `ArraySink(N)` fills a fixed array, which also
+// works at compile time (a `const` packet is encoded by the same code as a
+// run-time one, mc.proto.codec's tests).
+package mc.proto
+
+import mc.proto.types.Position
+import mc.proto.types.ProtoError
+import mc.proto.types.Uuid
+import std.collections.List
+import std.mem
+import std.testing
+
+pub const Sink = interface {
+    /// Appends `b`; `TooLarge` or `OutOfMemory` when it cannot.
+    fn put(self: &mut Self, b: []u8) ProtoError!void
+
+    fn put_u8(self: &mut Self, b: u8) ProtoError!void {
+        let one: [1]u8 = [b]
+        self.put(&one)
+    }
+
+    // The low `n` (at most 8) bytes of `v`, big endian.
+    fn put_be(self: &mut Self, v: u64, n: Range(usize, 1, 9)) ProtoError!void {
+        var buf: [8]u8 = [0u8] ** 8
+        var i: usize = 0
+        while i < n {
+            let shift = (n -% 1 -% i) *% 8
+            if shift < 64 { buf[i] = v.shr_wrapping(shift.truncate(u32)).truncate(u8) }
+            i += 1
+        }
+        let s: []u8 = &buf
+        self.put(s.slice(0, n) ?? return Err(ProtoError.TooLarge))
+    }
+
+    fn put_bool(self: &mut Self, b: bool) ProtoError!void {
+        if b { self.put_u8(1) } else { self.put_u8(0) }
+    }
+
+    fn put_i8(self: &mut Self, v: i8) ProtoError!void { self.put_u8(v.bit_cast(u8)) }
+
+    fn put_u16(self: &mut Self, v: u16) ProtoError!void { self.put_be(v as u64, 2) }
+
+    fn put_i16(self: &mut Self, v: i16) ProtoError!void { self.put_be(v.bit_cast(u16) as u64, 2) }
+
+    fn put_u32(self: &mut Self, v: u32) ProtoError!void { self.put_be(v as u64, 4) }
+
+    fn put_i32(self: &mut Self, v: i32) ProtoError!void { self.put_be(v.bit_cast(u32) as u64, 4) }
+
+    fn put_u64(self: &mut Self, v: u64) ProtoError!void { self.put_be(v, 8) }
+
+    fn put_i64(self: &mut Self, v: i64) ProtoError!void { self.put_be(v.bit_cast(u64), 8) }
+
+    fn put_f32(self: &mut Self, v: f32) ProtoError!void { self.put_u32(v.bit_cast(u32)) }
+
+    fn put_f64(self: &mut Self, v: f64) ProtoError!void { self.put_u64(v.bit_cast(u64)) }
+
+    /// A VarInt (1..5 bytes).
+    fn put_varint(self: &mut Self, v: i32) ProtoError!void {
+        var buf: [5]u8 = [0u8] ** 5
+        let n = varint_into(v, &mut buf)
+        let s: []u8 = &buf
+        self.put(s.slice(0, n) ?? return Err(ProtoError.TooLarge))
+    }
+
+    /// A VarLong (1..10 bytes).
+    fn put_varlong(self: &mut Self, v: i64) ProtoError!void {
+        var u = v.bit_cast(u64)
+        loop {
+            let low = (u & 0x7f).truncate(u8)
+            u = u >> 7
+            if u == 0 { return self.put_u8(low) }
+            self.put_u8(low | 0x80)?
+        }
+    }
+
+    /// A length as a VarInt: over `i32.MAX` is `TooLarge`.
+    fn put_len(self: &mut Self, n: usize) ProtoError!void {
+        let v = i32.try_from(n) ?? return Err(ProtoError.TooLarge)
+        self.put_varint(v)
+    }
+
+    /// A VarInt-prefixed string.
+    fn put_string(self: &mut Self, s: []u8) ProtoError!void {
+        self.put_len(s.len)?
+        self.put(s)
+    }
+
+    fn put_uuid(self: &mut Self, u: &Uuid) ProtoError!void { self.put(&u.bytes) }
+
+    fn put_position(self: &mut Self, p: &Position) ProtoError!void { self.put_u64(p.pack()) }
+}
+
+/// Writes `v` as a VarInt into `out`; its length (1..5).
+pub fn varint_into(v: i32, out: &mut [5]u8) Range(usize, 1, 6) {
+    var u = v.bit_cast(u32)
+    var n: Range(usize, 1, 6) = 1
+    for i in 0usize..5usize {
+        let low = (u & 0x7f).truncate(u8)
+        u = u >> 7
+        if u == 0 {
+            out[i] = low
+            return n
+        }
+        out[i] = low | 0x80
+        if n < 5 { n = n + 1 }
+    }
+    5
+}
+
+/// The length of `v` as a VarInt.
+pub fn varint_len(v: i32) Range(usize, 1, 6) {
+    var buf: [5]u8 = [0u8] ** 5
+    varint_into(v, &mut buf)
+}
+
+/// A sink appending to a borrowed list; `OutOfMemory` when it cannot grow.
+pub const ListSink = @satisfies(Sink) struct {
+    out: &mut List(u8),
+
+    pub fn of(out: &mut List(u8)) ListSink { ListSink { out: out } }
+
+    pub fn put(self: &mut Self, b: []u8) ProtoError!void {
+        match self.out.extend_from_slice(b) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(ProtoError.OutOfMemory),
+        }
+    }
+}
+
+/// A sink filling an `[N]u8`; `TooLarge` when it is full.  Usable at
+/// compile time.
+pub fn ArraySink(comptime N: usize) type {
+    return @satisfies(Sink) struct {
+        pub buf: [N]u8,
+        pub len: usize,
+
+        pub fn new() Self { Self { buf: [0u8] ** N, len: 0 } }
+
+        pub fn put(self: &mut Self, b: []u8) ProtoError!void {
+            for x in b {
+                if self.len >= N { return Err(ProtoError.TooLarge) }
+                self.buf[self.len] = x
+                self.len = self.len +% 1
+            }
+            Ok({})
+        }
+
+        /// What was written.
+        pub fn bytes(self: &Self) []u8 {
+            let s: []u8 = &self.buf
+            s.slice(0, self.len) ?? s
+        }
+    }
+}
+
+test "varints and lengths" {
+    var a = ArraySink(16).new()
+    Sink.put_varint(&mut a, 25565)?
+    Sink.put_varint(&mut a, -1)?
+    let want: [8]u8 = [0xdd, 0xc7, 0x01, 0xff, 0xff, 0xff, 0xff, 0x0f]
+    testing.expect_eq([]u8, &want, a.bytes())?
+    testing.expect_eq(usize, 3, varint_len(2097151))?
+    testing.expect_eq(usize, 4, varint_len(2097152))?
+    testing.expect_eq(usize, 5, varint_len(-1))?
+    var l = ArraySink(10).new()
+    Sink.put_varlong(&mut l, -1)?
+    testing.expect_eq(usize, 10, l.len)?
+    testing.expect(l.buf[9] == 0x01)?
+}
+
+test "integers big endian, and a full sink" {
+    var a = ArraySink(4).new()
+    Sink.put_u16(&mut a, 0x1234)?
+    Sink.put_i16(&mut a, -2)?
+    let want: [4]u8 = [0x12, 0x34, 0xff, 0xfe]
+    testing.expect_eq([]u8, &want, a.bytes())?
+    testing.expect(match Sink.put_u8(&mut a, 0) { Err(ProtoError.TooLarge) => true, _ => false })?
+}
+
+test "a list sink" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var s = ListSink.of(&mut out)
+    Sink.put_string(&mut s, "hi")?
+    Sink.put_i64(&mut s, -2)?
+    testing.expect_eq(usize, 11, out.len())?
+    out.deinit()
+}

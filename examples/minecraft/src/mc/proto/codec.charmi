@@ -1,0 +1,710 @@
+// mc.proto.codec: packet encode / decode generated at compile time from
+// plain struct definitions (spec 11 Phase 6.1 item 1; decisions D-403).
+//
+// * `encode(P, &p, W, &mut w)` writes the fields of `p` in declaration
+//   order: `comptime for f in P.fields` over `@field(*p, f.name)`, one
+//   `put_value` instance per field type.  `encode_packet` writes `P.ID`
+//   first.  A field type with no wire form is `@compile_error` (C011)
+//   naming the struct and the field.
+// * `decode(P, &mut r, alloc)` builds a `P`.  Reflection can read a field
+//   by name (`@field`) but not build a struct, so the body is a 6.4 macro
+//   (`gen_decode`, like std.json's decoder, D-379): each field is read into
+//   a fresh local, released by `errdefer drop(..)` if a later one fails,
+//   then one struct literal moves them all.
+// * `dispatch(E, id, payload, alloc)` decodes the packet `id` of one
+//   (state, direction) into the enum `E` whose variants carry the handled
+//   packet structs: a comptime-generated `match` on the IDs (`gen_dispatch`,
+//   a macro), `E.SKIP` lists the IDs that are known and skipped by length
+//   (`E.Skipped(id)`), any other ID is `UnknownPacket(id)`, and bytes left
+//   after the last field are `TrailingBytes`.
+//
+// Nested structs are encoded field by field; the generators carry the
+// names of the types on the current path, so a type that reaches itself is
+// C011 ("recursive packet type"), never a hang or run-time recursion.
+package mc.proto
+
+import mc.proto.reader
+import mc.proto.reader.Reader
+import mc.proto.types
+import mc.proto.types.ProtoError
+import mc.proto.writer.Sink
+import std.collections.List
+import std.mem
+import std.meta
+import std.str.Str
+import std.str.String
+
+fn same(comptime A: type, comptime B: type) bool { comptime { A == B } }
+
+fn is(comptime T: type, comptime k: TypeKind) bool { (T.kind_of as usize) == (k as usize) }
+
+fn eq(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    var i: usize = 0
+    while i < a.len {
+        let x = a.get(i) ?? return false
+        let y = b.get(i) ?? return false
+        if *x != *y { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// `a` then `b` in comptime memory (comptime only, as std.json's `cat`).
+fn cat(a: []u8, b: []u8) ([]u8, comptime_int) {
+    let n = a.len +% b.len
+    let buf = @comptime_alloc(u8, n)
+    var k: usize = 0
+    for x in a {
+        unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each cell written once
+        k = k +% 1
+    }
+    for x in b {
+        unsafe { *buf.add(k) = x }  // SAFETY: as above
+        k = k +% 1
+    }
+    (@comptime_slice(buf, n), 0)
+}
+
+// The path `seen` holds the type name `n` as one of its `|`-separated
+// entries (type names hold no `|` here: packet structs are plain).
+fn seen_has(seen: []u8, n: []u8) bool {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= seen.len {
+        let at_end = i == seen.len
+        var sep = at_end
+        if not at_end {
+            let c = seen.get(i) ?? return false
+            sep = *c == 124
+        }
+        if sep {
+            let part = seen.slice(start, i) ?? return false
+            if eq(part, n) { return true }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    false
+}
+
+fn seen_add(seen: []u8, n: []u8) ([]u8, comptime_int) { (cat(cat(seen, "|").0, n).0, 0) }
+
+fn is_option(comptime T: type) bool {
+    comptime if is(T, .Enum) {
+        let first = T.name.get(0) ?? return false
+        return *first == 63
+    }
+    false
+}
+
+fn no_wire(comptime F: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("mc.proto.codec: the field `", path).0
+        m = cat(m, "` has type `").0
+        m = cat(m, F.name).0
+        cat(
+            m,
+            "`, which has no wire form (bool, integers, floats, ?T, String, List(u8), the mc.proto.types wire types, a nested struct)",
+        ).0
+    }
+}
+
+fn recursive(comptime F: type, comptime path: []u8) []u8 {
+    comptime {
+        var m = cat("mc.proto.codec: recursive packet type `", F.name).0
+        m = cat(m, "` at `").0
+        cat(m, cat(path, "`").0).0
+    }
+}
+
+// -- encoding ------------------------------------------------------------------
+
+/// Writes `P.ID` as a VarInt, then the fields of `*p`.
+pub fn encode_packet(comptime P: type, p: &P, comptime W: type, w: &mut W) ProtoError!void {
+    Sink.put_varint(w, P.ID)?
+    encode(P, p, W, w)
+}
+
+/// Writes the fields of `*p` in declaration order.
+pub fn encode(comptime P: type, p: &P, comptime W: type, w: &mut W) ProtoError!void {
+    encode_at(P, p, W, w, P.name, P.name)
+}
+
+fn encode_at(
+    comptime P: type,
+    p: &P,
+    comptime W: type,
+    w: &mut W,
+    comptime path: []u8,
+    comptime seen: []u8,
+) ProtoError!void {
+    comptime for f in P.fields {
+        put_value(
+            f.ty,
+            &@field(*p, f.name),
+            W,
+            w,
+            comptime { cat(cat(path, ".").0, f.name).0 },
+            seen,
+        )?
+    }
+    Ok({})
+}
+
+fn put_value(
+    comptime F: type,
+    x: &F,
+    comptime W: type,
+    w: &mut W,
+    comptime path: []u8,
+    comptime seen: []u8,
+) ProtoError!void {
+    comptime if same(F, bool) {
+        Sink.put_bool(w, *x)
+    } else if same(F, u8) {
+        Sink.put_u8(w, *x)
+    } else if same(F, i8) {
+        Sink.put_i8(w, *x)
+    } else if same(F, u16) {
+        Sink.put_u16(w, *x)
+    } else if same(F, i16) {
+        Sink.put_i16(w, *x)
+    } else if same(F, u32) {
+        Sink.put_u32(w, *x)
+    } else if same(F, i32) {
+        Sink.put_i32(w, *x)
+    } else if same(F, u64) {
+        Sink.put_u64(w, *x)
+    } else if same(F, i64) {
+        Sink.put_i64(w, *x)
+    } else if same(F, f32) {
+        Sink.put_f32(w, *x)
+    } else if same(F, f64) {
+        Sink.put_f64(w, *x)
+    } else if same(F, String) {
+        Sink.put_string(w, x.as_bytes())
+    } else if same(F, List(u8)) {
+        Sink.put_len(w, x.len())?
+        Sink.put(w, x.as_slice())
+    } else if is_option(F) {
+        match x {
+            Some(v) => {
+                Sink.put_bool(w, true)?
+                put_value(F.variants[0].payload, v, W, w, path, seen)
+            },
+            None => Sink.put_bool(w, false),
+        }
+    } else if is(F, .Struct) and F.has("WIRE") {
+        put_wire(F, x, W, w, path, seen)
+    } else if is(F, .Struct) {
+        comptime if seen_has(seen, F.name) {
+            @compile_error(recursive(F, path))
+        } else {
+            encode_at(F, x, W, w, path, comptime { seen_add(seen, F.name).0 })
+        }
+    } else {
+        @compile_error(no_wire(F, path))
+    }
+}
+
+fn put_wire(
+    comptime F: type,
+    x: &F,
+    comptime W: type,
+    w: &mut W,
+    comptime path: []u8,
+    comptime seen: []u8,
+) ProtoError!void {
+    comptime if F.WIRE == types.W_VARINT {
+        Sink.put_varint(w, x.v)
+    } else if F.WIRE == types.W_VARLONG {
+        Sink.put_varlong(w, x.v)
+    } else if F.WIRE == types.W_UUID {
+        Sink.put(w, &x.bytes)
+    } else if F.WIRE == types.W_ANGLE {
+        Sink.put_u8(w, x.v)
+    } else if F.WIRE == types.W_POSITION {
+        Sink.put_u64(w, x.pack())
+    } else if F.WIRE == types.W_STRING or F.WIRE == types.W_IDENTIFIER {
+        if x.s.len > F.MAX *% 3 or reader.scalars(x.s) > F.MAX {
+            return Err(ProtoError.StringTooLong)
+        }
+        Sink.put_string(w, x.s)
+    } else if F.WIRE == types.W_PREFIXED {
+        if x.items.len > F.MAX { return Err(ProtoError.TooLarge) }
+        Sink.put_len(w, x.items.len)?
+        comptime if same(F.fields[0].ty, []u8) {
+            Sink.put(w, x.items)
+        } else {
+            for item in x.items {
+                put_value(F.fields[0].ty.child, &item, W, w, comptime { cat(path, "[]").0 }, seen)?
+            }
+            Ok({})
+        }
+    } else if F.WIRE == types.W_REST {
+        if x.bytes.len > F.MAX { return Err(ProtoError.TooLarge) }
+        Sink.put(w, x.bytes)
+    } else if F.WIRE == types.W_NBT {
+        Sink.put(w, x.bytes)
+    } else {
+        @compile_error(no_wire(F, path))
+    }
+}
+
+// -- decoding ------------------------------------------------------------------
+
+/// Reads a `P` from `r`; strings and byte arrays are views of `r`'s
+/// payload, `String` / `List(u8)` fields are copies made from `alloc`.  On
+/// `Err` nothing the decode made is left allocated.  Bytes after the last
+/// field stay unread (`dispatch` reports them).
+pub fn decode(comptime P: type, r: &mut Reader) ProtoError!P {
+    decode_at(P, r, P.name, P.name)
+}
+
+fn decode_at(
+    comptime P: type,
+    r: &mut Reader,
+    comptime path: []u8,
+    comptime seen: []u8,
+) ProtoError!P {
+    gen_decode(P)
+}
+
+/// Destroys a decoded field: nothing for a free value, `deinit` for a
+/// disposable linear one (and an option of one).
+fn drop(comptime T: type, x: T) void {
+    comptime if not T.linear {
+        let _ = x
+    } else if is_option(T) {
+        match x {
+            Some(p) => drop(T.variants[0].payload, p),
+            None => {},
+        }
+    } else if mem.disposable(T) {
+        mem.dispose(T, x)
+    } else {
+        @compile_error("mc.proto.codec: a decoded linear field must be disposable")
+        unsafe { mem.leak(T, x) }  // SAFETY: unreachable: the build has failed
+    }
+}
+
+// The code that reads each field into a local (released by an `errdefer`
+// while later fields can still fail), then builds the struct.
+fn gen_decode(comptime P: type) Tokens {
+    let PP = meta.ident("P")
+    let R = meta.ident("r")
+    let PATH = meta.ident("path")
+    let SEEN = meta.ident("seen")
+    var lets = quote {}
+    var inits = quote {}
+    var k: usize = 0
+    comptime for f in P.fields {
+        let g = meta.gensym("g")
+        let ki = meta.lit(k)
+        let name = meta.lit(f.name)
+        let fname = meta.ident(f.name)
+        lets = lets.concat(quote {
+            let $g = read_value(($PP).fields[$ki].ty, $R, comptime { cat(cat($PATH, ".").0, $name).0 }, $SEEN)?
+            errdefer drop(($PP).fields[$ki].ty, $g)
+        })
+        inits = inits.concat(quote { $fname: $g, })
+        k += 1
+    }
+    if k == 0 {
+        quote { Ok(($PP).new()) }
+    } else {
+        quote {
+            {
+                $lets
+                Ok($PP { $inits })
+            }
+        }
+    }
+}
+
+fn read_value(
+    comptime F: type,
+    r: &mut Reader,
+    comptime path: []u8,
+    comptime seen: []u8,
+) ProtoError!F {
+    comptime if same(F, bool) {
+        r.read_bool()
+    } else if same(F, u8) {
+        r.read_u8()
+    } else if same(F, i8) {
+        r.read_i8()
+    } else if same(F, u16) {
+        r.read_u16()
+    } else if same(F, i16) {
+        r.read_i16()
+    } else if same(F, u32) {
+        r.read_u32()
+    } else if same(F, i32) {
+        r.read_i32()
+    } else if same(F, u64) {
+        r.read_u64()
+    } else if same(F, i64) {
+        r.read_i64()
+    } else if same(F, f32) {
+        r.read_f32()
+    } else if same(F, f64) {
+        r.read_f64()
+    } else if same(F, String) {
+        let s = r.read_string(32767)?
+        let v = match Str.from_utf8(s) {
+            Ok(v) => v,
+            Err(_) => return Err(ProtoError.InvalidUtf8),
+        }
+        var out = String.new(r.alloc)
+        match out.push_str(v) {
+            Ok(_) => Ok(out),
+            Err(_) => {
+                out.deinit()
+                Err(ProtoError.OutOfMemory)
+            },
+        }
+    } else if same(F, List(u8)) {
+        let n = r.read_len(2097151, ProtoError.TooLarge)?
+        let b = r.read_bytes(n)?
+        match List(u8).from_slice(r.alloc, b) {
+            Ok(x) => Ok(x),
+            Err(_) => Err(ProtoError.OutOfMemory),
+        }
+    } else if is_option(F) {
+        if r.read_bool()? {
+            Ok(Some(read_value(F.variants[0].payload, r, path, seen)?))
+        } else {
+            Ok(None)
+        }
+    } else if is(F, .Struct) and F.has("WIRE") {
+        read_wire(F, r, path)
+    } else if is(F, .Struct) {
+        comptime if seen_has(seen, F.name) {
+            @compile_error(recursive(F, path))
+        } else {
+            decode_at(F, r, path, comptime { seen_add(seen, F.name).0 })
+        }
+    } else {
+        @compile_error(no_wire(F, path))
+    }
+}
+
+fn read_wire(comptime F: type, r: &mut Reader, comptime path: []u8) ProtoError!F {
+    comptime if F.WIRE == types.W_VARINT {
+        Ok(F { v: r.read_varint()? })
+    } else if F.WIRE == types.W_VARLONG {
+        Ok(F { v: r.read_varlong()? })
+    } else if F.WIRE == types.W_UUID {
+        r.read_uuid()
+    } else if F.WIRE == types.W_ANGLE {
+        Ok(F { v: r.read_u8()? })
+    } else if F.WIRE == types.W_POSITION {
+        r.read_position()
+    } else if F.WIRE == types.W_STRING {
+        Ok(F { s: r.read_string(F.MAX)? })
+    } else if F.WIRE == types.W_IDENTIFIER {
+        let s = r.read_string(F.MAX)?
+        if not types.Identifier.valid(s) { return Err(ProtoError.OutOfRange) }
+        Ok(F { s: s })
+    } else if F.WIRE == types.W_PREFIXED {
+        comptime if same(F.fields[0].ty, []u8) {
+            let n = r.read_len(F.MAX, ProtoError.TooLarge)?
+            Ok(F { items: r.read_bytes(n)? })
+        } else {
+            @compile_error(
+                cat(
+                    cat("mc.proto.codec: `", path).0,
+                    "`: only Prefixed(u8, N) decodes (a view); other element types are encode-only",
+                ).0,
+            )
+        }
+    } else if F.WIRE == types.W_REST {
+        let b = r.read_rest()
+        if b.len > F.MAX { return Err(ProtoError.TooLarge) }
+        Ok(F { bytes: b })
+    } else {
+        @compile_error(no_wire(F, path))
+    }
+}
+
+// -- dispatch ------------------------------------------------------------------
+
+/// Decodes the serverbound packet `id` from `payload` (a reader of the
+/// bytes after the ID) as the enum `E` of one state's handled packets (see the module doc).
+pub fn dispatch(comptime E: type, id: i32, payload: Reader) ProtoError!E {
+    dispatch_at(E, id, payload)
+}
+
+fn dispatch_at(comptime E: type, id: i32, payload: Reader) ProtoError!E {
+    var r = payload
+    gen_dispatch(E)
+}
+
+// The `match` on the packet IDs of `E`'s variants.
+fn gen_dispatch(comptime E: type) Tokens {
+    let EE = meta.ident("E")
+    let R = meta.ident("r")
+    let ID = meta.ident("id")
+    var arms = quote {}
+    var k: usize = 0
+    comptime for v in E.variants {
+        let vname = meta.ident(v.name)
+        let ki = meta.lit(k)
+        comptime if v.has_payload and not same(v.payload, i32) {
+            comptime if (v.payload.STATE as usize) != (E.STATE as usize) or
+                not v.payload.SERVERBOUND {
+                @compile_error(
+                    cat(
+                        cat(
+                            cat("mc.proto.codec: `", v.payload.name).0,
+                            "` is not a serverbound packet of the state of `",
+                        ).0,
+                        cat(E.name, "`").0,
+                    ).0,
+                )
+            }
+            let pid = meta.lit(v.payload.ID)
+            arms = arms.concat(quote {
+                $pid => {
+                    let p = decode(($EE).variants[$ki].payload, &mut $R)?
+                    match ($R).finish() {
+                        Ok(_) => {},
+                        Err(e) => {
+                            drop(($EE).variants[$ki].payload, p)
+                            return Err(e)
+                        },
+                    }
+                    Ok(($EE).$vname(p))
+                },
+            })
+        }
+        k += 1
+    }
+    comptime for s in E.SKIP {
+        let sid = meta.lit(s)
+        arms = arms.concat(quote { $sid => Ok(($EE).Skipped($ID)), })
+    }
+    quote {
+        match $ID {
+            $arms
+            _ => Err(ProtoError.UnknownPacket($ID)),
+        }
+    }
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import mc.proto.packets.handshake.HandshakeIn
+import mc.proto.packets.handshake.Intention
+import mc.proto.packets.login
+import mc.proto.packets.login.LoginIn
+import mc.proto.packets.status.PongResponse
+import mc.proto.packets.status.StatusIn
+import mc.proto.types.BoundedStr
+import mc.proto.types.Prefixed
+import mc.proto.types.Uuid
+import mc.proto.types.VarInt
+import mc.proto.writer.ArraySink
+import mc.proto.writer.ListSink
+import mc.version
+import std.testing
+
+// A Pong for 0x0102030405060708, encoded while the program is compiled.
+const PONG: ([32]u8, usize) = comptime {
+    var s = ArraySink(32).new()
+    let p = PongResponse { payload: 0x0102030405060708 }
+    match encode_packet(PongResponse, &p, ArraySink(32), &mut s) {
+        Ok(_) => (s.buf, s.len),
+        Err(_) => ([0u8] ** 32, 0),
+    }
+}
+
+test "a comptime packet equals the run-time bytes" {
+    var s = ArraySink(32).new()
+    let p = PongResponse { payload: 0x0102030405060708 }
+    encode_packet(PongResponse, &p, ArraySink(32), &mut s)?
+    let want: [9]u8 = [0x01, 1, 2, 3, 4, 5, 6, 7, 8]
+    testing.expect_eq([]u8, &want, s.bytes())?
+    let c: []u8 = &PONG.0
+    testing.expect_eq([]u8, s.bytes(), c.slice(0, PONG.1) ?? "")?
+}
+
+test "Login Success with properties" (alloc: mem.Allocator) {
+    let props: [2]login.Property = [
+        login.Property {
+            name: BoundedStr(64).of("textures"),
+            value: BoundedStr(32767).of("v"),
+            signature: Some(BoundedStr(1024).of("sig"))
+        },
+        login.Property {
+            name: BoundedStr(64).of("x"),
+            value: BoundedStr(32767).of(""),
+            signature: None
+        },
+    ]
+    let p = login.LoginSuccess {
+        uuid: Uuid.parse_hex("b50ad385829d3141a2167e7d7539ba7f") ?? Uuid.zero(),
+        name: BoundedStr(16).of("Notch"),
+        properties: Prefixed(login.Property, 16).of(&props),
+        strict_error_handling: true,
+    }
+    var out = List(u8).init(alloc)
+    errdefer out.deinit()
+    var s = ListSink.of(&mut out)
+    encode_packet(login.LoginSuccess, &p, ListSink, &mut s)?
+    // id, uuid, name, count 2, (8 textures 1 v 1 3 sig), (1 x 0 0), strict
+    testing.expect_eq(usize, 1 + 16 + 6 + 1 + 9 + 2 + 1 + 4 + 2 + 1 + 1 + 1, out.len())?
+    let b = out.as_slice()
+    testing.expect(*(b.get(0) ?? &9) == 0x02 and *(b.get(17) ?? &0) == 5)?
+    testing.expect(*(b.get(b.len -% 1) ?? &0) == 1)?
+    out.deinit()
+}
+
+test "an over-long string is not encoded" {
+    var s = ArraySink(64).new()
+    let p = login.LoginStart { name: BoundedStr(16).of("abcdefghijklmnopq"), uuid: Uuid.zero() }
+    testing.expect(
+        match encode(login.LoginStart, &p, ArraySink(64), &mut s) {
+            Err(ProtoError.StringTooLong) => true,
+            _ => false,
+        },
+    )?
+}
+
+test "dispatch: handshake, status, login" (alloc: mem.Allocator) {
+    var hb = ArraySink(64).new()
+    let hs = Intention {
+        protocol: VarInt.of(version.PROTOCOL),
+        host: BoundedStr(255).of("localhost"),
+        port: 25565,
+        next: VarInt.of(2)
+    }
+    encode(Intention, &hs, ArraySink(64), &mut hb)?
+    match dispatch(HandshakeIn, 0, Reader { data: hb.bytes(), pos: 0, alloc: alloc })? {
+        HandshakeIn.Intention(h) => {
+            testing.expect(h.protocol.v == version.PROTOCOL and h.port == 25565 and h.next.v == 2)?
+            testing.expect_eq([]u8, "localhost", h.host.s)?
+        },
+        HandshakeIn.Skipped(_) => return Err(error.Wrong),
+    }
+    let ping: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 42]
+    match dispatch(StatusIn, 1, Reader { data: &ping, pos: 0, alloc: alloc })? {
+        StatusIn.Ping(p) => testing.expect(p.payload == 42)?,
+        _ => return Err(error.Wrong),
+    }
+    match dispatch(StatusIn, 0, Reader { data: "", pos: 0, alloc: alloc })? {
+        StatusIn.Request(_) => {},
+        _ => return Err(error.Wrong),
+    }
+    testing.expect(
+        match dispatch(StatusIn, 0, Reader { data: "x", pos: 0, alloc: alloc }) {
+            Err(ProtoError.TrailingBytes) => true,
+            _ => false,
+        },
+    )?
+    testing.expect(
+        match dispatch(StatusIn, 7, Reader { data: "", pos: 0, alloc: alloc }) {
+            Err(ProtoError.UnknownPacket(7)) => true,
+            _ => false,
+        },
+    )?
+    testing.expect(
+        match dispatch(LoginIn, 4, Reader { data: "anything", pos: 0, alloc: alloc }) {
+            Ok(LoginIn.Skipped(4)) => true,
+            _ => false,
+        },
+    )?
+    testing.expect(
+        match dispatch(LoginIn, 3, Reader { data: "", pos: 0, alloc: alloc }) {
+            Ok(LoginIn.Acknowledged(_)) => true,
+            _ => false,
+        },
+    )?
+    let short: [3]u8 = [2, 0x41, 0x42]
+    testing.expect(
+        match dispatch(LoginIn, 0, Reader { data: &short, pos: 0, alloc: alloc }) {
+            Err(ProtoError.Truncated) => true,
+            _ => false,
+        },
+    )?
+}
+
+// A packet with owned fields, for the leak test.
+const Owned = struct {
+    pub a: String,
+    pub n: VarInt,
+    pub b: List(u8),
+    pub c: ?String,
+    pub last: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Owned { a, n: _, b, c, last: _ } = self
+        a.deinit()
+        b.deinit()
+        drop(?String, c)
+    }
+}
+
+test "a decode failing after owned fields frees them" (alloc: mem.Allocator) {
+    // "hi", 300, [1 2 3], Some("yo"), true
+    let full: [15]u8 = [2, 0x68, 0x69, 0xac, 0x02, 3, 1, 2, 3, 1, 2, 0x79, 0x6f, 1, 0]
+    var cut: usize = 0
+    while cut < 14 {
+        let part: []u8 = &full
+        var r = Reader { data: part.slice(0, cut) ?? "", pos: 0, alloc: alloc }
+        testing.expect(
+            match decode(Owned, &mut r) {
+                Ok(o) => {
+                    o.deinit()
+                    false
+                },
+                Err(_) => true,
+            },
+        )?
+        cut += 1
+    }
+    var r = Reader { data: &full, pos: 0, alloc: alloc }
+    let o = decode(Owned, &mut r)?
+    let ok = o.n.v == 300 and o.b.len() == 3 and o.last
+    o.deinit()
+    testing.expect(ok)?
+    testing.expect_eq(usize, 1, r.remaining())?
+}
+
+// Structs nested 8 deep: one instance of the walk per level, no recursion.
+const N1 = struct { pub v: VarInt }
+const N2 = struct { pub a: N1, pub b: u8 }
+const N3 = struct { pub a: N2, pub b: u8 }
+const N4 = struct { pub a: N3, pub b: u8 }
+const N5 = struct { pub a: N4, pub b: u8 }
+const N6 = struct { pub a: N5, pub b: u8 }
+const N7 = struct { pub a: N6, pub b: u8 }
+const N8 = struct { pub a: N7, pub b: u8 }
+
+test "nested structs, 8 deep" (alloc: mem.Allocator) {
+    let x = N8 {
+        a: N7 {
+            a: N6 {
+                a: N5 {
+                    a: N4 { a: N3 { a: N2 { a: N1 { v: VarInt.of(300) }, b: 2 }, b: 3 }, b: 4 },
+                    b: 5
+                },
+                b: 6
+            },
+            b: 7
+        },
+        b: 8,
+    }
+    var s = ArraySink(16).new()
+    encode(N8, &x, ArraySink(16), &mut s)?
+    let want: [9]u8 = [0xac, 0x02, 2, 3, 4, 5, 6, 7, 8]
+    testing.expect_eq([]u8, &want, s.bytes())?
+    var r = Reader { data: s.bytes(), pos: 0, alloc: alloc }
+    let y = decode(N8, &mut r)?
+    r.finish()?
+    testing.expect(y.a.a.a.a.a.a.a.v.v == 300 and y.a.a.b == 6 and y.b == 8)?
+}

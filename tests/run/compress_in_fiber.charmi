@@ -1,0 +1,132 @@
+// std.compress inside small fiber stacks (slice 6.1a, decisions D-408):
+// the encoder's 340 KiB state and the decoder's 38 KiB one are built in
+// place in their boxes (`Box.new_zeroed`, std only), and a box of a free
+// value is freed without moving the value onto the stack, so a 64 KiB
+// fiber compresses and decompresses (P007 used to bound it at over 1 MiB).
+// Also: a generic instance, a macro-made packet loop, `errdefer` on the
+// lists, a `Range`-proven table index and a 32 KiB fiber freeing a 64 KiB
+// box made outside it.
+// expect-output:
+// fiber 64 KiB: 4096 -> 26 bytes -> 4096 bytes, same true
+// generic u16: 2048 -> 2048, same true
+// macro-made: 3 packets round-tripped
+// boxed in a 32 KiB fiber: freed, first byte 7
+import std.collections.List
+import std.compress.zlib
+import std.fiber
+import std.fiber.Scheduler
+import std.io
+import std.mem
+import std.mem.Box
+import std.meta
+import std.str.fmt
+
+const LEVELS: [3]u8 = [1, 6, 9]
+
+fn round(a: mem.Allocator, data: []u8, k: Range(usize, 0, 3)) !(usize, usize, bool) {
+    var z = List(u8).init(a)
+    errdefer z.deinit()
+    zlib.compress(a, data, LEVELS[k] % 10, &mut z)?
+    var back = List(u8).init(a)
+    errdefer back.deinit()
+    zlib.decompress(z.as_slice(), &mut back, data.len)?
+    let r = (z.len(), back.len(), mem.eql(u8, back.as_slice(), data))
+    back.deinit()
+    z.deinit()
+    Ok(r)
+}
+
+// The same through a generic instance: `n` values of `T` as bytes.
+fn round_of(comptime T: type, a: mem.Allocator, n: usize) !(usize, bool) {
+    var data = List(u8).init(a)
+    errdefer data.deinit()
+    var i: usize = 0
+    while i < n *% T.size {
+        data.push((i % 251).truncate(u8))?
+        i += 1
+    }
+    let (_, len, same) = round(a, data.as_slice(), 1)?
+    data.deinit()
+    Ok((len, same))
+}
+
+fn rounds(comptime n: usize) Tokens {
+    let A = meta.ident("a")
+    let GOOD = meta.ident("good")
+    var body = quote {}
+    var k: usize = 0
+    while k < n {
+        let lit = meta.lit(k)
+        body = body.concat(quote {
+            let (_, _, ok) = round($A, "a packet a packet a packet", $lit % 3)?
+            if ok { $GOOD = $GOOD +% 1 }
+        })
+        k += 1
+    }
+    body
+}
+
+fn three(a: mem.Allocator) !u32 {
+    var good: u32 = 0
+    rounds(3)
+    Ok(good)
+}
+
+const Big = struct { b: [65536]u8 }
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let a = env.allocator()
+    var big = Big { b: [0u8] ** 65536 }
+    big.b[0] = 7
+    let boxed = Box(Big).new(a, big)?
+    errdefer boxed.deinit()
+    let first = boxed.get().b[0]
+    let s = Scheduler.init(a, env.clock())?
+    errdefer s.close()
+    let h = s.spawn(65536, fn |a| () ?(usize, usize, bool) {
+        let data = [120u8] ** 4096
+        match round(a, &data, 1) {
+            Ok(r) => Some(r),
+            Err(_) => None,
+        }
+    })
+    let h2 = s.spawn(65536, fn |a| () ?(usize, bool) {
+        match round_of(u16, a, 1024) {
+            Ok(r) => Some(r),
+            Err(_) => None,
+        }
+    })
+    let h3 = s.spawn(65536, fn |a| () ?u32 {
+        match three(a) {
+            Ok(r) => Some(r),
+            Err(_) => None,
+        }
+    })
+    let h4 = s.spawn(32768, fn |boxed| () void { boxed.deinit() })
+    let r1 = match h { Ok(h) => h.join(), Err((_, f)) => f() }
+    let r2 = match h2 { Ok(h) => h.join(), Err((_, f)) => f() }
+    let r3 = match h3 { Ok(h) => h.join(), Err((_, f)) => f() }
+    match h4 {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    let (zl, bl, same) = r1 ?? return Err(error.Failed)
+    let (gl, gsame) = r2 ?? return Err(error.Failed)
+    let n3 = r3 ?? return Err(error.Failed)
+    fmt("fiber 64 KiB: 4096 -> {} bytes -> {} bytes, same {}\n", zl, bl, same).write_to(w)?
+    fmt("generic u16: 2048 -> {}, same {}\n", gl, gsame).write_to(w)?
+    fmt("macro-made: {} packets round-tripped\n", n3).write_to(w)?
+    fmt("boxed in a 32 KiB fiber: freed, first byte {}\n", first).write_to(w)?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, dyn io.Writer(&mut out))
+    env.finish()
+    r
+}

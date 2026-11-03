@@ -1091,7 +1091,8 @@ class StructType(Type):
     # components but itself (std.mem's `Allocator.depth`).
     sealed_fields: bool = False
     # Phase 6i review (decisions D-400): a std struct declaring
-    # `INTERIOR_MUT` (`sync.Channel(T)`, `fiber.Inbox(T)`) -- its methods
+    # `INTERIOR_MUT` (`sync.Channel(T)`, `fiber.Inbox(T)`; `sync.Mutex(T)` and
+    # `sync.RwLock(T)` through their guards, D-410) -- its methods
     # store values through a shared reference to it (raw pointers made
     # from `&Self` under its lock), so for the borrow checker memory behind
     # a `&` of it is writable like memory behind a `&mut`.

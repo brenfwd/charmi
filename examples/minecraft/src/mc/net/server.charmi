@@ -1,0 +1,996 @@
+// mc.net.server: the net thread -- a fiber scheduler with an acceptor, a
+// router and one fiber per connection (decisions D-401).
+//
+// * The acceptor fiber accepts connections and spawns one fiber each
+//   (`CONN_STACK`); it keeps the handles in a `List` and joins the finished
+//   ones whenever the list has doubled.  A failed spawn hands the closure
+//   back: the acceptor marks the connection's number as rejected and runs
+//   the closure itself, whose first act is then `disconnect("Server
+//   full")`.
+// * The router fiber receives `ToNet` messages from the console thread
+//   (`fiber.Inbox`): `stop` or the end of the input sets the stop flag and
+//   wakes the acceptor by connecting to the listener once.  Every other
+//   fiber sees the flag at its next park (reads wait at most 50 ms) and
+//   disconnects with "Server closed".
+// * A connection fiber owns its `Connection` across every park and ends it
+//   with `disconnect` on every path: handshake, then status (the JSON from
+//   std.json's reflection, then Pong) or login (offline, or online with
+//   the RSA exchange, AES-128-CFB8 and the session server), Set
+//   Compression, Login Success, Login Acknowledged.  Configuration and
+//   play are 6.1b: the configuration state disconnects at once.
+package mc.net
+
+import mc.auth.offline
+import mc.auth.online
+import mc.auth.online.AuthError
+import mc.auth.online.ServerKey
+import mc.auth.session
+import mc.auth.session.SessionError
+import mc.net.conn
+import mc.net.conn.ConnError
+import mc.net.conn.Connection
+import mc.net.conn.Counters
+import mc.net.conn.Wait
+import mc.proto.codec
+import mc.proto.packets.handshake.HandshakeIn
+import mc.proto.packets.login
+import mc.proto.packets.login.LoginIn
+import mc.proto.packets.status
+import mc.proto.packets.status.StatusIn
+import mc.proto.reader.Reader
+import mc.proto.types.BoundedStr
+import mc.proto.types.Prefixed
+import mc.proto.types.ProtoError
+import mc.proto.types.ProtoState
+import mc.proto.types.Uuid
+import mc.proto.types.VarInt
+import mc.version
+import std.collections.List
+import std.collections.Map
+import std.crypto
+import std.fiber
+import std.fiber.InboxReceiver
+import std.fiber.InboxSender
+import std.fiber.JoinHandle
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.io
+import std.io.IoError
+import std.json
+import std.json.write.ListWriter
+import std.mem
+import std.net
+import std.process.Spawner
+import std.str.Str
+import std.str.String
+import std.str.fmt
+import std.sync.Atomic
+import std.sync.Mutex
+import std.time.Clock
+import std.time.Duration
+
+/// The stack of each connection fiber.  P007's bound of the handler's
+/// deepest path (the online login spawning `curl`: `posix_spawnp` has the
+/// default 64 KiB extern stack hint) is 84 KiB at -O0 and 78 KiB at -O2
+/// (2026-11-02), over the 48 KiB a 64 KiB stack leaves below std.fiber's
+/// 16 KiB reserve: so 128 KiB (decisions D-401).
+pub const CONN_STACK: usize = 131072
+/// The acceptor's stack: it may run a connection's closure itself (a
+/// failed spawn), so it needs a connection's and a little more (86 KiB at
+/// -O0).
+pub const ACCEPT_STACK: usize = 131072
+/// The router's stack.
+pub const ROUTER_STACK: usize = 65536
+/// The most players a status sample lists (vanilla's 12).
+pub const SAMPLE_MAX: usize = 12
+
+/// Messages to the net thread (the router fiber).  Lines are copied into
+/// `String`s: data crossing threads is owned, never a view (D-402).
+pub const ToNet = enum {
+    /// A console line (without its newline).
+    Line(String),
+    /// The console's input ended.
+    Eof,
+    /// A fatal error on the net thread (from its own fibers).
+    Fatal,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        match self {
+            ToNet.Line(s) => s.deinit(),
+            ToNet.Eof => {},
+            ToNet.Fatal => {},
+        }
+    }
+}
+
+/// The server's settings (from the command line).
+pub const Config = struct {
+    pub port: u16,
+    pub bind: []u8,
+    pub motd: []u8,
+    pub max_players: u32,
+    /// None: compression off (`--compression-threshold -1`).
+    pub threshold: ?u32,
+    pub login_timeout_ms: u64,
+    pub online: bool,
+    pub session_url: []u8,
+}
+
+/// The names (and dashed UUIDs) of the players logged in, for the status
+/// sample: at most `SAMPLE_MAX`, in a `Mutex` lent to the fibers and taken
+/// with `fiber.lock` (never held across a park).
+pub const Roster = struct {
+    names: [12][16]u8,
+    lens: [12]u8,
+    ids: [12][36]u8,
+    used: [12]bool,
+    serial: [12]u64,
+
+    pub fn new() Roster {
+        Roster {
+            names: [[0u8] ** 16] ** 12,
+            lens: [0u8] ** 12,
+            ids: [[0u8] ** 36] ** 12,
+            used: [false] ** 12,
+            serial: [0u64] ** 12,
+        }
+    }
+
+    /// Adds the name `name[0..len]` for the connection `conn_id` if a
+    /// slot is free.  (By value: a slice stored through the `Mutex`'s guard
+    /// would keep its source borrowed, D-240.)
+    pub fn add(self: &mut Self, conn_id: u64, name: [16]u8, len: u8, uuid: Uuid) void {
+        for i in 0usize..12usize {
+            if not self.used[i] {
+                self.used[i] = true
+                self.serial[i] = conn_id
+                self.names[i] = name
+                self.lens[i] = len
+                uuid.dashed(&mut self.ids[i])
+                return
+            }
+        }
+    }
+
+    pub fn remove(self: &mut Self, conn_id: u64) void {
+        for i in 0usize..12usize {
+            if self.used[i] and self.serial[i] == conn_id { self.used[i] = false }
+        }
+    }
+}
+
+/// Everything a connection fiber borrows (a free view, copied into each
+/// closure).
+pub const Ctx = struct {
+    pub cfg: &Config,
+    pub stop: &Atomic(bool),
+    pub counters: Counters,
+    pub online: &Atomic(u32),
+    pub clock: &Clock,
+    pub alloc: mem.Allocator,
+    pub key: ?&ServerKey,
+    pub rng: &crypto.Random,
+    pub spawner: &Spawner,
+    pub roster: &Mutex(Roster),
+    /// The number of the connection whose spawn failed (run by the
+    /// acceptor to be disconnected).
+    pub rejected: &Atomic(u64),
+}
+
+/// What ended the net thread badly.
+pub const NetError = enum {
+    /// The scheduler, the listener or the key could not be made.
+    Init,
+    /// Accepting failed for good.
+    Accept(IoError),
+    OutOfMemory,
+}
+
+// -- the net thread ------------------------------------------------------------
+
+/// Runs the net thread until the router stops it.  It allocates from the
+/// process allocator (thread-safe; covered by `--leak-check`), not a `Gpa`
+/// of its own: a local `Gpa` beside the `InboxSender` into main's inbox is
+/// B003, since a `String` made from it could be sent there (decisions
+/// D-401).
+pub fn run(
+    env: &Env,
+    cfg: &Config,
+    listener: net.TcpListener,
+    rx: InboxReceiver(ToNet),
+    tx: InboxSender(ToNet),
+    stop: &Atomic(bool),
+    counters: Counters,
+    online: &Atomic(u32),
+) NetError!void {
+    let alloc = env.allocator()
+    var l = match Listener.from(listener) {
+        Ok(l) => l,
+        Err((_, back)) => {
+            back.close()
+            rx.close()
+            return Err(NetError.Init)
+        },
+    }
+    let wake = match l.local_addr() {
+        Ok(a) => wake_addr(&a),
+        Err(_) => {
+            l.close()
+            rx.close()
+            return Err(NetError.Init)
+        },
+    }
+    let key: ?ServerKey = if cfg.online {
+        match ServerKey.generate(env.random(), alloc) {
+            Ok(k) => Some(k),
+            Err(_) => {
+                l.close()
+                rx.close()
+                return Err(NetError.Init)
+            },
+        }
+    } else {
+        None
+    }
+    let s = match Scheduler.init(alloc, env.clock()) {
+        Ok(s) => s,
+        Err(_) => {
+            drop_key(key)
+            l.close()
+            rx.close()
+            return Err(NetError.Init)
+        },
+    }
+    let roster = Mutex(Roster).init(Roster.new())
+    let rejected = Atomic(u64).init(0)
+    let ctx = Ctx {
+        cfg: cfg,
+        stop: stop,
+        counters: counters,
+        online: online,
+        clock: env.clock(),
+        alloc: alloc,
+        key: key_ref(&key),
+        rng: env.random(),
+        spawner: env.spawner(),
+        roster: &roster,
+        rejected: &rejected,
+    }
+    let net_cap = env.net()
+    let acceptor = s.spawn(ACCEPT_STACK, fn |&mut l, ctx, tx| () NetError!void {
+        accept_loop(&mut l, ctx, tx)
+    })
+    let router = s.spawn(ROUTER_STACK, fn |rx, ctx, net_cap, wake, env| () bool {
+        route(rx, ctx, net_cap, wake, env)
+    })
+    let ra = match acceptor {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    let fatal = match router {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    l.close()
+    roster.deinit()
+    rejected.deinit()
+    drop_key(key)
+    ra?
+    if fatal { return Err(NetError.Init) }
+    Ok({})
+}
+
+fn key_ref(k: &?ServerKey) ?&ServerKey {
+    match k {
+        Some(x) => Some(x),
+        None => None,
+    }
+}
+
+fn drop_key(k: ?ServerKey) void {
+    match k {
+        Some(x) => x.deinit(),
+        None => {},
+    }
+}
+
+// The address that reaches the listener at `a` (an unspecified bind
+// address is reached through loopback).
+fn wake_addr(a: &net.SocketAddr) net.SocketAddr {
+    let port = a.port()
+    match *a {
+        net.SocketAddr.V4(v) => {
+            if v.ip.is_unspecified() { return net.SocketAddr.new_v4(net.LOCALHOST_V4, port) }
+            *a
+        },
+        net.SocketAddr.V6(v) => {
+            if v.ip.is_unspecified() { return net.SocketAddr.new_v6(net.LOCALHOST_V6, port) }
+            *a
+        },
+    }
+}
+
+// -- the router ----------------------------------------------------------------
+
+/// The console's commands.
+pub const Command = enum { Stop, List, Help }
+
+/// The command table: a `Map(String, Command)` looked up with `get_str`
+/// (no `String` is made per line; decisions D-247).
+pub fn command_table(alloc: mem.Allocator) mem.AllocError!Map(String, Command) {
+    var m = Map(String, Command).init(alloc)
+    errdefer m.deinit()
+    let _ = m.insert(String.lit(alloc, "stop")?, Command.Stop)?
+    let _ = m.insert(String.lit(alloc, "list")?, Command.List)?
+    let _ = m.insert(String.lit(alloc, "help")?, Command.Help)?
+    Ok(m)
+}
+
+// Receives console lines until `stop`, the end of the input or a fatal
+// error; then stops the server.  True for a fatal error.
+fn route(
+    rx: InboxReceiver(ToNet),
+    ctx: Ctx,
+    net_cap: &net.Net,
+    wake: net.SocketAddr,
+    env: &Env,
+) bool {
+    var r = rx
+    var fatal = false
+    let out = env.stdout()
+    let table = match command_table(ctx.alloc) {
+        Ok(m) => m,
+        Err(_) => Map(String, Command).init(ctx.alloc),
+    }
+    loop {
+        match r.recv() {
+            Ok(ToNet.Line(line)) => {
+                let stop_now = command(line.as_bytes(), &table, ctx, &out)
+                line.deinit()
+                if stop_now { break }
+            },
+            Ok(ToNet.Eof) => break,
+            Ok(ToNet.Fatal) => {
+                fatal = true
+                break
+            },
+            Err(_) => break,
+        }
+    }
+    table.deinit()
+    r.close()
+    ctx.stop.store(true, .Release)
+    // Wake the acceptor, parked in `accept`.
+    match fiber.connect(net_cap, wake) {
+        Ok(c) => c.close(),
+        Err(_) => {},
+    }
+    fatal
+}
+
+// Runs one console command; true for `stop`.
+fn command(line: []u8, table: &Map(String, Command), ctx: Ctx, out: &io.Stdout) bool {
+    let cmd = trim(line)
+    if cmd.len == 0 { return false }
+    let name = match Str.from_utf8(cmd) {
+        Ok(s) => s,
+        Err(_) => Str.lit("?"),
+    }
+    let found: ?Command = match table.get_str(name) {
+        Some(c) => Some(*c),
+        None => None,
+    }
+    match found {
+        Some(Command.Stop) => {
+            let _ = out.print("Stopping the server\n")
+            true
+        },
+        Some(Command.List) => {
+            var w = *out
+            let _ = fmt(
+                "There are {} of a max of {} players online\n",
+                ctx.online.load(.Acquire),
+                ctx.cfg.max_players,
+            ).write_to(dyn io.Writer(&mut w))
+            false
+        },
+        Some(Command.Help) => {
+            let _ = out.print("Commands: list, stop, help\n")
+            false
+        },
+        None => {
+            let _ = out.print("Unknown command (try `help`)\n")
+            false
+        },
+    }
+}
+
+fn trim(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and (*(s.get(a) ?? &0) == 32 or *(s.get(a) ?? &0) == 13) { a += 1 }
+    while b > a and (*(s.get(b -% 1) ?? &0) == 32 or *(s.get(b -% 1) ?? &0) == 13) { b -= 1 }
+    s.slice(a, b) ?? ""
+}
+
+// -- the acceptor --------------------------------------------------------------
+
+fn join_all(hs: List(JoinHandle(void))) void {
+    let empty = for h in hs.drain() { h.join() }
+    empty.free_empty()
+}
+
+// Joins the finished handles of `hs`; the unfinished ones in a new list.
+fn sweep(hs: List(JoinHandle(void)), alloc: mem.Allocator) List(JoinHandle(void)) {
+    var keep = List(JoinHandle(void)).init(alloc)
+    let empty = for h in hs.drain() {
+        if h.is_finished() {
+            h.join()
+        } else {
+            match keep.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => back.join(),
+            }
+        }
+    }
+    empty.free_empty()
+    keep
+}
+
+// Accepts connections until the stop flag is set.
+fn accept_loop(l: &mut Listener, ctx: Ctx, tx: InboxSender(ToNet)) NetError!void {
+    var hs = List(JoinHandle(void)).init(ctx.alloc)
+    var next: u64 = 1
+    var sweep_at: usize = 64
+    var failures: u32 = 0
+    loop {
+        let c = match l.accept() {
+            Ok(c) => c,
+            Err(e) => {
+                if ctx.stop.load(.Acquire) { break }
+                failures = failures +% 1
+                if failures > 100 {
+                    ctx.stop.store(true, .Release)
+                    match tx.try_send(ToNet.Fatal) {
+                        Ok(_) => {},
+                        Err((_, m)) => m.deinit(),
+                    }
+                    join_all(hs)
+                    return Err(NetError.Accept(e))
+                }
+                // Out of descriptors (EMFILE) is reported again at once:
+                // let the connections finish first (std.fiber's advice).
+                fiber.sleep(Duration.from_millis(10))
+                continue
+            },
+        }
+        failures = 0
+        if ctx.stop.load(.Acquire) {
+            c.close()
+            break
+        }
+        let _ = ctx.counters.opened.fetch_add(1, .AcqRel)
+        let id = next
+        next = next +% 1
+        match fiber.spawn(CONN_STACK, fn |c, ctx, id| () void { serve(c, ctx, id) }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => back.join(),
+            },
+            Err((_, f)) => {
+                // No room for a fiber: the closure comes back unrun.  Run it
+                // here, marked rejected, so it disconnects at once.
+                ctx.rejected.store(id, .Release)
+                f()
+            },
+        }
+        if hs.len() >= sweep_at {
+            hs = sweep(hs, ctx.alloc)
+            sweep_at = hs.len().saturating_mul(2).max(64)
+        }
+    }
+    join_all(hs)
+    Ok({})
+}
+
+// -- one connection ------------------------------------------------------------
+
+/// Why a connection ended normally (a free enum, so that a handler's result
+/// borrows nothing; `text` gives the disconnect reason).
+pub const Reason = enum {
+    /// Status answered, nothing to say.
+    Done,
+    Transfer,
+    OutdatedClient,
+    OutdatedServer,
+    BadName,
+    Full,
+    BadToken,
+    BadSecret,
+    CryptoFailed,
+    Unverified,
+    /// Login finished: configuration is slice 6.1b.
+    Configuration,
+
+    /// The disconnect message.
+    pub fn text(self: Reason) []u8 {
+        let s: []u8 = match self {
+            Reason.Done => "",
+            Reason.Transfer => "Transfers are not accepted",
+            Reason.OutdatedClient => version.OUTDATED_CLIENT,
+            Reason.OutdatedServer => version.OUTDATED_SERVER,
+            Reason.BadName => "Invalid username",
+            Reason.Full => "The server is full!",
+            Reason.BadToken => "Invalid verify token",
+            Reason.BadSecret => "Invalid shared secret",
+            Reason.CryptoFailed => "Encryption failed",
+            Reason.Unverified => "Failed to verify username!",
+            Reason.Configuration => "configuration: 6.1b",
+        }
+        s
+    }
+}
+
+// What a logged-in connection holds for the counters.
+const Seat = struct {
+    online: bool,
+}
+
+// A connection's fiber: the whole life of one client.
+fn serve(c: fiber.Conn, ctx: Ctx, id: u64) void {
+    var conn = match Connection.init(c, ctx.alloc) {
+        Ok(x) => x,
+        Err(_) => {
+            // The socket was closed by `init`; count it as ended.
+            let _ = ctx.counters.disconnected.fetch_add(1, .AcqRel)
+            return
+        },
+    }
+    if ctx.rejected.load(.Acquire) == id {
+        conn.disconnect("Server full", ctx.counters, ctx.clock)
+        return
+    }
+    var seat = Seat { online: false }
+    let result = handle(&mut conn, ctx, id, &mut seat)
+    let reason = match result {
+        Ok(r) => r.text(),
+        Err(e) => e.name(),
+    }
+    if seat.online {
+        let _ = ctx.online.fetch_sub(1, .AcqRel)
+        var g = fiber.lock(Roster, ctx.roster)
+        g.get_mut().remove(id)
+        g.unlock()
+    }
+    conn.disconnect(reason, ctx.counters, ctx.clock)
+}
+
+// The handshake, then status or login.  The reason to disconnect with.
+fn handle(c: &mut Connection, ctx: Ctx, id: u64, seat: &mut Seat) ConnError!Reason {
+    let deadline = ctx.clock.now().checked_add(Duration.from_millis(ctx.cfg.login_timeout_ms))
+    let w = Wait { stop: ctx.stop, clock: ctx.clock, deadline: deadline }
+    var buf = List(u8).init(ctx.alloc)
+    let r = handshake(c, ctx, id, seat, &w, &mut buf)
+    buf.deinit()
+    r
+}
+
+fn handshake(
+    c: &mut Connection,
+    ctx: Ctx,
+    id: u64,
+    seat: &mut Seat,
+    w: &Wait,
+    buf: &mut List(u8),
+) ConnError!Reason {
+    let pid = c.read_packet(w, buf)?
+    let hs = match codec
+        .dispatch(HandshakeIn, pid, Reader.of(buf.as_slice()))
+        .map_err(conn.proto)? {
+        HandshakeIn.Intention(h) => h,
+        HandshakeIn.Skipped(_) => return Err(ConnError.Proto(ProtoError.OutOfRange)),
+    }
+    let next = hs.next.v
+    let protocol = hs.protocol.v
+    if next == 1 {
+        c.set_state(ProtoState.Status)
+        return status_state(c, ctx, w, buf)
+    }
+    if next == 2 or next == 3 {
+        c.set_state(ProtoState.Login)
+        if next == 3 { return Ok(Reason.Transfer) }
+        if protocol != version.PROTOCOL {
+            if protocol < version.PROTOCOL { return Ok(Reason.OutdatedClient) }
+            return Ok(Reason.OutdatedServer)
+        }
+        return login_state(c, ctx, id, seat, w, buf)
+    }
+    Err(ConnError.Proto(ProtoError.OutOfRange))
+}
+
+// -- status --------------------------------------------------------------------
+
+const StatusVersion = struct {
+    pub name: []u8,
+    pub protocol: i32,
+}
+
+const SampleEntry = struct {
+    pub name: []u8,
+    pub id: []u8,
+}
+
+const StatusPlayers = struct {
+    pub max: u32,
+    pub online: u32,
+    pub sample: []SampleEntry,
+}
+
+const StatusText = struct {
+    pub text: []u8,
+}
+
+// The status JSON, written by std.json's reflection.  std.json cannot
+// rename fields, so the field is camelCase like the key (a write-up point).
+const StatusJson = struct {
+    pub version: StatusVersion,
+    pub players: StatusPlayers,
+    pub description: StatusText,
+    pub enforcesSecureChat: bool,
+}
+
+fn status_state(c: &mut Connection, ctx: Ctx, w: &Wait, buf: &mut List(u8)) ConnError!Reason {
+    loop {
+        let pid = c.read_packet(w, buf)?
+        match codec.dispatch(StatusIn, pid, Reader.of(buf.as_slice())).map_err(conn.proto)? {
+            StatusIn.Request(_) => send_status(c, ctx, w)?,
+            StatusIn.Ping(p) => {
+                c.send_packet(status.PongResponse, &status.PongResponse { payload: p.payload }, w)?
+                return Ok(Reason.Done)
+            },
+            StatusIn.Skipped(_) => {},
+        }
+    }
+}
+
+fn send_status(c: &mut Connection, ctx: Ctx, w: &Wait) ConnError!void {
+    // The sample, copied out under the roster's lock.
+    var names: [12][16]u8 = [[0u8] ** 16] ** 12
+    var lens: [12]u8 = [0u8] ** 12
+    var ids: [12][36]u8 = [[0u8] ** 36] ** 12
+    var k: usize = 0
+    var g = fiber.lock(Roster, ctx.roster)
+    let ro = g.get()
+    for i in 0usize..12usize {
+        if ro.used[i] and k < 12 {
+            names[k] = ro.names[i]
+            lens[k] = ro.lens[i]
+            ids[k] = ro.ids[i]
+            k += 1
+        }
+    }
+    g.unlock()
+    var entries: [12]SampleEntry = [SampleEntry { name: "", id: "" }] ** 12
+    for i in 0usize..12usize {
+        if i < k {
+            let n: []u8 = &names[i]
+            let iv: []u8 = &ids[i]
+            entries[i] = SampleEntry { name: n.slice(0, lens[i] as usize) ?? "", id: iv }
+        }
+    }
+    let all: []SampleEntry = &entries
+    let doc = StatusJson {
+        version: StatusVersion { name: version.NAME, protocol: version.PROTOCOL },
+        players: StatusPlayers {
+            max: ctx.cfg.max_players,
+            online: ctx.online.load(.Acquire),
+            sample: all.slice(0, k) ?? all,
+        },
+        description: StatusText { text: ctx.cfg.motd },
+        enforcesSecureChat: false,
+    }
+    var lw = ListWriter.init(c.alloc)
+    let made = encode_status(&doc, &mut lw)
+    let r = match made {
+        Ok(_) => c.send_packet(
+            status.StatusResponse,
+            &status.StatusResponse { json: BoundedStr(32767).of(lw.bytes()) },
+            w,
+        ),
+        Err(_) => Err(ConnError.Proto(ProtoError.OutOfMemory)),
+    }
+    lw.deinit()
+    r
+}
+
+fn encode_status(doc: &StatusJson, lw: &mut ListWriter) json.WriteError!void {
+    var jw = json.Writer.init(dyn io.Writer(lw), json.Pretty.compact())
+    json.encode(StatusJson, doc, &mut jw)?
+    jw.finish()
+}
+
+// -- login ---------------------------------------------------------------------
+
+// Reads login packets until one that is not skipped (a plugin or cookie
+// response); its ID, the payload in `buf`.  (Returning the decoded packet
+// would be a view of both `c` and `buf`, B004: the caller decodes.)
+fn next_login_id(c: &mut Connection, w: &Wait, buf: &mut List(u8)) ConnError!i32 {
+    loop {
+        let pid = c.read_packet(w, buf)?
+        var skip = false
+        for s in LoginIn.SKIP {
+            if s == pid { skip = true }
+        }
+        if not skip { return Ok(pid) }
+    }
+}
+
+fn login_in(pid: i32, buf: &List(u8)) ConnError!LoginIn {
+    codec.dispatch(LoginIn, pid, Reader.of(buf.as_slice())).map_err(conn.proto)
+}
+
+fn login_state(
+    c: &mut Connection,
+    ctx: Ctx,
+    id: u64,
+    seat: &mut Seat,
+    w: &Wait,
+    buf: &mut List(u8),
+) ConnError!Reason {
+    let pid = next_login_id(c, w, buf)?
+    let start = match login_in(pid, buf)? {
+        LoginIn.Start(s) => s,
+        _ => return Err(ConnError.Proto(ProtoError.OutOfRange)),
+    }
+    // The name, copied out of the payload buffer (read again below).
+    var name: [16]u8 = [0u8] ** 16
+    let nlen = start.name.s.len
+    if not offline.valid_name(start.name.s) { return Ok(Reason.BadName) }
+    for i in 0usize..16usize {
+        if i < nlen { name[i] = *(start.name.s.get(i) ?? &0) }
+    }
+    let nm: []u8 = &name
+    let player = nm.slice(0, nlen) ?? nm
+    if ctx.online.load(.Acquire) >= ctx.cfg.max_players { return Ok(Reason.Full) }
+    match ctx.key {
+        None => {
+            let uuid = offline.offline_uuid(player)
+            finish_login(c, ctx, id, seat, w, buf, &uuid, player, None)
+        },
+        Some(key) => online_login(c, ctx, id, seat, w, buf, key, player),
+    }
+}
+
+fn online_login(
+    c: &mut Connection,
+    ctx: Ctx,
+    id: u64,
+    seat: &mut Seat,
+    w: &Wait,
+    buf: &mut List(u8),
+    key: &ServerKey,
+    player: []u8,
+) ConnError!Reason {
+    var token: [4]u8 = [0u8] ** 4
+    match ctx.rng.fill(&mut token) {
+        Ok(_) => {},
+        Err(e) => return Err(ConnError.Io(e)),
+    }
+    let req = login.EncryptionRequest {
+        server_id: BoundedStr(20).of(""),
+        public_key: Prefixed(u8, 1024).of(key.der.as_slice()),
+        token: Prefixed(u8, 16).of(&token),
+        authenticate: true,
+    }
+    c.send_packet(login.EncryptionRequest, &req, w)?
+    let pid = next_login_id(c, w, buf)?
+    let resp = match login_in(pid, buf)? {
+        LoginIn.Encryption(r) => r,
+        _ => return Err(ConnError.Proto(ProtoError.OutOfRange)),
+    }
+    let (secret, token_ok) = match key.open(&resp, &token, ctx.alloc) {
+        Ok(s) => s,
+        Err(AuthError.BadSecret) => return Ok(Reason.BadSecret),
+        Err(AuthError.Crypto(_)) => return Ok(Reason.CryptoFailed),
+        Err(AuthError.OutOfMemory) => return Err(ConnError.Proto(ProtoError.OutOfMemory)),
+    }
+    match c.enable_encryption(&secret) {
+        Ok(_) => {},
+        Err(e) => return Err(ConnError.Crypto(e)),
+    }
+    if not token_ok { return Ok(Reason.BadToken) }
+    var hash: [41]u8 = [0u8] ** 41
+    let hl = online.server_hash("", &secret, key.der.as_slice(), &mut hash)
+    let profile = match session.has_joined(
+        ctx.spawner,
+        ctx.alloc,
+        ctx.cfg.session_url,
+        player,
+        hash[0..hl],
+        w,
+    ) {
+        Ok(p) => p,
+        Err(SessionError.Stopped) => return Err(ConnError.Stopped),
+        Err(SessionError.TimedOut) => return Err(ConnError.TimedOut),
+        Err(SessionError.OutOfMemory) => return Err(ConnError.Proto(ProtoError.OutOfMemory)),
+        Err(_) => return Ok(Reason.Unverified),
+    }
+    let r = finish_login(
+        c,
+        ctx,
+        id,
+        seat,
+        w,
+        buf,
+        &profile.uuid,
+        profile.name.as_bytes(),
+        Some(&profile),
+    )
+    profile.deinit()
+    r
+}
+
+// Set Compression, Login Success, then the wait for Login Acknowledged.
+fn finish_login(
+    c: &mut Connection,
+    ctx: Ctx,
+    id: u64,
+    seat: &mut Seat,
+    w: &Wait,
+    buf: &mut List(u8),
+    uuid: &Uuid,
+    player: []u8,
+    profile: ?&session.Profile,
+) ConnError!Reason {
+    // The profile's properties as packet fields, viewing its strings.
+    var props: [16]login.Property = [
+        login.Property {
+            name: BoundedStr(64).of(""),
+            value: BoundedStr(32767).of(""),
+            signature: None
+        }
+    ] **
+        16
+    var n: usize = 0
+    match profile {
+        Some(pr) => {
+            var i: usize = 0
+            while i < pr.props.len() {
+                let p = pr.props.get(i) ?? break
+                i += 1
+                if n < 16 {
+                    let sig: ?BoundedStr(1024) = match &p.signature {
+                        Some(s) => Some(BoundedStr(1024).of(s.as_bytes())),
+                        None => None,
+                    }
+                    props[n] = login.Property {
+                        name: BoundedStr(64).of(p.name.as_bytes()),
+                        value: BoundedStr(32767).of(p.value.as_bytes()),
+                        signature: sig,
+                    }
+                    n += 1
+                }
+            }
+        },
+        None => {},
+    }
+    let all: []login.Property = &props
+    match ctx.cfg.threshold {
+        Some(t) => {
+            let v = i32.try_from(t) ?? i32.MAX
+            c.send_packet(
+                login.SetCompression,
+                &login.SetCompression { threshold: VarInt.of(v) },
+                w,
+            )?
+            c.set_compression(t)
+        },
+        None => {},
+    }
+    let ok = login.LoginSuccess {
+        uuid: *uuid,
+        name: BoundedStr(16).of(player),
+        properties: Prefixed(login.Property, 16).of(all.slice(0, n) ?? all),
+        strict_error_handling: true,
+    }
+    c.send_packet(login.LoginSuccess, &ok, w)?
+    let _ = ctx.online.fetch_add(1, .AcqRel)
+    seat.online = true
+    var copy: [16]u8 = [0u8] ** 16
+    var len: u8 = 0
+    for ch in player {
+        if len < 16 {
+            copy[len as usize] = ch
+            len = len + 1
+        }
+    }
+    let u = *uuid
+    var g = fiber.lock(Roster, ctx.roster)
+    g.get_mut().add(id, copy, len, u)
+    g.unlock()
+    let pid = next_login_id(c, w, buf)?
+    match login_in(pid, buf)? {
+        LoginIn.Acknowledged(_) => {},
+        _ => return Err(ConnError.Proto(ProtoError.OutOfRange)),
+    }
+    c.set_state(ProtoState.Configuration)
+    Ok(Reason.Configuration)
+}
+
+// -- tests ---------------------------------------------------------------------
+
+import std.crypto.rsa
+import std.fiber.Inbox
+import std.testing
+
+test "the command table (Map(String, ..) and get_str)" (alloc: mem.Allocator) {
+    let m = command_table(alloc)?
+    let ok = match m.get_str(Str.lit("list")) {
+        Some(c) => match *c {
+            Command.List => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let none = m.get_str(Str.lit("op")).is_none()
+    m.deinit()
+    testing.expect(ok and none)?
+}
+
+test "a full inbox hands the message back (try_send)" (alloc: mem.Allocator) {
+    var ib = Inbox(ToNet).init(alloc, 1)?
+    errdefer ib.deinit()
+    let tx = ib.sender()
+    let first = String.lit(alloc, "list")?
+    match tx.try_send(ToNet.Line(first)) {
+        Ok(_) => {},
+        Err((_, m)) => m.deinit(),
+    }
+    let second = String.lit(alloc, "stop")?
+    let handed_back = match tx.try_send(ToNet.Line(second)) {
+        Ok(_) => false,
+        Err((_, m)) => {
+            m.deinit()
+            true
+        },
+    }
+    ib.deinit()
+    testing.expect(handed_back)?
+}
+
+test "Reason texts and an untaken comptime if naming rsa" {
+    comptime if version.PROTOCOL < 0 {
+        // never compiled: name-resolved only (D-208)
+        let _ = rsa.RsaPublicKey.from_der("")
+    }
+    testing.expect_eq([]u8, "configuration: 6.1b", Reason.Configuration.text())?
+    testing.expect_eq([]u8, "", Reason.Done.text())?
+}
+
+test "the roster keeps at most 12 names" {
+    var r = Roster.new()
+    var name: [16]u8 = [0u8] ** 16
+    name[0] = 65
+    var i: u64 = 0
+    while i < 14 {
+        r.add(i, name, 1, Uuid.zero())
+        i += 1
+    }
+    var used: usize = 0
+    for u in r.used { if u { used = used +% 1 } }
+    testing.expect_eq(usize, 12, used)?
+    r.remove(3)
+    r.remove(13)
+    used = 0
+    for u in r.used { if u { used = used +% 1 } }
+    testing.expect_eq(usize, 11, used)?
+}

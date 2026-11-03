@@ -1,0 +1,256 @@
+// A value stored into memory a running scoped thread borrows -- a
+// `Channel`'s message through a `Sender`, a `Mutex`'s / `RwLock`'s value
+// through a guard -- may reach that thread, so it may hold only loans a
+// scoped closure could hold (spec 7.4; phase 6.1a review #1, decisions
+// D-353, D-410).  A `List` from a `FixedBuffer` or an `Arena` (not `Sync`)
+// is refused at the store: straight, in a loop (the store of an earlier
+// iteration), through a generic helper, from a `comptime if` branch taken,
+// a macro-made send, and an `RwLock` write.  Before, all were accepted and raced at run time.
+// expect-error: C011 at line 61
+// expect-error: C011 at line 93
+// expect-error: C011 at line 139
+// expect-error: C011 at line 184
+// expect-error: C011 at line 214
+// expect-error: C011 at line 234
+import std.collections.List
+import std.heap
+import std.heap.Arena
+import std.heap.FixedBuffer
+import std.mem
+import std.meta
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.Receiver
+import std.sync.RwLock
+import std.sync.Sender
+import std.thread
+
+const USE_FB: bool = true
+
+fn consume(crx: Receiver(List(u8))) usize {
+    var rx = crx
+    var n: usize = 0
+    loop {
+        match rx.recv() {
+            Ok(v) => {
+                var l = v
+                let _ = l.push(1)
+                n = n +% l.len()
+                l.deinit()
+            },
+            Err(_) => break,
+        }
+    }
+    rx.close()
+    n
+}
+
+fn channel_once() !void {
+    var mem_: [4096]u8 = [0u8] ** 4096
+    let fb = FixedBuffer.init(&mut mem_)
+    let a = fb.allocator()
+    var ch = Channel(List(u8)).init(heap.page(), 4)?
+    errdefer ch.deinit()
+    let crx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |crx| () usize { consume(crx) })
+    let tx = ch.sender()
+    match tx.send(List(u8).init(a)) {  // <- C011
+        Ok(_) => {},
+        Err((_, back)) => back.deinit(),
+    }
+    tx.seal()
+    let _ = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    ch.deinit()
+    Ok({})
+}
+
+fn channel_loop() !void {
+    var mem_: [4096]u8 = [0u8] ** 4096
+    let fb = FixedBuffer.init(&mut mem_)
+    let a = fb.allocator()
+    var ch = Channel(List(u8)).init(heap.page(), 4)?
+    errdefer ch.deinit()
+    let crx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |crx| () usize { consume(crx) })
+    let tx = ch.sender()
+    var k: usize = 0
+    while k < 3 {
+        match tx.send(List(u8).init(a)) {  // <- C011
+            Ok(_) => {},
+            Err((_, back)) => back.deinit(),
+        }
+        k += 1
+    }
+    tx.seal()
+    let _ = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    ch.deinit()
+    Ok({})
+}
+
+fn forward(comptime T: type, tx: &Sender(T), v: T) void {
+    match tx.send(v) {
+        Ok(_) => {},
+        Err((_, back)) => mem.dispose(T, back),
+    }
+}
+
+fn channel_generic() !void {
+    var ar = Arena.init(heap.page())?
+    var ch = match Channel(List(u8)).init(heap.page(), 4) {
+        Ok(c) => c,
+        Err(e) => {
+            ar.deinit()
+            return Err(e)
+        },
+    }
+    let crx = match ch.receiver() {
+        Some(r) => r,
+        None => {
+            ch.deinit()
+            ar.deinit()
+            return Err(error.NoReceiver)
+        },
+    }
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |crx| () usize { consume(crx) })
+    let tx = ch.sender()
+    forward(List(u8), &tx, List(u8).init(ar.allocator()))  // <- C011
+    tx.seal()
+    let _ = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    ch.deinit()
+    ar.deinit()
+    Ok({})
+}
+
+fn send_made(comptime n: usize) Tokens {
+    let TX = meta.ident("tx")
+    let A = meta.ident("a")
+    var body = quote {}
+    var k: usize = 0
+    while k < n {
+        body = body.concat(quote {
+            match ($TX).send(List(u8).init($A)) {
+                Ok(_) => {},
+                Err((_, back)) => back.deinit(),
+            }
+        })
+        k += 1
+    }
+    body
+}
+
+fn channel_macro() !void {
+    var mem_: [4096]u8 = [0u8] ** 4096
+    let fb = FixedBuffer.init(&mut mem_)
+    let a = fb.allocator()
+    var ch = Channel(List(u8)).init(heap.page(), 4)?
+    errdefer ch.deinit()
+    let crx = match ch.receiver() {
+        Some(r) => r,
+        None => return Err(error.NoReceiver),
+    }
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |crx| () usize { consume(crx) })
+    let tx = ch.sender()
+    send_made(2)  // <- C011
+    tx.seal()
+    let _ = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    ch.deinit()
+    Ok({})
+}
+
+fn mutex_guard() void {
+    var mem_: [4096]u8 = [0u8] ** 4096
+    let fb = FixedBuffer.init(&mut mem_)
+    let m = Mutex(List(u8)).init(List(u8).init(heap.page()))
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |&m| () void {
+        var g = m.lock()
+        let _ = g.get_mut().push(1)
+        g.unlock()
+    })
+    var g = m.lock()
+    let fresh = comptime if USE_FB {
+        List(u8).init(fb.allocator())
+    } else {
+        List(u8).init(heap.page())
+    }
+    let old = mem.replace(List(u8), g.get_mut(), fresh)  // <- C011
+    old.deinit()
+    g.unlock()
+    match h { Ok(h) => h.join(), Err((_, f)) => f() }
+    s.close()
+    m.deinit()
+}
+
+fn rwlock_write() void {
+    var mem_: [4096]u8 = [0u8] ** 4096
+    let fb = FixedBuffer.init(&mut mem_)
+    let l = RwLock(List(u8)).init(List(u8).init(heap.page()))
+    var s = thread.Scope.init(heap.page())
+    let h = s.spawn(65536, fn |&l| () usize {
+        let r = l.read()
+        let n = r.get().len()
+        r.unlock()
+        n
+    })
+    var w = l.write()
+    let old = mem.replace(List(u8), w.get_mut(), List(u8).init(fb.allocator()))  // <- C011
+    old.deinit()
+    w.unlock()
+    let _ = match h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    s.close()
+    l.deinit()
+}
+
+pub fn main() i32 {
+    let _ = channel_once()
+    let _ = channel_loop()
+    let _ = channel_generic()
+    let _ = channel_macro()
+    mutex_guard()
+    rwlock_write()
+    0
+}

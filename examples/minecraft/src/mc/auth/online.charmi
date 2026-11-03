@@ -1,0 +1,209 @@
+// mc.auth.online: the online-mode key exchange (RSA-1024, PKCS#1 v1.5),
+// the shared secret and the server hash.
+package mc.auth
+
+import mc.proto.packets.login.EncryptionResponse
+import std.collections.List
+import std.crypto
+import std.crypto.CryptoError
+import std.crypto.ct
+import std.crypto.rsa.RsaPrivateKey
+import std.hash.sha1
+import std.mem
+import std.testing
+
+/// What the key exchange fails with.
+pub const AuthError = enum {
+    /// RSA could not decrypt a field.
+    Crypto(CryptoError),
+    /// The shared secret is not 16 bytes.
+    BadSecret,
+    OutOfMemory,
+}
+
+/// The server's key pair and its public half as DER (made once by the net
+/// thread and lent to the connection fibers).
+pub const ServerKey = linear struct {
+    pub key: RsaPrivateKey,
+    pub der: List(u8),
+
+    /// A fresh 1024-bit key (vanilla's size); a failure after the key
+    /// frees it (`errdefer`).
+    pub fn generate(rng: &crypto.Random, alloc: mem.Allocator) CryptoError!ServerKey {
+        let key = RsaPrivateKey.generate(rng, 1024)?
+        errdefer key.deinit()
+        var der = List(u8).init(alloc)
+        errdefer der.deinit()
+        key.public_key_der(&mut der)?
+        Ok(ServerKey { key: key, der: der })
+    }
+
+    pub fn deinit(self: Self) void {
+        let ServerKey { key, der } = self
+        key.deinit()
+        der.deinit()
+    }
+
+    /// Decrypts an Encryption Response: the 16-byte shared secret (else
+    /// `BadSecret`), and whether the verify token came back equal to
+    /// `token` (compared in constant time).  The caller enables encryption
+    /// before it acts on a bad token, so its Disconnect is readable
+    /// (decisions D-405).
+    pub fn open(
+        self: &Self,
+        resp: &EncryptionResponse,
+        token: &[4]u8,
+        alloc: mem.Allocator,
+    ) AuthError!([16]u8, bool) {
+        var s = List(u8).init(alloc)
+        errdefer s.deinit()
+        match self.key.decrypt_pkcs1v15(resp.secret.items, &mut s) {
+            Ok(_) => {},
+            Err(e) => return Err(AuthError.Crypto(e)),
+        }
+        if s.len() != 16 { return Err(AuthError.BadSecret) }
+        var secret: [16]u8 = [0u8] ** 16
+        for i in 0usize..16usize { secret[i] = *(s.get(i) ?? &0) }
+        ct.zero(s.as_mut_slice())
+        s.deinit()
+        var t = List(u8).init(alloc)
+        let ok = match self.key.decrypt_pkcs1v15(resp.token.items, &mut t) {
+            Ok(_) => ct.eq(t.as_slice(), token),
+            Err(_) => false,
+        }
+        t.deinit()
+        Ok((secret, ok))
+    }
+}
+
+fn hex_digit(n: u8) u8 { "0123456789abcdef"[(n & 15) as usize] }
+
+/// The length of a server hash (at most 41: a sign and 40 digits).
+pub const HashLen = Range(usize, 0, 42)
+
+/// The server hash vanilla sends the session server: the SHA-1 of the
+/// server ID (empty), the shared secret and the DER key, read as a signed
+/// big-endian number, in lower-case hex without leading zeros.
+pub fn server_hash(server_id: []u8, secret: []u8, der: []u8, out: &mut [41]u8) HashLen {
+    var h = sha1.Sha1.init()
+    h.update(server_id)
+    h.update(secret)
+    h.update(der)
+    signed_hex(h.finish(), out)
+}
+
+/// The SHA-1 digest `d` as a signed hex number (examples/30's algorithm).
+pub fn signed_hex(digest: [20]u8, out: &mut [41]u8) HashLen {
+    var d = digest
+    let neg = d[0] & 0x80 != 0
+    if neg {
+        var carry = true
+        var i: usize = 20
+        while i > 0 {
+            i -= 1
+            let inv = ~d[i]
+            if carry {
+                d[i] = inv +% 1
+                carry = d[i] == 0
+            } else {
+                d[i] = inv
+            }
+        }
+    }
+    var n: HashLen = 0
+    if neg {
+        out[0] = 45
+        n = 1
+    }
+    var started = false
+    for i in 0usize..20usize {
+        let hi = d[i] >> 4
+        let lo = d[i] & 15
+        if started or hi != 0 {
+            if n < 41 {
+                out[n] = hex_digit(hi)
+                n = n + 1
+            }
+            started = true
+        }
+        if started or lo != 0 {
+            if n < 41 {
+                out[n] = hex_digit(lo)
+                n = n + 1
+            }
+            started = true
+        }
+    }
+    if not started and n < 41 {
+        out[n] = 48
+        n = n + 1
+    }
+    n
+}
+
+test "server hashes of the well-known names" {
+    var out: [41]u8 = [0u8] ** 41
+    let a = signed_hex(sha1.digest("Notch"), &mut out)
+    testing.expect_eq([]u8, "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48", out[0..a])?
+    let b = signed_hex(sha1.digest("jeb_"), &mut out)
+    testing.expect_eq([]u8, "-7c9d5b0044c130109a5d7b5fb5c317c02b4e28c1", out[0..b])?
+    let c = signed_hex(sha1.digest("simon"), &mut out)
+    testing.expect_eq([]u8, "88e16a1019277b15d58faf0541e11910eb756f6", out[0..c])?
+    let d = server_hash("", "Not", "ch", &mut out)
+    testing.expect_eq([]u8, "4ed1f46bbe04bc756bcb17c0c7ce3e4632f06a48", out[0..d])?
+}
+
+import mc.proto.types.Prefixed
+import std.crypto.rsa.RsaPublicKey
+
+// The client's half: `msg` encrypted to the DER key `der`.
+fn seal(rng: &crypto.Random, der: []u8, msg: []u8, out: &mut List(u8)) CryptoError!void {
+    let k = RsaPublicKey.from_der(der)?
+    errdefer k.deinit()
+    k.encrypt_pkcs1v15(rng, msg, out)?
+    k.deinit()
+    Ok({})
+}
+
+fn exchange(env: &Env, secret_len: usize, flip: bool) !([16]u8, bool) {
+    let a = env.allocator()
+    let key = ServerKey.generate(env.random(), a)?
+    errdefer key.deinit()
+    var secret: [16]u8 = [0u8] ** 16
+    env.random().fill(&mut secret)?
+    let token: [4]u8 = [1, 2, 3, 4]
+    var sent: [4]u8 = token
+    if flip { sent[0] = 9 }
+    var es = List(u8).init(a)
+    errdefer es.deinit()
+    var et = List(u8).init(a)
+    errdefer et.deinit()
+    let s: []u8 = &secret
+    seal(env.random(), key.der.as_slice(), s.slice(0, secret_len) ?? s, &mut es)?
+    seal(env.random(), key.der.as_slice(), &sent, &mut et)?
+    let resp = EncryptionResponse {
+        secret: Prefixed(u8, 256).of(es.as_slice()),
+        token: Prefixed(u8, 256).of(et.as_slice())
+    }
+    let r = key.open(&resp, &token, a)
+    et.deinit()
+    es.deinit()
+    key.deinit()
+    match r {
+        Ok((got, ok)) => Ok((got, ok and ct.eq(&got, &secret))),
+        Err(AuthError.BadSecret) => Err(error.BadSecret),
+        Err(_) => Err(error.Other),
+    }
+}
+
+test "the key exchange (RSA-1024, PKCS#1 v1.5)" (env: Env) {
+    errdefer env.finish()
+    let (_, ok) = exchange(&env, 16, false)?
+    let (_, bad) = exchange(&env, 16, true)?
+    let short = match exchange(&env, 15, false) {
+        Err(error.BadSecret) => true,
+        _ => false,
+    }
+    env.finish()
+    testing.expect(ok and not bad and short)?
+}

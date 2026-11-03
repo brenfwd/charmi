@@ -1,0 +1,323 @@
+// mc.proto.types: the protocol's wire types and its one error enum.
+//
+// A packet is a plain struct whose fields have these types (or `bool`, the
+// big-endian integers `u8 i8 u16 i16 i32 i64 u64`, `f32`, `f64`, `?T` (a
+// `bool` then `T`), an owned `String` / `List(u8)`, or a nested struct);
+// mc.proto.codec walks the fields with `comptime for`.  Each wire type
+// names its kind in `WIRE` (one of the `W_*` constants), and a bounded one
+// its bound in `MAX`.
+//
+// Decoded `[]u8` fields (`BoundedStr`, `Identifier`, `Prefixed(u8, N)`) are
+// views into the packet's payload: they live as long as the payload buffer
+// of the fiber that read it.  What crosses a thread is copied into a
+// `String` / `List(u8)` first (decisions D-402).
+package mc.proto
+
+import std.testing
+
+/// Everything decoding (and encoding into a bounded sink) can fail with.
+/// `UnknownPacket` carries the packet ID.
+pub const ProtoError = enum {
+    /// The payload ended inside a value.
+    Truncated,
+    /// A VarInt longer than 5 bytes or a VarLong longer than 10.
+    VarIntTooLong,
+    /// A string over its bound (bytes or scalars).
+    StringTooLong,
+    /// A string that is not UTF-8.
+    InvalidUtf8,
+    /// A value outside what its field allows (a `bool` not 0 / 1, a
+    /// negative length, a next state, ...).
+    OutOfRange,
+    /// Bytes left after the last field.
+    TrailingBytes,
+    /// A packet ID this state does not know.
+    UnknownPacket(i32),
+    /// Malformed NBT.
+    BadNbt,
+    /// A frame, array or bounded output over its limit.
+    TooLarge,
+    /// An allocation failed.
+    OutOfMemory,
+}
+
+/// The protocol's connection states, in order.
+pub const ProtoState = enum { Handshake, Status, Login, Configuration, Play }
+
+/// The kinds of wire type (each type's `WIRE`).
+pub const W_VARINT: u32 = 1
+pub const W_VARLONG: u32 = 2
+pub const W_UUID: u32 = 3
+pub const W_ANGLE: u32 = 4
+pub const W_POSITION: u32 = 5
+pub const W_STRING: u32 = 6
+pub const W_IDENTIFIER: u32 = 7
+pub const W_PREFIXED: u32 = 8
+pub const W_REST: u32 = 9
+pub const W_NBT: u32 = 10
+
+/// A VarInt: an `i32` in 1..5 bytes, seven bits each, low groups first.
+pub const VarInt = struct {
+    pub v: i32,
+
+    pub const WIRE: u32 = W_VARINT
+
+    pub fn of(v: i32) VarInt { VarInt { v: v } }
+}
+
+/// A VarLong: an `i64` in 1..10 bytes.
+pub const VarLong = struct {
+    pub v: i64,
+
+    pub const WIRE: u32 = W_VARLONG
+
+    pub fn of(v: i64) VarLong { VarLong { v: v } }
+}
+
+/// A UUID: 16 bytes, most significant first.
+pub const Uuid = struct {
+    pub bytes: [16]u8,
+
+    pub const WIRE: u32 = W_UUID
+
+    pub fn zero() Uuid { Uuid { bytes: [0u8] ** 16 } }
+
+    /// The 32 lower-case hex digits, no dashes (the session server's form).
+    pub fn hex(self: &Self, out: &mut [32]u8) void {
+        let digits = "0123456789abcdef"
+        for i in 0usize..16usize {
+            let b = self.bytes[i]
+            out[i * 2] = digits[(b >> 4) as usize]
+            out[i * 2 + 1] = digits[(b & 15) as usize]
+        }
+    }
+
+    /// The 36-character form with dashes (8-4-4-4-12).
+    pub fn dashed(self: &Self, out: &mut [36]u8) void {
+        let digits = "0123456789abcdef"
+        var n: usize = 0
+        for i in 0usize..16usize {
+            if i == 4 or i == 6 or i == 8 or i == 10 {
+                if n < 36 { out[n] = 45 }
+                n = n +% 1
+            }
+            let b = self.bytes[i]
+            if n < 36 { out[n] = digits[(b >> 4) as usize] }
+            n = n +% 1
+            if n < 36 { out[n] = digits[(b & 15) as usize] }
+            n = n +% 1
+        }
+    }
+
+    /// Parses 32 hex digits (dashes skipped); None for anything else.
+    pub fn parse_hex(s: []u8) ?Uuid {
+        var out = Uuid.zero()
+        var k: usize = 0
+        for c in s {
+            if c == 45 { continue }
+            let v = hex_value(c) ?? return None
+            if k >= 32 { return None }
+            let i = k / 2
+            if i < 16 {
+                if k % 2 == 0 { out.bytes[i] = v << 4 } else { out.bytes[i] = out.bytes[i] | v }
+            }
+            k = k +% 1
+        }
+        if k != 32 { return None }
+        Some(out)
+    }
+}
+
+fn hex_value(c: u8) ?u8 {
+    if c >= 48 and c <= 57 { return Some(c - 48) }
+    if c >= 97 and c <= 102 { return Some(c - 87) }
+    if c >= 65 and c <= 70 { return Some(c - 55) }
+    None
+}
+
+/// A rotation in 1/256 of a turn.
+pub const Angle = struct {
+    pub v: u8,
+
+    pub const WIRE: u32 = W_ANGLE
+}
+
+/// The range of a block position's x and z (26 bits, signed).
+pub const PosXZ = Range(i32, -33554432, 33554432)
+/// The range of its y (12 bits, signed).
+pub const PosY = Range(i32, -2048, 2048)
+
+/// A block position packed in a `u64`: x in the top 26 bits, z in the next
+/// 26, y in the low 12, each two's complement.
+pub const Position = struct {
+    pub x: PosXZ,
+    pub y: PosY,
+    pub z: PosXZ,
+
+    pub const WIRE: u32 = W_POSITION
+
+    /// The packed form.
+    pub fn pack(self: &Self) u64 {
+        let x = (self.x as i64).bit_cast(u64) & 0x3FFFFFF
+        let z = (self.z as i64).bit_cast(u64) & 0x3FFFFFF
+        let y = (self.y as i64).bit_cast(u64) & 0xFFF
+        (x << 38) | (z << 12) | y
+    }
+
+    /// Unpacks `v` (every `u64` is a position).
+    pub fn unpack(v: u64) Position {
+        let ux = (v >> 38) & 0x3FFFFFF
+        let uz = (v >> 12) & 0x3FFFFFF
+        let uy = v & 0xFFF
+        Position { x: signed26(ux), y: signed12(uy), z: signed26(uz) }
+    }
+}
+
+// The low 26 bits of `u` as a signed number.  Range facts do not survive
+// `truncate` / `bit_cast`, so the result is tested into its range; the
+// fallback is never taken (a 26-bit two's complement value is in range).
+fn signed26(u: u64) PosXZ {
+    let w = (u & 0x3FFFFFF).truncate(u32).bit_cast(i32)
+    let v = if w >= 33554432 { w -% 67108864 } else { w }
+    if v >= -33554432 and v <= 33554431 { return v }
+    0
+}
+
+// The low 12 bits of `u` as a signed number (as `signed26`).
+fn signed12(u: u64) PosY {
+    let w = (u & 0xFFF).truncate(u32).bit_cast(i32)
+    let v = if w >= 2048 { w -% 4096 } else { w }
+    if v >= -2048 and v <= 2047 { return v }
+    0
+}
+
+/// A string of at most `max` scalar values (so at most `3 * max` bytes of
+/// UTF-8, the bound checked before the bytes are read).  Vanilla counts
+/// UTF-16 units, which only differs for characters outside the BMP
+/// (decisions D-402).
+pub fn BoundedStr(comptime max: usize) type {
+    return struct {
+        pub s: []u8,
+
+        pub const WIRE: u32 = W_STRING
+        pub const MAX: usize = max
+
+        pub fn of(s: []u8) Self { Self { s: s } }
+    }
+}
+
+/// A namespaced identifier (`minecraft:stone`): a string of at most 32767
+/// scalars whose namespace is `[a-z0-9.-_]` and path `[a-z0-9.-_/]`.
+pub const Identifier = struct {
+    pub s: []u8,
+
+    pub const WIRE: u32 = W_IDENTIFIER
+    pub const MAX: usize = 32767
+
+    pub fn of(s: []u8) Identifier { Identifier { s: s } }
+
+    /// `s` is a valid identifier: `namespace:path` or just a path.
+    pub fn valid(s: []u8) bool {
+        if s.len == 0 { return false }
+        var colons: usize = 0
+        for c in s {
+            if c == 58 { colons = colons +% 1 }
+        }
+        if colons > 1 { return false }
+        var in_path = colons == 0
+        for c in s {
+            let common = (c >= 97 and c <= 122) or
+                (c >= 48 and c <= 57) or
+                c == 46 or
+                c == 45 or
+                c == 95
+            if c == 58 {
+                in_path = true
+            } else if c == 47 {
+                if not in_path { return false }
+            } else if not common {
+                return false
+            }
+        }
+        true
+    }
+}
+
+/// A VarInt count (at most `max`) then that many `T`s.  `Prefixed(u8, N)`
+/// is a byte array (decoded as a view); other element types are
+/// encode-only.
+pub fn Prefixed(comptime T: type, comptime max: usize) type {
+    return struct {
+        pub items: []T,
+
+        pub const WIRE: u32 = W_PREFIXED
+        pub const MAX: usize = max
+
+        pub fn of(items: []T) Self { Self { items: items } }
+    }
+}
+
+/// The rest of the payload, unprefixed (at most `max` bytes).
+pub fn Rest(comptime max: usize) type {
+    return struct {
+        pub bytes: []u8,
+
+        pub const WIRE: u32 = W_REST
+        pub const MAX: usize = max
+    }
+}
+
+/// Encoded network NBT (mc.nbt), written as it is (encode-only).
+pub const NbtBytes = struct {
+    pub bytes: []u8,
+
+    pub const WIRE: u32 = W_NBT
+}
+
+/// A short name for an error (logs and disconnect reasons).
+pub fn error_name(e: ProtoError) []u8 {
+    let s: []u8 = match e {
+        ProtoError.Truncated => "Truncated",
+        ProtoError.VarIntTooLong => "VarIntTooLong",
+        ProtoError.StringTooLong => "StringTooLong",
+        ProtoError.InvalidUtf8 => "InvalidUtf8",
+        ProtoError.OutOfRange => "OutOfRange",
+        ProtoError.TrailingBytes => "TrailingBytes",
+        ProtoError.UnknownPacket(_) => "UnknownPacket",
+        ProtoError.BadNbt => "BadNbt",
+        ProtoError.TooLarge => "TooLarge",
+        ProtoError.OutOfMemory => "OutOfMemory",
+    }
+    s
+}
+
+test "positions pack and unpack, sign extended" {
+    let p = Position { x: -1, y: -2048, z: 33554431 }
+    let q = Position.unpack(p.pack())
+    testing.expect(q.x == -1 and q.y == -2048 and q.z == 33554431)?
+    let o = Position { x: 18357644, y: 831, z: -20882616 }
+    testing.expect(o.pack() == 0x4607632C15B4833F)?
+    let r = Position.unpack(0x4607632C15B4833F)
+    testing.expect(r.x == 18357644 and r.y == 831 and r.z == -20882616)?
+}
+
+test "uuid hex forms" {
+    let u = Uuid.parse_hex("b50ad385-829d-3141-a216-7e7d7539ba7f") ?? return Err(error.Parse)
+    var d: [36]u8 = [0u8] ** 36
+    u.dashed(&mut d)
+    testing.expect_eq([]u8, "b50ad385-829d-3141-a216-7e7d7539ba7f", &d)?
+    var h: [32]u8 = [0u8] ** 32
+    u.hex(&mut h)
+    testing.expect_eq([]u8, "b50ad385829d3141a2167e7d7539ba7f", &h)?
+    testing.expect(Uuid.parse_hex("b50ad385").is_none())?
+    testing.expect(Uuid.parse_hex("g50ad385829d3141a2167e7d7539ba7f").is_none())?
+}
+
+test "identifiers" {
+    testing.expect(Identifier.valid("minecraft:stone"))?
+    testing.expect(Identifier.valid("a/b"))?
+    testing.expect(not Identifier.valid("a/b:c"))?
+    testing.expect(Identifier.valid("minecraft:block/stone_1.x-y"))?
+    testing.expect(not Identifier.valid("Minecraft:stone"))?
+    testing.expect(not Identifier.valid("a:b:c"))?
+}

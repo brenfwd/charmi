@@ -34,6 +34,7 @@ LSP_WEIGHTS: dict[str, float] = {
     "test_units.PipelineCorpusTest": 60,  # * (rt.UNIT_WEIGHTS)
     "test_macros": 44.9,
     "test_env": 16,  # 2026-11-01, 21 s alone at load ~45
+    "test_minecraft": 35,  # 2026-11-02: every module of examples/minecraft
     "test_robustness": 17.6, "test_features": 11.5, "test_units.QuoteIndexTest": 4.6,
     "test_testing": 3.9, "test_packages": 3.6, "test_protocol": 3.3, "test_comptime": 2.9,
     "test_units.LinearDynTest": 1.7, "test_units.CoalesceTest": 0.5,

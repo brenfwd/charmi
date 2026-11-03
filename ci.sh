@@ -8,7 +8,8 @@
 #                      -O0 and at -O2 -g, the examples, the run programs
 #                      cross-linked for aarch64 Linux / macOS (and run
 #                      under qemu-user when it is installed), then the
-#                      tooling tests (language server, VS Code extension);
+#                      tooling tests (language server, VS Code extension),
+#                      the Minecraft server's protocol tests (tests/minecraft);
 #                      after all of those, the serial performance stage.
 #   ./ci.sh --quick    the QUICK tier -- the inner loop (target: a minute):
 #                      the corpus at -O0, tests/unit without the corpus-wide
@@ -176,6 +177,10 @@ else
     start std "std -O0" uv run charmi0 test std
     start std_opt "std -O2 -g" uv run charmi0 test std -O2 -g
     start examples "examples" uv run python examples/check.py
+    # Phase 6.1 (decisions D-409): examples/minecraft driven by its
+    # independent Python client and fuzzer (tests/minecraft); the server is
+    # built once (-O2 --leak-check, about 15 s), the tests take about 10 s.
+    start minecraft "minecraft" uv run python -m unittest discover -s tests/minecraft
     # The canonical layout (phase 5.2, decisions D-311, D-316): std, the
     # examples, the test corpus and the formatter's goldens are fixed
     # points.  Explicit trees only, so scratch directories (tests/review/,

@@ -11,6 +11,12 @@ Usage (from the repo root):  uv run python examples/check.py
   spec 7.6): each is run without FILE from its own directory (so it builds
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi.
+* APPLICATIONS (examples/minecraft, spec 11 Phase 6.1) are packages too
+  large for every variant: each is built at -O0 only (no cross builds),
+  run from its directory with its `--port 0` arguments and stdin
+  /dev/null (so it stops at once), must exit 0 with nothing on stderr and
+  print its first and last expected lines; and `charmi0 test` in its
+  directory must pass (decisions D-409).
 * An example with `test` blocks (phase 5a, decisions D-216) is also run
   with `charmi0 test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
@@ -302,6 +308,34 @@ def check_package(pkg_dir):
     return None
 
 
+# Applications: (directory under examples/, run arguments, expected first-line
+# prefix, expected last line).
+APPLICATIONS = [
+    ("minecraft", ["--port", "0"], "listening on 0.0.0.0:", "connections: opened 0, disconnected 0"),
+]
+
+
+def check_application(app):
+    name, args, first, last = app
+    pkg_dir = os.path.join(HERE, name)
+    with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
+        exe = os.path.join(tmp, name)
+        comp = compile(["build", "-o", exe], pkg_dir, TIMEOUT, tmp)
+        if comp.returncode != 0:
+            return f"[build -O0] exit status {comp.returncode}\n{comp.stdout}{comp.stderr}"
+        proc = subprocess.run([exe] + args, cwd=pkg_dir, env=package_env(), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+        if proc.returncode != 0 or proc.stderr != "":
+            return f"[run] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
+        lines = proc.stdout.splitlines()
+        if len(lines) == 0 or not lines[0].startswith(first) or lines[-1] != last:
+            return f"[run] output differs: want a first line starting {first!r} and the last line {last!r}\n{proc.stdout}"
+        test = compile(["test"], pkg_dir, TIMEOUT, tmp)
+        if test.returncode != 0 or "test result: ok." not in test.stdout:
+            return f"[test] exit status {test.returncode}\n{test.stdout}{test.stderr}"
+    return None
+
+
 def check_rejected(path):
     want = expected_errors(open(path).read())
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
@@ -360,12 +394,14 @@ def check_all(workers):
     for name in sorted(os.listdir(pkgs)):
         if os.path.isfile(os.path.join(pkgs, name, "charmi.toml")):
             jobs.append((os.path.join(pkgs, name), check_package))
+    for app in APPLICATIONS:
+        jobs.append((app, check_application))
     failed = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         errs = [pool.submit(fn, path) for path, fn in jobs]
         for (path, fn), fut in zip(jobs, errs):
             err = fut.result()
-            rel = os.path.relpath(path, ROOT)
+            rel = os.path.relpath(path if isinstance(path, str) else os.path.join(HERE, path[0]), ROOT)
             if err is None:
                 print(f"PASS  {rel}", flush=True)
             else:

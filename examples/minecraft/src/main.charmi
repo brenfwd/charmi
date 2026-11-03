@@ -1,0 +1,264 @@
+// A Minecraft Java Edition 1.21.1 server (spec 11 Phase 6.1; slice 6.1a:
+// the protocol layer, the server list ping and login).  See README.md.
+//
+//   cd examples/minecraft && uv run charmi0 run -O2 -- --port 25565
+//
+// Threads (decisions D-401): `main` binds the listener, then a
+// `thread.Scope` runs the console thread (reads stdin line by line; epoll
+// rejects a file stdin, so it gets a thread of its own) and the net thread
+// (a `fiber.Scheduler` with an acceptor, a router and one fiber per
+// connection).  `stop` or the end of stdin stops the server: every
+// connection is disconnected, every fiber and thread joined, then the
+// counters are printed last.  A fatal net error exits 1 without joining
+// the console thread, which may be blocked in `read`.
+//
+// Options:  --port 25565 (0: any; `listening on HOST:PORT` is printed
+// first either way), --bind 0.0.0.0, --motd "A Charmi server",
+// --max-players 20, --compression-threshold 256 (-1: off),
+// --login-timeout-ms 30000, --online (RSA, AES-128-CFB8 and the session
+// server through `curl`), --session-url https://sessionserver.mojang.com.
+
+import mc.auth.session
+import mc.net.conn.Counters
+import mc.net.server
+import mc.net.server.Config
+import mc.net.server.ToNet
+import std.fiber.Inbox
+import std.fiber.InboxSender
+import std.io
+import std.mem
+import std.net
+import std.process
+import std.str.Str
+import std.str.String
+import std.str.fmt
+import std.str.parse
+import std.sync.Atomic
+import std.thread
+
+const CONSOLE_STACK: usize = 65536
+const NET_STACK: usize = 262144
+const INBOX_CAP: usize = 64
+// The longest `--motd`: escaped as `\u00XX` (6 bytes each) it still leaves
+// the status JSON far below 32,767 characters.
+const MAX_MOTD: usize = 1024
+
+fn usage(env: &Env, why: []u8) never {
+    var e = env.stderr()
+    let _ = fmt(
+        "error: {}\nusage: minecraft [--port N] [--bind ADDR] [--motd TEXT] [--max-players N] [--compression-threshold N] [--login-timeout-ms N] [--online] [--session-url URL]\n",
+        why,
+    ).write_to(dyn io.Writer(&mut e))
+    process.exit(2)
+}
+
+fn parse_args(env: &Env) Config {
+    var cfg = Config {
+        port: 25565,
+        bind: "0.0.0.0",
+        motd: "A Charmi server",
+        max_players: 20,
+        threshold: Some(256),
+        login_timeout_ms: 30000,
+        online: false,
+        session_url: session.DEFAULT_URL,
+    }
+    var args = env.args()
+    let _ = args.next()
+    loop {
+        let a = args.next() ?? break
+        if mem_eq(a, "--online") {
+            cfg.online = true
+            continue
+        }
+        if not takes_value(a) { usage(env, "unknown option") }
+        let v = args.next() ?? usage(env, "an option is missing its value")
+        if mem_eq(a, "--port") {
+            cfg.port = u16.try_from(parse.parse_uint(v, 10) ?? usage(env, "bad --port"))
+                ?? usage(env, "bad --port")
+        } else if mem_eq(a, "--bind") {
+            cfg.bind = v
+        } else if mem_eq(a, "--motd") {
+            // The status response (a `BoundedStr(32767)`) must fit with
+            // every character escaped (6.1a review #3, D-410).
+            if v.len > MAX_MOTD { usage(env, "--motd is longer than 1024 bytes") }
+            cfg.motd = v
+        } else if mem_eq(a, "--max-players") {
+            cfg.max_players = u32.try_from(
+                parse.parse_uint(v, 10) ?? usage(env, "bad --max-players"),
+            )
+                ?? usage(env, "bad --max-players")
+        } else if mem_eq(a, "--compression-threshold") {
+            let t = parse.parse_int(v, 10) ?? usage(env, "bad --compression-threshold")
+            if t < 0 {
+                cfg.threshold = None
+            } else {
+                cfg.threshold = Some(u32.try_from(t) ?? usage(env, "bad --compression-threshold"))
+            }
+        } else if mem_eq(a, "--login-timeout-ms") {
+            cfg.login_timeout_ms = parse.parse_uint(v, 10) ?? usage(env, "bad --login-timeout-ms")
+        } else if mem_eq(a, "--session-url") {
+            cfg.session_url = v
+        } else {
+            usage(env, "unknown option")
+        }
+    }
+    cfg
+}
+
+// The options that take a value (`--online` takes none).
+fn takes_value(a: []u8) bool {
+    mem_eq(a, "--port") or
+        mem_eq(a, "--bind") or
+        mem_eq(a, "--motd") or
+        mem_eq(a, "--max-players") or
+        mem_eq(a, "--compression-threshold") or
+        mem_eq(a, "--login-timeout-ms") or
+        mem_eq(a, "--session-url")
+}
+
+fn mem_eq(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0usize..a.len {
+        if a[i] != *(b.get(i) ?? return false) { return false }
+    }
+    true
+}
+
+// The console: each line to the net thread; `stop` and the end of the
+// input end it.
+fn console(env: &Env, tx: InboxSender(ToNet)) void {
+    var input = env.stdin()
+    var line = String.new(env.allocator())
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(io.IoError.Interrupted) => continue,
+            Err(_) => break,
+        }
+        var i: usize = 0
+        while i < n and i < 512 {
+            let b = buf[i]
+            i += 1
+            if b != 10 {
+                if line.len() < 4096 { let _ = line.push_char(b as u32) }
+                continue
+            }
+            let is_stop = mem_eq(trim(line.as_bytes()), "stop")
+            let next = String.new(env.allocator())
+            let full = mem.replace(String, &mut line, next)
+            match tx.send(ToNet.Line(full)) {
+                Ok(_) => {},
+                Err((_, m)) => m.deinit(),
+            }
+            if is_stop {
+                line.deinit()
+                return
+            }
+        }
+    }
+    line.deinit()
+    match tx.send(ToNet.Eof) {
+        Ok(_) => {},
+        Err((_, m)) => m.deinit(),
+    }
+}
+
+fn trim(s: []u8) []u8 {
+    var b = s.len
+    while b > 0 and (*(s.get(b -% 1) ?? &0) == 13 or *(s.get(b -% 1) ?? &0) == 32) { b -= 1 }
+    var a: usize = 0
+    while a < b and *(s.get(a) ?? &0) == 32 { a += 1 }
+    s.slice(a, b) ?? ""
+}
+
+fn bind(env: &Env, cfg: &Config) !net.TcpListener {
+    let ip = net.Ipv4Addr.parse(cfg.bind) ?? return Err(error.BadBindAddress)
+    net.TcpListener.bind_addr(env.net(), net.SocketAddr.new_v4(ip, cfg.port))
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let cfg = parse_args(&env)
+    let listener = bind(&env, &cfg)?
+    var out = env.stdout()
+    match listener.local_addr() {
+        Ok(a) => { let _ = fmt("listening on {}\n", a).write_to(dyn io.Writer(&mut out)) },
+        Err(_) => {},
+    }
+    var inbox = match Inbox(ToNet).init(env.allocator(), INBOX_CAP) {
+        Ok(i) => i,
+        Err(e) => {
+            listener.close()
+            return Err(e)
+        },
+    }
+    errdefer inbox.deinit()
+    let rx = match inbox.receiver() {
+        Some(r) => r,
+        None => {
+            listener.close()
+            return Err(error.NoReceiver)
+        },
+    }
+    let stop = Atomic(bool).init(false)
+    let opened = Atomic(u64).init(0)
+    let disconnected = Atomic(u64).init(0)
+    let online = Atomic(u32).init(0)
+    let counters = Counters { opened: &opened, disconnected: &disconnected }
+    var sc = thread.Scope.init(env.allocator())
+    let tx = inbox.sender()
+    let e = &env
+    let console_h = sc.spawn(CONSOLE_STACK, fn |e, tx| () void { console(e, tx) })
+    let c = &cfg
+    let st = &stop
+    let on = &online
+    let net_h = sc.spawn(NET_STACK, fn |
+        e,
+        c,
+        listener,
+        rx,
+        tx,
+        st,
+        counters,
+        on,
+    | () server.NetError!void {
+        server.run(e, c, listener, rx, tx, st, counters, on)
+    })
+    let r = match net_h {
+        Ok(h) => h.join(),
+        Err((_, f)) => {
+            var g = f
+            g()
+        },
+    }
+    match r {
+        Ok(_) => {},
+        Err(err) => {
+            var errout = env.stderr()
+            let what: []u8 = match err {
+                server.NetError.Init => "the net thread could not start (or stopped on a fatal error)",
+                server.NetError.Accept(_) => "accepting connections failed",
+                server.NetError.OutOfMemory => "out of memory",
+            }
+            let _ = fmt("error: {}\n", what).write_to(dyn io.Writer(&mut errout))
+            // The console thread may be blocked in `read`: not joined.
+            process.exit(1)
+        },
+    }
+    match console_h {
+        Ok(h) => h.join(),
+        Err(_) => {},
+    }
+    sc.close()
+    inbox.deinit()
+    stop.deinit()
+    online.deinit()
+    let no = opened.into_inner()
+    let nd = disconnected.into_inner()
+    fmt("connections: opened {}, disconnected {}\n", no, nd).write_to(dyn io.Writer(&mut out))?
+    env.finish()
+    Ok({})
+}
