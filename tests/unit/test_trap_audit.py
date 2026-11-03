@@ -18,6 +18,11 @@ every ``tests/test`` program that compiles (single files and packages) and
 the ``charmi0 test std`` program, built in test mode (the generated runner
 ``charmi:test_main`` and its start-up included).  ``AuditRuleTests``
 checks the audit itself on hand-written IR.
+
+./ci.sh's full tier audits the single-file run programs during its corpus
+stage's own compiles (tests/run_tests.py ``--trap-audit``,
+tests/trap_audit_hook.py) and sets ``CHARMI_TRAP_AUDIT=corpus`` for its unit
+stage: ``test_every_program`` then audits only the other programs.
 """
 
 from __future__ import annotations
@@ -615,11 +620,77 @@ def audit_test_executable(item: tuple[str, testrun.Target, str | None]) -> list[
     return problems
 
 
+class TrapAuditHookTests(unittest.TestCase):
+    """tests/trap_audit_hook.py, which audits the run programs during the
+    corpus's own compiles (./ci.sh): it reports a trap in the -O0 IR, and
+    passes a clean program."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="charmi-trap-hook-")
+        self.saved = driver.compile_variant
+
+    def tearDown(self):
+        driver.compile_variant = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def build(self, record: str) -> None:
+        from charmi0 import __main__ as cli
+        path = os.path.join(self.tmp, "p.charmi")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("pub fn main() i32 {\n    0\n}\n")
+        args = cli.parse_args(["build", path, "--variants", ";-O2", "-o", os.path.join(self.tmp, "out")])
+        front = cli.build_front(args)
+        from tests import trap_audit_hook
+        trap_audit_hook.install(record, path)
+        for v in args.variants:
+            driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, None))
+
+    def test_clean_program_passes(self):
+        from tests import trap_audit_hook
+        record = os.path.join(self.tmp, "a.json")
+        self.build(record)
+        self.assertEqual(trap_audit_hook.judge(record), (True, []))
+
+    def test_trap_in_the_ir_is_reported(self):
+        from tests import trap_audit_hook
+        original = driver.compile_variant
+
+        def with_trap(front, v):
+            res, diags = original(front, v)
+            if res.ir_text is not None:
+                res.ir_text += "\ndeclare void @llvm.trap()\n"
+            return res, diags
+
+        driver.compile_variant = with_trap
+        record = os.path.join(self.tmp, "a.json")
+        self.build(record)
+        audited, problems = trap_audit_hook.judge(record)
+        self.assertTrue(audited)
+        self.assertTrue(any("declares or calls `@llvm.trap`" in p for p in problems), problems)
+
+
+def corpus_audited() -> set[str]:
+    """The entry files of the run programs tests/run_tests.py
+    ``--trap-audit`` audits: its single-file run cases that
+    ``trap_audit_hook.corpus_audits``."""
+    from tests import run_tests as rt
+    from tests import trap_audit_hook
+    return {c.path for c in rt.discover(rt.TESTS_DIR)
+            if c.kind == "run" and not c.multi and trap_audit_hook.corpus_audits(c.path)}
+
+
 @corpus_wide
 class TrapAuditTests(unittest.TestCase):
     def test_every_program(self):
         progs = run_programs()
         self.assertGreater(len(progs), 100)  # the discovery found the corpus
+        if os.environ.get("CHARMI_TRAP_AUDIT", "") == "corpus":
+            # ./ci.sh's corpus stage audits these during its own compiles
+            # (tests/run_tests.py --trap-audit, tests/trap_audit_hook.py).
+            done = corpus_audited()
+            progs = [p for p in progs if p[2] not in done]
+            print(f"CHARMI_TRAP_AUDIT=corpus: {len(done)} run programs audited by the corpus stage, "
+                  f"{len(progs)} here", file=sys.stderr)
         problems: list[str] = []
         for _prog, get in each_result(audit_program, progs):
             problems.extend(get())

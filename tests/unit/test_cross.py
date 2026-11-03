@@ -39,24 +39,30 @@ reason.  Nothing here runs macOS code: that needs a Mac
 * CorpusTests (full tier; ./ci.sh runs it as its own `cross` stage, the
   unit stage skips it with CHARMI_CROSS=skip): every tests/run program that does not use 6f's
   OpenSSL modules links for aarch64 Linux and aarch64 macOS, and the aarch64
-  Linux ones run under qemu with the expected output and exit status.
+  Linux ones run under qemu with the expected output and exit status
+  (CHARMI_TEST_PROCS threads, each compile forked from one compile server,
+  tests/forkserver.py).
 * DeterminismTests: `--emit-llvm` for `aarch64-apple-darwin` is identical
   across two `PYTHONHASHSEED` values and two runs.
 """
 
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from charmi0 import codegen
 from charmi0 import targets
-from tests.procs import corpus_wide, each_result
+from tests import forkserver, jobserver
+from tests.procs import corpus_slice, corpus_wide, each_result, workers
 from tests.run_tests import parse_expectations
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -907,12 +913,58 @@ def corpus_programs() -> list[str]:
     return out
 
 
+# This process's compile server (tests/forkserver.py), started by
+# ``cross_results`` or the first ``cross_build``; closed at exit.
+_SERVER: forkserver.CompileServer | None = None
+
+
+def server() -> forkserver.CompileServer:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    s = forkserver.CompileServer(env)
+    atexit.register(s.close)
+    return s
+
+
+def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
+    """``charmi0 ARGS`` with ``$CC`` = ``cc``, as ``charmi0`` runs it (a
+    process of its own, so memory is returned after each program), forked
+    from this worker's compile server when ``os.fork`` exists: (exit status,
+    stdout + stderr)."""
+    global _SERVER
+    if not forkserver.available():
+        b = charmi0(args, {"CC": cc})
+        return b.returncode, b.stdout + b.stderr
+    if _SERVER is None:
+        _SERVER = server()
+    out = _SERVER.run(args, REPO, 600, tmp, env={"CC": cc})
+    times = os.environ.get("CHARMI_SHARD_TIMES", "")
+    if times != "":
+        with open(times, "a", encoding="utf-8") as f:
+            f.write(f"0\tcross-compile {os.path.basename(args[1])} {args[3]}\t\t{out.cpu:.1f}\n")
+    if out.timed_out:
+        return 1, "timed out after 600 s\n" + out.stdout + out.stderr
+    if out.start_error != "":
+        return 1, out.start_error
+    return out.returncode, out.stdout + out.stderr
+
+
 def cross_one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
-    """Build ``path`` for ``triple`` with ``cc`` (a `charmi0 build` process
-    of its own, so memory is returned after each program) and, when
+    """Build ``path`` for ``triple`` with ``cc`` (``cross_build``) and, when
     ``run``, run it and compare its output and exit status: ("ok" |
     "build" | "run", detail)."""
     path, triple, cc, run = item
+    t0 = time.monotonic()
+    try:
+        return cross_one_timed(path, triple, cc, run)
+    finally:
+        out = os.environ.get("CHARMI_SHARD_TIMES", "")
+        if out != "":
+            with open(out, "a", encoding="utf-8") as f:
+                f.write(f"{time.monotonic() - t0:.1f}\tcross {os.path.basename(path)} {triple}\n")
+
+
+def cross_one_timed(path: str, triple: str, cc: str, run: bool) -> tuple[str, str]:
     with open(path, encoding="utf-8") as f:
         exp = parse_expectations(f.read())
     tmp = tempfile.mkdtemp(prefix="charmi-cross-")
@@ -926,9 +978,10 @@ def cross_one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
                 return ("build", "c-source: " + p.stdout + p.stderr)
             args.append("--link-arg=" + obj)
         exe = os.path.join(tmp, "prog")
-        b = charmi0(["build", path, "--target", triple, "-o", exe, "--error-format=short"] + args, {"CC": cc})
-        if b.returncode != 0 or not os.path.exists(exe):
-            return ("build", (b.stdout + b.stderr)[-3000:])
+        code, out = cross_build(["build", path, "--target", triple, "-o", exe, "--error-format=short"] + args, cc,
+                                tmp)
+        if code != 0 or not os.path.exists(exe):
+            return ("build", out[-3000:])
         if not run:
             return ("ok", "")
         env = dict(os.environ)
@@ -968,10 +1021,36 @@ class CorpusTests(unittest.TestCase):
             items.append((path, "aarch64-unknown-linux-gnu", zig_cc("aarch64-unknown-linux-gnu"), run_arm))
             items.append((path, "aarch64-apple-darwin", zig_cc("aarch64-apple-darwin"), False))
         self.assertGreater(len(items), 400)
-        for item, get in each_result(cross_one, items):
+        for item, get in cross_results(items):
             with self.subTest(program=os.path.relpath(item[0], REPO), triple=item[1]):
                 status, detail = get()
                 self.assertEqual(status, "ok", detail)
+
+
+def cross_results(items: list[tuple[str, str, str, bool]]):
+    """(item, get) per item in order, ``get()`` giving ``cross_one(item)``:
+    with ``os.fork``, ``CHARMI_TEST_PROCS`` threads of this process share
+    one compile server (every compile and run is a process of its own
+    anyway, so no worker processes are needed); else ``each_result``."""
+    global _SERVER
+    if not forkserver.available():
+        yield from each_result(cross_one, items)
+        return
+    items = corpus_slice(items)
+    _SERVER = server()
+
+    def one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
+        with jobserver.token(low=True):  # ./ci.sh's job server (tests/jobserver.py)
+            return cross_one(item)
+
+    with jobserver.lend(), ThreadPoolExecutor(max_workers=max(1, workers())) as pool:
+        futures = [pool.submit(one, item) for item in items]
+        try:
+            for item, fut in zip(items, futures):
+                yield item, fut.result
+        finally:
+            for fut in futures:
+                fut.cancel()
 
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")

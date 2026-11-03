@@ -25,15 +25,18 @@ Usage (from the repo root):  uv run python examples/check.py
   `--emit-llvm` (its `target triple`) and an executable linked by `zig cc
   -target ...` (its ELF / Mach-O header), against stub libraries for the C
   libraries the host has and the targets lack (libcrypto, libz); nothing
-  cross-built is run here.  Without `zig` on PATH the cross builds are
-  skipped, and the report says so.
+  cross-built is run here (those compiles are forked from the compile
+  server too, with ``$CC`` set for the link).  Without `zig` on PATH the
+  cross builds are skipped, and the report says so.
 
 A block ends at the first line that is not a `//` comment or is another
 `// expect-...:` directive.
 
 The examples are checked ``CHARMI_EXAMPLES_JOBS`` at a time (default: the
-CPU count; ``-j N`` overrides it), each example's builds in order; the
-report is printed in the same fixed order whatever the parallelism.
+CPU count; ``-j N`` overrides it), each example's builds in order, each
+example with a token of ./ci.sh's job server when there is one
+(tests/jobserver.py); the report is printed in the same fixed order
+whatever the parallelism.
 
 Each example's builds share one front end: ``charmi0 build|test --variants
 "-O0;-O2;..." -o DIR`` checks the program once and generates it once per
@@ -51,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +62,7 @@ ROOT = os.path.dirname(HERE)
 COMPILER = [sys.executable, "-m", "charmi0"]
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import forkserver  # noqa: E402
+import jobserver  # noqa: E402
 
 # The compile server (tests/forkserver.py), started by main; None: a
 # `python -m charmi0` process per compile.
@@ -91,17 +96,19 @@ class Outcome:
         self.stderr = stderr
 
 
-def compile(args, cwd, timeout, tmp):
+def compile(args, cwd, timeout, tmp, env=None):
     """``charmi0 ARGS`` in ``cwd``: (exit status, stdout, stderr), forked
-    from the compile server when there is one.  A compile still running
-    after ``timeout`` seconds raises ``subprocess.TimeoutExpired`` (as
-    ``subprocess.run`` does)."""
+    from the compile server when there is one; ``env`` (a dict) is added to
+    its environment.  A compile still running after ``timeout`` seconds
+    raises ``subprocess.TimeoutExpired`` (as ``subprocess.run`` does)."""
     if SERVER is None:
-        proc = subprocess.run(COMPILER + args, cwd=cwd, env=package_env(), capture_output=True, text=True,
+        penv = package_env()
+        penv.update(env or {})
+        proc = subprocess.run(COMPILER + args, cwd=cwd, env=penv, capture_output=True, text=True,
                               stdin=subprocess.DEVNULL,
                               timeout=timeout)
         return Outcome(proc.returncode, proc.stdout, proc.stderr)
-    out = SERVER.run(args, cwd, timeout, tmp)
+    out = SERVER.run(args, cwd, timeout, tmp, env=env)
     if out.timed_out:
         raise subprocess.TimeoutExpired(COMPILER + args, timeout)
     if out.start_error != "":
@@ -239,12 +246,9 @@ def check_cross(target_args, cwd):
         for triple, llvm_triple, zt in CROSS:
             ll = os.path.join(tmp, triple + ".ll")
             exe = os.path.join(tmp, triple + ".exe")
-            env = package_env()
-            env["CC"] = zig + " cc -target " + zt
-            proc = subprocess.run(COMPILER + ["build"] + target_args + ["--target", triple, "--emit-llvm=" + ll, "-o",
-                                                                       exe, "--link-arg", "-L" + STUBS[triple]],
-                                  cwd=cwd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                  timeout=TIMEOUT)
+            proc = compile(["build"] + target_args + ["--target", triple, "--emit-llvm=" + ll, "-o", exe,
+                                                      "--link-arg", "-L" + STUBS[triple]],
+                           cwd, TIMEOUT, tmp, {"CC": zig + " cc -target " + zt})
             if proc.returncode != 0:
                 return f"[--target {triple}] exit status {proc.returncode}\n{proc.stdout}{proc.stderr}"
             ir = read(ll) or ""
@@ -365,6 +369,7 @@ def parallel_jobs(argv):
 
 def main(argv=()):
     global SERVER
+    jobserver.nested()
     workers = parallel_jobs(list(argv))
     stub_dir = tempfile.mkdtemp(prefix="charmi-example-stubs-")
     if shutil.which("zig") is not None:
@@ -379,6 +384,22 @@ def main(argv=()):
         if SERVER is not None:
             SERVER.close()
         shutil.rmtree(stub_dir, ignore_errors=True)
+
+
+def timed(fn, path):
+    """``fn(path)`` with a job server token (tests/jobserver.py); with
+    ``CHARMI_SHARD_TIMES=FILE``, its seconds appended to FILE
+    ("SECONDS<TAB>PATH"; an application's PATH is its directory)."""
+    t0 = time.monotonic()
+    try:
+        with jobserver.token(low=True):  # ./ci.sh's job server (tests/jobserver.py)
+            return fn(path)
+    finally:
+        out = os.environ.get("CHARMI_SHARD_TIMES", "")
+        if out != "":
+            with open(out, "a", encoding="utf-8") as f:
+                rel = os.path.relpath(path if isinstance(path, str) else os.path.join(HERE, path[0]), HERE)
+                f.write(f"{time.monotonic() - t0:.1f}\texamples/{rel}\n")
 
 
 def check_all(workers):
@@ -398,7 +419,7 @@ def check_all(workers):
         jobs.append((app, check_application))
     failed = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        errs = [pool.submit(fn, path) for path, fn in jobs]
+        errs = [pool.submit(timed, fn, path) for path, fn in jobs]
         for (path, fn), fut in zip(jobs, errs):
             err = fut.result()
             rel = os.path.relpath(path if isinstance(path, str) else os.path.join(HERE, path[0]), ROOT)

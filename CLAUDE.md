@@ -14,7 +14,7 @@ systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=2G -p CPUWeight=1
 unrelated builds on the same host, so time budgets in the tests are not failed by them.
 
 `./ci.sh` runs its stages and test shards in parallel; at its default parallelism on
-16 cores it peaks at about 4 GB (cgroup peak, measured 2026-11-01), so 8G is enough for
+16 cores it peaks at about 5.5 GB (cgroup peak, measured 2026-11-03), so 8G is enough for
 it too. Lower `CHARMI_CI_JOBS` rather than raising the cap on a smaller machine.
 
 ## Test tiers
@@ -23,7 +23,8 @@ Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide
 performance tests, std at -O0; about a minute) or targeted tests
 (`tests/run_tests.py -k NAME`, `python -m unittest tests.unit.test_x`). Full `./ci.sh`
 before every commit: it adds the -O2/-Os/-g variants, the corpus-wide and performance
-tests, std at -O2 -g, the examples and the tooling tests. The performance tests
+tests, std at -O2 -g, the cross stage (aarch64 Linux under qemu, macOS IR and link), the
+examples, the Minecraft server tests and the tooling tests (about 14 minutes). The performance tests
 (`@performance`, CPU-time budgets) do not run in the parallel unit stage
 (`CHARMI_PERF=skip` skips them there): after every parallel stage has finished, ci.sh
 runs them alone in a serial `performance` stage (`tests/run_tests.py --perf`, one process

@@ -29,6 +29,17 @@
 # (tests/run_tests.py --also-variants).  The compiles are forked from a
 # server process that already imported charmi0 and llvmlite
 # (tests/forkserver.py), so each compile still runs in its own process.
+# Two unit-test checks over the same programs are done inside those
+# compiles instead of compiling the programs again (tests/corpus_hooks.py):
+# that no flag set's back end changes the shared front end
+# (--check-front-unchanged; tests/unit/test_variants.py's
+# CodegenUnchangedTests, skipped with CHARMI_FRONT_DIGESTS=corpus), and the
+# trap audit of the single-file run programs' -O0 IR (--trap-audit;
+# tests/unit/test_trap_audit.py's test_every_program audits the other
+# programs with CHARMI_TRAP_AUDIT=corpus).  When extra arguments narrow the
+# corpus (-k) or rule those checks out (--no-shared-front-end, --compiler),
+# tests/run_tests.py drops the variable and the unit test does its whole
+# check again.
 #
 # The stages are independent, so they run concurrently, each with its output
 # in its own log; the logs are printed whole, one stage after another in the
@@ -43,20 +54,32 @@
 # tier's unit stage runs with CHARMI_PERF=skip, and once every parallel
 # stage has finished (and its log is printed), the last stage, "performance"
 # (tests/run_tests.py --perf), runs only those tests, one process at a time,
-# alone on the machine (about 75 s).  It is in the table and the exit status
+# alone on the machine (about 160 s).  It is in the table and the exit status
 # like any other stage.  The quick tier skips them (CHARMI_QUICK=1).
 #
-# CHARMI_CI_JOBS (default: the CPU count) scales the parallelism: the corpus
-# (with its variants) gets CHARMI_CI_JOBS compiler jobs (-j; a -j in the
-# extra arguments wins), the tests/unit shards (which run alongside the
-# corpus) and the tests/lsp shards CHARMI_CI_JOBS/2 processes each, at most
-# 8 (CHARMI_UNIT_JOBS, CHARMI_LSP_JOBS), and examples/check.py
-# CHARMI_CI_JOBS/4 (CHARMI_EXAMPLES_JOBS), unless those are set; the
-# corpus-wide unit tests use CHARMI_TEST_PROCS workers each (tests/procs.py,
-# default 4).  CHARMI_CI_JOBS=1 runs one stage at a time, one job each (set
-# CHARMI_TEST_PROCS=1 too for a fully serial run).  At the default on 16
-# cores the full tier peaks at about 3 GB of memory (cgroup peak, measured
-# 2026-11-01), well inside CLAUDE.md's 8 GB cap.
+# CHARMI_CI_JOBS (default: the CPU count) scales the parallelism.  The full
+# tier's job server (tests/jobserver.py) holds CHARMI_CI_JOBS tokens: every
+# corpus case, tests/unit or tests/lsp shard, corpus-wide test item, cross
+# build, example and the Minecraft server's build takes one while it runs, so
+# that many jobs run at once across all the stages (the test shards and
+# corpus-wide items, the long chains, first; the corpus, cross and example
+# builds take the tokens no one waits for).  Each stage's own limit is only
+# its most: the corpus (with its variants) CHARMI_CI_JOBS compiles at once
+# (-j; a -j in the extra arguments wins), the tests/unit shards (which run
+# alongside the corpus) and the tests/lsp shards CHARMI_CI_JOBS/2 processes
+# each, at most 8 (CHARMI_UNIT_JOBS, CHARMI_LSP_JOBS), examples/check.py
+# CHARMI_CI_JOBS/2 (CHARMI_EXAMPLES_JOBS) and the cross stage CHARMI_CI_JOBS/2
+# builds (CHARMI_CROSS_PROCS), unless those are set; the corpus-wide unit
+# tests use CHARMI_TEST_PROCS workers each (tests/procs.py, default 4; the LSP
+# pipeline's corpus test runs as two shards, tests/run_tests.py
+# SLICED_SHARDS).  CHARMI_CI_JOBS=1 runs one stage at a time, one job each,
+# without the job server (set CHARMI_TEST_PROCS=1 too for a fully serial run).
+# At the default on 16 cores the full tier peaks at about 5.5 GB of anonymous
+# memory (the cgroup's memory.stat, sampled every 10 s, 2026-11-03), inside
+# CLAUDE.md's 8 GB cap; it took 14 minutes on an idle host.
+# CHARMI_SHARD_TIMES=FILE records every shard's, corpus case's, compile's,
+# cross build's and example's seconds (the source of tests/run_tests.py's
+# UNIT_WEIGHTS and tests/run_lsp.py's LSP_WEIGHTS).
 #
 # Tooling (docs/lsp.md): the language server tests, and the VS Code
 # extension tests (grammar scope assertions and snapshots, grammar/lexer
@@ -82,8 +105,7 @@ case $jobs in
 esac
 half=$((jobs / 2)); [ "$half" -ge 1 ] || half=1
 shards=$half; [ "$shards" -le 8 ] || shards=8
-quarter=$((jobs / 4)); [ "$quarter" -ge 1 ] || quarter=1
-: "${CHARMI_UNIT_JOBS:=$shards}" "${CHARMI_LSP_JOBS:=$shards}" "${CHARMI_EXAMPLES_JOBS:=$quarter}"
+: "${CHARMI_UNIT_JOBS:=$shards}" "${CHARMI_LSP_JOBS:=$shards}" "${CHARMI_EXAMPLES_JOBS:=$half}"
 export CHARMI_UNIT_JOBS CHARMI_LSP_JOBS CHARMI_EXAMPLES_JOBS
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/charmi-ci.XXXXXX") || exit 2
@@ -138,6 +160,31 @@ export UV_CACHE_DIR
 caller_xdg_cache=${XDG_CACHE_HOME-}
 XDG_CACHE_HOME=$logs/cache
 export XDG_CACHE_HOME
+# zig (`zig cc`, the cross links of phase 6h) keeps the libc, compiler_rt
+# and sanitizer runtimes it builds per target in its global cache, below
+# XDG_CACHE_HOME by default -- rebuilt (about 100 CPU seconds, every cross
+# link of the run waiting on its lock) by every run and every tests/unit
+# process, which get empty caches of their own.  Its entries are keyed by
+# their inputs, so the caller's cache serves every run.
+if [ -z "${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
+    ZIG_GLOBAL_CACHE_DIR=${caller_xdg_cache:-$HOME/.cache}/zig
+    export ZIG_GLOBAL_CACHE_DIR
+fi
+
+# The full tier's job server (tests/jobserver.py): CHARMI_CI_JOBS tokens in
+# a named pipe that this shell keeps open.  Every corpus case, test shard,
+# corpus-wide item, cross build, example and the Minecraft server's build
+# (tests/minecraft/_build.py) takes one while it runs, so
+# CHARMI_CI_JOBS of them run at once across the stages (each stage's own
+# limit above is only its most): the stages together keep every CPU busy,
+# and no more compiles run at once than the memory cap has room for.
+if [ -z "$quick" ] && [ "$jobs" -gt 1 ]; then
+    mkfifo "$logs/jobs" || exit 2
+    exec 9<>"$logs/jobs"
+    head -c "$jobs" /dev/zero >&9
+    CHARMI_JOBSERVER=$logs/jobs
+    export CHARMI_JOBSERVER
+fi
 
 stages=""
 # start NAME LABEL COMMAND...: run COMMAND in the background into NAME's log
@@ -166,12 +213,20 @@ else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
     # (decisions D-098); from the same front end as that build.
-    start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip \
-        uv run --group bindgen python tests/run_tests.py --unit --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" -j "$jobs" "$@"
+    # The variants' compiles also check that no flag set's back end changes
+    # the front end they share (--check-front-unchanged, tests/front_digest.py):
+    # what tests/unit/test_variants.py's CodegenUnchangedTests checks over the
+    # same cases and flag sets, which CHARMI_FRONT_DIGESTS=corpus skips; and
+    # the -O0 builds of the single-file run programs trap-audit their IR
+    # (--trap-audit, tests/trap_audit_hook.py), which tests/unit/test_trap_audit.py's
+    # test_every_program then leaves out (CHARMI_TRAP_AUDIT=corpus).
+    start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_FRONT_DIGESTS=corpus \
+        CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
+        --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
     # Phase 6h (decisions D-386): every run program linked for aarch64 Linux
     # and aarch64 macOS by `zig cc`, and the aarch64 Linux ones run under
     # qemu-user (each part skipped, saying so, when its tool is missing).
-    start cross "cross (aarch64 Linux + macOS)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$quarter}" \
+    start cross "cross (aarch64 Linux + macOS)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$half}" \
         uv run python -m unittest tests.unit.test_cross.CorpusTests
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     start std "std -O0" uv run charmi0 test std

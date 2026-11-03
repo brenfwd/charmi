@@ -3,7 +3,9 @@ a hash of its sources, the standard library and the compiler; and starts
 the server for a test.
 
 The build is the slow part (about 15 s); every test of tests/minecraft
-shares it.  `CHARMI_MC_BINARY` points the tests at a binary built elsewhere.
+shares it.  Under ./ci.sh it takes a token of the job server
+(tests/jobserver.py) while it runs.  `CHARMI_MC_BINARY` points the tests
+at a binary built elsewhere.
 """
 
 import fcntl
@@ -16,6 +18,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import jobserver  # noqa: E402
 PKG = os.path.join(ROOT, "examples", "minecraft")
 _BINARY = None
 
@@ -54,9 +58,10 @@ def binary():
             env = dict(os.environ)
             env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
             t0 = time.time()
-            proc = subprocess.run([sys.executable, "-m", "charmi0", "build", "-O2", "--leak-check", "-o", exe + ".tmp"],
-                                  cwd=PKG, env=env, capture_output=True, text=True, timeout=600,
-                                  stdin=subprocess.DEVNULL)
+            with jobserver.token():  # one job of ./ci.sh's job server (tests/jobserver.py)
+                proc = subprocess.run([sys.executable, "-m", "charmi0", "build", "-O2", "--leak-check", "-o",
+                                       exe + ".tmp"], cwd=PKG, env=env, capture_output=True, text=True, timeout=600,
+                                      stdin=subprocess.DEVNULL)
             if proc.returncode != 0:
                 raise RuntimeError("building examples/minecraft failed:\n" + proc.stdout + proc.stderr)
             os.replace(exe + ".tmp", exe)

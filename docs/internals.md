@@ -3882,7 +3882,33 @@ method) and print unittest's summary for the whole run; the corpus-wide tests
 `PipelineCorpusTest`, whose two tests share one analysis per file) check
 their programs in `CHARMI_TEST_PROCS` worker processes (`tests/procs.py`,
 default 4) with their subtests and assertions unchanged; `examples/check.py` checks
-`CHARMI_EXAMPLES_JOBS` examples at a time.
+`CHARMI_EXAMPLES_JOBS` examples at a time.  The full tier runs those
+stages under a job server (`tests/jobserver.py`): `CHARMI_CI_JOBS` tokens in
+a named pipe, one taken by every corpus case, test shard, corpus-wide item,
+cross build, example and tests/minecraft's server build while it runs
+(the shards and corpus-wide items -- the long chains -- first, the corpus,
+cross and example builds when a token is free), so the stages share the
+CPUs and the memory cap instead of each running its own full parallelism
+at once.  Two corpus-wide unit checks run
+inside the corpus stage's own `--variants` compiles instead of compiling
+every program again (`tests/corpus_hooks.py`, installed in the compile
+process by `tests/forkserver.py`): `--check-front-unchanged`
+(`tests/front_digest.py`: the front end's CIR/HIR/call-graph digest before
+and after every flag set's back end, `CodegenUnchangedTests`' check, which
+`CHARMI_FRONT_DIGESTS=corpus` then skips) and `--trap-audit`
+(`tests/trap_audit_hook.py`: the trap audit of the -O0 IR of the single-file
+run programs, which `test_every_program` then leaves out under
+`CHARMI_TRAP_AUDIT=corpus`; `tests/run_tests.py` drops either variable, so
+that the unit test checks everything again, when a `-k` filter narrows the
+corpus or the check cannot run there: `--no-shared-front-end`, `--compiler`).
+A run program that builds at -O0 but leaves no audit record fails, and each
+check wants more than 100 programs.  A long corpus-wide test can run as N shards
+(`SLICED_SHARDS`; `CHARMI_CORPUS_SLICE=K/N` limits `each_result` to every
+N-th item), the cross stage builds over one compile server from threads,
+and zig's global cache is the caller's (`ZIG_GLOBAL_CACHE_DIR`), not
+rebuilt per run.  `CHARMI_SHARD_TIMES=FILE` records the seconds of every
+shard, corpus case, compile, cross build and example (where the weight
+tables come from).
 `CHARMI_CI_JOBS` (default: the CPU count) scales all of it down.  Timing
 assertions in the unit and LSP tests measure CPU time (`time.process_time`,
 `os.times` for children, `LspClient.server_cpu_time` for the server), never

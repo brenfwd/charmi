@@ -25,9 +25,13 @@ Protocol (JSON lines; client -> server on the server's standard input,
 server -> client on its standard output)::
 
     {"id": N, "argv": [...], "cwd": DIR, "stdout": PATH, "stderr": PATH}
+        (optionally "env": {NAME: VALUE} to add to the child's environment,
+        and "hooks": {...}, tests/corpus_hooks.py)
     {"kill": N}
     -> {"id": N, "pid": PID}          once the child runs
-    -> {"id": N, "status": WAITSTATUS} once it exited (os.waitpid's status)
+    -> {"id": N, "status": WAITSTATUS, "cpu": SECONDS} once it exited
+       (os.wait4's status; the CPU time of the child and the processes it
+       waited for)
 """
 
 from __future__ import annotations
@@ -95,7 +99,14 @@ def child(req: dict, close_fds: list[int]) -> None:
             if fd > 2:
                 os.close(fd)
         os.chdir(req["cwd"])
+        for k, v in req.get("env", {}).items():
+            os.environ[k] = v
         sys.argv = ["charmi0"] + list(req["argv"])
+        if req.get("hooks"):
+            # tests/run_tests.py --check-front-unchanged / --trap-audit.
+            sys.path.insert(0, HERE)
+            import corpus_hooks
+            corpus_hooks.install(req["hooks"])
         from charmi0 import __main__ as cli
         try:
             rc = cli.main(list(req["argv"]))
@@ -173,7 +184,7 @@ def serve() -> int:
     def reap() -> None:
         while children:
             try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
+                pid, status, usage = os.wait4(-1, os.WNOHANG)
             except ChildProcessError:
                 return
             if pid == 0:
@@ -181,7 +192,7 @@ def serve() -> int:
             rid = children.pop(pid, None)
             if rid is not None:
                 pids.pop(rid, None)
-                send({"id": rid, "status": status})
+                send({"id": rid, "status": status, "cpu": round(usage.ru_utime + usage.ru_stime, 3)})
 
     while not (eof and not children):
         fds = [wake_r] if eof else [proto_in, wake_r]
@@ -252,6 +263,7 @@ class Outcome:
         self.start_error = ""
         self.stdout = ""
         self.stderr = ""
+        self.cpu = 0.0  # CPU seconds of the compile (and what it waited for)
 
 
 class CompileServer:
@@ -279,6 +291,7 @@ class CompileServer:
                 w["pid"] = msg["pid"]
             else:
                 w["status"] = msg["status"]
+                w["cpu"] = msg.get("cpu", 0.0)
                 w["event"].set()
         with self.lock:
             self.dead = True
@@ -294,9 +307,13 @@ class CompileServer:
             return False
         return True
 
-    def run(self, argv: list[str], cwd: str, timeout: float, tmpdir: str) -> Outcome:
+    def run(self, argv: list[str], cwd: str, timeout: float, tmpdir: str,
+            hooks: dict | None = None, env: dict[str, str] | None = None) -> Outcome:
         """``python -m charmi0 ARGV`` in ``cwd`` (forked), its output in
-        files below ``tmpdir``; killed after ``timeout`` seconds."""
+        files below ``tmpdir``; killed after ``timeout`` seconds.  ``env``
+        is set in the child's environment (the server's, plus these).
+        With ``hooks``, the child first runs ``corpus_hooks.install(hooks)``
+        (tests/corpus_hooks.py)."""
         res = Outcome()
         with self.lock:
             rid = self.next_id
@@ -305,7 +322,12 @@ class CompileServer:
             self.waiting[rid] = w
             out = os.path.join(tmpdir, f"compile-{rid}.stdout")
             err = os.path.join(tmpdir, f"compile-{rid}.stderr")
-            ok = not self.dead and self.send({"id": rid, "argv": argv, "cwd": cwd, "stdout": out, "stderr": err})
+            req = {"id": rid, "argv": argv, "cwd": cwd, "stdout": out, "stderr": err}
+            if hooks is not None:
+                req["hooks"] = hooks
+            if env is not None:
+                req["env"] = env
+            ok = not self.dead and self.send(req)
         try:
             if not ok:
                 res.start_error = "the compile server is not running"
@@ -316,6 +338,7 @@ class CompileServer:
                     self.send({"kill": rid})
                 w["event"].wait(30)
             status = w["status"]
+            res.cpu = w.get("cpu") or 0.0
             if status is None and not res.timed_out:
                 res.start_error = "the compile server stopped"
             elif status is not None and not res.timed_out:

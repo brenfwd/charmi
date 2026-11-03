@@ -4,27 +4,20 @@
 tests/run_tests.py builds every run and test case at -O0 and with the
 variant flag sets of ./ci.sh from ONE front end.  That is only sound if the
 back end never changes what the front end produced: ``CodegenUnchangedTests``
-pickles the program's CIR, its HIR and its call graph before codegen and
+digests the program's CIR, its HIR and its call graph before codegen and
 after the back end of every flag set, over every run/test case of the
-corpus, and wants the bytes unchanged (pickle walks every object reachable
-from them, the types and comptime values included, so any attribute set,
-list grown or dict filled shows).  The only state the back end may add is
-the layout memos of ``types`` (``EnumType.layout_cache`` / ``layout_known``,
-``StructType.layout_info``): a layout is a function of the type alone,
-computed the first time anyone asks (sema for some types, codegen for
-others), so the digest leaves them out and the test instead recomputes
-every memo present after the last back end and wants the same layout.  ``VariantsCliTests`` checks that what
+corpus, and wants them unchanged (tests/front_digest.py says how).
+./ci.sh's full tier checks the same during its corpus stage's own
+``--variants`` compiles (``tests/run_tests.py --check-front-unchanged``)
+and runs its unit stage with ``CHARMI_FRONT_DIGESTS=corpus``, which skips
+``CodegenUnchangedTests``.  ``VariantsCliTests`` checks that what
 each set of ``--variants`` prints and exits with is what a compile with
 only its flags prints and exits with.
 """
 
 from __future__ import annotations
 
-import copyreg
-import hashlib
-import io
 import os
-import pickle
 import shutil
 import subprocess
 import sys
@@ -37,68 +30,14 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 from charmi0 import __main__ as cli  # noqa: E402
 from charmi0 import driver, testrun  # noqa: E402
-from charmi0 import types as T  # noqa: E402
 from charmi0.diagnostics import Diagnostics  # noqa: E402
 from tests import run_tests as rt  # noqa: E402
+from tests import front_digest  # noqa: E402
+from tests.front_digest import front_digest as digest_of, memo_problems  # noqa: E402
 from tests.procs import corpus_wide, each_result  # noqa: E402
 
 # ./ci.sh's flag sets: the default build and the variants stage's.
 FLAG_SETS = ";-O2;-Os;-g;-O2 -g;-Os -g"
-
-
-# The layout memos (module docstring): left out of the digest, checked by
-# ``memo_problems``.
-MEMO_FIELDS: dict[type, tuple[str, ...]] = {
-    T.EnumType: ("layout_cache", "layout_known"),
-    T.StructType: ("layout_info",),
-}
-
-
-class FrontPickler(pickle.Pickler):
-    """Pickles like ``pickle`` but leaves out the layout memos, and lists
-    the types that carry them (``self.memo_types``)."""
-
-    def __init__(self, f: io.BytesIO) -> None:
-        super().__init__(f, protocol=5)
-        self.memo_types: list[object] = []
-
-    def reducer_override(self, obj: object) -> object:
-        names = MEMO_FIELDS.get(type(obj))
-        if names is None:
-            return NotImplemented
-        self.memo_types.append(obj)
-        state = {k: v for k, v in vars(obj).items() if k not in names}
-        return (copyreg.__newobj__, (type(obj),), state)
-
-
-def front_digest(front: driver.FrontEnd) -> tuple[str, list[object]]:
-    """A hash of everything the back end reads: the CIR, the HIR and the
-    call graph (with all they reach), without the layout memos; and the
-    types carrying those."""
-    buf = io.BytesIO()
-    p = FrontPickler(buf)
-    p.dump((front.res.program, front.res.hprog, front.res.callgraph))
-    return hashlib.blake2b(buf.getvalue(), digest_size=16).hexdigest(), p.memo_types
-
-
-def memo_problems(types: list[object]) -> list[str]:
-    """The layout memos that differ from a fresh computation."""
-    out: list[str] = []
-    for t in types:
-        if isinstance(t, T.EnumType) and t.layout_known:
-            fresh = T._compute_enum_layout(t)
-            if fresh is None or pickle.dumps(vars(fresh)) != pickle.dumps(vars(t.layout_cache)):
-                out.append(f"enum {t.name}: cached layout differs from a fresh one")
-        elif isinstance(t, T.StructType) and t.layout_info is not None:
-            cached = t.layout_info
-            t.layout_info = None
-            try:
-                fresh = T.struct_layout_info(t)
-            finally:
-                t.layout_info = cached
-            if (fresh.order, fresh.size, fresh.align) != (cached.order, cached.size, cached.align):
-                out.append(f"struct {t.name}: cached layout differs from a fresh one")
-    return out
 
 
 def case_front(case: rt.TestCase, tmp: str) -> tuple[driver.FrontEnd | None, list]:
@@ -137,12 +76,12 @@ def digests_of_case(item: tuple[str, str, str, str | None]) -> tuple[str, list[t
         front, sets = case_front(case, tmp)
         if front is None or not front.ok:
             return None
-        before, _types = front_digest(front)
+        before, _types = digest_of(front)
         after: list[tuple[str, bool, str]] = []
         types: list[object] = []
         for v in sets:
             res, _diags = driver.compile_variant(front, driver.Variant(v.opt_level, v.debug, None))
-            digest, types = front_digest(front)
+            digest, types = digest_of(front)
             after.append((v.text, res.ok, digest))
         return before, after, memo_problems(types)
     finally:
@@ -151,6 +90,9 @@ def digests_of_case(item: tuple[str, str, str, str | None]) -> tuple[str, list[t
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@unittest.skipIf(os.environ.get("CHARMI_FRONT_DIGESTS", "") == "corpus",
+                 "CHARMI_FRONT_DIGESTS=corpus: ./ci.sh's corpus stage checks the same during its own --variants "
+                 "compiles (tests/run_tests.py --check-front-unchanged)")
 class CodegenUnchangedTests(unittest.TestCase):
     @corpus_wide
     def test_back_end_leaves_the_front_end_unchanged_at_every_flag_set(self):
@@ -173,6 +115,60 @@ class CodegenUnchangedTests(unittest.TestCase):
                 self.assertEqual(memos, [])
                 checked += 1
         self.assertGreater(checked, 100)
+
+
+class FrontDigestHookTests(unittest.TestCase):
+    """``tests/front_digest.install`` / ``judge``, which the corpus stage of
+    ./ci.sh uses instead of ``CodegenUnchangedTests``: they see a back end
+    that changes the front end, and pass one that does not."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="charmi-front-digest-")
+        self.saved = driver.compile_variant
+
+    def tearDown(self):
+        driver.compile_variant = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def front(self) -> driver.FrontEnd:
+        path = os.path.join(self.tmp, "p.charmi")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("const P = struct { a: u8, b: u32 }\n"
+                    "pub fn main() i32 {\n    let p = P { a: 1, b: 2 }\n    if p.b == 2 { 0 } else { 1 }\n}\n")
+        args = cli.parse_args(["build", path, "--variants", ";-O2", "-o", os.path.join(self.tmp, "out")])
+        front = cli.build_front(args)
+        self.assertTrue(front.ok)
+        return front
+
+    def run_sets(self, front: driver.FrontEnd, record: str) -> tuple[bool, str]:
+        for level in (0, 2):
+            driver.compile_variant(front, driver.Variant(level, False, None))
+        return front_digest.judge(record, ["", "-O2"])
+
+    def test_unchanged_front_end_passes(self):
+        record = os.path.join(self.tmp, "d.json")
+        front_digest.install(record)
+        self.assertEqual(self.run_sets(self.front(), record), (True, ""))
+
+    def test_changed_front_end_is_reported(self):
+        original = driver.compile_variant
+
+        def mutating(front, v):
+            res = original(front, v)
+            if v.opt_level == 2:
+                front.res.program.charmi_test_mark = 1  # an attribute the back end set
+            return res
+
+        driver.compile_variant = mutating
+        record = os.path.join(self.tmp, "d.json")
+        front_digest.install(record)
+        checked, problems = self.run_sets(self.front(), record)
+        self.assertTrue(checked)
+        self.assertIn("the back end at `-O2` changed the CIR/HIR", problems)
+        self.assertNotIn("`-O0`", problems)
+
+    def test_no_back_end_is_not_checked(self):
+        self.assertEqual(front_digest.judge(os.path.join(self.tmp, "none.json"), [""]), (False, ""))
 
 
 def run_cli(argv: list[str], cwd: str) -> tuple[int, str, str]:

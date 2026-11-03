@@ -64,6 +64,17 @@ Test kinds:
   and one at a time, so nothing competes for the CPU they time.  ./ci.sh
   runs its unit stage with ``CHARMI_PERF=skip`` (which skips them) and then
   ``--perf`` as its serial performance stage, after every parallel stage.
+* ``--check-front-unchanged`` and ``--trap-audit`` (with
+  ``--also-variants``; ./ci.sh's full tier) also check, inside each case's
+  own ``--variants`` compile (tests/corpus_hooks.py), that no flag set's
+  back end changes the shared front end (tests/front_digest.py) and the
+  trap audit of a single-file run program's -O0 IR
+  (tests/trap_audit_hook.py): what tests/unit/test_variants.py's
+  ``CodegenUnchangedTests`` and tests/unit/test_trap_audit.py's
+  ``test_every_program`` check for those programs, which ./ci.sh then
+  skips there (``CHARMI_FRONT_DIGESTS=corpus``, ``CHARMI_TRAP_AUDIT=corpus``).
+* Under ./ci.sh's job server (``CHARMI_JOBSERVER``, tests/jobserver.py)
+  every corpus case and every shard holds a token while it runs.
 
 Usage::
 
@@ -81,6 +92,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import os
 import re
 import shlex
@@ -90,6 +102,11 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+
+try:
+    import jobserver
+except ImportError:  # imported as tests.run_tests
+    from tests import jobserver
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -788,6 +805,12 @@ class Options:
         self.also_variants: list[list[str]] = []
         # ``--no-shared-front-end``: a compile per flag set, as before.
         self.share_front_end = True
+        # ``--check-front-unchanged``: each shared front end is digested
+        # before and after every back end (tests/front_digest.py).
+        self.check_front = False
+        # ``--trap-audit``: the -O0 IR of the run programs
+        # ``trap_audit_hook.corpus_audits`` names is trap-audited.
+        self.trap_audit = False
 
 
 class Result:
@@ -832,12 +855,23 @@ def compiler_env() -> dict[str, str]:
 COMPILER_ENV = compiler_env()
 
 
-def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str) -> ProcResult:
+def run_compiler(opts: Options, args: list[str], timeout: float, cwd: str,
+                 hooks: dict | None = None) -> ProcResult:
     """``opts.compiler ARGS`` in ``cwd``: forked from the compile server
-    when there is one (the same output and exit status), else a process."""
+    when there is one (the same output and exit status), else a process.
+    With ``hooks`` (the default compiler only), the compile process first
+    installs them (tests/corpus_hooks.py)."""
     if opts.server is None:
+        if hooks is not None:
+            return run_process([sys.executable, os.path.join(TESTS_DIR, "corpus_hooks.py"), json.dumps(hooks)] + args,
+                               timeout, cwd)
         return run_process(opts.compiler + args, timeout, cwd)
-    out = opts.server.run(args, cwd, timeout, opts.server_tmp)  # type: ignore[attr-defined]
+    t0 = time.monotonic()
+    out = opts.server.run(args, cwd, timeout, opts.server_tmp, hooks)  # type: ignore[attr-defined]
+    times = os.environ.get("CHARMI_SHARD_TIMES", "")
+    if times != "":
+        with open(times, "a", encoding="utf-8") as f:
+            f.write(f"{time.monotonic() - t0:.1f}\tcompile {' '.join(args[:2])}\t\t{out.cpu:.1f}\n")
     res = ProcResult()
     res.returncode = out.returncode
     res.timed_out = out.timed_out
@@ -983,11 +1017,81 @@ def run_case_also(case: TestCase, opts: Options) -> tuple[Result, Result | None]
         sets = opts.variants + opts.also_variants
         n = len(opts.variants)
         with tempfile.TemporaryDirectory(prefix="charmi-test-") as tmp:
-            builds = compile_variants(case, opts, sets, tmp)
+            hooks: dict = {}
+            if opts.check_front:
+                hooks["front_digests"] = os.path.join(tmp, "front-digests.json")
+            audit = opts.trap_audit and case.kind == "run" and not case.multi and trap_audit_hook().corpus_audits(
+                case.path)
+            if audit:
+                hooks["trap_audit"] = [os.path.join(tmp, "trap-audit.json"), case.path]
+            builds = compile_variants(case, opts, sets, tmp, hooks if len(hooks) > 0 else None)
             main = judge_variants(case, spec, opts, opts.variants, builds[:n])
             more = judge_variants(case, spec, opts, opts.also_variants, builds[n:])
+            if opts.check_front:
+                more = judge_front_unchanged(case, more, hooks["front_digests"], sets)
+            if audit:
+                main = judge_trap_audit(case, main, hooks["trap_audit"][0])
         return main, more
     return run_reject_test(case, spec, opts), None
+
+
+def trap_audit_hook():
+    try:
+        import trap_audit_hook as hook
+    except ImportError:
+        from tests import trap_audit_hook as hook
+    return hook
+
+
+def judge_trap_audit(case: TestCase, main: Result, path: str) -> Result:
+    """``main`` (the -O0 result of the run case ``case``), failed if the
+    trap audit of its IR found problems (``--trap-audit``,
+    tests/trap_audit_hook.py); ``audited`` is set on it when its IR was
+    audited."""
+    audited, problems = trap_audit_hook().judge(path)
+    if not audited and main.status == PASS:
+        # It built and ran at -O0, so its IR should have been audited: a
+        # silently skipped audit would leave the program unaudited (the
+        # unit test leaves it to this stage).
+        problems = ["the -O0 build's IR was not audited (no record from tests/trap_audit_hook.py)"]
+        audited = True
+    if len(problems) > 0:
+        main = Result(case, FAIL, "trap audit (tests/unit/test_trap_audit.py):\n" + "\n".join(problems)
+                      + ("\n" + main.detail if main.detail != "" else ""))
+    main.trap_audited = audited  # type: ignore[attr-defined]
+    return main
+
+
+def judge_front_unchanged(case: TestCase, more: Result, path: str, sets: list[list[str]]) -> Result:
+    """``more`` (the variants' result of ``case``), failed if the back end
+    of a flag set changed the shared front end (``--check-front-unchanged``,
+    tests/front_digest.py); ``checked`` is set on it when a front end got
+    to the back end (what tests/unit/test_variants.py's
+    ``CodegenUnchangedTests`` counts)."""
+    try:
+        import front_digest
+    except ImportError:
+        from tests import front_digest
+    checked, problems = front_digest.judge(path, [" ".join(f) for f in sets])
+    if problems != "":
+        more = Result(case, FAIL, problems + ("\n" + more.detail if more.detail != "" else ""))
+    more.front_checked = checked  # type: ignore[attr-defined]
+    return more
+
+
+def timed_case(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
+    """``run_case_also`` with a job server token (tests/jobserver.py); with
+    ``CHARMI_SHARD_TIMES=FILE``, its seconds appended to FILE
+    ("SECONDS<TAB>CASE")."""
+    t0 = time.monotonic()
+    try:
+        with jobserver.token(low=True):
+            return run_case_also(case, opts)
+    finally:
+        path = os.environ.get("CHARMI_SHARD_TIMES", "")
+        if path != "":
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{time.monotonic() - t0:.1f}\tcorpus {case.name}\n")
 
 
 def run_run_test(case: TestCase, spec: CaseSpec, opts: Options, sets: list[list[str]]) -> Result:
@@ -1129,12 +1233,15 @@ def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
     return ["-I", out_dir], ""
 
 
-def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str) -> list[Build]:
+def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: str,
+                     hooks: dict | None = None) -> list[Build]:
     """Compile ``case`` once per flag set into ``tmp``.  With several sets
     the front end runs once (``charmi0 build|test --variants``): every
     set's output and exit status are what its own compile prints and exits
-    with, which ``judge_variant`` checks as before.  `// c-source:` objects
-    join each set as `--link-arg=OBJ` (phase 6a, D-338)."""
+    with, which ``judge_variant`` checks as before (and, with ``hooks``,
+    that compile also runs those checks: tests/corpus_hooks.py).
+    `// c-source:` objects join each set as `--link-arg=OBJ` (phase 6a,
+    D-338)."""
     extra, c_error = c_objects(case, sets, tmp)
     if c_error != "":
         failed: list[Build] = []
@@ -1172,7 +1279,7 @@ def compile_variants(case: TestCase, opts: Options, sets: list[list[str]], tmp: 
                                                                               ";".join(" ".join(f) for f in sets),
                                                                               "-o", vdir] + case.compiler_flags()
     args += bind_flags
-    whole = run_compiler(opts, args, compile_timeout(case, opts) * len(sets), case.cwd)
+    whole = run_compiler(opts, args, compile_timeout(case, opts) * len(sets), case.cwd, hooks)
     for k, flags in enumerate(sets):
         base = os.path.join(vdir, str(k))
         exe = os.path.join(base, "a.out")
@@ -1381,45 +1488,80 @@ def compare_sets(what: str, expected: set[tuple[str, str, int]], actual: set[tup
 # ---------------------------------------------------------------------------
 # Sharded unittest runs (tests/unit here, tests/lsp via tests/run_lsp.py)
 
-# Seconds each shard took (measured 2026-10-31: 8 shards at once on a
-# 16-core host at load ~13; the corpus-wide tests marked * with their
-# tests/procs.py workers, at load ~15): shards start longest first so they
-# finish together.  The keys are shard names without the package
+# Seconds each shard took (measured 2026-11-03 by ./ci.sh's full tier on a
+# 16-core host with nothing else running, under its job server, with
+# CHARMI_SHARD_TIMES=FILE, which records every shard's wall and CPU
+# seconds; a sliced shard's time is the sum of its slices): shards start longest first so they finish
+# together.  The keys are shard names without the package
 # (``test_lower.CallTests``); a shard missing here (a new module) counts as
 # long and starts early -- add it with its time.
 UNIT_WEIGHTS: dict[str, float] = {
-    "test_trap_audit.TrapAuditTests.test_every_program": 33,  # *
-    "test_lower.SourceTests.test_corpus_lowers_with_invariants": 22,  # *
-    "test_variants.CodegenUnchangedTests": 53, "test_variants.VariantsCliTests": 8,  # *
-    "test_forkserver.ForkServerTests": 10, "test_forkserver.EnvMainRunTests": 50,  # 63 s at load ~50
-    "test_std_fmt": 80, "test_std_str": 30,  # 2026-11-01, one module alone at load ~20
-    "test_phase5f": 30,  # 2026-11-01, 39 s alone at load ~41
-    "test_lower.SourceTests.test_spec_9_2_source": 0.3,
-    "test_lower.SourceTests.test_control_flow_source": 0.3, "test_phase5c": 43.8,
-    "test_ranges": 38.3, "test_testing": 28.1, "test_phase5d": 18.9,
-    "test_trap_audit.TrapAuditTests.test_every_test_executable": 8,  # *
-    "test_embed": 13.8,
-    "test_macros": 11.6, "test_phase4h": 11.1, "test_indexing": 11, "test_codegen": 9.9,
-    "test_sema": 8.5, "test_packages": 8.5, "test_quote": 6.3, "test_reflect": 6, "test_std": 6,
-    "test_callgraph": 4.8, "test_phase2b": 4.4, "test_parser": 3.9, "test_phase2c": 3.7,
-    "test_comptime": 3.3, "test_lexer": 3.2, "test_phase4b": 3.2, "test_phase2e": 2.9,
-    "test_phase4g": 2.8, "test_debuginfo": 2.6, "test_harness": 1.8, "test_phase2a": 0.8,
-    "test_modules": 0.8, "test_diagnostic_messages": 0.5, "test_phase2b_review": 0.5,
-    "test_error_sets": 0.4, "test_phase2c_review": 0.4, "test_std_tests": 0.3,
-    "test_trap_audit.AuditRuleTests": 0.2, "test_phase2_3": 0.2, "test_lower.FormatTests": 0.2,
-    "test_phase2_2": 0.2, "test_lower.OperandTests": 0.2, "test_lower.VerifierSelfTests": 0.2,
-    "test_lower.StatementTests": 0.1, "test_lower.ScopeTests": 0.1, "test_borrow": 0.1,
-    "test_linearity": 0.1, "test_lower.ProgramStructureTests": 0.1, "test_lower.Spec92Tests": 0.1,
-    "test_lower.LinearTempTests": 0.1, "test_lower.ControlFlowTests": 0.1,
-    "test_lower.CallTests": 0.1,
+    "test_lower.SourceTests.test_corpus_lowers_with_invariants": 381, "test_harness": 329,
+    "test_fmt_roundtrip": 317, "test_phase5_1b.SweepTests.test_examples_have_no_w001": 220,
+    "test_trap_audit.TrapAuditTests.test_every_program": 153, "test_phase5i.WorklistTests": 125,
+    "test_trap_audit.TrapAuditTests.test_every_test_executable": 122, "test_forkserver.EnvMainRunTests": 66,
+    "test_cross.StdTests": 62, "test_satisfies.StdAdoptionTests": 58, "test_std_perf": 52,
+    "test_cross.IrTests": 50, "test_phase5i.AstCacheTests": 46, "test_testing": 39,
+    "test_cross.InteractionTests": 39, "test_std_crypto.Differential": 38, "test_phase5f": 35,
+    "test_phase5_1b.SweepTests.test_std_and_its_tests_have_no_w001": 26, "test_forkserver.ForkServerTests": 26,
+    "test_std_compress": 25, "test_phase5c": 24, "test_std_str": 23, "test_simd.CrossTests": 22,
+    "test_phase5i.RangeCheckReplayTests": 21, "test_embed": 17, "test_std_json": 17, "test_fiber.SwitchTests": 17,
+    "test_simd.IrTests": 16, "test_phase6d": 15, "test_sema": 14, "test_std_fmt.DeterminismTests": 12,
+    "test_cross.DeterminismTests": 12, "test_std_fmt.MessageTests": 12, "test_variants.VariantsCliTests": 12,
+    "test_cross.HeaderTests": 12, "test_macros.DeterminismTests": 12, "test_phase6c": 11,
+    "test_phase5h.LayerStackTests": 11, "test_fiber.StackTests": 11, "test_codegen": 10, "test_phase5d": 9.9,
+    "test_phase5h.LinearDynBoxInlineTests": 9.2, "test_std_hash": 8.8, "test_std_fmt.BoundTests": 8.4,
+    "test_std_fmt.ReviewFixTests": 8.4, "test_std_math": 8.3, "test_fmt_fuzz": 8.1, "test_quote": 7.8,
+    "test_std": 7.8, "test_phase5h.DisposablePrecheckTests": 7.7, "test_std_crypto.Rsa": 7.3,
+    "test_phase5h.RobustnessTests": 7.0, "test_reflect": 6.8, "test_satisfies.ScaleTests": 6.6,
+    "test_cross.TripleTests": 6.3, "test_bindgen": 5.9, "test_fmt": 5.8, "test_phase5i.CopyOnWriteTests": 5.5,
+    "test_std_fmt.ExpansionTests": 5.5, "test_callgraph": 5.4, "test_phase2b": 4.9, "test_simd.TargetTests": 4.8,
+    "test_phase5i.TypeMemoTests": 4.6, "test_phase4b": 4.5, "test_phase4h": 4.5,
+    "test_phase5i.PhaseTimeTests": 4.3, "test_phase2c": 4.0, "test_phase5i.ImportTests": 3.9,
+    "test_std_crypto.IrChecks": 3.8, "test_fmt_cli": 3.6, "test_packages.ReviewRegressionTests": 3.4,
+    "test_phase5h.StoredReferenceNoteTests": 3.4, "test_phase2e": 3.2, "test_phase5i.LexerTests": 3.2,
+    "test_std_crypto.Source": 3.0, "test_packages.CliTests": 2.7, "test_parser": 2.7, "test_cross.ProbeTests": 2.6,
+    "test_debuginfo": 2.6, "test_ffi": 2.3, "test_comptime": 2.1, "test_indexing": 2.1,
+    "test_satisfies.ParseTests": 1.7, "test_macros.HygieneTests": 1.5, "test_std_crypto.Signatures": 1.5,
+    "test_std_tests": 1.3, "test_ranges": 1.2, "test_phase4g": 1.0, "test_phase5i.ShapeTests": 1.0,
+    "test_macros.ArgumentErrorTests": 0.9, "test_modules": 0.9, "test_phase5_1": 0.9,
+    "test_trap_audit.AuditRuleTests": 0.9, "test_phase2a": 0.8, "test_cabi": 0.7, "test_error_sets": 0.7,
+    "test_phase2b_review": 0.7, "test_simd.FoldTests": 0.7, "test_diagnostic_messages": 0.6,
+    "test_trap_audit.TrapAuditHookTests": 0.6, "test_std_crypto.Reference": 0.5,
+    "test_variants.FrontDigestHookTests": 0.5, "test_macros.SpanTests": 0.4, "test_phase5_1b.DedupTests": 0.4,
+    "test_satisfies.NoDotTupleTests": 0.4, "test_cross.CorpusTests": 0.3, "test_lower.ControlFlowTests": 0.3,
+    "test_lower.OperandTests": 0.3, "test_lower.ProgramStructureTests": 0.3, "test_lower.ScopeTests": 0.3,
+    "test_lower.SourceTests.test_control_flow_source": 0.3, "test_lower.SourceTests.test_spec_9_2_source": 0.3,
+    "test_lower.VerifierSelfTests": 0.3, "test_macros.PerformanceTests": 0.3, "test_macros.UnsafeSiteTests": 0.3,
+    "test_packages.WarningTests": 0.3, "test_phase2_3": 0.3, "test_phase2c_review": 0.3,
+    "test_phase5_1b.MacroOriginTests": 0.3, "test_phase5_1b.NestingTests": 0.3, "test_phase5i.KindCacheTests": 0.3,
+    "test_simd.LayoutTests": 0.3, "test_borrow": 0.2, "test_fiber.StressTests": 0.2, "test_fmt_perf": 0.2,
+    "test_fmt_relocate": 0.2, "test_lexer": 0.2, "test_lower.CallTests": 0.2, "test_lower.FormatTests": 0.2,
+    "test_lower.LinearTempTests": 0.2, "test_lower.Spec92Tests": 0.2, "test_lower.StatementTests": 0.2,
+    "test_macros.ConversionTests": 0.2, "test_packages.AnalysisOptionsTests": 0.2,
+    "test_packages.ConflictTests": 0.2, "test_packages.ImportFormTests": 0.2, "test_phase2_2": 0.2,
+    "test_phase5_1b.RuleTests": 0.2, "test_linearity": 0.1, "test_packages.PackageVisibilityTests": 0.1,
+    "test_phase5h.AllocatorDepthTests": 0.1, "test_variants.CodegenUnchangedTests": 0.1,
 }
 UNKNOWN_WEIGHT = 1000.0
 
 # Long modules (of tests/unit or tests/lsp) run as one process per TestCase
 # class, and the classes listed here as one process per test method (each
 # process repeats only the module's import and the class's setUpClass).
-SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants"}
-SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests"}
+SPLIT_MODULES = {"test_forkserver", "test_lower", "test_trap_audit", "test_units", "test_variants",
+                 "test_cross", "test_phase5_1b", "test_phase5i", "test_simd", "test_satisfies", "test_features",
+                 "test_macros", "test_math_hash", "test_packages", "test_std_fmt", "test_std_crypto",
+                 "test_phase5h", "test_fiber"}
+SPLIT_CLASSES = {"TrapAuditTests", "PipelineTest", "SourceTests", "SweepTests"}
+
+# Corpus-wide shards run as N shards each (``name#K/N``), shard K with
+# ``CHARMI_CORPUS_SLICE=K/N`` (tests/procs.py ``corpus_slice``: the test's
+# ``each_result`` items K, K+N, ...): N slices check every item once, as N
+# processes of CHARMI_TEST_PROCS workers instead of one.  Each slice
+# reports the shard's tests, so ``Ran`` counts them N times.
+SLICED_SHARDS: dict[str, int] = {
+    "test_units.PipelineCorpusTest": 2,
+}
 
 # unittest's counts in a verdict line, in the order unittest prints them.
 VERDICT_KEYS = ("failures", "errors", "skipped", "expected failures", "unexpected successes")
@@ -1453,13 +1595,14 @@ def test_modules(test_dir: str) -> list[str]:
 
 class ShardResult:
     def __init__(self, module: str, ok: bool, text: str, ran: int, counts: dict[str, int],
-                 seconds: float) -> None:
+                 seconds: float, cpu: float = 0.0) -> None:
         self.module = module
         self.ok = ok
         self.text = text
         self.ran = ran
         self.counts = counts
         self.seconds = seconds
+        self.cpu = cpu  # CPU seconds of the process and every descendant it waited for
 
 
 def parse_unittest_tail(text: str) -> tuple[int | None, dict[str, int], str]:
@@ -1489,24 +1632,41 @@ def parse_unittest_tail(text: str) -> tuple[int | None, dict[str, int], str]:
 
 def run_test_module(module: str, verbose: bool, names: list[str] | None = None) -> ShardResult:
     """One ``python -m unittest NAME`` process (NAME a module, a class or a
-    test method; ``names`` instead, when given, several of them) with its own
+    test method, or ``NAME#K/N`` for slice K of N of a ``SLICED_SHARDS``
+    one; ``names`` instead, when given, several of them) with its own
     TMPDIR (so tests of different shards never share temporary files)."""
-    argv = [sys.executable, "-m", "unittest"] + (names if names is not None else [module])
+    target, _, piece = module.partition("#")
+    argv = [sys.executable, "-m", "unittest"] + (names if names is not None else [target])
     if verbose:
         argv.append("-v")
     tmp = tempfile.mkdtemp(prefix="charmi-shard-")
     env = dict(os.environ)
     env["TMPDIR"] = tmp
+    if piece != "":
+        env["CHARMI_CORPUS_SLICE"] = piece
+    held = jobserver.active() and names is None  # not the serial --perf stage
+    if held:
+        env[jobserver.HELD_ENV] = "1"
+        jobserver.acquire()
     t0 = time.monotonic()
+    cpu = 0.0
     try:
-        proc = subprocess.run(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        text = proc.stdout.decode("utf-8", "replace")
-        code = proc.returncode
+        proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert proc.stdout is not None
+        with proc.stdout:
+            text = proc.stdout.read().decode("utf-8", "replace")
+        # wait4, not wait: the shard's CPU time (CHARMI_SHARD_TIMES).
+        _pid, status, usage = os.wait4(proc.pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+        proc.returncode = code
+        cpu = usage.ru_utime + usage.ru_stime
     except OSError as e:
         text = f"cannot run unittest: {e}"
         code = -1
     finally:
+        if held:
+            jobserver.release()
         shutil.rmtree(tmp, ignore_errors=True)
     seconds = time.monotonic() - t0
     ran, counts, verdict = parse_unittest_tail(text)
@@ -1518,7 +1678,7 @@ def run_test_module(module: str, verbose: bool, names: list[str] | None = None) 
         # count it as one error so the totals say FAILED.
         counts = dict(counts)
         counts["errors"] = counts.get("errors", 0) + 1
-    return ShardResult(module, ok, text, ran or 0, counts, seconds)
+    return ShardResult(module, ok, text, ran or 0, counts, seconds, cpu)
 
 
 LIST_TESTS = """\
@@ -1571,16 +1731,36 @@ def run_sharded(test_dir: str, jobs: int, verbose: bool,
             shards.extend([m] if fut is None else fut.result())
     pkg = os.path.relpath(test_dir, ROOT).replace(os.sep, ".") + "."
     w = weights or {}
+    sliced: list[str] = []
+    for name in shards:
+        n = SLICED_SHARDS.get(name[len(pkg):], 1)
+        sliced.extend([name] if n == 1 else [f"{name}#{k}/{n}" for k in range(n)])
+    shards = sliced
 
     def weight(name: str) -> float:
-        return w.get(name[len(pkg):], UNKNOWN_WEIGHT)
+        base, _, piece = name.partition("#")
+        n = int(piece.split("/")[1]) if piece != "" else 1
+        return w.get(base[len(pkg):], UNKNOWN_WEIGHT) / n
 
     order = sorted(shards, key=lambda n: -weight(n))
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = {n: pool.submit(run_test_module, n, verbose) for n in order}
         results = [futures[n].result() for n in shards]
     wall = time.monotonic() - t0
+    record_shard_times(pkg, results)
     return all(r.ok for r in results), results, wall
+
+
+def record_shard_times(pkg: str, results: list[ShardResult]) -> None:
+    """With ``CHARMI_SHARD_TIMES=FILE``, append "SECONDS<TAB>SHARD<TAB>TESTS<TAB>CPU
+    SECONDS" per shard to FILE (the measurements behind UNIT_WEIGHTS and
+    run_lsp.LSP_WEIGHTS, whose keys are the shards without ``pkg``)."""
+    path = os.environ.get("CHARMI_SHARD_TIMES", "")
+    if path == "":
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        for r in results:
+            f.write(f"{r.seconds:.1f}\t{r.module}\t{r.ran}\t{r.cpu:.1f}\n")
 
 
 def shard_summary(results: list[ShardResult], wall: float) -> tuple[str, str]:
@@ -1722,6 +1902,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "`-k run/ -k test/ --variants FLAGS` run reports)")
     ap.add_argument("--no-shared-front-end", action="store_true",
                     help="compile every flag set of a test separately (no `charmi0 --variants`)")
+    ap.add_argument("--check-front-unchanged", action="store_true",
+                    help="with --also-variants: also check that no flag set's back end changes the shared front "
+                         "end's CIR/HIR (tests/front_digest.py; what tests/unit/test_variants.py's "
+                         "CodegenUnchangedTests checks, which CHARMI_FRONT_DIGESTS=corpus then skips)")
+    ap.add_argument("--trap-audit", action="store_true",
+                    help="with --also-variants: also trap-audit the -O0 IR of the single-file run programs "
+                         "(tests/trap_audit_hook.py; what tests/unit/test_trap_audit.py's test_every_program checks "
+                         "for them, which CHARMI_TRAP_AUDIT=corpus then leaves out)")
     ap.add_argument("--no-fork", action="store_true",
                     help="start a compiler process per compile instead of forking it from a compile server "
                          "(also CHARMI_NO_FORKSERVER=1)")
@@ -1733,6 +1921,7 @@ def parse_flag_sets(text: str) -> list[list[str]]:
 
 
 def main(argv: list[str]) -> int:
+    jobserver.nested()
     args = build_arg_parser().parse_args(argv)
     if args.perf:
         return run_perf_tests(args.verbose)
@@ -1748,6 +1937,29 @@ def main(argv: list[str]) -> int:
     if args.also_variants.strip() != "":
         opts.also_variants = parse_flag_sets(args.also_variants)
     opts.share_front_end = not args.no_shared_front_end
+    # The unit tests these replace are skipped (CHARMI_FRONT_DIGESTS=corpus,
+    # CHARMI_TRAP_AUDIT=corpus) only when the corpus does their whole job:
+    # when it cannot (no shared front end, another compiler) or covers only
+    # some cases (-k), the variable is dropped and the unit test runs.
+    if args.check_front_unchanged:
+        if len(opts.also_variants) == 0 or not opts.share_front_end or args.compiler != "":
+            print("run_tests.py: note: --check-front-unchanged needs --also-variants, a shared front end and the "
+                  "default compiler; tests/unit/test_variants.py's CodegenUnchangedTests checks it instead",
+                  file=sys.stderr)
+            os.environ.pop("CHARMI_FRONT_DIGESTS", None)
+        else:
+            opts.check_front = True
+    if args.trap_audit:
+        if len(opts.also_variants) == 0 or opts.variants != [[]] or not opts.share_front_end or args.compiler != "":
+            print("run_tests.py: note: --trap-audit needs --also-variants (and no --variants), a shared front end "
+                  "and the default compiler; tests/unit/test_trap_audit.py's test_every_program audits every "
+                  "program instead", file=sys.stderr)
+            os.environ.pop("CHARMI_TRAP_AUDIT", None)
+        else:
+            opts.trap_audit = True
+    if len(args.filters) > 0:
+        os.environ.pop("CHARMI_FRONT_DIGESTS", None)
+        os.environ.pop("CHARMI_TRAP_AUDIT", None)
 
     cases = select(discover(TESTS_DIR), args.filters)
     jobs = args.jobs if args.jobs > 0 else (os.cpu_count() or 1)
@@ -1784,7 +1996,7 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
     also: list[Result] = []
     if len(cases) > 0:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = [pool.submit(run_case_also, c, opts) for c in cases]
+            futures = [pool.submit(timed_case, c, opts) for c in cases]
             for fut in futures:
                 r, more = fut.result()
                 results.append(r)
@@ -1802,6 +2014,21 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
         a_bugs = sum(1 for r in also if r.status == TEST_BUG)
         also_ok = a_failed == 0 and a_bugs == 0
         print(f"\nvariants: {a_passed} passed, {a_failed} failed, {a_bugs} test bugs (of {len(also)} tests)\n")
+        if opts.check_front:
+            # tests/unit/test_variants.py's CodegenUnchangedTests (skipped
+            # there under CHARMI_FRONT_DIGESTS=corpus) wants more than 100.
+            checked = sum(1 for r in also if getattr(r, "front_checked", False))
+            enough = checked > 100 or len(args.filters) > 0
+            print(f"{PASS if enough else FAIL:8} front end unchanged by every back end: {checked} cases checked"
+                  f"{'' if enough else ' (want more than 100)'}\n")
+            also_ok = also_ok and enough
+
+    if opts.trap_audit:
+        audited = sum(1 for r in results if getattr(r, "trap_audited", False))
+        enough = audited > 100 or len(args.filters) > 0
+        print(f"\n{PASS if enough else FAIL:8} trap audit of the run programs' -O0 IR (tests/trap_audit_hook.py): "
+              f"{audited} programs audited{'' if enough else ' (want more than 100)'}")
+        also_ok = also_ok and enough
 
     passed = sum(1 for r in results if r.status == PASS)
     failed = sum(1 for r in results if r.status == FAIL)

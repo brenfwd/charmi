@@ -11,7 +11,11 @@ assertions in the test process, in the same order::
             self.assertEqual(got, want)
 
 ``fn`` must be a module-level function and the items and results
-picklable.  ``CHARMI_TEST_PROCS`` sets the number of workers (default
+picklable.  ``CHARMI_CORPUS_SLICE=K/N`` (set by tests/run_tests.py for the
+shards of a sliced test) limits the items to one slice of N.  Under
+./ci.sh's job server (``CHARMI_JOBSERVER``, tests/jobserver.py) each item
+takes a token while it runs, and the test process gives its own back
+meanwhile.  ``CHARMI_TEST_PROCS`` sets the number of workers (default
 min(4, CPUs)); 1 runs ``fn`` in the test process itself, lazily, exactly as
 a plain loop would.
 
@@ -33,10 +37,17 @@ from __future__ import annotations
 import functools
 import multiprocessing
 import os
+import queue
+import threading
 import unittest
 from collections.abc import Callable, Iterator
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Executor, Future, ProcessPoolExecutor
 from typing import TypeVar
+
+try:
+    from tests import jobserver
+except ImportError:  # tests/ itself on sys.path
+    import jobserver  # type: ignore[no-redef]
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -103,8 +114,24 @@ def workers() -> int:
     return max(1, min(4, os.cpu_count() or 1))
 
 
+def corpus_slice(items: list[T]) -> list[T]:
+    """``items``, or with ``CHARMI_CORPUS_SLICE=K/N`` (0 <= K < N) every
+    N-th of them from the K-th: tests/run_tests.py runs a long corpus-wide
+    test (``SLICED_SHARDS``) as N shards, slice K in shard K, so that the N
+    slices together check every item exactly once."""
+    raw = os.environ.get("CHARMI_CORPUS_SLICE", "").strip()
+    if raw == "":
+        return items
+    k, _, n = raw.partition("/")
+    if not (k.isdigit() and n.isdigit()) or int(n) == 0 or int(k) >= int(n):
+        raise ValueError(f"CHARMI_CORPUS_SLICE={raw!r}: want K/N with 0 <= K < N")
+    return items[int(k)::int(n)]
+
+
 def each_result(fn: Callable[[T], R], items: list[T]) -> Iterator[tuple[T, Callable[[], R]]]:
-    """(item, get) per item, in order; ``get()`` returns ``fn(item)``."""
+    """(item, get) per item, in order; ``get()`` returns ``fn(item)``.  Under
+    ``CHARMI_CORPUS_SLICE`` only the items of that slice (``corpus_slice``)."""
+    items = corpus_slice(items)
     n = min(workers(), len(items))
     if n <= 1:
         for item in items:
@@ -113,8 +140,61 @@ def each_result(fn: Callable[[T], R], items: list[T]) -> Iterator[tuple[T, Calla
     # spawn, not fork: the test process may hold LLVM state and threads.
     pool = ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context("spawn"))
     try:
-        futures = [pool.submit(fn, item) for item in items]
-        for item, fut in zip(items, futures):
-            yield item, fut.result
+        if not jobserver.active():
+            futures = [pool.submit(fn, item) for item in items]
+            for item, fut in zip(items, futures):
+                yield item, fut.result
+        else:
+            with jobserver.lend():
+                yield from gated_results(pool, n, fn, items)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+
+
+def gated_results(pool: Executor, n: int, fn: Callable[[T], R],
+                  items: list[T]) -> Iterator[tuple[T, Callable[[], R]]]:
+    """``each_result`` under ./ci.sh's job server (tests/jobserver.py): each
+    item is submitted to ``pool`` once it has a token (at most ``n`` in
+    flight), which it gives back when it is done; (item, get) in order."""
+    slots: list[queue.SimpleQueue] = [queue.SimpleQueue() for _ in items]
+    window = threading.Semaphore(n)
+    stop = threading.Event()
+
+    def done(_fut: object) -> None:
+        jobserver.release()
+        window.release()
+
+    def feed() -> None:
+        for k, (slot, item) in enumerate(zip(slots, items)):
+            window.acquire()
+            if stop.is_set():
+                return
+            jobserver.acquire()
+            if stop.is_set():
+                jobserver.release()
+                return
+            try:
+                fut = pool.submit(fn, item)
+            except BaseException as exc:  # the pool is broken: report it at this item and every later one
+                done(None)
+                fut = Future()
+                fut.set_exception(exc)
+                # Every later slot too, as the plain path's futures all
+                # fail: a caller that goes on after a failure (a subTest)
+                # must not wait for a slot no one fills.
+                for rest in slots[k:]:
+                    rest.put(fut)
+                return
+            fut.add_done_callback(done)
+            slot.put(fut)
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    try:
+        for slot, item in zip(slots, items):
+            fut = slot.get()
+            yield item, fut.result
+    finally:
+        stop.set()
+        for _ in range(n):
+            window.release()
