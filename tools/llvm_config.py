@@ -144,7 +144,7 @@ def system_lib_words(word: str, libdir: str) -> list[str]:
     """`word` of `llvm-config --system-libs`, made linkable without the
     `-dev` packages (D-470): a `-lNAME` whose `libNAME.so` / `libNAME.a` is
     missing but whose `libNAME.so.N` exists becomes `-l:libNAME.so.N`; an
-    absolute `/dir/libNAME.so` that is missing is looked for the same way
+    absolute `/dir/libNAME.so` or `/dir/libNAME.a` that is missing is looked for the same way
     (with `-L` for a directory outside the default ones), and dropped,
     with a note on stderr, when it is nowhere (the link then fails only if
     a symbol of it is used)."""
@@ -155,6 +155,10 @@ def system_lib_words(word: str, libdir: str) -> list[str]:
         base = os.path.basename(word)
         if base.startswith("lib") and ".so" in base:
             name = base[3:base.index(".so")]
+        elif base.startswith("lib") and base.endswith(".a"):
+            # upstream release builds name the static archive of the host
+            # they were built on (`/usr/lib/x86_64-linux-gnu/libzstd.a`)
+            name = base[3:-2]
     if name == "":
         return [word]
     dirs = lib_dirs(libdir)
