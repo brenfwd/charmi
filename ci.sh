@@ -106,6 +106,16 @@ if [ "${1:-}" = "--quick" ]; then
     quick=1
     shift
 fi
+# `--charmc-full` (phase 8, nightly/optional; 8b owns the layout): the full
+# tier plus the long Phase 8 checks.  So far (8a, D-479): the `llvm` stage's
+# -O2 and fallback-21 tests, and a missing LLVM 22.1 fails instead of skipping.
+charmc_full=""
+if [ "${1:-}" = "--charmc-full" ]; then
+    charmc_full=1
+    CHARMI_REQUIRE_LLVM=1
+    export CHARMI_REQUIRE_LLVM
+    shift
+fi
 if [ -n "$quick" ]; then
     echo "ci.sh: QUICK TIER (--quick): corpus at -O0, tests/unit without the corpus-wide and performance tests," \
         "std at -O0; run the full ./ci.sh before every commit"
@@ -231,6 +241,8 @@ start() {
 if [ -n "$quick" ]; then
     start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
     start std "std -O0" uv run charmi0 test std
+    # Phase 8a (D-479): only whether the pinned LLVM is there (a skip passes).
+    start llvm "llvm --check" sh tools/ci_llvm.sh --quick
 else
     # Every run/test case is also built at -O2 and -Os and with DWARF (-g):
     # each build must print exactly what the default -O0 build prints
@@ -275,6 +287,9 @@ else
     # points.  Explicit trees only, so scratch directories (tests/review/,
     # tests/out/) are never walked.
     start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt
+    # Phase 8a (D-479): std.llvm against the pinned LLVM 22.1 (skipped, and
+    # passing, without it; tools/ci_llvm.sh).
+    start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}
 fi
 
 if [ -n "$quick" ]; then

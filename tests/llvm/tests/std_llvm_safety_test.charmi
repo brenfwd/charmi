@@ -1,0 +1,290 @@
+// std.llvm's safety tests from the phase 8a review (decisions D-480).  Run
+// with std_llvm_test.charmi:
+//   charmi0 test tests/llvm $(tools/llvm_config.py --link static)
+
+import std.heap
+import std.llvm.ir
+import std.llvm.ir.LlvmError
+import std.llvm.passes
+import std.llvm.target
+import std.llvm.target.OptLevel
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str
+import std.str.Str
+import std.str.String
+import std.testing
+
+const X86: []u8 = "x86_64-unknown-linux-gnu"
+
+// Builds `f` in `m` as an unfinished or invalid function, by `case`:
+// 0 a block with no terminator, 1 an `add` with no `ret`, 2 an `add` after
+// the `ret`, 3 a `ret` of an i64 in an i32 function, 4 a valid function.
+fn build_case(ctx: &ir.Context, m: &ir.Module, b: &mut ir.Builder, case: u32) !void {
+    let i32t = ir.int_type(ctx, 32) ?? return Err(testing.fail("i32"))
+    let i64t = ir.int_type(ctx, 64) ?? return Err(testing.fail("i64"))
+    let params: [2]ir.Type = [i32t, i64t]
+    let fty = ir.function_type(i32t, &params) ?? return Err(testing.fail("fn type"))
+    let f = m.add_function("f", fty)? ?? return Err(testing.fail("function"))
+    let entry = f.append_block("entry")? ?? return Err(testing.fail("block"))
+    let a = f.param(0) ?? return Err(testing.fail("param 0"))
+    let w = f.param(1) ?? return Err(testing.fail("param 1"))
+    if case == 1 {
+        _ = b.add(entry, a, a, "s")? ?? return Err(testing.fail("add"))
+    } else if case == 2 {
+        testing.expect(b.ret(entry, a))?
+        _ = b.add(entry, a, a, "s")? ?? return Err(testing.fail("add"))
+    } else if case == 3 {
+        testing.expect(b.ret(entry, w))?
+    } else if case == 4 {
+        let s = b.add(entry, a, a, "s")? ?? return Err(testing.fail("add"))
+        testing.expect(b.ret(entry, s))?
+    }
+    Ok({})
+}
+
+fn is_verify_failed(r: LlvmError!void) bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => match e { .VerifyFailed => true, _ => false },
+    }
+}
+
+test "emit and run_passes verify a Builder-made module first" (alloc: Allocator) {
+    var case: u32 = 0
+    while case < 5 {
+        let ctx = ir.Context.init(alloc)?
+        errdefer ctx.deinit()
+        var msg = String.new(alloc)
+        errdefer msg.deinit()
+        let m = ir.Module.create(&ctx, "unfinished")?
+        errdefer m.deinit()
+        var b = ir.Builder.create(&ctx)?
+        errdefer b.deinit()
+        build_case(&ctx, &m, &mut b, case)?
+        b.deinit()
+        let tm = target.TargetMachine.create(alloc, X86, "", "", OptLevel.O2, &mut msg)?
+        errdefer tm.deinit()
+        let ran = passes.run_passes(&m, &tm, OptLevel.O2, false, &mut msg)
+        if case < 4 {
+            testing.expect(is_verify_failed(ran))?
+            testing.expect(not msg.is_empty())?
+            msg.clear()
+            match target.emit(&tm, &m, target.FileKind.Object, &mut msg) {
+                Ok(e) => {
+                    e.deinit()
+                    return Err(testing.fail("an invalid module was emitted"))
+                },
+                Err(e) => testing.expect(match e { .VerifyFailed => true, _ => false })?,
+            }
+            testing.expect(not msg.is_empty())?
+        } else {
+            ran?
+            let e = target.emit(&tm, &m, target.FileKind.Object, &mut msg)?
+            errdefer e.deinit()
+            testing.expect(e.bytes.len() > 0)?
+            e.deinit()
+        }
+        tm.deinit()
+        m.deinit()
+        msg.deinit()
+        ctx.deinit()
+        case = case +% 1
+    }
+}
+
+test "a bad data layout is ParseFailed and keeps the old one" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    let m = ir.Module.create(&ctx, "dl")?
+    errdefer m.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    m.set_data_layout("e-m:e-i64:64-n32:64", &mut msg)?
+    let bad: [5][]u8 = [
+        "garbage",
+        "this is not a layout",
+        "e-i999999999999999999:64",
+        "e-S7",
+        "e-\"\\\n",
+    ]
+    for s in bad {
+        msg.clear()
+        match m.set_data_layout(s, &mut msg) {
+            Ok(_) => return Err(testing.fail("a bad layout was set")),
+            Err(e) => testing.expect(match e { .ParseFailed => true, _ => false })?,
+        }
+        testing.expect(msg.as_str().find(Str.lit("error:")).is_some())?
+        let d = m.data_layout()?
+        errdefer d.deinit()
+        testing.expect(d.eql_str(Str.lit("e-m:e-i64:64-n32:64")))?
+        d.deinit()
+    }
+    msg.clear()
+    match m.set_data_layout("garbage", &mut msg) {
+        Ok(_) => return Err(testing.fail("garbage was set")),
+        Err(_) => {},
+    }
+    testing.expect(msg.as_str().find(Str.lit("unknown specifier 'g'")).is_some())?
+    // LLVM sees the bytes before a NUL.
+    msg.clear()
+    m.set_data_layout("E\x00garbage", &mut msg)?
+    let d = m.data_layout()?
+    errdefer d.deinit()
+    testing.expect(d.eql_str(Str.lit("E")))?
+    d.deinit()
+    msg.deinit()
+    m.deinit()
+    ctx.deinit()
+}
+
+fn try_parse(ctx: &ir.Context, text: []u8) !bool {
+    let buf = ir.MemoryBuffer.copy(text)?
+    match ir.parse_ir(ctx, buf) {
+        Ok(m) => {
+            m.deinit()
+            Ok(true)
+        },
+        Err(_) => Ok(false),
+    }
+}
+
+test "take_message holds only the last parse's message" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    testing.expect(not try_parse(&ctx, "define i32 @f( {")?)?
+    testing.expect(not try_parse(&ctx, "garbage here")?)?
+    ctx.take_message(&mut msg)?
+    testing.expect(msg.as_str().find(Str.lit("expected top-level entity")).is_some())?
+    testing.expect(msg.as_str().find(Str.lit("expected type")).is_none())?
+    msg.clear()
+    testing.expect(not try_parse(&ctx, "garbage here")?)?
+    testing.expect(try_parse(&ctx, "define void @g() {\n  ret void\n}\n")?)?
+    ctx.take_message(&mut msg)?
+    testing.expect(msg.is_empty())?
+    msg.deinit()
+    ctx.deinit()
+}
+
+// The module text of `n` functions, each with a 512-byte alloca (a frame
+// past the red zone, so one frame report each), as charmi0 writes them.
+fn many_functions(alloc: Allocator, n: u32) AllocError!String {
+    var s = String.new(alloc)
+    errdefer s.deinit()
+    var i: u32 = 0
+    while i < n {
+        s.push_str(Str.lit("define i64 @fn_"))?
+        var nb: [20]u8 = [0] ** 20
+        let digits = str.fmt_u64(&mut nb, i as u64)
+        match Str.from_utf8(digits) {
+            Ok(t) => s.push_str(t)?,
+            Err(_) => {},
+        }
+        s.push_str(
+            Str.lit(
+                "(i64 %i) #0 {\n  %b = alloca [512 x i8]\n  %p = getelementptr [512 x i8], ptr %b, i64 0, i64 %i\n  store volatile i8 1, ptr %p\n  ret i64 %i\n}\n",
+            ),
+        )?
+        i = i +% 1
+    }
+    s.push_str(Str.lit("attributes #0 = { \"warn-stack-size\"=\"0\" }\n"))?
+    Ok(s)
+}
+
+test "the handler keeps many frame reports (N = 10, 100, 1000)" (alloc: Allocator) {
+    let sizes: [3]u32 = [10, 100, 1000]
+    for n in sizes {
+        let ctx = ir.Context.init(alloc)?
+        errdefer ctx.deinit()
+        var msg = String.new(alloc)
+        errdefer msg.deinit()
+        let text = many_functions(alloc, n)?
+        errdefer text.deinit()
+        let buf = ir.MemoryBuffer.copy(text.as_bytes())?
+        text.deinit()
+        let m = ir.parse_ir(&ctx, buf)?
+        errdefer m.deinit()
+        let tm = target.TargetMachine.create(alloc, X86, "", "", OptLevel.O0, &mut msg)?
+        errdefer tm.deinit()
+        let e = target.emit(&tm, &m, target.FileKind.Object, &mut msg)?
+        errdefer e.deinit()
+        testing.expect_eq(usize, n as usize, e.frames.len())?
+        testing.expect(e.leftover.is_empty())?
+        e.deinit()
+        tm.deinit()
+        m.deinit()
+        msg.deinit()
+        ctx.deinit()
+    }
+}
+
+// An allocator over C's malloc / free declared without `@stack_hint` (64
+// KiB each, D-130): std.llvm's diagnostic handler, a C entry, never calls
+// a program's allocator, so this builds (no P007) and works (D-480).
+extern "c" {
+    fn malloc(n: usize) ?*mut u8
+    fn free(p: *mut u8)
+}
+
+const CHeap = @satisfies(mem.RawAllocator) struct {
+    live: *mut usize,
+
+    pub fn alloc_bytes(self: &Self, size: usize, align: usize) AllocError!*mut u8 {
+        if align > 16 { return Err(AllocError.OutOfMemory) }
+        // SAFETY: the counter outlives the allocator; malloc's blocks are
+        // 16-byte aligned.
+        unsafe {
+            let p = malloc(if size == 0 { 1 } else { size }) ?? return Err(AllocError.OutOfMemory)
+            *self.live = *self.live +% 1
+            Ok(p)
+        }
+    }
+
+    // SAFETY: `p` came from `alloc_bytes`, freed once.
+    unsafe fn free_bytes(self: &Self, p: *mut u8, size: usize, align: usize) void {
+        // SAFETY: as above.
+        unsafe {
+            *self.live = *self.live -% 1
+            free(p)
+        }
+    }
+}
+
+const FRAME_IR: []u8 =
+    \\define i64 @big(i64 %i) #0 {
+    \\entry:
+    \\  %buf = alloca [4000 x i8], align 16
+    \\  %p = getelementptr [4000 x i8], ptr %buf, i64 0, i64 %i
+    \\  store volatile i8 1, ptr %p, align 1
+    \\  ret i64 %i
+    \\}
+    \\attributes #0 = { "warn-stack-size"="0" }
+
+test "a program allocator over unhinted C externs" {
+    var live: usize = 0
+    let h = CHeap { live: &mut live as *mut usize }
+    // SAFETY: CHeap's blocks come from malloc and meet the contract.
+    let a = unsafe { Allocator.of(dyn mem.RawAllocator(&h)) }
+    let ctx = ir.Context.init(a)?
+    errdefer ctx.deinit()
+    var msg = String.new(a)
+    errdefer msg.deinit()
+    let buf = ir.MemoryBuffer.copy(FRAME_IR)?
+    let m = ir.parse_ir(&ctx, buf)?
+    errdefer m.deinit()
+    let tm = target.TargetMachine.create(a, X86, "", "", OptLevel.O2, &mut msg)?
+    errdefer tm.deinit()
+    passes.run_passes(&m, &tm, OptLevel.O2, false, &mut msg)?
+    let e = target.emit(&tm, &m, target.FileKind.Object, &mut msg)?
+    errdefer e.deinit()
+    testing.expect_eq(usize, 1, e.frames.len())?
+    e.deinit()
+    tm.deinit()
+    m.deinit()
+    msg.deinit()
+    ctx.deinit()
+    testing.expect_eq(usize, 0, live)?
+}

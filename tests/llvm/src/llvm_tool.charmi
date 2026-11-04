@@ -1,0 +1,335 @@
+// llvm_tool: std.llvm from the command line (phase 8a item 8, D-478).
+//
+//   llvm_tool print  IN.ll [--target T]         parse, verify, set the
+//                                               machine's triple and data
+//                                               layout, print (charmi0's
+//                                               `--emit-llvm` text)
+//   llvm_tool opt    IN.ll [--target T] [-O L] [-g]
+//                                               ... then the -O L passes,
+//                                               verify, print
+//   llvm_tool obj    IN.ll [--target T] [-O L] [-g]
+//                                               ... then the object, to
+//                                               standard output
+//   llvm_tool frames IN.ll [--target T] [-O L] [-g]
+//                                               ... the frame sizes LLVM
+//                                               reported (`NAME SIZE`), then
+//                                               `leftover:` and the other
+//                                               diagnostics
+//   llvm_tool all    IN.ll -o PREFIX [...]      print, opt, frames and obj at
+//                                               once, into PREFIX.print.ll,
+//                                               PREFIX.opt.ll, PREFIX.frames
+//                                               and PREFIX.o
+//   llvm_tool cpu                               the host CPU and features
+//
+// `--cpu C` and `--features F` set the machine's CPU and feature string;
+// `--passes TEXT` runs that pipeline instead of the level's.
+// The steps are charmi0's `emit_object`: parse_and_verify, the module's
+// triple and data layout from the machine, optimize, verify, emit.  Errors
+// print `llvm_tool: <error>: <LLVM's message>` and exit 1.
+
+import std.collections.List
+import std.io
+import std.llvm
+import std.llvm.ir
+import std.llvm.ir.LlvmError
+import std.llvm.passes
+import std.llvm.target
+import std.llvm.target.OptLevel
+import std.mem
+import std.mem.Allocator
+import std.process
+import std.str.Str
+import std.str.String
+import std.str.fmt
+import std.testing
+
+const Opts = struct {
+    cmd: []u8,
+    input: []u8,
+    triple: []u8,
+    cpu: []u8,
+    features: []u8,
+    level: OptLevel,
+    debug: bool,
+    passes: []u8,
+    out: []u8,
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    let code = run(&env)?
+    env.finish()
+    if code != 0 { process.exit(code) }
+    Ok({})
+}
+
+fn usage(env: &Env) u8 {
+    _ = env
+        .stderr()
+        .print(
+            "usage: llvm_tool print|opt|obj|frames IN.ll [--target T] [--cpu C] [--features F] [-O L] [-g] | cpu\n",
+        )
+    2
+}
+
+fn run(env: &Env) !u8 {
+    var args = env.args()
+    _ = args.next()
+    let cmd = args.next() ?? return Ok(usage(env))
+    var o = Opts {
+        cmd: cmd,
+        input: "",
+        triple: "",
+        cpu: "",
+        features: "",
+        level: OptLevel.O0,
+        debug: false,
+        passes: "",
+        out: ""
+    }
+    while true {
+        let a = args.next() ?? break
+        if mem.eql(u8, a, "--target") {
+            o.triple = args.next() ?? return Ok(usage(env))
+        } else if mem.eql(u8, a, "--cpu") {
+            o.cpu = args.next() ?? return Ok(usage(env))
+        } else if mem.eql(u8, a, "--features") {
+            o.features = args.next() ?? return Ok(usage(env))
+        } else if mem.eql(u8, a, "-O") {
+            let l = args.next() ?? return Ok(usage(env))
+            o.level = target.parse_level(l) ?? return Ok(usage(env))
+        } else if mem.starts_with(u8, a, "-O") {
+            o.level = target.parse_level(a.slice(2, a.len) ?? "") ?? return Ok(usage(env))
+        } else if mem.eql(u8, a, "-o") {
+            o.out = args.next() ?? return Ok(usage(env))
+        } else if mem.eql(u8, a, "--passes") {
+            o.passes = args.next() ?? return Ok(usage(env))
+        } else if mem.eql(u8, a, "-g") {
+            o.debug = true
+        } else {
+            o.input = a
+        }
+    }
+    let alloc = env.allocator()
+    if mem.eql(u8, cmd, "cpu") {
+        let host = target.host_cpu(alloc)?
+        errdefer host.deinit()
+        var out = env.stdout()
+        fmt("{}\n", host.name.as_str()).write_to(dyn io.Writer(&mut out))?
+        for f in host.features.iter() {
+            fmt("{}\n", f.as_str()).write_to(dyn io.Writer(&mut out))?
+        }
+        host.deinit()
+        return Ok(0)
+    }
+    if o.input.len == 0 { return Ok(usage(env)) }
+    var text = List(u8).init(alloc)
+    errdefer text.deinit()
+    _ = env.fs().read_into(o.input, &mut text)?
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    let r = compile(env, &o, text.as_slice(), &mut msg)
+    text.deinit()
+    match r {
+        Ok(_) => {
+            msg.deinit()
+            Ok(0)
+        },
+        Err(e) => {
+            var err = env.stderr()
+            fmt("llvm_tool: {}: {}\n", name_of(e), msg.as_str()).write_to(dyn io.Writer(&mut err))?
+            msg.deinit()
+            Ok(1)
+        },
+    }
+}
+
+fn name_of(e: LlvmError) []u8 {
+    match e {
+        .ParseFailed => "ParseFailed",
+        .VerifyFailed => "VerifyFailed",
+        .UnknownTarget => "UnknownTarget",
+        .PassesFailed => "PassesFailed",
+        .EmitFailed => "EmitFailed",
+        .OutOfMemory => "OutOfMemory",
+    }
+}
+
+fn compile(env: &Env, o: &Opts, text: []u8, msg: &mut String) LlvmError!void {
+    let alloc = env.allocator()
+    let ctx = ir.Context.init(alloc)?
+    let r = with_context(env, o, &ctx, text, msg)
+    ctx.deinit()
+    r
+}
+
+fn oom(_: mem.AllocError) LlvmError { LlvmError.OutOfMemory }
+
+fn with_context(
+    env: &Env,
+    o: &Opts,
+    ctx: &ir.Context,
+    text: []u8,
+    msg: &mut String,
+) LlvmError!void {
+    let alloc = env.allocator()
+    let triple = if o.triple.len == 0 {
+        target.default_triple(alloc).map_err(oom)?
+    } else {
+        match String.from_utf8(alloc, o.triple) {
+            Ok(s) => s,
+            Err(_) => return Err(LlvmError.UnknownTarget),
+        }
+    }
+    let tm = match target.TargetMachine.create(
+        alloc,
+        triple.as_bytes(),
+        o.cpu,
+        o.features,
+        o.level,
+        msg,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            triple.deinit()
+            return Err(e)
+        },
+    }
+    triple.deinit()
+    let buf = match ir.MemoryBuffer.copy(text) {
+        Ok(b) => b,
+        Err(e) => {
+            tm.deinit()
+            return Err(e)
+        },
+    }
+    var m = match ir.parse_ir(ctx, buf) {
+        Ok(m) => m,
+        Err(e) => {
+            tm.deinit()
+            ctx.take_message(msg).map_err(oom)?
+            return Err(e)
+        },
+    }
+    let r = steps(env, o, &tm, &mut m, msg)
+    m.deinit()
+    tm.deinit()
+    r
+}
+
+fn steps(
+    env: &Env,
+    o: &Opts,
+    tm: &target.TargetMachine,
+    m: &mut ir.Module,
+    msg: &mut String,
+) LlvmError!void {
+    m.verify(msg)?
+    let t = tm.triple().map_err(oom)?
+    let tr = m.set_triple(t.as_bytes())
+    t.deinit()
+    tr.map_err(oom)?
+    let dl = tm.data_layout().map_err(oom)?
+    let dr = m.set_data_layout(dl.as_bytes(), msg)
+    dl.deinit()
+    dr?
+    let all = mem.eql(u8, o.cmd, "all")
+    if all {
+        let s = m.print()?
+        let w = write_to(env, o.out, ".print.ll", s.as_bytes())
+        s.deinit()
+        w?
+    }
+    var out = env.stdout()
+    if mem.eql(u8, o.cmd, "print") {
+        let s = m.print()?
+        let w = out.write_all(s.as_bytes())
+        s.deinit()
+        return w.map_err(io_failed)
+    }
+    if o.passes.len > 0 {
+        let po = passes.PassBuilderOptions.for_level(o.level)?
+        let r = passes.run(m, tm, o.passes, &po, msg)
+        po.deinit()
+        r?
+    } else {
+        passes.run_passes(m, tm, o.level, o.debug, msg)?
+    }
+    m.verify(msg)?
+    if all {
+        let s = m.print()?
+        let w = write_to(env, o.out, ".opt.ll", s.as_bytes())
+        s.deinit()
+        w?
+    }
+    if mem.eql(u8, o.cmd, "opt") {
+        let s = m.print()?
+        let w = out.write_all(s.as_bytes())
+        s.deinit()
+        return w.map_err(io_failed)
+    }
+    let e = target.emit(tm, m, target.FileKind.Object, msg)?
+    if mem.eql(u8, o.cmd, "obj") {
+        let w = out.write_all(e.bytes.as_slice())
+        e.deinit()
+        return w.map_err(io_failed)
+    }
+    if all {
+        let w1 = write_to(env, o.out, ".o", e.bytes.as_slice())
+        var text = String.new(env.allocator())
+        let w2 = frames_text(&mut text, &e)
+        e.deinit()
+        let w3 = write_to(env, o.out, ".frames", text.as_bytes())
+        text.deinit()
+        w1?
+        match w2 {
+            Ok(_) => {},
+            Err(_) => return Err(LlvmError.OutOfMemory),
+        }
+        return w3
+    }
+    if mem.eql(u8, o.cmd, "frames") {
+        let w = print_frames(&mut out, &e)
+        e.deinit()
+        return w.map_err(io_failed)
+    }
+    e.deinit()
+    Err(LlvmError.EmitFailed)
+}
+
+fn io_failed(_: io.IoError) LlvmError { LlvmError.EmitFailed }
+
+fn print_frames(out: &mut io.Stdout, e: &target.Emitted) io.IoError!void {
+    for (name, size) in e.frames.iter() {
+        fmt("{} {}\n", name.as_str(), *size).write_to(dyn io.Writer(out))?
+    }
+    out.write_all("leftover:\n")?
+    out.write_all(e.leftover.as_bytes())
+}
+
+// Writes `bytes` to the file `prefix` + `suffix`.
+fn write_to(env: &Env, prefix: []u8, suffix: []u8, bytes: []u8) LlvmError!void {
+    var path = List(u8).init(env.allocator())
+    let r = path.extend_from_slice(prefix)
+    let r2 = path.extend_from_slice(suffix)
+    if r.is_err() or r2.is_err() {
+        path.deinit()
+        return Err(LlvmError.OutOfMemory)
+    }
+    let w = env.fs().write_file(path.as_slice(), bytes)
+    path.deinit()
+    w.map_err(io_failed)
+}
+
+// The frames as `NAME SIZE` lines, then `leftover:` and the diagnostics.
+fn frames_text(out: &mut String, e: &target.Emitted) !void {
+    for (name, size) in e.frames.iter() {
+        let line = fmt("{} {}\n", name.as_str(), *size).to_string(out.alloc)?
+        let r = out.push_str(line.as_str())
+        line.deinit()
+        r?
+    }
+    out.push_str(Str.lit("leftover:\n"))?
+    out.push_str(e.leftover.as_str())?
+    Ok({})
+}

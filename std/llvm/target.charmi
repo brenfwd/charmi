@@ -1,0 +1,385 @@
+// std.llvm.target: LLVM's process set-up, target machines, the host CPU
+// and object emission (phase 8a items 3, 5, 6, 7; decisions D-474 ..
+// D-477; spec 5.5, 8.1 step 8).
+//
+// A `TargetMachine` is made as charmi0 makes its own (codegen.py
+// `create_target_machine`, llvmlite 0.50's `LLVMPY_CreateTargetMachine`):
+// the CPU, features and code-generation level given, position-independent
+// code (`LLVMRelocPIC`), the small code model (llvmlite's "default" is
+// `CodeModel::Small`), no JIT, default `TargetOptions`.  `emit` is
+// `LLVMTargetMachineEmitToMemoryBuffer`, the call llvmlite's
+// `emit_object` / `emit_assembly` make; it returns the bytes with the
+// frame sizes and other diagnostics the context's handler collected
+// (std.llvm.ir), in process: no fork (D-130's child is charmi0's).
+
+import std.collections.List
+import std.collections.Map
+import std.llvm
+import std.llvm.c
+import std.llvm.heavy
+import std.llvm.ir
+import std.llvm.ir.LlvmError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.Str
+import std.str.String
+
+/// Sets LLVM up for the process (`std.llvm.init`): idempotent and
+/// thread-safe.
+pub fn init() void { llvm.init() }
+
+/// An optimization level, as charmi0's `-O` flag spells it.
+pub const OptLevel = enum { O0, O1, O2, O3, Os }
+
+/// The speed level of `level` (charmi0's `speed_level`: -Os is 2), which
+/// is also the code-generation level of its target machine.
+pub fn speed_level(level: OptLevel) u32 {
+    match level {
+        .O0 => 0,
+        .O1 => 1,
+        .O2 => 2,
+        .O3 => 3,
+        .Os => 2,
+    }
+}
+
+/// The level named `-O<s>` (`0`, `1`, `2`, `3`, `s` or `S`).
+pub fn parse_level(s: []u8) ?OptLevel {
+    if mem.eql(u8, s, "0") { return Some(OptLevel.O0) }
+    if mem.eql(u8, s, "1") { return Some(OptLevel.O1) }
+    if mem.eql(u8, s, "2") { return Some(OptLevel.O2) }
+    if mem.eql(u8, s, "3") { return Some(OptLevel.O3) }
+    if mem.eql(u8, s, "s") or mem.eql(u8, s, "S") { return Some(OptLevel.Os) }
+    None
+}
+
+/// What `emit` writes.
+pub const FileKind = enum { Object, Assembly }
+
+fn machine_at(h: usize) *mut c.LLVMOpaqueTargetMachine {
+    // SAFETY: an integer-to-pointer cast; nothing is dereferenced.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueTargetMachine, h) }
+}
+
+/// An LLVM target machine.
+pub const TargetMachine = @send(false) linear struct {
+    h: usize,
+    lvl: OptLevel,
+    /// The allocator the strings copied from LLVM and `emit`'s results use.
+    pub alloc: Allocator,
+
+    pub const DISPOSABLE: bool = true
+
+    /// A machine for `triple` with LLVM's `cpu` and `features` strings
+    /// (empty: generic) at `level`.  `UnknownTarget` with LLVM's message
+    /// appended to `msg` when LLVM has no such target (std.llvm registers
+    /// X86 and AArch64) or cannot make the machine.
+    pub fn create(
+        alloc: Allocator,
+        triple: []u8,
+        cpu: []u8,
+        features: []u8,
+        level: OptLevel,
+        msg: &mut String,
+    ) LlvmError!TargetMachine {
+        init()
+        let t = match ir.c_string(alloc, triple) {
+            Ok(s) => s,
+            Err(_) => return Err(LlvmError.OutOfMemory),
+        }
+        let cp = match ir.c_string(alloc, cpu) {
+            Ok(s) => s,
+            Err(_) => {
+                t.deinit()
+                return Err(LlvmError.OutOfMemory)
+            },
+        }
+        let f = match ir.c_string(alloc, features) {
+            Ok(s) => s,
+            Err(_) => {
+                t.deinit()
+                cp.deinit()
+                return Err(LlvmError.OutOfMemory)
+            },
+        }
+        let r = make_machine(&t, &cp, &f, level, msg)
+        t.deinit()
+        cp.deinit()
+        f.deinit()
+        let h = r?
+        Ok(TargetMachine { h: h, lvl: level, alloc: alloc })
+    }
+
+    pub(package) fn raw(self: &Self) *mut c.LLVMOpaqueTargetMachine { machine_at(self.h) }
+
+    /// The triple.
+    pub fn triple(self: &Self) AllocError!String {
+        // SAFETY: the machine is live; LLVM allocates the copy.
+        ir.owned_message(self.alloc, unsafe { c.LLVMGetTargetMachineTriple(self.raw()) })
+    }
+
+    /// The CPU name.
+    pub fn cpu(self: &Self) AllocError!String {
+        // SAFETY: as in `triple`.
+        ir.owned_message(self.alloc, unsafe { c.LLVMGetTargetMachineCPU(self.raw()) })
+    }
+
+    /// The feature string.
+    pub fn features(self: &Self) AllocError!String {
+        // SAFETY: as in `triple`.
+        ir.owned_message(self.alloc, unsafe { c.LLVMGetTargetMachineFeatureString(self.raw()) })
+    }
+
+    /// The optimization level it was made for.
+    pub fn level(self: &Self) OptLevel { self.lvl }
+
+    /// The data layout string of the target.
+    pub fn data_layout(self: &Self) AllocError!String {
+        // SAFETY: the machine is live; the layout is freed after the copy.
+        let td = unsafe { c.LLVMCreateTargetDataLayout(self.raw()) }
+            ?? return Err(AllocError.OutOfMemory)
+        // SAFETY: as above.
+        let r = ir.owned_message(self.alloc, unsafe { c.LLVMCopyStringRepOfTargetData(td) })
+        // SAFETY: as above; disposed once.
+        unsafe { c.LLVMDisposeTargetData(td) }
+        r
+    }
+
+    /// Disposes the machine.
+    pub fn deinit(self: Self) void {
+        let TargetMachine { h, lvl: _, alloc: _ } = self
+        // SAFETY: the machine is live and disposed once.
+        unsafe { c.LLVMDisposeTargetMachine(machine_at(h)) }
+    }
+}
+
+// The machine for the NUL-terminated strings, as an address.
+fn make_machine(
+    t: &List(u8),
+    cpu: &List(u8),
+    f: &List(u8),
+    level: OptLevel,
+    msg: &mut String,
+) LlvmError!usize {
+    var target: ?*mut c.LLVMTarget = None
+    var err: ?*mut i8 = None
+    // SAFETY: the triple is NUL-terminated; LLVM writes the target or a
+    // message it allocated.
+    let bad = unsafe {
+        c.LLVMGetTargetFromTriple(
+            ir.c_ptr(t),
+            &mut target as *mut ?*mut c.LLVMTarget,
+            &mut err as *mut ?*mut i8,
+        )
+    }
+    ir.take_message(err, msg)?
+    if bad != 0 { return Err(LlvmError.UnknownTarget) }
+    let tg = target ?? return Err(LlvmError.UnknownTarget)
+    // SAFETY: the target is registered (static); LLVM copies the strings.
+    let m = unsafe {
+        heavy.LLVMCreateTargetMachine(
+            tg,
+            ir.c_ptr(t),
+            ir.c_ptr(cpu),
+            ir.c_ptr(f),
+            speed_level(level),
+            c.LLVMRelocPIC,
+            c.LLVMCodeModelSmall,
+        )
+    }
+        ?? return Err(LlvmError.UnknownTarget)
+    // SAFETY: reading the pointer's bits.
+    Ok(unsafe { @bit_cast(usize, m) })
+}
+
+/// What `emit` made: the bytes, the frame sizes LLVM reported (symbol ->
+/// bytes, as charmi0's `parse_frame_sizes`) and the other diagnostics, one
+/// line each (`warning: ...`), in the order LLVM gave them.
+pub const Emitted = linear struct {
+    pub bytes: List(u8),
+    pub frames: Map(String, u64),
+    pub leftover: String,
+
+    pub const DISPOSABLE: bool = true
+
+    /// Frees all three.
+    pub fn deinit(self: Self) void {
+        let Emitted { bytes, frames, leftover } = self
+        bytes.deinit()
+        frames.deinit()
+        leftover.deinit()
+    }
+}
+
+/// Generates `kind` for the module `m` on `tm` (LLVM sets the module's
+/// data layout to the machine's).  The module is verified first (LLVM's
+/// code generator assumes valid IR and may crash on a module a `Builder`
+/// left unfinished): `VerifyFailed`, with LLVM's report appended to
+/// `msg`, and nothing emitted (D-480).  The context's diagnostics since the
+/// last `emit` come with the bytes.  `EmitFailed` when LLVM reports an
+/// error diagnostic or fails (the diagnostics and LLVM's message appended
+/// to `msg`); `OutOfMemory` when the bytes or a diagnostic could not be
+/// kept.
+pub fn emit(tm: &TargetMachine, m: &ir.Module, kind: FileKind, msg: &mut String) LlvmError!Emitted {
+    m.verify(msg)?
+    var out: ?*mut c.LLVMOpaqueMemoryBuffer = None
+    var err: ?*mut i8 = None
+    let ft = match kind {
+        .Object => c.LLVMObjectFile,
+        .Assembly => c.LLVMAssemblyFile,
+    }
+    // SAFETY: the machine and module are live; LLVM writes a buffer or a
+    // message it allocated.
+    let failed = unsafe {
+        heavy.LLVMTargetMachineEmitToMemoryBuffer(
+            tm.raw(),
+            m.raw(),
+            ft,
+            &mut err as *mut ?*mut i8,
+            &mut out as *mut ?*mut c.LLVMOpaqueMemoryBuffer,
+        )
+    }
+    // Drain the sink: no LLVM call of this context runs now (D-475).
+    let alloc = m.context().alloc
+    // SAFETY: as above.
+    let sink = unsafe { &mut *m.context().sink_ptr() }
+    let (frames, leftover, errors, oom) = sink.drain(alloc)
+    let buf = match out {
+        .Some(b) => b,
+        .None => {
+            frames.deinit()
+            let pushed = msg.push_str(leftover.as_str())
+            leftover.deinit()
+            ir.take_message(err, msg)?
+            if oom { return Err(LlvmError.OutOfMemory) }
+            match pushed {
+                Ok(_) => {},
+                Err(_) => return Err(LlvmError.OutOfMemory),
+            }
+            return Err(LlvmError.EmitFailed)
+        },
+    }
+    // SAFETY: the buffer is LLVM's, live until disposed below.
+    let bytes = unsafe {
+        let n = c.LLVMGetBufferSize(buf)
+        let start = c.LLVMGetBufferStart(buf)
+        let r = match start {
+            .Some(p) => List(u8).from_slice(alloc, mem.from_raw_parts(u8, @bit_cast(*u8, p), n)),
+            .None => Ok(List(u8).init(alloc)),
+        }
+        c.LLVMDisposeMemoryBuffer(buf)
+        r
+    }
+    let taken = ir.take_message(err, msg)
+    let result = Emitted {
+        bytes: match bytes {
+            Ok(b) => b,
+            Err(_) => {
+                frames.deinit()
+                leftover.deinit()
+                return Err(LlvmError.OutOfMemory)
+            },
+        },
+        frames: frames,
+        leftover: leftover,
+    }
+    if oom {
+        result.deinit()
+        return Err(LlvmError.OutOfMemory)
+    }
+    match taken {
+        Ok(_) => {},
+        Err(e) => {
+            result.deinit()
+            return Err(e)
+        },
+    }
+    if failed != 0 or errors > 0 {
+        let pushed = msg.push_str(result.leftover.as_str())
+        result.deinit()
+        match pushed {
+            Ok(_) => {},
+            Err(_) => return Err(LlvmError.OutOfMemory),
+        }
+        return Err(LlvmError.EmitFailed)
+    }
+    Ok(result)
+}
+
+/// The build host's CPU: LLVM's name and its enabled features, in the
+/// order LLVM lists them (charmi0's `targets.native_cpu`).
+pub const HostCpu = linear struct {
+    pub name: String,
+    pub features: List(String),
+
+    pub const DISPOSABLE: bool = true
+
+    /// Frees the strings.
+    pub fn deinit(self: Self) void {
+        let HostCpu { name, features } = self
+        name.deinit()
+        features.deinit()
+    }
+}
+
+/// The host's CPU name (`LLVMGetHostCPUName`) and the features
+/// `LLVMGetHostCPUFeatures` marks `+`.
+pub fn host_cpu(alloc: Allocator) AllocError!HostCpu {
+    init()
+    // SAFETY: LLVM allocates the name; `owned_message` frees it.
+    let name = ir.owned_message(alloc, unsafe { c.LLVMGetHostCPUName() })?
+    // SAFETY: as above.
+    let text = match ir.owned_message(alloc, unsafe { heavy.LLVMGetHostCPUFeatures() }) {
+        Ok(s) => s,
+        Err(e) => {
+            name.deinit()
+            return Err(e)
+        },
+    }
+    var features = List(String).init(alloc)
+    match enabled_features(alloc, text.as_bytes(), &mut features) {
+        Ok(_) => {},
+        Err(e) => {
+            name.deinit()
+            text.deinit()
+            features.deinit()
+            return Err(e)
+        },
+    }
+    text.deinit()
+    Ok(HostCpu { name: name, features: features })
+}
+
+/// Appends the names marked `+` in an LLVM feature string (`+a,-b,+c`) to
+/// `out`, in order.
+pub fn enabled_features(alloc: Allocator, text: []u8, out: &mut List(String)) AllocError!void {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= text.len {
+        var comma = true
+        if i < text.len { comma = *(text.get(i) ?? return Ok({})) == 44 }
+        if comma {
+            let item = text.slice(start, i) ?? return Ok({})
+            if item.len > 1 and *(item.get(0) ?? return Ok({})) == 43 {
+                let nm = item.slice(1, item.len) ?? return Ok({})
+                match Str.from_utf8(nm) {
+                    Ok(s) => {
+                        let owned = String.from(alloc, s)?
+                        out.push(owned)?
+                    },
+                    Err(_) => {},
+                }
+            }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+/// LLVM's default target triple (the host's, `LLVMGetDefaultTargetTriple`).
+pub fn default_triple(alloc: Allocator) AllocError!String {
+    // SAFETY: LLVM allocates the string; `owned_message` frees it.
+    ir.owned_message(alloc, unsafe { c.LLVMGetDefaultTargetTriple() })
+}

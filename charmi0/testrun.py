@@ -148,7 +148,7 @@ def select_targets(args: "CliArgs", diags: Diagnostics) -> tuple[list[Target], s
     if len(args.files) == 1 and os.path.isdir(args.files[0]):
         d = args.files[0]
         if os.path.realpath(d) == os.path.realpath(stdlib_dir(args)):
-            out.append(std_target(stdlib_dir(args), wants_static(args)))
+            out.append(std_target(stdlib_dir(args), static=wants_static(args), tests_only=True))
             return out, ""
         manifest_path = os.path.join(d, project.MANIFEST_NAME)
         if os.path.isfile(manifest_path):
@@ -205,8 +205,13 @@ OPENSSL_FILES = ("crypto.charmi", os.path.join("crypto", "aes.charmi"), os.path.
                  os.path.join("crypto", "rsa.charmi"))
 
 
-def std_target(stdlib: str, static: bool = False) -> Target:
+def std_target(stdlib: str, static: bool = False, tests_only: bool = False) -> Target:
+    """Every std module; ``tests_only`` (`charmi0 test std`) leaves out
+    std.llvm (``without_std_llvm``), which `audit std` still lists, and
+    ``static`` leaves out the OpenSSL-backed modules (OPENSSL_FILES)."""
     files = project.module_files_under(stdlib)
+    if tests_only:
+        files = without_std_llvm(stdlib, files)
     if static:
         kept: list[str] = []
         skipped: list[str] = []
@@ -228,6 +233,21 @@ def std_target(stdlib: str, static: bool = False) -> Target:
     else:
         t.path = files[0]
     return t
+
+
+def without_std_llvm(stdlib: str, files: list[str]) -> list[str]:
+    """``files`` without ``std.llvm`` (std/llvm.charmi and std/llvm/): it has
+    no `test` blocks and its functions call LLVM, which a test executable
+    of every std module would then have to link; tests/llvm tests it
+    (phase 8a, decisions D-473)."""
+    out: list[str] = []
+    top = os.path.join(stdlib, "llvm.charmi")
+    sub = os.path.join(stdlib, "llvm") + os.sep
+    for f in files:
+        if f == top or f.startswith(sub):
+            continue
+        out.append(f)
+    return out
 
 
 def run_tests(args: "CliArgs", usage: str) -> int:

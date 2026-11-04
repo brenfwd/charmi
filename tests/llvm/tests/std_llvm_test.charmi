@@ -1,0 +1,600 @@
+// std.llvm's `test` blocks (phase 8a item 8, decisions D-478).  Run as
+//   charmi0 test tests/llvm $(tools/llvm_config.py --link static)
+// Each test that takes an `Allocator` gets std.testing's leak check.
+
+import std.collections.List
+import std.heap
+import std.llvm
+import std.llvm.ir
+import std.llvm.ir.LlvmError
+import std.llvm.passes
+import std.llvm.target
+import std.llvm.target.OptLevel
+import std.mem
+import std.mem.Allocator
+import std.str.Str
+import std.str.String
+import std.testing
+import std.thread
+
+// A function with a 4000-byte frame, as charmi0 writes one (every defined
+// function carries `"warn-stack-size"="0"`, D-130).
+const FRAME_IR: []u8 =
+    \\define i64 @big(i64 %i) #0 {
+    \\entry:
+    \\  %buf = alloca [4000 x i8], align 16
+    \\  %p = getelementptr [4000 x i8], ptr %buf, i64 0, i64 %i
+    \\  store volatile i8 1, ptr %p, align 1
+    \\  %v = load volatile i8, ptr %p, align 1
+    \\  %w = zext i8 %v to i64
+    \\  ret i64 %w
+    \\}
+    \\define i64 @small(i64 %x) #0 {
+    \\entry:
+    \\  %y = call i64 @big(i64 %x)
+    \\  %z = add i64 %y, 1
+    \\  ret i64 %z
+    \\}
+    \\attributes #0 = { "warn-stack-size"="0" }
+
+const X86: []u8 = "x86_64-unknown-linux-gnu"
+const A64: []u8 = "aarch64-unknown-linux-gnu"
+
+fn oom(_: mem.AllocError) LlvmError { LlvmError.OutOfMemory }
+
+// Parses `text` in `ctx` (failing the test with LLVM's message).
+fn parse(ctx: &ir.Context, text: []u8) !ir.Module {
+    let buf = ir.MemoryBuffer.copy(text)?
+    match ir.parse_ir(ctx, buf) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            var msg = String.new(ctx.alloc)
+            _ = ctx.take_message(&mut msg)
+            msg.deinit()
+            Err(e)
+        },
+    }
+}
+
+// The module's object for `triple` at `level`, as charmi0 makes it: the
+// machine's triple and data layout, the passes, verify, emit.
+fn object_of(
+    alloc: Allocator,
+    comptime text: []u8,
+    comptime triple: []u8,
+    level: OptLevel,
+) !target.Emitted {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    let tm = target.TargetMachine.create(alloc, triple, "", "", level, &mut msg)?
+    errdefer tm.deinit()
+    var m = parse(&ctx, text)?
+    errdefer m.deinit()
+    m.verify(&mut msg)?
+    let dl = tm.data_layout()?
+    let r = m.set_data_layout(dl.as_bytes(), &mut msg)
+    dl.deinit()
+    r?
+    m.set_triple(triple)?
+    passes.run_passes(&m, &tm, level, false, &mut msg)?
+    m.verify(&mut msg)?
+    let e = target.emit(&tm, &m, target.FileKind.Object, &mut msg)?
+    m.deinit()
+    tm.deinit()
+    msg.deinit()
+    ctx.deinit()
+    Ok(e)
+}
+
+// ELF `e_machine` (bytes 18..20, little endian).
+fn e_machine(obj: []u8) u32 {
+    let lo = *(obj.get(18) ?? return 0)
+    let hi = *(obj.get(19) ?? return 0)
+    (lo as u32) | ((hi as u32) << 8)
+}
+
+test "init twice, then from two threads" {
+    llvm.init()
+    llvm.init()
+    target.init()
+    let one = thread.spawn(heap.page(), 4 * 1024 * 1024, fn || () u32 {
+        llvm.init()
+        1
+    })
+    let two = thread.spawn(heap.page(), 4 * 1024 * 1024, fn || () u32 {
+        target.init()
+        2
+    })
+    var sum: u32 = 0
+    match one {
+        Ok(h) => { sum = sum +% h.join() },
+        Err((_, f)) => { sum = sum +% f() },
+    }
+    match two {
+        Ok(h) => { sum = sum +% h.join() },
+        Err((_, f)) => { sum = sum +% f() },
+    }
+    testing.expect(sum == 3)?
+}
+
+test "every type is made and disposed" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    let buf = ir.MemoryBuffer.copy("abc")?
+    errdefer buf.deinit()
+    testing.expect_eq(usize, 3, buf.len())?
+    let copied = buf.to_list(alloc)?
+    errdefer copied.deinit()
+    testing.expect_eq([]u8, "abc", copied.as_slice())?
+    copied.deinit()
+    buf.deinit()
+    let m = ir.Module.create(&ctx, "made")?
+    errdefer m.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    m.verify(&mut msg)?
+    let text = m.print()?
+    errdefer text.deinit()
+    testing.expect(text.as_str().find(Str.lit("ModuleID = 'made'")).is_some())?
+    text.deinit()
+    let bc = m.write_bitcode()?
+    errdefer bc.deinit()
+    testing.expect(bc.len() > 4)?
+    // Bitcode starts with the magic `BC` 0xC0DE.
+    testing.expect(*(bc.get(0) ?? return Err(testing.fail("empty"))) == 66)?
+    bc.deinit()
+    let b = ir.Builder.create(&ctx)?
+    b.deinit()
+    let tm = target.TargetMachine.create(alloc, X86, "", "", OptLevel.O2, &mut msg)?
+    errdefer tm.deinit()
+    let t = tm.triple()?
+    errdefer t.deinit()
+    testing.expect(t.eql_str(Str.lit(X86)))?
+    t.deinit()
+    let lv = tm.level()
+    testing.expect(match lv { .O2 => true, _ => false })?
+    let dl = tm.data_layout()?
+    errdefer dl.deinit()
+    testing.expect(dl.as_str().starts_with(Str.lit("e-m:e")))?
+    dl.deinit()
+    let cpu = tm.cpu()?
+    cpu.deinit()
+    let feats = tm.features()?
+    feats.deinit()
+    let po = passes.PassBuilderOptions.init()?
+    po.deinit()
+    let po2 = passes.PassBuilderOptions.for_level(OptLevel.Os)?
+    po2.deinit()
+    tm.deinit()
+    m.deinit()
+    msg.deinit()
+    ctx.deinit()
+}
+
+test "a module's triple and data layout" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    var m = ir.Module.create(&ctx, "t")?
+    errdefer m.deinit()
+    m.set_triple(A64)?
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    m.set_data_layout("e-m:e-i64:64-n32:64", &mut msg)?
+    msg.deinit()
+    let t = m.triple()?
+    errdefer t.deinit()
+    testing.expect(t.eql_str(Str.lit(A64)))?
+    t.deinit()
+    let d = m.data_layout()?
+    errdefer d.deinit()
+    testing.expect(d.eql_str(Str.lit("e-m:e-i64:64-n32:64")))?
+    d.deinit()
+    m.deinit()
+    ctx.deinit()
+}
+
+test "bad IR is ParseFailed with LLVM's message" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    let buf = ir.MemoryBuffer.copy("define i32 @f( {\n")?
+    match ir.parse_ir(&ctx, buf) {
+        Ok(m) => {
+            m.deinit()
+            return Err(testing.fail("bad IR parsed"))
+        },
+        Err(e) => testing.expect(match e { .ParseFailed => true, _ => false })?,
+    }
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    ctx.take_message(&mut msg)?
+    testing.expect(msg.as_str().starts_with(Str.lit("<string>:2:1: error: expected type")))?
+    testing.expect(msg.as_str().find(Str.lit("error:")).is_some())?
+    // Taken: the next take is empty.
+    msg.clear()
+    ctx.take_message(&mut msg)?
+    testing.expect(msg.is_empty())?
+    msg.deinit()
+    ctx.deinit()
+}
+
+test "a failed verify is VerifyFailed with LLVM's report" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    // A use its definition does not dominate: the parser accepts it, the
+    // verifier does not.
+    let m = parse(
+        &ctx,
+        "define i32 @f(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  %x = add i32 1, 2\n  br label %b\nb:\n  ret i32 %x\n}\n",
+    )?
+    errdefer m.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    match m.verify(&mut msg) {
+        Ok(_) => return Err(testing.fail("verified")),
+        Err(e) => testing.expect(match e { .VerifyFailed => true, _ => false })?,
+    }
+    testing.expect(msg.as_str().find(Str.lit("dominate")).is_some())?
+    msg.deinit()
+    m.deinit()
+    ctx.deinit()
+}
+
+test "a Builder's add verifies" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    let m = ir.Module.create(&ctx, "built")?
+    errdefer m.deinit()
+    var b = ir.Builder.create(&ctx)?
+    errdefer b.deinit()
+    let i32t = ir.int_type(&ctx, 32) ?? return Err(testing.fail("i32"))
+    let i64t = ir.int_type(&ctx, 64) ?? return Err(testing.fail("i64"))
+    testing.expect(ir.int_type(&ctx, 0).is_none())?
+    let params: [2]ir.Type = [i32t, i32t]
+    let fty = ir.function_type(i32t, &params) ?? return Err(testing.fail("fn type"))
+    // Not a function type: refused.
+    testing.expect(m.add_function("bad", i64t)?.is_none())?
+    let f = m.add_function("add2", fty)? ?? return Err(testing.fail("function"))
+    let entry = f.append_block("entry")? ?? return Err(testing.fail("block"))
+    let a = f.param(0) ?? return Err(testing.fail("param 0"))
+    let c = f.param(1) ?? return Err(testing.fail("param 1"))
+    testing.expect(f.param(2).is_none())?
+    let sum = b.add(entry, a, c, "sum")? ?? return Err(testing.fail("add"))
+    testing.expect(b.ret(entry, sum))?
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    m.verify(&mut msg)?
+    let text = m.print()?
+    errdefer text.deinit()
+    testing.expect(text.as_str().find(Str.lit("%sum = add i32 %0, %1")).is_some())?
+    text.deinit()
+    msg.deinit()
+    b.deinit()
+    m.deinit()
+    ctx.deinit()
+}
+
+test "a Builder refuses values of another module or type" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    let m1 = ir.Module.create(&ctx, "one")?
+    errdefer m1.deinit()
+    let m2 = ir.Module.create(&ctx, "two")?
+    errdefer m2.deinit()
+    var b = ir.Builder.create(&ctx)?
+    errdefer b.deinit()
+    let i32t = ir.int_type(&ctx, 32) ?? return Err(testing.fail("i32"))
+    let i64t = ir.int_type(&ctx, 64) ?? return Err(testing.fail("i64"))
+    let p1: [1]ir.Type = [i32t]
+    let p2: [2]ir.Type = [i32t, i64t]
+    let f1 = m1.add_function("f", ir.function_type(i32t, &p1) ?? return Err(testing.fail("ty")))?
+        ?? return Err(testing.fail("f"))
+    let f2 = m2.add_function("g", ir.function_type(i32t, &p2) ?? return Err(testing.fail("ty")))?
+        ?? return Err(testing.fail("g"))
+    let e1 = f1.append_block("e")? ?? return Err(testing.fail("e1"))
+    let x = f1.param(0) ?? return Err(testing.fail("x"))
+    let y = f2.param(0) ?? return Err(testing.fail("y"))
+    let z = f2.param(1) ?? return Err(testing.fail("z"))
+    testing.expect(b.add(e1, x, y, "")?.is_none())?
+    testing.expect(not b.ret(e1, y))?
+    let e2 = f2.append_block("e")? ?? return Err(testing.fail("e2"))
+    testing.expect(b.add(e2, y, z, "")?.is_none())?
+    b.deinit()
+    m2.deinit()
+    m1.deinit()
+    ctx.deinit()
+}
+
+test "the passes of every level keep the module valid" (alloc: Allocator) {
+    let levels: [5]OptLevel = [OptLevel.O0, OptLevel.O1, OptLevel.O2, OptLevel.O3, OptLevel.Os]
+    for lv in levels {
+        let ctx = ir.Context.init(alloc)?
+        errdefer ctx.deinit()
+        var msg = String.new(alloc)
+        errdefer msg.deinit()
+        let tm = target.TargetMachine.create(alloc, X86, "", "", lv, &mut msg)?
+        errdefer tm.deinit()
+        let m = parse(&ctx, FRAME_IR)?
+        errdefer m.deinit()
+        passes.run_passes(&m, &tm, lv, false, &mut msg)?
+        passes.run_passes(&m, &tm, lv, true, &mut msg)?
+        m.verify(&mut msg)?
+        m.deinit()
+        tm.deinit()
+        msg.deinit()
+        ctx.deinit()
+    }
+    testing.expect(passes.pipeline(OptLevel.O0, true).is_none())?
+    testing.expect_eq(
+        []u8,
+        "function(sroa<preserve-cfg>)",
+        passes.pipeline(OptLevel.O0, false) ?? "",
+    )?
+    testing.expect_eq([]u8, "default<O2>", passes.pipeline(OptLevel.Os, false) ?? "")?
+}
+
+test "a bad pipeline is PassesFailed" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    let tm = target.TargetMachine.create(alloc, X86, "", "", OptLevel.O0, &mut msg)?
+    errdefer tm.deinit()
+    let m = parse(&ctx, FRAME_IR)?
+    errdefer m.deinit()
+    let opts = passes.PassBuilderOptions.init()?
+    errdefer opts.deinit()
+    match passes.run(&m, &tm, "no-such-pass", &opts, &mut msg) {
+        Ok(_) => return Err(testing.fail("ran")),
+        Err(e) => testing.expect(match e { .PassesFailed => true, _ => false })?,
+    }
+    testing.expect(msg.as_str().find(Str.lit("no-such-pass")).is_some())?
+    opts.deinit()
+    m.deinit()
+    tm.deinit()
+    msg.deinit()
+    ctx.deinit()
+}
+
+test "an unknown triple is UnknownTarget" (alloc: Allocator) {
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    match target.TargetMachine.create(
+        alloc,
+        "riscv64-unknown-linux-gnu",
+        "",
+        "",
+        OptLevel.O0,
+        &mut msg,
+    ) {
+        Ok(tm) => {
+            tm.deinit()
+            return Err(testing.fail("made a machine"))
+        },
+        Err(e) => testing.expect(match e { .UnknownTarget => true, _ => false })?,
+    }
+    testing.expect(not msg.is_empty())?
+    msg.deinit()
+}
+
+test "x86-64 and aarch64 objects with their frames" (alloc: Allocator) {
+    let x = object_of(alloc, FRAME_IR, X86, OptLevel.O0)?
+    errdefer x.deinit()
+    testing.expect(e_machine(x.bytes.as_slice()) == 62)?
+    let big = *(x.frames.get_str(Str.lit("big")) ?? return Err(testing.fail("no frame for big")))
+    // A leaf: x86-64's 128-byte red zone is not part of the frame.
+    testing.expect(big >= 3800 and big < 4200)?
+    testing.expect(x.leftover.is_empty())?
+    x.deinit()
+    let a = object_of(alloc, FRAME_IR, A64, OptLevel.O2)?
+    errdefer a.deinit()
+    testing.expect(e_machine(a.bytes.as_slice()) == 183)?
+    testing.expect(x_frames_has(&a, "big"))?
+    testing.expect(a.leftover.is_empty())?
+    a.deinit()
+}
+
+fn x_frames_has(e: &target.Emitted, name: []u8) bool {
+    match Str.from_utf8(name) {
+        Ok(s) => e.frames.get_str(s).is_some(),
+        Err(_) => false,
+    }
+}
+
+test "inline assembly on both targets" (alloc: Allocator) {
+    let a = object_of(
+        alloc,
+        "define void @f() {\n  call void asm sideeffect \"dmb ish\\0Anop\", \"\"()\n  ret void\n}\n",
+        A64,
+        OptLevel.O0,
+    )?
+    errdefer a.deinit()
+    testing.expect(e_machine(a.bytes.as_slice()) == 183)?
+    a.deinit()
+    let x = object_of(
+        alloc,
+        "define void @f() {\n  call void asm sideeffect \"pause\", \"\"()\n  ret void\n}\n",
+        X86,
+        OptLevel.O2,
+    )?
+    errdefer x.deinit()
+    testing.expect(e_machine(x.bytes.as_slice()) == 62)?
+    x.deinit()
+}
+
+test "an error diagnostic is EmitFailed with LLVM's text" (alloc: Allocator) {
+    let r = object_of(
+        alloc,
+        "define void @f() {\n  call void asm sideeffect \"no_such_insn\", \"\"()\n  ret void\n}\n",
+        A64,
+        OptLevel.O0,
+    )
+    match r {
+        Ok(e) => {
+            e.deinit()
+            return Err(testing.fail("emitted"))
+        },
+        Err(_) => {},
+    }
+    // The text, through the API directly.
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    var msg = String.new(alloc)
+    errdefer msg.deinit()
+    let tm = target.TargetMachine.create(alloc, A64, "", "", OptLevel.O0, &mut msg)?
+    errdefer tm.deinit()
+    let m = parse(
+        &ctx,
+        "define void @f() {\n  call void asm sideeffect \"no_such_insn\", \"\"()\n  ret void\n}\n",
+    )?
+    errdefer m.deinit()
+    match target.emit(&tm, &m, target.FileKind.Object, &mut msg) {
+        Ok(e) => {
+            e.deinit()
+            return Err(testing.fail("emitted"))
+        },
+        Err(e) => testing.expect(match e { .EmitFailed => true, _ => false })?,
+    }
+    testing.expect(msg.as_str().starts_with(Str.lit("error: ")))?
+    testing.expect(msg.as_str().find(Str.lit("no_such_insn")).is_some())?
+    // The sink was drained: the next emission of a good module is clean.
+    m.deinit()
+    let good = parse(&ctx, FRAME_IR)?
+    errdefer good.deinit()
+    let e = target.emit(&tm, &good, target.FileKind.Assembly, &mut msg)?
+    errdefer e.deinit()
+    testing.expect(e.leftover.is_empty())?
+    testing.expect(e.bytes.len() > 0)?
+    e.deinit()
+    good.deinit()
+    tm.deinit()
+    msg.deinit()
+    ctx.deinit()
+}
+
+test "the host CPU" (alloc: Allocator) {
+    let h = target.host_cpu(alloc)?
+    errdefer h.deinit()
+    testing.expect(not h.name.is_empty())?
+    h.deinit()
+    var out = List(String).init(alloc)
+    errdefer out.deinit()
+    target.enabled_features(alloc, "+sse2,-avx,+cx16,,+,-", &mut out)?
+    testing.expect(out.len() == 2)?
+    testing.expect((out.get(0) ?? return Err(testing.fail("0"))).eql_str(Str.lit("sse2")))?
+    testing.expect((out.get(1) ?? return Err(testing.fail("1"))).eql_str(Str.lit("cx16")))?
+    out.deinit()
+    let d = target.default_triple(alloc)?
+    errdefer d.deinit()
+    testing.expect(not d.is_empty())?
+    d.deinit()
+}
+
+test "frame reports are read as charmi0 reads them" {
+    let r = ir.frame_report(
+        "<unknown>:0:0: stack frame size (4016) exceeds limit (0) in function 'it''s'",
+    )
+        ?? return Err(testing.fail("none"))
+    let (name, size) = r
+    testing.expect_eq([]u8, "it''s", name)?
+    testing.expect(size == 4016)?
+    testing.expect(
+        ir.frame_report("stack frame size () exceeds limit (0) in function 'f'").is_none(),
+    )?
+    testing.expect(
+        ir.frame_report("stack frame size (1) exceeds limit (0) in function f").is_none(),
+    )?
+}
+
+// -- interactions with earlier features -------------------------------------
+
+// A macro that makes a module, verifies it and disposes it (quote, splice).
+fn verified_module(comptime ctx: Ast(.Expr), comptime name: Ast(.Expr)) Tokens {
+    return quote {
+        {
+            let made = ir.Module.create($ctx, $name)?
+            errdefer made.deinit()
+            var vmsg = String.new(($ctx).alloc)
+            errdefer vmsg.deinit()
+            made.verify(&mut vmsg)?
+            vmsg.deinit()
+            made.deinit()
+        }
+    }
+}
+
+// A generic over a comptime count: parses each text, verifies, disposes.
+fn parse_all(comptime N: usize, ctx: &ir.Context, texts: &[N][]u8) !usize {
+    var n: usize = 0
+    for t in texts {
+        let m = parse(ctx, t)?
+        errdefer m.deinit()
+        var msg = String.new(ctx.alloc)
+        errdefer msg.deinit()
+        m.verify(&mut msg)?
+        msg.deinit()
+        m.deinit()
+        n = n +% 1
+    }
+    Ok(n)
+}
+
+test "macro-made, generic and comptime-chosen uses" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    verified_module({ &ctx }, { "from a macro" })
+    let one: [1][]u8 = [FRAME_IR]
+    let two: [2][]u8 = [FRAME_IR, "define void @g() {\n  ret void\n}\n"]
+    testing.expect(parse_all(1, &ctx, &one)? == 1)?
+    testing.expect(parse_all(2, &ctx, &two)? == 2)?
+    // The untaken branch is only name-resolved: it may name anything of
+    // std.llvm without making it.
+    comptime if false {
+        let never = ir.Module.create(&ctx, "never")?
+        never.deinit()
+    } else {
+        let m = ir.Module.create(&ctx, "taken")?
+        m.deinit()
+    }
+    ctx.deinit()
+}
+
+test "an error on any step releases everything (errdefer, leak check)" (alloc: Allocator) {
+    // Parse fails after the context, message and machine were made.
+    match object_of(alloc, "not IR", X86, OptLevel.O2) {
+        Ok(e) => {
+            e.deinit()
+            return Err(testing.fail("emitted"))
+        },
+        Err(_) => {},
+    }
+    // The machine fails first.
+    match object_of(alloc, FRAME_IR, "sparc-unknown-none", OptLevel.O0) {
+        Ok(e) => {
+            e.deinit()
+            return Err(testing.fail("emitted"))
+        },
+        Err(_) => {},
+    }
+}
+
+test "a module's view ends before its context is disposed" (alloc: Allocator) {
+    let ctx = ir.Context.init(alloc)?
+    errdefer ctx.deinit()
+    // A block tail and a match arm each hand a module out and dispose it.
+    let printed = {
+        let m = ir.Module.create(&ctx, "tail")?
+        let s = m.print()
+        m.deinit()
+        s
+    }
+    let text = match printed {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    }
+    errdefer text.deinit()
+    testing.expect(text.as_str().find(Str.lit("'tail'")).is_some())?
+    text.deinit()
+    ctx.deinit()
+}

@@ -1,0 +1,216 @@
+// std.llvm.passes: the new pass manager through `LLVMRunPasses`, with the
+// pipelines and options charmi0 uses (phase 8a item 7, decisions D-477).
+//
+// charmi0 (codegen.py `optimize`) runs, through llvmlite 0.50:
+//
+//   level     charmi0                                  here (`pipeline`)
+//   -O0       SROA (preserve-cfg) per function         function(sroa<preserve-cfg>)
+//   -O0 -g    no pass at all                           None: no run
+//   -O1..-O3  buildPerModuleDefaultPipeline(ON)        default<O1> .. default<O3>
+//   -Os       the -O2 pipeline (speed_level 2,         default<O2>, with
+//             size_level 0: not default<Os>) with      `PassBuilderOptions.for_level(Os)`
+//             inliner threshold 75, no loop unrolling
+//
+// LLVMRunPasses only parses pipeline text, and the `default<ON>` alias
+// sets LoopVectorization and SLPVectorization to `N > 1` whatever the
+// options say (PassBuilder.cpp `setupOptionsForPipelineAlias`); llvmlite
+// builds the pipeline directly from its options.  So (D-477):
+//
+//   option                    llvmlite (charmi0)           here
+//   PipelineTuningOptions     default-constructed; the     default-constructed
+//                             level does not change it     (LLVMPassBuilderOptions)
+//   LoopInterleaving          true                         true
+//   LoopVectorization         true (also -Os: D-477        -O2, -O3, -Os: true (the alias);
+//                             amends D-029's "off")        -O1: false (the alias; llvmlite
+//                                                          true: -O1 is not a charmi0 flag)
+//   SLPVectorization          false                        the alias sets it, but
+//                                                          `std.llvm.init` passes
+//                                                          -vectorize-slp=false: never runs
+//   LoopUnrolling             true; -Os false              true; -Os false
+//   InlinerThreshold          -1; -Os: 75, through a       -1; -Os: INLINER_OS = 75 (every
+//                             setter whose parameter is    -Os function is `optsize`, whose
+//                             a C++ `bool` (it stores      threshold is 75 anyway)
+//                             the byte it gets: 75)
+//   ForgetAllSCEV, LicmMssa*, defaults                     defaults
+//   CallGraphProfile,
+//   MergeFunctions
+//   PassBuilder               (TM, PTO, no PGO, its PIC)   (TM, PTO, no PGO, its PIC)
+//   StandardInstrumentations  DebugLogging and VerifyEach  the same (set off)
+//                             off
+//   AA pipeline               default                      default (none set)
+//
+// llvmlite registers the instrumentation callbacks before the module
+// analyses, LLVMRunPasses after: neither changes the IR.
+// tests/unit/test_std_llvm.py compares the optimized modules with
+// charmi0's at -O0, -O2, -Os and -O0 -g on run-corpus programs.
+
+import std.llvm.c
+import std.llvm.heavy
+import std.llvm.ir
+import std.llvm.ir.LlvmError
+import std.llvm.target
+import std.llvm.target.OptLevel
+import std.str.String
+
+/// The inliner threshold of -Os (see D-477: llvmlite's setter takes a
+/// `bool`, so charmi0's 75 reaches LLVM as 75 on x86-64 and aarch64, where
+/// the setter stores the low byte it was passed).
+pub const INLINER_OS: i32 = 75
+
+fn options_at(h: usize) *mut c.LLVMOpaquePassBuilderOptions {
+    // SAFETY: an integer-to-pointer cast; nothing is dereferenced.
+    unsafe { @bit_cast(*mut c.LLVMOpaquePassBuilderOptions, h) }
+}
+
+fn flag(b: bool) c.LLVMBool { if b { 1 } else { 0 } }
+
+/// `LLVMPassBuilderOptions`: the tuning options of a pass run.
+pub const PassBuilderOptions = linear struct {
+    h: usize,
+
+    pub const DISPOSABLE: bool = true
+
+    /// LLVM's defaults.
+    pub fn init() LlvmError!PassBuilderOptions {
+        // SAFETY: makes the options or returns NULL.
+        let p = unsafe { c.LLVMCreatePassBuilderOptions() } ?? return Err(LlvmError.OutOfMemory)
+        // SAFETY: reading the pointer's bits.
+        Ok(PassBuilderOptions { h: unsafe { @bit_cast(usize, p) } })
+    }
+
+    /// The options charmi0 runs `level` with (the table above).
+    pub fn for_level(level: OptLevel) LlvmError!PassBuilderOptions {
+        var o = PassBuilderOptions.init()?
+        o.set_verify_each(false)
+        o.set_debug_logging(false)
+        match level {
+            .Os => {
+                o.set_inliner_threshold(INLINER_OS)
+                o.set_loop_unrolling(false)
+            },
+            _ => {},
+        }
+        Ok(o)
+    }
+
+    /// Verify the IR after each pass.
+    pub fn set_verify_each(self: &mut Self, on: bool) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetVerifyEach(options_at(self.h), flag(on)) }
+    }
+
+    /// LLVM's pass debug output.
+    pub fn set_debug_logging(self: &mut Self, on: bool) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetDebugLogging(options_at(self.h), flag(on)) }
+    }
+
+    /// Loop interleaving.
+    pub fn set_loop_interleaving(self: &mut Self, on: bool) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetLoopInterleaving(options_at(self.h), flag(on)) }
+    }
+
+    /// The loop vectorizer.
+    pub fn set_loop_vectorization(self: &mut Self, on: bool) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetLoopVectorization(options_at(self.h), flag(on)) }
+    }
+
+    /// The SLP vectorizer.
+    pub fn set_slp_vectorization(self: &mut Self, on: bool) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetSLPVectorization(options_at(self.h), flag(on)) }
+    }
+
+    /// Loop unrolling.
+    pub fn set_loop_unrolling(self: &mut Self, on: bool) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetLoopUnrolling(options_at(self.h), flag(on)) }
+    }
+
+    /// The inliner's threshold (-1: the level's default).
+    pub fn set_inliner_threshold(self: &mut Self, t: i32) void {
+        // SAFETY: the options are live.
+        unsafe { c.LLVMPassBuilderOptionsSetInlinerThreshold(options_at(self.h), t) }
+    }
+
+    /// Frees the options.
+    pub fn deinit(self: Self) void {
+        let PassBuilderOptions { h } = self
+        // SAFETY: the options are live and disposed once.
+        unsafe { c.LLVMDisposePassBuilderOptions(options_at(h)) }
+    }
+}
+
+/// The pass pipeline charmi0 runs at `level` (`debug`: `-g`), as the text
+/// `LLVMRunPasses` parses; `None` when nothing runs (-O0 -g).
+pub fn pipeline(level: OptLevel, debug: bool) ?[]u8 {
+    match level {
+        .O0 => if debug { None } else { Some("function(sroa<preserve-cfg>)") },
+        .O1 => Some("default<O1>"),
+        .O2 => Some("default<O2>"),
+        .O3 => Some("default<O3>"),
+        .Os => Some("default<O2>"),
+    }
+}
+
+/// Runs the pipeline text `passes` with `opts` on `m` for `tm`.
+/// `PassesFailed` with LLVM's message appended to `msg`.
+pub fn run(
+    m: &ir.Module,
+    tm: &target.TargetMachine,
+    passes: []u8,
+    opts: &PassBuilderOptions,
+    msg: &mut String,
+) LlvmError!void {
+    let p = match ir.c_string(m.context().alloc, passes) {
+        Ok(s) => s,
+        Err(_) => return Err(LlvmError.OutOfMemory),
+    }
+    // SAFETY: the module, machine and options are live; the pipeline text
+    // is NUL-terminated.  An error LLVM returns is consumed by
+    // `LLVMGetErrorMessage`, whose string is freed below.
+    let r = unsafe { heavy.LLVMRunPasses(m.raw(), ir.c_ptr(&p), tm.raw(), options_at(opts.h)) }
+    p.deinit()
+    match r {
+        .Some(e) => {
+            // SAFETY: as above.
+            let text = unsafe { c.LLVMGetErrorMessage(e) }
+            let pushed = match text {
+                // SAFETY: LLVM's NUL-terminated message, freed once.
+                .Some(t) => {
+                    let r2 = unsafe { ir.push_lossy(msg, ir.c_bytes(Some(t as *i8))) }
+                    // SAFETY: as above.
+                    unsafe { c.LLVMDisposeErrorMessage(t) }
+                    r2
+                },
+                .None => Ok({}),
+            }
+            match pushed {
+                Ok(_) => Err(LlvmError.PassesFailed),
+                Err(_) => Err(LlvmError.OutOfMemory),
+            }
+        },
+        .None => Ok({}),
+    }
+}
+
+/// Optimizes `m` as charmi0 does at `level` (`debug`: `-g`): `pipeline`
+/// with `PassBuilderOptions.for_level`; nothing at -O0 -g.  The module is
+/// verified first (LLVM's passes assume valid IR): `VerifyFailed`, with
+/// LLVM's report appended to `msg`, and no pass run (D-480).
+pub fn run_passes(
+    m: &ir.Module,
+    tm: &target.TargetMachine,
+    level: OptLevel,
+    debug: bool,
+    msg: &mut String,
+) LlvmError!void {
+    let text = pipeline(level, debug) ?? return Ok({})
+    m.verify(msg)?
+    let opts = PassBuilderOptions.for_level(level)?
+    let r = run(m, tm, text, &opts, msg)
+    opts.deinit()
+    r
+}

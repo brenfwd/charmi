@@ -1,0 +1,1075 @@
+// std.llvm.ir: LLVM contexts, memory buffers, modules and an IR builder as
+// linear values (phase 8a item 3, decisions D-474; spec 4.4, 4.8, 7.5).
+//
+// Every type here that owns an LLVM object is linear, disposable
+// (`DISPOSABLE = true`) and released by its `deinit`.  A `Module` and a
+// `Builder` are linear views of the `&Context` they were made in (spec
+// 4.4): the context cannot be disposed (L008) or moved (B002) while one
+// lives.  `Type` is a free view of the context, `Function`, `Value` and
+// `Block` free views of their module.  The handles are kept as addresses
+// (`usize`), as std.crypto does (D-371), so a wrapper holds no loan of
+// the arguments it was made from beyond its declared view.
+//
+// Strings LLVM hands back are copied into `str.String` (lossy UTF-8; LLVM
+// prints IR in ASCII) or `List(u8)`, and LLVM's copy is freed at once by
+// its own disposer:
+//
+//   LLVM string or buffer                     freed with
+//   LLVMParseIRInContext / LLVMVerifyModule   LLVMDisposeMessage
+//     / LLVMGetTargetFromTriple /
+//     LLVMTargetMachineEmitToMemoryBuffer
+//     messages, LLVMPrintModuleToString,
+//     LLVMGetDiagInfoDescription,
+//     LLVMGetTarget* (machine strings),
+//     LLVMCopyStringRepOfTargetData,
+//     LLVMGetHostCPUName / Features
+//   LLVMGetErrorMessage (LLVMRunPasses)       LLVMDisposeErrorMessage
+//   LLVMWriteBitcodeToMemoryBuffer,           LLVMDisposeMemoryBuffer
+//     the emitted object
+//   LLVMGetTarget / LLVMGetDataLayoutStr      nothing (owned by the module)
+//
+// Errors are `LlvmError`; LLVM's text goes to the caller's `&mut String`
+// (appended).  Running out of memory, in Charmi or in LLVM's C API where it
+// reports it (a NULL handle), is `OutOfMemory`.
+//
+// The diagnostic handler.  Each `Context` installs `diag_handler` with a
+// boxed `Sink` as its context pointer (the box keeps the address stable
+// when the `Context` moves).  LLVM's C API passes RespectFilters = false,
+// so the handler also receives remarks LLVM's default handler would drop:
+// it drops every remark (`LLVMDSRemark`; the C API cannot tell optimization
+// remarks from others).  A warning whose description is LLVM's frame-size
+// report (`stack frame size (N) exceeds limit (L) in function 'f'`, the
+// `"warn-stack-size"="0"` attribute, D-130) records `f -> N`, keeping the
+// larger of two reports as charmi0's `parse_frame_sizes` does; anything
+// else is kept in order as LLVM's default handler prints it (`error: ` /
+// `warning: ` / `note: ` + the description).  With a handler installed LLVM
+// does not end the process on an error diagnostic: the sink counts errors
+// and `target.emit` reports `EmitFailed`.  The handler (a C entry, D-336)
+// never panics and calls no `Allocator`: it keeps raw records in a buffer
+// of C's `realloc` (`Sink`), which `emit` turns into frame sizes and text
+// with the context's allocator (D-480).  When it cannot keep a record it
+// sets the sink's `oom` flag, which `emit` reports as `OutOfMemory`.
+
+import std.collections.List
+import std.collections.Map
+import std.llvm
+import std.llvm.c
+import std.llvm.heavy
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.mem.Box
+import std.str.Str
+import std.str.String
+import std.str.utf8
+
+/// What a std.llvm operation can fail with; LLVM's message, when it gives
+/// one, is appended to the caller's `&mut String`.
+pub const LlvmError = enum {
+    /// LLVM could not parse the IR.
+    ParseFailed,
+    /// The module is not valid IR.
+    VerifyFailed,
+    /// LLVM has no target for the triple (or could not make a machine).
+    UnknownTarget,
+    /// The pass pipeline could not be parsed or run.
+    PassesFailed,
+    /// Code generation failed (an error diagnostic, or LLVM's own error).
+    EmitFailed,
+    /// Out of memory, in Charmi or in LLVM.
+    OutOfMemory,
+}
+
+// -- addresses ----------------------------------------------------------------
+
+pub(package) fn addr_of(comptime T: type, p: *mut T) usize {
+    // SAFETY: reading a pointer's bits; nothing is dereferenced.
+    unsafe { @bit_cast(usize, p) }
+}
+
+pub(package) fn context_at(h: usize) *mut c.LLVMOpaqueContext {
+    // SAFETY: an integer-to-pointer cast; nothing is dereferenced.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueContext, h) }
+}
+
+pub(package) fn module_at(h: usize) *mut c.LLVMOpaqueModule {
+    // SAFETY: as in `context_at`.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueModule, h) }
+}
+
+pub(package) fn buffer_at(h: usize) *mut c.LLVMOpaqueMemoryBuffer {
+    // SAFETY: as in `context_at`.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueMemoryBuffer, h) }
+}
+
+fn type_at(h: usize) *mut c.LLVMOpaqueType {
+    // SAFETY: as in `context_at`.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueType, h) }
+}
+
+fn value_at(h: usize) *mut c.LLVMOpaqueValue {
+    // SAFETY: as in `context_at`.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueValue, h) }
+}
+
+fn block_at(h: usize) *mut c.LLVMOpaqueBasicBlock {
+    // SAFETY: as in `context_at`.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueBasicBlock, h) }
+}
+
+fn builder_at(h: usize) *mut c.LLVMOpaqueBuilder {
+    // SAFETY: as in `context_at`.
+    unsafe { @bit_cast(*mut c.LLVMOpaqueBuilder, h) }
+}
+
+// -- C strings ------------------------------------------------------------------
+
+/// `s` with a NUL appended, for LLVM (bytes after an interior NUL are not
+/// seen by LLVM).
+pub(package) fn c_string(alloc: Allocator, s: []u8) AllocError!List(u8) {
+    var out = List(u8).init(alloc)
+    match out.reserve(s.len +% 1) {
+        Ok(_) => {},
+        Err(e) => {
+            out.deinit()
+            return Err(e)
+        },
+    }
+    match out.extend_from_slice(s) {
+        Ok(_) => {},
+        Err(e) => {
+            out.deinit()
+            return Err(e)
+        },
+    }
+    match out.push(0) {
+        Ok(_) => {},
+        Err(e) => {
+            out.deinit()
+            return Err(e)
+        },
+    }
+    Ok(out)
+}
+
+/// The C string's address, for an LLVM `const char *` parameter.
+pub(package) fn c_ptr(s: &List(u8)) *i8 {
+    // SAFETY: reinterpreting a byte pointer as a C `char` pointer.
+    unsafe { @bit_cast(*i8, s.as_slice().ptr) }
+}
+
+/// The bytes of the NUL-terminated string at `p` (empty for NULL).
+// SAFETY: `p` is NULL or a NUL-terminated string that outlives every use
+// of the result.
+pub(package) unsafe fn c_bytes(p: ?*i8) []u8 {
+    match p {
+        .Some(q) => {
+            let b = @bit_cast(*u8, q)
+            mem.from_raw_parts(u8, b, heavy.strlen(b))
+        },
+        .None => "",
+    }
+}
+
+/// Appends `b` to `out` as UTF-8, each invalid sequence as U+FFFD.
+pub(package) fn push_lossy(out: &mut String, b: []u8) AllocError!void {
+    var it = utf8.lossy(b)
+    while true {
+        match it.next() {
+            .Some(utf8.Piece.Valid(v)) => {
+                // `v` is a valid UTF-8 run of `b`: the conversion succeeds.
+                match Str.from_utf8(v) {
+                    Ok(s) => out.push_str(s)?,
+                    Err(_) => {},
+                }
+            },
+            .Some(utf8.Piece.Replacement) => out.push_str(Str.lit("\u{FFFD}"))?,
+            .None => return Ok({}),
+        }
+    }
+    Ok({})
+}
+
+/// Appends LLVM's message `m` (if any) to `msg`, then frees it with
+/// `LLVMDisposeMessage`.  `OutOfMemory` when the copy failed (the message
+/// is freed anyway).
+pub(package) fn take_message(m: ?*mut i8, msg: &mut String) LlvmError!void {
+    match m {
+        .Some(p) => {
+            // SAFETY: `p` is LLVM's NUL-terminated message, freed once here
+            // after the copy.
+            let r = unsafe { push_lossy(msg, c_bytes(Some(p as *i8))) }
+            // SAFETY: as above.
+            unsafe { c.LLVMDisposeMessage(p) }
+            match r {
+                Ok(_) => Ok({}),
+                Err(_) => Err(LlvmError.OutOfMemory),
+            }
+        },
+        .None => Ok({}),
+    }
+}
+
+/// A new `String` over `alloc` holding LLVM's string `m`, which is then
+/// freed with `LLVMDisposeMessage`; empty for NULL.
+pub(package) fn owned_message(alloc: Allocator, m: ?*mut i8) AllocError!String {
+    var out = String.new(alloc)
+    match m {
+        .Some(p) => {
+            // SAFETY: `p` is LLVM's NUL-terminated string, freed once here.
+            let r = unsafe { push_lossy(&mut out, c_bytes(Some(p as *i8))) }
+            // SAFETY: as above.
+            unsafe { c.LLVMDisposeMessage(p) }
+            match r {
+                Ok(_) => {},
+                Err(e) => {
+                    out.deinit()
+                    return Err(e)
+                },
+            }
+        },
+        .None => {},
+    }
+    Ok(out)
+}
+
+// -- the diagnostic sink ----------------------------------------------------------
+
+/// What a context's diagnostic handler collected since the last drain
+/// (`target.emit`).  The handler (a C entry) stores LLVM's diagnostics as
+/// raw records, `[severity byte][description][NUL]`, in a buffer of C's
+/// `realloc`: it calls no `Allocator`, so the program's allocators (whose
+/// methods may call externs needing more stack than a C caller leaves,
+/// P007) are never reached from it.  `drain` turns the records into frame
+/// sizes and text with the context's allocator, outside the C entry.
+pub(package) const Sink = linear struct {
+    raw: usize,
+    len: usize,
+    cap: usize,
+    /// Error diagnostics since the last drain.
+    errors: u32,
+    /// The handler could not keep a diagnostic.
+    oom: bool,
+    /// `parse_ir`'s message (`Context.take_message`).
+    pub message: String,
+
+    pub const DISPOSABLE: bool = true
+
+    /// An empty sink.
+    pub fn new(alloc: Allocator) Sink {
+        Sink { raw: 0, len: 0, cap: 0, errors: 0, oom: false, message: String.new(alloc) }
+    }
+
+    /// Appends one record (from the handler: no `Allocator`, no panic).
+    pub fn push_record(self: &mut Self, sev: c.LLVMDiagnosticSeverity, desc: []u8) void {
+        if sev == c.LLVMDSError { if self.errors < 4000000000 { self.errors = self.errors +% 1 } }
+        if self.oom { return }
+        if desc.len > 1073741824 or self.len > 1073741824 {
+            self.oom = true
+            return
+        }
+        let need = self.len +% desc.len +% 2
+        if need > self.cap {
+            var cap: usize = 256
+            if self.cap > cap { cap = self.cap }
+            while cap < need { cap = cap *% 2 }
+            // SAFETY: `raw` is NULL (0) or the buffer `realloc` gave; on
+            // NULL the old buffer stays valid.
+            let p = unsafe { heavy.realloc(@bit_cast(?*mut u8, self.raw), cap) }
+            match p {
+                .Some(q) => {
+                    // SAFETY: reading a pointer's bits.
+                    self.raw = unsafe { @bit_cast(usize, q) }
+                    self.cap = cap
+                },
+                .None => {
+                    self.oom = true
+                    return
+                },
+            }
+        }
+        // SAFETY: the buffer holds `cap >= need` bytes; `desc` is LLVM's
+        // text, not inside it.
+        unsafe {
+            let all = mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, self.raw), need)
+            let head = all.get_mut(self.len) ?? return
+            *head = sev.truncate(u8)
+            let body = all.slice_mut(self.len +% 1, need -% 1) ?? return
+            match mem.copy(u8, body, desc) {
+                Ok(_) => {},
+                Err(_) => return,
+            }
+            let tail = all.get_mut(need -% 1) ?? return
+            *tail = 0
+        }
+        self.len = need
+    }
+
+    /// Takes what was collected -- frame sizes and text (made with
+    /// `alloc`), the error count and `oom` -- and leaves the sink empty.
+    pub fn drain(self: &mut Self, alloc: Allocator) (Map(String, u64), String, u32, bool) {
+        var d = Diags {
+            frames: Map(String, u64).init(alloc),
+            text: String.new(alloc),
+            oom: self.oom
+        }
+        if self.len > 0 {
+            // SAFETY: the buffer holds `len` bytes of records.
+            let all = unsafe { mem.from_raw_parts(u8, @bit_cast(*u8, self.raw), self.len) }
+            var i: usize = 0
+            while i < all.len {
+                let sev = *(all.get(i) ?? break) as c.LLVMDiagnosticSeverity
+                var j = i +% 1
+                while j < all.len {
+                    if *(all.get(j) ?? break) == 0 { break }
+                    j = j +% 1
+                }
+                let desc = all.slice(i +% 1, j) ?? break
+                record(&mut d, sev, desc)
+                i = j +% 1
+            }
+        }
+        let errors = self.errors
+        self.len = 0
+        self.errors = 0
+        self.oom = false
+        let Diags { frames, text, oom } = d
+        (frames, text, errors, oom)
+    }
+
+    /// Forgets the kept message.
+    pub fn clear_message(self: &mut Self) void { self.message.clear() }
+
+    /// Appends LLVM's message `m` to `message` and frees it.
+    pub fn keep_message(self: &mut Self, m: ?*mut i8) LlvmError!void {
+        take_message(m, &mut self.message)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Sink { raw, len: _, cap: _, errors: _, oom: _, message } = self
+        if raw != 0 {
+            // SAFETY: the buffer `realloc` gave, freed once.
+            unsafe { heavy.free(@bit_cast(*mut u8, raw)) }
+        }
+        message.deinit()
+    }
+}
+
+/// Diagnostics as `drain` hands them out.
+pub(package) const Diags = linear struct {
+    /// Frame sizes LLVM reported: symbol -> bytes (D-130).
+    pub frames: Map(String, u64),
+    /// The other diagnostics, one line each (`error: ...`).
+    pub text: String,
+    /// A diagnostic could not be kept.
+    pub oom: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Diags { frames, text, oom: _ } = self
+        frames.deinit()
+        text.deinit()
+    }
+}
+
+/// The frame-size report in a description, as charmi0's FRAME_SIZE_RE
+/// searches for it: `stack frame size (N) exceeds limit (L) in function
+/// 'NAME'` anywhere in the text, NAME running to the last quote.
+pub fn frame_report(d: []u8) ?([]u8, u64) {
+    let key: []u8 = "stack frame size ("
+    var start: usize = 0
+    while start +% key.len <= d.len {
+        let at = start
+        start = start +% 1
+        let head = d.slice(at, at +% key.len) ?? return None
+        if not mem.eql(u8, head, key) { continue }
+        var i = at +% key.len
+        var size: u64 = 0
+        let size_start = i
+        while i < d.len {
+            let ch = *(d.get(i) ?? return None)
+            if ch < 48 or ch > 57 { break }
+            if size < 100000000000000 { size = size *% 10 +% (ch - 48) as u64 }
+            i = i +% 1
+        }
+        if i == size_start { continue }
+        let mid: []u8 = ") exceeds limit ("
+        let m = d.slice(i, i +% mid.len) ?? continue
+        if not mem.eql(u8, m, mid) { continue }
+        i = i +% mid.len
+        let lim_start = i
+        while i < d.len {
+            let ch = *(d.get(i) ?? return None)
+            if ch < 48 or ch > 57 { break }
+            i = i +% 1
+        }
+        if i == lim_start { continue }
+        let tail: []u8 = ") in function '"
+        let t = d.slice(i, i +% tail.len) ?? continue
+        if not mem.eql(u8, t, tail) { continue }
+        i = i +% tail.len
+        // NAME: up to the last quote before the end of the line.
+        var end = i
+        var last: ?usize = None
+        while end < d.len {
+            let ch = *(d.get(end) ?? return None)
+            if ch == 10 { break }
+            if ch == 39 { last = Some(end) }
+            end = end +% 1
+        }
+        let q = last ?? continue
+        let name = d.slice(i, q) ?? continue
+        return Some((name, size))
+    }
+    None
+}
+
+// LLVM's prefix for a severity, as its default handler prints it.
+fn severity_prefix(sev: c.LLVMDiagnosticSeverity) []u8 {
+    if sev == c.LLVMDSError { return "error: " }
+    if sev == c.LLVMDSWarning { return "warning: " }
+    if sev == c.LLVMDSNote { return "note: " }
+    "remark: "
+}
+
+/// Records one diagnostic in `sink` (see the module comment).
+pub(package) fn record(sink: &mut Diags, sev: c.LLVMDiagnosticSeverity, desc: []u8) void {
+    if sev == c.LLVMDSRemark { return }
+    if sev == c.LLVMDSWarning {
+        match frame_report(desc) {
+            .Some((name, size)) => {
+                if size == 0 { return }
+                // A name that is not UTF-8 cannot be a key; keep the line.
+                match Str.from_utf8(name) {
+                    Ok(s) => {
+                        match sink.frames.entry_str(s, 0) {
+                            Ok(v) => {
+                                if size > *v { *v = size }
+                            },
+                            Err(_) => { sink.oom = true },
+                        }
+                        return
+                    },
+                    Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    // The text as LLVM's default handler prints it (the prefix, then the
+    // description), one line each; blank lines are dropped, as charmi0
+    // drops them from the captured text.
+    let prefix = severity_prefix(sev)
+    var first = true
+    var start: usize = 0
+    var i: usize = 0
+    while i <= desc.len {
+        var nl = true
+        if i < desc.len { nl = *(desc.get(i) ?? return) == 10 }
+        if nl {
+            let line = desc.slice(start, i) ?? return
+            if first or not is_blank(line) {
+                if first { push_or_flag(sink, prefix) }
+                push_or_flag(sink, line)
+                push_or_flag(sink, "\n")
+            }
+            first = false
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+}
+
+// Appends `b` to the sink's text, or sets its `oom` flag.
+fn push_or_flag(sink: &mut Diags, b: []u8) void {
+    match push_lossy(&mut sink.text, b) {
+        Ok(_) => {},
+        Err(_) => { sink.oom = true },
+    }
+}
+
+fn is_blank(b: []u8) bool {
+    for x in b {
+        if x != 32 and x != 9 and x != 13 and x != 11 and x != 12 { return false }
+    }
+    true
+}
+
+// The handler every `Context` installs (a C entry, D-336).
+extern "c" fn diag_handler(info: ?*mut c.LLVMOpaqueDiagnosticInfo, ctx: ?*mut u8) {
+    let di = info ?? return
+    let cp = ctx ?? return
+    // SAFETY: `cp` is the address of the context's boxed `Sink`
+    // (`Context.init`), alive as long as the LLVM context, which calls the
+    // handler only during an LLVM call made through a std.llvm wrapper of
+    // that context; nothing else reaches the sink then (D-475).  `di` is
+    // LLVM's diagnostic for the call; its description is freed once.
+    unsafe {
+        let sink = &mut *@bit_cast(*mut Sink, cp)
+        let sev = heavy.LLVMGetDiagInfoSeverity(di)
+        if sev == c.LLVMDSRemark { return }
+        match heavy.LLVMGetDiagInfoDescription(di) {
+            .Some(d) => {
+                let b = @bit_cast(*u8, d as *i8)
+                sink.push_record(sev, mem.from_raw_parts(u8, b, heavy.strlen(b)))
+                heavy.LLVMDisposeMessage(d)
+            },
+            .None => { sink.oom = true },
+        }
+    }
+}
+
+// -- Context ------------------------------------------------------------------------
+
+/// An LLVM context: owns every type and constant made in it, and the
+/// diagnostic sink its handler fills.  One per compiled object (D-147).
+pub const Context = @send(false) linear struct {
+    h: usize,
+    sink: Box(Sink),
+    /// The allocator the sink and the strings copied from LLVM use.
+    pub alloc: Allocator,
+
+    pub const DISPOSABLE: bool = true
+
+    /// A new context (calls `std.llvm.init()` first) with its diagnostic
+    /// handler installed.
+    pub fn init(alloc: Allocator) LlvmError!Context {
+        llvm.init()
+        let sink = Sink.new(alloc)
+        let boxed = match Box(Sink).new(alloc, sink) {
+            Ok(b) => b,
+            Err(_) => return Err(LlvmError.OutOfMemory),
+        }
+        // SAFETY: makes a context or returns NULL.
+        let raw = match unsafe { c.LLVMContextCreate() } {
+            .Some(r) => r,
+            .None => {
+                boxed.deinit()
+                return Err(LlvmError.OutOfMemory)
+            },
+        }
+        // SAFETY: the sink's address is stable (boxed) and outlives the
+        // context (`deinit` disposes the context first); `diag_handler`
+        // matches LLVM's `LLVMDiagnosticHandler`.
+        unsafe {
+            let p = @bit_cast(*mut u8, boxed.get() as *Sink)
+            c.LLVMContextSetDiagnosticHandler(raw, Some(diag_handler), p)
+        }
+        Ok(Context { h: addr_of(c.LLVMOpaqueContext, raw), sink: boxed, alloc: alloc })
+    }
+
+    /// The raw context (for std.llvm's wrappers).
+    pub(package) fn raw(self: &Self) *mut c.LLVMOpaqueContext { context_at(self.h) }
+
+    /// The sink, through the address the handler uses (never through
+    /// `&mut Context`, D-475).
+    // SAFETY: the caller makes no LLVM call of this context while it uses
+    // the result.
+    pub(package) unsafe fn sink_ptr(self: &Self) *mut Sink {
+        @bit_cast(*mut Sink, self.sink.get() as *Sink)
+    }
+
+    /// Appends the message the last `parse_ir` of this context left (LLVM's
+    /// text; empty when it succeeded: each `parse_ir` starts afresh) to `out`
+    /// and forgets it.
+    pub fn take_message(self: &Self, out: &mut String) AllocError!void {
+        // SAFETY: no LLVM call of this context runs while the sink is used.
+        let sink = unsafe { &mut *self.sink_ptr() }
+        let r = out.push_str(sink.message.as_str())
+        sink.clear_message()
+        r
+    }
+
+    /// Disposes the context (every type and constant in it), then the sink.
+    pub fn deinit(self: Self) void {
+        let Context { h, sink, alloc: _ } = self
+        // SAFETY: the context is live and no module or builder of it lives
+        // (they borrow it); disposed once.
+        unsafe { heavy.LLVMContextDispose(context_at(h)) }
+        sink.deinit()
+    }
+}
+
+// -- MemoryBuffer ---------------------------------------------------------------------
+
+/// An LLVM memory buffer holding a copy of some bytes (named `<string>`,
+/// the name llvmlite's parser gives, so parse messages read alike).
+pub const MemoryBuffer = linear struct {
+    h: usize,
+
+    pub const DISPOSABLE: bool = true
+
+    /// A buffer holding a copy of `bytes`.
+    pub fn copy(bytes: []u8) LlvmError!MemoryBuffer {
+        // SAFETY: LLVM copies `bytes.len` bytes from `bytes.ptr`; the name
+        // is a NUL-terminated literal.
+        let raw = unsafe {
+            c.LLVMCreateMemoryBufferWithMemoryRangeCopy(
+                @bit_cast(*i8, bytes.ptr),
+                bytes.len,
+                @bit_cast(*i8, "<string>\x00".ptr),
+            )
+        }
+            ?? return Err(LlvmError.OutOfMemory)
+        Ok(MemoryBuffer { h: addr_of(c.LLVMOpaqueMemoryBuffer, raw) })
+    }
+
+    /// The number of bytes.
+    pub fn len(self: &Self) usize {
+        // SAFETY: the buffer is live.
+        unsafe { c.LLVMGetBufferSize(buffer_at(self.h)) }
+    }
+
+    /// A copy of the bytes.  (No view is handed out: the buffer is held
+    /// by address, so a borrow of `&Self` could not keep a returned slice
+    /// alive, D-480.)
+    pub fn to_list(self: &Self, alloc: Allocator) AllocError!List(u8) {
+        // SAFETY: the bytes are copied while `self` is borrowed.
+        List(u8).from_slice(alloc, unsafe { self.bytes_unchecked() })
+    }
+
+    /// The bytes, as a slice of the buffer.
+    // SAFETY: the caller uses the result only while the buffer lives
+    // (the borrow checker does not link it to `self`).
+    unsafe fn bytes_unchecked(self: &Self) []u8 {
+        // SAFETY: the buffer is live and holds `size` bytes from `start`,
+        // unchanged while it is borrowed.
+        unsafe {
+            let n = c.LLVMGetBufferSize(buffer_at(self.h))
+            match c.LLVMGetBufferStart(buffer_at(self.h)) {
+                .Some(p) => mem.from_raw_parts(u8, @bit_cast(*u8, p), n),
+                .None => "",
+            }
+        }
+    }
+
+    /// Hands the raw buffer over (to `parse_ir`, which consumes it).
+    fn release(self: Self) *mut c.LLVMOpaqueMemoryBuffer {
+        let MemoryBuffer { h } = self
+        buffer_at(h)
+    }
+
+    /// Frees the buffer.
+    pub fn deinit(self: Self) void {
+        let MemoryBuffer { h } = self
+        // SAFETY: the buffer is live; disposed once.
+        unsafe { c.LLVMDisposeMemoryBuffer(buffer_at(h)) }
+    }
+}
+
+/// Parses IR text (or bitcode) in `buf`, which is always consumed (LLVM
+/// frees it, also on failure).  `ParseFailed` keeps LLVM's message in the
+/// context (`Context.take_message`): a `msg: &mut String` parameter would
+/// stay borrowed by the returned module, a view (D-474).
+pub fn parse_ir(ctx: &Context, buf: MemoryBuffer) LlvmError!Module {
+    let b = buf.release()
+    // SAFETY: no LLVM call of this context runs while the sink is used.
+    unsafe { (*ctx.sink_ptr()).clear_message() }
+    var out: ?*mut c.LLVMOpaqueModule = None
+    var err: ?*mut i8 = None
+    // SAFETY: the context and buffer are live; LLVM takes the buffer and
+    // writes the module or a message it allocated.
+    let failed = unsafe {
+        heavy.LLVMParseIRInContext(
+            ctx.raw(),
+            b,
+            &mut out as *mut ?*mut c.LLVMOpaqueModule,
+            &mut err as *mut ?*mut i8,
+        )
+    }
+    // SAFETY: no LLVM call of this context runs while the sink is used.
+    let taken = unsafe { (*ctx.sink_ptr()).keep_message(err) }
+    match out {
+        .Some(m) => {
+            let module = Module { ctx: ctx, h: addr_of(c.LLVMOpaqueModule, m) }
+            if failed != 0 {
+                module.deinit()
+                return Err(LlvmError.ParseFailed)
+            }
+            match taken {
+                Ok(_) => Ok(module),
+                Err(e) => {
+                    module.deinit()
+                    Err(e)
+                },
+            }
+        },
+        .None => {
+            match taken {
+                Ok(_) => Err(LlvmError.ParseFailed),
+                Err(e) => Err(e),
+            }
+        },
+    }
+}
+
+// -- Module ---------------------------------------------------------------------------
+
+/// An LLVM module: a linear view of its context.
+pub const Module = linear struct {
+    ctx: &Context,
+    h: usize,
+
+    pub const DISPOSABLE: bool = true
+
+    /// An empty module named `name`.
+    pub fn create(ctx: &Context, name: []u8) LlvmError!Module {
+        let n = match c_string(ctx.alloc, name) {
+            Ok(s) => s,
+            Err(_) => return Err(LlvmError.OutOfMemory),
+        }
+        // SAFETY: the name is NUL-terminated and copied by LLVM.
+        let r = unsafe { c.LLVMModuleCreateWithNameInContext(c_ptr(&n), ctx.raw()) }
+        n.deinit()
+        let m = r ?? return Err(LlvmError.OutOfMemory)
+        Ok(Module { ctx: ctx, h: addr_of(c.LLVMOpaqueModule, m) })
+    }
+
+    /// The context the module lives in.
+    pub fn context(self: &Self) &Context { self.ctx }
+
+    pub(package) fn raw(self: &Self) *mut c.LLVMOpaqueModule { module_at(self.h) }
+
+    /// Checks the module; `VerifyFailed` with LLVM's report appended to
+    /// `msg`.
+    pub fn verify(self: &Self, msg: &mut String) LlvmError!void {
+        var err: ?*mut i8 = None
+        // SAFETY: the module is live; LLVM allocates the message.
+        let broken = unsafe {
+            heavy.LLVMVerifyModule(self.raw(), c.LLVMReturnStatusAction, &mut err as *mut ?*mut i8)
+        }
+        if broken != 0 {
+            take_message(err, msg)?
+            return Err(LlvmError.VerifyFailed)
+        }
+        // A valid module's message is empty; free it.
+        var ignored = String.new(self.ctx.alloc)
+        let r = take_message(err, &mut ignored)
+        ignored.deinit()
+        r
+    }
+
+    /// The target triple.
+    pub fn triple(self: &Self) AllocError!String {
+        var out = String.new(self.ctx.alloc)
+        // SAFETY: the module owns the string, alive during the copy.
+        match unsafe { push_lossy(&mut out, c_bytes(c.LLVMGetTarget(self.raw()))) } {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Sets the target triple.
+    pub fn set_triple(self: &mut Self, triple: []u8) AllocError!void {
+        let t = c_string(self.ctx.alloc, triple)?
+        // SAFETY: LLVM copies the NUL-terminated triple.
+        unsafe { c.LLVMSetTarget(self.raw(), c_ptr(&t)) }
+        t.deinit()
+        Ok({})
+    }
+
+    /// The data layout string.
+    pub fn data_layout(self: &Self) AllocError!String {
+        var out = String.new(self.ctx.alloc)
+        // SAFETY: the module owns the string, alive during the copy.
+        match unsafe { push_lossy(&mut out, c_bytes(c.LLVMGetDataLayoutStr(self.raw()))) } {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                out.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Sets the data layout (the bytes before a NUL, if any).  The string
+    /// is checked first by LLVM's IR parser, as `target datalayout = "..."`
+    /// in a scratch module: `LLVMSetDataLayout` itself ends the process on
+    /// a bad string.  `ParseFailed` with LLVM's message appended to `msg`,
+    /// and the layout left as it was (D-480).  It takes `&Self` (the module
+    /// is held by address): with `&mut Self` the checker would keep `msg`
+    /// borrowed as long as the module lives (D-474).
+    pub fn set_data_layout(self: &Self, layout: []u8, msg: &mut String) LlvmError!void {
+        var n: usize = 0
+        while n < layout.len {
+            if *(layout.get(n) ?? break) == 0 { break }
+            n = n +% 1
+        }
+        let dl = layout.slice(0, n) ?? return Err(LlvmError.ParseFailed)
+        check_data_layout(self.ctx, dl, msg)?
+        let t = match c_string(self.ctx.alloc, dl) {
+            Ok(s) => s,
+            Err(_) => return Err(LlvmError.OutOfMemory),
+        }
+        // SAFETY: LLVM copies the NUL-terminated string, which its parser
+        // accepted above.
+        unsafe { c.LLVMSetDataLayout(self.raw(), c_ptr(&t)) }
+        t.deinit()
+        Ok({})
+    }
+
+    /// The module as IR text (LLVM's printer).
+    pub fn print(self: &Self) LlvmError!String {
+        // SAFETY: the module is live; LLVM allocates the text.
+        let p = unsafe { heavy.LLVMPrintModuleToString(self.raw()) }
+            ?? return Err(LlvmError.OutOfMemory)
+        match owned_message(self.ctx.alloc, Some(p)) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(LlvmError.OutOfMemory),
+        }
+    }
+
+    /// The module as bitcode.
+    pub fn write_bitcode(self: &Self) LlvmError!List(u8) {
+        // SAFETY: the module is live; LLVM allocates the buffer.
+        let raw = unsafe { heavy.LLVMWriteBitcodeToMemoryBuffer(self.raw()) }
+            ?? return Err(LlvmError.OutOfMemory)
+        let buf = MemoryBuffer { h: addr_of(c.LLVMOpaqueMemoryBuffer, raw) }
+        let out = match buf.to_list(self.ctx.alloc) {
+            Ok(l) => l,
+            Err(_) => {
+                buf.deinit()
+                return Err(LlvmError.OutOfMemory)
+            },
+        }
+        buf.deinit()
+        Ok(out)
+    }
+
+    /// A new function `name` of type `ty` (a function type of this
+    /// module's context; `None` otherwise).
+    pub fn add_function(self: &Self, name: []u8, ty: Type) AllocError!?Function {
+        if ty.ctx.h != self.ctx.h { return Ok(None) }
+        // SAFETY: reading the type's kind.
+        if unsafe { c.LLVMGetTypeKind(type_at(ty.h)) } != c.LLVMFunctionTypeKind { return Ok(None) }
+        let n = c_string(self.ctx.alloc, name)?
+        // SAFETY: the module and type are live; LLVM copies the name.
+        let f = unsafe { c.LLVMAddFunction(self.raw(), c_ptr(&n), type_at(ty.h)) }
+        n.deinit()
+        match f {
+            .Some(v) => Ok(Some(Function { m: self, h: addr_of(c.LLVMOpaqueValue, v) })),
+            .None => Ok(None),
+        }
+    }
+
+    /// Disposes the module (every function in it).
+    pub fn deinit(self: Self) void {
+        let Module { ctx: _, h } = self
+        // SAFETY: the module is live and disposed once; its views (free
+        // values borrowing it) are dead.
+        unsafe { heavy.LLVMDisposeModule(module_at(h)) }
+    }
+}
+
+/// Parses `target datalayout = "<dl>"` in `ctx` (a scratch module, then
+/// disposed): `ParseFailed` with LLVM's message when LLVM rejects `dl`.
+fn check_data_layout(ctx: &Context, dl: []u8, msg: &mut String) LlvmError!void {
+    var text = List(u8).init(ctx.alloc)
+    let built = data_layout_line(&mut text, dl)
+    match built {
+        Ok(_) => {},
+        Err(_) => {
+            text.deinit()
+            return Err(LlvmError.OutOfMemory)
+        },
+    }
+    let buf = MemoryBuffer.copy(text.as_slice())
+    text.deinit()
+    let mb = buf?
+    let b = mb.release()
+    var out: ?*mut c.LLVMOpaqueModule = None
+    var err: ?*mut i8 = None
+    // SAFETY: the context and buffer are live; LLVM takes the buffer and
+    // writes the module or a message it allocated.
+    let failed = unsafe {
+        heavy.LLVMParseIRInContext(
+            ctx.raw(),
+            b,
+            &mut out as *mut ?*mut c.LLVMOpaqueModule,
+            &mut err as *mut ?*mut i8,
+        )
+    }
+    match out {
+        // SAFETY: the scratch module is LLVM's, disposed once.
+        .Some(sm) => unsafe { heavy.LLVMDisposeModule(sm) },
+        .None => {},
+    }
+    if failed != 0 {
+        take_message(err, msg)?
+        return Err(LlvmError.ParseFailed)
+    }
+    var ignored = String.new(ctx.alloc)
+    let r = take_message(err, &mut ignored)
+    ignored.deinit()
+    r
+}
+
+// `target datalayout = "<dl>"` with every byte but printable ASCII other
+// than `"` and `\` written as `\XX` (LLVM's string escape).
+fn data_layout_line(out: &mut List(u8), dl: []u8) AllocError!void {
+    out.extend_from_slice("target datalayout = \"")?
+    let hex: []u8 = "0123456789ABCDEF"
+    for ch in dl {
+        if ch >= 32 and ch < 127 and ch != 34 and ch != 92 {
+            out.push(ch)?
+        } else {
+            out.push(92)?
+            out.push(*(hex.get((ch >> 4) as usize) ?? return Ok({})))?
+            out.push(*(hex.get((ch & 15) as usize) ?? return Ok({})))?
+        }
+    }
+    out.extend_from_slice("\"\n")?
+    Ok({})
+}
+
+// -- types, functions, values, blocks ---------------------------------------------------
+
+/// An LLVM type: a free view of the context that owns it.
+pub const Type = struct {
+    ctx: &Context,
+    h: usize,
+}
+
+/// The integer type of `bits` bits (1 .. 2^23; `None` otherwise).
+pub fn int_type(ctx: &Context, bits: u32) ?Type {
+    if bits == 0 or bits > 8388608 { return None }
+    // SAFETY: the context is live.
+    let t = unsafe { c.LLVMIntTypeInContext(ctx.raw(), bits) } ?? return None
+    Some(Type { ctx: ctx, h: addr_of(c.LLVMOpaqueType, t) })
+}
+
+/// The function type `ret (params...)` (at most 16 parameters, all of
+/// `ret`'s context; `None` otherwise).
+pub fn function_type(ret: Type, params: []Type) ?Type {
+    if params.len > 16 { return None }
+    var raw: [16]?*mut c.LLVMOpaqueType = [None] ** 16
+    let slots: []mut ?*mut c.LLVMOpaqueType = &mut raw
+    var i: usize = 0
+    for p in params {
+        if p.ctx.h != ret.ctx.h { return None }
+        let slot = slots.get_mut(i) ?? return None
+        *slot = Some(type_at(p.h))
+        i = i +% 1
+    }
+    // SAFETY: the types are live in one context; LLVM copies the array.
+    let t = unsafe {
+        c.LLVMFunctionType(type_at(ret.h), slots.ptr, params.len.truncate(u32), 0)
+    }
+        ?? return None
+    Some(Type { ctx: ret.ctx, h: addr_of(c.LLVMOpaqueType, t) })
+}
+
+/// A function of a module: a free view of it.
+pub const Function = struct {
+    m: &Module,
+    h: usize,
+
+    /// Parameter `i` (`None` past the last).
+    pub fn param(self: Self, i: u32) ?Value {
+        // SAFETY: the function is live (its module is borrowed).
+        if i >= unsafe { c.LLVMCountParams(value_at(self.h)) } { return None }
+        // SAFETY: as above; `i` is in range.
+        let v = unsafe { c.LLVMGetParam(value_at(self.h), i) } ?? return None
+        Some(Value { m: self.m, h: addr_of(c.LLVMOpaqueValue, v) })
+    }
+
+    /// A new basic block at the end of the function.
+    pub fn append_block(self: Self, name: []u8) AllocError!?Block {
+        let n = c_string(self.m.ctx.alloc, name)?
+        // SAFETY: the function and its context are live; LLVM copies the
+        // name.
+        let b = unsafe {
+            c.LLVMAppendBasicBlockInContext(self.m.ctx.raw(), value_at(self.h), c_ptr(&n))
+        }
+        n.deinit()
+        match b {
+            .Some(r) => Ok(Some(Block { m: self.m, h: addr_of(c.LLVMOpaqueBasicBlock, r) })),
+            .None => Ok(None),
+        }
+    }
+}
+
+/// A value of a module (a parameter or an instruction): a free view of it.
+pub const Value = struct {
+    m: &Module,
+    h: usize,
+}
+
+/// A basic block of a module's function: a free view of the module.
+pub const Block = struct {
+    m: &Module,
+    h: usize,
+}
+
+// -- Builder --------------------------------------------------------------------------
+
+/// An LLVM IR builder: a linear view of its context.  It keeps no
+/// insertion point between calls: each instruction names the block it is
+/// appended to, so a builder never points into a disposed module.  (The
+/// self-hosted compiler writes IR text instead, D-474; the builder exists
+/// for tools and tests.)
+pub const Builder = linear struct {
+    ctx: &Context,
+    h: usize,
+
+    pub const DISPOSABLE: bool = true
+
+    /// A builder for `ctx`.
+    pub fn create(ctx: &Context) LlvmError!Builder {
+        // SAFETY: the context is live.
+        let b = unsafe { c.LLVMCreateBuilderInContext(ctx.raw()) }
+            ?? return Err(LlvmError.OutOfMemory)
+        Ok(Builder { ctx: ctx, h: addr_of(c.LLVMOpaqueBuilder, b) })
+    }
+
+    /// Appends `a + b` (two integers of one type, in `at`'s module) to
+    /// `at`; `None` for operands of other modules or types.
+    pub fn add(self: &mut Self, at: Block, a: Value, b: Value, name: []u8) AllocError!?Value {
+        if at.m.ctx.h != self.ctx.h or a.m.h != at.m.h or b.m.h != at.m.h { return Ok(None) }
+        // SAFETY: the values and the block are live (their module is
+        // borrowed); reading their types.
+        unsafe {
+            let ta = c.LLVMTypeOf(value_at(a.h)) ?? return Ok(None)
+            let tb = c.LLVMTypeOf(value_at(b.h)) ?? return Ok(None)
+            if addr_of(c.LLVMOpaqueType, ta) != addr_of(c.LLVMOpaqueType, tb) { return Ok(None) }
+            if c.LLVMGetTypeKind(ta) != c.LLVMIntegerTypeKind { return Ok(None) }
+        }
+        let n = c_string(self.ctx.alloc, name)?
+        // SAFETY: the builder, block and values are live and of one
+        // context; the insertion point is cleared after the instruction.
+        let r = unsafe {
+            c.LLVMPositionBuilderAtEnd(builder_at(self.h), block_at(at.h))
+            let v = c.LLVMBuildAdd(builder_at(self.h), value_at(a.h), value_at(b.h), c_ptr(&n))
+            c.LLVMClearInsertionPosition(builder_at(self.h))
+            v
+        }
+        n.deinit()
+        match r {
+            .Some(v) => Ok(Some(Value { m: at.m, h: addr_of(c.LLVMOpaqueValue, v) })),
+            .None => Ok(None),
+        }
+    }
+
+    /// Appends `ret v` to `at`; false (nothing appended) for a value of
+    /// another module.
+    pub fn ret(self: &mut Self, at: Block, v: Value) bool {
+        if at.m.ctx.h != self.ctx.h or v.m.h != at.m.h { return false }
+        // SAFETY: as in `add`.
+        unsafe {
+            c.LLVMPositionBuilderAtEnd(builder_at(self.h), block_at(at.h))
+            _ = c.LLVMBuildRet(builder_at(self.h), value_at(v.h))
+            c.LLVMClearInsertionPosition(builder_at(self.h))
+        }
+        true
+    }
+
+    /// Disposes the builder.
+    pub fn deinit(self: Self) void {
+        let Builder { ctx: _, h } = self
+        // SAFETY: the builder is live and disposed once.
+        unsafe { c.LLVMDisposeBuilder(builder_at(h)) }
+    }
+}

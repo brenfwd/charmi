@@ -699,7 +699,7 @@ extern "c" {
 | `std.json` | parse/serialize via comptime reflection |
 | `std.process` | `exit`, `abort` (unsafe), spawn child processes, env |
 | `std.testing` | `test "name" { ... }` blocks (top-level item), `test "t" (env: Env)` / `test "t" (alloc: Allocator)`, `expect_eq` returning errors (tests are `!void`), an automatic per-test leak check |
-| `std.llvm` | (Roadmap phase 8) bindings to the LLVM-C API for the self-hosted compiler |
+| `std.llvm` | the LLVM-C API for the self-hosted compiler (phase 8): `init` (once per process); `std.llvm.ir` (linear `Context`, `MemoryBuffer`, `Module`, `Builder`; `parse_ir`), `std.llvm.target` (linear `TargetMachine`, `emit` with frame sizes, host CPU), `std.llvm.passes` (charmi0's pipelines); no `@link`: linked with `tools/llvm_config.py`'s words (decisions D-470..D-479) |
 
 ### 7.6 Packages, directories and imports
 

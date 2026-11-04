@@ -4450,13 +4450,16 @@ def optimize(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opt_level: object,
     instruction and so its line-table row, decisions D-099);
     -O1/-O2/-O3: LLVM's default per-module pipeline at that speed level;
     -Os: the -O2 pipeline on ``optsize`` functions with a smaller inlining
-    threshold and no loop unrolling/vectorization (decisions D-029)."""
+    threshold and no loop unrolling or SLP vectorization (decisions D-029,
+    D-477)."""
     level = speed_level(opt_level)
     pto = llvm.create_pipeline_tuning_options(speed_level=level)
     if is_size_opt(opt_level):
+        # The loop vectorizer stays on: LLVM-C's `default<O2>` pipeline text,
+        # all the self-hosted compiler can run, forces it on (phase 8a,
+        # decisions D-477; amends D-029).
         pto.inlining_threshold = 75
         pto.loop_unrolling = False
-        pto.loop_vectorization = False
         pto.slp_vectorization = False
     pb = llvm.create_pass_builder(tm, pto)
     if level == 0:

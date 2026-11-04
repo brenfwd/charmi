@@ -29,8 +29,14 @@ class StdTestPolicyTests(unittest.TestCase):
             for item in module.items:
                 if isinstance(item, ast.TestDecl):
                     count += 1
+            rel = os.path.relpath(path, std)
+            # std.llvm's tests are the package tests/llvm: they need LLVM,
+            # which `charmi0 test std` never links (phase 8a, D-473).
+            if rel == "llvm.charmi" or rel.startswith("llvm" + os.sep):
+                self.assertEqual(count, 0, rel)
+                continue
             if count == 0:
-                missing.append(os.path.relpath(path, std))
+                missing.append(rel)
         self.assertEqual(missing, [], "std modules without `test` blocks (decisions D-217): " + ", ".join(missing))
 
 

@@ -3919,6 +3919,36 @@ std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
   an -O2 IR check), `zero` is the `crypto.secure_zero` intrinsic
   (`sema.RUNTIME_INTRINSICS`, codegen above).
 
+### std.llvm: the LLVM-C API for the self-hosted compiler (phase 8a, D-470..D-480)
+
+* **Modules.**  `std.llvm` (std/llvm.charmi: `init`, `set_fatal_hook`; `pub import`s the three below) and the
+  package std/llvm/: `std.llvm.c` (raw bindings, generated, `pub(package)`), `std.llvm.heavy` (hand-declared
+  calls with `@stack_hint(2097152)`, D-476), `std.llvm.ir` (`Context`, `MemoryBuffer`, `Module`, `Builder`, the
+  free views `Type` / `Function` / `Value` / `Block`, `parse_ir`, `LlvmError`), `std.llvm.target`
+  (`TargetMachine`, `OptLevel`, `emit` -> `Emitted`, `host_cpu`, `default_triple`) and `std.llvm.passes`
+  (`PassBuilderOptions`, `pipeline`, `run`, `run_passes`).
+* **Ownership and disposers.**  Every owner is linear, `DISPOSABLE`, released by `deinit`; `Module` and `Builder`
+  are linear views of `&Context`.  Handles are stored as `usize` addresses (D-371, D-474).  LLVM strings are copied
+  into `str.String` and freed at once with their own disposer (`LLVMDisposeMessage`, `LLVMDisposeErrorMessage`,
+  `LLVMDisposeMemoryBuffer`; the table at the top of ir.charmi).  Error text goes to the caller's `&mut String`,
+  except `parse_ir`'s, which the context keeps (`take_message`).
+* **The handler.**  Each context's boxed `Sink` receives LLVM's diagnostics (`diag_handler`, a C entry) as raw
+  records in a buffer of C's `realloc` (no `Allocator` is called from the C entry, so no program allocator counts
+  toward its 64 KiB, D-480); `target.emit` drains it with the context's allocator: remarks dropped, frame-size
+  warnings into `frames` (`ir.frame_report` = charmi0's FRAME_SIZE_RE), the rest as lines (D-475).
+* **No crash from safe code** (D-480).  `emit` and `run_passes` verify the module first (`VerifyFailed`), since
+  LLVM's code generator and passes assume valid IR; `Module.set_data_layout` checks the string with LLVM's IR
+  parser (`target datalayout = "..."` in a scratch module) before `LLVMSetDataLayout`, which aborts on a bad one;
+  `MemoryBuffer` hands out no view of its bytes (`to_list` copies).  LLVM's fatal-error path ends the process
+  with `abort()` (SIGABRT), after the hook.
+* **init.**  Once per process under std.heap's `llvm_init_words` lock: X86 + AArch64 initializers, the options
+  `-no-x86-call-frame-opt -vectorize-slp=false`, the default fatal handler (D-472, D-477).
+* **Linking.**  No `@link`: `tools/llvm_config.py --link static|dynamic` prints the `--link-arg=` words (D-473).
+  `charmi0 test std` leaves std.llvm out (`testrun.without_std_llvm`); its tests are the package tests/llvm and
+  tests/unit/test_std_llvm.py, run by ci.sh's `llvm` stage (tools/ci_llvm.sh, D-479).
+* **Regeneration.**  `tools/gen_std_llvm.sh [OUT]` rewrites std/llvm/c.charmi from std/llvm/llvm_c.h and the pinned
+  LLVM's headers; `RegenTests` fails when the file is stale.
+
 ### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
 
 std/target.charmi (`arch`, `os`, `cpu`, `has_feature`, ...), std/arch.charmi
