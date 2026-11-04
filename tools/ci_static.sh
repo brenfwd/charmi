@@ -1,7 +1,8 @@
 #!/bin/sh
 # ci.sh's `static` stage (phase 7d, decisions D-453): static executables
-# against LLVM-libc.  The LLVM-libc build (tools/llvm_libc_build.py, about 100 s
-# and 5.9 GB peak for both architectures, NOT part of the default run) fills the
+# against LLVM-libc.  The LLVM-libc build (tools/llvm_libc_build.py with the
+# patch series tools/llvm-libc-patches, D-456; about 100 s at -j16 and 5.9 GB
+# peak for both architectures, NOT part of the default run) fills the
 # cache; with it this stage runs tests/unit/test_static.py's RealLibcTests
 # (hello, threads, fibers, sockets, name resolution, spawn, files, epoll and
 # deep recursion on x86-64 and, under qemu, AArch64; each checked to be a real

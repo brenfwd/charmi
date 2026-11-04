@@ -38,9 +38,8 @@ import subprocess
 from . import inputs
 
 RUNTIME_SYMBOLS = (
-    "getauxval", "pthread_attr_destroy", "pthread_attr_getstack", "pthread_attr_init",
-    "pthread_attr_setstacksize", "pthread_create", "pthread_getattr_np", "pthread_get_stackaddr_np",
-    "pthread_get_stacksize_np", "pthread_join", "pthread_self", "signal", "write",
+    "getauxval", "mmap", "mprotect", "munmap", "pthread_attr_destroy", "pthread_attr_init",
+    "pthread_attr_setstack", "pthread_create", "pthread_join", "signal", "write",
 )
 
 LIBCALL_SYMBOLS = (

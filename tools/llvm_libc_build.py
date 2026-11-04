@@ -4,6 +4,7 @@ decisions D-448; docs/checklists/phase7d-static-llvm-libc.md item 1).
 
     uv run python tools/llvm_libc_build.py [--arch x86_64|aarch64|all]
                                            [--jobs N] [--cache DIR] [--keep-build]
+                                           [--source DIR]
 
 The compiler never runs this, nor does any test without the cache: only
 `./ci.sh`'s `static` stage and a developer do.  It needs the network once (the
@@ -20,8 +21,10 @@ tree (D-455):
     cmake -G Ninja -S llvm-project/runtimes -B BUILD/builtins
         -DLLVM_ENABLE_RUNTIMES=compiler-rt ...  (the builtins, against the libc's headers)
 
-with no host C library header in either, and installs the result into the
-cache entry ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``::
+with no host C library header in either, from the pristine tree with the patch
+series tools/llvm-libc-patches/*.patch applied (``git apply``, in name order, a
+copy at ``<cache>/src/x-patched-<hash>/``; the patches are in the recipe hash;
+D-456), and installs the result into the cache entry ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``::
 
     lib/libc.a  lib/libm.a  lib/crt1.o crti.o crtn.o
     lib/libclang_rt.builtins-<arch>.a   include/ (with the kernel headers)   VERSION   COMPLETE
@@ -31,8 +34,10 @@ The cache is ``$CHARMI0_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmi0/
 llvm-libc``, else ``~/.cache/charmi0/llvm-libc``.  ``--jobs`` defaults to
 ``$CHARMI_CI_JOBS`` (else the CPU count); run it in CLAUDE.md's memory-capped
 scope.  Build time, peak memory and the coverage of each architecture are
-recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB); ``tools/llvm_libc_probe.py
---archive ENTRY`` prints the coverage.
+recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
+97 s at -j6 on a busy host, plus 150 s to extract and patch once); ``tools/llvm_libc_probe.py --archive ENTRY``
+prints the coverage.  ``--source DIR`` builds a developer's patched tree incrementally into
+``<cache>/<version>-<arch>-dev`` (tools/llvm-libc-patches/README.md).
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +67,10 @@ SRC_PREFIX = "llvm-project-" + LLVM_VERSION + ".src/"
 SRC_DIRS = ("libc", "compiler-rt", "runtimes", "cmake", "third-party", "llvm/cmake", "llvm/utils", "llvm/include",
             "llvm/lib/Testing")
 SRC_FILES = ("llvm/CMakeLists.txt", "LICENSE.TXT")
+
+# The patches that fill LLVM-libc's gaps (D-456; tools/llvm-libc-patches/
+# README.md), applied in name order after extraction.
+PATCH_DIR = os.path.join(HERE, "llvm-libc-patches")
 
 TRIPLE = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
 
@@ -154,9 +164,30 @@ def kernel_headers(arch: str, dest: str) -> None:
     shutil.copytree(os.path.join(base, ZIG_ASM_DIR[arch], "asm"), os.path.join(dest, "asm"), dirs_exist_ok=True)
 
 
+def patch_files() -> list[str]:
+    """The patch series (``tools/llvm-libc-patches/NNNN-*.patch``), in the
+    order they are applied (D-456)."""
+    try:
+        names = sorted(n for n in os.listdir(PATCH_DIR) if n.endswith(".patch"))
+    except OSError:
+        return []
+    return [os.path.join(PATCH_DIR, n) for n in names]
+
+
+def patches_hash() -> str:
+    """The hash of the patch series: each file's name and contents."""
+    h = hashlib.sha256()
+    for path in patch_files():
+        h.update(os.path.basename(path).encode("utf-8") + b"\n")
+        with open(path, "rb") as f:
+            h.update(hashlib.sha256(f.read()).hexdigest().encode("ascii") + b"\n")
+    return h.hexdigest()[:12]
+
+
 def recipe_hash(arch: str) -> str:
     text = LLVM_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + "\n" + "\n".join(CMAKE_FLAGS) + "\n"
     text += "kernel headers: zig " + zig_lib_dir()[1] + "\n" + LIBC_CFLAGS + "\n" + BUILTINS_CFLAGS + "\n"
+    text += "patches: " + patches_hash() + "\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
@@ -218,6 +249,55 @@ def fetch_source(cache: str) -> str:
     return root
 
 
+def patched_paths(patch: str) -> list[str]:
+    """The files a git-format patch changes or creates (``diff --git a/X b/X``)."""
+    out: list[str] = []
+    with open(patch, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"^diff --git a/(\S+) b/(\S+)$", line.rstrip("\n"))
+            if m is not None and m.group(2) not in out:
+                out.append(m.group(2))
+    return out
+
+
+def apply_patches(root: str) -> None:
+    """Applies the patch series to the source tree at ``root`` in order
+    (``git apply``, which works outside a repository); refuses to go on when
+    one does not apply cleanly."""
+    git = shutil.which("git")
+    if git is None:
+        sys.exit("llvm_libc_build: git not found (it applies tools/llvm-libc-patches)")
+    for patch in patch_files():
+        name = os.path.basename(patch)
+        r = subprocess.run([git, "apply", "--check", "-p1", patch], cwd=root, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit("llvm_libc_build: " + name + " does not apply to llvm-project " + LLVM_VERSION + ":\n"
+                     + r.stderr + "refusing to build")
+        subprocess.run([git, "apply", "-p1", patch], cwd=root, check=True)
+        sys.stderr.write("llvm_libc_build: applied " + name + "\n")
+
+
+def patched_source(cache: str) -> str:
+    """The pristine source tree with the patch series applied: a copy at
+    ``<cache>/src/x-patched-<patches hash>/`` (the pristine tree stays as
+    extracted, for other recipes)."""
+    pristine = fetch_source(cache)
+    if len(patch_files()) == 0:
+        return pristine
+    out = os.path.join(cache, "src", "x-patched-" + patches_hash())
+    root = os.path.join(out, SRC_PREFIX.rstrip("/"))
+    marker = os.path.join(out, ".patched")
+    if os.path.isfile(marker):
+        return root
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    shutil.copytree(pristine, root, symlinks=True)
+    apply_patches(root)
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("\n".join(os.path.basename(p) for p in patch_files()) + "\n")
+    return root
+
+
 def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
     sys.stderr.write("+ " + " ".join(cmd) + "\n")
     subprocess.run(cmd, env=env, check=True)
@@ -263,18 +343,29 @@ def find_include(base: str) -> str:
     sys.exit("llvm_libc_build: the build produced no include directory with stdio.h below " + base)
 
 
-def build(arch: str, cache: str, jobs: int, keep: bool) -> str:
-    entry = os.path.join(cache, entry_name(arch))
-    if os.path.isfile(os.path.join(entry, "COMPLETE")) and staticlink.check_dir(entry, arch) == "":
-        sys.stderr.write("llvm_libc_build: " + entry + " is complete\n")
-        return entry
-    src = fetch_source(cache)
-    build_dir = entry + ".build"
-    shutil.rmtree(build_dir, ignore_errors=True)
-    shutil.rmtree(entry, ignore_errors=True)
-    os.makedirs(build_dir)
+def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = None) -> str:
+    if source is not None:
+        # A developer's tree (`--source`): an incremental build into the
+        # entry `<version>-<arch>-dev`, its build directory kept.
+        entry = os.path.join(cache, LLVM_VERSION + "-" + arch + "-dev")
+        src = source
+        build_dir = entry + ".build"
+        shutil.rmtree(entry, ignore_errors=True)
+        os.makedirs(build_dir, exist_ok=True)
+        keep = True
+    else:
+        entry = os.path.join(cache, entry_name(arch))
+        if os.path.isfile(os.path.join(entry, "COMPLETE")) and staticlink.check_dir(entry, arch) == "":
+            sys.stderr.write("llvm_libc_build: " + entry + " is complete\n")
+            return entry
+        src = patched_source(cache)
+        build_dir = entry + ".build"
+        shutil.rmtree(build_dir, ignore_errors=True)
+        shutil.rmtree(entry, ignore_errors=True)
+        os.makedirs(build_dir)
     triple = TRIPLE[arch]
     kernel = os.path.join(build_dir, "kernel-headers")
+    shutil.rmtree(kernel, ignore_errors=True)
     kernel_headers(arch, kernel)
     env = linker_env(build_dir, triple)
     base = [tool("cmake"), "-G", "Ninja", "-S", os.path.join(src, "runtimes"),
@@ -315,7 +406,9 @@ def build(arch: str, cache: str, jobs: int, keep: bool) -> str:
     shutil.copy2(find_one(build_dir, staticlink.builtins_name(arch)), os.path.join(lib, staticlink.builtins_name(arch)))
     shutil.copytree(include, os.path.join(entry, "include"), dirs_exist_ok=True)
     with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
-        f.write("LLVM-libc " + LLVM_VERSION + " (" + arch + ", full build, recipe " + recipe_hash(arch) + ")\n")
+        recipe = "development tree " + src if source is not None else "recipe " + recipe_hash(arch)
+        patches = ", ".join(os.path.basename(p) for p in patch_files()) or "none"
+        f.write("LLVM-libc " + LLVM_VERSION + " (" + arch + ", full build, " + recipe + ")\npatches: " + patches + "\n")
     why = staticlink.check_dir(entry, arch)
     if why != "":
         sys.exit("llvm_libc_build: the install is incomplete: " + why)
@@ -330,6 +423,7 @@ def main(argv: list[str]) -> int:
     arches = ["x86_64", "aarch64"]
     jobs = int(os.environ.get("CHARMI_CI_JOBS", "") or (os.cpu_count() or 4))
     keep = False
+    source: str | None = None
     cache = staticlink.cache_root()
     i = 0
     while i < len(argv):
@@ -345,6 +439,9 @@ def main(argv: list[str]) -> int:
             i += 1
         elif a == "--keep-build":
             keep = True
+        elif a == "--source" and i + 1 < len(argv):
+            source = os.path.abspath(argv[i + 1])
+            i += 1
         else:
             sys.stderr.write(__doc__ or "")
             return 2
@@ -355,7 +452,7 @@ def main(argv: list[str]) -> int:
             return 2
     os.makedirs(cache, exist_ok=True)
     for arch in arches:
-        entry = build(arch, cache, jobs, keep)
+        entry = build(arch, cache, jobs, keep, source)
         sys.stdout.write(entry + "\n")
     return 0
 

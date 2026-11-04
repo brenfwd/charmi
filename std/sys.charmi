@@ -21,10 +21,9 @@
 // std.heap, which needs only the pages, does not import std.io.
 
 import std.mem
-import std.sys.cnet
+import std.sys.errno_slot
 import std.sys.linux
 import std.sys.macos
-import std.sys.raw
 import std.target
 import std.testing
 
@@ -69,6 +68,10 @@ pub(package) extern "c" {
     @stack_hint(16384)
     fn ftruncate(fd: i32, len: i64) i32
     @stack_hint(16384)
+    fn stat(path: *u8, buf: *mut u8) i32
+    @stack_hint(16384)
+    fn fstat(fd: i32, buf: *mut u8) i32
+    @stack_hint(16384)
     fn mkdir(path: *u8, mode: u32) i32
     @stack_hint(16384)
     fn rmdir(path: *u8) i32
@@ -91,8 +94,6 @@ pub(package) extern "c" {
     fn posix_spawn_file_actions_adddup2(fa: *mut u8, fd: i32, newfd: i32) i32
     @stack_hint(16384)
     fn posix_spawn_file_actions_addopen(fa: *mut u8, fd: i32, path: *u8, flags: i32, mode: u32) i32
-    @stack_hint(16384)
-    fn posix_spawn_file_actions_addchdir_np(fa: *mut u8, path: *u8) i32
     @stack_hint(16384)
     fn posix_spawnattr_init(attr: *mut u8) i32
     @stack_hint(16384)
@@ -123,6 +124,28 @@ pub(package) extern "c" {
     // addrinfo` are passed as byte pointers; std.net builds and reads them.
     @stack_hint(16384)
     fn bind(fd: i32, addr: *u8, len: u32) i32
+    @stack_hint(16384)
+    fn listen(fd: i32, backlog: i32) i32
+    @stack_hint(2048)
+    fn connect(fd: i32, addr: *u8, len: u32) i32
+    @stack_hint(2048)
+    fn shutdown(fd: i32, how: i32) i32
+    @stack_hint(2048)
+    fn send(fd: i32, buf: *u8, n: usize, flags: i32) isize
+    @stack_hint(2048)
+    fn recv(fd: i32, buf: *mut u8, n: usize, flags: i32) isize
+    @stack_hint(16384)
+    fn sendto(fd: i32, buf: *u8, n: usize, flags: i32, addr: *u8, len: u32) isize
+    @stack_hint(16384)
+    fn recvfrom(fd: i32, buf: *mut u8, n: usize, flags: i32, addr: *mut u8, len: *mut u32) isize
+    @stack_hint(2048)
+    fn setsockopt(fd: i32, level: i32, name: i32, val: *u8, len: u32) i32
+    @stack_hint(2048)
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) i32
+    @stack_hint(2048)
+    fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) i32
+    @stack_hint(2048)
+    fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) i32
     @stack_hint(2048)
     fn fcntl(fd: i32, cmd: i32, ...) i32
     @stack_hint(16384)
@@ -147,135 +170,65 @@ pub(package) extern "c" {
     @stack_hint(16384)
     fn pthread_attr_destroy(attr: *mut u8) i32
     @stack_hint(16384)
-    fn pthread_attr_setstacksize(attr: *mut u8, size: usize) i32
-    @stack_hint(16384)
-    fn pthread_attr_setguardsize(attr: *mut u8, size: usize) i32
+    fn pthread_attr_setstack(attr: *mut u8, stack: *mut u8, size: usize) i32
     @stack_hint(16384)
     fn sysconf(name: i32) i64
     @stack_hint(2048)
     fn sched_yield() i32
 }
 
-// -- sockets: the C library's calls, or raw system calls in a static build ------
-
-/// `connect` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `connect`'s contract
-pub(package) unsafe fn connect(fd: i32, addr: *u8, len: u32) i32 {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.connect(fd, addr, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.connect(fd, addr, len) }
+// The POSIX mutexes and condition variables of the parking lot below (D-458):
+// small C functions without I/O, so 2048 bytes each, as the other calls a
+// fiber makes (D-393); a fiber may be the first to park.
+extern "c" {
+    @stack_hint(2048)
+    fn pthread_mutex_init(m: *mut u8, attr: ?*u8) i32
+    @stack_hint(2048)
+    fn pthread_mutex_lock(m: *mut u8) i32
+    @stack_hint(2048)
+    fn pthread_mutex_unlock(m: *mut u8) i32
+    @stack_hint(2048)
+    fn pthread_condattr_init(attr: *mut u8) i32
+    @stack_hint(2048)
+    fn pthread_condattr_setclock(attr: *mut u8, clock: i32) i32
+    @stack_hint(2048)
+    fn pthread_condattr_destroy(attr: *mut u8) i32
+    @stack_hint(2048)
+    fn pthread_cond_init(c: *mut u8, attr: ?*u8) i32
+    @stack_hint(2048)
+    fn pthread_cond_wait(c: *mut u8, m: *mut u8) i32
+    @stack_hint(2048)
+    fn pthread_cond_timedwait(c: *mut u8, m: *mut u8, deadline: *i64) i32
+    @stack_hint(2048)
+    fn pthread_cond_broadcast(c: *mut u8) i32
 }
 
-/// `listen` (std.sys.cnet or std.sys.raw).
-pub(package) fn listen(fd: i32, backlog: i32) i32 {
-    comptime if target.is_static() { return raw.listen(fd, backlog) }
-    // SAFETY: `listen` takes no pointers.
-    unsafe { cnet.listen(fd, backlog) }
-}
+// What the target's C headers declare (decisions D-458; the compiler reads
+// them, charmi0/cheaders.py).  `posix_spawn_file_actions_addchdir` is the
+// POSIX.1-2024 file action when <spawn.h> declares it, else the
+// `posix_spawn_file_actions_addchdir_np` of glibc, musl and macOS: the
+// compiler lowers the call to whichever the headers have.
+// SAFETY: `fa` is an initialized `posix_spawn_file_actions_t`, `path` a
+// NUL-terminated string
+@intrinsic("sys.spawn_addchdir")
+pub(package) unsafe fn posix_spawn_file_actions_addchdir(fa: *mut u8, path: *u8) i32
 
-/// `shutdown` (std.sys.cnet or std.sys.raw).
-pub(package) fn shutdown(fd: i32, how: i32) i32 {
-    comptime if target.is_static() { return raw.shutdown(fd, how) }
-    // SAFETY: `shutdown` takes no pointers.
-    unsafe { cnet.shutdown(fd, how) }
-}
+// The target's `struct stat` and pthread sizes, as words: the offsets of
+// `st_mode`, `st_size`, `st_mtim.tv_sec` and `st_mtim.tv_nsec` (macOS:
+// `st_mtimespec`), then the sizes of `pthread_mutex_t` and `pthread_cond_t`
+// (charmi0/codegen.py C_LAYOUT_FIELDS; the compiler checks they fit std's
+// buffers).
+@intrinsic("sys.c_layout")
+fn c_layout() *usize
 
-/// `send` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `send`'s contract
-pub(package) unsafe fn send(fd: i32, buf: *u8, n: usize, flags: i32) isize {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.send(fd, buf, n, flags) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.send(fd, buf, n, flags) }
-}
+// The address of std's zero-initialized process-lifetime state (std.heap's
+// allocator in the first 1024 bytes, then the parking lot).
+@intrinsic("heap.process_state")
+fn process_state() *mut u8
 
-/// `recv` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `recv`'s contract
-pub(package) unsafe fn recv(fd: i32, buf: *mut u8, n: usize, flags: i32) isize {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.recv(fd, buf, n, flags) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.recv(fd, buf, n, flags) }
-}
-
-/// `sendto` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `sendto`'s contract
-pub(package) unsafe fn sendto(fd: i32, buf: *u8, n: usize, flags: i32, addr: *u8, len: u32) isize {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.sendto(fd, buf, n, flags, addr, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.sendto(fd, buf, n, flags, addr, len) }
-}
-
-/// `recvfrom` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `recvfrom`'s contract
-pub(package) unsafe fn recvfrom(
-    fd: i32,
-    buf: *mut u8,
-    n: usize,
-    flags: i32,
-    addr: *mut u8,
-    len: *mut u32,
-) isize {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.recvfrom(fd, buf, n, flags, addr, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.recvfrom(fd, buf, n, flags, addr, len) }
-}
-
-/// `setsockopt` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `setsockopt`'s contract
-pub(package) unsafe fn setsockopt(fd: i32, level: i32, name: i32, val: *u8, len: u32) i32 {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.setsockopt(fd, level, name, val, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.setsockopt(fd, level, name, val, len) }
-}
-
-/// `getsockopt` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `getsockopt`'s contract
-pub(package) unsafe fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) i32 {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.getsockopt(fd, level, name, val, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.getsockopt(fd, level, name, val, len) }
-}
-
-/// `getsockname` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `getsockname`'s contract
-pub(package) unsafe fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) i32 {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.getsockname(fd, addr, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.getsockname(fd, addr, len) }
-}
-
-/// `getpeername` (std.sys.cnet or std.sys.raw).
-// SAFETY: the pointers satisfy `getpeername`'s contract
-pub(package) unsafe fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) i32 {
-    comptime if target.is_static() {
-        // SAFETY: the caller's guarantee.
-        return unsafe { raw.getpeername(fd, addr, len) }
-    }
-    // SAFETY: the caller's guarantee.
-    unsafe { cnet.getpeername(fd, addr, len) }
+fn layout_word(k: usize) usize {
+    // SAFETY: `c_layout` points to six words.
+    unsafe { c_layout().add(k).read() }
 }
 
 // -- atomics and futexes (phase 6d, decisions D-354, D-356) ---------------------
@@ -356,8 +309,9 @@ pub(package) const SC_THREAD_STACK_MIN: i32 = match target.os {
 }
 
 // The one wait / wake pair every blocking std.sync type and std.heap's
-// process lock use (decisions D-356): a Linux futex, or macOS's address
-// waits (std.sys.macos, D-384).
+// process lock use (decisions D-356): on Linux the POSIX parking lot below
+// (D-458: no raw system call), on macOS its address waits (std.sys.macos,
+// D-384).
 
 /// Sleeps while the `u32` at `w` holds `expected`, for at most `timeout_ns`
 /// nanoseconds when it is not negative; false when the time ran out.  A
@@ -368,24 +322,187 @@ pub(package) unsafe fn futex_wait(w: *mut u32, expected: u32, timeout_ns: i64) b
     unsafe {
         match target.os {
             .Macos => macos.futex_wait(w, expected, timeout_ns),
-            .Linux => linux.futex_wait(w, expected, timeout_ns),
-            .Windows => linux.futex_wait(w, expected, timeout_ns),
+            .Linux => park_wait(w, expected, timeout_ns),
+            .Windows => park_wait(w, expected, timeout_ns),
         }
     }
 }
 
 /// Wakes at most `n` threads waiting on the `u32` at `w` (on macOS: one,
-/// or every waiter when `n > 1`).
+/// or every waiter when `n > 1`; on Linux every waiter, which re-checks).
 // SAFETY: `w` is a valid, aligned `u32`
 pub(package) unsafe fn futex_wake(w: *mut u32, n: i32) void {
     // SAFETY: the caller's guarantee, passed on.
     unsafe {
         match target.os {
             .Macos => macos.futex_wake(w, n),
-            .Linux => linux.futex_wake(w, n),
-            .Windows => linux.futex_wake(w, n),
+            .Linux => park_wake(w),
+            .Windows => park_wake(w),
         }
     }
+}
+
+// -- the parking lot (decisions D-458) -------------------------------------------
+//
+// `futex_wait` / `futex_wake` over POSIX mutexes and condition variables, so
+// std needs no raw system call: PARK_BUCKETS buckets of a `pthread_mutex_t`
+// (at 0) and a `pthread_cond_t` on the monotonic clock (at PARK_HALF), in
+// the process state from byte PARK_AT; an address hashes to its bucket.  A
+// waiter locks the bucket's mutex, re-reads the word and sleeps on the
+// condition only if it still holds `expected`; a waker changes the word
+// first, then locks the same mutex and broadcasts, so no wake-up is lost
+// (the waiter either sees the new value or is already asleep).  Several
+// words may share a bucket: a broadcast wakes their waiters too, which
+// re-check, as after any spurious wake-up.  The buckets are made with
+// `pthread_mutex_init` / `pthread_cond_init` on first use (no C library's
+// static initializer is assumed); the compiler checks the target's types
+// fit PARK_HALF bytes (charmi0/cheaders.py).
+const PARK_AT: usize = 1024
+const PARK_BUCKETS: usize = 64
+const PARK_HALF: usize = 64
+const PARK_STATE_AT: usize = PARK_AT + PARK_BUCKETS * PARK_HALF * 2
+
+fn park_state() *mut u32 {
+    comptime if PARK_STATE_AT + 4 > 16384 {
+        @compile_error("the parking lot does not fit heap.process_state")
+    }
+    // SAFETY: PARK_STATE_AT is inside the 16 KiB, 16-aligned global and a
+    // multiple of 4.
+    unsafe { @bit_cast(*mut u32, process_state().add(PARK_STATE_AT)) }
+}
+
+fn park_bucket(w: *mut u32) *mut u8 {
+    // SAFETY: reading a pointer's bits is defined.
+    let a = unsafe { @bit_cast(usize, w) }
+    let h = ((a >> 2) *% 0x9E3779B97F4A7C15) >> 58
+    // SAFETY: `h < PARK_BUCKETS`, so the bucket is inside the global.
+    unsafe { process_state().add(PARK_AT + h * PARK_HALF * 2) }
+}
+
+// Makes the buckets once: 0 not made, 1 being made, 2 ready.  The use of
+// `sys.c_layout` makes the compiler read the target's pthread sizes, and
+// check they fit PARK_HALF, for every program that can park (D013
+// otherwise).
+fn park_ready() void {
+    let st = park_state()
+    // SAFETY: `st` is the parking lot's own state word.
+    unsafe {
+        if atomic_load(u32, st, ACQUIRE) == 2 { return }
+        let _ = layout_word(4).max(layout_word(5))
+        if atomic_cmpxchg(u32, st, 0, 1, ACQUIRE, ACQUIRE) == 0 {
+            var attr: [8]u64 = [0u64] ** 8
+            let ap = @bit_cast(*mut u8, &mut attr as *mut [8]u64)
+            let have_attr = pthread_condattr_init(ap) == 0
+            if have_attr { let _ = pthread_condattr_setclock(ap, CLOCK_MONOTONIC) }
+            var i: usize = 0
+            while i < PARK_BUCKETS {
+                let b = process_state().add(PARK_AT + i * PARK_HALF * 2)
+                let _ = pthread_mutex_init(b, null)
+                if have_attr {
+                    let _ = pthread_cond_init(b.add(PARK_HALF), Some(@bit_cast(*u8, ap)))
+                } else {
+                    let _ = pthread_cond_init(b.add(PARK_HALF), null)
+                }
+                i += 1
+            }
+            if have_attr { let _ = pthread_condattr_destroy(ap) }
+            atomic_store(u32, st, 2, RELEASE)
+            return
+        }
+        while atomic_load(u32, st, ACQUIRE) != 2 { yield_now() }
+    }
+}
+
+// SAFETY: `w` is a valid, aligned `u32` other threads change atomically
+unsafe fn park_wait(w: *mut u32, expected: u32, timeout_ns: i64) bool {
+    park_ready()
+    let b = park_bucket(w)
+    var deadline: [2]i64 = [0, 0]
+    if timeout_ns >= 0 {
+        // SAFETY: `deadline` is a writable `struct timespec`.
+        let _ = unsafe {
+            clock_gettime(CLOCK_MONOTONIC, @bit_cast(*mut i64, &mut deadline as *mut [2]i64))
+        }
+        let ns = deadline[1].saturating_add(timeout_ns % 1000000000)
+        deadline[0] = deadline[0]
+            .saturating_add(timeout_ns / 1000000000)
+            .saturating_add(ns / 1000000000)
+        deadline[1] = ns % 1000000000
+    }
+    var timed_out = false
+    // SAFETY: the bucket's mutex and condition were made by `park_ready`;
+    // `w` is the caller's valid word; `deadline` a valid timespec.
+    unsafe {
+        let _ = pthread_mutex_lock(b)
+        if atomic_load(u32, w, SEQ_CST) == expected {
+            if timeout_ns < 0 {
+                let _ = pthread_cond_wait(b.add(PARK_HALF), b)
+            } else {
+                let dp = @bit_cast(*i64, &deadline as *[2]i64)
+                timed_out = pthread_cond_timedwait(b.add(PARK_HALF), b, dp) == ETIMEDOUT
+            }
+        }
+        let _ = pthread_mutex_unlock(b)
+    }
+    not timed_out
+}
+
+// SAFETY: `w` is a valid, aligned `u32`
+unsafe fn park_wake(w: *mut u32) void {
+    park_ready()
+    let b = park_bucket(w)
+    // SAFETY: as in `park_wait`.
+    unsafe {
+        let _ = pthread_mutex_lock(b)
+        let _ = pthread_cond_broadcast(b.add(PARK_HALF))
+        let _ = pthread_mutex_unlock(b)
+    }
+}
+
+// -- the descriptor lock (decisions D-384, D-458) ---------------------------------
+//
+// std makes every descriptor close-on-exec.  Where that takes two calls
+// (macOS: `pipe`, `socket` or `accept`, then `fcntl(FD_CLOEXEC)`) both run
+// under this lock word, at byte 1020 of the process state, and a spawn holds
+// it around `posix_spawnp`, so no child inherits a descriptor that is not
+// close-on-exec yet.  Linux makes them close-on-exec atomically and never
+// takes it.
+fn fd_lock() *mut u32 {
+    // SAFETY: byte 1020 of the 16-aligned process state is 4-aligned, and
+    // std.heap's state stops at 1016 (it checks).
+    unsafe { @bit_cast(*mut u32, process_state().add(1020)) }
+}
+
+fn fd_lock_take() bool {
+    let serial = target.is_macos()
+    // SAFETY: the descriptor lock is a lock word used only here.
+    if serial { unsafe { lock_word(fd_lock()) } }
+    serial
+}
+
+fn fd_lock_give(taken: bool) void {
+    if not taken { return }
+    let e = errno()
+    // SAFETY: this thread took the lock in `fd_lock_take`.
+    unsafe { unlock_word(fd_lock()) }
+    set_errno(e)
+}
+
+/// `posix_spawnp` under the descriptor lock; 0 or an error number.
+// SAFETY: as for `posix_spawnp`
+pub(package) unsafe fn spawnp_locked(
+    pid: *mut i32,
+    file: *u8,
+    actions: *u8,
+    attr: *u8,
+    argv: *u8,
+    envp: *u8,
+) i32 {
+    let taken = fd_lock_take()
+    // SAFETY: the caller's guarantee, passed on.
+    let r = unsafe { posix_spawnp(pid, file, actions, attr, argv, envp) }
+    fd_lock_give(taken)
+    r
 }
 
 /// Gives the processor to another thread (`sched_yield`).
@@ -482,33 +599,14 @@ pub(package) const SEEK_SET: i32 = 0
 pub(package) const SEEK_CUR: i32 = 1
 pub(package) const SEEK_END: i32 = 2
 
-// The metadata buffer `stat_raw` fills (`struct statx` on Linux, `struct
-// stat` on macOS) and its field offsets.
-pub(package) const STAT_BUF_SIZE: usize = match target.os {
-    .Macos => macos.STAT_BUF_SIZE,
-    .Linux => linux.STAT_BUF_SIZE,
-    .Windows => linux.STAT_BUF_SIZE,
-}
-pub(package) const STAT_MODE_AT: usize = match target.os {
-    .Macos => macos.STAT_MODE_AT,
-    .Linux => linux.STAT_MODE_AT,
-    .Windows => linux.STAT_MODE_AT,
-}
-pub(package) const STAT_SIZE_AT: usize = match target.os {
-    .Macos => macos.STAT_SIZE_AT,
-    .Linux => linux.STAT_SIZE_AT,
-    .Windows => linux.STAT_SIZE_AT,
-}
-pub(package) const STAT_MTIME_AT: usize = match target.os {
-    .Macos => macos.STAT_MTIME_AT,
-    .Linux => linux.STAT_MTIME_AT,
-    .Windows => linux.STAT_MTIME_AT,
-}
-pub(package) const STAT_MTIME_NSEC_AT: usize = match target.os {
-    .Macos => macos.STAT_MTIME_NSEC_AT,
-    .Linux => linux.STAT_MTIME_NSEC_AT,
-    .Windows => linux.STAT_MTIME_NSEC_AT,
-}
+// The metadata buffer `stat_raw` fills (the target's `struct stat`, which
+// the compiler checks is at most this size) and its field offsets, from the
+// C headers (D-458).
+pub(package) const STAT_BUF_SIZE: usize = 256
+pub(package) fn stat_mode_at() usize { layout_word(0) }
+pub(package) fn stat_size_at() usize { layout_word(1) }
+pub(package) fn stat_mtime_at() usize { layout_word(2) }
+pub(package) fn stat_mtime_nsec_at() usize { layout_word(3) }
 pub(package) const S_IFMT: u32 = 61440
 pub(package) const S_IFREG: u32 = 32768
 pub(package) const S_IFDIR: u32 = 16384
@@ -746,59 +844,66 @@ pub(package) const ETIMEDOUT: i32 = match target.os {
 
 // -- per-OS calls ------------------------------------------------------------------
 
-/// The calling thread's `errno`.
-pub(package) fn errno() i32 {
-    match target.os {
-        .Macos => macos.errno(),
-        .Linux => linux.errno(),
-        .Windows => linux.errno(),
-    }
-}
+/// The calling thread's `errno` (std.sys.errno_slot: the function the target's
+/// <errno.h> names, D-457).
+pub(package) fn errno() i32 { errno_slot.get() }
 
 /// Sets the calling thread's `errno` (to tell `readdir`'s end from an error).
-pub(package) fn set_errno(v: i32) void {
-    match target.os {
-        .Macos => macos.set_errno(v),
-        .Linux => linux.set_errno(v),
-        .Windows => linux.set_errno(v),
-    }
-}
+pub(package) fn set_errno(v: i32) void { errno_slot.set(v) }
 
 /// A pipe into `fds` whose two ends are close-on-exec; 0, or -1 with
 /// errno (Linux: `pipe2`; macOS: `pipe` + `fcntl`, D-384).
 // SAFETY: `fds` is a writable `int[2]`
 pub(package) unsafe fn pipe_cloexec(fds: *mut i32) i32 {
+    let taken = fd_lock_take()
     // SAFETY: the caller's guarantee, passed on.
-    unsafe {
+    let r = unsafe {
         match target.os {
             .Macos => macos.pipe_cloexec(fds),
             .Linux => linux.pipe_cloexec(fds),
             .Windows => linux.pipe_cloexec(fds),
         }
     }
+    fd_lock_give(taken)
+    r
 }
 
 /// A close-on-exec socket that never raises SIGPIPE (Linux: the send
 /// flags; macOS: `SO_NOSIGPIPE`), non-blocking when asked; -1 with errno.
 pub(package) fn socket_fd(family: i32, kind: i32, nonblocking: bool) i32 {
-    match target.os {
+    let taken = fd_lock_take()
+    let r = match target.os {
         .Macos => macos.socket_fd(family, kind, nonblocking),
         .Linux => linux.socket_fd(family, kind, nonblocking),
         .Windows => linux.socket_fd(family, kind, nonblocking),
     }
+    fd_lock_give(taken)
+    r
 }
 
 /// `accept` of a close-on-exec socket; -1 with errno.
 // SAFETY: `addr` / `len` are a writable socket-address buffer and its size
 pub(package) unsafe fn accept_fd(fd: i32, addr: *mut u8, len: *mut u32) i32 {
-    // SAFETY: the caller's guarantee, passed on.
-    unsafe {
-        match target.os {
-            .Macos => macos.accept_fd(fd, addr, len),
-            .Linux => linux.accept_fd(fd, addr, len),
-            .Windows => linux.accept_fd(fd, addr, len),
+    comptime if target.is_macos() {
+        // `accept` then `fcntl` under the descriptor lock; the wait for a
+        // connection happens outside it, so a blocked `accept` never holds
+        // up spawns (D-458).
+        loop {
+            let w = macos.accept_wait(fd)
+            if w < 0 { return w }
+            let taken = fd_lock_take()
+            if w == 0 and not macos.accept_pending(fd) {
+                fd_lock_give(taken)
+                continue
+            }
+            // SAFETY: the caller's guarantee, passed on.
+            let r = unsafe { macos.accept_fd(fd, addr, len) }
+            fd_lock_give(taken)
+            return r
         }
     }
+    // SAFETY: the caller's guarantee, passed on.
+    unsafe { linux.accept_fd(fd, addr, len) }
 }
 
 /// The flags of every `send` / `sendto` (Linux `MSG_NOSIGNAL`, macOS 0).
@@ -831,16 +936,15 @@ pub(package) fn sockaddr_family(head: u16) i32 {
 }
 
 /// The metadata of `path` (or of `fd` when `fd >= 0`, `path` then empty)
-/// into the `STAT_BUF_SIZE` bytes at `buf`; 0, or -1 with errno.
+/// into the `STAT_BUF_SIZE` bytes at `buf` (POSIX `fstat` / `stat`); 0, or
+/// -1 with errno.
 // SAFETY: `path` is a NUL-terminated string, `buf` STAT_BUF_SIZE writable bytes
 pub(package) unsafe fn stat_raw(fd: i32, path: *u8, buf: *mut u8) i32 {
-    // SAFETY: the caller's guarantee, passed on.
+    // SAFETY: the caller's guarantee; the target's `struct stat` fits in
+    // STAT_BUF_SIZE bytes (the compiler checks it).
     unsafe {
-        match target.os {
-            .Macos => macos.stat_raw(fd, path, buf),
-            .Linux => linux.stat_raw(fd, path, buf),
-            .Windows => linux.stat_raw(fd, path, buf),
-        }
+        if fd >= 0 { return fstat(fd, buf) }
+        stat(path, buf)
     }
 }
 
@@ -892,30 +996,11 @@ pub(package) unsafe fn random_bytes(buf: *mut u8, n: usize) isize {
     }
 }
 
-/// The `posix_spawnattr` flags of every spawn (POSIX_SPAWN_SETSIGDEF; on
-/// macOS also POSIX_SPAWN_CLOEXEC_DEFAULT).
-pub(package) fn spawn_flags() i16 {
-    match target.os {
-        .Macos => macos.spawn_flags(),
-        .Linux => linux.spawn_flags(),
-        .Windows => linux.spawn_flags(),
-    }
-}
-
-/// The file action that keeps the parent's `fd` open in a spawned child
-/// (macOS `posix_spawn_file_actions_addinherit_np`, needed under
-/// POSIX_SPAWN_CLOEXEC_DEFAULT; nothing on Linux); 0 or an error number.
-// SAFETY: `fa` is an initialized `posix_spawn_file_actions_t`
-pub(package) unsafe fn inherit_fd(fa: *mut u8, fd: i32) i32 {
-    // SAFETY: the caller's guarantee, passed on.
-    unsafe {
-        match target.os {
-            .Macos => macos.inherit_fd(fa, fd),
-            .Linux => linux.inherit_fd(fa, fd),
-            .Windows => linux.inherit_fd(fa, fd),
-        }
-    }
-}
+/// The `posix_spawnattr` flags of every spawn: POSIX_SPAWN_SETSIGDEF.  A
+/// child inherits exactly the descriptors that are not close-on-exec: std
+/// makes every descriptor close-on-exec (D-458), and its file actions name
+/// the child's standard input, output and error.
+pub(package) const POSIX_SPAWN_SETSIGDEF: i16 = 4
 
 /// The little-endian `u64` at `buf[at..at+8]` (0 when out of range).
 pub(package) fn get_u64(buf: []u8, at: usize) u64 {

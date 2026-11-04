@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brenden Forward <44183550+brenfwd@users.noreply.github.com>
+Date: Tue, 3 Nov 2026 22:14:43 +0000
+Subject: [PATCH] [libc] Add posix_spawnp
+
+posix_spawnp searches the directories of the caller's PATH (glibc's
+"/bin:/usr/bin" when it is unset) for a file name without a slash, in
+the child after the attributes and file actions have been applied once,
+so a file action with side effects (O_CREAT | O_EXCL, O_TRUNC) runs once
+however many directories are tried.  As execvp does, a directory where
+the file is missing or that is not a directory is skipped, EACCES is
+remembered and reported if nothing else is found; there is no fallback to
+/bin/sh for ENOEXEC.  posix_spawn and posix_spawnp share an internal
+spawn function in posix_spawn.cpp.
+---
+ libc/config/linux/aarch64/entrypoints.txt |  1 +
+ libc/config/linux/x86_64/entrypoints.txt  |  1 +
+ libc/include/spawn.yaml                   | 11 +++
+ libc/src/spawn/CMakeLists.txt             |  7 ++
+ libc/src/spawn/linux/CMakeLists.txt       | 13 ++++
+ libc/src/spawn/linux/posix_spawn.cpp      | 81 ++++++++++++++++++++---
+ libc/src/spawn/linux/posix_spawnp.cpp     | 43 ++++++++++++
+ libc/src/spawn/posix_spawn.h              | 11 +++
+ libc/src/spawn/posix_spawnp.h             | 24 +++++++
+ 9 files changed, 184 insertions(+), 8 deletions(-)
+ create mode 100644 libc/src/spawn/linux/posix_spawnp.cpp
+ create mode 100644 libc/src/spawn/posix_spawnp.h
+
+diff --git a/libc/config/linux/aarch64/entrypoints.txt b/libc/config/linux/aarch64/entrypoints.txt
+index e3a716c..d073bba 100644
+--- a/libc/config/linux/aarch64/entrypoints.txt
++++ b/libc/config/linux/aarch64/entrypoints.txt
+@@ -1113,6 +1113,7 @@ if(LLVM_LIBC_FULL_BUILD)
+ 
+     # spawn.h entrypoints
+     libc.src.spawn.posix_spawn
++    libc.src.spawn.posix_spawnp
+     libc.src.spawn.posix_spawn_file_actions_addclose
+     libc.src.spawn.posix_spawn_file_actions_adddup2
+     libc.src.spawn.posix_spawn_file_actions_addopen
+diff --git a/libc/config/linux/x86_64/entrypoints.txt b/libc/config/linux/x86_64/entrypoints.txt
+index 989f556..4493bb1 100644
+--- a/libc/config/linux/x86_64/entrypoints.txt
++++ b/libc/config/linux/x86_64/entrypoints.txt
+@@ -1295,6 +1295,7 @@ if(LLVM_LIBC_FULL_BUILD)
+ 
+     # spawn.h entrypoints
+     libc.src.spawn.posix_spawn
++    libc.src.spawn.posix_spawnp
+     libc.src.spawn.posix_spawn_file_actions_addclose
+     libc.src.spawn.posix_spawn_file_actions_adddup2
+     libc.src.spawn.posix_spawn_file_actions_addopen
+diff --git a/libc/include/spawn.yaml b/libc/include/spawn.yaml
+index 9e04589..af9e5bc 100644
+--- a/libc/include/spawn.yaml
++++ b/libc/include/spawn.yaml
+@@ -28,6 +28,17 @@ functions:
+       - type: posix_spawnattr_t *__restrict
+       - type: char * const * __restrict
+       - type: char * const * __restrict
++  - name: posix_spawnp
++    standards:
++      - posix
++    return_type: int
++    arguments:
++      - type: pid_t *__restrict
++      - type: const char *__restrict
++      - type: posix_spawn_file_actions_t *
++      - type: posix_spawnattr_t *__restrict
++      - type: char * const * __restrict
++      - type: char * const * __restrict
+   - name: posix_spawn_file_actions_addclose
+     standards:
+       - posix
+diff --git a/libc/src/spawn/CMakeLists.txt b/libc/src/spawn/CMakeLists.txt
+index a7cc96b..48cc95f 100644
+--- a/libc/src/spawn/CMakeLists.txt
++++ b/libc/src/spawn/CMakeLists.txt
+@@ -189,3 +189,10 @@ add_entrypoint_object(
+   DEPENDS
+     .${LIBC_TARGET_OS}.posix_spawn
+ )
++
++add_entrypoint_object(
++  posix_spawnp
++  ALIAS
++  DEPENDS
++    .${LIBC_TARGET_OS}.posix_spawnp
++)
+diff --git a/libc/src/spawn/linux/CMakeLists.txt b/libc/src/spawn/linux/CMakeLists.txt
+index 8724d7c..1769b98 100644
+--- a/libc/src/spawn/linux/CMakeLists.txt
++++ b/libc/src/spawn/linux/CMakeLists.txt
+@@ -15,3 +15,16 @@ add_entrypoint_object(
+     libc.src.__support.OSUtil.osutil
+     libc.src.spawn.file_actions
+ )
++
++add_entrypoint_object(
++  posix_spawnp
++  SRCS
++    posix_spawnp.cpp
++  HDRS
++    ../posix_spawnp.h
++  DEPENDS
++    libc.hdr.errno_macros
++    libc.include.spawn
++    libc.src.spawn.posix_spawn
++    libc.src.stdlib.getenv
++)
+diff --git a/libc/src/spawn/linux/posix_spawn.cpp b/libc/src/spawn/linux/posix_spawn.cpp
+index 0313d1b..8c42724 100644
+--- a/libc/src/spawn/linux/posix_spawn.cpp
++++ b/libc/src/spawn/linux/posix_spawn.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "hdr/errno_macros.h"
+ #include "hdr/fcntl_macros.h"
++#include <linux/limits.h> // PATH_MAX; safe to include without name pollution.
+ #include "hdr/types/mode_t.h"
+ #include <signal.h> // For SIGCHLD
+ #include <spawn.h>
+@@ -160,7 +161,58 @@ void apply_attributes(const posix_spawnattr_t *attr) {
+   }
+ }
+ 
+-void child_process(const char *__restrict path,
++// execve of |file| in each directory of |search| (a PATH value) in turn,
++// like execvp: a directory where it is missing, or not a directory, is
++// skipped, a permission error remembered; an empty entry is the current
++// directory. Returns only when every candidate failed.
++[[noreturn]] void exec_search(const char *file, const char *search,
++                              char *const *__restrict argv,
++                              char *const *__restrict envp) {
++  size_t file_len = 0;
++  while (file[file_len] != '\0')
++    ++file_len;
++  char candidate[PATH_MAX];
++  bool denied = false;
++  const char *dir = search;
++  for (;;) {
++    const char *end = dir;
++    while (*end != '\0' && *end != ':')
++      ++end;
++    size_t dir_len = static_cast<size_t>(end - dir);
++    if (dir_len + 1 + file_len < sizeof(candidate)) {
++      size_t n = 0;
++      for (; n < dir_len; ++n)
++        candidate[n] = dir[n];
++      if (dir_len > 0)
++        candidate[n++] = '/';
++      for (size_t i = 0; i <= file_len; ++i)
++        candidate[n + i] = file[i];
++      long ret =
++          LIBC_NAMESPACE::syscall_impl<long>(SYS_execve, candidate, argv, envp);
++      switch (-ret) {
++      case EACCES:
++        denied = true;
++        break;
++      case ENOENT:
++      case ENOTDIR:
++      case ELOOP:
++      case ENAMETOOLONG:
++      case ESTALE:
++      case ENODEV:
++      case ETIMEDOUT:
++        break;
++      default:
++        exit(static_cast<int>(-ret));
++      }
++    }
++    if (*end == '\0')
++      break;
++    dir = end + 1;
++  }
++  exit(denied ? EACCES : ENOENT);
++}
++
++void child_process(const char *__restrict path, const char *search,
+                    const posix_spawn_file_actions_t *file_actions,
+                    const posix_spawnattr_t *__restrict attr,
+                    char *const *__restrict argv, char *const *__restrict envp) {
+@@ -201,18 +253,20 @@ void child_process(const char *__restrict path,
+     }
+   }
+ 
++  if (search != nullptr)
++    exec_search(path, search, argv, envp);
+   long ret = LIBC_NAMESPACE::syscall_impl<long>(SYS_execve, path, argv, envp);
+   exit(static_cast<int>(-ret));
+ }
+ 
+ } // anonymous namespace
+ 
+-LLVM_LIBC_FUNCTION(int, posix_spawn,
+-                   (pid_t *__restrict pid, const char *__restrict path,
+-                    const posix_spawn_file_actions_t *file_actions,
+-                    const posix_spawnattr_t *__restrict attr,
+-                    char *const *__restrict argv,
+-                    char *const *__restrict envp)) {
++namespace internal {
++
++int spawn(pid_t *__restrict pid, const char *__restrict path,
++          const char *search, const posix_spawn_file_actions_t *file_actions,
++          const posix_spawnattr_t *__restrict attr,
++          char *const *__restrict argv, char *const *__restrict envp) {
+   int fds[2];
+   int ret = LIBC_NAMESPACE::syscall_impl<int>(SYS_pipe2, fds, O_CLOEXEC);
+   if (ret < 0)
+@@ -221,7 +275,7 @@ LLVM_LIBC_FUNCTION(int, posix_spawn,
+   if (cpid == 0) {
+     close(fds[0]);
+     error_fd = fds[1];
+-    child_process(path, file_actions, attr, argv, envp);
++    child_process(path, search, file_actions, attr, argv, envp);
+   }
+   close(fds[1]);
+   if (cpid < 0) {
+@@ -253,4 +307,15 @@ LLVM_LIBC_FUNCTION(int, posix_spawn,
+   return 0;
+ }
+ 
++} // namespace internal
++
++LLVM_LIBC_FUNCTION(int, posix_spawn,
++                   (pid_t *__restrict pid, const char *__restrict path,
++                    const posix_spawn_file_actions_t *file_actions,
++                    const posix_spawnattr_t *__restrict attr,
++                    char *const *__restrict argv,
++                    char *const *__restrict envp)) {
++  return internal::spawn(pid, path, nullptr, file_actions, attr, argv, envp);
++}
++
+ } // namespace LIBC_NAMESPACE_DECL
+diff --git a/libc/src/spawn/linux/posix_spawnp.cpp b/libc/src/spawn/linux/posix_spawnp.cpp
+new file mode 100644
+index 0000000..5994677
+--- /dev/null
++++ b/libc/src/spawn/linux/posix_spawnp.cpp
+@@ -0,0 +1,43 @@
++//===-- Linux implementation of posix_spawnp ------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "src/spawn/posix_spawnp.h"
++
++#include "hdr/errno_macros.h"
++#include "src/__support/common.h"
++#include "src/__support/macros/config.h"
++#include "src/spawn/posix_spawn.h"
++#include "src/stdlib/getenv.h"
++
++#include <spawn.h>
++
++namespace LIBC_NAMESPACE_DECL {
++
++// The search path when PATH is not set (glibc's).
++constexpr char DEFAULT_PATH[] = "/bin:/usr/bin";
++
++LLVM_LIBC_FUNCTION(int, posix_spawnp,
++                   (pid_t *__restrict pid, const char *__restrict file,
++                    const posix_spawn_file_actions_t *file_actions,
++                    const posix_spawnattr_t *__restrict attr,
++                    char *const *__restrict argv,
++                    char *const *__restrict envp)) {
++  if (file[0] == '\0')
++    return ENOENT;
++  for (const char *c = file; *c != '\0'; ++c)
++    if (*c == '/') // a path: no search
++      return internal::spawn(pid, file, nullptr, file_actions, attr, argv,
++                             envp);
++  // The caller's PATH, not the one in |envp| (POSIX, glibc and musl).
++  const char *search = LIBC_NAMESPACE::getenv("PATH");
++  if (search == nullptr)
++    search = DEFAULT_PATH;
++  return internal::spawn(pid, file, search, file_actions, attr, argv, envp);
++}
++
++} // namespace LIBC_NAMESPACE_DECL
+diff --git a/libc/src/spawn/posix_spawn.h b/libc/src/spawn/posix_spawn.h
+index d521c2a..b1109f8 100644
+--- a/libc/src/spawn/posix_spawn.h
++++ b/libc/src/spawn/posix_spawn.h
+@@ -19,6 +19,17 @@ int posix_spawn(pid_t *__restrict pid, const char *__restrict path,
+                 const posix_spawnattr_t *__restrict attr,
+                 char *const *__restrict argv, char *const *__restrict envp);
+ 
++namespace internal {
++
++// posix_spawn, or with |search| (a PATH value) posix_spawnp's search of
++// |path| in its directories.
++int spawn(pid_t *__restrict pid, const char *__restrict path,
++          const char *search, const posix_spawn_file_actions_t *file_actions,
++          const posix_spawnattr_t *__restrict attr,
++          char *const *__restrict argv, char *const *__restrict envp);
++
++} // namespace internal
++
+ } // namespace LIBC_NAMESPACE_DECL
+ 
+ #endif // LLVM_LIBC_SRC_SPAWN_POSIX_SPAWN_H
+diff --git a/libc/src/spawn/posix_spawnp.h b/libc/src/spawn/posix_spawnp.h
+new file mode 100644
+index 0000000..36f64cb
+--- /dev/null
++++ b/libc/src/spawn/posix_spawnp.h
+@@ -0,0 +1,24 @@
++//===-- Implementation header for posix_spawnp ------------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIBC_SRC_SPAWN_POSIX_SPAWNP_H
++#define LLVM_LIBC_SRC_SPAWN_POSIX_SPAWNP_H
++
++#include "src/__support/macros/config.h"
++#include <spawn.h>
++
++namespace LIBC_NAMESPACE_DECL {
++
++int posix_spawnp(pid_t *__restrict pid, const char *__restrict file,
++                 const posix_spawn_file_actions_t *file_actions,
++                 const posix_spawnattr_t *__restrict attr,
++                 char *const *__restrict argv, char *const *__restrict envp);
++
++} // namespace LIBC_NAMESPACE_DECL
++
++#endif // LLVM_LIBC_SRC_SPAWN_POSIX_SPAWNP_H

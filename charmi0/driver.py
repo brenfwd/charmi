@@ -446,8 +446,66 @@ def settle_static(path: str, opts: Options, diags: Diagnostics) -> bool:
     return True
 
 
-def static_libc(res: Result, opts: Options, diags: Diagnostics) -> str:
-    """The LLVM-libc directory of a static build ("" after D012)."""
+# The placeholder answers codegen gets after D013 (the compile fails).
+ERRNO_UNRESOLVED = "charmi.errno.unresolved"
+C_FACT_UNRESOLVED: dict[str, object] = {"errno": ERRNO_UNRESOLVED, "spawn_chdir": "charmi.spawn_chdir.unresolved",
+                                        "layout": {}}
+# What each fact is, for D013.
+C_FACT_WHAT = {"errno": "what `errno` is", "spawn_chdir": "which `posix_spawn_file_actions_addchdir` it has",
+               "layout": "the layout of `struct stat`"}
+
+
+def c_fact_for(opts: Options, cg: "codegen.Options", diags: Diagnostics, kind: str) -> object:
+    """A fact of the target's C headers for this build (decisions D-457,
+    D-458; charmi0/cheaders.py): ``kind`` "errno" (the errno-address
+    function), "spawn_chdir" (the ``addchdir`` file action) or "layout"
+    (``struct stat`` and the pthread sizes) -- from the LLVM-libc entry's
+    headers for a static build, the link's C compiler's (or zig's) for the
+    others -- cached in the build cache's ``cheaders`` directory.  D013 when
+    it cannot be determined, once per compile."""
+    from . import buildcache, cheaders, codegen
+    tinfo = opts.target()
+    libc = ""
+    if tinfo.static:
+        libc = static_libc(None, opts, diags)
+        if libc == "":
+            return C_FACT_UNRESOLVED[kind]  # after D012 (no usable LLVM-libc)
+    cache = ""
+    if buildcache.enabled() and buildcache.usable():
+        cache = buildcache.root_dir()
+    triple = codegen.target_triple(cg)
+    if kind == "errno":
+        value, why = cheaders.errno_function(triple, linker_command(), libc, cache)
+    elif kind == "spawn_chdir":
+        value, why = cheaders.spawn_chdir_function(triple, linker_command(), libc, cache)
+    else:
+        value, why = cheaders.c_layout(triple, linker_command(), libc, cache)
+    if value:
+        return value
+    if getattr(opts, "c_fact_failed", None) is not diags:
+        opts.c_fact_failed = diags  # type: ignore[attr-defined]
+        diags.error("D013", f"cannot determine {C_FACT_WHAT[kind]} for the target `{tinfo.triple}`", None,
+                    notes=[why, "std calls the C library as the target's C headers declare it: `errno`, "
+                                "`posix_spawn_file_actions_addchdir` and `struct stat` (decisions D-457, D-458)"],
+                    help="set `$CC` to a C compiler that has the target's C headers (clang with a sysroot, or "
+                         "`zig cc -target ...`), or install zig, whose bundled headers are the fallback")
+    return C_FACT_UNRESOLVED[kind]
+
+
+def static_libc(res: Result | None, opts: Options, diags: Diagnostics) -> str:
+    """The LLVM-libc directory of a static build ("" after D012).  Asked
+    once per compile (code generation needs its headers for `errno`, D-457;
+    the link its archives): the answer is kept in ``opts`` for the same
+    ``diags``, so D012 is reported once."""
+    memo = getattr(opts, "static_libc_dir", None)
+    if isinstance(memo, tuple) and memo[0] is diags:
+        return str(memo[1])
+    libc = find_static_libc(opts, diags)
+    opts.static_libc_dir = (diags, libc)  # type: ignore[attr-defined]
+    return libc
+
+
+def find_static_libc(opts: Options, diags: Diagnostics) -> str:
     from . import staticlink
     tinfo = opts.target()
     libc, why = staticlink.find_libc(tinfo.arch, opts.llvm_libc)
@@ -568,6 +626,7 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         from . import codegen
         choose_main_stack(res, opts)
         cg = opts.codegen_options(res.main_stack)
+        cg.c_fact = lambda kind: c_fact_for(opts, cg, diags, kind)
         res.link_libs = list(res.program.link_libs)
         for e in res.program.externs:
             if e.name not in res.extern_spans:

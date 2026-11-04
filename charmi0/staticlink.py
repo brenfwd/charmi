@@ -30,21 +30,17 @@ REQUIRED_FILES = ("lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o")
 LIBC_ENV = "CHARMI0_LLVM_LIBC"
 CACHE_ENV = "CHARMI0_LLVM_LIBC_CACHE"
 
-# The C functions the generated start-up calls (codegen.StartupGen and the
-# stack measurement of ``foreign_limit``): in a dynamic build, in a static one
-# (D-449: no ``pthread_getattr_np``, the main thread's stack is mapped by the
-# start-up and given to ``pthread_attr_setstack``).  tests/unit/test_static.py
-# checks both against the ``c_fn`` / ``c_function`` calls of codegen.py.
-STARTUP_DYNAMIC = (
-    "getauxval", "pthread_attr_destroy", "pthread_attr_getstack", "pthread_attr_init",
-    "pthread_attr_setstacksize", "pthread_create", "pthread_getattr_np", "pthread_get_stackaddr_np",
-    "pthread_get_stacksize_np", "pthread_join", "pthread_self", "signal", "write",
+# The C functions the generated start-up calls (codegen.StartupGen maps the
+# main thread's stack and starts it with POSIX calls only, the same in a
+# static build as in a dynamic one and on macOS, D-458); macOS's CPU feature
+# query (`sysctlbyname`) is never in a Linux object.
+# tests/unit/test_static.py checks them against the ``c_fn`` / ``c_function``
+# calls of codegen.py.
+STARTUP_C_FUNCTIONS = (
+    "getauxval", "mmap", "mprotect", "munmap", "pthread_attr_destroy", "pthread_attr_init",
+    "pthread_attr_setstack", "pthread_create", "pthread_join", "signal", "write",
 )
-STARTUP_STATIC = (
-    "getauxval", "mmap", "mprotect", "pthread_attr_destroy", "pthread_attr_init", "pthread_attr_setstack",
-    "pthread_create", "pthread_join", "pthread_self", "signal", "write",
-)
-STARTUP_C_FUNCTIONS = STARTUP_STATIC
+STARTUP_MACOS: tuple[str, ...] = ()
 # The C library functions LLVM may emit calls to (memory, ``fmod``, the float
 # intrinsics the target has no instruction for: ``driver.LIBM_INTRINSICS``).
 COMPILER_EMITTED = (
@@ -436,9 +432,7 @@ LINKER_SYMBOLS = frozenset((
 REPLACEMENTS = {
     "dlopen": "static executables have no dynamic loader; link the code in, or build without `--static`",
     "dlsym": "static executables have no dynamic loader; link the code in, or build without `--static`",
-    "getaddrinfo": "use `std.net` (`net.resolve`), which resolves names itself in static builds",
-    "freeaddrinfo": "use `std.net` (`net.resolve`), which resolves names itself in static builds",
-    "gethostbyname": "use `std.net` (`net.resolve`), which resolves names itself in static builds",
+    "gethostbyname": "use `getaddrinfo` or `std.net` (`net.resolve`)",
     "getpwnam": "static executables have no name service switch; read `/etc/passwd` yourself",
     "getpwuid": "static executables have no name service switch; read `/etc/passwd` yourself",
 }

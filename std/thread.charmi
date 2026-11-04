@@ -14,9 +14,12 @@
 // `Send`, holds no reference and is not `never` (D-360).  `stack_size` is
 // `comptime` because P007 checks each spawn site's closure call tree, plus
 // the trampoline and the `run` frame holding the closure, against it (spec
-// 5.5).  The thread starts in one C trampoline (`@thread_start`, which sets
-// the thread's `@recursive` stack limit from its real stack, D-336) that
-// calls the packet's `run` through a function pointer.
+// 5.5).  `launch` maps each thread's stack itself, a guard page below it
+// (`pthread_attr_setstack`, as the program's start-up does for the main
+// thread, D-458), so its bounds are exact on every C library; `join` unmaps
+// it.  The thread starts in one C trampoline (`@thread_start`, which sets
+// the thread's `@recursive` stack limit from the stack's lowest address,
+// D-336, D-458) that calls the packet's `run` through a function pointer.
 
 import std.heap
 import std.mem
@@ -50,6 +53,10 @@ const Start = struct {
     alloc: Allocator,
     size: usize,
     align: usize,
+    // The thread's stack (`launch`): the mapping (a guard page, then the
+    // stack) and its length; 0 before the thread starts.
+    map: usize,
+    map_len: usize,
 
     // Nothing points into a start record (it is read whole), so a handle
     // owns no memory a stored reference could point into (D-400).
@@ -89,19 +96,39 @@ fn Packet(comptime F: type) type {
     }
 }
 
-// The trampoline every thread starts in.
+// The trampoline every thread starts in.  The `@recursive` limit is set
+// from the stack `launch` mapped: its lowest usable address is one page
+// above the mapping (D-458).
 @thread_start
 extern "c" fn thread_main(arg: ?*mut u8) ?*mut u8 {
     match arg {
         Some(p) => {
             // SAFETY: `arg` is the `Start` record `launch` passed.
             let st = unsafe { @bit_cast(*mut Start, p).read() }
+            // SAFETY: the stack's lowest usable address, which `launch`
+            // made readable and writable up to this thread's stack pointer.
+            unsafe { set_stack_low(st.map +% sys.page_size()) }
             let run = st.run
             run(st.packet)
         },
         None => {},
     }
     None
+}
+
+// Sets the calling thread's `@recursive` limit (D-129) to `lo` plus the
+// reserve: `lo` is the lowest usable address of its stack (D-458).
+// SAFETY: `lo` is the bottom of the calling thread's own stack
+@intrinsic("thread.set_stack_low")
+unsafe fn set_stack_low(lo: usize) void
+
+// Unmaps a thread's stack after the thread ended.
+// SAFETY: the thread that ran on `st`'s stack has been joined
+unsafe fn unmap_stack(st: &Start) void {
+    if st.map != 0 {
+        // SAFETY: the caller's guarantee; `launch` mapped exactly this.
+        unsafe { sys.unmap_pages(@bit_cast(*mut u8, st.map), st.map_len) }
+    }
 }
 
 // The stack to ask for: `stack_size` plus the reserves, rounded up to
@@ -120,29 +147,58 @@ fn stack_bytes(stack_size: usize) usize {
     n
 }
 
-// Starts a thread running `run(packet)` with the `Start` at `start`;
-// the thread id, or the errno.
+// Starts a thread running `run(packet)` with the `Start` at `start`, on a
+// stack this function maps: a `PROT_NONE` guard page, then `stack_bytes`
+// readable and writable ones, given to the thread with
+// `pthread_attr_setstack` (D-458); the thread id, or the errno.
 // SAFETY: `start` points to a `Start` that stays valid until the thread ends
 unsafe fn launch(start: *mut Start, stack_size: usize) i32!u64 {
+    let page = sys.page_size()
+    let total = stack_bytes(stack_size)
+    let len = total.saturating_add(page)
+    let base = match sys.map_pages(len) {
+        Some(b) => b,
+        None => return Err(sys.ENOMEM),
+    }
+    // SAFETY: the first page of the fresh mapping holds nothing.
+    if not unsafe { sys.protect_none(base, page) } {
+        let e = sys.errno()
+        // SAFETY: the mapping just made, unused.
+        unsafe { sys.unmap_pages(base, len) }
+        return Err(e)
+    }
+    // SAFETY: reading a pointer's bits is defined; `start` is valid.
+    unsafe {
+        (*start).map = @bit_cast(usize, base)
+        (*start).map_len = len
+    }
     var attr: [8]u64 = [0] ** 8
     // SAFETY: `attr` is a writable `pthread_attr_t` (at most 64 bytes).
     let ap = unsafe { @bit_cast(*mut u8, &mut attr as *mut [8]u64) }
     // SAFETY: as above.
-    let rc0 = unsafe { sys.pthread_attr_init(ap) }
-    if rc0 != 0 { return Err(rc0) }
-    // SAFETY: an initialized attribute object; sizes are page multiples.
-    unsafe {
-        let _ = sys.pthread_attr_setstacksize(ap, stack_bytes(stack_size))
-        let _ = sys.pthread_attr_setguardsize(ap, sys.page_size())
-    }
+    var rc = unsafe { sys.pthread_attr_init(ap) }
     var tid: u64 = 0
-    // SAFETY: `thread_main` takes the `Start` the caller keeps valid.
-    let rc = unsafe {
-        sys.pthread_create(&mut tid as *mut u64, ap, thread_main, @bit_cast(*mut u8, start))
+    if rc == 0 {
+        // SAFETY: an initialized attribute object; the stack is the
+        // mapping's pages above the guard, a page multiple.
+        rc = unsafe { sys.pthread_attr_setstack(ap, base.add(page), total) }
+        if rc == 0 {
+            // SAFETY: `thread_main` takes the `Start` the caller keeps valid.
+            rc = unsafe {
+                sys.pthread_create(&mut tid as *mut u64, ap, thread_main, @bit_cast(*mut u8, start))
+            }
+        }
+        // SAFETY: the attribute object is no longer needed.
+        unsafe { let _ = sys.pthread_attr_destroy(ap) }
     }
-    // SAFETY: the attribute object is no longer needed.
-    unsafe { let _ = sys.pthread_attr_destroy(ap) }
-    if rc != 0 { return Err(rc) }
+    if rc != 0 {
+        // SAFETY: no thread runs on the stack.
+        unsafe {
+            unmap_stack(&*start)
+            (*start).map = 0
+        }
+        return Err(rc)
+    }
     Ok(tid)
 }
 
@@ -207,7 +263,9 @@ unsafe fn fill_packet(comptime F: type, p: *mut Packet(F), alloc: Allocator, f: 
             packet: @bit_cast(*mut u8, p),
             alloc: alloc,
             size: Packet(F).size,
-            align: Packet(F).align
+            align: Packet(F).align,
+            map: 0,
+            map_len: 0
         }
         p.write(Packet(F) { start: st, f: f, result: mem.uninit(F.result) })
         @bit_cast(usize, p)
@@ -261,6 +319,7 @@ pub fn JoinHandle(comptime R: type) type {
                 let _ = sys.pthread_join(tid, null)
                 let r = @bit_cast(*mut R, result).read()
                 let st = start.read()
+                unmap_stack(&st)
                 st.alloc.free_bytes(st.packet, st.size, st.align)
                 r
             }
@@ -354,6 +413,7 @@ pub fn ScopedHandle(comptime R: type) type {
                 let _ = sys.pthread_join(tid, null)
                 let r = @bit_cast(*mut R, result).read()
                 let st = start.read()
+                unmap_stack(&st)
                 st.alloc.free_bytes(st.packet, st.size, st.align)
                 r
             }

@@ -444,8 +444,9 @@ class TargetTests(unittest.TestCase):
             self.assertIn("error[D005]", r.stderr)
 
     def test_same_constants_on_aarch64(self):
-        # The open flags and the statx call (its flags, mask and buffer) are
-        # the same in the IR for both Linux targets.
+        # The open flags and the stat calls are the same in the IR for both
+        # Linux targets; `struct stat`'s layout is each target's C headers'
+        # (sys.c_layout, D-458: glibc's st_mode at 24 on x86-64, 16 on aarch64).
         found = []
         for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
             out = os.path.join(self.tmp.name, triple + ".ll")
@@ -454,10 +455,13 @@ class TargetTests(unittest.TestCase):
             self.assertTrue(os.path.exists(out), r.stderr)
             with open(out, encoding="utf-8") as f:
                 text = f.read()
-            calls = re.findall(r"call [^\n]*@(?:open|statx|fsync|close)\([^\n]*", text)
+            calls = re.findall(r"call [^\n]*@(?:open|stat|fstat|fsync|close)\([^\n]*", text)
             self.assertTrue(len(calls) >= 2, calls)
-            consts = re.findall(r"\b(?:524288|4096|2047|-100|112|40|28)\b", text)
+            consts = re.findall(r"\b(?:524288)\b", text)
             found.append((sorted(re.sub(r"%[\w.\"]+", "%v", c) for c in calls), sorted(consts)))
+            layout = re.search(r'@"\.charmi\.c_layout" = private unnamed_addr constant \[6 x i64\] \[i64 (\d+)', text)
+            if layout is not None:
+                self.assertEqual(layout.group(1), "24" if triple.startswith("x86_64") else "16", triple)
         self.assertEqual(found[0], found[1])
 
 

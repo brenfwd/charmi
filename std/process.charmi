@@ -9,15 +9,12 @@
 // linear, so safe code has no detached children (spec 7.4): every child is
 // waited for, and its pipe ends are closed.
 
-import std.heap
 import std.io
 import std.io.IoError
 import std.mem
 import std.mem.Allocator
 import std.os
 import std.sys
-import std.sys.raw
-import std.target
 import std.testing
 
 /// Ends the process with status `code`, at once, from any thread (spec
@@ -223,23 +220,15 @@ pub const Spawner = pub(package) destructure linear struct {
             },
             None => {},
         }
-        // macOS makes a close-on-exec pipe in two calls: spawns are
-        // serialized there, so no other spawn inherits a half-made pipe
-        // (D-384; the child also gets only the descriptors named below,
-        // POSIX_SPAWN_CLOEXEC_DEFAULT).
-        let serial = target.is_macos()
-        if serial {
-            // SAFETY: the spawn lock is a lock word used only here.
-            unsafe { sys.lock_word(heap.spawn_lock()) }
-        }
+        // Every descriptor std makes is close-on-exec, so the child gets
+        // its standard input, output and error and nothing else (D-458).
+        // Where that takes two calls (macOS: `pipe` / `socket` / `accept`,
+        // then `fcntl`), std.sys holds the descriptor lock around both and
+        // a spawn holds it too, so no child inherits a half-made one.
         let pipes = make_pipes(cmd)
         let r = match pipes {
-            Ok(p) => start(cmd, &p, argv_at, envp, self.envp),
+            Ok(p) => start(cmd, &p, argv_at, envp),
             Err(e) => Err(e),
-        }
-        if serial {
-            // SAFETY: this thread took the lock above.
-            unsafe { sys.unlock_word(heap.spawn_lock()) }
         }
         // SAFETY: `block` came from `alloc.alloc(usize, words)` and is not
         // used again (posix_spawnp has copied argv / envp into the child).
@@ -399,8 +388,8 @@ fn is_pipe(s: Stdio) bool { match s { Stdio.Pipe => true, _ => false } }
 fn is_null(s: Stdio) bool { match s { Stdio.Null => true, _ => false } }
 
 // The file actions for child fd `fd`: a dup2 of a pipe end, /dev/null, or
-// inherit (no action on Linux; `addinherit_np` on macOS, whose
-// POSIX_SPAWN_CLOEXEC_DEFAULT closes every descriptor no action names).
+// inherit (no action: the parent's `fd`, which std never makes
+// close-on-exec, stays open in the child).
 // SAFETY: `fa` is an initialized `posix_spawn_file_actions_t`.
 unsafe fn redirect(fa: *mut u8, s: Stdio, child_end: i32, fd: i32, null_flags: i32) i32 {
     if child_end >= 0 {
@@ -413,61 +402,12 @@ unsafe fn redirect(fa: *mut u8, s: Stdio, child_end: i32, fd: i32, null_flags: i
             sys.posix_spawn_file_actions_addopen(fa, fd, "/dev/null\x00".ptr, null_flags, 0)
         }
     }
-    // SAFETY: the caller's guarantee.
-    unsafe { sys.inherit_fd(fa, fd) }
-}
-
-// A static build has no `posix_spawnp` (LLVM-libc lacks it and the `posix_spawnattr_*`
-// family; decisions D-450): std.sys.raw starts the child with `clone` and
-// `execve`, reporting a failure to start through a pipe as `posix_spawnp`
-// does.  The pid.
-fn start_raw(cmd: &Command, p: &Pipes, argv: usize, envp: usize, parent_envp: usize) IoError!i32 {
-    var cwd_buf: [4096]u8 = [0u8] ** 4096
-    var cwd: usize = 0
-    match cmd.cwd {
-        Some(d) => {
-            let c = os.with_cpath(d, &mut cwd_buf)?
-            // SAFETY: reading a pointer's bits is defined.
-            cwd = unsafe { @bit_cast(usize, c) }
-        },
-        None => {},
-    }
-    var kinds: [3]i32 = [raw.KEEP, raw.KEEP, raw.KEEP]
-    var fds: [3]i32 = [0 - 1, 0 - 1, 0 - 1]
-    if p.in_child >= 0 {
-        kinds[0] = raw.DUP
-        fds[0] = p.in_child
-    } else if is_null(cmd.stdin) {
-        kinds[0] = raw.NULL
-    }
-    if p.out_child >= 0 {
-        kinds[1] = raw.DUP
-        fds[1] = p.out_child
-    } else if is_null(cmd.stdout) {
-        kinds[1] = raw.NULL
-    }
-    if p.err_child >= 0 {
-        kinds[2] = raw.DUP
-        fds[2] = p.err_child
-    } else if is_null(cmd.stderr) {
-        kinds[2] = raw.NULL
-    }
-    // SAFETY: `argv` / `envp` are NULL-terminated arrays of C strings that
-    // live until we return; `argv[0]` exists (a `Command` has a program); the
-    // descriptors of `fds` are open pipe ends where `kinds` says DUP.
-    let r = unsafe {
-        let file = @bit_cast(*usize, argv).read()
-        raw.spawn(@bit_cast(*u8, file), argv, envp, parent_envp, cwd, kinds, fds)
-    }
-    if r < 0 { return Err(os.err((0 -% r).truncate(i32))) }
-    Ok(r.truncate(i32))
+    let _ = fa
+    0
 }
 
 // posix_spawnp with the file actions and attributes of `cmd`; the pid.
-// `parent_envp` is this process's environment, whose `PATH` the program is
-// searched on (`posix_spawnp` reads it with `getenv`).
-fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize, parent_envp: usize) IoError!i32 {
-    comptime if target.is_static() { return start_raw(cmd, p, argv, envp, parent_envp) }
+fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize) IoError!i32 {
     var fa: [16]u64 = [0u64] ** 16
     var attr: [64]u64 = [0u64] ** 64
     var sigs: [16]u64 = [0u64] ** 16
@@ -504,16 +444,16 @@ fn start(cmd: &Command, p: &Pipes, argv: usize, envp: usize, parent_envp: usize)
                 let _ = sys.sigemptyset(sp)
                 let _ = sys.sigaddset(sp, sys.SIGPIPE)
                 rc = sys.posix_spawnattr_setsigdefault(ap, sp)
-                if rc == 0 { rc = sys.posix_spawnattr_setflags(ap, sys.spawn_flags()) }
+                if rc == 0 { rc = sys.posix_spawnattr_setflags(ap, sys.POSIX_SPAWN_SETSIGDEF) }
                 if rc == 0 { rc = redirect(fap, cmd.stdin, p.in_child, 0, sys.O_RDONLY) }
                 if rc == 0 { rc = redirect(fap, cmd.stdout, p.out_child, 1, sys.O_WRONLY) }
                 if rc == 0 { rc = redirect(fap, cmd.stderr, p.err_child, 2, sys.O_WRONLY) }
                 if rc == 0 and cwd != 0 {
-                    rc = sys.posix_spawn_file_actions_addchdir_np(fap, @bit_cast(*u8, cwd))
+                    rc = sys.posix_spawn_file_actions_addchdir(fap, @bit_cast(*u8, cwd))
                 }
                 if rc == 0 {
                     let file = @bit_cast(*usize, argv).read()
-                    rc = sys.posix_spawnp(
+                    rc = sys.spawnp_locked(
                         &mut pid as *mut i32,
                         @bit_cast(*u8, file),
                         fap,

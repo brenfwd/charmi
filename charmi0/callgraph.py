@@ -67,6 +67,19 @@ C_ENTRY_FRAME = 512
 # The callee of a call through an `extern "c" fn` pointer that may reach C
 # code (an extern's address): assumed to use ``DEFAULT_EXTERN_STACK``.
 C_POINTER = cir.ExternFn(name="(a C function pointer)", params=[], ret=T.VOID)
+# The C library's errno-address function that `sys.errno_location` calls
+# (decisions D-457; the name is the target's, codegen's concern): the stack
+# it may use, as the `@stack_hint` std's externs of the kind carry.
+ERRNO_STACK = 2048
+ERRNO_FN = cir.ExternFn(name="(the C library's errno function)", params=[], ret=T.VOID, stack_hint=ERRNO_STACK)
+# The C library's `posix_spawn_file_actions_addchdir` (or `_np`) that
+# `sys.spawn_addchdir` calls (D-458), with the `@stack_hint` of std's other
+# spawn file actions.
+SPAWN_CHDIR_STACK = 16384
+SPAWN_CHDIR_FN = cir.ExternFn(name="(the C library's addchdir file action)", params=[], ret=T.VOID,
+                              stack_hint=SPAWN_CHDIR_STACK)
+# The intrinsics that are calls of a C function, and that function.
+C_CALL_INTRINSICS = {"sys.errno_location": ERRNO_FN, "sys.spawn_addchdir": SPAWN_CHDIR_FN}
 # The main thread's stack bound without `--main-stack` (spec 5.5).
 DEFAULT_MAIN_STACK = 8 * 1024 * 1024
 # Added to each frame LLVM reports: the return address the call pushes
@@ -428,6 +441,19 @@ def build(prog: cir.Program) -> CallGraph:
         by_callee: dict[object, Edge] = {}
         for b in ordered_blocks(fn):
             for inst in b.insts:
+                if isinstance(inst, cir.Assign) and isinstance(inst.value, cir.Intrinsic) \
+                        and inst.value.name in C_CALL_INTRINSICS:
+                    # a call of a C library function the headers name (D-457, D-458)
+                    cfn = C_CALL_INTRINSICS[inst.value.name]
+                    e = by_callee.get(cfn)
+                    site = CallSite(inst.span, False, None, None, True)
+                    if e is None:
+                        e = Edge(cfn, site)
+                        by_callee[cfn] = e
+                        edges.append(e)
+                    else:
+                        e.add(site)
+                    continue
                 if not isinstance(inst, cir.Call):
                     continue
                 targets: list[tuple[object, CallSite]] = []

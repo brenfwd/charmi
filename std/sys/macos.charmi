@@ -4,11 +4,12 @@
 // with `match target.os`; only std.event's kqueue backend imports it
 // directly (D-348's seam).
 //
-// It applies D-256's list: errno through `__error()`; the BSD `O_*` values
-// and errno numbers; `stat` / `fstat` with `struct stat` (`st_mtimespec`)
-// instead of `statx`; `struct dirent` with `d_namlen` and the name at 21;
-// `pipe` + `fcntl(FD_CLOEXEC)` instead of `pipe2` (std.process also spawns
-// with POSIX_SPAWN_CLOEXEC_DEFAULT and serializes its spawns); `nanosleep`
+// It applies D-256's list: errno through std.sys's `errno_location` (the
+// headers' `__error()`, D-457); the BSD `O_*` values
+// and errno numbers; `struct dirent` with `d_namlen` and the name at 21;
+// `pipe` + `fcntl(FD_CLOEXEC)` instead of `pipe2`, and `fcntl` after
+// `socket` / `accept` (std.sys holds its descriptor lock around both calls,
+// and a spawn holds it too, D-458); `nanosleep`
 // instead of `clock_nanosleep`, with `sleep_until` recomputing what is
 // left; `F_FULLFSYNC` for `File.sync`; `SO_NOSIGPIPE` instead of
 // `MSG_NOSIGNAL`; `sin_len` in socket addresses; `getentropy` (256 bytes at
@@ -23,16 +24,11 @@
 // `zig cc -target aarch64-macos` ships (tests/unit/test_cross.py), but no
 // test has run this code on a Mac (D-386).  Every item is `pub(package)`.
 
+import std.sys.errno_slot
 import std.target
 import std.testing
 
 pub(package) extern "c" {
-    @stack_hint(2048)
-    fn __error() *mut i32
-    @stack_hint(16384)
-    fn stat(path: *u8, buf: *mut u8) i32
-    @stack_hint(16384)
-    fn fstat(fd: i32, buf: *mut u8) i32
     @stack_hint(16384)
     fn pipe(fds: *mut i32) i32
     @stack_hint(2048)
@@ -45,6 +41,10 @@ pub(package) extern "c" {
     fn fcntl(fd: i32, cmd: i32, ...) i32
     @stack_hint(2048)
     fn setsockopt(fd: i32, level: i32, name: i32, val: *u8, len: u32) i32
+    @stack_hint(2048)
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) i32
+    @stack_hint(2048)
+    fn poll(fds: *mut u8, n: u64, timeout: i32) i32
     @stack_hint(2048)
     fn close(fd: i32) i32
     @stack_hint(2048)
@@ -69,10 +69,6 @@ pub(package) extern "c" {
     fn __ulock_wait2(op: u32, addr: *mut u8, value: u64, timeout_ns: u64, value2: u64) i32
     @stack_hint(2048)
     fn __ulock_wake(op: u32, addr: *mut u8, wake_value: u64) i32
-    // <spawn.h> (macOS 10.15): keep `fd` open in a
-    // POSIX_SPAWN_CLOEXEC_DEFAULT child.
-    @stack_hint(16384)
-    fn posix_spawn_file_actions_addinherit_np(fa: *mut u8, fd: i32) i32
 }
 
 // -- constants that differ from Linux -------------------------------------------
@@ -127,14 +123,6 @@ pub(package) const EAI_NONAME: i32 = 8
 pub(package) const EAI_SERVICE: i32 = 9
 pub(package) const EAI_SYSTEM: i32 = 11
 
-// `struct stat` (144 bytes on arm64; std passes a 256-byte buffer):
-// `st_mode` (u16) at 4, `st_mtimespec` at 48, `st_size` at 96.
-pub(package) const STAT_BUF_SIZE: usize = 256
-pub(package) const STAT_MODE_AT: usize = 4
-pub(package) const STAT_SIZE_AT: usize = 96
-pub(package) const STAT_MTIME_AT: usize = 48
-pub(package) const STAT_MTIME_NSEC_AT: usize = 56
-
 // `struct dirent` (64-bit inodes): `d_namlen` at 18, `d_type` at 20,
 // `d_name` at 21.
 pub(package) const DIRENT_NAMLEN: usize = 18
@@ -148,10 +136,8 @@ pub(package) const F_SETFD: i32 = 2
 pub(package) const FD_CLOEXEC: i32 = 1
 pub(package) const F_FULLFSYNC: i32 = 51
 
-// posix_spawn: every descriptor not named by a file action is closed in
-// the child.
-pub(package) const POSIX_SPAWN_SETSIGDEF: i16 = 4
-pub(package) const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 16384
+// poll.
+pub(package) const POLLIN: i16 = 1
 
 // kqueue (std.event's backend; D-348's facts).
 pub(package) const EVFILT_READ: i16 = 0 - 1
@@ -184,18 +170,11 @@ pub(package) const ULF_NO_ERRNO: u32 = 16777216
 
 // -- the macOS bodies of std.sys's per-OS functions -----------------------------
 
-/// The calling thread's `errno`.
-pub(package) fn errno() i32 {
-    // SAFETY: `__error` returns the calling thread's errno slot, valid for
-    // the thread's lifetime.
-    unsafe { __error().read() }
-}
+/// The calling thread's `errno` (std.sys.errno_slot, D-457).
+pub(package) fn errno() i32 { errno_slot.get() }
 
 /// Sets the calling thread's `errno`.
-pub(package) fn set_errno(v: i32) void {
-    // SAFETY: as in `errno`.
-    unsafe { __error().write(v) }
-}
+pub(package) fn set_errno(v: i32) void { errno_slot.set(v) }
 
 /// `std.sys.futex_wait` on macOS: `__ulock_wait2` (a timeout of 0 means
 /// forever to it, so a zero timeout waits one nanosecond).
@@ -295,7 +274,9 @@ fn set_blocking(fd: i32) bool {
 
 /// `accept`, then close-on-exec, `SO_NOSIGPIPE` and blocking mode on the
 /// new socket (BSD's `accept` copies the listener's `O_NONBLOCK`; std.net
-/// promises a blocking stream, as Linux's `accept4` gives).
+/// promises a blocking stream, as Linux's `accept4` gives).  std.sys calls
+/// it under its descriptor lock, after `accept_wait` (outside it) and
+/// `accept_pending` (inside it) said a connection is there.
 // SAFETY: `addr` / `len` are a writable socket-address buffer and its size
 pub(package) unsafe fn accept_fd(fd: i32, addr: *mut u8, len: *mut u32) i32 {
     // SAFETY: the caller's guarantee.
@@ -305,6 +286,56 @@ pub(package) unsafe fn accept_fd(fd: i32, addr: *mut u8, len: *mut u32) i32 {
     close_keep_errno(s)
     0 - 1
 }
+
+// One `poll` of `fd` for input; its result.
+fn poll_in(fd: i32, timeout_ms: i32) i32 {
+    var pfd: [2]i32 = [fd, POLLIN as i32]
+    // SAFETY: `pfd` is one writable `struct pollfd` (8 bytes).
+    unsafe { poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, timeout_ms) }
+}
+
+/// Waits, without the descriptor lock, until the listener `fd` has a
+/// connection: 1 at once for a non-blocking listener (its `accept` never
+/// waits), 0 when one is pending, -1 with errno EAGAIN after the accept
+/// time limit (`SO_RCVTIMEO`, as a blocking `accept` would) or another
+/// error.
+pub(package) fn accept_wait(fd: i32) i32 {
+    // SAFETY: `fcntl(F_GETFL)` takes no pointer.
+    let fl = unsafe { fcntl(fd, F_GETFL) }
+    if fl < 0 { return 0 - 1 }
+    if (fl & O_NONBLOCK) != 0 { return 1 }
+    var tv: [2]i64 = [0, 0]
+    var len: u32 = 16
+    // SAFETY: `tv` is a writable 16-byte `struct timeval` and `len` its size.
+    let r = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            @bit_cast(*mut u8, &mut tv as *mut [2]i64),
+            &mut len as *mut u32,
+        )
+    }
+    var ms: i32 = 0 - 1
+    if r == 0 and (tv[0] > 0 or tv[1] > 0) {
+        let usec = tv[1] & 0xffffffff
+        let total = tv[0].saturating_mul(1000).saturating_add((usec + 999) / 1000)
+        ms = i32.try_from(total.min(2147483647)) ?? 2147483647
+    }
+    loop {
+        let n = poll_in(fd, ms)
+        if n > 0 { return 0 }
+        if n == 0 {
+            set_errno(EAGAIN)
+            return 0 - 1
+        }
+        if errno() != 4 { return 0 - 1 }
+    }
+}
+
+/// Whether a blocking listener `fd` still has a pending connection (a
+/// `poll` that does not wait; another thread may have taken it).
+pub(package) fn accept_pending(fd: i32) bool { poll_in(fd, 0) > 0 }
 
 /// The flags of every `send` / `sendto`: none (`SO_NOSIGPIPE` is set on
 /// the socket instead).
@@ -318,17 +349,6 @@ pub(package) fn sockaddr_head(family: i32, len: u32) u16 {
 
 /// The family of a socket address from its first two bytes.
 pub(package) fn sockaddr_family(head: u16) i32 { (head >> 8) as i32 }
-
-/// `fstat(fd)` when `fd >= 0`, else `stat(path)`, into `buf`; 0 or -1
-/// with errno.
-// SAFETY: `path` is a NUL-terminated string, `buf` 256 writable bytes
-pub(package) unsafe fn stat_raw(fd: i32, path: *u8, buf: *mut u8) i32 {
-    // SAFETY: the caller's guarantee; a `struct stat` is 144 bytes.
-    unsafe {
-        if fd >= 0 { return fstat(fd, buf) }
-        stat(path, buf)
-    }
-}
 
 /// Data and metadata on the disk: `F_FULLFSYNC` (a plain `fsync` leaves
 /// them in the drive's cache on macOS), `fsync` where the filesystem has
@@ -393,18 +413,6 @@ pub(package) unsafe fn random_bytes(buf: *mut u8, n: usize) isize {
     isize.try_from(k) ?? 0 - 1
 }
 
-/// The `posix_spawnattr` flags std sets: SETSIGDEF and CLOEXEC_DEFAULT.
-pub(package) fn spawn_flags() i16 { POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT }
-
-/// The file action that keeps the parent's `fd` open in the child: with
-/// POSIX_SPAWN_CLOEXEC_DEFAULT every descriptor no action names is closed,
-/// so an inherited stdin / stdout / stderr needs `addinherit_np`.
-// SAFETY: `fa` is an initialized `posix_spawn_file_actions_t`
-pub(package) unsafe fn inherit_fd(fa: *mut u8, fd: i32) i32 {
-    // SAFETY: the caller's guarantee.
-    unsafe { posix_spawn_file_actions_addinherit_np(fa, fd) }
-}
-
 test "struct kevent is 32 bytes" {
     testing.expect(KEvent.size == 32 and KEvent.align == 8)?
 }
@@ -412,11 +420,7 @@ test "struct kevent is 32 bytes" {
 test "the macOS socket address starts with its length" {
     let h = sockaddr_head(30, 28)
     testing.expect(h == 28 + 30 * 256 and sockaddr_family(h) == 30)?
-    testing.expect(send_flags() == 0 and spawn_flags() == 16388)?
-}
-
-test "stat offsets are inside the buffer" {
-    testing.expect(STAT_MTIME_NSEC_AT + 4 <= STAT_BUF_SIZE and STAT_SIZE_AT + 8 <= 144)?
+    testing.expect(send_flags() == 0)?
 }
 
 test "macOS errno round trip" {

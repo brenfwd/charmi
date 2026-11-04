@@ -263,19 +263,21 @@ class FixerTests(unittest.TestCase):
 
 class SeamTests(unittest.TestCase):
     def test_futex_behind_one_pair(self):
-        # Phase 6h (D-384): the pair's Linux body is in std/sys/linux.charmi,
-        # its macOS body (`__ulock_*`) in std/sys/macos.charmi.
+        # Phase 6h (D-384), D-458: the pair's Linux body is std.sys's POSIX
+        # parking lot (no raw system call anywhere in std), its macOS body
+        # (`__ulock_*`) in std/sys/macos.charmi.
         std = os.path.join(REPO, "std")
         users = []
         for name in project.module_files_under(std):
             with open(name, encoding="utf-8") as f:
-                text = f.read()
-            if "FUTEX_WAIT" in text or "FUTEX_WAKE" in text or "sys_futex()" in text or "__ulock" in text:
+                text = "\n".join(ln.split("//")[0] for ln in f)  # code, not comments
+            self.assertIsNone(re.search(r"\bsyscall\b|FUTEX_WAIT|FUTEX_WAKE", text), name)
+            if "pthread_cond_timedwait" in text or "__ulock" in text:
                 users.append(os.path.relpath(name, std))
-        self.assertEqual(sorted(users), ["sys/linux.charmi", "sys/macos.charmi"])
-        with open(os.path.join(std, "sys", "linux.charmi"), encoding="utf-8") as f:
+        self.assertEqual(sorted(users), ["sys.charmi", "sys/macos.charmi"])
+        with open(os.path.join(std, "sys.charmi"), encoding="utf-8") as f:
             sys_text = f.read()
-        self.assertEqual(len(re.findall(r"raw\.syscall6\(\s*raw\.nr_futex\(\)", sys_text)), 2)
+        self.assertEqual(len(re.findall(r"\.Linux => park_(?:wait|wake)\(", sys_text)), 2)
 
 
 class RobustTests(unittest.TestCase):

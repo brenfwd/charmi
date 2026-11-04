@@ -84,6 +84,7 @@ import os
 import re
 import sys
 import tempfile
+from typing import Callable
 
 import llvmlite.binding as llvm
 from llvmlite import ir
@@ -104,8 +105,13 @@ from .diagnostics import CodegenError, Span
 
 
 # The size of ``heap.process_state``'s global (phase 5b): room for std's
-# process Gpa state (std/heap.charmi checks it fits, `ProcessState`).
-PROCESS_STATE_SIZE = 1024
+# process Gpa state (std/heap.charmi checks it fits, `ProcessState`), from
+# byte 1024 std.sys.park's buckets (D-458).
+PROCESS_STATE_SIZE = 16384
+
+# The words of ``sys.c_layout`` (decisions D-458), in order: std/sys.charmi
+# reads them by index.
+C_LAYOUT_FIELDS = ("mode_at", "size_at", "mtime_at", "mtime_nsec_at", "mutex_size", "cond_size")
 
 
 # Phase 6i (std.fiber, decisions D-391): the context switch.  A fiber
@@ -184,30 +190,6 @@ FIBER_SWITCH_AARCH64_CODE = bytes.fromhex(
     "476dec37486dee3f496dff830291c0035fd6290040f93f010091e00301aafd031faafe031faa40001fd6")
 
 
-# The raw system call (phase 7d, D-450; ``sys.syscall``): ``charmi:syscall(n,
-# a0..a5)`` as a C function.  x86-64: the call number to rax, the arguments to
-# rdi, rsi, rdx, r10, r8, r9 (the seventh C argument is on the stack), `syscall`.
-# AArch64: the number to x8, the arguments to x0-x5, `svc #0`.  The kernel
-# returns the result (or a negated errno) in rax / x0.
-SYSCALL_X86_64 = (
-    "movq %rdi, %rax", "movq %rsi, %rdi", "movq %rdx, %rsi", "movq %rcx, %rdx", "movq %r8, %r10",
-    "movq %r9, %r8", "movq 8(%rsp), %r9", "syscall", "retq",
-)
-SYSCALL_AARCH64 = (
-    "mov x8, x0", "mov x0, x1", "mov x1, x2", "mov x2, x3", "mov x3, x4", "mov x4, x5", "mov x5, x6",
-    "svc #0", "ret",
-)
-SYSCALL_X86_64_CODE = bytes.fromhex("4889f84889f74889d64889ca4d89c24d89c84c8b4c24080f05c3")
-SYSCALL_AARCH64_CODE = bytes.fromhex("e80300aae00301aae10302aae20303aae30304aae40305aae50306aa010000d4c0035fd6")
-
-
-def syscall_code(triple: str) -> bytes:
-    """The system-call stub's machine code for ``triple`` (D-450)."""
-    if targets.parse_triple(triple).arch == "aarch64":
-        return SYSCALL_AARCH64_CODE
-    return SYSCALL_X86_64_CODE
-
-
 def fiber_switch_asm(triple: str) -> tuple[str, ...]:
     """The switch's instructions for ``triple`` (phase 6i, D-391)."""
     if targets.parse_triple(triple).arch == "aarch64":
@@ -281,8 +263,13 @@ THREAD_SLACK = 64 * 1024
 STACK_ROUND = 64 * 1024  # thread stack sizes are multiples of this (any page size)
 START_TRIES = 3
 START_FAILED = 71  # the exit status when no such thread can be made (EX_OSERR)
-MAP_PRIVATE = 2  # mmap flags and protections of the static start-up (Linux, both architectures)
+# The start-up maps the main thread's stack itself (D-458): `mmap` flags and
+# protections (MAP_PRIVATE and PROT_* are the same on Linux and macOS;
+# MAP_ANONYMOUS is 0x20 on Linux, MAP_ANON 0x1000 on macOS).
+MAP_PRIVATE = 2
 MAP_ANONYMOUS_LINUX = 0x20
+MAP_ANON_DARWIN = 0x1000
+PROT_NONE = 0
 PROT_READ_WRITE = 3
 TEST_USAGE = 2  # a test executable run without a valid test index (phase 5a, decisions D-215)
 ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc, 32 in LLVM-libc, 64 on macOS; probed, D-388, D-449)
@@ -342,6 +329,28 @@ class Options:
         # The build's `targets.TargetInfo` (phase 5.3, D-324): the target
         # machine's CPU and features; None: the generic CPU.
         self.target = target
+        # The facts of the target's C headers (decisions D-457, D-458;
+        # ``cheaders``), asked for when the program uses the intrinsic that
+        # needs one: "errno" (the errno-address function's name),
+        # "spawn_chdir" (the `addchdir` file action's name), "layout"
+        # (``cheaders.LAYOUT_FIELDS``).  The driver's resolver reports D013
+        # itself; this default asks `cheaders` with the link's C compiler
+        # and no cache.
+        self.c_fact: Callable[[str], object] = self.default_c_fact
+
+    def default_c_fact(self, kind: str) -> object:
+        from . import cheaders, driver
+        triple = target_triple(self)
+        cc = driver.linker_command()
+        if kind == "errno":
+            value, why = cheaders.errno_function(triple, cc)
+        elif kind == "spawn_chdir":
+            value, why = cheaders.spawn_chdir_function(triple, cc)
+        else:
+            value, why = cheaders.c_layout(triple, cc)
+        if not value:
+            raise CodegenInternalError("cannot read the target's C headers (" + kind + "): " + why)
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +705,7 @@ class ModuleGen:
         # Phase 6i (D-391): the context switch, the entry of a fresh fiber
         # stack and the thread-local slot std.fiber keeps its scheduler in.
         self.fiber_switch_fn: ir.GlobalVariable | None = None
-        self.syscall_stub_fn: ir.GlobalVariable | None = None
+        self.errno_location_fn: ir.Value | None = None
         self.fiber_entry_fn: ir.Function | None = None
         self.fiber_slot_global: ir.GlobalVariable | None = None
         # The function tables of the views (phase 4h, decisions D-202).
@@ -1151,10 +1160,9 @@ class ModuleGen:
     def foreign_limit(self) -> ir.Function:
         """``@"charmi:foreign_limit"()`` (phase 6a, D-336): on a thread
         Charmi did not start (the `@recursive` limit is still 0), sets the
-        limit to the lowest usable stack address plus ``STACK_RESERVE``
-        (``pthread_getattr_np`` / ``pthread_get_stackaddr_np``, as D-132's
-        start-up measures), or ``FOREIGN_STACK`` below the stack pointer
-        when the stack cannot be measured."""
+        limit ``FOREIGN_STACK`` below the stack pointer -- what P007 checked
+        the C entry against (no C library is asked for the thread's stack:
+        POSIX has no call for it, D-458)."""
         if self.foreign_limit_fn is not None:
             return self.foreign_limit_fn
         fn = ir.Function(self.module, ir.FunctionType(ir.VoidType(), []), name="charmi:foreign_limit")
@@ -1163,42 +1171,10 @@ class ModuleGen:
         fn.attributes.add("noinline")
         self.foreign_limit_fn = fn
         b = ir.IRBuilder(fn.append_basic_block("entry"))
-        attr_ty = ir.ArrayType(I64, ATTR_WORDS)
-        attr = b.alloca(attr_ty, name="attr")
-        lo_slot = b.alloca(self.ptr_type, name="stack.lo")
-        size_slot = b.alloca(I64, name="stack.size")
         sp = b.ptrtoint(b.call(self.stacksave(), []), I64, name="sp")
-        me = b.call(self.c_function("pthread_self", I64, []), [])
-        unknown = fn.append_basic_block("unknown")
-        measured = fn.append_basic_block("measured")
-        if is_darwin(target_triple(self.opts)):
-            top = b.ptrtoint(b.call(self.c_function("pthread_get_stackaddr_np", self.ptr_type, [I64]), [me]), I64)
-            size = b.call(self.c_function("pthread_get_stacksize_np", I64, [I64]), [me])
-            b.store(b.inttoptr(b.sub(top, size), self.ptr_type), lo_slot)
-            known = b.and_(b.icmp_unsigned("!=", top, ir.Constant(I64, 0)), b.icmp_unsigned("<=", size, top))
-            b.cbranch(known, measured, unknown)
-        elif is_static(self.opts):
-            # LLVM-libc has no `pthread_getattr_np` (decisions D-449): the
-            # stack of a thread Charmi did not start cannot be measured.
-            b.branch(unknown)
-        else:
-            pa = b.bitcast(attr, self.ptr_type)
-            rc = b.call(self.c_function("pthread_getattr_np", I32, [I64, self.ptr_type]), [me, pa])
-            got = fn.append_basic_block("got_attr")
-            b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), got, unknown)
-            b.position_at_end(got)
-            getstack = self.c_function("pthread_attr_getstack", I32, [self.ptr_type, self.ptr_type, self.ptr_type])
-            rc2 = b.call(getstack, [pa, b.bitcast(lo_slot, self.ptr_type), b.bitcast(size_slot, self.ptr_type)])
-            b.call(self.c_function("pthread_attr_destroy", I32, [self.ptr_type]), [pa])
-            b.cbranch(b.icmp_signed("==", rc2, ir.Constant(I32, 0)), measured, unknown)
-        b.position_at_end(unknown)
-        fallback = b.select(b.icmp_unsigned(">", sp, ir.Constant(I64, FOREIGN_STACK)),
-                            b.sub(sp, ir.Constant(I64, FOREIGN_STACK)), ir.Constant(I64, 1))
-        b.store(fallback, self.stack_limit())
-        b.ret_void()
-        b.position_at_end(measured)
-        lo = b.ptrtoint(b.load(lo_slot, typ=self.ptr_type), I64, name="lo")
-        b.store(b.add(lo, ir.Constant(I64, STACK_RESERVE)), self.stack_limit())
+        limit = b.select(b.icmp_unsigned(">", sp, ir.Constant(I64, FOREIGN_STACK)),
+                         b.sub(sp, ir.Constant(I64, FOREIGN_STACK)), ir.Constant(I64, 1))
+        b.store(limit, self.stack_limit())
         b.ret_void()
         return fn
 
@@ -1344,23 +1320,63 @@ class ModuleGen:
             self.fiber_switch_fn = gv
         return self.fiber_switch_fn
 
-    def syscall_stub(self) -> ir.Value:
-        """``charmi:syscall(n, a0, .., a5)``: the system-call stub of the
-        target (``SYSCALL_CODE``) as machine code in the text section, like
-        ``fiber_switch`` (llvmlite has only the host's assembly parser, so
-        inline ``svc #0`` could not be built on an x86-64 host).  A normal C
-        function of seven integer arguments."""
-        if self.syscall_stub_fn is None:
-            code = syscall_code(str(self.module.triple))
-            arr = ir.ArrayType(ir.IntType(8), len(code))
-            gv = ir.GlobalVariable(self.module, arr, name="charmi:syscall")
-            gv.linkage = "internal"
+    def spawn_chdir(self, b: ir.IRBuilder) -> ir.Value:
+        """``int NAME(posix_spawn_file_actions_t *, const char *)``, NAME the
+        ``addchdir`` file action the target's <spawn.h> declares (the
+        POSIX.1-2024 name, else the ``_np`` one; ``sys.spawn_addchdir``,
+        decisions D-458)."""
+        name = str(self.opts.c_fact("spawn_chdir"))
+        fnty = ir.FunctionType(I32, [self.ptr_type, self.ptr_type])
+        existing = self.module.globals.get(name)
+        if existing is None:
+            f = ir.Function(self.module, fnty, name=name)
+            f.attributes.add("nounwind")
+            return f
+        if isinstance(existing, ir.Function) and existing.function_type == fnty:
+            return existing
+        return b.bitcast(existing, ir.PointerType(fnty))
+
+    def c_layout_global(self) -> ir.Value:
+        """The private constant behind ``sys.c_layout`` (decisions D-458):
+        ``[C_LAYOUT_WORDS x i64]`` of the target's C headers -- the offsets
+        of ``struct stat``'s ``st_mode``, ``st_size``, ``st_mtim.tv_sec`` and
+        ``.tv_nsec``, then the sizes of ``pthread_mutex_t`` and
+        ``pthread_cond_t`` (``cheaders.c_layout``)."""
+        gv = self.module.globals.get(".charmi.c_layout")
+        if gv is None:
+            d = self.opts.c_fact("layout")
+            vals = [0] * len(C_LAYOUT_FIELDS)
+            if isinstance(d, dict) and len(d) > 0:
+                vals = [int(d[k]) for k in C_LAYOUT_FIELDS]
+            arr = ir.ArrayType(I64, len(vals))
+            gv = ir.GlobalVariable(self.module, arr, name=".charmi.c_layout")
+            gv.linkage = "private"
             gv.global_constant = True
-            gv.align = 16
-            gv.section = ".text"
-            gv.initializer = ir.Constant(arr, bytearray(code))
-            self.syscall_stub_fn = gv
-        return self.syscall_stub_fn
+            gv.unnamed_addr = True
+            gv.align = 8
+            gv.initializer = ir.Constant(arr, vals)
+        return gv
+
+    def errno_location(self, b: ir.IRBuilder) -> ir.Value:
+        """The C library's errno-address function (``sys.errno_location``,
+        decisions D-457): ``int *NAME(void)``, NAME what the target's
+        ``<errno.h>`` expands ``errno`` to (``cheaders``, through
+        ``Options.c_fact``), called through a cast when the program
+        declared the name with another type."""
+        if self.errno_location_fn is None:
+            name = str(self.opts.c_fact("errno"))
+            fnty = ir.FunctionType(self.ptr_type, [])
+            existing = self.module.globals.get(name)
+            if existing is None:
+                f = ir.Function(self.module, fnty, name=name)
+                f.attributes.add("nounwind")
+                existing = f
+            self.errno_location_fn = existing
+        f = self.errno_location_fn
+        fnty = ir.FunctionType(self.ptr_type, [])
+        if isinstance(f, ir.Function) and f.function_type == fnty:
+            return f
+        return b.bitcast(f, ir.PointerType(fnty))
 
     def fiber_entry(self) -> ir.Function:
         """``charmi:fiber_entry(ctx)``, where a fresh fiber stack starts
@@ -1875,26 +1891,33 @@ SIGPIPE = 13
 
 
 class StartupGen:
-    """The program's C entry point (decisions D-132).  The C `main` creates
-    a thread whose stack holds the main thread's stack (``Options.
-    main_stack``, the bound P007 checked), ``STACK_RESERVE`` below it and
-    ``THREAD_SLACK`` for the C library, runs the Charmi `main`
+    """The program's C entry point (decisions D-132, D-458).  The C `main`
+    maps a stack for the thread that runs the program -- ``mmap`` of a
+    ``STACK_ROUND`` guard (``PROT_NONE``) below the stack's bytes, those
+    made readable and writable with ``mprotect`` -- holding the main
+    thread's stack (``Options.main_stack``, the bound P007 checked),
+    ``STACK_RESERVE`` below it and ``THREAD_SLACK`` for the C library, gives
+    it to a thread with ``pthread_attr_setstack``, runs the Charmi `main`
     (``MAIN_SYMBOL``) on it, joins it and returns its status.  The thread
-    starts at ``START_SYMBOL``: it measures the stack below its stack
-    pointer (``pthread_getattr_np``, ``pthread_attr_getstack``); with less
-    than the main thread's stack plus ``STACK_RESERVE`` it reports the
-    deficit and returns at once, and `main` asks again for that much more
-    (at most ``START_TRIES`` times).  Otherwise it sets the thread's
-    ``@recursive`` stack limit (D-129) -- its stack pointer minus the main
-    thread's stack -- and calls the Charmi `main`.  When no thread can be
-    made the program prints a line to standard error and exits with
-    ``START_FAILED``, before any Charmi code ran.
+    starts at ``START_SYMBOL``: the stack's lowest usable address is known
+    (context slot 7), so it measures the room below its stack pointer
+    exactly, on every target and C library; with less than the main
+    thread's stack plus ``STACK_RESERVE`` (the C library keeps more than
+    ``THREAD_SLACK`` at the top) it reports the deficit and returns at once,
+    and `main` unmaps the stack and maps one that much larger (at most
+    ``START_TRIES`` times).  Otherwise it sets the thread's ``@recursive``
+    stack limit (D-129) -- its stack pointer minus the main thread's stack
+    -- and calls the Charmi `main`; a stack that overflows runs into the
+    guard (SIGSEGV).  When no thread can be made the program prints a line
+    to standard error and exits with ``START_FAILED``, before any Charmi
+    code ran.
 
-    The context the two share is ``[4 x i64]``: the deficit, the status (0
-    ran, 1 too small, 2 not measurable), the Charmi `main`'s result and --
-    for a test executable -- the test index.
-    The C functions are those of POSIX threads plus ``pthread_getattr_np``
-    (glibc, LLVM-libc); a program that declares one of them with another type
+    The context the two share is ``[8 x i64]``: the deficit, the status (0
+    ran, 1 too small), the Charmi `main`'s result, the test index of a test
+    executable, the C `main`'s argc, argv and envp, and the stack's lowest
+    usable address.
+    The C functions are POSIX's (``mmap``, ``mprotect``, ``munmap`` and the
+    pthread calls); a program that declares one of them with another type
     gets it called through a cast of its declaration.
 
     A test executable (phase 5a, decisions D-215; ``tests`` >= 0, the
@@ -1960,43 +1983,11 @@ class StartupGen:
         fn.attributes.add("nounwind")
         b = self.builder(fn)
         ctx = fn.args[0]
-        attr = b.alloca(self.attr_ty, name="attr")
-        lo_slot = b.alloca(self.ptr, name="stack.lo")
-        size_slot = b.alloca(I64, name="stack.size")
         sp = b.ptrtoint(b.call(m.stacksave(), []), I64, name="sp")
-        me = b.call(self.c_fn(b, "pthread_self", I64, []), [])
-        unknown = fn.append_basic_block("unknown")
-        measured = fn.append_basic_block("measured")
         null = ir.Constant(self.ptr, None)
-        if is_static(m.opts):
-            # A static build mapped this thread's stack itself (gen_main,
-            # D-449): its lowest usable address is in the context.
-            b.store(b.inttoptr(b.load(self.slot(b, ctx, 7), typ=I64), self.ptr), lo_slot)
-            b.branch(measured)
-        elif is_darwin(target_triple(m.opts)):
-            # macOS has no `pthread_getattr_np`: the stack's top address and
-            # size come from `pthread_get_stackaddr_np` / `_stacksize_np`.
-            top = b.ptrtoint(b.call(self.c_fn(b, "pthread_get_stackaddr_np", self.ptr, [I64]), [me]), I64)
-            size = b.call(self.c_fn(b, "pthread_get_stacksize_np", I64, [I64]), [me])
-            b.store(b.inttoptr(b.sub(top, size), self.ptr), lo_slot)
-            known = b.and_(b.icmp_unsigned("!=", top, ir.Constant(I64, 0)), b.icmp_unsigned("<=", size, top))
-            b.cbranch(known, measured, unknown)
-        else:
-            rc = b.call(self.c_fn(b, "pthread_getattr_np", I32, [I64, self.ptr]), [me, b.bitcast(attr, self.ptr)])
-            got = fn.append_basic_block("got_attr")
-            b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), got, unknown)
-            b.position_at_end(got)
-            rc2 = b.call(self.c_fn(b, "pthread_attr_getstack", I32, [self.ptr, self.ptr, self.ptr]),
-                         [b.bitcast(attr, self.ptr), b.bitcast(lo_slot, self.ptr), b.bitcast(size_slot, self.ptr)])
-            b.call(self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr]), [b.bitcast(attr, self.ptr)])
-            b.cbranch(b.icmp_signed("==", rc2, ir.Constant(I32, 0)), measured, unknown)
-
-        b.position_at_end(unknown)
-        b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
-        b.ret(null)
-
-        b.position_at_end(measured)
-        lo = b.ptrtoint(b.load(lo_slot, typ=self.ptr), I64, name="lo")
+        # The C `main` mapped this thread's stack: its lowest usable
+        # address is in the context (D-458).
+        lo = b.load(self.slot(b, ctx, 7), typ=I64, name="lo")
         need = m.opts.main_stack + STACK_RESERVE
         room = b.select(b.icmp_unsigned(">", sp, lo), b.sub(sp, lo), ir.Constant(I64, 0), name="room")
         enough = b.icmp_unsigned(">=", room, ir.Constant(I64, need))
@@ -2103,81 +2094,6 @@ class StartupGen:
         b.position_at_end(good)
         b.store(b.load(val), self.slot(b, ctx, 3))
 
-    def start_failed(self, b: ir.IRBuilder) -> None:
-        """The start-up failure line on standard error and ``START_FAILED``."""
-        text = (f"charmi: cannot start the main thread: no thread with a stack of "
-                f"{thread_stack_size(self.m.opts.main_stack)} bytes\n")
-        self.write_stderr(b, self.message("charmi:start_failed", text))
-        b.ret(ir.Constant(I32, START_FAILED))
-
-    def gen_main_static(self, fn: ir.Function, b: ir.IRBuilder, attr: ir.Value, tid: ir.Value, ctx: ir.Value,
-                        start: ir.Function) -> None:
-        """The rest of the C `main` of a static build (decisions D-449).
-        LLVM-libc has no ``pthread_getattr_np``, so nothing is measured: the
-        start-up maps the stack itself -- ``mmap`` of a ``STACK_ROUND`` guard
-        (``PROT_NONE``) and the ``thread_stack_size`` bytes of stack, the
-        latter made readable and writable by ``mprotect`` -- and gives it to
-        the thread with ``pthread_attr_setstack``.  The usable stack's lowest
-        address goes to the thread in context slot 7; a stack that overflows
-        runs into the guard and is a SIGSEGV.  The thread's status is 0 (ran)
-        or the program fails with the start-up line: there is no retry."""
-        m = self.m
-        total = thread_stack_size(m.opts.main_stack)
-        fail = fn.append_basic_block("fail")
-        mapped = fn.append_basic_block("mapped")
-        protected = fn.append_basic_block("protected")
-        create = fn.append_basic_block("create")
-        b.store(ir.Constant(I64, 0), self.slot(b, ctx, 0))
-        b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
-        mmap = self.c_fn(b, "mmap", self.ptr, [self.ptr, I64, I32, I32, I32, I64])
-        base = b.call(mmap, [ir.Constant(self.ptr, None), ir.Constant(I64, STACK_ROUND + total), ir.Constant(I32, 0),
-                             ir.Constant(I32, MAP_PRIVATE | MAP_ANONYMOUS_LINUX), ir.Constant(I32, -1),
-                             ir.Constant(I64, 0)])
-        base_bits = b.ptrtoint(base, I64)
-        b.cbranch(b.icmp_signed("==", base_bits, ir.Constant(I64, -1)), fail, mapped)
-
-        b.position_at_end(mapped)
-        lo_bits = b.add(base_bits, ir.Constant(I64, STACK_ROUND))
-        lo = b.inttoptr(lo_bits, self.ptr)
-        rc = b.call(self.c_fn(b, "mprotect", I32, [self.ptr, I64, I32]),
-                    [lo, ir.Constant(I64, total), ir.Constant(I32, PROT_READ_WRITE)])
-        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), protected, fail)
-
-        b.position_at_end(protected)
-        b.store(lo_bits, self.slot(b, ctx, 7))
-        b.call(self.c_fn(b, "pthread_attr_init", I32, [self.ptr]), [attr])
-        destroy = self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr])
-        rc = b.call(self.c_fn(b, "pthread_attr_setstack", I32, [self.ptr, self.ptr, I64]),
-                    [attr, lo, ir.Constant(I64, total)])
-        bad_attr = fn.append_basic_block("bad_attr")
-        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), create, bad_attr)
-
-        b.position_at_end(bad_attr)
-        b.call(destroy, [attr])
-        b.branch(fail)
-
-        b.position_at_end(create)
-        rc = b.call(self.c_fn(b, "pthread_create", I32, [self.ptr, self.ptr, self.ptr, self.ptr]),
-                    [b.bitcast(tid, self.ptr), attr, start, b.bitcast(ctx, self.ptr)])
-        b.call(destroy, [attr])
-        join = fn.append_basic_block("join")
-        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), join, fail)
-
-        b.position_at_end(join)
-        rc = b.call(self.c_fn(b, "pthread_join", I32, [I64, self.ptr]), [b.load(tid), ir.Constant(self.ptr, None)])
-        joined = fn.append_basic_block("joined")
-        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), joined, fail)
-
-        b.position_at_end(joined)
-        done = fn.append_basic_block("done")
-        b.cbranch(b.icmp_unsigned("==", b.load(self.slot(b, ctx, 1)), ir.Constant(I64, 0)), done, fail)
-
-        b.position_at_end(done)
-        b.ret(b.trunc(b.load(self.slot(b, ctx, 2)), I32))
-
-        b.position_at_end(fail)
-        self.start_failed(b)
-
     def gen_main(self, start: ir.Function) -> None:
         m = self.m
         # `main(argc, argv, envp)` (phase 5f, D-255): argv / envp reach a
@@ -2209,35 +2125,61 @@ class StartupGen:
             self.parse_test_index(fn, b, ctx)
         b.store(ir.Constant(I64, thread_stack_size(m.opts.main_stack)), size)
         b.store(ir.Constant(I32, 0), tries)
-        if is_static(m.opts):
-            return self.gen_main_static(fn, b, attr, tid, ctx, start)
+        # (declared before the branch: a cast of a program's own declaration
+        # is an instruction of this block)
+        anon = MAP_ANON_DARWIN if is_darwin(target_triple(m.opts)) else MAP_ANONYMOUS_LINUX
+        mmap = self.c_fn(b, "mmap", self.ptr, [self.ptr, I64, I32, I32, I32, I64])
+        munmap = self.c_fn(b, "munmap", I32, [self.ptr, I64])
+        mprotect = self.c_fn(b, "mprotect", I32, [self.ptr, I64, I32])
+        destroy = self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr])
+        attr_init = self.c_fn(b, "pthread_attr_init", I32, [self.ptr])
+        setstack = self.c_fn(b, "pthread_attr_setstack", I32, [self.ptr, self.ptr, I64])
+        create_fn = self.c_fn(b, "pthread_create", I32, [self.ptr, self.ptr, self.ptr, self.ptr])
+        join_fn = self.c_fn(b, "pthread_join", I32, [I64, self.ptr])
         loop = fn.append_basic_block("try")
         b.branch(loop)
+
+        fail = fn.append_basic_block("fail")
+        unmap_fail = fn.append_basic_block("unmap_fail")
 
         b.position_at_end(loop)
         b.store(ir.Constant(I64, 0), self.slot(b, ctx, 0))
         b.store(ir.Constant(I64, 2), self.slot(b, ctx, 1))
-        b.call(self.c_fn(b, "pthread_attr_init", I32, [self.ptr]), [attr])
-        destroy = self.c_fn(b, "pthread_attr_destroy", I32, [self.ptr])
-        rc = b.call(self.c_fn(b, "pthread_attr_setstacksize", I32, [self.ptr, I64]), [attr, b.load(size)])
+        total = b.load(size, name="total")
+        mapped_len = b.add(total, ir.Constant(I64, STACK_ROUND), name="mapped_len")
+        base = b.call(mmap, [ir.Constant(self.ptr, None), mapped_len, ir.Constant(I32, PROT_NONE),
+                             ir.Constant(I32, MAP_PRIVATE | anon), ir.Constant(I32, -1), ir.Constant(I64, 0)])
+        base_bits = b.ptrtoint(base, I64, name="base")
+        mapped = fn.append_basic_block("mapped")
+        b.cbranch(b.icmp_signed("==", base_bits, ir.Constant(I64, -1)), fail, mapped)
+
+        b.position_at_end(mapped)
+        lo_bits = b.add(base_bits, ir.Constant(I64, STACK_ROUND), name="lo")
+        lo = b.inttoptr(lo_bits, self.ptr)
+        rc = b.call(mprotect, [lo, total, ir.Constant(I32, PROT_READ_WRITE)])
+        protected = fn.append_basic_block("protected")
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), protected, unmap_fail)
+
+        b.position_at_end(protected)
+        b.store(lo_bits, self.slot(b, ctx, 7))
+        b.call(attr_init, [attr])
+        rc = b.call(setstack, [attr, lo, total])
         create = fn.append_basic_block("create")
         bad_attr = fn.append_basic_block("bad_attr")
-        fail = fn.append_basic_block("fail")
         b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), create, bad_attr)
 
         b.position_at_end(bad_attr)
         b.call(destroy, [attr])
-        b.branch(fail)
+        b.branch(unmap_fail)
 
         b.position_at_end(create)
-        rc = b.call(self.c_fn(b, "pthread_create", I32, [self.ptr, self.ptr, self.ptr, self.ptr]),
-                    [b.bitcast(tid, self.ptr), attr, start, b.bitcast(ctx, self.ptr)])
+        rc = b.call(create_fn, [b.bitcast(tid, self.ptr), attr, start, b.bitcast(ctx, self.ptr)])
         b.call(destroy, [attr])
         join = fn.append_basic_block("join")
-        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), join, fail)
+        b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), join, unmap_fail)
 
         b.position_at_end(join)
-        rc = b.call(self.c_fn(b, "pthread_join", I32, [I64, self.ptr]), [b.load(tid), ir.Constant(self.ptr, None)])
+        rc = b.call(join_fn, [b.load(tid), ir.Constant(self.ptr, None)])
         joined = fn.append_basic_block("joined")
         b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), joined, fail)
 
@@ -2248,12 +2190,14 @@ class StartupGen:
         not_done = fn.append_basic_block("not_done")
         b.cbranch(b.icmp_unsigned("==", status, ir.Constant(I64, 0)), done, not_done)
         b.position_at_end(not_done)
-        b.cbranch(b.icmp_unsigned("==", status, ir.Constant(I64, 1)), retry, fail)
+        b.cbranch(b.icmp_unsigned("==", status, ir.Constant(I64, 1)), retry, unmap_fail)
 
         b.position_at_end(done)
         b.ret(b.trunc(b.load(self.slot(b, ctx, 2)), I32))
 
         b.position_at_end(retry)
+        # The thread has ended: its stack is unmapped before a larger one.
+        b.call(munmap, [base, mapped_len])
         t = b.add(b.load(tries), ir.Constant(I32, 1))
         b.store(t, tries)
         grow = fn.append_basic_block("grow")
@@ -2264,6 +2208,10 @@ class StartupGen:
                        ir.Constant(I64, -STACK_ROUND))
         b.store(b.add(b.load(size), extra), size)
         b.branch(loop)
+
+        b.position_at_end(unmap_fail)
+        b.call(munmap, [base, mapped_len])
+        b.branch(fail)
 
         b.position_at_end(fail)
         text = (f"charmi: cannot start the main thread: no thread with a stack of "
@@ -2788,20 +2736,6 @@ class FunctionGen:
             b.store(saved[k], globals_[k])
             k += 1
 
-    def raw_syscall(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
-        """``sys.syscall(n, a0, .., a5)`` (phase 7d, decisions D-450): one
-        Linux system call through ``charmi:syscall`` (``ModuleGen.syscall_
-        stub``), a C-callable stub of machine code, and the kernel's raw
-        result: a negative errno on failure, never libc's -1 convention.
-        The call may read and write any memory."""
-        if len(rv.args) != 7:
-            raise CodegenInternalError("sys.syscall takes the number and six arguments")
-        args = [self.operand(a) for a in rv.args]
-        m = self.m
-        fnty = ir.FunctionType(I64, [I64] * 7)
-        r = self.builder.call(self.builder.bitcast(m.syscall_stub(), ir.PointerType(fnty)), args)
-        self.builder.store(r, self.place_address(dest))
-
     def intrinsic(self, rv: cir.Intrinsic, dest: cir.Place) -> None:
         """A std ``@intrinsic`` (``cir.Intrinsic``): "mem.leak" and
         "mem.uninit" emit no code (the destination keeps whatever its slot
@@ -2839,8 +2773,26 @@ class FunctionGen:
         if name == "fiber.switch":
             self.fiber_switch(rv)
             return
-        if name == "sys.syscall":
-            self.raw_syscall(rv, dest)
+        if name == "sys.errno_location":
+            r = self.builder.call(self.m.errno_location(self.builder), [])
+            self.builder.store(r, self.place_address(dest))
+            return
+        if name == "sys.spawn_addchdir":
+            fa = self.operand(rv.args[0])
+            path = self.operand(rv.args[1])
+            r = self.builder.call(self.m.spawn_chdir(self.builder), [fa, path])
+            self.builder.store(r, self.place_address(dest))
+            return
+        if name == "sys.c_layout":
+            self.builder.store(self.m.c_layout_global(), self.place_address(dest))
+            return
+        if name == "thread.set_stack_low":
+            # std.thread's trampoline (D-458): the thread's stack is exactly
+            # known, so the `@recursive` limit is its lowest usable address
+            # plus STACK_RESERVE (D-129).  Nothing without `@recursive`.
+            lo = self.operand(rv.args[0])
+            if self.m.has_recursive:
+                self.builder.store(self.builder.add(lo, ir.Constant(I64, STACK_RESERVE)), self.m.stack_limit())
             return
         if name == "crypto.secure_zero":
             # Phase 6f (D-370): a volatile memset, which no optimization

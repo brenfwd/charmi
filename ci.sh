@@ -61,10 +61,11 @@
 # The static stage (phase 7d, decisions D-453; tools/ci_static.sh) builds and
 # runs `--static` executables (x86-64 natively, AArch64 under qemu) against
 # LLVM-libc.  Building LLVM-libc (tools/llvm_libc_build.py: the pinned
-# llvm-project 22.1.2 tarball, `cmake`, `ninja` and PyYAML from uv wheels,
-# the system clang, zig's lld and kernel headers) takes about 100 s for both
-# architectures at -j16 and peaks at 5.9 GB in its memory-capped scope
-# (measured 2026-11-03, D-455); it is not part of the
+# llvm-project 22.1.2 tarball with tools/llvm-libc-patches applied, `cmake`,
+# `ninja` and PyYAML from uv wheels, the system clang, zig's lld and kernel
+# headers) takes about 100 s for both architectures at -j16 and peaks at
+# 5.9 GB in its memory-capped scope (measured 2026-11-03, D-455; with the
+# patches 300 s at -j6 on a busy host, D-456); it is not part of the
 # default run: with no cache in $CHARMI0_LLVM_LIBC_CACHE (default
 # ~/.cache/charmi0/llvm-libc) the stage prints why it skipped and passes;
 # CHARMI_STATIC_BUILD=1 builds it first, and CHARMI_CI=1 (CI mode) makes a

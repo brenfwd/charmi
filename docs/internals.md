@@ -2627,13 +2627,15 @@ answer.  Only top-level answers are stored: an inner False may be partial
   (nothing of this is emitted otherwise).
 * The start-up (phase 3d, D-132; `StartupGen`): the Charmi `main` is the
   internal, `noinline` `@"charmi:main"` (`MAIN_SYMBOL`, `llvm_symbol`);
-  the C `@main` makes a POSIX thread with a stack of
-  `thread_stack_size(Options.main_stack)` (the main thread's stack +
-  `STACK_RESERVE` + `THREAD_SLACK`), joins it and returns its result; the
-  thread starts at `@"charmi:start"` (`START_SYMBOL`), which measures the
-  stack below its stack pointer (`pthread_getattr_np`) and either reports
-  the deficit (`main` retries with more, `START_TRIES` in all) or sets the
-  limit and calls `@"charmi:main"`.  With no thread: a line on standard
+  the C `@main` maps a stack of `thread_stack_size(Options.main_stack)`
+  (the main thread's stack + `STACK_RESERVE` + `THREAD_SLACK`) above a
+  `STACK_ROUND` `PROT_NONE` guard (`mmap`, `mprotect`; D-458, on every
+  target), gives it to a POSIX thread with `pthread_attr_setstack`, joins
+  it and returns its result; the thread starts at `@"charmi:start"`
+  (`START_SYMBOL`), which takes the stack's lowest address from context
+  slot 7, measures the room below its stack pointer and either reports the
+  deficit (`main` unmaps the stack and maps a larger one, `START_TRIES` in
+  all) or sets the limit and calls `@"charmi:main"`.  With no thread: a line on standard
   error, exit status `START_FAILED` (71).  With `-g` both get an artificial
   `DISubprogram` (`DebugInfo.startup_subprogram`).  The driver links with
   `-pthread`.
@@ -3022,7 +3024,7 @@ manifest first -- and passed to `cc` after the objects and before the `-l` libra
 first-seen order).  `Options.emit_obj_path` (`--emit-obj PATH`) adds the "object" stage (`write_object`): the
 module's object, with the start-up only when the program has `main`; given alone, no executable is linked.
 
-### Static executables (phase 7d, D-447..D-455)
+### Static executables (phase 7d, D-447..D-457)
 
 charmi0/staticlink.py (stdlib only) is the shared module: the LLVM-libc directory (`find_libc`: `--llvm-libc` /
 `[build] llvm-libc`, `$CHARMI0_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture; the
@@ -3049,24 +3051,46 @@ help; the span comes from `Result.extern_spans`, kept in the build cache) and ca
 unknown architecture is D012 in `settle_static`.  `testrun.OPENSSL_FILES` (left out of `charmi0 test std --static`)
 includes the facade std/crypto.charmi.
 
-`std.target.is_static()` is the typed intrinsic `target.is_static` (`sema.TYPED_INTRINSICS`, an `HBoolLit`).  The run-time
-intrinsic `sys.syscall` (`sema.RUNTIME_INTRINSICS`, 7 `usize` arguments, an `isize` result, the raw kernel result) is a
-call of `charmi:syscall`, a constant of machine code in `.text` (`codegen.SYSCALL_*`, like the fiber switch: llvmlite has
-only the host's assembly parser); std.sys.raw (std/sys/raw.charmi) builds the C-convention wrappers on it (`statx`,
-`eventfd`, `clock_nanosleep`, the socket calls, `spawn` with `clone`/`execve`) and the futexes of every Linux build, and
-std.sys / std.sys.linux choose them with `comptime if target.is_static()` (the untaken branch references no symbol).
-The static start-up (`StartupGen.gen_main_static`): `mmap` of a `STACK_ROUND` guard plus the stack, `mprotect`, the stack
-given to `pthread_attr_setstack`, its lowest address in context slot 7; `gen_start` reads it instead of
-`pthread_getattr_np`; no retry loop; `foreign_limit` always takes the fallback.  A static object is compiled with the
-`static` relocation model (`create_target_machine`, D-454): local-exec thread-locals, no `__tls_get_addr`.
+`std.target.is_static()` is the typed intrinsic `target.is_static` (`sema.TYPED_INTRINSICS`, an `HBoolLit`).  std has no
+static-only C paths: the LLVM-libc cache entry is built with tools/llvm-libc-patches (D-456), so the start-up, std.sys
+and std.net call the same functions as a glibc build.  A static object is compiled with the `static` relocation model
+(`create_target_machine`, D-454): local-exec thread-locals, no `__tls_get_addr`.
 tools/llvm_libc_probe.py `--program OBJ --entrypoints tests/data/llvm_libc_entrypoints/<arch>.txt` is the per-program
-coverage check (`test_static.ProgramCoverageTests`; compiler-rt builtins and `__llvm_libc_errno` are counted apart).  `std.net.dns` (pure: query building and
-response parsing, bounded, tested with truncated and corrupted messages) and std.net's `resolve_files` are the resolver.
+coverage check (`test_static.ProgramCoverageTests` adds the entrypoint lines of the patch series to the upstream lists;
+compiler-rt builtins are counted apart).
 
-tools/llvm_libc_probe.py lists what static builds need (std's `extern "c"` blocks, `staticlink.STARTUP_STATIC`,
-`COMPILER_EMITTED`) and compares it with an archive or an upstream `entrypoints.txt`; tools/llvm_libc_build.py builds the
-cache (two `runtimes` builds: libc with scudo as its `malloc`, then the compiler-rt builtins against the libc's headers;
-zig's lld and kernel headers; D-455); tools/ci_static.sh is ci.sh's `static` stage; tests/unit/test_static.py (fake libc directories made with clang,
+`errno` (D-457): std.sys.errno_slot declares the run-time intrinsic `sys.errno_location` (`fn _() *mut i32`,
+`sema.RUNTIME_INTRINSICS`), the only way std reads or sets `errno`.  Codegen (`ModuleGen.errno_location`) declares and
+calls `ptr NAME()`, NAME from `codegen.Options.c_fact("errno")`, which the driver sets to `driver.c_fact_for`:
+charmi0/cheaders.py (stdlib only) preprocesses `#include <errno.h>` plus a marker and `errno` with the target's headers
+(`preprocessor_commands`: for a static build the LLVM-libc entry's `include/` and clang's resource directory with
+`-nostdinc`; otherwise the link's C compiler with `--target=`, then `zig cc -target` as the fallback for a cross target
+whose headers the compiler lacks) and parses the expansion (`errno_function_of_tokens`: `(*NAME())` under parentheses,
+casts, attributes, `__extension__`).  The answer is cached in `<build cache>/cheaders/<sha>.json` with the size and
+mtime of every header the line markers name and of the compiler executable.  D013 when no command gives an answer
+(codegen gets the placeholder `charmi.errno.unresolved`; the compile fails).  A static build's libc is resolved once
+per compile (`driver.static_libc`, kept in `Options` for the same `Diagnostics`), so D012 for a missing libc is
+reported once, at code generation.  The call graph counts the intrinsic as an extern call of `callgraph.ERRNO_STACK`
+(2048) bytes (`callgraph.ERRNO_FN`).
+
+The same machinery gives two more facts (D-458), each its own `cheaders.answer` kind and cache file:
+`sys.spawn_addchdir` (`unsafe fn(fa: *mut u8, path: *u8) i32`, declared in std/sys.charmi as
+`posix_spawn_file_actions_addchdir`) is lowered by `ModuleGen.spawn_chdir` to a call of the file action the
+preprocessed `<spawn.h>` declares (`spawn_chdir_of_text`: the POSIX.1-2024 name, else `_np`; the call graph counts
+it as `callgraph.SPAWN_CHDIR_FN`, 16384 bytes), and `sys.c_layout` (`fn() *usize`) is the address of the private
+constant `@".charmi.c_layout"` (`ModuleGen.c_layout_global`, `codegen.C_LAYOUT_FIELDS`: the offsets of
+`st_mode`, `st_size`, `st_mtim.tv_sec`, `.tv_nsec`, the sizes of `pthread_mutex_t`, `pthread_cond_t`).  The layout
+comes from compiling `cheaders.LAYOUT_PROBE` to assembly (`compiled_asm`: the preprocessor command with `-S -o FILE`)
+and reading the array back (`layout_of_asm`: `.quad` / `.xword` / `.8byte` after the label, `_`-prefixed on
+Mach-O); `layout_problem` refuses what std's 256-byte buffer and 64-byte parking-lot halves cannot hold.  D013 is
+reported once per compile (`driver.C_FACT_WHAT` names the first fact that failed).
+
+tools/llvm_libc_probe.py lists what static builds need (std's `extern "c"` blocks, `staticlink.STARTUP_C_FUNCTIONS`,
+`COMPILER_EMITTED`, and for an entry directory its `errno` function) and compares it with an archive or an upstream
+`entrypoints.txt`; tools/llvm_libc_build.py builds the cache (the pristine tree copied to `src/x-patched-<hash>` and
+the patch series applied with `git apply`, its contents in the recipe hash; two `runtimes` builds: libc with scudo as
+its `malloc`, then the compiler-rt builtins against the libc's headers; zig's lld and kernel headers; D-455, D-456;
+`--source DIR` builds a developer's tree incrementally into `<version>-<arch>-dev`); tools/ci_static.sh is ci.sh's `static` stage; tests/unit/test_static.py (fake libc directories made with clang,
 a `$CC` script that records its arguments) and the cache-gated RealLibcTests are the tests.
 
 ### `charmi0 bindgen` (phase 6b, D-340, D-341)
@@ -3475,18 +3499,18 @@ D-256's list, resolved:
 | --- | --- | --- |
 | errno | `__errno_location()` | `__error()` |
 | `O_*`, errno above 34, `CLOCK_MONOTONIC`, `_SC_*`, socket constants, `EAI_*` | generic / asm-generic values | BSD values (probed against the SDK headers) |
-| metadata | `statx` (256 bytes; mode 28, size 40, mtime 112 / 120) | `stat` / `fstat` (144 bytes; mode 4, mtime 48 / 56, size 96) |
+| metadata | POSIX `stat` / `fstat`, offsets from the headers (`sys.c_layout`, D-458; glibc x86-64 mode 24, mtime 88 / 96; LLVM-libc 16, 72 / 80) | `stat` / `fstat`, offsets from the headers (mode 4, mtime 48 / 56, size 96) |
 | `struct dirent` | `d_type` 18, `d_name` 19 | `d_namlen` 18, `d_type` 20, `d_name` 21 |
-| close-on-exec pipe | `pipe2(O_CLOEXEC)` | `pipe` + `fcntl(FD_CLOEXEC)`, under std.process's spawn lock; spawns use `POSIX_SPAWN_CLOEXEC_DEFAULT`, so each inherited stdio fd gets `addinherit_np` (D-390) |
-| accepted socket | `accept4(SOCK_CLOEXEC)` (never inherits `O_NONBLOCK`) | `accept` + `fcntl` close-on-exec and `O_NONBLOCK` cleared (BSD copies it from the listener) |
+| close-on-exec pipe | `pipe2(O_CLOEXEC)` | `pipe` + `fcntl(FD_CLOEXEC)` under std.sys's descriptor lock, which spawns hold too; no `POSIX_SPAWN_CLOEXEC_DEFAULT` or `addinherit_np` (D-458) |
+| accepted socket | `accept4(SOCK_CLOEXEC)` (never inherits `O_NONBLOCK`) | `poll` outside the descriptor lock, then `accept` + `fcntl` close-on-exec and `O_NONBLOCK` cleared under it (BSD copies it from the listener) |
 | sleep | `clock_nanosleep` (relative; absolute for `sleep_until`) | `nanosleep`; `sleep_until` recomputes what is left from the clock |
 | `File.sync` | `fsync` | `fcntl(F_FULLFSYNC)`, else `fsync` |
-| `posix_spawn_file_actions_addchdir_np` | glibc 2.29 | macOS 10.15 (below the minimum, 11) |
-| start-up stack | `pthread_getattr_np` | `pthread_get_stackaddr_np` / `_stacksize_np` |
+| `addchdir` file action | what `<spawn.h>` declares (`sys.spawn_addchdir`): glibc 2.29+ `_np`, LLVM-libc the POSIX.1-2024 name | `_np` (macOS 10.15, below the minimum, 11) |
+| start-up stack | mapped by the start-up (`mmap`, guard, `pthread_attr_setstack`) | the same |
 | SIGPIPE | `MSG_NOSIGNAL` on every send | `SO_NOSIGPIPE` on every socket, send flags 0 |
 | sockets | `SOCK_CLOEXEC` / `SOCK_NONBLOCK`, `accept4` | `socket` / `accept` + `fcntl`; `sin_len` before a one-byte family; `addrinfo`'s `ai_canonname` before `ai_addr` |
 | anonymous pages | `MAP_ANONYMOUS` = 32 | `MAP_ANON` = 0x1000 |
-| futex pair | `syscall(SYS_futex)` (202 / 98) | `__ulock_wait2` / `__ulock_wake` |
+| futex pair | std.sys's parking lot (`pthread_mutex_*`, `pthread_cond_*`, D-458) | `__ulock_wait2` / `__ulock_wake` |
 | event loop | epoll + eventfd | kqueue + `EVFILT_USER` (`KEvent`, 32 bytes) |
 | OS random bytes | `getrandom` | `getentropy` (256 bytes per call) |
 | page size | 4 KiB (x86-64), up to 64 KiB (aarch64) | 16 KiB |
@@ -3674,9 +3698,11 @@ examples and std's tests for whoever has one.
   umax / umin), `cmpxchg` (old value extracted; weak emitted strong),
   `fence` (none for Relaxed); `bool` through its byte.  The interpreter
   (`Evaluator.ev_atomic`) performs them on the cell a `VPtr` reaches.
-* **The futex layer** (std.sys): `futex_wait` / `futex_wake` over
-  `syscall(SYS_futex, FUTEX_*_PRIVATE)` (202 on x86-64, 98 on aarch64), the
-  only futex users (tests/unit/test_phase6d.py), and the three-state lock
+* **The futex layer** (std.sys): `futex_wait` / `futex_wake` -- on Linux
+  since D-458 a parking lot of 64 POSIX mutex / condition-variable buckets
+  from byte 1024 of `heap.process_state` (16 KiB), made on first use; before,
+  `syscall(SYS_futex, FUTEX_*_PRIVATE)` -- the only futex users
+  (tests/unit/test_phase6d.py), and the three-state lock
   word `lock_word` / `try_lock_word` / `unlock_word` used by `Mutex`,
   `Channel` and the process Gpa's lock (byte 1016 of `heap.process_state`).
   Phase 6h replaces the two bodies for macOS (D-356).

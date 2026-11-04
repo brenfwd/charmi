@@ -21,8 +21,12 @@ The symbol list is built from the standard library: every ``extern "c"``
 block and one-line ``extern "c" fn`` of std/**/*.charmi, the OpenSSL file
 (std/crypto/openssl.charmi) listed apart, the names only std/sys/macos.charmi
 declares dropped, plus the C functions the generated start-up calls
-(``charmi0.csyms.RUNTIME_SYMBOLS`` without the macOS ones) and the ones the
-compiler emits calls to (``staticlink.COMPILER_EMITTED``).
+(``staticlink.STARTUP_C_FUNCTIONS``) and the ones the compiler emits calls to
+(``staticlink.COMPILER_EMITTED``).  For ``--archive DIR`` (an LLVM-libc
+entry) the list also has the functions the entry's headers name for std's
+intrinsics (``charmi0.cheaders``): the one ``errno`` expands to
+(``sys.errno_location``, D-457) and the ``addchdir`` file action
+(``sys.spawn_addchdir``, D-458); it needs clang.
 """
 
 from __future__ import annotations
@@ -36,11 +40,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from charmi0 import staticlink  # noqa: E402  (stdlib only)
+from charmi0 import cheaders, staticlink  # noqa: E402  (stdlib only)
 
 OPENSSL_FILE = os.path.join("crypto", "openssl.charmi")
 MACOS_FILE = os.path.join("sys", "macos.charmi")
-MACOS_STARTUP = ("pthread_get_stackaddr_np", "pthread_get_stacksize_np")
 
 # The header each function belongs to, for grouping the missing ones.
 HEADERS = {
@@ -49,9 +52,12 @@ HEADERS = {
                "exp2f expf expm1 expm1f floor floorf fma fmaf fmod fmodf hypot hypotf log log10 log10f log1p "
                "log1pf log2 log2f logf nearbyint nearbyintf pow powf rint rintf round roundeven roundevenf "
                "roundf sin sinf sinh sinhf tan tanf tanh tanhf trunc truncf"),
-    "pthread.h": ("pthread_attr_destroy pthread_attr_getstack pthread_attr_init pthread_attr_setguardsize "
-                  "pthread_attr_setstacksize pthread_create pthread_getattr_np pthread_join pthread_self"),
-    "spawn.h": ("posix_spawn posix_spawn_file_actions_addchdir_np posix_spawn_file_actions_adddup2 "
+    "pthread.h": ("pthread_attr_destroy pthread_attr_init pthread_attr_setstack "
+                  "pthread_create pthread_join pthread_mutex_init pthread_mutex_lock "
+                  "pthread_mutex_unlock pthread_condattr_init pthread_condattr_setclock pthread_condattr_destroy "
+                  "pthread_cond_init pthread_cond_wait pthread_cond_timedwait pthread_cond_broadcast"),
+    "spawn.h": ("posix_spawn posix_spawn_file_actions_addchdir posix_spawn_file_actions_addchdir_np "
+                "posix_spawn_file_actions_adddup2 "
                 "posix_spawn_file_actions_addopen posix_spawn_file_actions_destroy posix_spawn_file_actions_init "
                 "posix_spawnattr_destroy posix_spawnattr_init posix_spawnattr_setflags "
                 "posix_spawnattr_setsigdefault posix_spawnp"),
@@ -61,17 +67,16 @@ HEADERS = {
     "sys/epoll.h": "epoll_create1 epoll_ctl epoll_wait",
     "sys/eventfd.h": "eventfd",
     "sys/mman.h": "mmap mprotect munmap",
-    "sys/stat.h": "mkdir statx",
+    "sys/stat.h": "fstat mkdir stat",
     "sys/auxv.h": "getauxval",
     "sys/random.h": "getrandom",
-    "sys/syscall.h": "syscall",
     "signal.h": "kill signal sigaddset sigemptyset",
     "dirent.h": "closedir opendir readdir",
     "poll.h": "poll",
     "sched.h": "sched_yield",
     "time.h": "clock_gettime clock_nanosleep",
     "stdlib.h": "abort",
-    "errno.h": "__errno_location",
+    "errno.h": "__errno_location __llvm_libc_errno",
     "sys/wait.h": "waitpid",
     "fcntl.h": "fcntl open",
 }
@@ -166,8 +171,7 @@ def symbol_list(std: str) -> dict[str, list[str]]:
     macos_only = macos_all - other
     libc |= other
     for n in staticlink.STARTUP_C_FUNCTIONS:
-        if n not in MACOS_STARTUP:
-            libc.add(n)
+        libc.add(n)
     for n in staticlink.COMPILER_EMITTED:
         libc.add(n)
     return {"libc": sorted(libc), "openssl": sorted(openssl), "macos": sorted(macos_only)}
@@ -201,6 +205,25 @@ def is_compiler_rt(name: str) -> bool:
         if name.endswith(suffix):
             return True
     return False
+
+
+def header_names(entry: str) -> tuple[list[str], str]:
+    """The functions std's intrinsics call in the LLVM-libc entry ``entry``
+    (what its headers name: the function ``errno`` calls,
+    ``cheaders.errno_function``, and the ``addchdir`` file action,
+    ``cheaders.spawn_chdir_function``; D-457, D-458), or [] and why."""
+    arch = "aarch64" if "aarch64" in os.path.basename(os.path.normpath(entry)) else "x86_64"
+    for name in ("x86_64", "aarch64"):
+        if os.path.isfile(os.path.join(entry, "lib", staticlink.builtins_name(name))):
+            arch = name
+    triple = arch + "-unknown-linux-llvm"
+    errno, why = cheaders.errno_function(triple, ["clang"], entry)
+    if errno == "":
+        return [], "errno: " + why
+    chdir, why = cheaders.spawn_chdir_function(triple, ["clang"], entry)
+    if chdir == "":
+        return [], "addchdir: " + why
+    return [errno, chdir], ""
 
 
 def archive_names(path: str) -> set[str]:
@@ -286,8 +309,15 @@ def main(argv: list[str]) -> int:
         return 0
     results: dict[str, dict] = {}
     for p in archives:
+        wanted = list(lists["libc"])
+        if os.path.isdir(p) and not program:
+            names, why = header_names(p)
+            if why != "":
+                sys.stderr.write("llvm_libc_probe: the headers of " + p + ": " + why + "\n")
+                return 1
+            wanted = sorted(set(wanted) | set(names))
         results["archive " + p] = (compare(program_undefined(program), archive_names(p)) if program
-                                   else compare(lists["libc"], archive_names(p)))
+                                   else compare(wanted, archive_names(p)))
     for p in entry_files:
         with open(p, encoding="utf-8") as f:
             have = entrypoint_names(f.read())

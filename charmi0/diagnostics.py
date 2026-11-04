@@ -342,6 +342,9 @@ ERROR_CODES: dict[str, str] = {
     # target, a target without static executables, a C compiler that is not
     # clang, or a function, library or std module that static builds lack.
     "D012": "static executables are not available",
+    # The facts of the target's C headers (decisions D-457, D-458): the
+    # headers could not be read, or say something std cannot use.
+    "D013": "a fact of the target's C headers (`errno`, the `addchdir` file action, `struct stat`) cannot be determined",
     "W001": "an `E!T` value in statement position is never used",
     "I001": "internal compiler error",
 }

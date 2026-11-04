@@ -246,8 +246,7 @@ pub fn main(env: Env) !void {
         want = {"read", "write", "recv", "send", "poll", "close", "fcntl", "connect", "setsockopt", "getsockopt",
                 "clock_gettime", "shutdown", "getsockname", "getpeername"}
         found: dict[str, str] = {}
-        for rel in ("std/sys.charmi", "std/sys/cnet.charmi", "std/sys/linux.charmi", "std/sys/macos.charmi",
-                    "std/sys/raw.charmi"):
+        for rel in ("std/sys.charmi", "std/sys/linux.charmi", "std/sys/macos.charmi"):
             with open(os.path.join(REPO, rel)) as f:
                 lines = f.read().split("\n")
             for i, line in enumerate(lines):
@@ -256,11 +255,15 @@ pub fn main(env: Env) !void {
                     h = re.match(r"\s+@stack_hint\((\d+)\)", lines[i - 1])
                     if h:
                         found[m.group(1)] = h.group(1)
-        for name in sorted(want | {"accept4", "accept", "epoll_ctl", "epoll_wait", "kevent", "__errno_location",
-                                   "__error", "socket", "getpagesize", "sched_yield", "clock_nanosleep",
+        for name in sorted(want | {"accept4", "accept", "epoll_ctl", "epoll_wait", "kevent",
+                                   "socket", "getpagesize", "sched_yield", "clock_nanosleep",
                                    "nanosleep", "__ulock_wait2", "__ulock_wake", "mmap", "munmap",
-                                   "mprotect"}):
+                                   "mprotect", "pthread_mutex_lock", "pthread_mutex_unlock",
+                                   "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_broadcast"}):
             self.assertEqual(found.get(name), "2048", name)
+        # the C library's errno function (std.sys.errno_slot's intrinsic, D-457)
+        from charmi0 import callgraph
+        self.assertEqual(callgraph.ERRNO_STACK, 2048)
 
     def test_closure_parameters_named_for_fibers(self):
         # Phase 6i review #7: the C011 for a fiber closure with parameters

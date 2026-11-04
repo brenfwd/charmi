@@ -351,15 +351,18 @@ class IrTests(unittest.TestCase):
             calls = set(re.findall(r"call [^\n]*@\"?([\w.]+)\"?\(", text))
             if OS_OF[t] == "macos":
                 self.assertIn("__error", calls)
-                for name in ("__errno_location", "statx", "clock_nanosleep", "pthread_getattr_np"):
+                for name in ("__errno_location", "statx", "clock_nanosleep", "pthread_getattr_np",
+                             "pthread_get_stackaddr_np"):
                     self.assertNotIn(name, calls, t)
-                self.assertTrue({"fstat", "nanosleep", "fcntl", "pthread_get_stackaddr_np"} <= calls, calls)
+                self.assertTrue({"fstat", "nanosleep", "fcntl", "mmap", "pthread_attr_setstack"} <= calls, calls)
                 flags = (1 | 512 | 1024, 16777216)  # O_WRONLY | O_CREAT | O_TRUNC, O_CLOEXEC
             else:
                 self.assertIn("__errno_location", calls)
-                for name in ("__error", "fstat", "nanosleep", "pthread_get_stackaddr_np"):
+                for name in ("__error", "statx", "nanosleep", "syscall", "pthread_getattr_np",
+                             "pthread_get_stackaddr_np"):
                     self.assertNotIn(name, calls, t)
-                self.assertTrue({"statx", "clock_nanosleep", "fsync", "pthread_getattr_np"} <= calls, calls)
+                # POSIX stat / fstat and the start-up's own stack (D-458)
+                self.assertTrue({"fstat", "clock_nanosleep", "fsync", "mmap", "pthread_attr_setstack"} <= calls, calls)
                 flags = (1 | 64 | 512, 524288)
             opens = re.findall(r"call i32 \(ptr, i32, \.\.\.\) @open\(ptr [^,]+, i32 (\d+|%[\w.]+)", text)
             self.assertTrue(len(opens) > 0, t)
@@ -374,14 +377,14 @@ class IrTests(unittest.TestCase):
     def test_unused_externs_are_no_symbols(self):
         # The other OS's externs are declared (both per-OS modules are
         # checked) but nothing calls them, so the object never names them.
-        linux_only = (b"__errno_location", b"statx", b"pipe2", b"accept4", b"epoll_", b"eventfd", b"getrandom",
-                      b"clock_nanosleep", b"pthread_getattr_np", b"getauxval")
-        mac_only = (b"__error\x00", b"kqueue", b"kevent", b"getentropy", b"__ulock", b"_fstat\x00",
-                    b"pthread_get_stackaddr_np", b"sysctlbyname")
+        linux_only = (b"__errno_location", b"pipe2", b"accept4", b"epoll_", b"eventfd", b"getrandom",
+                      b"clock_nanosleep", b"getauxval")
+        mac_only = (b"__error\x00", b"kqueue", b"kevent", b"getentropy", b"__ulock", b"sysctlbyname")
+        never = (b"statx", b"syscall", b"pthread_getattr_np", b"pthread_get_stackaddr_np", b"addinherit_np")
         for t in TRIPLES:
             data = self.obj[t]
             others = mac_only if OS_OF[t] == "linux" else linux_only
-            for name in others:
+            for name in others + never:
                 self.assertNotIn(name, data, f"{t} object names {name!r}")
         self.assertEqual(self.obj["aarch64-apple-darwin"][:4], b"\xcf\xfa\xed\xfe")  # Mach-O 64
         self.assertEqual(self.obj["aarch64-unknown-linux-gnu"][:4], b"\x7fELF")
@@ -414,11 +417,12 @@ class IrTests(unittest.TestCase):
                 self.assertEqual(text.count("alloca [32 x i8]"), 2)
 
     def test_macos_spawn_inherits_and_accept_blocks(self):
-        # 6h review: macOS spawns with POSIX_SPAWN_CLOEXEC_DEFAULT, so an
-        # inherited stdio fd needs `posix_spawn_file_actions_addinherit_np`
-        # (Linux needs none and its object never names it); BSD `accept`
-        # copies the listener's O_NONBLOCK, so macOS's accept_fd clears it
-        # (fcntl F_GETFL = 3 / F_SETFL = 4).  Checked statically: no Mac here.
+        # D-458: no target spawns with POSIX_SPAWN_CLOEXEC_DEFAULT or names
+        # `posix_spawn_file_actions_addinherit_np` (every descriptor std
+        # makes is close-on-exec; macOS makes its two-call ones and spawns
+        # under the descriptor lock); BSD `accept` copies the listener's
+        # O_NONBLOCK, so macOS's accept_fd clears it (fcntl F_GETFL = 3 /
+        # F_SETFL = 4).  Checked statically: no Mac here.
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("process_inherit_stdio", "net_nonblocking"):
                 src = os.path.join(REPO, "tests", "run", name + ".charmi")
@@ -431,11 +435,15 @@ class IrTests(unittest.TestCase):
                         text = f.read()
                     with open(o, "rb") as f:
                         data = f.read()
-                    calls_inherit = "call i32 @posix_spawn_file_actions_addinherit_np(" in text
+                    self.assertNotIn("addinherit_np", text, t)
+                    self.assertNotIn(b"addinherit_np", data, t)
                     if name == "process_inherit_stdio":
-                        self.assertEqual(calls_inherit, OS_OF[t] == "macos", t)
+                        # the spawn's flags are POSIX_SPAWN_SETSIGDEF (4) alone
+                        self.assertRegex(text, r"@posix_spawnattr_setflags\(ptr [^,]+, i16 (signext |zeroext )?4\)")
+                        m = re.search(r'^define [^\n]*std\.sys\.spawnp_locked"\(.*?^}', text, re.M | re.S)
+                        assert m is not None
+                        self.assertIn("std.sys.fd_lock_take", m.group(0))  # taken on macOS only
                     if OS_OF[t] == "linux":
-                        self.assertNotIn(b"addinherit_np", data, t)
                         continue
                     if name != "net_nonblocking":
                         continue
@@ -446,6 +454,39 @@ class IrTests(unittest.TestCase):
                     assert m is not None
                     self.assertIn("@fcntl(i32 %", m.group(0))
                     self.assertRegex(m.group(0), r"@fcntl\(i32 %[\w.]+, i32 4, i32 %")
+
+    def test_startup_maps_the_main_stack_on_every_target(self):
+        # D-458: every target's start-up maps the main thread's stack itself
+        # (mmap of a PROT_NONE guard and the stack, MAP_PRIVATE | MAP_ANONYMOUS
+        # = 34 on Linux, MAP_PRIVATE | MAP_ANON = 4098 on macOS), makes the
+        # stack readable and writable and gives it to the thread with
+        # pthread_attr_setstack; the @recursive limit is the thread's stack
+        # pointer minus --main-stack (D-129).  No target asks the C library
+        # for a thread's stack.  The macOS executable links in the corpus
+        # stage (CorpusTests); here its IR.
+        from charmi0 import codegen
+        src = os.path.join(REPO, "tests", "run", "recursive_depth_limit.charmi")
+        main_stack = 16 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            for t in TRIPLES:
+                ll = os.path.join(tmp, t + ".ll")
+                r = charmi0(["build", src, "--target", t, "--main-stack", "16M", "--emit-llvm=" + ll,
+                             "--emit-obj", os.path.join(tmp, t + ".o")])
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(ll, encoding="utf-8") as f:
+                    text = f.read()
+                main = text.split("define i32 @main(")[1].split("\n}\n")[0]
+                flags = 4098 if OS_OF[t] == "macos" else 34
+                self.assertRegex(main, r"@mmap\(ptr null, i64 %[\w.\"]+, i32 0, i32 " + str(flags)
+                                 + r", i32 -1, i64 0\)")
+                self.assertRegex(main, r"@mprotect\(ptr %[\w.\"]+, i64 %[\w.\"]+, i32 3\)")
+                self.assertIn("@pthread_attr_setstack(", main)
+                self.assertIn(f"i64 {codegen.thread_stack_size(main_stack)}", main)
+                start = text.split('define internal ptr @"charmi:start"(')[1].split("\n}\n")[0]
+                self.assertIn(f"sub i64 %sp, {main_stack}", start)
+                for name in ("pthread_getattr_np", "pthread_attr_getstack", "pthread_get_stackaddr_np",
+                             "pthread_get_stacksize_np"):
+                    self.assertNotIn(name, text, t)
 
     def test_stack_hfa_matches_clang(self):
         # 6h review: an HFA passed on the stack after a float.  AAPCS64
@@ -572,20 +613,10 @@ C_NAME = {"SC_NPROCESSORS_ONLN": "_SC_NPROCESSORS_ONLN", "SC_THREAD_STACK_MIN": 
 # Facts that are not a C macro of the same name, per OS ({v} is the value).
 SPECIAL = {
     "linux": {
-        "STAT_BUF_SIZE": "sizeof(struct statx) <= {v}",
-        "STAT_MODE_AT": "offsetof(struct statx, stx_mode) == {v}",
-        "STAT_SIZE_AT": "offsetof(struct statx, stx_size) == {v}",
-        "STAT_MTIME_AT": "offsetof(struct statx, stx_mtime) == {v}",
-        "STAT_MTIME_NSEC_AT": "offsetof(struct statx, stx_mtime) + offsetof(struct statx_timestamp, tv_nsec) == {v}",
         "DIRENT_TYPE": "offsetof(struct dirent, d_type) == {v}",
         "DIRENT_NAME": "offsetof(struct dirent, d_name) == {v}",
     },
     "macos": {
-        "STAT_BUF_SIZE": "sizeof(struct stat) <= {v}",
-        "STAT_MODE_AT": "offsetof(struct stat, st_mode) == {v}",
-        "STAT_SIZE_AT": "offsetof(struct stat, st_size) == {v}",
-        "STAT_MTIME_AT": "offsetof(struct stat, st_mtimespec) == {v}",
-        "STAT_MTIME_NSEC_AT": "offsetof(struct stat, st_mtimespec) + offsetof(struct timespec, tv_nsec) == {v}",
         "DIRENT_NAMLEN": "offsetof(struct dirent, d_namlen) == {v}",
         "DIRENT_TYPE": "offsetof(struct dirent, d_type) == {v}",
         "DIRENT_NAME": "offsetof(struct dirent, d_name) == {v}",
@@ -596,15 +627,16 @@ SPECIAL = {
         "ADDRINFO_SIZE": "sizeof(struct addrinfo) == {v}",
     },
 }
-# Not C facts: std's own limit and orderings; <sys/ulock.h> is private (not
+# Not C facts: std's own limits (`STAT_BUF_SIZE`: the buffer `struct stat`
+# must fit, which the compiler checks, D-458) and orderings; <sys/ulock.h> is private (not
 # in the SDK), so its three values are taken from it as published (D-384).
-NOT_C = {"PATH_MAX", "RELAXED", "ACQUIRE", "RELEASE", "SEQ_CST", "UL_COMPARE_AND_WAIT", "ULF_WAKE_ALL",
+NOT_C = {"PATH_MAX", "STAT_BUF_SIZE", "RELAXED", "ACQUIRE", "RELEASE", "SEQ_CST", "UL_COMPARE_AND_WAIT", "ULF_WAKE_ALL",
          "ULF_NO_ERRNO"}
 HEADERS = {
     "linux": ["#define _GNU_SOURCE", "<linux/futex.h>", "<sys/epoll.h>", "<sys/eventfd.h>"],
     "macos": ["<sys/event.h>"],
 }
-COMMON_HEADERS = ["<fcntl.h>", "<errno.h>", "<unistd.h>", "<sys/stat.h>", "<dirent.h>", "<stddef.h>",
+COMMON_HEADERS = ["<fcntl.h>", "<poll.h>", "<errno.h>", "<unistd.h>", "<sys/stat.h>", "<dirent.h>", "<stddef.h>",
                   "<sys/mman.h>", "<pthread.h>", "<spawn.h>", "<signal.h>", "<sys/wait.h>", "<time.h>",
                   "<netdb.h>", "<netinet/in.h>", "<netinet/tcp.h>", "<sys/socket.h>", "<sys/time.h>"]
 # Layouts std builds or reads by hand (std.net, std.event, std.thread,
@@ -792,14 +824,14 @@ class ProbeTests(unittest.TestCase):
             # those are the kernel's ABI, checked against the kernel headers
             # of the install (<linux/in.h>, <linux/in6.h>, <linux/stat.h>) in
             # a file of their own, as the two sets of headers do not mix.
-            # `struct addrinfo` is not used by a static build (no getaddrinfo,
-            # D-451), so it is not checked (measured 2026-11-03, D-455).
+            # `struct addrinfo` is the patched LLVM-libc's (<netdb.h>, D-456).
             kernel_lines = [ln for ln in lines if "sockaddr_in" in ln or "statx" in ln]
-            libc_lines = [ln for ln in lines if ln not in kernel_lines and "addrinfo" not in ln]
+            libc_lines = [ln for ln in lines if ln not in kernel_lines]
+            self.assertTrue(any("addrinfo" in ln for ln in libc_lines))
             self.assertGreater(len(kernel_lines), 4)
             heads = ["<stddef.h>", "<errno.h>", "<fcntl.h>", "<dirent.h>", "<pthread.h>", "<poll.h>", "<signal.h>",
                      "<sys/mman.h>", "<sys/socket.h>", "<sys/stat.h>", "<sys/wait.h>", "<time.h>", "<unistd.h>",
-                     "<netinet/in.h>", "<netinet/tcp.h>"]
+                     "<netinet/in.h>", "<netinet/tcp.h>", "<netdb.h>"]
             kernel_heads = ["<stddef.h>", "<linux/in.h>", "<linux/in6.h>", "<linux/stat.h>"]
             resource = subprocess.run([clang, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
             with tempfile.TemporaryDirectory() as tmp:
