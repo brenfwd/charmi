@@ -1,0 +1,2201 @@
+// sema/pending: TEMP shims shared by the sema slices (8l first).  Each fn
+// has the `(ck, bc, ..)` shape of the real one it stands in for; the slice
+// that ports the real code replaces the body (or deletes the shim and its
+// callers switch to the real module).  Nothing here is a port.
+
+import ast
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import ids
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.body.LoopCtx
+import sema.core
+import sema.expr
+import sema.state
+import sema.state.Checker
+import sema.stub
+import sema.untaken.LocalKind
+import sema.untaken.UntakenResolver
+import std.collections.List
+import std.heap
+import std.mem.Allocator
+import types
+
+// TEMP(8l): 8g's `hir.ExprId` (an `HExpr` of the HIR arena).
+pub const HId = hir.ExprId
+// TEMP(8l): 8g's `hir.StmtId`.
+pub const HStmtId = hir.StmtId
+// TEMP(8l): 8g's `LocalId` (`HLocal`).
+pub const LocalId = hir.LocalId
+
+// TEMP(8l): 8g's `HExprKind` tag, only the kinds 8l tests with isinstance.
+pub const HKind = enum {
+    VectorOp,
+    IntLit,
+    FloatLit,
+    BoolLit,
+    VoidLit,
+    TypeValue,
+    ArrayLit,
+    ArrayRepeat,
+    Deref,
+    Static,
+    LocalRef,
+    Block,
+    If,
+    Match,
+    Loop,
+    While,
+    For,
+    Return,
+    Break,
+    Continue,
+    Other,
+}
+
+// TEMP(8l): a comptime lane value (8o's `CT` scalar: Python int / float / bool).
+pub const Lane = enum { Int(i128), Float(f64), Bool(bool) }
+
+// TEMP(8l): 8h's `BodyChecker` state struct (sema/body.charmi).
+
+pub fn diagnostics_span() Span { diagnostics.span(0, 0, 0) }
+
+// TEMP(8l): 8g's `HPattern` id.
+pub const HPatId = hir.PatId
+
+// TEMP(8l): the shape of a type `by_value_structs` walks (8f `Ty`).
+pub const TypeRef = enum { Nominal, Tuple(u32), Array(TypeId), Other }
+
+// TEMP(8l): one step of a place behind a reference (HDeref / HIndex / HField).
+pub const PlaceStep = enum { Deref(HId), Index(HId, HId), Field(HId), Other }
+
+// TEMP(8l): charmi0's `kw_span(span, n)`: the first `n` bytes of `span`.
+pub fn kw_span(sp: Span, n: u32) Span { diagnostics.span(sp.file, sp.start, sp.start +% n) }
+
+// TEMP(8l): a set of (start, end) span keys (8c's ordered set).
+pub const SpanSet = linear struct {
+    keys: List((i64, i64)),
+    pub fn init(a: Allocator) SpanSet { SpanSet { keys: List((i64, i64)).init(a) } }
+    pub fn deinit(self: Self) void {
+        let SpanSet { keys } = self
+        keys.deinit()
+    }
+    pub fn contains(self: &Self, k: (i64, i64)) bool {
+        var i: usize = 0
+        while i < self.keys.len() {
+            let x = self.keys.get(i) ?? return false
+            if x.0 == k.0 and x.1 == k.1 { return true }
+            i += 1
+        }
+        false
+    }
+    pub fn add(self: &mut Self, k: (i64, i64)) Abort!void {
+        match self.keys.push(k) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+}
+
+// TEMP(8l): charmi0's variant indices (types.OK_VARIANT, ...).
+pub const OK_VARIANT: u32 = 0
+pub const ERR_VARIANT: u32 = 1
+pub const SOME_VARIANT: u32 = 0
+pub const NONE_VARIANT: u32 = 1
+
+// TEMP(8l): 8g's `HMatchArm` (one pattern).
+pub const Arm = struct { pub pat: HPatId, pub body: HId, pub span: Span }
+pub fn arm(p: HPatId, b: HId, sp: Span) Arm { Arm { pat: p, body: b, span: sp } }
+pub fn push_arm(arms: &mut List(Arm), a: Arm) Abort!void {
+    match arms.push(a) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// TEMP(8l): charmi0's `CMP_OPS`.
+pub fn is_cmp_op(op: ast.Op) bool {
+    match op {
+        ast.Op.Eq => true,
+        ast.Op.Ne => true,
+        ast.Op.Lt => true,
+        ast.Op.Le => true,
+        ast.Op.Gt => true,
+        ast.Op.Ge => true,
+        _ => false,
+    }
+}
+
+// TEMP(8l): 8h's `TopicCtx` plus the attributes charmi0 sets on it later
+// (`uses`, `lhs_span`, `defer_depth`, `init`); a copy, written back by the
+// `topic_*` accessors.
+pub const Topic = struct {
+    pub op_span: Span,
+    pub lhs_text: Text,
+    pub hygiene: u32,
+    pub local: ?LocalId,
+    pub literal: ?HId,
+    pub init: ?HId,
+    pub uses: u32,
+    pub lhs_span: Span,
+    pub defer_depth: u32,
+}
+pub fn topic(op_span: Span, lhs_text: Text, hygiene: u32) Topic {
+    Topic {
+        op_span: op_span,
+        lhs_text: lhs_text,
+        hygiene: hygiene,
+        local: None,
+        literal: None,
+        init: None,
+        uses: 0,
+        lhs_span: op_span,
+        defer_depth: 0,
+    }
+}
+
+// TEMP(8l): `hir.HFor.kind` ("range", "array", "view", "mut", "tokens", "iter", "drain").
+pub const ForKind = enum { Range, Array, View, Mut, Tokens, Iter, Drain }
+// TEMP(8l): `hir.HFor.mode` / a pattern binding mode ("value", "ref", "mut").
+pub const ForMode = enum { Value, Ref, Mut }
+// TEMP(8l): what `check_for_each` iterates (array, `&[N]T` / `&mut [N]T`
+// with its pointee, slice, `Tokens`, other).
+pub const ForShape = enum {
+    Array(TypeId),
+    RefArray(TypeId, bool, TypeId),
+    Slice(TypeId, bool),
+    Tokens,
+    Other,
+}
+// TEMP(8l): `for_protocol_kind`'s kind string.
+pub const ProtoKind = enum { Iter, Drain, Bad }
+pub const Proto = struct {
+    pub kind: ProtoKind,
+    pub elem: TypeId,
+    pub ret: TypeId,
+    pub base: TypeId,
+}
+pub fn proto(k: ProtoKind, elem: TypeId, ret: TypeId, base: TypeId) Proto {
+    Proto { kind: k, elem: elem, ret: ret, base: base }
+}
+// from: sema.FOR_HIDDEN
+pub const FOR_HIDDEN: []u8 = "for iterator"
+
+pub fn push_node(xs: &mut List(ast.NodeId), n: ast.NodeId) Abort!void {
+    match xs.push(n) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+pub fn push_hid(xs: &mut List(HId), n: HId) Abort!void {
+    match xs.push(n) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+pub fn push_stmt(xs: &mut List(HStmtId), n: HStmtId) Abort!void {
+    match xs.push(n) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// TEMP(8l): what a name of an untaken branch resolves to (charmi0's
+// `scope_entry` objects and resolve's symbols): an `UntakenLocal` (its
+// kind as u32 and declaration span), an `HLocal`, a `CaptureEntry`, an
+// `Uncaptured`, a `ConstValue` (8g id), a symbol.
+pub const Entry = enum {
+    Untaken(Span),
+    UntakenL(u32, Span),
+    Local(LocalId),
+    Capture(u32),
+    Uncaptured(u32),
+    Const(u32),
+    Symbol(SymRef),
+}
+// TEMP(8l): 8g's symbol id.
+pub const SymRef = u32
+// TEMP(8l): the resolve.py symbol classes 8l tests with isinstance.
+pub const SymKind = enum { Import, Fn, ExternFn, Const, Error, Other }
+// TEMP(8l): `callee_target`'s ("fn", sym) / ("unknown", None) / ("no", None).
+pub const Target = enum { Fn(SymRef), Unknown, No }
+// TEMP(8l): `local_kind`'s "type" / "value" / "unknown".
+pub const HowKind = enum { Type, Value, Unknown }
+// TEMP(8l): `R.ConstValue.kind`.
+pub const ConstKind = enum { Int, Float, Bool, Value, Opaque, TypeK, Error }
+// TEMP(8l): `diag_place`'s tuple (file ids for paths; `NONE` for none).
+pub const Place = struct {
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+    pub ofile: u32,
+    pub ostart: u32,
+    pub oend: u32,
+}
+pub fn place_eq(a: &Place, b: &Place) bool {
+    a.file == b.file and
+        a.start == b.start and
+        a.end == b.end and
+        a.ofile == b.ofile and
+        a.ostart == b.ostart and
+        a.oend == b.oend
+}
+// TEMP(8l): `MC.Expansion`'s constructor arguments (8r).
+pub const ExpansionInfo = struct {
+    pub kind: u32,
+    pub macro: Text,
+    pub def_span: ?Span,
+    pub def_module: u32,
+    pub call: Span,
+    pub parent: ?u32,
+    pub caller_ctx: u32,
+    pub name: Text,
+}
+// TEMP(8l): `comptime_cond`'s "true" / "false" / "unknown" / "error".
+pub const CondValue = enum { True, False, Unknown, Error }
+// TEMP(8l): a run of `(ParamType, InterfaceType)` narrowings (D-199).
+pub const Narrow = struct { pub start: u32, pub len: u32 }
+// TEMP(8l): 8h's `CtResult` (`value` a frozen CT value id; `is_true` for a bool).
+pub const CtResult = struct {
+    pub ok: bool,
+    pub ty: TypeId,
+    pub value: u32,
+    pub is_true: bool,
+    pub placeholder: bool,
+}
+
+// TEMP(8l): m (delegates to the real code)
+pub fn m(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): s (delegates to the real code)
+pub fn s(ck: &mut Checker, bc: &mut BodyChecker, x: []u8) Abort!void { state.say(ck, x) }
+
+// TEMP(8l): t (delegates to the real code)
+pub fn t(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abort!void { state.say_ty(ck, ty) }
+
+// TEMP(8l): n (delegates to the real code)
+pub fn n(ck: &mut Checker, bc: &mut BodyChecker, v: i128) Abort!void {
+    if v < 0 { state.say(ck, "-")? }
+    let a = if v < 0 { 0 -% v } else { v }
+    state.say_u64(ck, a.truncate(u64))
+}
+
+// TEMP(8l): end (delegates to the real code)
+pub fn end(ck: &mut Checker, bc: &mut BodyChecker, mark: u32) Text {
+    match state.take(ck) {
+        Ok(t) => t,
+        Err(_) => EMPTY,
+    }
+}
+
+// TEMP(8l): error (delegates to the real code)
+pub fn error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    help: Text,
+) Abort!void {
+    let h: ?Text = if help.len == 0 { None } else { Some(help) }
+    expr.error(ck, code, msg, Some(sp), label, &expr.NO_LABELS, &expr.NO_NOTES, h)
+}
+
+// TEMP(8l): error2 (delegates to the real code)
+pub fn error2(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    sec: Span,
+    sec_msg: Text,
+    help: Text,
+) Abort!void {
+    let h: ?Text = if help.len == 0 { None } else { Some(help) }
+    let sec2 = [diagnostics.Label { span: sec, message: sec_msg }]
+    expr.error(ck, code, msg, Some(sp), label, &sec2, &expr.NO_NOTES, h)
+}
+
+// TEMP(8l): error_count (delegates to the real code)
+pub fn error_count(ck: &mut Checker, bc: &mut BodyChecker) u32 { ck.ds.error_count() }
+
+// TEMP(8l): span_of (delegates to the real code)
+pub fn span_of(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Span { expr.node_span(ck, n) }
+
+// TEMP(8l): assign_of (8l's stand-in; the owning slice replaces it)
+pub fn assign_of(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ?ast.Assign { None }
+
+// TEMP(8l): is_discard_name (8l's stand-in; the owning slice replaces it)
+pub fn is_discard_name(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool { false }
+
+// TEMP(8l): unparen (delegates to the real code)
+pub fn unparen(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ast.NodeId {
+    var cur = n
+    loop {
+        match ck.ast.get(cur) {
+            Some(x) => match x.kind {
+                ast.Kind.Paren(p) => { cur = p.inner },
+                _ => break,
+            },
+            None => break,
+        }
+    }
+    cur
+}
+
+// TEMP(8l): is_index (8l's stand-in; the owning slice replaces it)
+pub fn is_index(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool { false }
+
+// TEMP(8l): is_array_lit (8l's stand-in; the owning slice replaces it)
+pub fn is_array_lit(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ?u32 { None }
+
+// TEMP(8l): call_arg_count (8l's stand-in; the owning slice replaces it)
+pub fn call_arg_count(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) u32 { 0 }
+
+// TEMP(8l): kind (8l's stand-in; the owning slice replaces it)
+pub fn kind(ck: &mut Checker, bc: &mut BodyChecker, h: HId) HKind { HKind.Other }
+
+// TEMP(8l): ty (delegates to the real code)
+pub fn ty(ck: &mut Checker, bc: &mut BodyChecker, h: HId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+// TEMP(8l): hspan (delegates to the real code)
+pub fn hspan(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Span {
+    match ck.hir.expr(h) {
+        Some(x) => x.span,
+        None => diagnostics_span(),
+    }
+}
+
+// TEMP(8l): arg (8l's stand-in; the owning slice replaces it)
+pub fn arg(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HId { 0 }
+
+// TEMP(8l): vop_is (8l's stand-in; the owning slice replaces it)
+pub fn vop_is(ck: &mut Checker, bc: &mut BodyChecker, h: HId, op: []u8) bool { false }
+
+// TEMP(8l): vop_site (8l's stand-in; the owning slice replaces it)
+pub fn vop_site(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Span { diagnostics_span() }
+
+// TEMP(8l): int_value (8l's stand-in; the owning slice replaces it)
+pub fn int_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId) i128 { 0 }
+
+// TEMP(8l): lit_value (8l's stand-in; the owning slice replaces it)
+pub fn lit_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?Lane { None }
+
+// TEMP(8l): const_lanes (8l's stand-in; the owning slice replaces it)
+pub fn const_lanes(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?u32 { None }
+
+// TEMP(8l): const_lane (8l's stand-in; the owning slice replaces it)
+pub fn const_lane(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) Lane { Lane.Int(0) }
+
+// TEMP(8l): elem_count (8l's stand-in; the owning slice replaces it)
+pub fn elem_count(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 { 0 }
+
+// TEMP(8l): elem (8l's stand-in; the owning slice replaces it)
+pub fn elem(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HId { 0 }
+
+// TEMP(8l): literal_index_list (8l's stand-in; the owning slice replaces it)
+pub fn literal_index_list(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?u32 { None }
+
+// TEMP(8l): static_index_list (8l's stand-in; the owning slice replaces it)
+pub fn static_index_list(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?u32 { None }
+
+// TEMP(8l): index_list_at (8l's stand-in; the owning slice replaces it)
+pub fn index_list_at(ck: &mut Checker, bc: &mut BodyChecker, i: u32) i128 { 0 }
+
+// TEMP(8l): mk_expr_stmt (8l's stand-in; the owning slice replaces it)
+pub fn mk_expr_stmt(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, h: HId) Abort!HStmtId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_assign (8l's stand-in; the owning slice replaces it)
+pub fn mk_assign(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    target: HId,
+    value: HId,
+    compound: bool,
+) Abort!HStmtId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_let_bind (8l's stand-in; the owning slice replaces it)
+pub fn mk_let_bind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    ty: TypeId,
+    l: LocalId,
+    value: HId,
+) Abort!HStmtId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_local_ref (8l's stand-in; the owning slice replaces it)
+pub fn mk_local_ref(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    l: LocalId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_vop (8l's stand-in; the owning slice replaces it)
+pub fn mk_vop(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    op: []u8,
+    a: HId,
+    b: HId,
+    c: ?HId,
+    site: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_vconst (8l's stand-in; the owning slice replaces it)
+pub fn mk_vconst(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ty: TypeId,
+    sp: Span,
+    lanes: []Lane,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): clone_place (8l's stand-in; the owning slice replaces it)
+pub fn clone_place(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): clone_index (8l's stand-in; the owning slice replaces it)
+pub fn clone_index(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): is_place (8l's stand-in; the owning slice replaces it)
+pub fn is_place(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): simple_place (8l's stand-in; the owning slice replaces it)
+pub fn simple_place(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): simple_index (8l's stand-in; the owning slice replaces it)
+pub fn simple_index(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): place_through_deref (8l's stand-in; the owning slice replaces it)
+pub fn place_through_deref(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): place_through_raw (8l's stand-in; the owning slice replaces it)
+pub fn place_through_raw(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): reported_index_on_path (8l's stand-in; the owning slice replaces it)
+pub fn reported_index_on_path(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): runtime_index_on_path (8l's stand-in; the owning slice replaces it)
+pub fn runtime_index_on_path(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): path_str (8l's stand-in; the owning slice replaces it)
+pub fn path_str(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): is_err (delegates to the real code)
+pub fn is_err(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { core.is_err(t) }
+
+// TEMP(8l): is_never (delegates to the real code)
+pub fn is_never(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { core.is_never(t) }
+
+// TEMP(8l): is_int (delegates to the real code)
+pub fn is_int(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { core.is_int(&ck.ts, t) }
+
+// TEMP(8l): is_float (delegates to the real code)
+pub fn is_float(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { core.is_float(&ck.ts, t) }
+
+// TEMP(8l): is_cint (delegates to the real code)
+pub fn is_cint(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { core.is_comptime_int(t) }
+
+// TEMP(8l): is_cfloat (delegates to the real code)
+pub fn is_cfloat(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    core.is_comptime_float(t)
+}
+
+// TEMP(8l): is_bool (delegates to the real code)
+pub fn is_bool(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { t == types.BOOL }
+
+// TEMP(8l): is_range (8l's stand-in; the owning slice replaces it)
+pub fn is_range(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?TypeId { None }
+
+// TEMP(8l): is_linear (8l's stand-in; the owning slice replaces it)
+pub fn is_linear(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): vector_of (8l's stand-in; the owning slice replaces it)
+pub fn vector_of(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?TypeId { None }
+
+// TEMP(8l): vec_elem (8l's stand-in; the owning slice replaces it)
+pub fn vec_elem(ck: &mut Checker, bc: &mut BodyChecker, vt: TypeId) TypeId { 0 }
+
+// TEMP(8l): int_signed (8l's stand-in; the owning slice replaces it)
+pub fn int_signed(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): option_payload (8l's stand-in; the owning slice replaces it)
+pub fn option_payload(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?TypeId { None }
+
+// TEMP(8l): array_len (8l's stand-in; the owning slice replaces it)
+pub fn array_len(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?u64 { None }
+
+// TEMP(8l): array_u32 (8l's stand-in; the owning slice replaces it)
+pub fn array_u32(ck: &mut Checker, bc: &mut BodyChecker, n: u32) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): vector_shape_ok (8l's stand-in; the owning slice replaces it)
+pub fn vector_shape_ok(ck: &mut Checker, bc: &mut BodyChecker, lanes: u32) bool { false }
+
+// TEMP(8l): check_expr (delegates to the real code)
+pub fn check_expr(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, hint: ?TypeId) Abort!HId {
+    expr.check_expr(ck, bc, e, hint ?? ids.NONE)
+}
+
+// TEMP(8l): expr_infer (8l's stand-in; the owning slice replaces it)
+pub fn expr_infer(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): expr_to (8l's stand-in; the owning slice replaces it)
+pub fn expr_to(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, t: TypeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): operand_value (8l's stand-in; the owning slice replaces it)
+pub fn operand_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    hint: ?TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): use_value (8l's stand-in; the owning slice replaces it)
+pub fn use_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): materialize (8l's stand-in; the owning slice replaces it)
+pub fn materialize(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: ?TypeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): decay (8l's stand-in; the owning slice replaces it)
+pub fn decay(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): coerce (8l's stand-in; the owning slice replaces it)
+pub fn coerce(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: TypeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): err_expr (delegates to the real code)
+pub fn err_expr(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!HId {
+    expr.err_expr(ck, sp)
+}
+
+// TEMP(8l): binary_op (8l's stand-in; the owning slice replaces it)
+pub fn binary_op(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    op: ast.Op,
+    l: HId,
+    r: HId,
+    sp: Span,
+    op_span: Span,
+    expect: ?TypeId,
+    node: ast.NodeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): new_local (delegates to the real code)
+pub fn new_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    t: TypeId,
+    mut_: bool,
+    sp: Span,
+) Abort!LocalId {
+    let nm = state.txt(ck, name)?
+    expr.new_local(ck, bc, nm, t, mut_, sp)
+}
+
+// TEMP(8l): place_mutability (8l's stand-in; the owning slice replaces it)
+pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!?Text {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mutability_help (8l's stand-in; the owning slice replaces it)
+pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!Text {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): infer_unused_args (8l's stand-in; the owning slice replaces it)
+pub fn infer_unused_args(ck: &mut Checker, bc: &mut BodyChecker, call: ast.NodeId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): topic_use (8l's stand-in; the owning slice replaces it)
+pub fn topic_use(ck: &mut Checker, bc: &mut BodyChecker) void {}
+
+// TEMP(8l): swap_union_target (8l's stand-in; the owning slice replaces it)
+pub fn swap_union_target(ck: &mut Checker, bc: &mut BodyChecker, n: ?ast.NodeId) ?ast.NodeId {
+    None
+}
+
+// TEMP(8l): alloc (delegates to the real code)
+pub fn alloc(ck: &mut Checker, bc: &mut BodyChecker) Allocator { ck.ds.alloc() }
+
+// TEMP(8l): diverges (8l's stand-in; the owning slice replaces it)
+pub fn diverges(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): block_stmt_count (8l's stand-in; the owning slice replaces it)
+pub fn block_stmt_count(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 { 0 }
+
+// TEMP(8l): block_stmt_at (8l's stand-in; the owning slice replaces it)
+pub fn block_stmt_at(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HStmtId { 0 }
+
+// TEMP(8l): block_tail (8l's stand-in; the owning slice replaces it)
+pub fn block_tail(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?HId { None }
+
+// TEMP(8l): diverge_sub_count (8l's stand-in; the owning slice replaces it)
+pub fn diverge_sub_count(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 { 0 }
+
+// TEMP(8l): diverge_sub (8l's stand-in; the owning slice replaces it)
+pub fn diverge_sub(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HId { 0 }
+
+// TEMP(8l): stmt_diverge_parts (8l's stand-in; the owning slice replaces it)
+pub fn stmt_diverge_parts(ck: &mut Checker, bc: &mut BodyChecker, s: HStmtId) ?(HId, ?HId) { None }
+
+// TEMP(8l): stmt_is_defer (8l's stand-in; the owning slice replaces it)
+pub fn stmt_is_defer(ck: &mut Checker, bc: &mut BodyChecker, s: HStmtId) bool { false }
+
+// TEMP(8l): stmt_child_count (8l's stand-in; the owning slice replaces it)
+pub fn stmt_child_count(ck: &mut Checker, bc: &mut BodyChecker, s: HStmtId) u32 { 0 }
+
+// TEMP(8l): stmt_child (8l's stand-in; the owning slice replaces it)
+pub fn stmt_child(ck: &mut Checker, bc: &mut BodyChecker, s: HStmtId, i: u32) HId { 0 }
+
+// TEMP(8l): expr_child_count (8l's stand-in; the owning slice replaces it)
+pub fn expr_child_count(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 { 0 }
+
+// TEMP(8l): expr_child (8l's stand-in; the owning slice replaces it)
+pub fn expr_child(ck: &mut Checker, bc: &mut BodyChecker, h: HId, i: u32) HId { 0 }
+
+// TEMP(8l): place_step (8l's stand-in; the owning slice replaces it)
+pub fn place_step(ck: &mut Checker, bc: &mut BodyChecker, h: HId) PlaceStep { PlaceStep.Other }
+
+// TEMP(8l): hspan_opt (8l's stand-in; the owning slice replaces it)
+pub fn hspan_opt(ck: &mut Checker, bc: &mut BodyChecker, h: HId) ?Span { None }
+
+// TEMP(8l): local_is_topic (8l's stand-in; the owning slice replaces it)
+pub fn local_is_topic(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): topic_depth_of (8l's stand-in; the owning slice replaces it)
+pub fn topic_depth_of(ck: &mut Checker, bc: &mut BodyChecker, h: HId) u32 { 0 }
+
+// TEMP(8l): through_reference (8l's stand-in; the owning slice replaces it)
+pub fn through_reference(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): place_root_value (8l's stand-in; the owning slice replaces it)
+pub fn place_root_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): local_name (8l's stand-in; the owning slice replaces it)
+pub fn local_name(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): type_ref (8l's stand-in; the owning slice replaces it)
+pub fn type_ref(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) TypeRef { TypeRef.Other }
+
+// TEMP(8l): tuple_elem (8l's stand-in; the owning slice replaces it)
+pub fn tuple_elem(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, i: u32) TypeId { 0 }
+
+// TEMP(8l): member_count (8l's stand-in; the owning slice replaces it)
+pub fn member_count(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) u32 { 0 }
+
+// TEMP(8l): member_at (8l's stand-in; the owning slice replaces it)
+pub fn member_at(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, i: u32) ?(Text, TypeId, ?Span) {
+    None
+}
+
+// TEMP(8l): is_struct (8l's stand-in; the owning slice replaces it)
+pub fn is_struct(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): is_enum (8l's stand-in; the owning slice replaces it)
+pub fn is_enum(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): is_closure (8l's stand-in; the owning slice replaces it)
+pub fn is_closure(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): is_builtin_enum (8l's stand-in; the owning slice replaces it)
+pub fn is_builtin_enum(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): is_void (delegates to the real code)
+pub fn is_void(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { core.is_void(t) }
+
+// TEMP(8l): is_result (8l's stand-in; the owning slice replaces it)
+pub fn is_result(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): is_option (8l's stand-in; the owning slice replaces it)
+pub fn is_option(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): void_t (delegates to the real code)
+pub fn void_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.VOID }
+
+// TEMP(8l): never_t (delegates to the real code)
+pub fn never_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.NEVER }
+
+// TEMP(8l): err_type (delegates to the real code)
+pub fn err_type(ck: &mut Checker, bc: &mut BodyChecker) TypeId { core.ERR }
+
+// TEMP(8l): node_kind (delegates to the real code)
+pub fn node_kind(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ?ast.Kind {
+    match ck.ast.get(n) {
+        Some(x) => Some(x.kind),
+        None => None,
+    }
+}
+
+// TEMP(8l): range_at (8l's stand-in; the owning slice replaces it)
+pub fn range_at(ck: &mut Checker, bc: &mut BodyChecker, r: ast.Range, i: u32) ast.NodeId {
+    ast.NodeId { i: r.start +% i }
+}
+
+// TEMP(8l): const_decl (8l's stand-in; the owning slice replaces it)
+pub fn const_decl(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ?ast.ConstDecl { None }
+
+// TEMP(8l): block_end_span (8l's stand-in; the owning slice replaces it)
+pub fn block_end_span(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Span {
+    diagnostics_span()
+}
+
+// TEMP(8l): node_class_name (8l's stand-in; the owning slice replaces it)
+pub fn node_class_name(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): macro_call (8l's stand-in; the owning slice replaces it)
+pub fn macro_call(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ?ast.NodeId { None }
+
+// TEMP(8l): expand_here (8l's stand-in; the owning slice replaces it)
+pub fn expand_here(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    call: ast.NodeId,
+    what: []u8,
+) Abort!ast.NodeId { Err(Abort.Internal) }
+
+// TEMP(8l): scope_macro_failed (8l's stand-in; the owning slice replaces it)
+pub fn scope_macro_failed(ck: &mut Checker, bc: &mut BodyChecker) void {}
+
+// TEMP(8l): mk_ast_expr_stmt (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_expr_stmt(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ast.NodeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_ast_let (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_let(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    name_span: Span,
+    name: ast.Sym,
+    hygiene: u32,
+    ty: ?ast.NodeId,
+    value: ast.NodeId,
+) Abort!ast.NodeId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_ast_enum_pat_of_name (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_enum_pat_of_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: ast.NodeId,
+) Abort!ast.NodeId { Err(Abort.Internal) }
+
+// TEMP(8l): in_comptime (delegates to the real code)
+pub fn in_comptime(ck: &mut Checker, bc: &mut BodyChecker) bool { expr.in_comptime(bc) }
+
+// TEMP(8l): plain_select (8l's stand-in; the owning slice replaces it)
+pub fn plain_select(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) bool { false }
+
+// TEMP(8l): check_block (8l's stand-in; the owning slice replaces it)
+pub fn check_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): check_if (8l's stand-in; the owning slice replaces it)
+pub fn check_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): check_match (8l's stand-in; the owning slice replaces it)
+pub fn check_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): use_value_as (8l's stand-in; the owning slice replaces it)
+pub fn use_value_as(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: ?TypeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): coerces_to (8l's stand-in; the owning slice replaces it)
+pub fn coerces_to(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: TypeId) bool { false }
+
+// TEMP(8l): mk_void_lit (8l's stand-in; the owning slice replaces it)
+pub fn mk_void_lit(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_ok (8l's stand-in; the owning slice replaces it)
+pub fn mk_ok(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span, v: HId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_block1 (8l's stand-in; the owning slice replaces it)
+pub fn mk_block1(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    st: HStmtId,
+    tail: HId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_defer (8l's stand-in; the owning slice replaces it)
+pub fn mk_defer(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, body: HId) Abort!HStmtId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_errdefer (8l's stand-in; the owning slice replaces it)
+pub fn mk_errdefer(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    call: HId,
+    kw: Span,
+) Abort!HStmtId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_coerce (8l's stand-in; the owning slice replaces it)
+pub fn mk_coerce(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    h: HId,
+    how: []u8,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_let (8l's stand-in; the owning slice replaces it)
+pub fn mk_let(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    pat: HPatId,
+    init: HId,
+) Abort!HStmtId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_let_wild_err (8l's stand-in; the owning slice replaces it)
+pub fn mk_let_wild_err(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    psp: Span,
+    init: HId,
+) Abort!HStmtId { Err(Abort.Internal) }
+
+// TEMP(8l): loops_len (delegates to the real code)
+pub fn loops_len(ck: &mut Checker, bc: &mut BodyChecker) u32 { u32.try_from(bc.loops.len()) ?? 0 }
+
+// TEMP(8l): push_defer_kw (8l's stand-in; the owning slice replaces it)
+pub fn push_defer_kw(ck: &mut Checker, bc: &mut BodyChecker, kw: Span) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): pop_defer_kw (8l's stand-in; the owning slice replaces it)
+pub fn pop_defer_kw(ck: &mut Checker, bc: &mut BodyChecker) void {}
+
+// TEMP(8l): last_defer_kw (8l's stand-in; the owning slice replaces it)
+pub fn last_defer_kw(ck: &mut Checker, bc: &mut BodyChecker) ?Span { None }
+
+// TEMP(8l): set_last_block_defer (8l's stand-in; the owning slice replaces it)
+pub fn set_last_block_defer(ck: &mut Checker, bc: &mut BodyChecker, kw: Span) void {}
+
+// TEMP(8l): has_hfn (8l's stand-in; the owning slice replaces it)
+pub fn has_hfn(ck: &mut Checker, bc: &mut BodyChecker) bool { false }
+
+// TEMP(8l): hfn_ret (8l's stand-in; the owning slice replaces it)
+pub fn hfn_ret(ck: &mut Checker, bc: &mut BodyChecker) TypeId { 0 }
+
+// TEMP(8l): hfn_is_closure (8l's stand-in; the owning slice replaces it)
+pub fn hfn_is_closure(ck: &mut Checker, bc: &mut BodyChecker) bool { false }
+
+// TEMP(8l): hfn_name (8l's stand-in; the owning slice replaces it)
+pub fn hfn_name(ck: &mut Checker, bc: &mut BodyChecker) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): warn_unused_result (8l's stand-in; the owning slice replaces it)
+pub fn warn_unused_result(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): check_item_name (8l's stand-in; the owning slice replaces it)
+pub fn check_item_name(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, sp: Span) Abort!bool {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): check_definable_name (8l's stand-in; the owning slice replaces it)
+pub fn check_definable_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    sp: Span,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): is_discard_sym (8l's stand-in; the owning slice replaces it)
+pub fn is_discard_sym(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool { false }
+
+// TEMP(8l): define_const_error (8l's stand-in; the owning slice replaces it)
+pub fn define_const_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hygiene: u32,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): define_const_type (8l's stand-in; the owning slice replaces it)
+pub fn define_const_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    hygiene: u32,
+    t: TypeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): define_const_value (8l's stand-in; the owning slice replaces it)
+pub fn define_const_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    d: ast.NodeId,
+    name: ast.Sym,
+    hygiene: u32,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): define_local (8l's stand-in; the owning slice replaces it)
+pub fn define_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    l: LocalId,
+    name: ast.Sym,
+    hygiene: u32,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): new_local_sym (8l's stand-in; the owning slice replaces it)
+pub fn new_local_sym(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    t: TypeId,
+    mut_: bool,
+    sp: Span,
+) Abort!LocalId { Err(Abort.Internal) }
+
+// TEMP(8l): is_type_like (8l's stand-in; the owning slice replaces it)
+pub fn is_type_like(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool { false }
+
+// TEMP(8l): eval_type_inner (8l's stand-in; the owning slice replaces it)
+pub fn eval_type_inner(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): eval_type (8l's stand-in; the owning slice replaces it)
+pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): type_path (8l's stand-in; the owning slice replaces it)
+pub fn type_path(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): runtime_type (8l's stand-in; the owning slice replaces it)
+pub fn runtime_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    what: []u8,
+) Abort!TypeId { Err(Abort.Internal) }
+
+// TEMP(8l): has_or_pattern (8l's stand-in; the owning slice replaces it)
+pub fn has_or_pattern(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId) bool { false }
+
+// TEMP(8l): bind_error_names (8l's stand-in; the owning slice replaces it)
+pub fn bind_error_names(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): expr_infer_h (8l's stand-in; the owning slice replaces it)
+pub fn expr_infer_h(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): is_variant_name_pat (8l's stand-in; the owning slice replaces it)
+pub fn is_variant_name_pat(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId) bool { false }
+
+// TEMP(8l): check_pattern (8l's stand-in; the owning slice replaces it)
+pub fn check_pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: ast.NodeId,
+    t: TypeId,
+) Abort!HPatId { Err(Abort.Internal) }
+
+// TEMP(8l): note_type_expr_local (8l's stand-in; the owning slice replaces it)
+pub fn note_type_expr_local(ck: &mut Checker, bc: &mut BodyChecker, pat: HPatId, init: HId) void {}
+
+// TEMP(8l): collect_error_sets (8l's stand-in; the owning slice replaces it)
+pub fn collect_error_sets(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    out: &mut List(TypeId),
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): ensure_error_set (8l's stand-in; the owning slice replaces it)
+pub fn ensure_error_set(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    report: bool,
+) Abort!bool { Err(Abort.Internal) }
+
+// TEMP(8l): error_set_has_error (8l's stand-in; the owning slice replaces it)
+pub fn error_set_has_error(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): pattern_has_error (8l's stand-in; the owning slice replaces it)
+pub fn pattern_has_error(ck: &mut Checker, bc: &mut BodyChecker, p: HPatId) bool { false }
+
+// TEMP(8l): pat_is_bind (8l's stand-in; the owning slice replaces it)
+pub fn pat_is_bind(ck: &mut Checker, bc: &mut BodyChecker, p: HPatId) bool { false }
+
+// TEMP(8l): missing_pattern (8l's stand-in; the owning slice replaces it)
+pub fn missing_pattern(ck: &mut Checker, bc: &mut BodyChecker, p: HPatId, t: TypeId) Abort!bool {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): push_text (delegates to the real code)
+pub fn push_text(ck: &mut Checker, bc: &mut BodyChecker, t: Text) Abort!void {
+    let n = ck.ds.get_text(t).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ds.get_text(t).get(i) ?? &0)
+        state.oom(ck.buf().push(b))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// TEMP(8l): tuple_type (8l's stand-in; the owning slice replaces it)
+pub fn tuple_type(ck: &mut Checker, bc: &mut BodyChecker, elems: []TypeId) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): builtin_variant (8l's stand-in; the owning slice replaces it)
+pub fn builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym) ?(bool, bool) { None }
+
+// TEMP(8l): option_of (8l's stand-in; the owning slice replaces it)
+pub fn option_of(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): result_of (8l's stand-in; the owning slice replaces it)
+pub fn result_of(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, e: TypeId) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): source_is (8l's stand-in; the owning slice replaces it)
+pub fn source_is(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, x: []u8) bool { false }
+
+// TEMP(8l): source_text (8l's stand-in; the owning slice replaces it)
+pub fn source_text(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): source_text_of (8l's stand-in; the owning slice replaces it)
+pub fn source_text_of(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!Text {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): text_has_newline (8l's stand-in; the owning slice replaces it)
+pub fn text_has_newline(ck: &mut Checker, bc: &mut BodyChecker, t: Text) bool { false }
+
+// TEMP(8l): text_chars (8l's stand-in; the owning slice replaces it)
+pub fn text_chars(ck: &mut Checker, bc: &mut BodyChecker, t: Text) u32 { 0 }
+
+// TEMP(8l): sym (8l's stand-in; the owning slice replaces it)
+pub fn sym(ck: &mut Checker, bc: &mut BodyChecker, x: ast.Sym) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): sym_is (8l's stand-in; the owning slice replaces it)
+pub fn sym_is(ck: &mut Checker, bc: &mut BodyChecker, x: ast.Sym, s: []u8) bool { false }
+
+// TEMP(8l): comptime_exit_error (delegates to the real code)
+pub fn comptime_exit_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    what: []u8,
+    sp: Span,
+) Abort!void { expr.comptime_exit_error(ck, what, sp) }
+
+// TEMP(8l): defer_exit_error (8l's stand-in; the owning slice replaces it)
+pub fn defer_exit_error(ck: &mut Checker, bc: &mut BodyChecker, what: []u8, sp: Span) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): errdefer_exit_error (8l's stand-in; the owning slice replaces it)
+pub fn errdefer_exit_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    what: []u8,
+    sp: Span,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): constrained_misuse (8l's stand-in; the owning slice replaces it)
+pub fn constrained_misuse(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    what: []u8,
+    sp: Span,
+) Abort!bool { Err(Abort.Internal) }
+
+// TEMP(8l): is_opaque (delegates to the real code)
+pub fn is_opaque(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    core.is_opaque(&ck.ts, t)
+}
+
+// TEMP(8l): type_arg (8l's stand-in; the owning slice replaces it)
+pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, i: u32) TypeId { 0 }
+
+// TEMP(8l): own_error_set (8l's stand-in; the owning slice replaces it)
+pub fn own_error_set(ck: &mut Checker, bc: &mut BodyChecker) ?TypeId { None }
+
+// TEMP(8l): is_error_enum (8l's stand-in; the owning slice replaces it)
+pub fn is_error_enum(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): instance_error_set (8l's stand-in; the owning slice replaces it)
+pub fn instance_error_set(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): short_type_name (8l's stand-in; the owning slice replaces it)
+pub fn short_type_name(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): is_copyable (8l's stand-in; the owning slice replaces it)
+pub fn is_copyable(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): check_move_out (8l's stand-in; the owning slice replaces it)
+pub fn check_move_out(ck: &mut Checker, bc: &mut BodyChecker, h: HId, whole: bool) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_pat_bind (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_bind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    t: TypeId,
+    l: LocalId,
+) Abort!HPatId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_pat_variant (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_variant(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    t: TypeId,
+    k: u32,
+    sub: ?HPatId,
+) Abort!HPatId { Err(Abort.Internal) }
+
+// TEMP(8l): widen_error (8l's stand-in; the owning slice replaces it)
+pub fn widen_error(ck: &mut Checker, bc: &mut BodyChecker, h: HId, set: TypeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_make_enum (8l's stand-in; the owning slice replaces it)
+pub fn mk_make_enum(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    k: u32,
+    payload: ?HId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): is_raw_ptr (delegates to the real code)
+pub fn is_raw_ptr(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
+    core.is_raw_ptr(&ck.ts, t)
+}
+
+// TEMP(8l): mk_null_lit (8l's stand-in; the owning slice replaces it)
+pub fn mk_null_lit(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_return (8l's stand-in; the owning slice replaces it)
+pub fn mk_return(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    v: ?HId,
+    from_try: bool,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_match (8l's stand-in; the owning slice replaces it)
+pub fn mk_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    scrut: HId,
+    arms: []Arm,
+    match_span: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): any_free_t (delegates to the real code)
+pub fn any_free_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.ANY_FREE }
+
+// TEMP(8l): bool_t (delegates to the real code)
+pub fn bool_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.BOOL }
+
+// TEMP(8l): mk_opaque (8l's stand-in; the owning slice replaces it)
+pub fn mk_opaque(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span, arg: ?HId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_block (8l's stand-in; the owning slice replaces it)
+pub fn mk_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    st: ?HStmtId,
+    tail: ?HId,
+    end: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_if (8l's stand-in; the owning slice replaces it)
+pub fn mk_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    cond: HId,
+    then: HId,
+    els: ?HId,
+    kw: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): check_alt (8l's stand-in; the owning slice replaces it)
+pub fn check_alt(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    payload: TypeId,
+    opt: TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): variant_value (8l's stand-in; the owning slice replaces it)
+pub fn variant_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    k: u32,
+    v: HId,
+    sp: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): is_enum_like (8l's stand-in; the owning slice replaces it)
+pub fn is_enum_like(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): has_variant (8l's stand-in; the owning slice replaces it)
+pub fn has_variant(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, s: ast.Sym) bool { false }
+
+// TEMP(8l): is_builtin_variant (8l's stand-in; the owning slice replaces it)
+pub fn is_builtin_variant(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym) bool { false }
+
+// TEMP(8l): set_block_tail (8l's stand-in; the owning slice replaces it)
+pub fn set_block_tail(ck: &mut Checker, bc: &mut BodyChecker, b: HId, t: HId) void {}
+
+// TEMP(8l): set_ty (8l's stand-in; the owning slice replaces it)
+pub fn set_ty(ck: &mut Checker, bc: &mut BodyChecker, h: HId, t: TypeId) void {}
+
+// TEMP(8l): block_end (8l's stand-in; the owning slice replaces it)
+pub fn block_end(ck: &mut Checker, bc: &mut BodyChecker, b: HId) Span { diagnostics_span() }
+
+// TEMP(8l): infer_args (8l's stand-in; the owning slice replaces it)
+pub fn infer_args(ck: &mut Checker, bc: &mut BodyChecker, args: ?ast.Range) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): is_untyped_variant (8l's stand-in; the owning slice replaces it)
+pub fn is_untyped_variant(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) bool { false }
+
+// TEMP(8l): ref_pointee (8l's stand-in; the owning slice replaces it)
+pub fn ref_pointee(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?TypeId { None }
+
+// TEMP(8l): mut_ref_pointee (8l's stand-in; the owning slice replaces it)
+pub fn mut_ref_pointee(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?TypeId { None }
+
+// TEMP(8l): unique_reason (8l's stand-in; the owning slice replaces it)
+pub fn unique_reason(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!?Text {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_deref (8l's stand-in; the owning slice replaces it)
+pub fn mk_deref(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, sp: Span, h: HId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_addr_of (8l's stand-in; the owning slice replaces it)
+pub fn mk_addr_of(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    h: HId,
+    mut_: bool,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): is_literal_topic (8l's stand-in; the owning slice replaces it)
+pub fn is_literal_topic(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): push_literal_topic (8l's stand-in; the owning slice replaces it)
+pub fn push_literal_topic(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, h: HId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): set_local_topic (8l's stand-in; the owning slice replaces it)
+pub fn set_local_topic(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) void {}
+
+// TEMP(8l): set_topic_depth (8l's stand-in; the owning slice replaces it)
+pub fn set_topic_depth(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId, d: u32) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): push_topic (8l's stand-in; the owning slice replaces it)
+pub fn push_topic(ck: &mut Checker, bc: &mut BodyChecker, t: Topic) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): pop_topic (8l's stand-in; the owning slice replaces it)
+pub fn pop_topic(ck: &mut Checker, bc: &mut BodyChecker) ?Topic { None }
+
+// TEMP(8l): topic_at (8l's stand-in; the owning slice replaces it)
+pub fn topic_at(ck: &mut Checker, bc: &mut BodyChecker, k: u32) ?Topic { None }
+
+// TEMP(8l): topic_hygiene (8l's stand-in; the owning slice replaces it)
+pub fn topic_hygiene(ck: &mut Checker, bc: &mut BodyChecker, k: u32) u32 { 0 }
+
+// TEMP(8l): topic_add_use (8l's stand-in; the owning slice replaces it)
+pub fn topic_add_use(ck: &mut Checker, bc: &mut BodyChecker, k: u32) void {}
+
+// TEMP(8l): topic_set_local (8l's stand-in; the owning slice replaces it)
+pub fn topic_set_local(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    k: u32,
+    l: LocalId,
+    init: HId,
+) void {}
+
+// TEMP(8l): closure_topic_add_use (8l's stand-in; the owning slice replaces it)
+pub fn closure_topic_add_use(ck: &mut Checker, bc: &mut BodyChecker) void {}
+
+// TEMP(8l): enclosing_topic_add_use (8l's stand-in; the owning slice replaces it)
+pub fn enclosing_topic_add_use(ck: &mut Checker, bc: &mut BodyChecker) void {}
+
+// TEMP(8l): local_ty (8l's stand-in; the owning slice replaces it)
+pub fn local_ty(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) TypeId { 0 }
+
+// TEMP(8l): copy_literal (8l's stand-in; the owning slice replaces it)
+pub fn copy_literal(ck: &mut Checker, bc: &mut BodyChecker, h: HId, sp: Span) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): check_comptime_if (8l's stand-in; the owning slice replaces it)
+pub fn check_comptime_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): check_comptime_for (8l's stand-in; the owning slice replaces it)
+pub fn check_comptime_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): cond_value (8l's stand-in; the owning slice replaces it)
+pub fn cond_value(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): is_foreign_false (8l's stand-in; the owning slice replaces it)
+pub fn is_foreign_false(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): set_dead_then (8l's stand-in; the owning slice replaces it)
+pub fn set_dead_then(ck: &mut Checker, bc: &mut BodyChecker, h: HId) void {}
+
+// TEMP(8l): mk_while (8l's stand-in; the owning slice replaces it)
+pub fn mk_while(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, cond: HId, kw: Span) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_loop (8l's stand-in; the owning slice replaces it)
+pub fn mk_loop(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, kw: Span) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_for (8l's stand-in; the owning slice replaces it)
+pub fn mk_for(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    kind: ForKind,
+    it: ?HId,
+    lo: ?HId,
+    hi: ?HId,
+    elem: TypeId,
+    pat: HPatId,
+    mode: ForMode,
+    body: HId,
+    kw: Span,
+    var_ty: ?TypeId,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): set_for_pattern (8l's stand-in; the owning slice replaces it)
+pub fn set_for_pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    f: HId,
+    pat: HPatId,
+    index_pat: ?HPatId,
+) void {}
+
+// TEMP(8l): set_for_step (8l's stand-in; the owning slice replaces it)
+pub fn set_for_step(ck: &mut Checker, bc: &mut BodyChecker, f: HId, step: HId) void {}
+
+// TEMP(8l): set_for_hidden (8l's stand-in; the owning slice replaces it)
+pub fn set_for_hidden(ck: &mut Checker, bc: &mut BodyChecker, f: HId, l: LocalId) void {}
+
+// TEMP(8l): set_loop_body (8l's stand-in; the owning slice replaces it)
+pub fn set_loop_body(ck: &mut Checker, bc: &mut BodyChecker, n: HId, body: HId) void {}
+
+// TEMP(8l): mk_break (8l's stand-in; the owning slice replaces it)
+pub fn mk_break(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, v: ?HId, target: HId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_continue (8l's stand-in; the owning slice replaces it)
+pub fn mk_continue(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, target: HId) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_bool_lit (8l's stand-in; the owning slice replaces it)
+pub fn mk_bool_lit(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, v: bool) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_block2 (8l's stand-in; the owning slice replaces it)
+pub fn mk_block2(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    a: HStmtId,
+    b: HStmtId,
+    end: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_block_n (8l's stand-in; the owning slice replaces it)
+pub fn mk_block_n(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    sp: Span,
+    sts: []HStmtId,
+    tail: ?HId,
+    end: Span,
+) Abort!HId { Err(Abort.Internal) }
+
+// TEMP(8l): mk_pat_wild_err (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_wild_err(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!HPatId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_pat_tuple2 (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_tuple2(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    t: TypeId,
+    a: HPatId,
+    b: HPatId,
+) Abort!HPatId { Err(Abort.Internal) }
+
+// TEMP(8l): push_loop (delegates to the real code)
+pub fn push_loop(ck: &mut Checker, bc: &mut BodyChecker, c: LoopCtx) Abort!void {
+    state.oom(bc.loops().push(c))
+}
+
+// TEMP(8l): pop_loop (delegates to the real code)
+pub fn pop_loop(ck: &mut Checker, bc: &mut BodyChecker) ?LoopCtx { bc.loops().pop() }
+
+// TEMP(8l): loop_top (delegates to the real code)
+pub fn loop_top(ck: &mut Checker, bc: &mut BodyChecker) ?LoopCtx {
+    match bc.loops.get(bc.loops.len() -% 1) {
+        Some(x) => Some(*x),
+        None => None,
+    }
+}
+
+// TEMP(8l): set_loop_top (8l's stand-in; the owning slice replaces it)
+pub fn set_loop_top(ck: &mut Checker, bc: &mut BodyChecker, c: LoopCtx) void {}
+
+// TEMP(8l): block_defers_len (delegates to the real code)
+pub fn block_defers_len(ck: &mut Checker, bc: &mut BodyChecker) u32 {
+    u32.try_from(bc.block_defers.len()) ?? 0
+}
+
+// TEMP(8l): block_defer_at (8l's stand-in; the owning slice replaces it)
+pub fn block_defer_at(ck: &mut Checker, bc: &mut BodyChecker, i: u32) ?Span { None }
+
+// TEMP(8l): names_fn_param (8l's stand-in; the owning slice replaces it)
+pub fn names_fn_param(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym, hygiene: u32) bool {
+    false
+}
+
+// TEMP(8l): is_expr_node (8l's stand-in; the owning slice replaces it)
+pub fn is_expr_node(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool { false }
+
+// TEMP(8l): push_ast_children (8l's stand-in; the owning slice replaces it)
+pub fn push_ast_children(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    n: ast.NodeId,
+    out: &mut List(ast.NodeId),
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): code_callee (8l's stand-in; the owning slice replaces it)
+pub fn code_callee(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) Abort!?u32 {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): expand_call (8l's stand-in; the owning slice replaces it)
+pub fn expand_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    n: ast.NodeId,
+    msym: u32,
+    what: []u8,
+) Abort!ast.NodeId { Err(Abort.Internal) }
+
+// TEMP(8l): unify_operands (8l's stand-in; the owning slice replaces it)
+pub fn unify_operands(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    op: ast.Op,
+    l: HId,
+    r: HId,
+    sp: Span,
+) Abort!(HId, HId, TypeId) { Err(Abort.Internal) }
+
+// TEMP(8l): i32_t (delegates to the real code)
+pub fn i32_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.I32 }
+
+// TEMP(8l): usize_t (delegates to the real code)
+pub fn usize_t(ck: &mut Checker, bc: &mut BodyChecker) TypeId { types.USIZE }
+
+// TEMP(8l): range_type (8l's stand-in; the owning slice replaces it)
+pub fn range_type(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    lo: i128,
+    hi: i128,
+) Abort!TypeId { Err(Abort.Internal) }
+
+// TEMP(8l): vector_not_iterable (8l's stand-in; the owning slice replaces it)
+pub fn vector_not_iterable(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    what: []u8,
+    sp: Span,
+) Abort!bool { Err(Abort.Internal) }
+
+// TEMP(8l): for_shape (8l's stand-in; the owning slice replaces it)
+pub fn for_shape(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ForShape { ForShape.Other }
+
+// TEMP(8l): slice_type (8l's stand-in; the owning slice replaces it)
+pub fn slice_type(ck: &mut Checker, bc: &mut BodyChecker, el: TypeId, mut_: bool) Abort!TypeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): token_tree_t (8l's stand-in; the owning slice replaces it)
+pub fn token_tree_t(ck: &mut Checker, bc: &mut BodyChecker) Abort!TypeId { Err(Abort.Internal) }
+
+// TEMP(8l): closed_or_self (8l's stand-in; the owning slice replaces it)
+pub fn closed_or_self(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) TypeId { t }
+
+// TEMP(8l): constrained_misuse_text (8l's stand-in; the owning slice replaces it)
+pub fn constrained_misuse_text(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    what: Text,
+    sp: Span,
+) Abort!bool { Err(Abort.Internal) }
+
+// TEMP(8l): assoc_fn (8l's stand-in; the owning slice replaces it)
+pub fn assoc_fn(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, name: []u8) ?u32 { None }
+
+// TEMP(8l): ensure_declared (8l's stand-in; the owning slice replaces it)
+pub fn ensure_declared(ck: &mut Checker, bc: &mut BodyChecker, f: u32) Abort!bool {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): fn_has_hfn (8l's stand-in; the owning slice replaces it)
+pub fn fn_has_hfn(ck: &mut Checker, bc: &mut BodyChecker, f: u32) bool { false }
+
+// TEMP(8l): fn_ret (8l's stand-in; the owning slice replaces it)
+pub fn fn_ret(ck: &mut Checker, bc: &mut BodyChecker, f: u32) TypeId { 0 }
+
+// TEMP(8l): fn_param_count (8l's stand-in; the owning slice replaces it)
+pub fn fn_param_count(ck: &mut Checker, bc: &mut BodyChecker, f: u32) u32 { 0 }
+
+// TEMP(8l): fn_self_is_mut (8l's stand-in; the owning slice replaces it)
+pub fn fn_self_is_mut(ck: &mut Checker, bc: &mut BodyChecker, f: u32) bool { false }
+
+// TEMP(8l): fn_self_is_value (8l's stand-in; the owning slice replaces it)
+pub fn fn_self_is_value(ck: &mut Checker, bc: &mut BodyChecker, f: u32) bool { false }
+
+// TEMP(8l): variant_payload_at (8l's stand-in; the owning slice replaces it)
+pub fn variant_payload_at(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, i: u32) ?TypeId {
+    None
+}
+
+// TEMP(8l): variant_count (8l's stand-in; the owning slice replaces it)
+pub fn variant_count(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) u32 { 0 }
+
+// TEMP(8l): variant_index (8l's stand-in; the owning slice replaces it)
+pub fn variant_index(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, name: []u8) ?u32 { None }
+
+// TEMP(8l): tuple_len (8l's stand-in; the owning slice replaces it)
+pub fn tuple_len(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) ?u32 { None }
+
+// TEMP(8l): push_scope (8l's stand-in; the owning slice replaces it)
+pub fn push_scope(ck: &mut Checker, bc: &mut BodyChecker) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): define_hidden (8l's stand-in; the owning slice replaces it)
+pub fn define_hidden(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): mk_ast_hidden_next_call (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_hidden_next_call(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!ast.NodeId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): begin_pattern (8l's stand-in; the owning slice replaces it)
+pub fn begin_pattern(ck: &mut Checker, bc: &mut BodyChecker) Abort!u32 { Err(Abort.Internal) }
+
+// TEMP(8l): end_pattern (8l's stand-in; the owning slice replaces it)
+pub fn end_pattern(ck: &mut Checker, bc: &mut BodyChecker, saved: u32) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): check_pat (8l's stand-in; the owning slice replaces it)
+pub fn check_pat(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: ast.NodeId,
+    t: TypeId,
+    mode: ForMode,
+) Abort!HPatId { Err(Abort.Internal) }
+
+// TEMP(8l): is_drain_for (8l's stand-in; the owning slice replaces it)
+pub fn is_drain_for(ck: &mut Checker, bc: &mut BodyChecker, n: HId) bool { false }
+
+// TEMP(8l): for_iterable_span (8l's stand-in; the owning slice replaces it)
+pub fn for_iterable_span(ck: &mut Checker, bc: &mut BodyChecker, n: HId) ?Span { None }
+
+// TEMP(8l): error_note (8l's stand-in; the owning slice replaces it)
+pub fn error_note(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    sec: ?Span,
+    sec_msg: Text,
+    note: Text,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): mark_result (8l's stand-in; the owning slice replaces it)
+pub fn mark_result(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): is_error_value (8l's stand-in; the owning slice replaces it)
+pub fn is_error_value(ck: &mut Checker, bc: &mut BodyChecker, h: HId, ret: TypeId) bool { false }
+
+// TEMP(8l): scope_entry (8l's stand-in; the owning slice replaces it)
+pub fn scope_entry(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym, hyg: u32) ?Entry { None }
+
+// TEMP(8l): entry_decl_span (8l's stand-in; the owning slice replaces it)
+pub fn entry_decl_span(ck: &mut Checker, bc: &mut BodyChecker, e: Entry) ?Span { None }
+
+// TEMP(8l): untaken_use (8l's stand-in; the owning slice replaces it)
+pub fn untaken_use(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sp: Span,
+    target: Entry,
+    def_span: ?Span,
+    branch: Span,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): sym_kind (8l's stand-in; the owning slice replaces it)
+pub fn sym_kind(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) SymKind { SymKind.Other }
+
+// TEMP(8l): sym_name_span (8l's stand-in; the owning slice replaces it)
+pub fn sym_name_span(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?Span { None }
+
+// TEMP(8l): self_owner (8l's stand-in; the owning slice replaces it)
+pub fn self_owner(ck: &mut Checker, bc: &mut BodyChecker, hyg: u32) ?TypeId { None }
+
+// TEMP(8l): lookup_name (8l's stand-in; the owning slice replaces it)
+pub fn lookup_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: ast.Sym,
+    sp: ?Span,
+    hyg: u32,
+) Abort!?SymRef { Err(Abort.Internal) }
+
+// TEMP(8l): c_error (8l's stand-in; the owning slice replaces it)
+pub fn c_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    help: Text,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): c_error_note (8l's stand-in; the owning slice replaces it)
+pub fn c_error_note(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    note: Text,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): report_once (8l's stand-in; the owning slice replaces it)
+pub fn report_once(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_builtin_name (8l's stand-in; the owning slice replaces it)
+pub fn untaken_builtin_name(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool { false }
+
+// TEMP(8l): scope_after_failed_macro (8l's stand-in; the owning slice replaces it)
+pub fn scope_after_failed_macro(ck: &mut Checker, bc: &mut BodyChecker) bool { false }
+
+// TEMP(8l): scalar_const (8l's stand-in; the owning slice replaces it)
+pub fn scalar_const(ck: &mut Checker, bc: &mut BodyChecker, c: u32) bool { false }
+
+// TEMP(8l): sym_scalar_const (8l's stand-in; the owning slice replaces it)
+pub fn sym_scalar_const(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+
+// TEMP(8l): import_by_path (8l's stand-in; the owning slice replaces it)
+pub fn import_by_path(ck: &mut Checker, bc: &mut BodyChecker, segs: []ast.Sym) ?SymRef { None }
+
+// TEMP(8l): import_target (8l's stand-in; the owning slice replaces it)
+pub fn import_target(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?u32 { None }
+
+// TEMP(8l): module_lookup (8l's stand-in; the owning slice replaces it)
+pub fn module_lookup(ck: &mut Checker, bc: &mut BodyChecker, m: u32, name: ast.Sym) ?SymRef { None }
+
+// TEMP(8l): module_path_text (8l's stand-in; the owning slice replaces it)
+pub fn module_path_text(ck: &mut Checker, bc: &mut BodyChecker, m: u32) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): check_visible (8l's stand-in; the owning slice replaces it)
+pub fn check_visible(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s: SymRef,
+    via: SymRef,
+    sp: Span,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): sym_is_fn_decl (8l's stand-in; the owning slice replaces it)
+pub fn sym_is_fn_decl(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+
+// TEMP(8l): const_is_type (8l's stand-in; the owning slice replaces it)
+pub fn const_is_type(ck: &mut Checker, bc: &mut BodyChecker, c: u32) bool { false }
+
+// TEMP(8l): const_type_value (8l's stand-in; the owning slice replaces it)
+pub fn const_type_value(ck: &mut Checker, bc: &mut BodyChecker, c: u32) ?TypeId { None }
+
+// TEMP(8l): contains_param (8l's stand-in; the owning slice replaces it)
+pub fn contains_param(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): local_is_type (8l's stand-in; the owning slice replaces it)
+pub fn local_is_type(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) bool { false }
+
+// TEMP(8l): const_sym_nominal (8l's stand-in; the owning slice replaces it)
+pub fn const_sym_nominal(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) ?TypeId { None }
+
+// TEMP(8l): is_constructed (8l's stand-in; the owning slice replaces it)
+pub fn is_constructed(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): assoc_sym (8l's stand-in; the owning slice replaces it)
+pub fn assoc_sym(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId, name: ast.Sym) ?SymRef { None }
+
+// TEMP(8l): fn_param_is_raw_comptime (8l's stand-in; the owning slice replaces it)
+pub fn fn_param_is_raw_comptime(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef, i: u32) bool {
+    false
+}
+
+// TEMP(8l): fn_is_intrinsic (8l's stand-in; the owning slice replaces it)
+pub fn fn_is_intrinsic(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+
+// TEMP(8l): intrinsic_returns_code (8l's stand-in; the owning slice replaces it)
+pub fn intrinsic_returns_code(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+
+// TEMP(8l): fn_returns_code (8l's stand-in; the owning slice replaces it)
+pub fn fn_returns_code(ck: &mut Checker, bc: &mut BodyChecker, s: SymRef) bool { false }
+
+// TEMP(8l): is_type_expr_node (8l's stand-in; the owning slice replaces it)
+pub fn is_type_expr_node(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool { false }
+
+// TEMP(8l): satisfies_args (8l's stand-in; the owning slice replaces it)
+pub fn satisfies_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    n: ast.NodeId,
+    out: &mut List(ast.NodeId),
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): type_decls (8l's stand-in; the owning slice replaces it)
+pub fn type_decls(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) ast.Range { ast.NONE }
+
+// TEMP(8l): untaken_builtin (8l's stand-in; the owning slice replaces it)
+pub fn untaken_builtin(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_block (8l's stand-in; the owning slice replaces it)
+pub fn untaken_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_pattern (8l's stand-in; the owning slice replaces it)
+pub fn untaken_pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+    k: LocalKind,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_closure (8l's stand-in; the owning slice replaces it)
+pub fn untaken_closure(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_quote (8l's stand-in; the owning slice replaces it)
+pub fn untaken_quote(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_fn_decl (8l's stand-in; the owning slice replaces it)
+pub fn untaken_fn_decl(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): untaken_type_branch (8l's stand-in; the owning slice replaces it)
+pub fn untaken_type_branch(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): const_fns_walk (8l's stand-in; the owning slice replaces it)
+pub fn const_fns_walk(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    v: u32,
+    out: &mut List(u32),
+    seen: &mut List(u32),
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): diag_place (8l's stand-in; the owning slice replaces it)
+pub fn diag_place(ck: &mut Checker, bc: &mut BodyChecker, d: u32) Place {
+    Place { file: 0, start: 0, end: 0, ofile: 0, ostart: 0, oend: 0 }
+}
+
+// TEMP(8l): diag_code_place (8l's stand-in; the owning slice replaces it)
+pub fn diag_code_place(ck: &mut Checker, bc: &mut BodyChecker, d: u32) ([4]u8, Place) {
+    ([0, 0, 0, 0], diag_place(ck, bc, d))
+}
+
+// TEMP(8l): c_leave (8l's stand-in; the owning slice replaces it)
+pub fn c_leave(ck: &mut Checker, bc: &mut BodyChecker, prev: u32) void {}
+
+// TEMP(8l): begin_scratch_sink (8l's stand-in; the owning slice replaces it)
+pub fn begin_scratch_sink(ck: &mut Checker, bc: &mut BodyChecker) Abort!u32 { Err(Abort.Internal) }
+
+// TEMP(8l): end_scratch_sink (8l's stand-in; the owning slice replaces it)
+pub fn end_scratch_sink(ck: &mut Checker, bc: &mut BodyChecker, saved: u32) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): scratch_count (8l's stand-in; the owning slice replaces it)
+pub fn scratch_count(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): scratch_at (8l's stand-in; the owning slice replaces it)
+pub fn scratch_at(ck: &mut Checker, bc: &mut BodyChecker, i: u32) u32 { 0 }
+
+// TEMP(8l): drop_scratch (8l's stand-in; the owning slice replaces it)
+pub fn drop_scratch(ck: &mut Checker, bc: &mut BodyChecker) void {}
+
+// TEMP(8l): diag_is_error (8l's stand-in; the owning slice replaces it)
+pub fn diag_is_error(ck: &mut Checker, bc: &mut BodyChecker, d: u32) bool { false }
+
+// TEMP(8l): diag_has_span (8l's stand-in; the owning slice replaces it)
+pub fn diag_has_span(ck: &mut Checker, bc: &mut BodyChecker, d: u32) bool { false }
+
+// TEMP(8l): untaken_keys_contains (8l's stand-in; the owning slice replaces it)
+pub fn untaken_keys_contains(ck: &mut Checker, bc: &mut BodyChecker, k: ([4]u8, Place)) bool {
+    false
+}
+
+// TEMP(8l): untaken_keys_add (8l's stand-in; the owning slice replaces it)
+pub fn untaken_keys_add(ck: &mut Checker, bc: &mut BodyChecker, k: ([4]u8, Place)) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): untaken_errors_push (8l's stand-in; the owning slice replaces it)
+pub fn untaken_errors_push(ck: &mut Checker, bc: &mut BodyChecker, d: u32) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): untaken_errors_len (8l's stand-in; the owning slice replaces it)
+pub fn untaken_errors_len(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): untaken_error_at (8l's stand-in; the owning slice replaces it)
+pub fn untaken_error_at(ck: &mut Checker, bc: &mut BodyChecker, i: u32) u32 { 0 }
+
+// TEMP(8l): diag_items_len (8l's stand-in; the owning slice replaces it)
+pub fn diag_items_len(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): diag_item (8l's stand-in; the owning slice replaces it)
+pub fn diag_item(ck: &mut Checker, bc: &mut BodyChecker, i: u32) u32 { 0 }
+
+// TEMP(8l): reemit (8l's stand-in; the owning slice replaces it)
+pub fn reemit(ck: &mut Checker, bc: &mut BodyChecker, d: u32) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): pub_const_values (8l's stand-in; the owning slice replaces it)
+pub fn pub_const_values(ck: &mut Checker, bc: &mut BodyChecker, out: &mut List(u32)) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): checked_branches_add (8l's stand-in; the owning slice replaces it)
+pub fn checked_branches_add(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): checked_branches_contains (8l's stand-in; the owning slice replaces it)
+pub fn checked_branches_contains(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) bool { false }
+
+// TEMP(8l): untaken_uses_len (8l's stand-in; the owning slice replaces it)
+pub fn untaken_uses_len(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): untaken_use_span (8l's stand-in; the owning slice replaces it)
+pub fn untaken_use_span(ck: &mut Checker, bc: &mut BodyChecker, i: u32) Span { diagnostics_span() }
+
+// TEMP(8l): untaken_use_branch (8l's stand-in; the owning slice replaces it)
+pub fn untaken_use_branch(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) ?Span { None }
+
+// TEMP(8l): expansions_len (8l's stand-in; the owning slice replaces it)
+pub fn expansions_len(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): expansions_push (8l's stand-in; the owning slice replaces it)
+pub fn expansions_push(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    id: u32,
+    x: ExpansionInfo,
+) Abort!void { Err(Abort.Internal) }
+
+// TEMP(8l): narrowings (8l's stand-in; the owning slice replaces it)
+pub fn narrowings(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) Abort!?Narrow {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): is_type_type (8l's stand-in; the owning slice replaces it)
+pub fn is_type_type(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): narrowed_len (8l's stand-in; the owning slice replaces it)
+pub fn narrowed_len(ck: &mut Checker, bc: &mut BodyChecker) u32 { 0 }
+
+// TEMP(8l): narrowed_extend (8l's stand-in; the owning slice replaces it)
+pub fn narrowed_extend(ck: &mut Checker, bc: &mut BodyChecker, n: Narrow) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): narrowed_truncate (8l's stand-in; the owning slice replaces it)
+pub fn narrowed_truncate(ck: &mut Checker, bc: &mut BodyChecker, n: u32) void {}
+
+// TEMP(8l): enter_ct_region (8l's stand-in; the owning slice replaces it)
+pub fn enter_ct_region(ck: &mut Checker, bc: &mut BodyChecker) Abort!u32 { Err(Abort.Internal) }
+
+// TEMP(8l): leave_ct_region (8l's stand-in; the owning slice replaces it)
+pub fn leave_ct_region(ck: &mut Checker, bc: &mut BodyChecker, saved: u32) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): select_region (8l's stand-in; the owning slice replaces it)
+pub fn select_region(ck: &mut Checker, bc: &mut BodyChecker, saved: u32, what: []u8) Abort!void {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): has_opaque (8l's stand-in; the owning slice replaces it)
+pub fn has_opaque(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): calls_precheck_instance (8l's stand-in; the owning slice replaces it)
+pub fn calls_precheck_instance(ck: &mut Checker, bc: &mut BodyChecker, h: HId) bool { false }
+
+// TEMP(8l): finish_comptime (8l's stand-in; the owning slice replaces it)
+pub fn finish_comptime(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    first: u32,
+    errors_before: u32,
+    sp: Span,
+    what: []u8,
+) Abort!CtResult { Err(Abort.Internal) }
+
+// TEMP(8l): not_ported (delegates to the real code)
+pub fn not_ported(ck: &mut Checker, bc: &mut BodyChecker, qualname: []u8) Abort!void {
+    stub.not_ported(ck, qualname)
+}
+
+// TEMP(8l): bare_comptime_scalar (8l's stand-in; the owning slice replaces it)
+pub fn bare_comptime_scalar(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): contains_comptime_only (8l's stand-in; the owning slice replaces it)
+pub fn contains_comptime_only(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool { false }
+
+// TEMP(8l): value_hir (8l's stand-in; the owning slice replaces it)
+pub fn value_hir(ck: &mut Checker, bc: &mut BodyChecker, res: CtResult, sp: Span) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// --- 8h's BodyChecker / Checker fields in the optional form 8l's code uses
+// (BodyVars keeps charmi0's None as `ids.NONE` / a span with `file ==
+// ids.NONE`).
+
+fn none_span(s: Span) bool { s.file == ids.NONE }
+
+pub fn get_errdefer_kw(ck: &mut Checker, bc: &mut BodyChecker) ?Span {
+    if none_span(bc.v.errdefer_kw) { None } else { Some(bc.v.errdefer_kw) }
+}
+pub fn set_errdefer_kw(ck: &mut Checker, bc: &mut BodyChecker, s: ?Span) void {
+    bc.v().errdefer_kw = s ?? diagnostics.span(ids.NONE, 0, 0)
+}
+pub fn get_ct_floor(ck: &mut Checker, bc: &mut BodyChecker) ?u32 {
+    if bc.v.ct_floor == ids.NONE { None } else { Some(bc.v.ct_floor) }
+}
+pub fn get_pending_call(ck: &mut Checker, bc: &mut BodyChecker) ?ast.NodeId {
+    if bc.v.pending_call == ids.NONE { None } else { Some(ast.NodeId { i: bc.v.pending_call }) }
+}
+pub fn set_pending_call(ck: &mut Checker, bc: &mut BodyChecker, n: ?ast.NodeId) void {
+    bc.v().pending_call = match n {
+        Some(x) => x.i,
+        None => ids.NONE,
+    }
+}
+pub fn get_coalesce_rhs(ck: &mut Checker, bc: &mut BodyChecker) ?ast.NodeId {
+    if bc.v.coalesce_rhs == ids.NONE { None } else { Some(ast.NodeId { i: bc.v.coalesce_rhs }) }
+}
+pub fn set_coalesce_rhs(ck: &mut Checker, bc: &mut BodyChecker, n: ?ast.NodeId) void {
+    bc.v().coalesce_rhs = match n {
+        Some(x) => x.i,
+        None => ids.NONE,
+    }
+}
+// TEMP(8l): the closure topic as 8l's `Topic` copy (8h keeps an index into `topics`).
+pub fn get_closure_topic(ck: &mut Checker, bc: &mut BodyChecker) ?Topic {
+    if bc.v.closure_topic == ids.NONE { return None }
+    let k = bc.v.closure_topic
+    topic_at(ck, bc, k)
+}
+pub fn get_topics_len(ck: &mut Checker, bc: &mut BodyChecker) u32 {
+    u32.try_from(bc.topics.len()) ?? 0
+}
+pub fn get_lowerable(ck: &mut Checker, bc: &mut BodyChecker) bool { ck.v.lowerable }
+pub fn set_lowerable(ck: &mut Checker, bc: &mut BodyChecker, x: bool) void { ck.v().lowerable = x }
+pub fn get_prechecking(ck: &mut Checker, bc: &mut BodyChecker) u32 { ck.v.prechecking }
