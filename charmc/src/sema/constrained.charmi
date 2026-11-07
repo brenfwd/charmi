@@ -1,0 +1,1140 @@
+// sema.constrained: constrained generic bodies (phase 8s item 3; a port of
+// charmi0/sema.py's `BodyChecker` methods 19259-19727 and
+// `Checker.constraints_for`; spec 3.5, 6.2, D-195..D-199).
+//
+// A definition check binds each use of a constrained parameter's member to
+// that member (`record_binding`, keyed by (owner id, AST node id) in
+// insertion order, CONVENTIONS "ordered maps"); each instance looks the use
+// up again (`find_binding`) and calls the bound type's own member or the
+// member's default for it.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import ids
+import ids.SymId
+import ids.TypeId
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.core
+import sema.expr
+import sema.iface_build
+import sema.interfaces
+import sema.state
+import sema.state.Checker
+import sema.state.MemberBinding
+import sema.state.SpanTypeText
+import sema.state.oom
+import sema.stub
+import sema.stub8s
+import sema.stub8s.SelfKind
+import sema.stub8s.TypeEntry
+import std.collections.List
+import std.mem
+import types
+import types.MemberKind
+import types.Ty
+
+fn node_kind(ck: &Checker, id: ast.NodeId) ?Kind {
+    match ck.ast.get(id) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+fn node_span(ck: &Checker, id: ast.NodeId) Span {
+    match ck.ast.get(id) {
+        Some(n) => n.span,
+        None => state.NO_SPAN,
+    }
+}
+
+fn is_fn_member(ck: &Checker, m: u32) bool {
+    match ck.ts.members.get(m as usize) {
+        Some(x) => match x.kind {
+            MemberKind.Fn => true,
+            MemberKind.Const => false,
+        },
+        None => false,
+    }
+}
+
+fn member_iface(ck: &Checker, m: u32) TypeId {
+    match ck.ts.members.get(m as usize) {
+        Some(x) => x.iface,
+        None => ids.NONE,
+    }
+}
+
+fn member_name(ck: &Checker, m: u32) Text {
+    match ck.ts.members.get(m as usize) {
+        Some(x) => x.name,
+        None => diagnostics.EMPTY,
+    }
+}
+
+/// `it.member(name)` for an AST name.
+fn member_of_sym(ck: &Checker, it: TypeId, name: ast.Sym) ?u32 {
+    ck.ts.member(it, ck.ast.names.get(name))
+}
+
+/// `iface_uses.append((span, m.iface, m.name))`.
+fn note_iface_use(ck: &mut Checker, span: Span, m: u32) Abort!void {
+    let it = member_iface(ck, m)
+    let name = member_name(ck, m)
+    let text = state.ttext_to_ds(ck, name)?
+    oom(ck.iface_uses().push(SpanTypeText { span: span, ty: it, text: text }))
+}
+
+// port-partial: sema.Checker.constraints_for (8s in progress: the scope's
+// comptime bindings are 8g's, read through `stub8s.type_entries`)
+/// The interfaces `t` is required to satisfy where `bc`'s scope is: `t` is
+/// the argument of a constrained comptime parameter of the instance whose
+/// scope encloses it (D-196), innermost scope first, without repeats.
+pub fn constraints_for(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    t: TypeId,
+    out: &mut List(TypeId),
+) Abort!void {
+    var entries = List(TypeEntry).init(ck.alloc)
+    errdefer entries.deinit()
+    stub8s.type_entries(ck, bc, &mut entries)?
+    for e in entries.as_slice() {
+        match e.constraint {
+            Some(c) => if e.ty == t and not contains(out.as_slice(), c) {
+                oom(out.push(c))?
+            },
+            None => {},
+        }
+    }
+    entries.deinit()
+    Ok({})
+}
+
+fn contains(xs: []TypeId, t: TypeId) bool {
+    for x in xs {
+        if x == t { return true }
+    }
+    false
+}
+
+// port-partial: sema.BodyChecker.constrained_member (8s in progress)
+/// The member `name` of an interface `t` must satisfy here (D-196).
+pub fn constrained_member(ck: &mut Checker, bc: &BodyChecker, t: TypeId, name: []u8) Abort!?u32 {
+    var its = List(TypeId).init(ck.alloc)
+    errdefer its.deinit()
+    constraints_for(ck, bc, t, &mut its)?
+    for it in its.as_slice() {
+        match ck.ts.member(it, name) {
+            Some(m) => {
+                its.deinit()
+                return Ok(Some(m))
+            },
+            None => {},
+        }
+    }
+    its.deinit()
+    Ok(None)
+}
+
+// port-partial: sema.BodyChecker.check_assoc_visibility (8s in progress)
+/// N007 for a private member of another module, unless a constraint of
+/// this instance requires it (D-193).
+pub fn check_assoc_visibility(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    st: TypeId,
+    asym: SymId,
+    name: []u8,
+    span: Span,
+) Abort!void {
+    if stub8s.visible(ck, asym)? {
+        return Ok({})
+    }
+    if constrained_member(ck, bc, st, name)?.is_some() {
+        return Ok({})
+    }
+    stub8s.check_assoc_visible(ck, st, asym, span)
+}
+
+// port-partial: sema.BodyChecker.report_c006 (8s in progress)
+/// C006 with the constrained-parameter help by default.
+pub fn report_c006(
+    ck: &mut Checker,
+    message: Text,
+    span: Span,
+    it: ?TypeId,
+    help: ?Text,
+    label: ?Text,
+) Abort!void {
+    var h = help
+    match (h, it) {
+        (None, Some(i)) => {
+            let mk = ck.ds().mark()
+            ck.ds().push("a type parameter constrained by `")?
+            state.push_type(ck, i)?
+            ck.ds().push("` has exactly `")?
+            state.push_type(ck, i)?
+            ck
+                .ds()
+                .push(
+                    "`'s members (and the reflection members of spec 3.2); declare what the body needs in `",
+                )?
+            state.push_type(ck, i)?
+            ck.ds().push("`, or use `comptime T: type` for duck typing (spec 3.5, 6.2)")?
+            h = Some(ck.ds().since(mk))
+        },
+        _ => {},
+    }
+    interfaces.report_c006(ck, message, span, it, h, label)
+}
+
+// port-partial: sema.BodyChecker.item_help (8s in progress)
+/// The help for a use of the opaque `W.Item`.
+pub fn item_help(ck: &mut Checker, t: TypeId) Abort!Text {
+    let mk = ck.ds().mark()
+    ck.ds().push("`")?
+    state.push_type(ck, t)?
+    ck
+        .ds()
+        .push(
+            "` is an opaque type of the interface, known only per instance: it has no members, so its values can only be moved, borrowed, passed and returned (spec 3.5, decisions D-195, D-199)",
+        )?
+    Ok(ck.ds().since(mk))
+}
+
+// port-partial: sema.BodyChecker.constrained_misuse (8s in progress)
+/// C006 when `t` is a closed type parameter's type: `what` is not a member
+/// of its interface (D-196, D-199).  True if reported.
+pub fn constrained_misuse(ck: &mut Checker, t: TypeId, what: []u8, span: Span) Abort!bool {
+    if not types.is_closed_param(&ck.ts, t) {
+        return Ok(false)
+    }
+    match types.constraint_of(&ck.ts, t) {
+        None => {
+            let mk = ck.ds().mark()
+            ck.ds().push(what)?
+            ck.ds().push(" is not a member of `")?
+            state.push_type(ck, t)?
+            ck.ds().push("`")?
+            let msg = ck.ds().since(mk)
+            let help = item_help(ck, t)?
+            let lk = ck.ds().mark()
+            ck.ds().push("`")?
+            state.push_type(ck, t)?
+            ck.ds().push("` has no members")?
+            let label = ck.ds().since(lk)
+            report_c006(ck, msg, span, None, Some(help), Some(label))?
+        },
+        Some(it) => {
+            let mk = ck.ds().mark()
+            ck.ds().push(what)?
+            ck.ds().push(" is not a member of `")?
+            state.push_type(ck, it)?
+            ck.ds().push("`")?
+            let msg = ck.ds().since(mk)
+            report_c006(ck, msg, span, Some(it), None, None)?
+        },
+    }
+    Ok(true)
+}
+
+// port-partial: sema.BodyChecker.closed_misuse_any (8s in progress)
+/// `constrained_misuse` for the first operand whose type is a closed type
+/// parameter (`hs`: the operands' HIR expressions).
+pub fn closed_misuse_any(ck: &mut Checker, hs: []ExprId, what: []u8, span: Span) Abort!bool {
+    for h in hs {
+        let t = match ck.hir.expr(h) {
+            Some(x) => x.ty,
+            None => continue,
+        }
+        if constrained_misuse(ck, t, what, span)? {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: sema.BodyChecker.param_interfaces (8s in progress)
+/// The interfaces whose members the constrained parameter `t` has here:
+/// its constraint, then those a `comptime if t.satisfies(J)` branch adds
+/// (D-199).
+pub fn param_interfaces(
+    ck: &Checker,
+    bc: &BodyChecker,
+    t: TypeId,
+    out: &mut List(TypeId),
+) Abort!void {
+    match types.constraint_of(&ck.ts, t) {
+        Some(it) => oom(out.push(it))?,
+        None => {},
+    }
+    for pair in bc.narrowed.as_slice() {
+        let (p, j) = pair
+        if p == t and not contains(out.as_slice(), j) {
+            oom(out.push(j))?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.param_member (8s in progress)
+/// The member `name` of the first of `param_interfaces(t)` that has it.
+pub fn param_member(ck: &Checker, bc: &BodyChecker, t: TypeId, name: []u8) Abort!?u32 {
+    var its = List(TypeId).init(ck.alloc)
+    errdefer its.deinit()
+    param_interfaces(ck, bc, t, &mut its)?
+    for it in its.as_slice() {
+        match ck.ts.member(it, name) {
+            Some(m) => {
+                its.deinit()
+                return Ok(Some(m))
+            },
+            None => {},
+        }
+    }
+    its.deinit()
+    Ok(None)
+}
+
+/// One `P.satisfies(J)` of a narrowing, if `u` is one (charmi0's
+/// `narrowings` body after the `and` split).
+fn narrowing_of(ck: &mut Checker, bc: &mut BodyChecker, u: ast.NodeId) Abort!?(TypeId, TypeId) {
+    let call = match node_kind(ck, u) {
+        Some(Kind.Call(c)) => c,
+        _ => return Ok(None),
+    }
+    if call.args.len != 1 {
+        return Ok(None)
+    }
+    let callee = iface_build.unparen(ck, call.callee)
+    let field = match node_kind(ck, callee) {
+        Some(Kind.Field(f)) => f,
+        _ => return Ok(None),
+    }
+    if not mem.eql(u8, ck.ast.names.get(field.name), "satisfies") {
+        return Ok(None)
+    }
+    let base = iface_build.unparen(ck, field.base)
+    let name = match node_kind(ck, base) {
+        Some(Kind.Name(n)) => n,
+        _ => return Ok(None),
+    }
+    let entry = stub8s.scope_type_entry(ck, bc, name.ident, name.hygiene) ?? return Ok(None)
+    let p = entry.ty
+    match ck.ts.kind(p) {
+        Ty.Param(_) => {},
+        _ => return Ok(None),
+    }
+    if types.constraint_of(&ck.ts, p).is_none() {
+        return Ok(None)
+    }
+    let arg = match ck.ast.list(call.args).get(0) {
+        Some(x) => *x,
+        None => return Ok(None),
+    }
+    let first = ck.ds.len()
+    let j = stub8s.eval_constraint_type(ck, bc, arg)?
+    stub8s.drop_errors_since(ck, first)
+    match j {
+        Some(jj) => match ck.ts.iface_of(jj) {
+            Some(info) => if not info.has_error { return Ok(Some((p, jj))) },
+            None => {},
+        },
+        None => {},
+    }
+    Ok(None)
+}
+
+// port-partial: sema.BodyChecker.narrowings (8s in progress)
+/// `P.satisfies(J)` (or an `and` chain of them) on a constrained `P`: the
+/// then-branch of a `comptime if` on it gives `P` `J`'s members too
+/// (D-199).  Reports nothing.  A loop over the `and` chain, left to right
+/// (spec 11 Phase 8 item 3): an explicit stack of the operands still to
+/// visit, the left one on top.
+pub fn narrowings(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cond: ast.NodeId,
+    out: &mut List((TypeId, TypeId)),
+) Abort!void {
+    var stack = List(ast.NodeId).init(ck.alloc)
+    errdefer stack.deinit()
+    oom(stack.push(cond))?
+    while true {
+        let top = match stack.pop() {
+            Some(x) => x,
+            None => break,
+        }
+        let u = iface_build.unparen(ck, top)
+        match node_kind(ck, u) {
+            Some(Kind.Binary(b)) => match b.op {
+                ast.Op.And => {
+                    oom(stack.push(b.rhs))?
+                    oom(stack.push(b.lhs))?
+                    continue
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+        match narrowing_of(ck, bc, u)? {
+            Some(pair) => oom(out.push(pair))?,
+            None => {},
+        }
+    }
+    stack.deinit()
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.narrow_proves (8s in progress)
+/// A `comptime if t.satisfies(J)` branch being checked proves that `t`
+/// satisfies `want` (D-199).
+pub fn narrow_proves(ck: &mut Checker, bc: &BodyChecker, t: TypeId, want: TypeId) Abort!bool {
+    match ck.ts.kind(t) {
+        Ty.Param(_) => {},
+        _ => return Ok(false),
+    }
+    var pairs = List((TypeId, TypeId)).init(ck.alloc)
+    errdefer pairs.deinit()
+    oom(pairs.extend_from_slice(bc.narrowed.as_slice()))?
+    for pair in pairs.as_slice() {
+        let (p, j) = pair
+        if p == t and (j == want or interfaces.opaque_proves(ck, t, j, want)?) {
+            pairs.deinit()
+            return Ok(true)
+        }
+    }
+    pairs.deinit()
+    Ok(false)
+}
+
+// port-partial: sema.BodyChecker.param_key (8s in progress: scope entries
+// through `stub8s.type_entries`)
+/// The name under which the definition check binds the comptime parameter
+/// whose opaque type is `st` (types pool).
+pub fn param_key(ck: &mut Checker, bc: &BodyChecker, st: TypeId) Abort!?Text {
+    var entries = List(TypeEntry).init(ck.alloc)
+    errdefer entries.deinit()
+    stub8s.type_entries(ck, bc, &mut entries)?
+    for e in entries.as_slice() {
+        if e.ty == st {
+            entries.deinit()
+            return Ok(Some(e.name))
+        }
+    }
+    entries.deinit()
+    Ok(None)
+}
+
+/// The `member_bindings` key of `node` under `owner`.
+fn binding_key(owner: u32, node: ast.NodeId) u64 { ((owner as u64) << 32) | (node.i as u64) }
+
+// port-partial: sema.BodyChecker.record_binding (8s in progress)
+/// Remember the member a definition check resolved the use `node` to, for
+/// every instance (D-199).
+pub fn record_binding(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    node: ast.NodeId,
+    m: u32,
+    st: TypeId,
+    derefs: u32,
+) Abort!void {
+    let owner = bc.v.record_key
+    if owner == ids.NONE {
+        return Ok({})
+    }
+    let key = param_key(ck, bc, st)? ?? return Ok({})
+    let narrowed = match types.constraint_of(&ck.ts, st) {
+        None => true,
+        Some(own) => match ck.ts.member(own, ck.ts.text(member_name(ck, m))) {
+            Some(x) => x != m,
+            None => true,
+        },
+    }
+    let idx = u32.try_from(ck.bindings.len()) ?? return Err(Abort.Internal)
+    oom(ck
+        .bindings()
+        .push(MemberBinding {
+            node: node.i,
+            member: m,
+            param: key,
+            derefs: derefs,
+            narrowed: narrowed
+        }))?
+    match ck.member_bindings().insert(binding_key(owner, node), idx) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.BodyChecker.find_binding (8s in progress)
+/// The member the definition check of this instance's generic bound
+/// `node` to.
+pub fn find_binding(ck: &Checker, bc: &BodyChecker, node: ast.NodeId) ?MemberBinding {
+    let owner = bc.v.lookup_key
+    if owner == ids.NONE {
+        return None
+    }
+    let idx = match ck.member_bindings.get(&binding_key(owner, node)) {
+        Some(i) => i,
+        None => ck.member_bindings.get(&binding_key(0, node)) ?? return None,
+    }
+    let b = match ck.bindings.get(idx as usize) {
+        Some(x) => *x,
+        None => return None,
+    }
+    if b.node != node.i {
+        return None
+    }
+    Some(b)
+}
+
+// port-partial: sema.BodyChecker.bound_type (8s in progress)
+/// The type this instance binds the parameter of `b` to.
+pub fn bound_type(ck: &mut Checker, bc: &BodyChecker, b: MemberBinding) Abort!?TypeId {
+    let entry = stub8s.lookup_type_entry(ck, bc, b.param) ?? return Ok(None)
+    if types.contains_param(&ck.ts, entry.ty)? {
+        return Ok(None)  // an instance of the pre-check: no binding applies
+    }
+    Ok(Some(entry.ty))
+}
+
+// port-partial: sema.BodyChecker.bound_member (8s in progress)
+/// The member `b` names in this instance.
+pub fn bound_member(ck: &mut Checker, bc: &BodyChecker, b: MemberBinding) ?u32 {
+    if b.narrowed {
+        return Some(b.member)
+    }
+    let entry = stub8s.lookup_type_entry(ck, bc, b.param) ?? return None
+    let c = entry.constraint ?? return None
+    ck.ts.member(c, ck.ts.text(member_name(ck, b.member)))
+}
+
+// port-partial: sema.BodyChecker.own_member (8s in progress)
+/// The associated symbol `name` of a struct or enum `t`.
+pub fn own_member(ck: &Checker, t: TypeId, name: []u8) ?SymId {
+    let list = match ck.ts.kind(t) {
+        Ty.Struct(_) => match ck.ts.struct_of(t) {
+            Some(s) => s.assoc.as_slice(),
+            None => return None,
+        },
+        Ty.Enum(_) => match ck.ts.enum_of(t) {
+            Some(e) => e.assoc.as_slice(),
+            None => return None,
+        },
+        _ => return None,
+    }
+    for a in list {
+        if mem.eql(u8, ck.ts.text(a.name), name) {
+            return Some(a.sym)
+        }
+    }
+    None
+}
+
+fn sym_is_fn(ck: &Checker, s: SymId) bool { stub8s.sym_is_fn(ck, s) }
+
+fn sym_is_const(ck: &Checker, s: SymId) bool { stub8s.sym_is_const(ck, s) }
+
+// port-partial: sema.BodyChecker.receiver_derefs (8s in progress)
+/// How many references the receiver's type `recv_ty` goes through to `st`.
+pub fn receiver_derefs(ck: &Checker, recv_ty: TypeId, st: TypeId) u32 {
+    var n: u32 = 0
+    var t = recv_ty
+    while t != st {
+        match ck.ts.kind(t) {
+            Ty.Ref(p) => {
+                t = p.to
+                n = n +% 1
+            },
+            _ => break,
+        }
+    }
+    n
+}
+
+fn expr_ty(ck: &Checker, h: ExprId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+// port-partial: sema.BodyChecker.bound_method_call (8s in progress)
+/// `x.m(...)` in an instance where the definition check called the member
+/// `b.member`: the bound type's own method, else the member's default for
+/// it, the receiver dereferenced as often as there (D-199).
+pub fn bound_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    callee: ast.Field,
+    recv: ExprId,
+    b: MemberBinding,
+) Abort!?ExprId {
+    let t = bound_type(ck, bc, b)? ?? return Ok(None)
+    let sp = node_span(ck, e)
+    var cur = recv
+    var k: u32 = 0
+    while k < b.derefs {
+        let cty = expr_ty(ck, cur)
+        match ck.ts.kind(cty) {
+            Ty.Ref(p) => {
+                cur = ck
+                    .hir()
+                    .add_expr(p.to, sp, HExprKind.Deref(hir.HDeref {
+                        base: cur,
+                        raw_owned: false
+                    }))?
+            },
+            _ => break,
+        }
+        k = k +% 1
+    }
+    if expr_ty(ck, cur) != t {
+        return Ok(None)
+    }
+    let m = bound_member(ck, bc, b) ?? return Ok(None)
+    let own = own_member(ck, t, ck.ts.text(member_name(ck, m)))
+    match own {
+        Some(o) => if sym_is_fn(ck, o) {
+            let args = call_args(ck, e)
+            if not stub8s.ensure_declared(ck, o, sp)? {
+                stub8s.infer_unused_args(ck, bc, args, 0)?
+                return Ok(Some(expr.err_expr(ck, sp)?))
+            }
+            let kind = stub8s.fn_self_kind(ck, o) ?? return Ok(None)
+            let base_sp = node_span(ck, callee.base)
+            let receiver = stub8s.adjust_receiver(ck, bc, recv, cur, t, kind, base_sp, callee.name)?
+            let pre: [1]ExprId = [receiver]
+            return Ok(Some(stub8s.finish_fn_call(ck, bc, e, o, &pre)?))
+        } else {
+            return Ok(None)
+        },
+        None => {},
+    }
+    if not ck.ts.has_default(m) {
+        return Ok(None)
+    }
+    Ok(Some(default_method_call(ck, bc, e, callee, recv, cur, t, m)?))
+}
+
+fn call_args(ck: &Checker, e: ast.NodeId) ast.Range {
+    match node_kind(ck, e) {
+        Some(Kind.Call(c)) => c.args,
+        _ => ast.Range { start: 0, len: 0 },
+    }
+}
+
+// port-partial: sema.BodyChecker.bound_assoc_call (8s in progress)
+/// `T.m(x, ...)` in an instance (D-199): as `bound_method_call`, the
+/// receiver passed explicitly.
+pub fn bound_assoc_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    callee: ast.Field,
+    t: TypeId,
+    b: MemberBinding,
+) Abort!?ExprId {
+    match bound_type(ck, bc, b)? {
+        Some(bt) => if bt != t { return Ok(None) },
+        None => return Ok(None),
+    }
+    let m = bound_member(ck, bc, b) ?? return Ok(None)
+    let sp = node_span(ck, e)
+    let args = call_args(ck, e)
+    let none: [0]ExprId = []
+    match own_member(ck, t, ck.ts.text(member_name(ck, m))) {
+        Some(o) => {
+            if not sym_is_fn(ck, o) {
+                return Ok(None)
+            }
+            if not stub8s.ensure_declared(ck, o, sp)? {
+                stub8s.infer_unused_args(ck, bc, args, 0)?
+                return Ok(Some(expr.err_expr(ck, sp)?))
+            }
+            return Ok(Some(stub8s.finish_fn_call(ck, bc, e, o, &none)?))
+        },
+        None => {},
+    }
+    if not ck.ts.has_default(m) {
+        return Ok(None)
+    }
+    let inst = match default_instance_of(ck, m, t, sp)? {
+        Some(i) => i,
+        None => {
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return Ok(Some(expr.err_expr(ck, sp)?))
+        },
+    }
+    note_iface_use(ck, callee.name_span, m)?
+    Ok(Some(stub8s.finish_fn_call(ck, bc, e, inst, &none)?))
+}
+
+/// `self.c.default_instance(m, t, span)` (sema/generics.charmi).
+fn default_instance_of(ck: &mut Checker, m: u32, t: TypeId, span: Span) Abort!?SymId {
+    stub.not_ported(ck, "sema.Checker.default_instance")?
+    Ok(None)
+}
+
+// port-partial: sema.BodyChecker.bound_assoc_value (8s in progress: the
+// constant's value is 8o's)
+/// `T.CONST` / `T.Item` in an instance (D-199): the bound type's own
+/// constant with the member's type, else the member's default.
+pub fn bound_assoc_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    field: ast.Field,
+    t: TypeId,
+    b: MemberBinding,
+) Abort!?ExprId {
+    match bound_type(ck, bc, b)? {
+        Some(bt) => if bt != t { return Ok(None) },
+        None => return Ok(None),
+    }
+    let m = bound_member(ck, bc, b) ?? return Ok(None)
+    if is_fn_member(ck, m) {
+        return Ok(None)
+    }
+    let sp = node_span(ck, e)
+    match own_member(ck, t, ck.ts.text(member_name(ck, m))) {
+        Some(o) => {
+            if not sym_is_const(ck, o) {
+                return Ok(None)
+            }
+            let v = stub8s.eval_const(ck, o, field.name_span)?
+            if v == ids.NONE {
+                return Ok(Some(expr.err_expr(ck, sp)?))
+            }
+            let h = stub8s.const_to_expr(ck, bc, v, sp)?
+            let sig = stub8s.member_sig(ck, m, t, true)?
+            match sig {
+                Some(s) => {
+                    let ty = s.ty
+                    s.deinit()
+                    if core.is_err(expr_ty(ck, h)) {
+                        return Ok(Some(h))
+                    }
+                    return Ok(Some(stub8s.coerce(ck, bc, h, ty)?))
+                },
+                None => return Ok(Some(h)),
+            }
+        },
+        None => {},
+    }
+    let dv = match ck.ts.members.get(m as usize) {
+        Some(x) => x.default_value,
+        None => None,
+    }
+    let v = dv ?? return Ok(None)
+    note_iface_use(ck, field.name_span, m)?
+    Ok(Some(stub8s.const_to_expr(ck, bc, v, sp)?))
+}
+
+// port-partial: sema.BodyChecker.constrained_method_call (8s in progress)
+/// `x.m(...)` on a value of a constrained type parameter in a definition
+/// check: `m` must be a method of the interface (C006 otherwise; D-196).
+pub fn constrained_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    callee: ast.Field,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    it: TypeId,
+) Abort!ExprId {
+    let sp = node_span(ck, e)
+    let args = call_args(ck, e)
+    let m = param_member(ck, bc, st, ck.ast.names.get(callee.name))?
+    let ok_m = match m {
+        Some(x) => if is_fn_member(ck, x) { Some(x) } else { None },
+        None => None,
+    }
+    let mm = match ok_m {
+        Some(x) => x,
+        None => {
+            match m {
+                Some(_) => {
+                    let mk = ck.ds().mark()
+                    ck.ds().push("`")?
+                    state.push_sym(ck, callee.name)?
+                    ck.ds().push("` is a constant of `")?
+                    state.push_type(ck, it)?
+                    ck.ds().push("`, not a method, so `")?
+                    state.push_type(ck, st)?
+                    ck.ds().push(".")?
+                    state.push_sym(ck, callee.name)?
+                    ck.ds().push("(...)` is not a method call it can make")?
+                    let msg = ck.ds().since(mk)
+                    let lk = ck.ds().mark()
+                    ck.ds().push("a constant of `")?
+                    state.push_type(ck, it)?
+                    ck.ds().push("`")?
+                    let label = ck.ds().since(lk)
+                    report_c006(ck, msg, callee.name_span, Some(it), None, Some(label))?
+                },
+                None => {
+                    let mk = ck.ds().mark()
+                    ck.ds().push("`")?
+                    state.push_sym(ck, callee.name)?
+                    ck.ds().push("` is not a member of `")?
+                    state.push_type(ck, it)?
+                    ck.ds().push("`")?
+                    let msg = ck.ds().since(mk)
+                    report_c006(ck, msg, callee.name_span, Some(it), None, None)?
+                },
+            }
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    let sig = match stub8s.member_sig(ck, mm, st, true)? {
+        Some(s) => s,
+        None => {
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    let kind = sig.self_kind
+    let is_unsafe = sig.is_unsafe
+    sig.deinit()
+    let no_self = match kind {
+        SelfKind.NoSelf => true,
+        _ => false,
+    }
+    if no_self {
+        stub8s.infer_unused_args(ck, bc, args, 0)?
+        return expr.err_expr(ck, sp)
+    }
+    note_iface_use(ck, callee.name_span, mm)?
+    let derefs = receiver_derefs(ck, expr_ty(ck, recv), st)
+    record_binding(ck, bc, e, mm, st, derefs)?
+    let base_sp = node_span(ck, callee.base)
+    let receiver = stub8s.adjust_receiver(ck, bc, recv, cur, st, kind, base_sp, callee.name)?
+    let pre: [1]ExprId = [receiver]
+    member_stub_call(ck, bc, e, mm, st, is_unsafe, &pre)
+}
+
+// port-partial: sema.BodyChecker.member_stub_call (8s in progress)
+/// A call of the interface member `m` through its stub (D-196).
+pub fn member_stub_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    m: u32,
+    st: TypeId,
+    is_unsafe: bool,
+    pre: []ExprId,
+) Abort!ExprId {
+    let fid = generics_member_stub(ck, m, st)?
+    if is_unsafe {
+        let it = member_iface(ck, m)
+        let mk = ck.ds().mark()
+        ck.ds().push("call to unsafe method `")?
+        match ck.ts.iface_of(it) {
+            Some(info) => {
+                let n = info.name
+                state.push_types_text(ck, n)?
+            },
+            None => {},
+        }
+        ck.ds().push(".")?
+        let mn = member_name(ck, m)
+        state.push_types_text(ck, mn)?
+        ck.ds().push("`")?
+        let what = ck.ds().since(mk)
+        let sp = node_span(ck, e)
+        stub8s.require_unsafe(ck, bc, what, sp)?
+    }
+    stub8s.check_stub_args(ck, bc, e, fid, pre)
+}
+
+/// `self.c.member_stub(m, st, sig)` (sema/generics.charmi).
+fn generics_member_stub(ck: &mut Checker, m: u32, st: TypeId) Abort!hir.FnId {
+    stub.not_ported(ck, "sema.Checker.member_stub")?
+    Err(Abort.Internal)
+}
+
+// port-partial: sema.BodyChecker.constrained_assoc_call (8s in progress)
+/// `T.m(x, ...)` for a constrained `T` in a definition check.
+pub fn constrained_assoc_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    callee: ast.Field,
+    tp: TypeId,
+    it: TypeId,
+) Abort!ExprId {
+    let sp = node_span(ck, e)
+    let args = call_args(ck, e)
+    let m = match param_member(ck, bc, tp, ck.ast.names.get(callee.name))? {
+        Some(x) => x,
+        None => {
+            let mk = ck.ds().mark()
+            ck.ds().push("`")?
+            state.push_sym(ck, callee.name)?
+            ck.ds().push("` is not a member of `")?
+            state.push_type(ck, it)?
+            ck.ds().push("`")?
+            let msg = ck.ds().since(mk)
+            report_c006(ck, msg, callee.name_span, Some(it), None, None)?
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    if not is_fn_member(ck, m) {
+        let mk = ck.ds().mark()
+        ck.ds().push("`")?
+        state.push_type(ck, tp)?
+        ck.ds().push(".")?
+        state.push_sym(ck, callee.name)?
+        ck.ds().push("` is a constant, not a function")?
+        let msg = ck.ds().since(mk)
+        let label = state.txt(ck, "not a function")?
+        let csp = node_span(ck, call_callee(ck, e))
+        state.error(ck, "T003", msg, Some(csp), label)?
+        stub8s.infer_unused_args(ck, bc, args, 0)?
+        return expr.err_expr(ck, sp)
+    }
+    let sig = match stub8s.member_sig(ck, m, tp, true)? {
+        Some(s) => s,
+        None => {
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    let is_unsafe = sig.is_unsafe
+    sig.deinit()
+    note_iface_use(ck, callee.name_span, m)?
+    record_binding(ck, bc, e, m, tp, 0)?
+    let none: [0]ExprId = []
+    member_stub_call(ck, bc, e, m, tp, is_unsafe, &none)
+}
+
+fn call_callee(ck: &Checker, e: ast.NodeId) ast.NodeId {
+    match node_kind(ck, e) {
+        Some(Kind.Call(c)) => c.callee,
+        _ => e,
+    }
+}
+
+// port-partial: sema.BodyChecker.constrained_assoc_value (8s in progress)
+/// `T.CONST` for a constrained `T` in a definition check: a value known
+/// only per instance (D-196); `T.Item` an opaque type.
+pub fn constrained_assoc_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    field: ast.Field,
+    tp: TypeId,
+    it: TypeId,
+) Abort!ExprId {
+    let sp = node_span(ck, e)
+    let m = match param_member(ck, bc, tp, ck.ast.names.get(field.name))? {
+        Some(x) => x,
+        None => {
+            let mk = ck.ds().mark()
+            ck.ds().push("`")?
+            state.push_sym(ck, field.name)?
+            ck.ds().push("` is not a member of `")?
+            state.push_type(ck, it)?
+            ck.ds().push("`")?
+            let msg = ck.ds().since(mk)
+            report_c006(ck, msg, field.name_span, Some(it), None, None)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    if is_fn_member(ck, m) {
+        let mk = ck.ds().mark()
+        ck.ds().push("the method `")?
+        let mi = member_iface(ck, m)
+        state.push_type(ck, mi)?
+        ck.ds().push(".")?
+        state.push_sym(ck, field.name)?
+        ck.ds().push("` cannot be used as a value")?
+        let msg = ck.ds().since(mk)
+        let hk = ck.ds().mark()
+        ck.ds().push("call it: `x.")?
+        state.push_sym(ck, field.name)?
+        ck.ds().push("(...)` or `")?
+        state.push_type(ck, tp)?
+        ck.ds().push(".")?
+        state.push_sym(ck, field.name)?
+        ck.ds().push("(x, ...)` (spec 3.5)")?
+        let help = ck.ds().since(hk)
+        let label = state.txt(ck, "a method, used as a value")?
+        report_c006(ck, msg, field.name_span, Some(it), Some(help), Some(label))?
+        return expr.err_expr(ck, sp)
+    }
+    let sig = match stub8s.member_sig(ck, m, tp, true)? {
+        Some(s) => s,
+        None => return expr.err_expr(ck, sp),
+    }
+    let ty = sig.ty
+    sig.deinit()
+    note_iface_use(ck, field.name_span, m)?
+    record_binding(ck, bc, e, m, tp, 0)?
+    if ty == types.TYPE {
+        let name = state.sym_tname(ck, field.name)?
+        let item = stub8s.item_param(ck, tp, name)?
+        return stub8s.type_value(ck, bc, item, sp)
+    }
+    let none = hir.IdRun { start: 0, len: 0 }
+    ck
+        .hir()
+        .add_expr(ty, sp, HExprKind.Opaque(hir.HOpaque { reads: none, moves: none, forget: None }))
+}
+
+// port-partial: sema.BodyChecker.default_method_call (8s in progress)
+/// `x.m(...)` where `x`'s type has no own `m`: the default instantiated
+/// for it (spec 3.5, D-197).
+pub fn default_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    callee: ast.Field,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    m: u32,
+) Abort!ExprId {
+    let sp = node_span(ck, e)
+    let args = call_args(ck, e)
+    let inst = match default_instance_of(ck, m, st, sp)? {
+        Some(i) => i,
+        None => {
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    let kind: ?SelfKind = match stub8s.fn_self_kind(ck, inst) {
+        Some(SelfKind.NoSelf) => None,
+        Some(k) => Some(k),
+        None => None,
+    }
+    let k = match kind {
+        Some(k) => k,
+        None => {
+            stub8s.infer_unused_args(ck, bc, args, 0)?
+            return expr.err_expr(ck, sp)
+        },
+    }
+    note_iface_use(ck, callee.name_span, m)?
+    let base_sp = node_span(ck, callee.base)
+    let receiver = stub8s.adjust_receiver(ck, bc, recv, cur, st, k, base_sp, callee.name)?
+    let pre: [1]ExprId = [receiver]
+    stub8s.finish_fn_call(ck, bc, e, inst, &pre)
+}
+
+// port-partial: sema.BodyChecker.default_method_help (8s in progress)
+/// N004's help for `f.write_all(..)` on a concrete type without an own
+/// `write_all` when it satisfies a visible interface with that default
+/// (spec 3.5; D-197).
+pub fn default_method_help(
+    ck: &mut Checker,
+    st: TypeId,
+    name: []u8,
+    base: Span,
+    recv_ty: ?TypeId,
+) Abort!?Text {
+    var its = List(TypeId).init(ck.alloc)
+    errdefer its.deinit()
+    oom(its.extend_from_slice(ck.interfaces.as_slice()))?
+    for it in its.as_slice() {
+        match ck.ts.iface_of(it) {
+            Some(info) => if info.has_error or not info.built { continue },
+            None => continue,
+        }
+        if not interfaces.interface_visible(ck, it) { continue }
+        let m = ck.ts.member(it, name) ?? continue
+        if not is_fn_member(ck, m) or not ck.ts.has_default(m) { continue }
+        if interfaces.satisfies(ck, st, it, None)?.len != 0 { continue }
+        let sig = stub8s.member_sig(ck, m, st, true)?
+        let text = ck.ds.file_text(base.file)
+        let src = text.slice(base.start as usize, base.end as usize) ?? ""
+        var short = src.len <= 30
+        for c in src {
+            if c == 10 { short = false }
+        }
+        let (prefix, no_params): ([]u8, bool) = match sig {
+            Some(s) => {
+                let p: []u8 = match s.self_kind {
+                    SelfKind.Mut => if is_mut_ref(ck, recv_ty) { "" } else { "&mut " },
+                    SelfKind.Ref => if is_ref(ck, recv_ty) { "" } else { "&" },
+                    _ => "",
+                }
+                let np = s.params.len() == 0
+                s.deinit()
+                (p, np)
+            },
+            None => ("", false),
+        }
+        let mk = ck.ds().mark()
+        ck.ds().push("`")?
+        ck.ds().push(name)?
+        ck.ds().push("` is a default method of `")?
+        state.push_type(ck, it)?
+        ck.ds().push("`; call `")?
+        state.push_type(ck, it)?
+        ck.ds().push(".")?
+        ck.ds().push(name)?
+        ck.ds().push("(")?
+        ck.ds().push(prefix)?
+        if short { state.push_source(ck, base)? } else { ck.ds().push("x")? }
+        if not no_params { ck.ds().push(", ...")? }
+        ck
+            .ds()
+            .push(
+                ")` (a plain call on a concrete type sees only its own methods; spec 3.5, decisions D-197)",
+            )?
+        its.deinit()
+        return Ok(Some(ck.ds().since(mk)))
+    }
+    its.deinit()
+    Ok(None)
+}
+
+fn is_ref(ck: &Checker, t: ?TypeId) bool {
+    let x = t ?? return false
+    match ck.ts.kind(x) {
+        Ty.Ref(_) => true,
+        _ => false,
+    }
+}
+
+fn is_mut_ref(ck: &Checker, t: ?TypeId) bool {
+    let x = t ?? return false
+    match ck.ts.kind(x) {
+        Ty.Ref(p) => p.mut_,
+        _ => false,
+    }
+}
+
+// port-partial: sema.BodyChecker.receiver_arg (8s in progress)
+/// An already checked argument passed for a parameter of type `ty`, as
+/// `arg_to` passes one (a `&mut` place is reborrowed).
+pub fn receiver_arg(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId, ty: TypeId) Abort!ExprId {
+    let src = expr_ty(ck, h)
+    if hir.is_place(&ck.hir, h) and is_mut_ref(ck, Some(src)) and is_mut_ref(ck, Some(ty)) {
+        stub8s.unique_reborrow_error(ck, bc, h)?
+        return stub8s.coerce(ck, bc, h, ty)
+    }
+    var v = h
+    if not stub8s.shared_reborrow(ck, bc, h, ty)? {
+        v = stub8s.use_value(ck, bc, h)?
+    }
+    stub8s.coerce(ck, bc, v, ty)
+}
