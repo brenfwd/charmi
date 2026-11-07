@@ -11,6 +11,10 @@
 // D-900).  Every walk over nested groups uses an explicit stack (no
 // recursion), as charmi0's 4f helpers do.
 
+import ast
+import ast.Ast
+import ast.NodeId
+import ast.Range
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -35,6 +39,7 @@ import support.fbits
 import support.pyfloat
 import support.pyfmt
 import support.pyrepr
+import types
 
 // from: macros.TOKEN_KIND_NAMES
 /// The variants of `TokenKind`, in order (decisions D-171).
@@ -55,7 +60,7 @@ pub const DELIM_NAMES: [4][]u8 = ["Brace", "Paren", "Bracket", "None"]
 
 // from: macros.NODE_KIND_NAMES
 /// `NodeKind` (decisions D-176), in ast.py's order; later phases appended.
-pub const NODE_KIND_NAMES: [66][]u8 = [
+pub const NODE_KIND_NAMES: [65][]u8 = [
     "IntLit",
     "FloatLit",
     "StrLit",
@@ -121,7 +126,6 @@ pub const NODE_KIND_NAMES: [66][]u8 = [
     "DynType",
     "DynConvert",
     "ErrDefer",
-    "",
 ]
 
 // from: macros.META_TYPE_NAMES
@@ -298,6 +302,8 @@ pub const Code = linear struct {
     pub vals: List(MTokens),
     pub lists: List(ListRec),
     pub trees: List(Tree),
+    pub flats: List(FlatTok),
+    pub frags: List(Fragment),
 
     pub fn init(alloc: Allocator) Code {
         Code {
@@ -306,11 +312,15 @@ pub const Code = linear struct {
             vals: List(MTokens).init(alloc),
             lists: List(ListRec).init(alloc),
             trees: List(Tree).init(alloc),
+            flats: List(FlatTok).init(alloc),
+            frags: List(Fragment).init(alloc),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Code { toks, groups, vals, lists, trees } = self
+        let Code { toks, groups, vals, lists, trees, flats, frags } = self
+        flats.deinit()
+        frags.deinit()
         toks.deinit()
         groups.deinit()
         vals.deinit()
@@ -1228,16 +1238,14 @@ fn prefix_walk(
 // -- literals -----------------------------------------------------------------
 
 // port-partial: macros.article (8r in progress)
-/// "an" before a vowel, else "a".
-pub fn article(kind: []u8) []u8 {
-    match kind.get(0) {
-        Some(ch) => if *ch == 65 or *ch == 69 or *ch == 73 or *ch == 79 or *ch == 85 {
-            "an"
-        } else {
-            "a"
-        },
-        None => "a",
+/// `an Expr` / `an Item`, else `a K`.
+pub fn article(kind: []u8, out: &mut List(u8)) Abort!void {
+    if mem.eql(u8, kind, "Expr") or mem.eql(u8, kind, "Item") {
+        put(out, "an ")?
+    } else {
+        put(out, "a ")?
     }
+    put(out, kind)
 }
 
 // port-partial: macros.f32_round (8r in progress)
@@ -2061,4 +2069,891 @@ pub fn expansion_repr(ds: &Diagnostics, e: &Expansion, out: &mut List(u8)) Abort
     put(out, " of ")?
     put(out, ds.get_text(e.macro))?
     put(out, ">")
+}
+
+// port-partial: macros.FlatTok (8r in progress)
+/// One slot of a `Fragment`: the `MTok`, or the group whose opening
+/// (`role` 1) or closing (`role` 2) delimiter it is; `close` the slot of an
+/// opener's closer (-1 none); `real` the span diagnostics show.
+pub const FlatTok = struct {
+    pub tree: Tree,
+    pub role: u8,
+    pub close: i64,
+    pub real: Span,
+}
+
+// port-partial: macros.FlatTok.__init__ (8r in progress)
+pub fn flat_tok(tree: Tree, role: u8, real: Span) FlatTok {
+    FlatTok { tree: tree, role: role, close: -1, real: real }
+}
+
+// port-partial: macros.Fragment (8r in progress)
+/// The tokens one `Tokens.parse(K)` parsed (D-175): slots `flat_start ..
+/// flat_start + flat_len` of `Code.flats`; the virtual tokens `toks` (the
+/// parser saw slot i at offsets [2i, 2i + 1) of file `src`); `source` the
+/// parsed value.
+pub const Fragment = struct {
+    pub source: u32,
+    pub flat_start: u32,
+    pub flat_len: u32,
+    pub toks: TokList,
+    pub src: u32,
+}
+
+/// Slot `i` of fragment `f`.
+pub fn flat_at(c: &Code, f: &Fragment, i: u32) ?FlatTok {
+    if i >= f.flat_len { return None }
+    Some(*(c.flats.get((f.flat_start +% i) as usize)?))
+}
+
+// port-partial: macros.Fragment.slots (8r in progress)
+/// The slot range [lo, hi) of a node with span `sp`.
+pub fn frag_slots(f: &Fragment, sp: Span) (u32, u32) {
+    let lo = sp.start / 2
+    var hi = (sp.end +% 1) / 2
+    if hi < lo { hi = lo }
+    if hi > f.flat_len { hi = f.flat_len }
+    (lo, hi)
+}
+
+// port-partial: macros.Fragment.trees_between (8r in progress)
+/// The token trees of slots [lo, hi).
+pub fn trees_between(c: &mut Code, f: &Fragment, lo: u32, hi: u32) Abort!u32 {
+    let l = c.new_list()?
+    var i = lo
+    while i < hi {
+        let x = flat_at(c, f, i) ?? return Err(Abort.Internal)
+        if x.role == 0 {
+            c.list_push(l, x.tree)?
+            i = i +% 1
+        } else if x.role == 1 and x.close >= 0 and x.close < (hi as i64) {
+            c.list_push(l, x.tree)?
+            i = (u32.try_from(x.close) ?? return Err(Abort.Internal)) +% 1
+        } else {
+            i = i +% 1
+        }
+    }
+    let n = c.list_len(l)
+    var has = false
+    var sp = NO_SPAN
+    if n == 0 and lo < f.flat_len {
+        has = true
+        sp = (flat_at(c, f, lo) ?? return Err(Abort.Internal)).real
+    }
+    c.add_val(mtokens(l, 0, n, has, sp))
+}
+
+// port-partial: macros.Fragment.real_span (8r in progress)
+/// The span of slots [lo, hi), or None.
+pub fn real_span(c: &Code, f: &Fragment, lo: u32, hi: u32) ?Span {
+    if lo >= hi or lo >= f.flat_len { return None }
+    let a = flat_at(c, f, lo)?.real
+    let b = flat_at(c, f, hi -% 1)?.real
+    if a.file == b.file and b.end >= a.start {
+        return Some(diagnostics.span(a.file, a.start, b.end))
+    }
+    Some(a)
+}
+
+// port-partial: macros.Fragment.slot_tok (8r in progress)
+/// The `MTok` at virtual offset `offset`, None for a delimiter.
+pub fn slot_tok(c: &Code, f: &Fragment, offset: u32) ?u32 {
+    let x = flat_at(c, f, offset / 2)?
+    if x.role == 0 and not x.tree.group { return Some(x.tree.id) }
+    None
+}
+
+// port-partial: macros.virtual_token (8r in progress)
+/// A copy of `tok` for slot `k` of a fragment in file `src`, with its kept
+/// lexical errors moved to the slot (D-180).
+pub fn virtual_token(
+    tk: &mut TokenArena,
+    tok: Token,
+    k: u32,
+    src: u32,
+    invisible: bool,
+    nl_before: bool,
+) Abort!u32 {
+    let sp = diagnostics.span(src, 2 *% k, 2 *% k +% 1)
+    var t2 = lexer.token(tok.kind, tok.sym, tok.text, sp, tok.value, nl_before)
+    t2.suffix = tok.suffix
+    t2.is_byte = tok.is_byte
+    t2.is_raw = tok.is_raw
+    t2.escaped = tok.escaped
+    t2.invisible = invisible
+    if tok.has_deferred and tok.deferred.len > 0 {
+        var errs = List(LexError).init(heap.page())
+        var r: Abort!void = Ok({})
+        for le in tk.errs(tok.deferred) {
+            if r.is_ok() {
+                match errs.push(lexer.LexError {
+                    code: le.code,
+                    message: le.message,
+                    span: sp,
+                    label: le.label
+                }) {
+                    Ok(_) => {},
+                    Err(_) => { r = Err(Abort.Internal) },
+                }
+            }
+        }
+        let e = match r { Ok(_) => tk.new_errs(errs.as_slice()), Err(x) => Err(x) }
+        errs.deinit()
+        t2.deferred = e?
+        t2.has_deferred = true
+    }
+    tk.add(t2)
+}
+
+/// A flatten frame: value `v` at tree `k`; `open_slot` the slot of the
+/// group opener whose inside this is (-1 for none or an invisible group),
+/// `g` the group.
+const FlatWork = struct {
+    v: u32,
+    k: u32,
+    open_slot: i64,
+    g: u32,
+}
+
+// port-partial: macros.flatten (8r in progress)
+/// Appends the slots of `v` to `c.flats` (explicit stack, charmi0's order).
+pub fn flatten(ds: &Diagnostics, tk: &TokenArena, c: &mut Code, v: u32) Abort!void {
+    var st = List(FlatWork).init(heap.page())
+    let r = flatten_in(ds, tk, c, v, &mut st)
+    st.deinit()
+    r
+}
+
+fn push_flat(c: &mut Code, f: FlatTok) Abort!void {
+    match c.flats.push(f) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn flatten_in(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    v: u32,
+    st: &mut List(FlatWork),
+) Abort!void {
+    match st.push(FlatWork { v: v, k: 0, open_slot: -1, g: NONE }) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    while true {
+        let w = st.pop() ?? break
+        if w.k >= c.length(w.v) {
+            if w.open_slot >= 0 {
+                let here = c.flats.len()
+                match c.flats.get_mut(usize.try_from(w.open_slot) ?? 0) {
+                    Some(m) => { m.close = i64.try_from(here) ?? -1 },
+                    None => {},
+                }
+                let g = *(c.group(w.g) ?? return Err(Abort.Internal))
+                push_flat(c, flat_tok(group_tree(w.g), 2, g.close_span))?
+            }
+            continue
+        }
+        match st.push(FlatWork { v: w.v, k: w.k +% 1, open_slot: w.open_slot, g: w.g }) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        let t = c.tree(w.v, w.k) ?? return Err(Abort.Internal)
+        if not t.group {
+            let m = c.tok(t.id) ?? return Err(Abort.Internal)
+            let sp = (tk.get(m.tok) ?? return Err(Abort.Internal)).span
+            push_flat(c, flat_tok(t, 0, sp))?
+            continue
+        }
+        let g = *(c.group(t.id) ?? return Err(Abort.Internal))
+        let ak = ds.get_text(g.ast_kind)
+        let visible = g.delim != 3 or mem.eql(u8, ak, "Expr") or mem.eql(u8, ak, "Type")
+        var slot: i64 = -1
+        if visible {
+            slot = i64.try_from(c.flats.len()) ?? return Err(Abort.Internal)
+            push_flat(c, flat_tok(t, 1, g.open_span))?
+        }
+        match st.push(FlatWork { v: g.tokens, k: 0, open_slot: slot, g: t.id }) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    Ok({})
+}
+
+// port-partial: macros.delim_token (8r in progress)
+/// The lexer token of a group's delimiter (made up for an invisible group).
+pub fn delim_token(ds: &mut Diagnostics, tk: &mut TokenArena, g: &MGroup, role: u8) Abort!Token {
+    if role == 1 and g.open_tok != NONE {
+        return Ok(*(tk.get(g.open_tok) ?? return Err(Abort.Internal)))
+    }
+    if role == 2 and g.close_tok != NONE {
+        return Ok(*(tk.get(g.close_tok) ?? return Err(Abort.Internal)))
+    }
+    var text: []u8 = "("
+    var sp = g.open_span
+    if role == 2 {
+        text = ")"
+        sp = g.close_span
+    }
+    let t = ds.text(text)?
+    Ok(
+        lexer.token(
+            Kind.Punct,
+            lexer.punct_sym(text),
+            t,
+            sp,
+            lexer.Value.None,
+            g.nl_before and role == 1,
+        ),
+    )
+}
+
+// port-partial: macros.build_fragment (8r in progress)
+/// The fragment of `v`; its index in `Code.frags`.
+pub fn build_fragment(ds: &mut Diagnostics, tk: &mut TokenArena, c: &mut Code, v: u32) Abort!u32 {
+    let start = u32.try_from(c.flats.len()) ?? return Err(Abort.Internal)
+    flatten(ds, tk, c, v)?
+    let n = (u32.try_from(c.flats.len()) ?? return Err(Abort.Internal)) -% start
+    let m = ds.mark()
+    var i: u32 = 0
+    while i < 2 *% n +% 2 {
+        ds.push_byte(32)?
+        i = i +% 1
+    }
+    let blank = ds.since(m)
+    let path = ds.text("<fragment>")?
+    let src = ds.add_file(path, blank)?
+    var ids = List(u32).init(heap.page())
+    let r = fragment_toks(ds, tk, c, start, n, src, &mut ids)
+    let toks = match r { Ok(_) => tk.new_list(ids.as_slice()), Err(e) => Err(e) }
+    ids.deinit()
+    let f = Fragment { source: v, flat_start: start, flat_len: n, toks: toks?, src: src }
+    let id = u32.try_from(c.frags.len()) ?? return Err(Abort.Internal)
+    match c.frags.push(f) { Ok(_) => Ok(id), Err(_) => Err(Abort.Internal) }
+}
+
+fn fragment_toks(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &mut Code,
+    start: u32,
+    n: u32,
+    src: u32,
+    ids: &mut List(u32),
+) Abort!void {
+    var k: u32 = 0
+    while k < n {
+        let f = *(c.flats.get((start +% k) as usize) ?? return Err(Abort.Internal))
+        var id: u32 = 0
+        if f.role == 0 {
+            let m = *(c.tok(f.tree.id) ?? return Err(Abort.Internal))
+            let tok = *(tk.get(m.tok) ?? return Err(Abort.Internal))
+            id = virtual_token(tk, tok, k, src, false, tok.nl_before)?
+        } else {
+            let g = *(c.group(f.tree.id) ?? return Err(Abort.Internal))
+            let dt = delim_token(ds, tk, &g, f.role)?
+            var nl = dt.nl_before
+            if f.role == 1 { nl = g.nl_before }
+            id = virtual_token(tk, dt, k, src, g.delim == 3, nl)?
+        }
+        match ids.push(id) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        k = k +% 1
+    }
+    let eof_text = ds.text("")?
+    let eof = lexer.token(
+        Kind.Eof,
+        0,
+        eof_text,
+        diagnostics.span(src, 2 *% n, 2 *% n),
+        lexer.Value.None,
+        true,
+    )
+    let e = tk.add(eof)?
+    match ids.push(e) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+// port-partial: macros.ParseFailure (8r in progress)
+/// The first diagnostic of a failed `parse` (D-175).
+pub const ParseFailure = struct {
+    pub span: Span,
+    pub message: Text,
+}
+
+// port-partial: macros.ParseFailure.__init__ (8r in progress)
+pub fn parse_failure(sp: Span, message: Text) ParseFailure {
+    ParseFailure { span: sp, message: message }
+}
+
+// port-partial: macros.fragment_message (8r in progress)
+/// A parser message as a fragment's `ParseError` reads it.
+pub fn fragment_message(message: []u8, out: &mut List(u8)) Abort!void {
+    if mem.eql(u8, message, "unexpected end of file") {
+        return put(out, "unexpected end of the tokens")
+    }
+    let pat = "found end of file"
+    var i: usize = 0
+    while i < message.len {
+        let rest = message.slice(i, message.len) ?? ""
+        if rest.len >= pat.len and mem.eql(u8, rest.slice(0, pat.len) ?? "", pat) {
+            put(out, "found the end of the tokens")?
+            i = i +% pat.len
+        } else {
+            put_byte(out, *(message.get(i) ?? &32u8))?
+            i = i +% 1
+        }
+    }
+    Ok({})
+}
+
+// port-partial: macros.failure_span (8r in progress)
+pub fn failure_span(
+    tk: &TokenArena,
+    c: &Code,
+    f: &Fragment,
+    offset: u32,
+    v: u32,
+    fallback: Span,
+    has_end: bool,
+    end: Span,
+) Span {
+    match flat_at(c, f, offset / 2) {
+        Some(x) => return x.real,
+        None => {},
+    }
+    if has_end { return end }
+    if f.flat_len > 0 {
+        match flat_at(c, f, f.flat_len -% 1) {
+            Some(x) => return diagnostics.span(x.real.file, x.real.end, x.real.end),
+            None => {},
+        }
+    }
+    tokens_span(tk, c, v, fallback)
+}
+
+// -- `Ast(K)` values (D-176) ---------------------------------------------------
+
+/// Indices of types.AST_KIND_NAMES.
+pub const AK_EXPR: u8 = 0
+pub const AK_STMT: u8 = 1
+pub const AK_BLOCK: u8 = 2
+pub const AK_ITEM: u8 = 3
+pub const AK_TYPE: u8 = 4
+pub const AK_PATTERN: u8 = 5
+
+/// The `AstKind` name of index `k`.
+pub fn ast_kind_name(k: u8) []u8 {
+    match types.AST_KIND_NAMES.get(k as usize) { Some(s) => *s, None => "Expr" }
+}
+
+// port-partial: macros.MAst (8r in progress)
+/// An `Ast(K)` value: `node` (an invisible parenthesis looked through),
+/// its `kind` (an index of types.AST_KIND_NAMES), slots [lo, hi) of
+/// fragment `frag`; `tokens` (NONE unset) the value it is exactly.
+pub const MAst = struct {
+    pub kind: u8,
+    pub node: NodeId,
+    pub frag: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub tokens: u32,
+    pub has_key: bool,
+    pub key: Text,
+}
+
+// port-partial: macros.MAst.__init__ (8r in progress)
+pub fn mast(kind: u8, node: NodeId, frag: u32, lo: u32, hi: u32, tokens: u32) MAst {
+    MAst {
+        kind: kind,
+        node: node,
+        frag: frag,
+        lo: lo,
+        hi: hi,
+        tokens: tokens,
+        has_key: false,
+        key: EMPTY
+    }
+}
+
+// port-partial: macros.MAst.to_tokens (8r in progress)
+/// The tokens `a` was parsed from (memoized in `a.tokens`).
+pub fn ast_to_tokens(c: &mut Code, a: &mut MAst) Abort!u32 {
+    if a.tokens == NONE {
+        let f = *(c.frags.get(a.frag as usize) ?? return Err(Abort.Internal))
+        a.tokens = trees_between(c, &f, a.lo, a.hi)?
+    }
+    Ok(a.tokens)
+}
+
+// port-partial: macros.MAst.span (8r in progress)
+pub fn ast_span(c: &Code, a: &MAst) Span {
+    let f = c.frags.get(a.frag as usize) ?? return NO_SPAN
+    match real_span(c, f, a.lo, a.hi) {
+        Some(s) => s,
+        None => match c.val(f.source) {
+            Some(v) => if v.has_span { v.span } else { NO_SPAN },
+            None => NO_SPAN,
+        },
+    }
+}
+
+// port-partial: macros.MAst.__repr__ (8r in progress)
+/// `<ast K CLASS>`.
+pub fn ast_repr(ar: &Ast, a: &MAst, out: &mut List(u8)) Abort!void {
+    put(out, "<ast ")?
+    put(out, ast_kind_name(a.kind))?
+    put(out, " ")?
+    put(out, class_name(ar, a.node))?
+    put(out, ">")
+}
+
+/// ast.py's class name of node `n`.
+pub fn class_name(ar: &Ast, n: NodeId) []u8 {
+    let node = ar.get(n) ?? return "?"
+    match node.kind {
+        ast.Kind.Attribute(_) => "Attribute",
+        ast.Kind.KwArg(_) => "KwArg",
+        ast.Kind.Param(_) => "Param",
+        ast.Kind.FnDecl(_) => "FnDecl",
+        ast.Kind.ConstDecl(_) => "ConstDecl",
+        ast.Kind.ImportDecl(_) => "ImportDecl",
+        ast.Kind.ExternBlock(_) => "ExternBlock",
+        ast.Kind.TestDecl(_) => "TestDecl",
+        ast.Kind.ComptimeItem(_) => "ComptimeItem",
+        ast.Kind.MacroItem(_) => "MacroItem",
+        ast.Kind.Module(_) => "Module",
+        ast.Kind.IntLit(_) => "IntLit",
+        ast.Kind.FloatLit(_) => "FloatLit",
+        ast.Kind.StrLit(_) => "StrLit",
+        ast.Kind.CharLit(_) => "CharLit",
+        ast.Kind.BoolLit(_) => "BoolLit",
+        ast.Kind.NullLit => "NullLit",
+        ast.Kind.Name(_) => "Name",
+        ast.Kind.DotName(_) => "DotName",
+        ast.Kind.Field(_) => "Field",
+        ast.Kind.Index(_) => "Index",
+        ast.Kind.SliceExpr(_) => "SliceExpr",
+        ast.Kind.RawGroup(_) => "RawGroup",
+        ast.Kind.Call(_) => "Call",
+        ast.Kind.BuiltinCall(_) => "BuiltinCall",
+        ast.Kind.Unary(_) => "Unary",
+        ast.Kind.Try(_) => "Try",
+        ast.Kind.Binary(_) => "Binary",
+        ast.Kind.Cast(_) => "Cast",
+        ast.Kind.StructLit(_) => "StructLit",
+        ast.Kind.FieldInit(_) => "FieldInit",
+        ast.Kind.ArrayLit(_) => "ArrayLit",
+        ast.Kind.Tuple(_) => "Tuple",
+        ast.Kind.Paren(_) => "Paren",
+        ast.Kind.Block(_) => "Block",
+        ast.Kind.If(_) => "If",
+        ast.Kind.MatchArm(_) => "MatchArm",
+        ast.Kind.Match(_) => "Match",
+        ast.Kind.While(_) => "While",
+        ast.Kind.For(_) => "For",
+        ast.Kind.Loop(_) => "Loop",
+        ast.Kind.Break(_) => "Break",
+        ast.Kind.Continue => "Continue",
+        ast.Kind.Return(_) => "Return",
+        ast.Kind.Capture(_) => "Capture",
+        ast.Kind.Closure(_) => "Closure",
+        ast.Kind.Quote(_) => "Quote",
+        ast.Kind.QuoteTok(_) => "QuoteTok",
+        ast.Kind.QuoteGroup(_) => "QuoteGroup",
+        ast.Kind.QuoteSplice(_) => "QuoteSplice",
+        ast.Kind.QuoteRepeat(_) => "QuoteRepeat",
+        ast.Kind.FieldDecl(_) => "FieldDecl",
+        ast.Kind.StructType(_) => "StructType",
+        ast.Kind.VariantDecl(_) => "VariantDecl",
+        ast.Kind.EnumType(_) => "EnumType",
+        ast.Kind.UnionType(_) => "UnionType",
+        ast.Kind.InterfaceType(_) => "InterfaceType",
+        ast.Kind.DynType(_) => "DynType",
+        ast.Kind.DynConvert(_) => "DynConvert",
+        ast.Kind.PtrType(_) => "PtrType",
+        ast.Kind.ArrayType(_) => "ArrayType",
+        ast.Kind.SliceType(_) => "SliceType",
+        ast.Kind.OptionalType(_) => "OptionalType",
+        ast.Kind.ErrorUnionType(_) => "ErrorUnionType",
+        ast.Kind.FnTypeExpr(_) => "FnTypeExpr",
+        ast.Kind.Let(_) => "Let",
+        ast.Kind.Var(_) => "Var",
+        ast.Kind.Assign(_) => "Assign",
+        ast.Kind.ExprStmt(_) => "ExprStmt",
+        ast.Kind.Defer(_) => "Defer",
+        ast.Kind.ErrDefer(_) => "ErrDefer",
+        ast.Kind.ConstStmt(_) => "ConstStmt",
+        ast.Kind.WildPat => "WildPat",
+        ast.Kind.BindPat(_) => "BindPat",
+        ast.Kind.LitPat(_) => "LitPat",
+        ast.Kind.EnumPat(_) => "EnumPat",
+        ast.Kind.FieldPat(_) => "FieldPat",
+        ast.Kind.StructPat(_) => "StructPat",
+        ast.Kind.TuplePat(_) => "TuplePat",
+        ast.Kind.OrPat(_) => "OrPat",
+    }
+}
+
+// port-partial: macros.visible_node (8r in progress)
+/// `n`, or the operand of the invisible parenthesis it is (D-174).
+pub fn visible_node(ar: &Ast, n: NodeId) NodeId {
+    var cur = n
+    while true {
+        let node = ar.get(cur) ?? break
+        match node.kind {
+            ast.Kind.Paren(p) => {
+                if not p.invisible { break }
+                cur = p.inner
+            },
+            _ => break,
+        }
+    }
+    cur
+}
+
+// port-partial: macros.node_kind_name (8r in progress)
+/// The `NodeKind` variant of `n`.
+pub fn node_kind_name(ar: &Ast, n: NodeId) []u8 {
+    let name = class_name(ar, n)
+    if mem.eql(u8, name, "SliceExpr") { return "Slice" }
+    if mem.eql(u8, name, "FnTypeExpr") { return "FnType" }
+    if name_index(&NODE_KIND_NAMES, name) < 0 { return "Name" }
+    name
+}
+
+// port-partial: macros.child (8r in progress)
+/// The `Ast(kind)` of child `node` of `a`.
+pub fn child(ar: &Ast, c: &Code, a: &MAst, kind: u8, node: NodeId) Abort!MAst {
+    let f = c.frags.get(a.frag as usize) ?? return Err(Abort.Internal)
+    let sp = ar.span(node) ?? return Err(Abort.Internal)
+    let (lo, hi) = frag_slots(f, sp)
+    Ok(mast(kind, visible_node(ar, node), a.frag, lo, hi, NONE))
+}
+
+// port-partial: macros.children (8r in progress)
+/// `node.children`: the sub-nodes in source order with their kinds.
+pub fn children(ar: &Ast, c: &Code, a: &MAst, out: &mut List(MAst)) Abort!void {
+    var kids = List((u8, NodeId)).init(heap.page())
+    let r = child_nodes(ar, a.node, &mut kids)
+    var r2 = r
+    if r2.is_ok() {
+        for kn in kids.as_slice() {
+            let (k, n) = kn
+            match child(ar, c, a, k, n) {
+                Ok(m) => match out.push(m) { Ok(_) => {}, Err(_) => { r2 = Err(Abort.Internal) } },
+                Err(e) => { r2 = Err(e) },
+            }
+            if not r2.is_ok() { break }
+        }
+    }
+    kids.deinit()
+    r2
+}
+
+fn kid(out: &mut List((u8, NodeId)), k: u8, n: NodeId) Abort!void {
+    match out.push((k, n)) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn kid_opt(out: &mut List((u8, NodeId)), k: u8, n: ?NodeId) Abort!void {
+    match n { Some(x) => kid(out, k, x), None => Ok({}) }
+}
+
+fn kids(ar: &Ast, out: &mut List((u8, NodeId)), k: u8, r: Range) Abort!void {
+    for x in ar.list(r) { kid(out, k, x)? }
+    Ok({})
+}
+
+// port-partial: macros.child_nodes (8r in progress)
+/// The (AstKind, node) children of `n` in source order.
+pub fn child_nodes(ar: &Ast, n: NodeId, out: &mut List((u8, NodeId))) Abort!void {
+    let node = *(ar.get(n) ?? return Err(Abort.Internal))
+    match node.kind {
+        ast.Kind.Field(x) => kid(out, AK_EXPR, x.base)?,
+        ast.Kind.Index(x) => {
+            kid(out, AK_EXPR, x.base)?
+            kid(out, AK_EXPR, x.index)?
+        },
+        ast.Kind.SliceExpr(x) => {
+            kid(out, AK_EXPR, x.base)?
+            kid_opt(out, AK_EXPR, x.lo)?
+            kid_opt(out, AK_EXPR, x.hi)?
+        },
+        ast.Kind.Call(x) => {
+            kid(out, AK_EXPR, x.callee)?
+            kids(ar, out, AK_EXPR, x.args)?
+        },
+        ast.Kind.BuiltinCall(x) => {
+            kids(ar, out, AK_EXPR, x.args)?
+            for kw in ar.list(x.kwargs) {
+                match (ar.get(kw) ?? return Err(Abort.Internal)).kind {
+                    ast.Kind.KwArg(a) => kid(out, AK_EXPR, a.value)?,
+                    _ => {},
+                }
+            }
+        },
+        ast.Kind.Unary(x) => kid(out, AK_EXPR, x.operand)?,
+        ast.Kind.Try(x) => kid(out, AK_EXPR, x.operand)?,
+        ast.Kind.Binary(x) => {
+            kid(out, AK_EXPR, x.lhs)?
+            kid(out, AK_EXPR, x.rhs)?
+        },
+        ast.Kind.Cast(x) => {
+            kid(out, AK_EXPR, x.expr)?
+            kid(out, AK_TYPE, x.ty)?
+        },
+        ast.Kind.StructLit(x) => {
+            kid(out, AK_TYPE, x.ty)?
+            for fi in ar.list(x.fields) {
+                match (ar.get(fi) ?? return Err(Abort.Internal)).kind {
+                    ast.Kind.FieldInit(f) => kid(out, AK_EXPR, f.value)?,
+                    _ => {},
+                }
+            }
+        },
+        ast.Kind.ArrayLit(x) => kids(ar, out, AK_EXPR, x.elems)?,
+        ast.Kind.Tuple(x) => kids(ar, out, AK_EXPR, x.elems)?,
+        ast.Kind.Paren(x) => kid(out, AK_EXPR, x.inner)?,
+        ast.Kind.Block(x) => {
+            kids(ar, out, AK_STMT, x.stmts)?
+            kid_opt(out, AK_EXPR, x.tail)?
+        },
+        ast.Kind.If(x) => {
+            kid(out, AK_EXPR, x.cond)?
+            kid(out, AK_BLOCK, x.then)?
+            match x.else_ {
+                Some(e) => {
+                    let is_block = match (ar.get(e) ?? return Err(Abort.Internal)).kind {
+                        ast.Kind.Block(_) => true,
+                        _ => false,
+                    }
+                    kid(out, if is_block { AK_BLOCK } else { AK_EXPR }, e)?
+                },
+                None => {},
+            }
+        },
+        ast.Kind.Match(x) => {
+            kid(out, AK_EXPR, x.scrutinee)?
+            for arm in ar.list(x.arms) {
+                match (ar.get(arm) ?? return Err(Abort.Internal)).kind {
+                    ast.Kind.MatchArm(m) => {
+                        kid(out, AK_PATTERN, m.pattern)?
+                        kid(out, AK_EXPR, m.body)?
+                    },
+                    _ => {},
+                }
+            }
+        },
+        ast.Kind.While(x) => {
+            kid(out, AK_EXPR, x.cond)?
+            kid(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.For(x) => {
+            kid(out, AK_PATTERN, x.pattern)?
+            kid(out, AK_EXPR, x.iter)?
+            kid(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.Loop(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.Break(x) => kid_opt(out, AK_EXPR, x.value)?,
+        ast.Kind.Return(x) => kid_opt(out, AK_EXPR, x.value)?,
+        ast.Kind.Closure(x) => {
+            param_types(ar, out, x.params)?
+            kid_opt(out, AK_TYPE, x.ret)?
+            kid(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.StructType(x) => {
+            field_types(ar, out, x.fields)?
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.UnionType(x) => {
+            field_types(ar, out, x.fields)?
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.EnumType(x) => {
+            kid_opt(out, AK_TYPE, x.tag_ty)?
+            for v in ar.list(x.variants) {
+                match (ar.get(v) ?? return Err(Abort.Internal)).kind {
+                    ast.Kind.VariantDecl(d) => kid_opt(out, AK_TYPE, d.payload)?,
+                    _ => {},
+                }
+            }
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.PtrType(x) => kid(out, AK_TYPE, x.pointee)?,
+        ast.Kind.ArrayType(x) => {
+            kid(out, AK_EXPR, x.length)?
+            kid(out, AK_TYPE, x.elem)?
+        },
+        ast.Kind.SliceType(x) => kid(out, AK_TYPE, x.elem)?,
+        ast.Kind.OptionalType(x) => kid(out, AK_TYPE, x.inner)?,
+        ast.Kind.DynType(x) => kid(out, AK_TYPE, x.iface)?,
+        ast.Kind.DynConvert(x) => {
+            kid(out, AK_TYPE, x.iface)?
+            kid(out, AK_EXPR, x.arg)?
+        },
+        ast.Kind.ErrorUnionType(x) => {
+            kid_opt(out, AK_TYPE, x.error)?
+            kid(out, AK_TYPE, x.ok)?
+        },
+        ast.Kind.FnTypeExpr(x) => {
+            kids(ar, out, AK_TYPE, x.params)?
+            kid_opt(out, AK_TYPE, x.ret)?
+        },
+        ast.Kind.Let(x) => {
+            kid(out, AK_PATTERN, x.pattern)?
+            kid_opt(out, AK_TYPE, x.ty)?
+            kid(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.Var(x) => {
+            kid_opt(out, AK_TYPE, x.ty)?
+            kid(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.Assign(x) => {
+            kid(out, AK_EXPR, x.target)?
+            kid(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.ExprStmt(x) => kid(out, AK_EXPR, x.expr)?,
+        ast.Kind.Defer(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.ErrDefer(x) => kid(out, AK_EXPR, x.call)?,
+        ast.Kind.ConstStmt(x) => kid(out, AK_ITEM, x.decl)?,
+        ast.Kind.FnDecl(x) => {
+            param_types(ar, out, x.params)?
+            kid_opt(out, AK_TYPE, x.ret)?
+            kid_opt(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.ConstDecl(x) => {
+            kid_opt(out, AK_TYPE, x.ty)?
+            kid_opt(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.InterfaceType(x) => {
+            kids(ar, out, AK_TYPE, x.embeds)?
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.ExternBlock(x) => kids(ar, out, AK_ITEM, x.fns)?,
+        ast.Kind.TestDecl(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.ComptimeItem(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.MacroItem(x) => kid(out, AK_EXPR, x.expr)?,
+        ast.Kind.LitPat(x) => kid(out, AK_EXPR, x.value)?,
+        ast.Kind.EnumPat(x) => {
+            kid(out, AK_EXPR, x.path)?
+            kid_opt(out, AK_PATTERN, x.sub)?
+        },
+        ast.Kind.StructPat(x) => {
+            kid(out, AK_EXPR, x.path)?
+            for fp in ar.list(x.fields) {
+                match (ar.get(fp) ?? return Err(Abort.Internal)).kind {
+                    ast.Kind.FieldPat(f) => kid(out, AK_PATTERN, f.pattern)?,
+                    _ => {},
+                }
+            }
+        },
+        ast.Kind.TuplePat(x) => kids(ar, out, AK_PATTERN, x.elems)?,
+        ast.Kind.OrPat(x) => kids(ar, out, AK_PATTERN, x.alts)?,
+        _ => {},
+    }
+    Ok({})
+}
+
+fn param_types(ar: &Ast, out: &mut List((u8, NodeId)), r: Range) Abort!void {
+    for p in ar.list(r) {
+        match (ar.get(p) ?? return Err(Abort.Internal)).kind {
+            ast.Kind.Param(x) => kid(out, AK_TYPE, x.ty)?,
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+fn field_types(ar: &Ast, out: &mut List((u8, NodeId)), r: Range) Abort!void {
+    for f in ar.list(r) {
+        match (ar.get(f) ?? return Err(Abort.Internal)).kind {
+            ast.Kind.FieldDecl(x) => kid(out, AK_TYPE, x.ty)?,
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: macros.as_ident (8r in progress)
+/// The identifier token of a name expression or binding pattern.
+pub fn as_ident(ar: &Ast, c: &Code, a: &MAst) ?u32 {
+    let node = ar.get(a.node)?
+    match node.kind {
+        ast.Kind.Name(_) => {},
+        ast.Kind.BindPat(_) => {},
+        _ => return None,
+    }
+    slot_tok(c, c.frags.get(a.frag as usize)?, node.span.start)
+}
+
+// from: macros.LITERAL_KINDS
+fn is_literal_kind(k: Kind) bool {
+    lexer.kis(k, Kind.Int) or
+        lexer.kis(k, Kind.Float) or
+        lexer.kis(k, Kind.Str) or
+        lexer.kis(k, Kind.Char)
+}
+
+// port-partial: macros.as_lit (8r in progress)
+/// The literal token of a literal expression or pattern (D-176, D-179).
+pub fn as_lit(ds: &Diagnostics, tk: &TokenArena, ar: &Ast, c: &Code, a: &MAst) ?u32 {
+    var n = a.node
+    match ar.get(n)?.kind {
+        ast.Kind.LitPat(p) => { n = p.value },
+        _ => {},
+    }
+    let node = ar.get(n)?
+    let lit = match node.kind {
+        ast.Kind.IntLit(_) => true,
+        ast.Kind.FloatLit(_) => true,
+        ast.Kind.StrLit(_) => true,
+        ast.Kind.CharLit(_) => true,
+        ast.Kind.BoolLit(_) => true,
+        ast.Kind.NullLit => true,
+        _ => false,
+    }
+    if not lit { return None }
+    let m = slot_tok(c, c.frags.get(a.frag as usize)?, node.span.start)?
+    let tok = tk.get(c.tok(m)?.tok)?
+    if is_literal_kind(tok.kind) { return Some(m) }
+    let text = ds.get_text(tok.text)
+    if lexer.kis(tok.kind, Kind.Kw) and
+        (mem.eql(u8, text, "true") or mem.eql(u8, text, "false") or mem.eql(u8, text, "null")) {
+        return Some(m)
+    }
+    None
+}
+
+// port-partial: macros.as_call (8r in progress)
+/// The callee and arguments of a call; false if `a` is no call.
+pub fn as_call(ar: &Ast, c: &Code, a: &MAst, callee: &mut MAst, args: &mut List(MAst)) Abort!bool {
+    let node = *(ar.get(a.node) ?? return Err(Abort.Internal))
+    let call = match node.kind { ast.Kind.Call(x) => x, _ => return Ok(false) }
+    for x in ar.list(call.args) {
+        match args.push(child(ar, c, a, AK_EXPR, x)?) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    *callee = child(ar, c, a, AK_EXPR, call.callee)?
+    Ok(true)
+}
+
+// port-partial: macros.as_binary (8r in progress)
+/// (operator token, lhs, rhs) of a binary expression.
+pub fn as_binary(ar: &Ast, c: &Code, a: &MAst) Abort!?(u32, MAst, MAst) {
+    let node = *(ar.get(a.node) ?? return Err(Abort.Internal))
+    let b = match node.kind { ast.Kind.Binary(x) => x, _ => return Ok(None) }
+    let ops = b.op_span ?? return Ok(None)
+    let f = c.frags.get(a.frag as usize) ?? return Err(Abort.Internal)
+    let op = slot_tok(c, f, ops.start) ?? return Ok(None)
+    Ok(Some((op, child(ar, c, a, AK_EXPR, b.lhs)?, child(ar, c, a, AK_EXPR, b.rhs)?)))
+}
+
+// port-partial: macros.as_field (8r in progress)
+/// (base, name token) of a field access.
+pub fn as_field(ar: &Ast, c: &Code, a: &MAst) Abort!?(MAst, u32) {
+    let node = *(ar.get(a.node) ?? return Err(Abort.Internal))
+    let fl = match node.kind { ast.Kind.Field(x) => x, _ => return Ok(None) }
+    let f = c.frags.get(a.frag as usize) ?? return Err(Abort.Internal)
+    let name = slot_tok(c, f, fl.name_span.start) ?? return Ok(None)
+    Ok(Some((child(ar, c, a, AK_EXPR, fl.base)?, name)))
 }
