@@ -1,0 +1,207 @@
+// sema/interface_create: `const I = interface { ... }` (phase 8i row
+// sema.Checker.create_interface; D-191, D-192, D-199, D-205).  The member
+// table is 8s's (iface_build.build_members).
+
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import sema.core
+import sema.error_sets
+import sema.iface_build
+import sema.items
+import sema.state
+import sema.state.Checker
+import sema.state.oom
+import sema.type_eval
+import std.collections.List
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+
+/// How a new interface is set up (charmi0's keyword arguments).
+pub const IfaceOrigin = struct {
+    pub module: ModId,
+    /// `env` (a local scope id; `ids.NONE`: None).
+    pub env: u32,
+    pub exported: bool,
+    pub package_exported: bool,
+    pub span: ?Span,
+    /// The constant it is bound to (`ids.NONE`: an interface expression of
+    /// comptime code).
+    pub sym: SymId,
+}
+
+// port-partial: sema.Checker.create_interface (8i: `scope_holds_param(env)` (8q) and the memo entry's `partial` (8q) are TEMP)
+/// A new nominal interface for `node`: its embedded interfaces are
+/// evaluated now (a cycle is T018), then 8s builds its member table.
+pub fn create_interface(
+    ck: &mut Checker,
+    node: ast.NodeId,
+    name: Text,
+    o: IfaceOrigin,
+) Abort!TypeId {
+    let it_node = match ck.ast.get(node) {
+        Some(n) => match n.kind {
+            Kind.InterfaceType(x) => x,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    var nbuf = List(u8).init(ck.alloc)
+    let made = match oom(nbuf.extend_from_slice(ck.ds.pool.get(name))) {
+        Ok(_) => ck.ts().new_interface(nbuf.as_slice()),
+        Err(e) => Err(e),
+    }
+    nbuf.deinit()
+    let it = made?
+    let span_id: ?u32 = match o.span {
+        Some(sp) => Some(state.span_id(ck, sp)?),
+        None => None,
+    }
+    // TEMP(8q): `self.scope_holds_param(env)` (made by a generic's pre-check)
+    let precheck_only = false
+    let self_param = ck.ts().new_param("Self", true)?
+    ck.ts().set_param_constraint(self_param, it)?
+    let env: ?u32 = if o.env == ids.NONE { None } else { Some(o.env) }
+    ck
+        .ts()
+        .init_interface(
+            it,
+            span_id,
+            Some(o.module),
+            Some(node.i),
+            env,
+            o.exported,
+            o.package_exported,
+            it_node.hygiene,
+            o.sym == ids.NONE,
+            precheck_only,
+            Some(self_param),
+        )?
+    if o.sym != ids.NONE {
+        // Named while its members are built, as a struct is (D-205).
+        consts_set_type(ck, o.sym, it)?
+    }
+    oom(ck.interfaces().push(it))?
+    let errors_before = ck.ds.error_count()
+    items.check_attrs(ck, it_node.attrs, items.NO_ALLOWED, false)?
+    var embed_spans = List(Span).init(ck.alloc)
+    let r = embeds(ck, it, it_node, &mut embed_spans)
+    let r2 = match r {
+        Ok(_) => iface_build.build_members(ck, it, embed_spans.as_slice()),
+        Err(e) => Err(e),
+    }
+    embed_spans.deinit()
+    r2?
+    if ck.ds.error_count() > errors_before { ck.ts().iface_set_error(it) }
+    Ok(it)
+}
+
+import sema.consts
+fn consts_set_type(ck: &mut Checker, sym: SymId, t: TypeId) Abort!void {
+    consts.set_type_value(ck, sym, t)
+}
+
+fn embeds(
+    ck: &mut Checker,
+    it: TypeId,
+    node: ast.InterfaceType,
+    spans: &mut List(Span),
+) Abort!void {
+    var i: usize = 0
+    while i < node.embeds.len as usize {
+        let em = match ck.ast.list(node.embeds).get(i) {
+            Some(x) => *x,
+            None => break,
+        }
+        i += 1
+        let em_span = type_eval.node_span(&ck.ast, em)
+        let ue = type_eval.unparen(&ck.ast, em)
+        let call_callee: ?ast.NodeId = match ck.ast.get(ue) {
+            Some(n) => match n.kind {
+                Kind.Call(c) => Some(c.callee),
+                _ => None,
+            },
+            None => None,
+        }
+        match call_callee {
+            Some(callee) => {
+                if not type_eval.is_type_like(ck, ue, None, None)? and
+                    error_sets.path_fn_symbol(ck, callee, None, None)?.is_none() {
+                    // `Ok(u8)`: a variant-shaped entry (D-191, D-199).
+                    let mk = ck.ds.mark()
+                    ck.ds().push("`")?
+                    state.push_source(ck, em_span)?
+                    ck.ds().push("` is not an interface")?
+                    let msg = ck.ds.since(mk)
+                    let label = state.txt(ck, "not an interface")?
+                    let help = state.txt(
+                        ck,
+                        "an interface lists methods (`fn`), associated constants (`const`) and embedded interfaces; variants belong in an `enum` (spec 3.5)",
+                    )?
+                    state.error_full(
+                        ck,
+                        "N005",
+                        msg,
+                        Some(em_span),
+                        label,
+                        &NO_LABELS,
+                        &NO_NOTES,
+                        Some(help),
+                    )?
+                    ck.ts().iface_set_error(it)
+                    continue
+                }
+            },
+            None => {},
+        }
+        let et = type_eval.eval_type_inner(ck, em, None, None)?
+        if core.is_err(et) { continue }
+        if not types_is_interface(ck, et) {
+            let hint = iface_build.return_type_hint(ck, node, em)?
+            iface_build.report_not_interface(ck, et, em_span, "embedded", hint)?
+            continue
+        }
+        let built = match ck.ts.iface_of(et) {
+            Some(x) => x.built,
+            None => true,
+        }
+        if not built {
+            let mk = ck.ds.mark()
+            ck.ds().push("the interface `")?
+            state.push_type(ck, et)?
+            ck.ds().push("` embeds itself")?
+            let msg = ck.ds.since(mk)
+            let label = state.txt(ck, "an embedding cycle")?
+            let help = state.txt(
+                ck,
+                "an interface cannot embed itself, directly or through other interfaces (spec 3.5)",
+            )?
+            state.error_full(
+                ck,
+                "T018",
+                msg,
+                Some(em_span),
+                label,
+                &NO_LABELS,
+                &NO_NOTES,
+                Some(help),
+            )?
+            ck.ts().iface_set_error(it)
+            continue
+        }
+        ck.ts().iface_add_embed(it, et)?
+        oom(spans.push(em_span))?
+    }
+    Ok({})
+}
+
+import types
+fn types_is_interface(ck: &Checker, t: TypeId) bool { types.is_interface(&ck.ts, t) }
