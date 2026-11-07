@@ -29,7 +29,8 @@ compared, and one that matches fails as stale.
     uv run python tests/charmc/harness.py [--compiler charmi0|charmc|CMD] [--mode M]... [-k TEXT]...
                                           [-j N] [--update-parity] [--no-ref-cache]
 
-Each charmc compile runs in a subprocess with ``RLIMIT_AS`` 1.5 GiB (an
+Each charmc compile runs in a subprocess with ``RLIMIT_AS`` 1.5 GiB plus its
+4 GiB pipeline stack reservation (an
 inner ``systemd-run`` scope would leave ci.sh's memory-capped one) and a
 timeout; ``CHARMI_CHARMC_PROCS`` of them at a time (default a quarter of the
 CPUs, at most 6 GiB / 1.5 GiB = 4).  A compile the cap kills is FAIL
@@ -67,9 +68,14 @@ PORTED_FILE = os.path.join(ROOT, "charmc", "PORTED.md")
 CLI_DIR = os.path.join(HERE, "cli")
 STD_DIR = os.path.join(ROOT, "std")
 
-# The address-space cap of one charmc compile: room for the pipeline
-# thread's 256 MiB stack reservation and LLVM's mappings (decisions D-485).
+# What one charmc compile may use besides its pipeline stack: heap and
+# LLVM's mappings (decisions D-485); the procs budget counts this.
 CHARMC_AS_LIMIT = 1536 * 1024 * 1024
+# The pipeline thread's stack reservation (charmc/src/main.charmi
+# PIPELINE_STACK, 4 GiB since the comptime evaluator is reachable, D-1260):
+# address space only, touched as deep as a compile goes, so it is added to
+# the RLIMIT_AS cap but not to the procs budget.
+PIPELINE_STACK_RESERVE = 4 * 1024 * 1024 * 1024
 # What every charmc compile at once may take: ci.sh's scope is 8G and the
 # rest of the run needs some of it.
 CHARMC_TOTAL = 6 * 1024 * 1024 * 1024
@@ -503,7 +509,8 @@ def clamp_procs(n: int, cap: int) -> int:
 
 def limit_memory() -> None:
     """``preexec_fn`` of a charmc compile: the address-space cap."""
-    resource.setrlimit(resource.RLIMIT_AS, (CHARMC_AS_LIMIT, CHARMC_AS_LIMIT))
+    resource.setrlimit(resource.RLIMIT_AS, (CHARMC_AS_LIMIT + PIPELINE_STACK_RESERVE,
+                                            CHARMC_AS_LIMIT + PIPELINE_STACK_RESERVE))
 
 
 MEMORY_SIGNS = ("out of memory", "OutOfMemory", "MemoryError", "cannot start the compiler thread", "std::bad_alloc")
