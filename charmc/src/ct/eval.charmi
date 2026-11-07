@@ -1164,7 +1164,7 @@ fn dispatch(cx: &mut Cx, e: ExprId, x: &HExpr) Abort!Value {
         HExprKind.If(i) => ev_if(cx, i),
         HExprKind.Loop(l) => ev_loop(cx, e, l),
         HExprKind.While(w) => ev_while(cx, e, w),
-        HExprKind.For(_) => later(cx, "comptime.Evaluator.ev_for"),
+        HExprKind.For(f) => ev_for(cx, e, f),
         HExprKind.Break(b) => {
             var v = Value.Void
             match b.value {
@@ -3238,6 +3238,138 @@ fn ev_while(cx: &mut Cx, e: ExprId, w: hir.HWhile) Abort!Value {
         cx.ev.branches = cx.ev.branches +% 1
         if cx.ev.branches > cx.ev.quota and not tick(cx, Some(w.kw_span))? { return Ok(Value.Void) }
     }
+}
+
+// port-partial: comptime.Evaluator.ev_for (8o in progress)
+fn ev_for(cx: &mut Cx, e: ExprId, f: hir.HFor) Abort!Value {
+    let (base_o0, base_d) = lens(cx)
+    let kt = cx.ds.get_text(f.kind)
+    let k_range = eq(kt, "range")
+    let k_iter = eq(kt, "iter") or eq(kt, "drain")
+    let k_tokens = eq(kt, "tokens")
+    let k_array = eq(kt, "array")
+    if k_range {
+        let lo_e = f.lo ?? return Err(Abort.Internal)
+        let hi_e = f.hi ?? return Err(Abort.Internal)
+        let lo = eval(cx, lo_e)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let hi = eval(cx, hi_e)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let (lv, hv) = match (lo, hi) {
+            (Value.Int(a), Value.Int(b)) => (a, b),
+            _ => return Err(Abort.Internal),
+        }
+        var i = lv
+        while cx.ev.vals.ints.cmp(i, hv) < 0 {
+            bind_value(cx, f.pattern, Value.Int(i), Some(f.kw_span))?
+            if not flowing(cx) { _ = ev_block_id(cx, f.body)? }
+            leave(cx, base_o0, base_d)?
+            if flowing(cx) {
+                let k = loop_flow(cx, e)
+                if k == 1 { break }
+                if k == 2 { return Ok(Value.Void) }
+            }
+            i = match cx.ev.vals.z().add(i, Int.of(1)) {
+                Ok(v) => v,
+                Err(_) => return Err(Abort.Internal),
+            }
+            if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
+        }
+        cx.ev.flow_value = Value.Void
+        return Ok(Value.Void)
+    }
+    let iterable = f.iterable ?? return Err(Abort.Internal)
+    if k_iter {
+        // Phase 5d (decisions D-244): iterator protocols run only at run time.
+        let message = cx.ds.text("a `for` over an iterator or a drain cannot run in comptime code")?
+        let what = cx.ds.text("cannot be evaluated here")?
+        let help = cx.ds.text("loop with `while` and call `next()` yourself (decisions D-244)")?
+        return fail(
+            cx,
+            "C001",
+            message,
+            Some(f.kw_span),
+            what,
+            NO_TEXTS,
+            Some(help),
+            NO_LABELS,
+            true,
+        )
+    }
+    let it = eval(cx, iterable)?
+    if flowing(cx) { return Ok(Value.Void) }
+    if k_tokens {
+        // TEMP(8o): macros' `for_tokens` (8r).
+        return later(cx, "comptime.Evaluator.for_tokens")
+    }
+    var holder: ObjId = NONE
+    var sl = VSlice { obj: NONE, path: ROOT, start: 0, length: 0 }
+    var n: i64 = 0
+    if k_array {
+        let a = match it { Value.Agg(x) => x, _ => return Err(Abort.Internal) }
+        let ity = expr(cx, iterable)?.ty
+        let name = cx.ds.text("the iterated array")?
+        holder = new_object(cx, ity, it, name, Some(f.kw_span))? ?? return Ok(Value.Void)
+        n = cx.ev.vals.agg_of(a).len as i64
+    } else {
+        sl = slice_of(cx, it)
+        n = sl.length
+    }
+    let (base_o, _) = lens(cx)
+    let rm = cx.ds.get_text(f.mode)
+    let mode = if eq(rm, "ref") { MODE_REF } else if eq(rm, "mut") { MODE_MUT } else { MODE_VALUE }
+    var k: i64 = 0
+    while k < n {
+        match f.index_pat {
+            Some(ip) => {
+                let kv = cx.ev.vals.int(k as i128)?
+                bind_value(cx, ip, kv, Some(f.kw_span))?
+            },
+            None => {},
+        }
+        if not flowing(cx) {
+            if holder != NONE {
+                let p = cx.ev.vals.path(&[k])?
+                let v = read(cx, holder, p, Some(f.kw_span))?
+                bind_value(cx, f.pattern, v, Some(f.kw_span))?
+            } else if check_alive(cx, sl.obj, Some(f.kw_span))? {
+                var binds = List(Binding2).init(cx.ds.alloc())
+                let r = for_elem(cx, f, sl, k, mode, &mut binds)
+                binds.deinit()
+                r?
+            }
+        }
+        if not flowing(cx) { _ = ev_block_id(cx, f.body)? }
+        leave(cx, base_o, base_d)?
+        if flowing(cx) {
+            let r = loop_flow(cx, e)
+            if r == 1 { break }
+            if r == 2 {
+                if holder != NONE { kill_objects(cx, base_o -% 1) }
+                return Ok(Value.Void)
+            }
+        }
+        k = k +% 1
+        if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
+    }
+    if holder != NONE { kill_objects(cx, base_o -% 1) }
+    cx.ev.flow_value = Value.Void
+    Ok(Value.Void)
+}
+
+fn for_elem(
+    cx: &mut Cx,
+    f: hir.HFor,
+    sl: VSlice,
+    k: i64,
+    mode: u8,
+    binds: &mut List(Binding2),
+) Abort!void {
+    let p = cx.ev.vals.path_add(sl.path, sl.start +% k)?
+    if match_pat(cx, f.pattern, sl.obj, p, mode, binds)? {
+        bind_all(cx, binds.as_slice(), Some(f.kw_span))?
+    }
+    Ok({})
 }
 
 // port-partial: comptime.Evaluator.ev_unrolled (8p in progress: done when PORTED.md lists 8p)
