@@ -1,0 +1,347 @@
+// sema.defaults: interface default methods (phase 8s item 1; a port of
+// charmi0/sema.py's `check_interface_defaults`, `ensure_default_checked`,
+// `own_defaults`, `default_template`, `check_default_method`,
+// `default_instance`, `member_stub`; spec 3.5 "Default methods", D-196,
+// D-197, D-199).  `default_instance` appends to `instance_order` in
+// charmi0's visit order (8s item 6).
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir.FnId
+import ids
+import ids.SymId
+import ids.TypeId
+import sema.generics
+import sema.interfaces
+import sema.state
+import sema.state.Checker
+import sema.state.SpanText
+import sema.state.oom
+import sema.stub8s
+import std.collections.List
+import std.mem
+import types
+
+fn member_rec(ck: &Checker, m: u32) ?types.InterfaceMember {
+    match ck.ts.members.get(m as usize) {
+        Some(x) => Some(*x),
+        None => None,
+    }
+}
+
+fn iface_precheck_only(ck: &Checker, it: TypeId) bool {
+    match ck.ts.iface_of(it) {
+        Some(i) => i.precheck_only,
+        None => true,
+    }
+}
+
+fn key2(a: u32, b: u32) u64 { ((a as u64) << 32) | (b as u64) }
+
+// port-partial: sema.Checker.check_interface_defaults (8s in progress)
+/// The default methods of every interface made so far, each checked once
+/// at its interface (D-196), in `interfaces` order; not those of an
+/// interface made by a generic's pre-check (D-199).
+pub fn check_interface_defaults(ck: &mut Checker) Abort!void {
+    while (ck.v.iface_defaults_next as usize) < ck.interfaces.len() {
+        let it = match ck.interfaces.get(ck.v.iface_defaults_next as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        let next = ck.v.iface_defaults_next +% 1
+        ck.v().iface_defaults_next = next
+        if iface_precheck_only(ck, it) { continue }
+        var ms = List(u32).init(ck.alloc)
+        errdefer ms.deinit()
+        own_defaults(ck, it, &mut ms)?
+        for m in ms.as_slice() {
+            ensure_default_checked(ck, m)?
+        }
+        ms.deinit()
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.ensure_default_checked (8s in progress)
+/// The definition check of the default `m` at its interface, once, before
+/// its first instance (D-196, D-199).
+pub fn ensure_default_checked(ck: &mut Checker, m: u32) Abort!void {
+    let mb = member_rec(ck, m) ?? return Ok({})
+    let d = mb.default_decl ?? return Ok({})
+    let di = mb.default_iface ?? return Ok({})
+    let is_fn = match ck.ast.get(ast.NodeId { i: d }) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if not is_fn or iface_precheck_only(ck, di) {
+        return Ok({})
+    }
+    let key = key2(d, di)
+    if ck.defaults_checked.contains(&key) {
+        return Ok({})
+    }
+    match ck.defaults_checked().insert(key) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    let dm = ck.ts.member(di, ck.ts.text(mb.name)) ?? return Ok({})
+    let dmr = member_rec(ck, dm) ?? return Ok({})
+    if dmr.has_error or not opt_is(dmr.default_decl, d) {
+        return Ok({})
+    }
+    let none: [0]Text = []
+    if ck.v.prechecking > 0 {
+        let saved = interfaces.begin_real(ck)
+        let r = check_default_method(ck, di, dm, &none, true)
+        interfaces.end_real(ck, saved)
+        return r
+    }
+    check_default_method(ck, di, dm, &none, true)
+}
+
+// port-partial: sema.Checker.own_defaults (8s in progress)
+/// The default methods `it` declares itself, in declaration order.
+pub fn own_defaults(ck: &mut Checker, it: TypeId, out: &mut List(u32)) Abort!void {
+    let node = match ck.ts.iface_of(it) {
+        Some(info) => info.node ?? return Ok({}),
+        None => return Ok({}),
+    }
+    let decls = match ck.ast.get(ast.NodeId { i: node }) {
+        Some(n) => match n.kind {
+            Kind.InterfaceType(x) => x.decls,
+            _ => return Ok({}),
+        },
+        None => return Ok({}),
+    }
+    var i: u32 = 0
+    while i < decls.len {
+        let d = match ck.ast.list(decls).get(i as usize) {
+            Some(x) => *x,
+            None => break,
+        }
+        i = i +% 1
+        let f = match ck.ast.get(d) {
+            Some(n) => match n.kind {
+                Kind.FnDecl(f) => f,
+                _ => continue,
+            },
+            None => continue,
+        }
+        if f.body.is_none() { continue }
+        let m = ck.ts.member(it, ck.ast.names.get(f.name)) ?? continue
+        let mb = member_rec(ck, m) ?? continue
+        if mb.has_error or not opt_is(mb.default_decl, d.i) { continue }
+        oom(out.push(m))?
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.default_template (8s in progress)
+/// The function `I.m` a default method's instances instantiate (one per
+/// default declaration), in the interface's module.
+pub fn default_template(ck: &mut Checker, m: u32) Abort!SymId {
+    let mb = member_rec(ck, m) ?? return Err(Abort.Internal)
+    let d = mb.default_decl ?? return Err(Abort.Internal)
+    let di = mb.default_iface ?? return Err(Abort.Internal)
+    match ck.default_templates.get(&key2(d, di)) {
+        Some(found) => return Ok(found),
+        None => {},
+    }
+    let (module, name, exported, pkg) = match ck.ts.iface_of(di) {
+        Some(info) => (info.module ?? ids.NONE, info.name, info.exported, info.package_exported),
+        None => return Err(Abort.Internal),
+    }
+    let mk = ck.ds().mark()
+    state.push_types_text(ck, name)?
+    ck.ds().push(".")?
+    state.push_types_text(ck, mb.name)?
+    let qual = ck.ds().since(mk)
+    let tmpl = stub8s.new_fn_sym(ck, ast.NodeId { i: d }, module, qual, exported, pkg)?
+    match ck.default_templates().insert(key2(d, di), tmpl) {
+        Ok(_) => Ok(tmpl),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.Checker.check_default_method (8s in progress)
+/// The definition check of the default method `m` of `it` (D-196, D-197):
+/// `Self` an opaque parameter constrained by `it`, linear unless the body
+/// begins with `comptime assert_free(Self)`.
+pub fn check_default_method(
+    ck: &mut Checker,
+    it: TypeId,
+    m: u32,
+    env_linear: []Text,
+    full: bool,
+) Abort!void {
+    let mb = member_rec(ck, m) ?? return Err(Abort.Internal)
+    let d = mb.default_decl ?? return Err(Abort.Internal)
+    let tmpl = default_template(ck, m)?
+    var exempt = List(Text).init(ck.alloc)
+    errdefer exempt.deinit()
+    if not generics.assert_free_shadowed(ck, tmpl)? {
+        stub8s.leading_assert_free(ck, ast.NodeId { i: d }, &mut exempt)?
+    }
+    let self_free = has_text(ck, exempt.as_slice(), "Self")
+    let sp = ck.ts().new_param("Self", not self_free)?
+    match ck.ts().param_mut(sp) {
+        Some(p) => { p.constraint = Some(it) },
+        None => {},
+    }
+    let self_name = ck.ts().name("Self")?
+    generics.note_free_items(ck, sp, self_name, exempt.as_slice())?
+    let module = match ck.res.syms.get(tmpl as usize) {
+        Some(s) => s.module,
+        None => ids.NONE,
+    }
+    let qual = match ck.res.syms.get(tmpl as usize) {
+        Some(s) => s.name,
+        None => diagnostics.EMPTY,
+    }
+    let inst = stub8s.new_fn_sym(ck, ast.NodeId { i: d }, module, qual, false, false)?
+    stub8s.bind_self(ck, inst, sp, None, it)?
+    var f = state.fsema(ck, inst)
+    f.template = tmpl
+    f.precheck = true
+    state.set_fsema(ck, inst, f)?
+    var lin = List(Text).init(ck.alloc)
+    errdefer lin.deinit()
+    for name in env_linear {
+        // named first: the C003 help suggests `assert_free` of the first
+        if not has_text(ck, exempt.as_slice(), ck.ts.text(name)) { oom(lin.push(name))? }
+    }
+    if not self_free { oom(lin.push(self_name))? }
+    let binds: [1]stub8s.Bind = [stub8s.Bind { name: self_name, kind: stub8s.BIND_TYPE, ty: sp }]
+    generics.run_definition_check(ck, inst, lin.as_slice(), &binds, ids.NONE, full)?
+    lin.deinit()
+    exempt.deinit()
+    Ok({})
+}
+
+fn has_text(ck: &Checker, xs: []Text, s: []u8) bool {
+    for x in xs {
+        if mem.eql(u8, ck.ts.text(x), s) { return true }
+    }
+    false
+}
+
+// port-partial: sema.Checker.default_instance (8s in progress: keys, link
+// names and instance notes are 8q's)
+/// The default method `m` instantiated for `t`: one function per (default,
+/// type), memoized; its own `MAX_INSTANCE_DEPTH` check (C002 through 8q's
+/// `depth_error`).
+pub fn default_instance(ck: &mut Checker, m: u32, t: TypeId, span: Span) Abort!?SymId {
+    let mb = member_rec(ck, m) ?? return Err(Abort.Internal)
+    let d = mb.default_decl ?? return Err(Abort.Internal)
+    let di = mb.default_iface ?? return Err(Abort.Internal)
+    let key = stub8s.default_instance_key(ck, d, di, t)?
+    match ck.default_instances.get(&key) {
+        Some(found) => {
+            if stub8s.hfn_of(ck, found).is_none() and not stub8s.ensure_declared(ck, found, span)? {
+                return Ok(None)
+            }
+            if ck.v.prechecking == 0 {
+                stub8s.check_deferred_if_needed(ck, found, span)?
+            }
+            return Ok(Some(found))
+        },
+        None => {},
+    }
+    if ck.instantiating.len() >= stub8s.MAX_INSTANCE_DEPTH {
+        stub8s.depth_error(ck, span)?
+        return Ok(None)
+    }
+    let tmpl = default_template(ck, m)?
+    ensure_default_checked(ck, m)?
+    if state.fsema(ck, tmpl).defn_failed {
+        return Ok(None)  // its definition check reported the error (D-196)
+    }
+    let (module, qual, is_pub, pkg) = match ck.res.syms.get(tmpl as usize) {
+        Some(s) => (s.module, s.name, s.is_pub, s.pub_package),
+        None => return Err(Abort.Internal),
+    }
+    let mk = ck.ds().mark()
+    ck.ds().push_text(qual)?
+    ck.ds().push("(Self = ")?
+    state.push_type(ck, t)?
+    ck.ds().push(")")?
+    let display = ck.ds().since(mk)
+    let inst = stub8s.new_fn_sym(ck, ast.NodeId { i: d }, module, display, is_pub, pkg)?
+    var f = state.fsema(ck, inst)
+    f.template = tmpl
+    state.set_fsema(ck, inst, f)?
+    stub8s.bind_self(ck, inst, t, Some(di), di)?
+    let pre = generics.precheck_only_fn(ck, inst)?
+    var g = state.fsema(ck, inst)
+    g.precheck = pre
+    state.set_fsema(ck, inst, g)?
+    match ck.default_instances().insert(key, inst) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    oom(ck.instance_order().push(inst))?
+    let first = ck.ds.len()
+    oom(ck.instantiating().push(SpanText { span: span, text: display }))?
+    let r = default_instance_body(ck, inst, m, t, pre)
+    let _ = ck.instantiating().pop()
+    r?
+    if not pre {
+        stub8s.finish_default_instance(ck, inst, t, first, span)?
+    }
+    Ok(Some(inst))
+}
+
+fn default_instance_body(ck: &mut Checker, inst: SymId, m: u32, t: TypeId, pre: bool) Abort!void {
+    stub8s.declare_fn(ck, inst)?
+    match stub8s.member_sig(ck, m, t, true)? {
+        Some(sig) => {
+            let k = sig.self_kind
+            sig.deinit()
+            stub8s.set_fn_self_kind(ck, inst, k)?
+        },
+        None => {},
+    }
+    match stub8s.hfn_of(ck, inst) {
+        Some(_) => if ck.v.prechecking > 0 and not pre {
+            stub8s.set_body_deferred(ck, inst)
+        } else {
+            stub8s.check_fn_body(ck, inst)
+        },
+        None => Ok({}),
+    }
+}
+
+// port-partial: sema.Checker.member_stub (8s in progress: the HIR function
+// is 8g's)
+/// The interface member `m` as a callee in a definition check: a body-less
+/// function of its signature, which only the CIR checkers see (D-196),
+/// memoized per (declaration, interface, Self).
+pub fn member_stub(ck: &mut Checker, m: u32, self_ty: TypeId, sig: &stub8s.MemberSig) Abort!FnId {
+    let mb = member_rec(ck, m) ?? return Err(Abort.Internal)
+    // TEMP(8s): charmi0's key is (decl, iface uid, Self); `member_stubs`
+    // is keyed by a u64 until 8h widens it, so the three are mixed.
+    let key = (((mb.decl as u64) << 40) ^ ((mb.iface as u64) << 20)) ^ (self_ty as u64)
+    match ck.member_stubs.get(&key) {
+        Some(found) => return Ok(found),
+        None => {},
+    }
+    let f = stub8s.new_member_stub_fn(ck, m, self_ty, sig)?
+    match ck.member_stubs().insert(key, f) {
+        Ok(_) => Ok(f),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn opt_is(a: ?u32, b: u32) bool {
+    match a {
+        Some(x) => x == b,
+        None => false,
+    }
+}
