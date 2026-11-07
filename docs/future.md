@@ -97,3 +97,33 @@ Pieces:
 - a seed update process: a committed, compressed `charmc.wasm`, refreshed only when the language changes in ways
   the old seed cannot compile; CI checks it rebuilds bit-for-bit from the commit it records.
 Compatibility kept now: docs/checklists/phase8-plan.md "Wasm seed compatibility".
+
+## A better package management system (user 2026-11-07: future work)
+
+Today's system (spec 7.6, Phase 7a/7b) is deliberately minimal: dependencies by `path` or `git` URL with a `rev`, `tag`
+or `branch`, `charmi.lock` pinning commits and content hashes, a read-only hash-checked package cache, `fetch` /
+`update`, and builds that never touch the network. It has no version resolution: `version = "1.2"` is only checked
+against the one source a build picks (breadth first, the root's direct entries win, any other conflict is `D008`).
+Gaps a better system should close:
+
+- **Version resolution.** Semver ranges across the whole graph, solved once into `charmi.lock` (a SAT/PubGrub-style
+  solver with good conflict explanations, in the user's terms: which packages want which ranges), instead of
+  first-source-wins plus `D008`.
+- **A registry.** Publish, search and fetch by name and version (`http = "1.2"` with no URL); immutable releases,
+  yanking, checksums in an index, private and mirror registries, and `--offline` from a local mirror. Git and path
+  sources stay.
+- **Everyday commands.** `charmi add NAME[@VER]`, `remove`, `update --precise`, `tree` (why is this package here),
+  `outdated`, `vendor` (copy every dependency into the tree for hermetic builds), `publish`, `new` / `init`.
+- **Workspaces.** Several packages in one repository sharing one lock and one cache, building and testing together.
+- **Build features.** Optional dependencies and feature flags in `charmi.toml`, kept additive and visible in the lock,
+  so a package can offer optional parts (TLS, compression) without forking.
+- **Supply-chain checks.** Signed releases or a transparency log, `audit` flagging dependencies that use `unsafe`,
+  `extern` or `@link` (it already lists the program's own unsafe surface) and known-vulnerable versions, and lock
+  diffs that show new transitive packages.
+- **Prebuilt packages** come later, through `.charmi.meta` (above).
+
+Constraints to keep: builds stay offline and reproducible from `charmi.lock` and the cache; a dependency still cannot
+see the root's modules or its other dependencies; one copy of each package per build unless a design for multiple
+major versions proves worth its cost. Compare Cargo (the closest model: lock, registry, features, workspaces), Go
+modules (minimal version selection: simple, reproducible, no solver), Zig's `build.zig.zon` (URL + hash, no registry)
+and Swift Package Manager. Choosing between a PubGrub-style solver and minimal version selection is the first decision.
