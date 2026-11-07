@@ -1,0 +1,749 @@
+// sema.matching: `match` and exhaustiveness (phase 8k item 1; charmi0/sema.py
+// `pattern_has_error` ~913, `BodyChecker.check_match`,
+// `target_enum_value`, `check_exhaustive`, `check_arm_body`,
+// ~23020-23260).  The expression checks a `match` needs from 8h/8j/8l go
+// through the TEMP(8k) hooks of sema/temp8k_state.charmi.
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HPatKind
+import hir.Hir
+import hir.PatId
+import ids.TypeId
+import patterns
+import sema.core.ERR
+import sema.core.is_comptime_float
+import sema.core.is_comptime_int
+import sema.core.is_err
+import sema.core.is_never
+import sema.core.is_null
+import sema.core.is_void
+import sema.core.kw_span
+import sema.pattern
+import sema.pattern.Mode
+import sema.pattern_or
+import sema.temp8k_state as st
+import sema.temp8k_state.BodyChecker
+import sema.temp8k_state.EntryRange
+import sema.temp8k_state.say
+import sema.temp8k_state.take
+import std.collections.List
+import types
+import types.Ty
+
+const PAT_DEPTH: u32 = 512
+
+fn pty(h: &Hir, p: PatId) TypeId {
+    match h.pat(p) {
+        Some(x) => x.ty,
+        None => ERR,
+    }
+}
+
+fn pspan(h: &Hir, p: PatId) Span {
+    match h.pat(p) {
+        Some(x) => x.span,
+        None => Span { file: 0, start: 0, end: 0, expansion: 0 },
+    }
+}
+
+// port-partial: sema.pattern_has_error (8k in progress)
+@recursive(max_depth = PAT_DEPTH)
+pub fn pattern_has_error(h: &Hir, p: ?PatId) Abort!bool {
+    let id = p ?? return Ok(false)
+    if is_err(pty(h, id)) { return Ok(true) }
+    let kind = match h.pat(id) {
+        Some(x) => x.kind,
+        None => return Ok(false),
+    }
+    match kind {
+        HPatKind.Variant(v) => pattern_has_error(h, v.sub),
+        HPatKind.Tuple(t) => {
+            for el in h.ids_of(t.elems) {
+                if pattern_has_error(h, Some(el))? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        HPatKind.Struct(s) => {
+            for f in h.ids_of(s.fields) {
+                if pattern_has_error(h, Some(f))? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+// from: sema.arm_matches
+/// Some alternative of an arm matches the payload-free variant `k`.
+fn arm_matches(h: &Hir, pats: []PatId, k: i64) bool {
+    for p in pats {
+        match h.pat(p) {
+            Some(x) => match x.kind {
+                HPatKind.Wild => return true,
+                HPatKind.Bind(_) => return true,
+                HPatKind.Variant(v) => if v.variant == k { return true },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+fn span_in(xs: []Span, s: Span) bool {
+    for x in xs {
+        if x.file == s.file and x.start == s.start and x.end == s.end { return true }
+    }
+    false
+}
+
+// port-partial: sema.BodyChecker.check_exhaustive (8k in progress; sets_checkable is a TEMP hook)
+/// T023 for unreachable alternatives, T022 if the alternatives miss a value
+/// (with a witness pattern; D-068, D-073).  `arm_pats` holds every arm's
+/// or-free alternatives one after another, `arm_lens` how many each arm
+/// has, `pat_spans` each arm's pattern span.
+pub fn check_exhaustive(
+    bc: &mut BodyChecker,
+    arm_pats: []PatId,
+    arm_lens: []u32,
+    pat_spans: []Span,
+    ty: TypeId,
+    match_span: Span,
+) Abort!void {
+    if is_err(ty) or not st.sets_checkable(bc, ty, match_span)? { return Ok({}) }
+    for p in arm_pats {
+        if pattern_has_error(&bc.h, Some(p))? { return Ok({}) }
+    }
+    var alts = List(?PatId).init(bc.alloc)
+    var dead = List(u32).init(bc.alloc)
+    var spans = List(Span).init(bc.alloc)
+    var miss = List(u8).init(bc.alloc)
+    let r = exhaustive_in(
+        bc,
+        arm_pats,
+        arm_lens,
+        pat_spans,
+        ty,
+        match_span,
+        &mut alts,
+        &mut dead,
+        &mut spans,
+        &mut miss,
+    )
+    miss.deinit()
+    spans.deinit()
+    dead.deinit()
+    alts.deinit()
+    r
+}
+
+fn exhaustive_in(
+    bc: &mut BodyChecker,
+    arm_pats: []PatId,
+    arm_lens: []u32,
+    pat_spans: []Span,
+    ty: TypeId,
+    match_span: Span,
+    alts: &mut List(?PatId),
+    dead_idx: &mut List(u32),
+    spans: &mut List(Span),
+    miss: &mut List(u8),
+) Abort!void {
+    for p in arm_pats { types.oom(alts.push(Some(p)))? }
+    st.unreachable_alternatives(bc, alts.as_slice(), ty, dead_idx)?
+    var base: u32 = 0
+    var ai: usize = 0
+    while ai < arm_lens.len {
+        let n = *(arm_lens.get(ai) ?? return Err(Abort.Internal))
+        var n_dead: u32 = 0
+        var k: u32 = 0
+        while k < n {
+            if is_dead(dead_idx.as_slice(), base +% k) { n_dead = n_dead +% 1 }
+            k = k +% 1
+        }
+        spans.clear()
+        if n_dead > 0 and n_dead == n {
+            types.oom(spans.push(*(pat_spans.get(ai) ?? return Err(Abort.Internal))))?
+        } else {
+            k = 0
+            while k < n {
+                if is_dead(dead_idx.as_slice(), base +% k) {
+                    let p = *(arm_pats.get((base +% k) as usize) ?? return Err(Abort.Internal))
+                    let s = pspan(&bc.h, p)
+                    if not span_in(spans.as_slice(), s) { types.oom(spans.push(s))? }
+                }
+                k = k +% 1
+            }
+        }
+        for sp in spans.as_slice() {
+            let m = st
+                .dsm(bc)
+                .text("unreachable `match` arm: the arms before it match every value it matches")?
+            let l = st.dsm(bc).text("unreachable pattern")?
+            let h = st
+                .dsm(bc)
+                .text("remove it, or move it before the arm that covers it (decisions D-068)")?
+            st.error(bc, "T023", m, sp, l, Some(h))?
+        }
+        base = base +% n
+        ai = ai +% 1
+    }
+    if st.missing_pattern(bc, alts.as_slice(), ty, miss)? {
+        say(bc, "`match` is not exhaustive: pattern `")?
+        st.bufm(bc).extend_from_slice(miss.as_slice()).is_ok()
+        say(bc, "` is not covered")?
+        let m = take(bc)?
+        say(bc, "pattern `")?
+        let _ = st.bufm(bc).extend_from_slice(miss.as_slice())
+        say(bc, "` not covered")?
+        let l = take(bc)?
+        say(bc, "add an arm for `")?
+        let _ = st.bufm(bc).extend_from_slice(miss.as_slice())
+        say(bc, "`, or a `_` arm (decisions D-068)")?
+        let h = take(bc)?
+        st.error(bc, "T022", m, match_span, l, Some(h))?
+    }
+    Ok({})
+}
+
+fn is_dead(dead: []u32, i: u32) bool {
+    for d in dead {
+        if d == i { return true }
+    }
+    false
+}
+
+// port-partial: sema.BodyChecker.target_enum_value (8k in progress: needs 8o's reflect_b and comptime peek; always -1 here)
+/// The variant of a constant `TargetArch` / `TargetOs` scrutinee
+/// (`match target.arch`, folded at compile time; D-325), else -1.
+pub fn target_enum_value(bc: &mut BodyChecker, h: ExprId) i64 {
+    let _ = bc
+    let _ = h
+    -1
+}
+
+// port-partial: sema.BodyChecker.check_arm_body (8k in progress; the expression hooks are TEMP)
+/// A match arm's value: like an `if` branch (D-024: an arm of a `void`
+/// match discards its value).
+pub fn check_arm_body(
+    bc: &mut BodyChecker,
+    body: NodeId,
+    target: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!ExprId {
+    match target {
+        Some(t) => if is_void(t) {
+            var h = if st.is_blocklike(bc, body) {
+                st.check_expr(bc, body, Some(types.VOID))?
+            } else {
+                st.check_expr(bc, body, None)?
+            }
+            h = st.use_value(bc, h)?
+            h = st.materialize(bc, h)?
+            let ty = st.ety(bc, h)
+            if is_void(ty) or is_never(ty) or is_err(ty) { return Ok(h) }
+            st.warn_unused_result(bc, h)?
+            let sp = st.espan(bc, h)
+            let s = st.hm(bc).add_stmt(sp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: h }))?
+            let run = st.hm(bc).run(&[s])?
+            let blk = hir.HBlock {
+                stmts: run,
+                tail: None,
+                end_span: sp,
+                is_unsafe: false,
+                macro_origin: None
+            }
+            return st.hm(bc).add_expr(types.VOID, sp, hir.HExprKind.Block(blk))
+        },
+        None => {},
+    }
+    var h = match (alt_opt, target) {
+        (Some(a), Some(t)) => st.check_alt(bc, body, t, a)?,
+        _ => st.check_expr(bc, body, target)?,
+    }
+    h = st.use_value(bc, h)?
+    let ty = st.ety(bc, h)
+    if is_never(ty) { return Ok(h) }
+    match alt_opt {
+        Some(a) => if ty == a { return Ok(h) },
+        None => {},
+    }
+    match target {
+        Some(t) => st.coerce(bc, h, t),
+        None => st.materialize(bc, h),
+    }
+}
+
+/// The per-`match` lists `check_match` builds.
+pub const MatchLists = linear struct {
+    pub arms: List(hir.HMatchArm),
+    pub alts_all: List(PatId),
+    pub arm_pats: List(PatId),
+    pub arm_lens: List(u32),
+    pub pat_spans: List(Span),
+    pub pending: List(u32),
+    pub hpats: List(PatId),
+    pub alts: List(NodeId),
+
+    pub fn deinit(self: Self) void {
+        let MatchLists { arms, alts_all, arm_pats, arm_lens, pat_spans, pending, hpats, alts } =
+            self
+        arms.deinit()
+        alts_all.deinit()
+        arm_pats.deinit()
+        arm_lens.deinit()
+        pat_spans.deinit()
+        pending.deinit()
+        hpats.deinit()
+        alts.deinit()
+    }
+}
+
+// port-partial: sema.BodyChecker.check_match (8k in progress; the scrutinee's T006 `unique_reason` check and move-out are TEMP hooks)
+/// `alt_opt`: as for `check_block`; `test_result`: the `match` ends a test.
+pub fn check_match(
+    bc: &mut BodyChecker,
+    a: &mut Ast,
+    e: NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!ExprId {
+    let alloc = bc.alloc
+    var ls = MatchLists {
+        arms: List(hir.HMatchArm).init(alloc),
+        alts_all: List(PatId).init(alloc),
+        arm_pats: List(PatId).init(alloc),
+        arm_lens: List(u32).init(alloc),
+        pat_spans: List(Span).init(alloc),
+        pending: List(u32).init(alloc),
+        hpats: List(PatId).init(alloc),
+        alts: List(NodeId).init(alloc),
+    }
+    let r = check_match_in(bc, a, e, expected, alt_opt, test_result, &mut ls)
+    ls.deinit()
+    r
+}
+
+fn check_match_in(
+    bc: &mut BodyChecker,
+    a: &mut Ast,
+    e: NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+    ls: &mut MatchLists,
+) Abort!ExprId {
+    let espan = a.span(e) ?? return Err(Abort.Internal)
+    let m = match a.get(e) {
+        Some(n) => match n.kind {
+            Kind.Match(m) => m,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let match_span = kw_span(espan, 5)
+    var scrut = st.check_expr(bc, m.scrutinee, None)?
+    if not is_err(st.ety(bc, scrut)) and not is_never(st.ety(bc, scrut)) {
+        scrut = st.materialize(bc, scrut)?
+    }
+    // TEMP(8k): `vector_not_iterable(scrut, "match on", ...)` (T043) is item 4.
+    let sty = st.ety(bc, scrut)
+    if is_err(sty) or is_never(sty) {
+        for arm in a.list(m.arms) {
+            let (pat, body) = arm_parts(a, arm)?
+            let saved = st.scope_mark(bc)
+            pattern.bind_error_names(bc, a, pat)?
+            // Against the expected type: `Ok(v)` arms report no T018.
+            let _ = check_arm_body(bc, body, expected, None)?
+            st.scope_restore(bc, saved)
+        }
+        if is_never(sty) { return Ok(scrut) }  // the scrutinee diverges, so does the match (D-063)
+        return st.err_expr(bc, espan)
+    }
+    var mode = Mode.Value
+    var matched = scrut
+    var mty = sty
+    match bc.ts.kind(mty) {
+        Ty.Ref(_) => {
+            // Matching through a reference binds references (D-069).
+            var mut_ = true
+            var cur = scrut
+            loop {
+                let p = match bc.ts.kind(st.ety(bc, cur)) {
+                    Ty.Ref(p) => p,
+                    _ => break,
+                }
+                if not p.mut_ { mut_ = false }
+                let csp = st.espan(bc, cur)
+                cur = st
+                    .hm(bc)
+                    .add_expr(p.to, csp, hir.HExprKind.Deref(hir.HDeref {
+                        base: cur,
+                        raw_owned: false
+                    }))?
+            }
+            // TEMP(8k): T006 "cannot match mutably through" needs 8l's `unique_reason`.
+            matched = cur
+            mty = st.ety(bc, cur)
+            mode = if mut_ { Mode.Mut } else { Mode.Ref }
+        },
+        _ => {},
+    }
+    let target_k = target_enum_value(bc, scrut)
+    var arm_ids = List(NodeId).init(bc.alloc)
+    let copied = types.oom(arm_ids.extend_from_slice(a.list(m.arms)))
+    let r = match copied {
+        Ok(_) => match_arms(
+            bc,
+            a,
+            arm_ids.as_slice(),
+            expected,
+            alt_opt,
+            test_result,
+            ls,
+            mty,
+            mode,
+            target_k,
+        ),
+        Err(e) => Err(e),
+    }
+    arm_ids.deinit()
+    let (found, arm_err) = r?
+    finish_match(
+        bc,
+        espan,
+        match_span,
+        scrut,
+        matched,
+        mty,
+        mode,
+        target_k,
+        found,
+        arm_err,
+        expected,
+        alt_opt,
+        test_result,
+        ls,
+    )
+}
+
+fn match_arms(
+    bc: &mut BodyChecker,
+    a: &mut Ast,
+    arm_ids: []NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+    ls: &mut MatchLists,
+    mty: TypeId,
+    mode: Mode,
+    target_k: i64,
+) Abort!(?TypeId, bool) {
+    var found: ?TypeId = None
+    var arm_err = false
+    for arm in arm_ids {
+        let (pat, body_node) = arm_parts(a, arm)?
+        let arm_span = a.span(arm) ?? return Err(Abort.Internal)
+        let pat_span = a.span(pat) ?? return Err(Abort.Internal)
+        let saved_scope = st.scope_mark(bc)
+        ls.alts.clear()
+        ls.hpats.clear()
+        pattern_or.expand_or(a, pat, pattern_or.MAX_ALTERNATIVES, &mut ls.alts, bc.alloc)?
+        if ls.alts.len() > pattern_or.MAX_ALTERNATIVES {
+            say(bc, "this pattern has more than ")?
+            st.say_u64(bc, pattern_or.MAX_ALTERNATIVES as u64)?
+            say(bc, " alternatives")?
+            let msg = take(bc)?
+            let l = st.dsm(bc).text("too many `|` alternatives")?
+            st.error(bc, "T015", msg, pat_span, l, None)?
+            pattern.bind_error_names(bc, a, pat)?
+            let w = st.wild(bc, pat_span, ERR)?
+            types.oom(ls.hpats.push(w))?
+        } else {
+            var reuse: ?EntryRange = None
+            var i: usize = 0
+            while i < ls.alts.len() {
+                let alt = *(ls.alts.get(i) ?? return Err(Abort.Internal))
+                let saved = pattern.begin_pattern(bc, reuse)?
+                let hp = pattern.check_pat(bc, a, alt, mty, mode)?
+                let bound = pattern.end_pattern(bc, saved)?
+                match reuse {
+                    None => { reuse = Some(bound) },
+                    Some(r) => missing_names(bc, a, r, bound, alt)?,
+                }
+                types.oom(ls.hpats.push(hp))?
+                i = i +% 1
+            }
+        }
+        let dead_arm = target_k >= 0 and not arm_matches(&bc.h, ls.hpats.as_slice(), target_k)
+        if dead_arm { st.add_dead_foreign(bc, 1) }
+        var body: ExprId = 0
+        match test_result {
+            Some(tr) => { body = st.test_value(bc, body_node, tr)? },
+            None => if expected.is_none() and found.is_none() and not arm_err {
+                body = st.check_expr(bc, body_node, None)?
+                body = st.use_value(bc, body)?
+                let bt = st.ety(bc, body)
+                if is_comptime_int(bt) or is_comptime_float(bt) or is_null(bt) {
+                    types.oom(
+                        ls.pending.push(u32.try_from(ls.arms.len()) ?? return Err(Abort.Internal)),
+                    )?
+                } else if not is_never(bt) and not is_err(bt) {
+                    found = Some(bt)
+                } else if is_err(bt) {
+                    arm_err = true
+                }
+            } else {
+                var target = expected
+                match (target, found) {
+                    (None, Some(f)) => if not is_void(f) { target = Some(f) },
+                    _ => {},
+                }
+                if target.is_none() and arm_err { target = Some(ERR) }  // no T018 cascade (D-279)
+                body = check_arm_body(bc, body_node, target, alt_opt)?
+                let bt = st.ety(bc, body)
+                match (expected, found) {
+                    (None, Some(f)) => if is_void(f) and
+                        not (is_void(bt) or is_never(bt) or is_err(bt)) {
+                        say(bc, "`match` arms have incompatible types: `void` and `")?
+                        st.say_ty(bc, bt)?
+                        say(bc, "`")?
+                        let msg = take(bc)?
+                        let l = st.dsm(bc).text("expected `void`")?
+                        let bsp = st.espan(bc, body)
+                        st.error(bc, "T001", msg, bsp, l, None)?
+                    },
+                    _ => {},
+                }
+            },
+        }
+        if dead_arm { st.add_dead_foreign(bc, -1) }
+        st.scope_restore(bc, saved_scope)
+        let run = st.hm(bc).run(ls.hpats.as_slice())?
+        types.oom(ls.arms.push(hir.HMatchArm { pats: run, body: body, span: arm_span }))?
+        let n = u32.try_from(ls.hpats.len()) ?? return Err(Abort.Internal)
+        types.oom(ls.arm_lens.push(n))?
+        types.oom(ls.arm_pats.extend_from_slice(ls.hpats.as_slice()))?
+        types.oom(ls.alts_all.extend_from_slice(ls.hpats.as_slice()))?
+        types.oom(ls.pat_spans.push(pat_span))?
+    }
+    Ok((found, arm_err))
+}
+
+fn finish_match(
+    bc: &mut BodyChecker,
+    espan: Span,
+    match_span: Span,
+    scrut: ExprId,
+    matched: ExprId,
+    mty: TypeId,
+    mode: Mode,
+    target_k: i64,
+    found0: ?TypeId,
+    arm_err: bool,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+    ls: &mut MatchLists,
+) Abort!ExprId {
+    var found = found0
+    if ls.pending.len() > 0 {
+        if found.is_none() {
+            let first = *(ls.pending.get(0) ?? return Err(Abort.Internal))
+            let b0 = (ls.arms.get(first as usize) ?? return Err(Abort.Internal)).body
+            let mb = st.materialize(bc, b0)?
+            found = Some(st.ety(bc, mb))
+        }
+        let f = found ?? ERR
+        if not is_err(f) {
+            for idx in ls.pending.as_slice() {
+                let b = (ls.arms.get(idx as usize) ?? return Err(Abort.Internal)).body
+                let nb = st.coerce(bc, b, f)?
+                match ls.arms.get_mut(idx as usize) {
+                    Some(x) => { x.body = nb },
+                    None => {},
+                }
+            }
+        }
+    }
+    var ty = types.NEVER
+    var all_never = true
+    for arm in ls.arms.as_slice() {
+        if not is_never(st.ety(bc, arm.body)) { all_never = false }
+    }
+    let tr_set = test_result.is_some() and not all_never
+    let ex_set = expected.is_some() and not all_never
+    if tr_set {
+        ty = test_result ?? ERR
+    } else if ex_set {
+        ty = expected ?? ERR
+        match alt_opt {
+            Some(ao) => {
+                var any = false
+                for arm in ls.arms.as_slice() {
+                    if st.ety(bc, arm.body) == ao { any = true }
+                }
+                if any {
+                    var i: usize = 0
+                    while i < ls.arms.len() {
+                        let b = (ls.arms.get(i) ?? return Err(Abort.Internal)).body
+                        let nb = st.alt_some(bc, b, ao)?
+                        match ls.arms.get_mut(i) {
+                            Some(x) => { x.body = nb },
+                            None => {},
+                        }
+                        i = i +% 1
+                    }
+                    ty = ao
+                }
+            },
+            None => {},
+        }
+    } else {
+        match found {
+            Some(f) => { ty = f },
+            None => if arm_err { ty = ERR },  // no cascade from an arm whose type is unknown
+        }
+    }
+    check_exhaustive(
+        bc,
+        ls.arm_pats.as_slice(),
+        ls.arm_lens.as_slice(),
+        ls.pat_spans.as_slice(),
+        mty,
+        match_span,
+    )?
+    match mode {
+        Mode.Value => if hir.is_place(&bc.h, scrut) and not st.is_copyable(bc, mty) {
+            var moves = false
+            for p in ls.alts_all.as_slice() {
+                match bc.h.pat(p) {
+                    Some(x) => match x.kind {
+                        HPatKind.Wild => {},
+                        _ => { moves = true },
+                    },
+                    None => {},
+                }
+            }
+            if moves { st.check_move_out(bc, scrut)? }
+        },
+        _ => {},
+    }
+    let ref_mode: []u8 = match mode {
+        Mode.Value => "",
+        Mode.Ref => "ref",
+        Mode.Mut => "mut",
+    }
+    if target_k >= 0 and not is_err(ty) {
+        var i: u32 = 0
+        while (i as usize) < ls.arms.len() {
+            let arm = *(ls.arms.get(i as usize) ?? return Err(Abort.Internal))
+            if arm_matches(&bc.h, bc.h.ids_of(arm.pats), target_k) {
+                // Only the arm this target takes exists (D-325).
+                let is_block = match bc.h.expr(arm.body) {
+                    Some(x) => match x.kind {
+                        hir.HExprKind.Block(_) => x.ty == ty,
+                        _ => false,
+                    },
+                    None => false,
+                }
+                if is_block { return Ok(arm.body) }
+                let none: [0]u32 = []
+                let empty = st.hm(bc).run(&none)?
+                let blk = hir.HBlock {
+                    stmts: empty,
+                    tail: Some(arm.body),
+                    end_span: espan,
+                    is_unsafe: false,
+                    macro_origin: None
+                }
+                return st.hm(bc).add_expr(ty, espan, hir.HExprKind.Block(blk))
+            }
+            i = i +% 1
+        }
+    }
+    let rm = st.dsm(bc).text(ref_mode)?
+    let arms_run = arm_run(bc, ls)?
+    let hm = hir.HMatch { scrutinee: matched, arms: arms_run, match_span: match_span, ref_mode: rm }
+    st.hm(bc).add_expr(ty, espan, hir.HExprKind.Match(hm))
+}
+
+fn arm_run(bc: &mut BodyChecker, ls: &mut MatchLists) Abort!hir.IdRun {
+    var ids = List(u32).init(bc.alloc)
+    var r: Abort!void = Ok({})
+    for arm in ls.arms.as_slice() {
+        match st.hm(bc).add_arm(arm) {
+            Ok(id) => { r = types.oom(ids.push(id)) },
+            Err(e) => { r = Err(e) },
+        }
+        if r.is_err() { break }
+    }
+    let out = if r.is_ok() { st.hm(bc).run(ids.as_slice()) } else { Err(Abort.Internal) }
+    ids.deinit()
+    r?
+    out
+}
+
+fn arm_parts(a: &Ast, arm: NodeId) Abort!(NodeId, NodeId) {
+    match a.get(arm) {
+        Some(n) => match n.kind {
+            Kind.MatchArm(x) => Ok((x.pattern, x.body)),
+            _ => Err(Abort.Internal),
+        },
+        None => Err(Abort.Internal),
+    }
+}
+
+// The names of the first alternative missing from `bound` (T016).
+fn missing_names(
+    bc: &mut BodyChecker,
+    a: &Ast,
+    reuse: EntryRange,
+    bound: EntryRange,
+    alt: NodeId,
+) Abort!void {
+    let asp = a.span(alt) ?? return Err(Abort.Internal)
+    var i = reuse.start
+    while i < reuse.start +% reuse.len {
+        let e = *(bc.pat_entries.get(i as usize) ?? return Err(Abort.Internal))
+        if not entry_in(bc, bound, e.name, e.hygiene) {
+            say(bc, "`")?
+            st.say_text(bc, e.name)?
+            say(bc, "` is not bound in this alternative")?
+            let msg = take(bc)?
+            say(bc, "`")?
+            st.say_text(bc, e.name)?
+            say(bc, "` missing")?
+            let l = take(bc)?
+            let h = st
+                .dsm(bc)
+                .text(
+                    "every alternative of a `|` pattern must bind the same names (decisions D-068)",
+                )?
+            st.error(bc, "T016", msg, asp, l, Some(h))?
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn entry_in(bc: &BodyChecker, r: EntryRange, name: Text, hyg: u32) bool {
+    var i = r.start
+    while i < r.start +% r.len {
+        match bc.pat_entries.get(i as usize) {
+            Some(x) => if x.hygiene == hyg and bc.diags.text_eq(x.name, name) { return true },
+            None => {},
+        }
+        i = i +% 1
+    }
+    false
+}
