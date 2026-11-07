@@ -3009,7 +3009,24 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   charmi.toml via `project.read_build_table`) is passed to
   `sema.check(..., leak_check)`, which bakes it into the `start_ok` call:
   after `Ok` the process allocator must have no live allocation, else
-  `error: N allocations (B bytes) still live at exit` and status 1.
+  `error: N allocations (B bytes) still live at exit` and status 1.  Phase
+  7h (D-519): sema also folds the typed intrinsic `heap.leak_checked` to
+  that setting (`True` or `"all"` is true), so std.heap's
+  `ProcessAllocator` compiles to the platform `malloc` path or to the
+  process Gpa, never both; the setting is already in the build-cache key.
+* **The platform allocator** (phase 7h, D-519, D-520): `heap.c_free(p, n)`
+  is a codegen call of `free_sized` or `free` (`ModuleGen.c_free_fn`, through
+  `declare_extern`, so it shares std's own `free` extern and cexport's
+  `@export("free")`), `heap.c_max_align()` a constant, both from
+  `cheaders.malloc_facts` (kind "malloc": <stdlib.h>'s declarations and
+  `_Alignof(max_align_t)` compiled to assembly, `MALLOC_PROBE`; cached like
+  the other facts, CACHE_VERSION 4; D013 when unknown).  `heap.tls_stripe`
+  is a thread-local word (`charmi:heap_stripe`) holding the thread's stripe
+  (1 + a round-robin index) for the counters and the Gpa's heaps.  Layout of
+  `heap.process_state` (16 KiB): std.llvm's words at 1008/1012, std.sys's
+  descriptor lock at 1020, the parking lot from 1024, the next stripe at
+  10176, 16 counter stripes of 64 bytes at 10240, the reported peak at
+  11264, the process Gpa from 11392.  `heap.c_state` is 4096 bytes.
 * **Tests.** `test "t" (env: Env, alloc: Allocator)`: `charmi:test_main`
   takes `(index, argc, argv, envp)`; `Checker.test_args` builds `from_os(..)`
   for an `Env` parameter and `heap.process()` for an `Allocator`
@@ -3529,7 +3546,7 @@ FFI lines, the group table, then the violations.
   `project.default_stdlib`, else `--stdlib DIR`).  Modules: `std.meta`
   (4e), `std.testing` (5a), `std.mem` (helpers, `Deinit` / `disposable` /
   `dispose`, `RawAllocator`, `Allocator`, `Box(T)`), `std.heap` (`page()`,
-  `Arena`, `FixedBuffer`, `Gpa`, the process Gpa) and `std.sys` (Linux
+  `Arena`, `FixedBuffer`, `Gpa`, the process allocator) and `std.sys` (Linux
   `mmap` / `munmap` / `getpagesize`, all `pub(package)`).  Phase 5f
   (D-255..D-260) adds `std.env` (`Env`, `Caps`, the start-up's `from_os`
   / `start_ok` / `start_err`), `std.io`'s concrete streams (`StdioToken`,
@@ -3773,7 +3790,8 @@ examples and std's tests for whoever has one.
   `syscall(SYS_futex, FUTEX_*_PRIVATE)` -- the only futex users
   (tests/unit/test_phase6d.py), and the three-state lock
   word `lock_word` / `try_lock_word` / `unlock_word` used by `Mutex`,
-  `Channel` and the process Gpa's lock (byte 1016 of `heap.process_state`).
+  `Channel` and the Gpa's per-heap locks (phase 7h; before, one process
+  Gpa lock at byte 1016 of `heap.process_state`).
   Phase 6h replaces the two bodies for macOS (D-356).
 * **Handles**: a `JoinHandle(R)` / `ScopedHandle(R)` is `{ tid, start: *mut
   Start, result: usize }` (the slot's address, D-360); `Start` (in the packet) holds the `run`

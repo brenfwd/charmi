@@ -510,10 +510,11 @@ def settle_target(path: str, opts: Options, diags: Diagnostics) -> bool:
 # The placeholder answers codegen gets after D013 (the compile fails).
 ERRNO_UNRESOLVED = "charmi.errno.unresolved"
 C_FACT_UNRESOLVED: dict[str, object] = {"errno": ERRNO_UNRESOLVED, "spawn_chdir": "charmi.spawn_chdir.unresolved",
-                                        "layout": {}}
+                                        "layout": {}, "malloc": {}}
 # What each fact is, for D013.
 C_FACT_WHAT = {"errno": "what `errno` is", "spawn_chdir": "which `posix_spawn_file_actions_addchdir` it has",
-               "layout": "the layout of `struct stat`"}
+               "layout": "the layout of `struct stat`",
+               "malloc": "its `free_sized` and `max_align_t` (<stdlib.h>)"}
 
 
 def c_fact_for(opts: Options, cg: "codegen.Options", diags: Diagnostics, kind: str) -> object:
@@ -539,6 +540,8 @@ def c_fact_for(opts: Options, cg: "codegen.Options", diags: Diagnostics, kind: s
         value, why = cheaders.errno_function(triple, linker_command(), libc, cache)
     elif kind == "spawn_chdir":
         value, why = cheaders.spawn_chdir_function(triple, linker_command(), libc, cache)
+    elif kind == "malloc":
+        value, why = cheaders.malloc_facts(triple, linker_command(), libc, cache)
     else:
         value, why = cheaders.c_layout(triple, linker_command(), libc, cache)
     if value:

@@ -1,0 +1,137 @@
+// Phase 7h (decisions D-519..D-521): the process allocator from 8 threads.
+// Each thread churns blocks of 16 B .. 1 MiB through `env.allocator()`
+// (alloc, `realloc`, free), fills every block with its own byte and checks
+// it before the block is resized or freed (a wrong byte: two threads got
+// overlapping memory).  Prints the bad bytes, the live allocations and
+// whether `env.alloc_stats()` adds up; tests/unit/test_phase7h.py builds
+// it in every allocator mode.
+import std.collections.List
+import std.io
+import std.mem.Allocator
+import std.str.fmt
+import std.thread
+
+fn next(s: u64) u64 {
+    var x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+fn draw(r: u64) usize {
+    let k = r % 100
+    if k < 70 { return (16 + (r >> 8) % 241) as usize }
+    if k < 95 { return (1024 + (r >> 8) % 1025) as usize }
+    (65536 + (r >> 8) % 983041) as usize
+}
+
+fn check(p: *mut u8, n: usize, v: u8) u64 {
+    var bad: u64 = 0
+    var i: usize = 0
+    while i < n {
+        if unsafe { p.add(i).read() } != v { bad = bad +% 1 }
+        i = i +% 61
+    }
+    if unsafe { p.add(n -% 1).read() } != v { bad = bad +% 1 }
+    bad
+}
+
+fn fill(p: *mut u8, n: usize, v: u8) void {
+    var i: usize = 0
+    while i < n {
+        unsafe { p.add(i).write(v) }
+        i = i +% 61
+    }
+    unsafe { p.add(n -% 1).write(v) }
+}
+
+fn work(alloc: Allocator, id: u64, iters: u64) u64 {
+    var ptrs: [16]?*mut u8 = [None] ** 16
+    var sizes: [16]usize = [0usize] ** 16
+    let v = id.truncate(u8) +% 1
+    var s: u64 = 0x9e3779b97f4a7c15 ^ (id +% 1)
+    var bad: u64 = 0
+    var i: u64 = 0
+    while i < iters {
+        s = next(s)
+        let k = (s % 16) as usize
+        let r = next(s ^ 0x5555)
+        match ptrs[k] {
+            None => {
+                let n = draw(r)
+                match alloc.alloc(u8, n) {
+                    Ok(p) => {
+                        fill(p, n, v)
+                        ptrs[k] = Some(p)
+                        sizes[k] = n
+                    },
+                    Err(_) => { bad = bad +% 1 },
+                }
+            },
+            Some(p) => {
+                bad = bad +% check(p, sizes[k], v)
+                if r % 2 == 0 {
+                    unsafe { alloc.free(u8, p, sizes[k]) }
+                    ptrs[k] = None
+                } else {
+                    let n = draw(next(r))
+                    match unsafe { alloc.realloc(u8, p, sizes[k], n) } {
+                        Ok(q) => {
+                            fill(q, n, v)
+                            ptrs[k] = Some(q)
+                            sizes[k] = n
+                        },
+                        Err(_) => { bad = bad +% 1 },
+                    }
+                }
+            },
+        }
+        i += 1
+    }
+    var j: usize = 0
+    while j < 16 {
+        match ptrs[j] {
+            Some(p) => {
+                bad = bad +% check(p, sizes[j], v)
+                unsafe { alloc.free(u8, p, sizes[j]) }
+            },
+            None => {},
+        }
+        j += 1
+    }
+    bad
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let alloc = env.allocator()
+    let before = env.alloc_stats()
+    var bad: u64 = 0
+    var s = thread.Scope.init(alloc)
+    var hs = List(thread.ScopedHandle(u64)).init(alloc)
+    var id: u64 = 0
+    while id < 8 {
+        let me = id
+        match s.spawn(256 * 1024, fn |alloc, me| () u64 { work(alloc, me, 3000) }) {
+            Ok(h) => match hs.try_push(h) {
+                Ok(_) => {},
+                Err((_, back)) => { bad = bad +% back.join() },
+            },
+            Err((_, f)) => { bad = bad +% f() },
+        }
+        id += 1
+    }
+    let he = for h in hs.drain() { bad = bad +% h.join() }
+    he.free_empty()
+    s.close()
+    let after = env.alloc_stats()
+    let counted = after.total_allocations -% before.total_allocations >= 8 * 1000 and
+        after.peak_bytes >= after.live_bytes and
+        after.peak_bytes > 0
+    fmt("bad {} live {} counted {}\n", bad, after.live_allocations, counted).write_to(w)?
+    env.finish()
+    Ok({})
+}

@@ -78,8 +78,12 @@ ERRNO_FN = cir.ExternFn(name="(the C library's errno function)", params=[], ret=
 SPAWN_CHDIR_STACK = 16384
 SPAWN_CHDIR_FN = cir.ExternFn(name="(the C library's addchdir file action)", params=[], ret=T.VOID,
                               stack_hint=SPAWN_CHDIR_STACK)
+# The C library's `free` / `free_sized` that `heap.c_free` calls (phase 7h,
+# D-519), with the `@stack_hint` of std's `malloc`.
+C_FREE_STACK = 4096
+C_FREE_FN = cir.ExternFn(name="(the C library's free)", params=[], ret=T.VOID, stack_hint=C_FREE_STACK)
 # The intrinsics that are calls of a C function, and that function.
-C_CALL_INTRINSICS = {"sys.errno_location": ERRNO_FN, "sys.spawn_addchdir": SPAWN_CHDIR_FN}
+C_CALL_INTRINSICS = {"sys.errno_location": ERRNO_FN, "sys.spawn_addchdir": SPAWN_CHDIR_FN, "heap.c_free": C_FREE_FN}
 # The main thread's stack bound without `--main-stack` (spec 5.5).
 DEFAULT_MAIN_STACK = 8 * 1024 * 1024
 # Added to each frame LLVM reports: the return address the call pushes

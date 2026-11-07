@@ -61,7 +61,7 @@ STD_DECLARED = {
     "std/json/write.charmi": ["ListWriter = @satisfies(io.Writer) linear struct"],
     "std/heap.charmi": ["PageAllocator = @satisfies(mem.RawAllocator)", "Arena = @satisfies(mem.RawAllocator)",
                         "FixedBuffer = @satisfies(mem.RawAllocator)", "Gpa = @satisfies(mem.RawAllocator)",
-                        "ProcessGpa = @satisfies(mem.RawAllocator)"],
+                        "ProcessAllocator = @satisfies(mem.RawAllocator)"],
     "std/str.charmi": ["Str = @satisfies(Format, collections.Hashable, collections.Ordered)",
                        "String = @send(true) @sync(true) "
                        "@satisfies(Format, collections.Hashable, collections.Ordered, mem.Deinit)",

@@ -87,7 +87,17 @@ __attribute__((used)) const unsigned long long charmi_c_layout[] = {
     sizeof(pthread_mutex_t), sizeof(pthread_cond_t),
 };
 """
-CACHE_VERSION = "3"  # 3: glibc targets take the _np name only (D-517)
+# The malloc probe (phase 7h, decisions D-519): <stdlib.h>'s declarations
+# (`free_sized`, C23) and `_Alignof(max_align_t)`, compiled like the layout
+# probe.
+MALLOC_NAME = "charmi_c_malloc"
+MALLOC_PROBE = """#define _GNU_SOURCE 1
+#include <stddef.h>
+#include <stdlib.h>
+__attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t), 1 };
+"""
+FREE_SIZED = "free_sized"  # C23; glibc 2.43
+CACHE_VERSION = "4"  # 3: glibc targets take the _np name only (D-517); 4: the malloc fact (D-519)
 TIMEOUT = 60  # seconds for one preprocessor run
 
 # zig's target names for the triples charmi0 builds (the fallback).
@@ -204,6 +214,21 @@ def declared_functions(text: str) -> set[str]:
     return out
 
 
+def malloc_of(text: str, asm: str) -> tuple[dict[str, object], str]:
+    """The malloc fact from the preprocessed and compiled ``MALLOC_PROBE``:
+    {"free": "free_sized" when <stdlib.h> declares it, else "free";
+    "max_align": `_Alignof(max_align_t)`}, or ({}, why)."""
+    if "malloc" not in declared_functions(text):
+        return {}, "the target's <stdlib.h> does not declare `malloc`"
+    vals, why = layout_of_asm(asm, MALLOC_NAME, ("max_align", "one"))
+    if why != "":
+        return {}, why
+    a = vals["max_align"]
+    if a < 8 or a & (a - 1) != 0:
+        return {}, f"`_Alignof(max_align_t)` is {a}, not a power of two of at least 8"
+    return {"free": FREE_SIZED if FREE_SIZED in declared_functions(text) else "free", "max_align": a}, ""
+
+
 def foreign_headers(text: str, triple: str) -> str:
     """Why the preprocessed ``text`` cannot be the headers of ``triple``'s C
     library ("" when it can): a Linux target whose headers come from a
@@ -241,21 +266,23 @@ def spawn_chdir_of_text(text: str, triple: str = "") -> tuple[str, str]:
 _DATA = re.compile(r"^\s*\.(?:quad|xword|8byte|dword)\s+(\d+)\s*(?:[#;@/].*)?$")
 
 
-def layout_of_asm(text: str) -> tuple[dict[str, int], str]:
+def layout_of_asm(text: str, name: str = LAYOUT_NAME,
+                  fields: tuple[str, ...] = LAYOUT_FIELDS) -> tuple[dict[str, int], str]:
     """The values of ``LAYOUT_PROBE``'s array from the compiler's assembly
     (the label ``charmi_c_layout:`` or ``_charmi_c_layout:``, then one
-    ``.quad`` / ``.xword`` / ``.8byte`` per value), or ({}, why)."""
+    ``.quad`` / ``.xword`` / ``.8byte`` per value), or ({}, why).  ``name``
+    and ``fields``: another probe's array (``MALLOC_PROBE``)."""
     lines = text.splitlines()
     at = -1
     for k, ln in enumerate(lines):
-        if re.match(r"^_?" + LAYOUT_NAME + r":", ln.strip()):
+        if re.match(r"^_?" + name + r":", ln.strip()):
             at = k
             break
     if at < 0:
-        return {}, "the compiler's assembly has no `" + LAYOUT_NAME + "` array"
+        return {}, "the compiler's assembly has no `" + name + "` array"
     vals: list[int] = []
     for ln in lines[at + 1:]:
-        if len(vals) == len(LAYOUT_FIELDS):
+        if len(vals) == len(fields):
             break
         st = ln.strip()
         if st == "" or st.startswith(("#", "//", ";", "@")) or (st.startswith(".") and _DATA.match(ln) is None
@@ -265,9 +292,9 @@ def layout_of_asm(text: str) -> tuple[dict[str, int], str]:
         if m is None:
             break
         vals.append(int(m.group(1)))
-    if len(vals) != len(LAYOUT_FIELDS):
-        return {}, f"read {len(vals)} of the {len(LAYOUT_FIELDS)} values of `{LAYOUT_NAME}` from the assembly"
-    return dict(zip(LAYOUT_FIELDS, vals)), ""
+    if len(vals) != len(fields):
+        return {}, f"read {len(vals)} of the {len(fields)} values of `{name}` from the assembly"
+    return dict(zip(fields, vals)), ""
 
 
 # What std assumes of the layout (std/sys.charmi's `stat_raw` buffer, its
@@ -480,7 +507,7 @@ def answer(kind: str, triple: str, cc: list[str], libc_dir: str, cache_dir: str)
     whys: list[str] = []
     result: tuple[object, str] = (None, "")
     cmds = preprocessor_commands(triple, cc, libc_dir)
-    probe = {"errno": PROBE, "spawn_chdir": SPAWN_PROBE, "layout": LAYOUT_PROBE}[kind]
+    probe = {"errno": PROBE, "spawn_chdir": SPAWN_PROBE, "layout": LAYOUT_PROBE, "malloc": MALLOC_PROBE}[kind]
     for cmd in cmds:
         path = cache_path(cache_dir, triple, cmd, kind) if cache_dir != "" else ""
         if path != "":
@@ -499,6 +526,10 @@ def answer(kind: str, triple: str, cc: list[str], libc_dir: str, cache_dir: str)
             value, why = errno_function_of_text(text)
         elif kind == "spawn_chdir":
             value, why = spawn_chdir_of_text(text, triple if libc_dir == "" else "")
+        elif kind == "malloc":
+            asm, why = compiled_asm(cmd, probe)
+            if why == "":
+                value, why = malloc_of(text, asm)
         else:
             asm, why = compiled_asm(cmd, probe)
             if why == "":
@@ -544,6 +575,16 @@ def c_layout(triple: str, cc: list[str], libc_dir: str = "", cache_dir: str = ""
         problem = layout_problem(d)
         return (d, "") if problem == "" else ({}, problem)
     return {}, why
+
+
+def malloc_facts(triple: str, cc: list[str], libc_dir: str = "", cache_dir: str = "") -> tuple[dict[str, object], str]:
+    """The target's C allocator facts (``malloc_of``) and "", or {} and why
+    (phase 7h, decisions D-519)."""
+    value, why = answer("malloc", triple, cc, libc_dir, cache_dir)
+    if isinstance(value, dict) and value.get("free") in ("free", FREE_SIZED) and isinstance(
+            value.get("max_align"), int):
+        return value, ""
+    return {}, why or "the malloc fact is malformed"
 
 
 def clear_memo() -> None:

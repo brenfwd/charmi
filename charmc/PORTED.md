@@ -11,4 +11,4 @@ slice ports: tests/charmc/port_map.txt.
 
 | module | slice | port-from commit | git blob | charmc files |
 |---|---|---|---|---|
-| __main__ | 8b | d0bc540 | ca225173b99dc73e6ab729020f6090aa778c1542 | charmc/src/main.charmi, charmc/src/cli.charmi, charmc/src/usage.charmi, charmc/src/driver.charmi, charmc/src/diag.charmi, charmc/src/sys.charmi |
+| __main__ | 8b | 7h | 5298dd342e1e2a3f5b201e54ed4e802b34eb77b4 | charmc/src/main.charmi, charmc/src/cli.charmi, charmc/src/usage.charmi, charmc/src/driver.charmi, charmc/src/diag.charmi, charmc/src/sys.charmi |

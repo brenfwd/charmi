@@ -24,8 +24,8 @@ accessors all take `&Self`, so their results live side by side:
 | `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom; phase 6f) |
 | `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)` |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
-| `env.allocator()` | the process allocator, a `mem.Allocator` |
-| `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released) |
+| `env.allocator()` | the process allocator, a `mem.Allocator`: the platform's `malloc`, or std's correctness allocator (the process `Gpa`) under `--leak-check` |
+| `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
 | `env.c_alloc_stats()` | the same for the allocator `--c-malloc=charmi` gives C code (`malloc` from LLVM-libc and the C libraries of a static build); all zero in any other build |
 | `env.caps()` | a `Caps` struct holding every capability, for one helper argument |
 | `env.finish()` | consumes the `Env`; no I/O |
@@ -37,6 +37,25 @@ L008 -- also a container that stores `env.allocator()`.  `main` returning
 `charmi0 build --leak-check` (or `[build] leak_check = true` in
 charmi.toml) makes the program fail at exit when allocations are still
 live.
+
+**Which allocator** (phase 7h, decisions D-519..D-523).  By default
+`env.allocator()` is the platform's C allocator -- Scudo in a static build,
+glibc's or macOS's `malloc` in a dynamic one -- the fast choice for
+programs.  `--leak-check` swaps in std's *correctness allocator* (the same
+`heap.Gpa` you can make yourself), which is slower but checks: exact leak
+counts, a double or foreign free counted in `alloc_stats().bad_frees` (and
+ignored), freed blocks overwritten with `0xdd`.  Use it in tests and CI:
+
+```
+$ charmi0 run app.charmi                 # platform malloc
+$ charmi0 run --leak-check app.charmi    # correctness allocator
+error: 1 allocations (40 bytes) still live at exit
+```
+
+`env.alloc_stats()` works in both modes: `live_allocations` and
+`live_bytes` are exact whenever no other thread is allocating;
+`peak_bytes` is exact for single-threaded allocation, a lower bound
+otherwise.  `charmi0 test`'s per-test leak check uses the same counts.
 
 ## Owning values and `?`: `errdefer`
 
@@ -272,8 +291,9 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
 parking lot of POSIX mutexes and condition variables (no raw system call,
 decisions D-458), on macOS its address waits;
-the process allocator behind `env.allocator()` is guarded by a lock, so
-every thread may allocate from it.  See examples/37_threads.charmi and
+the process allocator behind `env.allocator()` is thread-safe (the
+platform's `malloc`, or under `--leak-check` a Gpa with one heap and lock
+per thread, up to 16), so every thread may allocate from it.  See examples/37_threads.charmi and
 examples/38_sync_channel.charmi.
 
 ## Fibers (phase 6i)
@@ -595,8 +615,9 @@ limit is exact everywhere.  So files, pipes, sockets,
 
 ### C's `malloc` in static builds (phase 7g, decisions D-507..D-513)
 
-Charmi code never calls the C library's `malloc`: std's allocators map pages
-themselves (`heap.page()`, the process Gpa behind `env.allocator()`).  C code does:
+Since phase 7h `env.allocator()` itself is the C library's `malloc` (unless
+`--leak-check`), so it is served by whatever `--c-malloc` chooses; `heap.page()`,
+`Arena`, `FixedBuffer` and explicit `Gpa`s map pages themselves.  C code calls it too:
 LLVM-libc's own internals (stdio's buffers, `opendir`, `strdup`, `getaddrinfo`,
 `posix_spawn` file actions, `atexit`, the scanf and asprintf families) and every C
 library linked in (`libcrypto` for `std.crypto`, `@link`, `--link-arg` objects,
@@ -611,11 +632,15 @@ bindgen'd libraries).  `--c-malloc` chooses what serves them:
   free_aligned_sized`, and `mallopt` (0), `mallinfo` / `mallinfo2` (zero), `malloc_info` /
   `malloc_iterate` (-1), `malloc_disable` / `malloc_enable` (hold / release the lock) and
   Scudo's `malloc_set_*` (no-ops) -- so the linker never takes Scudo (a static hello is
-  75 KB instead of 785 KB).  The blocks come from std.heap.cmalloc: std.heap's Gpa (16 B..2
-  KiB classes in 64 KiB slabs, larger or over-aligned blocks mapped alone, a 64-byte
-  header with a magic) over its own zero-initialised state, so C blocks are counted apart
-  (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  Static builds
-  only: a dynamic build keeps the platform's `malloc`, and `charmi` there is D014.
+  75 KB instead of 785 KB).  The blocks come from std.heap.cmalloc: std's correctness
+  allocator, the Gpa (16 B..32 KiB classes in slabs, larger or over-aligned blocks mapped
+  alone with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
+  poisoned) over its own zero-initialised state, so C blocks are counted apart
+  (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  It is a
+  debugging mode (D-523): Scudo stays the default.  Without `--leak-check`, Charmi's own
+  `env.allocator()` blocks go through `malloc` too and so land here as well (counted
+  in `c_alloc_stats()`).  Static builds only: a dynamic build keeps the platform's
+  `malloc`, and `charmi` there is D014.
 
 What the functions do (as Scudo, except where marked):
 
@@ -634,20 +659,22 @@ What the functions do (as Scudo, except where marked):
 | `free(NULL)` | nothing |
 | `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read) |
 
-**Threads.** Every call takes one lock (a futex word in the state; a waiter parks
+**Threads.** Every call takes the lock of one of 16 heaps (a thread's own, chosen round
+robin at its first call; a block is freed into the heap it came from; a waiter parks
 through std.sys's parking lot, `pthread_mutex` / `pthread_cond`, which allocate
 nothing), so calls from any thread -- C's own, OpenSSL's, LLVM-libc's TSS destructors
 at thread exit -- are safe, and the first call from any thread at any time works (no
 set-up).  An exported entry needs at most 7.7 KB of stack (the compiler's bound).
-Under contention the single lock is much slower than Scudo's per-thread caches (about
-50 times on the 8-thread mixed stress test; docs/backlog.md).  **Not
+Under contention it is still slower than Scudo's per-thread caches: 0.8 s against
+0.07 s on the 8-thread mixed stress test (2.8 s with 7g's single lock; D-522,
+docs/backlog.md), mostly the mappings of blocks above 32 KiB.  **Not
 async-signal-safe**: a signal handler that calls `malloc` while the interrupted code
 holds the lock deadlocks (true of `malloc` in every C library).  **fork**: no atfork
 handler; a child of a multi-threaded process that calls `malloc` before `exec` can
 deadlock (call `malloc_disable()` before and `malloc_enable()` after the `fork`, in
 both processes).
 
-**Leaks.** `--leak-check` checks the process Gpa only; `--leak-check=all` (`[build]
+**Leaks.** `--leak-check` checks the process allocator (then the correctness allocator) only; `--leak-check=all` (`[build]
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)
 still live at exit` when C blocks are live once `main` returned.  C libraries keep
 process-lifetime state on purpose: OpenSSL's tables are live at that point (7,353

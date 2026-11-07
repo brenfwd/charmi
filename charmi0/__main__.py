@@ -114,9 +114,12 @@ commands:
       (e.g. 8M, 512K, 65536) is the main thread's stack the stack bound
       (P007) is checked against (default: charmi.toml's [package]
       main-stack, else 8M); --leak-check (also `[build] leak_check = true`
-      in charmi.toml) makes a `main(env: Env)` program check, once `main`
-      returned `Ok`, that the process allocator has no live allocation
-      (else `error: N allocations (B bytes) still live at exit`, status 1);
+      in charmi.toml) makes the process allocator std's correctness
+      allocator (the Gpa: exact leak counts, double frees counted, freed
+      blocks poisoned; the platform's malloc otherwise) and a `main(env:
+      Env)` program check, once `main` returned `Ok`, that it has no live
+      allocation (else `error: N allocations (B bytes) still live at
+      exit`, status 1);
       --leak-check=all (also `[build] leak_check = "all"`) also checks the C
       allocator of --c-malloc=charmi (`error: N C allocations ...`)
   run [FILE...] [build options] [-- program args]

@@ -104,13 +104,14 @@ from .diagnostics import CodegenError, Span
 # without importing this module (phase 5i, D-285).
 
 
-# The size of ``heap.process_state``'s global (phase 5b): room for std's
-# process Gpa state (std/heap.charmi checks it fits, `ProcessState`), from
-# byte 1024 std.sys.park's buckets (D-458).
+# The size of ``heap.process_state``'s global (phase 5b): std.llvm's and
+# std.sys's lock words below 1024, std.sys.park's buckets from byte 1024
+# (D-458), the process allocator's counters and the process Gpa's state
+# from byte 10240 (phase 7h, D-520, D-521; std/heap.charmi checks it fits).
 PROCESS_STATE_SIZE = 16384
 # The size of ``heap.c_state``'s global (phase 7g, D-509): std.heap.cmalloc's
-# Gpa state and, at byte 1016, its lock.
-C_STATE_SIZE = 1024
+# Gpa state (phase 7h: 16 striped heaps, one lock each, D-521).
+C_STATE_SIZE = 4096
 
 # The words of ``sys.c_layout`` (decisions D-458), in order: std/sys.charmi
 # reads them by index.
@@ -342,7 +343,8 @@ class Options:
         # ``cheaders``), asked for when the program uses the intrinsic that
         # needs one: "errno" (the errno-address function's name),
         # "spawn_chdir" (the `addchdir` file action's name), "layout"
-        # (``cheaders.LAYOUT_FIELDS``).  The driver's resolver reports D013
+        # (``cheaders.LAYOUT_FIELDS``), "malloc" (``cheaders.malloc_of``,
+        # phase 7h).  The driver's resolver reports D013
         # itself; this default asks `cheaders` with the link's C compiler
         # and no cache.
         self.c_fact: Callable[[str], object] = self.default_c_fact
@@ -355,6 +357,8 @@ class Options:
             value, why = cheaders.errno_function(triple, cc)
         elif kind == "spawn_chdir":
             value, why = cheaders.spawn_chdir_function(triple, cc)
+        elif kind == "malloc":
+            value, why = cheaders.malloc_facts(triple, cc)
         else:
             value, why = cheaders.c_layout(triple, cc)
         if not value:
@@ -686,6 +690,7 @@ class ModuleGen:
         self.externs_by_name: dict[str, ir.Function] = {}
         # C name -> the first declaration with that name (D-030, D-089).
         self.extern_decls_by_name: dict[str, cir.ExternFn] = {}
+        self.c_free_cache: dict[str, ir.Function] = {}  # ``c_free_fn`` (phase 7h)
         # `@export("sym")` functions by symbol: an extern of the same name
         # calls the export (only std.heap.cexport's may share one, phase 7g,
         # D-510).
@@ -1338,6 +1343,13 @@ class ModuleGen:
         out.sort(key=lambda f: f.symbol)
         return out
 
+    def heap_stripe_slot(self) -> ir.GlobalVariable:
+        """``heap.tls_stripe``'s thread-local word (phase 7h, D-521)."""
+        gv = self.module.globals.get("charmi:heap_stripe")
+        if gv is None:
+            gv = self.thread_local_i64("charmi:heap_stripe")
+        return gv
+
     def fiber_slot(self) -> ir.GlobalVariable:
         """``fiber.tls_slot``'s thread-local word (phase 6i, D-391)."""
         if self.fiber_slot_global is None:
@@ -1379,6 +1391,26 @@ class ModuleGen:
         if isinstance(existing, ir.Function) and existing.function_type == fnty:
             return existing
         return b.bitcast(existing, ir.PointerType(fnty))
+
+    def c_free_fn(self) -> tuple[ir.Function, bool]:
+        """The C library's `free_sized` when the target's <stdlib.h> declares
+        it (and True), else its `free` (``heap.c_free``, phase 7h, D-519):
+        through ``declare_extern``, so std's own `free` externs and
+        `--c-malloc=charmi`'s `@export("free")` share the one function."""
+        d = self.opts.c_fact("malloc")
+        sized = isinstance(d, dict) and d.get("free") == "free_sized"
+        p8 = T.RawPtrType(T.U8, True)
+        if sized:
+            ext = cir.ExternFn(name="free_sized", params=[p8, T.USIZE], ret=T.VOID, stack_hint=4096)
+        else:
+            ext = cir.ExternFn(name="free", params=[p8], ret=T.VOID, stack_hint=4096)
+        key = ext.name
+        got = self.c_free_cache.get(key)
+        if got is None:
+            same = self.extern_decls_by_name.get(key)
+            got = self.declare_extern(same if same is not None else ext)
+            self.c_free_cache[key] = got
+        return got, sized
 
     def c_layout_global(self) -> ir.Value:
         """The private constant behind ``sys.c_layout`` (decisions D-458):
@@ -2911,6 +2943,9 @@ class FunctionGen:
         if name == "fiber.tls_slot":
             self.builder.store(self.m.fiber_slot(), self.place_address(dest))
             return
+        if name == "heap.tls_stripe":
+            self.builder.store(self.m.heap_stripe_slot(), self.place_address(dest))
+            return
         if name == "fiber.switch":
             self.fiber_switch(rv)
             return
@@ -2926,6 +2961,19 @@ class FunctionGen:
             return
         if name == "sys.c_layout":
             self.builder.store(self.m.c_layout_global(), self.place_address(dest))
+            return
+        if name == "heap.c_free":
+            # Phase 7h (D-519): `free_sized(p, size)` when the target's
+            # <stdlib.h> declares it, else `free(p)`.
+            p = self.operand(rv.args[0])
+            n = self.operand(rv.args[1])
+            fn, sized = self.m.c_free_fn()
+            self.builder.call(fn, [p, n] if sized else [p])
+            return
+        if name == "heap.c_max_align":
+            d = self.m.opts.c_fact("malloc")
+            a = int(d["max_align"]) if isinstance(d, dict) and "max_align" in d else 16
+            self.builder.store(ir.Constant(I64, a), self.place_address(dest))
             return
         if name == "thread.set_stack_low":
             # std.thread's trampoline (D-458): the thread's stack is exactly
