@@ -1,0 +1,405 @@
+// diag: coded diagnostics and the text pool (phase 8b's subset of
+// charmi0/diagnostics.py; 8d ports the rest -- spans, excerpts, labels).
+//
+// Conventions (charmc/CONVENTIONS.md): every string a compile makes lives in
+// one `Pool` (a byte arena addressed by `Text` ids, never by a reference held
+// across a push); a stage that cannot go on returns `Abort`.  Only diagnostics
+// without a span exist in 8b (D001, I001, I002), so a render needs no source.
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.str.fmt_u64
+import std.testing
+
+/// Why a stage stopped (charmc/CONVENTIONS.md): the 50-error limit
+/// (`TooManyErrors`, charmi0's exception of that name), errors already
+/// reported (`CompileError`), a `@recursive` function out of stack
+/// (`StackExhausted`, reported as D003) or a bug or failure of charmc itself
+/// (`Internal`, reported as I001; out of memory is one).
+pub const Abort = enum { TooManyErrors, CompileError, StackExhausted, Internal }
+
+// from: diagnostics.MAX_ERRORS
+/// The errors after which a compile stops (spec 8.5).
+pub const MAX_ERRORS: u32 = 50
+
+/// A run of bytes of the `Pool`: `len` bytes from `start`.
+pub const Text = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The empty text.
+pub const EMPTY: Text = Text { start: 0, len: 0 }
+
+/// The bytes every compile's strings live in (charmc/CONVENTIONS.md: an
+/// arena with u32 ids).  Its allocator is the compile's `heap.Arena`.
+pub const Pool = linear struct {
+    pub alloc: Allocator,
+    bytes: List(u8),
+
+    pub fn init(alloc: Allocator) Pool { Pool { alloc: alloc, bytes: List(u8).init(alloc) } }
+
+    pub fn deinit(self: Self) void {
+        let Pool { alloc: _, bytes } = self
+        bytes.deinit()
+    }
+
+    /// Where the next pushed byte goes (`since(m)` is the text from there).
+    pub fn mark(self: &Self) u32 { u32.try_from(self.bytes.len()) ?? 0 }
+
+    /// The text from mark `m` to the end.
+    pub fn since(self: &Self, m: u32) Text {
+        let end = self.mark()
+        if end < m { return EMPTY }
+        Text { start: m, len: end - m }
+    }
+
+    /// Appends `s`; `Internal` when out of memory or past 4 GiB of text.
+    pub fn push(self: &mut Self, s: []u8) Abort!void {
+        if self.bytes.len() > 4294967295 or s.len > 4294967295 -% self.bytes.len() {
+            return Err(Abort.Internal)
+        }
+        match self.bytes.extend_from_slice(s) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Appends the decimal digits of `n`.
+    pub fn push_u64(self: &mut Self, n: u64) Abort!void {
+        var buf: [20]u8 = [0u8] ** 20
+        let d = fmt_u64(&mut buf, n)
+        self.push(d)
+    }
+
+    /// The bytes of `t` ("" for a text that is not in the pool).
+    pub fn get(self: &Self, t: Text) []u8 {
+        let a = t.start as usize
+        self.bytes.as_slice().slice(a, a + (t.len as usize)) ?? ""
+    }
+
+    /// `s` as a new text.
+    pub fn text(self: &mut Self, s: []u8) Abort!Text {
+        let m = self.mark()
+        self.push(s)?
+        Ok(self.since(m))
+    }
+}
+
+/// How a diagnostic renders: `error[CODE]`, `warning[CODE]` or `note`.
+pub const Severity = enum { Error, Warning, Note }
+
+/// The pipeline stages a diagnostic is tagged with (tests/charmc/stages.txt;
+/// charmi0's `phases` names).
+pub const STAGES: [19][]u8 = [
+    "cli",
+    "lex",
+    "parse_user",
+    "parse_std",
+    "project",
+    "resolve",
+    "sema",
+    "lower",
+    "linearity",
+    "borrow",
+    "comptime",
+    "macros",
+    "ranges",
+    "callgraph",
+    "cg_irbuild",
+    "cg_emit",
+    "stack",
+    "object",
+    "link",
+]
+
+/// The index of stage `name` in STAGES (0, `cli`, for an unknown one).
+pub fn stage_id(name: []u8) u8 {
+    var i: u8 = 0
+    for s in &STAGES {
+        if mem.eql(u8, s, name) { return i }
+        i = i +% 1
+    }
+    0
+}
+
+/// One diagnostic (charmi0's `Diagnostic` without spans): its notes are
+/// `notes_len` entries of `Diagnostics.notes` from `notes_start`.  It holds
+/// no reference (charmc/CONVENTIONS.md): the code is its four bytes, the
+/// texts are ids of the pool.
+pub const Diagnostic = struct {
+    pub code: [4]u8,
+    pub severity: Severity,
+    pub message: Text,
+    pub notes_start: u32,
+    pub notes_len: u32,
+    pub has_help: bool,
+    pub help: Text,
+    /// The pipeline stage that reported it (charmi0's `Diagnostic.stage`),
+    /// an index of STAGES.
+    pub stage: u8,
+}
+
+/// `code` (four bytes, `D001`) as a diagnostic's code.
+fn code_of(code: []u8) [4]u8 {
+    var c: [4]u8 = [0u8] ** 4
+    var i: usize = 0
+    for b in code {
+        if i < 4 { c[i] = b }
+        i = i +% 1
+    }
+    c
+}
+
+// port-partial: diagnostics.Diagnostics (8d)
+/// Every diagnostic of a compile, in report order, and the text pool.
+pub const Diagnostics = linear struct {
+    pub pool: Pool,
+    items: List(Diagnostic),
+    notes: List(Text),
+    errors: u32,
+    warnings: u32,
+    /// The stage diagnostics are tagged with (`phases.current()`).
+    stage: u8,
+
+    pub fn init(alloc: Allocator) Diagnostics {
+        Diagnostics {
+            pool: Pool.init(alloc),
+            items: List(Diagnostic).init(alloc),
+            notes: List(Text).init(alloc),
+            errors: 0,
+            warnings: 0,
+            stage: 0,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Diagnostics { pool, items, notes, errors: _, warnings: _, stage: _ } = self
+        items.deinit()
+        notes.deinit()
+        pool.deinit()
+    }
+
+    /// The allocator of the compile (the pool's).
+    pub fn alloc(self: &Self) Allocator { self.pool.alloc }
+
+    /// Tags the diagnostics reported from now on with `stage`.
+    pub fn set_stage(self: &mut Self, stage: []u8) void { self.stage = stage_id(stage) }
+
+    /// `Pool.mark` of the pool.
+    pub fn mark(self: &Self) u32 { self.pool.mark() }
+
+    /// `Pool.since` of the pool.
+    pub fn since(self: &Self, m: u32) Text { self.pool.since(m) }
+
+    /// `Pool.push` to the pool.
+    pub fn push(self: &mut Self, s: []u8) Abort!void { self.pool.push(s) }
+
+    /// `Pool.push_u64` to the pool.
+    pub fn push_u64(self: &mut Self, n: u64) Abort!void { self.pool.push_u64(n) }
+
+    /// `Pool.text` of the pool.
+    pub fn text(self: &mut Self, s: []u8) Abort!Text { self.pool.text(s) }
+
+    /// The bytes of a text of the pool.
+    pub fn get_text(self: &Self, t: Text) []u8 { self.pool.get(t) }
+
+    /// The errors reported so far.
+    pub fn error_count(self: &Self) u32 { self.errors }
+
+    /// True once an error was reported.
+    pub fn has_errors(self: &Self) bool { self.errors > 0 }
+
+    /// The number of diagnostics.
+    pub fn len(self: &Self) usize { self.items.len() }
+
+    /// Diagnostic `i`.
+    pub fn get(self: &Self, i: usize) ?&Diagnostic { self.items.get(i) }
+
+    // port-partial: diagnostics.Diagnostics.error (8d: spans, labels, notes)
+    /// Reports error `code` with `message`, an optional note and help (texts
+    /// of the pool; 8d adds spans, labels and several notes);
+    /// `TooManyErrors` once that makes MAX_ERRORS errors.
+    pub fn error(self: &mut Self, code: []u8, message: Text, note: ?Text, help: ?Text) Abort!void {
+        let start = u32.try_from(self.notes.len()) ?? return Err(Abort.Internal)
+        var count: u32 = 0
+        match note {
+            Some(n) => {
+                match self.notes.push(n) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                count = 1
+            },
+            None => {},
+        }
+        let d = Diagnostic {
+            code: code_of(code),
+            severity: Severity.Error,
+            message: message,
+            notes_start: start,
+            notes_len: count,
+            has_help: help.is_some(),
+            help: help ?? EMPTY,
+            stage: self.stage,
+        }
+        match self.items.push(d) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        self.errors = self.errors +% 1
+        if self.errors >= MAX_ERRORS { return Err(Abort.TooManyErrors) }
+        Ok({})
+    }
+
+    /// Note `k` of diagnostic `d`.
+    fn note_of(self: &Self, d: &Diagnostic, k: u32) Text {
+        let i = (d.notes_start as usize) + (k as usize)
+        match self.notes.get(i) {
+            Some(t) => *t,
+            None => EMPTY,
+        }
+    }
+
+    // port-partial: diagnostics.Diagnostics.render (8d: excerpts)
+    /// Renders every diagnostic (`short`: one line each, else rustc's
+    /// layout and the closing `error: aborting ...` line) to `out`.  A
+    /// diagnostic without a span sorts first, so report order is kept.
+    pub fn render(self: &Self, short: bool, out: &mut List(u8)) Abort!void {
+        var i: usize = 0
+        while i < self.items.len() {
+            let d = self.items.get(i) ?? break
+            if short {
+                add(out, "<unknown>:0:0: ")?
+                self.tag(d, out)?
+                add(out, ": ")?
+                add(out, self.pool.get(d.message))?
+                add(out, "\n")?
+            } else {
+                self.tag(d, out)?
+                add(out, ": ")?
+                add(out, self.pool.get(d.message))?
+                add(out, "\n")?
+                var k: u32 = 0
+                while k < d.notes_len {
+                    add(out, "  = note: ")?
+                    add(out, self.pool.get(self.note_of(d, k)))?
+                    add(out, "\n")?
+                    k = k +% 1
+                }
+                if d.has_help {
+                    add(out, "  = help: ")?
+                    add(out, self.pool.get(d.help))?
+                    add(out, "\n")?
+                }
+                add(out, "\n")?
+            }
+            i = i +% 1
+        }
+        if short or self.items.len() == 0 { return Ok({}) }
+        if self.errors > 0 {
+            add(out, "error: aborting due to ")?
+            add_u64(out, self.errors as u64)?
+            add(out, if self.errors == 1 { " previous error" } else { " previous errors" })?
+            if self.warnings > 0 {
+                add(out, "; ")?
+                self.warned(out)?
+            }
+            add(out, "\n")?
+        } else if self.warnings > 0 {
+            add(out, "warning: ")?
+            self.warned(out)?
+            add(out, "\n")?
+        }
+        Ok({})
+    }
+
+    fn warned(self: &Self, out: &mut List(u8)) Abort!void {
+        add_u64(out, self.warnings as u64)?
+        add(out, if self.warnings == 1 { " warning emitted" } else { " warnings emitted" })
+    }
+
+    fn tag(self: &Self, d: &Diagnostic, out: &mut List(u8)) Abort!void {
+        match d.severity {
+            Severity.Error => add(out, "error")?,
+            Severity.Warning => add(out, "warning")?,
+            Severity.Note => return add(out, "note"),
+        }
+        add(out, "[")?
+        add(out, &d.code)?
+        add(out, "]")
+    }
+
+    // port: __main__.exit_status
+    /// 2 after an internal error (I001, or I002: not ported yet), 1 after
+    /// other errors, else 0.
+    pub fn exit_status(self: &Self) u8 {
+        for d in self.items.iter() {
+            if mem.eql(u8, &d.code, "I001") or mem.eql(u8, &d.code, "I002") { return 2 }
+        }
+        if self.errors > 0 { return 1 }
+        0
+    }
+}
+
+/// Appends `s` to `out`; `Internal` when out of memory.
+pub fn add(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// Appends the decimal digits of `n` to `out`.
+pub fn add_u64(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    add(out, d)
+}
+
+test "an error renders in both formats" {
+    var ds = Diagnostics.init(heap.page())
+    errdefer ds.deinit()
+    let m = ds.text("cannot read input file `x`")?
+    ds.error("D001", m, None, None)?
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    ds.render(true, &mut out)?
+    let short = mem.eql(
+        u8,
+        out.as_slice(),
+        "<unknown>:0:0: error[D001]: cannot read input file `x`\n",
+    )
+    out.clear()
+    ds.render(false, &mut out)?
+    let human = mem.eql(
+        u8,
+        out.as_slice(),
+        "error[D001]: cannot read input file `x`\n\nerror: aborting due to 1 previous error\n",
+    )
+    let status = ds.exit_status()
+    out.deinit()
+    ds.deinit()
+    testing.expect(short and human and status == 1)?
+}
+
+test "the fiftieth error stops the compile" {
+    var ds = Diagnostics.init(heap.page())
+    var i: u32 = 0
+    var stopped = false
+    while i < 60 {
+        match ds.error("D001", EMPTY, None, None) {
+            Ok(_) => {},
+            Err(_) => {
+                stopped = true
+                break
+            },
+        }
+        i = i +% 1
+    }
+    let n = ds.error_count()
+    ds.deinit()
+    testing.expect(stopped and n == MAX_ERRORS)?
+}

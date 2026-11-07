@@ -322,6 +322,8 @@ def selected(module: str, name: str, filters: list[str], exact: bool) -> bool:
 def test_target(args: "CliArgs", t: Target) -> int:
     """Build ``t``'s test executable, run its selected tests and print the
     report; the exit status."""
+    if args.dump == "modules":
+        return dump_target_modules(args, t)
     if t.empty:
         write_report([], [], 0)
         return 0
@@ -339,6 +341,27 @@ def test_target(args: "CliArgs", t: Target) -> int:
         return run_built(args, res, diags)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def dump_target_modules(args: "CliArgs", t: Target) -> int:
+    """`test --dump-modules` (phase 8b, D-482): the module graph of ``t``'s
+    test executable (its `extra` files and the `implicit` std.testing),
+    through resolve; nothing is built or run."""
+    if t.empty:
+        return 0
+    opts = test_options(args, t, None, None)
+    opts.use_cache = False
+    opts.dump = "modules"
+    diags = Diagnostics()
+    res = driver.compile_file(t.path, opts, diags)
+    if res.dump != "":
+        sys.stdout.write(res.dump)
+        sys.stdout.flush()
+    print_diagnostics(diags, args.error_format)
+    status = exit_status(diags)
+    if status == 0 and not res.ok:
+        return 2
+    return status
 
 
 def test_options(args: "CliArgs", t: Target, output: str | None, emit_path: str | None) -> driver.Options:

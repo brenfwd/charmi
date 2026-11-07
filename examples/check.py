@@ -459,7 +459,7 @@ def parallel_jobs(argv):
     if len(argv) == 2 and argv[0] == "-j":
         raw = argv[1]
     elif len(argv) != 0:
-        sys.exit("usage: check.py [-j N]")
+        sys.exit("usage: check.py [--compiler charmi0|charmc|CMD] [-j N]")
     try:
         n = int(raw)
     except ValueError:
@@ -470,7 +470,16 @@ def parallel_jobs(argv):
 def main(argv=()):
     global SERVER
     jobserver.nested()
-    workers = parallel_jobs(list(argv))
+    argv = list(argv)
+    if len(argv) >= 2 and argv[0] == "--compiler":
+        if argv[1] != "charmi0":
+            # The examples under charmc (or a command): their eligible ones
+            # against charmi0 (tests/charmc/harness.py, phase 8b, D-485).
+            sys.path.insert(0, os.path.join(ROOT, "tests", "charmc"))
+            import harness
+            return harness.main(["--compiler", argv[1], "--suite", "examples", "-q"] + argv[2:])
+        argv = argv[2:]
+    workers = parallel_jobs(argv)
     stub_dir = tempfile.mkdtemp(prefix="charmi-example-stubs-")
     if shutil.which("zig") is not None:
         make_stubs(stub_dir)

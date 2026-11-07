@@ -1953,7 +1953,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lint", action="store_true",
                     help="only check test headers and markers; do not run the compiler")
     ap.add_argument("--compiler", default="",
-                    help="compiler command (default: '<python> -m charmi0')")
+                    help="charmi0 (the default: '<python> -m charmi0'), charmc (the eligible corpus against "
+                         "charmi0, tests/charmc/harness.py) or a compiler command")
     ap.add_argument("--timeout", type=float, default=DEFAULT_RUN_TIMEOUT,
                     help="seconds a test program may run")
     ap.add_argument("--compile-timeout", type=float, default=DEFAULT_COMPILE_TIMEOUT,
@@ -1994,6 +1995,19 @@ def main(argv: list[str]) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.perf:
         return run_perf_tests(args.verbose)
+    if args.compiler == "charmi0":
+        args.compiler = ""
+    elif args.compiler == "charmc" and not args.lint:
+        # The corpus under charmc: its eligible cases at -O0, against
+        # charmi0 (tests/charmc/harness.py, phase 8b, decisions D-485).
+        sys.path.insert(0, os.path.join(TESTS_DIR, "charmc"))
+        import harness
+        hargv = ["--compiler", "charmc", "--suite", "corpus", "--mode", "check", "--mode", "run", "-q"]
+        for f in args.filters:
+            hargv += ["-k", f]
+        if args.jobs > 0:
+            hargv += ["-j", str(args.jobs)]
+        return harness.main(hargv)
     opts = Options()
     if args.compiler != "":
         opts.compiler = shlex.split(args.compiler)

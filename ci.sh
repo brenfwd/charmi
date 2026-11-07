@@ -119,13 +119,25 @@ if [ "${1:-}" = "--quick" ]; then
 fi
 # `--charmc-full` (phase 8, nightly/optional; 8b owns the layout): the full
 # tier plus the long Phase 8 checks.  So far (8a, D-479): the `llvm` stage's
-# -O2 and fallback-21 tests, and a missing LLVM 22.1 fails instead of skipping.
+# -O2 and fallback-21 tests, and a missing LLVM 22.1 fails instead of skipping;
+# (8b, D-487) the `charmc` stage's hash-seed check over every case.
 charmc_full=""
 if [ "${1:-}" = "--charmc-full" ]; then
     charmc_full=1
     CHARMI_REQUIRE_LLVM=1
-    export CHARMI_REQUIRE_LLVM
+    CHARMC_FULL=1
+    export CHARMI_REQUIRE_LLVM CHARMC_FULL
     shift
+fi
+# Phase 8b (D-487; tools/ci_charmc.sh): the `charmc-build` and `charmc`
+# stages run in the full tier unless CHARMI_CI_CHARMC=0, in the quick tier
+# only with CHARMI_CI_CHARMC=1.  Their added wall time must stay within the
+# `corpus` stage's (a WARN at the end otherwise).
+charmc_stages=""
+if [ -n "$quick" ]; then
+    [ "${CHARMI_CI_CHARMC:-}" = "1" ] && charmc_stages=1
+else
+    [ "${CHARMI_CI_CHARMC:-}" = "0" ] || charmc_stages=1
 fi
 if [ -n "$quick" ]; then
     echo "ci.sh: QUICK TIER (--quick): corpus at -O0, tests/unit without the corpus-wide and performance tests," \
@@ -249,6 +261,11 @@ start() {
     fi
 }
 
+if [ -n "$charmc_stages" ]; then
+    # Started first (t=0): the charmc stage waits for the build.
+    start charmc_build "charmc-build" sh tools/ci_charmc.sh build
+    start charmc "charmc (vs charmi0)" sh tools/ci_charmc.sh check "$logs/charmc_build.rc"
+fi
 if [ -n "$quick" ]; then
     start corpus "corpus + unit (quick)" uv run --group bindgen python tests/run_tests.py --unit -j "$jobs" "$@"
     start std "std -O0" uv run charmi0 test std
@@ -297,7 +314,7 @@ else
     # examples, the test corpus and the formatter's goldens are fixed
     # points.  Explicit trees only, so scratch directories (tests/review/,
     # tests/out/) are never walked.
-    start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt
+    start fmt "fmt --check" uv run charmi0 fmt --check std examples tests/run tests/reject tests/test tests/fmt charmc
     # Phase 8a (D-479): std.llvm against the pinned LLVM 22.1 (skipped, and
     # passing, without it; tools/ci_llvm.sh).
     start llvm "llvm (std.llvm)" sh tools/ci_llvm.sh ${charmc_full:+--full}
@@ -346,6 +363,15 @@ for name in $stages; do
     if [ "$rc" -eq 0 ]; then result=PASS; else result=FAIL; fi
     printf '  %-24s %-7s %s\n' "$(cat "$logs/$name.label")" "$result" "$(cat "$logs/$name.secs" 2>/dev/null || echo ?)"
 done
+if [ -n "$charmc_stages" ] && [ -s "$logs/corpus.secs" ] && [ -s "$logs/charmc.secs" ]; then
+    # The budget (D-487): the charmc stages may add no more wall time than the
+    # corpus stage takes.  They run beside it, so what they add is how far
+    # the later of them ends after the corpus stage.
+    over=$(($(cat "$logs/charmc.secs") - $(cat "$logs/corpus.secs")))
+    if [ "$over" -gt 0 ]; then
+        echo "ci.sh: WARN: the charmc stages ended ${over} s after the corpus stage (budget D-487)"
+    fi
+fi
 if [ -n "$quick" ]; then
     echo "ci.sh: that was the QUICK tier; the full ./ci.sh (variants, corpus-wide and performance tests, examples," \
         "tooling) runs before every commit"

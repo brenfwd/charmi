@@ -1665,3 +1665,92 @@ def bind_failed_import(ms: ModuleScope, plan: ImportPlan) -> None:
     ms.symbols[name] = isym
     ms.order.append(isym)
     ms.imports.append(isym)
+
+
+# ---------------------------------------------------------------------------
+# `--dump-modules` (phase 8b, decisions D-482; docs/internals.md "charmc and
+# the differential harness")
+
+
+def dump_path(path: str, stdlib: str) -> str:
+    """A path as the dumps print it: ``$STD/<rel>`` below the standard
+    library, ``$ROOT/<rel>`` below the working directory, else as given --
+    so no install path or checkout location reaches a golden."""
+    real = inputs.realpath(path)
+    std = inputs.realpath(stdlib)
+    if real == std:
+        return "$STD"
+    if real.startswith(std + os.sep):
+        return "$STD/" + real[len(std) + 1:]
+    root = inputs.realpath(os.getcwd())
+    if real == root:
+        return "$ROOT"
+    if real.startswith(root + os.sep):
+        return "$ROOT/" + real[len(root) + 1:]
+    return path
+
+
+def import_targets(ms: ModuleScope, decl: ast.ImportDecl) -> str:
+    """What one import of ``ms`` resolved to: the module path(s) it names
+    (``|``-separated for a package ``.*``), ``?`` if it failed."""
+    for imp in ms.imports:
+        if imp.decl is decl and imp.target is not None:
+            return imp.target.module_path
+    for name in ms.item_imports:
+        it = ms.item_imports[name]
+        if it.decl is decl and it.from_module is not None:
+            return it.from_module.module_path
+    for st in ms.star_imports:
+        if st.decl is decl:
+            if st.target is not None:
+                return st.target.module_path
+            paths: list[str] = []
+            for short in st.modules:
+                t = st.modules[short].target
+                if t is not None:
+                    paths.append(t.module_path)
+            paths.sort()
+            if len(paths) > 0:
+                return "|".join(paths)
+    return "?"
+
+
+def format_modules(entry: ModuleScope, extra: list[str], implicit: list[list[str]]) -> str:
+    """One line per module of ``entry``'s graph, in load order::
+
+        module NAME path=PATH roots=[KIND:DIR,...] imports=[IMPORT->TARGET,...] [extra] [implicit]
+
+    ``roots``: the roots its imports search (``ModuleScope.view``);
+    ``imports``: each import declaration in source order and the module it
+    resolved to; ``extra``: a file the test runner loads as a module
+    (``resolve(extra=...)``), ``implicit``: a module loaded without an
+    import (std.testing for the test runner)."""
+    graph = entry.graph
+    assert graph is not None
+    stdlib = graph.stdlib
+    extra_real: list[str] = []
+    for f in extra:
+        extra_real.append(inputs.realpath(f))
+    implicit_paths: list[str] = []
+    for segs in implicit:
+        implicit_paths.append(".".join(segs))
+    out: list[str] = []
+    for ms in graph.modules:
+        roots: list[str] = []
+        for r, prefix in ms.view():
+            text = r.kind + ":" + dump_path(r.dir, stdlib)
+            if len(prefix) > 0:
+                text = text + "@" + ".".join(prefix)
+            roots.append(text)
+        imports: list[str] = []
+        for item in ms.module.items:
+            if isinstance(item, ast.ImportDecl):
+                imports.append(import_text(item) + "->" + import_targets(ms, item))
+        line = (f"module {ms.module_path} path={dump_path(ms.path, stdlib)} roots=[{', '.join(roots)}] "
+                f"imports=[{', '.join(imports)}]")
+        if ms.index > 0 and ms.real_path in extra_real:
+            line += " extra"
+        if ms.module_path in implicit_paths:
+            line += " implicit"
+        out.append(line + "\n")
+    return "".join(out)

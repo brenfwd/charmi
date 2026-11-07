@@ -1,0 +1,315 @@
+// driver: the compile of one FILE, as far as phase 8b ports it (charmi0's
+// driver.compile_file): the `charmi.toml` lookup that precedes reading
+// (a found one is the `project` stage, 8f: I002), reading the file (D001
+// with Python's texts for the errors a missing, unreadable or directory path
+// gives), then I002 for the first stage not ported yet (the lexer, 8d; the
+// parser, 8e).  8x replaces this module with the whole driver.
+
+import diag
+import diag.Abort
+import diag.Diagnostics
+import diag.Text
+import std.collections.List
+import std.fs
+import std.fs.File
+import std.heap
+import std.io.IoError
+import std.mem
+import std.str.utf8
+import std.testing
+import sys
+
+// from: project.MANIFEST_NAME
+/// The package manifest's file name.
+pub const MANIFEST_NAME: []u8 = "charmi.toml"
+
+/// What `check` prints instead of compiling (charmi0's `Options.dump`).
+pub const Dump = enum { None, Tokens, Ast, Modules }
+
+/// I002: `qualname` (a charmi0 function, tests/charmc/port_map.txt) is
+/// not ported yet; a case that reaches it is never a pass of the harness.
+pub fn not_ported(ds: &mut Diagnostics, qualname: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("not ported yet: ")?
+    ds.push(qualname)?
+    let msg = ds.since(m)
+    ds.error("I002", msg, None, None)
+}
+
+/// Compiles `path` as far as charmc can: false once an error was reported.
+pub fn compile_file(env: &Env, path: []u8, dump: Dump, ds: &mut Diagnostics) Abort!bool {
+    // driver.settle_static / manifest_for: the charmi.toml above the file
+    // decides the build before anything is read.
+    var dir = List(u8).init(ds.alloc())
+    let known = abspath(path, &mut dir)
+    dirname(&mut dir)
+    let found = known and find_manifest(env, &mut dir)
+    dir.deinit()
+    if not known {
+        not_ported(ds, "driver.manifest_for")?
+        return Ok(false)
+    }
+    if found {
+        ds.set_stage("project")
+        not_ported(ds, "project.read_manifest")?
+        return Ok(false)
+    }
+    var text = List(u8).init(ds.alloc())
+    let read = read_source(env, path, ds, &mut text)
+    text.deinit()
+    if not read? { return Ok(false) }
+    match dump {
+        Dump.Tokens => {
+            ds.set_stage("lex")
+            not_ported(ds, "lexer.lex")?
+        },
+        _ => {
+            ds.set_stage("parse_user")
+            not_ported(ds, "parser.parse")?
+        },
+    }
+    Ok(false)
+}
+
+// port-partial: driver.read_source (8d's read_text gives the decode errors)
+/// Reads `path` into `out`: false after D001 (or I002 for a failure 8b
+/// has no text for: another errno, or a file that is not UTF-8).
+fn read_source(env: &Env, path: []u8, ds: &mut Diagnostics, out: &mut List(u8)) Abort!bool {
+    var f = match File.open(env.fs(), path) {
+        Ok(f) => f,
+        Err(e) => return read_error(ds, path, e),
+    }
+    var buf: [65536]u8 = [0u8] ** 65536
+    loop {
+        match f.read(&mut buf) {
+            Ok(n) => {
+                if n == 0 { break }
+                let part: []u8 = &buf
+                let got = part.slice(0, n) ?? break
+                match out.extend_from_slice(got) {
+                    Ok(_) => {},
+                    Err(_) => {
+                        let _ = f.close()
+                        return Err(Abort.Internal)
+                    },
+                }
+            },
+            Err(IoError.Interrupted) => {},
+            Err(e) => {
+                let _ = f.close()
+                return read_error(ds, path, e)
+            },
+        }
+    }
+    let _ = f.close()
+    match utf8.validate(out.as_slice()) {
+        Ok(_) => Ok(true),
+        Err(_) => {
+            not_ported(ds, "inputs.read_text")?
+            Ok(false)
+        },
+    }
+}
+
+// The D001 of a failed open or read: `cannot read input file `PATH`:
+// [Errno N] TEXT: 'PATH'`, Python's OSError text for the errnos 8b knows.
+fn read_error(ds: &mut Diagnostics, path: []u8, e: IoError) Abort!bool {
+    let code: i32 = match e {
+        IoError.Os(n) => n,
+        _ => 0,
+    }
+    let what: []u8 = if code == 2 {
+        "No such file or directory"
+    } else if code == 13 {
+        "Permission denied"
+    } else if code == 21 {
+        "Is a directory"
+    } else {
+        ""
+    }
+    if what.len == 0 {
+        not_ported(ds, "inputs.read_text")?
+        return Ok(false)
+    }
+    let m = ds.mark()
+    ds.push("cannot read input file `")?
+    ds.push(path)?
+    ds.push("`: [Errno ")?
+    ds.push_u64(u64.try_from(code) ?? 0)?
+    ds.push("] ")?
+    ds.push(what)?
+    ds.push(": ")?
+    push_py_repr(ds, path)?
+    let msg = ds.since(m)
+    ds.error("D001", msg, None, None)?
+    Ok(false)
+}
+
+// Python's `repr` of a str, for the ASCII paths 8b's cases use: single
+// quotes unless the text has `'` and no `"`; `\\`, the quote, `\n`, `\r`,
+// `\t` and other control bytes escaped (8c ports the whole rule).
+fn push_py_repr(ds: &mut Diagnostics, s: []u8) Abort!void {
+    let has_single = mem.index_of(u8, s, 39).is_some()
+    let has_double = mem.index_of(u8, s, 34).is_some()
+    let q: u8 = if has_single and not has_double { 34 } else { 39 }
+    let qs: []u8 = if q == 34 { "\"" } else { "'" }
+    ds.push(qs)?
+    for b in s {
+        let c = b
+        if c == 92 {
+            ds.push("\\\\")?
+        } else if c == q {
+            ds.push(if q == 34 { "\\\"" } else { "\\'" })?
+        } else if c == 10 {
+            ds.push("\\n")?
+        } else if c == 13 {
+            ds.push("\\r")?
+        } else if c == 9 {
+            ds.push("\\t")?
+        } else if c < 32 or c == 127 {
+            let hex: []u8 = "0123456789abcdef"
+            ds.push("\\x")?
+            let hi = hex.slice((c >> 4) as usize, ((c >> 4) as usize) + 1) ?? "0"
+            let lo = hex.slice((c & 15) as usize, ((c & 15) as usize) + 1) ?? "0"
+            ds.push(hi)?
+            ds.push(lo)?
+        } else {
+            let one: [1]u8 = [c]
+            ds.push(&one)?
+        }
+    }
+    ds.push(qs)
+}
+
+// -- paths (os.path's rules for POSIX) ---------------------------------------------
+
+/// `os.path.abspath(path)` into `out` (cleared first): `path` after the
+/// working directory unless absolute, then `normpath`; false if the
+/// working directory is unknown.
+pub fn abspath(path: []u8, out: &mut List(u8)) bool {
+    out.clear()
+    var joined = List(u8).init(heap.page())
+    let ok = join_cwd(path, &mut joined) and normpath(joined.as_slice(), out)
+    joined.deinit()
+    ok
+}
+
+// `path` after the working directory unless it is absolute, into `out`.
+fn join_cwd(path: []u8, out: &mut List(u8)) bool {
+    if not mem.starts_with(u8, path, "/") {
+        if not sys.cwd_into(out) { return false }
+        if out.extend_from_slice("/").is_err() { return false }
+    }
+    not out.extend_from_slice(path).is_err()
+}
+
+/// `os.path.normpath` of an absolute path into `out`: `.` and empty
+/// segments dropped, `..` removes the segment before it (none at the root);
+/// a leading `//` (exactly two) is kept, as POSIX allows.
+pub fn normpath(p: []u8, out: &mut List(u8)) bool {
+    out.clear()
+    var lead: usize = 0
+    while lead < p.len and at(p, lead) == 47 { lead += 1 }
+    let prefix: []u8 = if lead == 2 { "//" } else if lead > 0 { "/" } else { "" }
+    if out.extend_from_slice(prefix).is_err() { return false }
+    let base = out.len()
+    var i = lead
+    while i <= p.len {
+        var j = i
+        while j < p.len and at(p, j) != 47 { j += 1 }
+        let seg = p.slice(i, j) ?? ""
+        if seg.len == 0 or mem.eql(u8, seg, ".") {} else if mem.eql(u8, seg, "..") {
+            // Drop the last segment (and its slash) back to `base`.
+            var k = out.len()
+            while k > base and at(out.as_slice(), k - 1) != 47 { k -= 1 }
+            if k > base { k -= 1 }
+            out.truncate(k)
+        } else {
+            if out.len() > base and out.extend_from_slice("/").is_err() { return false }
+            if out.extend_from_slice(seg).is_err() { return false }
+        }
+        i = j + 1
+    }
+    if out.len() == 0 and out.extend_from_slice(".").is_err() { return false }
+    true
+}
+
+/// Byte `i` of `p` (0 past its end).
+fn at(p: []u8, i: usize) u8 {
+    if i < p.len { p[i] } else { 0 }
+}
+
+/// `os.path.dirname` of a normalized absolute path, in place: up to its
+/// last `/` (the root itself stays).
+pub fn dirname(p: &mut List(u8)) {
+    var k = p.len()
+    while k > 0 and at(p.as_slice(), k - 1) != 47 { k -= 1 }
+    // `k` is just past the last slash; keep the root's slashes.
+    var e = k
+    while e > 1 and at(p.as_slice(), e - 1) == 47 { e -= 1 }
+    if k == 0 { e = 0 }
+    p.truncate(e)
+}
+
+// port-partial: project.find_manifest (8f gives back its path)
+/// True if `dir` (a normalized absolute directory) or one above it holds a
+/// regular file `charmi.toml`; `dir` is left changed.
+pub fn find_manifest(env: &Env, dir: &mut List(u8)) bool {
+    var cand = List(u8).init(heap.page())
+    let found = find_manifest_in(env, dir, &mut cand)
+    cand.deinit()
+    found
+}
+
+fn find_manifest_in(env: &Env, dir: &mut List(u8), cand: &mut List(u8)) bool {
+    loop {
+        cand.clear()
+        if cand.extend_from_slice(dir.as_slice()).is_err() { return false }
+        if not mem.ends_with(u8, dir.as_slice(), "/") and cand.extend_from_slice("/").is_err() {
+            return false
+        }
+        if cand.extend_from_slice(MANIFEST_NAME).is_err() { return false }
+        if is_file(env, cand.as_slice()) { return true }
+        let before = dir.len()
+        dirname(dir)
+        if dir.len() == before or dir.len() == 0 { return false }
+    }
+}
+
+/// `os.path.isfile`: a regular file after symbolic links; false on any error.
+pub fn is_file(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.File),
+        Err(_) => false,
+    }
+}
+
+/// `os.path.isdir`.
+pub fn is_dir(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.Dir),
+        Err(_) => false,
+    }
+}
+
+test "normpath follows os.path" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    testing.expect(normpath("/a/./b//c/../d/", &mut out))?
+    testing.expect(mem.eql(u8, out.as_slice(), "/a/b/d"))?
+    testing.expect(normpath("/../x", &mut out))?
+    testing.expect(mem.eql(u8, out.as_slice(), "/x"))?
+    testing.expect(normpath("//a/b", &mut out))?
+    testing.expect(mem.eql(u8, out.as_slice(), "//a/b"))?
+    testing.expect(normpath("///", &mut out))?
+    testing.expect(mem.eql(u8, out.as_slice(), "/"))?
+    dirname(&mut out)
+    testing.expect(mem.eql(u8, out.as_slice(), "/"))?
+    testing.expect(normpath("/a/b", &mut out))?
+    dirname(&mut out)
+    testing.expect(mem.eql(u8, out.as_slice(), "/a"))?
+    dirname(&mut out)
+    let root = mem.eql(u8, out.as_slice(), "/")
+    out.deinit()
+    testing.expect(root)?
+}

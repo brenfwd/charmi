@@ -178,6 +178,10 @@ class Options:
         # unit tests, the audit) gets the default, no whole-compile hits.
         # The `ast` and `obj` namespaces do not depend on it.
         self.use_cache = False
+        # Phase 8b (D-482): `--emit-tokens` ("tokens": lex only),
+        # `--emit-ast` ("ast": parse only), `--dump-modules` ("modules":
+        # through resolve) stop there and leave the dump in `Result.dump`.
+        self.dump = ""
 
     def target(self) -> "targets.TargetInfo":
         """The resolved build target (the default one -- host triple or
@@ -201,6 +205,7 @@ class Result:
 
     def __init__(self, path: str):
         self.path = path
+        self.dump = ""  # `Options.dump`'s text (phase 8b)
         self.ok = False
         self.aborted = False  # TooManyErrors
         self.source: SourceFile | None = None
@@ -281,6 +286,10 @@ def run_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> boo
     before = diags.error_count()
     if stage == "parse":
         phases.begin("parse_user")
+    elif stage == "project" and manifest_for(res.path, opts) is None and opts.test_scope != "std":
+        # A FILE without a charmi.toml above it: the sub-stage charmc's
+        # skeleton has (phase 8b, D-484; tests/charmc/stages.txt).
+        phases.begin("stage_project.file")
     else:
         phases.begin("stage_" + stage)
     try:
@@ -729,6 +738,11 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             project.add_tests_root(res.search, diags)  # a package's `tests/` (phase 5a, D-216; the audit's, 7b)
         elif opts.test_scope != "std" and isinstance(res.search, project.SearchPath):
             project.add_tests_root_for_file(res.search, res.path, diags)  # a file of `tests/` (D-429)
+    elif stage == "lex":
+        # `--emit-tokens` (phase 8b, D-482): the tokens of the entry file.
+        from . import lexer
+        assert res.source is not None
+        res.dump = "".join(line + "\n" for line in lexer.format_tokens(lexer.lex(res.source, diags)))
     elif stage == "parse":
         from . import buildcache
         assert res.source is not None
@@ -1025,6 +1039,15 @@ def test_roots(scope: object, how: str) -> list:
 # Entry points
 
 
+def modules_dump(res: Result, opts: Options) -> str:
+    """`--dump-modules` (phase 8b, D-482): the module graph resolve built."""
+    from . import resolve
+    implicit: list[list[str]] = []
+    if opts.test_runner:
+        implicit.append(["std", "testing"])
+    return resolve.format_modules(res.scope, opts.test_files, implicit)
+
+
 def read_source(path: str, diags: Diagnostics) -> SourceFile | None:
     try:
         text = inputs.read_text(path)
@@ -1255,6 +1278,26 @@ def compile_file_stages(path: str, opts: Options, diags: Diagnostics) -> Result:
         return res
     res.source = read_source(path, diags)
     if res.source is None:
+        return res
+    if opts.dump == "tokens":
+        res.ok = run_stage("lex", res, opts, diags)
+        return res
+    if opts.dump != "":
+        # The dumps (phase 8b, D-482) show what the stage made despite its
+        # errors, unless the error limit stopped it.
+        parsed = run_stage("parse", res, opts, diags)
+        if opts.dump == "ast":
+            if res.module is not None and not res.aborted:
+                from . import parser
+                res.dump = parser.dump(res.module, True) + "\n"
+            res.ok = parsed
+            return res
+        if not parsed:
+            return res
+        resolved = run_stage("resolve", res, opts, diags)
+        if res.scope is not None and not res.aborted:
+            res.dump = modules_dump(res, opts)
+        res.ok = resolved
         return res
     for stage in ("parse", "resolve"):
         if not run_stage(stage, res, opts, diags):

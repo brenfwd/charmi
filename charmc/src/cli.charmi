@@ -1,0 +1,990 @@
+// cli: the command line (charmi0/__main__.py): the commands, their flags
+// and usage errors, `--help`, then each FILE's compile (driver).  Phase 8b
+// ports the parsing and every usage error of `check`, `build`, `run` and
+// `test`; flag values are taken as given and checked by 8x (`--target`,
+// `--cpu`, `-O`/`--main-stack` sizes, the `--variants` sets' words are
+// checked here), and every command past reading its FILE stops at I002.
+
+import diag
+import diag.Abort
+import diag.Diagnostics
+import diag.Text
+import driver
+import driver.Dump
+import std.collections.List
+import std.heap
+import std.mem
+import std.str
+import std.testing
+import usage.USAGE
+
+// from: __main__.COMMANDS
+/// Every command charmi0 knows (the first five after `build` are
+/// dispatched before the build flags are parsed).
+const COMMANDS: [10][]u8 = [
+    "build",
+    "run",
+    "check",
+    "test",
+    "fmt",
+    "bindgen",
+    "fetch",
+    "update",
+    "audit",
+    "cache",
+]
+
+// from: __main__.DEFAULT_TEST_TIMEOUT
+/// `test`'s default per-test time limit in seconds.
+const DEFAULT_TEST_TIMEOUT: u32 = 60
+
+// port: __main__.CliArgs
+/// A text of the command line: bytes `from..to` of argument `i` (an id, not
+/// a slice: charmc/CONVENTIONS.md; `val` gives the bytes).
+pub const Arg = struct {
+    pub i: u32,
+    pub from: u32,
+    pub to: u32,
+}
+
+/// The parsed command line (charmi0's `CliArgs`); every text is an `Arg`.
+pub const CliArgs = linear struct {
+    command: u8,
+    files: List(Arg),
+    output: ?Arg,
+    opt_given: bool,
+    debug: bool,
+    emit_llvm: bool,
+    emit_llvm_path: ?Arg,
+    emit_deps_path: ?Arg,
+    target: ?Arg,
+    cpu: ?Arg,
+    target_features: ?Arg,
+    error_format: ?Arg,
+    dump_cir: bool,
+    dump: Dump,
+    stdlib: ?Arg,
+    search_paths: List(Arg),
+    package_cache: ?Arg,
+    has_program_args: bool,
+    main_stack: ?Arg,
+    leak_check: bool,
+    static_given: bool,
+    static_on: bool,
+    llvm_libc: ?Arg,
+    help: bool,
+    filters: u32,
+    exact: bool,
+    no_run: bool,
+    timeout: u32,
+    variants: bool,
+    link_args: u32,
+    emit_obj: ?Arg,
+    no_cache: bool,
+
+    pub fn init(alloc: mem.Allocator) CliArgs {
+        CliArgs {
+            command: 0,
+            files: List(Arg).init(alloc),
+            output: None,
+            opt_given: false,
+            debug: false,
+            emit_llvm: false,
+            emit_llvm_path: None,
+            emit_deps_path: None,
+            target: None,
+            cpu: None,
+            target_features: None,
+            error_format: None,
+            dump_cir: false,
+            dump: Dump.None,
+            stdlib: None,
+            search_paths: List(Arg).init(alloc),
+            package_cache: None,
+            has_program_args: false,
+            main_stack: None,
+            leak_check: false,
+            static_given: false,
+            static_on: false,
+            llvm_libc: None,
+            help: false,
+            filters: 0,
+            exact: false,
+            no_run: false,
+            timeout: DEFAULT_TEST_TIMEOUT,
+            variants: false,
+            link_args: 0,
+            emit_obj: None,
+            no_cache: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let CliArgs { files, search_paths, .. } = self
+        files.deinit()
+        search_paths.deinit()
+    }
+}
+
+/// The outcome of parsing: go on, or a usage error (its message).
+pub const Parsed = enum { Fine, Usage(Text) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn starts(a: []u8, p: []u8) bool { mem.starts_with(u8, a, p) }
+
+// `a` after its first `n` bytes.
+fn after(a: []u8, n: usize) []u8 { a.slice(n, a.len) ?? "" }
+
+fn arg(argv: &List([]u8), i: usize) []u8 {
+    match argv.get(i) {
+        Some(a) => *a,
+        None => "",
+    }
+}
+
+fn usage(ds: &mut Diagnostics, s: []u8) Abort!Parsed { Ok(Parsed.Usage(ds.text(s)?)) }
+
+// "`FLAG` needs a value" and the like: `pre` + `x` + `post`.
+fn usage3(ds: &mut Diagnostics, pre: []u8, x: []u8, post: []u8) Abort!Parsed {
+    let m = ds.mark()
+    ds.push(pre)?
+    ds.push(x)?
+    ds.push(post)?
+    Ok(Parsed.Usage(ds.since(m)))
+}
+
+// port: __main__.take_value
+// The value after flag `i` (the whole next argument), or None (then the
+// caller reports "`FLAG` needs a value").
+fn take_value(argv: &List([]u8), i: usize) ?Arg {
+    if i +% 1 >= argv.len() { return None }
+    Some(whole(argv, i +% 1))
+}
+
+// Argument `i` as an `Arg`.
+fn whole(argv: &List([]u8), i: usize) Arg {
+    let n = u32.try_from(arg(argv, i).len) ?? 0
+    Arg { i: u32.try_from(i) ?? 0, from: 0, to: n }
+}
+
+// Argument `i` after its first `n` bytes (`-ofoo`, `--stdlib=DIR`).
+fn tail(argv: &List([]u8), i: usize, n: u32) Arg {
+    var r = whole(argv, i)
+    if n <= r.to { r.from = n } else { r.from = r.to }
+    r
+}
+
+/// The bytes of `r`.
+pub fn val(argv: &List([]u8), r: Arg) []u8 {
+    arg(argv, r.i as usize).slice(r.from as usize, r.to as usize) ?? ""
+}
+
+// `r` without leading and trailing ASCII whitespace (`str.strip()`).
+fn trimmed(argv: &List([]u8), r: Arg) Arg {
+    let b = val(argv, r)
+    var lo: usize = 0
+    var hi = b.len
+    while lo < hi and is_space(b.slice(lo, lo +% 1) ?? "") { lo = lo +% 1 }
+    while hi > lo and is_space(b.slice(hi -% 1, hi) ?? "") { hi = hi -% 1 }
+    let from = r.from +% (u32.try_from(lo) ?? 0)
+    Arg { i: r.i, from: from, to: from +% (u32.try_from(hi -% lo) ?? 0) }
+}
+
+fn empty(r: Arg) bool { r.to <= r.from }
+
+fn needs_value(ds: &mut Diagnostics, flag: []u8) Abort!Parsed {
+    usage3(ds, "`", flag, "` needs a value")
+}
+
+fn is_command(c: []u8) bool {
+    for k in &COMMANDS {
+        if eq(k, c) { return true }
+    }
+    false
+}
+
+// port: __main__.parse_timeout
+fn timeout_ok(text: []u8) ?u32 {
+    if text.len == 0 or text.len > 9 { return None }
+    var n: u32 = 0
+    for b in text {
+        let c = b
+        if c < 48 or c > 57 { return None }
+        n = n *% 10 +% ((c - 48) as u32)
+    }
+    Some(n)
+}
+
+// port: __main__.parse_variants
+// Checks `--variants "FLAGS;FLAGS..."`: each set's words are -O0, -O2,
+// -Os (at most one), -g, -g0 or `--link-arg=FLAG`.
+fn check_variant_sets(ds: &mut Diagnostics, text: []u8) Abort!Parsed {
+    var start: usize = 0
+    while start <= text.len {
+        var end = start
+        while end < text.len and not eq(text.slice(end, end +% 1) ?? ";", ";") { end = end +% 1 }
+        let part = text.slice(start, end) ?? ""
+        var seen_opt = false
+        var i: usize = 0
+        while i < part.len {
+            while i < part.len and is_space(part.slice(i, i +% 1) ?? "") { i = i +% 1 }
+            var j = i
+            while j < part.len and not is_space(part.slice(j, j +% 1) ?? " ") { j = j +% 1 }
+            let w = part.slice(i, j) ?? ""
+            if w.len > 0 {
+                if starts(w, "--link-arg=") and w.len > 11 {} else if eq(w, "-O0") or
+                    eq(w, "-O2") or
+                    eq(w, "-Os") {
+                    if seen_opt {
+                        return usage3(
+                            ds,
+                            "more than one optimization level in the `--variants` set `",
+                            str.trim(part),
+                            "`",
+                        )
+                    }
+                    seen_opt = true
+                } else if eq(w, "-g") or eq(w, "-g0") {} else {
+                    return usage3(
+                        ds,
+                        "`",
+                        w,
+                        "` is not valid in `--variants` (only -O0, -O2, -Os, -g, -g0 and --link-arg=FLAG)",
+                    )
+                }
+            }
+            i = j
+        }
+        start = end +% 1
+    }
+    Ok(Parsed.Fine)
+}
+
+// Python's `str.split()` whitespace, for the ASCII the flags use.
+fn is_space(c: []u8) bool {
+    eq(c, " ") or eq(c, "\t") or eq(c, "\n") or eq(c, "\r") or eq(c, "\x0b") or eq(c, "\x0c")
+}
+
+// port: __main__.parse_args
+/// Parses `argv` (without the program name) into `a`.
+pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abort!Parsed {
+    if argv.len() == 0 { return usage(ds, "missing command") }
+    let first = arg(argv, 0)
+    if eq(first, "-h") or eq(first, "--help") or eq(first, "help") {
+        a.help = true
+        return Ok(Parsed.Fine)
+    }
+    if not is_command(first) { return usage3(ds, "unknown command `", first, "`") }
+    a.command = command_id(first)
+    var seen_opt = false
+    var i: usize = 1
+    while i < argv.len() {
+        let x = arg(argv, i)
+        if eq(x, "--") {
+            if not is(a, "run") {
+                return usage(ds, "`--` (program arguments) is only valid with `run`")
+            }
+            a.has_program_args = true
+            break
+        }
+        if eq(x, "-h") or eq(x, "--help") {
+            a.help = true
+        } else if eq(x, "-o") {
+            a.output = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "-o") and x.len > 2 {
+            a.output = Some(tail(argv, i, 2))
+        } else if eq(x, "-O0") or eq(x, "-O2") or eq(x, "-Os") {
+            if seen_opt { return usage(ds, "more than one optimization level given") }
+            seen_opt = true
+            a.opt_given = not eq(x, "-O0")
+        } else if eq(x, "-g") {
+            a.debug = true
+        } else if eq(x, "-g0") {
+            a.debug = false
+        } else if eq(x, "--emit-llvm") {
+            a.emit_llvm = true
+        } else if starts(x, "--emit-llvm=") {
+            a.emit_llvm = true
+            let p = tail(argv, i, 12)
+            a.emit_llvm_path = Some(p)
+            if empty(p) { return usage(ds, "`--emit-llvm=` needs a path") }
+        } else if eq(x, "--emit-deps") {
+            a.emit_deps_path = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--emit-deps=") {
+            a.emit_deps_path = Some(tail(argv, i, 12))
+        } else if eq(x, "--target") {
+            a.target = Some(trimmed(argv, take_value(argv, i) ?? return needs_value(ds, x)))
+            i = i +% 1
+        } else if starts(x, "--target=") {
+            a.target = Some(trimmed(argv, tail(argv, i, 9)))
+        } else if eq(x, "--cpu") {
+            a.cpu = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--cpu=") {
+            a.cpu = Some(tail(argv, i, 6))
+        } else if eq(x, "--target-features") {
+            a.target_features = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--target-features=") {
+            a.target_features = Some(tail(argv, i, 18))
+        } else if eq(x, "--error-format") {
+            a.error_format = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--error-format=") {
+            a.error_format = Some(tail(argv, i, 15))
+        } else if (is(a, "build") or is(a, "test")) and
+            (eq(x, "--variants") or starts(x, "--variants=")) {
+            var r = tail(argv, i, 11)
+            if eq(x, "--variants") {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            match check_variant_sets(ds, val(argv, r))? {
+                Parsed.Fine => {},
+                Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
+            }
+            a.variants = true
+        } else if eq(x, "--link-arg") or (starts(x, "--link-arg=") and x.len > 11) {
+            if eq(x, "--link-arg") {
+                _ = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            a.link_args = a.link_args +% 1
+        } else if is(a, "build") and (eq(x, "--emit-obj") or starts(x, "--emit-obj=")) {
+            var p = tail(argv, i, 11)
+            if eq(x, "--emit-obj") {
+                p = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            a.emit_obj = Some(p)
+            if empty(p) { return usage(ds, "`--emit-obj` needs a path") }
+        } else if eq(x, "--no-cache") {
+            a.no_cache = true
+        } else if eq(x, "--dump-cir") {
+            a.dump_cir = true
+        } else if eq(x, "--emit-tokens") or eq(x, "--emit-ast") or eq(x, "--dump-modules") {
+            let kind = if eq(x, "--emit-tokens") {
+                Dump.Tokens
+            } else if eq(x, "--emit-ast") {
+                Dump.Ast
+            } else {
+                Dump.Modules
+            }
+            if not is_none(a.dump) and not same_dump(a.dump, kind) {
+                return usage(
+                    ds,
+                    "only one of `--emit-tokens`, `--emit-ast` and `--dump-modules` can be given",
+                )
+            }
+            a.dump = kind
+        } else if eq(x, "--main-stack") or starts(x, "--main-stack=") {
+            var r = tail(argv, i, 13)
+            if eq(x, "--main-stack") {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            a.main_stack = Some(r)
+        } else if eq(x, "--leak-check") {
+            a.leak_check = true
+        } else if starts(x, "--leak-check=") {
+            let v = val(argv, tail(argv, i, 13))
+            if not eq(v, "all") {
+                return usage3(
+                    ds,
+                    "invalid `--leak-check=",
+                    v,
+                    "` (expected `--leak-check` or `--leak-check=all`)",
+                )
+            }
+            a.leak_check = true
+        } else if eq(x, "--c-malloc") or starts(x, "--c-malloc=") {
+            var r = tail(argv, i, 11)
+            if eq(x, "--c-malloc") {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let v = val(argv, r)
+            if not eq(v, "scudo") and not eq(v, "charmi") {
+                return usage3(
+                    ds,
+                    "invalid `--c-malloc` value `",
+                    v,
+                    "` (expected `scudo` or `charmi`)",
+                )
+            }
+        } else if eq(x, "--pie") or eq(x, "--no-pie") {
+            // The `--no-pie` / macOS `--target` contradiction is a target check (8x).
+        } else if eq(x, "--openssl") or starts(x, "--openssl=") {
+            var p = tail(argv, i, 10)
+            if eq(x, "--openssl") {
+                p = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            if empty(p) { return usage(ds, "`--openssl` needs a directory") }
+        } else if eq(x, "--static") {
+            a.static_given = true
+            a.static_on = true
+        } else if eq(x, "--no-static") {
+            a.static_given = true
+            a.static_on = false
+        } else if eq(x, "--llvm-libc") or starts(x, "--llvm-libc=") {
+            var p = tail(argv, i, 12)
+            if eq(x, "--llvm-libc") {
+                p = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            a.llvm_libc = Some(p)
+            if empty(p) { return usage(ds, "`--llvm-libc` needs a directory") }
+        } else if eq(x, "--package-cache") {
+            a.package_cache = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--package-cache=") {
+            a.package_cache = Some(tail(argv, i, 16))
+        } else if eq(x, "--stdlib") {
+            a.stdlib = Some(take_value(argv, i) ?? return needs_value(ds, x))
+            i = i +% 1
+        } else if starts(x, "--stdlib=") {
+            a.stdlib = Some(tail(argv, i, 9))
+        } else if eq(x, "-I") or eq(x, "--path") {
+            let d = take_value(argv, i) ?? return needs_value(ds, x)
+            push_arg(&mut a.search_paths, d)?
+            i = i +% 1
+        } else if starts(x, "-I") and x.len > 2 {
+            push_arg(&mut a.search_paths, tail(argv, i, 2))?
+        } else if starts(x, "--path=") {
+            push_arg(&mut a.search_paths, tail(argv, i, 7))?
+        } else if is(a, "test") and eq(x, "--filter") {
+            _ = take_value(argv, i) ?? return needs_value(ds, x)
+            a.filters = a.filters +% 1
+            i = i +% 1
+        } else if is(a, "test") and starts(x, "--filter=") {
+            a.filters = a.filters +% 1
+        } else if is(a, "test") and eq(x, "--exact") {
+            a.exact = true
+        } else if is(a, "test") and eq(x, "--no-run") {
+            a.no_run = true
+        } else if is(a, "test") and (eq(x, "--timeout") or starts(x, "--timeout=")) {
+            var r = tail(argv, i, 10)
+            if eq(x, "--timeout") {
+                r = take_value(argv, i) ?? return needs_value(ds, x)
+                i = i +% 1
+            }
+            let text = val(argv, r)
+            a.timeout = timeout_ok(text)
+                ?? return usage3(
+                    ds,
+                    "invalid --timeout `",
+                    text,
+                    "` (expected a whole number of seconds, 0 for no limit)",
+                )
+        } else if starts(x, "-") and not eq(x, "-") {
+            return usage3(ds, "unknown option `", x, "`")
+        } else {
+            push_arg(&mut a.files, whole(argv, i))?
+        }
+        i = i +% 1
+    }
+    if a.help { return Ok(Parsed.Fine) }
+    let ef = error_format(argv, a)
+    if not eq(ef, "human") and not eq(ef, "short") {
+        return usage3(ds, "invalid --error-format `", ef, "` (expected human or short)")
+    }
+    if empty_opt(a.target) { return usage(ds, "`--target` needs a triple") }
+    if empty_opt(a.cpu) {
+        return usage(ds, "`--cpu` needs a CPU name (`generic`, `native`, `x86-64-v3`, ...)")
+    }
+    if empty_opt(a.stdlib) { return usage(ds, "`--stdlib` needs a directory") }
+    if empty_opt(a.package_cache) { return usage(ds, "`--package-cache` needs a directory") }
+    for d in a.search_paths.iter() {
+        if empty(*d) { return usage(ds, "`-I` / `--path` needs a directory") }
+    }
+    if a.emit_deps_path.is_some() {
+        if empty_opt(a.emit_deps_path) { return usage(ds, "`--emit-deps` needs a path") }
+        if is(a, "run") {
+            return usage(ds, "`--emit-deps` is not valid with `run` (use `build` or `check`)")
+        }
+    }
+    if not is_none(a.dump) {
+        match check_dump_args(a, ds)? {
+            Parsed.Fine => {},
+            Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
+        }
+    }
+    if a.variants {
+        match check_variants_args(a, ds)? {
+            Parsed.Fine => {},
+            Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
+        }
+    }
+    if is(a, "test") {
+        match check_test_args(argv, a, ds)? {
+            Parsed.Fine => {},
+            Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
+        }
+    } else if a.files.len() > 1 {
+        for f in a.files.iter() {
+            let name = val(argv, *f)
+            if not mem.ends_with(u8, name, ".charmi") {
+                if is(a, "run") {
+                    return usage3(
+                        ds,
+                        "unexpected argument `",
+                        name,
+                        "` (put program arguments after `--`)",
+                    )
+                }
+                return usage3(
+                    ds,
+                    "unexpected argument `",
+                    name,
+                    "` (several FILEs must all end in `.charmi`)",
+                )
+            }
+        }
+        if a.output.is_some() { return usage(ds, "`-o` needs a single FILE") }
+        if a.emit_llvm_path.is_some() { return usage(ds, "`--emit-llvm=PATH` needs a single FILE") }
+        if a.emit_deps_path.is_some() { return usage(ds, "`--emit-deps` needs a single FILE") }
+        if a.emit_obj.is_some() { return usage(ds, "`--emit-obj` needs a single FILE") }
+    }
+    if is(a, "check") {
+        if a.output.is_some() { return usage(ds, "`-o` is not valid with `check`") }
+        if a.emit_llvm { return usage(ds, "`--emit-llvm` is not valid with `check`") }
+        if a.debug { return usage(ds, "`-g` is not valid with `check`") }
+    }
+    Ok(Parsed.Fine)
+}
+
+// A given flag value that is empty (`--stdlib=`).
+fn empty_opt(r: ?Arg) bool {
+    match r {
+        Some(x) => empty(x),
+        None => false,
+    }
+}
+
+/// `--error-format`'s value (`human` when not given).
+pub fn error_format(argv: &List([]u8), a: &CliArgs) []u8 {
+    match a.error_format {
+        Some(r) => val(argv, r),
+        None => "human",
+    }
+}
+
+// The index of command `c` in COMMANDS.
+fn command_id(c: []u8) u8 {
+    var k: u8 = 0
+    for x in &COMMANDS {
+        if eq(x, c) { return k }
+        k = k +% 1
+    }
+    0
+}
+
+/// The command's name.
+pub fn command(a: &CliArgs) []u8 {
+    var k: u8 = 0
+    for x in &COMMANDS {
+        if k == a.command { return x }
+        k = k +% 1
+    }
+    ""
+}
+
+// The command is `c`.
+fn is(a: &CliArgs, c: []u8) bool { eq(command(a), c) }
+
+fn push_arg(l: &mut List(Arg), x: Arg) Abort!void {
+    match l.push(x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn is_none(d: Dump) bool {
+    match d {
+        Dump.None => true,
+        _ => false,
+    }
+}
+
+fn same_dump(a: Dump, b: Dump) bool { (a as usize) == (b as usize) }
+
+// port: __main__.dump_flag
+fn dump_flag(d: Dump) []u8 {
+    match d {
+        Dump.Tokens => "--emit-tokens",
+        Dump.Ast => "--emit-ast",
+        Dump.Modules => "--dump-modules",
+        Dump.None => "",
+    }
+}
+
+// port: __main__.check_dump_args
+fn check_dump_args(a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
+    let flag = dump_flag(a.dump)
+    if is(a, "test") and same_dump(a.dump, Dump.Modules) {
+        if a.variants { return usage(ds, "`--variants` cannot be combined with `--dump-modules`") }
+        return Ok(Parsed.Fine)
+    }
+    if not is(a, "check") {
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(flag)?
+        ds.push("` is not valid with `")?
+        ds.push(command(a))?
+        ds.push("` (use `check ")?
+        ds.push(flag)?
+        ds.push("`)")?
+        return Ok(Parsed.Usage(ds.since(m)))
+    }
+    if a.dump_cir { return usage3(ds, "`", flag, "` cannot be combined with `--dump-cir`") }
+    Ok(Parsed.Fine)
+}
+
+// port: __main__.check_variants_args
+fn check_variants_args(a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
+    if a.output.is_none() {
+        return usage(ds, "`--variants` needs `-o DIR` (the directory of the results)")
+    }
+    if a.files.len() > 1 { return usage(ds, "`--variants` needs a single FILE") }
+    if a.emit_llvm or a.emit_deps_path.is_some() or a.dump_cir {
+        return usage(
+            ds,
+            "`--variants` cannot be combined with `--emit-llvm`, `--emit-deps` or `--dump-cir`",
+        )
+    }
+    if a.opt_given or a.debug {
+        return usage(ds, "give -O / -g inside the `--variants` sets, not next to them")
+    }
+    Ok(Parsed.Fine)
+}
+
+// port-partial: __main__.check_test_args (8x: a `--target` this machine cannot run)
+fn check_test_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
+    if a.output.is_some() and not a.variants {
+        return usage(
+            ds,
+            "`-o` is not valid with `test`: the test executable lives in a temporary directory",
+        )
+    }
+    if a.dump_cir {
+        return usage(ds, "`--dump-cir` is not valid with `test` (use `check --dump-cir`)")
+    }
+    if a.emit_deps_path.is_some() {
+        return usage(ds, "`--emit-deps` is not valid with `test` (use `build` or `check`)")
+    }
+    if a.no_run and a.variants {
+        return usage(ds, "`--no-run` cannot be combined with `--variants`")
+    }
+    if a.exact and a.filters == 0 { return usage(ds, "`--exact` needs a `--filter TEXT`") }
+    if a.files.len() > 1 {
+        for f in a.files.iter() {
+            let name = val(argv, *f)
+            if not mem.ends_with(u8, name, ".charmi") {
+                return usage3(
+                    ds,
+                    "unexpected argument `",
+                    name,
+                    "` (several FILEs must all end in `.charmi`; a DIR is tested alone)",
+                )
+            }
+        }
+        if a.emit_llvm_path.is_some() { return usage(ds, "`--emit-llvm=PATH` needs a single FILE") }
+    }
+    Ok(Parsed.Fine)
+}
+
+// port: __main__.check_search_dirs
+// A `-I` root or `--stdlib` that is not a directory.
+fn check_search_dirs(env: &Env, argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
+    for r in a.search_paths.iter() {
+        let d = val(argv, *r)
+        if not driver.is_dir(env, d) {
+            let m = ds.mark()
+            ds.push("`-I` / `--path` directory `")?
+            ds.push(d)?
+            ds.push("` does not exist")?
+            if starts(d, "=") {
+                let rest = after(d, 1)
+                ds.push(" (write `-I ")?
+                ds.push(rest)?
+                ds.push("`, `-I")?
+                ds.push(rest)?
+                ds.push("` or `--path=")?
+                ds.push(rest)?
+                ds.push("`)")?
+            }
+            return Ok(Parsed.Usage(ds.since(m)))
+        }
+    }
+    match a.stdlib {
+        Some(r) => {
+            let d = val(argv, r)
+            if not driver.is_dir(env, d) {
+                return usage3(ds, "`--stdlib` directory `", d, "` does not exist")
+            }
+        },
+        None => {},
+    }
+    Ok(Parsed.Fine)
+}
+
+// -- running a command ---------------------------------------------------------------
+
+/// Output of a command, written at the end (stdout first, as charmi0's
+/// flushes order them per file).
+pub const Out = linear struct {
+    pub stdout: List(u8),
+    pub stderr: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Out {
+        Out { stdout: List(u8).init(alloc), stderr: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Out { stdout, stderr } = self
+        stdout.deinit()
+        stderr.deinit()
+    }
+}
+
+// The usage error `msg`: `error: MSG`, a blank line, the usage text; 2.
+fn usage_error(ds: &Diagnostics, msg: Text, out: &mut Out) Abort!u8 {
+    diag.add(&mut out.stderr, "error: ")?
+    diag.add(&mut out.stderr, ds.get_text(msg))?
+    diag.add(&mut out.stderr, "\n\n")?
+    diag.add(&mut out.stderr, USAGE)?
+    Ok(2)
+}
+
+// port: __main__.main_inner
+/// The command `argv` (without the program name): its exit status, its
+/// output appended to `out`.
+pub fn run(env: &Env, argv: &List([]u8), ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
+    let first = arg(argv, 0)
+    if argv.len() > 0 and
+        (eq(first, "cache") or
+            eq(first, "fmt") or
+            eq(first, "fetch") or
+            eq(first, "update") or
+            eq(first, "audit") or
+            eq(first, "bindgen")) {
+        // Their own flags, dispatched before the build flags are parsed;
+        // fmt and bindgen stay charmi0's (phase 8 plan), the rest are 8x's.
+        let q: []u8 = if eq(first, "cache") {
+            "buildcache.cache_main"
+        } else if eq(first, "fmt") {
+            "fmt.cli.main"
+        } else if eq(first, "audit") {
+            "audit.main"
+        } else if eq(first, "bindgen") {
+            "bindgen.main"
+        } else {
+            "deps.main"
+        }
+        driver.not_ported(ds, q)?
+        ds.render(false, &mut out.stderr)?
+        return Ok(ds.exit_status())
+    }
+    var a = CliArgs.init(ds.alloc())
+    let r = run_args(env, argv, &mut a, ds, out)
+    a.deinit()
+    r
+}
+
+// `run` once the command is one that parses the build flags.
+fn run_args(
+    env: &Env,
+    argv: &List([]u8),
+    a: &mut CliArgs,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    match parse_args(argv, a, ds)? {
+        Parsed.Fine => {},
+        Parsed.Usage(m) => return usage_error(ds, m, out),
+    }
+    if a.help {
+        diag.add(&mut out.stdout, USAGE)?
+        return Ok(0)
+    }
+    match check_search_dirs(env, argv, a, ds)? {
+        Parsed.Fine => {},
+        Parsed.Usage(m) => return usage_error(ds, m, out),
+    }
+    let short = eq(error_format(argv, a), "short")
+    if is(a, "test") {
+        driver.not_ported(ds, "testrun.run_tests")?
+        ds.render(short, &mut out.stderr)?
+        return Ok(ds.exit_status())
+    }
+    if a.files.len() == 0 {
+        return run_package(env, a, short, ds, out)
+    }
+    if a.files.len() == 1 {
+        let r = a.files.get(0) ?? return Err(Abort.Internal)
+        return run_file(env, val(argv, *r), a.dump, short, ds, out)
+    }
+    var status: u8 = 0
+    var k: usize = 0
+    while k < a.files.len() {
+        let r = a.files.get(k) ?? break
+        let path = val(argv, *r)
+        if is_none(a.dump) {
+            diag.add(&mut out.stdout, "==> ")?
+            diag.add(&mut out.stdout, path)?
+            diag.add(&mut out.stdout, " <==\n")?
+        } else {
+            diag.add(&mut out.stdout, "== ")?
+            diag.add(&mut out.stdout, path)?
+            diag.add(&mut out.stdout, "\n")?
+        }
+        // Each file's diagnostics are its own (charmi0 makes a sink per file).
+        var fds = Diagnostics.init(ds.alloc())
+        let got = run_file(env, path, a.dump, short, &mut fds, out)
+        fds.deinit()
+        let st = got?
+        if status == 0 { status = st }
+        k = k +% 1
+    }
+    Ok(status)
+}
+
+// port-partial: __main__.find_package_entry (8f reads the manifest)
+// `build`/`run`/`check` without FILE: the package around the working
+// directory.
+fn run_package(env: &Env, a: &CliArgs, short: bool, ds: &mut Diagnostics, out: &mut Out) Abort!u8 {
+    var dir = List(u8).init(ds.alloc())
+    let found = driver.abspath(".", &mut dir) and driver.find_manifest(env, &mut dir)
+    dir.deinit()
+    if found {
+        driver.not_ported(ds, "project.read_manifest")?
+        ds.render(short, &mut out.stderr)?
+        return Ok(ds.exit_status())
+    }
+    diag.add(&mut out.stderr, "error: `")?
+    diag.add(&mut out.stderr, command(a))?
+    diag.add(
+        &mut out.stderr,
+        "` needs a FILE, or must run inside a package (a directory with `charmi.toml`, here or above)\n\n",
+    )?
+    diag.add(&mut out.stderr, USAGE)?
+    Ok(2)
+}
+
+// port-partial: __main__.run_command (8x: build, run and the variants)
+// One FILE: its compile, its diagnostics, its exit status.
+fn run_file(
+    env: &Env,
+    path: []u8,
+    dump: Dump,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    let r = driver.compile_file(env, path, dump, ds)
+    match r {
+        Ok(_) => {},
+        Err(Abort.TooManyErrors) => {},
+        Err(e) => return Err(e),
+    }
+    ds.render(short, &mut out.stderr)?
+    Ok(ds.exit_status())
+}
+
+// port: __main__.main
+/// charmc's command line: the exit status; everything printed goes to the
+/// standard streams.
+pub fn main(env: &Env) u8 {
+    var arena = match heap.Arena.init(env.allocator()) {
+        Ok(ar) => ar,
+        Err(_) => {
+            _ = env
+                .stderr()
+                .print(
+                    "error[I001]: internal compiler error in the command-line driver: out of memory\n",
+                )
+            return 2
+        },
+    }
+    let status = main_in(env, &arena)
+    arena.deinit()
+    status
+}
+
+fn main_in(env: &Env, arena: &heap.Arena) u8 {
+    let alloc = arena.allocator()
+    var argv = List([]u8).init(alloc)
+    var out = Out.init(alloc)
+    var ds = Diagnostics.init(alloc)
+    let args = env.args()
+    var ok = true
+    var i: usize = 1
+    while i < args.len() {
+        let x = args.get(i) ?? break
+        if argv.push(x).is_err() {
+            ok = false
+            break
+        }
+        i = i +% 1
+    }
+    var status: u8 = 2
+    if ok {
+        match run(env, &argv, &mut ds, &mut out) {
+            Ok(st) => { status = st },
+            Err(e) => {
+                out.stderr.clear()
+                _ = diag.add(
+                    &mut out.stderr,
+                    "error[I001]: internal compiler error in the command-line driver: ",
+                )
+                _ = diag.add(&mut out.stderr, abort_name(e))
+                _ = diag.add(&mut out.stderr, "\n")
+                status = 2
+            },
+        }
+    } else {
+        _ = diag.add(
+            &mut out.stderr,
+            "error[I001]: internal compiler error in the command-line driver: out of memory\n",
+        )
+    }
+    _ = env.stdout().print(out.stdout.as_slice())
+    _ = env.stderr().print(out.stderr.as_slice())
+    ds.deinit()
+    out.deinit()
+    argv.deinit()
+    status
+}
+
+fn abort_name(e: Abort) []u8 {
+    match e {
+        Abort.TooManyErrors => "TooManyErrors",
+        Abort.CompileError => "CompileError",
+        Abort.StackExhausted => "StackExhausted",
+        Abort.Internal => "Internal",
+    }
+}
+
+test "the usage errors of parse_args" {
+    var ds = Diagnostics.init(heap.page())
+    errdefer ds.deinit()
+    var argv = List([]u8).init(heap.page())
+    errdefer argv.deinit()
+    var a = CliArgs.init(heap.page())
+    errdefer a.deinit()
+    argv.push("check")?
+    argv.push("--frob")?
+    let r = parse_args(&argv, &mut a, &mut ds)?
+    let ok = match r {
+        Parsed.Usage(m) => eq(ds.get_text(m), "unknown option `--frob`"),
+        Parsed.Fine => false,
+    }
+    a.deinit()
+    argv.deinit()
+    ds.deinit()
+    testing.expect(ok)?
+}

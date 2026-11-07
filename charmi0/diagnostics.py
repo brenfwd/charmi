@@ -36,6 +36,8 @@ from __future__ import annotations
 import unicodedata
 from dataclasses import dataclass, field
 
+from . import phases
+
 
 class SourceFile:
     """A source file with precomputed line starts for offset -> line/col."""
@@ -168,6 +170,10 @@ class Diagnostic:
     # pre-check does not know (an ``HOpaque`` evaluated at compile time), so
     # a full definition check drops it even though it keeps the rest.
     artefact: bool = False
+    # The pipeline stage that reported it (``phases.current()``, phase 8b,
+    # decisions D-484): never rendered; tests/charmc/harness.py's eligibility
+    # reads it through ``CHARMI0_PHASES_REACHED``.
+    stage: str = ""
 
 
 # Registry of every error code.  Stages may only emit codes listed here; add
@@ -415,6 +421,7 @@ class Diagnostics:
         )
         d.precheck = self.precheck_depth > 0
         d.artefact = d.precheck and self.artefact_depth > 0
+        d.stage = phases.current()
         link_expansion(d)
         self.items.append(d)
         if self.limit_suspended == 0 and self.error_count() >= MAX_ERRORS:
@@ -456,6 +463,7 @@ class Diagnostics:
             severity="warning",
         )
         d.precheck = self.precheck_depth > 0
+        d.stage = phases.current()
         link_expansion(d)
         self.items.append(d)
         return d
@@ -466,6 +474,7 @@ class Diagnostics:
         if self.recording is not None:
             self.recording.append(("note", "", message, span, "", [], [], help))
         d = Diagnostic(code="", message=message, span=span, help=help, severity="note")
+        d.stage = phases.current()
         self.items.append(d)
         return d
 
@@ -493,7 +502,9 @@ class Diagnostics:
 
     def render(self, fmt: str = "human") -> str:
         out = []
-        for d in self.sorted():
+        ordered = self.sorted()
+        phases.note_codes(ordered)
+        for d in ordered:
             out.append(render_short(d) if fmt == "short" else render_human(d))
         if fmt == "human" and self.items:
             n = self.error_count()
@@ -641,6 +652,7 @@ def precheck_errors(diags: Diagnostics, first: int, fn_name: str, name_span: Spa
                 help=f"consume the value on every path, or begin the body with `comptime assert_free("
                      f"{first_param})` if the function only works for free types (spec 6.2, decisions D-148)",
             )
+            c.stage = d.stage
             kept.append(c)
             dropped = True
         elif full and not d.artefact:

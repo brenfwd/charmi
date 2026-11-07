@@ -146,6 +146,7 @@ emitted. The **line** of the primary span is part of the test contract
 | --- | --- | --- |
 | S0xx | lexer/parser | the offending token (an open range `a.. { ... }` in a head: the `..`, D-083) |
 | I001 (formatter) | `fmt.format_source` (phase 5.2) | a formatter bug, nothing written: a cursor mismatch (the token the printer met, `FmtError.offset`), a token or comment not emitted exactly once, or output that does not parse, is not `equiv.equivalent` or holds other comments (the message names the first differing node; start of the file) (D-296, D-297) |
+| I002 (charmc only) | charmc's `driver.not_ported` (phase 8b, D-481) | no span: "not ported yet: QUALNAME", the charmi0 function (a row of tests/charmc/port_map.txt) charmc stops at; exit status 2 like I001; never in charmi0's `ERROR_CODES` (8d's registry diff exempts it), never a pass of the harness; 8y deletes it once everything is ported |
 | N009, D001 (imports), S0xx and N002 of imported files | resolve | the `import` item (a syntax error in an imported file: its token, in that file) (D-084, D-103) |
 | N007 / N001 / T015 (single-item imports) | resolve | the item's segment of the import (`Request` in `import a.b.Request`); T015 (`pub import` of an item or `.*`): the import (D-103) |
 | N010 | resolve | the `package a.b` line (D-102) |
@@ -4429,3 +4430,80 @@ path dependencies in a subdirectory with their own `charmi.toml`
 (`tests/run/dep_path`, `dep_linear`, `tests/test/dep_tests`, the `n007` /
 `n008` / `n009` / `l001` `dep_*` reject packages); tests/lsp/test_packages.py's
 `DependencyPackageTest` covers the language server.
+
+### charmc and the differential harness (phase 8b, D-482..D-490)
+
+charmc (charmc/, the compiler in Charmi; conventions in
+charmc/CONVENTIONS.md) is compared with charmi0 case by case by
+`tests/charmc/harness.py`; `run_tests.py --compiler charmc`,
+`examples/check.py --compiler charmc` and `tests/charmc/std.py` go through it.
+
+* **Dumps** (charmi0 `check`; stdout, then the diagnostics as usual; several
+  FILEs each after a `== PATH` line in argv's spelling, one FILE or package
+  mode none). `--emit-tokens` lexes only (stage `lex`): one line per token,
+  `line:col kind text [value=..] [suffix=..] [byte] [raw] [escaped]
+  [invalid] [deferred=CODE].. [nl] [doc=..]`; a raw group is `line:col group
+  N tokens [unterminated] [nl]`, its tokens indented two spaces, then its
+  closing brace's line with ` end-group`. `--emit-ast` parses only and prints
+  `parser.dump(module, spans=True)`: lists `(head@line:col child ...)` in
+  `node_tree`'s order, optional children `_`, flags as words (`pub`,
+  `line-start`, `value-next-line`, `nl`, `names-env`, `doc="..."`), broken
+  over lines past 100 columns. Scalars: text and doc comments as JSON strings
+  (`lexer.dump_str`, `json.dumps(ensure_ascii=False)`), byte strings the same
+  when UTF-8 else `b"..\xHH.."` (`dump_bytes`), integers in decimal, floats as
+  `float.__repr__`; never Python's `repr` or `id()`. `to_tree`,
+  `format_flat` and `format_pretty` are iterative (a work list; `FlatTree`
+  holds the tree as arrays), so any nesting the parser accepts dumps.
+  Every ast.py field is dumped or listed with a reason in
+  tests/charmc/ast_exclude.txt (tests/unit/test_dumps.py checks it).
+  `--dump-modules` runs through resolve: per module in load order `module
+  NAME path=P roots=[KIND:DIR[@PREFIX], ...] imports=[IMPORT->TARGET, ...]`
+  (`|`-joined targets for a package `.*`, `?` for a failed one) and ` extra`
+  / ` implicit` for the test runner's extra files and std.testing; `test
+  --dump-modules` shows the test executable's graph. Paths are `$STD/...`
+  below the standard library and `$ROOT/...` below the working directory
+  (`resolve.dump_path`). Goldens: tests/charmc/goldens/ (test_dumps.py).
+* **Reached stages.** `charmi0.phases` tracks, always, the stages begun
+  (`stage_X` is `X`; `project.file` is the project stage of a FILE with no
+  charmi.toml above it; `lower` / `linearity` / `borrow` also from sema's
+  `check_comptime_code`, `comptime` per top-level evaluation, `macros` per
+  expansion) and tags each `Diagnostic.stage` (never rendered).
+  `CHARMI0_PHASES_REACHED=FILE` appends `{"argv", "reached", "codes":
+  [[code, stage], ...]}`; the fork server's requests take `phases_path`.
+* **Eligibility.** tests/charmc/stages.txt names the slice each stage's port
+  begins in; charmc/PORTED.md's rows name the slices done. A case is
+  compared once every stage its charmi0 run reached is ported and charmc
+  reports no I002; charmi0's I001 and charmc's I001 / I002 are never a pass.
+  Per corpus case: `check`, the deepest eligible dump mode, `run` at -O0;
+  `cli` mode runs tests/charmc/cli/*.txt (args and set-up lines, in a fresh
+  directory). A mode whose minimum stages are not ported runs no reference.
+* **References** are forked charmi0 runs (`CHARMI0_NO_CACHE=1`) cached in
+  build/charmc/ref/ by sha256 of argv, the working directory, `CHARMI_MAX_
+  NESTING` / `CC` and charmi0's sources; an entry stays valid while its
+  dependencies (a successful check's `--emit-deps`, else the case's files)
+  and std are unchanged.
+* **charmc runs** are subprocesses with `RLIMIT_AS` 1.5 GiB (an inner
+  systemd scope would leave ci.sh's) and a timeout, `CHARMI_CHARMC_PROCS` at
+  once (a quarter of the CPUs, at most 4 so the caps fit 6 GiB); a cap kill
+  is FAIL "memory cap", a timeout FAIL "timeout". `tokens` / `ast` run 50
+  FILEs per process, split at `== PATH`; a batch with any error output runs
+  again file by file.
+* **Comparison**: stdout, stderr, status after `normalize` (temporary
+  directories `$TMPDIR/charmi0-*/`, `$TMPDIR/charmc-*/` -> `<tmp>/`; the
+  compiler's name -> `<compiler>` in the usage text and the D003 / I001 lines,
+  never in a path; D003's note up to "(innermost frames):"), then a reject
+  case's `// expect-error` lines.
+* **Ratchet**: tests/charmc/parity.txt (sorted `MODE CASE`; a listed case
+  that fails, is ineligible or is gone fails the run; `--update-parity` adds
+  the new passes); tests/charmc/divergences.txt (`MODE CASE  # reason
+  (D-NNN)`; such a case is not compared, and one that matches is stale).
+* **Bookkeeping**: tests/charmc/port_map.txt (port_map.py) assigns every def
+  of charmi0 but lsp/, fmt/, bindgen/ to a slice; tests/charmc/check_port.py
+  checks it, the `// port: QUALNAME` lines of charmc (one per row of a done
+  slice), `not_ported("...")` (never a done row), PORTED.md's blobs and the
+  generated charmc/src/usage.charmi (gen_usage.py).
+* **CI**: `charmc-build` (tests/charmc/build.py: build/charmc/<hash>/charmc,
+  three kept) and `charmc` (the harness, examples, std.py, check_port.py, the
+  hash-seed sample, tests/charmc/hashseed.py); `--charmc-full` adds the full
+  hash-seed run; tests/charmc/perf_gate.py is the perf gate (D-489).
+

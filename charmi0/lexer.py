@@ -1082,6 +1082,75 @@ def format_tokens(tokens: list[Token]) -> list[str]:
     return out
 
 
+# -- dump scalars (phase 8b, decisions D-482): the stable spellings both
+# compilers print; never Python's `repr`.
+
+JSON_ESCAPES = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b",
+                "\f": "\\f"}
+HEX_DIGITS = "0123456789abcdef"
+
+
+def dump_str(text: str) -> str:
+    """``text`` as a JSON string (what ``json.dumps(text, ensure_ascii=False)``
+    gives): ``"``, ``\\`` and the control characters escaped, everything
+    else as is."""
+    out: list[str] = ['"']
+    for c in text:
+        esc = JSON_ESCAPES.get(c)
+        if esc is not None:
+            out.append(esc)
+        elif ord(c) < 0x20:
+            out.append("\\u00" + HEX_DIGITS[ord(c) >> 4] + HEX_DIGITS[ord(c) & 15])
+        else:
+            out.append(c)
+    out.append('"')
+    return "".join(out)
+
+
+def dump_bytes(data: bytes) -> str:
+    """A byte string: ``dump_str`` of its text if it is valid UTF-8, else
+    ``b"..."`` with printable ASCII as is (``"`` and ``\\`` escaped),
+    ``\\n`` / ``\\r`` / ``\\t`` and ``\\xHH`` for every other byte."""
+    try:
+        return dump_str(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        pass
+    out: list[str] = ['b"']
+    for b in data:
+        if b == 0x22:
+            out.append('\\"')
+        elif b == 0x5C:
+            out.append("\\\\")
+        elif b == 0x0A:
+            out.append("\\n")
+        elif b == 0x0D:
+            out.append("\\r")
+        elif b == 0x09:
+            out.append("\\t")
+        elif 0x20 <= b < 0x7F:
+            out.append(chr(b))
+        else:
+            out.append("\\x" + HEX_DIGITS[b >> 4] + HEX_DIGITS[b & 15])
+    out.append('"')
+    return "".join(out)
+
+
+def dump_value(v: object) -> str:
+    """A token's or literal's value: ints in decimal, floats as
+    ``float.__repr__``, byte strings ``dump_bytes``, text ``dump_str``."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return float.__repr__(v)
+    if isinstance(v, bytes):
+        return dump_bytes(v)
+    if isinstance(v, str):
+        return dump_str(v)
+    return "?"
+
+
 def format_token(tok: Token) -> str:
     line, col = tok.span.file.line_col(tok.span.start)
     if tok.kind == "group":
@@ -1091,9 +1160,9 @@ def format_token(tok: Token) -> str:
         if tok.nl_before:
             parts.append("nl")
         return " ".join(parts)
-    parts = [f"{line}:{col}", tok.kind, repr(tok.text)]
+    parts = [f"{line}:{col}", tok.kind, dump_str(tok.text)]
     if tok.value is not None and tok.kind != "builtin":
-        parts.append(f"value={tok.value!r}")
+        parts.append("value=" + dump_value(tok.value))
     if tok.suffix is not None:
         parts.append(f"suffix={tok.suffix}")
     if tok.is_byte:
@@ -1110,7 +1179,7 @@ def format_token(tok: Token) -> str:
     if tok.nl_before:
         parts.append("nl")
     if tok.doc is not None:
-        parts.append(f"doc={tok.doc!r}")
+        parts.append("doc=" + dump_str(tok.doc))
     return " ".join(parts)
 
 

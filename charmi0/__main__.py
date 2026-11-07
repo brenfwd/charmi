@@ -123,6 +123,11 @@ commands:
       build to a temporary directory and run it; exits with its status
   check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=human|short] [--stdlib DIR] [-I DIR]...
       front end and CIR checks only (no code generation)
+  check [FILE...] --emit-tokens|--emit-ast|--dump-modules   (also `test [FILE|DIR] --dump-modules`)
+      print FILE's tokens (lex only), its syntax tree (parse only) or the
+      module graph (through resolve) on stdout, in the formats of
+      docs/internals.md "charmc and the differential harness"; several
+      FILEs each under a `== FILE` line
 
   --no-cache (build, run, check, test): neither read nor write the build cache
   ($XDG_CACHE_HOME/charmi0; also CHARMI0_NO_CACHE=1).  The cache holds parsed
@@ -272,6 +277,9 @@ class CliArgs:
         self.target_info: object = None  # targets.TargetInfo, resolved once the flags are read
         self.error_format = "human"
         self.dump_cir = False
+        # Phase 8b (D-482): "tokens" (`--emit-tokens`), "ast" (`--emit-ast`)
+        # or "modules" (`--dump-modules`); "" for none.
+        self.dump = ""
         self.stdlib: str | None = None  # --stdlib DIR (None: resolve.default_stdlib)
         self.search_paths: list[str] = []  # -I DIR / --path DIR (decisions D-100)
         self.manifest: object = None  # project.Manifest of the package built without FILE
@@ -466,6 +474,11 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.no_cache = True
         elif a == "--dump-cir":
             args.dump_cir = True
+        elif a == "--emit-tokens" or a == "--emit-ast" or a == "--dump-modules":
+            kind = DUMP_FLAGS[a]
+            if args.dump != "" and args.dump != kind:
+                raise UsageError("only one of `--emit-tokens`, `--emit-ast` and `--dump-modules` can be given")
+            args.dump = kind
         elif a == "--main-stack" or a.startswith("--main-stack="):
             if a == "--main-stack":
                 text = take_value(argv, i, a)
@@ -576,6 +589,8 @@ def parse_args(argv: list[str]) -> CliArgs:
             raise UsageError("`--emit-deps` needs a path")
         if args.command == "run":
             raise UsageError("`--emit-deps` is not valid with `run` (use `build` or `check`)")
+    if args.dump != "":
+        check_dump_args(args)
     if args.variants is not None:
         check_variants_args(args)
     if args.command == "test":
@@ -609,6 +624,33 @@ def parse_args(argv: list[str]) -> CliArgs:
 def targets_macos(triple: str) -> bool:
     from . import targets
     return targets.os_of_triple(triple) == "macos"
+
+
+# The dump flags of `check` (phase 8b, decisions D-482) and `Options.dump`'s
+# value for each.
+DUMP_FLAGS = {"--emit-tokens": "tokens", "--emit-ast": "ast", "--dump-modules": "modules"}
+
+
+def dump_flag(kind: str) -> str:
+    for flag in DUMP_FLAGS:
+        if DUMP_FLAGS[flag] == kind:
+            return flag
+    return ""
+
+
+def check_dump_args(args: CliArgs) -> None:
+    """`--emit-tokens` / `--emit-ast` / `--dump-modules` (phase 8b, D-482):
+    `check` only (`test` also takes `--dump-modules`), not with
+    `--dump-cir`."""
+    flag = dump_flag(args.dump)
+    if args.command == "test" and args.dump == "modules":
+        if args.variants is not None:
+            raise UsageError("`--variants` cannot be combined with `--dump-modules`")
+        return
+    if args.command != "check":
+        raise UsageError(f"`{flag}` is not valid with `{args.command}` (use `check {flag}`)")
+    if args.dump_cir:
+        raise UsageError(f"`{flag}` cannot be combined with `--dump-cir`")
 
 
 def targets_static(triple: str) -> bool:
@@ -745,7 +787,8 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.openssl = args.openssl
     opts.link_args = list(args.link_args)
     opts.emit_obj_path = args.emit_obj
-    opts.use_cache = not args.dump_cir  # --dump-cir needs the CIR itself
+    opts.use_cache = not args.dump_cir and args.dump == ""  # --dump-cir needs the CIR itself
+    opts.dump = args.dump
     if args.command == "check":
         # `check` checks the tests of the entry FILE, or of the package's
         # modules without FILE; `build` / `run` ignore them (phase 5a, D-211).
@@ -757,6 +800,9 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
         diags.items.append(d)
     assert args.file is not None
     res = driver.compile_file(args.file, opts, diags)
+    if res.dump != "":
+        sys.stdout.write(res.dump)
+        sys.stdout.flush()
     if args.dump_cir and res.program is not None:
         from . import cir
         sys.stdout.write(cir.format_program(res.program))
@@ -1043,7 +1089,10 @@ def main_inner(argv: list[str]) -> int:
         status = 0
         for path in args.files:
             args.file = path
-            sys.stdout.write(f"==> {path} <==\n")
+            if args.dump != "":
+                sys.stdout.write(f"== {path}\n")  # what the harness splits a batch by (D-482)
+            else:
+                sys.stdout.write(f"==> {path} <==\n")
             sys.stdout.flush()
             st = run_command(args)
             if status == 0:

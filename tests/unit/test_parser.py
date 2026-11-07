@@ -301,7 +301,7 @@ class Items(unittest.TestCase):
         c = mod.items[0]
         assert isinstance(c, ast.ConstDecl)
         self.assertEqual([a.name for a in c.attrs], ["link"])
-        self.assertEqual(sexp(c.attrs[0]), '(@link b\'z\')')
+        self.assertEqual(sexp(c.attrs[0]), '(@link "z")')
         # `@repr` belongs to the type expression (D-041, phase 6a D-330).
         assert isinstance(c.value, ast.StructType)
         self.assertEqual(sexp(c.value.attrs[0]), "(@repr c)")
@@ -315,7 +315,7 @@ class Items(unittest.TestCase):
         e = mod.items[2]
         assert isinstance(e, ast.FnDecl)
         self.assertTrue(e.is_pub)
-        self.assertEqual(sexp(e.attrs[0]), "(@export b'charmi_entry')")
+        self.assertEqual(sexp(e.attrs[0]), '(@export "charmi_entry")')
         t = mod.items[3]
         assert isinstance(t, ast.ConstDecl) and isinstance(t.value, ast.StructType)
         self.assertEqual(sexp(t.value.attrs[0]), "(@not_send)")
@@ -323,7 +323,7 @@ class Items(unittest.TestCase):
     def test_trailing_attributes_become_module_attrs(self):
         mod = parse_ok(self, 'extern "c" { fn f() }\n\n@link("z")            // -lz\n@link("LLVM-18")\n')
         self.assertEqual(len(mod.items), 1)
-        self.assertEqual([sexp(a) for a in mod.attrs], ["(@link b'z')", "(@link b'LLVM-18')"])
+        self.assertEqual([sexp(a) for a in mod.attrs], ['(@link "z")', '(@link "LLVM-18")'])
 
     def test_attributes_on_type_expressions(self):
         c = parse_ok(self, "const S = @repr(c) struct { a: u8 }").items[0]
@@ -583,7 +583,7 @@ class Prefix(unittest.TestCase):
     def test_literals(self):
         self.assertEqual(E("5u8"), "5u8")
         self.assertEqual(E("1.5"), "1.5")
-        self.assertEqual(E('"hi\\n"'), "b'hi\\n'")
+        self.assertEqual(E('"hi\\n"'), '"hi\\n"')
         self.assertEqual(E("'a'"), "(char 97)")
         self.assertEqual(E("b'a'"), "(byte 97)")
         self.assertEqual(E("true"), "true")
@@ -681,7 +681,7 @@ class ControlFlow(unittest.TestCase):
         self.assertTrue(e.is_comptime)
         assert isinstance(e.else_, ast.If)
         self.assertTrue(e.else_.is_comptime)
-        self.assertEqual(sexp(e), "(comptime-if (. T linear) (block (tail (@compile_error b'x'))) (comptime-if B (block)))")
+        self.assertEqual(sexp(e), "(comptime-if (. T linear) (block (tail (@compile_error \"x\"))) (comptime-if B (block)))")
         self.assertEqual(E("comptime if not T.kind_of.is_numeric() {}"), "(comptime-if (not (call (. (. T kind_of) is_numeric))) (block))")
 
     def test_loops(self):
@@ -736,7 +736,7 @@ class ControlFlow(unittest.TestCase):
         self.assertEqual(
             pats,
             [
-                "_", "n", "0", "-1", "(char 97)", "b's'", "true", "(enumpat Some v)",
+                "_", "n", "0", "-1", "(char 97)", '"s"', "true", "(enumpat Some v)",
                 "(enumpat Err (tuplepat e s))", "(enumpat (. Color Red))", "(enumpat .Green)",
                 "(enumpat .Wrap y)", "(structpat Point (x 0) (y y))", "(structpat P (a a) ..)",
                 "(tuplepat p q)", "(| (enumpat Ok 0) (enumpat Err _))", "(enumpat V (tuplepat a b))",
@@ -816,7 +816,7 @@ class ControlFlow(unittest.TestCase):
         self.assertEqual(E("quote { $a.b.0 c }"), "(quote ($ (. (. a b) 0)) c)")
         self.assertEqual(E("quote { $a.$b }"), "(quote ($ a) . ($ b))")
         self.assertEqual(E("quote { ($e).name }"), "(quote (Paren ($ e)) . name)")
-        self.assertEqual(E('quote { "$x" }'), "(quote '\"$x\"')")
+        self.assertEqual(E('quote { "$x" }'), '(quote "\\"$x\\"")')
         self.assertEqual(E("quote { $( $f.name : $f.ty, )* }"),
                          "(quote ($* ($ (. f name)) : ($ (. f ty)) ,))")
         self.assertEqual(E("quote { $( a $( $xs )* )* }"), "(quote ($* a ($* ($ xs))))")
@@ -894,11 +894,11 @@ class ControlFlow(unittest.TestCase):
 
     def test_builtins_and_dot_names(self):
         self.assertEqual(E("@This()"), "(@This)")
-        self.assertEqual(E("@compile_error(\"no\")"), "(@compile_error b'no')")
+        self.assertEqual(E("@compile_error(\"no\")"), '(@compile_error "no")')
         self.assertEqual(E("@set_eval_quota(10, a = 1)"), "(@set_eval_quota 10 (= a 1))")
         self.assertEqual(E(".Expr"), ".Expr")
         self.assertEqual(E("Ast(.Expr)"), "(call Ast .Expr)")
-        self.assertEqual(E("fmt(\"{} {}\", a, b,)"), "(call fmt b'{} {}' a b)")
+        self.assertEqual(E("fmt(\"{} {}\", a, b,)"), '(call fmt "{} {}" a b)')
         self.assertEqual(E(".Some(1)"), "(call .Some 1)")
         bc = expr("@bit_cast(x)")
         assert isinstance(bc, ast.BuiltinCall)
@@ -937,7 +937,8 @@ class NewlineRules(unittest.TestCase):
     def test_other_operators_continue(self):
         self.assertEqual(body(self, "let a = b\n + c"), "(block (let a _ (+ b c)))")
         self.assertEqual(body(self, "let a = b\n  or c"), "(block (let a _ (or b c)))")
-        self.assertEqual(body(self, "let a = x\n  .foo()\n  .bar"), "(block (let a _ (. (call (. x foo)) bar)))")
+        self.assertEqual(body(self, "let a = x\n  .foo()\n  .bar"),
+                         "(block (let a _ (. line-start (call (. line-start x foo)) bar)))")
         self.assertEqual(body(self, "let a = f()\n  ?"), "(block (let a _ (? (call f))))")
         self.assertEqual(body(self, "let a = x\n as u8"), "(block (let a _ (as x u8)))")
 
@@ -1040,7 +1041,7 @@ class ErrorRecovery(unittest.TestCase):
         fn = mod.items[0]
         assert isinstance(fn, ast.FnDecl) and fn.body is not None
         # the unterminated string still yields a StrLit; `1 # 2` lexes as `1 2`
-        self.assertEqual(sexp(fn.body), "(block (let s _ b'abc') (let t _ 1) (tail 2))")
+        self.assertEqual(sexp(fn.body), '(block (let s _ "abc") (let t _ 1) (tail 2))')
 
 
 # ---------------------------------------------------------------------------
@@ -1324,8 +1325,8 @@ class RawGroupParseTests(unittest.TestCase):
         assert isinstance(fn2, ast.FnDecl)
         self.assertEqual(sexp(fn2.params[0]), "(comptime t (.. Tokens))")
         # trailing commas after the last fixed argument and after the rest
-        self.assertEqual(sexp(expr('fmt("x",)')), "(call fmt b'x')")
-        self.assertEqual(sexp(expr('fmt("{}", a,)')), "(call fmt b'{}' a)")
+        self.assertEqual(sexp(expr('fmt("x",)')), '(call fmt "x")')
+        self.assertEqual(sexp(expr('fmt("{}", a,)')), '(call fmt "{}" a)')
 
     def test_block_parse_is_kept_for_the_block_reading(self):
         e = expr("f({ let y = 1\n y })")

@@ -26,7 +26,9 @@ server -> client on its standard output)::
 
     {"id": N, "argv": [...], "cwd": DIR, "stdout": PATH, "stderr": PATH}
         (optionally "env": {NAME: VALUE} to add to the child's environment,
-        and "hooks": {...}, tests/corpus_hooks.py)
+        "hooks": {...}, tests/corpus_hooks.py, and "phases_path": PATH,
+        the child's CHARMI0_PHASES_REACHED -- the stages it reached and the
+        codes it rendered, phase 8b, decisions D-484)
     {"kill": N}
     -> {"id": N, "pid": PID}          once the child runs
     -> {"id": N, "status": WAITSTATUS, "cpu": SECONDS} once it exited
@@ -101,6 +103,8 @@ def child(req: dict, close_fds: list[int]) -> None:
         os.chdir(req["cwd"])
         for k, v in req.get("env", {}).items():
             os.environ[k] = v
+        if req.get("phases_path"):
+            os.environ["CHARMI0_PHASES_REACHED"] = req["phases_path"]
         sys.argv = ["charmi0"] + list(req["argv"])
         if req.get("hooks"):
             # tests/run_tests.py --check-front-unchanged / --trap-audit.
@@ -308,12 +312,14 @@ class CompileServer:
         return True
 
     def run(self, argv: list[str], cwd: str, timeout: float, tmpdir: str,
-            hooks: dict | None = None, env: dict[str, str] | None = None) -> Outcome:
+            hooks: dict | None = None, env: dict[str, str] | None = None,
+            phases_path: str = "") -> Outcome:
         """``python -m charmi0 ARGV`` in ``cwd`` (forked), its output in
         files below ``tmpdir``; killed after ``timeout`` seconds.  ``env``
         is set in the child's environment (the server's, plus these).
         With ``hooks``, the child first runs ``corpus_hooks.install(hooks)``
-        (tests/corpus_hooks.py)."""
+        (tests/corpus_hooks.py).  ``phases_path``: the file the child appends
+        its reached stages to (``charmi0.phases``, D-484)."""
         res = Outcome()
         with self.lock:
             rid = self.next_id
@@ -327,6 +333,8 @@ class CompileServer:
                 req["hooks"] = hooks
             if env is not None:
                 req["env"] = env
+            if phases_path != "":
+                req["phases_path"] = phases_path
             ok = not self.dead and self.send(req)
         try:
             if not ok:

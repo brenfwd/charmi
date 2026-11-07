@@ -66,7 +66,7 @@ import sys
 
 from . import ast
 from .diagnostics import Diagnostic, Diagnostics, Label, SourceFile, Span, TooManyErrors
-from .lexer import LexError, Token, format_tokens, lex, relex_group, tok_list
+from .lexer import LexError, Token, dump_bytes, dump_str, dump_value, format_tokens, lex, relex_group, tok_list
 
 
 class ParseError(Exception):
@@ -2837,10 +2837,22 @@ def kind_noun(kind: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# S-expression dump (debugging and unit tests)
+# S-expression dump (debugging, unit tests and `check --emit-ast`, phase 8b,
+# decisions D-482)
 #
 # ``to_tree`` turns a node into nested lists of strings; ``sexp`` prints it on
-# one line, ``dump`` breaks long lists over several indented lines.
+# one line, ``dump`` breaks long lists over several indented lines.  All
+# three are iterative (a work list, no recursion), so any nesting the parser
+# accepts dumps without D003.  Scalars are spelled by ``lexer.dump_value`` /
+# ``dump_str`` / ``dump_bytes`` (never Python's ``repr``); ``_`` is an absent
+# optional child.
+
+
+class Pending:
+    """A child node whose tree ``to_tree`` has not made yet."""
+
+    def __init__(self, node: object):
+        self.node = node
 
 
 def sexp(node: object, spans: bool = False) -> str:
@@ -2851,30 +2863,118 @@ def dump(node: object, spans: bool = False, width: int = 100) -> str:
     return format_pretty(to_tree(node, spans), 0, width)
 
 
+def to_tree(node: object, spans: bool) -> object:
+    """The tree of ``node``: ``node_tree`` of it, then of every ``Pending``
+    child, through a work list of the lists still holding some."""
+    top: list = [Pending(node)]
+    work: list[list] = [top]
+    while len(work) > 0:
+        lst = work.pop()
+        i = 0
+        while i < len(lst):
+            x = lst[i]
+            while isinstance(x, Pending):
+                x = node_tree(x.node, spans)
+            lst[i] = x
+            if isinstance(x, list):
+                work.append(x)
+            i += 1
+    return top[0]
+
+
+class FlatTree:
+    """A tree as arrays, in pre-order: ``atoms[k]`` the string of node ``k``
+    (None for a list), ``kids[k]`` a list's children, ``width[k]`` the
+    length of its one-line spelling."""
+
+    def __init__(self, t: object):
+        self.atoms: list[str | None] = []
+        self.kids: list[list[int]] = []
+        self.width: list[int] = []
+        stack: list[tuple[object, int]] = [(t, -1)]
+        while len(stack) > 0:
+            x, parent = stack.pop()
+            k = len(self.atoms)
+            if parent >= 0:
+                self.kids[parent].append(k)
+            if isinstance(x, list):
+                self.atoms.append(None)
+                self.kids.append([])
+                self.width.append(0)
+                j = len(x) - 1
+                while j >= 0:
+                    stack.append((x[j], k))
+                    j -= 1
+            else:
+                s = x if isinstance(x, str) else "?"
+                self.atoms.append(s)
+                self.kids.append([])
+                self.width.append(len(s))
+        k = len(self.atoms) - 1
+        while k >= 0:  # children come after their list in pre-order
+            if self.atoms[k] is None:
+                w = 2
+                for c in self.kids[k]:
+                    w += self.width[c]
+                if len(self.kids[k]) > 1:
+                    w += len(self.kids[k]) - 1
+                self.width[k] = w
+            k -= 1
+
+    def flat(self, k: int, out: list[str]) -> None:
+        """Append node ``k``'s one-line spelling to ``out``."""
+        stack: list[tuple[int, int]] = [(k, 0)]
+        while len(stack) > 0:
+            n, pos = stack.pop()
+            a = self.atoms[n]
+            if a is not None:
+                out.append(a)
+                continue
+            kids = self.kids[n]
+            if pos == 0:
+                out.append("(")
+            if pos >= len(kids):
+                out.append(")")
+                continue
+            if pos > 0:
+                out.append(" ")
+            stack.append((n, pos + 1))
+            stack.append((kids[pos], 0))
+
+
 def format_flat(t: object) -> str:
-    if isinstance(t, str):
-        return t
-    parts: list[str] = []
-    if isinstance(t, list):
-        for c in t:
-            parts.append(format_flat(c))
-    return "(" + " ".join(parts) + ")"
+    ft = FlatTree(t)
+    out: list[str] = []
+    ft.flat(0, out)
+    return "".join(out)
 
 
 def format_pretty(t: object, indent: int, width: int) -> str:
-    flat = format_flat(t)
-    if isinstance(t, str) or indent + len(flat) <= width:
-        return flat
-    out = "("
-    first = True
-    if isinstance(t, list):
-        for c in t:
-            if first:
-                out += format_pretty(c, indent + 1, width)
-                first = False
-            else:
-                out += "\n" + " " * (indent + 2) + format_pretty(c, indent + 2, width)
-    return out + ")"
+    """A list that fits in ``width`` columns from ``indent`` on one line, else
+    its first child after the ``(`` and each other on a line of its own,
+    indented two more."""
+    ft = FlatTree(t)
+    out: list[str] = []
+    stack: list[tuple[int, int, int]] = [(0, indent, -1)]
+    while len(stack) > 0:
+        n, ind, pos = stack.pop()
+        if pos < 0:
+            if ft.atoms[n] is not None or ind + ft.width[n] <= width:
+                ft.flat(n, out)
+                continue
+            out.append("(")
+            pos = 0
+        kids = ft.kids[n]
+        if pos >= len(kids):
+            out.append(")")
+            continue
+        stack.append((n, ind, pos + 1))
+        if pos == 0:
+            stack.append((kids[0], ind + 1, -1))
+        else:
+            out.append("\n" + " " * (ind + 2))
+            stack.append((kids[pos], ind + 2, -1))
+    return "".join(out)
 
 
 def head(name: str, node: ast.Node, spans: bool) -> str:
@@ -2886,13 +2986,13 @@ def head(name: str, node: ast.Node, spans: bool) -> str:
 def opt_tree(node: object, spans: bool) -> object:
     if node is None:
         return "_"
-    return to_tree(node, spans)
+    return Pending(node)
 
 
 def attrs_tree(attrs: list[ast.Attribute], spans: bool) -> list:
     out: list = []
     for a in attrs:
-        out.append(to_tree(a, spans))
+        out.append(Pending(a))
     return out
 
 
@@ -2902,26 +3002,32 @@ def item_flags(item: ast.Item) -> list:
         out.append("pub")
     if item.pub_package:
         out.append("pub-package")
+    if item.doc is not None:
+        out.append("doc=" + dump_str(item.doc))
     return out
 
 
-def to_tree(node: object, spans: bool) -> object:
+def node_tree(node: object, spans: bool) -> object:
+    """One node's tree, its child nodes left as ``Pending`` (``to_tree``
+    expands them)."""
     # -- items --
     if isinstance(node, ast.Module):
         t: list = [head("module", node, spans)]
+        if node.names_env:
+            t.append("names-env")
         if node.package is not None:
             t.append(["package", ".".join(node.package)])
         for a in node.attrs:
-            t.append(to_tree(a, spans))
+            t.append(Pending(a))
         for it in node.items:
-            t.append(to_tree(it, spans))
+            t.append(Pending(it))
         return t
     if isinstance(node, ast.Attribute):
         t = [head("@" + node.name, node, spans)]
         for e in node.args:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         for kw in node.kwargs:
-            t.append(["=", kw[0], to_tree(kw[1], spans)])
+            t.append(["=", kw[0], Pending(kw[1])])
         return t
     if isinstance(node, ast.FnDecl):
         t = [head("fn", node, spans), node.name]
@@ -2931,20 +3037,20 @@ def to_tree(node: object, spans: bool) -> object:
         if node.is_extern:
             t.append("extern")
         elif node.abi is not None:
-            t.append("extern \"" + node.abi + "\"")  # an item-level `extern "c" fn` (D-333)
+            t.append("extern " + dump_str(node.abi))  # an item-level `extern "c" fn` (D-333)
         t.extend(attrs_tree(node.attrs, spans))
         ps: list = ["params"]
         for p in node.params:
-            ps.append(to_tree(p, spans))
+            ps.append(Pending(p))
         if node.is_variadic:
             ps.append("...")
         t.append(ps)
         t.append(opt_tree(node.ret, spans))
         if node.body is not None:
-            t.append(to_tree(node.body, spans))
+            t.append(Pending(node.body))
         return t
     if isinstance(node, ast.Param):
-        ty_tree = to_tree(node.ty, spans)
+        ty_tree = Pending(node.ty)
         if node.rest:
             ty_tree = ["..", ty_tree]  # a variadic macro parameter (phase 5.1c)
         if node.is_comptime:
@@ -2968,66 +3074,84 @@ def to_tree(node: object, spans: bool) -> object:
                 p = p + ".*"
         t = [head("import", node, spans), p]
         t.extend(item_flags(node))
+        t.extend(attrs_tree(node.attrs, spans))
         if node.alias is not None:
             t.append("as")
             t.append(node.alias)
         return t
     if isinstance(node, ast.ExternBlock):
-        t = [head("extern", node, spans), '"' + node.abi + '"']
+        t = [head("extern", node, spans), dump_str(node.abi)]
         t.extend(item_flags(node))
         t.extend(attrs_tree(node.attrs, spans))
         for f in node.fns:
-            t.append(to_tree(f, spans))
+            t.append(Pending(f))
         return t
     if isinstance(node, ast.TestDecl):
-        return [head("test", node, spans), '"' + node.name + '"', to_tree(node.body, spans)]
+        t = [head("test", node, spans), dump_str(node.name)]
+        t.extend(item_flags(node))
+        t.extend(attrs_tree(node.attrs, spans))
+        if len(node.params) > 0:
+            ps4: list = ["params"]
+            for p in node.params:
+                ps4.append(Pending(p))
+            t.append(ps4)
+        t.append(Pending(node.body))
+        return t
     if isinstance(node, ast.ComptimeItem):
-        return [head("comptime-item", node, spans), to_tree(node.body, spans)]
+        t = [head("comptime-item", node, spans)]
+        t.extend(item_flags(node))
+        t.extend(attrs_tree(node.attrs, spans))
+        t.append(Pending(node.body))
+        return t
     if isinstance(node, ast.MacroItem):
-        return [head("macro", node, spans), to_tree(node.expr, spans)]
+        t = [head("macro", node, spans)]
+        t.extend(item_flags(node))
+        t.extend(attrs_tree(node.attrs, spans))
+        t.append(Pending(node.expr))
+        return t
     # -- statements --
     if isinstance(node, ast.Let):
-        return [head("let", node, spans), to_tree(node.pattern, spans), opt_tree(node.ty, spans), to_tree(node.value, spans)]
+        return [head("let", node, spans), Pending(node.pattern), opt_tree(node.ty, spans), Pending(node.value)]
     if isinstance(node, ast.Var):
-        return [head("var", node, spans), node.name, opt_tree(node.ty, spans), to_tree(node.value, spans)]
+        return [head("var", node, spans), node.name, opt_tree(node.ty, spans), Pending(node.value)]
     if isinstance(node, ast.Assign):
-        return [head(node.op, node, spans), to_tree(node.target, spans), to_tree(node.value, spans)]
+        return [head(node.op, node, spans), Pending(node.target), Pending(node.value)]
     if isinstance(node, ast.ExprStmt):
-        return to_tree(node.expr, spans)
+        return Pending(node.expr)
     if isinstance(node, ast.Defer):
-        return [head("defer", node, spans), to_tree(node.body, spans)]
+        return [head("defer", node, spans), Pending(node.body)]
     if isinstance(node, ast.ErrDefer):
-        return [head("errdefer", node, spans), to_tree(node.call, spans)]
+        return [head("errdefer", node, spans), Pending(node.call)]
     if isinstance(node, ast.ConstStmt):
-        return to_tree(node.decl, spans)
+        return Pending(node.decl)
     # -- patterns --
     if isinstance(node, ast.WildPat):
         return head("_", node, spans)
     if isinstance(node, ast.BindPat):
         return head(node.name, node, spans)
     if isinstance(node, ast.LitPat):
-        return to_tree(node.value, spans)
+        return Pending(node.value)
     if isinstance(node, ast.EnumPat):
-        t = [head("enumpat", node, spans), to_tree(node.path, spans)]
+        t = [head("enumpat", node, spans), Pending(node.path)]
         if node.sub is not None:
-            t.append(to_tree(node.sub, spans))
+            t.append(Pending(node.sub))
         return t
     if isinstance(node, ast.StructPat):
-        t = [head("structpat", node, spans), to_tree(node.path, spans)]
+        t = [head("structpat", node, spans), Pending(node.path)]
         for fp in node.fields:
-            t.append([fp.name, to_tree(fp.pattern, spans)])
+            t.append([fp.name, Pending(fp.pattern)])
         if node.has_rest:
             t.append("..")
         return t
     if isinstance(node, ast.TuplePat):
         t = [head("tuplepat", node, spans)]
         for e in node.elems:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         return t
     if isinstance(node, ast.OrPat):
         t = [head("|", node, spans)]
         for e in node.alts:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         return t
     # -- expressions --
     if isinstance(node, ast.IntLit):
@@ -3036,14 +3160,14 @@ def to_tree(node: object, spans: bool) -> object:
             s += node.suffix
         return head(s, node, spans)
     if isinstance(node, ast.FloatLit):
-        s = repr(node.value)
+        s = dump_value(node.value)
         if node.suffix is not None:
             s += node.suffix
         return head(s, node, spans)
     if isinstance(node, ast.StrLit):
         if node.is_raw:
-            return [head("raw", node, spans), repr(node.value)]
-        return head(repr(node.value), node, spans)
+            return [head("raw", node, spans), dump_bytes(node.value)]
+        return head(dump_bytes(node.value), node, spans)
     if isinstance(node, ast.CharLit):
         if node.is_byte:
             return [head("byte", node, spans), str(node.value)]
@@ -3059,11 +3183,13 @@ def to_tree(node: object, spans: bool) -> object:
     if isinstance(node, ast.DotName):
         return head("." + str(node.ident), node, spans)
     if isinstance(node, ast.Field):
-        return [head(".", node, spans), to_tree(node.base, spans), node.name]
+        if node.line_start:
+            return [head(".", node, spans), "line-start", Pending(node.base), node.name]
+        return [head(".", node, spans), Pending(node.base), node.name]
     if isinstance(node, ast.Index):
-        return [head("index", node, spans), to_tree(node.base, spans), to_tree(node.index, spans)]
+        return [head("index", node, spans), Pending(node.base), Pending(node.index)]
     if isinstance(node, ast.SliceExpr):
-        return [head("slice", node, spans), to_tree(node.base, spans), opt_tree(node.lo, spans), opt_tree(node.hi, spans)]
+        return [head("slice", node, spans), Pending(node.base), opt_tree(node.lo, spans), opt_tree(node.hi, spans)]
     if isinstance(node, ast.RawGroup):
         return [head("rawgroup", node, spans), str(len(node.tokens))]
     if isinstance(node, ast.Call):
@@ -3072,42 +3198,42 @@ def to_tree(node: object, spans: bool) -> object:
             t.append("paren-less")
         elif node.trailing_group:
             t.append("trailing")
-        t.append(to_tree(node.callee, spans))
+        t.append(Pending(node.callee))
         for e in node.args:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         return t
     if isinstance(node, ast.BuiltinCall):
         t = [head("@" + node.name, node, spans)]
         for e in node.args:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         for kw in node.kwargs:
-            t.append(["=", kw[0], to_tree(kw[1], spans)])
+            t.append(["=", kw[0], Pending(kw[1])])
         return t
     if isinstance(node, ast.Unary):
-        return [head(node.op, node, spans), to_tree(node.operand, spans)]
+        return [head(node.op, node, spans), Pending(node.operand)]
     if isinstance(node, ast.Try):
-        return [head("?", node, spans), to_tree(node.operand, spans)]
+        return [head("?", node, spans), Pending(node.operand)]
     if isinstance(node, ast.Binary):
-        return [head(node.op, node, spans), to_tree(node.lhs, spans), to_tree(node.rhs, spans)]
+        return [head(node.op, node, spans), Pending(node.lhs), Pending(node.rhs)]
     if isinstance(node, ast.Cast):
-        return [head("as", node, spans), to_tree(node.expr, spans), to_tree(node.ty, spans)]
+        return [head("as", node, spans), Pending(node.expr), Pending(node.ty)]
     if isinstance(node, ast.StructLit):
-        t = [head("structlit", node, spans), to_tree(node.ty, spans)]
+        t = [head("structlit", node, spans), Pending(node.ty)]
         for fi in node.fields:
-            t.append([fi.name, to_tree(fi.value, spans)])
+            t.append([fi.name, Pending(fi.value)])
         return t
     if isinstance(node, ast.ArrayLit):
         t = [head("array", node, spans)]
         for e in node.elems:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         return t
     if isinstance(node, ast.Tuple):
         t = [head("tuple", node, spans)]
         for e in node.elems:
-            t.append(to_tree(e, spans))
+            t.append(Pending(e))
         return t
     if isinstance(node, ast.Paren):
-        return [head("paren", node, spans), to_tree(node.inner, spans)]
+        return [head("paren", node, spans), Pending(node.inner)]
     if isinstance(node, ast.Block):
         name = "block"
         if node.is_unsafe:
@@ -3116,42 +3242,44 @@ def to_tree(node: object, spans: bool) -> object:
             name = "comptime-block"
         t = [head(name, node, spans)]
         for st in node.stmts:
-            t.append(to_tree(st, spans))
+            t.append(Pending(st))
         if node.tail is not None:
-            t.append(["tail", to_tree(node.tail, spans)])
+            t.append(["tail", Pending(node.tail)])
         return t
     if isinstance(node, ast.If):
         name = "if"
         if node.is_comptime:
             name = "comptime-if"
-        t = [head(name, node, spans), to_tree(node.cond, spans), to_tree(node.then, spans)]
+        t = [head(name, node, spans), Pending(node.cond), Pending(node.then)]
         if node.else_ is not None:
-            t.append(to_tree(node.else_, spans))
+            t.append(Pending(node.else_))
         return t
     if isinstance(node, ast.Match):
-        t = [head("match", node, spans), to_tree(node.scrutinee, spans)]
+        t = [head("match", node, spans), Pending(node.scrutinee)]
         for arm in node.arms:
-            t.append([head("arm", arm, spans), to_tree(arm.pattern, spans), to_tree(arm.body, spans)])
+            t.append([head("arm", arm, spans), Pending(arm.pattern), Pending(arm.body)])
         return t
     if isinstance(node, ast.While):
-        return [head("while", node, spans), to_tree(node.cond, spans), to_tree(node.body, spans)]
+        return [head("while", node, spans), Pending(node.cond), Pending(node.body)]
     if isinstance(node, ast.For):
         name = "for"
         if node.is_comptime:
             name = "comptime-for"
-        return [head(name, node, spans), to_tree(node.pattern, spans), to_tree(node.iter, spans), to_tree(node.body, spans)]
+        return [head(name, node, spans), Pending(node.pattern), Pending(node.iter), Pending(node.body)]
     if isinstance(node, ast.Loop):
-        return [head("loop", node, spans), to_tree(node.body, spans)]
+        return [head("loop", node, spans), Pending(node.body)]
     if isinstance(node, ast.Break):
         if node.value is None:
             return [head("break", node, spans)]
-        return [head("break", node, spans), to_tree(node.value, spans)]
+        return [head("break", node, spans), Pending(node.value)]
     if isinstance(node, ast.Continue):
         return [head("continue", node, spans)]
     if isinstance(node, ast.Return):
         if node.value is None:
             return [head("return", node, spans)]
-        return [head("return", node, spans), to_tree(node.value, spans)]
+        if node.value_on_next_line:
+            return [head("return", node, spans), "value-next-line", Pending(node.value)]
+        return [head("return", node, spans), Pending(node.value)]
     if isinstance(node, ast.Closure):
         caps: list = ["captures"]
         for c in node.captures:
@@ -3163,31 +3291,33 @@ def to_tree(node: object, spans: bool) -> object:
                 caps.append(c.name)
         ps2: list = ["params"]
         for p in node.params:
-            ps2.append(to_tree(p, spans))
-        return [head("closure", node, spans), caps, ps2, opt_tree(node.ret, spans), to_tree(node.body, spans)]
+            ps2.append(Pending(p))
+        return [head("closure", node, spans), caps, ps2, opt_tree(node.ret, spans), Pending(node.body)]
     if isinstance(node, ast.Quote):
         t = [head("quote", node, spans)]
         for part in node.parts:
-            t.append(to_tree(part, spans))
+            t.append(Pending(part))
         return t
     if isinstance(node, ast.QuoteTok):
         tok = node.tok
         assert isinstance(tok, Token)
         text = tok.text
         if tok.kind == "str" or tok.kind == "char" or text == "(" or text == ")" or text == " ":
-            text = repr(text)
+            text = dump_str(text)
         return head(text, node, spans)
     if isinstance(node, ast.QuoteGroup):
         t = [head(node.delim, node, spans)]
         for part in node.parts:
-            t.append(to_tree(part, spans))
+            t.append(Pending(part))
         return t
     if isinstance(node, ast.QuoteSplice):
-        return [head("$", node, spans), to_tree(node.expr, spans)]
+        if node.nl_before:
+            return [head("$", node, spans), "nl", Pending(node.expr)]
+        return [head("$", node, spans), Pending(node.expr)]
     if isinstance(node, ast.QuoteRepeat):
         t = [head("$*", node, spans)]
         for part in node.parts:
-            t.append(to_tree(part, spans))
+            t.append(Pending(part))
         return t
     # -- type expressions --
     if isinstance(node, ast.StructType):
@@ -3201,17 +3331,17 @@ def to_tree(node: object, spans: bool) -> object:
             t.append("package-destructure")
         t.extend(attrs_tree(node.attrs, spans))
         for fd in node.fields:
-            t.append(to_tree(fd, spans))
+            t.append(Pending(fd))
         for d in node.decls:
-            t.append(to_tree(d, spans))
+            t.append(Pending(d))
         return t
     if isinstance(node, ast.InterfaceType):
         t = [head("interface", node, spans)]
         t.extend(attrs_tree(node.attrs, spans))
         for em in node.embeds:
-            t.append(["embed", to_tree(em, spans)])
+            t.append(["embed", Pending(em)])
         for d in node.decls:
-            t.append(to_tree(d, spans))
+            t.append(Pending(d))
         return t
     if isinstance(node, ast.FieldDecl):
         t = [head("field", node, spans), node.name]
@@ -3219,7 +3349,7 @@ def to_tree(node: object, spans: bool) -> object:
             t.append("pub")
         if node.pub_package:
             t.append("pub-package")
-        t.append(to_tree(node.ty, spans))
+        t.append(Pending(node.ty))
         return t
     if isinstance(node, ast.EnumType):
         name = "enum"
@@ -3232,60 +3362,60 @@ def to_tree(node: object, spans: bool) -> object:
             t.append("package-destructure")
         t.extend(attrs_tree(node.attrs, spans))
         if node.tag_ty is not None:
-            t.append(["tag", to_tree(node.tag_ty, spans)])
+            t.append(["tag", Pending(node.tag_ty)])
         for v in node.variants:
-            t.append(to_tree(v, spans))
+            t.append(Pending(v))
         for d in node.decls:
-            t.append(to_tree(d, spans))
+            t.append(Pending(d))
         return t
     if isinstance(node, ast.VariantDecl):
         if node.payload is None:
             return [head("variant", node, spans), node.name]
-        return [head("variant", node, spans), node.name, to_tree(node.payload, spans)]
+        return [head("variant", node, spans), node.name, Pending(node.payload)]
     if isinstance(node, ast.UnionType):
         t = [head("union", node, spans)]
         t.extend(attrs_tree(node.attrs, spans))
         for fd in node.fields:
-            t.append(to_tree(fd, spans))
+            t.append(Pending(fd))
         for d in node.decls:
-            t.append(to_tree(d, spans))
+            t.append(Pending(d))
         return t
     if isinstance(node, ast.PtrType):
         if node.mut:
-            return [head("*mut", node, spans), to_tree(node.pointee, spans)]
-        return [head("*", node, spans), to_tree(node.pointee, spans)]
+            return [head("*mut", node, spans), Pending(node.pointee)]
+        return [head("*", node, spans), Pending(node.pointee)]
     if isinstance(node, ast.ArrayType):
-        return [head("arraytype", node, spans), to_tree(node.length, spans), to_tree(node.elem, spans)]
+        return [head("arraytype", node, spans), Pending(node.length), Pending(node.elem)]
     if isinstance(node, ast.SliceType):
         if node.mut:
-            return [head("slicetype", node, spans), "mut", to_tree(node.elem, spans)]
-        return [head("slicetype", node, spans), to_tree(node.elem, spans)]
+            return [head("slicetype", node, spans), "mut", Pending(node.elem)]
+        return [head("slicetype", node, spans), Pending(node.elem)]
     if isinstance(node, ast.OptionalType):
-        return [head("optional", node, spans), to_tree(node.inner, spans)]
+        return [head("optional", node, spans), Pending(node.inner)]
     if isinstance(node, ast.DynType):
         t = [head("dyn", node, spans)]
         if node.linear:
             t.append("linear")
         if node.shared:
             t.append("&")
-        t.append(to_tree(node.iface, spans))
+        t.append(Pending(node.iface))
         return t
     if isinstance(node, ast.DynConvert):
         t = [head("dyn-convert", node, spans)]
         if node.linear:
             t.append("linear")
-        t.append(to_tree(node.iface, spans))
-        t.append(to_tree(node.arg, spans))
+        t.append(Pending(node.iface))
+        t.append(Pending(node.arg))
         return t
     if isinstance(node, ast.ErrorUnionType):
-        return [head("errunion", node, spans), opt_tree(node.error, spans), to_tree(node.ok, spans)]
+        return [head("errunion", node, spans), opt_tree(node.error, spans), Pending(node.ok)]
     if isinstance(node, ast.FnTypeExpr):
         t = [head("fntype", node, spans)]
         if node.is_extern_c:
             t.append("extern-c")
         ps3: list = ["params"]
         for e in node.params:
-            ps3.append(to_tree(e, spans))
+            ps3.append(Pending(e))
         if node.variadic:
             ps3.append("...")
         t.append(ps3)

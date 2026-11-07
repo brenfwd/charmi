@@ -618,7 +618,9 @@ def cache_main(argv: list[str]) -> int:
 #   ``[build] link_args`` are read by the compile, so they are inputs);
 # * ``embed_cache`` is the language server's (a compile with one is never
 #   cached);
-# * ``use_cache`` says whether this compile uses the ``build`` namespace.
+# * ``use_cache`` says whether this compile uses the ``build`` namespace;
+# * ``dump`` (phase 8b, D-482): a compile that dumps never uses it
+#   (``use_cache`` is off).
 #
 # ``manifest`` (a ``project.Manifest`` the CLI already read) is keyed by its
 # file's path and text.
@@ -633,7 +635,7 @@ OPTION_KEYED = (
 # static build's object is the same for both kinds (PIC, local-exec TLS).
 OPTION_EXCLUDED = (
     "output", "emit_llvm_path", "emit_obj_path", "emit_deps_path", "embed_cache", "link_args", "use_cache",
-    "llvm_libc", "openssl", "pie",
+    "llvm_libc", "openssl", "pie", "dump",
 )
 
 
