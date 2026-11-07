@@ -1,0 +1,1214 @@
+// resolve: the module graph, module scopes and name binding (charmi0's
+// resolve.py; spec 8.1 step 3, 7.6).  Phase 8g; decisions D-682.
+//
+// Data model (D-682): symbols in one arena (`SymId`, ids.charmi), each a
+// `Symbol` header plus `SymKind`; module scopes in another (`ModId` =
+// `ModuleScope.index`).  The fields sema fills in (`FnSymbol.hfn`,
+// `ConstSymbol.value`, the body / signature / constant states) are ids
+// set later.  Every map is insertion-ordered like Python's dict.
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+
+import ast
+import ast.Ast
+import ast.ImportDecl
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import ids.ModId
+import ids.NONE
+import ids.SymId
+import ids.TypeId
+import support.intern.Interner
+import support.omap.OrderedMap
+import types
+
+// from: resolve.BUILTIN_VARIANT_NAMES
+/// The built-in variants of Option and Result (D-040, D-067).
+pub const BUILTIN_VARIANT_NAMES: [4][]u8 = ["Some", "None", "Ok", "Err"]
+
+// from: resolve.SOFT_BUILTIN_NAMES
+/// The soft built-in type names of macros (D-170).
+pub const SOFT_BUILTIN_NAMES: [15][]u8 = [
+    "Tokens",
+    "Ast",
+    "AstKind",
+    "Token",
+    "Group",
+    "TokenTree",
+    "TokenKind",
+    "Delimiter",
+    "Span",
+    "ParseError",
+    "NodeKind",
+    "AstChild",
+    "CallNode",
+    "BinaryNode",
+    "FieldNode",
+]
+
+// from: resolve.ENV_MODULE
+/// std.env, the module of the soft built-in name `Env` (D-255).
+pub const ENV_MODULE: []u8 = "std.env"
+
+fn in_list(name: []u8, xs: [][]u8) bool {
+    for x in xs {
+        if mem.eql(u8, x, name) { return true }
+    }
+    false
+}
+
+// port-partial: resolve.is_builtin_name (8g in progress)
+/// A built-in type name, built-in variant or soft built-in type of macros:
+/// names an on-demand import never supplies (D-109, D-170).
+pub fn is_builtin_name(name: []u8) bool {
+    types.primitive(name).is_some() or
+        in_list(name, &BUILTIN_VARIANT_NAMES) or
+        in_list(name, &SOFT_BUILTIN_NAMES)
+}
+
+// port-partial: resolve.hkey (8g in progress)
+/// The key a binding is kept under (D-185): `name` for user code,
+/// `name#N` in hygiene context N.  Appends it to `out`.
+pub fn hkey(name: []u8, hygiene: u32, out: &mut List(u8)) Abort!void {
+    oom(out.extend_from_slice(name))?
+    if hygiene == 0 { return Ok({}) }
+    oom(out.push(35))?
+    var buf: [10]u8 = [0u8] ** 10
+    var i: usize = 10
+    var x = hygiene
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        buf[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    let all: []u8 = &buf
+    oom(out.extend_from_slice(all.slice(i, 10) ?? ""))
+}
+
+// port-partial: resolve.hkey_name (8g in progress)
+/// The name a `hkey` key shows in messages: `tmp` for `tmp#3`.
+pub fn hkey_name(key: []u8) []u8 {
+    var i: usize = 0
+    for c in key {
+        if c == 35 { return key.slice(0, i) ?? key }
+        i = i +% 1
+    }
+    key
+}
+
+// port-partial: resolve.link_safe (8g in progress)
+/// `text` as link names spell it: `", "` as `","`, any other space as
+/// `.`, a control character or DEL as `\xNN` (D-252).  Appends to `out`.
+pub fn link_safe(text: []u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < text.len {
+        let c = text[i]
+        let next = match text.get(i + 1) {
+            Some(n) => *n,
+            None => 0,
+        }
+        if c == 44 and next == 32 {
+            oom(out.push(44))?
+            i = i + 2
+            continue
+        }
+        if c == 32 {
+            oom(out.push(46))?
+        } else if c < 32 or c == 127 {
+            oom(out.extend_from_slice("\\x"))?
+            let hex: []u8 = "0123456789abcdef"
+            let hi = hex.get((c >> 4) as usize) ?? return Err(Abort.Internal)
+            let lo = hex.get((c & 15) as usize) ?? return Err(Abort.Internal)
+            oom(out.push(*hi))?
+            oom(out.push(*lo))?
+        } else {
+            oom(out.push(c))?
+        }
+        i = i + 1
+    }
+    Ok({})
+}
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symbols (D-682)
+
+// from: resolve.BODY_UNCHECKED
+pub const BODY_UNCHECKED: u8 = 0
+// from: resolve.BODY_CHECKING
+pub const BODY_CHECKING: u8 = 1
+// from: resolve.BODY_CHECKED
+pub const BODY_CHECKED: u8 = 2
+// from: resolve.SIG_UNDECLARED
+pub const SIG_UNDECLARED: u8 = 0
+// from: resolve.SIG_DECLARING
+pub const SIG_DECLARING: u8 = 1
+// from: resolve.SIG_DECLARED
+pub const SIG_DECLARED: u8 = 2
+// from: resolve.CONST_UNEVALUATED
+pub const CONST_UNEVALUATED: u8 = 0
+// from: resolve.CONST_EVALUATING
+pub const CONST_EVALUATING: u8 = 1
+// from: resolve.CONST_DONE
+pub const CONST_DONE: u8 = 2
+
+// port-partial: resolve.FnSymbol (resolve's fields; 8h adds sema's)
+/// A Charmi function (top-level or associated).
+pub const FnSym = struct {
+    /// The struct or enum whose body declares it (`ids.NONE`: none).
+    pub owner: TypeId,
+    pub qual_name: Text,
+    /// `hir.FnId` once sema declared the signature (`ids.NONE` before).
+    pub hfn: u32,
+    pub body_state: u8,
+    pub sig_state: u8,
+}
+
+// port-partial: resolve.ExternFnSymbol (8g in progress)
+/// A function of an `extern "c" { ... }` block.
+pub const ExternFnSym = struct {
+    pub abi: Text,
+    /// `hir.ExternId` set by sema (`ids.NONE` before).
+    pub hext: u32,
+}
+
+// port-partial: resolve.ConstSymbol (resolve's fields; 8h adds sema's)
+/// A `const` item.
+pub const ConstSym = struct {
+    pub owner: TypeId,
+    pub qual_name: Text,
+    pub state: u8,
+    /// sema's constant value id (`ids.NONE` until evaluated).
+    pub value: u32,
+}
+
+// port-partial: resolve.ImportSymbol (8g in progress)
+/// The name of an imported module; `target` `ids.NONE` if it failed.
+pub const ImportSym = struct {
+    pub target: ModId,
+}
+
+// port-partial: resolve.ItemImportSymbol (8g in progress)
+/// `import a.b.Item`: the item `item` of module `from_module`.
+pub const ItemImportSym = struct {
+    pub item: Text,
+    pub from_module: ModId,
+    pub target: SymId,
+    pub pending: bool,
+}
+
+/// What a symbol is (hir.py's subclasses of `Symbol`; `ErrorSymbol` is
+/// `Error`).
+pub const SymKind = enum {
+    Fn(FnSym),
+    ExternFn(ExternFnSym),
+    Const(ConstSym),
+    Import(ImportSym),
+    ItemImport(ItemImportSym),
+    Error,
+}
+
+// port-partial: resolve.Symbol (8g in progress)
+/// A module-level (or associated) symbol: the header of every kind.
+pub const Symbol = struct {
+    pub name: Text,
+    pub name_span: Span,
+    pub decl: NodeId,
+    /// The defining module (`ids.NONE` until defined).
+    pub module: ModId,
+    pub is_pub: bool,
+    pub pub_package: bool,
+    pub generated: bool,
+    pub gensym: u32,
+    /// `link_qual` (`EMPTY` with `has_link_qual` false: None).
+    pub has_link_qual: bool,
+    pub link_qual: Text,
+    pub kind: SymKind,
+}
+
+/// An on-demand import's kind: `import a.b.*` (the items of a module) or
+/// `import a.*` (the modules of a package).
+pub const StarKind = enum { Module, Package }
+
+// port-partial: resolve.StarImport (8g in progress)
+/// An on-demand import of module `owner` (D-103): `target` the module
+/// (`NONE` if it failed); a package import's modules are entries of
+/// `Resolve.star_modules` keyed by (star index, name).
+pub const StarImport = struct {
+    pub owner: ModId,
+    pub decl: NodeId,
+    pub kind: StarKind,
+    pub package_: Text,
+    pub target: ModId,
+}
+
+// port-partial: resolve.ModuleScope (8g: the graph walk needs 8e's parser)
+/// One module: its file, paths and place in the graph.  Its symbols, item
+/// imports and star imports live in `Resolve`'s maps and lists keyed by
+/// its `index`.
+pub const ModuleScope = struct {
+    /// The `ast.Module` node (8e).
+    pub module: NodeId,
+    pub path: Text,
+    pub real_path: Text,
+    /// The module path's segments (`Resolve.segs`).
+    pub segs_start: u32,
+    pub segs_len: u32,
+    pub module_path: Text,
+    pub package_path: Text,
+    pub package_dir: Text,
+    /// Index of `SearchPath`'s roots (`NONE`: an entry file outside them).
+    pub root: u32,
+    /// Index of `SearchPath`'s packages (`NONE`: the root package).
+    pub package_: u32,
+    pub local_package_path: Text,
+    /// The root's directory as given (`package_label`; EMPTY without one).
+    pub root_dir: Text,
+    pub display_name: Text,
+    pub link_prefix: Text,
+    pub index: ModId,
+    /// The root is the standard library's (`is_std_module`).
+    pub is_std: bool,
+    /// The root is a dependency's (`in_dependency`).
+    pub in_dep: bool,
+}
+
+/// A name key: module and interned `hkey` (`Resolve.keys`).
+fn mkey(m: ModId, name: u32) u64 { ((m as u64) << 32) | (name as u64) }
+
+/// Resolve's arenas (charmi0's `ModuleGraph` plus the symbols): what sema
+/// reads.  Linear; changed through its methods.
+pub const Resolve = linear struct {
+    pub syms: List(Symbol),
+    pub mods: List(ModuleScope),
+    /// Module segments (texts), runs of `ModuleScope.segs_*`.
+    pub segs: List(Text),
+    pub alloc: Allocator,
+    /// Interned `hkey` texts (map keys).
+    keys: Interner,
+    /// `ModuleScope.symbols`: (module, key) -> symbol.
+    symbols: OrderedMap(u64, SymId),
+    /// `ModuleScope.order` and `.imports`: (module, symbol) in definition /
+    /// source order.
+    order: List(u64),
+    imports: List(u64),
+    /// `ModuleScope.item_imports`: (module, key) -> `ItemImport` symbol.
+    item_imports: OrderedMap(u64, SymId),
+    pub stars: List(StarImport),
+    /// `StarImport.modules`: (star index, key) -> `Import` symbol.
+    star_modules: OrderedMap(u64, SymId),
+    /// `ModuleGraph.by_real_path` / `by_module_path`: text -> module.
+    by_real_path: OrderedMap(u32, ModId),
+    by_module_path: OrderedMap(u32, ModId),
+    pub entry_main: bool,
+
+    pub fn init(alloc: Allocator) Resolve {
+        Resolve {
+            syms: List(Symbol).init(alloc),
+            mods: List(ModuleScope).init(alloc),
+            segs: List(Text).init(alloc),
+            alloc: alloc,
+            keys: Interner.init(alloc),
+            symbols: OrderedMap(u64, SymId).init(alloc),
+            order: List(u64).init(alloc),
+            imports: List(u64).init(alloc),
+            item_imports: OrderedMap(u64, SymId).init(alloc),
+            stars: List(StarImport).init(alloc),
+            star_modules: OrderedMap(u64, SymId).init(alloc),
+            by_real_path: OrderedMap(u32, ModId).init(alloc),
+            by_module_path: OrderedMap(u32, ModId).init(alloc),
+            entry_main: true,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Resolve {
+            syms,
+            mods,
+            segs,
+            alloc: _,
+            keys,
+            symbols,
+            order,
+            imports,
+            item_imports,
+            stars,
+            star_modules,
+            by_real_path,
+            by_module_path,
+            entry_main: _,
+        } = self
+        syms.deinit()
+        mods.deinit()
+        segs.deinit()
+        keys.deinit()
+        symbols.deinit()
+        order.deinit()
+        imports.deinit()
+        item_imports.deinit()
+        stars.deinit()
+        star_modules.deinit()
+        by_real_path.deinit()
+        by_module_path.deinit()
+    }
+
+    pub fn sym(self: &Self, s: SymId) ?&Symbol { self.syms.get(s as usize) }
+
+    pub fn sym_mut(self: &mut Self, s: SymId) ?&mut Symbol { self.syms.get_mut(s as usize) }
+
+    pub fn module(self: &Self, m: ModId) ?&ModuleScope { self.mods.get(m as usize) }
+
+    pub fn module_mut(self: &mut Self, m: ModId) ?&mut ModuleScope { self.mods.get_mut(m as usize) }
+
+    /// Adds a symbol (not yet defined in a module).
+    pub fn add_sym(self: &mut Self, s: Symbol) Abort!SymId {
+        let i = u32.try_from(self.syms.len()) ?? return Err(Abort.Internal)
+        oom(self.syms.push(s))?
+        Ok(i)
+    }
+
+    /// The id of key text `k` (`NONE` if no map holds it).
+    pub fn key_id(self: &Self, k: []u8) u32 {
+        match self.keys.find(k) {
+            Some(n) => n.id,
+            None => NONE,
+        }
+    }
+
+    fn intern(self: &mut Self, k: []u8) Abort!u32 {
+        match self.keys.intern(k) {
+            Ok(n) => Ok(n.id),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    // port-partial: resolve.ModuleScope.lookup (8g in progress)
+    /// A declaration or module import of module `m` under key `k` (what
+    /// `m.name` names from elsewhere).
+    pub fn lookup(self: &Self, m: ModId, k: []u8) ?SymId {
+        let id = self.key_id(k)
+        if id == NONE { return None }
+        self.symbols.get(&mkey(m, id))
+    }
+
+    /// The single-item import of module `m` bound to `k`.
+    pub fn item_import(self: &Self, m: ModId, k: []u8) ?SymId {
+        let id = self.key_id(k)
+        if id == NONE { return None }
+        self.item_imports.get(&mkey(m, id))
+    }
+
+    /// The module a package import's star supplies under `k`.
+    pub fn star_module(self: &Self, star: u32, k: []u8) ?SymId {
+        let id = self.key_id(k)
+        if id == NONE { return None }
+        self.star_modules.get(&mkey(star, id))
+    }
+
+    /// Module `m`'s definitions in order (`ModuleScope.order`), appended.
+    pub fn order_of(self: &Self, m: ModId, out: &mut List(SymId)) Abort!void {
+        for x in self.order.as_slice() {
+            if (x >> 32).truncate(u32) == m { oom(out.push(x.truncate(u32)))? }
+        }
+        Ok({})
+    }
+
+    /// Module `m`'s module imports in source order (`ModuleScope.imports`).
+    pub fn imports_of(self: &Self, m: ModId, out: &mut List(SymId)) Abort!void {
+        for x in self.imports.as_slice() {
+            if (x >> 32).truncate(u32) == m { oom(out.push(x.truncate(u32)))? }
+        }
+        Ok({})
+    }
+
+    // port-partial: resolve.ModuleScope.qualify (8g in progress)
+    /// The qualified display name of top-level item `name` of `m`.
+    pub fn qualify(
+        self: &Self,
+        ds: &Diagnostics,
+        m: ModId,
+        name: []u8,
+        out: &mut List(u8),
+    ) Abort!void {
+        let ms = self.module(m) ?? return Err(Abort.Internal)
+        let d = ds.get_text(ms.display_name)
+        if d.len > 0 {
+            oom(out.extend_from_slice(d))?
+            oom(out.push(46))?
+        }
+        oom(out.extend_from_slice(name))
+    }
+
+    // port-partial: resolve.ModuleScope.define (8g in progress)
+    /// Adds declaration `s` to module `m`: N002 / N015 and false on a bad
+    /// or duplicate name.  A gensym item is kept under `hkey(name, N)`.
+    pub fn define(self: &mut Self, ds: &mut Diagnostics, m: ModId, s: SymId) Abort!bool {
+        let x = *(self.sym(s) ?? return Err(Abort.Internal))
+        if not check_item_name(ds, x.name, x.name_span)? { return Ok(false) }
+        var key = List(u8).init(self.alloc)
+        errdefer key.deinit()
+        hkey(ds.get_text(x.name), x.gensym, &mut key)?
+        let r = self.define_key(ds, m, s, x, key.as_slice())
+        key.deinit()
+        r
+    }
+
+    fn define_key(
+        self: &mut Self,
+        ds: &mut Diagnostics,
+        m: ModId,
+        s: SymId,
+        x: Symbol,
+        key: []u8,
+    ) Abort!bool {
+        match self.lookup(m, key) {
+            Some(prev) => {
+                let p = self.sym(prev) ?? return Err(Abort.Internal)
+                report_duplicate(ds, x.name, x.name_span, Some(p.name_span))?
+                return Ok(false)
+            },
+            None => {},
+        }
+        let k = self.intern(key)?
+        let w = self.sym_mut(s) ?? return Err(Abort.Internal)
+        w.module = m
+        match self.symbols.insert(mkey(m, k), s) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        oom(self.order.push(mkey(m, s)))?
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Visibility and name lookup (D-086, D-104, D-105)
+
+// port-partial: resolve.same_package (8g in progress)
+/// Two modules in one package directory (`pub(package)`, D-104); the
+/// standard library is one package (D-368).
+pub fn same_package(r: &Resolve, ds: &Diagnostics, a: ModId, b: ModId) bool {
+    if a == NONE or b == NONE { return false }
+    if a == b { return true }
+    let ma = r.module(a) ?? return false
+    let mb = r.module(b) ?? return false
+    if ma.is_std and mb.is_std { return true }
+    let da = ds.get_text(ma.package_dir)
+    da.len > 0 and mem.eql(u8, da, ds.get_text(mb.package_dir))
+}
+
+// port-partial: resolve.is_std_module (8g in progress)
+/// The module is a file of the standard library.
+pub fn is_std_module(r: &Resolve, m: ModId) bool {
+    match r.module(m) {
+        Some(ms) => ms.is_std,
+        None => false,
+    }
+}
+
+// port-partial: resolve.visible_from (8g in progress)
+/// A `pub` symbol is visible everywhere, a `pub(package)` one in its
+/// package directory, any other only in its own module.
+pub fn visible_from(r: &Resolve, ds: &Diagnostics, s: SymId, m: ModId) bool {
+    let x = r.sym(s) ?? return false
+    if x.is_pub or x.module == NONE or x.module == m { return true }
+    x.pub_package and same_package(r, ds, x.module, m)
+}
+
+// port-partial: resolve.symbol_identity (8g in progress)
+/// What two candidates must share to be one name: the module of an import
+/// (as `NONE`-tagged `1 << 32 | module`), else the symbol.
+pub fn symbol_identity(r: &Resolve, s: SymId) u64 {
+    match r.sym(s) {
+        Some(x) => match x.kind {
+            SymKind.Import(i) => if i.target != NONE {
+                (1u64 << 32) | (i.target as u64)
+            } else {
+                s as u64
+            },
+            _ => s as u64,
+        },
+        None => s as u64,
+    }
+}
+
+// port-partial: resolve.lookup_unqualified (8g in progress)
+/// The module-level symbols `name` may denote in module `m`'s code (Java
+/// rules, D-105), appended to `out`: none, one, or several (ambiguous,
+/// N012 at the use).  A failed single-item import gives `ERROR_SYM` (uses
+/// are silently erroneous); on-demand imports never supply a built-in
+/// name (D-109).
+pub fn lookup_unqualified(
+    r: &Resolve,
+    ds: &Diagnostics,
+    m: ModId,
+    name: []u8,
+    out: &mut List(SymId),
+) Abort!void {
+    match r.lookup(m, name) {
+        Some(s) => return oom(out.push(s)),
+        None => {},
+    }
+    match r.item_import(m, name) {
+        Some(s) => {
+            let x = r.sym(s) ?? return Err(Abort.Internal)
+            return match x.kind {
+                SymKind.ItemImport(ii) => if ii.target != NONE {
+                    oom(out.push(ii.target))
+                } else {
+                    oom(out.push(ERROR_SYM))
+                },
+                _ => oom(out.push(s)),
+            }
+        },
+        None => {},
+    }
+    if is_builtin_name(name) { return Ok({}) }
+    var seen = List(u64).init(r.alloc)
+    errdefer seen.deinit()
+    var i: u32 = 0
+    for star in r.stars.as_slice() {
+        let idx = i
+        i = i +% 1
+        if star.owner != m { continue }
+        var cand: SymId = NONE
+        match star.kind {
+            StarKind.Module => {
+                if star.target != NONE {
+                    match r.lookup(star.target, name) {
+                        Some(s) => { if visible_from(r, ds, s, m) { cand = s } },
+                        None => {},
+                    }
+                }
+            },
+            StarKind.Package => match r.star_module(idx, name) {
+                Some(s) => { cand = s },
+                None => {},
+            },
+        }
+        if cand == NONE { continue }
+        let ident = symbol_identity(r, cand)
+        var dup = false
+        for x in seen.as_slice() {
+            if x == ident { dup = true }
+        }
+        if not dup {
+            oom(seen.push(ident))?
+            oom(out.push(cand))?
+        }
+    }
+    seen.deinit()
+    Ok({})
+}
+
+/// The symbol uses of a failed single-item import denote (charmi0 makes a
+/// fresh `ErrorSymbol`; charmc one shared id).
+pub const ERROR_SYM: SymId = 4294967294
+
+// ---------------------------------------------------------------------------
+// Helpers shared with sema
+
+// port-partial: resolve.report_duplicate (8g in progress)
+/// N002 at `span`, with the first definition as a secondary label.
+pub fn report_duplicate(ds: &mut Diagnostics, name: Text, span: Span, first: ?Span) Abort!void {
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(name)?
+    ds.push("` is defined more than once")?
+    let msg = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(name)?
+    ds.push("` redefined here")?
+    let label = ds.since(m2)
+    let id = ds.error("N002", msg, Some(span), label)?
+    match first {
+        Some(f) => {
+            let m3 = ds.mark()
+            ds.push("first definition of `")?
+            ds.push_text(name)?
+            ds.push("` here")?
+            let sec = ds.since(m3)
+            ds.add_secondary(id, f, sec)
+        },
+        None => Ok({}),
+    }
+}
+
+// port-partial: resolve.check_definable_name (8g in progress)
+/// Built-in type names cannot be redefined (N002, D-023).
+pub fn check_definable_name(ds: &mut Diagnostics, name: Text, span: Span) Abort!bool {
+    if types.primitive(ds.get_text(name)).is_some() {
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push_text(name)?
+        ds.push("` is a built-in type and cannot be redefined")?
+        let msg = ds.since(m)
+        let label = ds.text("redefines a built-in type")?
+        let _ = ds.error("N002", msg, Some(span), label)?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+// port-partial: resolve.check_item_name (8g in progress)
+/// `check_definable_name`, and never `_` (N015, D-133, D-134).
+pub fn check_item_name(ds: &mut Diagnostics, name: Text, span: Span) Abort!bool {
+    if mem.eql(u8, ds.get_text(name), "_") {
+        let msg = ds.text("`_` cannot name an item")?
+        let label = ds.text("`_` is not a name")?
+        let id = ds.error("N015", msg, Some(span), label)?
+        let help = ds.text(
+            "`_` is the value of a pipeline in its right-hand side (`x |> f(_)`), the discard `_ = e` and the wildcard pattern, so nothing could refer to this item; give it a name (decisions D-134)",
+        )?
+        ds.set_help(id, help)
+        return Ok(false)
+    }
+    check_definable_name(ds, name, span)
+}
+
+// ---------------------------------------------------------------------------
+// Module names
+
+/// A new symbol of kind `kind` (resolve.Symbol.__init__: `is_pub` /
+/// `pub_package` from the item head when there is one).
+pub fn new_symbol(
+    name: Text,
+    name_span: Span,
+    decl: NodeId,
+    head: ?ast.ItemHead,
+    kind: SymKind,
+) Symbol {
+    let (p, pp) = match head {
+        Some(h) => (h.is_pub, h.pub_package),
+        None => (false, false),
+    }
+    Symbol {
+        name: name,
+        name_span: name_span,
+        decl: decl,
+        module: NONE,
+        is_pub: p,
+        pub_package: pp,
+        generated: false,
+        gensym: 0,
+        has_link_qual: false,
+        link_qual: EMPTY,
+        kind: kind,
+    }
+}
+
+fn qual_text(r: &Resolve, ds: &mut Diagnostics, m: ModId, name: Text) Abort!Text {
+    let ms = r.module(m) ?? return Err(Abort.Internal)
+    let dn = ms.display_name
+    if dn.len == 0 { return Ok(name) }
+    let mk = ds.mark()
+    ds.push_text(dn)?
+    ds.push(".")?
+    ds.push_text(name)?
+    Ok(ds.since(mk))
+}
+
+// port-partial: resolve.define_module_names (8g in progress)
+/// One symbol per top-level declaration of module `m` (N002 on
+/// duplicates); imports are bound later.  Two tests of one module named
+/// alike are N002 too (D-210).
+pub fn define_module_names(r: &mut Resolve, a: &Ast, ds: &mut Diagnostics, m: ModId) Abort!void {
+    let ms = *(r.module(m) ?? return Err(Abort.Internal))
+    let modnode = a.get(ms.module) ?? return Err(Abort.Internal)
+    let items = match &modnode.kind {
+        Kind.Module(md) => md.items,
+        _ => return Err(Abort.Internal),
+    }
+    // (test name text, first span) pairs.
+    var tests = List(Text).init(r.alloc)
+    errdefer tests.deinit()
+    var test_spans = List(Span).init(r.alloc)
+    errdefer test_spans.deinit()
+    let res = define_items(r, a, ds, m, items, &mut tests, &mut test_spans)
+    tests.deinit()
+    test_spans.deinit()
+    res
+}
+
+fn define_items(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    m: ModId,
+    items: ast.Range,
+    tests: &mut List(Text),
+    test_spans: &mut List(Span),
+) Abort!void {
+    for item in a.list(items) {
+        let node = a.get(item) ?? return Err(Abort.Internal)
+        match &node.kind {
+            Kind.TestDecl(t) => {
+                let span = t.name_span ?? node.span
+                let name = a.bytes(t.name)
+                var first: ?Span = None
+                var i: usize = 0
+                for x in tests.as_slice() {
+                    if first.is_none() and mem.eql(u8, ds.get_text(x), name) {
+                        match test_spans.get(i) {
+                            Some(sp) => { first = Some(*sp) },
+                            None => {},
+                        }
+                    }
+                    i = i +% 1
+                }
+                match first {
+                    Some(f) => {
+                        let mk = ds.mark()
+                        ds.push("two tests are named `test \"")?
+                        ds.push(a.bytes(t.name))?
+                        ds.push("\"`")?
+                        let msg = ds.since(mk)
+                        let label = ds.text("second test of this name")?
+                        let id = ds.error("N002", msg, Some(span), label)?
+                        let sec = ds.text("first test of this name")?
+                        ds.add_secondary(id, f, sec)?
+                        let help = ds.text(
+                            "test names identify tests in `charmi0 test` output and `--filter`; rename one (decisions D-210)",
+                        )?
+                        ds.set_help(id, help)
+                    },
+                    None => {
+                        let tn = ds.text(a.bytes(t.name))?
+                        oom(tests.push(tn))?
+                        oom(test_spans.push(span))?
+                    },
+                }
+            },
+            Kind.FnDecl(f) => {
+                let name = ds.text(a.name(f.name))?
+                let kind = if f.is_extern {
+                    let abi = match f.abi {
+                        Some(t) => ds.text(a.bytes(t))?,
+                        None => ds.text("c")?,
+                    }
+                    SymKind.ExternFn(ExternFnSym { abi: abi, hext: NONE })
+                } else {
+                    let q = qual_text(r, ds, m, name)?
+                    SymKind.Fn(FnSym {
+                        owner: NONE,
+                        qual_name: q,
+                        hfn: NONE,
+                        body_state: BODY_UNCHECKED,
+                        sig_state: SIG_UNDECLARED,
+                    })
+                }
+                let s = r.add_sym(new_symbol(name, f.name_span, item, Some(f.head), kind))?
+                let _ = r.define(ds, m, s)?
+            },
+            Kind.ConstDecl(c) => {
+                let name = ds.text(a.name(c.name))?
+                let q = qual_text(r, ds, m, name)?
+                let kind = SymKind.Const(ConstSym {
+                    owner: NONE,
+                    qual_name: q,
+                    state: CONST_UNEVALUATED,
+                    value: NONE
+                })
+                let s = r.add_sym(new_symbol(name, c.name_span, item, Some(c.head), kind))?
+                let _ = r.define(ds, m, s)?
+            },
+            Kind.ExternBlock(b) => {
+                for fnode in a.list(b.fns) {
+                    let fx = a.get(fnode) ?? return Err(Abort.Internal)
+                    match &fx.kind {
+                        Kind.FnDecl(f) => {
+                            let name = ds.text(a.name(f.name))?
+                            let abi = ds.text(a.bytes(b.abi))?
+                            let kind = SymKind.ExternFn(ExternFnSym { abi: abi, hext: NONE })
+                            var sy = new_symbol(name, f.name_span, fnode, Some(f.head), kind)
+                            if b.head.is_pub { sy.is_pub = true }
+                            if b.head.pub_package and not sy.is_pub { sy.pub_package = true }
+                            let s = r.add_sym(sy)?
+                            let _ = r.define(ds, m, s)?
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Imports
+
+// port-partial: resolve.import_name (8g in progress)
+/// The name an import binds: its alias, else the last path segment.
+pub fn import_name(a: &Ast, d: &ImportDecl) []u8 {
+    match d.alias {
+        Some(x) => return a.name(x),
+        None => {},
+    }
+    let segs = a.sym_list(d.path)
+    match segs.get(segs.len -% 1) {
+        Some(x) => a.name(*x),
+        None => "<import>",
+    }
+}
+
+// port-partial: resolve.import_name_span (8g in progress)
+/// The span of the name an import binds, else the whole import's.
+pub fn import_name_span(a: &Ast, d: &ImportDecl, whole: Span) Span {
+    match d.alias_span {
+        Some(x) => return x,
+        None => {},
+    }
+    let sp = a.span_list(d.seg_spans)
+    match sp.get(sp.len -% 1) {
+        Some(x) => *x,
+        None => whole,
+    }
+}
+
+// port-partial: resolve.import_text (8g in progress)
+/// The import path as written: `net.http.client`, `net.http.*`,
+/// `./util`, `../x/y`.
+pub fn import_text(a: &Ast, d: &ImportDecl, out: &mut List(u8)) Abort!void {
+    let segs = a.sym_list(d.path)
+    if not d.relative {
+        var i: usize = 0
+        for x in segs {
+            if i > 0 { oom(out.push(46))? }
+            oom(out.extend_from_slice(a.name(x)))?
+            i = i +% 1
+        }
+        if d.star { oom(out.extend_from_slice(".*"))? }
+        return Ok({})
+    }
+    let dotdot = match segs.get(0) {
+        Some(x) => mem.eql(u8, a.name(*x), ".."),
+        None => false,
+    }
+    if not dotdot { oom(out.extend_from_slice("./"))? }
+    var j: usize = 0
+    for x in segs {
+        if j > 0 { oom(out.push(47))? }
+        oom(out.extend_from_slice(a.name(x)))?
+        j = j +% 1
+    }
+    Ok({})
+}
+
+/// What `plan_import` decided for one import.
+pub const PlanKind = enum { Module, Item, StarModule, StarPackage, Failed }
+
+// port-partial: resolve.ImportPlan (8g in progress)
+/// One import of module `owner`: the module it names (`target`), or the
+/// modules of a package import (`Resolve.plan_modules[mod_start..]`).
+pub const ImportPlan = struct {
+    pub owner: ModId,
+    pub decl: NodeId,
+    pub kind: PlanKind,
+    pub target: ModId,
+    pub mod_start: u32,
+    pub mod_len: u32,
+}
+
+/// A module a package import supplies: its short name and module.
+pub const PlanModule = struct {
+    pub name: Text,
+    pub module: ModId,
+}
+
+fn import_decl(a: &Ast, n: NodeId) Abort!(ImportDecl, Span) {
+    let node = a.get(n) ?? return Err(Abort.Internal)
+    match &node.kind {
+        Kind.ImportDecl(d) => Ok((*d, node.span)),
+        _ => Err(Abort.Internal),
+    }
+}
+
+// port-partial: resolve.conflict_error (8g in progress)
+/// N011: an import binding `name` clashes with `other` (D-105).
+pub fn conflict_error(
+    ds: &mut Diagnostics,
+    name: []u8,
+    span: Span,
+    other: Span,
+    other_what: []u8,
+) Abort!void {
+    let mk = ds.mark()
+    ds.push("the import of `")?
+    ds.push(name)?
+    ds.push("` conflicts with ")?
+    ds.push(other_what)?
+    ds.push(" of `")?
+    ds.push(name)?
+    ds.push("`")?
+    let msg = ds.since(mk)
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push(name)?
+    ds.push("` imported here")?
+    let label = ds.since(m2)
+    let id = ds.error("N011", msg, Some(span), label)?
+    let m3 = ds.mark()
+    ds.push("`")?
+    ds.push(name)?
+    ds.push("` also bound here")?
+    let sec = ds.since(m3)
+    ds.add_secondary(id, other, sec)?
+    let help = ds.text("use `as` to import it under another name (decisions D-105)")?
+    ds.set_help(id, help)
+    Ok({})
+}
+
+fn name_copy(r: &Resolve, a: &Ast, d: &ImportDecl, out: &mut List(u8)) Abort!void {
+    let _ = r
+    oom(out.extend_from_slice(import_name(a, d)))
+}
+
+// port-partial: resolve.bind_module_import (8g in progress)
+/// `import a.b` / `import a.b as x`: binds the module's name in `owner`
+/// (N002 for a built-in type name, N011 for a clash).
+pub fn bind_module_import(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    plan: ImportPlan,
+) Abort!void {
+    let (d, dspan) = import_decl(a, plan.decl)?
+    let nm = import_name(a, &d)
+    let name = ds.text(nm)?
+    let nspan = import_name_span(a, &d, dspan)
+    if not check_item_name(ds, name, nspan)? { return Ok({}) }
+    let m = plan.owner
+    match r.lookup(m, nm) {
+        Some(prev) => {
+            let p = *(r.sym(prev) ?? return Err(Abort.Internal))
+            match p.kind {
+                SymKind.Import(pi) => {
+                    if pi.target != NONE and pi.target == plan.target { return Ok({}) }
+                    let pspan = a.span(p.decl) ?? return Err(Abort.Internal)
+                    if pspan.start > dspan.start {
+                        return conflict_error(ds, nm, pspan, dspan, "another import")
+                    }
+                    return conflict_error(ds, nm, dspan, p.name_span, "another import")
+                },
+                _ => return conflict_error(ds, nm, dspan, p.name_span, "the declaration"),
+            }
+        },
+        None => {},
+    }
+    let s = r.add_sym(new_symbol(name, dspan, plan.decl, Some(d.head), SymKind.Import(ImportSym {
+        target: plan.target
+    })))?
+    let k = r.intern(nm)?
+    let w = r.sym_mut(s) ?? return Err(Abort.Internal)
+    w.module = m
+    match r.symbols.insert(mkey(m, k), s) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    oom(r.order.push(mkey(m, s)))?
+    oom(r.imports.push(mkey(m, s)))
+}
+
+fn has_macro_items(r: &Resolve, a: &Ast, m: ModId) bool {
+    let ms = r.module(m) ?? return false
+    let node = a.get(ms.module) ?? return false
+    let items = match &node.kind {
+        Kind.Module(md) => md.items,
+        _ => return false,
+    }
+    for it in a.list(items) {
+        match a.get(it) {
+            Some(n) => match &n.kind {
+                Kind.MacroItem(_) => return true,
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+// port-partial: resolve.package_label (8g in progress)
+/// `net.http`, `<DIR>` for modules directly under a root, `std` for every
+/// standard-library module (D-368).
+pub fn package_label(r: &Resolve, ds: &mut Diagnostics, m: ModId) Abort!Text {
+    let ms = *(r.module(m) ?? return Err(Abort.Internal))
+    if ms.is_std { return ds.text("std") }
+    if ms.package_path.len > 0 { return Ok(ms.package_path) }
+    let mk = ds.mark()
+    ds.push("<")?
+    if ms.root_dir.len > 0 {
+        ds.push_text(ms.root_dir)?
+    } else {
+        // TEMP(8f): os.path.dirname of the path; 8f's pathx replaces it.
+        let p = ds.get_text(ms.path)
+        var cut: usize = 0
+        var i: usize = 0
+        for c in p {
+            if c == 47 { cut = i }
+            i = i +% 1
+        }
+        let mk2 = ds.mark()
+        let _ = mk2
+        ds.push_text(Text { start: ms.path.start, len: u32.try_from(cut) ?? 0 })?
+    }
+    ds.push(">")?
+    Ok(ds.since(mk))
+}
+
+// port-partial: resolve.report_private (8g in progress)
+/// N007 for importing an item the importer cannot see (D-086, D-104).
+pub fn report_private(
+    r: &Resolve,
+    ds: &mut Diagnostics,
+    s: SymId,
+    target: ModId,
+    span: Span,
+) Abort!void {
+    let x = *(r.sym(s) ?? return Err(Abort.Internal))
+    let t = *(r.module(target) ?? return Err(Abort.Internal))
+    let mk = ds.mark()
+    ds.push("`")?
+    ds.push_text(x.name)?
+    if x.pub_package {
+        let label_text = package_label(r, ds, target)?
+        let _ = label_text
+    }
+    ds.reset(mk)
+    if x.pub_package {
+        let pl = package_label(r, ds, target)?
+        let m1 = ds.mark()
+        ds.push("`")?
+        ds.push_text(x.name)?
+        ds.push("` is visible only in package `")?
+        ds.push_text(pl)?
+        ds.push("`")?
+        let msg = ds.since(m1)
+        let label = ds.text("package-private item")?
+        let id = ds.error("N007", msg, Some(span), label)?
+        let m2 = ds.mark()
+        ds.push("`")?
+        ds.push_text(x.name)?
+        ds.push("` defined here")?
+        let sec = ds.since(m2)
+        ds.add_secondary(id, x.name_span, sec)?
+        let m3 = ds.mark()
+        ds.push("declare it `pub` in `")?
+        ds.push_text(t.path)?
+        ds.push("` to use it from other packages (decisions D-104)")?
+        let help = ds.since(m3)
+        ds.set_help(id, help)
+        return Ok({})
+    }
+    let m1 = ds.mark()
+    ds.push("`")?
+    ds.push_text(x.name)?
+    ds.push("` is private to module `")?
+    ds.push_text(t.module_path)?
+    ds.push("`")?
+    let msg = ds.since(m1)
+    let label = ds.text("private item")?
+    let id = ds.error("N007", msg, Some(span), label)?
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(x.name)?
+    ds.push("` defined here")?
+    let sec = ds.since(m2)
+    ds.add_secondary(id, x.name_span, sec)?
+    let m3 = ds.mark()
+    ds.push("declare it `pub` in `")?
+    ds.push_text(t.path)?
+    ds.push("` to use it from other modules (decisions D-086)")?
+    let help = ds.since(m3)
+    ds.set_help(id, help)
+    Ok({})
+}
+
+// port-partial: resolve.bind_star_import (8g in progress)
+/// Records an on-demand import of `plan.owner`.
+pub fn bind_star_import(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    plan: ImportPlan,
+    mods: []PlanModule,
+) Abort!void {
+    let (d, dspan) = import_decl(a, plan.decl)?
+    let star_index = u32.try_from(r.stars.len()) ?? return Err(Abort.Internal)
+    let is_module = match plan.kind {
+        PlanKind.StarModule => true,
+        _ => false,
+    }
+    if is_module {
+        return oom(r.stars.push(StarImport {
+            owner: plan.owner,
+            decl: plan.decl,
+            kind: StarKind.Module,
+            package_: EMPTY,
+            target: plan.target
+        }))
+    }
+    let mk = ds.mark()
+    var i: usize = 0
+    for x in a.sym_list(d.path) {
+        if i > 0 { ds.push(".")? }
+        ds.push(a.name(x))?
+        i = i +% 1
+    }
+    let pkg = ds.since(mk)
+    for pm in mods {
+        let s = r.add_sym(new_symbol(pm.name, dspan, plan.decl, None, SymKind.Import(ImportSym {
+            target: pm.module
+        })))?
+        let w = r.sym_mut(s) ?? return Err(Abort.Internal)
+        w.module = plan.owner
+        let k = r.intern(ds.get_text(pm.name))?
+        match r.star_modules.insert(mkey(star_index, k), s) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+    }
+    oom(r.stars.push(StarImport {
+        owner: plan.owner,
+        decl: plan.decl,
+        kind: StarKind.Package,
+        package_: pkg,
+        target: NONE
+    }))
+}
+
+test "hkey, hkey_name and link_safe spell what charmi0 does" {
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    hkey("tmp", 3, &mut out)?
+    let a = mem.eql(u8, out.as_slice(), "tmp#3")
+    out.clear()
+    hkey("x", 0, &mut out)?
+    let b = mem.eql(u8, out.as_slice(), "x")
+    out.clear()
+    link_safe("Pair(i32, u8).swap x\n\x7f é", &mut out)?
+    let c = mem.eql(u8, out.as_slice(), "Pair(i32,u8).swap.x\\x0a\\x7f.é")
+    let d = mem.eql(u8, hkey_name("tmp#3"), "tmp") and mem.eql(u8, hkey_name("tmp"), "tmp")
+    out.deinit()
+    testing.expect(a and b and c and d)?
+}
