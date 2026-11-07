@@ -1,0 +1,884 @@
+// sema.generics: the generic linear pre-check and the definition check of
+// constrained generics (phase 8s item 2; a port of charmi0/sema.py's
+// `Checker.precheck_*`, `probe_constraints`, `*definition_check*`,
+// `declare_template`; spec 6.1, 6.2, D-142, D-148, D-149, D-159, D-196,
+// D-199).
+//
+// Order (8s item 6): `precheck_body` appends the pre-check's closures to
+// `prechecks` before its own function; `run_definition_check` truncates
+// `prechecks` back to where it started when the check failed, so no HIR
+// holding errors reaches 8n's CIR pass.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir.FnId
+import ids
+import ids.NodeId
+import ids.SymId
+import ids.TypeId
+import resolve.SymKind
+import sema.iface_build
+import sema.interfaces
+import sema.state
+import sema.state.Checker
+import sema.state.FnSema8s
+import sema.state.oom
+import sema.stub
+import sema.stub8s
+import sema.stub8s.Bind
+import sema.stub8s.CParam
+import sema.stub8s.SelfKind
+import std.collections.List
+import std.mem
+import types
+import types.Ty
+
+fn node_kind(ck: &Checker, id: ast.NodeId) ?Kind {
+    match ck.ast.get(id) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+fn sym_decl(ck: &Checker, sym: SymId) ast.NodeId {
+    match ck.res.syms.get(sym as usize) {
+        Some(s) => s.decl,
+        None => ast.NodeId { i: ids.NONE },
+    }
+}
+
+fn sym_module(ck: &Checker, sym: SymId) ids.ModId {
+    match ck.res.syms.get(sym as usize) {
+        Some(s) => s.module,
+        None => ids.NONE,
+    }
+}
+
+fn sym_owner(ck: &Checker, sym: SymId) TypeId {
+    match ck.res.syms.get(sym as usize) {
+        Some(s) => match s.kind {
+            SymKind.Fn(f) => f.owner,
+            SymKind.Const(c) => c.owner,
+            _ => ids.NONE,
+        },
+        None => ids.NONE,
+    }
+}
+
+fn fn_decl(ck: &Checker, sym: SymId) ?ast.FnDecl {
+    match node_kind(ck, sym_decl(ck, sym)) {
+        Some(Kind.FnDecl(f)) => Some(f),
+        _ => None,
+    }
+}
+
+fn param_node(ck: &Checker, d: ast.FnDecl, i: u32) ?ast.Param {
+    let id = match ck.ast.list(d.params).get(i as usize) {
+        Some(x) => *x,
+        None => return None,
+    }
+    match node_kind(ck, id) {
+        Some(Kind.Param(p)) => Some(p),
+        _ => None,
+    }
+}
+
+fn has_text(ck: &Checker, xs: []Text, s: []u8) bool {
+    for x in xs {
+        if mem.eql(u8, ck.ts.text(x), s) { return true }
+    }
+    false
+}
+
+// port-partial: sema.Checker.precheck_only_fn (8s in progress)
+/// An instance made by the generic pre-check (a type argument is a
+/// `ParamType`): never compiled (D-148).
+pub fn precheck_only_fn(ck: &mut Checker, sym: SymId) Abort!bool {
+    var binds = List(Bind).init(ck.alloc)
+    errdefer binds.deinit()
+    stub8s.comptime_binds(ck, sym, &mut binds)?
+    for b in binds.as_slice() {
+        if b.kind == stub8s.BIND_TYPE and types.contains_param(&ck.ts, b.ty)? {
+            binds.deinit()
+            return Ok(true)
+        }
+        if b.kind == stub8s.BIND_OPAQUE {
+            binds.deinit()
+            return Ok(true)
+        }
+    }
+    binds.deinit()
+    let owner = sym_owner(ck, sym)
+    if owner == ids.NONE {
+        return Ok(false)
+    }
+    let r = match ck.ts.kind(owner) {
+        Ty.Struct(_) => match ck.ts.struct_of(owner) {
+            Some(s) => s.precheck_only,
+            None => false,
+        },
+        Ty.Enum(_) => match ck.ts.enum_of(owner) {
+            Some(e) => e.precheck_only,
+            None => false,
+        },
+        _ => false,
+    }
+    Ok(r)
+}
+
+// port-partial: sema.Checker.assert_free_shadowed (8s in progress)
+/// A declaration named `assert_free` is visible in `sym`'s body, so its
+/// calls are not the built-in's (D-149).
+pub fn assert_free_shadowed(ck: &mut Checker, sym: SymId) Abort!bool {
+    if stub8s.env_defines(ck, sym, "assert_free") {
+        return Ok(true)
+    }
+    match fn_decl(ck, sym) {
+        Some(d) => {
+            var i: u32 = 0
+            while i < d.params.len {
+                match param_node(ck, d, i) {
+                    Some(p) => if mem.eql(u8, ck.ast.names.get(p.name), "assert_free") {
+                        return Ok(true)
+                    },
+                    None => {},
+                }
+                i = i +% 1
+            }
+        },
+        None => {},
+    }
+    let smod = sym_module(ck, sym)
+    let prev = state.enter(ck, smod)
+    let found = stub8s.lookup_defined(ck, "assert_free")
+    state.leave(ck, prev)
+    found
+}
+
+// port-partial: sema.Checker.exempt_params (8s in progress)
+/// The type parameters a leading `comptime assert_free(T)` of `sym`'s
+/// body exempts from the pre-check (spec 6.2, D-149).
+pub fn exempt_params(ck: &mut Checker, sym: SymId, out: &mut List(Text)) Abort!void {
+    if assert_free_shadowed(ck, sym)? {
+        return Ok({})
+    }
+    let d = sym_decl(ck, sym)
+    stub8s.leading_assert_free(ck, d, out)
+}
+
+// port-partial: sema.Checker.precheck_binds (8s in progress: parameter
+// types through 8i's `comptime_param_type`)
+/// The comptime parameters of `sym` as the pre-check binds them: a type
+/// parameter a fresh `ParamType` (linear unless `exempt`), a value
+/// parameter an opaque value; and the names of the linear ones.
+pub fn precheck_binds(
+    ck: &mut Checker,
+    sym: SymId,
+    exempt: []Text,
+    binds: &mut List(Bind),
+    lin: &mut List(Text),
+) Abort!void {
+    let d = fn_decl(ck, sym) ?? return Err(Abort.Internal)
+    let owner = sym_owner(ck, sym)
+    var i: u32 = 0
+    while i < d.params.len {
+        let p = match param_node(ck, d, i) {
+            Some(x) => x,
+            None => break,
+        }
+        i = i +% 1
+        if not p.is_comptime { continue }
+        let smod = sym_module(ck, sym)
+        let prev = state.enter(ck, smod)
+        let first = ck.ds.len()
+        interfaces.begin_precheck(ck)
+        let r = stub8s.comptime_param_type(ck, p.ty, owner)
+        interfaces.end_precheck(ck)
+        state.leave(ck, prev)
+        let (pty, cons) = r?
+        // What the opaque parameters make fail is the instances' to report
+        // (D-161).
+        stub8s.drop_precheck_errors(ck, first)
+        let name = state.sym_tname(ck, p.name)?
+        if pty == types.TYPE {
+            // A constrained parameter has its interface's members (D-195).
+            let is_linear = not has_text(ck, exempt, ck.ast.names.get(p.name))
+            let pt = state.new_param(ck, p.name, is_linear)?
+            match ck.ts().param_mut(pt) {
+                Some(pi) => { pi.constraint = cons },
+                None => {},
+            }
+            if is_linear {
+                oom(lin.push(name))?
+            }
+            oom(binds.push(Bind { name: name, kind: stub8s.BIND_TYPE, ty: pt }))?
+        } else {
+            oom(binds.push(Bind { name: name, kind: stub8s.BIND_OPAQUE, ty: pty }))?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.precheck_fn (8s in progress)
+/// The pre-check function of the generic fn `sym` (D-148).
+pub fn precheck_fn(ck: &mut Checker, sym: SymId) Abort!void {
+    var exempt = List(Text).init(ck.alloc)
+    errdefer exempt.deinit()
+    var binds = List(Bind).init(ck.alloc)
+    errdefer binds.deinit()
+    var lin = List(Text).init(ck.alloc)
+    errdefer lin.deinit()
+    exempt_params(ck, sym, &mut exempt)?
+    precheck_binds(ck, sym, exempt.as_slice(), &mut binds, &mut lin)?
+    if lin.len() > 0 {
+        let inst = stub8s.new_precheck_sym(ck, sym, binds.as_slice())?
+        var f = state.fsema(ck, inst)
+        f.template = sym
+        f.precheck = true
+        state.set_fsema(ck, inst, f)?
+        precheck_body(ck, inst, lin.as_slice(), false)?
+    }
+    exempt.deinit()
+    binds.deinit()
+    lin.deinit()
+    Ok({})
+}
+
+// port-partial: sema.Checker.precheck_body (8s in progress)
+/// Check the signature and body of the pre-check function `inst` and
+/// report its linearity errors as C003; a body it could fully type is
+/// queued in `prechecks` (after the closures it made) for 8n's CIR check.
+pub fn precheck_body(ck: &mut Checker, inst: SymId, lin: []Text, full: bool) Abort!void {
+    let first = ck.ds.len()
+    let n_closures = ck.closure_fns.len()
+    ck.ds().suspend_limit()
+    interfaces.begin_precheck(ck)
+    let r = precheck_body_inner(ck, inst, lin)
+    interfaces.end_precheck(ck)
+    let unavailable = match stub8s.hfn_of(ck, inst) {
+        Some(f) => stub8s.hfn_unavailable_linear(ck, f),
+        None => false,
+    }
+    if unavailable {
+        // `comptime if T.linear { @compile_error(..) }` was taken: nothing
+        // the pre-check found matters (spec 6.2, D-159).
+        stub8s.drop_precheck_errors(ck, first)
+    }
+    let dropped = stub8s.precheck_errors(ck, first, inst, lin, full)
+    ck.ds().resume_limit()?
+    r?
+    let dropped = dropped?
+    if unavailable {
+        return Ok({})
+    }
+    var k = n_closures
+    while k < ck.closure_fns.len() {
+        let cfn = match ck.closure_fns.get(k) {
+            Some(x) => *x,
+            None => break,
+        }
+        if stub8s.hfn_is_precheck(ck, cfn) {
+            // A closure made by the pre-check: never compiled.
+            stub8s.hfn_mark_precheck(ck, cfn, lin)?
+            if not dropped {
+                oom(ck.prechecks().push(cfn))?
+            }
+        }
+        k = k +% 1
+    }
+    match stub8s.hfn_of(ck, inst) {
+        Some(f) => if not dropped and stub8s.hfn_has_body(ck, f) {
+            oom(ck.prechecks().push(f))?
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+fn precheck_body_inner(ck: &mut Checker, inst: SymId, lin: []Text) Abort!void {
+    stub8s.declare_fn(ck, inst)?
+    match stub8s.hfn_of(ck, inst) {
+        Some(f) => {
+            stub8s.hfn_mark_precheck(ck, f, lin)?
+            stub8s.check_fn_body(ck, inst)
+        },
+        None => Ok({}),
+    }
+}
+
+// port-partial: sema.Checker.is_precheck_sym (8s in progress)
+/// `sym` is checked only for the generic pre-check (D-148).
+pub fn is_precheck_sym(ck: &mut Checker, sym: SymId) Abort!bool {
+    if state.fsema(ck, sym).precheck {
+        return Ok(true)
+    }
+    precheck_only_fn(ck, sym)
+}
+
+// port-partial: sema.Checker.all_params_constrained (8s in progress)
+/// Every comptime parameter of the template `sym` is a type constrained by
+/// an interface known at its declaration (D-199).
+pub fn all_params_constrained(ck: &mut Checker, sym: SymId) Abort!bool {
+    if state.fsema(ck, sym).late_constraint or stub8s.scope_holds_param(ck, sym) {
+        return Ok(false)
+    }
+    var ps = List(CParam).init(ck.alloc)
+    errdefer ps.deinit()
+    stub8s.comptime_params(ck, sym, &mut ps)?
+    var ok = true
+    for cp in ps.as_slice() {
+        if not cp.is_type or cp.constraint.is_none() {
+            ok = false
+        }
+    }
+    ps.deinit()
+    Ok(ok)
+}
+
+/// One `made_types` entry: the exemption key, the made type (`ids.NONE`:
+/// None) and its linear names (a run of `MadeTypes.linear`).
+pub const Made = struct {
+    pub key: Text,
+    pub ty: TypeId,
+    pub lin_start: u32,
+    pub lin_len: u32,
+}
+
+/// charmi0's `made_types` dict, in insertion order.
+pub const MadeTypes = linear struct {
+    pub entries: List(Made),
+    pub lin: List(Text),
+
+    pub fn deinit(self: Self) void {
+        let MadeTypes { entries, lin } = self
+        entries.deinit()
+        lin.deinit()
+    }
+}
+
+/// The `made_types` key of an exemption set: its names sorted, joined by
+/// "," (charmi0's `",".join(sorted(exempt))`).
+fn exempt_key(ck: &mut Checker, exempt: []Text) Abort!Text {
+    var names = List(Text).init(ck.alloc)
+    errdefer names.deinit()
+    oom(names.extend_from_slice(exempt))?
+    // insertion sort by text (`sorted`)
+    var i: usize = 1
+    while i < names.len() {
+        var j = i
+        while j > 0 {
+            let a = match names.get(j -% 1) {
+                Some(x) => *x,
+                None => break,
+            }
+            let b = match names.get(j) {
+                Some(x) => *x,
+                None => break,
+            }
+            let less = match mem.compare(u8, ck.ts.text(b), ck.ts.text(a)) {
+                mem.Order.Less => true,
+                _ => false,
+            }
+            if not less { break }
+            names.swap(j -% 1, j)
+            j = j -% 1
+        }
+        i = i +% 1
+    }
+    ck.buf().clear()
+    var k: usize = 0
+    while k < names.len() {
+        let t = match names.get(k) {
+            Some(x) => *x,
+            None => break,
+        }
+        if k > 0 { state.say(ck, ",")? }
+        state.say_ttext(ck, t)?
+        k = k +% 1
+    }
+    names.deinit()
+    state.take_tname(ck)
+}
+
+// port-partial: sema.Checker.precheck_type (8s in progress: the instance
+// is 8q's, through `stub8s.precheck_instance_type`)
+/// The type the constructor `sym` makes for the pre-check with its type
+/// parameters `ParamType`s, linear unless `exempt`; None if there is none
+/// to pre-check or it cannot be made (D-148).  One per exemption set.
+pub fn precheck_type(
+    ck: &mut Checker,
+    sym: SymId,
+    exempt: []Text,
+    made: &mut MadeTypes,
+    constrained: bool,
+) Abort!?Made {
+    let key = exempt_key(ck, exempt)?
+    for e in made.entries.as_slice() {
+        if mem.eql(u8, ck.ts.text(e.key), ck.ts.text(key)) {
+            if e.ty == ids.NONE { return Ok(None) }
+            return Ok(Some(e))
+        }
+    }
+    let slot = made.entries.len()
+    oom(made.entries.push(Made { key: key, ty: ids.NONE, lin_start: 0, lin_len: 0 }))?
+    var binds = List(Bind).init(ck.alloc)
+    errdefer binds.deinit()
+    var lin = List(Text).init(ck.alloc)
+    errdefer lin.deinit()
+    precheck_binds(ck, sym, exempt, &mut binds, &mut lin)?
+    if lin.len() == 0 and not constrained {
+        binds.deinit()
+        lin.deinit()
+        return Ok(None)
+    }
+    let first = ck.ds.len()
+    ck.ds().suspend_limit()
+    interfaces.begin_precheck(ck)
+    let r = precheck_type_inner(ck, sym, exempt, binds.as_slice())
+    interfaces.end_precheck(ck)
+    let pe = stub8s.precheck_errors(ck, first, sym, lin.as_slice(), false)
+    ck.ds().resume_limit()?
+    let _ = pe?
+    let made_t = r?
+    binds.deinit()
+    let t = match made_t {
+        Some(t) => t,
+        None => {
+            lin.deinit()
+            return Ok(None)
+        },
+    }
+    let ok = match ck.ts.kind(t) {
+        Ty.Struct(_) => true,
+        Ty.Enum(_) => true,
+        Ty.Interface(_) => true,
+        _ => false,
+    }
+    if not ok {
+        lin.deinit()
+        return Ok(None)
+    }
+    let start = u32.try_from(made.lin.len()) ?? return Err(Abort.Internal)
+    let n = u32.try_from(lin.len()) ?? return Err(Abort.Internal)
+    oom(made.lin.extend_from_slice(lin.as_slice()))?
+    lin.deinit()
+    let out = Made { key: key, ty: t, lin_start: start, lin_len: n }
+    match made.entries.get_mut(slot) {
+        Some(x) => { *x = out },
+        None => return Err(Abort.Internal),
+    }
+    Ok(Some(out))
+}
+
+fn precheck_type_inner(ck: &mut Checker, sym: SymId, exempt: []Text, binds: []Bind) Abort!?TypeId {
+    for b in binds {
+        if b.kind == stub8s.BIND_TYPE {
+            match ck.ts.kind(b.ty) {
+                Ty.Param(_) => note_free_items(ck, b.ty, b.name, exempt)?,
+                _ => {},
+            }
+        }
+    }
+    for b in binds {
+        if b.kind == stub8s.BIND_OPAQUE {
+            return Ok(None)  // its type would need the values (D-148)
+        }
+    }
+    let span = match ck.res.syms.get(sym as usize) {
+        Some(s) => s.name_span,
+        None => state.NO_SPAN,
+    }
+    if not stub8s.ensure_declared(ck, sym, span)? {
+        return Ok(None)
+    }
+    stub8s.precheck_instance_type(ck, sym, binds)
+}
+
+// port-partial: sema.Checker.note_free_items (8s in progress: the free
+// items record is 8q's)
+/// Record the `W.Item`s of an exempt constrained parameter as free.
+pub fn note_free_items(ck: &mut Checker, p: TypeId, name: Text, exempt: []Text) Abort!void {
+    if not has_text(ck, exempt, ck.ts.text(name)) {
+        return Ok({})
+    }
+    let c = types.constraint_of(&ck.ts, p) ?? return Ok({})
+    let _ = c
+    match ck.free_items().insert(p as u64) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: sema.Checker.precheck_constructor (8s in progress)
+/// A `pub` type constructor (D-148): its type made with opaque type
+/// parameters, then each of its `pub` associated fns pre-checked like a
+/// generic fn; for an interface constructor its default methods (D-199).
+pub fn precheck_constructor(ck: &mut Checker, sym: SymId, constrained: bool) Abort!void {
+    var made = MadeTypes { entries: List(Made).init(ck.alloc), lin: List(Text).init(ck.alloc) }
+    errdefer made.deinit()
+    var base = List(Text).init(ck.alloc)
+    errdefer base.deinit()
+    exempt_params(ck, sym, &mut base)?
+    let errors_before = ck.ds.error_count()
+    let first = match precheck_type(ck, sym, base.as_slice(), &mut made, constrained)? {
+        Some(m) => m,
+        None => {
+            base.deinit()
+            made.deinit()
+            return Ok({})
+        },
+    }
+    let full = constrained and all_params_constrained(ck, sym)?
+    match ck.ts.kind(first.ty) {
+        Ty.Interface(_) => {
+            stub.not_ported(ck, "sema.Checker.precheck_constructor (interface defaults)")?
+        },
+        _ => {
+            var assoc = List(SymId).init(ck.alloc)
+            errdefer assoc.deinit()
+            for a in ck.struct_assoc_order.as_slice() {
+                if a.owner == first.ty { oom(assoc.push(a.sym))? }
+            }
+            for asym in assoc.as_slice() {
+                let s = match ck.res.syms.get(asym as usize) {
+                    Some(x) => *x,
+                    None => continue,
+                }
+                let is_fn = match s.kind {
+                    SymKind.Fn(_) => true,
+                    _ => false,
+                }
+                if not is_fn or not (s.is_pub or s.pub_package or constrained) { continue }
+                let ad = match node_kind(ck, s.decl) {
+                    Some(Kind.FnDecl(f)) => f,
+                    _ => continue,
+                }
+                if ad.body.is_none() or has_comptime_params(ck, ad) { continue }
+                if not stub8s.fn_unstarted(ck, asym) { continue }
+                let lin_start = first.lin_start as usize
+                var lin = List(Text).init(ck.alloc)
+                errdefer lin.deinit()
+                var q: usize = 0
+                while q < (first.lin_len as usize) {
+                    match made.lin.get(lin_start +% q) {
+                        Some(x) => oom(lin.push(*x))?,
+                        None => {},
+                    }
+                    q = q +% 1
+                }
+                var f = state.fsema(ck, asym)
+                f.precheck = true
+                state.set_fsema(ck, asym, f)?
+                if constrained {
+                    oom(ck.binding_owner().push(sym))?
+                    let r = precheck_body(ck, asym, lin.as_slice(), full)
+                    let _ = ck.binding_owner().pop()
+                    r?
+                } else {
+                    precheck_body(ck, asym, lin.as_slice(), false)?
+                }
+                lin.deinit()
+            }
+            assoc.deinit()
+        },
+    }
+    if constrained and ck.ds.error_count() > errors_before {
+        var f = state.fsema(ck, sym)
+        f.defn_failed = true  // its calls make no instances (D-196)
+        state.set_fsema(ck, sym, f)?
+    }
+    base.deinit()
+    made.deinit()
+    Ok({})
+}
+
+fn has_comptime_params(ck: &Checker, d: ast.FnDecl) bool {
+    var i: u32 = 0
+    while i < d.params.len {
+        match param_node(ck, d, i) {
+            Some(p) => if p.is_comptime { return true },
+            None => {},
+        }
+        i = i +% 1
+    }
+    false
+}
+
+// port-partial: sema.Checker.probe_constraints (8s in progress)
+/// Find the comptime parameters of the template `sym` constrained by an
+/// interface known at its declaration, once (D-195, D-199).
+pub fn probe_constraints(ck: &mut Checker, sym: SymId) Abort!void {
+    var f = state.fsema(ck, sym)
+    if f.constraints_probed or not f.is_template or f.template != ids.NONE {
+        return Ok({})
+    }
+    f.constraints_probed = true
+    state.set_fsema(ck, sym, f)?
+    let d = fn_decl(ck, sym) ?? return Ok({})
+    if d.is_extern {
+        return Ok({})
+    }
+    var ps = List(CParam).init(ck.alloc)
+    errdefer ps.deinit()
+    stub8s.comptime_params(ck, sym, &mut ps)?
+    var earlier = List(Text).init(ck.alloc)
+    errdefer earlier.deinit()
+    var k: usize = 0
+    var pi: u32 = 0
+    while pi < d.params.len {
+        let p = match param_node(ck, d, pi) {
+            Some(x) => x,
+            None => break,
+        }
+        pi = pi +% 1
+        if not p.is_comptime { continue }
+        let idx = k
+        k = k +% 1
+        let is_value = match ps.get(idx) {
+            Some(cp) => not cp.is_type,
+            None => false,
+        }
+        if is_value {
+            let u = iface_build.unparen(ck, p.ty)
+            let named = match node_kind(ck, u) {
+                Some(Kind.Call(_)) => true,
+                Some(Kind.Field(_)) => true,
+                Some(Kind.Name(_)) => true,
+                _ => false,
+            }
+            if named and stub8s.mentions_name(ck, u, earlier.as_slice()) {
+                var g = state.fsema(ck, sym)
+                g.late_constraint = true
+                state.set_fsema(ck, sym, g)?
+            }
+            let smod = sym_module(ck, sym)
+            let prev = state.enter(ck, smod)
+            let cons = stub8s.declared_constraint(ck, p.ty, sym, earlier.as_slice(), pi -% 1)
+            state.leave(ck, prev)
+            match cons? {
+                Some(c) => {
+                    match ps.get_mut(idx) {
+                        Some(cp) => {
+                            cp.is_type = true
+                            cp.constraint = Some(c)
+                        },
+                        None => {},
+                    }
+                    var g = state.fsema(ck, sym)
+                    g.constrained = true
+                    state.set_fsema(ck, sym, g)?
+                },
+                None => {},
+            }
+        }
+        let name = state.sym_tname(ck, p.name)?
+        oom(earlier.push(name))?
+    }
+    stub8s.set_comptime_params(ck, sym, ps.as_slice())?
+    ps.deinit()
+    earlier.deinit()
+    Ok({})
+}
+
+// port-partial: sema.Checker.ensure_definition_checked (8s in progress)
+/// The definition check of a constrained generic, once, before any
+/// instance (D-196).
+pub fn ensure_definition_checked(ck: &mut Checker, sym: SymId) Abort!void {
+    probe_constraints(ck, sym)?
+    let f = state.fsema(ck, sym)
+    if not (f.constrained or f.late_constraint) or f.defn_state != 0 or f.template != ids.NONE {
+        return Ok({})
+    }
+    var g = f
+    g.defn_state = 1
+    state.set_fsema(ck, sym, g)?
+    definition_check_fn(ck, sym)?
+    var h = state.fsema(ck, sym)
+    h.defn_state = 2
+    state.set_fsema(ck, sym, h)
+}
+
+// port-partial: sema.Checker.definition_check_fn (8s in progress)
+/// Check the body of the constrained generic `sym` once at its definition
+/// (spec 3.5, 6.2; D-196, D-199).  Not recursive: a check asked during a
+/// pre-check runs once with the pre-check depth cleared (`begin_real`).
+pub fn definition_check_fn(ck: &mut Checker, sym: SymId) Abort!void {
+    let d = fn_decl(ck, sym) ?? return Err(Abort.Internal)
+    if d.body.is_none() or d.is_extern or stub8s.returns_type(ck, sym_decl(ck, sym)) {
+        return Ok({})
+    }
+    if ck.v.prechecking > 0 {
+        let saved = interfaces.begin_real(ck)
+        let r = definition_check_real(ck, sym)
+        interfaces.end_real(ck, saved)
+        return r
+    }
+    definition_check_real(ck, sym)
+}
+
+fn definition_check_real(ck: &mut Checker, sym: SymId) Abort!void {
+    var exempt = List(Text).init(ck.alloc)
+    errdefer exempt.deinit()
+    var binds = List(Bind).init(ck.alloc)
+    errdefer binds.deinit()
+    var lin = List(Text).init(ck.alloc)
+    errdefer lin.deinit()
+    exempt_params(ck, sym, &mut exempt)?
+    precheck_binds(ck, sym, exempt.as_slice(), &mut binds, &mut lin)?
+    var any_constrained = false
+    var full = true
+    for b in binds.as_slice() {
+        if b.kind == stub8s.BIND_TYPE and types.constraint_of(&ck.ts, b.ty).is_some() {
+            any_constrained = true
+            note_free_items(ck, b.ty, b.name, exempt.as_slice())?
+        } else {
+            full = false
+        }
+    }
+    if any_constrained {
+        var f = state.fsema(ck, sym)
+        f.constrained = true
+        state.set_fsema(ck, sym, f)?
+        let inst = stub8s.new_precheck_sym(ck, sym, binds.as_slice())?
+        var g = state.fsema(ck, inst)
+        g.template = sym
+        g.precheck = true
+        state.set_fsema(ck, inst, g)?
+        if stub8s.scope_holds_param(ck, sym) {
+            full = false  // a member of a type made by a pre-check
+        }
+        run_definition_check(ck, inst, lin.as_slice(), binds.as_slice(), sym, full)?
+    }
+    exempt.deinit()
+    binds.deinit()
+    lin.deinit()
+    Ok({})
+}
+
+// port-partial: sema.Checker.run_definition_check (8s in progress)
+/// `precheck_body` for a definition check (D-196, D-199): its C006 are
+/// real errors; on failure the generic gets no instances and `prechecks`
+/// is truncated back (no HIR holding errors reaches the CIR pass).
+pub fn run_definition_check(
+    ck: &mut Checker,
+    inst: SymId,
+    lin: []Text,
+    binds: []Bind,
+    generic: SymId,
+    full: bool,
+) Abort!void {
+    let errors_before = ck.ds.error_count()
+    let first = ck.ds.len()
+    var names = List(Text).init(ck.alloc)
+    errdefer names.deinit()
+    oom(names.extend_from_slice(lin))?
+    if names.len() == 0 {
+        for b in binds {
+            if b.kind == stub8s.BIND_TYPE { oom(names.push(b.name))? }
+        }
+    }
+    let n_prechecks = ck.prechecks.len()
+    oom(ck.binding_owner().push(inst))?
+    let r = precheck_body(ck, inst, names.as_slice(), full)
+    let _ = ck.binding_owner().pop()
+    names.deinit()
+    r?
+    var own = false
+    var k = first
+    while k < ck.ds.len() {
+        if stub8s.item_is_error(ck, k) and not stub8s.item_code_is(ck, k, "C003") {
+            own = true
+        }
+        k = k +% 1
+    }
+    if own {
+        // After another error the body was not typed in full, so its C003s
+        // may be consequences: dropped (no cascade).
+        var j = first
+        while j < ck.ds.len() {
+            if stub8s.item_code_is(ck, j, "C003") {
+                stub8s.remove_item(ck, j)
+                continue
+            }
+            j = j +% 1
+        }
+    }
+    if ck.ds.error_count() > errors_before {
+        let target = if generic != ids.NONE { generic } else { state.fsema(ck, inst).template }
+        if target != ids.NONE {
+            var f = state.fsema(ck, target)
+            f.defn_failed = true
+            state.set_fsema(ck, target, f)?
+        }
+        ck.prechecks().truncate(n_prechecks)
+        return Ok({})
+    }
+    match stub8s.hfn_of(ck, inst) {
+        Some(f) => if stub8s.hfn_defn_partial(ck, f) {
+            ck.prechecks().truncate(n_prechecks)
+        },
+        None => {},
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.declare_template (8s in progress)
+/// A function with `comptime` parameters (spec 6.1, D-142): only its
+/// instances get signatures and bodies; here the comptime-parameter record
+/// and the receiver kind of a method.
+pub fn declare_template(ck: &mut Checker, sym: SymId) Abort!void {
+    let d = fn_decl(ck, sym) ?? return Err(Abort.Internal)
+    var f = state.fsema(ck, sym)
+    f.is_template = true
+    state.set_fsema(ck, sym, f)?
+    if d.is_extern {
+        return Ok({})
+    }
+    var ps = List(CParam).init(ck.alloc)
+    errdefer ps.deinit()
+    var i: u32 = 0
+    while i < d.params.len {
+        let p = match param_node(ck, d, i) {
+            Some(x) => x,
+            None => break,
+        }
+        i = i +% 1
+        if not p.is_comptime { continue }
+        let pt = iface_build.unparen(ck, p.ty)
+        let is_type = match node_kind(ck, pt) {
+            Some(Kind.Name(n)) => mem.eql(u8, ck.ast.names.get(n.ident), "type"),
+            _ => false,
+        }
+        let name = state.sym_tname(ck, p.name)?
+        // A value parameter may be constrained by an interface: found by
+        // `probe_constraints` once signatures are declared (4g).
+        oom(ps.push(CParam { name: name, is_type: is_type, constraint: None }))?
+    }
+    stub8s.set_comptime_params(ck, sym, ps.as_slice())?
+    ps.deinit()
+    let owner = sym_owner(ck, sym)
+    if owner != ids.NONE and d.params.len > 0 {
+        match param_node(ck, d, 0) {
+            Some(p0) => if mem.eql(u8, ck.ast.names.get(p0.name), "self") and not p0.is_comptime {
+                let t0 = stub8s.eval_type(ck, p0.ty, owner, sym)?
+                if t0 == owner {
+                    stub8s.set_fn_self_kind(ck, sym, SelfKind.Value)?
+                } else {
+                    match ck.ts.kind(t0) {
+                        Ty.Ref(r) => if r.to == owner {
+                            let k = if r.mut_ { SelfKind.Mut } else { SelfKind.Ref }
+                            stub8s.set_fn_self_kind(ck, sym, k)?
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            None => {},
+        }
+    }
+    Ok({})
+}
