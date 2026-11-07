@@ -235,6 +235,7 @@ pub fn target_enum_value(bc: &mut BodyChecker, h: ExprId) i64 {
 /// match discards its value).
 pub fn check_arm_body(
     bc: &mut BodyChecker,
+    a: &mut Ast,
     body: NodeId,
     target: ?TypeId,
     alt_opt: ?TypeId,
@@ -266,7 +267,7 @@ pub fn check_arm_body(
         None => {},
     }
     var h = match (alt_opt, target) {
-        (Some(a), Some(t)) => st.check_alt(bc, body, t, a)?,
+        (Some(ao), Some(t)) => check_alt(bc, a, body, t, ao)?,
         _ => st.check_expr(bc, body, target)?,
     }
     h = st.use_value(bc, h)?
@@ -358,12 +359,15 @@ fn check_match_in(
     // TEMP(8k): `vector_not_iterable(scrut, "match on", ...)` (T043) is item 4.
     let sty = st.ety(bc, scrut)
     if is_err(sty) or is_never(sty) {
-        for arm in a.list(m.arms) {
+        var k: u32 = 0
+        while k < m.arms.len {
+            let arm = *(a.list(m.arms).get(k as usize) ?? return Err(Abort.Internal))
+            k = k +% 1
             let (pat, body) = arm_parts(a, arm)?
             let saved = st.scope_mark(bc)
             pattern.bind_error_names(bc, a, pat)?
             // Against the expected type: `Ok(v)` arms report no T018.
-            let _ = check_arm_body(bc, body, expected, None)?
+            let _ = check_arm_body(bc, a, body, expected, None)?
             st.scope_restore(bc, saved)
         }
         if is_never(sty) { return Ok(scrut) }  // the scrutinee diverges, so does the match (D-063)
@@ -507,7 +511,7 @@ fn match_arms(
                     _ => {},
                 }
                 if target.is_none() and arm_err { target = Some(ERR) }  // no T018 cascade (D-279)
-                body = check_arm_body(bc, body_node, target, alt_opt)?
+                body = check_arm_body(bc, a, body_node, target, alt_opt)?
                 let bt = st.ety(bc, body)
                 match (expected, found) {
                     (None, Some(f)) => if is_void(f) and
@@ -744,4 +748,43 @@ fn entry_in(bc: &BodyChecker, r: EntryRange, name: Text, hyg: u32) bool {
         i = i +% 1
     }
     false
+}
+
+fn unparen(a: &Ast, e: NodeId) NodeId {
+    var cur = e
+    loop {
+        let n = a.get(cur) ?? return cur
+        match n.kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+    }
+}
+
+// port-partial: sema.BodyChecker.check_alt (8k in progress; check_block / check_if / check_comptime_if / is_option_ctor are 8l's, through TEMP hooks)
+/// The right-hand side of a `??` on `opt` = `?payload`, or a tail of it
+/// (D-111); not coerced.
+pub fn check_alt(bc: &mut BodyChecker, a: &mut Ast, e: NodeId, payload: TypeId, opt: TypeId) Abort!ExprId {
+    let inner = unparen(a, e)
+    let kind = match a.get(inner) {
+        Some(n) => n.kind,
+        None => return Err(Abort.Internal),
+    }
+    match kind {
+        Kind.Block(b) => if not b.is_comptime and (b.stmts.len > 0 or b.tail.is_some() or b.is_unsafe) {
+            return st.check_block_alt(bc, inner, payload, opt)
+        },
+        Kind.If(i) => if i.is_comptime or i.else_.is_some() {
+            // Only the taken branch of a comptime `if` exists (D-155, D-161).
+            return st.check_block_alt(bc, inner, payload, opt)
+        },
+        Kind.Match(_) => return check_match(bc, a, inner, Some(payload), Some(opt), None),
+        _ => {},
+    }
+    if not types.is_option(&bc.ts, payload) and st.is_option_ctor(bc, inner, payload, opt) {
+        let h = st.check_expr(bc, inner, Some(opt))?
+        if is_null(st.ety(bc, h)) { return st.coerce(bc, h, opt) }  // `null` is the `None` of a `?*T` (D-067)
+        return Ok(h)
+    }
+    st.check_expr(bc, e, Some(payload))
 }
