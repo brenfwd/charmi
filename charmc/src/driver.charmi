@@ -6,6 +6,8 @@
 // parser, 8e).  8x replaces this module with the whole driver.
 
 import ast
+import ast.Ast
+import ast.NodeId
 import astprint
 import diagnostics
 import diagnostics.Abort
@@ -15,6 +17,10 @@ import inputs
 import lexer
 import lexer.TokenArena
 import parser
+import project
+import project.SearchPath
+import resolve
+import resolve.Resolve
 import std.collections.List
 import std.fs
 import std.fs.File
@@ -103,6 +109,100 @@ pub fn compile_file(
     let ok = compile_file_stages(env, path, opts, &mut res, ds)
     res.deinit()
     ok
+}
+
+/// Lexes and parses source `file` into a module of `a` (charmi0's
+/// `parser.parse` after `lexer.lex`); None if the error limit stopped it.
+pub fn parse_into(
+    env: &Env,
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    file: u32,
+) Abort!?NodeId {
+    let alloc = ds.alloc()
+    let before = ds.error_count()
+    let toks = lexer.lex(ds, tk, file)?
+    let limit = parser.nesting_limit(env.vars().get("CHARMI_MAX_NESTING"))
+    let owned = mem.replace(Diagnostics, ds, Diagnostics.init(alloc))
+    let a0 = mem.replace(Ast, a, Ast.init(alloc))
+    let t0 = mem.replace(TokenArena, tk, TokenArena.init(alloc))
+    var p = parser.init(a0, owned, t0, file, toks, limit)?
+    let r = parser.parse(&mut p, before)
+    let parser.Parts { ast: a2, ds: d2, tk: t2 } = p.done()
+    mem.replace(Diagnostics, ds, d2).deinit()
+    mem.replace(Ast, a, a2).deinit()
+    mem.replace(TokenArena, tk, t2).deinit()
+    match r {
+        Ok(m) => Ok(Some(m)),
+        Err(Abort.CompileError) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// TEMP(8x): project.search_path_for_file / make_search_path (8f) for a
+// FILE without charmi.toml: root `file` (its directory), root `std`.
+fn temp_search_path(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics) Abort!SearchPath {
+    var std_dir = List(u8).init(ds.alloc())
+    errdefer std_dir.deinit()
+    match opts.stdlib {
+        Some(d) => match std_dir.extend_from_slice(d) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        },
+        None => default_stdlib(env, &mut std_dir)?,
+    }
+    var dir: []u8 = ""
+    var k = path.len
+    while k > 0 and at(path, k - 1) != 47 { k -= 1 }
+    if k > 1 { dir = path.slice(0, k - 1) ?? "" }
+    if k == 1 { dir = "/" }
+    let sp = resolve.file_search_path(ds, dir, std_dir.as_slice())
+    std_dir.deinit()
+    sp
+}
+
+// TEMP(8x): project.default_stdlib for charmc: $CHARMI_STDLIB, else the
+// `std` directory of the nearest ancestor of the executable (or of the
+// working directory) that has `std/env.charmi`.
+fn default_stdlib(env: &Env, out: &mut List(u8)) Abort!void {
+    match env.vars().get("CHARMI_STDLIB") {
+        Some(d) => if d.len > 0 {
+            return match out.extend_from_slice(d) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+        },
+        None => {},
+    }
+    var start = List(u8).init(heap.page())
+    errdefer start.deinit()
+    for from in &STD_FROM {
+        if inputs.realpath(from, &mut start) {
+            if find_std_above(env, &mut start, out) {
+                start.deinit()
+                return Ok({})
+            }
+        }
+    }
+    start.deinit()
+    out.clear()
+    match out.extend_from_slice("std") { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+const STD_FROM: [2][]u8 = ["/proc/self/exe", "."]
+
+fn find_std_above(env: &Env, dir: &mut List(u8), out: &mut List(u8)) bool {
+    loop {
+        out.clear()
+        if out.extend_from_slice(dir.as_slice()).is_err() { return false }
+        if out.extend_from_slice("/std/env.charmi").is_err() { return false }
+        if is_file(env, out.as_slice()) {
+            let n = out.len() -% 11
+            out.truncate(n)
+            return true
+        }
+        let before = dir.len()
+        dirname(dir)
+        if dir.len() == before or dir.len() == 0 { return false }
+    }
 }
 
 /// `--emit-ast`: lex and parse `file`, then print its AST (unless the error
@@ -312,6 +412,8 @@ pub const Options = struct {
     pub main_stack: ?u64,
     /// `--link-arg`s, in order (after `[build] link_args`).
     pub link_args: [][]u8,
+    /// `--stdlib DIR`.
+    pub stdlib: ?[]u8,
 }
 
 /// Options for `check FILE` with everything else at its default.
@@ -328,6 +430,7 @@ pub fn default_options() Options {
         emit_obj_path: None,
         main_stack: None,
         link_args: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
+        stdlib: None,
     }
 }
 
@@ -350,9 +453,25 @@ pub const Result = linear struct {
     pub libs: List(u8),
     /// False once a stage reported errors.
     pub ok: bool,
+    /// The syntax trees of every module (`parse`, `resolve`).
+    pub ast: Ast,
+    pub tk: TokenArena,
+    /// The entry module (`parse`); None before.
+    pub module: ?NodeId,
+    /// The search path (`project`).
+    pub search: ?SearchPath,
+    /// The module graph (`resolve`).
+    pub scope: Resolve,
+    pub resolved: bool,
 
     pub fn init(alloc: mem.Allocator) Result {
         Result {
+            ast: Ast.init(alloc),
+            tk: TokenArena.init(alloc),
+            module: None,
+            search: None,
+            scope: Resolve.init(alloc),
+            resolved: false,
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -362,7 +481,11 @@ pub const Result = linear struct {
     }
 
     pub fn deinit(self: Self) void {
-        let Result { ir, object, libs, .. } = self
+        let Result { ir, object, libs, ast, tk, search, scope, .. } = self
+        ast.deinit()
+        tk.deinit()
+        match search { Some(sp) => sp.deinit(), None => {} }
+        scope.deinit()
         ir.deinit()
         object.deinit()
         libs.deinit()
@@ -464,25 +587,29 @@ pub fn do_stage(
     ds: &mut Diagnostics,
 ) Abort!bool {
     if mem.eql(u8, name, "project") {
-        // TEMP(8x): the search path (project.build_search_path, 8f); a
-        // FILE without a charmi.toml needs nothing more today.
+        // TEMP(8x): project.search_path_for_file (8f) for a FILE without
+        // a charmi.toml: its directory, then the standard library.
+        let sp = temp_search_path(env, path, opts, ds)?
+        match mem.replace(?SearchPath, &mut res.search, Some(sp)) {
+            Some(old) => old.deinit(),
+            None => {},
+        }
         return Ok(true)
     }
     if mem.eql(u8, name, "parse") {
-        // TEMP(8x): parser.parse (8e) on res.file.
         if res.file == diagnostics.NONE {
             res.file = match read_source(env, path, ds)? { Some(f) => f, None => return Ok(false) }
         }
-        // TEMP(8x): the AST is not kept in `Result` yet (8g's handle).
-        var scratch = List(u8).init(ds.alloc())
-        let r = dump_ast(env, ds, res.file, &mut scratch, false)
-        scratch.deinit()
-        return r
+        res.module = parse_into(env, ds, &mut res.ast, &mut res.tk, res.file)?
+        return Ok(res.module.is_some())
     }
     if mem.eql(u8, name, "resolve") {
-        // TEMP(8x): resolve.resolve_program (8g).
-        not_ported(ds, "resolve.resolve_program")?
-        return Ok(false)
+        let m = res.module ?? return Ok(false)
+        let sp = match &res.search { Some(s) => s, None => return Err(Abort.Internal) }
+        let p = ds.text(path)?
+        let _ = resolve.resolve(env, &mut res.scope, ds, &mut res.ast, &mut res.tk, sp, m, p)?
+        res.resolved = true
+        return Ok(true)
     }
     if mem.eql(u8, name, "sema") {
         // TEMP(8x): sema.check_program (8h..8u).
