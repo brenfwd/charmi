@@ -1,0 +1,403 @@
+// ct.canon: canonical texts of comptime values (phase 8q item 3; charmi0
+// comptime.py 4457-4615).  `seen` holds (object, path, start, length) keys
+// in first-seen order (charmi0's `id()`-keyed dict): the k-th is `@k`.
+
+import ct.keys as ckeys
+import ct.type_keys
+import ct.type_keys.TypeKeys
+import ct.value
+import ct.value.ObjId
+import ct.value.Path
+import ct.value.VSlice
+import ct.value.Value
+import ct.value.Values
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import hir.Hir
+import ids.TypeId
+import std.collections.List
+import support.fbits
+import support.pyfmt
+import types
+import types.Ty
+import types.Types
+
+/// A referent already written (`@k`): object, path, slice start, length.
+pub const SeenKey = struct {
+    obj: ObjId,
+    path: Path,
+    start: i64,
+    length: i64,
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { value.oom(out.extend_from_slice(s)) }
+
+fn put_n(out: &mut List(u8), n: usize) Abort!void {
+    types.put_bound(out, types.Bound { neg: false, mag: n as u128 })
+}
+
+/// `peek_quiet`: the value at `path` of `o`, Uninit where it is not set.
+pub fn peek_quiet(vs: &mut Values, o: ObjId, path: Path) Abort!Value {
+    let r = vs.obj(o)
+    if r.has_data {
+        if path.len == 0 {
+            let out = vs.agg_fill(r.ty, r.data_len, Value.Uninit)?
+            match out {
+                Value.Agg(a) => {
+                    var i: u32 = 0
+                    while i < r.data_len {
+                        let b = vs.data_byte(&r, i as i64) ?? 0
+                        let iv = vs.int(b as i128)?
+                        vs.set_elem(a, i as i64, iv)
+                        i = i +% 1
+                    }
+                },
+                _ => {},
+            }
+            return Ok(out)
+        }
+        let k = vs.step(path, 0)
+        return match vs.data_byte(&r, k) {
+            Some(b) => vs.int(b as i128),
+            None => Ok(Value.Uninit),
+        }
+    }
+    var v = r.value
+    var i: u32 = 0
+    while i < path.len {
+        let s = vs.step(path, i)
+        match v {
+            Value.Agg(a) => { v = vs.elem(a, s) },
+            Value.Enum(e) => { v = vs.enum_of(e).payload },
+            _ => return Ok(Value.Uninit),
+        }
+        i = i +% 1
+    }
+    Ok(v)
+}
+
+/// The element type `i` of an array, tuple or struct type.
+pub fn elem_type(ts: &Types, ty: TypeId, i: u32) TypeId {
+    match ts.kind(ty) {
+        Ty.Array(a) => a.elem,
+        Ty.Tuple(e) => ts.elem(e, i),
+        Ty.Struct(_) => ts.field_ty(ty, i),
+        _ => types.VOID,
+    }
+}
+
+// port-partial: comptime.canonical_text (complete; slice 8q not done)
+pub fn canonical_text(
+    vs: &mut Values,
+    h: &Hir,
+    ds: &Diagnostics,
+    ts: &mut Types,
+    out: &mut List(u8),
+    v: Value,
+    ty: TypeId,
+    tk: &mut TypeKeys,
+) Abort!void {
+    var seen = List(SeenKey).init(out.alloc)
+    let r = canon_into(vs, h, ds, ts, out, v, ty, &mut seen, tk)
+    seen.deinit()
+    r
+}
+
+// port-partial: comptime.slice_bytes (complete; slice 8q not done)
+/// The bytes a `[]u8` value covers, appended to `out` (false if a cell is
+/// not a byte).
+pub fn slice_bytes(vs: &mut Values, v: VSlice, out: &mut List(u8)) Abort!bool {
+    let r = vs.obj(v.obj)
+    if r.has_data {
+        var k = v.start
+        while k < v.start.saturating_add(v.length) {
+            match vs.data_byte(&r, k) {
+                Some(b) => value.oom(out.push(b))?,
+                None => {},
+            }
+            k = k +% 1
+        }
+        return Ok(true)
+    }
+    let arr = peek_quiet(vs, v.obj, v.path)?
+    var k = v.start
+    while k < v.start.saturating_add(v.length) {
+        let x = match arr {
+            Value.Agg(a) => vs.elem(a, k),
+            _ => Value.Uninit,
+        }
+        let b = match value.small(x) {
+            Some(n) => u8.try_from(n) ?? return Ok(false),
+            None => return Ok(false),
+        }
+        value.oom(out.push(b))?
+        k = k +% 1
+    }
+    Ok(true)
+}
+
+fn seen_index(seen: &List(SeenKey), vs: &Values, key: SeenKey) ?usize {
+    var i: usize = 0
+    while i < seen.len() {
+        match seen.get(i) {
+            Some(s) => {
+                if s.obj == key.obj and
+                    s.start == key.start and
+                    s.length == key.length and
+                    vs.path_eq(s.path, key.path) {
+                    return Some(i)
+                }
+            },
+            None => {},
+        }
+        i = i +% 1
+    }
+    None
+}
+
+/// `@k` if `key` was seen (true), else records it (false).
+fn back_ref(
+    vs: &mut Values,
+    out: &mut List(u8),
+    seen: &mut List(SeenKey),
+    key: SeenKey,
+) Abort!bool {
+    match seen_index(seen, vs, key) {
+        Some(k) => {
+            put(out, "@")?
+            put_n(out, k)?
+            Ok(true)
+        },
+        None => {
+            value.oom(seen.push(key))?
+            Ok(false)
+        },
+    }
+}
+
+// port-partial: comptime.canon_into (meta values: TEMP(8q) until 8r's MC.canonical; extern fn values are not Values in charmc)
+@recursive(max_depth = 4096)
+pub fn canon_into(
+    vs: &mut Values,
+    h: &Hir,
+    ds: &Diagnostics,
+    ts: &mut Types,
+    out: &mut List(u8),
+    v: Value,
+    ty: TypeId,
+    seen: &mut List(SeenKey),
+    tk: &mut TypeKeys,
+) Abort!void {
+    if types.is_meta(ts, ty) {
+        // TEMP(8q): MC.canonical (8r).
+        return put(out, "meta?")
+    }
+    match ts.kind(ty) {
+        Ty.TypeT => {
+            put(out, "type:")?
+            match v {
+                Value.Type(t) => type_keys.type_key_into(out, ts, t, tk),
+                _ => Ok({}),
+            }
+        },
+        Ty.Range(_) => canon_int(vs, out, v),
+        Ty.Int(_) => canon_int(vs, out, v),
+        Ty.ComptimeInt => canon_int(vs, out, v),
+        Ty.Float(bits) => {
+            let f = match v {
+                Value.Float(x) => x,
+                _ => 0.0,
+            }
+            if bits == 32 {
+                put(out, "f32:")?
+                value.oom(pyfmt.fmt_i64(out, fbits.f32_bits(f) as i64, 16, false, 8, true))
+            } else {
+                put(out, "f64:")?
+                hex64(out, fbits.f64_bits(f))
+            }
+        },
+        Ty.ComptimeFloat => {
+            let f = match v {
+                Value.Float(x) => x,
+                _ => 0.0,
+            }
+            put(out, "f64:")?
+            hex64(out, fbits.f64_bits(f))
+        },
+        Ty.Bool => put(out, if is_true(v) { "true" } else { "false" }),
+        Ty.Vector(vt) => {
+            put(out, "<")?
+            match v {
+                Value.Vector(id) => {
+                    let r = *(vs.vectors.get(id as usize) ?? return Err(Abort.Internal))
+                    var i: u32 = 0
+                    while i < r.len {
+                        if i > 0 { put(out, ",")? }
+                        let x = *(vs.cells.get((r.start +% i) as usize)
+                            ?? return Err(Abort.Internal))
+                        canon_into(vs, h, ds, ts, out, x, vt.elem, seen, tk)?
+                        i = i +% 1
+                    }
+                },
+                _ => {},
+            }
+            put(out, ">")
+        },
+        Ty.Void => put(out, "{}"),
+        Ty.RawPtr(_) => put(out, "null"),
+        Ty.Fn(_) => {
+            match v {
+                Value.Fn(f) => {
+                    let fun = *(h.fns.get(f as usize) ?? return Err(Abort.Internal))
+                    put(out, "fn:")?
+                    put(out, ds.get_text(fun.symbol))
+                },
+                _ => put(out, "?"),
+            }
+        },
+        Ty.Ref(p) => {
+            let r = match v {
+                Value.Ref(r) => r,
+                _ => return put(out, "?"),
+            }
+            if types.contains_ref(ts, p.to)? {
+                if back_ref(vs, out, seen, SeenKey {
+                    obj: r.obj,
+                    path: r.path,
+                    start: -1,
+                    length: -1
+                })? {
+                    return Ok({})
+                }
+            }
+            put(out, "&")?
+            let x = peek_quiet(vs, r.obj, r.path)?
+            canon_into(vs, h, ds, ts, out, x, p.to, seen, tk)
+        },
+        Ty.Slice(p) => {
+            let s = match v {
+                Value.Slice(s) => s,
+                _ => return put(out, "?"),
+            }
+            if p.to == types.U8 {
+                var data = List(u8).init(out.alloc)
+                let ok = slice_bytes(vs, s, &mut data)
+                let r: Abort!bool = match ok {
+                    Ok(true) => {
+                        let r1 = put(out, "b\"")
+                        let r2 = value.oom(ckeys.escape_bytes(out, data.as_slice()))
+                        let r3 = put(out, "\"")
+                        match (r1, r2, r3) {
+                            (Ok(_), Ok(_), Ok(_)) => Ok(true),
+                            _ => Err(Abort.Internal),
+                        }
+                    },
+                    Ok(false) => Ok(false),
+                    Err(e) => Err(e),
+                }
+                data.deinit()
+                if r? { return Ok({}) }
+            }
+            if types.contains_ref(ts, p.to)? {
+                let key = SeenKey { obj: s.obj, path: s.path, start: s.start, length: s.length }
+                if back_ref(vs, out, seen, key)? { return Ok({}) }
+            }
+            let arr = peek_quiet(vs, s.obj, s.path)?
+            put(out, "&[")?
+            var k = s.start
+            while k < s.start.saturating_add(s.length) {
+                if k > s.start { put(out, ",")? }
+                let x = match arr {
+                    Value.Agg(a) => vs.elem(a, k),
+                    _ => Value.Uninit,
+                }
+                canon_into(vs, h, ds, ts, out, x, p.to, seen, tk)?
+                k = k +% 1
+            }
+            put(out, "]")
+        },
+        Ty.Array(_) => canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, "[", "]"),
+        Ty.Tuple(_) => canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, "(", ")"),
+        Ty.Struct(_) => {
+            type_keys.type_key_into(out, ts, ty, tk)?
+            canon_agg(vs, h, ds, ts, out, v, ty, seen, tk, "{", "}")
+        },
+        Ty.Enum(_) => {
+            let e = match v {
+                Value.Enum(e) => vs.enum_of(e),
+                _ => return put(out, "?"),
+            }
+            let kk = u32.try_from(e.variant) ?? 0
+            put(out, ".")?
+            put(out, types.variant_name(ts, ty, kk))?
+            match types.variant_payload(ts, ty, kk) {
+                Some(pt) => {
+                    put(out, "(")?
+                    canon_into(vs, h, ds, ts, out, e.payload, pt, seen, tk)?
+                    put(out, ")")
+                },
+                None => Ok({}),
+            }
+        },
+        _ => put(out, "?"),
+    }
+}
+
+fn is_true(v: Value) bool {
+    match v {
+        Value.Bool(b) => b,
+        _ => false,
+    }
+}
+
+fn hex64(out: &mut List(u8), n: u64) Abort!void {
+    let digits = "0123456789abcdef"
+    var i: u32 = 0
+    while i < 16 {
+        let sh = (60 -% i *% 4) as u64
+        let d = ((n >> sh) & 15) as usize
+        if d < 16 { value.oom(out.push(digits[d]))? }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn canon_int(vs: &mut Values, out: &mut List(u8), v: Value) Abort!void {
+    match v {
+        Value.Int(i) => value.oom(vs.z().write_dec(out, i)),
+        Value.Bool(b) => put(out, if b { "True" } else { "False" }),
+        _ => put(out, "None"),
+    }
+}
+
+@recursive(max_depth = 4096)
+fn canon_agg(
+    vs: &mut Values,
+    h: &Hir,
+    ds: &Diagnostics,
+    ts: &mut Types,
+    out: &mut List(u8),
+    v: Value,
+    ty: TypeId,
+    seen: &mut List(SeenKey),
+    tk: &mut TypeKeys,
+    open: []u8,
+    close: []u8,
+) Abort!void {
+    put(out, open)?
+    match v {
+        Value.Agg(a) => {
+            let r = vs.agg_of(a)
+            var i: u32 = 0
+            while i < r.len {
+                if i > 0 { put(out, ",")? }
+                let x = vs.elem(a, i as i64)
+                let et = elem_type(ts, ty, i)
+                canon_into(vs, h, ds, ts, out, x, et, seen, tk)?
+                i = i +% 1
+            }
+        },
+        _ => {},
+    }
+    put(out, close)
+}
