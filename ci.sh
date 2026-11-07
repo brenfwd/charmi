@@ -77,8 +77,10 @@
 # exit/thread/fiber programs, `charmi0 test std --static` (crypto modules included)
 # and the Minecraft server and bots built `--static` (CHARMI_MC_STATIC=1).
 # CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the OpenSSL entries too (a missing
-# tarball or perl is then a failing stage).  The test_static.py unit tests that
-# need no libc (command lists, D012, readers; a fake libc) run in the unit stage.
+# tarball or perl is then a failing stage).  The test_static.py and
+# test_static_pie.py unit tests that need no libc (command lists, D012, readers,
+# the static-PIE entry's object; a fake libc) run in the unit stage; every static
+# executable is a static-PIE unless `--no-pie` (phase 7f, D-503).
 #
 # CHARMI_CI_JOBS (default: the CPU count) scales the parallelism.  The full
 # tier's job server (tests/jobserver.py) holds CHARMI_CI_JOBS tokens: every

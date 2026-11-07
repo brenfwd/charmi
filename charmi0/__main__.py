@@ -103,7 +103,7 @@ usage: python -m charmi0 <command> FILE [options]
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
              [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
-             [--leak-check] [--static|--no-static] [--llvm-libc DIR] [--openssl DIR] [--error-format=human|short] [--dump-cir]
+             [--leak-check] [--static|--no-static] [--pie|--no-pie] [--llvm-libc DIR] [--openssl DIR] [--error-format=human|short] [--dump-cir]
              [--stdlib DIR] [-I DIR]... [--package-cache DIR] [--no-cache]
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
@@ -151,7 +151,7 @@ commands:
   -o, --emit-llvm=PATH, --emit-deps and --emit-obj need a single FILE
 
   --static / --no-static (build, run, test; also `[build] static = true` in
-  charmi.toml; the flag wins): a static, non-PIE executable linked against
+  charmi.toml; the flag wins): a static executable linked against
   LLVM-libc (full-build mode), the only static libc -- never glibc, no musl
   target.  The target becomes `<arch>-unknown-linux-llvm` (so does
   `--target x86_64-unknown-linux-llvm`, which implies --static); x86-64 and
@@ -162,6 +162,12 @@ commands:
   the OpenSSL install `std.crypto` links (libcrypto.a built against that
   LLVM-libc).  A function static builds lack is error D012 at
   compile time (spec 8.3; docs/std.md "Static builds")
+  --pie / --no-pie (build, run, test; also `[build] pie = false` in
+  charmi.toml; the flag wins; default --pie): a static build is a static-PIE
+  (position-independent, loaded at a random address: ASLR); --no-pie links
+  a non-PIE static executable at a fixed address.  A dynamic Linux build is
+  PIE either way unless --no-pie; macOS executables are always PIE (--no-pie
+  is a usage error there)
   --link-arg FLAG (build, run, test; repeatable; also --link-arg=FLAG):
   passed to the C compiler that links, after the program's objects and
   before the @link libraries (after charmi.toml's [build] link_args)
@@ -273,6 +279,8 @@ class CliArgs:
         # --static / --no-static (phase 7d, D-447): None takes `[build] static`;
         # --llvm-libc DIR: the LLVM-libc install of a static build.
         self.static: bool | None = None
+        # --pie / --no-pie (phase 7f, D-503): None takes `[build] pie` (on).
+        self.pie: bool | None = None
         self.llvm_libc: str | None = None
         # --openssl DIR: the OpenSSL install `std.crypto` links statically.
         self.openssl: str | None = None
@@ -458,6 +466,10 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.static = True
         elif a == "--no-static":
             args.static = False
+        elif a == "--pie":
+            args.pie = True
+        elif a == "--no-pie":
+            args.pie = False
         elif a == "--llvm-libc" or a.startswith("--llvm-libc="):
             if a == "--llvm-libc":
                 args.llvm_libc = take_value(argv, i, a)
@@ -522,6 +534,9 @@ def parse_args(argv: list[str]) -> CliArgs:
     if args.static is False and args.target is not None and targets_static(args.target):
         raise UsageError(f"`--no-static` contradicts `--target {args.target}`: the `-llvm` environment is the "
                          "static one")
+    if args.pie is False and args.target is not None and targets_macos(args.target):
+        raise UsageError(f"`--no-pie` contradicts `--target {args.target}`: macOS executables are always "
+                         "position-independent")
     if args.stdlib is not None and not args.stdlib:
         raise UsageError("`--stdlib` needs a directory")
     if args.package_cache is not None and not args.package_cache:
@@ -562,6 +577,11 @@ def parse_args(argv: list[str]) -> CliArgs:
         if args.debug:
             raise UsageError("`-g` is not valid with `check`")
     return args
+
+
+def targets_macos(triple: str) -> bool:
+    from . import targets
+    return targets.os_of_triple(triple) == "macos"
 
 
 def targets_static(triple: str) -> bool:
@@ -692,6 +712,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.target_info = args.target_info
     opts.leak_check = args.leak_check
     opts.static = args.static
+    opts.pie = args.pie
     opts.llvm_libc = args.llvm_libc
     opts.openssl = args.openssl
     opts.link_args = list(args.link_args)
@@ -770,6 +791,7 @@ def front_options(args: CliArgs) -> driver.Options:
     opts.package_cache = args.package_cache
     opts.target_info = args.target_info
     opts.static = args.static
+    opts.pie = args.pie
     opts.llvm_libc = args.llvm_libc
     opts.openssl = args.openssl
     opts.link_args = list(args.link_args)

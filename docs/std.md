@@ -516,7 +516,7 @@ test corpus, the examples and std's tests natively (decisions D-386).
 ## Static builds (phase 7d)
 
 `charmi0 build --static` (or `[build] static = true`, or `--target
-x86_64-unknown-linux-llvm`) makes a static, non-PIE executable linked against
+x86_64-unknown-linux-llvm`) makes a static executable linked against
 LLVM-libc built in full-build mode -- the only static libc charmi0 supports: there is no
 musl target and `--static` never means static glibc.  It is for x86-64 and
 AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
@@ -526,6 +526,16 @@ two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
 `libcrypto.a` that `std.crypto` links (below; `--openssl DIR`, `[build] openssl` or
 `$CHARMI0_OPENSSL` name another).  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
+
+A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position
+independent, with no program interpreter and no shared library, so the kernel loads
+it at a random address (ASLR) and an entry charmi0 adds applies its relocations before
+LLVM-libc's start-up; its RELRO segment is made read-only before `main`.  `--no-pie`
+(or `[build] pie = false`) makes the non-PIE executable at a fixed address instead.  A
+`--link-arg` object that is not position-independent fails the link (rebuild it with
+`-fPIE`, or use `--no-pie`), and so does one that needs an `ifunc` (D012).  The
+AArch64 tests run under qemu-user, which chooses the load address itself: ASLR is
+checked on x86-64 natively; std has no `is_pie()` (nothing depends on it).
 
 Static builds call the C library as dynamic builds do: std has no static-only
 code paths.  std calls the C and POSIX interfaces first -- POSIX `stat` / `fstat`,

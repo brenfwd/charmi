@@ -146,6 +146,11 @@ class Options:
         # (None: `[build] llvm-libc`, `$CHARMI0_LLVM_LIBC`, the cache).
         # ``settle_static`` makes the target static before anything reads it.
         self.static: bool | None = None
+        # `--pie` / `--no-pie` (phase 7f, D-503): None takes `[build] pie`
+        # (on without it); ``settle_static`` settles it.  A static build is a
+        # static-PIE unless it is False; a dynamic Linux link adds `-no-pie`
+        # when it is False.
+        self.pie: bool | None = None
         self.llvm_libc: str | None = None
         # `--openssl DIR` (phase 7e, D-459): None takes `[build] openssl`,
         # `$CHARMI0_OPENSSL`, the cache entry built against the libc in use.
@@ -418,8 +423,12 @@ def settle_static(path: str, opts: Options, diags: Diagnostics) -> bool:
     executables (macOS, Windows) and returns False; idempotent."""
     from . import targets
     manifest = None
-    if opts.static is None or opts.llvm_libc is None or opts.openssl is None:
+    if opts.static is None or opts.llvm_libc is None or opts.openssl is None or opts.pie is None:
         manifest = manifest_for(path, opts)
+    if opts.pie is None and manifest is not None:
+        opts.pie = getattr(manifest, "pie", None)
+    if opts.pie is None:
+        opts.pie = True
     want = opts.static
     if want is None and manifest is not None:
         want = manifest.static  # type: ignore[attr-defined]
@@ -767,7 +776,8 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
                 return
             if not check_static_symbols(res, opts, libc, libs, largs, diags, ossl):
                 return
-        if link(res.object_code, opts.output, libs, opts.target_triple, diags, largs, libc, ossl):
+        if link(res.object_code, opts.output, libs, opts.target_triple, diags, largs, libc, ossl,
+                opts.pie is not False):
             res.exe_path = opts.output
     elif stage == "ir_file":
         from . import codegen
@@ -1617,7 +1627,8 @@ def needs_libm(ir_text: str) -> bool:
 
 
 def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
-         diags: Diagnostics, link_args: list[str] | None = None, libc_dir: str = "", openssl_dir: str = "") -> bool:
+         diags: Diagnostics, link_args: list[str] | None = None, libc_dir: str = "", openssl_dir: str = "",
+         pie: bool = True) -> bool:
     """Link one object file into the executable ``output``: the object,
     then ``link_args`` (`[build] link_args`, `--link-arg`; phase 6a, D-337),
     then ``-l`` for each `@link` library.  D002 on failure, with the
@@ -1625,7 +1636,9 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
     ``libc_dir`` makes it a static link against that LLVM-libc directory
     (``staticlink.static_link_command``, phase 7d, D-448); D012 when the
     C compiler is not clang or a `@link` library cannot be linked
-    statically."""
+    statically.  ``pie`` False (`--no-pie`, phase 7f, D-503) links a
+    non-PIE executable: 7d's ``ET_EXEC`` for a static build, ``-no-pie``
+    for a dynamic Linux one (macOS executables are always PIE)."""
     if os.path.isdir(output):
         diags.error("D002", f"cannot write the executable `{output}`: it is a directory", None,
                     notes=["choose another output path with `-o PATH` (or another `[package] name`)"])
@@ -1639,7 +1652,8 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
             f.write(object_code)
         cmd = linker_command()
         if libc_dir != "":
-            return static_link(cmd, obj_path, output, libs, triple, diags, link_args or [], libc_dir, openssl_dir)
+            return static_link(cmd, obj_path, output, libs, triple, diags, link_args or [], libc_dir, openssl_dir,
+                               pie)
         if triple and "clang" in os.path.basename(cmd[0]):
             cmd.append("--target=" + triple)
         if triple and targets.os_of_triple(triple) == "macos":
@@ -1656,6 +1670,8 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         # gets no flag: zig's Mach-O linker refuses `-bind_at_load`, D-393.)
         if targets.os_of_triple(triple or targets.host_triple_guess()) != "macos":
             cmd.append("-Wl,-z,now")
+            if not pie:
+                cmd.append("-no-pie")  # the toolchain's default is PIE (D-503)
         if link_args is not None:
             for a in link_args:
                 cmd.append(a)
@@ -1682,8 +1698,12 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
 
 
 def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], triple: str | None,
-                diags: Diagnostics, link_args: list[str], libc_dir: str, openssl_dir: str = "") -> bool:
-    """The static link of ``link`` (phase 7d, decisions D-448)."""
+                diags: Diagnostics, link_args: list[str], libc_dir: str, openssl_dir: str = "",
+                pie: bool = True) -> bool:
+    """The static link of ``link`` (phase 7d, decisions D-448): a static-PIE
+    with the self-relocation entry written next to the object, checked
+    after the link (phase 7f, D-501, D-504), or with ``pie`` False 7d's
+    non-PIE ``ET_EXEC``."""
     from . import staticlink
     t = triple if triple else targets.static_triple(targets.host_triple_guess())
     arch = targets.arch_of_triple(t)
@@ -1694,7 +1714,14 @@ def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], trip
         return False
     if not refused_static_libs(libs, diags):
         return False
-    cmd = staticlink.static_link_command(cc, libc_dir, t, arch, obj_path, output, link_args, libs, openssl_dir)
+    stub = ""
+    if pie:
+        from . import codegen
+        stub = os.path.join(os.path.dirname(obj_path), "rstart.o")
+        with open(stub, "wb") as f:
+            f.write(codegen.self_relocation_object(t))
+    cmd = staticlink.static_link_command(cc, libc_dir, t, arch, obj_path, output, link_args, libs, openssl_dir,
+                                         stub)
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     except OSError as exc:
@@ -1707,8 +1734,28 @@ def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], trip
         hint = cross_link_hint(t)
         if hint != "":
             notes.append(hint)
-        diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes)
+        help_text = None
+        if pie and ("-fPIE" in proc.stdout or "-fPIC" in proc.stdout or "PIE object" in proc.stdout):
+            help_text = ("this input is not position-independent; rebuild it with `-fPIE` or build with "
+                         "`--no-pie` (decisions D-504)")
+        diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes, help=help_text)
         return False
+    if pie:
+        why = staticlink.check_static_pie(output, arch)
+        if why != "":
+            try:
+                os.unlink(output)
+            except OSError:
+                pass
+            msg = ("the static-pie executable " + why if why.startswith("needs ")
+                   else "the static-pie link did not give a static-pie executable: " + why)
+            inputs = [a for a in link_args if not a.startswith("-")]
+            notes = ["command: " + shlex.join(cmd),
+                     "the self-relocation entry applies only `RELATIVE` relocations (decisions D-501, D-504)"]
+            if len(inputs) > 0:
+                notes.append("the link's own inputs besides the program: " + ", ".join(inputs))
+            diags.error("D012", msg, None, notes=notes, help="build with `--no-pie`")
+            return False
     return True
 
 

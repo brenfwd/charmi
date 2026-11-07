@@ -10,7 +10,10 @@
 # the caches this stage runs tests/unit/test_static.py's RealLibcTests (hello,
 # threads, fibers, sockets, name resolution, spawn, files, epoll and deep
 # recursion on x86-64 and, under qemu, AArch64; each checked to be a real static
-# executable), tests/unit/test_openssl.py's RealOpensslTests (every std.crypto
+# executable: static-PIE by default, phase 7f, D-503; a `--no-pie` subset keeps
+# 7d's ET_EXEC),
+# tests/unit/test_static_pie.py's RealPieTests (ASLR, RELRO, RELA and RELR links,
+# the refused inputs), tests/unit/test_openssl.py's RealOpensslTests (every std.crypto
 # program, the exit/thread/fiber programs, the undefined-symbol audit, the
 # static-PIE link), the header probes against the install, the AArch64 std tests
 # under qemu, `charmi0 test std --static` natively (the crypto modules included)
@@ -78,6 +81,7 @@ fi
 status=0
 CHARMI_STATIC= timeout 3000 uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \
+    tests.unit.test_static_pie.RealPieTests \
     tests.unit.test_openssl.RealOpensslTests \
     tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \
     tests.unit.test_cross.StdTests.test_std_tests_run_on_aarch64_linux_static || status=1

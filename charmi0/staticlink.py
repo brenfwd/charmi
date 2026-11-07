@@ -274,10 +274,24 @@ def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     return flags, refused
 
 
+# The entry symbol of a static-PIE executable (codegen.RSTART_SYMBOL, D-501).
+RSTART_SYMBOL = "__charmi_rstart"
+
+
 def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, obj_path: str, output: str,
-                        link_args: list[str], libs: list[str], openssl_dir: str = "") -> list[str]:
-    """The command that links ``obj_path`` into the static, non-PIE
-    executable ``output`` against ``libc_dir``:
+                        link_args: list[str], libs: list[str], openssl_dir: str = "",
+                        stub_path: str = "") -> list[str]:
+    """The command that links ``obj_path`` into the static executable
+    ``output`` against ``libc_dir``.  With ``stub_path`` (the
+    self-relocation entry, codegen.self_relocation_object) it is a
+    static-PIE (phase 7f, D-503):
+
+        CC [--target=T] -static-pie -nostdlib -nostartfiles -Wl,-e,__charmi_rstart
+           -o OUT STUB.o crt1.o crti.o OBJ LINK_ARGS ...
+
+    (``zig cc`` gets ``-static -pie``: it reads ``-static-pie`` as a static
+    non-PIE link and then lacks ``_DYNAMIC``, measured); without, 7d's
+    non-PIE ``ET_EXEC``:
 
         CC [--target=T] -static -nostdlib -nostartfiles
            -o OUT crt1.o crti.o OBJ LINK_ARGS [-LSSL/lib] -LDIR/lib -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o
@@ -296,7 +310,11 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     cmd = list(cc)
     if uses_triple_flag(cc):
         cmd.append("--target=" + triple)
-    cmd += ["-static", "-nostdlib", "-nostartfiles", "-o", output]
+    if stub_path == "":
+        cmd += ["-static", "-nostdlib", "-nostartfiles", "-o", output]
+    else:
+        pie = ["-static-pie"] if uses_triple_flag(cc) else ["-static", "-pie"]
+        cmd += pie + ["-nostdlib", "-nostartfiles", "-Wl,-e," + RSTART_SYMBOL, "-o", output, stub_path]
     cmd.append(os.path.join(lib, "crt1.o"))
     cmd.append(os.path.join(lib, "crti.o"))
     cmd.append(obj_path)
@@ -592,3 +610,201 @@ REPLACEMENTS = {
     "getpwnam": "static executables have no name service switch; read `/etc/passwd` yourself",
     "getpwuid": "static executables have no name service switch; read `/etc/passwd` yourself",
 }
+
+
+# -- relocations and the static-PIE check (phase 7f, D-501..D-504) -------------
+
+SHT_RELA = 4
+SHT_REL = 9
+SHF_ALLOC = 2
+# The absolute relocation types that cannot be in a position-independent
+# executable (``-z text`` refuses them).
+POSITION_DEPENDENT = {
+    "x86_64": {10: "R_X86_64_32", 11: "R_X86_64_32S", 12: "R_X86_64_16", 14: "R_X86_64_8"},
+    "aarch64": {258: "R_AARCH64_ABS32", 259: "R_AARCH64_ABS16", 263: "R_AARCH64_MOVW_UABS_G0",
+                264: "R_AARCH64_MOVW_UABS_G0_NC", 265: "R_AARCH64_MOVW_UABS_G1",
+                266: "R_AARCH64_MOVW_UABS_G1_NC", 267: "R_AARCH64_MOVW_UABS_G2",
+                268: "R_AARCH64_MOVW_UABS_G2_NC", 269: "R_AARCH64_MOVW_UABS_G3", 270: "R_AARCH64_MOVW_SABS_G0"},
+}
+RELATIVE_TYPES = {"x86_64": 8, "aarch64": 1027}
+RELOCATION_NAMES = {
+    "x86_64": {0: "R_X86_64_NONE", 1: "R_X86_64_64", 5: "R_X86_64_COPY", 6: "R_X86_64_GLOB_DAT",
+               7: "R_X86_64_JUMP_SLOT", 8: "R_X86_64_RELATIVE", 16: "R_X86_64_DTPMOD64",
+               17: "R_X86_64_DTPOFF64", 18: "R_X86_64_TPOFF64", 37: "R_X86_64_IRELATIVE"},
+    "aarch64": {0: "R_AARCH64_NONE", 257: "R_AARCH64_ABS64", 1024: "R_AARCH64_COPY",
+                1025: "R_AARCH64_GLOB_DAT", 1026: "R_AARCH64_JUMP_SLOT", 1027: "R_AARCH64_RELATIVE",
+                1028: "R_AARCH64_TLS_DTPMOD64", 1029: "R_AARCH64_TLS_DTPREL64", 1030: "R_AARCH64_TLS_TPREL64",
+                1031: "R_AARCH64_TLSDESC", 1032: "R_AARCH64_IRELATIVE"},
+}
+# x86-64 / AArch64 TLS relocation types of an object that need the dynamic
+# loader's `__tls_get_addr` or a GOT entry (general / local dynamic, initial
+# exec, TLS descriptors): a static build's own code has none (D-502).
+NON_LOCAL_EXEC_TLS = {
+    "x86_64": {16, 17, 18, 19, 20, 21, 22, 34, 35, 36},
+    "aarch64": set(range(512, 549)) | set(range(560, 570)),
+}
+
+
+def relocation_name(arch: str, rtype: int) -> str:
+    got = RELOCATION_NAMES.get(arch, {}).get(rtype)
+    if got is None:
+        got = POSITION_DEPENDENT.get(arch, {}).get(rtype)
+    return got if got is not None else "relocation type " + str(rtype)
+
+
+def _sections(data: bytes) -> list[tuple[int, int, int, int, int, int]] | None:
+    """(name offset, type, flags, offset, size, info) of each section header
+    of an ELF64 LE file, or None."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    if shentsize < 64 or shoff == 0 or shoff + shnum * shentsize > len(data):
+        return None
+    out = []
+    for i in range(shnum):
+        b = shoff + i * shentsize
+        name, typ = struct.unpack_from("<II", data, b)
+        flags = struct.unpack_from("<Q", data, b + 8)[0]
+        off, size = struct.unpack_from("<QQ", data, b + 0x18)
+        info = struct.unpack_from("<I", data, b + 0x2C)[0]
+        out.append((name, typ, flags, off, size, info))
+    return out
+
+
+def _section_name(data: bytes, secs: list[tuple[int, int, int, int, int, int]], k: int) -> str:
+    shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
+    if shstrndx >= len(secs):
+        return ""
+    stroff = secs[shstrndx][3]
+    start = stroff + secs[k][0]
+    end = data.find(b"\x00", start)
+    return data[start:end].decode("utf-8", errors="replace") if end >= 0 else ""
+
+
+def elf_relocations(data: bytes) -> list[tuple[str, int]]:
+    """(section name, type) of every relocation of an ELF64 LE object in a
+    ``SHT_RELA`` / ``SHT_REL`` section whose target section is loaded
+    (``SHF_ALLOC``): the ``.rela.debug_*`` of debug information never reach
+    the executable and are left out.  [] for anything else."""
+    secs = _sections(data)
+    if secs is None:
+        return []
+    out: list[tuple[str, int]] = []
+    for k, (_, typ, _, off, size, info) in enumerate(secs):
+        if typ != SHT_RELA and typ != SHT_REL:
+            continue
+        if info >= len(secs) or (secs[info][2] & SHF_ALLOC) == 0:
+            continue
+        ent = 24 if typ == SHT_RELA else 16
+        if off + size > len(data):
+            continue
+        name = _section_name(data, secs, k)
+        for e in range(off, off + size - ent + 1, ent):
+            r_info = struct.unpack_from("<Q", data, e + 8)[0]
+            out.append((name, r_info & 0xFFFFFFFF))
+    return out
+
+
+def position_dependent_relocations(path: str, arch: str) -> list[tuple[str, str]]:
+    """(member, relocation name) of each object of ``path`` (an object or an
+    ``ar`` archive) that has a relocation a position-independent executable
+    cannot hold (``POSITION_DEPENDENT``), once per member and type."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    members = ar_members(data) if data[:8] == b"!<arch>\n" else [(os.path.basename(path), data)]
+    bad = POSITION_DEPENDENT.get(arch, {})
+    out: list[tuple[str, str]] = []
+    for name, body in members:
+        seen: set[int] = set()
+        for _, t in elf_relocations(body):
+            if t in bad and t not in seen:
+                seen.add(t)
+                out.append((name, bad[t]))
+    return out
+
+
+PT_DYNAMIC = 2
+PT_INTERP = 3
+ET_DYN = 3
+DT_NEEDED = 1
+DT_RELA = 7
+DT_RELASZ = 8
+DT_TEXTREL = 22
+DT_JMPREL = 23
+DT_PLTRELSZ = 2
+DT_FLAGS = 30
+DF_TEXTREL = 4
+
+
+def check_static_pie(path: str, arch: str) -> str:
+    """Why the linked ``path`` is not a static-PIE the self-relocation entry
+    can start ("" when it is): ``ET_DYN``, no ``PT_INTERP``, a ``PT_DYNAMIC``
+    with no ``DT_NEEDED`` and no text relocation, and every ``DT_RELA`` /
+    ``DT_JMPREL`` entry ``R_*_RELATIVE`` or ``R_*_NONE`` (``DT_RELR`` holds
+    only relative ones).  The relocation it names is the first other one
+    (phase 7f, D-504)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        return f"`{path}` cannot be read: {exc}"
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return f"`{path}` is not an ELF64 little-endian file"
+    e_type = struct.unpack_from("<H", data, 0x10)[0]
+    if e_type != ET_DYN:
+        return f"`{path}` is not position-independent (ELF type {e_type}, not ET_DYN)"
+    phoff = struct.unpack_from("<Q", data, 0x20)[0]
+    phentsize = struct.unpack_from("<H", data, 0x36)[0]
+    phnum = struct.unpack_from("<H", data, 0x38)[0]
+    loads: list[tuple[int, int, int]] = []
+    dyn: tuple[int, int] | None = None
+    for i in range(phnum):
+        b = phoff + i * phentsize
+        if b + 56 > len(data):
+            return f"`{path}` has a damaged program header table"
+        p_type = struct.unpack_from("<I", data, b)[0]
+        p_offset, p_vaddr = struct.unpack_from("<QQ", data, b + 8)
+        p_filesz = struct.unpack_from("<Q", data, b + 0x20)[0]
+        if p_type == PT_INTERP:
+            return f"`{path}` names a dynamic loader (PT_INTERP)"
+        if p_type == 1:
+            loads.append((p_vaddr, p_offset, p_filesz))
+        if p_type == PT_DYNAMIC:
+            dyn = (p_offset, p_filesz)
+    if dyn is None:
+        return f"`{path}` has no dynamic section (PT_DYNAMIC)"
+
+    def file_offset(vaddr: int) -> int:
+        for v, o, n in loads:
+            if v <= vaddr < v + n:
+                return o + (vaddr - v)
+        return -1
+
+    tags: dict[int, int] = {}
+    for e in range(dyn[0], min(dyn[0] + dyn[1], len(data) - 15), 16):
+        tag, val = struct.unpack_from("<QQ", data, e)
+        if tag == 0:
+            break
+        if tag == DT_NEEDED:
+            return f"`{path}` needs a shared library (DT_NEEDED)"
+        if tag == DT_TEXTREL or (tag == DT_FLAGS and (val & DF_TEXTREL) != 0):
+            return f"`{path}` has relocations in its text (DT_TEXTREL)"
+        tags[tag] = val
+    ok = {RELATIVE_TYPES.get(arch, -1), 0}
+    for addr_tag, size_tag in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
+        if addr_tag not in tags:
+            continue
+        start = file_offset(tags[addr_tag])
+        size = tags.get(size_tag, 0)
+        if start < 0 or start + size > len(data):
+            return f"`{path}` has a damaged relocation table"
+        for e in range(start, start + size - 23, 24):
+            t = struct.unpack_from("<Q", data, e + 8)[0] & 0xFFFFFFFF
+            if t not in ok:
+                return "needs the relocation `" + relocation_name(arch, t) + "`"
+    return ""

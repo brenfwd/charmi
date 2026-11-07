@@ -629,10 +629,11 @@ OPTION_KEYED = (
 )
 # ``llvm_libc`` (phase 7d) and ``openssl`` (phase 7e) name the directories the
 # link reads LLVM-libc and OpenSSL from: a hit repeats the link, so they are not
-# inputs of the compile.
+# inputs of the compile.  ``pie`` (phase 7f, D-503) chooses the link only: a
+# static build's object is the same for both kinds (PIC, local-exec TLS).
 OPTION_EXCLUDED = (
     "output", "emit_llvm_path", "emit_obj_path", "emit_deps_path", "embed_cache", "link_args", "use_cache",
-    "llvm_libc", "openssl",
+    "llvm_libc", "openssl", "pie",
 )
 
 

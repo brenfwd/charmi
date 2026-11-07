@@ -3062,6 +3062,33 @@ name the object needs that the cache's OpenSSL entry defines gets the help to pu
 `cross_link_hint`'s `zig cc -target <arch>-linux-none`.  `--target` with the `llvm` environment on another OS or an
 unknown architecture is D012 in `settle_static`.  `charmi0 test std --static` runs every std module, the crypto ones included.
 
+**Static-PIE (phase 7f, D-501..D-506).**  `Options.pie` (`--pie` / `--no-pie`, else `[build] pie`, else on; settled in
+`settle_static`) chooses the link only: it is in `buildcache.OPTION_EXCLUDED`, since the object is the same for both kinds.
+Every object is PIC (`create_target_machine`: `reloc="pic"`, amending D-454), and a static build's thread-locals
+(`ModuleGen.thread_local_i64`: `charmi:depth:*`, `charmi:stack_limit`, `charmi:fiber_slot`) are
+`thread_local(localexec)`, so the object has `R_X86_64_TPOFF32` / `R_AARCH64_TLSLE_*` only and never calls
+`__tls_get_addr`; a dynamic build keeps general-dynamic.  The static-PIE link is `CC [--target=T] -static-pie -nostdlib
+-nostartfiles -Wl,-e,__charmi_rstart -o OUT rstart.o crt1.o ...` (`zig cc`: `-static -pie`, since it reads `-static-pie`
+as a non-PIE link); `rstart.o` is `codegen.self_relocation_object(triple)`, written next to `main.o` by
+`driver.static_link`.  Why it exists: LLVM-libc (22.1.2 and the pinned main commit alike) has no `rcrt1.o` and its
+`do_start` applies only `IRELATIVE` from `__rela_iplt_*` (which a PIE does not have), never `R_*_RELATIVE`.
+`self_relocation_ir` is plain IR: `charmi:self_relocate` walks `_DYNAMIC` (`DT_RELA`/`DT_RELASZ`, `DT_RELR`/`DT_RELRSZ`)
+relative to `__ehdr_start` -- both `external hidden`, NOT weak: a weak one is loaded from the GOT, which is not yet
+relocated -- applies `RELATIVE` entries and RELR words, skips `NONE`, and calls `charmi:rstart_fail` (machine code in
+`.text` like the fiber switch: `write(2, ..)` and `exit_group(127)`, D-391's reason) for anything else;
+`__charmi_rstart` (`"stackrealign"` on x86-64: the ELF entry has `rsp` 16-aligned and no return address) calls it and
+`musttail`-calls `_start`, which finds `argc` where the kernel left it.  The object has only PC-relative and branch
+relocations.  After the link, `staticlink.check_static_pie` (stdlib ELF reader) requires `ET_DYN`, no `PT_INTERP`, a
+`PT_DYNAMIC` with no `DT_NEEDED` / `DT_TEXTREL`, and only `RELATIVE` / `NONE` in `DT_RELA` and `DT_JMPREL`, else D012
+"the static-pie executable needs the relocation `R_..`" (the output is removed; help "build with `--no-pie`").  A
+link that fails with the linker's "recompile with -fPIE" gets D002's help to rebuild that input with `-fPIE`.  RELRO:
+`StartupGen.protect_relro` (static builds, both kinds) reads the program headers at `__ehdr_start + e_phoff` (GNU ld's
+static-PIE has no `PT_PHDR`), takes the load bias from the `PT_LOAD` at file offset 0 and `mprotect`s the whole pages
+of `PT_GNU_RELRO` `PROT_READ`; a failure is the start-up failure line and status 71.  `.init_array` callbacks run
+before it (in LLVM-libc's `_start`), with RELRO still writable.  `staticlink.elf_relocations` /
+`position_dependent_relocations` are the reader `tools/llvm_libc_probe.py --pic DIR` uses (0 non-PIC members in libc.a,
+libm.a, the builtins, the crt files and libcrypto.a on both architectures).
+
 tools/openssl_build.py (D-459; stdlib + `staticlink`) builds the OpenSSL entry: it extracts the pinned tarball under
 `<cache>/src/`, runs `perl Configure` (`-nostdinc`, the clang resource headers and the libc entry's headers, nothing else:
 no shim; what LLVM-libc 22.1.2 lacked the pinned main commit has, D-460, D-500)

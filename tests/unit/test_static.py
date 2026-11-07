@@ -35,6 +35,7 @@ reason without it (in CI mode, `CHARMI_CI=1`, a missing cache fails).
 from __future__ import annotations
 
 import json
+import struct
 import os
 import re
 import shutil
@@ -135,7 +136,10 @@ while [ $# -gt 0 ]; do
     if [ "$1" = "-o" ]; then out=$2; fi
     shift
 done
-[ -n "$out" ] && echo fake > "$out"
+# the output is a copy of `$FAKE_CC_COPY`, else of the hand-made static-PIE
+# image `make_fake_cc` writes beside the script (the static-PIE check of
+# phase 7f reads it, D-504)
+[ -n "$out" ] && cp "${FAKE_CC_COPY:-$(dirname "$0")/fake-cc-image}" "$out"
 exit ${FAKE_CC_STATUS:-0}
 """
 
@@ -145,7 +149,44 @@ def make_fake_cc(tmp: str, name: str = "fake-clang") -> str:
     with open(p, "w", encoding="utf-8") as f:
         f.write(FAKE_CC)
     os.chmod(p, 0o755)
+    with open(os.path.join(tmp, "fake-cc-image"), "wb") as f:
+        f.write(fake_elf(rela_types=(0,)))  # `NONE` only: an image for either architecture
     return p
+
+
+MACHINE = {"x86_64": 62, "aarch64": 183}
+
+
+def fake_elf(arch: str = "x86_64", e_type: int = 3, interp: bool = False, needed: bool = False,
+             textrel: bool = False, rela_types: tuple[int, ...] = (8, 8, 0), dynamic: bool = True) -> bytes:
+    """A minimal ELF64 executable image for ``staticlink.check_static_pie``
+    (phase 7f): one ``PT_LOAD`` at offset 0 covering the file, ``PT_DYNAMIC``
+    and optionally ``PT_INTERP``; ``DT_RELA`` with one entry per
+    ``rela_types``."""
+    phnum = 2 + (1 if interp else 0)
+    phoff = 64
+    dyn_off = phoff + 56 * phnum
+    tags: list[tuple[int, int]] = []
+    if needed:
+        tags.append((1, 0))
+    if textrel:
+        tags.append((22, 0))
+    rela_off = dyn_off + 16 * 8
+    tags += [(7, rela_off), (8, 24 * len(rela_types)), (9, 24), (0, 0)]
+    dyn = b"".join(struct.pack("<QQ", t, v) for t, v in tags).ljust(16 * 8, b"\0")
+    rela = b"".join(struct.pack("<QQq", 0, t, 0) for t in rela_types)
+    total = rela_off + len(rela) + 16
+    ph = [struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)]
+    if dynamic:
+        ph.append(struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8))
+    else:
+        ph.append(struct.pack("<IIQQQQQQ", 4, 4, dyn_off, dyn_off, dyn_off, 0, 0, 8))  # PT_NOTE
+    if interp:
+        ph.append(struct.pack("<IIQQQQQQ", 3, 4, total - 16, total - 16, total - 16, 16, 16, 1))
+    ident = b"\x7fELF" + bytes([2, 1, 1]) + b"\0" * 9
+    hdr = ident + struct.pack("<HHIQQQIHHHHHH", e_type, MACHINE[arch], 1, 0, phoff, 0, 0, 64, 56, phnum, 64, 0, 0)
+    out = (hdr + b"".join(ph)).ljust(dyn_off, b"\0") + dyn + rela
+    return out.ljust(total, b"\0")
 
 
 def write(path: str, text: str) -> str:
@@ -413,11 +454,12 @@ class LinkTests(unittest.TestCase):
         lib = os.path.join(libc, "lib")
         out = os.path.join(self.d, "out-x86_64")
         self.assertEqual(args[0], "--target=x86_64-unknown-linux-llvm")
-        self.assertEqual(args[1:4], ["-static", "-nostdlib", "-nostartfiles"])
+        # a static-PIE by default (phase 7f, D-503; test_static_pie.py has the `--no-pie` command)
+        self.assertEqual(args[1:5], ["-static-pie", "-nostdlib", "-nostartfiles", "-Wl,-e,__charmi_rstart"])
         self.assertNotIn("-no-pie", args)  # `-static` alone gives ET_EXEC; clang warns about -no-pie (D-455)
         self.assertEqual(args[args.index("-o") + 1], out)
         crt = [a for a in args if a.endswith(".o")]
-        self.assertEqual([os.path.basename(a) for a in crt], ["crt1.o", "crti.o", "main.o", "crtn.o"])
+        self.assertEqual([os.path.basename(a) for a in crt], ["rstart.o", "crt1.o", "crti.o", "main.o", "crtn.o"])
         self.assertEqual(args[-1], os.path.join(lib, "crtn.o"))
         self.assertEqual(args[-2], os.path.join(lib, "libclang_rt.builtins-x86_64.a"))
         # by path, not `-lc -lm`, which `zig cc` takes as its own libc (D-455)
@@ -904,8 +946,13 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn("pthread_attr_setstacksize", main)
             for name in ("pthread_getattr_np", "pthread_attr_getstack", "pthread_self", "charmi:syscall"):
                 self.assertNotIn(name, text)
-        self.assertEqual(static.split("define i32 @main(")[1].split("\n}\n")[0],
-                         dynamic.split("define i32 @main(")[1].split("\n}\n")[0])
+        # the same calls, but a static start-up first makes RELRO read-only
+        # (phase 7f, D-505): no loader does it
+        calls = [re.findall(r"call \S+ (@[\w\".:]+)\(", t.split("define i32 @main(")[1].split("\n}\n")[0])
+                 for t in (static, dynamic)]
+        self.assertEqual(calls[0][0], '@"charmi:protect_relro"')
+        self.assertNotIn('@"charmi:protect_relro"', calls[1])
+        self.assertEqual(calls[0][2:], calls[1])  # (the second is its failure line's `write`)
 
     def test_stack_size_is_the_main_stack(self):
         libc = make_fake_libc(os.path.join(self.d, "libc"))
@@ -1170,8 +1217,12 @@ REAL_PROGRAMS = (
     "tests/run/fs_dirs.charmi", "tests/run/event_poll.charmi", "tests/run/fiber_child_output.charmi",
     "tests/run/recursive_depth_limit.charmi", "tests/run/thread_spawn.charmi", "tests/run/deep_stack_pkg",
     "tests/run/target_static_interactions.charmi", "tests/run/process_child_fds.charmi",
-    "tests/run/thread_tss_churn.charmi", "examples/30_math_hash.charmi",
+    "tests/run/thread_tss_churn.charmi", "examples/30_math_hash.charmi", "tests/run/static_pie_aslr.charmi",
 )
+
+
+# The `--no-pie` subset (phase 7f, D-503): 7d's non-PIE static executable.
+NO_PIE_PROGRAMS = ("examples/01_hello.charmi", "examples/44_fibers.charmi", "tests/run/deep_stack_pkg")
 
 
 # The programs that link libcrypto (phase 7e, D-459): `test_openssl.RealOpensslTests`
@@ -1214,8 +1265,13 @@ class ProgramCoverageTests(unittest.TestCase):
                     wanted = [n for n in self.probe.program_undefined(obj) if prog not in OPENSSL_PROGRAMS or n not in OPENSSL]
                     res = self.probe.compare(wanted, self.have[arch], True)
                     self.assertEqual(res["missing_names"], [], prog)
-                    # position-dependent code: no general-dynamic TLS (D-454)
+                    # PIC with local-exec thread-locals (phase 7f, D-502): no
+                    # `__tls_get_addr`, no other TLS model, nothing absolute
                     self.assertNotIn("__tls_get_addr", self.probe.program_undefined(obj))
+                    self.assertEqual(staticlink.position_dependent_relocations(obj, arch), [])
+                    with open(obj, "rb") as f:
+                        rels = staticlink.elf_relocations(f.read())
+                    self.assertEqual([t for _, t in rels if t in staticlink.NON_LOCAL_EXEC_TLS[arch]], [])
 
     @slow
     def test_programs_x86_64(self):
@@ -1275,7 +1331,35 @@ class RealLibcTests(unittest.TestCase):
         assert d is not None
         return d
 
-    def check_static(self, exe: str) -> None:
+    def check_static(self, exe: str, pie: bool = True) -> None:
+        if pie:
+            self.check_static_pie(exe)
+        else:
+            self.check_static_exec(exe)
+
+    def check_static_pie(self, exe: str) -> None:
+        """A static-PIE (phase 7f, D-501): position-independent, no loader,
+        no library, only relative relocations."""
+        if shutil.which("readelf"):
+            self.assertIn("DYN (Position-Independent Executable file)",
+                          run_with_timeout(["readelf", "-h", exe]).stdout)
+            self.assertNotIn("INTERP", run_with_timeout(["readelf", "-lW", exe]).stdout)
+            dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
+            self.assertRegex(dyn, r"FLAGS_1.*PIE")
+            self.assertNotIn("NEEDED", dyn)
+            self.assertNotIn("TEXTREL", dyn)
+            kinds = set(re.findall(r"\b(R_[A-Z0-9_]+)\b", run_with_timeout(["readelf", "-rW", exe]).stdout))
+            self.assertLessEqual(kinds, {"R_X86_64_RELATIVE", "R_X86_64_NONE", "R_AARCH64_RELATIVE",
+                                         "R_AARCH64_NONE"}, kinds)
+        self.assertEqual(staticlink.check_static_pie(exe, "aarch64" if "aarch64" in exe else "x86_64"), "")
+        if shutil.which("file"):
+            self.assertIn("static-pie linked", run_with_timeout(["file", exe]).stdout)
+        if shutil.which("ldd") and "aarch64" not in exe:  # the host's ldd reads only its own architecture
+            p = run_with_timeout(["ldd", exe])
+            self.assertIn("statically linked", p.stdout + p.stderr)
+
+    def check_static_exec(self, exe: str) -> None:
+        """7d's non-PIE static executable (`--no-pie`)."""
         if shutil.which("readelf"):
             hdr = run_with_timeout(["readelf", "-l", exe]).stdout
             self.assertNotIn("INTERP", hdr)
@@ -1302,7 +1386,7 @@ class RealLibcTests(unittest.TestCase):
             r = charmi0(["build", os.path.join(REPO, prog), "--target", triple, "-o", exe] + (extra or []),
                         env_extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.check_static(exe)
+        self.check_static(exe, "--no-pie" not in (extra or []))
         argv = [exe]
         if arch == "aarch64":
             if not can_run_aarch64():
@@ -1311,10 +1395,10 @@ class RealLibcTests(unittest.TestCase):
             argv = [q, exe] if q else [exe]
         return run_with_timeout(argv, 120)
 
-    def run_program(self, arch: str, prog: str) -> None:
+    def run_program(self, arch: str, prog: str, extra: list[str] | None = None) -> None:
         want = expected_output(prog)
         with tempfile.TemporaryDirectory(prefix="charmi-static-real-") as tmp:
-            p = self.build_run(arch, prog, tmp)
+            p = self.build_run(arch, prog, tmp, extra)
             if want is not None:
                 self.assertEqual(p.stdout, want, p.stderr)
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -1332,6 +1416,13 @@ class RealLibcTests(unittest.TestCase):
                 continue
             with self.subTest(prog):
                 self.run_program("aarch64", prog)
+
+    def test_no_pie_programs(self):
+        # `--no-pie` keeps 7d's ET_EXEC path (phase 7f, D-503) on both architectures
+        for arch in ("x86_64", "aarch64"):
+            for prog in NO_PIE_PROGRAMS:
+                with self.subTest(prog=prog, arch=arch):
+                    self.run_program(arch, prog, ["--no-pie"])
 
     def test_hello_size_bound(self):
         self.libc_or_skip("x86_64")

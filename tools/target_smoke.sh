@@ -14,7 +14,7 @@
 # ).
 #
 # CHARMI_SMOKE_STATIC=1 (Linux only, phase 7d, decisions D-453) adds a fourth
-# part: the static hello (`--static`, LLVM-libc; build the cache first with
+# part: the static hello (`--static`, LLVM-libc, static-PIE and `--no-pie`; build the cache first with
 # `uv run python tools/llvm_libc_build.py`) and std's tests built and run
 # statically (`charmi0 test std --static`).
 #
@@ -34,6 +34,9 @@ note $?
 if [ "${CHARMI_SMOKE_STATIC:-}" = 1 ]; then
     out=$(mktemp -d "${TMPDIR:-/tmp}/charmi-smoke.XXXXXX")
     uv run charmi0 build examples/01_hello.charmi --static -o "$out/hello" && "$out/hello"
+    note $?
+    # the non-PIE static executable too (phase 7f, D-503; the default is static-PIE)
+    uv run charmi0 build examples/01_hello.charmi --static --no-pie -o "$out/hello-exec" && "$out/hello-exec"
     note $?
     rm -rf "$out"
     uv run charmi0 test std --static

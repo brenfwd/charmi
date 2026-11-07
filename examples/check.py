@@ -311,6 +311,9 @@ def check_static(path):
             hdr = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
             if "INTERP" in hdr:
                 return "[--static] the executable has a program interpreter"
+            head = subprocess.run(["readelf", "-h", exe], capture_output=True, text=True).stdout
+            if "DYN (Position-Independent" not in head:
+                return "[--static] the executable is not a static-PIE (phase 7f, D-503)"
         proc = run_like_charmi0_run(comp, exe, ROOT)
         if proc.returncode != 0:
             return f"[--static] exit status {proc.returncode}\n{proc.stderr}"

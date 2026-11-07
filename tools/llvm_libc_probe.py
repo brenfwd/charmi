@@ -16,6 +16,11 @@ else).
                            object file) against --archive / --entrypoints
     --json                 machine-readable output
     --std DIR              the standard library directory (default: ../std)
+    --pic DIR              the members of an LLVM-libc directory's libc.a,
+                           libm.a, builtins and crt files (and of the OpenSSL
+                           entry built against it, if any) with a relocation
+                           a position-independent executable cannot hold
+                           (phase 7f, D-501); exit 1 when there is one
 
 The symbol list is built from the standard library: every ``extern "c"``
 block and one-line ``extern "c" fn`` of std/**/*.charmi, the OpenSSL file
@@ -261,7 +266,9 @@ def compare(symbols: list[str], have: set[str], builtins_apart: bool = False) ->
 def program_undefined(path: str) -> list[str]:
     with open(path, "rb") as f:
         data = f.read()
-    return sorted(staticlink.elf_symbols(data)[1])
+    # a name the linker defines (`__ehdr_start`, which the static start-up's
+    # RELRO protection reads, phase 7f) is no libc function
+    return sorted(staticlink.elf_symbols(data)[1] - staticlink.LINKER_SYMBOLS)
 
 
 def render(title: str, r: dict) -> str:
@@ -273,6 +280,34 @@ def render(title: str, r: dict) -> str:
     return "\n".join(lines)
 
 
+def pic_report(libc_dir: str) -> int:
+    """``--pic DIR``: per file, the members that are not position-independent."""
+    sys.path.insert(0, ROOT)
+    from charmi0 import staticlink
+    lib = os.path.join(libc_dir, "lib")
+    arch = ""
+    for a in staticlink.ELF_MACHINE:
+        if os.path.isfile(os.path.join(lib, staticlink.builtins_name(a))):
+            arch = a
+    if arch == "":
+        sys.stderr.write("llvm_libc_probe: `" + libc_dir + "` has no compiler-rt builtins archive\n")
+        return 2
+    files = [os.path.join(lib, n) for n in ("libc.a", "libm.a", staticlink.builtins_name(arch), "crt1.o",
+                                             "crti.o", "crtn.o")]
+    ossl, _ = staticlink.find_openssl(arch, libc_dir, None)
+    if ossl != "":
+        files.append(os.path.join(ossl, "lib", "libcrypto.a"))
+    total = 0
+    for path in files:
+        bad = staticlink.position_dependent_relocations(path, arch)
+        members = sorted(set(m for m, _ in bad))
+        total += len(members)
+        sys.stdout.write(f"{path}: {len(members)} member(s) not position-independent\n")
+        for m, kind in bad:
+            sys.stdout.write(f"  {m}: {kind}\n")
+    return 1 if total > 0 else 0
+
+
 def main(argv: list[str]) -> int:
     std = os.path.join(ROOT, "std")
     as_json = False
@@ -281,6 +316,8 @@ def main(argv: list[str]) -> int:
     program = ""
     listing = False
     i = 0
+    if len(argv) == 2 and argv[0] == "--pic":
+        return pic_report(argv[1])
     while i < len(argv):
         a = argv[i]
         if a == "--json":

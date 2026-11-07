@@ -916,10 +916,13 @@ class RealOpensslTests(unittest.TestCase):
             self.assertEqual(sig, theirs[name], name)
 
     def check_static(self, exe: str) -> None:
+        # a static-PIE, the default of `--static` (phase 7f, D-503)
         if shutil.which("readelf"):
             self.assertNotIn("INTERP", run_with_timeout(["readelf", "-l", exe]).stdout)
+            self.assertIn("DYN (Position-Independent", run_with_timeout(["readelf", "-h", exe]).stdout)
+        self.assertEqual(staticlink.check_static_pie(exe, "aarch64" if exe.endswith("aarch64") else "x86_64"), "")
         if shutil.which("file"):
-            self.assertIn("statically linked", run_with_timeout(["file", exe]).stdout)
+            self.assertIn("static-pie linked", run_with_timeout(["file", exe]).stdout)
 
     def run_program(self, arch: str, prog: str, tmp: str) -> None:
         from tests.run_tests import parse_expectations

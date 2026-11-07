@@ -270,7 +270,13 @@ MAP_PRIVATE = 2
 MAP_ANONYMOUS_LINUX = 0x20
 MAP_ANON_DARWIN = 0x1000
 PROT_NONE = 0
+PROT_READ = 1
 PROT_READ_WRITE = 3
+# `getauxval(AT_PAGESZ)` and the `PT_*` types the static start-up reads
+# (RELRO, phase 7f, D-505).
+AT_PAGESZ = 6
+PT_LOAD = 1
+PT_GNU_RELRO = 0x6474E552
 TEST_USAGE = 2  # a test executable run without a valid test index (phase 5a, decisions D-215)
 ATTR_WORDS = 16  # `pthread_attr_t` storage: 128 bytes (56 or 64 in glibc, 32 in LLVM-libc, 64 on macOS; probed, D-388, D-449)
 
@@ -438,12 +444,12 @@ def create_target_machine(opts: Options) -> "llvm.TargetMachine":
     if isinstance(ti, targets.TargetInfo):
         cpu = ti.llvm_cpu
         features = ti.llvm_features
-    # A static build links a non-PIE `ET_EXEC` (decisions D-454): position-
-    # dependent code, so the thread-locals are local-exec and the object
-    # never calls the dynamic loader's `__tls_get_addr`, which LLVM-libc has
-    # not (static linking only relaxes it when the linker recognises the
-    # sequence).
-    reloc = "static" if is_static(opts) else "pic"
+    # Every object is position-independent (phase 7f, D-502, amending
+    # D-454): a static build links a static-PIE by default and the same
+    # object as a non-PIE `ET_EXEC` with `--no-pie`.  Its thread-locals are
+    # local-exec (``thread_local_i64``), so it never calls the dynamic
+    # loader's `__tls_get_addr`, which LLVM-libc has not.
+    reloc = "pic"
     tm = target.create_target_machine(
         cpu=cpu, features=features, opt=speed_level(opts.opt_level), reloc=reloc, codemodel="default"
     )
@@ -1262,8 +1268,11 @@ class ModuleGen:
         gv = ir.GlobalVariable(self.module, I64, name=name)
         gv.linkage = "internal"
         # llvmlite has no thread-local flag; the storage class is printed
-        # where LLVM expects `thread_local` (after the linkage).
-        gv.storage_class = "thread_local"
+        # where LLVM expects `thread_local` (after the linkage).  A static
+        # build's thread-locals are in the executable itself: local-exec
+        # (no `__tls_get_addr` in PIC code, phase 7f, D-502); a dynamic build
+        # keeps general-dynamic, which its linker relaxes.
+        gv.storage_class = "thread_local(localexec)" if is_static(self.opts) else "thread_local"
         gv.initializer = ir.Constant(I64, 0)
         gv.align = 8
         return gv
@@ -2094,6 +2103,87 @@ class StartupGen:
         b.position_at_end(good)
         b.store(b.load(val), self.slot(b, ctx, 3))
 
+    def protect_relro(self) -> ir.Function:
+        """``charmi:protect_relro() -> i32`` of a static executable (phase
+        7f, D-505): finds ``PT_GNU_RELRO`` in the program headers at
+        ``__ehdr_start + e_phoff`` (the ELF header is loaded; GNU ld's
+        static-PIE has no ``PT_PHDR``), the load bias ``&__ehdr_start -
+        p_vaddr`` of the ``PT_LOAD`` at file offset 0 (0 for an ``ET_EXEC``)
+        and ``mprotect``s the whole pages of the segment ``PROT_READ``, as
+        glibc's ``_dl_protect_relro`` does; 0 without a segment or a whole
+        page, else what ``mprotect`` returned."""
+        m = self.m
+        fn = ir.Function(m.module, ir.FunctionType(I32, []), name="charmi:protect_relro")
+        fn.linkage = "internal"
+        fn.attributes.add("nounwind")
+        b = self.builder(fn)
+        ehdr_gv = m.module.globals.get("__ehdr_start")
+        if ehdr_gv is None:
+            ehdr_gv = ir.GlobalVariable(m.module, ir.ArrayType(ir.IntType(8), 0), name="__ehdr_start")
+            ehdr_gv.storage_class = "hidden"  # printed after `external`: reached PC-relatively
+        getauxval = self.c_fn(b, "getauxval", I64, [I64])
+        mprotect = self.c_fn(b, "mprotect", I32, [self.ptr, I64, I32])
+        i16 = ir.IntType(16)
+
+        def word(addr: ir.Value, off: int, ty: ir.Type) -> ir.Value:
+            p = b.inttoptr(b.add(addr, ir.Constant(I64, off)), ir.PointerType(ty))
+            return b.load(p, typ=ty)
+
+        ehdr = b.ptrtoint(ehdr_gv, I64, name="ehdr")
+        phdrs = b.add(ehdr, word(ehdr, 32, I64), name="phdrs")
+        phnum = b.zext(word(ehdr, 56, i16), I64, name="phnum")
+        i = b.alloca(I64, name="i")
+        load_v = b.alloca(I64, name="load_vaddr")
+        rv = b.alloca(I64, name="relro_vaddr")
+        rs = b.alloca(I64, name="relro_size")
+        for slot, v in ((i, 0), (load_v, -1), (rv, 0), (rs, 0)):
+            b.store(ir.Constant(I64, v), slot)
+        loop = fn.append_basic_block("phdr")
+        body = fn.append_basic_block("phdr_body")
+        after = fn.append_basic_block("phdr_done")
+        b.branch(loop)
+        b.position_at_end(loop)
+        k = b.load(i)
+        b.cbranch(b.icmp_unsigned("<", k, phnum), body, after)
+        b.position_at_end(body)
+        ph = b.add(phdrs, b.mul(k, ir.Constant(I64, 56)))
+        p_type = word(ph, 0, I32)
+        p_offset = word(ph, 8, I64)
+        p_vaddr = word(ph, 16, I64)
+        p_memsz = word(ph, 40, I64)
+        first = b.and_(b.icmp_unsigned("==", p_type, ir.Constant(I32, PT_LOAD)),
+                       b.icmp_unsigned("==", p_offset, ir.Constant(I64, 0)))
+        first = b.and_(first, b.icmp_signed("==", b.load(load_v), ir.Constant(I64, -1)))
+        b.store(b.select(first, p_vaddr, b.load(load_v)), load_v)
+        relro = b.icmp_unsigned("==", p_type, ir.Constant(I32, PT_GNU_RELRO))
+        b.store(b.select(relro, p_vaddr, b.load(rv)), rv)
+        b.store(b.select(relro, p_memsz, b.load(rs)), rs)
+        b.store(b.add(k, ir.Constant(I64, 1)), i)
+        b.branch(loop)
+
+        b.position_at_end(after)
+        lv = b.load(load_v)
+        size = b.load(rs)
+        none = fn.append_basic_block("none")
+        found = fn.append_basic_block("found")
+        missing = b.or_(b.icmp_signed("==", lv, ir.Constant(I64, -1)), b.icmp_unsigned("==", size, ir.Constant(I64, 0)))
+        b.cbranch(missing, none, found)
+        b.position_at_end(none)
+        b.ret(ir.Constant(I32, 0))
+        b.position_at_end(found)
+        start = b.add(b.sub(ehdr, lv), b.load(rv), name="relro_start")
+        end = b.add(start, size, name="relro_end")
+        page = b.call(getauxval, [ir.Constant(I64, AT_PAGESZ)], name="page")
+        page = b.select(b.icmp_unsigned("==", page, ir.Constant(I64, 0)), ir.Constant(I64, 4096), page)
+        mask = b.sub(ir.Constant(I64, 0), page)
+        lo = b.and_(start, mask)
+        hi = b.and_(end, mask)
+        whole = fn.append_basic_block("whole_pages")
+        b.cbranch(b.icmp_unsigned(">", hi, lo), whole, none)
+        b.position_at_end(whole)
+        b.ret(b.call(mprotect, [b.inttoptr(lo, self.ptr), b.sub(hi, lo), ir.Constant(I32, PROT_READ)]))
+        return fn
+
     def gen_main(self, start: ir.Function) -> None:
         m = self.m
         # `main(argc, argv, envp)` (phase 5f, D-255): argv / envp reach a
@@ -2102,6 +2192,18 @@ class StartupGen:
         fn.attributes = FrameSizeAttributes()
         fn.attributes.add("nounwind")
         b = self.builder(fn)
+        if is_static(m.opts):
+            # No loader makes the RELRO segment read-only in a static
+            # executable: the start-up does, first (D-505).
+            rc = b.call(self.protect_relro(), [])
+            relro_ok = fn.append_basic_block("relro_ok")
+            relro_bad = fn.append_basic_block("relro_failed")
+            b.cbranch(b.icmp_signed("==", rc, ir.Constant(I32, 0)), relro_ok, relro_bad)
+            b.position_at_end(relro_bad)
+            self.write_stderr(b, self.message("charmi:relro_failed",
+                                              "charmi: cannot start: cannot make the RELRO segment read-only\n"))
+            b.ret(ir.Constant(I32, START_FAILED))
+            b.position_at_end(relro_ok)
         if m.module.globals.get(".charmi.cpu_features") is not None:
             # `std.arch.cpu_has`: the CPU's features, read before any
             # thread exists (phase 5.3, D-327).
@@ -4588,3 +4690,238 @@ def emit_parsed(mod: "llvm.ModuleRef", tm: "llvm.TargetMachine", opts: Options,
         for name in sizes:
             frames[name] = sizes[name]
     return obj
+
+
+# -- the self-relocation entry of a static-PIE executable (phase 7f, D-501) --
+
+# The entry symbol of a static-PIE executable (`-Wl,-e,...`): it applies the
+# executable's own relocations and then jumps to LLVM-libc's `_start` with
+# the kernel's stack untouched.  No `:` in the name (it goes through
+# `-Wl,-e,NAME` to GNU ld and zig's ld.lld).
+RSTART_SYMBOL = "__charmi_rstart"
+# `R_X86_64_RELATIVE` and `R_AARCH64_RELATIVE`.
+RELATIVE_TYPE = {"x86_64": 8, "aarch64": 1027}
+# The status and the line of a relocation the entry cannot apply (the
+# post-link check, staticlink.check_static_pie, refuses such an executable
+# first; this is the run-time backstop).
+RSTART_FAILED = 127
+RSTART_MESSAGE = "charmi: cannot start: the static-pie executable has a relocation other than RELATIVE\n"
+# `fail(msg, len)`: write(2, msg, len); exit_group(127) -- raw system calls
+# as machine code in the text section (llvmlite assembles inline assembly for
+# the host only, D-391), register-only, so it needs no relocation.
+RSTART_FAIL_X86_64 = bytes.fromhex(
+    "4889f24889febf02000000b8010000000f05bf7f000000b8e70000000f050f0b")
+RSTART_FAIL_AARCH64 = bytes.fromhex(
+    "e20301aae10300aa400080d2080880d2010000d4e00f80d2c80b80d2010000d4000020d4")
+
+
+def self_relocation_ir(triple: str) -> str:
+    """The LLVM IR of the self-relocation entry for ``triple`` (D-501).
+
+    ``charmi:self_relocate`` walks ``_DYNAMIC`` for ``DT_RELA``/``DT_RELASZ``
+    (7, 8) and ``DT_RELR``/``DT_RELRSZ`` (36, 35), applies every
+    ``R_*_RELATIVE`` (``*(base + off) = base + addend``) and every RELR
+    entry (an even word is an address, an odd one a 63-bit bitmap of the
+    words after it), skips ``R_*_NONE`` and stops at any other type with
+    ``RSTART_MESSAGE`` and status ``RSTART_FAILED``.  ``base`` is the
+    address of ``__ehdr_start`` (the first ``PT_LOAD`` is at virtual
+    address 0 in a PIE).  Both symbols are hidden and NOT weak: a weak one
+    is read through the GOT, itself not yet relocated (measured crash).  It
+    makes no call, uses no thread-local (the thread pointer is not set yet)
+    and no stack protector.  ``__charmi_rstart`` (``stackrealign`` on x86-64:
+    the ELF entry has ``rsp`` 16-aligned and no return address) calls it and
+    then tail-calls ``_start``, which finds ``argc`` where the kernel put it."""
+    arch = targets.parse_triple(triple).arch
+    rel = RELATIVE_TYPE[arch]
+    code = RSTART_FAIL_AARCH64 if arch == "aarch64" else RSTART_FAIL_X86_64
+    msg = RSTART_MESSAGE.encode("ascii")
+
+    def bytes_ir(data: bytes) -> str:
+        return "".join("\\%02X" % c for c in data)
+
+    realign = ' "stackrealign"' if arch == "x86_64" else ""
+    return f'''target triple = "{targets.llvm_triple(triple)}"
+
+@__ehdr_start = external hidden global [0 x i8]
+@_DYNAMIC = external hidden global [0 x i64]
+@"charmi:rstart_message" = private unnamed_addr constant [{len(msg)} x i8] c"{bytes_ir(msg)}", align 1
+@"charmi:rstart_fail" = internal constant [{len(code)} x i8] c"{bytes_ir(code)}", section ".text", align 16
+
+declare void @_start()
+
+define internal void @"charmi:self_relocate"() noinline nounwind "no-builtins" "no-stack-protector" {{
+entry:
+  %base = ptrtoint ptr @__ehdr_start to i64
+  %rela = alloca i64
+  %relasz = alloca i64
+  %relr = alloca i64
+  %relrsz = alloca i64
+  %dyn = alloca ptr
+  %cur = alloca i64
+  %where = alloca i64
+  %bits = alloca i64
+  %w = alloca i64
+  store i64 0, ptr %rela
+  store i64 0, ptr %relasz
+  store i64 0, ptr %relr
+  store i64 0, ptr %relrsz
+  store ptr @_DYNAMIC, ptr %dyn
+  br label %dyn_loop
+dyn_loop:
+  %p = load ptr, ptr %dyn
+  %tag = load i64, ptr %p
+  %dyn_end = icmp eq i64 %tag, 0
+  br i1 %dyn_end, label %rela_start, label %dyn_body
+dyn_body:
+  %vp = getelementptr i64, ptr %p, i64 1
+  %val = load i64, ptr %vp
+  %t7 = icmp eq i64 %tag, 7
+  %o7 = load i64, ptr %rela
+  %n7 = select i1 %t7, i64 %val, i64 %o7
+  store i64 %n7, ptr %rela
+  %t8 = icmp eq i64 %tag, 8
+  %o8 = load i64, ptr %relasz
+  %n8 = select i1 %t8, i64 %val, i64 %o8
+  store i64 %n8, ptr %relasz
+  %t36 = icmp eq i64 %tag, 36
+  %o36 = load i64, ptr %relr
+  %n36 = select i1 %t36, i64 %val, i64 %o36
+  store i64 %n36, ptr %relr
+  %t35 = icmp eq i64 %tag, 35
+  %o35 = load i64, ptr %relrsz
+  %n35 = select i1 %t35, i64 %val, i64 %o35
+  store i64 %n35, ptr %relrsz
+  %np = getelementptr i64, ptr %p, i64 2
+  store ptr %np, ptr %dyn
+  br label %dyn_loop
+rela_start:
+  %ra = load i64, ptr %rela
+  %rs = load i64, ptr %relasz
+  %has_rela = icmp ne i64 %ra, 0
+  %rs2 = select i1 %has_rela, i64 %rs, i64 0
+  %rstart = add i64 %base, %ra
+  %rend = add i64 %rstart, %rs2
+  store i64 %rstart, ptr %cur
+  br label %rela_loop
+rela_loop:
+  %c = load i64, ptr %cur
+  %more = icmp ult i64 %c, %rend
+  br i1 %more, label %rela_body, label %relr_start
+rela_body:
+  %cp = inttoptr i64 %c to ptr
+  %off = load i64, ptr %cp
+  %ip = getelementptr i8, ptr %cp, i64 8
+  %info = load i64, ptr %ip
+  %ap = getelementptr i8, ptr %cp, i64 16
+  %addend = load i64, ptr %ap
+  %type = and i64 %info, 4294967295
+  %is_rel = icmp eq i64 %type, {rel}
+  br i1 %is_rel, label %rela_apply, label %rela_other
+rela_apply:
+  %target = add i64 %base, %off
+  %tp = inttoptr i64 %target to ptr
+  %value = add i64 %base, %addend
+  store volatile i64 %value, ptr %tp
+  br label %rela_next
+rela_other:
+  %is_none = icmp eq i64 %type, 0
+  br i1 %is_none, label %rela_next, label %bad
+rela_next:
+  %c2 = add i64 %c, 24
+  store i64 %c2, ptr %cur
+  br label %rela_loop
+relr_start:
+  %la = load i64, ptr %relr
+  %ls = load i64, ptr %relrsz
+  %has_relr = icmp ne i64 %la, 0
+  %ls2 = select i1 %has_relr, i64 %ls, i64 0
+  %lstart = add i64 %base, %la
+  %lend = add i64 %lstart, %ls2
+  store i64 %lstart, ptr %cur
+  store i64 0, ptr %where
+  br label %relr_loop
+relr_loop:
+  %e = load i64, ptr %cur
+  %emore = icmp ult i64 %e, %lend
+  br i1 %emore, label %relr_body, label %done
+relr_body:
+  %ep = inttoptr i64 %e to ptr
+  %entry_word = load i64, ptr %ep
+  %odd = and i64 %entry_word, 1
+  %is_addr = icmp eq i64 %odd, 0
+  br i1 %is_addr, label %relr_addr, label %relr_bitmap
+relr_addr:
+  %at = add i64 %base, %entry_word
+  %atp = inttoptr i64 %at to ptr
+  %old = load i64, ptr %atp
+  %new = add i64 %old, %base
+  store volatile i64 %new, ptr %atp
+  %after = add i64 %at, 8
+  store i64 %after, ptr %where
+  br label %relr_next
+relr_bitmap:
+  %b0 = lshr i64 %entry_word, 1
+  store i64 %b0, ptr %bits
+  %w0 = load i64, ptr %where
+  store i64 %w0, ptr %w
+  br label %bit_loop
+bit_loop:
+  %bv = load i64, ptr %bits
+  %bany = icmp ne i64 %bv, 0
+  br i1 %bany, label %bit_body, label %bit_done
+bit_body:
+  %bl = and i64 %bv, 1
+  %bset = icmp ne i64 %bl, 0
+  %wv = load i64, ptr %w
+  br i1 %bset, label %bit_apply, label %bit_next
+bit_apply:
+  %wp = inttoptr i64 %wv to ptr
+  %bo = load i64, ptr %wp
+  %bn = add i64 %bo, %base
+  store volatile i64 %bn, ptr %wp
+  br label %bit_next
+bit_next:
+  %bv2 = lshr i64 %bv, 1
+  store i64 %bv2, ptr %bits
+  %wv2 = add i64 %wv, 8
+  store i64 %wv2, ptr %w
+  br label %bit_loop
+bit_done:
+  %wd = load i64, ptr %where
+  %wd2 = add i64 %wd, 504
+  store i64 %wd2, ptr %where
+  br label %relr_next
+relr_next:
+  %e2 = add i64 %e, 8
+  store i64 %e2, ptr %cur
+  br label %relr_loop
+bad:
+  call void @"charmi:rstart_fail"(ptr @"charmi:rstart_message", i64 {len(msg)})
+  unreachable
+done:
+  ret void
+}}
+
+define void @{RSTART_SYMBOL}() nounwind{realign} {{
+entry:
+  call void @"charmi:self_relocate"()
+  musttail call void @_start()
+  ret void
+}}
+'''
+
+
+def self_relocation_object(triple: str) -> bytes:
+    """The object of the self-relocation entry for ``triple``
+    (``self_relocation_ir``): position-independent, the same bytes for the
+    same compiler and triple (spec 8.6)."""
+    init_llvm(targets.llvm_triple(triple) != host_triple())
+    target = llvm.Target.from_triple(targets.llvm_triple(triple))
+    tm = target.create_target_machine(cpu="", features="", opt=2, reloc="pic", codemodel="default")
+    context = llvm.create_context()
+    mod = llvm.parse_assembly(self_relocation_ir(triple), context)
+    try:
+        mod.verify()
+        return tm.emit_object(mod)
+    finally:
+        mod.close()

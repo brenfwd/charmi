@@ -58,11 +58,13 @@ def _entry_versions():
 
 
 def check_static(exe):
-    """Whether `exe` is a static executable (no program interpreter)."""
+    """Whether `exe` is a static executable (no program interpreter): a
+    static-PIE, the default of `--static` (phase 7f, D-503)."""
     if shutil.which("readelf") is None:
         return True
     out = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
-    return "INTERP" not in out
+    head = subprocess.run(["readelf", "-h", exe], capture_output=True, text=True).stdout
+    return "INTERP" not in out and "DYN (Position-Independent Executable file)" in head
 
 
 def _source_hash(pkg):

@@ -122,6 +122,8 @@ class Manifest:
         # D-447): a static build against LLVM-libc; the directory is made
         # absolute (relative to this file's directory).
         self.static: bool | None = None
+        # ``[build] pie = true|false`` (phase 7f, D-503): None is on.
+        self.pie: bool | None = None
         self.llvm_libc: str | None = None
         self.openssl: str | None = None
         # ``[build] link_args``: flags for the linker after the objects
@@ -454,6 +456,14 @@ def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
                                  "(decisions D-447)")
                 continue
             m.static = value
+        elif key == "pie":
+            if not isinstance(value, bool):
+                diags.error("D004", f"`build.pie` in `{m.path}` must be `true` or `false`",
+                            key_span(m.source, "build", key), label="not a boolean",
+                            help="write `pie = false` for a non-PIE executable at a fixed address "
+                                 "(decisions D-503)")
+                continue
+            m.pie = value
         elif key == "llvm-libc":
             if not isinstance(value, str) or value == "":
                 diags.error("D004", f"`build.llvm-libc` in `{m.path}` must be a directory name",
