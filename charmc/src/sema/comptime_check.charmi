@@ -1,0 +1,209 @@
+// sema.comptime_check: the linearity and borrow rules in comptime code
+// (spec 4, 7.1; decisions D-144, D-253).  Ports sema.py's
+// `borrow_free_comptime`, `borrow_free_fn`, `Checker.comptime_unit` and
+// `Checker.check_comptime_code` (moved from 8h to 8n: 8n checklist item 6).
+
+import diagnostics.Abort
+import diagnostics.Span
+import driver
+import hir
+import hir.ExprId
+import hir.HExprKind
+import hir.HFunction
+import hir.HPatKind
+import hir.HQuotePart
+import hir.HStmtKind
+import hir.Hir
+import hir.IdRun
+import sema.state.Checker
+import std.collections.List
+import std.mem
+import types
+import types.Types
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// Work-list entries: an expression id, or (high bit) a quote part id.
+const QBIT: u64 = 4294967296
+
+fn push_ids(stack: &mut List(u64), h: &Hir, r: IdRun, q: bool) Abort!void {
+    for x in h.ids_of(r) {
+        let v = if q { (x as u64) | QBIT } else { x as u64 }
+        oom(stack.push(v))?
+    }
+    Ok({})
+}
+
+// port-partial: sema.borrow_free_comptime (slice 8n in progress)
+/// The comptime code `e` cannot break a linearity or borrow rule, so the
+/// CIR checkers need not see it (D-253): literals, static data, local,
+/// field and index reads, derefs, arithmetic, casts, constructors, code
+/// operations, calls and blocks of `let x = e`, all of copyable types.
+pub fn borrow_free_comptime(ts: &mut Types, h: &Hir, e: ExprId) Abort!bool {
+    var stack = List(u64).init(h.alloc)
+    let r = borrow_free_in(ts, h, e, &mut stack)
+    stack.deinit()
+    r
+}
+
+fn borrow_free_in(ts: &mut Types, h: &Hir, e: ExprId, stack: &mut List(u64)) Abort!bool {
+    oom(stack.push(e as u64))?
+    while true {
+        let cur = stack.pop() ?? break
+        if cur & QBIT != 0 {
+            let qi = (cur & 0xffffffff).truncate(u32)
+            let q = *(h.qparts.get(qi as usize) ?? return Err(Abort.Internal))
+            match q {
+                HQuotePart.Tok(_) => {},
+                HQuotePart.Group(g) => push_ids(stack, h, g.parts, true)?,
+                HQuotePart.Splice(s) => oom(stack.push(s.expr as u64))?,
+                HQuotePart.Repeat(rp) => {
+                    for l in h.ids_of(rp.elems) {
+                        let loc = h.locals.get(l as usize) ?? return Err(Abort.Internal)
+                        if not types.is_copyable(ts, loc.ty)? { return Ok(false) }
+                    }
+                    push_ids(stack, h, rp.drivers, false)?
+                    push_ids(stack, h, rp.parts, true)?
+                },
+            }
+            continue
+        }
+        let x = *(h.exprs.get(cur as usize) ?? return Err(Abort.Internal))
+        if not types.is_copyable(ts, x.ty)? { return Ok(false) }
+        match x.kind {
+            HExprKind.IntLit(_) => {},
+            HExprKind.FloatLit(_) => {},
+            HExprKind.BoolLit(_) => {},
+            HExprKind.StrLit(_) => {},
+            HExprKind.VoidLit => {},
+            HExprKind.NullLit => {},
+            HExprKind.TypeValue(_) => {},
+            HExprKind.Static(_) => {},
+            HExprKind.MetaValue(_) => {},
+            HExprKind.LocalRef(_) => {},
+            HExprKind.Field(f) => oom(stack.push(f.base as u64))?,
+            HExprKind.Index(i) => {
+                oom(stack.push(i.base as u64))?
+                oom(stack.push(i.index as u64))?
+            },
+            HExprKind.IndexGet(i) => {
+                oom(stack.push(i.base as u64))?
+                oom(stack.push(i.index as u64))?
+            },
+            HExprKind.Deref(d) => {
+                if d.raw_owned { return Ok(false) }
+                oom(stack.push(d.base as u64))?
+            },
+            HExprKind.MakeSlice(m) => oom(stack.push(m.ptr as u64))?,
+            HExprKind.Binary(b) => {
+                oom(stack.push(b.lhs as u64))?
+                oom(stack.push(b.rhs as u64))?
+            },
+            HExprKind.Unary(u) => oom(stack.push(u.operand as u64))?,
+            HExprKind.Cast(c) => oom(stack.push(c.expr as u64))?,
+            HExprKind.IntConvert(c) => oom(stack.push(c.expr as u64))?,
+            HExprKind.NumConvert(c) => oom(stack.push(c.expr as u64))?,
+            HExprKind.Call(c) => match c.func {
+                hir.Callee.Fn(_) => push_ids(stack, h, c.args, false)?,
+                _ => return Ok(false),
+            },
+            HExprKind.Meta(m) => push_ids(stack, h, m.args, false)?,
+            HExprKind.Quote(q) => push_ids(stack, h, q.parts, true)?,
+            HExprKind.TupleLit(t) => push_ids(stack, h, t.elems, false)?,
+            HExprKind.ArrayLit(t) => push_ids(stack, h, t.elems, false)?,
+            HExprKind.StructLit(s) => push_ids(stack, h, s.fields, false)?,
+            HExprKind.MakeEnum(m) => match m.payload {
+                Some(p) => oom(stack.push(p as u64))?,
+                None => {},
+            },
+            HExprKind.If(i) => {
+                oom(stack.push(i.cond as u64))?
+                oom(stack.push(i.then as u64))?
+                match i.else_ {
+                    Some(el) => oom(stack.push(el as u64))?,
+                    None => {},
+                }
+            },
+            HExprKind.Block(b) => {
+                if b.is_unsafe { return Ok(false) }
+                for sid in h.ids_of(b.stmts) {
+                    let st = *(h.stmts.get(sid as usize) ?? return Err(Abort.Internal))
+                    let l = match st.kind {
+                        HStmtKind.Let(l) => l,
+                        _ => return Ok(false),
+                    }
+                    let pat = *(h.pats.get(l.pattern as usize) ?? return Err(Abort.Internal))
+                    let local = match pat.kind {
+                        HPatKind.Bind(bd) => bd.local,
+                        _ => return Ok(false),
+                    }
+                    let loc = h.locals.get(local as usize) ?? return Err(Abort.Internal)
+                    if not types.is_copyable(ts, loc.ty)? { return Ok(false) }
+                    oom(stack.push(l.init as u64))?
+                }
+                match b.tail {
+                    Some(t) => oom(stack.push(t as u64))?,
+                    None => {},
+                }
+            },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+// port-partial: sema.borrow_free_fn (slice 8n in progress)
+/// `borrow_free_comptime` for a comptime-only function's body; its
+/// parameters and result must be copyable too (D-253).
+pub fn borrow_free_fn(ts: &mut Types, h: &Hir, f: &HFunction) Abort!bool {
+    for p in h.ids_of(f.params) {
+        let loc = h.locals.get(p as usize) ?? return Err(Abort.Internal)
+        if not types.is_copyable(ts, loc.ty)? { return Ok(false) }
+    }
+    let body = f.body ?? return Ok(false)
+    if not types.is_copyable(ts, f.ret)? { return Ok(false) }
+    borrow_free_comptime(ts, h, body)
+}
+
+// port-partial: sema.Checker.comptime_unit (slice 8n in progress)
+/// A top-level evaluation as a function without parameters returning its
+/// value, for the checkers (D-144); its body is `e` when `e` is a block.
+pub fn comptime_unit(ck: &mut Checker, e: ExprId, site: Span) Abort!HFunction {
+    let x = *(ck.hir.exprs.get(e as usize) ?? return Err(Abort.Internal))
+    let body = match x.kind {
+        HExprKind.Block(_) => e,
+        _ => {
+            let no = IdRun { start: 0, len: 0 }
+            let blk = hir.HBlock {
+                stmts: no,
+                tail: Some(e),
+                end_span: x.span,
+                is_unsafe: false,
+                macro_origin: None
+            }
+            ck.hir().add_expr(x.ty, x.span, HExprKind.Block(blk))?
+        },
+    }
+    let name = ck.ds().text("<comptime>")?
+    var f = hir.new_function(name, name, IdRun { start: 0, len: 0 }, x.ty, site)
+    f.body = Some(body)
+    Ok(f)
+}
+
+// port-partial: sema.Checker.check_comptime_code (8n: lower.lower_for_checks is not ported, 8m)
+/// The linearity and borrow rules hold in comptime code too (D-144): `f`
+/// is lowered for the CIR checkers only and checked before it is
+/// evaluated.  False after an error (reported).
+pub fn check_comptime_code(ck: &mut Checker, f: &HFunction, frozen_result: bool) Abort!bool {
+    let before = ck.ds.error_count()
+    // TEMP(8n): `LW.lower_for_checks(hfn, frozen_result)` (8m) into a
+    // check-only Cir, then `linearity.check_function` and
+    // `borrow.check_function` on it.
+    driver.not_ported(ck.ds(), "lower.lower_for_checks")?
+    Ok(ck.ds.error_count() == before)
+}
