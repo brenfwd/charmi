@@ -5,6 +5,7 @@
 // `map` desugaring's locals `$map_value`, `$map_fn`, `$map_in`,
 // `$map_other` take `new_local` ids in charmi0's call order (D-095).
 
+import ast
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Label
@@ -30,6 +31,16 @@ import sema.temp8j_variants as tv
 import sema.temp8j_variants.Args
 import sema.temp8j_variants.ArmId
 import sema.temp8j_variants.StmtId
+import reflect as rf
+import resolve
+import sema.calls
+import sema.constrained
+import sema.consts
+import sema.literals
+import sema.macro_check
+import sema.reflect_body
+import sema.reflect_check
+import sema.state
 import std.collections.List
 import std.mem
 import types
@@ -791,31 +802,302 @@ pub fn check_assoc_value(
     tp: TypeId,
     e: NodeId,
 ) Abort!ExprId {
-    let (name, sp, name_span) = tv.field_parts(ck, bc, e)
+    let n = *(ck.ast.get(ast.NodeId { i: e }) ?? return Err(Abort.Internal))
+    let sp = n.span
+    let f = match n.kind {
+        ast.Kind.Field(f) => f,
+        _ => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ast.names.get(f.name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = assoc_value_in(ck, bc, tp, e, f, sp, &nb)
+    nb.deinit()
+    r
+}
+
+fn in_names(names: [][]u8, s: []u8) bool {
+    for x in names {
+        if mem.eql(u8, x, s) { return true }
+    }
+    false
+}
+
+/// `` `a`, `b`, ... `` of `reflect.MEMBERS`, appended to the buffer.
+fn say_members(ck: &mut Checker) Abort!void {
+    var first = true
+    for m in rf.MEMBERS {
+        if not first { say(ck, ", ")? }
+        first = false
+        say(ck, "`")?
+        say(ck, m)?
+        say(ck, "`")?
+    }
+    Ok({})
+}
+
+/// `` `T.name` `` for the type `tp`.
+fn say_tp_name(ck: &mut Checker, tp: TypeId, nb: &List(u8)) Abort!void {
+    say(ck, "`")?
+    say_ty(ck, tp)?
+    say(ck, ".")?
+    say(ck, nb.as_slice())?
+    say(ck, "`")
+}
+
+fn assoc_value_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    tp: TypeId,
+    e: NodeId,
+    f: ast.Field,
+    sp: Span,
+    nb: &List(u8),
+) Abort!ExprId {
+    let name_span = f.name_span
+    let node = ast.NodeId { i: e }
     if tc.is_err(ck, bc, tp) { return tc.err_expr(ck, bc, sp) }
-    match tv.bound_assoc_value(ck, bc, e, tp)? {
-        Some(h) => return Ok(h),  // what the definition check bound (D-199)
+    match constrained.find_binding(ck, bc, node) {
+        Some(b) => match constrained.bound_assoc_value(ck, bc, node, f, tp, b)? {
+            Some(h) => return Ok(h),  // what the definition check bound (D-199)
+            None => {},
+        },
         None => {},
     }
+    let name = nb.as_slice()
     if ck.ts.enum_of(tp).is_some() {
-        say_text(ck, name)?
-        let nm = take(ck)?
-        match ck.ts.variant_index(tp, ck.ds.pool.get(nm)) {
+        match ck.ts.variant_index(tp, name) {
             Some(k) => return make_variant(ck, bc, tp, k, None, sp, name_span),
             None => {},
         }
     }
-    // TEMP(8s/8o): the constrained, interface, reflection and associated
-    // item branches (sema.py ~14800-14855) are in one stub until their
-    // callees land; an associated fn comes back as its symbol.
-    let (h, fsym) = tv.assoc_value_rest(ck, bc, tp, e)?
-    match h {
-        Some(h) => Ok(h),
-        None => match fsym {
-            Some(s) => tv.fn_value(ck, bc, s, sp, tp, e),
-            None => tc.err_expr(ck, bc, sp),
+    let cons = types.constraint_of(&ck.ts, tp)
+    match cons {
+        Some(it) => {
+            let spec = in_names(&rf.SPEC_MEMBERS, name)
+            if not (spec and constrained.param_member(ck, bc, tp, name)?.is_none()) {
+                return constrained.constrained_assoc_value(ck, bc, node, f, tp, it)  // `W.BUFFERED` (D-196)
+            }
+        },
+        None => {},
+    }
+    if types.is_closed_param(&ck.ts, tp) and cons.is_none() and not in_names(&rf.MEMBERS, name) {
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "`")?
+        let what = take(ck)?
+        var wb = List(u8).init(ck.alloc)
+        match wb.extend_from_slice(ck.ds.get_text(what)) {
+            Ok(_) => {},
+            Err(_) => {
+                wb.deinit()
+                return Err(Abort.Internal)
+            },
+        }
+        let rr = constrained.constrained_misuse(ck, tp, wb.as_slice(), name_span)  // `S.Item.X` (D-199)
+        wb.deinit()
+        let _ = rr?
+        return tc.err_expr(ck, bc, sp)
+    }
+    if ck.ts.iface_of(tp).is_some() and not in_names(&rf.MEMBERS, name) {
+        let is_fn = match ck.ts.member(tp, name) {
+            Some(m) => match ck.ts.members.get(m as usize) {
+                Some(x) => match x.kind {
+                    types.MemberKind.Fn => true,
+                    _ => false,
+                },
+                None => false,
+            },
+            None => false,
+        }
+        if is_fn {
+            say(ck, "the method ")?
+            say_tp_name(ck, tp, nb)?
+            say(ck, " cannot be used as a value")?
+            let m = take(ck)?
+            let l = label(ck, bc, "call it")?
+            say(ck, "call it with its receiver first: `")?
+            say_ty(ck, tp)?
+            say(ck, ".")?
+            say(ck, name)?
+            say(ck, "(x, ...)` (spec 3.5, decisions D-197)")?
+            let hp = take(ck)?
+            report(ck, bc, "N004", m, name_span, l, Some(hp))?
+            return tc.err_expr(ck, bc, sp)
+        }
+        say_tp_name(ck, tp, nb)?
+        say(ck, " is not a value: v1 has no `I.CONST` form")?
+        let m = take(ck)?
+        let l = label(ck, bc, "read it through a type")?
+        say(ck, "read a constant through a type that satisfies `")?
+        say_ty(ck, tp)?
+        say(ck, "`: `T.")?
+        say(ck, name)?
+        say(ck, "` (decisions D-197)")?
+        let hp = take(ck)?
+        report(ck, bc, "N004", m, name_span, l, Some(hp))?
+        return tc.err_expr(ck, bc, sp)
+    }
+    if in_names(&rf.MEMBERS, name) and not reflect_check.hides_reflection(ck, tp, name) {
+        return reflect_body.reflect_member(ck, bc, tp, e)
+    }
+    match ck.ts.error_set_of(tp) {
+        Some(es) => {
+            if not es.has_error {
+                say(ck, "no variant named `")?
+                say(ck, name)?
+                say(ck, "` in `")?
+                say_ty(ck, tp)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = label(ck, bc, "unknown variant")?
+                report(ck, bc, "N004", m, name_span, l, None)?
+            }
+            return tc.err_expr(ck, bc, sp)
+        },
+        None => {},
+    }
+    let nominal = ck.ts.struct_of(tp).is_some() or ck.ts.enum_of(tp).is_some()
+    if not nominal {
+        match const_default(ck, bc, tp, name)? {
+            Some(cv) => {
+                say_ty(ck, tp)?
+                say(ck, ".")?
+                say(ck, name)?
+                let nm = take(ck)?
+                return const_to_expr_text(ck, bc, cv, sp, nm)
+            },
+            None => {},
+        }
+        say(ck, "associated items of `")?
+        say_ty(ck, tp)?
+        say(ck, "` are not supported yet")?
+        let m = take(ck)?
+        say(ck, "types have the reflection members ")?
+        say_members(ck)?
+        say(ck, " (spec 3.2, decisions D-154)")?
+        let hp = take(ck)?
+        report(ck, bc, "T015", m, sp, EMPTY, Some(hp))?
+        return tc.err_expr(ck, bc, sp)
+    }
+    let asym = match macro_check.assoc_lookup(ck, tp, name) {
+        Some(s) => s,
+        None => {
+            // The interface's default (phase 4g, decisions D-197).
+            let cm = constrained.constrained_member(ck, bc, tp, name)?
+            match const_default_of(ck, cm) {
+                Some(cv) => {
+                    constrained.note_iface_use(ck, name_span, cm ?? return Err(Abort.Internal))?
+                    say_ty(ck, tp)?
+                    say(ck, ".")?
+                    say(ck, name)?
+                    let nm = take(ck)?
+                    return const_to_expr_text(ck, bc, cv, sp, nm)
+                },
+                None => {},
+            }
+            say(ck, "no associated item named `")?
+            say(ck, name)?
+            say(ck, "` in `")?
+            say_ty(ck, tp)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, bc, "not found")?
+            say(ck, "besides its associated items, a type has the reflection members ")?
+            say_members(ck)?
+            say(ck, " (spec 3.2, decisions D-154)")?
+            let hp = take(ck)?
+            report(ck, bc, "N004", m, name_span, l, Some(hp))?
+            return tc.err_expr(ck, bc, sp)
         },
     }
+    constrained.check_assoc_visibility(ck, bc, tp, asym, name, name_span)?
+    let kind = (ck.res.sym(asym) ?? return Err(Abort.Internal)).kind
+    match kind {
+        resolve.SymKind.Const(_) => {
+            let v = consts.eval_const(ck, asym, name_span)?
+            let constructed = match ck.ts.struct_of(tp) {
+                Some(x) => x.constructed,
+                None => match ck.ts.enum_of(tp) {
+                    Some(x) => x.constructed,
+                    None => false,
+                },
+            }
+            if constructed {
+                // for tools (D-153)
+                match ck.member_uses().push(state.SpanNode { span: name_span, node: asym }) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+            }
+            say_nominal(ck, tp)?
+            say(ck, ".")?
+            say(ck, name)?
+            let nm = take(ck)?
+            const_to_expr_text(ck, bc, v, sp, nm)
+        },
+        resolve.SymKind.Fn(_) => {
+            say_nominal(ck, tp)?
+            say(ck, ".")?
+            say(ck, name)?
+            let nm = take(ck)?
+            calls.fn_value(ck, bc, asym, sp, nm)
+        },
+        _ => {
+            say(ck, "`")?
+            say_ty(ck, tp)?
+            say(ck, ".")?
+            say(ck, name)?
+            say(ck, "` cannot be used as a value")?
+            let m = take(ck)?
+            let l = label(ck, bc, "not a value")?
+            report(ck, bc, "T015", m, sp, l, None)?
+            tc.err_expr(ck, bc, sp)
+        },
+    }
+}
+
+/// `const_to_expr` with the constant's display name in the pool.
+fn const_to_expr_text(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cv: state.ConstValue,
+    sp: Span,
+    nm: Text,
+) Abort!ExprId {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(nm)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = literals.const_to_expr(ck, bc, cv, sp, nb.as_slice())
+    nb.deinit()
+    r
+}
+
+/// The default value of a constant member `m` of an interface.
+fn const_default_of(ck: &mut Checker, m: ?u32) ?state.ConstValue {
+    let id = m ?? return None
+    let mb = ck.ts.members.get(id as usize) ?? return None
+    match mb.kind {
+        types.MemberKind.Const => {},
+        _ => return None,
+    }
+    let dv = mb.default_value ?? return None
+    Some(consts.const_value_of(ck, dv))
+}
+
+fn const_default(ck: &mut Checker, bc: &mut BodyChecker, tp: TypeId, name: []u8) Abort!?state.ConstValue {
+    let m = constrained.constrained_member(ck, bc, tp, name)?
+    Ok(const_default_of(ck, m))
 }
 
 // port-partial: sema.BodyChecker.check_variant_query (8j in progress: callees are TEMP stubs)

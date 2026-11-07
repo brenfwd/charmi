@@ -11,9 +11,15 @@ import hir
 import hir.ExprId
 import hir.HExprKind
 import hir.IntVal
+import ids
 import ids.TypeId
 import sema.body.BodyChecker
+import sema.core
 import sema.core.ERR
+import sema.fnbody
+import sema.paths
+import sema.templates
+import sema.state
 import sema.core.is_err
 import sema.st8k as st
 import sema.st8k.say
@@ -21,6 +27,7 @@ import sema.st8k.say_ty
 import sema.st8k.take
 import sema.state.Checker
 import sema.temp8kb as k
+import std.collections.List
 import std.mem
 import types
 import types.Bound
@@ -171,39 +178,79 @@ pub fn type_value(
     st.err_expr(ck, bc, sp)
 }
 
-// port-partial: sema.BodyChecker.const_to_expr (8k in progress; "value" / "runtime" / "opaque" constants need 8h's const_value_hir and report_runtime_value)
+// port-partial: sema.BodyChecker.const_to_expr (8k in progress; "runtime" constants have no producer yet)
+/// A constant's value as an expression; `name` is how the constant is
+/// spelled in messages.
 pub fn const_to_expr(
     ck: &mut Checker,
     bc: &mut BodyChecker,
-    v: st.ConstVal,
+    cv: state.ConstValue,
     sp: Span,
     name: []u8,
 ) Abort!ExprId {
-    match v {
-        st.ConstVal.Int(value, ty) => {
-            match ck.ts.kind(ty) {
-                types.Ty.Range(r) => {
-                    // A constant of a `Range` type: its integer, known in range (D-120).
-                    let inner = int_lit(ck, bc, r.base, sp, value)?
-                    let kind = ck.ds().text("range")?
-                    let c = HExprKind.Coerce(hir.HCoerce {
-                        expr: inner,
-                        kind: kind,
-                        checked: false
-                    })
-                    return ck.hir().add_expr(ty, sp, c)
-                },
-                _ => return int_lit(ck, bc, ty, sp, value),
-            }
-        },
-        st.ConstVal.Bool(b) => ck
-            .hir()
-            .add_expr(types.BOOL, sp, HExprKind.BoolLit(hir.HBoolLit { value: b })),
-        _ => {
-            let _ = name
-            st.err_expr(ck, bc, sp)
-        },
+    if cv.kind == state.CV_VALUE and cv.ty != ids.NONE {
+        if not st.in_comptime(ck, bc) and core.contains_comptime_only(&ck.ts, cv.ty)? {
+            say(ck, bc, "the constant `")?
+            say(ck, bc, name)?
+            say(ck, bc, "` has the comptime-only type `")?
+            say_ty(ck, bc, cv.ty)?
+            say(ck, bc, "`, so it cannot be used at run time")?
+            let m = take(ck, bc)?
+            let l = ck.ds().text("a value that exists only at compile time")?
+            let ex = paths.runtime_part_example(ck, name, cv.ty)?
+            say(ck, bc, "read it in comptime code and keep a run-time part of it in another constant: ")?
+            state.say_text(ck, ex)?
+            say(ck, bc, " (decisions D-137, D-144)")?
+            let h = take(ck, bc)?
+            st.error(ck, bc, "C008", m, sp, l, Some(h))?
+            return st.err_expr(ck, bc, sp)
+        }
+        return fnbody.const_value_hir(ck, cv, sp)  // phase 4a, decisions D-140
     }
+    if cv.kind == state.CV_INT or cv.kind == state.CV_FLOAT or cv.kind == state.CV_BOOL {
+        match cv.value {
+            state.CtVal.V(v) => return templates.value_hir(ck, v, cv.ty, sp),
+            _ => {},
+        }
+    }
+    if cv.kind == state.CV_TYPE {
+        match cv.value {
+            state.CtVal.Type(t) => {
+                var wb = List(u8).init(ck.alloc)
+                match wb.push(96) {
+                    Ok(_) => {},
+                    Err(_) => {
+                        wb.deinit()
+                        return Err(Abort.Internal)
+                    },
+                }
+                match wb.extend_from_slice(name) {
+                    Ok(_) => {},
+                    Err(_) => {
+                        wb.deinit()
+                        return Err(Abort.Internal)
+                    },
+                }
+                match wb.push(96) {
+                    Ok(_) => {},
+                    Err(_) => {
+                        wb.deinit()
+                        return Err(Abort.Internal)
+                    },
+                }
+                let r = type_value(ck, bc, t, sp, wb.as_slice())
+                wb.deinit()
+                return r
+            },
+            _ => {},
+        }
+    }
+    if cv.kind == state.CV_OPAQUE and cv.ty != ids.NONE {
+        // A comptime value parameter in the pre-check (D-148).
+        let o = hir.HOpaque { reads: hir.NO_IDS, moves: hir.NO_IDS, forget: None }
+        return ck.hir().add_expr(types.ANY_FREE, sp, HExprKind.Opaque(o))
+    }
+    st.err_expr(ck, bc, sp)
 }
 
 // TEMP(8c): `float(value)` (8c's integer to float, correctly rounded).
