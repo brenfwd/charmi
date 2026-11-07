@@ -1,0 +1,1043 @@
+// sema/reflect_check: the Checker's reflection rows (slice 8r; charmi0
+// sema.py `reflect_view` .. `static_field`; spec 3.2; decisions D-154,
+// D-161, D-214, D-267, D-350, D-352).  Free functions over
+// `ck: &mut Checker` (D-700).
+//
+// Reflection values are made in the Checker's own value store
+// (`ck.cvals`, `ck.origins`) and integers in `ck.ints`.
+// TEMP(8r): once 8p/8q settle one store for sema's comptime values, the
+// values move there.
+
+import ast
+import ast.Kind
+import ast.NodeId
+import ct.canon
+import ct.value
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import lexer
+import macros
+import reflect as rf
+import reflect.View
+import resolve
+import resolve.SymKind
+import sema.consts
+import sema.core
+import sema.error_sets
+import sema.helpers
+import sema.macro_check
+import sema.macro_util.ReflectStatus
+import sema.macro_util.Reflected
+import sema.macro_util.StaticVal
+import sema.send
+import sema.state
+import sema.state.Checker
+import sema.state.CtVal
+import sema.state.oom
+import sema.temp8i
+import sema.type_eval
+import sema.visibility
+import std.collections.List
+import std.collections.Set
+import std.heap
+import std.mem
+import std.str.num
+import types
+import types.Ty
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+const EMPTY_NAME: []u8 = ""
+
+fn say(ck: &mut Checker, s: []u8) Abort!void { state.say(ck, s) }
+
+fn say_ty(ck: &mut Checker, t: TypeId) Abort!void { state.say_ty(ck, t) }
+
+fn take(ck: &mut Checker) Abort!Text { state.take(ck) }
+
+fn txt(ck: &mut Checker, s: []u8) Abort!Text { state.txt(ck, s) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn in_names(names: [][]u8, s: []u8) bool {
+    for n in names { if eq(n, s) { return true } }
+    false
+}
+
+fn error_r() Reflected {
+    Reflected { status: ReflectStatus.Error, value: Value.Uninit, ty: ids.NONE }
+}
+
+fn unknown_r() Reflected {
+    Reflected { status: ReflectStatus.Unknown, value: Value.Uninit, ty: ids.NONE }
+}
+
+fn ok_r(v: Value, t: TypeId) Reflected { Reflected { status: ReflectStatus.Ok, value: v, ty: t } }
+
+/// sema.Checker.builtins (8i's row): the soft built-in reflection types,
+/// made on first use; `TypeKind` joins the program's enums.
+pub fn builtins(ck: &mut Checker) Abort!void {
+    if ck.v.reflect_b != 0 { return Ok({}) }
+    let b = rf.builtins(ck.ts())?
+    let tk = b.type_kind
+    mem.replace(rf.Builtins, ck.rb(), b).deinit()
+    ck.v().reflect_b = 1
+    oom(ck.enums().push(tk))
+}
+
+// port: sema.Checker.reflect_view
+/// The visibility class of module `ms` for the fields and associated items
+/// of `t` (D-086, D-104).
+pub fn reflect_view(ck: &Checker, t: TypeId, ms: ModId) View {
+    var tm: ?ModId = None
+    match ck.ts.struct_of(t) {
+        Some(st) => { tm = st.module },
+        None => match ck.ts.enum_of(t) {
+            Some(e) => { tm = e.module },
+            None => return View.All,
+        },
+    }
+    let m = tm ?? return View.All
+    if m == ms { return View.All }
+    if resolve.same_package(&ck.res, &ck.ds, m, ms) { return View.Package }
+    View.Public
+}
+
+/// sema.Checker.hides_reflection (8i's row): an associated item or a
+/// variant named `name` wins over the reflection member of that name
+/// (D-154), except `send` / `sync` in a `@send` / `@sync` condition (D-350).
+pub fn hides_reflection(ck: &Checker, t: TypeId, name: []u8) bool {
+    if ck.v.send_cond_depth > 0 and (eq(name, "send") or eq(name, "sync")) { return false }
+    if macro_check.assoc_lookup(ck, t, name).is_some() { return true }
+    if ck.ts.enum_of(t).is_some() and ck.ts.variant_index(t, name).is_some() { return true }
+    match types.constraint_of(&ck.ts, t) {
+        Some(c) => ck.ts.member(c, name).is_some(),
+        None => false,
+    }
+}
+
+// port: sema.Checker.member_type
+/// The type of a reflection member's value.
+pub fn member_type(ck: &mut Checker, member: []u8) Abort!TypeId {
+    builtins(ck)?
+    if eq(member, "linear") or
+        eq(member, "view") or
+        eq(member, "has") or
+        eq(member, "signed") or
+        eq(member, "copyable") {
+        return Ok(types.BOOL)
+    }
+    if eq(member, "send") or eq(member, "sync") { return Ok(types.BOOL) }
+    if eq(member, "child") or eq(member, "result") { return Ok(types.TYPE) }
+    if eq(member, "MIN") or eq(member, "MAX") or eq(member, "BITS") {
+        return Ok(types.COMPTIME_INT)
+    }
+    if in_names(&rf.FLOAT_ONLY_MEMBERS, member) { return Ok(types.F64) }
+    if eq(member, "size") or eq(member, "align") or eq(member, "lanes") { return Ok(types.USIZE) }
+    if eq(member, "name") { return ck.ts().slice(types.U8, false) }
+    if eq(member, "kind_of") { return Ok(ck.rb.type_kind) }
+    if eq(member, "fields") {
+        let f = ck.rb.field
+        return ck.ts().slice(f, false)
+    }
+    if eq(member, "variants") {
+        let v = ck.rb.variant
+        return ck.ts().slice(v, false)
+    }
+    let d = ck.rb.decl
+    ck.ts().slice(d, false)
+}
+
+/// The struct or enum types still being defined (`self.defining`).
+fn defining_set(ck: &Checker, out: &mut Set(TypeId)) Abort!void {
+    var i: usize = 0
+    while i < ck.defining.slot_count() {
+        match ck.defining.slot(i) {
+            Some(t) => match out.insert(t) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) },
+            None => {},
+        }
+        i += 1
+    }
+    Ok({})
+}
+
+fn applies_text(ck: &mut Checker, member: []u8, t: TypeId, out: &mut List(u8)) Abort!void {
+    rf.applies(&ck.ts, member, t, out)
+}
+
+/// N004 "the reflection member `m` does not apply to `t`".
+fn report_n004(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    span: Span,
+    help_head: []u8,
+    help_tail: []u8,
+) Abort!void {
+    say(ck, "the reflection member `")?
+    say(ck, member)?
+    say(ck, "` does not apply to `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    let label = txt(ck, "not a member of this type")?
+    say(ck, help_head)?
+    say(ck, help_tail)?
+    let help = take(ck)?
+    _ = state.report_once_full(ck, "N004", msg, span, label, &NO_LABELS, Some(help))?
+    Ok({})
+}
+
+fn report_not_applies(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    span: Span,
+    why: []u8,
+    tail: []u8,
+) Abort!void {
+    var w = List(u8).init(heap.page())
+    let r = oom(w.extend_from_slice(why))
+    let r2 = match r {
+        Ok(_) => report_n004(ck, member, t, span, w.as_slice(), tail),
+        Err(e) => Err(e),
+    }
+    w.deinit()
+    r2
+}
+
+fn is_user_nominal(ck: &Checker, t: TypeId) bool {
+    match ck.ts.struct_of(t) {
+        Some(st) => return st.closure.is_none(),
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(e) => match e.builtin { types.Builtin.NoBuiltin => true, _ => false },
+        None => false,
+    }
+}
+
+fn nominal_uid_defining(ck: &Checker, t: TypeId) bool {
+    if ck.ts.struct_of(t).is_none() and ck.ts.enum_of(t).is_none() { return false }
+    ck.defining.contains(&t)
+}
+
+fn int_value(ck: &mut Checker, n: i128) Abort!Value {
+    match ck.ints().from_i128(n) {
+        Ok(i) => Ok(Value.Int(i)),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port: sema.Checker.reflect
+/// The reflection member `member` of type `t` (spec 3.2, D-154), seen from
+/// module `ms` (`ids.NONE`: the current one); `arg` the name of
+/// `has(name)`.  Reports N004 / T018 unless `quiet`; in the generic
+/// pre-check a query on an opaque parameter is Unknown (D-159).
+pub fn reflect(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    arg: ?[]u8,
+    span: Span,
+    name_span: Span,
+    quiet: bool,
+    precheck: bool,
+    ms0: ModId,
+) Abort!Reflected {
+    var mb = List(u8).init(heap.page())
+    var ab = List(u8).init(heap.page())
+    var why = List(u8).init(heap.page())
+    var r = oom(mb.extend_from_slice(member))
+    var has_arg = false
+    match arg {
+        Some(a) => {
+            has_arg = true
+            if r.is_ok() { r = oom(ab.extend_from_slice(a)) }
+        },
+        None => {},
+    }
+    let out = match r {
+        Ok(_) => reflect_in(
+            ck,
+            mb.as_slice(),
+            t,
+            has_arg,
+            ab.as_slice(),
+            span,
+            name_span,
+            quiet,
+            precheck,
+            ms0,
+            &mut why,
+        ),
+        Err(e) => Err(e),
+    }
+    why.deinit()
+    ab.deinit()
+    mb.deinit()
+    out
+}
+
+fn reflect_in(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    has_arg: bool,
+    arg: []u8,
+    span: Span,
+    name_span: Span,
+    quiet: bool,
+    precheck: bool,
+    ms0: ModId,
+    why: &mut List(u8),
+) Abort!Reflected {
+    let ms = if ms0 == ids.NONE { ck.v.scope } else { ms0 }
+    builtins(ck)?
+    if core.is_err(t) { return Ok(error_r()) }
+    if ck.ts.iface_of(t).is_some() and not eq(member, "name") and not eq(member, "kind_of") {
+        // An interface is no value type (phase 4g, D-192).
+        if not quiet {
+            say(ck, "the reflection member `")?
+            say(ck, member)?
+            say(ck, "` does not apply to the interface `")?
+            say_ty(ck, t)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            let label = txt(ck, "not a member of an interface")?
+            say(ck, "an interface is no type of values: `")?
+            say_ty(ck, t)?
+            say(ck, ".name` and `")?
+            say_ty(ck, t)?
+            say(ck, ".kind_of` apply, and `T.satisfies(")?
+            say_ty(ck, t)?
+            say(ck, ")` asks whether a type `T` has its members (spec 3.2, 3.5)")?
+            let help = take(ck)?
+            _ = state.report_once_full(ck, "N004", msg, name_span, label, &NO_LABELS, Some(help))?
+        }
+        return Ok(error_r())
+    }
+    let has_param = types.contains_param(&ck.ts, t)?
+    if eq(member, "copyable") and types.is_linear(ck.ts(), t)? {
+        // D-241 (l): a linear type is never copyable.
+        return reflected(ck, ok_r(Value.Bool(false), types.BOOL), t, member, name_span, quiet)
+    }
+    if eq(member, "copyable") and not has_param {
+        let c = types.is_copyable(ck.ts(), t)?
+        return reflected(ck, ok_r(Value.Bool(c), types.BOOL), t, member, name_span, quiet)
+    }
+    if eq(member, "send") or eq(member, "sync") {
+        // Phase 6d (spec 7.4, D-350): computed from the parts.
+        if has_param {
+            return reflected(ck, ok_r(Value.Bool(false), types.BOOL), t, member, name_span, quiet)
+        }
+        let p = send.send_problem(ck, t, eq(member, "sync"))?
+        return reflected(ck, ok_r(Value.Bool(p.len == 0), types.BOOL), t, member, name_span, quiet)
+    }
+    if eq(member, "result") and not has_param {
+        // Phase 6d (D-352): the return type of a closure or `fn` type.
+        match rf.result_type(&ck.ts, t) {
+            Some(rt) => return reflected(
+                ck,
+                ok_r(Value.Type(rt), types.TYPE),
+                t,
+                member,
+                name_span,
+                quiet,
+            ),
+            None => {
+                if not quiet {
+                    applies_text(ck, member, t, why)?
+                    report_not_applies(ck, "result", t, name_span, why.as_slice(), "")?
+                }
+                return Ok(error_r())
+            },
+        }
+    }
+    if not eq(member, "linear") and not eq(member, "view") and has_param {
+        if precheck { return Ok(unknown_r()) }
+        return Ok(error_r())
+    }
+    if eq(member, "linear") or eq(member, "view") {
+        // The kind is computed, never guessed (spec 3; D-161).
+        var answer = types.is_linear(ck.ts(), t)?
+        if eq(member, "view") { answer = types.is_view(&ck.ts, t)? }
+        if not answer and not (eq(member, "view") and not is_user_nominal(ck, t)) {
+            var defining = Set(TypeId).init(heap.page())
+            let dr = defining_set(ck, &mut defining)
+            let part = match dr {
+                Ok(_) => rf.defining_part(&ck.ts, t, &defining, member),
+                Err(e) => Err(e),
+            }
+            defining.deinit()
+            match part? {
+                Some(p) => {
+                    if not quiet { report_defining(ck, t, p, member, span)? }
+                    return Ok(error_r())
+                },
+                None => {},
+            }
+        }
+        return reflected(ck, ok_r(Value.Bool(answer), types.BOOL), t, member, name_span, quiet)
+    }
+    if eq(member, "name") {
+        var tb = List(u8).init(heap.page())
+        let wr = types.write_type(&ck.ts, t, &mut tb)
+        let nv = match wr {
+            Ok(_) => {
+                let (ds, vs, og, ts, _, _) = ck.reflect_parts()
+                rf.name_value(ds, vs, og, ts, tb.as_slice())
+            },
+            Err(e) => Err(e),
+        }
+        tb.deinit()
+        let sty = ck.ts().slice(types.U8, false)?
+        return reflected(ck, ok_r(nv?, sty), t, member, name_span, quiet)
+    }
+    if eq(member, "kind_of") {
+        if rf.kind_name(&ck.ts, t).len == 0 { return Ok(error_r()) }
+        let tk = ck.rb.type_kind
+        let (_, vs, _, ts, _, b) = ck.reflect_parts()
+        let v = rf.kind_value(vs, ts, b, t)?
+        return reflected(ck, ok_r(v, tk), t, member, name_span, quiet)
+    }
+    let is_float = match ck.ts.kind(t) { Ty.Float(_) => true, _ => false }
+    if in_names(&rf.FLOAT_MEMBERS, member) and is_float {
+        // Phase 5g (D-267): the constants of `f32` / `f64`.
+        let fv = rf.float_member(&ck.ts, member, t) ?? return Err(Abort.Internal)
+        return reflected(ck, ok_r(Value.Float(fv), t), t, member, name_span, quiet)
+    }
+    if eq(member, "lanes") {
+        // Phase 5.3 (spec 3.6): the lane count of a vector type.
+        applies_text(ck, member, t, why)?
+        let lanes = match ck.ts.kind(t) { Ty.Vector(v) => Some(v.lanes), _ => None }
+        if why.len() != 0 or lanes.is_none() {
+            if not quiet {
+                report_not_applies(ck, member, t, name_span, why.as_slice(), " (spec 3.6)")?
+            }
+            return Ok(error_r())
+        }
+        let n = int_value(ck, (lanes ?? 0) as i128)?
+        return reflected(ck, ok_r(n, types.USIZE), t, member, name_span, quiet)
+    }
+    if eq(member, "child") or
+        in_names(&rf.INT_MEMBERS, member) or
+        in_names(&rf.FLOAT_ONLY_MEMBERS, member) {
+        // Phase 5a (D-214): the element / target / base type, and the
+        // bounds, width and signedness of an integer type.
+        applies_text(ck, member, t, why)?
+        if why.len() != 0 {
+            if not quiet {
+                report_not_applies(ck, member, t, name_span, why.as_slice(), " (decisions D-214)")?
+            }
+            return Ok(error_r())
+        }
+        if eq(member, "child") {
+            let c = rf.child_type(&ck.ts, t) ?? return Err(Abort.Internal)
+            return reflected(ck, ok_r(Value.Type(c), types.TYPE), t, member, name_span, quiet)
+        }
+        match rf.int_member(&ck.ts, member, t) {
+            Some(rf.IntAnswer.Flag(b)) => {
+                return reflected(ck, ok_r(Value.Bool(b), types.BOOL), t, member, name_span, quiet)
+            },
+            Some(rf.IntAnswer.Num(bd)) => {
+                let m = match ck.ints().from_u128(bd.mag) {
+                    Ok(x) => x,
+                    Err(_) => return Err(Abort.Internal),
+                }
+                let v = if bd.neg {
+                    match ck.ints().neg(m) { Ok(x) => x, Err(_) => return Err(Abort.Internal) }
+                } else {
+                    m
+                }
+                return reflected(
+                    ck,
+                    ok_r(Value.Int(v), types.COMPTIME_INT),
+                    t,
+                    member,
+                    name_span,
+                    quiet,
+                )
+            },
+            None => return Ok(error_r()),
+        }
+    }
+    applies_text(ck, member, t, why)?
+    if why.len() != 0 {
+        if not quiet {
+            report_not_applies(ck, member, t, name_span, why.as_slice(), " (decisions D-154)")?
+        }
+        return Ok(error_r())
+    }
+    if not eq(member, "decls") and not error_sets.ensure_error_sets(ck, t, Some(span), false)? {
+        return Ok(error_r())
+    }
+    let is_layout = eq(member, "size") or eq(member, "align") or eq(member, "fields")
+    // 0: none, 1: "defining", 2: "recursive" / "unresolved", 3: another
+    var problem: u8 = 0
+    if is_layout {
+        var defining = Set(TypeId).init(heap.page())
+        let dr = defining_set(ck, &mut defining)
+        let pr = match dr { Ok(_) => rf.layout_problem(&ck.ts, t, &defining), Err(e) => Err(e) }
+        let pk: Abort!u8 = match pr {
+            Ok(p) => Ok(
+                if p.len == 0 {
+                    0
+                } else if eq(p, "defining") {
+                    1
+                } else if eq(p, "recursive") or eq(p, "unresolved") {
+                    2
+                } else {
+                    3
+                },
+            ),
+            Err(e) => Err(e),
+        }
+        let is_def = match pk { Ok(p) => p == 1, Err(_) => false }
+        let part = if is_def {
+            rf.defining_part(&ck.ts, t, &defining, member)
+        } else {
+            Ok(None)
+        }
+        defining.deinit()
+        problem = pk?
+        let part = part?
+        if problem == 1 {
+            if not quiet { report_defining(ck, t, part ?? t, member, span)? }
+            return Ok(error_r())
+        }
+        if problem == 2 {
+            return Ok(error_r())  // T019 / T031 is reported for the type
+        }
+        if problem != 0 and not eq(member, "fields") {
+            if not quiet {
+                say(ck, "`")?
+                say_ty(ck, t)?
+                say(
+                    ck,
+                    "` holds a part that exists only at compile time, so it has no size or alignment (decisions D-154)",
+                )?
+                let h = take(ck)?
+                let hb = ck.ds.get_text(h)
+                var hl = List(u8).init(heap.page())
+                let r = oom(hl.extend_from_slice(hb))
+                let r2 = match r {
+                    Ok(_) => report_n004(ck, member, t, name_span, hl.as_slice(), ""),
+                    Err(e) => Err(e),
+                }
+                hl.deinit()
+                r2?
+            }
+            return Ok(error_r())
+        }
+    }
+    if (eq(member, "variants") or eq(member, "has")) and nominal_uid_defining(ck, t) {
+        if not quiet { report_defining(ck, t, t, member, span)? }
+        return Ok(error_r())
+    }
+    if is_layout {
+        let lay = types.layout_of(ck.ts(), t)?
+        if lay.size > types.MAX_OBJECT_SIZE {
+            // T021 at the reflection, never a wrapped constant (D-161).
+            if not quiet { report_too_large(ck, t, lay.size, span)? }
+            return Ok(error_r())
+        }
+        if eq(member, "fields") and lay.size < 0 and problem == 0 {
+            return Ok(error_r())  // a field whose type is an error (D-342)
+        }
+    }
+    if eq(member, "size") or eq(member, "align") {
+        let lay = types.layout_of(ck.ts(), t)?
+        let n = if eq(member, "align") { lay.align } else { lay.size }
+        if n < 0 { return Ok(error_r()) }
+        let v = int_value(ck, n)?
+        return reflected(ck, ok_r(v, types.USIZE), t, member, name_span, quiet)
+    }
+    let view = reflect_view(ck, t, ms)
+    if eq(member, "has") {
+        let name: []u8 = if has_arg { arg } else { "" }
+        var buf = List(u8).init(heap.page())
+        var ends = List(usize).init(heap.page())
+        let r = rf.member_names(&ck.ts, &ck.res, &ck.rb, t, view, &mut buf, &mut ends)
+        var found = false
+        if r.is_ok() {
+            var a: usize = 0
+            for e in ends.as_slice() {
+                if eq(buf.as_slice().slice(a, e) ?? "", name) { found = true }
+                a = e
+            }
+        }
+        ends.deinit()
+        buf.deinit()
+        r?
+        return reflected(ck, ok_r(Value.Bool(found), types.BOOL), t, member, name_span, quiet)
+    }
+    var mbuf = List(u8).init(heap.page())
+    var mends = List(usize).init(heap.page())
+    var mslices = List([]u8).init(heap.page())
+    var r: Abort!void = Ok({})
+    if eq(member, "decls") {
+        r = method_names(ck, t, &mut mbuf, &mut mends)
+        var a: usize = 0
+        for e in mends.as_slice() {
+            if r.is_ok() { r = oom(mslices.push(mbuf.as_slice().slice(a, e) ?? "")) }
+            a = e
+        }
+    }
+    let value = match r {
+        Ok(_) => {
+            let (ds, vs, og, ts, rs, b) = ck.reflect_parts()
+            rf.cached_list(ds, vs, og, ts, rs, b, member, t, view, mslices.as_slice())
+        },
+        Err(e) => Err(e),
+    }
+    mslices.deinit()
+    mends.deinit()
+    mbuf.deinit()
+    let v = value?
+    let mt = member_type(ck, member)?
+    reflected(ck, ok_r(Value.Slice(v), mt), t, member, name_span, quiet)
+}
+
+// port: sema.Checker.reflected
+/// Records a reflection use for tools (hover: `Point.size` is
+/// `usize = 8`).
+pub fn reflected(
+    ck: &mut Checker,
+    out: Reflected,
+    t: TypeId,
+    member: []u8,
+    span: Span,
+    quiet: bool,
+) Abort!Reflected {
+    match out.status { ReflectStatus.Ok => {}, _ => return Ok(out) }
+    if quiet or out.ty == ids.NONE { return Ok(out) }
+    var text = List(u8).init(heap.page())
+    let r = reflected_text(ck, out.value, member, &mut text)
+    let tt = match r { Ok(_) => ck.ds().text(text.as_slice()), Err(e) => Err(e) }
+    text.deinit()
+    let tt = tt?
+    let mt = txt(ck, member)?
+    oom(ck.reflect_uses().push(state.SpanTypeText2 { span: span, ty: t, a: mt, b: tt }))?
+    Ok(out)
+}
+
+fn reflected_text(ck: &mut Checker, v: Value, member: []u8, out: &mut List(u8)) Abort!void {
+    match v {
+        Value.Bool(b) => oom(out.extend_from_slice(if b { "true" } else { "false" })),
+        Value.Int(i) => match ck.ints().write_dec(out, i) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        },
+        Value.Float(f) => lexer.float_repr(f, out),
+        Value.Enum(e) => {
+            let ve = ck.cvals.enum_of(e)
+            oom(out.extend_from_slice("TypeKind."))?
+            let nm = *(rf.TYPE_KIND_NAMES.get(usize.try_from(ve.variant) ?? 0) ?? &EMPTY_NAME)
+            oom(out.extend_from_slice(nm))
+        },
+        Value.Slice(s) => {
+            if eq(member, "name") {
+                var data = List(u8).init(heap.page())
+                let r = canon.slice_bytes(ck.cvals(), s, &mut data)
+                var r2: Abort!void = Ok({})
+                match r {
+                    Ok(true) => {
+                        r2 = oom(out.push(34))
+                        if r2.is_ok() { r2 = oom(out.extend_from_slice(data.as_slice())) }
+                        if r2.is_ok() { r2 = oom(out.push(34)) }
+                    },
+                    Ok(false) => {},
+                    Err(e) => { r2 = Err(e) },
+                }
+                data.deinit()
+                return r2
+            }
+            oom(out.extend_from_slice("comptime-only, "))?
+            var nb: [20]u8 = [0u8] ** 20
+            oom(out.extend_from_slice(num.fmt_u64(&mut nb, u64.try_from(s.length) ?? 0)))?
+            oom(out.extend_from_slice(if s.length == 1 { " entry" } else { " entries" }))
+        },
+        Value.Type(ty) => types.write_type(&ck.ts, ty, out),  // `T.child` (phase 5a)
+        _ => Ok({}),
+    }
+}
+
+// port: sema.Checker.report_defining
+/// T018: `member` of `t` depends on `part`, a struct or enum whose fields
+/// or payloads are still being evaluated (D-154, D-161).
+pub fn report_defining(
+    ck: &mut Checker,
+    t: TypeId,
+    part: TypeId,
+    member: []u8,
+    span: Span,
+) Abort!void {
+    let _ = (t, member)
+    say(ck, "`")?
+    var src = List(u8).init(heap.page())
+    let r = oom(src.extend_from_slice(macro_check.source_text(&ck.ds, span)))
+    let r2 = match r { Ok(_) => say(ck, src.as_slice()), Err(e) => Err(e) }
+    src.deinit()
+    r2?
+    say(ck, "` depends on itself: `")?
+    say_ty(ck, part)?
+    say(ck, "` is still being defined")?
+    let msg = take(ck)?
+    let label = txt(ck, "used while its type is being defined")?
+    say(ck, "the size, alignment, fields, variants and kind (`linear`, `view`) of `")?
+    say_ty(ck, part)?
+    say(
+        ck,
+        "` are known once its definition is complete; a field cannot depend on them (decisions D-154, D-161)",
+    )?
+    let help = take(ck)?
+    _ = state.report_once_full(ck, "T018", msg, span, label, &NO_LABELS, Some(help))?
+    Ok({})
+}
+
+// port: sema.Checker.report_too_large
+/// T021 for a type larger than `types.MAX_OBJECT_SIZE` bytes, once per
+/// type (D-066; also at a reflection of it, D-161).
+pub fn report_too_large(ck: &mut Checker, t: TypeId, size: i128, span: Span) Abort!void {
+    if ck.too_large_reported.contains(&t) { return Ok({}) }
+    match ck.too_large_reported().insert(t) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    say(ck, "type `")?
+    say_ty(ck, t)?
+    say(ck, "` is too large: ")?
+    let n = match ck.ints().from_i128(size) { Ok(x) => x, Err(_) => return Err(Abort.Internal) }
+    state.say_int(ck, n)?
+    say(ck, " bytes")?
+    let msg = take(ck)?
+    let label = txt(ck, "larger than 2305843009213693951 bytes (2^61 - 1)")?
+    let help = txt(
+        ck,
+        "no value may be larger than `isize.MAX` bytes, so its size and field offsets are no `usize` constants (decisions D-066, D-161)",
+    )?
+    state.error_full(ck, "T021", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+// port: sema.Checker.method_names
+/// The associated fns of `t` callable with method syntax (spec 3.1),
+/// appended to `buf` split at `ends`: the first parameter is `self` of
+/// type `Self`, `&Self` or `&mut Self` (D-161).
+pub fn method_names(
+    ck: &mut Checker,
+    t: TypeId,
+    buf: &mut List(u8),
+    ends: &mut List(usize),
+) Abort!void {
+    var assoc = List(types.Assoc).init(heap.page())
+    let r0 = rf.assoc_of(&ck.ts, t, &mut assoc)
+    let r = match r0 {
+        Ok(_) => method_names_in(ck, t, assoc.as_slice(), buf, ends),
+        Err(e) => Err(e),
+    }
+    assoc.deinit()
+    r
+}
+
+fn method_names_in(
+    ck: &mut Checker,
+    t: TypeId,
+    assoc: []types.Assoc,
+    buf: &mut List(u8),
+    ends: &mut List(usize),
+) Abort!void {
+    for a in assoc {
+        let s = *(ck.res.sym(a.sym) ?? continue)
+        let f = match s.kind { SymKind.Fn(f) => f, _ => continue }
+        var add = false
+        if f.sig_state == resolve.SIG_DECLARED or state.fn_sema(ck, a.sym).is_template {
+            add = f.self_kind != 0
+        } else {
+            let d = match (ck.ast.get(s.decl) ?? continue).kind {
+                Kind.FnDecl(d) => d,
+                _ => continue,
+            }
+            let p0n = *(ck.ast.list(d.params).get(0) ?? continue)
+            let p0 = match (ck.ast.get(p0n) ?? continue).kind { Kind.Param(p) => p, _ => continue }
+            if not eq(ck.ast.name(p0.name), "self") or p0.is_comptime { continue }
+            var pt = helpers.unparen(&ck.ast, p0.ty)
+            match (ck.ast.get(pt) ?? continue).kind {
+                Kind.Unary(u) => {
+                    match u.op {
+                        ast.Op.Ref => { pt = helpers.unparen(&ck.ast, u.operand) },
+                        ast.Op.RefMut => { pt = helpers.unparen(&ck.ast, u.operand) },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            let prev = state.enter(ck, s.module)
+            // TEMP(8r): `type_path(pt, t, sym.env)`: the env is 8q's.
+            let found = temp8i.type_path(ck, pt, Some(t), None)
+            state.leave(ck, prev)
+            add = match found? { Some(x) => x == t, None => false }
+        }
+        if add {
+            oom(buf.extend_from_slice(ck.ts.text(a.name)))?
+            oom(ends.push(buf.len()))?
+        }
+    }
+    Ok({})
+}
+
+// port: sema.Checker.compound_type_root
+/// The root of a reflection path that is a compound type expression
+/// (`(?u8).variants`; D-154, D-161), made now; None for any other
+/// expression, and for a type that names a local.
+pub fn compound_type_root(
+    ck: &mut Checker,
+    e: NodeId,
+    owner: ?TypeId,
+    scope: ?temp8i.Scope,
+) Abort!?TypeId {
+    let sb = helpers.unparen(&ck.ast, e)
+    match (ck.ast.get(sb) ?? return Ok(None)).kind {
+        Kind.Name(_) => return Ok(None),
+        Kind.Field(_) => return Ok(None),
+        Kind.Call(_) => return Ok(None),
+        Kind.Index(_) => return Ok(None),
+        Kind.BuiltinCall(_) => return Ok(None),
+        _ => {},
+    }
+    if not type_eval.is_type_like(ck, sb, owner, scope)? { return Ok(None) }
+    match scope {
+        Some(_) => {
+            var stack = List(NodeId).init(heap.page())
+            var kids = List(NodeId).init(heap.page())
+            let r = names_local(ck, sb, scope, &mut stack, &mut kids)
+            kids.deinit()
+            stack.deinit()
+            if r? { return Ok(None) }
+        },
+        None => {},
+    }
+    Ok(Some(type_eval.eval_type(ck, sb, owner, scope)?))
+}
+
+fn names_local(
+    ck: &mut Checker,
+    root: NodeId,
+    scope: ?temp8i.Scope,
+    stack: &mut List(NodeId),
+    kids: &mut List(NodeId),
+) Abort!bool {
+    oom(stack.push(root))?
+    while true {
+        let cur = stack.pop() ?? break
+        match (ck.ast.get(cur) ?? continue).kind {
+            Kind.Name(n) => {
+                match temp8i.scope_entry(ck, scope, n.ident, n.hygiene)? {
+                    temp8i.Entry.Value(_) => return Ok(true),
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        kids.clear()
+        macros.ast_kids(&ck.ast, cur, kids)?
+        for k in kids.as_slice() { oom(stack.push(k))? }
+    }
+    Ok(false)
+}
+
+fn ct_value(cv: CtVal) Value {
+    match cv {
+        CtVal.V(v) => v,
+        CtVal.Type(t) => Value.Type(t),
+        CtVal.None => Value.Uninit,
+    }
+}
+
+// port: sema.Checker.static_root
+/// The root of a static path: a constant holding a comptime-only value.
+pub fn static_root(ck: &mut Checker, e: NodeId, scope: ?temp8i.Scope) Abort!?StaticVal {
+    let n = match (ck.ast.get(e) ?? return Ok(None)).kind {
+        Kind.Name(n) => n,
+        _ => return Ok(None),
+    }
+    let espan = ck.ast.span(e) ?? return Err(Abort.Internal)
+    match scope {
+        Some(_) => {
+            match temp8i.scope_entry(ck, scope, n.ident, n.hygiene)? {
+                temp8i.Entry.None => {},
+                // TEMP(8j): a local `ConstValue` holding a comptime-only value
+                // (8j's Entry carries no value yet).
+                _ => return Ok(None),
+            }
+        },
+        None => {},
+    }
+    let sym = visibility.lookup_sym(ck, n.ident, None, n.hygiene)?
+    if sym == ids.NONE { return Ok(None) }
+    match (ck.res.sym(sym) ?? return Ok(None)).kind {
+        SymKind.Const(_) => {},
+        _ => return Ok(None),
+    }
+    // TEMP(8i): `sym.struct is None and sym.enum is None` (8i's const fields).
+    let cv = consts.eval_const(ck, sym, espan)?
+    if cv.kind != state.CV_VALUE or
+        cv.ty == ids.NONE or
+        not core.contains_comptime_only(&ck.ts, cv.ty)? {
+        return Ok(None)
+    }
+    Ok(Some(StaticVal { value: ct_value(cv.value), ty: cv.ty, failed: false }))
+}
+
+// port: sema.Checker.static_reflect
+/// A reflection member as a static path step.
+pub fn static_reflect(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    e: NodeId,
+    quiet: bool,
+    precheck: bool,
+) Abort!?StaticVal {
+    let f = match (ck.ast.get(e) ?? return Err(Abort.Internal)).kind {
+        Kind.Field(f) => f,
+        _ => return Err(Abort.Internal),
+    }
+    let espan = ck.ast.span(e) ?? return Err(Abort.Internal)
+    let out = reflect(ck, member, t, None, espan, f.name_span, quiet, precheck, ids.NONE)?
+    match out.status {
+        ReflectStatus.Ok => {
+            if out.ty != ids.NONE {
+                return Ok(Some(StaticVal { value: out.value, ty: out.ty, failed: false }))
+            }
+        },
+        ReflectStatus.Error => {
+            if not quiet {
+                return Ok(Some(StaticVal { value: Value.Uninit, ty: core.ERR, failed: true }))
+            }
+        },
+        ReflectStatus.Unknown => {},
+    }
+    Ok(None)
+}
+
+fn all_digits(s: []u8) bool {
+    if s.len == 0 { return false }
+    for c in s { if c < 48 or c > 57 { return false } }
+    true
+}
+
+// port: sema.Checker.static_field
+/// Field `.name` of a static value (a struct field, a tuple element, a
+/// slice's or array's `len`, a reflection member of a type).
+pub fn static_field(
+    ck: &mut Checker,
+    base: StaticVal,
+    e: NodeId,
+    quiet: bool,
+    precheck: bool,
+) Abort!?StaticVal {
+    let f = match (ck.ast.get(e) ?? return Err(Abort.Internal)).kind {
+        Kind.Field(f) => f,
+        _ => return Err(Abort.Internal),
+    }
+    var nb = List(u8).init(heap.page())
+    let r = oom(nb.extend_from_slice(ck.ast.name(f.name)))
+    let out = match r {
+        Ok(_) => static_field_in(ck, base, e, f, nb.as_slice(), quiet, precheck),
+        Err(x) => Err(x),
+    }
+    nb.deinit()
+    out
+}
+
+fn static_field_in(
+    ck: &mut Checker,
+    base: StaticVal,
+    e: NodeId,
+    f: ast.Field,
+    name: []u8,
+    quiet: bool,
+    precheck: bool,
+) Abort!?StaticVal {
+    let v = base.value
+    let ty = base.ty
+    match v {
+        Value.Type(vt) => {
+            if ty == types.TYPE {
+                if in_names(&rf.MEMBERS, name) and
+                    not eq(name, "has") and
+                    not hides_reflection(ck, vt, name) {
+                    return static_reflect(ck, name, vt, e, quiet, precheck)
+                }
+                return Ok(None)
+            }
+        },
+        _ => {},
+    }
+    match (ck.ts.kind(ty), v) {
+        (Ty.Struct(_), Value.Agg(a)) => {
+            let idx = match ck.ts.field_index(ty, name) {
+                Some(i) => i,
+                None => {
+                    if quiet { return Ok(None) }
+                    say(ck, "no field `")?
+                    say(ck, name)?
+                    say(ck, "` on type `")?
+                    say_ty(ck, ty)?
+                    say(ck, "`")?
+                    let msg = take(ck)?
+                    let label = txt(ck, "unknown field")?
+                    state.error(ck, "N003", msg, Some(f.name_span), label)?
+                    return Ok(Some(StaticVal { value: Value.Uninit, ty: core.ERR, failed: true }))
+                },
+            }
+            if not visibility.field_visible(ck, ty, idx) {
+                if quiet { return Ok(None) }
+                visibility.report_private_field(ck, ty, idx, f.name_span)?
+                return Ok(Some(StaticVal { value: Value.Uninit, ty: core.ERR, failed: true }))
+            }
+            let st = ck.ts.struct_of(ty) ?? return Err(Abort.Internal)
+            let fty = (st.fields.get(idx as usize) ?? return Err(Abort.Internal)).ty
+            return Ok(Some(StaticVal {
+                value: ck.cvals.elem(a, idx as i64),
+                ty: fty,
+                failed: false
+            }))
+        },
+        (Ty.Tuple(el), Value.Agg(a)) => {
+            if all_digits(name) {
+                var i: usize = 0
+                for c in name { i = i *% 10 +% ((c -% 48) as usize) }
+                let elems = ck.ts.elems(el)
+                if name.len < 10 and i < elems.len {
+                    let ety = elems[i]
+                    return Ok(Some(StaticVal {
+                        value: ck.cvals.elem(a, i64.try_from(i) ?? 0),
+                        ty: ety,
+                        failed: false
+                    }))
+                }
+            }
+            return Ok(None)
+        },
+        (Ty.Slice(_), Value.Slice(s)) => {
+            if eq(name, "len") {
+                let n = int_value(ck, s.length as i128)?
+                return Ok(Some(StaticVal { value: n, ty: types.USIZE, failed: false }))
+            }
+        },
+        (Ty.Array(ar), _) => {
+            if eq(name, "len") {
+                let n = int_value(ck, ar.length as i128)?
+                return Ok(Some(StaticVal { value: n, ty: types.USIZE, failed: false }))
+            }
+        },
+        _ => {},
+    }
+    Ok(None)
+}
