@@ -8,6 +8,8 @@
 import ast
 import ast.Kind
 import ast.NodeId
+import ct.eval
+import ct.value.Value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.EMPTY
@@ -22,11 +24,16 @@ import ids.TypeId
 import lexer
 import lexer.TokList
 import macros
+import parser
 import resolve
 import resolve.SymKind
+import sema.body.BodyChecker
+import sema.coerce
+import sema.helpers
 import sema.macro_util
 import sema.state
 import sema.state.Checker
+import sema.state.CtVal
 import std.collections.List
 import std.heap
 import std.mem
@@ -525,4 +532,292 @@ pub fn report_splice_later(ck: &mut Checker, sym: SymId, span: Span) Abort!void 
         "call the macro as `m(..)`, `module.m(..)` or `Type.m(..)`, or call it from comptime code and inspect the code there: `.to_text()`, `.len()`, `.parse(K)` (decisions D-182)",
     )?
     state.error_full(ck, "T015", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))
+}
+
+/// A splice position (charmi0's `pos` strings).
+pub fn pos_kind(pos: []u8) parser.FragKind {
+    if mem.eql(u8, pos, "Stmts") { return parser.FragKind.Stmts }
+    if mem.eql(u8, pos, "Items") { return parser.FragKind.Items }
+    if mem.eql(u8, pos, "Type") { return parser.FragKind.Type }
+    parser.FragKind.Expr
+}
+
+// port-partial: sema.Checker.expand_call (8r in progress: the `macros` phase timing needs the driver's Phases, TEMP(8r))
+/// `expand_macro_call` as the stage `macros` (D-484).
+pub fn expand_call(
+    ck: &mut Checker,
+    call: NodeId,
+    sym: SymId,
+    pos: []u8,
+    owner: TypeId,
+    scope: u32,
+) Abort!?NodeId {
+    expand_macro_call(ck, call, sym, pos, owner, scope)
+}
+
+// port-partial: sema.Checker.expand_macro_call (8r in progress: the caller's local scope is not linked into the expansion's BodyChecker, TEMP(8h) scope arenas)
+/// Expands the macro call `call` in splice position `pos` (D-182): one
+/// top-level evaluation; its result stamped (D-185), parsed for `pos` and
+/// given real spans (D-184).  None after an error (reported).
+@recursive(max_depth = 160)
+pub fn expand_macro_call(
+    ck: &mut Checker,
+    call_n: NodeId,
+    sym: SymId,
+    pos: []u8,
+    owner: TypeId,
+    scope: u32,
+) Abort!?NodeId {
+    let _ = scope
+    let call = match ck.ast.get(call_n) {
+        Some(n) => match n.kind { Kind.Call(c) => c, _ => return Err(Abort.Internal) },
+        None => return Err(Abort.Internal),
+    }
+    let call_span = macros.strip_link(ck.ast.span(call_n) ?? return Err(Abort.Internal))
+    let parent = match expansion(ck, call.expansion) { Some(p) => p, None => ids.NONE }
+    var depth: u32 = 1
+    if parent != ids.NONE {
+        let p = *(ck.expansions.get(parent) ?? return Err(Abort.Internal))
+        let root = *(ck.expansions.get(p.root) ?? return Err(Abort.Internal))
+        if root.stopped { return Ok(None) }
+        depth = p.depth +% 1
+    }
+    if depth > MAX_EXPANSION_DEPTH {
+        report_depth(ck, parent, sym)?
+        return Ok(None)
+    }
+    var caller_hyg: u32 = 0
+    match macro_util.callee_root_name(&ck.ast, call.callee) {
+        Some(rn) => match ck.ast.get(rn) {
+            Some(n) => match n.kind { Kind.Name(x) => { caller_hyg = x.hygiene }, _ => {} },
+            None => {},
+        },
+        None => {},
+    }
+    var cb = List(u8).init(heap.page())
+    let cr = macros.ctx_text(caller_hyg, &mut cb)
+    let caller_ctx = match cr { Ok(_) => ck.ds().text(cb.as_slice()), Err(e) => Err(e) }
+    cb.deinit()
+    let s = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let fs = fn_sym(ck, sym) ?? return Err(Abort.Internal)
+    let id = u32.try_from(ck.expansions.all.len() +% 1) ?? return Err(Abort.Internal)
+    let exp = ck
+        .expansions()
+        .add(
+            id,
+            false,
+            fs.qual_name,
+            true,
+            s.name_span,
+            s.module,
+            call_span,
+            parent,
+            caller_ctx?,
+            EMPTY,
+        )?
+    match ck.expansions().get_mut(exp) { Some(x) => { x.def_owner = fs.owner }, None => {} }
+    if parent == ids.NONE {
+        let q = ck
+            .expansions()
+            .add_quota(macros.quota_state(u64.try_from(eval.DEFAULT_QUOTA) ?? 0))?
+        match ck.expansions().get_mut(exp) { Some(x) => { x.quota = q }, None => {} }
+    }
+    let quota = (ck.expansions.get(exp) ?? return Err(Abort.Internal)).quota
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, owner, 0)
+    let r = expand_in(ck, &mut bc, call_n, sym, pos, exp, quota, call_span, depth)
+    bc.deinit()
+    r
+}
+
+fn expand_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    call_n: NodeId,
+    sym: SymId,
+    pos: []u8,
+    exp: u32,
+    quota: u32,
+    call_span: Span,
+    depth: u32,
+) Abort!?NodeId {
+    bc.v().ct_floor = bc.v.scope
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let h = coerce.operand_value(ck, bc, call_n.i, None)?
+    let q = (fn_sym(ck, sym) ?? return Err(Abort.Internal)).qual_name
+    say(ck, "expanding this call of the macro `")?
+    say_text(ck, q)?
+    say(ck, "`")?
+    let label = take(ck)?
+    oom(ck.expanding().push(exp))?
+    ck.v().quota_state = quota
+    let res = helpers.finish_comptime(ck, h, first, errors_before, call_span, label)
+    ck.v().quota_state = ids.NONE
+    let _ = ck.expanding().pop()
+    let res = res?
+    let root = (ck.expansions.get(exp) ?? return Err(Abort.Internal)).root
+    let qs = *(ck.expansions.quotas.get(quota as usize) ?? return Err(Abort.Internal))
+    if not res.ok {
+        if qs.branches > qs.quota {
+            match ck.expansions().get_mut(root) { Some(x) => { x.stopped = true }, None => {} }
+        }
+        return Ok(None)
+    }
+    let s = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    var toks = ids.NONE
+    match res.value {
+        CtVal.V(Value.Code(o)) => {
+            if o.kind == eval.OPQ_AST {
+                var a = *(ck.code.asts.get(o.i as usize) ?? return Err(Abort.Internal))
+                let kname = macros.ast_kind_name(a.kind)
+                if not macro_util.ast_kind_fits(kname, pos) {
+                    say(ck, "the macro `")?
+                    say_text(ck, q)?
+                    say(ck, "` returns an `Ast(.")?
+                    say(ck, kname)?
+                    say(ck, ")`, which cannot be spliced ")?
+                    say(ck, macro_util.position_text(pos))?
+                    let msg = take(ck)?
+                    say(ck, macro_util.position_kind(pos))?
+                    say(ck, " is expected here")?
+                    let label = take(ck)?
+                    let sec = returns_label(ck, q, res.ty, s.name_span)?
+                    let help = txt(
+                        ck,
+                        "an expression takes an `Ast(.Expr)` or `Ast(.Block)`, a statement also an `Ast(.Stmt)`, a type an `Ast(.Type)`, module level an `Ast(.Item)`; or return `Tokens` (decisions D-182)",
+                    )?
+                    state.error_full(
+                        ck,
+                        "M001",
+                        msg,
+                        Some(call_span),
+                        label,
+                        &[sec],
+                        &NO_NOTES,
+                        Some(help),
+                    )?
+                    return Ok(None)
+                }
+                toks = macros.ast_to_tokens(ck.code(), &mut a)?
+            } else if o.kind == eval.OPQ_TOKENS {
+                toks = o.i
+            }
+        },
+        _ => {},
+    }
+    if toks == ids.NONE {
+        say(ck, "the result of `")?
+        say_text(ck, q)?
+        say(ck, "` is a `")?
+        state.say_ty(ck, res.ty)?
+        say(ck, "` value, not code")?
+        let msg = take(ck)?
+        let label = txt(ck, "expanded here")?
+        let sec = returns_label(ck, q, res.ty, s.name_span)?
+        let help = txt(
+            ck,
+            "a macro returns the built-in `Tokens` or an `Ast(K)` (spec 6.4, decisions D-182)",
+        )?
+        state.error_full(ck, "M001", msg, Some(call_span), label, &[sec], &NO_NOTES, Some(help))?
+        return Ok(None)
+    }
+    let size = macros.tokens_size(ck.code(), toks)?
+    let cost = (u64.try_from(size) ?? 0) *% SPLICE_TOKEN_UNITS +% SPLICE_UNITS
+    ck.expansions().charge(quota, cost)
+    let qs2 = *(ck.expansions.quotas.get(quota as usize) ?? return Err(Abort.Internal))
+    if qs2.branches > qs2.quota {
+        match ck.expansions().get_mut(root) { Some(x) => { x.stopped = true }, None => {} }
+        say(ck, "macro expansion exceeded its eval quota of ")?
+        state.say_u64(ck, qs2.quota)?
+        say(ck, " backward branches and calls")?
+        let msg = take(ck)?
+        let label = txt(ck, "expanding this call ran out of quota")?
+        say(ck, "all nested expansions of a macro call share one quota; this one has expanded ")?
+        state.say_u64(ck, depth as u64)?
+        say(ck, if depth == 1 { " level deep" } else { " levels deep" })?
+        let note = take(ck)?
+        let help = txt(
+            ck,
+            "raise it with `@set_eval_quota(n)` in the macro, or make the macro generate less code (spec 6.4, decisions D-186)",
+        )?
+        let rc = (ck.expansions.get(root) ?? return Err(Abort.Internal)).call
+        state.error_full(ck, "C002", msg, Some(rc), label, &NO_LABELS, &[note], Some(help))?
+        return Ok(None)
+    }
+    let eid = (ck.expansions.get(exp) ?? return Err(Abort.Internal)).id
+    var cb = List(u8).init(heap.page())
+    let cr = macros.ctx_text(eid, &mut cb)
+    let ctx = match cr { Ok(_) => ck.ds().text(cb.as_slice()), Err(e) => Err(e) }
+    cb.deinit()
+    let ctx = ctx?
+    let (ds, tk, code, ar) = ck.code_parts()
+    let stamped = macros.stamp(ds, code, toks, ctx)?
+    let parsed = macros.parse_code(ds, tk, ar, code, stamped, pos_kind(pos), call_span)?
+    match parsed {
+        macros.CodeParsed.Fail(f) => {
+            say(ck, "the code the macro `")?
+            say_text(ck, q)?
+            say(ck, "` returned does not parse as ")?
+            say(ck, macro_util.position_kind(pos))?
+            say(ck, ": ")?
+            say_text(ck, f.message)?
+            let msg = take(ck)?
+            say(ck, "expanded ")?
+            say(ck, macro_util.position_text(pos))?
+            let label = take(ck)?
+            let here = txt(ck, "here")?
+            let help = txt(
+                ck,
+                "the result of a macro is parsed for the position of its call: an expression, statements, items or a type (spec 6.4, decisions D-182)",
+            )?
+            let sec = Label { span: macros.strip_link(f.span), message: here }
+            state.error_full(
+                ck,
+                "M001",
+                msg,
+                Some(call_span),
+                label,
+                &[sec],
+                &NO_NOTES,
+                Some(help),
+            )?
+            Ok(None)
+        },
+        macros.CodeParsed.Ok((node, frag)) => {
+            let (ds2, tk2, code2, ar2, xs2) = ck.remap_parts()
+            var rm = macros.remapper(code2, xs2, frag, exp, true)?
+            let rr = macros.remap_node(ds2, tk2, ar2, code2, xs2, &mut rm, node)
+            rm.deinit()
+            rr?
+            let callee = match ck.ast.get(call_n) {
+                Some(n) => match n.kind {
+                    Kind.Call(c) => c.callee,
+                    _ => return Err(Abort.Internal),
+                },
+                None => return Err(Abort.Internal),
+            }
+            let csp = ck.ast.span(callee) ?? return Err(Abort.Internal)
+            if csp.expansion == ids.NONE {
+                let sig = macro_signature(ck, sym)?
+                var tb = List(u8).init(heap.page())
+                let tr = macros.text_prefix(&ck.ds, &ck.tk, &ck.code, stamped, 400, &mut tb)
+                let tt = match tr { Ok(_) => ck.ds().text(tb.as_slice()), Err(e) => Err(e) }
+                tb.deinit()
+                oom(ck
+                    .expansion_uses()
+                    .push(state.ExpansionUse { span: call_span, def: csp, name: sig, text: tt? }))?
+            }
+            Ok(Some(node))
+        },
+    }
+}
+
+/// The label "`m` returns `T`" at the macro's name.
+fn returns_label(ck: &mut Checker, q: Text, ty: TypeId, at: Span) Abort!Label {
+    say(ck, "`")?
+    say_text(ck, q)?
+    say(ck, "` returns `")?
+    state.say_ty(ck, ty)?
+    say(ck, "`")?
+    Ok(Label { span: at, message: take(ck)? })
 }
