@@ -1,0 +1,271 @@
+// sema/ct_misc: sema's module-level comptime helpers (phase 8q item 4;
+// charmi0 sema.py `ct_pattern_bindings`, `comptime_args_help`,
+// `bare_comptime_scalar`, `comptime_param_problem`).
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import diagnostics.Abort
+import diagnostics.Span
+import ids.TypeId
+import std.collections.List
+import std.collections.Set
+import std.mem
+import types
+import types.Ty
+import types.Types
+
+fn unparen(a: &Ast, e: NodeId) NodeId {
+    var cur = e
+    loop {
+        let n = a.get(cur) ?? return cur
+        match n.kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn put_n(out: &mut List(u8), n: usize) Abort!void {
+    types.put_bound(out, types.Bound { neg: false, mag: n as u128 })
+}
+
+// port-partial: sema.ct_pattern_bindings (complete; slice 8q not done)
+/// The names a `comptime for` pattern binds, with their types (D-161).
+@recursive(max_depth = 4096)
+pub fn ct_pattern_bindings(
+    a: &Ast,
+    ts: &Types,
+    p: NodeId,
+    ty: TypeId,
+    out: &mut List((Span, TypeId)),
+) Abort!void {
+    let n = a.get(p) ?? return Ok({})
+    match n.kind {
+        Kind.BindPat(b) => {
+            if not mem.eql(u8, a.names.get(b.name), "_") {
+                match out.push((n.span, ty)) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+            }
+        },
+        Kind.TuplePat(tp) => match ts.kind(ty) {
+            Ty.Tuple(e) => {
+                let elems = a.list(tp.elems)
+                var i: u32 = 0
+                while (i as usize) < elems.len and i < e.len {
+                    let sub = *(elems.get(i as usize) ?? break)
+                    ct_pattern_bindings(a, ts, sub, ts.elem(e, i), out)?
+                    i = i +% 1
+                }
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    Ok({})
+}
+
+fn param_of(a: &Ast, id: NodeId) ?ast.Param {
+    let n = a.get(id)?
+    match n.kind {
+        Kind.Param(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn name_ident(a: &Ast, e: NodeId) ?ast.Sym {
+    let n = a.get(unparen(a, e))?
+    match n.kind {
+        Kind.Name(nm) => Some(nm.ident),
+        _ => None,
+    }
+}
+
+// port-partial: sema.comptime_args_help (complete; slice 8q not done)
+/// The help of a T002 for a call of a fn with parameters `params` that
+/// leaves out exactly its comptime parameters (after `skip` receiver
+/// ones), into `out`; false when there is none (D-147, D-347, D-349, D-351).
+pub fn comptime_args_help(
+    a: &Ast,
+    params: []NodeId,
+    skip: usize,
+    given: usize,
+    out: &mut List(u8),
+) Abort!bool {
+    var names = List(u8).init(out.alloc)
+    errdefer names.deinit()
+    var places = List(u8).init(out.alloc)
+    errdefer places.deinit()
+    var count: usize = 0
+    var i = skip
+    while i < params.len {
+        let p = param_of(a, *(params.get(i) ?? break)) ?? return Err(Abort.Internal)
+        if p.is_comptime {
+            if count > 0 {
+                put(&mut names, ", ")?
+                put(&mut places, ", ")?
+            }
+            put(&mut names, "`")?
+            put(&mut names, a.names.get(p.name))?
+            put(&mut names, "`")?
+            put_n(&mut places, i -% skip +% 1)?
+            count = count +% 1
+        }
+        i = i +% 1
+    }
+    if count == 0 or given +% count != params.len -% skip {
+        names.deinit()
+        places.deinit()
+        return Ok(false)
+    }
+    var closure = false
+    i = skip
+    while i < params.len and not closure {
+        let p = param_of(a, *(params.get(i) ?? break)) ?? return Err(Abort.Internal)
+        let is_type = match name_ident(a, p.ty) {
+            Some(s) => mem.eql(u8, a.names.get(s), "type"),
+            None => false,
+        }
+        if p.is_comptime and is_type {
+            var j = i +% 1
+            while j < params.len {
+                let q = param_of(a, *(params.get(j) ?? break)) ?? return Err(Abort.Internal)
+                let same = match name_ident(a, q.ty) {
+                    Some(s) => mem.eql(u8, a.names.get(s), a.names.get(p.name)),
+                    None => false,
+                }
+                if not q.is_comptime and same {
+                    closure = true
+                    break
+                }
+                j = j +% 1
+            }
+        }
+        i = i +% 1
+    }
+    if count == 1 {
+        put(out, "the comptime parameter ")?
+        put(out, names.as_slice())?
+        put(out, " is never inferred: pass it as argument ")?
+    } else {
+        put(out, "the comptime parameters ")?
+        put(out, names.as_slice())?
+        put(out, " are never inferred: pass them as arguments ")?
+    }
+    put(out, places.as_slice())?
+    names.deinit()
+    places.deinit()
+    if closure {
+        put(
+            out,
+            " (a comptime type parameter that is the type of a later parameter may be left out only when that argument is a closure literal, decisions D-351)",
+        )?
+    }
+    Ok(true)
+}
+
+// port-partial: sema.bare_comptime_scalar (complete; slice 8q not done)
+/// `comptime_int` / `comptime_float` themselves (D-003, D-056).
+pub fn bare_comptime_scalar(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.ComptimeInt => true,
+        Ty.ComptimeFloat => true,
+        _ => false,
+    }
+}
+
+pub const PROBLEM_NONE: u8 = 0
+pub const PROBLEM_RAW: u8 = 1
+pub const PROBLEM_MUT: u8 = 2
+pub const PROBLEM_LINEAR: u8 = 3
+pub const PROBLEM_NEVER: u8 = 4
+
+/// The text of a `comptime_param_problem` answer.
+pub fn problem_text(k: u8) []u8 {
+    if k == PROBLEM_RAW { return "a raw pointer" }
+    if k == PROBLEM_MUT { return "a `&mut` reference" }
+    if k == PROBLEM_LINEAR {
+        return "a linear value, a run-time resource that cannot be a comptime value"
+    }
+    if k == PROBLEM_NEVER { return "`never`" }
+    ""
+}
+
+// port-partial: sema.comptime_param_problem (complete; slice 8q not done)
+/// What makes `t` unfit for a comptime parameter (PROBLEM_NONE if nothing;
+/// `problem_text` spells it).
+@recursive(max_depth = 4096)
+pub fn comptime_param_problem(ts: &mut Types, t: TypeId, visiting: &mut Set(TypeId)) Abort!u8 {
+    match ts.kind(t) {
+        Ty.RawPtr(_) => return Ok(PROBLEM_RAW),
+        Ty.Ref(p) => {
+            if p.mut_ { return Ok(PROBLEM_MUT) }
+            return comptime_param_problem(ts, p.to, visiting)
+        },
+        Ty.Array(x) => return comptime_param_problem(ts, x.elem, visiting),
+        Ty.Slice(p) => return comptime_param_problem(ts, p.to, visiting),
+        Ty.Tuple(e) => {
+            var i: u32 = 0
+            while i < e.len {
+                let et = ts.elem(e, i)
+                let why = comptime_param_problem(ts, et, visiting)?
+                if why != PROBLEM_NONE { return Ok(why) }
+                i = i +% 1
+            }
+            return Ok(PROBLEM_NONE)
+        },
+        Ty.Struct(_) => {
+            if visiting.contains(&t) { return Ok(PROBLEM_NONE) }
+            match visiting.insert(t) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            let n = ts.field_count(t)
+            var i: u32 = 0
+            while i < n {
+                let ft = ts.field_ty(t, i)
+                let why = comptime_param_problem(ts, ft, visiting)?
+                if why != PROBLEM_NONE {
+                    if types.is_linear(ts, t)? {
+                        return Ok(PROBLEM_LINEAR)
+                    }
+                    return Ok(why)
+                }
+                i = i +% 1
+            }
+            return Ok(PROBLEM_NONE)
+        },
+        Ty.Enum(_) => {
+            if visiting.contains(&t) { return Ok(PROBLEM_NONE) }
+            match visiting.insert(t) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            let n = types.variant_count(ts, t)
+            var i: u32 = 0
+            while i < n {
+                match types.variant_payload(ts, t, i) {
+                    Some(pt) => {
+                        let why = comptime_param_problem(ts, pt, visiting)?
+                        if why != PROBLEM_NONE { return Ok(why) }
+                    },
+                    None => {},
+                }
+                i = i +% 1
+            }
+            return Ok(PROBLEM_NONE)
+        },
+        Ty.Never => return Ok(PROBLEM_NEVER),
+        _ => return Ok(PROBLEM_NONE),
+    }
+}
