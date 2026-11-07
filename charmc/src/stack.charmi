@@ -1,0 +1,1344 @@
+// stack: P007, the stack bounds (phase 8w; a port of charmi0/callgraph.py
+// 698-1328, whose module docstring and decisions D-130, D-336, D-353,
+// D-391, D-393 state the model).  Runs after codegen's emission, on the
+// frame sizes LLVM reported: those come in through `Frames` only, so a
+// compiler without LLVM can supply fixed or host-`llc` values
+// (docs/checklists/phase8-plan.md "Wasm seed compatibility").
+//
+// Port notes:
+// - charmi0's `dict[int, int]` (`deep`, `deep_next`, `seg`, ...) are
+//   vectors indexed by graph index (-1: absent); its membership-only sets
+//   (`members`, `in_part`, `breakers`, `seen_comps`) are bit vectors.
+// - A `Bound`'s `recursion` lines are a run of `StackBounds.texts` (texts
+//   of the diagnostics' pool).
+// - Byte counts are i128 (charmi0's ints).
+
+import cir
+import cir.Cir
+import cir.FnId
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import std.collections.List
+import std.collections.Map
+import std.mem
+import std.mem.Allocator
+import support.intern.Interner
+import support.intern.Name
+import temp8w_callgraph as cg
+import temp8w_callgraph.CallGraph
+import temp8w_callgraph.Callee
+import temp8w_callgraph.Edge
+
+const NONE: u32 = 0xffff_ffff
+
+// from: callgraph.DEFAULT_EXTERN_STACK
+pub const DEFAULT_EXTERN_STACK: i128 = 65536
+// from: callgraph.FOREIGN_STACK
+pub const FOREIGN_STACK: i128 = 65536
+// from: callgraph.C_ENTRY_FRAME
+pub const C_ENTRY_FRAME: i128 = 512
+// from: callgraph.DEFAULT_MAIN_STACK
+pub const DEFAULT_MAIN_STACK: i128 = 8388608
+// from: callgraph.FRAME_OVERHEAD
+pub const FRAME_OVERHEAD: i128 = 16
+// from: callgraph.LEAF_RESERVE
+pub const LEAF_RESERVE: i128 = 4096
+// from: callgraph.FIBER_SWITCH_FRAME
+pub const FIBER_SWITCH_FRAME: i128 = 256
+// from: callgraph.MAX_PATH_STEPS
+pub const MAX_PATH_STEPS: u32 = 16
+// from: callgraph.PATH_TAIL_STEPS
+pub const PATH_TAIL_STEPS: u32 = 3
+// from: callgraph.FIBER_RESERVE
+pub const FIBER_RESERVE: i128 = 16384
+// from: callgraph.FIBER_ENTRY_FRAME
+pub const FIBER_ENTRY_FRAME: i128 = 256
+// from: callgraph.THREAD_ENTRY_FRAME
+pub const THREAD_ENTRY_FRAME: i128 = 1024
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame sizes: the one input from the back end
+
+/// The frame sizes LLVM reported, by symbol (charmi0's `dict[str, int]`),
+/// largest per name.
+pub const Frames = linear struct {
+    names: Interner,
+    sizes: List(i128),
+}
+
+pub fn frames_init(alloc: Allocator) Frames {
+    Frames { names: Interner.init(alloc), sizes: List(i128).init(alloc) }
+}
+
+pub fn frames_free(f: Frames) void {
+    let Frames { names, sizes } = f
+    names.deinit()
+    sizes.deinit()
+}
+
+/// Records a frame of `size` bytes for `sym` (the largest one wins).
+pub fn frames_add(f: &mut Frames, sym: []u8, size: i128) Abort!void {
+    let n = match f.names.intern(sym) {
+        Ok(n) => n,
+        Err(_) => return Err(Abort.Internal),
+    }
+    while f.sizes.len() <= n.id as usize { oom(f.sizes.push(-1))? }
+    let p = f.sizes.get_mut(n.id as usize) ?? return Err(Abort.Internal)
+    if size > *p { *p = size }
+    Ok({})
+}
+
+/// The number of symbols.
+pub fn frames_count(f: &Frames) u32 { f.sizes.len().truncate(u32) }
+
+// ---------------------------------------------------------------------------
+// P007
+
+fn get_i(xs: &List(i128), i: u32) i128 { *(xs.get(i as usize) ?? return 0) }
+
+fn set_i(xs: &mut List(i128), i: u32, v: i128) Abort!void {
+    let p = xs.get_mut(i as usize) ?? return Err(Abort.Internal)
+    *p = v
+    Ok({})
+}
+
+fn get_b(xs: &List(bool), i: u32) bool { *(xs.get(i as usize) ?? return false) }
+
+fn set_b(xs: &mut List(bool), i: u32, v: bool) Abort!void {
+    let p = xs.get_mut(i as usize) ?? return Err(Abort.Internal)
+    *p = v
+    Ok({})
+}
+
+fn fill_i(xs: &mut List(i128), n: u32, v: i128) Abort!void {
+    xs.clear()
+    var i: u32 = 0
+    while i < n {
+        oom(xs.push(v))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn fill_b(xs: &mut List(bool), n: u32) Abort!void {
+    xs.clear()
+    var i: u32 = 0
+    while i < n {
+        oom(xs.push(false))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn func_of(c: &Cir, g: &CallGraph, i: u32) Abort!cir.Function {
+    Ok(*(c.func(cg.fn_of(g, i)) ?? return Err(Abort.Internal)))
+}
+
+// port-partial: callgraph.frame_table (8w in progress)
+/// Each function's frame as LLVM reported it (0 when it reported none).
+/// A symbol LLVM made from one of ours (`charmi.f.specialized.1`) counts
+/// for the function whose symbol plus `.` is its longest prefix.
+pub fn frame_table(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    frames: &Frames,
+    out: &mut List(i128),
+) Abort!void {
+    let n = cg.count(g)
+    fill_i(out, n, 0)?
+    var by_symbol = Interner.init(alloc)
+    errdefer by_symbol.deinit()
+    var idx = Map(u32, u32).init(alloc)
+    errdefer idx.deinit()
+    var i: u32 = 0
+    while i < n {
+        let f = func_of(c, g, i)?
+        let nm = match by_symbol.intern(c.bytes(f.symbol)) {
+            Ok(x) => x,
+            Err(_) => return Err(Abort.Internal),
+        }
+        match idx.insert(nm.id, i) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        i = i +% 1
+    }
+    var s: u32 = 0
+    while s < frames_count(frames) {
+        let size = get_i(&frames.sizes, s)
+        let sym = frames.names.text(Name { id: s })
+        var j: i64 = lookup(&by_symbol, &idx, sym)
+        if j < 0 {
+            var cut = sym.len
+            while j < 0 and cut > 0 {
+                // sym.rfind(".", 0, cut)
+                var k = cut
+                var found = false
+                while k > 0 {
+                    k = k -% 1
+                    if *(sym.get(k) ?? return Err(Abort.Internal)) == 46 {
+                        found = true
+                        break
+                    }
+                }
+                if not found or k == 0 { break }
+                cut = k
+                j = lookup(&by_symbol, &idx, sym.slice(0, cut) ?? return Err(Abort.Internal))
+            }
+        }
+        if j >= 0 {
+            let jj = j.truncate(u32)
+            if size > get_i(out, jj) { set_i(out, jj, size)? }
+        }
+        s = s +% 1
+    }
+    by_symbol.deinit()
+    idx.deinit()
+    Ok({})
+}
+
+fn lookup(names: &Interner, idx: &Map(u32, u32), sym: []u8) i64 {
+    match names.find(sym) {
+        Some(nm) => match idx.get(&nm.id) {
+            Some(i) => *i as i64,
+            None => -1,
+        },
+        None => -1,
+    }
+}
+
+// port-partial: callgraph.extern_stack (8w in progress)
+pub fn extern_stack(c: &Cir, e: u32) i128 {
+    let x = c.extern_fn(e) ?? return DEFAULT_EXTERN_STACK
+    if x.stack_hint >= 0 { return x.stack_hint as i128 }
+    DEFAULT_EXTERN_STACK
+}
+
+// port-partial: callgraph.Bound (8w in progress)
+/// The deepest stack below (and including) a function: `total` bytes;
+/// `exit` the edge out of its component the path takes (NONE: the path
+/// ends there); `rec_start` / `rec_len` the component's description (a
+/// run of `StackBounds.texts`) when it recurses.
+pub const Bound = struct {
+    pub total: i128,
+    pub exit_from: i64,
+    pub exit: u32,
+    pub rec_start: u32,
+    pub rec_len: u32,
+}
+
+// port-partial: callgraph.Bound.__init__ (8w in progress)
+pub fn new_bound() Bound { Bound { total: 0, exit_from: -1, exit: NONE, rec_start: 0, rec_len: 0 } }
+
+// port-partial: callgraph.StackBounds (8w in progress)
+/// `bounds[i]` for every function of the graph.
+pub const StackBounds = linear struct {
+    pub frames: List(i128),
+    pub bounds: List(Bound),
+    pub comp_of: List(i64),
+    pub texts: List(Text),
+}
+
+// port-partial: callgraph.StackBounds.__init__ (8w in progress)
+pub fn new_stack_bounds(alloc: Allocator) StackBounds {
+    StackBounds {
+        frames: List(i128).init(alloc),
+        bounds: List(Bound).init(alloc),
+        comp_of: List(i64).init(alloc),
+        texts: List(Text).init(alloc),
+    }
+}
+
+pub fn sb_free(sb: StackBounds) void {
+    let StackBounds { frames, bounds, comp_of, texts } = sb
+    frames.deinit()
+    bounds.deinit()
+    comp_of.deinit()
+    texts.deinit()
+}
+
+// port-partial: callgraph.StackBounds.frame (8w in progress)
+pub fn frame(sb: &StackBounds, g: &CallGraph, i: u32) i128 {
+    let f = get_i(&sb.frames, i)
+    if cg.switches(g, i) { return f +% FRAME_OVERHEAD +% FIBER_SWITCH_FRAME }
+    f +% FRAME_OVERHEAD
+}
+
+fn bound(sb: &StackBounds, i: u32) Bound { *(sb.bounds.get(i as usize) ?? return new_bound()) }
+
+fn bound_mut(sb: &mut StackBounds, i: u32) Abort!&mut Bound {
+    Ok(sb.bounds.get_mut(i as usize) ?? return Err(Abort.Internal))
+}
+
+fn comp_of(sb: &StackBounds, i: u32) i64 { *(sb.comp_of.get(i as usize) ?? return -1) }
+
+fn succ_of(alloc: Allocator, g: &CallGraph, succ: &mut cg.Adj) Abort!void {
+    var row = List(u32).init(alloc)
+    errdefer row.deinit()
+    var i: u32 = 0
+    while i < cg.count(g) {
+        cg.callees(g, i, &mut row)?
+        cg.adj_row(succ)?
+        for x in row.as_slice() { cg.adj_push(succ, x)? }
+        i = i +% 1
+    }
+    cg.adj_end(succ)?
+    row.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.compute_bounds (8w in progress)
+/// `extern_extra`: added to every extern call (D-336: the deepest C entry,
+/// which C code may call back while the extern runs).
+pub fn compute_bounds(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    sb: &mut StackBounds,
+    extern_extra: i128,
+    ds: &mut Diagnostics,
+) Abort!void {
+    let n = cg.count(g)
+    sb.bounds.clear()
+    sb.comp_of.clear()
+    var succ = cg.adj(alloc)
+    errdefer cg.adj_free(succ)
+    succ_of(alloc, g, &mut succ)?
+    var i: u32 = 0
+    while i < n {
+        oom(sb.bounds.push(new_bound()))?
+        oom(sb.comp_of.push(-1))?
+        i = i +% 1
+    }
+    var comps = cg.adj(alloc)
+    errdefer cg.adj_free(comps)
+    cg.sccs(alloc, &succ, &mut comps)?
+    var ci: u32 = 0
+    while ci < cg.adj_rows(&comps) {
+        let comp = cg.adj_of(&comps, ci)
+        for v in comp {
+            let p = sb.comp_of.get_mut(v as usize) ?? return Err(Abort.Internal)
+            *p = ci as i64
+        }
+        var best: i128 = 0
+        var best_from: i64 = -1
+        var best_edge: u32 = NONE
+        for v in comp {
+            let (a, b) = cg.edge_range(g, v)
+            var k = a
+            while k < b {
+                let e = cg.edge(g, k) ?? return Err(Abort.Internal)
+                var cost: i128 = 0
+                var skip = false
+                match e.callee {
+                    Callee.Extern(x) => { cost = extern_stack(c, x) +% extern_extra },
+                    Callee.Fn(j) => {
+                        if comp_of(sb, j) == ci as i64 {
+                            skip = true
+                        } else {
+                            cost = bound(sb, j).total
+                        }
+                    },
+                }
+                if not skip and (cost > best or best_edge == NONE) {
+                    best = cost
+                    best_from = v as i64
+                    best_edge = k
+                }
+                k = k +% 1
+            }
+        }
+        if not cg.is_cyclic(comp, &succ) {
+            let v0 = *(comp.get(0) ?? return Err(Abort.Internal))
+            let fr = frame(sb, g, v0)
+            let bd = bound_mut(sb, v0)?
+            bd.total = fr +% best
+            bd.exit_from = best_from
+            bd.exit = best_edge
+        } else {
+            var members = List(u32).init(alloc)
+            errdefer members.deinit()
+            oom(members.extend_from_slice(comp))?
+            recursion_bounds(alloc, c, g, sb, members.as_slice(), best, best_from, best_edge, ds)?
+            members.deinit()
+        }
+        ci = ci +% 1
+    }
+    cg.adj_free(comps)
+    cg.adj_free(succ)
+    Ok({})
+}
+
+// port-partial: callgraph.recursion_bounds (8w in progress)
+/// The bounds of the functions of a component that recurses (callgraph.py's
+/// docstring, D-130): a piece among the uncounted functions (`deep`), then
+/// at most `max_depth` pieces per `@recursive` function plus one rejected
+/// activation, then the deepest call out of the component on top.
+pub fn recursion_bounds(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    sb: &mut StackBounds,
+    comp: []u32,
+    exit_total: i128,
+    exit_from: i64,
+    exit_edge: u32,
+    ds: &mut Diagnostics,
+) Abort!void {
+    let n = cg.count(g)
+    var counted = List(u32).init(alloc)
+    errdefer counted.deinit()
+    var rest = List(u32).init(alloc)
+    errdefer rest.deinit()
+    for v in comp {
+        if func_of(c, g, v)?.max_depth > 0 { oom(counted.push(v))? } else { oom(rest.push(v))? }
+    }
+    var deep = List(i128).init(alloc)
+    errdefer deep.deinit()
+    var deep_next = List(i128).init(alloc)
+    errdefer deep_next.deinit()
+    var lines = List(Text).init(alloc)
+    errdefer lines.deinit()
+    fill_i(&mut deep, n, -1)?
+    fill_i(&mut deep_next, n, -1)?
+    rest_depths(alloc, c, g, sb, comp, rest.as_slice(), &mut deep, &mut deep_next, &mut lines, ds)?
+    var total_w: i128 = 0
+    var reject: i128 = 0
+    var head_lines = List(Text).init(alloc)
+    errdefer head_lines.deinit()
+    var rc = List(u32).init(alloc)
+    errdefer rc.deinit()
+    for b in counted.as_slice() {
+        let f = func_of(c, g, b)?
+        var best: i128 = 0
+        var nxt: i64 = -1
+        rest_callees(g, b, &deep, &mut rc)?
+        for w in rc.as_slice() {
+            if get_i(&deep, w) > best {
+                best = get_i(&deep, w)
+                nxt = w as i64
+            }
+        }
+        let fb = frame(sb, g, b)
+        let piece = fb +% best
+        total_w = total_w +% (f.max_depth as i128) *% piece
+        if fb > reject { reject = fb }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(c.bytes(f.name))?
+        ds.push("` is `@recursive(max_depth = ")?
+        ds.push_u64(f.max_depth)?
+        ds.push(")`: up to ")?
+        ds.push_u64(f.max_depth)?
+        ds.push(" activations of at most ")?
+        cg.fmt_bytes(ds, piece)?
+        ds.push(" each (`")?
+        ds.push(c.bytes(f.name))?
+        ds.push("`")?
+        if nxt >= 0 {
+            ds.push(" -> ")?
+            describe_piece(c, g, nxt, &deep_next, ds)?
+        }
+        ds.push("), plus one call its prologue rejects (")?
+        cg.fmt_bytes(ds, fb)?
+        ds.push(")")?
+        oom(head_lines.push(ds.since(m)))?
+    }
+    var top = exit_total
+    var ends_rejected = false
+    if reject > exit_total {
+        top = reject
+        ends_rejected = true
+    }
+    for v in comp {
+        let pre0 = get_i(&deep, v)
+        let pre: i128 = if pre0 < 0 { 0 } else { pre0 }
+        let start = sb.texts.len().truncate(u32)
+        if pre > 0 and counted.len() > 0 {
+            let f = func_of(c, g, v)?
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(c.bytes(f.name))?
+            ds.push("` before the recursion: ")?
+            cg.fmt_bytes(ds, pre)?
+            ds.push(" (")?
+            describe_piece(c, g, v as i64, &deep_next, ds)?
+            ds.push(")")?
+            oom(sb.texts.push(ds.since(m)))?
+        }
+        for t in head_lines.as_slice() { oom(sb.texts.push(t))? }
+        for t in lines.as_slice() { oom(sb.texts.push(t))? }
+        let end = sb.texts.len().truncate(u32)
+        let bd = bound_mut(sb, v)?
+        bd.total = pre +% total_w +% top
+        if not ends_rejected {
+            bd.exit_from = exit_from
+            bd.exit = exit_edge
+        }
+        bd.rec_start = start
+        bd.rec_len = end -% start
+    }
+    counted.deinit()
+    rest.deinit()
+    deep.deinit()
+    deep_next.deinit()
+    lines.deinit()
+    head_lines.deinit()
+    rc.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.rest_callees (8w in progress)
+/// The callees of `v` among the component's uncounted functions (those
+/// `deep` has), without repeats.
+pub fn rest_callees(g: &CallGraph, v: u32, deep: &List(i128), out: &mut List(u32)) Abort!void {
+    out.clear()
+    let (a, b) = cg.edge_range(g, v)
+    var k = a
+    while k < b {
+        let e = cg.edge(g, k) ?? return Err(Abort.Internal)
+        match e.callee {
+            Callee.Fn(j) => {
+                if get_i(deep, j) >= 0 and not contains(out.as_slice(), j) { oom(out.push(j))? }
+            },
+            Callee.Extern(_) => {},
+        }
+        k = k +% 1
+    }
+    Ok({})
+}
+
+fn contains(xs: []u32, x: u32) bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+// port-partial: callgraph.rest_depths (8w in progress)
+/// `deep[v]` for each uncounted function `v` of the component (the next
+/// function on its deepest path: `deep_next`), over the condensation of
+/// the subgraph of uncounted functions; appends the notes describing its
+/// unsafe recursion to `lines`.
+pub fn rest_depths(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    sb: &StackBounds,
+    comp: []u32,
+    rest: []u32,
+    deep: &mut List(i128),
+    deep_next: &mut List(i128),
+    lines: &mut List(Text),
+    ds: &mut Diagnostics,
+) Abort!void {
+    let n = cg.count(g)
+    var local = List(i128).init(alloc)
+    errdefer local.deinit()
+    fill_i(&mut local, n, -1)?
+    var k: u32 = 0
+    for v in rest {
+        set_i(&mut local, v, k as i128)?
+        k = k +% 1
+    }
+    var succ = cg.adj(alloc)
+    errdefer cg.adj_free(succ)
+    var row = List(u32).init(alloc)
+    errdefer row.deinit()
+    for v in rest {
+        row.clear()
+        let (a, b) = cg.edge_range(g, v)
+        var q = a
+        while q < b {
+            let e = cg.edge(g, q) ?? return Err(Abort.Internal)
+            match e.callee {
+                Callee.Fn(j) => {
+                    let lj = get_i(&local, j)
+                    if lj >= 0 and not contains(row.as_slice(), lj.truncate(u32)) {
+                        oom(row.push(lj.truncate(u32)))?
+                    }
+                },
+                Callee.Extern(_) => {},
+            }
+            q = q +% 1
+        }
+        cg.adj_row(&mut succ)?
+        for x in row.as_slice() { cg.adj_push(&mut succ, x)? }
+    }
+    cg.adj_end(&mut succ)?
+    var members = List(bool).init(alloc)
+    errdefer members.deinit()
+    fill_b(&mut members, n)?
+    var part = List(u32).init(alloc)
+    errdefer part.deinit()
+    var comps = cg.adj(alloc)
+    errdefer cg.adj_free(comps)
+    cg.sccs(alloc, &succ, &mut comps)?
+    var si: u32 = 0
+    while si < cg.adj_rows(&comps) {
+        let sub = cg.adj_of(&comps, si)
+        si = si +% 1
+        part.clear()
+        for x in sub {
+            let v = *(rest.get(x as usize) ?? return Err(Abort.Internal))
+            set_b(&mut members, v, true)?
+            oom(part.push(v))?
+        }
+        // The deepest continuation out of this part (computed already:
+        // reverse topological order).
+        var out_best: i128 = 0
+        var out_next: i128 = -1
+        for x in sub {
+            for y in cg.adj_of(&succ, x) {
+                let w = *(rest.get(y as usize) ?? return Err(Abort.Internal))
+                if not get_b(&members, w) and get_i(deep, w) > out_best {
+                    out_best = get_i(deep, w)
+                    out_next = w as i128
+                }
+            }
+        }
+        if not cg.is_cyclic(sub, &succ) {
+            let x0 = *(sub.get(0) ?? return Err(Abort.Internal))
+            let v = *(rest.get(x0 as usize) ?? return Err(Abort.Internal))
+            set_i(deep, v, frame(sb, g, v) +% out_best)?
+            set_i(deep_next, v, out_next)?
+        } else {
+            part.sort_unstable()
+            unchecked_depths(
+                alloc,
+                c,
+                g,
+                sb,
+                part.as_slice(),
+                out_best,
+                out_next,
+                deep,
+                deep_next,
+                lines,
+                ds,
+            )?
+        }
+        for v in part.as_slice() { set_b(&mut members, v, false)? }
+    }
+    let _ = comp
+    cg.adj_free(comps)
+    cg.adj_free(succ)
+    local.deinit()
+    row.deinit()
+    members.deinit()
+    part.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.unchecked_depths (8w in progress)
+/// `deep` for the functions of `part`, a strongly connected group of
+/// uncounted functions whose cycles all pass through an `unsafe fn` or a
+/// call in an `unsafe` block: pieces start at those breakers; each
+/// breaker's piece counts once (spec 7.1), then `out_best`.
+pub fn unchecked_depths(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    sb: &StackBounds,
+    part: []u32,
+    out_best: i128,
+    out_next: i128,
+    deep: &mut List(i128),
+    deep_next: &mut List(i128),
+    lines: &mut List(Text),
+    ds: &mut Diagnostics,
+) Abort!void {
+    let n = cg.count(g)
+    var in_part = List(bool).init(alloc)
+    errdefer in_part.deinit()
+    fill_b(&mut in_part, n)?
+    for v in part { set_b(&mut in_part, v, true)? }
+    var breakers = List(bool).init(alloc)
+    errdefer breakers.deinit()
+    fill_b(&mut breakers, n)?
+    for v in part {
+        if func_of(c, g, v)?.is_unsafe { set_b(&mut breakers, v, true)? }
+    }
+    for v in part {
+        let (a, b) = cg.edge_range(g, v)
+        var q = a
+        while q < b {
+            let e = cg.edge(g, q) ?? return Err(Abort.Internal)
+            match e.callee {
+                Callee.Fn(j) => if e.has_unsafe and get_b(&in_part, j) {
+                    set_b(&mut breakers, j, true)?
+                },
+                Callee.Extern(_) => {},
+            }
+            q = q +% 1
+        }
+    }
+    // inner[v] by the position of v in `part`.
+    var pos = List(i128).init(alloc)
+    errdefer pos.deinit()
+    fill_i(&mut pos, n, -1)?
+    var inner = cg.adj(alloc)
+    errdefer cg.adj_free(inner)
+    var row = List(u32).init(alloc)
+    errdefer row.deinit()
+    var pk: u32 = 0
+    for v in part {
+        set_i(&mut pos, v, pk as i128)?
+        pk = pk +% 1
+        row.clear()
+        let (a, b) = cg.edge_range(g, v)
+        var q = a
+        while q < b {
+            let e = cg.edge(g, q) ?? return Err(Abort.Internal)
+            match e.callee {
+                Callee.Fn(j) => {
+                    if get_b(&in_part, j) and
+                        not get_b(&breakers, j) and
+                        not contains(row.as_slice(), j) {
+                        oom(row.push(j))?
+                    }
+                },
+                Callee.Extern(_) => {},
+            }
+            q = q +% 1
+        }
+        cg.adj_row(&mut inner)?
+        for x in row.as_slice() { cg.adj_push(&mut inner, x)? }
+    }
+    cg.adj_end(&mut inner)?
+    // seg[v]: the deepest piece from v through non-breakers, by an
+    // iterative depth-first search (the inner graph is acyclic: P006).
+    var seg = List(i128).init(alloc)
+    errdefer seg.deinit()
+    fill_i(&mut seg, n, 0)?
+    var seg_next = List(i128).init(alloc)
+    errdefer seg_next.deinit()
+    fill_i(&mut seg_next, n, -1)?
+    var state = List(i128).init(alloc)  // 1: on the path, 2: done
+    errdefer state.deinit()
+    fill_i(&mut state, n, 0)?
+    var work = List((u32, u32)).init(alloc)
+    errdefer work.deinit()
+    for root in part {
+        if get_i(&state, root) != 0 { continue }
+        work.clear()
+        oom(work.push((root, 0)))?
+        set_i(&mut state, root, 1)?
+        while work.len() > 0 {
+            let (v, k) = *(work.last() ?? return Err(Abort.Internal))
+            let pv = get_i(&pos, v).truncate(u32)
+            let iv = cg.adj_of(&inner, pv)
+            if (k as usize) < iv.len {
+                let w = *(iv.get(k as usize) ?? return Err(Abort.Internal))
+                let wl = work.len() -% 1
+                let top = work.get_mut(wl) ?? return Err(Abort.Internal)
+                top.1 = k +% 1
+                let st = get_i(&state, w)
+                // "recursion without a breaker in the stack bound (P006 missed it)"
+                if st == 1 { return Err(Abort.Internal) }
+                if st == 0 {
+                    set_i(&mut state, w, 1)?
+                    oom(work.push((w, 0)))?
+                }
+                continue
+            }
+            let _ = work.pop()
+            set_i(&mut state, v, 2)?
+            var best: i128 = 0
+            var nxt: i128 = -1
+            for w in iv {
+                if get_i(&seg, w) > best {
+                    best = get_i(&seg, w)
+                    nxt = w as i128
+                }
+            }
+            set_i(&mut seg, v, frame(sb, g, v) +% best)?
+            set_i(&mut seg_next, v, nxt)?
+        }
+    }
+    var once: i128 = 0
+    var b: u32 = 0
+    while b < n {
+        if get_b(&breakers, b) {
+            let f = func_of(c, g, b)?
+            once = once +% get_i(&seg, b)
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(c.bytes(f.name))?
+            ds.push("` recurses as ")?
+            ds.push(if f.is_unsafe { "an `unsafe fn`" } else { "called in an `unsafe` block" })?
+            ds.push(", counted once (")?
+            cg.fmt_bytes(ds, get_i(&seg, b))?
+            ds.push(": ")?
+            describe_piece(c, g, b as i64, &seg_next, ds)?
+            ds.push("); the depth of unsafe recursion is not checked (spec 7.1)")?
+            oom(lines.push(ds.since(m)))?
+        }
+        b = b +% 1
+    }
+    for v in part {
+        var pre: i128 = 0
+        if not get_b(&breakers, v) { pre = get_i(&seg, v) }
+        set_i(deep, v, pre +% once +% out_best)?
+        var nxt = get_i(&seg_next, v)
+        if nxt < 0 { nxt = out_next }
+        set_i(deep_next, v, nxt)?
+    }
+    in_part.deinit()
+    breakers.deinit()
+    pos.deinit()
+    cg.adj_free(inner)
+    row.deinit()
+    seg.deinit()
+    seg_next.deinit()
+    state.deinit()
+    work.deinit()
+    Ok({})
+}
+
+// port-partial: callgraph.describe_piece (8w in progress)
+/// `` `a` -> `b` -> ... `` along `seg_next` from `v` (at most 8 names).
+pub fn describe_piece(
+    c: &Cir,
+    g: &CallGraph,
+    v0: i64,
+    seg_next: &List(i128),
+    ds: &mut Diagnostics,
+) Abort!void {
+    var v = v0
+    var k: u32 = 0
+    while v >= 0 and k < 8 {
+        if k > 0 { ds.push(" -> ")? }
+        let f = func_of(c, g, v.truncate(u32))?
+        ds.push("`")?
+        ds.push(c.bytes(f.name))?
+        ds.push("`")?
+        k = k +% 1
+        v = match seg_next.get(v.truncate(usize)) {
+            Some(x) => (*x).truncate(i64),
+            None => -1,
+        }
+    }
+    if v >= 0 { ds.push(" -> ...")? }
+    Ok({})
+}
+
+// port-partial: callgraph.c_entry_extra (8w in progress)
+/// The stack a C callback may add below an extern call (D-336): the
+/// deepest bound of the program's C entries plus the entry's wrapper
+/// frame; 0 without C entries.
+pub fn c_entry_extra(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    table: []i128,
+    ds: &mut Diagnostics,
+) Abort!i128 {
+    var entries = List(u32).init(alloc)
+    errdefer entries.deinit()
+    var i: u32 = 0
+    while i < cg.count(g) {
+        let f = func_of(c, g, i)?
+        if f.c_abi and not f.thread_start { oom(entries.push(i))? }
+        i = i +% 1
+    }
+    if entries.len() == 0 {
+        entries.deinit()
+        return Ok(0)
+    }
+    var sb = new_stack_bounds(alloc)
+    errdefer sb_free(sb)
+    oom(sb.frames.extend_from_slice(table))?
+    compute_bounds(alloc, c, g, &mut sb, 0, ds)?
+    var best: i128 = 0
+    for e in entries.as_slice() {
+        if bound(&sb, e).total > best { best = bound(&sb, e).total }
+    }
+    sb_free(sb)
+    entries.deinit()
+    Ok(best +% C_ENTRY_FRAME)
+}
+
+// port-partial: callgraph.is_packet_run (8w in progress)
+/// std.thread's `Packet(F).run` (D-353).
+pub fn is_packet_run(c: &Cir, f: &cir.Function) bool {
+    let n = c.bytes(f.name)
+    mem.starts_with(u8, n, "std.thread.Packet(") and mem.ends_with(u8, n, ".run")
+}
+
+// port-partial: callgraph.thread_body_frames (8w in progress)
+/// The frames below a thread's closure `entry` on its thread (D-353): the
+/// largest trampoline frame plus the largest `Packet(F).run` frame
+/// calling the closure.
+pub fn thread_body_frames(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    table: []i128,
+    entry: u32,
+) Abort!i128 {
+    var tramp: i128 = 0
+    var run: i128 = 0
+    var cl = List(u32).init(alloc)
+    errdefer cl.deinit()
+    var i: u32 = 0
+    while i < cg.count(g) {
+        let f = func_of(c, g, i)?
+        let ti = *(table.get(i as usize) ?? return Err(Abort.Internal))
+        if f.thread_start and ti > tramp { tramp = ti }
+        if is_packet_run(c, &f) and ti > run {
+            cg.callees(g, i, &mut cl)?
+            if contains(cl.as_slice(), entry) { run = ti }
+        }
+        i = i +% 1
+    }
+    cl.deinit()
+    Ok(tramp +% run)
+}
+
+// port-partial: callgraph.fiber_runs (8w in progress)
+/// std.fiber's `Packet(F).run` functions that call the fiber closure
+/// `entry` (D-393).
+pub fn fiber_runs(
+    c: &Cir,
+    g: &CallGraph,
+    entry: u32,
+    out: &mut List(u32),
+    cl: &mut List(u32),
+) Abort!void {
+    out.clear()
+    var i: u32 = 0
+    while i < cg.count(g) {
+        let f = func_of(c, g, i)?
+        let n = c.bytes(f.name)
+        if mem.starts_with(u8, n, "std.fiber.Packet(") and mem.ends_with(u8, n, ".run") {
+            cg.callees(g, i, cl)?
+            if contains(cl.as_slice(), entry) { oom(out.push(i))? }
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port-partial: callgraph.switch_note (8w in progress)
+/// The note of a function on a P007 path that switches fibers (D-391,
+/// D-393), or None.
+pub fn switch_note(c: &Cir, g: &CallGraph, v: u32, ds: &mut Diagnostics) Abort!?Text {
+    if not cg.switches(g, v) { return Ok(None) }
+    var n: u64 = 0
+    var i: u32 = 0
+    while i < cg.count(g) {
+        if func_of(c, g, i)?.max_depth > 0 { n = n +% 1 }
+        i = i +% 1
+    }
+    let f = func_of(c, g, v)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push(c.bytes(f.name))?
+    ds.push("` switches fibers: ")?
+    cg.fmt_bytes(ds, FIBER_SWITCH_FRAME)?
+    ds.push(" of saved registers below ")?
+    if n == 0 {
+        ds.push("its frame")?
+        return Ok(Some(ds.since(m)))
+    }
+    ds.push("its frame, which keeps this stack's `@recursive` limit and ")?
+    ds.push_u64(n)?
+    ds.push(" activation count")?
+    ds.push(if n == 1 { "" } else { "s" })?
+    ds.push(" (8 bytes each) across the switch")?
+    Ok(Some(ds.since(m)))
+}
+
+/// How `check_stack_bounds` is called (charmi0's keyword arguments).
+pub const EntryKind = struct {
+    pub c_entry: bool,
+    pub thread_site: ?Span,
+    pub fiber: bool,
+}
+
+// port-partial: callgraph.check_stack_bounds (8w in progress)
+/// P007 for the entry point `entry` (a graph index): its deepest stack must
+/// be at most `limit` bytes (`limit_how` says where the limit comes from).
+/// Returns the bound.
+pub fn check_stack_bounds(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    frames: &Frames,
+    entry: u32,
+    limit: i128,
+    limit_how: []u8,
+    ds: &mut Diagnostics,
+    how: EntryKind,
+) Abort!i128 {
+    var table = List(i128).init(alloc)
+    errdefer table.deinit()
+    frame_table(alloc, c, g, frames, &mut table)?
+    var extra: i128 = 0
+    if not how.c_entry { extra = c_entry_extra(alloc, c, g, table.as_slice(), ds)? }
+    var sb = new_stack_bounds(alloc)
+    errdefer sb_free(sb)
+    oom(sb.frames.extend_from_slice(table.as_slice()))?
+    compute_bounds(alloc, c, g, &mut sb, extra, ds)?
+    let r = check_in(alloc, c, g, &sb, table.as_slice(), entry, limit, limit_how, ds, how)
+    sb_free(sb)
+    table.deinit()
+    r
+}
+
+fn check_in(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    sb: &StackBounds,
+    table: []i128,
+    entry: u32,
+    limit: i128,
+    limit_how: []u8,
+    ds: &mut Diagnostics,
+    how: EntryKind,
+) Abort!i128 {
+    var i = entry
+    var total = bound(sb, i).total +% LEAF_RESERVE
+    if how.c_entry { total = total +% C_ENTRY_FRAME }
+    var region = limit
+    if how.fiber {
+        // A fiber (D-393): the closure runs below its packet's `run` and
+        // `charmi:fiber_entry`, in the stack less the reserve.
+        region = limit -% FIBER_RESERVE
+        if region < 0 { region = 0 }
+        var runs = List(u32).init(alloc)
+        errdefer runs.deinit()
+        var cl = List(u32).init(alloc)
+        errdefer cl.deinit()
+        fiber_runs(c, g, i, &mut runs, &mut cl)?
+        for r in runs.as_slice() {
+            if bound(sb, r).total +% LEAF_RESERVE > total {
+                total = bound(sb, r).total +% LEAF_RESERVE
+                i = r
+            }
+        }
+        runs.deinit()
+        cl.deinit()
+        total = total +% FIBER_ENTRY_FRAME
+        if total <= region { return Ok(total) }
+    } else if how.thread_site.is_some() {
+        total = total +% THREAD_ENTRY_FRAME +% thread_body_frames(alloc, c, g, table, i)?
+    }
+    if not how.fiber and total <= limit { return Ok(total) }
+    // One step per component on the deepest path: its notes and the label
+    // at the call that leaves it.
+    var step_notes = List(Text).init(alloc)
+    errdefer step_notes.deinit()
+    var step_start = List(u32).init(alloc)
+    errdefer step_start.deinit()
+    var step_labels = List(?Label).init(alloc)
+    errdefer step_labels.deinit()
+    var seen_comps = List(bool).init(alloc)
+    errdefer seen_comps.deinit()
+    fill_b(&mut seen_comps, cg.count(g) +% 1)?
+    var v: i64 = i as i64
+    while v >= 0 {
+        let vv = v.truncate(u32)
+        let f = func_of(c, g, vv)?
+        let bd = bound(sb, vv)
+        let cc = comp_of(sb, vv)
+        if cc >= 0 {
+            if get_b(&seen_comps, cc.truncate(u32)) { break }
+            set_b(&mut seen_comps, cc.truncate(u32), true)?
+        }
+        oom(step_start.push(step_notes.len().truncate(u32)))?
+        if bd.rec_len > 0 {
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(c.bytes(f.name))?
+            ds.push("` (")?
+            cg.where_(ds, f.span)?
+            ds.push(") recurses: ")?
+            cg.fmt_bytes(ds, bd.total -% exit_part(c, g, sb, &bd)?)?
+            ds.push(" for the recursion")?
+            oom(step_notes.push(ds.since(m)))?
+            var k = bd.rec_start
+            while k < bd.rec_start +% bd.rec_len {
+                oom(step_notes.push(*(sb.texts.get(k as usize) ?? return Err(Abort.Internal))))?
+                k = k +% 1
+            }
+        } else {
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push(c.bytes(f.name))?
+            ds.push("` (")?
+            cg.where_(ds, f.span)?
+            ds.push("): a frame of ")?
+            cg.fmt_bytes(ds, frame(sb, g, vv))?
+            oom(step_notes.push(ds.since(m)))?
+        }
+        match switch_note(c, g, vv, ds)? {
+            Some(t) => oom(step_notes.push(t))?,
+            None => {},
+        }
+        if bd.exit == NONE {
+            oom(step_labels.push(None))?
+            break
+        }
+        let e = cg.edge(g, bd.exit) ?? return Err(Abort.Internal)
+        let site = e.first
+        let cname = cg.callee_name(c, g, e.callee)
+        match site.span {
+            Some(sp) => {
+                let m = ds.mark()
+                ds.push("calls `")?
+                ds.push(cname)?
+                ds.push("`")?
+                oom(step_labels.push(Some(Label { span: sp, message: ds.since(m) })))?
+            },
+            None => oom(step_labels.push(None))?,
+        }
+        let m = ds.mark()
+        cg.call_text(ds, c, g, bd.exit_from.truncate(u32), e.callee, &site)?
+        oom(step_notes.push(ds.since(m)))?
+        match e.callee {
+            Callee.Extern(x) => {
+                let ext = c.extern_fn(x) ?? return Err(Abort.Internal)
+                let m2 = ds.mark()
+                ds.push("extern `")?
+                ds.push(c.bytes(ext.name))?
+                if ext.stack_hint >= 0 {
+                    ds.push("`: ")?
+                    cg.fmt_bytes(ds, ext.stack_hint as i128)?
+                    ds.push(" (its `@stack_hint`)")?
+                } else {
+                    ds.push("`: assumed ")?
+                    cg.fmt_bytes(ds, DEFAULT_EXTERN_STACK)?
+                    ds.push(" (declare `@stack_hint(N)` on it if it needs less)")?
+                }
+                oom(step_notes.push(ds.since(m2)))?
+                break
+            },
+            Callee.Fn(j) => { v = j as i64 },
+        }
+    }
+    oom(step_start.push(step_notes.len().truncate(u32)))?
+    let nsteps = step_labels.len().truncate(u32)
+    var notes = List(Text).init(alloc)
+    errdefer notes.deinit()
+    var secondary = List(Label).init(alloc)
+    errdefer secondary.deinit()
+    var shown = List(i64).init(alloc)
+    errdefer shown.deinit()
+    shown_steps(nsteps, &mut shown)?
+    for k in shown.as_slice() {
+        if k < 0 {
+            let m = ds.mark()
+            ds.push("... ")?
+            ds.push_u64((nsteps -% MAX_PATH_STEPS +% 1) as u64)?
+            ds.push(" more functions on this path ...")?
+            oom(notes.push(ds.since(m)))?
+            continue
+        }
+        let ku = k.truncate(u32)
+        let a = *(step_start.get(ku as usize) ?? return Err(Abort.Internal))
+        let b = *(step_start.get((ku +% 1) as usize) ?? return Err(Abort.Internal))
+        var q = a
+        while q < b {
+            oom(notes.push(*(step_notes.get(q as usize) ?? return Err(Abort.Internal))))?
+            q = q +% 1
+        }
+        match *(step_labels.get(ku as usize) ?? return Err(Abort.Internal)) {
+            Some(l) => oom(secondary.push(l))?,
+            None => {},
+        }
+    }
+    let ef = func_of(c, g, entry)?
+    if how.fiber {
+        let site = if how.thread_site.is_some() { how.thread_site } else { ef.span }
+        let m = ds.mark()
+        ds.push("plus ")?
+        cg.fmt_bytes(ds, FIBER_ENTRY_FRAME)?
+        ds.push(" for the fiber's entry and ")?
+        cg.fmt_bytes(ds, LEAF_RESERVE)?
+        ds.push(" for the red zone and C library helpers: ")?
+        cg.fmt_bytes(ds, total)?
+        ds.push(" in all, more than the ")?
+        cg.fmt_bytes(ds, region)?
+        ds.push(" a stack of ")?
+        cg.fmt_bytes(ds, limit)?
+        ds.push(" leaves below its ")?
+        cg.fmt_bytes(ds, FIBER_RESERVE)?
+        ds.push(" reserve")?
+        oom(notes.push(ds.since(m)))?
+        let m1 = ds.mark()
+        ds.push("the stack of this fiber may need ")?
+        cg.fmt_bytes(ds, total)?
+        ds.push(", more than the ")?
+        cg.fmt_bytes(ds, region)?
+        ds.push(" its stack of ")?
+        cg.fmt_bytes(ds, limit)?
+        ds.push(" leaves")?
+        let msg = ds.since(m1)
+        let label = ds.text("the fiber's closure starts here")?
+        let help = ds.text(
+            "give the fiber a larger `stack_size` (it is `comptime`, so the bound is checked here), make the deepest path shallower, or keep large buffers in memory from an allocator (spec 5.5, decisions D-393)",
+        )?
+        let _ = ds.error_full(
+            "P007",
+            msg,
+            site,
+            label,
+            secondary.as_slice(),
+            notes.as_slice(),
+            Some(help),
+        )?
+    } else if how.thread_site.is_some() {
+        let body = thread_body_frames(alloc, c, g, table, i)?
+        let m = ds.mark()
+        ds.push("plus ")?
+        cg.fmt_bytes(ds, THREAD_ENTRY_FRAME +% body)?
+        ds.push(
+            " for the thread's entry (its trampoline and the frame holding the closure and its result) and ",
+        )?
+        cg.fmt_bytes(ds, LEAF_RESERVE)?
+        ds.push(" for the red zone and C library helpers: ")?
+        cg.fmt_bytes(ds, total)?
+        ds.push(" in all, more than the ")?
+        cg.fmt_bytes(ds, limit)?
+        ds.push(" ")?
+        ds.push(limit_how)?
+        oom(notes.push(ds.since(m)))?
+        let m1 = ds.mark()
+        ds.push("the stack of this thread may need ")?
+        cg.fmt_bytes(ds, total)?
+        ds.push(", more than the ")?
+        cg.fmt_bytes(ds, limit)?
+        ds.push(" it is given")?
+        let msg = ds.since(m1)
+        let label = ds.text("the thread's closure starts here")?
+        let help = ds.text(
+            "give the thread a larger `stack_size` (it is `comptime`, so the bound is checked here), make the deepest path shallower, or keep large buffers in memory from an allocator (spec 5.5, decisions D-353)",
+        )?
+        let _ = ds.error_full(
+            "P007",
+            msg,
+            how.thread_site,
+            label,
+            secondary.as_slice(),
+            notes.as_slice(),
+            Some(help),
+        )?
+    } else {
+        let m = ds.mark()
+        ds.push("plus ")?
+        cg.fmt_bytes(ds, LEAF_RESERVE)?
+        ds.push(" for the red zone and C library helpers: ")?
+        cg.fmt_bytes(ds, total)?
+        ds.push(" in all, more than the ")?
+        cg.fmt_bytes(ds, limit)?
+        ds.push(" ")?
+        ds.push(limit_how)?
+        oom(notes.push(ds.since(m)))?
+        let span = if ef.name_span.is_some() { ef.name_span } else { ef.span }
+        let label = ds.text("the deepest call path starts here")?
+        if how.c_entry {
+            let m1 = ds.mark()
+            ds.push("the stack of the C entry `")?
+            ds.push(c.bytes(ef.name))?
+            ds.push("` may need ")?
+            cg.fmt_bytes(ds, total)?
+            ds.push(", more than the ")?
+            cg.fmt_bytes(ds, limit)?
+            ds.push(" a C caller must leave")?
+            let msg = ds.since(m1)
+            let help = ds.text(
+                "C may call it on a thread Charmi did not start, with only the stack a C caller promises: make the deepest path shallower, or keep large buffers in memory from an allocator (decisions D-336)",
+            )?
+            let _ = ds.error_full(
+                "P007",
+                msg,
+                span,
+                label,
+                secondary.as_slice(),
+                notes.as_slice(),
+                Some(help),
+            )?
+        } else {
+            let m1 = ds.mark()
+            ds.push("the stack of `")?
+            ds.push(c.bytes(ef.name))?
+            ds.push("` may need ")?
+            cg.fmt_bytes(ds, total)?
+            ds.push(", more than the main thread's ")?
+            cg.fmt_bytes(ds, limit)?
+            let msg = ds.since(m1)
+            let help = ds.text(
+                "make the deepest path shallower (a smaller `max_depth`, smaller local arrays -- keep large buffers in memory from an allocator), or raise the bound with `--main-stack SIZE` / `[package] main-stack` in charmi.toml (decisions D-130, D-131)",
+            )?
+            let _ = ds.error_full(
+                "P007",
+                msg,
+                span,
+                label,
+                secondary.as_slice(),
+                notes.as_slice(),
+                Some(help),
+            )?
+        }
+    }
+    step_notes.deinit()
+    step_start.deinit()
+    step_labels.deinit()
+    seen_comps.deinit()
+    notes.deinit()
+    secondary.deinit()
+    shown.deinit()
+    Ok(total)
+}
+
+// port-partial: callgraph.shown_steps (8w in progress)
+/// The steps of a path of `n` steps the notes show, in order, with -1
+/// where the ones left out would be.
+pub fn shown_steps(n: u32, out: &mut List(i64)) Abort!void {
+    out.clear()
+    if n <= MAX_PATH_STEPS {
+        var k: u32 = 0
+        while k < n {
+            oom(out.push(k as i64))?
+            k = k +% 1
+        }
+        return Ok({})
+    }
+    let head = MAX_PATH_STEPS -% PATH_TAIL_STEPS -% 1
+    var k: u32 = 0
+    while k < head {
+        oom(out.push(k as i64))?
+        k = k +% 1
+    }
+    oom(out.push(-1))?
+    k = n -% PATH_TAIL_STEPS
+    while k < n {
+        oom(out.push(k as i64))?
+        k = k +% 1
+    }
+    Ok({})
+}
+
+// port-partial: callgraph.exit_part (8w in progress)
+/// The part of `bd.total` below the edge leaving the component.
+pub fn exit_part(c: &Cir, g: &CallGraph, sb: &StackBounds, bd: &Bound) Abort!i128 {
+    if bd.exit == NONE { return Ok(0) }
+    let e = cg.edge(g, bd.exit) ?? return Err(Abort.Internal)
+    match e.callee {
+        Callee.Extern(x) => Ok(extern_stack(c, x)),
+        Callee.Fn(j) => Ok(bound(sb, j).total),
+    }
+}
