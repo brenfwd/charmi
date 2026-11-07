@@ -20,6 +20,7 @@ import std.heap
 import std.mem
 import std.str
 import std.testing
+import targets
 import testrun
 import usage.USAGE
 import variants
@@ -100,7 +101,16 @@ pub const CliArgs = linear struct {
     /// The `--filter` texts and `--variants` sets, in order (the test command's).
     pub filter_list: List(Arg),
     pub variant_list: List(Arg),
+    /// `--leak-check=all` (D-512).
+    leak_all: bool,
+    /// `--c-malloc` (D-507).
+    c_malloc: project.CMalloc,
+    /// `--pie` / `--no-pie` (D-503).
+    pie: ?bool,
+    /// `--openssl DIR` (D-459).
+    openssl: ?Arg,
 
+    // port-partial: __main__.CliArgs.__init__ (8x in progress: `--variants` sets are texts, parsed by testrun)
     pub fn init(alloc: mem.Allocator) CliArgs {
         CliArgs {
             command: 0,
@@ -143,6 +153,10 @@ pub const CliArgs = linear struct {
             no_cache: false,
             filter_list: List(Arg).init(alloc),
             variant_list: List(Arg).init(alloc),
+            leak_all: false,
+            c_malloc: project.CMalloc.Unset,
+            pie: None,
+            openssl: None,
         }
     }
 
@@ -156,6 +170,7 @@ pub const CliArgs = linear struct {
     }
 }
 
+// port-partial: __main__.UsageError (8x in progress: a value, not an exception)
 /// The outcome of parsing: go on, or a usage error (its message).
 pub const Parsed = enum { Fine, Usage(Text) }
 
@@ -440,6 +455,10 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
                 r = take_value(argv, i) ?? return needs_value(ds, x)
                 i = i +% 1
             }
+            match parse_main_stack(ds, val(argv, r))? {
+                Parsed.Fine => {},
+                Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
+            }
             a.main_stack = Some(r)
         } else if eq(x, "--leak-check") {
             a.leak_check = true
@@ -454,6 +473,7 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
                 )
             }
             a.leak_check = true
+            a.leak_all = true
         } else if eq(x, "--c-malloc") or starts(x, "--c-malloc=") {
             var r = tail(argv, i, 11)
             if eq(x, "--c-malloc") {
@@ -469,14 +489,16 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
                     "` (expected `scudo` or `charmi`)",
                 )
             }
+            a.c_malloc = if eq(v, "charmi") { project.CMalloc.Charmi } else { project.CMalloc.Scudo }
         } else if eq(x, "--pie") or eq(x, "--no-pie") {
-            // The `--no-pie` / macOS `--target` contradiction is a target check (8x).
+            a.pie = Some(eq(x, "--pie"))
         } else if eq(x, "--openssl") or starts(x, "--openssl=") {
             var p = tail(argv, i, 10)
             if eq(x, "--openssl") {
                 p = take_value(argv, i) ?? return needs_value(ds, x)
                 i = i +% 1
             }
+            a.openssl = Some(p)
             if empty(p) { return usage(ds, "`--openssl` needs a directory") }
         } else if eq(x, "--static") {
             a.static_given = true
@@ -552,6 +574,32 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
     if empty_opt(a.cpu) {
         return usage(ds, "`--cpu` needs a CPU name (`generic`, `native`, `x86-64-v3`, ...)")
     }
+    match resolve_target_args(argv, a, ds)? {
+        Parsed.Fine => {},
+        Parsed.Usage(m) => return Ok(Parsed.Usage(m)),
+    }
+    match a.target {
+        Some(t) => {
+            let tv = val(argv, t)
+            if a.static_given and not a.static_on and targets_static(tv) {
+                return usage3(
+                    ds,
+                    "`--no-static` contradicts `--target ",
+                    tv,
+                    "`: the `-llvm` environment is the static one",
+                )
+            }
+            if not (a.pie ?? true) and targets_macos(tv) {
+                return usage3(
+                    ds,
+                    "`--no-pie` contradicts `--target ",
+                    tv,
+                    "`: macOS executables are always position-independent",
+                )
+            }
+        },
+        None => {},
+    }
     if empty_opt(a.stdlib) { return usage(ds, "`--stdlib` needs a directory") }
     if empty_opt(a.package_cache) { return usage(ds, "`--package-cache` needs a directory") }
     for d in a.search_paths.iter() {
@@ -611,6 +659,55 @@ pub fn parse_args(argv: &List([]u8), a: &mut CliArgs, ds: &mut Diagnostics) Abor
         if a.debug { return usage(ds, "`-g` is not valid with `check`") }
     }
     Ok(Parsed.Fine)
+}
+
+// port-partial: __main__.targets_macos (8x in progress)
+fn targets_macos(triple: []u8) bool { targets.os_of_triple(triple) == targets.MACOS }
+
+// port-partial: __main__.targets_static (8x in progress)
+fn targets_static(triple: []u8) bool { targets.is_static_triple(triple) }
+
+// port-partial: __main__.resolve_target_args (8x in progress: the driver resolves the target again, `driver.target_of`)
+/// The build target of `--target` / `--cpu` / `--target-features`: a bad
+/// name is a usage error (D-324).
+fn resolve_target_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
+    if a.cpu.is_none() and a.target_features.is_none() and a.target.is_none() { return Ok(Parsed.Fine) }
+    var err = List(u8).init(ds.alloc())
+    errdefer err.deinit()
+    let tg = match a.target { Some(t) => val(argv, t), None => "" }
+    let cpu = match a.cpu { Some(t) => val(argv, t), None => "" }
+    let feats = match a.target_features { Some(t) => val(argv, t), None => "" }
+    let got = targets.resolve_target(ds.pool_mut(), tg, cpu, feats, &mut err)?
+    if got.is_some() {
+        err.deinit()
+        return Ok(Parsed.Fine)
+    }
+    let m = ds.text(err.as_slice())?
+    err.deinit()
+    Ok(Parsed.Usage(m))
+}
+
+// port-partial: __main__.parse_main_stack (8x in progress: validates; the size is read again by flags_to_options)
+fn parse_main_stack(ds: &mut Diagnostics, text: []u8) Abort!Parsed {
+    let size = project.parse_size(text) ?? 0
+    if size == 0 or size > project.MAX_STACK_SIZE {
+        return usage3(
+            ds,
+            "invalid `--main-stack` size `",
+            text,
+            "` (expected bytes, optionally with the suffix K, M or G, e.g. `8M`)",
+        )
+    }
+    Ok(Parsed.Fine)
+}
+
+// port-partial: __main__.target_runs_here (8x in progress)
+/// `--target` names the build host's OS (any supported architecture), so
+/// `test` may run what it builds (D-387).
+fn target_runs_here(triple: []u8) bool {
+    let t = targets.parse_triple(triple)
+    let h = targets.parse_triple(targets.host_triple_guess())
+    t.arch != targets.NO_ARCH and t.os == h.os
 }
 
 // A given flag value that is empty (`--stdlib=`).
@@ -719,7 +816,7 @@ fn check_variants_args(a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
     Ok(Parsed.Fine)
 }
 
-// port-partial: __main__.check_test_args (8x: a `--target` this machine cannot run)
+// port-partial: __main__.check_test_args (8x in progress)
 fn check_test_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!Parsed {
     if a.output.is_some() and not a.variants {
         return usage(
@@ -732,6 +829,19 @@ fn check_test_args(argv: &List([]u8), a: &CliArgs, ds: &mut Diagnostics) Abort!P
     }
     if a.emit_deps_path.is_some() {
         return usage(ds, "`--emit-deps` is not valid with `test` (use `build` or `check`)")
+    }
+    match a.target {
+        Some(t) => {
+            let tv = val(argv, t)
+            if not a.no_run and not target_runs_here(tv) {
+                let m = ds.mark()
+                ds.push("`--target ")?
+                ds.push(tv)?
+                ds.push("` needs `--no-run` with `test`: its tests cannot run on this machine (decisions D-387)")?
+                return Ok(Parsed.Usage(ds.since(m)))
+            }
+        },
+        None => {},
     }
     if a.no_run and a.variants {
         return usage(ds, "`--no-run` cannot be combined with `--variants`")
@@ -887,7 +997,7 @@ fn run_args(
     }
     if a.files.len() == 1 {
         let r = a.files.get(0) ?? return Err(Abort.Internal)
-        return run_file(env, argv, a, val(argv, *r), short, ds, out)
+        return run_file(env, argv, a, val(argv, *r), "", short, ds, out)
     }
     var status: u8 = 0
     var k: usize = 0
@@ -905,7 +1015,7 @@ fn run_args(
         }
         // Each file's diagnostics are its own (charmi0 makes a sink per file).
         var fds = Diagnostics.init(ds.alloc())
-        let got = run_file(env, argv, a, path, short, &mut fds, out)
+        let got = run_file(env, argv, a, path, "", short, &mut fds, out)
         fds.deinit()
         let st = got?
         if status == 0 { status = st }
@@ -957,11 +1067,20 @@ fn run_package(
     std_dir.deinit()
     var entry = List(u8).init(ds.alloc())
     errdefer entry.deinit()
+    var pkg_name = List(u8).init(ds.alloc())
+    errdefer pkg_name.deinit()
     var failed = true
     match project.read_manifest(env, &mut pre, &mut sp, mp.as_slice(), false)? {
         Some(mi) => if pre.error_count() == 0 {
             let none: [0]Text = []
             project.make_search_path(&mut pre, Some(mi), &mut sp, "", &none)?
+            match sp.manifests.get(mi as usize) {
+                Some(m) => match m.name {
+                    Some(n) => oom(pkg_name.extend_from_slice(pre.get_text(n)))?,
+                    None => {},
+                },
+                None => {},
+            }
             let (ok, t) = project.entry_module_file(env, &mut pre, &sp)?
             if ok {
                 oom(entry.extend_from_slice(pre.get_text(t)))?
@@ -986,20 +1105,26 @@ fn run_package(
         pre.render(short, &mut out.stderr)?
         pre.deinit()
         entry.deinit()
+        pkg_name.deinit()
         return Ok(1)
     }
     pre.deinit()
-    let r = run_file(env, argv, a, entry.as_slice(), short, ds, out)
+    let r = run_file(env, argv, a, entry.as_slice(), pkg_name.as_slice(), short, ds, out)
+    pkg_name.deinit()
     entry.deinit()
     r
 }
 
-// The code-generation flags every compile shares (charmi0's `make_options`).
+// The flags every compile shares (what compile_with and
+// testrun.test_options copy from `args`); slices are views of argv.
 fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) void {
     opts.opt_level = a.opt_level
     opts.stop_after = a.stop_after
-    if a.leak_check { opts.leak_check = project.LeakCheck.On }
+    if a.leak_check {
+        opts.leak_check = if a.leak_all { project.LeakCheck.All } else { project.LeakCheck.On }
+    }
     match a.cpu { Some(t) => { opts.cpu = Some(val(argv, t)) }, None => {} }
+    match a.target_features { Some(t) => { opts.target_features = Some(val(argv, t)) }, None => {} }
     match a.emit_deps_path { Some(t) => { opts.emit_deps_path = Some(val(argv, t)) }, None => {} }
     match a.emit_llvm_raw_path {
         Some(t) => { opts.emit_llvm_raw_path = Some(val(argv, t)) },
@@ -1009,21 +1134,78 @@ fn flags_to_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) v
         Some(t) => { opts.main_stack = project.parse_size(val(argv, t)) },
         None => {},
     }
+    if a.static_given { opts.static = Some(a.static_on) }
+    opts.pie = a.pie
+    opts.c_malloc = a.c_malloc
+    match a.llvm_libc { Some(t) => { opts.llvm_libc = Some(val(argv, t)) }, None => {} }
+    match a.openssl { Some(t) => { opts.openssl = Some(val(argv, t)) }, None => {} }
+    match a.package_cache { Some(t) => { opts.package_cache = Some(val(argv, t)) }, None => {} }
+    match a.target { Some(t) => { opts.target = Some(val(argv, t)) }, None => {} }
+    match a.stdlib { Some(t) => { opts.stdlib = Some(val(argv, t)) }, None => {} }
 }
 
 // port-partial: __main__.front_options (8x: the link words are run_file's)
 // The options of the front end `build` runs for `a`, shared by the
 // `--variants` sets: `--target`, `--stdlib` and the code-generation flags.
 fn front_options(argv: &List([]u8), a: &CliArgs, opts: &mut driver.Options) void {
-    match a.target { Some(t) => { opts.target = Some(val(argv, t)) }, None => {} }
-    match a.stdlib { Some(t) => { opts.stdlib = Some(val(argv, t)) }, None => {} }
     flags_to_options(argv, a, opts)
 }
 
-// port-partial: __main__.run_command (8x: variants, emit-deps, cache later)
-// One FILE: its compile (and for `run` its execution), its diagnostics,
-// its exit status.
+// The values of `args` (views of argv) into `out`.
+fn words_of(argv: &List([]u8), args: &List(Arg), out: &mut List([]u8)) Abort!void {
+    for r in args.as_slice() { push_word(out, val(argv, r))? }
+    Ok({})
+}
+
+// port-partial: __main__.run_command (8x in progress: `--variants` is 8xc's cmd_build_variants)
+// `build` / `run` / `check` of one FILE (the package's entry module without
+// FILE: `package_name` is its `[package] name`, else empty).
 fn run_file(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    path: []u8,
+    package_name: []u8,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    if is(a, "build") and a.variants {
+        // `--variants`: one front end, a back end per flag set.
+        var opts = driver.default_options()
+        opts.check_only = false
+        opts.debug = a.debug
+        front_options(argv, a, &mut opts)
+        var las = List([]u8).init(ds.alloc())
+        errdefer las.deinit()
+        words_of(argv, &a.link_arg_list, &mut las)?
+        var sps = List([]u8).init(ds.alloc())
+        errdefer sps.deinit()
+        words_of(argv, &a.search_paths, &mut sps)?
+        opts.link_args = las.as_slice()
+        opts.search_paths = sps.as_slice()
+        let vt = match a.variant_list.get(0) { Some(r) => val(argv, *r), None => "" }
+        let dir = match a.output { Some(o) => val(argv, o), None => "" }
+        let st = variants.cmd_build_variants(env, path, &opts, vt, dir, output_stem(path, package_name), short, ds)
+        sps.deinit()
+        las.deinit()
+        return st
+    }
+    if is(a, "build") { return cmd_build(env, argv, a, path, package_name, short, ds, out) }
+    if is(a, "run") { return cmd_run(env, argv, a, path, package_name, short, ds, out) }
+    cmd_check(env, argv, a, path, short, ds, out)
+}
+
+// port-partial: __main__.output_stem (8x in progress)
+/// The default executable name: the package's name when built without
+/// FILE (D-107), else FILE's stem.
+fn output_stem(path: []u8, package_name: []u8) []u8 {
+    if package_name.len > 0 and mem.index_of(u8, package_name, 47).is_none() { return package_name }
+    file_stem(path)
+}
+
+// port-partial: __main__.cmd_check (8x in progress)
+fn cmd_check(
     env: &Env,
     argv: &List([]u8),
     a: &CliArgs,
@@ -1032,66 +1214,126 @@ fn run_file(
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
-    var opts = driver.default_options()
-    opts.check_only = is(a, "check")
-    opts.dump_cir_lowered = a.dump_cir_lowered
-    opts.debug = a.debug
-    front_options(argv, a, &mut opts)
-    match a.emit_llvm_path { Some(t) => { opts.emit_llvm_path = Some(val(argv, t)) }, None => {} }
-    match a.emit_obj { Some(t) => { opts.emit_obj_path = Some(val(argv, t)) }, None => {} }
-    var las = List([]u8).init(ds.alloc())
-    errdefer las.deinit()
-    for la in a.link_arg_list.as_slice() {
-        match las.push(val(argv, la)) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    let ok = compile_with(env, argv, a, path, None, None, true, short, ds, out)?
+    let status = ds.exit_status()
+    if status == 0 and not ok { return Ok(2) }
+    Ok(status)
+}
+
+// port-partial: __main__.cmd_build (8x in progress)
+fn cmd_build(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    path: []u8,
+    package_name: []u8,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    var emit = List(u8).init(ds.alloc())
+    errdefer emit.deinit()
+    var output = List(u8).init(ds.alloc())
+    errdefer output.deinit()
+    let stem = output_stem(path, package_name)
+    var given_out = false
+    match a.output {
+        Some(o) => {
+            add_or(&mut output, val(argv, o))?
+            given_out = true
+        },
+        None => {},
     }
-    opts.link_args = las.as_slice()
-    var exe = List(u8).init(ds.alloc())
-    errdefer exe.deinit()
-    var tmp = List(u8).init(ds.alloc())
-    errdefer tmp.deinit()
-    let running = is(a, "run")
-    if is(a, "build") or running {
-        match a.output {
-            Some(o) => add_or(&mut exe, val(argv, o))?,
-            None => if running {
-                if not driver.make_temp_dir(env, "charmc-run-", &mut tmp) {
-                    return Err(Abort.Internal)
-                }
-                add_or(&mut exe, tmp.as_slice())?
-                add_or(&mut exe, "/")?
-                add_or(&mut exe, file_stem(path))?
-            } else {
-                add_or(&mut exe, file_stem(path))?
+    if a.emit_obj.is_some() and not given_out {
+        // `--emit-obj PATH` alone: the object, no executable (D-338).
+        if a.emit_llvm {
+            match a.emit_llvm_path {
+                Some(e) => add_or(&mut emit, val(argv, e))?,
+                None => {
+                    add_or(&mut emit, stem)?
+                    add_or(&mut emit, ".ll")?
+                },
+            }
+        }
+        let ep: ?[]u8 = if a.emit_llvm { Some(emit.as_slice()) } else { None }
+        let ok = compile_with(env, argv, a, path, None, ep, false, short, ds, out)?
+        emit.deinit()
+        output.deinit()
+        let st = ds.exit_status()
+        if st == 0 and not ok { return Ok(2) }
+        return Ok(st)
+    }
+    if not given_out { add_or(&mut output, stem)? }
+    if a.emit_llvm {
+        match a.emit_llvm_path {
+            Some(e) => add_or(&mut emit, val(argv, e))?,
+            None => {
+                add_or(&mut emit, splitext0(output.as_slice()))?
+                add_or(&mut emit, ".ll")?
             },
         }
-        opts.output = Some(exe.as_slice())
     }
-    if is(a, "build") and a.variants {
-        // `--variants`: one front end, a back end per flag set.
-        let vt = match a.variant_list.get(0) { Some(r) => val(argv, *r), None => "" }
-        let dir = match a.output { Some(o) => val(argv, o), None => "" }
-        let st = variants.cmd_build_variants(env, path, &opts, vt, dir, file_stem(path), short, ds)
-        las.deinit()
-        exe.deinit()
-        tmp.deinit()
-        return st
+    let ep: ?[]u8 = if a.emit_llvm { Some(emit.as_slice()) } else { None }
+    let ok = compile_with(env, argv, a, path, Some(output.as_slice()), ep, false, short, ds, out)?
+    emit.deinit()
+    output.deinit()
+    let st = ds.exit_status()
+    if st == 0 and not ok { return Ok(2) }
+    Ok(st)
+}
+
+// `os.path.splitext(p)[0]`.
+fn splitext0(p: []u8) []u8 {
+    let b = driver.basename(p)
+    let dir_len = p.len -% b.len
+    var k = b.len
+    while k > 0 and b[k - 1] != 46 { k -= 1 }
+    var lead: usize = 0
+    while lead < b.len and b[lead] == 46 { lead += 1 }
+    if k > lead { p.slice(0, dir_len +% k -% 1) ?? p } else { p }
+}
+
+// port-partial: __main__.cmd_run (8x in progress)
+fn cmd_run(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    path: []u8,
+    package_name: []u8,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    let stem = output_stem(path, package_name)
+    var emit = List(u8).init(ds.alloc())
+    errdefer emit.deinit()
+    if a.emit_llvm {
+        match a.emit_llvm_path {
+            Some(e) => add_or(&mut emit, val(argv, e))?,
+            None => {
+                add_or(&mut emit, stem)?
+                add_or(&mut emit, ".ll")?
+            },
+        }
     }
-    var dumped = List(u8).init(ds.alloc())
-    errdefer dumped.deinit()
-    let r = driver.compile_file(env, path, a.dump, &opts, ds, &mut dumped)
-    var compiled = false
-    match r {
-        Ok(ok) => {
-            compiled = ok
-            diagnostics.add(&mut out.stdout, dumped.as_slice())?
+    var tmp = List(u8).init(ds.alloc())
+    errdefer tmp.deinit()
+    if not driver.make_temp_dir(env, "charmc-run-", &mut tmp) { return Err(Abort.Internal) }
+    var exe = List(u8).init(ds.alloc())
+    errdefer exe.deinit()
+    match a.output {
+        Some(o) => add_or(&mut exe, val(argv, o))?,
+        None => {
+            add_or(&mut exe, tmp.as_slice())?
+            add_or(&mut exe, "/")?
+            add_or(&mut exe, stem)?
         },
-        Err(Abort.TooManyErrors) => {},
-        Err(e) => return Err(e),
     }
-    dumped.deinit()
-    ds.render(short, &mut out.stderr)?
+    let ep: ?[]u8 = if a.emit_llvm { Some(emit.as_slice()) } else { None }
+    let ok = compile_with(env, argv, a, path, Some(exe.as_slice()), ep, false, short, ds, out)?
     var status = ds.exit_status()
-    if running and compiled and status == 0 {
+    if status == 0 and not ok { status = 2 }
+    if status == 0 {
         // The compiler's output first, then the program's (charmi0 flushes).
         _ = env.stdout().print(out.stdout.as_slice())
         _ = env.stderr().print(out.stderr.as_slice())
@@ -1103,8 +1345,7 @@ fn run_file(
         } else {
             all.slice(0, 0) ?? all
         }
-        let ran = driver.run_program(env, exe.as_slice(), pargs, ds)
-        match ran? {
+        match driver.run_executable(env, exe.as_slice(), pargs, ds)? {
             Some(st) => { status = st },
             None => {
                 ds.render(short, &mut out.stderr)?
@@ -1112,14 +1353,79 @@ fn run_file(
             },
         }
     }
-    if tmp.len() > 0 {
-        _ = env.fs().remove_file(exe.as_slice())
-        _ = env.fs().remove_dir(tmp.as_slice())
-    }
+    if a.output.is_none() { _ = env.fs().remove_file(exe.as_slice()) }
+    _ = env.fs().remove_dir(tmp.as_slice())
     tmp.deinit()
     exe.deinit()
-    las.deinit()
+    emit.deinit()
     Ok(status)
+}
+
+// port-partial: __main__.compile_with (8x in progress: `pre_diagnostics` are read again by the driver's project stage)
+// port-partial: __main__.pre_diagnostics (8x in progress: the driver's project stage reports the manifest's notes)
+/// One compile of `path` with the command line's flags: its dump and
+/// `--dump-cir` on stdout, its diagnostics on stderr; whether it succeeded.
+fn compile_with(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    path: []u8,
+    output: ?[]u8,
+    emit_llvm_path: ?[]u8,
+    check_only: bool,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!bool {
+    var las = List([]u8).init(ds.alloc())
+    errdefer las.deinit()
+    words_of(argv, &a.link_arg_list, &mut las)?
+    var sps = List([]u8).init(ds.alloc())
+    errdefer sps.deinit()
+    words_of(argv, &a.search_paths, &mut sps)?
+    var opts = driver.default_options()
+    opts.check_only = check_only
+    opts.output = output
+    opts.emit_llvm_path = emit_llvm_path
+    opts.debug = a.debug
+    flags_to_options(argv, a, &mut opts)
+    opts.link_args = las.as_slice()
+    opts.search_paths = sps.as_slice()
+    match a.emit_obj { Some(t) => { opts.emit_obj_path = Some(val(argv, t)) }, None => {} }
+    opts.use_cache = not a.dump_cir and not a.dump_cir_lowered and is_none(a.dump)
+    if a.emit_llvm_raw_path.is_some() or a.stop_after != 0 { opts.use_cache = false }
+    opts.dump_cir_lowered = a.dump_cir_lowered
+    if is(a, "check") {
+        // `check` checks the tests of the entry FILE (D-211).
+        // TEMP(8x): without FILE charmi0 checks the package's modules
+        // (`test_scope = "package"`); run_package passes the entry file.
+        opts.tests = true
+    }
+    var dumped = List(u8).init(ds.alloc())
+    errdefer dumped.deinit()
+    let r = driver.compile_file(env, path, a.dump, &opts, ds, &mut dumped)
+    var ok = false
+    match r {
+        Ok(b) => {
+            ok = b
+            diagnostics.add(&mut out.stdout, dumped.as_slice())?
+        },
+        Err(Abort.TooManyErrors) => {},
+        Err(e) => return Err(e),
+    }
+    // TEMP(8x): `--dump-cir` (cir.format_program of the checked program)
+    // needs the driver's Result; only `--dump-cir=lowered` is printed.
+    dumped.deinit()
+    print_diagnostics(ds, short, out)?
+    sps.deinit()
+    las.deinit()
+    Ok(ok)
+}
+
+// port-partial: __main__.print_diagnostics (8x in progress)
+fn print_diagnostics(ds: &mut Diagnostics, short: bool, out: &mut Out) Abort!void {
+    if ds.len() > 0 { ds.render(short, &mut out.stderr)? }
+    Ok({})
 }
 
 fn add_or(l: &mut List(u8), s: []u8) Abort!void {
@@ -1139,7 +1445,7 @@ fn file_stem(path: []u8) []u8 {
     if stem.len == 0 { "a.out" } else { stem }
 }
 
-// port: __main__.cmd_test
+// port-partial: __main__.cmd_test
 // `test [FILE...|DIR] [--filter TEXT]... [--exact] [build flags]` (phase 5a, D-216):
 // see `testrun.run_tests`.
 fn cmd_test(
@@ -1173,6 +1479,10 @@ fn cmd_test(
     match a.target { Some(x) => { opts.target = Some(val(argv, x)) }, None => {} }
     match a.stdlib { Some(x) => { opts.stdlib = Some(val(argv, x)) }, None => {} }
     opts.link_args = las.as_slice()
+    var sps = List([]u8).init(ds.alloc())
+    errdefer sps.deinit()
+    words_of(argv, &a.search_paths, &mut sps)?
+    opts.search_paths = sps.as_slice()
     let stdlib: ?[]u8 = match a.stdlib { Some(t) => Some(val(argv, t)), None => None }
     let ta = testrun.TestArgs {
         base: opts,
@@ -1190,6 +1500,7 @@ fn cmd_test(
         live: true,
     }
     let r = testrun.run_tests(env, &ta, files.as_slice(), stdlib, USAGE, ds, &mut out.stdout, &mut out.stderr)
+    sps.deinit()
     las.deinit()
     vlinks.deinit()
     specs.deinit()
@@ -1202,6 +1513,8 @@ fn push_word(l: &mut List([]u8), w: []u8) Abort!void {
     match l.push(w) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
 }
 
+// port-partial: __main__.console_main (8x in progress: main.charmi's thread calls this)
+// port-partial: __main__.silence_stdout (8x in progress: charmc ignores a closed stdout's write errors)
 // port: __main__.main
 /// charmc's command line: the exit status; everything printed goes to the
 /// standard streams.
