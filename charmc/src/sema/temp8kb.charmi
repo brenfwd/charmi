@@ -1,0 +1,594 @@
+// sema/temp8kb: TEMP shims for 8k's expression rows (ops, casts,
+// aggregates, builtins, struct literals, vectors), on top of
+// `sema.pending`.  HIR builders and literal readers here are real (they
+// go straight to 8g's arena); the rest stand in for code other slices
+// port (named in each TEMP comment).  Nothing here is a port.
+
+import ast
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import hir.IntVal
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.core
+import sema.pattern
+import sema.pending
+import sema.state
+import sema.state.Checker
+import std.collections.List
+import support.fbits
+import types
+
+pub const HId = hir.ExprId
+
+/// A message built with `say`: `msg(ck, bc, "..")`.
+pub fn txt(ck: &mut Checker, bc: &mut BodyChecker, s: []u8) Abort!Text {
+    pending.s(ck, bc, s)?
+    Ok(pending.end(ck, bc, 0))
+}
+
+pub fn opt_text(t: Text) ?Text { if t.len == 0 { None } else { Some(t) } }
+
+/// Reports `code` with message `msg`, `label` and `help` (EMPTY: none).
+pub fn err(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: []u8,
+    help: Text,
+) Abort!void {
+    let l = txt(ck, bc, label)?
+    pending.error(ck, bc, code, msg, sp, l, help)
+}
+
+/// `err` with a constant message and help.
+pub fn err_s(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    code: []u8,
+    msg: []u8,
+    sp: Span,
+    label: []u8,
+    help: []u8,
+) Abort!void {
+    let m = txt(ck, bc, msg)?
+    let h = if help.len == 0 { EMPTY } else { txt(ck, bc, help)? }
+    err(ck, bc, code, m, sp, label, h)
+}
+
+// --- reading HIR ---
+
+pub fn ty(ck: &mut Checker, h: HId) TypeId {
+    match ck.hir.expr(h) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+pub fn span(ck: &mut Checker, h: HId) Span {
+    match ck.hir.expr(h) {
+        Some(x) => x.span,
+        None => pending.diagnostics_span(),
+    }
+}
+
+/// The value of an `HIntLit` (TEMP(8c): an `i128`, not a big integer).
+pub fn int_lit(ck: &mut Checker, h: HId) ?i128 {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.IntLit(l) => Some(iv(l.value)),
+        _ => None,
+    }
+}
+
+pub fn is_char_lit(ck: &mut Checker, h: HId) bool {
+    let x = ck.hir.expr(h) ?? return false
+    match x.kind {
+        HExprKind.IntLit(l) => l.is_char,
+        _ => false,
+    }
+}
+
+pub fn float_lit(ck: &mut Checker, h: HId) ?f64 {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.FloatLit(l) => Some(l.value),
+        _ => None,
+    }
+}
+
+pub fn bool_lit(ck: &mut Checker, h: HId) ?bool {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.BoolLit(l) => Some(l.value),
+        _ => None,
+    }
+}
+
+pub fn type_value(ck: &mut Checker, h: HId) ?TypeId {
+    let x = ck.hir.expr(h) ?? return None
+    match x.kind {
+        HExprKind.TypeValue(l) => Some(l.value),
+        _ => None,
+    }
+}
+
+pub fn iv(v: IntVal) i128 {
+    let m = v.mag.truncate(i128)
+    if v.neg { 0 -% m } else { m }
+}
+
+pub fn vi(v: i128) IntVal {
+    if v < 0 {
+        IntVal { neg: true, mag: (0 -% v).truncate(u128) }
+    } else {
+        IntVal { neg: false, mag: v.truncate(u128) }
+    }
+}
+
+// --- building HIR ---
+
+pub fn mk_int(ck: &mut Checker, t: TypeId, sp: Span, v: i128) Abort!HId {
+    ck.hir().add_expr(t, sp, HExprKind.IntLit(hir.HIntLit { value: vi(v), is_char: false }))
+}
+
+pub fn mk_float(ck: &mut Checker, t: TypeId, sp: Span, v: f64) Abort!HId {
+    ck.hir().add_expr(t, sp, HExprKind.FloatLit(hir.HFloatLit { value: v }))
+}
+
+pub fn mk_bool(ck: &mut Checker, sp: Span, v: bool) Abort!HId {
+    ck.hir().add_expr(types.BOOL, sp, HExprKind.BoolLit(hir.HBoolLit { value: v }))
+}
+
+pub fn mk_type_value(ck: &mut Checker, sp: Span, t: TypeId) Abort!HId {
+    ck.hir().add_expr(types.TYPE, sp, HExprKind.TypeValue(hir.HTypeValue { value: t }))
+}
+
+pub fn mk_unary(ck: &mut Checker, t: TypeId, sp: Span, op: []u8, h: HId) Abort!HId {
+    let o = ck.ds().text(op)?
+    ck.hir().add_expr(t, sp, HExprKind.Unary(hir.HUnary { op: o, operand: h }))
+}
+
+pub fn mk_binary(
+    ck: &mut Checker,
+    t: TypeId,
+    sp: Span,
+    op: []u8,
+    l: HId,
+    r: HId,
+    op_span: Span,
+) Abort!HId {
+    mk_binary_c(ck, t, sp, op, l, r, op_span, EMPTY, EMPTY)
+}
+
+pub fn mk_binary_c(
+    ck: &mut Checker,
+    t: TypeId,
+    sp: Span,
+    op: []u8,
+    l: HId,
+    r: HId,
+    op_span: Span,
+    compound: Text,
+    help: Text,
+) Abort!HId {
+    let o = ck.ds().text(op)?
+    ck.hir().add_expr(t, sp, HExprKind.Binary(hir.HBinary {
+            op: o,
+            lhs: l,
+            rhs: r,
+            op_span: Some(op_span),
+            compound: compound,
+            help: help
+        }))
+}
+
+pub fn mk_coerce(ck: &mut Checker, t: TypeId, sp: Span, h: HId, kind: []u8) Abort!HId {
+    let k = ck.ds().text(kind)?
+    ck.hir().add_expr(t, sp, HExprKind.Coerce(hir.HCoerce { expr: h, kind: k, checked: false }))
+}
+
+pub fn mk_tuple(ck: &mut Checker, t: TypeId, sp: Span, xs: []u32) Abort!HId {
+    let r = ck.hir().run(xs)?
+    ck.hir().add_expr(t, sp, HExprKind.TupleLit(hir.HTupleLit { elems: r }))
+}
+
+pub fn mk_array(ck: &mut Checker, t: TypeId, sp: Span, xs: []u32) Abort!HId {
+    let r = ck.hir().run(xs)?
+    ck.hir().add_expr(t, sp, HExprKind.ArrayLit(hir.HArrayLit { elems: r }))
+}
+
+pub fn mk_repeat(ck: &mut Checker, t: TypeId, sp: Span, base: HId, n: i64) Abort!HId {
+    ck.hir().add_expr(t, sp, HExprKind.ArrayRepeat(hir.HArrayRepeat { base: base, count: n }))
+}
+
+pub fn push(xs: &mut List(u32), h: HId) Abort!void {
+    match xs.push(h) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+pub fn push_ty(xs: &mut List(TypeId), t: TypeId) Abort!void {
+    match xs.push(t) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// --- integer helpers (TEMP(8c): i128 for charmi0's int) ---
+
+pub fn int_fits(ck: &mut Checker, t: TypeId, v: i128) bool {
+    if not core.is_int(&ck.ts, t) { return true }
+    types.int_contains(&ck.ts, t, bound(v))
+}
+
+pub fn bound(v: i128) types.Bound {
+    if v < 0 {
+        types.Bound { neg: true, mag: (0 -% v).truncate(u128) }
+    } else {
+        types.Bound { neg: false, mag: v.truncate(u128) }
+    }
+}
+
+/// `comptime.wrap_int`.
+pub fn wrap(ck: &mut Checker, v: i128, t: TypeId) i128 {
+    let bits = int_bits(ck, t)
+    if bits == 0 or bits >= 128 { return v }
+    let m = (1 as i128).shl_wrapping(bits)
+    var x = v & (m -% 1)
+    if int_signed(ck, t) and x >= (m >> 1) { x = x -% m }
+    x
+}
+
+pub fn int_bits(ck: &mut Checker, t: TypeId) u32 {
+    match types.int_info(&ck.ts, t) {
+        Some((b, _)) => b,
+        None => 0,
+    }
+}
+
+pub fn int_signed(ck: &mut Checker, t: TypeId) bool {
+    match types.int_info(&ck.ts, t) {
+        Some((_, s)) => s,
+        None => false,
+    }
+}
+
+pub fn int_min(ck: &mut Checker, t: TypeId) i128 {
+    let b = types.int_min(&ck.ts, t)
+    if b.neg { 0 -% (b.mag.truncate(i128)) } else { b.mag.truncate(i128) }
+}
+
+/// `range_text(ty)`: `lo..=hi`.
+pub fn say_range(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!void {
+    let lo = types.int_min(&ck.ts, t)
+    let hi = types.int_max(&ck.ts, t)
+    types.put_bound(ck.buf(), lo)?
+    pending.s(ck, bc, "..=")?
+    types.put_bound(ck.buf(), hi)
+}
+
+// --- type predicates (TEMP(8f): the T.* isinstance tests) ---
+
+pub fn is_vector(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        types.Ty.Vector(_) => true,
+        _ => false,
+    }
+}
+
+pub fn is_null_t(t: TypeId) bool { t == core.NULL_T }
+
+pub fn is_type_t(t: TypeId) bool { t == types.TYPE }
+
+pub fn is_tuple(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        types.Ty.Tuple(_) => true,
+        _ => false,
+    }
+}
+
+pub fn raw_ptr(ck: &mut Checker, t: TypeId) ?(TypeId, bool, bool) {
+    match ck.ts.kind(t) {
+        types.Ty.RawPtr(p) => Some((p.pointee, p.mut_, p.nullable)),
+        _ => None,
+    }
+}
+
+pub fn raw_ptr_of(ck: &mut Checker, p: TypeId, m: bool, n: bool) Abort!TypeId {
+    ck.ts().raw_ptr(p, m, n)
+}
+
+pub fn is_enum_like(ck: &mut Checker, t: TypeId) bool { types.is_enum_like(&ck.ts, t) }
+
+pub fn is_dyn(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        types.Ty.Dyn(_) => true,
+        _ => false,
+    }
+}
+
+pub fn eq_comparable(ck: &mut Checker, t: TypeId) bool {
+    match core.eq_comparable(&ck.ts, t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+pub fn vector(ck: &mut Checker, t: TypeId) ?(TypeId, u32) {
+    match ck.ts.kind(t) {
+        types.Ty.Vector(v) => Some((v.elem, v.lanes)),
+        _ => None,
+    }
+}
+
+pub fn vector_of(ck: &mut Checker, elem: TypeId, lanes: u32) Abort!TypeId {
+    ck.ts().vector(lanes, elem)
+}
+
+pub fn array(ck: &mut Checker, t: TypeId) ?(TypeId, u64) {
+    match ck.ts.kind(t) {
+        types.Ty.Array(a) => Some((a.elem, a.length)),
+        _ => None,
+    }
+}
+
+pub fn array_of(ck: &mut Checker, elem: TypeId, n: u64) Abort!TypeId { ck.ts().array(elem, n) }
+
+pub fn slice(ck: &mut Checker, t: TypeId) ?(TypeId, bool) {
+    match ck.ts.kind(t) {
+        types.Ty.Slice(p) => Some((p.to, p.mut_)),
+        _ => None,
+    }
+}
+
+pub fn slice_of(ck: &mut Checker, elem: TypeId, m: bool) Abort!TypeId { ck.ts().slice(elem, m) }
+
+pub fn ref_(ck: &mut Checker, t: TypeId) ?(TypeId, bool) {
+    match ck.ts.kind(t) {
+        types.Ty.Ref(p) => Some((p.to, p.mut_)),
+        _ => None,
+    }
+}
+
+pub fn ref_of(ck: &mut Checker, p: TypeId, m: bool) Abort!TypeId { ck.ts().ref_to(p, m) }
+
+pub fn tuple_of(ck: &mut Checker, xs: []TypeId) Abort!TypeId { ck.ts().tuple(xs) }
+
+pub fn tuple_len(ck: &mut Checker, t: TypeId) ?u32 {
+    match ck.ts.kind(t) {
+        types.Ty.Tuple(e) => Some(e.len),
+        _ => None,
+    }
+}
+
+pub fn tuple_at(ck: &mut Checker, t: TypeId, i: u32) TypeId {
+    match ck.ts.kind(t) {
+        types.Ty.Tuple(e) => match ck.ts.elems(e).get(i as usize) {
+            Some(x) => *x,
+            None => core.ERR,
+        },
+        _ => core.ERR,
+    }
+}
+
+// TEMP(8f): `isinstance(t, T.StructType)`: its union flag.
+pub fn struct_kind(ck: &mut Checker, t: TypeId) ?bool { None }
+
+pub fn is_float_t(ck: &mut Checker, t: TypeId) bool { core.is_float(&ck.ts, t) }
+
+pub fn is_int_t(ck: &mut Checker, t: TypeId) bool { core.is_int(&ck.ts, t) }
+
+pub fn is_bool_t(t: TypeId) bool { t == types.BOOL }
+
+pub fn is_option(ck: &mut Checker, t: TypeId) bool { types.is_option(&ck.ts, t) }
+
+pub fn is_result(ck: &mut Checker, t: TypeId) bool { types.is_result(&ck.ts, t) }
+
+pub fn is_enum(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.kind(t) {
+        types.Ty.Enum(_) => true,
+        _ => false,
+    }
+}
+
+pub fn is_linear(ck: &mut Checker, t: TypeId) bool {
+    match types.is_linear(ck.ts(), t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8f): `t.bits` of a float type.
+pub fn float_bits(ck: &mut Checker, t: TypeId) u32 { if t == types.F32 { 32 } else { 64 } }
+
+// --- checker methods other slices port ---
+
+// TEMP(8j): `self.constrained_misuse(t, what, span)`.
+pub fn constrained_misuse(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    t: TypeId,
+    what: Text,
+    sp: Span,
+) Abort!bool {
+    Ok(false)
+}
+
+// TEMP(8j): `self.closed_misuse_any(hs, what, span)`.
+pub fn closed_misuse_any(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    l: HId,
+    r: HId,
+    what: Text,
+    sp: Span,
+) Abort!bool {
+    Ok(false)
+}
+
+// TEMP(8r): `self.opaque_op(span, args, [], None)`.
+pub fn opaque_op(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, args: []u32) Abort!HId {
+    pending.err_expr(ck, bc, sp)
+}
+
+// TEMP(8j): `self.check_borrow(e, mut, expected)`.
+pub fn check_borrow(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    m: bool,
+    expected: ?TypeId,
+) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): `self.check_try(operand, q_span, span)`.
+pub fn check_try(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    q: Span,
+    sp: Span,
+) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): `self.check_coalesce(e, op_span, expected)`.
+pub fn check_coalesce(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    op_span: Span,
+    expected: ?TypeId,
+) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8l): `self.check_pipeline(e, op_span, expected)`.
+pub fn check_pipeline(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    op_span: Span,
+    expected: ?TypeId,
+) Abort!HId {
+    Err(Abort.Internal)
+}
+
+// TEMP(8i): `self.c.check_type_size(t, span)`.
+pub fn check_type_size(ck: &mut Checker, t: TypeId, sp: Span) Abort!bool { Ok(true) }
+
+// TEMP(8j): `self.require_unsafe(what, span)`.
+pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: []u8, sp: Span) Abort!void {
+    Ok({})
+}
+
+// TEMP(8l): `self.mask_cond_reported`.
+pub fn mask_cond_reported(bc: &BodyChecker) bool { false }
+
+// TEMP(8l): `char_lit_help(lit, other)`.
+pub fn char_lit_help(ck: &mut Checker, bc: &mut BodyChecker, lit: HId, t: TypeId) Abort!Text {
+    Ok(EMPTY)
+}
+
+// TEMP(8l): `self.vec_mismatch(op, l, r, op_span)` (vectors.charmi).
+pub fn vec_mismatch(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    op: ast.Op,
+    l: HId,
+    r: HId,
+    sp: Span,
+) Abort!bool {
+    Ok(false)
+}
+
+// TEMP(8c): `round_float(fold_float(op, a, b), ty)`.
+pub fn fold_float(ck: &mut Checker, op: ast.Op, a: f64, b: f64, t: TypeId) f64 {
+    let v = match op {
+        ast.Op.Add => a + b,
+        ast.Op.Sub => a - b,
+        ast.Op.Mul => a * b,
+        _ => a / b,
+    }
+    if t == types.F32 { fbits.f32_round(v, fbits.NanPolicy.Quiet) } else { v }
+}
+
+// TEMP(8f): `self.c.eval_type(e, ...)` for a type in a body.
+pub fn eval_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!TypeId {
+    pending.eval_type(ck, bc, e)
+}
+
+// TEMP(8g): `unparen(e)` as a node kind.
+pub fn kind(ck: &mut Checker, e: ast.NodeId) ?ast.Kind {
+    let n = ck.ast.get(e) ?? return None
+    Some(n.kind)
+}
+
+pub fn node_span(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Span {
+    pending.span_of(ck, bc, e)
+}
+
+/// Says the ast name `s` (byte by byte: the name lives in `ck.ast`).
+pub fn say_sym(ck: &mut Checker, s: ast.Sym) Abort!void {
+    let n = ck.ast.name(s).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ast.name(s).get(i) ?? &0)
+        state.oom(ck.buf().push(b))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+/// Says the source text of `sp` (charmi0's `source_text(span)`).
+pub fn say_src(ck: &mut Checker, sp: Span) Abort!void {
+    let n = pattern.source_text(&ck.ds, sp).len
+    var i: usize = 0
+    while i < n {
+        let b = *(pattern.source_text(&ck.ds, sp).get(i) ?? &0)
+        state.oom(ck.buf().push(b))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+pub fn free(xs: List(u32)) void { xs.deinit() }
+
+/// The `i`th node of the ast list `r` (charmi0's `e.args[i]`).
+pub fn arg(ck: &mut Checker, r: ast.Range, i: u32) ast.NodeId {
+    match ck.ast.list(r).get(i as usize) {
+        Some(x) => *x,
+        None => ast.NodeId { i: 0 },
+    }
+}
+
+/// TEMP(8c): `float(v)` (summed from 32-bit chunks; may round twice).
+pub fn i2f(v: i128) f64 {
+    let neg = v < 0
+    let m: u128 = if neg { (0 -% v).truncate(u128) } else { v.truncate(u128) }
+    var f: f64 = 0.0
+    var k: u32 = 0
+    while k < 4 {
+        let part = (m >> ((3 -% k) *% 32)).truncate(u32)
+        f = f * 4294967296.0 + (part as f64)
+        k = k +% 1
+    }
+    if neg { -f } else { f }
+}
+
+pub fn op_is(a: ast.Op, b: ast.Op) bool { (a as u32) == (b as u32) }
+
+/// `hir.HPatWild(span, ty)`.
+pub fn mk_pat_wild(ck: &mut Checker, sp: Span, t: TypeId) Abort!hir.PatId {
+    ck.hir().add_pat(sp, t, hir.HPatKind.Wild)
+}

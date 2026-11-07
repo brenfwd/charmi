@@ -1,0 +1,441 @@
+// sema/structlit: struct and union literals (slice 8k, helper 8kb;
+// charmi0 sema.py `check_struct_lit`, `union_lit`; D-027, D-086, D-089,
+// D-104, D-109, D-196, D-332).
+
+import ast
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.HExprKind
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.core.is_err
+import sema.expr
+import sema.pending
+import sema.pending.HId
+import sema.state
+import sema.state.Checker
+import sema.temp8kb as k
+import sema.visibility
+import std.collections.List
+import types
+
+fn s(ck: &mut Checker, bc: &mut BodyChecker, x: []u8) Abort!void { pending.s(ck, bc, x) }
+
+fn t(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abort!void { pending.t(ck, bc, ty) }
+
+fn take(ck: &mut Checker, bc: &mut BodyChecker) Text { pending.end(ck, bc, 0) }
+
+/// The `FieldInit` `i` of the literal.
+fn field_init(ck: &mut Checker, sl: ast.StructLit, i: u32) ?ast.FieldInit {
+    let n = k.arg(ck, sl.fields, i)
+    match k.kind(ck, n) {
+        Some(ast.Kind.FieldInit(f)) => Some(f),
+        _ => None,
+    }
+}
+
+fn infer_fields(ck: &mut Checker, bc: &mut BodyChecker, sl: ast.StructLit) Abort!void {
+    var i: u32 = 0
+    while i < sl.fields.len {
+        match field_init(ck, sl, i) {
+            Some(f) => pending.expr_infer(ck, bc, f.value)?,
+            None => {},
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+/// The field `i` of struct `st`: (name, type, is_pub, pub_package).
+fn field(ck: &Checker, st: TypeId, i: u32) ?types.StructField {
+    let info = ck.ts.struct_of(st) ?? return None
+    match info.fields.get(i as usize) {
+        Some(f) => Some(*f),
+        None => None,
+    }
+}
+
+fn is_union(ck: &Checker, st: TypeId) bool {
+    match ck.ts.struct_of(st) {
+        Some(i) => i.is_union,
+        None => false,
+    }
+}
+
+/// The index of the field named by the ast name `n`.
+fn field_index(ck: &mut Checker, st: TypeId, n: ast.Sym) ?u32 {
+    ck.ts.field_index(st, ck.ast.name(n))
+}
+
+fn say_field(ck: &mut Checker, st: TypeId, i: u32) Abort!void {
+    match field(ck, st, i) {
+        Some(f) => state.say_text(ck, f.name),
+        None => Ok({}),
+    }
+}
+
+// port-partial: sema.BodyChecker.check_struct_lit (8k in progress; struct macro calls and raw groups are 8r's: TEMP skipped)
+pub fn check_struct_lit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    sl: ast.StructLit,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    // TEMP(8r): `packet { ... }` macro calls (`struct_macro_call`) and the
+    // raw group's deferred lexical errors are not handled yet.
+    let st = pending.eval_type(ck, bc, sl.ty)?
+    let tsp = pending.span_of(ck, bc, sl.ty)
+    if is_err(st) {
+        infer_fields(ck, bc, sl)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    s(ck, bc, "a struct literal `")?
+    k.say_src(ck, tsp)?
+    s(ck, bc, " { .. }`")?
+    let what = take(ck, bc)
+    if k.constrained_misuse(ck, bc, st, what, tsp)? {
+        infer_fields(ck, bc, sl)?
+        return pending.err_expr(ck, bc, sp)  // phase 4g (D-196)
+    }
+    if ck.ts.struct_of(st).is_none() {
+        s(ck, bc, "`")?
+        t(ck, bc, st)?
+        s(ck, bc, "` is not a struct type")?
+        let m = take(ck, bc)
+        k.err(ck, bc, "T009", m, tsp, "not a struct", EMPTY)?
+        infer_fields(ck, bc, sl)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    let n = ck.ts.field_count(st)
+    var n_private: u32 = 0
+    var n_module_private: u32 = 0
+    var i: u32 = 0
+    while i < n {
+        if not visibility.field_visible(ck, st, i) {
+            n_private = n_private +% 1
+            match field(ck, st, i) {
+                Some(f) => {
+                    if not f.pub_package { n_module_private = n_module_private +% 1 }
+                },
+                None => {},
+            }
+        }
+        i = i +% 1
+    }
+    if n == 0 and visibility.foreign(ck, st) {
+        s(ck, bc, "cannot construct `")?
+        t(ck, bc, st)?
+        s(ck, bc, "` outside its module: it has no fields, so only its own module can build it")?
+        let m = take(ck, bc)
+        s(ck, bc, "call a constructor function of `")?
+        t(ck, bc, st)?
+        s(ck, bc, "` (decisions D-089)")?
+        let hp = take(ck, bc)
+        k.err(ck, bc, "N008", m, tsp, "has no pub fields", hp)?
+        infer_fields(ck, bc, sl)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if n_private > 0 {
+        let many = n_private > 1
+        var where_: []u8 = "its module"
+        var what2: []u8 = "private"
+        if n_module_private == 0 {
+            where_ = "its package"
+            what2 = "not visible here"
+        } else if n_module_private < n_private {
+            what2 = "not visible here"
+        }
+        s(ck, bc, "cannot construct `")?
+        t(ck, bc, st)?
+        s(ck, bc, "` outside ")?
+        s(ck, bc, where_)?
+        s(ck, bc, if many { ": fields " } else { ": field " })?
+        var first = true
+        i = 0
+        while i < n {
+            if not visibility.field_visible(ck, st, i) {
+                if not first { s(ck, bc, ", ")? }
+                first = false
+                s(ck, bc, "`")?
+                say_field(ck, st, i)?
+                s(ck, bc, "`")?
+            }
+            i = i +% 1
+        }
+        s(ck, bc, if many { " are " } else { " is " })?
+        s(ck, bc, what2)?
+        let m = take(ck, bc)
+        s(ck, bc, "call a constructor function of `")?
+        t(ck, bc, st)?
+        s(ck, bc, "`, or declare every field `pub` (decisions D-086, D-104)")?
+        let hp = take(ck, bc)
+        k.err(ck, bc, "N008", m, tsp, "has private fields", hp)?
+        var j: u32 = 0
+        while j < sl.fields.len {
+            match field_init(ck, sl, j) {
+                Some(fi) => {
+                    match field_index(ck, st, fi.name) {
+                        Some(fx) => {
+                            let fty = ck.ts.field_ty(st, fx)
+                            let _ = pending.expr_to(ck, bc, fi.value, fty)?
+                        },
+                        None => pending.expr_infer(ck, bc, fi.value)?,
+                    }
+                },
+                None => {},
+            }
+            j = j +% 1
+        }
+        return pending.err_expr(ck, bc, sp)
+    }
+    if is_union(ck, st) { return union_lit(ck, bc, e, sl, st) }
+    var values = List(u32).init(ck.ds.alloc())
+    errdefer k.free(values)
+    var order = List(u32).init(ck.ds.alloc())
+    errdefer k.free(order)
+    i = 0
+    while i < n {
+        k.push(&mut values, NONE_H)?
+        i = i +% 1
+    }
+    var bad = false
+    var j: u32 = 0
+    while j < sl.fields.len {
+        let fi = match field_init(ck, sl, j) {
+            Some(x) => x,
+            None => {
+                j = j +% 1
+                continue
+            },
+        }
+        j = j +% 1
+        let idx = match field_index(ck, st, fi.name) {
+            Some(x) => x,
+            None => {
+                s(ck, bc, "struct `")?
+                t(ck, bc, st)?
+                s(ck, bc, "` has no field named `")?
+                k.say_sym(ck, fi.name)?
+                s(ck, bc, "`")?
+                let m = take(ck, bc)
+                k.err(ck, bc, "T008", m, fi.name_span, "unknown field", EMPTY)?
+                pending.expr_infer(ck, bc, fi.value)?
+                bad = true
+                continue
+            },
+        }
+        if *(values.get(idx as usize) ?? &NONE_H) != NONE_H {
+            s(ck, bc, "field `")?
+            k.say_sym(ck, fi.name)?
+            s(ck, bc, "` is specified more than once")?
+            let m = take(ck, bc)
+            k.err(ck, bc, "T008", m, fi.name_span, "duplicate field", EMPTY)?
+            pending.expr_infer(ck, bc, fi.value)?
+            bad = true
+            continue
+        }
+        let fty = ck.ts.field_ty(st, idx)
+        let v = pending.expr_to(ck, bc, fi.value, fty)?
+        match values.get_mut(idx as usize) {
+            Some(slot) => { *slot = v },
+            None => {},
+        }
+        k.push(&mut order, idx)?
+    }
+    var n_missing: u32 = 0
+    i = 0
+    while i < n {
+        if *(values.get(i as usize) ?? &0) == NONE_H { n_missing = n_missing +% 1 }
+        i = i +% 1
+    }
+    if n_missing > 0 {
+        // "missing field(s) `a`, `b` in literal of `S`" / "missing `a`, `b`".
+        var pass: u32 = 0
+        var m: Text = EMPTY
+        while pass < 2 {
+            s(
+                ck,
+                bc,
+                if pass == 0 {
+                    if n_missing > 1 { "missing fields " } else { "missing field " }
+                } else {
+                    "missing "
+                },
+            )?
+            var first = true
+            i = 0
+            while i < n {
+                if *(values.get(i as usize) ?? &0) == NONE_H {
+                    if not first { s(ck, bc, ", ")? }
+                    first = false
+                    s(ck, bc, "`")?
+                    say_field(ck, st, i)?
+                    s(ck, bc, "`")?
+                }
+                i = i +% 1
+            }
+            if pass == 0 {
+                s(ck, bc, " in literal of `")?
+                t(ck, bc, st)?
+                s(ck, bc, "`")?
+                m = take(ck, bc)
+            }
+            pass = pass +% 1
+        }
+        let l = take(ck, bc)
+        pending.error(ck, bc, "T008", m, sp, l, EMPTY)?
+        bad = true
+    }
+    if bad {
+        k.free(values)
+        k.free(order)
+        return pending.err_expr(ck, bc, sp)
+    }
+    var in_order = true
+    var q: usize = 1
+    while q < order.len() {
+        if *(order.get(q) ?? &0) < *(order.get(q -% 1) ?? &0) { in_order = false }
+        q = q +% 1
+    }
+    if in_order {
+        let r = mk_struct_lit(ck, st, sp, values.as_slice(), -1)
+        k.free(values)
+        k.free(order)
+        return r
+    }
+    // Source order differs from declaration order: hoist (D-027).
+    var stmts = List(u32).init(ck.ds.alloc())
+    errdefer k.free(stmts)
+    q = 0
+    while q < order.len() {
+        let idx = *(order.get(q) ?? &0)
+        q = q +% 1
+        let h = *(values.get(idx as usize) ?? &0)
+        if is_literal(ck, h) { continue }
+        let hty = k.ty(ck, h)
+        let hsp = k.span(ck, h)
+        let name = match field(ck, st, idx) {
+            Some(f) => f.name,
+            None => EMPTY,
+        }
+        let local = expr.new_local(ck, bc, name, hty, false, hsp)?
+        let pat = pending.mk_pat_bind(ck, bc, hsp, hty, local)?
+        let let_ = ck.hir().add_stmt(hsp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: h }))?
+        k.push(&mut stmts, let_)?
+        let lr = pending.mk_local_ref(ck, bc, hty, hsp, local)?
+        match values.get_mut(idx as usize) {
+            Some(slot) => { *slot = lr },
+            None => {},
+        }
+    }
+    let lit = mk_struct_lit(ck, st, sp, values.as_slice(), -1)?
+    k.free(values)
+    k.free(order)
+    let run = ck.hir().run(stmts.as_slice())?
+    k.free(stmts)
+    ck.hir().add_expr(st, sp, HExprKind.Block(hir.HBlock {
+            stmts: run,
+            tail: Some(lit),
+            end_span: sp,
+            is_unsafe: false,
+            macro_origin: None
+        }))
+}
+
+/// No value yet for a field.
+const NONE_H: u32 = 0xffffffff
+
+fn is_literal(ck: &mut Checker, h: HId) bool {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.IntLit(_) => true,
+            HExprKind.FloatLit(_) => true,
+            HExprKind.BoolLit(_) => true,
+            HExprKind.NullLit => true,
+            HExprKind.StrLit(_) => true,
+            HExprKind.VoidLit => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+fn mk_struct_lit(ck: &mut Checker, st: TypeId, sp: Span, fields: []u32, member: i64) Abort!HId {
+    let r = ck.hir().run(fields)?
+    ck.hir().add_expr(st, sp, HExprKind.StructLit(hir.HStructLit {
+            struct_: st,
+            fields: r,
+            union_member: member
+        }))
+}
+
+// port-partial: sema.BodyChecker.union_lit (8k in progress)
+/// `U { m: x }` (D-332): exactly one member.
+pub fn union_lit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    sl: ast.StructLit,
+    st: TypeId,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let nf = sl.fields.len
+    if nf != 1 {
+        infer_fields(ck, bc, sl)?
+        if nf == 0 {
+            s(ck, bc, "a literal of the union `")?
+            t(ck, bc, st)?
+            s(ck, bc, "` must name one member")?
+            let m = take(ck, bc)
+            s(ck, bc, "write `")?
+            t(ck, bc, st)?
+            s(ck, bc, " { member: value }` with one member of `")?
+            t(ck, bc, st)?
+            s(ck, bc, "` (decisions D-332)")?
+            let hp = take(ck, bc)
+            k.err(ck, bc, "T008", m, sp, "no member given", hp)?
+        } else {
+            s(ck, bc, "a literal of the union `")?
+            t(ck, bc, st)?
+            s(ck, bc, "` names ")?
+            pending.n(ck, bc, nf as i128)?
+            s(ck, bc, " members; a union holds one")?
+            let m = take(ck, bc)
+            let hp = k.txt(
+                ck,
+                bc,
+                "every member of a union shares the same memory: name one member (decisions D-332)",
+            )?
+            let at = match field_init(ck, sl, 1) {
+                Some(f) => f.name_span,
+                None => sp,
+            }
+            k.err(ck, bc, "T008", m, at, "a second member", hp)?
+        }
+        return pending.err_expr(ck, bc, sp)
+    }
+    let fi = field_init(ck, sl, 0) ?? return Err(Abort.Internal)
+    let idx = match field_index(ck, st, fi.name) {
+        Some(x) => x,
+        None => {
+            s(ck, bc, "union `")?
+            t(ck, bc, st)?
+            s(ck, bc, "` has no member named `")?
+            k.say_sym(ck, fi.name)?
+            s(ck, bc, "`")?
+            let m = take(ck, bc)
+            k.err(ck, bc, "T008", m, fi.name_span, "unknown member", EMPTY)?
+            pending.expr_infer(ck, bc, fi.value)?
+            return pending.err_expr(ck, bc, sp)
+        },
+    }
+    let fty = ck.ts.field_ty(st, idx)
+    let v = pending.expr_to(ck, bc, fi.value, fty)?
+    if is_err(k.ty(ck, v)) or is_err(fty) { return pending.err_expr(ck, bc, sp) }
+    let one = [v]
+    mk_struct_lit(ck, st, sp, &one, idx as i64)
+}

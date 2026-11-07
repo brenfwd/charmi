@@ -1,0 +1,566 @@
+// sema/paths: charmi0 sema.py's module-level place and message helpers
+// (slice 8k, helper 8kb): `is_type_syntax` .. `place_through_raw`
+// (~896-1205).  Places are 8g's HIR ids; messages go to `ck.buf`.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.HExprKind
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.core
+import sema.pattern
+import sema.pending
+import sema.state
+import sema.state.Checker
+import sema.temp8kb as k
+import std.collections.List
+import std.mem
+import types
+
+/// The kind of HIR node `h` (None: no such node).
+fn hk(ck: &Checker, h: ExprId) ?HExprKind {
+    let x = ck.hir.expr(h) ?? return None
+    Some(x.kind)
+}
+
+fn is_place(ck: &Checker, h: ExprId) bool { hir.is_place(&ck.hir, h) }
+
+fn unparen(ck: &Checker, e: ast.NodeId) ast.NodeId {
+    var cur = e
+    var n: u32 = 0
+    while n < 100000 {
+        let node = ck.ast.get(cur) ?? return cur
+        match node.kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+        n = n +% 1
+    }
+    cur
+}
+
+// port-partial: sema.is_type_syntax (8k in progress)
+/// A type expression that cannot be a value (`*T`, `[]T`, `?T`, ...).
+pub fn is_type_syntax(ck: &Checker, e: ast.NodeId) bool {
+    let u = unparen(ck, e)
+    let node = ck.ast.get(u) ?? return false
+    match node.kind {
+        Kind.PtrType(_) => true,
+        Kind.ArrayType(_) => true,
+        Kind.SliceType(_) => true,
+        Kind.OptionalType(_) => true,
+        Kind.ErrorUnionType(_) => true,
+        Kind.StructType(_) => true,
+        Kind.EnumType(_) => true,
+        Kind.UnionType(_) => true,
+        Kind.InterfaceType(_) => true,
+        Kind.DynType(_) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.line_start_help (8k in progress)
+/// The help of a failed field access: a `.Name` that began a line
+/// continued the expression before it (D-002, D-067).
+pub fn line_start_help(ck: &mut Checker, f: ast.Field, default: ?Text) Abort!?Text {
+    if not f.line_start { return Ok(default) }
+    state.say(ck, "`.")?
+    k.say_sym(ck, f.name)?
+    state.say(
+        ck,
+        "` at the start of a line continues the expression before it (decisions D-002); to start with an enum variant write `Type.",
+    )?
+    k.say_sym(ck, f.name)?
+    state.say(ck, "` or `(.")?
+    k.say_sym(ck, f.name)?
+    state.say(ck, ")` (decisions D-067)")?
+    Ok(Some(state.take(ck)?))
+}
+
+// port-partial: sema.is_error_value (8k in progress)
+/// `return v` is an error exit (D-290).
+pub fn is_error_value(ck: &mut Checker, v: ExprId, ret: TypeId) bool {
+    match hk(ck, v) {
+        Some(HExprKind.NullLit) => {
+            return match k.raw_ptr(ck, ret) {
+                Some((_, _, n)) => n,
+                None => false,
+            }
+        },
+        Some(HExprKind.MakeEnum(m)) => {
+            if k.is_result(ck, ret) { return m.variant == (pending.ERR_VARIANT as i64) }
+            if k.is_option(ck, ret) { return m.variant == (pending.NONE_VARIANT as i64) }
+            false
+        },
+        _ => false,
+    }
+}
+
+// port-partial: sema.errdefer_place (8k in progress)
+/// A local, or a field / constant element path of one (no dereference).
+pub fn errdefer_place(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.LocalRef(_)) => return true,
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            Some(HExprKind.Index(i)) => {
+                let lit = k.int_lit(ck, i.index).is_some()
+                let bt = k.ty(ck, i.base)
+                if lit and k.array(ck, bt).is_some() { cur = i.base } else { return false }
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// port-partial: sema.errdefer_named (8k in progress)
+/// The linear places an `errdefer` call moves (D-290), in evaluation order.
+@recursive(max_depth = 4096)
+pub fn errdefer_named(
+    ck: &mut Checker,
+    h: ExprId,
+    out: &mut List(u32),
+    seen: &mut List(u32),
+) Abort!void {
+    for s in seen.as_slice() {
+        if s == h { return Ok({}) }
+    }
+    k.push(seen, h)?
+    if is_place(ck, h) {
+        let t = k.ty(ck, h)
+        if k.is_linear(ck, t) and errdefer_place(ck, h) { k.push(out, h)? }
+        return Ok({})
+    }
+    let walk = match hk(ck, h) {
+        Some(HExprKind.Call(_)) => true,
+        Some(HExprKind.CallIndirect(_)) => true,
+        Some(HExprKind.CallView(_)) => true,
+        Some(HExprKind.StructLit(_)) => true,
+        Some(HExprKind.TupleLit(_)) => true,
+        Some(HExprKind.ArrayLit(_)) => true,
+        Some(HExprKind.MakeEnum(_)) => true,
+        Some(HExprKind.Coerce(_)) => true,
+        Some(HExprKind.ErrWiden(_)) => true,
+        // TEMP(8g): `hir.HMakeLinearDyn` has no kind yet.
+        _ => false,
+    }
+    if not walk { return Ok({}) }
+    var kids = List(u32).init(ck.ds.alloc())
+    errdefer k.free(kids)
+    hir.expr_children(&ck.hir, h, &mut kids)?
+    var i: usize = 0
+    while i < kids.len() {
+        let c = *(kids.get(i) ?? &0)
+        errdefer_named(ck, c, out, seen)?
+        i = i +% 1
+    }
+    k.free(kids)
+    Ok({})
+}
+
+/// The base of a field, index or deref (None otherwise).
+fn base_of(ck: &Checker, h: ExprId) ?ExprId {
+    match hk(ck, h) {
+        Some(HExprKind.Field(f)) => Some(f.base),
+        Some(HExprKind.Index(i)) => Some(i.base),
+        Some(HExprKind.Deref(d)) => Some(d.base),
+        _ => None,
+    }
+}
+
+// port-partial: sema.place_root_value (8k in progress)
+/// The innermost non-place value a place is built on (None: a local).
+pub fn place_root_value(ck: &mut Checker, h: ExprId) ?ExprId {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.LocalRef(_)) => return None,
+            _ => {},
+        }
+        match base_of(ck, cur) {
+            Some(b) => {
+                if not is_place(ck, b) { return Some(b) }
+                cur = b
+            },
+            None => return Some(cur),
+        }
+    }
+    None
+}
+
+// port-partial: sema.through_reference (8k in progress)
+/// `h` is a place behind a dereference of a reference or a slice element.
+pub fn through_reference(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.Deref(d)) => {
+                let bt = k.ty(ck, d.base)
+                return k.ref_(ck, bt).is_some()
+            },
+            Some(HExprKind.Index(i)) => {
+                let bt = k.ty(ck, i.base)
+                if k.slice(ck, bt).is_some() { return true }
+                cur = i.base
+            },
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// port-partial: sema.runtime_index_on_path (8k in progress)
+/// The place goes through an array element chosen at run time (D-119).
+pub fn runtime_index_on_path(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.Index(i)) => {
+                let bt = k.ty(ck, i.base)
+                if k.array(ck, bt).is_some() and k.int_lit(ck, i.index).is_none() { return true }
+                cur = i.base
+            },
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// port-partial: sema.reported_index_on_path (8k in progress)
+/// The place goes through a constant index past an array's end (P005 reported).
+pub fn reported_index_on_path(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.Index(i)) => {
+                if i.reported { return true }
+                cur = i.base
+            },
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// port-partial: sema.slice_elem_on_path (8k in progress)
+/// The place is (part of) an element of a shared slice (D-119).
+pub fn slice_elem_on_path(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.Index(i)) => {
+                let bt = k.ty(ck, i.base)
+                match k.slice(ck, bt) {
+                    Some((_, m)) => {
+                        if m and is_place(ck, i.base) {
+                            cur = i.base
+                        } else {
+                            return not m
+                        }
+                    },
+                    None => { cur = i.base },
+                }
+            },
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn say_span(ck: &mut Checker, sp: Span) Abort!void { k.say_src(ck, sp) }
+
+/// Skips auto-derefs of references, as written.
+fn skip_auto_deref(ck: &Checker, b: ExprId) ExprId {
+    var base = b
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, base) {
+            Some(HExprKind.Deref(d)) => {
+                let bt = match ck.hir.expr(d.base) {
+                    Some(x) => x.ty,
+                    None => return base,
+                }
+                match ck.ts.kind(bt) {
+                    types.Ty.Ref(_) => { base = d.base },
+                    _ => return base,
+                }
+            },
+            _ => return base,
+        }
+    }
+    base
+}
+
+fn is_deref(ck: &Checker, h: ExprId) bool {
+    match hk(ck, h) {
+        Some(HExprKind.Deref(_)) => true,
+        _ => false,
+    }
+}
+
+// port-partial: sema.path_str (capture_field_name is 8j's closures, TEMP: not consulted)
+/// Source-like text of a place, for messages (written to `ck.buf`).
+@recursive(max_depth = 4096)
+pub fn path_str(ck: &mut Checker, h: ExprId) Abort!void {
+    let sp = k.span(ck, h)
+    match hk(ck, h) {
+        Some(HExprKind.LocalRef(l)) => {
+            let name = match ck.hir.local(l.local) {
+                Some(x) => x.name,
+                None => diagnostics_empty(),
+            }
+            return state.say_text(ck, name)
+        },
+        Some(HExprKind.Static(_)) => return say_span(ck, sp),
+        Some(HExprKind.ViewConst(_)) => return say_span(ck, sp),
+        Some(HExprKind.Field(f)) => {
+            let base = skip_auto_deref(ck, f.base)
+            if is_deref(ck, base) {
+                state.say(ck, "(")?
+                path_str(ck, base)?
+                state.say(ck, ").")?
+            } else {
+                path_str(ck, base)?
+                state.say(ck, ".")?
+            }
+            return state.say_text(ck, f.name)
+        },
+        Some(HExprKind.Index(i)) => {
+            let base = skip_auto_deref(ck, i.base)
+            let d = is_deref(ck, base)
+            if d { state.say(ck, "(")? }
+            path_str(ck, base)?
+            if d { state.say(ck, ")")? }
+            state.say(ck, "[")?
+            match k.int_lit(ck, i.index) {
+                Some(v) => {
+                    let mk = 0
+                    pending_n(ck, v)?
+                    let _ = mk
+                },
+                None => state.say(ck, "_")?,
+            }
+            return state.say(ck, "]")
+        },
+        Some(HExprKind.Deref(d)) => {
+            match hk(ck, d.base) {
+                Some(HExprKind.Static(_)) => return say_span(ck, sp),
+                Some(HExprKind.ViewConst(_)) => return say_span(ck, sp),
+                _ => {},
+            }
+            state.say(ck, "*")?
+            return path_str(ck, d.base)
+        },
+        _ => {},
+    }
+    say_span(ck, sp)
+}
+
+fn diagnostics_empty() Text { diagnostics.EMPTY }
+
+fn pending_n(ck: &mut Checker, v: i128) Abort!void {
+    types.put_bound(ck.buf(), k.bound(v))
+}
+
+// from: sema.META_FIELD_OPS
+const META_FIELD_OPS: [13][]u8 = [
+    "token.kind",
+    "token.text",
+    "token.span",
+    "token.escaped",
+    "group.delim",
+    "group.tokens",
+    "group.span",
+    "span.line",
+    "span.col",
+    "span.file",
+    "ast.kind_of",
+    "ast.children",
+    "ast.span",
+]
+
+// port-partial: sema.is_meta_field_op (8k in progress)
+/// `hir.HMeta.op` of a read-only field-like member of a code value (D-173).
+pub fn is_meta_field_op(op: []u8) bool {
+    for x in META_FIELD_OPS {
+        if mem.eql(u8, x, op) { return true }
+    }
+    false
+}
+
+// port-partial: sema.runtime_part_example (struct fields need 8f's struct info: TEMP skipped)
+/// A constant keeping a run-time part of the comptime-only constant `name`.
+pub fn runtime_part_example(ck: &mut Checker, name: []u8, t: TypeId) Abort!Text {
+    if t == types.TOKENS {
+        state.say(ck, "`const N: usize = ")?
+        state.say(ck, name)?
+        state.say(ck, ".len()` or `const S: []u8 = ")?
+        state.say(ck, name)?
+        state.say(ck, ".to_text()`")?
+        return state.take(ck)
+    }
+    if types.is_meta(&ck.ts, t) {
+        state.say(ck, "`const S: []u8 = ")?
+        state.say(ck, name)?
+        state.say(ck, ".to_text()`")?
+        return state.take(ck)
+    }
+    match k.tuple_len(ck, t) {
+        Some(n) => {
+            var i: u32 = 0
+            while i < n {
+                let et = k.tuple_at(ck, t, i)
+                let co = match core.contains_comptime_only(&ck.ts, et) {
+                    Ok(b) => b,
+                    Err(_) => true,
+                }
+                if not co {
+                    state.say(ck, "`const X: ")?
+                    state.say_ty(ck, et)?
+                    state.say(ck, " = ")?
+                    state.say(ck, name)?
+                    state.say(ck, ".")?
+                    state.say_u64(ck, i as u64)?
+                    state.say(ck, "`")?
+                    return state.take(ck)
+                }
+                i = i +% 1
+            }
+        },
+        None => {},
+    }
+    state.say(ck, "`const X = ...` computed from `")?
+    state.say(ck, name)?
+    state.say(ck, "`")?
+    state.take(ck)
+}
+
+// port-partial: sema.type_origin (declared spans need 8f's struct/enum info: TEMP plain)
+/// What a type is, for a message telling apart two types spelled alike.
+pub fn type_origin(ck: &mut Checker, t: TypeId) Abort!void {
+    state.say(ck, "`")?
+    state.say_ty(ck, t)?
+    state.say(ck, "`")?
+    if types.is_meta(&ck.ts, t) {
+        state.say(ck, ", the built-in type of code values (spec 6.4)")?
+    }
+    Ok({})
+}
+
+// port-partial: sema.compound_wrap_help (CHECKED_NAMES: TEMP "add"; expansion spans not checked)
+/// P001 help for `v += a`: spell out the wrapping assignment.
+pub fn compound_wrap_help(ck: &mut Checker, s: ast.Assign, op: []u8) Abort!Text {
+    let tsp = ck.ast.span(s.target) ?? return Err(Abort.Internal)
+    let vsp = ck.ast.span(s.value) ?? return Err(Abort.Internal)
+    let tlen = vsp.end -% vsp.start
+    let _ = tlen
+    let target_long = has_nl(pattern.source_text(&ck.ds, tsp)) or tsp.end -% tsp.start > 40
+    let value_long = has_nl(pattern.source_text(&ck.ds, vsp)) or vsp.end -% vsp.start > 40
+    let value_bin = match ck.ast.get(s.value) {
+        Some(nd) => match nd.kind {
+            Kind.Binary(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    state.say(ck, "write `")?
+    var j: u32 = 0
+    while j < 2 {
+        if target_long { state.say(ck, "x")? } else { say_span(ck, tsp)? }
+        if j == 0 { state.say(ck, " = ")? }
+        j = j +% 1
+    }
+    state.say(ck, " ")?
+    state.say(ck, op)?
+    state.say(ck, "% ")?
+    if value_long {
+        state.say(ck, "...")?
+    } else if value_bin {
+        state.say(ck, "(")?
+        say_span(ck, vsp)?
+        state.say(ck, ")")?
+    } else {
+        say_span(ck, vsp)?
+    }
+    let method = checked_name(op)
+    state.say(ck, "` (there are no wrapping compound assignments), or use `checked_")?
+    state.say(ck, method)?
+    state.say(ck, "` / `saturating_")?
+    state.say(ck, method)?
+    state.say(ck, "` (decisions D-114)")?
+    state.take(ck)
+}
+
+fn checked_name(op: []u8) []u8 {
+    if mem.eql(u8, op, "-") { return "sub" }
+    if mem.eql(u8, op, "*") { return "mul" }
+    "add"
+}
+
+fn has_nl(s: []u8) bool {
+    for c in s {
+        if c == 10 { return true }
+    }
+    false
+}
+
+// port-partial: sema.place_through_deref (8k in progress)
+pub fn place_through_deref(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.Deref(_)) => return true,
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            Some(HExprKind.Index(i)) => { cur = i.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// port-partial: sema.place_through_raw (8k in progress)
+/// The innermost dereference on the path of `h` is of a raw pointer.
+pub fn place_through_raw(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var n: u32 = 0
+    while n < 1000000 {
+        n = n +% 1
+        match hk(ck, cur) {
+            Some(HExprKind.Field(f)) => { cur = f.base },
+            Some(HExprKind.Index(i)) => { cur = i.base },
+            Some(HExprKind.Deref(d)) => {
+                let bt = k.ty(ck, d.base)
+                return k.raw_ptr(ck, bt).is_some()
+            },
+            _ => return false,
+        }
+    }
+    false
+}

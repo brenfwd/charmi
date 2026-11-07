@@ -1,0 +1,583 @@
+// sema/builtins: `@builtin(...)` calls, types as values in bodies, W001
+// (slice 8k, helper 8kb; charmi0 sema.py `warn_unused_result`,
+// `compile_error_at`, `dynamic_type`, `runtime_type_expr`,
+// `type_expr_value`, `unevaluated_type` .. `check_compile_error`;
+// D-145, D-146, D-153, D-157, D-158, D-159, D-179, D-188, D-249, D-250, D-291).
+
+import ast
+import ast.Kind
+import ast.Op
+import ct.value as ct_value
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.HExprKind
+import ids
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.casts
+import sema.core
+import sema.core.is_err
+import sema.expr
+import sema.helpers
+import sema.pending
+import sema.pending.HId
+import sema.state
+import sema.state.Checker
+import sema.temp8kb as k
+import std.collections.List
+import std.mem
+import types
+
+fn s(ck: &mut Checker, bc: &mut BodyChecker, x: []u8) Abort!void { pending.s(ck, bc, x) }
+
+fn t(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abort!void { pending.t(ck, bc, ty) }
+
+fn take(ck: &mut Checker, bc: &mut BodyChecker) Text { pending.end(ck, bc, 0) }
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn bytes_t(ck: &mut Checker) Abort!TypeId { k.slice_of(ck, types.U8, false) }
+
+fn mk_ct_builtin(ck: &mut Checker, sp: Span, name: []u8, args: []u32) Abort!HId {
+    let n = ck.ds().text(name)?
+    let r = ck.hir().run(args)?
+    ck.hir().add_expr(types.NEVER, sp, HExprKind.ComptimeBuiltin(hir.HComptimeBuiltin {
+            name: n,
+            args: r,
+            type_arg: None,
+            at: None
+        }))
+}
+
+/// `builtin_args_label(e)` (said to `ck.buf`, then taken).
+fn builtin_args_label(ck: &mut Checker, bc: &mut BodyChecker, b: ast.BuiltinCall) Abort!Text {
+    if b.kwargs.len > 0 {
+        // TEMP(8e): the keyword's name (a `KwArg` node); charmi0 prints it.
+        s(ck, bc, "keyword argument is not accepted")?
+        if b.kwargs.len > 1 {
+            s(ck, bc, " (and ")?
+            pending.n(ck, bc, (b.kwargs.len -% 1) as i128)?
+            s(ck, bc, " more)")?
+        }
+        return Ok(take(ck, bc))
+    }
+    let n = b.args.len
+    pending.n(ck, bc, n as i128)?
+    s(ck, bc, if n == 1 { " argument given" } else { " arguments given" })?
+    Ok(take(ck, bc))
+}
+
+// port-partial: sema.BodyChecker.warn_unused_result (8k in progress; macro origins in the once-key are TEMP)
+/// W001 (D-291): a free `E!T` value discarded as a bare expression statement.
+pub fn warn_unused_result(ck: &mut Checker, bc: &mut BodyChecker, h: HId) Abort!void {
+    let ty = k.ty(ck, h)
+    if not k.is_result(ck, ty) or k.is_linear(ck, ty) { return Ok({}) }
+    let sp = k.span(ck, h)
+    for key in ck.reported_once.as_slice() {
+        if key.code[0] == 87 and
+            key.code[1] == 48 and
+            key.code[2] == 48 and
+            key.code[3] == 49 and
+            key.file == sp.file and
+            key.start == sp.start and
+            key.end == sp.end and
+            not key.prechecking {
+            return Ok({})
+        }
+    }
+    let key = state.OnceKey {
+        code: [87, 48, 48, 49],
+        file: sp.file,
+        start: sp.start,
+        end: sp.end,
+        prechecking: false
+    }
+    state.oom(ck.reported_once().push(key))?
+    s(ck, bc, "the `")?
+    t(ck, bc, ty)?
+    s(ck, bc, "` result of this expression is never used")?
+    let m = take(ck, bc)
+    let l = k.txt(ck, bc, "this `E!T` is never used")?
+    // TEMP(8h): `diags.warning` takes no help yet ("handle it with `?` or
+    // `match`, or discard it with `_ = e`").
+    let _ = ck.ds().warning("W001", m, Some(sp), l)?
+    Ok({})
+}
+
+// port-partial: sema.BodyChecker.compile_error_at (8k in progress)
+/// `@compile_error_at(span, msg)` (D-188).
+pub fn compile_error_at(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    if b.args.len != 2 or b.kwargs.len != 0 {
+        let m = k.txt(ck, bc, "`@compile_error_at` takes two arguments: a `Span` and the message")?
+        let l = builtin_args_label(ck, bc, b)?
+        pending.error(ck, bc, "T002", m, sp, l, EMPTY)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if not expr.in_comptime(bc) {
+        k.err_s(
+            ck,
+            bc,
+            "C008",
+            "`@compile_error_at` is only available in compile-time code",
+            sp,
+            "run-time code",
+            "call it from a macro or other comptime code, with the span of a token or node of the code it rejects (spec 6.4, decisions D-188)",
+        )?
+        return pending.err_expr(ck, bc, sp)
+    }
+    let a0 = k.arg(ck, b.args, 0)
+    let a1 = k.arg(ck, b.args, 1)
+    let at = pending.expr_to(ck, bc, a0, types.SPAN)?
+    let bt = bytes_t(ck)?
+    let msg = pending.expr_to(ck, bc, a1, bt)?
+    if is_err(k.ty(ck, at)) or is_err(k.ty(ck, msg)) { return pending.err_expr(ck, bc, sp) }
+    let args = [at, msg]
+    mk_ct_builtin(ck, sp, "compile_error_at", &args)
+}
+
+// port-partial: sema.BodyChecker.dynamic_type (8k in progress; names_ct_local / type_operand are TEMP: always None)
+/// A type expression in comptime code that names a comptime local, built
+/// when the code runs (`hir.HTypeOp`, D-153); None when it names none.
+pub fn dynamic_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!?HId {
+    // TEMP(8l): `self.names_ct_local(e)` is not ported: no expression
+    // names a comptime local, so `eval_type` makes every type now.
+    let _ = e
+    Ok(None)
+}
+
+// port-partial: sema.BodyChecker.runtime_type_expr (8k in progress)
+/// C008: a type used as a run-time value.  `what` is quoted already.
+pub fn runtime_type_expr(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, what: Text) Abort!HId {
+    s(ck, bc, "the type ")?
+    state.say_text(ck, what)?
+    s(ck, bc, " is used as a run-time value")?
+    let m = take(ck, bc)
+    let hp = k.txt(
+        ck,
+        bc,
+        "types are values of the comptime-only type `type`: pass them to `comptime` parameters, or use them in `comptime` code (decisions D-145)",
+    )?
+    k.err(ck, bc, "C008", m, sp, "a type exists only at compile time", hp)?
+    pending.err_expr(ck, bc, sp)
+}
+
+/// `` `<source>` `` of `sp` as a Text.
+fn quoted_src(ck: &mut Checker, bc: &mut BodyChecker, sp: Span) Abort!Text {
+    s(ck, bc, "`")?
+    k.say_src(ck, sp)?
+    s(ck, bc, "`")?
+    Ok(take(ck, bc))
+}
+
+// port-partial: sema.BodyChecker.type_expr_value (8k in progress; 8g's HTypeExpr holds Opaque ids: TEMP 0)
+/// `struct { .. }` / `enum { .. }` in comptime code (D-146).
+pub fn type_expr_value(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    // TEMP(8g): the visible locals, scope, owner and pub flags are not
+    // recorded (`HTypeExpr`'s fields are `Opaque` placeholders).
+    pending.not_ported(ck, bc, "sema.BodyChecker.type_expr_value")?
+    pending.err_expr(ck, bc, sp)
+}
+
+// port-partial: sema.BodyChecker.unevaluated_type (8k in progress)
+/// The type of `x` checked in an unevaluated context (D-249).
+pub fn unevaluated_type(ck: &mut Checker, bc: &mut BodyChecker, x: ast.NodeId) Abort!TypeId {
+    let saved_floor = bc.v.ct_floor
+    if not bc.v.ct_all { bc.v().ct_floor = ids.NONE }
+    let h = pending.check_expr(ck, bc, x, None)?
+    let h2 = pending.materialize(ck, bc, h, None)?
+    bc.v().ct_floor = saved_floor
+    let ty = k.ty(ck, h2)
+    if is_err(ty) { return Ok(core.ERR) }
+    Ok(ty)
+}
+
+// port-partial: sema.BodyChecker.names_erroneous_const (8k in progress)
+/// `e` (through `&` / `*`) is a name or path whose constant failed to evaluate.
+pub fn names_erroneous_const(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!bool {
+    var x = pending.unparen(ck, bc, e)
+    var n: u32 = 0
+    while n < 100000 {
+        n = n +% 1
+        match k.kind(ck, x) {
+            Some(Kind.Unary(u)) => {
+                let isref = k.op_is(u.op, Op.Ref) or
+                    k.op_is(u.op, Op.RefMut) or
+                    k.op_is(u.op, Op.Deref)
+                if not isref { return Ok(false) }
+                x = pending.unparen(ck, bc, u.operand)
+            },
+            Some(Kind.Name(_)) => { n = 100000 },
+            Some(Kind.Field(_)) => { n = 100000 },
+            _ => return Ok(false),
+        }
+    }
+    let ty = pending.type_path(ck, bc, x)?
+    Ok(is_err(ty))
+}
+
+// port-partial: sema.BodyChecker.check_type_of (8k in progress)
+/// `@type_of(x)` as a value: a comptime `type`.
+pub fn check_type_of(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    if b.args.len != 1 or b.kwargs.len != 0 {
+        k.err_s(
+            ck,
+            bc,
+            "T002",
+            "`@type_of` takes exactly one argument",
+            sp,
+            "expected one argument",
+            "",
+        )?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if not expr.in_comptime(bc) {
+        let w = quoted_src(ck, bc, sp)?
+        return runtime_type_expr(ck, bc, sp, w)
+    }
+    let a0 = k.arg(ck, b.args, 0)
+    let ty = unevaluated_type(ck, bc, a0)?
+    if is_err(ty) { return pending.err_expr(ck, bc, sp) }
+    let w = ck.ds().text("type_of")?
+    state.oom(ck.type_uses().push(state.SpanTypeText { span: sp, ty: ty, text: w }))?
+    k.mk_type_value(ck, sp, ty)
+}
+
+// port-partial: sema.BodyChecker.check_field_builtin (8k in progress; comptime_bytes / check_field are 8l's / 8j's)
+/// `@field(x, name)` (D-250).
+pub fn check_field_builtin(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    if b.args.len != 2 or b.kwargs.len != 0 {
+        let m = k.txt(ck, bc, "`@field` takes two arguments: a value and a comptime field name")?
+        let l = builtin_args_label(ck, bc, b)?
+        let hp = k.txt(ck, bc, "write `@field(x, f.name)` (decisions D-250)")?
+        pending.error(ck, bc, "T002", m, sp, l, hp)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    // TEMP(8l): `self.comptime_bytes(..)` then `self.check_field(..)`.
+    pending.not_ported(ck, bc, "sema.BodyChecker.comptime_bytes")?
+    pending.err_expr(ck, bc, sp)
+}
+
+// port-partial: sema.BodyChecker.comptime_index (8k in progress; the value is TEMP(8c) i128)
+/// A `usize` known at compile time: one top-level evaluation; None after an error.
+pub fn comptime_index(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    a: ast.NodeId,
+    label: Text,
+) Abort!?i128 {
+    let saved = expr.enter_ct_region(bc)?
+    let first = ck.ds.len()
+    let errors_before = ck.ds.error_count()
+    let h = pending.expr_to(ck, bc, a, types.USIZE)?
+    expr.leave_ct_region(bc, saved)
+    if is_err(k.ty(ck, h)) { return Ok(None) }
+    match k.int_lit(ck, h) {
+        Some(v) => {
+            if ck.ds.error_count() == errors_before { return Ok(Some(v)) }
+        },
+        None => {},
+    }
+    let asp = pending.span_of(ck, bc, a)
+    let res = helpers.finish_comptime(ck, h, first, errors_before, asp, label)?
+    if not res.ok { return Ok(None) }
+    match res.value {
+        helpers.CtVal.V(v) => match v {
+            ct_value.Value.Int(z) => Ok(ck.ints.to_i128(z)),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+// port-partial: sema.BodyChecker.check_variant_builtin (8k in progress; the match HIR goes through TEMP(8l) pending builders)
+/// `@tag_of(r)` and `@payload_of(r, i)` (D-250).
+pub fn check_variant_builtin(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let is_payload = eq(ck.ast.name(b.name), "payload_of")
+    let want: u32 = if is_payload { 2 } else { 1 }
+    if b.args.len != want or b.kwargs.len != 0 {
+        s(ck, bc, if is_payload { "`@payload_of` takes " } else { "`@tag_of` takes " })?
+        s(
+            ck,
+            bc,
+            if is_payload {
+                "a reference to an enum value and a comptime variant index"
+            } else {
+                "a reference to an enum value"
+            },
+        )?
+        let m = take(ck, bc)
+        let l = builtin_args_label(ck, bc, b)?
+        pending.error(ck, bc, "T002", m, sp, l, EMPTY)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    let a0 = k.arg(ck, b.args, 0)
+    let h0 = pending.check_expr(ck, bc, a0, None)?
+    if is_err(k.ty(ck, h0)) { return pending.err_expr(ck, bc, sp) }
+    let h = pending.materialize(ck, bc, h0, None)?
+    let rt = k.ty(ck, h)
+    let st = match k.ref_(ck, rt) {
+        Some((p, _)) => p,
+        None => ids.NONE,
+    }
+    let nv = if st != ids.NONE and k.is_enum(ck, st) { types.variant_count(&ck.ts, st) } else { 0 }
+    let bname: []u8 = if is_payload { "payload_of" } else { "tag_of" }
+    if nv == 0 {
+        s(ck, bc, "`@")?
+        s(ck, bc, bname)?
+        s(ck, bc, "` takes a reference to an enum value, found `")?
+        t(ck, bc, rt)?
+        s(ck, bc, "`")?
+        let m = take(ck, bc)
+        s(ck, bc, "write `@")?
+        s(ck, bc, bname)?
+        s(ck, bc, "(&x)` (decisions D-250)")?
+        let hp = take(ck, bc)
+        let asp = pending.span_of(ck, bc, a0)
+        k.err(ck, bc, "T001", m, asp, "not `&E` of an enum with variants", hp)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    let hs = k.span(ck, h)
+    let place = pending.mk_deref(ck, bc, st, hs, h)?
+    var arms = List(pending.Arm).init(ck.ds.alloc())
+    errdefer arms.deinit()
+    if not is_payload {
+        var kk: u32 = 0
+        while kk < nv {
+            let sub: ?pending.HPatId = match types.variant_payload(&ck.ts, st, kk) {
+                Some(pt) => Some(k.mk_pat_wild(ck, sp, pt)?),
+                None => None,
+            }
+            let p = pending.mk_pat_variant(ck, bc, sp, st, kk, sub)?
+            let body = k.mk_int(ck, types.USIZE, sp, kk as i128)?
+            pending.push_arm(&mut arms, pending.arm(p, body, sp))?
+            kk = kk +% 1
+        }
+        let r = pending.mk_match(ck, bc, types.USIZE, sp, place, arms.as_slice(), sp)
+        arms.deinit()
+        return r
+    }
+    let a1 = k.arg(ck, b.args, 1)
+    let lbl = k.txt(ck, bc, "evaluating this variant index")?
+    let idx = match comptime_index(ck, bc, a1, lbl)? {
+        Some(v) => v,
+        None => {
+            arms.deinit()
+            return pending.err_expr(ck, bc, sp)
+        },
+    }
+    let pt0: ?TypeId = if idx >= 0 and idx < (nv as i128) {
+        types.variant_payload(&ck.ts, st, idx.truncate(u32))
+    } else {
+        None
+    }
+    let pt = match pt0 {
+        Some(x) => x,
+        None => {
+            s(ck, bc, "`@payload_of`: `")?
+            t(ck, bc, st)?
+            s(ck, bc, "` has no variant ")?
+            pending.n(ck, bc, idx)?
+            s(ck, bc, " with a payload")?
+            let m = take(ck, bc)
+            let hp = k.txt(
+                ck,
+                bc,
+                "test `v.has_payload` over `T.variants` first (decisions D-250)",
+            )?
+            let asp = pending.span_of(ck, bc, a1)
+            k.err(ck, bc, "T001", m, asp, "no such variant with a payload", hp)?
+            arms.deinit()
+            return pending.err_expr(ck, bc, sp)
+        },
+    }
+    let ref_t = k.ref_of(ck, pt, false)?
+    let opt = pending.option_of(ck, bc, ref_t)?
+    let nm = ck.ds().text("$payload")?
+    let local = expr.new_local(ck, bc, nm, ref_t, false, sp)?
+    let lr = pending.mk_local_ref(ck, bc, ref_t, sp, local)?
+    let some = pending.mk_make_enum(ck, bc, opt, sp, pending.SOME_VARIANT, Some(lr))?
+    let none = pending.mk_make_enum(ck, bc, opt, sp, pending.NONE_VARIANT, None)?
+    let bind = pending.mk_pat_bind(ck, bc, sp, pt, local)?
+    let p1 = pending.mk_pat_variant(ck, bc, sp, st, idx.truncate(u32), Some(bind))?
+    pending.push_arm(&mut arms, pending.arm(p1, some, sp))?
+    let p2 = k.mk_pat_wild(ck, sp, st)?
+    pending.push_arm(&mut arms, pending.arm(p2, none, sp))?
+    let r = pending.mk_match(ck, bc, opt, sp, place, arms.as_slice(), sp)
+    arms.deinit()
+    r
+}
+
+// from: sema.KNOWN_BUILTINS
+const KNOWN_BUILTINS: [13][]u8 = [
+    "bit_cast",
+    "This",
+    "compile_error",
+    "compile_error_at",
+    "embed_file",
+    "set_eval_quota",
+    "comptime_alloc",
+    "comptime_free",
+    "comptime_slice",
+    "type_of",
+    "field",
+    "tag_of",
+    "payload_of",
+]
+
+/// Which builtin `name` is: an index of KNOWN_BUILTINS, or 13.
+fn builtin_index(ck: &mut Checker, name: ast.Sym) u32 {
+    var i: u32 = 0
+    for x in KNOWN_BUILTINS {
+        if eq(ck.ast.name(name), x) { return i }
+        i = i +% 1
+    }
+    13
+}
+
+// port-partial: sema.BodyChecker.check_builtin_call (8k in progress; comptime builtins and @embed_file are 8l's / 8t's)
+/// `@name(...)` (D-157).
+pub fn check_builtin_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let i = builtin_index(ck, b.name)
+    if i == 0 { return casts.check_bit_cast(ck, bc, e, b) }
+    if i == 9 { return check_type_of(ck, bc, e, b) }
+    if i == 10 { return check_field_builtin(ck, bc, e, b) }  // phase 5e (D-250)
+    if i == 11 or i == 12 { return check_variant_builtin(ck, bc, e, b) }  // phase 5e (D-250)
+    if i >= 5 and i <= 8 {
+        pending.not_ported(ck, bc, "sema.BodyChecker.check_comptime_builtin")?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if i == 1 { return check_this(ck, bc, e, b) }
+    if i == 2 { return check_compile_error(ck, bc, e, b) }
+    if i == 3 { return compile_error_at(ck, bc, e, b) }  // phase 4f (D-188)
+    if i == 4 {
+        pending.not_ported(ck, bc, "sema.BodyChecker.check_embed_file")?
+        return pending.err_expr(ck, bc, sp)
+    }
+    s(ck, bc, "cannot find the builtin `@")?
+    k.say_sym(ck, b.name)?
+    s(ck, bc, "`")?
+    let m = take(ck, bc)
+    s(ck, bc, "the builtins are ")?
+    var j: u32 = 0
+    for x in KNOWN_BUILTINS {
+        if j > 0 { s(ck, bc, ", ")? }
+        s(ck, bc, "`@")?
+        s(ck, bc, x)?
+        s(ck, bc, "`")?
+        j = j +% 1
+    }
+    s(ck, bc, " (decisions D-157)")?
+    let hp = take(ck, bc)
+    k.err(ck, bc, "N001", m, sp, "unknown builtin", hp)?
+    pending.err_expr(ck, bc, sp)
+}
+
+// TEMP(8i): `self.c.this_type(e, self.owner)`.
+fn this_type(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!TypeId { Ok(core.ERR) }
+
+// port-partial: sema.BodyChecker.check_this (8k in progress)
+/// `@This()` used as a value: a type (D-145, D-158).
+pub fn check_this(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let _ = b
+    let ty = this_type(ck, bc, e)?
+    if is_err(ty) { return pending.err_expr(ck, bc, sp) }
+    if expr.in_comptime(bc) { return k.mk_type_value(ck, sp, ty) }
+    let w = k.txt(ck, bc, "`@This()`")?
+    runtime_type_expr(ck, bc, sp, w)
+}
+
+// port-partial: sema.BodyChecker.check_compile_error (8k in progress; comptime_bytes is 8l's: TEMP)
+/// `@compile_error(msg)` (D-157, D-159, D-179).  Its type is `never`.
+pub fn check_compile_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let none: [0]u32 = []
+    if b.args.len != 1 or b.kwargs.len != 0 {
+        let m = k.txt(ck, bc, "`@compile_error` takes one argument: the message")?
+        let l = builtin_args_label(ck, bc, b)?
+        pending.error(ck, bc, "T002", m, sp, l, EMPTY)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if bc.v.precheck {
+        if bc.v.ct_unknown == 0 {
+            bc.v().unavailable_linear = true
+            bc.v().ct_stopped = true
+        }
+        return mk_ct_builtin(ck, sp, "compile_error", &none)
+    }
+    let a0 = k.arg(ck, b.args, 0)
+    if bc.v.late_ct and bc.v.ct_floor == ids.NONE {
+        // The interpreter reports C011 when it evaluates this (D-179).
+        let bt = bytes_t(ck)?
+        let msg_h = pending.expr_to(ck, bc, a0, bt)?
+        if is_err(k.ty(ck, msg_h)) { return pending.err_expr(ck, bc, sp) }
+        let args = [msg_h]
+        return mk_ct_builtin(ck, sp, "compile_error", &args)
+    }
+    // TEMP(8l): `self.comptime_bytes(arg, "evaluating this message")`;
+    // a string literal argument is read directly.
+    let msg = match k.kind(ck, a0) {
+        Some(Kind.StrLit(sl)) => {
+            let n = ck.ast.text.get(sl.value).len
+            var i: usize = 0
+            while i < n {
+                let c = *(ck.ast.text.get(sl.value).get(i) ?? &0)
+                state.oom(ck.buf().push(c))?
+                i = i +% 1
+            }
+            take(ck, bc)
+        },
+        _ => {
+            pending.not_ported(ck, bc, "sema.BodyChecker.comptime_bytes")?
+            return pending.err_expr(ck, bc, sp)
+        },
+    }
+    state.oom(ck.compile_errors().push(state.SpanText { span: sp, text: msg }))?
+    k.err(ck, bc, "C011", msg, sp, "`@compile_error` evaluated here", EMPTY)?
+    bc.v().ct_stopped = true
+    mk_ct_builtin(ck, sp, "compile_error", &none)
+}

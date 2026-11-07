@@ -1,0 +1,659 @@
+// sema/casts: `as`, `@bit_cast` and vector casts (slice 8k, helper 8kb;
+// charmi0 sema.py `check_cast` .. `check_scalar_cast`, `check_bit_cast`,
+// `vector_cast`; spec 5.2, 3.6; D-025, D-056, D-060, D-061, D-072, D-120).
+// Integer constants are TEMP(8c) i128s (sema/temp8kb.charmi).
+
+import ast
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import ids
+import ids.TypeId
+import sema.body.BodyChecker
+import sema.coerce
+import sema.core
+import sema.core.is_comptime_float
+import sema.core.is_comptime_int
+import sema.core.is_err
+import sema.core.is_never
+import sema.expr
+import sema.hir_util
+import sema.pending
+import sema.pending.HId
+import sema.state
+import sema.state.Checker
+import sema.temp8kb as k
+import sema.vecops
+import types
+
+fn s(ck: &mut Checker, bc: &mut BodyChecker, x: []u8) Abort!void { pending.s(ck, bc, x) }
+
+fn t(ck: &mut Checker, bc: &mut BodyChecker, ty: TypeId) Abort!void { pending.t(ck, bc, ty) }
+
+fn take(ck: &mut Checker, bc: &mut BodyChecker) Text { pending.end(ck, bc, 0) }
+
+fn int_info(ck: &mut Checker, ty: TypeId) ?(u32, bool) { types.int_info(&ck.ts, ty) }
+
+fn is_float(ck: &mut Checker, ty: TypeId) bool { core.is_float(&ck.ts, ty) }
+
+/// A float constant converted to `target` (TEMP(8j): 8j's `float_lit_to`
+/// takes its TEMP `Body`; this rounds without its T004).
+fn float_lit_to(ck: &mut Checker, v: f64, target: TypeId, sp: Span) Abort!HId {
+    let r = k.fold_float(ck, ast.Op.Add, v, 0.0, target)
+    k.mk_float(ck, target, sp, r)
+}
+
+// port-partial: sema.BodyChecker.check_cast (8k in progress; integers are TEMP i128)
+pub fn check_cast(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, c: ast.Cast) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let target = pending.eval_type(ck, bc, c.ty)?
+    var h = pending.operand_value(ck, bc, c.expr, None)?
+    let hty = k.ty(ck, h)
+    if is_err(target) or is_err(hty) { return pending.err_expr(ck, bc, sp) }
+    var as_span = sp
+    let xs = pending.span_of(ck, bc, c.expr)
+    let ts = pending.span_of(ck, bc, c.ty)
+    if xs.file == ts.file and xs.end <= ts.start {
+        as_span = diagnostics.span(sp.file, xs.end, ts.start)
+    }
+    let what = k.txt(ck, bc, "`as`")?
+    if k.constrained_misuse(ck, bc, hty, what, as_span)? or
+        k.constrained_misuse(ck, bc, target, what, as_span)? {
+        return pending.err_expr(ck, bc, sp)  // a cast is no interface member (phase 4g, D-196)
+    }
+    match ck.ts.kind(target) {
+        types.Ty.Range(r) => {
+            s(ck, bc, "`as` cannot convert to the range type `")?
+            t(ck, bc, target)?
+            s(ck, bc, "`")?
+            let m = take(ck, bc)
+            s(ck, bc, "a `")?
+            t(ck, bc, r.base)?
+            s(ck, bc, "` becomes a `")?
+            t(ck, bc, target)?
+            s(ck, bc, "` by a coercion the range analysis proves: `let r: ")?
+            t(ck, bc, target)?
+            s(ck, bc, " = x` after testing `x` (decisions D-120)")?
+            let hp = take(ck, bc)
+            k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+            return pending.err_expr(ck, bc, sp)
+        },
+        _ => {},
+    }
+    let src = hty
+    if is_never(src) {
+        let hs = k.span(ck, h)
+        return k.mk_coerce(ck, target, hs, h, "never")
+    }
+    let is_char = k.is_char_lit(ck, h)
+    if is_comptime_int(src) or is_char {
+        match (int_info(ck, target), k.int_lit(ck, h)) {
+            (Some(_), Some(v)) => {
+                if not k.int_fits(ck, target, v) {
+                    if is_char {
+                        s(ck, bc, if src == types.U8 { "byte" } else { "character" })?
+                        s(ck, bc, " literal ")?
+                        let cv = u32.try_from(v) ?? 0
+                        state.oom(core.char_text(cv, ck.buf()))?
+                        s(ck, bc, " (")?
+                        pending.n(ck, bc, v)?
+                        s(ck, bc, ")")?
+                    } else {
+                        s(ck, bc, "integer ")?
+                        pending.n(ck, bc, v)?
+                    }
+                    s(ck, bc, " does not fit in `")?
+                    t(ck, bc, target)?
+                    s(ck, bc, "`")?
+                    let m = take(ck, bc)
+                    s(ck, bc, "out of range for `")?
+                    t(ck, bc, target)?
+                    s(ck, bc, "` (")?
+                    k.say_range(ck, bc, target)?
+                    s(ck, bc, ")")?
+                    let l = take(ck, bc)
+                    pending.error(ck, bc, "T004", m, sp, l, EMPTY)?
+                }
+                return k.mk_int(ck, target, sp, v)
+            },
+            _ => {},
+        }
+        if is_float(ck, target) {
+            match k.int_lit(ck, h) {
+                Some(v) => {
+                    // TEMP(8c): `int_exact_in_float` over i128.
+                    let f = k.i2f(v)
+                    let bits = k.float_bits(ck, target)
+                    let lim: i128 = if bits == 32 { 16777216 } else { 9007199254740992 }
+                    let a = if v < 0 { 0 -% v } else { v }
+                    if a > lim and k.i2f(v) != f {
+                        s(ck, bc, "integer ")?
+                        pending.n(ck, bc, v)?
+                        s(ck, bc, " cannot be represented exactly in `")?
+                        t(ck, bc, target)?
+                        s(ck, bc, "`")?
+                        let m = take(ck, bc)
+                        s(ck, bc, "not exact in `")?
+                        t(ck, bc, target)?
+                        s(ck, bc, "`")?
+                        let l = take(ck, bc)
+                        pending.error(ck, bc, "T004", m, sp, l, EMPTY)?
+                    }
+                    return float_lit_to(ck, f, target, sp)
+                },
+                None => {},
+            }
+        }
+        if is_comptime_int(src) {
+            s(ck, bc, "cannot cast an integer constant to `")?
+            t(ck, bc, target)?
+            s(ck, bc, "`")?
+            let m = take(ck, bc)
+            k.err(ck, bc, "T012", m, sp, "invalid cast", EMPTY)?
+            return pending.err_expr(ck, bc, sp)
+        }
+    }
+    if is_comptime_float(src) {
+        if is_float(ck, target) {
+            match k.float_lit(ck, h) {
+                Some(v) => return float_lit_to(ck, v, target, sp),
+                None => {},
+            }
+        }
+        s(ck, bc, "cannot cast a float constant to `")?
+        t(ck, bc, target)?
+        s(ck, bc, "`")?
+        let m = take(ck, bc)
+        let hp = k.txt(
+            ck,
+            bc,
+            "float-to-integer conversions arrive as checked functions in phase 3 (decisions D-056)",
+        )?
+        k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if k.is_null_t(src) {
+        h = pending.materialize(ck, bc, h, Some(target))?
+        if is_err(k.ty(ck, h)) { return Ok(h) }
+        return check_cast_value(ck, bc, h, target, e, c)
+    }
+    check_cast_value(ck, bc, h, target, e, c)
+}
+
+// port-partial: sema.BodyChecker.check_cast_value (8k in progress)
+pub fn check_cast_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    target: TypeId,
+    e: ast.NodeId,
+    c: ast.Cast,
+) Abort!HId {
+    match vector_cast(ck, bc, h, target, e)? {
+        Some(vc) => return Ok(vc),  // `v as Vector(N, U)` (spec 3.6)
+        None => {},
+    }
+    check_scalar_cast(ck, bc, h, target, e, c)
+}
+
+fn mk_cast(ck: &mut Checker, target: TypeId, sp: Span, h: HId) Abort!HId {
+    ck.hir().add_expr(target, sp, hir_cast(h))
+}
+
+fn hir_cast(h: HId) hir.HExprKind { hir.HExprKind.Cast(hir.HCast { expr: h }) }
+
+/// T012 "`S as T` <tail>" with `label` and `help`.
+fn lossy(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    src: TypeId,
+    target: TypeId,
+    sp: Span,
+    tail: []u8,
+    label: []u8,
+    help: Text,
+) Abort!HId {
+    s(ck, bc, "`")?
+    t(ck, bc, src)?
+    s(ck, bc, " as ")?
+    t(ck, bc, target)?
+    s(ck, bc, "` ")?
+    s(ck, bc, tail)?
+    let m = take(ck, bc)
+    k.err(ck, bc, "T012", m, sp, label, help)?
+    pending.err_expr(ck, bc, sp)
+}
+
+/// T012 "cannot cast `S` to `T`<tail>".
+fn invalid(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    src: TypeId,
+    target: TypeId,
+    sp: Span,
+    help: []u8,
+) Abort!HId {
+    s(ck, bc, "cannot cast `")?
+    t(ck, bc, src)?
+    s(ck, bc, "` to `")?
+    t(ck, bc, target)?
+    s(ck, bc, "`")?
+    let m = take(ck, bc)
+    let hp = if help.len == 0 { EMPTY } else { k.txt(ck, bc, help)? }
+    k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+    pending.err_expr(ck, bc, sp)
+}
+
+// port-partial: sema.BodyChecker.check_scalar_cast (8k in progress; enum casts need 8f's error_set, payload info)
+/// `h as target` for a typed `h`: lossless conversions only (spec 5.2).
+pub fn check_scalar_cast(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    target: TypeId,
+    e: ast.NodeId,
+    c: ast.Cast,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let src = k.ty(ck, h)
+    let si = int_info(ck, src)
+    let ti = int_info(ck, target)
+    let sf = is_float(ck, src)
+    let tf = is_float(ck, target)
+    if (si.is_some() and is_comptime_int(target)) or (sf and is_comptime_float(target)) {
+        // Into the comptime numbers: only in comptime code (D-137).
+        if not expr.in_comptime(bc) {
+            let tsp = pending.span_of(ck, bc, c.ty)
+            let _ = expr.runtime_type(ck, bc, target, tsp, "an `as` conversion", true)?
+            return pending.err_expr(ck, bc, sp)
+        }
+        match k.int_lit(ck, h) {
+            Some(v) => return k.mk_int(ck, target, sp, v),
+            None => {},
+        }
+        match k.float_lit(ck, h) {
+            Some(v) => return k.mk_float(ck, target, sp, v),
+            None => {},
+        }
+        return mk_cast(ck, target, sp, h)
+    }
+    match (si, ti) {
+        (Some((sb, ss)), Some((tb, tsg))) => {
+            let rt = hir_util.range_source(&ck.hir, &ck.ts, &ck.ds.pool, h)
+            let wid = core.lossless_widening(sb, ss, tb, tsg)
+            match rt {
+                Some(r) => {
+                    match ck.ts.kind(r) {
+                        types.Ty.Range(rr) => {
+                            if not wid and
+                                types.int_contains(&ck.ts, target, rr.lo) and
+                                types.int_contains(&ck.ts, target, rr.last) {
+                                return mk_cast(ck, target, sp, h)  // every value fits (D-120)
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                None => {},
+            }
+            if not wid {
+                let shown = rt ?? src
+                s(ck, bc, "`as` only widens; narrow with `")?
+                t(ck, bc, target)?
+                s(ck, bc, ".try_from(x)` (a `?")?
+                t(ck, bc, target)?
+                s(ck, bc, "`) or `x.truncate(")?
+                t(ck, bc, target)?
+                s(ck, bc, ")` (wraps) (spec 5.2, decisions D-072)")?
+                let hp = take(ck, bc)
+                return lossy(
+                    ck,
+                    bc,
+                    shown,
+                    target,
+                    sp,
+                    "may lose information",
+                    "not a lossless widening",
+                    hp,
+                )
+            }
+            match k.int_lit(ck, h) {
+                Some(v) => return k.mk_int(ck, target, sp, v),
+                None => {},
+            }
+            return mk_cast(ck, target, sp, h)
+        },
+        _ => {},
+    }
+    if src == types.BOOL and ti.is_some() {
+        match k.bool_lit(ck, h) {
+            Some(b) => return k.mk_int(ck, target, sp, if b { 1 } else { 0 }),
+            None => {},
+        }
+        return mk_cast(ck, target, sp, h)
+    }
+    match si {
+        Some((sb, ss)) => {
+            if tf {
+                let tb = k.float_bits(ck, target)
+                if not core.int_to_float_lossless(sb, ss, tb) {
+                    s(ck, bc, "`")?
+                    t(ck, bc, target)?
+                    s(
+                        ck,
+                        bc,
+                        if tb == 32 {
+                            "` represents every integer of up to 24 bits exactly (decisions D-056)"
+                        } else {
+                            "` represents every integer of up to 53 bits exactly (decisions D-056)"
+                        },
+                    )?
+                    let hp = take(ck, bc)
+                    return lossy(
+                        ck,
+                        bc,
+                        src,
+                        target,
+                        sp,
+                        "may lose information",
+                        "not exact for every value",
+                        hp,
+                    )
+                }
+                match k.int_lit(ck, h) {
+                    Some(v) => return k.mk_float(ck, target, sp, k.i2f(v)),
+                    None => {},
+                }
+                return mk_cast(ck, target, sp, h)
+            }
+        },
+        None => {},
+    }
+    if sf and tf {
+        if k.float_bits(ck, target) < k.float_bits(ck, src) {
+            let hp = k.txt(ck, bc, "only `f32 as f64` widens (decisions D-056)")?
+            return lossy(
+                ck,
+                bc,
+                src,
+                target,
+                sp,
+                "may lose precision",
+                "not a lossless widening",
+                hp,
+            )
+        }
+        match k.float_lit(ck, h) {
+            Some(v) => return k.mk_float(ck, target, sp, v),
+            None => {},
+        }
+        return mk_cast(ck, target, sp, h)
+    }
+    if sf and ti.is_some() {
+        let hp = k.txt(
+            ck,
+            bc,
+            "float-to-integer conversions arrive as checked functions in phase 3 (decisions D-056)",
+        )?
+        return lossy(ck, bc, src, target, sp, "may lose information", "invalid cast", hp)
+    }
+    match (k.ref_(ck, src), k.raw_ptr(ck, target)) {
+        (Some((sp_to, smut)), Some((tp, tmut, _))) => {
+            if sp_to == tp and (smut or not tmut) { return mk_cast(ck, target, sp, h) }
+            return invalid(
+                ck,
+                bc,
+                src,
+                target,
+                sp,
+                "a reference converts to a raw pointer to the same type: `&T as *T`, `&mut T as *mut T` (decisions D-060)",
+            )
+        },
+        _ => {},
+    }
+    match (ck.ts.kind(src), ck.ts.kind(target)) {
+        (types.Ty.RawPtr(a), types.Ty.RawPtr(b)) => {
+            if coerce.ptr_weakens(a, b) { return mk_cast(ck, target, sp, h) }
+            return invalid(
+                ck,
+                bc,
+                src,
+                target,
+                sp,
+                "reinterpret pointers with `@bit_cast` inside `unsafe` (decisions D-060, D-061)",
+            )
+        },
+        _ => {},
+    }
+    if k.is_enum(ck, src) and ti.is_some() {
+        if ck.ts.error_set_of(src).is_some() {
+            s(ck, bc, "cannot cast the inferred error set `")?
+            t(ck, bc, src)?
+            s(ck, bc, "` to `")?
+            t(ck, bc, target)?
+            s(ck, bc, "`")?
+            let m = take(ck, bc)
+            let hp = k.txt(
+                ck,
+                bc,
+                "the variants of an inferred error set have no defined tag values: `match` on them instead (decisions D-124)",
+            )?
+            k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+            return pending.err_expr(ck, bc, sp)
+        }
+        // A payload-free enum converts to its tag value (D-067).
+        let n = types.variant_count(&ck.ts, src)
+        var i: u32 = 0
+        while i < n {
+            if types.variant_payload(&ck.ts, src, i).is_some() {
+                s(ck, bc, "cannot cast `")?
+                t(ck, bc, src)?
+                s(ck, bc, "` to `")?
+                t(ck, bc, target)?
+                s(ck, bc, "`: variant `")?
+                let nm_len = types.variant_name(&ck.ts, src, i).len
+                var j: usize = 0
+                while j < nm_len {
+                    let b = *(types.variant_name(&ck.ts, src, i).get(j) ?? &0)
+                    state.oom(ck.buf().push(b))?
+                    j = j +% 1
+                }
+                s(ck, bc, "` has a payload")?
+                let m = take(ck, bc)
+                let hp = k.txt(
+                    ck,
+                    bc,
+                    "only enums whose variants have no payloads convert to their tag value",
+                )?
+                k.err(ck, bc, "T012", m, sp, "invalid cast", hp)?
+                return pending.err_expr(ck, bc, sp)
+            }
+            i = i +% 1
+        }
+        if n > 0 and not k.int_fits(ck, target, (n -% 1) as i128) {
+            s(ck, bc, "`")?
+            t(ck, bc, src)?
+            s(ck, bc, " as ")?
+            t(ck, bc, target)?
+            s(ck, bc, "` may lose information: its tags go up to ")?
+            pending.n(ck, bc, (n -% 1) as i128)?
+            let m = take(ck, bc)
+            k.err(ck, bc, "T012", m, sp, "not a lossless conversion", EMPTY)?
+            return pending.err_expr(ck, bc, sp)
+        }
+        return mk_cast(ck, target, sp, h)
+    }
+    invalid(
+        ck,
+        bc,
+        src,
+        target,
+        sp,
+        "`as` performs lossless numeric conversions and reference-to-pointer casts only (decisions D-025, D-056, D-060)",
+    )
+}
+
+// port-partial: sema.BodyChecker.check_bit_cast (8k in progress)
+/// `@bit_cast(T, x)`: unsafe reinterpretation of plain data of the same size.
+pub fn check_bit_cast(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    b: ast.BuiltinCall,
+) Abort!HId {
+    let sp = pending.span_of(ck, bc, e)
+    let nargs = b.args.len
+    if nargs != 2 or b.kwargs.len != 0 {
+        k.err_s(
+            ck,
+            bc,
+            "T002",
+            "`@bit_cast` takes a type and a value: `@bit_cast(u32, x)`",
+            sp,
+            "expected 2 arguments",
+            "",
+        )?
+        var i: u32 = 0
+        while i < nargs {
+            let a = k.arg(ck, b.args, i)
+            if not pending.is_type_like(ck, bc, a) { pending.expr_infer(ck, bc, a)? }
+            i = i +% 1
+        }
+        return pending.err_expr(ck, bc, sp)
+    }
+    k.require_unsafe(ck, bc, "`@bit_cast`", sp)?
+    let a0 = k.arg(ck, b.args, 0)
+    let a1 = k.arg(ck, b.args, 1)
+    let target = pending.eval_type(ck, bc, a0)?
+    var h = pending.operand_value(ck, bc, a1, None)?
+    let hty = k.ty(ck, h)
+    if is_err(target) or is_err(hty) { return pending.err_expr(ck, bc, sp) }
+    if is_never(hty) { return k.mk_coerce(ck, target, sp, h, "never") }
+    if is_comptime_int(hty) or is_comptime_float(hty) {
+        let size = types.size_of(ck.ts(), target)?
+        var ct = ids.NONE
+        if is_comptime_int(hty) {
+            ct = core.unsigned_of_size(size)
+        } else if size == 4 {
+            ct = types.F32
+        } else if size == 8 {
+            ct = types.F64
+        }
+        if ct == ids.NONE {
+            s(ck, bc, "cannot infer the type of the constant cast to `")?
+            t(ck, bc, target)?
+            s(ck, bc, "`")?
+            let m = take(ck, bc)
+            let hp = k.txt(ck, bc, "give the constant a suffix, e.g. `0x3f800000u32`")?
+            let hs = k.span(ck, h)
+            k.err(ck, bc, "T018", m, hs, "type unknown", hp)?
+            return pending.err_expr(ck, bc, sp)
+        }
+        h = pending.coerce(ck, bc, h, ct)?
+        if is_err(k.ty(ck, h)) { return pending.err_expr(ck, bc, sp) }
+    }
+    h = pending.materialize(ck, bc, h, None)?
+    let src = k.ty(ck, h)
+    if is_err(src) { return pending.err_expr(ck, bc, sp) }
+    let sp_ok = types.is_plain_data(&ck.ts, src)?
+    let tp_ok = types.is_plain_data(&ck.ts, target)?
+    if not sp_ok or not tp_ok {
+        let bad = if sp_ok { target } else { src }
+        s(ck, bc, "`@bit_cast` cannot convert `")?
+        t(ck, bc, src)?
+        s(ck, bc, "` to `")?
+        t(ck, bc, target)?
+        s(ck, bc, "`")?
+        let m = take(ck, bc)
+        s(ck, bc, "`")?
+        t(ck, bc, bad)?
+        s(ck, bc, "` is not plain data")?
+        let l = take(ck, bc)
+        let hp = k.txt(
+            ck,
+            bc,
+            "`@bit_cast` works on integers, floats, raw pointers, C function pointers and arrays of them (decisions D-061, D-339)",
+        )?
+        pending.error(ck, bc, "T012", m, sp, l, hp)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    let a = types.size_of(ck.ts(), src)?
+    let bsz = types.size_of(ck.ts(), target)?
+    if a != bsz {
+        s(ck, bc, "`@bit_cast` from `")?
+        t(ck, bc, src)?
+        s(ck, bc, "` (")?
+        pending.n(ck, bc, a)?
+        s(ck, bc, " bytes) to `")?
+        t(ck, bc, target)?
+        s(ck, bc, "` (")?
+        pending.n(ck, bc, bsz)?
+        s(ck, bc, " bytes): the sizes differ")?
+        let m = take(ck, bc)
+        k.err(ck, bc, "T012", m, sp, "sizes differ", EMPTY)?
+        return pending.err_expr(ck, bc, sp)
+    }
+    if src == target { return Ok(h) }
+    ck.hir().add_expr(target, sp, hir.HExprKind.BitCast(hir.HBitCast { expr: h }))
+}
+
+// port-partial: sema.BodyChecker.vector_cast (8k in progress)
+/// `v as Vector(N, U)`: each lane widened losslessly (spec 3.6).  None
+/// when neither side is a vector.
+pub fn vector_cast(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: HId,
+    target: TypeId,
+    e: ast.NodeId,
+) Abort!?HId {
+    let src = k.ty(ck, h)
+    let sv = k.vector(ck, src)
+    let tv = k.vector(ck, target)
+    if sv.is_none() and tv.is_none() { return Ok(None) }
+    if src == target { return Ok(Some(h)) }
+    var ok = false
+    match (sv, tv) {
+        (Some((a, la)), Some((b, lb))) => {
+            if la == lb {
+                match (int_info(ck, a), int_info(ck, b)) {
+                    (Some((ab, asg)), Some((bb, bsg))) => {
+                        ok = core.lossless_widening(ab, asg, bb, bsg)
+                    },
+                    (Some((ab, asg)), None) => {
+                        if is_float(ck, b) {
+                            ok = core.int_to_float_lossless(ab, asg, k.float_bits(ck, b))
+                        }
+                    },
+                    _ => {
+                        if is_float(ck, a) and is_float(ck, b) {
+                            ok = k.float_bits(ck, b) >= k.float_bits(ck, a)
+                        }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    let sp = pending.span_of(ck, bc, e)
+    if not ok {
+        s(ck, bc, "invalid cast from `")?
+        t(ck, bc, src)?
+        s(ck, bc, "` to `")?
+        t(ck, bc, target)?
+        s(ck, bc, "`")?
+        let m = take(ck, bc)
+        let hp = k.txt(
+            ck,
+            bc,
+            "`v as Vector(N, U)` widens each lane losslessly; `v.truncate(U)` wraps and `Vector(N, U).try_from(v)` checks (spec 3.6)",
+        )?
+        k.err(ck, bc, "T012", m, sp, "not a lossless widening", hp)?
+        return Ok(Some(pending.err_expr(ck, bc, sp)?))
+    }
+    let args = [h]
+    Ok(Some(vecops.vec_op(ck, bc, target, sp, "widen", &args)?))
+}
