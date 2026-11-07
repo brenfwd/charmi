@@ -142,3 +142,35 @@ design decision before work starts (the study's section 6 lists the open questio
   reproduction): rerun with `CHARMI0_NO_CACHE=1` and print `cheaders.preprocessor_commands`.
 - `charmi0 bindgen /usr/include/X.h` itself (not the harness) could map to the SDK on macOS.
 - A `// run-hosts:` filter in tests/unit/test_cross.py's corpus_programs in place of CROSS_SKIP.
+
+### Distinct numeric types and units of measure (user, 2026-11-07; design answers below, not yet scheduled)
+
+Motivation: safety-critical use (unit confusion, e.g. the Mars Climate Orbiter's lbf*s vs N*s).  Charmi has no
+general operator overloading, so units are a compiler-known type (like `Range(T, lo, hi)`) whose dimensions are
+computed at compile time; zero run-time cost.  The user's answers to the open questions:
+
+- **Order:** `distinct` numeric types first (one slice), then units built on the same mechanism (about two slices).
+- **`distinct` operators: opt-in sets.**  `const UserId = distinct u64` gets comparison and hashing only;
+  `distinct(.additive) f64` adds same-type `+`/`-` and scaling by the base type; `distinct(.all)` inherits every
+  operator.  Mixing with the base type or another distinct type needs an explicit conversion.  Integer rules
+  (overflow proofs, `+%`, `checked_*`) apply unchanged.
+- **Unit syntax: infix `in`** in types: `fn speed(d: f64 in m, t: f64 in s) f64 in m / s { d / t }`.  Unit
+  expressions are comptime products/quotients of unit constants (`N = kg * m / (s * s)`); values are written
+  `9.81 * m / s / s`.  `as` between units is forbidden; conversions are explicit (`d.to(km)`).
+- **Affine quantities: point/delta pairs** (as Boost.Units / mp-units): point - point = delta, point + delta =
+  point, point + point = error; conversions apply offsets (deg C <-> K) to points only.  std.time's
+  `Instant`/`Duration` are the existing hand-written instance.
+- **Angles: their own dimension.**  `rad` is a base dimension, `deg = rad * pi / 180`, trig takes angles;
+  `angle * radius` gives `rad*m` and needs an explicit strip to a length.  (Same treatment to decide for sr and
+  cycles / Hz vs rad/s during design.)
+- **Integer quantities: proof rules + explicit rounding.**  Units on integers are allowed (`i32 in mm`, `u64 in
+  ns`); up-scaling conversions must be proven not to overflow (or use `checked_to`); down-scaling only via
+  `to_floor` / `to_round` / `to_exact` (`?T`).
+- **Dimensionless and boundaries:** fully cancelled results (`m / m`) collapse to the base type automatically; FFI
+  (`extern "c"`), `fmt`, `json` and I/O require `.value_in(unit)` (or a unit-aware fmt/json that prints the unit),
+  so units never vanish silently.
+- **std units:** SI base and derived units (N J W Pa Hz C V ...), SI prefixes, `rad`/`deg`, time units up to days,
+  and information units (bit/byte with SI and IEC prefixes).  Everything else is user-defined
+  (`unit.base("..")`, `unit.derived(..)`) or a later package.
+- Still to design: diagnostics that print `m/s^2`-style units (the main usability risk; Rust's `uom` is the
+  cautionary example), generic code over a comptime unit parameter, `sr` and Hz vs rad/s, formatter/LSP support.
