@@ -135,5 +135,7 @@ Printing goes through C `printf`/`puts` until `Env` and `std.io` arrive (phase 5
 `charmi0 build examples/01_hello.charmi --static -o hello` makes a static, non-PIE executable linked against LLVM-libc (no musl, never static glibc;
 x86-64 and AArch64 Linux; spec 8.3, docs/std.md "Static builds").  Build LLVM-libc once into the cache with `uv run python
 tools/llvm_libc_build.py` (about ten minutes, no sudo; `--llvm-libc DIR` or `[build] llvm-libc` name another install);
-`readelf -l hello` then has no `INTERP`.  Programs that need `getaddrinfo`, `dlopen` or OpenSSL (`std.crypto.aes`, `std.crypto.rsa`)
-get error D012 at compile time instead of a linker error.
+`readelf -l hello` then has no `INTERP`.  `std.crypto.aes` / `std.crypto.rsa` (`40_crypto.charmi`) link OpenSSL's `libcrypto.a`,
+built from source for that LLVM-libc by `uv run python tools/openssl_build.py` (about a minute per architecture; needs `perl`;
+`--openssl DIR` or `[build] openssl` name another install); without it the build is error D012 `no OpenSSL`.  Programs that need
+`getaddrinfo` or `dlopen` get error D012 at compile time instead of a linker error.

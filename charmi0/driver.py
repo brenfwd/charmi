@@ -147,6 +147,9 @@ class Options:
         # ``settle_static`` makes the target static before anything reads it.
         self.static: bool | None = None
         self.llvm_libc: str | None = None
+        # `--openssl DIR` (phase 7e, D-459): None takes `[build] openssl`,
+        # `$CHARMI0_OPENSSL`, the cache entry built against the libc in use.
+        self.openssl: str | None = None
         # The build target (phase 5.3, decisions D-324): a
         # `targets.TargetInfo` resolved from `--target` / `--cpu` /
         # `--target-features` once, before resolve; None: the default
@@ -415,13 +418,15 @@ def settle_static(path: str, opts: Options, diags: Diagnostics) -> bool:
     executables (macOS, Windows) and returns False; idempotent."""
     from . import targets
     manifest = None
-    if opts.static is None or opts.llvm_libc is None:
+    if opts.static is None or opts.llvm_libc is None or opts.openssl is None:
         manifest = manifest_for(path, opts)
     want = opts.static
     if want is None and manifest is not None:
         want = manifest.static  # type: ignore[attr-defined]
     if opts.llvm_libc is None and manifest is not None:
         opts.llvm_libc = manifest.llvm_libc  # type: ignore[attr-defined]
+    if opts.openssl is None and manifest is not None:
+        opts.openssl = manifest.openssl  # type: ignore[attr-defined]
     try:
         tinfo = opts.target()
     except targets.TargetError:
@@ -524,26 +529,94 @@ def find_static_libc(opts: Options, diags: Diagnostics) -> str:
     return libc
 
 
+def static_openssl(opts: Options, libc: str, libs: list[str], link_args: list[str],
+                   diags: Diagnostics) -> tuple[str, bool]:
+    """(the OpenSSL directory of a static build, ok): "" when the program
+    links no `crypto` library; not ok after D012 when there is none for this libc.  The
+    program links libcrypto when `std.crypto.aes` / `rsa` or a user
+    `@link("crypto")` is in it (phase 7e, decisions D-459)."""
+    from . import staticlink
+    wanted = "crypto" in libs
+    for a in link_args:
+        if a == "-lcrypto":
+            wanted = True
+    if not wanted:
+        return "", True
+    tinfo = opts.target()
+    ossl, why = staticlink.find_openssl(tinfo.arch, libc, opts.openssl)
+    if ossl == "":
+        diags.error("D012", f"no OpenSSL for `{tinfo.triple}`", None,
+                    notes=[why, "`std.crypto` (and a `@link(\"crypto\")`) links libcrypto.a, which is built "
+                           "against the LLVM-libc in use"],
+                    help="build it once with `uv run python tools/openssl_build.py` (about a minute; it fills "
+                         + staticlink.cache_root() + "), or name a directory with `--openssl DIR`, "
+                         "`[build] openssl` or `$" + staticlink.OPENSSL_ENV + "` (decisions D-459)")
+        return "", False
+    why = staticlink.check_openssl_archive(ossl, tinfo.arch)
+    if why != "":
+        diags.error("D012", f"the OpenSSL in `{ossl}` cannot be used for `{tinfo.triple}`", None, notes=[why],
+                    help="rebuild it with `uv run python tools/openssl_build.py --arch " + tinfo.arch
+                         + "`, or name the entry of this architecture (decisions D-460)")
+        return "", False
+    return ossl, True
+
+
+def unused_crypto(res: Result, libc: str, arch: str, libs: list[str], link_args: list[str]) -> bool:
+    """True when the static link needs nothing from libcrypto although
+    `crypto` is in the program's libraries: an imported but unused
+    `std.crypto.aes` / `rsa` (or `@link("crypto")` block) leaves every symbol
+    to LLVM-libc, so no OpenSSL entry is asked for (decisions D-460).  A
+    `-lcrypto` link argument is always linked."""
+    from . import staticlink
+    if "crypto" not in libs or "-lcrypto" in link_args:
+        return False
+    assert res.object_code is not None
+    rest = [lib for lib in libs if lib != "crypto"]
+    return len(staticlink.missing_symbols(res.object_code, libc, arch, link_args, rest, "")) == 0
+
+
+def refused_static_libs(libs: list[str], diags: Diagnostics) -> bool:
+    """D012 for each `@link` library a static build cannot link (``dl``,
+    ``ssl``); False when there was one."""
+    from . import staticlink
+    _, refused = staticlink.link_flags(libs)
+    for lib, why in refused:
+        diags.error("D012", f"`@link(\"{lib}\")` is not available in static builds", None,
+                    notes=[why], help="build without `--static` to link it (decisions D-450, D-459)")
+    return len(refused) == 0
+
+
 def check_static_symbols(res: Result, opts: Options, libc: str, libs: list[str], link_args: list[str],
-                         diags: Diagnostics) -> bool:
+                         diags: Diagnostics, openssl: str = "") -> bool:
     """D012 for every function the static link would leave undefined
     (decisions D-450): at compile time, with the declaring `extern`'s line
     when the program is at hand, instead of a linker error."""
     from . import staticlink
     assert res.object_code is not None
     tinfo = opts.target()
-    missing = staticlink.missing_symbols(res.object_code, libc, tinfo.arch, link_args, libs)
+    missing = staticlink.missing_symbols(res.object_code, libc, tinfo.arch, link_args, libs, openssl)
     if len(missing) == 0:
         return True
     _, own_needs = staticlink.elf_symbols(res.object_code)
+    crypto_names: set[str] | None = None
     for name in missing:
-        span = res.extern_spans.get(name)
+        # an `extern` line only when the program's object needs the name: a
+        # same-named `extern` elsewhere (std.sys.macos's `stat`) is not the
+        # cause when an archive of the link needs it (D-460)
+        span = res.extern_spans.get(name) if name in own_needs else None
         help_text = staticlink.REPLACEMENTS.get(name, "")
+        if help_text == "" and openssl == "" and name in own_needs:
+            if crypto_names is None:
+                crypto_names = libcrypto_names(tinfo.arch, libc)
+            if name in crypto_names:
+                help_text = ("`" + name + "` is a libcrypto function: put its `extern` in an `@link(\"crypto\")` "
+                             "block, or call `std.crypto` (decisions D-460)")
         if help_text == "" and name.startswith("__"):
             help_text = ("neither LLVM-libc nor compiler-rt's builtins define `" + name + "`; build without "
                          "`--static`")
         elif help_text == "":
-            help_text = ("LLVM-libc does not define `" + name + "`; call `std` instead, or build without `--static`")
+            help_text = ("LLVM-libc" + (" and libcrypto do" if openssl != "" else " does") + " not define `" + name
+                         + "`; call `std` instead, or build without `--static`")
         notes: list[str] = []
         if span is None:
             if name in own_needs:
@@ -551,8 +624,23 @@ def check_static_symbols(res: Result, opts: Options, libc: str, libs: list[str],
             else:
                 notes.append("an object or archive of the link arguments refers to it")
         diags.error("D012", f"`{name}` is not available in static builds", span,
-                    label="not defined by LLVM-libc" if span is not None else "", help=help_text, notes=notes)
+                    label=("not defined by LLVM-libc" + (" or libcrypto" if openssl != "" else "")) if span is not None else "",
+                    help=help_text, notes=notes)
     return False
+
+
+def libcrypto_names(arch: str, libc: str) -> set[str]:
+    """What the OpenSSL entry for ``libc`` defines (empty when there is
+    none): the D012 of a libcrypto function the program does not
+    `@link("crypto")` says where it lives."""
+    from . import staticlink
+    ossl, _ = staticlink.find_openssl(arch, libc, None)
+    if ossl == "":
+        entries = staticlink.openssl_entries(arch)  # one of another libc still names the functions
+        if len(entries) == 0:
+            return set()
+        ossl = entries[0]
+    return staticlink.archive_index(os.path.join(ossl, "lib", "libcrypto.a"))
 
 
 def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None:
@@ -587,8 +675,6 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         res.scope = resolve.resolve(res.module, diags, opts.stdlib, res.search, opts.entry_main,
                                     extra=opts.test_files, implicit=implicit)
         check_std_target(res.scope, opts.target_triple, diags)
-        if opts.target().static:
-            resolve.check_static_imports(res.scope, diags)
     elif stage == "sema":
         from . import embed
         from . import sema
@@ -667,13 +753,21 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
             libs.append("m")
         largs = link_args_of(res, opts)
         libc = ""
+        ossl = ""
         if opts.target().static:
+            if not refused_static_libs(libs, diags):
+                return
             libc = static_libc(res, opts, diags)
             if libc == "":
                 return
-            if not check_static_symbols(res, opts, libc, libs, largs, diags):
+            if unused_crypto(res, libc, opts.target().arch, libs, largs):
+                libs = [lib for lib in libs if lib != "crypto"]
+            ossl, ok = static_openssl(opts, libc, libs, largs, diags)
+            if not ok:
                 return
-        if link(res.object_code, opts.output, libs, opts.target_triple, diags, largs, libc):
+            if not check_static_symbols(res, opts, libc, libs, largs, diags, ossl):
+                return
+        if link(res.object_code, opts.output, libs, opts.target_triple, diags, largs, libc, ossl):
             res.exe_path = opts.output
     elif stage == "ir_file":
         from . import codegen
@@ -1523,7 +1617,7 @@ def needs_libm(ir_text: str) -> bool:
 
 
 def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
-         diags: Diagnostics, link_args: list[str] | None = None, libc_dir: str = "") -> bool:
+         diags: Diagnostics, link_args: list[str] | None = None, libc_dir: str = "", openssl_dir: str = "") -> bool:
     """Link one object file into the executable ``output``: the object,
     then ``link_args`` (`[build] link_args`, `--link-arg`; phase 6a, D-337),
     then ``-l`` for each `@link` library.  D002 on failure, with the
@@ -1545,7 +1639,7 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
             f.write(object_code)
         cmd = linker_command()
         if libc_dir != "":
-            return static_link(cmd, obj_path, output, libs, triple, diags, link_args or [], libc_dir)
+            return static_link(cmd, obj_path, output, libs, triple, diags, link_args or [], libc_dir, openssl_dir)
         if triple and "clang" in os.path.basename(cmd[0]):
             cmd.append("--target=" + triple)
         if triple and targets.os_of_triple(triple) == "macos":
@@ -1588,7 +1682,7 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
 
 
 def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], triple: str | None,
-                diags: Diagnostics, link_args: list[str], libc_dir: str) -> bool:
+                diags: Diagnostics, link_args: list[str], libc_dir: str, openssl_dir: str = "") -> bool:
     """The static link of ``link`` (phase 7d, decisions D-448)."""
     from . import staticlink
     t = triple if triple else targets.static_triple(targets.host_triple_guess())
@@ -1598,13 +1692,9 @@ def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], trip
                     notes=["a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of "
                            "LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it (decisions D-448)"])
         return False
-    flags, refused = staticlink.link_flags(libs)
-    if len(refused) > 0:
-        for lib, why in refused:
-            diags.error("D012", f"`@link(\"{lib}\")` is not available in static builds", None,
-                        notes=[why], help="build without `--static` to link it (decisions D-452)")
+    if not refused_static_libs(libs, diags):
         return False
-    cmd = staticlink.static_link_command(cc, libc_dir, t, arch, obj_path, output, link_args, libs)
+    cmd = staticlink.static_link_command(cc, libc_dir, t, arch, obj_path, output, link_args, libs, openssl_dir)
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     except OSError as exc:

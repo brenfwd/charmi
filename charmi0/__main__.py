@@ -103,7 +103,7 @@ usage: python -m charmi0 <command> FILE [options]
 commands:
   build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH]
              [--emit-obj PATH] [--link-arg FLAG]... [--target TRIPLE] [--cpu NAME] [--target-features +a,-b] [--main-stack SIZE]
-             [--leak-check] [--static|--no-static] [--llvm-libc DIR] [--error-format=human|short] [--dump-cir]
+             [--leak-check] [--static|--no-static] [--llvm-libc DIR] [--openssl DIR] [--error-format=human|short] [--dump-cir]
              [--stdlib DIR] [-I DIR]... [--package-cache DIR] [--no-cache]
       compile FILE (and the modules it imports) to a native executable
       (--cpu NAME: `generic` (default), `native` or a CPU such as
@@ -157,7 +157,10 @@ commands:
   `--target x86_64-unknown-linux-llvm`, which implies --static); x86-64 and
   AArch64 Linux only.  --llvm-libc DIR (also `[build] llvm-libc = "DIR"`,
   else $CHARMI0_LLVM_LIBC, else the cache `tools/llvm_libc_build.py` fills):
-  the LLVM-libc install.  A function static builds lack is error D012 at
+  the LLVM-libc install.  --openssl DIR (also `[build] openssl = "DIR"`,
+  else $CHARMI0_OPENSSL, else the cache `tools/openssl_build.py` fills):
+  the OpenSSL install `std.crypto` links (libcrypto.a built against that
+  LLVM-libc).  A function static builds lack is error D012 at
   compile time (spec 8.3; docs/std.md "Static builds")
   --link-arg FLAG (build, run, test; repeatable; also --link-arg=FLAG):
   passed to the C compiler that links, after the program's objects and
@@ -271,6 +274,8 @@ class CliArgs:
         # --llvm-libc DIR: the LLVM-libc install of a static build.
         self.static: bool | None = None
         self.llvm_libc: str | None = None
+        # --openssl DIR: the OpenSSL install `std.crypto` links statically.
+        self.openssl: str | None = None
         self.help = False
         # `test` (phase 5a, decisions D-216): `--filter TEXT` (repeatable)
         # and `--exact`.
@@ -461,6 +466,14 @@ def parse_args(argv: list[str]) -> CliArgs:
                 args.llvm_libc = a[len("--llvm-libc="):]
             if args.llvm_libc == "":
                 raise UsageError("`--llvm-libc` needs a directory")
+        elif a == "--openssl" or a.startswith("--openssl="):
+            if a == "--openssl":
+                args.openssl = take_value(argv, i, a)
+                i += 1
+            else:
+                args.openssl = a[len("--openssl="):]
+            if args.openssl == "":
+                raise UsageError("`--openssl` needs a directory")
         elif a == "--package-cache":
             args.package_cache = take_value(argv, i, a)
             i += 1
@@ -680,6 +693,7 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.leak_check = args.leak_check
     opts.static = args.static
     opts.llvm_libc = args.llvm_libc
+    opts.openssl = args.openssl
     opts.link_args = list(args.link_args)
     opts.emit_obj_path = args.emit_obj
     opts.use_cache = not args.dump_cir  # --dump-cir needs the CIR itself
@@ -757,6 +771,7 @@ def front_options(args: CliArgs) -> driver.Options:
     opts.target_info = args.target_info
     opts.static = args.static
     opts.llvm_libc = args.llvm_libc
+    opts.openssl = args.openssl
     opts.link_args = list(args.link_args)
     opts.use_cache = True
     return opts

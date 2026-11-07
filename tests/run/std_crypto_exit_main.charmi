@@ -1,0 +1,54 @@
+// OpenSSL at the end of the process (phase 7e, decisions D-459): a program
+// that used std.crypto returns from `main` and the process ends with status
+// 0.  LLVM-libc's `exit()` runs the exiting thread's TSS destructors and
+// then the atexit handlers, libcrypto's `OPENSSL_cleanup` among them.
+// LLVM-libc 22.1.2 did not clear a slot before its destructor, so the
+// cleanup freed the thread-local record a second time and Scudo aborted
+// ("invalid chunk state when deallocating"); 7e built libcrypto
+// `no-atexit` then.  LLVM main clears the slot (D-500), so the option is
+// gone (D-460) and this test fails if the double free comes back.  The cipher is used on the
+// main thread and on a second thread, both of which end before the process.
+// expect-output:
+// main: sealed and opened: true
+// thread: sealed and opened: true
+// done
+import std.crypto.aes
+import std.crypto.ct
+import std.io
+import std.str.fmt
+import std.thread
+
+const KEY: [32]u8 = [3u8] ** 32
+const NONCE: [12]u8 = [4u8] ** 12
+
+fn round_trip() aes.CryptoError!bool {
+    var g = aes.Aes256Gcm.init(&KEY)?
+    errdefer g.deinit()
+    var sealed: [11]u8 = [0u8] ** 11
+    var tag: [16]u8 = [0u8] ** 16
+    g.seal(&NONCE, "aad", "hello world", &mut sealed, &mut tag)?
+    var back: [11]u8 = [0u8] ** 11
+    g.open(&NONCE, "aad", &sealed, &tag, &mut back)?
+    g.deinit()
+    Ok(ct.eq(&back, "hello world"))
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    fmt("main: sealed and opened: {}\n", round_trip()?).write_to(w)?
+    let ok = match thread.spawn(env.allocator(), 128 * 1024, fn || () bool {
+        match round_trip() {
+            Ok(b) => b,
+            Err(_) => false,
+        }
+    }) {
+        Ok(h) => h.join(),
+        Err((_, f)) => f(),
+    }
+    fmt("thread: sealed and opened: {}\n", ok).write_to(w)?
+    w.print("done\n")?
+    env.finish()
+    Ok({})
+}

@@ -735,3 +735,54 @@ class DependencyPackageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+STATIC_CRYPTO_FILES = {
+    "charmi.toml": '[package]\nname = "staticcrypto"\n\n[build]\nstatic = true\n',
+    "src/main.charmi": """\
+        import std.crypto.aes
+        import std.crypto.rsa.RsaPublicKey
+        import wrapper
+
+        pub fn main() i32 { wrapper.f() }
+        """,
+    "src/wrapper.charmi": """\
+        import std.crypto.aes
+
+        pub fn f() i32 {
+            match aes.Aes256Gcm.init(&([7u8] ** 32)) {
+                Ok(g) => {
+                    g.deinit()
+                    0
+                },
+                Err(_) => 1,
+            }
+        }
+        """,
+}
+
+
+class StaticCryptoTest(unittest.TestCase):
+    """Phase 7e (decisions D-459): `std.crypto.aes` / `rsa` are available in
+    static builds, so a package with `[build] static = true` that imports them
+    -- in the entry module, as an item import, in another module -- shows no
+    diagnostic (phase 7d reported D012 at each import)."""
+
+    def test_no_diagnostic_for_crypto_imports_in_a_static_package(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-static-crypto-"))
+        c = LspClient()
+        try:
+            texts = {}
+            for rel, text in STATIC_CRYPTO_FILES.items():
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                texts[rel] = textwrap.dedent(text)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(texts[rel])
+            c.initialize()
+            for rel in ("src/main.charmi", "src/wrapper.charmi"):
+                diags = c.open(uri_of(os.path.join(tmp, rel)), texts[rel])
+                self.assertEqual(diags, [], (rel, diags))
+        finally:
+            c.shutdown_and_exit()
+            shutil.rmtree(tmp, ignore_errors=True)

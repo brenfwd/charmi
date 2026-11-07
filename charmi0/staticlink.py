@@ -12,6 +12,13 @@ and is made by ``tools/llvm_libc_build.py`` into the cache entry
 ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``.  ``find_libc`` takes the
 newest complete entry of the architecture when no directory is named.
 
+An OpenSSL directory (phase 7e, D-459) holds ``lib/libcrypto.a`` and
+``include/openssl/`` and is made by ``tools/openssl_build.py`` into
+``<cache>/openssl-<version>-<arch>-<recipe-hash>/``; ``find_openssl`` takes the
+newest complete entry built against the recipe of the LLVM-libc directory in use.
+A program links it only when it needs ``crypto`` (``std.crypto.aes`` / ``rsa``
+or a user ``@link("crypto")``).
+
 This module imports only the standard library, so ``tools/llvm_libc_probe.py``
 (run with ``python -I``) can read archives with the same code the compiler
 uses: ``ar_members`` / ``archive_symbols`` (a GNU or BSD ``ar`` of ELF64
@@ -22,6 +29,7 @@ object: defined and undefined global symbols).
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import struct
 
@@ -29,6 +37,12 @@ import struct
 REQUIRED_FILES = ("lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o")
 LIBC_ENV = "CHARMI0_LLVM_LIBC"
 CACHE_ENV = "CHARMI0_LLVM_LIBC_CACHE"
+# The OpenSSL directory (phase 7e, D-459; ``tools/openssl_build.py``): the
+# cache entry ``openssl-<version>-<arch>-<recipe>/`` holds ``lib/libcrypto.a``
+# and ``include/openssl/``; ``--openssl DIR`` / ``[build] openssl`` /
+# ``$CHARMI0_OPENSSL`` name another.
+OPENSSL_ENV = "CHARMI0_OPENSSL"
+OPENSSL_REQUIRED = ("lib/libcrypto.a", "include/openssl/opensslv.h")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
@@ -54,8 +68,7 @@ COMPILER_EMITTED = (
 LIBS_IN_LIBC = ("c", "m", "pthread", "rt", "util")
 LIBS_REFUSED = {
     "dl": "`dlopen` needs a dynamic loader, which static executables do not have",
-    "crypto": "OpenSSL is built for glibc and cannot be linked against LLVM-libc",
-    "ssl": "OpenSSL is built for glibc and cannot be linked against LLVM-libc",
+    "ssl": "libssl is not built for static executables; std has no TLS",
 }
 
 
@@ -99,6 +112,8 @@ def cache_entries(arch: str) -> list[str]:
     for name in names:
         d = os.path.join(root, name)
         marker = os.path.join(d, "COMPLETE")
+        if name.startswith("openssl-"):
+            continue
         if ("-" + arch + "-") in name and os.path.isfile(marker) and check_dir(d, arch) == "":
             found.append((os.path.getmtime(marker), d))
     found.sort(reverse=True)
@@ -124,6 +139,106 @@ def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
     if len(got) > 0:
         return got[0], ""
     return "", "no complete entry for `" + arch + "` in `" + cache_root() + "`"
+
+
+# -- the OpenSSL directory (phase 7e, D-459) ---------------------------------------
+
+def libc_recipe(libc_dir: str) -> str:
+    """The recipe hash of an LLVM-libc directory: the ``recipe HASH`` of its
+    ``VERSION`` file, else the 12 hex digits ending its name; "" for a
+    directory carrying neither (a hand-made one)."""
+    try:
+        with open(os.path.join(libc_dir, "VERSION"), encoding="utf-8") as f:
+            m = re.search(r"recipe ([0-9a-f]{12})", f.read())
+        if m is not None:
+            return m.group(1)
+    except OSError:
+        pass
+    m2 = re.search(r"-([0-9a-f]{12})$", os.path.basename(os.path.normpath(libc_dir)))
+    if m2 is not None:
+        return m2.group(1)
+    return ""
+
+
+def check_openssl_dir(path: str) -> str:
+    """Why ``path`` is no OpenSSL directory ("" when it is): it needs
+    ``lib/libcrypto.a`` and ``include/openssl/``."""
+    if not os.path.isdir(path):
+        return f"`{path}` is not a directory"
+    for rel in OPENSSL_REQUIRED:
+        if not os.path.isfile(os.path.join(path, rel)):
+            return f"`{path}` has no `{rel}`"
+    return ""
+
+
+def openssl_entries(arch: str) -> list[str]:
+    """The complete OpenSSL cache entries for ``arch``, newest first."""
+    root = cache_root()
+    found: list[tuple[float, str]] = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    for name in names:
+        d = os.path.join(root, name)
+        marker = os.path.join(d, "COMPLETE")
+        if (name.startswith("openssl-") and ("-" + arch + "-") in name and os.path.isfile(marker)
+                and check_openssl_dir(d) == ""):
+            found.append((os.path.getmtime(marker), d))
+    found.sort(reverse=True)
+    return [d for _, d in found]
+
+
+def openssl_built_against(openssl_dir: str) -> str:
+    """The LLVM-libc recipe the entry's ``VERSION`` says it was built against
+    ("" when it does not say)."""
+    try:
+        with open(os.path.join(openssl_dir, "VERSION"), encoding="utf-8") as f:
+            m = re.search(r"built against LLVM-libc ([0-9a-f]{12})", f.read())
+    except OSError:
+        return ""
+    return m.group(1) if m is not None else ""
+
+
+def find_openssl(arch: str, libc_dir: str, explicit: str | None) -> tuple[str, str]:
+    """The OpenSSL directory for ``arch`` and "", or "" and why none:
+    ``explicit`` (``--openssl``, ``[build] openssl``), else ``$CHARMI0_OPENSSL``,
+    else the newest complete cache entry built against the recipe of the
+    LLVM-libc directory in use (a libc directory that names no recipe pairs
+    with any entry).  A named directory is used as is, whatever its libc."""
+    if explicit is not None and explicit != "":
+        why = check_openssl_dir(explicit)
+        if why != "":
+            return "", why
+        return explicit, ""
+    env = os.environ.get(OPENSSL_ENV, "").strip()
+    if env != "":
+        why = check_openssl_dir(env)
+        if why != "":
+            return "", "`$" + OPENSSL_ENV + "`: " + why
+        return env, ""
+    want = libc_recipe(libc_dir) if libc_dir != "" else ""
+    stale: list[str] = []
+    for d in openssl_entries(arch):
+        have = openssl_built_against(d)
+        if want == "" or have == want:
+            return d, ""
+        stale.append(os.path.basename(d))
+    if len(stale) > 0:
+        return "", ("the OpenSSL entries in `" + cache_root() + "` (" + ", ".join(stale) + ") were built against "
+                    "another LLVM-libc than `" + libc_dir + "` (recipe " + want + ")")
+    return "", "no complete OpenSSL entry for `" + arch + "` in `" + cache_root() + "`"
+
+
+def rand_seed_problem(configuration_h: str, path: str) -> str:
+    """"" when the text of an entry's ``include/openssl/configuration.h``
+    seeds the random number generator from ``getrandom`` only (item 5c),
+    else why not."""
+    seeds = sorted(set(re.findall(r"^\s*#\s*define\s+(OPENSSL_RAND_SEED_[A-Z0-9_]+)", configuration_h, re.M)))
+    if seeds != ["OPENSSL_RAND_SEED_GETRANDOM"]:
+        got = ", ".join(seeds) if len(seeds) > 0 else "no OPENSSL_RAND_SEED_*"
+        return "`" + path + "` defines " + got + ", expected only OPENSSL_RAND_SEED_GETRANDOM"
+    return ""
 
 
 def is_clang(cc: list[str]) -> bool:
@@ -160,12 +275,16 @@ def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
 
 
 def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, obj_path: str, output: str,
-                        link_args: list[str], libs: list[str]) -> list[str]:
+                        link_args: list[str], libs: list[str], openssl_dir: str = "") -> list[str]:
     """The command that links ``obj_path`` into the static, non-PIE
     executable ``output`` against ``libc_dir``:
 
         CC [--target=T] -static -nostdlib -nostartfiles
-           -o OUT crt1.o crti.o OBJ LINK_ARGS -LDIR/lib -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o
+           -o OUT crt1.o crti.o OBJ LINK_ARGS [-LSSL/lib] -LDIR/lib -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o
+
+    ``-lcrypto`` (an `@link("crypto")`, which ``std.crypto.aes`` / ``rsa``
+    carry) comes with ``-LSSL/lib`` of the OpenSSL directory and stands
+    before libc.a, which it needs (phase 7e, D-459).
 
     No ``-pthread`` (threads are in libc.a), no ``-Wl,-z,now`` (no dynamic
     loader to bind lazily), no macOS flag (D-447, D-448).  libc.a and libm.a
@@ -183,6 +302,8 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     cmd.append(obj_path)
     for a in link_args:
         cmd.append(a)
+    if openssl_dir != "":
+        cmd.append("-L" + os.path.join(openssl_dir, "lib"))
     cmd.append("-L" + lib)
     flags, _ = link_flags(libs)
     for f in flags:
@@ -369,7 +490,39 @@ def check_archives(libc_dir: str, arch: str) -> str:
     return ""
 
 
-def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str) -> list[str]:
+# ELF ``e_machine`` of each architecture (an archive of another one is refused).
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+MACHINE_ARCH = {62: "x86_64", 183: "aarch64"}
+
+
+def check_openssl_archive(openssl_dir: str, arch: str) -> str:
+    """Why ``lib/libcrypto.a`` of ``openssl_dir`` cannot be linked for
+    ``arch`` ("" when it can): it must be an ``ar`` archive of ELF objects
+    that define symbols, all for ``arch``.  A damaged archive, or an entry
+    of another architecture, is reported as such, not as a missing function
+    (D-460)."""
+    path = os.path.join(openssl_dir, "lib", "libcrypto.a")
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        return f"`{path}` cannot be read: {exc}"
+    members = ar_members(data)
+    objects = 0
+    for name, body in members:
+        if len(body) < 20 or body[:4] != b"\x7fELF":
+            continue
+        objects += 1
+        machine = struct.unpack_from("<H", body, 18)[0]
+        if machine != ELF_MACHINE.get(arch, -1):
+            other = MACHINE_ARCH.get(machine, "machine " + str(machine))
+            return f"`{path}` is built for {other}, not {arch} (its member `{name}`)"
+    if objects == 0 or len(archive_index(path)) == 0:
+        return f"`{path}` is not an archive with symbols (damaged or truncated)"
+    return ""
+
+
+def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, openssl_dir: str = "") -> list[str]:
     """The object and archive files a static link takes besides the
     program's object and libc: the plain file names among ``link_args`` and
     each ``-lNAME`` found as ``libNAME.a`` in the ``-L`` directories (and
@@ -381,6 +534,8 @@ def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str) -> list[s
             dirs.append(a[2:])
         elif not a.startswith("-") and os.path.isfile(a):
             files.append(a)
+    if openssl_dir != "":
+        dirs.append(os.path.join(openssl_dir, "lib"))
     dirs.append(os.path.join(libc_dir, "lib"))
     names: list[str] = []
     for a in link_args:
@@ -398,14 +553,15 @@ def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str) -> list[s
     return files
 
 
-def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: list[str], libs: list[str]) -> list[str]:
+def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: list[str], libs: list[str],
+                    openssl_dir: str = "") -> list[str]:
     """The symbols the static link of ``object_code`` (and the objects and
     archives it takes besides) leaves undefined, sorted: what the object
     and the extra inputs need, minus what they, ``libc.a`` and the compiler
     runtime define.  A name the linker defines itself (``_GLOBAL_OFFSET_TABLE_``,
     ``__ehdr_start``, ..) is not reported."""
     defined, needs = elf_symbols(object_code)
-    for p in extra_inputs(link_args, libs, libc_dir):
+    for p in extra_inputs(link_args, libs, libc_dir, openssl_dir):
         d, u = file_symbols(p)
         defined |= d
         needs |= u

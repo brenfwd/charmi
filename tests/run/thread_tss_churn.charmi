@@ -1,0 +1,71 @@
+// Concurrent short-lived threads that each set a pthread TSS value (a
+// malloc'd block) under a key whose destructor frees it, as libcrypto does per
+// thread (phase 7e review, decisions D-460).  LLVM-libc 22.1.2 ran the
+// destructors once: scudo's per-thread cache then stayed linked after the
+// thread ended, `join` unmapped its TLS block and the next thread's `malloc`
+// faulted in it (SIGSEGV in about every static run).  tools/llvm_libc_build.py
+// patches the destructor rounds in; tests/unit/test_static.py runs this
+// statically, the corpus runs it against glibc.
+// expect-output:
+// ok 200
+import std.collections.List
+import std.io
+import std.str.fmt
+import std.thread
+
+extern "c" {
+    fn pthread_key_create(k: *mut u32, d: extern "c" fn(*mut u8) void) i32
+    @stack_hint(512)
+    fn pthread_setspecific(k: u32, v: ?*u8) i32
+    @stack_hint(512)
+    fn malloc(n: usize) ?*mut u8
+    @stack_hint(512)
+    fn free(p: ?*mut u8) void
+}
+
+const N: u32 = 200
+
+extern "c" fn dtor(p: *mut u8) void {
+    unsafe { free(p) }
+}
+
+fn work(key: u32) u32 {
+    unsafe {
+        let p = malloc(64)
+        pthread_setspecific(key, p)
+    }
+    1
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    var o = env.stdout()
+    let w = dyn io.Writer(&mut o)
+    let alloc = env.allocator()
+    var kk: [1]u32 = [0u32]
+    let ks: []mut u32 = &mut kk
+    unsafe { pthread_key_create(ks.ptr, dtor) }
+    let key = kk[0]
+    var ok: u32 = 0
+    var b: u32 = 0
+    while b < N / 8 {
+        var hs = List(thread.JoinHandle(u32)).init(alloc)
+        var j: u32 = 0
+        while j < 8 {
+            match thread.spawn(alloc, 128 * 1024, fn |key| () u32 { work(key) }) {
+                Ok(h) => match hs.try_push(h) {
+                    Ok(_) => {},
+                    Err((_, back)) => { ok = ok +% back.join() },
+                },
+                Err((_, f)) => { ok = ok +% f() },
+            }
+            j = j +% 1
+        }
+        let he = for h in hs.drain() { ok = ok +% h.join() }
+        he.free_empty()
+        b = b +% 1
+    }
+    fmt("ok {}\n", ok).write_to(w)?
+    env.finish()
+    Ok({})
+}

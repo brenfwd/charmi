@@ -69,7 +69,15 @@
 # default run: with no cache in $CHARMI0_LLVM_LIBC_CACHE (default
 # ~/.cache/charmi0/llvm-libc) the stage prints why it skipped and passes;
 # CHARMI_STATIC_BUILD=1 builds it first, and CHARMI_CI=1 (CI mode) makes a
-# missing cache a failure by building it.  The test_static.py unit tests that
+# missing cache a failure by building it.  Phase 7e (decisions D-459) adds OpenSSL
+# to the stage: tools/openssl_build.py compiles libcrypto.a from the pinned 3.5.9
+# tarball against each LLVM-libc entry (about 75 s per architecture at -j4, 150 MB;
+# perl, the `gnumake` wheel and, once, the network for the 53 MB tarball), so
+# `std.crypto` works in static builds; the stage runs every std.crypto program, the
+# exit/thread/fiber programs, `charmi0 test std --static` (crypto modules included)
+# and the Minecraft server and bots built `--static` (CHARMI_MC_STATIC=1).
+# CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the OpenSSL entries too (a missing
+# tarball or perl is then a failing stage).  The test_static.py unit tests that
 # need no libc (command lists, D012, readers; a fake libc) run in the unit stage.
 #
 # CHARMI_CI_JOBS (default: the CPU count) scales the parallelism.  The full

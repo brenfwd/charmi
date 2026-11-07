@@ -627,11 +627,12 @@ OPTION_KEYED = (
     "main_stack", "tests", "test_runner", "test_scope", "test_files", "leak_check", "target_info",
     "package_cache", "front_only", "static",
 )
-# ``llvm_libc`` (phase 7d) names the directory the link reads LLVM-libc from:
-# a hit repeats the link, so it is not an input of the compile.
+# ``llvm_libc`` (phase 7d) and ``openssl`` (phase 7e) name the directories the
+# link reads LLVM-libc and OpenSSL from: a hit repeats the link, so they are not
+# inputs of the compile.
 OPTION_EXCLUDED = (
     "output", "emit_llvm_path", "emit_obj_path", "emit_deps_path", "embed_cache", "link_args", "use_cache",
-    "llvm_libc",
+    "llvm_libc", "openssl",
 )
 
 

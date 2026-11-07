@@ -101,7 +101,8 @@ class Manifest:
     * ``leak_check``: ``[build] leak_check`` (None: not given;
       ``--leak-check`` wins; phase 5f, D-255);
     * ``link_args``: ``[build] link_args``, linker flags (phase 6a, D-337);
-    * ``static`` / ``llvm_libc``: ``[build] static`` and ``llvm-libc`` (phase 7d, D-447);
+    * ``static`` / ``llvm_libc`` / ``openssl``: ``[build] static``, ``llvm-libc`` and
+      ``openssl`` (phase 7d, D-447; phase 7e, D-459);
     * ``source``: the file's text, for spans.
     """
 
@@ -122,6 +123,7 @@ class Manifest:
         # absolute (relative to this file's directory).
         self.static: bool | None = None
         self.llvm_libc: str | None = None
+        self.openssl: str | None = None
         # ``[build] link_args``: flags for the linker after the objects
         # (phase 6a, D-337; `--link-arg` adds more).
         self.link_args: list[str] = []
@@ -411,7 +413,8 @@ def read_package_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
 def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
     """``[build]`` (phase 5f, D-255): ``leak_check = true|false``;
     ``link_args = ["-L/opt/lib", ...]`` (phase 6a, D-337); ``static =
-    true|false`` and ``llvm-libc = "DIR"`` (phase 7d, D-447)."""
+    true|false``, ``llvm-libc = "DIR"`` (phase 7d, D-447) and ``openssl =
+    "DIR"`` (phase 7e, D-459)."""
     for key in table:
         value = table[key]
         if key == "link_args":
@@ -458,6 +461,13 @@ def read_build_table(m: Manifest, table: dict, diags: Diagnostics) -> None:
                             help='write e.g. `llvm-libc = "../llvm-libc"` (relative to charmi.toml; decisions D-447)')
                 continue
             m.llvm_libc = value if os.path.isabs(value) else os.path.join(m.dir, value)
+        elif key == "openssl":
+            if not isinstance(value, str) or value == "":
+                diags.error("D004", f"`build.openssl` in `{m.path}` must be a directory name",
+                            key_span(m.source, "build", key), label="not a non-empty string",
+                            help='write e.g. `openssl = "../openssl"` (relative to charmi.toml; decisions D-459)')
+                continue
+            m.openssl = value if os.path.isabs(value) else os.path.join(m.dir, value)
         else:
             diags.note(f"`build.{key}` in `{m.path}` is ignored", key_span(m.source, "build", key))
 

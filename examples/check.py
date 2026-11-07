@@ -270,17 +270,24 @@ def check_cross(target_args, cwd):
 
 
 # The examples also built `--static` (LLVM-libc, phase 7d) when the cache
-# tools/llvm_libc_build.py fills exists.
-STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi")
+# tools/llvm_libc_build.py fills exists; `40_crypto` also needs the OpenSSL
+# entry tools/openssl_build.py fills (phase 7e).
+STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi", "40_crypto.charmi")
+STATIC_NEEDS_OPENSSL = ("40_crypto.charmi",)
 
 
-def static_libc_note():
-    """None when LLVM-libc is in the cache; else why the static builds are skipped."""
+def static_libc_note(name=""):
+    """None when LLVM-libc (and, for an example that uses std.crypto, OpenSSL)
+    is in the cache; else why the static builds are skipped."""
     sys.path.insert(0, ROOT)
     from charmi0 import staticlink
     libc, why = staticlink.find_libc("x86_64", None)
     if libc == "":
         return "no LLVM-libc (" + why + "; `uv run python tools/llvm_libc_build.py`)"
+    if name in STATIC_NEEDS_OPENSSL:
+        ossl, why = staticlink.find_openssl("x86_64", libc, None)
+        if ossl == "":
+            return "no OpenSSL (" + why + "; `uv run python tools/openssl_build.py`)"
     return None
 
 
@@ -289,7 +296,7 @@ def check_static(path):
     executable that prints what the dynamic one does; None, or what went wrong."""
     if os.path.basename(path) not in STATIC_EXAMPLES:
         return None
-    why = static_libc_note()
+    why = static_libc_note(os.path.basename(path))
     if why is not None:
         print(f"note: {os.path.basename(path)} not built --static: {why}", flush=True)
         return None

@@ -238,9 +238,6 @@ def _do_stage(stage: str, a: Analysis, diags: D.Diagnostics) -> None:
         a.entry_main = False if in_workspace else is_entry_module(a.path)
         a.scope = resolve.resolve(a.module, diags, search=search, entry_main=a.entry_main, overlay=a.overlay)
         a.static = static_build(a, search)
-        if a.static:
-            # as `charmi0 check`: an OpenSSL module in a static build (phase 7d, D-452)
-            resolve.check_static_imports(a.scope, diags)
     elif stage == "sema":
         from .. import embed
         from .. import sema

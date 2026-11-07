@@ -7,6 +7,12 @@ shares it.  Under ./ci.sh it takes a token of the job server
 (tests/jobserver.py) while it runs.  `CHARMI_MC_BINARY` points the tests
 at a binary built elsewhere.  `bot_binary()` builds the bots
 (examples/minecraft/bot) the same way (`CHARMI_MC_BOT_BINARY`).
+
+`CHARMI_MC_STATIC=1` (ci.sh's `static` stage, phase 7e, decisions D-459)
+builds the server and the bots with `--static`: one self-contained
+executable each, std.crypto linked against OpenSSL built for LLVM-libc.  The
+cache key then includes the static flag and the `VERSION` of the LLVM-libc and
+OpenSSL entries in use, and `check_static` says whether a binary is static.
 """
 
 import fcntl
@@ -30,8 +36,41 @@ BOT_PKG = os.path.join(PKG, "bot")
 _BOT_BINARY = None
 
 
+def static_build():
+    return os.environ.get("CHARMI_MC_STATIC", "") == "1"
+
+
+def _entry_versions():
+    """The `VERSION` texts of the LLVM-libc and OpenSSL entries a static build
+    uses (they are inputs of the executable)."""
+    sys.path.insert(0, ROOT)
+    from charmi0 import staticlink
+    out = []
+    libc, _ = staticlink.find_libc("x86_64", None)
+    ossl, _ = staticlink.find_openssl("x86_64", libc, None)
+    for d in (libc, ossl):
+        try:
+            with open(os.path.join(d, "VERSION"), encoding="utf-8") as f:
+                out.append(f.read())
+        except OSError:
+            out.append("none:" + d)
+    return out
+
+
+def check_static(exe):
+    """Whether `exe` is a static executable (no program interpreter)."""
+    if shutil.which("readelf") is None:
+        return True
+    out = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
+    return "INTERP" not in out
+
+
 def _source_hash(pkg):
     h = hashlib.sha256()
+    if static_build():
+        h.update(b"static\n")
+        for v in _entry_versions():
+            h.update(v.encode())
     tops = [os.path.join(PKG, "src"), os.path.join(ROOT, "std"), os.path.join(ROOT, "charmi0")]
     if pkg != PKG:
         tops.insert(0, os.path.join(pkg, "src"))
@@ -62,13 +101,19 @@ def _build(pkg, name):
             env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
             t0 = time.time()
             with jobserver.token():  # one job of ./ci.sh's job server (tests/jobserver.py)
-                proc = subprocess.run([sys.executable, "-m", "charmi0", "build", "-O2", "--leak-check", "-o",
-                                       exe + ".tmp"], cwd=pkg, env=env, capture_output=True, text=True, timeout=600,
-                                      stdin=subprocess.DEVNULL)
+                cmd = [sys.executable, "-m", "charmi0", "build", "-O2", "--leak-check"]
+                if static_build():
+                    cmd.append("--static")
+                proc = subprocess.run(cmd + ["-o", exe + ".tmp"], cwd=pkg, env=env, capture_output=True, text=True,
+                                      timeout=600, stdin=subprocess.DEVNULL)
             if proc.returncode != 0:
                 raise RuntimeError(f"building {os.path.relpath(pkg, ROOT)} failed:\n" + proc.stdout + proc.stderr)
             os.replace(exe + ".tmp", exe)
-            sys.stderr.write(f"[tests/minecraft: built {name} in {time.time() - t0:.1f} s]\n")
+            kind = ", static" if static_build() else ""
+            sys.stderr.write(f"[tests/minecraft: built {name} in {time.time() - t0:.1f} s{kind}, "
+                             f"{os.path.getsize(exe)} bytes]\n")
+            if static_build() and not check_static(exe):
+                raise RuntimeError(f"{name} was built with --static but has a program interpreter")
     return exe
 
 

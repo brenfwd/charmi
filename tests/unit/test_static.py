@@ -340,19 +340,19 @@ pub fn main() i32 {
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("libc-here", r.stderr)
 
-    def test_a_long_import_chain_to_openssl_reports_once(self):
-        # nesting 1..N: the module closure of the D012 check is iterative with a visited set
+    def test_a_long_import_chain_to_openssl_checks_clean(self):
+        # nesting 1..N: std.crypto.aes is available in static builds (phase 7e,
+        # D-459), however deep the importing chain is; the failure, if any, is the link's
         pkg = os.path.join(self.d, "chain")
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "chain"\n\n[build]\nstatic = true\n')
         n = 60
         for k in range(n):
             nxt = "import m" + str(k + 1) + "\n" if k + 1 < n else "import std.crypto.aes\n"
-            write(os.path.join(pkg, "src", f"m{k}.charmi"), nxt + f"pub fn f{k}() u32 {{ {k} }}\n")
-        write(os.path.join(pkg, "src", "main.charmi"), "import m0\npub fn main() i32 {\n    let _ = m0.f0()\n    0\n}\n")
+            write(os.path.join(pkg, "src", f"m{k}.charmi"), nxt + f"pub fn step{k}() u32 {{ {k} }}\n")
+        write(os.path.join(pkg, "src", "main.charmi"), "import m0\npub fn main() i32 {\n    let _ = m0.step0()\n    0\n}\n")
         r = charmi0(["check"], cwd=pkg)
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertEqual(r.stderr.count("error[D012]"), 1, r.stderr)
-        self.assertIn(f"m{n - 1}.charmi:1", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("D012", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
     def test_manifest_values_are_checked(self):
@@ -477,8 +477,8 @@ pub fn main() i32 {
         self.assertIn("-Wl,--gc-sections", args)
 
     @slow
-    def test_dl_and_crypto_libraries_are_refused(self):
-        for lib in ("dl", "crypto"):
+    def test_dl_and_ssl_libraries_are_refused(self):
+        for lib in ("dl", "ssl"):
             src = write(os.path.join(self.d, lib + ".charmi"), f"""@link("{lib}")
 extern "c" {{ fn puts(s: *u8) i32 }}
 pub fn main() i32 {{
@@ -833,8 +833,9 @@ extern "c" fn decl_only(x: i32) i32
 
     @unittest.skipIf(not os.path.isfile("/usr/lib/x86_64-linux-gnu/libcrypto.a"), "no distribution libcrypto.a")
     def test_libcrypto_needs_glibc(self):
-        # D-452 / D-454: a distribution libcrypto.a needs glibc interfaces
-        # LLVM-libc has not, so static builds do not link OpenSSL
+        # the negative control of tests/unit/test_openssl.py (phase 7e, D-459):
+        # a distribution libcrypto.a needs glibc interfaces LLVM-libc has not
+        # (D-454), which is why OpenSSL is built from source
         defined, undefined = staticlink.file_symbols("/usr/lib/x86_64-linux-gnu/libcrypto.a")
         with open(ENTRYPOINTS["x86_64"], encoding="utf-8") as f:
             have = self.probe.entrypoint_names(f.read())
@@ -950,26 +951,16 @@ class ReviewFixTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
 
-    def test_std_static_leaves_the_crypto_facade_out(self):
-        # #1/#10: std/crypto.charmi `pub import`s aes and rsa, so it is left
-        # out with them, and no kept module imports a left-out one.
+    def test_std_static_runs_the_crypto_modules(self):
+        # phase 7e (D-459): `charmi0 test std --static` keeps std.crypto
         from charmi0 import testrun
         std = os.path.join(REPO, "std")
-        t = testrun.std_target(std, True)
+        t = testrun.std_target(std)
         kept = [os.path.relpath(f, std) for f in t.files]
-        for rel in testrun.OPENSSL_FILES:
-            self.assertNotIn(rel, kept)
-        self.assertIn("crypto.charmi", testrun.OPENSSL_FILES)
-        pat = re.compile(r"^\s*(pub\s+)?import\s+std\.([A-Za-z0-9_.]+)", re.M)
-        for rel in kept:
-            with open(os.path.join(std, rel), encoding="utf-8") as f:
-                for m in pat.finditer(f.read()):
-                    # the module file the import names (an item import names its parent's)
-                    parts = m.group(2).split(".")
-                    target = os.path.join(*parts) + ".charmi"
-                    if not os.path.isfile(os.path.join(std, target)) and len(parts) > 1:
-                        target = os.path.join(*parts[:-1]) + ".charmi"
-                    self.assertNotIn(target, testrun.OPENSSL_FILES, (rel, m.group(0)))
+        for rel in ("crypto.charmi", os.path.join("crypto", "aes.charmi"), os.path.join("crypto", "openssl.charmi"),
+                    os.path.join("crypto", "rsa.charmi")):
+            self.assertIn(rel, kept)
+        self.assertFalse(hasattr(testrun, "OPENSSL_FILES"))
 
     def test_llvm_environment_off_linux_is_d012_not_an_abort(self):
         # #12: the `-llvm` environment on Windows, macOS or an unknown
@@ -1179,8 +1170,16 @@ REAL_PROGRAMS = (
     "tests/run/fs_dirs.charmi", "tests/run/event_poll.charmi", "tests/run/fiber_child_output.charmi",
     "tests/run/recursive_depth_limit.charmi", "tests/run/thread_spawn.charmi", "tests/run/deep_stack_pkg",
     "tests/run/target_static_interactions.charmi", "tests/run/process_child_fds.charmi",
-    "examples/30_math_hash.charmi",
+    "tests/run/thread_tss_churn.charmi", "examples/30_math_hash.charmi",
 )
+
+
+# The programs that link libcrypto (phase 7e, D-459): `test_openssl.RealOpensslTests`
+# runs them statically; here only their object files are checked (the
+# functions of libcrypto itself are the OpenSSL entry's, not LLVM-libc's).
+OPENSSL_PROGRAMS = tuple("tests/run/std_crypto_" + n + ".charmi" for n in (
+    "gcm", "cfb8", "rsa", "connection", "leak", "random", "user_openssl", "interactions", "exit_main",
+    "exit_process", "exit_zero", "threads", "thread_churn")) + ("examples/40_crypto.charmi",)
 
 
 class ProgramCoverageTests(unittest.TestCase):
@@ -1203,7 +1202,7 @@ class ProgramCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="charmi-static-cov-") as tmp:
             # the headers of a libc for `errno` (D-457); the object needs no archive
             libc = make_fake_libc(os.path.join(tmp, "libc"), arch)
-            for prog in REAL_PROGRAMS:
+            for prog in REAL_PROGRAMS + OPENSSL_PROGRAMS:
                 with self.subTest(prog=prog, arch=arch):
                     obj = os.path.join(tmp, os.path.basename(prog) + ".o")
                     flags = ["--target", triple, "--llvm-libc", libc, "--emit-obj", obj]
@@ -1212,7 +1211,8 @@ class ProgramCoverageTests(unittest.TestCase):
                     else:
                         r = charmi0(["build", os.path.join(REPO, prog)] + flags)
                     self.assertEqual(r.returncode, 0, r.stderr)
-                    res = self.probe.compare(self.probe.program_undefined(obj), self.have[arch], True)
+                    wanted = [n for n in self.probe.program_undefined(obj) if prog not in OPENSSL_PROGRAMS or n not in OPENSSL]
+                    res = self.probe.compare(wanted, self.have[arch], True)
                     self.assertEqual(res["missing_names"], [], prog)
                     # position-dependent code: no general-dynamic TLS (D-454)
                     self.assertNotIn("__tls_get_addr", self.probe.program_undefined(obj))

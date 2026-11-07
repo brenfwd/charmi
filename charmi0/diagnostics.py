@@ -340,7 +340,8 @@ ERROR_CODES: dict[str, str] = {
     "D011": "`unsafe` without a `// SAFETY:` comment",
     # `--static` (phase 7d, decisions D-447, D-450): no LLVM-libc for the
     # target, a target without static executables, a C compiler that is not
-    # clang, or a function, library or std module that static builds lack.
+    # clang, no OpenSSL entry for a program that links libcrypto (phase 7e,
+    # D-459), or a function or library that static builds lack.
     "D012": "static executables are not available",
     # The facts of the target's C headers (decisions D-457, D-458): the
     # headers could not be read, or say something std cannot use.

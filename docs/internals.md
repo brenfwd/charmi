@@ -3038,18 +3038,42 @@ none and, on Linux, `-llvm`; `-musl` is D005 with the help "use `--static`") is 
 `Options.target_info` / `target_triple` (D012 for macOS and Windows).  The build-cache keys include `static`
 (`buildcache.target_parts`, `OPTION_KEYED`); `llvm_libc` reaches only the link, which a hit repeats.
 
-After `resolve`, `resolve.check_static_imports` (also run by the language server for a package with `[build] static`) reports D012 at each import of `std.crypto.openssl`'s importers (aes, rsa:
-OpenSSL is built for glibc).  The link stage resolves the libc directory (D012 "no LLVM-libc for ..." with the build
-command; D012 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), runs
+No import check runs after `resolve` any more (phase 7d's `check_static_imports` is gone, D-459): `std.crypto` is available
+in static builds.  The link stage first reports D012 for the `@link` libraries a static build refuses
+(`refused_static_libs`: `dl`, `ssl`), resolves the libc directory (D012 "no LLVM-libc for ..." with the build
+command; D012 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), drops `crypto` from the
+libraries when the object and the link arguments need nothing LLVM-libc lacks (`driver.unused_crypto`: an imported but unused
+`std.crypto.aes`, D-460; a `-lcrypto` link argument always stays), resolves the OpenSSL
+directory when the program links `crypto` (`driver.static_openssl`, `staticlink.find_openssl`: `--openssl` /
+`[build] openssl`, `$CHARMI0_OPENSSL`, else the newest complete `openssl-*-<arch>-*` entry whose `VERSION` says it was built against
+the libc recipe in use; D012 "no OpenSSL for ..." with the build command; D012 "cannot be used for <triple>" when
+`staticlink.check_openssl_archive` finds `lib/libcrypto.a` no ELF archive with symbols or built for another architecture, by
+the members' `e_machine`, D-460), runs
 `check_static_symbols` (every undefined symbol of the object and of the `--link-arg` objects/archives
 that no `libc.a`, builtins or object defines is D012 at its `extern` declaration, with `staticlink.REPLACEMENTS`'
-help; the span comes from `Result.extern_spans`, kept in the build cache) and calls `link(.., libc_dir)`, i.e.
-`driver.static_link`: `CC [--target=T] -static -nostdlib -nostartfiles -o OUT crt1.o crti.o OBJ LINK_ARGS -LDIR/lib
+help; `libcrypto.a` is one of those archives; the span comes from `Result.extern_spans`, kept in the build cache, and is used
+only for a name the program's own object needs, so a same-named `extern` elsewhere is never blamed for an archive's need; a
+name the object needs that the cache's OpenSSL entry defines gets the help to put it in an `@link("crypto")` block,
+`driver.libcrypto_names`, D-460) and calls
+`link(.., libc_dir, openssl_dir)`, i.e.
+`driver.static_link`: `CC [--target=T] -static -nostdlib -nostartfiles -o OUT crt1.o crti.o OBJ LINK_ARGS [-LSSL/lib] -LDIR/lib
 -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o` (the archives by path: `zig cc` reads `-lc` as its own libc;
-`-static` alone gives `ET_EXEC`, D-455).  A `$CC` that is not clang is D012; a failed cross link gets
+`-static` alone gives `ET_EXEC`, D-455; `-lcrypto`, only when the program's libs hold `crypto`, stands before libc.a).  A `$CC` that is not clang is D012; a failed cross link gets
 `cross_link_hint`'s `zig cc -target <arch>-linux-none`.  `--target` with the `llvm` environment on another OS or an
-unknown architecture is D012 in `settle_static`.  `testrun.OPENSSL_FILES` (left out of `charmi0 test std --static`)
-includes the facade std/crypto.charmi.
+unknown architecture is D012 in `settle_static`.  `charmi0 test std --static` runs every std module, the crypto ones included.
+
+tools/openssl_build.py (D-459; stdlib + `staticlink`) builds the OpenSSL entry: it extracts the pinned tarball under
+`<cache>/src/`, runs `perl Configure` (`-nostdinc`, the clang resource headers and the libc entry's headers, nothing else:
+no shim; what LLVM-libc 22.1.2 lacked the pinned main commit has, D-460, D-500)
+out of tree with the option table `OPTIONS` (one comment per option), then `make build_generated` and `make libcrypto.a` (two
+runs: one `make` with both targets compiled the asn1 files before the generated headers existed), audits the archive
+(`archive_audit`: what it needs and does not define, minus `libc.a`, `libm.a` and the builtins, must be empty; the list is the
+entry's `UNDEFINED` file), checks `configuration.h` seeds from `getrandom` only (`staticlink.rand_seed_problem`) and writes
+`lib/libcrypto.a`, `include/openssl/`, `LICENSE.txt`, `VERSION`, `UNDEFINED`, `COMPLETE` (last).  The recipe hash covers the version, the
+tarball sha256, the architecture, the option table, `clang --version` and the libc recipe; not
+`--jobs` or the cache location, and the libc include path is relative to the build directory, so the archive's
+bytes do not either (D-460); `<cache>/.<entry>.lock` (`flock`) makes a second build of one entry wait.  tests/unit/test_openssl.py tests it with fake `perl` / `make` / `clang` scripts and a fake
+tarball; its `RealOpensslTests` need the built entries.
 
 `std.target.is_static()` is the typed intrinsic `target.is_static` (`sema.TYPED_INTRINSICS`, an `HBoolLit`).  std has no
 static-only C paths: the LLVM-libc cache entry is built with tools/llvm-libc-patches (D-456), so the start-up, std.sys

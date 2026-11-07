@@ -522,7 +522,9 @@ musl target and `--static` never means static glibc.  It is for x86-64 and
 AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
 builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmi0/llvm-libc`; about
 two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
-`$CHARMI0_LLVM_LIBC` name another install.  `std.target.is_static()` is a compile-time
+`$CHARMI0_LLVM_LIBC` name another install.  `tools/openssl_build.py` builds the OpenSSL
+`libcrypto.a` that `std.crypto` links (below; `--openssl DIR`, `[build] openssl` or
+`$CHARMI0_OPENSSL` name another).  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
 
 Static builds call the C library as dynamic builds do: std has no static-only
@@ -545,8 +547,8 @@ offsets come from compiling a probe against the headers.  The start-up maps the 
 thread's stack itself on every target (a guard page below it), so the `@recursive`
 limit is exact everywhere.  So files, pipes, sockets,
 `std.event` (epoll, `eventfd`), threads and fibers, `std.process`, `std.time`,
-`std.math`, `net.resolve` and `std.crypto.random` / `std.crypto.ct` / the hashes have
-the same API and results as in the dynamic build.  What differs:
+`std.math`, `net.resolve`, the hashes and all of `std.crypto` (`aes`, `rsa`, `random`,
+`ct`) have the same API and results as in the dynamic build.  What differs:
 
 * **Name resolution has no NSS.** LLVM-libc's `getaddrinfo` (patch 0013, musl's
   model) handles numeric addresses (the `inet_aton` forms and IPv6 with a numeric
@@ -555,11 +557,27 @@ the same API and results as in the dynamic build.  What differs:
   `domain` list and `options ndots: timeout: attempts:`; no `nsswitch.conf`, mDNS or
   LDAP, no TCP fallback (a truncated answer keeps the addresses that fit), no RFC 6724
   sorting (the results come in the order found) and `AI_ADDRCONFIG` is ignored.
-* **OpenSSL is not linked.** `std.crypto.aes` and `std.crypto.rsa` need `libcrypto`, whose
-  distribution builds are for glibc; importing either in a static build is D012 at the import.
+* **OpenSSL is built from source for LLVM-libc** (D-459).  A distribution's `libcrypto.a` is
+  built for glibc, so `tools/openssl_build.py` compiles OpenSSL 3.5 LTS (pinned, sha256-checked)
+  against the LLVM-libc entry's headers and links the result into a program that uses
+  `std.crypto.aes`, `std.crypto.rsa` or an `@link("crypto")`; a program without them links no
+  OpenSSL (a static hello is 0.7 MB, `examples/40_crypto` 5.9 MB, 4.8 MB stripped).  Only
+  `libcrypto` is built (no `libssl`: std has no TLS), with no engines, dynamic loading,
+  legacy provider, stdio or posix-io BIOs or config file, and `getrandom` as the
+  only entropy source; what LLVM-libc 22.1.2 lacked (`pthread_cond_*`, `getegid`, `usleep`)
+  LLVM-libc's main branch has (D-500), so OpenSSL is compiled against the entry's headers alone.  The entry
+  is `openssl-3.5.9-<arch>-<recipe>` in the LLVM-libc cache, tied to the libc recipe it was built
+  against.  The version is the entry's (the dynamic build uses the host's libcrypto, 3.2 or
+  later).  A missing entry is D012 "no OpenSSL for `<triple>`" with the build command; the build
+  needs `perl` (5, core modules), the `gnumake` wheel of the `libcbuild` group and, once, the
+  network for the 53 MB source tarball.
 * C code linked in (`--link-arg`) sees LLVM-libc, not glibc: its headers are `<install>/include`, and
   `fflush(NULL)` crashes there (flush the stream itself).
 * A C function the program declares that LLVM-libc lacks (`dlopen`, `gethostbyname`) is
   D012 at compile time, naming the declaration, not a linker error.  `@link("dl")` and
-  `@link("crypto")` are refused the same way; objects given with `--link-arg` are
-  linked as they are and their undefined symbols are checked too.
+  `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
+  checked against the OpenSSL entry's `libcrypto.a`; objects given with `--link-arg` are
+  linked as they are and their undefined symbols are checked too.  A program that imports
+  `std.crypto.aes` or `rsa` but calls nothing of it links no libcrypto and needs no OpenSSL
+  entry; an `--openssl` directory of another architecture, or a damaged `libcrypto.a`, is a
+  D012 naming it (D-460).

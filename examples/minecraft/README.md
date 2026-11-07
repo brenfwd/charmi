@@ -36,6 +36,20 @@ echo list >&3
 exec 3>&-                    # end of input: the server stops cleanly
 ```
 
+### Static build
+
+```
+cd examples/minecraft && uv run charmi0 build -O2 --static -o minecraft-server
+```
+
+makes one self-contained executable (6.2 MB; the dynamic build is 0.37 MB and needs the
+host's libc and libcrypto): copy that single file to a server with no libraries installed.
+The online mode's RSA key exchange and AES-128-CFB8 run on OpenSSL's `libcrypto` built for
+LLVM-libc (spec 8.3, docs/std.md "Static builds"); it needs the LLVM-libc and OpenSSL
+caches (`uv run python tools/llvm_libc_build.py && uv run python tools/openssl_build.py`).
+`CHARMI_MC_STATIC=1 uv run python -m unittest discover -s tests/minecraft` runs the tests
+below against the static server and bots.
+
 Options: `--port N` (0: any free port; `listening on HOST:PORT` is printed
 first either way), `--bind ADDR` (0.0.0.0), `--motd TEXT` (at most 1,024 bytes), `--max-players N`
 (20), `--compression-threshold N` (256; -1 turns compression off),
@@ -141,6 +155,9 @@ D-420 .. D-423 (6.1c).
   a placed block decoded from the region file independently and served
   after a restart, autosave, a region cut at 20 offsets, corrupt chunks, the
   fatal path) and shutdown, against a build made with `--leak-check`.
+* `CHARMI_MC_STATIC=1` (ci.sh's `static` stage) builds the server and the bots `--static` and
+  runs the same tests, the load test included, against them (`test_static_binary.py` checks they
+  have no program interpreter).
 * `test_load.py` (the `minecraft_load` stage): the server and 10 bots for
   20 s, both built with `--leak-check`.
 * `examples/check.py` builds this package and `bot/` at -O0, runs them with

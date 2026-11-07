@@ -120,8 +120,19 @@ def static_libc_aarch64() -> bool:
     return staticlink.find_libc("aarch64", None)[0] != ""
 
 
+def static_openssl_aarch64() -> bool:
+    """...and the OpenSSL built against it (`tools/openssl_build.py`, D-459)."""
+    from charmi0 import staticlink
+    libc = staticlink.find_libc("aarch64", None)[0]
+    return libc != "" and staticlink.find_openssl("aarch64", libc, None)[0] != ""
+
+
 def can_run_static_aarch64() -> bool:
     return can_run_aarch64() and static_libc_aarch64()
+
+
+def can_run_static_aarch64_openssl() -> bool:
+    return can_run_static_aarch64() and static_openssl_aarch64()
 
 
 def run_argv(triple: str, exe: str) -> list[str]:
@@ -923,18 +934,18 @@ class StdTests(unittest.TestCase):
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
 
     def test_std_tests_run_on_aarch64_linux_static(self):
-        # LLVM-libc, no sysroot: the AArch64 std tests run under qemu (the
-        # OpenSSL-backed modules are left out of a static build, D-452)
-        if zig() is None or not can_run_static_aarch64():
-            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc cache is missing", file=sys.stderr)
-            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc cache is missing")
+        # LLVM-libc, no sysroot: the AArch64 std tests run under qemu, the
+        # OpenSSL-backed modules too (libcrypto built against LLVM-libc, D-459)
+        if zig() is None or not can_run_static_aarch64_openssl():
+            print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / OpenSSL cache is missing", file=sys.stderr)
+            self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / OpenSSL cache is missing")
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
             self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"
         r = charmi0(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=1800)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
         self.assertRegex(r.stdout, r"test result: ok\. (\d+) passed")
-        self.assertIn("skipping the OpenSSL-backed modules", r.stderr)
+        self.assertNotIn("skipping the OpenSSL-backed modules", r.stderr)
 
     def test_no_hard_coded_page_size(self):
         found: list[str] = []

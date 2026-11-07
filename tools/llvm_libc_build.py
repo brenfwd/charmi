@@ -441,7 +441,13 @@ def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = Non
 
 def main(argv: list[str]) -> int:
     arches = ["x86_64", "aarch64"]
-    jobs = int(os.environ.get("CHARMI_CI_JOBS", "") or (os.cpu_count() or 4))
+    jobs = os.cpu_count() or 4
+    env_jobs = os.environ.get("CHARMI_CI_JOBS", "")
+    if env_jobs != "":
+        if not env_jobs.isdigit() or int(env_jobs) == 0:
+            sys.stderr.write("llvm_libc_build: $CHARMI_CI_JOBS needs a positive integer, not `" + env_jobs + "`\n")
+            return 2
+        jobs = int(env_jobs)
     keep = False
     source: str | None = None
     cache = staticlink.cache_root()
@@ -452,6 +458,9 @@ def main(argv: list[str]) -> int:
             arches = arches if argv[i + 1] == "all" else [argv[i + 1]]
             i += 1
         elif a == "--jobs" and i + 1 < len(argv):
+            if not argv[i + 1].isdigit() or int(argv[i + 1]) == 0:
+                sys.stderr.write("llvm_libc_build: --jobs needs a positive integer, not `" + argv[i + 1] + "`\n")
+                return 2
             jobs = int(argv[i + 1])
             i += 1
         elif a == "--cache" and i + 1 < len(argv):

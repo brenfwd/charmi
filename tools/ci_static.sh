@@ -1,20 +1,27 @@
 #!/bin/sh
-# ci.sh's `static` stage (phase 7d, decisions D-453): static executables
-# against LLVM-libc.  The LLVM-libc build (tools/llvm_libc_build.py with the
-# patch series tools/llvm-libc-patches, D-456; about 100 s at -j16 and 5.9 GB
-# peak for both architectures, NOT part of the default run) fills the
-# cache; with it this stage runs tests/unit/test_static.py's RealLibcTests
-# (hello, threads, fibers, sockets, name resolution, spawn, files, epoll and
-# deep recursion on x86-64 and, under qemu, AArch64; each checked to be a real
-# static executable), the header probes against the install, the AArch64 std
-# tests under qemu, and `charmi0 test std --static` natively.  Without the
-# cache it prints why it skipped and passes -- unless CHARMI_CI=1 (CI mode),
-# where it builds the cache (or fails), and CHARMI_STATIC_BUILD=1 builds it in
-# a developer run too.  Run in CLAUDE.md's memory-capped scope like all of
-# ci.sh; the build uses `ninja -j $CHARMI_CI_JOBS`.
+# ci.sh's `static` stage (phase 7d, decisions D-453; phase 7e, D-459): static
+# executables against LLVM-libc, and std.crypto against OpenSSL built from source
+# for it.  The LLVM-libc build (tools/llvm_libc_build.py with the
+# patch series tools/llvm-libc-patches, D-456; about 100 s and 5.9 GB
+# peak for both architectures) and the OpenSSL build (tools/openssl_build.py,
+# libcrypto.a for both architectures, about 75 s each at -j4 in a 150 MB
+# scope; the 53 MB source tarball is downloaded once and needs perl and the
+# `gnumake` wheel) fill the cache; both are NOT part of the default run.  With
+# the caches this stage runs tests/unit/test_static.py's RealLibcTests (hello,
+# threads, fibers, sockets, name resolution, spawn, files, epoll and deep
+# recursion on x86-64 and, under qemu, AArch64; each checked to be a real static
+# executable), tests/unit/test_openssl.py's RealOpensslTests (every std.crypto
+# program, the exit/thread/fiber programs, the undefined-symbol audit, the
+# static-PIE link), the header probes against the install, the AArch64 std tests
+# under qemu, `charmi0 test std --static` natively (the crypto modules included)
+# and examples/minecraft's server and bots built `--static`.  Without the caches
+# it prints why it skipped and passes -- unless CHARMI_CI=1 (CI mode), where it
+# builds them (or fails: a missing tarball or perl is a failing stage), and
+# CHARMI_STATIC_BUILD=1 builds them in a developer run too.  Run in CLAUDE.md's
+# memory-capped scope like all of ci.sh; the builds use `-j $CHARMI_CI_JOBS`.
 cd "$(dirname "$0")/.." || exit 2
 
-have_cache() {
+have_libc() {
     uv run python -c '
 import sys
 from charmi0 import staticlink
@@ -22,8 +29,24 @@ sys.exit(0 if all(staticlink.find_libc(a, None)[0] != "" for a in ("x86_64", "aa
 '
 }
 
-if ! have_cache; then
-    if [ "${CHARMI_CI:-}" = 1 ] || [ "${CHARMI_STATIC_BUILD:-}" = 1 ]; then
+have_openssl() {
+    uv run python -c '
+import sys
+from charmi0 import staticlink
+ok = True
+for a in ("x86_64", "aarch64"):
+    libc = staticlink.find_libc(a, None)[0]
+    ok = ok and libc != "" and staticlink.find_openssl(a, libc, None)[0] != ""
+sys.exit(0 if ok else 1)
+'
+}
+
+want_build() {
+    [ "${CHARMI_CI:-}" = 1 ] || [ "${CHARMI_STATIC_BUILD:-}" = 1 ]
+}
+
+if ! have_libc; then
+    if want_build; then
         echo "static: building LLVM-libc into ${CHARMI0_LLVM_LIBC_CACHE:-the default cache} (tools/llvm_libc_build.py)"
         timeout 5400 uv run python tools/llvm_libc_build.py --arch all || {
             echo "static: the LLVM-libc build failed" >&2
@@ -37,11 +60,30 @@ if ! have_cache; then
     fi
 fi
 
+if ! have_openssl; then
+    if want_build; then
+        echo "static: building OpenSSL's libcrypto against LLVM-libc (tools/openssl_build.py)"
+        timeout 3000 uv run python tools/openssl_build.py --arch all || {
+            echo "static: the OpenSSL build failed (it needs perl, the gnumake wheel and, once, the network)" >&2
+            exit 1
+        }
+    else
+        echo "static: SKIPPED -- no OpenSSL entry in ${CHARMI0_LLVM_LIBC_CACHE:-the cache}."
+        echo "static: build it once with \`uv run python tools/openssl_build.py\` (about two minutes; needs perl),"
+        echo "static: or set CHARMI_STATIC_BUILD=1 to build it here; CHARMI_CI=1 makes a missing entry a failure."
+        exit 0
+    fi
+fi
+
 status=0
 CHARMI_STATIC= timeout 3000 uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \
+    tests.unit.test_openssl.RealOpensslTests \
     tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \
     tests.unit.test_cross.StdTests.test_std_tests_run_on_aarch64_linux_static || status=1
 echo "static: charmi0 test std --static (x86-64, native)"
 timeout 3000 uv run charmi0 test std --static || status=1
+echo "static: examples/minecraft --static (server and bots; tests/minecraft)"
+CHARMI_MC_STATIC=1 timeout 3000 uv run python -m unittest discover -s tests/minecraft -p 'test_[!l]*.py' || status=1
+CHARMI_MC_STATIC=1 timeout 3000 uv run python -m unittest discover -s tests/minecraft -p test_load.py || status=1
 exit $status
