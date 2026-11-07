@@ -5,6 +5,11 @@
 // argument{plural} but {given} ..`) is charmi0's.
 
 import ast
+import ct.eval
+import ct.value.Value
+import hir
+import macros
+import resolve
 import diagnostics.Abort
 import diagnostics.EMPTY
 import diagnostics.Label
@@ -21,8 +26,10 @@ import sema.coerce
 import sema.expr
 import sema.macro_body
 import sema.macro_check
+import sema.macro_util
 import sema.methods
 import sema.pending
+import sema.state
 import sema.state.Checker
 import sema.temp8j_calls as tk
 import sema.temp8j_calls.CallInfo
@@ -1549,8 +1556,12 @@ pub fn rest_call_ok(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, sym: u32)
     Ok(true)
 }
 
-// port-partial: sema.BodyChecker.rest_value (8j in progress: the body is the TEMP(8r) stub)
-/// The value of the variadic code parameter (spec 6.4; D-292).
+// port: sema.BodyChecker.rest_value
+/// The value of the variadic code parameter (spec 6.4; D-292): the
+/// arguments from `first` on, each as the code it is written as -- its
+/// tokens with the caller's hygiene context, `Tokens` as they are,
+/// `Ast(.Expr)` parsed (M001 if it is no expression) -- never evaluated; a
+/// frozen `[]Tokens` / `[]Ast(.Expr)` over static data.
 pub fn rest_value(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -1559,7 +1570,122 @@ pub fn rest_value(
     sym: u32,
     elem: TypeId,
 ) Abort!ExprId {
-    tk.rest_value(ck, bc, e, first, sym, elem)
+    let c = tk.call_info(ck, bc, e)
+    match rest_slice(ck, bc, e, first, sym, elem)? {
+        Some((v, span)) => {
+            let st = ck.ts().slice(elem, false)?
+            state.ct_to_hir(ck, v, st, span, false)
+        },
+        None => tc.err_expr(ck, bc, c.span),
+    }
+}
+
+/// `rest_value`'s frozen slice and its span (None: an error was reported).
+pub fn rest_slice(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    first: u32,
+    sym: u32,
+    elem: TypeId,
+) Abort!?(Value, Span) {
+    let c = tk.call_info(ck, bc, e)
+    let ctx = macro_body.raw_ctx(ck, bc)
+    var ok = true
+    var span = c.span
+    if first < c.args.len {
+        let a0 = tv.arg(ck, bc, c.args, first)
+        let a1 = tv.arg(ck, bc, c.args, c.args.len - 1)
+        let s0 = tv.node_span(ck, bc, a0)
+        let s1 = tv.node_span(ck, bc, a1)
+        span = macros.join_spans(macros.strip_link(s0), macros.strip_link(s1))
+    }
+    let ast_kind: ?u32 = match ck.ts.kind(elem) {
+        Ty.Ast(i) => Some(i),
+        _ => None,
+    }
+    var vals = List(Value).init(ck.alloc)
+    errdefer vals.deinit()
+    var k = first
+    while k < c.args.len {
+        let a = tv.arg(ck, bc, c.args, k)
+        let asp = tv.node_span(ck, bc, a)
+        let (_, _, _, ar) = ck.code_parts()
+        macro_util.mark_groups_read(ar, ast.NodeId { i: a })?
+        let toks = macro_check.arg_code(ck, ast.NodeId { i: e }, k, ctx)?
+        match ast_kind {
+            None => types.oom(vals.push(Value.Code(hir.Opaque { kind: eval.OPQ_TOKENS, i: toks })))?,
+            Some(ki) => {
+                let kind = u8.try_from(ki) ?? return Err(Abort.Internal)
+                let (ds, tkn, code, _) = ck.code_parts()
+                match macros.parse_tokens(ds, tkn, code, toks, kind, asp, false, asp)? {
+                    macros.Parsed.Fail(f) => {
+                        say(ck, "invalid `Expr` argument: ")?
+                        say_text(ck, f.message)?
+                        let m = take(ck)?
+                        let l = label(ck, bc, "here")?
+                        say(ck, "for the variadic parameter `")?
+                        let pn = rest_param_name(ck, sym)
+                        say_text(ck, pn)?
+                        say(ck, "` of `")?
+                        let qn = sym_qual_name(ck, sym)
+                        say_text(ck, qn)?
+                        say(ck, "`")?
+                        let sm = take(ck)?
+                        let hp = label(
+                            ck,
+                            bc,
+                            "each argument of a variadic `..Ast(.Expr)` parameter is one expression (spec 6.4)",
+                        )?
+                        let sec = Label { span: asp, message: sm }
+                        state.error_full(ck, "M001", m, Some(f.span), l, &[sec], &NO_NOTES, Some(hp))?
+                        ok = false
+                    },
+                    macros.Parsed.Ok(x) => {
+                        let id = ck.code().add_ast(x)?
+                        types.oom(vals.push(Value.Code(hir.Opaque { kind: eval.OPQ_AST, i: id })))?
+                    },
+                }
+            },
+        }
+        k = k + 1
+    }
+    if not ok {
+        vals.deinit()
+        return Ok(None)
+    }
+    let r = state.static_slice(ck, elem, vals.as_slice())
+    vals.deinit()
+    Ok(Some((r?, span)))
+}
+
+/// The name of `sym`'s last (variadic) parameter.
+fn rest_param_name(ck: &Checker, sym: u32) Text {
+    let hfn = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.hfn,
+            _ => return EMPTY,
+        },
+        None => return EMPTY,
+    }
+    let f = ck.hir.func(hfn) ?? return EMPTY
+    let ps = ck.hir.ids_of(f.params)
+    if ps.len == 0 { return EMPTY }
+    let l = *(ps.get(ps.len - 1) ?? return EMPTY)
+    match ck.hir.local(l) {
+        Some(x) => x.name,
+        None => EMPTY,
+    }
+}
+
+fn sym_qual_name(ck: &Checker, sym: u32) Text {
+    match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.qual_name,
+            _ => EMPTY,
+        },
+        None => EMPTY,
+    }
 }
 
 // port-partial: sema.BodyChecker.check_variadic_arg (8j in progress: callees are TEMP stubs)
