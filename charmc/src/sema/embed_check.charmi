@@ -1,0 +1,567 @@
+// sema.embed_check: `@embed_file` in sema (charmi0's `Checker.embed*`,
+// `module_of_file`, `embedded_list` and `BodyChecker.check_embed_file`;
+// phase 8t item 4, decisions D-162..D-166, D-169, D-206, D-940, D-941).
+//
+// TEMP(8t): the `Checker` holds neither the `Env` (the file-system
+// capability) nor the `SearchPath` nor the `EmbedSession`, so these
+// functions take them as parameters (D-941); the builtin dispatch passes
+// them once 8x's driver threads them through sema.
+
+import ast
+import ast.Kind
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import driver
+import embed
+import embed.Boundary
+import embed.EmbedSession
+import embed.Resolved
+import hir
+import hir.ExprId
+import hir.HExprKind
+import ids
+import ids.ModId
+import inputs
+import project
+import project.SearchPath
+import resolve.ModuleScope
+import sema.body.BodyChecker
+import sema.core
+import sema.embed_tests
+import sema.expr
+import sema.state
+import sema.state.Checker
+import sema.state.oom
+import sema.state.say
+import sema.state.take
+import std.collections.List
+import std.heap
+import std.mem
+import support.sort
+
+/// The bytes of a pool text copied into `out` (so the pool may grow).
+fn copy(ck: &Checker, t: Text, out: &mut List(u8)) Abort!void {
+    out.clear()
+    oom(out.extend_from_slice(ck.ds.get_text(t)))
+}
+
+// port-partial: sema.Checker.module_of_file (8t in progress)
+/// The module whose source is the file `f` of a span: where an
+/// `@embed_file` literal is written decides its directory and root (D-163).
+/// The current module if none matches.
+pub fn module_of_file(ck: &Checker, f: u32) ModId {
+    let cur = ck.v.scope
+    match ck.res.mods.get(cur as usize) {
+        Some(ms) => {
+            match ck.ast.span(ms.module) {
+                Some(sp) => if sp.file == f { return cur },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    for ms in ck.res.mods.iter() {
+        match ck.ast.span(ms.module) {
+            Some(sp) => if sp.file == f { return ms.index },
+            None => {},
+        }
+    }
+    cur
+}
+
+fn code4(code: []u8) [4]u8 {
+    var c: [4]u8 = [0u8] ** 4
+    var i: usize = 0
+    while i < 4 and i < code.len {
+        c[i] = code[i]
+        i += 1
+    }
+    c
+}
+
+// port-partial: sema.Checker.embed_report (8t in progress)
+/// C004 / D003 at the path literal, once per call site (a call checked
+/// again for another instance reports nothing more; D-165).
+pub fn embed_report(
+    ck: &mut Checker,
+    code: []u8,
+    message: Text,
+    span: Span,
+    notes: []Text,
+    help: ?Text,
+) Abort!void {
+    let key = state.OnceKey {
+        code: code4(code),
+        file: span.file,
+        start: span.start,
+        end: span.end,
+        prechecking: ck.v.prechecking > 0,
+    }
+    for k in ck.embed_reported.as_slice() {
+        if k.file == key.file and
+            k.start == key.start and
+            k.end == key.end and
+            k.prechecking == key.prechecking {
+            return Ok({})
+        }
+    }
+    oom(ck.embed_reported().push(key))?
+    let label = if mem.eql(u8, code, "D003") {
+        ck.ds().text("file too large to embed")?
+    } else {
+        ck.ds().text("cannot embed this file")?
+    }
+    state.error_full(ck, code, message, Some(span), label, &NO_LABELS, notes, help)
+}
+
+const NO_LABELS: [0]diagnostics.Label = []
+
+/// What `embed` gives: the bytes (a pool text), the printed and the real
+/// path.
+pub const Embedded = struct {
+    pub data: Text,
+    pub printed: Text,
+    pub real: Text,
+}
+
+/// Scratch byte lists for `embed` (released together).
+const Bufs = linear struct {
+    a: List(u8),
+    b: List(u8),
+    c: List(u8),
+    d: List(u8),
+
+    fn init() Bufs {
+        Bufs {
+            a: List(u8).init(heap.page()),
+            b: List(u8).init(heap.page()),
+            c: List(u8).init(heap.page()),
+            d: List(u8).init(heap.page()),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Bufs { a, b, c, d } = self
+        a.deinit()
+        b.deinit()
+        c.deinit()
+        d.deinit()
+    }
+}
+
+// port-partial: sema.Checker.embed (8t in progress)
+/// Read the file the literal path of an `@embed_file` call names (D-163..
+/// D-165, D-169): its bytes, printed and real path, or None after reporting
+/// C004 / D003 at the literal.  A literal a macro's `quote` made resolves
+/// relative to the macro's file (D-184).  `raw` is the literal's bytes.
+pub fn embed_read(
+    ck: &mut Checker,
+    env: &Env,
+    sp: &SearchPath,
+    es: &mut EmbedSession,
+    raw: []u8,
+    span: Span,
+) Abort!?Embedded {
+    var bufs = Bufs.init()
+    let r = embed_in(ck, env, sp, es, raw, span, &mut bufs)
+    bufs.deinit()
+    r
+}
+
+fn embed_in(
+    ck: &mut Checker,
+    env: &Env,
+    sp: &SearchPath,
+    es: &mut EmbedSession,
+    raw: []u8,
+    span: Span,
+    bufs: &mut Bufs,
+) Abort!?Embedded {
+    var file = span.file
+    if span.expansion != ids.NONE {
+        match ck.ds.link(span.expansion) {
+            Some(l) => { file = l.origin.file },
+            None => {},
+        }
+    }
+    let m = module_of_file(ck, file)
+    let ms = *(ck.res.mods.get(m as usize) ?? return Err(Abort.Internal))
+    // charmi0's `unsaved` documents exist only in the language server.
+    // module_real = realpath(ms.real_path)
+    copy(ck, ms.real_path, &mut bufs.a)?
+    bufs.b.clear()
+    if not inputs.realpath(bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
+    let module_real = ck.ds().text(bufs.b.as_slice())?
+    let boundary = embed_boundary(ck, env, sp, m, module_real)?
+    copy(ck, ms.path, &mut bufs.c)?
+    copy(ck, module_real, &mut bufs.d)?
+    let res = embed.resolve_path(ck.ds(), raw, bufs.c.as_slice(), bufs.d.as_slice(), boundary)?
+    if res.problem.len > 0 {
+        // A symbolic link leading out may be changed to lead inside: the
+        // language server watches it.
+        es.note_attempt(&ck.ds, res.real)?
+        let notes: [1]Text = [res.note]
+        embed_report(ck, "C004", res.problem, span, &notes, None)?
+        return Ok(None)
+    }
+    let rd = es.read(env, ck.ds(), &res)?
+    if not rd.ok {
+        var notes = List(Text).init(heap.page())
+        let r = embed_failed(ck, &ms, &res, &rd, span, &mut notes, bufs)
+        notes.deinit()
+        r?
+        return Ok(None)
+    }
+    let size = u64.try_from(rd.data.len) ?? 0
+    // self.embedded[(printed, real)] = len(data)
+    var found: ?usize = None
+    var i: usize = 0
+    for e in ck.embedded.iter() {
+        if ck.ds.text_eq(e.path, res.printed) and ck.ds.text_eq(e.real, res.real) {
+            found = Some(i)
+        }
+        i = i +% 1
+    }
+    match found {
+        Some(k) => {
+            match ck.embedded().get_mut(k) {
+                Some(e) => { e.size = size },
+                None => {},
+            }
+        },
+        None => {},
+    }
+    if found.is_none() {
+        oom(ck.embedded().push(hir.EmbeddedFile { path: res.printed, real: res.real, size: size }))?
+    }
+    Ok(Some(Embedded { data: rd.data, printed: res.printed, real: res.real }))
+}
+
+fn embed_failed(
+    ck: &mut Checker,
+    ms: &ModuleScope,
+    res: &Resolved,
+    rd: &embed.EmbedRead,
+    span: Span,
+    notes: &mut List(Text),
+    bufs: &mut Bufs,
+) Abort!void {
+    if rd.note.len > 0 { oom(notes.push(rd.note))? }
+    // whose = the directory of PATH [, the real path of PATH]
+    copy(ck, ms.path, &mut bufs.a)?
+    bufs.b.clear()
+    if not embed.normpath_any(bufs.a.as_slice(), &mut bufs.b).is_ok() { return Err(Abort.Internal) }
+    let same_module = mem.eql(u8, ck.ds.get_text(res.module_shown), bufs.b.as_slice())
+    bufs.c.clear()
+    diagnostics.add(&mut bufs.c, "`")?
+    embed.show(&mut bufs.c, ck.ds.get_text(res.text))?
+    diagnostics.add(&mut bufs.c, "` is relative to `")?
+    embed.show(&mut bufs.c, ck.ds.get_text(res.from_dir))?
+    diagnostics.add(&mut bufs.c, "`, the directory of `")?
+    if same_module {
+        embed.show(&mut bufs.c, bufs.a.as_slice())?
+        diagnostics.add(&mut bufs.c, "`")?
+    } else {
+        embed.show(&mut bufs.c, ck.ds.get_text(res.module_shown))?
+        diagnostics.add(&mut bufs.c, "`, the real path of `")?
+        embed.show(&mut bufs.c, bufs.a.as_slice())?
+        diagnostics.add(&mut bufs.c, "`")?
+    }
+    diagnostics.add(&mut bufs.c, "; it names `")?
+    embed.show(&mut bufs.c, ck.ds.get_text(res.printed))?
+    diagnostics.add(&mut bufs.c, "`, inside ")?
+    res.boundary.what(&ck.ds, &mut bufs.c)?
+    let n = ck.ds().text(bufs.c.as_slice())?
+    oom(notes.push(n))?
+    bufs.d.clear()
+    embed.failure_message(&ck.ds, res, rd, &mut bufs.d)?
+    let msg = ck.ds().text(bufs.d.as_slice())?
+    let code: []u8 = if rd.code[0] == 68 { "D003" } else { "C004" }
+    embed_report(ck, code, msg, span, notes.as_slice(), None)
+}
+
+// port-partial: sema.Checker.embed_boundary (8t in progress)
+/// Where the `@embed_file` paths of module `m` may lead (D-163, D-206):
+/// the package directory for a module of the package, else its source root
+/// alone (no `charmi.toml`, a root outside the package, `std`, or a root
+/// below a nested `charmi.toml`); a dependency's file reaches its own
+/// package directory (D-424).
+pub fn embed_boundary(
+    ck: &mut Checker,
+    env: &Env,
+    sp: &SearchPath,
+    m: ModId,
+    module_real: Text,
+) Abort!Boundary {
+    var bufs = Bufs.init()
+    let r = boundary_in(ck, env, sp, m, module_real, &mut bufs)
+    bufs.deinit()
+    r
+}
+
+fn boundary_in(
+    ck: &mut Checker,
+    env: &Env,
+    sp: &SearchPath,
+    m: ModId,
+    module_real: Text,
+    bufs: &mut Bufs,
+) Abort!Boundary {
+    let ms = *(ck.res.mods.get(m as usize) ?? return Err(Abort.Internal))
+    let root: ?&project.SourceRoot = if ms.root == ids.NONE {
+        None
+    } else {
+        sp.roots.get(ms.root as usize)
+    }
+    var root_dir = EMPTY
+    var root_real = EMPTY
+    match root {
+        Some(r) => {
+            root_dir = r.dir
+            root_real = r.real
+        },
+        None => {
+            // Outside every root: the module's own (real) directory, printed
+            // as its directory when that is the same directory (D-163, D-169).
+            copy(ck, module_real, &mut bufs.a)?
+            driver.dirname(&mut bufs.a)
+            root_real = ck.ds().text(bufs.a.as_slice())?
+            copy(ck, ms.path, &mut bufs.b)?
+            dirname_rel(&mut bufs.b)
+            if bufs.b.len() == 0 { oom(bufs.b.extend_from_slice("."))? }
+            bufs.c.clear()
+            if not inputs.realpath(bufs.b.as_slice(), &mut bufs.c) { return Err(Abort.Internal) }
+            if mem.eql(u8, bufs.c.as_slice(), bufs.a.as_slice()) {
+                root_dir = ck.ds().text(bufs.b.as_slice())?
+            } else if mem.starts_with(u8, ck.ds.get_text(ms.path), "/") {
+                root_dir = root_real
+            } else {
+                // os.path.relpath(root_real) from the working directory.
+                bufs.d.clear()
+                if not driver.abspath(".", &mut bufs.d) { return Err(Abort.Internal) }
+                bufs.c.clear()
+                embed.relpath(bufs.a.as_slice(), bufs.d.as_slice(), &mut bufs.c)?
+                root_dir = ck.ds().text(bufs.c.as_slice())?
+            }
+        },
+    }
+    if root_dir.len == 0 { root_dir = ck.ds().text(".")? }
+    match root {
+        Some(r) => {
+            if mem.eql(u8, project.root_kind_name(r.kind), "dep") {
+                match r.pkg {
+                    Some(p) => {
+                        let dep = sp.packages.get(p as usize) ?? return Err(Abort.Internal)
+                        return embed.package_boundary(
+                            ck.ds(),
+                            dep.dir,
+                            dep.real,
+                            root_dir,
+                            root_real,
+                        )
+                    },
+                    None => {},
+                }
+            }
+        },
+        None => {},
+    }
+    let mi = sp.manifest ?? return Ok(embed.root_boundary(root_dir, root_real))
+    let man = sp.manifests.get(mi as usize) ?? return Err(Abort.Internal)
+    var pkg_dir = man.dir
+    if pkg_dir.len == 0 { pkg_dir = ck.ds().text(".")? }
+    copy(ck, pkg_dir, &mut bufs.a)?
+    bufs.b.clear()
+    if not driver.abspath(bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
+    let pkg_abs = ck.ds().text(bufs.b.as_slice())?
+    bufs.c.clear()
+    if not inputs.realpath(bufs.a.as_slice(), &mut bufs.c) { return Err(Abort.Internal) }
+    let pkg_real = ck.ds().text(bufs.c.as_slice())?
+    var where_abs = EMPTY
+    var where_real = EMPTY
+    match root {
+        Some(r) => {
+            if mem.eql(u8, project.root_kind_name(r.kind), "std") {
+                return Ok(embed.root_boundary(root_dir, root_real))
+            }
+            copy(ck, r.dir, &mut bufs.a)?
+            bufs.b.clear()
+            if not driver.abspath(bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
+            where_abs = ck.ds().text(bufs.b.as_slice())?
+            where_real = r.real
+        },
+        None => {
+            copy(ck, ms.path, &mut bufs.a)?
+            bufs.b.clear()
+            if not driver.abspath(bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
+            driver.dirname(&mut bufs.b)
+            where_abs = ck.ds().text(bufs.b.as_slice())?
+            bufs.c.clear()
+            if not inputs.realpath(bufs.a.as_slice(), &mut bufs.c) { return Err(Abort.Internal) }
+            driver.dirname(&mut bufs.c)
+            where_real = ck.ds().text(bufs.c.as_slice())?
+        },
+    }
+    copy(ck, where_abs, &mut bufs.a)?
+    copy(ck, pkg_abs, &mut bufs.b)?
+    if embed.inside(bufs.a.as_slice(), bufs.b.as_slice()) {
+        if embed.nested_manifest(env, bufs.a.as_slice(), bufs.b.as_slice()) {
+            return Ok(embed.root_boundary(root_dir, root_real))
+        }
+        return embed.package_boundary(ck.ds(), pkg_dir, pkg_real, root_dir, root_real)
+    }
+    copy(ck, where_real, &mut bufs.a)?
+    copy(ck, pkg_real, &mut bufs.b)?
+    if embed.inside(bufs.a.as_slice(), bufs.b.as_slice()) {
+        if embed.nested_manifest(env, bufs.a.as_slice(), bufs.b.as_slice()) {
+            return Ok(embed.root_boundary(root_dir, root_real))
+        }
+        return embed.package_boundary(ck.ds(), pkg_dir, pkg_real, root_dir, root_real)
+    }
+    Ok(embed.root_boundary(root_dir, root_real))
+}
+
+/// `os.path.dirname` of a possibly relative path, in place ("" for a bare
+/// name).
+fn dirname_rel(p: &mut List(u8)) {
+    var k = p.len()
+    while k > 0 and (*(p.get(k - 1) ?? &0)) != 47 { k -= 1 }
+    var e = k
+    while e > 1 and (*(p.get(e - 1) ?? &0)) == 47 { e -= 1 }
+    p.truncate(e)
+}
+
+fn embedded_less(ck: &Checker, a: &hir.EmbeddedFile, b: &hir.EmbeddedFile) bool {
+    let pa = ck.ds.get_text(a.path)
+    let pb = ck.ds.get_text(b.path)
+    if not mem.eql(u8, pa, pb) { return sort.bytes_less(pa, pb) }
+    let ra = ck.ds.get_text(a.real)
+    let rb = ck.ds.get_text(b.real)
+    if not mem.eql(u8, ra, rb) { return sort.bytes_less(ra, rb) }
+    a.size < b.size
+}
+
+// port-partial: sema.Checker.embedded_list (8t in progress)
+/// `HProgram.embedded_files`: sorted (printed, real, bytes), added to the
+/// HIR; the run of their ids.
+pub fn embedded_list(ck: &mut Checker) Abort!List(hir.EmbeddedFile) {
+    var out = List(hir.EmbeddedFile).init(ck.alloc)
+    errdefer out.deinit()
+    for e in ck.embedded.iter() { oom(out.push(*e))? }
+    oom(sort.sort_ctx(hir.EmbeddedFile, Checker, &mut out, ck, embedded_less))?
+    Ok(out)
+}
+
+// port-partial: sema.BodyChecker.check_embed_file (8t in progress)
+/// `@embed_file("path")` (spec 6.1, D-162..D-165): the bytes of the file as
+/// an `HStrLit` of type `&[N]u8` carrying the printed path as its origin.
+/// T002 for another number of arguments or a keyword argument, C004 for an
+/// argument that is not a string literal.
+pub fn check_embed_file(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    env: &Env,
+    sp: &SearchPath,
+    es: &mut EmbedSession,
+    e: ast.NodeId,
+) Abort!ExprId {
+    let node = *(ck.ast.get(e) ?? return Err(Abort.Internal))
+    let call = match node.kind {
+        Kind.BuiltinCall(c) => c,
+        _ => return Err(Abort.Internal),
+    }
+    if call.args.len != 1 or call.kwargs.len != 0 {
+        let msg = ck.ds().text("`@embed_file` takes one argument: the path, as a string literal")?
+        var lab = List(u8).init(heap.page())
+        let r = embed_tests.builtin_args_label(&ck.ast, e, &mut lab)
+        let label = match r {
+            Ok(_) => ck.ds().text(lab.as_slice()),
+            Err(x) => Err(x),
+        }
+        lab.deinit()
+        let help = ck
+            .ds()
+            .text(
+                "write `@embed_file(\"data/table.txt\")`, relative to this file's directory (spec 6.1)",
+            )?
+        state.error_full(
+            ck,
+            "T002",
+            msg,
+            Some(node.span),
+            label?,
+            &NO_LABELS,
+            &NO_NOTES,
+            Some(help),
+        )?
+        return expr.err_expr(ck, node.span)
+    }
+    let arg = *(ck.ast.list(call.args).get(0) ?? return Err(Abort.Internal))
+    let arg_span = ck.ast.span(arg) ?? node.span
+    let lit = core_unparen(ck, arg)
+    let ln = *(ck.ast.get(lit) ?? return Err(Abort.Internal))
+    let s = match ln.kind {
+        Kind.StrLit(s) => s,
+        _ => {
+            say(ck, "the `@embed_file` path must be a string literal, found ")?
+            var t = List(u8).init(heap.page())
+            let r = embed_tests.embed_arg_text(&ck.ast, lit, &mut t)
+            let r2 = match r {
+                Ok(_) => say(ck, t.as_slice()),
+                Err(x) => Err(x),
+            }
+            t.deinit()
+            r2?
+            let msg = take(ck)?
+            let note = ck
+                .ds()
+                .text(
+                    "the compiler reads the file while it checks the call, before any comptime code runs, so the path is written in the call (spec 6.1, decisions D-163)",
+                )?
+            let help = ck.ds().text("write the path itself: `@embed_file(\"data/table.txt\")`")?
+            let notes: [1]Text = [note]
+            embed_report(ck, "C004", msg, arg_span, &notes, Some(help))?
+            return expr.err_expr(ck, node.span)
+        },
+    }
+    var raw = List(u8).init(heap.page())
+    if raw.extend_from_slice(ck.ast.text.get(s.value)).is_err() {
+        raw.deinit()
+        return Err(Abort.Internal)
+    }
+    let got = embed_read(ck, env, sp, es, raw.as_slice(), ln.span)
+    raw.deinit()
+    let g = got? ?? return expr.err_expr(ck, node.span)
+    let ty = core.str_lit_type(ck.ts(), u64.try_from(g.data.len) ?? 0)?
+    // `embed_uses` is dropped (8g); the HStrLit's origin is the printed path.
+    ck
+        .hir()
+        .add_expr(ty, node.span, HExprKind.StrLit(hir.HStrLit {
+            value: g.data,
+            origin: g.printed,
+            shared: hir.NO_TEXTS
+        }))
+}
+
+const NO_NOTES: [0]Text = []
+
+fn core_unparen(ck: &Checker, e: ast.NodeId) ast.NodeId {
+    var cur = e
+    var n: u32 = 0
+    while n < 4096 {
+        match ck.ast.get(cur) {
+            Some(x) => {
+                match x.kind {
+                    Kind.Paren(p) => { cur = p.inner },
+                    _ => return cur,
+                }
+            },
+            None => return cur,
+        }
+        n += 1
+    }
+    cur
+}
