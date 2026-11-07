@@ -23,6 +23,7 @@ import std.io.IoError
 import std.mem
 import std.testing
 import support.sort
+import sys
 
 // from: embed.EMBED_LIMIT
 /// The largest file charmc embeds (an implementation limit, D003; D-164).
@@ -74,28 +75,22 @@ pub fn inside(path: []u8, root: []u8) bool {
 /// A `charmi.toml` lies in `where` or a directory above it below `pkg`
 /// (both normalized, absolute; `where` inside `pkg`): a source root there
 /// belongs to that nested package, not to `pkg` (D-206).
-pub fn nested_manifest(env: &Env, where: []u8, pkg: []u8) bool {
+pub fn nested_manifest(where: []u8, pkg: []u8) bool {
     var cur = List(u8).init(heap.page())
     var cand = List(u8).init(heap.page())
-    let r = nested_manifest_in(env, where, pkg, &mut cur, &mut cand)
+    let r = nested_manifest_in(where, pkg, &mut cur, &mut cand)
     cur.deinit()
     cand.deinit()
     r
 }
 
-fn nested_manifest_in(
-    env: &Env,
-    where: []u8,
-    pkg: []u8,
-    cur: &mut List(u8),
-    cand: &mut List(u8),
-) bool {
+fn nested_manifest_in(where: []u8, pkg: []u8, cur: &mut List(u8), cand: &mut List(u8)) bool {
     if cur.extend_from_slice(where).is_err() { return false }
     while not mem.eql(u8, cur.as_slice(), pkg) and inside(cur.as_slice(), pkg) {
         cand.clear()
         if cand.extend_from_slice(cur.as_slice()).is_err() { return false }
         if not inputs.path_join(cand, MANIFEST_NAME) { return false }
-        if inputs.isfile(env, cand.as_slice()) { return true }
+        if is_regular(cand.as_slice()) { return true }
         let before = cur.len()
         driver.dirname(cur)
         if cur.len() == before { return false }
@@ -852,6 +847,48 @@ fn read_open(ds: &mut Diagnostics, f: &mut File, limit: u64) Abort!EmbedRead {
     })
 }
 
+/// `os.path.isfile` without the `Env` (sema's, D-941): a regular file.
+pub fn is_regular(path: []u8) bool {
+    var out = List(u8).init(heap.page())
+    let r = sys.read_regular(path, 0, &mut out)
+    out.deinit()
+    match r {
+        sys.ReadOutcome.Read => true,
+        sys.ReadOutcome.TooLarge(_) => true,
+        sys.ReadOutcome.TooLargeRead(_) => true,
+        _ => false,
+    }
+}
+
+/// `read_file` without the `Env` (sema's, D-941): through charmc's C calls
+/// (`sys.read_regular`: `open(O_RDONLY | O_NONBLOCK | O_CLOEXEC)`, `lseek`
+/// for the size, `read` to end of file).  A directory is found by `read`'s
+/// `EISDIR`, a FIFO or socket by `lseek`'s `ESPIPE`.
+pub fn read_file_sys(ds: &mut Diagnostics, real: []u8, limit: u64) Abort!EmbedRead {
+    var out = List(u8).init(heap.page())
+    let r = sys.read_regular(real, limit, &mut out)
+    let res: Abort!EmbedRead = match r {
+        sys.ReadOutcome.Read => match ds.text(out.as_slice()) {
+            Ok(t) => Ok(EmbedRead {
+                ok: true,
+                data: t,
+                code: [0u8] ** 4,
+                what: empty_text(),
+                note: empty_text(),
+                missing: false
+            }),
+            Err(e) => Err(e),
+        },
+        sys.ReadOutcome.Errno(e) => os_failure(ds, IoError.Os(e)),
+        sys.ReadOutcome.Dir => not_regular(ds, fs.FileKind.Dir),
+        sys.ReadOutcome.NotRegular => not_regular(ds, fs.FileKind.Other),
+        sys.ReadOutcome.TooLarge(n) => too_large(ds, n, limit, true),
+        sys.ReadOutcome.TooLargeRead(n) => too_large(ds, n, limit, false),
+    }
+    out.deinit()
+    res
+}
+
 // port-partial: embed.embed_read_answer (8t in progress)
 // (The build cache's input log: charmc has no build cache, D-625.)
 
@@ -913,6 +950,27 @@ pub const EmbedSession = linear struct {
             return Err(Abort.Internal)
         }
         let r = read_file(env, ds, path.as_slice(), self.limit)
+        path.deinit()
+        let got = r?
+        if self.results.push(SessionEntry { real: res.real, read: got }).is_err() {
+            return Err(Abort.Internal)
+        }
+        Ok(got)
+    }
+
+    /// `read` without the `Env` (sema's, D-941).
+    pub fn read_sys(self: &mut Self, ds: &mut Diagnostics, res: &Resolved) Abort!EmbedRead {
+        match self.find(ds, ds.get_text(res.real)) {
+            Some(got) => return Ok(got),
+            None => {},
+        }
+        if self.attempted.push(res.real).is_err() { return Err(Abort.Internal) }
+        var path = List(u8).init(heap.page())
+        if path.extend_from_slice(ds.get_text(res.real)).is_err() {
+            path.deinit()
+            return Err(Abort.Internal)
+        }
+        let r = read_file_sys(ds, path.as_slice(), self.limit)
         path.deinit()
         let got = r?
         if self.results.push(SessionEntry { real: res.real, read: got }).is_err() {

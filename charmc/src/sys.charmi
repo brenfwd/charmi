@@ -5,6 +5,7 @@
 import std.collections.List
 import std.heap
 import std.mem
+import std.target
 import std.testing
 
 extern "c" {
@@ -67,4 +68,122 @@ pub fn readlink_into(path: []u8, out: &mut List(u8)) bool {
         Ok(_) => true,
         Err(_) => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// `@embed_file`'s reads (phase 8t, D-941): sema holds no `Env`, so the
+// embedded file is read through the C library as `getcwd` / `readlink` are.
+
+extern "c" {
+    @stack_hint(1024)
+    fn __errno_location() *mut i32
+    @stack_hint(1024)
+    fn __error() *mut i32
+}
+
+/// The calling thread's `errno` (glibc / musl `__errno_location`, macOS
+/// `__error`).
+pub fn errno() i32 {
+    comptime if target.is_macos() {
+        // SAFETY: the C library's errno function returns the calling
+        // thread's errno slot, valid for the thread's lifetime.
+        return unsafe { __error().read() }
+    }
+    // SAFETY: as above.
+    unsafe { __errno_location().read() }
+}
+
+extern "c" {
+    @stack_hint(16384)
+    fn open(path: *u8, flags: i32, ...) i32
+    @stack_hint(16384)
+    fn read(fd: i32, buf: *mut u8, n: usize) isize
+    @stack_hint(16384)
+    fn close(fd: i32) i32
+    @stack_hint(16384)
+    fn lseek(fd: i32, off: i64, whence: i32) i64
+}
+
+const O_NONBLOCK: i32 = match target.os {
+    .Macos => 4,
+    .Linux => 2048,
+    .Windows => 2048,
+}
+const O_CLOEXEC: i32 = match target.os {
+    .Macos => 16777216,
+    .Linux => 524288,
+    .Windows => 524288,
+}
+const EISDIR: i32 = 21
+const ESPIPE: i32 = 29
+const EINTR: i32 = 4
+
+/// What `read_regular` found.
+pub const ReadOutcome = enum {
+    /// The bytes (appended to `out`).
+    Read,
+    /// `open` / `read` failed with this errno.
+    Errno(i32),
+    /// A directory (`read` gave `EISDIR`).
+    Dir,
+    /// Not seekable: a FIFO, socket or terminal.
+    NotRegular,
+    /// Larger than the limit: its size (exact: from `lseek`), or the bytes
+    /// read when it grew.
+    TooLarge(u64),
+    TooLargeRead(u64),
+}
+
+/// Reads the file `path` (opened `O_RDONLY | O_NONBLOCK | O_CLOEXEC`, so a
+/// FIFO cannot block) into `out`, never more than `limit` + 1 bytes.
+pub fn read_regular(path: []u8, limit: u64, out: &mut List(u8)) ReadOutcome {
+    var cpath: [4097]u8 = [0u8] ** 4097
+    if path.len > 4096 or mem.index_of(u8, path, 0).is_some() { return ReadOutcome.Errno(36) }
+    var i: usize = 0
+    while i < path.len and i < 4096 {
+        cpath[i] = path[i]
+        i += 1
+    }
+    let cview: []u8 = &cpath
+    // SAFETY: `cpath` is NUL-terminated.
+    let fd = unsafe { open(cview.ptr, O_NONBLOCK | O_CLOEXEC) }
+    if fd < 0 { return ReadOutcome.Errno(errno()) }
+    let r = read_fd(fd, limit, out)
+    // SAFETY: `fd` was opened above and is closed once.
+    let _ = unsafe { close(fd) }
+    r
+}
+
+fn read_fd(fd: i32, limit: u64, out: &mut List(u8)) ReadOutcome {
+    // SAFETY: lseek on an open descriptor.
+    let end = unsafe { lseek(fd, 0, 2) }
+    if end < 0 {
+        let e = errno()
+        if e == ESPIPE { return ReadOutcome.NotRegular }
+        return ReadOutcome.Errno(e)
+    }
+    let size = u64.try_from(end) ?? 0
+    if size > limit { return ReadOutcome.TooLarge(size) }
+    // SAFETY: as above.
+    if unsafe { lseek(fd, 0, 0) } < 0 { return ReadOutcome.Errno(errno()) }
+    var buf: [65536]u8 = [0u8] ** 65536
+    var total: u64 = 0
+    loop {
+        let view: []mut u8 = &mut buf
+        // SAFETY: `buf` holds 65536 writable bytes.
+        let n = unsafe { read(fd, view.ptr, 65536) }
+        if n < 0 {
+            let e = errno()
+            if e == EINTR { continue }
+            if e == EISDIR { return ReadOutcome.Dir }
+            return ReadOutcome.Errno(e)
+        }
+        if n == 0 { break }
+        let k = usize.try_from(n) ?? 0
+        let all: []u8 = &buf
+        if out.extend_from_slice(all.slice(0, k) ?? "").is_err() { return ReadOutcome.Errno(12) }
+        total = total +% (k as u64)
+        if total > limit { return ReadOutcome.TooLargeRead(total) }
+    }
+    ReadOutcome.Read
 }

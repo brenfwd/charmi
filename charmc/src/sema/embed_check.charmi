@@ -2,10 +2,10 @@
 // `module_of_file`, `embedded_list` and `BodyChecker.check_embed_file`;
 // phase 8t item 4, decisions D-162..D-166, D-169, D-206, D-940, D-941).
 //
-// TEMP(8t): the `Checker` holds neither the `Env` (the file-system
-// capability) nor the `SearchPath` nor the `EmbedSession`, so these
-// functions take them as parameters (D-941); the builtin dispatch passes
-// them once 8x's driver threads them through sema.
+// The `Checker` owns the compilation's `EmbedSession` and a copy of what
+// `embed_boundary` reads of the `SearchPath` (`embed_roots`, `embed_pkgs`,
+// `embed_manifest_dir`, set by `set_search_path` from the driver); files are
+// read through charmc's C calls since sema holds no `Env` (D-941).
 
 import ast
 import ast.Kind
@@ -17,7 +17,6 @@ import diagnostics.Text
 import driver
 import embed
 import embed.Boundary
-import embed.EmbedSession
 import embed.Resolved
 import hir
 import hir.ExprId
@@ -26,7 +25,6 @@ import ids
 import ids.ModId
 import inputs
 import project
-import project.SearchPath
 import resolve.ModuleScope
 import sema.body.BodyChecker
 import sema.core
@@ -157,29 +155,14 @@ const Bufs = linear struct {
 /// D-165, D-169): its bytes, printed and real path, or None after reporting
 /// C004 / D003 at the literal.  A literal a macro's `quote` made resolves
 /// relative to the macro's file (D-184).  `raw` is the literal's bytes.
-pub fn embed_read(
-    ck: &mut Checker,
-    env: &Env,
-    sp: &SearchPath,
-    es: &mut EmbedSession,
-    raw: []u8,
-    span: Span,
-) Abort!?Embedded {
+pub fn embed_read(ck: &mut Checker, raw: []u8, span: Span) Abort!?Embedded {
     var bufs = Bufs.init()
-    let r = embed_in(ck, env, sp, es, raw, span, &mut bufs)
+    let r = embed_in(ck, raw, span, &mut bufs)
     bufs.deinit()
     r
 }
 
-fn embed_in(
-    ck: &mut Checker,
-    env: &Env,
-    sp: &SearchPath,
-    es: &mut EmbedSession,
-    raw: []u8,
-    span: Span,
-    bufs: &mut Bufs,
-) Abort!?Embedded {
+fn embed_in(ck: &mut Checker, raw: []u8, span: Span, bufs: &mut Bufs) Abort!?Embedded {
     var file = span.file
     if span.expansion != ids.NONE {
         match ck.ds.link(span.expansion) {
@@ -195,19 +178,21 @@ fn embed_in(
     bufs.b.clear()
     if not inputs.realpath(bufs.a.as_slice(), &mut bufs.b) { return Err(Abort.Internal) }
     let module_real = ck.ds().text(bufs.b.as_slice())?
-    let boundary = embed_boundary(ck, env, sp, m, module_real)?
+    let boundary = embed_boundary(ck, m, module_real)?
     copy(ck, ms.path, &mut bufs.c)?
     copy(ck, module_real, &mut bufs.d)?
     let res = embed.resolve_path(ck.ds(), raw, bufs.c.as_slice(), bufs.d.as_slice(), boundary)?
     if res.problem.len > 0 {
         // A symbolic link leading out may be changed to lead inside: the
         // language server watches it.
-        es.note_attempt(&ck.ds, res.real)?
+        let rr = res.real
+        let mut_ds_es = note_attempt(ck, rr)?
+        let _ = mut_ds_es
         let notes: [1]Text = [res.note]
         embed_report(ck, "C004", res.problem, span, &notes, None)?
         return Ok(None)
     }
-    let rd = es.read(env, ck.ds(), &res)?
+    let rd = read_resolved(ck, &res)?
     if not rd.ok {
         var notes = List(Text).init(heap.page())
         let r = embed_failed(ck, &ms, &res, &rd, span, &mut notes, bufs)
@@ -289,32 +274,22 @@ fn embed_failed(
 /// alone (no `charmi.toml`, a root outside the package, `std`, or a root
 /// below a nested `charmi.toml`); a dependency's file reaches its own
 /// package directory (D-424).
-pub fn embed_boundary(
-    ck: &mut Checker,
-    env: &Env,
-    sp: &SearchPath,
-    m: ModId,
-    module_real: Text,
-) Abort!Boundary {
+pub fn embed_boundary(ck: &mut Checker, m: ModId, module_real: Text) Abort!Boundary {
     var bufs = Bufs.init()
-    let r = boundary_in(ck, env, sp, m, module_real, &mut bufs)
+    let r = boundary_in(ck, m, module_real, &mut bufs)
     bufs.deinit()
     r
 }
 
-fn boundary_in(
-    ck: &mut Checker,
-    env: &Env,
-    sp: &SearchPath,
-    m: ModId,
-    module_real: Text,
-    bufs: &mut Bufs,
-) Abort!Boundary {
+fn boundary_in(ck: &mut Checker, m: ModId, module_real: Text, bufs: &mut Bufs) Abort!Boundary {
     let ms = *(ck.res.mods.get(m as usize) ?? return Err(Abort.Internal))
-    let root: ?&project.SourceRoot = if ms.root == ids.NONE {
+    let root: ?state.EmbedRoot = if ms.root == ids.NONE {
         None
     } else {
-        sp.roots.get(ms.root as usize)
+        match ck.embed_roots.get(ms.root as usize) {
+            Some(r) => Some(*r),
+            None => None,
+        }
     }
     var root_dir = EMPTY
     var root_real = EMPTY
@@ -354,7 +329,7 @@ fn boundary_in(
             if mem.eql(u8, project.root_kind_name(r.kind), "dep") {
                 match r.pkg {
                     Some(p) => {
-                        let dep = sp.packages.get(p as usize) ?? return Err(Abort.Internal)
+                        let dep = *(ck.embed_pkgs.get(p as usize) ?? return Err(Abort.Internal))
                         return embed.package_boundary(
                             ck.ds(),
                             dep.dir,
@@ -369,9 +344,7 @@ fn boundary_in(
         },
         None => {},
     }
-    let mi = sp.manifest ?? return Ok(embed.root_boundary(root_dir, root_real))
-    let man = sp.manifests.get(mi as usize) ?? return Err(Abort.Internal)
-    var pkg_dir = man.dir
+    var pkg_dir = ck.embed_manifest_dir ?? return Ok(embed.root_boundary(root_dir, root_real))
     if pkg_dir.len == 0 { pkg_dir = ck.ds().text(".")? }
     copy(ck, pkg_dir, &mut bufs.a)?
     bufs.b.clear()
@@ -408,7 +381,7 @@ fn boundary_in(
     copy(ck, where_abs, &mut bufs.a)?
     copy(ck, pkg_abs, &mut bufs.b)?
     if embed.inside(bufs.a.as_slice(), bufs.b.as_slice()) {
-        if embed.nested_manifest(env, bufs.a.as_slice(), bufs.b.as_slice()) {
+        if embed.nested_manifest(bufs.a.as_slice(), bufs.b.as_slice()) {
             return Ok(embed.root_boundary(root_dir, root_real))
         }
         return embed.package_boundary(ck.ds(), pkg_dir, pkg_real, root_dir, root_real)
@@ -416,7 +389,7 @@ fn boundary_in(
     copy(ck, where_real, &mut bufs.a)?
     copy(ck, pkg_real, &mut bufs.b)?
     if embed.inside(bufs.a.as_slice(), bufs.b.as_slice()) {
-        if embed.nested_manifest(env, bufs.a.as_slice(), bufs.b.as_slice()) {
+        if embed.nested_manifest(bufs.a.as_slice(), bufs.b.as_slice()) {
             return Ok(embed.root_boundary(root_dir, root_real))
         }
         return embed.package_boundary(ck.ds(), pkg_dir, pkg_real, root_dir, root_real)
@@ -460,14 +433,7 @@ pub fn embedded_list(ck: &mut Checker) Abort!List(hir.EmbeddedFile) {
 /// an `HStrLit` of type `&[N]u8` carrying the printed path as its origin.
 /// T002 for another number of arguments or a keyword argument, C004 for an
 /// argument that is not a string literal.
-pub fn check_embed_file(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    env: &Env,
-    sp: &SearchPath,
-    es: &mut EmbedSession,
-    e: ast.NodeId,
-) Abort!ExprId {
+pub fn check_embed_file(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!ExprId {
     let node = *(ck.ast.get(e) ?? return Err(Abort.Internal))
     let call = match node.kind {
         Kind.BuiltinCall(c) => c,
@@ -532,7 +498,7 @@ pub fn check_embed_file(
         raw.deinit()
         return Err(Abort.Internal)
     }
-    let got = embed_read(ck, env, sp, es, raw.as_slice(), ln.span)
+    let got = embed_read(ck, raw.as_slice(), ln.span)
     raw.deinit()
     let g = got? ?? return expr.err_expr(ck, node.span)
     let ty = core.str_lit_type(ck.ts(), u64.try_from(g.data.len) ?? 0)?
@@ -562,4 +528,40 @@ fn core_unparen(ck: &Checker, e: ast.NodeId) ast.NodeId {
         n += 1
     }
     cur
+}
+
+fn note_attempt(ck: &mut Checker, real: Text) Abort!bool {
+    var es = mem.replace(embed.EmbedSession, ck.embeds(), embed.EmbedSession.init(heap.page()))
+    let r = es.note_attempt(&ck.ds, real)
+    mem.replace(embed.EmbedSession, ck.embeds(), es).deinit()
+    r?
+    Ok(true)
+}
+
+fn read_resolved(ck: &mut Checker, res: &Resolved) Abort!embed.EmbedRead {
+    var es = mem.replace(embed.EmbedSession, ck.embeds(), embed.EmbedSession.init(heap.page()))
+    let r = es.read_sys(ck.ds(), res)
+    mem.replace(embed.EmbedSession, ck.embeds(), es).deinit()
+    r
+}
+
+/// Copies what `embed_boundary` reads of the search path into the
+/// `Checker` (D-941); the driver calls it before sema runs.
+pub fn set_search_path(ck: &mut Checker, sp: &project.SearchPath) Abort!void {
+    for r in sp.roots.iter() {
+        oom(ck
+            .embed_roots()
+            .push(state.EmbedRoot { dir: r.dir, real: r.real, kind: r.kind, pkg: r.pkg }))?
+    }
+    for p in sp.packages.iter() {
+        oom(ck.embed_pkgs().push(state.EmbedPkg { dir: p.dir, real: p.real }))?
+    }
+    match sp.manifest {
+        Some(mi) => match sp.manifests.get(mi as usize) {
+            Some(m) => ck.set_embed_manifest_dir(Some(m.dir)),
+            None => {},
+        },
+        None => {},
+    }
+    Ok({})
 }
