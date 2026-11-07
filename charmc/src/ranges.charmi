@@ -2,10 +2,9 @@
 // (P001-P005, P008; spec 5.2, 8.1 step 6; phase 8u, a port of
 // charmi0/ranges.py; decisions D-113, D-114, D-118, D-960..).
 //
-// Ported so far: the interval domain, the place keys and the fact helpers
-// that need no CIR.  The fixpoint (`FunctionRanges`), liveness and the
-// reports wait for 8m's CIR (charmc/src/cir.charmi); see
-// scratch/HANDOFF-8u.md.
+// This module: the interval domain, place keys, facts and preds, the
+// state arena, liveness and the CIR helpers.  The fixpoint
+// (`FunctionRanges`), the obligations and the reports are ranges_fn.charmi.
 //
 // Numbers (D-960): charmi0's intervals hold Python ints.  A `Num` is an
 // inline i128, falling back to 8c's bigint `Int` when a result leaves i128
@@ -22,6 +21,14 @@ import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
 import std.testing
+import cir
+import cir.Cir
+import diagnostics.Abort
+import dataflow.RoundQueue
+import types
+import types.Ty
+import types.Types
+import ids.TypeId
 import support.bigint
 import support.bigint.Int
 import support.bigint.Ints
@@ -642,11 +649,11 @@ pub fn in_payload(ks: &Keys, key: Key) bool {
 
 // port-partial: ranges.fact_live (8u in progress)
 /// The place of a fact (both places of a relational one) is live.
-pub fn fact_live(ks: &mut Keys, place: Place, live: &List(u64)) AllocError!bool {
-    if not bit_in(live, place.local) { return Ok(false) }
+pub fn fact_live(ks: &mut Keys, place: Place, live: []u64) AllocError!bool {
+    if not has_bit(live, place.local) { return Ok(false) }
     match rel_target(ks, place.key)? {
         None => Ok(true),
-        Some(t) => Ok(bit_in(live, t.local)),
+        Some(t) => Ok(has_bit(live, t.local)),
     }
 }
 
@@ -659,11 +666,11 @@ pub fn fact_on(ks: &mut Keys, place: Place, local: u32, key: Key) AllocError!boo
 }
 
 // port-partial: ranges.same_gone (8u in progress)
-pub fn same_gone(ks: &Keys, place: Place, local: i64, key: Key, live: &List(u64)) bool {
+pub fn same_gone(ks: &Keys, place: Place, local: i64, key: Key, live: []u64) bool {
     if local >= 0 {
         return (place.local as i64) == local and has_prefix(ks, place.key, key)
     }
-    not bit_in(live, place.local)
+    not has_bit(live, place.local)
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +693,6 @@ pub fn bit_set(v: &mut List(u64), i: u32) AllocError!void {
     Ok({})
 }
 
-// port-partial: ranges.bits_of (8u in progress)
 /// The members of a bit set, lowest first.
 pub fn bits_of(v: &List(u64), out: &mut List(u32)) AllocError!void {
     var wi: usize = 0
@@ -886,7 +892,7 @@ pub fn prune_facts(
     fp: &mut FactPool,
     ks: &mut Keys,
     facts: Facts,
-    live: &List(u64),
+    live: []u64,
 ) AllocError!Facts {
     if facts.none { return Ok(facts) }
     var hit = false
@@ -975,6 +981,1088 @@ pub fn rename_facts(
         }
     }
     Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+/// An `AllocError` as charmc's `Abort.Internal` (CONVENTIONS.md).
+pub fn al(comptime T: type, r: AllocError!T) Abort!T {
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+/// A `types.Bound` (sign and magnitude) as a `Num`.
+pub fn num_of_bound(z: &mut Ints, b: types.Bound) Abort!Num {
+    match i128.try_from(b.mag) {
+        Some(m) => return Ok(Num.of(if b.neg { 0 - m } else { m })),
+        None => {},
+    }
+    let x = al(Int, z.from_u128(b.mag))?
+    let r = if b.neg { al(Int, z.neg(x))? } else { x }
+    Ok(norm(z, r))
+}
+
+// port: ranges.type_bounds
+/// The interval of every value of `ty` (None if not tracked); a
+/// `Range(T, lo, hi)` holds `[lo, hi - 1]` (D-120).
+pub fn type_bounds(z: &mut Ints, ts: &Types, ty: TypeId) Abort!?Iv {
+    match ts.kind(ty) {
+        Ty.Int(_) => {
+            let lo = num_of_bound(z, types.int_min(ts, ty))?
+            let hi = num_of_bound(z, types.int_max(ts, ty))?
+            return Ok(Some(Iv { lo: lo, hi: hi }))
+        },
+        Ty.Range(r) => {
+            let lo = num_of_bound(z, r.lo)?
+            let hi = num_of_bound(z, r.last)?
+            return Ok(Some(Iv { lo: lo, hi: hi }))
+        },
+        Ty.Bool => return Ok(Some(Iv.of(0, 1))),
+        _ => {},
+    }
+    if types.is_enum_like(ts, ty) {
+        return Ok(Some(Iv.of(0, (types.variant_count(ts, ty) as i128) - 1)))
+    }
+    Ok(None)
+}
+
+// from: ranges.SLICE_LEN
+/// The `len` of a slice (spec 5.2): `[0, isize.MAX]`.
+pub fn slice_len() Iv { Iv.of(0, 9223372036854775807) }
+
+// port: ranges.proj_code
+/// A projection as an int: field i -> 4i, element i -> 4i + 1, variant i
+/// payload -> 4i + 2, the dereference of a reference -> 3.
+pub fn proj_code(p: cir.Proj) i32 {
+    match p {
+        cir.Proj.Index(x) => elem_code(x.index),
+        cir.Proj.Variant(x) => variant_code(x.index),
+        cir.Proj.Field(x) => field_code(x.index),
+        cir.Proj.Deref => DEREF_CODE,
+    }
+}
+
+// port: ranges.through_union
+/// `place` is (inside) a member of an untagged union (D-332): the range
+/// analysis tracks none, since writing one member changes the others.
+pub fn through_union(c: &Cir, ts: &mut Types, f: &cir.Function, place: cir.Place) Abort!bool {
+    var ty = (c.local(f, place.local) ?? return Err(Abort.Internal)).ty
+    for p in c.proj_list(place) {
+        match p {
+            cir.Proj.Deref => match ts.kind(ty) {
+                Ty.Ref(_) => {},
+                Ty.RawPtr(_) => {},
+                _ => return Ok(false),
+            },
+            cir.Proj.Field(_) => match ts.struct_of(ty) {
+                Some(si) => if si.is_union { return Ok(true) },
+                None => {},
+            },
+            _ => {},
+        }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(false)
+}
+
+// port: ranges.same_value_cast
+/// A cast that keeps the value: between an integer type and a `Range` of
+/// it, or two `Range` types of one integer type (D-120).
+pub fn same_value_cast(ts: &Types, rv: &cir.Cast) bool {
+    let fb = types.int_base(ts, rv.from_ty) ?? return false
+    let tb = types.int_base(ts, rv.to_ty) ?? return false
+    if fb != tb { return false }
+    is_range(ts, rv.from_ty) or is_range(ts, rv.to_ty)
+}
+
+pub fn is_range(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Range(_) => true,
+        _ => false,
+    }
+}
+
+// port: ranges.same_operand
+pub fn same_operand(c: &Cir, a: cir.Operand, b: cir.Operand) bool {
+    match (op_place(a), op_place(b)) {
+        (Some(x), Some(y)) => c.place_eq(x, y),
+        _ => false,
+    }
+}
+
+/// The place an operand reads (None for a constant).
+pub fn op_place(op: cir.Operand) ?cir.Place {
+    match op {
+        cir.Operand.Copy(p) => Some(p),
+        cir.Operand.Move(p) => Some(p),
+        cir.Operand.Const(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Liveness (pruning the states)
+
+// port: ranges.operand_local
+pub fn operand_local(op: cir.Operand) i64 {
+    match op_place(op) {
+        Some(p) => p.local as i64,
+        None => -1,
+    }
+}
+
+fn ops_uses(c: &Cir, r: cir.Range, out: &mut List(i64)) Abort!void {
+    for a in c.op_list(r) { al(void, out.push(operand_local(a)))? }
+    Ok({})
+}
+
+// port: ranges.rvalue_uses
+pub fn rvalue_uses(c: &Cir, rv: &cir.Rvalue, out: &mut List(i64)) Abort!void {
+    match *rv {
+        cir.Rvalue.Use(u) => al(void, out.push(operand_local(u.operand))),
+        cir.Rvalue.Ref(r) => al(void, out.push(r.place.local as i64)),
+        cir.Rvalue.RawAddr(r) => al(void, out.push(r.place.local as i64)),
+        cir.Rvalue.Discriminant(r) => al(void, out.push(r.place.local as i64)),
+        cir.Rvalue.BinOp(r) => {
+            al(void, out.push(operand_local(r.lhs)))?
+            al(void, out.push(operand_local(r.rhs)))
+        },
+        cir.Rvalue.OverflowOp(r) => {
+            al(void, out.push(operand_local(r.lhs)))?
+            al(void, out.push(operand_local(r.rhs)))
+        },
+        cir.Rvalue.UnOp(r) => al(void, out.push(operand_local(r.operand))),
+        cir.Rvalue.Cast(r) => al(void, out.push(operand_local(r.operand))),
+        cir.Rvalue.BitCast(r) => al(void, out.push(operand_local(r.operand))),
+        cir.Rvalue.RepeatArray(r) => al(void, out.push(operand_local(r.operand))),
+        cir.Rvalue.MakeStruct(r) => ops_uses(c, r.fields, out),
+        cir.Rvalue.MakeAggregate(r) => ops_uses(c, r.fields, out),
+        cir.Rvalue.MakeSlice(r) => {
+            al(void, out.push(operand_local(r.ptr)))?
+            al(void, out.push(operand_local(r.start)))?
+            al(void, out.push(operand_local(r.len)))?
+            match r.end {
+                Some(e) => al(void, out.push(operand_local(e))),
+                None => Ok({}),
+            }
+        },
+        cir.Rvalue.MakeEnum(r) => match r.payload {
+            Some(e) => al(void, out.push(operand_local(e))),
+            None => Ok({}),
+        },
+        cir.Rvalue.IndexRef(r) => {
+            al(void, out.push(operand_local(r.ptr)))?
+            al(void, out.push(operand_local(r.index)))
+        },
+        cir.Rvalue.TakeElem(r) => {
+            al(void, out.push(r.place.local as i64))?
+            al(void, out.push(operand_local(r.index)))
+        },
+        cir.Rvalue.MakeView(r) => al(void, out.push(operand_local(r.ref_))),
+        cir.Rvalue.ViewConst(r) => al(void, out.push(r.place.local as i64)),
+        cir.Rvalue.Upcast(r) => al(void, out.push(operand_local(r.operand))),
+        cir.Rvalue.Intrinsic(r) => ops_uses(c, r.args, out),
+        cir.Rvalue.VectorOp(r) => ops_uses(c, r.args, out),
+        cir.Rvalue.EnterRecursion(_) => Ok({}),
+    }
+}
+
+// port: ranges.inst_uses_defs
+/// Append the locals `inst` reads to `uses`; return the local it redefines
+/// as a whole (or ends: StorageLive / StorageDead), else -1.
+pub fn inst_uses_defs(c: &Cir, inst: &cir.Inst, uses: &mut List(i64)) Abort!i64 {
+    match *inst {
+        cir.Inst.Assign(a) => {
+            rvalue_uses(c, &a.value, uses)?
+            if a.dest.proj.len == 0 { return Ok(a.dest.local as i64) }
+            al(void, uses.push(a.dest.local as i64))?  // a partial update keeps the rest
+            Ok(-1)
+        },
+        cir.Inst.Call(call) => {
+            ops_uses(c, call.args, uses)?
+            match call.callee {
+                cir.Callee.Indirect(op) => al(void, uses.push(operand_local(op)))?,
+                _ => {},
+            }
+            match call.dest {
+                Some(d) => {
+                    if d.proj.len == 0 { return Ok(d.local as i64) }
+                    al(void, uses.push(d.local as i64))?
+                },
+                None => {},
+            }
+            Ok(-1)
+        },
+        cir.Inst.StorageLive(s) => Ok(s.local as i64),
+        cir.Inst.StorageDead(s) => Ok(s.local as i64),
+        cir.Inst.Discard(d) => {
+            al(void, uses.push(operand_local(d.operand)))?
+            Ok(-1)
+        },
+        cir.Inst.Destructure(d) => {
+            al(void, uses.push(d.place.local as i64))?
+            Ok(-1)
+        },
+        cir.Inst.IterEnd(d) => {
+            al(void, uses.push(d.place.local as i64))?
+            Ok(-1)
+        },
+        _ => Ok(-1),
+    }
+}
+
+fn place_of_op(op: cir.Operand, out: &mut List(cir.Place)) Abort!void {
+    match op_place(op) {
+        Some(p) => al(void, out.push(p)),
+        None => Ok({}),
+    }
+}
+
+fn places_of_ops(c: &Cir, r: cir.Range, out: &mut List(cir.Place)) Abort!void {
+    for a in c.op_list(r) { place_of_op(a, out)? }
+    Ok({})
+}
+
+// port: ranges.rvalue_places
+/// The places an rvalue reads (through its operands).
+pub fn rvalue_places(c: &Cir, rv: &cir.Rvalue, out: &mut List(cir.Place)) Abort!void {
+    match *rv {
+        cir.Rvalue.Use(u) => place_of_op(u.operand, out),
+        cir.Rvalue.Ref(r) => al(void, out.push(r.place)),
+        cir.Rvalue.RawAddr(r) => al(void, out.push(r.place)),
+        cir.Rvalue.Discriminant(r) => al(void, out.push(r.place)),
+        cir.Rvalue.TakeElem(r) => al(void, out.push(r.place)),
+        cir.Rvalue.ViewConst(r) => al(void, out.push(r.place)),
+        cir.Rvalue.MakeView(r) => place_of_op(r.ref_, out),
+        cir.Rvalue.Upcast(r) => place_of_op(r.operand, out),
+        cir.Rvalue.Intrinsic(r) => places_of_ops(c, r.args, out),
+        cir.Rvalue.VectorOp(r) => places_of_ops(c, r.args, out),
+        cir.Rvalue.BinOp(r) => {
+            place_of_op(r.lhs, out)?
+            place_of_op(r.rhs, out)
+        },
+        cir.Rvalue.OverflowOp(r) => {
+            place_of_op(r.lhs, out)?
+            place_of_op(r.rhs, out)
+        },
+        cir.Rvalue.UnOp(r) => place_of_op(r.operand, out),
+        cir.Rvalue.Cast(r) => place_of_op(r.operand, out),
+        cir.Rvalue.BitCast(r) => place_of_op(r.operand, out),
+        cir.Rvalue.RepeatArray(r) => place_of_op(r.operand, out),
+        cir.Rvalue.MakeStruct(r) => places_of_ops(c, r.fields, out),
+        cir.Rvalue.MakeAggregate(r) => places_of_ops(c, r.fields, out),
+        cir.Rvalue.MakeEnum(r) => match r.payload {
+            Some(p) => place_of_op(p, out),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
+
+// port: ranges.term_uses
+pub fn term_uses(t: &?cir.Terminator, uses: &mut List(i64)) Abort!void {
+    match *t {
+        Some(cir.Terminator.Branch(b)) => al(void, uses.push(operand_local(b.cond))),
+        Some(cir.Terminator.Return(r)) => match r.value {
+            Some(v) => al(void, uses.push(operand_local(v))),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
+
+/// The words of a bit set over `n` locals.
+pub fn words_for(n: u32) usize { ((n as usize) +% 63) / 64 }
+
+fn set_bitl(v: &mut List(u64), base: usize, i: i64) void {
+    if i < 0 { return }
+    let u = u64.try_from(i) ?? return
+    let wi = usize.try_from(u >> 6) ?? return
+    match v.get_mut(base +% wi) {
+        Some(x) => { *x = *x | ((1 as u64) << (u & 63)) },
+        None => {},
+    }
+}
+
+fn has_bitl(v: &List(u64), base: usize, i: i64) bool {
+    if i < 0 { return false }
+    let u = u64.try_from(i) ?? return false
+    let wi = usize.try_from(u >> 6) ?? return false
+    match v.get(base +% wi) {
+        Some(x) => (*x >> (u & 63)) & 1 == 1,
+        None => false,
+    }
+}
+
+fn set_bit(v: []mut u64, i: i64) void {
+    if i < 0 { return }
+    let u = u64.try_from(i) ?? return
+    let wi = usize.try_from(u >> 6) ?? return
+    if wi < v.len { v[wi] = v[wi] | ((1 as u64) << (u & 63)) }
+}
+
+/// `(v >> i) & 1` over a word slice.
+pub fn has_bit(v: []u64, i: u32) bool {
+    let wi = (i >> 6) as usize
+    if wi < v.len { (v[wi] >> ((i & 63) as u64)) & 1 == 1 } else { false }
+}
+
+// port: ranges.block_locals
+/// Every local the block's instructions and terminator mention, as a bit
+/// set (`out` has the function's word count, cleared by the caller).
+pub fn block_locals(c: &Cir, b: &cir.BasicBlock, out: []mut u64, uses: &mut List(i64)) Abort!void {
+    for inst in c.inst_list(b) {
+        uses.clear()
+        let d = inst_uses_defs(c, &inst, uses)?
+        set_bit(out, d)
+        for u in uses.iter() { set_bit(out, *u) }
+    }
+    uses.clear()
+    term_uses(&b.term, uses)?
+    for u in uses.iter() { set_bit(out, *u) }
+    Ok({})
+}
+
+// port: ranges.bits_of
+/// The members of a bit set, lowest first.
+pub fn bits_of_words(v: []u64, out: &mut List(u32)) Abort!void {
+    var wi: usize = 0
+    while wi < v.len {
+        var w = v[wi]
+        var b: u32 = 0
+        while w != 0 {
+            if w & 1 == 1 { al(void, out.push(((wi *% 64) +% (b as usize)).truncate(u32)))? }
+            w = w >> 1
+            b = b +% 1
+        }
+        wi = wi +% 1
+    }
+    Ok({})
+}
+
+// port: ranges.liveness
+/// Live-in locals of every block of `f` (`rpo`, the reachable blocks), as
+/// bit sets: block `b`'s words are `out[b * w .. (b + 1) * w]`.  Returns the
+/// worklist visits (charmi0's `ranges_live_visits`).
+pub fn liveness(
+    c: &Cir, f: &cir.Function, rpo: []u32, w: usize, alloc: Allocator, out: &mut List(u64),
+) Abort!u64 {
+    let nb = f.blocks.len as usize
+    out.clear()
+    var gen = List(u64).init(alloc)
+    errdefer gen.deinit()
+    var kill = List(u64).init(alloc)
+    errdefer kill.deinit()
+    var uses = List(i64).init(alloc)
+    errdefer uses.deinit()
+    var index = List(u32).init(alloc)
+    errdefer index.deinit()
+    var pstart = List(u32).init(alloc)
+    errdefer pstart.deinit()
+    var plist = List(u32).init(alloc)
+    errdefer plist.deinit()
+    var i: usize = 0
+    while i < nb *% w {
+        al(void, gen.push(0))?
+        al(void, kill.push(0))?
+        al(void, out.push(0))?
+        i = i +% 1
+    }
+    for bid in rpo {
+        let b = c.block(f, bid) ?? return Err(Abort.Internal)
+        let base = (bid as usize) *% w
+        for inst in c.inst_list(b) {
+            uses.clear()
+            let d = inst_uses_defs(c, &inst, &mut uses)?
+            for u in uses.iter() {
+                if *u >= 0 and not has_bitl(&kill, base, *u) { set_bitl(&mut gen, base, *u) }
+            }
+            set_bitl(&mut kill, base, d)
+        }
+        uses.clear()
+        term_uses(&b.term, &mut uses)?
+        for u in uses.iter() {
+            if *u >= 0 and not has_bitl(&kill, base, *u) { set_bitl(&mut gen, base, *u) }
+        }
+    }
+    i = 0
+    while i < nb *% w {
+        let gv = *(gen.get(i) ?? return Err(Abort.Internal))
+        match out.get_mut(i) {
+            Some(o) => { *o = gv },
+            None => {},
+        }
+        i = i +% 1
+    }
+    // A worklist in reverse RPO (successors mostly first) that queues a
+    // block's predecessors when its live-in set changes (D-283).
+    let n = rpo.len
+    i = 0
+    while i < nb {
+        al(void, index.push(cir.NONE))?
+        i = i +% 1
+    }
+    var kk: usize = 0
+    while kk < n {
+        let bid = *(rpo.get(n -% 1 -% kk) ?? return Err(Abort.Internal))
+        match index.get_mut(bid as usize) {
+            Some(x) => { *x = kk.truncate(u32) },
+            None => {},
+        }
+        kk = kk +% 1
+    }
+    // preds[b]: the index of each predecessor, in charmi0's order.
+    var counts = List(u32).init(alloc)
+    errdefer counts.deinit()
+    i = 0
+    while i <= nb {
+        al(void, counts.push(0))?
+        i = i +% 1
+    }
+    for bid in rpo {
+        let b = c.block(f, bid) ?? return Err(Abort.Internal)
+        let (cnt, x, y) = cir.successors(&b.term)
+        var j: u32 = 0
+        while j < cnt {
+            let s = if j == 0 { x } else { y }
+            match counts.get_mut((s as usize) +% 1) {
+                Some(q) => { *q = *q +% 1 },
+                None => {},
+            }
+            j = j +% 1
+        }
+    }
+    i = 0
+    var acc: u32 = 0
+    while i <= nb {
+        let q = counts.get_mut(i) ?? return Err(Abort.Internal)
+        acc = acc +% *q
+        *q = acc
+        al(void, pstart.push(acc))?
+        i = i +% 1
+    }
+    // pstart[s] .. fill pointers: reuse counts as the cursor of each block.
+    i = 0
+    while i < (acc as usize) {
+        al(void, plist.push(0))?
+        i = i +% 1
+    }
+    for bid in rpo {
+        let b = c.block(f, bid) ?? return Err(Abort.Internal)
+        let (cnt, x, y) = cir.successors(&b.term)
+        var j: u32 = 0
+        while j < cnt {
+            let s = if j == 0 { x } else { y }
+            let cur = counts.get_mut(s as usize) ?? return Err(Abort.Internal)
+            match plist.get_mut(*cur as usize) {
+                Some(slot) => { *slot = *(index.get(bid as usize) ?? return Err(Abort.Internal)) },
+                None => {},
+            }
+            *cur = *cur +% 1
+            j = j +% 1
+        }
+    }
+    var q = RoundQueue.init(alloc, n.truncate(u32))?
+    let r = live_loop(c, f, rpo, w, &mut q, out, &kill, &gen, &pstart, &plist)
+    let visits = q.visits
+    q.deinit()
+    gen.deinit()
+    kill.deinit()
+    uses.deinit()
+    index.deinit()
+    pstart.deinit()
+    plist.deinit()
+    counts.deinit()
+    r?
+    Ok(visits)
+}
+
+fn live_loop(
+    c: &Cir,
+    f: &cir.Function,
+    rpo: []u32,
+    w: usize,
+    q: &mut RoundQueue,
+    out: &mut List(u64),
+    kill: &List(u64),
+    gen: &List(u64),
+    pstart: &List(u32),
+    plist: &List(u32),
+) Abort!void {
+    let n = rpo.len
+    let limit = (MAX_LIVENESS_ROUNDS as u64) *% (n as u64)
+    var newv = List(u64).init(heap.page())
+    errdefer newv.deinit()
+    var i: usize = 0
+    while i < w {
+        al(void, newv.push(0))?
+        i = i +% 1
+    }
+    while not q.empty() {
+        if q.visits >= limit { return Err(Abort.Internal) }  // did not converge (I001)
+        let pos = q.pop() ?? break
+        let bid = *(rpo.get(n -% 1 -% (pos as usize)) ?? return Err(Abort.Internal))
+        let b = c.block(f, bid) ?? return Err(Abort.Internal)
+        let base = (bid as usize) *% w
+        i = 0
+        while i < w {
+            match newv.get_mut(i) {
+                Some(x) => { *x = 0 },
+                None => {},
+            }
+            i = i +% 1
+        }
+        let (cnt, x, y) = cir.successors(&b.term)
+        var j: u32 = 0
+        while j < cnt {
+            let s = if j == 0 { x } else { y }
+            let sb = (s as usize) *% w
+            i = 0
+            while i < w {
+                let v = *(out.get(sb +% i) ?? &0u64)
+                match newv.get_mut(i) {
+                    Some(o) => { *o = *o | v },
+                    None => {},
+                }
+                i = i +% 1
+            }
+            j = j +% 1
+        }
+        var changed = false
+        i = 0
+        while i < w {
+            let o = *(newv.get(i) ?? &0u64)
+            let kv = *(kill.get(base +% i) ?? &0u64)
+            let gv = *(gen.get(base +% i) ?? &0u64)
+            let nv = gv | (o & ~kv)
+            match out.get_mut(base +% i) {
+                Some(cur) => if *cur != nv {
+                    *cur = nv
+                    changed = true
+                },
+                None => {},
+            }
+            i = i +% 1
+        }
+        if changed {
+            let a = *(pstart.get(bid as usize) ?? return Err(Abort.Internal))
+            let e = *(pstart.get((bid as usize) +% 1) ?? return Err(Abort.Internal))
+            var k = a
+            while k < e {
+                q.push(*(plist.get(k as usize) ?? return Err(Abort.Internal)))?
+                k = k +% 1
+            }
+        }
+    }
+    newv.deinit()
+    Ok({})
+}
+
+// port: ranges.reverse_postorder
+/// Blocks reachable from the entry in reverse postorder (iterative DFS),
+/// successors explored last first, so a loop's body comes before the code
+/// after the loop.
+pub fn reverse_postorder(c: &Cir, f: &cir.Function, alloc: Allocator, out: &mut List(u32)) Abort!void {
+    out.clear()
+    let nb = f.blocks.len as usize
+    if nb == 0 { return Ok({}) }
+    var seen = List(bool).init(alloc)
+    errdefer seen.deinit()
+    var stack = List(u64).init(alloc)
+    errdefer stack.deinit()
+    var i: usize = 0
+    while i < nb {
+        al(void, seen.push(i == 0))?
+        i = i +% 1
+    }
+    al(void, stack.push(0))?
+    while stack.len() > 0 {
+        let top = stack.len() -% 1
+        let e = *(stack.get(top) ?? break)
+        let bid = (e >> 32).truncate(u32)
+        let k = (e & 0xffffffff).truncate(u32)
+        let b = c.block(f, bid) ?? return Err(Abort.Internal)
+        let (cnt, x, y) = cir.successors(&b.term)
+        if k < cnt {
+            match stack.get_mut(top) {
+                Some(t) => { *t = e +% 1 },
+                None => {},
+            }
+            // succs[len - 1 - k]
+            let s = if cnt == 2 { if k == 0 { y } else { x } } else { x }
+            let sv = seen.get_mut(s as usize) ?? return Err(Abort.Internal)
+            if not *sv {
+                *sv = true
+                al(void, stack.push((s as u64) << 32))?
+            }
+        } else {
+            let _ = stack.pop()
+            al(void, out.push(bid))?
+        }
+    }
+    // Reverse in place.
+    let n = out.len()
+    var a: usize = 0
+    while a < n / 2 {
+        let _ = out.swap(a, n -% 1 -% a)
+        a = a +% 1
+    }
+    seen.deinit()
+    stack.deinit()
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// States (D-963): every state of one function lives in a `States` arena,
+// addressed by a `StId`; charmi0's `is` is id equality.  A state's `vals`,
+// `preds` and `same` are runs of three pools, shared copy-on-write: a
+// state may change a run in place only when it owns it and the run ends
+// its pool (else it is copied to the pool's tail first).  `vals` is one
+// flat run in insertion order (charmi0's dict of dicts, iterated grouped
+// by local where the order shows).  The anchors and dirty sets of charmi0
+// (D-118) are a speed-up with the same results; they are not ported yet
+// (8u checklist item 11: the CPU budget).
+
+pub const StId = u32
+
+pub const Run = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub const VEnt = struct {
+    pub p: Place,
+    pub iv: Iv,
+}
+
+pub const PEnt = struct {
+    pub p: Place,
+    pub pred: Pred,
+}
+
+pub const SEnt = struct {
+    pub k: Place,
+    pub root: Place,
+}
+
+const SRec = struct {
+    v: Run,
+    p: Run,
+    s: Run,
+    vown: bool,
+    pown: bool,
+    sown: bool,
+}
+
+fn tail_of(comptime T: type, pool: &List(T)) u32 { pool.len().truncate(u32) }
+
+/// `r` owned and at the tail of `pool` (copied there first if not).
+fn own_run(comptime T: type, pool: &mut List(T), r: Run, owned: bool) Abort!Run {
+    if owned and (r.start as usize) +% (r.len as usize) == pool.len() { return Ok(r) }
+    let start = tail_of(T, pool)
+    var i: u32 = 0
+    while i < r.len {
+        let x = *(pool.get((r.start +% i) as usize) ?? return Err(Abort.Internal))
+        al(void, pool.push(x))?
+        i = i +% 1
+    }
+    Ok(Run { start: start, len: r.len })
+}
+
+/// Removes entry `i` of an owned tail run.
+fn run_remove(comptime T: type, pool: &mut List(T), r: Run, i: u32) Run {
+    let _ = pool.remove((r.start +% i) as usize)
+    Run { start: r.start, len: r.len -% 1 }
+}
+
+/// The states of one function.  Linear: `deinit`.
+pub const States = linear struct {
+    recs: List(SRec),
+    pub vs: List(VEnt),
+    pub ps: List(PEnt),
+    pub ss: List(SEnt),
+
+    const Self = @This()
+
+    pub fn init(alloc: Allocator) States {
+        States {
+            recs: List(SRec).init(alloc),
+            vs: List(VEnt).init(alloc),
+            ps: List(PEnt).init(alloc),
+            ss: List(SEnt).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let States { recs, vs, ps, ss } = self
+        recs.deinit()
+        vs.deinit()
+        ps.deinit()
+        ss.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.recs.clear()
+        self.vs.clear()
+        self.ps.clear()
+        self.ss.clear()
+    }
+
+    fn rec(self: &Self, s: StId) SRec {
+        match self.recs.get(s as usize) {
+            Some(r) => *r,
+            None => SRec {
+                v: Run { start: 0, len: 0 },
+                p: Run { start: 0, len: 0 },
+                s: Run { start: 0, len: 0 },
+                vown: false,
+                pown: false,
+                sown: false,
+            },
+        }
+    }
+
+    fn set_rec(self: &mut Self, s: StId, r: SRec) void {
+        match self.recs.get_mut(s as usize) {
+            Some(x) => { *x = r },
+            None => {},
+        }
+    }
+
+    // port: ranges.State.__init__
+    /// A new empty state.
+    pub fn new_state(self: &mut Self) Abort!StId {
+        let id = self.recs.len().truncate(u32)
+        al(void, self.recs.push(SRec {
+            v: Run { start: tail_of(VEnt, &self.vs), len: 0 },
+            p: Run { start: tail_of(PEnt, &self.ps), len: 0 },
+            s: Run { start: tail_of(SEnt, &self.ss), len: 0 },
+            vown: false,
+            pown: false,
+            sown: false,
+        }))?
+        Ok(id)
+    }
+
+    // port: ranges.State.copy
+    /// A copy sharing every run (neither owns them now).
+    pub fn copy(self: &mut Self, s: StId) Abort!StId {
+        var r = self.rec(s)
+        r.vown = false
+        r.pown = false
+        r.sown = false
+        self.set_rec(s, r)
+        let id = self.recs.len().truncate(u32)
+        al(void, self.recs.push(r))?
+        Ok(id)
+    }
+
+    // -- vals
+
+    pub fn vlen(self: &Self, s: StId) u32 { self.rec(s).v.len }
+
+    pub fn vat(self: &Self, s: StId, i: u32) ?VEnt {
+        let r = self.rec(s).v
+        if i >= r.len { return None }
+        let e = self.vs.get((r.start +% i) as usize) ?? return None
+        Some(*e)
+    }
+
+    pub fn vfind(self: &Self, s: StId, p: Place) ?u32 {
+        let r = self.rec(s).v
+        var i: u32 = 0
+        while i < r.len {
+            let e = self.vs.get((r.start +% i) as usize) ?? return None
+            if place_eq(e.p, p) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    pub fn vget(self: &Self, s: StId, p: Place) ?Iv {
+        let i = self.vfind(s, p) ?? return None
+        let e = self.vat(s, i) ?? return None
+        Some(e.iv)
+    }
+
+    /// The local has facts.
+    pub fn has_local(self: &Self, s: StId, local: u32) bool {
+        let r = self.rec(s).v
+        var i: u32 = 0
+        while i < r.len {
+            let e = self.vs.get((r.start +% i) as usize) ?? return false
+            if e.p.local == local { return true }
+            i = i +% 1
+        }
+        false
+    }
+
+    fn vown(self: &mut Self, s: StId) Abort!Run {
+        var r = self.rec(s)
+        let v = own_run(VEnt, &mut self.vs, r.v, r.vown)?
+        r.v = v
+        r.vown = true
+        self.set_rec(s, r)
+        Ok(v)
+    }
+
+    /// `vals[p] = iv` (a new place goes last).
+    pub fn vput(self: &mut Self, s: StId, p: Place, iv: Iv) Abort!void {
+        let v = self.vown(s)?
+        match self.vfind(s, p) {
+            Some(i) => match self.vs.get_mut((v.start +% i) as usize) {
+                Some(e) => { e.iv = iv },
+                None => {},
+            },
+            None => {
+                al(void, self.vs.push(VEnt { p: p, iv: iv }))?
+                var r = self.rec(s)
+                r.v = Run { start: v.start, len: v.len +% 1 }
+                self.set_rec(s, r)
+            },
+        }
+        Ok({})
+    }
+
+    /// `del vals[p]`.
+    pub fn vdel(self: &mut Self, s: StId, p: Place) Abort!void {
+        let i = self.vfind(s, p) ?? return Ok({})
+        let v = self.vown(s)?
+        var r = self.rec(s)
+        r.v = run_remove(VEnt, &mut self.vs, v, i)
+        self.set_rec(s, r)
+        Ok({})
+    }
+
+    // port: ranges.State.drop
+    /// `local` has no facts any more.
+    pub fn drop(self: &mut Self, s: StId, local: u32) Abort!void {
+        if not self.has_local(s, local) { return Ok({}) }
+        let v = self.vown(s)?
+        var r = self.rec(s)
+        var cur = v
+        var i: u32 = 0
+        while i < cur.len {
+            let e = *(self.vs.get((cur.start +% i) as usize) ?? return Err(Abort.Internal))
+            if e.p.local == local {
+                cur = run_remove(VEnt, &mut self.vs, cur, i)
+            } else {
+                i = i +% 1
+            }
+        }
+        r.v = cur
+        self.set_rec(s, r)
+        Ok({})
+    }
+
+    // -- preds
+
+    pub fn plen(self: &Self, s: StId) u32 { self.rec(s).p.len }
+
+    pub fn pat(self: &Self, s: StId, i: u32) ?PEnt {
+        let r = self.rec(s).p
+        if i >= r.len { return None }
+        let e = self.ps.get((r.start +% i) as usize) ?? return None
+        Some(*e)
+    }
+
+    fn pfind(self: &Self, s: StId, p: Place) ?u32 {
+        let r = self.rec(s).p
+        var i: u32 = 0
+        while i < r.len {
+            let e = self.ps.get((r.start +% i) as usize) ?? return None
+            if place_eq(e.p, p) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    pub fn pget(self: &Self, s: StId, p: Place) ?Pred {
+        let i = self.pfind(s, p) ?? return None
+        let e = self.pat(s, i) ?? return None
+        Some(e.pred)
+    }
+
+    // port: ranges.State.put_pred
+    pub fn put_pred(self: &mut Self, s: StId, p: Place, pred: Pred) Abort!void {
+        var r = self.rec(s)
+        let pr = own_run(PEnt, &mut self.ps, r.p, r.pown)?
+        r.p = pr
+        r.pown = true
+        match self.pfind_in(pr, p) {
+            Some(i) => match self.ps.get_mut((pr.start +% i) as usize) {
+                Some(e) => { e.pred = pred },
+                None => {},
+            },
+            None => {
+                al(void, self.ps.push(PEnt { p: p, pred: pred }))?
+                r.p = Run { start: pr.start, len: pr.len +% 1 }
+            },
+        }
+        self.set_rec(s, r)
+        Ok({})
+    }
+
+    fn pfind_in(self: &Self, r: Run, p: Place) ?u32 {
+        var i: u32 = 0
+        while i < r.len {
+            let e = self.ps.get((r.start +% i) as usize) ?? return None
+            if place_eq(e.p, p) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    // port: ranges.State.drop_pred
+    pub fn drop_pred(self: &mut Self, s: StId, p: Place) Abort!void {
+        let i = self.pfind(s, p) ?? return Ok({})
+        var r = self.rec(s)
+        let pr = own_run(PEnt, &mut self.ps, r.p, r.pown)?
+        r.p = run_remove(PEnt, &mut self.ps, pr, i)
+        r.pown = true
+        self.set_rec(s, r)
+        Ok({})
+    }
+
+    /// The state has no preds any more.
+    pub fn clear_preds(self: &mut Self, s: StId) void {
+        var r = self.rec(s)
+        r.p = Run { start: tail_of(PEnt, &self.ps), len: 0 }
+        r.pown = false
+        self.set_rec(s, r)
+    }
+
+    // -- same
+
+    pub fn slen(self: &Self, s: StId) u32 { self.rec(s).s.len }
+
+    pub fn sat(self: &Self, s: StId, i: u32) ?SEnt {
+        let r = self.rec(s).s
+        if i >= r.len { return None }
+        let e = self.ss.get((r.start +% i) as usize) ?? return None
+        Some(*e)
+    }
+
+    fn sfind(self: &Self, s: StId, k: Place) ?u32 {
+        let r = self.rec(s).s
+        var i: u32 = 0
+        while i < r.len {
+            let e = self.ss.get((r.start +% i) as usize) ?? return None
+            if place_eq(e.k, k) { return Some(i) }
+            i = i +% 1
+        }
+        None
+    }
+
+    /// `same.get(k)`.
+    pub fn sget(self: &Self, s: StId, k: Place) ?Place {
+        let i = self.sfind(s, k) ?? return None
+        let e = self.sat(s, i) ?? return None
+        Some(e.root)
+    }
+
+    /// `same.get(k, k)`.
+    pub fn root_of(self: &Self, s: StId, k: Place) Place { self.sget(s, k) ?? k }
+
+    pub fn sput(self: &mut Self, s: StId, k: Place, root: Place) Abort!void {
+        var r = self.rec(s)
+        let sr = own_run(SEnt, &mut self.ss, r.s, r.sown)?
+        r.s = sr
+        r.sown = true
+        self.set_rec(s, r)
+        match self.sfind(s, k) {
+            Some(i) => match self.ss.get_mut((sr.start +% i) as usize) {
+                Some(e) => { e.root = root },
+                None => {},
+            },
+            None => {
+                al(void, self.ss.push(SEnt { k: k, root: root }))?
+                r.s = Run { start: sr.start, len: sr.len +% 1 }
+                self.set_rec(s, r)
+            },
+        }
+        Ok({})
+    }
+
+    pub fn sdel(self: &mut Self, s: StId, k: Place) Abort!void {
+        let i = self.sfind(s, k) ?? return Ok({})
+        var r = self.rec(s)
+        let sr = own_run(SEnt, &mut self.ss, r.s, r.sown)?
+        r.s = run_remove(SEnt, &mut self.ss, sr, i)
+        r.sown = true
+        self.set_rec(s, r)
+        Ok({})
+    }
+
+    /// `out.same = dict(src.same)`.
+    pub fn copy_same(self: &mut Self, out: StId, src: StId) void {
+        var r = self.rec(out)
+        r.s = self.rec(src).s
+        r.sown = false
+        self.set_rec(out, r)
+        var q = self.rec(src)
+        q.sown = false
+        self.set_rec(src, q)
+    }
+
+    /// `out.vals = dict(src.vals)`; `out.preds = dict(src.preds)`.
+    pub fn copy_vals_preds(self: &mut Self, out: StId, src: StId) void {
+        var r = self.rec(out)
+        var q = self.rec(src)
+        r.v = q.v
+        r.p = q.p
+        r.vown = false
+        r.pown = false
+        q.vown = false
+        q.pown = false
+        self.set_rec(out, r)
+        self.set_rec(src, q)
+    }
+}
+
+// port: ranges.states_equal
+pub fn states_equal(sts: &States, fp: &FactPool, z: &Ints, a: StId, b: StId) bool {
+    if a == b { return true }
+    let ns = sts.slen(a)
+    if ns != sts.slen(b) { return false }
+    var i: u32 = 0
+    while i < ns {
+        let e = sts.sat(a, i) ?? return false
+        let w = sts.sget(b, e.k) ?? return false
+        if not place_eq(w, e.root) { return false }
+        i = i +% 1
+    }
+    let nv = sts.vlen(a)
+    if nv != sts.vlen(b) { return false }
+    i = 0
+    while i < nv {
+        let e = sts.vat(a, i) ?? return false
+        let w = sts.vget(b, e.p) ?? return false
+        if not iv_eq(z, w, e.iv) { return false }
+        i = i +% 1
+    }
+    let np = sts.plen(a)
+    if np != sts.plen(b) { return false }
+    i = 0
+    while i < np {
+        let e = sts.pat(a, i) ?? return false
+        let q = sts.pget(b, e.p) ?? return false
+        if not preds_equal(fp, z, e.pred, q) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// port: ranges.same_state
+/// Equal states, None (`cir.NONE`: unreachable) included.
+pub fn same_state(sts: &States, fp: &FactPool, z: &Ints, a: StId, b: StId) bool {
+    if a == cir.NONE or b == cir.NONE { return a == cir.NONE and b == cir.NONE }
+    states_equal(sts, fp, z, a, b)
 }
 
 // ---------------------------------------------------------------------------
