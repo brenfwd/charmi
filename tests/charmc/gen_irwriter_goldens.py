@@ -97,6 +97,11 @@ def main() -> None:
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, "basic.ll"), "w") as fh:
         fh.write(basic())
+    from charmi0 import codegen
+    for name, triple in (("rstart_x86_64.ll", "x86_64-unknown-linux-gnu"),
+                         ("rstart_aarch64.ll", "aarch64-unknown-linux-gnu")):
+        with open(os.path.join(OUT, name), "w") as fh:
+            fh.write(codegen.self_relocation_ir(triple))
 
 
 if __name__ == "__main__":
