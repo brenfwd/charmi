@@ -17,6 +17,7 @@ import reflect as rf_mod
 import resolve
 import sema.body.BodyChecker
 import sema.body.LoopCtx
+import sema.calls
 import sema.closures
 import sema.coerce as rc
 import sema.constrained
@@ -28,11 +29,14 @@ import sema.error_sets
 import sema.expr
 import sema.helpers
 import sema.hir_util
+import sema.interface_create
+import sema.linear_dyn
 import sema.macro_callee
 import sema.macro_util
 import sema.matching
 import sema.methods
 import sema.pat_support
+import sema.paths
 import sema.pattern
 import sema.pattern_or
 import sema.reflect_check
@@ -41,6 +45,8 @@ import sema.state.Checker
 import sema.stmts
 import sema.stub
 import sema.stub8s
+import sema.temp8i
+import sema.templates
 import sema.type_eval
 import sema.untaken
 import sema.untaken.LocalKind
@@ -2488,29 +2494,22 @@ pub fn const_struct_type(ck: &mut Checker, value: u32) ?TypeId { None }
 // create_enum / create_interface and check_pending_types, 8p's to_hir,
 // 8r's reflect, 8h's targets).  Checker-level shims take `ck` only.
 
-// TEMP(8q): `Checker.type_too_large(t, span)` (8i's takes a SigState).
+// 8q: `Checker.type_too_large(t, span)` (8i's).
 pub fn type_too_large(ck: &mut Checker, t: TypeId, span: Span) Abort!void {
-    let mk = ck.ds.mark()
-    state.push_type(ck, t)?
-    let shown = ck.ds.since(mk)
-    sema.type_eval.type_too_large_text(ck, shown, span)
+    sema.type_eval.type_too_large(ck, t, span)
 }
 
-// TEMP(8q): `Checker.check_pending_types()` (8i's takes a SigState).
+// 8q: `Checker.check_pending_types()` (8i's).
 pub fn check_pending_types(ck: &mut Checker) Abort!void { error_sets.check_pending_types(ck) }
 
 // TEMP(8q): `R.LocalScope(e.scope)`: a new scope over a type expression's
 // static scope.
 pub fn nominal_env(ck: &mut Checker, scope: hir.Opaque) Abort!u32 {
-    stub.not_ported(ck, "sema.Checker.make_nominal")?
-    Ok(ids.NONE)
+    state.env_new(ck, if scope.kind == 0 { ids.NONE } else { scope.i })
 }
 
 // TEMP(8q): `R.LocalScope(env)`: a new scope whose parent is `env`.
-pub fn new_env_scope(ck: &mut Checker, env: u32) Abort!u32 {
-    stub.not_ported(ck, "sema.Checker.make_nominal")?
-    Ok(ids.NONE)
-}
+pub fn new_env_scope(ck: &mut Checker, env: u32) Abort!u32 { state.env_new(ck, env) }
 
 // TEMP(8q): `env.define(hkey(name, hygiene), ConstValue("runtime", ty))`
 // with `decl_span`.
@@ -2522,7 +2521,15 @@ pub fn env_define_runtime(
     ty: TypeId,
     span: Span,
 ) Abort!void {
-    stub.not_ported(ck, "sema.Checker.make_nominal")
+    let cv = state.ConstValue { kind: state.CV_VALUE, ty: ty, value: state.CtVal.None }
+    state.env_define(ck, state.EnvEntry {
+        scope: env,
+        name: name,
+        hygiene: hygiene,
+        cv: cv,
+        runtime: true,
+        span: span
+    })
 }
 
 // TEMP(8q): `env.define(hkey(name, hygiene), cv)` (`is_param` set).
@@ -2533,16 +2540,46 @@ pub fn env_define_const(
     hygiene: i64,
     cv: state.ConstValue,
 ) Abort!void {
-    stub.not_ported(ck, "sema.Checker.make_nominal")
+    let sp = diagnostics.span(ids.NONE, 0, 0)
+    state.env_define(ck, state.EnvEntry {
+        scope: env,
+        name: name,
+        hygiene: hygiene,
+        cv: cv,
+        runtime: false,
+        span: sp
+    })
 }
 
-// TEMP(8q): the constants of `env` and its parents (`sc.names` walk).
+// TEMP(8q): the constants of `env` and its parents (`sc.names` walk) over
+// 8q's scope arena.
 pub fn env_consts(ck: &mut Checker, env: u32, out: &mut List(state.ConstValue)) Abort!void {
+    var sc = env
+    while sc != ids.NONE {
+        for e in ck.env_entries.as_slice() {
+            if e.scope == sc and not e.runtime {
+                match out.push(e.cv) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+            }
+        }
+        sc = state.env_parent(ck, sc)
+    }
     Ok({})
 }
 
 // TEMP(8q): a type expression's node kind (templates.NOMINAL_*).
-pub fn type_expr_kind(ck: &Checker, node: hir.Opaque) u8 { 0 }
+pub fn type_expr_kind(ck: &Checker, node: hir.Opaque) u8 {
+    match ck.ast.get(ast.NodeId { i: node.i }) {
+        Some(n) => match n.kind {
+            ast.Kind.EnumType(_) => sema.templates.NOMINAL_ENUM,
+            ast.Kind.InterfaceType(_) => sema.templates.NOMINAL_INTERFACE,
+            _ => sema.templates.NOMINAL_STRUCT,
+        },
+        None => sema.templates.NOMINAL_STRUCT,
+    }
+}
 
 // TEMP(8q): a type expression's module (`e.module`).
 pub fn type_expr_module(ck: &Checker, m: hir.Opaque) ids.ModId { m.i }
@@ -2557,8 +2594,16 @@ pub fn create_interface(
     span: Span,
     part_of: u32,
 ) Abort!?TypeId {
-    stub.not_ported(ck, "sema.Checker.create_interface")?
-    Ok(None)
+    let _ = part_of
+    let o = sema.interface_create.IfaceOrigin {
+        module: module,
+        env: env,
+        exported: te.exported,
+        package_exported: te.package_exported,
+        span: Some(span),
+        sym: ids.NONE,
+    }
+    Ok(Some(sema.interface_create.create_interface(ck, ast.NodeId { i: te.node.i }, name, o)?))
 }
 
 // TEMP(8q): 8i's `create_struct` / `create_enum`.
@@ -2587,11 +2632,9 @@ pub fn put_target_arch(ck: &mut Checker, out: &mut List(u8)) Abort!void {
 
 // TEMP(8q): 8p's `CT.to_hir(v, ty, span, False)` over the Checker's values.
 pub fn to_hir(ck: &mut Checker, v: ct.value.Value, ty: TypeId, span: Span) Abort!HId {
-    stub.not_ported(ck, "comptime.to_hir")?
-    Err(Abort.CompileError)
+    state.ct_to_hir(ck, v, ty, span, false)
 }
 
-// TEMP(8q): 8r's `Checker.reflect(member, t, name, span, span, True, False,
 // 8q: `self.reflect(member, t, name, span, span, True, False, module)`
 // through 8r's sema.reflect_check (Some: status "ok").
 pub fn reflect(
@@ -2640,7 +2683,7 @@ pub fn check_definition_body(
 
 // TEMP(8q): 8j's `arg_to(a, ty)` (a call argument for a parameter of `ty`).
 pub fn arg_to(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId, ty: TypeId) Abort!HId {
-    expr_to(ck, bc, a, ty)
+    rc.arg_to(ck, bc, a.i, ty)
 }
 
 // TEMP(8q): `isinstance(self.scope.lookup(name), R.ConstValue)` with
@@ -2660,11 +2703,15 @@ pub fn define_ct_const(
 
 // TEMP(8q): `self.type_path(a) is not None`.
 pub fn type_path_opt(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) Abort!?TypeId {
-    Ok(None)
+    let owner: ?TypeId = if bc.v.owner == ids.NONE { None } else { Some(bc.v.owner) }
+    let sc: ?u32 = if bc.v.scope == ids.NONE { None } else { Some(bc.v.scope) }
+    sema.temp8i.type_path(ck, a, owner, sc)
 }
 
 // TEMP(8q): `is_type_syntax(a)`.
-pub fn is_type_syntax(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) bool { false }
+pub fn is_type_syntax(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) bool {
+    sema.paths.is_type_syntax(ck, a)
+}
 
 // TEMP(8q): `literal_bytes(h)` appended to `out` (false: none).
 pub fn literal_bytes(
@@ -2673,7 +2720,13 @@ pub fn literal_bytes(
     h: HId,
     out: &mut List(u8),
 ) Abort!bool {
-    Ok(false)
+    let lb = sema.linear_dyn.literal_bytes(&ck.hir, h) ?? return Ok(false)
+    let all = ck.ds.get_text(lb.text)
+    let b = all.slice(lb.start as usize, (lb.start +% lb.len) as usize) ?? return Ok(false)
+    match out.extend_from_slice(b) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.Internal),
+    }
 }
 
 // TEMP(8q): `ty is b.field or ty is b.variant or ty is b.decl` (8r's builtins).
@@ -2698,5 +2751,5 @@ pub fn feature_name(ck: &mut Checker, set: u64, k: u32) Text { EMPTY }
 
 // TEMP(8q): 8j's `require_unsafe(what, span)`.
 pub fn require_unsafe(ck: &mut Checker, bc: &mut BodyChecker, what: Text, span: Span) Abort!void {
-    sema.stub8s.require_unsafe(ck, bc, what, span)
+    sema.calls.require_unsafe(ck, bc, what, span)
 }
