@@ -1286,6 +1286,7 @@ Runs after Phase 6 and before Phase 7 (user decision 2026-11-01; earlier that da
 - [ ] Deterministic output (sorted emission, stable hashing).
 - [ ] Stage 1/2/3 bootstrap; `charmc2` and `charmc3` bit-identical (8.6).
 - [ ] Freeze `charmi0`; document the bootstrap path in `docs/bootstrap.md`.
+- [ ] Post-bootstrap cleanup (user 2026-11-07): the parallel port left integration debt (TEMP shims and adapters with guessed interfaces, `sema/pending`, `stub*` and `temp8*` files, private copies of other slices' functions, `port-partial` markers, workarounds for linearity such as swapping arenas in and out). Once stage 2 and stage 3 match, remove it all and rewrite the worst of it as idiomatic Charmi rather than transliterated Python, with the bootstrap identity check and the parity suite as the regression net. charmc is the largest Charmi program, so friction found here feeds the ergonomics backlog. Checklist: docs/checklists/phase8zb-cleanup.md (written when bootstrap is reached).
 
 ### Phase 9: (removed)
 
