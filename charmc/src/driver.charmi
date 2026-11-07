@@ -18,6 +18,10 @@ import std.fs.File
 import std.heap
 import std.io.IoError
 import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
 import std.str.utf8
 import std.testing
 import sys
@@ -45,6 +49,7 @@ pub fn compile_file(
     env: &Env,
     path: []u8,
     dump: Dump,
+    opts: &Options,
     ds: &mut Diagnostics,
     dump_out: &mut List(u8),
 ) Abort!bool {
@@ -83,12 +88,14 @@ pub fn compile_file(
             let _ = toks?
             return Ok(ds.error_count() == before)
         },
-        _ => {
-            ds.set_stage("parse_user")
-            not_ported(ds, "parser.parse")?
-        },
+        _ => {},
     }
-    Ok(false)
+    var res = Result.init(ds.alloc())
+    errdefer res.deinit()
+    res.file = file
+    let ok = compile_file_stages(env, path, opts, &mut res, ds)
+    res.deinit()
+    ok
 }
 
 // port-partial: driver.read_source (8x ports the driver)
@@ -222,6 +229,846 @@ pub fn is_dir(env: &Env, p: []u8) bool {
         Ok(m) => m.kind().is(fs.FileKind.Dir),
         Err(_) => false,
     }
+}
+
+// -- the pipeline (driver.py: Options, Result, run_stage, do_stage) ----------------
+//
+// Phase 8x wires every stage end to end; a stage whose slice has not landed
+// is a `// TEMP(8x)` call of `not_ported` (I002) naming the charmi0 function
+// that would run, so each slice that lands replaces one stub and more
+// programs get further.  Stop rules (driver.py's docstring): stop after any
+// stage that reported errors, except that the four CIR checkers all run once
+// lowering succeeded; `check_only` ends after callgraph; `object` and `link`
+// need an output.
+
+// port-partial: driver.Options (search paths, stdlib, tests, variants: 8x later)
+/// The options of one compile (charmi0's `driver.Options`); slices are
+/// views of the command line, which outlives the compile.
+pub const Options = struct {
+    /// `check`: stop after the CIR checkers.
+    pub check_only: bool,
+    /// The executable to link (None: stop after the object file).
+    pub output: ?[]u8,
+    /// `--target` (stripped).
+    pub target: ?[]u8,
+    /// `-O` level 0..3 (`s`/`z` as 4/5).
+    pub opt_level: u8,
+    pub debug: bool,
+    /// `--emit-llvm PATH`.
+    pub emit_llvm_path: ?[]u8,
+    /// `--emit-obj PATH`.
+    pub emit_obj_path: ?[]u8,
+    /// `--main-stack` in bytes (None: the manifest's, else 8 MiB).
+    pub main_stack: ?u64,
+}
+
+/// Options for `check FILE` with everything else at its default.
+pub fn default_options() Options {
+    Options {
+        check_only: true,
+        output: None,
+        target: None,
+        opt_level: 0,
+        debug: false,
+        emit_llvm_path: None,
+        emit_obj_path: None,
+        main_stack: None,
+    }
+}
+
+// from: driver.DEFAULT_MAIN_STACK
+/// The main thread's stack when nothing says otherwise.
+pub const DEFAULT_MAIN_STACK: u64 = 8 * 1024 * 1024
+
+// port-partial: driver.Result (the AST/HIR/CIR handles join as their slices land)
+/// What the stages produced so far.  Each later slice adds the handle of
+/// its arena here (`TEMP(8x)`: today only the source file, the IR text and
+/// the object code exist).
+pub const Result = linear struct {
+    /// The entry file's source id (diagnostics), NONE before `parse`.
+    pub file: u32,
+    /// The LLVM IR text (`codegen`; `--emit-llvm`, `needs_libm`).
+    pub ir: List(u8),
+    /// The object code (`codegen`).
+    pub object: List(u8),
+    /// `@link` libraries (bytes `a\0b\0`).
+    pub libs: List(u8),
+    /// False once a stage reported errors.
+    pub ok: bool,
+
+    pub fn init(alloc: mem.Allocator) Result {
+        Result {
+            file: diagnostics.NONE,
+            ir: List(u8).init(alloc),
+            object: List(u8).init(alloc),
+            libs: List(u8).init(alloc),
+            ok: true,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Result { ir, object, libs, .. } = self
+        ir.deinit()
+        object.deinit()
+        libs.deinit()
+    }
+}
+
+// from: driver.STAGES (the stage table of compile_file_stages)
+/// Every stage in order (`stage_name` of the stage table).
+pub const PIPELINE: [13][]u8 = [
+    "project",
+    "parse",
+    "resolve",
+    "sema",
+    "lower",
+    "linearity",
+    "borrow",
+    "ranges",
+    "callgraph",
+    "codegen",
+    "stack",
+    "object",
+    "link",
+]
+
+// The diagnostics stage tag of pipeline stage `name` (stages.txt's names).
+fn diag_stage(name: []u8) []u8 {
+    if mem.eql(u8, name, "parse") { return "parse_user" }
+    if mem.eql(u8, name, "codegen") { return "cg_irbuild" }
+    name
+}
+
+// The four CIR checkers that all run once lowering succeeded (P006).
+fn is_checker(name: []u8) bool {
+    mem.eql(u8, name, "linearity") or
+        mem.eql(u8, name, "borrow") or
+        mem.eql(u8, name, "ranges") or
+        mem.eql(u8, name, "callgraph")
+}
+
+// port-partial: driver.compile_file_stages (variants and the build cache: 8x later)
+/// Runs the stage table on `path` (already read into `res.file`) with the
+/// stop rules; true if the program got through every stage it needed
+/// without errors.
+pub fn compile_file_stages(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    var checkers_failed = false
+    for name in &PIPELINE {
+        if opts.check_only and mem.eql(u8, name, "codegen") { break }
+        if mem.eql(u8, name, "link") and opts.output.is_none() { break }
+        if checkers_failed and not is_checker(name) {
+            res.ok = false
+            break
+        }
+        let ok = run_stage(env, name, path, opts, res, ds)?
+        if not ok {
+            res.ok = false
+            if is_checker(name) {
+                checkers_failed = true
+            } else {
+                break
+            }
+        }
+    }
+    if checkers_failed { res.ok = false }
+    Ok(res.ok)
+}
+
+// port-partial: driver.run_stage (phase timing: CHARMI0_PHASE_TIMES not read yet)
+/// Runs one stage: false if it reported errors (or could not run).
+/// `TooManyErrors` and `StackExhausted` propagate; `StackExhausted` is D003
+/// at the CLI.
+pub fn run_stage(
+    env: &Env,
+    name: []u8,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    ds.set_stage(diag_stage(name))
+    let before = ds.error_count()
+    let done = do_stage(env, name, path, opts, res, ds)?
+    Ok(done and ds.error_count() == before)
+}
+
+// port-partial: driver.do_stage (each TEMP(8x) arm is a stage not ported yet)
+/// The body of stage `name`; false when it cannot go on.
+pub fn do_stage(
+    env: &Env,
+    name: []u8,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if mem.eql(u8, name, "project") {
+        // TEMP(8x): the search path (project.build_search_path, 8f); a
+        // FILE without a charmi.toml needs nothing more today.
+        return Ok(true)
+    }
+    if mem.eql(u8, name, "parse") {
+        // TEMP(8x): parser.parse (8e) on res.file.
+        if res.file == diagnostics.NONE {
+            res.file = match read_source(env, path, ds)? { Some(f) => f, None => return Ok(false) }
+        }
+        not_ported(ds, "parser.parse")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "resolve") {
+        // TEMP(8x): resolve.resolve_program (8g).
+        not_ported(ds, "resolve.resolve_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "sema") {
+        // TEMP(8x): sema.check_program (8h..8u).
+        not_ported(ds, "sema.check_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "lower") {
+        // TEMP(8x): lower.lower_program (8m), unless only obligation errors.
+        not_ported(ds, "lower.lower_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "linearity") {
+        // TEMP(8x): linearity.check_program (8n).
+        not_ported(ds, "linearity.check_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "borrow") {
+        // TEMP(8x): borrow.check_program (8n).
+        not_ported(ds, "borrow.check_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "ranges") {
+        // TEMP(8x): ranges.check_program (8u).
+        not_ported(ds, "ranges.check_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "callgraph") {
+        // TEMP(8x): callgraph.check_program (8u).
+        not_ported(ds, "callgraph.check_program")?
+        return Ok(false)
+    }
+    if mem.eql(u8, name, "codegen") {
+        // TEMP(8x): codegen.generate (8v) fills res.ir; until 8w's emit
+        // through std.llvm lands, the object comes from `clang -c` on it.
+        not_ported(ds, "codegen.generate")?
+        if res.ir.len() == 0 { return Ok(false) }
+        return emit_via_clang(env, res, ds)
+    }
+    if mem.eql(u8, name, "stack") {
+        // TEMP(8x): callgraph.check_main_stack (8w); choose_main_stack here.
+        return Ok(true)
+    }
+    if mem.eql(u8, name, "object") {
+        return stage_object(env, opts, res, ds)
+    }
+    if mem.eql(u8, name, "link") {
+        let out = opts.output ?? return Ok(true)
+        let libm = needs_libm(res.ir.as_slice())
+        return link(env, res.object.as_slice(), out, res.libs.as_slice(), opts.target, libm, ds)
+    }
+    let _ = ds.error(
+        "I001",
+        ds.text("internal compiler error: unknown stage")?,
+        None,
+        diagnostics.EMPTY,
+    )?
+    Ok(false)
+}
+
+// TEMP(8x): writes res.ir to a temporary `.ll`, runs `$CC -c -x ir` on it
+// and reads the object into res.object (8w replaces this with std.llvm).
+fn emit_via_clang(env: &Env, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    var tmp = List(u8).init(ds.alloc())
+    errdefer tmp.deinit()
+    if not make_temp_dir(env, "charmc-", &mut tmp) {
+        tmp.deinit()
+        return Err(Abort.Internal)
+    }
+    var ll = List(u8).init(ds.alloc())
+    errdefer ll.deinit()
+    var obj = List(u8).init(ds.alloc())
+    errdefer obj.deinit()
+    var ok = add(&mut ll, tmp.as_slice(), "/main.ll")? and add(&mut obj, tmp.as_slice(), "/main.o")?
+    if ok { ok = write_object(env, res.ir.as_slice(), ll.as_slice(), ds)? }
+    if ok {
+        var words = List(u8).init(ds.alloc())
+        errdefer words.deinit()
+        var cc = List([]u8).init(heap.page())
+        errdefer cc.deinit()
+        linker_command(env, &mut cc)?
+        var k: usize = 0
+        while k < cc.len() {
+            let w = *(cc.get(k) ?? break)
+            word(&mut words, w)?
+            k += 1
+        }
+        cc.deinit()
+        word(&mut words, "-c")?
+        word(&mut words, "-x")?
+        word(&mut words, "ir")?
+        word(&mut words, ll.as_slice())?
+        word(&mut words, "-o")?
+        word(&mut words, obj.as_slice())?
+        var cmd = List([]u8).init(ds.alloc())
+        errdefer cmd.deinit()
+        ok = link_run(env, words.as_slice(), &mut cmd, ds)?
+        cmd.deinit()
+        words.deinit()
+    }
+    if ok {
+        res.object.clear()
+        ok = match env.fs().read_into(obj.as_slice(), &mut res.object) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+    _ = env.fs().remove_file(ll.as_slice())
+    _ = env.fs().remove_file(obj.as_slice())
+    _ = env.fs().remove_dir(tmp.as_slice())
+    obj.deinit()
+    ll.deinit()
+    tmp.deinit()
+    Ok(ok)
+}
+
+fn add(l: &mut List(u8), a: []u8, b: []u8) Abort!bool {
+    match l.extend_from_slice(a) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    match l.extend_from_slice(b) { Ok(_) => Ok(true), Err(_) => Err(Abort.Internal) }
+}
+
+// `--emit-llvm PATH` and `--emit-obj PATH` once code was generated.
+fn stage_object(env: &Env, opts: &Options, res: &Result, ds: &mut Diagnostics) Abort!bool {
+    match opts.emit_llvm_path {
+        Some(p) => if not write_object(env, res.ir.as_slice(), p, ds)? { return Ok(false) },
+        None => {},
+    }
+    match opts.emit_obj_path {
+        Some(p) => return write_object(env, res.object.as_slice(), p, ds),
+        None => {},
+    }
+    Ok(true)
+}
+
+// port: driver.write_object
+/// Writes `bytes` to `path`; D002 `cannot write `PATH`: ...` when it fails.
+pub fn write_object(env: &Env, bytes: []u8, path: []u8, ds: &mut Diagnostics) Abort!bool {
+    match env.fs().write_file(path, bytes) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let m = ds.mark()
+            ds.push("cannot write `")?
+            ds.push(path)?
+            ds.push("`: ")?
+            push_io_error(ds, e)?
+            let msg = ds.since(m)
+            let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+            Ok(false)
+        },
+    }
+}
+
+// An I/O error as Python's `[Errno N] TEXT` (TEMP(8x): the errno name only).
+fn push_io_error(ds: &mut Diagnostics, e: IoError) Abort!void {
+    match e {
+        IoError.Os(n) => {
+            ds.push("[Errno ")?
+            ds.push_u64(n.truncate(u64))?
+            ds.push("] ")?
+            var name = List(u8).init(ds.alloc())
+            errdefer name.deinit()
+            inputs.errno_name(n, &mut name)?
+            ds.push(name.as_slice())?
+            name.deinit()
+        },
+        _ => ds.push("I/O error")?,
+    }
+    Ok({})
+}
+
+// -- linking (driver.py: linker_command, needs_libm, link) --------------------------
+
+// from: driver.LIBM_INTRINSICS
+const LIBM_INTRINSICS: [8][]u8 = [
+    "floor",
+    "ceil",
+    "trunc",
+    "round",
+    "roundeven",
+    "fma",
+    "rint",
+    "nearbyint",
+]
+
+// port: driver.needs_libm
+/// True if the IR declares an LLVM intrinsic the backend may expand into a
+/// libm call (D-329).
+pub fn needs_libm(ir: []u8) bool {
+    var pat = List(u8).init(heap.page())
+    let found = needs_libm_in(ir, &mut pat)
+    pat.deinit()
+    found
+}
+
+const LLVM_PREFIXES: [2][]u8 = ["@\"llvm.", "@llvm."]
+
+/// True if `needle` occurs in `hay`.
+pub fn contains(hay: []u8, needle: []u8) bool {
+    if needle.len > hay.len { return false }
+    let last = hay.len - needle.len
+    var i: usize = 0
+    while i <= last {
+        let w = hay.slice(i, i +% needle.len) ?? return false
+        if mem.eql(u8, w, needle) { return true }
+        i = i +% 1
+    }
+    false
+}
+
+fn needs_libm_in(ir: []u8, pat: &mut List(u8)) bool {
+    for name in &LIBM_INTRINSICS {
+        for q in &LLVM_PREFIXES {
+            pat.clear()
+            if pat.extend_from_slice(q).is_err() { return false }
+            if pat.extend_from_slice(name).is_err() { return false }
+            if pat.extend_from_slice(".").is_err() { return false }
+            if contains(ir, pat.as_slice()) { return true }
+        }
+    }
+    false
+}
+
+/// Python whitespace for `str.split()` / `str.strip()` on ASCII.
+fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
+
+// port-partial: driver.linker_command (`shlex.split` of $CC: whitespace only, TEMP(8x))
+/// The linker argv into `out` (words, NUL-separated): `$CC` if set and not
+/// blank, else `clang` if on PATH, else `cc`.
+pub fn linker_command(env: &Env, out: &mut List([]u8)) Abort!void {
+    out.clear()
+    let cc = env.vars().get("CC") ?? ""
+    var i: usize = 0
+    while i < cc.len {
+        while i < cc.len and is_ws(at(cc, i)) { i += 1 }
+        let s = i
+        while i < cc.len and not is_ws(at(cc, i)) { i += 1 }
+        if i > s {
+            match out.push(cc.slice(s, i) ?? "") {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+        }
+    }
+    if out.len() > 0 { return Ok({}) }
+    let w: []u8 = if which(env, "clang") { "clang" } else { "cc" }
+    match out.push(w) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    Ok({})
+}
+
+/// `shutil.which(name) is not None` for a bare name: an executable regular
+/// file in a `$PATH` directory.
+pub fn which(env: &Env, name: []u8) bool {
+    let path = env.vars().get("PATH") ?? return false
+    var cand = List(u8).init(heap.page())
+    let found = which_in(env, path, name, &mut cand)
+    cand.deinit()
+    found
+}
+
+fn which_in(env: &Env, path: []u8, name: []u8, cand: &mut List(u8)) bool {
+    var i: usize = 0
+    while i <= path.len {
+        var j = i
+        while j < path.len and at(path, j) != 58 { j += 1 }
+        cand.clear()
+        let dir = path.slice(i, j) ?? ""
+        let d: []u8 = if dir.len == 0 { "." } else { dir }
+        if cand.extend_from_slice(d).is_err() { return false }
+        if cand.extend_from_slice("/").is_err() { return false }
+        if cand.extend_from_slice(name).is_err() { return false }
+        match env.fs().stat(cand.as_slice()) {
+            Ok(m) => if m.kind().is(fs.FileKind.File) and (m.mode() & 73) != 0 { return true },
+            Err(_) => {},
+        }
+        i = j + 1
+    }
+    false
+}
+
+/// `shlex.quote(s)` appended to the diagnostics pool.
+fn push_quoted(ds: &mut Diagnostics, s: []u8) Abort!void {
+    var safe = s.len > 0
+    for b in s {
+        let ok = (b >= 97 and b <= 122) or
+            (b >= 65 and b <= 90) or
+            (b >= 48 and b <= 57) or
+            b == 95 or
+            b == 64 or
+            b == 37 or
+            b == 43 or
+            b == 61 or
+            b == 58 or
+            b == 44 or
+            b == 46 or
+            b == 47 or
+            b == 45
+        if not ok { safe = false }
+    }
+    if safe { return ds.push(s) }
+    ds.push("'")?
+    for b in s {
+        if b == 39 { ds.push("'\"'\"'")? } else { ds.push_byte(b)? }
+    }
+    ds.push("'")
+}
+
+// The note `command: ` + `shlex.join(cmd)`.
+fn command_note(ds: &mut Diagnostics, id: u32, cmd: &List([]u8)) Abort!void {
+    let m = ds.mark()
+    ds.push("command: ")?
+    var k: usize = 0
+    while k < cmd.len() {
+        let w = *(cmd.get(k) ?? break)
+        if k > 0 { ds.push(" ")? }
+        push_quoted(ds, w)?
+        k += 1
+    }
+    let t = ds.since(m)
+    ds.add_note(id, t)
+}
+
+/// A fresh temporary directory `$TMPDIR/charmc-PID-N` into `out`
+/// (TEMP(8x): not `mkdtemp`'s random names; std.fs has no make_temp_dir yet).
+pub fn make_temp_dir(env: &Env, prefix: []u8, out: &mut List(u8)) bool {
+    let base = env.vars().get("TMPDIR") ?? "/tmp"
+    let b: []u8 = if base.len == 0 { "/tmp" } else { base }
+    var n: u64 = 0
+    while n < 1000 {
+        out.clear()
+        if out.extend_from_slice(b).is_err() { return false }
+        if not mem.ends_with(u8, b, "/") and out.extend_from_slice("/").is_err() { return false }
+        if out.extend_from_slice(prefix).is_err() { return false }
+        if push_dec(out, process.id() as u64).is_err() { return false }
+        if out.extend_from_slice("_").is_err() { return false }
+        if push_dec(out, n).is_err() { return false }
+        if env.fs().create_dir(out.as_slice()).is_ok() { return true }
+        n += 1
+    }
+    false
+}
+
+fn push_dec(out: &mut List(u8), n: u64) mem.AllocError!void {
+    var buf: [20]u8 = [0u8] ** 20
+    var k: usize = 20
+    var v = n
+    loop {
+        k -= 1
+        if k < 20 { buf[k] = 48 + (v % 10).truncate(u8) }
+        v = v / 10
+        if v == 0 or k == 0 { break }
+    }
+    let s: []u8 = &buf
+    out.extend_from_slice(s.slice(k, 20) ?? "")
+}
+
+// port-partial: driver.link (static links, macOS OpenSSL, the crypto help: 8x later)
+/// Links `object` into the executable `output`; false after D002.
+pub fn link(
+    env: &Env,
+    object: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    libm: bool,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if is_dir(env, output) {
+        let m = ds.mark()
+        ds.push("cannot write the executable `")?
+        ds.push(output)?
+        ds.push("`: it is a directory")?
+        let msg = ds.since(m)
+        let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+        let note = ds.text(
+            "choose another output path with `-o PATH` (or another `[package] name`)",
+        )?
+        ds.add_note(id, note)?
+        return Ok(false)
+    }
+    var tmp = List(u8).init(ds.alloc())
+    errdefer tmp.deinit()
+    if not make_temp_dir(env, "charmc-", &mut tmp) {
+        tmp.deinit()
+        let msg = ds.text("cannot create a temporary directory for linking")?
+        let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+        return Ok(false)
+    }
+    var obj = List(u8).init(ds.alloc())
+    errdefer obj.deinit()
+    var r = obj.extend_from_slice(tmp.as_slice())
+    if r.is_ok() { r = obj.extend_from_slice("/main.o") }
+    let ok: Abort!bool = if r.is_err() {
+        Err(Abort.Internal)
+    } else {
+        link_in(env, object, obj.as_slice(), output, libs, triple, libm, ds)
+    }
+    _ = env.fs().remove_file(obj.as_slice())
+    _ = env.fs().remove_dir(tmp.as_slice())
+    obj.deinit()
+    tmp.deinit()
+    ok
+}
+
+fn link_in(
+    env: &Env,
+    object: []u8,
+    obj_path: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    libm: bool,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not write_object(env, object, obj_path, ds)? { return Ok(false) }
+    var words = List(u8).init(ds.alloc())
+    errdefer words.deinit()
+    link_words(env, obj_path, output, libs, triple, libm, &mut words)?
+    var cmd = List([]u8).init(ds.alloc())
+    errdefer cmd.deinit()
+    let r = link_run(env, words.as_slice(), &mut cmd, ds)
+    cmd.deinit()
+    words.deinit()
+    r
+}
+
+fn push_word(cmd: &mut List([]u8), w: []u8) Abort!void {
+    match cmd.push(w) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+// Appends word `w` and its NUL terminator.
+fn word(words: &mut List(u8), w: []u8) Abort!void {
+    match words.extend_from_slice(w) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    match words.push(0) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+// Appends `a` + `b` as one word.
+fn word2(words: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    match words.extend_from_slice(a) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+    word(words, b)
+}
+
+/// The NUL-separated words of `buf` as slices into `out`.
+pub fn split_words(buf: []u8, out: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i < buf.len {
+        var j = i
+        while j < buf.len and at(buf, j) != 0 { j += 1 }
+        push_word(out, buf.slice(i, j) ?? "")?
+        i = j + 1
+    }
+    Ok({})
+}
+
+// The linker's argv (driver.link's order) as NUL-separated words.
+fn link_words(
+    env: &Env,
+    obj_path: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    libm: bool,
+    words: &mut List(u8),
+) Abort!void {
+    var cc = List([]u8).init(heap.page())
+    errdefer cc.deinit()
+    linker_command(env, &mut cc)?
+    var k: usize = 0
+    while k < cc.len() {
+        let w = *(cc.get(k) ?? break)
+        word(words, w)?
+        k += 1
+    }
+    let cc0: []u8 = match cc.get(0) { Some(w) => *w, None => "cc" }
+    let clang = contains(basename(cc0), "clang")
+    cc.deinit()
+    match triple {
+        Some(t) => if clang { word2(words, "--target=", t)? },
+        None => {},
+    }
+    word(words, obj_path)?
+    word(words, "-o")?
+    if mem.starts_with(u8, output, "-") {
+        word2(words, "./", output)?
+    } else {
+        word(words, output)?
+    }
+    word(words, "-pthread")?
+    word(words, "-Wl,-z,now")?
+    var i: usize = 0
+    while i < libs.len {
+        var j = i
+        while j < libs.len and at(libs, j) != 0 { j += 1 }
+        if j > i { word2(words, "-l", libs.slice(i, j) ?? "")? }
+        i = j + 1
+    }
+    if libm { word(words, "-lm")? }
+    Ok({})
+}
+
+fn link_run(env: &Env, words: []u8, cmd: &mut List([]u8), ds: &mut Diagnostics) Abort!bool {
+    split_words(words, cmd)?
+    let cc0 = *(cmd.get(0) ?? return Err(Abort.Internal))
+    var c = Command.new(cmd.as_slice())
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    var child = match env.spawner().spawn(ds.alloc(), &c) {
+        Ok(ch) => ch,
+        Err(_) => {
+            let m = ds.mark()
+            ds.push("cannot run linker `")?
+            ds.push(cc0)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+            command_note(ds, id, cmd)?
+            return Ok(false)
+        },
+    }
+    // TEMP(8x): stdout then stderr (charmi0 merges them into one pipe).
+    var output_text = List(u8).init(ds.alloc())
+    errdefer output_text.deinit()
+    match child.take_stdout() {
+        Some(o) => {
+            var so = o
+            drain(&mut so, &mut output_text)
+            _ = so.close()
+        },
+        None => {},
+    }
+    match child.take_stderr() {
+        Some(e) => {
+            var se = e
+            drain_err(&mut se, &mut output_text)
+            _ = se.close()
+        },
+        None => {},
+    }
+    let status = child.wait()
+    var neg = false
+    var code: u64 = 0
+    match status {
+        Ok(ExitStatus.Exited(c)) => { code = c as u64 },
+        Ok(ExitStatus.Signaled(s)) => {
+            neg = true
+            code = u64.try_from(s) ?? 0
+        },
+        Err(_) => { code = 1 },
+    }
+    if code == 0 {
+        output_text.deinit()
+        return Ok(true)
+    }
+    let m = ds.mark()
+    ds.push("linking failed (exit status ")?
+    if neg { ds.push("-")? }
+    ds.push_u64(code)?
+    ds.push(")")?
+    let msg = ds.since(m)
+    let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    command_note(ds, id, cmd)?
+    // `.strip()` leaves text: the note shows it `.rstrip()`ped.
+    let text = output_text.as_slice()
+    var e = text.len
+    while e > 0 and is_ws(at(text, e - 1)) { e -= 1 }
+    var s: usize = 0
+    while s < e and is_ws(at(text, s)) { s += 1 }
+    if s < e {
+        let m2 = ds.mark()
+        ds.push("linker output:\n")?
+        ds.push(text.slice(0, e) ?? "")?
+        let n = ds.since(m2)
+        ds.add_note(id, n)?
+    }
+    output_text.deinit()
+    Ok(false)
+}
+
+fn drain(r: &mut process.ChildStdout, out: &mut List(u8)) {
+    var buf: [4096]u8 = [0u8] ** 4096
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
+    var buf: [4096]u8 = [0u8] ** 4096
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+/// `os.path.basename`.
+pub fn basename(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and at(p, k - 1) != 47 { k -= 1 }
+    p.slice(k, p.len) ?? p
+}
+
+// -- running the built program (__main__.cmd_run) ---------------------------------
+
+// port-partial: __main__.cmd_run (program arguments: 8x later)
+/// Runs `exe` with inherited stdio: its exit status, 128+N for signal N;
+/// None (after D002) if it cannot start.
+pub fn run_program(env: &Env, exe: []u8, args: [][]u8, ds: &mut Diagnostics) Abort!?u8 {
+    var words = List(u8).init(ds.alloc())
+    errdefer words.deinit()
+    // `./` before a bare executable name (__main__.py:701).
+    if mem.index_of(u8, exe, 47).is_none() {
+        word2(&mut words, "./", exe)?
+    } else {
+        word(&mut words, exe)?
+    }
+    for x in args { word(&mut words, x)? }
+    var argv = List([]u8).init(ds.alloc())
+    errdefer argv.deinit()
+    split_words(words.as_slice(), &mut argv)?
+    let c = Command.new(argv.as_slice())
+    let r = match env.spawner().spawn(ds.alloc(), &c) {
+        Ok(child) => match child.wait() {
+            Ok(ExitStatus.Exited(n)) => Some(n),
+            Ok(ExitStatus.Signaled(s)) => Some((128 +% s).truncate(u8)),
+            Err(_) => Some(1u8),
+        },
+        Err(_) => None,
+    }
+    argv.deinit()
+    words.deinit()
+    match r {
+        Some(_) => {},
+        None => {
+            let m = ds.mark()
+            ds.push("cannot run `")?
+            ds.push(exe)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
+        },
+    }
+    Ok(r)
 }
 
 test "normpath follows os.path" {

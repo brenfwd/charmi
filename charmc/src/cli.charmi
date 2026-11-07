@@ -832,7 +832,7 @@ fn run_args(
     }
     if a.files.len() == 1 {
         let r = a.files.get(0) ?? return Err(Abort.Internal)
-        return run_file(env, val(argv, *r), a.dump, short, ds, out)
+        return run_file(env, argv, a, val(argv, *r), short, ds, out)
     }
     var status: u8 = 0
     var k: usize = 0
@@ -850,7 +850,7 @@ fn run_args(
         }
         // Each file's diagnostics are its own (charmi0 makes a sink per file).
         var fds = Diagnostics.init(ds.alloc())
-        let got = run_file(env, path, a.dump, short, &mut fds, out)
+        let got = run_file(env, argv, a, path, short, &mut fds, out)
         fds.deinit()
         let st = got?
         if status == 0 { status = st }
@@ -881,27 +881,101 @@ fn run_package(env: &Env, a: &CliArgs, short: bool, ds: &mut Diagnostics, out: &
     Ok(2)
 }
 
-// port-partial: __main__.run_command (8x: build, run and the variants)
-// One FILE: its compile, its diagnostics, its exit status.
+// port-partial: __main__.run_command (8x: variants, emit-deps, cache later)
+// One FILE: its compile (and for `run` its execution), its diagnostics,
+// its exit status.
 fn run_file(
     env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
     path: []u8,
-    dump: Dump,
     short: bool,
     ds: &mut Diagnostics,
     out: &mut Out,
 ) Abort!u8 {
+    var opts = driver.default_options()
+    opts.check_only = is(a, "check")
+    opts.debug = a.debug
+    match a.target { Some(t) => { opts.target = Some(val(argv, t)) }, None => {} }
+    match a.emit_llvm_path { Some(t) => { opts.emit_llvm_path = Some(val(argv, t)) }, None => {} }
+    match a.emit_obj { Some(t) => { opts.emit_obj_path = Some(val(argv, t)) }, None => {} }
+    var exe = List(u8).init(ds.alloc())
+    errdefer exe.deinit()
+    var tmp = List(u8).init(ds.alloc())
+    errdefer tmp.deinit()
+    let running = is(a, "run")
+    if is(a, "build") or running {
+        match a.output {
+            Some(o) => add_or(&mut exe, val(argv, o))?,
+            None => if running {
+                if not driver.make_temp_dir(env, "charmc-run-", &mut tmp) {
+                    return Err(Abort.Internal)
+                }
+                add_or(&mut exe, tmp.as_slice())?
+                add_or(&mut exe, "/")?
+                add_or(&mut exe, file_stem(path))?
+            } else {
+                add_or(&mut exe, file_stem(path))?
+            },
+        }
+        opts.output = Some(exe.as_slice())
+    }
     var dumped = List(u8).init(ds.alloc())
     errdefer dumped.deinit()
-    let r = driver.compile_file(env, path, dump, ds, &mut dumped)
+    let r = driver.compile_file(env, path, a.dump, &opts, ds, &mut dumped)
+    var compiled = false
     match r {
-        Ok(_) => diagnostics.add(&mut out.stdout, dumped.as_slice())?,
+        Ok(ok) => {
+            compiled = ok
+            diagnostics.add(&mut out.stdout, dumped.as_slice())?
+        },
         Err(Abort.TooManyErrors) => {},
         Err(e) => return Err(e),
     }
     dumped.deinit()
     ds.render(short, &mut out.stderr)?
-    Ok(ds.exit_status())
+    var status = ds.exit_status()
+    if running and compiled and status == 0 {
+        // The compiler's output first, then the program's (charmi0 flushes).
+        _ = env.stdout().print(out.stdout.as_slice())
+        _ = env.stderr().print(out.stderr.as_slice())
+        out.stdout.clear()
+        out.stderr.clear()
+        let noargs = List([]u8).init(ds.alloc())
+        let ran = driver.run_program(env, exe.as_slice(), noargs.as_slice(), ds)
+        noargs.deinit()
+        match ran? {
+            Some(st) => { status = st },
+            None => {
+                ds.render(short, &mut out.stderr)?
+                status = 2
+            },
+        }
+    }
+    if tmp.len() > 0 {
+        _ = env.fs().remove_file(exe.as_slice())
+        _ = env.fs().remove_dir(tmp.as_slice())
+    }
+    tmp.deinit()
+    exe.deinit()
+    Ok(status)
+}
+
+fn add_or(l: &mut List(u8), s: []u8) Abort!void {
+    match l.extend_from_slice(s) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+// port: __main__.file_stem
+/// `os.path.splitext(os.path.basename(path))[0]`, `a.out` when empty.
+fn file_stem(path: []u8) []u8 {
+    let b = driver.basename(path)
+    var k = b.len
+    while k > 0 and b[k - 1] != 46 { k -= 1 }
+    // A leading run of dots is no extension (`.hidden`).
+    var lead: usize = 0
+    while lead < b.len and b[lead] == 46 { lead += 1 }
+    let stem = if k > lead { b.slice(0, k - 1) ?? b } else { b }
+    if stem.len == 0 { "a.out" } else { stem }
 }
 
 // port: __main__.main
