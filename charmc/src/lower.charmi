@@ -2148,8 +2148,8 @@ pub fn lower_operand(
         HExprKind.NumConvert(_) => todo("lower.FunctionLowerer.lower_num_convert"),
         HExprKind.CheckedArith(_) => todo("lower.FunctionLowerer.lower_checked"),
         HExprKind.IntOp(_) => todo("lower.FunctionLowerer.lower_int_op"),
-        HExprKind.Coerce(_) => todo("lower.FunctionLowerer.lower_coerce"),
-        HExprKind.Call(_) => todo("lower.FunctionLowerer.lower_call"),
+        HExprKind.Coerce(_) => lower_coerce(fl, h, hp, ts, c, e),
+        HExprKind.Call(_) => lower_call(fl, h, hp, ts, c, e),
         HExprKind.Block(_) => lower_block(fl, h, hp, ts, c, e),
         HExprKind.If(_) => lower_if(fl, h, hp, ts, c, e),
         HExprKind.Loop(_) => lower_loop(fl, h, hp, ts, c, e),
@@ -2164,13 +2164,21 @@ pub fn lower_operand(
             let k = c.add_const(cir.ConstValue.Fn(f), x.ty, Some(x.span))?
             Ok(Operand.Const(k))
         },
-        HExprKind.ExternRef(_) => todo("lower.FunctionLowerer.callee (extern address)"),
-        HExprKind.CallIndirect(_) => todo("lower.FunctionLowerer.lower_call_indirect"),
-        HExprKind.MakeView(_) => todo("lower.FunctionLowerer.lower_make_view"),
-        HExprKind.CallView(_) => todo("lower.FunctionLowerer.lower_call_view"),
-        HExprKind.ViewConst(_) => todo("lower.FunctionLowerer.lower_view_const"),
-        HExprKind.Upcast(_) => todo("lower.FunctionLowerer.lower_upcast"),
-        HExprKind.IntrinsicCall(_) => todo("lower.FunctionLowerer.lower_intrinsic"),
+        HExprKind.ExternRef(r) => {
+            let cal = callee(fl, h, hp, ts, c, hir.Callee.Extern(r.ext))?
+            let xid = match cal {
+                cir.Callee.Extern(xid) => xid,
+                _ => return Err(LOWER_ERROR),
+            }
+            let k = c.add_const(cir.ConstValue.Extern(xid), x.ty, Some(x.span))?
+            Ok(Operand.Const(k))
+        },
+        HExprKind.CallIndirect(_) => lower_call_indirect(fl, h, hp, ts, c, e),
+        HExprKind.MakeView(_) => lower_make_view(fl, h, hp, ts, c, e),
+        HExprKind.CallView(_) => lower_call_view(fl, h, hp, ts, c, e),
+        HExprKind.ViewConst(_) => lower_view_const(fl, h, hp, ts, c, e),
+        HExprKind.Upcast(_) => lower_upcast(fl, h, hp, ts, c, e),
+        HExprKind.IntrinsicCall(_) => lower_intrinsic(fl, h, hp, ts, c, e),
         HExprKind.VectorOp(_) => todo("lower.FunctionLowerer.lower_vector"),
         HExprKind.ComptimeBuiltin(_) => todo("lower.FunctionLowerer.lower_comptime_builtin"),
         HExprKind.TypeValue(_) => {
@@ -3364,6 +3372,728 @@ pub fn lower_return(
     terminate(fl, cir.Terminator.Return(cir.Return { value: value, span: Some(x.span) }))?
     start_dead_block(fl)?
     nothing(c, types.NEVER)
+}
+
+// ---------------------------------------------------------------------------
+// Coercions, calls, views, intrinsics
+
+/// The operand of `e`, or NONE-marked dead: (operand, dead).
+@recursive(max_depth = 4096)
+fn operand_or_dead(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!(Operand, bool) {
+    let op = lower_operand(fl, h, hp, ts, c, e)?
+    Ok((op, op_ty(fl, c, ts, op)? == types.NEVER))
+}
+
+// port-partial: lower.FunctionLowerer.lower_coerce (8m: slice in progress, lowering not ported yet)
+@recursive(max_depth = 4096)
+pub fn lower_coerce(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let co = match x.kind {
+        HExprKind.Coerce(co) => co,
+        _ => return Err(LOWER_ERROR),
+    }
+    let inner = hx(h, co.expr)?
+    let k = hp.get(co.kind)
+    if mem.eql(u8, k, "never") {
+        let _ = lower_operand(fl, h, hp, ts, c, co.expr)?
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    if mem.eql(u8, k, "mut_to_shared") {
+        var p = cir.local_place(0)
+        if hir.is_place(h, co.expr) {
+            p = lower_place(fl, h, hp, ts, c, co.expr, false)?
+        } else {
+            let (op, dead) = operand_or_dead(fl, h, hp, ts, c, co.expr)?
+            if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+            p = cir.local_place(operand_to_temp_local(fl, c, ts, op, Some(inner.span))?)
+        }
+        let d = c.deref(p)?
+        return ref_into_temp(fl, c, ts, d, false, x.ty, Some(x.span), false)
+    }
+    if mem.eql(u8, k, "slice_shared") or mem.eql(u8, k, "view_shared") {
+        if hir.is_place(h, co.expr) {
+            let p = lower_place(fl, h, hp, ts, c, co.expr, false)?
+            let d = c.deref(p)?
+            return ref_into_temp(fl, c, ts, d, false, x.ty, Some(x.span), false)
+        }
+        let (op, dead) = operand_or_dead(fl, h, hp, ts, c, co.expr)?
+        if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+        return rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.Cast(cir.Cast { operand: op, from_ty: inner.ty, to_ty: x.ty, site: None }),
+            x.ty,
+            Some(x.span),
+        )
+    }
+    if mem.eql(u8, k, "ptr") {
+        let (op, dead) = operand_or_dead(fl, h, hp, ts, c, co.expr)?
+        if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+        return rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.Cast(cir.Cast { operand: op, from_ty: inner.ty, to_ty: x.ty, site: None }),
+            x.ty,
+            Some(x.span),
+        )
+    }
+    if mem.eql(u8, k, "range") {
+        let (op, dead) = operand_or_dead(fl, h, hp, ts, c, co.expr)?
+        if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+        var site: ?cir.BoundsSite = None
+        if co.checked {
+            site = Some(cir.BoundsSite {
+                span: inner.span,
+                text: span_text_of(c, hp, Some(inner.span), "the value")?,
+                lo_span: None,
+                hi_span: None
+            })
+        }
+        return rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.Cast(cir.Cast { operand: op, from_ty: inner.ty, to_ty: x.ty, site: site }),
+            x.ty,
+            Some(x.span),
+        )
+    }
+    if (mem.eql(u8, k, "comptime_int") or mem.eql(u8, k, "comptime_float")) and fl.ctx.check_only {
+        let (op, dead) = operand_or_dead(fl, h, hp, ts, c, co.expr)?
+        if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+        return rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.Cast(cir.Cast { operand: op, from_ty: inner.ty, to_ty: x.ty, site: None }),
+            x.ty,
+            Some(x.span),
+        )
+    }
+    Err(LOWER_ERROR)
+}
+
+// port-partial: lower.FunctionLowerer.callee (8m: slice in progress, lowering not ported yet)
+/// The CIR callee of a HIR function or extern (a signature-only stub for a
+/// function outside the program in `check_only` mode).
+pub fn callee(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    func: hir.Callee,
+) Abort!cir.Callee {
+    match func {
+        hir.Callee.Fn(hf) => match fl.ctx.function(hf) {
+            Some(f) => Ok(cir.Callee.Fn(f)),
+            None => {
+                if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+                let stub = new_function(h, hp, ts, c, hf)?
+                let slot = fl.ctx.functions.get_mut(hf as usize) ?? return Err(LOWER_ERROR)
+                *slot = stub
+                Ok(cir.Callee.Fn(stub))
+            },
+        },
+        hir.Callee.Extern(he) => match fl.ctx.extern_of(he) {
+            Some(x) => Ok(cir.Callee.Extern(x)),
+            None => Ok(cir.Callee.Extern(add_extern(&mut fl.ctx, h, hp, c, he)?)),
+        },
+    }
+}
+
+/// The parameter types of a HIR callee, into `out`.
+fn callee_param_tys(h: &Hir, func: hir.Callee, out: &mut List(TypeId)) Abort!TypeId {
+    out.clear()
+    match func {
+        hir.Callee.Fn(hf) => {
+            let f = *(h.func(hf) ?? return Err(LOWER_ERROR))
+            for p in h.ids_of(f.params) {
+                oom(out.push((h.local(p) ?? return Err(LOWER_ERROR)).ty))?
+            }
+            Ok(f.ret)
+        },
+        hir.Callee.Extern(he) => {
+            let x = *(h.ext(he) ?? return Err(LOWER_ERROR))
+            oom(out.extend_from_slice(h.ids_of(x.params)))?
+            Ok(x.ret)
+        },
+    }
+}
+
+// port-partial: lower.FunctionLowerer.is_receiver_borrow (8m: slice in progress, lowering not ported yet)
+/// D-007/D-048: a method call whose receiver argument is a borrow.
+pub fn is_receiver_borrow(
+    h: &Hir,
+    hp: &Pool,
+    ts: &Types,
+    func: hir.Callee,
+    args: []hir.ExprId,
+) Abort!bool {
+    let hf = match func {
+        hir.Callee.Fn(f) => f,
+        _ => return Ok(false),
+    }
+    let f = *(h.func(hf) ?? return Err(LOWER_ERROR))
+    let ps = h.ids_of(f.params)
+    if ps.len == 0 or args.len == 0 { return Ok(false) }
+    let p0 = *(h.local(ps[0]) ?? return Err(LOWER_ERROR))
+    if not heq(hp, p0.name, "self") { return Ok(false) }
+    match (hx(h, args[0])?).kind {
+        HExprKind.AddrOf(_) => return Ok(true),
+        _ => {},
+    }
+    is_reborrow_arg(h, ts, args[0], p0.ty)
+}
+
+/// The tail of every call: the result temporary, `Call`, pending work and
+/// the never / void cases.
+fn finish_call(
+    fl: &mut Fl,
+    c: &mut Cir,
+    ts: &mut Types,
+    ret: TypeId,
+    callee: cir.Callee,
+    ops: &List(Operand),
+    span: Span,
+    pending: &mut Pending,
+) Abort!Operand {
+    var dest: ?Place = None
+    if not no_value(ts, ret) { dest = Some(cir.local_place(new_temp(fl, c, ret, Some(span))?)) }
+    let args = c.add_ops(ops.as_slice())?
+    let in_unsafe = fl.unsafe_depth > 0
+    emit(fl, cir.Inst.Call(cir.Call {
+        dest: dest,
+        callee: callee,
+        args: args,
+        span: Some(span),
+        in_unsafe: in_unsafe
+    }))?
+    finish_pending(fl, pending, Some(span))?
+    if ret == types.NEVER {
+        terminate(fl, cir.Terminator.Unreachable(cir.Unreachable {
+            span: Some(span),
+            compile_error: false,
+            hint: false
+        }))?
+        start_dead_block(fl)?
+        return nothing(c, types.NEVER)
+    }
+    match dest {
+        None => nothing(c, types.VOID),
+        Some(d) => use_place(fl, c, ts, d),
+    }
+}
+
+// port-partial: lower.FunctionLowerer.lower_call (8m: slice in progress, lowering not ported yet)
+@recursive(max_depth = 4096)
+pub fn lower_call(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let call = match x.kind {
+        HExprKind.Call(cl) => cl,
+        _ => return Err(LOWER_ERROR),
+    }
+    let cal = callee(fl, h, hp, ts, c, call.func)?
+    var param_tys = List(TypeId).init(heap.page())
+    errdefer param_tys.deinit()
+    let ret = callee_param_tys(h, call.func, &mut param_tys)?
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(heap.page())
+    errdefer ops.deinit()
+    let args = h.ids_of(call.args)
+    let once = match cal {
+        cir.Callee.Fn(f) => (c.func(f) ?? return Err(Abort.Internal)).callable_once,
+        _ => false,
+    }
+    if once and args.len > 0 and hir.is_place(h, args[0]) {
+        let recv_place = lower_place(fl, h, hp, ts, c, args[0], false)?
+        var rest = List(Operand).init(heap.page())
+        errdefer rest.deinit()
+        let pts = param_tys.as_slice()
+        let rest_tys = pts.slice(1, pts.len) ?? pts[0..0]
+        lower_args(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            args.slice(1, args.len) ?? args[0..0],
+            Some(rest_tys),
+            &NO_EXPRS,
+            true,
+            &mut pending,
+            false,
+            &mut rest,
+        )?
+        oom(ops.push(use_place(fl, c, ts, recv_place)?))?
+        oom(ops.extend_from_slice(rest.as_slice()))?
+        rest.deinit()
+    } else {
+        let receiver = is_receiver_borrow(h, hp, ts, call.func, args)?
+        lower_args(
+            fl,
+            h,
+            hp,
+            ts,
+            c,
+            args,
+            Some(param_tys.as_slice()),
+            &NO_EXPRS,
+            true,
+            &mut pending,
+            receiver,
+            &mut ops,
+        )?
+    }
+    let out = finish_call(fl, c, ts, ret, cal, &ops, x.span, &mut pending)?
+    ops.deinit()
+    pending.deinit()
+    param_tys.deinit()
+    Ok(out)
+}
+
+// port-partial: lower.FunctionLowerer.lower_call_indirect (8m: slice in progress, lowering not ported yet)
+/// A call through a `fn` value (D-090): the callee first, then the
+/// arguments left to right.
+@recursive(max_depth = 4096)
+pub fn lower_call_indirect(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let ci = match x.kind {
+        HExprKind.CallIndirect(ci) => ci,
+        _ => return Err(LOWER_ERROR),
+    }
+    let ft = hty(h, ci.callee)?
+    let fty = match ts.kind(ft) {
+        Ty.Fn(f) => f,
+        _ => return Err(LOWER_ERROR),
+    }
+    var param_tys = List(TypeId).init(heap.page())
+    errdefer param_tys.deinit()
+    oom(param_tys.push(ft))?
+    oom(param_tys.extend_from_slice(ts.elems(fty.params)))?
+    var exprs = List(hir.ExprId).init(heap.page())
+    errdefer exprs.deinit()
+    oom(exprs.push(ci.callee))?
+    oom(exprs.extend_from_slice(h.ids_of(ci.args)))?
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(heap.page())
+    errdefer ops.deinit()
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        exprs.as_slice(),
+        Some(param_tys.as_slice()),
+        &NO_EXPRS,
+        true,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    let callee_op = *(ops.get(0) ?? return Err(Abort.Internal))
+    if op_ty(fl, c, ts, callee_op)? == types.NEVER {
+        finish_pending(fl, &mut pending, Some(x.span))?
+        pending.deinit()
+        ops.deinit()
+        exprs.deinit()
+        param_tys.deinit()
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let _ = ops.remove(0)
+    let out = finish_call(
+        fl,
+        c,
+        ts,
+        fty.ret,
+        cir.Callee.Indirect(callee_op),
+        &ops,
+        x.span,
+        &mut pending,
+    )?
+    ops.deinit()
+    pending.deinit()
+    exprs.deinit()
+    param_tys.deinit()
+    Ok(out)
+}
+
+// port-partial: lower.FunctionLowerer.lower_make_view (8m: slice in progress, lowering not ported yet)
+/// `dyn I(r)`: the reference (a `&mut` place reborrowed) and the table.
+@recursive(max_depth = 4096)
+pub fn lower_make_view(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let mv = match x.kind {
+        HExprKind.MakeView(mv) => mv,
+        _ => return Err(LOWER_ERROR),
+    }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(heap.page())
+    errdefer ops.deinit()
+    let args = [mv.ref_]
+    let pts = [hty(h, mv.ref_)?]
+    lower_args(fl, h, hp, ts, c, &args, Some(&pts), &NO_EXPRS, true, &mut pending, false, &mut ops)?
+    let r = *(ops.get(0) ?? return Err(Abort.Internal))
+    ops.deinit()
+    if op_ty(fl, c, ts, r)? == types.NEVER {
+        finish_pending(fl, &mut pending, Some(x.span))?
+        pending.deinit()
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let kind = match mv.view_kind {
+        hir.ViewKind.LinearDynView => {
+            let vop = rvalue_to_temp(
+                fl,
+                c,
+                ts,
+                Rvalue.MakeView(cir.MakeView {
+                    kind: cir.ViewKind.LinearDynView,
+                    ref_: r,
+                    table: None,
+                    ty: x.ty
+                }),
+                x.ty,
+                Some(x.span),
+            )?
+            finish_pending(fl, &mut pending, Some(x.span))?
+            pending.deinit()
+            return Ok(vop)
+        },
+        hir.ViewKind.LinearDyn => cir.ViewKind.LinearDyn,
+        hir.ViewKind.View => cir.ViewKind.View,
+    }
+    var table: ?cir.VTableId = None
+    let complete = match mv.table {
+        Some(t) => (h.vtable(t) ?? return Err(LOWER_ERROR)).complete,
+        None => false,
+    }
+    let precheck = (h.func(fl.hf) ?? return Err(LOWER_ERROR)).precheck
+    if complete {
+        table = Some(ctx_vtable(&mut fl.ctx, h, hp, c, mv.table ?? return Err(LOWER_ERROR))?)
+    } else if not fl.ctx.check_only and not precheck and not fl.ctx.errors_reported {
+        return Err(LOWER_ERROR)
+    }
+    let op = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.MakeView(cir.MakeView { kind: kind, ref_: r, table: table, ty: x.ty }),
+        x.ty,
+        Some(x.span),
+    )?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    Ok(op)
+}
+
+// port-partial: lower.FunctionLowerer.view_value (8m: slice in progress, lowering not ported yet)
+/// The view as a receiver or upcast operand: a mutable view place is
+/// reborrowed, a shared one copied, a value used as it is.
+@recursive(max_depth = 4096)
+pub fn view_value(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    view: hir.ExprId,
+    m: bool,
+    later: []hir.ExprId,
+    pending: &mut Pending,
+    two_phase: bool,
+) Abort!Operand {
+    let vx = hx(h, view)?
+    match ts.kind(vx.ty) {
+        Ty.Dyn(d) => if d.mut_ and hir.is_place(h, view) {
+            let p = lower_place(fl, h, hp, ts, c, view, m)?
+            let dp = c.deref(p)?
+            let vt = ts.dyn_type(d.to, m)?
+            return ref_into_temp(fl, c, ts, dp, m, vt, Some(vx.span), two_phase and m)
+        },
+        _ => {},
+    }
+    let op = lower_operand(fl, h, hp, ts, c, view)?
+    pend_operand(fl, h, hp, ts, c, op, view, later, true, pending)
+}
+
+// port-partial: lower.FunctionLowerer.lower_call_view (8m: slice in progress, lowering not ported yet)
+/// A call through a view (D-202).
+@recursive(max_depth = 4096)
+pub fn lower_call_view(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let cv = match x.kind {
+        HExprKind.CallView(cv) => cv,
+        _ => return Err(LOWER_ERROR),
+    }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(heap.page())
+    errdefer ops.deinit()
+    let args = h.ids_of(cv.args)
+    var recv = Operand.Const(0)
+    if cv.consumes {
+        let vs = [cv.view]
+        let vt = [hty(h, cv.view)?]
+        lower_args(fl, h, hp, ts, c, &vs, Some(&vt), args, true, &mut pending, false, &mut ops)?
+        recv = *(ops.get(0) ?? return Err(Abort.Internal))
+    } else {
+        recv = view_value(fl, h, hp, ts, c, cv.view, cv.mut_, args, &mut pending, true)?
+    }
+    if op_ty(fl, c, ts, recv)? == types.NEVER {
+        finish_pending(fl, &mut pending, Some(x.span))?
+        pending.deinit()
+        ops.deinit()
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let params = h.ids_of(cv.params)
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        args,
+        Some(params),
+        &NO_EXPRS,
+        true,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    match ops.insert(0, recv) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    let slot = cir.ViewSlot {
+        iface: cv.iface,
+        name: copy_text(c, hp, cv.name)?,
+        slot: u32.try_from(cv.slot) ?? return Err(LOWER_ERROR),
+        params: c.add_tys(params)?,
+        ret: x.ty,
+        mut_: cv.mut_,
+        consumes: cv.consumes,
+    }
+    let out = finish_call(fl, c, ts, x.ty, cir.Callee.Slot(slot), &ops, x.span, &mut pending)?
+    ops.deinit()
+    pending.deinit()
+    Ok(out)
+}
+
+// port-partial: lower.FunctionLowerer.lower_view_const (8m: slice in progress, lowering not ported yet)
+/// `v.NAME`: a read of the view's table.
+@recursive(max_depth = 4096)
+pub fn lower_view_const(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let vc = match x.kind {
+        HExprKind.ViewConst(vc) => vc,
+        _ => return Err(LOWER_ERROR),
+    }
+    var p = cir.local_place(0)
+    if hir.is_place(h, vc.view) {
+        p = lower_place(fl, h, hp, ts, c, vc.view, false)?
+    } else {
+        let (op, dead) = operand_or_dead(fl, h, hp, ts, c, vc.view)?
+        if dead { return dead_operand(fl, h, hp, ts, c, x.ty) }
+        let vs = (hx(h, vc.view)?).span
+        p = cir.local_place(operand_to_temp_local(fl, c, ts, op, Some(vs))?)
+    }
+    let rv = Rvalue.ViewConst(cir.ViewConst {
+        place: p,
+        index: u32.try_from(vc.index) ?? return Err(LOWER_ERROR),
+        ty: x.ty,
+        name: copy_text(c, hp, vc.name)?
+    })
+    rvalue_to_temp(fl, c, ts, rv, x.ty, Some(x.span))
+}
+
+// port-partial: lower.FunctionLowerer.lower_intrinsic (8m: slice in progress, lowering not ported yet)
+/// A run-time std intrinsic (phase 5b).
+@recursive(max_depth = 4096)
+pub fn lower_intrinsic(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let ic = match x.kind {
+        HExprKind.IntrinsicCall(ic) => ic,
+        _ => return Err(LOWER_ERROR),
+    }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    var ops = List(Operand).init(heap.page())
+    errdefer ops.deinit()
+    lower_args(
+        fl,
+        h,
+        hp,
+        ts,
+        c,
+        h.ids_of(ic.args),
+        None,
+        &NO_EXPRS,
+        true,
+        &mut pending,
+        false,
+        &mut ops,
+    )?
+    var dead = false
+    for op in ops.as_slice() {
+        if op_ty(fl, c, ts, op)? == types.NEVER { dead = true }
+    }
+    let name = hp.get(ic.name)
+    if dead or mem.eql(u8, name, "hint.unreachable") {
+        finish_pending(fl, &mut pending, Some(x.span))?
+        if not dead {
+            terminate(fl, cir.Terminator.Unreachable(cir.Unreachable {
+                span: Some(x.span),
+                compile_error: false,
+                hint: true
+            }))?
+            start_dead_block(fl)?
+        }
+        pending.deinit()
+        ops.deinit()
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    if mem.eql(u8, name, "mem.from_raw_parts") or mem.eql(u8, name, "mem.from_raw_parts_mut") {
+        let p0 = *(ops.get(0) ?? return Err(LOWER_ERROR))
+        let p1 = *(ops.get(1) ?? return Err(LOWER_ERROR))
+        let zero = c.int_op(0, types.USIZE)?
+        let out = rvalue_to_temp(
+            fl,
+            c,
+            ts,
+            Rvalue.MakeSlice(cir.MakeSlice {
+                ty: x.ty,
+                ptr: p0,
+                start: zero,
+                len: p1,
+                end: None,
+                site: None
+            }),
+            x.ty,
+            Some(x.span),
+        )?
+        finish_pending(fl, &mut pending, Some(x.span))?
+        pending.deinit()
+        ops.deinit()
+        return Ok(out)
+    }
+    let r = c.add_ops(ops.as_slice())?
+    let iname = copy_text(c, hp, ic.name)?
+    let out = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Intrinsic(cir.Intrinsic { name: iname, ty: x.ty, args: r, type_arg: ic.type_arg }),
+        x.ty,
+        Some(x.span),
+    )?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    ops.deinit()
+    if no_value(ts, x.ty) { return nothing(c, x.ty) }
+    Ok(out)
+}
+
+// port-partial: lower.FunctionLowerer.lower_upcast (8m: slice in progress, lowering not ported yet)
+@recursive(max_depth = 4096)
+pub fn lower_upcast(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let u = match x.kind {
+        HExprKind.Upcast(u) => u,
+        _ => return Err(LOWER_ERROR),
+    }
+    let m = match ts.kind(hty(h, u.view)?) {
+        Ty.Dyn(d) => d.mut_,
+        _ => false,
+    }
+    var pending = Pending.init()
+    errdefer pending.deinit()
+    let op = view_value(fl, h, hp, ts, c, u.view, m, &NO_EXPRS, &mut pending, false)?
+    if op_ty(fl, c, ts, op)? == types.NEVER {
+        finish_pending(fl, &mut pending, Some(x.span))?
+        pending.deinit()
+        return dead_operand(fl, h, hp, ts, c, x.ty)
+    }
+    let path = c.add_u32s(h.ids_of(u.path))?
+    let out = rvalue_to_temp(
+        fl,
+        c,
+        ts,
+        Rvalue.Upcast(cir.Upcast { operand: op, path: path, ty: x.ty }),
+        x.ty,
+        Some(x.span),
+    )?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    pending.deinit()
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
