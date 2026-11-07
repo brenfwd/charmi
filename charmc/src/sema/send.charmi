@@ -1,0 +1,257 @@
+// sema.send: the std `@send(cond)` / `@sync(cond)` attributes and
+// `@not_send` of a type just made (phase 8h, item 4; D-350, D-359):
+// `send_sync_attrs`, `send_problem`, `resolve_pending_send`,
+// `eval_send_cond`, `set_send_attr`; and `member_note` (D-150).
+
+import ast
+import ast.Kind
+import ct.value.Value
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.TypeId
+import sema.expr
+import sema.helpers
+import sema.helpers.CtResult
+import sema.items
+import sema.state
+import sema.state.Checker
+import sema.state.CtVal
+import sema.state.PendingSend
+import sema.state.oom
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty
+import sema.state.take
+import sema.state.txt
+import std.mem
+import types
+import types.Attr
+import types.Ty
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(u8, a, b) }
+
+fn set_attr(ck: &mut Checker, t: TypeId, send: bool, v: Attr) void {
+    ck.ts().set_send_attr(t, send, v)
+}
+
+fn set_not_send(ck: &mut Checker, t: TypeId) void { ck.ts().set_not_send(t) }
+
+// `t.kind_cache.pop("send")` / `pop("sync")` (set_send_attr clears both).
+fn clear_send_cache(ck: &mut Checker, t: TypeId) void {
+    let _ = ck
+    let _ = t
+}
+
+fn precheck_only(ck: &Checker, t: TypeId) bool {
+    match ck.ts.struct_of(t) {
+        Some(s) => return s.precheck_only,
+        None => {},
+    }
+    match ck.ts.enum_of(t) {
+        Some(e) => e.precheck_only,
+        None => false,
+    }
+}
+
+// port-partial: sema.Checker.send_sync_attrs (8h in progress: `env` is a scope id)
+/// `@not_send`, and the std `@send(cond)` / `@sync(cond)` of a type just
+/// made: the condition is queued (`pending_send`).
+pub fn send_sync_attrs(
+    ck: &mut Checker,
+    t: TypeId,
+    attrs: ast.Range,
+    module: ModId,
+    env: u32,
+) Abort!void {
+    var i: u32 = 0
+    while i < attrs.len {
+        let (id, a, sp) = items.attr_at(ck, attrs, i) ?? break
+        i = i +% 1
+        let nm = ck.ast.name(a.name)
+        if eq(nm, "not_send") and a.args.len == 0 {
+            set_not_send(ck, t)
+        } else if (eq(nm, "send") or eq(nm, "sync")) and
+            a.args.len == 1 and
+            a.kwargs.len == 0 and
+            items.in_stdlib(ck, module) and
+            not precheck_only(ck, t) {
+            let is_send = eq(nm, "send")
+            items.note_send_override(ck, a, sp)?
+            set_attr(ck, t, is_send, Attr.Pending)
+            items.say_sym(ck, a.name)?
+            let name = take(ck)?
+            oom(ck
+                .pending_send()
+                .push(PendingSend { ty: t, attr: id.i, name: name, module: module, env: env }))?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.send_problem (8h in progress)
+/// `types.send_sync_problem` once the pending conditions are evaluated;
+/// the reason (empty: none) as a diagnostics text.
+pub fn send_problem(ck: &mut Checker, t: TypeId, sync: bool) Abort!Text {
+    resolve_pending_send(ck, false)?
+    var taint = types.NO_TAINT
+    state.clear_buf(ck)
+    let bad = state.send_sync_problem_buf(ck, t, sync, &mut taint)?
+    if taint.any { ck.v().send_taint = true }
+    if not bad and taint.pending and ck.v.send_cond_depth == 0 and ck.pending_send.len() > 0 {
+        state.clear_buf(ck)
+        say(ck, "`")?
+        say_ty(ck, t)?
+        say(ck, "`, whose answer depends on a type still being defined")?
+        return take(ck)
+    }
+    take(ck)
+}
+
+// port-partial: sema.Checker.resolve_pending_send (8h in progress: `t.uid in defining` uses the type id)
+/// Evaluates the queued `@send` / `@sync` conditions to a fixpoint
+/// (D-350, D-359).
+pub fn resolve_pending_send(ck: &mut Checker, final_: bool) Abort!void {
+    if ck.v.resolving_send { return Ok({}) }
+    ck.v().resolving_send = true
+    let r = resolve_loop(ck, final_)
+    ck.v().resolving_send = false
+    r
+}
+
+fn resolve_loop(ck: &mut Checker, final_: bool) Abort!void {
+    var changed = true
+    while changed and ck.pending_send.len() > 0 {
+        changed = false
+        var k: usize = 0
+        while k < ck.pending_send.len() {
+            let p = *(ck.pending_send.get(k) ?? break)
+            if ck.defining.contains(&p.ty) and not final_ {
+                k = k +% 1
+                continue
+            }
+            let res = eval_send_cond(ck, p)?
+            let yes = is_true(res)
+            if ck.v.send_taint and yes {
+                k = k +% 1
+                continue
+            }
+            _ = ck.pending_send().remove(k)
+            changed = true
+            set_send_attr(ck, p, res)?
+        }
+    }
+    if final_ or ck.defining.len() == 0 {
+        while true {
+            let p = ck.pending_send().pop() ?? break
+            clear_send_cache(ck, p.ty)
+            let is_send = eq(ck.ds.get_text(p.name), "send")
+            set_attr(ck, p.ty, is_send, Attr.True)
+        }
+    }
+    Ok({})
+}
+
+fn is_true(res: CtResult) bool {
+    if not res.ok { return false }
+    match res.value {
+        CtVal.V(Value.Bool(b)) => b,
+        _ => false,
+    }
+}
+
+fn attr_parts(ck: &Checker, attr: u32) ?(ast.NodeId, Span) {
+    let n = ck.ast.get(ast.NodeId { i: attr }) ?? return None
+    let a = match n.kind {
+        Kind.Attribute(a) => a,
+        _ => return None,
+    }
+    let arg = *(ck.ast.list(a.args).get(0) ?? return None)
+    Some((arg, expr.node_span(ck, arg)))
+}
+
+// port-partial: sema.Checker.eval_send_cond (8h in progress)
+/// The condition of a pending `@send` / `@sync`, with `send_taint`
+/// telling whether it rested on a type still being defined.
+pub fn eval_send_cond(ck: &mut Checker, p: PendingSend) Abort!CtResult {
+    let (arg, asp) = attr_parts(ck, p.attr) ?? return Err(Abort.Internal)
+    let prev = state.enter(ck, p.module)
+    ck.v().send_taint = false
+    ck.v().send_cond_depth = ck.v.send_cond_depth +% 1
+    say(ck, "evaluating `@")?
+    say_text(ck, p.name)?
+    say(ck, "`")?
+    let label = take(ck)?
+    let res = helpers.comptime_eval(ck, arg, ids.NONE, p.ty, p.env, asp, label, types.BOOL, false)
+    ck.v().send_cond_depth = ck.v.send_cond_depth -% 1
+    state.leave(ck, prev)
+    res
+}
+
+// port-partial: sema.Checker.set_send_attr (8h in progress)
+/// Records the evaluated condition (T001 for a non-`bool`).
+pub fn set_send_attr(ck: &mut Checker, p: PendingSend, res: CtResult) Abort!void {
+    var value = Attr.False
+    if is_true(res) {
+        value = Attr.True
+    } else if res.ok {
+        let is_bool = match res.value {
+            CtVal.V(Value.Bool(_)) => true,
+            _ => false,
+        }
+        if not is_bool {
+            let (_, asp) = attr_parts(ck, p.attr) ?? return Err(Abort.Internal)
+            say(ck, "`@")?
+            say_text(ck, p.name)?
+            say(ck, "` takes a `bool`, found `")?
+            say_ty(ck, res.ty)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            let label = txt(ck, "expected a `bool`")?
+            state.error_full(
+                ck,
+                "T001",
+                msg,
+                Some(asp),
+                label,
+                &expr.NO_LABELS,
+                &expr.NO_NOTES,
+                None,
+            )?
+        }
+    }
+    let is_send = eq(ck.ds.get_text(p.name), "send")
+    set_attr(ck, p.ty, is_send, value)
+    clear_send_cache(ck, p.ty)
+    Ok({})
+}
+
+// port-partial: sema.Checker.member_note (8h in progress: file:line:col of `made_at` needs the source table)
+/// "in `List(u8).push`, a member of `List(u8)`, made at ..." (D-150).
+pub fn member_note(ck: &mut Checker, qual_name: Text, owner: TypeId, used_at: ?Span) Abort!Text {
+    say(ck, "in `")?
+    say_text(ck, qual_name)?
+    say(ck, "`, a member of `")?
+    say_ty(ck, owner)?
+    say(ck, "`")?
+    match ck.made_at.get(&owner) {
+        Some(at) => {
+            say(ck, ", made at ")?
+            say_place(ck, at)?
+        },
+        None => {},
+    }
+    match used_at {
+        Some(u) => {
+            say(ck, ", first used at ")?
+            say_place(ck, u)?
+        },
+        None => {},
+    }
+    take(ck)
+}
+
+// `path:line:col` of a span.
+fn say_place(ck: &mut Checker, sp: Span) Abort!void { state.say_place(ck, sp) }
