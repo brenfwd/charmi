@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Moves the llvm-project commit LLVM-libc is built from (decisions D-500).
+
+    uv run python tools/llvm_libc_bump.py [--commit SHA|main] [--work DIR] [--export]
+
+LLVM-libc is built from LLVM's main branch, pinned to one commit
+(``LLVM_COMMIT`` in tools/llvm_libc_build.py).  This tool:
+
+1. resolves ``--commit`` (default ``main``: the branch's current head),
+2. makes a sparse, blobless git checkout of it in ``--work`` (default
+   ``<cache>/bump/llvm-project``; blobs are fetched as git needs them),
+3. rebases tools/llvm-libc-patches onto it with ``git am --3way`` (the old
+   pinned commit is fetched too, so the merges have their base),
+4. and, when every patch applied, exports the series back into
+   tools/llvm-libc-patches, rewrites ``LLVM_COMMIT``, ``LLVM_COMMIT_DATE`` and
+   ``LLVM_VERSION`` in tools/llvm_libc_build.py and regenerates
+   tests/data/llvm_libc_entrypoints/ from the new commit.
+
+When a patch does not apply, it stops in the work tree: resolve it there
+(``git am --continue``; a patch the new commit makes unnecessary is ``git am
+--skip``), then run again with ``--export`` to do step 4 from the work tree's
+history.  Afterwards build both architectures and run the full ./ci.sh before
+committing (tools/llvm-libc-patches/README.md).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, ROOT)
+
+import llvm_libc_build as b  # noqa: E402
+from charmi0 import staticlink  # noqa: E402
+
+BUILD_SCRIPT = os.path.join(HERE, "llvm_libc_build.py")
+ENTRYPOINT_DATA = os.path.join(ROOT, "tests", "data", "llvm_libc_entrypoints")
+
+
+def git(work: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([b.git_tool(), *args], cwd=work, check=check, capture_output=True, text=True)
+
+
+def resolve(commit: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{40}", commit):
+        return commit
+    out = subprocess.run([b.git_tool(), "ls-remote", b.LLVM_REPO, "refs/heads/" + commit],
+                         check=True, capture_output=True, text=True).stdout.split()
+    if len(out) == 0:
+        sys.exit("llvm_libc_bump: no branch " + commit + " in " + b.LLVM_REPO)
+    return out[0]
+
+
+def checkout(work: str, new: str) -> None:
+    if not os.path.isdir(os.path.join(work, ".git")):
+        os.makedirs(work, exist_ok=True)
+        git(work, "init", "-q")
+        git(work, "remote", "add", "origin", b.LLVM_REPO)
+        git(work, "config", "user.name", "llvm_libc_bump")
+        git(work, "config", "user.email", "llvm_libc_bump@localhost")
+        git(work, "sparse-checkout", "set", "--cone", *b.SRC_DIRS)
+    for c in (b.LLVM_COMMIT, new):
+        git(work, "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", c)
+    git(work, "checkout", "-q", "--detach", new)
+
+
+def version_of(work: str) -> str:
+    with open(os.path.join(work, "cmake", "Modules", "LLVMVersion.cmake"), encoding="utf-8") as f:
+        text = f.read()
+    parts = []
+    for k in ("MAJOR", "MINOR", "PATCH"):
+        m = re.search(r"set\(LLVM_VERSION_" + k + r" (\d+)\)", text)
+        if m is None:
+            sys.exit("llvm_libc_bump: no LLVM_VERSION_" + k + " in LLVMVersion.cmake")
+        parts.append(m.group(1))
+    m = re.search(r"set\(LLVM_VERSION_SUFFIX (\w+)\)", text)
+    return ".".join(parts) + (m.group(1) if m else "")
+
+
+def export(work: str, base: str) -> None:
+    for p in b.patch_files():
+        os.unlink(p)
+    git(work, "format-patch", "-q", "--zero-commit", "--no-signature", "--no-numbered",
+        base + "..HEAD", "-o", b.PATCH_DIR)
+    date = git(work, "log", "-1", "--format=%cs", base).stdout.strip()
+    with open(BUILD_SCRIPT, encoding="utf-8") as f:
+        text = f.read()
+    text = re.sub(r'^LLVM_COMMIT = "[0-9a-f]+"', 'LLVM_COMMIT = "' + base + '"', text, count=1, flags=re.M)
+    text = re.sub(r'^LLVM_COMMIT_DATE = "[^"]*"', 'LLVM_COMMIT_DATE = "' + date + '"', text, count=1, flags=re.M)
+    text = re.sub(r'^LLVM_VERSION = "[^"]*"', 'LLVM_VERSION = "' + version_of(work) + '"', text, count=1, flags=re.M)
+    with open(BUILD_SCRIPT, "w", encoding="utf-8") as f:
+        f.write(text)
+    for arch in ("x86_64", "aarch64"):
+        rel = "libc/config/linux/" + arch + "/entrypoints.txt"
+        upstream = git(work, "show", base + ":" + rel).stdout
+        names = sorted(set(re.findall(r"libc\.src\.[A-Za-z0-9_.]+", re.sub(r"#.*", "", upstream))))
+        with open(os.path.join(ENTRYPOINT_DATA, arch + ".txt"), "w", encoding="utf-8") as f:
+            f.write("# The entrypoint names of LLVM-libc's full build for " + arch + " Linux, from\n")
+            f.write("# llvm-project main " + base[:12] + " (" + date + "; tools/llvm_libc_build.py LLVM_COMMIT) "
+                    + rel + " (Apache-2.0 WITH\n")
+            f.write("# LLVM-exception), one `libc.src.<header>.<name>` per line, sorted; the input of\n")
+            f.write("# tests/unit/test_static.py's coverage tests (decisions D-450, D-454).\n")
+            f.write("".join(n + "\n" for n in names))
+    sys.stdout.write("llvm_libc_bump: pinned " + base + " (" + date + ", LLVM " + version_of(work) + "), "
+                     + str(len(b.patch_files())) + " patches; now build both architectures and run ./ci.sh\n")
+
+
+def main(argv: list[str]) -> int:
+    commit = "main"
+    work = os.path.join(staticlink.cache_root(), "bump", "llvm-project")
+    only_export = False
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--commit" and i + 1 < len(argv):
+            commit = argv[i + 1]
+            i += 1
+        elif argv[i] == "--work" and i + 1 < len(argv):
+            work = os.path.abspath(argv[i + 1])
+            i += 1
+        elif argv[i] == "--export":
+            only_export = True
+        else:
+            sys.stderr.write(__doc__ or "")
+            return 2
+        i += 1
+    if only_export:
+        # the commit the series was rebased onto, recorded by the first run
+        export(work, git(work, "config", "bump.base").stdout.strip())
+        return 0
+    new = resolve(commit)
+    if new == b.LLVM_COMMIT:
+        sys.stdout.write("llvm_libc_bump: already pinned to " + new + "\n")
+        return 0
+    shutil.rmtree(work, ignore_errors=True)
+    checkout(work, new)
+    git(work, "config", "bump.base", new)
+    r = git(work, "am", "-q", "--3way", "--keep-non-patch", *b.patch_files(), check=False)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        sys.stderr.write("llvm_libc_bump: a patch did not apply to " + new + "; resolve it in " + work
+                         + " (`git am --continue`, or `git am --skip` for one the new commit makes unnecessary),"
+                         " then run `uv run python tools/llvm_libc_bump.py --export --work " + work + "`\n")
+        return 1
+    export(work, new)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

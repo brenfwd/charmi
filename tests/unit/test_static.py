@@ -713,6 +713,8 @@ def patched_entrypoints(arch: str) -> set[str]:
     `-` lines, of the hunks that change that architecture's list)."""
     have = entrypoints_of(ENTRYPOINTS[arch])
     target = "libc/config/linux/" + arch + "/entrypoints.txt"
+    added: set[str] = set()
+    removed: set[str] = set()
     pdir = os.path.join(REPO, "tools", "llvm-libc-patches")
     for name in sorted(os.listdir(pdir)):
         if not name.endswith(".patch"):
@@ -729,10 +731,12 @@ def patched_entrypoints(arch: str) -> set[str]:
                 if not body.startswith("libc.src."):
                     continue
                 if line.startswith("+"):
-                    have.add(body.split(".")[-1])
+                    added.add(body.split(".")[-1])
                 elif line.startswith("-"):
-                    have.discard(body.split(".")[-1])
-    return have
+                    removed.add(body.split(".")[-1])
+    # a name a patch moves (out of the experimental list, D-500) is both
+    # removed and added: the removals go first
+    return (have - removed) | added
 
 
 def openssl_names() -> set[str]:
@@ -1066,7 +1070,7 @@ class PatchSeriesTests(unittest.TestCase):
     def test_series_is_numbered_and_git_format(self):
         b = llvm_libc_build()
         names = [os.path.basename(p) for p in b.patch_files()]
-        self.assertGreaterEqual(len(names), 13)
+        self.assertGreaterEqual(len(names), 7)
         for k, n in enumerate(names):
             self.assertTrue(n.startswith(f"{k + 1:04d}-"), n)
         for p in b.patch_files():
@@ -1151,8 +1155,11 @@ class PatchSeriesTests(unittest.TestCase):
             for name in ("getaddrinfo", "posix_spawnp", "posix_spawn_file_actions_addchdir", "eventfd",
                          "pthread_cond_timedwait", "accept4", "clock_nanosleep", "sinh"):
                 self.assertIn("." + name + "\n", text)
+            # the series adds nothing only to match glibc (D-458); main itself
+            # may list some of these (`pthread_getattr_np`, D-500)
+            upstream = entrypoints_of(os.path.join(tree, "libc", "config", "linux", "x86_64", "entrypoints.txt"))
             for name in ("pthread_getattr_np", "statx", "syscall", "posix_spawn_file_actions_addchdir_np"):
-                self.assertNotIn("." + name + "\n", text)  # dropped (D-458)
+                self.assertTrue(name in upstream or "." + name + "\n" not in text, name)
             added = entrypoints_of(ep) - entrypoints_of(os.path.join(tree, "libc", "config", "linux", "x86_64",
                                                                       "entrypoints.txt"))
             self.assertEqual(added, patched_entrypoints("x86_64") - entrypoints_of(ENTRYPOINTS["x86_64"]))

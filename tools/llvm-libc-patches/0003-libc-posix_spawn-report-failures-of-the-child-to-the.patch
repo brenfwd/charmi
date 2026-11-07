@@ -11,56 +11,55 @@ the child now writes the error number of the step that failed to a
 close-on-exec pipe before exiting, the parent waits until the pipe closes
 (execve succeeded) or carries an error, reaps the child in the latter
 case and returns the error.  The pipe is moved above every descriptor the
-file actions write to.  Also: the internal open accepts descriptor 0 (a
-closed standard input is the usual case for it), the dup2 and open
-helpers return the error number, and F_DUPFD_CLOEXEC is defined.
+file actions write to.
 ---
- .../llvm-libc-macros/linux/fcntl-macros.h     |   3 +
- libc/src/spawn/linux/CMakeLists.txt           |   2 +-
- libc/src/spawn/linux/posix_spawn.cpp          | 124 +++++++++++++-----
- 3 files changed, 93 insertions(+), 36 deletions(-)
+ libc/src/spawn/linux/CMakeLists.txt  |   7 ++
+ libc/src/spawn/linux/posix_spawn.cpp | 108 +++++++++++++++++++++------
+ 2 files changed, 93 insertions(+), 22 deletions(-)
 
-diff --git a/libc/include/llvm-libc-macros/linux/fcntl-macros.h b/libc/include/llvm-libc-macros/linux/fcntl-macros.h
-index 74d406f..d4c3af2 100644
---- a/libc/include/llvm-libc-macros/linux/fcntl-macros.h
-+++ b/libc/include/llvm-libc-macros/linux/fcntl-macros.h
-@@ -83,6 +83,9 @@
- #define F_SETOWN_EX 15
- #define F_GETOWN_EX 16
- 
-+// Linux-specific commands (F_LINUX_SPECIFIC_BASE + n).
-+#define F_DUPFD_CLOEXEC 1030
-+
- // Open File Description Locks.
- #define F_OFD_GETLK 36
- #define F_OFD_SETLK 37
 diff --git a/libc/src/spawn/linux/CMakeLists.txt b/libc/src/spawn/linux/CMakeLists.txt
-index 26148fe..539c0d3 100644
+index a72424f6..223a9a95 100644
 --- a/libc/src/spawn/linux/CMakeLists.txt
 +++ b/libc/src/spawn/linux/CMakeLists.txt
-@@ -5,12 +5,12 @@ add_entrypoint_object(
+@@ -5,6 +5,7 @@ add_entrypoint_object(
    HDRS
      ../posix_spawn.h
    DEPENDS
 +    libc.hdr.errno_macros
      libc.hdr.types.mode_t
      libc.hdr.fcntl_macros
-     libc.include.spawn
-     libc.include.sys_syscall
-     libc.include.signal
--    libc.src.__support.CPP.optional
+     libc.hdr.signal_macros
+@@ -13,8 +14,14 @@ add_entrypoint_object(
      libc.src.__support.OSUtil.osutil
+     libc.src.__support.OSUtil.linux.syscall_wrappers.close
+     libc.src.__support.OSUtil.linux.syscall_wrappers.dup2
++    libc.src.__support.OSUtil.linux.syscall_wrappers.execve
+     libc.src.__support.OSUtil.linux.syscall_wrappers.exit_group
++    libc.src.__support.OSUtil.linux.syscall_wrappers.fcntl
+     libc.src.__support.OSUtil.linux.syscall_wrappers.open
++    libc.src.__support.OSUtil.linux.syscall_wrappers.pipe2
++    libc.src.__support.OSUtil.linux.syscall_wrappers.read
++    libc.src.__support.OSUtil.linux.syscall_wrappers.wait4
++    libc.src.__support.OSUtil.linux.syscall_wrappers.write
      libc.src.spawn.file_actions
+     libc.src.signal.linux.signal_utils
  )
 diff --git a/libc/src/spawn/linux/posix_spawn.cpp b/libc/src/spawn/linux/posix_spawn.cpp
-index fe82ba2..2095034 100644
+index 3c2323cc..353a22de 100644
 --- a/libc/src/spawn/linux/posix_spawn.cpp
 +++ b/libc/src/spawn/linux/posix_spawn.cpp
-@@ -8,12 +8,12 @@
- 
+@@ -9,13 +9,20 @@
  #include "src/spawn/posix_spawn.h"
- 
--#include "src/__support/CPP/optional.h"
+ #include "src/__support/OSUtil/linux/syscall_wrappers/close.h"
+ #include "src/__support/OSUtil/linux/syscall_wrappers/dup2.h"
++#include "src/__support/OSUtil/linux/syscall_wrappers/execve.h"
+ #include "src/__support/OSUtil/linux/syscall_wrappers/exit_group.h"
++#include "src/__support/OSUtil/linux/syscall_wrappers/fcntl.h"
+ #include "src/__support/OSUtil/linux/syscall_wrappers/open.h"
++#include "src/__support/OSUtil/linux/syscall_wrappers/pipe2.h"
++#include "src/__support/OSUtil/linux/syscall_wrappers/read.h"
++#include "src/__support/OSUtil/linux/syscall_wrappers/wait4.h"
++#include "src/__support/OSUtil/linux/syscall_wrappers/write.h"
  #include "src/__support/OSUtil/syscall.h" // For internal syscall function.
  #include "src/__support/common.h"
  #include "src/__support/macros/config.h"
@@ -68,53 +67,15 @@ index fe82ba2..2095034 100644
  
 +#include "hdr/errno_macros.h"
  #include "hdr/fcntl_macros.h"
+ #include "hdr/signal_macros.h" // For SIGCHLD
  #include "hdr/types/mode_t.h"
- #include <signal.h> // For SIGCHLD
-@@ -37,25 +37,25 @@ pid_t fork() {
+@@ -42,19 +49,51 @@ pid_t fork() {
  #endif
- }
- 
--cpp::optional<int> open(const char *path, int oflags, mode_t mode) {
-+// The new descriptor, or the negated error number.
-+int open(const char *path, int oflags, mode_t mode) {
- #ifdef SYS_open
-   int fd = LIBC_NAMESPACE::syscall_impl<int>(SYS_open, path, oflags, mode);
- #else
-   int fd = LIBC_NAMESPACE::syscall_impl<int>(SYS_openat, AT_FDCWD, path, oflags,
-                                              mode);
- #endif
--  if (fd > 0)
--    return fd;
-   // The open function is called as part of the child process' preparatory
--  // steps. If an open fails, the child process just exits. So, unlike
--  // the public open function, we do not need to set errno here.
--  return cpp::nullopt;
-+  // steps. If an open fails, the child process reports the error and exits.
-+  // So, unlike the public open function, we do not need to set errno here.
-+  return fd;
- }
- 
- void close(int fd) { LIBC_NAMESPACE::syscall_impl<long>(SYS_close, fd); }
- 
--// We use dup3 if dup2 is not available, similar to our implementation of dup2
--bool dup2(int fd, int newfd) {
-+// We use dup3 if dup2 is not available, similar to our implementation of dup2.
-+// 0, or the error number.
-+int dup2(int fd, int newfd) {
- #ifdef SYS_dup2
-   int ret = LIBC_NAMESPACE::syscall_impl<int>(SYS_dup2, fd, newfd);
- #elif defined(SYS_dup3)
-@@ -63,27 +63,57 @@ bool dup2(int fd, int newfd) {
- #else
- #error "dup2 and dup3 syscalls not available."
- #endif
--  return ret < 0 ? false : true;
-+  return ret < 0 ? -ret : 0;
  }
  
 -// All exits from child_process are error exits. So, we use a simple
 -// exit implementation which exits with code 127.
--void exit() {
+-[[noreturn]] void exit() { linux_syscalls::exit_group(127); }
 +// The write end of the close-on-exec pipe through which the child reports
 +// why it could not start: an error number (an int), written just before
 +// exiting. A successful execve closes the pipe without writing.
@@ -123,13 +84,10 @@ index fe82ba2..2095034 100644
 +// All exits from child_process are error exits: report |err| to the parent
 +// and exit with code 127.
 +[[noreturn]] void exit(int err) {
-+  LIBC_NAMESPACE::syscall_impl<long>(SYS_write, error_fd, &err, sizeof(err));
-   for (;;) {
-     LIBC_NAMESPACE::syscall_impl<long>(SYS_exit_group, 127);
-     LIBC_NAMESPACE::syscall_impl<long>(SYS_exit, 127);
-   }
- }
- 
++  (void)linux_syscalls::write(error_fd, &err, sizeof(err));
++  linux_syscalls::exit_group(127);
++}
++
 +// Moves |error_fd| above every descriptor the file actions write to, so that
 +// no action replaces or closes it.
 +void move_error_fd(const posix_spawn_file_actions_t *file_actions) {
@@ -150,13 +108,13 @@ index fe82ba2..2095034 100644
 +  }
 +  if (error_fd > highest)
 +    return;
-+  int moved = LIBC_NAMESPACE::syscall_impl<int>(SYS_fcntl, error_fd,
-+                                                F_DUPFD_CLOEXEC, highest + 1);
-+  if (moved < 0)
-+    exit(-moved);
-+  error_fd = moved;
++  ErrorOr<int> moved = linux_syscalls::fcntl(
++      error_fd, F_DUPFD_CLOEXEC, reinterpret_cast<void *>(highest + 1));
++  if (!moved)
++    exit(moved.error());
++  error_fd = *moved;
 +}
-+
+ 
  void child_process(const char *__restrict path,
                     const posix_spawn_file_actions_t *file_actions,
                     const posix_spawnattr_t *__restrict, // For now unused
@@ -170,89 +128,86 @@ index fe82ba2..2095034 100644
  
    if (file_actions != nullptr) {
      auto *act = reinterpret_cast<BaseSpawnFileAction *>(file_actions->__front);
-@@ -91,15 +121,14 @@ void child_process(const char *__restrict path,
-       switch (act->type) {
-       case BaseSpawnFileAction::OPEN: {
-         auto *open_act = reinterpret_cast<SpawnFileOpenAction *>(act);
--        auto fd = open(open_act->path, open_act->oflag, open_act->mode);
--        if (!fd)
+@@ -65,14 +104,14 @@ void child_process(const char *__restrict path,
+         ErrorOr<int> fd = linux_syscalls::open(open_act->path, open_act->oflag,
+                                                open_act->mode);
+         if (!fd)
 -          exit();
--        int actual_fd = *fd;
-+        int actual_fd = open(open_act->path, open_act->oflag, open_act->mode);
-+        if (actual_fd < 0)
-+          exit(-actual_fd);
++          exit(fd.error());
+         int actual_fd = *fd;
          if (actual_fd != open_act->fd) {
--          bool dup2_result = dup2(actual_fd, open_act->fd);
-+          int err = dup2(actual_fd, open_act->fd);
-           close(actual_fd); // The old fd is not needed anymore.
--          if (!dup2_result)
+-          bool dup2_result =
+-              linux_syscalls::dup2(actual_fd, open_act->fd).has_value();
++          ErrorOr<int> dup2_result =
++              linux_syscalls::dup2(actual_fd, open_act->fd);
+           linux_syscalls::close(actual_fd); // The old fd is not needed anymore.
+           if (!dup2_result)
 -            exit();
-+          if (err != 0)
-+            exit(err);
++            exit(dup2_result.error());
          }
          break;
        }
-@@ -110,8 +139,9 @@ void child_process(const char *__restrict path,
+@@ -83,8 +122,10 @@ void child_process(const char *__restrict path,
        }
        case BaseSpawnFileAction::DUP2: {
          auto *dup2_act = reinterpret_cast<SpawnFileDup2Action *>(act);
--        if (!dup2(dup2_act->fd, dup2_act->newfd))
+-        if (!linux_syscalls::dup2(dup2_act->fd, dup2_act->newfd).has_value())
 -          exit();
-+        int err = dup2(dup2_act->fd, dup2_act->newfd);
-+        if (err != 0)
-+          exit(err);
++        ErrorOr<int> result =
++            linux_syscalls::dup2(dup2_act->fd, dup2_act->newfd);
++        if (!result)
++          exit(result.error());
          break;
        }
        }
-@@ -119,8 +149,8 @@ void child_process(const char *__restrict path,
+@@ -92,8 +133,8 @@ void child_process(const char *__restrict path,
      }
    }
  
 -  if (LIBC_NAMESPACE::syscall_impl<long>(SYS_execve, path, argv, envp) < 0)
 -    exit();
-+  long ret = LIBC_NAMESPACE::syscall_impl<long>(SYS_execve, path, argv, envp);
-+  exit(static_cast<int>(-ret));
++  ErrorOr<int> result = linux_syscalls::execve(path, argv, envp);
++  exit(result.error());
  }
  
  } // anonymous namespace
-@@ -131,19 +161,43 @@ LLVM_LIBC_FUNCTION(int, posix_spawn,
+@@ -104,19 +145,42 @@ LLVM_LIBC_FUNCTION(int, posix_spawn,
                      const posix_spawnattr_t *__restrict attr,
                      char *const *__restrict argv,
                      char *const *__restrict envp)) {
 +  int fds[2];
-+  int ret = LIBC_NAMESPACE::syscall_impl<int>(SYS_pipe2, fds, O_CLOEXEC);
-+  if (ret < 0)
-+    return -ret;
++  ErrorOr<int> piped = linux_syscalls::pipe2(fds, O_CLOEXEC);
++  if (!piped)
++    return piped.error();
    pid_t cpid = fork();
 -  if (cpid == 0)
 +  if (cpid == 0) {
-+    close(fds[0]);
++    linux_syscalls::close(fds[0]);
 +    error_fd = fds[1];
      child_process(path, file_actions, attr, argv, envp);
 -  else if (cpid < 0)
 +  }
-+  close(fds[1]);
++  linux_syscalls::close(fds[1]);
 +  if (cpid < 0) {
-+    close(fds[0]);
++    linux_syscalls::close(fds[0]);
      return -cpid;
 +  }
 +
 +  // Wait until the child has called execve: the pipe closes without data on
 +  // success, or carries the error number of the step that failed.
 +  int err = 0;
-+  long n;
++  ErrorOr<ssize_t> n = 0;
 +  do {
-+    n = LIBC_NAMESPACE::syscall_impl<long>(SYS_read, fds[0], &err, sizeof(err));
-+  } while (n == -EINTR);
-+  close(fds[0]);
-+  if (n == sizeof(err)) {
++    n = linux_syscalls::read(fds[0], &err, sizeof(err));
++  } while (!n && n.error() == EINTR);
++  linux_syscalls::close(fds[0]);
++  if (n && *n == sizeof(err)) {
 +    // The child has exited (or is about to): reap it, it is no process the
 +    // caller knows of.
-+    long r;
++    ErrorOr<pid_t> r = 0;
 +    do {
-+      r = LIBC_NAMESPACE::syscall_impl<long>(SYS_wait4, cpid, nullptr, 0,
-+                                             nullptr);
-+    } while (r == -EINTR);
++      r = linux_syscalls::wait4(cpid, nullptr, 0, nullptr);
++    } while (!r && r.error() == EINTR);
 +    return err;
 +  }
  

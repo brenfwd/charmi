@@ -783,6 +783,11 @@ class ProbeTests(unittest.TestCase):
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertIn("wrong", bad.stdout + bad.stderr)
 
+    # SO_RCVTIMEO_OLD / _NEW and SO_SNDTIMEO_OLD / _NEW of <asm-generic/socket.h>:
+    # glibc's 64-bit headers name the old numbers, LLVM-libc's the new ones;
+    # the kernel treats them alike where `time_t` is 64 bits (D-500).
+    TIME64_ALIAS = {"SO_RCVTIMEO": 66, "SO_SNDTIMEO": 67}
+
     def test_sys_constants_match_llvm_libc_headers(self):
         # Phase 7d (decisions D-453): the same constants and layouts, against the
         # headers of an LLVM-libc install (`<install>/include`, compiled with
@@ -809,7 +814,14 @@ class ProbeTests(unittest.TestCase):
                     continue
                 expr = SPECIAL["linux"].get(name) or SPECIAL["any"].get(name)
                 cname = C_NAME.get(name, name)
-                if expr is None:
+                if name in self.TIME64_ALIAS:
+                    # LLVM-libc (main, D-500) names the kernel's 64-bit-time
+                    # option; on these 64-bit targets it is the same option as
+                    # std's (both take a 64-bit `struct timeval`)
+                    alt = self.TIME64_ALIAS[name]
+                    lines.append(f"#ifdef {cname}\n_Static_assert((long long)({cname}) == {v} || (long long)({cname})"
+                                 f" == {alt}, \"{name} = {v} or {alt}\");\n#endif")
+                elif expr is None:
                     lines.append(f"#ifdef {cname}\n_Static_assert((long long)({cname}) == {v}, \"{name} = {v}\");\n#endif")
                 else:
                     lines.append(f"_Static_assert({expr.format(v=v)}, \"{name} = {v}\");")

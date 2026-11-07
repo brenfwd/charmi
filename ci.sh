@@ -61,7 +61,7 @@
 # The static stage (phase 7d, decisions D-453; tools/ci_static.sh) builds and
 # runs `--static` executables (x86-64 natively, AArch64 under qemu) against
 # LLVM-libc.  Building LLVM-libc (tools/llvm_libc_build.py: the pinned
-# llvm-project 22.1.2 tarball with tools/llvm-libc-patches applied, `cmake`,
+# llvm-project main commit, D-500, with tools/llvm-libc-patches applied, `cmake`,
 # `ninja` and PyYAML from uv wheels, the system clang, zig's lld and kernel
 # headers) takes about 100 s for both architectures at -j16 and peaks at
 # 5.9 GB in its memory-capped scope (measured 2026-11-03, D-455; with the

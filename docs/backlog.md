@@ -40,3 +40,7 @@ Deferred diagnostic-quality and minor findings, one per line: slice, title, repr
 - 7d (D-456), submit tools/llvm-libc-patches upstream (all unsubmitted): each needs LLVM-libc unit tests under `libc/test/src/`, and 0008 (`sinh`/`cosh`/`tanh`) correctly rounded results; drop each patch once a pinned release has it.
 - 7d (D-457), `errno` of a cross target comes from `zig cc`'s bundled headers when the C compiler has none (macOS and AArch64 glibc on a Linux host): a target zig does not know and the compiler has no sysroot for is D013.  Repro: `CC=/bin/false charmi0 build --target aarch64-apple-darwin x.charmi` with no zig on `PATH`.
 - 8a (decisions D-473), linking a std.llvm program without `tools/llvm_config.py --link static` words gives D002 with ld's raw undefined references to `LLVMContextCreate` etc. and no hint; the D002 text could name `tools/llvm_config.py --link static` / a `[build] link_args` entry when the undefined symbols start with `LLVM`.  Repro: `charmi0 build tests/backlog/8a_llvm_link_hint.charmi`.
+
+- **tools/llvm_libc_probe.py counts std.llvm's LLVM-C API as C-library symbols** (found 2026-11-07, D-500): since
+  8a, `extern "c"` blocks under std/llvm/ are read as libc needs, so `--archive` reports ~830 "missing" names
+  (`LLVMBuildAdd` ...) under `<unistd.h>`.  Exclude std/llvm/ (as std/sys/macos.charmi's names are) and list it apart.

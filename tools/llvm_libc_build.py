@@ -7,8 +7,8 @@ decisions D-448; docs/checklists/phase7d-static-llvm-libc.md item 1).
                                            [--source DIR]
 
 The compiler never runs this, nor does any test without the cache: only
-`./ci.sh`'s `static` stage and a developer do.  It needs the network once (the
-pinned source tarball, checked against ``TARBALL_SHA256``), the system clang,
+`./ci.sh`'s `static` stage and a developer do.  It needs the network once (git
+fetches the pinned llvm-project main commit ``LLVM_COMMIT``, D-500), the system clang,
 zig (its lld links the start-up objects, and its bundled Linux UAPI headers
 are the kernel headers of both architectures), and cmake, ninja and PyYAML
 from the PyPI wheels pinned in pyproject.toml's `libcbuild` group (so run it
@@ -17,14 +17,16 @@ tree (D-455):
 
     cmake -G Ninja -S llvm-project/runtimes -B BUILD/libc
         -DLLVM_ENABLE_RUNTIMES="libc;compiler-rt" -DLLVM_LIBC_FULL_BUILD=ON
-        -DLLVM_LIBC_INCLUDE_SCUDO=ON ...        (libc, with scudo as malloc)
+        -DLLVM_LIBC_INCLUDE_SCUDO=ON -DRUNTIMES_USE_LIBC=llvm-libc ...
+                                                (libc, with scudo as malloc)
     cmake -G Ninja -S llvm-project/runtimes -B BUILD/builtins
         -DLLVM_ENABLE_RUNTIMES=compiler-rt ...  (the builtins, against the libc's headers)
 
 with no host C library header in either, from the pristine tree with the patch
 series tools/llvm-libc-patches/*.patch applied (``git apply``, in name order, a
 copy at ``<cache>/src/x-patched-<hash>/``; the patches are in the recipe hash;
-D-456), and installs the result into the cache entry ``<cache>/<llvm-version>-<arch>-<recipe-hash>/``::
+D-456), and installs the result into the cache entry ``<cache>/<llvm-label>-<arch>-<recipe-hash>/``
+(the label is ``<LLVM version>-<commit prefix>``, e.g. ``24.0.0git-c42928e0fdd9``)::
 
     lib/libc.a  lib/libm.a  lib/crt1.o crti.o crtn.o
     lib/libclang_rt.builtins-<arch>.a   include/ (with the kernel headers)   VERSION   COMPLETE
@@ -37,7 +39,8 @@ scope.  Build time, peak memory and the coverage of each architecture are
 recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
 97 s at -j6 on a busy host, plus 150 s to extract and patch once); ``tools/llvm_libc_probe.py --archive ENTRY``
 prints the coverage.  ``--source DIR`` builds a developer's patched tree incrementally into
-``<cache>/<version>-<arch>-dev`` (tools/llvm-libc-patches/README.md).
+``<cache>/<label>-<arch>-dev`` (tools/llvm-libc-patches/README.md).  ``tools/llvm_libc_bump.py``
+moves the pinned commit (D-500).
 """
 
 from __future__ import annotations
@@ -49,8 +52,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
-import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -58,18 +59,24 @@ sys.path.insert(0, ROOT)
 
 from charmi0 import staticlink  # noqa: E402  (stdlib only)
 
-LLVM_VERSION = "22.1.2"
-TARBALL_NAME = "llvm-project-" + LLVM_VERSION + ".src.tar.xz"
-TARBALL_URL = "https://github.com/llvm/llvm-project/releases/download/llvmorg-" + LLVM_VERSION + "/" + TARBALL_NAME
-TARBALL_SHA256 = "62f2f13ff25b1bb28ea507888e858212d19aafb65e8e72b4a65ee0629ec4ae0c"
-SRC_PREFIX = "llvm-project-" + LLVM_VERSION + ".src/"
+# The pinned llvm-project commit: LLVM-libc is built from LLVM's main branch
+# (tip of tree, pinned for reproducibility; D-500), not from a release.  The
+# source is fetched with git by this commit id (a blobless, sparse, depth-1
+# fetch of the directories below), and the checkout is verified against it.
+# `tools/llvm_libc_bump.py` moves the pin.
+LLVM_COMMIT = "c42928e0fdd9b36631a40bdd85132056a5955feb"
+LLVM_COMMIT_DATE = "2026-11-06"
+LLVM_VERSION = "24.0.0git"  # LLVM_VERSION_* of the commit's cmake/Modules/LLVMVersion.cmake
+LLVM_LABEL = LLVM_VERSION + "-" + LLVM_COMMIT[:12]
+LLVM_REPO = "https://github.com/llvm/llvm-project.git"
+SRC_PREFIX = "llvm-project/"
 # The parts of the source tree the runtimes build reads.
 SRC_DIRS = ("libc", "compiler-rt", "runtimes", "cmake", "third-party", "llvm/cmake", "llvm/utils", "llvm/include",
             "llvm/lib/Testing")
 SRC_FILES = ("llvm/CMakeLists.txt", "LICENSE.TXT")
 
 # The patches that fill LLVM-libc's gaps (D-456; tools/llvm-libc-patches/
-# README.md), applied in name order after extraction.
+# README.md), applied in name order to the fetched tree.
 PATCH_DIR = os.path.join(HERE, "llvm-libc-patches")
 
 TRIPLE = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
@@ -105,7 +112,7 @@ LIBC_FLAGS = (
     "-DLLVM_LIBC_FULL_BUILD=ON",
     "-DLIBC_INCLUDE_BENCHMARKS=OFF",
     "-DLLVM_LIBC_INCLUDE_SCUDO=ON",
-    "-DCOMPILER_RT_BUILD_SCUDO_STANDALONE_WITH_LLVM_LIBC=ON",
+    "-DRUNTIMES_USE_LIBC=llvm-libc",  # scudo (and the runtimes) against the in-tree libc headers
     "-DCOMPILER_RT_SCUDO_STANDALONE_BUILD_SHARED=OFF",
     "-DCOMPILER_RT_BUILD_SANITIZERS=ON",
     "-DCOMPILER_RT_SANITIZERS_TO_BUILD=scudo_standalone",
@@ -185,14 +192,14 @@ def patches_hash() -> str:
 
 
 def recipe_hash(arch: str) -> str:
-    text = LLVM_VERSION + "\n" + TARBALL_SHA256 + "\n" + arch + "\n" + "\n".join(CMAKE_FLAGS) + "\n"
+    text = LLVM_LABEL + "\n" + LLVM_COMMIT + "\n" + arch + "\n" + "\n".join(CMAKE_FLAGS) + "\n"
     text += "kernel headers: zig " + zig_lib_dir()[1] + "\n" + LIBC_CFLAGS + "\n" + BUILTINS_CFLAGS + "\n"
     text += "patches: " + patches_hash() + "\n"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def entry_name(arch: str) -> str:
-    return LLVM_VERSION + "-" + arch + "-" + recipe_hash(arch)
+    return LLVM_LABEL + "-" + arch + "-" + recipe_hash(arch)
 
 
 def tool(name: str) -> str:
@@ -218,34 +225,47 @@ def sha256_of(path: str) -> str:
     return h.hexdigest()
 
 
+def git_tool() -> str:
+    git = shutil.which("git")
+    if git is None:
+        sys.exit("llvm_libc_build: git not found (it fetches the pinned llvm-project commit and applies the patches)")
+    return git
+
+
 def fetch_source(cache: str) -> str:
-    """The directory holding the extracted source tree (downloading and
-    checking the tarball when needed)."""
+    """The directory holding the source tree of ``LLVM_COMMIT`` (fetching it
+    with git when needed: blobless, depth 1, only ``SRC_DIRS``)."""
     src = os.path.join(cache, "src")
     os.makedirs(src, exist_ok=True)
-    tarball = os.path.join(src, TARBALL_NAME)
     root = os.path.join(src, "x", SRC_PREFIX.rstrip("/"))
-    marker = os.path.join(src, "x", ".extracted-" + TARBALL_SHA256[:12])
+    marker = os.path.join(src, "x", ".fetched-" + LLVM_COMMIT[:12])
     if os.path.isfile(marker):
         return root
-    if not os.path.isfile(tarball) or sha256_of(tarball) != TARBALL_SHA256:
-        sys.stderr.write("llvm_libc_build: downloading " + TARBALL_URL + "\n")
-        part = tarball + ".part"
-        urllib.request.urlretrieve(TARBALL_URL, part)
-        if sha256_of(part) != TARBALL_SHA256:
-            os.unlink(part)
-            sys.exit("llvm_libc_build: the tarball's sha256 is not " + TARBALL_SHA256 + "; refusing to build")
-        os.replace(part, tarball)
+    git = git_tool()
     out = os.path.join(src, "x")
     shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(out)
-    wanted = tuple(SRC_PREFIX + d + "/" for d in SRC_DIRS) + tuple(SRC_PREFIX + f for f in SRC_FILES)
-    with tarfile.open(tarball, "r:xz") as tf:
-        for m in tf:
-            if any(m.name.startswith(w) or m.name == w.rstrip("/") for w in wanted):
-                tf.extract(m, out, filter="data")
+    os.makedirs(root)
+    sys.stderr.write("llvm_libc_build: fetching llvm-project " + LLVM_COMMIT + " from " + LLVM_REPO + "\n")
+
+    def g(*args: str) -> str:
+        return subprocess.run([git, *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+    g("init", "-q")
+    g("remote", "add", "origin", LLVM_REPO)
+    # cone mode: the directories, and the files directly in their parents
+    # (LICENSE.TXT, llvm/CMakeLists.txt)
+    g("sparse-checkout", "set", "--cone", *SRC_DIRS)
+    g("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", LLVM_COMMIT)
+    g("checkout", "-q", "--detach", "FETCH_HEAD")
+    got = g("rev-parse", "HEAD")
+    if got != LLVM_COMMIT:
+        sys.exit("llvm_libc_build: fetched " + got + ", not the pinned " + LLVM_COMMIT + "; refusing to build")
+    for f in SRC_FILES:
+        if not os.path.isfile(os.path.join(root, f)):
+            sys.exit("llvm_libc_build: the checkout has no " + f)
+    shutil.rmtree(os.path.join(root, ".git"))
     with open(marker, "w", encoding="utf-8") as f:
-        f.write("ok\n")
+        f.write(LLVM_COMMIT + "\n")
     return root
 
 
@@ -264,14 +284,12 @@ def apply_patches(root: str) -> None:
     """Applies the patch series to the source tree at ``root`` in order
     (``git apply``, which works outside a repository); refuses to go on when
     one does not apply cleanly."""
-    git = shutil.which("git")
-    if git is None:
-        sys.exit("llvm_libc_build: git not found (it applies tools/llvm-libc-patches)")
+    git = git_tool()
     for patch in patch_files():
         name = os.path.basename(patch)
         r = subprocess.run([git, "apply", "--check", "-p1", patch], cwd=root, capture_output=True, text=True)
         if r.returncode != 0:
-            sys.exit("llvm_libc_build: " + name + " does not apply to llvm-project " + LLVM_VERSION + ":\n"
+            sys.exit("llvm_libc_build: " + name + " does not apply to llvm-project " + LLVM_LABEL + ":\n"
                      + r.stderr + "refusing to build")
         subprocess.run([git, "apply", "-p1", patch], cwd=root, check=True)
         sys.stderr.write("llvm_libc_build: applied " + name + "\n")
@@ -347,7 +365,7 @@ def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = Non
     if source is not None:
         # A developer's tree (`--source`): an incremental build into the
         # entry `<version>-<arch>-dev`, its build directory kept.
-        entry = os.path.join(cache, LLVM_VERSION + "-" + arch + "-dev")
+        entry = os.path.join(cache, LLVM_LABEL + "-" + arch + "-dev")
         src = source
         build_dir = entry + ".build"
         shutil.rmtree(entry, ignore_errors=True)
@@ -391,7 +409,9 @@ def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = Non
                   "-DCMAKE_ASM_FLAGS=" + cflags, "-DCMAKE_INSTALL_PREFIX=" + os.path.join(build_dir, "rt")]
     cmd += list(BUILTINS_FLAGS)
     run(cmd, env=env)
-    run([tool("ninja"), "-C", rt_build, "-j", str(jobs), "install"], env=env)
+    # only the builtins: on LLVM main `install` also builds ubsan, lsan and
+    # stats, which need host C headers
+    run([tool("ninja"), "-C", rt_build, "-j", str(jobs), "install-builtins"], env=env)
     lib = os.path.join(entry, "lib")
     os.makedirs(lib)
     os.makedirs(os.path.join(entry, "include"))
@@ -408,7 +428,7 @@ def build(arch: str, cache: str, jobs: int, keep: bool, source: str | None = Non
     with open(os.path.join(entry, "VERSION"), "w", encoding="utf-8") as f:
         recipe = "development tree " + src if source is not None else "recipe " + recipe_hash(arch)
         patches = ", ".join(os.path.basename(p) for p in patch_files()) or "none"
-        f.write("LLVM-libc " + LLVM_VERSION + " (" + arch + ", full build, " + recipe + ")\npatches: " + patches + "\n")
+        f.write("LLVM-libc " + LLVM_LABEL + " (" + arch + ", full build, " + recipe + ")\npatches: " + patches + "\n")
     why = staticlink.check_dir(entry, arch)
     if why != "":
         sys.exit("llvm_libc_build: the install is incomplete: " + why)

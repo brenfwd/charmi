@@ -530,15 +530,13 @@ code paths.  std calls the C and POSIX interfaces first -- POSIX `stat` / `fstat
 `posix_spawnp`, `pthread_cond_*`, `clock_gettime` -- and a Linux extension only where it
 makes a descriptor close-on-exec atomically (`pipe2`, `accept4`, `SOCK_CLOEXEC`) or is
 the event loop's backend (epoll, `eventfd`); it makes no raw system call (decisions
-D-458).  The LLVM-libc that `tools/llvm_libc_build.py` builds carries the patch series
-`tools/llvm-libc-patches/` (decisions D-456, D-458; its README gives each patch's standard
-and upstream readiness), which adds what LLVM-libc 22.1.2 lacks: the socket calls
-(`accept4`, `connect`, `listen`, `shutdown`, `getsockopt`, `setsockopt`, `getsockname`,
-`getpeername`; `send`, `recv`, `sendto`, `recvfrom` on AArch64), `stat` on x86-64,
-`eventfd`, `clock_nanosleep`, the `pthread_cond_*` functions, `posix_spawnp` with
+D-458).  The LLVM-libc that `tools/llvm_libc_build.py` builds is a pinned commit of LLVM's
+main branch (decisions D-500) with the patch series `tools/llvm-libc-patches/` (D-456, D-458;
+its README gives each patch's standard and upstream readiness), which adds what main still
+lacks: `stat` on x86-64 (a configuration fix), `clock_nanosleep`, `posix_spawnp` with
 `posix_spawnattr_*` and POSIX.1-2024's `posix_spawn_file_actions_addchdir` (a failed
-`execve`, `chdir` or file action is an `Err` of the spawn), `sinh`, `cosh`, `tanh`, and
-`getaddrinfo` / `freeaddrinfo` / `gai_strerror`.  What differs between C libraries is
+`execve`, `chdir` or file action is an `Err` of the spawn), and `getaddrinfo` /
+`freeaddrinfo`.  What differs between C libraries is
 read from the target's C headers by the compiler, never written in std (D-457, D-458):
 `errno` is the function `<errno.h>` expands it to (`__llvm_libc_errno` here,
 `__errno_location` with glibc, `__error` on macOS); the `addchdir` file action is the
