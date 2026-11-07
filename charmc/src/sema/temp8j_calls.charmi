@@ -19,6 +19,7 @@ import sema.consts
 import sema.declare_fns
 import sema.expr
 import sema.core
+import sema.expr
 import sema.fnbody
 import sema.hir_util
 import sema.literals
@@ -556,13 +557,64 @@ pub fn is_pending_call(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) bool {
 /// an uncaptured name, a constant or nothing.
 pub const NameEntry = enum { Local(LocalId), Capture(u32), Uncaptured(u32), Const(u32), None }
 
-pub fn name_entry(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) NameEntry {
-    // TEMP(8h): only locals are scope entries yet (captures, uncaptured
-    // names and local constants wait for one `resolve.LocalScopes`)
-    match fnbody.local_of(ck, bc, name, hygiene) {
-        Some(l) => NameEntry.Local(l),
-        None => NameEntry.None,
+fn quoted_list(ck: &mut Checker, name: []u8) Abort!List(u8) {
+    var wb = List(u8).init(ck.alloc)
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
     }
+    match wb.extend_from_slice(name) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    match wb.push(96) {
+        Ok(_) => {},
+        Err(_) => {
+            wb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    Ok(wb)
+}
+
+pub fn name_entry(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) NameEntry {
+    // Locals and comptime entries (parameters, binds, constants) of one
+    // scope chain; captures and uncaptured names are not recorded yet.
+    let bytes = ck.ds.get_text(name)
+    let sym = match ck.ast.names.find(bytes) {
+        Some(x) => x,
+        None => return NameEntry.None,
+    }
+    var sc = bc.v.scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= ck.env_parents.len() {
+        let key = ((sc as u64) << 32) | (sym.i as u64)
+        match ck.scope_locals.get(&key) {
+            Some(l) => return NameEntry.Local(l),
+            None => {},
+        }
+        var i = ck.env_entries.len()
+        while i > 0 {
+            i = i -% 1
+            let en = match ck.env_entries.get(i) {
+                Some(x) => x,
+                None => break,
+            }
+            if en.scope == sc and en.hygiene == (hygiene as i64) and
+                mem.eql(u8, ck.ds.get_text(en.name), bytes) {
+                return NameEntry.Const(i.truncate(u32))
+            }
+        }
+        sc = state.env_parent(ck, sc)
+        guard = guard +% 1
+    }
+    NameEntry.None
 }
 
 /// TEMP(8k / 8q): `topic_ref`, `runtime_local`, `report_runtime_value`,
@@ -573,7 +625,8 @@ pub fn topic_ref(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, hygiene: u32)
     Err(Abort.CompileError)
 }
 pub fn runtime_local(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) bool {
-    false
+    let sym = ck.ast.names.find(ck.ds.get_text(name)) ?? return false
+    expr.runtime_local(ck, bc, sym.i)
 }
 pub fn report_runtime_value(
     ck: &mut Checker,
@@ -581,7 +634,19 @@ pub fn report_runtime_value(
     name: Text,
     decl: ?Span,
     sp: Span,
-) Abort!void { Ok({}) }
+) Abort!void {
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = expr.report_runtime_value(ck, bc, nb.as_slice(), decl, sp, ids.NONE)
+    nb.deinit()
+    r
+}
 pub fn local_ref_expr(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId, sp: Span) Abort!ExprId {
     let t = match ck.hir.local(l) {
         Some(lo) => lo.ty,
@@ -603,8 +668,35 @@ pub fn const_entry_expr(
     sp: Span,
     name: Text,
 ) Abort!ExprId {
-    stub.not_ported(ck, "temp8j_calls.const_entry_expr")?
-    Err(Abort.CompileError)
+    let en = *(ck.env_entries.get(c as usize) ?? return Err(Abort.Internal))
+    var nb = List(u8).init(ck.alloc)
+    match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => {},
+        Err(_) => {
+            nb.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    var r: Abort!ExprId = Err(Abort.Internal)
+    if en.runtime or en.cv.kind == state.CV_RUNTIME {
+        // A local of a type constructor's body without a compile-time value
+        // (D-146).
+        match quoted_list(ck, nb.as_slice()) {
+            Ok(wb) => {
+                let rr = expr.report_runtime_value(ck, bc, wb.as_slice(), Some(en.span), sp, ids.NONE)
+                wb.deinit()
+                r = match rr {
+                    Ok(_) => expr.err_expr(ck, sp),
+                    Err(e2) => Err(e2),
+                }
+            },
+            Err(e3) => { r = Err(e3) },
+        }
+    } else {
+        r = literals.const_to_expr(ck, bc, en.cv, sp, nb.as_slice())
+    }
+    nb.deinit()
+    r
 }
 // port-partial: sema.BodyChecker.check_name (`Self`, a primitive or soft built-in type as a value)
 pub fn name_type_value(
