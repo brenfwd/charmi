@@ -1,0 +1,708 @@
+// sema.interfaces: interface satisfaction (phase 8s item 1; a port of
+// charmi0/sema.py's `Checker` interface methods, spec 3.5, D-191..D-199).
+//
+// `satisfies` answers a run of `State.mismatches` in member-table order
+// (D-193), memoized per (interface, type, module) in insertion order.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import driver
+import ids.ModId
+import ids.TypeId
+import sema.stub8s
+import sema.stub8s.Mismatch
+import sema.stub8s.MismatchRun
+import sema.stub8s.PairKey
+import sema.stub8s.SatKey
+import sema.stub8s.SelfKind
+import sema.stub8s.State
+import sema.stub8s.oom
+import std.collections.List
+import std.mem
+import types
+import types.MemberKind
+import types.Ty
+
+/// Appends the type `t` as messages print it to the diagnostics pool.
+pub fn push_type(st: &mut State, t: TypeId) Abort!void {
+    var buf = List(u8).init(st.alloc)
+    errdefer buf.deinit()
+    types.write_type(&st.types, t, &mut buf)?
+    st.d().push(buf.as_slice())?
+    buf.deinit()
+    Ok({})
+}
+
+/// Appends a text of the types pool (a member's `text`, a name).
+fn push_ttext(st: &mut State, t: Text) Abort!void { st.push_types_text(t) }
+
+fn push_mtext(st: &mut State, m: u32) Abort!void {
+    let t = member_text(st, m)
+    st.push_types_text(t)
+}
+
+fn push_mname(st: &mut State, m: u32) Abort!void {
+    let t = member_name(st, m)
+    st.push_types_text(t)
+}
+
+fn member_kind(st: &State, m: u32) MemberKind {
+    match st.types.members.get(m as usize) {
+        Some(mb) => mb.kind,
+        None => MemberKind.Fn,
+    }
+}
+
+fn kind_eq(a: MemberKind, b: MemberKind) bool {
+    match (a, b) {
+        (MemberKind.Fn, MemberKind.Fn) => true,
+        (MemberKind.Const, MemberKind.Const) => true,
+        _ => false,
+    }
+}
+
+fn member_has_error(st: &State, m: u32) bool {
+    match st.types.members.get(m as usize) {
+        Some(mb) => mb.has_error,
+        None => true,
+    }
+}
+
+fn member_text(st: &State, m: u32) Text {
+    match st.types.members.get(m as usize) {
+        Some(mb) => mb.text,
+        None => diagnostics.EMPTY,
+    }
+}
+
+fn member_name(st: &State, m: u32) Text {
+    match st.types.members.get(m as usize) {
+        Some(mb) => mb.name,
+        None => diagnostics.EMPTY,
+    }
+}
+
+/// "method" or "constant" for a member of kind `k`.
+fn what_k(k: MemberKind) []u8 {
+    match k {
+        MemberKind.Fn => "method",
+        MemberKind.Const => "constant",
+    }
+}
+
+/// The member indices of interface `it` (copied: the walk may add types).
+fn members_of(st: &State, it: TypeId, out: &mut List(u32)) Abort!void {
+    let info = st.types.iface_of(it) ?? return Ok({})
+    oom(out.extend_from_slice(info.members.as_slice()))
+}
+
+fn iface_has_error(st: &State, it: TypeId) bool {
+    match st.types.iface_of(it) {
+        Some(info) => info.has_error,
+        None => true,
+    }
+}
+
+fn add_mismatch(
+    st: &mut State,
+    out: &mut List(Mismatch),
+    m: u32,
+    note: Text,
+    at: ?Span,
+) Abort!void {
+    oom(out.push(Mismatch { member: m, note: note, at: at }))
+}
+
+// port: sema.Checker.receiver_text
+/// The receiver as messages print it (`self: &mut Self`, `no \`self\`
+/// receiver`); `t` None prints `Self`.
+pub fn receiver_text(st: &mut State, kind: SelfKind, t: ?TypeId) Abort!void {
+    match kind {
+        SelfKind.Value => st.d().push("self: ")?,
+        SelfKind.Ref => st.d().push("self: &")?,
+        SelfKind.Mut => st.d().push("self: &mut ")?,
+        SelfKind.NoSelf => return st.d().push("no `self` receiver"),
+    }
+    match t {
+        Some(x) => push_type(st, x),
+        None => st.d().push("Self"),
+    }
+}
+
+// port: sema.Checker.interface_visible
+/// The current module can name `it` (D-086, D-104).
+pub fn interface_visible(st: &State, it: TypeId) bool {
+    let info = st.types.iface_of(it) ?? return true
+    let module = info.module ?? return true
+    if module == st.scope or info.exported {
+        return true
+    }
+    info.package_exported and stub8s.same_package(st, module, st.scope)
+}
+
+// port: sema.Checker.satisfies
+/// Why `t` does not satisfy `it` seen from module `ms` (None: the current
+/// one): one `Mismatch` per member in member-table order, empty when it
+/// does (spec 3.5, D-193).  Memoized per (interface, type, module); a
+/// cycle through the same question is satisfied.
+pub fn satisfies(st: &mut State, t: TypeId, it: TypeId, ms: ?ModId) Abort!MismatchRun {
+    let module = ms ?? st.scope
+    match st.types.iface_of(it) {
+        Some(info) => if not info.built { return Err(Abort.Internal) },
+        None => return Err(Abort.Internal),
+    }
+    let key = SatKey { iface: it, t: t, module: module }
+    match st.satisfy_memo.get(&key) {
+        Some(found) => {
+            st.bump_hits()
+            return Ok(found)
+        },
+        None => {},
+    }
+    let empty = MismatchRun { start: 0, len: 0 }
+    match st.memo().insert(key, empty) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    var out = List(Mismatch).init(st.alloc)
+    errdefer out.deinit()
+    let prev = stub8s.enter(st, module)
+    satisfies_into(st, t, it, &mut out)?
+    stub8s.leave(st, prev)
+    let start = u32.try_from(st.mismatches.len()) ?? return Err(Abort.Internal)
+    oom(st.mism().extend_from_slice(out.as_slice()))?
+    let n = u32.try_from(out.len()) ?? return Err(Abort.Internal)
+    out.deinit()
+    let run = MismatchRun { start: start, len: n }
+    match st.memo().insert(key, run) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    Ok(run)
+}
+
+fn satisfies_into(st: &mut State, t: TypeId, it: TypeId, out: &mut List(Mismatch)) Abort!void {
+    if iface_has_error(st, it) {
+        return Ok({})  // reported at the interface (no cascade)
+    }
+    match types.constraint_of(&st.types, t) {
+        Some(cons) => return opaque_satisfies(st, t, cons, it, out),
+        None => {},
+    }
+    var ms = List(u32).init(st.alloc)
+    errdefer ms.deinit()
+    members_of(st, it, &mut ms)?
+    if types.is_closed_param(&st.types, t) {
+        // `W.Item` has no members: it satisfies only an interface whose
+        // members all have defaults (D-199).
+        for m in ms.as_slice() {
+            if not member_has_error(st, m) and not st.types.has_default(m) {
+                let mk = st.d().mark()
+                st.d().push("`")?
+                push_type(st, t)?
+                st.d().push("` has no members, so no ")?
+                let wk = what_k(member_kind(st, m))
+                st.d().push(wk)?
+                st.d().push(" `")?
+                push_mtext(st, m)?
+                st.d().push("`")?
+                let note = st.d().since(mk)
+                add_mismatch(st, out, m, note, None)?
+            }
+        }
+    } else if is_open(st, t) {
+        // an unconstrained type parameter of the pre-check: each instance
+        // checks (D-195)
+    } else {
+        for m in ms.as_slice() {
+            if member_has_error(st, m) { continue }
+            match member_mismatch(st, t, it, m)? {
+                Some(mm) => oom(out.push(mm))?,
+                None => {},
+            }
+        }
+    }
+    ms.deinit()
+    Ok({})
+}
+
+fn is_open(st: &State, t: TypeId) bool {
+    match st.types.kind(t) {
+        Ty.Param(_) => true,
+        Ty.AnyFree => true,
+        _ => stub8s.is_err(st, t),
+    }
+}
+
+// port: sema.Checker.opaque_proves
+/// Every member of `want` (defaults included) is a member of `have` with
+/// an equal signature, so `p.satisfies(want)` is comptime-true in the
+/// definition check (D-198).
+pub fn opaque_proves(st: &mut State, p: TypeId, have: TypeId, want: TypeId) Abort!bool {
+    if have == want {
+        return Ok(true)
+    }
+    var ms = List(u32).init(st.alloc)
+    errdefer ms.deinit()
+    members_of(st, want, &mut ms)?
+    let r = opaque_proves_members(st, p, have, ms.as_slice())
+    ms.deinit()
+    r
+}
+
+fn opaque_proves_members(st: &mut State, p: TypeId, have: TypeId, ms: []u32) Abort!bool {
+    for m in ms {
+        if member_has_error(st, m) { continue }
+        let name = st.types.text(member_name(st, m))
+        let hm = st.types.member(have, name) ?? return Ok(false)
+        if not kind_eq(member_kind(st, hm), member_kind(st, m)) {
+            return Ok(false)
+        }
+        if not st.types.has_default(m) and st.types.has_default(hm) {
+            return Ok(false)  // a type may rely on `have`'s default and lack it (D-199)
+        }
+        if not same_sig(st, m, hm, p)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// `member_sig(a, p, True)` and `member_sig(b, ...)` both evaluate and are
+/// the same (charmi0's `sa is not None and sb is not None and sa.same_as(sb)`).
+fn same_sig(st: &mut State, a: u32, b: u32, p: TypeId) Abort!bool {
+    let sa = stub8s.member_sig(st, a, p, true)? ?? return Ok(false)
+    errdefer sa.deinit()
+    let r = match stub8s.member_sig(st, b, p, true)? {
+        Some(sb) => {
+            let same = stub8s.sig_same(&sa, &sb)
+            sb.deinit()
+            same
+        },
+        None => false,
+    }
+    sa.deinit()
+    Ok(r)
+}
+
+/// Both signatures evaluate and differ (`opaque_satisfies`'s test).
+fn sigs_differ(st: &mut State, a: u32, b: u32, p: TypeId) Abort!bool {
+    let sa = stub8s.member_sig(st, a, p, true)? ?? return Ok(false)
+    errdefer sa.deinit()
+    let r = match stub8s.member_sig(st, b, p, true)? {
+        Some(sb) => {
+            let same = stub8s.sig_same(&sa, &sb)
+            sb.deinit()
+            not same
+        },
+        None => false,
+    }
+    sa.deinit()
+    Ok(r)
+}
+
+// port: sema.Checker.opaque_satisfies
+/// An opaque `p: have` satisfies `want` when every member of `want`
+/// without a default is a member of `have` with an equal signature; a
+/// defaulted member `have` lacks is checked again in each instance (D-195).
+pub fn opaque_satisfies(
+    st: &mut State,
+    p: TypeId,
+    have: TypeId,
+    want: TypeId,
+    out: &mut List(Mismatch),
+) Abort!void {
+    if have == want {
+        return Ok({})
+    }
+    var ms = List(u32).init(st.alloc)
+    errdefer ms.deinit()
+    members_of(st, want, &mut ms)?
+    for m in ms.as_slice() {
+        if member_has_error(st, m) { continue }
+        let name = st.types.text(member_name(st, m))
+        let found = st.types.member(have, name)
+        let hm = match found {
+            Some(x) => x,
+            None => {
+                if st.types.has_default(m) { continue }
+                let mk = st.d().mark()
+                st.d().push("`")?
+                push_type(st, have)?
+                st.d().push("` has no ")?
+                let wk = what_k(member_kind(st, m))
+                st.d().push(wk)?
+                st.d().push(" `")?
+                push_mtext(st, m)?
+                st.d().push("`")?
+                let note = st.d().since(mk)
+                add_mismatch(st, out, m, note, None)?
+                continue
+            },
+        }
+        if not kind_eq(member_kind(st, hm), member_kind(st, m)) {
+            let mk = st.d().mark()
+            st.d().push("`")?
+            push_mname(st, m)?
+            st.d().push("` is a ")?
+            let wk = what_k(member_kind(st, hm))
+            st.d().push(wk)?
+            st.d().push(" of `")?
+            push_type(st, have)?
+            st.d().push("`, `")?
+            push_type(st, want)?
+            st.d().push("` requires `")?
+            push_mtext(st, m)?
+            st.d().push("`")?
+            let note = st.d().since(mk)
+            let at = stub8s.member_name_span(st, hm)
+            add_mismatch(st, out, m, note, at)?
+            continue
+        }
+        if sigs_differ(st, m, hm, p)? {
+            let mk = st.d().mark()
+            st.d().push("`")?
+            push_type(st, have)?
+            st.d().push("` declares `")?
+            push_mtext(st, hm)?
+            st.d().push("`, `")?
+            push_type(st, want)?
+            st.d().push("` requires `")?
+            push_mtext(st, m)?
+            st.d().push("`")?
+            let note = st.d().since(mk)
+            let at = stub8s.member_name_span(st, hm)
+            add_mismatch(st, out, m, note, at)?
+        }
+    }
+    ms.deinit()
+    Ok({})
+}
+
+/// The associated symbol `name` of struct or enum `t` (`t.assoc.get`).
+fn assoc_sym(st: &State, t: TypeId, name: []u8) ?u32 {
+    let list = match st.types.kind(t) {
+        Ty.Struct(_) => match st.types.struct_of(t) {
+            Some(s) => s.assoc.as_slice(),
+            None => return None,
+        },
+        Ty.Enum(_) => match st.types.enum_of(t) {
+            Some(e) => e.assoc.as_slice(),
+            None => return None,
+        },
+        _ => return None,
+    }
+    for a in list {
+        if mem.eql(u8, st.types.text(a.name), name) {
+            return Some(a.sym)
+        }
+    }
+    None
+}
+
+// port-partial: sema.Checker.member_mismatch (the constant and method
+// signature comparisons need 8i's `eval_const` / `ensure_declared` and 8h's
+// HIR; they stop with I002 until those land)
+/// Whether `t` has the member `m` of `it` (D-193): an associated fn or
+/// const of that name, visible from the current module, with an equal
+/// signature after replacing `Self` by `t`; a member with a default may be
+/// absent.
+pub fn member_mismatch(st: &mut State, t: TypeId, it: TypeId, m: u32) Abort!?Mismatch {
+    let name_t = member_name(st, m)
+    let found = assoc_sym(st, t, st.types.text(name_t))
+    let asym = match found {
+        Some(s) => s,
+        None => {
+            if st.types.has_default(m) {
+                return Ok(None)
+            }
+            let mk = st.d().mark()
+            st.d().push("missing ")?
+            let wk = what_k(member_kind(st, m))
+            st.d().push(wk)?
+            st.d().push(" `")?
+            push_mtext(st, m)?
+            st.d().push("`")?
+            return Ok(Some(Mismatch { member: m, note: st.d().since(mk), at: None }))
+        },
+    }
+    let at = stub8s.sym_name_span(st, asym)
+    if not stub8s.visible(st, asym)? {
+        let where_: []u8 = if stub8s.sym_pub_package(st, asym) {
+            "its package"
+        } else {
+            "its module"
+        }
+        let mk = st.d().mark()
+        st.d().push("`")?
+        push_type(st, t)?
+        st.d().push(".")?
+        push_ttext(st, name_t)?
+        st.d().push("` is private to ")?
+        st.d().push(where_)?
+        st.d().push(", so it cannot satisfy `")?
+        push_mtext(st, m)?
+        st.d().push("` here")?
+        return Ok(Some(Mismatch { member: m, note: st.d().since(mk), at: at }))
+    }
+    let want = match stub8s.member_sig(st, m, t, true)? {
+        Some(w) => w,
+        None => {
+            let mk = st.d().mark()
+            st.d().push("`")?
+            push_mtext(st, m)?
+            st.d().push("` cannot be evaluated for `")?
+            push_type(st, t)?
+            st.d().push("`")?
+            return Ok(Some(Mismatch { member: m, note: st.d().since(mk), at: at }))
+        },
+    }
+    want.deinit()
+    match member_kind(st, m) {
+        MemberKind.Const => {
+            if not stub8s.sym_is_const(st, asym) {
+                let mk = st.d().mark()
+                st.d().push("`")?
+                push_type(st, t)?
+                st.d().push(".")?
+                push_ttext(st, name_t)?
+                st.d().push("` is a function, `")?
+                push_type(st, it)?
+                st.d().push("` requires `")?
+                push_mtext(st, m)?
+                st.d().push("`")?
+                return Ok(Some(Mismatch { member: m, note: st.d().since(mk), at: at }))
+            }
+            driver.not_ported(st.d(), "sema.Checker.eval_const")?
+            Ok(None)
+        },
+        MemberKind.Fn => {
+            if not stub8s.sym_is_fn(st, asym) {
+                let mk = st.d().mark()
+                st.d().push("`")?
+                push_type(st, t)?
+                st.d().push(".")?
+                push_ttext(st, name_t)?
+                st.d().push("` is a constant, `")?
+                push_type(st, it)?
+                st.d().push("` requires the method `")?
+                push_mtext(st, m)?
+                st.d().push("`")?
+                return Ok(Some(Mismatch { member: m, note: st.d().since(mk), at: at }))
+            }
+            driver.not_ported(st.d(), "sema.Checker.ensure_declared")?
+            Ok(None)
+        },
+    }
+}
+
+// port: sema.Checker.require_satisfies
+/// C005 at `span` when `t` does not satisfy `it` (D-193); an interface
+/// whose definition reported an error satisfies nothing, silently.
+pub fn require_satisfies(st: &mut State, t: TypeId, it: TypeId, span: Span, what: []u8) Abort!bool {
+    if iface_has_error(st, it) or stub8s.unbuilt_interface(st, it, span)? {
+        return Ok(false)
+    }
+    satisfies_first(st, t)?
+    let nominal = match st.types.kind(t) {
+        Ty.Struct(_) => true,
+        Ty.Enum(_) => true,
+        _ => false,
+    }
+    if nominal and st.declared_failed.contains(&PairKey { a: t, b: it }) {
+        // Its own `@satisfies` reported it: the use still fails (D-294).
+        let run = satisfies(st, t, it, None)?
+        return Ok(run.len == 0)
+    }
+    let run = satisfies(st, t, it, None)?
+    if run.len == 0 {
+        return Ok(true)
+    }
+    let mk = st.d().mark()
+    st.d().push(what)?
+    st.d().push(" must satisfy `")?
+    push_type(st, it)?
+    st.d().push("`")?
+    let label = st.d().since(mk)
+    let none: [0]Label = []
+    report_unsatisfied(st, t, it, run, span, label, &none)?
+    Ok(false)
+}
+
+// port: sema.Checker.report_unsatisfied
+/// C005 at `span`: one note per member, secondary labels at the interface
+/// member and the type's member or declaration (D-193).
+pub fn report_unsatisfied(
+    st: &mut State,
+    t: TypeId,
+    it: TypeId,
+    run: MismatchRun,
+    span: Span,
+    label: Text,
+    extra: []Label,
+) Abort!void {
+    var notes = List(Text).init(st.alloc)
+    errdefer notes.deinit()
+    var secondary = List(Label).init(st.alloc)
+    errdefer secondary.deinit()
+    oom(secondary.extend_from_slice(extra))?
+    let required = st.d().text("required here")?
+    let declared = st.d().text("declared here")?
+    var any_at = false
+    var i: u32 = 0
+    while i < run.len {
+        let mm = match st.mismatches.get((run.start +% i) as usize) {
+            Some(x) => *x,
+            None => return Err(Abort.Internal),
+        }
+        oom(notes.push(mm.note))?
+        match stub8s.member_name_span(st, mm.member) {
+            Some(s) => oom(secondary.push(Label { span: s, message: required }))?,
+            None => {},
+        }
+        match mm.at {
+            Some(a) => {
+                any_at = true
+                oom(secondary.push(Label { span: a, message: declared }))?
+            },
+            None => {},
+        }
+        i = i +% 1
+    }
+    match stub8s.type_span(st, t) {
+        Some(ts) => if not any_at {
+            let mk = st.d().mark()
+            st.d().push("`")?
+            push_type(st, t)?
+            st.d().push("` declared here")?
+            let msg = st.d().since(mk)
+            oom(secondary.push(Label { span: ts, message: msg }))?
+        },
+        None => {},
+    }
+    // a definition check's own error (D-195), never a pre-check artefact
+    let real = types.constraint_of(&st.types, t).is_some()
+    var saved: u32 = 0
+    if real {
+        saved = begin_real(st)
+    }
+    let mk = st.d().mark()
+    st.d().push("`")?
+    push_type(st, t)?
+    st.d().push("` does not satisfy the interface `")?
+    push_type(st, it)?
+    st.d().push("` (")?
+    st.d().push_u64(run.len as u64)?
+    st.d().push(if run.len == 1 { " member" } else { " members" })?
+    st.d().push(" missing or different)")?
+    let message = st.d().since(mk)
+    let hk = st.d().mark()
+    st.d().push("give `")?
+    push_type(st, t)?
+    st.d().push("` the members `")?
+    push_type(st, it)?
+    st.d().push("` requires, with `Self` replaced by `")?
+    push_type(st, t)?
+    st.d().push("` (spec 3.5 \"Satisfaction\")")?
+    let help = st.d().since(hk)
+    let _ = st
+        .d()
+        .error_full(
+            "C005",
+            message,
+            Some(span),
+            label,
+            secondary.as_slice(),
+            notes.as_slice(),
+            Some(help),
+        )?
+    if real {
+        end_real(st, saved)
+    }
+    notes.deinit()
+    secondary.deinit()
+    Ok({})
+}
+
+// port: sema.Checker.report_c006
+/// C006 (spec 3.5, 6.2; D-196): a constrained generic body uses something
+/// its interface does not declare.  Reported for real, once per span.
+pub fn report_c006(
+    st: &mut State,
+    message: Text,
+    span: Span,
+    it: ?TypeId,
+    help: ?Text,
+    label: ?Text,
+) Abort!void {
+    let lab = match label {
+        Some(l) => l,
+        None => {
+            let mk = st.d().mark()
+            st.d().push("not a member of `")?
+            match it {
+                Some(x) => push_type(st, x)?,
+                None => st.d().push("None")?,
+            }
+            st.d().push("`")?
+            st.d().since(mk)
+        },
+    }
+    let saved = begin_real(st)
+    stub8s.report_once(st, "C006", message, span, lab, help)?
+    end_real(st, saved)
+    Ok({})
+}
+
+// port-partial: sema.Checker.satisfies_first (8s item 5: the queue walk
+// waits for `check_declared_satisfies`, which needs 8i's evaluator)
+/// The pending `@satisfies` checks of `t`, before a use asks whether it
+/// satisfies an interface, so the attribute reports first.
+pub fn satisfies_first(st: &mut State, t: TypeId) Abort!void {
+    match st.types.kind(t) {
+        Ty.Struct(_) => {},
+        Ty.Enum(_) => {},
+        _ => return Ok({}),
+    }
+    if not st.satisfies_pending.contains(&t) {
+        return Ok({})
+    }
+    let _ = st.pending().remove(&t)
+    driver.not_ported(st.d(), "sema.Checker.check_declared_satisfies")
+}
+
+// port: sema.Checker.begin_precheck
+/// What is reported from now on belongs to the generic pre-check (D-148).
+pub fn begin_precheck(st: &mut State) void {
+    let n = st.prechecking +% 1
+    st.set_prechecking(n)
+    let dd = st.ds.precheck_depth +% 1
+    st.d().set_precheck_depth(dd)
+}
+
+// port: sema.Checker.end_precheck
+pub fn end_precheck(st: &mut State) void {
+    let n = st.prechecking -% 1
+    st.set_prechecking(n)
+    let dd = st.ds.precheck_depth -% 1
+    st.d().set_precheck_depth(dd)
+}
+
+// port: sema.Checker.begin_real
+/// Real work the pre-check causes reports as anywhere else (D-148);
+/// returns what `end_real` restores.
+pub fn begin_real(st: &mut State) u32 {
+    let saved = st.prechecking
+    st.set_prechecking(0)
+    st.d().set_precheck_depth(0)
+    saved
+}
+
+// port: sema.Checker.end_real
+pub fn end_real(st: &mut State, saved: u32) void {
+    st.set_prechecking(saved)
+    st.d().set_precheck_depth(saved)
+}
