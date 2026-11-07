@@ -18,6 +18,8 @@ import sema.body.BodyChecker
 import sema.body.ScopeId
 import sema.expr
 import sema.expr.NO_LABELS
+import sema.macro_callee
+import sema.macro_check
 import sema.state
 import sema.state.Checker
 import sema.state.oom
@@ -706,14 +708,26 @@ fn module_items(ck: &Checker, m: ModId) ?ast.Range {
 /// with a macro item stops at I002, one without has nothing to do.
 pub fn expand_module_macros(ck: &mut Checker, ms: ModId) Abort!void { expand_macro_items(ck, ms) }
 
-// port-partial: sema.Checker.expand_macro_items (8h in progress: expand_item / define_generated are 8r's)
-/// The module-level macro calls of `ms`, in source order (D-183).
+// port: sema.Checker.expand_macro_items
+/// The module-level macro calls of `ms`, in source order (D-183): each
+/// expands to zero or more items, inserted after it and defined in the
+/// module (N002 on a clash), so a later call sees them and an earlier one
+/// does not; a generated macro call is expanded in its turn.
 pub fn expand_macro_items(ck: &mut Checker, ms: ModId) Abort!void {
-    let items = module_items(ck, ms) ?? return Ok({})
     let prev = state.enter(ck, ms)
     ck.v().macro_item_failed = false
+    let r = expand_macro_items_in(ck, ms)
+    state.leave(ck, prev)
+    r
+}
+
+fn expand_macro_items_in(ck: &mut Checker, ms: ModId) Abort!void {
+    var gen = List(ast.NodeId).init(ck.alloc)
+    errdefer gen.deinit()
     var i: u32 = 0
-    while i < items.len {
+    loop {
+        let items = module_items(ck, ms) ?? break
+        if i >= items.len { break }
         let item = *(ck.ast.list(items).get(i as usize) ?? break)
         let is_macro = match ck.ast.get(item) {
             Some(n) => match n.kind {
@@ -723,26 +737,82 @@ pub fn expand_macro_items(ck: &mut Checker, ms: ModId) Abort!void {
             None => false,
         }
         if is_macro {
-            let r = expand_item(ck, item, ms)
-            match r {
-                Ok(_) => {},
-                Err(e) => {
-                    state.leave(ck, prev)
-                    return Err(e)
+            gen.clear()
+            expand_item(ck, item, ms, &mut gen)?
+            if gen.len() > 0 {
+                insert_items(ck, ms, i +% 1, gen.as_slice())?
+                for g in gen.as_slice() { macro_check.define_generated(ck, ms, g)? }
+            }
+            // `item.expanded = gen`
+            let m = ck.ast.begin()
+            for g in gen.as_slice() { ck.ast().push_id(g)? }
+            let r = ck.ast().finish(m)?
+            match ck.ast().get_mut(item) {
+                Some(n) => match &mut n.kind {
+                    Kind.MacroItem(mi) => { mi.expanded = r },
+                    _ => {},
                 },
+                None => {},
             }
         }
         i = i +% 1
     }
-    state.leave(ck, prev)
+    gen.deinit()
     Ok({})
 }
 
-// port-partial: sema.Checker.expand_item (8h: code_callee / expand_call / unknown_callee / struct_macro_call are 8r's)
-/// The items a module-level macro call generates (D-183); S008 for an
-/// expression that is no macro call.
-pub fn expand_item(ck: &mut Checker, item: ast.NodeId, ms: ModId) Abort!void {
-    let _ = ms
+/// The module node of `ms` gets `xs` inserted into its items at `at`.
+fn insert_items(ck: &mut Checker, ms: ModId, at: u32, xs: []ast.NodeId) Abort!void {
+    let mnode = (ck.res.module(ms) ?? return Err(Abort.Internal)).module
+    let items = module_items(ck, ms) ?? return Err(Abort.Internal)
+    var all = List(ast.NodeId).init(ck.alloc)
+    errdefer all.deinit()
+    var k: u32 = 0
+    for x in ck.ast.list(items) {
+        if k == at { for g in xs { oom(all.push(g))? } }
+        oom(all.push(x))?
+        k = k +% 1
+    }
+    if at >= items.len { for g in xs { oom(all.push(g))? } }
+    let m = ck.ast.begin()
+    for x in all.as_slice() { ck.ast().push_id(x)? }
+    let r = ck.ast().finish(m)?
+    all.deinit()
+    set_module_items(ck, mnode, r, None)
+}
+
+/// Replaces the items (and, when Some, the attributes) of the module node.
+fn set_module_items(
+    ck: &mut Checker,
+    mnode: ast.NodeId,
+    items: ast.Range,
+    attrs: ?ast.Range,
+) Abort!void {
+    match ck.ast().get_mut(mnode) {
+        Some(n) => match &mut n.kind {
+            Kind.Module(md) => {
+                md.items = items
+                match attrs {
+                    Some(a) => { md.attrs = a },
+                    None => {},
+                }
+                Ok({})
+            },
+            _ => Err(Abort.Internal),
+        },
+        None => Err(Abort.Internal),
+    }
+}
+
+// port: sema.Checker.expand_item
+/// The items a module-level macro call generates (D-183), into `out`; S008
+/// for an expression that is no macro call.
+pub fn expand_item(
+    ck: &mut Checker,
+    item: ast.NodeId,
+    ms: ModId,
+    out: &mut List(ast.NodeId),
+) Abort!void {
     let e = match ck.ast.get(item) {
         Some(n) => match n.kind {
             Kind.MacroItem(mi) => mi.expr,
@@ -750,15 +820,52 @@ pub fn expand_item(ck: &mut Checker, item: ast.NodeId, ms: ModId) Abort!void {
         },
         None => return Err(Abort.Internal),
     }
-    let is_call = match ck.ast.get(e) {
+    var bc = BodyChecker.init(ck.alloc, ids.NONE, ids.NONE, ids.NONE, 0)
+    let r = expand_item_in(ck, &mut bc, e, ms, out)
+    bc.deinit()
+    r
+}
+
+fn expand_item_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    ms: ModId,
+    out: &mut List(ast.NodeId),
+) Abort!void {
+    let is_struct = match ck.ast.get(e) {
         Some(n) => match n.kind {
             Kind.StructLit(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let is_call = match ck.ast.get(e) {
+        Some(n) => match n.kind {
             Kind.Call(_) => true,
             _ => false,
         },
         None => false,
     }
-    if not is_call {
+    var call: ?ast.NodeId = None
+    if is_struct {
+        call = macro_callee.struct_macro_call(ck, bc, e, None, ids.NONE)?
+    } else if is_call {
+        call = Some(e)
+    }
+    var sym = ids.NONE
+    match call {
+        Some(c) => {
+            sym = macro_callee.code_callee(ck, bc, c, None, ids.NONE)?
+            if sym == ids.NONE and macro_check.unknown_callee(ck, c)? { return Ok({}) }  // N001 (reported)
+        },
+        None => {},
+    }
+    let c = match call {
+        Some(c) => c,
+        None => ids_none_node(),
+    }
+    if call.is_none() or sym == ids.NONE {
         let sp = expr.node_span(ck, e)
         let msg = txt(ck, "only macro calls may appear as expressions at module level")?
         let label = txt(ck, "not a call of a macro")?
@@ -777,8 +884,81 @@ pub fn expand_item(ck: &mut Checker, item: ast.NodeId, ms: ModId) Abort!void {
             Some(help),
         )
     }
-    not_ported(ck, "sema.Checker.code_callee")
+    let node = macro_check.expand_call(ck, c, sym, "Items", ids.NONE, ids.NONE)?
+    let md = match node {
+        Some(nd) => match ck.ast.get(nd) {
+            Some(x) => match x.kind {
+                Kind.Module(md) => Some(md),
+                _ => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+    let md = match md {
+        Some(m) => m,
+        None => {
+            ck.v().macro_item_failed = true  // later unknown callees: no cascade
+            return Ok({})
+        },
+    }
+    if md.attrs.len > 0 {
+        // `ms.module.attrs.append(a)` for each generated attribute
+        let mnode = (ck.res.module(ms) ?? return Err(Abort.Internal)).module
+        let old = match ck.ast.get(mnode) {
+            Some(x) => match x.kind {
+                Kind.Module(om) => om,
+                _ => return Err(Abort.Internal),
+            },
+            None => return Err(Abort.Internal),
+        }
+        var all = List(ast.NodeId).init(ck.alloc)
+        errdefer all.deinit()
+        for a in ck.ast.list(old.attrs) { oom(all.push(a))? }
+        for a in ck.ast.list(md.attrs) { oom(all.push(a))? }
+        let m = ck.ast.begin()
+        for a in all.as_slice() { ck.ast().push_id(a)? }
+        let r = ck.ast().finish(m)?
+        all.deinit()
+        set_module_items(ck, mnode, old.items, Some(r))?
+    }
+    var gen_items = List(ast.NodeId).init(ck.alloc)
+    errdefer gen_items.deinit()
+    for it in ck.ast.list(md.items) { oom(gen_items.push(it))? }
+    for it in gen_items.as_slice() {
+        let (is_import, sp) = match ck.ast.get(it) {
+            Some(x) => match x.kind {
+                Kind.ImportDecl(_) => (true, x.span),
+                _ => (false, x.span),
+            },
+            None => (false, expr.node_span(ck, it)),
+        }
+        if is_import {
+            let msg = txt(ck, "a macro cannot generate an `import`")?
+            let label = txt(ck, "generated here")?
+            let help = txt(
+                ck,
+                "imports are resolved before macros run: write the `import` in the module that calls the macro (decisions D-183)",
+            )?
+            state.error_full(
+                ck,
+                "T015",
+                msg,
+                Some(sp),
+                label,
+                &NO_LABELS,
+                &expr.NO_NOTES,
+                Some(help),
+            )?
+            continue
+        }
+        oom(out.push(it))?
+    }
+    gen_items.deinit()
+    Ok({})
 }
+
+fn ids_none_node() ast.NodeId { ast.NodeId { i: ids.NONE } }
 
 // port-partial: sema.Checker.bind_pending_imports (8h in progress)
 /// Single-item imports of items macros generate (D-183): `pending` is set
