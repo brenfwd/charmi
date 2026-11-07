@@ -1,0 +1,379 @@
+// ct.value: the comptime value model (charmi0/comptime.py "Values", spec 6.1;
+// phases 8m / 8o / 8p).
+//
+// charmi0's values are Python ints / floats / bools plus `Value` objects;
+// here a `Value` is one plain-data enum and the mutable parts (an
+// aggregate's elements, an enum's payload, a vector's lanes) live in the
+// `Values` arena of one top-level evaluation, addressed by u32 ids
+// (charmc/CONVENTIONS.md).  Integers are 8c's `bigint.Int` (exact, as
+// Python's); a cell that charmi0 holds as None (an uninitialized heap cell)
+// is `Value.Uninit`.  A path (charmi0's tuple of steps, `PAYLOAD` = -1) is a
+// run of `Values.steps`.
+//
+// The handle values `VRef` / `VSlice` / `VPtr` / `VFn` / `VType` and
+// `MemObject` / `Memory` are 8m's rows; until 8m lands they are defined here
+// (TEMP(8p)) with the fields charmi0 gives them.
+
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+
+import diagnostics.Abort
+import diagnostics.Text
+import diagnostics.EMPTY
+import hir.FnId
+import hir.Opaque
+import ids.NONE
+import ids.TypeId
+import support.bigint.Int
+import support.bigint.Ints
+
+/// An aggregate of the arena (`VAgg`).
+pub const AggId = u32
+/// An enum value of the arena (`VEnum`).
+pub const EnumId = u32
+/// A vector value of the arena (`VVector`).
+pub const VecId = u32
+/// A memory object (`MemObject`) of the evaluation.
+pub const ObjId = u32
+
+// from: comptime.PAYLOAD
+/// The path step into an enum's payload.
+pub const PAYLOAD: i64 = -1
+
+/// A path: `len` steps from `Values.steps[start]` (charmi0's tuple).
+pub const Path = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The empty path `()`.
+pub const ROOT: Path = Path { start: 0, len: 0 }
+
+// TEMP(8p): 8m's comptime.VRef.
+/// `&T` / `&mut T`: the place at `path` in `obj`.
+pub const VRef = struct {
+    pub obj: ObjId,
+    pub path: Path,
+    pub mut_: bool,
+}
+
+// TEMP(8p): 8m's comptime.VSlice.
+/// `[]T`: elements `start .. start + length` of the array at `path` in `obj`.
+pub const VSlice = struct {
+    pub obj: ObjId,
+    pub path: Path,
+    pub start: i64,
+    pub length: i64,
+}
+
+// TEMP(8p): 8m's comptime.VPtr.
+/// A raw pointer: element `index` of the array at `path` in `obj`
+/// (`single`: the place itself); `obj` NONE is `null`.
+pub const VPtr = struct {
+    pub obj: ObjId,
+    pub path: Path,
+    pub index: i64,
+    pub single: bool,
+}
+
+// port-partial: comptime.Value (8p in progress: done when PORTED.md lists 8p)
+// port-partial: comptime.VoidValue (8p in progress: done when PORTED.md lists 8p)
+/// A comptime value (charmi0's Python scalars and `Value` subclasses).
+pub const Value = enum {
+    /// charmi0's None in a cell: not written yet (or "no value").
+    Uninit,
+    /// `VOID` (`VoidValue`; its repr is `{}`).
+    Void,
+    Int(Int),
+    Float(f64),
+    Bool(bool),
+    Agg(AggId),
+    Enum(EnumId),
+    Vector(VecId),
+    /// `VFn` (8m): the `hir.HFunction`.
+    Fn(FnId),
+    /// `VType` (8m).
+    Type(TypeId),
+    Ref(VRef),
+    Slice(VSlice),
+    Ptr(VPtr),
+    /// A code value or span of macros.py (8r): `MTokens`, `MTok`, `MGroup`,
+    /// `MAst`, `Span`.
+    Code(Opaque),
+}
+
+/// `NULL_PTR`.
+pub const NULL_PTR: Value = Value.Ptr(VPtr { obj: NONE, path: ROOT, index: 0, single: true })
+
+// port-partial: comptime.VAgg (8p in progress: done when PORTED.md lists 8p)
+/// A struct, tuple or array value: elements `start .. start + len` of
+/// `Values.cells`.
+pub const VAgg = struct {
+    pub ty: TypeId,
+    pub start: u32,
+    pub len: u32,
+}
+
+// port-partial: comptime.VEnum (8p in progress: done when PORTED.md lists 8p)
+/// Variant `variant` of the enum `ty` with its payload (`Uninit`: a unit
+/// variant, charmi0's None).
+pub const VEnum = struct {
+    pub ty: TypeId,
+    pub variant: i64,
+    pub payload: Value,
+}
+
+// port-partial: comptime.VVector (8p in progress: done when PORTED.md lists 8p)
+/// A `Vector(N, T)` value: lanes `start .. start + len` of `Values.cells`
+/// (immutable once made).
+pub const VVector = struct {
+    pub ty: TypeId,
+    pub start: u32,
+    pub len: u32,
+}
+
+/// `MemObject.kind`.
+pub const KIND_FRAME: u8 = 0
+pub const KIND_STATIC: u8 = 1
+pub const KIND_HEAP: u8 = 2
+
+// TEMP(8p): 8m's comptime.MemObject.
+/// A block of comptime memory: `data` (a string literal's bytes, NONE
+/// start: none) is a run of `Values.bytes`.
+pub const MemObject = struct {
+    pub kind: u8,
+    pub ty: TypeId,
+    pub value: Value,
+    pub has_data: bool,
+    pub data_start: u32,
+    pub data_len: u32,
+    pub alive: bool,
+    pub freed: bool,
+    pub name: Text,
+    pub cells: i64,
+}
+
+/// The arena of one top-level evaluation's values and objects.
+pub const Values = linear struct {
+    pub ints: Ints,
+    pub cells: List(Value),
+    pub aggs: List(VAgg),
+    pub enums: List(VEnum),
+    pub vectors: List(VVector),
+    pub steps: List(i64),
+    pub objects: List(MemObject),
+    pub bytes: List(u8),
+
+    pub fn init(alloc: Allocator) Values {
+        Values {
+            ints: Ints.init(alloc),
+            cells: List(Value).init(alloc),
+            aggs: List(VAgg).init(alloc),
+            enums: List(VEnum).init(alloc),
+            vectors: List(VVector).init(alloc),
+            steps: List(i64).init(alloc),
+            objects: List(MemObject).init(alloc),
+            bytes: List(u8).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Values { ints, cells, aggs, enums, vectors, steps, objects, bytes } = self
+        ints.deinit()
+        cells.deinit()
+        aggs.deinit()
+        enums.deinit()
+        vectors.deinit()
+        steps.deinit()
+        objects.deinit()
+        bytes.deinit()
+    }
+
+    // port-partial: comptime.VAgg.__init__ (8p in progress: done when PORTED.md lists 8p)
+    /// A new aggregate of `ty` with `elems`.
+    pub fn agg(self: &mut Self, ty: TypeId, elems: []Value) Abort!Value {
+        let start = u32.try_from(self.cells.len()) ?? return Err(Abort.Internal)
+        for v in elems { oom(self.cells.push(v))? }
+        let n = u32.try_from(elems.len) ?? return Err(Abort.Internal)
+        let id = u32.try_from(self.aggs.len()) ?? return Err(Abort.Internal)
+        oom(self.aggs.push(VAgg { ty: ty, start: start, len: n }))?
+        Ok(Value.Agg(id))
+    }
+
+    /// A new aggregate of `ty` with `n` cells of `fill`.
+    pub fn agg_fill(self: &mut Self, ty: TypeId, n: u32, fill: Value) Abort!Value {
+        let start = u32.try_from(self.cells.len()) ?? return Err(Abort.Internal)
+        var i: u32 = 0
+        while i < n {
+            oom(self.cells.push(fill))?
+            i = i +% 1
+        }
+        let id = u32.try_from(self.aggs.len()) ?? return Err(Abort.Internal)
+        oom(self.aggs.push(VAgg { ty: ty, start: start, len: n }))?
+        Ok(Value.Agg(id))
+    }
+
+    // port-partial: comptime.VEnum.__init__ (8p in progress: done when PORTED.md lists 8p)
+    pub fn enum_(self: &mut Self, ty: TypeId, variant: i64, payload: Value) Abort!Value {
+        let id = u32.try_from(self.enums.len()) ?? return Err(Abort.Internal)
+        oom(self.enums.push(VEnum { ty: ty, variant: variant, payload: payload }))?
+        Ok(Value.Enum(id))
+    }
+
+    // port-partial: comptime.VVector.__init__ (8p in progress: done when PORTED.md lists 8p)
+    pub fn vector(self: &mut Self, ty: TypeId, lanes: []Value) Abort!Value {
+        let start = u32.try_from(self.cells.len()) ?? return Err(Abort.Internal)
+        for v in lanes { oom(self.cells.push(v))? }
+        let n = u32.try_from(lanes.len) ?? return Err(Abort.Internal)
+        let id = u32.try_from(self.vectors.len()) ?? return Err(Abort.Internal)
+        oom(self.vectors.push(VVector { ty: ty, start: start, len: n }))?
+        Ok(Value.Vector(id))
+    }
+
+    /// The record of aggregate `a`.
+    pub fn agg_of(self: &Self, a: AggId) VAgg {
+        *(self.aggs.get(a as usize) ?? return VAgg { ty: 0, start: 0, len: 0 })
+    }
+
+    /// Element `i` of aggregate `a` (`Uninit` out of range).
+    pub fn elem(self: &Self, a: AggId, i: i64) Value {
+        let r = self.agg_of(a)
+        let k = u32.try_from(i) ?? return Value.Uninit
+        if k >= r.len { return Value.Uninit }
+        *(self.cells.get((r.start +% k) as usize) ?? return Value.Uninit)
+    }
+
+    /// Sets element `i` of aggregate `a`.
+    pub fn set_elem(self: &mut Self, a: AggId, i: i64, v: Value) void {
+        let r = self.agg_of(a)
+        let k = u32.try_from(i) ?? return
+        if k >= r.len { return }
+        match self.cells.get_mut((r.start +% k) as usize) {
+            Some(c) => { *c = v },
+            None => {},
+        }
+    }
+
+    /// The record of enum value `e`.
+    pub fn enum_of(self: &Self, e: EnumId) VEnum {
+        *(self.enums.get(e as usize) ?? return VEnum { ty: 0, variant: 0, payload: Value.Uninit })
+    }
+
+    pub fn set_payload(self: &mut Self, e: EnumId, v: Value) void {
+        match self.enums.get_mut(e as usize) {
+            Some(r) => { r.payload = v },
+            None => {},
+        }
+    }
+
+    /// A path of `steps`.
+    pub fn path(self: &mut Self, steps: []i64) Abort!Path {
+        let start = u32.try_from(self.steps.len()) ?? return Err(Abort.Internal)
+        for s in steps { oom(self.steps.push(s))? }
+        let n = u32.try_from(steps.len) ?? return Err(Abort.Internal)
+        Ok(Path { start: start, len: n })
+    }
+
+    /// `p + (step,)`.
+    pub fn path_add(self: &mut Self, p: Path, step: i64) Abort!Path {
+        let start = u32.try_from(self.steps.len()) ?? return Err(Abort.Internal)
+        var i: u32 = 0
+        while i < p.len {
+            let s = self.step(p, i)
+            oom(self.steps.push(s))?
+            i = i +% 1
+        }
+        oom(self.steps.push(step))?
+        Ok(Path { start: start, len: p.len +% 1 })
+    }
+
+    /// Step `i` of `p`.
+    pub fn step(self: &Self, p: Path, i: u32) i64 {
+        *(self.steps.get((p.start +% i) as usize) ?? return 0)
+    }
+
+    /// Equal paths (charmi0's tuple `==`).
+    pub fn path_eq(self: &Self, a: Path, b: Path) bool {
+        if a.len != b.len { return false }
+        var i: u32 = 0
+        while i < a.len {
+            if self.step(a, i) != self.step(b, i) { return false }
+            i = i +% 1
+        }
+        true
+    }
+
+    /// The big-integer arena.
+    pub fn z(self: &mut Self) &mut Ints { &mut self.ints }
+
+    pub fn push_byte(self: &mut Self, b: u8) std.mem.AllocError!void { self.bytes.push(b) }
+
+    /// Adds a memory object.
+    pub fn add_object(self: &mut Self, o: MemObject) Abort!ObjId {
+        let id = u32.try_from(self.objects.len()) ?? return Err(Abort.Internal)
+        oom(self.objects.push(o))?
+        Ok(id)
+    }
+
+    pub fn obj(self: &Self, o: ObjId) MemObject {
+        *(self.objects.get(o as usize) ?? return dead_object())
+    }
+
+    pub fn obj_mut(self: &mut Self, o: ObjId) ?&mut MemObject { self.objects.get_mut(o as usize) }
+
+    /// Byte `i` of `o`'s `data`.
+    pub fn data_byte(self: &Self, o: &MemObject, i: i64) ?u8 {
+        let k = u32.try_from(i) ?? return None
+        if k >= o.data_len { return None }
+        Some(*(self.bytes.get((o.data_start +% k) as usize) ?? return None))
+    }
+
+    /// `Int` of a small integer.
+    pub fn int(self: &mut Self, v: i128) Abort!Value {
+        match self.ints.from_i128(v) {
+            Ok(i) => Ok(Value.Int(i)),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+}
+
+fn dead_object() MemObject {
+    MemObject {
+        kind: KIND_FRAME,
+        ty: 0,
+        value: Value.Uninit,
+        has_data: false,
+        data_start: 0,
+        data_len: 0,
+        alive: false,
+        freed: false,
+        name: EMPTY,
+        cells: 0,
+    }
+}
+
+// TEMP(8p): 8m's comptime.Memory.
+/// The comptime memory bound of one top-level evaluation.
+pub const Memory = struct {
+    pub cells: i64,
+    pub limit: i64,
+
+    pub fn fits(self: &Self, n: i64) bool { self.cells +% n <= self.limit }
+}
+
+/// An `AllocError` as `Abort.Internal` (charmc/CONVENTIONS.md).
+pub fn oom(r: std.mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// The comptime value as `i64` when it is a small integer.
+pub fn small(v: Value) ?i64 {
+    match v {
+        Value.Int(i) => i.to_i64(),
+        _ => None,
+    }
+}
