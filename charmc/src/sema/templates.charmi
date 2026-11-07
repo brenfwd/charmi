@@ -1,0 +1,1529 @@
+// sema/templates: template instances, memoized comptime calls and the
+// types they construct (phase 8q; charmi0 sema.py `Checker.instantiate` ..
+// `Checker.scope_holds_param`, `definition_check`, `reflect_dynamic`,
+// `foreign_value_ok`, `value_hir`, `check_comptime_param_type`).
+//
+// Instances are `resolve.FnSymbol`s whose sema attributes live in
+// `Checker.fn_sema` (`FnSema`); their comptime bindings and argument spans
+// are `Checker.inst_binds` rows.  Memo entries are `Checker.memo_recs`
+// (`MemoRec`), keyed in `Checker.memo` by the interned text
+// `#<fn id>|<canonical args>`.
+
+import ast
+import ast.Kind
+import ct.eval.MEMO_DONE
+import ct.eval.MEMO_FAILED
+import ct.eval.MEMO_RUNNING
+import ct.eval.MemoHit
+import ct.freeze
+import ct.keys
+import ct.value.Value
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import hir
+import hir.ExprId
+import hir.FnId
+import hir.HExprKind
+import ids
+import ids.NONE
+import ids.SymId
+import ids.TypeId
+import lexer
+import resolve
+import resolve.SymKind
+import sema.body.NameId
+import sema.core
+import sema.ct_misc
+import sema.generics
+import sema.interfaces
+import sema.pending
+import sema.state
+import sema.state.Checker
+import sema.state.ConstValue
+import sema.state.CtVal
+import sema.state.InstBind
+import sema.state.MemoArgSpan
+import sema.state.MemoRec
+import sema.state.NO_SPAN
+import sema.state.OwnerEntry
+import sema.state.SpanText
+import sema.state.oom
+import sema.stub
+import sema.stub8s
+import std.collections.List
+import std.collections.Set
+import std.mem
+import types
+import types.Ty
+
+// from: sema.MAX_INSTANCE_DEPTH
+pub const MAX_INSTANCE_DEPTH: usize = 128
+
+const NO_LABELS: [0]Label = []
+const NO_NOTES: [0]Text = []
+const NO_NODES: [0]ast.NodeId = []
+const NO_IDS: [0]u32 = []
+
+fn put(b: &mut List(u8), s: []u8) Abort!void { oom(b.extend_from_slice(s)) }
+
+fn put_u(b: &mut List(u8), n: u64) Abort!void {
+    var tmp: [20]u8 = [0u8] ** 20
+    var i: usize = 20
+    var x = n
+    loop {
+        if i == 0 { break }
+        i = i -% 1
+        tmp[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    while i < 20 {
+        oom(b.push(tmp[i]))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn put_text(ck: &Checker, b: &mut List(u8), t: Text) Abort!void { put(b, ck.ds.get_text(t)) }
+
+fn put_type(ck: &Checker, b: &mut List(u8), t: TypeId) Abort!void {
+    match core.sentinel_text(t) {
+        Some(x) => return put(b, x),
+        None => {},
+    }
+    types.write_type(&ck.ts, t, b)
+}
+
+/// `path:line:col` of `at` (charmi0's f"{at.file.path}:{at.line}:{at.col}").
+fn put_place(ck: &Checker, b: &mut List(u8), at: Span) Abort!void {
+    put(b, ck.ds.file_path(at.file))?
+    let (line, col) = ck.ds.line_col(at.file, at.start)
+    put(b, ":")?
+    put_u(b, line as u64)?
+    put(b, ":")?
+    put_u(b, col as u64)
+}
+
+fn text_of(ck: &mut Checker, b: &List(u8)) Abort!Text { ck.ds().text(b.as_slice()) }
+
+fn intern(ck: &mut Checker, b: &List(u8)) Abort!NameId { Ok(ck.ast().intern(b.as_slice())?.i) }
+
+// The `FnSym` part of fn symbol `s`.
+fn fn_sym(ck: &Checker, s: SymId) ?resolve.FnSym {
+    let x = ck.res.sym(s)?
+    match x.kind {
+        SymKind.Fn(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// The `hir.HFunction` of fn symbol `s` (None before `declare_fn`).
+pub fn hfn_of(ck: &Checker, s: SymId) ?FnId {
+    let f = fn_sym(ck, s)?
+    if f.hfn == NONE { None } else { Some(f.hfn) }
+}
+
+fn set_body_state(ck: &mut Checker, s: SymId, st: u8) void {
+    match ck.res().sym_mut(s) {
+        Some(x) => match x.kind {
+            SymKind.Fn(f) => {
+                var g = f
+                g.body_state = st
+                x.kind = SymKind.Fn(g)
+            },
+            _ => {},
+        },
+        None => {},
+    }
+}
+
+// The parameters of the `FnDecl` node `d` (empty if it is none).
+fn decl_params(ck: &Checker, d: ast.NodeId) []ast.NodeId {
+    match ck.ast.get(d) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(fd) => ck.ast.list(fd.params),
+            _ => &NO_NODES,
+        },
+        None => &NO_NODES,
+    }
+}
+
+fn param_at(ck: &Checker, p: ast.NodeId) ?ast.Param {
+    let n = ck.ast.get(p)?
+    match n.kind {
+        Kind.Param(x) => Some(x),
+        _ => None,
+    }
+}
+
+// The type of local `l`.
+fn local_ty(ck: &Checker, l: u32) TypeId {
+    match ck.hir.local(l) {
+        Some(x) => x.ty,
+        None => core.ERR,
+    }
+}
+
+// The parameter locals of `f`.
+fn fn_params(ck: &Checker, f: FnId) []u32 {
+    match ck.hir.func(f) {
+        Some(fx) => ck.hir.ids_of(fx.params),
+        None => &NO_IDS,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instances
+
+// (the index of `key` among the keys spelling `text`, found?)
+fn owner_index(owners: []OwnerEntry, text: NameId, key: NameId) (u64, bool) {
+    var k: u64 = 0
+    for o in owners {
+        if o.name == text {
+            if o.key == key { return (k, true) }
+            k = k +% 1
+        }
+    }
+    (k, false)
+}
+
+// port-partial: sema.Checker.spelling_suffix (8q in progress)
+/// "" for the first key spelling `text`, else `#k`: the k-th other key that
+/// spells it, in creation order (D-147); appended to `out`.  `types`
+/// picks `type_owners` (else `link_owners`).
+pub fn spelling_suffix(
+    ck: &mut Checker,
+    types_: bool,
+    text: NameId,
+    key: NameId,
+    out: &mut List(u8),
+) Abort!void {
+    let (k, found) = owner_index(
+        if types_ { ck.type_owners.as_slice() } else { ck.link_owners.as_slice() },
+        text,
+        key,
+    )
+    if not found {
+        let e = OwnerEntry { name: text, key: key }
+        if types_ { oom(ck.type_owners().push(e))? } else { oom(ck.link_owners().push(e))? }
+    }
+    if k == 0 { return Ok({}) }
+    put(out, "#")?
+    put_u(out, k)
+}
+
+// port-partial: sema.Checker.depth_error (8q in progress)
+/// C002: the chain of instantiations and type-constructor calls (D-142,
+/// D-147) would exceed `MAX_INSTANCE_DEPTH`.
+pub fn depth_error(ck: &mut Checker, display: Text, call_span: Span) Abort!void {
+    var notes = List(Text).init(ck.alloc)
+    errdefer notes.deinit()
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    var k: usize = 0
+    let n = ck.instantiating.len()
+    while k < n {
+        if k == 3 and n > 6 {
+            b.clear()
+            put(&mut b, "... ")?
+            put_u(&mut b, (n - 6) as u64)?
+            put(&mut b, " more instantiations")?
+            oom(notes.push(text_of(ck, &b)?))?
+            k = n - 3
+            continue
+        }
+        let st = *(ck.instantiating.get(k) ?? break)
+        b.clear()
+        put(&mut b, "`")?
+        put_text(ck, &mut b, st.text)?
+        put(&mut b, "` instantiated at ")?
+        put_place(ck, &mut b, st.span)?
+        oom(notes.push(text_of(ck, &b)?))?
+        k = k +% 1
+    }
+    b.clear()
+    put(&mut b, "instantiating `")?
+    put_text(ck, &mut b, display)?
+    put(&mut b, "` exceeds the limit of ")?
+    put_u(&mut b, MAX_INSTANCE_DEPTH as u64)?
+    put(&mut b, " nested instantiations")?
+    let msg = text_of(ck, &b)?
+    b.deinit()
+    let label = ck.ds().text("one instantiation too many")?
+    let help = ck
+        .ds()
+        .text(
+            "checking an instance (or evaluating a type constructor) created another one, and so on; make the recursion end at a comptime argument the chain reaches (decisions D-142, D-147)",
+        )?
+    let r = state.error_full(
+        ck,
+        "C002",
+        msg,
+        Some(call_span),
+        label,
+        &NO_LABELS,
+        notes.as_slice(),
+        Some(help),
+    )
+    notes.deinit()
+    r
+}
+
+// port-partial: sema.Checker.instance_note (8q in progress)
+pub fn instance_note(ck: &mut Checker, text: Text, at: ?Span) Abort!Text {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    put(&mut b, "in the instance `")?
+    put_text(ck, &mut b, text)?
+    put(&mut b, "`")?
+    match at {
+        Some(sp) => {
+            if sp.file != NONE {
+                put(&mut b, ", first instantiated at ")?
+                put_place(ck, &mut b, sp)?
+            }
+        },
+        None => {},
+    }
+    let t = text_of(ck, &b)?
+    b.deinit()
+    Ok(t)
+}
+
+// port-partial: sema.Checker.instance_chain_notes (8q in progress)
+/// The notes of an error found later (by the CIR checkers) in the instance
+/// being checked now: it and the instances whose checking made it,
+/// innermost first, at most `MAX_INSTANCE_NOTES` (+1, D-150).
+pub fn instance_chain_notes(ck: &mut Checker, out: &mut List(Text)) Abort!void {
+    var i = ck.instantiating.len()
+    while i > 0 and out.len() <= (diagnostics.MAX_INSTANCE_NOTES as usize) {
+        i = i -% 1
+        let st = *(ck.instantiating.get(i) ?? break)
+        let note = instance_note(ck, st.text, Some(st.span))?
+        oom(out.push(note))?
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.note_instance (8q in progress)
+/// Errors reported while `inst`'s signature or body was checked get a note
+/// naming the instance and its first call site (D-142, D-150).
+pub fn note_instance(ck: &mut Checker, inst: SymId, first: u32) Abort!void {
+    let fs = state.fn_sema(ck, inst)
+    let note = instance_note(ck, fs.instance_text, Some(fs.first_call))?
+    let notes = [note]
+    diagnostics.note_instance_errors(ck.ds(), first, &notes)
+}
+
+// Sets the instance notes of `f` (`hfn.instance_notes = instance_chain_notes()`).
+fn set_instance_notes(ck: &mut Checker, f: FnId) Abort!void {
+    var notes = List(Text).init(ck.alloc)
+    errdefer notes.deinit()
+    instance_chain_notes(ck, &mut notes)?
+    let run = ck.hir().text_run(notes.as_slice())?
+    notes.deinit()
+    match ck.hir().func_mut(f) {
+        Some(fx) => { fx.instance_notes = run },
+        None => {},
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.check_deferred_instance (8q in progress)
+/// The first real use of an instance the generic pre-check made
+/// (`body_deferred`, D-161): its body is checked now, with this call's notes.
+pub fn check_deferred_instance(ck: &mut Checker, inst: SymId, call_span: Span) Abort!void {
+    var fs = state.fn_sema(ck, inst)
+    fs.body_deferred = false
+    state.set_fn_sema(ck, inst, fs)?
+    let f = fn_sym(ck, inst) ?? return Ok({})
+    if f.body_state != resolve.BODY_UNCHECKED or f.hfn == NONE { return Ok({}) }
+    fs.first_call = call_span
+    state.set_fn_sema(ck, inst, fs)?
+    let first = ck.ds.len()
+    oom(ck.instantiating().push(SpanText { span: call_span, text: fs.instance_text }))?
+    set_instance_notes(ck, f.hfn)?
+    let r = stub8s.check_fn_body(ck, inst)
+    let _ = ck.instantiating().pop()
+    r?
+    note_instance(ck, inst, first)
+}
+
+/// One comptime binding passed to `instantiate`: the parameter's name (ds
+/// pool), its value and the span of its argument (`NO_SPAN`: none).
+pub const Binding = struct {
+    pub name: Text,
+    pub cv: ConstValue,
+    pub span: Span,
+}
+
+// port-partial: sema.Checker.instantiate (8q in progress)
+/// The instance of the template `sym` for comptime arguments with the
+/// canonical text `canon` (spec 6.1 rule 1, D-142, D-147): memoized by
+/// (template, values); a new one gets its signature and body checked now,
+/// each comptime parameter a constant, and its link name from `link_text`
+/// (`#k` when another instance spells alike).  C002 past
+/// `MAX_INSTANCE_DEPTH`.  Without `body` (a pre-check call with a
+/// `ParamType` argument, D-148) only the signature is declared.
+/// `features`: the `,`-joined target features of a `@target_features`
+/// body it is made from ("" for none; spec 3.6, D-325).
+pub fn instantiate(
+    ck: &mut Checker,
+    sym: SymId,
+    binds: []Binding,
+    canon: []u8,
+    display: Text,
+    call_span: Span,
+    link_text: []u8,
+    short: Text,
+    body: bool,
+    features: []u8,
+) Abort!?SymId {
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    resolve.link_name(&ck.res, &ck.ds, sym, &mut b)?
+    let link_base = b.len()
+    put(&mut b, "(")?
+    put(&mut b, canon)?
+    put(&mut b, ")")?
+    if features.len > 0 {
+        put(&mut b, "+")?
+        put(&mut b, features)?
+    }
+    let key = intern(ck, &b)?
+    match ck.instances.get(&key) {
+        Some(found) => {
+            b.deinit()
+            if hfn_of(ck, found).is_none() and not stub8s.ensure_declared(ck, found, call_span)? {
+                return Ok(None)  // T018: its signature needs this call (D-143, D-144)
+            }
+            if state.fn_sema(ck, found).body_deferred and ck.v.prechecking == 0 and body {
+                check_deferred_instance(ck, found, call_span)?
+            }
+            return Ok(Some(found))
+        },
+        None => {},
+    }
+    if ck.instantiating.len() >= MAX_INSTANCE_DEPTH {
+        b.deinit()
+        depth_error(ck, display, call_span)?
+        return Ok(None)
+    }
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let tf = fn_sym(ck, sym) ?? return Err(Abort.Internal)
+    let tfs = state.fn_sema(ck, sym)
+    let inst = ck.res().add_sym(resolve.Symbol {
+            name: x.name,
+            name_span: x.name_span,
+            decl: x.decl,
+            module: x.module,
+            is_pub: x.is_pub,
+            pub_package: x.pub_package,
+            generated: x.generated,
+            gensym: x.gensym,
+            has_link_qual: false,
+            link_qual: EMPTY,
+            kind: SymKind.Fn(resolve.FnSym {
+                owner: tf.owner,
+                qual_name: display,
+                hfn: NONE,
+                body_state: resolve.BODY_UNCHECKED,
+                sig_state: 0,
+                error_set: NONE,
+                intrinsic: EMPTY,
+                comptime_only: false,
+                memoized: false,
+                macro_params: false,
+                self_kind: 0,
+            }),
+        })?
+    var fs = state.FN_SEMA_DEFAULT
+    fs.template = sym
+    fs.env = tfs.env
+    fs.first_call = call_span
+    fs.instance_text = display
+    fs.short_text = short
+    var sfx = List(u8).init(ck.alloc)
+    errdefer sfx.deinit()
+    oom(keys.link_suffix(&mut sfx, canon))?
+    fs.link_suffix = text_of(ck, &sfx)?
+    for bd in binds {
+        oom(ck.inst_binds().push(InstBind { sym: inst, name: bd.name, cv: bd.cv, span: bd.span }))?
+    }
+    // base = link_name(sym) + "(" + link_suffix(link_text) + ")"
+    b.truncate(link_base)
+    put(&mut b, "(")?
+    sfx.clear()
+    oom(keys.link_suffix(&mut sfx, link_text))?
+    put(&mut b, sfx.as_slice())?
+    sfx.deinit()
+    put(&mut b, ")")?
+    if features.len > 0 {
+        let ft = ck.ds().text(features)?
+        match ck.inst_features().insert(inst, ft) {
+            Ok(_) => {},
+            Err(_) => return Err(Abort.Internal),
+        }
+        put(&mut b, ".tf.")?
+        var fi: usize = 0
+        while fi < features.len {
+            let c = features[fi]
+            oom(b.push(if c == 44 { 43 } else { c }))?  // "+".join(features)
+            fi = fi +% 1
+        }
+    }
+    let base_id = intern(ck, &b)?
+    spelling_suffix(ck, false, base_id, key, &mut b)?
+    fs.link_symbol = text_of(ck, &b)?
+    b.deinit()
+    state.set_fn_sema(ck, inst, fs)?
+    let pre = generics.precheck_only_fn(ck, inst)?
+    fs.precheck = pre
+    state.set_fn_sema(ck, inst, fs)?
+    match ck.instances().insert(key, inst) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    oom(ck.instance_order().push(inst))?
+    let first = ck.ds.len()
+    oom(ck.instantiating().push(SpanText { span: call_span, text: display }))?
+    let r = instantiate_body(ck, inst, body)
+    let _ = ck.instantiating().pop()
+    r?
+    if not pre {
+        note_instance(ck, inst, first)?  // a pre-check's errors become C003 or are dropped (D-148)
+    }
+    Ok(Some(inst))
+}
+
+fn instantiate_body(ck: &mut Checker, inst: SymId, body: bool) Abort!void {
+    stub8s.declare_fn(ck, inst)?
+    let f = match hfn_of(ck, inst) {
+        Some(f) => f,
+        None => return Ok({}),
+    }
+    if not body {
+        set_body_state(ck, inst, resolve.BODY_CHECKED)  // signature only (D-148)
+    } else if ck.v.prechecking > 0 and not state.fn_sema(ck, inst).precheck {
+        // A real instance only the generic pre-check calls: its body waits
+        // for a real use (D-161).
+        var fs = state.fn_sema(ck, inst)
+        fs.body_deferred = true
+        state.set_fn_sema(ck, inst, fs)?
+    } else {
+        set_instance_notes(ck, f)?
+        stub8s.check_fn_body(ck, inst)?
+    }
+    Ok({})
+}
+
+/// `sym.comptime_binds` as 8s's `Bind`s (types pool names).
+pub fn comptime_binds(ck: &mut Checker, sym: SymId, out: &mut List(stub8s.Bind)) Abort!void {
+    var i: usize = 0
+    while i < ck.inst_binds.len() {
+        let ib = *(ck.inst_binds.get(i) ?? break)
+        i = i +% 1
+        if ib.sym != sym { continue }
+        let name = state.ds_to_ttext(ck, ib.name)?
+        let (kind, ty) = match ib.cv.value {
+            CtVal.Type(t) => (stub8s.BIND_TYPE, t),
+            _ => (stub8s.BIND_OTHER, ib.cv.ty),
+        }
+        oom(out.push(stub8s.Bind { name: name, kind: kind, ty: ty }))?
+    }
+    Ok({})
+}
+
+// The `arg_spans` of instance `sym` in `out` (memo entry `entry`'s rows).
+fn copy_arg_spans(ck: &mut Checker, sym: SymId, entry: u32) Abort!void {
+    var i: usize = 0
+    while i < ck.inst_binds.len() {
+        let ib = *(ck.inst_binds.get(i) ?? break)
+        i = i +% 1
+        if ib.sym != sym or ib.span.file == NONE { continue }
+        oom(ck.memo_arg_spans().push(MemoArgSpan { entry: entry, name: ib.name, span: ib.span }))?
+    }
+    Ok({})
+}
+
+/// An argument of `dyn_instance`: its value and parameter type.
+pub const DynArg = struct {
+    pub v: Value,
+    pub ty: TypeId,
+}
+
+// port-partial: sema.Checker.dyn_instance (8q in progress: comptime_param_type through 8s's stub)
+/// The interpreter's request (`hir.HDynCall`, D-153): the instance of the
+/// type constructor `sym` for the comptime argument values `args`, made
+/// and checked now if new, exactly as a call with those arguments would
+/// make it; None after an error (reported).
+pub fn dyn_instance(ck: &mut Checker, sym: SymId, args: []DynArg, span: Span) Abort!?FnId {
+    let decl = match ck.res.sym(sym) {
+        Some(x) => x.decl,
+        None => return Err(Abort.Internal),
+    }
+    let owner = match fn_sym(ck, sym) {
+        Some(f) => f.owner,
+        None => return Err(Abort.Internal),
+    }
+    let module = match ck.res.sym(sym) {
+        Some(x) => x.module,
+        None => return Err(Abort.Internal),
+    }
+    let qual = match fn_sym(ck, sym) {
+        Some(f) => f.qual_name,
+        None => return Err(Abort.Internal),
+    }
+    var binds = List(Binding).init(ck.alloc)
+    errdefer binds.deinit()
+    var canon = List(u8).init(ck.alloc)
+    errdefer canon.deinit()
+    var shown = List(u8).init(ck.alloc)
+    errdefer shown.deinit()
+    var values = List(u8).init(ck.alloc)
+    errdefer values.deinit()
+    var links = List(u8).init(ck.alloc)
+    errdefer links.deinit()
+    var tmp = List(u8).init(ck.alloc)
+    errdefer tmp.deinit()
+    var k: usize = 0
+    var params = List(ast.NodeId).init(ck.alloc)
+    errdefer params.deinit()
+    oom(params.extend_from_slice(decl_params(ck, decl)))?
+    var ok = true
+    var pi: usize = 0
+    while pi < params.len() {
+        let pn = *(params.get(pi) ?? break)
+        pi = pi +% 1
+        let p = param_at(ck, pn) ?? return Err(Abort.Internal)
+        let a = *(args.get(k) ?? return Err(Abort.Internal))
+        k = k +% 1
+        tmp.clear()
+        put(&mut tmp, "the comptime argument `")?
+        put(&mut tmp, ck.ast.names.get(p.name))?
+        put(&mut tmp, "`")?
+        let label = text_of(ck, &tmp)?
+        let frozen = match state.freeze_value(ck, a.v, a.ty, span, label)? {
+            Some(v) => v,
+            None => {
+                ok = false
+                break
+            },
+        }
+        let cv = result_const(a.ty, frozen)
+        match cv.value {
+            CtVal.Type(t) => {
+                if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+                    pending.type_too_large(ck, t, span)?
+                    ok = false
+                    break
+                }
+            },
+            _ => {},
+        }
+        let prev = state.enter(ck, module)
+        let (_pty, cons) = stub8s.comptime_param_type(ck, p.ty, owner)?
+        state.leave(ck, prev)
+        match (cons, cv.value) {
+            (Some(c), CtVal.Type(t)) => {
+                // A constrained parameter of a call comptime code makes with
+                // a type it computes: C005 at the call (phase 4g, D-199).
+                tmp.clear()
+                put(&mut tmp, "the argument of `")?
+                put(&mut tmp, ck.ast.names.get(p.name))?
+                put(&mut tmp, "`")?
+                if not interfaces.require_satisfies(ck, t, c, span, tmp.as_slice())? {
+                    ok = false
+                    break
+                }
+            },
+            _ => {},
+        }
+        let pname = state.sym_text(ck, p.name)?
+        oom(binds.push(Binding { name: pname, cv: cv, span: span }))?
+        if k > 1 {
+            put(&mut canon, ",")?
+            put(&mut shown, ", ")?
+            put(&mut values, ", ")?
+            put(&mut links, ",")?
+        }
+        state.canonical_text(ck, frozen, a.ty, &mut canon)?
+        tmp.clear()
+        state.display_text(ck, frozen, a.ty, &mut tmp)?
+        let mut_start = values.len()
+        oom(keys.clip_text(&mut values, tmp.as_slice(), keys.MAX_ARG_TEXT))?
+        put(&mut shown, ck.ast.names.get(p.name))?
+        put(&mut shown, " = ")?
+        oom(shown.extend_from_slice(values.as_slice().slice(mut_start, values.len()) ?? ""))?
+        state.link_arg_text(ck, frozen, a.ty, &mut links)?
+    }
+    params.deinit()
+    if not ok {
+        binds.deinit()
+        canon.deinit()
+        shown.deinit()
+        values.deinit()
+        links.deinit()
+        tmp.deinit()
+        return Ok(None)
+    }
+    tmp.clear()
+    put_text(ck, &mut tmp, qual)?
+    put(&mut tmp, "(")?
+    put(&mut tmp, shown.as_slice())?
+    put(&mut tmp, ")")?
+    let display = text_of(ck, &tmp)?
+    tmp.clear()
+    put_text(ck, &mut tmp, qual)?
+    put(&mut tmp, "(")?
+    put(&mut tmp, values.as_slice())?
+    put(&mut tmp, ")")?
+    let short = text_of(ck, &tmp)?
+    tmp.deinit()
+    shown.deinit()
+    values.deinit()
+    let r = instantiate(
+        ck,
+        sym,
+        binds.as_slice(),
+        canon.as_slice(),
+        display,
+        span,
+        links.as_slice(),
+        short,
+        true,
+        "",
+    )
+    binds.deinit()
+    canon.deinit()
+    links.deinit()
+    let inst = r? ?? return Ok(None)
+    Ok(hfn_of(ck, inst))
+}
+
+/// `result_const(CtResult(True, ty, v))` with `is_param`: the constant a
+/// frozen comptime argument binds.
+fn result_const(ty: TypeId, v: Value) ConstValue {
+    match v {
+        Value.Type(t) => ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) },
+        Value.Bool(_) => ConstValue { kind: state.CV_BOOL, ty: ty, value: CtVal.V(v) },
+        Value.Int(_) => ConstValue { kind: state.CV_INT, ty: ty, value: CtVal.V(v) },
+        Value.Float(_) => ConstValue { kind: state.CV_FLOAT, ty: ty, value: CtVal.V(v) },
+        _ => ConstValue { kind: state.CV_VALUE, ty: ty, value: CtVal.V(v) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memoized comptime calls (D-146)
+
+// port-partial: sema.Checker.memo_entry (8q in progress)
+/// The memo entry of a comptime call of `f` with `args` (made if new);
+/// `entry == NONE` after C002 (too deep a chain of type constructors).
+pub fn memo_entry(ck: &mut Checker, f: FnId, args: []Value, span: Span) Abort!MemoHit {
+    let none = MemoHit {
+        entry: NONE,
+        state: MEMO_FAILED,
+        value: Value.Uninit,
+        partial: None,
+        started: false,
+        display: EMPTY,
+    }
+    let sym = ck.hfn_syms.get(&f) ?? return Err(Abort.Internal)
+    var key = List(u8).init(ck.alloc)
+    errdefer key.deinit()
+    let params_len = fn_params(ck, f).len
+    var i: usize = 0
+    while i < params_len and i < args.len {
+        let a = *(args.get(i) ?? break)
+        match a {
+            Value.Type(t) => {
+                if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+                    key.deinit()
+                    pending.type_too_large(ck, t, span)?  // D-153
+                    return Ok(none)
+                }
+            },
+            _ => {},
+        }
+        let pl = *(fn_params(ck, f).get(i) ?? break)
+        let pty = local_ty(ck, pl)
+        if i > 0 { put(&mut key, ",")? }
+        state.canonical_text(ck, a, pty, &mut key)?
+        i = i +% 1
+    }
+    var mk = List(u8).init(ck.alloc)
+    errdefer mk.deinit()
+    put(&mut mk, "#")?
+    put_u(&mut mk, f as u64)?
+    put(&mut mk, "|")?
+    put(&mut mk, key.as_slice())?
+    let mk_id = intern(ck, &mk)?
+    mk.deinit()
+    match ck.memo.get(&mk_id) {
+        Some(e) => {
+            key.deinit()
+            return Ok(hit_of(ck, e))
+        },
+        None => {},
+    }
+    var disp = List(u8).init(ck.alloc)
+    errdefer disp.deinit()
+    memo_display(ck, sym, f, args, &mut disp)?
+    if ck.instantiating.len() >= MAX_INSTANCE_DEPTH {
+        let d = text_of(ck, &disp)?
+        disp.deinit()
+        key.deinit()
+        depth_error(ck, d, span)?
+        return Ok(none)
+    }
+    var nk = List(u8).init(ck.alloc)
+    errdefer nk.deinit()
+    let fsym = match ck.hir.func(f) {
+        Some(fx) => fx.symbol,
+        None => EMPTY,
+    }
+    put_text(ck, &mut nk, fsym)?
+    put(&mut nk, "(")?
+    put(&mut nk, key.as_slice())?
+    put(&mut nk, ")")?
+    key.deinit()
+    let name_key = intern(ck, &nk)?
+    nk.deinit()
+    let disp_id = intern(ck, &disp)?
+    spelling_suffix(ck, true, disp_id, name_key, &mut disp)?
+    let display = text_of(ck, &disp)?
+    disp.deinit()
+    let fs = state.fn_sema(ck, sym)
+    let pre = generics.precheck_only_fn(ck, sym)?
+    let text = if fs.instance_text.len == 0 { display } else { fs.instance_text }
+    let note = instance_note(ck, text, Some(span))?  // for the errors of its evaluation (D-150)
+    let id = u32.try_from(ck.memo_recs.len()) ?? return Err(Abort.Internal)
+    oom(ck.memo_recs().push(MemoRec {
+            state: MEMO_RUNNING,
+            value: Value.Uninit,
+            partial: None,
+            display: display,
+            span: Some(span),
+            made: fs.types_made,
+            started: false,
+            precheck_only: pre,
+            saved_precheck: -1,
+            note: note,
+            first_diag: 0,
+            has_result: fs.result_expr,
+        }))?
+    copy_arg_spans(ck, sym, id)?  // where its type arguments are written (C010, D-149)
+    match ck.memo().insert(mk_id, id) {
+        Ok(_) => {},
+        Err(_) => return Err(Abort.Internal),
+    }
+    Ok(hit_of(ck, id))
+}
+
+fn hit_of(ck: &Checker, e: u32) MemoHit {
+    match ck.memo_recs.get(e as usize) {
+        Some(r) => MemoHit {
+            entry: e,
+            state: r.state,
+            value: r.value,
+            partial: r.partial,
+            started: r.started,
+            display: r.display,
+        },
+        None => MemoHit {
+            entry: NONE,
+            state: MEMO_FAILED,
+            value: Value.Uninit,
+            partial: None,
+            started: false,
+            display: EMPTY,
+        },
+    }
+}
+
+fn memo_rec(ck: &Checker, e: u32) Abort!MemoRec {
+    match ck.memo_recs.get(e as usize) {
+        Some(r) => Ok(*r),
+        None => Err(Abort.Internal),
+    }
+}
+
+fn set_memo_rec(ck: &mut Checker, e: u32, r: MemoRec) void {
+    match ck.memo_recs().get_mut(e as usize) {
+        Some(x) => { *x = r },
+        None => {},
+    }
+}
+
+// port-partial: sema.Checker.memo_display (8q in progress)
+/// How the types a memoized call makes are named: the call, with its
+/// arguments as values (`Pair(i32, u8)`, `Vec(u8, 4)`; D-146 (a));
+/// appended to `out`.
+pub fn memo_display(
+    ck: &mut Checker,
+    sym: SymId,
+    f: FnId,
+    args: []Value,
+    out: &mut List(u8),
+) Abort!void {
+    var tmp = List(u8).init(ck.alloc)
+    errdefer tmp.deinit()
+    let fs = state.fn_sema(ck, sym)
+    let decl = match ck.res.sym(sym) {
+        Some(x) => x.decl,
+        None => return Err(Abort.Internal),
+    }
+    let is_fn_decl = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let params_len = fn_params(ck, f).len
+    var nparts: usize = 0
+    var parts = List(u8).init(ck.alloc)
+    errdefer parts.deinit()
+    var name = match fn_sym(ck, sym) {
+        Some(x) => x.qual_name,
+        None => EMPTY,
+    }
+    if fs.template != NONE and is_fn_decl {
+        name = match fn_sym(ck, fs.template) {
+            Some(x) => x.qual_name,
+            None => name,
+        }
+        var binds = List(ConstValue).init(ck.alloc)
+        errdefer binds.deinit()
+        for ib in ck.inst_binds.as_slice() {
+            if ib.sym == sym { oom(binds.push(ib.cv))? }
+        }
+        var k: usize = 0
+        var r: usize = 0
+        let n = decl_params(ck, decl).len
+        var pi: usize = 0
+        while pi < n {
+            let pn = *(decl_params(ck, decl).get(pi) ?? break)
+            pi = pi +% 1
+            let p = param_at(ck, pn) ?? return Err(Abort.Internal)
+            if p.is_comptime {
+                if k < binds.len() {
+                    let cv = *(binds.get(k) ?? break)
+                    tmp.clear()
+                    const_display(ck, cv, &mut tmp)?
+                    if nparts > 0 { put(&mut parts, ", ")? }
+                    oom(keys.clip_text(&mut parts, tmp.as_slice(), keys.MAX_ARG_TEXT))?
+                    nparts = nparts +% 1
+                }
+                k = k +% 1
+            } else {
+                if r < args.len and r < params_len {
+                    let pl = *(fn_params(ck, f).get(r) ?? break)
+                    let a = *(args.get(r) ?? break)
+                    tmp.clear()
+                    let lt = local_ty(ck, pl)
+                    state.display_text(ck, a, lt, &mut tmp)?
+                    if nparts > 0 { put(&mut parts, ", ")? }
+                    oom(keys.clip_text(&mut parts, tmp.as_slice(), keys.MAX_ARG_TEXT))?
+                    nparts = nparts +% 1
+                }
+                r = r +% 1
+            }
+        }
+        binds.deinit()
+    } else {
+        var i: usize = 0
+        while i < args.len and i < params_len {
+            let pl = *(fn_params(ck, f).get(i) ?? break)
+            let a = *(args.get(i) ?? break)
+            tmp.clear()
+            let lt = local_ty(ck, pl)
+            state.display_text(ck, a, lt, &mut tmp)?
+            if nparts > 0 { put(&mut parts, ", ")? }
+            oom(keys.clip_text(&mut parts, tmp.as_slice(), keys.MAX_ARG_TEXT))?
+            nparts = nparts +% 1
+            i = i +% 1
+        }
+    }
+    put_text(ck, out, name)?
+    put(out, "(")?
+    put(out, parts.as_slice())?
+    put(out, ")")?
+    parts.deinit()
+    tmp.deinit()
+    Ok({})
+}
+
+// port-partial: sema.Checker.const_display (8q in progress)
+/// A constant as an instance's name shows it; appended to `out`.
+pub fn const_display(ck: &mut Checker, cv: ConstValue, out: &mut List(u8)) Abort!void {
+    match cv.value {
+        CtVal.Type(t) => {
+            if cv.kind == state.CV_TYPE { return put_type(ck, out, t) }
+        },
+        CtVal.V(v) => {
+            if cv.kind == state.CV_INT {
+                match v {
+                    Value.Int(i) => return state.write_int(ck, i, out),
+                    _ => {},
+                }
+            }
+            if cv.kind == state.CV_BOOL {
+                match v {
+                    Value.Bool(x) => return put(out, if x { "true" } else { "false" }),
+                    _ => {},
+                }
+            }
+            if cv.kind == state.CV_FLOAT {
+                match v {
+                    Value.Float(x) => return lexer_float_repr(x, out),
+                    _ => {},
+                }
+            }
+            if cv.kind == state.CV_VALUE { return state.display_text(ck, v, cv.ty, out) }
+        },
+        CtVal.None => {},
+    }
+    put(out, "?")
+}
+
+fn lexer_float_repr(x: f64, out: &mut List(u8)) Abort!void { lexer.float_repr(x, out) }
+
+// port-partial: sema.Checker.memo_start (8q in progress)
+pub fn memo_start(ck: &mut Checker, entry: u32) Abort!void {
+    var r = memo_rec(ck, entry)?
+    r.started = true
+    let sp = r.span ?? return Err(Abort.Internal)
+    oom(ck.instantiating().push(SpanText { span: sp, text: r.display }))?
+    let depth = ck.v.memo_depth +% 1
+    ck.v().memo_depth = depth
+    r.saved_precheck = -1
+    if ck.v.prechecking > 0 and not r.precheck_only {
+        // A real type constructor's evaluation (D-148).
+        r.saved_precheck = interfaces.begin_real(ck) as i64
+    }
+    r.first_diag = ck.ds.len()
+    set_memo_rec(ck, entry, r)
+    Ok({})
+}
+
+// port-partial: sema.Checker.memo_finish (8q in progress)
+/// The memoized call ended with `v` (None: it failed, reported).  The value
+/// is frozen so every later call shares it; false if that failed.
+pub fn memo_finish(ck: &mut Checker, entry: u32, v: ?Value, ret: TypeId) Abort!bool {
+    var r = memo_rec(ck, entry)?
+    var ok = v.is_some()
+    match v {
+        Some(x) => {
+            let sp = r.span ?? return Err(Abort.Internal)
+            var b = List(u8).init(ck.alloc)
+            errdefer b.deinit()
+            put(&mut b, "the result of `")?
+            put_text(ck, &mut b, r.display)?
+            put(&mut b, "`")?
+            let label = text_of(ck, &b)?
+            b.deinit()
+            match state.freeze_value(ck, x, ret, sp, label)? {
+                Some(frozen) => { r.value = frozen },
+                None => { ok = false },
+            }
+        },
+        None => {},
+    }
+    r.state = if ok { MEMO_DONE } else { MEMO_FAILED }
+    if r.started {
+        if not r.precheck_only and r.note.len != 0 {
+            // The errors of the constructor's evaluation (its `struct`'s
+            // fields, ...) are an instance's (D-150).
+            let notes = [r.note]
+            diagnostics.note_instance_errors(ck.ds(), r.first_diag, &notes)?
+        }
+        if r.saved_precheck >= 0 {
+            interfaces.end_real(ck, r.saved_precheck.truncate(u32))
+            r.saved_precheck = -1
+        }
+        set_memo_rec(ck, entry, r)
+        let _ = ck.instantiating().pop()
+        let depth = ck.v.memo_depth -% 1
+        ck.v().memo_depth = depth
+        if ck.v.memo_depth == 0 { pending.check_pending_types(ck)? }
+        return Ok(ok)
+    }
+    set_memo_rec(ck, entry, r)
+    Ok(ok)
+}
+
+// port-partial: sema.Checker.frozen_const (8q in progress)
+/// A comptime local's value as a constant of a constructed type's body
+/// (D-146).
+pub fn frozen_const(ck: &mut Checker, v: Value, ty: TypeId, site: Span) Abort!ConstValue {
+    match v {
+        Value.Type(t) => return Ok(ConstValue {
+            kind: state.CV_TYPE,
+            ty: types.TYPE,
+            value: CtVal.Type(t)
+        }),
+        Value.Bool(_) => return Ok(ConstValue {
+            kind: state.CV_BOOL,
+            ty: types.BOOL,
+            value: CtVal.V(v)
+        }),
+        Value.Int(_) => return Ok(ConstValue { kind: state.CV_INT, ty: ty, value: CtVal.V(v) }),
+        Value.Float(_) => return Ok(ConstValue { kind: state.CV_FLOAT, ty: ty, value: CtVal.V(v) }),
+        _ => {},
+    }
+    let label = ck.ds().text("a local of the type constructor, used by the type it makes")?
+    match state.freeze_value(ck, v, ty, site, label)? {
+        Some(frozen) => Ok(ConstValue { kind: state.CV_VALUE, ty: ty, value: CtVal.V(frozen) }),
+        None => Ok(ConstValue { kind: state.CV_ERROR, ty: core.ERR, value: CtVal.None }),
+    }
+}
+
+/// A comptime local bound for `make_nominal`: the local and its value.
+pub const LocalValue = struct {
+    pub local: u32,
+    pub v: Value,
+}
+
+pub const NOMINAL_STRUCT: u8 = 0
+pub const NOMINAL_ENUM: u8 = 1
+pub const NOMINAL_INTERFACE: u8 = 2
+
+// port-partial: sema.Checker.make_nominal (8q in progress: scopes and create_* through TEMP(8q) shims)
+/// Evaluates a `struct` / `enum` / `interface` expression (D-145, D-146):
+/// a new nominal type each time.  Its body sees the static scope where it
+/// is written plus the values of the comptime locals there (`binds`; a
+/// local without one is "runtime", C008 where used).  In a memoized call
+/// (`entry`, `NONE`: none) the first type made is named like the call
+/// (`Pair(i32, u8)`) and is the call's result under construction; others
+/// get `.struct#k` / `.enum#k`.
+pub fn make_nominal(ck: &mut Checker, e: ExprId, binds: []LocalValue, entry: u32) Abort!?TypeId {
+    let (te, span) = match ck.hir.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.TypeExpr(t) => (t, x.span),
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let env = pending.nominal_env(ck, te.scope)?
+    var locals = List(u32).init(ck.alloc)
+    errdefer locals.deinit()
+    oom(locals.extend_from_slice(ck.hir.ids_of(te.locals)))?
+    for l in locals.as_slice() {
+        let lx = *(ck.hir.local(l) ?? return Err(Abort.Internal))
+        pending.env_define_runtime(ck, env, lx.name, lx.hygiene, lx.ty, lx.span)?  // its scope key (D-185)
+    }
+    for lv in binds {
+        let lx = *(ck.hir.local(lv.local) ?? return Err(Abort.Internal))
+        let cv = frozen_const(ck, lv.v, lx.ty, span)?
+        pending.env_define_const(ck, env, lx.name, lx.hygiene, cv)?
+    }
+    locals.deinit()
+    let kind = pending.type_expr_kind(ck, te.node)
+    let kind_name: []u8 = if kind == NOMINAL_ENUM {
+        "enum"
+    } else if kind == NOMINAL_INTERFACE {
+        "interface"
+    } else {
+        "struct"
+    }
+    var part_of = entry
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    if entry != NONE {
+        // The k-th type a call made (counting those its instance's check
+        // made first) is `F(u8).struct#k`, except the one its result
+        // expression makes -- the first one when the body has none --,
+        // which is named after the call and is its type under
+        // construction (D-146 (a), (d)).
+        var r = memo_rec(ck, entry)?
+        r.made = r.made +% 1
+        set_memo_rec(ck, entry, r)
+        put_text(ck, &mut b, r.display)?
+        if not (r.partial.is_none() and (te.result or not r.has_result)) {
+            put(&mut b, ".")?
+            put(&mut b, kind_name)?
+            put(&mut b, "#")?
+            put_u(&mut b, r.made as u64)?
+            part_of = NONE
+        }
+    } else {
+        put(&mut b, "{")?
+        put(&mut b, kind_name)?
+        put(&mut b, "@")?
+        put_place(ck, &mut b, span)?
+        put(&mut b, "}")?
+        match ck.checking_fns.last() {
+            Some(cs) => {
+                let csym = *cs
+                var fs = state.fn_sema(ck, csym)
+                if fs.memoized and fs.template != NONE and fs.short_text.len != 0 {
+                    // A constant of a type constructor's body (D-146 (a)).
+                    fs.types_made = fs.types_made +% 1
+                    state.set_fn_sema(ck, csym, fs)?
+                    b.clear()
+                    put_text(ck, &mut b, fs.short_text)?
+                    put(&mut b, ".")?
+                    put(&mut b, kind_name)?
+                    put(&mut b, "#")?
+                    put_u(&mut b, fs.types_made as u64)?
+                }
+            },
+            None => {},
+        }
+    }
+    let name = text_of(ck, &b)?
+    b.deinit()
+    var precheck_only = false
+    for lv in binds {
+        match lv.v {
+            Value.Type(t) => {
+                if types.contains_param(&ck.ts, t)? { precheck_only = true }
+            },
+            _ => {},
+        }
+    }
+    if scope_holds_param(ck, env)? { precheck_only = true }
+    let module = pending.type_expr_module(ck, te.module)
+    let prev = state.enter(ck, module)
+    if kind == NOMINAL_INTERFACE {
+        let it = pending.create_interface(ck, te, name, module, env, span, part_of)
+        state.leave(ck, prev)
+        return it
+    }
+    let made = pending.create_nominal(
+        ck,
+        te,
+        kind == NOMINAL_ENUM,
+        name,
+        module,
+        env,
+        span,
+        part_of,
+        precheck_only,
+    )
+    state.leave(ck, prev)
+    let t = made? ?? return Ok(None)
+    oom(ck.constructed().push(t))?
+    if entry != NONE {
+        let r = memo_rec(ck, entry)?
+        match r.span {
+            Some(sp) => {
+                match ck.made_at().insert(t, sp) {
+                    Ok(_) => {},
+                    Err(_) => return Err(Abort.Internal),
+                }
+                var spans = List(MemoArgSpan).init(ck.alloc)
+                errdefer spans.deinit()
+                oom(spans.extend_from_slice(ck.memo_arg_spans.as_slice()))?
+                var nb = List(u8).init(ck.alloc)
+                errdefer nb.deinit()
+                for a in spans.as_slice() {
+                    if a.entry == entry {
+                        nb.clear()
+                        put_text(ck, &mut nb, a.name)?
+                        let nid = intern(ck, &nb)?
+                        let key = ((t as u64) << 32) | (nid as u64)
+                        match ck.made_arg_spans().insert(key, a.span) {
+                            Ok(_) => {},
+                            Err(_) => return Err(Abort.Internal),
+                        }
+                    }
+                }
+                nb.deinit()
+                spans.deinit()
+            },
+            None => {},
+        }
+    }
+    if ck.v.sizes_checked and not precheck_only {
+        oom(ck.pending_types().push(t))?
+        if ck.v.memo_depth == 0 { pending.check_pending_types(ck)? }
+    }
+    Ok(Some(t))
+}
+
+// port-partial: sema.Checker.scope_holds_param (8q in progress: scope entries through TEMP(8q) shims)
+/// A type parameter of the generic pre-check is bound in scope `env` or a
+/// parent of it (its types are pre-check only, D-148).
+pub fn scope_holds_param(ck: &mut Checker, env: u32) Abort!bool {
+    var cvs = List(ConstValue).init(ck.alloc)
+    errdefer cvs.deinit()
+    pending.env_consts(ck, env, &mut cvs)?
+    var found = false
+    for cv in cvs.as_slice() {
+        if cv.kind == state.CV_OPAQUE {
+            found = true
+            break
+        }
+        match cv.value {
+            CtVal.Type(t) => {
+                if cv.kind == state.CV_TYPE and types.contains_param(&ck.ts, t)? {
+                    found = true
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+    cvs.deinit()
+    Ok(found)
+}
+
+// ---------------------------------------------------------------------------
+// Comptime values at run time
+
+// port-partial: sema.Checker.foreign_value_ok (8q in progress)
+/// T045 when a value made at compile time names a function that is never
+/// emitted for this target (D-329).
+pub fn foreign_value_ok(ck: &mut Checker, v: Value, ty: TypeId, span: Span) Abort!bool {
+    let f = freeze.foreign_fn_in(&ck.cvals, &ck.ts, &ck.hir, v, ty)? ?? return Ok(true)
+    let fname = match ck.hir.func(f) {
+        Some(fx) => fx.name,
+        None => EMPTY,
+    }
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    put(&mut b, "this value, made at compile time, holds the function `")?
+    put_text(ck, &mut b, fname)?
+    put(&mut b, "`, which is compiled only for another architecture")?
+    let msg = text_of(ck, &b)?
+    b.clear()
+    put(&mut b, "names code that is not compiled for the ")?
+    pending.put_target_arch(ck, &mut b)?
+    put(&mut b, " target")?
+    let label = text_of(ck, &b)?
+    b.deinit()
+    let help = ck
+        .ds()
+        .text(
+            "make the value under `comptime if target.has_feature(..)` of that architecture (spec 3.6)",
+        )?
+    _ = state.report_once_full(ck, "T045", msg, span, label, &NO_LABELS, Some(help))?
+    Ok(false)
+}
+
+// port-partial: sema.Checker.value_hir (8q in progress: CT.to_hir through a TEMP(8q) shim)
+/// Run-time HIR for a frozen comptime value (`comptime.to_hir`); T015 when a
+/// reference or slice in it points to data holding a function value (D-140).
+pub fn value_hir(ck: &mut Checker, v: Value, ty: TypeId, span: Span) Abort!ExprId {
+    if freeze.fn_in_static(&ck.cvals, v)? {
+        var b = List(u8).init(ck.alloc)
+        errdefer b.deinit()
+        put(&mut b, "a compile-time `")?
+        put_type(ck, &mut b, ty)?
+        put(
+            &mut b,
+            "` pointing to data that holds a function value cannot be used at run time yet",
+        )?
+        let msg = text_of(ck, &b)?
+        b.deinit()
+        let label = ck.ds().text("function values in static data")?
+        let help = ck
+            .ds()
+            .text(
+                "static data computed at compile time cannot hold function values yet; build the table at run time, or keep it in comptime code (decisions D-140)",
+            )?
+        _ = state.report_once_full(ck, "T015", msg, span, label, &NO_LABELS, Some(help))?
+        return ck.hir().add_expr(core.ERR, span, HExprKind.VoidLit)
+    }
+    if not foreign_value_ok(ck, v, ty, span)? {
+        return ck.hir().add_expr(core.ERR, span, HExprKind.VoidLit)
+    }
+    pending.to_hir(ck, v, ty, span)
+}
+
+// port-partial: sema.Checker.check_comptime_param_type (8q in progress)
+/// The types a comptime parameter may have (D-142); T001 for a `&mut` or
+/// raw pointer inside.
+pub fn check_comptime_param_type(ck: &mut Checker, ty: TypeId, span: Span) Abort!bool {
+    let why = state.comptime_param_problem(ck, ty)?
+    if why == ct_misc.PROBLEM_NONE { return Ok(true) }
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    put(&mut b, "a comptime parameter cannot have the type `")?
+    put_type(ck, &mut b, ty)?
+    put(&mut b, "`: it holds ")?
+    put(&mut b, ct_misc.problem_text(why))?
+    let msg = text_of(ck, &b)?
+    b.deinit()
+    let label = ck.ds().text("not a comptime parameter type")?
+    let help = ck
+        .ds()
+        .text(
+            "comptime arguments are frozen values: integers, bools, floats, aggregates, shared references and slices of them, and functions (decisions D-142)",
+        )?
+    _ = state.report_once_full(ck, "T001", msg, span, label, &NO_LABELS, Some(help))?
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// Reflection and definition checks
+
+// port-partial: sema.Checker.reflect_dynamic (8q in progress: reflect / RF.applies through TEMP(8q) shims)
+/// A reflection member of a type known only while comptime code runs
+/// (`hir.HReflect`, asked by the interpreter): its value, or None after a
+/// C009 (reported).  `name` the `has` argument's bytes; `arg_type` the
+/// `satisfies` argument when it is a type (None: not a type).
+pub fn reflect_dynamic(
+    ck: &mut Checker,
+    member: []u8,
+    t: TypeId,
+    name: []u8,
+    arg_type: ?TypeId,
+    module: ?ids.ModId,
+    span: Span,
+) Abort!?Value {
+    if mem.eql(u8, member, "satisfies") {
+        // `t.satisfies(I)` over a type comptime code computes (phase 4g,
+        // D-198): the memoized answer, no quota beyond the call.
+        match arg_type {
+            Some(it) => {
+                let is_iface = match ck.ts.kind(it) {
+                    Ty.Interface(_) => true,
+                    _ => false,
+                }
+                if is_iface {
+                    if stub8s.unbuilt_interface(ck, it, span)? { return Ok(None) }
+                    let run = interfaces.satisfies(ck, t, it, module)?
+                    return Ok(Some(Value.Bool(run.len == 0)))
+                }
+            },
+            None => {},
+        }
+        var b = List(u8).init(ck.alloc)
+        errdefer b.deinit()
+        put(&mut b, "`")?
+        put_type(ck, &mut b, t)?
+        put(&mut b, ".satisfies(..)` needs an interface")?
+        let msg = text_of(ck, &b)?
+        b.deinit()
+        let label = ck.ds().text("not an interface")?
+        let help = ck.ds().text("`T.satisfies(I)` takes an interface (spec 3.2, 3.5)")?
+        state.error_full(ck, "C009", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+        return Ok(None)
+    }
+    match pending.reflect(ck, member, t, name, span, module)? {
+        Some(v) => return Ok(Some(v)),
+        None => {},
+    }
+    var b = List(u8).init(ck.alloc)
+    errdefer b.deinit()
+    pending.reflect_applies(ck, member, t, &mut b)?
+    if b.len() != 0 {
+        put(&mut b, " (decisions D-154)")?
+    } else {
+        put(
+            &mut b,
+            "a type's layout, fields, variants and kind are known once its definition is complete (decisions D-154, D-161)",
+        )?
+    }
+    let help = text_of(ck, &b)?
+    b.clear()
+    put(&mut b, "`")?
+    put_type(ck, &mut b, t)?
+    put(&mut b, ".")?
+    put(&mut b, member)?
+    put(&mut b, "` cannot be computed at compile time")?
+    let msg = text_of(ck, &b)?
+    b.deinit()
+    let label = ck.ds().text("the reflection member does not apply")?
+    state.error_full(ck, "C009", msg, Some(span), label, &NO_LABELS, &NO_NOTES, Some(help))?
+    Ok(None)
+}
+
+// port-partial: sema.Checker.definition_check (8q in progress: scopes, HFunction and the body check through TEMP(8q) shims)
+/// Checks the body of a template whose comptime parameters all hold code
+/// (`Tokens`, `Ast(K)`, ...) once at its definition (D-170): each such
+/// parameter is a comptime constant of unknown value, so the comptime code
+/// using it is checked but not evaluated.  The HIR is dropped.  When it
+/// reports errors, calls of the template report nothing more
+/// (`body_errors`).
+pub fn definition_check(ck: &mut Checker, sym: SymId) Abort!void {
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let fd = match ck.ast.get(x.decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(fd) => fd,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let body = fd.body ?? return Ok({})
+    let f = fn_sym(ck, sym) ?? return Err(Abort.Internal)
+    let errors_before = ck.ds.error_count()
+    let n_closures = ck.closure_fns.len()
+    let prev = state.enter(ck, x.module)
+    let dc = ck.v.defn_checks +% 1
+    ck.v().defn_checks = dc
+    let env = state.fn_sema(ck, sym).env
+    let scope = pending.new_env_scope(ck, env)?
+    var params = List(u32).init(ck.alloc)
+    errdefer params.deinit()
+    var ok = true
+    let n = ck.ast.list(fd.params).len
+    var i: usize = 0
+    while i < n {
+        let pn = *(ck.ast.list(fd.params).get(i) ?? break)
+        i = i +% 1
+        let p = param_at(ck, pn) ?? return Err(Abort.Internal)
+        let pty = stub8s.eval_type(ck, p.ty, f.owner, sym)?
+        if core.is_err(pty) {
+            ok = false
+            continue
+        }
+        if p.is_comptime {
+            if not mem.eql(u8, ck.ast.names.get(p.name), "_") {
+                let pname = state.sym_text(ck, p.name)?
+                pending.env_define_const(ck, scope, pname, p.hygiene as i64, ConstValue {
+                    kind: state.CV_VALUE,
+                    ty: pty,
+                    value: CtVal.None
+                })?
+            }
+        } else {
+            let pname = state.sym_text(ck, p.name)?
+            let id = params.len().truncate(i64)
+            let l = ck.hir().add_local(hir.HLocal {
+                    name: pname,
+                    ty: pty,
+                    mutable: false,
+                    span: p.name_span,
+                    is_param: true,
+                    id: id,
+                    topic: false,
+                    hygiene: p.hygiene as i64,
+                })?
+            oom(params.push(l))?
+        }
+    }
+    var ret = types.VOID
+    if ok {
+        match fd.ret {
+            Some(rn) => {
+                ret = stub8s.eval_type(ck, rn, f.owner, sym)?
+                if core.is_err(ret) { ok = false }
+            },
+            None => {},
+        }
+    }
+    if ok {
+        pending.check_definition_body(ck, sym, params.as_slice(), ret, scope, body)?
+    }
+    params.deinit()
+    let dc2 = ck.v.defn_checks -% 1
+    ck.v().defn_checks = dc2
+    state.leave(ck, prev)
+    // The closures of the dropped HIR are not the program's (each instance
+    // makes its own).
+    ck.closure_fns().truncate(n_closures)
+    if ck.ds.error_count() > errors_before {
+        var fs = state.fn_sema(ck, sym)
+        fs.body_errors = true  // its calls report nothing more (no duplicates per instance)
+        state.set_fn_sema(ck, sym, fs)?
+    }
+    Ok({})
+}

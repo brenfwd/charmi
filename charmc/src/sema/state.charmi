@@ -18,9 +18,13 @@
 
 import ast
 import ast.Ast
+import ct.canon
 import ct.eval.LocalValue
 import ct.eval.MemoHit
+import ct.freeze
+import ct.freeze.FreezeKey
 import ct.memory.Origins
+import ct.type_keys.TypeKeys
 import ct.value.VSlice
 import ct.value.Value
 import ct.value.Values
@@ -51,9 +55,12 @@ import resolve.Resolve
 import sema.body.NameId
 import sema.body.TopicCtx
 import sema.core
+import sema.ct_misc
 import sema.intrinsics
 import sema.layout_checks
+import sema.templates
 import std.collections.List
+import std.collections.Set
 import std.mem
 import std.mem.Allocator
 import support.bigint.Int
@@ -64,6 +71,7 @@ import types
 import types.Types
 
 /// A `report_once` key: (code, file, start, end, prechecking).
+// port-partial: sema.Mismatch (8q in progress)
 /// Why a type fails one member of an interface (charmi0's `sema.Mismatch`,
 /// D-193): the member (an index of `Types.members`), the note, and the
 /// type's member that differs.
@@ -71,6 +79,11 @@ pub const Mismatch = struct {
     pub member: u32,
     pub note: Text,
     pub at: ?Span,
+}
+
+// port-partial: sema.Mismatch.__init__ (8q in progress)
+pub fn mismatch(member: u32, note: Text, at: ?Span) Mismatch {
+    Mismatch { member: member, note: note, at: at }
 }
 
 /// A run of `Checker.mismatches`: one `satisfies` answer.
@@ -94,6 +107,7 @@ pub const SatKey = struct {
     }
 }
 
+// port-partial: sema.MemberBinding (8q in progress)
 /// What a definition check resolved one use of a constrained parameter to
 /// (charmi0's `MemberBinding`, D-199): the use (an AST node), the member
 /// (`Types.members`), the parameter's name (types pool), the receiver's
@@ -105,6 +119,17 @@ pub const MemberBinding = struct {
     pub param: Text,
     pub derefs: u32,
     pub narrowed: bool,
+}
+
+// port-partial: sema.MemberBinding.__init__ (8q in progress)
+pub fn member_binding(
+    node: u32,
+    member: u32,
+    param: Text,
+    derefs: u32,
+    narrowed: bool,
+) MemberBinding {
+    MemberBinding { node: node, member: member, param: param, derefs: derefs, narrowed: narrowed }
 }
 
 /// TEMP(8s): the sema fields of a `FnSymbol` 8s reads and writes, until 8h
@@ -367,6 +392,171 @@ pub const CV_BOOL: u8 = 2
 pub const CV_INT: u8 = 3
 pub const CV_FLOAT: u8 = 4
 pub const CV_VALUE: u8 = 5
+/// charmi0's "opaque" (a pre-check type parameter's value, D-148).
+pub const CV_OPAQUE: u8 = 6
+/// charmi0's "runtime" (a run-time local seen by a constructed type, D-146).
+pub const CV_RUNTIME: u8 = 7
+
+/// One memoized comptime call (charmi0's `CT.MemoEntry`; 8o's linear
+/// `ct.memory.MemoEntry` flattened: `arg_spans` are the `memo_arg_spans`
+/// rows of this entry).
+pub const MemoRec = struct {
+    pub state: u8,
+    pub value: Value,
+    pub partial: ?TypeId,
+    pub display: Text,
+    pub span: ?Span,
+    pub made: u32,
+    pub started: bool,
+    pub precheck_only: bool,
+    pub saved_precheck: i64,
+    pub note: Text,
+    pub first_diag: u32,
+    pub has_result: bool,
+}
+
+/// One `MemoEntry.arg_spans` entry of memo entry `entry`.
+pub const MemoArgSpan = struct {
+    pub entry: u32,
+    pub name: Text,
+    pub span: Span,
+}
+
+/// One comptime binding of an instance (`FnSymbol.comptime_binds`): the
+/// parameter's name, its value and where the call wrote it (`arg_spans`;
+/// `NO_SPAN`: none).
+pub const InstBind = struct {
+    pub sym: SymId,
+    pub name: Text,
+    pub cv: ConstValue,
+    pub span: Span,
+}
+
+/// Runs the freezer over `v` (charmi0's `CT.Freezer(diags, site, label).run(v,
+/// ty)`): the frozen value, None when it failed (reported).
+pub fn freeze_value(ck: &mut Checker, v: Value, ty: TypeId, site: Span, label: Text) Abort!?Value {
+    ck.freeze_memo.clear()
+    var fz = freeze.Freezer {
+        vs: &mut ck.cvals,
+        ts: &mut ck.ts,
+        ds: &mut ck.ds,
+        og: &mut ck.origins,
+        site: site,
+        site_label: label,
+        failed: false,
+        memo: &mut ck.freeze_memo,
+    }
+    let out = freeze.run(&mut fz, v, ty)?
+    if fz.failed { return Ok(None) }
+    Ok(Some(out))
+}
+
+/// `CT.canonical_text(v, ty, self.type_keys)`, appended to `out`.
+pub fn canonical_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
+    ct.canon.canonical_text(&mut ck.cvals, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty, &mut ck.tkeys)
+}
+
+/// `comptime_param_problem(ty, set())` (sema/ct_misc.charmi).
+pub fn comptime_param_problem(ck: &mut Checker, ty: TypeId) Abort!u8 {
+    var visiting = Set(TypeId).init(ck.alloc)
+    let r = sema.ct_misc.comptime_param_problem(&mut ck.ts, ty, &mut visiting)
+    visiting.deinit()
+    r
+}
+
+/// `T.TupleType(elems)`.
+pub fn mk_tuple(ck: &mut Checker, elems: []TypeId) Abort!TypeId { ck.ts.tuple(elems) }
+
+/// `T.SliceType(elem, mut_)`.
+pub fn mk_slice(ck: &mut Checker, elem: TypeId, mut_: bool) Abort!TypeId { ck.ts.slice(elem, mut_) }
+
+/// `T.RawPtrType(pointee, mut_, nullable)`.
+pub fn mk_raw_ptr(ck: &mut Checker, pointee: TypeId, mut_: bool, nullable: bool) Abort!TypeId {
+    ck.ts.raw_ptr(pointee, mut_, nullable)
+}
+
+/// `CT.slice_bytes(v)` over `vals`, appended to `out` (false: not bytes).
+pub fn slice_bytes(ck: &mut Checker, v: VSlice, out: &mut List(u8)) Abort!bool {
+    ct.canon.slice_bytes(&mut ck.cvals, v, out)
+}
+
+/// The elements a `comptime for` walks of the array, `&[N]T` or slice value
+/// `v` (`v.elems`, the bytes of a data object, or `peek_quiet`'s
+/// aggregate), appended to `out`; false when `v` is none of those.
+pub fn iter_elems(ck: &mut Checker, v: Value, out: &mut List(Value)) Abort!bool {
+    let (agg, start, len) = match v {
+        Value.Agg(a) => (a, 0i64, -1i64),
+        Value.Ref(r) => {
+            let o = ck.cvals.obj(r.obj)
+            if o.has_data and r.path.len == 0 {
+                var i: i64 = 0
+                while i < (o.data_len as i64) {
+                    let b = ck.cvals.data_byte(&o, i) ?? 0
+                    oom(out.push(Value.Int(Int.of(b as i64))))?
+                    i = i +% 1
+                }
+                return Ok(true)
+            }
+            match ct.canon.peek_quiet(&mut ck.cvals, r.obj, r.path)? {
+                Value.Agg(a) => (a, 0i64, -1i64),
+                _ => return Ok(false),
+            }
+        },
+        Value.Slice(sl) => {
+            let o = ck.cvals.obj(sl.obj)
+            if o.has_data {
+                var i = sl.start
+                while i < sl.start +% sl.length {
+                    let b = ck.cvals.data_byte(&o, i) ?? 0
+                    oom(out.push(Value.Int(Int.of(b as i64))))?
+                    i = i +% 1
+                }
+                return Ok(true)
+            }
+            match ct.canon.peek_quiet(&mut ck.cvals, sl.obj, sl.path)? {
+                Value.Agg(a) => (a, sl.start, sl.length),
+                _ => return Ok(false),
+            }
+        },
+        _ => return Ok(false),
+    }
+    let n = if len < 0 { ck.cvals.agg_of(agg).len as i64 } else { len }
+    var j: i64 = 0
+    while j < n {
+        oom(out.push(ck.cvals.elem(agg, start +% j)))?
+        j = j +% 1
+    }
+    Ok(true)
+}
+
+/// The big integer `v` (`Ints.from_i128`).
+pub fn int_from_i128(ck: &mut Checker, v: i128) Abort!Int {
+    match ck.ints.from_i128(v) {
+        Ok(i) => Ok(i),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// A diagnostics-pool text copied to the types pool.
+pub fn ds_to_ttext(ck: &mut Checker, t: Text) Abort!Text { ck.ts.name(ck.ds.get_text(t)) }
+
+/// `str(v)` of the big integer `v`, appended to `out`.
+pub fn write_int(ck: &mut Checker, v: Int, out: &mut List(u8)) Abort!void {
+    match ck.ints.write_dec(out, v) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+/// `CT.display_text(v, ty)`, appended to `out`.
+pub fn display_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
+    ct.canon.display_text(&mut ck.cvals, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty, 8)
+}
+
+/// `CT.link_arg_text(v, ty)`, appended to `out`.
+pub fn link_arg_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
+    ct.canon.link_arg_text(&mut ck.cvals, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty)
+}
 
 /// sema's attributes of a `resolve.FnSymbol` (charmi0 keeps them on the
 /// symbol; charmc keeps them here, `Checker.fn_sema`, by symbol).  Lists
@@ -797,6 +987,18 @@ pub const Checker = linear struct {
     pub satisfy_memo: OrderedMap(SatKey, MismatchRun),
     // from: charmc: the mismatches `satisfy_memo`'s runs index (8s)
     pub mismatches: List(Mismatch),
+    // from: sema.Checker.type_keys (CT.TypeKeys)
+    pub tkeys: TypeKeys,
+    // from: charmc: the freezer's memo (cleared per run)
+    pub freeze_memo: List(FreezeKey),
+    // from: sema.Checker.memo's CT.MemoEntry records (ids of `memo`)
+    pub memo_recs: List(MemoRec),
+    // from: CT.MemoEntry.arg_spans, by entry
+    pub memo_arg_spans: List(MemoArgSpan),
+    // from: FnSymbol.comptime_binds and arg_spans, by instance
+    pub inst_binds: List(InstBind),
+    // from: FnSymbol.inherited_features (joined by `,`)
+    pub inst_features: OrderedMap(SymId, Text),
     // from: sema.Checker.default_instances
     pub default_instances: OrderedMap(NameId, SymId),
     // from: sema.Checker.default_templates
@@ -1038,6 +1240,12 @@ pub const Checker = linear struct {
             sig_memo: OrderedMap(u64, u32).init(alloc),
             satisfy_memo: OrderedMap(SatKey, MismatchRun).init(alloc),
             mismatches: List(Mismatch).init(alloc),
+            tkeys: TypeKeys.init(alloc),
+            freeze_memo: List(FreezeKey).init(alloc),
+            memo_recs: List(MemoRec).init(alloc),
+            memo_arg_spans: List(MemoArgSpan).init(alloc),
+            inst_binds: List(InstBind).init(alloc),
+            inst_features: OrderedMap(SymId, Text).init(alloc),
             default_instances: OrderedMap(NameId, SymId).init(alloc),
             default_templates: OrderedMap(u64, SymId).init(alloc),
             item_params: OrderedMap(u64, TypeId).init(alloc),
@@ -1182,6 +1390,12 @@ pub const Checker = linear struct {
             sig_memo,
             satisfy_memo,
             mismatches,
+            tkeys,
+            freeze_memo,
+            memo_recs,
+            memo_arg_spans,
+            inst_binds,
+            inst_features,
             default_instances,
             default_templates,
             item_params,
@@ -1308,6 +1522,12 @@ pub const Checker = linear struct {
         sig_memo.deinit()
         satisfy_memo.deinit()
         mismatches.deinit()
+        tkeys.deinit()
+        freeze_memo.deinit()
+        memo_recs.deinit()
+        memo_arg_spans.deinit()
+        inst_binds.deinit()
+        inst_features.deinit()
         default_instances.deinit()
         default_templates.deinit()
         item_params.deinit()
@@ -1464,20 +1684,14 @@ pub const Checker = linear struct {
         }
     }
 
-    /// `Checker.memo_entry` (8q's).
+    /// `Checker.memo_entry` (sema/templates.charmi).
     pub fn memo_entry(self: &mut Self, f: FnId, args: []Value, span: Span) Abort!MemoHit {
-        let _ = f
-        let _ = args
-        let _ = span
-        driver.not_ported(&mut self.ds, "sema.Checker.memo_entry")?
-        Err(Abort.CompileError)
+        sema.templates.memo_entry(self, f, args, span)
     }
 
-    /// `Checker.memo_start` (8q's).
+    /// `Checker.memo_start` (sema/templates.charmi).
     pub fn memo_start(self: &mut Self, entry: u32) Abort!void {
-        let _ = entry
-        driver.not_ported(&mut self.ds, "sema.Checker.memo_start")?
-        Err(Abort.CompileError)
+        sema.templates.memo_start(self, entry)
     }
 
     /// `Checker.option_of` for the evaluator (sema.layout_checks).
@@ -1488,8 +1702,8 @@ pub const Checker = linear struct {
         layout_checks.result_of(self, ok, err)
     }
 
-    // TEMP(8p): 8q's `Checker.dyn_instance`.
-    /// `Checker.dyn_instance` (8q's): NONE when reported.
+    /// `Checker.dyn_instance` (sema/templates.charmi): NONE when reported.
+    /// The evaluator's arena `vals` is the checker's for the call.
     pub fn dyn_instance(
         self: &mut Self,
         vals: &mut Values,
@@ -1498,17 +1712,31 @@ pub const Checker = linear struct {
         param_types: hir.IdRun,
         span: Span,
     ) Abort!FnId {
-        let _ = vals
-        let _ = template
-        let _ = args
-        let _ = param_types
-        let _ = span
-        driver.not_ported(&mut self.ds, "sema.Checker.dyn_instance")?
-        Ok(ids.NONE)
+        var dargs = List(sema.templates.DynArg).init(self.alloc)
+        let pts = self.hir.ids_of(param_types)
+        var i: usize = 0
+        var r: Abort!void = Ok({})
+        while i < args.len {
+            let v = *(args.get(i) ?? break)
+            let t = *(pts.get(i) ?? break)
+            r = oom(dargs.push(sema.templates.DynArg { v: v, ty: t }))
+            if r.is_err() { break }
+            i = i +% 1
+        }
+        mem.swap(Values, &mut self.cvals, vals)
+        let out = match r {
+            Ok(_) => sema.templates.dyn_instance(self, template.i, dargs.as_slice(), span),
+            Err(e) => Err(e),
+        }
+        mem.swap(Values, &mut self.cvals, vals)
+        dargs.deinit()
+        match out? {
+            Some(f) => Ok(f),
+            None => Ok(ids.NONE),
+        }
     }
 
-    // TEMP(8p): 8q's `Checker.reflect_dynamic`.
-    /// `Checker.reflect_dynamic` (8q's): None when reported.
+    /// `Checker.reflect_dynamic` (sema/templates.charmi): None when reported.
     pub fn reflect_dynamic(
         self: &mut Self,
         vals: &mut Values,
@@ -1518,18 +1746,13 @@ pub const Checker = linear struct {
         module: hir.Opaque,
         span: Span,
     ) Abort!?Value {
-        let _ = vals
-        let _ = member
-        let _ = ty
-        let _ = arg
-        let _ = module
-        let _ = span
-        driver.not_ported(&mut self.ds, "sema.Checker.reflect_dynamic")?
-        Ok(None)
+        mem.swap(Values, &mut self.cvals, vals)
+        let out = reflect_dynamic_in(self, member, ty, arg, module, span)
+        mem.swap(Values, &mut self.cvals, vals)
+        out
     }
 
-    // TEMP(8p): 8q's `Checker.make_nominal`.
-    /// `Checker.make_nominal` (8q's): None when reported.
+    /// `Checker.make_nominal` (sema/templates.charmi): None when reported.
     pub fn make_nominal(
         self: &mut Self,
         vals: &mut Values,
@@ -1537,21 +1760,25 @@ pub const Checker = linear struct {
         binds: []LocalValue,
         memo: u32,
     ) Abort!?TypeId {
-        let _ = vals
-        let _ = e
-        let _ = binds
-        let _ = memo
-        driver.not_ported(&mut self.ds, "sema.Checker.make_nominal")?
-        Ok(None)
+        var lv = List(sema.templates.LocalValue).init(self.alloc)
+        var r: Abort!void = Ok({})
+        for b in binds {
+            r = oom(lv.push(sema.templates.LocalValue { local: b.local, v: b.value }))
+            if r.is_err() { break }
+        }
+        mem.swap(Values, &mut self.cvals, vals)
+        let out = match r {
+            Ok(_) => sema.templates.make_nominal(self, e, lv.as_slice(), memo),
+            Err(e2) => Err(e2),
+        }
+        mem.swap(Values, &mut self.cvals, vals)
+        lv.deinit()
+        out
     }
 
-    /// `Checker.memo_finish` (8q's).
+    /// `Checker.memo_finish` (sema/templates.charmi).
     pub fn memo_finish(self: &mut Self, entry: u32, v: ?Value, ret: TypeId) Abort!bool {
-        let _ = entry
-        let _ = v
-        let _ = ret
-        driver.not_ported(&mut self.ds, "sema.Checker.memo_finish")?
-        Err(Abort.CompileError)
+        sema.templates.memo_finish(self, entry, v, ret)
     }
 
     // port-partial: sema.Checker.ident_ctx (8r in progress)
@@ -1752,6 +1979,14 @@ pub const Checker = linear struct {
         &mut self.satisfy_memo
     }
     pub fn mismatches(self: &mut Self) &mut List(Mismatch) { &mut self.mismatches }
+    pub fn vals(self: &mut Self) &mut Values { &mut self.cvals }
+    pub fn origins(self: &mut Self) &mut Origins { &mut self.origins }
+    pub fn tkeys(self: &mut Self) &mut TypeKeys { &mut self.tkeys }
+    pub fn freeze_memo(self: &mut Self) &mut List(FreezeKey) { &mut self.freeze_memo }
+    pub fn memo_recs(self: &mut Self) &mut List(MemoRec) { &mut self.memo_recs }
+    pub fn memo_arg_spans(self: &mut Self) &mut List(MemoArgSpan) { &mut self.memo_arg_spans }
+    pub fn inst_binds(self: &mut Self) &mut List(InstBind) { &mut self.inst_binds }
+    pub fn inst_features(self: &mut Self) &mut OrderedMap(SymId, Text) { &mut self.inst_features }
     pub fn default_instances(self: &mut Self) &mut OrderedMap(NameId, SymId) {
         &mut self.default_instances
     }
@@ -2250,3 +2485,39 @@ pub fn push_ast_text(ck: &mut Checker, t: Text) Abort!void { ck.ds.push(ck.ast.b
 
 /// A text of the AST's pool copied to the diagnostics pool (8i).
 pub fn ast_text_to_ds(ck: &mut Checker, t: Text) Abort!Text { ck.ds.text(ck.ast.bytes(t)) }
+
+fn reflect_dynamic_in(
+    ck: &mut Checker,
+    member: Text,
+    ty: TypeId,
+    arg: ?Value,
+    module: hir.Opaque,
+    span: Span,
+) Abort!?Value {
+    var mb = List(u8).init(ck.alloc)
+    errdefer mb.deinit()
+    oom(mb.extend_from_slice(ck.ds.get_text(member)))?
+    var name = List(u8).init(ck.alloc)
+    errdefer name.deinit()
+    var arg_type: ?TypeId = None
+    match arg {
+        Some(Value.Slice(sl)) => if mem.eql(u8, mb.as_slice(), "has") {
+            if not ct.canon.slice_bytes(&mut ck.cvals, sl, &mut name)? { name.clear() }
+        },
+        Some(Value.Type(t)) => { arg_type = Some(t) },
+        _ => {},
+    }
+    let ms: ?ModId = if module.kind == 0 { None } else { Some(module.i) }
+    let out = sema.templates.reflect_dynamic(
+        ck,
+        mb.as_slice(),
+        ty,
+        name.as_slice(),
+        arg_type,
+        ms,
+        span,
+    )
+    name.deinit()
+    mb.deinit()
+    out
+}
