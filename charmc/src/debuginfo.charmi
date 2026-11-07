@@ -244,7 +244,7 @@ pub fn setup(
     m: &mut llvmir.Module,
     c: &Cir,
     prog: &cir.Program,
-    ds: &Diagnostics,
+    ds: &SrcMap,
 ) Abort!void {
     let optimized = di.optimized
     let e = nb(m.alloc)
@@ -275,6 +275,101 @@ pub fn setup(
     let f2: [3]Val = [k2, s2, k3]
     let md2 = m.add_metadata(&f2)?
     m.add_named_metadata("llvm.module.flags", md2)?
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// The sources' paths and lines (a copy of the diagnostics' file table, so
+// codegen holds no reference to `Diagnostics`)
+
+const SrcFile = struct {
+    path: (u32, u32),
+    vpath: (u32, u32),
+    text: (u32, u32),
+    lines: (u32, u32),
+}
+
+/// What debug information reads of the source files: paths and line
+/// starts by 8d's file id.  Linear: `src_free`.
+pub const SrcMap = linear struct {
+    bytes: List(u8),
+    starts: List(u32),
+    files: List(SrcFile),
+
+    fn sl(self: &Self, r: (u32, u32)) []u8 {
+        self.bytes.as_slice().slice(r.0 as usize, r.1 as usize) ?? ""
+    }
+
+    pub fn file_path(self: &Self, id: u32) []u8 {
+        match self.files.get(id as usize) {
+            Some(f) => self.sl(f.path),
+            None => "",
+        }
+    }
+
+    pub fn value_path(self: &Self, id: u32) []u8 {
+        match self.files.get(id as usize) {
+            Some(f) => self.sl(f.vpath),
+            None => "",
+        }
+    }
+
+    /// The 1-based line and column (in code points) of byte `offset`.
+    pub fn line_col(self: &Self, id: u32, offset: u32) (u32, u32) {
+        let f = *(self.files.get(id as usize) ?? return (1, 1))
+        let (la, lb) = f.lines
+        var lo: u32 = 0
+        var hi: u32 = if lb > la { lb -% la -% 1 } else { 0 }
+        while lo < hi {
+            let mid = lo +% (hi -% lo +% 1) / 2
+            let st = *(self.starts.get((la +% mid) as usize) ?? &0u32)
+            if st <= offset { lo = mid } else { hi = mid -% 1 }
+        }
+        let ls = *(self.starts.get((la +% lo) as usize) ?? &0u32)
+        (lo +% 1, diagnostics.code_points(self.sl(f.text), ls, offset) +% 1)
+    }
+}
+
+pub fn src_empty(alloc: Allocator) SrcMap {
+    SrcMap {
+        bytes: List(u8).init(alloc),
+        starts: List(u32).init(alloc),
+        files: List(SrcFile).init(alloc)
+    }
+}
+
+pub fn src_free(m: SrcMap) void {
+    let SrcMap { bytes, starts, files } = m
+    bytes.deinit()
+    starts.deinit()
+    files.deinit()
+}
+
+fn src_put(m: &mut SrcMap, b: []u8) Abort!(u32, u32) {
+    let a = m.bytes.len().truncate(u32)
+    oom(m.bytes.extend_from_slice(b))?
+    Ok((a, m.bytes.len().truncate(u32)))
+}
+
+/// Copies the file table of `ds` into `m`.
+pub fn src_fill(m: &mut SrcMap, ds: &Diagnostics) Abort!void {
+    var id: u32 = 0
+    while id < ds.file_count() {
+        let f = ds.file(id) ?? return Err(Abort.Internal)
+        let path = src_put(m, ds.get_text(f.path))?
+        let vpath = src_put(m, ds.get_text(f.value_path))?
+        let text = src_put(m, ds.file_text(id))?
+        let la = m.starts.len().truncate(u32)
+        oom(m.starts.push(0))?
+        var i: u32 = 0
+        for ch in ds.file_text(id) {
+            i = i +% 1
+            if ch == 10 { oom(m.starts.push(i))? }
+        }
+        let lb = m.starts.len().truncate(u32)
+        oom(m.files.push(SrcFile { path: path, vpath: vpath, text: text, lines: (la, lb) }))?
+        id = id +% 1
+    }
     Ok({})
 }
 
@@ -435,7 +530,7 @@ pub fn tuple(di: &mut DebugInfo, m: &mut llvmir.Module, items: []?Val) Abort!Val
 /// The `DIFile` of file `src` (NONE: `<unknown>`): base name and absolute
 /// directory; a dependency's file is named by its place in its package
 /// (`<dep>/util`, D-424).
-pub fn file_node(di: &mut DebugInfo, m: &mut llvmir.Module, ds: &Diagnostics, src: u32) Abort!Val {
+pub fn file_node(di: &mut DebugInfo, m: &mut llvmir.Module, ds: &SrcMap, src: u32) Abort!Val {
     let key = if src == NONE { 0u32 } else { src +% 1 }
     match di.files.get(&key) {
         Some(v) => return Ok(*v),
@@ -473,9 +568,8 @@ pub fn file_node(di: &mut DebugInfo, m: &mut llvmir.Module, ds: &Diagnostics, sr
         oom(directory.extend_from_slice(d))?
     }
     if src != NONE {
-        let f = ds.file(src) ?? return Err(Abort.Internal)
-        let vp = ds.get_text(f.value_path)
-        let p = ds.get_text(f.path)
+        let vp = ds.value_path(src)
+        let p = ds.file_path(src)
         if not mem.eql(u8, vp, p) and not mem.starts_with(u8, vp, "<std>") {
             directory.clear()
             oom(directory.extend_from_slice("<dep>/"))?
@@ -511,7 +605,7 @@ pub fn file_node(di: &mut DebugInfo, m: &mut llvmir.Module, ds: &Diagnostics, sr
 pub fn location(
     di: &mut DebugInfo,
     m: &mut llvmir.Module,
-    ds: &Diagnostics,
+    ds: &SrcMap,
     sub: &Subprogram,
     span: ?Span,
 ) Abort!Val {
@@ -559,7 +653,7 @@ pub fn subprogram(
     m: &mut llvmir.Module,
     c: &Cir,
     ts: &mut Types,
-    ds: &Diagnostics,
+    ds: &SrcMap,
     f: &Function,
     llfn: Val,
     internal: bool,
@@ -627,7 +721,7 @@ pub fn subprogram(
 pub fn startup_subprogram(
     di: &mut DebugInfo,
     m: &mut llvmir.Module,
-    ds: &Diagnostics,
+    ds: &SrcMap,
     llfn: Val,
     entry: &Function,
     internal: bool,
@@ -700,7 +794,7 @@ pub fn declare_locals(
     b: &mut llvmir.Builder,
     c: &Cir,
     ts: &mut Types,
-    ds: &Diagnostics,
+    ds: &SrcMap,
     f: &Function,
     sub: &Subprogram,
     allocas: []Val,
@@ -756,7 +850,7 @@ pub fn declare_local(
     bld: &mut llvmir.Builder,
     c: &Cir,
     ts: &mut Types,
-    ds: &Diagnostics,
+    ds: &SrcMap,
     loc: &Local,
     sub: &Subprogram,
     alloca: Val,
@@ -1424,7 +1518,7 @@ pub fn round_up(n: i128, align: i128) i128 {
 pub fn set_location(
     di: &mut DebugInfo,
     m: &mut llvmir.Module,
-    ds: &Diagnostics,
+    ds: &SrcMap,
     sub: ?Subprogram,
     b: &mut llvmir.Builder,
     span: ?Span,

@@ -14,7 +14,10 @@ import cir.LocalKind
 import ct.image
 import ct.memory
 import ct.value
+import debuginfo
+import diagnostics
 import diagnostics.Abort
+import diagnostics.Diagnostics
 import diagnostics.Text
 import ids.TypeId
 import llvmir
@@ -321,6 +324,8 @@ pub const Options = struct {
     pub target: targets.TargetInfo,
     pub size_opt: bool,
     pub debug: bool,
+    /// The speed level is above 0 (debuginfo's `isOptimized`, 8w).
+    pub optimized: bool,
     pub main_stack: i64,
     pub errno_name: Text,
     pub spawn_chdir: Text,
@@ -396,6 +401,12 @@ pub const Gen = linear struct {
     pub has_recursive: bool,
     pub ptr_type: llvmir.Ty,
     pub empty_type: llvmir.Ty,
+    /// DWARF (`-g`, D-098): `has_dbg` says whether `dbg` is in use (8w).
+    pub has_dbg: bool,
+    pub dbg: debuginfo.DebugInfo,
+    pub src: debuginfo.SrcMap,
+    /// The Charmi `main` the start-up runs (its subprograms' line).
+    pub startup_fn: ?cir.Function,
 
     pub fn deinit(self: Self) void {
         let Gen {
@@ -434,6 +445,10 @@ pub const Gen = linear struct {
             has_recursive: _,
             ptr_type: _,
             empty_type: _,
+            has_dbg: _,
+            dbg,
+            src,
+            startup_fn: _,
         } = self
         m.deinit()
         layouts.deinit()
@@ -457,6 +472,8 @@ pub const Gen = linear struct {
         img_relocs.deinit()
         statics.deinit()
         depth_globals.deinit()
+        debuginfo.deinit(dbg)
+        debuginfo.src_free(src)
     }
 }
 
@@ -550,6 +567,12 @@ pub fn new_gen(
         has_recursive: false,
         ptr_type: p,
         empty_type: e,
+        has_dbg: opts.debug,
+        // isOptimized: the speed level above 0 (TEMP(8w): `Options` has no
+        // speed level yet; -g -O2 IR differs only in this flag).
+        dbg: debuginfo.new_debug_info(alloc, opts.optimized),
+        src: debuginfo.src_empty(alloc),
+        startup_fn: None,
     }
     Ok(g)
 }
@@ -1928,6 +1951,8 @@ pub const Fg = linear struct {
     pub sret: bool,
     pub entry: llvmir.Val,
     low: Set(u32),
+    /// The function's `DISubprogram` with -g (8w).
+    pub sub: ?debuginfo.Subprogram,
 
     pub fn deinit(self: Self) void {
         let Fg {
@@ -1941,6 +1966,7 @@ pub const Fg = linear struct {
             sret: _,
             entry: _,
             low,
+            sub: _,
         } = self
         allocas.deinit()
         blocks.deinit()
@@ -2053,6 +2079,7 @@ pub fn new_fg(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: u32, llfn: llvmir
         sret: sret,
         entry: llvmir.NONE,
         low: Set(u32).init(ts.alloc),
+        sub: None,
     })
 }
 
@@ -2083,6 +2110,12 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
         oom_v(fg.blocks.insert(bb.id, blk))?
     }
     g.m.position_at_end(&mut fg.b, entry)?
+    if g.has_dbg {
+        let internal = is_internal(g, fg.llfn)?
+        let sub = debuginfo.subprogram(&mut g.dbg, &mut g.m, c, ts, &g.src, &f, fg.llfn, internal)?
+        fg.b.dbg = sub.entry_loc
+        fg.sub = Some(sub)
+    }
     for k in 0u32..f.locals.len {
         let loc = local_of(c, &f, k)?
         let t = mem_type(g, ts, loc.ty)?
@@ -2092,6 +2125,20 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
         oom(fg.allocas.push(a))?
     }
     nm.deinit()
+    match fg.sub {
+        Some(sub) => debuginfo.declare_locals(
+            &mut g.dbg,
+            &mut g.m,
+            &mut fg.b,
+            c,
+            ts,
+            &g.src,
+            &f,
+            &sub,
+            fg.allocas.as_slice(),
+        )?,
+        None => {},
+    }
     var k: u32 = if fg.sret { 1 } else { 0 }
     for lid in c.params(&f) {
         let loc = local_of(c, &f, lid)?
@@ -2112,7 +2159,14 @@ pub fn fg_run(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg) Abort!voi
         let bb = *(c.block(&f, bid) ?? return Err(Abort.Internal))
         let blk = *(fg.blocks.get(&bb.id) ?? return Err(Abort.Internal))
         g.m.position_at_end(&mut fg.b, blk)?
-        for ins in c.inst_list(&bb) { inst(g, c, ts, fg, ins)? }
+        for ins in c.inst_list(&bb) {
+            set_location(g, fg, inst_span(&ins))?
+            inst(g, c, ts, fg, ins)?
+        }
+        match bb.term {
+            Some(t) => set_location(g, fg, term_span(&t))?,
+            None => {},
+        }
         term(g, c, ts, fg, &bb)?
     }
     reach.deinit()
@@ -2629,6 +2683,10 @@ fn entry_alloca(
     if fg.entry == llvmir.NONE { return Err(Abort.Internal) }
     var eb = llvmir.builder()
     g.m.position_at_start(&mut eb, fg.entry)?
+    match fg.sub {
+        Some(sub) => { eb.dbg = sub.entry_loc },
+        None => {},
+    }
     let mt = mem_type(g, ts, ty)?
     g.m.alloca(&mut eb, mt, None, name)
 }
@@ -2839,7 +2897,57 @@ fn intrinsic(
         mem.eql(u8, name, "arch.cpu_has") {
         return arch_intrinsic(g, c, ts, fg, rv, dest)
     }
-    // fiber.*, sys.*, heap.c_free: 8w (fibers, C facts).
+    if mem.eql(u8, name, "fiber.tls_slot") {
+        let gv = fiber_slot(g)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, gv, d, None)
+    }
+    if mem.eql(u8, name, "fiber.switch") {
+        let frm = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        let to = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        var host = List(u8).init(g.m.alloc)
+        errdefer host.deinit()
+        oom(host.extend_from_slice(g.m.triple_text()))?
+        let r = fg_fiber_switch(g, c, &mut fg.b, frm, to, host.as_slice())
+        host.deinit()
+        return r
+    }
+    if mem.eql(u8, name, "sys.errno_location") {
+        let f = errno_location(g, c)?
+        let none: [0]llvmir.Val = []
+        let r = call_v(g, fg, f, &none)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, r, d, None)
+    }
+    if mem.eql(u8, name, "sys.spawn_addchdir") {
+        let fa = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        let path = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let f = spawn_chdir(g, c)?
+        let args: [2]llvmir.Val = [fa, path]
+        let r = call_v(g, fg, f, &args)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, r, d, None)
+    }
+    if mem.eql(u8, name, "sys.c_layout") {
+        let gv = c_layout_global(g)?
+        let d = place_address(g, c, ts, fg, dest)?
+        return store(g, fg, gv, d, None)
+    }
+    if mem.eql(u8, name, "heap.c_free") {
+        // Phase 7h (D-519): `free_sized(p, size)` when the target's
+        // <stdlib.h> declares it, else `free(p)`.
+        let pv = operand(g, c, ts, fg, op_at(c, rv.args, 0)?)?
+        let n = operand(g, c, ts, fg, op_at(c, rv.args, 1)?)?
+        let (f, sized) = c_free_fn(g)?
+        if sized {
+            let args: [2]llvmir.Val = [pv, n]
+            let _ = call_v(g, fg, f, &args)?
+        } else {
+            let args: [1]llvmir.Val = [pv]
+            let _ = call_v(g, fg, f, &args)?
+        }
+        return Ok({})
+    }
     Err(todo(g, "codegen.FunctionGen.intrinsic"))
 }
 
@@ -3861,6 +3969,10 @@ fn bytes_slot(g: &mut Gen, fg: &mut Fg, n: i128, align: i128) Abort!llvmir.Val {
     if fg.entry == llvmir.NONE { return Err(Abort.Internal) }
     var eb = llvmir.builder()
     g.m.position_at_start(&mut eb, fg.entry)?
+    match fg.sub {
+        Some(sub) => { eb.dbg = sub.entry_loc },
+        None => {},
+    }
     let sz: i128 = if n < 1 { 1 } else { n }
     let i8t = g.m.int(8)?
     let at = g.m.array(i8t, sz.truncate(u64))?
@@ -4143,7 +4255,7 @@ fn term(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, bb: &cir.BasicB
         cir.Terminator.Return(r) => fg_ret(g, c, ts, fg, r)?,
         cir.Terminator.Unreachable(u) => {
             if u.hint {
-                let ins = g.m.unreachable(&mut fg.b)?
+                let ins = g.m.located_unreachable(&mut fg.b)?
                 let none: [0]llvmir.Val = []
                 let md = g.m.add_metadata(&none)?
                 g.m.set_metadata(ins, "charmi.hint", md)?
@@ -4151,7 +4263,12 @@ fn term(g: &mut Gen, c: &Cir, ts: &mut types.Types, fg: &mut Fg, bb: &cir.BasicB
             }
             let f = fg.f
             if not block_calls_never(c, ts, &f, bb)? { return Err(Abort.Internal) }
-            let _ = g.m.unreachable(&mut fg.b)?
+            // With -g: an `unreachable` that prints its `!dbg` location.
+            if fg.sub.is_some() {
+                let _ = g.m.located_unreachable(&mut fg.b)?
+            } else {
+                let _ = g.m.unreachable(&mut fg.b)?
+            }
         },
     }
     Ok({})
@@ -4244,6 +4361,7 @@ fn startup_gen(
 ) Abort!void {
     // `tests` >= 0 only for the test runner (`run` passes `test_count`).
     let t: i64 = if fid == g.prog.test_main { tests as i64 } else { -1 }
+    g.startup_fn = Some(func_of(c, fid)?)
     let sg = new_sg(g, llfn, t)?
     sg_run(g, &sg)
 }
@@ -4312,7 +4430,68 @@ fn sg_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
     let e = g.m.append_block(f, "entry")?
     var b = llvmir.builder()
     g.m.position_at_end(&mut b, e)?
+    // With -g: an artificial subprogram at the Charmi `main`'s line (D-098).
+    if g.has_dbg {
+        match g.startup_fn {
+            Some(entry) => {
+                let internal = is_internal(g, f)?
+                let sub = debuginfo.startup_subprogram(
+                    &mut g.dbg,
+                    &mut g.m,
+                    &g.src,
+                    f,
+                    &entry,
+                    internal,
+                )?
+                b.dbg = sub.entry_loc
+            },
+            None => {},
+        }
+    }
     Ok(b)
+}
+
+// cpu_detect's builder: no subprogram (charmi0 makes a plain IRBuilder).
+fn plain_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
+    let e = g.m.append_block(f, "entry")?
+    var b = llvmir.builder()
+    g.m.position_at_end(&mut b, e)?
+    Ok(b)
+}
+
+fn is_internal(g: &Gen, f: llvmir.Val) Abort!bool {
+    let l = g.m.linkage(f)?
+    Ok(l != llvmir.NONE and mem.eql(u8, g.m.text(l), "internal"))
+}
+
+// port-partial: codegen.FunctionGen.set_location (8w in progress: the Fg side)
+fn set_location(g: &mut Gen, fg: &mut Fg, span: ?diagnostics.Span) Abort!void {
+    if not g.has_dbg { return Ok({}) }
+    debuginfo.set_location(&mut g.dbg, &mut g.m, &g.src, fg.sub, &mut fg.b, span)
+}
+
+fn inst_span(i: &cir.Inst) ?diagnostics.Span {
+    match *i {
+        cir.Inst.Assign(x) => x.span,
+        cir.Inst.Call(x) => x.span,
+        cir.Inst.StorageLive(x) => x.span,
+        cir.Inst.StorageDead(x) => x.span,
+        cir.Inst.Discard(x) => x.span,
+        cir.Inst.Destructure(x) => x.span,
+        cir.Inst.IterEnd(x) => x.span,
+        cir.Inst.Forget(x) => x.span,
+        cir.Inst.ErrDeferBegin(x) => x.span,
+        cir.Inst.ErrDeferEnd(x) => x.span,
+    }
+}
+
+fn term_span(t: &cir.Terminator) ?diagnostics.Span {
+    match *t {
+        cir.Terminator.Goto(x) => x.span,
+        cir.Terminator.Branch(x) => x.span,
+        cir.Terminator.Return(x) => x.span,
+        cir.Terminator.Unreachable(x) => x.span,
+    }
 }
 
 // port-partial: codegen.StartupGen.slot (8v in progress)
@@ -5000,6 +5179,11 @@ fn c_entry_in(
     let entry = g.m.append_block(w, "entry")?
     var b = llvmir.builder()
     g.m.position_at_end(&mut b, entry)?
+    if g.has_dbg {
+        let internal = is_internal(g, w)?
+        let sub = debuginfo.startup_subprogram(&mut g.dbg, &mut g.m, &g.src, w, f, internal)?
+        b.dbg = sub.entry_loc
+    }
     let i8t = g.m.int(8)?
     for k0 in 0usize..(params.len +% 1) {
         var need: i128 = 16
@@ -5189,11 +5373,21 @@ pub fn generate(
     opts: Options,
     triple: []u8,
     data_layout: []u8,
+    ds: &Diagnostics,
     out: &mut List(u8),
     missing: &mut List(u8),
 ) Abort!void {
     let p = emitted_program(c, prog)?
     var g = new_gen(ts.alloc, p, opts, triple, data_layout)?
+    if g.has_dbg {
+        match debuginfo.src_fill(&mut g.src, ds) {
+            Ok(_) => {},
+            Err(e) => {
+                g.deinit()
+                return Err(e)
+            },
+        }
+    }
     let r0 = static_images(&mut g, c, ts, vs)
     let r = match r0 {
         Ok(_) => generate_in(&mut g, c, ts, out),
@@ -5211,6 +5405,10 @@ pub fn generate(
 
 fn generate_in(g: &mut Gen, c: &Cir, ts: &mut types.Types, out: &mut List(u8)) Abort!void {
     init_gen(g, c)?
+    if g.has_dbg {
+        let prog = g.prog
+        debuginfo.setup(&mut g.dbg, &mut g.m, c, &prog, &g.src)?
+    }
     run(g, c, ts, out)
 }
 
@@ -6822,7 +7020,7 @@ pub fn cpu_detect(g: &mut Gen) Abort!llvmir.Val {
     g.m.set_linkage(f, "internal")?
     g.m.add_fn_attr(f, "nounwind")?
     g.m.add_fn_attr(f, "noinline")?
-    var b = sg_builder(g, f)?
+    var b = plain_builder(g, f)?
     let i64t = g.m.int(64)?
     var bits = g.m.const_int(i64t, 0)?
     if ti.arch == targets.X86_64 {
