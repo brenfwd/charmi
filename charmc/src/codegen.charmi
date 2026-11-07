@@ -1,0 +1,284 @@
+// codegen: CIR to LLVM IR text (charmi0/codegen.py, phase 8v; spec 8.3).
+// The IR is built through llvmir.charmi (no LLVM here: docs/checklists/
+// phase8-plan.md "Wasm seed compatibility"); 8w adds emission.
+//
+// This first tranche ports codegen.py's module-level helpers; `ModuleGen`,
+// `FunctionGen` and `StartupGen` follow (scratch/HANDOFF-8v.md).
+
+import cabi
+import cir
+import cir.Cir
+import cir.ExternFn
+import cir.Local
+import cir.LocalKind
+import diagnostics.Abort
+import ids.TypeId
+import std.collections.List
+import std.collections.Set
+import std.mem
+import std.str.fmt_u64
+import types
+import types.Ty
+
+// from: codegen.INDIRECT_BYTES
+/// Aggregates larger than this many bytes are handled in memory only (D-065).
+pub const INDIRECT_BYTES: i128 = 64
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// port-partial: codegen.coerce_bytes (8v in progress)
+/// The scratch slot an aggregate passes through when coerced to the
+/// registers' types of `a`: at least 16 bytes and its parts', rounded to 16.
+pub fn coerce_bytes(size: i128, a: &cabi.ArgABI) i128 {
+    var n = if size > 16 { size } else { 16 }
+    var total: i128 = 0
+    for k in 0u32..a.nparts {
+        let p = if k == 0 { a.parts[0] } else { a.parts[1] }
+        let s = cabi.ct_size(p)
+        total = total +% (if s > 8 { s } else { 8 })
+    }
+    if total > n { n = total }
+    (n +% 15) / 16 *% 16
+}
+
+// port-partial: codegen.same_extern_signature (8v in progress)
+/// The same parameter and result types (raw pointers agree, D-375) and
+/// variadic-ness.
+pub fn same_extern_signature(c: &Cir, ts: &types.Types, a: &ExternFn, b: &ExternFn) bool {
+    let pa = c.ty_list(a.params)
+    let pb = c.ty_list(b.params)
+    if pa.len != pb.len or a.variadic != b.variadic or not types.same_c_abi_type(ts, a.ret, b.ret) {
+        return false
+    }
+    var i: usize = 0
+    while i < pa.len and i < pb.len {
+        if not types.same_c_abi_type(ts, pa[i], pb[i]) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+// port-partial: codegen.big_endian (8v in progress)
+/// An LLVM data layout string that says `E`.
+pub fn big_endian(data_layout: []u8) bool {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= data_layout.len {
+        let at_end = i == data_layout.len
+        let dash = match data_layout.get(i) {
+            Some(c) => *c == 45,
+            None => false,
+        }
+        if at_end or dash {
+            if i == start +% 1 {
+                match data_layout.get(start) {
+                    Some(c) => if *c == 69 { return true },
+                    None => {},
+                }
+            }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    false
+}
+
+// from: codegen.is_novalue
+/// Types with no value in LLVM signatures (void, never).
+pub fn is_novalue(t: TypeId) bool { t == types.VOID or t == types.NEVER }
+
+// from: codegen.is_indirect
+/// An array, struct, tuple or enum larger than `INDIRECT_BYTES`.
+pub fn is_indirect(ts: &mut types.Types, t: TypeId) Abort!bool {
+    let agg = match ts.kind(t) {
+        Ty.Array(_) => true,
+        Ty.Struct(_) => true,
+        Ty.Tuple(_) => true,
+        Ty.Enum(_) => true,
+        _ => false,
+    }
+    if not agg { return Ok(false) }
+    Ok(types.size_of(ts, t)? > INDIRECT_BYTES)
+}
+
+// port-partial: codegen.holds_wide_vector (8v in progress)
+/// A value of `t` holds (directly or in a struct, tuple or array field) an
+/// LLVM vector wider than 16 bytes.  An explicit work list; `seen` holds
+/// the structs already walked.
+pub fn holds_wide_vector(ts: &mut types.Types, t: TypeId) Abort!bool {
+    var work = List(TypeId).init(ts.alloc)
+    var seen = Set(u32).init(ts.alloc)
+    let r = wide_in(ts, t, &mut work, &mut seen)
+    work.deinit()
+    seen.deinit()
+    r
+}
+
+fn wide_in(
+    ts: &mut types.Types,
+    t: TypeId,
+    work: &mut List(TypeId),
+    seen: &mut Set(u32),
+) Abort!bool {
+    oom(work.push(t))?
+    loop {
+        let cur = work.pop() ?? break
+        match ts.kind(cur) {
+            Ty.Vector(v) => {
+                if v.elem == types.BOOL {
+                    if v.lanes > 16 { return Ok(true) }
+                } else if types.size_of(ts, cur)? > 16 {
+                    return Ok(true)
+                }
+            },
+            Ty.Array(a) => if a.length != 0 { oom(work.push(a.elem))? },
+            Ty.Tuple(e) => {
+                // Pushed in reverse so they are visited in order.
+                let n = ts.elems(e).len
+                var i = n
+                while i > 0 {
+                    i = i -% 1
+                    let x = *(ts.elems(e).get(i) ?? return Err(Abort.Internal))
+                    oom(work.push(x))?
+                }
+            },
+            Ty.Struct(_) => {
+                let fresh = match seen.insert(cur) {
+                    Ok(b) => b,
+                    Err(_) => return Err(Abort.Internal),
+                }
+                if fresh {
+                    var k = ts.field_count(cur)
+                    while k > 0 {
+                        k = k -% 1
+                        oom(work.push(ts.field_ty(cur, k)))?
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: codegen.by_pointer (8v in progress)
+/// A Charmi function takes a parameter (or returns a result) of `t` through
+/// a pointer: a large aggregate (D-065) or a wide vector inside (D-329).
+pub fn by_pointer(ts: &mut types.Types, t: TypeId) Abort!bool {
+    if is_indirect(ts, t)? { return Ok(true) }
+    holds_wide_vector(ts, t)
+}
+
+// port-partial: codegen.int_bits (8v in progress)
+pub fn int_bits(ts: &types.Types, t: TypeId) Abort!u32 {
+    if t == types.BOOL { return Ok(1) }
+    match types.int_base(ts, t) {
+        Some(b) => match types.int_info(ts, b) {
+            Some((bits, _)) => Ok(bits),
+            None => Err(Abort.Internal),
+        },
+        None => Err(Abort.Internal),  // CodegenInternalError: not an integer type
+    }
+}
+
+// port-partial: codegen.is_signed (8v in progress)
+pub fn is_signed(ts: &types.Types, t: TypeId) bool {
+    match types.int_base(ts, t) {
+        Some(b) => match types.int_info(ts, b) {
+            Some((_, s)) => s,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+// port-partial: codegen.type_align (8v in progress)
+/// ABI alignment in bytes (`types.align_of`); none is an internal error.
+pub fn type_align(ts: &mut types.Types, t: TypeId) Abort!i128 {
+    let a = types.align_of(ts, t)?
+    if a < 0 { return Err(Abort.Internal) }
+    Ok(a)
+}
+
+// port-partial: codegen.field_order (8v in progress)
+/// Declaration indices in memory order (D-010).
+pub fn field_order(ts: &mut types.Types, st: TypeId, out: &mut List(u32)) Abort!void {
+    for k in 0u32..ts.field_count(st) {
+        let fty = ts.field_ty(st, k)
+        let _ = type_align(ts, fty)?
+    }
+    types.struct_field_order(ts, st, out)
+}
+
+// port-partial: codegen.struct_type_name (8v in progress)
+/// `struct.<Name>.<index>` by `Program.structs` position; a control
+/// character is written `\xNN` (D-252).
+pub fn struct_type_name(out: &mut List(u8), name: []u8, index: u32) Abort!void {
+    oom(out.extend_from_slice("struct."))?
+    let hex = "0123456789abcdef"
+    for ch in name {
+        if ch < 32 or ch == 127 {
+            oom(out.extend_from_slice("\\x"))?
+            oom(out.push(hex[(ch >> 4) as usize]))?
+            oom(out.push(hex[(ch & 15) as usize]))?
+        } else {
+            oom(out.push(ch))?
+        }
+    }
+    oom(out.push(46))?
+    var buf: [20]u8 = [0u8] ** 20
+    oom(out.extend_from_slice(fmt_u64(&mut buf, index as u64)))
+}
+
+// port-partial: codegen.normalize_int (8v in progress)
+/// Two's-complement wrap of `value` into the signed range of `bits` (<= 128);
+/// i1 stays 0/1.
+pub fn normalize_int(value: i128, bits: u32) i128 {
+    if bits >= 128 or bits == 0 { return value }
+    let mask = (1u128.shl_wrapping(bits)) -% 1
+    let v = value.bit_cast(u128) & mask
+    if bits > 1 and (v >> (bits -% 1)) & 1 == 1 {
+        return (v | (0u128 -% 1 -% mask)).bit_cast(i128)
+    }
+    v.bit_cast(i128)
+}
+
+// port-partial: codegen.ext_attr (8v in progress)
+pub fn ext_attr(ts: &types.Types, t: TypeId) []u8 {
+    if t == types.BOOL { return "zeroext" }
+    match types.int_base(ts, t) {
+        Some(b) => match types.int_info(ts, b) {
+            Some((bits, signed)) => if bits < 32 {
+                return if signed { "signext" } else { "zeroext" }
+            },
+            None => {},
+        },
+        None => {},
+    }
+    ""
+}
+
+// port-partial: codegen.local_name (8v in progress)
+/// `name.id` for a named non-temporary local, else `_id`.
+pub fn local_name(out: &mut List(u8), c: &Cir, loc: &Local) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let is_temp = match loc.kind {
+        LocalKind.Temp => true,
+        _ => false,
+    }
+    match loc.name {
+        Some(n) => if not is_temp and n.len > 0 {
+            oom(out.extend_from_slice(c.bytes(n)))?
+            oom(out.push(46))?
+            return oom(out.extend_from_slice(fmt_u64(&mut buf, loc.id as u64)))
+        },
+        None => {},
+    }
+    oom(out.push(95))?
+    oom(out.extend_from_slice(fmt_u64(&mut buf, loc.id as u64)))
+}
