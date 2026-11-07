@@ -1,0 +1,4406 @@
+// borrow_fn: the per-function borrow checker of charmi0/borrow.py
+// (`_FnChecker`, `check_function`, `check_program`; phase 8n).  The type
+// queries it uses live in borrow.charmi.
+//
+// Port notes (docs/checklists/phase8n-linearity-borrow.md):
+// - charmi0's loan sets are sorted `List(u32)`; a may-hold state
+//   (`dict[local, set[loan]]`) is one sorted `List(u64)` of
+//   `(local << 32) | loan` pairs (SINK is local `borrow.SINK_LOCAL`), so
+//   "two states are equal iff they hold the same loans" is slice equality.
+// - Liveness sets are sorted `List(u32)` of local ids.
+// - The round-robin sweeps (`may_hold_sweep`, `liveness_sweep`) and
+//   `CHARMI0_DATAFLOW_CHECK` are not ported (the worklists replace them).
+
+import borrow
+import borrow.Loan
+import borrow.TypeMemos
+import cir
+import cir.BasicBlock
+import cir.Callee
+import cir.Cir
+import cir.Function
+import cir.Inst
+import cir.LocalKind
+import cir.Operand
+import cir.Place
+import cir.Proj
+import cir.Range
+import cir.Rvalue
+import cir.Terminator
+import dataflow
+import dataflow.RoundQueue
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids.TypeId
+import linearity
+import std.collections.List
+import std.collections.Map
+import std.collections.Set
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+import types
+import types.Ty
+import types.Types
+
+const NONE: u32 = 4294967295
+const SINK: u32 = 4294967294
+const NO_U32: [0]u32 = []
+const NO_U64: [0]u64 = []
+const NO_TEXTS: [0]Text = []
+const NO_LABELS: [0]Label = []
+const VALUE_DEPTH: u32 = 4096
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+// -- sorted u32 sets ---------------------------------------------------------------
+
+fn lower32(xs: []u32, x: u32) usize {
+    var lo: usize = 0
+    var hi = xs.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        let v = *(xs.get(mid) ?? return lo)
+        if v < x { lo = mid +% 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn shas(xs: []u32, x: u32) bool {
+    let i = lower32(xs, x)
+    match xs.get(i) {
+        Some(v) => *v == x,
+        None => false,
+    }
+}
+
+fn sadd(s: &mut List(u32), x: u32) Abort!void {
+    let i = lower32(s.as_slice(), x)
+    match s.get(i) {
+        Some(v) => if *v == x { return Ok({}) },
+        None => {},
+    }
+    match s.insert(i, x) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn sdel(s: &mut List(u32), x: u32) void {
+    let i = lower32(s.as_slice(), x)
+    let hit = match s.get(i) {
+        Some(v) => *v == x,
+        None => false,
+    }
+    if hit { let _ = s.remove(i) }
+}
+
+fn sunion(s: &mut List(u32), xs: []u32) Abort!void {
+    for x in xs { sadd(s, x)? }
+    Ok({})
+}
+
+// -- may-hold states ------------------------------------------------------------------
+
+fn hkey(local: u32, loan: u32) u64 { ((local as u64) << 32) | (loan as u64) }
+
+fn hlocal(x: u64) u32 { (x >> 32).truncate(u32) }
+
+fn hloan(x: u64) u32 { (x & 4294967295).truncate(u32) }
+
+fn lower64(xs: []u64, x: u64) usize {
+    var lo: usize = 0
+    var hi = xs.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        let v = *(xs.get(mid) ?? return lo)
+        if v < x { lo = mid +% 1 } else { hi = mid }
+    }
+    lo
+}
+
+// port-partial: borrow._FnChecker.held (slice 8n in progress)
+/// The loans `local` may hold, added to `out`.
+fn held(h: []u64, local: u32, out: &mut List(u32)) Abort!void {
+    var i = lower64(h, hkey(local, 0))
+    while i < h.len {
+        let x = *(h.get(i) ?? break)
+        if hlocal(x) != local { break }
+        sadd(out, hloan(x))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn holds_any(h: []u64, local: u32) bool {
+    let i = lower64(h, hkey(local, 0))
+    match h.get(i) {
+        Some(x) => hlocal(*x) == local,
+        None => false,
+    }
+}
+
+fn holds_loan(h: []u64, local: u32, loan: u32) bool {
+    let key = hkey(local, loan)
+    match h.get(lower64(h, key)) {
+        Some(x) => *x == key,
+        None => false,
+    }
+}
+
+// port-partial: borrow._FnChecker.add_hold (slice 8n in progress)
+fn add_hold(h: &mut List(u64), local: u32, loan: u32) Abort!void {
+    let key = hkey(local, loan)
+    let i = lower64(h.as_slice(), key)
+    match h.get(i) {
+        Some(v) => if *v == key { return Ok({}) },
+        None => {},
+    }
+    match h.insert(i, key) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn clear_local(h: &mut List(u64), local: u32) void {
+    let i = lower64(h.as_slice(), hkey(local, 0))
+    while true {
+        let hit = match h.get(i) {
+            Some(x) => hlocal(*x) == local,
+            None => false,
+        }
+        if not hit { break }
+        let _ = h.remove(i)
+    }
+}
+
+// port-partial: borrow._FnChecker.set_holds (slice 8n in progress)
+fn set_holds(h: &mut List(u64), local: u32, loans: []u32) Abort!void {
+    clear_local(h, local)
+    for l in loans { add_hold(h, local, l)? }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.empty_holds (slice 8n in progress)
+fn empty_holds(h: &mut List(u64)) void { h.clear() }
+
+fn copy_state(from: []u64, to: &mut List(u64)) Abort!void {
+    to.clear()
+    oom(to.extend_from_slice(from))
+}
+
+// -- the checker -----------------------------------------------------------------------
+
+const ReportKey = struct {
+    code: [4]u8,
+    local: i64,
+    span: ?Span,
+}
+
+const Inflow = struct {
+    lid: u32,
+    pos: u64,
+    span: ?Span,
+    block: u32,
+    msg: Text,
+    owner: u32,
+}
+
+const ParamAt = struct {
+    pid: u32,
+    span: ?Span,
+}
+
+/// Uses and defs of one instruction: runs of `Fc.ud_pool`.
+const Ud = struct {
+    us: u32,
+    ul: u32,
+    ds: u32,
+    dl: u32,
+}
+
+/// An argument whose loans its type cannot place (`opaque_args`): its
+/// type and a run of the loan pool.
+const Opaque = struct {
+    ty: TypeId,
+    start: u32,
+    len: u32,
+}
+
+// port-partial: borrow._FnChecker (slice 8n in progress)
+/// One function's borrow check.  It holds no reference: the CIR, types and
+/// diagnostics are passed to each function; it owns the program's
+/// `TypeMemos` while it runs (`check_function` hands them back).
+pub const Fc = linear struct {
+    pub fid: u32,
+    pub f: Function,
+    pub alloc: Allocator,
+    pub memos: TypeMemos,
+    loans: List(Loan),
+    /// `(block << 32) | inst index` -> loan id.
+    loan_at: Map(u64, u32),
+    local_ref: Map(u32, u32),
+    /// Sorted `(local << 32) | loan`: loans on places through `local`.
+    deref_loans: List(u64),
+    reported: List(ReportKey),
+    thread_refused: List(u32),
+    thread_loans: List(u32),
+    inflow: List(Inflow),
+    cur_block: u32,
+    ext_loan: Map(u32, u32),
+    returned_bad: List(u32),
+    fiber_stored: List(u32),
+    cur_loan: u32,
+    cur_h: List(u64),
+    cur_live: List(u32),
+    // The CFG: reverse postorder, block -> rpo position, predecessors.
+    order: List(u32),
+    rpo: List(u32),
+    pstart: List(u32),
+    preds: List(u32),
+    /// Block -> its out-state (a run of `outs_pool`; len NONE: none yet).
+    outs_pool: List(u64),
+    outs_at: List(Range),
+    /// Block -> its live-in set (a run of `live_pool`).
+    live_pool: List(u32),
+    live_at: List(Range),
+    view_report_block: u32,
+    view_params: List(u32),
+    view_param_at: List(ParamAt),
+    /// Block -> first index into `ud` (NONE: not computed).
+    ud_first: List(u32),
+    ud: List(Ud),
+    ud_pool: List(u32),
+    /// Block -> its liveness (gen, kill), runs of `gk_pool`.
+    gk_gen: List(Range),
+    gk_kill: List(Range),
+    gk_pool: List(u32),
+
+    // port-partial: borrow._FnChecker.__init__ (slice 8n in progress)
+    pub fn init(alloc: Allocator, fid: u32, f: Function, memos: TypeMemos) Fc {
+        Fc {
+            fid: fid,
+            f: f,
+            alloc: alloc,
+            memos: memos,
+            loans: List(Loan).init(alloc),
+            loan_at: Map(u64, u32).init(alloc),
+            local_ref: Map(u32, u32).init(alloc),
+            deref_loans: List(u64).init(alloc),
+            reported: List(ReportKey).init(alloc),
+            thread_refused: List(u32).init(alloc),
+            thread_loans: List(u32).init(alloc),
+            inflow: List(Inflow).init(alloc),
+            cur_block: NONE,
+            ext_loan: Map(u32, u32).init(alloc),
+            returned_bad: List(u32).init(alloc),
+            fiber_stored: List(u32).init(alloc),
+            cur_loan: NONE,
+            cur_h: List(u64).init(alloc),
+            cur_live: List(u32).init(alloc),
+            order: List(u32).init(alloc),
+            rpo: List(u32).init(alloc),
+            pstart: List(u32).init(alloc),
+            preds: List(u32).init(alloc),
+            outs_pool: List(u64).init(alloc),
+            outs_at: List(Range).init(alloc),
+            live_pool: List(u32).init(alloc),
+            live_at: List(Range).init(alloc),
+            view_report_block: NONE,
+            view_params: List(u32).init(alloc),
+            view_param_at: List(ParamAt).init(alloc),
+            ud_first: List(u32).init(alloc),
+            ud: List(Ud).init(alloc),
+            ud_pool: List(u32).init(alloc),
+            gk_gen: List(Range).init(alloc),
+            gk_kill: List(Range).init(alloc),
+            gk_pool: List(u32).init(alloc),
+        }
+    }
+
+    /// Releases the checker and hands back the memos.
+    pub fn finish(self: Self) TypeMemos {
+        let Fc {
+            fid: _,
+            f: _,
+            alloc: _,
+            memos,
+            loans,
+            loan_at,
+            local_ref,
+            deref_loans,
+            reported,
+            thread_refused,
+            thread_loans,
+            inflow,
+            cur_block: _,
+            ext_loan,
+            returned_bad,
+            fiber_stored,
+            cur_loan: _,
+            cur_h,
+            cur_live,
+            order,
+            rpo,
+            pstart,
+            preds,
+            outs_pool,
+            outs_at,
+            live_pool,
+            live_at,
+            view_report_block: _,
+            view_params,
+            view_param_at,
+            ud_first,
+            ud,
+            ud_pool,
+            gk_gen,
+            gk_kill,
+            gk_pool,
+        } = self
+        loans.deinit()
+        loan_at.deinit()
+        local_ref.deinit()
+        deref_loans.deinit()
+        reported.deinit()
+        thread_refused.deinit()
+        thread_loans.deinit()
+        inflow.deinit()
+        ext_loan.deinit()
+        returned_bad.deinit()
+        fiber_stored.deinit()
+        cur_h.deinit()
+        cur_live.deinit()
+        order.deinit()
+        rpo.deinit()
+        pstart.deinit()
+        preds.deinit()
+        outs_pool.deinit()
+        outs_at.deinit()
+        live_pool.deinit()
+        live_at.deinit()
+        view_params.deinit()
+        view_param_at.deinit()
+        ud_first.deinit()
+        ud.deinit()
+        ud_pool.deinit()
+        gk_gen.deinit()
+        gk_kill.deinit()
+        gk_pool.deinit()
+        memos
+    }
+}
+
+fn loan(k: &Fc, lid: u32) Abort!Loan {
+    Ok(*(k.loans.get(lid as usize) ?? return Err(Abort.Internal)))
+}
+
+fn local_of(k: &Fc, c: &Cir, l: u32) Abort!cir.Local {
+    Ok(*(c.local(&k.f, l) ?? return Err(Abort.Internal)))
+}
+
+fn ptype(k: &Fc, c: &Cir, ts: &mut Types, p: Place) Abort!TypeId { c.place_type(ts, &k.f, p) }
+
+fn otype(k: &Fc, c: &Cir, ts: &mut Types, op: Operand) Abort!TypeId { c.operand_type(ts, &k.f, op) }
+
+fn op_place(op: Operand) ?Place {
+    match op {
+        Operand.Copy(p) => Some(p),
+        Operand.Move(p) => Some(p),
+        Operand.Const(_) => None,
+    }
+}
+
+fn block_of(k: &Fc, c: &Cir, b: u32) Abort!BasicBlock {
+    Ok(*(c.block(&k.f, b) ?? return Err(Abort.Internal)))
+}
+
+fn inst_at(c: &Cir, bb: &BasicBlock, i: u32) Abort!Inst {
+    Ok(*(c.inst_list(bb).get(i as usize) ?? return Err(Abort.Internal)))
+}
+
+fn loan_at(k: &Fc, b: u32, i: u32) u32 {
+    let key = ((b as u64) << 32) | (i as u64)
+    *(k.loan_at.get(&key) ?? return NONE)
+}
+
+// port-partial: borrow._FnChecker.is_ext (slice 8n in progress)
+fn is_ext(k: &Fc, lid: u32) bool {
+    match k.loans.get(lid as usize) {
+        Some(l) => l.external(),
+        None => false,
+    }
+}
+
+// -- loans -----------------------------------------------------------------------
+
+const Dep = struct {
+    loc: u32,
+    /// >= 0: a local it was derived from; < 0: `-1 - local` it points into.
+    src: i64,
+}
+
+// port-partial: borrow._FnChecker.collect_local_refs (slice 8n in progress)
+/// Fill `local_ref`: reference locals that always point into this frame
+/// (D-093).
+fn collect_local_refs(k: &mut Fc, c: &Cir) Abort!void {
+    var deps = List(Dep).init(k.alloc)
+    errdefer deps.deinit()
+    var has = List(u32).init(k.alloc)
+    errdefer has.deinit()
+    var bad = List(u32).init(k.alloc)
+    errdefer bad.deinit()
+    var ok = List(u32).init(k.alloc)
+    errdefer ok.deinit()
+    collect_local_refs_in(k, c, &mut deps, &mut has, &mut bad, &mut ok)?
+    deps.deinit()
+    has.deinit()
+    bad.deinit()
+    ok.deinit()
+    Ok({})
+}
+
+fn collect_local_refs_in(
+    k: &mut Fc,
+    c: &Cir,
+    deps: &mut List(Dep),
+    has: &mut List(u32),
+    bad: &mut List(u32),
+    ok: &mut List(u32),
+) Abort!void {
+    for bid in k.order.as_slice() {
+        let b = c.block(&k.f, bid) ?? return Err(Abort.Internal)
+        for inst in c.inst_list(b) {
+            match inst {
+                Inst.Call(call) => {
+                    match call.dest {
+                        Some(d) => if d.proj.len == 0 { sadd(bad, d.local)? },
+                        None => {},
+                    }
+                },
+                Inst.Assign(a) => {
+                    let v = a.value
+                    match v {
+                        Rvalue.Ref(r) => if r.mut_ and not c.has_deref(r.place) {
+                            sadd(bad, r.place.local)?
+                        },
+                        _ => {},
+                    }
+                    let dest = a.dest
+                    if dest.proj.len > 0 {
+                        let first_deref = match c.proj_list(dest).get(0) {
+                            Some(x) => match *x {
+                                Proj.Deref => true,
+                                _ => false,
+                            },
+                            None => false,
+                        }
+                        if not first_deref { sadd(bad, dest.local)? }
+                        continue
+                    }
+                    let loc = dest.local
+                    let src = borrow.frame_ref_source(c, &v)
+                    if src == -2 {
+                        sadd(bad, loc)?
+                        continue
+                    }
+                    sadd(has, loc)?
+                    if src >= 0 {
+                        oom(deps.push(Dep { loc: loc, src: src }))?
+                    } else {
+                        match v {
+                            Rvalue.Ref(r) => oom(deps.push(Dep {
+                                loc: loc,
+                                src: -1 - (r.place.local as i64)
+                            }))?,
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for loc in has.as_slice() {
+        if shas(bad.as_slice(), loc) { continue }
+        let lk = match c.local(&k.f, loc) {
+            Some(l) => l.kind,
+            None => return Err(Abort.Internal),
+        }
+        match lk {
+            LocalKind.Param => {},
+            _ => sadd(ok, loc)?,
+        }
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var i: usize = 0
+        while i < ok.len() {
+            let loc = *(ok.get(i) ?? break)
+            var drop = false
+            for d in deps.as_slice() {
+                if d.loc == loc and d.src >= 0 and not shas(ok.as_slice(), d.src.truncate(u32)) {
+                    drop = true
+                    break
+                }
+            }
+            if drop {
+                let _ = ok.remove(i)
+                changed = true
+            } else {
+                i = i +% 1
+            }
+        }
+    }
+    for loc in ok.as_slice() {
+        for d in deps.as_slice() {
+            if d.loc != loc { continue }
+            let first = if d.src < 0 { -1 - d.src } else { d.src }
+            match k.local_ref.insert(loc, first.truncate(u32)) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+            break
+        }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.collect_loans (slice 8n in progress)
+fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    collect_local_refs(k, c)?
+    for pid in c.params(&k.f) {
+        let pty = local_of(k, c, pid)?.ty
+        if types.contains_ref(ts, pty)? {
+            let lid = u32.try_from(k.loans.len()) ?? return Err(Abort.Internal)
+            let p = Place { local: SINK, proj: cir.EMPTY }
+            oom(k.loans.push(Loan.new(lid, p, true, None, false, NONE, pid)))?
+            match k.ext_loan.insert(pid, lid) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.Internal),
+            }
+        }
+    }
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        let b = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&b) {
+            match inst {
+                Inst.Assign(a) => {
+                    match a.value {
+                        Rvalue.Ref(r) => check_packed_ref(k, c, ts, ds, r.place, a.span)?,
+                        Rvalue.RawAddr(r) => check_packed_ref(k, c, ts, ds, r.place, a.span)?,
+                        _ => {},
+                    }
+                    match a.value {
+                        Rvalue.Ref(r) => {
+                            let two_phase = r.two_phase and r.mut_ and a.dest.proj.len == 0
+                            let origin = if two_phase { a.dest.local } else { NONE }
+                            let lid = u32.try_from(k.loans.len()) ?? return Err(Abort.Internal)
+                            oom(
+                                k.loans.push(
+                                    Loan.new(lid, r.place, r.mut_, a.span, two_phase, origin, NONE),
+                                ),
+                            )?
+                            let key = ((bid as u64) << 32) | (i as u64)
+                            match k.loan_at.insert(key, lid) {
+                                Ok(_) => {},
+                                Err(_) => return Err(Abort.Internal),
+                            }
+                            if c.has_deref(r.place) {
+                                let dk = hkey(r.place.local, lid)
+                                let at = lower64(k.deref_loans.as_slice(), dk)
+                                match k.deref_loans.insert(at, dk) {
+                                    Ok(_) => {},
+                                    Err(_) => return Err(Abort.Internal),
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            i = i +% 1
+        }
+    }
+    Ok({})
+}
+
+// -- may-hold (forward) ----------------------------------------------------------
+
+// port-partial: borrow._FnChecker.entry_holds (slice 8n in progress)
+/// At entry every reference-carrying parameter may point outside (D-047).
+fn entry_holds(k: &Fc, c: &Cir, h: &mut List(u64)) Abort!void {
+    empty_holds(h)
+    for pid in c.params(&k.f) {
+        match k.ext_loan.get(&pid) {
+            Some(lid) => add_hold(h, pid, *lid)?,
+            None => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.operand_loans (slice 8n in progress)
+/// The loans the value of `op` may hold, added to `out` (D-099).
+fn operand_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    op: Operand,
+    out: &mut List(u32),
+) Abort!void {
+    let p = op_place(op) ?? return Ok({})
+    let ty = ptype(k, c, ts, p)?
+    if not carries_loans(k, ts, ty)? { return Ok({}) }
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    held(h, p.local, &mut hl)?
+    if c.has_deref(p) and hl.len() > 0 and not reaches_raw(k, ts, ty)? {
+        let res = pointees(k, ts, ty)?
+        var seen = List(u32).init(k.alloc)
+        errdefer seen.deinit()
+        value_loans(k, c, ts, h, hl.as_slice(), res, &mut seen, out)?
+        seen.deinit()
+    } else {
+        sunion(out, hl.as_slice())?
+    }
+    hl.deinit()
+    Ok({})
+}
+
+// -- the result filter (D-097, D-099) ------------------------------------------------
+
+fn memo_ty(k: &Fc, e: types.Elems, i: u32) TypeId {
+    *(k.memos.lists.get((e.start +% i) as usize) ?? return types.VOID)
+}
+
+fn memo_has(k: &Fc, e: types.Elems, t: TypeId) bool {
+    var i: u32 = 0
+    while i < e.len {
+        if memo_ty(k, e, i) == t { return true }
+        i = i +% 1
+    }
+    false
+}
+
+/// Appends `xs` (deduplicated when `dedup`) to the memo lists.
+fn memo_run(k: &mut Fc, xs: []TypeId, dedup: bool) Abort!types.Elems {
+    let start = u32.try_from(k.memos.lists.len()) ?? return Err(Abort.Internal)
+    var n: u32 = 0
+    for t in xs {
+        if dedup and memo_has(k, types.Elems { start: start, len: n }, t) { continue }
+        k.memos.add_list(t)?
+        n = n +% 1
+    }
+    Ok(types.Elems { start: start, len: n })
+}
+
+// port-partial: borrow._FnChecker.pointees (slice 8n in progress)
+/// The distinct pointee types of the references in a value of type `ty`
+/// (store mode: a sealed view stops at its erased pointee, D-246), memoized.
+fn pointees(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!types.Elems {
+    match k.memos.pointee.get(&ty) {
+        Some(e) => return Ok(*e),
+        None => {},
+    }
+    var walked = List(TypeId).init(k.alloc)
+    errdefer walked.deinit()
+    borrow.pointees_of(ts, ty, &mut walked, false, true)?
+    let e = memo_run(k, walked.as_slice(), true)?
+    walked.deinit()
+    k.memos.put_run(0, ty as u64, e)?
+    Ok(e)
+}
+
+// port-partial: borrow._FnChecker.compatible (slice 8n in progress)
+/// A reference to `pointee` could point into memory of type `memory`, or
+/// `pointee` contains it, memoized.
+fn compatible(k: &mut Fc, ts: &mut Types, pointee: TypeId, memory: TypeId) Abort!bool {
+    let key = ((pointee as u64) << 32) | (memory as u64)
+    match k.memos.compat.get(&key) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.has_component_of(ts, memory, pointee)? or borrow.encloses(ts, pointee, memory)?
+    k.memos.put_pair(0, key, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.reaches_raw (slice 8n in progress)
+fn reaches_raw(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    match k.memos.raw.get(&ty) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.reaches_raw_ptr(ts, ty)?
+    k.memos.put_ty(1, ty, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.reaches_open (slice 8n in progress)
+fn reaches_open(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    match k.memos.open_raw.get(&ty) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.reaches_open_raw(ts, ty)?
+    k.memos.put_ty(2, ty, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.may_own (slice 8n in progress)
+/// A place of type `ty` may own memory a derived reference points to
+/// without the checker knowing its type (a `&mut` or a raw pointer, D-099).
+fn may_own(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    match k.memos.owns.get(&ty) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.reaches_mut_ref(ts, ty)? or reaches_raw(k, ts, ty)?
+    k.memos.put_ty(0, ty, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.value_loans (slice 8n in progress)
+/// The loans among `loans` a value whose references point to the types
+/// `res` may depend on, added to `out` (D-097, D-099, D-246).
+@recursive(max_depth = VALUE_DEPTH)
+fn value_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    loans: []u32,
+    res: types.Elems,
+    seen: &mut List(u32),
+    out: &mut List(u32),
+) Abort!void {
+    var mine = List(u32).init(k.alloc)
+    errdefer mine.deinit()
+    for lid in loans {
+        if is_ext(k, lid) {
+            sadd(&mut mine, lid)?
+            continue
+        }
+        let pty = ptype(k, c, ts, loan(k, lid)?.place)?
+        if may_own(k, ts, pty)? {
+            sadd(&mut mine, lid)?
+            continue
+        }
+        var i: u32 = 0
+        while i < res.len {
+            let pt = memo_ty(k, res, i)
+            if compatible(k, ts, pt, pty)? {
+                sadd(&mut mine, lid)?
+                break
+            }
+            i = i +% 1
+        }
+    }
+    var j: usize = 0
+    while j < mine.len() {
+        let lid = *(mine.get(j) ?? break)
+        j = j +% 1
+        if is_ext(k, lid) or shas(seen.as_slice(), lid) { continue }
+        let place = loan(k, lid)?.place
+        let pty = ptype(k, c, ts, place)?
+        if not holds_allocator_object(k, ts, res, pty)? { continue }
+        sadd(seen, lid)?
+        var inner = List(u32).init(k.alloc)
+        errdefer inner.deinit()
+        held(h, place.local, &mut inner)?
+        let pres = pointees(k, ts, pty)?
+        var more = List(u32).init(k.alloc)
+        errdefer more.deinit()
+        value_loans(k, c, ts, h, inner.as_slice(), pres, seen, &mut more)?
+        // Charmi0 iterates a snapshot of `out` and adds to it; the added
+        // loans are expanded by the recursive call already.
+        sunion(out, more.as_slice())?
+        more.deinit()
+        inner.deinit()
+    }
+    sunion(out, mine.as_slice())?
+    mine.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.holds_allocator_object (slice 8n in progress)
+/// One of `res` is the erased pointee of a sealed view and memory of type
+/// `pty` may hold such a pointee (D-246).
+fn holds_allocator_object(k: &mut Fc, ts: &mut Types, res: types.Elems, pty: TypeId) Abort!bool {
+    var i: u32 = 0
+    while i < res.len {
+        let pt = memo_ty(k, res, i)
+        i = i +% 1
+        let sealed = match ts.kind(pt) {
+            Ty.Erased(iface) => borrow.sealed_iface(ts, iface),
+            _ => false,
+        }
+        if sealed and compatible(k, ts, pt, pty)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.rvalue_loans (slice 8n in progress)
+/// The loans the value `rv` may hold, added to `out`.
+fn rvalue_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    rv: &Rvalue,
+    new_loan: u32,
+    out: &mut List(u32),
+) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => operand_loans(k, c, ts, h, u.operand, out),
+        Rvalue.Ref(r) => {
+            held(h, r.place.local, out)?
+            if new_loan != NONE { sadd(out, new_loan)? }
+            Ok({})
+        },
+        Rvalue.Cast(x) => {
+            if types.contains_ref(ts, x.to_ty)? {
+                return operand_loans(k, c, ts, h, x.operand, out)
+            }
+            Ok({})
+        },
+        Rvalue.MakeStruct(m) => {
+            for f in c.op_list(m.fields) { operand_loans(k, c, ts, h, f, out)? }
+            Ok({})
+        },
+        Rvalue.MakeAggregate(m) => {
+            for f in c.op_list(m.fields) { operand_loans(k, c, ts, h, f, out)? }
+            Ok({})
+        },
+        Rvalue.RepeatArray(r) => operand_loans(k, c, ts, h, r.operand, out),
+        Rvalue.MakeSlice(m) => ptr_loans(h, m.ptr, out),
+        Rvalue.MakeEnum(m) => match m.payload {
+            Some(p) => operand_loans(k, c, ts, h, p, out),
+            None => Ok({}),
+        },
+        Rvalue.IndexRef(x) => ptr_loans(h, x.ptr, out),
+        Rvalue.TakeElem(t) => {
+            let ety = ptype(k, c, ts, t.place)?
+            match ts.kind(ety) {
+                Ty.Array(a) => if types.contains_ref(ts, a.elem)? {
+                    return held(h, t.place.local, out)
+                },
+                _ => {},
+            }
+            Ok({})
+        },
+        Rvalue.MakeView(m) => ptr_loans(h, m.ref_, out),
+        Rvalue.Upcast(u) => ptr_loans(h, u.operand, out),
+        _ => Ok({}),
+    }
+}
+
+// port-partial: borrow._FnChecker.ptr_loans (slice 8n in progress)
+/// Loans of a pointer operand (a constant holds none).
+fn ptr_loans(h: []u64, op: Operand, out: &mut List(u32)) Abort!void {
+    match op_place(op) {
+        Some(p) => held(h, p.local, out),
+        None => Ok({}),
+    }
+}
+
+// port-partial: borrow._FnChecker.write_holds (slice 8n in progress)
+fn write_holds(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    dest: Place,
+    new: []u32,
+) Abort!void {
+    if c.has_deref(dest) {
+        if new.len == 0 { return Ok({}) }
+        let written = ptype(k, c, ts, dest)?
+        var base = List(u32).init(k.alloc)
+        errdefer base.deinit()
+        held(h.as_slice(), dest.local, &mut base)?
+        var targets = List(u32).init(k.alloc)
+        errdefer targets.deinit()
+        for lid in base.as_slice() {
+            let l = loan(k, lid)?
+            if l.external() {
+                oom(targets.push(l.place.local))?
+            } else {
+                let lty = ptype(k, c, ts, l.place)?
+                if has_part(k, ts, lty, written)? { oom(targets.push(l.place.local))? }
+            }
+        }
+        for t in targets.as_slice() {
+            for l in new { add_hold(h, t, l)? }
+        }
+        for l in new { add_hold(h, dest.local, l)? }
+        targets.deinit()
+        base.deinit()
+        return Ok({})
+    }
+    if dest.proj.len == 0 { return set_holds(h, dest.local, new) }
+    for l in new { add_hold(h, dest.local, l)? }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.kill_deref_loans (slice 8n in progress)
+/// `local` was overwritten as a whole: loans through its old value are
+/// dropped from every holder (D-006).
+fn kill_deref_loans(k: &Fc, h: &mut List(u64), local: u32) void {
+    let dl = k.deref_loans.as_slice()
+    let first = lower64(dl, hkey(local, 0))
+    let hit = match dl.get(first) {
+        Some(x) => hlocal(*x) == local,
+        None => false,
+    }
+    if not hit { return }
+    var w: usize = 0
+    var r: usize = 0
+    let n = h.len()
+    while r < n {
+        let x = *(h.get(r) ?? break)
+        r = r +% 1
+        let key = hkey(local, hloan(x))
+        let gone = match dl.get(lower64(dl, key)) {
+            Some(y) => *y == key,
+            None => false,
+        }
+        if gone { continue }
+        match h.get_mut(w) {
+            Some(y) => { *y = x },
+            None => {},
+        }
+        w = w +% 1
+    }
+    h.truncate(w)
+}
+
+// port-partial: borrow._FnChecker.transfer_holds (slice 8n in progress)
+fn transfer_holds(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    block_id: u32,
+    idx: u32,
+    inst: &Inst,
+) Abort!void {
+    match *inst {
+        Inst.Assign(a) => {
+            var new = List(u32).init(k.alloc)
+            errdefer new.deinit()
+            let nl = loan_at(k, block_id, idx)
+            rvalue_loans(k, c, ts, h.as_slice(), &a.value, nl, &mut new)?
+            write_holds(k, c, ts, h, a.dest, new.as_slice())?
+            if a.dest.proj.len == 0 { kill_deref_loans(k, h, a.dest.local) }
+            new.deinit()
+        },
+        Inst.Call(call) => {
+            var arg_loans = List(u32).init(k.alloc)
+            errdefer arg_loans.deinit()
+            for a in c.op_list(call.args) {
+                operand_loans(k, c, ts, h.as_slice(), a, &mut arg_loans)?
+            }
+            var new = List(u32).init(k.alloc)
+            errdefer new.deinit()
+            match call.dest {
+                Some(d) => {
+                    let rty = ptype(k, c, ts, d)?
+                    if carries_loans(k, ts, rty)? {
+                        call_result_loans(k, c, ts, h.as_slice(), &call, rty, &mut new)?
+                    }
+                },
+                None => {},
+            }
+            call_stores(k, c, ts, h, &call, arg_loans.as_slice())?
+            match call.dest {
+                Some(d) => {
+                    write_holds(k, c, ts, h, d, new.as_slice())?
+                    if d.proj.len == 0 { kill_deref_loans(k, h, d.local) }
+                },
+                None => {},
+            }
+            new.deinit()
+            arg_loans.deinit()
+        },
+        Inst.StorageLive(s) => {
+            clear_local(h, s.local)
+            kill_deref_loans(k, h, s.local)
+        },
+        Inst.StorageDead(s) => {
+            clear_local(h, s.local)
+            kill_deref_loans(k, h, s.local)
+        },
+        _ => {},
+    }
+    Ok({})
+}
+
+fn memo_copy(k: &Fc, e: types.Elems, out: &mut List(TypeId)) Abort!void {
+    var i: u32 = 0
+    while i < e.len {
+        oom(out.push(memo_ty(k, e, i)))?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+fn arg_index_of(c: &Cir, call: &cir.Call, i: usize) ?Operand {
+    match c.op_list(call.args).get(i) {
+        Some(o) => Some(*o),
+        None => None,
+    }
+}
+
+// port-partial: borrow._FnChecker.call_result_loans (slice 8n in progress)
+/// The loans a call's result of type `rty` may hold (D-097, D-099, D-203).
+fn call_result_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    rty: TypeId,
+    out: &mut List(u32),
+) Abort!void {
+    let res = pointees(k, ts, rty)?
+    let unfiltered = reaches_raw(k, ts, rty)?
+    let is_slot = match call.callee {
+        Callee.Slot(_) => true,
+        _ => false,
+    }
+    var ai: usize = 0
+    for a in c.op_list(call.args) {
+        let first = ai == 0
+        ai = ai +% 1
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if not carries_loans(k, ts, aty)? { continue }
+        if unfiltered or (is_slot and first) {
+            operand_loans(k, c, ts, h, a, out)?
+            continue
+        }
+        if not reaches_raw(k, ts, aty)? {
+            let reach = pointees(k, ts, aty)?
+            var related = false
+            var i: u32 = 0
+            while i < res.len and not related {
+                let pt = memo_ty(k, res, i)
+                var j: u32 = 0
+                while j < reach.len {
+                    let mt = memo_ty(k, reach, j)
+                    if compatible(k, ts, pt, mt)? {
+                        related = true
+                        break
+                    }
+                    j = j +% 1
+                }
+                i = i +% 1
+            }
+            if not related { continue }
+        }
+        var ol = List(u32).init(k.alloc)
+        errdefer ol.deinit()
+        operand_loans(k, c, ts, h, a, &mut ol)?
+        var seen = List(u32).init(k.alloc)
+        errdefer seen.deinit()
+        value_loans(k, c, ts, h, ol.as_slice(), res, &mut seen, out)?
+        seen.deinit()
+        ol.deinit()
+    }
+    Ok({})
+}
+
+/// The scratch lists of one `call_stores`.
+const Stores = linear struct {
+    opaque: List(Opaque),
+    opool: List(u32),
+    reachable: List(TypeId),
+    holders: List(TypeId),
+    stored: List(u32),
+    own_path: List(u32),
+    others: List(u32),
+    tmp: List(u32),
+    inner: List(TypeId),
+    one: List(TypeId),
+
+    fn init(alloc: Allocator) Stores {
+        Stores {
+            opaque: List(Opaque).init(alloc),
+            opool: List(u32).init(alloc),
+            reachable: List(TypeId).init(alloc),
+            holders: List(TypeId).init(alloc),
+            stored: List(u32).init(alloc),
+            own_path: List(u32).init(alloc),
+            others: List(u32).init(alloc),
+            tmp: List(u32).init(alloc),
+            inner: List(TypeId).init(alloc),
+            one: List(TypeId).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Stores {
+            opaque,
+            opool,
+            reachable,
+            holders,
+            stored,
+            own_path,
+            others,
+            tmp,
+            inner,
+            one,
+        } = self
+        opaque.deinit()
+        opool.deinit()
+        reachable.deinit()
+        holders.deinit()
+        stored.deinit()
+        own_path.deinit()
+        others.deinit()
+        tmp.deinit()
+        inner.deinit()
+        one.deinit()
+    }
+}
+
+// port-partial: borrow._FnChecker.call_stores (slice 8n in progress)
+/// The callee may store references derived from its arguments into any
+/// memory it can write through a `&mut` reachable from an argument, at any
+/// depth (D-047, D-093, D-099, D-265, D-266, D-400, D-410).
+fn call_stores(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    call: &cir.Call,
+    arg_loans: []u32,
+) Abort!void {
+    var s = Stores.init(k.alloc)
+    errdefer s.deinit()
+    call_stores_in(k, c, ts, h, call, arg_loans, &mut s)?
+    s.deinit()
+    Ok({})
+}
+
+fn sl_place(k: &Fc, sl: u32) Abort!Place { Ok(loan(k, sl)?.place) }
+
+fn is_dyn(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Dyn(_) => true,
+        _ => false,
+    }
+}
+
+fn call_stores_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    call: &cir.Call,
+    arg_loans: []u32,
+    s: &mut Stores,
+) Abort!void {
+    opaque_args(k, c, ts, h.as_slice(), call, &mut s.opaque, &mut s.opool)?
+    let args = c.op_list(call.args)
+    var ai: usize = 0
+    while ai < args.len {
+        let a = *(args.get(ai) ?? break)
+        let here = ai
+        ai = ai +% 1
+        let ap = op_place(a) ?? continue
+        let aty = otype(k, c, ts, a)?
+        let wr = writable_of(k, ts, aty, false)?
+        if not types.contains_mut_ref(ts, aty)? and not reaches_raw(k, ts, aty)? and wr.len == 0 {
+            continue
+        }
+        s.reachable.clear()
+        memo_copy(k, wr, &mut s.reachable)?
+        var writable = false
+        for ht in s.reachable.as_slice() {
+            if types.contains_ref(ts, ht)? { writable = true }
+        }
+        if not writable { continue }
+        s.holders.clear()
+        let mut_ref = match ts.kind(aty) {
+            Ty.Ref(p) => Some(p),
+            _ => None,
+        }
+        let mut_local_ref = match mut_ref {
+            Some(_) => ap.proj.len == 0 and k.local_ref.contains(&ap.local),
+            None => false,
+        }
+        if mut_local_ref {
+            let p = mut_ref ?? return Err(Abort.Internal)
+            let w2 = writable_of(k, ts, p.to, p.mut_)?
+            memo_copy(k, w2, &mut s.holders)?
+        } else {
+            oom(s.holders.extend_from_slice(s.reachable.as_slice()))?
+        }
+        s.stored.clear()
+        for lid in arg_loans {
+            if is_ext(k, lid) {
+                oom(s.stored.push(lid))?
+                continue
+            }
+            let lty = ptype(k, c, ts, loan(k, lid)?.place)?
+            if point_into(k, ts, aty, lty, true, false)? or reaches_raw(k, ts, lty)? {
+                oom(s.stored.push(lid))?
+            } else if opaque_fits(
+                k,
+                ts,
+                &s.opaque,
+                s.opool.as_slice(),
+                lid,
+                s.reachable.as_slice(),
+            )? {
+                oom(s.stored.push(lid))?
+            }
+        }
+        if s.stored.len() == 0 { continue }
+        s.own_path.clear()
+        held(h.as_slice(), ap.local, &mut s.own_path)?
+        s.others.clear()
+        var bi: usize = 0
+        for b2 in args {
+            let other = bi != here
+            bi = bi +% 1
+            if not other or op_place(b2).is_none() { continue }
+            operand_loans(k, c, ts, h.as_slice(), b2, &mut s.others)?
+        }
+        let dyn_arg = is_dyn(ts, aty)
+        if dyn_arg {
+            var w: usize = 0
+            var r: usize = 0
+            while r < s.holders.len() {
+                let ht = *(s.holders.get(r) ?? break)
+                r = r +% 1
+                if view_stores(k, ts, aty, ht)? {
+                    match s.holders.get_mut(w) {
+                        Some(y) => { *y = ht },
+                        None => {},
+                    }
+                    w = w +% 1
+                }
+            }
+            s.holders.truncate(w)
+            s.tmp.clear()
+            for sl in s.stored.as_slice() {
+                if is_ext(k, sl) {
+                    oom(s.tmp.push(sl))?
+                    continue
+                }
+                let lty = ptype(k, c, ts, loan(k, sl)?.place)?
+                if reaches_raw(k, ts, lty)? or view_receives(k, ts, aty, lty)? {
+                    oom(s.tmp.push(sl))?
+                }
+            }
+            for sl in s.stored.as_slice() {
+                if shas(s.own_path.as_slice(), sl) {
+                    var dup = false
+                    for x in s.tmp.as_slice() {
+                        if x == sl { dup = true }
+                    }
+                    if not dup { oom(s.tmp.push(sl))? }
+                }
+            }
+            s.stored.clear()
+            oom(s.stored.extend_from_slice(s.tmp.as_slice()))?
+        }
+        // `self.held(h, a.place.local)`: the targets, as of before the stores.
+        s.tmp.clear()
+        held(h.as_slice(), ap.local, &mut s.tmp)?
+        var ti: usize = 0
+        while ti < s.tmp.len() {
+            let tl = *(s.tmp.get(ti) ?? break)
+            ti = ti +% 1
+            store_into(k, c, ts, h, call, s, aty, dyn_arg, tl)?
+        }
+        for sl in s.stored.as_slice() { add_hold(h, ap.local, sl)? }
+    }
+    Ok({})
+}
+
+/// One target loan `tl` of `call_stores`.
+fn store_into(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    call: &cir.Call,
+    s: &mut Stores,
+    aty: TypeId,
+    dyn_arg: bool,
+    tl: u32,
+) Abort!void {
+    let tloan = loan(k, tl)?
+    if tloan.external() {
+        for sl in s.stored.as_slice() {
+            let sp = sl_place(k, sl)?
+            if is_ext(k, sl) {
+                if dyn_arg and s.holders.len() == 0 { continue }
+                add_hold(h, SINK, sl)?
+            } else if any_can_point(k, c, ts, s.holders.as_slice(), sp)? {
+                add_hold(h, SINK, sl)?
+            } else if opaque_fits(
+                k,
+                ts,
+                &s.opaque,
+                s.opool.as_slice(),
+                sl,
+                s.holders.as_slice(),
+            )? and
+                opaque_fits_ext(k, c, ts, &s.opaque, s.opool.as_slice(), sl, tl)? {
+                add_hold(h, SINK, sl)?
+            }
+        }
+        return Ok({})
+    }
+    let target = tloan.place
+    let tty = ptype(k, c, ts, target)?
+    if dyn_arg and not view_stores(k, ts, aty, tty)? { return Ok({}) }
+    let shared_only = not tloan.mut_ and
+        not (borrow.interior_mut(ts, tty) and reaches_inside(k, ts, tty, s.reachable.as_slice())?)
+    let via_part = not tloan.mut_ and not shared_only
+    s.inner.clear()
+    if shared_only {
+        let w = writable_of(k, ts, tty, false)?
+        memo_copy(k, w, &mut s.inner)?
+    }
+    s.one.clear()
+    oom(s.one.push(tty))?
+    var si: usize = 0
+    while si < s.stored.len() {
+        let sl = *(s.stored.get(si) ?? break)
+        si = si +% 1
+        if sl == tl { continue }
+        let sp = sl_place(k, sl)?
+        if via_part and shas(s.own_path.as_slice(), sl) and not shas(s.others.as_slice(), sl) {
+            continue
+        }
+        if is_ext(k, sl) {
+            if shared_only {
+                if any_contains_ref(ts, s.inner.as_slice())? and
+                    ext_reachable(k, c, ts, s.inner.as_slice(), sl)? {
+                    add_hold(h, target.local, sl)?
+                }
+            } else if (types.contains_ref(ts, tty)? or holds_raw_ref_memory(k, ts, tty)?) and
+                ext_reachable(k, c, ts, s.one.as_slice(), sl)? {
+                add_hold(h, target.local, sl)?
+            }
+        } else if shared_only {
+            if any_can_point(k, c, ts, s.inner.as_slice(), sp)? {
+                add_hold(h, target.local, sl)?
+            } else if opaque_fits(k, ts, &s.opaque, s.opool.as_slice(), sl, s.inner.as_slice())? {
+                add_hold(h, target.local, sl)?
+            }
+        } else if opaque_fits(k, ts, &s.opaque, s.opool.as_slice(), sl, s.one.as_slice())? {
+            add_hold(h, target.local, sl)?
+        } else if any_can_point(k, c, ts, s.one.as_slice(), sp)? {
+            add_hold(h, target.local, sl)?
+        } else if types.contains_ref(ts, tty)? {
+            let slty = ptype(k, c, ts, loan(k, sl)?.place)?
+            if reaches_open(k, ts, slty)? and
+                carriers_may_point(k, c, ts, h.as_slice(), call, sl, tty)? {
+                add_hold(h, target.local, sl)?
+            }
+        }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.opaque_args (slice 8n in progress)
+/// The arguments whose loans their types cannot place (D-099).
+fn opaque_args(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    out: &mut List(Opaque),
+    pool: &mut List(u32),
+) Abort!void {
+    for b in c.op_list(call.args) {
+        if op_place(b).is_none() { continue }
+        let bty = otype(k, c, ts, b)?
+        match ts.kind(bty) {
+            Ty.Ref(_) => continue,
+            Ty.Slice(_) => continue,
+            Ty.Dyn(_) => continue,
+            _ => {},
+        }
+        if not reaches_raw(k, ts, bty)? or not holds_raw_ref_memory(k, ts, bty)? { continue }
+        var bl = List(u32).init(k.alloc)
+        errdefer bl.deinit()
+        operand_loans(k, c, ts, h, b, &mut bl)?
+        if bl.len() > 0 {
+            let start = u32.try_from(pool.len()) ?? return Err(Abort.Internal)
+            oom(pool.extend_from_slice(bl.as_slice()))?
+            let n = u32.try_from(bl.len()) ?? return Err(Abort.Internal)
+            oom(out.push(Opaque { ty: bty, start: start, len: n }))?
+        }
+        bl.deinit()
+    }
+    Ok({})
+}
+
+fn opaque_holds(pool: []u32, o: &Opaque, lid: u32) bool {
+    let xs = pool.slice(o.start as usize, (o.start +% o.len) as usize) ?? return false
+    shas(xs, lid)
+}
+
+// port-partial: borrow._FnChecker.opaque_fits (slice 8n in progress)
+fn opaque_fits(
+    k: &mut Fc,
+    ts: &mut Types,
+    opaque: &List(Opaque),
+    pool: []u32,
+    lid: u32,
+    holders: []TypeId,
+) Abort!bool {
+    for e in opaque.as_slice() {
+        if not opaque_holds(pool, &e, lid) { continue }
+        for ht in holders {
+            if has_part(k, ts, ht, e.ty)? { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.opaque_fits_ext (slice 8n in progress)
+fn opaque_fits_ext(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    opaque: &List(Opaque),
+    pool: []u32,
+    lid: u32,
+    ext: u32,
+) Abort!bool {
+    let pid = loan(k, ext)?.param
+    if pid == NONE { return Ok(true) }
+    let pty = local_of(k, c, pid)?.ty
+    let mem_tys = raw_pointees_of(k, ts, pty, false)?
+    for e in opaque.as_slice() {
+        if not opaque_holds(pool, &e, lid) { continue }
+        var i: u32 = 0
+        while i < mem_tys.len {
+            let mt = memo_ty(k, mem_tys, i)
+            if has_part(k, ts, mt, e.ty)? { return Ok(true) }
+            i = i +% 1
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.carriers_may_point (slice 8n in progress)
+fn carriers_may_point(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    call: &cir.Call,
+    sl: u32,
+    tty: TypeId,
+) Abort!bool {
+    for a in c.op_list(call.args) {
+        if op_place(a).is_none() { continue }
+        var ol = List(u32).init(k.alloc)
+        errdefer ol.deinit()
+        operand_loans(k, c, ts, h, a, &mut ol)?
+        let has = shas(ol.as_slice(), sl)
+        ol.deinit()
+        if not has { continue }
+        let aty = otype(k, c, ts, a)?
+        if reaches_open(k, ts, aty)? { return Ok(true) }
+        let pts = raw_pointees_of(k, ts, aty, false)?
+        var i: u32 = 0
+        while i < pts.len {
+            let pt = memo_ty(k, pts, i)
+            if point_into(k, ts, tty, pt, true, true)? { return Ok(true) }
+            i = i +% 1
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.ext_reachable (slice 8n in progress)
+/// Memory of one of `holders` could hold a reference into the outside
+/// memory of the EXTERNAL loan `sl` (D-245, D-240).
+fn ext_reachable(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, sl: u32) Abort!bool {
+    let pid = loan(k, sl)?.param
+    if pid == NONE { return Ok(true) }
+    let pty = local_of(k, c, pid)?.ty
+    let mem_tys = raw_pointees_of(k, ts, pty, false)?
+    var i: u32 = 0
+    while i < mem_tys.len {
+        let m = memo_ty(k, mem_tys, i)
+        i = i +% 1
+        if reaches_raw(k, ts, m)? { return Ok(true) }
+        match ts.kind(m) {
+            Ty.Erased(_) => return Ok(true),
+            _ => {},
+        }
+    }
+    for ht in holders {
+        let pts = raw_pointees_of(k, ts, ht, true)?
+        var j: u32 = 0
+        while j < pts.len {
+            let pt = memo_ty(k, pts, j)
+            j = j +% 1
+            var q: u32 = 0
+            while q < mem_tys.len {
+                let mt = memo_ty(k, mem_tys, q)
+                if has_part(k, ts, mt, pt)? { return Ok(true) }
+                q = q +% 1
+            }
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.reaches_inside (slice 8n in progress)
+fn reaches_inside(k: &mut Fc, ts: &mut Types, holder: TypeId, reachable: []TypeId) Abort!bool {
+    for rt in reachable {
+        if rt == holder or has_part(k, ts, holder, rt)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.has_part (slice 8n in progress)
+/// `has_component(container, ty, set())`, memoized.
+fn has_part(k: &mut Fc, ts: &mut Types, container: TypeId, ty: TypeId) Abort!bool {
+    let key = ((container as u64) << 32) | (ty as u64)
+    match k.memos.part.get(&key) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.has_component_of(ts, container, ty)?
+    k.memos.put_pair(3, key, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.any_contains_ref (slice 8n in progress)
+fn any_contains_ref(ts: &mut Types, tys: []TypeId) Abort!bool {
+    for t in tys {
+        if types.contains_ref(ts, t)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// port-partial: borrow._FnChecker.holds_raw_ref_memory (slice 8n in progress)
+/// A place of type `ty` owns, through a raw pointer, memory that can hold
+/// a reference, memoized.
+fn holds_raw_ref_memory(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    match k.memos.raw_ref.get(&ty) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    var r = false
+    if reaches_raw(k, ts, ty)? {
+        let pts = raw_pointees_of(k, ts, ty, false)?
+        var i: u32 = 0
+        while i < pts.len {
+            if types.contains_ref(ts, memo_ty(k, pts, i))? {
+                r = true
+                break
+            }
+            i = i +% 1
+        }
+    }
+    k.memos.put_ty(3, ty, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.writable_of (slice 8n in progress)
+/// `writable_pointees(ty, out, set(), writable)`, memoized.
+fn writable_of(k: &mut Fc, ts: &mut Types, ty: TypeId, writable: bool) Abort!types.Elems {
+    let key = ((ty as u64) << 1) | (if writable { 1u64 } else { 0u64 })
+    match k.memos.writable.get(&key) {
+        Some(e) => return Ok(*e),
+        None => {},
+    }
+    var out = List(TypeId).init(k.alloc)
+    errdefer out.deinit()
+    var visiting = Set(u64).init(k.alloc)
+    errdefer visiting.deinit()
+    borrow.writable_pointees(ts, ty, &mut out, &mut visiting, writable)?
+    let e = memo_run(k, out.as_slice(), false)?
+    visiting.deinit()
+    out.deinit()
+    k.memos.put_run(1, key, e)?
+    Ok(e)
+}
+
+// port-partial: borrow._FnChecker.raw_pointees_of (slice 8n in progress)
+/// `ref_pointees(ty, out, set(), True, store)`, memoized.
+fn raw_pointees_of(k: &mut Fc, ts: &mut Types, ty: TypeId, store: bool) Abort!types.Elems {
+    let key = ((ty as u64) << 1) | (if store { 1u64 } else { 0u64 })
+    match k.memos.raw_pointees.get(&key) {
+        Some(e) => return Ok(*e),
+        None => {},
+    }
+    var out = List(TypeId).init(k.alloc)
+    errdefer out.deinit()
+    borrow.pointees_of(ts, ty, &mut out, true, store)?
+    let e = memo_run(k, out.as_slice(), false)?
+    out.deinit()
+    k.memos.put_run(2, key, e)?
+    Ok(e)
+}
+
+// port-partial: borrow._FnChecker.point_into (slice 8n in progress)
+/// `can_point_into`, memoized.
+fn point_into(
+    k: &mut Fc,
+    ts: &mut Types,
+    holder: TypeId,
+    place_ty: TypeId,
+    raw: bool,
+    store: bool,
+) Abort!bool {
+    let key = ((holder as u64) << 32) | (place_ty as u64)
+    let bit: u8 = (1u8 << ((if raw { 2u8 } else { 0u8 }) + (if store { 1u8 } else { 0u8 })))
+    let old: u8 = match k.memos.point_into.get(&key) {
+        Some(v) => *v,
+        None => 0,
+    }
+    if old & bit != 0 { return Ok(old & (bit << 4) != 0) }
+    let r = borrow.can_point_into(ts, holder, place_ty, raw, store)?
+    let v = old | bit | (if r { bit << 4 } else { 0u8 })
+    k.memos.put_point_into(key, v)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.view_stores (slice 8n in progress)
+fn view_stores(k: &mut Fc, ts: &mut Types, ty: TypeId, holder: TypeId) Abort!bool {
+    let key = ((ty as u64) << 32) | (holder as u64)
+    match k.memos.view_store.get(&key) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.view_may_store(ts, ty, holder)?
+    k.memos.put_pair(1, key, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.view_receives (slice 8n in progress)
+fn view_receives(k: &mut Fc, ts: &mut Types, ty: TypeId, place_ty: TypeId) Abort!bool {
+    let key = ((ty as u64) << 32) | (place_ty as u64)
+    match k.memos.view_receive.get(&key) {
+        Some(r) => return Ok(*r),
+        None => {},
+    }
+    let r = borrow.view_may_receive(ts, ty, place_ty)?
+    k.memos.put_pair(2, key, r)?
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.carries_loans (slice 8n in progress)
+/// A value of type `ty` may hold loans (a reference, or raw-owned memory
+/// that can hold one, D-099).
+fn carries_loans(k: &mut Fc, ts: &mut Types, ty: TypeId) Abort!bool {
+    Ok(types.contains_ref(ts, ty)? or holds_raw_ref_memory(k, ts, ty)?)
+}
+
+// port-partial: borrow._FnChecker.any_can_point (slice 8n in progress)
+/// Memory of one of `holders` could contain a reference to (a part of)
+/// `place` (D-245).
+fn any_can_point(k: &mut Fc, c: &Cir, ts: &mut Types, holders: []TypeId, place: Place) Abort!bool {
+    let pty = ptype(k, c, ts, place)?
+    if not c.has_deref(place) and place.local != SINK {
+        let root = local_of(k, c, place.local)?.ty
+        for ht in holders {
+            let pts = raw_pointees_of(k, ts, ht, true)?
+            var i: u32 = 0
+            while i < pts.len {
+                let pt = memo_ty(k, pts, i)
+                if has_part(k, ts, root, pt)? {
+                    if point_into(k, ts, ht, pty, true, true)? { return Ok(true) }
+                }
+                i = i +% 1
+            }
+        }
+        return Ok(false)
+    }
+    for ht in holders {
+        if point_into(k, ts, ht, pty, true, true)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// -- liveness (backward) -----------------------------------------------------------
+
+// port-partial: borrow._FnChecker.operand_use (slice 8n in progress)
+fn operand_use(op: Operand, uses: &mut List(u32)) Abort!void {
+    match op_place(op) {
+        Some(p) => oom(uses.push(p.local)),
+        None => Ok({}),
+    }
+}
+
+fn operands_use(xs: []Operand, uses: &mut List(u32)) Abort!void {
+    for o in xs { operand_use(o, uses)? }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.rvalue_uses (slice 8n in progress)
+fn rvalue_uses(c: &Cir, rv: &Rvalue, uses: &mut List(u32)) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => operand_use(u.operand, uses),
+        Rvalue.Ref(r) => oom(uses.push(r.place.local)),
+        Rvalue.BinOp(b) => {
+            operand_use(b.lhs, uses)?
+            operand_use(b.rhs, uses)
+        },
+        Rvalue.UnOp(u) => operand_use(u.operand, uses),
+        Rvalue.Cast(x) => operand_use(x.operand, uses),
+        Rvalue.MakeStruct(m) => operands_use(c.op_list(m.fields), uses),
+        Rvalue.MakeAggregate(m) => operands_use(c.op_list(m.fields), uses),
+        Rvalue.RepeatArray(r) => operand_use(r.operand, uses),
+        Rvalue.MakeSlice(m) => {
+            operand_use(m.ptr, uses)?
+            operand_use(m.start, uses)?
+            operand_use(m.len, uses)?
+            match m.end {
+                Some(e) => operand_use(e, uses),
+                None => Ok({}),
+            }
+        },
+        Rvalue.RawAddr(r) => oom(uses.push(r.place.local)),
+        Rvalue.BitCast(x) => operand_use(x.operand, uses),
+        Rvalue.MakeEnum(m) => match m.payload {
+            Some(p) => operand_use(p, uses),
+            None => Ok({}),
+        },
+        Rvalue.Discriminant(d) => oom(uses.push(d.place.local)),
+        Rvalue.IndexRef(x) => {
+            operand_use(x.ptr, uses)?
+            operand_use(x.index, uses)
+        },
+        Rvalue.OverflowOp(o) => {
+            operand_use(o.lhs, uses)?
+            operand_use(o.rhs, uses)
+        },
+        Rvalue.TakeElem(t) => {
+            oom(uses.push(t.place.local))?
+            operand_use(t.index, uses)
+        },
+        Rvalue.EnterRecursion(_) => Ok({}),
+        Rvalue.MakeView(m) => operand_use(m.ref_, uses),
+        Rvalue.ViewConst(v) => oom(uses.push(v.place.local)),
+        Rvalue.Upcast(u) => operand_use(u.operand, uses),
+        Rvalue.Intrinsic(x) => operands_use(c.op_list(x.args), uses),
+        Rvalue.VectorOp(x) => operands_use(c.op_list(x.args), uses),
+    }
+}
+
+// port-partial: borrow._FnChecker.dest_uses_defs (slice 8n in progress)
+fn dest_uses_defs(c: &Cir, dest: Place, uses: &mut List(u32), defs: &mut List(u32)) Abort!void {
+    if c.has_deref(dest) { return oom(uses.push(dest.local)) }
+    if dest.proj.len == 0 { return oom(defs.push(dest.local)) }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.inst_uses_defs (slice 8n in progress)
+fn inst_uses_defs(c: &Cir, inst: &Inst, uses: &mut List(u32), defs: &mut List(u32)) Abort!void {
+    match *inst {
+        Inst.Assign(a) => {
+            rvalue_uses(c, &a.value, uses)?
+            dest_uses_defs(c, a.dest, uses, defs)
+        },
+        Inst.Call(call) => {
+            operands_use(c.op_list(call.args), uses)?
+            match call.callee {
+                Callee.Indirect(op) => operand_use(op, uses)?,
+                _ => {},
+            }
+            match call.dest {
+                Some(d) => dest_uses_defs(c, d, uses, defs),
+                None => Ok({}),
+            }
+        },
+        Inst.StorageLive(s) => oom(defs.push(s.local)),
+        Inst.StorageDead(s) => oom(defs.push(s.local)),
+        Inst.Discard(d) => operand_use(d.operand, uses),
+        Inst.Destructure(d) => oom(uses.push(d.place.local)),
+        _ => Ok({}),
+    }
+}
+
+// port-partial: borrow._FnChecker.term_uses (slice 8n in progress)
+fn term_uses(t: &?Terminator, uses: &mut List(u32)) Abort!void {
+    match *t {
+        Some(Terminator.Branch(b)) => operand_use(b.cond, uses),
+        Some(Terminator.Return(r)) => match r.value {
+            Some(v) => operand_use(v, uses),
+            None => Ok({}),
+        },
+        _ => Ok({}),
+    }
+}
+
+// port-partial: borrow._FnChecker.step_back (slice 8n in progress)
+/// `(live - defs) | uses` into `out` (sorted).
+fn step_back(live: []u32, uses: []u32, defs: []u32, out: &mut List(u32)) Abort!void {
+    out.clear()
+    for l in live {
+        var dead = false
+        for d in defs {
+            if d == l { dead = true }
+        }
+        if not dead { oom(out.push(l))? }
+    }
+    for u in uses { sadd(out, u)? }
+    Ok({})
+}
+
+fn pool_run(pool: &mut List(u32), xs: []u32) Abort!Range {
+    let start = u32.try_from(pool.len()) ?? return Err(Abort.Internal)
+    oom(pool.extend_from_slice(xs))?
+    Ok(Range { start: start, len: u32.try_from(xs.len) ?? return Err(Abort.Internal) })
+}
+
+fn run_of(pool: []u32, r: Range) []u32 {
+    pool.slice(r.start as usize, (r.start +% r.len) as usize) ?? &NO_U32
+}
+
+// port-partial: borrow._FnChecker.block_ud (slice 8n in progress)
+/// `inst_uses_defs` of each instruction of block `b`, memoized: the index
+/// of its first entry in `k.ud`.
+fn block_ud(k: &mut Fc, c: &Cir, b: u32) Abort!u32 {
+    let have = *(k.ud_first.get(b as usize) ?? return Err(Abort.Internal))
+    if have != NONE { return Ok(have) }
+    let first = u32.try_from(k.ud.len()) ?? return Err(Abort.Internal)
+    let bb = block_of(k, c, b)?
+    var uses = List(u32).init(k.alloc)
+    errdefer uses.deinit()
+    var defs = List(u32).init(k.alloc)
+    errdefer defs.deinit()
+    for inst in c.inst_list(&bb) {
+        uses.clear()
+        defs.clear()
+        inst_uses_defs(c, &inst, &mut uses, &mut defs)?
+        let u = pool_run(&mut k.ud_pool, uses.as_slice())?
+        let d = pool_run(&mut k.ud_pool, defs.as_slice())?
+        oom(k.ud.push(Ud { us: u.start, ul: u.len, ds: d.start, dl: d.len }))?
+    }
+    uses.deinit()
+    defs.deinit()
+    match k.ud_first.get_mut(b as usize) {
+        Some(x) => { *x = first },
+        None => {},
+    }
+    Ok(first)
+}
+
+fn ud_uses(k: &Fc, e: &Ud) []u32 { run_of(k.ud_pool.as_slice(), Range { start: e.us, len: e.ul }) }
+
+fn ud_defs(k: &Fc, e: &Ud) []u32 { run_of(k.ud_pool.as_slice(), Range { start: e.ds, len: e.dl }) }
+
+// port-partial: borrow._FnChecker.block_gen_kill (slice 8n in progress)
+/// The block's liveness transfer `(live - kill) | gen`, memoized.
+fn block_gen_kill(k: &mut Fc, c: &Cir, b: u32) Abort!(Range, Range) {
+    let g0 = *(k.gk_gen.get(b as usize) ?? return Err(Abort.Internal))
+    if g0.len != NONE {
+        let k0 = *(k.gk_kill.get(b as usize) ?? return Err(Abort.Internal))
+        return Ok((g0, k0))
+    }
+    let first = block_ud(k, c, b)?
+    let bb = block_of(k, c, b)?
+    var gen = List(u32).init(k.alloc)
+    errdefer gen.deinit()
+    var kill = List(u32).init(k.alloc)
+    errdefer kill.deinit()
+    var tu = List(u32).init(k.alloc)
+    errdefer tu.deinit()
+    term_uses(&bb.term, &mut tu)?
+    for u in tu.as_slice() { sadd(&mut gen, u)? }
+    var i = bb.insts.len
+    while i > 0 {
+        i = i -% 1
+        let e = *(k.ud.get((first +% i) as usize) ?? return Err(Abort.Internal))
+        for d in ud_defs(k, &e) {
+            sadd(&mut kill, d)?
+            sdel(&mut gen, d)
+        }
+        for u in ud_uses(k, &e) { sadd(&mut gen, u)? }
+    }
+    let gr = pool_run(&mut k.gk_pool, gen.as_slice())?
+    let kr = pool_run(&mut k.gk_pool, kill.as_slice())?
+    tu.deinit()
+    gen.deinit()
+    kill.deinit()
+    match k.gk_gen.get_mut(b as usize) {
+        Some(x) => { *x = gr },
+        None => {},
+    }
+    match k.gk_kill.get_mut(b as usize) {
+        Some(x) => { *x = kr },
+        None => {},
+    }
+    Ok((gr, kr))
+}
+
+// port-partial: borrow._FnChecker.block_live_in (slice 8n in progress)
+fn block_live_in(k: &mut Fc, c: &Cir, b: u32, live_out: []u32, out: &mut List(u32)) Abort!void {
+    let (gr, kr) = block_gen_kill(k, c, b)?
+    let gk = k.gk_pool.as_slice()
+    step_back(live_out, run_of(gk, gr), run_of(gk, kr), out)
+}
+
+fn live_in_of(k: &Fc, b: u32) []u32 {
+    let r = *(k.live_at.get(b as usize) ?? return &NO_U32)
+    run_of(k.live_pool.as_slice(), r)
+}
+
+// port-partial: borrow._FnChecker.block_live_out (slice 8n in progress)
+fn block_live_out(k: &Fc, c: &Cir, b: u32, out: &mut List(u32)) Abort!void {
+    out.clear()
+    let bb = c.block(&k.f, b) ?? return Err(Abort.Internal)
+    let (n, x, y) = cir.successors(&bb.term)
+    if n >= 1 { sunion(out, live_in_of(k, x))? }
+    if n >= 2 { sunion(out, live_in_of(k, y))? }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.inst_liveness (slice 8n in progress)
+/// Per instruction: live before / after (runs of `lp`); returns live
+/// before the terminator.
+fn inst_liveness(
+    k: &mut Fc,
+    c: &Cir,
+    b: u32,
+    live_out: []u32,
+    lp: &mut List(u32),
+    before: &mut List(Range),
+    after: &mut List(Range),
+) Abort!Range {
+    let bb = block_of(k, c, b)?
+    let n = bb.insts.len
+    lp.clear()
+    before.clear()
+    after.clear()
+    var i: u32 = 0
+    while i < n {
+        oom(before.push(cir.EMPTY))?
+        oom(after.push(cir.EMPTY))?
+        i = i +% 1
+    }
+    var tmp = List(u32).init(k.alloc)
+    errdefer tmp.deinit()
+    var tu = List(u32).init(k.alloc)
+    errdefer tu.deinit()
+    term_uses(&bb.term, &mut tu)?
+    step_back(live_out, tu.as_slice(), &NO_U32, &mut tmp)?
+    let term_before = pool_run(lp, tmp.as_slice())?
+    var live = term_before
+    let first = block_ud(k, c, b)?
+    i = n
+    while i > 0 {
+        i = i -% 1
+        match after.get_mut(i as usize) {
+            Some(x) => { *x = live },
+            None => {},
+        }
+        let e = *(k.ud.get((first +% i) as usize) ?? return Err(Abort.Internal))
+        step_back(run_of(lp.as_slice(), live), ud_uses(k, &e), ud_defs(k, &e), &mut tmp)?
+        live = pool_run(lp, tmp.as_slice())?
+        match before.get_mut(i as usize) {
+            Some(x) => { *x = live },
+            None => {},
+        }
+    }
+    tmp.deinit()
+    tu.deinit()
+    Ok(term_before)
+}
+
+// -- reporting ------------------------------------------------------------------------
+
+fn push_type(ds: &mut Diagnostics, ts: &Types, t: TypeId) Abort!void {
+    var b = List(u8).init(ds.alloc())
+    let r = types.write_type(ts, t, &mut b)
+    let r2 = match r {
+        Ok(_) => ds.push(b.as_slice()),
+        Err(e) => Err(e),
+    }
+    b.deinit()
+    r2
+}
+
+fn pname(k: &Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, p: Place) Abort!Text {
+    linearity.place_name(c, ts, ds, &k.f, p)
+}
+
+/// "`" + name + "`" as a text.
+fn quoted(ds: &mut Diagnostics, t: Text) Abort!Text {
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(t)?
+    ds.push("`")?
+    Ok(ds.since(m))
+}
+
+fn local_name(k: &Fc, c: &Cir, ds: &mut Diagnostics, l: u32, none: []u8) Abort!Text {
+    let loc = local_of(k, c, l)?
+    match loc.name {
+        Some(n) => ds.text(c.bytes(n)),
+        None => ds.text(none),
+    }
+}
+
+fn span_eq(a: ?Span, b: ?Span) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.same(&y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Records `(code, local, span)`; false if it was reported already.
+fn first_report(k: &mut Fc, code: []u8, local: i64, span: ?Span) Abort!bool {
+    let key = ReportKey { code: diagnostics.code_of(code), local: local, span: span }
+    for r in k.reported.as_slice() {
+        if mem.eql(u8, &r.code, &key.code) and r.local == key.local and span_eq(r.span, key.span) {
+            return Ok(false)
+        }
+    }
+    oom(k.reported.push(key))?
+    Ok(true)
+}
+
+// port-partial: borrow._FnChecker.check_packed_ref (slice 8n in progress)
+/// T051 (D-331): no reference or raw address of a misaligned field of a
+/// `@repr(c, packed)` struct.
+fn check_packed_ref(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    place: Place,
+    span0: ?Span,
+) Abort!void {
+    let (st, fi) = borrow.packed_field_on(c, ts, &k.f, place)? ?? return Ok({})
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    if not first_report(k, "T051", place.local as i64, span)? {
+        return Ok({})
+    }
+    let fname_t = match ts.struct_of(st) {
+        Some(s) => match s.fields.get(fi as usize) {
+            Some(f) => f.name,
+            None => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let fty = ts.field_ty(st, fi)
+    var fname = List(u8).init(ds.alloc())
+    errdefer fname.deinit()
+    oom(fname.extend_from_slice(ts.text(fname_t)))?
+    let m = ds.mark()
+    ds.push("the field `")?
+    ds.push(fname.as_slice())?
+    ds.push("` of the packed struct `")?
+    push_type(ds, ts, st)?
+    ds.push("` may be misaligned, so it cannot be borrowed")?
+    let msg = ds.since(m)
+    let label = ds.text("borrows a packed field")?
+    let m2 = ds.mark()
+    ds.push("copy it out first (`let v = s.")?
+    ds.push(fname.as_slice())?
+    ds.push("`) and borrow the copy, then write it back; `@repr(c, packed)` places `")?
+    push_type(ds, ts, fty)?
+    ds.push("` at any address (decisions D-331)")?
+    let help = ds.since(m2)
+    fname.deinit()
+    let _ = ds.error_full("T051", msg, span, label, &NO_LABELS, &NO_TEXTS, Some(help))?
+    Ok({})
+}
+
+// TEMP(8n): diagnostics.iteration_notes (D-161) is not ported yet: no
+// unrolled-iteration notes and no per-iteration dedup.
+fn iteration_notes(ds: &mut Diagnostics, b: &BasicBlock) Abort!bool { Ok(true) }
+
+// port-partial: borrow._FnChecker.unrolled_notes (slice 8n in progress)
+/// False for an error already reported for an earlier `comptime for`
+/// iteration (D-161; the notes themselves wait for `iteration_notes`).
+fn unrolled_notes(k: &Fc, c: &Cir, ds: &mut Diagnostics) Abort!bool {
+    if k.cur_block == NONE { return Ok(true) }
+    match c.block(&k.f, k.cur_block) {
+        Some(b) => iteration_notes(ds, b),
+        None => Ok(true),
+    }
+}
+
+// port-partial: borrow._FnChecker.error (slice 8n in progress)
+fn error(
+    k: &mut Fc,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    local: i64,
+    span0: ?Span,
+    message: Text,
+    label: Text,
+    l: ?Loan,
+    loan_label: Text,
+    notes: []Text,
+    help: ?Text,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    match l {
+        Some(x) => if not mem.eql(u8, code, "C011") and
+            shas(k.thread_refused.as_slice(), x.place.local) {
+            return Ok({})
+        },
+        None => {},
+    }
+    if not first_report(k, code, local, span)? { return Ok({}) }
+    if not unrolled_notes(k, c, ds)? { return Ok({}) }
+    var secondary = List(Label).init(k.alloc)
+    errdefer secondary.deinit()
+    match l {
+        Some(x) => match x.span {
+            Some(s) => oom(secondary.push(Label { span: s, message: loan_label }))?,
+            None => {},
+        },
+        None => {},
+    }
+    let _ = ds.error_full(code, message, span, label, secondary.as_slice(), notes, help)?
+    secondary.deinit()
+    Ok({})
+}
+
+/// The spawn kind of a call's direct callee: 0 none, 1 `scoped`, 2 `thread`.
+fn spawn_kind(c: &Cir, call: &cir.Call) u8 {
+    match call.callee {
+        Callee.Fn(fid) => match c.func(fid) {
+            Some(g) => if c.eq(g.thread_spawn, "scoped") {
+                1
+            } else if c.eq(g.thread_spawn, "thread") {
+                2
+            } else {
+                0
+            },
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn is_closure(ts: &Types, t: TypeId) bool { types.closure_info(ts, t).is_some() }
+
+/// `T.send_sync_problem(ty, query, None, strict)` as a text ("" : none).
+fn problem(ts: &mut Types, ds: &mut Diagnostics, ty: TypeId, send: bool, strict: bool) Abort!?Text {
+    var out = List(u8).init(ds.alloc())
+    errdefer out.deinit()
+    var taint = types.NO_TAINT
+    let q = if send { types.Query.Send } else { types.Query.Sync }
+    let has = types.send_sync_problem(ts, ty, q, &mut out, &mut taint, strict)?
+    let r = if has and out.len() > 0 { Some(ds.text(out.as_slice())?) } else { None }
+    out.deinit()
+    Ok(r)
+}
+
+// port-partial: borrow._FnChecker.check_thread_loans (slice 8n in progress)
+/// A scoped thread's closure may hold loans only of owners other threads
+/// may use too (D-353): C011 at the call, once.
+fn check_thread_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    call: &cir.Call,
+    span: ?Span,
+) Abort!void {
+    for a in c.op_list(call.args) {
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if not is_closure(ts, aty) { continue }
+        var ol = List(u32).init(k.alloc)
+        errdefer ol.deinit()
+        operand_loans(k, c, ts, h, a, &mut ol)?
+        var done = false
+        for lid in ol.as_slice() {
+            let l = loan(k, lid)?
+            var why: ?Text = None
+            var what: Text = ds.text("")?
+            if l.external() {
+                if l.param == NONE { continue }
+                let ploc = local_of(k, c, l.param)?
+                why = problem(ts, ds, ploc.ty, true, true)?
+                let pn = local_name(k, c, ds, l.param, "a parameter")?
+                let m = ds.mark()
+                ds.push("parameter `")?
+                ds.push_text(pn)?
+                ds.push("`")?
+                what = ds.since(m)
+            } else {
+                let pty = ptype(k, c, ts, l.place)?
+                why = problem(ts, ds, pty, l.mut_, false)?
+                let n = pname(k, c, ts, ds, l.place)?
+                what = quoted(ds, n)?
+            }
+            let w = why ?? continue
+            for lid2 in ol.as_slice() {
+                let other = loan(k, lid2)?
+                if not other.external() { sadd(&mut k.thread_refused, other.place.local)? }
+            }
+            let m = ds.mark()
+            ds.push("a scoped thread cannot hold ")?
+            if l.external() {
+                ds.push("a loan of memory reached through ")?
+            } else if l.mut_ {
+                ds.push("a mutable borrow of ")?
+            } else {
+                ds.push("a borrow of ")?
+            }
+            ds.push_text(what)?
+            ds.push(": it holds ")?
+            ds.push_text(w)?
+            let msg = ds.since(m)
+            let label = ds.text("the thread's closure borrows it")?
+            let ll = ds.text("borrowed here")?
+            let help = ds.text(
+                "a scoped thread may share `Sync` data (`&x`) and take `Send` data (`&mut x`); an allocator view borrows its owner, so a closure using an `Arena` or a `Gpa` of this thread is refused -- allocate in the thread from `heap.page()` or an `env.allocator()` (spec 7.4, decisions D-353)",
+            )?
+            error(k, c, ds, "C011", -3, span, msg, label, Some(l), ll, &NO_TEXTS, Some(help))?
+            done = true
+            break
+        }
+        ol.deinit()
+        if done { return Ok({}) }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.collect_thread_loans (slice 8n in progress)
+/// The loans on this frame's places a scoped thread's closure holds at its
+/// `Scope.spawn` (D-410): a replay of the may-hold states.
+fn collect_thread_loans(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
+    var spawns = false
+    for bid in k.order.as_slice() {
+        let bb = c.block(&k.f, bid) ?? return Err(Abort.Internal)
+        for inst in c.inst_list(bb) {
+            match inst {
+                Inst.Call(call) => if spawn_kind(c, &call) == 1 { spawns = true },
+                _ => {},
+            }
+        }
+    }
+    if not spawns { return Ok({}) }
+    var h = List(u64).init(k.alloc)
+    errdefer h.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            match inst {
+                Inst.Call(call) => if spawn_kind(c, &call) == 1 {
+                    for a in c.op_list(call.args) {
+                        if op_place(a).is_none() { continue }
+                        let aty = otype(k, c, ts, a)?
+                        if not is_closure(ts, aty) { continue }
+                        var ol = List(u32).init(k.alloc)
+                        errdefer ol.deinit()
+                        operand_loans(k, c, ts, h.as_slice(), a, &mut ol)?
+                        for lid in ol.as_slice() {
+                            if not is_ext(k, lid) { sadd(&mut k.thread_loans, lid)? }
+                        }
+                        ol.deinit()
+                    }
+                },
+                _ => {},
+            }
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i = i +% 1
+        }
+    }
+    h.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.thread_shared (slice 8n in progress)
+/// The locals a running scoped thread borrows before a call (D-410).
+fn thread_shared(k: &Fc, h: []u64, live: []u32, out: &mut List(u32)) Abort!void {
+    out.clear()
+    var ll = List(u32).init(k.alloc)
+    errdefer ll.deinit()
+    loans_of(h, live, NONE, &mut ll)?
+    for lid in ll.as_slice() {
+        if not shas(k.thread_loans.as_slice(), lid) { continue }
+        let owner = loan(k, lid)?.place.local
+        var dup = false
+        for o in out.as_slice() {
+            if o == owner { dup = true }
+        }
+        if not dup { oom(out.push(owner))? }
+    }
+    ll.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_thread_inflow (slice 8n in progress)
+/// A call may store a value into memory a running scoped thread borrows;
+/// its loans must be ones a scoped thread could hold (D-410).  Findings
+/// go to `k.inflow` (reported by `report_inflows`).
+fn check_thread_inflow(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    shared: []u32,
+    block_id: u32,
+    idx: u32,
+    inst: &Inst,
+) Abort!void {
+    if shared.len == 0 { return Ok({}) }
+    let span = linearity.inst_span(inst)
+    var probe = List(u64).init(k.alloc)
+    errdefer probe.deinit()
+    copy_state(h, &mut probe)?
+    for owner in shared { clear_local(&mut probe, owner) }
+    transfer_holds(k, c, ts, &mut probe, block_id, idx, inst)?
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    for owner in shared {
+        hl.clear()
+        held(probe.as_slice(), owner, &mut hl)?
+        for lid in hl.as_slice() {
+            let l = loan(k, lid)?
+            var why: ?Text = None
+            var what: Text = ds.text("")?
+            if l.external() {
+                if l.param == NONE { continue }
+                let ploc = local_of(k, c, l.param)?
+                why = problem(ts, ds, ploc.ty, true, true)?
+                let pn = local_name(k, c, ds, l.param, "a parameter")?
+                let m = ds.mark()
+                ds.push("memory reached through `")?
+                ds.push_text(pn)?
+                ds.push("`")?
+                what = ds.since(m)
+            } else {
+                if l.place.local == owner { continue }
+                let pty = ptype(k, c, ts, l.place)?
+                why = problem(ts, ds, pty, l.mut_, false)?
+                let n = pname(k, c, ts, ds, l.place)?
+                let m = ds.mark()
+                if l.mut_ { ds.push("a mutable borrow of `")? } else { ds.push("a borrow of `")? }
+                ds.push_text(n)?
+                ds.push("`")?
+                what = ds.since(m)
+            }
+            let w = why ?? continue
+            let oloc = local_of(k, c, owner)?
+            let oname: ?Text = match oloc.name {
+                Some(n) => Some(ds.text(c.bytes(n))?),
+                None => None,
+            }
+            let m = ds.mark()
+            ds.push("a value stored into ")?
+            match oname {
+                Some(n) => {
+                    ds.push("`")?
+                    ds.push_text(n)?
+                    ds.push("`")?
+                },
+                None => ds.push("a value")?,
+            }
+            ds.push(", which a running scoped thread borrows, cannot hold ")?
+            ds.push_text(what)?
+            ds.push(": it holds ")?
+            ds.push_text(w)?
+            let msg = ds.since(m)
+            var pos: u64 = 1 << 62
+            match span {
+                Some(s) => { pos = s.start as u64 },
+                None => {},
+            }
+            var found = false
+            var j: usize = 0
+            while j < k.inflow.len() {
+                let e = *(k.inflow.get(j) ?? break)
+                if e.lid == lid {
+                    found = true
+                    if pos < e.pos {
+                        match k.inflow.get_mut(j) {
+                            Some(x) => {
+                                *x = Inflow {
+                                    lid: lid,
+                                    pos: pos,
+                                    span: span,
+                                    block: block_id,
+                                    msg: msg,
+                                    owner: owner
+                                }
+                            },
+                            None => {},
+                        }
+                    }
+                    break
+                }
+                j = j +% 1
+            }
+            if not found {
+                oom(k.inflow.push(Inflow {
+                    lid: lid,
+                    pos: pos,
+                    span: span,
+                    block: block_id,
+                    msg: msg,
+                    owner: owner
+                }))?
+            }
+        }
+    }
+    hl.deinit()
+    probe.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.report_inflows (slice 8n in progress)
+/// Reports `check_thread_inflow`'s findings, one per loan, in loan order.
+fn report_inflows(k: &mut Fc, c: &Cir, ds: &mut Diagnostics) Abort!void {
+    let n = k.inflow.len()
+    // sorted(self.inflow_found): by loan id (insertion sort).
+    var i: usize = 1
+    while i < n {
+        var j = i
+        while j > 0 {
+            let a = *(k.inflow.get(j -% 1) ?? break)
+            let b = *(k.inflow.get(j) ?? break)
+            if a.lid <= b.lid { break }
+            let _ = k.inflow.swap(j -% 1, j)
+            j = j -% 1
+        }
+        i = i +% 1
+    }
+    i = 0
+    while i < n {
+        let e = *(k.inflow.get(i) ?? break)
+        i = i +% 1
+        k.cur_block = e.block
+        let l = loan(k, e.lid)?
+        let label = ds.text("the value may reach the other thread here")?
+        let ll = ds.text("borrowed here")?
+        let help = ds.text(
+            "the other thread may take the value (a `Channel`'s message, a `Mutex`'s contents) and use what it borrows at the same time as this thread; make it from `heap.page()` or an `env.allocator()`, not an `Arena`, a `FixedBuffer` or a `Gpa` of this thread (spec 7.4, decisions D-353, D-410)",
+        )?
+        error(k, c, ds, "C011", -3, e.span, e.msg, label, Some(l), ll, &NO_TEXTS, Some(help))?
+        sadd(&mut k.thread_refused, e.owner)?
+        sadd(&mut k.thread_refused, l.place.local)?
+    }
+    k.cur_block = NONE
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_spawn_loans (slice 8n in progress)
+/// A plain thread's closure may hold no loan at all (D-353, D-360).
+fn check_spawn_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    call: &cir.Call,
+    span: ?Span,
+) Abort!void {
+    for a in c.op_list(call.args) {
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if not is_closure(ts, aty) { continue }
+        var hl = List(u32).init(k.alloc)
+        errdefer hl.deinit()
+        operand_loans(k, c, ts, h, a, &mut hl)?
+        if hl.len() == 0 {
+            hl.deinit()
+            continue
+        }
+        var l = loan(k, *(hl.get(0) ?? return Err(Abort.Internal)))?
+        for lid in hl.as_slice() {
+            if not is_ext(k, lid) {
+                l = loan(k, lid)?
+                break
+            }
+        }
+        var what: Text = ds.text("")?
+        if l.external() {
+            var named: ?Text = None
+            if l.param != NONE {
+                match local_of(k, c, l.param)?.name {
+                    Some(n) => { named = Some(ds.text(c.bytes(n))?) },
+                    None => {},
+                }
+            }
+            match named {
+                Some(n) => {
+                    let m = ds.mark()
+                    ds.push("memory reached through the parameter `")?
+                    ds.push_text(n)?
+                    ds.push("`")?
+                    what = ds.since(m)
+                },
+                None => { what = ds.text("memory reached through a parameter")? },
+            }
+        } else {
+            let n = pname(k, c, ts, ds, l.place)?
+            what = quoted(ds, n)?
+        }
+        for lid in hl.as_slice() {
+            let other = loan(k, lid)?
+            if not other.external() { sadd(&mut k.thread_refused, other.place.local)? }
+        }
+        hl.deinit()
+        let m = ds.mark()
+        ds.push("`thread.spawn` cannot take a closure holding a loan: it borrows ")?
+        ds.push_text(what)?
+        let msg = ds.since(m)
+        let label = ds.text("the thread's closure borrows it")?
+        let ll = ds.text("borrowed here")?
+        let help = ds.text(
+            "the thread may outlive what it borrows; move values that borrow nothing into it (a container made from `heap.page()`, decisions D-355), allocate in the thread, or start it in a `thread.Scope`, whose threads may borrow `Sync` data (spec 7.4, decisions D-353, D-360)",
+        )?
+        error(k, c, ds, "C011", -3, span, msg, label, Some(l), ll, &NO_TEXTS, Some(help))?
+        return Ok({})
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.loans_of (slice 8n in progress)
+/// Loans held by the live locals other than `skip`, plus SINK's.
+fn loans_of(h: []u64, live: []u32, skip: u32, out: &mut List(u32)) Abort!void {
+    for x in h {
+        let l = hlocal(x)
+        if l == SINK or (l != skip and shas(live, l)) { sadd(out, hloan(x))? }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.reserved_loans (slice 8n in progress)
+/// The two-phase loans among `loans` still reserved (D-048).
+fn reserved_loans(
+    k: &Fc,
+    h: []u64,
+    live: []u32,
+    skip: u32,
+    loans: []u32,
+    out: &mut List(u32),
+) Abort!void {
+    for lid in loans {
+        let l = loan(k, lid)?
+        if not l.two_phase { continue }
+        var reserved = true
+        for x in h {
+            if hloan(x) != lid { continue }
+            let holder = hlocal(x)
+            if holder == skip or holder == l.origin { continue }
+            if holder != SINK and not shas(live, holder) { continue }
+            reserved = false
+            break
+        }
+        if reserved { sadd(out, lid)? }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_access (slice 8n in progress)
+fn check_access(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    place: Place,
+    kind0: u8,
+    live_loans: []u32,
+    span: ?Span,
+    reserved: []u32,
+) Abort!void {
+    if live_loans.len == 0 { return Ok({}) }
+    var kind = kind0
+    if kind == borrow.MOVE {
+        let ty = ptype(k, c, ts, place)?
+        if types.is_copyable(ts, ty)? { kind = borrow.READ }
+    }
+    for lid in live_loans {
+        let l = loan(k, lid)?
+        if l.place.local != place.local { continue }
+        if not c.overlaps(l.place, place) {
+            let a = borrow.union_alias(c, ts, &k.f, l.place)?
+            let b = borrow.union_alias(c, ts, &k.f, place)?
+            if not c.overlaps(a, b) { continue }
+        }
+        if shas(reserved, lid) and kind != borrow.MOVE { continue }
+        if kind == borrow.WRITE and borrow.behind_deref(c, place, l.place) { continue }
+        var code: []u8 = ""
+        if kind == borrow.READ or kind == borrow.BORROW_SHARED {
+            if l.mut_ { code = "B001" }
+        } else if kind == borrow.BORROW_MUT or kind == borrow.WRITE {
+            code = if l.mut_ { "B001" } else { "B002" }
+        } else if kind == borrow.MOVE {
+            let pty = ptype(k, c, ts, place)?
+            code = if types.is_linear(ts, pty)? { "L008" } else { "B002" }
+        }
+        if code.len == 0 { continue }
+        return report_conflict(k, c, ts, ds, code, kind, place, l, span)
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.report_conflict (slice 8n in progress)
+fn report_conflict(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    code: []u8,
+    kind: u8,
+    place: Place,
+    l: Loan,
+    span0: ?Span,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    // ("conflict", local, span): a code no diagnostic uses.
+    if not first_report(k, "~cfl", place.local as i64, span)? { return Ok({}) }
+    if kind == borrow.BORROW_MUT and l.id == k.cur_loan {
+        return report_reborrow_again(k, c, ts, ds, code, place, l, span)
+    }
+    let pn = pname(k, c, ts, ds, place)?
+    let ln = pname(k, c, ts, ds, l.place)?
+    let m = ds.mark()
+    if l.mut_ { ds.push("mutable borrow of `")? } else { ds.push("borrow of `")? }
+    ds.push_text(ln)?
+    ds.push("` created here")?
+    let loan_label = ds.since(m)
+    let state: []u8 = if l.mut_ { "mutably borrowed" } else { "borrowed" }
+    var help: ?Text = None
+    let m2 = ds.mark()
+    var label: []u8 = ""
+    if mem.eql(u8, code, "L008") {
+        ds.push("linear value `")?
+        ds.push_text(pn)?
+        ds.push("` is consumed while borrowed")?
+        label = "consumed here while the borrow is still in use"
+    } else {
+        if kind == borrow.READ {
+            ds.push("cannot use `")?
+            label = "use of borrowed value"
+        } else if kind == borrow.BORROW_SHARED {
+            ds.push("cannot borrow `")?
+            label = "borrow of a mutably borrowed value"
+        } else if kind == borrow.BORROW_MUT {
+            ds.push("cannot mutably borrow `")?
+            label = "mutable borrow while the earlier borrow is still in use"
+        } else if kind == borrow.WRITE {
+            ds.push("cannot assign to `")?
+            label = "assignment to borrowed value"
+        } else {
+            ds.push("cannot move `")?
+            label = "move out of borrowed value"
+        }
+        ds.push_text(pn)?
+        ds.push("` while it is ")?
+        ds.push(state)?
+    }
+    let msg = ds.since(m2)
+    if mem.eql(u8, code, "L008") {
+        help = Some(ds.text("end every use of the borrow before consuming the value")?)
+    }
+    let lt = ds.text(label)?
+    let note = ds.text("the borrow is used later")?
+    let notes = [note]
+    error(k, c, ds, code, place.local as i64, span, msg, lt, Some(l), loan_label, &notes, help)
+}
+
+// port-partial: borrow._FnChecker.report_reborrow_again (slice 8n in progress)
+/// A loop comes back to the borrow that made `l` while the borrow from an
+/// earlier iteration is still in use (D-080, D-083).
+fn report_reborrow_again(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    code: []u8,
+    place: Place,
+    l: Loan,
+    span0: ?Span,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    if not first_report(k, code, place.local as i64, span)? { return Ok({}) }
+    let pn = pname(k, c, ts, ds, place)?
+    let in_for = local_of(k, c, place.local)?.referent.is_some() and c.has_deref(place)
+    let m = ds.mark()
+    if in_for {
+        ds.push("cannot borrow `")?
+        ds.push_text(pn)?
+        ds.push(
+            "` for the next element while an element reference from an earlier iteration is still in use",
+        )?
+    } else {
+        ds.push("cannot mutably borrow `")?
+        ds.push_text(pn)?
+        ds.push("` again while the borrow from an earlier iteration is still in use")?
+    }
+    let msg = ds.since(m)
+    let m2 = ds.mark()
+    if in_for {
+        ds.push("the `for` loop borrows `")?
+        ds.push_text(pn)?
+        ds.push("` mutably here, for each element")?
+    } else {
+        ds.push("borrowed again here, in a later iteration")?
+    }
+    let label = ds.since(m2)
+    var secondary = List(Label).init(k.alloc)
+    errdefer secondary.deinit()
+    var notes = List(Text).init(k.alloc)
+    errdefer notes.deinit()
+    let holder = loan_holder(k, c, l.id)?
+    if holder != NONE {
+        let hn = local_name(k, c, ds, holder, "None")?
+        let at = acquisition_span(k, c, ts, holder, l.id)?
+        let what: []u8 = if in_for { "the element reference" } else { "the borrow" }
+        match at {
+            Some(sp) => {
+                let m3 = ds.mark()
+                ds.push(what)?
+                ds.push(" of an earlier iteration is kept in `")?
+                ds.push_text(hn)?
+                ds.push("` here")?
+                oom(secondary.push(Label { span: sp, message: ds.since(m3) }))?
+            },
+            None => {},
+        }
+        let m4 = ds.mark()
+        ds.push("`")?
+        ds.push_text(hn)?
+        ds.push("` is used later, so ")?
+        ds.push(what)?
+        ds.push(" it holds is still in use when the loop borrows `")?
+        ds.push_text(pn)?
+        ds.push("` again")?
+        oom(notes.push(ds.since(m4)))?
+    } else {
+        oom(notes.push(ds.text("the borrow from an earlier iteration is used later")?))?
+    }
+    var help: ?Text = None
+    if in_for {
+        help = Some(
+            ds.text(
+                "each iteration of a `for` loop over `&mut` reborrows the array for its element, so element references of different iterations cannot be in use at the same time (decisions D-080); keep an index or a copy of the value instead of the reference",
+            )?,
+        )
+    }
+    if unrolled_notes(k, c, ds)? {
+        let _ = ds.error_full(code, msg, span, label, secondary.as_slice(), notes.as_slice(), help)?
+    }
+    secondary.deinit()
+    notes.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.loan_holder (slice 8n in progress)
+/// A named local, live at the current instruction, that may hold loan
+/// `lid` (NONE if only temporaries do).
+fn loan_holder(k: &Fc, c: &Cir, lid: u32) Abort!u32 {
+    for l in k.cur_live.as_slice() {
+        if not holds_loan(k.cur_h.as_slice(), l, lid) { continue }
+        let loc = local_of(k, c, l)?
+        let temp = match loc.kind {
+            LocalKind.Temp => true,
+            _ => false,
+        }
+        if not temp and loc.name.is_some() { return Ok(l) }
+    }
+    Ok(NONE)
+}
+
+// port-partial: borrow._FnChecker.acquisition_span (slice 8n in progress)
+/// The span of the first instruction (in reverse postorder) that stores a
+/// value holding loan `lid` into `holder` (a replay of the may-hold states).
+fn acquisition_span(k: &mut Fc, c: &Cir, ts: &mut Types, holder: u32, lid: u32) Abort!?Span {
+    var h = List(u64).init(k.alloc)
+    errdefer h.deinit()
+    var new = List(u32).init(k.alloc)
+    errdefer new.deinit()
+    var found: ?Span = None
+    var oi: usize = 0
+    while oi < k.order.len() and found.is_none() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            match inst {
+                Inst.Assign(a) => if a.dest.local == holder and a.span.is_some() {
+                    new.clear()
+                    let nl = loan_at(k, bid, i)
+                    rvalue_loans(k, c, ts, h.as_slice(), &a.value, nl, &mut new)?
+                    if shas(new.as_slice(), lid) {
+                        found = a.span
+                        break
+                    }
+                },
+                _ => {},
+            }
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i = i +% 1
+        }
+    }
+    new.deinit()
+    h.deinit()
+    Ok(found)
+}
+
+// port-partial: borrow._FnChecker.check_operand (slice 8n in progress)
+fn check_operand(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    op: Operand,
+    live: []u32,
+    span: ?Span,
+    reserved: []u32,
+) Abort!void {
+    match op {
+        Operand.Copy(p) => check_access(k, c, ts, ds, p, borrow.READ, live, span, reserved),
+        Operand.Move(p) => check_access(k, c, ts, ds, p, borrow.MOVE, live, span, reserved),
+        Operand.Const(_) => Ok({}),
+    }
+}
+
+fn check_operands(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    ops: []Operand,
+    live: []u32,
+    span: ?Span,
+    reserved: []u32,
+) Abort!void {
+    for o in ops { check_operand(k, c, ts, ds, o, live, span, reserved)? }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_rvalue (slice 8n in progress)
+fn check_rvalue(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: &Rvalue,
+    live: []u32,
+    span: ?Span,
+    reserved: []u32,
+) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => check_operand(k, c, ts, ds, u.operand, live, span, reserved),
+        Rvalue.Ref(r) => {
+            let kind = if r.mut_ { borrow.BORROW_MUT } else { borrow.BORROW_SHARED }
+            check_access(k, c, ts, ds, r.place, kind, live, span, reserved)
+        },
+        Rvalue.BinOp(b) => {
+            check_operand(k, c, ts, ds, b.lhs, live, span, reserved)?
+            check_operand(k, c, ts, ds, b.rhs, live, span, reserved)
+        },
+        Rvalue.UnOp(u) => check_operand(k, c, ts, ds, u.operand, live, span, reserved),
+        Rvalue.Cast(x) => check_operand(k, c, ts, ds, x.operand, live, span, reserved),
+        Rvalue.MakeStruct(m) => check_operands(
+            k,
+            c,
+            ts,
+            ds,
+            c.op_list(m.fields),
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.MakeAggregate(m) => check_operands(
+            k,
+            c,
+            ts,
+            ds,
+            c.op_list(m.fields),
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.RepeatArray(r) => check_operand(k, c, ts, ds, r.operand, live, span, reserved),
+        Rvalue.MakeSlice(m) => {
+            check_operand(k, c, ts, ds, m.ptr, live, span, reserved)?
+            check_operand(k, c, ts, ds, m.start, live, span, reserved)?
+            check_operand(k, c, ts, ds, m.len, live, span, reserved)?
+            match m.end {
+                Some(e) => check_operand(k, c, ts, ds, e, live, span, reserved),
+                None => Ok({}),
+            }
+        },
+        Rvalue.RawAddr(r) => check_access(k, c, ts, ds, r.place, borrow.READ, live, span, reserved),
+        Rvalue.BitCast(x) => check_operand(k, c, ts, ds, x.operand, live, span, reserved),
+        Rvalue.MakeEnum(m) => match m.payload {
+            Some(p) => check_operand(k, c, ts, ds, p, live, span, reserved),
+            None => Ok({}),
+        },
+        Rvalue.Discriminant(d) => check_access(
+            k,
+            c,
+            ts,
+            ds,
+            d.place,
+            borrow.READ,
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.IndexRef(x) => {
+            check_operand(k, c, ts, ds, x.ptr, live, span, reserved)?
+            check_operand(k, c, ts, ds, x.index, live, span, reserved)
+        },
+        Rvalue.OverflowOp(o) => {
+            check_operand(k, c, ts, ds, o.lhs, live, span, reserved)?
+            check_operand(k, c, ts, ds, o.rhs, live, span, reserved)
+        },
+        Rvalue.TakeElem(t) => {
+            var kind = borrow.READ
+            let ety = ptype(k, c, ts, t.place)?
+            match ts.kind(ety) {
+                Ty.Array(a) => if not types.is_copyable(ts, a.elem)? { kind = borrow.MOVE },
+                _ => {},
+            }
+            check_access(k, c, ts, ds, t.place, kind, live, span, reserved)?
+            check_operand(k, c, ts, ds, t.index, live, span, reserved)
+        },
+        Rvalue.EnterRecursion(_) => Ok({}),
+        Rvalue.MakeView(m) => check_operand(k, c, ts, ds, m.ref_, live, span, reserved),
+        Rvalue.ViewConst(v) => check_access(
+            k,
+            c,
+            ts,
+            ds,
+            v.place,
+            borrow.READ,
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.Upcast(u) => check_operand(k, c, ts, ds, u.operand, live, span, reserved),
+        Rvalue.Intrinsic(x) => check_operands(
+            k,
+            c,
+            ts,
+            ds,
+            c.op_list(x.args),
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.VectorOp(x) => check_operands(k, c, ts, ds, c.op_list(x.args), live, span, reserved),
+    }
+}
+
+// port-partial: borrow._FnChecker.check_activation (slice 8n in progress)
+/// A call consuming the temporary of a reserved receiver borrow activates
+/// it (D-048).
+fn check_activation(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    call: &cir.Call,
+    before: []u32,
+) Abort!void {
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    var others = List(u32).init(k.alloc)
+    errdefer others.deinit()
+    var reserved = List(u32).init(k.alloc)
+    errdefer reserved.deinit()
+    for a in c.op_list(call.args) {
+        let t = match a {
+            Operand.Move(p) => if p.proj.len == 0 { p.local } else { continue },
+            _ => continue,
+        }
+        hl.clear()
+        held(h, t, &mut hl)?
+        for lid in hl.as_slice() {
+            let l = loan(k, lid)?
+            if not l.two_phase or l.origin != t { continue }
+            others.clear()
+            loans_of(h, before, t, &mut others)?
+            sdel(&mut others, lid)
+            reserved.clear()
+            reserved_loans(k, h, before, t, others.as_slice(), &mut reserved)?
+            let span = if l.span.is_some() { l.span } else { call.span }
+            check_access(
+                k,
+                c,
+                ts,
+                ds,
+                l.place,
+                borrow.BORROW_MUT,
+                others.as_slice(),
+                span,
+                reserved.as_slice(),
+            )?
+        }
+    }
+    hl.deinit()
+    others.deinit()
+    reserved.deinit()
+    Ok({})
+}
+
+fn frozen_local(k: &Fc, c: &Cir, l: u32) bool { shas(c.u32_list(k.f.frozen_locals), l) }
+
+// port-partial: borrow._FnChecker.check_inst (slice 8n in progress)
+fn check_inst(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    inst: &Inst,
+    before: []u32,
+    after: []u32,
+) Abort!void {
+    var li = List(u32).init(k.alloc)
+    errdefer li.deinit()
+    var ri = List(u32).init(k.alloc)
+    errdefer ri.deinit()
+    check_inst_in(k, c, ts, ds, h, inst, before, after, &mut li, &mut ri)?
+    li.deinit()
+    ri.deinit()
+    Ok({})
+}
+
+fn check_dest(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    dest: Place,
+    after: []u32,
+    span: ?Span,
+    lo: &mut List(u32),
+    ro: &mut List(u32),
+) Abort!void {
+    let skip = if dest.proj.len == 0 { dest.local } else { NONE }
+    lo.clear()
+    ro.clear()
+    loans_of(h, after, skip, lo)?
+    reserved_loans(k, h, after, skip, lo.as_slice(), ro)?
+    check_access(k, c, ts, ds, dest, borrow.WRITE, lo.as_slice(), span, ro.as_slice())
+}
+
+fn check_inst_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    inst: &Inst,
+    before: []u32,
+    after: []u32,
+    li: &mut List(u32),
+    ri: &mut List(u32),
+) Abort!void {
+    let span = linearity.inst_span(inst)
+    match *inst {
+        Inst.Assign(a) => {
+            loans_of(h, before, NONE, li)?
+            reserved_loans(k, h, before, NONE, li.as_slice(), ri)?
+            check_rvalue(k, c, ts, ds, &a.value, li.as_slice(), span, ri.as_slice())?
+            check_dest(k, c, ts, ds, h, a.dest, after, span, li, ri)
+        },
+        Inst.Call(call) => {
+            loans_of(h, before, NONE, li)?
+            reserved_loans(k, h, before, NONE, li.as_slice(), ri)?
+            check_operands(k, c, ts, ds, c.op_list(call.args), li.as_slice(), span, ri.as_slice())?
+            match call.callee {
+                Callee.Indirect(op) => check_operand(
+                    k,
+                    c,
+                    ts,
+                    ds,
+                    op,
+                    li.as_slice(),
+                    span,
+                    ri.as_slice(),
+                )?,
+                _ => {},
+            }
+            check_activation(k, c, ts, ds, h, &call, before)?
+            let sk = spawn_kind(c, &call)
+            if sk == 1 {
+                check_thread_loans(k, c, ts, ds, h, &call, span)?
+            } else if sk == 2 {
+                check_spawn_loans(k, c, ts, ds, h, &call, span)?
+            }
+            match call.dest {
+                Some(d) => check_dest(k, c, ts, ds, h, d, after, span, li, ri),
+                None => Ok({}),
+            }
+        },
+        Inst.Discard(d) => {
+            loans_of(h, before, NONE, li)?
+            reserved_loans(k, h, before, NONE, li.as_slice(), ri)?
+            check_operand(k, c, ts, ds, d.operand, li.as_slice(), span, ri.as_slice())
+        },
+        Inst.Destructure(d) => {
+            loans_of(h, before, NONE, li)?
+            check_access(k, c, ts, ds, d.place, borrow.MOVE, li.as_slice(), span, &NO_U32)
+        },
+        Inst.StorageDead(sd) => {
+            if frozen_local(k, c, sd.local) { return Ok({}) }
+            loans_of(h, before, sd.local, li)?
+            for lid in li.as_slice() {
+                let l = loan(k, lid)?
+                if l.place.local != sd.local or c.has_deref(l.place) { continue }
+                if shas(k.returned_bad.as_slice(), lid) { continue }
+                let nm = local_name(k, c, ds, sd.local, "temporary")?
+                let name = quoted(ds, nm)?
+                let ln = pname(k, c, ts, ds, l.place)?
+                let m = ds.mark()
+                ds.push_text(name)?
+                ds.push(" does not live long enough")?
+                let msg = ds.since(m)
+                let m2 = ds.mark()
+                ds.push_text(name)?
+                ds.push(" goes out of scope here while still borrowed")?
+                let label = ds.since(m2)
+                let m3 = ds.mark()
+                ds.push("borrow of `")?
+                ds.push_text(ln)?
+                ds.push("` created here")?
+                let ll = ds.since(m3)
+                let note = if holds_loan(h, SINK, lid) {
+                    ds.text(
+                        "a reference to it was stored in memory that outlives this function (through a reference parameter; decisions D-047)",
+                    )?
+                } else {
+                    ds.text("the borrow is used later")?
+                }
+                let notes = [note]
+                error(
+                    k,
+                    c,
+                    ds,
+                    "B003",
+                    sd.local as i64,
+                    span,
+                    msg,
+                    label,
+                    Some(l),
+                    ll,
+                    &notes,
+                    None,
+                )?
+                break
+            }
+            Ok({})
+        },
+        _ => Ok({}),
+    }
+}
+
+// port-partial: borrow._FnChecker.check_term (slice 8n in progress)
+fn check_term(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    b: u32,
+    term_before: []u32,
+) Abort!void {
+    let bb = block_of(k, c, b)?
+    var li = List(u32).init(k.alloc)
+    errdefer li.deinit()
+    var ri = List(u32).init(k.alloc)
+    errdefer ri.deinit()
+    loans_of(h, term_before, NONE, &mut li)?
+    reserved_loans(k, h, term_before, NONE, li.as_slice(), &mut ri)?
+    let t = bb.term ?? return Err(Abort.Internal)
+    let span0 = linearity.term_span(&t)
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, Some(&bb)) }
+    match t {
+        Terminator.Branch(br) => check_operand(
+            k,
+            c,
+            ts,
+            ds,
+            br.cond,
+            li.as_slice(),
+            span,
+            ri.as_slice(),
+        )?,
+        Terminator.Return(r) => {
+            match r.value {
+                Some(v) => {
+                    check_operand(k, c, ts, ds, v, li.as_slice(), span, ri.as_slice())?
+                    check_returned_borrows(k, c, ts, ds, h, v, b, span)?
+                },
+                None => {},
+            }
+            check_escaping_temps(k, c, ts, ds, h, span)?
+        },
+        _ => {},
+    }
+    li.deinit()
+    ri.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.frame_loans (slice 8n in progress)
+/// The loans among `loans` on this frame's own storage.
+fn frame_loans(k: &Fc, c: &Cir, loans: []u32, out: &mut List(u32)) Abort!void {
+    for lid in loans {
+        let l = loan(k, lid)?
+        if l.external() or c.has_deref(l.place) { continue }
+        oom(out.push(lid))?
+    }
+    Ok({})
+}
+
+const Ret = struct {
+    pos: i64,
+    block: u32,
+    span: ?Span,
+    pstart: u32,
+    plen: u32,
+}
+
+// port-partial: borrow.return_order (slice 8n in progress)
+/// Sort key of `collect_returned`'s returns: source position, then block.
+fn return_order(a: &Ret, b: &Ret) bool {
+    a.pos < b.pos or (a.pos == b.pos and a.block < b.block)
+}
+
+// port-partial: borrow._FnChecker.collect_returned (slice 8n in progress)
+/// Fill `returned_bad` and find where the single-parameter rule for
+/// returned views is broken (D-097, D-099, D-144, D-231, D-394).
+fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    if k.f.frozen_result { return Ok({}) }
+    let view = types.contains_view(ts, k.f.ret)?
+    let recv = fiber_receiver(k, c, ts)?
+    var rets = List(Ret).init(k.alloc)
+    errdefer rets.deinit()
+    var ppool = List(u32).init(k.alloc)
+    errdefer ppool.deinit()
+    var h = List(u64).init(k.alloc)
+    errdefer h.deinit()
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    var bad = List(u32).init(k.alloc)
+    errdefer bad.deinit()
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        let bb = block_of(k, c, bid)?
+        let (v, tspan) = match bb.term {
+            Some(Terminator.Return(r)) => match r.value {
+                Some(v) => (v, r.span),
+                None => continue,
+            },
+            _ => continue,
+        }
+        let vty = otype(k, c, ts, v)?
+        if not carries_loans(k, ts, vty)? { continue }
+        holds_in(k, c, bid, &mut h)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let skip = match inst {
+                Inst.StorageDead(sd) => recv != NONE and sd.local == recv,
+                _ => false,
+            }
+            if not skip { transfer_holds(k, c, ts, &mut h, bid, i, &inst)? }
+            i = i +% 1
+        }
+        hl.clear()
+        operand_loans(k, c, ts, h.as_slice(), v, &mut hl)?
+        bad.clear()
+        frame_loans(k, c, hl.as_slice(), &mut bad)?
+        for lid in bad.as_slice() { sadd(&mut k.returned_bad, lid)? }
+        let span = if tspan.is_some() { tspan } else { linearity.fallback_span(c, &k.f, Some(&bb)) }
+        if bad.len() == 0 { check_fiber_result(k, c, ts, ds, hl.as_slice(), span)? }
+        if view and bad.len() == 0 {
+            let pos: i64 = match span {
+                Some(s) => s.start as i64,
+                None => -1,
+            }
+            let start = u32.try_from(ppool.len()) ?? return Err(Abort.Internal)
+            external_params(k, hl.as_slice(), &mut ppool)?
+            let n = (u32.try_from(ppool.len()) ?? return Err(Abort.Internal)) -% start
+            oom(rets.push(Ret { pos: pos, block: bid, span: span, pstart: start, plen: n }))?
+        }
+    }
+    rets.sort_unstable_by(return_order)
+    var acc = List(u32).init(k.alloc)
+    errdefer acc.deinit()
+    for r in rets.as_slice() {
+        for pid in run_of(ppool.as_slice(), Range { start: r.pstart, len: r.plen }) {
+            let pty = local_of(k, c, pid)?.ty
+            if types.is_linear(ts, pty)? { continue }
+            if is_closure(ts, pty) { continue }
+            var dup = false
+            for x in acc.as_slice() {
+                if x == pid { dup = true }
+            }
+            if not dup {
+                oom(acc.push(pid))?
+                oom(k.view_param_at.push(ParamAt { pid: pid, span: r.span }))?
+            }
+        }
+        if acc.len() >= 2 {
+            k.view_report_block = r.block
+            k.view_params.clear()
+            oom(k.view_params.extend_from_slice(acc.as_slice()))?
+            break
+        }
+    }
+    acc.deinit()
+    rets.deinit()
+    ppool.deinit()
+    h.deinit()
+    hl.deinit()
+    bad.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_fiber_result (slice 8n in progress)
+/// B004 (D-394): a fiber's result may not borrow its closure's captures.
+fn check_fiber_result(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    hl: []u32,
+    span: ?Span,
+) Abort!void {
+    let recv = fiber_receiver(k, c, ts)?
+    if recv == NONE or span.is_none() { return Ok({}) }
+    var own = NONE
+    for lid in hl {
+        if capture_storage_loan(k, c, ts, lid)? {
+            own = lid
+            break
+        }
+    }
+    if own == NONE { return Ok({}) }
+    if not first_report(k, "B004", recv as i64, span)? { return Ok({}) }
+    let cn = pname(k, c, ts, ds, loan(k, own)?.place)?
+    let msg = ds.text("a fiber's result may not borrow its closure's captures")?
+    let m = ds.mark()
+    ds.push("the returned `")?
+    push_type(ds, ts, k.f.ret)?
+    ds.push("` may borrow the closure's capture `")?
+    ds.push_text(cn)?
+    ds.push("`")?
+    let label = ds.since(m)
+    let note = ds.text(
+        "the closure and its captures live on the fiber's stack, which is reused once the fiber ends (spec 7.4; decisions D-394)",
+    )?
+    let help = ds.text("return an owned value, or join what borrows the captures inside the fiber")?
+    let notes = [note]
+    let _ = ds.error_full("B004", msg, span, label, &NO_LABELS, &notes, Some(help))?
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.fiber_receiver (slice 8n in progress)
+// TEMP(8n): cir.Function.thread_entries is a range of HIR function ids
+// (8m TEMP); the entry kind ("fiber") is not in the CIR yet, so no
+// function is a fiber entry: NONE.
+fn fiber_receiver(k: &Fc, c: &Cir, ts: &Types) Abort!u32 { Ok(NONE) }
+
+// port-partial: borrow._FnChecker.capture_storage_loan (slice 8n in progress)
+/// Loan `lid` is on the closure's own storage in a fiber entry (D-400).
+fn capture_storage_loan(k: &Fc, c: &Cir, ts: &Types, lid: u32) Abort!bool {
+    let recv = fiber_receiver(k, c, ts)?
+    let l = loan(k, lid)?
+    if recv == NONE or l.external() or l.place.local != recv { return Ok(false) }
+    let proj = c.proj_list(l.place)
+    match proj.get(0) {
+        Some(x) => match *x {
+            Proj.Deref => {},
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    var i: usize = 1
+    while i < proj.len {
+        match proj.get(i) {
+            Some(x) => match *x {
+                Proj.Deref => return Ok(false),
+                _ => {},
+            },
+            None => {},
+        }
+        i = i +% 1
+    }
+    Ok(true)
+}
+
+// port-partial: borrow._FnChecker.check_fiber_store (slice 8n in progress)
+/// B003 (D-400): a fiber may not store a borrow of its closure's captures
+/// outside it.
+fn check_fiber_store(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    span: ?Span,
+) Abort!void {
+    if span.is_none() { return Ok({}) }
+    var sink = List(u32).init(k.alloc)
+    errdefer sink.deinit()
+    held(h, SINK, &mut sink)?
+    for lid in sink.as_slice() {
+        if shas(k.fiber_stored.as_slice(), lid) or not capture_storage_loan(k, c, ts, lid)? {
+            continue
+        }
+        sadd(&mut k.fiber_stored, lid)?
+        let l = loan(k, lid)?
+        let pn = pname(k, c, ts, ds, l.place)?
+        let msg = ds.text("a fiber may not store a borrow of its closure's captures outside it")?
+        let m = ds.mark()
+        ds.push("a borrow of `")?
+        ds.push_text(pn)?
+        ds.push("` is stored in memory that outlives the fiber here")?
+        let label = ds.since(m)
+        let m2 = ds.mark()
+        ds.push("borrow of `")?
+        ds.push_text(pn)?
+        ds.push("` created here")?
+        let ll = ds.since(m2)
+        let note = ds.text(
+            "the closure and its captures live on the fiber's stack, which is reused once the fiber ends (spec 7.4; decisions D-400)",
+        )?
+        let help = ds.text(
+            "capture a reference to data outside the fiber instead, or join what borrows the capture inside the fiber",
+        )?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B003",
+            l.place.local as i64,
+            span,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+        break
+    }
+    sink.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.external_params (slice 8n in progress)
+/// The parameters whose EXTERNAL pseudo-loans are among `hl`, appended.
+fn external_params(k: &Fc, hl: []u32, out: &mut List(u32)) Abort!void {
+    let start = out.len()
+    for lid in hl {
+        let l = loan(k, lid)?
+        if not l.external() { continue }
+        var dup = false
+        var i = start
+        while i < out.len() {
+            if *(out.get(i) ?? break) == l.param { dup = true }
+            i = i +% 1
+        }
+        if not dup { oom(out.push(l.param))? }
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.param_text (slice 8n in progress)
+/// A parameter as diagnostics name it, pushed (a closure's hidden receiver
+/// is its captures, D-096, D-099).  Takes a mark-free position: it only
+/// pushes.
+fn param_text(k: &Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, pid: u32) Abort!void {
+    let loc = local_of(k, c, pid)?
+    var ty = loc.ty
+    match ts.kind(ty) {
+        Ty.Ref(p) => { ty = p.to },
+        _ => {},
+    }
+    if is_closure(ts, ty) {
+        var names = List(u32).init(k.alloc)
+        errdefer names.deinit()
+        let n = ts.field_count(ty)
+        var i: u32 = 0
+        while i < n {
+            let fty = ts.field_ty(ty, i)
+            if types.contains_ref(ts, fty)? { oom(names.push(i))? }
+            i = i +% 1
+        }
+        let cnt = names.len()
+        if cnt == 1 {
+            ds.push("the closure's capture ")?
+        } else if cnt > 1 {
+            ds.push("the closure's captures ")?
+        } else {
+            ds.push("the closure's captures")?
+        }
+        var j: usize = 0
+        while j < cnt {
+            let fi = *(names.get(j) ?? break)
+            if j > 0 {
+                if j +% 1 == cnt { ds.push(" and ")? } else { ds.push(", ")? }
+            }
+            let ft = match ts.struct_of(ty) {
+                Some(s) => match s.fields.get(fi as usize) {
+                    Some(f) => f.name,
+                    None => return Err(Abort.Internal),
+                },
+                None => return Err(Abort.Internal),
+            }
+            var nb = List(u8).init(k.alloc)
+            errdefer nb.deinit()
+            oom(nb.extend_from_slice(ts.text(ft)))?
+            ds.push("`")?
+            ds.push(nb.as_slice())?
+            ds.push("`")?
+            nb.deinit()
+            j = j +% 1
+        }
+        names.deinit()
+        return Ok({})
+    }
+    ds.push("`")?
+    match loc.name {
+        Some(n) => ds.push(c.bytes(n))?,
+        None => ds.push("None")?,
+    }
+    ds.push("`")
+}
+
+// port-partial: borrow._FnChecker.params_text (slice 8n in progress)
+fn params_text(k: &Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, params: []u32) Abort!void {
+    var i: usize = 0
+    while i < params.len {
+        let pid = *(params.get(i) ?? break)
+        if i > 0 {
+            if i +% 1 == params.len { ds.push(" and ")? } else { ds.push(", ")? }
+        }
+        param_text(k, c, ts, ds, pid)?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_returned_borrows (slice 8n in progress)
+/// B004 (spec 4.4, D-097, D-099): a returned value may hold only borrows
+/// derived from a parameter, and a returned view borrows one parameter.
+fn check_returned_borrows(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    v: Operand,
+    block_id: u32,
+    span0: ?Span,
+) Abort!void {
+    if k.f.frozen_result { return Ok({}) }
+    let vty = otype(k, c, ts, v)?
+    if not carries_loans(k, ts, vty)? { return Ok({}) }
+    var hl = List(u32).init(k.alloc)
+    errdefer hl.deinit()
+    operand_loans(k, c, ts, h, v, &mut hl)?
+    var bad = List(u32).init(k.alloc)
+    errdefer bad.deinit()
+    frame_loans(k, c, hl.as_slice(), &mut bad)?
+    if bad.len() > 0 {
+        let l = loan(k, *(bad.get(0) ?? return Err(Abort.Internal)))?
+        let loc = local_of(k, c, l.place.local)?
+        let pn = pname(k, c, ts, ds, l.place)?
+        var what = quoted(ds, pn)?
+        let lname = match loc.name {
+            Some(n) => ds.text(c.bytes(n))?,
+            None => ds.text("None")?,
+        }
+        let m = ds.mark()
+        match loc.kind {
+            LocalKind.Temp => {
+                ds.push("the temporary lives in this function's frame, which ends when it returns")?
+            },
+            LocalKind.Param => {
+                ds.push("`")?
+                ds.push_text(lname)?
+                ds.push(
+                    "` is a parameter: its value is a copy in this function's frame, which ends when it returns",
+                )?
+            },
+            LocalKind.User => {
+                ds.push("`")?
+                ds.push_text(lname)?
+                ds.push("` is a local of this function: it dies when the function returns")?
+            },
+        }
+        let note = ds.since(m)
+        match loc.kind {
+            LocalKind.Temp => { what = ds.text("a temporary")? },
+            _ => {},
+        }
+        let msg = ds.text("returned reference is not derived from a parameter")?
+        let m2 = ds.mark()
+        ds.push("the returned value may borrow ")?
+        ds.push_text(what)?
+        let label = ds.since(m2)
+        let m3 = ds.mark()
+        ds.push("borrow of ")?
+        ds.push_text(what)?
+        ds.push(" created here")?
+        let ll = ds.since(m3)
+        let help = ds.text(
+            "return the value itself, or a reference derived from a reference parameter",
+        )?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B004",
+            l.place.local as i64,
+            span0,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+        hl.deinit()
+        bad.deinit()
+        return Ok({})
+    }
+    bad.deinit()
+    if block_id != k.view_report_block {
+        hl.deinit()
+        return Ok({})
+    }
+    var own = List(u32).init(k.alloc)
+    errdefer own.deinit()
+    external_params(k, hl.as_slice(), &mut own)?
+    hl.deinit()
+    var secondary = List(Label).init(k.alloc)
+    errdefer secondary.deinit()
+    var vi: usize = 0
+    while vi < k.view_params.len() {
+        let pid = *(k.view_params.get(vi) ?? break)
+        vi = vi +% 1
+        var mine = false
+        for x in own.as_slice() {
+            if x == pid { mine = true }
+        }
+        if mine { continue }
+        var at: ?Span = None
+        for e in k.view_param_at.as_slice() {
+            if e.pid == pid { at = e.span }
+        }
+        match at {
+            Some(sp) => {
+                let m = ds.mark()
+                ds.push("this returned `")?
+                push_type(ds, ts, k.f.ret)?
+                ds.push("` may borrow from ")?
+                param_text(k, c, ts, ds, pid)?
+                oom(secondary.push(Label { span: sp, message: ds.since(m) }))?
+            },
+            None => {},
+        }
+    }
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    let p0 = *(k.view_params.get(0) ?? return Err(Abort.Internal))
+    if first_report(k, "B004", p0 as i64, span)? {
+        let msg = ds.text("returned view borrows from more than one parameter")?
+        let m = ds.mark()
+        ds.push("the returned `")?
+        push_type(ds, ts, k.f.ret)?
+        ds.push("` may borrow from ")?
+        params_text(k, c, ts, ds, own.as_slice())?
+        let label = ds.since(m)
+        let note = ds.text(
+            "without lifetime parameters, a view type may be returned only when all of its borrows, at every `return`, originate from the same single reference parameter (spec 4.4; decisions D-099)",
+        )?
+        let help = ds.text(
+            "build the view from one parameter only, or return its parts separately",
+        )?
+        let notes = [note]
+        let _ = ds.error_full("B004", msg, span, label, secondary.as_slice(), &notes, Some(help))?
+    }
+    secondary.deinit()
+    own.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.check_escaping_temps (slice 8n in progress)
+/// B003 at a `return`: a temporary whose reference was stored outside the
+/// function (SINK, D-047).
+fn check_escaping_temps(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    span: ?Span,
+) Abort!void {
+    var sink = List(u32).init(k.alloc)
+    errdefer sink.deinit()
+    held(h, SINK, &mut sink)?
+    for lid in sink.as_slice() {
+        let l = loan(k, lid)?
+        if l.external() or c.has_deref(l.place) or shas(k.returned_bad.as_slice(), lid) { continue }
+        let temp = match local_of(k, c, l.place.local)?.kind {
+            LocalKind.Temp => true,
+            _ => false,
+        }
+        if not temp { continue }
+        let msg = ds.text("temporary value does not live long enough")?
+        let label = ds.text(
+            "the function returns here while a reference to the temporary is still in use",
+        )?
+        let ll = ds.text("temporary borrowed here")?
+        let note = ds.text(
+            "the temporary lives in this function's frame, which ends when it returns",
+        )?
+        let help = ds.text("return the value itself, or store it in memory the caller owns")?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B003",
+            l.place.local as i64,
+            span,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+        break
+    }
+    sink.deinit()
+    Ok({})
+}
+
+// -- driver ----------------------------------------------------------------------------
+
+fn preds_of(k: &Fc, b: u32) []u32 {
+    let s = *(k.pstart.get(b as usize) ?? return &NO_U32)
+    let e = *(k.pstart.get((b +% 1) as usize) ?? return &NO_U32)
+    k.preds.as_slice().slice(s as usize, e as usize) ?? &NO_U32
+}
+
+fn rpo_of(k: &Fc, b: u32) u32 { *(k.rpo.get(b as usize) ?? return NONE) }
+
+/// The CFG of `k.f`: reverse postorder, rpo positions, predecessors (and
+/// the per-block memo slots).
+fn make_cfg(k: &mut Fc, c: &Cir) Abort!void {
+    linearity.block_order(c, &k.f, k.alloc, &mut k.order)?
+    let nb = k.f.blocks.len
+    var b: u32 = 0
+    while b < nb {
+        oom(k.rpo.push(NONE))?
+        oom(k.outs_at.push(Range { start: 0, len: NONE }))?
+        oom(k.live_at.push(cir.EMPTY))?
+        oom(k.ud_first.push(NONE))?
+        oom(k.gk_gen.push(Range { start: 0, len: NONE }))?
+        oom(k.gk_kill.push(cir.EMPTY))?
+        b = b +% 1
+    }
+    var i: u32 = 0
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let x = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        match k.rpo.get_mut(x as usize) {
+            Some(r) => { *r = i },
+            None => {},
+        }
+        i = i +% 1
+    }
+    var pairs = List((u32, u32)).init(k.alloc)
+    errdefer pairs.deinit()
+    cir.predecessors(c, &k.f, &mut pairs)?
+    b = 0
+    while b <= nb {
+        oom(k.pstart.push(u32.try_from(k.preds.len()) ?? return Err(Abort.Internal)))?
+        if b < nb {
+            for (blk, p) in pairs.as_slice() {
+                if blk == b { oom(k.preds.push(p))? }
+            }
+        }
+        b = b +% 1
+    }
+    pairs.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.run (slice 8n in progress)
+fn run(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    make_cfg(k, c)?
+    linearity.check_terminators(c, ts, &k.f, k.order.as_slice())?
+    collect_loans(k, c, ts, ds)?
+    liveness(k, c)?
+    may_hold(k, c, ts)?
+    collect_returned(k, c, ts, ds)?
+    let fiber_recv = fiber_receiver(k, c, ts)?
+    collect_thread_loans(k, c, ts)?
+    var h = List(u64).init(k.alloc)
+    errdefer h.deinit()
+    var lo = List(u32).init(k.alloc)
+    errdefer lo.deinit()
+    var lp = List(u32).init(k.alloc)
+    errdefer lp.deinit()
+    var before = List(Range).init(k.alloc)
+    errdefer before.deinit()
+    var after = List(Range).init(k.alloc)
+    errdefer after.deinit()
+    var shared = List(u32).init(k.alloc)
+    errdefer shared.deinit()
+    if k.thread_loans.len() > 0 {
+        var oi: usize = 0
+        while oi < k.order.len() {
+            let bid = *(k.order.get(oi) ?? break)
+            oi = oi +% 1
+            holds_in(k, c, bid, &mut h)?
+            block_live_out(k, c, bid, &mut lo)?
+            let _ = inst_liveness(k, c, bid, lo.as_slice(), &mut lp, &mut before, &mut after)?
+            let bb = block_of(k, c, bid)?
+            var i: u32 = 0
+            for inst in c.inst_list(&bb) {
+                let call_or_assign = match inst {
+                    Inst.Call(_) => true,
+                    Inst.Assign(_) => true,
+                    _ => false,
+                }
+                if call_or_assign {
+                    let br = *(before.get(i as usize) ?? return Err(Abort.Internal))
+                    thread_shared(k, h.as_slice(), run_of(lp.as_slice(), br), &mut shared)?
+                    check_thread_inflow(
+                        k,
+                        c,
+                        ts,
+                        ds,
+                        h.as_slice(),
+                        shared.as_slice(),
+                        bid,
+                        i,
+                        &inst,
+                    )?
+                }
+                transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+                i = i +% 1
+            }
+        }
+        report_inflows(k, c, ds)?
+    }
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi = oi +% 1
+        k.cur_block = bid
+        holds_in(k, c, bid, &mut h)?
+        block_live_out(k, c, bid, &mut lo)?
+        let tb = inst_liveness(k, c, bid, lo.as_slice(), &mut lp, &mut before, &mut after)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let br = *(before.get(i as usize) ?? return Err(Abort.Internal))
+            let ar = *(after.get(i as usize) ?? return Err(Abort.Internal))
+            k.cur_loan = loan_at(k, bid, i)
+            copy_state(h.as_slice(), &mut k.cur_h)?
+            k.cur_live.clear()
+            oom(k.cur_live.extend_from_slice(run_of(lp.as_slice(), br)))?
+            check_inst(
+                k,
+                c,
+                ts,
+                ds,
+                h.as_slice(),
+                &inst,
+                run_of(lp.as_slice(), br),
+                run_of(lp.as_slice(), ar),
+            )?
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            if fiber_recv != NONE {
+                check_fiber_store(k, c, ts, ds, h.as_slice(), linearity.inst_span(&inst))?
+            }
+            i = i +% 1
+        }
+        k.cur_loan = NONE
+        check_term(k, c, ts, ds, h.as_slice(), bid, run_of(lp.as_slice(), tb))?
+    }
+    h.deinit()
+    lo.deinit()
+    lp.deinit()
+    before.deinit()
+    after.deinit()
+    shared.deinit()
+    Ok({})
+}
+
+fn outs_of(k: &Fc, b: u32) ?[]u64 {
+    let r = *(k.outs_at.get(b as usize) ?? return None)
+    if r.len == NONE { return None }
+    k.outs_pool.as_slice().slice(r.start as usize, (r.start +% r.len) as usize)
+}
+
+// port-partial: borrow._FnChecker.may_hold (slice 8n in progress)
+/// The forward may-hold fixpoint: each block's out-state (a worklist in
+/// reverse postorder, D-283).
+fn may_hold(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
+    let n = u32.try_from(k.order.len()) ?? return Err(Abort.Internal)
+    var q = RoundQueue.init(k.alloc, n)?
+    errdefer q.deinit()
+    var h = List(u64).init(k.alloc)
+    errdefer h.deinit()
+    let limit = (borrow.MAX_ROUNDS as u64) *% (n as u64)
+    // TEMP(8n): phases counters `borrow_visits` / `borrow_blocks` (item 7).
+    while true {
+        let pos = q.pop() ?? break
+        if q.visits > limit { return Err(Abort.Internal) }
+        let bid = *(k.order.get(pos as usize) ?? return Err(Abort.Internal))
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i = i +% 1
+        }
+        let same = match outs_of(k, bid) {
+            Some(old) => mem.eql(u64, old, h.as_slice()),
+            None => false,
+        }
+        if not same {
+            let start = u32.try_from(k.outs_pool.len()) ?? return Err(Abort.Internal)
+            oom(k.outs_pool.extend_from_slice(h.as_slice()))?
+            let len = u32.try_from(h.len()) ?? return Err(Abort.Internal)
+            match k.outs_at.get_mut(bid as usize) {
+                Some(r) => { *r = Range { start: start, len: len } },
+                None => {},
+            }
+            let (cnt, x, y) = cir.successors(&bb.term)
+            if cnt >= 1 { q.push(rpo_of(k, x))? }
+            if cnt >= 2 { q.push(rpo_of(k, y))? }
+        }
+    }
+    h.deinit()
+    q.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.liveness (slice 8n in progress)
+/// The backward liveness fixpoint: the locals live at each block's entry
+/// (a worklist in reverse RPO, D-283).
+fn liveness(k: &mut Fc, c: &Cir) Abort!void {
+    let n = u32.try_from(k.order.len()) ?? return Err(Abort.Internal)
+    var q = RoundQueue.init(k.alloc, n)?
+    errdefer q.deinit()
+    var lo = List(u32).init(k.alloc)
+    errdefer lo.deinit()
+    var li = List(u32).init(k.alloc)
+    errdefer li.deinit()
+    let limit = (borrow.MAX_ROUNDS as u64) *% (n as u64)
+    // TEMP(8n): phases counters `borrow_live_visits` / `borrow_live_blocks` (item 7).
+    while true {
+        let j = q.pop() ?? break
+        if q.visits > limit { return Err(Abort.Internal) }
+        let bid = *(k.order.get((n -% 1 -% j) as usize) ?? return Err(Abort.Internal))
+        block_live_out(k, c, bid, &mut lo)?
+        block_live_in(k, c, bid, lo.as_slice(), &mut li)?
+        if not mem.eql(u32, li.as_slice(), live_in_of(k, bid)) {
+            let r = pool_run(&mut k.live_pool, li.as_slice())?
+            match k.live_at.get_mut(bid as usize) {
+                Some(x) => { *x = r },
+                None => {},
+            }
+            var pi: usize = 0
+            while true {
+                let p = *(preds_of(k, bid).get(pi) ?? break)
+                pi = pi +% 1
+                let rp = rpo_of(k, p)
+                if rp != NONE { q.push(n -% 1 -% rp)? }
+            }
+        }
+    }
+    lo.deinit()
+    li.deinit()
+    q.deinit()
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.holds_in (slice 8n in progress)
+/// The in-state of block `b` into `out`.
+fn holds_in(k: &Fc, c: &Cir, b: u32, out: &mut List(u64)) Abort!void {
+    out.clear()
+    var entry = List(u64).init(k.alloc)
+    errdefer entry.deinit()
+    if b == 0 { entry_holds(k, c, &mut entry)? }
+    let live = live_in_of(k, b)
+    for p in preds_of(k, b) {
+        match outs_of(k, p) {
+            Some(st) => join_holds(st, live, out)?,
+            None => {},
+        }
+    }
+    join_holds(entry.as_slice(), live, out)?
+    entry.deinit()
+    out.sort_unstable()
+    var w: usize = 0
+    var r: usize = 0
+    let n = out.len()
+    var prev: u64 = 0
+    while r < n {
+        let x = *(out.get(r) ?? break)
+        r = r +% 1
+        if w > 0 and x == prev { continue }
+        prev = x
+        match out.get_mut(w) {
+            Some(y) => { *y = x },
+            None => {},
+        }
+        w = w +% 1
+    }
+    out.truncate(w)
+    Ok({})
+}
+
+// port-partial: borrow._FnChecker.join_holds (slice 8n in progress)
+/// Adds the pairs of `st` whose holder is in `live` (or SINK) to `out`
+/// (unsorted; `holds_in` sorts and deduplicates).
+fn join_holds(st: []u64, live: []u32, out: &mut List(u64)) Abort!void {
+    for x in st {
+        let l = hlocal(x)
+        if l == SINK or shas(live, l) { oom(out.push(x))? }
+    }
+    Ok({})
+}
+
+// port-partial: borrow.check_function (slice 8n in progress)
+/// Checks function `fid` with the program's memos.
+pub fn check_function(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: u32,
+    memos: &mut TypeMemos,
+) Abort!void {
+    let f = *(c.func(fid) ?? return Err(Abort.Internal))
+    let alloc = memos.alloc
+    let taken = mem.replace(TypeMemos, memos, TypeMemos.init(alloc))
+    var k = Fc.init(alloc, fid, f, taken)
+    let r = run(&mut k, c, ts, ds)
+    let back = k.finish()
+    let empty = mem.replace(TypeMemos, memos, back)
+    empty.deinit()
+    r
+}
+
+// port-partial: borrow.in_std_file (slice 8n in progress)
+/// `span` is in a file of the standard library.
+pub fn in_std_file(ds: &Diagnostics, span: ?Span) bool {
+    let s = span ?? return false
+    match ds.file(s.file) {
+        Some(f) => mem.starts_with(u8, ds.get_text(f.value_path), "<std>"),
+        None => false,
+    }
+}
+
+// TEMP(8n): a type's span is a `types.SpanId` that charmc cannot resolve
+// to a file yet (8f), so no struct counts as std's in `reference_keeper`.
+fn ty_in_std(ts: &Types, t: TypeId) bool { false }
+
+// port-partial: borrow.reference_keeper (slice 8n in progress)
+/// The first user struct reachable from `ty` with a field holding a
+/// reference, pushed as "`Keep` keeps a reference in its field `last`
+/// (`[]u8`)"; false if there is none.
+@recursive(max_depth = VALUE_DEPTH)
+pub fn reference_keeper(
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    ty: TypeId,
+    seen: &mut List(u64),
+) Abort!bool {
+    match ts.kind(ty) {
+        Ty.Ref(p) => reference_keeper(ts, ds, p.to, seen),
+        Ty.RawPtr(p) => reference_keeper(ts, ds, p.pointee, seen),
+        Ty.Slice(p) => reference_keeper(ts, ds, p.to, seen),
+        Ty.Array(a) => reference_keeper(ts, ds, a.elem, seen),
+        Ty.Tuple(e) => {
+            var i: u32 = 0
+            while i < e.len {
+                let x = ts.elem(e, i)
+                if reference_keeper(ts, ds, x, seen)? { return Ok(true) }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        Ty.Dyn(d) => {
+            let et = ts.erased(d.to)?
+            reference_keeper(ts, ds, et, seen)
+        },
+        Ty.LinearDyn(d) => {
+            let et = ts.erased(d.iface)?
+            reference_keeper(ts, ds, et, seen)
+        },
+        Ty.Erased(iface) => {
+            let key = (1u64 << 40) | (iface as u64)
+            if seen_has(seen, key) { return Ok(false) }
+            oom(seen.push(key))?
+            let n = match ts.iface_of(iface) {
+                Some(i) => i.view_types.len(),
+                None => 0,
+            }
+            var i: usize = 0
+            while i < n {
+                let ct = match ts.iface_of(iface) {
+                    Some(x) => *(x.view_types.get(i) ?? break),
+                    None => break,
+                }
+                if reference_keeper(ts, ds, ct, seen)? { return Ok(true) }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        Ty.Struct(_) => {
+            if seen_has(seen, ty as u64) { return Ok(false) }
+            oom(seen.push(ty as u64))?
+            let n = ts.field_count(ty)
+            if not ty_in_std(ts, ty) and not is_closure(ts, ty) {
+                var i: u32 = 0
+                while i < n {
+                    let fty = ts.field_ty(ty, i)
+                    if types.contains_ref(ts, fty)? {
+                        let fname = match ts.struct_of(ty) {
+                            Some(s) => match s.fields.get(i as usize) {
+                                Some(f) => f.name,
+                                None => return Err(Abort.Internal),
+                            },
+                            None => return Err(Abort.Internal),
+                        }
+                        var nb = List(u8).init(ds.alloc())
+                        errdefer nb.deinit()
+                        oom(nb.extend_from_slice(ts.text(fname)))?
+                        ds.push("`")?
+                        push_type(ds, ts, ty)?
+                        ds.push("` keeps a reference in its field `")?
+                        ds.push(nb.as_slice())?
+                        ds.push("` (`")?
+                        push_type(ds, ts, fty)?
+                        ds.push("`)")?
+                        nb.deinit()
+                        return Ok(true)
+                    }
+                    i = i +% 1
+                }
+            }
+            var i: u32 = 0
+            while i < n {
+                let fty = ts.field_ty(ty, i)
+                if reference_keeper(ts, ds, fty, seen)? { return Ok(true) }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            if seen_has(seen, ty as u64) { return Ok(false) }
+            oom(seen.push(ty as u64))?
+            let n = ts.enum_variant_count(ty)
+            var i: u32 = 0
+            while i < n {
+                match ts.enum_payload(ty, i) {
+                    Some(p) => if reference_keeper(ts, ds, p, seen)? { return Ok(true) },
+                    None => {},
+                }
+                i = i +% 1
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+fn seen_has(seen: &List(u64), key: u64) bool {
+    for x in seen.as_slice() {
+        if x == key { return true }
+    }
+    false
+}
+
+// port-partial: borrow.note_stored_reference (slice 8n in progress)
+/// A borrow error in a std function instance may be caused by a user type
+/// keeping a reference (D-279): the errors from `first` on get a note.
+pub fn note_stored_reference(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    f: &Function,
+    first: u32,
+) Abort!void {
+    if not in_std_file(ds, f.span) or f.instance_notes.len == 0 { return Ok({}) }
+    var note: ?Text = None
+    var looked = false
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        i = i +% 1
+        let d = *(ds.get(id) ?? continue)
+        let is_err = match d.severity {
+            diagnostics.Severity.Error => true,
+            _ => false,
+        }
+        let code = d.code
+        if not is_err or
+            not (mem.eql(u8, &code, "B001") or
+                mem.eql(u8, &code, "B003") or
+                mem.eql(u8, &code, "B004")) {
+            continue
+        }
+        if not looked {
+            looked = true
+            var seen = List(u64).init(ds.alloc())
+            errdefer seen.deinit()
+            for pid in c.params(f) {
+                let pty = match c.local(f, pid) {
+                    Some(l) => l.ty,
+                    None => return Err(Abort.Internal),
+                }
+                let m = ds.mark()
+                if reference_keeper(ts, ds, pty, &mut seen)? {
+                    ds.push(
+                        ": a reference this call lends to it can outlive the call, so std's use of the type is rejected here (decisions D-047, D-279)",
+                    )?
+                    note = Some(ds.since(m))
+                    break
+                }
+                ds.reset(m)
+            }
+            seen.deinit()
+        }
+        match note {
+            Some(n) => ds.add_note(id, n)?,
+            None => {},
+        }
+    }
+    Ok({})
+}
+
+// port-partial: borrow.check_cached (slice 8n in progress)
+/// charmc has no build cache (charmi0's `checkcache`): always checked.
+pub fn check_cached(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: u32,
+    memos: &mut TypeMemos,
+) Abort!void {
+    check_function(c, ts, ds, fid, memos)
+}
+
+// TEMP(8n): diagnostics.precheck_errors (D-148), note_instance_errors
+// (D-150) and the limit suspension of a pre-check are not ported yet.
+fn precheck_errors(ds: &mut Diagnostics, first: u32, f: &Function) Abort!void { Ok({}) }
+
+fn note_instance_errors(ds: &mut Diagnostics, first: u32, f: &Function) Abort!void { Ok({}) }
+
+// port-partial: borrow.check_program (slice 8n in progress)
+/// The pre-check functions first (D-148), then every function; one
+/// `TypeMemos` for the program (D-288).
+pub fn check_program(c: &Cir, ts: &mut Types, ds: &mut Diagnostics, prog: &cir.Program) Abort!void {
+    var memos = TypeMemos.init(ds.alloc())
+    let r = check_program_in(c, ts, ds, prog, &mut memos)
+    memos.deinit()
+    r
+}
+
+fn check_program_in(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    memos: &mut TypeMemos,
+) Abort!void {
+    var i: u32 = 0
+    while i < prog.prechecks.len {
+        let fid = *(c.fn_list(prog.prechecks).get(i as usize) ?? return Err(Abort.Internal))
+        let first = ds.len()
+        // TEMP(8n): `diags.limit_suspended` / `precheck_depth` around it.
+        let r = check_cached(c, ts, ds, fid, memos)
+        let f = *(c.func(fid) ?? return Err(Abort.Internal))
+        precheck_errors(ds, first, &f)?
+        r?
+        i = i +% 1
+    }
+    i = 0
+    while i < prog.functions.len {
+        let fid = *(c.fn_list(prog.functions).get(i as usize) ?? return Err(Abort.Internal))
+        let first = ds.len()
+        check_cached(c, ts, ds, fid, memos)?
+        let f = *(c.func(fid) ?? return Err(Abort.Internal))
+        note_stored_reference(c, ts, ds, &f, first)?
+        if f.instance_notes.len > 0 { note_instance_errors(ds, first, &f)? }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+test "may-hold state pairs" {
+    var h = List(u64).init(heap.page())
+    var out = List(u32).init(heap.page())
+    let r = state_case(&mut h, &mut out)
+    let n = out.len()
+    let sink = holds_loan(h.as_slice(), SINK, 7)
+    h.deinit()
+    out.deinit()
+    testing.expect(r.is_ok() and n == 2 and sink)?
+}
+
+fn state_case(h: &mut List(u64), out: &mut List(u32)) Abort!void {
+    add_hold(h, 3, 5)?
+    add_hold(h, 3, 1)?
+    add_hold(h, 3, 5)?
+    add_hold(h, 4, 2)?
+    add_hold(h, SINK, 7)?
+    held(h.as_slice(), 3, out)
+}

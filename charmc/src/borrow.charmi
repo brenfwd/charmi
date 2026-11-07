@@ -11,8 +11,15 @@
 // `@recursive(max_depth = WALK_DEPTH)` (StackExhausted -> D003; item 5's
 // explicit work stacks are recorded as remaining in the checklist).
 
+import cir
+import cir.Cir
+import cir.Function
+import cir.Place
+import cir.Proj
+import cir.Rvalue
 import diagnostics
 import diagnostics.Abort
+import diagnostics.Span
 import ids.TypeId
 import std.collections.List
 import std.collections.Map
@@ -42,6 +49,89 @@ pub const MAX_ROUNDS: u32 = 10000
 /// Pseudo-local for memory outside the function (D-047), as a local id.
 pub const SINK: i64 = -2
 
+/// SINK as a CIR local id (a place `Place(SINK)` names no local).
+pub const SINK_LOCAL: u32 = 4294967294
+
+// port-partial: borrow.Loan (slice 8n in progress)
+/// One borrow (`Assign(dest, Ref(place, mut))`) or an EXTERNAL pseudo-loan
+/// (its place's local is SINK_LOCAL; `param` its parameter, D-097).
+pub const Loan = struct {
+    pub id: u32,
+    pub place: Place,
+    pub mut_: bool,
+    pub span: ?Span,
+    /// D-048: a reserved receiver borrow while `origin` is its only holder.
+    pub two_phase: bool,
+    /// The temporary of a two-phase borrow (`cir.NONE`: none).
+    pub origin: u32,
+    /// For an EXTERNAL pseudo-loan: the parameter (`cir.NONE`: none).
+    pub param: u32,
+
+    // port-partial: borrow.Loan.__init__ (slice 8n in progress)
+    pub fn new(
+        id: u32,
+        place: Place,
+        mut_: bool,
+        span: ?Span,
+        two_phase: bool,
+        origin: u32,
+        param: u32,
+    ) Loan {
+        Loan {
+            id: id,
+            place: place,
+            mut_: mut_,
+            span: span,
+            two_phase: two_phase,
+            origin: origin,
+            param: param,
+        }
+    }
+
+    // port-partial: borrow.Loan.external (slice 8n in progress)
+    pub fn external(self: &Self) bool { self.place.local == SINK_LOCAL }
+}
+
+// port-partial: borrow.frame_ref_source (slice 8n in progress)
+/// For `collect_local_refs`: -1 if `v` borrows a place not behind a deref
+/// (it points into the frame), the local `r` if it points wherever the
+/// reference `r` does (`&mut *r`, `&(*r).f`, a copy / move of `r`), -2 if
+/// it may point anywhere.
+pub fn frame_ref_source(c: &Cir, v: &Rvalue) i64 {
+    match *v {
+        Rvalue.Ref(r) => {
+            let p = r.place
+            if not c.has_deref(p) { return -1 }
+            let xs = c.proj_list(p)
+            match xs.get(0) {
+                Some(x) => match *x {
+                    Proj.Deref => {},
+                    _ => return -2,
+                },
+                None => return -2,
+            }
+            var k: usize = 1
+            while k < xs.len {
+                match xs.get(k) {
+                    Some(x) => match *x {
+                        Proj.Deref => return -2,
+                        _ => {},
+                    },
+                    None => {},
+                }
+                k = k +% 1
+            }
+            p.local as i64
+        },
+        Rvalue.Use(u) => match u.operand {
+            cir.Operand.Copy(p) => if p.proj.len == 0 { p.local as i64 } else { -2 },
+            cir.Operand.Move(p) => if p.proj.len == 0 { p.local as i64 } else { -2 },
+            _ => -2,
+        },
+        _ => -2,
+    }
+}
+
 const WALK_DEPTH: u32 = 4096
 
 // -- helpers over types.charmi ---------------------------------------------------
@@ -50,6 +140,13 @@ fn mark(seen: &mut Set(u64), key: u64) Abort!bool {
     if seen.contains(&key) { return Ok(false) }
     match seen.insert(key) {
         Ok(_) => Ok(true),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn ok(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
         Err(_) => Err(Abort.Internal),
     }
 }
@@ -709,11 +806,91 @@ fn reaches(
     }
 }
 
+fn local_ty(c: &Cir, f: &Function, l: u32) Abort!TypeId {
+    match c.local(f, l) {
+        Some(x) => Ok(x.ty),
+        None => Err(Abort.Internal),
+    }
+}
+
+// port-partial: borrow.packed_field_on (slice 8n in progress)
+/// The last field `(struct, index)` of a `@repr(c, packed)` struct whose
+/// type needs an alignment above 1 that `place` lies in (after its last
+/// deref), or None (D-331).
+pub fn packed_field_on(c: &Cir, ts: &mut Types, f: &Function, place: Place) Abort!?(TypeId, u32) {
+    var ty = local_ty(c, f, place.local)?
+    var found: ?(TypeId, u32) = None
+    for p in c.proj_list(place) {
+        match p {
+            Proj.Deref => { found = None },
+            Proj.Field(pf) => {
+                let packed = match ts.struct_of(ty) {
+                    Some(st) => st.packed,
+                    None => false,
+                }
+                if packed and types.misaligned_field(ts, ty, pf.index)? {
+                    found = Some((ty, pf.index))
+                }
+            },
+            _ => {},
+        }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(found)
+}
+
+// port-partial: borrow.union_alias (slice 8n in progress)
+/// `place` cut before its first member of an untagged union (D-332).
+pub fn union_alias(c: &Cir, ts: &mut Types, f: &Function, place: Place) Abort!Place {
+    var ty = local_ty(c, f, place.local)?
+    var k: u32 = 0
+    for p in c.proj_list(place) {
+        match p {
+            Proj.Field(_) => {
+                let u = match ts.struct_of(ty) {
+                    Some(st) => st.is_union,
+                    None => false,
+                }
+                if u {
+                    return Ok(Place {
+                        local: place.local,
+                        proj: cir.Range { start: place.proj.start, len: k }
+                    })
+                }
+            },
+            _ => {},
+        }
+        ty = cir.projected_type(ts, ty, p)?
+        k = k +% 1
+    }
+    Ok(place)
+}
+
+// port-partial: borrow.behind_deref (slice 8n in progress)
+/// `inner` extends `outer` with projections containing a deref.
+pub fn behind_deref(c: &Cir, outer: Place, inner: Place) bool {
+    if not c.is_prefix_of(outer, inner) or inner.proj.len == outer.proj.len { return false }
+    let xs = c.proj_list(inner)
+    var i = outer.proj.len as usize
+    while i < xs.len {
+        match xs.get(i) {
+            Some(x) => match *x {
+                Proj.Deref => return true,
+                _ => {},
+            },
+            None => {},
+        }
+        i = i +% 1
+    }
+    false
+}
+
 // port-partial: borrow.TypeMemos (slice 8n in progress)
 /// The memoized type queries, shared by every function of one
 /// `check_program` (D-288).  Keys are type ids (interned structural types,
 /// so id equality is charmi0's `==`).
 pub const TypeMemos = linear struct {
+    pub alloc: std.mem.Allocator,
     /// `pointee[t]` = a run of `lists`.
     pub pointee: Map(TypeId, types.Elems),
     pub lists: List(TypeId),
@@ -722,27 +899,118 @@ pub const TypeMemos = linear struct {
     pub open_raw: Map(TypeId, bool),
     /// `(a << 32) | b`.
     pub compat: Map(u64, bool),
+    pub raw_ref: Map(TypeId, bool),
+    /// `(t << 1) | writable` -> a run of `lists`.
+    pub writable: Map(u64, types.Elems),
+    /// `(t << 1) | store` -> a run of `lists`.
+    pub raw_pointees: Map(u64, types.Elems),
+    /// `(holder << 32) | place_ty` -> bits: 1 << (raw*2+store) known, 16 << (raw*2+store) the answer.
+    pub point_into: Map(u64, u8),
+    pub view_store: Map(u64, bool),
+    pub view_receive: Map(u64, bool),
+    /// `(container << 32) | ty`.
+    pub part: Map(u64, bool),
 
     // port-partial: borrow.TypeMemos.__init__ (slice 8n in progress)
     pub fn init(alloc: std.mem.Allocator) TypeMemos {
         TypeMemos {
+            alloc: alloc,
             pointee: Map(TypeId, types.Elems).init(alloc),
             lists: List(TypeId).init(alloc),
             owns: Map(TypeId, bool).init(alloc),
             raw: Map(TypeId, bool).init(alloc),
             open_raw: Map(TypeId, bool).init(alloc),
             compat: Map(u64, bool).init(alloc),
+            raw_ref: Map(TypeId, bool).init(alloc),
+            writable: Map(u64, types.Elems).init(alloc),
+            raw_pointees: Map(u64, types.Elems).init(alloc),
+            point_into: Map(u64, u8).init(alloc),
+            view_store: Map(u64, bool).init(alloc),
+            view_receive: Map(u64, bool).init(alloc),
+            part: Map(u64, bool).init(alloc),
+        }
+    }
+
+    pub fn add_list(self: &mut Self, t: TypeId) Abort!void { ok(self.lists.push(t)) }
+
+    /// Memo bool maps keyed by a type: 0 owns, 1 raw, 2 open_raw, 3 raw_ref.
+    pub fn put_ty(self: &mut Self, which: u8, t: TypeId, v: bool) Abort!void {
+        let r = match which {
+            0 => self.owns.insert(t, v),
+            1 => self.raw.insert(t, v),
+            2 => self.open_raw.insert(t, v),
+            _ => self.raw_ref.insert(t, v),
+        }
+        match r {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Memo bool maps keyed by a pair: 0 compat, 1 view_store, 2 view_receive, 3 part.
+    pub fn put_pair(self: &mut Self, which: u8, key: u64, v: bool) Abort!void {
+        let r = match which {
+            0 => self.compat.insert(key, v),
+            1 => self.view_store.insert(key, v),
+            2 => self.view_receive.insert(key, v),
+            _ => self.part.insert(key, v),
+        }
+        match r {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// Memo runs: 0 pointee (key a type), 1 writable, 2 raw_pointees.
+    pub fn put_run(self: &mut Self, which: u8, key: u64, e: types.Elems) Abort!void {
+        let r = match which {
+            0 => self.pointee.insert(key.truncate(u32), e),
+            1 => self.writable.insert(key, e),
+            _ => self.raw_pointees.insert(key, e),
+        }
+        match r {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    pub fn put_point_into(self: &mut Self, key: u64, v: u8) Abort!void {
+        match self.point_into.insert(key, v) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Abort.Internal),
         }
     }
 
     pub fn deinit(self: Self) void {
-        let TypeMemos { pointee, lists, owns, raw, open_raw, compat } = self
+        let TypeMemos {
+            alloc: _,
+            pointee,
+            lists,
+            owns,
+            raw,
+            open_raw,
+            compat,
+            raw_ref,
+            writable,
+            raw_pointees,
+            point_into,
+            view_store,
+            view_receive,
+            part,
+        } = self
         pointee.deinit()
         lists.deinit()
         owns.deinit()
         raw.deinit()
         open_raw.deinit()
         compat.deinit()
+        raw_ref.deinit()
+        writable.deinit()
+        raw_pointees.deinit()
+        point_into.deinit()
+        view_store.deinit()
+        view_receive.deinit()
+        part.deinit()
     }
 }
 
