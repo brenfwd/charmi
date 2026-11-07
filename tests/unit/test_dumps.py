@@ -240,3 +240,13 @@ class AstFields(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HirGenerated(unittest.TestCase):
+    def test_gen_hir_is_current(self):
+        """tests/charmc/gen_hir.py's outputs (charmc/src/hir.charmi's field
+        printers, the HIR golden and its Charmi test; phase 8g, D-681) are
+        up to date with charmi0/hir.py."""
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "charmc", "gen_hir.py"), "--check"],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 0, p.stderr)
