@@ -929,3 +929,241 @@ pub const ExportEntry = struct {
     pub span: Span,
     pub sym: SymId,
 }
+
+/// A `recursive_results` entry: a `@recursive` function with an explicit
+/// `E!T` result, checked once sets are resolved.
+pub const RecResult = struct {
+    pub sym: SymId,
+    pub attr_span: Span,
+}
+
+// from: sema.STACK_EXHAUSTED
+pub const STACK_EXHAUSTED: []u8 = "StackExhausted"
+
+fn rec_note(ck: &mut Checker, s: []u8) Abort!Text { txt(ck, s) }
+
+// port-partial: sema.Checker.declare_recursive (8i: adding `error.StackExhausted` to an inferred set needs an 8f ErrorSetInfo setter, D-086)
+/// `@recursive(max_depth = N)` on `sym` (spec 5.5; D-128): the result must
+/// be an error union that can hold `StackExhausted`; no linear parameter.
+pub fn declare_recursive(
+    ck: &mut Checker,
+    ss: &mut SigState,
+    a: &ast.Ast,
+    sym: SymId,
+    hfn: FnId,
+    attr_span: Span,
+    depth: i64,
+) Abort!void {
+    match ss.hir().func_mut(hfn) {
+        Some(h) => { h.recursive_span = Some(attr_span) },
+        None => return Err(Abort.Internal),
+    }
+    let decl = sym_decl(ss, sym) ?? return Err(Abort.Internal)
+    let d = fn_decl(a, decl) ?? return Err(Abort.Internal)
+    var bad = false
+    let params = match ss.hir.func(hfn) {
+        Some(h) => h.params,
+        None => return Err(Abort.Internal),
+    }
+    var i: u32 = 0
+    while i < params.len {
+        let lid = match ss.hir.ids_of(params).get(i as usize) {
+            Some(x) => *x,
+            None => return Err(Abort.Internal),
+        }
+        i += 1
+        let p = *(ss.hir.local(lid) ?? return Err(Abort.Internal))
+        if core.is_err(p.ty) or not types_is_linear(ss, p.ty)? { continue }
+        bad = true
+        let mk = ck.ds.mark()
+        ck.ds().push("a `@recursive` function cannot take the linear parameter `")?
+        ck.ds().push_text(p.name)?
+        ck.ds().push("`")?
+        let msg = ck.ds.since(mk)
+        let ml = ck.ds.mark()
+        ck.ds().push("linear `")?
+        sema_push_ty(ck, ss, p.ty)?
+        ck.ds().push("`")?
+        let label = ck.ds.since(ml)
+        let here = txt(ck, "`@recursive` here")?
+        let note = rec_note(
+            ck,
+            "when the stack check fails, the function returns `error.StackExhausted` before its body runs, so the value would never be consumed",
+        )?
+        let help = txt(
+            ck,
+            "pass it by reference (`&mut`), or keep the linear value in a caller that is not `@recursive` (decisions D-128)",
+        )?
+        let sec = [Label { span: attr_span, message: here }]
+        let notes = [note]
+        let _ = ck
+            .ds()
+            .error_full("T032", msg, Some(p.span), label, sec[..], notes[..], Some(help))?
+    }
+    let ret = match ss.hir.func(hfn) {
+        Some(h) => h.ret,
+        None => return Err(Abort.Internal),
+    }
+    if core.is_err(ret) { return Ok({}) }
+    if error_sets.has_inferred_set(a, ss, sym) {
+        let _ = error_sets.get_error_set(ck, ss, a, sym)?
+        // TEMP(8f): es.error_set.add_source("name", None, STACK_EXHAUSTED, attr.span)
+    } else if not types.is_result(&ss.ts, ret) {
+        bad = true
+        let where_ = match d.ret {
+            Some(r) => a.span(r) ?? d.name_span,
+            None => d.name_span,
+        }
+        let mk = ck.ds.mark()
+        ck.ds().push("a `@recursive` function must return an error union, not `")?
+        sema_push_ty(ck, ss, ret)?
+        ck.ds().push("`")?
+        let msg = ck.ds.since(mk)
+        let label = txt(ck, "not an error union")?
+        let here = txt(ck, "`@recursive` here")?
+        let note = rec_note(
+            ck,
+            "when the stack check fails, the function returns `error.StackExhausted`",
+        )?
+        let help = txt(
+            ck,
+            "return `!T` (the error set then holds `StackExhausted`), or `E!T` where the enum `E` has a variant `StackExhausted` (decisions D-128)",
+        )?
+        let sec = [Label { span: attr_span, message: here }]
+        let notes = [note]
+        let _ = ck
+            .ds()
+            .error_full("T032", msg, Some(where_), label, sec[..], notes[..], Some(help))?
+    } else {
+        oom(ss.recursive_results().push(RecResult { sym: sym, attr_span: attr_span }))?
+    }
+    if not bad and depth > 0 {
+        match ss.hir().func_mut(hfn) {
+            Some(h) => { h.max_depth = depth },
+            None => return Err(Abort.Internal),
+        }
+    }
+    Ok({})
+}
+
+import sema.error_sets
+import sema.intrinsics
+import sema.sig_state
+import types
+
+fn types_is_linear(ss: &mut SigState, t: TypeId) Abort!bool { types.is_linear(ss.ts(), t) }
+
+fn sema_push_ty(ck: &mut Checker, ss: &SigState, t: TypeId) Abort!void {
+    sig_state.push_ty(ck.ds(), &ss.ts, t)
+}
+
+// port-partial: sema.Checker.check_recursive_results (8i in progress)
+/// Once every inferred error set is resolved: the error type of each
+/// `@recursive` function with an explicit `E!T` result has a payload-less
+/// variant `StackExhausted` (D-128).
+pub fn check_recursive_results(ck: &mut Checker, ss: &mut SigState, a: &ast.Ast) Abort!void {
+    var i: usize = 0
+    while i < ss.recursive_results.len() {
+        let rr = *(ss.recursive_results.get(i) ?? return Err(Abort.Internal))
+        i += 1
+        let hfn = match ss.res.sym(rr.sym) {
+            Some(x) => match &x.kind {
+                SymKind.Fn(f) => f.hfn,
+                _ => continue,
+            },
+            None => continue,
+        }
+        if hfn == ids.NONE { continue }
+        let ret = match ss.hir.func(hfn) {
+            Some(h) => h.ret,
+            None => continue,
+        }
+        let err = match ss.ts.enum_of(ret) {
+            Some(e) => {
+                if e.args.len != 2 { continue }
+                ss.ts.elem(e.args, 1)
+            },
+            None => continue,
+        }
+        if core.is_err(err) { continue }
+        let decl = sym_decl(ss, rr.sym) ?? continue
+        let d = fn_decl(a, decl) ?? continue
+        let where_ = match d.ret {
+            Some(r) => a.span(r) ?? d.name_span,
+            None => d.name_span,
+        }
+        let mk = ck.ds.mark()
+        var label: []u8 = "cannot hold `error.StackExhausted`"
+        if ss.ts.enum_of(err).is_some() {
+            match ss.ts.error_set_of(err) {
+                Some(info) => {
+                    if info.has_error {
+                        ck.ds().reset(mk)
+                        continue
+                    }
+                },
+                None => {},
+            }
+            var found = false
+            var payload = false
+            match ss.ts.enum_of(err) {
+                Some(e) => {
+                    for v in e.variants.as_slice() {
+                        if not found and mem.eql(u8, ss.ts.text(v.name), STACK_EXHAUSTED) {
+                            found = true
+                            payload = v.payload.is_some()
+                        }
+                    }
+                },
+                None => {},
+            }
+            if found and not payload { continue }
+            var short = List(u8).init(ck.alloc)
+            let r = intrinsics.short_type_name(&ss.ts, err, &mut short)
+            let r2 = match r {
+                Ok(_) => ck.ds().push("the error type `"),
+                Err(e) => Err(e),
+            }
+            let r3 = match r2 {
+                Ok(_) => ck.ds().push(short.as_slice()),
+                Err(e) => Err(e),
+            }
+            short.deinit()
+            r3?
+            if found {
+                ck
+                    .ds()
+                    .push(
+                        "` of a `@recursive` function has a variant `StackExhausted` with a payload",
+                    )?
+                label = "`StackExhausted` must have no payload"
+            } else {
+                ck.ds().push("` of a `@recursive` function has no variant `StackExhausted`")?
+                label = "no `StackExhausted` here"
+            }
+        } else {
+            ck.ds().push("the error type `")?
+            sema_push_ty(ck, ss, err)?
+            ck.ds().push("` of a `@recursive` function is not an enum")?
+        }
+        let msg = ck.ds.since(mk)
+        match ss.hir().func_mut(hfn) {
+            Some(h) => { h.max_depth = 0 },
+            None => return Err(Abort.Internal),
+        }
+        let l = txt(ck, label)?
+        let here = txt(ck, "`@recursive` here")?
+        let note = rec_note(
+            ck,
+            "when the stack check fails, the function returns `error.StackExhausted`",
+        )?
+        let help = txt(
+            ck,
+            "add a variant `StackExhausted` to the error enum, or return `!T` so that the inferred error set holds it (decisions D-128)",
+        )?
+        let sec = [Label { span: rr.attr_span, message: here }]
+        let notes = [note]
+        let _ = ck.ds().error_full("T032", msg, Some(where_), l, sec[..], notes[..], Some(help))?
+    }
+    Ok({})
+}
