@@ -272,6 +272,9 @@ class CliArgs:
         self.debug = False  # -g (decisions D-098)
         self.emit_llvm = False
         self.emit_llvm_path: str | None = None
+        # Hidden (phase 8v, D-982): `generate()`'s raw text, and stopping after a codegen phase.
+        self.emit_llvm_raw_path: str | None = None
+        self.stop_after: str | None = None
         self.emit_deps_path: str | None = None  # --emit-deps PATH (phase 4d, decisions D-166)
         self.target: str | None = None
         # --cpu NAME / --target-features +a,-b (phase 5.3, spec 3.6, 8.3).
@@ -425,6 +428,14 @@ def parse_args(argv: list[str]) -> CliArgs:
             args.emit_llvm_path = a[len("--emit-llvm="):]
             if not args.emit_llvm_path:
                 raise UsageError("`--emit-llvm=` needs a path")
+        elif a.startswith("--emit-llvm-raw="):
+            args.emit_llvm_raw_path = a[len("--emit-llvm-raw="):]
+            if not args.emit_llvm_raw_path:
+                raise UsageError("`--emit-llvm-raw=` needs a path")
+        elif a.startswith("--stop-after="):
+            args.stop_after = a[len("--stop-after="):]
+            if args.stop_after not in ("irbuild", "verify"):
+                raise UsageError("`--stop-after=` takes `irbuild` or `verify`")
         elif a == "--emit-deps":
             args.emit_deps_path = take_value(argv, i, a)
             i += 1
@@ -791,6 +802,10 @@ def compile_with(args: CliArgs, output: str | None, emit_llvm_path: str | None,
     opts.link_args = list(args.link_args)
     opts.emit_obj_path = args.emit_obj
     opts.use_cache = not args.dump_cir and args.dump == ""  # --dump-cir needs the CIR itself
+    opts.emit_llvm_raw_path = args.emit_llvm_raw_path
+    opts.stop_after = args.stop_after
+    if args.emit_llvm_raw_path is not None or args.stop_after is not None:
+        opts.use_cache = False  # both need codegen itself to run
     opts.dump = args.dump
     if args.command == "check":
         # `check` checks the tests of the entry FILE, or of the package's

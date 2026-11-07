@@ -119,6 +119,10 @@ class Options:
         # One stripped spelling reaches D005, LLVM and the linker.
         self.target_triple = target_triple.strip() if target_triple is not None else None
         self.emit_llvm_path = emit_llvm_path
+        # Hidden (phase 8v, D-982): where `codegen.generate`'s raw text goes,
+        # and a codegen phase to stop after ("irbuild"; "verify" is 8w's).
+        self.emit_llvm_raw_path: str | None = None
+        self.stop_after: str | None = None
         self.output = output
         self.check_only = check_only
         self.stdlib = stdlib
@@ -807,6 +811,16 @@ def do_stage(stage: str, res: Result, opts: Options, diags: Diagnostics) -> None
         res.ir_text = codegen.generate(res.program, cg)
         res.needs_libm = needs_libm(res.ir_text)
         phases.end()
+        raw_path = getattr(opts, "emit_llvm_raw_path", None)
+        if raw_path is not None:
+            try:
+                with open(raw_path, "w", encoding="utf-8") as f:
+                    f.write(res.ir_text)
+            except OSError as exc:
+                diags.error("D001", f"cannot write `{raw_path}`: {exc}", None)
+                return
+        if getattr(opts, "stop_after", None) == "irbuild":
+            return
         phases.begin("cg_emit")
         try:
             res.object_code, raw, res.obj_key = object_for(res.ir_text, cg)
@@ -1415,6 +1429,9 @@ def finish_backend(res: Result, opts: Options, diags: Diagnostics) -> Result:
             res.aborted = True
         return res
     if not run_stage("codegen", res, opts, diags):
+        return res
+    if getattr(opts, "stop_after", None) == "irbuild":
+        res.ok = diags.error_count() == 0
         return res
     if not run_stage("stack", res, opts, diags):
         return res

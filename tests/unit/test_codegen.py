@@ -625,6 +625,23 @@ class IRShapeTests(CodegenTestCase):
             codegen.parse_and_verify(text)
             del built
 
+    def test_emit_llvm_raw_and_stop_after(self):
+        # Hidden flags (phase 8v, D-982): `generate()`'s text, no object.
+        src = os.path.join(self.tmp, "raw.charmi")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("pub fn main() void {\n}\n")
+        raw = os.path.join(self.tmp, "raw.ll")
+        out = os.path.join(self.tmp, "raw_exe")
+        rc = cli.main(["build", src, "--emit-llvm-raw=" + raw, "--stop-after=irbuild", "-o", out])
+        self.assertEqual(rc, 0)
+        with open(raw, encoding="utf-8") as f:
+            text = f.read()
+        self.assertTrue(text.startswith('; ModuleID = "charmi"'))
+        self.assertIn('@"charmi:main"', text)
+        self.assertFalse(os.path.exists(out))
+        with self.assertRaises(cli.UsageError):
+            cli.parse_args(["build", src, "--stop-after=link"])
+
     def test_linkage_and_symbols(self):
         prog = struct_program()[0]
         text = codegen.generate(prog, codegen.Options())
