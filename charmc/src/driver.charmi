@@ -17,6 +17,7 @@ import cir
 import cir.Cir
 import codegen
 import ct.value
+import deps
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -38,6 +39,7 @@ import resolve
 import resolve.Resolve
 import sema.run
 import stack
+import staticlink
 import std.collections.List
 import std.fs
 import std.fs.File
@@ -80,7 +82,10 @@ pub const TestEntry = struct {
     pub name: Text,
 }
 
-/// Compiles `path` as far as charmc can: false once an error was reported.
+// port-partial: driver.compile_file (8x in progress: no build cache, D-625; the dumps of compile_file_stages are here)
+/// Compiles `path`: front end, CIR checks, and (unless `check_only`)
+/// codegen to an object file and, if `opts.output` is set, linking; false
+/// once an error was reported.
 pub fn compile_file(
     env: &Env,
     path: []u8,
@@ -95,29 +100,32 @@ pub fn compile_file(
     r
 }
 
-// port-partial: driver.compile_file (8xd: `tests` is where `test` reads HProgram.tests of the compiled program)
 /// `compile_file` that also hands back the program's `test` blocks (`res.hprog.tests`).
 pub fn compile_file_tests(
     env: &Env,
     path: []u8,
     dump: Dump,
-    opts: &Options,
+    given: &Options,
     ds: &mut Diagnostics,
     dump_out: &mut List(u8),
     tests: &mut List(TestEntry),
 ) Abort!bool {
-    // driver.settle_static / manifest_for: the charmi.toml above the file
-    // decides the build before anything is read.
-    var dir = List(u8).init(ds.alloc())
-    let known = abspath(path, &mut dir)
-    dirname(&mut dir)
-    let found = known and find_manifest(env, &mut dir)
-    dir.deinit()
-    if not known {
-        not_ported(ds, "driver.manifest_for")?
-        return Ok(false)
+    var o = *given
+    let is_dump = match dump { Dump.None => false, _ => true }
+    if not is_dump {
+        let st = settle_static(env, path, given, ds)? ?? return Ok(false)
+        o.static = st.static
+        o.pie = st.pie
+        o.llvm_libc_text = st.llvm_libc_text
+        o.openssl_text = st.openssl_text
+        o.c_malloc = st.c_malloc
+        if st.static_arch == targets.AARCH64 {
+            o.target = Some("aarch64-unknown-linux-llvm")
+        } else if st.static_arch == targets.X86_64 {
+            o.target = Some("x86_64-unknown-linux-llvm")
+        }
     }
-    let _ = found
+    let opts = &o
     let file = match read_source(env, path, ds)? {
         Some(f) => f,
         None => return Ok(false),
@@ -219,7 +227,8 @@ pub fn build_inputs(
                 },
                 None => {},
             }
-            for pkg in sp.packages.as_slice() {
+            for k in sp.deps.as_slice() {
+                let pkg = sp.pkg_info(k) ?? continue
                 match pkg.manifest {
                     Some(i) => match sp.manifests.get(i as usize) {
                         Some(m) => oom(out.push(m.path))?,
@@ -606,7 +615,7 @@ pub fn is_dir(env: &Env, p: []u8) bool {
 // lowering succeeded; `check_only` ends after callgraph; `object` and `link`
 // need an output.
 
-// port-partial: driver.Options (search paths, stdlib, tests, variants: 8x later)
+// port-partial: driver.Options (8x in progress: embed_cache is the language server's)
 /// The options of one compile (charmi0's `driver.Options`); slices are
 /// views of the command line, which outlives the compile.
 pub const Options = struct {
@@ -647,14 +656,45 @@ pub const Options = struct {
     pub emit_llvm_raw_path: ?[]u8,
     /// Hidden: 1 `--stop-after=irbuild`, 2 `verify`, 0 none.
     pub stop_after: u8,
+    /// `--target-features LIST`.
+    pub target_features: ?[]u8,
+    /// `--static` / `--no-static` (None: `[build] static`, else the
+    /// target's); `settle_target` settles it (D-447).
+    pub static: ?bool,
+    /// `--pie` / `--no-pie` (None: `[build] pie`, else on; D-503).
+    pub pie: ?bool,
+    /// `--llvm-libc DIR` (None: `[build] llvm-libc`, the environment, the cache).
+    pub llvm_libc: ?[]u8,
+    /// `--openssl DIR` (D-459).
+    pub openssl: ?[]u8,
+    /// `--c-malloc` (Unset: `[build] c-malloc`, else Scudo; D-507).
+    pub c_malloc: project.CMalloc,
+    /// `--package-cache DIR` (D-424).
+    pub package_cache: ?[]u8,
+    /// The `-I DIR` / `--path DIR` roots (D-100).
+    pub search_paths: [][]u8,
+    /// The entry file is the program's entry point (its `main` is checked).
+    pub entry_main: bool,
+    /// Files loaded as modules too (`test` of a package, D-216).
+    pub test_files: [][]u8,
+    /// `audit` (D-432): stop after sema.
+    pub front_only: bool,
+    /// The build cache's `build` namespace may serve this compile (D-440;
+    /// charmc has none, D-625).
+    pub use_cache: bool,
+    /// `[build] llvm-libc` / `[build] openssl` of the manifest when no flag
+    /// gave one (`settle_target`; texts of the compile's pool).
+    pub llvm_libc_text: ?Text,
+    pub openssl_text: ?Text,
 }
 
 /// `driver.test_roots`' `how`: "file", "package" or "std".
 pub const TestScope = enum { File, Package, Std }
 
-/// Options for `check FILE` with everything else at its default.
 const NO_WORDS: [1][]u8 = [""]
 
+// port-partial: driver.Options.__init__ (8x in progress: no embed cache, the LSP's)
+/// Options for `check FILE` with everything else at its default.
 pub fn default_options() Options {
     Options {
         check_only: true,
@@ -676,6 +716,20 @@ pub fn default_options() Options {
         cpu: None,
         emit_llvm_raw_path: None,
         stop_after: 0,
+        target_features: None,
+        static: None,
+        pie: None,
+        llvm_libc: None,
+        openssl: None,
+        c_malloc: project.CMalloc.Unset,
+        package_cache: None,
+        search_paths: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
+        entry_main: true,
+        test_files: NO_WORDS.slice(0, 0) ?? &NO_WORDS,
+        front_only: false,
+        use_cache: false,
+        llvm_libc_text: None,
+        openssl_text: None,
     }
 }
 
@@ -853,7 +907,7 @@ pub fn test_roots(res: &Result, how: TestScope, out: &mut List(ModId)) Abort!voi
     Ok({})
 }
 
-// port-partial: driver.Result (the AST/HIR/CIR handles join as their slices land)
+// port-partial: driver.Result (8x in progress: no build-cache fields, D-625)
 /// What the stages produced so far.  Each later slice adds the handle of
 /// its arena here (`TEMP(8x)`: today only the source file, the IR text and
 /// the object code exist).
@@ -882,10 +936,6 @@ pub const Result = linear struct {
     pub entry: ?ModId,
     /// The types and HIR (`sema`).
     pub sema: ?sema.run.Program,
-    /// Sema's HIR program.
-    // TEMP(8m): sema.run.Program has no `HProgram` yet (8h); lowering waits
-    // for it here.
-    pub hprog: ?hir.HProgram,
     /// The CIR (`lower`) and its program.
     pub cir: Cir,
     pub cprog: ?cir.Program,
@@ -900,7 +950,18 @@ pub const Result = linear struct {
     pub ir_out: List(u8),
     /// The frame sizes LLVM reported (8w's `stack` stage).
     pub frames: stack.Frames,
+    /// How many diagnostics `mark_dependency_diagnostics` has looked at.
+    pub marked: u32,
+    /// `static_libc`'s answer (EMPTY after D012), asked once per compile.
+    pub libc_dir: ?Text,
+    /// The IR uses an intrinsic LLVM may expand into libm calls (D-329).
+    pub needs_libm: bool,
+    /// D013 was reported (once per compile).
+    pub c_fact_failed: bool,
+    /// The bound computed for `main` (P007).
+    pub stack_bound: i128,
 
+    // port-partial: driver.Result.__init__ (8x in progress)
     pub fn init(alloc: mem.Allocator) Result {
         Result {
             ast: Ast.init(alloc),
@@ -911,7 +972,6 @@ pub const Result = linear struct {
             resolved: false,
             entry: None,
             sema: None,
-            hprog: None,
             cir: Cir.init(alloc),
             cprog: None,
             callgraph: callgraph.CallGraph.init(alloc),
@@ -920,6 +980,11 @@ pub const Result = linear struct {
             main_stack_how: diagnostics.EMPTY,
             ir_out: List(u8).init(alloc),
             frames: stack.frames_init(alloc),
+            marked: 0,
+            libc_dir: None,
+            needs_libm: false,
+            c_fact_failed: false,
+            stack_bound: 0,
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
@@ -961,24 +1026,6 @@ pub const Result = linear struct {
     }
 }
 
-// from: driver.STAGES (the stage table of compile_file_stages)
-/// Every stage in order (`stage_name` of the stage table).
-pub const PIPELINE: [13][]u8 = [
-    "project",
-    "parse",
-    "resolve",
-    "sema",
-    "lower",
-    "linearity",
-    "borrow",
-    "ranges",
-    "callgraph",
-    "codegen",
-    "stack",
-    "object",
-    "link",
-]
-
 // The diagnostics stage tag of pipeline stage `name` (stages.txt's names).
 fn diag_stage(name: []u8) []u8 {
     if mem.eql(u8, name, "parse") { return "parse_user" }
@@ -986,18 +1033,10 @@ fn diag_stage(name: []u8) []u8 {
     name
 }
 
-// The four CIR checkers that all run once lowering succeeded (P006).
-fn is_checker(name: []u8) bool {
-    mem.eql(u8, name, "linearity") or
-        mem.eql(u8, name, "borrow") or
-        mem.eql(u8, name, "ranges") or
-        mem.eql(u8, name, "callgraph")
-}
-
-// port-partial: driver.compile_file_stages (variants and the build cache: 8x later)
-/// Runs the stage table on `path` (already read into `res.file`) with the
-/// stop rules; true if the program got through every stage it needed
-/// without errors.
+// port-partial: driver.compile_file_stages (8x in progress: the dumps are compile_file's)
+/// The stages on `path` (already read into `res.file`) with the stop
+/// rules of driver.py's docstring; true if the program got through every
+/// stage it needed without errors (`res.ok`).
 pub fn compile_file_stages(
     env: &Env,
     path: []u8,
@@ -1005,33 +1044,140 @@ pub fn compile_file_stages(
     res: &mut Result,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    var checkers_failed = false
-    for name in &PIPELINE {
-        if opts.check_only and mem.eql(u8, name, "codegen") { break }
-        if opts.stop_after == 1 and mem.eql(u8, name, "stack") { break }
-        if mem.eql(u8, name, "link") and opts.output.is_none() { break }
-        if checkers_failed and not is_checker(name) {
-            res.ok = false
-            break
-        }
-        let ok = run_stage(env, name, path, opts, res, ds)?
-        if not ok {
-            res.ok = false
-            if is_checker(name) {
-                checkers_failed = true
-            } else {
-                break
-            }
+    res.ok = false
+    if not run_stage(env, "project", path, opts, res, ds)? { return Ok(false) }
+    if not run_stage(env, "parse", path, opts, res, ds)? { return Ok(false) }
+    if not run_stage(env, "resolve", path, opts, res, ds)? { return Ok(false) }
+    let first_sema_item = ds.len()
+    let sema_ok = run_stage(env, "sema", path, opts, res, ds)?
+    if opts.front_only {
+        res.ok = sema_ok and ds.error_count() == 0
+        return Ok(res.ok)
+    }
+    if not sema_ok {
+        if not only_obligation_errors(ds, first_sema_item) { return Ok(false) }
+        match hprog_of(res) {
+            Some(h) => if not h.lowerable { return Ok(false) },  // left to one of its P005s (D-119)
+            None => {},
         }
     }
-    if checkers_failed { res.ok = false }
-    Ok(res.ok)
+    if not run_stage(env, "lower", path, opts, res, ds)? { return Ok(false) }
+    check_and_finish(env, path, opts, res, ds, sema_ok)
 }
 
-// port-partial: driver.run_stage (phase timing: CHARMI0_PHASE_TIMES not read yet)
+// from: driver.OBLIGATION_CODES
+/// No-panic obligations sema reports while folding constants (D-044,
+/// D-114, D-119) and C003 (D-148): they do not stop lowering.
+const OBLIGATION_CODES: [6][]u8 = ["P001", "P002", "P003", "P004", "P005", "C003"]
+
+// port-partial: driver.only_obligation_errors (8x in progress)
+/// True iff every error reported since live diagnostic `first` is one of
+/// `OBLIGATION_CODES` (so sema's HIR is complete and well typed).
+pub fn only_obligation_errors(ds: &Diagnostics, first: u32) bool {
+    var i = first
+    while i < ds.len() {
+        let d = ds.get(ds.item(i)) ?? return false
+        match d.severity {
+            diagnostics.Severity.Error => {
+                let code: []u8 = &d.code
+                var known = false
+                for c in &OBLIGATION_CODES { if mem.eql(u8, c, code) { known = true } }
+                if not known { return false }
+            },
+            _ => {},
+        }
+        i = i +% 1
+    }
+    true
+}
+
+// The HIR program sema made (None before sema, or when it stopped).
+fn hprog_of(res: &Result) ?hir.HProgram {
+    match &res.sema {
+        Some(sp) => match &sp.hprog {
+            Some(h) => Some(*h),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+// port-partial: driver.compile_program (8x in progress: charmi0's unit tests build CIR by hand; charmc has none)
+// port-partial: driver.check_and_finish (8x in progress: no `check` cache session, D-625)
+/// The four CIR checkers (they all run once lowering succeeded, P006),
+/// then, if everything passed and not `check_only`, the back end.
+/// `front_ok` is false when sema reported obligation errors (D-044): the
+/// checkers still run, nothing is generated.
+pub fn check_and_finish(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+    front_ok: bool,
+) Abort!bool {
+    let lin_ok = run_stage(env, "linearity", path, opts, res, ds)?
+    let borrow_ok = run_stage(env, "borrow", path, opts, res, ds)?
+    let ranges_ok = run_stage(env, "ranges", path, opts, res, ds)?
+    let calls_ok = run_stage(env, "callgraph", path, opts, res, ds)?
+    if not (front_ok and lin_ok and borrow_ok and ranges_ok and calls_ok) { return Ok(false) }
+    if opts.check_only {
+        res.ok = true
+        return Ok(true)
+    }
+    finish_backend(env, path, opts, res, ds)
+}
+
+// port-partial: driver.finish_backend (8x in progress: no build cache mark, D-625)
+/// codegen, the stack check, `--emit-obj` and the link.
+pub fn finish_backend(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if opts.output.is_some() and res.cprog.is_some() and program_entry(res).is_none() {
+        if not report_no_main(res, ds)? { return Err(Abort.TooManyErrors) }
+        return Ok(false)
+    }
+    if not run_stage(env, "codegen", path, opts, res, ds)? { return Ok(false) }
+    if opts.stop_after == 1 {
+        res.ok = ds.error_count() == 0
+        return Ok(res.ok)
+    }
+    if not run_stage(env, "stack", path, opts, res, ds)? { return Ok(false) }
+    if opts.emit_obj_path.is_some() {
+        if not run_stage(env, "object", path, opts, res, ds)? or ds.error_count() > 0 {
+            return Ok(false)
+        }
+    }
+    if opts.output.is_some() {
+        if not run_stage(env, "link", path, opts, res, ds)? { return Ok(false) }
+    }
+    res.ok = true
+    Ok(true)
+}
+
+// port-partial: driver.program_entry (8x in progress)
+/// The program's entry point: the test runner `charmi:test_main` of a
+/// test executable (D-215), else `main`, or None (a library module).
+pub fn program_entry(res: &Result) ?cir.FnId {
+    let p = match &res.cprog { Some(p) => p, None => return None }
+    if p.test_main != cir.NONE { return Some(p.test_main) }
+    for f in res.cir.program_fns(p) {
+        match res.cir.func(f) {
+            Some(fun) => if res.cir.eq(fun.symbol, "main") { return Some(f) },
+            None => {},
+        }
+    }
+    None
+}
+
+// port-partial: driver.run_stage (8x in progress: phase timing, CHARMI0_PHASE_TIMES, is phases.charmi's)
 /// Runs one stage: false if it reported errors (or could not run).
 /// `TooManyErrors` and `StackExhausted` propagate; `StackExhausted` is D003
-/// at the CLI.
+/// at the CLI.  The dependency packages' diagnostics are marked after it.
 pub fn run_stage(
     env: &Env,
     name: []u8,
@@ -1043,21 +1189,169 @@ pub fn run_stage(
     ds.set_stage(diag_stage(name))
     let before = ds.error_count()
     // `CompileError`: the stage reported its errors and stopped.
-    let done = match do_stage(env, name, path, opts, res, ds) {
+    let r = do_stage(env, name, path, opts, res, ds)
+    mark_dependency_diagnostics(res, ds)?
+    let done = match r {
         Ok(d) => d,
-        Err(Abort.CompileError) => false,
+        Err(Abort.CompileError) => {
+            if ds.error_count() == before {
+                report_internal_error(ds, name, path, "CompileError without a diagnostic")?
+            }
+            false
+        },
         Err(e) => return Err(e),
     }
     Ok(done and ds.error_count() == before)
 }
 
+// port-partial: driver.report_internal_error (8x in progress: no traceback note; charmc has no exceptions)
+/// I001 for a failure of charmc inside stage `stage`.
+pub fn report_internal_error(ds: &mut Diagnostics, stage: []u8, path: []u8, what: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("internal compiler error in stage `")?
+    ds.push(stage)?
+    ds.push("` while compiling `")?
+    ds.push(path)?
+    ds.push("`: ")?
+    ds.push(what)?
+    let msg = ds.since(m)
+    let id = match ds.error("I001", msg, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok({}),
+        Err(e) => return Err(e),
+    }
+    let h = ds.text("this is a bug in charmc; please report it with the input file")?
+    ds.set_help(id, h)
+    Ok({})
+}
+
+// port-partial: driver.report_driver_error (8x in progress)
+/// D001/D002 without a span; false if the error limit was reached.
+pub fn report_driver_error(
+    ds: &mut Diagnostics,
+    code: []u8,
+    message: Text,
+    notes: []Text,
+) Abort!bool {
+    let id = match ds.error(code, message, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    for n in notes { ds.add_note(id, n)? }
+    Ok(true)
+}
+
+// port-partial: driver.mark_dependency_diagnostics (8x in progress)
+/// Diagnostics at a file of a dependency package (D-424): an error gets a
+/// note naming the package, a warning is dropped.  Looks only at the
+/// diagnostics reported since the last call.
+pub fn mark_dependency_diagnostics(res: &mut Result, ds: &mut Diagnostics) Abort!void {
+    let start = res.marked
+    res.marked = ds.len()
+    let sp = match &res.search { Some(s) => s, None => return Ok({}) }
+    if sp.deps.len() == 0 or start >= ds.len() { return Ok({}) }
+    var kept = List(u32).init(ds.alloc())
+    errdefer kept.deinit()
+    var i: u32 = 0
+    while i < ds.len() {
+        let id = ds.item(i)
+        i = i +% 1
+        if i <= start {
+            oom(kept.push(id))?
+            continue
+        }
+        let d = *(ds.get(id) ?? continue)
+        var pkg: ?u32 = None
+        if d.has_span {
+            var fp = List(u8).init(ds.alloc())
+            errdefer fp.deinit()
+            oom(fp.extend_from_slice(ds.file_path(d.span.file)))?
+            pkg = package_of_file(sp, ds, fp.as_slice())?
+            fp.deinit()
+        }
+        match pkg {
+            None => oom(kept.push(id))?,
+            Some(pi) => match d.severity {
+                diagnostics.Severity.Warning => {},
+                diagnostics.Severity.Error => {
+                    let p = sp.pkg_info(pi) ?? return Err(Abort.Internal)
+                    var lab = List(u8).init(ds.alloc())
+                    errdefer lab.deinit()
+                    project.package_label(ds.pool_mut(), p, &mut lab)?
+                    var src = List(u8).init(ds.alloc())
+                    errdefer src.deinit()
+                    dependency_source(ds, p, &mut src)?
+                    let m = ds.mark()
+                    ds.push("in the dependency package `")?
+                    ds.push(lab.as_slice())?
+                    ds.push("` (")?
+                    ds.push(src.as_slice())?
+                    ds.push(")")?
+                    let note = ds.since(m)
+                    lab.deinit()
+                    src.deinit()
+                    ds.add_note(id, note)?
+                    oom(kept.push(id))?
+                },
+                _ => oom(kept.push(id))?,
+            },
+        }
+    }
+    ds.replace_items(kept.as_slice())?
+    kept.deinit()
+    res.marked = ds.len()
+    Ok({})
+}
+
+// TEMP(8x): project.SearchPath.package_of_file (8f): the dependency whose
+// directory holds the file `path` (as printed; the innermost one).
+fn package_of_file(sp: &SearchPath, ds: &Diagnostics, path: []u8) Abort!?u32 {
+    var norm = List(u8).init(ds.alloc())
+    errdefer norm.deinit()
+    var d = List(u8).init(ds.alloc())
+    errdefer d.deinit()
+    if not normpath(path, &mut norm) { return Err(Abort.Internal) }
+    var best: ?u32 = None
+    var best_len: usize = 0
+    for k in sp.deps.as_slice() {
+        let p = sp.pkg_info(k) ?? continue
+        let dir = ds.get_text(p.dir)
+        if not normpath(if dir.len == 0 { "." } else { dir }, &mut d) { return Err(Abort.Internal) }
+        oom(d.push(47))?
+        if mem.starts_with(u8, norm.as_slice(), d.as_slice()) {
+            if best.is_none() or best_len < d.len() {
+                best = Some(k)
+                best_len = d.len()
+            }
+        }
+    }
+    norm.deinit()
+    d.deinit()
+    Ok(best)
+}
+
+// port-partial: driver.dependency_source (8x in progress)
+/// `git URL at COMMIT12` or `path DIR`.
+pub fn dependency_source(ds: &Diagnostics, p: &project.PackageInfo, out: &mut List(u8)) Abort!void {
+    let url = ds.get_text(p.url)
+    if url.len > 0 {
+        oom(out.extend_from_slice("git "))?
+        oom(out.extend_from_slice(url))?
+        oom(out.extend_from_slice(" at "))?
+        let c = ds.get_text(p.commit)
+        oom(out.extend_from_slice(c.slice(0, if c.len < 12 { c.len } else { 12 }) ?? c))?
+        return Ok({})
+    }
+    oom(out.extend_from_slice("path "))?
+    oom(out.extend_from_slice(ds.get_text(p.dir)))
+}
+
 /// The `lower` stage: `lower.lower_program` on sema's HIR program, and the
 /// `--dump-cir=lowered` text.
-// TEMP(8m): charmi0 lowers after sema errors that are only obligations
-// (`only_obligation_errors`, D-044); the stage table stops at any error.
 fn stage_lower(opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
-    let hp = match &res.hprog {
-        Some(p) => *p,
+    let hp = match hprog_of(res) {
+        Some(p) => p,
         None => {
             not_ported(ds, "sema.Checker.check_program (the HIR program)")?
             return Ok(false)
@@ -1071,7 +1365,7 @@ fn stage_lower(opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!boo
     Ok(true)
 }
 
-// port-partial: driver.do_stage (each TEMP(8x) arm is a stage not ported yet)
+// port-partial: driver.do_stage (8x in progress: `lex` and `ir_file` are compile_file's and stage_codegen's)
 /// The body of stage `name`; false when it cannot go on.
 pub fn do_stage(
     env: &Env,
@@ -1081,25 +1375,7 @@ pub fn do_stage(
     res: &mut Result,
     ds: &mut Diagnostics,
 ) Abort!bool {
-    if mem.eql(u8, name, "project") {
-        // TEMP(8x): project.search_path_for_file (8f) for a FILE without
-        // a charmi.toml: its directory, then the standard library.
-        let before = ds.error_count()
-        var sp = temp_search_path(env, path, opts, ds)?
-        let no_paths: [0]diagnostics.Text = []
-        match project.search_path_for_file(env, ds, &mut sp, path, &no_paths) {
-            Ok(_) => {},
-            Err(e) => {
-                sp.deinit()
-                return Err(e)
-            },
-        }
-        match mem.replace(?SearchPath, &mut res.search, Some(sp)) {
-            Some(old) => old.deinit(),
-            None => {},
-        }
-        return Ok(ds.error_count() == before)
-    }
+    if mem.eql(u8, name, "project") { return stage_project(env, path, opts, res, ds) }
     if mem.eql(u8, name, "parse") {
         if res.file == diagnostics.NONE {
             res.file = match read_source(env, path, ds)? { Some(f) => f, None => return Ok(false) }
@@ -1115,6 +1391,10 @@ pub fn do_stage(
             resolve.resolve(env, &mut res.scope, ds, &mut res.ast, &mut res.tk, sp, m, p)?,
         )
         res.resolved = true
+        // TEMP(8g): resolve takes no implicit modules yet (`std.testing` for the
+        // test runner, D-215; `std.heap.cexport` for `--c-malloc=charmi`, D-510)
+        // nor `opts.test_files`.
+        check_std_target(res, opts.target, ds)?
         return Ok(true)
     }
     if mem.eql(u8, name, "sema") {
@@ -1189,27 +1469,11 @@ pub fn do_stage(
     if mem.eql(u8, name, "codegen") {
         return stage_codegen(env, opts, res, ds)
     }
-    if mem.eql(u8, name, "stack") {
-        // TEMP(8x): callgraph.check_main_stack (8w); choose_main_stack here.
-        return Ok(true)
-    }
+    if mem.eql(u8, name, "stack") { return stage_stack(res, ds) }
     if mem.eql(u8, name, "object") {
         return stage_object(env, opts, res, ds)
     }
-    if mem.eql(u8, name, "link") {
-        let out = opts.output ?? return Ok(true)
-        let libm = needs_libm(res.ir.as_slice())
-        return link(
-            env,
-            res.object.as_slice(),
-            out,
-            res.libs.as_slice(),
-            opts.target,
-            opts.link_args,
-            libm,
-            ds,
-        )
-    }
+    if mem.eql(u8, name, "link") { return stage_link(env, opts, res, ds) }
     let _ = ds.error(
         "I001",
         ds.text("internal compiler error: unknown stage")?,
@@ -1217,6 +1481,296 @@ pub fn do_stage(
         diagnostics.EMPTY,
     )?
     Ok(false)
+}
+
+// The `project` stage (driver.do_stage): the search path of the program
+// -- the standard library alone for `test std`, else the charmi.toml above
+// the file with its dependencies -- and the `tests/` root.
+fn stage_project(
+    env: &Env,
+    path: []u8,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let before = ds.error_count()
+    var sp = temp_search_path(env, path, opts, ds)?
+    errdefer sp.deinit()
+    var cli = List(Text).init(ds.alloc())
+    errdefer cli.deinit()
+    for p in opts.search_paths { oom(cli.push(ds.text(p)?))? }
+    let is_std = match opts.test_scope { TestScope.Std => true, _ => false }
+    let is_pkg = match opts.test_scope { TestScope.Package => true, _ => false }
+    if is_std {
+        // The standard library tested as itself (D-216): only the std root.
+        project.make_search_path(ds, None, &mut sp, "", cli.as_slice())?
+        project.drop_file_root(&mut sp)
+    } else {
+        search_path_for_file(env, ds, &mut sp, path, cli.as_slice(), opts.package_cache ?? "")?
+        if (opts.test_runner or opts.front_only) and is_pkg {
+            let _ = project.add_tests_root(env, ds, &mut sp)?  // a package's `tests/` (D-216)
+        } else {
+            add_tests_root_for_file(env, ds, &mut sp, path)?  // a file of `tests/` (D-429)
+        }
+    }
+    cli.deinit()
+    match mem.replace(?SearchPath, &mut res.search, Some(sp)) {
+        Some(old) => old.deinit(),
+        None => {},
+    }
+    Ok(ds.error_count() == before)
+}
+
+// TEMP(8x): project.search_path_for_file with search_path_with_deps (8f):
+// the charmi.toml found above the file, its dependencies from charmi.lock
+// and the package cache (D009/D008, D-424), the roots.
+fn search_path_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    cli: []Text,
+    package_cache: []u8,
+) Abort!void {
+    var d = List(u8).init(ds.alloc())
+    errdefer d.deinit()
+    put(&mut d, path)?
+    py_dirname(&mut d)
+    let found = project.find_manifest(env, ds, d.as_slice())?
+    var manifest: ?u32 = None
+    match found {
+        Some(f) => {
+            var b = List(u8).init(ds.alloc())
+            errdefer b.deinit()
+            put(&mut b, ds.get_text(f))?
+            manifest = project.read_manifest(env, ds, sp, b.as_slice(), false)?
+            b.deinit()
+        },
+        None => {},
+    }
+    var with_deps = false
+    match manifest {
+        Some(mi) => match sp.manifests.get(mi as usize) {
+            Some(m) => { with_deps = m.dependencies.len() > 0 or m.dev_dependencies.len() > 0 },
+            None => {},
+        },
+        None => {},
+    }
+    var g = deps.Graph.init()
+    errdefer g.deinit()
+    if with_deps {
+        match manifest {
+            Some(mi) => deps.load_for_build(env, ds, sp, mi, package_cache, &mut g)?,
+            None => {},
+        }
+    }
+    project.make_search_path(ds, manifest, sp, d.as_slice(), cli)?
+    d.deinit()
+    if with_deps {
+        // The dependencies' roots go before the standard library's (D-424).
+        let std_root = sp.source_roots_mut().pop()
+        deps.install(ds, &g, sp)?
+        match std_root {
+            Some(r) => oom(sp.source_roots_mut().push(r))?,
+            None => {},
+        }
+        deps.check_roots(env, ds, sp)?
+    }
+    g.deinit()
+    Ok({})
+}
+
+// `os.path.dirname`: everything before the last `/`, its trailing `/`s
+// dropped unless it is all slashes.
+fn py_dirname(p: &mut List(u8)) {
+    let s = p.as_slice()
+    var k = s.len
+    while k > 0 and at(s, k - 1) != 47 { k -= 1 }
+    var e = k
+    var all = true
+    for c in s.slice(0, k) ?? "" { if c != 47 { all = false } }
+    if not all { while e > 0 and at(s, e - 1) == 47 { e -= 1 } }
+    p.truncate(e)
+}
+
+// TEMP(8x): project.add_tests_root_for_file (8f): `add_tests_root` when
+// the file `path` is below the package's `tests/` directory (D-429).
+fn add_tests_root_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+) Abort!void {
+    let mi = sp.manifest ?? return Ok({})
+    let mdir = match sp.manifests.get(mi as usize) { Some(m) => m.dir, None => return Ok({}) }
+    var t = List(u8).init(ds.alloc())
+    errdefer t.deinit()
+    put(&mut t, ds.get_text(mdir))?
+    if t.len() > 0 { put(&mut t, "/")? }
+    put(&mut t, "tests")?
+    var real_t = List(u8).init(ds.alloc())
+    errdefer real_t.deinit()
+    var real_p = List(u8).init(ds.alloc())
+    errdefer real_p.deinit()
+    let ok = inputs.realpath(t.as_slice(), &mut real_t) and inputs.realpath(path, &mut real_p)
+    var below = false
+    if ok {
+        put(&mut real_t, "/")?
+        below = mem.starts_with(u8, real_p.as_slice(), real_t.as_slice())
+    }
+    real_p.deinit()
+    real_t.deinit()
+    t.deinit()
+    if below { let _ = project.add_tests_root(env, ds, sp)? }
+    Ok({})
+}
+
+// The `stack` stage (D-130, D-336): the stack bound of the program's entry
+// point against the main thread's stack, and of each function C calls
+// against what a C caller leaves.
+fn stage_stack(res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    let entry = program_entry(res)
+    let alloc = ds.alloc()
+    if res.sema.is_none() { return Ok(false) }
+    var how = List(u8).init(alloc)
+    errdefer how.deinit()
+    put(&mut how, ds.get_text(res.main_stack_how))?
+    var bound: i128 = 0
+    let sp = match &mut res.sema { Some(s) => s, None => return Err(Abort.Internal) }
+    let ts = sp.types_mut()
+    let g = &res.callgraph
+    match entry {
+        Some(f) => match g.index_of(f) {
+            Some(i) => {
+                bound = stack.check_stack_bounds(
+                    alloc,
+                    &res.cir,
+                    ts,
+                    g,
+                    &res.frames,
+                    i,
+                    res.main_stack as i128,
+                    how.as_slice(),
+                    ds,
+                    stack.EntryKind { c_entry: false, thread_site: None, fiber: false },
+                )?
+            },
+            None => {},
+        },
+        None => {},
+    }
+    how.deinit()
+    var i: u32 = 0
+    while i < g.len() {
+        let fid = *(g.functions.get(i as usize) ?? break)
+        let f = res.cir.func(fid) ?? return Err(Abort.Internal)
+        if f.c_abi and not f.thread_start {
+            let _ = stack.check_stack_bounds(
+                alloc,
+                &res.cir,
+                ts,
+                g,
+                &res.frames,
+                i,
+                callgraph.FOREIGN_STACK as i128,
+                "a C caller must leave",
+                ds,
+                stack.EntryKind { c_entry: true, thread_site: None, fiber: false },
+            )?
+        }
+        // TEMP(8m): each thread std.thread starts and each fiber (D-353,
+        // D-393) once CIR's `thread_entries` carry their sizes and sites.
+        i = i +% 1
+    }
+    res.stack_bound = bound
+    Ok(true)
+}
+
+// The `link` stage: the `@link` libraries (and libm, D-329), the link
+// arguments; for a static build the libc, OpenSSL and symbol checks first.
+fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    let output = opts.output ?? return Ok(true)
+    var libs = List(u8).init(ds.alloc())
+    errdefer libs.deinit()
+    put(&mut libs, res.libs.as_slice())?
+    if not cheaders.word_in(libs.as_slice(), "m") and res.needs_libm { word(&mut libs, "m")? }
+    var largs = List(u8).init(ds.alloc())
+    errdefer largs.deinit()
+    link_args_of(res, opts, ds, &mut largs)?
+    var libc = List(u8).init(ds.alloc())
+    errdefer libc.deinit()
+    var ossl = List(u8).init(ds.alloc())
+    errdefer ossl.deinit()
+    var ok = true
+    if opts.static ?? false {
+        ok = static_checks(env, opts, res, &mut libs, largs.as_slice(), &mut libc, &mut ossl, ds)?
+    }
+    if ok {
+        ok = link(
+            env,
+            res.object.as_slice(),
+            output,
+            libs.as_slice(),
+            opts.target,
+            largs.as_slice(),
+            libc.as_slice(),
+            ossl.as_slice(),
+            opts.pie ?? true,
+            ds,
+        )?
+    }
+    ossl.deinit()
+    libc.deinit()
+    largs.deinit()
+    libs.deinit()
+    Ok(ok)
+}
+
+// The checks of a static link before it runs (driver.do_stage's link arm).
+fn static_checks(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    libs: &mut List(u8),
+    largs: []u8,
+    libc: &mut List(u8),
+    ossl: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not refused_static_libs(libs.as_slice(), ds)? { return Ok(false) }
+    let lt = static_libc(env, res, opts, ds)?
+    put(libc, ds.get_text(lt))?
+    if libc.len() == 0 { return Ok(false) }
+    let ti = target_of(opts, ds)? ?? return Ok(false)
+    let arch = arch_text(ti.arch)
+    if unused_crypto(env, res.object.as_slice(), libc.as_slice(), arch, libs.as_slice(), largs)? {
+        var rest = List(u8).init(ds.alloc())
+        errdefer rest.deinit()
+        without_word(libs.as_slice(), "crypto", &mut rest)?
+        libs.clear()
+        put(libs, rest.as_slice())?
+        rest.deinit()
+    }
+    if not static_openssl(env, opts, libc.as_slice(), libs.as_slice(), largs, ossl, ds)? {
+        return Ok(false)
+    }
+    if not check_static_symbols(
+        env,
+        res,
+        arch,
+        libc.as_slice(),
+        libs.as_slice(),
+        largs,
+        ossl.as_slice(),
+        ds,
+    )? {
+        return Ok(false)
+    }
+    if uses_c_malloc(opts) and
+        not check_c_malloc_family(env, res.object.as_slice(), libc.as_slice(), ds)? {
+        return Ok(false)
+    }
+    Ok(true)
 }
 
 // A D002 `PREFIX TEXT` with no span; false.
@@ -1278,11 +1832,841 @@ fn target_layout(
     Ok(true)
 }
 
+// -- the target and static builds (driver.py: manifest_for .. libcrypto_names) ------
+
+/// What `settle_static` / `settle_target` read of the charmi.toml above
+/// the entry file (texts in the compile's pool).
+pub const ManifestFacts = struct {
+    pub found: bool,
+    pub static: project.Flag,
+    pub pie: project.Flag,
+    pub llvm_libc: ?Text,
+    pub openssl: ?Text,
+    pub c_malloc: project.CMalloc,
+    pub leak_check: project.LeakCheck,
+}
+
+const NO_FACTS: ManifestFacts = ManifestFacts {
+    found: false,
+    static: project.Flag.Unset,
+    pie: project.Flag.Unset,
+    llvm_libc: None,
+    openssl: None,
+    c_malloc: project.CMalloc.Unset,
+    leak_check: project.LeakCheck.Unset,
+}
+
+// port-partial: driver.manifest_for (8x in progress: gives the facts the settle_* read; `opts.manifest` is the file's own)
+/// The charmi.toml a compile of `path` uses (the one above the file), read
+/// without reporting anything (the `project` stage reports a bad one).
+pub fn manifest_for(env: &Env, path: []u8, ds: &mut Diagnostics) Abort!ManifestFacts {
+    var dir = List(u8).init(ds.alloc())
+    errdefer dir.deinit()
+    if not abspath(path, &mut dir) {
+        dir.deinit()
+        return Ok(NO_FACTS)
+    }
+    dirname(&mut dir)
+    var quiet = Diagnostics.init(ds.alloc())
+    errdefer quiet.deinit()
+    let found = match project.find_manifest(env, &mut quiet, dir.as_slice()) {
+        Ok(f) => f,
+        Err(_) => None,
+    }
+    dir.deinit()
+    let mpath = match found {
+        Some(t) => t,
+        None => {
+            quiet.deinit()
+            return Ok(NO_FACTS)
+        },
+    }
+    var mp = List(u8).init(ds.alloc())
+    errdefer mp.deinit()
+    put(&mut mp, quiet.get_text(mpath))?
+    var sp = project.search_path_init(&mut quiet, "")?
+    errdefer sp.deinit()
+    var facts = NO_FACTS
+    match project.read_manifest(env, &mut quiet, &mut sp, mp.as_slice(), false) {
+        Ok(Some(mi)) => match sp.manifests.get(mi as usize) {
+            Some(m) => {
+                facts.found = true
+                facts.static = m.static
+                facts.pie = m.pie
+                facts.c_malloc = m.c_malloc
+                facts.leak_check = m.leak_check
+                facts.llvm_libc = match m.llvm_libc {
+                    Some(t) => Some(ds.text(quiet.get_text(t))?),
+                    None => None,
+                }
+                facts.openssl = match m.openssl {
+                    Some(t) => Some(ds.text(quiet.get_text(t))?),
+                    None => None,
+                }
+            },
+            None => {},
+        },
+        Ok(None) => {},
+        Err(Abort.Internal) => return Err(Abort.Internal),
+        Err(_) => {},
+    }
+    sp.deinit()
+    mp.deinit()
+    quiet.deinit()
+    Ok(facts)
+}
+
+fn flag_of(f: project.Flag) ?bool {
+    match f {
+        project.Flag.Yes => Some(true),
+        project.Flag.No => Some(false),
+        project.Flag.Unset => None,
+    }
+}
+
+// port-partial: driver.Options.target (8x in progress)
+/// The resolved build target (the default one -- host triple or `target`,
+/// generic CPU -- when none was given); None for a bad name (sema's D002).
+pub fn target_of(opts: &Options, ds: &mut Diagnostics) Abort!?targets.TargetInfo {
+    var err = List(u8).init(ds.alloc())
+    errdefer err.deinit()
+    let r = targets.resolve_target(
+        ds.pool_mut(),
+        opts.target ?? "",
+        opts.cpu ?? "",
+        opts.target_features ?? "",
+        &mut err,
+    )
+    err.deinit()
+    r
+}
+
+/// What `settle_static` decided for a compile (`compile_file` puts it
+/// into its options): `static_arch` is the architecture whose static triple
+/// becomes the target (NO_ARCH: the target is unchanged).
+pub const Settled = struct {
+    pub static: ?bool,
+    pub pie: ?bool,
+    pub llvm_libc_text: ?Text,
+    pub openssl_text: ?Text,
+    pub c_malloc: project.CMalloc,
+    pub static_arch: u8,
+}
+
+// port-partial: driver.settle_static (8x in progress: returns what it settles, see `Settled`)
+/// `settle_target`, then `--c-malloc` (D-508): Scudo or Charmi (the flag,
+/// else `[build] c-malloc`, else Scudo); Charmi in a dynamic build is
+/// D014, and so is `--leak-check=all` without it (D-512).  None after an
+/// error.
+pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics) Abort!?Settled {
+    var st = settle_target(env, path, opts, ds)? ?? return Ok(None)
+    var facts = NO_FACTS
+    let unset_leak = match opts.leak_check { project.LeakCheck.Unset => true, _ => false }
+    let unset_malloc = match opts.c_malloc { project.CMalloc.Unset => true, _ => false }
+    if unset_malloc or unset_leak { facts = manifest_for(env, path, ds)? }
+    st.c_malloc = opts.c_malloc
+    if unset_malloc { st.c_malloc = facts.c_malloc }
+    match st.c_malloc { project.CMalloc.Unset => { st.c_malloc = project.CMalloc.Scudo }, _ => {} }
+    let charmi = match st.c_malloc { project.CMalloc.Charmi => true, _ => false }
+    if charmi and not (st.static ?? false) {
+        let msg = ds.text(
+            "the Charmi allocator for C code (`--c-malloc=charmi`) needs a static build",
+        )?
+        let id = ds.error("D014", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(
+            "a dynamic executable's C code uses the platform's own `malloc` (glibc, libSystem): it serves the dynamic loader and every shared library too, and is not replaced",
+        )?
+        ds.add_note(id, n)?
+        let h = ds.text("build with `--static`, or drop `--c-malloc=charmi` (decisions D-508)")?
+        ds.set_help(id, h)
+        return Ok(None)
+    }
+    var leak = opts.leak_check
+    if unset_leak { leak = facts.leak_check }
+    let all = match leak { project.LeakCheck.All => true, _ => false }
+    if all and not charmi {
+        let msg = ds.text("`--leak-check=all` needs `--c-malloc=charmi`")?
+        let id = ds.error("D014", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(
+            "it also checks the blocks of the allocator `--c-malloc=charmi` gives C code; C's own `malloc` (Scudo, glibc) keeps no count",
+        )?
+        ds.add_note(id, n)?
+        let h = ds.text(
+            "build with `--static --c-malloc=charmi`, or use `--leak-check` (decisions D-512)",
+        )?
+        ds.set_help(id, h)
+        return Ok(None)
+    }
+    Ok(Some(st))
+}
+
+// port-partial: driver.settle_target (8x in progress: returns what it settles, see `Settled`)
+/// Decides whether this is a static build (D-447): `--static` /
+/// `--no-static`, else `[build] static`, else whether `--target` names the
+/// `-llvm` environment; a static build's target becomes the static triple.
+/// D012 (None) for a target without static executables.
+pub fn settle_target(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics) Abort!?Settled {
+    var st = Settled {
+        static: opts.static,
+        pie: opts.pie,
+        llvm_libc_text: opts.llvm_libc_text,
+        openssl_text: opts.openssl_text,
+        c_malloc: opts.c_malloc,
+        static_arch: targets.NO_ARCH,
+    }
+    var facts = NO_FACTS
+    if opts.static.is_none() or
+        opts.llvm_libc.is_none() or
+        opts.openssl.is_none() or
+        opts.pie.is_none() {
+        facts = manifest_for(env, path, ds)?
+    }
+    if st.pie.is_none() { st.pie = flag_of(facts.pie) }
+    if st.pie.is_none() { st.pie = Some(true) }
+    var want = opts.static
+    if want.is_none() { want = flag_of(facts.static) }
+    if opts.llvm_libc.is_none() and st.llvm_libc_text.is_none() {
+        st.llvm_libc_text = facts.llvm_libc
+    }
+    if opts.openssl.is_none() and st.openssl_text.is_none() { st.openssl_text = facts.openssl }
+    let ti = match target_of(opts, ds)? { Some(t) => t, None => return Ok(Some(st)) }  // sema reports it
+    let w = want ?? ti.static
+    if not w and not ti.static { return Ok(Some(st)) }
+    var tri = List(u8).init(ds.alloc())
+    errdefer tri.deinit()
+    put(&mut tri, ds.get_text(ti.triple))?
+    let t = targets.parse_triple(tri.as_slice())
+    let has_static = t.arch != targets.NO_ARCH and t.os == targets.LINUX
+    if ti.static and has_static {
+        st.static = Some(true)
+        tri.deinit()
+        return Ok(Some(st))
+    }
+    if not has_static {
+        let os_name: []u8 = if t.os == targets.MACOS {
+            "macos"
+        } else if t.os == targets.WINDOWS {
+            "windows"
+        } else {
+            "this target"
+        }
+        let m = ds.mark()
+        ds.push("static executables are not available for the target `")?
+        ds.push(tri.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        tri.deinit()
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let m2 = ds.mark()
+        ds.push("`--static` links LLVM-libc, which exists for x86-64 and AArch64 Linux; ")?
+        ds.push(os_name)?
+        ds.push(" has no static executables (decisions D-447)")?
+        let n = ds.since(m2)
+        ds.add_note(id, n)?
+        return Ok(None)
+    }
+    tri.deinit()
+    st.static = Some(true)
+    st.static_arch = t.arch
+    Ok(Some(st))
+}
+
+// port-partial: driver.uses_c_malloc (8x in progress)
+/// A static build with `--c-malloc=charmi` (D-510): the program defines
+/// C's malloc family (std.heap.cexport).
+pub fn uses_c_malloc(opts: &Options) bool {
+    match opts.c_malloc {
+        project.CMalloc.Charmi => opts.static ?? false,
+        _ => false,
+    }
+}
+
+// port-partial: driver.static_libc (8x in progress: kept in `Result`, not `opts`)
+/// The LLVM-libc directory of a static build (empty after D012), asked once
+/// per compile so D012 is reported once.
+pub fn static_libc(env: &Env, res: &mut Result, opts: &Options, ds: &mut Diagnostics) Abort!Text {
+    match res.libc_dir {
+        Some(t) => return Ok(t),
+        None => {},
+    }
+    let t = find_static_libc(env, opts, ds)?
+    res.libc_dir = Some(t)
+    Ok(t)
+}
+
+// An optional directory of the options: the flag, else the manifest's.
+fn opt_dir(ds: &Diagnostics, given: ?[]u8, t: ?Text, out: &mut List(u8)) Abort!void {
+    match given {
+        Some(g) => return put(out, g),
+        None => {},
+    }
+    match t {
+        Some(x) => put(out, ds.get_text(x)),
+        None => Ok({}),
+    }
+}
+
+// port-partial: driver.find_static_libc (8x in progress)
+fn find_static_libc(env: &Env, opts: &Options, ds: &mut Diagnostics) Abort!Text {
+    let ti = target_of(opts, ds)? ?? return Ok(diagnostics.EMPTY)
+    let arch = arch_text(ti.arch)
+    var tri = List(u8).init(ds.alloc())
+    errdefer tri.deinit()
+    put(&mut tri, ds.get_text(ti.triple))?
+    var given = List(u8).init(ds.alloc())
+    errdefer given.deinit()
+    opt_dir(ds, opts.llvm_libc, opts.llvm_libc_text, &mut given)?
+    var libc = List(u8).init(ds.alloc())
+    errdefer libc.deinit()
+    var why = List(u8).init(ds.alloc())
+    errdefer why.deinit()
+    let found = oom_b(staticlink.find_libc(env, arch, given.as_slice(), &mut libc, &mut why))?
+    given.deinit()
+    if not found or libc.len() == 0 {
+        let m = ds.mark()
+        ds.push("no LLVM-libc for `")?
+        ds.push(tri.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(why.as_slice())?
+        ds.add_note(id, n)?
+        var root = List(u8).init(ds.alloc())
+        errdefer root.deinit()
+        oom(staticlink.cache_root(env, &mut root))?
+        let m2 = ds.mark()
+        ds.push(
+            "build it once with `uv run python tools/llvm_libc_build.py` (about two minutes; it fills ",
+        )?
+        ds.push(root.as_slice())?
+        ds.push("), or name a directory with `--llvm-libc DIR`, `[build] llvm-libc` or `$")?
+        ds.push(staticlink.LIBC_ENV)?
+        ds.push("` (decisions D-448)")?
+        let h = ds.since(m2)
+        ds.set_help(id, h)
+        root.deinit()
+        why.deinit()
+        libc.deinit()
+        tri.deinit()
+        return Ok(diagnostics.EMPTY)
+    }
+    why.clear()
+    oom(staticlink.check_archives(env, libc.as_slice(), arch, &mut why))?
+    if why.len() > 0 {
+        let m = ds.mark()
+        ds.push("the LLVM-libc in `")?
+        ds.push(libc.as_slice())?
+        ds.push("` cannot be used")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(why.as_slice())?
+        ds.add_note(id, n)?
+        let h = ds.text(
+            "rebuild it with `uv run python tools/llvm_libc_build.py` (decisions D-448, D-455)",
+        )?
+        ds.set_help(id, h)
+        why.deinit()
+        libc.deinit()
+        tri.deinit()
+        return Ok(diagnostics.EMPTY)
+    }
+    let t = ds.text(libc.as_slice())?
+    why.deinit()
+    libc.deinit()
+    tri.deinit()
+    Ok(t)
+}
+
+// port-partial: driver.static_openssl (8x in progress)
+/// The OpenSSL directory of a static build into `out` (nothing when the
+/// program links no `crypto`); false after D012 (D-459).
+pub fn static_openssl(
+    env: &Env,
+    opts: &Options,
+    libc: []u8,
+    libs: []u8,
+    link_args: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let wanted = cheaders.word_in(libs, "crypto") or cheaders.word_in(link_args, "-lcrypto")
+    if not wanted { return Ok(true) }
+    let ti = target_of(opts, ds)? ?? return Ok(true)
+    let arch = arch_text(ti.arch)
+    var tri = List(u8).init(ds.alloc())
+    errdefer tri.deinit()
+    put(&mut tri, ds.get_text(ti.triple))?
+    var given = List(u8).init(ds.alloc())
+    errdefer given.deinit()
+    opt_dir(ds, opts.openssl, opts.openssl_text, &mut given)?
+    var why = List(u8).init(ds.alloc())
+    errdefer why.deinit()
+    let found = oom_b(staticlink.find_openssl(env, arch, libc, given.as_slice(), out, &mut why))?
+    given.deinit()
+    if not found or out.len() == 0 {
+        let m = ds.mark()
+        ds.push("no OpenSSL for `")?
+        ds.push(tri.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(why.as_slice())?
+        ds.add_note(id, n)?
+        let n2 = ds.text(
+            "`std.crypto` (and a `@link(\"crypto\")`) links libcrypto.a, which is built against the LLVM-libc in use",
+        )?
+        ds.add_note(id, n2)?
+        var root = List(u8).init(ds.alloc())
+        errdefer root.deinit()
+        oom(staticlink.cache_root(env, &mut root))?
+        let m2 = ds.mark()
+        ds.push(
+            "build it once with `uv run python tools/openssl_build.py` (about a minute; it fills ",
+        )?
+        ds.push(root.as_slice())?
+        ds.push("), or name a directory with `--openssl DIR`, `[build] openssl` or `$")?
+        ds.push(staticlink.OPENSSL_ENV)?
+        ds.push("` (decisions D-459)")?
+        let h = ds.since(m2)
+        ds.set_help(id, h)
+        root.deinit()
+        why.deinit()
+        tri.deinit()
+        out.clear()
+        return Ok(false)
+    }
+    why.clear()
+    oom(staticlink.check_openssl_archive(env, out.as_slice(), arch, &mut why))?
+    if why.len() > 0 {
+        let m = ds.mark()
+        ds.push("the OpenSSL in `")?
+        ds.push(out.as_slice())?
+        ds.push("` cannot be used for `")?
+        ds.push(tri.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(why.as_slice())?
+        ds.add_note(id, n)?
+        let m2 = ds.mark()
+        ds.push("rebuild it with `uv run python tools/openssl_build.py --arch ")?
+        ds.push(arch)?
+        ds.push("`, or name the entry of this architecture (decisions D-460)")?
+        let h = ds.since(m2)
+        ds.set_help(id, h)
+        why.deinit()
+        tri.deinit()
+        out.clear()
+        return Ok(false)
+    }
+    why.deinit()
+    tri.deinit()
+    Ok(true)
+}
+
+// port-partial: driver.unused_crypto (8x in progress)
+/// True when the static link needs nothing from libcrypto although
+/// `crypto` is in the libraries: every symbol is LLVM-libc's (D-460).  A
+/// `-lcrypto` link argument is always linked.
+pub fn unused_crypto(
+    env: &Env,
+    object: []u8,
+    libc: []u8,
+    arch: []u8,
+    libs: []u8,
+    link_args: []u8,
+) Abort!bool {
+    if not cheaders.word_in(libs, "crypto") or cheaders.word_in(link_args, "-lcrypto") {
+        return Ok(false)
+    }
+    var rest = List(u8).init(heap.page())
+    errdefer rest.deinit()
+    without_word(libs, "crypto", &mut rest)?
+    var missing = List(u8).init(heap.page())
+    errdefer missing.deinit()
+    oom(
+        staticlink.missing_symbols(
+            env,
+            object,
+            libc,
+            arch,
+            link_args,
+            rest.as_slice(),
+            "",
+            &mut missing,
+        ),
+    )?
+    let none = missing.len() == 0
+    missing.deinit()
+    rest.deinit()
+    Ok(none)
+}
+
+// The NUL words of `words` but `w`.
+fn without_word(words: []u8, w: []u8, out: &mut List(u8)) Abort!void {
+    var k: usize = 0
+    while k < cheaders.word_count(words) {
+        let x = cheaders.word_at(words, k)
+        k = k +% 1
+        if not mem.eql(u8, x, w) { word(out, x)? }
+    }
+    Ok({})
+}
+
+// port-partial: driver.refused_static_libs (8x in progress)
+/// D012 for each `@link` library a static build cannot link (`dl`,
+/// `ssl`); false when there was one.
+pub fn refused_static_libs(libs: []u8, ds: &mut Diagnostics) Abort!bool {
+    var flags = List(u8).init(ds.alloc())
+    errdefer flags.deinit()
+    var refused = List(u8).init(ds.alloc())
+    errdefer refused.deinit()
+    oom(staticlink.link_flags(libs, &mut flags, &mut refused))?
+    let r = refused.as_slice()
+    let n = cheaders.word_count(r)
+    var k: usize = 0
+    while k +% 1 < n {
+        let lib = cheaders.word_at(r, k)
+        let why = cheaders.word_at(r, k +% 1)
+        k = k +% 2
+        let m = ds.mark()
+        ds.push("`@link(\"")?
+        ds.push(lib)?
+        ds.push("\")` is not available in static builds")?
+        let msg = ds.since(m)
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let nt = ds.text(why)?
+        ds.add_note(id, nt)?
+        let h = ds.text("build without `--static` to link it (decisions D-450, D-459)")?
+        ds.set_help(id, h)
+    }
+    flags.deinit()
+    refused.deinit()
+    Ok(n == 0)
+}
+
+// port-partial: driver.check_static_symbols (8x in progress)
+/// D012 for every function the static link would leave undefined (D-450),
+/// at the declaring `extern` when the program's object needs the name.
+pub fn check_static_symbols(
+    env: &Env,
+    res: &Result,
+    arch: []u8,
+    libc: []u8,
+    libs: []u8,
+    link_args: []u8,
+    openssl: []u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let object = res.object.as_slice()
+    var missing = List(u8).init(ds.alloc())
+    errdefer missing.deinit()
+    oom(
+        staticlink.missing_symbols(env, object, libc, arch, link_args, libs, openssl, &mut missing),
+    )?
+    if missing.len() == 0 {
+        missing.deinit()
+        return Ok(true)
+    }
+    var defined = staticlink.Syms.init()
+    errdefer defined.deinit()
+    var own_needs = staticlink.Syms.init()
+    errdefer own_needs.deinit()
+    oom(staticlink.elf_symbols(object, &mut defined, &mut own_needs))?
+    oom(own_needs.finish())?
+    var crypto = staticlink.Syms.init()
+    errdefer crypto.deinit()
+    var crypto_read = false
+    let ms = missing.as_slice()
+    var k: usize = 0
+    while k < cheaders.word_count(ms) {
+        let name = cheaders.word_at(ms, k)
+        k = k +% 1
+        let needed = own_needs.contains(name)
+        let span: ?Span = if needed { extern_span(res, name) } else { None }
+        var help = List(u8).init(ds.alloc())
+        errdefer help.deinit()
+        match staticlink.replacement(name) {
+            Some(h) => put(&mut help, h)?,
+            None => {},
+        }
+        if help.len() == 0 and openssl.len == 0 and needed {
+            if not crypto_read {
+                libcrypto_names(env, arch, libc, &mut crypto)?
+                crypto_read = true
+            }
+            if crypto.contains(name) {
+                put(&mut help, "`")?
+                put(&mut help, name)?
+                put(
+                    &mut help,
+                    "` is a libcrypto function: put its `extern` in an `@link(\"crypto\")` block, or call `std.crypto` (decisions D-460)",
+                )?
+            }
+        }
+        if help.len() == 0 and mem.starts_with(u8, name, "__") {
+            put(&mut help, "neither LLVM-libc nor compiler-rt's builtins define `")?
+            put(&mut help, name)?
+            put(&mut help, "`; build without `--static`")?
+        } else if help.len() == 0 {
+            put(
+                &mut help,
+                if openssl.len > 0 { "LLVM-libc and libcrypto do" } else { "LLVM-libc does" },
+            )?
+            put(&mut help, " not define `")?
+            put(&mut help, name)?
+            put(&mut help, "`; call `std` instead, or build without `--static`")?
+        }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(name)?
+        ds.push("` is not available in static builds")?
+        let msg = ds.since(m)
+        let label = match span {
+            Some(_) => ds.text(
+                if openssl.len > 0 {
+                    "not defined by LLVM-libc or libcrypto"
+                } else {
+                    "not defined by LLVM-libc"
+                },
+            )?,
+            None => diagnostics.EMPTY,
+        }
+        let id = ds.error("D012", msg, span, label)?
+        let ht = ds.text(help.as_slice())?
+        help.deinit()
+        ds.set_help(id, ht)
+        if span.is_none() {
+            let n = ds.text(
+                if needed {
+                    "the program's object refers to it"
+                } else {
+                    "an object or archive of the link arguments refers to it"
+                },
+            )?
+            ds.add_note(id, n)?
+        }
+    }
+    crypto.deinit()
+    defined.deinit()
+    own_needs.deinit()
+    missing.deinit()
+    Ok(false)
+}
+
+// The declaring span of the `extern "c"` function `name` (the first one).
+fn extern_span(res: &Result, name: []u8) ?Span {
+    let p = match &res.cprog { Some(p) => p, None => return None }
+    for eid in res.cir.u32_list(p.externs) {
+        match res.cir.extern_fn(eid) {
+            Some(e) => if res.cir.eq(e.name, name) { return e.span },
+            None => {},
+        }
+    }
+    None
+}
+
+// port-partial: driver.check_c_malloc_family (8x in progress)
+/// `--c-malloc=charmi` (D-511): the program's object defines every
+/// malloc-family function of LLVM-libc's Scudo member, else D002.
+pub fn check_c_malloc_family(env: &Env, object: []u8, libc: []u8, ds: &mut Diagnostics) Abort!bool {
+    var missing = List(u8).init(ds.alloc())
+    errdefer missing.deinit()
+    oom(staticlink.c_malloc_missing(env, object, libc, &mut missing))?
+    let ms = missing.as_slice()
+    let n = cheaders.word_count(ms)
+    if n == 0 {
+        missing.deinit()
+        return Ok(true)
+    }
+    let m = ds.mark()
+    ds.push("`--c-malloc=charmi` does not define ")?
+    var k: usize = 0
+    while k < n {
+        if k > 0 { ds.push(", ")? }
+        ds.push("`")?
+        ds.push(cheaders.word_at(ms, k))?
+        ds.push("`")?
+        k = k +% 1
+    }
+    ds.push(" of LLVM-libc's malloc family")?
+    let msg = ds.since(m)
+    missing.deinit()
+    let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push(libc)?
+    ds.push(if mem.ends_with(u8, libc, "/") { "" } else { "/" })?
+    ds.push("lib/libc.a`'s `")?
+    ds.push(staticlink.MALLOC_MEMBER)?
+    ds.push(
+        "` (Scudo) defines it: the link would mix Scudo's blocks with Charmi's (decisions D-511)",
+    )?
+    let nt = ds.since(m2)
+    ds.add_note(id, nt)?
+    let h = ds.text(
+        "this LLVM-libc is newer than std.heap.cexport: add the function there, or build with `--c-malloc=scudo`",
+    )?
+    ds.set_help(id, h)
+    Ok(false)
+}
+
+// port-partial: driver.libcrypto_names (8x in progress)
+/// What the OpenSSL entry for `libc` defines (nothing when there is none).
+pub fn libcrypto_names(env: &Env, arch: []u8, libc: []u8, out: &mut staticlink.Syms) Abort!void {
+    var ossl = List(u8).init(heap.page())
+    errdefer ossl.deinit()
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    let found = oom_b(staticlink.find_openssl(env, arch, libc, "", &mut ossl, &mut why))?
+    why.deinit()
+    if not found or ossl.len() == 0 {
+        ossl.clear()
+        var entries = List(u8).init(heap.page())
+        errdefer entries.deinit()
+        oom(staticlink.openssl_entries(env, arch, &mut entries))?
+        if cheaders.word_count(entries.as_slice()) == 0 {
+            entries.deinit()
+            ossl.deinit()
+            return Ok({})
+        }
+        put(&mut ossl, cheaders.word_at(entries.as_slice(), 0))?
+        entries.deinit()
+    }
+    put(&mut ossl, "/lib/libcrypto.a")?
+    oom(staticlink.archive_index(env, ossl.as_slice(), out))?
+    oom(out.finish())?
+    ossl.deinit()
+    Ok({})
+}
+
+// port-partial: driver.link_args_of (8x in progress)
+/// `[build] link_args` of the program's charmi.toml and its dependencies',
+/// then the `--link-arg` flags (D-337, D-424), as NUL words.
+pub fn link_args_of(res: &Result, opts: &Options, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+    package_link_args_of(res, ds, out)?
+    for a in opts.link_args { word(out, a)? }
+    Ok({})
+}
+
+// port-partial: driver.package_link_args_of (8x in progress: no cached build, D-625)
+/// The link arguments charmi.toml files give: the root's, then the
+/// dependencies' (a self-contained `-L` / `-l` / `-Wl,` flag once).
+pub fn package_link_args_of(res: &Result, ds: &Diagnostics, out: &mut List(u8)) Abort!void {
+    let sp = match &res.search { Some(s) => s, None => return Ok({}) }
+    match manifest_of(sp) {
+        Some(m) => manifest_link_args(ds, m, out)?,
+        None => {},
+    }
+    // TEMP(8x): project.SearchPath.dependency_link_args (8f).
+    var deps_args = List(u8).init(heap.page())
+    errdefer deps_args.deinit()
+    for k in sp.deps.as_slice() {
+        let p = sp.pkg_info(k) ?? continue
+        let mi = p.manifest ?? continue
+        let m = sp.manifests.get(mi as usize) ?? continue
+        for t in m.link_args.as_slice() {
+            let a = ds.get_text(t)
+            let flag = mem.starts_with(u8, a, "-L") or
+                mem.starts_with(u8, a, "-l") or
+                mem.starts_with(u8, a, "-Wl,")
+            if flag and cheaders.word_in(deps_args.as_slice(), a) { continue }
+            word(&mut deps_args, a)?
+        }
+    }
+    put(out, deps_args.as_slice())?
+    deps_args.deinit()
+    Ok({})
+}
+
+// port-partial: driver.manifest_link_args (8x in progress)
+/// `[build] link_args` of manifest `m` as NUL words.
+pub fn manifest_link_args(ds: &Diagnostics, m: &project.Manifest, out: &mut List(u8)) Abort!void {
+    for t in m.link_args.as_slice() { word(out, ds.get_text(t))? }
+    Ok({})
+}
+
+// port-partial: driver.manifest_of (8x in progress)
+/// The package's manifest of the search path, if any.
+pub fn manifest_of(sp: &SearchPath) ?&project.Manifest { sp.the_manifest() }
+
+// port-partial: driver.module_graph_of (8x in progress: `Result.resolved` says whether the graph exists)
+// port-partial: driver.check_std_target (8x in progress)
+/// D005 (D-383): `std.sys` is in the module graph and the `--target` (or
+/// host) triple is not one of the supported (arch, OS) pairs; a `-musl`
+/// target is D005 without std too (D-447, D-455).
+pub fn check_std_target(res: &Result, triple: ?[]u8, ds: &mut Diagnostics) Abort!void {
+    if not res.resolved { return Ok({}) }
+    var found = false
+    for ms in res.scope.mods.as_slice() {
+        if mem.eql(u8, ds.get_text(ms.display_name), "std.sys") { found = true }
+    }
+    let tg = triple ?? ""
+    if not found {
+        if tg.len > 0 and mem.eql(u8, targets.triple_env(tg, targets.parse_triple(tg)), "musl") {
+            let m = ds.mark()
+            ds.push("the target `")?
+            ds.push(tg)?
+            ds.push("` is not supported")?
+            let msg = ds.since(m)
+            let id = ds.error("D005", msg, None, diagnostics.EMPTY)?
+            let m2 = ds.mark()
+            ds.push("charmi0's targets are ")?
+            push_triples(ds)?
+            let n = ds.since(m2)
+            ds.add_note(id, n)?
+            let h = ds.text(
+                "use `--static` for a static executable (it links LLVM-libc; there is no musl target, decisions D-447)",
+            )?
+            ds.set_help(id, h)
+        }
+        return Ok({})
+    }
+    var t = tg
+    if t.len == 0 {
+        if targets.os_of_triple(targets.host_triple_guess()) == targets.LINUX { return Ok({}) }  // LLVM's host triple is a Linux one (D-285)
+        t = targets.host_triple_guess()
+    }
+    if targets.target_supported(t) { return Ok({}) }
+    let musl = mem.eql(u8, targets.triple_env(t, targets.parse_triple(t)), "musl")
+    let m = ds.mark()
+    ds.push("the standard library does not support the target `")?
+    ds.push(t)?
+    ds.push("`")?
+    let msg = ds.since(m)
+    let id = ds.error("D005", msg, None, diagnostics.EMPTY)?
+    let m2 = ds.mark()
+    ds.push("std's operating-system layer (std.sys) supports ")?
+    push_triples(ds)?
+    ds.push("; Windows and x86-64 macOS are not supported in v1 (decisions D-383)")?
+    let n = ds.since(m2)
+    ds.add_note(id, n)?
+    if musl {
+        let h = ds.text(
+            "use `--static` for a static executable (it links LLVM-libc; there is no musl target, decisions D-447)",
+        )?
+        ds.set_help(id, h)
+    }
+    Ok({})
+}
+
+fn push_triples(ds: &mut Diagnostics) Abort!void {
+    var first = true
+    for x in &targets.SUPPORTED_TRIPLES {
+        if not first { ds.push(", ")? }
+        first = false
+        ds.push("`")?
+        ds.push(x)?
+        ds.push("`")?
+    }
+    Ok({})
+}
+
 // port-partial: driver.c_fact_for (8x: eager, no D013 yet; static builds use no libc dir)
 // The C facts codegen's options carry (D-457, D-458): from the link's C
 // compiler's headers; the unresolved values when a probe fails.
 // TEMP(8x): charmi0 asks lazily and reports D013 for a fact the program uses.
-fn c_facts(env: &Env, c: &mut Cir, triple: []u8, cg: &mut codegen.Options) Abort!void {
+fn c_facts(env: &Env, c: &mut Cir, triple: []u8, libc: []u8, cg: &mut codegen.Options) Abort!void {
     var words = List([]u8).init(heap.page())
     errdefer words.deinit()
     linker_command(env, &mut words)?
@@ -1295,14 +2679,14 @@ fn c_facts(env: &Env, c: &mut Cir, triple: []u8, cg: &mut codegen.Options) Abort
     var why = List(u8).init(heap.page())
     errdefer why.deinit()
     let cmd = cc.as_slice()
-    if oom_b(cheaders.errno_function(env, triple, cmd, "", "", &mut name, &mut why))? {
+    if oom_b(cheaders.errno_function(env, triple, cmd, libc, "", &mut name, &mut why))? {
         cg.errno_name = c.add_text(name.as_slice())?
     } else {
         cg.errno_name = c.add_text("charmi.errno.unresolved")?
     }
     name.clear()
     why.clear()
-    if oom_b(cheaders.spawn_chdir_function(env, triple, cmd, "", "", &mut name, &mut why))? {
+    if oom_b(cheaders.spawn_chdir_function(env, triple, cmd, libc, "", &mut name, &mut why))? {
         cg.spawn_chdir = c.add_text(name.as_slice())?
     } else {
         cg.spawn_chdir = c.add_text("charmi.spawn_chdir.unresolved")?
@@ -1310,7 +2694,7 @@ fn c_facts(env: &Env, c: &mut Cir, triple: []u8, cg: &mut codegen.Options) Abort
     var vals = List(u64).init(heap.page())
     errdefer vals.deinit()
     why.clear()
-    if oom_b(cheaders.c_layout(env, triple, cmd, "", "", &mut vals, &mut why))? {
+    if oom_b(cheaders.c_layout(env, triple, cmd, libc, "", &mut vals, &mut why))? {
         var k: usize = 0
         while k < 6 {
             let v = *(vals.get(k) ?? break)
@@ -1320,7 +2704,7 @@ fn c_facts(env: &Env, c: &mut Cir, triple: []u8, cg: &mut codegen.Options) Abort
     }
     vals.clear()
     why.clear()
-    if oom_b(cheaders.malloc_facts(env, triple, cmd, "", "", &mut vals, &mut why))? {
+    if oom_b(cheaders.malloc_facts(env, triple, cmd, libc, "", &mut vals, &mut why))? {
         cg.free_sized = match vals.get(1) { Some(v) => *v != 0, None => false }
     }
     vals.deinit()
@@ -1377,7 +2761,15 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         free_sized: false,
         c_layout: [0i64] ** 6,
     }
-    c_facts(env, &mut res.cir, triple.as_slice(), &mut cg)?
+    // A static build's facts come from its LLVM-libc's headers (D-457).
+    var libc = List(u8).init(alloc)
+    errdefer libc.deinit()
+    if ti.static {
+        let lt = static_libc(env, res, opts, ds)?
+        put(&mut libc, ds.get_text(lt))?
+    }
+    c_facts(env, &mut res.cir, triple.as_slice(), libc.as_slice(), &mut cg)?
+    libc.deinit()
     // TEMP(8x): sema keeps no comptime Values for codegen yet (static images).
     var vs = value.Values.init(alloc)
     var missing = List(u8).init(alloc)
@@ -1417,6 +2809,11 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         },
     }
     missing.deinit()
+    res.needs_libm = needs_libm(res.ir.as_slice())
+    var libs = List(u8).init(alloc)
+    errdefer libs.deinit()
+    for t in res.cir.name_list(p.link_libs) { word(&mut libs, res.cir.bytes(t))? }
+    mem.replace(List(u8), &mut res.libs, libs).deinit()
     match opts.emit_llvm_raw_path {
         Some(rp) => match env.fs().write_file(rp, res.ir.as_slice()) {
             Ok(_) => {},
@@ -1463,8 +2860,13 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
     mem.replace(List(u8), &mut res.object, object).deinit()
     mem.replace(List(u8), &mut res.ir_out, ir).deinit()
     stack.frames_free(mem.replace(stack.Frames, &mut res.frames, frames))
+    // TEMP(8w): LLVM's leftover stderr text is not printed yet.
     leftover.deinit()
     err_text.deinit()
+    match opts.emit_llvm_path {
+        Some(lp) => return write_object(env, res.ir_out.as_slice(), lp, ds),
+        None => {},
+    }
     Ok(true)
 }
 
@@ -1473,12 +2875,8 @@ fn add(l: &mut List(u8), a: []u8, b: []u8) Abort!bool {
     match l.extend_from_slice(b) { Ok(_) => Ok(true), Err(_) => Err(Abort.Internal) }
 }
 
-// `--emit-llvm PATH` and `--emit-obj PATH` once code was generated.
+// `--emit-obj PATH` once code was generated (D-338).
 fn stage_object(env: &Env, opts: &Options, res: &Result, ds: &mut Diagnostics) Abort!bool {
-    match opts.emit_llvm_path {
-        Some(p) => if not write_object(env, res.ir_out.as_slice(), p, ds)? { return Ok(false) },
-        None => {},
-    }
     match opts.emit_obj_path {
         Some(p) => return write_object(env, res.object.as_slice(), p, ds),
         None => {},
@@ -1601,6 +2999,16 @@ pub fn linker_command(env: &Env, out: &mut List([]u8)) Abort!void {
     Ok({})
 }
 
+/// `linker_command` as NUL words.
+pub fn linker_words(env: &Env, out: &mut List(u8)) Abort!void {
+    var cc = List([]u8).init(heap.page())
+    errdefer cc.deinit()
+    linker_command(env, &mut cc)?
+    for w in cc.as_slice() { oom(cheaders.add_word(out, w))? }
+    cc.deinit()
+    Ok({})
+}
+
 /// `shutil.which(name) is not None` for a bare name: an executable regular
 /// file in a `$PATH` directory.
 pub fn which(env: &Env, name: []u8) bool {
@@ -1631,45 +3039,14 @@ fn which_in(env: &Env, path: []u8, name: []u8, cand: &mut List(u8)) bool {
     false
 }
 
-/// `shlex.quote(s)` appended to the diagnostics pool.
-fn push_quoted(ds: &mut Diagnostics, s: []u8) Abort!void {
-    var safe = s.len > 0
-    for b in s {
-        let ok = (b >= 97 and b <= 122) or
-            (b >= 65 and b <= 90) or
-            (b >= 48 and b <= 57) or
-            b == 95 or
-            b == 64 or
-            b == 37 or
-            b == 43 or
-            b == 61 or
-            b == 58 or
-            b == 44 or
-            b == 46 or
-            b == 47 or
-            b == 45
-        if not ok { safe = false }
-    }
-    if safe { return ds.push(s) }
-    ds.push("'")?
-    for b in s {
-        if b == 39 { ds.push("'\"'\"'")? } else { ds.push_byte(b)? }
-    }
-    ds.push("'")
-}
-
-// The note `command: ` + `shlex.join(cmd)`.
-fn command_note(ds: &mut Diagnostics, id: u32, cmd: &List([]u8)) Abort!void {
-    let m = ds.mark()
-    ds.push("command: ")?
-    var k: usize = 0
-    while k < cmd.len() {
-        let w = *(cmd.get(k) ?? break)
-        if k > 0 { ds.push(" ")? }
-        push_quoted(ds, w)?
-        k += 1
-    }
-    let t = ds.since(m)
+// The note `command: ` + `shlex.join(cmd)` (`cmd` NUL words).
+fn command_note(ds: &mut Diagnostics, id: u32, cmd: []u8) Abort!void {
+    var j = List(u8).init(ds.alloc())
+    errdefer j.deinit()
+    put(&mut j, "command: ")?
+    oom(cheaders.shlex_join(&mut j, cmd))?
+    let t = ds.text(j.as_slice())?
+    j.deinit()
     ds.add_note(id, t)
 }
 
@@ -1707,16 +3084,23 @@ fn push_dec(out: &mut List(u8), n: u64) mem.AllocError!void {
     out.extend_from_slice(s.slice(k, 20) ?? "")
 }
 
-// port-partial: driver.link (static links, macOS OpenSSL, the crypto help: 8x later)
-/// Links `object` into the executable `output`; false after D002.
+// port-partial: driver.link (8x in progress)
+/// Links `object` into the executable `output`: the object, then
+/// `link_args` (NUL words: `[build] link_args`, `--link-arg`; D-337), then
+/// `-l` for each `@link` library (`libs`, NUL words).  D002 on failure,
+/// with the linker's output in a note.  A non-empty `libc_dir` makes it a
+/// static link against that LLVM-libc (D-448); `pie` false (`--no-pie`,
+/// D-503) links a non-PIE executable.
 pub fn link(
     env: &Env,
     object: []u8,
     output: []u8,
     libs: []u8,
     triple: ?[]u8,
-    link_args: [][]u8,
-    libm: bool,
+    link_args: []u8,
+    libc_dir: []u8,
+    openssl_dir: []u8,
+    pie: bool,
     ds: &mut Diagnostics,
 ) Abort!bool {
     if is_dir(env, output) {
@@ -1732,51 +3116,49 @@ pub fn link(
         ds.add_note(id, note)?
         return Ok(false)
     }
+    var outp = List(u8).init(ds.alloc())
+    errdefer outp.deinit()
+    // Never an option of the linker.
+    if mem.starts_with(u8, output, "-") { put(&mut outp, "./")? }
+    put(&mut outp, output)?
     var tmp = List(u8).init(ds.alloc())
     errdefer tmp.deinit()
     if not make_temp_dir(env, "charmc-", &mut tmp) {
         tmp.deinit()
+        outp.deinit()
         let msg = ds.text("cannot create a temporary directory for linking")?
         let _ = ds.error("D002", msg, None, diagnostics.EMPTY)?
         return Ok(false)
     }
     var obj = List(u8).init(ds.alloc())
     errdefer obj.deinit()
-    var r = obj.extend_from_slice(tmp.as_slice())
-    if r.is_ok() { r = obj.extend_from_slice("/main.o") }
-    let ok: Abort!bool = if r.is_err() {
-        Err(Abort.Internal)
-    } else {
-        link_in(env, object, obj.as_slice(), output, libs, triple, link_args, libm, ds)
-    }
+    put(&mut obj, tmp.as_slice())?
+    put(&mut obj, "/main.o")?
+    var stub = List(u8).init(ds.alloc())
+    errdefer stub.deinit()
+    let ok = link_in(
+        env,
+        object,
+        obj.as_slice(),
+        outp.as_slice(),
+        libs,
+        triple,
+        link_args,
+        libc_dir,
+        openssl_dir,
+        pie,
+        tmp.as_slice(),
+        &mut stub,
+        ds,
+    )
     _ = env.fs().remove_file(obj.as_slice())
+    if stub.len() > 0 { _ = env.fs().remove_file(stub.as_slice()) }
     _ = env.fs().remove_dir(tmp.as_slice())
+    stub.deinit()
     obj.deinit()
     tmp.deinit()
+    outp.deinit()
     ok
-}
-
-fn link_in(
-    env: &Env,
-    object: []u8,
-    obj_path: []u8,
-    output: []u8,
-    libs: []u8,
-    triple: ?[]u8,
-    link_args: [][]u8,
-    libm: bool,
-    ds: &mut Diagnostics,
-) Abort!bool {
-    if not write_object(env, object, obj_path, ds)? { return Ok(false) }
-    var words = List(u8).init(ds.alloc())
-    errdefer words.deinit()
-    link_words(env, obj_path, output, libs, triple, link_args, libm, &mut words)?
-    var cmd = List([]u8).init(ds.alloc())
-    errdefer cmd.deinit()
-    let r = link_run(env, words.as_slice(), &mut cmd, ds)
-    cmd.deinit()
-    words.deinit()
-    r
 }
 
 fn push_word(cmd: &mut List([]u8), w: []u8) Abort!void {
@@ -1807,56 +3189,120 @@ pub fn split_words(buf: []u8, out: &mut List([]u8)) Abort!void {
     Ok({})
 }
 
-// The linker's argv (driver.link's order) as NUL-separated words.
-fn link_words(
+fn put(l: &mut List(u8), s: []u8) Abort!void {
+    match l.extend_from_slice(s) { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn link_in(
     env: &Env,
+    object: []u8,
     obj_path: []u8,
     output: []u8,
     libs: []u8,
     triple: ?[]u8,
-    link_args: [][]u8,
-    libm: bool,
-    words: &mut List(u8),
-) Abort!void {
-    var cc = List([]u8).init(heap.page())
+    link_args: []u8,
+    libc_dir: []u8,
+    openssl_dir: []u8,
+    pie: bool,
+    tmpdir: []u8,
+    stub: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not write_object(env, object, obj_path, ds)? { return Ok(false) }
+    var cc = List(u8).init(ds.alloc())
     errdefer cc.deinit()
-    linker_command(env, &mut cc)?
-    var k: usize = 0
-    while k < cc.len() {
-        let w = *(cc.get(k) ?? break)
-        word(words, w)?
-        k += 1
+    linker_words(env, &mut cc)?
+    if libc_dir.len > 0 {
+        let r = static_link(
+            env,
+            cc.as_slice(),
+            obj_path,
+            output,
+            libs,
+            triple,
+            ds,
+            link_args,
+            libc_dir,
+            openssl_dir,
+            pie,
+            tmpdir,
+            stub,
+        )
+        cc.deinit()
+        return r
     }
-    let cc0: []u8 = match cc.get(0) { Some(w) => *w, None => "cc" }
-    let clang = contains(basename(cc0), "clang")
+    var words = List(u8).init(ds.alloc())
+    errdefer words.deinit()
+    put(&mut words, cc.as_slice())?
+    let tg = triple ?? ""
+    if tg.len > 0 and contains(basename(cheaders.word_at(cc.as_slice(), 0)), "clang") {
+        word2(&mut words, "--target=", tg)?
+    }
+    let os = targets.os_of_triple(if tg.len > 0 { tg } else { targets.host_triple_guess() })
+    if tg.len > 0 and targets.os_of_triple(tg) == targets.MACOS {
+        // Every darwin build targets macOS 11 (D-383).
+        word2(&mut words, "-mmacosx-version-min=", targets.MACOS_MIN)?
+    }
     cc.deinit()
-    match triple {
-        Some(t) => if clang { word2(words, "--target=", t)? },
-        None => {},
+    word(&mut words, obj_path)?
+    word(&mut words, "-o")?
+    word(&mut words, output)?
+    word(&mut words, "-pthread")?  // the start-up runs `main` on a thread (D-132)
+    // Every symbol is bound at load on Linux (D-393).
+    if os != targets.MACOS {
+        word(&mut words, "-Wl,-z,now")?
+        if not pie { word(&mut words, "-no-pie")? }  // the toolchain's default is PIE (D-503)
     }
-    word(words, obj_path)?
-    word(words, "-o")?
-    if mem.starts_with(u8, output, "-") {
-        word2(words, "./", output)?
-    } else {
-        word(words, output)?
+    put(&mut words, link_args)?
+    let crypto = cheaders.word_in(libs, "crypto")
+    if crypto and os == targets.MACOS {
+        var d = List(u8).init(ds.alloc())
+        errdefer d.deinit()
+        macos_openssl_libdir(env, link_args, &mut d)?
+        if d.len() > 0 { word2(&mut words, "-L", d.as_slice())? }
+        d.deinit()
     }
-    word(words, "-pthread")?
-    word(words, "-Wl,-z,now")?
-    for la in link_args { word(words, la)? }
-    var i: usize = 0
-    while i < libs.len {
-        var j = i
-        while j < libs.len and at(libs, j) != 0 { j += 1 }
-        if j > i { word2(words, "-l", libs.slice(i, j) ?? "")? }
-        i = j + 1
+    var k: usize = 0
+    while k < cheaders.word_count(libs) {
+        word2(&mut words, "-l", cheaders.word_at(libs, k))?
+        k = k +% 1
     }
-    if libm { word(words, "-lm")? }
-    Ok({})
+    var text = List(u8).init(ds.alloc())
+    errdefer text.deinit()
+    let st = run_capture(env, words.as_slice(), &mut text, ds)?
+    let code = match st {
+        Some(c) => c,
+        None => {
+            text.deinit()
+            words.deinit()
+            return Ok(false)
+        },
+    }
+    if code == 0 {
+        text.deinit()
+        words.deinit()
+        return Ok(true)
+    }
+    let id = link_failed(env, ds, code, words.as_slice(), text.as_slice(), triple)?
+    let out = text.as_slice()
+    if crypto and (contains(out, "'crypto'") or contains(out, "-lcrypto")) {
+        let h = ds.text(
+            "install OpenSSL 3 (macOS: `brew install openssl@3`; Debian: `apt install libssl-dev`), or name its library directory with `$CHARMI0_OPENSSL_LIBDIR` or `--link-arg=-LDIR` (decisions D-515)",
+        )?
+        ds.set_help(id, h)
+    }
+    text.deinit()
+    words.deinit()
+    Ok(false)
 }
 
-fn link_run(env: &Env, words: []u8, cmd: &mut List([]u8), ds: &mut Diagnostics) Abort!bool {
-    split_words(words, cmd)?
+// Runs `cmd` (NUL words), its stdout and stderr into `out`: the exit status
+// (128+N.. as Python's negative status: -N becomes 256-N), or None after
+// D002 `cannot run linker`.
+fn run_capture(env: &Env, cmd_words: []u8, out: &mut List(u8), ds: &mut Diagnostics) Abort!?i64 {
+    var cmd = List([]u8).init(ds.alloc())
+    errdefer cmd.deinit()
+    split_words(cmd_words, &mut cmd)?
     let cc0 = *(cmd.get(0) ?? return Err(Abort.Internal))
     var c = Command.new(cmd.as_slice())
     c.stdout = Stdio.Pipe
@@ -1864,23 +3310,23 @@ fn link_run(env: &Env, words: []u8, cmd: &mut List([]u8), ds: &mut Diagnostics) 
     var child = match env.spawner().spawn(ds.alloc(), &c) {
         Ok(ch) => ch,
         Err(_) => {
+            // TEMP(8x): the spawn error's text (Python's `[Errno N] ...: 'cc'`).
             let m = ds.mark()
             ds.push("cannot run linker `")?
             ds.push(cc0)?
             ds.push("`")?
             let msg = ds.since(m)
+            cmd.deinit()
             let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
-            command_note(ds, id, cmd)?
-            return Ok(false)
+            command_note(ds, id, cmd_words)?
+            return Ok(None)
         },
     }
     // TEMP(8x): stdout then stderr (charmi0 merges them into one pipe).
-    var output_text = List(u8).init(ds.alloc())
-    errdefer output_text.deinit()
     match child.take_stdout() {
         Some(o) => {
             var so = o
-            drain(&mut so, &mut output_text)
+            drain(&mut so, out)
             _ = so.close()
         },
         None => {},
@@ -1888,36 +3334,39 @@ fn link_run(env: &Env, words: []u8, cmd: &mut List([]u8), ds: &mut Diagnostics) 
     match child.take_stderr() {
         Some(e) => {
             var se = e
-            drain_err(&mut se, &mut output_text)
+            drain_err(&mut se, out)
             _ = se.close()
         },
         None => {},
     }
     let status = child.wait()
-    var neg = false
-    var code: u64 = 0
+    cmd.deinit()
     match status {
-        Ok(ExitStatus.Exited(c)) => { code = c as u64 },
-        Ok(ExitStatus.Signaled(s)) => {
-            neg = true
-            code = u64.try_from(s) ?? 0
-        },
-        Err(_) => { code = 1 },
+        Ok(ExitStatus.Exited(c)) => Ok(Some(c as i64)),
+        Ok(ExitStatus.Signaled(s)) => Ok(Some(0 - (s as i64))),
+        Err(_) => Ok(Some(1)),
     }
-    if code == 0 {
-        output_text.deinit()
-        return Ok(true)
-    }
+}
+
+// D002 `linking failed (exit status N)` with the command, the linker's
+// output and the cross-link hint as notes; the diagnostic's id.
+fn link_failed(
+    env: &Env,
+    ds: &mut Diagnostics,
+    code: i64,
+    cmd: []u8,
+    text: []u8,
+    triple: ?[]u8,
+) Abort!u32 {
     let m = ds.mark()
     ds.push("linking failed (exit status ")?
-    if neg { ds.push("-")? }
-    ds.push_u64(code)?
+    if code < 0 { ds.push("-")? }
+    ds.push_u64(u64.try_from(if code < 0 { 0 -% code } else { code }) ?? 0)?
     ds.push(")")?
     let msg = ds.since(m)
     let id = ds.error("D002", msg, None, diagnostics.EMPTY)?
     command_note(ds, id, cmd)?
     // `.strip()` leaves text: the note shows it `.rstrip()`ped.
-    let text = output_text.as_slice()
     var e = text.len
     while e > 0 and is_ws(at(text, e - 1)) { e -= 1 }
     var s: usize = 0
@@ -1929,8 +3378,467 @@ fn link_run(env: &Env, words: []u8, cmd: &mut List([]u8), ds: &mut Diagnostics) 
         let n = ds.since(m2)
         ds.add_note(id, n)?
     }
-    output_text.deinit()
+    var hint = List(u8).init(ds.alloc())
+    errdefer hint.deinit()
+    cross_link_hint(strip(env.vars().get("CC") ?? "").len > 0, triple, &mut hint)?
+    if hint.len() > 0 {
+        let h = ds.text(hint.as_slice())?
+        ds.add_note(id, h)?
+    }
+    hint.deinit()
+    Ok(id)
+}
+
+// from: driver.LIBCRYPTO_NAMES
+const LIBCRYPTO_NAMES: [3][]u8 = ["libcrypto.dylib", "libcrypto.tbd", "libcrypto.a"]
+// from: driver.MACOS_OPENSSL_PREFIXES
+const MACOS_OPENSSL_PREFIXES: [5][]u8 = [
+    "/opt/homebrew/opt/openssl@3",
+    "/usr/local/opt/openssl@3",
+    "/opt/homebrew/opt/openssl",
+    "/usr/local/opt/openssl",
+    "/opt/local",
+]
+
+// port-partial: driver.has_libcrypto (8x in progress)
+/// A libcrypto of `LIBCRYPTO_NAMES` is in directory `d`.
+pub fn has_libcrypto(env: &Env, d: []u8) Abort!bool {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    for n in &LIBCRYPTO_NAMES {
+        p.clear()
+        put(&mut p, d)?
+        if not mem.ends_with(u8, d, "/") and d.len > 0 { put(&mut p, "/")? }
+        put(&mut p, n)?
+        if is_file(env, p.as_slice()) {
+            p.deinit()
+            return Ok(true)
+        }
+    }
+    p.deinit()
     Ok(false)
+}
+
+// port-partial: driver.macos_openssl_libdir (8x in progress)
+/// The directory of libcrypto for a dynamic macOS link of a
+/// `@link("crypto")` program, or nothing (D-515): none when a `-L` of
+/// `link_args` already has it; else `$CHARMI0_OPENSSL_LIBDIR`; else
+/// `pkg-config --variable=libdir libcrypto`; else the Homebrew and
+/// MacPorts prefixes.
+pub fn macos_openssl_libdir(env: &Env, link_args: []u8, out: &mut List(u8)) Abort!void {
+    var k: usize = 0
+    while k < cheaders.word_count(link_args) {
+        let a = cheaders.word_at(link_args, k)
+        k = k +% 1
+        if mem.starts_with(u8, a, "-L") and has_libcrypto(env, a.slice(2, a.len) ?? "")? {
+            return Ok({})
+        }
+    }
+    let explicit = strip(env.vars().get("CHARMI0_OPENSSL_LIBDIR") ?? "")
+    if explicit.len > 0 { return put(out, explicit) }
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    pkg_config_libdir(env, "libcrypto", &mut d)?
+    if d.len() > 0 and has_libcrypto(env, d.as_slice())? {
+        put(out, d.as_slice())?
+        d.deinit()
+        return Ok({})
+    }
+    let brew = strip(env.vars().get("HOMEBREW_PREFIX") ?? "")
+    if brew.len > 0 {
+        d.clear()
+        put(&mut d, brew)?
+        put(&mut d, if mem.ends_with(u8, brew, "/") { "" } else { "/" })?
+        put(&mut d, "opt/openssl@3/lib")?
+        if has_libcrypto(env, d.as_slice())? {
+            put(out, d.as_slice())?
+            d.deinit()
+            return Ok({})
+        }
+    }
+    for p in &MACOS_OPENSSL_PREFIXES {
+        d.clear()
+        put(&mut d, p)?
+        put(&mut d, "/lib")?
+        if has_libcrypto(env, d.as_slice())? {
+            put(out, d.as_slice())?
+            d.deinit()
+            return Ok({})
+        }
+    }
+    d.deinit()
+    Ok({})
+}
+
+// `str.strip()` on ASCII whitespace.
+fn strip(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and is_ws(at(s, a)) { a += 1 }
+    while b > a and is_ws(at(s, b - 1)) { b -= 1 }
+    s.slice(a, b) ?? ""
+}
+
+// port-partial: driver.pkg_config_libdir (8x in progress: no 10 s timeout)
+/// `pkg-config --variable=libdir NAME`, or nothing without pkg-config or
+/// the package.
+pub fn pkg_config_libdir(env: &Env, name: []u8, out: &mut List(u8)) Abort!void {
+    if not which(env, "pkg-config") { return Ok({}) }
+    var arg = List(u8).init(heap.page())
+    errdefer arg.deinit()
+    put(&mut arg, "--variable=libdir")?
+    let argv: [3][]u8 = ["pkg-config", arg.as_slice(), name]
+    var c = Command.new(&argv)
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Null
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    var ok = false
+    match env.spawner().spawn(heap.page(), &c) {
+        Ok(ch) => {
+            var child = ch
+            match child.take_stdout() {
+                Some(o) => {
+                    var so = o
+                    drain(&mut so, &mut text)
+                    _ = so.close()
+                },
+                None => {},
+            }
+            match child.wait() {
+                Ok(ExitStatus.Exited(0)) => { ok = true },
+                _ => {},
+            }
+        },
+        Err(_) => {},
+    }
+    if ok { put(out, strip(text.as_slice()))? }
+    text.deinit()
+    arg.deinit()
+    Ok({})
+}
+
+// port-partial: driver.static_link (8x in progress)
+/// The static link of `link` (D-448): a static-PIE with the
+/// self-relocation entry written next to the object, checked after the
+/// link (D-501, D-504), or with `pie` false a non-PIE `ET_EXEC`.
+fn static_link(
+    env: &Env,
+    cc: []u8,
+    obj_path: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    ds: &mut Diagnostics,
+    link_args: []u8,
+    libc_dir: []u8,
+    openssl_dir: []u8,
+    pie: bool,
+    tmpdir: []u8,
+    stub: &mut List(u8),
+) Abort!bool {
+    var t = List(u8).init(ds.alloc())
+    errdefer t.deinit()
+    match triple {
+        Some(x) => if x.len > 0 {
+            put(&mut t, x)?
+        } else {
+            let _ = targets.static_triple(targets.host_triple_guess(), &mut t)?
+        },
+        None => { let _ = targets.static_triple(targets.host_triple_guess(), &mut t)? },
+    }
+    let arch = arch_text(targets.arch_of_triple(t.as_slice()))
+    if not staticlink.is_clang(cc) {
+        var j = List(u8).init(ds.alloc())
+        errdefer j.deinit()
+        oom(cheaders.shlex_join(&mut j, cc))?
+        let m = ds.mark()
+        ds.push("static builds need clang, but the C compiler is `")?
+        ds.push(j.as_slice())?
+        ds.push("`")?
+        let msg = ds.since(m)
+        j.deinit()
+        t.deinit()
+        let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(
+            "a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it (decisions D-448)",
+        )?
+        ds.add_note(id, n)?
+        return Ok(false)
+    }
+    if not refused_static_libs(libs, ds)? {
+        t.deinit()
+        return Ok(false)
+    }
+    if pie {
+        put(stub, tmpdir)?
+        put(stub, "/rstart.o")?
+        if not write_rstart(env, t.as_slice(), stub.as_slice(), ds)? {
+            t.deinit()
+            return Ok(false)
+        }
+    }
+    var cmd = List(u8).init(ds.alloc())
+    errdefer cmd.deinit()
+    oom(
+        staticlink.static_link_command(
+            cc,
+            libc_dir,
+            t.as_slice(),
+            arch,
+            obj_path,
+            output,
+            link_args,
+            libs,
+            openssl_dir,
+            stub.as_slice(),
+            &mut cmd,
+        ),
+    )?
+    var text = List(u8).init(ds.alloc())
+    errdefer text.deinit()
+    let code = match run_capture(env, cmd.as_slice(), &mut text, ds)? {
+        Some(c) => c,
+        None => {
+            text.deinit()
+            cmd.deinit()
+            t.deinit()
+            return Ok(false)
+        },
+    }
+    if code != 0 {
+        let tt: ?[]u8 = Some(t.as_slice())
+        let id = link_failed(env, ds, code, cmd.as_slice(), text.as_slice(), tt)?
+        let out = text.as_slice()
+        var help: ?[]u8 = None
+        if pie and
+            (contains(out, "-fPIE") or contains(out, "-fPIC") or contains(out, "PIE object")) {
+            help = Some(
+                "this input is not position-independent; rebuild it with `-fPIE` or build with `--no-pie` (decisions D-504)",
+            )
+        }
+        let dup = duplicate_malloc(out)
+        var dup_help = false
+        if dup.len > 0 {
+            var defined = staticlink.Syms.init()
+            errdefer defined.deinit()
+            var undefined = staticlink.Syms.init()
+            errdefer undefined.deinit()
+            oom(staticlink.file_symbols(env, obj_path, &mut defined, &mut undefined))?
+            dup_help = defined.contains(dup)
+            defined.deinit()
+            undefined.deinit()
+        }
+        if dup_help {
+            let m = ds.mark()
+            ds.push("`--c-malloc=charmi` already defines the malloc family (`")?
+            ds.push(dup)?
+            ds.push("`); drop the C definition or use `--c-malloc=scudo` (decisions D-511)")?
+            let h = ds.since(m)
+            ds.set_help(id, h)
+        } else {
+            match help {
+                Some(h) => {
+                    let ht = ds.text(h)?
+                    ds.set_help(id, ht)
+                },
+                None => {},
+            }
+        }
+        text.deinit()
+        cmd.deinit()
+        t.deinit()
+        return Ok(false)
+    }
+    text.deinit()
+    if pie {
+        var why = List(u8).init(ds.alloc())
+        errdefer why.deinit()
+        oom(staticlink.check_static_pie(env, output, arch, &mut why))?
+        if why.len() > 0 {
+            _ = env.fs().remove_file(output)
+            let w = why.as_slice()
+            let m = ds.mark()
+            if mem.starts_with(u8, w, "needs ") {
+                ds.push("the static-pie executable ")?
+            } else {
+                ds.push("the static-pie link did not give a static-pie executable: ")?
+            }
+            ds.push(w)?
+            let msg = ds.since(m)
+            why.deinit()
+            let id = ds.error("D012", msg, None, diagnostics.EMPTY)?
+            command_note(ds, id, cmd.as_slice())?
+            let n = ds.text(
+                "the self-relocation entry applies only `RELATIVE` relocations (decisions D-501, D-504)",
+            )?
+            ds.add_note(id, n)?
+            var inputs_ = List(u8).init(ds.alloc())
+            errdefer inputs_.deinit()
+            var k: usize = 0
+            while k < cheaders.word_count(link_args) {
+                let a = cheaders.word_at(link_args, k)
+                k = k +% 1
+                if mem.starts_with(u8, a, "-") { continue }
+                if inputs_.len() > 0 { put(&mut inputs_, ", ")? }
+                put(&mut inputs_, a)?
+            }
+            if inputs_.len() > 0 {
+                let m2 = ds.mark()
+                ds.push("the link's own inputs besides the program: ")?
+                ds.push(inputs_.as_slice())?
+                let n2 = ds.since(m2)
+                ds.add_note(id, n2)?
+            }
+            inputs_.deinit()
+            let h = ds.text("build with `--no-pie`")?
+            ds.set_help(id, h)
+            cmd.deinit()
+            t.deinit()
+            return Ok(false)
+        }
+        why.deinit()
+    }
+    cmd.deinit()
+    t.deinit()
+    Ok(true)
+}
+
+// The self-relocation entry's object for `triple` written to `path`.
+fn write_rstart(env: &Env, triple: []u8, path: []u8, ds: &mut Diagnostics) Abort!bool {
+    var ir = List(u8).init(ds.alloc())
+    errdefer ir.deinit()
+    codegen.self_relocation_ir(triple, &mut ir)?
+    var out = backend.emit_out(ds.alloc())
+    let r = backend.self_relocation_object(ds.alloc(), ir.as_slice(), triple, &mut out)
+    ir.deinit()
+    let ok = match r {
+        Ok(b) => b,
+        Err(e) => {
+            backend.emit_out_free(out)
+            return Err(e)
+        },
+    }
+    if not ok {
+        let r2 = d002(ds, "LLVM failure: ", out.err_text.as_slice())
+        backend.emit_out_free(out)
+        return r2
+    }
+    let w = write_object(env, out.object.as_slice(), path, ds)
+    backend.emit_out_free(out)
+    w
+}
+
+/// The architecture's name (`x86_64`, `aarch64`; empty for none).
+fn arch_text(arch: u8) []u8 {
+    if arch == targets.X86_64 { return "x86_64" }
+    if arch == targets.AARCH64 { return "aarch64" }
+    ""
+}
+
+// from: staticlink.C_MALLOC_FAMILY
+const C_MALLOC_FAMILY: [25][]u8 = [
+    "malloc",
+    "free",
+    "calloc",
+    "realloc",
+    "reallocarray",
+    "aligned_alloc",
+    "posix_memalign",
+    "memalign",
+    "valloc",
+    "pvalloc",
+    "malloc_usable_size",
+    "free_sized",
+    "free_aligned_sized",
+    "mallopt",
+    "mallinfo",
+    "mallinfo2",
+    "malloc_info",
+    "malloc_iterate",
+    "malloc_disable",
+    "malloc_enable",
+    "malloc_disable_memory_tagging",
+    "malloc_set_track_allocation_stacks",
+    "malloc_set_zero_contents",
+    "malloc_set_pattern_fill_contents",
+    "malloc_set_add_large_allocation_slack",
+]
+
+// port-partial: driver.duplicate_malloc (8x in progress)
+/// The malloc-family function a link reports defined twice (empty when
+/// none, D-511): GNU ld's "multiple definition of `malloc'", ld.lld's
+/// "duplicate symbol: malloc".
+pub fn duplicate_malloc(linker_output: []u8) []u8 {
+    var i: usize = 0
+    while i < linker_output.len {
+        var j = i
+        while j < linker_output.len and at(linker_output, j) != 10 { j += 1 }
+        let line = linker_output.slice(i, j) ?? ""
+        var e = line.len
+        while e > 0 and is_ws(at(line, e - 1)) { e -= 1 }
+        let rline = line.slice(0, e) ?? line
+        for name in &C_MALLOC_FAMILY {
+            if multiple_definition(line, name) { return name }
+            if mem.ends_with(u8, rline, name) {
+                let head = rline.slice(0, rline.len -% name.len) ?? ""
+                if mem.ends_with(u8, head, "duplicate symbol: ") { return name }
+            }
+        }
+        i = j + 1
+    }
+    ""
+}
+
+// "multiple definition of `NAME'" or "multiple definition of 'NAME'" in `line`.
+fn multiple_definition(line: []u8, name: []u8) bool {
+    var p = List(u8).init(heap.page())
+    var found = false
+    for q in &MD_QUOTES {
+        p.clear()
+        if p.extend_from_slice("multiple definition of ").is_err() { break }
+        if p.extend_from_slice(q).is_err() { break }
+        if p.extend_from_slice(name).is_err() { break }
+        if p.extend_from_slice("'").is_err() { break }
+        if contains(line, p.as_slice()) { found = true }
+    }
+    p.deinit()
+    found
+}
+
+const MD_QUOTES: [2][]u8 = ["`", "'"]
+
+// port-partial: driver.cross_link_hint (8x in progress)
+/// The note of a failed cross link with the default linker: how to set
+/// `$CC` for the target (D-386); nothing for a native build or a set `$CC`.
+pub fn cross_link_hint(cc_set: bool, triple: ?[]u8, out: &mut List(u8)) Abort!void {
+    let tg = triple ?? return Ok({})
+    if tg.len == 0 or cc_set { return Ok({}) }
+    let t = targets.parse_triple(tg)
+    let host = targets.parse_triple(targets.host_triple_guess())
+    if t.arch == host.arch and t.os == host.os { return Ok({}) }
+    let static = mem.eql(u8, targets.triple_env(tg, t), targets.STATIC_ENV)
+    var zig: []u8 = ""
+    var more: []u8 = ""
+    if t.os == targets.MACOS and t.arch == targets.AARCH64 {
+        zig = "zig cc -target aarch64-macos"
+    } else if t.os == targets.LINUX and t.arch == targets.AARCH64 and static {
+        zig = "zig cc -target aarch64-linux-none"
+    } else if t.os == targets.LINUX and t.arch == targets.AARCH64 {
+        zig = "zig cc -target aarch64-linux-gnu.2.35"
+        more = " (or build static with `--static`, which links LLVM-libc; decisions D-448)"
+    } else if t.os == targets.LINUX and t.arch == targets.X86_64 and static {
+        zig = "zig cc -target x86_64-linux-none"
+    } else if t.os == targets.LINUX and t.arch == targets.X86_64 {
+        zig = "zig cc -target x86_64-linux-gnu"
+    }
+    if zig.len == 0 { return Ok({}) }
+    put(out, "a cross build links with the C compiler in `$CC`; for `")?
+    put(out, tg)?
+    put(out, "` set, for example, `CC=\"")?
+    put(out, zig)?
+    put(out, "\"`")?
+    put(out, more)
 }
 
 fn drain(r: &mut process.ChildStdout, out: &mut List(u8)) {
