@@ -1,0 +1,667 @@
+// backend: the one module of charmc that uses LLVM (phase 8w; ports
+// charmi0/codegen.py's emission: init_llvm, host_triple, optimize,
+// parse_frame_sizes, emit_capturing_stderr, and the D002 texts of
+// create_target_machine / parse_and_verify / emit_object / emit_parsed).
+// Everything else -- codegen's IR text writer (llvmir), stack bounds
+// (stack, frame sizes as an input) -- builds without std.llvm, so a
+// compiler without LLVM can hand its IR text to a host `clang` / `llc`
+// (docs/checklists/phase8-plan.md "Wasm seed compatibility").
+//
+// No fork (D-130's child goes away): LLVM's diagnostics come through
+// std.llvm's context sink (frame sizes, other lines), a fresh `Context`
+// per object (D-147).  A fatal LLVM error ends the process through the hook
+// `fatal_hook` installs.
+
+import diagnostics.Abort
+import stack
+import std.collections.List
+import std.heap
+import std.llvm
+import std.llvm.ir
+import std.llvm.ir.LlvmError
+import std.llvm.passes
+import std.llvm.target
+import std.llvm.target.OptLevel
+import std.mem
+import std.mem.Allocator
+import std.str.String
+import std.str.fmt_u64
+import std.sys
+import std.testing
+import targets
+import types
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { oom(out.extend_from_slice(s)) }
+
+// port-partial: codegen.init_llvm (8w in progress)
+/// LLVM's targets and options, once per process (std.llvm's `init`: X86
+/// and AArch64 for every build, `-no-x86-call-frame-opt` (D-130)).
+pub fn init_llvm(all_targets: bool) void {
+    let _ = all_targets
+    llvm.init()
+}
+
+// port-partial: codegen.host_triple (8w in progress)
+/// The host's triple as LLVM names it, through `targets.llvm_triple`.
+pub fn host_triple(alloc: Allocator, out: &mut List(u8)) Abort!void {
+    init_llvm(false)
+    let t = match target.default_triple(alloc) {
+        Ok(s) => s,
+        Err(_) => return Err(Abort.Internal),
+    }
+    let r = targets.llvm_triple(t.as_bytes(), out)
+    t.deinit()
+    r
+}
+
+/// `--cpu native`: the host CPU's name and its `+` features (8a's
+/// `host_cpu`, LLVM's order); the features joined by `,` into `features`.
+pub fn native_cpu(alloc: Allocator, name: &mut List(u8), features: &mut List(u8)) Abort!void {
+    let h = match target.host_cpu(alloc) {
+        Ok(h) => h,
+        Err(_) => return Err(Abort.Internal),
+    }
+    let r = native_into(&h, name, features)
+    h.deinit()
+    r
+}
+
+fn native_into(h: &target.HostCpu, name: &mut List(u8), features: &mut List(u8)) Abort!void {
+    put(name, h.name.as_bytes())?
+    var k: usize = 0
+    for f in h.features.as_slice() {
+        if k > 0 { put(features, ",")? }
+        put(features, f.as_bytes())?
+        k = k +% 1
+    }
+    Ok({})
+}
+
+/// charmi0's `opt_level` spelling (`0`, `1`, `2`, `3`, `s`) as std.llvm's.
+pub fn opt_level(s: []u8) ?OptLevel { target.parse_level(s) }
+
+// port-partial: codegen.optimize (8w in progress)
+/// -O0: SROA only, or nothing with `debug` (D-099); -O1..-O3: LLVM's
+/// default pipeline; -Os: the -O2 pipeline with the size options (D-029,
+/// D-477): std.llvm's `run_passes` (8a's `pipeline(level, debug)`).
+pub fn optimize(
+    m: &ir.Module,
+    tm: &target.TargetMachine,
+    level: OptLevel,
+    debug: bool,
+    msg: &mut String,
+) LlvmError!void {
+    passes.run_passes(m, tm, level, debug, msg)
+}
+
+// port-partial: codegen.parse_frame_sizes (8w in progress)
+/// The frame sizes of an emission into `frames` (symbol -> bytes, the
+/// largest wins); std.llvm's sink already split LLVM's frame reports
+/// (`FRAME_SIZE_RE`) from its other lines, which go to `rest`.
+pub fn parse_frame_sizes(
+    e: &target.Emitted,
+    frames: &mut stack.Frames,
+    rest: &mut List(u8),
+) Abort!void {
+    for (name, size) in e.frames.iter() {
+        stack.frames_add(frames, name.as_bytes(), *size as i128)?
+    }
+    put(rest, e.leftover.as_bytes())
+}
+
+// port-partial: codegen.emit_capturing_stderr (8w in progress)
+/// The object of `m` on `tm`, with what LLVM reported (D-130): no child
+/// process and no captured descriptor; std.llvm's diagnostic sink collects
+/// the frame sizes and the other lines.  "LLVM object emission failed: "
+/// is built from the sink's error lines and `EmitFailed`'s message.
+pub fn emit_capturing_stderr(
+    tm: &target.TargetMachine,
+    m: &ir.Module,
+    obj: &mut List(u8),
+    frames: &mut stack.Frames,
+    rest: &mut List(u8),
+    err: &mut List(u8),
+) Abort!bool {
+    var msg = String.new(tm.alloc)
+    let e = match target.emit(tm, m, target.FileKind.Object, &mut msg) {
+        Ok(e) => e,
+        Err(LlvmError.OutOfMemory) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(_) => {
+            return fail(err, "LLVM object emission failed: ", "", "", msg, true)
+        },
+    }
+    msg.deinit()
+    let r = taken(&e, obj, frames, rest)
+    e.deinit()
+    r?
+    Ok(true)
+}
+
+fn taken(
+    e: &target.Emitted,
+    obj: &mut List(u8),
+    frames: &mut stack.Frames,
+    rest: &mut List(u8),
+) Abort!void {
+    put(obj, e.bytes.as_slice())?
+    parse_frame_sizes(e, frames, rest)
+}
+
+// D002's message: `a`, `b`, LLVM's message (trimmed); consumes it.
+fn fail(err: &mut List(u8), a: []u8, b: []u8, c: []u8, msg: String, strip: bool) Abort!bool {
+    let r = put(err, a)
+    let r0 = put(err, b)
+    let r2 = put(err, c)
+    let r3 = put(err, if strip { trim(msg.as_bytes()) } else { msg.as_bytes() })
+    msg.deinit()
+    r?
+    r0?
+    r2?
+    r3?
+    Ok(false)
+}
+
+fn trim(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b {
+        let ch = *(s.get(a) ?? break)
+        if ch != 32 and ch != 10 and ch != 9 and ch != 13 { break }
+        a = a +% 1
+    }
+    while b > a {
+        let ch = *(s.get(b -% 1) ?? break)
+        if ch != 32 and ch != 10 and ch != 9 and ch != 13 { break }
+        b = b -% 1
+    }
+    s.slice(a, b) ?? s
+}
+
+/// What `emit_object` needs (charmi0's `Options`, the emission part).
+/// Texts are the caller's; `level` std.llvm's.
+pub const EmitIn = struct {
+    pub triple: []u8,
+    pub cpu: []u8,
+    pub features: []u8,
+    pub level: OptLevel,
+    pub debug: bool,
+    /// `--emit-llvm`: the verified, unoptimized module's text into `EmitOut.ir`.
+    pub want_ir: bool,
+    /// Stop after the module text (`write_ir_file`).
+    pub ir_only: bool,
+    /// Run no pass (`self_relocation_object`).
+    pub no_passes: bool,
+}
+
+/// What `emit_object` gives: the object, the module text (`want_ir`), the
+/// frame sizes, the other lines LLVM printed (`leftover`, charmi0's
+/// standard error or the build cache's), and on failure D002's message.
+pub const EmitOut = linear struct {
+    pub object: List(u8),
+    pub ir: List(u8),
+    pub frames: stack.Frames,
+    pub leftover: List(u8),
+    pub err_text: List(u8),
+}
+
+pub fn emit_out(alloc: Allocator) EmitOut {
+    EmitOut {
+        object: List(u8).init(alloc),
+        ir: List(u8).init(alloc),
+        frames: stack.frames_init(alloc),
+        leftover: List(u8).init(alloc),
+        err_text: List(u8).init(alloc),
+    }
+}
+
+pub fn emit_out_free(o: EmitOut) void {
+    let EmitOut { object, ir, frames, leftover, err_text } = o
+    object.deinit()
+    ir.deinit()
+    stack.frames_free(frames)
+    leftover.deinit()
+    err_text.deinit()
+}
+
+// port-partial: codegen.emit_object (8w in progress)
+/// Verify `ir_text`, keep it (`want_ir`), optimize, and make an object for
+/// the triple (charmi0's `emit_object` + `emit_parsed`).  False with D002's
+/// message in `out.err_text` when LLVM refuses; `Internal` when out of memory.
+pub fn emit_object(alloc: Allocator, ir_text: []u8, inp: EmitIn, out: &mut EmitOut) Abort!bool {
+    var triple = List(u8).init(alloc)
+    errdefer triple.deinit()
+    if inp.triple.len > 0 {
+        targets.llvm_triple(inp.triple, &mut triple)?
+    } else {
+        host_triple(alloc, &mut triple)?
+    }
+    let r = with_triple(alloc, ir_text, triple.as_slice(), inp, out)
+    triple.deinit()
+    r
+}
+
+// port-partial: codegen.create_target_machine (8w in progress)
+fn with_triple(
+    alloc: Allocator,
+    ir_text: []u8,
+    triple: []u8,
+    inp: EmitIn,
+    out: &mut EmitOut,
+) Abort!bool {
+    init_llvm(false)
+    var msg = String.new(alloc)
+    let tm = match target.TargetMachine.create(
+        alloc,
+        triple,
+        inp.cpu,
+        inp.features,
+        inp.level,
+        &mut msg,
+    ) {
+        Ok(t) => t,
+        Err(LlvmError.OutOfMemory) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(_) => {
+            return fail(&mut out.err_text, "unknown target triple `", triple, "`: ", msg, false)
+        },
+    }
+    msg.deinit()
+    let r = with_machine(alloc, ir_text, triple, &tm, inp, out)
+    tm.deinit()
+    r
+}
+
+// port-partial: codegen.write_ir_file (8w in progress)
+/// The verified, unoptimized module's text without an object (the build
+/// cache's hit): `emit_object` with `want_ir` stopping before the passes.
+pub fn write_ir_file(alloc: Allocator, ir_text: []u8, inp: EmitIn, out: &mut EmitOut) Abort!bool {
+    var i = inp
+    i.want_ir = true
+    i.ir_only = true
+    emit_object(alloc, ir_text, i, out)
+}
+
+// port-partial: codegen.self_relocation_object (8w in progress)
+/// The object of the self-relocation entry for `triple` (codegen's
+/// `self_relocation_ir`): a machine at -O2, no passes.
+pub fn self_relocation_object(
+    alloc: Allocator,
+    ir_text: []u8,
+    triple: []u8,
+    out: &mut EmitOut,
+) Abort!bool {
+    let inp = EmitIn {
+        triple: triple,
+        cpu: "",
+        features: "",
+        level: OptLevel.O2,
+        debug: false,
+        want_ir: false,
+        ir_only: false,
+        no_passes: true
+    }
+    emit_object(alloc, ir_text, inp, out)
+}
+
+// The pointer-width and endianness refusals of `create_target_machine`.
+fn check_layout(triple: []u8, layout: []u8, err: &mut List(u8)) Abort!bool {
+    let bits = pointer_bits(layout)
+    if bits != types.POINTER_BITS as u64 {
+        put(err, "target `")?
+        put(err, triple)?
+        put(err, "` has ")?
+        push_u64(err, bits)?
+        put(
+            err,
+            "-bit pointers; charmi0 supports only targets with 64-bit pointers (`usize` is 64 bits)",
+        )?
+        return Ok(false)
+    }
+    if big_endian(layout) {
+        put(err, "target `")?
+        put(err, triple)?
+        put(
+            err,
+            "` is big endian; charmi0 supports only little-endian targets (constants computed at compile time are laid out little endian)",
+        )?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+fn push_u64(out: &mut List(u8), v: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    put(out, fmt_u64(&mut buf, v))
+}
+
+fn with_machine(
+    alloc: Allocator,
+    ir_text: []u8,
+    triple: []u8,
+    tm: &target.TargetMachine,
+    inp: EmitIn,
+    out: &mut EmitOut,
+) Abort!bool {
+    let dl = match tm.data_layout() {
+        Ok(s) => s,
+        Err(_) => return Err(Abort.Internal),
+    }
+    let ok = check_layout(triple, dl.as_bytes(), &mut out.err_text)
+    dl.deinit()
+    if not ok? { return Ok(false) }
+    // A fresh LLVM context per object (spec 8.6, D-147).
+    let ctx = match ir.Context.init(alloc) {
+        Ok(c) => c,
+        Err(_) => return Err(Abort.Internal),
+    }
+    let r = with_context(alloc, ir_text, tm, &ctx, inp, out)
+    ctx.deinit()
+    r
+}
+
+// port-partial: codegen.parse_and_verify (8w in progress)
+fn with_context(
+    alloc: Allocator,
+    ir_text: []u8,
+    tm: &target.TargetMachine,
+    ctx: &ir.Context,
+    inp: EmitIn,
+    out: &mut EmitOut,
+) Abort!bool {
+    let buf = match ir.MemoryBuffer.copy(ir_text) {
+        Ok(b) => b,
+        Err(_) => return Err(Abort.Internal),
+    }
+    var m = match ir.parse_ir(ctx, buf) {
+        Ok(m) => m,
+        Err(LlvmError.OutOfMemory) => return Err(Abort.Internal),
+        Err(_) => {
+            var msg = String.new(alloc)
+            let _ = ctx.take_message(&mut msg)
+            // llvmlite's prefix of a parse failure (charmc adds it).
+            return fail(
+                &mut out.err_text,
+                "LLVM rejected the generated IR: LLVM IR parsing error\n",
+                "",
+                "",
+                msg,
+                false,
+            )
+        },
+    }
+    let r = emit_parsed(alloc, &mut m, tm, inp, out)
+    m.deinit()  // before its context goes away
+    r
+}
+
+// port-partial: codegen.emit_parsed (8w in progress)
+// port-partial: codegen.write_module_text (8w in progress: the text goes to `EmitOut.ir`; the driver writes the file)
+// port-partial: codegen.emit_in_child (8w in progress: no child, std.llvm's sink)
+/// Triple and data layout from the machine, the module text before the
+/// passes (`--emit-llvm`), the passes, a second verification, the object.
+pub fn emit_parsed(
+    alloc: Allocator,
+    m: &mut ir.Module,
+    tm: &target.TargetMachine,
+    inp: EmitIn,
+    out: &mut EmitOut,
+) Abort!bool {
+    var msg = String.new(alloc)
+    match m.verify(&mut msg) {
+        Ok(_) => {},
+        Err(LlvmError.OutOfMemory) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(_) => {
+            return fail(&mut out.err_text, "LLVM IR verification failed: ", "", "", msg, false)
+        },
+    }
+    let t = match tm.triple() {
+        Ok(s) => s,
+        Err(_) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let tr = m.set_triple(t.as_bytes())
+    t.deinit()
+    let dl = match tm.data_layout() {
+        Ok(s) => s,
+        Err(_) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let dr = m.set_data_layout(dl.as_bytes(), &mut msg)
+    dl.deinit()
+    match tr {
+        Ok(_) => {},
+        Err(_) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    match dr {
+        Ok(_) => {},
+        Err(_) => {
+            return fail(&mut out.err_text, "LLVM IR verification failed: ", "", "", msg, false)
+        },
+    }
+    if inp.want_ir {
+        match m.print() {
+            Ok(s) => {
+                let r = put(&mut out.ir, s.as_bytes())
+                s.deinit()
+                match r {
+                    Ok(_) => {},
+                    Err(_) => {
+                        msg.deinit()
+                        return Err(Abort.Internal)
+                    },
+                }
+            },
+            Err(_) => {
+                msg.deinit()
+                return Err(Abort.Internal)
+            },
+        }
+    }
+    if inp.ir_only {
+        msg.deinit()
+        return Ok(true)
+    }
+    let passes_r: LlvmError!void = if inp.no_passes {
+        Ok({})
+    } else {
+        optimize(m, tm, inp.level, inp.debug, &mut msg)
+    }
+    match passes_r {
+        Ok(_) => {},
+        Err(LlvmError.OutOfMemory) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(_) => {
+            return fail(
+                &mut out.err_text,
+                "LLVM IR verification failed after optimization: ",
+                "",
+                "",
+                msg,
+                false,
+            )
+        },
+    }
+    match m.verify(&mut msg) {
+        Ok(_) => {},
+        Err(LlvmError.OutOfMemory) => {
+            msg.deinit()
+            return Err(Abort.Internal)
+        },
+        Err(_) => {
+            return fail(
+                &mut out.err_text,
+                "LLVM IR verification failed after optimization: ",
+                "",
+                "",
+                msg,
+                false,
+            )
+        },
+    }
+    msg.deinit()
+    emit_capturing_stderr(
+        tm,
+        m,
+        &mut out.object,
+        &mut out.frames,
+        &mut out.leftover,
+        &mut out.err_text,
+    )
+}
+
+// port-partial: codegen.pointer_bits (8w in progress)
+/// Pointer size of address space 0 in an LLVM data layout string
+/// (`p:32:32` / `p0:64:64`; LLVM's default is 64).
+pub fn pointer_bits(data_layout: []u8) u64 {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= data_layout.len {
+        let at_end = i == data_layout.len
+        let dash = match data_layout.get(i) {
+            Some(ch) => *ch == 45,
+            None => true,
+        }
+        if at_end or dash {
+            let part = data_layout.slice(start, i) ?? ""
+            var spec: []u8 = ""
+            if mem.starts_with(u8, part, "p:") {
+                spec = part.slice(2, part.len) ?? ""
+            } else if mem.starts_with(u8, part, "p0:") {
+                spec = part.slice(3, part.len) ?? ""
+            }
+            if spec.len > 0 {
+                var n: u64 = 0
+                var digits = 0u32
+                var ok = true
+                for ch in spec {
+                    if ch == 58 { break }
+                    if ch < 48 or ch > 57 {
+                        ok = false
+                        break
+                    }
+                    n = n *% 10 +% (ch -% 48) as u64
+                    digits = digits +% 1
+                }
+                if ok and digits > 0 { return n }
+            }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    64
+}
+
+/// An LLVM data layout that says `E` (big endian).
+fn big_endian(data_layout: []u8) bool {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= data_layout.len {
+        let at_end = i == data_layout.len
+        let dash = match data_layout.get(i) {
+            Some(ch) => *ch == 45,
+            None => true,
+        }
+        if at_end or dash {
+            if mem.eql(u8, data_layout.slice(start, i) ?? "", "E") { return true }
+            start = i +% 1
+        }
+        i = i +% 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The fatal-error hook (8a's `set_fatal_hook`, owned here)
+
+/// Installs `hook` as LLVM's fatal-error handler: it prints the
+/// diagnostics collected so far, then D002 "LLVM stopped while emitting the
+/// object: <reason>" (the driver's), and LLVM ends the process.
+pub fn set_fatal_hook(hook: ?extern "c" fn(?*i8)) void { llvm.set_fatal_hook(hook) }
+
+test "backend: emit_object makes an object and reports frame sizes" {
+    let alloc = heap.page()
+    let text =
+        "define i64 @f(i64 %x) {\nentry:\n  %a = alloca [64 x i64]\n  %p = getelementptr [64 x i64], ptr %a, i64 0, i64 %x\n  store volatile i64 %x, ptr %p\n  %v = load volatile i64, ptr %p\n  ret i64 %v\n}\n"
+    var out = emit_out(alloc)
+    let inp = EmitIn {
+        triple: "x86_64-unknown-linux-gnu",
+        cpu: "",
+        features: "",
+        level: OptLevel.O0,
+        debug: false,
+        want_ir: true,
+        ir_only: false,
+        no_passes: false
+    }
+    let ok = emit_object(alloc, text, inp, &mut out)
+    let good = match ok {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+    let has_obj = out.object.len() > 16
+    let has_ir = out.ir.len() > 0
+    let nframes = stack.frames_count(&out.frames)
+    emit_out_free(out)
+    testing.expect(good)?
+    testing.expect(has_obj)?
+    testing.expect(has_ir)?
+    testing.expect(nframes == 1)?
+}
+
+test "backend: a parse failure is D002's text" {
+    let alloc = heap.page()
+    var out = emit_out(alloc)
+    let inp = EmitIn {
+        triple: "x86_64-unknown-linux-gnu",
+        cpu: "",
+        features: "",
+        level: OptLevel.O0,
+        debug: false,
+        want_ir: false,
+        ir_only: false,
+        no_passes: false
+    }
+    let ok = emit_object(alloc, "define void @f( {", inp, &mut out)
+    let refused = match ok {
+        Ok(b) => not b,
+        Err(_) => false,
+    }
+    let pre = mem.starts_with(
+        u8,
+        out.err_text.as_slice(),
+        "LLVM rejected the generated IR: LLVM IR parsing error\n<string>:",
+    )
+    emit_out_free(out)
+    testing.expect(refused)?
+    testing.expect(pre)?
+}
+
+test "backend: pointer_bits" {
+    testing.expect(pointer_bits("e-m:e-p270:32:32-p271:32:32-i64:64-n8:16:32:64-S128") == 64)?
+    testing.expect(pointer_bits("e-p:32:32-i64:64") == 32)?
+    testing.expect(pointer_bits("E-p0:16:16") == 16)?
+}

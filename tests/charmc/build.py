@@ -45,6 +45,15 @@ def prune(keep: int = KEEP) -> None:
         shutil.rmtree(p, ignore_errors=True)
 
 
+def llvm_link_words() -> list[str]:
+    p = subprocess.run([sys.executable, os.path.join(harness.ROOT, "tools", "llvm_config.py"), "--link", "static"],
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        print(f"charmc-build: no LLVM to link: {p.stderr.strip()}", file=sys.stderr)
+        return []
+    return p.stdout.split()
+
+
 def build(opt: str = "-O0", force: bool = False) -> int:
     out = harness.charmc_binary()
     if os.path.isfile(out) and not force:
@@ -54,6 +63,10 @@ def build(opt: str = "-O0", force: bool = False) -> int:
     os.makedirs(os.path.dirname(out), exist_ok=True)
     tmp = out + ".part"
     argv = [sys.executable, "-m", "charmi0", "build", opt, "--no-cache", "-o", tmp]
+    # charmc's backend links LLVM through std.llvm (phase 8w, D-473): the
+    # words `tools/llvm_config.py --link static` prints (host paths, never
+    # written into charmc/charmi.toml).
+    argv += llvm_link_words()
     t0 = time.monotonic()
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
