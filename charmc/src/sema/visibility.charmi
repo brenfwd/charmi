@@ -2,4 +2,749 @@
 // `visible` .. `report_private_field`, `expand_module_macros`,
 // `expand_macro_items`, `bind_pending_imports`.
 
+import ast
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import ids
+import ids.ModId
+import ids.SymId
+import ids.TypeId
+import resolve
+import resolve.SymKind
+import sema.body.BodyChecker
+import sema.body.ScopeId
+import sema.expr
+import sema.expr.NO_LABELS
+import sema.state
 import sema.state.Checker
+import sema.state.oom
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty
+import sema.state.take
+import sema.state.txt
+import sema.stub.not_ported
+import std.collections.List
+import types
+import types.Builtin
+import types.Ty
+
+// port-partial: sema.Checker.visible (8h in progress)
+/// `pub` everywhere, `pub(package)` in its package, else its module only
+/// (D-086, D-104).
+pub fn visible(ck: &Checker, sym: SymId) bool {
+    resolve.visible_from(&ck.res, &ck.ds, sym, ck.v.scope)
+}
+
+// port-partial: sema.Checker.lookup_name (8h in progress)
+/// The module-level symbol the unqualified `name` denotes in the current
+/// module (D-105); `ids.NONE` if none; an ambiguous name is N012 at `span`
+/// (None: a probe) and `resolve.ERROR_SYM`.
+pub fn lookup_name(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abort!SymId {
+    if name.len == 1 and name[0] == 95 { return Ok(ids.NONE) }
+    if hyg != 0 { return lookup_hygienic(ck, name, span, hyg) }
+    var cands = List(SymId).init(ck.alloc)
+    let r = lookup_into(ck, name, span, &mut cands)
+    cands.deinit()
+    r
+}
+
+fn lookup_into(ck: &mut Checker, name: []u8, span: ?Span, cands: &mut List(SymId)) Abort!SymId {
+    resolve.lookup_unqualified(&ck.res, &ck.ds, ck.v.scope, name, cands)?
+    if cands.len() == 0 { return Ok(ids.NONE) }
+    if cands.len() == 1 { return Ok(*(cands.get(0) ?? return Err(Abort.Internal))) }
+    match span {
+        Some(sp) => report_ambiguous(ck, name, cands.as_slice(), sp)?,
+        None => {},
+    }
+    Ok(resolve.ERROR_SYM)
+}
+
+// port-partial: sema.Checker.lookup_hygienic (8h in progress: the expansion's defining module is 8r's)
+/// A name a macro's `quote` made in hygiene context `hyg` (D-185).
+pub fn lookup_hygienic(ck: &mut Checker, name: []u8, span: ?Span, hyg: u32) Abort!SymId {
+    var key = List(u8).init(ck.alloc)
+    let made = match resolve.hkey(name, hyg, &mut key) {
+        Ok(_) => ck.res.lookup(ck.v.scope, key.as_slice()),
+        Err(e) => {
+            key.deinit()
+            return Err(e)
+        },
+    }
+    key.deinit()
+    match made {
+        Some(s) => return Ok(s),
+        None => {},
+    }
+    // TEMP(8h): `self.expansion(hyg).def_module` (8r); until then the
+    // lookup happens in the current module.
+    not_ported(ck, "sema.Checker.expansion")?
+    lookup_name(ck, name, span, 0)
+}
+
+// port-partial: sema.Checker.report_ambiguous (8h in progress)
+/// N012: `name` is supplied by two on-demand imports (D-105).
+pub fn report_ambiguous(ck: &mut Checker, name: []u8, cands: []SymId, span: Span) Abort!void {
+    var sec = List(Label).init(ck.alloc)
+    let r = ambiguous_into(ck, name, cands, span, &mut sec)
+    sec.deinit()
+    r
+}
+
+fn ambiguous_into(
+    ck: &mut Checker,
+    name: []u8,
+    cands: []SymId,
+    span: Span,
+    sec: &mut List(Label),
+) Abort!void {
+    let scope = ck.v.scope
+    for c in cands {
+        let x = *(ck.res.sym(c) ?? return Err(Abort.Internal))
+        match x.kind {
+            SymKind.Import(i) => if i.target != ids.NONE {
+                let t = *(ck.res.module(i.target) ?? return Err(Abort.Internal))
+                say(ck, "supplies module `")?
+                say_text(ck, t.module_path)?
+                say(ck, "`")?
+                let l = take(ck)?
+                let dsp = expr.node_span(ck, x.decl)
+                oom(sec.push(Label { span: dsp, message: l }))?
+            } else {
+                say(ck, "`")?
+                say(ck, name)?
+                say(ck, "` defined here")?
+                let l = take(ck)?
+                oom(sec.push(Label { span: x.name_span, message: l }))?
+            },
+            _ => {
+                say(ck, "`")?
+                say(ck, name)?
+                say(ck, "` defined here")?
+                let l = take(ck)?
+                oom(sec.push(Label { span: x.name_span, message: l }))?
+            },
+        }
+    }
+    // The help names the first candidate.
+    let first = *(cands.get(0) ?? return Err(Abort.Internal))
+    let fx = *(ck.res.sym(first) ?? return Err(Abort.Internal))
+    say(ck, "import the one you mean by name, e.g. `import ")?
+    var hinted = false
+    match fx.kind {
+        SymKind.Import(i) => if i.target != ids.NONE {
+            let t = *(ck.res.module(i.target) ?? return Err(Abort.Internal))
+            say_text(ck, t.module_path)?
+            hinted = true
+        },
+        _ => {},
+    }
+    if not hinted {
+        if fx.module != ids.NONE {
+            let m = *(ck.res.module(fx.module) ?? return Err(Abort.Internal))
+            say_text(ck, m.module_path)?
+            say(ck, ".")?
+        }
+        say(ck, name)?
+    }
+    say(ck, "` for the ")?
+    state.say_origin(ck, first)?
+    say(ck, " (a single-item import shadows on-demand ones; decisions D-105)")?
+    let help = take(ck)?
+    say(ck, "`")?
+    say(ck, name)?
+    say(ck, "` is ambiguous: it is supplied by ")?
+    var k: usize = 0
+    for c in cands {
+        if k > 0 { say(ck, " and by ")? }
+        state.say_star_source(ck, scope, c)?
+        say(ck, " (")?
+        state.say_origin(ck, c)?
+        say(ck, ")")?
+        k = k +% 1
+    }
+    let msg = take(ck)?
+    let label = txt(ck, "ambiguous name")?
+    _ = state.report_once_full(ck, "N012", msg, span, label, sec.as_slice(), Some(help))?
+    Ok({})
+}
+
+/// The module of the struct or enum `t` (`ids.NONE`: none or another type).
+fn nominal_module(ck: &Checker, t: TypeId) ModId {
+    match ck.ts.kind(t) {
+        Ty.Struct(_) => match ck.ts.struct_of(t) {
+            Some(s) => s.module ?? ids.NONE,
+            None => ids.NONE,
+        },
+        Ty.Enum(_) => match ck.ts.enum_of(t) {
+            Some(e) => e.module ?? ids.NONE,
+            None => ids.NONE,
+        },
+        _ => ids.NONE,
+    }
+}
+
+// port-partial: sema.Checker.foreign (8h in progress)
+/// The struct or enum `t` is defined in another module than the current
+/// one (built-in enums belong to every module).
+pub fn foreign(ck: &Checker, t: TypeId) bool {
+    let m = nominal_module(ck, t)
+    m != ids.NONE and m != ck.v.scope
+}
+
+// port-partial: sema.Checker.field_visible (8h in progress)
+/// Struct fields are private to the defining module unless `pub` (D-086),
+/// or `pub(package)` and seen from its package (D-104).
+pub fn field_visible(ck: &Checker, st: TypeId, idx: u32) bool {
+    let info = ck.ts.struct_of(st) ?? return true
+    let f = *(info.fields.get(idx as usize) ?? return true)
+    if f.is_pub or not foreign(ck, st) { return true }
+    let m = info.module ?? return false
+    f.pub_package and resolve.same_package(&ck.res, &ck.ds, m, ck.v.scope)
+}
+
+/// Appends a types-pool text (a field or type name).
+fn say_ts_text(ck: &mut Checker, t: Text) Abort!void {
+    let n = ck.ts.text(t).len
+    var i: usize = 0
+    while i < n {
+        let b = *(ck.ts.text(t).get(i) ?? &0)
+        let one = [b]
+        say(ck, &one)?
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port-partial: sema.Checker.report_private_field (8h in progress)
+/// N008: field `idx` of `st` is private (or package-private).
+pub fn report_private_field(ck: &mut Checker, st: TypeId, idx: u32, span: Span) Abort!void {
+    let (f, module) = match ck.ts.struct_of(st) {
+        Some(info) => (
+            *(info.fields.get(idx as usize) ?? return Err(Abort.Internal)),
+            info.module ?? ids.NONE,
+        ),
+        None => return Err(Abort.Internal),
+    }
+    // path: "its module" or `the module's path`
+    var sec_buf: [1]Label = [Label { span: span, message: diagnostics_empty() }]
+    var n_sec: usize = 0
+    match state.span_of(ck, f.span) {
+        Some(fs) => {
+            say(ck, "`")?
+            say_ts_text(ck, f.name)?
+            say(ck, "` declared here")?
+            sec_buf[0] = Label { span: fs, message: take(ck)? }
+            n_sec = 1
+        },
+        None => {},
+    }
+    if f.pub_package and module != ids.NONE {
+        let pl = state.package_label(ck, module)?
+        say(ck, "field `")?
+        say_ts_text(ck, f.name)?
+        say(ck, "` of `")?
+        say_ty(ck, st)?
+        say(ck, "` is visible only in package `")?
+        say_text(ck, pl)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        say(ck, "declare it `pub ")?
+        say_ts_text(ck, f.name)?
+        say(ck, ": ...` in ")?
+        say_path(ck, module)?
+        say(ck, " to use it from other packages (decisions D-104)")?
+        let help = take(ck)?
+        let label = txt(ck, "package-private field")?
+        return state.error_full(
+            ck,
+            "N008",
+            msg,
+            Some(span),
+            label,
+            sec_buf[0..n_sec],
+            &expr.NO_NOTES,
+            Some(help),
+        )
+    }
+    say(ck, "field `")?
+    say_ts_text(ck, f.name)?
+    say(ck, "` of `")?
+    say_ty(ck, st)?
+    say(ck, "` is private")?
+    let msg = take(ck)?
+    say(ck, "only code in ")?
+    say_path(ck, module)?
+    say(ck, " can use it; declare it `pub ")?
+    say_ts_text(ck, f.name)?
+    say(ck, ": ...` there to read it from other modules (decisions D-086)")?
+    let help = take(ck)?
+    let label = txt(ck, "private field")?
+    state.error_full(
+        ck,
+        "N008",
+        msg,
+        Some(span),
+        label,
+        sec_buf[0..n_sec],
+        &expr.NO_NOTES,
+        Some(help),
+    )
+}
+
+fn diagnostics_empty() Text { Text { start: 0, len: 0 } }
+
+// `its module`, or the module's path in backquotes.
+fn say_path(ck: &mut Checker, m: ModId) Abort!void {
+    if m == ids.NONE { return say(ck, "its module") }
+    let ms = *(ck.res.module(m) ?? return Err(Abort.Internal))
+    say(ck, "`")?
+    say_text(ck, ms.path)?
+    say(ck, "`")
+}
+
+// port-partial: sema.Checker.check_visible (8h in progress)
+/// N007 for a private (or package-private) item of another module.
+/// `isym`: the import it was reached through.
+pub fn check_visible(ck: &mut Checker, sym: SymId, isym: SymId, span: Span) Abort!void {
+    if visible(ck, sym) { return Ok({}) }
+    let x = *(ck.res.sym(sym) ?? return Err(Abort.Internal))
+    let ix = *(ck.res.sym(isym) ?? return Err(Abort.Internal))
+    let target = match ix.kind {
+        SymKind.Import(i) => i.target,
+        _ => ids.NONE,
+    }
+    say(ck, "`")?
+    say_text(ck, x.name)?
+    say(ck, "` defined here")?
+    let def = take(ck)?
+    let sec = [Label { span: x.name_span, message: def }]
+    if x.pub_package and x.module != ids.NONE {
+        let pl = state.package_label(ck, x.module)?
+        say(ck, "`")?
+        say_text(ck, x.name)?
+        say(ck, "` is visible only in package `")?
+        say_text(ck, pl)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        say(ck, "declare it `pub` in ")?
+        say_path(ck, x.module)?
+        say(ck, " to use it from other packages (decisions D-104)")?
+        let help = take(ck)?
+        let label = txt(ck, "package-private item")?
+        _ = state.report_once_full(ck, "N007", msg, span, label, &sec, Some(help))?
+        return Ok({})
+    }
+    say(ck, "`")?
+    say_text(ck, x.name)?
+    say(ck, "` is private to module `")?
+    if target != ids.NONE {
+        let t = *(ck.res.module(target) ?? return Err(Abort.Internal))
+        say_text(ck, t.module_path)?
+    } else {
+        // TEMP(8h): `R.import_text(isym.decl)` for a failed import.
+        say_text(ck, ix.name)?
+    }
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, "declare it `pub` (or `pub(package)`) in ")?
+    say_path(ck, x.module)?
+    say(ck, " to use it from other modules (decisions D-086, D-104)")?
+    let help = take(ck)?
+    let label = txt(ck, "private item")?
+    _ = state.report_once_full(ck, "N007", msg, span, label, &sec, Some(help))?
+    Ok({})
+}
+
+// port-partial: sema.Checker.check_assoc_visible (8h in progress)
+/// N007 for a private associated fn or const of a type of another module.
+pub fn check_assoc_visible(ck: &mut Checker, owner: TypeId, asym: SymId, span: Span) Abort!void {
+    if visible(ck, asym) { return Ok({}) }
+    let x = *(ck.res.sym(asym) ?? return Err(Abort.Internal))
+    say(ck, "`")?
+    say_text(ck, x.name)?
+    say(ck, "` defined here")?
+    let def = take(ck)?
+    let sec = [Label { span: x.name_span, message: def }]
+    if x.pub_package and x.module != ids.NONE {
+        let pl = state.package_label(ck, x.module)?
+        say(ck, "`")?
+        say_ty(ck, owner)?
+        say(ck, ".")?
+        say_text(ck, x.name)?
+        say(ck, "` is visible only in package `")?
+        say_text(ck, pl)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        say(ck, "declare it `pub` in ")?
+        say_path(ck, x.module)?
+        say(ck, " to use it from other packages (decisions D-104)")?
+        let help = take(ck)?
+        let label = txt(ck, "package-private item")?
+        _ = state.report_once_full(ck, "N007", msg, span, label, &sec, Some(help))?
+        return Ok({})
+    }
+    say(ck, "`")?
+    say_ty(ck, owner)?
+    say(ck, ".")?
+    say_text(ck, x.name)?
+    say(ck, "` is private to the module that defines `")?
+    say_ty(ck, owner)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    say(ck, "declare it `pub` in ")?
+    say_path(ck, x.module)?
+    say(ck, " to use it from other modules (decisions D-086)")?
+    let help = take(ck)?
+    let label = txt(ck, "private item")?
+    _ = state.report_once_full(ck, "N007", msg, span, label, &sec, Some(help))?
+    Ok({})
+}
+
+// port-partial: sema.Checker.module_member (8h in progress)
+/// The item `name` of the module the import `isym` names: N001 if none,
+/// N007 if private (the item is still returned).  `ids.NONE` after N001 or
+/// for an import that failed.
+pub fn module_member(ck: &mut Checker, isym: SymId, name: []u8, name_span: Span) Abort!SymId {
+    let ix = *(ck.res.sym(isym) ?? return Ok(ids.NONE))
+    let target = match ix.kind {
+        SymKind.Import(i) => i.target,
+        _ => ids.NONE,
+    }
+    if target == ids.NONE { return Ok(ids.NONE) }
+    match ck.res.lookup(target, name) {
+        Some(sym) => {
+            check_visible(ck, sym, isym, name_span)?
+            Ok(sym)
+        },
+        None => {
+            let t = *(ck.res.module(target) ?? return Err(Abort.Internal))
+            say(ck, "cannot find `")?
+            say(ck, name)?
+            say(ck, "` in module `")?
+            say_text(ck, t.module_path)?
+            say(ck, "`")?
+            let msg = take(ck)?
+            let label = txt(ck, "not found in this module")?
+            _ = state.report_once_full(ck, "N001", msg, name_span, label, &NO_LABELS, None)?
+            Ok(ids.NONE)
+        },
+    }
+}
+
+// port-partial: sema.Checker.variants_visible (8h in progress)
+/// The current module may use the variants of the enum `et` (D-086,
+/// D-089, D-104).
+pub fn variants_visible(ck: &Checker, et: TypeId) bool {
+    let info = match ck.ts.kind(et) {
+        Ty.Enum(_) => ck.ts.enum_of(et) ?? return true,
+        _ => return true,
+    }
+    match info.builtin {
+        Builtin.NoBuiltin => {},
+        _ => return true,
+    }
+    if info.exported or not foreign(ck, et) { return true }
+    match info.module {
+        Some(m) => info.package_exported and resolve.same_package(&ck.res, &ck.ds, m, ck.v.scope),
+        None => false,
+    }
+}
+
+// port-partial: sema.Checker.check_variant_visible (8h in progress)
+/// N007 for a `.Variant` shorthand of an enum the current module cannot
+/// name (D-086, D-089).
+pub fn check_variant_visible(ck: &mut Checker, et: TypeId, name: []u8, span: Span) Abort!void {
+    if variants_visible(ck, et) { return Ok({}) }
+    let (module, esp, pkg) = match ck.ts.enum_of(et) {
+        Some(info) => (info.module ?? ids.NONE, info.span, info.package_exported),
+        None => return Err(Abort.Internal),
+    }
+    var sec_buf: [1]Label = [Label { span: span, message: diagnostics_empty() }]
+    var n_sec: usize = 0
+    match state.span_of(ck, esp) {
+        Some(s) => {
+            say(ck, "`")?
+            say_ty(ck, et)?
+            say(ck, "` defined here")?
+            sec_buf[0] = Label { span: s, message: take(ck)? }
+            n_sec = 1
+        },
+        None => {},
+    }
+    if pkg and module != ids.NONE {
+        let pl = state.package_label(ck, module)?
+        say(ck, "variant `.")?
+        say(ck, name)?
+        say(ck, "` of `")?
+        say_ty(ck, et)?
+        say(ck, "` cannot be used here: the enum is visible only in package `")?
+        say_text(ck, pl)?
+        say(ck, "`")?
+        let msg = take(ck)?
+        say(ck, "declare `")?
+        say_ty(ck, et)?
+        say(ck, "` `pub` in ")?
+        say_path(ck, module)?
+        say(ck, " to use its variants from other packages (decisions D-104)")?
+        let help = take(ck)?
+        let label = txt(ck, "variant of a package-private enum")?
+        _ = state.report_once_full(ck, "N007", msg, span, label, sec_buf[0..n_sec], Some(help))?
+        return Ok({})
+    }
+    say(ck, "variant `.")?
+    say(ck, name)?
+    say(ck, "` of `")?
+    say_ty(ck, et)?
+    say(ck, "` cannot be used here: the enum is private to its module")?
+    let msg = take(ck)?
+    say(ck, "declare `")?
+    say_ty(ck, et)?
+    say(ck, "` `pub` in ")?
+    say_path(ck, module)?
+    say(ck, " to use its variants from other modules (decisions D-089)")?
+    let help = take(ck)?
+    let label = txt(ck, "variant of a private enum")?
+    _ = state.report_once_full(ck, "N007", msg, span, label, sec_buf[0..n_sec], Some(help))?
+    Ok({})
+}
+
+/// The local `name` (hygiene `hyg`) is bound in `scope` or a parent
+/// (`scope_entry(scope, ..) is not None`; TEMP(8h): hygiene keys are 8j's).
+fn scope_entry(bc: &BodyChecker, scope: ScopeId, name: u32) bool {
+    var sc = scope
+    var guard: usize = 0
+    while sc != ids.NONE and guard <= bc.scope_parents.len() {
+        if expr.scope_has(bc, sc, name) { return true }
+        sc = expr.scope_parent(bc, sc)
+        guard = guard +% 1
+    }
+    false
+}
+
+/// `ast.unparen`.
+pub fn unparen(ck: &Checker, e: ast.NodeId) ast.NodeId {
+    var x = e
+    var guard: u32 = 0
+    while guard < 100000 {
+        match ck.ast.get(x) {
+            Some(n) => match n.kind {
+                Kind.Paren(p) => { x = p.inner },
+                _ => return x,
+            },
+            None => return x,
+        }
+        guard = guard +% 1
+    }
+    x
+}
+
+// port-partial: sema.Checker.import_of (8h in progress)
+/// The import a module path names (`ids.NONE`: `e` is none): a name bound
+/// by an `import` of the current module not shadowed by a local of `scope`
+/// (`ids.NONE`: no locals), or `m.sub` for a `pub import` of `m`.  A path
+/// through a failed import yields that import (or `ERROR_SYM`).
+@recursive(max_depth = 1024)
+pub fn import_of(ck: &mut Checker, bc: &BodyChecker, e: ast.NodeId, scope: ScopeId) Abort!SymId {
+    let x = unparen(ck, e)
+    let n = *(ck.ast.get(x) ?? return Ok(ids.NONE))
+    match n.kind {
+        Kind.Name(nm) => {
+            if scope != ids.NONE and scope_entry(bc, scope, nm.ident.i) { return Ok(ids.NONE) }
+            let sym = lookup_sym(ck, nm.ident, Some(n.span), nm.hygiene)?
+            if sym == resolve.ERROR_SYM { return Ok(resolve.ERROR_SYM) }
+            if sym == ids.NONE { return Ok(ids.NONE) }
+            match ck.res.sym(sym) {
+                Some(s) => match s.kind {
+                    SymKind.Import(_) => Ok(sym),
+                    SymKind.Error => Ok(resolve.ERROR_SYM),
+                    _ => Ok(ids.NONE),
+                },
+                None => Ok(ids.NONE),
+            }
+        },
+        Kind.Field(f) => {
+            let base = import_of(ck, bc, f.base, scope)?
+            if base != ids.NONE {
+                if base == resolve.ERROR_SYM { return Ok(base) }
+                let target = match ck.res.sym(base) {
+                    Some(s) => match s.kind {
+                        SymKind.Import(i) => i.target,
+                        _ => ids.NONE,
+                    },
+                    None => ids.NONE,
+                }
+                if target == ids.NONE { return Ok(base) }
+                let found = ck.res.lookup(target, ck.ast.name(f.name))
+                match found {
+                    Some(sym) => match ck.res.sym(sym) {
+                        Some(s) => match s.kind {
+                            SymKind.Import(_) => {
+                                check_visible(ck, sym, base, f.name_span)?
+                                return Ok(sym)
+                            },
+                            _ => {},
+                        },
+                        None => {},
+                    },
+                    None => {},
+                }
+            }
+            full_path_import(ck, bc, x, scope)
+        },
+        _ => Ok(ids.NONE),
+    }
+}
+
+/// `lookup_name` of the AST name `s`.
+pub fn lookup_sym(ck: &mut Checker, s: ast.Sym, span: ?Span, hyg: u32) Abort!SymId {
+    var key = List(u8).init(ck.alloc)
+    match key.extend_from_slice(ck.ast.name(s)) {
+        Ok(_) => {},
+        Err(_) => {
+            key.deinit()
+            return Err(Abort.Internal)
+        },
+    }
+    let r = lookup_name(ck, key.as_slice(), span, hyg)
+    key.deinit()
+    r
+}
+
+// port-partial: sema.Checker.full_path_import (8h in progress)
+/// `a.b` after `import a.b`: the full module path names the module when `a`
+/// is not bound here (D-178).
+pub fn full_path_import(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    e: ast.NodeId,
+    scope: ScopeId,
+) Abort!SymId {
+    var segs = List(ast.Sym).init(ck.alloc)
+    let r = full_path_into(ck, bc, e, scope, &mut segs)
+    segs.deinit()
+    r
+}
+
+fn full_path_into(
+    ck: &mut Checker,
+    bc: &BodyChecker,
+    e: ast.NodeId,
+    scope: ScopeId,
+    segs: &mut List(ast.Sym),
+) Abort!SymId {
+    var cur = e
+    var guard: u32 = 0
+    while guard < 100000 {
+        let n = *(ck.ast.get(cur) ?? return Ok(ids.NONE))
+        match n.kind {
+            Kind.Field(f) => {
+                oom(segs.push(f.name))?
+                cur = unparen(ck, f.base)
+            },
+            _ => break,
+        }
+        guard = guard +% 1
+    }
+    let n = *(ck.ast.get(cur) ?? return Ok(ids.NONE))
+    let nm = match n.kind {
+        Kind.Name(nm) => nm,
+        _ => return Ok(ids.NONE),
+    }
+    if scope != ids.NONE and scope_entry(bc, scope, nm.ident.i) { return Ok(ids.NONE) }
+    let probe = lookup_sym(ck, nm.ident, None, nm.hygiene)?
+    if probe != ids.NONE { return Ok(ids.NONE) }
+    state.clear_buf(ck)
+    // The dotted path: root first (`segs` holds the fields, last first).
+    let root_len = ck.ast.name(nm.ident).len
+    var r: usize = 0
+    while r < root_len {
+        let b = *(ck.ast.name(nm.ident).get(r) ?? &0)
+        let one = [b]
+        say(ck, &one)?
+        r = r +% 1
+    }
+    var k = segs.len()
+    while k > 0 {
+        k = k - 1
+        let s = *(segs.get(k) ?? return Err(Abort.Internal))
+        say(ck, ".")?
+        let len = ck.ast.name(s).len
+        var i: usize = 0
+        while i < len {
+            let b = *(ck.ast.name(s).get(i) ?? &0)
+            let one = [b]
+            say(ck, &one)?
+            i = i +% 1
+        }
+    }
+    let found = resolve.import_by_path(&ck.res, &ck.ds, ck.v.scope, ck.buf.as_slice())
+    state.clear_buf(ck)
+    Ok(found ?? ids.NONE)
+}
+
+// --- phase 0 ---------------------------------------------------------------
+
+/// The module node of module `m`.
+fn module_items(ck: &Checker, m: ModId) ?ast.Range {
+    let ms = ck.res.module(m) ?? return None
+    let n = ck.ast.get(ms.module) ?? return None
+    match n.kind {
+        Kind.Module(md) => Some(md.items),
+        _ => None,
+    }
+}
+
+// port-partial: sema.Checker.expand_module_macros (8h in progress: the import-graph order matters only once expand_item (8r) runs)
+/// Expands the module-level macro calls of every module (D-183).  Without
+/// `expand_item` (8r) the order of the walk cannot be observed: a module
+/// with a macro item stops at I002, one without has nothing to do.
+pub fn expand_module_macros(ck: &mut Checker, ms: ModId) Abort!void { expand_macro_items(ck, ms) }
+
+// port-partial: sema.Checker.expand_macro_items (8h in progress: expand_item / define_generated are 8r's)
+/// The module-level macro calls of `ms`, in source order (D-183).
+pub fn expand_macro_items(ck: &mut Checker, ms: ModId) Abort!void {
+    let items = module_items(ck, ms) ?? return Ok({})
+    let prev = state.enter(ck, ms)
+    ck.v().macro_item_failed = false
+    var i: u32 = 0
+    while i < items.len {
+        let item = *(ck.ast.list(items).get(i as usize) ?? break)
+        let is_macro = match ck.ast.get(item) {
+            Some(n) => match n.kind {
+                Kind.MacroItem(_) => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if is_macro {
+            state.leave(ck, prev)
+            return not_ported(ck, "sema.Checker.expand_item")
+        }
+        i = i +% 1
+    }
+    state.leave(ck, prev)
+    Ok({})
+}
+
+// port-partial: sema.Checker.bind_pending_imports (8h in progress)
+/// Single-item imports of items macros generate (D-183): `pending` is set
+/// only for macro-generated items, so every case reaching one stopped at
+/// `expand_item`'s I002 first.
+pub fn bind_pending_imports(ck: &mut Checker) Abort!void {
+    var s: u32 = 0
+    while true {
+        let x = *(ck.res.sym(s) ?? break)
+        match x.kind {
+            SymKind.ItemImport(ii) => if ii.pending {
+                return not_ported(ck, "sema.Checker.bind_pending_imports")
+            },
+            _ => {},
+        }
+        s = s +% 1
+    }
+    Ok({})
+}
