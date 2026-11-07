@@ -81,6 +81,8 @@ pub const Ctx = linear struct {
     /// (function, hidden reference, place it reborrows): `name_referent`'s
     /// names, rendered by `fix_referents` once every function is lowered.
     pub referents: List((cir.FnId, u32, Place)),
+    /// `HErrWiden` id -> the `HMatch` built for it (`widen_all`).
+    pub widened: Map(u32, u32),
 
     /// A context with no entries.
     pub fn empty() Ctx {
@@ -93,6 +95,7 @@ pub const Ctx = linear struct {
             vtables: List(u32).init(heap.page()),
             vtable_list: List(cir.VTableId).init(heap.page()),
             referents: List((cir.FnId, u32, Place)).init(heap.page()),
+            widened: Map(u32, u32).init(heap.page()),
         }
     }
 
@@ -107,6 +110,7 @@ pub const Ctx = linear struct {
             vtables: List(u32).init(heap.page()),
             vtable_list: List(cir.VTableId).init(heap.page()),
             referents: List((cir.FnId, u32, Place)).init(heap.page()),
+            widened: Map(u32, u32).init(heap.page()),
         }
         errdefer c.deinit()
         fill(&mut c.functions, h.fns.len())?
@@ -125,8 +129,10 @@ pub const Ctx = linear struct {
             vtables,
             vtable_list,
             referents,
+            widened,
         } = self
         referents.deinit()
+        widened.deinit()
         functions.deinit()
         externs.deinit()
         extern_list.deinit()
@@ -307,15 +313,17 @@ pub fn add_extern(
 
 // port-partial: lower.lower_program (8m: FunctionLowerer.lower is a TEMP stub; prechecks wait for lower_for_checks)
 pub fn lower_program(
-    h: &Hir,
+    hm: &mut Hir,
     prog: &hir.HProgram,
     ts: &mut Types,
     c: &mut Cir,
     ds: &mut Diagnostics,
 ) Abort!cir.Program {
-    var ctx = Ctx.init(h)?
+    var ctx = Ctx.init(hm)?
     errdefer ctx.deinit()
     ctx.errors_reported = ds.error_count() > 0
+    widen_all(hm, ts, ds, false, &mut ctx.widened)?
+    let h: &Hir = hm
     for he in h.ids_of(prog.externs) {
         if ctx.extern_of(he).is_none() {
             let _ = add_extern(&mut ctx, h, &ds.pool, c, he)?
@@ -2178,7 +2186,11 @@ pub fn lower_operand(
         HExprKind.StructLit(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
         HExprKind.MakeEnum(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
         HExprKind.ErrorName(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
-        HExprKind.ErrWiden(_) => todo("lower.FunctionLowerer.widen_match"),
+        HExprKind.ErrWiden(_) => {
+            let m = *(fl.ctx.widened.get(&e) ?? return Err(LOWER_ERROR))
+            if m == NONE { return Err(LOWER_ERROR) }
+            lower_match(fl, h, hp, ts, c, m)
+        },
         HExprKind.Match(_) => lower_match(fl, h, hp, ts, c, e),
         HExprKind.IndexGet(_) => lower_index_get(fl, h, hp, ts, c, e),
         HExprKind.SliceGet(_) => lower_slice_get(fl, h, hp, ts, c, e),
@@ -6085,6 +6097,168 @@ fn add_iteration(fl: &mut Fl, c: &mut Cir, b: cir.BlockId, t: Text) Abort!void {
     xs.deinit()
     let bb = fl.b.block_mut(b) ?? return Err(Abort.Internal)
     bb.iterations = r
+    Ok({})
+}
+
+// ---------------------------------------------------------------------------
+// Inferred error sets (D-124)
+
+fn new_hlocal(h: &mut Hir, name: Text, ty: TypeId, span: Span) Abort!hir.LocalId {
+    h.add_local(hir.HLocal {
+        name: name,
+        ty: ty,
+        mutable: false,
+        span: span,
+        is_param: false,
+        id: -1,
+        topic: false,
+        hygiene: 0
+    })
+}
+
+fn bind_pat(h: &mut Hir, span: Span, ty: TypeId, l: hir.LocalId) Abort!hir.PatId {
+    h.add_pat(span, ty, hir.HPatKind.Bind(hir.HPatBind { local: l }))
+}
+
+fn variant_pat(h: &mut Hir, span: Span, ty: TypeId, k: u32, sub: ?hir.PatId) Abort!hir.PatId {
+    h.add_pat(span, ty, hir.HPatKind.Variant(hir.HPatVariant { variant: k as i64, sub: sub }))
+}
+
+fn arm(h: &mut Hir, pat: hir.PatId, body: hir.ExprId, span: Span) Abort!u32 {
+    let ps = [pat]
+    let r = h.run(&ps)?
+    h.add_arm(hir.HMatchArm { pats: r, body: body, span: span })
+}
+
+/// The variant of `ty` named `name` (D-124); in check-only lowering an
+/// unresolved set gives 0; otherwise None (LowerError when lowered).
+fn set_variant_of(ts: &Types, ty: TypeId, name: []u8, check_only: bool) ?u32 {
+    match ts.variant_index(ty, name) {
+        Some(k) => Some(k),
+        None => if check_only { Some(0) } else { None },
+    }
+}
+
+// port-partial: lower.FunctionLowerer.widen_match (8m: slice in progress, lowering not ported yet)
+/// `HErrWiden` `e` as the `match` it means, made in `h` (charmi0 builds it
+/// when it lowers `e`; charmc builds every one before lowering, since
+/// lowering reads the HIR only).  NONE: not representable (I001 when
+/// lowered).
+pub fn widen_match(
+    h: &mut Hir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    e: hir.ExprId,
+    check_only: bool,
+) Abort!u32 {
+    let x = *(h.expr(e) ?? return Err(LOWER_ERROR))
+    let inner = match x.kind {
+        HExprKind.ErrWiden(w) => w.expr,
+        _ => return Err(LOWER_ERROR),
+    }
+    let span = x.span
+    let src = (h.expr(inner) ?? return Err(LOWER_ERROR)).ty
+    let dst = x.ty
+    let (src_args, dst_args) = match (ts.enum_of(src), ts.enum_of(dst)) {
+        (Some(a), Some(b)) => (a.args, b.args),
+        _ => return Ok(NONE),
+    }
+    var arms = List(u32).init(heap.page())
+    errdefer arms.deinit()
+    if types.is_result(ts, dst) {
+        let ok_t = ts.elem(dst_args, 0)
+        let err_src = ts.elem(src_args, 1)
+        let err_dst = ts.elem(dst_args, 1)
+        let okn = ds.text("$ok")?
+        let errn = ds.text("$err")?
+        let ok_local = new_hlocal(h, okn, ok_t, span)?
+        let err_local = new_hlocal(h, errn, err_src, span)?
+        let ob = bind_pat(h, span, ok_t, ok_local)?
+        let ok_pat = variant_pat(h, span, src, types.OK_VARIANT, Some(ob))?
+        let okr = h.add_expr(ok_t, span, HExprKind.LocalRef(hir.HLocalRef { local: ok_local }))?
+        let ok_body = h.add_expr(dst, span, HExprKind.MakeEnum(hir.HMakeEnum {
+            variant: types.OK_VARIANT as i64,
+            payload: Some(okr)
+        }))?
+        let eb = bind_pat(h, span, err_src, err_local)?
+        let err_pat = variant_pat(h, span, src, types.ERR_VARIANT, Some(eb))?
+        let er = h.add_expr(err_src, span, HExprKind.LocalRef(hir.HLocalRef { local: err_local }))?
+        let widened = h.add_expr(err_dst, span, HExprKind.ErrWiden(hir.HErrWiden { expr: er }))?
+        let err_body = h.add_expr(dst, span, HExprKind.MakeEnum(hir.HMakeEnum {
+            variant: types.ERR_VARIANT as i64,
+            payload: Some(widened)
+        }))?
+        oom(arms.push(arm(h, ok_pat, ok_body, span)?))?
+        oom(arms.push(arm(h, err_pat, err_body, span)?))?
+    } else {
+        let n = types.variant_count(ts, src)
+        var k: u32 = 0
+        while k < n {
+            let (vname, payload) = {
+                let en = ts.enum_of(src) ?? return Err(LOWER_ERROR)
+                let v = en.variants.get(k as usize) ?? return Err(LOWER_ERROR)
+                (v.name, v.payload)
+            }
+            let j = set_variant_of(ts, dst, ts.text(vname), check_only) ?? {
+                arms.deinit()
+                return Ok(NONE)
+            }
+            match payload {
+                None => {
+                    let pat = variant_pat(h, span, src, k, None)?
+                    let body = h.add_expr(dst, span, HExprKind.MakeEnum(hir.HMakeEnum {
+                        variant: j as i64,
+                        payload: None
+                    }))?
+                    oom(arms.push(arm(h, pat, body, span)?))?
+                },
+                Some(pt) => {
+                    let pn = ds.text("$payload")?
+                    let p = new_hlocal(h, pn, pt, span)?
+                    let bp = bind_pat(h, span, pt, p)?
+                    let pat = variant_pat(h, span, src, k, Some(bp))?
+                    let pr = h.add_expr(pt, span, HExprKind.LocalRef(hir.HLocalRef { local: p }))?
+                    let body = h.add_expr(dst, span, HExprKind.MakeEnum(hir.HMakeEnum {
+                        variant: j as i64,
+                        payload: Some(pr)
+                    }))?
+                    oom(arms.push(arm(h, pat, body, span)?))?
+                },
+            }
+            k = k +% 1
+        }
+    }
+    let r = h.run(arms.as_slice())?
+    arms.deinit()
+    h.add_expr(dst, span, HExprKind.Match(hir.HMatch {
+        scrutinee: inner,
+        arms: r,
+        match_span: span,
+        ref_mode: diagnostics.EMPTY
+    }))
+}
+
+/// Builds the `match` of every `HErrWiden` of `h` (including those the
+/// built matches contain) into `out` (ErrWiden id -> HMatch id or NONE).
+pub fn widen_all(
+    h: &mut Hir,
+    ts: &Types,
+    ds: &mut Diagnostics,
+    check_only: bool,
+    out: &mut Map(u32, u32),
+) Abort!void {
+    var i: u32 = 0
+    while (i as usize) < h.exprs.len() {
+        let is_widen = match (h.expr(i) ?? return Err(Abort.Internal)).kind {
+            HExprKind.ErrWiden(_) => true,
+            _ => false,
+        }
+        if is_widen and not out.contains(&i) {
+            let m = widen_match(h, ts, ds, i, check_only)?
+            let _ = oom2(out.insert(i, m))?
+        }
+        i = i +% 1
+    }
     Ok({})
 }
 
