@@ -1,0 +1,1852 @@
+// staticlink: static executables (phase 8x port of charmi0/staticlink.py;
+// decisions D-447..D-453, D-459, D-501..D-504, D-510, D-511): the LLVM-libc
+// and OpenSSL directories, the static link command, the ELF / ar readers
+// and the undefined-symbol and static-PIE checks.
+//
+// Representation: a path list or command is a `List(u8)` of NUL-terminated
+// words (cheaders.add_word); a symbol set is a `Syms` (names in one buffer,
+// sorted and deduplicated by `finish`).  Divergence (D-1042): charmi0's
+// per-process caches of archive indexes (`_index_cache`, `_family_cache`)
+// are not kept; each call reads the archive again.
+
+import cheaders
+import cheaders.add_word
+import cheaders.at
+import cheaders.find
+import cheaders.path_join
+import cheaders.sub
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.testing
+import support.pyfmt
+import support.sort
+
+// from: staticlink.REQUIRED_FILES
+pub const REQUIRED_FILES: [4][]u8 = ["lib/libc.a", "lib/crt1.o", "lib/crti.o", "lib/crtn.o"]
+// from: staticlink.LIBC_ENV
+pub const LIBC_ENV: []u8 = "CHARMI0_LLVM_LIBC"
+// from: staticlink.CACHE_ENV
+pub const CACHE_ENV: []u8 = "CHARMI0_LLVM_LIBC_CACHE"
+// from: staticlink.OPENSSL_ENV
+pub const OPENSSL_ENV: []u8 = "CHARMI0_OPENSSL"
+// from: staticlink.OPENSSL_REQUIRED
+pub const OPENSSL_REQUIRED: [2][]u8 = ["lib/libcrypto.a", "include/openssl/opensslv.h"]
+// from: staticlink.STARTUP_C_FUNCTIONS
+pub const STARTUP_C_FUNCTIONS: [11][]u8 = [
+    "getauxval",
+    "mmap",
+    "mprotect",
+    "munmap",
+    "pthread_attr_destroy",
+    "pthread_attr_init",
+    "pthread_attr_setstack",
+    "pthread_create",
+    "pthread_join",
+    "signal",
+    "write",
+]
+// from: staticlink.COMPILER_EMITTED
+pub const COMPILER_EMITTED: [23][]u8 = [
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "bcmp",
+    "fmod",
+    "fmodf",
+    "floor",
+    "floorf",
+    "ceil",
+    "ceilf",
+    "trunc",
+    "truncf",
+    "round",
+    "roundf",
+    "roundeven",
+    "roundevenf",
+    "fma",
+    "fmaf",
+    "rint",
+    "rintf",
+    "nearbyint",
+    "nearbyintf",
+]
+// from: staticlink.LIBS_IN_LIBC
+pub const LIBS_IN_LIBC: [5][]u8 = ["c", "m", "pthread", "rt", "util"]
+// from: staticlink.RSTART_SYMBOL
+pub const RSTART_SYMBOL: []u8 = "__charmi_rstart"
+// from: staticlink.MALLOC_MEMBER
+pub const MALLOC_MEMBER: []u8 = "wrappers_c.cpp.o"
+// from: staticlink.SHT_SYMTAB
+const SHT_SYMTAB: u64 = 2
+// from: staticlink.STB_GLOBAL
+const STB_GLOBAL: u64 = 1
+// from: staticlink.STB_WEAK
+const STB_WEAK: u64 = 2
+// from: staticlink.SHT_RELA
+const SHT_RELA: u64 = 4
+// from: staticlink.SHT_REL
+const SHT_REL: u64 = 9
+// from: staticlink.SHF_ALLOC
+const SHF_ALLOC: u64 = 2
+
+// from: staticlink.LINKER_SYMBOLS
+pub const LINKER_SYMBOLS: [22][]u8 = [
+    "_GLOBAL_OFFSET_TABLE_",
+    "__ehdr_start",
+    "__bss_start",
+    "_edata",
+    "_end",
+    "etext",
+    "_etext",
+    "edata",
+    "end",
+    "__init_array_start",
+    "__init_array_end",
+    "__preinit_array_start",
+    "__preinit_array_end",
+    "__fini_array_start",
+    "__fini_array_end",
+    "__executable_start",
+    "__rela_iplt_start",
+    "__rela_iplt_end",
+    "__dso_handle",
+    "_DYNAMIC",
+    "__global_pointer$",
+    "_TLS_MODULE_BASE_",
+]
+
+fn one_of(s: []u8, words: [][]u8) bool {
+    for w in words {
+        if mem.eql(u8, w, s) { return true }
+    }
+    false
+}
+
+// from: staticlink.LIBS_REFUSED
+/// Why a static build refuses `@link` library `lib` (None: it does not).
+pub fn lib_refused(lib: []u8) ?[]u8 {
+    if mem.eql(u8, lib, "dl") {
+        return Some("`dlopen` needs a dynamic loader, which static executables do not have")
+    }
+    if mem.eql(u8, lib, "ssl") {
+        return Some("libssl is not built for static executables; std has no TLS")
+    }
+    None
+}
+
+// from: staticlink.REPLACEMENTS
+/// What a missing function is replaced by, for the D012 help (D-450).
+pub fn replacement(name: []u8) ?[]u8 {
+    if mem.eql(u8, name, "dlopen") or mem.eql(u8, name, "dlsym") {
+        return Some(
+            "static executables have no dynamic loader; link the code in, or build without `--static`",
+        )
+    }
+    if mem.eql(u8, name, "gethostbyname") {
+        return Some("use `getaddrinfo` or `std.net` (`net.resolve`)")
+    }
+    if mem.eql(u8, name, "getpwnam") or mem.eql(u8, name, "getpwuid") {
+        return Some("static executables have no name service switch; read `/etc/passwd` yourself")
+    }
+    None
+}
+
+// -- symbol sets ------------------------------------------------------------------
+
+const Sp = struct {
+    start: u32,
+    len: u32,
+}
+
+/// A set of symbol names (insert, then `finish` before `contains`).
+pub const Syms = linear struct {
+    buf: List(u8),
+    ids: List(Sp),
+
+    pub fn init() Syms { Syms { buf: List(u8).init(heap.page()), ids: List(Sp).init(heap.page()) } }
+
+    pub fn deinit(self: Self) void {
+        let Syms { buf, ids } = self
+        buf.deinit()
+        ids.deinit()
+    }
+
+    pub fn add(self: &mut Self, name: []u8) AllocError!void {
+        let s = u32.try_from(self.buf.len()) ?? 0
+        let l = u32.try_from(name.len) ?? 0
+        self.buf.extend_from_slice(name)?
+        self.ids.push(Sp { start: s, len: l })
+    }
+
+    pub fn len(self: &Self) usize { self.ids.len() }
+
+    /// The `i`th name (sorted order once finished).
+    pub fn get(self: &Self, i: usize) []u8 {
+        match self.ids.get(i) {
+            Some(p) => sub(
+                self.buf.as_slice(),
+                p.start as usize,
+                (p.start as usize) +% (p.len as usize),
+            ),
+            None => "",
+        }
+    }
+
+    /// Adds every name of `other`.
+    pub fn add_all(self: &mut Self, other: &Syms) AllocError!void {
+        var i: usize = 0
+        while i < other.len() {
+            self.add(other.get(i))?
+            i = i +% 1
+        }
+        Ok({})
+    }
+
+    /// Sorts by bytes (Python's str order) and drops duplicates.
+    pub fn finish(self: &mut Self) AllocError!void {
+        sort.sort_ctx(Sp, List(u8), &mut self.ids, &self.buf, sp_less)?
+        var keep = List(Sp).init(heap.page())
+        errdefer keep.deinit()
+        var i: usize = 0
+        while i < self.ids.len() {
+            let p = *(self.ids.get(i) ?? break)
+            let dup = match keep.get(keep.len() -% 1) {
+                Some(q) => mem.eql(u8, sp_text(&self.buf, q), sp_text(&self.buf, &p)),
+                None => false,
+            }
+            if not dup { keep.push(p)? }
+            i = i +% 1
+        }
+        self.ids.clear()
+        self.ids.extend_from_slice(keep.as_slice())?
+        keep.deinit()
+        Ok({})
+    }
+
+    /// True if `name` is in the (finished) set.
+    pub fn contains(self: &Self, name: []u8) bool {
+        var lo: usize = 0
+        var hi = self.ids.len()
+        while lo < hi {
+            let mid = lo +% (hi -% lo) / 2
+            let m = self.get(mid)
+            if mem.eql(u8, m, name) { return true }
+            if sort.bytes_less(m, name) { lo = mid +% 1 } else { hi = mid }
+        }
+        false
+    }
+}
+
+fn sp_text(buf: &List(u8), p: &Sp) []u8 {
+    sub(buf.as_slice(), p.start as usize, (p.start as usize) +% (p.len as usize))
+}
+
+fn sp_less(buf: &List(u8), a: &Sp, b: &Sp) bool {
+    sort.bytes_less(sp_text(buf, a), sp_text(buf, b))
+}
+
+// -- little-endian reads --------------------------------------------------------
+
+fn le(d: []u8, off: u64, n: u64) u64 {
+    var v: u64 = 0
+    var k = n
+    while k > 0 {
+        k = k -% 1
+        let i = usize.try_from(off +% k) ?? return 0
+        let b = match d.get(i) { Some(x) => *x, None => return 0 }
+        v = (v *% 256) | (b as u64)
+    }
+    v
+}
+
+fn u16_at(d: []u8, off: u64) u64 { le(d, off, 2) }
+
+fn u32_at(d: []u8, off: u64) u64 { le(d, off, 4) }
+
+fn u64_at(d: []u8, off: u64) u64 { le(d, off, 8) }
+
+fn byte_at(d: []u8, off: u64) u64 { le(d, off, 1) }
+
+fn dlen(d: []u8) u64 { d.len as u64 }
+
+fn is_elf64le(d: []u8) bool {
+    d.len >= 64 and mem.starts_with(u8, d, "\x7fELF") and at(d, 4) == 2 and at(d, 5) == 1
+}
+
+fn find_nul(d: []u8, start: u64, end: u64) ?u64 {
+    var i = start
+    while i < end and i < dlen(d) {
+        if byte_at(d, i) == 0 { return Some(i) }
+        i = i +% 1
+    }
+    None
+}
+
+fn slice64(d: []u8, a: u64, b: u64) []u8 {
+    let x = usize.try_from(a) ?? return ""
+    let y = usize.try_from(b) ?? return ""
+    sub(d, x, y)
+}
+
+// -- directories -----------------------------------------------------------------
+
+// port-partial: staticlink.builtins_name (8x in progress)
+pub fn builtins_name(arch: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("libclang_rt.builtins-")?
+    out.extend_from_slice(arch)?
+    out.extend_from_slice(".a")
+}
+
+fn env_strip(env: &Env, name: []u8) []u8 { cheaders.strip(env.vars().get(name) ?? "") }
+
+// port-partial: staticlink.cache_root (8x in progress)
+/// `$CHARMI0_LLVM_LIBC_CACHE`, else `$XDG_CACHE_HOME/charmi0/llvm-libc`,
+/// else `~/.cache/charmi0/llvm-libc`.
+pub fn cache_root(env: &Env, out: &mut List(u8)) AllocError!void {
+    let e = env_strip(env, CACHE_ENV)
+    if e.len != 0 { return out.extend_from_slice(e) }
+    let xdg = env_strip(env, "XDG_CACHE_HOME")
+    if xdg.len != 0 {
+        out.extend_from_slice(xdg)?
+    } else {
+        path_join(out, env.vars().get("HOME") ?? "~", ".cache")?
+    }
+    out.extend_from_slice("/charmi0/llvm-libc")
+}
+
+fn is_file(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.File),
+        Err(_) => false,
+    }
+}
+
+fn why_q(why: &mut List(u8), a: []u8, b: []u8, c: []u8) AllocError!void {
+    why.extend_from_slice("`")?
+    why.extend_from_slice(a)?
+    why.extend_from_slice(b)?
+    why.extend_from_slice(c)
+}
+
+// port-partial: staticlink.check_dir (8x in progress)
+/// Why `path` is no LLVM-libc directory for `arch` (nothing when it is).
+pub fn check_dir(env: &Env, path: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    if not cheaders.is_dir(env, path) { return why_q(why, path, "` is not a directory", "") }
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    b.extend_from_slice("lib/")?
+    builtins_name(arch, &mut b)?
+    var k: usize = 0
+    while k < 5 {
+        let rel = if k < 4 {
+            match REQUIRED_FILES.get(k) { Some(r) => *r, None => "" }
+        } else {
+            b.as_slice()
+        }
+        p.clear()
+        path_join(&mut p, path, rel)?
+        if not is_file(env, p.as_slice()) {
+            why_q(why, path, "` has no `", rel)?
+            why.extend_from_slice("`")?
+            break
+        }
+        k = k +% 1
+    }
+    if why.len() == 0 {
+        p.clear()
+        path_join(&mut p, path, "include")?
+        if not cheaders.is_dir(env, p.as_slice()) { why_q(why, path, "` has no `include/`", "")? }
+    }
+    b.deinit()
+    p.deinit()
+    Ok({})
+}
+
+fn mtime_ns(env: &Env, p: []u8) i64 { cheaders.file_stamp(env, p).mtime_ns }
+
+// The names in directory `root`, sorted, NUL-terminated into `out`.
+fn listdir_sorted(env: &Env, root: []u8, out: &mut Syms) AllocError!bool {
+    var d = match fs.Dir.open(env.fs(), root) {
+        Ok(d) => d,
+        Err(_) => return Ok(false),
+    }
+    loop {
+        match d.next() {
+            Ok(Some(e)) => {
+                if out.add(e.name()).is_err() {
+                    let _ = d.close()
+                    return Err(AllocError.OutOfMemory)
+                }
+            },
+            _ => break,
+        }
+    }
+    let _ = d.close()
+    out.finish()?
+    Ok(true)
+}
+
+// Entries by (mtime, path) newest first: insertion into `out` keeping order.
+const Dated = struct {
+    t: i64,
+    at: u32,
+}
+
+fn newest_first(found: &mut List(Dated), names: &List(u8), out: &mut List(u8)) AllocError!void {
+    // found.sort(reverse=True): by mtime, then path, both descending.
+    var i: usize = 1
+    while i < found.len() {
+        var j = i
+        while j > 0 {
+            let a = *(found.get(j -% 1) ?? break)
+            let b = *(found.get(j) ?? break)
+            let pa = cheaders.word_at(names.as_slice(), a.at as usize)
+            let pb = cheaders.word_at(names.as_slice(), b.at as usize)
+            let less = a.t < b.t or (a.t == b.t and sort.bytes_less(pa, pb))
+            if not less { break }
+            found.swap(j -% 1, j)
+            j = j -% 1
+        }
+        i = i +% 1
+    }
+    for f in found.as_slice() { add_word(out, cheaders.word_at(names.as_slice(), f.at as usize))? }
+    Ok({})
+}
+
+// port-partial: staticlink.cache_entries (8x in progress)
+/// The complete cache entries for `arch`, newest first, into `out`.
+pub fn cache_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
+    entries(env, arch, false, out)
+}
+
+fn entries(env: &Env, arch: []u8, openssl: bool, out: &mut List(u8)) AllocError!void {
+    var root = List(u8).init(heap.page())
+    errdefer root.deinit()
+    cache_root(env, &mut root)?
+    var names = Syms.init()
+    errdefer names.deinit()
+    var found = List(Dated).init(heap.page())
+    errdefer found.deinit()
+    var paths = List(u8).init(heap.page())
+    errdefer paths.deinit()
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    var dash = List(u8).init(heap.page())
+    errdefer dash.deinit()
+    dash.push(45)?
+    dash.extend_from_slice(arch)?
+    dash.push(45)?
+    if listdir_sorted(env, root.as_slice(), &mut names)? {
+        var i: usize = 0
+        while i < names.len() {
+            let name = names.get(i)
+            i = i +% 1
+            d.clear()
+            path_join(&mut d, root.as_slice(), name)?
+            let n0 = d.len()
+            d.extend_from_slice("/COMPLETE")?
+            let is_ssl = mem.starts_with(u8, name, "openssl-")
+            if is_ssl != openssl { continue }
+            if not find(name, dash.as_slice()) or not is_file(env, d.as_slice()) { continue }
+            let t = mtime_ns(env, d.as_slice())
+            d.truncate(n0)
+            why.clear()
+            if openssl {
+                check_openssl_dir(env, d.as_slice(), &mut why)?
+            } else {
+                check_dir(env, d.as_slice(), arch, &mut why)?
+            }
+            if why.len() != 0 { continue }
+            let at_ = u32.try_from(cheaders.word_count(paths.as_slice())) ?? 0
+            add_word(&mut paths, d.as_slice())?
+            found.push(Dated { t: t, at: at_ })?
+        }
+    }
+    newest_first(&mut found, &paths, out)?
+    dash.deinit()
+    why.deinit()
+    d.deinit()
+    paths.deinit()
+    found.deinit()
+    names.deinit()
+    root.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.find_libc (8x in progress)
+/// The LLVM-libc directory for `arch` into `out`, or why none: `explicit`
+/// (`--llvm-libc`, `[build] llvm-libc`), else `$CHARMI0_LLVM_LIBC`, else the
+/// newest cache entry.
+pub fn find_libc(
+    env: &Env,
+    arch: []u8,
+    explicit: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    if explicit.len != 0 {
+        check_dir(env, explicit, arch, why)?
+        if why.len() != 0 { return Ok(false) }
+        out.extend_from_slice(explicit)?
+        return Ok(true)
+    }
+    let e = env_strip(env, LIBC_ENV)
+    if e.len != 0 {
+        var w = List(u8).init(heap.page())
+        errdefer w.deinit()
+        check_dir(env, e, arch, &mut w)?
+        if w.len() != 0 {
+            why.extend_from_slice("`$CHARMI0_LLVM_LIBC`: ")?
+            why.extend_from_slice(w.as_slice())?
+            w.deinit()
+            return Ok(false)
+        }
+        w.deinit()
+        out.extend_from_slice(e)?
+        return Ok(true)
+    }
+    var got = List(u8).init(heap.page())
+    errdefer got.deinit()
+    cache_entries(env, arch, &mut got)?
+    if got.len() > 0 {
+        out.extend_from_slice(cheaders.word_at(got.as_slice(), 0))?
+        got.deinit()
+        return Ok(true)
+    }
+    got.deinit()
+    why.extend_from_slice("no complete entry for `")?
+    why.extend_from_slice(arch)?
+    why.extend_from_slice("` in `")?
+    cache_root(env, why)?
+    why.extend_from_slice("`")?
+    Ok(false)
+}
+
+fn is_hex(b: u8) bool { (b >= 48 and b <= 57) or (b >= 97 and b <= 102) }
+
+// The 12 hex digits after the first `prefix` in `text` followed by them.
+fn hex12_after(text: []u8, prefix: []u8) ?[]u8 {
+    var i: usize = 0
+    while i +% prefix.len <= text.len {
+        if mem.eql(u8, sub(text, i, i +% prefix.len), prefix) {
+            let s = i +% prefix.len
+            var k: usize = 0
+            while k < 12 and is_hex(at(text, s +% k)) and s +% k < text.len { k = k +% 1 }
+            if k == 12 { return Some(sub(text, s, s +% 12)) }
+        }
+        i = i +% 1
+    }
+    None
+}
+
+// port-partial: staticlink.libc_recipe (8x in progress)
+/// The recipe hash of an LLVM-libc directory (the `recipe HASH` of its
+/// VERSION file, else the 12 hex digits ending its name), or nothing.
+pub fn libc_recipe(env: &Env, libc_dir: []u8, out: &mut List(u8)) AllocError!void {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    path_join(&mut p, libc_dir, "VERSION")?
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    if env.fs().read_into(p.as_slice(), &mut text).is_ok() {
+        match hex12_after(text.as_slice(), "recipe ") {
+            Some(h) => {
+                out.extend_from_slice(h)?
+                text.deinit()
+                p.deinit()
+                return Ok({})
+            },
+            None => {},
+        }
+    }
+    text.deinit()
+    p.deinit()
+    // basename(normpath(dir)): trailing slashes dropped.
+    var e = libc_dir.len
+    while e > 1 and at(libc_dir, e -% 1) == 47 { e = e -% 1 }
+    let base = cheaders.basename(sub(libc_dir, 0, e))
+    if base.len >= 13 and at(base, base.len -% 13) == 45 {
+        let h = sub(base, base.len -% 12, base.len)
+        var ok = true
+        for b in h {
+            if not is_hex(b) { ok = false }
+        }
+        if ok { out.extend_from_slice(h)? }
+    }
+    Ok({})
+}
+
+// port-partial: staticlink.check_openssl_dir (8x in progress)
+pub fn check_openssl_dir(env: &Env, path: []u8, why: &mut List(u8)) AllocError!void {
+    if not cheaders.is_dir(env, path) { return why_q(why, path, "` is not a directory", "") }
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    for rel in &OPENSSL_REQUIRED {
+        p.clear()
+        path_join(&mut p, path, rel)?
+        if not is_file(env, p.as_slice()) {
+            why_q(why, path, "` has no `", rel)?
+            why.extend_from_slice("`")?
+            break
+        }
+    }
+    p.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.openssl_entries (8x in progress)
+pub fn openssl_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
+    entries(env, arch, true, out)
+}
+
+// port-partial: staticlink.openssl_built_against (8x in progress)
+pub fn openssl_built_against(env: &Env, dir: []u8, out: &mut List(u8)) AllocError!void {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    path_join(&mut p, dir, "VERSION")?
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    if env.fs().read_into(p.as_slice(), &mut text).is_ok() {
+        match hex12_after(text.as_slice(), "built against LLVM-libc ") {
+            Some(h) => out.extend_from_slice(h)?,
+            None => {},
+        }
+    }
+    text.deinit()
+    p.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.find_openssl (8x in progress)
+/// The OpenSSL directory for `arch` into `out`, or why none.
+pub fn find_openssl(
+    env: &Env,
+    arch: []u8,
+    libc_dir: []u8,
+    explicit: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    if explicit.len != 0 {
+        check_openssl_dir(env, explicit, why)?
+        if why.len() != 0 { return Ok(false) }
+        out.extend_from_slice(explicit)?
+        return Ok(true)
+    }
+    let e = env_strip(env, OPENSSL_ENV)
+    if e.len != 0 {
+        var w = List(u8).init(heap.page())
+        errdefer w.deinit()
+        check_openssl_dir(env, e, &mut w)?
+        if w.len() != 0 {
+            why.extend_from_slice("`$CHARMI0_OPENSSL`: ")?
+            why.extend_from_slice(w.as_slice())?
+            w.deinit()
+            return Ok(false)
+        }
+        w.deinit()
+        out.extend_from_slice(e)?
+        return Ok(true)
+    }
+    var want = List(u8).init(heap.page())
+    errdefer want.deinit()
+    if libc_dir.len != 0 { libc_recipe(env, libc_dir, &mut want)? }
+    var ents = List(u8).init(heap.page())
+    errdefer ents.deinit()
+    openssl_entries(env, arch, &mut ents)?
+    var stale = List(u8).init(heap.page())
+    errdefer stale.deinit()
+    var have = List(u8).init(heap.page())
+    errdefer have.deinit()
+    var found = false
+    var k: usize = 0
+    while k < cheaders.word_count(ents.as_slice()) {
+        let d = cheaders.word_at(ents.as_slice(), k)
+        k = k +% 1
+        have.clear()
+        openssl_built_against(env, d, &mut have)?
+        if want.len() == 0 or mem.eql(u8, have.as_slice(), want.as_slice()) {
+            out.extend_from_slice(d)?
+            found = true
+            break
+        }
+        if stale.len() > 0 { stale.extend_from_slice(", ")? }
+        stale.extend_from_slice(cheaders.basename(d))?
+    }
+    if not found {
+        if stale.len() > 0 {
+            why.extend_from_slice("the OpenSSL entries in `")?
+            cache_root(env, why)?
+            why.extend_from_slice("` (")?
+            why.extend_from_slice(stale.as_slice())?
+            why.extend_from_slice(") were built against another LLVM-libc than `")?
+            why.extend_from_slice(libc_dir)?
+            why.extend_from_slice("` (recipe ")?
+            why.extend_from_slice(want.as_slice())?
+            why.extend_from_slice(")")?
+        } else {
+            why.extend_from_slice("no complete OpenSSL entry for `")?
+            why.extend_from_slice(arch)?
+            why.extend_from_slice("` in `")?
+            cache_root(env, why)?
+            why.extend_from_slice("`")?
+        }
+    }
+    have.deinit()
+    stale.deinit()
+    ents.deinit()
+    want.deinit()
+    Ok(found)
+}
+
+// port-partial: staticlink.rand_seed_problem (8x in progress)
+/// Nothing when `configuration.h` seeds from `getrandom` only, else why not.
+pub fn rand_seed_problem(text: []u8, path: []u8, why: &mut List(u8)) AllocError!void {
+    var seeds = Syms.init()
+    errdefer seeds.deinit()
+    // ^\s*#\s*define\s+(OPENSSL_RAND_SEED_[A-Z0-9_]+)  (re.M)
+    var i: usize = 0
+    while i < text.len {
+        var j = i
+        while j < text.len and at(text, j) != 10 { j = j +% 1 }
+        let ln = sub(text, i, j)
+        i = j +% 1
+        var k: usize = 0
+        while k < ln.len and is_ws(at(ln, k)) { k = k +% 1 }
+        if at(ln, k) != 35 or k >= ln.len { continue }
+        k = k +% 1
+        while k < ln.len and is_ws(at(ln, k)) { k = k +% 1 }
+        if not mem.starts_with(u8, sub(ln, k, ln.len), "define") { continue }
+        k = k +% 6
+        let s0 = k
+        while k < ln.len and is_ws(at(ln, k)) { k = k +% 1 }
+        if k == s0 { continue }
+        let pre = "OPENSSL_RAND_SEED_"
+        if not mem.starts_with(u8, sub(ln, k, ln.len), pre) { continue }
+        let s = k
+        k = k +% pre.len
+        let s1 = k
+        while k < ln.len and
+            ((at(ln, k) >= 65 and at(ln, k) <= 90) or
+                (at(ln, k) >= 48 and at(ln, k) <= 57) or
+                at(ln, k) == 95) {
+            k = k +% 1
+        }
+        if k == s1 { continue }
+        seeds.add(sub(ln, s, k))?
+    }
+    seeds.finish()?
+    if not (seeds.len() == 1 and mem.eql(u8, seeds.get(0), "OPENSSL_RAND_SEED_GETRANDOM")) {
+        why_q(why, path, "` defines ", "")?
+        if seeds.len() == 0 {
+            why.extend_from_slice("no OPENSSL_RAND_SEED_*")?
+        } else {
+            var n: usize = 0
+            while n < seeds.len() {
+                if n > 0 { why.extend_from_slice(", ")? }
+                why.extend_from_slice(seeds.get(n))?
+                n = n +% 1
+            }
+        }
+        why.extend_from_slice(", expected only OPENSSL_RAND_SEED_GETRANDOM")?
+    }
+    seeds.deinit()
+    Ok({})
+}
+
+fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
+
+// port-partial: staticlink.is_clang (8x in progress)
+/// `cc` (NUL words) drives clang: `clang`, `clang-21`, `zig cc`.
+pub fn is_clang(cc: []u8) bool { cheaders.is_clang_like(cc) }
+
+// port-partial: staticlink.uses_triple_flag (8x in progress)
+pub fn uses_triple_flag(cc: []u8) bool {
+    cc.len > 0 and find(cheaders.basename(cheaders.word_at(cc, 0)), "clang")
+}
+
+// port-partial: staticlink.link_flags (8x in progress)
+/// The `-l` flags of the `@link` libraries (NUL words) of a static build
+/// into `flags`, and the refused ones as `lib\0reason\0` pairs into
+/// `refused`.
+pub fn link_flags(libs: []u8, flags: &mut List(u8), refused: &mut List(u8)) AllocError!void {
+    var f = List(u8).init(heap.page())
+    errdefer f.deinit()
+    var k: usize = 0
+    while k < cheaders.word_count(libs) {
+        let lib = cheaders.word_at(libs, k)
+        k = k +% 1
+        if one_of(lib, &LIBS_IN_LIBC) { continue }
+        match lib_refused(lib) {
+            Some(r) => {
+                add_word(refused, lib)?
+                add_word(refused, r)?
+                continue
+            },
+            None => {},
+        }
+        f.clear()
+        f.extend_from_slice("-l")?
+        f.extend_from_slice(lib)?
+        if not cheaders.word_in(flags.as_slice(), f.as_slice()) { add_word(flags, f.as_slice())? }
+    }
+    f.deinit()
+    Ok({})
+}
+
+fn add_joined(cmd: &mut List(u8), a: []u8, b: []u8) AllocError!void {
+    path_join(cmd, a, b)?
+    cmd.push(0)
+}
+
+// port-partial: staticlink.static_link_command (8x in progress)
+/// The command (NUL words into `cmd`) that links `obj_path` into the static
+/// executable `output` against `libc_dir`; with `stub_path` a static-PIE.
+pub fn static_link_command(
+    cc: []u8,
+    libc_dir: []u8,
+    triple: []u8,
+    arch: []u8,
+    obj_path: []u8,
+    output: []u8,
+    link_args: []u8,
+    libs: []u8,
+    openssl_dir: []u8,
+    stub_path: []u8,
+    cmd: &mut List(u8),
+) AllocError!void {
+    var lib = List(u8).init(heap.page())
+    errdefer lib.deinit()
+    path_join(&mut lib, libc_dir, "lib")?
+    let l = lib.as_slice()
+    cmd.extend_from_slice(cc)?
+    if uses_triple_flag(cc) {
+        cmd.extend_from_slice("--target=")?
+        cmd.extend_from_slice(triple)?
+        cmd.push(0)?
+    }
+    if stub_path.len == 0 {
+        for w in &STATIC_FLAGS { add_word(cmd, w)? }
+        add_word(cmd, output)?
+    } else {
+        if uses_triple_flag(cc) {
+            add_word(cmd, "-static-pie")?
+        } else {
+            add_word(cmd, "-static")?
+            add_word(cmd, "-pie")?
+        }
+        add_word(cmd, "-nostdlib")?
+        add_word(cmd, "-nostartfiles")?
+        add_word(cmd, "-Wl,-e,__charmi_rstart")?
+        add_word(cmd, "-o")?
+        add_word(cmd, output)?
+        add_word(cmd, stub_path)?
+    }
+    add_joined(cmd, l, "crt1.o")?
+    add_joined(cmd, l, "crti.o")?
+    add_word(cmd, obj_path)?
+    cmd.extend_from_slice(link_args)?
+    if openssl_dir.len != 0 {
+        cmd.extend_from_slice("-L")?
+        add_joined(cmd, openssl_dir, "lib")?
+    }
+    cmd.extend_from_slice("-L")?
+    add_word(cmd, l)?
+    var flags = List(u8).init(heap.page())
+    errdefer flags.deinit()
+    var refused = List(u8).init(heap.page())
+    errdefer refused.deinit()
+    link_flags(libs, &mut flags, &mut refused)?
+    cmd.extend_from_slice(flags.as_slice())?
+    add_joined(cmd, l, "libc.a")?
+    add_joined(cmd, l, "libm.a")?
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    builtins_name(arch, &mut b)?
+    add_joined(cmd, l, b.as_slice())?
+    add_joined(cmd, l, "crtn.o")?
+    b.deinit()
+    refused.deinit()
+    flags.deinit()
+    lib.deinit()
+    Ok({})
+}
+
+const STATIC_FLAGS: [4][]u8 = ["-static", "-nostdlib", "-nostartfiles", "-o"]
+
+// port-partial: staticlink.command_text (8x in progress)
+pub fn command_text(cmd: []u8, out: &mut List(u8)) AllocError!void { cheaders.shlex_join(out, cmd) }
+
+// -- ELF and ar readers --------------------------------------------------------
+
+// port-partial: staticlink.elf_symbols (8x in progress)
+/// The defined and undefined global symbols of an ELF64 LE object's
+/// `.symtab` added to `defined` / `undefined` (weak undefined left out).
+pub fn elf_symbols(data: []u8, defined: &mut Syms, undefined: &mut Syms) AllocError!void {
+    if not is_elf64le(data) { return Ok({}) }
+    let shoff = u64_at(data, 40)
+    let shentsize = u16_at(data, 58)
+    let shnum = u16_at(data, 60)
+    if shentsize < 64 or shoff == 0 or shoff +% shnum *% shentsize > dlen(data) { return Ok({}) }
+    var i: u64 = 0
+    while i < shnum {
+        let base = shoff +% i *% shentsize
+        i = i +% 1
+        if u32_at(data, base +% 4) != SHT_SYMTAB { continue }
+        let off = u64_at(data, base +% 24)
+        let size = u64_at(data, base +% 32)
+        let link = u32_at(data, base +% 40)
+        let entsize = u64_at(data, base +% 56)
+        if link >= shnum or entsize < 24 or off +% size > dlen(data) { return Ok({}) }
+        let sbase = shoff +% link *% shentsize
+        let stroff = u64_at(data, sbase +% 24)
+        let strsize = u64_at(data, sbase +% 32)
+        if stroff +% strsize > dlen(data) { return Ok({}) }
+        let count = size / entsize
+        var k: u64 = 1
+        while k < count {
+            let e = off +% k *% entsize
+            k = k +% 1
+            let st_name = u32_at(data, e)
+            let info = byte_at(data, e +% 4)
+            let shndx = u16_at(data, e +% 6)
+            let bind = info >> 4
+            if (bind != STB_GLOBAL and bind != STB_WEAK) or st_name == 0 or st_name >= strsize {
+                continue
+            }
+            let start = stroff +% st_name
+            let end = find_nul(data, start, stroff +% strsize) ?? continue
+            let name = slice64(data, start, end)
+            if shndx == 0 {
+                if bind == STB_GLOBAL { undefined.add(name)? }
+            } else {
+                defined.add(name)?
+            }
+        }
+        break
+    }
+    Ok({})
+}
+
+/// A member of an `ar` archive: its name (in `ArMembers.names`) and its
+/// body's byte range in the archive.
+pub const Member = struct {
+    pub name_at: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// `ar_members`' result.
+pub const ArMembers = linear struct {
+    pub names: List(u8),
+    pub items: List(Member),
+
+    pub fn init() ArMembers {
+        ArMembers { names: List(u8).init(heap.page()), items: List(Member).init(heap.page()) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let ArMembers { names, items } = self
+        names.deinit()
+        items.deinit()
+    }
+
+    pub fn name(self: &Self, m: &Member) []u8 {
+        cheaders.word_at(self.names.as_slice(), m.name_at as usize)
+    }
+}
+
+fn trim_right(s: []u8, c: u8) []u8 {
+    var e = s.len
+    while e > 0 and at(s, e -% 1) == c { e = e -% 1 }
+    sub(s, 0, e)
+}
+
+fn parse_uint(s: []u8) ?u64 {
+    let t = cheaders.strip(s)
+    if t.len == 0 { return None }
+    var v: u64 = 0
+    for b in t {
+        if b < 48 or b > 57 { return None }
+        v = v.checked_mul(10) ?? return None
+        v = v.checked_add((b -% 48) as u64) ?? return None
+    }
+    Some(v)
+}
+
+// port-partial: staticlink.ar_members (8x in progress)
+/// The members of a GNU/BSD `ar` archive, skipping the symbol table and the
+/// long-name table; none for anything else.
+pub fn ar_members(data: []u8, out: &mut ArMembers) AllocError!void {
+    if not mem.starts_with(u8, data, "!<arch>\n") { return Ok({}) }
+    var pos: u64 = 8
+    var ln_start: u64 = 0
+    var ln_end: u64 = 0
+    while pos +% 60 <= dlen(data) {
+        let hdr = slice64(data, pos, pos +% 60)
+        let name = cheaders.strip(sub(hdr, 0, 16))
+        let size = parse_uint(sub(hdr, 48, 58)) ?? break
+        let body_start = pos +% 60
+        if body_start +% size > dlen(data) { break }
+        var bs = body_start
+        let be = body_start +% size
+        if mem.eql(u8, name, "/") or
+            mem.eql(u8, name, "/SYM64/") or
+            mem.eql(u8, name, "__.SYMDEF") or
+            mem.eql(u8, name, "__.SYMDEF SORTED") {
+            // the symbol table
+        } else if mem.eql(u8, name, "//") {
+            ln_start = body_start
+            ln_end = be
+        } else {
+            let at_ = u32.try_from(cheaders.word_count(out.names.as_slice())) ?? 0
+            if mem.starts_with(u8, name, "#1/") {
+                // BSD: the name is the first bytes of the body
+                let n = parse_uint(sub(name, 3, name.len)) ?? 0
+                let nn = if n > size { size } else { n }
+                add_word(
+                    &mut out.names,
+                    trim_right(slice64(data, body_start, body_start +% nn), 0),
+                )?
+                bs = body_start +% nn
+            } else if name.len > 1 and
+                at(name, 0) == 47 and
+                (parse_uint(sub(name, 1, name.len))).is_some() {
+                let off = ln_start +% (parse_uint(sub(name, 1, name.len)) ?? 0)
+                var e = off
+                while e < ln_end and byte_at(data, e) != 10 { e = e +% 1 }
+                add_word(&mut out.names, trim_right(slice64(data, off, e), 47))?
+            } else if mem.ends_with(u8, name, "/") {
+                add_word(&mut out.names, sub(name, 0, name.len -% 1))?
+            } else {
+                add_word(&mut out.names, name)?
+            }
+            out.items.push(Member { name_at: at_, start: bs, end: be })?
+        }
+        pos = body_start +% size +% (size & 1)
+    }
+    Ok({})
+}
+
+// port-partial: staticlink.archive_symbols (8x in progress)
+pub fn archive_symbols(data: []u8, defined: &mut Syms, undefined: &mut Syms) AllocError!void {
+    var ms = ArMembers.init()
+    errdefer ms.deinit()
+    ar_members(data, &mut ms)?
+    for m in ms.items.as_slice() { elf_symbols(slice64(data, m.start, m.end), defined, undefined)? }
+    ms.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.file_symbols (8x in progress)
+/// (defined, undefined) of an object or archive file (nothing when it
+/// cannot be read).
+pub fn file_symbols(
+    env: &Env,
+    path: []u8,
+    defined: &mut Syms,
+    undefined: &mut Syms,
+) AllocError!void {
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    if env.fs().read_into(path, &mut data).is_ok() {
+        let d = data.as_slice()
+        if mem.starts_with(u8, d, "!<arch>\n") {
+            archive_symbols(d, defined, undefined)?
+        } else {
+            elf_symbols(d, defined, undefined)?
+        }
+    }
+    data.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.archive_index (8x in progress)
+/// The symbols `path` (an archive) defines, added to `out` (not cached:
+/// D-1042).
+pub fn archive_index(env: &Env, path: []u8, out: &mut Syms) AllocError!void {
+    var und = Syms.init()
+    errdefer und.deinit()
+    file_symbols(env, path, out, &mut und)?
+    und.deinit()
+    Ok({})
+}
+
+fn index_count(env: &Env, path: []u8) AllocError!usize {
+    var s = Syms.init()
+    errdefer s.deinit()
+    archive_index(env, path, &mut s)?
+    let n = s.len()
+    s.deinit()
+    Ok(n)
+}
+
+// port-partial: staticlink.check_archives (8x in progress)
+/// Why the archives of `libc_dir` cannot be read (nothing when they can).
+pub fn check_archives(env: &Env, libc_dir: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    builtins_name(arch, &mut b)?
+    var k: usize = 0
+    while k < 2 {
+        p.clear()
+        path_join(&mut p, libc_dir, "lib/")?
+        p.extend_from_slice(if k == 0 { "libc.a" } else { b.as_slice() })?
+        k = k +% 1
+        if index_count(env, p.as_slice())? == 0 {
+            why_q(why, p.as_slice(), "` is not an archive with symbols (damaged or truncated)", "")?
+            b.deinit()
+            p.deinit()
+            return Ok({})
+        }
+    }
+    p.clear()
+    path_join(&mut p, libc_dir, "lib/libm.a")?
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    match env.fs().read_into(p.as_slice(), &mut data) {
+        Ok(_) => {
+            if not mem.starts_with(u8, data.as_slice(), "!<arch>\n") {
+                why_q(why, p.as_slice(), "` is not an archive (damaged or truncated)", "")?
+            }
+        },
+        Err(_) => why_q(why, p.as_slice(), "` cannot be read", "")?,
+    }
+    data.deinit()
+    b.deinit()
+    p.deinit()
+    Ok({})
+}
+
+// from: staticlink.ELF_MACHINE
+fn elf_machine(arch: []u8) u64 {
+    if mem.eql(u8, arch, "x86_64") { return 62 }
+    if mem.eql(u8, arch, "aarch64") { return 183 }
+    18446744073709551615
+}
+
+// port-partial: staticlink.check_openssl_archive (8x in progress)
+/// Why `lib/libcrypto.a` of `openssl_dir` cannot be linked for `arch`.
+pub fn check_openssl_archive(
+    env: &Env,
+    openssl_dir: []u8,
+    arch: []u8,
+    why: &mut List(u8),
+) AllocError!void {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    path_join(&mut p, openssl_dir, "lib/libcrypto.a")?
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    if env.fs().read_into(p.as_slice(), &mut data).is_err() {
+        why_q(why, p.as_slice(), "` cannot be read", "")?
+        data.deinit()
+        p.deinit()
+        return Ok({})
+    }
+    var ms = ArMembers.init()
+    errdefer ms.deinit()
+    ar_members(data.as_slice(), &mut ms)?
+    var objects: u64 = 0
+    var bad = false
+    for m in ms.items.as_slice() {
+        let body = slice64(data.as_slice(), m.start, m.end)
+        if body.len < 20 or not mem.starts_with(u8, body, "\x7fELF") { continue }
+        objects = objects +% 1
+        let machine = u16_at(body, 18)
+        if machine != elf_machine(arch) {
+            why_q(why, p.as_slice(), "` is built for ", "")?
+            if machine == 62 {
+                why.extend_from_slice("x86_64")?
+            } else if machine == 183 {
+                why.extend_from_slice("aarch64")?
+            } else {
+                why.extend_from_slice("machine ")?
+                cheaders.push_u(why, machine)?
+            }
+            why.extend_from_slice(", not ")?
+            why.extend_from_slice(arch)?
+            why.extend_from_slice(" (its member `")?
+            why.extend_from_slice(ms.name(&m))?
+            why.extend_from_slice("`)")?
+            bad = true
+            break
+        }
+    }
+    ms.deinit()
+    data.deinit()
+    if not bad and (objects == 0 or index_count(env, p.as_slice())? == 0) {
+        why_q(why, p.as_slice(), "` is not an archive with symbols (damaged or truncated)", "")?
+    }
+    p.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.extra_inputs (8x in progress)
+/// The object and archive files a static link takes besides the program's
+/// object and libc (NUL words into `files`).
+pub fn extra_inputs(
+    env: &Env,
+    link_args: []u8,
+    libs: []u8,
+    libc_dir: []u8,
+    openssl_dir: []u8,
+    files: &mut List(u8),
+) AllocError!void {
+    var dirs = List(u8).init(heap.page())
+    errdefer dirs.deinit()
+    let na = cheaders.word_count(link_args)
+    var k: usize = 0
+    while k < na {
+        let a = cheaders.word_at(link_args, k)
+        k = k +% 1
+        if mem.starts_with(u8, a, "-L") and a.len > 2 {
+            add_word(&mut dirs, sub(a, 2, a.len))?
+        } else if not mem.starts_with(u8, a, "-") and is_file(env, a) {
+            add_word(files, a)?
+        }
+    }
+    if openssl_dir.len != 0 { add_joined(&mut dirs, openssl_dir, "lib")? }
+    add_joined(&mut dirs, libc_dir, "lib")?
+    var names = List(u8).init(heap.page())
+    errdefer names.deinit()
+    k = 0
+    while k < na {
+        let a = cheaders.word_at(link_args, k)
+        k = k +% 1
+        if mem.starts_with(u8, a, "-l") and a.len > 2 { add_word(&mut names, sub(a, 2, a.len))? }
+    }
+    var flags = List(u8).init(heap.page())
+    errdefer flags.deinit()
+    var refused = List(u8).init(heap.page())
+    errdefer refused.deinit()
+    link_flags(libs, &mut flags, &mut refused)?
+    k = 0
+    while k < cheaders.word_count(flags.as_slice()) {
+        let f = cheaders.word_at(flags.as_slice(), k)
+        add_word(&mut names, sub(f, 2, f.len))?
+        k = k +% 1
+    }
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    k = 0
+    while k < cheaders.word_count(names.as_slice()) {
+        let n = cheaders.word_at(names.as_slice(), k)
+        k = k +% 1
+        var j: usize = 0
+        while j < cheaders.word_count(dirs.as_slice()) {
+            p.clear()
+            path_join(&mut p, cheaders.word_at(dirs.as_slice(), j), "lib")?
+            p.extend_from_slice(n)?
+            p.extend_from_slice(".a")?
+            j = j +% 1
+            if is_file(env, p.as_slice()) {
+                add_word(files, p.as_slice())?
+                break
+            }
+        }
+    }
+    p.deinit()
+    refused.deinit()
+    flags.deinit()
+    names.deinit()
+    dirs.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.missing_symbols (8x in progress)
+/// The symbols the static link of `object_code` leaves undefined, sorted,
+/// as NUL words into `out`.
+pub fn missing_symbols(
+    env: &Env,
+    object_code: []u8,
+    libc_dir: []u8,
+    arch: []u8,
+    link_args: []u8,
+    libs: []u8,
+    openssl_dir: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    var defined = Syms.init()
+    errdefer defined.deinit()
+    var needs = Syms.init()
+    errdefer needs.deinit()
+    elf_symbols(object_code, &mut defined, &mut needs)?
+    var files = List(u8).init(heap.page())
+    errdefer files.deinit()
+    extra_inputs(env, link_args, libs, libc_dir, openssl_dir, &mut files)?
+    var k: usize = 0
+    while k < cheaders.word_count(files.as_slice()) {
+        file_symbols(env, cheaders.word_at(files.as_slice(), k), &mut defined, &mut needs)?
+        k = k +% 1
+    }
+    var avail = Syms.init()
+    errdefer avail.deinit()
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    var b = List(u8).init(heap.page())
+    errdefer b.deinit()
+    builtins_name(arch, &mut b)?
+    k = 0
+    while k < 3 {
+        p.clear()
+        path_join(&mut p, libc_dir, "lib/")?
+        p.extend_from_slice(
+            if k == 0 { "libc.a" } else if k == 1 { "libm.a" } else { b.as_slice() },
+        )?
+        archive_index(env, p.as_slice(), &mut avail)?
+        k = k +% 1
+    }
+    defined.finish()?
+    needs.finish()?
+    avail.finish()?
+    k = 0
+    while k < needs.len() {
+        let n = needs.get(k)
+        k = k +% 1
+        if defined.contains(n) or avail.contains(n) or one_of(n, &LINKER_SYMBOLS) { continue }
+        add_word(out, n)?
+    }
+    b.deinit()
+    p.deinit()
+    avail.deinit()
+    files.deinit()
+    needs.deinit()
+    defined.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.weak_definitions (8x in progress)
+/// The weak symbols an ELF64 LE object defines, added to `out`.
+pub fn weak_definitions(data: []u8, out: &mut Syms) AllocError!void {
+    if not is_elf64le(data) { return Ok({}) }
+    let shoff = u64_at(data, 40)
+    let shentsize = u16_at(data, 58)
+    let shnum = u16_at(data, 60)
+    if shentsize < 64 or shoff == 0 or shoff +% shnum *% shentsize > dlen(data) { return Ok({}) }
+    var i: u64 = 0
+    while i < shnum {
+        let base = shoff +% i *% shentsize
+        i = i +% 1
+        if u32_at(data, base +% 4) != SHT_SYMTAB { continue }
+        let off = u64_at(data, base +% 24)
+        let size = u64_at(data, base +% 32)
+        let link = u32_at(data, base +% 40)
+        let entsize = u64_at(data, base +% 56)
+        if link >= shnum or entsize < 24 or off +% size > dlen(data) { return Ok({}) }
+        let sbase = shoff +% link *% shentsize
+        let stroff = u64_at(data, sbase +% 24)
+        let strsize = u64_at(data, sbase +% 32)
+        if stroff +% strsize > dlen(data) { return Ok({}) }
+        var k: u64 = 1
+        while k < size / entsize {
+            let e = off +% k *% entsize
+            k = k +% 1
+            let st_name = u32_at(data, e)
+            let shndx = u16_at(data, e +% 6)
+            if (byte_at(data, e +% 4) >> 4) != STB_WEAK or
+                shndx == 0 or
+                st_name == 0 or
+                st_name >= strsize {
+                continue
+            }
+            match find_nul(data, stroff +% st_name, stroff +% strsize) {
+                Some(end) => out.add(slice64(data, stroff +% st_name, end))?,
+                None => {},
+            }
+        }
+        break
+    }
+    Ok({})
+}
+
+// port-partial: staticlink.libc_malloc_family (8x in progress)
+/// The weak C functions libc.a's MALLOC_MEMBER defines (no `_Z...`), added
+/// to `out` (not cached: D-1042).
+pub fn libc_malloc_family(env: &Env, libc_dir: []u8, out: &mut Syms) AllocError!void {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    path_join(&mut p, libc_dir, "lib/libc.a")?
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    let _ = env.fs().read_into(p.as_slice(), &mut data)
+    var ms = ArMembers.init()
+    errdefer ms.deinit()
+    ar_members(data.as_slice(), &mut ms)?
+    var w = Syms.init()
+    errdefer w.deinit()
+    for m in ms.items.as_slice() {
+        if mem.eql(u8, ms.name(&m), MALLOC_MEMBER) {
+            weak_definitions(slice64(data.as_slice(), m.start, m.end), &mut w)?
+        }
+    }
+    var k: usize = 0
+    while k < w.len() {
+        let n = w.get(k)
+        if not mem.starts_with(u8, n, "_Z") { out.add(n)? }
+        k = k +% 1
+    }
+    w.deinit()
+    ms.deinit()
+    data.deinit()
+    p.deinit()
+    Ok({})
+}
+
+// port-partial: staticlink.c_malloc_missing (8x in progress)
+/// The malloc-family functions Scudo's member defines that the program's
+/// object does not, sorted, as NUL words into `out`.
+pub fn c_malloc_missing(
+    env: &Env,
+    object_code: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    var defined = Syms.init()
+    errdefer defined.deinit()
+    var und = Syms.init()
+    errdefer und.deinit()
+    elf_symbols(object_code, &mut defined, &mut und)?
+    defined.finish()?
+    var fam = Syms.init()
+    errdefer fam.deinit()
+    libc_malloc_family(env, libc_dir, &mut fam)?
+    fam.finish()?
+    var k: usize = 0
+    while k < fam.len() {
+        let n = fam.get(k)
+        if not defined.contains(n) { add_word(out, n)? }
+        k = k +% 1
+    }
+    fam.deinit()
+    und.deinit()
+    defined.deinit()
+    Ok({})
+}
+
+// -- relocations and the static-PIE check -----------------------------------------
+
+// from: staticlink.POSITION_DEPENDENT
+fn position_dependent(arch: []u8, t: u64) ?[]u8 {
+    if mem.eql(u8, arch, "x86_64") {
+        return match t {
+            10 => Some("R_X86_64_32"),
+            11 => Some("R_X86_64_32S"),
+            12 => Some("R_X86_64_16"),
+            14 => Some("R_X86_64_8"),
+            _ => None,
+        }
+    }
+    if mem.eql(u8, arch, "aarch64") {
+        return match t {
+            258 => Some("R_AARCH64_ABS32"),
+            259 => Some("R_AARCH64_ABS16"),
+            263 => Some("R_AARCH64_MOVW_UABS_G0"),
+            264 => Some("R_AARCH64_MOVW_UABS_G0_NC"),
+            265 => Some("R_AARCH64_MOVW_UABS_G1"),
+            266 => Some("R_AARCH64_MOVW_UABS_G1_NC"),
+            267 => Some("R_AARCH64_MOVW_UABS_G2"),
+            268 => Some("R_AARCH64_MOVW_UABS_G2_NC"),
+            269 => Some("R_AARCH64_MOVW_UABS_G3"),
+            270 => Some("R_AARCH64_MOVW_SABS_G0"),
+            _ => None,
+        }
+    }
+    None
+}
+
+// from: staticlink.RELOCATION_NAMES
+fn relocation_names(arch: []u8, t: u64) ?[]u8 {
+    if mem.eql(u8, arch, "x86_64") {
+        return match t {
+            0 => Some("R_X86_64_NONE"),
+            1 => Some("R_X86_64_64"),
+            5 => Some("R_X86_64_COPY"),
+            6 => Some("R_X86_64_GLOB_DAT"),
+            7 => Some("R_X86_64_JUMP_SLOT"),
+            8 => Some("R_X86_64_RELATIVE"),
+            16 => Some("R_X86_64_DTPMOD64"),
+            17 => Some("R_X86_64_DTPOFF64"),
+            18 => Some("R_X86_64_TPOFF64"),
+            37 => Some("R_X86_64_IRELATIVE"),
+            _ => None,
+        }
+    }
+    if mem.eql(u8, arch, "aarch64") {
+        return match t {
+            0 => Some("R_AARCH64_NONE"),
+            257 => Some("R_AARCH64_ABS64"),
+            1024 => Some("R_AARCH64_COPY"),
+            1025 => Some("R_AARCH64_GLOB_DAT"),
+            1026 => Some("R_AARCH64_JUMP_SLOT"),
+            1027 => Some("R_AARCH64_RELATIVE"),
+            1028 => Some("R_AARCH64_TLS_DTPMOD64"),
+            1029 => Some("R_AARCH64_TLS_DTPREL64"),
+            1030 => Some("R_AARCH64_TLS_TPREL64"),
+            1031 => Some("R_AARCH64_TLSDESC"),
+            1032 => Some("R_AARCH64_IRELATIVE"),
+            _ => None,
+        }
+    }
+    None
+}
+
+// from: staticlink.NON_LOCAL_EXEC_TLS
+/// True for a TLS relocation type that needs the dynamic loader (D-502).
+pub fn non_local_exec_tls(arch: []u8, t: u64) bool {
+    if mem.eql(u8, arch, "x86_64") {
+        return (t >= 16 and t <= 22) or (t >= 34 and t <= 36) or t == 19
+    }
+    if mem.eql(u8, arch, "aarch64") { return (t >= 512 and t < 549) or (t >= 560 and t < 570) }
+    false
+}
+
+// port-partial: staticlink.relocation_name (8x in progress)
+pub fn relocation_name(arch: []u8, rtype: u64, out: &mut List(u8)) AllocError!void {
+    match relocation_names(arch, rtype) {
+        Some(n) => return out.extend_from_slice(n),
+        None => {},
+    }
+    match position_dependent(arch, rtype) {
+        Some(n) => return out.extend_from_slice(n),
+        None => {},
+    }
+    out.extend_from_slice("relocation type ")?
+    cheaders.push_u(out, rtype)
+}
+
+/// A section header: (name offset, type, flags, offset, size, info).
+pub const Section = struct {
+    pub name: u64,
+    pub typ: u64,
+    pub flags: u64,
+    pub off: u64,
+    pub size: u64,
+    pub info: u64,
+}
+
+// port-partial: staticlink._sections (8x in progress)
+/// The section headers of an ELF64 LE file into `out`; false if it is none.
+pub fn sections(data: []u8, out: &mut List(Section)) AllocError!bool {
+    if not is_elf64le(data) { return Ok(false) }
+    let shoff = u64_at(data, 40)
+    let shentsize = u16_at(data, 58)
+    let shnum = u16_at(data, 60)
+    if shentsize < 64 or shoff == 0 or shoff +% shnum *% shentsize > dlen(data) { return Ok(false) }
+    var i: u64 = 0
+    while i < shnum {
+        let b = shoff +% i *% shentsize
+        i = i +% 1
+        out.push(Section {
+            name: u32_at(data, b),
+            typ: u32_at(data, b +% 4),
+            flags: u64_at(data, b +% 8),
+            off: u64_at(data, b +% 24),
+            size: u64_at(data, b +% 32),
+            info: u32_at(data, b +% 44),
+        })?
+    }
+    Ok(true)
+}
+
+// port-partial: staticlink._section_name (8x in progress)
+pub fn section_name(data: []u8, secs: []Section, k: usize) []u8 {
+    let shstrndx = u16_at(data, 62)
+    let sh = match secs.get(usize.try_from(shstrndx) ?? return "") {
+        Some(s) => *s,
+        None => return "",
+    }
+    let me = match secs.get(k) { Some(s) => *s, None => return "" }
+    let start = sh.off +% me.name
+    let end = find_nul(data, start, dlen(data)) ?? return ""
+    slice64(data, start, end)
+}
+
+/// A relocation: the section it is in and its type.
+pub const Reloc = struct {
+    pub sec: u32,
+    pub typ: u64,
+}
+
+// port-partial: staticlink.elf_relocations (8x in progress)
+/// (section index, type) of every relocation of an ELF64 LE object in a
+/// REL/RELA section whose target is loaded; `secs` gets the headers
+/// (`section_name` names a relocation's section).
+pub fn elf_relocations(
+    data: []u8,
+    secs: &mut List(Section),
+    out: &mut List(Reloc),
+) AllocError!void {
+    if not sections(data, secs)? { return Ok({}) }
+    var k: usize = 0
+    while k < secs.len() {
+        let s = *(secs.get(k) ?? break)
+        let idx = u32.try_from(k) ?? 0
+        k = k +% 1
+        if s.typ != SHT_RELA and s.typ != SHT_REL { continue }
+        let tgt = match secs.get(usize.try_from(s.info) ?? continue) {
+            Some(t) => *t,
+            None => continue,
+        }
+        if (tgt.flags & SHF_ALLOC) == 0 { continue }
+        let ent: u64 = if s.typ == SHT_RELA { 24 } else { 16 }
+        if s.off +% s.size > dlen(data) { continue }
+        var e = s.off
+        while e +% ent <= s.off +% s.size {
+            out.push(Reloc { sec: idx, typ: u64_at(data, e +% 8) & 4294967295 })?
+            e = e +% ent
+        }
+    }
+    Ok({})
+}
+
+// port-partial: staticlink.position_dependent_relocations (8x in progress)
+/// (member, relocation name) of each object of `path` with a relocation a
+/// PIE cannot hold, once per member and type: `member\0name\0` pairs.
+pub fn position_dependent_relocations(
+    env: &Env,
+    path: []u8,
+    arch: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    if env.fs().read_into(path, &mut data).is_err() {
+        data.deinit()
+        return Ok({})
+    }
+    let d = data.as_slice()
+    var ms = ArMembers.init()
+    errdefer ms.deinit()
+    if mem.starts_with(u8, d, "!<arch>\n") {
+        ar_members(d, &mut ms)?
+    } else {
+        add_word(&mut ms.names, cheaders.basename(path))?
+        ms.items.push(Member { name_at: 0, start: 0, end: dlen(d) })?
+    }
+    var secs = List(Section).init(heap.page())
+    errdefer secs.deinit()
+    var rels = List(Reloc).init(heap.page())
+    errdefer rels.deinit()
+    var seen = List(u64).init(heap.page())
+    errdefer seen.deinit()
+    for m in ms.items.as_slice() {
+        secs.clear()
+        rels.clear()
+        seen.clear()
+        elf_relocations(slice64(d, m.start, m.end), &mut secs, &mut rels)?
+        for r in rels.as_slice() {
+            match position_dependent(arch, r.typ) {
+                Some(n) => {
+                    var dup = false
+                    for s in seen.as_slice() {
+                        if s == r.typ { dup = true }
+                    }
+                    if not dup {
+                        seen.push(r.typ)?
+                        add_word(out, ms.name(&m))?
+                        add_word(out, n)?
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+    seen.deinit()
+    rels.deinit()
+    secs.deinit()
+    ms.deinit()
+    data.deinit()
+    Ok({})
+}
+
+// from: staticlink.PT_DYNAMIC
+const PT_DYNAMIC: u64 = 2
+// from: staticlink.PT_INTERP
+const PT_INTERP: u64 = 3
+// from: staticlink.ET_DYN
+const ET_DYN: u64 = 3
+// from: staticlink.DT_NEEDED
+const DT_NEEDED: u64 = 1
+// from: staticlink.DT_RELA
+const DT_RELA: u64 = 7
+// from: staticlink.DT_RELASZ
+const DT_RELASZ: u64 = 8
+// from: staticlink.DT_TEXTREL
+const DT_TEXTREL: u64 = 22
+// from: staticlink.DT_JMPREL
+const DT_JMPREL: u64 = 23
+// from: staticlink.DT_PLTRELSZ
+const DT_PLTRELSZ: u64 = 2
+// from: staticlink.DT_FLAGS
+const DT_FLAGS: u64 = 30
+// from: staticlink.DF_TEXTREL
+const DF_TEXTREL: u64 = 4
+
+const Load = struct {
+    vaddr: u64,
+    off: u64,
+    filesz: u64,
+}
+
+fn file_offset(loads: &List(Load), vaddr: u64) ?u64 {
+    for l in loads.as_slice() {
+        if l.vaddr <= vaddr and vaddr < l.vaddr +% l.filesz {
+            return Some(l.off +% (vaddr -% l.vaddr))
+        }
+    }
+    None
+}
+
+// port-partial: staticlink.check_static_pie (8x in progress)
+/// Why the linked `path` is not a static-PIE the self-relocation entry can
+/// start (nothing when it is).
+pub fn check_static_pie(env: &Env, path: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    var data = List(u8).init(heap.page())
+    errdefer data.deinit()
+    if env.fs().read_into(path, &mut data).is_err() {
+        why_q(why, path, "` cannot be read", "")?
+        data.deinit()
+        return Ok({})
+    }
+    var loads = List(Load).init(heap.page())
+    errdefer loads.deinit()
+    let r = pie_in(data.as_slice(), path, arch, &mut loads, why)
+    loads.deinit()
+    data.deinit()
+    r
+}
+
+fn pie_in(
+    d: []u8,
+    path: []u8,
+    arch: []u8,
+    loads: &mut List(Load),
+    why: &mut List(u8),
+) AllocError!void {
+    if not is_elf64le(d) { return why_q(why, path, "` is not an ELF64 little-endian file", "") }
+    let e_type = u16_at(d, 16)
+    if e_type != ET_DYN {
+        why_q(why, path, "` is not position-independent (ELF type ", "")?
+        cheaders.push_u(why, e_type)?
+        return why.extend_from_slice(", not ET_DYN)")
+    }
+    let phoff = u64_at(d, 32)
+    let phentsize = u16_at(d, 54)
+    let phnum = u16_at(d, 56)
+    var has_dyn = false
+    var dyn_off: u64 = 0
+    var dyn_size: u64 = 0
+    var i: u64 = 0
+    while i < phnum {
+        let b = phoff +% i *% phentsize
+        i = i +% 1
+        if b +% 56 > dlen(d) { return why_q(why, path, "` has a damaged program header table", "") }
+        let p_type = u32_at(d, b)
+        let p_offset = u64_at(d, b +% 8)
+        let p_vaddr = u64_at(d, b +% 16)
+        let p_filesz = u64_at(d, b +% 32)
+        if p_type == PT_INTERP {
+            return why_q(why, path, "` names a dynamic loader (PT_INTERP)", "")
+        }
+        if p_type == 1 { loads.push(Load { vaddr: p_vaddr, off: p_offset, filesz: p_filesz })? }
+        if p_type == PT_DYNAMIC {
+            has_dyn = true
+            dyn_off = p_offset
+            dyn_size = p_filesz
+        }
+    }
+    if not has_dyn { return why_q(why, path, "` has no dynamic section (PT_DYNAMIC)", "") }
+    var rela: ?u64 = None
+    var relasz: u64 = 0
+    var jmprel: ?u64 = None
+    var pltrelsz: u64 = 0
+    let lim0 = dyn_off +% dyn_size
+    let lim1 = dlen(d) -% 15
+    let lim: u64 = if dlen(d) < 15 { 0 } else if lim0 < lim1 { lim0 } else { lim1 }
+    var e = dyn_off
+    while e < lim {
+        let tag = u64_at(d, e)
+        let v = u64_at(d, e +% 8)
+        e = e +% 16
+        if tag == 0 { break }
+        if tag == DT_NEEDED { return why_q(why, path, "` needs a shared library (DT_NEEDED)", "") }
+        if tag == DT_TEXTREL or (tag == DT_FLAGS and (v & DF_TEXTREL) != 0) {
+            return why_q(why, path, "` has relocations in its text (DT_TEXTREL)", "")
+        }
+        if tag == DT_RELA { rela = Some(v) }
+        if tag == DT_RELASZ { relasz = v }
+        if tag == DT_JMPREL { jmprel = Some(v) }
+        if tag == DT_PLTRELSZ { pltrelsz = v }
+    }
+    let relative: u64 = if mem.eql(u8, arch, "x86_64") {
+        8
+    } else if mem.eql(u8, arch, "aarch64") {
+        1027
+    } else {
+        18446744073709551615
+    }
+    var k: usize = 0
+    while k < 2 {
+        let (addr, size) = if k == 0 { (rela, relasz) } else { (jmprel, pltrelsz) }
+        k = k +% 1
+        let a = addr ?? continue
+        let start = file_offset(loads, a)
+            ?? return why_q(why, path, "` has a damaged relocation table", "")
+        if start +% size > dlen(d) {
+            return why_q(why, path, "` has a damaged relocation table", "")
+        }
+        var x = start
+        while x +% 23 < start +% size {
+            let t = u64_at(d, x +% 8) & 4294967295
+            x = x +% 24
+            if t != relative and t != 0 {
+                why.extend_from_slice("needs the relocation `")?
+                relocation_name(arch, t, why)?
+                return why.extend_from_slice("`")
+            }
+        }
+    }
+    Ok({})
+}
+
+test "link flags drop libc's libraries and refuse dl" {
+    var libs = List(u8).init(heap.page())
+    errdefer libs.deinit()
+    var flags = List(u8).init(heap.page())
+    errdefer flags.deinit()
+    var refused = List(u8).init(heap.page())
+    errdefer refused.deinit()
+    for w in &LIBS_IN_LIBC { add_word(&mut libs, w)? }
+    add_word(&mut libs, "dl")?
+    add_word(&mut libs, "z")?
+    add_word(&mut libs, "z")?
+    link_flags(libs.as_slice(), &mut flags, &mut refused)?
+    testing.expect(mem.eql(u8, flags.as_slice(), "-lz\x00"))?
+    testing.expect(mem.eql(u8, cheaders.word_at(refused.as_slice(), 0), "dl"))?
+    refused.deinit()
+    flags.deinit()
+    libs.deinit()
+}
+
+test "symbol sets sort and dedupe" {
+    var s = Syms.init()
+    errdefer s.deinit()
+    s.add("b")?
+    s.add("a")?
+    s.add("b")?
+    s.finish()?
+    testing.expect(s.len() == 2 and s.contains("a") and s.contains("b") and not s.contains("c"))?
+    s.deinit()
+}

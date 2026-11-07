@@ -1,0 +1,1818 @@
+// cheaders: what the target's C headers say (phase 8x port of
+// charmi0/cheaders.py; decisions D-457, D-458, D-517, D-519): the function
+// behind `errno`, which `posix_spawn_file_actions_addchdir` the C library
+// declares, the layout of `struct stat` and the C allocator's facts.  See
+// charmi0/cheaders.py's docstring for the method.
+//
+// Representation: a token list is a `List(Tok)` of byte ranges of the text
+// it was read from; a command is a `List(u8)` of NUL-terminated words.
+// Divergences (D-1041): the preprocessor runs without charmi0's 60 s
+// timeout (std's Child has no timed wait), and `answer` keeps no
+// per-process memo (the driver asks each fact once per build).
+
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.heap
+import std.json
+import std.mem
+import std.mem.AllocError
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.testing
+import support.pyfmt
+import support.pyrepr
+
+// from: cheaders.MARKER
+pub const MARKER: []u8 = "charmi_errno_expansion"
+// from: cheaders.PROBE
+pub const PROBE: []u8 = "#include <errno.h>\ncharmi_errno_expansion errno\n"
+// from: cheaders.SPAWN_PROBE
+pub const SPAWN_PROBE: []u8 = "#define _GNU_SOURCE 1\n#include <spawn.h>\n"
+// from: cheaders.SPAWN_CHDIR
+pub const SPAWN_CHDIR: []u8 = "posix_spawn_file_actions_addchdir"
+// from: cheaders.SPAWN_CHDIR_NP
+pub const SPAWN_CHDIR_NP: []u8 = "posix_spawn_file_actions_addchdir_np"
+// from: cheaders.LAYOUT_NAME
+pub const LAYOUT_NAME: []u8 = "charmi_c_layout"
+// from: cheaders.LAYOUT_FIELDS
+pub const LAYOUT_FIELDS: [11][]u8 = [
+    "stat_size",
+    "mode_at",
+    "mode_size",
+    "size_at",
+    "size_size",
+    "mtime_at",
+    "mtime_size",
+    "mtime_nsec_at",
+    "mtime_nsec_size",
+    "mutex_size",
+    "cond_size",
+]
+// from: cheaders.LAYOUT_PROBE
+pub const LAYOUT_PROBE: []u8 =
+    "#define _GNU_SOURCE 1\n#include <stddef.h>\n#include <sys/stat.h>\n#include <pthread.h>\n#if defined(__APPLE__)\n#define CHARMI_MTIM st_mtimespec\n#else\n#define CHARMI_MTIM st_mtim\n#endif\n#define CHARMI_SIZE(f) sizeof(((struct stat *)0)->f)\n__attribute__((used)) const unsigned long long charmi_c_layout[] = {\n    sizeof(struct stat),\n    offsetof(struct stat, st_mode), CHARMI_SIZE(st_mode),\n    offsetof(struct stat, st_size), CHARMI_SIZE(st_size),\n    offsetof(struct stat, CHARMI_MTIM.tv_sec), CHARMI_SIZE(CHARMI_MTIM.tv_sec),\n    offsetof(struct stat, CHARMI_MTIM.tv_nsec), CHARMI_SIZE(CHARMI_MTIM.tv_nsec),\n    sizeof(pthread_mutex_t), sizeof(pthread_cond_t),\n};\n"
+// from: cheaders.MALLOC_NAME
+pub const MALLOC_NAME: []u8 = "charmi_c_malloc"
+// from: cheaders.MALLOC_PROBE
+pub const MALLOC_PROBE: []u8 =
+    "#define _GNU_SOURCE 1\n#include <stddef.h>\n#include <stdlib.h>\n__attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t), 1 };\n"
+// from: cheaders.FREE_SIZED
+pub const FREE_SIZED: []u8 = "free_sized"
+// from: cheaders.CACHE_VERSION
+pub const CACHE_VERSION: []u8 = "4"
+// from: cheaders.STAT_BUF_SIZE
+pub const STAT_BUF_SIZE: u64 = 256
+// from: cheaders.PARK_HALF
+pub const PARK_HALF: u64 = 64
+
+/// The fact asked of the headers.
+pub const Kind = enum { Errno, SpawnChdir, Layout, Malloc }
+
+/// A token: bytes `start .. start + len` of the text it was read from.
+pub const Tok = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// What `answer` found: `name` for Errno / SpawnChdir; `vals` for Layout
+/// (LAYOUT_FIELDS in order) and Malloc (`max_align`, then 1 if `free` is
+/// `free_sized`, else 0).
+pub const Fact = linear struct {
+    pub name: List(u8),
+    pub vals: List(u64),
+
+    pub fn init() Fact {
+        Fact { name: List(u8).init(heap.page()), vals: List(u64).init(heap.page()) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Fact { name, vals } = self
+        name.deinit()
+        vals.deinit()
+    }
+}
+
+pub fn at(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+pub fn sub(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+fn is_ident_start(b: u8) bool { (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 }
+
+fn is_ident_char(b: u8) bool { is_ident_start(b) or (b >= 48 and b <= 57) }
+
+fn is_space(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
+
+fn is_ident(s: []u8) bool {
+    if s.len == 0 or not is_ident_start(at(s, 0)) { return false }
+    for b in s {
+        if not is_ident_char(b) { return false }
+    }
+    true
+}
+
+fn tok(text: []u8, toks: &List(Tok), i: usize) []u8 {
+    match toks.get(i) {
+        Some(t) => sub(text, t.start as usize, (t.start as usize).saturating_add(t.len as usize)),
+        None => "",
+    }
+}
+
+fn is_tok(text: []u8, toks: &List(Tok), i: usize, s: []u8) bool {
+    mem.eql(u8, tok(text, toks, i), s)
+}
+
+fn push_tok(out: &mut List(Tok), a: usize, b: usize) AllocError!void {
+    let s = u32.try_from(a) ?? 0
+    let l = u32.try_from(b.saturating_sub(a)) ?? 0
+    out.push(Tok { start: s, len: l })
+}
+
+// port-partial: cheaders.tokens_of (8x in progress)
+/// The tokens of `text` (from byte `from`) appended to `out`: identifiers,
+/// numbers, string literals, else single characters.
+pub fn tokens_of(text: []u8, from: usize, out: &mut List(Tok)) AllocError!void {
+    var i = from
+    while i < text.len {
+        while i < text.len and is_space(at(text, i)) { i = i +% 1 }
+        if i >= text.len { break }
+        let s = i
+        let b = at(text, i)
+        if is_ident_start(b) {
+            while i < text.len and is_ident_char(at(text, i)) { i = i +% 1 }
+        } else if b >= 48 and b <= 57 {
+            while i < text.len and (is_ident_char(at(text, i)) or at(text, i) == 46) { i = i +% 1 }
+        } else if b == 34 {
+            // A string literal; unterminated, `"` is a token of its own.
+            var j = i +% 1
+            var closed = false
+            while j < text.len {
+                let c = at(text, j)
+                if c == 34 {
+                    closed = true
+                    break
+                }
+                if c == 10 { break }
+                if c == 92 { j = j +% 1 }
+                j = j +% 1
+            }
+            if closed and j < text.len { i = j +% 1 } else { i = i +% 1 }
+        } else {
+            // One code point (`.`).
+            i = i +% 1
+            if b >= 192 {
+                while i < text.len and (at(text, i) & 192) == 128 { i = i +% 1 }
+            }
+        }
+        push_tok(out, s, i)?
+    }
+    Ok({})
+}
+
+// port-partial: cheaders.matching (8x in progress)
+/// The index of the `)` closing the `(` at `i` (tokens below `hi`), or
+/// None.
+pub fn matching(text: []u8, toks: &List(Tok), i: usize, hi: usize) ?usize {
+    var depth: i64 = 0
+    var k = i
+    while k < hi {
+        if is_tok(text, toks, k, "(") {
+            depth = depth +% 1
+        } else if is_tok(text, toks, k, ")") {
+            depth = depth -% 1
+            if depth == 0 { return Some(k) }
+        }
+        k = k +% 1
+    }
+    None
+}
+
+// from: cheaders.ATTRIBUTE_WORDS
+const ATTRIBUTE_WORDS: [4][]u8 = ["__attribute__", "__attribute", "__declspec", "__extension__"]
+// from: cheaders.TYPE_WORDS
+const TYPE_WORDS: [8][]u8 = [
+    "int",
+    "signed",
+    "unsigned",
+    "const",
+    "volatile",
+    "__restrict",
+    "restrict",
+    "__restrict__",
+]
+
+fn one_of(s: []u8, words: [][]u8) bool {
+    for w in words {
+        if mem.eql(u8, w, s) { return true }
+    }
+    false
+}
+
+// port-partial: cheaders.strip_parens (8x in progress)
+/// The range `lo .. hi` without enclosing parentheses.
+pub fn strip_parens(text: []u8, toks: &List(Tok), lo: usize, hi: usize) (usize, usize) {
+    var a = lo
+    var b = hi
+    while b >= a +% 2 and is_tok(text, toks, a, "(") {
+        let m = matching(text, toks, a, b) ?? break
+        if m != b -% 1 { break }
+        a = a +% 1
+        b = b -% 1
+    }
+    (a, b)
+}
+
+fn join_toks(
+    text: []u8,
+    toks: &List(Tok),
+    lo: usize,
+    hi: usize,
+    out: &mut List(u8),
+) AllocError!void {
+    var k = lo
+    while k < hi {
+        if k > lo { out.push(32)? }
+        out.extend_from_slice(tok(text, toks, k))?
+        k = k +% 1
+    }
+    Ok({})
+}
+
+// A call `NAME ( )` / `NAME ( void )` with the `(` at `p` closing at hi-1.
+fn no_arg_call(text: []u8, toks: &List(Tok), p: usize, hi: usize) bool {
+    if not is_tok(text, toks, p, "(") { return false }
+    let m = matching(text, toks, p, hi) ?? return false
+    if m != hi -% 1 { return false }
+    let n = m -% p -% 1
+    n == 0 or (n == 1 and is_tok(text, toks, p +% 1, "void"))
+}
+
+// port-partial: cheaders.errno_function_of_tokens (8x in progress)
+/// NAME into `name` for `(*NAME())` (any enclosing parentheses, attributes,
+/// `__extension__` and pointer casts), else why into `why`; true if found.
+pub fn errno_function_of_tokens(
+    text: []u8,
+    toks: &List(Tok),
+    lo0: usize,
+    hi0: usize,
+    name: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    var shown = List(u8).init(heap.page())
+    errdefer shown.deinit()
+    join_toks(text, toks, lo0, hi0, &mut shown)?
+    let (lo1, hi1) = strip_parens(text, toks, lo0, hi0)
+    var lo = lo1
+    var hi = hi1
+    if lo >= hi or not is_tok(text, toks, lo, "*") {
+        why.extend_from_slice("`errno` expands to `")?
+        why.extend_from_slice(shown.as_slice())?
+        why.extend_from_slice("`, not to a dereferenced call")?
+        shown.deinit()
+        return Ok(false)
+    }
+    let (l2, h2) = strip_parens(text, toks, lo +% 1, hi)
+    lo = l2
+    hi = h2
+    var progress = true
+    while progress and lo < hi {
+        progress = false
+        let t0 = tok(text, toks, lo)
+        if one_of(t0, &ATTRIBUTE_WORDS) {
+            if mem.eql(u8, t0, "__extension__") {
+                let (a, b) = strip_parens(text, toks, lo +% 1, hi)
+                lo = a
+                hi = b
+            } else if hi -% lo > 1 and is_tok(text, toks, lo +% 1, "(") {
+                let end = matching(text, toks, lo +% 1, hi) ?? break
+                let (a, b) = strip_parens(text, toks, end +% 1, hi)
+                lo = a
+                hi = b
+            }
+            progress = true
+        } else if mem.eql(u8, t0, "(") {
+            // a cast: `( int * )` -- type words and `*` only, then more
+            match matching(text, toks, lo, hi) {
+                Some(end) => {
+                    if end > lo +% 1 and end +% 1 < hi and is_tok(text, toks, end -% 1, "*") {
+                        var ok = true
+                        var k = lo +% 1
+                        while k < end {
+                            let t = tok(text, toks, k)
+                            if not (mem.eql(u8, t, "*") or one_of(t, &TYPE_WORDS)) { ok = false }
+                            k = k +% 1
+                        }
+                        if ok {
+                            let (a, b) = strip_parens(text, toks, end +% 1, hi)
+                            lo = a
+                            hi = b
+                            progress = true
+                        }
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+    // `(NAME)()`: a parenthesised function designator.
+    if hi >= lo +% 5 and
+        is_tok(text, toks, lo, "(") and
+        is_ident(tok(text, toks, lo +% 1)) and
+        is_tok(text, toks, lo +% 2, ")") {
+        if no_arg_call(text, toks, lo +% 3, hi) {
+            name.extend_from_slice(tok(text, toks, lo +% 1))?
+            shown.deinit()
+            return Ok(true)
+        }
+    } else if hi >= lo +% 3 and
+        is_ident(tok(text, toks, lo)) and
+        no_arg_call(text, toks, lo +% 1, hi) {
+        name.extend_from_slice(tok(text, toks, lo))?
+        shown.deinit()
+        return Ok(true)
+    }
+    why.extend_from_slice("`errno` expands to `")?
+    why.extend_from_slice(shown.as_slice())?
+    why.extend_from_slice("`, which is not a call of a function without arguments")?
+    shown.deinit()
+    Ok(false)
+}
+
+// The lines of `text` (str.splitlines: \n, \r\n, \r) not starting with `#`
+// after leading whitespace, joined with \n, into `out`.
+fn without_markers(text: []u8, out: &mut List(u8)) AllocError!void {
+    var i: usize = 0
+    var first = true
+    while i < text.len {
+        var j = i
+        while j < text.len and at(text, j) != 10 and at(text, j) != 13 { j = j +% 1 }
+        let line = sub(text, i, j)
+        var k: usize = 0
+        while k < line.len and is_space(at(line, k)) { k = k +% 1 }
+        if at(line, k) != 35 or k >= line.len {
+            if not first { out.push(10)? }
+            first = false
+            out.extend_from_slice(line)?
+        }
+        if j < text.len and at(text, j) == 13 and at(text, j +% 1) == 10 { j = j +% 1 }
+        i = j +% 1
+    }
+    Ok({})
+}
+
+fn rfind(hay: []u8, needle: []u8) ?usize {
+    if needle.len > hay.len { return None }
+    var i = hay.len -% needle.len +% 1
+    while i > 0 {
+        i = i -% 1
+        if mem.eql(u8, sub(hay, i, i +% needle.len), needle) { return Some(i) }
+    }
+    None
+}
+
+pub fn find(hay: []u8, needle: []u8) bool {
+    if needle.len > hay.len { return false }
+    var i: usize = 0
+    while i +% needle.len <= hay.len {
+        if mem.eql(u8, sub(hay, i, i +% needle.len), needle) { return true }
+        i = i +% 1
+    }
+    false
+}
+
+fn pick(xs: [][]u8, i: usize) []u8 {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => "",
+    }
+}
+
+// port-partial: cheaders.errno_function_of_text (8x in progress)
+/// The function name from the preprocessed PROBE (the marker line), or why.
+pub fn errno_function_of_text(text: []u8, name: &mut List(u8), why: &mut List(u8)) AllocError!bool {
+    var joined = List(u8).init(heap.page())
+    errdefer joined.deinit()
+    var toks = List(Tok).init(heap.page())
+    errdefer toks.deinit()
+    without_markers(text, &mut joined)?
+    let r = errno_of_joined(joined.as_slice(), &mut toks, name, why)
+    toks.deinit()
+    joined.deinit()
+    r
+}
+
+fn errno_of_joined(
+    j: []u8,
+    toks: &mut List(Tok),
+    name: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    let at_ = match rfind(j, MARKER) {
+        Some(a) => a,
+        None => {
+            why.extend_from_slice("the preprocessor's output has no `charmi_errno_expansion` line")?
+            return Ok(false)
+        },
+    }
+    tokens_of(j, at_ +% MARKER.len, toks)?
+    if toks.len() == 1 and is_tok(j, toks, 0, "errno") {
+        why.extend_from_slice(
+            "`errno` is not a macro in the target's <errno.h> (an object, not a function call)",
+        )?
+        return Ok(false)
+    }
+    errno_function_of_tokens(j, toks, 0, toks.len(), name, why)
+}
+
+// port-partial: cheaders.declared_functions (8x in progress)
+/// True if identifier `name` is followed by `(` in preprocessed `text`
+/// (line markers skipped): charmi0 builds the set, charmc asks one name.
+pub fn declared_functions(text: []u8, name: []u8) AllocError!bool {
+    var joined = List(u8).init(heap.page())
+    errdefer joined.deinit()
+    var toks = List(Tok).init(heap.page())
+    errdefer toks.deinit()
+    without_markers(text, &mut joined)?
+    tokens_of(joined.as_slice(), 0, &mut toks)?
+    var found = false
+    var i: usize = 0
+    while i +% 1 < toks.len() {
+        if is_tok(joined.as_slice(), &toks, i +% 1, "(") and
+            is_tok(joined.as_slice(), &toks, i, name) {
+            found = true
+            break
+        }
+        i = i +% 1
+    }
+    toks.deinit()
+    joined.deinit()
+    Ok(found)
+}
+
+// port-partial: cheaders.malloc_of (8x in progress)
+/// The malloc fact into `vals` ([max_align, free_sized ? 1 : 0]), or why.
+pub fn malloc_of(text: []u8, asm: []u8, vals: &mut List(u64), why: &mut List(u8)) AllocError!bool {
+    if not declared_functions(text, "malloc")? {
+        why.extend_from_slice("the target's <stdlib.h> does not declare `malloc`")?
+        return Ok(false)
+    }
+    var got = List(u64).init(heap.page())
+    errdefer got.deinit()
+    if not layout_of_asm(asm, MALLOC_NAME, 2, &mut got, why)? {
+        got.deinit()
+        return Ok(false)
+    }
+    let a = match got.get(0) { Some(x) => *x, None => 0 }
+    got.deinit()
+    if a < 8 or (a & (a -% 1)) != 0 {
+        why.extend_from_slice("`_Alignof(max_align_t)` is ")?
+        pyfmt.fmt_i64(why, i64.try_from(a) ?? 0, 10, false, 0, false)?
+        why.extend_from_slice(", not a power of two of at least 8")?
+        return Ok(false)
+    }
+    vals.push(a)?
+    vals.push(if declared_functions(text, FREE_SIZED)? { 1 } else { 0 })?
+    Ok(true)
+}
+
+// port-partial: cheaders.foreign_headers (8x in progress)
+/// Why preprocessed `text` cannot be the headers of `triple`'s C library
+/// (nothing appended when it can).
+pub fn foreign_headers(text: []u8, triple: []u8, why: &mut List(u8)) AllocError!void {
+    let t = parse_target(triple)
+    if not mem.eql(u8, t.os, "linux") { return Ok({}) }
+    var files = List(u8).init(heap.page())
+    errdefer files.deinit()
+    headers_read(text, &mut files)?
+    var i: usize = 0
+    let fl = files.as_slice()
+    while i < fl.len {
+        var j = i
+        while j < fl.len and at(fl, j) != 0 { j = j +% 1 }
+        let f = sub(fl, i, j)
+        if find(f, ".sdk/") or mem.starts_with(u8, f, "/Library/Developer/") or find(f, "/Xcode") {
+            why.extend_from_slice("the preprocessor read the macOS header `")?
+            why.extend_from_slice(f)?
+            why.extend_from_slice("` for the Linux target `")?
+            why.extend_from_slice(triple)?
+            why.extend_from_slice("`")?
+            break
+        }
+        i = j +% 1
+    }
+    files.deinit()
+    Ok({})
+}
+
+// port-partial: cheaders.spawn_chdir_of_text (8x in progress)
+/// The `addchdir` file action the preprocessed SPAWN_PROBE declares, or why.
+pub fn spawn_chdir_of_text(
+    text: []u8,
+    triple: []u8,
+    name: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    if not declared_functions(text, "posix_spawn")? {
+        why.extend_from_slice("the target's <spawn.h> does not declare `posix_spawn`")?
+        return Ok(false)
+    }
+    let t = parse_target(triple)
+    if mem.eql(u8, t.os, "linux") and (mem.eql(u8, t.env, "gnu") or t.env.len == 0) {
+        if declared_functions(text, SPAWN_CHDIR_NP)? {
+            name.extend_from_slice(SPAWN_CHDIR_NP)?
+            return Ok(true)
+        }
+        why.extend_from_slice("the <spawn.h> read for the glibc target `")?
+        why.extend_from_slice(triple)?
+        why.extend_from_slice(
+            "` does not declare `posix_spawn_file_actions_addchdir_np` (glibc 2.29 or later has it, and never the standard name): not glibc's headers",
+        )?
+        return Ok(false)
+    }
+    if declared_functions(text, SPAWN_CHDIR)? {
+        name.extend_from_slice(SPAWN_CHDIR)?
+        return Ok(true)
+    }
+    if declared_functions(text, SPAWN_CHDIR_NP)? {
+        name.extend_from_slice(SPAWN_CHDIR_NP)?
+        return Ok(true)
+    }
+    why.extend_from_slice(
+        "the target's <spawn.h> declares neither `posix_spawn_file_actions_addchdir` nor `posix_spawn_file_actions_addchdir_np`",
+    )?
+    Ok(false)
+}
+
+pub fn strip(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and is_space(at(s, a)) { a = a +% 1 }
+    while b > a and is_space(at(s, b -% 1)) { b = b -% 1 }
+    sub(s, a, b)
+}
+
+// `_DATA`: `.quad|.xword|.8byte|.dword N` with an optional comment; the
+// value, or None.
+fn data_value(line: []u8) ?u64 {
+    let st = strip(line)
+    var k: usize = 0
+    let dirs: [4][]u8 = [".quad", ".xword", ".8byte", ".dword"]
+    var hit = false
+    for d in &dirs {
+        if mem.starts_with(u8, st, d) and st.len > d.len and is_space(at(st, d.len)) {
+            k = d.len
+            hit = true
+            break
+        }
+    }
+    if not hit { return None }
+    while k < st.len and is_space(at(st, k)) { k = k +% 1 }
+    let s = k
+    var v: u64 = 0
+    while k < st.len and at(st, k) >= 48 and at(st, k) <= 57 {
+        v = v.checked_mul(10) ?? return None
+        v = v.checked_add((at(st, k) -% 48) as u64) ?? return None
+        k = k +% 1
+    }
+    if k == s { return None }
+    while k < st.len and is_space(at(st, k)) { k = k +% 1 }
+    if k < st.len {
+        let c = at(st, k)
+        if not (c == 35 or c == 59 or c == 64 or c == 47) { return None }
+    }
+    Some(v)
+}
+
+// port-partial: cheaders.layout_of_asm (8x in progress)
+/// The `n` values of array `name` from the compiler's assembly into `vals`,
+/// or why.
+pub fn layout_of_asm(
+    text: []u8,
+    name: []u8,
+    n: usize,
+    vals: &mut List(u64),
+    why: &mut List(u8),
+) AllocError!bool {
+    var i: usize = 0
+    var found = false
+    while i < text.len {
+        var j = i
+        while j < text.len and at(text, j) != 10 { j = j +% 1 }
+        let line = strip(sub(text, i, j))
+        i = j +% 1
+        if not found {
+            var l = line
+            if mem.starts_with(u8, l, "_") { l = sub(l, 1, l.len) }
+            if mem.starts_with(u8, l, name) and at(l, name.len) == 58 and l.len > name.len {
+                found = true
+            }
+            continue
+        }
+        if vals.len() == n { break }
+        if line.len == 0 or
+            mem.starts_with(u8, line, "#") or
+            mem.starts_with(u8, line, "//") or
+            mem.starts_with(u8, line, ";") or
+            mem.starts_with(u8, line, "@") {
+            continue
+        }
+        match data_value(line) {
+            Some(v) => vals.push(v)?,
+            None => {
+                if mem.starts_with(u8, line, ".p2align") or mem.starts_with(u8, line, ".align") {
+                    var e: usize = 0
+                    while e < line.len and not is_space(at(line, e)) { e = e +% 1 }
+                    let w = sub(line, 0, e)
+                    if mem.eql(u8, w, ".p2align") or mem.eql(u8, w, ".align") { continue }
+                }
+                break
+            },
+        }
+    }
+    if not found {
+        why.extend_from_slice("the compiler's assembly has no `")?
+        why.extend_from_slice(name)?
+        why.extend_from_slice("` array")?
+        return Ok(false)
+    }
+    if vals.len() != n {
+        why.extend_from_slice("read ")?
+        pyfmt.fmt_i64(why, i64.try_from(vals.len()) ?? 0, 10, false, 0, false)?
+        why.extend_from_slice(" of the ")?
+        pyfmt.fmt_i64(why, i64.try_from(n) ?? 0, 10, false, 0, false)?
+        why.extend_from_slice(" values of `")?
+        why.extend_from_slice(name)?
+        why.extend_from_slice("` from the assembly")?
+        vals.clear()
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+fn val(d: []u64, i: usize) u64 {
+    match d.get(i) {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+pub fn push_u(out: &mut List(u8), v: u64) AllocError!void {
+    pyfmt.fmt_i64(out, i64.try_from(v) ?? -1, 10, false, 0, false)
+}
+
+// port-partial: cheaders.layout_problem (8x in progress)
+/// Why std cannot use layout `d` (LAYOUT_FIELDS in order); nothing appended
+/// when it can.
+pub fn layout_problem(d: []u64, why: &mut List(u8)) AllocError!void {
+    if d.len < 11 { return why.extend_from_slice("the layout is incomplete") }
+    let ss = val(d, 0)
+    if ss > STAT_BUF_SIZE {
+        why.extend_from_slice("`struct stat` is ")?
+        push_u(why, ss)?
+        why.extend_from_slice(" bytes, more than std's 256-byte buffer")?
+        return Ok({})
+    }
+    // (at index, field name, allowed sizes)
+    let names: [4][]u8 = ["mode", "size", "mtime", "mtime_nsec"]
+    let oks: [4][]u8 = ["2 or 4", "8", "8", "4 or 8"]
+    var f: usize = 0
+    while f < 4 {
+        let at_ = val(d, 1 +% 2 * f)
+        let size = val(d, 2 +% 2 * f)
+        let good = match f {
+            0 => size == 2 or size == 4,
+            3 => size == 4 or size == 8,
+            _ => size == 8,
+        }
+        let nm = pick(&names, f)
+        if not good {
+            why.extend_from_slice("`struct stat`'s ")?
+            why.extend_from_slice(nm)?
+            why.extend_from_slice(" field is ")?
+            push_u(why, size)?
+            why.extend_from_slice(" bytes (std reads ")?
+            why.extend_from_slice(pick(&oks, f))?
+            why.extend_from_slice(")")?
+            return Ok({})
+        }
+        if at_.saturating_add(size) > ss {
+            why.extend_from_slice("`struct stat`'s ")?
+            why.extend_from_slice(nm)?
+            why.extend_from_slice(" field is outside the structure")?
+            return Ok({})
+        }
+        f = f +% 1
+    }
+    let pn: [2][]u8 = ["mutex", "cond"]
+    var k: usize = 0
+    while k < 2 {
+        let v = val(d, 9 +% k)
+        if v > PARK_HALF {
+            why.extend_from_slice("`pthread_")?
+            why.extend_from_slice(pick(&pn, k))?
+            why.extend_from_slice("_t` is ")?
+            push_u(why, v)?
+            why.extend_from_slice(" bytes, more than std's 64")?
+            return Ok({})
+        }
+        k = k +% 1
+    }
+    Ok({})
+}
+
+// port-partial: cheaders.headers_read (8x in progress)
+/// The files the preprocessor's line markers name (no `<stdin>`, no
+/// built-ins, absolute only, first seen first), NUL-terminated into `out`.
+pub fn headers_read(text: []u8, out: &mut List(u8)) AllocError!void {
+    var i: usize = 0
+    var f = List(u8).init(heap.page())
+    errdefer f.deinit()
+    while i < text.len {
+        var j = i
+        while j < text.len and at(text, j) != 10 and at(text, j) != 13 { j = j +% 1 }
+        let ln = sub(text, i, j)
+        i = j +% 1
+        // ^#\s*(?:line\s+)?\d+\s+"((?:[^"\\]|\\.)*)"
+        if at(ln, 0) != 35 { continue }
+        var k: usize = 1
+        while k < ln.len and is_space(at(ln, k)) { k = k +% 1 }
+        if mem.starts_with(u8, sub(ln, k, ln.len), "line") and is_space(at(ln, k +% 4)) {
+            k += 4
+            while k < ln.len and is_space(at(ln, k)) { k = k +% 1 }
+        }
+        let ds = k
+        while k < ln.len and at(ln, k) >= 48 and at(ln, k) <= 57 { k = k +% 1 }
+        if k == ds or not is_space(at(ln, k)) { continue }
+        while k < ln.len and is_space(at(ln, k)) { k = k +% 1 }
+        if at(ln, k) != 34 { continue }
+        k = k +% 1
+        f.clear()
+        var closed = false
+        while k < ln.len {
+            let c = at(ln, k)
+            if c == 34 {
+                closed = true
+                break
+            }
+            if c == 92 and k +% 1 < ln.len {
+                // `\\` becomes `\`; any other escape stays as written.
+                if at(ln, k +% 1) == 92 {
+                    f.push(92)?
+                } else {
+                    f.push(92)?
+                    f.push(at(ln, k +% 1))?
+                }
+                k += 2
+                continue
+            }
+            f.push(c)?
+            k = k +% 1
+        }
+        if not closed { continue }
+        let fs_ = f.as_slice()
+        if mem.starts_with(u8, fs_, "<") or not mem.starts_with(u8, fs_, "/") { continue }
+        if word_in(out.as_slice(), fs_) { continue }
+        out.extend_from_slice(fs_)?
+        out.push(0)?
+    }
+    f.deinit()
+    Ok({})
+}
+
+pub fn word_in(words: []u8, w: []u8) bool {
+    var i: usize = 0
+    while i < words.len {
+        var j = i
+        while j < words.len and at(words, j) != 0 { j = j +% 1 }
+        if mem.eql(u8, sub(words, i, j), w) { return true }
+        i = j +% 1
+    }
+    false
+}
+
+/// A file's stamp: size and modification time in ns (-1, -1: no file).
+pub const Stamp = struct {
+    pub size: i64,
+    pub mtime_ns: i64,
+}
+
+// port-partial: cheaders.file_stamp (8x in progress)
+pub fn file_stamp(env: &Env, path: []u8) Stamp {
+    match env.fs().stat(path) {
+        Ok(m) => {
+            let t = m.modified()
+            let ns: i64 = match t.since_epoch() {
+                Some(d) => i64.try_from(d.as_nanos()) ?? -1,
+                None => -1,
+            }
+            Stamp { size: i64.try_from(m.size()) ?? -1, mtime_ns: ns }
+        },
+        Err(_) => Stamp { size: -1, mtime_ns: -1 },
+    }
+}
+
+/// The words of a command (NUL-terminated in `cmd`) as slices.
+pub fn words_of(cmd: []u8, out: &mut List([]u8)) AllocError!void {
+    out.clear()
+    var i: usize = 0
+    while i < cmd.len {
+        var j = i
+        while j < cmd.len and at(cmd, j) != 0 { j = j +% 1 }
+        out.push(sub(cmd, i, j))?
+        i = j +% 1
+    }
+    Ok({})
+}
+
+pub fn word_at(cmd: []u8, n: usize) []u8 {
+    var i: usize = 0
+    var k: usize = 0
+    while i < cmd.len {
+        var j = i
+        while j < cmd.len and at(cmd, j) != 0 { j = j +% 1 }
+        if k == n { return sub(cmd, i, j) }
+        k = k +% 1
+        i = j +% 1
+    }
+    ""
+}
+
+pub fn word_count(cmd: []u8) usize {
+    var n: usize = 0
+    for b in cmd {
+        if b == 0 { n = n +% 1 }
+    }
+    n
+}
+
+/// Appends word `w` to command `cmd`.
+pub fn add_word(cmd: &mut List(u8), w: []u8) AllocError!void {
+    cmd.extend_from_slice(w)?
+    cmd.push(0)
+}
+
+pub fn basename(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and at(p, k -% 1) != 47 { k = k -% 1 }
+    sub(p, k, p.len)
+}
+
+// port-partial: cheaders.is_clang_like (8x in progress)
+pub fn is_clang_like(cc: []u8) bool {
+    if cc.len == 0 { return false }
+    let base = basename(word_at(cc, 0))
+    find(base, "clang") or (mem.eql(u8, base, "zig") and mem.eql(u8, word_at(cc, 1), "cc"))
+}
+
+// port-partial: cheaders.is_zig_cc (8x in progress)
+pub fn is_zig_cc(cc: []u8) bool {
+    word_count(cc) > 1 and
+        mem.eql(u8, basename(word_at(cc, 0)), "zig") and
+        mem.eql(u8, word_at(cc, 1), "cc")
+}
+
+/// The output of running `cmd` with `input` on standard input.
+const Ran = struct {
+    started: bool,
+    code: i64,
+}
+
+// Runs command `cmd` (words), writing `input` to its stdin; stdout and
+// stderr into `out` / `err`.
+fn run(env: &Env, cmd: []u8, input: []u8, out: &mut List(u8), err: &mut List(u8)) AllocError!Ran {
+    var argv = List([]u8).init(heap.page())
+    errdefer argv.deinit()
+    words_of(cmd, &mut argv)?
+    var c = Command.new(argv.as_slice())
+    c.stdin = Stdio.Pipe
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    var child = match env.spawner().spawn(heap.page(), &c) {
+        Ok(ch) => ch,
+        Err(_) => {
+            argv.deinit()
+            return Ok(Ran { started: false, code: -1 })
+        },
+    }
+    match child.take_stdin() {
+        Some(i) => {
+            var si = i
+            let _ = si.write_all(input)
+            let _ = si.close()
+        },
+        None => {},
+    }
+    match child.take_stdout() {
+        Some(o) => {
+            var so = o
+            var buf: [4096]u8 = [0u8] ** 4096
+            loop {
+                let n = match so.read(&mut buf) { Ok(n) => n, Err(_) => break }
+                if n == 0 { break }
+                let s: []u8 = &buf
+                if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { break }
+            }
+            let _ = so.close()
+        },
+        None => {},
+    }
+    match child.take_stderr() {
+        Some(e) => {
+            var se = e
+            var buf: [4096]u8 = [0u8] ** 4096
+            loop {
+                let n = match se.read(&mut buf) { Ok(n) => n, Err(_) => break }
+                if n == 0 { break }
+                let s: []u8 = &buf
+                if err.extend_from_slice(s.slice(0, n) ?? "").is_err() { break }
+            }
+            let _ = se.close()
+        },
+        None => {},
+    }
+    let code: i64 = match child.wait() {
+        Ok(ExitStatus.Exited(n)) => n as i64,
+        Ok(ExitStatus.Signaled(s)) => 0 -% (s as i64),
+        Err(_) => 1,
+    }
+    argv.deinit()
+    Ok(Ran { started: true, code: code })
+}
+
+// port-partial: cheaders.resource_dir (8x in progress)
+/// clang's resource directory (`-print-resource-dir`) into `out` (nothing
+/// when unknown).
+pub fn resource_dir(env: &Env, cc: []u8, out: &mut List(u8)) AllocError!void {
+    var cmd = List(u8).init(heap.page())
+    errdefer cmd.deinit()
+    var o = List(u8).init(heap.page())
+    errdefer o.deinit()
+    var e = List(u8).init(heap.page())
+    errdefer e.deinit()
+    cmd.extend_from_slice(cc)?
+    add_word(&mut cmd, "-print-resource-dir")?
+    let r = run(env, cmd.as_slice(), "", &mut o, &mut e)?
+    let d = strip(o.as_slice())
+    if r.started and r.code == 0 and is_dir(env, d) { out.extend_from_slice(d)? }
+    e.deinit()
+    o.deinit()
+    cmd.deinit()
+    Ok({})
+}
+
+pub fn is_dir(env: &Env, p: []u8) bool {
+    if p.len == 0 { return false }
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.Dir),
+        Err(_) => false,
+    }
+}
+
+/// A target triple's (arch, os, env); views of the triple or literals.
+pub const Target = struct {
+    pub arch: []u8,
+    pub os: []u8,
+    pub env: []u8,
+}
+
+fn lower_has(s: []u8, w: []u8) bool {
+    // `w` is lower case; compare `s` case-insensitively (ASCII).
+    if w.len > s.len { return false }
+    var i: usize = 0
+    while i +% w.len <= s.len {
+        var ok = true
+        var k: usize = 0
+        while k < w.len {
+            var c = at(s, i +% k)
+            if c >= 65 and c <= 90 { c = c +% 32 }
+            if c != at(w, k) {
+                ok = false
+                break
+            }
+            k = k +% 1
+        }
+        if ok { return true }
+        i = i +% 1
+    }
+    false
+}
+
+// port-partial: cheaders.parse_target (8x in progress)
+/// (arch, os, env) of a triple.
+pub fn parse_target(triple: []u8) Target {
+    var parts: [4][]u8 = ["", "", "", ""]
+    var n: usize = 0
+    var i: usize = 0
+    var s: usize = 0
+    while i <= triple.len {
+        if i == triple.len or at(triple, i) == 45 {
+            if n < 4 { parts[n] = sub(triple, s, i) }
+            n = n +% 1
+            s = i +% 1
+        }
+        i = i +% 1
+    }
+    var arch = parts[0]
+    if mem.eql(u8, arch, "arm64") { arch = "aarch64" }
+    let os: []u8 = if lower_has(triple, "apple") or
+        lower_has(triple, "darwin") or
+        lower_has(triple, "macos") {
+        "macos"
+    } else if lower_has(triple, "linux") {
+        "linux"
+    } else {
+        ""
+    }
+    var env: []u8 = ""
+    if mem.eql(u8, os, "linux") and n >= 4 {
+        env = parts[3]
+    } else if mem.eql(u8, os, "linux") and n == 3 and mem.eql(u8, parts[1], "linux") {
+        env = parts[2]
+    }
+    Target { arch: arch, os: os, env: env }
+}
+
+// from: cheaders.ZIG_TARGETS
+fn zig_target(t: Target) ?[]u8 {
+    let gnu = mem.eql(u8, t.env, "gnu") or t.env.len == 0
+    if mem.eql(u8, t.os, "linux") and gnu {
+        if mem.eql(u8, t.arch, "x86_64") { return Some("x86_64-linux-gnu") }
+        if mem.eql(u8, t.arch, "aarch64") { return Some("aarch64-linux-gnu") }
+    }
+    if mem.eql(u8, t.os, "macos") and t.env.len == 0 {
+        if mem.eql(u8, t.arch, "aarch64") { return Some("aarch64-macos") }
+        if mem.eql(u8, t.arch, "x86_64") { return Some("x86_64-macos") }
+    }
+    None
+}
+
+/// `shutil.which(name)`: the path of an executable `name` in $PATH into
+/// `out`; false if none.
+pub fn which_path(env: &Env, name: []u8, out: &mut List(u8)) AllocError!bool {
+    if find(name, "/") {
+        out.clear()
+        out.extend_from_slice(name)?
+        return Ok(is_exe(env, name))
+    }
+    let path = env.vars().get("PATH") ?? return Ok(false)
+    var i: usize = 0
+    while i <= path.len {
+        var j = i
+        while j < path.len and at(path, j) != 58 { j = j +% 1 }
+        out.clear()
+        let dir = sub(path, i, j)
+        out.extend_from_slice(if dir.len == 0 { "." } else { dir })?
+        out.push(47)?
+        out.extend_from_slice(name)?
+        if is_exe(env, out.as_slice()) { return Ok(true) }
+        i = j +% 1
+    }
+    out.clear()
+    Ok(false)
+}
+
+fn is_exe(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.File) and (m.mode() & 73) != 0,
+        Err(_) => false,
+    }
+}
+
+pub fn path_join(out: &mut List(u8), a: []u8, b: []u8) AllocError!void {
+    out.extend_from_slice(a)?
+    if not mem.ends_with(u8, a, "/") { out.push(47)? }
+    out.extend_from_slice(b)
+}
+
+const PP_TAIL: [4][]u8 = ["-E", "-x", "c", "-"]
+
+// port-partial: cheaders.preprocessor_commands (8x in progress)
+/// The commands to try in order (each reads the probe on standard input),
+/// each a NUL-word command; `cmds` gets one command per entry.
+pub fn preprocessor_commands(
+    env: &Env,
+    triple: []u8,
+    cc: []u8,
+    libc_dir: []u8,
+    cmds: &mut List(List(u8)),
+) AllocError!void {
+    let t = parse_target(triple)
+    if libc_dir.len != 0 {
+        // LLVM-libc's own headers only: `-nostdinc` keeps the host's out;
+        // clang's resource directory has the compiler's <stddef.h> and kin.
+        var base = List(u8).init(heap.page())
+        errdefer base.deinit()
+        if is_clang_like(cc) { base.extend_from_slice(cc)? } else { add_word(&mut base, "clang")? }
+        var cmd = List(u8).init(heap.page())
+        errdefer cmd.deinit()
+        cmd.extend_from_slice(base.as_slice())?
+        if not is_zig_cc(base.as_slice()) {
+            cmd.extend_from_slice("--target=")?
+            cmd.extend_from_slice(t.arch)?
+            cmd.extend_from_slice("-unknown-linux-gnu")?
+            cmd.push(0)?
+        }
+        add_word(&mut cmd, "-nostdinc")?
+        var rd = List(u8).init(heap.page())
+        errdefer rd.deinit()
+        resource_dir(env, base.as_slice(), &mut rd)?
+        if rd.len() != 0 {
+            add_word(&mut cmd, "-isystem")?
+            path_join(&mut cmd, rd.as_slice(), "include")?
+            cmd.push(0)?
+        }
+        add_word(&mut cmd, "-isystem")?
+        path_join(&mut cmd, libc_dir, "include")?
+        cmd.push(0)?
+        for w in &PP_TAIL { add_word(&mut cmd, w)? }
+        rd.deinit()
+        base.deinit()
+        return cmds.push(cmd)
+    }
+    if cc.len != 0 {
+        var cmd = List(u8).init(heap.page())
+        errdefer cmd.deinit()
+        cmd.extend_from_slice(cc)?
+        if not is_zig_cc(cc) {
+            cmd.extend_from_slice("--target=")?
+            cmd.extend_from_slice(triple)?
+            cmd.push(0)?
+        }
+        for w in &PP_TAIL { add_word(&mut cmd, w)? }
+        cmds.push(cmd)?
+    }
+    var zig = List(u8).init(heap.page())
+    errdefer zig.deinit()
+    if which_path(env, "zig", &mut zig)? {
+        match zig_target(t) {
+            Some(zt) => {
+                var cmd = List(u8).init(heap.page())
+                errdefer cmd.deinit()
+                add_word(&mut cmd, zig.as_slice())?
+                add_word(&mut cmd, "cc")?
+                add_word(&mut cmd, "-target")?
+                add_word(&mut cmd, zt)?
+                for w in &PP_TAIL { add_word(&mut cmd, w)? }
+                cmds.push(cmd)?
+            },
+            None => {},
+        }
+    }
+    zig.deinit()
+    Ok({})
+}
+
+// `shlex.join(cmd)` appended to `out`.
+pub fn shlex_join(out: &mut List(u8), cmd: []u8) AllocError!void {
+    var i: usize = 0
+    var first = true
+    while i < cmd.len {
+        var j = i
+        while j < cmd.len and at(cmd, j) != 0 { j = j +% 1 }
+        if not first { out.push(32)? }
+        first = false
+        shlex_quote(out, sub(cmd, i, j))?
+        i = j +% 1
+    }
+    Ok({})
+}
+
+fn shlex_quote(out: &mut List(u8), s: []u8) AllocError!void {
+    var safe = s.len > 0
+    for b in s {
+        let ok = is_ident_char(b) or
+            b == 64 or
+            b == 37 or
+            b == 43 or
+            b == 61 or
+            b == 58 or
+            b == 44 or
+            b == 46 or
+            b == 47 or
+            b == 45
+        if not ok { safe = false }
+    }
+    if safe { return out.extend_from_slice(s) }
+    out.push(39)?
+    for b in s {
+        if b == 39 { out.extend_from_slice("'\"'\"'")? } else { out.push(b)? }
+    }
+    out.push(39)
+}
+
+// port-partial: cheaders.run_probe (8x in progress)
+/// The compiler's output for `probe` on standard input into `out`, or why.
+pub fn run_probe(
+    env: &Env,
+    cmd: []u8,
+    probe: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    var err = List(u8).init(heap.page())
+    errdefer err.deinit()
+    let r = run(env, cmd, probe, out, &mut err)?
+    if not r.started {
+        why.extend_from_slice("`")?
+        why.extend_from_slice(word_at(cmd, 0))?
+        why.extend_from_slice("` was not found")?
+        err.deinit()
+        return Ok(false)
+    }
+    if r.code != 0 {
+        why.extend_from_slice("`")?
+        shlex_join(why, cmd)?
+        why.extend_from_slice("`: ")?
+        let e = strip(err.as_slice())
+        if e.len == 0 {
+            why.extend_from_slice("exit status ")?
+            pyfmt.fmt_i64(why, r.code, 10, false, 0, false)?
+        } else {
+            var j: usize = 0
+            while j < e.len and at(e, j) != 10 and at(e, j) != 13 { j = j +% 1 }
+            why.extend_from_slice(sub(e, 0, j))?
+        }
+        out.clear()
+        err.deinit()
+        return Ok(false)
+    }
+    err.deinit()
+    Ok(true)
+}
+
+fn kind_name(k: Kind) []u8 {
+    match k {
+        Kind.Errno => "errno",
+        Kind.SpawnChdir => "spawn_chdir",
+        Kind.Layout => "layout",
+        Kind.Malloc => "malloc",
+    }
+}
+
+// port-partial: cheaders.cache_path (8x in progress)
+pub fn cache_path(
+    cache_dir: []u8,
+    triple: []u8,
+    cmd: []u8,
+    kind: Kind,
+    out: &mut List(u8),
+) AllocError!void {
+    var key = List(u8).init(heap.page())
+    errdefer key.deinit()
+    key.extend_from_slice(CACHE_VERSION)?
+    key.push(10)?
+    key.extend_from_slice(kind_name(kind))?
+    key.push(10)?
+    key.extend_from_slice(triple)?
+    key.push(10)?
+    // "\0".join(cmd): the words, NUL between them.
+    let c = if cmd.len > 0 and at(cmd, cmd.len -% 1) == 0 { sub(cmd, 0, cmd.len -% 1) } else { cmd }
+    key.extend_from_slice(c)?
+    path_join(out, cache_dir, "cheaders/")?
+    pyfmt.sha256_hex(out, key.as_slice(), 32)?
+    out.extend_from_slice(".json")?
+    key.deinit()
+    Ok({})
+}
+
+// port-partial: cheaders.exe_stamp (8x in progress)
+pub fn exe_stamp(env: &Env, cmd: []u8) AllocError!Stamp {
+    var p = List(u8).init(heap.page())
+    errdefer p.deinit()
+    let w = word_at(cmd, 0)
+    if not which_path(env, w, &mut p)? {
+        p.clear()
+        p.extend_from_slice(w)?
+    }
+    // os.path.realpath: TEMP(8x) the path as found (stat follows links,
+    // so the stamp is the target's; only the recorded name differs).
+    let s = file_stamp(env, p.as_slice())
+    p.deinit()
+    Ok(s)
+}
+
+fn stamp_eq(r: json.JsonRef, path: []u8, s: Stamp) bool {
+    if r.len() != 3 { return false }
+    let p = (r.at(0) ?? return false).as_bytes() ?? return false
+    let a = (r.at(1) ?? return false).as_i64() ?? return false
+    let b = (r.at(2) ?? return false).as_i64() ?? return false
+    mem.eql(u8, p, path) and a == s.size and b == s.mtime_ns
+}
+
+// port-partial: cheaders.load_cached (8x in progress)
+/// The cached answer for `cmd` into `fact`; false: no valid entry.
+pub fn load_cached(env: &Env, path: []u8, cmd: []u8, kind: Kind, fact: &mut Fact) AllocError!bool {
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    match env.fs().read_into(path, &mut text) {
+        Ok(_) => {},
+        Err(_) => {
+            text.deinit()
+            return Ok(false)
+        },
+    }
+    let doc = match json.parse(heap.page(), text.as_slice(), json.ParseOptions.default()) {
+        Ok(d) => d,
+        Err(_) => {
+            text.deinit()
+            return Ok(false)
+        },
+    }
+    let ok = load_doc(env, &doc, cmd, kind, fact)
+    doc.deinit()
+    text.deinit()
+    ok
+}
+
+fn load_doc(
+    env: &Env,
+    doc: &json.Document,
+    cmd: []u8,
+    kind: Kind,
+    fact: &mut Fact,
+) AllocError!bool {
+    let root = doc.root()
+    let c = root.get("cmd") ?? return Ok(false)
+    // data.get("cmd") == cmd
+    if c.len() != word_count(cmd) { return Ok(false) }
+    var k: usize = 0
+    while k < c.len() {
+        let w = (c.at(k) ?? return Ok(false)).as_bytes() ?? return Ok(false)
+        if not mem.eql(u8, w, word_at(cmd, k)) { return Ok(false) }
+        k = k +% 1
+    }
+    let e = root.get("exe") ?? return Ok(false)
+    let st = exe_stamp(env, cmd)?
+    var exe = List(u8).init(heap.page())
+    errdefer exe.deinit()
+    if not which_path(env, word_at(cmd, 0), &mut exe)? {
+        exe.clear()
+        exe.extend_from_slice(word_at(cmd, 0))?
+    }
+    let same = stamp_eq(e, exe.as_slice(), st)
+    exe.deinit()
+    if not same { return Ok(false) }
+    let files = root.get("files") ?? return Ok(false)
+    if files.len() == 0 { return Ok(false) }
+    var i: usize = 0
+    while i < files.len() {
+        let f = files.at(i) ?? return Ok(false)
+        let p = (f.at(0) ?? return Ok(false)).as_bytes() ?? return Ok(false)
+        if not stamp_eq(f, p, file_stamp(env, p)) { return Ok(false) }
+        i = i +% 1
+    }
+    let v = root.get("value") ?? return Ok(false)
+    match kind {
+        Kind.Errno | Kind.SpawnChdir => {
+            let s = v.as_bytes() ?? return Ok(false)
+            if s.len == 0 { return Ok(false) }
+            fact.name.extend_from_slice(s)?
+        },
+        Kind.Layout => {
+            for f in &LAYOUT_FIELDS {
+                let x = (v.get(f) ?? return Ok(false)).as_u64() ?? return Ok(false)
+                fact.vals.push(x)?
+            }
+        },
+        Kind.Malloc => {
+            let fr = (v.get("free") ?? return Ok(false)).as_bytes() ?? return Ok(false)
+            let a = (v.get("max_align") ?? return Ok(false)).as_u64() ?? return Ok(false)
+            fact.vals.push(a)?
+            fact.vals.push(if mem.eql(u8, fr, FREE_SIZED) { 1 } else { 0 })?
+        },
+    }
+    Ok(true)
+}
+
+fn push_stamp(out: &mut List(u8), path: []u8, s: Stamp) AllocError!void {
+    out.push(91)?
+    pyrepr.json_str(out, path)?
+    out.extend_from_slice(", ")?
+    pyfmt.fmt_i64(out, s.size, 10, false, 0, false)?
+    out.extend_from_slice(", ")?
+    pyfmt.fmt_i64(out, s.mtime_ns, 10, false, 0, false)?
+    out.push(93)
+}
+
+// port-partial: cheaders.store_cached (8x in progress)
+/// Writes the answer (json.dump's format) through a temporary file; errors
+/// are ignored.
+pub fn store_cached(
+    env: &Env,
+    path: []u8,
+    cmd: []u8,
+    kind: Kind,
+    fact: &Fact,
+    files: []u8,
+) AllocError!void {
+    var d = List(u8).init(heap.page())
+    errdefer d.deinit()
+    d.extend_from_slice("{\"cmd\": [")?
+    var i: usize = 0
+    while i < word_count(cmd) {
+        if i > 0 { d.extend_from_slice(", ")? }
+        pyrepr.json_str(&mut d, word_at(cmd, i))?
+        i = i +% 1
+    }
+    d.extend_from_slice("], \"exe\": ")?
+    var exe = List(u8).init(heap.page())
+    errdefer exe.deinit()
+    if not which_path(env, word_at(cmd, 0), &mut exe)? {
+        exe.clear()
+        exe.extend_from_slice(word_at(cmd, 0))?
+    }
+    push_stamp(&mut d, exe.as_slice(), file_stamp(env, exe.as_slice()))?
+    exe.deinit()
+    d.extend_from_slice(", \"value\": ")?
+    match kind {
+        Kind.Errno | Kind.SpawnChdir => pyrepr.json_str(&mut d, fact.name.as_slice())?,
+        Kind.Layout => {
+            d.push(123)?
+            var k: usize = 0
+            for f in &LAYOUT_FIELDS {
+                if k > 0 { d.extend_from_slice(", ")? }
+                pyrepr.json_str(&mut d, f)?
+                d.extend_from_slice(": ")?
+                push_u(&mut d, val(fact.vals.as_slice(), k))?
+                k = k +% 1
+            }
+            d.push(125)?
+        },
+        Kind.Malloc => {
+            d.extend_from_slice("{\"free\": ")?
+            let sized = val(fact.vals.as_slice(), 1) == 1
+            pyrepr.json_str(&mut d, if sized { FREE_SIZED } else { "free" })?
+            d.extend_from_slice(", \"max_align\": ")?
+            push_u(&mut d, val(fact.vals.as_slice(), 0))?
+            d.push(125)?
+        },
+    }
+    d.extend_from_slice(", \"files\": [")?
+    var j: usize = 0
+    var n: usize = 0
+    while j < files.len {
+        var e = j
+        while e < files.len and at(files, e) != 0 { e = e +% 1 }
+        let f = sub(files, j, e)
+        if n > 0 { d.extend_from_slice(", ")? }
+        push_stamp(&mut d, f, file_stamp(env, f))?
+        n = n +% 1
+        j = e +% 1
+    }
+    d.extend_from_slice("]}")?
+    // os.makedirs(dirname(path)); write PATH.PID.tmp; os.replace.
+    var dir = List(u8).init(heap.page())
+    errdefer dir.deinit()
+    var k = path.len
+    while k > 0 and at(path, k -% 1) != 47 { k = k -% 1 }
+    dir.extend_from_slice(sub(path, 0, k.saturating_sub(1)))?
+    makedirs(env, dir.as_slice())?
+    var tmp = List(u8).init(heap.page())
+    errdefer tmp.deinit()
+    tmp.extend_from_slice(path)?
+    tmp.push(46)?
+    push_u(&mut tmp, process.id() as u64)?
+    tmp.extend_from_slice(".tmp")?
+    if env.fs().write_file(tmp.as_slice(), d.as_slice()).is_ok() {
+        let _ = env.fs().rename(tmp.as_slice(), path)
+    }
+    tmp.deinit()
+    dir.deinit()
+    d.deinit()
+    Ok({})
+}
+
+/// `os.makedirs(p, exist_ok=True)`, errors ignored.
+pub fn makedirs(env: &Env, p: []u8) AllocError!void {
+    if p.len == 0 or is_dir(env, p) { return Ok({}) }
+    var i: usize = 1
+    while i <= p.len {
+        if i == p.len or at(p, i) == 47 {
+            let d = sub(p, 0, i)
+            if not is_dir(env, d) { let _ = env.fs().create_dir(d) }
+        }
+        i = i +% 1
+    }
+    Ok({})
+}
+
+// port-partial: cheaders.compile_command (8x in progress)
+/// A preprocessor command (`... -E -x c -`) made to compile to the assembly
+/// file `out_path` instead (`-S -o OUT -w -x c -`).
+pub fn compile_command(cmd: []u8, out_path: []u8, out: &mut List(u8)) AllocError!void {
+    let n = word_count(cmd)
+    var k: usize = 0
+    while k +% 4 < n {
+        add_word(out, word_at(cmd, k))?
+        k = k +% 1
+    }
+    add_word(out, "-S")?
+    add_word(out, "-o")?
+    add_word(out, out_path)?
+    add_word(out, "-w")?
+    add_word(out, "-x")?
+    add_word(out, "c")?
+    add_word(out, "-")?
+    Ok({})
+}
+
+// port-partial: cheaders.compiled_asm (8x in progress)
+/// The assembly `cmd` (a preprocessor command) makes of `probe`, or why.
+pub fn compiled_asm(
+    env: &Env,
+    cmd: []u8,
+    probe: []u8,
+    asm: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    // tempfile.mkstemp(prefix="charmi-cheaders-", suffix=".s")
+    var out = List(u8).init(heap.page())
+    errdefer out.deinit()
+    let base = env.vars().get("TMPDIR") ?? "/tmp"
+    path_join(&mut out, if base.len == 0 { "/tmp" } else { base }, "charmi-cheaders-")?
+    push_u(&mut out, process.id() as u64)?
+    out.extend_from_slice(".s")?
+    var c = List(u8).init(heap.page())
+    errdefer c.deinit()
+    compile_command(cmd, out.as_slice(), &mut c)?
+    var o = List(u8).init(heap.page())
+    errdefer o.deinit()
+    var ok = run_probe(env, c.as_slice(), probe, &mut o, why)?
+    if ok {
+        match env.fs().read_into(out.as_slice(), asm) {
+            Ok(_) => {},
+            Err(_) => {
+                why.extend_from_slice("cannot read the assembly of `")?
+                shlex_join(why, cmd)?
+                why.extend_from_slice("`")?
+                ok = false
+            },
+        }
+    }
+    let _ = env.fs().remove_file(out.as_slice())
+    o.deinit()
+    c.deinit()
+    out.deinit()
+    Ok(ok)
+}
+
+fn probe_of(k: Kind) []u8 {
+    match k {
+        Kind.Errno => PROBE,
+        Kind.SpawnChdir => SPAWN_PROBE,
+        Kind.Layout => LAYOUT_PROBE,
+        Kind.Malloc => MALLOC_PROBE,
+    }
+}
+
+// port-partial: cheaders.answer (8x in progress)
+/// The fact `kind` for `triple` into `fact`, or why (`; `-joined).  Each
+/// command of `preprocessor_commands` is tried in order until one runs; its
+/// answer is final.  (No memo: D-1041.)
+pub fn answer(
+    env: &Env,
+    kind: Kind,
+    triple: []u8,
+    cc: []u8,
+    libc_dir: []u8,
+    cache_dir: []u8,
+    fact: &mut Fact,
+    why: &mut List(u8),
+) AllocError!bool {
+    var cmds = List(List(u8)).init(heap.page())
+    errdefer cmds.deinit()
+    preprocessor_commands(env, triple, cc, libc_dir, &mut cmds)?
+    let ok = answer_with(env, kind, triple, libc_dir, cache_dir, &cmds, fact, why)
+    let ncmds = cmds.len()
+    while cmds.len() > 0 {
+        match cmds.pop() {
+            Some(c) => c.deinit(),
+            None => {},
+        }
+    }
+    cmds.deinit()
+    let found = ok?
+    if not found and ncmds == 0 {
+        if why.len() > 0 { why.extend_from_slice("; ")? }
+        why.extend_from_slice("no C preprocessor is available (no `$CC`, clang, cc or zig)")?
+    }
+    Ok(found)
+}
+
+fn answer_with(
+    env: &Env,
+    kind: Kind,
+    triple: []u8,
+    libc_dir: []u8,
+    cache_dir: []u8,
+    cmds: &List(List(u8)),
+    fact: &mut Fact,
+    why: &mut List(u8),
+) AllocError!bool {
+    let probe = probe_of(kind)
+    var path = List(u8).init(heap.page())
+    errdefer path.deinit()
+    var text = List(u8).init(heap.page())
+    errdefer text.deinit()
+    var w = List(u8).init(heap.page())
+    errdefer w.deinit()
+    var asm = List(u8).init(heap.page())
+    errdefer asm.deinit()
+    var files = List(u8).init(heap.page())
+    errdefer files.deinit()
+    var result = false
+    for c in cmds.as_slice() {
+        let cmd = c.as_slice()
+        path.clear()
+        if cache_dir.len != 0 { cache_path(cache_dir, triple, cmd, kind, &mut path)? }
+        if path.len() != 0 and load_cached(env, path.as_slice(), cmd, kind, fact)? {
+            result = true
+            break
+        }
+        text.clear()
+        w.clear()
+        var ran = run_probe(env, cmd, probe, &mut text, &mut w)?
+        if ran and libc_dir.len == 0 {
+            // another target's headers: try the next command
+            foreign_headers(text.as_slice(), triple, &mut w)?
+            if w.len() != 0 { ran = false }
+        }
+        if not ran {
+            if why.len() > 0 { why.extend_from_slice("; ")? }
+            why.extend_from_slice(w.as_slice())?
+            continue
+        }
+        w.clear()
+        asm.clear()
+        let got = match kind {
+            Kind.Errno => errno_function_of_text(text.as_slice(), &mut fact.name, &mut w)?,
+            Kind.SpawnChdir => spawn_chdir_of_text(
+                text.as_slice(),
+                if libc_dir.len == 0 { triple } else { "" },
+                &mut fact.name,
+                &mut w,
+            )?,
+            Kind.Malloc => compiled_asm(env, cmd, probe, &mut asm, &mut w)? and
+                malloc_of(text.as_slice(), asm.as_slice(), &mut fact.vals, &mut w)?,
+            Kind.Layout => compiled_asm(env, cmd, probe, &mut asm, &mut w)? and
+                layout_of_asm(asm.as_slice(), LAYOUT_NAME, 11, &mut fact.vals, &mut w)?,
+        }
+        if not got {
+            if why.len() > 0 { why.extend_from_slice("; ")? }
+            why.extend_from_slice(w.as_slice())?
+            break  // the headers were found and say something else: final
+        }
+        if path.len() != 0 {
+            files.clear()
+            headers_read(text.as_slice(), &mut files)?
+            store_cached(env, path.as_slice(), cmd, kind, fact, files.as_slice())?
+        }
+        result = true
+        break
+    }
+    files.deinit()
+    asm.deinit()
+    w.deinit()
+    text.deinit()
+    path.deinit()
+    Ok(result)
+}
+
+// port-partial: cheaders.errno_function (8x in progress)
+/// The name of the function `errno` calls for `triple` into `name`, or why.
+pub fn errno_function(
+    env: &Env,
+    triple: []u8,
+    cc: []u8,
+    libc_dir: []u8,
+    cache_dir: []u8,
+    name: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    var f = Fact.init()
+    let r = answer(env, Kind.Errno, triple, cc, libc_dir, cache_dir, &mut f, why)
+    let ok = match r {
+        Ok(b) => b and name.extend_from_slice(f.name.as_slice()).is_ok(),
+        Err(_) => false,
+    }
+    f.deinit()
+    if r.is_err() { return Err(AllocError.OutOfMemory) }
+    Ok(ok)
+}
+
+// port-partial: cheaders.spawn_chdir_function (8x in progress)
+/// The `posix_spawn_file_actions_addchdir` the target's <spawn.h> declares,
+/// or why.
+pub fn spawn_chdir_function(
+    env: &Env,
+    triple: []u8,
+    cc: []u8,
+    libc_dir: []u8,
+    cache_dir: []u8,
+    name: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    var f = Fact.init()
+    let r = answer(env, Kind.SpawnChdir, triple, cc, libc_dir, cache_dir, &mut f, why)
+    let ok = match r {
+        Ok(b) => b and name.extend_from_slice(f.name.as_slice()).is_ok(),
+        Err(_) => false,
+    }
+    f.deinit()
+    if r.is_err() { return Err(AllocError.OutOfMemory) }
+    Ok(ok)
+}
+
+// port-partial: cheaders.c_layout (8x in progress)
+/// LAYOUT_FIELDS of the target's `struct stat` and pthread types into
+/// `vals`, or why.
+pub fn c_layout(
+    env: &Env,
+    triple: []u8,
+    cc: []u8,
+    libc_dir: []u8,
+    cache_dir: []u8,
+    vals: &mut List(u64),
+    why: &mut List(u8),
+) AllocError!bool {
+    var f = Fact.init()
+    let r = answer(env, Kind.Layout, triple, cc, libc_dir, cache_dir, &mut f, why)
+    let found = match r { Ok(b) => b, Err(_) => false }
+    var ok = false
+    if found {
+        var p = List(u8).init(heap.page())
+        let pr = layout_problem(f.vals.as_slice(), &mut p)
+        if pr.is_ok() and p.len() == 0 {
+            ok = vals.extend_from_slice(f.vals.as_slice()).is_ok()
+        } else {
+            let _ = why.extend_from_slice(p.as_slice())
+        }
+        p.deinit()
+    }
+    f.deinit()
+    if r.is_err() { return Err(AllocError.OutOfMemory) }
+    Ok(ok)
+}
+
+// port-partial: cheaders.malloc_facts (8x in progress)
+/// The target's C allocator facts ([max_align, free_sized]) or why.
+pub fn malloc_facts(
+    env: &Env,
+    triple: []u8,
+    cc: []u8,
+    libc_dir: []u8,
+    cache_dir: []u8,
+    vals: &mut List(u64),
+    why: &mut List(u8),
+) AllocError!bool {
+    var f = Fact.init()
+    let r = answer(env, Kind.Malloc, triple, cc, libc_dir, cache_dir, &mut f, why)
+    let found = match r { Ok(b) => b, Err(_) => false }
+    var ok = false
+    if found and f.vals.len() == 2 {
+        ok = vals.extend_from_slice(f.vals.as_slice()).is_ok()
+    } else if why.len() == 0 {
+        let _ = why.extend_from_slice("the malloc fact is malformed")
+    }
+    f.deinit()
+    if r.is_err() { return Err(AllocError.OutOfMemory) }
+    Ok(ok)
+}
+
+// port-partial: cheaders.clear_memo (8x in progress)
+/// (charmc keeps no memo, D-1041.)
+pub fn clear_memo() void {}
+
+test "errno expansions" {
+    var name = List(u8).init(heap.page())
+    errdefer name.deinit()
+    var why = List(u8).init(heap.page())
+    errdefer why.deinit()
+    let glibc = "# 1 \"<stdin>\"\ncharmi_errno_expansion (*__errno_location ())\n"
+    testing.expect(errno_function_of_text(glibc, &mut name, &mut why)?)?
+    testing.expect(mem.eql(u8, name.as_slice(), "__errno_location"))?
+    name.clear()
+    let mac = "charmi_errno_expansion (*__error())\n"
+    testing.expect(errno_function_of_text(mac, &mut name, &mut why)?)?
+    testing.expect(mem.eql(u8, name.as_slice(), "__error"))?
+    name.clear()
+    let obj = "charmi_errno_expansion errno\n"
+    testing.expect(not errno_function_of_text(obj, &mut name, &mut why)?)?
+    why.deinit()
+    name.deinit()
+}
+
+test "parse_target" {
+    let t = parse_target("x86_64-unknown-linux-gnu")
+    testing.expect(mem.eql(u8, t.os, "linux") and mem.eql(u8, t.env, "gnu"))?
+    let m = parse_target("arm64-apple-darwin")
+    testing.expect(mem.eql(u8, m.arch, "aarch64") and mem.eql(u8, m.os, "macos"))?
+}
