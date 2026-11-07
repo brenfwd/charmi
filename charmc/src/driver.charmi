@@ -16,6 +16,7 @@ import cir.Cir
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
+import diagnostics.Span
 import diagnostics.Text
 import hir
 import ids.ModId
@@ -467,7 +468,18 @@ pub const Options = struct {
     pub test_runner: bool,
     /// `--dump-cir=lowered` (D-802): the CIR as lowered, into the dump.
     pub dump_cir_lowered: bool,
+    /// `--leak-check` (Unset: the manifest's, else off).
+    pub leak_check: project.LeakCheck,
+    /// `test`: compile the tests of the test roots (`opts.tests`).
+    pub tests: bool,
+    /// Which modules are test roots (`opts.test_scope`).
+    pub test_scope: TestScope,
+    /// `--emit-deps PATH`.
+    pub emit_deps_path: ?[]u8,
 }
+
+/// `driver.test_roots`' `how`: "file", "package" or "std".
+pub const TestScope = enum { File, Package, Std }
 
 /// Options for `check FILE` with everything else at its default.
 const NO_WORDS: [1][]u8 = [""]
@@ -486,12 +498,186 @@ pub fn default_options() Options {
         stdlib: None,
         test_runner: false,
         dump_cir_lowered: false,
+        leak_check: project.LeakCheck.Unset,
+        tests: false,
+        test_scope: TestScope.File,
+        emit_deps_path: None,
     }
 }
 
 // from: driver.DEFAULT_MAIN_STACK
 /// The main thread's stack when nothing says otherwise.
 pub const DEFAULT_MAIN_STACK: u64 = 8 * 1024 * 1024
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+// port: driver.choose_leak_check
+/// `--leak-check` (D-255): the flag, else `[build] leak_check` of the
+/// program's charmi.toml, else off; All (D-512) checks the C allocator too.
+pub fn choose_leak_check(res: &Result, opts: &Options) project.LeakCheck {
+    match opts.leak_check { project.LeakCheck.Unset => {}, x => return x }
+    match &res.search {
+        Some(sp) => match sp.the_manifest() {
+            Some(m) => match m.leak_check { project.LeakCheck.Unset => {}, x => return x },
+            None => {},
+        },
+        None => {},
+    }
+    project.LeakCheck.Off
+}
+
+// port: driver.choose_main_stack
+/// The main thread's stack (D-131): `--main-stack`, else `[package]
+/// main-stack` of the program's charmi.toml, else 8 MiB.
+pub fn choose_main_stack(res: &mut Result, opts: &Options, ds: &mut Diagnostics) Abort!void {
+    match opts.main_stack {
+        Some(n) => {
+            res.main_stack = n
+            res.main_stack_how = ds.text("given by `--main-stack`")?
+            return Ok({})
+        },
+        None => {},
+    }
+    var found: ?(u64, Text) = None
+    match &res.search {
+        Some(sp) => match sp.the_manifest() {
+            Some(m) => match m.main_stack {
+                Some(n) => { found = Some((n, m.path)) },
+                None => {},
+            },
+            None => {},
+        },
+        None => {},
+    }
+    match found {
+        Some((n, path)) => {
+            res.main_stack = n
+            let mk = ds.mark()
+            ds.push("of `[package] main-stack` in `")?
+            ds.push_text(path)?
+            ds.push("`")?
+            res.main_stack_how = ds.since(mk)
+        },
+        None => {
+            res.main_stack = DEFAULT_MAIN_STACK
+            res.main_stack_how = ds.text(
+                "of the main thread's default stack (`--main-stack SIZE` changes it)",
+            )?
+        },
+    }
+    Ok({})
+}
+
+// port: driver.report_no_main
+/// T013 when an executable is built from an entry module without `main`
+/// (D-219): at the module's first `test` (help naming `charmc test`) or at
+/// its start.  False if the error limit was reached.
+pub fn report_no_main(res: &Result, ds: &mut Diagnostics) Abort!bool {
+    if res.file == diagnostics.NONE {
+        let msg = ds.text("the entry module has no `main` function")?
+        let _ = ds.error("T013", msg, None, diagnostics.EMPTY)?
+        return Ok(true)
+    }
+    var sp = diagnostics.span(res.file, 0, 0)
+    var first: ?(Span, ?Span) = None
+    match res.module {
+        Some(mid) => match res.ast.get(mid) {
+            Some(n) => match &n.kind {
+                ast.Kind.Module(mo) => {
+                    for item in res.ast.list(mo.items) {
+                        let node = res.ast.get(item) ?? return Err(Abort.Internal)
+                        match &node.kind {
+                            ast.Kind.TestDecl(t) => if first.is_none() {
+                                first = Some((node.span, t.name_span))
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            },
+            None => {},
+        },
+        None => {},
+    }
+    var label = diagnostics.EMPTY
+    var help = diagnostics.EMPTY
+    match first {
+        Some((s, ns)) => {
+            sp = match ns { Some(x) => s.to(&x), None => s }
+            label = ds.text("this module has tests but no `main`")?
+            var pbuf = List(u8).init(ds.alloc())
+            let r = pbuf.extend_from_slice(ds.file_path(res.file))
+            let pt = ds.text(pbuf.as_slice())
+            pbuf.deinit()
+            oom(r)?
+            let path = pt?
+            let mk = ds.mark()
+            ds.push("run its tests with `charmi0 test ")?
+            ds.push_text(path)?
+            ds.push("`, or add `pub fn main() void { ... }` (decisions D-016, D-219)")?
+            help = ds.since(mk)
+        },
+        None => {
+            label = ds.text("no `main` in this module")?
+            help = ds.text(
+                "add `pub fn main() void { ... }` (or `pub fn main() i32`) to the entry module (decisions D-016)",
+            )?
+        },
+    }
+    let msg = ds.text("the entry module has no `main` function, so there is no program to build")?
+    let id = match ds.error("T013", msg, Some(sp), label) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    ds.set_help(id, help)
+    Ok(true)
+}
+
+// port: driver.test_roots
+/// The test-root modules (D-211): File -- the entry module; Package -- the
+/// modules of the package's own roots and its `tests/` root; Std -- the
+/// standard library's modules.
+pub fn test_roots(res: &Result, how: TestScope, out: &mut List(ModId)) Abort!void {
+    let entry = res.entry ?? return Ok({})
+    let is_file = match how { TestScope.File => true, _ => false }
+    if is_file or not res.resolved {
+        oom(out.push(entry))?
+        return Ok({})
+    }
+    let sp = match &res.search {
+        Some(s) => s,
+        None => {
+            oom(out.push(entry))?
+            return Ok({})
+        },
+    }
+    for ms in res.scope.mods.as_slice() {
+        var kind: ?project.RootKind = None
+        if ms.root != diagnostics.NONE {
+            match sp.roots.get(ms.root as usize) {
+                Some(r) => { kind = Some(r.kind) },
+                None => {},
+            }
+        }
+        match kind {
+            Some(k) => {
+                let take = match (how, k) {
+                    (TestScope.Package, project.RootKind.Package) => true,
+                    (TestScope.Package, project.RootKind.Tests) => true,
+                    (TestScope.Std, project.RootKind.Std) => true,
+                    _ => false,
+                }
+                if take { oom(out.push(ms.index))? }
+            },
+            None => {},
+        }
+    }
+    Ok({})
+}
 
 // port-partial: driver.Result (the AST/HIR/CIR handles join as their slices land)
 /// What the stages produced so far.  Each later slice adds the handle of
@@ -533,6 +719,9 @@ pub const Result = linear struct {
     pub callgraph: callgraph.CallGraph,
     /// Dump text the stages leave (`--dump-cir=lowered`).
     pub dump: List(u8),
+    /// The main thread's stack and why (`choose_main_stack`).
+    pub main_stack: u64,
+    pub main_stack_how: Text,
 
     pub fn init(alloc: mem.Allocator) Result {
         Result {
@@ -549,6 +738,8 @@ pub const Result = linear struct {
             cprog: None,
             callgraph: callgraph.CallGraph.init(alloc),
             dump: List(u8).init(alloc),
+            main_stack: DEFAULT_MAIN_STACK,
+            main_stack_how: diagnostics.EMPTY,
             file: diagnostics.NONE,
             ir: List(u8).init(alloc),
             object: List(u8).init(alloc),
