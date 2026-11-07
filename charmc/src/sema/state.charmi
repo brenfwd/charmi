@@ -18,6 +18,8 @@
 
 import ast
 import ast.Ast
+import ct.eval.MemoHit
+import ct.value.Value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
@@ -25,6 +27,9 @@ import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import hir
+import driver
+import hir.ExprId
+import hir.FnId
 import hir.Hir
 import ids
 import ids.ModId
@@ -294,6 +299,85 @@ const NO_TOPIC: TopicCtx = TopicCtx {
     used: false,
 }
 
+/// sema's attributes of a `resolve.FnSymbol` (charmi0 keeps them on the
+/// symbol; charmc keeps them here, `Checker.fn_sema`, by symbol).  Lists
+/// and spans that later slices need join as ids (TEMP(8h)).
+pub const FnSema = struct {
+    pub self_kind: u8,
+    pub error_set: TypeId,
+    pub sets_ready: bool,
+    pub body_errors: bool,
+    pub rest_error: bool,
+    pub comptime_only: bool,
+    pub is_template: bool,
+    pub template: SymId,
+    pub first_call: Span,
+    pub instance_text: Text,
+    pub link_suffix: Text,
+    pub short_text: Text,
+    pub tf_foreign: bool,
+    /// `env` (`R.LocalScope`): a scope id (`ids.NONE`: None).
+    pub env: u32,
+    pub memoized: bool,
+    pub link_symbol: Text,
+    pub lazy: bool,
+    pub lazy_queued: bool,
+    pub first_use: Span,
+    pub body_deferred: bool,
+    pub precheck: bool,
+    pub result_expr: bool,
+    pub types_made: u32,
+    pub intrinsic: Text,
+    pub macro_params: bool,
+    pub constrained: bool,
+}
+
+/// A fresh symbol's sema attributes (`FnSymbol.__init__`'s defaults).
+pub const FN_SEMA_DEFAULT: FnSema = FnSema {
+    self_kind: 0,
+    error_set: ids.NONE,
+    sets_ready: false,
+    body_errors: false,
+    rest_error: false,
+    comptime_only: false,
+    is_template: false,
+    template: ids.NONE,
+    first_call: NO_SPAN,
+    instance_text: Text { start: 0, len: 0 },
+    link_suffix: Text { start: 0, len: 0 },
+    short_text: Text { start: 0, len: 0 },
+    tf_foreign: false,
+    env: ids.NONE,
+    memoized: false,
+    link_symbol: Text { start: 0, len: 0 },
+    lazy: false,
+    lazy_queued: false,
+    first_use: NO_SPAN,
+    body_deferred: false,
+    precheck: false,
+    result_expr: false,
+    types_made: 0,
+    intrinsic: Text { start: 0, len: 0 },
+    macro_params: false,
+    constrained: false,
+}
+
+/// The sema attributes of fn symbol `s` (defaults when none were set).
+pub fn fn_sema(ck: &Checker, s: SymId) FnSema {
+    match ck.fn_sema.get(&s) {
+        Some(f) => f,
+        None => FN_SEMA_DEFAULT,
+    }
+}
+
+/// Sets the sema attributes of fn symbol `s`.
+pub fn set_fn_sema(ck: &mut Checker, s: SymId, f: FnSema) Abort!void {
+    match ck.fn_sema().insert(s, f) {
+        Ok(_) => Ok({}),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
 /// `Checker`'s scalar attributes (D-700: set through `ck.v().x = ..`).
 pub const Vars = struct {
     /// charmc: `--sema-stop=items` (8h item 6): stop after phase 1.
@@ -409,6 +493,8 @@ pub const Checker = linear struct {
     /// TEMP(8h): the span table `ids.SpanId`s of types.charmi index (8d
     /// has none yet); `span_id` adds, `span_of` reads.
     pub span_table: List(Span),
+    /// sema's attributes of fn symbols (`FnSema`).
+    pub fn_sema: OrderedMap(SymId, FnSema),
     /// The message being built (`say*`, then `take`).
     pub buf: List(u8),
     // from: TEMP(8h): graph.modules until 8g lands
@@ -705,6 +791,7 @@ pub const Checker = linear struct {
             hir: Hir.init(alloc),
             ints: Ints.init(alloc),
             span_table: List(Span).init(alloc),
+            fn_sema: OrderedMap(SymId, FnSema).init(alloc),
             buf: List(u8).init(alloc),
             modules: List(ModId).init(alloc),
             reported_once: List(OnceKey).init(alloc),
@@ -835,6 +922,7 @@ pub const Checker = linear struct {
             hir,
             ints,
             span_table,
+            fn_sema,
             buf,
             modules,
             reported_once,
@@ -1066,6 +1154,7 @@ pub const Checker = linear struct {
         buf.deinit()
         ints.deinit()
         span_table.deinit()
+        fn_sema.deinit()
         (ds, ts, ast, res, hir)
     }
 
@@ -1078,6 +1167,132 @@ pub const Checker = linear struct {
     pub fn hir(self: &mut Self) &mut Hir { &mut self.hir }
     pub fn ints(self: &mut Self) &mut Ints { &mut self.ints }
     pub fn span_table(self: &mut Self) &mut List(Span) { &mut self.span_table }
+    pub fn fn_sema(self: &mut Self) &mut OrderedMap(SymId, FnSema) { &mut self.fn_sema }
+
+    // --- ct.eval.Host: what the comptime evaluator asks sema (8p) ---
+
+    // port-partial: sema.Checker.comptime_body (8h in progress: check_fn_body is 8j's)
+    /// The checked body of `f` for a comptime call (D-143); None when its
+    /// body had errors or is being checked (T018).
+    pub fn comptime_body(self: &mut Self, f: FnId, span: Span) Abort!?ExprId {
+        let body = match self.hir.func(f) {
+            Some(fx) => fx.body,
+            None => return Err(Abort.Internal),
+        }
+        let sym = match self.hfn_syms.get(&f) {
+            Some(s) => s,
+            None => return Ok(body),
+        }
+        let fs = match self.fn_sema.get(&sym) {
+            Some(x) => x,
+            None => FN_SEMA_DEFAULT,
+        }
+        if fs.body_errors { return Ok(None) }
+        let x = *(self.res.sym(sym) ?? return Err(Abort.Internal))
+        let (state, qual) = match x.kind {
+            resolve.SymKind.Fn(fsym) => (fsym.body_state, fsym.qual_name),
+            _ => return Ok(body),
+        }
+        if state == resolve.BODY_CHECKING {
+            let key = SetErrorKey { set: sym, file: span.file, start: span.start }
+            for k in self.set_errors_reported.as_slice() {
+                if k.set == key.set and k.file == key.file and k.start == key.start {
+                    return Ok(None)
+                }
+            }
+            oom(self.set_errors_reported.push(key))?
+            let m = self.ds.mark()
+            self.ds.push("`")?
+            self.ds.push_text(qual)?
+            self.ds.push("` is called at compile time while its body is being checked")?
+            let msg = self.ds.since(m)
+            let m2 = self.ds.mark()
+            self.ds.push("`")?
+            self.ds.push_text(qual)?
+            self.ds.push("` defined here")?
+            let sec_t = self.ds.since(m2)
+            let label = self.ds.text("cyclic comptime call")?
+            let help = self.ds.text(
+                "comptime code can only call a function whose body is complete; move the comptime code out of it (decisions D-143)",
+            )?
+            let sec = [Label { span: x.name_span, message: sec_t }]
+            _ = self.ds.error_full("T018", msg, Some(span), label, &sec, &NO_NOTES_S, Some(help))?
+            return Ok(None)
+        }
+        if state == resolve.BODY_UNCHECKED {
+            // TEMP(8h): `self.check_fn_body(sym, None, None)` (8j).
+            driver.not_ported(&mut self.ds, "sema.Checker.check_fn_body")?
+            return Err(Abort.CompileError)
+        }
+        Ok(body)
+    }
+
+    // port-partial: sema.Checker.comptime_set_variant (8h in progress: ensure_error_set is 8j's)
+    /// The index of variant `name` of the inferred error set `ty`, or -1
+    /// after an error.
+    pub fn comptime_set_variant(self: &mut Self, ty: TypeId, name: Text, span: ?Span) Abort!i64 {
+        if types.is_unresolved_error_set(&self.ts, ty) {
+            driver.not_ported(&mut self.ds, "sema.Checker.ensure_error_set")?
+            return Err(Abort.CompileError)
+        }
+        let nm = self.ds.get_text(name)
+        match types.variant_index_of(&self.ts, ty, nm) {
+            Some(k) => return Ok(k as i64),
+            None => {},
+        }
+        let m = self.ds.mark()
+        self.ds.push("the variant `")?
+        self.ds.push_text(name)?
+        self.ds.push("` of `")?
+        self.buf.clear()
+        types.write_type(&self.ts, ty, &mut self.buf)?
+        self.ds.push(self.buf.as_slice())?
+        self.buf.clear()
+        self.ds.push("` is not known at compile time")?
+        let msg = self.ds.since(m)
+        let label = self.ds.text("not known yet")?
+        let help = self.ds.text("its error set is still being inferred (decisions D-124)")?
+        _ = self.ds.error_full("C008", msg, span, label, &NO_LABELS_S, &NO_NOTES_S, Some(help))?
+        Ok(-1)
+    }
+
+    // port-partial: sema.Checker.memoized (8q)
+    /// Comptime calls of `f` are memoized (D-146).
+    pub fn memoized(self: &mut Self, f: FnId) bool {
+        match self.hfn_syms.get(&f) {
+            Some(s) => match self.fn_sema.get(&s) {
+                Some(x) => x.memoized,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// `Checker.memo_entry` (8q's).
+    pub fn memo_entry(self: &mut Self, f: FnId, args: []Value, span: Span) Abort!MemoHit {
+        let _ = f
+        let _ = args
+        let _ = span
+        driver.not_ported(&mut self.ds, "sema.Checker.memo_entry")?
+        Err(Abort.CompileError)
+    }
+
+    /// `Checker.memo_start` (8q's).
+    pub fn memo_start(self: &mut Self, entry: u32) Abort!void {
+        let _ = entry
+        driver.not_ported(&mut self.ds, "sema.Checker.memo_start")?
+        Err(Abort.CompileError)
+    }
+
+    /// `Checker.memo_finish` (8q's).
+    pub fn memo_finish(self: &mut Self, entry: u32, v: ?Value, ret: TypeId) Abort!bool {
+        let _ = entry
+        let _ = v
+        let _ = ret
+        driver.not_ported(&mut self.ds, "sema.Checker.memo_finish")?
+        Err(Abort.CompileError)
+    }
+
     pub fn buf(self: &mut Self) &mut List(u8) { &mut self.buf }
     pub fn modules(self: &mut Self) &mut List(ModId) { &mut self.modules }
     pub fn reported_once(self: &mut Self) &mut List(OnceKey) { &mut self.reported_once }
@@ -1471,6 +1686,7 @@ pub fn report_once_full(
 }
 
 const NO_NOTES_S: [0]Text = []
+const NO_LABELS_S: [0]Label = []
 
 // True the first time (code, place, prechecking) is seen.
 fn once_key(ck: &mut Checker, code: []u8, sp: Span) Abort!bool {
