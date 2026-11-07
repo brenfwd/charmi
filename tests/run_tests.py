@@ -146,7 +146,7 @@ EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// <- L001` or `// <- L001, L003`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
-KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env",
+KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "c-source", "c-bindgen")
 
 # Package tests (decisions D-088, D-108).
@@ -195,6 +195,10 @@ class Expectations:
         # test unless absolute), MODULE written to a directory added with
         # `-I`; skipped (reported as passing) under CHARMI_SKIP_BINDGEN=1.
         self.bindgens: list[list[str]] = []
+        # `// run-hosts: NAME...` (decisions D-518): the test is about these
+        # architectures or OSes (`x86_64`, `aarch64`, `linux`, `macos`) and is
+        # skipped (reported as passing, saying so) on a host that is none.
+        self.hosts: list[str] = []
 
     def has_run_directives(self) -> bool:
         return self.stderr is not None or self.stdin is not None or self.has_run_args or len(self.run_env) > 0
@@ -298,6 +302,15 @@ def parse_expectations(text: str) -> Expectations:
                 exp.problems.append(f"line {lineno}: duplicate `// run-args:`")
             exp.has_run_args = True
             exp.run_args = rest.split()
+            i += 1
+            continue
+        if name == "run-hosts":
+            words = rest.split()
+            if len(words) == 0 or exp.hosts != [] or any(w not in HOST_NAMES for w in words):
+                exp.problems.append(f"line {lineno}: malformed `// run-hosts: NAME...` (names: "
+                                    + ", ".join(HOST_NAMES) + ")")
+            else:
+                exp.hosts = words
             i += 1
             continue
         if name == "run-env":
@@ -1070,6 +1083,10 @@ def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]
     if len(spec.exp.bindgens) > 0 and skip_bindgen():
         r = Result(case, PASS, "skipped: CHARMI_SKIP_BINDGEN=1 (needs libclang)")
         return r, (r if also else None)
+    why = host_skip(spec.exp)
+    if why != "":
+        r = Result(case, PASS, why)
+        return r, (r if also else None)
     if case.kind == "run" or case.kind == "test":
         if not also:
             return run_run_test(case, spec, opts, opts.variants), None
@@ -1258,10 +1275,62 @@ def c_objects(case: TestCase, sets: list[list[str]], tmp: str) -> tuple[list[lis
     return out, ""
 
 
+HOST_NAMES = ("x86_64", "aarch64", "linux", "macos")
+
+
+def host_names() -> tuple[str, str]:
+    """(architecture, OS) of this machine, as `// run-hosts:` names them."""
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from charmi0 import targets
+    t = targets.host_triple_guess()
+    return targets.arch_of_triple(t), targets.os_of_triple(t)
+
+
+def host_skip(exp: Expectations, host: tuple[str, str] | None = None) -> str:
+    """Why ``exp``'s `// run-hosts:` skips the test here ("" to run it)."""
+    if len(exp.hosts) == 0:
+        return ""
+    if host is None:
+        host = host_names()
+    if host[0] in exp.hosts or host[1] in exp.hosts:
+        return ""
+    return f"skipped: `// run-hosts: {' '.join(exp.hosts)}` (this host is {host[0]} {host[1]})"
+
+
 def skip_bindgen() -> bool:
     """CHARMI_SKIP_BINDGEN=1: tests that need libclang are skipped (and say
     so), never silently otherwise (phase 6b, D-340)."""
     return os.environ.get("CHARMI_SKIP_BINDGEN", "") == "1"
+
+
+def system_header(path: str, isfile=os.path.isfile, sdk_path=None) -> str:
+    """``path`` (an absolute `// c-bindgen:` header such as
+    ``/usr/include/zlib.h``), or on macOS -- whose system headers live in the
+    SDK, not ``/usr/include`` -- the same header under ``xcrun
+    --show-sdk-path`` when only that exists (decisions D-516)."""
+    if isfile(path) or not path.startswith("/usr/include/"):
+        return path
+    if sdk_path is None:
+        sdk_path = macos_sdk_path
+    sdk = sdk_path()
+    if sdk != "":
+        cand = sdk.rstrip("/") + path
+        if isfile(cand):
+            return cand
+    return path
+
+
+def macos_sdk_path() -> str:
+    """``xcrun --show-sdk-path`` on macOS, else ""."""
+    if sys.platform != "darwin" or shutil.which("xcrun") is None:
+        return ""
+    try:
+        p = subprocess.run(["xcrun", "--show-sdk-path"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
 
 
 def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
@@ -1281,6 +1350,8 @@ def bindgen_modules(case: TestCase, tmp: str) -> tuple[list[str], str]:
         args = list(words)
         if not os.path.isabs(args[0]):
             args[0] = os.path.join(base, args[0])
+        else:
+            args[0] = system_header(args[0])
         for k in range(len(args) - 1):
             if args[k] == "-o":
                 args[k + 1] = os.path.join(out_dir, args[k + 1])  # a module path below the root: `c/zlib.charmi`

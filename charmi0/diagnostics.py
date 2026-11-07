@@ -205,6 +205,7 @@ ERROR_CODES: dict[str, str] = {
     "N013": "module shadowed by an earlier source root",
     "N014": "a module is not a value or a type",
     "N015": "`_` cannot name an item",
+    "N016": "module or package names that differ only in case",
     # Types
     "T001": "type mismatch",
     "T002": "wrong number of arguments",

@@ -90,6 +90,24 @@ def expected_output(text, directive="// expect-output:"):
     return None
 
 
+def host_os():
+    """"linux" or "macos": which `// expect-output-<os>:` block applies here."""
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def expected_output_here(text):
+    """The `// expect-output-<os>:` block for this host's OS when the example
+    has one (its output differs per target, like 42_targets), else
+    `// expect-output:` (decisions D-518)."""
+    own = expected_output(text, "// expect-output-" + host_os() + ":")
+    if own is not None:
+        return own
+    return expected_output(text)
+
+
+CHECK_TARGET = re.compile(r"^// check-target: (\S+)\s*$", re.MULTILINE)
+
+
 TEST_BLOCK = re.compile(r'^test\s+"', re.MULTILINE)
 
 
@@ -280,12 +298,16 @@ def static_libc_note(name=""):
     """None when LLVM-libc (and, for an example that uses std.crypto, OpenSSL)
     is in the cache; else why the static builds are skipped."""
     sys.path.insert(0, ROOT)
-    from charmi0 import staticlink
-    libc, why = staticlink.find_libc("x86_64", None)
+    from charmi0 import staticlink, targets
+    host = targets.host_triple_guess()
+    if targets.os_of_triple(host) != "linux":
+        return "static builds are Linux-only (decisions D-447)"
+    arch = targets.arch_of_triple(host)
+    libc, why = staticlink.find_libc(arch, None)
     if libc == "":
         return "no LLVM-libc (" + why + "; `uv run python tools/llvm_libc_build.py`)"
     if name in STATIC_NEEDS_OPENSSL:
-        ossl, why = staticlink.find_openssl("x86_64", libc, None)
+        ossl, why = staticlink.find_openssl(arch, libc, None)
         if ossl == "":
             return "no OpenSSL (" + why + "; `uv run python tools/openssl_build.py`)"
     return None
@@ -301,7 +323,7 @@ def check_static(path):
         print(f"note: {os.path.basename(path)} not built --static: {why}", flush=True)
         return None
     text = open(path).read()
-    want = expected_output(text)
+    want = expected_output_here(text)
     with tempfile.TemporaryDirectory(prefix="charmi-example-static-") as tmp:
         exe = os.path.join(tmp, "prog")
         comp = compile(["build", path, "--static", "-o", exe], ROOT, TIMEOUT, tmp)
@@ -324,7 +346,7 @@ def check_static(path):
 
 def check_run(path):
     text = open(path).read()
-    want = expected_output(text)
+    want = expected_output_here(text)
     if TEST_BLOCK.search(text) is not None:
         err = check_tests(path, text)
         if err is not None:
@@ -441,9 +463,16 @@ def check_application(app):
 
 
 def check_rejected(path):
-    want = expected_errors(open(path).read())
+    text = open(path).read()
+    want = expected_errors(text)
+    args = ["check", path, "--error-format=short"]
+    # `// check-target: TRIPLE`: the rejection is that target's (a branch
+    # only it takes), checked for it on every host (decisions D-518).
+    m = CHECK_TARGET.search(text)
+    if m is not None:
+        args += ["--target", m.group(1)]
     with tempfile.TemporaryDirectory(prefix="charmi-example-") as tmp:
-        proc = compile(["check", path, "--error-format=short"], ROOT, TIMEOUT, tmp)
+        proc = compile(args, ROOT, TIMEOUT, tmp)
     got = {(m.group(2), int(m.group(1)))
            for m in re.finditer(r":(\d+):\d+: error\[(\w+)\]", proc.stderr)}
     if proc.returncode == 0:

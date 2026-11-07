@@ -6,11 +6,13 @@ wheel of the ``bindgen`` dependency group (pyproject.toml), which bundles
 its own ``libclang.so``.  The library is chosen in this order, the first
 that loads and exports ``clang_createIndex`` winning:
 
-1. ``CHARMI_LIBCLANG`` (a path to a ``libclang*.so``);
-2. the library the wheel bundles (``clang/native/libclang.so``);
+1. ``CHARMI_LIBCLANG`` (a path to a ``libclang*.so`` / ``.dylib``);
+2. the library the wheel bundles (``clang/native/libclang.so``, macOS
+   ``libclang.dylib``);
 3. ``ctypes.util.find_library("clang")``;
 4. ``/usr/lib/llvm-*/lib/libclang*.so*`` and ``/usr/lib/*/libclang-*.so.*``,
-   newest version first.
+   newest version first; on macOS Homebrew LLVM, the command-line tools'
+   and Xcode's ``libclang.dylib`` (D-516).
 
 None of them (or no bindings at all) is driver error D006, whose message
 names the four ways to fix it.  The builtin headers (``<stddef.h>``,
@@ -36,16 +38,18 @@ import ctypes
 import ctypes.util
 import glob
 import os
+import platform
 import re
 import subprocess
 
 ENV_VAR = "CHARMI_LIBCLANG"
 
 FIX_HINTS = (
-    "set CHARMI_LIBCLANG=/path/to/libclang.so",
+    "set CHARMI_LIBCLANG=/path/to/libclang.so (macOS: libclang.dylib)",
     "install the bindings with their bundled library: `uv sync --group bindgen` (PyPI libclang==18.1.1)",
     "install a libclang that ctypes.util.find_library(\"clang\") finds (e.g. `apt install libclang-dev`)",
-    "install LLVM so that /usr/lib/llvm-N/lib/libclang-N.so.1 exists (e.g. `apt install libclang1-21`)",
+    "install LLVM so that /usr/lib/llvm-N/lib/libclang-N.so.1 exists (e.g. `apt install libclang1-21`; macOS: "
+    "`xcode-select --install` or `brew install llvm`)",
 )
 
 
@@ -68,13 +72,33 @@ def version_key(path: str) -> list[int]:
     return out
 
 
-def system_candidates() -> list[str]:
-    """Step 4: the LLVM directories and the multiarch library directories,
-    newest first; ``libclang-cpp`` is the C++ library, not the C API."""
+# macOS (decisions D-516): Homebrew LLVM (Apple Silicon, Intel; versioned
+# kegs llvm@N newest first), the Xcode command-line tools, Xcode's
+# toolchain, MacPorts.
+MACOS_PATTERNS = (
+    "/opt/homebrew/opt/llvm/lib/libclang.dylib",
+    "/opt/homebrew/opt/llvm@*/lib/libclang.dylib",
+    "/usr/local/opt/llvm/lib/libclang.dylib",
+    "/usr/local/opt/llvm@*/lib/libclang.dylib",
+    "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib",
+    "/Applications/Xcode*.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib",
+    "/opt/local/libexec/llvm-*/lib/libclang.dylib",
+)
+LINUX_PATTERNS = ("/usr/lib/llvm-*/lib/libclang*.so*", "/usr/lib/*/libclang-*.so.*")
+
+
+def system_candidates(system: str | None = None, globber=glob.glob) -> list[str]:
+    """Step 4: the LLVM directories and the multiarch library directories
+    (on macOS the ``libclang.dylib`` of Homebrew LLVM, the command-line
+    tools and Xcode), newest first within a pattern; ``libclang-cpp`` is
+    the C++ library, not the C API."""
+    if system is None:
+        system = platform.system()
+    patterns = MACOS_PATTERNS if system == "Darwin" else LINUX_PATTERNS
     found: list[str] = []
-    for pattern in ("/usr/lib/llvm-*/lib/libclang*.so*", "/usr/lib/*/libclang-*.so.*"):
+    for pattern in patterns:
         names = []
-        for p in glob.glob(pattern):
+        for p in globber(pattern):
             if "libclang-cpp" in os.path.basename(p):
                 continue
             names.append(p)
@@ -85,8 +109,13 @@ def system_candidates() -> list[str]:
     return found
 
 
-def bundled_library(cindex_file: str) -> str:
-    return os.path.join(os.path.dirname(cindex_file), "native", "libclang.so")
+def bundled_library(cindex_file: str, system: str | None = None) -> str:
+    """The wheel's own library: ``libclang.dylib`` in the macOS wheels,
+    ``libclang.dll`` in the Windows ones, else ``libclang.so`` (D-516)."""
+    if system is None:
+        system = platform.system()
+    name = {"Darwin": "libclang.dylib", "Windows": "libclang.dll"}.get(system, "libclang.so")
+    return os.path.join(os.path.dirname(cindex_file), "native", name)
 
 
 def usable(path: str) -> bool:

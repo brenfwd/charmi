@@ -1012,7 +1012,7 @@ class InteractionTests(unittest.TestCase):
 
     def test_example_leak_only_on_linux(self):
         path = os.path.join(REPO, "examples", "rejected", "target_branch_leak.charmi")
-        self.assertEqual(self.errors(path, "x86_64-unknown-linux-gnu"), [("L001", 17)])
+        self.assertEqual(self.errors(path, "x86_64-unknown-linux-gnu"), [("L001", 19)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [])
 
     def test_borrows_through_dyn_are_the_same(self):

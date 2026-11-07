@@ -1792,6 +1792,10 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
         if link_args is not None:
             for a in link_args:
                 cmd.append(a)
+        if "crypto" in libs and targets.os_of_triple(triple or targets.host_triple_guess()) == "macos":
+            d = macos_openssl_libdir(link_args or [])
+            if d != "":
+                cmd.append("-L" + d)
         for lib in libs:
             cmd.append("-l" + lib)
         try:
@@ -1807,11 +1811,81 @@ def link(object_code: bytes, output: str, libs: list[str], triple: str | None,
             hint = cross_link_hint(triple)
             if hint != "":
                 notes.append(hint)
-            diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes)
+            help_text = None
+            if "crypto" in libs and ("'crypto'" in proc.stdout or "-lcrypto" in proc.stdout):
+                help_text = ("install OpenSSL 3 (macOS: `brew install openssl@3`; Debian: `apt install libssl-dev`), "
+                             "or name its library directory with `$CHARMI0_OPENSSL_LIBDIR` or `--link-arg=-LDIR` "
+                             "(decisions D-515)")
+            diags.error("D002", f"linking failed (exit status {proc.returncode})", None, notes=notes,
+                        help=help_text)
             return False
         return True
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+LIBCRYPTO_NAMES = ("libcrypto.dylib", "libcrypto.tbd", "libcrypto.a")
+# Keg-only Homebrew OpenSSL (Apple Silicon, then Intel), then MacPorts.
+MACOS_OPENSSL_PREFIXES = ("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3",
+                          "/opt/homebrew/opt/openssl", "/usr/local/opt/openssl", "/opt/local")
+
+
+def has_libcrypto(d: str, isfile=os.path.isfile) -> bool:
+    for n in LIBCRYPTO_NAMES:
+        if isfile(os.path.join(d, n)):
+            return True
+    return False
+
+
+def macos_openssl_libdir(link_args: list[str], isfile=os.path.isfile, env=None, pkg_config=None) -> str:
+    """The directory of libcrypto for a dynamic macOS link of a
+    `@link("crypto")` program, or "" (decisions D-515): none when a ``-L``
+    of ``link_args`` already has it (the override: `--link-arg -L...`,
+    `[build] link_args`); else ``$CHARMI0_OPENSSL_LIBDIR``; else
+    ``pkg-config --variable=libdir libcrypto``; else ``$HOMEBREW_PREFIX/opt/openssl@3/lib``
+    and the usual Homebrew and MacPorts prefixes.  Homebrew's openssl@3 is
+    keg-only, so the system linker never searches it, and macOS ships no
+    linkable libcrypto of its own."""
+    if env is None:
+        env = os.environ
+    for a in link_args:
+        if a.startswith("-L") and has_libcrypto(a[2:], isfile):
+            return ""
+    explicit = env.get("CHARMI0_OPENSSL_LIBDIR", "").strip()
+    if explicit != "":
+        return explicit
+    if pkg_config is None:
+        pkg_config = pkg_config_libdir
+    d = pkg_config("libcrypto")
+    if d != "" and has_libcrypto(d, isfile):
+        return d
+    prefixes: list[str] = []
+    brew = env.get("HOMEBREW_PREFIX", "").strip()
+    if brew != "":
+        prefixes.append(os.path.join(brew, "opt", "openssl@3"))
+    for p in MACOS_OPENSSL_PREFIXES:
+        prefixes.append(p)
+    for p in prefixes:
+        d = os.path.join(p, "lib")
+        if has_libcrypto(d, isfile):
+            return d
+    return ""
+
+
+def pkg_config_libdir(name: str) -> str:
+    """``pkg-config --variable=libdir NAME``, or "" without pkg-config or
+    the package."""
+    exe = shutil.which("pkg-config")
+    if exe is None:
+        return ""
+    try:
+        proc = subprocess.run([exe, "--variable=libdir", name], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
 
 
 def static_link(cc: list[str], obj_path: str, output: str, libs: list[str], triple: str | None,

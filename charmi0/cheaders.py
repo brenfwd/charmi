@@ -87,7 +87,7 @@ __attribute__((used)) const unsigned long long charmi_c_layout[] = {
     sizeof(pthread_mutex_t), sizeof(pthread_cond_t),
 };
 """
-CACHE_VERSION = "2"
+CACHE_VERSION = "3"  # 3: glibc targets take the _np name only (D-517)
 TIMEOUT = 60  # seconds for one preprocessor run
 
 # zig's target names for the triples charmi0 builds (the fallback).
@@ -204,12 +204,34 @@ def declared_functions(text: str) -> set[str]:
     return out
 
 
-def spawn_chdir_of_text(text: str) -> tuple[str, str]:
+def foreign_headers(text: str, triple: str) -> str:
+    """Why the preprocessed ``text`` cannot be the headers of ``triple``'s C
+    library ("" when it can): a Linux target whose headers come from a
+    macOS SDK, or a macOS target whose headers are glibc's (decisions D-517)."""
+    _, osname, _ = parse_target(triple)
+    files = headers_read(text)
+    if osname == "linux":
+        for f in files:
+            if ".sdk/" in f or f.startswith("/Library/Developer/") or "/Xcode" in f:
+                return f"the preprocessor read the macOS header `{f}` for the Linux target `{triple}`"
+    return ""
+
+
+def spawn_chdir_of_text(text: str, triple: str = "") -> tuple[str, str]:
     """The ``addchdir`` file action the preprocessed ``SPAWN_PROBE`` declares:
-    the standard name first, then the ``_np`` one; else ("", why)."""
+    the standard name first, then the ``_np`` one; else ("", why).  For a
+    glibc target the ``_np`` name only: glibc has never defined the
+    POSIX.1-2024 one, so headers declaring only that are not glibc's
+    (decisions D-517)."""
     names = declared_functions(text)
     if "posix_spawn" not in names:
         return "", "the target's <spawn.h> does not declare `posix_spawn`"
+    _, osname, env = parse_target(triple) if triple != "" else ("", "", "")
+    if osname == "linux" and env in ("gnu", ""):
+        if SPAWN_CHDIR_NP in names:
+            return SPAWN_CHDIR_NP, ""
+        return "", (f"the <spawn.h> read for the glibc target `{triple}` does not declare `{SPAWN_CHDIR_NP}` "
+                    "(glibc 2.29 or later has it, and never the standard name): not glibc's headers")
     for name in (SPAWN_CHDIR, SPAWN_CHDIR_NP):
         if name in names:
             return name, ""
@@ -467,6 +489,8 @@ def answer(kind: str, triple: str, cc: list[str], libc_dir: str, cache_dir: str)
                 result = (hit, "")
                 break
         text, why = run_probe(cmd, probe)
+        if why == "" and libc_dir == "":
+            why = foreign_headers(text, triple)  # another target's headers: try the next command
         if why != "":
             whys.append(why)
             continue
@@ -474,7 +498,7 @@ def answer(kind: str, triple: str, cc: list[str], libc_dir: str, cache_dir: str)
         if kind == "errno":
             value, why = errno_function_of_text(text)
         elif kind == "spawn_chdir":
-            value, why = spawn_chdir_of_text(text)
+            value, why = spawn_chdir_of_text(text, triple if libc_dir == "" else "")
         else:
             asm, why = compiled_asm(cmd, probe)
             if why == "":

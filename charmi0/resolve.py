@@ -581,6 +581,7 @@ class ModuleGraph:
         self.by_module_path: dict[str, ModuleScope] = {}
         self.display_names: set[str] = set()
         self.shadow_reported: set[str] = set()
+        self.case_reported: set[str] = set()
         self.entry_main = True
         # In-memory texts by real path (the language server's open
         # documents) used instead of the files on disk.
@@ -1063,6 +1064,38 @@ def check_package_decl(ms: ModuleScope, diags: Diagnostics) -> None:
                      f"`{written}` (spec 7.6; decisions D-102)")
 
 
+def case_clash(graph: ModuleGraph, path: str, span: Span | None, diags: Diagnostics) -> None:
+    """N016 (once per directory entry) if module file ``path`` has a sibling
+    module file or package directory whose name differs only in case
+    (``Format.charmi`` beside ``format.charmi``, ``net/`` beside ``Net.charmi``):
+    the two cannot both exist on a case-insensitive file system such as
+    macOS's APFS or Windows's NTFS (decisions D-514)."""
+    d = os.path.dirname(path)
+    base = os.path.basename(path)
+    stem = base[:len(base) - len(P.SOURCE_EXT)]
+    try:
+        names = inputs.listdir(d)
+    except OSError:
+        return
+    others: list[str] = []
+    for n in sorted(names):
+        other = n
+        if n.endswith(P.SOURCE_EXT):
+            other = n[:len(n) - len(P.SOURCE_EXT)]
+        if other != stem and other.casefold() == stem.casefold() and (n.endswith(P.SOURCE_EXT) or
+                                                                       inputs.isdir(os.path.join(d, n))):
+            others.append(os.path.join(d, n))
+    key = os.path.join(d, stem.casefold())
+    if len(others) == 0 or key in graph.case_reported:
+        return
+    graph.case_reported.add(key)
+    diags.error("N016", f"module file `{path}` and `{others[0]}` differ only in case", span,
+                label="case-only clash",
+                notes=["a case-insensitive file system (macOS, Windows) cannot hold both, so the package "
+                       "cannot be checked out there"],
+                help="rename one of them (decisions D-514)")
+
+
 def warn_shadowed(graph: ModuleGraph, module_path: str, found: list[tuple[P.SourceRoot, str]],
                   span: Span | None, diags: Diagnostics) -> None:
     """N013 (once per module path) if a later root also has the module
@@ -1257,6 +1290,7 @@ def find_module(graph: ModuleGraph, segs: list[str], span: Span | None, diags: D
     gsegs = entries[0][2]
     warn_shadowed(graph, path_text(gsegs), found, span, diags)
     root, path = found[0]
+    case_clash(graph, path, span, diags)
     return True, load_module(graph, root, path, gsegs, span, diags)
 
 

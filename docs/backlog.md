@@ -133,3 +133,12 @@ design decision before work starts (the study's section 6 lists the open questio
   `if let`, `?` with `From`, `Drop`, `==` to today's idioms (`match`, `map_err`, `errdefer`, `mem.eql`, `b'x'`);
   the example re-implemented four helpers std already has (`std.str.trim`, `std.mem.eql`, `std.math.to_be_bytes`,
   `b'x'` literals).  Also a style line: `let _ =` on a plain integer result (`fetch_add`) is not required by W001.
+
+### macOS, unverified without a Mac (D-514..D-518, 2026-11-07)
+- Rerun tools/target_smoke.sh on the Mac (scratch/macos-recheck.md) and record it under D-386: the case-exact lookup,
+  Homebrew OpenSSL discovery, libclang.dylib (Xcode CLT libclang vs the bindings 18.1.1), the SDK zlib.h and the
+  29_env_io cross probe were checked only with fakes on Linux.
+- Find how a macOS header reached the `aarch64-linux-gnu.2.35` spawn probe (D-517 guards against it without a
+  reproduction): rerun with `CHARMI0_NO_CACHE=1` and print `cheaders.preprocessor_commands`.
+- `charmi0 bindgen /usr/include/X.h` itself (not the harness) could map to the SDK on macOS.
+- A `// run-hosts:` filter in tests/unit/test_cross.py's corpus_programs in place of CROSS_SKIP.

@@ -165,6 +165,24 @@ def listdir(path: str) -> list[str]:
     return got
 
 
+def exact_case(base: str, parts: list[str]) -> bool:
+    """Whether ``base/parts[0]/.../parts[-1]`` names its entries with exactly
+    this case: each part is an entry of its parent's ``listdir``.  On a
+    case-insensitive file system (APFS, NTFS) ``isfile("std/str/Format.charmi")``
+    is true for ``std/str/format.charmi``; module and package lookup must not
+    see that file under the other spelling (decisions D-514)."""
+    d = base
+    for part in parts:
+        try:
+            names = listdir(d)
+        except OSError:
+            return False
+        if part not in names:
+            return False
+        d = os.path.join(d, part)
+    return True
+
+
 def errno_name(exc: OSError) -> str:
     code = exc.errno
     if code is None:

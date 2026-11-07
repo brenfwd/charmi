@@ -153,6 +153,7 @@ emitted. The **line** of the primary span is part of the test contract
 | N011 | resolve | the later of two clashing imports, or the import clashing with a declaration, with a label at the other binding (D-105) |
 | N012 | sema | each use of a name two on-demand imports supply, with labels at both candidates (D-105) |
 | N013 (warning) | resolve | the import that resolved the shadowed module (the `.*` import for a package import), once per module path (D-106) |
+| N016 | resolve (`case_clash`) | the import that resolved a module file whose directory also has a module file or package directory differing only in case, once per name (D-514) |
 | D004 | project (driver) / resolve | the line of the offending `charmi.toml` key, or the line a TOML syntax error names (D-101) |
 | D005 | driver (after resolve) | no span: `std.sys` is in the module graph and the target OS (`--target`, else the host) is not Linux (phase 5b, D-222) |
 | D008 | `deps` / `project` | the dependency's key line in the `charmi.toml` that wrote it (no name or version, a mismatched name, two sources, a cycle, a root outside the package, a name equal to a module of another root, overlapping roots), notes naming the chains (phase 7a, D-424, D-427) |

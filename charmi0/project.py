@@ -214,6 +214,14 @@ def parse_size(text: str) -> int:
     return int(digits) * mult
 
 
+def exact_module_path(root_dir: str, rest: list[str]) -> bool:
+    """Whether module file ``<root_dir>/a/b.charmi`` (``rest`` = ``[a, b]``)
+    is spelled with exactly this case (decisions D-514)."""
+    parts = list(rest)
+    parts[len(parts) - 1] = parts[len(parts) - 1] + SOURCE_EXT
+    return inputs.exact_case(root_dir, parts)
+
+
 def find_manifest(start_dir: str) -> str | None:
     """The ``charmi.toml`` in ``start_dir`` or the nearest directory above
     it, or None.  A relative ``start_dir`` gives a path relative to the
@@ -944,7 +952,7 @@ class SearchPath:
             if rest is None or len(rest) == 0:
                 continue
             path = os.path.join(root.dir, *rest) + SOURCE_EXT
-            if inputs.isfile(path):
+            if inputs.isfile(path) and exact_module_path(root.dir, rest):
                 out.append((root, path, list(root.prefix) + rest))
         return out
 
@@ -968,7 +976,7 @@ class SearchPath:
             if rest is None or len(rest) == 0:
                 continue
             path = os.path.join(root.dir, *rest) + SOURCE_EXT
-            if inputs.exists(path) and not inputs.isfile(path):
+            if inputs.exists(path) and not inputs.isfile(path) and exact_module_path(root.dir, rest):
                 out.append(path)
         return out
 
@@ -986,7 +994,7 @@ class SearchPath:
             path = root.dir
             if len(rest) > 0:
                 path = os.path.join(root.dir, *rest)
-            if inputs.isdir(path):
+            if inputs.isdir(path) and inputs.exact_case(root.dir, rest):
                 out.append((root, path))
         return out
 
@@ -1287,7 +1295,7 @@ def entry_module_file(sp: SearchPath) -> tuple[str, str]:
     dirs: list[str] = []
     for root in sp.own_roots():
         path = os.path.join(root.dir, *segs) + SOURCE_EXT
-        if inputs.isfile(path):
+        if inputs.isfile(path) and exact_module_path(root.dir, segs):
             return path, ""
         tried.append("`" + path + "`")
         d = os.path.join(root.dir, *segs)
