@@ -1,0 +1,193 @@
+// ct.keys (charmi0 comptime.py; `comptime` is a keyword, D-880): instance keys and link names (phase 8q item 3; from
+// charmi0/comptime.py 4329-4805).  This first part holds the text helpers
+// that need no comptime values; `TypeKeys`, `type_key`, `canonical_text`,
+// `canon_into`, `display_text` / `disp` and `link_arg_text` follow once 8o's
+// values and 8f's type printer are in place (scratch/HANDOFF-8q.md).
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.str.utf8
+import std.testing
+import support.pyfmt
+
+// from: comptime.MAX_LINK_ARGS
+pub const MAX_LINK_ARGS: usize = 80
+// from: comptime.MAX_ARG_TEXT
+pub const MAX_ARG_TEXT: usize = 48
+// from: comptime.DISPLAY_BUDGET
+pub const DISPLAY_BUDGET: usize = 200
+
+fn push_hex2(out: &mut List(u8), b: u32) AllocError!void {
+    let digits = "0123456789abcdef"
+    let hi = ((b >> 4) & 15) as usize
+    let lo = (b & 15) as usize
+    if hi < 16 and lo < 16 {
+        out.push(digits[hi])?
+        out.push(digits[lo])?
+    }
+    Ok({})
+}
+
+/// One code point of `s` at `i` and its length (an invalid byte alone).
+fn cp_at(s: []u8, i: usize) (u32, usize) {
+    match utf8.decode(s, i) {
+        Some(cn) => cn,
+        None => if i < s.len { (s[i] as u32, 1usize) } else { (0u32, 1usize) },
+    }
+}
+
+// port: comptime.link_spelling
+pub fn link_spelling(out: &mut List(u8), text: []u8) AllocError!void {
+    var i: usize = 0
+    while i < text.len {
+        let c = text[i]
+        if c == 44 and (match text.get(i +% 1) { Some(b) => *b, None => 0u8 }) == 32 {
+            out.push(44)?
+            i = i +% 2
+        } else if c == 32 {
+            out.push(46)?
+            i = i +% 1
+        } else if c < 0x20 or c == 0x7f {
+            out.extend_from_slice("\\x")?
+            push_hex2(out, c as u32)?
+            i = i +% 1
+        } else {
+            out.push(c)?
+            i = i +% 1
+        }
+    }
+    Ok({})
+}
+
+// port: comptime.escape_bytes
+pub fn escape_bytes(out: &mut List(u8), data: []u8) AllocError!void {
+    for b in data {
+        if (b >= 0x30 and b <= 0x39) or
+            (b >= 0x41 and b <= 0x5a) or
+            (b >= 0x61 and b <= 0x7a) or
+            b == 0x5f {
+            out.push(b)?
+        } else {
+            out.extend_from_slice("\\x")?
+            push_hex2(out, b as u32)?
+        }
+    }
+    Ok({})
+}
+
+// port: comptime.quoted_text
+pub fn quoted_text(out: &mut List(u8), text: []u8) AllocError!void {
+    out.push(34)?
+    for b in text {
+        if b == 10 {
+            out.extend_from_slice("\\n")?
+        } else if b == 9 {
+            out.extend_from_slice("\\t")?
+        } else if b == 0 {
+            out.extend_from_slice("\\0")?
+        } else if b == 92 {
+            out.extend_from_slice("\\\\")?
+        } else if b == 34 {
+            out.extend_from_slice("\\\"")?
+        } else if b < 0x20 or b == 0x7f {
+            out.extend_from_slice("\\x")?
+            push_hex2(out, b as u32)?
+        } else {
+            out.push(b)?
+        }
+    }
+    out.push(34)
+}
+
+// port: comptime.clip_text
+pub fn clip_text(out: &mut List(u8), text: []u8, limit: usize) AllocError!void {
+    var count: usize = 0
+    var i: usize = 0
+    while i < text.len {
+        let (_, n) = cp_at(text, i)
+        count = count +% 1
+        i = i +% n
+    }
+    if count <= limit {
+        out.extend_from_slice(text)?
+        return Ok({})
+    }
+    let keep = if limit >= 3 { limit - 3 } else { 0usize }
+    var k: usize = 0
+    i = 0
+    while i < text.len and k < keep {
+        let (_, n) = cp_at(text, i)
+        var j: usize = 0
+        while j < n {
+            match text.get(i +% j) { Some(b) => out.push(*b)?, None => {} }
+            j = j +% 1
+        }
+        i = i +% n
+        k = k +% 1
+    }
+    out.extend_from_slice("...")
+}
+
+fn link_plain_byte(c: u32) bool {
+    if (c >= 0x30 and c <= 0x39) or (c >= 0x41 and c <= 0x5a) or (c >= 0x61 and c <= 0x7a) {
+        return true
+    }
+    for p in "_.:,=-+&[](){}?!*\"\\" {
+        if c == (p as u32) { return true }
+    }
+    false
+}
+
+// port-partial: comptime.link_suffix (non-ASCII letters count as not plain until 8c has str.isalnum's classes)
+pub fn link_suffix(out: &mut List(u8), canon: []u8) AllocError!void {
+    var plain = true
+    var count: usize = 0
+    var special = false
+    var i: usize = 0
+    while i < canon.len {
+        let (c, n) = cp_at(canon, i)
+        if not link_plain_byte(c) {
+            plain = false
+            break
+        }
+        if c == 34 or c == 92 { special = true }
+        count = count +% 1
+        i = i +% n
+    }
+    if plain and count <= MAX_LINK_ARGS and not special {
+        out.extend_from_slice(canon)?
+        return Ok({})
+    }
+    out.push(35)?
+    pyfmt.sha256_hex(out, canon, 16)
+}
+
+test "link names and quoted texts match charmi0" {
+    var out = List(u8).init(heap.page())
+    let r = texts(&mut out)
+    out.deinit()
+    testing.expect(r?)?
+}
+
+fn texts(out: &mut List(u8)) AllocError!bool {
+    link_spelling(out, "Pair(i32, u8) &mut T")?
+    out.push(124)?
+    escape_bytes(out, "a b_Z")?
+    out.push(124)?
+    quoted_text(out, "x\n\"")?
+    out.push(124)?
+    clip_text(out, "abcdefgh", 6)?
+    out.push(124)?
+    link_suffix(out, "i32,3")?
+    out.push(124)?
+    link_suffix(out, "a b")?
+    Ok(
+        mem.eql(
+            u8,
+            out.as_slice(),
+            "Pair(i32,u8).&mut.T|a\\x20b_Z|\"x\\n\\\"\"|abc...|i32,3|#c8687a08aa5d6ed2",
+        ),
+    )
+}
