@@ -1,0 +1,543 @@
+// sema/macro_util: sema.py's module-level helpers of macros, code values
+// and reflection (slice 8r): what a macro declaration looks like as
+// written, splice positions, raw-group bookkeeping, `holds_type`.
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import ct.value
+import diagnostics
+import diagnostics.Abort
+import ids
+import ids.TypeId
+import lexer
+import lexer.Kind as LKind
+import lexer.TokList
+import lexer.TokenArena
+import macros
+import std.collections.List
+import std.collections.Set
+import std.heap
+import std.mem
+import types
+import types.Ty
+import types.Types
+
+fn oom(r: mem.AllocError!void) Abort!void {
+    match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) }
+}
+
+fn unparen(ar: &Ast, n: NodeId) NodeId {
+    var cur = n
+    while true {
+        match ar.get(cur) {
+            Some(x) => match x.kind {
+                Kind.Paren(p) => { cur = p.inner },
+                _ => break,
+            },
+            None => break,
+        }
+    }
+    cur
+}
+
+fn kind_of(ar: &Ast, n: NodeId) ?Kind {
+    match ar.get(n) { Some(x) => Some(x.kind), None => None }
+}
+
+fn is_name(ar: &Ast, n: NodeId, s: []u8) bool {
+    match kind_of(ar, unparen(ar, n)) {
+        Some(Kind.Name(x)) => mem.eql(u8, ar.name(x.ident), s),
+        _ => false,
+    }
+}
+
+fn is_ast_call(ar: &Ast, n: NodeId) bool {
+    match kind_of(ar, n) {
+        Some(Kind.Call(c)) => is_name(ar, c.callee, "Ast"),
+        _ => false,
+    }
+}
+
+// port-partial: sema.returns_code (8r in progress)
+/// A macro's result type as written: `Tokens` or `Ast(K)` (D-182).
+pub fn returns_code(ar: &Ast, ret: ?NodeId) bool {
+    let r0 = ret ?? return false
+    let r = unparen(ar, r0)
+    match kind_of(ar, r) {
+        Some(Kind.Name(x)) => mem.eql(u8, ar.name(x.ident), "Tokens"),
+        Some(Kind.Call(_)) => is_ast_call(ar, r),
+        _ => false,
+    }
+}
+
+// from: sema.CODE_TYPE_NAMES
+pub const CODE_TYPE_NAMES: [10][]u8 = [
+    "Tokens",
+    "Token",
+    "Group",
+    "TokenTree",
+    "Span",
+    "AstChild",
+    "CallNode",
+    "BinaryNode",
+    "FieldNode",
+    "ParseError",
+]
+
+fn in_list(xs: [][]u8, s: []u8) bool {
+    for x in xs { if mem.eql(u8, x, s) { return true } }
+    false
+}
+
+// port-partial: sema.is_code_param_type (8r in progress)
+/// A type of code values as written (a loop through `?T` / `[]T`).
+pub fn is_code_param_type(ar: &Ast, e: NodeId) bool {
+    var r = unparen(ar, e)
+    while true {
+        match kind_of(ar, r) {
+            Some(Kind.Name(x)) => return in_list(&CODE_TYPE_NAMES, ar.name(x.ident)),
+            Some(Kind.Call(_)) => return is_ast_call(ar, r),
+            Some(Kind.OptionalType(o)) => { r = unparen(ar, o.inner) },
+            Some(Kind.SliceType(s)) => { r = unparen(ar, s.elem) },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// port-partial: sema.mentions_name (8r in progress)
+/// `e` (a type expression) names one of `names` (explicit stack).
+pub fn mentions_name(ar: &Ast, e: ?NodeId, names: [][]u8) Abort!bool {
+    var st = List(NodeId).init(heap.page())
+    var kids = List(NodeId).init(heap.page())
+    let r = mentions_in(ar, e, names, &mut st, &mut kids)
+    st.deinit()
+    kids.deinit()
+    r
+}
+
+fn mentions_in(
+    ar: &Ast,
+    e0: ?NodeId,
+    names: [][]u8,
+    st: &mut List(NodeId),
+    kids: &mut List(NodeId),
+) Abort!bool {
+    match e0 { Some(x) => oom(st.push(x))?, None => return Ok(false) }
+    while true {
+        let e = st.pop() ?? break
+        match kind_of(ar, e) {
+            Some(Kind.Name(x)) => { if in_list(names, ar.name(x.ident)) { return Ok(true) } },
+            Some(Kind.DotName(_)) => {},
+            Some(Kind.SliceType(x)) => oom(st.push(x.elem))?,
+            Some(Kind.ArrayType(x)) => {
+                oom(st.push(x.elem))?
+                oom(st.push(x.length))?
+            },
+            Some(Kind.OptionalType(x)) => oom(st.push(x.inner))?,
+            Some(Kind.ErrorUnionType(x)) => {
+                oom(st.push(x.ok))?
+                match x.error { Some(er) => oom(st.push(er))?, None => {} }
+            },
+            Some(Kind.PtrType(x)) => oom(st.push(x.pointee))?,
+            Some(Kind.FnTypeExpr(x)) => {
+                match x.ret { Some(rt) => oom(st.push(rt))?, None => {} }
+                let ps = ar.list(x.params)
+                var k = ps.len
+                while k > 0 {
+                    k -= 1
+                    oom(st.push(ps[k]))?
+                }
+            },
+            Some(_) => {
+                // `ast_children(e)`: every child expression, in order.
+                kids.clear()
+                macros.ast_kids(ar, e, kids)?
+                var k = kids.len()
+                while k > 0 {
+                    k -= 1
+                    oom(st.push(*(kids.get(k) ?? return Err(Abort.Internal))))?
+                }
+            },
+            None => {},
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: sema.last_read (8r in progress)
+pub fn last_read(ar: &mut Ast, a: NodeId) void {
+    match ar.get_mut(a) {
+        Some(n) => match n.kind {
+            Kind.RawGroup(g0) => {
+                var g = g0
+                g.read = true
+                n.kind = Kind.RawGroup(g)
+            },
+            _ => {},
+        },
+        None => {},
+    }
+}
+
+// port-partial: sema.mark_groups_read (8r in progress)
+/// Every raw group in a variadic code argument is read (D-292, D-190).
+pub fn mark_groups_read(ar: &mut Ast, a: NodeId) Abort!void {
+    var st = List(NodeId).init(heap.page())
+    var seen = Set(u32).init(heap.page())
+    var kids = List(NodeId).init(heap.page())
+    let r = mark_in(ar, a, &mut st, &mut seen, &mut kids)
+    st.deinit()
+    seen.deinit()
+    kids.deinit()
+    r
+}
+
+fn mark_in(
+    ar: &mut Ast,
+    a: NodeId,
+    st: &mut List(NodeId),
+    seen: &mut Set(u32),
+    kids: &mut List(NodeId),
+) Abort!void {
+    oom(st.push(a))?
+    while true {
+        let cur = st.pop() ?? break
+        if seen.contains(&cur.i) { continue }
+        match seen.insert(cur.i) { Ok(_) => {}, Err(_) => return Err(Abort.Internal) }
+        match kind_of(ar, cur) {
+            Some(Kind.RawGroup(g)) => {
+                last_read(ar, cur)
+                match g.block { Some(b) => oom(st.push(b))?, None => {} }
+                continue
+            },
+            Some(Kind.StructLit(sl)) => {
+                match sl.raw { Some(rw) => last_read(ar, rw), None => {} }
+            },
+            Some(_) => {},
+            None => continue,
+        }
+        kids.clear()
+        macros.ast_kids(ar, cur, kids)?
+        for k in kids.as_slice() { oom(st.push(k))? }
+    }
+    Ok({})
+}
+
+// port-partial: sema.rest_elem_ok (8r in progress)
+/// A variadic parameter's element type: `Tokens` or `Ast(.Expr)` (D-292).
+pub fn rest_elem_ok(ar: &Ast, e: NodeId) bool {
+    let r = unparen(ar, e)
+    match kind_of(ar, r) {
+        Some(Kind.Name(x)) => mem.eql(u8, ar.name(x.ident), "Tokens"),
+        Some(Kind.Call(c)) => {
+            if c.args.len != 1 or not is_name(ar, c.callee, "Ast") { return false }
+            let a0 = *(ar.list(c.args).get(0) ?? return false)
+            match kind_of(ar, unparen(ar, a0)) {
+                Some(Kind.DotName(d)) => match d.ident {
+                    Some(s) => mem.eql(u8, ar.name(s), "Expr"),
+                    None => false,
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+// port-partial: sema.tokens_within (8r in progress)
+/// The tokens of `tokens` that lie in [lo, hi), inside the innermost group
+/// holding the whole range (D-292), appended to `out`.  A loop.
+pub fn tokens_within(
+    tk: &TokenArena,
+    tokens: TokList,
+    lo: u32,
+    hi: u32,
+    out: &mut List(u32),
+) Abort!void {
+    var toks = tokens
+    while true {
+        let ids_ = tk.list(toks)
+        var a: usize = 0
+        var b = ids_.len
+        while a < b {
+            let m = a + (b - a) / 2
+            let t = tk.get(*(ids_.get(m) ?? return Err(Abort.Internal)))
+                ?? return Err(Abort.Internal)
+            if t.span.start < lo { a = m + 1 } else { b = m }
+        }
+        if a > 0 {
+            let g = tk.get(*(ids_.get(a - 1) ?? return Err(Abort.Internal)))
+                ?? return Err(Abort.Internal)
+            match g.value {
+                lexer.Value.Group(inner) => {
+                    if lexer.kis(g.kind, LKind.Group) and g.span.start < lo and g.span.end >= hi {
+                        toks = inner
+                        continue
+                    }
+                },
+                _ => {},
+            }
+        }
+        var i = a
+        while i < ids_.len {
+            let id = *(ids_.get(i) ?? break)
+            let t = tk.get(id) ?? break
+            if t.span.end > hi or lexer.kis(t.kind, LKind.Eof) { break }
+            oom(out.push(id))?
+            i += 1
+        }
+        return Ok({})
+    }
+    Ok({})
+}
+
+// port-partial: sema.paren_level_layout (8r in progress)
+/// `toks` with `nl_before` cleared on every token outside a `{ }` (D-318);
+/// copies (new token ids) where a token changes.
+pub fn paren_level_layout(
+    ds: &diagnostics.Diagnostics,
+    tk: &mut TokenArena,
+    toks: []u32,
+    out: &mut List(u32),
+) Abort!void {
+    var depth: u32 = 0
+    for id in toks {
+        let t = *(tk.get(id) ?? return Err(Abort.Internal))
+        let is_p = lexer.kis(t.kind, LKind.Punct)
+        let text = ds.get_text(t.text)
+        let open = is_p and mem.eql(u8, text, "{")
+        if open {
+            depth = depth +% 1
+        } else if is_p and mem.eql(u8, text, "}") and depth > 0 {
+            depth -= 1
+        }
+        if t.nl_before and (depth == 0 or (depth == 1 and open)) {
+            var t2 = t
+            t2.nl_before = false
+            oom(out.push(tk.add(t2)?))?
+        } else {
+            oom(out.push(id))?
+        }
+    }
+    Ok({})
+}
+
+// port-partial: sema.is_raw_param_type (8r in progress)
+/// `Tokens` or `Ast(K)` as written (spec 6.4).
+pub fn is_raw_param_type(ar: &Ast, e: NodeId) bool { returns_code(ar, Some(e)) }
+
+// port-partial: sema.ast_kind_fits (8r in progress)
+/// An `Ast(K)` result fits splice position `pos` (D-182).
+pub fn ast_kind_fits(k: []u8, pos: []u8) bool {
+    if mem.eql(u8, pos, "Expr") { return mem.eql(u8, k, "Expr") or mem.eql(u8, k, "Block") }
+    if mem.eql(u8, pos, "Stmts") {
+        return mem.eql(u8, k, "Stmt") or mem.eql(u8, k, "Expr") or mem.eql(u8, k, "Block")
+    }
+    if mem.eql(u8, pos, "Items") { return mem.eql(u8, k, "Item") }
+    mem.eql(u8, k, "Type") or mem.eql(u8, k, "Expr")
+}
+
+// port-partial: sema.position_text (8r in progress)
+pub fn position_text(pos: []u8) []u8 {
+    if mem.eql(u8, pos, "Expr") { return "in an expression position" }
+    if mem.eql(u8, pos, "Stmts") { return "in a statement position" }
+    if mem.eql(u8, pos, "Items") { return "at module level" }
+    "in a type position"
+}
+
+// port-partial: sema.position_kind (8r in progress)
+pub fn position_kind(pos: []u8) []u8 {
+    if mem.eql(u8, pos, "Expr") { return "an expression" }
+    if mem.eql(u8, pos, "Stmts") { return "statements" }
+    if mem.eql(u8, pos, "Items") { return "items" }
+    "a type"
+}
+
+// port-partial: sema.callee_root_name (8r in progress)
+/// The `Name` at the root of a callee path (`a.b.c` -> `a`).
+pub fn callee_root_name(ar: &Ast, e: NodeId) ?NodeId {
+    var c = unparen(ar, e)
+    while true {
+        match kind_of(ar, c) {
+            Some(Kind.Field(f)) => { c = unparen(ar, f.base) },
+            Some(Kind.Name(_)) => return Some(c),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn param_names(ar: &Ast, d: &ast.FnDecl, comptime_only: bool, buf: &mut List([]u8)) void {
+    for p in ar.list(d.params) {
+        match kind_of(ar, p) {
+            Some(Kind.Param(x)) => {
+                if not comptime_only or x.is_comptime {
+                    let _ = buf.push(ar.name(x.name))
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// port-partial: sema.is_macro_decl (8r in progress)
+/// A macro function (D-170): every parameter comptime and code, and no
+/// type of the signature names one.
+pub fn is_macro_decl(ar: &Ast, d: &ast.FnDecl) Abort!bool {
+    if d.is_extern or d.params.len == 0 { return Ok(false) }
+    for p in ar.list(d.params) {
+        match kind_of(ar, p) {
+            Some(Kind.Param(x)) => {
+                if not x.is_comptime or not is_code_param_type(ar, x.ty) { return Ok(false) }
+            },
+            _ => return Ok(false),
+        }
+    }
+    var names = List([]u8).init(heap.page())
+    param_names(ar, d, false, &mut names)
+    let r = sig_mentions(ar, d, names.as_slice())
+    names.deinit()
+    Ok(not r?)
+}
+
+fn sig_mentions(ar: &Ast, d: &ast.FnDecl, names: [][]u8) Abort!bool {
+    for p in ar.list(d.params) {
+        match kind_of(ar, p) {
+            Some(Kind.Param(x)) => { if mentions_name(ar, Some(x.ty), names)? { return Ok(true) } },
+            _ => {},
+        }
+    }
+    mentions_name(ar, d.ret, names)
+}
+
+// port-partial: sema.code_template_decl (8r in progress)
+/// A template checked once at its definition (D-170).
+pub fn code_template_decl(ar: &Ast, d: &ast.FnDecl) Abort!bool {
+    for p in ar.list(d.params) {
+        match kind_of(ar, p) {
+            Some(Kind.Param(x)) => {
+                if x.is_comptime and not is_code_param_type(ar, x.ty) { return Ok(false) }
+            },
+            _ => {},
+        }
+    }
+    var names = List([]u8).init(heap.page())
+    param_names(ar, d, true, &mut names)
+    if names.len() == 0 {
+        names.deinit()
+        return Ok(false)
+    }
+    var inferred = false
+    match d.ret {
+        Some(r0) => match kind_of(ar, unparen(ar, r0)) {
+            Some(Kind.ErrorUnionType(eu)) => { inferred = eu.error.is_none() },
+            _ => {},
+        },
+        None => {},
+    }
+    let r: Abort!bool = if inferred { Ok(true) } else { sig_mentions(ar, d, names.as_slice()) }
+    names.deinit()
+    Ok(not r?)
+}
+
+// port-partial: sema.has_type_params (8r in progress)
+/// A `comptime T: type` parameter: a generic (spec 6.2).
+pub fn has_type_params(ar: &Ast, d: &ast.FnDecl) bool {
+    for p in ar.list(d.params) {
+        match kind_of(ar, p) {
+            Some(Kind.Param(x)) => {
+                if x.is_comptime and is_name(ar, x.ty, "type") { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+// port-partial: sema.holds_type (8r in progress)
+/// `t` is or holds `type` (D-146); a loop over pointees and elements, a
+/// work list for tuples.
+pub fn holds_type(ts: &Types, t: TypeId) Abort!bool {
+    var st = List(TypeId).init(heap.page())
+    let r = holds_in(ts, t, &mut st)
+    st.deinit()
+    r
+}
+
+fn holds_in(ts: &Types, t: TypeId, st: &mut List(TypeId)) Abort!bool {
+    oom(st.push(t))?
+    while true {
+        let x = st.pop() ?? break
+        match ts.kind(x) {
+            Ty.TypeT => return Ok(true),
+            Ty.Ref(p) => oom(st.push(p.to))?,
+            Ty.RawPtr(p) => oom(st.push(p.pointee))?,
+            Ty.Array(a) => oom(st.push(a.elem))?,
+            Ty.Slice(p) => oom(st.push(p.to))?,
+            Ty.Tuple(e) => {
+                let es = ts.elems(e)
+                var k = es.len
+                while k > 0 {
+                    k -= 1
+                    oom(st.push(es[k]))?
+                }
+            },
+            Ty.Struct(_) => {
+                if (ts.struct_of(x) ?? return Err(Abort.Internal)).comptime_only { return Ok(true) }
+            },
+            Ty.Enum(_) => {
+                if (ts.enum_of(x) ?? return Err(Abort.Internal)).comptime_only { return Ok(true) }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+// port-partial: sema.is_error_enum (8r in progress)
+/// A user enum or an inferred error set (not `?T` / `E!T`; D-124).
+pub fn is_error_enum(ts: &Types, t: ?TypeId) bool {
+    let x = t ?? return false
+    match ts.enum_of(x) {
+        Some(e) => match e.builtin { types.Builtin.NoBuiltin => true, _ => false },
+        None => false,
+    }
+}
+
+// port-partial: sema.Reflected (8r in progress)
+/// The answer of a reflection query (D-154).
+pub const ReflectStatus = enum { Ok, Unknown, Error }
+
+pub const Reflected = struct {
+    pub status: ReflectStatus,
+    pub value: ct.value.Value,
+    pub ty: TypeId,
+}
+
+// port-partial: sema.Reflected.__init__ (8r in progress)
+pub fn reflected(status: ReflectStatus, value: ct.value.Value, ty: TypeId) Reflected {
+    Reflected { status: status, value: value, ty: ty }
+}
+
+// port-partial: sema.StaticVal (8r in progress)
+/// A value known when the code using it is checked (D-154).
+pub const StaticVal = struct {
+    pub value: ct.value.Value,
+    pub ty: TypeId,
+    pub failed: bool,
+}
+
+// port-partial: sema.StaticVal.__init__ (8r in progress)
+pub fn static_val(value: ct.value.Value, ty: TypeId, failed: bool) StaticVal {
+    StaticVal { value: value, ty: ty, failed: failed }
+}
+
+// port-partial: sema.unsupported_reason (8r in progress)
+/// charmi0's `UNSUPPORTED_EXPRS` is empty: no expression is unsupported.
+pub fn unsupported_reason(ar: &Ast, e: NodeId) ?[]u8 {
+    let _ = (ar, e)
+    None
+}
